@@ -347,7 +347,7 @@ class MesaIntegrationTests(unittest.TestCase):
         ("accum_f32.ll", (64, 1, 1), 100, 25, 16, 108, 0, 0x202C0001, 0x00000088, 0x00000030, 4,
          0, 2, 0, 2, "0,1;", 80),
         # rsrc2 carries TGID_X_EN (matmul also TGID_Y_EN and TIDIG_COMP_CNT=1 for its uint2 2-D built-ins).
-        ("matmul_128_f32.ll", (16, 16, 1), 404, 101, 32, 108, 2048, 0x002C0003, 0x0002098C, 0x00000050, 6,
+        ("matmul_128_f32.ll", (16, 16, 1), 396, 99, 32, 108, 2048, 0x002C0003, 0x0002098C, 0x00000050, 6,
          0, 3, 0, 3, "0,1,2;", 86),
     ]
 

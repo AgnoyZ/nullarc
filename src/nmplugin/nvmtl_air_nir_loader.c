@@ -108,6 +108,49 @@ static int air_ll_mentions_array_ref_texture(const char *ll)
     return strstr(ll, "array_ref<texture") != NULL;
 }
 
+/* Phase 14 runtime fail-closed guard: the front end resolves AIR function constants from an explicit offline
+ * specialization table (NULLARC_AIR_FC_SPEC) and folds optional/unspecialized ones, but the runtime has no
+ * function-constant specialization ABI yet. Any module carrying function-constant metadata or initializer
+ * sections is refused fail-closed before dlopen. */
+static int air_ll_mentions_function_constants(const char *ll)
+{
+    if (!ll)
+        return 0;
+    return strstr(ll, "air.function_constant") != NULL ||
+           strstr(ll, "air.fc_initializer") != NULL ||
+           strstr(ll, "MTL_FC_INIT") != NULL;
+}
+
+/* Phase 14 runtime fail-closed guard for AIR argument-buffer / bindless descriptor structs. The front end
+ * recognises `air.indirect_argument` descriptor structs offline for coverage/metadata reporting, but runtime
+ * GFX11 descriptor-table wiring for argument buffers and bindless handles is not live-verified. The descriptor
+ * type wrappers are matched too so a module with wrapper types but no `air.indirect_argument` node is still
+ * refused before dlopen. */
+static int air_ll_mentions_argument_buffer(const char *ll)
+{
+    if (!ll)
+        return 0;
+    return strstr(ll, "air.indirect_argument") != NULL ||
+           strstr(ll, "air.indirect_buffer") != NULL ||
+           strstr(ll, "air.indirect_constant") != NULL ||
+           strstr(ll, "texture2d_wrapper") != NULL ||
+           strstr(ll, "texture2d_array_wrapper") != NULL ||
+           strstr(ll, "texture3d_wrapper") != NULL ||
+           strstr(ll, "texturecube_wrapper") != NULL ||
+           strstr(ll, "sampler_wrapper") != NULL;
+}
+
+/* Phase 14 runtime fail-closed guard for newly lowered graphics stage outputs whose GFX11 export/state wiring
+ * has not been live-verified yet (clip distances, render-target layer and viewport array indices). */
+static int air_ll_mentions_unverified_gfx_outputs(const char *ll)
+{
+    if (!ll)
+        return 0;
+    return strstr(ll, "air.clip_distance") != NULL ||
+           strstr(ll, "air.render_target_array_index") != NULL ||
+           strstr(ll, "air.viewport_array_index") != NULL;
+}
+
 const char *nvmtl_air_nir_status_name(int status)
 {
     switch (status) {
@@ -359,6 +402,35 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         pthread_mutex_unlock(&g_loader.lock);
         set_err(err, err_len, "AIR array_ref texture descriptors are not supported at runtime (fail closed)");
         set_compile_diag(out, "AIR array_ref texture descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 14: AIR function constants stay strictly fail-closed at runtime before dlopen. */
+    if (air_ll_mentions_function_constants(ll)) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len, "AIR function constants are not supported at runtime (fail closed)");
+        set_compile_diag(out, "AIR function constants are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 14: AIR argument buffer / bindless descriptor structs stay strictly fail-closed at runtime. */
+    if (air_ll_mentions_argument_buffer(ll)) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len,
+                "AIR argument buffer / bindless descriptors are not supported at runtime (fail closed)");
+        set_compile_diag(out,
+                         "AIR argument buffer / bindless descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 14: newly lowered graphics outputs stay fail-closed if they somehow appear in a compute request. */
+    if (air_ll_mentions_unverified_gfx_outputs(ll)) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len, "AIR unverified graphics outputs are not supported at runtime (fail closed)");
+        set_compile_diag(out, "AIR unverified graphics outputs are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
 
@@ -1429,6 +1501,39 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
         set_err(err, err_len, "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
         set_gfx_diag(out,
                      "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 14: AIR function constants stay strictly fail-closed for graphics modules before dlopen. */
+    if (air_ll_mentions_function_constants(ll)) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len,
+                "AIR function constants graphics modules are not supported at runtime (fail closed)");
+        set_gfx_diag(out,
+                     "AIR function constants graphics modules are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 14: AIR argument buffer / bindless descriptor structs stay strictly fail-closed for graphics. */
+    if (air_ll_mentions_argument_buffer(ll)) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len,
+                "AIR argument buffer / bindless graphics descriptors are not supported at runtime (fail closed)");
+        set_gfx_diag(out,
+                     "AIR argument buffer / bindless graphics descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 14: clip distance / layer / viewport array outputs lowered offline are not runtime-verified yet. */
+    if (air_ll_mentions_unverified_gfx_outputs(ll)) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len,
+                "AIR unverified graphics outputs (clip distance / array index) are not supported at runtime (fail closed)");
+        set_gfx_diag(out,
+                     "AIR unverified graphics outputs (clip distance / array index) are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
 

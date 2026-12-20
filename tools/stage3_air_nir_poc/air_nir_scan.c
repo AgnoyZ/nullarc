@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "air_nir_abi.h"
+#include "air_nir_internal.h"
 
 /* ---- small utilities ------------------------------------------------------------------------------------ */
 
@@ -471,57 +472,181 @@ typedef struct {
    bool wg_fixed;
 } module_class;
 
-/* Find the metadata node line `!<id> = ...` in the module text. Returns a pointer to the text after '=', or NULL.
- * A line-oriented search is enough: LLVM prints one metadata node per line. */
-static const char *
-meta_line(const char *text, const char *id)
+/* Index every `!N = ...` definition line once (id -> value pointer/end) so the metadata graph walk is O(nodes)
+ * instead of scanning the whole module text with strstr for each visited id. */
+typedef struct {
+   uint32_t id;
+   const char *val;
+   const char *end;
+} md_entry;
+
+typedef struct {
+   md_entry *tab;
+   unsigned cap;
+   unsigned n;
+} md_index;
+
+static void
+md_index_grow(md_index *idx)
 {
-   size_t idlen = strlen(id);
-   const char *p = text;
-   while ((p = strstr(p, id)) != NULL) {
-      bool at_line_start = (p == text) || p[-1] == '\n' || p[-1] == ' ' || p[-1] == '\t';
-      if (!at_line_start) {
-         p += idlen;
+   unsigned new_cap = idx->cap ? idx->cap * 2u : 1024u;
+   md_entry *nt = calloc(new_cap, sizeof(*nt));
+   if (!nt)
+      return;
+   for (unsigned i = 0; i < idx->cap; i++) {
+      if (!idx->tab[i].val)
          continue;
-      }
-      if (p[idlen] == ' ' || p[idlen] == '\t') {
-         const char *q = p + idlen;
-         while (*q == ' ' || *q == '\t')
+      unsigned slot = (idx->tab[i].id * 2654435761u) & (new_cap - 1u);
+      while (nt[slot].val)
+         slot = (slot + 1u) & (new_cap - 1u);
+      nt[slot] = idx->tab[i];
+   }
+   free(idx->tab);
+   idx->tab = nt;
+   idx->cap = new_cap;
+}
+
+static void
+md_index_build(md_index *idx, const char *text)
+{
+   memset(idx, 0, sizeof *idx);
+   md_index_grow(idx);
+   if (!idx->tab)
+      return;
+   const char *line = text;
+   while (line && *line) {
+      const char *nl = strchr(line, '\n');
+      const char *e = nl ? nl : line + strlen(line);
+      const char *p = line;
+      while (p < e && (*p == ' ' || *p == '\t'))
+         p++;
+      if (p < e && *p == '!') {
+         const char *q = p + 1;
+         uint32_t id = 0;
+         bool digits = false;
+         while (q < e && isdigit((unsigned char)*q)) {
+            uint32_t d = (uint32_t)(*q - '0');
+            if (id > (0xFFFFFFFFu - d) / 10u) {
+               digits = false;
+               break;
+            }
+            id = id * 10u + d;
+            digits = true;
             q++;
-         if (*q == '=') {
-            q++;
-            while (*q == ' ' || *q == '\t')
+         }
+         if (digits && q < e && (*q == ' ' || *q == '\t')) {
+            while (q < e && (*q == ' ' || *q == '\t'))
                q++;
-            return q;
+            if (q < e && *q == '=') {
+               q++;
+               while (q < e && (*q == ' ' || *q == '\t'))
+                  q++;
+               if (idx->n * 2u + 1u >= idx->cap) {
+                  md_index_grow(idx);
+                  if (!idx->tab)
+                     return;
+               }
+               unsigned slot = (id * 2654435761u) & (idx->cap - 1u);
+               bool exists = false;
+               while (idx->tab[slot].val) {
+                  if (idx->tab[slot].id == id) {
+                     exists = true;
+                     break;
+                  }
+                  slot = (slot + 1u) & (idx->cap - 1u);
+               }
+               if (!exists) {
+                  idx->tab[slot].id = id;
+                  idx->tab[slot].val = q;
+                  idx->tab[slot].end = e;
+                  idx->n++;
+               }
+            }
          }
       }
-      p += idlen;
+      if (!nl)
+         break;
+      line = nl + 1;
+   }
+}
+
+static const md_entry *
+md_index_find(const md_index *idx, uint32_t id)
+{
+   if (!idx->tab || !idx->cap)
+      return NULL;
+   unsigned slot = (id * 2654435761u) & (idx->cap - 1u);
+   for (unsigned probe = 0; probe < idx->cap; probe++) {
+      const md_entry *e = &idx->tab[slot];
+      if (!e->val)
+         return NULL;
+      if (e->id == id)
+         return e;
+      slot = (slot + 1u) & (idx->cap - 1u);
    }
    return NULL;
 }
 
+static bool
+parse_meta_id(const char *s, uint32_t *out)
+{
+   if (!s || *s != '!' || !isdigit((unsigned char)s[1]))
+      return false;
+   uint32_t id = 0;
+   const char *p = s + 1;
+   while (isdigit((unsigned char)*p)) {
+      uint32_t d = (uint32_t)(*p - '0');
+      if (id > (0xFFFFFFFFu - d) / 10u)
+         return false;
+      id = id * 10u + d;
+      p++;
+   }
+   *out = id;
+   return true;
+}
+
+#define META_SEEN_SLOTS 8192u
+
+static bool
+seen_add(uint32_t seen[META_SEEN_SLOTS], uint32_t id)
+{
+   if (id == 0xFFFFFFFFu)
+      return false;
+   unsigned slot = (id * 2654435761u) & (META_SEEN_SLOTS - 1u);
+   for (unsigned probe = 0; probe < META_SEEN_SLOTS; probe++) {
+      uint32_t v = seen[slot];
+      if (v == id + 1u)
+         return false;
+      if (v == 0u) {
+         seen[slot] = id + 1u;
+         return true;
+      }
+      slot = (slot + 1u) & (META_SEEN_SLOTS - 1u);
+   }
+   return false;
+}
+
 static void
-collect_ids(const char *s, const char *end, char ids[][32], unsigned *num, unsigned max)
+collect_ids(const char *s, const char *end, uint32_t *ids, unsigned *num, unsigned max,
+            uint32_t seen[META_SEEN_SLOTS])
 {
    for (const char *p = s; p && p < end; p++) {
       if (*p != '!' || !isdigit((unsigned char)p[1]))
          continue;
-      unsigned n = 0;
-      char id[32];
-      const char *q = p;
-      while (q < end && (isdigit((unsigned char)*q) || *q == '!') && n + 1 < sizeof id)
-         id[n++] = *q++;
-      id[n] = 0;
-      if (n > 1 && *num < max) {
-         bool dup = false;
-         for (unsigned i = 0; i < *num; i++)
-            if (strcmp(ids[i], id) == 0) {
-               dup = true;
-               break;
-            }
-         if (!dup)
-            snprintf(ids[(*num)++], 32, "%s", id);
+      const char *q = p + 1;
+      uint32_t id = 0;
+      bool overflow = false;
+      while (q < end && isdigit((unsigned char)*q)) {
+         uint32_t d = (uint32_t)(*q - '0');
+         if (id > (0xFFFFFFFFu - d) / 10u) {
+            overflow = true;
+            break;
+         }
+         id = id * 10u + d;
+         q++;
       }
+      if (!overflow && *num < max && id != 0xFFFFFFFFu && seen_add(seen, id))
+         ids[(*num)++] = id;
       p = q - 1;
    }
 }
@@ -581,19 +706,19 @@ classify_module(const char *text, module_class *mc)
       bang = strchr(bang + 1, '!');
    if (!bang)
       return;
-
-   char root[32];
-   unsigned n = 0;
-   for (const char *p = bang; *p && (isdigit((unsigned char)*p) || *p == '!') && n + 1 < sizeof root; p++)
-      root[n++] = *p;
-   root[n] = 0;
-
-   const char *node = meta_line(text, root);
-   if (!node)
+   uint32_t root_id;
+   if (!parse_meta_id(bang, &root_id))
       return;
-   const char *node_end = strchr(node, '\n');
-   if (!node_end)
-      node_end = node + strlen(node);
+
+   md_index idx;
+   md_index_build(&idx, text);
+   const md_entry *root = md_index_find(&idx, root_id);
+   if (!root) {
+      free(idx.tab);
+      return;
+   }
+   const char *node = root->val;
+   const char *node_end = root->end;
 
    const char *at = memchr(node, '@', (size_t)(node_end - node));
    if (at) {
@@ -605,48 +730,38 @@ classify_module(const char *text, module_class *mc)
 
    /* Breadth-first over the ids reachable from the kernel node. Texture descriptors may sit one level down (an
     * indirect buffer's struct_type_info), so a single level would miss them. */
-   static char frontier[2][MAX_META_IDS][32];
-   static char seen[MAX_META_IDS][32];
-   unsigned num_seen = 0, num_front = 0;
-   collect_ids(node, node_end, frontier[0], &num_front, MAX_META_IDS);
+   static uint32_t frontier[2][MAX_META_IDS];
+   static uint32_t seen[META_SEEN_SLOTS];
+   memset(seen, 0, sizeof seen);
+   unsigned num_front = 0;
+   collect_ids(node, node_end, frontier[0], &num_front, MAX_META_IDS, seen);
 
    unsigned cur = 0;
    for (unsigned depth = 0; depth < 4 && num_front; depth++) {
-      static char next[MAX_META_IDS][32];
+      static uint32_t next[MAX_META_IDS];
       unsigned num_next = 0;
       for (unsigned i = 0; i < num_front; i++) {
-         bool dup = false;
-         for (unsigned k = 0; k < num_seen; k++)
-            if (strcmp(seen[k], frontier[cur][i]) == 0) {
-               dup = true;
-               break;
-            }
-         if (dup)
-            continue;
-         if (num_seen < MAX_META_IDS)
-            snprintf(seen[num_seen++], 32, "%s", frontier[cur][i]);
-
-         const char *child = meta_line(text, frontier[cur][i]);
+         const md_entry *child = md_index_find(&idx, frontier[cur][i]);
          if (!child)
             continue;
-         const char *child_end = strchr(child, '\n');
-         if (!child_end)
-            child_end = child + strlen(child);
-         if (line_has_image_resource(child))
+         const char *cval = child->val;
+         const char *cend = child->end;
+         if (line_has_image_resource(cval))
             mc->has_image_resource = true;
          unsigned wg[3];
-         if (!mc->wg_fixed && node_is_wg_size(child, wg)) {
+         if (!mc->wg_fixed && node_is_wg_size(cval, wg)) {
             mc->wg[0] = wg[0];
             mc->wg[1] = wg[1];
             mc->wg[2] = wg[2];
             mc->wg_fixed = true;
          }
-         collect_ids(child, child_end, next, &num_next, MAX_META_IDS);
+         collect_ids(cval, cend, next, &num_next, MAX_META_IDS, seen);
       }
-      memcpy(frontier[cur ^ 1], next, sizeof(char[32]) * num_next);
+      memcpy(frontier[cur ^ 1], next, sizeof(uint32_t) * num_next);
       num_front = num_next;
       cur ^= 1;
    }
+   free(idx.tab);
 }
 
 /* ---- the scan ------------------------------------------------------------------------------------------- */
@@ -672,6 +787,10 @@ typedef struct {
    double ms_compile;
    char cause[256];     /* normalised cause of the first failure, empty on success */
    char raw[512];       /* the front end's own message, for AIR_SCAN_VERBOSE */
+   /* Phase 14: deterministic front-end metadata summary (copied from the parsed shader). */
+   unsigned meta_fc_declared, meta_fc_specialized, meta_fc_required, meta_fc_optional;
+   unsigned meta_fc_unspec_required, meta_fc_unspec_optional;
+   unsigned meta_argbuf_args, meta_argbuf_tex, meta_argbuf_sampler, meta_argbuf_buffer;
 } scan_child_report;
 
 typedef struct {
@@ -698,6 +817,11 @@ typedef struct {
    histogram crash_sites_bo;
 
    double ms_compile;
+
+   /* Phase 14 metadata summary across every module whose parse succeeded. */
+   unsigned meta_fc_declared, meta_fc_specialized, meta_fc_required, meta_fc_optional;
+   unsigned meta_fc_unspec_required, meta_fc_unspec_optional;
+   unsigned meta_argbuf_args, meta_argbuf_tex, meta_argbuf_sampler, meta_argbuf_buffer;
 
    /* Set by --crash-sites: classify an ACO-stage crash by re-running the module with the G2 stderr capture
     * disabled, in a throwaway child. */
@@ -753,6 +877,16 @@ scan_one_inner(const char *text, const module_class *mc, uint32_t stage_req, boo
       return;
    }
    out->parse = 1;
+   out->meta_fc_declared = sh->fc_declared;
+   out->meta_fc_specialized = sh->fc_specialized;
+   out->meta_fc_required = sh->fc_required;
+   out->meta_fc_optional = sh->fc_optional;
+   out->meta_fc_unspec_required = sh->fc_unspecialized_required;
+   out->meta_fc_unspec_optional = sh->fc_unspecialized_optional;
+   out->meta_argbuf_args = sh->argbuf_args;
+   out->meta_argbuf_tex = sh->argbuf_tex_descriptors;
+   out->meta_argbuf_sampler = sh->argbuf_sampler_descriptors;
+   out->meta_argbuf_buffer = sh->argbuf_buffer_descriptors;
 
    out->stage = 1;
    if (stage)
@@ -964,6 +1098,18 @@ scan_one(scan_state *st, const char *path, const char *text, const module_class 
    }
 
    st->ms_compile += rep.ms_compile;
+   if (rep.parse) {
+      st->meta_fc_declared += rep.meta_fc_declared;
+      st->meta_fc_specialized += rep.meta_fc_specialized;
+      st->meta_fc_required += rep.meta_fc_required;
+      st->meta_fc_optional += rep.meta_fc_optional;
+      st->meta_fc_unspec_required += rep.meta_fc_unspec_required;
+      st->meta_fc_unspec_optional += rep.meta_fc_unspec_optional;
+      st->meta_argbuf_args += rep.meta_argbuf_args;
+      st->meta_argbuf_tex += rep.meta_argbuf_tex;
+      st->meta_argbuf_sampler += rep.meta_argbuf_sampler;
+      st->meta_argbuf_buffer += rep.meta_argbuf_buffer;
+   }
    if (getenv("AIR_SCAN_VERBOSE") && rep.rc != 0)
       fprintf(stderr, "VERBOSE rc=%d cause=%s file=%s raw=%s\n", rep.rc, rep.cause,
               getenv("AIR_SCAN_VERBOSE")[0] == '2' ? path : "-", rep.raw);
@@ -1020,7 +1166,8 @@ usage(void)
 {
    fprintf(stderr,
            "usage: air_nir_scan --dir=<path> [--limit=N] [--offset=N] [--top=30] [--buffer-only]\n"
-           "                    [--tex-only] [--allow-textures] [--graphics] [--vertex-only] [--fragment-only]\n"
+           "                    [--tex-only] [--allow-textures] [--fc-spec=<key=value;...>] [--graphics]\n"
+           "                    [--vertex-only] [--fragment-only]\n"
            "                    [--timeout=SEC] [--max-file-bytes=N] [--quiet] [--crash-sites]\n");
 }
 
@@ -1039,6 +1186,8 @@ main(int argc, char **argv)
       const char *a = argv[i];
       if (strncmp(a, "--dir=", 6) == 0)
          dir = a + 6;
+      else if (strncmp(a, "--fc-spec=", 10) == 0)
+         setenv("NULLARC_AIR_FC_SPEC", a + 10, 1);
       else if (strncmp(a, "--limit=", 8) == 0)
          limit = (unsigned)strtoul(a + 8, NULL, 10);
       else if (strncmp(a, "--offset=", 9) == 0)
@@ -1208,6 +1357,12 @@ main(int argc, char **argv)
    printf("  pass_g2_aco_zero_diag %u  (buffer_only: %u)\n", st.all_g2, st.bo_g2);
    printf("  crashes              %u  (modules that aborted the compiler; counted, not fatal)\n", st.crashes);
    printf("  scan_seconds         %.1f\n", elapsed / 1000.0);
+   printf("  metadata_fc          declared=%u specialized=%u required=%u optional=%u unspec_required=%u "
+          "unspec_optional=%u\n",
+          st.meta_fc_declared, st.meta_fc_specialized, st.meta_fc_required, st.meta_fc_optional,
+          st.meta_fc_unspec_required, st.meta_fc_unspec_optional);
+   printf("  metadata_argbuf      args=%u tex=%u sampler=%u buffer=%u\n",
+          st.meta_argbuf_args, st.meta_argbuf_tex, st.meta_argbuf_sampler, st.meta_argbuf_buffer);
    (void)shown_total;
    (void)quiet;
 

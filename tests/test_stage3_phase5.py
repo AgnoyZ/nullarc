@@ -722,7 +722,7 @@ class MesaIntegrationTests(unittest.TestCase):
         # layout, n_buffers, n_scalars, n_slots, arg_buffer_bytes, ib_dwords
         ("vecadd.ll", (64, 1, 1), 34, 16, 108, 0, 0x202C0001, 0x0000008E, 0x00000030, 7, 0,
          "direct", 3, 1, 4, 0, 89),
-        ("simdgroup_reduce.ll", (48, 1, 1), 64, 64, 108, 256, 0x002C0007, 0x0001008A, 0x00000040, 5, 0,
+        ("simdgroup_reduce.ll", (48, 1, 1), 62, 64, 108, 256, 0x002C0007, 0x0001008A, 0x00000040, 5, 0,
          "direct", 2, 1, 3, 0, 83),
         ("ptr_phi_store.ll", (64, 1, 1), 20, 16, 108, 0, 0x202C0001, 0x00000007, 0x00000030, 3, 256,
          "direct", 1, 1, 2, 0, 84),

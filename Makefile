@@ -1028,6 +1028,7 @@ stage3-air-nir-phase12-dry-run:
 .PHONY: check-stage3-air-nir-phase13 test-stage3-phase13
 check-stage3-air-nir-phase13:
 	python3 -B tests/test_stage3_phase13_tex3d_cube.py
+	python3 -B tests/test_stage3_phase14_funcconst_bindless.py
 	@echo "check-stage3-air-nir-phase13: OK (texture3d/texturecube + residual fixes + fail-closed guards, no Mesa needed)"
 
 test-stage3-phase13: check-stage3-air-nir-phase13
@@ -1040,6 +1041,39 @@ stage3-air-nir-phase13-dry-run:
 	else \
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase13_tex3d_cube.py; \
+	fi
+
+# Stage 3 Phase 14: Function Constants specialization, Argument Buffer / bindless frontend lowering & 85%+ graphics
+# coverage sprint.
+#
+#   check-stage3-air-nir-phase14     ALWAYS runs. Source/contract tests for function-constant metadata parsing
+#                                    and NULLARC_AIR_FC_SPEC folding, argument-buffer descriptor recognition and
+#                                    metadata summaries, clip_distance / layer / viewport VS outputs, unused
+#                                    texture args, runtime pre-dlopen fail-closed guards, C unit suites, MIT
+#                                    fixtures, Makefile targets and RAW privacy audit. With MESA_DIR/MESA_BUILD
+#                                    set it also builds the dylib + harness, checks nm/otool ABI, and verifies
+#                                    direct-dylib/phase1 ISA parity and runtime loader gates.
+#
+#   test-stage3-phase14              Alias for check-stage3-air-nir-phase14.
+#
+#   stage3-air-nir-phase14-dry-run   Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib + harness
+#                                    and runs the host-only Phase 14 suite. NEVER passes --live; skips cleanly
+#                                    (exit 0) when either variable is unset.
+.PHONY: check-stage3-air-nir-phase14 test-stage3-phase14
+check-stage3-air-nir-phase14:
+	python3 -B tests/test_stage3_phase14_funcconst_bindless.py
+	@echo "check-stage3-air-nir-phase14: OK (function constants + argument buffer/bindless + graphics coverage + fail-closed guards, no Mesa needed)"
+
+test-stage3-phase14: check-stage3-air-nir-phase14
+
+.PHONY: stage3-air-nir-phase14-dry-run
+stage3-air-nir-phase14-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase14-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase14_funcconst_bindless.py; \
 	fi
 
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
@@ -1390,6 +1424,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase11_tex85_gfx.py
 	python3 -B tests/test_stage3_phase12_gfx_tex2darray.py
 	python3 -B tests/test_stage3_phase13_tex3d_cube.py
+	python3 -B tests/test_stage3_phase14_funcconst_bindless.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

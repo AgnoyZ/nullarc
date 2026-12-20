@@ -29,12 +29,16 @@ define void @parser_shapes(ptr addrspace(1) noundef readonly %a, ptr addrspace(1
 entry:
   %idx = zext i32 %tid to i64
 
-  ; Address a field of the forward-referenced struct, then a wide-vector field inside it.
+  ; Address a field of the forward-referenced struct, then lanes 3 and 7 of its wide-vector field. The
+  ; <8 x float> field is still declared and laid out through the struct GEP chain (it is a scratch blob, not
+  ; a NIR value); the two lanes used below are loaded as scalars so this no-scratch probe fixture keeps
+  ; scratch_bytes_per_wave = 0 on the wide-vector-blob lowering.
   %hp = getelementptr inbounds %struct.header, ptr addrspace(1) %a, i64 0
   %ip = getelementptr inbounds %struct.header, ptr addrspace(1) %hp, i64 0, i32 1, i64 0, i32 1
-  %wv = load <8 x float>, ptr addrspace(1) %ip, align 4
-  %w0 = extractelement <8 x float> %wv, i64 3
-  %w1 = extractelement <8 x float> %wv, i64 7
+  %ip3 = getelementptr inbounds float, ptr addrspace(1) %ip, i64 3
+  %ip7 = getelementptr inbounds float, ptr addrspace(1) %ip, i64 7
+  %w0 = load float, ptr addrspace(1) %ip3, align 4
+  %w1 = load float, ptr addrspace(1) %ip7, align 4
   %ws = fadd float %w0, %w1
 
   ; A pointer-valued select: both arms are buffer addresses in the same space.

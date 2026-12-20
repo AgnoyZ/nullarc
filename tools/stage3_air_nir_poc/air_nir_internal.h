@@ -66,6 +66,8 @@ typedef enum {
    AIR_ARG_SAMPLE_MASK_IN,    /* air.sample_mask_in -> load_sample_mask_in */
    AIR_ARG_VERTEX_INPUT,      /* air.vertex_input (Phase 12): VS stage_in via a 16-byte descriptor table */
    AIR_ARG_UNSUPPORTED,       /* a recognised AIR argument kind this front end does not implement */
+   AIR_ARG_TEXTURE_UNUSED,    /* Phase 14: texture/sampler descriptor marked !"air.arg_unused" (no binding slot) */
+   AIR_ARG_FRAG_COLOR_IN,     /* Phase 14: !air.fragment air.render_target input (framebuffer fetch; offline zero) */
 } air_arg_kind;
 
 typedef enum {
@@ -76,6 +78,24 @@ typedef enum {
 
 #define AIR_NIR_MAX_STAGE_OUTPUTS 32
 
+/* Phase 14: declared AIR function constants recorded from !air.function_constants. The front end parses the
+ * metadata into this table, resolves optional offline specializations (NULLARC_AIR_FC_SPEC), materialises
+ * optional unspecialized constants as zero (Metal §5.8: is_function_constant_defined -> false) and keeps
+ * unspecialized required constants fail-closed on any load or is_function_constant_defined query. */
+#define AIR_NIR_MAX_FC 512
+
+typedef struct {
+   char global_name[128];
+   char type_name[32];
+   char display_name[64];
+   long location;
+   unsigned size;
+   bool required;
+   bool specialized;
+   bool is_defined;           /* specialized OR optional-unspecialized (false for optional unless specialized) */
+   uint8_t value[32];
+} air_fc_meta;
+
 typedef enum {
    AIR_OUT_POSITION = 0,      /* VS [[position]] -> VARYING_SLOT_POS */
    AIR_OUT_VARYING,           /* VS user varying -> VARYING_SLOT_VAR0 + varying_idx */
@@ -83,6 +103,9 @@ typedef enum {
    AIR_OUT_POINT_SIZE,        /* VS [[point_size]] -> VARYING_SLOT_PSIZ */
    AIR_OUT_DEPTH,             /* PS [[depth(any)]] -> FRAG_RESULT_DEPTH (MRTZ export) */
    AIR_OUT_SAMPLE_MASK,       /* PS [[sample_mask]] -> FRAG_RESULT_SAMPLE_MASK (MRTZ export) */
+   AIR_OUT_CLIP_DISTANCE,     /* VS [[clip_distance]] -> VARYING_SLOT_CLIP_DIST0/1 component */
+   AIR_OUT_LAYER,             /* VS [[render_target_array_index]] -> VARYING_SLOT_LAYER */
+   AIR_OUT_VIEWPORT,          /* VS [[viewport_array_index]] -> VARYING_SLOT_VIEWPORT */
    AIR_OUT_UNSUPPORTED,
 } air_out_kind;
 
@@ -90,6 +113,7 @@ typedef struct {
    air_out_kind kind;
    unsigned varying_idx;      /* 0..15 for AIR_OUT_VARYING */
    unsigned rt_index;         /* 0 for AIR_OUT_COLOR0 */
+   unsigned clip_index;       /* 0..7 for AIR_OUT_CLIP_DISTANCE */
    unsigned components;       /* 1..4 */
    unsigned bits;             /* 16 or 32 */
    char type_name[64];
@@ -120,6 +144,14 @@ typedef struct {
    air_interp_mode interp_mode;
    /* Phase 12 vertex input metadata: Metal attribute location (0..31). */
    unsigned input_location;
+   /* Phase 14: AIR argument-buffer descriptor metadata (addrspace(1)/(2) struct containing texture/sampler/
+    * buffer descriptor fields). The struct itself stays a plain buffer BDA; these counters make the lowering and
+    * deterministic diagnostics explicit. */
+   bool is_arg_unused;        /* !"air.arg_unused" on the descriptor node */
+   bool is_argument_buffer;
+   unsigned num_tex_descriptors;
+   unsigned num_sampler_descriptors;
+   unsigned num_buffer_descriptors;
    char type_name[64];
    char arg_name[64];
 } air_arg_meta;
@@ -174,6 +206,11 @@ struct air_nir_shader {
    bool vs_needs_instance_id;
    bool vs_has_attr_ring;
    struct ac_arg attr_ring_arg;     /* VS USER_DATA: 4-dword GFX11 attribute-ring V# */
+   /* Phase 14 VS special outputs: exported clip-distance mask (up to 8 clip distances), layer and viewport. */
+   uint8_t vs_clipdist_mask;
+   unsigned vs_clipdist_count;
+   bool vs_has_layer;
+   bool vs_has_viewport;
    /* Phase 12 VS vertex inputs: a 2-dw USER_DATA BDA to a 32-entry x 16-byte table indexed by
     * Metal attribute location. Each entry is { u64 buffer_va; u32 stride; u32 offset; }. */
    bool vs_has_vertex_inputs;
@@ -196,6 +233,20 @@ struct air_nir_shader {
    bool ps_uses_sample_mask_in;
    bool ps_uses_persp_center;
    bool ps_uses_linear_center;
+
+   /* Phase 14: deterministic metadata summary counters (function constants & argument buffers). */
+   bool has_function_constants;
+   unsigned fc_declared;
+   unsigned fc_specialized;
+   unsigned fc_required;
+   unsigned fc_optional;
+   unsigned fc_unspecialized_required;
+   unsigned fc_unspecialized_optional;
+   bool has_argument_buffers;
+   unsigned argbuf_args;
+   unsigned argbuf_tex_descriptors;
+   unsigned argbuf_sampler_descriptors;
+   unsigned argbuf_buffer_descriptors;
 
    char entry_name[128];
 
@@ -233,6 +284,10 @@ void air_nir_err(char *err, size_t err_len, const char *fmt, ...)
 int air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
                   void (*validate)(nir_shader *, const char *, void *), void *validate_data,
                   char *err, size_t err_len);
+
+/* Phase 14: deterministic single-line metadata summary for scan/compiler diagnostics (never prints shader
+ * text or symbol names; counts only). Always null-terminates when len > 0. */
+void air_nir_metadata_summary(const air_nir_shader *sh, char *buf, size_t len);
 
 #ifdef __cplusplus
 }

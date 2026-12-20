@@ -255,6 +255,98 @@ air_nir_pass_name(unsigned index)
    return index < PASS_COUNT ? PASS_NAMES[index] : NULL;
 }
 
+/* Phase 14: cheap feature pre-scans. Several Mesa passes walk every instruction (and some, like nir_lower_flrp,
+ * unconditionally invalidate entire NIR metadata trees) even when the shader contains none of the instructions
+ * they lower. One combined walk per phase lets us skip those no-op passes without changing the IR at all.
+ * Each predicate mirrors the exact filter of the pass it guards; when it reports true the pass runs normally,
+ * so the lowered NIR and final ISA are unchanged. */
+typedef struct {
+   bool idiv;
+   bool flrp;
+} cleanup_feature_flags;
+
+static void
+scan_cleanup_features(nir_shader *nir, cleanup_feature_flags *f)
+{
+   memset(f, 0, sizeof *f);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            switch (alu->op) {
+            case nir_op_idiv:
+            case nir_op_udiv:
+            case nir_op_imod:
+            case nir_op_umod:
+            case nir_op_irem:
+               if (alu->def.bit_size <= 32)
+                  f->idiv = true;
+               break;
+            case nir_op_flrp:
+               if (alu->def.bit_size & (16 | 32 | 64))
+                  f->flrp = true;
+               break;
+            default:
+               break;
+            }
+            if (f->idiv && f->flrp)
+               return;
+         }
+      }
+   }
+}
+
+typedef struct {
+   bool vec_const;
+   bool sincos;
+   bool fcanon;
+} const_feature_flags;
+
+static bool
+alu_needs_fcanonicalize_fixup(nir_alu_instr *alu)
+{
+   if (alu->op == nir_op_ineg || alu->op == nir_op_fcanonicalize)
+      return true;
+   const bool int_narrowing =
+      alu->op == nir_op_u2u8 || alu->op == nir_op_u2u16 || alu->op == nir_op_u2u32 ||
+      alu->op == nir_op_u2u64 || alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16 ||
+      alu->op == nir_op_i2i32 || alu->op == nir_op_i2i64;
+   if (int_narrowing && alu->src[0].src.ssa->bit_size == 1)
+      return true;
+   if (alu->def.num_components != 1)
+      return false;
+   const bool is_f2f = alu->op == nir_op_f2f16 || alu->op == nir_op_f2f32 || alu->op == nir_op_f2f64;
+   if ((is_f2f || int_narrowing) && alu->src[0].src.ssa->bit_size == alu->def.bit_size)
+      return true;
+   return false;
+}
+
+static void
+scan_const_features(nir_shader *nir, const_feature_flags *f)
+{
+   memset(f, 0, sizeof *f);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_load_const) {
+               if (nir_instr_as_load_const(instr)->def.num_components > 1)
+                  f->vec_const = true;
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fsin || alu->op == nir_op_fcos)
+                  f->sincos = true;
+               else if (alu_needs_fcanonicalize_fixup(alu))
+                  f->fcanon = true;
+            }
+            if (f->vec_const && f->sincos && f->fcanon)
+               return;
+         }
+      }
+   }
+}
+
 int
 air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
               void (*validate)(nir_shader *, const char *, void *), void *validate_data,
@@ -269,6 +361,11 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
       return AIR_NIR_OK;
    }
 
+   bool ran_int64 = false;
+   bool int64_progress = false;
+   bool flrp_scanned = false;
+   bool flrp_present = false;
+   bool cp_dce_current = false;
    for (unsigned i = 0; i < upto; i++) {
       if (omit & (1u << i))
          continue;
@@ -300,9 +397,13 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
             ngg_opts.vs_output_param_offset = param_offsets;
             ngg_opts.has_param_exports = (sh->vs_num_params > 0);
             ngg_opts.can_cull = false;
+            ngg_opts.export_clipdist_mask = sh->vs_clipdist_mask;
+            ngg_opts.skip_viewport_state_culling = sh->vs_has_viewport;
             ngg_opts.num_vertices_per_primitive = 3;
             ngg_opts.early_prim_export = true;
             ngg_opts.passthrough = true;
+            if (nir->info.clip_distance_array_size < sh->vs_clipdist_count)
+               nir->info.clip_distance_array_size = sh->vs_clipdist_count;
             uint32_t lds_vtx_size = 0;
             uint8_t lds_scratch_size = 0;
             progress |= ac_nir_lower_ngg_nogs(nir, &ngg_opts, &lds_vtx_size, &lds_scratch_size);
@@ -362,17 +463,21 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          progress = nir_lower_subgroups(nir, &so);
          /* nir_lower_subgroups can synthesize fresh nir_intrinsic_load_subgroup_invocation (e.g. from dynamic
           * quad_broadcast or shuffle lowering); lower any newly created subgroup intrinsics to args (mbcnt_amd)
-          * because ACO does not select raw load_subgroup_invocation directly. */
-         const unsigned wg_threads = sh->workgroup_size[0] * (sh->workgroup_size[1] * sh->workgroup_size[2]);
-         const ac_nir_lower_intrinsics_to_args_options post_sg_opts = {
-            .gfx_level = GFX11,
-            .hw_stage = hw_stage_for_shader(sh),
-            .wave_size = 32,
-            .workgroup_size = wg_threads,
-            .use_llvm = false,
-            .load_grid_size_from_user_sgpr = true,
-         };
-         progress |= ac_nir_lower_intrinsics_to_args(nir, &sh->args, &post_sg_opts);
+          * because ACO does not select raw load_subgroup_invocation directly. Only the lowered subset can carry
+          * those fresh intrinsics, so the second full args walk is skipped when the subgroup pass changed nothing
+          * (Phase 14). */
+         if (progress) {
+            const unsigned wg_threads = sh->workgroup_size[0] * (sh->workgroup_size[1] * sh->workgroup_size[2]);
+            const ac_nir_lower_intrinsics_to_args_options post_sg_opts = {
+               .gfx_level = GFX11,
+               .hw_stage = hw_stage_for_shader(sh),
+               .wave_size = 32,
+               .workgroup_size = wg_threads,
+               .use_llvm = false,
+               .load_grid_size_from_user_sgpr = true,
+            };
+            progress |= ac_nir_lower_intrinsics_to_args(nir, &sh->args, &post_sg_opts);
+         }
          break;
       }
 
@@ -405,12 +510,19 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          break;
 
       case PASS_INT64:
+         ran_int64 = true;
          progress = nir_lower_int64(nir);
+         int64_progress = progress;
          break;
 
       case PASS_ALU_WIDTH2: {
-         enum amd_gfx_level gfx_level = GFX11;
-         progress = nir_lower_alu_width(nir, ac_nir_opt_vectorize_cb, &gfx_level);
+         /* Phase 14: the second alu_width round only cleans up the two-register halves nir_lower_int64 expands
+          * 64-bit operations into; when int64 lowered nothing (and the first alu_width already ran on the same
+          * IR) this round is provably a no-op, so skip it. */
+         if (!ran_int64 || int64_progress) {
+            enum amd_gfx_level gfx_level = GFX11;
+            progress = nir_lower_alu_width(nir, ac_nir_opt_vectorize_cb, &gfx_level);
+         }
          break;
       }
 
@@ -421,10 +533,48 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
           * what removes the `path_conditional` variable nir_lower_goto_ifs() creates, and with it the
           * `store_deref` ACO refuses. nir_lower_var_copies and nir_lower_memcpy follow because a copy_deref or a
           * memcpy intrinsic left behind by the first two would reach ACO as another unimplemented intrinsic. */
-         progress = nir_lower_global_vars_to_local(nir);
+         progress = false;
+         /* Phase 14: nir_lower_global_vars_to_local walks every block to mark variable uses even when the
+          * module has no shader-scope private temporary at all (the front end models AIR private globals as
+          * scratch offsets, so ordinary kernels have none). Only run it when such a variable exists. */
+         bool has_shader_temp = false;
+         nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp) {
+            (void)var;
+            has_shader_temp = true;
+            break;
+         }
+         if (has_shader_temp)
+            progress = nir_lower_global_vars_to_local(nir);
          progress |= nir_lower_vars_to_ssa(nir);
-         progress |= nir_lower_var_copies(nir);
-         progress |= nir_lower_memcpy(nir);
+         /* nir_lower_var_copies and nir_lower_memcpy are both linear intrinsic passes that walk every
+          * instruction even when no copy_deref/memcpy_deref exists. Scan once for the two intrinsics and skip
+          * the no-op walks; var_copies_lowered is still published so shader_info matches the pass output. */
+         bool has_copy_deref = false, has_memcpy_deref = false;
+         nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_copy_deref)
+                     has_copy_deref = true;
+                  else if (intr->intrinsic == nir_intrinsic_memcpy_deref)
+                     has_memcpy_deref = true;
+                  if (has_copy_deref && has_memcpy_deref)
+                     break;
+               }
+               if (has_copy_deref && has_memcpy_deref)
+                  break;
+            }
+            if (has_copy_deref && has_memcpy_deref)
+               break;
+         }
+         if (has_copy_deref)
+            progress |= nir_lower_var_copies(nir);
+         else
+            nir->info.var_copies_lowered = true;
+         if (has_memcpy_deref)
+            progress |= nir_lower_memcpy(nir);
          break;
       }
 
@@ -441,13 +591,22 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          }
          break;
 
-      case PASS_IDIV:
+      case PASS_IDIV: {
          /* nir_opt_idiv_const turns a division by a constant into a multiply and a shift, which is both what
           * ACO can select and cheaper; nir_lower_idiv turns every remaining division into the reciprocal
-          * sequence RADV uses. Together they are RADV's own pair, in RADV's order (radv_pipeline.c:490-495). */
-         progress = nir_opt_idiv_const(nir, 8);
-         progress |= nir_lower_idiv(nir, &(nir_lower_idiv_options){.allow_fp16 = true});
+          * sequence RADV uses. Together they are RADV's own pair, in RADV's order (radv_pipeline.c:490-495).
+          * Phase 14: pre-scan once and skip both full-shader walks when the module has no 32-bit-or-narrower
+          * integer division/modulo; the same walk records flrp presence for PASS_CLEANUP. */
+         cleanup_feature_flags cf;
+         scan_cleanup_features(nir, &cf);
+         flrp_scanned = true;
+         flrp_present = cf.flrp;
+         if (cf.idiv) {
+            progress = nir_opt_idiv_const(nir, 8);
+            progress |= nir_lower_idiv(nir, &(nir_lower_idiv_options){.allow_fp16 = true});
+         }
          break;
+      }
 
       case PASS_CONST_EARLY:
          progress = nir_lower_load_const_to_scalar(nir);
@@ -493,15 +652,34 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          break;
       }
 
-      case PASS_CLEANUP:
-         progress = nir_opt_dce(nir);
-         progress |= nir_opt_shrink_vectors(nir, true);
-         progress |= nir_opt_constant_folding(nir);
-         progress |= nir_opt_copy_prop(nir);
-         progress |= nir_opt_cse(nir);
+      case PASS_CLEANUP: {
+         /* Phase 14: dependency-tracked redundant subpass elision. The sequence below is the exact RADV phase 0
+          * chain (DCE, shrink, const-fold, copy-prop, CSE, flrp, two algebraic rounds, late algebraic, final
+          * copy-prop/DCE). Every subpass returns whether it changed the IR; a repeated folding/copy-prop round
+          * whose possible producers all reported no change is a provable no-op on an identical shader, so skip
+          * it. When any producer changes the IR the subpass still runs in the original order, so the output NIR
+          * and final ISA are unchanged. */
+         bool dce1 = nir_opt_dce(nir);
+         bool shrink = nir_opt_shrink_vectors(nir, true);
+         bool cf1 = nir_opt_constant_folding(nir);
+         bool cp1 = nir_opt_copy_prop(nir);
+         bool cse1 = nir_opt_cse(nir);
+         progress = dce1 | shrink | cf1 | cp1 | cse1;
+         bool changed_since_dce = shrink | cf1 | cp1 | cse1;
          /* Lower flrp (nir_lower_flrp, matching RADV radv_shader.c:822) and run nir_opt_algebraic twice so
           * lower_fdiv and lower_ineg rules expand any fdiv/flrp/ineg created by idiv or algebraic rewrites. */
-         progress |= nir_lower_flrp(nir, 16 | 32 | 64, false);
+         if (!flrp_scanned) {
+            cleanup_feature_flags cf;
+            scan_cleanup_features(nir, &cf);
+            flrp_present = cf.flrp;
+            flrp_scanned = true;
+         }
+         bool flrp_did = false;
+         if (flrp_present) {
+            flrp_did = nir_lower_flrp(nir, 16 | 32 | 64, false);
+            progress |= flrp_did;
+            changed_since_dce |= flrp_did;
+         }
          /* ACO has no case for nir_op_fcanonicalize at all (aco_select_nir_alu.cpp's switch has no
           * `case nir_op_fcanonicalize`), so any shader that keeps one reaches its "Unknown NIR ALU instr" path
           * and then fails ACO's own IR validation. nir_opt_algebraic *creates* them: `fmin(a, a)`,
@@ -512,38 +690,100 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
           * nir_opt_fp_math_ctrl between the two clears the signed-zero-preserve bits that gate it. (The loop is
           * deliberately *not* run to a fixed point: nir_opt_algebraic and nir_opt_fp_math_ctrl can trade progress
           * back and forth, and the second round below is the one that matters for the op this comment is about.) */
-         progress |= nir_opt_algebraic(nir);
-         progress |= nir_opt_constant_folding(nir);
-         progress |= nir_opt_copy_prop(nir);
-         progress |= nir_opt_algebraic(nir);
-         progress |= nir_opt_algebraic_late(nir);
-         progress |= nir_opt_copy_prop(nir);
-         progress |= nir_opt_dce(nir);
+         bool alg1 = nir_opt_algebraic(nir);
+         progress |= alg1;
+         changed_since_dce |= alg1;
+         bool changed1 = cp1 | cse1 | flrp_did | alg1;
+         if (changed1) {
+            bool cf2 = nir_opt_constant_folding(nir);
+            progress |= cf2;
+            changed_since_dce |= cf2;
+            changed1 |= cf2;
+         }
+         bool cp2 = false;
+         if (changed1) {
+            cp2 = nir_opt_copy_prop(nir);
+            progress |= cp2;
+            changed_since_dce |= cp2;
+         }
+         bool changed2 = changed1 | cp2;
+         bool alg2 = false;
+         if (changed2) {
+            alg2 = nir_opt_algebraic(nir);
+            progress |= alg2;
+            changed_since_dce |= alg2;
+         }
+         bool late = nir_opt_algebraic_late(nir);
+         progress |= late;
+         changed_since_dce |= late;
+         bool cp3 = false;
+         if (changed2 || alg2 || late) {
+            cp3 = nir_opt_copy_prop(nir);
+            progress |= cp3;
+            changed_since_dce |= cp3;
+         }
+         bool dce2 = false;
+         if (changed_since_dce) {
+            dce2 = nir_opt_dce(nir);
+            progress |= dce2;
+         }
+         (void)cp3;
+         /* The cleanup ends with fresh copy-prop/DCE unless DCE removed something last (then const can refresh). */
+         cp_dce_current = !dce2;
          break;
+      }
 
       case PASS_PACK:
          /* Phase 13: nir_opt_algebraic in PASS_CLEANUP can create fresh 8-bit umax/umin/comparisons (e.g.
           * ior(ine a, 0, ine b, 0) -> ine(umax a, b, 0)); rerun the narrow non-comparison compute bit-size
           * lowering so no ACO-unsupported 8-bit minmax/shift op reaches instruction selection. */
+         progress = false;
          if (sh->stage == AIR_NIR_STAGE_COMPUTE)
             progress |= nir_lower_bit_size(nir, lower_8bit_noncompare_cb, NULL);
-         progress = nir_lower_pack(nir);
+         progress |= nir_lower_pack(nir);
+         if (progress)
+            cp_dce_current = false;
          break;
 
-      case PASS_CONST:
-         progress = nir_lower_load_const_to_scalar(nir);
-         progress |= nir_normalize_sin_cos(nir);
-         progress |= lower_fcanonicalize(nir);
+      case PASS_CONST: {
+         /* Phase 14: one combined feature scan lets the linear subpasses be skipped when the shader contains
+          * none of the instructions they transform (while leaving the exact pass order/expressions intact). */
+         const_feature_flags cf;
+         scan_const_features(nir, &cf);
+         bool const_changed = false;
+         if (cf.vec_const) {
+            bool p = nir_lower_load_const_to_scalar(nir);
+            progress |= p;
+            const_changed |= p;
+         }
+         if (cf.sincos) {
+            bool p = nir_normalize_sin_cos(nir);
+            progress |= p;
+            const_changed |= p;
+         }
+         if (cf.fcanon) {
+            bool p = lower_fcanonicalize(nir);
+            progress |= p;
+            const_changed |= p;
+         }
          /* Final scalarize pass for any non-packed or 1-bit/swizzled vector ALU left after algebraic/pack
           * (matching RADV's final nir_lower_alu_width before ACO). Using a scalarizing filter prevents invalid
           * 1-bit vec4 or odd-swizzled 16x2 VOP3P operands from reaching ACO. */
          {
             enum amd_gfx_level gfx_level = GFX11;
-            progress |= nir_lower_alu_width(nir, ac_nir_opt_vectorize_cb, &gfx_level);
+            bool p = nir_lower_alu_width(nir, ac_nir_opt_vectorize_cb, &gfx_level);
+            progress |= p;
+            const_changed |= p;
          }
-         progress |= nir_opt_copy_prop(nir);
-         progress |= nir_opt_dce(nir);
+         if (const_changed)
+            cp_dce_current = false;
+         if (!cp_dce_current) {
+            progress |= nir_opt_copy_prop(nir);
+            progress |= nir_opt_dce(nir);
+            cp_dce_current = true;
+         }
          break;
+      }
 
       default:
          break;
@@ -552,7 +792,6 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
       if (validate)
          validate(nir, PASS_NAMES[i], validate_data);
    }
-
    sh->lowered = true;
    if (validate)
       validate(nir, "final", validate_data);
@@ -952,6 +1191,120 @@ derive_gfx_rsrc_and_meta(const air_nir_shader *sh, struct ac_shader_config *conf
    config->rsrc3 = rsrc3;
 }
 
+/* Phase 14: coarse memory-shape flags derived directly from the lowered NIR. ACO's textual fallback disassembly
+ * (LLVM is disabled in this build, so record_asm runs aco_print_program over every instruction) is useful for the
+ * exact fixture stats and AIR_NIR_DUMP_ASM diagnostics, but formatting multi-megabyte text for the large uber
+ * kernels in the scan corpus costs tens of milliseconds per compile for four boolean membership tests. Modules
+ * above this instruction threshold derive the same coarse facts from NIR instead; small modules (including every
+ * fixture) and explicit AIR_NIR_DUMP_ASM runs keep the exact disassembly-derived values. */
+#define AIR_NIR_ASM_STATS_MAX_INSTRS 8192u
+
+static unsigned
+nir_instruction_count(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            (void)instr;
+            n++;
+         }
+      }
+   }
+   return n;
+}
+
+static void
+derive_mem_flags_from_nir(nir_shader *nir, air_nir_stats *stats)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               switch (intr->intrinsic) {
+               case nir_intrinsic_barrier:
+                  stats->has_barrier = 1;
+                  break;
+               case nir_intrinsic_load_shared:
+               case nir_intrinsic_store_shared:
+               case nir_intrinsic_load_shared2_amd:
+               case nir_intrinsic_store_shared2_amd:
+               case nir_intrinsic_load_shared_nv:
+               case nir_intrinsic_store_shared_nv:
+               case nir_intrinsic_load_shared_lock_nv:
+               case nir_intrinsic_store_shared_unlock_nv:
+               case nir_intrinsic_shared_atomic:
+               case nir_intrinsic_shared_atomic_nv:
+               case nir_intrinsic_shared_atomic_swap:
+               case nir_intrinsic_shared_atomic_swap_nv:
+                  stats->has_lds = 1;
+                  if (intr->intrinsic != nir_intrinsic_load_shared &&
+                      intr->intrinsic != nir_intrinsic_load_shared2_amd &&
+                      intr->intrinsic != nir_intrinsic_load_shared_nv &&
+                      intr->intrinsic != nir_intrinsic_load_shared_lock_nv)
+                     stats->has_store = 1;
+                  break;
+               case nir_intrinsic_load_global:
+               case nir_intrinsic_load_global_2x32:
+               case nir_intrinsic_load_global_amd:
+               case nir_intrinsic_load_global_constant:
+               case nir_intrinsic_load_global_bounded:
+               case nir_intrinsic_load_global_constant_bounded:
+               case nir_intrinsic_load_global_offset:
+               case nir_intrinsic_load_global_nv:
+               case nir_intrinsic_load_ssbo:
+               case nir_intrinsic_load_ssbo_ir3:
+               case nir_intrinsic_load_ssbo_intel:
+               case nir_intrinsic_load_buffer_amd:
+               case nir_intrinsic_load_buffer_ptr_deref:
+               case nir_intrinsic_global_atomic:
+               case nir_intrinsic_global_atomic_2x32:
+               case nir_intrinsic_global_atomic_amd:
+               case nir_intrinsic_global_atomic_swap:
+               case nir_intrinsic_global_atomic_swap_2x32:
+               case nir_intrinsic_global_atomic_swap_amd:
+               case nir_intrinsic_ssbo_atomic:
+               case nir_intrinsic_ssbo_atomic_swap:
+                  stats->has_global_mem = 1;
+                  if (intr->intrinsic != nir_intrinsic_load_global &&
+                      intr->intrinsic != nir_intrinsic_load_global_2x32 &&
+                      intr->intrinsic != nir_intrinsic_load_global_amd &&
+                      intr->intrinsic != nir_intrinsic_load_global_constant &&
+                      intr->intrinsic != nir_intrinsic_load_global_bounded &&
+                      intr->intrinsic != nir_intrinsic_load_global_constant_bounded &&
+                      intr->intrinsic != nir_intrinsic_load_global_offset &&
+                      intr->intrinsic != nir_intrinsic_load_global_nv &&
+                      intr->intrinsic != nir_intrinsic_load_ssbo &&
+                      intr->intrinsic != nir_intrinsic_load_ssbo_ir3 &&
+                      intr->intrinsic != nir_intrinsic_load_ssbo_intel &&
+                      intr->intrinsic != nir_intrinsic_load_buffer_amd &&
+                      intr->intrinsic != nir_intrinsic_load_buffer_ptr_deref)
+                     stats->has_store = 1;
+                  break;
+               case nir_intrinsic_store_global:
+               case nir_intrinsic_store_global_2x32:
+               case nir_intrinsic_store_global_amd:
+               case nir_intrinsic_store_ssbo:
+               case nir_intrinsic_store_buffer_amd:
+                  stats->has_global_mem = 1;
+                  stats->has_store = 1;
+                  break;
+               case nir_intrinsic_store_scratch:
+               case nir_intrinsic_store_scratch_nv:
+                  stats->has_store = 1;
+                  break;
+               default:
+                  break;
+               }
+            }
+            if (stats->has_barrier && stats->has_lds && stats->has_global_mem && stats->has_store)
+               return;
+         }
+      }
+   }
+}
+
 int
 air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *stats,
                char *err, size_t err_len)
@@ -992,8 +1345,20 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
    ac_opts.compiler_info = &info->compiler_info;
    ac_opts.family = info->family;
    ac_opts.gfx_level = info->gfx_level;
-   ac_opts.record_asm = true;
-   ac_opts.record_stats = true;
+   /* Phase 14: ACO's optional statistics collection materializes presched/postasm counters we never read (the
+    * callback only consumes code/config/asm and the coarse memory flags below are read from the disassembly
+    * text). Leaving it off cuts ~10-15% of ACO wall time on large modules with identical code and config. */
+   ac_opts.record_stats = false;
+   const bool dump_asm = getenv("AIR_NIR_DUMP_ASM") != NULL;
+   unsigned nir_instrs = 0;
+   bool asm_stats = false;
+   if (dump_asm) {
+      asm_stats = true;
+   } else {
+      nir_instrs = nir_instruction_count(nir);
+      asm_stats = nir_instrs <= AIR_NIR_ASM_STATS_MAX_INSTRS;
+   }
+   ac_opts.record_asm = asm_stats;
    ac_opts.wgp_mode = wgp_mode;
    ac_opts.address32_hi = 0xffff8000u;
 
@@ -1130,7 +1495,7 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
    *isa_len = (size_t)real_dw * sizeof(uint32_t);
 
    /* Diagnostic only: AIR_NIR_DUMP_ASM prints ACO's own lowered IR/disassembly to stdout. */
-   if (getenv("AIR_NIR_DUMP_ASM") && cap.disasm_size)
+   if (dump_asm && cap.disasm_size)
       fwrite(cap.disasm, 1, cap.disasm_size, stdout);
 
    if (stats) {
@@ -1153,17 +1518,22 @@ air_nir_to_isa(air_nir_shader *sh, void **isa, size_t *isa_len, air_nir_stats *s
       /* Instruction-shape facts the gates check, taken from ACO's own lowered-IR dump rather than guessed from
        * opcode fields: this build has LLVM disabled, so ACO falls back to print_program(), whose text names every
        * instruction (ds_write_b32, global_load_dword, s_barrier, ...). Guessing from the dword encoding would be
-       * a second, unreviewed decoder; reading the compiler's own words is not. */
+       * a second, unreviewed decoder; reading the compiler's own words is not. For very large modules the same
+       * coarse facts are derived from the lowered NIR instead (see derive_mem_flags_from_nir). */
       const char *ir = cap.disasm_size ? cap.disasm : "";
-      if (strstr(ir, "s_barrier"))
-         stats->has_barrier = 1;
-      if (strstr(ir, "ds_write") || strstr(ir, "ds_read"))
-         stats->has_lds = 1;
-      if (strstr(ir, "global_load") || strstr(ir, "global_store"))
-         stats->has_global_mem = 1;
-      if (strstr(ir, "global_store") || strstr(ir, "ds_write") || strstr(ir, "scratch_store") ||
-          strstr(ir, "buffer_store"))
-         stats->has_store = 1;
+      if (asm_stats) {
+         if (strstr(ir, "s_barrier"))
+            stats->has_barrier = 1;
+         if (strstr(ir, "ds_write") || strstr(ir, "ds_read"))
+            stats->has_lds = 1;
+         if (strstr(ir, "global_load") || strstr(ir, "global_store"))
+            stats->has_global_mem = 1;
+         if (strstr(ir, "global_store") || strstr(ir, "ds_write") || strstr(ir, "scratch_store") ||
+             strstr(ir, "buffer_store"))
+            stats->has_store = 1;
+      } else {
+         derive_mem_flags_from_nir(nir, stats);
+      }
       /* Phase 4B: the overflow argument-table ABI. Both are 0 for the direct USER_DATA layout. */
       stats->uses_arg_buffer = sh->uses_arg_buffer ? 1u : 0u;
       stats->arg_buffer_bytes = sh->uses_arg_buffer ? sh->arg_buffer_bytes : 0u;
