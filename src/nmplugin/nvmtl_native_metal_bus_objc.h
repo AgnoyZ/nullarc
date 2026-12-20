@@ -110,6 +110,17 @@ typedef enum {
     NVMTL_NATIVE_BUS_OBJC_GATE_REJECT = 2       /* fail closed: invalid, unsupported under strict, or quarantined */
 } nvmtl_native_bus_objc_gate;
 
+/* Where the production bridge obtains its borrowed PhxBringup ('N48N') connection. */
+typedef enum {
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE = 0,
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED = 1,   /* nvmtl_ss_connection() (RADV's adopted N48N client) */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_EXPLICIT_BORROWED = 2,
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT = 3       /* offline injected nvmtl_phx_iokit_ops */
+} nvmtl_native_bus_objc_transport_source;
+
+/* Session token: the ObjC command-buffer / heap / event / fence object pointer. Opaque to this header. */
+typedef void *nvmtl_native_bus_objc_token;
+
 typedef struct {
     int  verdict;      /* numeric mirror of nvmtl_native_route_verdict */
     int  reason;       /* numeric mirror of nvmtl_native_route_reason */
@@ -125,10 +136,16 @@ typedef struct {
     int      strict_fail_closed;
     int      shadow_diff;
     int      quarantined;
+    int      transport_source;        /* nvmtl_native_bus_objc_transport_source */
+    int      takeover_enabled;        /* NVMTL_NATIVE_BUS_TAKEOVER=1 */
     uint64_t routing_calls;
     uint64_t routing_native_ok;
     uint64_t routing_fallbacks;
     uint64_t routing_rejects;
+    uint64_t transport_failures;
+    uint64_t sessions_opened;
+    uint64_t sessions_committed;
+    uint64_t sessions_discarded;
     char     cache_dir[NVMTL_NATIVE_BUS_OBJC_CACHE_DIR_MAX];
 } nvmtl_native_bus_objc_diag;
 
@@ -215,6 +232,114 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_gate_argbuf(int supported, int 
 nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_gate_funcconst(int supported, int valid,
                                                                 int reason_hint, int32_t detail,
                                                                 nvmtl_native_bus_objc_decision *out_decision);
+
+/* ---- Production transport wiring (nvmtl_native_metal_bus_objc.c) ----------------------------------------------
+ *
+ * Wires a borrowed PhxBringup ('N48N') transport into the unified bus. Only does anything when NVMTL_BACKEND=native.
+ * The RADV_BORROWED source uses the connection RADV already adopted (nvmtl_ss_connection()); EXPLICIT_BORROWED uses
+ * the caller's connection; MOCK_IOKIT runs the exact production lifecycle over an injected nvmtl_phx_iokit_ops
+ * vtable (offline tests, zero IOKit). Never opens a service of its own for RADV_BORROWED. Returns ERR_DISABLED when
+ * not opted in, ERR_INVALID on bad arguments, ERR_UNSUPPORTED when no borrowable connection exists (fail-closed). */
+nvmtl_native_bus_objc_status nvmtl_native_bus_objc_production_wire(
+    nvmtl_native_bus_objc_transport_source source,
+    uint64_t borrowed_conn,
+    int allow_system_iokit,
+    uint64_t va_low_base_override,
+    const void *iokit_ops,
+    size_t iokit_ops_size);
+
+/* Device init + production wire in one call (NVMTLDevice init). Same gating as production_wire. */
+nvmtl_native_bus_objc_status nvmtl_native_bus_objc_device_init_with_phx(
+    nvmtl_native_bus_objc_transport_source source,
+    uint64_t borrowed_conn,
+    int allow_system_iokit,
+    uint64_t va_low_base_override,
+    const void *iokit_ops,
+    size_t iokit_ops_size);
+
+/* ---- Real ObjC-to-bus encode bridge (nvmtl_native_metal_bus.c) ------------------------------------------------
+ *
+ * Each call classifies the operation from the real Metal arguments and, when the opt-in bus is active and the
+ * parameters are fully backed, records it into the per-command-buffer bus session keyed by `token` (the
+ * NVMTLCommandBuffer / heap / event / fence object pointer). A session is opened lazily on the first recorded
+ * operation and finished by nvmtl_native_bus_objc_session_finish().
+ *
+ * Verdicts:
+ *   NATIVE_OK    recorded into the bus session (RADV stays authoritative unless takeover is enabled);
+ *   PASSTHROUGH  not natively representable / unconfigured: the existing RADV path is untouched;
+ *   REJECT       invalid or quarantined (or strict fail-closed): the caller fails closed.
+ * All entry points return PASSTHROUGH without touching the bus when NVMTL_BACKEND is not opted in. */
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_copy(
+    nvmtl_native_bus_objc_token token,
+    uint64_t src_va, uint64_t src_size, uint64_t src_offset,
+    uint64_t dst_va, uint64_t dst_size, uint64_t dst_offset,
+    uint64_t size, nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_fill(
+    nvmtl_native_bus_objc_token token,
+    uint64_t dst_va, uint64_t dst_size, uint64_t offset, uint64_t length, uint8_t value,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_heap_alloc(
+    nvmtl_native_bus_objc_token heap_token, uint64_t heap_size, int heap_type, int queue_kind,
+    uint64_t size, uint64_t align, nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_heap_free(
+    nvmtl_native_bus_objc_token heap_token, uint64_t size,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_fence_update(
+    nvmtl_native_bus_objc_token cb_token, nvmtl_native_bus_objc_token fence_token, int queue_kind,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_fence_wait(
+    nvmtl_native_bus_objc_token cb_token, nvmtl_native_bus_objc_token fence_token, int queue_kind,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_event_signal(
+    nvmtl_native_bus_objc_token cb_token, nvmtl_native_bus_objc_token event_token, uint64_t value,
+    int queue_kind, nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_event_wait(
+    nvmtl_native_bus_objc_token cb_token, nvmtl_native_bus_objc_token event_token, uint64_t value,
+    int queue_kind, nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_event_host_signal(
+    nvmtl_native_bus_objc_token event_token, uint64_t value,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_argbuf_set(
+    nvmtl_native_bus_objc_token enc_token,
+    uint64_t argbuf_va, uint64_t argbuf_size, uint64_t argbuf_offset, uint64_t encoded_length,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_argbuf_bind(
+    nvmtl_native_bus_objc_token enc_token,
+    uint64_t argbuf_va, uint64_t argbuf_size, uint64_t argbuf_offset,
+    uint32_t arg_index, uint64_t buf_va, uint64_t buf_size, uint64_t buf_offset,
+    uint32_t stride_bytes, nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_funcconst_specialize(
+    const char *entry_name, uint32_t stage,
+    const uint32_t *indices, const uint32_t *types, const uint32_t *sizes,
+    const void *const *values, uint32_t count,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_present_record(
+    nvmtl_native_bus_objc_token token,
+    uint32_t surface_id, uint64_t gpu_va, uint64_t length,
+    uint32_t width, uint32_t height, uint32_t bytes_per_row,
+    int format, int tiling, uint64_t share_cookie, int depth_active,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_icb_range(
+    nvmtl_native_bus_objc_token token, uint64_t total, uint64_t start, uint64_t count,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_query_sample(
+    nvmtl_native_bus_objc_token cb_token, nvmtl_native_bus_objc_token sample_token,
+    uint64_t slot, uint64_t count, int queue_kind,
+    nvmtl_native_bus_objc_decision *out_decision);
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_query_resolve(
+    nvmtl_native_bus_objc_token sample_token, uint64_t slot_count, uint64_t location, uint64_t length,
+    nvmtl_native_bus_objc_decision *out_decision);
+
+/* Finish (commit or discard) the bus session owned by `token`. Called from -[NVMTLCommandBuffer commit]/dealloc.
+ * `submit` is honoured only when NVMTL_NATIVE_BUS_TAKEOVER=1 and the session is healthy; otherwise the session is
+ * discarded so the RADV path stays authoritative and nothing is executed twice. Safe on unknown tokens. */
+void nvmtl_native_bus_objc_session_finish(nvmtl_native_bus_objc_token token, int submit);
+/* Drop every session (device teardown). Safe while disabled. */
+void nvmtl_native_bus_objc_sessions_reset(void);
+/* 1 when NVMTL_NATIVE_BUS_TAKEOVER=1: the caller may skip its RADV path for NATIVE_OK operations. */
+int  nvmtl_native_bus_objc_takeover_enabled(void);
+/* Latch fail-closed quarantine on the configured bus (diagnostics / offline tests). Returns 0 on success. */
+int  nvmtl_native_bus_objc_quarantine(int queue_kind, uint32_t reason_code);
 
 #ifdef __cplusplus
 } /* extern "C" */

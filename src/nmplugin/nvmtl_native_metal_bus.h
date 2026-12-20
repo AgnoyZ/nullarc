@@ -557,6 +557,16 @@ nvmtl_native_bus_status nvmtl_native_bus_pipeline_resolve(nvmtl_native_bus *bus,
                                                           nvmtl_native_bus_pipeline_info *out_pipeline,
                                                           nvmtl_native_bus_decision *out_decision);
 
+/* Pure metadata specialization: folds `fc` into `base_meta` and computes the
+ * canonical 256-bit ISA cache key without compiling or allocating a pipeline.
+ * Increments `bus_funcconst_specializations` on success. */
+nvmtl_native_bus_status nvmtl_native_bus_funcconst_specialize(nvmtl_native_bus *bus,
+                                                              const nvmtl_isa_entry_meta_t *base_meta,
+                                                              const nvmtl_funcconst_table_t *fc,
+                                                              nvmtl_isa_entry_meta_t *out_specialized_meta,
+                                                              nvmtl_isa_cache_key_t *out_key,
+                                                              nvmtl_native_bus_decision *out_decision);
+
 nvmtl_native_bus_status nvmtl_native_bus_pipeline_release(nvmtl_native_bus *bus,
                                                           uint64_t pipeline_handle,
                                                           nvmtl_native_bus_decision *out_decision);

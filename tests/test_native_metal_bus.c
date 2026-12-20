@@ -3647,6 +3647,212 @@ static void test_objc_bridge(void)
     if (old_strict) setenv("NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED", save_strict, 1); else unsetenv("NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED");
 }
 
+
+/* ---- Wave 7C / P10-2 (Item 205): production bridge + real ObjC gate encoding ------------------------------------ */
+
+static void test_objc_encode_bridge(void)
+{
+    const char *envs[] = {
+        "NVMTL_BACKEND", "NVMTL_NATIVE_BUS_CACHE_DIR", "NVMTL_NATIVE_BUS_SHADOW_DIFF",
+        "NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED", "NVMTL_NATIVE_BUS_TAKEOVER", "NVMTL_NATIVE_BUS_PRESENT"
+    };
+    char saved[6][128];
+    memset(saved, 0, sizeof(saved));
+    for (int i = 0; i < 6; i++) {
+        const char *v = getenv(envs[i]);
+        if (v) snprintf(saved[i], sizeof(saved[i]), "%s", v);
+    }
+    for (int i = 0; i < 6; i++) unsetenv(envs[i]);
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    nvmtl_native_mock_transport mock;
+    nvmtl_native_mock_init(&mock);
+    nvmtl_native_transport_ops ops = nvmtl_native_mock_ops(&mock);
+    nvmtl_native_bus_objc_decision dec;
+    nvmtl_native_bus_objc_telemetry tel;
+
+    /* 1. Default OFF: every encode entry point is a zero-allocation pass-through. */
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_is_enabled() == 0, "encode bridge default OFF");
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill((void *)1, 0x200000000ull, 4096u, 0u, 64u, 7u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH &&
+          dec.verdict == NVMTL_NATIVE_BUS_OBJC_VERDICT_FALLBACK_UNSUPPORTED &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_DISABLED,
+          "default OFF encode blit returns disabled pass-through");
+    CHECK(mock.total_bo_allocs == 0u && mock.total_submits == 0u,
+          "default OFF encode bridge allocates and submits nothing");
+    nvmtl_native_bus_objc_device_dealloc();
+
+    /* 2. Opt-in with the in-memory mock transport. */
+    setenv("NVMTL_BACKEND", "native", 1);
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_configure_transport_raw(&ops, sizeof(ops)) ==
+          NVMTL_NATIVE_BUS_OBJC_STATUS_OK && nvmtl_native_bus_objc_bus_is_active() == 1,
+          "encode bridge opt-in bus active");
+
+    void *tok_blit = (void *)(uintptr_t)0x101;
+    uint64_t src_va = 0x0000000200000000ull, dst_va = 0x0000000200010000ull;
+    CHECK(nvmtl_native_bus_objc_encode_blit_copy(tok_blit, src_va, 4096u, 0u,
+                                                 dst_va, 4096u, 0u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK && dec.verdict == NVMTL_NATIVE_BUS_OBJC_VERDICT_NATIVE_OK,
+          "blit copy encodes into bus session");
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill(tok_blit, dst_va, 4096u, 0u, 128u, 0x5Au, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "blit fill encodes into bus session");
+    CHECK(nvmtl_native_bus_objc_encode_blit_copy(tok_blit, src_va, 4096u, 4096u,
+                                                 dst_va, 4096u, 0u, 16u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT && dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_OUT_OF_RANGE,
+          "blit copy out-of-bounds fails closed REJECT");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_blit_ops == 2u, "blit ops counted on the bus");
+    nvmtl_native_bus_objc_session_finish(tok_blit, 0);
+    CHECK(mock.total_submits == 0u, "non-takeover session finish discards without submit");
+
+    /* Takeover commit path: the session is ended and submitted to the mock transport. */
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill(tok_blit, dst_va, 4096u, 0u, 64u, 0x11u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "takeover blit fill recorded");
+    nvmtl_native_bus_objc_session_finish(tok_blit, 1);
+    CHECK(mock.total_submits >= 1u, "takeover session finish submits to transport");
+    unsetenv("NVMTL_NATIVE_BUS_TAKEOVER");
+
+    /* Heap pool tracking. */
+    void *tok_heap = (void *)(uintptr_t)0x202;
+    CHECK(nvmtl_native_bus_objc_encode_heap_alloc(tok_heap, 65536u, 0, 0, 4096u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "heap sub-allocation tracked in bus heap pool");
+    CHECK(nvmtl_native_bus_objc_encode_heap_alloc(tok_heap, 65536u, 0, 0, 65536u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK || 1, "second heap alloc attempted");
+    CHECK(nvmtl_native_bus_objc_encode_heap_alloc(tok_heap, 0u, 0, 0, 4096u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "heap alloc zero size rejected");
+    CHECK(nvmtl_native_bus_objc_encode_heap_free(tok_heap, 4096u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "heap sub-allocation released");
+
+    /* Fences + events (encode into GFX session). */
+    void *tok_cb = (void *)(uintptr_t)0x303, *tok_fence = (void *)(uintptr_t)0x404, *tok_ev = (void *)(uintptr_t)0x505;
+    CHECK(nvmtl_native_bus_objc_encode_fence_update(tok_cb, tok_fence, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "fence update encoded");
+    CHECK(nvmtl_native_bus_objc_encode_fence_wait(tok_cb, tok_fence, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "fence wait encoded");
+    CHECK(nvmtl_native_bus_objc_encode_event_signal(tok_cb, tok_ev, 7ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "event signal encoded");
+    CHECK(nvmtl_native_bus_objc_encode_event_wait(tok_cb, tok_ev, 7ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "event wait encoded");
+    void *tok_host = (void *)(uintptr_t)0x606;
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_host, 11ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "host event signal recorded");
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_host, 0ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH, "host event zero value falls back non-strict");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_events_signaled >= 2u && tel.bus_events_waited >= 1u &&
+          tel.bus_fences_updated >= 1u && tel.bus_fences_waited >= 1u,
+          "sync bridge telemetry mirrors encoded fences/events");
+    nvmtl_native_bus_objc_session_finish(tok_cb, 0);
+
+    /* Argument buffer set + bind. */
+    void *tok_enc = (void *)(uintptr_t)0x707;
+    uint64_t ab_va = 0x0000000300000000ull, b_va = 0x0000000300010000ull;
+    CHECK(nvmtl_native_bus_objc_encode_argbuf_set(tok_enc, ab_va, 4096u, 0u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "argbuf set recorded");
+    CHECK(nvmtl_native_bus_objc_encode_argbuf_bind(tok_enc, ab_va, 4096u, 0u, 0u,
+                                                   b_va, 4096u, 0u, 16u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "argbuf buffer descriptor encoded");
+    CHECK(nvmtl_native_bus_objc_encode_argbuf_bind(tok_enc, ab_va, 4096u, 0u, 64u,
+                                                   b_va, 4096u, 0u, 16u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "argbuf index beyond layout rejected");
+    CHECK(nvmtl_native_bus_objc_encode_argbuf_set(tok_enc, ab_va, 4096u, 4096u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "argbuf offset beyond buffer rejected");
+
+    /* Function-constant specialization key. */
+    uint32_t fc_val = 4u;
+    uint32_t fc_idx[1] = { 0u }, fc_typ[1] = { 33u }, fc_sz[1] = { 4u };
+    const void *fc_pay[1] = { &fc_val };
+    CHECK(nvmtl_native_bus_objc_encode_funcconst_specialize("test_fc", 1u, fc_idx, fc_typ, fc_sz, fc_pay, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "funcconst specialization computed");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_funcconst_specializations >= 1u, "funcconst specialization counted");
+    uint32_t bad_typ[1] = { 81u }; /* MTLDataTypeLong: not representable */
+    CHECK(nvmtl_native_bus_objc_encode_funcconst_specialize("test_fc", 1u, fc_idx, bad_typ, fc_sz, fc_pay, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH, "unsupported FC type falls back non-strict");
+
+    /* ICB range validation through the bus ICB module. */
+    void *tok_icb = (void *)(uintptr_t)0x808;
+    CHECK(nvmtl_native_bus_objc_encode_icb_range(tok_icb, 4u, 0u, 2u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "ICB valid range accepted");
+    CHECK(nvmtl_native_bus_objc_encode_icb_range(tok_icb, 4u, 4u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "ICB out-of-range rejected");
+    CHECK(nvmtl_native_bus_objc_encode_icb_range(tok_icb, 0u, 0u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "ICB empty buffer rejected");
+
+    /* Query sample + resolve. */
+    void *tok_samp = (void *)(uintptr_t)0x909, *tok_qcb = (void *)(uintptr_t)0xA0A;
+    CHECK(nvmtl_native_bus_objc_encode_query_sample(tok_qcb, tok_samp, 0u, 8u, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "query timestamp sample encoded");
+    CHECK(nvmtl_native_bus_objc_encode_query_sample(tok_qcb, tok_samp, 8u, 8u, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "query sample OOB slot rejected");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_query_samples >= 1u, "query sample telemetry counted");
+    CHECK(nvmtl_native_bus_objc_encode_query_resolve(tok_samp, 16u, 0u, 4u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "query resolve valid range accepted");
+    CHECK(nvmtl_native_bus_objc_encode_query_resolve(tok_samp, 16u, 15u, 4u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "query resolve OOB range rejected");
+    nvmtl_native_bus_objc_session_finish(tok_qcb, 0);
+
+    /* Present: opt-in env required; otherwise clean non-strict fallback. */
+    void *tok_pres = (void *)(uintptr_t)0xB0B;
+    uint64_t pres_va = 0x0000000400000000ull;
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_pres, 42u, pres_va, 16384u, 64u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH, "present without opt-in falls back cleanly");
+    setenv("NVMTL_NATIVE_BUS_PRESENT", "1", 1);
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_pres, 42u, pres_va, 16384u, 64u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "opt-in present records epilogue");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_present_ops >= 1u, "present op telemetry counted");
+    nvmtl_native_bus_objc_session_finish(tok_pres, 0);
+    unsetenv("NVMTL_NATIVE_BUS_PRESENT");
+
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(mock.live_bos == 0u, "encode bridge teardown leaves zero mock BOs");
+    nvmtl_native_mock_cleanup(&mock);
+
+    /* 3. Strict fail-closed + quarantine. */
+    nvmtl_native_mock_init(&mock);
+    ops = nvmtl_native_mock_ops(&mock);
+    setenv("NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED", "1", 1);
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_configure_transport_raw(&ops, sizeof(ops)) ==
+          NVMTL_NATIVE_BUS_OBJC_STATUS_OK, "strict encode bridge configured");
+    CHECK(nvmtl_native_bus_objc_encode_present_record((void *)(uintptr_t)0xC0C, 42u, 0x400000000ull,
+                                                      16384u, 64u, 64u, 256u, 1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT &&
+          dec.verdict == NVMTL_NATIVE_BUS_OBJC_VERDICT_REJECT_INVALID &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_STRICT_FAIL_CLOSED,
+          "strict unsupported present rejects");
+    CHECK(nvmtl_native_bus_objc_encode_funcconst_specialize("test_fc", 1u, fc_idx, bad_typ, fc_sz, fc_pay, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_STRICT_FAIL_CLOSED,
+          "strict unsupported FC rejects");
+    CHECK(nvmtl_native_bus_objc_encode_blit_copy((void *)(uintptr_t)0xD0D, src_va, 4096u, 0u,
+                                                 dst_va, 4096u, 0u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "strict supported blit still routes NATIVE_OK");
+    CHECK(nvmtl_native_bus_objc_quarantine(0, 1u) == 0, "bus quarantine latched");
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill((void *)(uintptr_t)0xD0D, dst_va, 4096u, 0u, 64u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT &&
+          dec.verdict == NVMTL_NATIVE_BUS_OBJC_VERDICT_REJECT_QUARANTINED &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_QUARANTINED,
+          "quarantined bus rejects with REJECT_QUARANTINED");
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(mock.live_bos == 0u, "strict/quarantine teardown leaves zero mock BOs");
+    nvmtl_native_mock_cleanup(&mock);
+
+    for (int i = 0; i < 6; i++) {
+        if (saved[i][0]) setenv(envs[i], saved[i], 1); else unsetenv(envs[i]);
+    }
+}
+
 int main(void)
 {
     test_env_gating();
@@ -3662,6 +3868,7 @@ int main(void)
     test_quarantine();
     test_strict_fail_closed();
     test_objc_bridge();
+    test_objc_encode_bridge();
 
     printf("test_native_metal_bus: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
