@@ -1008,6 +1008,37 @@ stage3-air-nir-phase12-dry-run:
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase12_gfx_tex2darray.py; \
 	fi
 
+# Stage 3 Phase 13: texture3d/texturecube frontend lowering, residual graphics fixes & fail-closed guards.
+#
+#   check-stage3-air-nir-phase13     ALWAYS runs. Source/contract tests for 3D/cube metadata and intrinsic
+#                                    lowering, array_ref<texture...> offline coverage, cube coord lowering,
+#                                    compute non-compare 8-bit ALU lowering, 5 MIT fixtures, runtime fail-closed
+#                                    guards, C unit suites, Makefile targets and RAW privacy audit; with
+#                                    MESA_DIR/MESA_BUILD set it also builds the dylib + harness, verifies
+#                                    nm/otool ABI, and checks direct-dylib/phase1 ISA parity plus loader gates.
+#
+#   test-stage3-phase13              Alias for check-stage3-air-nir-phase13.
+#
+#   stage3-air-nir-phase13-dry-run   Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib + harness
+#                                    and runs the host-only Phase 13 suite. NEVER passes --live; skips cleanly
+#                                    (exit 0) when either variable is unset.
+.PHONY: check-stage3-air-nir-phase13 test-stage3-phase13
+check-stage3-air-nir-phase13:
+	python3 -B tests/test_stage3_phase13_tex3d_cube.py
+	@echo "check-stage3-air-nir-phase13: OK (texture3d/texturecube + residual fixes + fail-closed guards, no Mesa needed)"
+
+test-stage3-phase13: check-stage3-air-nir-phase13
+
+.PHONY: stage3-air-nir-phase13-dry-run
+stage3-air-nir-phase13-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase13-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase13_tex3d_cube.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -1355,6 +1386,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_3d_fixtures.py
 	python3 -B tests/test_stage3_phase11_tex85_gfx.py
 	python3 -B tests/test_stage3_phase12_gfx_tex2darray.py
+	python3 -B tests/test_stage3_phase13_tex3d_cube.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

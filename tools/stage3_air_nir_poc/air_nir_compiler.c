@@ -83,6 +83,60 @@ lower_8bit_alu_cb(const nir_instr *instr, void *data)
    return 0u;
 }
 
+/* Phase 13 compute-only 8-bit lowering. Compute stays off the broad lower_8bit_alu_cb (its 8-bit phi/compare
+ * promotion triggers the ACO lower_branches crash on scratch-backed nested loops), and it also must not promote
+ * 8-bit compares like RADV's ac_nir_lower_bit_size_callback, because that changes branch condition widths and
+ * hits the same ACO lower_branches crash on a plain 2D texture compute module. Restrict the callback to the
+ * non-comparison 8-bit ALU ops ACO cannot select (min/max, shifts, bit counts, carry/saturating math). */
+static unsigned
+lower_8bit_noncompare_cb(const nir_instr *instr, void *data)
+{
+   (void)data;
+   if (instr->type != nir_instr_type_alu)
+      return 0u;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.bit_size == 8) {
+      switch (alu->op) {
+      case nir_op_imul_high:
+      case nir_op_umul_high:
+      case nir_op_uadd_carry:
+      case nir_op_usub_borrow:
+      case nir_op_iabs:
+      case nir_op_imax:
+      case nir_op_umax:
+      case nir_op_imin:
+      case nir_op_umin:
+      case nir_op_ishr:
+      case nir_op_ushr:
+      case nir_op_ishl:
+      case nir_op_isign:
+      case nir_op_uadd_sat:
+      case nir_op_usub_sat:
+      case nir_op_iadd_sat:
+      case nir_op_isub_sat:
+      case nir_op_extract_u8:
+      case nir_op_extract_i8:
+      case nir_op_bit_count:
+      case nir_op_find_lsb:
+      case nir_op_ufind_msb:
+         return 32u;
+      default:
+         break;
+      }
+   }
+   if (nir_src_bit_size(alu->src[0].src) == 8u) {
+      switch (alu->op) {
+      case nir_op_bit_count:
+      case nir_op_find_lsb:
+      case nir_op_ufind_msb:
+         return 32u;
+      default:
+         break;
+      }
+   }
+   return 0u;
+}
+
 static enum ac_hw_stage
 hw_stage_for_shader(const air_nir_shader *sh)
 {
@@ -336,6 +390,18 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
 
       case PASS_GLOBAL:
          progress = ac_nir_lower_global_access(nir, GFX11);
+         if (sh->has_cube) {
+            /* Phase 13: lower cube-map coordinates via nir_cube_amd (prepare_cube_coords) so GFX11
+             * image_sample/gather receives face-projected (sc, tc, id) and 2D cube gradients.
+             * Gated on cube usage so existing 2D/2D-array shaders stay byte-for-byte untouched. */
+            const ac_nir_lower_tex_coords_options tc_opts = {
+               .gfx_level = GFX11,
+               .lower_array_layer_round_even = false,
+               .fix_derivs_in_divergent_cf = false,
+               .max_wqm_vgprs = 0,
+            };
+            progress |= ac_nir_lower_tex_coords(nir, &tc_opts);
+         }
          break;
 
       case PASS_INT64:
@@ -363,12 +429,16 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
       }
 
       case PASS_BIT_SIZE:
-         /* Phase 12: graphics VS/PS only. Compute stays on the Phase 11 lowering so the bounded
-          * --tex-only corpus keeps its exact baseline: promoting 8-bit compares in a compute module
-          * with scratch-backed nested loops reaches an ACO lower_branches assert
-          * (aco_lower_branches.cpp try_remove_simple_block: pred.index < block.index). */
-         if (sh->stage != AIR_NIR_STAGE_COMPUTE)
+         /* Phase 12: graphics VS/PS use lower_8bit_alu_cb (promote non-conversion 8-bit ALU with an 8-bit
+          * source and 8-bit phis to 32 bits). Phase 13: compute uses lower_8bit_noncompare_cb so 8-bit
+          * minmax/shifts that nir_opt_algebraic creates (e.g. ior(ine a,0,ine b,0) -> ine(umax a,b,0)) are
+          * lowered for ACO while 8-bit compares and phis stay untouched (promoting them reaches the ACO
+          * lower_branches crash on scratch-backed nested look compute modules). */
+         if (sh->stage != AIR_NIR_STAGE_COMPUTE) {
             progress = nir_lower_bit_size(nir, lower_8bit_alu_cb, NULL);
+         } else {
+            progress = nir_lower_bit_size(nir, lower_8bit_noncompare_cb, NULL);
+         }
          break;
 
       case PASS_IDIV:
@@ -452,6 +522,11 @@ air_nir_lower(air_nir_shader *sh, unsigned upto, unsigned omit,
          break;
 
       case PASS_PACK:
+         /* Phase 13: nir_opt_algebraic in PASS_CLEANUP can create fresh 8-bit umax/umin/comparisons (e.g.
+          * ior(ine a, 0, ine b, 0) -> ine(umax a, b, 0)); rerun the narrow non-comparison compute bit-size
+          * lowering so no ACO-unsupported 8-bit minmax/shift op reaches instruction selection. */
+         if (sh->stage == AIR_NIR_STAGE_COMPUTE)
+            progress |= nir_lower_bit_size(nir, lower_8bit_noncompare_cb, NULL);
          progress = nir_lower_pack(nir);
          break;
 
