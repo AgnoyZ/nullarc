@@ -608,6 +608,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
                     "'tests/test_release_pci_matches.py', "
                     "'tests/test_recovery_and_release.py', "
                     "'tests/test_release_v080_pipeline.py', "
+                    "'tests/test_build_release_bundle.py', "
                     "'tests/test_nullarc_compat_matrix.py', "
                     "'tests/test_nullarc_bench_dashboard.py', "
                     "'tests/test_nullarc_bench_wave6.py', "
@@ -626,6 +627,16 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description=(
                 "Wave 6 staging checker unit suite + verify_wave6_staging.py "
                 "synthetic-fixture dry-run self-check (offline, zero mutations)"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="security-wave7-staging",
+            group="security",
+            command=("make", "-j1", "test-wave7-staging"),
+            description=(
+                "Wave 7 staging checker unit suite + verify_wave7_staging.py --self-test "
+                "(offline synthetic userland/full trees + failure injection, zero mutations)"
             ),
             uses_make=True,
         ),
