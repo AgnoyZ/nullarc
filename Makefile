@@ -3146,3 +3146,29 @@ test-native-phx-transport: $(TEST_BIN_DIR)/test_native_phx_transport
 	$(TEST_BIN_DIR)/test_native_phx_transport
 # ---- End Item 194 (P9-4) ----
 
+# ---- Wave 7A / P12-1 (Item 199): WindowServer 120Hz NVMTLDriver CPU Hot-Path Optimization (offline only) ----
+.PHONY: check-ws-hotpath-compile
+check-ws-hotpath-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_ws_hotpath.c
+	@echo "check-ws-hotpath-compile: OK (nvmtl_ws_hotpath.c, strict C11, 0 warnings)"
+
+$(TEST_BIN_DIR)/test_ws_hotpath: tests/test_ws_hotpath.c \
+        src/nmplugin/nvmtl_ws_hotpath.h src/nmplugin/nvmtl_ws_hotpath.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_ws_hotpath.c -lpthread -o $@
+
+$(TEST_BIN_DIR)/bench_ws_hotpath: tests/test_ws_hotpath.c \
+        src/nmplugin/nvmtl_ws_hotpath.h src/nmplugin/nvmtl_ws_hotpath.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_ws_hotpath.c -lpthread -o $@
+
+.PHONY: test-ws-hotpath
+test-ws-hotpath: check-ws-hotpath-compile $(TEST_BIN_DIR)/test_ws_hotpath
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_ws_hotpath
+
+.PHONY: bench-ws-hotpath
+bench-ws-hotpath: $(TEST_BIN_DIR)/bench_ws_hotpath
+	$(TEST_BIN_DIR)/bench_ws_hotpath --bench
+# ---- End Item 199 (Wave 7A / P12-1) ----
+
