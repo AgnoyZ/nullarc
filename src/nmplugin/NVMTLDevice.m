@@ -25,6 +25,7 @@
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_surface_keep.h"   /* pure bounded grace/cap policy for the WindowServer backing pin */
+#include "nvmtl_ws_hotpath.h"     /* Wave 7A / P12-1: bounded WindowServer hot-path caches, elision & pools */
 #include "nvmtl_compute_backend.h"   /* Stage 0 compute routing: default radv, zero behaviour change (docs/NATIVE-COMPUTE-BACKEND.md) */
 #include "nvmtl_pm4_compute.h"       /* Stage 2: the gfx1103 compute PM4 encoder and the batch engine (offline) */
 #include "nvmtl_pm4_gfx11_tex.h"     /* Stage 2 P2: GFX11 T#/S# descriptors and RADV 2-pass Set-0 mixed table layout */
@@ -625,6 +626,33 @@ static bool nvmtl_process_is_allowed(void)
     if (ok) nvlog("  allow-listed: %s", me);
     return ok;
 }
+
+/* Wave 7A / P12-1: bounded weak-slot IOSurface & strong-slot sampler hot-path cache holders. */
+@interface NVMTLWsSurfCacheHolder : NSObject {
+  @public nvmtl_ws_surf_cache _cache;
+  __weak NVMTLTexture *_slots[NVMTL_WS_SURF_CACHE_CAP];
+} @end
+@implementation NVMTLWsSurfCacheHolder
+- (instancetype)init {
+    if ((self = [super init])) nvmtl_ws_surf_cache_init(&_cache);
+    return self;
+}
+- (void)dealloc { nvmtl_ws_surf_cache_destroy(&_cache); }
+@end
+
+@interface NVMTLWsSamplerCacheHolder : NSObject {
+  @public nvmtl_ws_sampler_cache _cache;
+  os_unfair_lock _slotLock;
+  uint64_t _slotGen[NVMTL_WS_SAMPLER_CACHE_CAP];
+  NVMTLSamplerState *_slots[NVMTL_WS_SAMPLER_CACHE_CAP];
+} @end
+@implementation NVMTLWsSamplerCacheHolder
+- (instancetype)init {
+    if ((self = [super init])) { nvmtl_ws_sampler_cache_init(&_cache); _slotLock = OS_UNFAIR_LOCK_INIT; }
+    return self;
+}
+- (void)dealloc { nvmtl_ws_sampler_cache_destroy(&_cache); }
+@end
 
 @implementation NVMTLDevice
 + (void)load {
@@ -1414,11 +1442,65 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
         }
     }
 }
+static char nvmtl_ws_surf_fast_key;
+
+static inline NVMTLTexture *nvmtl_ws_make_surface_alias(NVMTLTexture *backing,
+                                                        MTLTextureDescriptor *d,
+                                                        MTLPixelFormat reqFmt,
+                                                        MTLResourceOptions ropt,
+                                                        BOOL fbo,
+                                                        BOOL drawable,
+                                                        id cacheDev,
+                                                        NSMapTable *cache,
+                                                        NSString *key) {
+    NVMTLTexture *alias = nil;
+    if (nvmtl_ws_surf_alias_eligible((uint32_t)backing->_fmt, (uint32_t)reqFmt,
+                                     backing->_parent != nil, backing->_i.view != NULL,
+                                     backing->_i.mtl_type, backing->_i.mips, backing->_i.layers,
+                                     backing->_vramOn ? 1 : 0)) {
+        alias = [NVMTLTexture new];
+        __atomic_fetch_add(&backing->_nviews, 1, __ATOMIC_ACQ_REL);
+        alias->_parent = backing;
+        alias->_q = backing->_q;
+        alias->_fmt = backing->_fmt;
+        alias->_surf = backing->_surf;
+        alias->_plane = backing->_plane;
+        alias->_mips = backing->_i.mips ? backing->_i.mips : 1u;
+        alias->_viewType = 2u;
+        alias->_viewSlices = 1u;
+        alias->_baseLevel = 0u;
+        alias->_baseSlice = 0u;
+        alias->_stex = backing->_stex;
+        nvmtl_ws_hotpath_note_identity_alias();
+    } else {
+        alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:reqFmt];
+    }
+    if (!alias) return nil;
+    alias->_viewParent = nil;
+    alias->_usage = d.usage;
+    alias->_ropt = ropt;
+    alias->_fbo = fbo;
+    alias->_drawable = drawable;
+    nvmtl_texture_desc_swizzle(alias, d);
+    alias->_viewGen = backing->_iGen;
+    alias->_surfCacheDev = cacheDev;
+    alias->_surfCache = cache;
+    alias->_surfKey = key ?: backing->_surfKey;
+    nvmtl_surface_ensure_shared(alias);
+    return alias;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
-        NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
-        if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
-            objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        static NSMapTable *s_mainSurfCache;
+        NSMapTable *cache = (self == gNVMTLMainDevice && s_mainSurfCache)
+                          ? s_mainSurfCache
+                          : objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
+        if (!cache) {
+            cache = [NSMapTable strongToWeakObjectsMapTable];
+            objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (self == gNVMTLMainDevice) s_mainSurfCache = cache;
+        }
         return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
     }
 }
@@ -1426,14 +1508,16 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
     if (nvmtl_vk_init()) return nil;
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
-    if (surf && plane >= MAX((size_t)1, IOSurfaceGetPlaneCount(surf))) return nil;
-    NVMTLTexture *t = [NVMTLTexture new];
-    t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
-             | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
-    t->_fbo = nvmtl_desc_fbo(d);
-    t->_drawable = nvmtl_desc_drawable(d);
+    const size_t planeCount = surf ? MAX((size_t)1, IOSurfaceGetPlaneCount(surf)) : 1;
+    if (surf && plane >= planeCount) return nil;
+    const MTLResourceOptions ropt = (MTLResourceOptions)d.cpuCacheMode
+                                  | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
+                                  | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
+    const BOOL fbo = nvmtl_desc_fbo(d);
+    const BOOL drawable = nvmtl_desc_drawable(d);
+    const MTLPixelFormat reqFmt = d.pixelFormat;
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
-    if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
+    if (nvmtl_pixfmt(reqFmt, &vkf, &bpp, &a8)) return nil;
     // MTLTextureUsageUnknown means "every use": Apple's drivers hand such a texture back with usage Unknown and any
     // caller may render to it or write it from a shader. Here it was created read/render-only and -usage answered
     // ShaderRead, so CoreImage refused it as a destination ("-[CIRenderDestination initWithMTLTexture:commandBuffer:]
@@ -1449,11 +1533,62 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
             nvlog("surface textures: usage Unknown promoted to every use %s", promote ? "ON" : "OFF"); }
         // One plane only, to keep this narrow: the planes of a camera frame (420v) arrive with usage Unknown too, are
         // only read, and a writable wrapper of a multi-plane surface is a private image that gets copied back.
-        if (promote && surf && d.usage == MTLTextureUsageUnknown && IOSurfaceGetPlaneCount(surf) <= 1) {
+        if (promote && surf && d.usage == MTLTextureUsageUnknown && planeCount <= 1) {
             MTLTextureDescriptor *pd = [d copy];
             pd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView
                      | ((!a8 && nvmtl_vk_format_is_storage(vkf)) ? MTLTextureUsageShaderWrite : 0);
             d = pd;
+        }
+    }
+    const int hotOpt = nvmtl_ws_hotpath_enabled();
+    NVMTLWsSurfCacheHolder *fastHolder = nil;
+    nvmtl_ws_surf_key fastKey;
+    memset(&fastKey, 0, sizeof fastKey);
+    const uint32_t surfId = surf ? (uint32_t)IOSurfaceGetID(surf) : 0u;
+    if (surf && hotOpt) {
+        static NVMTLWsSurfCacheHolder *s_mainFastHolder;
+        fastHolder = (self == gNVMTLMainDevice && s_mainFastHolder)
+                   ? s_mainFastHolder
+                   : objc_getAssociatedObject(self, &nvmtl_ws_surf_fast_key);
+        if (!fastHolder) {
+            fastHolder = [NVMTLWsSurfCacheHolder new];
+            objc_setAssociatedObject(self, &nvmtl_ws_surf_fast_key, fastHolder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (self == gNVMTLMainDevice) s_mainFastHolder = fastHolder;
+        }
+        const uint64_t curEpoch = nvmtl_ss_epoch();
+        const size_t surfBpr = plane ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane)
+                                     : IOSurfaceGetBytesPerRow(surf);
+        fastKey.surface_id = surfId;
+        fastKey.plane = (uint32_t)plane;
+        fastKey.width = (uint32_t)w;
+        fastKey.height = (uint32_t)h;
+        fastKey.bytes_per_row = (uint32_t)surfBpr;
+        fastKey.surf_pixel_format = (uint32_t)IOSurfaceGetPixelFormat(surf);
+        fastKey.mtl_pixel_format = (uint32_t)reqFmt;
+        fastKey.resource_options = (uint32_t)ropt;
+        fastKey.usage_flags = 0u; /* root backing is shared across read/write wrapper usages */
+        fastKey.fbo = fbo ? 1u : 0u;
+        fastKey.surf_seed = 0u;   /* backing maps IOSurface pages across pixel-seed updates */
+        fastKey.alloc_size = (uint64_t)IOSurfaceGetAllocSize(surf);
+        fastKey.epoch = curEpoch;
+        if (nvmtl_ws_surf_cache_epoch_matches(&fastHolder->_cache, curEpoch)) {
+            uint32_t slot = 0u;
+            uint64_t gen = 0ull;
+            if (nvmtl_ws_surf_cache_lookup(&fastHolder->_cache, &fastKey, &slot, &gen, NULL)) {
+                NVMTLTexture *fastBacking = fastHolder->_slots[slot];
+                if (fastBacking && !fastBacking->_vramOn) {
+                    NVMTLTexture *alias = nvmtl_ws_make_surface_alias(
+                        fastBacking, d, reqFmt, ropt, fbo, drawable, self, cache, nil);
+                    if (alias) {
+                        nvmtl_surface_keep_touch(nvmtl_surface_keep_now(),
+                                                 &fastBacking->_surfKeepStamp, &fastBacking->_surfKeepUsed);
+                        return alias;
+                    }
+                } else {
+                    nvmtl_ws_surf_cache_invalidate_slot(&fastHolder->_cache, slot, gen);
+                    nvmtl_ws_hotpath_note_stale_reject();
+                }
+            }
         }
     }
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
@@ -1461,30 +1596,47 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
     // compared it against all the others (NSArray isEqualToArray / NSNumber compare at the top of the profile). A client
     // that wraps a new surface per frame - VideoToolbox's Metal transfer for a camera - slowed down frame by frame,
     // 4.7 fps falling to 3.5 within twenty seconds in Tencent Meeting. Dead entries of the weak cache are swept too.
-    NSString *key = surf ? [NSString stringWithFormat:@"%u/%lu/%zux%zu/%lu/%lu/%d", (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, w, h,
-                            (unsigned long)d.pixelFormat, (unsigned long)t->_ropt, (int)t->_fbo] : nil;
+    NSString *key = surf ? [NSString stringWithFormat:@"%u/%lu/%zux%zu/%lu/%lu/%d", (unsigned)surfId, (unsigned long)plane, w, h,
+                            (unsigned long)reqFmt, (unsigned long)ropt, (int)fbo] : nil;
     if (key && cache.count > 256) {
         NSMutableArray *dead = [NSMutableArray new];
         for (NSString *k in cache) if (![cache objectForKey:k]) [dead addObject:k];
         for (NSString *k in dead) [cache removeObjectForKey:k];
     }
     if (surf) nvmtl_surface_cache_epoch_sync(self, cache);
+    if (fastHolder) {
+        const uint64_t syncedEpoch = nvmtl_ss_epoch();
+        if (!nvmtl_ws_surf_cache_epoch_matches(&fastHolder->_cache, syncedEpoch)) {
+            nvmtl_ws_surf_cache_invalidate_epoch(&fastHolder->_cache, syncedEpoch);
+            for (uint32_t si = 0u; si < NVMTL_WS_SURF_CACHE_CAP; si++) fastHolder->_slots[si] = nil;
+        }
+        fastKey.epoch = syncedEpoch;
+    }
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     // Failed BAR imports use a private image. Repeated wrappers of the same
     // surface must share that image, just as successful family imports do,
     // whether a wrapper reads it or writes it (the image is made writable).
     // Weak entries do not pin the image after the application's last wrapper.
     if (backing && !backing->_vramOn) {
-        NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
+        if (fastHolder) {
+            uint32_t slot = 0u;
+            if (nvmtl_ws_surf_cache_insert(&fastHolder->_cache, &fastKey, 0ull, &slot, NULL, NULL, NULL))
+                fastHolder->_slots[slot] = backing;
+        }
+        NVMTLTexture *alias = hotOpt
+            ? nvmtl_ws_make_surface_alias(backing, d, reqFmt, ropt, fbo, drawable, self, cache, key)
+            : (NVMTLTexture *)[backing newTextureViewWithPixelFormat:reqFmt];
         if (alias) {
-            alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = t->_ropt; alias->_fbo = t->_fbo; alias->_drawable = t->_drawable;
-            nvmtl_texture_desc_swizzle(alias, d);
-            // The alias views the root's image through cached handles: it must start in sync with the root's
-            // current image generation, and it shares the root's upgrade cache coordinates so a later in-place
-            // upgrade re-registers the same cached entry the next wrapper will find.
-            alias->_viewGen = backing->_iGen;
-            alias->_surfCacheDev = self; alias->_surfCache = cache; alias->_surfKey = key;
-            nvmtl_surface_ensure_shared(alias);
+            if (!hotOpt) {
+                alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = ropt; alias->_fbo = fbo; alias->_drawable = drawable;
+                nvmtl_texture_desc_swizzle(alias, d);
+                // The alias views the root's image through cached handles: it must start in sync with the root's
+                // current image generation, and it shares the root's upgrade cache coordinates so a later in-place
+                // upgrade re-registers the same cached entry the next wrapper will find.
+                alias->_viewGen = backing->_iGen;
+                alias->_surfCacheDev = self; alias->_surfCache = cache; alias->_surfKey = key;
+                nvmtl_surface_ensure_shared(alias);
+            }
             // A hit is active use of the root: clear any grace countdown another insert started while WindowServer's
             // transient local IOSurfaceRef was gone, and refresh LRU recency. Without this a hot surface could be
             // evicted 500 ms after an unrelated miss, then re-imported on the next frame.
@@ -1492,12 +1644,16 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
             return alias;
         }
     }
+    NVMTLTexture *t = [NVMTLTexture new];
+    t->_ropt = ropt;
+    t->_fbo = fbo;
+    t->_drawable = drawable;
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }
     t->_plane = plane;
-    t->_fmt = d.pixelFormat;
+    t->_fmt = reqFmt;
     t->_stex = t->_i.storage != 0;
     t->_usage = d.usage;
     nvmtl_texture_desc_swizzle(t, d);
@@ -1506,8 +1662,13 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
     t->_surfCacheDev = self; t->_surfCache = cache; t->_surfKey = key;
     if (key && !t->_vramOn) [cache setObject:t forKey:key];   // host-backed ones too: one image per surface
     if (key && !t->_vramOn) nvmtl_surface_keep(self, key, t);
+    if (fastHolder && !t->_vramOn) {
+        uint32_t slot = 0u;
+        if (nvmtl_ws_surf_cache_insert(&fastHolder->_cache, &fastKey, 0ull, &slot, NULL, NULL, NULL))
+            fastHolder->_slots[slot] = t;
+    }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
-          (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
+          (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)reqFmt);
     return t; }
 
 - (id<MTLLibrary>)nvmtlNewLibraryWithSPIRV:(NSDictionary<NSString *, NSData *> *)fns {
@@ -2347,6 +2508,13 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
           s->_sb[0], s->_sb[1], s->_sb[2], s->_sb[3], s->_sb[4], s->_sb[5]);
     return s; }
 
+static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
+    static NVMTLWsSamplerCacheHolder *holder;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ holder = [NVMTLWsSamplerCacheHolder new]; });
+    return holder;
+}
+
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)sd {
     if (nvmtl_vk_init()) return nil;
     // WindowServer: every sampler filters linearly. Liquid Glass came out in 4-pixel blocks - its quarter-resolution
@@ -2355,48 +2523,107 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     // 1:1 copies linear and nearest sample the same texel centres (menu text compared pixel for pixel), and scaled
     // content (glass, Mission Control) comes out smooth as on Apple's GPUs. Apps keep nearest (pixel art).
     // NVMTL_WS_NEAREST=1 keeps WindowServer's own filters; NVMTL_FORCE_LINEAR_DYN=1 forces linear in any process.
-    static int forceLinear = -1;
+    static int forceLinear = -1, noContract = -1;
     if (forceLinear < 0) { const char *me = getprogname();
         forceLinear = getenv("NVMTL_FORCE_LINEAR_DYN") || (me && !strcmp(me, "WindowServer") && !getenv("NVMTL_WS_NEAREST"));
         if (forceLinear) nvlog("samplers: nearest filters made linear in %s (compositor; NVMTL_WS_NEAREST=1 keeps them)", me ?: "?"); }
-    if (forceLinear && (sd.minFilter != MTLSamplerMinMagFilterLinear || sd.magFilter != MTLSamplerMinMagFilterLinear)) {
-        sd = [sd copy]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; }
+    if (noContract < 0) noContract = getenv("NVMTL_NO_SAMPLER_CONTRACT") != NULL;
+
+    /* Snapshot descriptor properties once to avoid 15+ duplicate objc_msgSend calls and [sd copy]. */
+    NSUInteger minF = (NSUInteger)sd.minFilter;
+    NSUInteger magF = (NSUInteger)sd.magFilter;
+    if (forceLinear) {
+        minF = (NSUInteger)MTLSamplerMinMagFilterLinear;
+        magF = (NSUInteger)MTLSamplerMinMagFilterLinear;
+    }
+    const NSUInteger mipF = (NSUInteger)sd.mipFilter;
+    const NSUInteger addrS = (NSUInteger)sd.sAddressMode;
+    const NSUInteger addrT = (NSUInteger)sd.tAddressMode;
+    const NSUInteger addrR = (NSUInteger)sd.rAddressMode;
+    const NSUInteger cmpFn = (NSUInteger)sd.compareFunction;
+    const NSUInteger maxAniso = sd.maxAnisotropy;
+    const NSUInteger borderCol = (NSUInteger)sd.borderColor;
+    const float lodMin = sd.lodMinClamp;
+    const float lodMax = sd.lodMaxClamp;
+    const BOOL norm = sd.normalizedCoordinates;
+    NSString *sdLabel = sd.label;
+
+    const int useFastCache = nvmtl_ws_hotpath_enabled() && norm && !sdLabel.length;
+    nvmtl_ws_sampler_key sk;
+    memset(&sk, 0, sizeof sk);
+    NVMTLWsSamplerCacheHolder *scHolder = nil;
+    if (useFastCache) {
+        sk.min_filter = (uint32_t)minF;
+        sk.mag_filter = (uint32_t)magF;
+        sk.mip_filter = (uint32_t)mipF;
+        sk.address_s = (uint32_t)addrS;
+        sk.address_t = (uint32_t)addrT;
+        sk.address_r = (uint32_t)addrR;
+        sk.compare_function = (uint32_t)cmpFn;
+        sk.max_anisotropy = (uint32_t)maxAniso;
+        sk.border_color = (uint32_t)borderCol;
+        sk.lod_min_bits = nvmtl_ws_float_bits(lodMin);
+        sk.lod_max_bits = nvmtl_ws_float_bits(lodMax);
+        sk.flags = (norm ? 1u : 0u) | (noContract ? 2u : 0u);
+        scHolder = nvmtl_ws_sampler_holder();
+        uint32_t slot = 0u;
+        uint64_t gen = 0ull;
+        if (nvmtl_ws_sampler_cache_lookup(&scHolder->_cache, &sk, &slot, &gen)) {
+            os_unfair_lock_lock(&scHolder->_slotLock);
+            NVMTLSamplerState *cached = (scHolder->_slotGen[slot] == gen) ? scHolder->_slots[slot] : nil;
+            os_unfair_lock_unlock(&scHolder->_slotLock);
+            if (cached) return cached;
+        }
+    }
+
     NVMTLSamplerState *s = [NVMTLSamplerState new];
-    s->_label = [sd.label copy];
-    if (!sd.normalizedCoordinates) {
+    s->_label = [sdLabel copy];
+    if (!norm) {
         NSArray *addresses=@[@"ClampToEdge",@"MirrorClampToEdge",@"Repeat",@"MirroredRepeat",@"ClampToZero",@"ClampToBorder"];
         NSArray *compare=@[@"None",@"Less",@"Equal",@"LessEqual",@"Greater",@"NotEqual",@"GreaterEqual",@"Always"];
-        if(sd.sAddressMode>=addresses.count || sd.tAddressMode>=addresses.count || sd.rAddressMode>=addresses.count || sd.compareFunction>=compare.count) return nil;
-        s->_pixelState=@{@"min_filter":sd.minFilter==MTLSamplerMinMagFilterLinear?@"Linear":@"Nearest",
-            @"mag_filter":sd.magFilter==MTLSamplerMinMagFilterLinear?@"Linear":@"Nearest",
-            @"mip_filter":(@[@"None",@"Nearest",@"Linear"])[MIN((NSUInteger)sd.mipFilter,2u)],
-            @"address_mode_s":addresses[sd.sAddressMode],@"address_mode_t":addresses[sd.tAddressMode],@"address_mode_r":addresses[sd.rAddressMode],
-            @"coordinates":@"Pixel",@"compare_function":compare[sd.compareFunction],@"max_anisotropy":@(sd.maxAnisotropy),
-            @"lod_min_clamp":@(sd.lodMinClamp),@"lod_max_clamp":@(sd.lodMaxClamp),
-            @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN((NSUInteger)sd.borderColor,2u)],
+        if(addrS>=addresses.count || addrT>=addresses.count || addrR>=addresses.count || cmpFn>=compare.count) return nil;
+        s->_pixelState=@{@"min_filter":minF==MTLSamplerMinMagFilterLinear?@"Linear":@"Nearest",
+            @"mag_filter":magF==MTLSamplerMinMagFilterLinear?@"Linear":@"Nearest",
+            @"mip_filter":(@[@"None",@"Nearest",@"Linear"])[MIN(mipF,2u)],
+            @"address_mode_s":addresses[addrS],@"address_mode_t":addresses[addrT],@"address_mode_r":addresses[addrR],
+            @"coordinates":@"Pixel",@"compare_function":compare[cmpFn],@"max_anisotropy":@(maxAniso),
+            @"lod_min_clamp":@(lodMin),@"lod_max_clamp":@(lodMax),
+            @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN(borderCol,2u)],
             @"reduction":@"WeightedAverage",@"lod_bias":@0};
         nvlog("pixel sampler: %s",s->_pixelState.description.UTF8String);
     }
-    int linear = (sd.minFilter == MTLSamplerMinMagFilterLinear || sd.magFilter == MTLSamplerMinMagFilterLinear);
-    int repeat = (sd.sAddressMode == MTLSamplerAddressModeRepeat);
+    int linear = (minF == MTLSamplerMinMagFilterLinear || magF == MTLSamplerMinMagFilterLinear);
+    int repeat = (addrS == MTLSamplerAddressModeRepeat);
     int failed;
-    if (sd.normalizedCoordinates && !getenv("NVMTL_NO_SAMPLER_CONTRACT")) {
-        if ((NSUInteger)sd.minFilter > 1 || (NSUInteger)sd.magFilter > 1 || (NSUInteger)sd.mipFilter > 2 ||
-            (NSUInteger)sd.sAddressMode > 5 || (NSUInteger)sd.tAddressMode > 5 || (NSUInteger)sd.rAddressMode > 5 ||
-            (NSUInteger)sd.compareFunction > 7 || (NSUInteger)sd.borderColor > 2 || sd.maxAnisotropy < 1 || sd.maxAnisotropy > 16) return nil;
-        nvmtl_sampler_desc request = { .min_filter = (uint32_t)sd.minFilter, .mag_filter = (uint32_t)sd.magFilter,
-            .mip_filter = (uint32_t)sd.mipFilter, .address_s = (uint32_t)sd.sAddressMode, .address_t = (uint32_t)sd.tAddressMode,
-            .address_r = (uint32_t)sd.rAddressMode, .compare_function = (uint32_t)sd.compareFunction,
-            .max_anisotropy = (uint32_t)sd.maxAnisotropy, .border_color = (uint32_t)sd.borderColor,
-            .lod_min = sd.lodMinClamp, .lod_max = sd.lodMaxClamp };
+    if (norm && !noContract) {
+        if (minF > 1 || magF > 1 || mipF > 2 ||
+            addrS > 5 || addrT > 5 || addrR > 5 ||
+            cmpFn > 7 || borderCol > 2 || maxAniso < 1 || maxAniso > 16) return nil;
+        nvmtl_sampler_desc request = { .min_filter = (uint32_t)minF, .mag_filter = (uint32_t)magF,
+            .mip_filter = (uint32_t)mipF, .address_s = (uint32_t)addrS, .address_t = (uint32_t)addrT,
+            .address_r = (uint32_t)addrR, .compare_function = (uint32_t)cmpFn,
+            .max_anisotropy = (uint32_t)maxAniso, .border_color = (uint32_t)borderCol,
+            .lod_min = lodMin, .lod_max = lodMax };
         failed = nvmtl_vk_sampler_create_desc(&request, &s->_s);
     } else
         failed = nvmtl_vk_sampler_create(linear, repeat, &s->_s);
     if (failed) { nvlog("newSamplerStateWithDescriptor: FAILED"); return nil; }
+    if (useFastCache && scHolder) {
+        uint32_t slot = 0u;
+        uint64_t gen = 0ull;
+        if (nvmtl_ws_sampler_cache_insert(&scHolder->_cache, &sk, &slot, &gen, NULL)) {
+            os_unfair_lock_lock(&scHolder->_slotLock);
+            if (gen >= scHolder->_slotGen[slot]) {
+                scHolder->_slots[slot] = s;
+                scHolder->_slotGen[slot] = gen;
+            }
+            os_unfair_lock_unlock(&scHolder->_slotLock);
+        }
+    }
     nvlog("newSamplerStateWithDescriptor: -> %p vk %p (%s, %s) min %lu mag %lu mip %lu lod %.2f..%.2f norm %d addr %lu/%lu aniso %lu label %s",
-          (__bridge void *)s, s->_s.s, linear ? "linear" : "nearest", repeat ? "repeat" : "clamp", (unsigned long)sd.minFilter, (unsigned long)sd.magFilter,
-          (unsigned long)sd.mipFilter, sd.lodMinClamp, sd.lodMaxClamp, (int)sd.normalizedCoordinates, (unsigned long)sd.sAddressMode,
-          (unsigned long)sd.tAddressMode, (unsigned long)sd.maxAnisotropy, sd.label.UTF8String ?: "-");
+          (__bridge void *)s, s->_s.s, linear ? "linear" : "nearest", repeat ? "repeat" : "clamp", (unsigned long)minF, (unsigned long)magF,
+          (unsigned long)mipF, lodMin, lodMax, (int)norm, (unsigned long)addrS,
+          (unsigned long)addrT, (unsigned long)maxAniso, sdLabel.UTF8String ?: "-");
     return s; }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {

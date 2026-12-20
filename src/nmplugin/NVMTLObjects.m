@@ -3349,8 +3349,28 @@ static inline uint32_t nvmtl_capture_vstride(const NVMTLRenderCommandEncoder *e,
     return ((e->_vstrideSet & (1u << i)) != 0u) ? e->_vstride[i] : 0u;
 }
 
+@interface NVMTLRenderCommandEncoder () { @public nvmtl_ws_enc_state *_wsState; } @end
+
+static inline nvmtl_ws_enc_state *nvmtl_ws_enc_ensure(NVMTLRenderCommandEncoder *e) {
+    if (!e || !nvmtl_ws_hotpath_enabled()) return NULL;
+    if (!e->_wsState) e->_wsState = nvmtl_ws_enc_pool_acquire(nvmtl_ws_default_enc_pool());
+    return e->_wsState;
+}
+
+static inline int nvmtl_ws_enc_apply_topology(NVMTLRenderCommandEncoder *e, unsigned type) {
+    nvmtl_ws_enc_state *ws = e->_wsState;
+    if (ws && !e->_cb->_c.nobind && !nvmtl_ws_enc_set_topology(ws, type)) return 0;
+    int rc = nvmtl_vk_cmd_set_topology(&e->_cb->_c, type);
+    if (ws && (rc != 0 || e->_cb->_c.nobind)) nvmtl_ws_enc_invalidate_topology(ws);
+    return rc;
+}
+
 @implementation NVMTLRenderCommandEncoder
 - (void)dealloc {
+    if (_wsState) {
+        nvmtl_ws_enc_pool_release(nvmtl_ws_default_enc_pool(), _wsState);
+        _wsState = NULL;
+    }
     if (_g1Shadow) {
         nvmtl_g1_shadow_encoder_destroy(_g1Shadow);
         _g1Shadow = NULL;
@@ -3477,10 +3497,24 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         selected=[self nvmtlSamplerPipeline];
         if (!selected) return NO;
     }
-    if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
-    nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
+    nvmtl_ws_enc_state *ws = _wsState;
+    if (!ws || nvmtl_ws_enc_mark_pipeline_retained(ws, (__bridge const void *)selected)) {
+        if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];
+        [_cb->_resources addObject:selected];
+    }
+    if (!ws || nvmtl_ws_enc_set_pipeline(ws, (__bridge const void *)selected, selected->_p.pipe, selected->_p.tess != 0u)) {
+        nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
+    }
+    NVMTLFunction *vf = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
+    NVMTLFunction *ff = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
+    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   vf, _vbufAt, _vbufOff);
+    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, ff, _fbufAt, _fbufOff);
+    if (ws) {
+        if (vf && [vf isKindOfClass:[NVMTLFunction class]] && vf->_embedded.count)
+            nvmtl_ws_enc_invalidate_stage_tex_samp(ws, NVMTL_WS_STAGE_VERTEX);
+        if (ff && [ff isKindOfClass:[NVMTLFunction class]] && ff->_embedded.count)
+            nvmtl_ws_enc_invalidate_stage_tex_samp(ws, NVMTL_WS_STAGE_FRAGMENT);
+    }
     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
     return YES;
 }
@@ -3640,13 +3674,23 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
     // NVMTL_DUMP_PSO=<text>: the first encoder that sets a pipeline whose label contains it has the fragment buffers bound
     // at its end dumped, as NVMTL_DUMP_GROUP does, for apps that label pipelines but push no debug groups (diagnostic)
-    { static const char *want; static int once; static _Atomic int armed; if (!once) { once = 1; want = getenv("NVMTL_DUMP_PSO"); }
+    static const char *want; static int once; static _Atomic int armed;
+    if (!once) { once = 1; want = getenv("NVMTL_DUMP_PSO"); }
+    if (want) {
       NSString *lbl = ps.label;
-      if (want && !strcmp(want, "?") && lbl) { static NSMutableSet *seen; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+      if (!strcmp(want, "?") && lbl) { static NSMutableSet *seen; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
           pthread_mutex_lock(&mu); if (!seen) seen = [NSMutableSet new]; BOOL n = ![seen containsObject:lbl]; if (n) [seen addObject:lbl];
           pthread_mutex_unlock(&mu); if (n) nvlog("NVMTL_DUMP_PSO: pipeline label %s", lbl.UTF8String); }
-      if (want && *want && lbl && strstr(lbl.UTF8String ?: "", want) && !atomic_exchange(&armed, 1)) { _dumpPso = YES; _dumpName = [lbl copy]; } }
-    { NVMTLRenderPipelineState *p_ = (NVMTLRenderPipelineState *)ps;
+      if (*want && lbl && strstr(lbl.UTF8String ?: "", want) && !atomic_exchange(&armed, 1)) { _dumpPso = YES; _dumpName = [lbl copy]; } }
+    NVMTLRenderPipelineState *p = (NVMTLRenderPipelineState *)ps;
+    if (!p) { nvlog("encoder: nil render pipeline refused"); return; }
+    if (_begun && _ps == p && !_g1Shadow && !_g1Cap && !_g2Cap && !_cb->_c.pt_open && !nvmtl_trace_on()) {
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws && !nvmtl_ws_enc_set_pipeline(ws, (__bridge const void *)p, p->_p.pipe, p->_p.tess != 0u)) {
+            return;
+        }
+    }
+    { NVMTLRenderPipelineState *p_ = p;
       if (p_ && nvmtl_trace_on()) {
           extern int nvmtl_vk_pipeline_stats(void *pipe, char *out, size_t n);
           uint32_t hv = 0, hf = 0;
@@ -3675,8 +3719,6 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 nvtrace("  REFL fs %s fc %lu air %lu spv %lu:%s", ff->_fname.UTF8String, (unsigned long)ff->_fc.count, (unsigned long)ff->_air.length,
                         (unsigned long)ff->_spirv.length, tx.UTF8String); } }
       } }
-    NVMTLRenderPipelineState *p = (NVMTLRenderPipelineState *)ps;
-    if (!p) { nvlog("encoder: nil render pipeline refused"); return; }
     if (_begun && !nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
         nvlog("encoder: incompatible render pipeline refused before changing draw state"); return;
     }
@@ -3694,6 +3736,14 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
         if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
         [self nvmtlApplyDepthStencil];
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws) {
+            (void)nvmtl_ws_enc_set_pipeline(ws, (__bridge const void *)p, p->_p.pipe, p->_p.tess != 0u);
+            (void)nvmtl_ws_enc_mark_pipeline_retained(ws, (__bridge const void *)p);
+            (void)nvmtl_ws_enc_set_cull(ws, _cull);
+            if (_hasVP) (void)nvmtl_ws_enc_set_viewport(ws, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+            if (_hasSC) (void)nvmtl_ws_enc_set_scissor(ws, _sc[0], _sc[1], _sc[2], _sc[3]);
+        }
     } else if (!nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
         static int said; if (said++ < 8) nvlog("G12 setRenderPipelineState: pipeline (fmt %u depth %d) does NOT match the pass in progress "
             "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
@@ -3706,6 +3756,14 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
         if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
         [self nvmtlApplyDepthStencil];
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws) {
+            (void)nvmtl_ws_enc_set_pipeline(ws, (__bridge const void *)p, p->_p.pipe, p->_p.tess != 0u);
+            (void)nvmtl_ws_enc_mark_pipeline_retained(ws, (__bridge const void *)p);
+            (void)nvmtl_ws_enc_set_cull(ws, _cull);
+            if (_hasVP) (void)nvmtl_ws_enc_set_viewport(ws, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+            if (_hasSC) (void)nvmtl_ws_enc_set_scissor(ws, _sc[0], _sc[1], _sc[2], _sc[3]);
+        }
         static int told; if (!told++) nvlog("G12 a second pipeline was bound inside one encoder (first time in this process)");
     }
     if (_g1Shadow) {
@@ -3809,11 +3867,26 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (!nb) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)i); return; }
+    if (!_g1Shadow && !_g1Cap && !_g2Cap && !nvmtl_trace_on() &&
+        i < NVMTL_WS_ENC_BUF_SLOTS && nb->_b.buf && off < nb->_b.size) {
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws && !nvmtl_ws_enc_set_buffer(ws, NVMTL_WS_STAGE_VERTEX, (uint32_t)i,
+                                           (__bridge const void *)nb, nb->_b.buf,
+                                           (uint64_t)off, (uint64_t)nb->_b.size)) {
+            return;
+        }
+    } else if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS) {
+        nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
+    }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:nb];
     if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; }
     nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
-    if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
+    if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) {
+        nvlog("setVertexBuffer: bind FAILED");
+        if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS)
+            nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
+    }
     if (_g1Shadow && i < NVMTL_G1_MAX_VERTEX_BUFFERS) {
         const uint64_t va_b = nb->_nativeBuf ? (nvmtl_vk_native_buf_va(nb->_nativeBuf) + (uint64_t)off) : 0ull;
         const uint64_t va_a = nvmtl_vk_buffer_address(&nb->_b) + (uint64_t)off;
@@ -3829,6 +3902,8 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
 }
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
     if (!_cb) return;
+    if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS)
+        nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
     if (!a) {
         nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL);
@@ -3839,10 +3914,15 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     nvmtl_retain_resource(_cb, a);
     if (i < NVMTL_NBUFAT) { _vbufAt[i] = a; _vbufOff[i] = 0; }
     if (nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &a->_as)) nvlog("setVertexAccelerationStructure: bind FAILED");
-    if (a->_uid.buf) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0);
+    if (a->_uid.buf) {
+        nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0);
+        if (_wsState) nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_VERTEX, 31u);
+    }
 }
 - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
     if (!_cb) return;
+    if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS)
+        nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
     if (!a) {
         nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL);
@@ -3853,16 +3933,34 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     nvmtl_retain_resource(_cb, a);
     if (i < NVMTL_NBUFAT) { _fbufAt[i] = a; _fbufOff[i] = 0; }
     if (nvmtl_vk_bind_as(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &a->_as)) nvlog("setFragmentAccelerationStructure: bind FAILED");
-    if (a->_uid.buf) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0);
+    if (a->_uid.buf) {
+        nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0);
+        if (_wsState) nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_FRAGMENT, 31u);
+    }
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (!nb) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
+    if (!_g1Cap && !_g2Cap && !nvmtl_trace_on() &&
+        i < NVMTL_WS_ENC_BUF_SLOTS && nb->_b.buf && off < nb->_b.size) {
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws && !nvmtl_ws_enc_set_buffer(ws, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i,
+                                           (__bridge const void *)nb, nb->_b.buf,
+                                           (uint64_t)off, (uint64_t)nb->_b.size)) {
+            return;
+        }
+    } else if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS) {
+        nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
+    }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:nb];
     if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
     nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
-    if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
+    if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) {
+        nvlog("setFragmentBuffer: bind FAILED");
+        if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS)
+            nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
+    }
     if (_g1Cap) {
         if (i < NVMTL_G1_MAX_VERTEX_BUFFERS) nvmtl_g1_capture_bind_buffer(_g1Cap, 1, (uint32_t)i, nb, (uint64_t)off);
         else nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
@@ -3873,6 +3971,11 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
 }
 static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
 - (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
+    if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS && (set == NVMTL_SET_VERTEX || set == NVMTL_SET_FRAGMENT)) {
+        nvmtl_ws_enc_invalidate_buffer(_wsState,
+                                       set == NVMTL_SET_VERTEX ? NVMTL_WS_STAGE_VERTEX : NVMTL_WS_STAGE_FRAGMENT,
+                                       (uint32_t)i);
+    }
     size_t roff = 0;
     NVMTLBuffer *nb = nvmtl_bytes_ring(_cb, len, &roff);
     const BOOL ring = nb != nil;
@@ -3905,24 +4008,67 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
+    NVMTLTexture *rt = nt->_parent ? nt->_parent : nt;
+    const BOOL wsTexEligible = (i < NVMTL_WS_ENC_TEX_SLOTS) && !nt->_tbView &&
+        !(nt->_stex && !_cb->_c.in_rp) && !rt->_hostCopy && !rt->_vramOn && !rt->_bufCopy &&
+        (!rt->_surf || nvmtl_ss_epoch() == rt->_ssBindEpoch);
+    if (wsTexEligible && !nvmtl_trace_on()) {
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws) {
+            const uint64_t igen = __atomic_load_n(&rt->_iGen, __ATOMIC_ACQUIRE);
+            void *sv = nt->_swzView ? nt->_swzView : (nt->_ownView ? nt->_ownView : rt->_i.view);
+            void *stv = nt->_stex ? (nt->_ownStorageView ? nt->_ownStorageView :
+                (nt->_ownView ? nt->_ownView : nvmtl_srgb_select_view(1, rt->_i.view, rt->_i.storage_view))) : NULL;
+            if (sv && !nvmtl_ws_enc_set_texture(ws, NVMTL_WS_STAGE_VERTEX, (uint32_t)i,
+                                                (__bridge const void *)nt, sv, stv, igen, 0u)) {
+                return;
+            }
+        }
+    } else if (_wsState && i < NVMTL_WS_ENC_TEX_SLOTS) {
+        nvmtl_ws_enc_invalidate_texture(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
+    }
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_in_for_cb(_cb, nt);
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nt->_stex && !_cb->_c.in_rp) (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], 1);
-    if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("setVertexTexture: bind FAILED");
+    if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) {
+        nvlog("setVertexTexture: bind FAILED");
+        if (_wsState && i < NVMTL_WS_ENC_TEX_SLOTS)
+            nvmtl_ws_enc_invalidate_texture(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
+    }
     nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvstorageview] : NULL);
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     NVMTLSamplerState *ns = (NVMTLSamplerState *)s;
-    if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, ns ? &ns->_s : NULL)) {
-        nvlog("setFragmentSamplerState: invalid index or bind failure"); return;
+    if (i < NVMTL_WS_ENC_SAMPLER_SLOTS && !_g1Shadow && !_g1Cap && !nvmtl_trace_on()) {
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws) {
+            const void *vks = ns ? ns->_s.s : NULL;
+            const float lo = ns ? ns->_s.desc.lod_min : 0.0f;
+            const float hi = ns ? ns->_s.desc.lod_max : 0.0f;
+            if (!nvmtl_ws_enc_set_sampler(ws, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i,
+                                          (__bridge const void *)ns, vks, lo, hi)) {
+                return;
+            }
+        }
+    } else if (_wsState && i < NVMTL_WS_ENC_SAMPLER_SLOTS) {
+        nvmtl_ws_enc_invalidate_sampler(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
     }
-    if (!_fragmentSamplers) _fragmentSamplers=[NSMutableDictionary new];
-    NSString *key=nvmtl_sampler_index_key(i);
-    if (nvmtl_pixel_sampler_update(_fragmentSamplers,key,ns ? ns->_pixelState : nil)) _pixelSamplerKey=nil;
-    nvtrace("FRAGMENT SAMPLER[%lu] pixel=%d bound=%d %p min %u mag %u mip %u lod %.2f..%.2f",(unsigned long)i,ns && ns->_pixelState!=nil,ns!=nil,(__bridge void *)ns,
+    if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, ns ? &ns->_s : NULL)) {
+        nvlog("setFragmentSamplerState: invalid index or bind failure");
+        if (_wsState && i < NVMTL_WS_ENC_SAMPLER_SLOTS)
+            nvmtl_ws_enc_invalidate_sampler(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
+        return;
+    }
+    NSDictionary *psDict = ns ? ns->_pixelState : nil;
+    if (psDict || _fragmentSamplers) {
+        if (!_fragmentSamplers) _fragmentSamplers=[NSMutableDictionary new];
+        NSString *key=nvmtl_sampler_index_key(i);
+        if (nvmtl_pixel_sampler_update(_fragmentSamplers,key,psDict)) _pixelSamplerKey=nil;
+    }
+    nvtrace("FRAGMENT SAMPLER[%lu] pixel=%d bound=%d %p min %u mag %u mip %u lod %.2f..%.2f",(unsigned long)i,psDict!=nil,ns!=nil,(__bridge void *)ns,
             ns ? ns->_s.desc.min_filter : 9u, ns ? ns->_s.desc.mag_filter : 9u, ns ? ns->_s.desc.mip_filter : 9u, ns ? ns->_s.desc.lod_min : 0.f, ns ? ns->_s.desc.lod_max : 0.f);
     if(ns) { if (!_cb->_resources) _cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:ns]; }
     if (_g1Shadow) {
@@ -3946,27 +4092,70 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     NVMTLSamplerState *ns = (NVMTLSamplerState *)s;
-    if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, ns ? &ns->_s : NULL)) {
-        nvlog("setVertexSamplerState: invalid index or bind failure"); return;
+    if (i < NVMTL_WS_ENC_SAMPLER_SLOTS && !nvmtl_trace_on()) {
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws) {
+            const void *vks = ns ? ns->_s.s : NULL;
+            const float lo = ns ? ns->_s.desc.lod_min : 0.0f;
+            const float hi = ns ? ns->_s.desc.lod_max : 0.0f;
+            if (!nvmtl_ws_enc_set_sampler(ws, NVMTL_WS_STAGE_VERTEX, (uint32_t)i,
+                                          (__bridge const void *)ns, vks, lo, hi)) {
+                return;
+            }
+        }
+    } else if (_wsState && i < NVMTL_WS_ENC_SAMPLER_SLOTS) {
+        nvmtl_ws_enc_invalidate_sampler(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
     }
-    if (!_vertexSamplers) _vertexSamplers=[NSMutableDictionary new];
-    NSString *key=nvmtl_sampler_index_key(i);
-    if (nvmtl_pixel_sampler_update(_vertexSamplers,key,ns ? ns->_pixelState : nil)) _pixelSamplerKey=nil;
-    nvtrace("VERTEX SAMPLER[%lu] pixel=%d bound=%d",(unsigned long)i,ns && ns->_pixelState!=nil,ns!=nil);
+    if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, ns ? &ns->_s : NULL)) {
+        nvlog("setVertexSamplerState: invalid index or bind failure");
+        if (_wsState && i < NVMTL_WS_ENC_SAMPLER_SLOTS)
+            nvmtl_ws_enc_invalidate_sampler(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
+        return;
+    }
+    NSDictionary *psDict = ns ? ns->_pixelState : nil;
+    if (psDict || _vertexSamplers) {
+        if (!_vertexSamplers) _vertexSamplers=[NSMutableDictionary new];
+        NSString *key=nvmtl_sampler_index_key(i);
+        if (nvmtl_pixel_sampler_update(_vertexSamplers,key,psDict)) _pixelSamplerKey=nil;
+    }
+    nvtrace("VERTEX SAMPLER[%lu] pixel=%d bound=%d",(unsigned long)i,psDict!=nil,ns!=nil);
     if(ns) { if (!_cb->_resources) _cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:ns]; }
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
+    NVMTLTexture *rt = nt->_parent ? nt->_parent : nt;
+    const BOOL wsTexEligible = (i < NVMTL_WS_ENC_TEX_SLOTS) && !nt->_tbView &&
+        !(nt->_stex && !_cb->_c.in_rp) && !rt->_hostCopy && !rt->_vramOn && !rt->_bufCopy &&
+        (!rt->_surf || nvmtl_ss_epoch() == rt->_ssBindEpoch);
+    if (wsTexEligible && !_g1Shadow && !_g1Cap && !nvmtl_trace_on()) {
+        nvmtl_ws_enc_state *ws = nvmtl_ws_enc_ensure(self);
+        if (ws) {
+            const uint64_t igen = __atomic_load_n(&rt->_iGen, __ATOMIC_ACQUIRE);
+            void *sv = nt->_swzView ? nt->_swzView : (nt->_ownView ? nt->_ownView : rt->_i.view);
+            void *stv = nt->_stex ? (nt->_ownStorageView ? nt->_ownStorageView :
+                (nt->_ownView ? nt->_ownView : nvmtl_srgb_select_view(1, rt->_i.view, rt->_i.storage_view))) : NULL;
+            if (sv && !nvmtl_ws_enc_set_texture(ws, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i,
+                                                (__bridge const void *)nt, sv, stv, igen, 0u)) {
+                return;
+            }
+        }
+    } else if (_wsState && i < NVMTL_WS_ENC_TEX_SLOTS) {
+        nvmtl_ws_enc_invalidate_texture(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
+    }
     nvmtl_retain_resource(_cb, nt);
-    nvmtl_surface_cpu_dump(nt->_parent ? nt->_parent : nt);
+    nvmtl_surface_cpu_dump(rt);
     nvmtl_surface_in_for_cb(_cb, nt);
-    { NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
+    { nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
         rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil); }
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nt->_stex && !_cb->_c.in_rp) (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], 1);
-    if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) nvlog("setFragmentTexture: bind FAILED");
+    if (nvmtl_vk_bind_texture_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) {
+        nvlog("setFragmentTexture: bind FAILED");
+        if (_wsState && i < NVMTL_WS_ENC_TEX_SLOTS)
+            nvmtl_ws_enc_invalidate_texture(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
+    }
     nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvstorageview] : NULL);
     if (!nt->_stex && (nt.usage & MTLTextureUsageShaderWrite)) {
         // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
@@ -3995,7 +4184,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
         extern void nvmtl_vk_trace_samplers(nvk_cmdbuf *, char *, size_t); nvmtl_vk_trace_samplers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  FSLOTS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_ws_enc_apply_topology(self, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvtrace("  direct start %lu count %lu instances %lu", (unsigned long)start, (unsigned long)count, (unsigned long)instances);
     nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances, (uint32_t)baseInstance);
@@ -4249,6 +4438,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
     [self nvmtlCloseVisibility];
     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
+    if (_wsState) {
+        nvmtl_ws_enc_pool_release(nvmtl_ws_default_enc_pool(), _wsState);
+        _wsState = NULL;
+    }
+    if (_visRecords.count) {
     NSMutableDictionary *groups = [NSMutableDictionary new];
     BOOL needScratch = NO;
     for (NSArray *record in _visRecords) {
@@ -4289,6 +4483,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             [self nvmtlVisibilityError:[NSString stringWithFormat:@"visibility: accumulation failed at offset %zu", offset]];
     }
     _visRecords = nil;
+    }
     if (_begun) return;
     if (_refused) return;
     switch (nvmtl_vk_pass_kind(&_pass)) {
@@ -4309,7 +4504,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setViewport:(MTLViewport)v {
     nvtrace("VP %.4g %.4g %.4g %.4g z %.3g %.3g", v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
     _vp[0] = (float)v.originX; _vp[1] = (float)v.originY; _vp[2] = (float)v.width; _vp[3] = (float)v.height; _vp[4] = (float)v.znear; _vp[5] = (float)v.zfar; _hasVP = YES;
-    if (_begun) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+    if (_begun) {
+        nvmtl_ws_enc_state *ws = (!_g1Shadow && !_g1Cap && !_g2Cap) ? nvmtl_ws_enc_ensure(self) : NULL;
+        if (!ws || nvmtl_ws_enc_set_viewport(ws, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]))
+            nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+    }
     if (_g1Shadow) {
         nvmtl_g1_viewport gvp = { _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5] };
         nvmtl_g1_shadow_encoder_set_viewport(_g1Shadow, &gvp);
@@ -4341,11 +4540,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g2_runtime_capture_set_scissor(_g2Cap, &g2sc);
     }
     if (!_begun) return;
-    nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)r.x, (int32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
+    nvmtl_ws_enc_state *ws = (!_g1Shadow && !_g1Cap && !_g2Cap) ? nvmtl_ws_enc_ensure(self) : NULL;
+    if (!ws || nvmtl_ws_enc_set_scissor(ws, _sc[0], _sc[1], _sc[2], _sc[3]))
+        nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)r.x, (int32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
 }
 - (void)setCullMode:(MTLCullMode)mode {
     _cull = (_cull & 4) | (mode == MTLCullModeFront ? 1 : mode == MTLCullModeBack ? 2 : 0);
-    if (_begun) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    if (_begun) {
+        nvmtl_ws_enc_state *ws = !_g2Cap ? nvmtl_ws_enc_ensure(self) : NULL;
+        if (!ws || nvmtl_ws_enc_set_cull(ws, _cull)) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    }
     if (_g2Cap) {
         uint32_t g2cull = NVMTL_G2_MTL_CULL_NONE;
         if (mode == MTLCullModeFront) g2cull = NVMTL_G2_MTL_CULL_FRONT;
@@ -4355,7 +4559,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setFrontFacingWinding:(MTLWinding)w {
     _cull = (_cull & 3) | (w == MTLWindingCounterClockwise ? 4 : 0);
-    if (_begun) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    if (_begun) {
+        nvmtl_ws_enc_state *ws = !_g2Cap ? nvmtl_ws_enc_ensure(self) : NULL;
+        if (!ws || nvmtl_ws_enc_set_cull(ws, _cull)) nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+    }
     if (_g2Cap) {
         const uint32_t rw = (uint32_t)w;
         const uint32_t g2w = (rw == 0u) ? NVMTL_G2_MTL_WINDING_CW :
@@ -4461,7 +4668,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
         extern void nvmtl_vk_trace_samplers(nvk_cmdbuf *, char *, size_t); nvmtl_vk_trace_samplers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  FSLOTS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_ws_enc_apply_topology(self, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
     nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
@@ -4533,9 +4740,18 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     nvtrace("VBOFF[%lu] -> %lu", (unsigned long)i, (unsigned long)off);
+    if (!_g1Cap && !_g2Cap && !nvmtl_trace_on() && _wsState && i < NVMTL_WS_ENC_BUF_SLOTS) {
+        if (!nvmtl_ws_enc_set_buffer_offset(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i, (uint64_t)off))
+            return;
+    } else if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS) {
+        nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
+    }
     if (i < NVMTL_NBUFAT && _vbufAt[i]) _vbufOff[i] = off;
-    if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off))
+    if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off)) {
         nvlog("setVertexBufferOffset: nothing bound at vertex index %lu", (unsigned long)i);
+        if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS)
+            nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i);
+    }
     if (_g1Cap && i < NVMTL_G1_MAX_VERTEX_BUFFERS && i < NVMTL_NBUFAT && _vbufAt[i] &&
         [(id)_vbufAt[i] isKindOfClass:[NVMTLBuffer class]])
         nvmtl_g1_capture_bind_buffer(_g1Cap, 0, (uint32_t)i, _vbufAt[i], (uint64_t)off);
@@ -4567,9 +4783,18 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     [self setVertexBytes:b length:l atIndex:i]; [self nvmtlVertexStride:st atIndex:i]; }
 - (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     nvtrace("FBOFF[%lu] -> %lu", (unsigned long)i, (unsigned long)off);
+    if (!_g1Cap && !_g2Cap && !nvmtl_trace_on() && _wsState && i < NVMTL_WS_ENC_BUF_SLOTS) {
+        if (!nvmtl_ws_enc_set_buffer_offset(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i, (uint64_t)off))
+            return;
+    } else if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS) {
+        nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
+    }
     if (i < NVMTL_NBUFAT && _fbufAt[i]) _fbufOff[i] = off;
-    if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, off))
+    if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, off)) {
         nvlog("setFragmentBufferOffset: nothing bound at fragment index %lu", (unsigned long)i);
+        if (_wsState && i < NVMTL_WS_ENC_BUF_SLOTS)
+            nvmtl_ws_enc_invalidate_buffer(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i);
+    }
     if (_g1Cap && i < NVMTL_G1_MAX_VERTEX_BUFFERS && i < NVMTL_NBUFAT && _fbufAt[i] &&
         [(id)_fbufAt[i] isKindOfClass:[NVMTLBuffer class]])
         nvmtl_g1_capture_bind_buffer(_g1Cap, 1, (uint32_t)i, _fbufAt[i], (uint64_t)off);
@@ -4598,7 +4823,15 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     [self setFragmentSamplerState:ss atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
     nvtrace("FRAGMENT SAMPLER[%lu] clamp %.2f..%.2f", (unsigned long)i, lo, hi);
-    if (ns && i < 16) { const nvk_sampler *v = [ns nvmtlClampedLo:lo hi:hi]; if (v != &ns->_s) nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, v); }
+    if (ns && i < 16) {
+        const nvk_sampler *v = [ns nvmtlClampedLo:lo hi:hi];
+        if (v != &ns->_s) {
+            nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, v);
+            if (_wsState && i < NVMTL_WS_ENC_SAMPLER_SLOTS)
+                (void)nvmtl_ws_enc_set_sampler(_wsState, NVMTL_WS_STAGE_FRAGMENT, (uint32_t)i,
+                                               (__bridge const void *)ns, v->s, lo, hi);
+        }
+    }
     NSString *key=nvmtl_sampler_index_key(i);
     if(_fragmentSamplers[key]) {
         NSMutableDictionary *state=[_fragmentSamplers[key] mutableCopy];
@@ -4609,7 +4842,15 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setVertexSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
     [self setVertexSamplerState:ss atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
-    if (ns && i < 16) { const nvk_sampler *v = [ns nvmtlClampedLo:lo hi:hi]; if (v != &ns->_s) nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, v); }
+    if (ns && i < 16) {
+        const nvk_sampler *v = [ns nvmtlClampedLo:lo hi:hi];
+        if (v != &ns->_s) {
+            nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, v);
+            if (_wsState && i < NVMTL_WS_ENC_SAMPLER_SLOTS)
+                (void)nvmtl_ws_enc_set_sampler(_wsState, NVMTL_WS_STAGE_VERTEX, (uint32_t)i,
+                                               (__bridge const void *)ns, v->s, lo, hi);
+        }
+    }
     NSString *key=nvmtl_sampler_index_key(i);
     if(_vertexSamplers[key]) {
         NSMutableDictionary *state=[_vertexSamplers[key] mutableCopy];
@@ -4666,7 +4907,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
         extern void nvmtl_vk_trace_samplers(nvk_cmdbuf *, char *, size_t); nvmtl_vk_trace_samplers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  FSLOTS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_ws_enc_apply_topology(self, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvmtl_vk_cmd_draw_indirect(&_cb->_c, &nb->_b, off);
     if (_g1Shadow) {
@@ -4698,7 +4939,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
         extern void nvmtl_vk_trace_samplers(nvk_cmdbuf *, char *, size_t); nvmtl_vk_trace_samplers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  FSLOTS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_ws_enc_apply_topology(self, (unsigned)type)) return;
     if ([self nvmtlVertexInputs]) return;
     nvmtl_vk_cmd_draw_indexed_indirect(&_cb->_c, &ni->_b, ioff, it == MTLIndexTypeUInt32, &nb->_b, off);
     if (_g1Shadow) {
