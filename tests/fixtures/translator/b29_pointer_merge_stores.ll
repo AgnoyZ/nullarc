@@ -1,7 +1,9 @@
 ; SPDX-License-Identifier: MIT
-; Synthetic B-29 negative control: the merged pointer is stored through, which
-; no Vulkan storage class can represent. The unpatched and patched translator
-; must both refuse it rather than emit invalid SPIR-V.
+; Synthetic B-29 store-through reproducer: a pointer phi merges a function-local
+; alloca with a module-scope addrspace(0) private global and stores through the
+; merged pointer. Vulkan forbids a pointer OpPhi in Function/Private storage, so
+; the translator lowers the merge with an integer arm-tag phi and tag-guarded
+; stores to each concrete arm pointer, emitting valid SPIR-V with no pointer phi.
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32"
 target triple = "air64_v28-apple-macosx26.7.0"
 

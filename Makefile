@@ -486,6 +486,11 @@ test-metal-native-compute-p3-probe:
 	python3 -B tests/test_metal_native_compute_p3_probe.py
 	@echo "test-metal-native-compute-p3-probe: OK (offline Metal API P3 compute probe source/compile/offline tests, 0 GPU submissions)"
 
+.PHONY: test-native-compute-metal-e2e
+test-native-compute-metal-e2e:
+	python3 -B tests/test_native_compute_metal_e2e.py
+	@echo "test-native-compute-metal-e2e: OK (offline Metal compute E2E probe compile/offline/compat discovery tests, 0 GPU submissions)"
+
 test-native-compute-p2: $(TEST_BIN_DIR)/test_native_compute_p2
 	$(TEST_BIN_DIR)/test_native_compute_p2
 

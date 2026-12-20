@@ -345,8 +345,9 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "-j1",
                 "test-native-compute-p3",
                 "test-metal-native-compute-p3-probe",
+                "test-native-compute-metal-e2e",
             ),
-            description="Native Compute P3 GFX11 storage UAV, AIR P2/P3 bridge & Metal probe offline suite",
+            description="Native Compute P3 GFX11 storage UAV, AIR P2/P3 bridge, Metal probes & compute E2E offline suite",
             uses_make=True,
         ),
         SuiteSpec(

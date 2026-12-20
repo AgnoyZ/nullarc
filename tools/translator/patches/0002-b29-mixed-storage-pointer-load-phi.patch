@@ -1,4 +1,4 @@
-Item 76 B-29: lower a mixed-storage pointer merge when every use is a load.
+Item 76 / Wave 7B B-29: lower mixed-storage and differing Function/Private pointer merges for loads and stores.
 
 SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -9,21 +9,48 @@ modifications under the same license). Changes by the nullarc contributors are
 released under the same license.
 
 Vulkan allows an OpPhi over pointers only in the StorageBuffer, Workgroup and
-PhysicalStorageBuffer storage classes. A Metal addrspace(0) pointer phi may
-merge a Function-storage alloca with a Private-storage pointer, which LLVM
-allows and SPIR-V cannot express. When every use of that phi is a load, this
-change loads from each arm on its own incoming edge and phis the loaded
-values, which is exact; any other use keeps the existing refusal.
+PhysicalStorageBuffer storage classes. A Metal addrspace(0) pointer phi or
+select may merge a Function-storage alloca with a Private-storage pointer (or
+two distinct Function/Private objects), as seen in MPSGraph depthwiseConv_3x3.
+
+  * When every use of a mixed Function/Private pointer phi is a non-pointer
+    load, each load is materialized per incoming edge plus a value OpPhi.
+  * When a mixed Function/Private (or distinct Function/Private) pointer phi is
+    stored through (or both loaded and stored through) with no escaping uses,
+    an integer arm-tag OpPhi records the active arm at the merge block; loads
+    dispatch via OpSelect over concrete arm loads and stores emit tag-guarded
+    OpStore branches to each concrete arm pointer.
+  * Cross-storage Function/Private pointer selects likewise allow guarded
+    stores and tag-free direct loads.
+  * Any pointer-escaping or pointer-typed memory use stays refused so invalid
+    SPIR-V is never emitted.
 
 Apply from the extracted translator source root (the directory holding
 translator/translator):
     git apply 0002-b29-mixed-storage-pointer-load-phi.patch
 
 diff --git a/translator/translator/src/native/emitter/body/core_inst.rs b/translator/translator/src/native/emitter/body/core_inst.rs
-index 71e139a..efbce6c 100644
+index 71e139a..ea705b4 100644
 --- a/translator/translator/src/native/emitter/body/core_inst.rs
 +++ b/translator/translator/src/native/emitter/body/core_inst.rs
-@@ -2067,6 +2067,13 @@ impl Emitter {
+@@ -1583,6 +1583,16 @@ impl Emitter {
+                 self.emit_raw_store(&object.ty, object_id, &raw, align, instructions)?;
+                 return Ok(());
+             }
++            if let Some(mixed_phi) = self.mixed_storage_pointer_phis.get(ptr_name).cloned() {
++                let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
++                self.emit_mixed_storage_pointer_phi_store(
++                    &object.ty,
++                    object_id,
++                    &mixed_phi,
++                    instructions,
++                )?;
++                return Ok(());
++            }
+             if let Some(selected) = self.selected_pointers.get(ptr_name).cloned() {
+                 let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
+                 self.emit_selected_pointer_direct_store(
+@@ -2067,6 +2077,13 @@ impl Emitter {
          result_ty: LlType,
          instructions: &mut Vec<Instruction>,
      ) -> Result<(), String> {
@@ -37,98 +64,168 @@ index 71e139a..efbce6c 100644
          let constant = matches!(load.ptr.ty, LlType::Ptr(2));
          let saved = std::mem::replace(&mut self.constant_space_load, constant);
          let b78_hint = b78_air_access_hint(&load.ptr.ty, load.align, &result_ty);
+@@ -2109,6 +2126,15 @@ impl Emitter {
+                 )?;
+                 return Ok(());
+             }
++            if let Some(mixed_phi) = self.mixed_storage_pointer_phis.get(ptr_name).cloned() {
++                self.emit_mixed_storage_pointer_phi_load(
++                    result,
++                    &result_ty,
++                    &mixed_phi,
++                    instructions,
++                )?;
++                return Ok(());
++            }
+             if let Some(selected) = self.selected_pointers.get(ptr_name).cloned() {
+                 self.emit_selected_pointer_direct_load(
+                     result,
 diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
-index ea75a49..a9b70bf 100644
+index ea75a49..1e4dabc 100644
 --- a/translator/translator/src/native/emitter/functions.rs
 +++ b/translator/translator/src/native/emitter/functions.rs
-@@ -398,6 +398,9 @@ impl Emitter {
+@@ -398,6 +398,11 @@ impl Emitter {
          self.forward_pointer_select_conditions.clear();
          self.pointer_storage.clear();
          self.pointer_pointees.clear();
 +        self.pointer_load_uses.clear();
 +        self.pointer_nonload_uses.clear();
++        self.pointer_non_mem_uses.clear();
 +        self.materialized_pointer_loads.clear();
++        self.mixed_storage_pointer_phis.clear();
          self.local_alloca_pointees = self
              .ir
              .local_alloca_pointees
-@@ -1255,6 +1258,34 @@ impl Emitter {
+@@ -1255,6 +1260,65 @@ impl Emitter {
              }
              direct_load_pointers.retain(|name| !other_pointer_uses.contains(name));
              self.tir_direct_load_pointers = direct_load_pointers;
-+            // A pointer phi whose storage classes disagree (an alloca is
-+            // Function, a module-scope or generic pointer is Private) cannot
-+            // be an OpPhi: Vulkan allows a pointer phi only in the
-+            // StorageBuffer, Workgroup or PhysicalStorageBuffer classes. When
-+            // every use of such a phi is a load, each load is instead
-+            // materialized as a load on every incoming edge plus a phi of the
-+            // loaded values, which is exact. Any other use keeps the refusal.
++            // B-29: a pointer phi whose arms are Function/Private (mixed
++            // Function-vs-Private or differing Function/Private objects)
++            // cannot be an OpPhi: Vulkan forbids pointer OpPhi in Function and
++            // Private storage classes. Record load uses and non-load/non-mem
++            // uses so load-only merges lower to per-edge loads + value phi,
++            // and load/store merges lower via an integer arm-tag phi +
++            // tag-dispatched loads and guarded stores. Any unsupported use
++            // (call, derived GEP, pointer-typed load/store) keeps the refusal.
 +            let mut pointer_load_uses: HashMap<String, Vec<(String, LlType)>> = HashMap::new();
++            let mut pointer_non_mem_uses: HashSet<String> = HashSet::new();
 +            for block in &tir.blocks {
 +                for inst in &block.insts {
-+                    let (Some(load), Some(result), Some(result_ty)) = (
-+                        inst.load().as_deref(),
-+                        inst.result.as_ref(),
-+                        inst.result_ty.as_ref(),
-+                    ) else {
-+                        continue;
++                    let load_ptr = inst.load().as_deref().and_then(|load| match &load.ptr.value {
++                        LlValue::Local(pointer) => Some(pointer.as_str()),
++                        _ => None,
++                    });
++                    if let (Some(pointer), Some(result), Some(result_ty)) =
++                        (load_ptr, inst.result.as_ref(), inst.result_ty.as_ref())
++                    {
++                        pointer_load_uses
++                            .entry(pointer.to_string())
++                            .or_default()
++                            .push((result.clone(), result_ty.clone()));
++                        if matches!(result_ty, LlType::Ptr(_)) {
++                            pointer_non_mem_uses.insert(pointer.to_string());
++                        }
++                    }
++                    let store_ptr = if inst.opcode == "store" {
++                        inst.operands
++                            .get(1)
++                            .and_then(|op| op.as_typed_value())
++                            .and_then(|tv| match tv.value {
++                                LlValue::Local(pointer) => Some(pointer),
++                                _ => None,
++                            })
++                    } else {
++                        None
 +                    };
-+                    let LlValue::Local(pointer) = &load.ptr.value else {
-+                        continue;
-+                    };
-+                    pointer_load_uses
-+                        .entry(pointer.clone())
-+                        .or_default()
-+                        .push((result.clone(), result_ty.clone()));
++                    let store_val_is_ptr = inst.opcode == "store"
++                        && inst
++                            .operands
++                            .first()
++                            .and_then(|op| op.as_typed_value())
++                            .is_some_and(|tv| matches!(tv.ty, LlType::Ptr(_)));
++                    if store_val_is_ptr {
++                        if let Some(pointer) = store_ptr.as_ref() {
++                            pointer_non_mem_uses.insert(pointer.clone());
++                        }
++                    }
++                    inst.visit_uses(|name| {
++                        if load_ptr != Some(name) && store_ptr.as_deref() != Some(name) {
++                            pointer_non_mem_uses.insert(name.to_string());
++                        }
++                    });
 +                }
 +            }
 +            self.pointer_load_uses = pointer_load_uses;
 +            self.pointer_nonload_uses = other_pointer_uses;
++            self.pointer_non_mem_uses = pointer_non_mem_uses;
              self.byte_view_pointers = tir.byte_view_pointers.clone();
              self.pointer_phi_values = tir.pointer_phi_results.clone();
              self.pointer_phi_incoming_values = tir.pointer_phi_incoming.clone();
 diff --git a/translator/translator/src/native/emitter/mod.rs b/translator/translator/src/native/emitter/mod.rs
-index 65023be..4b05b19 100644
+index 65023be..c9ec0c8 100644
 --- a/translator/translator/src/native/emitter/mod.rs
 +++ b/translator/translator/src/native/emitter/mod.rs
-@@ -98,6 +98,9 @@ pub(super) struct Emitter {
+@@ -98,6 +98,11 @@ pub(super) struct Emitter {
      pointer_phi_values: HashSet<String>,
      pointer_phi_incoming_values: HashSet<String>,
      tir_phi_incomings: HashMap<String, Vec<(LlValue, String)>>,
 +    pointer_load_uses: HashMap<String, Vec<(String, LlType)>>,
 +    pointer_nonload_uses: HashSet<String>,
++    pointer_non_mem_uses: HashSet<String>,
 +    materialized_pointer_loads: HashSet<String>,
++    mixed_storage_pointer_phis: HashMap<String, MixedStoragePointerPhi>,
      function_param_pointees: HashMap<(String, usize), LlType>,
      function_param_nonnull: HashSet<(String, usize)>,
      function_param_nullness: HashSet<(String, usize)>,
-@@ -409,6 +412,9 @@ impl Emitter {
+@@ -175,6 +180,13 @@ struct WorkgroupPaddingBytePointer {
+     byte_offset: u64,
+ }
+ 
++#[derive(Clone, Debug)]
++struct MixedStoragePointerPhi {
++    tag_id: Word,
++    ty: LlType,
++    arms: Vec<LlValue>,
++}
++
+ #[derive(Clone, Debug)]
+ struct SelectedPointer {
+     cond: Word,
+@@ -409,6 +421,11 @@ impl Emitter {
              pointer_phi_values: HashSet::new(),
              pointer_phi_incoming_values: HashSet::new(),
              tir_phi_incomings: HashMap::new(),
 +            pointer_load_uses: HashMap::new(),
 +            pointer_nonload_uses: HashSet::new(),
++            pointer_non_mem_uses: HashSet::new(),
 +            materialized_pointer_loads: HashSet::new(),
++            mixed_storage_pointer_phis: HashMap::new(),
              function_param_pointees: HashMap::new(),
              function_param_nonnull: HashSet::new(),
              function_param_nullness: HashSet::new(),
 diff --git a/translator/translator/src/native/emitter/pointers/phi_compare.rs b/translator/translator/src/native/emitter/pointers/phi_compare.rs
-index 9f1b8b5..95f462c 100644
+index 9f1b8b5..a2e71af 100644
 --- a/translator/translator/src/native/emitter/pointers/phi_compare.rs
 +++ b/translator/translator/src/native/emitter/pointers/phi_compare.rs
-@@ -30,6 +30,9 @@ impl Emitter {
+@@ -30,6 +30,12 @@ impl Emitter {
          if self.emit_unmodeled_pointer_phi(&name, &incoming, &result_ty, instructions)? {
              return Ok(());
          }
 +        if self.emit_mixed_storage_pointer_loads(&name, &incoming, &result_ty, instructions)? {
 +            return Ok(());
 +        }
++        if self.emit_mixed_storage_pointer_phi(&name, &incoming, &result_ty, instructions)? {
++            return Ok(());
++        }
          let mut pointer_meta = self.pointer_merge_meta(
              &incoming.iter().map(|(value, _)| value).collect::<Vec<_>>(),
              &result_ty,
 diff --git a/translator/translator/src/native/emitter/pointers/phi_merge.rs b/translator/translator/src/native/emitter/pointers/phi_merge.rs
-index 505ac3f..45cd11b 100644
+index 505ac3f..e635a59 100644
 --- a/translator/translator/src/native/emitter/pointers/phi_merge.rs
 +++ b/translator/translator/src/native/emitter/pointers/phi_merge.rs
-@@ -277,6 +277,85 @@ impl Emitter {
+@@ -277,6 +277,307 @@ impl Emitter {
          }
      }
  
@@ -211,6 +308,281 @@ index 505ac3f..45cd11b 100644
 +        Ok(true)
 +    }
 +
++    /// B-29: a pointer phi that joins Function-storage and Private-storage
++    /// (or differing Function/Private) pointers and is stored through (or both
++    /// loaded and stored through), as in MPSGraph depthwiseConv_3x3.
++    ///
++    /// Vulkan SPIR-V forbids OpPhi over Function/Private pointers, so instead
++    /// of emitting a pointer OpPhi we emit an integer arm-tag OpPhi that
++    /// records which incoming arm was active on entry to the merge block, and
++    /// lower each subsequent load/store through the phi by dispatching on the
++    /// tag to the corresponding concrete arm pointer. Any non-load/non-store
++    /// use (or pointer-typed load/store) stays refused so invalid SPIR-V is
++    /// never emitted.
++    pub(in crate::native::emitter) fn emit_mixed_storage_pointer_phi(
++        &mut self,
++        name: &str,
++        incoming: &[(LlValue, String)],
++        result_ty: &LlType,
++        instructions: &mut Vec<Instruction>,
++    ) -> Result<bool, String> {
++        let LlType::Ptr(addrspace) = result_ty else {
++            return Ok(false);
++        };
++        if *addrspace != 0 || self.pointer_non_mem_uses.contains(name) {
++            return Ok(false);
++        }
++        let mut function_arm = false;
++        let mut private_arm = false;
++        let mut saw_other_storage = false;
++        for (value, _) in incoming {
++            if matches!(value, LlValue::Zero | LlValue::Undef) {
++                return Ok(false);
++            }
++            let Some(meta) = self.pointer_meta_for_value(value, *addrspace)? else {
++                return Ok(false);
++            };
++            match meta.storage {
++                StorageClass::Function => function_arm = true,
++                StorageClass::Private => private_arm = true,
++                _ => {
++                    saw_other_storage = true;
++                }
++            }
++        }
++        if saw_other_storage || (!function_arm && !private_arm) {
++            return Ok(false);
++        }
++
++        let mut edges: Vec<(&LlValue, &String)> = Vec::new();
++        let mut seen_labels: HashMap<&str, &LlValue> = HashMap::new();
++        for (value, label) in incoming {
++            match seen_labels.get(label.as_str()) {
++                Some(existing) if *existing != value => return Ok(false),
++                Some(_) => continue,
++                None => {
++                    seen_labels.insert(label.as_str(), value);
++                    edges.push((value, label));
++                }
++            }
++        }
++        if edges.len() < 2 {
++            return Ok(false);
++        }
++
++        let mut arms: Vec<LlValue> = Vec::new();
++        let mut tag_ops: Vec<Operand> = Vec::new();
++        for (value, label) in &edges {
++            let arm_index = if let Some(idx) = arms.iter().position(|existing| existing == *value) {
++                idx
++            } else {
++                let idx = arms.len();
++                arms.push((*value).clone());
++                idx
++            };
++            let arm_const = self.const_uint(arm_index as u32)?;
++            let label_id = self.label_id(label)?;
++            tag_ops.push(Operand::IdRef(arm_const));
++            tag_ops.push(Operand::IdRef(label_id));
++        }
++        // Only engage for genuinely distinct arms (identical single-arm phis
++        // collapse directly in emit_phi_resolved).
++        if arms.len() < 2 {
++            return Ok(false);
++        }
++        // For same-storage Function or Private phis that share one GEP root
++        // (e.g. different indices into one array), let the existing index-domain
++        // provenance path handle them when possible.
++        if !(function_arm && private_arm) {
++            let all_have_same_root = arms.first().and_then(|v| match v {
++                LlValue::Local(n) => self.gep_provenance.get(n).map(|p| p.root),
++                _ => None,
++            });
++            if let Some(root) = all_have_same_root {
++                if arms.iter().all(|v| match v {
++                    LlValue::Local(n) => {
++                        self.gep_provenance.get(n).is_some_and(|p| p.root == root)
++                    }
++                    _ => false,
++                }) {
++                    return Ok(false);
++                }
++            }
++        }
++
++        let u32_ty = self.type_id(&LlType::Int(32))?;
++        let tag_id = self.fresh();
++        instructions.push(Self::inst(Op::Phi, Some(u32_ty), Some(tag_id), tag_ops));
++        self.mixed_storage_pointer_phis.insert(
++            name.to_string(),
++            MixedStoragePointerPhi {
++                tag_id,
++                ty: result_ty.clone(),
++                arms,
++            },
++        );
++        Ok(true)
++    }
++
++    pub(in crate::native::emitter) fn emit_mixed_storage_pointer_phi_load(
++        &mut self,
++        result: Word,
++        result_ty: &LlType,
++        phi: &MixedStoragePointerPhi,
++        instructions: &mut Vec<Instruction>,
++    ) -> Result<(), String> {
++        let result_ty = self.resolve_type(result_ty)?;
++        let result_type = self.type_id(&result_ty)?;
++        let bool_ty = self.type_id(&LlType::Bool)?;
++
++        let mut arm_values: Vec<Word> = Vec::with_capacity(phi.arms.len());
++        for arm in &phi.arms {
++            let ptr = self.value_id_in(arm, &phi.ty, instructions)?;
++            let loaded = self.fresh();
++            instructions.push(Self::inst(
++                Op::Load,
++                Some(result_type),
++                Some(loaded),
++                vec![Operand::IdRef(ptr)],
++            ));
++            arm_values.push(loaded);
++        }
++        let Some((&first, rest)) = arm_values.split_first() else {
++            return Err("native emitter: mixed-storage pointer phi has no arms".to_string());
++        };
++        if rest.is_empty() {
++            instructions.push(Self::inst(
++                Op::CopyObject,
++                Some(result_type),
++                Some(result),
++                vec![Operand::IdRef(first)],
++            ));
++            return Ok(());
++        }
++        let mut current = first;
++        for (offset, &arm_val) in rest.iter().enumerate() {
++            let arm_idx = (offset + 1) as u32;
++            let idx_const = self.const_uint(arm_idx)?;
++            let is_arm = self.fresh();
++            instructions.push(Self::inst(
++                Op::IEqual,
++                Some(bool_ty),
++                Some(is_arm),
++                vec![Operand::IdRef(phi.tag_id), Operand::IdRef(idx_const)],
++            ));
++            let dst = if offset + 1 == rest.len() {
++                result
++            } else {
++                self.fresh()
++            };
++            instructions.push(Self::inst(
++                Op::Select,
++                Some(result_type),
++                Some(dst),
++                vec![
++                    Operand::IdRef(is_arm),
++                    Operand::IdRef(arm_val),
++                    Operand::IdRef(current),
++                ],
++            ));
++            current = dst;
++        }
++        Ok(())
++    }
++
++    pub(in crate::native::emitter) fn emit_mixed_storage_pointer_phi_store(
++        &mut self,
++        object_ty: &LlType,
++        object_id: Word,
++        phi: &MixedStoragePointerPhi,
++        instructions: &mut Vec<Instruction>,
++    ) -> Result<(), String> {
++        let object_ty = self.resolve_type(object_ty)?;
++        let bool_ty = self.type_id(&LlType::Bool)?;
++        for (idx, arm) in phi.arms.iter().enumerate() {
++            if let Some(pointee) = self.pointer_pointee_for_value(arm)? {
++                let resolved_pointee = self.resolve_type(&pointee)?;
++                if !types_compatible(&resolved_pointee, &object_ty) {
++                    return Err(format!(
++                        "native emitter: mixed-storage pointer phi store type mismatch {resolved_pointee:?} vs {object_ty:?}"
++                    ));
++                }
++            }
++            let ptr = self.value_id_in(arm, &phi.ty, instructions)?;
++            let idx_const = self.const_uint(idx as u32)?;
++            let is_arm = self.fresh();
++            instructions.push(Self::inst(
++                Op::IEqual,
++                Some(bool_ty),
++                Some(is_arm),
++                vec![Operand::IdRef(phi.tag_id), Operand::IdRef(idx_const)],
++            ));
++            self.emit_guarded(is_arm, instructions, |_, instructions| {
++                instructions.push(Self::inst(
++                    Op::Store,
++                    None,
++                    None,
++                    vec![Operand::IdRef(ptr), Operand::IdRef(object_id)],
++                ));
++                Ok(())
++            })?;
++        }
++        Ok(())
++    }
++
      pub(in crate::native::emitter) fn pointer_merge_meta(
          &self,
          values: &[&LlValue],
+diff --git a/translator/translator/src/native/emitter/pointers/raw_select.rs b/translator/translator/src/native/emitter/pointers/raw_select.rs
+index 03e2a32..7e4ea7c 100644
+--- a/translator/translator/src/native/emitter/pointers/raw_select.rs
++++ b/translator/translator/src/native/emitter/pointers/raw_select.rs
+@@ -166,7 +166,7 @@ impl Emitter {
+         ))
+     }
+ 
+-    fn emit_guarded(
++    pub(in crate::native::emitter) fn emit_guarded(
+         &mut self,
+         condition: Word,
+         instructions: &mut Vec<Instruction>,
+@@ -248,9 +248,22 @@ impl Emitter {
+         };
+         if !matches!(
+             storage,
+-            StorageClass::StorageBuffer | StorageClass::UniformConstant
+-        ) || true_storage.is_some_and(|s| s != storage)
+-            || false_storage.is_some_and(|s| s != storage)
++            StorageClass::StorageBuffer
++                | StorageClass::UniformConstant
++                | StorageClass::Function
++                | StorageClass::Private
++        ) || (true_storage.is_some_and(|s| s != storage)
++            && !matches!(
++                (true_storage, false_storage),
++                (Some(StorageClass::Function), Some(StorageClass::Private))
++                    | (Some(StorageClass::Private), Some(StorageClass::Function))
++            ))
++            || (false_storage.is_some_and(|s| s != storage)
++                && !matches!(
++                    (true_storage, false_storage),
++                    (Some(StorageClass::Function), Some(StorageClass::Private))
++                        | (Some(StorageClass::Private), Some(StorageClass::Function))
++                ))
+         {
+             return Err(
+                 "native emitter: cannot store through reinterpreted pointer select (non-uniform arms)"
+diff --git a/translator/translator/src/native/emitter/pointers/select.rs b/translator/translator/src/native/emitter/pointers/select.rs
+index 347c3a5..3c94141 100644
+--- a/translator/translator/src/native/emitter/pointers/select.rs
++++ b/translator/translator/src/native/emitter/pointers/select.rs
+@@ -308,7 +308,8 @@ impl Emitter {
+         let value_readable = |storage| {
+             matches!(
+                 storage,
+-                StorageClass::Private
++                StorageClass::Function
++                    | StorageClass::Private
+                     | StorageClass::UniformConstant
+                     | StorageClass::StorageBuffer
+                     | StorageClass::PhysicalStorageBuffer
