@@ -65,7 +65,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_native_device_cmdsched \
         $(TEST_BIN_DIR)/test_native_icb_query \
         $(TEST_BIN_DIR)/test_native_core_runtime \
-        $(TEST_BIN_DIR)/test_native_argbuf_funcconst
+        $(TEST_BIN_DIR)/test_native_argbuf_funcconst \
+        $(TEST_BIN_DIR)/test_native_metal_bus
 
 .PHONY: all test clean kext fixtures
 
@@ -3000,6 +3001,73 @@ test-native-argbuf-funcconst: $(TEST_BIN_DIR)/test_native_argbuf_funcconst
 # ---- End Item 188 (P8-3) ----
 
 
+# ---- Item 191 (P9-1): Unified Opt-In Native Metal Execution Bus (offline only) ----
+$(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
+        src/nmplugin/nvmtl_native_metal_bus.h src/nmplugin/nvmtl_native_metal_bus_objc.h src/nmplugin/nvmtl_native_metal_bus.c \
+        src/nmplugin/nvmtl_native_core_runtime.h src/nmplugin/nvmtl_native_core_runtime.c \
+        src/nmplugin/nvmtl_native_device.h src/nmplugin/nvmtl_native_device.c \
+        src/nmplugin/nvmtl_native_cmdsched.h src/nmplugin/nvmtl_native_cmdsched.c \
+        src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_native_scratch.h src/nmplugin/nvmtl_native_scratch.c \
+        src/nmplugin/nvmtl_native_heap.h src/nmplugin/nvmtl_native_heap.c \
+        src/nmplugin/nvmtl_native_sync.h src/nmplugin/nvmtl_native_sync.c \
+        src/nmplugin/nvmtl_native_blit.h src/nmplugin/nvmtl_native_blit.c \
+        src/nmplugin/nvmtl_native_argbuf.h src/nmplugin/nvmtl_native_argbuf.c \
+        src/nmplugin/nvmtl_native_funcconst.h src/nmplugin/nvmtl_native_funcconst.c \
+        src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
+        src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_native_present_iosurface.h src/nmplugin/nvmtl_native_present_iosurface.c \
+        src/nmplugin/nvmtl_native_icb.h src/nmplugin/nvmtl_native_icb.c \
+        src/nmplugin/nvmtl_native_query.h src/nmplugin/nvmtl_native_query.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_metal_bus.c \
+	    src/nmplugin/nvmtl_native_core_runtime.c \
+	    src/nmplugin/nvmtl_native_device.c \
+	    src/nmplugin/nvmtl_native_cmdsched.c \
+	    src/nmplugin/nvmtl_native_isa_cache.c \
+	    src/nmplugin/nvmtl_native_scratch.c \
+	    src/nmplugin/nvmtl_native_heap.c \
+	    src/nmplugin/nvmtl_native_sync.c \
+	    src/nmplugin/nvmtl_native_blit.c \
+	    src/nmplugin/nvmtl_native_argbuf.c \
+	    src/nmplugin/nvmtl_native_funcconst.c \
+	    src/nmplugin/nvmtl_native_render_multipass.c \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_native_present_iosurface.c \
+	    src/nmplugin/nvmtl_native_icb.c \
+	    src/nmplugin/nvmtl_native_query.c -lm -lpthread -o $@
+
+.PHONY: check-native-metal-bus-compile test-native-metal-bus
+check-native-metal-bus-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_metal_bus.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_metal_bus.c
+	@echo "check-native-metal-bus-compile: OK (2 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-metal-bus: $(TEST_BIN_DIR)/test_native_metal_bus
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_metal_bus
+	@echo "test-native-metal-bus: OK (ASan+UBSan unified bus suite, 0 GPU submissions)"
+# ---- End Item 191 (P9-1) ----
 # ---- Item 193 (P9-3): Unified Native Metal C11 offline regression sweep (strictly offline, 0 GPU submissions) ----
 # Runs every standalone Native Metal C11 suite (compute, blit/blit-engine, render G0/G0.5/G1/G2, multi-pass,
 # render extensions, ISA cache, scratch/heap/sync, device/cmd-sched, argbuf/funcconst, ICB/query, core runtime)
@@ -3017,6 +3085,7 @@ NATIVE_METAL_ALL_TARGETS = \
 	check-native-render-g2-runtime-compile \
 	check-native-render-multipass-compile \
 	check-native-render-ext-compile \
+	check-native-metal-bus-compile \
 	test-native-compute-backend \
 	test-native-compute-p3 \
 	test-metal-native-compute-p3-probe \
@@ -3038,7 +3107,8 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-native-device-cmdsched \
 	test-native-argbuf-funcconst \
 	test-native-icb-query \
-	test-native-core-runtime
+	test-native-core-runtime \
+	test-native-metal-bus
 
 .PHONY: test-native-all
 test-native-all:
