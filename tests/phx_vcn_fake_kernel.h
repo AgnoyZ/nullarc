@@ -99,6 +99,16 @@ struct FakeKernel {
     bool gpuVmBoIoUnsupported = false;
     bool gpuVmBoIoFails = false;
     uint64_t gpuVmPoolBytes = 0;          // property phx-vcn-gpuvm-pool-bytes (0 = unknown)
+    // VCN-TAKEOVER-06: model the additive selector-returned pool budgets. When `vcnPoolsAbi` is
+    // true the fake kernel behaves like a new kext (QUERYINFO reserved[1] == PHXN_VCN_POOLS_ABI,
+    // reserved[0] = selectorCoherentPoolBytes, VCN_STATS reserved = gpuVmPoolBytes); when false
+    // (default) it behaves like an older kext whose reserved words stay zero and whose client
+    // falls back to the property seam. `propertyDenied` models WebKit.GPU's (deny
+    // iokit-get-properties): the property seam then returns 0 while the selectors still answer.
+    bool vcnPoolsAbi = false;
+    uint64_t selectorCoherentPoolBytes = 0;
+    uint64_t propertyGpuVmPoolBytes = 0;   // optional stale property distinct from the selector value
+    bool propertyDenied = false;
     bool dynamicContext = false;
     struct VcnBo {
         bool live = true;
@@ -280,6 +290,10 @@ public:
                 if (kernel_.gpuVmAvailable)
                     info.flags |= PHXN_INFO_VCN_GPUVMB;
                 info.reserved[3] = PHXN_VCN_ABI;
+                if (kernel_.vcnPoolsAbi) {
+                    info.reserved[0] = static_cast<uint32_t>(kernel_.selectorCoherentPoolBytes);
+                    info.reserved[1] = PHXN_VCN_POOLS_ABI;
+                }
             }
             memcpy(out, &info, sizeof(info));
             return kOk;
@@ -771,6 +785,25 @@ public:
         return kDenied;  // DBG_* / STAGE_FW and anything else is a transport bug
     }
 
+    // VCN-TAKEOVER-06: scalar-in + struct-out call, used only for PHXN_SEL_VCN_STATS (handle 0)
+    // to read the additive dynamic GPUVM pool budget.
+    int callStructWithScalarInput(uint32_t selector, const uint64_t *in, uint32_t inCount,
+                                  void *out, size_t outSize) override {
+        kernel_.selectors.push_back(selector);
+        if (selector == PHXN_SEL_VCN_STATS) {
+            if (!in || inCount != 1 || !out || outSize != sizeof(phxn_vcn_stats_out))
+                return kDenied;
+            auto *stats = static_cast<phxn_vcn_stats_out *>(out);
+            memset(stats, 0, sizeof(*stats));
+            stats->power_state = kernel_.liveContexts ? 1u : 0u;
+            stats->ctx_active = kernel_.liveContexts;
+            if (kernel_.vcnPoolsAbi)
+                stats->reserved = kernel_.gpuVmPoolBytes;
+            return kOk;
+        }
+        return kDenied;
+    }
+
     int mapMemory(uint32_t handle, uint64_t size, void **address) override {
         KernelBuffer *b = kernel_.find(handle);
         if (!b || b->size < size || !b->cpu)
@@ -785,10 +818,16 @@ public:
         (void)size;
     }
 
-    // The fake kernel has no IORegistry property; report the same budget a coherent create is
-    // charged against (0 = unlimited/default) so the seam can be exercised end to end.
-    uint64_t queryCoherentPoolBytes() override { return kernel_.arenaPoolBytes; }
-    uint64_t queryGpuVmPoolBytes() override { return kernel_.gpuVmPoolBytes; }
+    // The property seam (IORegistry): an older kext relies on it; WebKit.GPU's sandbox denies it.
+    uint64_t queryCoherentPoolBytes() override {
+        return kernel_.propertyDenied ? 0 : kernel_.arenaPoolBytes;
+    }
+    uint64_t queryGpuVmPoolBytes() override {
+        if (kernel_.propertyDenied)
+            return 0;
+        return kernel_.propertyGpuVmPoolBytes ? kernel_.propertyGpuVmPoolBytes
+                                              : kernel_.gpuVmPoolBytes;
+    }
 
 private:
     FakeKernel &kernel_;

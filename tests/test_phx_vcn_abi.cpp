@@ -66,6 +66,14 @@ void testCapabilityBitsDoNotCollide() {
     assert(offsetof(struct phxn_info, reserved) + 3u * sizeof(uint32_t) == 172u);
     // The 1.12 struct size is unchanged by the additive header.
     assert(sizeof(struct phxn_info) == 192u);
+    // VCN-TAKEOVER-06: additive pool-bytes exposure reuses reserved[0..1] with an explicit
+    // layout/version word so old kexts (zeroed reserved) and old userland stay compatible.
+    assert(PHXN_VCN_POOLS_ABI == 1u);
+    assert(offsetof(struct phxn_info, reserved) + 0u * sizeof(uint32_t) == 160u);  // coherent pool
+    assert(offsetof(struct phxn_info, reserved) + 1u * sizeof(uint32_t) == 164u);  // pools ABI word
+    assert(offsetof(struct phxn_vcn_stats_out, reserved) == 40u);                  // GPUVM pool
+    assert(sizeof(struct phxn_vcn_stats_out) == 48u);
+    (void)sizeof(struct phxn_info);   // reserved[1] holds the pools layout version, reserved[3] the VCN ABI
 }
 
 void testSizesAndOffsets() {

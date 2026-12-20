@@ -292,5 +292,146 @@ class TestVtRoutingInBandAndGpuVmBudgets(unittest.TestCase):
             self.assertIn("test_phx_vt_routing: all checks passed", run.stdout)
 
 
+# ---- VCN-TAKEOVER-06 (Wave 7C / P12-2b / Item 208): additive pool-bytes exposure --------------
+PHX_VCN_ABI = REPO_ROOT / "src/phxbringup/PhxVcnABI.h"
+PHX_NATIVE_CLIENT = REPO_ROOT / "src/phxbringup/v2/PhxNativeClient.cpp"
+PHX_V2_TABLES = REPO_ROOT / "src/phxbringup/v2/PhxV2Tables.h"
+PHX_VCN_LAUNCHD = REPO_ROOT / "tools/launchd/phx-vcn.sh"
+
+
+class TestVcnPoolSelectorExposure(unittest.TestCase):
+    def test_abi_is_additive_and_struct_sizes_unchanged(self) -> None:
+        abi = _read(PHX_VCN_ABI)
+        native_abi = _read(REPO_ROOT / "src/phxbringup/PhxNativeABI.h")
+        self.assertRegex(abi, r"#define\s+PHXN_VCN_POOLS_ABI\s+1u")
+        self.assertIn("sizeof(struct phxn_info) == 192", native_abi)
+        self.assertIn("sizeof(struct phxn_vcn_stats_out) == 48", abi)
+        self.assertIn("reserved[1] == PHXN_VCN_POOLS_ABI", abi)
+        # kKextBuild stays pinned at 36 (startup contracts refuse 37).
+        self.assertIn("kKextBuild = 36", _read(PHX_V2_TABLES))
+
+    def test_kernel_exposes_pool_budgets_over_selectors(self) -> None:
+        src = _read(PHX_NATIVE_CLIENT)
+        # QUERYINFO carries the coherent pool in reserved[0] behind the reserved[1] ABI word.
+        self.assertIn("vcnCoherentPoolBytes()", src)
+        self.assertIn("inf.reserved[0] =", src)
+        self.assertIn("inf.reserved[1] = PHXN_VCN_POOLS_ABI", src)
+        # VCN_STATS (handle 0) carries the dynamic GPUVM pool in the reserved tail.
+        self.assertIn("out.reserved = owner_->vcnGpuVmPoolBytes();", src)
+
+    def test_userland_transport_prefers_selector_and_falls_back_to_property(self) -> None:
+        src = _read(VCN_TRANSPORT)
+        self.assertIn("readSelectorPoolBudgets", src)
+        self.assertIn("querySelectorPoolBudgets", src)
+        self.assertIn("PHXN_SEL_VCN_STATS", src)
+        self.assertIn("info.reserved[1] != PHXN_VCN_POOLS_ABI", src)
+        # The standalone query helper only falls back to the property seam after the selector path.
+        self.assertIn("if (querySelectorPoolBudgets(ops, &coherent, &gpuVm))", src)
+        self.assertIn("return ops.queryCoherentPoolBytes();", src)
+        self.assertIn("return ops.queryGpuVmPoolBytes();", src)
+        # The transport open still uses NMXAccel first and never touches raw ioreg imports directly
+        # beyond the two audited property readbacks in IOKitUserClientOps.
+        self.assertEqual(src.count('IOServiceMatching("PhxBringup")'), 2)
+
+
+class TestVcnGpuvmLaunchdOptIn(unittest.TestCase):
+    def test_script_default_off_and_guard_present(self) -> None:
+        src = _read(PHX_VCN_LAUNCHD)
+        # Default OFF: empty default for PHX_VCN_GPUVMB, opt-in flag path, kill switch preserved.
+        self.assertIn('GPUVMB_ENABLE="${PHX_VCN_GPUVMB:-}"', src)
+        self.assertIn('GPUVMB_ON_SWITCH="${PHX_VCN_GPUVMB_ON_SWITCH:-/Users/Shared/gpu/phxvcn-gpuvm-on}"', src)
+        self.assertIn("/Users/Shared/gpu/phxvcn-gpuvm-off", src)
+        for token in (
+            "gpuvm_decide",
+            "gpuvm_fault_bad_list",
+            "debug.phx_pm_errors",
+            "debug.phx_hang_kills",
+            "debug.phx_soft_resets",
+            "debug.phx_uma_vram_faults",
+            "debug.phxfb_zc_faults",
+            "debug.phx_vcn_errors",
+            "debug.phx_vcn_resets",
+            "--self-test",
+        ):
+            self.assertIn(token, src)
+        # Existing safety guards preserved.
+        for token in (
+            'if [ -e "$KILL_SWITCH" ]',
+            'if [ -e "$VCN_MARK" ]',
+            "v2_gate_present",
+            "debug.phx_vcn_powerdown_mode",
+        ):
+            self.assertIn(token, src)
+
+    def test_script_self_test_passes_offline(self) -> None:
+        res = subprocess.run(
+            ["/bin/bash", str(PHX_VCN_LAUNCHD), "--self-test"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("--self-test: OK", res.stdout)
+
+
+class TestVp9FourKFixtures(unittest.TestCase):
+    def test_fixtures_and_generator_are_deterministic(self) -> None:
+        import struct
+
+        fixtures = REPO_ROOT / "tests/fixtures/vp9"
+        gen = REPO_ROOT / "tools/vcn/gen_vp9_4k_fixtures.py"
+        self.assertTrue(gen.is_file())
+        self.assertTrue((fixtures / "README.md").is_file())
+        for name in (
+            "vp9_4k_8bit_3840x2160.ivf",
+            "vp9_4k_10bit_3840x2160.ivf",
+            "vp9_keyframes_4k.inc",
+        ):
+            self.assertTrue((fixtures / name).is_file(), f"missing fixture {name}")
+
+        for name in ("vp9_4k_8bit_3840x2160.ivf", "vp9_4k_10bit_3840x2160.ivf"):
+            raw = (fixtures / name).read_bytes()
+            self.assertEqual(raw[:4], b"DKIF")
+            self.assertEqual(raw[8:12], b"VP90")
+            width, height = struct.unpack_from("<HH", raw, 12)
+            self.assertEqual((width, height), (3840, 2160))
+            frames, = struct.unpack_from("<I", raw, 24)
+            self.assertEqual(frames, 1)
+            frame_size, = struct.unpack_from("<I", raw, 32)
+            self.assertEqual(len(raw), 32 + 12 + frame_size)
+            # Sync code appears at frame byte offset 1..3 (after the 8-bit marker/profile/key
+            # flags); frame data starts at 32 (IVF header) + 12 (frame header).
+            self.assertEqual(raw[45:48], bytes([0x49, 0x83, 0x42]))
+
+        with tempfile.TemporaryDirectory(prefix="nullarc-vp9-fixtures-") as tmp:
+            res = subprocess.run(
+                ["python3", "-B", str(gen), "--out-dir", tmp],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            for name in (
+                "vp9_4k_8bit_3840x2160.ivf",
+                "vp9_4k_10bit_3840x2160.ivf",
+                "vp9_keyframes_4k.inc",
+            ):
+                self.assertEqual(
+                    (Path(tmp) / name).read_bytes(),
+                    (fixtures / name).read_bytes(),
+                    f"fixture drift for {name}; regenerate with tools/vcn/gen_vp9_4k_fixtures.py",
+                )
+
+
+# Run the full offline phx-vcn.sh opt-in guard suite when this file is executed directly
+# (tools/nullarc_offline_ci.py runs this file as part of vcn-browser-and-bundle).
+import sys as _sys  # noqa: E402
+
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_phx_vcn_launchd_gpuvm import PhxVcnLaunchdGpuvmTest  # noqa: E402,F401
+
+
+
 if __name__ == "__main__":
     unittest.main()

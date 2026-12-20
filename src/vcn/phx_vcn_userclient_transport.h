@@ -44,6 +44,7 @@
 //
 #pragma once
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -51,6 +52,9 @@
 #include <vector>
 
 #include "phx_vcn_session.h"
+
+// Defined in src/phxbringup/PhxNativeABI.h; forward-declared so this header stays light.
+struct phxn_info;
 
 namespace phx_vcn {
 
@@ -83,30 +87,57 @@ public:
     virtual int callStruct(uint32_t selector, const void *in, size_t inSize, void *out, size_t outSize,
                            uint64_t *scalarOut, uint32_t *scalarOutCount) = 0;
 
+    // IOConnectCallMethod with a scalar input and a struct output. Used only for
+    // PHXN_SEL_VCN_STATS (handle 0, device-wide) to read the additive VCN-TAKEOVER-06 GPUVM pool
+    // budget. The default reports -ENOTSUP so an older seam falls back to the property query.
+    virtual int callStructWithScalarInput(uint32_t selector, const uint64_t *scalarIn,
+                                          uint32_t scalarInCount, void *out, size_t outSize) {
+        (void)selector;
+        (void)scalarIn;
+        (void)scalarInCount;
+        (void)out;
+        (void)outSize;
+        return -ENOTSUP;
+    }
+
     // IOConnectMapMemory64 / IOConnectUnmapMemory64 with memoryType = BO handle.
     virtual int mapMemory(uint32_t handle, uint64_t size, void **address) = 0;
     virtual void unmapMemory(uint32_t handle, void *address, uint64_t size) = 0;
 
-    // The live coherent all-MC arena budget PhxBringup publishes in the IORegistry
-    // ("phx-vcn-arena-pool-bytes", uint64 bytes). Returns 0 when the property is absent or
-    // unreadable, or when the seam does not implement the query (the fake kernel in tests); the
-    // caller then plans against PHXN_VCN_MAX_MC_ARENA. Never opens or disturbs the connection.
+    // Fallback registry-property reads (IORegistry): the live coherent all-MC arena
+    // budget ("phx-vcn-arena-pool-bytes", uint64 bytes) and the dynamic VCN GPUVM pool budget
+    // ("phx-vcn-gpuvm-pool-bytes", uint64 bytes). Returns 0 when the property is absent or
+    // unreadable, or when the seam does not implement the query; the caller then plans against
+    // PHXN_VCN_MAX_MC_ARENA / the dynamic quotas. On a new kext the selector query below is
+    // preferred, so a sandbox that denies iokit-get-properties (WebKit.GPU) never needs these.
     virtual uint64_t queryCoherentPoolBytes() { return 0; }
-    // The live dynamic VCN GPUVM pool budget ("phx-vcn-gpuvm-pool-bytes", uint64 bytes), or 0
-    // when absent/unreadable (the planner then plans against the dynamic quotas).
     virtual uint64_t queryGpuVmPoolBytes() { return 0; }
 };
 
 // Production IOKit implementation. Returns null off Apple platforms.
 std::unique_ptr<UserClientOps> makeIOKitUserClientOps();
 
-// Best-effort read of PhxBringup's "phx-vcn-arena-pool-bytes" IORegistry property. Returns 0 when
-// the property is absent/unreadable, the service is missing, or off Apple platforms. Sandbox-safe:
-// an IORegistry read of a public property, no user-client call.
+// VCN-TAKEOVER-06: reads the additive selector-based pool budgets from a connection that already
+// completed HELLO with PHXN_HELLO_F_VCN and QUERYINFO. `info` is that QUERYINFO reply. Returns
+// true when the kernel advertises PHXN_VCN_POOLS_ABI (phxn_info.reserved[1]); coherentOut is
+// phxn_info.reserved[0] and gpuVmOut is phxn_vcn_stats_out.reserved from PHXN_SEL_VCN_STATS with
+// handle 0 (0 = unavailable). Returns false for an older kext, whose reserved words are zero.
+bool readSelectorPoolBudgets(UserClientOps &ops, const phxn_info &info, uint64_t *coherentOut,
+                             uint64_t *gpuVmOut);
+// Standalone selector-first query over a fresh connection (open NMXAccel/PhxBringup, HELLO,
+// QUERYINFO, VCN_STATS). Returns false when the kernel predates PHXN_VCN_POOLS_ABI or the
+// negotiation fails; the caller then falls back to the registry property seam.
+bool querySelectorPoolBudgets(UserClientOps &ops, uint64_t *coherentOut, uint64_t *gpuVmOut);
+
+// Best-effort read of the live VCN coherent arena pool budget. Prefers the additive selector
+// path (VCN-TAKEOVER-06, no ioreg property read, so WebKit.GPU's (deny iokit-get-properties)
+// cannot zero it); falls back to the IORegistry property on an older kext. Returns 0 when
+// neither is readable (callers use their bounded default, PHXN_VCN_MAX_MC_ARENA).
 uint64_t queryCoherentPoolBytes();
 // The same query over a caller-supplied ops seam (tests).
 uint64_t queryCoherentPoolBytesWith(UserClientOps &ops);
-// Best-effort read of "phx-vcn-gpuvm-pool-bytes" (0 when absent/unreadable).
+// Best-effort read of the dynamic VCN GPUVM pool budget (selector first, property fallback; 0 when
+// neither is readable, which makes the planner plan against the dynamic quotas).
 uint64_t queryGpuVmPoolBytes();
 uint64_t queryGpuVmPoolBytesWith(UserClientOps &ops);
 // User-space opt-out: NVMTL_VCN_GPUVM=0 or PHXVCNVT_NO_GPUVMB=1. Dynamic mode is also always
@@ -152,6 +183,12 @@ public:
     }
     uint32_t stagingHandle() const { return staging_.handle; }
     uint64_t stagingBytes() const { return staging_.size; }
+    // VCN-TAKEOVER-06: live VCN pool byte budgets cached at open(). selectorPoolBudgets() is true
+    // when they came from PHXN_SEL_QUERYINFO / PHXN_SEL_VCN_STATS (new kext, no ioreg property
+    // read); false when the registry-property fallback was used (older kext). 0 = unavailable.
+    bool poolBudgetsFromSelector() const { return poolBudgetsFromSelector_; }
+    uint64_t coherentPoolBytes() const { return coherentPoolBytes_; }
+    uint64_t gpuVmPoolBytes() const { return gpuVmPoolBytes_; }
 
     // phx_vcn::Transport
     Buffer allocate(uint64_t size, uint32_t alignment) override;
@@ -241,6 +278,9 @@ private:
     // Dynamic per-BO VCN GPUVM mode (Stage 2): handles/VA come from selector 130.
     bool dynamicBo_ = false;
     bool bulkDisabled_ = false;   // coherent selector 126 only: 127 absent, or staging BO unavailable
+    bool poolBudgetsFromSelector_ = false;
+    uint64_t coherentPoolBytes_ = 0;
+    uint64_t gpuVmPoolBytes_ = 0;
     StagingBo staging_{};
     uint64_t arenaCursor_ = 0;
     uint32_t nextSyntheticHandle_ = 0x40000000u;

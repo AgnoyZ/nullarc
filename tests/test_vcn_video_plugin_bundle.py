@@ -225,6 +225,24 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
 
         self.assertEqual(tuple(codecs), EXPECTED_DEFAULT_FOURCCS)
         self.assertNotIn("vp09", codecs)
+        # Release-gate parity: the default bundle advertises exactly 5 clear codecs (no vp09
+        # diagnostic entry, no protected DRM entries) and the Info.plist template itself carries
+        # no literal vp09 entry (only the @OPTIONAL_VP09_ENTRY@ placeholder).
+        self.assertEqual(len(impls), 5)
+        template = (BUNDLE_SRC_DIR / "Info.plist.in").read_text(encoding="utf-8")
+        self.assertIn("@OPTIONAL_VP09_ENTRY@", template)
+        self.assertNotIn("phxvcnvt.plugin.vp09", template)
+        self.assertNotIn("VP9 (vp09)", template)
+        self.assertEqual(
+            [im["CMClassImplementationID"] for im in impls],
+            [
+                "org.nullarc.phxvcnvt.plugin.avc1",
+                "org.nullarc.phxvcnvt.plugin.avc3",
+                "org.nullarc.phxvcnvt.plugin.hvc1",
+                "org.nullarc.phxvcnvt.plugin.hev1",
+                "org.nullarc.phxvcnvt.plugin.av01",
+            ],
+        )
 
     def test_03_optional_vp09_flag_and_custom_rating(self) -> None:
         lint = _run(["plutil", "-lint", str(self.vp09_plist)])
@@ -233,9 +251,24 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         data = plistlib.loads(self.vp09_plist.read_bytes())
         codecs = [im["CMMatchingInfo"]["VTCodecType"] for im in data["CMClassImplementations"]]
         self.assertEqual(tuple(codecs), EXPECTED_DEFAULT_FOURCCS + ("vp09",))
+        self.assertEqual(len(data["CMClassImplementations"]), 6)
         for im in data["CMClassImplementations"]:
             self.assertEqual(im["CMMatchingInfo"]["VTRating"], 1200)
             self.assertIs(im["CMMatchingInfo"]["VTIsHardwareAccelerated"], True)
+        # The single experimental vp09 entry carries stable metadata and no Apple GVA keys.
+        vp09 = data["CMClassImplementations"][-1]
+        self.assertEqual(vp09["CMClassID"], "com.apple.videotoolbox.videodecoder")
+        self.assertEqual(vp09["CMClassImplementationID"], "org.nullarc.phxvcnvt.plugin.vp09")
+        self.assertEqual(vp09["CMFactoryFunction"], "PhxVcnVideoDecoder_CreateInstance")
+        self.assertEqual(vp09["CMExecutableArchitectures"], ["x86_64"])
+        self.assertNotIn("CMDependencies", vp09)
+        ids = [im["CMClassImplementationID"] for im in data["CMClassImplementations"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        # Cross-check the exact schema against the stock AV1DecoderSW bundle when present.
+        if STOCK_AV1_PLIST.is_file():
+            stock = plistlib.loads(STOCK_AV1_PLIST.read_bytes())
+            stock_impl = stock["CMClassImplementations"][0]
+            self.assertTrue(set(stock_impl.keys()).issubset(vp09.keys()))
 
     def test_04_macho_bundle_type_symbols_deps_and_codesign(self) -> None:
         # 1. File type must be Mach-O x86_64 bundle.
@@ -265,6 +298,42 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         # 4. Strict codesign verification.
         cs = _run(["codesign", "--verify", "--deep", "--strict", str(self.default_bundle)])
         self.assertEqual(cs.returncode, 0, cs.stdout + cs.stderr)
+
+    def test_04b_optional_vp09_bundle_macho_exports_and_codesign(self) -> None:
+        # The opt-in --enable-vp09 bundle must be a fully valid MH_BUNDLE: same Mach-O type,
+        # CMFactoryFunction export surface, minimal framework links, and strict codesign as the
+        # default 5-codec release bundle (ready for an isolated owner-approved live experiment).
+        vp09_bin = self.vp09_bundle / "Contents" / "MacOS" / "PhxVcnVideoDecoder"
+        ft = _run(["file", str(vp09_bin)])
+        self.assertEqual(ft.returncode, 0, ft.stderr)
+        self.assertIn("Mach-O 64-bit bundle x86_64", ft.stdout)
+
+        nm = _run(["nm", "-gU", str(vp09_bin)])
+        self.assertEqual(nm.returncode, 0, nm.stderr)
+        exported = {line.split()[-1] for line in nm.stdout.splitlines() if line.strip()}
+        for sym in (
+            "_PhxVcnVideoDecoder_CreateInstance",
+            "_PhxVcnVideoDecoder_EnsureRegistered",
+            "_PhxVcnPluginProcessAllowed",
+            "_PhxVcnPluginEvaluateGateWithConf",
+        ):
+            self.assertIn(sym, exported)
+
+        ot = _run(["otool", "-L", str(vp09_bin)])
+        self.assertEqual(ot.returncode, 0, ot.stderr)
+        self.assertIn("CoreFoundation.framework", ot.stdout)
+        self.assertIn("VideoToolbox.framework", ot.stdout)
+        self.assertNotIn("libphxvcnvt", ot.stdout)
+        self.assertNotIn("NVMTLDriver", ot.stdout)
+
+        cs = _run(["codesign", "--verify", "--deep", "--strict", str(self.vp09_bundle)])
+        self.assertEqual(cs.returncode, 0, cs.stdout + cs.stderr)
+        # Default bundle binary and vp09 bundle binary are the same shim (shim accepts vp09 via
+        # PHXVCNVT_NO_VP9-gated allowlist); only Info.plist differs.
+        self.assertNotEqual(
+            (self.default_bundle / "Contents" / "Info.plist").read_bytes(),
+            self.vp09_plist.read_bytes(),
+        )
 
     def test_05_windowserver_exclusion_and_gate_kill_switch(self) -> None:
         lib = ctypes.CDLL(str(self.test_dylib))

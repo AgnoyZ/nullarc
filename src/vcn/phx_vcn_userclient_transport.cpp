@@ -136,6 +136,56 @@ bool openFirstService(UserClientOps &ops) {
     return false;
 }
 
+} // namespace
+
+bool readSelectorPoolBudgets(UserClientOps &ops, const phxn_info &info, uint64_t *coherentOut,
+                             uint64_t *gpuVmOut) {
+    if (coherentOut)
+        *coherentOut = 0;
+    if (gpuVmOut)
+        *gpuVmOut = 0;
+    // reserved[1] is the explicit layout/version flag: an older kext leaves it zero (and the
+    // reserved words are zeroed), so the caller falls back to the ioreg property seam.
+    if (info.reserved[1] != PHXN_VCN_POOLS_ABI)
+        return false;
+    if (coherentOut)
+        *coherentOut = info.reserved[0];
+    // Device-wide stats (handle 0) carry the dynamic VCN GPUVM pool budget in the reserved tail.
+    phxn_vcn_stats_out stats{};
+    const uint64_t handleIn[1] = {0};
+    if (ops.callStructWithScalarInput(PHXN_SEL_VCN_STATS, handleIn, 1, &stats, sizeof(stats)) ==
+        kIokitSuccess) {
+        if (gpuVmOut)
+            *gpuVmOut = stats.reserved;
+    }
+    return true;
+}
+
+bool querySelectorPoolBudgets(UserClientOps &ops, uint64_t *coherentOut, uint64_t *gpuVmOut) {
+    if (coherentOut)
+        *coherentOut = 0;
+    if (gpuVmOut)
+        *gpuVmOut = 0;
+    if (!openFirstService(ops))
+        return false;
+    bool ok = false;
+    const uint64_t helloIn[2] = {PHXN_ABI_VERSION, PHXN_HELLO_F_MINOR | PHXN_HELLO_F_VCN};
+    uint64_t helloOut[4] = {0};
+    uint32_t helloCount = 4;
+    if (ops.callScalar(PHXN_SEL_HELLO, helloIn, 2, helloOut, &helloCount) == kIokitSuccess &&
+        helloCount >= 1 && (helloOut[0] & PHXN_HELLO_F_VCN) != 0) {
+        phxn_info info{};
+        if (ops.callStruct(PHXN_SEL_QUERYINFO, nullptr, 0, &info, sizeof(info), nullptr, nullptr) ==
+                kIokitSuccess &&
+            (info.flags & PHXN_INFO_VCN) != 0 && info.reserved[3] == PHXN_VCN_ABI)
+            ok = readSelectorPoolBudgets(ops, info, coherentOut, gpuVmOut);
+    }
+    ops.closeService();
+    return ok;
+}
+
+namespace {
+
 uint64_t alignUp(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1u) & ~(alignment - 1u);
 }
@@ -204,6 +254,17 @@ public:
                 scalarOut[i] = scalars[i];
             *scalarOutCount = scalarN;
         }
+        return static_cast<int>(kr);
+    }
+
+    int callStructWithScalarInput(uint32_t selector, const uint64_t *scalarIn,
+                                  uint32_t scalarInCount, void *out, size_t outSize) override {
+        if (connection_ == IO_OBJECT_NULL)
+            return kIokitNotReady;
+        size_t outSizeValue = outSize;
+        const kern_return_t kr = IOConnectCallMethod(
+            connection_, selector, scalarIn, scalarInCount, nullptr, 0, nullptr, nullptr,
+            outSize ? out : nullptr, outSize ? &outSizeValue : nullptr);
         return static_cast<int>(kr);
     }
 
@@ -281,18 +342,28 @@ std::unique_ptr<UserClientOps> makeIOKitUserClientOps() {
 #endif
 }
 
-uint64_t queryCoherentPoolBytesWith(UserClientOps &ops) { return ops.queryCoherentPoolBytes(); }
+uint64_t queryCoherentPoolBytesWith(UserClientOps &ops) {
+    uint64_t coherent = 0, gpuVm = 0;
+    if (querySelectorPoolBudgets(ops, &coherent, &gpuVm))
+        return coherent;
+    return ops.queryCoherentPoolBytes();
+}
 
 uint64_t queryCoherentPoolBytes() {
     std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
-    return ops ? ops->queryCoherentPoolBytes() : 0;
+    return ops ? queryCoherentPoolBytesWith(*ops) : 0;
 }
 
-uint64_t queryGpuVmPoolBytesWith(UserClientOps &ops) { return ops.queryGpuVmPoolBytes(); }
+uint64_t queryGpuVmPoolBytesWith(UserClientOps &ops) {
+    uint64_t coherent = 0, gpuVm = 0;
+    if (querySelectorPoolBudgets(ops, &coherent, &gpuVm))
+        return gpuVm;
+    return ops.queryGpuVmPoolBytes();
+}
 
 uint64_t queryGpuVmPoolBytes() {
     std::unique_ptr<UserClientOps> ops = makeIOKitUserClientOps();
-    return ops ? ops->queryGpuVmPoolBytes() : 0;
+    return ops ? queryGpuVmPoolBytesWith(*ops) : 0;
 }
 
 bool gpuVmModeEnvAllowed() {
@@ -327,8 +398,12 @@ bool probeUserClientGpuVmBoWith(UserClientOps &ops, uint64_t *poolBytesOut) {
             (info.flags & PHXN_INFO_VCN) != 0 && (info.flags & PHXN_INFO_VCN_GPUVMB) != 0 &&
             info.reserved[3] == PHXN_VCN_ABI) {
             ok = true;
-            if (poolBytesOut)
-                *poolBytesOut = ops.queryGpuVmPoolBytes();
+            if (poolBytesOut) {
+                uint64_t coherent = 0, gpuVm = 0;
+                *poolBytesOut = readSelectorPoolBudgets(ops, info, &coherent, &gpuVm)
+                                    ? gpuVm
+                                    : ops.queryGpuVmPoolBytes();
+            }
         }
     }
     ops.closeService();
@@ -386,6 +461,17 @@ bool PhxBringupVcnTransport::open(const UserClientConfig &config) {
     if ((info.flags & PHXN_INFO_VCN) == 0 || info.reserved[3] != PHXN_VCN_ABI) {
         ops_->closeService();
         return false;
+    }
+
+    // VCN-TAKEOVER-06: prefer the additive selector-returned pool budgets (no ioreg property read,
+    // so WebKit.GPU's (deny iokit-get-properties) cannot zero them). A pre-pools kext
+    // (reserved[1] != PHXN_VCN_POOLS_ABI) falls back to the registry property seam; if that is
+    // unreadable too the values stay 0 and the planners use their bounded defaults.
+    poolBudgetsFromSelector_ = readSelectorPoolBudgets(*ops_, info, &coherentPoolBytes_,
+                                                       &gpuVmPoolBytes_);
+    if (!poolBudgetsFromSelector_) {
+        coherentPoolBytes_ = ops_->queryCoherentPoolBytes();
+        gpuVmPoolBytes_ = ops_->queryGpuVmPoolBytes();
     }
 
     // Dynamic VCN GPUVM capability: an additive second HELLO asks for PHXN_HELLO_F_VCN_GPUVMB
@@ -596,6 +682,9 @@ void PhxBringupVcnTransport::close() {
     fault_ = 0;
     coherentMc_ = false;
     dynamicBo_ = false;
+    poolBudgetsFromSelector_ = false;
+    coherentPoolBytes_ = 0;
+    gpuVmPoolBytes_ = 0;
     arenaVa_ = 0;
     arenaBytes_ = 0;
     arenaCursor_ = 0;

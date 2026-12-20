@@ -32,6 +32,16 @@
 #define PHXN_INFO_VCN           (1u << 9)   /* VCN implemented and debug.phx_vcn_vt != 0 */
 #define PHXN_INFO_VCN_GPUVMB    (1u << 10)  /* dynamic VCN GPUVM BO mode usable (debug.phx_vcn_gpuvm != 0) */
 #define PHXN_VCN_ABI            1u          /* returned in phxn_info.reserved[3] when PHXN_INFO_VCN is set */
+/* Additive VCN pool-bytes exposure (VCN-TAKEOVER-06). com.apple.WebKit.GPUProcess.sb denies
+ * iokit-get-properties, so the live pool budgets are also carried over the already-permitted
+ * user-client selectors. ABI-compatible: phxn_info stays 192 B and phxn_vcn_stats_out stays 48 B;
+ * an older kext leaves these reserved words zero, and an older client ignores them.
+ *   PHXN_SEL_QUERYINFO: phxn_info.reserved[1] == PHXN_VCN_POOLS_ABI advertises this layout and
+ *       phxn_info.reserved[0] carries the coherent all-MC arena pool bytes
+ *       ("phx-vcn-arena-pool-bytes", uint32 saturated; 0 = unavailable).
+ *   PHXN_SEL_VCN_STATS (handle 0, device-wide): phxn_vcn_stats_out.reserved carries the dynamic
+ *       VCN GPUVM pool bytes ("phx-vcn-gpuvm-pool-bytes", uint64; 0 = unavailable). */
+#define PHXN_VCN_POOLS_ABI      1u
 
 /* ---- selectors (additive) ------------------------------------------------------------------------------------ */
 enum {
@@ -168,7 +178,7 @@ struct phxn_vcn_stats_out {
     uint32_t power_ref;      /* device-wide power reference count */
     uint32_t resets;         /* device-wide recovery resets */
     uint64_t retired_seq;    /* this context's newest retired (0 for device-wide) */
-    uint64_t reserved;
+    uint64_t reserved;       /* out: phx-vcn-gpuvm-pool-bytes when QUERYINFO advertises PHXN_VCN_POOLS_ABI */
 };
 static_assert(sizeof(struct phxn_vcn_stats_out) == 48, "phxn_vcn_stats_out is 48 B");
 

@@ -2493,6 +2493,20 @@ bool PhxBringup::vcnGpuVmEnabled() {
     return gv;
 }
 
+uint64_t PhxBringup::vcnCoherentPoolBytes() {
+    // Same budget publishVcnProps() writes to "phx-vcn-arena-pool-bytes": the active pool length,
+    // or the planned pool before the pool has been initialized. Clamped to PHXN_VCN_MAX_MC_ARENA
+    // by the planner; the selector path saturates to uint32.
+    uint64_t poolBytes = vcnHw_.arenaPoolBytes_;
+    if (!poolBytes) {
+        uint64_t plannedOff = 0, plannedBytes = 0;
+        if (vcnHw_.plannedArena(&plannedOff, &plannedBytes)) poolBytes = plannedBytes;
+    }
+    return poolBytes;
+}
+
+uint64_t PhxBringup::vcnGpuVmPoolBytes() { return vcnHw_.gpuVmPoolBytes(); }
+
 void PhxBringup::publishVcnProps() {
     setProperty("phx-vcn-decodes", static_cast<unsigned long long>(vcn_.decodes()), 64);
     setProperty("phx-vcn-encodes", static_cast<unsigned long long>(vcn_.encodes()), 64);
