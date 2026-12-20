@@ -1056,6 +1056,157 @@ static void test_graphics_texture3d_cube_and_array_ref_gate_before_dlopen(void)
     clear_env();
 }
 
+static void test_phase14_funcconst_argbuf_gate_before_dlopen(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts = make_opts(16, 16, 1);
+    char err[256];
+    static const char fc1[] = "define void @k() { ret void }\n; !air.function_constants = !{}\n";
+    static const char fc2[] = "define void @k() { ret void }\n; MTL_FC_INIT_0_b section air.fc_initializer\n";
+    static const char ab1[] = "define void @k() { ret void }\n; !\"air.indirect_argument\"\n";
+    static const char ab2[] = "define void @k() { ret void }\n; !\"air.indirect_buffer\"\n";
+    static const char ab3[] = "define void @k() { ret void }\n; %struct.texture2d_wrapper = type { i32 }\n";
+    static const char gfx1[] = "define void @k() { ret void }\n; !\"air.clip_distance\"\n";
+    static const char gfx2[] = "define void @k() { ret void }\n; !\"air.render_target_array_index\"\n";
+    static const char plain[] = "define void @k() { ret void }\n";
+    static const struct {
+        const char *ll;
+        const char *diag;
+    } bad[] = {
+        { fc1, "AIR function constants are not supported at runtime (fail closed)" },
+        { fc2, "AIR function constants are not supported at runtime (fail closed)" },
+        { ab1, "AIR argument buffer / bindless descriptors are not supported at runtime (fail closed)" },
+        { ab2, "AIR argument buffer / bindless descriptors are not supported at runtime (fail closed)" },
+        { ab3, "AIR argument buffer / bindless descriptors are not supported at runtime (fail closed)" },
+        { gfx1, "AIR unverified graphics outputs are not supported at runtime (fail closed)" },
+        { gfx2, "AIR unverified graphics outputs are not supported at runtime (fail closed)" },
+    };
+
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    set_env("native", "nir", "/nonexistent/nullarc-phase14-compute.dylib");
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(bad[i].ll, &opts, &c, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, bad[i].diag) != NULL);
+        CHECK(strstr(c.diagnostic, bad[i].diag) != NULL);
+        CHECK(c.isa == NULL);
+    }
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 7);
+    CHECK_EQ_U64(t.fallbacks, 7);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 7);
+    CHECK_EQ_U64(t.compile_failures, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 0);
+    CHECK_EQ_U64(t.dlopen_ok, 0);
+    CHECK_EQ_U64(t.hits, 0);
+
+    /* A plain compute module without the new metadata is not over-blocked: it reaches dlopen. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase14-plain.dylib");
+    opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(plain, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.attempts, 1);
+    CHECK_EQ_U64(t.fallbacks, 1);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 0);
+    CHECK_EQ_U64(t.compile_failures, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 1);
+    CHECK_EQ_U64(t.dlopen_ok, 0);
+    clear_env();
+}
+
+static void test_graphics_phase14_gate_before_dlopen(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_graphics_opts gopts;
+    char err[256];
+    static const char fc1[] = "define void @f() { ret void }\n; !air.function_constants = !{}\n";
+    static const char fc2[] = "define void @f() { ret void }\n; MTL_FC_INIT_0_f section air.fc_initializer\n";
+    static const char ab1[] = "define void @f() { ret void }\n; !\"air.indirect_argument\"\n";
+    static const char ab2[] = "define void @f() { ret void }\n; !\"air.indirect_constant\"\n";
+    static const char ab3[] = "define void @f() { ret void }\n; %struct.sampler_wrapper = type { i32 }\n";
+    static const char gfx1[] = "define void @f() { ret void }\n; !\"air.clip_distance\"\n";
+    static const char gfx2[] = "define void @f() { ret void }\n; !\"air.render_target_array_index\"\n";
+    static const char gfx3[] = "define void @f() { ret void }\n; !\"air.viewport_array_index\"\n";
+    static const char plain[] = "define void @f() { ret void }\n";
+    static const struct {
+        const char *ll;
+        const char *diag;
+    } bad[] = {
+        { fc1, "AIR function constants graphics modules are not supported at runtime (fail closed)" },
+        { fc2, "AIR function constants graphics modules are not supported at runtime (fail closed)" },
+        { ab1, "AIR argument buffer / bindless graphics descriptors are not supported at runtime (fail closed)" },
+        { ab2, "AIR argument buffer / bindless graphics descriptors are not supported at runtime (fail closed)" },
+        { ab3, "AIR argument buffer / bindless graphics descriptors are not supported at runtime (fail closed)" },
+        { gfx1, "AIR unverified graphics outputs (clip distance / array index) are not supported at runtime (fail closed)" },
+        { gfx2, "AIR unverified graphics outputs (clip distance / array index) are not supported at runtime (fail closed)" },
+        { gfx3, "AIR unverified graphics outputs (clip distance / array index) are not supported at runtime (fail closed)" },
+    };
+
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    gopts.wave_size = 32u;
+    gopts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase14-gfx.dylib", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_enabled(), 1u);
+
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        memset(&r, 0, sizeof r);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(bad[i].ll, &gopts, &r, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+        CHECK(strstr(err, bad[i].diag) != NULL);
+        CHECK(strstr(r.diagnostic, bad[i].diag) != NULL);
+        CHECK(r.isa == NULL);
+        nvmtl_air_nir_graphics_result_free(&r);
+    }
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_attempts, 8u);
+    CHECK_EQ_U64(t.graphics_hits, 0u);
+    CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 8u);
+    CHECK_EQ_U64(t.graphics_compile_failures, 0u);
+    CHECK_EQ_U64(t.graphics_abi_unavailable, 0u);
+    CHECK_EQ_U64(t.dlopen_failures, 0u);
+    CHECK_EQ_U64(t.dlopen_ok, 0u);
+
+    /* A plain graphics module reaches dlopen and fails only because the dylib is missing. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase14-gfx-plain.dylib", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(plain, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+    CHECK(r.isa == NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_attempts, 1u);
+    CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 0u);
+    CHECK_EQ_U64(t.graphics_compile_failures, 0u);
+    CHECK_EQ_U64(t.graphics_abi_unavailable, 1u);
+    clear_env();
+}
+
 static void test_texture2d_array_layout_slot_validation(void)
 {
     synthetic_shader s;
@@ -1118,6 +1269,8 @@ static int unit_main(void)
     test_texture2d_array_opt_in_gate_before_dlopen();
     test_texture3d_cube_and_array_ref_gate_before_dlopen();
     test_graphics_texture3d_cube_and_array_ref_gate_before_dlopen();
+    test_phase14_funcconst_argbuf_gate_before_dlopen();
+    test_graphics_phase14_gate_before_dlopen();
     test_direct_user_data_pm4();
     test_overflow_arg_table_pm4();
     test_scratch_pm4();
