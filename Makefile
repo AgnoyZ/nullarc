@@ -62,7 +62,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
         $(TEST_BIN_DIR)/test_smcphx \
-        $(TEST_BIN_DIR)/test_native_device_cmdsched
+        $(TEST_BIN_DIR)/test_native_device_cmdsched \
+        $(TEST_BIN_DIR)/test_native_icb_query
 
 .PHONY: all test clean kext fixtures
 
@@ -2871,3 +2872,16 @@ $(TEST_BIN_DIR)/test_native_device_cmdsched: tests/test_native_device_cmdsched.c
 test-native-device-cmdsched: $(TEST_BIN_DIR)/test_native_device_cmdsched
 	$(TEST_BIN_DIR)/test_native_device_cmdsched
 # ---- End Item 186 (P8-1) ----
+
+# ---- Item 190 (P8-5): Native Metal ICB & Occlusion/Timestamp Query Foundation (offline only) ----
+$(TEST_BIN_DIR)/test_native_icb_query: tests/test_native_icb_query.c \
+        src/nmplugin/nvmtl_native_icb.h src/nmplugin/nvmtl_native_icb.c \
+        src/nmplugin/nvmtl_native_query.h src/nmplugin/nvmtl_native_query.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_native_icb.c \
+	    src/nmplugin/nvmtl_native_query.c -o $@
+
+.PHONY: test-native-icb-query
+test-native-icb-query: $(TEST_BIN_DIR)/test_native_icb_query
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_icb_query
+# ---- End Item 190 (P8-5) ----
