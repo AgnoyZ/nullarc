@@ -704,6 +704,22 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="Repository-wide privacy & IP leak gate (must report 0 violations)",
             uses_make=False,
         ),
+        # -------------------------------------------------------------------
+        # Item 210 (P13-E): upstream Issue #63/#57 res2/nvlog hardening
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="nmplugin-res2-nvlog-hardening",
+            group="nmplugin",
+            command=(
+                "make",
+                "-j1",
+                "test-nmplugin-res2-guard",
+                "test-nmplugin-nvlog-stack",
+                "test-phoenix-surface-visibility-probe",
+            ),
+            description="Item 210 res2 budget/eviction/drain guard ASan suite, nvlog 64 KiB stack test & offline surface-visibility probe",
+            uses_make=True,
+        ),
     ]
 
 

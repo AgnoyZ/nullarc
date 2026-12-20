@@ -56,7 +56,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 7C / P10-3b (Item 206: multi-pass live commit bridge,
 # native present opt-in gate, and G2 Set-0 descriptor table BO in nvmtl_vk.c);
 # tools/build34_refresh_descriptor.patch still applies cleanly with zero drift.
-BASELINE_SHA256 = "4079d72b0d4432e29369842408d76a59b97e53f867f3afa6fe6faa42e77cbb06"
+# Re-pinned for Item 210 / P13-E (Issue #63/#57 hardening: res2 budget/eviction/
+# timeout guard hooks and bounded fence wait policy in nvmtl_vk.c); the
+# descriptor refresh patch still applies cleanly with zero context drift.
+BASELINE_SHA256 = "4c38f70ce52b35b1181840502b22e3a94238d57a278121a150e03f2bc68af317"
 
 
 def function(text, signature):

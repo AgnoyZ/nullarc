@@ -3454,3 +3454,34 @@ test-native-iosurface-vmidb-shadowdiff: $(TEST_BIN_DIR)/test_native_iosurface_vm
 	@echo "test-native-iosurface-vmidb-shadowdiff: OK (ASan/UBSan IOSurface VMID-B + live shadow-diff suite, 0 GPU submissions)"
 # ---- End Wave 7A / P10-3a (Item 198) ----
 
+
+# ---- Item 210 (P13-E): upstream Issue #63/#57 res2 budget/eviction/timeout + nvlog stack hardening ----
+.PHONY: check-nmplugin-res2-guard-compile
+check-nmplugin-res2-guard-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_res2_guard.c
+	@echo "check-nmplugin-res2-guard-compile: OK (nvmtl_res2_guard.c, strict C11, 0 warnings)"
+
+$(TEST_BIN_DIR)/test_nmplugin_res2_guard: tests/test_nmplugin_res2_guard.c \
+        src/nmplugin/nvmtl_res2_guard.h src/nmplugin/nvmtl_res2_guard.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -fno-omit-frame-pointer -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_res2_guard.c -o $@
+
+.PHONY: test-nmplugin-res2-guard
+test-nmplugin-res2-guard: check-nmplugin-res2-guard-compile $(TEST_BIN_DIR)/test_nmplugin_res2_guard
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_nmplugin_res2_guard
+
+$(TEST_BIN_DIR)/test_nmplugin_nvlog_stack: tests/test_nmplugin_nvlog_stack.c \
+        src/nmplugin/nvmtl_nvlog_safe.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -fno-omit-frame-pointer -pthread -Isrc/nmplugin \
+	    $< -o $@
+
+.PHONY: test-nmplugin-nvlog-stack
+test-nmplugin-nvlog-stack: $(TEST_BIN_DIR)/test_nmplugin_nvlog_stack
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_nmplugin_nvlog_stack
+
+.PHONY: test-phoenix-surface-visibility-probe
+test-phoenix-surface-visibility-probe:
+	python3 -B tests/test_phoenix_surface_visibility_probe.py
+	@echo "test-phoenix-surface-visibility-probe: OK (offline --help/--dry-run/--self-test, 0 live GPU calls)"

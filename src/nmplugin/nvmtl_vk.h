@@ -307,6 +307,8 @@ void nvmtl_vk_image_free_backing(nvk_image *old);
 int nvmtl_vk_vram_room(uint64_t want);
 uint64_t nvmtl_vk_vram_free_now(void);
 uint64_t nvmtl_vk_vram_headroom(void);
+/* Item 210: eviction pressure target clamped to the card/budget ceiling. */
+uint64_t nvmtl_vk_pressure_target(uint64_t want, uint64_t margin);
 void nvmtl_vk_bindless_rewrite(uint32_t slot, void *view);
 void nvmtl_vk_res2_stats(uint64_t out[5]);
 int nvmtl_vk_buffer_migrate(nvk_buffer *b, int to_sysmem);
