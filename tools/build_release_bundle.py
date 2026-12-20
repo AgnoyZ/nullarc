@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Automated verified release packager for NullArc v0.8.0 (wave 4-6 artifacts).
+"""Automated verified release packager for NullArc (v0.8.0 Wave 4-6 artifacts and v0.9.0 Wave 7).
 
 Offline, stdlib-only Python 3 release bundler that:
   1. Enforces source invariants: ``kKextBuild == 36`` in
@@ -151,6 +151,76 @@ EXPECTED_VCNVT_EXPORTS: frozenset[str] = frozenset(
         "_PhxVcnVtSupportedCodecCalls",
     }
 )
+
+EXPECTED_TRANSLATOR_EXPORTS: frozenset[str] = frozenset(
+    {
+        "_nvmtl_link_externs",
+        "_nvmtl_link_runtime",
+        "_nvmtl_link_visible",
+        "_nvmtl_lower_buffer_addresses",
+        "_nvmtl_lower_buffer_addresses_ex",
+        "_nvmtl_lower_buffer_addresses_g2",
+        "_nvmtl_lower_mesh",
+        "_nvmtl_lower_mesh2",
+        "_nvmtl_reflect",
+        "_nvmtl_reflect_fc",
+        "_nvmtl_translate",
+        "_nvmtl_translate_fc",
+        "_nvmtl_translate_free",
+        "_nvmtl_translate_samplers",
+        "_nvmtl_translate_set_caps",
+        "_nvmtl_translate_set_raster_sample_count",
+        "_nvmtl_translate_set_threadgroup_lengths",
+        "_nvmtl_translate_set_vertex_amplification_count",
+        "_nvmtl_visible_refs",
+    }
+)
+TRANSLATOR_INSTALL_NAME = "@rpath/libnvmtl_translate.dylib"
+TRANSLATOR_DYLIB_REL = "PhxGPU/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+
+# Release profiles: v0.8.0 keeps the original Wave 6 Final gates; v0.9.0 adds
+# Wave 7 runbook/release-notes inventory, strict 5-codec default video bundle,
+# Phase 15 AIR-NIR source gate, and optional staged translator 19-export ABI.
+RELEASE_PROFILE_V080 = "v0.8.0"
+RELEASE_PROFILE_V090 = "v0.9.0"
+RELEASE_PROFILES: tuple[str, ...] = (RELEASE_PROFILE_V080, RELEASE_PROFILE_V090)
+
+WAVE7_RUNBOOK_REL = "docs/WAVE7-ACCEPTANCE-RUNBOOK.md"
+WAVE7_RELEASE_DRAFT_REL = "docs/RELEASE-v0.9.0-DRAFT.md"
+WAVE7_ROADMAP_REL = "docs/roadmap.md"
+
+WAVE7_SOURCE_GATES: tuple[tuple[str, str], ...] = (
+    ("src/nmplugin/nvmtl_ws_hotpath.h", "NVMTL_WS_HOTPATH_OPT"),
+    ("src/nmplugin/nvmtl_native_render_shadow_diff.h", "NVMTL_RENDER_SHADOW_DIFF"),
+    ("src/nmplugin/nvmtl_air_nir_loader.h", "NVMTL_AIR_COMPILER_PHASE15"),
+    ("src/vcn/phx_vcn_zerocopy.h", "PHX_VCN_ZEROCOPY_OUT"),
+    ("src/nmplugin/nvmtl_native_metal_bus.h", "NVMTL_BACKEND"),
+)
+
+WAVE7_DOC_TOKENS: dict[str, tuple[str, ...]] = {
+    WAVE7_RUNBOOK_REL: (
+        "Phase A",
+        "Phase B",
+        "verify_wave7_staging.py",
+        "NVMTL_WS_HOTPATH_OPT",
+        "PHX_VCN_ZEROCOPY_OUT",
+        "NVMTL_AIR_COMPILER_PHASE15",
+        "NVMTL_RENDER_SHADOW_DIFF",
+        "compute_metal_e2e",
+        "NVMTL_BACKEND=native",
+        "phx_gfxoff_soak.sh",
+        "debug.phx_vcn_gpuvm=1",
+    ),
+    WAVE7_RELEASE_DRAFT_REL: (
+        "DRAFT",
+        "v0.9.0",
+        "Wave 7",
+        "PR #156",
+        "PR #162",
+        "pending",
+        "kKextBuild=36",
+    ),
+}
 
 EXPECTED_SMC_KEYS: tuple[str, ...] = (
     "PCPC",
@@ -728,8 +798,17 @@ def _read_repo_text(repo_root: pathlib.Path, rel: str) -> str:
 
 def verify_source_invariants(
     repo_root: str | os.PathLike[str] | None = None,
+    *,
+    profile: str = RELEASE_PROFILE_V080,
 ) -> dict[str, Any]:
-    """Verify the non-negotiable v0.8.0 source invariants before packaging."""
+    """Verify the non-negotiable source invariants before packaging.
+
+    ``profile`` selects the release gate set: ``v0.8.0`` preserves the original
+    Wave 6 Final checks, while ``v0.9.0`` additionally enforces the Wave 7 source
+    opt-in gates (hot-path, zero-copy, shadow diff, Phase 15, native bus).
+    """
+    if profile not in RELEASE_PROFILES:
+        raise ReleaseError(f"unknown release profile {profile!r}; expected one of {RELEASE_PROFILES}")
     root = pathlib.Path(repo_root).resolve() if repo_root else DEFAULT_REPO_ROOT
 
     tables = _read_repo_text(root, KEXT_BUILD_HEADER_REL)
@@ -827,18 +906,101 @@ def verify_source_invariants(
                 )
         g2_optin_wired = True
 
+    wave7_gates: dict[str, bool] = {}
+    wave7_missing: list[str] = []
+    for rel, token in WAVE7_SOURCE_GATES:
+        p = root / rel
+        if not p.is_file():
+            wave7_gates[token] = False
+            if profile == RELEASE_PROFILE_V090:
+                wave7_missing.append(f"{rel} missing (expected {token})")
+            continue
+        ok = token in p.read_text(encoding="utf-8")
+        wave7_gates[token] = ok
+        if profile == RELEASE_PROFILE_V090 and not ok:
+            wave7_missing.append(f"{rel} missing {token}")
+    if wave7_missing:
+        raise ReleaseError(
+            f"source invariant check failed ({profile} Wave 7 gates): " + "; ".join(wave7_missing)
+        )
+
     return {
         "kkext_build": kext_build,
+        "release_profile": profile,
         "smc_keys": list(EXPECTED_SMC_KEYS),
         "smc_key_count": len(EXPECTED_SMC_KEYS),
         "phxfb_bl_gamma": True,
         "air_nir_graphics_abi": 2,
         "air_nir_exports_declared": indexed_symbols,
         "air_nir_texture_env": "NVMTL_AIR_COMPILER_TEX",
+        "air_nir_phase15_env": wave7_gates.get("NVMTL_AIR_COMPILER_PHASE15", False),
         "tessellation_hardened": tess_hardened,
         "native_render_g1_optin": g1_optin_wired,
         "native_render_g2_optin": g2_optin_wired,
+        "wave7_gates": wave7_gates,
     }
+
+
+def release_profile_for_version(version: str) -> str:
+    """Map a semantic release tag to its gate profile (v0.9.0+ uses Wave 7 gates)."""
+    validate_version(version)
+    match = re.match(r"^v(\d+)\.(\d+)\.", version)
+    if not match:
+        raise ReleaseError(f"invalid release version {version!r}")
+    if (int(match.group(1)), int(match.group(2))) >= (0, 9):
+        return RELEASE_PROFILE_V090
+    return RELEASE_PROFILE_V080
+
+
+def verify_wave7_doc_inventory(
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    profile: str = RELEASE_PROFILE_V080,
+) -> dict[str, Any]:
+    """Validate the Wave 7 runbook/release-notes/roadmap inventory for v0.9.0."""
+    if profile not in RELEASE_PROFILES:
+        raise ReleaseError(f"unknown release profile {profile!r}")
+    root = pathlib.Path(repo_root).resolve() if repo_root else DEFAULT_REPO_ROOT
+    if profile != RELEASE_PROFILE_V090:
+        return {"profile": profile, "checked": False, "docs": {}}
+
+    docs_info: dict[str, Any] = {}
+    problems: list[str] = []
+    for rel, tokens in WAVE7_DOC_TOKENS.items():
+        p = root / rel
+        if not p.is_file():
+            problems.append(f"missing {rel}")
+            continue
+        text = p.read_text(encoding="utf-8")
+        missing = [t for t in tokens if t not in text]
+        if missing:
+            problems.append(f"{rel} missing token(s): {', '.join(missing)}")
+        docs_info[rel] = {
+            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "tokens_verified": len(tokens) - len(missing),
+            "tokens_expected": len(tokens),
+        }
+
+    roadmap = root / WAVE7_ROADMAP_REL
+    if not roadmap.is_file():
+        problems.append(f"missing {WAVE7_ROADMAP_REL}")
+    else:
+        roadmap_text = roadmap.read_text(encoding="utf-8")
+        for token in ("Wave 7C", "P13-E"):
+            if token not in roadmap_text:
+                problems.append(f"{WAVE7_ROADMAP_REL} missing token: {token}")
+        docs_info[WAVE7_ROADMAP_REL] = {
+            "sha256": hashlib.sha256(roadmap_text.encode("utf-8")).hexdigest(),
+            "tokens_verified": 2,
+            "tokens_expected": 2,
+        }
+
+    if problems:
+        raise ReleaseError(
+            "Wave 7 documentation inventory gate FAILED (v0.9.0 profile):\n  - "
+            + "\n  - ".join(problems)
+        )
+    return {"profile": profile, "checked": True, "docs": docs_info}
 
 
 # ---------------------------------------------------------------------------
@@ -1005,8 +1167,17 @@ def verify_kext_contracts(stage_dir: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def verify_video_bundle(stage_dir: pathlib.Path) -> dict[str, Any]:
-    """Validate PhxVcnVideoDecoder.bundle plist: clear 5 codecs, zero DRM fourccs."""
+def verify_video_bundle(
+    stage_dir: pathlib.Path,
+    *,
+    strict_default_codecs: bool = False,
+) -> dict[str, Any]:
+    """Validate PhxVcnVideoDecoder.bundle plist: clear 5 codecs, zero DRM fourccs.
+
+    When ``strict_default_codecs`` is true (v0.9.0 profile), the default bundle
+    must declare exactly the 5 clear default codecs; experimental ``vp09`` is
+    rejected from the default bundle (it remains opt-in only).
+    """
     plist = _load_plist(stage_dir / VIDEO_PLUGIN_INFO_PLIST, "PhxVcnVideoDecoder.bundle")
     if plist.get("CFBundleIdentifier") != "org.nullarc.PhxVcnVideoDecoder":
         raise ReleaseError(
@@ -1085,6 +1256,14 @@ def verify_video_bundle(stage_dir: pathlib.Path) -> dict[str, Any]:
         raise ReleaseError(
             "PhxVcnVideoDecoder.bundle: unexpected codec(s): " + ", ".join(unexpected)
         )
+    if strict_default_codecs:
+        extra_default = sorted(seen - set(EXPECTED_DEFAULT_CODECS))
+        if extra_default:
+            raise ReleaseError(
+                "PhxVcnVideoDecoder.bundle: default 5-codec set violated (v0.9.0); "
+                "experimental codec(s) must not ship in the default bundle: "
+                + ", ".join(extra_default)
+            )
     return {"codecs": codecs}
 
 
@@ -1123,6 +1302,49 @@ def verify_air_nir_dylib_abi(records_by_rel: dict[str, FileRecord]) -> dict[str,
     return {
         "exported_symbols": sorted(exported),
         "system_libraries": sorted(dylibs),
+    }
+
+
+def verify_translator_dylib_abi(
+    records_by_rel: dict[str, FileRecord],
+    *,
+    required: bool = False,
+) -> dict[str, Any]:
+    """Validate staged libnvmtl_translate.dylib exact 19-export B-36 ABI when present."""
+    rec = records_by_rel.get(TRANSLATOR_DYLIB_REL)
+    if rec is None or rec.macho is None or not rec.macho.is_macho:
+        if required:
+            raise ReleaseError(f"required Mach-O missing for translator ABI check: {TRANSLATOR_DYLIB_REL}")
+        return {"staged": False, "validated": False}
+    if not rec.macho.signed or not rec.macho.cdhash20:
+        raise ReleaseError(
+            f"Mach-O binary lacks valid embedded LC_CODE_SIGNATURE / CDHash: {TRANSLATOR_DYLIB_REL}"
+        )
+    exported = set(rec.macho.exported_symbols)
+    expected = set(EXPECTED_TRANSLATOR_EXPORTS)
+    if exported != expected:
+        missing = sorted(expected - exported)
+        extra = sorted(exported - expected)
+        raise ReleaseError(
+            f"{TRANSLATOR_DYLIB_REL} exported-symbol gate FAILED (expected exact 19 symbols incl. "
+            f"_nvmtl_translate_set_vertex_amplification_count): missing={missing} extra={extra}"
+        )
+    if "_nvmtl_translate_set_vertex_amplification_count" not in exported:
+        raise ReleaseError(
+            f"{TRANSLATOR_DYLIB_REL} missing required export "
+            "_nvmtl_translate_set_vertex_amplification_count"
+        )
+    if rec.macho.dylib_id and rec.macho.dylib_id != TRANSLATOR_INSTALL_NAME:
+        raise ReleaseError(
+            f"{TRANSLATOR_DYLIB_REL} install name mismatch: {rec.macho.dylib_id!r} "
+            f"(expected {TRANSLATOR_INSTALL_NAME!r})"
+        )
+    return {
+        "staged": True,
+        "validated": True,
+        "exported_symbols": sorted(exported),
+        "export_count": len(exported),
+        "install_name": rec.macho.dylib_id,
     }
 
 
@@ -1411,6 +1633,7 @@ def render_manifest(
     *,
     kext_build: int = EXPECTED_KEXT_BUILD,
     verification: dict[str, Any] | None = None,
+    release_profile: str = RELEASE_PROFILE_V080,
 ) -> str:
     verification = verification or {}
     trust_image_count = verification.get("trust_image_count")
@@ -1422,6 +1645,8 @@ def render_manifest(
         f"# NMTrustList unique CDHashes: {len(trust_cdhashes)}",
         f"# Kext build: {kext_build}",
     ]
+    if release_profile == RELEASE_PROFILE_V090:
+        lines.append(f"# Release profile: {release_profile} (Wave 7)")
     if trust_image_count is not None:
         lines.append(f"# Trust images: {trust_image_count}")
     lines.extend(
@@ -1652,6 +1877,7 @@ def render_release_notes(
         f"{trust_image_count} trust images, 0 missing, 0 stale)",
         f"- **Kext build invariant:** `kKextBuild={kext_build}` (enforced)",
     ]
+    profile = verification.get("release_profile", RELEASE_PROFILE_V080)
     if verification:
         lines.extend(
             [
@@ -1668,6 +1894,17 @@ def render_release_notes(
                 "- **PCI ID match:** verified against source for `PhxBringup.kext` and `PhxAccel.kext`",
             ]
         )
+        if profile == RELEASE_PROFILE_V090:
+            translator_info = verification.get("translator_abi") or {}
+            if translator_info.get("staged"):
+                lines.append(
+                    "- **libnvmtl_translate.dylib ABI (optional staged check):** exact "
+                    f"{translator_info.get('export_count', 19)} exported symbols incl. "
+                    "`_nvmtl_translate_set_vertex_amplification_count`"
+                )
+            lines.append(
+                "- **Release profile:** `v0.9.0` (Wave 7 runbook/release-notes inventory verified)"
+            )
     if git_commit:
         lines.append(f"- **Source commit:** `{git_commit}`")
     lines.extend(
@@ -1697,6 +1934,37 @@ def render_release_notes(
             "clear codecs incl. `avc3`/`hev1` routing + NMXAccel-first sandbox hardening, AV1 8/10-bit "
             "fail-closed pre-submission validation, 0 DRM fourccs, exact 18 exports).",
             "- `phx_boot_bringup`, `SSDT-DYTC-50W.aml`, `tools/recovery-rescue.sh`, `install/` scripts.",
+        ]
+    )
+    if profile == RELEASE_PROFILE_V090:
+        lines.extend(
+            [
+                "",
+                "## Wave 7 (`v0.9.0`) Artifact Inventory",
+                "",
+                "- `NVMTLDriver.bundle`: Wave 7A/7B WindowServer 120 Hz CPU hot-path caches/elision "
+                "(`NVMTL_WS_HOTPATH_OPT`, PR #156), Compute P3 live dispatch + Private/UAV routing "
+                "(PR #157), IOSurface VMID-B selector-23 import + G1/G2 shadow diff "
+                "(`NVMTL_RENDER_SHADOW_DIFF=1`, PR #158), Stage 3 Phase 15 opt-in loader unblocking "
+                "(`NVMTL_AIR_COMPILER_PHASE15=1`, PR #161), and translator B-29/B-36 offline ABI "
+                "updates (PR #162).",
+                "- `libnullarc_air_nir.dylib`: Phase 15 opt-in FC/ArgBuf/3D-Cube loader unblocking "
+                "with unchanged exact 6 exports / 3 `/usr/lib` system deps (Graphics ABI v2).",
+                "- `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle`: VCN 4.0.2 IOSurface zero-copy "
+                "direct decode output (`PHX_VCN_ZEROCOPY_OUT`, PR #159) and 4K AV1 fixture suite; "
+                "exact 18 exports; default bundle keeps exactly 5 clear codecs (`avc1`, `avc3`, "
+                "`hvc1`, `hev1`, `av01`), 0 DRM fourccs, `vp09` excluded from the default bundle.",
+                "- `PhxBringup.kext` (`kKextBuild=36`): SDMA6 full stop/resume/recovery and "
+                "`CPPC_EPP=160` soak compatibility (PR #160).",
+                "- Release & staging automation (P13-E): `tools/release/verify_wave7_staging.py`, "
+                "`docs/WAVE7-ACCEPTANCE-RUNBOOK.md`, `docs/RELEASE-v0.9.0-DRAFT.md`, and "
+                "`compute_metal_e2e` compat-matrix offline probe updates (PR #162).",
+                "- **Live acceptance status:** Wave 7 live hardware acceptance is pending owner "
+                "approval; this release bundle contains no live hardware claims.",
+            ]
+        )
+    lines.extend(
+        [
             "",
             "## Verification",
             "",
@@ -1724,7 +1992,7 @@ def render_release_notes(
             "- Strict macOS AMFI + Library Validation remains enabled via `NMTrust.kext` + AuxKC `NMTrustList.kext`.",
             "- Never overwrite or re-sign live `NVMTLDriver.bundle` in place; use atomic `renamex_np(..., RENAME_SWAP)`.",
             "- In macOS Recovery Terminal, `tools/recovery-rescue.sh` provides zero-dependency `--safe-mode`, `--restore-backup`, and `--restore-efi` recovery.",
-            "- `kKextBuild` must remain `36`; Wave32 compute interlock and `phxdebug=1` boot-arg invariant remain in force.",
+            "- `kKextBuild` must remain `36`; the Wave32 compute interlock remains in force. Zero-`phxdebug=1` in-kernel boot (`phx-build=36`, `phx-boot-state=2`, `phx-debug=No`) is the verified v0.8.0+ baseline; legacy `mesboot` hosts must keep `phxdebug=1` synchronized with the sealed `boot_args_sha256` startup configs.",
             "",
         ]
     )
@@ -2184,11 +2452,11 @@ def build_synthetic_v080_stage(
             6,
         ),
         (
-            "PhxGPU/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib",
+            TRANSLATOR_DYLIB_REL,
             b"NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib",
-            (),
+            sorted(EXPECTED_TRANSLATOR_EXPORTS),
             ("/usr/lib/libSystem.B.dylib",),
-            "@rpath/libnvmtl_translate.dylib",
+            TRANSLATOR_INSTALL_NAME,
             6,
         ),
         (
@@ -2463,13 +2731,18 @@ def build_release_bundle(
     dry_run: bool = False,
     run_privacy_audit: bool = False,
     privacy_audit_diff_base: str = "origin/main",
+    release_profile: str | None = None,
 ) -> BuildResult:
     """Validate stage directory, build deterministic release artifacts, and round-trip verify."""
     validate_version(version)
+    profile = release_profile or release_profile_for_version(version)
+    if profile not in RELEASE_PROFILES:
+        raise ReleaseError(f"unknown release profile {profile!r}; expected one of {RELEASE_PROFILES}")
     root = pathlib.Path(repo_root).resolve() if repo_root else DEFAULT_REPO_ROOT
 
-    # 1. Source invariants (kKextBuild=36, SMC keys, backlight gamma, AIR-NIR ABI v2, Wave 6 Final)
-    source_invariants = verify_source_invariants(root)
+    # 1. Source invariants (kKextBuild=36, SMC keys, backlight gamma, AIR-NIR ABI v2, Wave 6/7)
+    source_invariants = verify_source_invariants(root, profile=profile)
+    wave7_docs = verify_wave7_doc_inventory(root, profile=profile)
 
     # Optional privacy audit gate (runs .github/scripts/privacy_audit.py)
     privacy_audit_info: dict[str, Any] | None = None
@@ -2497,7 +2770,9 @@ def build_release_bundle(
     trust_images = _check_required_files(stage_path)
     pci_info = verify_pci_matches(stage_path, root)
     kext_info = verify_kext_contracts(stage_path)
-    video_info = verify_video_bundle(stage_path)
+    video_info = verify_video_bundle(
+        stage_path, strict_default_codecs=(profile == RELEASE_PROFILE_V090)
+    )
     acpi_info = verify_acpi_ssdt(stage_path)
     recovery_info = verify_recovery_and_install(stage_path)
 
@@ -2506,6 +2781,13 @@ def build_release_bundle(
     records_by_rel = {r.rel_path: r for r in records}
     air_nir_info = verify_air_nir_dylib_abi(records_by_rel)
     vcn_info = verify_phxvcnvt_contract(records_by_rel)
+    if profile == RELEASE_PROFILE_V090:
+        translator_info = verify_translator_dylib_abi(records_by_rel, required=False)
+    else:
+        translator_info = {
+            "staged": TRANSLATOR_DYLIB_REL in records_by_rel,
+            "validated": False,
+        }
     verify_trust_image_coverage(records, trust_images)
 
     # 4. Codesign + exact NMTrustList CDHash parity & count gate
@@ -2520,13 +2802,17 @@ def build_release_bundle(
 
     verification: dict[str, Any] = {
         "manifest_schema": MANIFEST_SCHEMA,
+        "release_profile": profile,
         "kext_build": source_invariants["kkext_build"],
         "trust_image_count": len(trust_images),
         "trust_cdhash_count": len(trust_cdhashes),
         "air_nir_exports": air_nir_info["exported_symbols"],
         "air_nir_system_libs": air_nir_info["system_libraries"],
+        "air_nir_phase15_env": source_invariants.get("air_nir_phase15_env", False),
         "phxvcnvt_exports": vcn_info["exported_symbols"],
         "video_bundle_codecs": video_info["codecs"],
+        "translator_abi": translator_info,
+        "wave7_docs": wave7_docs,
         "acpi_ssdt": acpi_info["path"],
         "recovery_script": recovery_info["recovery_script"],
         "pci_matches": pci_info,
@@ -2536,6 +2822,7 @@ def build_release_bundle(
         "tessellation_hardened": source_invariants["tessellation_hardened"],
         "native_render_g1_optin": source_invariants["native_render_g1_optin"],
         "native_render_g2_optin": source_invariants["native_render_g2_optin"],
+        "wave7_gates": source_invariants.get("wave7_gates", {}),
         "privacy_audit": privacy_audit_info,
         "source_invariants": source_invariants,
     }
@@ -2564,6 +2851,7 @@ def build_release_bundle(
             trust_cdhashes,
             kext_build=verification["kext_build"],
             verification=verification,
+            release_profile=profile,
         )
         validate_manifest_text(
             manifest_text,
@@ -2695,6 +2983,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=f"Expected number of unique NMTrustList CDHashes (default: {EXPECTED_TRUST_CDHASH_COUNT})",
     )
     ap.add_argument(
+        "--release-profile",
+        choices=("auto", *RELEASE_PROFILES),
+        default="auto",
+        help="Release gate profile: auto derives v0.9.0 from --version >= v0.9.0, else v0.8.0",
+    )
+    ap.add_argument(
         "--codesign-bin",
         default=os.environ.get("NULLARC_CODESIGN_BIN", "/usr/bin/codesign"),
         help="Path to codesign binary (default: /usr/bin/codesign or $NULLARC_CODESIGN_BIN)",
@@ -2758,6 +3052,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=effective_dry_run,
             run_privacy_audit=args.check_privacy_audit,
             privacy_audit_diff_base=args.privacy_audit_diff,
+            release_profile=None if args.release_profile == "auto" else args.release_profile,
         )
     except ReleaseError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -2787,6 +3082,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"  AirNIR ABI:     Graphics ABI v2 ({len(res.verification.get('air_nir_exports', []))} exports, "
             f"{len(res.verification.get('air_nir_system_libs', []))} system libs)"
         )
+        if res.verification.get("release_profile") == RELEASE_PROFILE_V090:
+            tr = res.verification.get("translator_abi") or {}
+            print(
+                f"  Profile:        v0.9.0 (Wave 7); translator staged={tr.get('staged')} "
+                f"validated={tr.get('validated')}"
+            )
         print(f"  Round-trip:     PASS")
     return 0
 
