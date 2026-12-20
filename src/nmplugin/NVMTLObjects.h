@@ -13,6 +13,7 @@
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_completion.h"
 #include "nvmtl_native_driver.h"   /* P0 zero-copy: nvmtl_vk_native_buf_* helpers and the native record surface */
+#include "nvmtl_native_metal_bus_objc.h" /* Item 191 (P9-1): opt-in unified Native Metal execution bus bridge */
 
 static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     const NSUInteger stride = 2 * sizeof(uint32_t) + sizeof(void *) + 16;
