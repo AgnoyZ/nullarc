@@ -3014,3 +3014,29 @@ test-native-all:
 	done; \
 	echo "test-native-all: OK ($$(echo $(NATIVE_METAL_ALL_TARGETS) | wc -w | tr -d ' ') standalone Native Metal C11 offline targets, 0 GPU submissions)"
 # ---- End Item 193 (P9-3) ----
+# ---- Item 194 (P9-4): Direct PhxBringup Kernel Transport Adapter & IOKit ABI Golden Validator (offline only) ----
+$(TEST_BIN_DIR)/test_native_phx_transport: tests/test_native_phx_transport.c \
+        src/nmplugin/nvmtl_native_phx_transport.h src/nmplugin/nvmtl_native_phx_transport.c \
+        src/nmplugin/nvmtl_native_device.h src/nmplugin/nvmtl_native_device.c \
+        src/nmplugin/nvmtl_native_cmdsched.h src/nmplugin/nvmtl_native_cmdsched.c \
+        src/nmplugin/nvmtl_native_core_runtime.h src/nmplugin/nvmtl_native_core_runtime.c \
+        src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_native_scratch.h src/nmplugin/nvmtl_native_scratch.c \
+        src/nmplugin/nvmtl_native_heap.h src/nmplugin/nvmtl_native_heap.c \
+        src/nmplugin/nvmtl_native_sync.h src/nmplugin/nvmtl_native_sync.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_phx_transport.c \
+	    src/nmplugin/nvmtl_native_device.c \
+	    src/nmplugin/nvmtl_native_cmdsched.c \
+	    src/nmplugin/nvmtl_native_core_runtime.c \
+	    src/nmplugin/nvmtl_native_isa_cache.c \
+	    src/nmplugin/nvmtl_native_scratch.c \
+	    src/nmplugin/nvmtl_native_heap.c \
+	    src/nmplugin/nvmtl_native_sync.c -framework IOKit -framework CoreFoundation -o $@
+
+.PHONY: test-native-phx-transport
+test-native-phx-transport: $(TEST_BIN_DIR)/test_native_phx_transport
+	$(TEST_BIN_DIR)/test_native_phx_transport
+# ---- End Item 194 (P9-4) ----
+
