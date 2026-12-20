@@ -19,6 +19,7 @@
 #include <time.h>
 
 #include "air_nir_abi.h"
+#include "air_nir_internal.h"
 
 /* ---- reading a fixture ---------------------------------------------------------------------------------- */
 
@@ -55,6 +56,7 @@ typedef struct {
     *   lower_aco_ms  air_nir_to_isa(): the whole NIR lowering chain plus aco_compile_shader() */
    double parse_ms;
    double lower_aco_ms;
+   char meta[256];
 } result;
 
 static double
@@ -89,6 +91,7 @@ compile_one(const char *ll, unsigned tg0, unsigned tg1, unsigned tg2, bool run_v
    r.parse_ms = ms_between(&p0, &p1);
    if (r.rc != AIR_NIR_OK)
       return r;
+   air_nir_metadata_summary(sh, r.meta, sizeof r.meta);
 
    if (run_validate) {
       /* G1: validate on the built NIR and after every lowering step. This consumes the lowering chain, so the
@@ -144,6 +147,8 @@ print_stats(const char *label, const result *r)
       printf("G2 %-18s barrier=%u lds_ops=%u global_mem=%u store=%u\n", label, s->has_barrier, s->has_lds,
              s->has_global_mem, s->has_store);
    }
+   if (r->meta[0])
+      printf("meta %-17s %s\n", label, r->meta);
 }
 
 static void
@@ -177,8 +182,8 @@ usage(void)
 {
    fprintf(stderr,
            "usage: air_nir_phase1 [--fixture=<path.ll>] [--tg=N,M,K] [--stage=compute|vertex|fragment]\n"
-           "                      [--allow-graphics] [--allow-textures] [--all] [--repeat=N]\n"
-           "                      [--dump-isa] [--list-passes] [--quiet]\n");
+           "                      [--allow-graphics] [--allow-textures] [--fc-spec=<key=value;...>]\n"
+           "                      [--all] [--repeat=N] [--dump-isa] [--list-passes] [--quiet]\n");
 }
 
 int
@@ -195,6 +200,8 @@ main(int argc, char **argv)
       const char *a = argv[i];
       if (strncmp(a, "--fixture=", 10) == 0) {
          fixture_path = a + 10;
+      } else if (strncmp(a, "--fc-spec=", 10) == 0) {
+         setenv("NULLARC_AIR_FC_SPEC", a + 10, 1);
       } else if (strncmp(a, "--tg=", 5) == 0) {
          unsigned x = 1, y = 1, z = 1;
          if (sscanf(a + 5, "%u,%u,%u", &x, &y, &z) < 1) {

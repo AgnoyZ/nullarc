@@ -26,11 +26,26 @@
 #define NULLARC_AIR_NIR_BUILDING_DYLIB 1
 #include "../../src/nmplugin/nvmtl_air_nir_abi.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "air_nir_abi.h"
 #include "air_nir_internal.h"
+
+/* Optional opt-in diagnostics: summarize Phase 14 function-constant and argument-buffer metadata. Disabled by
+ * default so ABI behavior and diagnostics for normal compile calls are unchanged. */
+static void
+note_metadata_summary(const air_nir_shader *sh)
+{
+   if (!getenv("NULLARC_AIR_NIR_DUMP_META"))
+      return;
+   char meta[384];
+   meta[0] = 0;
+   air_nir_metadata_summary(sh, meta, sizeof meta);
+   if (meta[0])
+      fprintf(stderr, "nullarc_air_nir: %s\n", meta);
+}
 
 /* Copy the single-line diagnostic into the public result. Always null-terminates. */
 static void
@@ -194,6 +209,8 @@ nullarc_air_nir_compile(const char *ll, const nullarc_air_nir_opts *opts, nullar
          return NULLARC_AIR_NIR_ERR_UNSUPPORTED;
       return rc;
    }
+
+   note_metadata_summary(sh);
 
    /* G1: validate the built NIR and every lowering step. */
    rc = air_nir_validate(sh, diag, sizeof diag);
@@ -446,6 +463,10 @@ nullarc_air_nir_compile_graphics(const char *ll, const nullarc_air_nir_graphics_
                 ? NULLARC_AIR_NIR_ERR_UNSUPPORTED
                 : rc;
    }
+
+   note_metadata_summary(sh);
+
+   note_metadata_summary(sh);
 
    /* G1: validate the built NIR and every lowering step. */
    rc = air_nir_validate(sh, diag, sizeof diag);
