@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "vcn/phx_vcn_coherent_arena.h"
+#include "../../tests/fixtures/av1/av1_keyframes_1080p.inc"
 
 namespace {
 
@@ -404,96 +405,17 @@ std::vector<uint8_t> makeVp9KeySample(uint8_t profile, uint8_t bitDepth, uint32_
     return w.bytes;
 }
 
-std::vector<uint8_t> makeAv1Obu(uint8_t type, const std::vector<uint8_t> &payload) {
-    std::vector<uint8_t> out;
-    out.push_back(static_cast<uint8_t>((type << 3) | 0x02u));
-    size_t n = payload.size();
-    do {
-        uint8_t b = static_cast<uint8_t>(n & 0x7fu);
-        n >>= 7;
-        if (n)
-            b |= 0x80u;
-        out.push_back(b);
-    } while (n);
-    out.insert(out.end(), payload.begin(), payload.end());
-    return out;
-}
-
+// Deterministic, spec-valid 1920x1080 AV1 Main 8/10-bit lossless key temporal units embedded
+// from the libaom-encoded tests/fixtures/av1/av1_pattern_{8,10}_1080p.ivf frame 0. The previous
+// hand-built sample omitted the mandatory sequence_header_obu() trailing_bits() and carried 16
+// bytes of non-conformant tile entropy, which wedged VCN 4.0.2 10-bit P010 decode into a timeout
+// (Item 195 Step 4f: phx-vcn-timeout-status=38, debug.phx_vcn_errors 0->2, gpuvm_bos 12->0).
 std::vector<uint8_t> makeAv1KeySample(bool highBitdepth, uint32_t width, uint32_t height) {
-    BitWriter seq;
-    seq.u(0, 3);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.u(0, 5);
-    seq.u(0, 12);
-    seq.u(5, 5);
-    seq.u(15, 4);
-    seq.u(15, 4);
-    seq.u(width - 1u, 16);
-    seq.u(height - 1u, 16);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(1);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.u(2, 3);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(highBitdepth ? 1u : 0u);
-    seq.bit(0);
-    seq.bit(0);
-    seq.bit(0);
-    seq.u(0, 2);
-    seq.bit(0);
-    seq.bit(0);
-    seq.byteAlign();
-
-    BitWriter fr;
-    fr.bit(0);
-    fr.u(0, 2);
-    fr.bit(1);
-    fr.bit(0);
-    fr.bit(0);
-    fr.u(0, 3);
-    fr.bit(0);
-    fr.bit(0);
-    fr.bit(1);
-    fr.bit(0);
-    fr.bit(0);
-    fr.u(100, 8);
-    fr.bit(0);
-    fr.bit(0);
-    fr.bit(0);
-    fr.bit(0);
-    fr.bit(0);
-    fr.bit(0);
-    fr.u(10, 6);
-    fr.u(10, 6);
-    fr.u(10, 6);
-    fr.u(10, 6);
-    fr.u(0, 3);
-    fr.bit(0);
-    fr.bit(0);
-    fr.bit(0);
-    fr.byteAlign();
-    for (int i = 0; i < 16; i++)
-        fr.bytes.push_back(static_cast<uint8_t>(0x50 + i));
-
-    std::vector<uint8_t> sample = makeAv1Obu(1, seq.bytes);
-    std::vector<uint8_t> frame = makeAv1Obu(6, fr.bytes);
-    sample.insert(sample.end(), frame.begin(), frame.end());
-    return sample;
+    if (width != 1920u || height != 1080u)
+        return {};
+    const uint8_t *data = highBitdepth ? kAv1Keyframe1080p10 : kAv1Keyframe1080p8;
+    const size_t size = highBitdepth ? kAv1Keyframe1080p10Size : kAv1Keyframe1080p8Size;
+    return std::vector<uint8_t>(data, data + size);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -558,8 +480,11 @@ CMFormatDescriptionRef makeVp9Format(uint8_t profile, uint8_t bitDepth, uint32_t
 }
 
 CMFormatDescriptionRef makeAv1Format(uint8_t bitDepth, uint32_t width, uint32_t height) {
+    // av1C: marker=1/version=1, seq_profile=0/seq_level_idx_0=8, flags: high_bitdepth when
+    // 10-bit, monochrome=0, chroma_subsampling_x/y=1, chroma_sample_position=0; byte 3 reserved
+    // bits 7..5 = 0, initial_presentation_delay_present = 0, reserved low nibble = 0 (0x00).
     const uint8_t flags = static_cast<uint8_t>((bitDepth == 10 ? 0x40u : 0u) | 0x0cu);
-    const uint8_t av1C[4] = {0x81, 0x08, flags, 0x0f};
+    const uint8_t av1C[4] = {0x81, 0x08, flags, 0x00};
     return makeAtomFormat(0x61763031u, width, height, CFSTR("av1C"), av1C, sizeof(av1C));
 }
 
@@ -701,17 +626,22 @@ int runDryRun(const Options &opts) {
     checkFormat(makeVp9Format(0, 8, w, h), 0x76703039u, w, h, "VP9 Profile 0 8-bit");
     checkFormat(makeVp9Format(2, 10, w, h), 0x76703039u, w, h, "VP9 Profile 2 10-bit");
 
-    const std::vector<uint8_t> av1_8 = makeAv1KeySample(false, w, h);
-    const std::vector<uint8_t> av1_10 = makeAv1KeySample(true, w, h);
-    CHECK_TRUE(!av1_8.empty() && !av1_10.empty(), "AV1 synthetic 1080p 8/10-bit samples generated");
-    checkFormat(makeAv1Format(8, w, h), 0x61763031u, w, h, "AV1 Main 8-bit");
-    checkFormat(makeAv1Format(10, w, h), 0x61763031u, w, h, "AV1 Main 10-bit");
+    const uint32_t av1W = 1920u, av1H = 1080u;
+    const std::vector<uint8_t> av1_8 = makeAv1KeySample(false, av1W, av1H);
+    const std::vector<uint8_t> av1_10 = makeAv1KeySample(true, av1W, av1H);
+    CHECK_TRUE(av1_8.size() == kAv1Keyframe1080p8Size &&
+                   av1_10.size() == kAv1Keyframe1080p10Size &&
+                   !av1_8.empty() && !av1_10.empty(),
+               "AV1 synthetic 1080p 8/10-bit samples generated: 8-bit=%zu 10-bit=%zu",
+               av1_8.size(), av1_10.size());
+    checkFormat(makeAv1Format(8, av1W, av1H), 0x61763031u, av1W, av1H, "AV1 Main 8-bit");
+    checkFormat(makeAv1Format(10, av1W, av1H), 0x61763031u, av1W, av1H, "AV1 Main 10-bit");
 
     // Determinism: generating twice must produce identical bytes and hashes.
     const std::vector<uint8_t> h264Again = makeH264Sps(20, 15);
     const std::vector<uint8_t> h264PpsAgain = makeH264Pps();
     const std::vector<uint8_t> vp9Again = makeVp9KeySample(0, 8, w, h);
-    const std::vector<uint8_t> av1Again = makeAv1KeySample(false, w, h);
+    const std::vector<uint8_t> av1Again = makeAv1KeySample(false, av1W, av1H);
     CHECK_TRUE(fnv1a32(h264Sps) == fnv1a32(h264Again) &&
                    fnv1a32(h264Pps) == fnv1a32(h264PpsAgain),
                "H.264 deterministic hash: sps=%08x pps=%08x", fnv1a32(h264Sps),
@@ -731,8 +661,8 @@ int runDryRun(const Options &opts) {
                         {hevcVps10, hevcSps10, hevcPps, hevcIdr});
             writeIvf(dir + "/synthetic_vp9_8_1080p.ivf", 0x56503930u, w, h, {vp9_8});
             writeIvf(dir + "/synthetic_vp9_10_1080p.ivf", 0x56503930u, w, h, {vp9_10});
-            writeIvf(dir + "/synthetic_av1_8_1080p.ivf", 0x41563031u, w, h, {av1_8});
-            writeIvf(dir + "/synthetic_av1_10_1080p.ivf", 0x41563031u, w, h, {av1_10});
+            writeIvf(dir + "/synthetic_av1_8_1080p.ivf", 0x41563031u, av1W, av1H, {av1_8});
+            writeIvf(dir + "/synthetic_av1_10_1080p.ivf", 0x41563031u, av1W, av1H, {av1_10});
             printf("[INFO] fixtures written to %s\n", dir.c_str());
         }
     }

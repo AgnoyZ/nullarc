@@ -401,6 +401,12 @@ bool av1Description(CMVideoFormatDescriptionRef fmt, vt::FormatDescription &out)
         return false;
     if (bytes[0] != 0x81u)  // marker=1, version=1
         return false;
+    // av1C byte 3: reserved(3)=0 | initial_presentation_delay_present(1) |
+    // initial_presentation_delay_minus_one(4) when present, else reserved(4)=0.
+    if ((bytes[3] & 0xe0u) != 0u)
+        return false;
+    if ((bytes[3] & 0x10u) == 0u && (bytes[3] & 0x0fu) != 0u)
+        return false;
     const uint8_t seqProfile = static_cast<uint8_t>(bytes[1] >> 5);
     if (seqProfile != 0)
         return false;  // Main profile only (8-bit / 10-bit 4:2:0)
@@ -947,15 +953,15 @@ OSStatus decoderDecodeFrame(VTVideoDecoderRef object, VTVideoDecoderFrame frame,
         return fail(kVTVideoDecoderMalfunctionErr);
     }
 
-    // A backend fault (submit error, wait timeout, malformed access unit) is sticky in vt::Session;
-    // report it as a malfunction and let teardown release the context.
+    // A malformed/truncated access unit is rejected by the backend before any VCN submission
+    // (-EINVAL); surface it as bad data rather than a decoder malfunction.
     const int rc = state->session->decodeTo(payload, payloadSize,
                                             samplePresentationTime(sampleBuffer),
                                             sampleIsKeyframe(sampleBuffer), sink);
     CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
     if (rc != 0) {
         CVPixelBufferRelease(pixelBuffer);
-        return fail(kVTVideoDecoderMalfunctionErr);
+        return fail(rc == -EINVAL ? kVTVideoDecoderBadDataErr : kVTVideoDecoderMalfunctionErr);
     }
 
     vt::OutputFrame output;

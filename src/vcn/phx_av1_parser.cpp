@@ -78,10 +78,63 @@ int32_t relativeDist(const Av1SequenceHeader &seq, uint32_t a, uint32_t b) {
     return diff;
 }
 
-void byteAlign(BitReader &br) {
+// AV1 byte_alignment(): zero bits up to the next byte boundary. Returns false when a pad bit is
+// non-zero or the payload ends before the boundary.
+bool byteAlignZeros(BitReader &br) {
     const size_t rem = br.bitOffset() & 7u;
-    if (rem != 0)
-        br.skip(8u - rem);
+    if (rem == 0)
+        return !br.overflowed();
+    const size_t pad = 8u - rem;
+    if (br.bitsRemaining() < pad)
+        return false;
+    for (size_t i = 0; i < pad; i++) {
+        if (br.bit() != 0)
+            return false;
+    }
+    return !br.overflowed();
+}
+
+// Tail of a sequence header / frame-header-only OBU: either all remaining bits are zero
+// byte-alignment padding, or (when allowed) a single trailing 1 bit followed by zeros. Rejects
+// missing padding (> 1 byte of trailing data), overflow, or non-zero garbage bits.
+bool checkHeaderTail(BitReader &br, size_t payloadSize, bool allowTrailingOne) {
+    if (br.overflowed())
+        return false;
+    const size_t totalBits = payloadSize * 8u;
+    const size_t off = br.bitOffset();
+    if (off > totalBits || totalBits - off > 8u)
+        return false;
+    if (off == totalBits)
+        return true;
+    const uint32_t first = br.bit();
+    if (first == 1 && !allowTrailingOne)
+        return false;
+    while (br.bitOffset() < totalBits) {
+        if (br.bit() != 0)
+            return false;
+    }
+    return !br.overflowed();
+}
+
+// A completed frame's tile table must cover every tile exactly once, with non-empty, ordered,
+// non-overlapping tile payloads inside the sample. This rejects truncated/overlapping tile tables
+// before any VCN submission.
+bool validateCompleteTileTable(const Av1FrameHeader &h, size_t sampleSize) {
+    const uint32_t numTiles = static_cast<uint32_t>(h.tileCols) * h.tileRows;
+    if (numTiles == 0 || numTiles > kAv1MaxTiles || h.nextTileIdx != numTiles)
+        return false;
+    if (h.tileDataOffset > sampleSize || h.tileDataSize == 0 ||
+        h.tileDataSize > sampleSize - h.tileDataOffset)
+        return false;
+    uint64_t prevEnd = 0;
+    for (uint32_t t = 0; t < numTiles; t++) {
+        const uint64_t off = h.tileOffsets[t];
+        const uint64_t len = h.tileSizes[t];
+        if (len == 0 || off < prevEnd || off > sampleSize || len > sampleSize - off)
+            return false;
+        prevEnd = off + len;
+    }
+    return true;
 }
 
 bool readDeltaQ(BitReader &br, int8_t &out) {
@@ -159,8 +212,10 @@ void resetRefDefaults(Av1Parser::RefState &r) {
 } // namespace
 
 bool av1IsKnownObuType(uint8_t type) {
-    return type == 1 || type == 2 || type == 3 || type == 4 || type == 5 || type == 6 ||
-           type == 7 || type == 8 || type == 15 || type == 12 || type == 9;
+    // Defined AV1 OBU types are 1..8 (sequence header, temporal delimiter, frame header, tile
+    // group, metadata, frame, redundant frame header, tile list) and 15 (padding). Types 0 and
+    // 9..14 are reserved and must be rejected rather than skipped.
+    return (type >= 1 && type <= 8) || type == 15;
 }
 
 void Av1Parser::reset() {
@@ -277,6 +332,12 @@ bool Av1Parser::parseSequenceHeader(const uint8_t *payload, size_t payloadSize) 
     s.filmGrainParamsPresent = br.bit() != 0;
     if (br.overflowed())
         return false;
+    // sequence_header_obu() ends with trailing_bits(): one 1 bit followed by zero bits to the
+    // byte boundary. Reject missing or non-zero trailing bits (the old synthetic probe sample
+    // consumed exactly 96/96 bits with no trailing bit, which is not a valid sequence header).
+    const size_t trailingBits = br.bitsRemaining();
+    if (trailingBits == 0 || trailingBits > 8u || !br.trailingBitsHere())
+        return false;
     // VCN 4.0.2 AV1 path supports Main profile (0), 4:2:0, 8 or 10 bit.
     if (s.profile != 0 || s.monoChrome || !s.subsamplingX || !s.subsamplingY ||
         (s.bitDepth != 8 && s.bitDepth != 10))
@@ -362,9 +423,11 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
             h.orderHint = r.orderHint;
             if (br.overflowed())
                 return out;
-            h.valid = true;
-            h.uncompressedHeaderSize = static_cast<uint32_t>((br.bitOffset() + 7u) / 8u);
             h.headerBitSize = static_cast<uint32_t>(br.bitOffset());
+            h.uncompressedHeaderSize = static_cast<uint32_t>((br.bitOffset() + 7u) / 8u);
+            if (!checkHeaderTail(br, payloadSize, true))
+                return out;
+            h.valid = true;
             out.ok = true;
             out.hasFrame = true;
             out.header = h;
@@ -1185,15 +1248,27 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
 
     if (br.overflowed())
         return out;
+    if (payloadSize > 0xffffffffu || payloadAbsOffset > 0xffffffffu - payloadSize)
+        return out;
     h.headerBitSize = static_cast<uint32_t>(br.bitOffset());
     h.uncompressedHeaderSize = static_cast<uint32_t>((br.bitOffset() + 7u) / 8u);
     if (h.frameWidth == 0 || h.frameHeight == 0 || h.upscaledWidth == 0)
         return out;
+    if (!frameObu && !checkHeaderTail(br, payloadSize, true))
+        return out;
     h.valid = true;
 
     if (frameObu) {
-        const uint32_t consumed = static_cast<uint32_t>((br.bitOffset() + 7u) / 8u);
+        const uint32_t consumed = h.uncompressedHeaderSize;
         if (consumed > payloadSize)
+            return out;
+        // OBU_FRAME byte_alignment(): every pad bit between the frame header and tile_group_obu
+        // must be zero.
+        while (br.bitOffset() < static_cast<size_t>(consumed) * 8u) {
+            if (br.bit() != 0)
+                return out;
+        }
+        if (br.overflowed())
             return out;
         h.tileDataOffset = payloadAbsOffset + consumed;
         h.tileDataSize = static_cast<uint32_t>(payloadSize - consumed);
@@ -1203,6 +1278,7 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
         if (numTiles == 1) {
             h.tileOffsets[0] = h.tileDataOffset;
             h.tileSizes[0] = h.tileDataSize;
+            h.nextTileIdx = 1;
         } else {
             // OBU_FRAME carries tile_group_obu(sz) right after byte_alignment().
             pending_ = h;
@@ -1215,6 +1291,13 @@ Av1Parser::Result Av1Parser::parseFrameHeaderPayload(const uint8_t *payload, siz
                 pendingValid_ = false;
                 return out;
             }
+            // Every tile must lie inside this OBU_FRAME payload, in order and non-overlapping.
+            if (tg.header.nextTileIdx != numTiles ||
+                tg.header.tileOffsets[0] < payloadAbsOffset + consumed ||
+                static_cast<uint64_t>(tg.header.tileOffsets[numTiles - 1u]) +
+                        tg.header.tileSizes[numTiles - 1u] >
+                    static_cast<uint64_t>(payloadAbsOffset) + payloadSize)
+                return out;
             return tg;
         }
         updateRefsAndCommit(h);
@@ -1239,6 +1322,8 @@ Av1Parser::Result Av1Parser::parseTileGroupPayload(const uint8_t *payload, size_
     Result out{};
     if (!pendingValid_ || !payload || payloadSize == 0)
         return out;
+    if (payloadSize > 0xffffffffu || absOffset > 0xffffffffu - payloadSize)
+        return out;
     BitReader br(payload, payloadSize);
     Av1FrameHeader h = pending_;
     const uint32_t numTiles = static_cast<uint32_t>(h.tileCols) * h.tileRows;
@@ -1257,7 +1342,8 @@ Av1Parser::Result Av1Parser::parseTileGroupPayload(const uint8_t *payload, size_
     }
     if (tgStart != h.nextTileIdx)
         return out;
-    byteAlign(br);
+    if (!byteAlignZeros(br))
+        return out;
     const uint32_t headerBytes = static_cast<uint32_t>((br.bitOffset() + 7u) / 8u);
     if (headerBytes > payloadSize || br.overflowed())
         return out;
@@ -1304,6 +1390,8 @@ Av1Parser::Result Av1Parser::parseTileGroupPayload(const uint8_t *payload, size_
             h.tileSizes[t] = tileSz;
             pos += tileSz;
         }
+        if (pos != tileBytes)
+            return out;
     }
 
     const bool complete = tgEnd == numTiles - 1u;
@@ -1326,11 +1414,18 @@ Av1Parser::Result Av1Parser::parseTileGroupPayload(const uint8_t *payload, size_
 
 Av1Parser::Result Av1Parser::parseSample(const uint8_t *data, size_t size) {
     Result out{};
-    if (!data || size == 0)
+    if (!data || size == 0 || size > 0xffffffffu)
         return out;
     size_t pos = 0;
     const size_t startSize = size;
     bool sawSequence = false;
+    const auto completeResult = [&](const Result &r) -> bool {
+        if (!r.ok || !r.hasFrame)
+            return false;
+        if (r.header.showExisting)
+            return true;
+        return validateCompleteTileTable(r.header, startSize);
+    };
     while (pos < startSize) {
         const uint8_t hdr = data[pos++];
         if (hdr & 0x80u)
@@ -1381,14 +1476,19 @@ Av1Parser::Result Av1Parser::parseSample(const uint8_t *data, size_t size) {
                 return out;
             sawSequence = true;
         } else if (type == 2) {
+            if (payloadSize != 0)
+                return out;   // OBU_TEMPORAL_DELIMITER carries no payload
             pendingValid_ = false;
         } else if (type == 3) {
             Result r = parseFrameHeaderPayload(payload, static_cast<size_t>(payloadSize),
                                                payloadAbs, false, temporalId, spatialId);
             if (!r.ok)
                 return out;
-            if (r.hasFrame)
+            if (r.hasFrame) {
+                if (pos != startSize || !completeResult(r))
+                    return out;
                 return r;   // show_existing_frame completes without a tile group
+            }
             out.ok = true;
             out.needsTileGroup = true;
             out.header = r.header;
@@ -1398,8 +1498,11 @@ Av1Parser::Result Av1Parser::parseSample(const uint8_t *data, size_t size) {
             Result r = parseTileGroupPayload(payload, static_cast<size_t>(payloadSize), payloadAbs);
             if (!r.ok)
                 return out;
-            if (r.hasFrame)
+            if (r.hasFrame) {
+                if (pos != startSize || !completeResult(r))
+                    return out;
                 return r;
+            }
             out.ok = true;
             out.needsTileGroup = true;
             out.header = r.header;
@@ -1408,8 +1511,11 @@ Av1Parser::Result Av1Parser::parseSample(const uint8_t *data, size_t size) {
                                                payloadAbs, true, temporalId, spatialId);
             if (!r.ok)
                 return out;
-            if (r.hasFrame)
+            if (r.hasFrame) {
+                if (pos != startSize || !completeResult(r))
+                    return out;
                 return r;
+            }
         } else if (type == 7) {
             // Redundant frame header OBU: ignored (the primary frame header carries the frame).
         } else if (type == 8) {
@@ -1419,11 +1525,10 @@ Av1Parser::Result Av1Parser::parseSample(const uint8_t *data, size_t size) {
             tileList_.outputFrameWidthInTilesMinus1 = payload[0];
             tileList_.outputFrameHeightInTilesMinus1 = payload[1];
             tileList_.tileCountMinus1 = static_cast<uint16_t>(payload[2] | (payload[3] << 8));
-        } else if (type == 5 || type == 15 || type == 12) {
-            // metadata / padding / reserved acceptable
-        } else if (av1IsKnownObuType(type)) {
-            // Temporal delimiter-like or unsupported-but-known OBUs are skipped.
+        } else if (type == 5 || type == 15) {
+            // metadata / padding acceptable
         } else {
+            // Reserved or unsupported OBU type: fail closed.
             return out;
         }
     }

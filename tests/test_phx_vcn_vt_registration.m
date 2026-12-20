@@ -418,12 +418,13 @@ static CMFormatDescriptionRef makeVp9Format(uint8_t profile, uint8_t bitDepth, u
 
 static CMFormatDescriptionRef makeAv1Format(uint8_t seqProfile, uint8_t flags,
                                             uint32_t width, uint32_t height) {
-    // av1C: marker=1/version=1, seq_profile/seq_level_idx_0, packed feature flags, reserved.
+    // av1C: marker=1/version=1, seq_profile/seq_level_idx_0, packed feature flags, reserved byte
+    // 3 = 0 (reserved bits 7..5 = 0, initial_presentation_delay_present = 0, reserved low nibble 0).
     const uint8_t av1C[4] = {
         0x81,
         (uint8_t)((seqProfile << 5) | 8),
         flags,
-        0x0f,
+        0x00,
     };
     return makeAtomFormat(0x61763031u, width, height, CFSTR("av1C"), av1C, sizeof(av1C));
 }
@@ -681,8 +682,8 @@ static void testAv1Profiles(void) {
     assert(PhxVcnVtProfileSupported(subsampled422) == 0);
     assert(PhxVcnVtProfileSupported(badPosition) == 0);
 
-    // Bad marker/version byte and truncated av1C are rejected.
-    const uint8_t badMarker[4] = {0x80, 0x08, 0x0c, 0x0f};
+    // Bad marker/version byte, truncated av1C, and nonzero reserved av1C byte 3 bits are rejected.
+    const uint8_t badMarker[4] = {0x80, 0x08, 0x0c, 0x00};
     CMFormatDescriptionRef badMarkerFmt =
         makeAtomFormat(0x61763031u, 1920, 1080, CFSTR("av1C"), badMarker, sizeof(badMarker));
     assert(PhxVcnVtProfileSupported(badMarkerFmt) == 0);
@@ -690,6 +691,18 @@ static void testAv1Profiles(void) {
     CMFormatDescriptionRef truncatedFmt =
         makeAtomFormat(0x61763031u, 1920, 1080, CFSTR("av1C"), truncated, sizeof(truncated));
     assert(PhxVcnVtProfileSupported(truncatedFmt) == 0);
+    const uint8_t badReservedLow[4] = {0x81, 0x08, 0x0c, 0x0f};
+    CMFormatDescriptionRef badReservedLowFmt =
+        makeAtomFormat(0x61763031u, 1920, 1080, CFSTR("av1C"), badReservedLow, sizeof(badReservedLow));
+    assert(PhxVcnVtProfileSupported(badReservedLowFmt) == 0);
+    const uint8_t badReservedHigh[4] = {0x81, 0x08, 0x0c, 0x80};
+    CMFormatDescriptionRef badReservedHighFmt =
+        makeAtomFormat(0x61763031u, 1920, 1080, CFSTR("av1C"), badReservedHigh, sizeof(badReservedHigh));
+    assert(PhxVcnVtProfileSupported(badReservedHighFmt) == 0);
+    const uint8_t delayPresent[4] = {0x81, 0x08, 0x0c, 0x13};
+    CMFormatDescriptionRef delayPresentFmt =
+        makeAtomFormat(0x61763031u, 1920, 1080, CFSTR("av1C"), delayPresent, sizeof(delayPresent));
+    assert(PhxVcnVtProfileSupported(delayPresentFmt) == 1);
 
     setenv("PHXVCNVT_NO_AV1", "1", 1);
     assert(PhxVcnVtProfileSupported(main8) == 0);
@@ -705,6 +718,9 @@ static void testAv1Profiles(void) {
     CFRelease(badPosition);
     CFRelease(badMarkerFmt);
     CFRelease(truncatedFmt);
+    CFRelease(badReservedLowFmt);
+    CFRelease(badReservedHighFmt);
+    CFRelease(delayPresentFmt);
 }
 
 static void testUnsupportedFormats(void) {
