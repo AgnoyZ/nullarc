@@ -20,6 +20,11 @@ static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 #include "nvmtl_tess_draw.h"
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_native_render_multipass.h"
+static BOOL nvmtl_native_bus_objc_reject_command(NVMTLCommandBuffer *cb,
+                                                 nvmtl_native_bus_objc_entry entry,
+                                                 const nvmtl_native_bus_objc_decision *dec);
+static NSError *nvmtl_native_bus_objc_make_error(nvmtl_native_bus_objc_entry entry,
+                                                 const nvmtl_native_bus_objc_decision *dec);
 
 @interface NVMTLCommandBuffer () { @public nvmtl_mp_cb_capture *_nativeRenderMP; } @end
 #import <objc/runtime.h>
@@ -2389,7 +2394,15 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
     return MAX(end, _airSize) ?: 8;
 }
 - (NSUInteger)alignment { return _airAlign ?: 8; }
-- (void)setArgumentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off { _dst = (NVMTLBuffer *)b; _dstOffset = off; nvtrace("AE argbuf %p off %lu (%lu fields)", (__bridge void *)b, (unsigned long)off, (unsigned long)_fields.count); }
+- (void)setArgumentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_argbuf(0, b != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: setArgumentBuffer:offset: fail-closed reject (entry argbuf)");
+            return;
+        }
+    }
+    _dst = (NVMTLBuffer *)b; _dstOffset = off; nvtrace("AE argbuf %p off %lu (%lu fields)", (__bridge void *)b, (unsigned long)off, (unsigned long)_fields.count); }
 - (void)setArgumentBuffer:(id<MTLBuffer>)b startOffset:(NSUInteger)off arrayElement:(NSUInteger)i {
     [self setArgumentBuffer:b offset:off + i * [self encodedLength]];
 }
@@ -2398,6 +2411,13 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
     return _fieldByIndex[@(index)];
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)index {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_argbuf(0, b != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: setBuffer:offset:atIndex: fail-closed reject (entry argbuf)");
+            return;
+        }
+    }
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (!_dst || !nvmtl_buf_cpu(_dst)) { nvlog("argument encoder: no argument buffer set (or it is not host-visible)"); return; }
     NSDictionary *f = [self nvmtlFieldAt:index];
@@ -2589,6 +2609,13 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
 }
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)error {
     if (error) *error = nil;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_funcconst(0, cv != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            if (error) *error = nvmtl_native_bus_objc_make_error(NVMTL_NATIVE_BUS_OBJC_ENTRY_FUNCCONST, &dec);
+            return nil;
+        }
+    }
     NSData *spv = [_fns objectForKey:name];
     if (!spv && _airs[name]) {
         if (cv) nvlog("library: visible function \"%s\" asked with constant values — carried on the function",
@@ -2820,6 +2847,13 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void)
 - (NSString *)label { return _label ?: @""; }
 - (NSUInteger)sampleCount { return _count; }
 - (NSData *)resolveCounterRange:(NSRange)r {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_query(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: resolveCounterRange: fail-closed reject (entry query)");
+            return nil;
+        }
+    }
     if (!r.length || r.location > _count || r.length > _count - r.location) {
         nvlog("resolveCounterRange: %lu+%lu is outside this buffer's %lu samples - nil", (unsigned long)r.location, (unsigned long)r.length, (unsigned long)_count);
         return nil;
@@ -2839,6 +2873,14 @@ static void nvmtl_counter_recording_failed(NVMTLCommandBuffer *cb)
 static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id who, BOOL barrier)
 {
     static int said_foreign, said_range, said_fail;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_query(0, cb != NULL, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: sampleCountersInBuffer: fail-closed reject (entry query)");
+            nvmtl_counter_recording_failed(cb);
+            return;
+        }
+    }
     if (![sb isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
         if (said_foreign++ < 4) nvlog("%s sampleCountersInBuffer: %s is not a sample buffer this device made - not sampled", object_getClassName(who), sb ? object_getClassName(sb) : "nil");
         nvmtl_counter_recording_failed(cb); return;
@@ -4596,8 +4638,23 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g2Cap) nvmtl_g2_runtime_capture_note_visibility_or_counter(_g2Cap, 0, 1);
 }
 - (void)textureBarrier { nvmtl_vk_cmd_barrier(&_cb->_c); }
-- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
-- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st { nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_fence(0, f != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT)
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
+    }
+}
+- (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_fence(0, f != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
+            return;
+        }
+    }
+    nvmtl_vk_cmd_barrier(&_cb->_c);
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
@@ -4966,6 +5023,13 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     return (a > 1 && left % a) ? left - (left % a) : left;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_heap(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: heap newBufferWithLength: fail-closed reject");
+            return nil;
+        }
+    }
     NSUInteger charge = [_dev heapBufferSizeAndAlignWithLength:len options:opt].size;
     if (charge < len) charge = len;
     if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newBufferWithLength:%lu (charge %lu) — only %lu left of %lu", (unsigned long)len, (unsigned long)charge, (unsigned long)(_size > _used ? _size - _used : 0), (unsigned long)_size); return nil; }
@@ -5067,6 +5131,13 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
     if (!d) return nil;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_heap(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: heap newTextureWithDescriptor: fail-closed reject");
+            return nil;
+        }
+    }
     MTLSizeAndAlign sa = [_dev heapTextureSizeAndAlignWithDescriptor:d];
     NSUInteger charge = sa.size;
     if (_backed && charge) { id<MTLTexture> pt = [self nvmtlPlacedTexture:d charge:charge align:sa.align]; if (pt) return pt;
@@ -5229,10 +5300,24 @@ static NSUInteger nvmtl_compute_maxt(void) { static NSUInteger v; if (!v) v = nv
 - (NSUInteger)allocatedSize { return 0; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)t { return nvmtl_owner_check(t); }
 - (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)i {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_icb(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: indirectComputeCommandAtIndex: fail-closed reject");
+            return nil;
+        }
+    }
     if (i >= _cmds.count) { nvlog("indirectComputeCommandAtIndex:%lu — this buffer holds %lu", (unsigned long)i, (unsigned long)_cmds.count); return nil; }
     return _cmds[i];
 }
 - (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)i {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_icb(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: indirectRenderCommandAtIndex: fail-closed reject");
+            return nil;
+        }
+    }
     if (i >= _cmds.count) { nvlog("indirectRenderCommandAtIndex:%lu — this buffer holds %lu", (unsigned long)i, (unsigned long)_cmds.count); return nil; }
     return _cmds[i];
 }
@@ -6119,8 +6204,23 @@ static void nvmtl_zprobe_drain(void) {
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     _nativeBarrier = YES;
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
-- (void)updateFence:(id<MTLFence>)f {}
-- (void)waitForFence:(id<MTLFence>)f { _nativeBarrier = YES; nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)updateFence:(id<MTLFence>)f {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_fence(0, f != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT)
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
+    }
+}
+- (void)waitForFence:(id<MTLFence>)f {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_fence(0, f != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
+            return;
+        }
+    }
+    _nativeBarrier = YES; nvmtl_vk_cmd_barrier(&_cb->_c);
+}
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n {
     _nativeBarrier = YES;
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
@@ -6214,6 +6314,13 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
      destinationOffset:(NSUInteger)dof size:(NSUInteger)size {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_blit(0, src != nil && dst != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+            return;
+        }
+    }
     NVMTLBuffer *s = (NVMTLBuffer *)src, *d = (NVMTLBuffer *)dst;
     if (!s || !d) { nvlog("blit copyFromBuffer: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -6235,6 +6342,13 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
     }
 }
 - (void)fillBuffer:(id<MTLBuffer>)buf range:(NSRange)range value:(uint8_t)value {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_blit(0, buf != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+            return;
+        }
+    }
     NVMTLBuffer *b = (NVMTLBuffer *)buf;
     if (!b) { nvlog("blit fillBuffer: nil buffer"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -6348,6 +6462,14 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
     nvmtl_sample_counter(_cb, sb, i, self, b);
 }
 - (void)resolveCounters:(id)sb inRange:(NSRange)r destinationBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)off {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_query(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: resolveCounters: fail-closed reject (entry query)");
+            nvmtl_counter_recording_failed(_cb);
+            return;
+        }
+    }
     nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLBuffer *b = (NVMTLBuffer *)dst;
     if (!b || !r.length) { nvlog("resolveCounters: no destination buffer or empty range"); nvmtl_counter_recording_failed(_cb); return; }
@@ -6542,8 +6664,23 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
         destinationOffset:dof destinationBytesPerRow:row destinationBytesPerImage:img];
     nvmtl_vk_copy_aspect_override(0, 0);
 }
-- (void)updateFence:(id<MTLFence>)f {}
-- (void)waitForFence:(id<MTLFence>)f { nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)updateFence:(id<MTLFence>)f {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_fence(0, f != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT)
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
+    }
+}
+- (void)waitForFence:(id<MTLFence>)f {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_fence(0, f != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
+            return;
+        }
+    }
+    nvmtl_vk_cmd_barrier(&_cb->_c);
+}
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)s {}
@@ -6733,6 +6870,13 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
 }
 - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
     if (!drawable || _committed) return;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_present(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_PRESENT, &dec);
+            return;
+        }
+    }
     {
         extern void nvmtl_vk_submit_wait_stats(uint64_t *total_ns, uint64_t *waits);
         static int off = -1;
@@ -6792,8 +6936,26 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
 
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
 - (void)popDebugGroup {}
-- (void)encodeSignalEvent:(id<MTLEvent>)e value:(uint64_t)v { [self nvmtlRecordSignal:e value:v]; }
-- (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v { [self nvmtlRecordWait:e value:v]; }
+- (void)encodeSignalEvent:(id<MTLEvent>)e value:(uint64_t)v {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_event(0, e != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_EVENT, &dec);
+            return;
+        }
+    }
+    [self nvmtlRecordSignal:e value:v];
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_event(0, e != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_EVENT, &dec);
+            return;
+        }
+    }
+    [self nvmtlRecordWait:e value:v];
+}
 // Whether cb wrote an IOSurface (its parts' dirtied surfaces), which something outside this queue may read: the display
 // pipe, a capture's CPU lock, another process.
 static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
@@ -7035,7 +7197,16 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
-- (void)setSignaledValue:(uint64_t)v { nvmtl_event_signal(self, _condition, &_value, nil, v); }
+- (void)setSignaledValue:(uint64_t)v {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_event(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: event setSignaledValue: fail-closed reject");
+            return;
+        }
+    }
+    nvmtl_event_signal(self, _condition, &_value, nil, v);
+}
 @end
 @implementation NVMTLSharedEvent
 - (instancetype)init { if ((self = [super init])) { _condition = [NSCondition new]; _notifications = [NSMutableArray new]; } return self; }
@@ -7043,7 +7214,16 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
-- (void)setSignaledValue:(uint64_t)v { nvmtl_event_signal(self, _condition, &_value, _notifications, v); }
+- (void)setSignaledValue:(uint64_t)v {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
+        nvmtl_native_bus_objc_decision dec;
+        if (nvmtl_native_bus_objc_gate_event(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            nvlog("native bus: shared event setSignaledValue: fail-closed reject");
+            return;
+        }
+    }
+    nvmtl_event_signal(self, _condition, &_value, _notifications, v);
+}
 - (MTLSharedEventHandle *)newSharedEventHandle {
     static int said; if (!said++) nvlog("newSharedEventHandle: -> nil (cross-process event sharing is not built; this event lives in pid %d only)", getpid());
     return nil; }
@@ -7860,3 +8040,47 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     return YES;
 }
 @end
+
+/* ============================================================================================
+ * Item 191 (P9-1): Unified Opt-In Native Metal Execution Bus — surgical ObjC hook layer
+ *
+ * Default path (NVMTL_BACKEND unset/radv): nvmtl_native_bus_objc_device_init() parses the env
+ * once at device creation and leaves the bridge disabled. Every entry hook checks the bridge's
+ * lock-free `nvmtl_native_bus_objc_is_enabled()` fast path (default 0) and returns immediately
+ * without allocating, initializing a bus, or changing existing RADV / native-compute /
+ * native-render behavior. Only NVMTL_BACKEND=native (or 1) opts in. No live GPU or IOKit
+ * transport is opened here: an explicit `nvmtl_native_bus_objc_configure_transport_raw()` call
+ * with a complete 8-callback vtable is required before a bus handle is created. Unsupported or
+ * unconfigured operations fail closed (REJECT) under NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED, or
+ * fall back cleanly (PASSTHROUGH) to the untouched existing path otherwise.
+ * ============================================================================================ */
+
+static BOOL nvmtl_native_bus_objc_reject_command(NVMTLCommandBuffer *cb,
+                                                 nvmtl_native_bus_objc_entry entry,
+                                                 const nvmtl_native_bus_objc_decision *dec)
+{
+    const char *name = nvmtl_native_bus_objc_entry_name(entry);
+    const int reason = dec ? (int)dec->reason : (int)NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP;
+    const int detail = dec ? (int)dec->detail : 0;
+    nvlog("native bus: fail-closed reject at %s (reason %d, detail %d)", name, reason, detail);
+    if (!cb) return NO;
+    NSString *msg = [NSString stringWithFormat:@"Native Metal bus fail-closed reject at %s (reason %d, detail %d)",
+                                               name, reason, detail];
+    [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                                    code:MTLCommandBufferErrorInternal
+                                                userInfo:@{NSLocalizedDescriptionKey: msg}]];
+    return YES;
+}
+
+static NSError *nvmtl_native_bus_objc_make_error(nvmtl_native_bus_objc_entry entry,
+                                                 const nvmtl_native_bus_objc_decision *dec)
+{
+    const char *name = nvmtl_native_bus_objc_entry_name(entry);
+    const int reason = dec ? (int)dec->reason : (int)NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP;
+    const int detail = dec ? (int)dec->detail : 0;
+    nvlog("native bus: fail-closed reject at %s (reason %d, detail %d)", name, reason, detail);
+    return [NSError errorWithDomain:@"NVMTL" code:5
+                           userInfo:@{NSLocalizedDescriptionKey:
+                                          [NSString stringWithFormat:@"Native Metal bus fail-closed reject at %s (reason %d, detail %d)",
+                                                                     name, reason, detail]}];
+}
