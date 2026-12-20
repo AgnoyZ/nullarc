@@ -3079,7 +3079,9 @@ test-native-argbuf-funcconst: $(TEST_BIN_DIR)/test_native_argbuf_funcconst
 
 # ---- Item 191 (P9-1): Unified Opt-In Native Metal Execution Bus (offline only) ----
 $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
-        src/nmplugin/nvmtl_native_metal_bus.h src/nmplugin/nvmtl_native_metal_bus_objc.h src/nmplugin/nvmtl_native_metal_bus.c \
+        src/nmplugin/nvmtl_native_metal_bus.h src/nmplugin/nvmtl_native_metal_bus_objc.h \
+        src/nmplugin/nvmtl_native_metal_bus.c src/nmplugin/nvmtl_native_metal_bus_objc.c \
+        src/nmplugin/nvmtl_native_phx_transport.h src/nmplugin/nvmtl_native_phx_transport.c \
         src/nmplugin/nvmtl_native_core_runtime.h src/nmplugin/nvmtl_native_core_runtime.c \
         src/nmplugin/nvmtl_native_device.h src/nmplugin/nvmtl_native_device.c \
         src/nmplugin/nvmtl_native_cmdsched.h src/nmplugin/nvmtl_native_cmdsched.c \
@@ -3109,6 +3111,8 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_metal_bus.c \
+	    src/nmplugin/nvmtl_native_metal_bus_objc.c \
+	    src/nmplugin/nvmtl_native_phx_transport.c \
 	    src/nmplugin/nvmtl_native_core_runtime.c \
 	    src/nmplugin/nvmtl_native_device.c \
 	    src/nmplugin/nvmtl_native_cmdsched.c \
@@ -3134,13 +3138,81 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
 	    src/nmplugin/nvmtl_pm4_compute.c \
 	    src/nmplugin/nvmtl_native_present_iosurface.c \
 	    src/nmplugin/nvmtl_native_icb.c \
-	    src/nmplugin/nvmtl_native_query.c -lm -lpthread -o $@
+	    src/nmplugin/nvmtl_native_query.c -lm -lpthread -framework IOKit -framework CoreFoundation -o $@
+
+$(TEST_BIN_DIR)/test_native_bus_phx_bridge: tests/test_native_bus_phx_bridge.c \
+        src/nmplugin/nvmtl_native_metal_bus_objc.h src/nmplugin/nvmtl_native_metal_bus_objc.c \
+        src/nmplugin/nvmtl_native_metal_bus.h src/nmplugin/nvmtl_native_metal_bus.c \
+        src/nmplugin/nvmtl_native_phx_transport.h src/nmplugin/nvmtl_native_phx_transport.c \
+        src/nmplugin/nvmtl_native_core_runtime.c \
+        src/nmplugin/nvmtl_native_device.c \
+        src/nmplugin/nvmtl_native_cmdsched.c \
+        src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_native_scratch.c \
+        src/nmplugin/nvmtl_native_heap.c \
+        src/nmplugin/nvmtl_native_sync.c \
+        src/nmplugin/nvmtl_native_blit.c \
+        src/nmplugin/nvmtl_native_argbuf.c \
+        src/nmplugin/nvmtl_native_funcconst.c \
+        src/nmplugin/nvmtl_native_render_multipass.c \
+        src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_native_render_shadow_diff.c \
+        src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_native_present_iosurface.c \
+        src/nmplugin/nvmtl_native_icb.c \
+        src/nmplugin/nvmtl_native_query.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_metal_bus.c \
+	    src/nmplugin/nvmtl_native_metal_bus_objc.c \
+	    src/nmplugin/nvmtl_native_phx_transport.c \
+	    src/nmplugin/nvmtl_native_core_runtime.c \
+	    src/nmplugin/nvmtl_native_device.c \
+	    src/nmplugin/nvmtl_native_cmdsched.c \
+	    src/nmplugin/nvmtl_native_isa_cache.c \
+	    src/nmplugin/nvmtl_native_scratch.c \
+	    src/nmplugin/nvmtl_native_heap.c \
+	    src/nmplugin/nvmtl_native_sync.c \
+	    src/nmplugin/nvmtl_native_blit.c \
+	    src/nmplugin/nvmtl_native_argbuf.c \
+	    src/nmplugin/nvmtl_native_funcconst.c \
+	    src/nmplugin/nvmtl_native_render_multipass.c \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_native_present_iosurface.c \
+	    src/nmplugin/nvmtl_native_icb.c \
+	    src/nmplugin/nvmtl_native_query.c -lm -lpthread -framework IOKit -framework CoreFoundation -o $@
+
+.PHONY: test-native-bus-phx-bridge
+test-native-bus-phx-bridge: $(TEST_BIN_DIR)/test_native_bus_phx_bridge
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_bus_phx_bridge
+	@echo "test-native-bus-phx-bridge: OK (production borrowed PhxBringup transport lifecycle, 0 live IOKit calls)"
 
 .PHONY: check-native-metal-bus-compile test-native-metal-bus
 check-native-metal-bus-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_metal_bus.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_metal_bus_objc.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_metal_bus.c
-	@echo "check-native-metal-bus-compile: OK (2 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+	@echo "check-native-metal-bus-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
 
 test-native-metal-bus: $(TEST_BIN_DIR)/test_native_metal_bus
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_metal_bus
@@ -3187,7 +3259,8 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-native-argbuf-funcconst \
 	test-native-icb-query \
 	test-native-core-runtime \
-	test-native-metal-bus
+	test-native-metal-bus \
+	test-native-bus-phx-bridge
 
 .PHONY: test-native-all
 test-native-all:

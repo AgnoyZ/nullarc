@@ -729,7 +729,15 @@ static void nvmtl_install_hw_resource_pools(id dev)
               NVMTL_U("featureProfile"), NVMTL_U("maxTextureWidth2D"), NVMTL_U("maxComputeTextures"), NVMTL_U("maxComputeBuffers"));
         #undef NVMTL_U
     } else nvlog("limits: -initLimits not found - every table-served limit stays 0 (CoreImage will refuse renders)");
-    nvmtl_native_bus_objc_device_init();
+    nvmtl_native_bus_objc_device_init_with_phx(
+        NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED, 0ull, 0, 0ull, NULL, 0);
+    if (nvmtl_native_bus_objc_is_enabled()) {
+        nvmtl_native_bus_objc_diag busdiag;
+        nvmtl_native_bus_objc_get_diag(&busdiag);
+        nvlog("native bus: NVMTL_BACKEND=native (transport_source=%d bus_created=%d failures=%llu)",
+              busdiag.transport_source, busdiag.bus_created,
+              (unsigned long long)busdiag.transport_failures);
+    }
     return self;
 }
 
