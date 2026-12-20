@@ -29,6 +29,12 @@ public:
         bool preferP010For10Bit = true;
         bool lowLatency = false;
         uint32_t av1Version = 1;     // RDECODE_AV1_VER_1 for VCN 4.0.2
+        // Negotiated container/format-description geometry and bit depth. 0 = unconstrained;
+        // when set, a bitstream whose sequence/frame disagrees is rejected before any VCN
+        // context, BO allocation, or ring submission (fail closed on malformed/mismatched streams).
+        uint32_t expectedWidth = 0;
+        uint32_t expectedHeight = 0;
+        uint8_t expectedBitDepth = 0;
     };
 
     using FrameCallback = std::function<void(const DecodedFrame &)>;

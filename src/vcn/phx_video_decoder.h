@@ -43,6 +43,10 @@ public:
         uint32_t maxReorderFrames = 0;
         bool preferP010For10Bit = true;
         bool lowLatency = false;
+        // AV1 negotiated format (0 = unconstrained); see Av1Decoder::Config.
+        uint32_t expectedWidth = 0;
+        uint32_t expectedHeight = 0;
+        uint8_t expectedBitDepth = 0;
     };
 
     using FrameCallback = std::function<void(const VideoFrame &)>;

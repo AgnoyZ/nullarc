@@ -124,8 +124,8 @@ void printCreate(const char *tag, int spec, const CreateResult &r) {
 }
 
 CMFormatDescriptionRef makeSyntheticFormat(uint32_t codec) {
-    // AV1CodecConfigurationRecord: marker/version 0x81, Main profile, 8-bit 4:2:0.
-    const std::vector<uint8_t> av1C = {0x81, 0x08, 0x0c, 0x0f};
+    // AV1CodecConfigurationRecord: marker/version 0x81, Main profile, 8-bit 4:2:0, reserved byte 3 = 0.
+    const std::vector<uint8_t> av1C = {0x81, 0x08, 0x0c, 0x00};
     // vpcC VPCodecConfigurationBox: FullBox header, profile 0, level 40, 8-bit 4:2:0,
     // BT.709 colour, no initialization data.
     const std::vector<uint8_t> vpcC = {1, 0, 0, 0, 0, 40, 0x82, 1, 1, 1, 0, 0};

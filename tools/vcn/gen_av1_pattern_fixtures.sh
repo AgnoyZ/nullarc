@@ -90,5 +90,39 @@ cmp "$TMP/pattern8.yuv" "$TMP/dec8.yuv"
     -f rawvideo -pix_fmt yuv420p10le "$TMP/dec10.yuv"
 cmp "$TMP/pattern10.yuv" "$TMP/dec10.yuv"
 
+# Emit the shared C header with the exact 1920x1080 frame-0 key temporal units embedded in
+# tools/vcn/vcn_media_probe.mm and the offline AV1/VT tests (spec-valid trailing_bits + tiles).
+python3 - "$OUT" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+lines = [
+    "// SPDX-License-Identifier: MIT",
+    "//",
+    "// av1_keyframes_1080p.inc — generated deterministic 1920x1080 AV1 Main 8/10-bit lossless",
+    "// key temporal units (frame 0 of tests/fixtures/av1/av1_pattern_{8,10}_1080p.ivf).",
+    "// Each entry is a complete temporal unit: OBU_TEMPORAL_DELIMITER + OBU_SEQUENCE_HEADER",
+    "// + OBU_FRAME, spec-valid with sequence_header_obu() trailing_bits() and libaom lossless",
+    "// tile entropy. Shared by tools/vcn/vcn_media_probe.mm and the offline VT/AV1 tests.",
+    "// Regenerate via tools/vcn/gen_av1_pattern_fixtures.sh (never touches GPU/VT).",
+    "#ifndef PHX_AV1_KEYFRAMES_1080P_INC",
+    "#define PHX_AV1_KEYFRAMES_1080P_INC",
+]
+for depth in (8, 10):
+    data = (out / f"av1_pattern_{depth}_1080p.ivf").read_bytes()
+    size, _pts = struct.unpack_from("<IQ", data, 32)
+    frame = data[44:44 + size]
+    assert len(frame) == size
+    sym = f"kAv1Keyframe1080p{depth}"
+    lines += ["", f"static const uint8_t {sym}[{len(frame)}] = {{"]
+    for i in range(0, len(frame), 12):
+        lines.append("    " + ", ".join(f"0x{b:02x}" for b in frame[i:i + 12]) + ",")
+    lines += ["};", f"#define {sym}Size {len(frame)}u"]
+lines += ["", "#endif  // PHX_AV1_KEYFRAMES_1080P_INC", ""]
+(out / "av1_keyframes_1080p.inc").write_text("\n".join(lines), encoding="utf-8")
+PY
+
 echo "gen_av1_pattern_fixtures: OK ($OUT)"
 ls -l "$OUT"/av1_pattern_8_1080p.ivf "$OUT"/av1_pattern_10_1080p.ivf "$OUT"/vp9_pattern_8_1080p.ivf

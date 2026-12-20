@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "amd/phx_vcn_msg.h"
+#include "fixtures/av1/av1_keyframes_1080p.inc"
 #include "phx_vcn_fake_kernel.h"
 #include "vcn/phx_av1_decoder.h"
 #include "vcn/phx_av1_parser.h"
@@ -1537,6 +1538,17 @@ void testVtExtradataAndRouting() {
         assert(!vt::parseAv1cConfig(bad422, sizeof(bad422), 1920, 1080, false, fmt));
         assert(!vt::parseAv1cConfig(badChromaPos, sizeof(badChromaPos), 1920, 1080, false, fmt));
         assert(!vt::parseAv1cConfig(badMarker, 3, 1920, 1080, false, fmt));
+        // av1C byte 3 reserved bits: bits 7..5 must be zero; when initial_presentation_delay_present
+        // (bit 4) is 0, bits 3..0 are reserved and must also be zero.
+        const uint8_t badByte3Low[4] = {0x81, 0x0d, 0x0c, 0x0f};
+        const uint8_t badByte3High[4] = {0x81, 0x0d, 0x0c, 0x80};
+        const uint8_t badByte3Both[4] = {0x81, 0x0d, 0x4c, 0x8f};
+        const uint8_t delayPresent[4] = {0x81, 0x0d, 0x4c, 0x13};
+        assert(!vt::parseAv1cConfig(badByte3Low, sizeof(badByte3Low), 1920, 1080, false, fmt));
+        assert(!vt::parseAv1cConfig(badByte3High, sizeof(badByte3High), 1920, 1080, false, fmt));
+        assert(!vt::parseAv1cConfig(badByte3Both, sizeof(badByte3Both), 1920, 1080, false, fmt));
+        assert(vt::parseAv1cConfig(delayPresent, sizeof(delayPresent), 1920, 1080, false, fmt));
+        assert(fmt.bitDepth == 10u);
     }
 }
 
@@ -1814,6 +1826,319 @@ void testAv1Vp9MessagePackingAnd8Bit4kDecode() {
     }
 }
 
+// ---- Test 8: Synthetic 1080p AV1 8/10-bit Keyframes, Pre-Submission Validation & Old Bug ------
+
+void testAv1Synthetic1080pKeyframesAndPreSubmitValidation() {
+    // Exact historical probe bytes that wedged VCN 4.0.2 10-bit decode on the 780M: a 12-byte
+    // sequence header with NO mandatory trailing_bits() 1 bit (syntax consumes all 96 bits) plus an
+    // OBU_FRAME whose 16 tile bytes were the ASCII run 0x50..0x5f. The 8-bit twin has the same
+    // structural defects (byte 12 is 0x00 instead of 0x80 for high_bitdepth).
+    const uint8_t oldSynthetic10[40] = {
+        0x0a, 0x0c, 0x00, 0x00, 0x00, 0x2f, 0xf8, 0x3b, 0xf8, 0x21, 0xb8, 0x04, 0x10, 0x80,
+        0x32, 0x18, 0x10, 0x11, 0x90, 0x02, 0x8a, 0x28, 0xa0, 0x00, 0x50, 0x51, 0x52, 0x53,
+        0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+    };
+    const uint8_t oldSynthetic8[40] = {
+        0x0a, 0x0c, 0x00, 0x00, 0x00, 0x2f, 0xf8, 0x3b, 0xf8, 0x21, 0xb8, 0x04, 0x10, 0x00,
+        0x32, 0x18, 0x10, 0x11, 0x90, 0x02, 0x8a, 0x28, 0xa0, 0x00, 0x50, 0x51, 0x52, 0x53,
+        0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f,
+    };
+    {
+        Av1Parser p10;
+        assert(!p10.parseSample(oldSynthetic10, sizeof(oldSynthetic10)).ok);
+        Av1Parser p8;
+        assert(!p8.parseSample(oldSynthetic8, sizeof(oldSynthetic8)).ok);
+    }
+
+    // 1. Exact parser + VCN message invariants for the embedded spec-valid 1080p keyframes.
+    struct KfCase {
+        const uint8_t *data;
+        size_t size;
+        uint8_t bitDepth;
+        uint32_t tileSize;
+    };
+    const KfCase kfs[2] = {
+        {kAv1Keyframe1080p8, kAv1Keyframe1080p8Size, 8u, 739u},
+        {kAv1Keyframe1080p10, kAv1Keyframe1080p10Size, 10u, 853u},
+    };
+    for (const KfCase &k : kfs) {
+        Av1Parser parser;
+        const Av1Parser::Result r = parser.parseSample(k.data, k.size);
+        assert(r.ok && r.hasFrame && !r.needsTileGroup && !r.header.showExisting);
+        const Av1SequenceHeader &seq = parser.sequenceHeader();
+        assert(seq.valid && seq.profile == 0u);
+        assert(seq.bitDepth == k.bitDepth);
+        assert(seq.highBitdepth == (k.bitDepth == 10u));
+        assert(!seq.twelveBit && !seq.monoChrome);
+        assert(seq.subsamplingX && seq.subsamplingY);
+        assert(!seq.colorRange && !seq.separateUvDeltaQ && !seq.filmGrainParamsPresent);
+        assert(seq.maxFrameWidth == 1920u && seq.maxFrameHeight == 1080u);
+        assert(!seq.use128x128Superblock);
+        assert(seq.enableOrderHint && seq.orderHintBits == 7u);
+        assert(!seq.enableSuperres && seq.enableCdef && !seq.enableRestoration);
+
+        const Av1FrameHeader &h = r.header;
+        assert(h.valid && h.frameType == 0u && h.showFrame);
+        assert(h.upscaledWidth == 1920u && h.frameWidth == 1920u && h.frameHeight == 1080u);
+        assert(h.tileCols == 1u && h.tileRows == 1u);
+        assert(h.tileDataOffset == 23u);
+        assert(h.tileDataSize == k.tileSize);
+        assert(h.tileOffsets[0] == 23u && h.tileSizes[0] == k.tileSize);
+        assert(h.nextTileIdx == 1u);
+        assert(h.headerBitSize == 33u && h.uncompressedHeaderSize == 5u);
+        assert(h.baseQIdx == 0u && h.codedLossless && h.allLossless && h.txMode == 0u);
+        assert(!h.useSuperres);
+
+        MessageAv1 msg{};
+        Av1SegmentFg segFg{};
+        uint8_t refMap[8] = {0, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
+        const Av1OutputFormat outFmt =
+            k.bitDepth == 10u ? Av1OutputFormat::P010 : Av1OutputFormat::Nv12;
+        assert(buildAv1Message(seq, h, 0u, refMap, outFmt, kAv1Ver1, msg, segFg));
+        assert(msg.profile == 0u && msg.frameType == 0u);
+        assert(msg.width == 1920u && msg.height == 1080u);
+        assert(msg.maxWidth == 1920u && msg.maxHeight == 1080u);
+        assert(msg.superresUpscaledWidth == 1920u);
+        assert(msg.tileCols == 1u && msg.tileRows == 1u);
+        assert(msg.tileInfo[0].offset == 23u && msg.tileInfo[0].size == k.tileSize);
+        assert(msg.uncompressedHeaderSize == 5u && msg.codedLossless == 1u);
+        assert(msg.baseQindex == 0u && msg.txMode == 0u);
+        assert(msg.bitDepthLumaMinus8 == k.bitDepth - 8u);
+        assert(msg.bitDepthChromaMinus8 == k.bitDepth - 8u);
+        assert(msg.chromaFormat == 1u);
+        assert(msg.p010Mode == (k.bitDepth == 10u ? 1u : 0u));
+        assert(msg.msbMode == (k.bitDepth == 10u ? 1u : 0u));
+        assert(msg.luma10to8 == 0u && msg.chroma10to8 == 0u);
+    }
+
+    // 2. End-to-end 1920x1080 10-bit P010 decode over dynamic GPUVM FakeKernel: 1 picture decoded,
+    //    no timeout/fault, and BO drain=0 on close.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 1024ull << 20;
+        kernel.paintOnSubmit = true;
+        kernel.paintByte = 0xC3;
+
+        UserClientConfig cfg{};
+        cfg.codecFourcc = PHXN_VCN_CODEC_AV1;
+        cfg.codedWidth = 1920u;
+        cfg.codedHeight = 1080u;
+        cfg.bitDepth = 10u;
+        cfg.dpbSlots = 8u;
+        cfg.flags = PHXN_VCN_F_GPUVM_BO;
+        cfg.waitTimeoutMs = 2000u;
+
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        assert(transport.open(cfg));
+        assert(transport.gpuVmBo());
+
+        Av1Decoder::Config decCfg{};
+        decCfg.preferP010For10Bit = true;
+        decCfg.lowLatency = true;
+        decCfg.expectedWidth = 1920u;
+        decCfg.expectedHeight = 1080u;
+        decCfg.expectedBitDepth = 10u;
+        Av1Decoder decoder(transport, decCfg);
+        decoder.queuePts(1950);
+        assert(decoder.feedFrame(kAv1Keyframe1080p10, kAv1Keyframe1080p10Size) == 0);
+        assert(decoder.outputFormat() == Av1OutputFormat::P010);
+        assert(decoder.bitDepth() == 10u);
+        assert(decoder.picturesDecoded() == 1u);
+        assert(!decoder.isFaulted() && transport.fault() == 0);
+
+        DecodedFrame out{};
+        assert(decoder.popFrame(out));
+        assert(out.pts == 1950 && out.crop.width == 1920u && out.crop.height == 1080u);
+        assert(out.surface.lumaPitch == 3840u && out.surface.alignedHeight == 1088u);
+        assert(out.surface.size() == linearP010SurfaceBytes(1920u, 1080u, 64u));
+        assert(out.cpu[0] == 0xC3);
+        assert(decoder.releaseFrame(out.slotIndex));
+
+        // 3. Valid session followed by malformed/mismatched samples: fail closed BEFORE any new
+        //    VCN ring submission or BO allocation, without faulting the healthy session.
+        const auto countSel = [&](uint32_t selector) -> size_t {
+            return static_cast<size_t>(
+                std::count(kernel.selectors.begin(), kernel.selectors.end(), selector));
+        };
+        const size_t selBefore = kernel.selectors.size();
+        const size_t bosBefore = kernel.createdVcnBos.size();
+        const size_t boIoBefore = kernel.vcnBoIos.size();
+        const size_t submitsBefore = countSel(PHXN_SEL_VCN_SUBMIT);
+        const size_t waitsBefore = countSel(PHXN_SEL_VCN_WAIT);
+
+        // Missing sequence_header_obu() trailing_bits() 1 bit.
+        std::vector<uint8_t> missingSeqTrail(kAv1Keyframe1080p10,
+                                             kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size);
+        missingSeqTrail[14] = 0x00u;
+        assert(decoder.feedFrame(missingSeqTrail.data(), missingSeqTrail.size()) == -EINVAL);
+
+        // Nonzero OBU_FRAME byte_alignment() pad bit after the 33-bit uncompressed header.
+        std::vector<uint8_t> nonzeroPad(kAv1Keyframe1080p10,
+                                        kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size);
+        nonzeroPad[22] |= 0x01u;
+        assert(decoder.feedFrame(nonzeroPad.data(), nonzeroPad.size()) == -EINVAL);
+
+        // Valid 8-bit keyframe into a decoder negotiated for 10-bit must be rejected pre-submit.
+        assert(decoder.feedFrame(kAv1Keyframe1080p8, kAv1Keyframe1080p8Size) == -EINVAL);
+
+        assert(decoder.picturesDecoded() == 1u);
+        assert(!decoder.isFaulted() && transport.fault() == 0);
+        assert(kernel.selectors.size() == selBefore);
+        assert(kernel.createdVcnBos.size() == bosBefore);
+        assert(kernel.vcnBoIos.size() == boIoBefore);
+        assert(countSel(PHXN_SEL_VCN_SUBMIT) == submitsBefore);
+        assert(countSel(PHXN_SEL_VCN_WAIT) == waitsBefore);
+
+        assert(decoder.close() == 0);
+        transport.close();
+        assert(kernel.liveContexts == 0);
+        assert(kernel.createdVcnBos.size() == kernel.freedVcnBos.size());
+        for (const auto &kv : kernel.vcnBos)
+            assert(!kv.second.live);
+        for (const auto &kv : kernel.buffers)
+            assert(!kv.second.live);
+        freeKernel(kernel);
+    }
+
+    // 4. Old malformed 40-byte synthetic 8/10-bit probe samples (and the original bad av1C byte 3
+    //    0x0f pattern) are rejected at the parser before any VCN_CTX/BO/SUBMIT selector is issued.
+    {
+        FakeKernel kernel;
+        kernel.gpuVmAvailable = true;
+        kernel.gpuVmPoolBytes = 1024ull << 20;
+
+        UserClientConfig cfg{};
+        cfg.codecFourcc = PHXN_VCN_CODEC_AV1;
+        cfg.codedWidth = 1920u;
+        cfg.codedHeight = 1080u;
+        cfg.bitDepth = 10u;
+        cfg.dpbSlots = 8u;
+        cfg.flags = PHXN_VCN_F_GPUVM_BO;
+        cfg.waitTimeoutMs = 2000u;
+
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        assert(transport.open(cfg));
+
+        const auto countSel = [&](uint32_t selector) -> size_t {
+            return static_cast<size_t>(
+                std::count(kernel.selectors.begin(), kernel.selectors.end(), selector));
+        };
+        const size_t selBefore = kernel.selectors.size();
+        const size_t bosBefore = kernel.createdVcnBos.size();
+        const size_t boIoBefore = kernel.vcnBoIos.size();
+        const size_t submitsBefore = countSel(PHXN_SEL_VCN_SUBMIT);
+        const size_t waitsBefore = countSel(PHXN_SEL_VCN_WAIT);
+        const size_t ctxBefore = countSel(PHXN_SEL_VCN_CTX);
+
+        Av1Decoder::Config decCfg{};
+        decCfg.expectedWidth = 1920u;
+        decCfg.expectedHeight = 1080u;
+        decCfg.expectedBitDepth = 10u;
+        Av1Decoder decoder(transport, decCfg);
+        assert(decoder.feedFrame(oldSynthetic10, sizeof(oldSynthetic10)) == -EINVAL);
+        assert(decoder.feedFrame(oldSynthetic8, sizeof(oldSynthetic8)) == -EINVAL);
+        assert(!decoder.isOpen());
+        assert(!decoder.isFaulted());
+        assert(decoder.picturesDecoded() == 0u);
+        assert(kernel.selectors.size() == selBefore);
+        assert(kernel.createdVcnBos.size() == bosBefore);
+        assert(kernel.vcnBoIos.size() == boIoBefore);
+        assert(countSel(PHXN_SEL_VCN_SUBMIT) == submitsBefore);
+        assert(countSel(PHXN_SEL_VCN_WAIT) == waitsBefore);
+        assert(countSel(PHXN_SEL_VCN_CTX) == ctxBefore);
+
+        // Expected-format mismatch (width/height/depth) rejects valid keyframes pre-submission.
+        {
+            Av1Decoder::Config mismatchDepth = decCfg;
+            mismatchDepth.expectedBitDepth = 8u;
+            Av1Decoder d(transport, mismatchDepth);
+            assert(d.feedFrame(kAv1Keyframe1080p10, kAv1Keyframe1080p10Size) == -EINVAL);
+            assert(!d.isOpen() && !d.isFaulted());
+            assert(kernel.selectors.size() == selBefore);
+            assert(kernel.createdVcnBos.size() == bosBefore);
+        }
+        {
+            Av1Decoder::Config mismatchWidth = decCfg;
+            mismatchWidth.expectedWidth = 1280u;
+            Av1Decoder d(transport, mismatchWidth);
+            assert(d.feedFrame(kAv1Keyframe1080p10, kAv1Keyframe1080p10Size) == -EINVAL);
+            assert(!d.isOpen() && !d.isFaulted());
+            assert(kernel.selectors.size() == selBefore);
+            assert(kernel.createdVcnBos.size() == bosBefore);
+        }
+        {
+            Av1Decoder::Config mismatch8 = decCfg;
+            mismatch8.expectedBitDepth = 10u;
+            Av1Decoder d(transport, mismatch8);
+            assert(d.feedFrame(kAv1Keyframe1080p8, kAv1Keyframe1080p8Size) == -EINVAL);
+            assert(!d.isOpen() && !d.isFaulted());
+            assert(kernel.selectors.size() == selBefore);
+            assert(kernel.createdVcnBos.size() == bosBefore);
+        }
+
+        assert(decoder.close() == 0);
+        transport.close();
+        assert(kernel.liveContexts == 0);
+        assert(kernel.createdVcnBos.size() == kernel.freedVcnBos.size());
+        for (const auto &kv : kernel.vcnBos)
+            assert(!kv.second.live);
+        for (const auto &kv : kernel.buffers)
+            assert(!kv.second.live);
+        freeKernel(kernel);
+    }
+
+    // 5. Structural malformed variants of the valid 10-bit keyframe all fail closed in Av1Parser.
+    {
+        std::vector<uint8_t> truncated(kAv1Keyframe1080p10,
+                                       kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size - 10u);
+        Av1Parser p;
+        assert(!p.parseSample(truncated.data(), truncated.size()).ok);
+
+        std::vector<uint8_t> missingTrail(kAv1Keyframe1080p10,
+                                          kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size);
+        missingTrail[14] = 0x00u;
+        Av1Parser p2;
+        assert(!p2.parseSample(missingTrail.data(), missingTrail.size()).ok);
+
+        std::vector<uint8_t> nonzeroPad(kAv1Keyframe1080p10,
+                                        kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size);
+        nonzeroPad[22] |= 0x01u;
+        Av1Parser p3;
+        assert(!p3.parseSample(nonzeroPad.data(), nonzeroPad.size()).ok);
+
+        std::vector<uint8_t> nonEmptyDelim(kAv1Keyframe1080p10,
+                                           kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size);
+        nonEmptyDelim[1] = 0x01u;
+        Av1Parser p4;
+        assert(!p4.parseSample(nonEmptyDelim.data(), nonEmptyDelim.size()).ok);
+
+        // Reserved OBU types 0, 9, 12 must be rejected rather than skipped.
+        for (uint8_t obuHeader : {uint8_t(0x02), uint8_t(0x4a), uint8_t(0x62)}) {
+            std::vector<uint8_t> reserved(kAv1Keyframe1080p10,
+                                          kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size);
+            reserved[0] = obuHeader;
+            reserved[1] = 0x00u;
+            Av1Parser pr;
+            assert(!pr.parseSample(reserved.data(), reserved.size()).ok);
+        }
+
+        // Trailing bytes after the completed OBU_FRAME must be rejected.
+        std::vector<uint8_t> trailing(kAv1Keyframe1080p10,
+                                      kAv1Keyframe1080p10 + kAv1Keyframe1080p10Size);
+        trailing.push_back(0x00u);
+        Av1Parser p5;
+        assert(!p5.parseSample(trailing.data(), trailing.size()).ok);
+
+        // OBU_FRAME with a zero-length tile payload (payload size == 5-byte header only).
+        std::vector<uint8_t> zeroTile(kAv1Keyframe1080p10, kAv1Keyframe1080p10 + 23u);
+        zeroTile[16] = 0x05u;
+        zeroTile[17] = 0x00u;
+        Av1Parser p6;
+        assert(!p6.parseSample(zeroTile.data(), zeroTile.size()).ok);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1824,6 +2149,7 @@ int main() {
     testVp9RejectsUnsupportedAndMalformed();
     testVtExtradataAndRouting();
     testAv1Vp9MessagePackingAnd8Bit4kDecode();
+    testAv1Synthetic1080pKeyframesAndPreSubmitValidation();
     printf("test_phx_av1_vp9_hardening: all tests passed\n");
     return 0;
 }

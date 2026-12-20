@@ -76,6 +76,9 @@ VideoDecoder::VideoDecoder(Transport &transport, const Config &cfg, FrameCallbac
         c.dpbAlignment = cfg_.dpbAlignment;
         c.preferP010For10Bit = cfg_.preferP010For10Bit;
         c.lowLatency = cfg_.lowLatency;
+        c.expectedWidth = cfg_.expectedWidth;
+        c.expectedHeight = cfg_.expectedHeight;
+        c.expectedBitDepth = cfg_.expectedBitDepth;
         Av1Decoder::FrameCallback cb{};
         if (onFrame_) {
             cb = [this](const DecodedFrame &f) {
