@@ -835,8 +835,12 @@ class SoakLiveMockTest(unittest.TestCase):
         return env
 
     def test_live_mock_soak_writes_csv_json_and_restores_gate(self):
+        # The soak loop breaks as soon as wall-clock seconds since START_EPOCH reach
+        # --duration. With --duration 1 a preflight/arming pass that straddles a second
+        # boundary (common under nice -n 15) exits before the first sample row, leaving
+        # only the CSV header. A 5s window keeps the same assertions deterministic.
         r = subprocess.run(
-            ["/bin/bash", str(SOAK_SH), "--live", "--duration", "1",
+            ["/bin/bash", str(SOAK_SH), "--live", "--duration", "5",
              "--idle-ms", "500", "--sample-sec", "1", "--out-dir", str(self.out)],
             env=self.env(), capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
