@@ -20,6 +20,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
 #include <VideoToolbox/VideoToolbox.h>
 
 #include <dlfcn.h>
@@ -736,24 +737,29 @@ OSStatus decoderStartSession(VTVideoDecoderRef object, VTVideoDecoderSession ses
         int width = static_cast<int>(description.codedWidth);
         int height = static_cast<int>(description.codedHeight);
         int formatValue = static_cast<int>(cvFormat);
+        const int rowAlignment = 256;
         CFNumberRef formatNumber =
             CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &formatValue);
         CFNumberRef widthNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &width);
         CFNumberRef heightNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &height);
+        CFNumberRef rowAlignNumber =
+            CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &rowAlignment);
         CFDictionaryRef iosurface = CFDictionaryCreate(
             kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks);
         const void *keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
-                              kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
+                              kCVPixelBufferHeightKey, kCVPixelBufferBytesPerRowAlignmentKey,
+                              kCVPixelBufferIOSurfacePropertiesKey,
                               kCVPixelBufferMetalCompatibilityKey};
-        const void *values[] = {formatNumber, widthNumber, heightNumber, iosurface,
-                                kCFBooleanTrue};
+        const void *values[] = {formatNumber, widthNumber, heightNumber, rowAlignNumber,
+                                iosurface, kCFBooleanTrue};
         CFDictionaryRef attributes = CFDictionaryCreate(
-            kCFAllocatorDefault, keys, values, 5, &kCFTypeDictionaryKeyCallBacks,
+            kCFAllocatorDefault, keys, values, 6, &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks);
         (void)VTDecoderSessionSetPixelBufferAttributes(session, attributes);
         CFRelease(attributes);
         CFRelease(iosurface);
+        CFRelease(rowAlignNumber);
         CFRelease(heightNumber);
         CFRelease(widthNumber);
         CFRelease(formatNumber);
@@ -947,6 +953,15 @@ OSStatus decoderDecodeFrame(VTVideoDecoderRef object, VTVideoDecoderFrame frame,
     sink.chroma = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1));
     sink.chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
     sink.chromaRows = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
+    sink.pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer);
+    sink.planeCount = static_cast<uint32_t>(CVPixelBufferGetPlaneCount(pixelBuffer));
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixelBuffer);
+    if (surface) {
+        sink.isIOSurfaceBacked = true;
+        sink.backingSize = static_cast<uint64_t>(IOSurfaceGetAllocSize(surface));
+    }
+    sink.isLinear = true;
+    sink.cpuCoherent = true;
     if (!sink.valid()) {
         CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
         CVPixelBufferRelease(pixelBuffer);

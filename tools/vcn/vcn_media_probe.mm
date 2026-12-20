@@ -46,7 +46,9 @@
 #include <vector>
 
 #include "vcn/phx_vcn_coherent_arena.h"
+#include "vcn/phx_vcn_gpuvm_budget.h"
 #include "../../tests/fixtures/av1/av1_keyframes_1080p.inc"
+#include "../../tests/fixtures/av1/av1_keyframes_4k.inc"
 
 namespace {
 
@@ -411,11 +413,17 @@ std::vector<uint8_t> makeVp9KeySample(uint8_t profile, uint8_t bitDepth, uint32_
 // bytes of non-conformant tile entropy, which wedged VCN 4.0.2 10-bit P010 decode into a timeout
 // (Item 195 Step 4f: phx-vcn-timeout-status=38, debug.phx_vcn_errors 0->2, gpuvm_bos 12->0).
 std::vector<uint8_t> makeAv1KeySample(bool highBitdepth, uint32_t width, uint32_t height) {
-    if (width != 1920u || height != 1080u)
-        return {};
-    const uint8_t *data = highBitdepth ? kAv1Keyframe1080p10 : kAv1Keyframe1080p8;
-    const size_t size = highBitdepth ? kAv1Keyframe1080p10Size : kAv1Keyframe1080p8Size;
-    return std::vector<uint8_t>(data, data + size);
+    if (width == 1920u && height == 1080u) {
+        const uint8_t *data = highBitdepth ? kAv1Keyframe1080p10 : kAv1Keyframe1080p8;
+        const size_t size = highBitdepth ? kAv1Keyframe1080p10Size : kAv1Keyframe1080p8Size;
+        return std::vector<uint8_t>(data, data + size);
+    }
+    if (width == 3840u && height == 2160u) {
+        const uint8_t *data = highBitdepth ? kAv1Keyframe4k10 : kAv1Keyframe4k8;
+        const size_t size = highBitdepth ? kAv1Keyframe4k10Size : kAv1Keyframe4k8Size;
+        return std::vector<uint8_t>(data, data + size);
+    }
+    return {};
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -637,6 +645,28 @@ int runDryRun(const Options &opts) {
     checkFormat(makeAv1Format(8, av1W, av1H), 0x61763031u, av1W, av1H, "AV1 Main 8-bit");
     checkFormat(makeAv1Format(10, av1W, av1H), 0x61763031u, av1W, av1H, "AV1 Main 10-bit");
 
+    // 4K (3840x2160) AV1 Main 8-bit & 10-bit fixtures + dynamic GPUVM budget check.
+    const uint32_t av14kW = 3840u, av14kH = 2160u;
+    const std::vector<uint8_t> av1_4k_8 = makeAv1KeySample(false, av14kW, av14kH);
+    const std::vector<uint8_t> av1_4k_10 = makeAv1KeySample(true, av14kW, av14kH);
+    CHECK_TRUE(av1_4k_8.size() == kAv1Keyframe4k8Size &&
+                   av1_4k_10.size() == kAv1Keyframe4k10Size &&
+                   !av1_4k_8.empty() && !av1_4k_10.empty(),
+               "AV1 4K (3840x2160) 8/10-bit samples embedded: 8-bit=%zu 10-bit=%zu",
+               av1_4k_8.size(), av1_4k_10.size());
+    checkFormat(makeAv1Format(8, av14kW, av14kH), 0x61763031u, av14kW, av14kH,
+                "AV1 Main 4K 8-bit");
+    checkFormat(makeAv1Format(10, av14kW, av14kH), 0x61763031u, av14kW, av14kH,
+                "AV1 Main 4K 10-bit");
+    CHECK_TRUE(phx_vcn::coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, av14kW, av14kH, 8, 8) == 0 &&
+                   phx_vcn::coherentDpbSlotsForStream(PHXN_VCN_CODEC_AV1, av14kW, av14kH, 10, 8) == 0,
+               "AV1 4K refs=8 refused by 128 MiB coherent arena (requires debug.phx_vcn_gpuvm=1)");
+    CHECK_TRUE(phx_vcn::gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_AV1, av14kW, av14kH, 8, 8) == 8 &&
+                   phx_vcn::gpuVmDpbSlotsForStream(PHXN_VCN_CODEC_AV1, av14kW, av14kH, 10, 8) == 8,
+               "AV1 4K refs=8 fits dynamic GPUVM BO quotas (8-bit=%llu B, 10-bit=%llu B)",
+               (unsigned long long)phx_vcn::gpuVmStreamBytes(PHXN_VCN_CODEC_AV1, av14kW, av14kH, 8, 8),
+               (unsigned long long)phx_vcn::gpuVmStreamBytes(PHXN_VCN_CODEC_AV1, av14kW, av14kH, 10, 8));
+
     // Determinism: generating twice must produce identical bytes and hashes.
     const std::vector<uint8_t> h264Again = makeH264Sps(20, 15);
     const std::vector<uint8_t> h264PpsAgain = makeH264Pps();
@@ -663,6 +693,8 @@ int runDryRun(const Options &opts) {
             writeIvf(dir + "/synthetic_vp9_10_1080p.ivf", 0x56503930u, w, h, {vp9_10});
             writeIvf(dir + "/synthetic_av1_8_1080p.ivf", 0x41563031u, av1W, av1H, {av1_8});
             writeIvf(dir + "/synthetic_av1_10_1080p.ivf", 0x41563031u, av1W, av1H, {av1_10});
+            writeIvf(dir + "/synthetic_av1_8_4k.ivf", 0x41563031u, av14kW, av14kH, {av1_4k_8});
+            writeIvf(dir + "/synthetic_av1_10_4k.ivf", 0x41563031u, av14kW, av14kH, {av1_4k_10});
             printf("[INFO] fixtures written to %s\n", dir.c_str());
         }
     }

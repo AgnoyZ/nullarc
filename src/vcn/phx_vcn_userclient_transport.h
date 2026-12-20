@@ -158,6 +158,9 @@ public:
     void release(const Buffer &b) override;
     void flushCpuWrites(const Buffer &buf, uint64_t off, uint64_t len) override;
     int readback(const Buffer &buf, uint64_t off, uint64_t len) override;
+    void armDirectReadback(DirectReadbackTarget *target) override;
+    void clearDirectReadback() override;
+    bool supportsDirectReadback() const override { return true; }
     int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) override;
     int isComplete(uint32_t seq) override;
     // One bounded kernel-side wait, used by DecodeSession only once its userspace polling budget is
@@ -194,6 +197,7 @@ private:
     bool ensureIbBuffer(uint32_t bytes);
     // Dynamic GPUVM selector 130/131 helpers.
     int gpuVmIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toVm);
+    int gpuVmIoTo(LiveBuffer &b, uint64_t off, uint64_t len, uint8_t *dst);
     int gpuVmIoChunk(uint32_t boHandle, uint64_t boOffset, uint8_t *data, uint32_t bytes, bool toVm);
     int gpuVmFree(uint32_t boHandle);
     void quarantineAll();
@@ -203,13 +207,16 @@ private:
     // selector 126; everything larger goes through selector 127 with the staging BO, falling back
     // to the 126 loop when the kernel does not speak 127.
     int arenaIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena);
+    int arenaIoTo(LiveBuffer &b, uint64_t off, uint64_t len, uint8_t *dst);
     // Selector 126 only: one call, one drain per <= PHXN_VCN_ARENA_IO_MAX bytes.
-    int arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena);
+    int arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena,
+                    uint8_t *dstOverride = nullptr);
     // Selector 126 one bounded call at absolute arena offset. Returns 0 or a negative errno.
     int arenaIoChunk(uint64_t arenaOffset, uint8_t *data, uint32_t bytes, bool toArena);
     // Selector 127 bulk path at an absolute arena offset. bytes <= staging BO size.
     // Returns 0, -EBUSY when the staging BO is unavailable, or a negative errno.
-    int arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena);
+    int arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena,
+                  uint8_t *dstOverride = nullptr);
     // Selector 127 one call. Returns 0, kBulkUnsupported when 127 is absent, or a negative errno.
     int bulkChunk(uint64_t arenaOffset, uint8_t *data, uint32_t bytes, bool toArena);
     // One reusable CPU-mapped Sys BO (BOCREATE + mapMemory), sized on demand. Returns false and
@@ -239,6 +246,8 @@ private:
     uint32_t nextSyntheticHandle_ = 0x40000000u;
     std::vector<LiveBuffer> buffers_;
     Buffer ib_{};
+    // Borrowed single-frame direct-output target armed by CvPixelBufferBackend; never owned here.
+    DirectReadbackTarget *directTarget_ = nullptr;
 };
 
 // NVMTL_VCNVT=1 (canonical) or legacy NVMTL_VCN_VT=1 / NMXVT=1 / PHXVCNVT_REAL=1 enables the

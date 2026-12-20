@@ -286,6 +286,8 @@ int CvPixelBufferBackend::configureReal(const FormatDescription &format,
     stats_ = VcnStats{};
     frameIndex_ = 0;
     fault_ = 0;
+    zeroCopyStats_ = ZeroCopyStats{};
+    lastZeroCopyFallback_ = ZeroCopyFallbackReason::None;
     configured_ = true;
     return 0;
 }
@@ -386,6 +388,72 @@ int CvPixelBufferBackend::decodeRealInternal(const EncodedFrame &frame, OutputFr
         return -EINVAL;
     OutputFrame &output = *outputPtr;
 
+    // Evaluate zero-copy direct-to-IOSurface eligibility before decoding. When all VCN 4.0.2 pitch,
+    // alignment, pixel-format, linearity, coherency, bounds, and `PHX_VCN_ZEROCOPY_OUT` preconditions
+    // hold, arm a single-frame direct readback target so Transport::readback() writes the decoded
+    // luma/chroma planes straight into the locked destination backing (eliminating the shadow buffer
+    // copy and row-by-row copy loop). Otherwise fail closed onto the proven copy path and record the
+    // exact fallback reason.
+    Transport::DirectReadbackTarget directTarget{};
+    ZeroCopyDecision zcDecision{};
+    bool zcArmed = false;
+    if (sink) {
+        ZeroCopyCandidate cand{};
+        cand.codedWidth = plan_.codedWidth;
+        cand.codedHeight = plan_.codedHeight;
+        cand.alignedHeight = plan_.alignedHeight;
+        cand.bitDepth = (plan_.format == PixelFormat::P010) ? 10u : 8u;
+        cand.pixelFormat = sink->pixelFormat != 0 ? sink->pixelFormat
+                                                  : cvPixelFormatType(plan_.format);
+        cand.surfaceLumaPitch = plan_.lumaStride;
+        cand.surfaceChromaPitch = plan_.chromaStride;
+        cand.surfaceLumaTotalSize = plan_.lumaSize;
+        cand.surfaceSwizzleMode = 0;
+        cand.luma = sink->luma;
+        cand.lumaStride = sink->lumaStride;
+        cand.lumaRows = sink->lumaRows;
+        cand.chroma = sink->chroma;
+        cand.chromaStride = sink->chromaStride;
+        cand.chromaRows = sink->chromaRows;
+        cand.planeCount = sink->planeCount;
+        cand.backingSize = sink->backingSize;
+        cand.isIOSurfaceBacked = sink->isIOSurfaceBacked;
+        cand.requireIOSurface = false;
+        cand.isLinear = sink->isLinear;
+        cand.cpuCoherent = sink->cpuCoherent;
+        cand.envEnabled = zeroCopyEnvEnabled();
+
+        zcDecision = evaluateZeroCopyEligibility(cand);
+        if (zcDecision.eligible && realTransport_->supportsDirectReadback()) {
+            directTarget.luma = sink->luma;
+            directTarget.lumaBytes = zcDecision.lumaTransferBytes;
+            directTarget.chroma = sink->chroma;
+            directTarget.chromaOffsetInSurface = plan_.chromaOffset;
+            directTarget.chromaBytes = zcDecision.chromaTransferBytes;
+            directTarget.contiguous = (zcDecision.layout == ZeroCopyLayout::Contiguous);
+            directTarget.consumed = false;
+            directTarget.directBoZeroMemcpy = false;
+            realTransport_->armDirectReadback(&directTarget);
+            zcArmed = true;
+        } else if (!zcDecision.eligible) {
+            lastZeroCopyFallback_ = zcDecision.reason;
+            recordZeroCopyFallback(zeroCopyStats_, zcDecision.reason);
+        } else {
+            lastZeroCopyFallback_ = ZeroCopyFallbackReason::TransportNotConsumed;
+            recordZeroCopyFallback(zeroCopyStats_, ZeroCopyFallbackReason::TransportNotConsumed);
+        }
+    }
+
+    // RAII guard: never leave a borrowed stack pointer armed on realTransport_ across any return
+    // path (error, flush, seek, or teardown).
+    struct DirectTargetDisarm {
+        Transport *t = nullptr;
+        ~DirectTargetDisarm() {
+            if (t)
+                t->clearDirectReadback();
+        }
+    } disarmGuard{zcArmed ? realTransport_.get() : nullptr};
+
     videoDecoder_->queuePts(static_cast<int64_t>(frame.pts));
     int rc = 0;
     if (format_.codec == Codec::Vp9 || format_.codec == Codec::Av1) {
@@ -411,6 +479,7 @@ int CvPixelBufferBackend::decodeRealInternal(const EncodedFrame &frame, OutputFr
             return fault_;
         }
     }
+    realTransport_->clearDirectReadback();
 
     output = OutputFrame{};
     output.generation = frame.generation;
@@ -420,24 +489,51 @@ int CvPixelBufferBackend::decodeRealInternal(const EncodedFrame &frame, OutputFr
     output.keyframe = frame.keyframe;
     output.plan = plan_;
 
-    // The decoder produces a linear NV12/P010 surface: luma at cpu, chroma immediately after
-    // surface.totalSize. On the direct VT path (sink != null) copy straight from the decoded
-    // surface into the caller's locked destination planes: no intermediate frame allocation and
-    // no second full-frame memcpy. The legacy decode() path still materialises storage for tests
-    // and callers that inspect OutputFrame::storage.
+    // Verify that the actual decoded surface geometry matches the pre-validated zero-copy plan
+    // before accepting a consumed direct readback; if a stream changed surface pitch or swizzle
+    // mid-flight, fail closed back to the proven copy path.
+    const bool surfaceMatchesZeroCopy =
+        zcArmed && directTarget.consumed &&
+        decoded.frame.surface.swizzleMode == 0 &&
+        decoded.frame.surface.lumaPitch == plan_.lumaStride &&
+        decoded.frame.surface.chromaPitch == plan_.chromaStride &&
+        decoded.frame.surface.totalSize == plan_.chromaOffset;
+
     const uint8_t *luma = decoded.frame.cpu;
     const uint8_t *chroma = decoded.frame.cpu ? decoded.frame.cpu + decoded.frame.surface.totalSize
                                               : nullptr;
     if (sink) {
-        if (!copyPlanesToOutputSink(luma, decoded.frame.surface.lumaPitch,
-                                    decoded.frame.surface.alignedHeight, chroma,
-                                    decoded.frame.surface.chromaPitch,
-                                    decoded.frame.surface.chromaAlignedHeight, plan_, *sink)) {
-            (void)videoDecoder_->releaseFrame(decoded.frame.slotIndex);
-            fault_ = -EINVAL;
-            return fault_;
+        if (surfaceMatchesZeroCopy) {
+            zeroCopyCoherencyBarrier();
+            recordZeroCopyHit(zeroCopyStats_, directTarget.directBoZeroMemcpy,
+                              directTarget.lumaBytes + directTarget.chromaBytes);
+            lastZeroCopyFallback_ = ZeroCopyFallbackReason::None;
+            output.direct = true;
+            output.zeroCopy = true;
+        } else {
+            if (zcArmed) {
+                // Armed target was not consumed (or actual decoded surface geometry disagreed):
+                // fail closed onto the proven row-by-row copy path.
+                const ZeroCopyFallbackReason fbReason =
+                    !directTarget.consumed
+                        ? ZeroCopyFallbackReason::TransportNotConsumed
+                        : (decoded.frame.surface.swizzleMode != 0
+                               ? ZeroCopyFallbackReason::NotLinearOrTiled
+                               : ZeroCopyFallbackReason::StrideMismatch);
+                lastZeroCopyFallback_ = fbReason;
+                recordZeroCopyFallback(zeroCopyStats_, fbReason);
+            }
+            if (!copyPlanesToOutputSink(luma, decoded.frame.surface.lumaPitch,
+                                        decoded.frame.surface.alignedHeight, chroma,
+                                        decoded.frame.surface.chromaPitch,
+                                        decoded.frame.surface.chromaAlignedHeight, plan_, *sink)) {
+                (void)videoDecoder_->releaseFrame(decoded.frame.slotIndex);
+                fault_ = -EINVAL;
+                return fault_;
+            }
+            output.direct = true;
+            output.zeroCopy = false;
         }
-        output.direct = true;
     } else {
         output.storage.assign(static_cast<size_t>(plan_.totalSize), 0);
         intermediateFrameAllocations_++;
@@ -499,6 +595,8 @@ int CvPixelBufferBackend::release() {
     fault_ = 0;
     intermediateFrameAllocations_ = 0;
     intermediateFrameBytes_ = 0;
+    zeroCopyStats_ = ZeroCopyStats{};
+    lastZeroCopyFallback_ = ZeroCopyFallbackReason::None;
     return 0;
 }
 
