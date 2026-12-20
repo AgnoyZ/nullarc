@@ -315,6 +315,48 @@ def _make_compat_matrix_run_json() -> dict:
     }
 
 
+def _make_compat_matrix_with_skipped_observer() -> dict:
+    """Compat matrix run with a documented SKIPPED interactive observer row.
+
+    Mirrors ``video_uuremote_vcn_observer`` from Wave 6 Final live evidence:
+    kind=observer, SKIPPED (interactive_stream_required), exit_code=0, empty
+    failures, and metrics containing only wall_sec (no active remote stream).
+    """
+    raw = _make_compat_matrix_run_json()
+    raw["counts"] = {"PASS": 5, "FAIL": 0, "SKIPPED": 1, "ABORTED": 0}
+    raw["cases"].append(
+        {
+            "case_id": "video_uuremote_vcn_observer",
+            "suite": "video",
+            "title": "UURemote VCN Telemetry Observer (strict_sync profile)",
+            "kind": "observer",
+            "status": "SKIPPED",
+            "exit_code": 0,
+            "failures": [],
+            "reason": (
+                "interactive_stream_required: no active remote stream detected "
+                "(vcn_decodes+encodes_delta=0, 0 faults)"
+            ),
+            "skip_code": "interactive_stream_required",
+            "metrics": {"wall_sec": 5.0},
+            "watchdog": {
+                "passed": True,
+                "abort_remaining": False,
+                "reasons": [],
+                "fault_deltas": _clean_faults(),
+                "vram_delta_bytes": 0,
+                "vcn_decodes_delta": 0,
+                "vcn_encodes_delta": 0,
+                "zc_flips_delta": 72,
+                "windowserver_pid_changed": False,
+            },
+            "pre": {"phx_build": 36, "zc_enabled": 1},
+            "post": {"phx_build": 36, "zc_enabled": 1},
+        }
+    )
+    return raw
+
+
 def _make_nullarc_bench_json() -> dict:
     return {
         "tool": "nullarc_bench",
@@ -524,6 +566,95 @@ class TestRegressionAndFaultGates(unittest.TestCase):
         self.assertFalse(report.passed)
         self.assertTrue(report.has_any_fault_drift)
         self.assertTrue(any(r.category == "windowserver_pid" for r in report.regressions))
+
+
+class TestSkippedInteractiveObserverClassification(unittest.TestCase):
+    def test_skipped_observer_row_is_informational_and_passes(self) -> None:
+        raw = _make_compat_matrix_with_skipped_observer()
+        snap = dash.ingest_json_payload(raw, source_label="wave6_compat_live")
+        self.assertEqual(snap.source_format, "compat-matrix")
+        obs = next(m for m in snap.media if m.workload == "video_uuremote_vcn_observer")
+        self.assertEqual(obs.status, "SKIPPED")
+        # Skipped rows were not executed: bit_exact stays unknown, never False.
+        self.assertIsNone(obs.bit_exact)
+
+        report = dash.aggregate_dashboard([snap])
+        self.assertTrue(report.passed)
+        self.assertEqual(len(report.regressions), 0)
+        self.assertFalse(report.has_any_fault_drift)
+        obs_row = next(r for r in report.media_rows if r["workload"] == "video_uuremote_vcn_observer")
+        self.assertEqual(obs_row["status"], "SKIPPED")
+        self.assertIsNone(obs_row["bit_exact"])
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "compat.json"
+            md_out = pathlib.Path(td) / "out.md"
+            json_out = pathlib.Path(td) / "out.json"
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            rc = dash.main(
+                [
+                    "--inputs",
+                    str(p),
+                    "--out-md",
+                    str(md_out),
+                    "--out-json",
+                    str(json_out),
+                    "--quiet",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("**SKIPPED**", md_out.read_text(encoding="utf-8"))
+            parsed = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(parsed["passed"])
+            self.assertEqual(parsed["regressions"], [])
+
+    def test_skipped_backend_row_with_metrics_is_not_bit_exact_failure(self) -> None:
+        raw = _make_compat_matrix_with_skipped_observer()
+        raw["cases"][0]["status"] = "SKIPPED"
+        raw["cases"][0]["metrics"] = {"wall_sec": 2.5}
+        snap = dash.ingest_json_payload(raw, source_label="skipped_backend")
+        row = next(b for b in snap.backends if b.backend == "radv")
+        self.assertEqual(row.status, "SKIPPED")
+        self.assertIsNone(row.bit_exact)
+        # wall_sec from a non-executed row must not masquerade as latency.
+        self.assertIsNone(row.latency_ms)
+        report = dash.aggregate_dashboard([snap])
+        self.assertTrue(report.passed)
+        self.assertEqual(len(report.regressions), 0)
+
+    def test_real_fail_and_aborted_rows_still_fail(self) -> None:
+        for status in ("FAIL", "ABORTED"):
+            with self.subTest(status=status):
+                raw = _make_compat_matrix_with_skipped_observer()
+                obs = raw["cases"][-1]
+                obs["status"] = status
+                obs["exit_code"] = 1
+                obs["failures"] = ["vcn submit failed"]
+                snap = dash.ingest_json_payload(raw, source_label=f"real_{status}")
+                obs_row = next(m for m in snap.media if m.workload == "video_uuremote_vcn_observer")
+                self.assertEqual(obs_row.status, status)
+                self.assertIs(obs_row.bit_exact, False)
+                report = dash.aggregate_dashboard([snap])
+                self.assertFalse(report.passed)
+                self.assertTrue(any(r.category == "media_integrity" for r in report.regressions))
+
+    def test_skipped_row_with_fault_drift_or_bit_exact_mismatch_still_fails(self) -> None:
+        # A SKIPPED row must never mask a fault counter drift.
+        raw = _make_compat_matrix_with_skipped_observer()
+        raw["cases"][-1]["watchdog"]["fault_deltas"]["debug.phx_vcn_errors"] = 1
+        snap = dash.ingest_json_payload(raw, source_label="skipped_fault")
+        report = dash.aggregate_dashboard([snap])
+        self.assertFalse(report.passed)
+        self.assertTrue(report.has_any_fault_drift)
+        self.assertTrue(any(r.category == "fault_drift" for r in report.regressions))
+
+        # An explicit bit_exact=False mismatch on a PASS media row still fails.
+        dirty = _make_snapshot_v070()
+        dirty["media"][0]["bit_exact"] = False
+        snap2 = dash.ingest_json_payload(dirty, source_label="bit_mismatch")
+        report2 = dash.aggregate_dashboard([snap2])
+        self.assertFalse(report2.passed)
+        self.assertTrue(any(r.category == "media_integrity" for r in report2.regressions))
 
 
 class TestPIIScrubber(unittest.TestCase):
