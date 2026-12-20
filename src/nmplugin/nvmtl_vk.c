@@ -4808,6 +4808,12 @@ static int nvmtl_vk_native_air_2darray_allowed(void)
            nvmtl_wave_parse(getenv("NVMTL_COMPUTE_WAVE_SIZE")) == 32;
 }
 
+/* Item 197 / P10-1: 2D-array images are admitted under either AIR+TEX+Wave32 or P3 opt-in (Wave32). */
+static int nvmtl_vk_native_2darray_allowed(void)
+{
+    return nvmtl_vk_native_air_2darray_allowed() || nvmtl_vk_native_p3_optin_process();
+}
+
 static int nvmtl_native_spv_unsupported_extensions(const void *spv, size_t bytes)
 {
     /* A conservative scan for OpExtension (10). The native Set-0 contract is plain SPIR-V (none of the
@@ -4874,7 +4880,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     const int native_optin = nvmtl_vk_native_optin_process();
     {
         nvmtl_native_shader_facts nf;
-        if (nvmtl_native_facts_from_spirv_ex(cs, n, nvmtl_vk_native_air_2darray_allowed(), &nf)) {
+        if (nvmtl_native_facts_from_spirv_ex(cs, n, nvmtl_vk_native_2darray_allowed(), &nf)) {
             const nvmtl_native_abi_kind native_kind = nvmtl_native_abi_classify(&nf);
             const int push_constant_bda = native_kind == NVMTL_NATIVE_ABI_PUSH_CONSTANT_BDA &&
                                           nvmtl_native_abi_user_data_words(&nf) > 0;
@@ -4921,7 +4927,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     if (native_optin) {
         nvmtl_native_shader_facts nf;
         const int have_nf = ag_src && ag_srcn &&
-            nvmtl_native_facts_from_spirv_ex(ag_src, ag_srcn, nvmtl_vk_native_air_2darray_allowed(), &nf);
+            nvmtl_native_facts_from_spirv_ex(ag_src, ag_srcn, nvmtl_vk_native_2darray_allowed(), &nf);
         const nvmtl_native_abi_kind kind = have_nf ? nvmtl_native_abi_classify(&nf) : NVMTL_NATIVE_ABI_NONE;
         nvmtl_native_fallback why = NVMTL_NATIVE_FALLBACK_DISABLED;
         out->native_abi_kind = (uint32_t)kind;
@@ -5766,10 +5772,10 @@ void nvmtl_vk_native_rec_note_ineligible(nvmtl_drv_native_rec *rec, nvmtl_native
     rec->why = why;
 }
 
-void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding, const void *host,
-                                     size_t size, uint64_t vmid_a,
-                                     void *native_buf, const void *native_host, uint64_t native_va,
-                                     uint32_t native_handle)
+void nvmtl_vk_native_rec_note_buffer_p3(nvmtl_drv_native_rec *rec, uint32_t binding, const void *host,
+                                        size_t size, uint64_t vmid_a,
+                                        void *native_buf, const void *native_host, uint64_t native_va,
+                                        uint32_t native_handle, int is_private)
 {
     if (!rec) return;
     if (!rec->candidate) return;
@@ -5777,13 +5783,25 @@ void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         return;
     }
+    if (is_private) {
+        nvmtl_native_p3_reject pre_rej = NVMTL_NATIVE_P3_REJECT_NONE;
+        if (!nvmtl_native_p3_check_private_buf(nvmtl_vk_native_p3_optin_process(),
+                                               (uint64_t)size, 0ull, native_va, native_handle,
+                                               native_host,
+                                               native_buf ? nvmtl_vk_native_buf_is_coherent(native_buf) : 0,
+                                               &pre_rej)) {
+            nvmtl_native_p3_live_stats_note_reject(pre_rej);
+            nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+            return;
+        }
+    }
     /* The native batch binds one VMID B BO per Metal binding index for the whole command buffer. If a binding is
      * rebound to different bytes after a dispatch was already recorded, the per-dispatch snapshot would disagree;
      * fail closed to RADV rather than run the earlier dispatch against the new buffer. */
     nvmtl_drv_native_buffer *b = &rec->buf[binding];
     if (b->bound && rec->n_disp > 0 &&
         (b->host != host || b->size != size || b->vmid_a != vmid_a || b->native_buf != native_buf ||
-         b->native_va != native_va || b->native_handle != native_handle)) {
+         b->native_va != native_va || b->native_handle != native_handle || b->is_private != (is_private ? 1 : 0))) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
         return;
     }
@@ -5794,19 +5812,34 @@ void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding
     b->native_host = native_host;
     b->native_va = native_va;
     b->native_handle = native_handle;
+    b->is_private = is_private ? 1 : 0;
     b->bound = 1;
 }
 
-void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t binding,
-                                      void *vk_image, void *vk_queue, void *metal_tex,
-                                      nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height)
+void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding, const void *host,
+                                     size_t size, uint64_t vmid_a,
+                                     void *native_buf, const void *native_host, uint64_t native_va,
+                                     uint32_t native_handle)
+{
+    nvmtl_vk_native_rec_note_buffer_p3(rec, binding, host, size, vmid_a,
+                                       native_buf, native_host, native_va, native_handle, 0);
+}
+
+void nvmtl_vk_native_rec_note_texture_p3(nvmtl_drv_native_rec *rec, uint32_t binding,
+                                         void *vk_image, void *vk_queue, void *metal_tex,
+                                         nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height,
+                                         int writable, int is_private)
 {
     if (!rec || !rec->candidate) return;
     if (binding >= NVMTL_DRV_NATIVE_MAX_TEX || !vk_image || !vk_queue || !metal_tex) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
         return;
     }
-    /* Phase 12: plain 2D (mtl_type 2, 1 layer) or 2D-array (mtl_type 3, 1..8192 layers) 1-mip 1-sample
+    if (is_private && !nvmtl_vk_native_p3_optin_process()) {
+        nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
+        return;
+    }
+    /* Phase 12 / P3: plain 2D (mtl_type 2, 1 layer) or 2D-array (mtl_type 3, 1..8192 layers) 1-mip 1-sample
      * 1x1-block textures are eligible; everything else stays fail-closed. */
     const nvk_image *im = (const nvk_image *)vk_image;
     uint32_t array_len = 0u;
@@ -5839,7 +5872,8 @@ void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t bindin
     nvmtl_drv_native_texture *t = &rec->tex[binding];
     if (t->bound && rec->n_disp > 0 &&
         (t->vk_image != vk_image || t->format != format || t->width != width || t->height != height ||
-         t->array_len != array_len)) {
+         t->array_len != array_len || t->writable != (writable ? 1 : 0) ||
+         t->is_private != (is_private ? 1 : 0))) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_TEXTURE);
         return;
     }
@@ -5851,7 +5885,16 @@ void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t bindin
     t->height = height;
     t->array_len = array_len;
     t->row_pitch_bytes = pitch;
+    t->writable = writable ? 1 : 0;
+    t->is_private = is_private ? 1 : 0;
     t->bound = 1;
+}
+
+void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t binding,
+                                      void *vk_image, void *vk_queue, void *metal_tex,
+                                      nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height)
+{
+    nvmtl_vk_native_rec_note_texture_p3(rec, binding, vk_image, vk_queue, metal_tex, format, width, height, 0, 0);
 }
 
 void nvmtl_vk_native_rec_note_sampler(nvmtl_drv_native_rec *rec, uint32_t binding,
@@ -5879,7 +5922,7 @@ void nvmtl_vk_native_rec_note_sampler(nvmtl_drv_native_rec *rec, uint32_t bindin
 void nvmtl_vk_native_rec_note_tg_memory(nvmtl_drv_native_rec *rec, uint32_t index, uint64_t length_bytes)
 {
     if (!rec || !rec->candidate) return;
-    if (!nvmtl_vk_native_p2_optin_process()) {
+    if (!nvmtl_vk_native_p2_optin_process() && !nvmtl_vk_native_p3_optin_process()) {
         nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
         return;
     }
@@ -6019,7 +6062,7 @@ int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipelin
     nvmtl_native_p2_lds_state lds_snap;
     memset(&lds_snap, 0, sizeof lds_snap);
     if (rec->lds_cur.bound_mask != 0u || rec->lds_cur.invalid) {
-        if (!nvmtl_vk_native_p2_optin_process()) {
+        if (!nvmtl_vk_native_p2_optin_process() && !nvmtl_vk_native_p3_optin_process()) {
             nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
             return -1;
         }
@@ -6124,7 +6167,7 @@ int nvmtl_vk_native_rec_record_dispatch_indirect(nvmtl_drv_native_rec *rec, void
     nvmtl_native_p2_lds_state lds_snap;
     memset(&lds_snap, 0, sizeof lds_snap);
     if (rec->lds_cur.bound_mask != 0u || rec->lds_cur.invalid) {
-        if (!nvmtl_vk_native_p2_optin_process()) {
+        if (!nvmtl_vk_native_p2_optin_process() && !nvmtl_vk_native_p3_optin_process()) {
             nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_LDS_LIMIT);
             return -1;
         }
@@ -6221,6 +6264,8 @@ typedef struct nvmtl_native_buf {
     void    *radv_map;   /* VMID A CPU map (nvk_buffer.map) */
     size_t   size;       /* logical MTLBuffer length */
     int      owner_gone;
+    int      is_private; /* P3 opt-in: 1 when backing a bounded MTLStorageModePrivate buffer */
+    int      desync;     /* P3 fail-closed: 1 if RADV touched a Private buffer without a CPU map */
 } nvmtl_native_buf;
 
 static pthread_mutex_t g_native_buf_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -6234,13 +6279,8 @@ static void native_buf_free_resources(nvmtl_native_buf *nb)
     free(nb);
 }
 
-void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size)
+static void *native_buf_create_impl(void *radv_map, size_t size, int is_private)
 {
-    (void)owner;
-    if (!nvmtl_vk_native_any_optin_process()) return NULL;
-    if (!nvmtl_native_buf_eligible(1, 1, 1, (uint64_t)size)) return NULL;
-    if (!radv_map || !size) return NULL;
-
     nvmtl_phxn_c *tc = NULL;
     pthread_mutex_lock(&g_native_drv_lock);
     if (nvmtl_vk_native_ensure_open()) tc = g_native_phxn;
@@ -6250,7 +6290,7 @@ void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size)
     uint32_t h = 0;
     uint64_t va = 0, got = 0;
     if (!nvmtl_phxn_c_bo_alloc(tc, (uint64_t)size, 4096u, 0, 0, &h, &va, &got)) {
-        static int said; if (!said++) nvlog("native zero-copy: VMID B BO allocation refused; Shared buffers stay staged");
+        static int said; if (!said++) nvlog("native zero-copy: VMID B BO allocation refused; buffers stay staged");
         return NULL;
     }
     void *host = nvmtl_phxn_c_bo_cpu_map(tc, h);
@@ -6268,16 +6308,54 @@ void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size)
     nb->host = host;
     nb->radv_map = radv_map;
     nb->size = size;
+    nb->is_private = is_private ? 1 : 0;
     nvmtl_coh_init(&nb->coh);
     /* Seed B from A (the zero-filled/just-created RADV backing) so both copies start identical: the buffer enters
-     * BOTH_CLEAN and a RADV submission before any native or CPU use copies nothing. -[contents] always returns B
-     * from here on and marks it NATIVE, so a cached contents pointer's later writes are still seen. */
-    memcpy(host, radv_map, size);
+     * BOTH_CLEAN and a RADV submission before any native or CPU use copies nothing. */
+    if (radv_map) memcpy(host, radv_map, size);
+    else memset(host, 0, size);
     nvmtl_coh_mark_both_clean(&nb->coh);
-
-    { static int said; if (!said++) nvlog("native zero-copy: Shared MTLBuffers get persistent VMID B BOs (<= %llu MiB); RADV fallback kept in VMID A",
-                                          (unsigned long long)(NVMTL_NATIVE_BUF_MAX_BYTES >> 20)); }
     return nb;
+}
+
+void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size)
+{
+    (void)owner;
+    if (!nvmtl_vk_native_any_optin_process()) return NULL;
+    if (!nvmtl_native_buf_eligible(1, 1, 1, (uint64_t)size)) return NULL;
+    if (!radv_map || !size) return NULL;
+    void *nb = native_buf_create_impl(radv_map, size, 0);
+    if (nb) {
+        static int said;
+        if (!said++) nvlog("native zero-copy: Shared MTLBuffers get persistent VMID B BOs (<= %llu MiB); RADV fallback kept in VMID A",
+                           (unsigned long long)(NVMTL_NATIVE_BUF_MAX_BYTES >> 20));
+    }
+    return nb;
+}
+
+void *nvmtl_vk_native_buf_create_private(void *owner, void *radv_map, size_t size)
+{
+    (void)owner;
+    if (!nvmtl_vk_native_p3_optin_process()) return NULL;
+    if (!nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, (uint64_t)size)) return NULL;
+    if (!radv_map || !size) return NULL;
+    void *nb = native_buf_create_impl(radv_map, size, 1);
+    if (nb) {
+        static int said;
+        if (!said++) nvlog("native P3: bounded Private MTLBuffers get persistent VMID B BOs (<= %llu MiB) with A<->B coherency",
+                           (unsigned long long)(NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES >> 20));
+    }
+    return nb;
+}
+
+int nvmtl_vk_native_buf_is_coherent(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return 0;
+    pthread_mutex_lock(&g_native_buf_lock);
+    const int ok = !nb->desync && nb->va != 0u && nb->handle != 0u && nb->host != NULL;
+    pthread_mutex_unlock(&g_native_buf_lock);
+    return ok;
 }
 
 void *nvmtl_vk_native_buf_host(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? nb->host : NULL; }
@@ -6302,8 +6380,12 @@ void nvmtl_vk_native_buf_acquire(void *p)
         pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
     const int need = nvmtl_coh_native_acquire(&nb->coh);
     if (need) {
-        memcpy(nb->host, nb->radv_map, nb->size);
-        nvmtl_coh_native_synced(&nb->coh);
+        if (nb->radv_map) {
+            memcpy(nb->host, nb->radv_map, nb->size);
+            nvmtl_coh_native_synced(&nb->coh);
+        } else {
+            nb->desync = 1;
+        }
     }
     pthread_cond_broadcast(&g_native_buf_cond);
     pthread_mutex_unlock(&g_native_buf_lock);
@@ -6331,8 +6413,12 @@ void nvmtl_vk_native_buf_before_radv(void *p)
         pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
     const int need = nvmtl_coh_radv_acquire(&nb->coh);
     if (need == 1) {
-        memcpy(nb->radv_map, nb->host, nb->size);
-        nvmtl_coh_radv_synced(&nb->coh);
+        if (nb->radv_map) {
+            memcpy(nb->radv_map, nb->host, nb->size);
+            nvmtl_coh_radv_synced(&nb->coh);
+        } else {
+            nb->desync = 1;
+        }
     }
     pthread_cond_broadcast(&g_native_buf_cond);
     pthread_mutex_unlock(&g_native_buf_lock);
@@ -6346,8 +6432,12 @@ void nvmtl_vk_native_buf_after_radv(void *p, int ok)
     pthread_mutex_lock(&g_native_buf_lock);
     const int need = nvmtl_coh_radv_release(&nb->coh, ok ? 1 : 0);
     if (need) {
-        memcpy(nb->host, nb->radv_map, nb->size);
-        nvmtl_coh_radv_writeback_done(&nb->coh);
+        if (nb->radv_map) {
+            memcpy(nb->host, nb->radv_map, nb->size);
+            nvmtl_coh_radv_writeback_done(&nb->coh);
+        } else {
+            nb->desync = 1;
+        }
     }
     if (nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
     pthread_cond_broadcast(&g_native_buf_cond);
@@ -6532,7 +6622,7 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
     {
         nvmtl_native_shader_facts nf;
         if (!nvmtl_native_facts_from_spirv_ex(p->native_spv, p->native_spv_len,
-                                              nvmtl_vk_native_air_2darray_allowed(), &nf)) goto done;
+                                              nvmtl_vk_native_2darray_allowed(), &nf)) goto done;
         const nvmtl_native_abi_kind got_kind = nvmtl_native_abi_classify(&nf);
         if (is_mixed) {
             if (got_kind != NVMTL_NATIVE_ABI_SET0_MIXED) goto done;
@@ -6757,6 +6847,10 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     /* Stage 3 Phase 5C: strict opt-in AIR ISA execution. Only when the AIR compiler is selected and the Wave32
      * interlock is explicitly set; any layout/binding/scratch mismatch abandons the AIR plan and falls through to
      * the existing Native Set-0 path (or RADV if that also refuses). */
+    const int p3_on = nvmtl_vk_native_p3_optin_process();
+    uint32_t n_private_bufs = 0u;
+    uint32_t n_private_tex = 0u;
+    int cb_uses_p3 = 0;
     int use_air = 0;
     nvmtl_vk_air_plan *air_plans = NULL;
     int32_t map[NVMTL_DRV_NATIVE_MAX_BUFS];
@@ -6795,6 +6889,18 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                     if (map[mb] < 0) {
                         if (n_used >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) { ok = 0; break; }
                         const nvmtl_drv_native_buffer *rb = &rec->buf[mb];
+                        if (rb->is_private) {
+                            nvmtl_native_p3_reject pre_rej = NVMTL_NATIVE_P3_REJECT_NONE;
+                            const int coh_ok = rb->native_buf ? nvmtl_vk_native_buf_is_coherent(rb->native_buf) : 0;
+                            if (!nvmtl_native_p3_check_private_buf(p3_on, (uint64_t)rb->size, 0ull,
+                                                                   rb->native_va, rb->native_handle,
+                                                                   rb->native_host, coh_ok, &pre_rej)) {
+                                ok = 0;
+                                break;
+                            }
+                            n_private_bufs++;
+                            cb_uses_p3 = 1;
+                        }
                         map[mb] = (int32_t)n_used;
                         nvmtl_native_async_buffer *ab = &abufs[n_used++];
                         ab->size = rb->size;
@@ -6924,6 +7030,9 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                 air_plans = NULL;
                 for (uint32_t i = 0; i < NVMTL_DRV_NATIVE_MAX_BUFS; i++) map[i] = -1;
                 n_native_bufs = 0;
+                n_private_bufs = 0u;
+                n_private_tex = 0u;
+                cb_uses_p3 = 0;
                 n_used = 0;
                 memset(abufs, 0, sizeof abufs);
             }
@@ -6933,14 +7042,17 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     nvmtl_native_var *dvars[NVMTL_DRV_NATIVE_MAX_DISPS];
     memset(dvars, 0, sizeof dvars);
     if (!use_air) {
-        /* Phase 12: arrayed Set-0 images are AIR-only; never fall through to the plain-2D SPIR-V/P2 Set-0
-         * descriptor path when any dispatch's pipeline declared an array image. Fail closed to RADV instead. */
-        for (uint32_t i = 0; i < rec->n_disp; i++) {
-            const nvk_pipeline *p = (const nvk_pipeline *)rec->disp[i].pipeline;
-            if (p && (p->native_set0_tex_array_mask | p->native_set0_stex_array_mask)) {
-                pthread_mutex_unlock(&g_native_drv_lock);
-                nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_TEXTURE);
-                return -1;
+        /* Phase 12 / P3 (Item 197): arrayed Set-0 images are admitted on the SPIR-V Set-0 path ONLY under
+         * explicit P3 opt-in (NVMTL_COMPUTE_P3=1 + NVMTL_COMPUTE_BACKEND=native + Wave32 interlock). When P3
+         * is off, arrayed Set-0 images stay strictly fail-closed to RADV (preserving P0/P1/P2 behavior). */
+        if (!p3_on) {
+            for (uint32_t i = 0; i < rec->n_disp; i++) {
+                const nvk_pipeline *p = (const nvk_pipeline *)rec->disp[i].pipeline;
+                if (p && (p->native_set0_tex_array_mask | p->native_set0_stex_array_mask)) {
+                    pthread_mutex_unlock(&g_native_drv_lock);
+                    nvmtl_native_drv_count_fallback(NVMTL_NATIVE_FALLBACK_TEXTURE);
+                    return -1;
+                }
             }
         }
         /* Lazily compile and register each dispatch's (pipeline, threadgroup shape) native Set-0 Wave32 ISA
@@ -6994,6 +7106,19 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                     map[b] = (int32_t)n_used;
                     nvmtl_native_async_buffer *ab = &abufs[n_used++];
                     const nvmtl_drv_native_buffer *rb = &rec->buf[b];
+                    if (rb->is_private) {
+                        nvmtl_native_p3_reject pre_rej = NVMTL_NATIVE_P3_REJECT_NONE;
+                        const int coh_ok = rb->native_buf ? nvmtl_vk_native_buf_is_coherent(rb->native_buf) : 0;
+                        if (!nvmtl_native_p3_check_private_buf(p3_on, (uint64_t)rb->size, 0ull,
+                                                               rb->native_va, rb->native_handle,
+                                                               rb->native_host, coh_ok, &pre_rej)) {
+                            if (p3_on) nvmtl_native_p3_live_stats_note_reject(pre_rej);
+                            fail_why = NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING;
+                            break;
+                        }
+                        n_private_bufs++;
+                        cb_uses_p3 = 1;
+                    }
                     ab->size = rb->size;
                     ab->vmid_a = rb->vmid_a;
                     if (rb->native_buf && rb->native_host && rb->native_va && rb->native_handle) {
@@ -7035,28 +7160,57 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                 fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
                 break;
             }
-            /* Phase 12: the SPIR-V/P2 Set-0 path never encodes array textures; AIR arrays are handled above. */
-            if (rt->array_len != 0u) {
+            /* Phase 12 / P3: plain 2D on P2; 2D-Array & Private textures admitted ONLY under P3 opt-in. */
+            if (rt->array_len != 0u && !p3_on) {
                 fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
                 break;
             }
+            if (rt->is_private && !p3_on) {
+                fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
+                break;
+            }
+            const uint32_t layers = rt->array_len ? rt->array_len : 1u;
+            if (layers > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS) {
+                fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
+                break;
+            }
+            const uint64_t slice64 = (uint64_t)rt->row_pitch_bytes * (uint64_t)rt->height;
+            if (!slice64 || slice64 > SIZE_MAX / layers || slice64 * (uint64_t)layers > NVMTL_NATIVE_BUF_MAX_BYTES) {
+                fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
+                break;
+            }
+            const size_t slice_bytes = (size_t)slice64;
+            const size_t tbytes = slice_bytes * (size_t)layers;
             if (n_used >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS || n_tex_stages >= NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
                 fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
                 break;
             }
-            const size_t tbytes = (size_t)rt->row_pitch_bytes * (size_t)rt->height;
             void *hbuf = calloc(1, tbytes);
             if (!hbuf) {
                 fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
                 break;
             }
-            if (nvmtl_vk_image_read((nvk_queue *)rt->vk_queue, (nvk_image *)rt->vk_image,
-                                    hbuf, (size_t)rt->row_pitch_bytes) != 0) {
+            int rd = 0;
+            if (rt->array_len != 0u) {
+                for (uint32_t l = 0; l < layers; l++) {
+                    rd = nvmtl_vk_image_read_region_level_layer(
+                        (nvk_queue *)rt->vk_queue, (nvk_image *)rt->vk_image,
+                        (uint8_t *)hbuf + (size_t)l * slice_bytes,
+                        (size_t)rt->row_pitch_bytes, 0, 0, rt->width, rt->height, 0, l);
+                    if (rd != 0) break;
+                }
+            } else {
+                rd = nvmtl_vk_image_read((nvk_queue *)rt->vk_queue, (nvk_image *)rt->vk_image,
+                                         hbuf, (size_t)rt->row_pitch_bytes);
+            }
+            if (rd != 0) {
                 free(hbuf);
                 fail_why = NVMTL_NATIVE_FALLBACK_TEXTURE;
                 break;
             }
             const int is_write = ((tex_write_mask >> t) & 1u) != 0u;
+            if (rt->is_private) { n_private_tex++; cb_uses_p3 = 1; }
+            if (rt->array_len != 0u) cb_uses_p3 = 1;
             tex_map[t] = (int32_t)n_used;
             nvmtl_native_async_buffer *ab = &abufs[n_used++];
             memset(ab, 0, sizeof *ab);
@@ -7071,6 +7225,8 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
             ts->vk_queue = rt->vk_queue;
             ts->metal_tex = (void *)CFRetain((CFTypeRef)rt->metal_tex);
             ts->row_pitch_bytes = rt->row_pitch_bytes;
+            ts->array_len = rt->array_len;
+            ts->slice_bytes = slice_bytes;
             ts->writeback = is_write;
         }
         if (fail_why != NVMTL_NATIVE_OK) {
@@ -7194,10 +7350,29 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
             ad->air_layout = pl->air;
             ad->need_barrier = rec->disp[i].need_barrier;
             ad->same_pipeline = rec->disp[i].same_pipeline;
+            if (p3_on && pl->air.has_textures) {
+                for (uint32_t k = 0; k < pl->air.n_tex_slots && k < NVMTL_NATIVE_ASYNC_AIR_MAX_TEX_SLOTS; k++) {
+                    const nvmtl_native_async_air_tex_slot *ts = &pl->air.tex_slots[k];
+                    if ((ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D ||
+                         ts->kind == NVMTL_NATIVE_ASYNC_AIR_TEX_KIND_TEXTURE_2D_ARRAY) &&
+                        ts->access_write != 0u) {
+                        const uint32_t mi = ts->metal_index;
+                        if (mi >= NVMTL_DRV_NATIVE_MAX_TEX || !rec->tex[mi].writable) {
+                            nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_UAV_READ_ONLY);
+                            built = 0;
+                            break;
+                        }
+                        ad->p3_uav_store = 1;
+                        ad->p3_uav_trailing_flush = 1;
+                        cb_uses_p3 = 1;
+                    }
+                }
+            }
             if (rec->disp[i].p2_lds_enable) {
                 ad->p2_lds_enable = 1;
                 ad->p2_static_lds_bytes = c->lds_bytes;
                 ad->p2_lds_state = rec->disp[i].p2_lds;
+                if (p3_on) cb_uses_p3 = 1;
             }
         }
     } else {
@@ -7233,13 +7408,26 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                     if (!((p->native_set0_tex_mask >> t) & 1u)) continue;
                     if (tex_map[t] < 0 || ne >= NVMTL_SET0_MIXED_MAX_ENTRIES) { built = 0; break; }
                     const nvmtl_drv_native_texture *rt = &rec->tex[t];
+                    const int is_arr = ((p->native_set0_tex_array_mask >> t) & 1u) != 0u;
+                    if (is_arr) {
+                        if (!p3_on || rt->array_len == 0u) {
+                            if (p3_on) nvmtl_native_p3_live_stats_note_reject(NVMTL_NATIVE_P3_REJECT_UAV_TYPE);
+                            built = 0;
+                            break;
+                        }
+                        cb_uses_p3 = 1;
+                    } else if (rt->array_len != 0u) {
+                        built = 0;
+                        break;
+                    }
                     nvmtl_native_async_set0_entry *e = &ad->set0_entries[ne++];
                     e->binding = NVMTL_ABI_TEX_BINDING_BASE + t;
-                    e->kind = NVMTL_SET0_DESC_SAMPLED_IMAGE;
+                    e->kind = is_arr ? NVMTL_SET0_DESC_SAMPLED_IMAGE_ARRAY : NVMTL_SET0_DESC_SAMPLED_IMAGE;
                     e->buffer_index = (uint32_t)tex_map[t];
                     e->tex_format = rt->format;
                     e->tex_width = rt->width;
                     e->tex_height = rt->height;
+                    e->tex_array_len = is_arr ? rt->array_len : 0u;
                     e->tex_row_pitch = rt->row_pitch_bytes;
                 }
                 for (uint32_t s = 0u; s < NVMTL_DRV_NATIVE_MAX_SAMPS && built; s++) {
@@ -7255,14 +7443,20 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                     if (!((p->native_set0_stex_mask >> t) & 1u)) continue;
                     if (tex_map[t] < 0 || ne >= NVMTL_SET0_MIXED_MAX_ENTRIES) { built = 0; break; }
                     const nvmtl_drv_native_texture *rt = &rec->tex[t];
+                    const int is_arr = ((p->native_set0_stex_array_mask >> t) & 1u) != 0u;
+                    nvmtl_native_p3_reject uav_rej = NVMTL_NATIVE_P3_REJECT_NONE;
                     nvmtl_native_async_set0_entry *e = &ad->set0_entries[ne++];
-                    e->binding = NVMTL_ABI_STEX_BINDING_NUMBER + t;
-                    e->kind = NVMTL_SET0_DESC_STORAGE_IMAGE;
-                    e->buffer_index = (uint32_t)tex_map[t];
-                    e->tex_format = rt->format;
-                    e->tex_width = rt->width;
-                    e->tex_height = rt->height;
-                    e->tex_row_pitch = rt->row_pitch_bytes;
+                    if (!nvmtl_native_p3_populate_uav_entry(e, ad,
+                                                            NVMTL_ABI_STEX_BINDING_NUMBER + t,
+                                                            (uint32_t)tex_map[t],
+                                                            rt->format, rt->width, rt->height,
+                                                            rt->array_len, rt->row_pitch_bytes,
+                                                            is_arr, rt->writable, p3_on, &uav_rej)) {
+                        if (p3_on) nvmtl_native_p3_live_stats_note_reject(uav_rej);
+                        built = 0;
+                        break;
+                    }
+                    if (p3_on) cb_uses_p3 = 1;
                 }
                 ad->n_set0_entries = ne;
                 if (ne == 0u) built = 0;
@@ -7316,7 +7510,9 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                 ad->p2_lds_enable = 1;
                 ad->p2_static_lds_bytes = v->lds_bytes;
                 ad->p2_lds_state = rec->disp[i].p2_lds;
+                if (p3_on) cb_uses_p3 = 1;
             }
+            if (p3_on && rec->disp[i].indirect) cb_uses_p3 = 1;
         }
     }
     if (!built) {
@@ -7409,7 +7605,13 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
     desc.user = ctx;
 
     uint64_t seqno = 0;
-    const nvmtl_pm4_status st = nvmtl_native_async_submit(g_native_async, &desc, &seqno);
+    nvmtl_native_p3_reject p3_rej = NVMTL_NATIVE_P3_REJECT_NONE;
+    nvmtl_native_p3_submit_summary p3_sum;
+    memset(&p3_sum, 0, sizeof p3_sum);
+    const int route_p3 = (p3_on && cb_uses_p3) ? 1 : 0;
+    const nvmtl_pm4_status st = route_p3
+        ? nvmtl_native_p3_async_submit(g_native_async, &desc, n_private_bufs, &p3_rej, &p3_sum, &seqno)
+        : nvmtl_native_async_submit(g_native_async, &desc, &seqno);
     if (st != NVMTL_PM4_OK) {
         nvmtl_native_async_stats after;
         nvmtl_native_async_stats_get(g_native_async, &after);
@@ -7446,6 +7648,14 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
         pthread_mutex_unlock(&g_native_drv_events_lock);
     }
     if (use_air) nvmtl_air_nir_note_dispatch(rec->n_disp);
+    if (route_p3) {
+        nvmtl_native_compute_stats_note_p3(&g_compute_backend_stats,
+                                           p3_sum.p3_dispatches,
+                                           n_private_bufs,
+                                           p3_sum.uav_2d_array_dispatches,
+                                           p3_sum.trailing_flushes);
+        if (n_private_tex) nvmtl_native_p3_live_stats_note_private_tex(n_private_tex);
+    }
     for (uint32_t i = 0; i < rec->n_disp; i++) {
         nvmtl_compute_backend_stats_note(&g_compute_backend_stats, NVMTL_NATIVE_OK);
         if (rec->disp[i].indirect)

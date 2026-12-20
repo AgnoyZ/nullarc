@@ -64,9 +64,10 @@ typedef struct {
     const void *native_host;
     uint64_t    native_va;
     uint32_t    native_handle;
+    int         is_private; /* P3 opt-in (Item 197): 1 when backed by bounded MTLStorageModePrivate VMID B BO */
 } nvmtl_drv_native_buffer;
 
-/* P2 / Phase 12: one bound plain 2D (or opt-in 2D-array) 1-mip 1-sample texture recorded at Metal index 0..31.
+/* P2 / Phase 12 / P3: one bound plain 2D (or opt-in 2D-array) 1-mip 1-sample texture recorded at Metal index 0..31.
  * `vk_image` / `vk_queue` point to the live nvk_image / nvk_queue for CPU staging read/write across the RADV
  * optimal-tiled image; `metal_tex` is the opaque NVMTLTexture* retained during native flight so storage writes
  * can drain safely on retirement. `array_len` is 0 for plain 2D and 1..8192 layers for MTLTextureType2DArray. */
@@ -80,6 +81,8 @@ typedef struct {
     uint32_t               array_len;       /* 0 = plain 2D; 1..8192 = 2D-array layers */
     uint32_t               row_pitch_bytes; /* 256B-aligned linear row pitch */
     int                    bound;
+    int                    writable;        /* P3: 1 when texture has MTLTextureUsageShaderWrite + storage view */
+    int                    is_private;      /* P3: 1 when texture storageMode == MTLStorageModePrivate */
 } nvmtl_drv_native_texture;
 
 /* P2: one bound eligible simple sampler recorded at Metal index 0..15. */
@@ -166,11 +169,24 @@ void nvmtl_vk_native_rec_note_buffer(nvmtl_drv_native_rec *rec, uint32_t binding
                                      void *native_buf, const void *native_host, uint64_t native_va,
                                      uint32_t native_handle);
 
+/* P3 opt-in (Item 197): record a buffer with explicit Private-storage flag (`is_private = 1` admitted only
+ * when NVMTL_COMPUTE_P3=1 + valid VMID B VA/handle/host/bounds). */
+void nvmtl_vk_native_rec_note_buffer_p3(nvmtl_drv_native_rec *rec, uint32_t binding, const void *host,
+                                        size_t size, uint64_t vmid_a,
+                                        void *native_buf, const void *native_host, uint64_t native_va,
+                                        uint32_t native_handle, int is_private);
+
 /* P2: record a plain 2D non-array 1-mip 1-sample texture bound at Metal texture index `binding` (0..31).
  * Any invalid/unsupported dimension, format, pitch, or mid-CB rebind latches NVMTL_NATIVE_FALLBACK_TEXTURE. */
 void nvmtl_vk_native_rec_note_texture(nvmtl_drv_native_rec *rec, uint32_t binding,
                                       void *vk_image, void *vk_queue, void *metal_tex,
                                       nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height);
+
+/* P3 opt-in (Item 197): record a 2D or 2D-Array texture with explicit writable & Private-storage flags. */
+void nvmtl_vk_native_rec_note_texture_p3(nvmtl_drv_native_rec *rec, uint32_t binding,
+                                         void *vk_image, void *vk_queue, void *metal_tex,
+                                         nvmtl_gfx11_tex_format format, uint32_t width, uint32_t height,
+                                         int writable, int is_private);
 
 /* P2: record an eligible simple sampler bound at Metal sampler index `binding` (0..15).
  * Any unsupported mode (comparison, aniso > 1, custom border, mid-CB rebind) latches NVMTL_NATIVE_FALLBACK_TEXTURE. */
@@ -183,6 +199,15 @@ void nvmtl_vk_native_rec_note_sampler(nvmtl_drv_native_rec *rec, uint32_t bindin
  * Returns an opaque nvmtl_native_buf * or NULL (not opt-in, not eligible, or the transport refused). The RADV
  * copy is untouched and remains the RADV fallback. Never called on the default radv path. */
 void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size);
+
+/* P3 opt-in (Item 197): allocate a persistent VMID B BO for one plain bounded MTLStorageModePrivate buffer
+ * (<= NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES) ONLY when nvmtl_vk_native_p3_optin_process() == 1.
+ * Returns NULL when P3 is off, ineligible, or allocation fails. */
+void *nvmtl_vk_native_buf_create_private(void *owner, void *radv_map, size_t size);
+
+/* 1 when the native buffer's VMID A <-> VMID B coherency is intact (always 1 for Shared; for Private,
+ * becomes 0 fail-closed if a RADV boundary occurred without a CPU-mappable RADV backing). */
+int nvmtl_vk_native_buf_is_coherent(void *nb);
 
 /* Immutable properties of the VMID B BO. The host map is also what -[MTLBuffer contents] returns. */
 void     *nvmtl_vk_native_buf_host(void *nb);
