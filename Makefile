@@ -64,7 +64,8 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_smcphx \
         $(TEST_BIN_DIR)/test_native_device_cmdsched \
         $(TEST_BIN_DIR)/test_native_icb_query \
-        $(TEST_BIN_DIR)/test_native_core_runtime
+        $(TEST_BIN_DIR)/test_native_core_runtime \
+        $(TEST_BIN_DIR)/test_native_argbuf_funcconst
 
 .PHONY: all test clean kext fixtures
 
@@ -2942,3 +2943,23 @@ $(TEST_BIN_DIR)/test_native_core_runtime: tests/test_native_core_runtime.c \
 test-native-core-runtime: $(TEST_BIN_DIR)/test_native_core_runtime
 	$(TEST_BIN_DIR)/test_native_core_runtime
 # ---- End Item 189 (P8-4) ----
+
+# ---- Item 188 (P8-3): Native Metal Argument Buffers (Tier 1/2) & Function Constants (offline only) ----
+$(TEST_BIN_DIR)/test_native_argbuf_funcconst: tests/test_native_argbuf_funcconst.c \
+        src/nmplugin/nvmtl_native_argbuf.h src/nmplugin/nvmtl_native_argbuf.c \
+        src/nmplugin/nvmtl_native_funcconst.h src/nmplugin/nvmtl_native_funcconst.c \
+        src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_argbuf.c \
+	    src/nmplugin/nvmtl_native_funcconst.c \
+	    src/nmplugin/nvmtl_native_isa_cache.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c -lm -lpthread -o $@
+
+.PHONY: test-native-argbuf-funcconst
+test-native-argbuf-funcconst: $(TEST_BIN_DIR)/test_native_argbuf_funcconst
+	$(TEST_BIN_DIR)/test_native_argbuf_funcconst
+# ---- End Item 188 (P8-3) ----
