@@ -2948,6 +2948,20 @@ test-v080-release-automation: test-wave6-staging
 	@echo "test-v080-release-automation: OK (v0.8.0 release + Wave 6 Final bench/compat/staging offline gates)"
 # ---- End v0.8.0 Release Pipeline & Wave 6 Final Acceptance Automation ----
 
+# ---- Wave 7 / v0.9.0 Staging Verifier & Release Bundle Gates (Wave 7C / P13-E, 100% offline) ----
+.PHONY: test-wave7-staging test-v090-release-automation
+test-wave7-staging:
+	nice -n 15 python3 -B -m unittest -v tests/test_wave7_staging.py
+	nice -n 15 python3 -B tools/release/verify_wave7_staging.py --self-test --json >/dev/null
+	@echo "test-wave7-staging: OK (offline Wave 7 staging/rollback dry-run verifier + self-test, zero live mutations)"
+
+test-v090-release-automation: test-wave7-staging
+	nice -n 15 python3 -B -m unittest -v tests/test_build_release_bundle.py
+	nice -n 15 python3 -B tools/build_release_bundle.py --version v0.9.0 --synthetic-fixture --dry-run --json >/dev/null
+	nice -n 15 python3 -B tools/build_release_bundle.py --synthetic-fixture --dry-run --json >/dev/null
+	@echo "test-v090-release-automation: OK (v0.9.0 release profile + Wave 7 staging/docs offline gates)"
+# ---- End Wave 7 / v0.9.0 Staging Verifier & Release Bundle Gates ----
+
 # ---- Unified Offline CI Gate & Read-Only Host Health Check (Item 176, strictly offline / read-only) ----
 .PHONY: test-health-and-ci offline-ci offline-ci-dry-run health-check
 test-health-and-ci:

@@ -21,13 +21,6 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
     registration and opt-out gates stay in place ([report](docs/VCN-AV1-VP9-AND-BENCH-REPORT.md)).
   - B-frame encode is audited and deferred; the encoder remains IPPP-only until the Mesa/VCN 4.0.2 deltas and VT reorder queue semantics can be verified on hardware ([docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md](docs/VCN-402-AV1-VP9-ENC-ENHANCEMENTS.md)).
 
-### [KI-05] `phxdebug=1` boot-arg still required by boot-time `mesboot`
-- **Status**: In progress (Item #77 Stage 1+2 offline complete; live acceptance pending owner approval).
-- **Detail**: Even with strict AMFI enabled via `NMTrust.kext`, userspace `mesboot` initializes KIQ/MES at boot via `PhxDebugClient` selectors (`102`, `108–112`), which require both UID 0 and `phxdebug=1`. Do **not** remove `phxdebug=1` from OpenCore `boot-args` until MES bring-up moves in-kernel or uses a dedicated one-shot boot selector. Any `boot-args` edit on a v2-sealed host requires updating `boot_args_sha256` in both startup configs (see [docs/INSTALL.md](docs/INSTALL.md)).
-- **Stage 1 (offline, done)**: selector 128 `PHXN_SEL_BOOT_BRINGUP` (`PhxNativeABI.h`, `PhxV2Tables.h`, `PhxNativeClient`, `PhxBringupService`) is root-only, boot-latched and independent of `phxdebug=1`; it runs the exact `mesboot.c` sequence from pure core/ code (`src/phxbringup/core/ip/mes11_bootstrap.{h,cpp}`) and adopts both queues. `tools/phxctl/phx_boot_bringup.c` and `tools/phx_v2_startup.py --in-kernel-boot` drive it; `--no-phxdebug-plan` prints the boot-args + reseal edit. See [docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md](docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md).
-- **Stage 2 (offline, done)**: selector 129 `PHXN_SEL_BOOT_FW_STAGE` (`PhxNativeABI.h`, `PhxV2Tables.h`, `PhxNativeClient`, `PhxBringupService`) is root-only, boot-latched and independent of `phxdebug=1`; its pure core state machine (`src/phxbringup/core/ip/fw_stage_bootstrap.{h,cpp}`) replaces `bringup5.sh` with the fixed TOC + 17-entry table, `PRELUDE`, per-entry `LOAD_ENTRY`, `FINALIZE` and read-only `STATUS`, refusing every mutating op after `Done`/`Failed` with zero IO. `tools/phxctl/phx_boot_bringup.c` adds `stage-fw --fw-dir` (validates regular files/sizes before I/O) and `fw-status`; `tools/phx_v2_startup.py` runs `stage-fw` before `boot` and `claim` on the in-kernel path, never invoking `bringup5.sh`/`full.sh`/`mesboot`/`phxctl`, and `--no-phxdebug-plan` prints both selectors' steps, exact boot-args without `phxdebug=1`, both startup-config reseal commands and rollback steps. The boot-path audit (`docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md`) confirms the launchd scripts have no debug-selector dependency; `PHX_SDMA_UNHALT` defaults off/no unhalt and the historical `MESBOOT_SDMA=1` opt-in is legacy debug.
-- **Still required before removing `phxdebug=1`**: owner-approved live deployment: install `phx_boot_bringup` + fixed firmware, verify selectors 129 then 128 and `phx_boot_bringup status`, apply the resealed OpenCore boot-args edit and startup config digests together, and retain the documented rollback. Offline tests never authorize a hardware acceptance claim.
-
 ### [KI-06] Upstream translator-blocked Metal paths (Vertex Amplification & MPSGraph)
 - **Status**: `BLOCKED_BY_UPSTREAM_TRANSLATOR` (P2), narrowed by Item 76.
 - **Detail**:
@@ -45,10 +38,11 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 
 ---
 
-## 2. Resolved After `v0.4.0` (PR #24–#33)
+## 2. Resolved After `v0.4.0` (PR #24+, through `v0.8.0`)
 
 | Item | Resolution |
 |---|---|
+| **KI-05** `phxdebug=1` boot-arg removal & in-kernel boot | **Resolved and live-verified since Wave 3 / `v0.7.0`, re-verified in `v0.8.0`:** `PhxBringup` v2 boots zero-`phxdebug=1` via in-kernel selectors 128 `PHXN_SEL_BOOT_BRINGUP` (MES/KIQ/GART/queue bring-up + claim) and 129 `PHXN_SEL_BOOT_FW_STAGE` (bounded PSP firmware staging replacing `bringup5.sh`), with host baseline `phx-build=36`, `phx-boot-state=2`, `phx-startup=31`, `phx-debug=No`. `phxdebug=1` remains required only for legacy `mesboot` hosts and must stay synchronized with sealed `boot_args_sha256` startup configs. See [docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md](docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md) and [docs/RELEASE-v0.8.0.md](docs/RELEASE-v0.8.0.md). |
 | **KI-01** Installer `v0.4.0` strict-AMFI/daemon/OTA gap | PR #24: unified installer preserves and regenerates `NMTrustList.kext` in AuxKC, version-controls all v0.4.0 launchd plists/scripts, preserves existing AuxKC kexts, and adds sealed-snapshot OTA `PhxGPU` recovery (`restore-phxgpu`). |
 | **KI-02** `debug.phx_vram_used_bytes` reported `0` | PR #27: `BoTable`/`UmaPool` byte deltas forward to `PhxTelemetryTracker` and per-PID telemetry; shared IOSurface BOs are accounted once; fixed and live verified. |
 | **KI-09** macOS OTA updates could wipe `PhxGPU` | PR #24: OTA snapshot + atomic `restore-phxgpu` recovery validates signatures, repairs GPUBundles aliases and the `nvrm610.conf` hardlink, and cross-checks CDHashes. |
