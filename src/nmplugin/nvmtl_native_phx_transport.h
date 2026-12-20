@@ -327,6 +327,23 @@ void nvmtl_phx_transport_config_init(nvmtl_phx_transport_config *cfg, nvmtl_phx_
  * and returns a negative status. */
 nvmtl_native_status nvmtl_phx_transport_create(const nvmtl_phx_transport_config *cfg,
                                                nvmtl_phx_transport **out_tr);
+
+/* Creates a borrowed-connection transport over an injectable iokit vtable whose open_service returns an
+ * already-open PhxBringup ('N48N') io_connect_t. Performs HELLO (with SURFSHARE) + QUERYINFO ABI 1.12 /
+ * build 36 validation, skips CTX allocation, and never closes the borrowed connection on destroy (only
+ * releases BOs imported/allocated through this transport). If va_low_base_override == 0, places BOs in
+ * the upper half of [va_low_first, va_low_last] to stay disjoint from the owner's low-window allocator. */
+nvmtl_native_status nvmtl_phx_transport_create_borrowed_with_ops(const nvmtl_phx_transport_config *cfg,
+                                                                 uint64_t va_low_base_override,
+                                                                 nvmtl_phx_transport **out_tr);
+
+/* System-IOKit convenience wrapper for borrowing an already-open PhxBringup ('N48N') connection owned by
+ * the native driver. Gated behind BOTH allow_system_iokit == 1 AND nvmtl_phx_iokit_system_is_enabled(). */
+nvmtl_native_status nvmtl_phx_transport_create_borrowed(uint64_t borrowed_conn,
+                                                        uint64_t va_low_base_override,
+                                                        int allow_system_iokit,
+                                                        nvmtl_phx_transport **out_tr);
+
 /* Releases all still-live BOs (when not quarantined), frees the two contexts, closes the connection, and frees
  * the transport. Safe on NULL. */
 void nvmtl_phx_transport_destroy(nvmtl_phx_transport *tr);
@@ -352,6 +369,10 @@ nvmtl_native_status nvmtl_phx_transport_verify_abi(nvmtl_phx_transport *tr,
 nvmtl_native_status nvmtl_phx_transport_register_surface_cookie(nvmtl_phx_transport *tr,
                                                                 uint32_t surface_id, uint32_t plane,
                                                                 uint64_t cookie);
+
+/* Removes a previously registered selector-23 share cookie for (surface_id, plane). Safe if absent. */
+nvmtl_native_status nvmtl_phx_transport_unregister_surface_cookie(nvmtl_phx_transport *tr,
+                                                                  uint32_t surface_id, uint32_t plane);
 
 void nvmtl_phx_transport_get_stats(const nvmtl_phx_transport *tr, nvmtl_phx_transport_stats *out_stats);
 int  nvmtl_phx_transport_is_quarantined(const nvmtl_phx_transport *tr);

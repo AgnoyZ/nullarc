@@ -31,6 +31,7 @@
 
 #include "nvmtl_native_render_g1_plan.h"
 #include "nvmtl_native_render_g1_exec.h"
+#include "nvmtl_native_iosurface_vmidb.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +45,7 @@ extern "C" {
 #define NVMTL_G1_ENV_ALLOW_G1B       "NVMTL_RENDER_ALLOW_G1B"
 
 #define NVMTL_G1_RUNTIME_MAX_NATIVE_BUFS   32u
+#define NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES 32u
 #define NVMTL_G1_RUNTIME_MAX_PIPELINES     64u
 #define NVMTL_G1_RUNTIME_MAX_IB_DWORDS     16384u
 #define NVMTL_G1_RUNTIME_SET0_SLOT_BYTES   64u
@@ -312,12 +314,24 @@ int nvmtl_g1_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
                                             const nvmtl_g1_exec_ps_shader *ps,
                                             const char **err);
 
+/* ---- IOSurface -> VMID-B Import Cache Binding (Wave 7A / P10-3a) ----------------------------------------------- */
+
+/* Attach or detach the process-global IOSurface -> VMID-B import cache used by
+ * nvmtl_g1_runtime_capture_set_color0() and nvmtl_g1_runtime_capture_set_frag_texture().
+ * Default is NULL (fail-closed sanitization of synthetic linear IOSurface VAs to 0). */
+void nvmtl_g1_runtime_set_iosurface_vmidb_cache(nvmtl_iosurface_vmidb_cache *cache);
+nvmtl_iosurface_vmidb_cache *nvmtl_g1_runtime_get_iosurface_vmidb_cache(void);
+
 /* ---- Per-Encoder Metal Capture State (Offscreen G1a) ------------------------------------------------------------ */
 
 typedef struct nvmtl_g1_runtime_capture nvmtl_g1_runtime_capture;
 
 nvmtl_g1_runtime_capture *nvmtl_g1_runtime_capture_create(void);
 void nvmtl_g1_runtime_capture_destroy(nvmtl_g1_runtime_capture *cap);
+
+/* Optional per-capture IOSurface VMID-B cache override (takes precedence over process-global cache). */
+void nvmtl_g1_runtime_capture_set_iosurface_vmidb_cache(nvmtl_g1_runtime_capture *cap,
+                                                        nvmtl_iosurface_vmidb_cache *cache);
 
 void nvmtl_g1_runtime_capture_set_pass_info(nvmtl_g1_runtime_capture *cap,
                                             uint32_t color_attachment_count,
@@ -391,6 +405,26 @@ uint64_t nvmtl_g1_runtime_capture_ineligible_mask(const nvmtl_g1_runtime_capture
 uint32_t nvmtl_g1_runtime_capture_native_buf_count(const nvmtl_g1_runtime_capture *cap);
 int nvmtl_g1_runtime_capture_native_buf_at(const nvmtl_g1_runtime_capture *cap, uint32_t idx,
                                            void **native_buf, uint64_t *va, uint64_t *size);
+/* Inspect active refcounted IOSurface VMID-B leases pinned by this capture (so async submits can
+ * retain them across GPU flight and release them on EOP completion). */
+uint32_t nvmtl_g1_runtime_capture_iosurface_lease_count(const nvmtl_g1_runtime_capture *cap);
+int nvmtl_g1_runtime_capture_iosurface_lease_at(const nvmtl_g1_runtime_capture *cap, uint32_t idx,
+                                                nvmtl_iosurface_vmidb_cache **cache_out,
+                                                nvmtl_iosurface_vmidb_lease *lease_out);
+
+/* Inspect color attachment 0 geometry/load-action and redirect its VMID-B VA onto an isolated
+ * shadow-diff render target BO (only succeeds when color0 already has a valid nonzero VMID-B VA). */
+int nvmtl_g1_runtime_capture_color0_info(const nvmtl_g1_runtime_capture *cap,
+                                         uint32_t *width_out,
+                                         uint32_t *height_out,
+                                         uint32_t *row_pitch_out,
+                                         uint64_t *alloc_bytes_out,
+                                         nvmtl_g1_pixel_format *fmt_out,
+                                         nvmtl_g1_load_action *load_action_out,
+                                         uint64_t *vmid_b_va_out);
+int nvmtl_g1_runtime_capture_override_color0_va(nvmtl_g1_runtime_capture *cap,
+                                                uint64_t shadow_gpu_va,
+                                                uint64_t shadow_bytes);
 /* Collect VMID A poison ranges (render target, sampled textures, bound buffers) for the submit.
  * Returns number of entries written, or -1 when more than max entries are required. */
 int nvmtl_g1_runtime_capture_poison(const nvmtl_g1_runtime_capture *cap,

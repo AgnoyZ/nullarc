@@ -47,7 +47,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 197 (Wave 7A / P10-1 Compute P3 live dispatch, Private
 # buffer & 2D-Array UAV routing in nvmtl_vk.c); descriptor refresh patch
 # applies cleanly with zero context drift.
-BASELINE_SHA256 = "32762713706ac6a70789403e125f9ff854c5c9b94f2cdb58a9dded49ab079101"
+# Re-pinned for Wave 7A / P10-3a (Item 198: IOSurface VMID-B selector-23 import
+# bridge + live G1/G2 shadow-diff commit hooks in nvmtl_vk.c);
+# tools/build34_refresh_descriptor.patch still applies cleanly with zero drift.
+BASELINE_SHA256 = "8e649cad28dc1a5b9f4e5289eff7e1487c83c01cc235d1d828a8f2a808f439f8"
 
 
 def function(text, signature):
