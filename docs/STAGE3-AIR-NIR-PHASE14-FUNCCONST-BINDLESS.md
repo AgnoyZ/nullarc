@@ -59,7 +59,7 @@ private paths. All builds, scans, and tests used `nice -n 15` and `-j2`.
 | **Loader C suite (ASan/UBSan)** | `test_air_nir_loader` | **649 checks** (Phase 13: 552; +Phase 14 tests) | — | **PASS** |
 | **Native compute C suite (ASan/UBSan)** | `test_native_compute_backend` | **4746 checks** (unchanged; zero regressions) | — | **PASS** |
 | **Dylib ABI & link boundary** | `nm -gU` exact 6 exported symbols; `otool -L` exact 3 system libs; `MAX_LABELS 8192` | **6 exported symbols**, **3 system libs**, `MAX_LABELS 8192` | **6 exported symbols**, **3 system libs**, `MAX_LABELS 8192` | **PASS** |
-| **Regression suites** | Phase 1–4B + Phase 7–14 + Graphics ABI v2 + 3D fixtures | **PASS** | **PASS** | **PASS** |
+| **Regression suites** | Phase 1–14 + Graphics ABI v2 + 3D fixtures | **PASS** | **PASS** | **PASS** |
 | **Privacy audit** | `python3 .github/scripts/privacy_audit.py --diff origin/main` | **0 violations** | **0 violations** | **PASS** |
 | **Hardware safety** | 0 GPU submissions, 0 live mutations | 0 GPU submissions; strictly offline | 0 GPU submissions; strictly offline | **PASS** |
 
@@ -210,7 +210,9 @@ both trees.
 - Exact **3 linked system libraries**: `/usr/lib/libc++.1.dylib`, `/usr/lib/libSystem.B.dylib`,
   `/usr/lib/libz.1.dylib`.
 - `MAX_LABELS 8192`; `AIR_NIR_MAX_STAGE_OUTPUTS 32`; `kKextBuild = 36` (`src/phxbringup/v2/PhxV2Tables.h`
-  untouched); legacy `src/phxbringup/PhxBringup.cpp` untouched; zero edits outside the allowed Phase 14 file scope.
+  untouched); legacy `src/phxbringup/PhxBringup.cpp` untouched; Phase 14 edits stay inside its allowed file scope
+  plus the follow-up stale golden-ISA pin updates in `tests/test_stage3_phase5.py` and
+  `tests/test_stage3_phase6.py` (§6); no live system/tree files changed.
 
 ---
 
@@ -240,10 +242,10 @@ Test coverage:
   the same struct GEP chain (the `<8 x float>` field and `0xH` literal are retained). Phase 8's
   wide-vector-as-scratch-blob lowering had made the Phase 4A/4B live-probe dry-run fail on `parser_shapes`
   (`scratch_bytes_per_wave=1024` vs expected `0`); the fixture now compiles to 44 instructions with `scratch=0`,
-  so the Phase 1–4B live-probe dry-run suites pass on both trees. Two pre-existing stale golden-ISA assertions in
-  `test_stage3_phase5.py` (`simdgroup_reduce.ll` 62 vs pinned 64 instructions) and `test_stage3_phase6.py`
-  (`matmul_128_f32.ll` 396 vs pinned 404 bytes / 99 vs 101 instructions) reproduce on the unmodified baseline and
-  are left untouched (outside this increment's file scope).
+  so all Phase 1–14 Python suites pass on both trees. The two stale golden-ISA pins in `test_stage3_phase5.py`
+  (`simdgroup_reduce.ll` 64 -> 62 code dwords) and `test_stage3_phase6.py` (`matmul_128_f32.ll` 404/101 ->
+  396/99 code dwords) were traced to Phase 8's optimization passes (not Phase 14), verified semantically
+  equivalent, and updated (§6).
 - `Makefile`: additive `check-stage3-air-nir-phase14`, `test-stage3-phase14`, and
   `stage3-air-nir-phase14-dry-run` (skips cleanly when `MESA_DIR`/`MESA_BUILD` unset, never passes `--live`); wired
   into the default `test:` target and `check-stage3-air-nir-phase13`.
@@ -257,16 +259,55 @@ Run on both Mesa-min trees (`MESA_DIR=<mesa-min>`, `MESA_BUILD=$MESA_DIR/build` 
 
 ```sh
 make stage3-air-nir-phase14-dry-run MESA_DIR= MESA_BUILD=   # skips cleanly (exit 0)
-python3 -B tests/test_stage3_phase14_funcconst_bindless.py
-python3 -B tests/test_stage3_phase7.py
-python3 -B tests/test_stage3_phase8.py
-python3 -B tests/test_stage3_phase9_graphics.py
-python3 -B tests/test_stage3_graphics_abi_v2.py
-python3 -B tests/test_stage3_phase10_tex_cov.py
-python3 -B tests/test_stage3_phase11_tex85_gfx.py
-python3 -B tests/test_stage3_phase12_gfx_tex2darray.py
-python3 -B tests/test_stage3_phase13_tex3d_cube.py
-python3 -B tests/test_stage3_phase14_funcconst_bindless.py
-python3 -B tests/test_stage3_3d_fixtures.py
+for t in tests/test_stage3_air_nir_poc.py tests/test_stage3_phase1.py tests/test_stage3_phase2.py \
+         tests/test_stage3_phase3.py tests/test_stage3_phase4a.py tests/test_stage3_phase4b.py \
+         tests/test_stage3_phase5.py tests/test_stage3_phase6.py tests/test_stage3_phase7.py \
+         tests/test_stage3_phase8.py tests/test_stage3_phase9_graphics.py \
+         tests/test_stage3_3d_fixtures.py tests/test_stage3_graphics_abi_v2.py \
+         tests/test_stage3_phase10_tex_cov.py tests/test_stage3_phase11_tex85_gfx.py \
+         tests/test_stage3_phase12_gfx_tex2darray.py tests/test_stage3_phase13_tex3d_cube.py \
+         tests/test_stage3_phase14_funcconst_bindless.py; do python3 -B "$t" || exit 1; done
+python3 tools/nullarc_offline_ci.py --group stage3-air-nir    # 100% PASS
 python3 .github/scripts/privacy_audit.py --diff origin/main  # 0 violations
 ```
+
+---
+
+## 6. Stale Phase 5/6 golden-ISA reconciliation (follow-up)
+
+`tests/test_stage3_phase5.py` (`simdgroup_reduce.ll`) and `tests/test_stage3_phase6.py` (`matmul_128_f32.ll`)
+pinned GFX11 code-dword counts from the Phase 5/6 compilers. Rebuilding the unmodified `origin/main` baseline
+(`8768d63`, identical `tools/stage3_air_nir_poc` sources to `5a8ebac`) reproduces the current numbers exactly
+(`62` dwords / `248` bytes and `99` dwords / `396` bytes), so the delta is **not** from Phase 14: Phase 14's
+lowered function NIR body and GFX11 ISA are byte-identical to baseline on both fixtures (only the unused
+`flrp_lowered: true` NIR header flag is dropped when the no-op `nir_lower_flrp` pre-scan skips a shader with no
+`flrp` instruction). Bisecting historical tool builds (`4b0cdd8`: 64 DW; `7361cfb`: 101 DW; `4d9602f`: still 64/101;
+`b0e085c` Phase 8: 62/99) locates the shrink in Phase 8's `air_nir_lower` cleanup passes
+(`nir_opt_constant_folding` / `nir_opt_copy_prop` / `nir_opt_algebraic` / `nir_lower_flrp` /
+`nir_lower_alu_width` / `nir_opt_dce`).
+
+Exact ACO `print_program` delta (historical vs current, both Wave32, same VGPR/SGPR/LDS/scratch and
+`rsrc1/2/3` words):
+
+- `simdgroup_reduce.ll` (48 vs 48 ACO ops; **64 -> 62 code dwords**, `exec_size 256 -> 248`):
+  - `v_add3_u32 %v, %s, 0` -> `v_add_u32 %s, %v` (redundant zero add folded out; 2-dword VOP3 -> 1-dword VOP2).
+  - `v_lshl_add_u32 (is16bit)%v, 2, 0` -> `v_lshlrev_b32 2, (is16bit)%v` (zero add folded out; 2-dword VOP3 -> 1-dword VOP2).
+  - Semantics preserved: global load, `ds_write_b32`, `s_barrier`, `ds_read_b32`, subgroup reduction and
+    `global_store_dword` are unchanged; `lds=256`, `vgprs=64`, `sgprs=108`, `user_sgpr=5`, `scratch=0`,
+    `rsrc=002C0007/0001008A/00000040`, `ib_dwords=83`, `ib_checks_ok=1`.
+- `matmul_128_f32.ll` (76 -> 72 printed ACO lines incl. dual encodings; **404 -> 396 bytes / 101 -> 99 code dwords**,
+  `exec_size 404 -> 396`):
+  - Removes both `v_add_u32 0, %v` dead zero adds (from `iadd 0, u2u32(pack_64(...))` shared-address math in BB0
+    and BB2), and folds scalar moves/offset adds into `v_dual_mov_b32` / `v_lshl_add_u32` / `v_add_lshl_u32` /
+    `v_dual_add_nc_u32 0x400` pairs (same address values; no carry/stride term dropped).
+  - Semantics preserved: both `global_load_dword`s, both `ds_write_b32`s, both `s_barrier`s, both `ds_read_b32`s,
+    outer/inner loop updates and `global_store_dword` are unchanged; `lds=2048`, `vgprs=32`, `sgprs=108`,
+    `user_sgpr=6`, `scratch=0`, `rsrc=002C0003/0002098C/00000050` (2-D Y axes intact), `ib_dwords=86`,
+    `ib_checks_ok=1`.
+
+Updated pinned assertions:
+- `tests/test_stage3_phase5.py`: `simdgroup_reduce.ll` `instructions` `64 -> 62` (38/38 PASS both trees).
+- `tests/test_stage3_phase6.py`: `matmul_128_f32.ll` `isa_bytes` `404 -> 396`, `instructions` `101 -> 99`
+  (20/20 PASS both trees).
+- Historical Phase 5/6 docs retain their original as-committed 64/404 measurements; this section records the
+  Phase 8 optimization delta that the Phase 5/6 integration assertions had not been updated for.
