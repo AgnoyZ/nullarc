@@ -2172,6 +2172,34 @@ nvmtl_native_bus_status nvmtl_native_bus_pipeline_resolve(nvmtl_native_bus *bus,
     return NVMTL_NATIVE_BUS_OK;
 }
 
+nvmtl_native_bus_status nvmtl_native_bus_funcconst_specialize(nvmtl_native_bus *bus,
+                                                              const nvmtl_isa_entry_meta_t *base_meta,
+                                                              const nvmtl_funcconst_table_t *fc,
+                                                              nvmtl_isa_entry_meta_t *out_specialized_meta,
+                                                              nvmtl_isa_cache_key_t *out_key,
+                                                              nvmtl_native_bus_decision *out_decision)
+{
+    const char *op = "funcconst.specialize";
+    if (out_specialized_meta) memset(out_specialized_meta, 0, sizeof(*out_specialized_meta));
+    if (out_key) memset(out_key, 0, sizeof(*out_key));
+    if (!bus || !base_meta || !fc || !out_specialized_meta || !out_key) {
+        return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_INVALID,
+                                 NVMTL_NATIVE_REASON_INVALID_ARG, 0, out_decision);
+    }
+    if (bus_reject_quarantined(bus, op, out_decision))
+        return NVMTL_NATIVE_BUS_ERR_QUARANTINED;
+
+    nvmtl_funcconst_status_t fcst =
+        nvmtl_funcconst_compute_isa_key(fc, base_meta, out_specialized_meta, out_key);
+    if (fcst != NVMTL_FUNCCONST_OK) {
+        return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_INVALID,
+                                 NVMTL_NATIVE_REASON_FUNCCONST_ERROR, (int32_t)fcst, out_decision);
+    }
+    bus->counters.bus_funcconst_specializations++;
+    bus_decide_ok(bus, op, out_decision);
+    return NVMTL_NATIVE_BUS_OK;
+}
+
 nvmtl_native_bus_status nvmtl_native_bus_pipeline_release(nvmtl_native_bus *bus,
                                                           uint64_t pipeline_handle,
                                                           nvmtl_native_bus_decision *out_decision)
@@ -3906,6 +3934,30 @@ static nvmtl_native_bus_objc_state g_nvmtl_objc_bus_state;
 static pthread_mutex_t g_nvmtl_objc_bus_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Default-OFF lock-free fast path read by ObjC hooks on every entry call. */
 static atomic_int g_nvmtl_objc_bus_enabled = 0;
+/* Production transport teardown hook, installed by nvmtl_native_metal_bus_objc.c. Kept as a
+ * function pointer so this translation unit never links against the PhxBringup transport. */
+static void (*g_nvmtl_objc_bus_teardown_hook)(void);
+/* Production diag augmentation hook (transport source, takeover, session counters). */
+static void (*g_nvmtl_objc_bus_diag_hook)(nvmtl_native_bus_objc_diag *out_diag);
+
+void nvmtl_native_bus_objc_set_teardown_hook(void (*fn)(void))
+{
+    g_nvmtl_objc_bus_teardown_hook = fn;
+}
+
+void nvmtl_native_bus_objc_set_diag_hook(void (*fn)(nvmtl_native_bus_objc_diag *))
+{
+    g_nvmtl_objc_bus_diag_hook = fn;
+}
+
+nvmtl_native_bus *nvmtl_native_bus_objc_bus_borrow(void)
+{
+    if (!nvmtl_native_bus_objc_is_enabled()) return NULL;
+    pthread_mutex_lock(&g_nvmtl_objc_bus_lock);
+    nvmtl_native_bus *bus = g_nvmtl_objc_bus_state.bus;
+    pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
+    return bus;
+}
 
 static int objc_transport_complete(const nvmtl_native_transport_ops *ops)
 {
@@ -3976,6 +4028,9 @@ void nvmtl_native_bus_objc_device_dealloc(void)
         }
         memset(&g_nvmtl_objc_bus_state, 0, sizeof(g_nvmtl_objc_bus_state));
         atomic_store_explicit(&g_nvmtl_objc_bus_enabled, 0, memory_order_release);
+        /* The bus (and every command buffer it owned) is gone; release the borrowed PhxBringup
+         * transport and the session metadata only now, so the transport outlived every bus BO free. */
+        if (g_nvmtl_objc_bus_teardown_hook) g_nvmtl_objc_bus_teardown_hook();
     }
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
 }
@@ -4075,6 +4130,8 @@ void nvmtl_native_bus_objc_get_diag(nvmtl_native_bus_objc_diag *out_diag)
     out_diag->shadow_diff = g_nvmtl_objc_bus_state.shadow_diff;
     out_diag->quarantined = (g_nvmtl_objc_bus_state.bus &&
                              nvmtl_native_bus_is_quarantined(g_nvmtl_objc_bus_state.bus)) ? 1 : 0;
+    out_diag->transport_source = (int)NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE;
+    out_diag->takeover_enabled = 0;
     out_diag->routing_calls = g_nvmtl_objc_bus_state.routing_calls;
     out_diag->routing_native_ok = g_nvmtl_objc_bus_state.routing_native_ok;
     out_diag->routing_fallbacks = g_nvmtl_objc_bus_state.routing_fallbacks;
@@ -4082,6 +4139,7 @@ void nvmtl_native_bus_objc_get_diag(nvmtl_native_bus_objc_diag *out_diag)
     memcpy(out_diag->cache_dir, g_nvmtl_objc_bus_state.cache_dir, sizeof(out_diag->cache_dir));
     out_diag->cache_dir[sizeof(out_diag->cache_dir) - 1] = '\0';
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
+    if (g_nvmtl_objc_bus_diag_hook) g_nvmtl_objc_bus_diag_hook(out_diag);
 }
 
 void nvmtl_native_bus_objc_get_telemetry(nvmtl_native_bus_objc_telemetry *out_telemetry)
