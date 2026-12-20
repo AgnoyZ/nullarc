@@ -4,6 +4,10 @@
 >
 > This draft is based on `origin/main` at `bf4e0100` (66 merged PRs, `#64`–`#129`, since `v0.7.0`,
 > superseding the earlier `9770450` / 56-PR `#64`–`#119` baseline).
+> **Superseded for final `v0.8.0` notes by [`RELEASE-v0.8.0.md`](RELEASE-v0.8.0.md)**, with the
+> Wave 6 Final r2 live acceptance archived in
+> [`WAVE6-FINAL-ACCEPTANCE-0642E840.md`](WAVE6-FINAL-ACCEPTANCE-0642E840.md); this file is retained as
+> the historical pre-Wave-6 pipeline baseline.
 > **No git tag has been created and no GitHub Release has been published.** Final `v0.8.0` packaging and
 > publication remain pending **Wave 6 Final live acceptance & packaging sign-off** by the project owner
 > (see [`WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md`](WAVE6-FINAL-ACCEPTANCE-RUNBOOK.md)). Nothing in this

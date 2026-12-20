@@ -194,9 +194,13 @@ class TestSandboxSafeServiceOpen(unittest.TestCase):
 
     def test_no_direct_phxbringup_open_literal_outside_audited_sites(self) -> None:
         # Literal IOServiceMatching("PhxBringup") remains only in:
-        #   - VCN transport read-only property lookups (never opened), and
-        #   - the legacy C++ probe header used only by tools/native_compute_probe.cpp.
-        # Every user-space IOServiceOpen path tries NMXAccel first.
+        #   - VCN transport read-only property lookups (never opened),
+        #   - the legacy C++ probe header used only by tools/native_compute_probe.cpp, and
+        #   - the audited direct PhxBringup kernel transport adapter
+        #     (src/nmplugin/nvmtl_native_phx_transport.c, Item 194 / P9-4): its system IOKit
+        #     table is gated behind an explicit opt-in (allow_system_iokit +
+        #     nvmtl_phx_iokit_system_set_enabled) and is not reachable from browser/VCN paths.
+        # Every other user-space IOServiceOpen path tries NMXAccel first.
         literal = 'IOServiceMatching("PhxBringup")'
         hits = set()
         for rel_dir in ("src/nmplugin", "src/vcn"):
@@ -209,6 +213,7 @@ class TestSandboxSafeServiceOpen(unittest.TestCase):
         self.assertEqual(
             hits,
             {
+                "src/nmplugin/nvmtl_native_phx_transport.c",
                 "src/nmplugin/nvmtl_pm4_phxn_transport.h",
                 "src/vcn/phx_vcn_userclient_transport.cpp",
             },
