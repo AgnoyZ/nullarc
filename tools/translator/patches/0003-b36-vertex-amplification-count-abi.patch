@@ -1,4 +1,4 @@
-Item 76 B-36: name the vertex amplification count in the translator C ABI.
+Item 76 / Wave 7B B-36: wire vertex amplification count in the translator C ABI and sampler JSON path.
 
 SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -9,23 +9,27 @@ modifications under the same license). Changes by the nullarc contributors are
 released under the same license.
 
 The 2.4.1 core already lowers [[amplification_id]] to BuiltIn ViewIndex (with
-OpCapability MultiView) and [[amplification_count]] to a constant whenever
-TransformOptions::vertex_amplification_count is greater than one, but no C ABI
-entry ever set it, so every translation took the single-view path and
-substituted the constants 0 and 1. This adds a per-thread setter, matching the
-existing raster-sample-count setter, and applies it in the shared option
-wrapper. The plugin keeps supportsVertexAmplificationCount:2 NO until its
-render pass also supplies the multiview viewMask.
+OpCapability MultiView, plus Flat on fragment inputs) and [[amplification_count]]
+to a constant whenever TransformOptions::vertex_amplification_count is greater
+than one, but no C ABI entry ever set it, so every translation took the
+single-view path and substituted constants 0 and 1.
+
+This patch adds:
+  * Per-thread `nvmtl_translate_set_vertex_amplification_count(u32)` matching
+    the existing raster-sample-count setter and applied via `apply_tg`.
+  * Optional `"vertex_amplification"` JSON field handling in
+    `nvmtl_translate_samplers` so sampler-specialized pipelines can pass an
+    explicit amplification count per call without mutating thread-local state.
 
 Apply from the extracted translator source root (the directory holding
 translator/translator):
     git apply 0003-b36-vertex-amplification-count-abi.patch
 
 diff --git a/translator/wrapper/src/lib.rs b/translator/wrapper/src/lib.rs
-index 7b313ae..1c88559 100644
+index 7b313ae..a259e60 100644
 --- a/translator/wrapper/src/lib.rs
 +++ b/translator/wrapper/src/lib.rs
-@@ -49,8 +49,28 @@ fn apply_rsc(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pas
+@@ -49,8 +49,30 @@ fn apply_rsc(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pas
      o
  }
  
@@ -41,9 +45,11 @@ index 7b313ae..1c88559 100644
 +    VAC.with(|c| c.set(if n <= 32 { n } else { 0 }));
 +}
 +fn apply_vac(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::passes::TransformOptions {
-+    let n = VAC.with(|c| c.get());
-+    if n > 1 {
-+        o.vertex_amplification_count = n;
++    if o.vertex_amplification_count <= 1 {
++        let n = VAC.with(|c| c.get());
++        if n > 1 {
++            o.vertex_amplification_count = n;
++        }
 +    }
 +    o
 +}
@@ -54,3 +60,20 @@ index 7b313ae..1c88559 100644
      for (index, length) in threadgroup_lengths() {
          match o.with_threadgroup_memory_length(index, length) {
              Ok(next) => o = next,
+@@ -675,13 +697,15 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
+         let mut opts=formatless_options(ll,st,CAPS.load(Ordering::Relaxed)).unwrap_or_default();
+         let a8=j["a8_targets"].as_u64().unwrap_or(0) as u32;   // Metal A8Unorm colour attachments, bit per location
+         opts=opts.with_a8_render_targets(a8);
++        let amp=j["vertex_amplification"].as_u64().unwrap_or(0) as u32;
++        if amp>1 && amp<=32 { opts.vertex_amplification_count=amp; }
+         let mut used=0;
+         for (idx,state) in states {
+             if reflection.bindings.iter().any(|b| b.kind==metal2vulkan::reflect::ResourceKind::Sampler && b.metal_index==idx) {
+                 opts=opts.with_runtime_sampler(idx,state)?;used+=1;
+             }
+         }
+-        if used==0 && a8==0{return translate_one(ll,st)}
++        if used==0 && a8==0 && amp<=1{return translate_one(ll,st)}
+         metal2vulkan::translate_native_no_retry_constructed_with_options(ll,st,apply_tg(opts))
+     })();
+     match result {

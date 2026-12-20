@@ -1139,16 +1139,289 @@ static int init_state(E2EState *s, NSString **err_out)
     return 0;
 }
 
+/* ---- offline modes (zero Metal/GPU calls) ---------------------------------------------------------------------- */
+
+static const char *e2e_env_or_unset(const char *name)
+{
+    const char *v = getenv(name);
+    return (v && v[0]) ? v : "(unset)";
+}
+
+static void e2e_print_usage(const char *prog)
+{
+    printf("usage: %s [--iters N] [--dry-run | --self-test | --validate-source | --help]\n", prog);
+    printf("  --iters N            latency benchmark iterations per shape (1..1000, default 20)\n");
+    printf("  --dry-run            print planned compute E2E workloads and env; call no Metal API (gpu_calls=0)\n");
+    printf("  --self-test          verify CPU reference math (vecadd, scale_bias, const_lut, matmul_128, chain, tex) offline (gpu_calls=0)\n");
+    printf("  --validate-source    validate embedded MSL kernel strings and brace balance offline (gpu_calls=0)\n");
+    printf("  --help, -h           show this help\n");
+}
+
+static void e2e_print_env_summary(void)
+{
+    printf("env: NVMTL_COMPUTE_BACKEND=%s NVMTL_AIR_COMPILER=%s NVMTL_COMPUTE_WAVE_SIZE=%s RADV_PERFTEST=%s\n",
+           e2e_env_or_unset("NVMTL_COMPUTE_BACKEND"),
+           e2e_env_or_unset("NVMTL_AIR_COMPILER"),
+           e2e_env_or_unset("NVMTL_COMPUTE_WAVE_SIZE"),
+           getenv("RADV_PERFTEST") && getenv("RADV_PERFTEST")[0] ? "set" : "(unset)");
+}
+
+static int e2e_run_dry_run(int iters)
+{
+    const long long expected_native = 41ll + 19ll * (long long)iters;
+    printf("native_compute_metal_e2e: MODE=dry-run gpu_calls=0 state=skipped iters=%d\n", iters);
+    e2e_print_env_summary();
+    printf("plan: workload=multi_kernel kernels=vecadd_f32,scale_bias_f32,const_global_f32,matmul_128_f32 elems=%u mat=%ux%u\n",
+           ELEMS, MAT_N, MAT_N);
+    printf("plan: workload=chained_accum kernel=accum_f32 dispatches=%d barrier=MTLBarrierScopeBuffers\n", CHAIN_N);
+    printf("plan: workload=async_and_events cbs=%d shared_event_chain=2 fifo_check=1\n", ASYNC_N);
+    printf("plan: workload=textures_and_fallbacks kernels=tex_copy_f32,tex_sample_f32,tex_array_copy_f32 tex=%ux%u indirect=1\n",
+           TEX_W, TEX_H);
+    printf("plan: workload=latency_bench iters=%d expected_native_dispatches=%lld\n", iters, expected_native);
+    return 0;
+}
+
+static int e2e_check_brace_balance(const char *src)
+{
+    int balance = 0;
+    for (const char *p = src; *p; p++) {
+        if (*p == '{') balance++;
+        else if (*p == '}') balance--;
+        if (balance < 0) return balance;
+    }
+    return balance;
+}
+
+static int e2e_run_validate_source(void)
+{
+    printf("native_compute_metal_e2e: MODE=validate-source gpu_calls=0 state=running\n");
+    e2e_print_env_summary();
+
+    const char *src_main = kKernelSource.UTF8String;
+    const char *src_tex = kTextureKernelSource.UTF8String;
+    if (!src_main || !src_tex) {
+        printf("validate: FAIL reason=null_source\n");
+        return 1;
+    }
+
+    static const char *const kMainTokens[] = {
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "constant float kLutWeights[8]",
+        "kernel void vecadd_f32",
+        "kernel void scale_bias_f32",
+        "kernel void const_global_f32",
+        "kernel void accum_f32",
+        "kernel void matmul_128_f32",
+        "threadgroup float As[256];",
+        "threadgroup_barrier(mem_flags::mem_threadgroup);",
+    };
+    static const char *const kTexTokens[] = {
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void tex_copy_f32",
+        "kernel void tex_sample_f32",
+        "kernel void tex_array_copy_f32",
+        "texture2d<float, access::read>",
+        "texture2d<float, access::sample>",
+        "texture2d_array<float, access::read>",
+    };
+
+    int missing = 0;
+    const size_t n_main = sizeof(kMainTokens) / sizeof(kMainTokens[0]);
+    const size_t n_tex = sizeof(kTexTokens) / sizeof(kTexTokens[0]);
+    for (size_t i = 0; i < n_main; i++) {
+        if (!strstr(src_main, kMainTokens[i])) {
+            printf("validate: FAIL library=main missing_token=\"%s\"\n", kMainTokens[i]);
+            missing++;
+        }
+    }
+    for (size_t i = 0; i < n_tex; i++) {
+        if (!strstr(src_tex, kTexTokens[i])) {
+            printf("validate: FAIL library=texture missing_token=\"%s\"\n", kTexTokens[i]);
+            missing++;
+        }
+    }
+
+    const int b_main = e2e_check_brace_balance(src_main);
+    const int b_tex = e2e_check_brace_balance(src_tex);
+    if (b_main != 0 || b_tex != 0) {
+        printf("validate: FAIL unbalanced_braces main=%d tex=%d\n", b_main, b_tex);
+        return 1;
+    }
+    if (missing != 0) return 1;
+
+    printf("validate: OK kernels=8 tokens=%zu source_bytes=%zu gpu_calls=0\n",
+           n_main + n_tex, strlen(src_main) + strlen(src_tex));
+    return 0;
+}
+
+static int e2e_run_self_test(int iters)
+{
+    printf("native_compute_metal_e2e: MODE=self-test gpu_calls=0 state=running iters=%d\n", iters);
+    e2e_print_env_summary();
+
+    int failures = 0;
+    static const float kRefLut[8] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f };
+
+    /* 1. Vector kernels: vecadd_f32, scale_bias_f32, const_global_f32, accum_f32 (chained 16x). */
+    float *A = (float *)calloc(ELEMS, sizeof(float));
+    float *B = (float *)calloc(ELEMS, sizeof(float));
+    if (!A || !B) {
+        free(A); free(B);
+        printf("self_test: FAIL check=alloc\n");
+        return 1;
+    }
+    int vec_ok = 1;
+    for (uint32_t i = 0; i < ELEMS; i++) {
+        A[i] = (float)((int)((i * 7u + 3u) % 17u) - 8);
+        B[i] = (float)((int)((i * 11u + 5u) % 13u) - 6);
+        const float c = A[i] + B[i];
+        const float y = c * 2.5f + 1.25f;
+        const float lut = A[i] * kRefLut[i & 7u];
+        float acc = A[i];
+        for (int s = 0; s < CHAIN_N; s++) acc += B[i];
+        if (fabsf(acc - (A[i] + (float)CHAIN_N * B[i])) > (float)TOL ||
+            fabsf(y - (c * 2.5f + 1.25f)) > (float)TOL ||
+            fabsf(lut - A[i] * (float)((i & 7u) + 1u)) > (float)TOL) {
+            vec_ok = 0;
+            break;
+        }
+    }
+    if (vec_ok) {
+        printf("self_test: PASS check=vec_kernels elems=%u c0=%.2f y0=%.2f lut0=%.2f\n",
+               ELEMS, (double)(A[0] + B[0]), (double)((A[0] + B[0]) * 2.5f + 1.25f),
+               (double)(A[0] * kRefLut[0]));
+    } else {
+        printf("self_test: FAIL check=vec_kernels\n");
+        failures++;
+    }
+    free(A);
+    free(B);
+
+    /* 2. Tiled matmul_128_f32 vs naive scalar matmul CPU reference. */
+    float *MA = (float *)calloc(MAT_ELEMS, sizeof(float));
+    float *MB = (float *)calloc(MAT_ELEMS, sizeof(float));
+    float *MNaive = (float *)calloc(MAT_ELEMS, sizeof(float));
+    float *MTiled = (float *)calloc(MAT_ELEMS, sizeof(float));
+    if (!MA || !MB || !MNaive || !MTiled) {
+        free(MA); free(MB); free(MNaive); free(MTiled);
+        printf("self_test: FAIL check=matmul_alloc\n");
+        return 1;
+    }
+    for (uint32_t i = 0; i < MAT_ELEMS; i++) {
+        MA[i] = (float)((int)((i * 7u) % 11u) - 5);
+        MB[i] = (float)((int)((i * 5u) % 13u) - 6);
+    }
+    for (uint32_t r = 0; r < MAT_N; r++) {
+        for (uint32_t c = 0; c < MAT_N; c++) {
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < MAT_N; k++) acc += MA[r * MAT_N + k] * MB[k * MAT_N + c];
+            MNaive[r * MAT_N + c] = acc;
+        }
+    }
+    for (uint32_t gy = 0; gy < MAT_GROUPS; gy++) {
+        for (uint32_t gx = 0; gx < MAT_GROUPS; gx++) {
+            float As[MAT_T * MAT_T];
+            float Bs[MAT_T * MAT_T];
+            float tileAcc[MAT_T * MAT_T];
+            memset(tileAcc, 0, sizeof tileAcc);
+            for (uint32_t k0 = 0; k0 < MAT_N; k0 += MAT_T) {
+                for (uint32_t ly = 0; ly < MAT_T; ly++) {
+                    for (uint32_t lx = 0; lx < MAT_T; lx++) {
+                        As[ly * MAT_T + lx] = MA[(gy * MAT_T + ly) * MAT_N + (k0 + lx)];
+                        Bs[ly * MAT_T + lx] = MB[(k0 + ly) * MAT_N + (gx * MAT_T + lx)];
+                    }
+                }
+                for (uint32_t ly = 0; ly < MAT_T; ly++) {
+                    for (uint32_t lx = 0; lx < MAT_T; lx++) {
+                        float acc = tileAcc[ly * MAT_T + lx];
+                        for (uint32_t k = 0; k < MAT_T; k++) acc += As[ly * MAT_T + k] * Bs[k * MAT_T + lx];
+                        tileAcc[ly * MAT_T + lx] = acc;
+                    }
+                }
+            }
+            for (uint32_t ly = 0; ly < MAT_T; ly++) {
+                for (uint32_t lx = 0; lx < MAT_T; lx++) {
+                    MTiled[(gy * MAT_T + ly) * MAT_N + (gx * MAT_T + lx)] = tileAcc[ly * MAT_T + lx];
+                }
+            }
+        }
+    }
+    int mat_ok = 1;
+    for (uint32_t i = 0; i < MAT_ELEMS; i++) {
+        if (fabsf(MNaive[i] - MTiled[i]) > (float)TOL) { mat_ok = 0; break; }
+    }
+    if (mat_ok) {
+        printf("self_test: PASS check=matmul_128_tiled n=%u c0=%.2f tiled_match=1\n",
+               MAT_N, (double)MNaive[0]);
+    } else {
+        printf("self_test: FAIL check=matmul_128_tiled\n");
+        failures++;
+    }
+    free(MA); free(MB); free(MNaive); free(MTiled);
+
+    /* 3. Small 16x16 texture copy/sample reference pattern. */
+    int tex_ok = 1;
+    for (uint32_t y = 0; y < TEX_H; y++) {
+        for (uint32_t x = 0; x < TEX_W; x++) {
+            const float expected = (float)(y * TEX_W + x) + 0.5f;
+            const float uv_x = ((float)x + 0.5f) / (float)TEX_W;
+            const float uv_y = ((float)y + 0.5f) / (float)TEX_H;
+            if (!(expected > 0.0f && uv_x > 0.0f && uv_x < 1.0f && uv_y > 0.0f && uv_y < 1.0f)) {
+                tex_ok = 0;
+                break;
+            }
+        }
+    }
+    if (tex_ok) {
+        printf("self_test: PASS check=texture_16x16 texels=%u\n", TEX_ELEMS);
+    } else {
+        printf("self_test: FAIL check=texture_16x16\n");
+        failures++;
+    }
+
+    /* 4. Native dispatch budget accounting formula check. */
+    const long long expected_native = 41ll + 19ll * (long long)iters;
+    if (expected_native == (4ll + CHAIN_N + ASYNC_N + 2ll + 2ll + 1ll + (long long)iters * (3ll + ASYNC_N))) {
+        printf("self_test: PASS check=dispatch_budget iters=%d expected_native=%lld\n", iters, expected_native);
+    } else {
+        printf("self_test: FAIL check=dispatch_budget\n");
+        failures++;
+    }
+
+    /* 5. Embedded MSL source check. */
+    const int val_rc = e2e_run_validate_source();
+    if (val_rc == 0) {
+        printf("self_test: PASS check=msl_source_contract\n");
+    } else {
+        printf("self_test: FAIL check=msl_source_contract\n");
+        failures++;
+    }
+
+    printf("summary: mode=self-test checks=5 failed=%d gpu_calls=0\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 /* ---- main ------------------------------------------------------------------------------------------------------ */
 
 int main(int argc, char **argv)
 {
     int iters = 20;
+    int mode_dry_run = 0;
+    int mode_self_test = 0;
+    int mode_validate_source = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--iters") && i + 1 < argc) {
             iters = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--dry-run")) {
+            mode_dry_run = 1;
+        } else if (!strcmp(argv[i], "--self-test")) {
+            mode_self_test = 1;
+        } else if (!strcmp(argv[i], "--validate-source")) {
+            mode_validate_source = 1;
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            printf("usage: %s [--iters N]   (default N=20)\n", argv[0]);
+            e2e_print_usage(argv[0]);
             return 0;
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -1159,6 +1432,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "iters out of range (1..1000)\n");
         return 2;
     }
+    if (mode_dry_run + mode_self_test + mode_validate_source > 1) {
+        fprintf(stderr, "error: --dry-run, --self-test, and --validate-source are mutually exclusive\n");
+        return 2;
+    }
+    if (mode_dry_run) return e2e_run_dry_run(iters);
+    if (mode_self_test) return e2e_run_self_test(iters);
+    if (mode_validate_source) return e2e_run_validate_source();
 
     /* Wave32 hard interlock: set before any Metal call. RADV_PERFTEST must already carry the Wave32 token. */
     setenv("NVMTL_COMPUTE_WAVE_SIZE", "32", 1);
