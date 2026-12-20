@@ -348,6 +348,29 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="stage3-air-nir-phase16",
+            group="stage3-air-nir",
+            extra_groups=("compute",),
+            command=(
+                "make",
+                "-j1",
+                "check-stage3-air-nir-phase16",
+            ),
+            description="Stage 3 phase 16 (MRT1+discard lowering, visible-fn fail-closed, disk ISA cache warm-start)",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="stage3-air-nir-isa-cache",
+            group="stage3-air-nir",
+            command=(
+                "make",
+                "-j1",
+                "test-air-nir-isa-cache",
+            ),
+            description="AIR->NIR disk ISA cache glue ASan/UBSan suite (cold/warm parity, corruption, kill-switch, concurrency, bounds)",
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="stage3-air-nir-loader",
             group="stage3-air-nir",
             command=(

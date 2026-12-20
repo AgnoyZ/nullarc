@@ -260,7 +260,7 @@ static bool
 token_is_generic_construct(const char *tok)
 {
    size_t n = strlen(tok);
-   if (n == 0 || n > 40)
+   if (n == 0 || n > 80)
       return false;
    if (tok[0] == '_' || tok[0] == '%' || tok[0] == '@' || tok[0] == '!' || tok[0] == '$')
       return false;
@@ -382,6 +382,8 @@ cause_of(int rc, const char *err, char *out, size_t out_len)
       const char *prefix;
       bool quoted;
    } rules[] = {
+      {"visible-function table dispatch", "UNSUPPORTED:VISFN:table", false},
+      {"visible-function reference", "UNSUPPORTED:VISFN:ref", false},
       {"is an AIR texture", "UNSUPPORTED:ARG:texture", false},
       {"is an AIR sampler", "UNSUPPORTED:ARG:sampler", false},
       {"is an AIR imageblock", "UNSUPPORTED:ARG:imageblock", false},
@@ -823,6 +825,10 @@ typedef struct {
    unsigned meta_fc_unspec_required, meta_fc_unspec_optional;
    unsigned meta_argbuf_args, meta_argbuf_tex, meta_argbuf_sampler, meta_argbuf_buffer;
 
+   /* Phase 16: deterministic visible-function classification counters (modules whose text references them). */
+   unsigned visfn_table;
+   unsigned visfn_ref;
+
    /* Set by --crash-sites: classify an ACO-stage crash by re-running the module with the G2 stderr capture
     * disabled, in a throwaway child. */
    bool diagnose_crashes;
@@ -901,13 +907,18 @@ scan_one_inner(const char *text, const module_class *mc, uint32_t stage_req, boo
    }
    out->g1 = 1;
 
-   /* A second, fresh shader for ACO: air_nir_validate() has already consumed the lowering chain on `sh`. */
-   air_nir_free(sh);
-   sh = NULL;
-   rc = air_nir_compile_text(text, &opts, &sh, err, sizeof err);
-   if (rc != AIR_NIR_OK) {
-      out->rc = rc;
-      cause_of(rc, err, out->cause, sizeof out->cause);
+   /* Phase 16: compile the AIR text once. air_nir_validate() leaves the shader's lowering chain complete
+    * (`sh->lowered == true`); air_nir_to_isa() detects that and runs ACO on the same validated NIR (this is the
+    * sequence air_nir_phase1's validated G1/G2 path has always used). Re-parsing and re-lowering a fresh shader
+    * for ACO was pure duplicate work — two full front-end parses and two full NIR lowering chains per module —
+    * and was the dominant cost in the scan's TIMEOUT:2s bucket on the large uber-shaders. */
+   if (sh->lowered) {
+      out->stage = 1;
+      if (stage)
+         *stage = 1;
+   } else {
+      /* air_nir_validate failed above; unreachable on the success path. */
+      air_nir_free(sh);
       out->ms_compile = now_ms() - t0;
       return;
    }
@@ -1285,6 +1296,14 @@ main(int argc, char **argv)
       module_class mc;
       classify_module(text, &mc);
 
+      /* Phase 16: deterministic cross-module visible-function counters (independent of compile outcome). */
+      if (strstr(text, "air.visible_function_table") != NULL ||
+          strstr(text, "air.get_function_pointer_visible_function_table") != NULL)
+         st.visfn_table++;
+      if (strstr(text, "MTL_VISIBLE_FN_REF") != NULL ||
+          strstr(text, "air.visible_function_reference") != NULL)
+         st.visfn_ref++;
+
       if (st.scan_graphics) {
          bool run_vs = mc.has_vertex && (st.stage_filter == 0 || st.stage_filter == AIR_NIR_STAGE_VERTEX);
          bool run_ps = mc.has_fragment && (st.stage_filter == 0 || st.stage_filter == AIR_NIR_STAGE_FRAGMENT);
@@ -1363,6 +1382,8 @@ main(int argc, char **argv)
           st.meta_fc_unspec_required, st.meta_fc_unspec_optional);
    printf("  metadata_argbuf      args=%u tex=%u sampler=%u buffer=%u\n",
           st.meta_argbuf_args, st.meta_argbuf_tex, st.meta_argbuf_sampler, st.meta_argbuf_buffer);
+   printf("  metadata_visfn       tables=%u references=%u  (fail-closed VISFN classification)\n",
+          st.visfn_table, st.visfn_ref);
    (void)shown_total;
    (void)quiet;
 
