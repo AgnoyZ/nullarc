@@ -277,6 +277,16 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     // Phase 2 per-context recovery telemetry in previously unused reserved[4..7] (ABI size 192 B unchanged).
     owner_->sched().ctxTelemetrySummary(vmid_, &inf.reserved[4], &inf.reserved[5],
                                         &inf.reserved[6], &inf.reserved[7]);
+    // VCN-TAKEOVER-06: additive VCN pool-bytes exposure in the previously unused reserved[0..1].
+    // reserved[1] == PHXN_VCN_POOLS_ABI is the explicit layout/version flag; reserved[0] carries
+    // the coherent all-MC arena pool bytes ("phx-vcn-arena-pool-bytes", saturated to uint32).
+    // Older userland ignores both words; an older kext leaves them zero so new userland falls back
+    // to the ioreg property read. Advertised only while the VCN gate is on.
+    if (owner_->vcnEnabled()) {
+        const uint64_t coherent = owner_->vcnCoherentPoolBytes();
+        inf.reserved[0] = coherent > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(coherent);
+        inf.reserved[1] = PHXN_VCN_POOLS_ABI;
+    }
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = 0x00000242u;
     inf.gc_version = (11u << 16) | 1u;
@@ -829,6 +839,10 @@ IOReturn IOAccelPhxNativeClient::doVcnStats(IOExternalMethodArguments *a) {
     phxn_vcn_stats_out out;
     bzero(&out, sizeof(out));
     owner_->vcn().stats(connId_, dev, &out);
+    // VCN-TAKEOVER-06: additive dynamic VCN GPUVM pool budget ("phx-vcn-gpuvm-pool-bytes") in the
+    // reserved tail (0 = unavailable / older kernel). Only read by a client that saw
+    // PHXN_VCN_POOLS_ABI in QUERYINFO reserved[1]; older userland ignores it.
+    out.reserved = owner_->vcnGpuVmPoolBytes();
     bcopy(&out, a->structureOutput, sizeof(out));
     return kIOReturnSuccess;
 }

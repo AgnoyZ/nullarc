@@ -504,6 +504,109 @@ void testPoolQuerySeam() {
     assert(phx_vcn::queryGpuVmPoolBytesWith(ops) == 0);
 }
 
+// VCN-TAKEOVER-06: additive selector-returned pool budgets (QUERYINFO reserved[0..1] and
+// VCN_STATS reserved). New kext: selector hit with zero ioreg property reads (WebKit.GPU sandbox
+// simulation). Old kext: reserved words stay zero and the property fallback is used. Neither
+// readable: 0 so callers use their bounded defaults instead of failing.
+void testSelectorPoolBudgetsAndWebKitSandboxFallback() {
+    const auto issued = [](const FakeKernel &k, uint32_t selector) {
+        return std::find(k.selectors.begin(), k.selectors.end(), selector) != k.selectors.end();
+    };
+    // 1. New kext + WebKit.GPU sandbox (iokit-get-properties denied): selectors still answer,
+    //    including through the standalone query functions and the dynamic GPUVM probe.
+    {
+        FakeKernel kernel;
+        kernel.vcnPoolsAbi = true;
+        kernel.selectorCoherentPoolBytes = phx_vcn::kLegacyBar0CoherentPoolBytes;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        kernel.propertyDenied = true;
+        kernel.arenaPoolBytes = 11ull << 20;   // stale property must never be consulted
+        kernel.gpuVmAvailable = true;
+        FakeOps ops(kernel);
+        assert(queryCoherentPoolBytesWith(ops) == phx_vcn::kLegacyBar0CoherentPoolBytes);
+        assert(queryGpuVmPoolBytesWith(ops) == (3ull << 30));
+        assert(issued(kernel, PHXN_SEL_VCN_STATS));
+        assert(kernel.openedService.empty());
+        uint64_t pool = 0;
+        assert(probeUserClientGpuVmBoWith(ops, &pool));
+        assert(pool == (3ull << 30));
+        assert(kernel.openedService.empty());
+        assert(kernel.contextHandle == 0 && kernel.liveContexts == 0);
+    }
+    // 2. New kext transport open caches both selector budgets and resets them on close().
+    {
+        FakeKernel kernel;
+        kernel.vcnPoolsAbi = true;
+        kernel.selectorCoherentPoolBytes = 96ull << 20;
+        kernel.gpuVmPoolBytes = 2500ull << 20;
+        kernel.propertyDenied = true;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        assert(transport.open(makeConfig()));
+        assert(transport.poolBudgetsFromSelector());
+        assert(transport.coherentPoolBytes() == (96ull << 20));
+        assert(transport.gpuVmPoolBytes() == (2500ull << 20));
+        assert(issued(kernel, PHXN_SEL_VCN_STATS));
+        transport.close();
+        assert(!transport.poolBudgetsFromSelector());
+        assert(transport.coherentPoolBytes() == 0 && transport.gpuVmPoolBytes() == 0);
+        freeKernel(kernel);
+    }
+    // 3. Old kext (reserved[1] == 0): no VCN_STATS call, registry-property fallback supplies the
+    //    budgets exactly as before the additive selector exposure.
+    {
+        FakeKernel kernel;
+        kernel.vcnPoolsAbi = false;
+        kernel.arenaPoolBytes = phx_vcn::kLegacyBar0CoherentPoolBytes;
+        kernel.gpuVmPoolBytes = 1ull << 30;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        assert(transport.open(makeConfig()));
+        assert(!transport.poolBudgetsFromSelector());
+        assert(transport.coherentPoolBytes() == phx_vcn::kLegacyBar0CoherentPoolBytes);
+        assert(transport.gpuVmPoolBytes() == (1ull << 30));
+        assert(!issued(kernel, PHXN_SEL_VCN_STATS));
+        transport.close();
+        assert(kernel.openedService.empty());
+        freeKernel(kernel);
+    }
+    // 4. Old kext + WebKit.GPU sandbox (property denied): neither source is readable -> 0, so the
+    //    planners keep their bounded defaults (128 MiB coherent / dynamic GPUVM quotas).
+    {
+        FakeKernel kernel;
+        kernel.vcnPoolsAbi = false;
+        kernel.arenaPoolBytes = phx_vcn::kLegacyBar0CoherentPoolBytes;
+        kernel.gpuVmPoolBytes = 3ull << 30;
+        kernel.propertyDenied = true;
+        FakeOps ops(kernel);
+        assert(queryCoherentPoolBytesWith(ops) == 0);
+        assert(queryGpuVmPoolBytesWith(ops) == 0);
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        assert(transport.open(makeConfig()));
+        assert(!transport.poolBudgetsFromSelector());
+        assert(transport.coherentPoolBytes() == 0 && transport.gpuVmPoolBytes() == 0);
+        transport.close();
+        freeKernel(kernel);
+    }
+    // 5. New kext authority: the selector values win over a stale registry property.
+    {
+        FakeKernel kernel;
+        kernel.vcnPoolsAbi = true;
+        kernel.selectorCoherentPoolBytes = 64ull << 20;
+        kernel.arenaPoolBytes = 128ull << 20;      // stale property
+        kernel.gpuVmPoolBytes = 2ull << 30;        // selector value
+        kernel.propertyGpuVmPoolBytes = 512ull << 20;   // stale property
+        FakeOps ops(kernel);
+        assert(queryCoherentPoolBytesWith(ops) == (64ull << 20));
+        assert(queryGpuVmPoolBytesWith(ops) == (2ull << 30));
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        assert(transport.open(makeConfig()));
+        assert(transport.poolBudgetsFromSelector());
+        assert(transport.coherentPoolBytes() == (64ull << 20));
+        assert(transport.gpuVmPoolBytes() == (2ull << 30));
+        transport.close();
+        freeKernel(kernel);
+    }
+}
+
 // A kernel that predates the additive flag refuses the coherent create; the transport must fall
 // back to the GPUVM BO path and stay fully usable.
 void testCoherentFallsBackToGpuVm() {
@@ -1415,6 +1518,7 @@ int main() {
     testStagingGrowth4KP010Frame();
     testBulkUnalignedRange();
     testPoolQuerySeam();
+    testSelectorPoolBudgetsAndWebKitSandboxFallback();
     testCoherentFallsBackToGpuVm();
     testCoherentResourceFailureFailsClosed();
     testCoherentOversizedRequestFailsClosed();

@@ -69,6 +69,26 @@ This audit identifies **six distinct root causes**, ranked by real-world impact:
     directly, but is used only by the standalone offline tool `tools/native_compute_probe.cpp`
     (not by the driver bundle or sandboxed decode paths); `src/nmplugin/NVMTLObjects.m` has no
     direct `PhxBringup` open. No live binaries, kexts, configs or sysctls were touched.
+- **VCN-TAKEOVER-06 (Fixed, offline-verified — additive selector pool-bytes exposure, Wave 7C / P12-2b):**
+  - `src/phxbringup/PhxVcnABI.h` adds `PHXN_VCN_POOLS_ABI` (1) with **no wire-struct size change**
+    (`phxn_info` stays 192 B, `phxn_vcn_stats_out` stays 48 B). `src/phxbringup/v2/PhxNativeClient.cpp`
+    sets `phxn_info.reserved[1] = PHXN_VCN_POOLS_ABI` and carries the coherent all-MC arena pool bytes
+    (`phx-vcn-arena-pool-bytes`, uint32 saturated) in `reserved[0]` while the VCN gate is on; the
+    device-wide `PHXN_SEL_VCN_STATS` (handle 0) reply carries the dynamic GPUVM pool bytes
+    (`phx-vcn-gpuvm-pool-bytes`, uint64) in its previously unused `reserved` tail. An older kext leaves
+    both zero; older userland ignores them. `kKextBuild` remains **36**.
+  - `src/vcn/phx_vcn_userclient_transport.{h,cpp}` reads both budgets over the already-permitted
+    user-client connection (`readSelectorPoolBudgets` / `querySelectorPoolBudgets`) and prefers them
+    whenever `PHXN_VCN_POOLS_ABI` is advertised; `PhxBringupVcnTransport::open()` caches them
+    (`poolBudgetsFromSelector()`, `coherentPoolBytes()`, `gpuVmPoolBytes()`). Only a pre-pools kext
+    falls back to the IORegistry property seam (`UserClientOps::query*PoolBytes()`); when neither
+    is readable the value is 0 and the planners use their bounded defaults (`PHXN_VCN_MAX_MC_ARENA` /
+    dynamic GPUVM quotas). Inside `WebKit.GPU`, `(deny iokit-get-properties)` therefore no longer
+    zeroes the pool budgets.
+  - Offline verification: `tests/test_phx_vcn_abi.cpp` (ABI/offset/version invariants),
+    `tests/test_phx_vcn_userclient_transport.cpp` (`testSelectorPoolBudgetsAndWebKitSandboxFallback`:
+    new-kext selector hit, WebKit.GPU property-denied simulation, old-kext property fallback, stale
+    property authority, close() reset), and `tests/test_vcn_browser_hardening.py` source gates.
 - **Offline verification:** `tests/test_phx_vcn_vt_registration.m` (six-FourCC metadata,
   fail-closed profile checks), `tests/test_phx_vt_routing.cpp` (`avc3`/`hev1` routing, pixel
   plans, 4K HEVC Main10 and 4K AV1 coherent-vs-GPUVM budget checks),
@@ -443,6 +463,25 @@ offline-test first, and stage/swap live binaries only with explicit owner approv
      `iokit-get-properties` for `phx-vcn-*-pool-bytes`, expose the live coherent/GPUVM pool byte
      budgets inside `PHXN_SEL_QUERYINFO` (`phxn_info` reserved/additive fields) or `PHXN_SEL_VCN_STATS`
      so `PhxBringupVcnTransport` never needs an IORegistry property read inside `WebKit.GPU`.
+- **Wave 7C / P12-2b status (offline-verified, default OFF):**
+  - `tools/launchd/phx-vcn.sh` now has an explicit opt-in trigger
+    (`/Users/Shared/gpu/phxvcn-gpuvm-on` or `PHX_VCN_GPUVMB=1`), an independent kill switch
+    (`/Users/Shared/gpu/phxvcn-gpuvm-off`), and a readiness guard (`gpuvm_decide`): it only writes
+    `debug.phx_vcn_gpuvm=1` when the kernel build is 36, the sysctl exists, and all 7 fault sysctls
+    (`debug.phx_pm_errors`, `debug.phx_hang_kills`, `debug.phx_soft_resets`,
+    `debug.phx_uma_vram_faults`, `debug.phxfb_zc_faults`, `debug.phx_vcn_errors`,
+    `debug.phx_vcn_resets`) plus `debug.phx_vcn_gpuvm_faults` (when present) are 0. Any refusal logs
+    WARN and keeps 0 without breaking standard VCN bring-up. `--self-test` runs the offline decision
+    self-test; `tests/test_phx_vcn_launchd_gpuvm.py` exercises the full mocked script.
+  - 4K VP9 offline fixtures live in `tests/fixtures/vp9/` (`vp9_4k_{8,10}bit_3840x2160.ivf`,
+    `vp9_keyframes_4k.inc`, `README.md`) and are generated deterministically by
+    `tools/vcn/gen_vp9_4k_fixtures.py`; `tests/test_phx_vp9.cpp` covers parser/DPB/stride/bounds
+    and fail-closed corrupted-bitstream rejection. They carry a complete spec-shaped uncompressed
+    header with deterministic filler tile data (not decodable pictures; header/bounds tests only).
+  - `src/vcn_plugin_bundle/build_bundle.sh` keeps the default release bundle at exactly 5 codecs
+    (`avc1`, `avc3`, `hvc1`, `hev1`, `av01`); `--enable-vp09` adds exactly one static
+    `CMClassImplementations` `vp09` entry (6 codecs) and is verified offline by
+    `tests/test_vcn_video_plugin_bundle.py` (plist schema, Mach-O exports, codesign).
 - **Expected result:** 4K AV1 8/10-bit (162–287 MiB), 4K HEVC Main10 `refs>=3` (127–255 MiB), and
   concurrent multi-tab browser streams all run on VCN 4.0.2 hardware.
 

@@ -205,6 +205,12 @@ public:
     // issues LOAD_IP_FW type 13 and latches the PSP's answer, op 3 reports the latch. No phxdebug needed.
     IOReturn vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, const void *bytes, uint64_t out[4]);
     void publishVcnProps();
+    // VCN-TAKEOVER-06: the live VCN pool budgets, exposed over PHXN_SEL_QUERYINFO /
+    // PHXN_SEL_VCN_STATS so sandboxed WebKit.GPU never needs an ioreg property read.
+    // vcnCoherentPoolBytes() mirrors the "phx-vcn-arena-pool-bytes" value (active pool, else the
+    // planned pool); vcnGpuVmPoolBytes() mirrors "phx-vcn-gpuvm-pool-bytes" (0 = unavailable).
+    uint64_t vcnCoherentPoolBytes();
+    uint64_t vcnGpuVmPoolBytes();
 
     // A client's context handle is bound to its BoTable; BoTable's mapper resolves the Space by handle.
     bool mapSys(uint32_t ctx, uint64_t va, phx_os_mem *mem, uint64_t off, uint64_t size);
