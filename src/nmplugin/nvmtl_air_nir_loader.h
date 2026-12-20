@@ -57,6 +57,10 @@ extern "C" {
 #define NVMTL_AIR_NIR_DEFAULT_DYLIB "/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib"
 #define NVMTL_AIR_NIR_ENV_COMPILER  "NVMTL_AIR_COMPILER"
 #define NVMTL_AIR_NIR_ENV_TEX       "NVMTL_AIR_COMPILER_TEX"
+#define NVMTL_AIR_NIR_ENV_PHASE15   "NVMTL_AIR_COMPILER_PHASE15"
+#define NVMTL_AIR_NIR_ENV_FC        "NVMTL_AIR_COMPILER_FC"
+#define NVMTL_AIR_NIR_ENV_ARGBUF    "NVMTL_AIR_COMPILER_ARGBUF"
+#define NVMTL_AIR_NIR_ENV_TEX3D     "NVMTL_AIR_COMPILER_TEX3D"
 #define NVMTL_AIR_NIR_ENV_DYLIB     "NVMTL_AIR_NIR_DYLIB"
 #define NVMTL_AIR_NIR_COMPILER_NIR  "nir"
 #define NVMTL_AIR_NIR_ENV_GFX_COMPILER "NVMTL_AIR_GRAPHICS_COMPILER"
@@ -108,6 +112,8 @@ typedef struct {
 #define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D       0u
 #define NVMTL_AIR_NIR_TEX_KIND_SAMPLER          1u
 #define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY 2u /* only reachable with NVMTL_AIR_COMPILER_TEX=1 */
+#define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D       3u /* Phase 15 opt-in: NVMTL_AIR_COMPILER_TEX3D=1 / PHASE15=1 */
+#define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE     4u /* Phase 15 opt-in: NVMTL_AIR_COMPILER_TEX3D=1 / PHASE15=1 */
 #define NVMTL_AIR_NIR_SGPR_NONE           0xFFFFFFFFu
 
 typedef struct {
@@ -142,6 +148,10 @@ typedef struct {
     uint32_t desc_table_bytes;
     uint32_t n_tex_slots;
     nvmtl_air_nir_tex_slot tex_slots[NVMTL_AIR_NIR_MAX_TEX_SLOTS];
+    /* Phase 15 opt-in metadata (zero unless Phase 15 opt-in admitted the feature). */
+    uint32_t has_argbuf;
+    uint32_t argbuf_mask;
+    uint32_t has_tex3d_or_cube;
 } nvmtl_air_nir_layout;
 
 /* A compiled AIR shader. Owned by the caller; release the ISA copy with nvmtl_air_nir_compiled_free(). */
@@ -181,6 +191,10 @@ typedef struct {
     uint32_t desc_table_bytes;
     uint32_t n_tex_slots;
     nvmtl_air_nir_tex_slot tex_slots[NVMTL_AIR_NIR_MAX_TEX_SLOTS];
+    /* Phase 15 opt-in metadata (zero unless Phase 15 opt-in admitted the feature). */
+    uint32_t has_argbuf;
+    uint32_t argbuf_mask;
+    uint32_t has_tex3d_or_cube;
     uint32_t tg[3];
     char diagnostic[NULLARC_AIR_NIR_DIAG_MAX];
 } nvmtl_air_nir_compiled;
@@ -216,6 +230,27 @@ int nvmtl_air_nir_textures_selected(const char *tex_env);
 /* Evaluate NVMTL_AIR_COMPILER_TEX in the current environment. Default OFF (0). Never calls dlopen. */
 int nvmtl_air_nir_textures_enabled(void);
 
+/* Phase 15 pure selection rules (no getenv, no dlopen; default OFF).
+ * Master switch NVMTL_AIR_COMPILER_PHASE15=1 enables FC, ARGBUF and TEX3D unless a granular env explicitly
+ * sets "0"; any granular env set to exact "1" enables that capability independently. */
+int nvmtl_air_nir_phase15_selected(const char *phase15_env);
+int nvmtl_air_nir_phase15_enabled(void);
+int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env);
+int nvmtl_air_nir_fc_enabled(void);
+int nvmtl_air_nir_argbuf_selected(const char *phase15_env, const char *argbuf_env);
+int nvmtl_air_nir_argbuf_enabled(void);
+int nvmtl_air_nir_tex3d_selected(const char *phase15_env, const char *tex3d_env);
+int nvmtl_air_nir_tex3d_enabled(void);
+
+/* Phase 15 Function Constant Metal marshaling helpers (pure C11, fail closed on unknown/mismatched types). */
+uint32_t nvmtl_air_nir_fc_type_from_mtl_datatype(uint32_t mtl_data_type);
+uint32_t nvmtl_air_nir_fc_type_bytes(uint32_t fc_type);
+int nvmtl_air_nir_fc_marshal_metal(const uint32_t *indices, const uint32_t *mtl_dtypes,
+                                   const uint32_t *byte_sizes, const uint8_t *const *payloads,
+                                   size_t count, nullarc_air_nir_fc_spec_t *out_specs,
+                                   uint32_t max_specs, uint32_t *out_count,
+                                   char *err, size_t err_len);
+
 /* Evaluate the current process environment. Returns 1 only when the strict opt-in is active. Never calls dlopen. */
 int nvmtl_air_nir_enabled(void);
 
@@ -236,6 +271,14 @@ void nvmtl_air_nir_loader_reset(void);
  * `tg` and `diagnostic`. `err` (when non-NULL) receives a single-line diagnostic. */
 int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_air_nir_compiled *out,
                           char *err, size_t err_len);
+
+/* Phase 15 extended compute compile accepting optional in-memory Function Constant specializations.
+ * Passing fc_specs == NULL && fc_spec_count == 0 && fc_spec_str == NULL behaves identically to
+ * nvmtl_air_nir_compile(). Passing non-empty FC specs requires NVMTL_AIR_COMPILER_FC=1 or _PHASE15=1. */
+int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
+                             const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                             const char *fc_spec_str, nvmtl_air_nir_compiled *out,
+                             char *err, size_t err_len);
 
 void nvmtl_air_nir_compiled_free(nvmtl_air_nir_compiled *c);
 
@@ -297,6 +340,12 @@ int nvmtl_air_nir_graphics_enabled(void);
  * nvmtl_air_nir_graphics_result_free(out). */
 int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
                                    nullarc_air_nir_graphics_result_t *out, char *err, size_t err_len);
+
+/* Phase 15 extended graphics compile accepting optional in-memory Function Constant specializations. */
+int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                      const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                      const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                      char *err, size_t err_len);
 
 void nvmtl_air_nir_graphics_result_free(nullarc_air_nir_graphics_result_t *r);
 

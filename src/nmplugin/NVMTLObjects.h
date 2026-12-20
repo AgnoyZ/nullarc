@@ -93,7 +93,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
 void nvmtl_surface_ensure_shared(NVMTLTexture *t);
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
-  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
+  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; NSData *_airFcSpecs; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
 uint64_t nvmtl_resid_for_texture(id t);

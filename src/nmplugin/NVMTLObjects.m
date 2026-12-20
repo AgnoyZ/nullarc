@@ -2687,8 +2687,11 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         __attribute__((objc_precise_lifetime)) NSMutableData *packed = nvmtl_fc_storage(capacity);
         uint32_t *idx = packed.mutableBytes, *sz = idx ? idx + capacity : NULL;
         const uint8_t **pay = sz ? (const uint8_t **)(sz + capacity) : NULL;
+        __attribute__((objc_precise_lifetime)) NSMutableData *dtypeBuf =
+            capacity ? [NSMutableData dataWithLength:capacity * sizeof(uint32_t)] : nil;
+        uint32_t *dtypes = (uint32_t *)dtypeBuf.mutableBytes;
         (void)pay; size_t n = 0;
-    if (!packed) { if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"function constant storage allocation failed"}]; return nil; }
+    if (!packed || (capacity && !dtypes)) { if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"function constant storage allocation failed"}]; return nil; }
     for (id v in vals) {
         Ivar ii = class_getInstanceVariable([v class], "_index");
         Ivar it = class_getInstanceVariable([v class], "_dataType");
@@ -2702,7 +2705,28 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         if (!w || !data) { nvlog("function constants: index %lu has data type %lu, which this driver does not encode", (unsigned long)index, (unsigned long)dtype);
             if (error) *error = [NSError errorWithDomain:@"NVMTL" code:2 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"function constant %lu: unsupported data type %lu", (unsigned long)index, (unsigned long)dtype]}];
             return nil; }
-        idx[n] = (uint32_t)index; sz[n] = (uint32_t)w; pay[n] = data; n++;
+        idx[n] = (uint32_t)index; dtypes[n] = (uint32_t)dtype; sz[n] = (uint32_t)w; pay[n] = data; n++;
+    }
+    /* Stage 3 Phase 15 opt-in: marshal Metal MTLFunctionConstantValues into the AIR->NIR ABI table when
+     * NVMTL_AIR_COMPILER=nir + Phase 15 FC opt-in is active; on any unsupported type or error, leave airFcSpecs
+     * nil so the pipeline transparently falls back to nvmtl_translate_with_fc_cached (translator SPIR-V). */
+    NSData *airFcSpecs = nil;
+    if (n > 0 && _airs[name].length && nvmtl_air_nir_enabled() && nvmtl_air_nir_fc_enabled()) {
+        nullarc_air_nir_fc_spec_t *specs =
+            (nullarc_air_nir_fc_spec_t *)calloc(n, sizeof(nullarc_air_nir_fc_spec_t));
+        if (specs) {
+            uint32_t nspecs = 0;
+            char fcErr[256] = {0};
+            if (nvmtl_air_nir_fc_marshal_metal(idx, dtypes, sz, pay, n, specs,
+                                               (uint32_t)n, &nspecs, fcErr, sizeof fcErr) == NVMTL_AIR_NIR_OK &&
+                nspecs > 0) {
+                airFcSpecs = [NSData dataWithBytes:specs length:(size_t)nspecs * sizeof(nullarc_air_nir_fc_spec_t)];
+            } else {
+                nvlog("newFunctionWithName:constantValues: \"%s\" Phase 15 AIR FC marshal fallback to SPIR-V: %s",
+                      name.UTF8String, fcErr[0] ? fcErr : "unsupported");
+            }
+            free(specs);
+        }
     }
     NSString *e = nil;
     NSMutableDictionary *constants=[NSMutableDictionary new];
@@ -2724,7 +2748,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         nvlog("newFunctionWithName:constantValues: \"%s\" has visible-function references - DEFERRED to pipeline creation (%zu constant(s))", name.UTF8String, n);
         if (error) *error = nil;
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @"");
-        f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_needsLink = YES; return f;
+        f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_needsLink = YES; f->_airFcSpecs = airFcSpecs; return f;
     }
     if (!spec) {
         nvlog("newFunctionWithName:constantValues: \"%s\" — %s", name.UTF8String, e.UTF8String ?: "specialization failed");
@@ -2732,7 +2756,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         return nil;
     }
     nvlog("newFunctionWithName:constantValues: \"%s\" specialized with %zu constant(s)", name.UTF8String, n);
-    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spec; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; return f;
+    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spec; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_airFcSpecs = airFcSpecs; return f;
 }
 - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv
           completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {

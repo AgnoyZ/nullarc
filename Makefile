@@ -1078,6 +1078,33 @@ stage3-air-nir-phase14-dry-run:
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase14_funcconst_bindless.py; \
 	fi
 
+# Stage 3 Phase 15 (Wave 7A / P11-1): Controlled opt-in loader unblocking for Function Constants,
+# Argument Buffers / Bindless, and texture3d/texturecube, Metal API FC marshaling across the
+# 6-export / 3-dep dylib ABI, and docs/roadmap.md refresh.
+#
+#   check-stage3-air-nir-phase15     ALWAYS runs (no Mesa needed). Verifies Phase 15 ABI/loader/Metal wiring,
+#                                    ASan/UBSan test_air_nir_loader, dry-run skip, and refreshed docs/roadmap.md.
+#   test-stage3-phase15              Alias for check-stage3-air-nir-phase15.
+#   stage3-air-nir-phase15-dry-run   Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib + harness
+#                                    and runs the full host-only Phase 15 round-trip suite. NEVER passes --live;
+#                                    skips cleanly (exit 0) when either variable is unset.
+.PHONY: check-stage3-air-nir-phase15 test-stage3-phase15
+check-stage3-air-nir-phase15:
+	python3 -B tests/test_stage3_phase15_loader_unblock.py
+	@echo "check-stage3-air-nir-phase15: OK (Phase 15 opt-in loader unblocking + Metal FC wiring + roadmap refresh, no Mesa needed)"
+
+test-stage3-phase15: check-stage3-air-nir-phase15
+
+.PHONY: stage3-air-nir-phase15-dry-run
+stage3-air-nir-phase15-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase15-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase15_loader_unblock.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without
@@ -1427,6 +1454,7 @@ test: $(TESTS) build/phx_surface_accept
 	python3 -B tests/test_stage3_phase12_gfx_tex2darray.py
 	python3 -B tests/test_stage3_phase13_tex3d_cube.py
 	python3 -B tests/test_stage3_phase14_funcconst_bindless.py
+	python3 -B tests/test_stage3_phase15_loader_unblock.py
 	python3 -B tests/test_nmplugin_cswave32_mock.py
 	python3 -B tests/test_build34_wait_deadline.py
 	python3 -B tests/test_build34_ring_backpressure.py

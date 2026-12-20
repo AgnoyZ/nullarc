@@ -84,12 +84,14 @@ static void set_compile_diag(nvmtl_air_nir_compiled *out, const char *msg)
     out->diagnostic[n] = 0;
 }
 
-static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compiled *out);
+static int air_parse_bindings(const char *ll, int allow_tex, int allow_argbuf, int allow_tex3d,
+                              nvmtl_air_nir_compiled *out);
 
 /* Phase 13 runtime fail-closed guard: the front end lowers texture3d and texturecube for offline/static
- * coverage, but runtime GFX11 3D/cube SRD support is not built yet. Any module mentioning these texture
- * kinds is refused fail-closed before dlopen (even with NVMTL_AIR_COMPILER_TEX=1), so the runtime path
- * only admits pure 2D and 2D-array textures. */
+ * coverage, but runtime GFX11 3D/cube SRD support is not built yet (Phase 15 opt-in via
+ * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1). Any module mentioning these texture
+ * kinds is refused fail-closed before dlopen by default, so the default runtime path only admits
+ * pure 2D and 2D-array textures. */
 static int air_ll_mentions_3d_or_cube_texture(const char *ll)
 {
     if (!ll)
@@ -98,9 +100,9 @@ static int air_ll_mentions_3d_or_cube_texture(const char *ll)
 }
 
 /* Phase 13 runtime fail-closed guard for array_ref texture descriptors. The front end lowers
- * array_ref<texture2d<...>> / array_ref<texture2d_array<...>> for offline/static coverage, but the runtime
- * has no dynamic texture-handle array wiring yet. Match only texture array_ref metadata so buffer-only
- * array_ref<void> argument tables (air.buffer) are not rejected. */
+ * array_ref<texture2d<...>> / array_ref<texture2d_array<...>> for offline/static coverage (Phase 15 opt-in via
+ * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1). Match only texture array_ref metadata so
+ * buffer-only array_ref<void> argument tables (air.buffer) are not rejected. */
 static int air_ll_mentions_array_ref_texture(const char *ll)
 {
     if (!ll)
@@ -108,9 +110,9 @@ static int air_ll_mentions_array_ref_texture(const char *ll)
     return strstr(ll, "array_ref<texture") != NULL;
 }
 
-/* Phase 14 runtime fail-closed guard: the front end resolves AIR function constants from an explicit offline
- * specialization table (NULLARC_AIR_FC_SPEC) and folds optional/unspecialized ones, but the runtime has no
- * function-constant specialization ABI yet. Any module carrying function-constant metadata or initializer
+/* Phase 14 runtime fail-closed guard: the front end resolves AIR function constants from specialization specs
+ * and folds optional/unspecialized ones (Phase 15 opt-in via NVMTL_AIR_COMPILER_FC=1 or
+ * NVMTL_AIR_COMPILER_PHASE15=1). By default any module carrying function-constant metadata or initializer
  * sections is refused fail-closed before dlopen. */
 static int air_ll_mentions_function_constants(const char *ll)
 {
@@ -121,11 +123,9 @@ static int air_ll_mentions_function_constants(const char *ll)
            strstr(ll, "MTL_FC_INIT") != NULL;
 }
 
-/* Phase 14 runtime fail-closed guard for AIR argument-buffer / bindless descriptor structs. The front end
- * recognises `air.indirect_argument` descriptor structs offline for coverage/metadata reporting, but runtime
- * GFX11 descriptor-table wiring for argument buffers and bindless handles is not live-verified. The descriptor
- * type wrappers are matched too so a module with wrapper types but no `air.indirect_argument` node is still
- * refused before dlopen. */
+/* Phase 14 runtime fail-closed guard for AIR argument-buffer / bindless descriptor structs (Phase 15 opt-in via
+ * NVMTL_AIR_COMPILER_ARGBUF=1 or NVMTL_AIR_COMPILER_PHASE15=1). The descriptor type wrappers are matched too so
+ * a module with wrapper types but no `air.indirect_argument` node is still refused before dlopen by default. */
 static int air_ll_mentions_argument_buffer(const char *ll)
 {
     if (!ll)
@@ -141,7 +141,8 @@ static int air_ll_mentions_argument_buffer(const char *ll)
 }
 
 /* Phase 14 runtime fail-closed guard for newly lowered graphics stage outputs whose GFX11 export/state wiring
- * has not been live-verified yet (clip distances, render-target layer and viewport array indices). */
+ * has not been live-verified yet (clip distances, render-target layer and viewport array indices). Stays
+ * strictly fail-closed even when Phase 15 opt-ins are active. */
 static int air_ll_mentions_unverified_gfx_outputs(const char *ll)
 {
     if (!ll)
@@ -149,6 +150,31 @@ static int air_ll_mentions_unverified_gfx_outputs(const char *ll)
     return strstr(ll, "air.clip_distance") != NULL ||
            strstr(ll, "air.render_target_array_index") != NULL ||
            strstr(ll, "air.viewport_array_index") != NULL;
+}
+
+/* Phase 15 always-fail-closed guard for AIR features not lowered by the dylib compiler (raytracing,
+ * mesh/object shaders, tessellation patches, unsupported texture dimensions/array_ref forms). These stay
+ * refused pre-dlopen even when NVMTL_AIR_COMPILER_PHASE15=1 is active. */
+static int air_ll_mentions_unsupported_runtime_feature(const char *ll)
+{
+    if (!ll)
+        return 0;
+    return strstr(ll, "air.intersect") != NULL ||
+           strstr(ll, "air.ray_tracing") != NULL ||
+           strstr(ll, "acceleration_structure") != NULL ||
+           strstr(ll, "intersection_function_table") != NULL ||
+           strstr(ll, "!air.mesh") != NULL ||
+           strstr(ll, "!air.object") != NULL ||
+           strstr(ll, "air.mesh_grid_properties") != NULL ||
+           strstr(ll, "air.patch") != NULL ||
+           strstr(ll, "texturecube_array") != NULL ||
+           strstr(ll, "depthcube") != NULL ||
+           strstr(ll, "texture1d") != NULL ||
+           strstr(ll, "texture2d_ms") != NULL ||
+           strstr(ll, "texture_buffer") != NULL ||
+           strstr(ll, "array_ref<texture3d") != NULL ||
+           strstr(ll, "array_ref<texturecube") != NULL ||
+           strstr(ll, "array_ref<texture1d") != NULL;
 }
 
 const char *nvmtl_air_nir_status_name(int status)
@@ -193,6 +219,213 @@ int nvmtl_air_nir_textures_selected(const char *tex_env)
 int nvmtl_air_nir_textures_enabled(void)
 {
     return nvmtl_air_nir_textures_selected(getenv(NVMTL_AIR_NIR_ENV_TEX));
+}
+
+static int phase15_opt_selected(const char *phase15_env, const char *granular_env)
+{
+    if (granular_env) {
+        if (granular_env[0] == '1' && granular_env[1] == '\0')
+            return 1;
+        if (granular_env[0] == '0' && granular_env[1] == '\0')
+            return 0;
+    }
+    return (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\0') ? 1 : 0;
+}
+
+int nvmtl_air_nir_phase15_selected(const char *phase15_env)
+{
+    return (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\0') ? 1 : 0;
+}
+
+int nvmtl_air_nir_phase15_enabled(void)
+{
+    return nvmtl_air_nir_phase15_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15));
+}
+
+int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)
+{
+    return phase15_opt_selected(phase15_env, fc_env);
+}
+
+int nvmtl_air_nir_fc_enabled(void)
+{
+    return nvmtl_air_nir_fc_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), getenv(NVMTL_AIR_NIR_ENV_FC));
+}
+
+int nvmtl_air_nir_argbuf_selected(const char *phase15_env, const char *argbuf_env)
+{
+    return phase15_opt_selected(phase15_env, argbuf_env);
+}
+
+int nvmtl_air_nir_argbuf_enabled(void)
+{
+    return nvmtl_air_nir_argbuf_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), getenv(NVMTL_AIR_NIR_ENV_ARGBUF));
+}
+
+int nvmtl_air_nir_tex3d_selected(const char *phase15_env, const char *tex3d_env)
+{
+    return phase15_opt_selected(phase15_env, tex3d_env);
+}
+
+int nvmtl_air_nir_tex3d_enabled(void)
+{
+    return nvmtl_air_nir_tex3d_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), getenv(NVMTL_AIR_NIR_ENV_TEX3D));
+}
+
+uint32_t nvmtl_air_nir_fc_type_from_mtl_datatype(uint32_t mtl_data_type)
+{
+    /* Exact Metal MTLDataType enum values from <Metal/MTLDataType.h>. */
+    switch (mtl_data_type) {
+    case 3u:  return NULLARC_AIR_NIR_FC_TYPE_FLOAT;
+    case 4u:  return NULLARC_AIR_NIR_FC_TYPE_FLOAT2;
+    case 5u:  return NULLARC_AIR_NIR_FC_TYPE_FLOAT3;
+    case 6u:  return NULLARC_AIR_NIR_FC_TYPE_FLOAT4;
+    case 16u: return NULLARC_AIR_NIR_FC_TYPE_HALF;
+    case 17u: return NULLARC_AIR_NIR_FC_TYPE_HALF2;
+    case 18u: return NULLARC_AIR_NIR_FC_TYPE_HALF3;
+    case 19u: return NULLARC_AIR_NIR_FC_TYPE_HALF4;
+    case 29u: return NULLARC_AIR_NIR_FC_TYPE_INT32;
+    case 30u: return NULLARC_AIR_NIR_FC_TYPE_INT32X2;
+    case 31u: return NULLARC_AIR_NIR_FC_TYPE_INT32X3;
+    case 32u: return NULLARC_AIR_NIR_FC_TYPE_INT32X4;
+    case 33u: return NULLARC_AIR_NIR_FC_TYPE_UINT32;
+    case 34u: return NULLARC_AIR_NIR_FC_TYPE_UINT32X2;
+    case 35u: return NULLARC_AIR_NIR_FC_TYPE_UINT32X3;
+    case 36u: return NULLARC_AIR_NIR_FC_TYPE_UINT32X4;
+    case 37u: return NULLARC_AIR_NIR_FC_TYPE_INT16;
+    case 38u: return NULLARC_AIR_NIR_FC_TYPE_INT16X2;
+    case 39u: return NULLARC_AIR_NIR_FC_TYPE_INT16X3;
+    case 40u: return NULLARC_AIR_NIR_FC_TYPE_INT16X4;
+    case 41u: return NULLARC_AIR_NIR_FC_TYPE_UINT16;
+    case 42u: return NULLARC_AIR_NIR_FC_TYPE_UINT16X2;
+    case 43u: return NULLARC_AIR_NIR_FC_TYPE_UINT16X3;
+    case 44u: return NULLARC_AIR_NIR_FC_TYPE_UINT16X4;
+    case 45u: return NULLARC_AIR_NIR_FC_TYPE_INT8;
+    case 46u: return NULLARC_AIR_NIR_FC_TYPE_INT8X2;
+    case 47u: return NULLARC_AIR_NIR_FC_TYPE_INT8X3;
+    case 48u: return NULLARC_AIR_NIR_FC_TYPE_INT8X4;
+    case 49u: return NULLARC_AIR_NIR_FC_TYPE_UINT8;
+    case 50u: return NULLARC_AIR_NIR_FC_TYPE_UINT8X2;
+    case 51u: return NULLARC_AIR_NIR_FC_TYPE_UINT8X3;
+    case 52u: return NULLARC_AIR_NIR_FC_TYPE_UINT8X4;
+    case 53u: return NULLARC_AIR_NIR_FC_TYPE_BOOL;
+    case 54u: return NULLARC_AIR_NIR_FC_TYPE_BOOL2;
+    case 55u: return NULLARC_AIR_NIR_FC_TYPE_BOOL3;
+    case 56u: return NULLARC_AIR_NIR_FC_TYPE_BOOL4;
+    case 81u: return NULLARC_AIR_NIR_FC_TYPE_INT64;
+    case 85u: return NULLARC_AIR_NIR_FC_TYPE_UINT64;
+    default:  return NULLARC_AIR_NIR_FC_TYPE_NONE;
+    }
+}
+
+uint32_t nvmtl_air_nir_fc_type_bytes(uint32_t fc_type)
+{
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_BOOL && fc_type <= NULLARC_AIR_NIR_FC_TYPE_BOOL4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_BOOL + 1u) * 1u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_INT8 && fc_type <= NULLARC_AIR_NIR_FC_TYPE_INT8X4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_INT8 + 1u) * 1u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_UINT8 && fc_type <= NULLARC_AIR_NIR_FC_TYPE_UINT8X4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_UINT8 + 1u) * 1u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_INT16 && fc_type <= NULLARC_AIR_NIR_FC_TYPE_INT16X4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_INT16 + 1u) * 2u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_UINT16 && fc_type <= NULLARC_AIR_NIR_FC_TYPE_UINT16X4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_UINT16 + 1u) * 2u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_INT32 && fc_type <= NULLARC_AIR_NIR_FC_TYPE_INT32X4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_INT32 + 1u) * 4u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_UINT32 && fc_type <= NULLARC_AIR_NIR_FC_TYPE_UINT32X4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_UINT32 + 1u) * 4u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_HALF && fc_type <= NULLARC_AIR_NIR_FC_TYPE_HALF4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_HALF + 1u) * 2u;
+    if (fc_type >= NULLARC_AIR_NIR_FC_TYPE_FLOAT && fc_type <= NULLARC_AIR_NIR_FC_TYPE_FLOAT4)
+        return (fc_type - NULLARC_AIR_NIR_FC_TYPE_FLOAT + 1u) * 4u;
+    if (fc_type == NULLARC_AIR_NIR_FC_TYPE_INT64 || fc_type == NULLARC_AIR_NIR_FC_TYPE_UINT64)
+        return 8u;
+    return 0u;
+}
+
+int nvmtl_air_nir_fc_marshal_metal(const uint32_t *indices, const uint32_t *mtl_dtypes,
+                                   const uint32_t *byte_sizes, const uint8_t *const *payloads,
+                                   size_t count, nullarc_air_nir_fc_spec_t *out_specs,
+                                   uint32_t max_specs, uint32_t *out_count,
+                                   char *err, size_t err_len)
+{
+    if (err && err_len)
+        err[0] = 0;
+    if (out_count)
+        *out_count = 0;
+    if (count == 0u)
+        return NVMTL_AIR_NIR_OK;
+    if (!indices || !mtl_dtypes || !byte_sizes || !payloads || !out_specs || !out_count) {
+        set_err(err, err_len, "FC marshal: null argument");
+        return NVMTL_AIR_NIR_ERR_ARG;
+    }
+    if (count > NULLARC_AIR_NIR_MAX_FC_SPECS || count > (size_t)max_specs) {
+        set_err(err, err_len, "FC marshal: constant count exceeds ABI limit");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const uint32_t ft = nvmtl_air_nir_fc_type_from_mtl_datatype(mtl_dtypes[i]);
+        const uint32_t expect = nvmtl_air_nir_fc_type_bytes(ft);
+        if (ft == NULLARC_AIR_NIR_FC_TYPE_NONE || expect == 0u ||
+            expect > NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES) {
+            set_err(err, err_len, "FC marshal: unsupported Metal MTLDataType (fail closed)");
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
+        if (!payloads[i] || byte_sizes[i] != expect) {
+            set_err(err, err_len, "FC marshal: payload pointer missing or byte_size disagrees with type");
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (indices[j] == indices[i]) {
+                set_err(err, err_len, "FC marshal: duplicate function constant index");
+                return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+            }
+        }
+        nullarc_air_nir_fc_spec_t *dst = &out_specs[i];
+        memset(dst, 0, sizeof *dst);
+        dst->index = indices[i];
+        dst->data_type = ft;
+        dst->byte_size = expect;
+        memcpy(dst->value, payloads[i], expect);
+        if (ft >= NULLARC_AIR_NIR_FC_TYPE_BOOL && ft <= NULLARC_AIR_NIR_FC_TYPE_BOOL4) {
+            for (uint32_t b = 0; b < expect; b++)
+                dst->value[b] = dst->value[b] ? 1u : 0u;
+        }
+    }
+    *out_count = (uint32_t)count;
+    return NVMTL_AIR_NIR_OK;
+}
+
+static int validate_fc_specs_arg(const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                 char *err, size_t err_len)
+{
+    if (fc_spec_count == 0u)
+        return NVMTL_AIR_NIR_OK;
+    if (!fc_specs || fc_spec_count > NULLARC_AIR_NIR_MAX_FC_SPECS) {
+        set_err(err, err_len, "AIR function constant spec table is null or exceeds ABI limit (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    for (uint32_t i = 0; i < fc_spec_count; i++) {
+        const nullarc_air_nir_fc_spec_t *s = &fc_specs[i];
+        if (s->reserved != 0u || s->byte_size == 0u || s->byte_size > NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES) {
+            set_err(err, err_len, "AIR function constant spec entry has invalid reserved/byte_size (fail closed)");
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
+        if (s->data_type != NULLARC_AIR_NIR_FC_TYPE_NONE) {
+            const uint32_t expect = nvmtl_air_nir_fc_type_bytes(s->data_type);
+            if (expect == 0u || expect != s->byte_size) {
+                set_err(err, err_len, "AIR function constant spec data_type/byte_size mismatch (fail closed)");
+                return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+            }
+        }
+        for (uint32_t j = 0; j < i; j++) {
+            if (fc_specs[j].index == s->index) {
+                set_err(err, err_len, "AIR function constant spec contains duplicate index (fail closed)");
+                return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+            }
+        }
+    }
+    return NVMTL_AIR_NIR_OK;
 }
 
 const char *nvmtl_air_nir_dylib_path(void)
@@ -328,6 +561,14 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
 int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_air_nir_compiled *out,
                           char *err, size_t err_len)
 {
+    return nvmtl_air_nir_compile_ex(ll, opts, NULL, 0u, NULL, out, err, err_len);
+}
+
+int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
+                             const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                             const char *fc_spec_str, nvmtl_air_nir_compiled *out,
+                             char *err, size_t err_len)
+{
     if (err && err_len)
         err[0] = 0;
     if (!out)
@@ -361,12 +602,17 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, "AIR compiler request is not compute Wave32 with a non-zero workgroup size");
         return NVMTL_AIR_NIR_ERR_ARG;
     }
-    const int allow_tex = nvmtl_air_nir_textures_enabled();
+    const int allow_fc = nvmtl_air_nir_fc_enabled();
+    const int allow_argbuf = nvmtl_air_nir_argbuf_enabled();
+    const int allow_tex3d = nvmtl_air_nir_tex3d_enabled();
+    const int allow_tex = nvmtl_air_nir_textures_enabled() || allow_tex3d;
+    const int has_fc_input = (fc_spec_count > 0u) || (fc_spec_str && fc_spec_str[0] != '\0');
+
     if ((opts->flags & ~NVMTL_AIR_NIR_FLAG_TEXTURE) != 0u ||
         ((opts->flags & NVMTL_AIR_NIR_FLAG_TEXTURE) != 0u && !allow_tex)) {
-        /* Indirect dispatch (always) and texture/sampler shaders (by default when NVMTL_AIR_COMPILER_TEX!=1)
-         * fail closed and fall back to SPIR-V/P2 without incrementing compile_failures. Checked before any
-         * dylib load so non-compilable shapes cost no work. */
+        /* Indirect dispatch (always) and texture/sampler shaders (by default when NVMTL_AIR_COMPILER_TEX!=1
+         * and Phase 15 TEX3D is off) fail closed and fall back to SPIR-V/P2 without incrementing
+         * compile_failures. Checked before any dylib load so non-compilable shapes cost no work. */
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -375,8 +621,8 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
     /* The front end can lower texture2d_array descriptors for offline/static analysis; at runtime they are
-     * only admitted when NVMTL_AIR_COMPILER_TEX=1 is set. Otherwise refuse 2D-array modules fail-closed
-     * before dlopen so the default path only executes pure 2D textures. */
+     * only admitted when NVMTL_AIR_COMPILER_TEX=1 (or Phase 15 TEX3D) is set. Otherwise refuse 2D-array
+     * modules fail-closed before dlopen so the default path only executes pure 2D textures. */
     if (strstr(ll, "texture2d_array") != NULL && !allow_tex) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
@@ -385,8 +631,9 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 13: texture3d/texturecube stay strictly fail-closed at runtime (no SRD support yet). */
-    if (air_ll_mentions_3d_or_cube_texture(ll)) {
+    /* Phase 13/15: texture3d/texturecube stay strictly fail-closed by default; opt-in via
+     * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if (air_ll_mentions_3d_or_cube_texture(ll) && !allow_tex3d) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -395,8 +642,9 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
                          "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 13: array_ref texture handles stay strictly fail-closed at runtime (no dynamic T# array support). */
-    if (air_ll_mentions_array_ref_texture(ll)) {
+    /* Phase 13/15: array_ref texture handles stay strictly fail-closed by default; opt-in via
+     * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if (air_ll_mentions_array_ref_texture(ll) && !allow_tex3d) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -404,8 +652,9 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, "AIR array_ref texture descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 14: AIR function constants stay strictly fail-closed at runtime before dlopen. */
-    if (air_ll_mentions_function_constants(ll)) {
+    /* Phase 14/15: AIR function constants stay strictly fail-closed by default; opt-in via
+     * NVMTL_AIR_COMPILER_FC=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if ((air_ll_mentions_function_constants(ll) || has_fc_input) && !allow_fc) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -413,8 +662,20 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         set_compile_diag(out, "AIR function constants are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 14: AIR argument buffer / bindless descriptor structs stay strictly fail-closed at runtime. */
-    if (air_ll_mentions_argument_buffer(ll)) {
+    if (fc_spec_count > 0u) {
+        char fc_err[NULLARC_AIR_NIR_DIAG_MAX] = {0};
+        if (validate_fc_specs_arg(fc_specs, fc_spec_count, fc_err, sizeof fc_err) != NVMTL_AIR_NIR_OK) {
+            g_loader.tel.unsupported_fallbacks++;
+            g_loader.tel.fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            set_err(err, err_len, fc_err);
+            set_compile_diag(out, fc_err);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
+    }
+    /* Phase 14/15: AIR argument buffer / bindless descriptor structs stay strictly fail-closed by default;
+     * opt-in via NVMTL_AIR_COMPILER_ARGBUF=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if (air_ll_mentions_argument_buffer(ll) && !allow_argbuf) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -424,13 +685,23 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
                          "AIR argument buffer / bindless descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 14: newly lowered graphics outputs stay fail-closed if they somehow appear in a compute request. */
+    /* Phase 14/15: newly lowered graphics outputs stay fail-closed if they somehow appear in a compute request. */
     if (air_ll_mentions_unverified_gfx_outputs(ll)) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
         set_err(err, err_len, "AIR unverified graphics outputs are not supported at runtime (fail closed)");
         set_compile_diag(out, "AIR unverified graphics outputs are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 15: features not lowered by the dylib compiler (raytracing, mesh/object, tessellation, unsupported
+     * texture shapes) ALWAYS stay fail-closed pre-dlopen even when Phase 15 opt-in flags are active. */
+    if (air_ll_mentions_unsupported_runtime_feature(ll)) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len, "AIR module uses an unsupported runtime feature (fail closed)");
+        set_compile_diag(out, "AIR module uses an unsupported runtime feature (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
 
@@ -442,19 +713,38 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
         return st;
     }
 
-    nullarc_air_nir_opts dopts;
-    memset(&dopts, 0, sizeof dopts);
-    dopts.struct_size = (uint32_t)sizeof dopts;
-    dopts.stage = 1u;
-    dopts.wave_size = 32u;
-    dopts.tg[0] = opts->tg[0];
-    dopts.tg[1] = opts->tg[1];
-    dopts.tg[2] = opts->tg[2];
-    dopts.flags = allow_tex ? NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES : 0u;
-
     nullarc_air_nir_result res;
     memset(&res, 0, sizeof res);
-    const int rc = g_loader.compile(ll, &dopts, &res);
+    int rc;
+    if (has_fc_input) {
+        nullarc_air_nir_opts_ex dopts_ex;
+        memset(&dopts_ex, 0, sizeof dopts_ex);
+        dopts_ex.base.struct_size = (uint32_t)sizeof dopts_ex;
+        dopts_ex.base.stage = 1u;
+        dopts_ex.base.wave_size = 32u;
+        dopts_ex.base.tg[0] = opts->tg[0];
+        dopts_ex.base.tg[1] = opts->tg[1];
+        dopts_ex.base.tg[2] = opts->tg[2];
+        dopts_ex.base.flags = allow_tex ? NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES : 0u;
+        if (allow_fc) dopts_ex.ext_flags |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC;
+        if (allow_argbuf) dopts_ex.ext_flags |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_ARGBUF;
+        if (allow_tex3d) dopts_ex.ext_flags |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_TEX3D;
+        dopts_ex.fc_spec_count = fc_spec_count;
+        dopts_ex.fc_specs = fc_specs;
+        dopts_ex.fc_spec_str = fc_spec_str;
+        rc = g_loader.compile(ll, &dopts_ex.base, &res);
+    } else {
+        nullarc_air_nir_opts dopts;
+        memset(&dopts, 0, sizeof dopts);
+        dopts.struct_size = (uint32_t)sizeof dopts;
+        dopts.stage = 1u;
+        dopts.wave_size = 32u;
+        dopts.tg[0] = opts->tg[0];
+        dopts.tg[1] = opts->tg[1];
+        dopts.tg[2] = opts->tg[2];
+        dopts.flags = allow_tex ? NULLARC_AIR_NIR_OPT_ALLOW_TEXTURES : 0u;
+        rc = g_loader.compile(ll, &dopts, &res);
+    }
     if (rc != NULLARC_AIR_NIR_OK) {
         /* Intentional capability refusal (NULLARC_AIR_NIR_ERR_UNSUPPORTED, e.g. AIR texture/sampler or
          * unimplemented construct) is a clean fail-closed fallback, NOT a compiler failure. Only unexpected
@@ -464,7 +754,10 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
             (rc == NULLARC_AIR_NIR_ERR_NO_KERNEL &&
              (strstr(res.diagnostic, "is an AIR texture") != NULL ||
               strstr(res.diagnostic, "is an AIR sampler") != NULL ||
-              strstr(res.diagnostic, "is an AIR imageblock") != NULL));
+              strstr(res.diagnostic, "is an AIR imageblock") != NULL)) ||
+            (rc == NULLARC_AIR_NIR_ERR_PARSE &&
+             (strstr(res.diagnostic, "NULLARC_AIR_FC_SPEC") != NULL ||
+              strstr(res.diagnostic, "function constant") != NULL));
         if (is_unsupported)
             g_loader.tel.unsupported_fallbacks++;
         else
@@ -547,7 +840,22 @@ int nvmtl_air_nir_compile(const char *ll, const nvmtl_air_nir_opts *opts, nvmtl_
     memcpy(out->diagnostic, res.diagnostic, sizeof out->diagnostic);
 
     /* Parse the AIR metadata binding map; a mismatch leaves layout_valid == 0 so the driver falls back. */
-    (void)air_parse_bindings(ll, allow_tex, out);
+    (void)air_parse_bindings(ll, allow_tex, allow_argbuf, allow_tex3d, out);
+
+    /* Phase 15 fail-closed binding gate: when argument buffers are active and binding parsing fails (e.g.
+     * out-of-range Metal binding index >= NULLARC_AIR_NIR_MAX_BUFFERS), fail closed cleanly to SPIR-V rather
+     * than handing back a broken layout. */
+    if (allow_argbuf && air_ll_mentions_argument_buffer(ll) && !out->layout_valid) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        set_err(err, err_len, "AIR argument buffer binding layout is out of range or invalid (fail closed)");
+        set_compile_diag(out, "AIR argument buffer binding layout is out of range or invalid (fail closed)");
+        out->isa = NULL;
+        out->isa_bytes = 0;
+        g_loader.result_free(&res);
+        pthread_mutex_unlock(&g_loader.lock);
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
 
     /* Transfer ISA ownership to `out` before the dylib's free clears the result. */
     res.isa = NULL;
@@ -675,7 +983,8 @@ typedef struct {
     int align;
 } air_parsed_arg;
 
-static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compiled *out)
+static int air_parse_bindings(const char *ll, int allow_tex, int allow_argbuf, int allow_tex3d,
+                              nvmtl_air_nir_compiled *out)
 {
     if (!ll || !out)
         return 0;
@@ -742,6 +1051,7 @@ static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compi
     memset(texs, 0, sizeof texs);
     uint32_t nb = 0, ns = 0, nseq = 0, nt = 0, nsamp = 0, ntslots = 0;
     uint32_t next_loc = 0;
+    uint32_t has_argbuf = 0u, argbuf_mask = 0u, has_tex3d_or_cube = 0u;
     uint8_t seq_kind[NULLARC_AIR_NIR_MAX_SLOTS];
     uint32_t seq_idx[NULLARC_AIR_NIR_MAX_SLOTS];
 
@@ -757,12 +1067,18 @@ static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compi
         const char *cend = node + nlen;
         const size_t clen = (size_t)(cend - c);
 
-        if (air_has_token(c, clen, "air.imageblock"))
+        const int is_unused = air_has_token(c, clen, "air.arg_unused");
+        if (air_has_token(c, clen, "air.imageblock")) {
+            if (is_unused)
+                continue;
             return 0;   /* imageblocks are never AIR-encodable */
+        }
 
         int is_tex = air_has_token(c, clen, "air.texture");
         int is_samp = air_has_token(c, clen, "air.sampler");
-        int is_buf = air_has_token(c, clen, "air.buffer");
+        int is_indirect_buf = allow_argbuf && (air_has_token(c, clen, "air.indirect_buffer") ||
+                                               air_has_token(c, clen, "air.indirect_constant"));
+        int is_buf = air_has_token(c, clen, "air.buffer") || is_indirect_buf;
         int is_sysval =
             air_has_token(c, clen, "air.thread_position_in_threadgroup") ||
             air_has_token(c, clen, "air.threads_per_threadgroup") ||
@@ -783,20 +1099,56 @@ static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compi
                 return 0;
         }
         if (is_tex || is_samp) {
+            if (is_unused)
+                continue;
+            if (is_tex) {
+                const int is_array_ref = air_mem_find(c, clen, "array_ref") != NULL;
+                if (is_array_ref) {
+                    const int ok2d = air_mem_find(c, clen, "array_ref<texture2d<") != NULL;
+                    const int ok2da = air_mem_find(c, clen, "array_ref<texture2d_array<") != NULL;
+                    if (!allow_tex3d || !(ok2d || ok2da))
+                        return 0;
+                    /* Mirrors AIR_ARG_TEXTURE_ARRAY_REF: lowered as a 64-bit buffer BDA slot. */
+                    if (nb >= NULLARC_AIR_NIR_MAX_BUFFERS || nseq >= NULLARC_AIR_NIR_MAX_SLOTS)
+                        return 0;
+                    if (loc < 0) loc = (int)next_loc;
+                    next_loc = (uint32_t)loc + 1u;
+                    bufs[nb].loc = loc;
+                    bufs[nb].size = 8;
+                    bufs[nb].align = 8;
+                    seq_kind[nseq] = NULLARC_AIR_NIR_SLOT_BUFFER;
+                    seq_idx[nseq] = nb;
+                    nseq++;
+                    nb++;
+                    continue;
+                }
+            }
             if (!out->has_textures || ntslots >= NVMTL_AIR_NIR_MAX_TEX_SLOTS)
                 return 0;
             if (is_tex) {
-                /* Plain 2D textures are always accepted; 2D-array textures only with NVMTL_AIR_COMPILER_TEX=1.
-                 * Every other texture shape fails closed (mirror air_nir_frontend.c fail-closed filter). */
+                /* Plain 2D textures are always accepted; 2D-array with TEX=1; 3D and cube with
+                 * Phase 15 TEX3D=1 / PHASE15=1. Every other texture shape fails closed. */
                 const int is_array = air_mem_find(c, clen, "texture2d_array") != NULL;
-                if (air_mem_find(c, clen, "texture3d") || air_mem_find(c, clen, "texturecube") ||
-                    air_mem_find(c, clen, "texture1d") || air_mem_find(c, clen, "array_ref") ||
-                    air_mem_find(c, clen, "texture2d_ms") || air_mem_find(c, clen, "texture_buffer"))
+                const int is_3d = air_mem_find(c, clen, "texture3d") != NULL;
+                const int is_cube = air_mem_find(c, clen, "texturecube") != NULL;
+                if (air_mem_find(c, clen, "texturecube_array") || air_mem_find(c, clen, "depthcube") ||
+                    air_mem_find(c, clen, "texture1d") || air_mem_find(c, clen, "texture2d_ms") ||
+                    air_mem_find(c, clen, "texture_buffer"))
                     return 0;
                 if (is_array && !allow_tex)
                     return 0;
-                texs[ntslots].kind = is_array ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY
-                                               : NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D;
+                if ((is_3d || is_cube) && !allow_tex3d)
+                    return 0;
+                if (is_3d) {
+                    texs[ntslots].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D;
+                    has_tex3d_or_cube = 1u;
+                } else if (is_cube) {
+                    texs[ntslots].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE;
+                    has_tex3d_or_cube = 1u;
+                } else {
+                    texs[ntslots].kind = is_array ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY
+                                                  : NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D;
+                }
             } else {
                 texs[ntslots].kind = NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
             }
@@ -827,10 +1179,18 @@ static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compi
             if (nb >= NULLARC_AIR_NIR_MAX_BUFFERS || nseq >= NULLARC_AIR_NIR_MAX_SLOTS)
                 return 0;
             if (loc < 0) loc = (int)next_loc;
+            /* Phase 15 fail-closed argbuf binding range check: Metal Tier 1/2 buffer binding indices
+             * passed through the compute ABI must stay in [0, NULLARC_AIR_NIR_MAX_BUFFERS). */
+            if (is_indirect_buf && (loc < 0 || (uint32_t)loc >= NULLARC_AIR_NIR_MAX_BUFFERS))
+                return 0;
             next_loc = (uint32_t)loc + 1u;
             bufs[nb].loc = loc;
             bufs[nb].size = tsz;
             bufs[nb].align = tal;
+            if (is_indirect_buf) {
+                has_argbuf = 1u;
+                argbuf_mask |= (1u << nb);
+            }
             seq_kind[nseq] = NULLARC_AIR_NIR_SLOT_BUFFER;
             seq_idx[nseq] = nb;
             nseq++;
@@ -887,6 +1247,9 @@ static int air_parse_bindings(const char *ll, int allow_tex, nvmtl_air_nir_compi
     out->n_samplers = nsamp;
     out->n_tex_slots = ntslots;
     out->desc_table_bytes = ntslots * 32u;
+    out->has_argbuf = has_argbuf;
+    out->argbuf_mask = argbuf_mask;
+    out->has_tex3d_or_cube = has_tex3d_or_cube;
     if (ntslots)
         memcpy(out->tex_slots, texs, ntslots * sizeof(nvmtl_air_nir_tex_slot));
     out->layout_valid = 1;
@@ -944,8 +1307,11 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
                 return NVMTL_AIR_NIR_ERR_LAYOUT;
             }
             units |= 1u << u;
+            const int allow_tex3d_slot = nvmtl_air_nir_tex3d_enabled();
             if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D ||
-                ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY) {
+                ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY ||
+                (allow_tex3d_slot && (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D ||
+                                      ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE))) {
                 seen_t++;
                 if (ts->access_write > 1u) {
                     set_err(err, err_len, "texture slot has an invalid access_write flag");
@@ -1117,6 +1483,9 @@ int nvmtl_air_nir_get_layout(const nvmtl_air_nir_compiled *c, nvmtl_air_nir_layo
     out->desc_table_bytes = c->desc_table_bytes;
     out->n_tex_slots = c->n_tex_slots;
     memcpy(out->tex_slots, c->tex_slots, sizeof out->tex_slots);
+    out->has_argbuf = c->has_argbuf;
+    out->argbuf_mask = c->argbuf_mask;
+    out->has_tex3d_or_cube = c->has_tex3d_or_cube;
     return NVMTL_AIR_NIR_OK;
 }
 
@@ -1429,6 +1798,14 @@ static int loader_ensure_graphics_locked(const char *path, char *err, size_t err
 int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
                                    nullarc_air_nir_graphics_result_t *out, char *err, size_t err_len)
 {
+    return nvmtl_air_nir_compile_graphics_ex(ll, opts, NULL, 0u, NULL, out, err, err_len);
+}
+
+int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                      const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                      const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                      char *err, size_t err_len)
+{
     if (err && err_len)
         err[0] = 0;
     if (!out)
@@ -1482,9 +1859,14 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
         set_gfx_diag(out, "AIR graphics compiler refused unknown request flag");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 13: texture3d/texturecube graphics modules compile offline in the frontend/dylib, but stay
-     * strictly fail-closed at runtime before dlopen (no GFX11 3D/cube SRD wiring yet). */
-    if (air_ll_mentions_3d_or_cube_texture(ll)) {
+    const int allow_fc = nvmtl_air_nir_fc_enabled();
+    const int allow_argbuf = nvmtl_air_nir_argbuf_enabled();
+    const int allow_tex3d = nvmtl_air_nir_tex3d_enabled();
+    const int has_fc_input = (fc_spec_count > 0u) || (fc_spec_str && fc_spec_str[0] != '\0');
+
+    /* Phase 13/15: texture3d/texturecube graphics modules stay strictly fail-closed by default; opt-in via
+     * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if (air_ll_mentions_3d_or_cube_texture(ll) && !allow_tex3d) {
         g_loader.tel.graphics_unsupported_fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
         out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
@@ -1493,8 +1875,9 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
                      "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 13: array_ref texture handles stay strictly fail-closed at runtime (no dynamic T# array support). */
-    if (air_ll_mentions_array_ref_texture(ll)) {
+    /* Phase 13/15: array_ref texture handles stay strictly fail-closed by default; opt-in via
+     * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if (air_ll_mentions_array_ref_texture(ll) && !allow_tex3d) {
         g_loader.tel.graphics_unsupported_fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
         out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
@@ -1503,8 +1886,9 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
                      "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 14: AIR function constants stay strictly fail-closed for graphics modules before dlopen. */
-    if (air_ll_mentions_function_constants(ll)) {
+    /* Phase 14/15: AIR function constants stay strictly fail-closed for graphics modules by default; opt-in via
+     * NVMTL_AIR_COMPILER_FC=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if ((air_ll_mentions_function_constants(ll) || has_fc_input) && !allow_fc) {
         g_loader.tel.graphics_unsupported_fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
         out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
@@ -1514,8 +1898,20 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
                      "AIR function constants graphics modules are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 14: AIR argument buffer / bindless descriptor structs stay strictly fail-closed for graphics. */
-    if (air_ll_mentions_argument_buffer(ll)) {
+    if (fc_spec_count > 0u) {
+        char fc_err[NULLARC_AIR_NIR_DIAG_MAX] = {0};
+        if (validate_fc_specs_arg(fc_specs, fc_spec_count, fc_err, sizeof fc_err) != NVMTL_AIR_NIR_OK) {
+            g_loader.tel.graphics_unsupported_fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+            set_err(err, err_len, fc_err);
+            set_gfx_diag(out, fc_err);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
+    }
+    /* Phase 14/15: AIR argument buffer / bindless descriptor structs stay strictly fail-closed for graphics
+     * by default; opt-in via NVMTL_AIR_COMPILER_ARGBUF=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    if (air_ll_mentions_argument_buffer(ll) && !allow_argbuf) {
         g_loader.tel.graphics_unsupported_fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
         out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
@@ -1525,7 +1921,7 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
                      "AIR argument buffer / bindless graphics descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 14: clip distance / layer / viewport array outputs lowered offline are not runtime-verified yet. */
+    /* Phase 14/15: clip distance / layer / viewport array outputs lowered offline are not runtime-verified yet. */
     if (air_ll_mentions_unverified_gfx_outputs(ll)) {
         g_loader.tel.graphics_unsupported_fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -1534,6 +1930,15 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
                 "AIR unverified graphics outputs (clip distance / array index) are not supported at runtime (fail closed)");
         set_gfx_diag(out,
                      "AIR unverified graphics outputs (clip distance / array index) are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 15: features not lowered by the dylib compiler ALWAYS stay fail-closed pre-dlopen. */
+    if (air_ll_mentions_unsupported_runtime_feature(ll)) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len, "AIR graphics module uses an unsupported runtime feature (fail closed)");
+        set_gfx_diag(out, "AIR graphics module uses an unsupported runtime feature (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
 
@@ -1550,21 +1955,40 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
         return st;
     }
 
-    nullarc_air_nir_graphics_opts_t dopts;
-    memset(&dopts, 0, sizeof dopts);
-    dopts.struct_size = (uint32_t)sizeof dopts;
-    dopts.stage = opts->stage;
-    dopts.wave_size = 32u;
-    dopts.flags = opts->flags;
-
     nullarc_air_nir_graphics_result_t res;
     memset(&res, 0, sizeof res);
-    const int rc = g_loader.gfx_compile(ll, &dopts, &res);
+    int rc;
+    if (has_fc_input) {
+        nullarc_air_nir_graphics_opts_ex_t dopts_ex;
+        memset(&dopts_ex, 0, sizeof dopts_ex);
+        dopts_ex.base.struct_size = (uint32_t)sizeof dopts_ex;
+        dopts_ex.base.stage = opts->stage;
+        dopts_ex.base.wave_size = 32u;
+        dopts_ex.base.flags = opts->flags;
+        if (allow_fc) dopts_ex.ext_flags |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC;
+        if (allow_argbuf) dopts_ex.ext_flags |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_ARGBUF;
+        if (allow_tex3d) dopts_ex.ext_flags |= NULLARC_AIR_NIR_EXT_FLAG_ALLOW_TEX3D;
+        dopts_ex.fc_spec_count = fc_spec_count;
+        dopts_ex.fc_specs = fc_specs;
+        dopts_ex.fc_spec_str = fc_spec_str;
+        rc = g_loader.gfx_compile(ll, &dopts_ex.base, &res);
+    } else {
+        nullarc_air_nir_graphics_opts_t dopts;
+        memset(&dopts, 0, sizeof dopts);
+        dopts.struct_size = (uint32_t)sizeof dopts;
+        dopts.stage = opts->stage;
+        dopts.wave_size = 32u;
+        dopts.flags = opts->flags;
+        rc = g_loader.gfx_compile(ll, &dopts, &res);
+    }
     if (rc != NULLARC_AIR_NIR_OK) {
         const int is_unsupported =
             (rc == NULLARC_AIR_NIR_ERR_UNSUPPORTED ||
              res.reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_STAGE ||
-             res.reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+             res.reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE ||
+             (rc == NULLARC_AIR_NIR_ERR_PARSE &&
+              (strstr(res.diagnostic, "NULLARC_AIR_FC_SPEC") != NULL ||
+               strstr(res.diagnostic, "function constant") != NULL)));
         if (is_unsupported)
             g_loader.tel.graphics_unsupported_fallbacks++;
         else

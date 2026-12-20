@@ -45,11 +45,47 @@ enum {
 #define AIR_NIR_OPT_ALLOW_TEXTURES 1u
 #define AIR_NIR_OPT_ALLOW_GRAPHICS 2u
 
+/* Matches nullarc_air_nir_fc_type_t in src/nmplugin/nvmtl_air_nir_abi.h (checked in air_nir_dylib.c). */
+enum {
+   AIR_NIR_FC_TYPE_NONE     = 0,
+   AIR_NIR_FC_TYPE_BOOL     = 1,
+   AIR_NIR_FC_TYPE_BOOL4    = 4,
+   AIR_NIR_FC_TYPE_INT8     = 5,
+   AIR_NIR_FC_TYPE_INT8X4   = 8,
+   AIR_NIR_FC_TYPE_UINT8    = 9,
+   AIR_NIR_FC_TYPE_UINT8X4  = 12,
+   AIR_NIR_FC_TYPE_INT16    = 13,
+   AIR_NIR_FC_TYPE_INT16X4  = 16,
+   AIR_NIR_FC_TYPE_UINT16   = 17,
+   AIR_NIR_FC_TYPE_UINT16X4 = 20,
+   AIR_NIR_FC_TYPE_INT32    = 21,
+   AIR_NIR_FC_TYPE_INT32X4  = 24,
+   AIR_NIR_FC_TYPE_UINT32   = 25,
+   AIR_NIR_FC_TYPE_UINT32X4 = 28,
+   AIR_NIR_FC_TYPE_HALF     = 29,
+   AIR_NIR_FC_TYPE_HALF4    = 32,
+   AIR_NIR_FC_TYPE_FLOAT    = 33,
+   AIR_NIR_FC_TYPE_FLOAT4   = 36,
+   AIR_NIR_FC_TYPE_INT64    = 37,
+   AIR_NIR_FC_TYPE_UINT64   = 38,
+};
+
+typedef struct {
+   uint32_t index;      /* Metal [[function_constant(index)]] location index */
+   uint32_t data_type;  /* nullarc_air_nir_fc_type_t (0 = infer from AIR metadata) */
+   uint32_t byte_size;  /* payload bytes (1..32) */
+   uint8_t  value[32];  /* little-endian raw constant payload */
+} air_nir_fc_entry;
+
 typedef struct {
    uint32_t stage;      /* AIR_NIR_STAGE_COMPUTE (1), _VERTEX (2), or _FRAGMENT (3) */
    uint32_t wave_size;  /* must be 32: gfx1103 is validated at Wave32 */
    uint32_t tg[3];      /* compute workgroup size (non-zero for compute; ignored for graphics) */
    uint32_t flags;      /* 0 = pure-buffer compute only (default); AIR_NIR_OPT_ALLOW_{TEXTURES,GRAPHICS} */
+   /* Phase 15 optional in-memory Function Constant specializations (NULL/0 falls back to NULLARC_AIR_FC_SPEC). */
+   const air_nir_fc_entry *fc_specs;
+   size_t                  fc_spec_count;
+   const char             *fc_spec_str;
 } air_nir_opts;
 
 /* The four statistics §7.5 requires, followed by the fields the PM4 encoder actually needs. The first four are

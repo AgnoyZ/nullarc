@@ -307,6 +307,94 @@ NULLARC_AIR_NIR_API int nullarc_air_nir_compile_graphics(const char *ll,
 /* Release the owned buffers in `out` and zero it. Safe on a NULL pointer or an already-freed / zeroed result. */
 NULLARC_AIR_NIR_API void nullarc_air_nir_free_graphics_result(nullarc_air_nir_graphics_result_t *out);
 
+/* ---- Phase 15 additive Function Constant specialization & opt-in extended options ------------------------------
+ *
+ * Strictly additive over Compute ABI v1 and Graphics ABI v2 while preserving the exact 6 exported dylib symbols
+ * and 100% binary compatibility for existing callers:
+ *   - Callers passing plain nullarc_air_nir_opts (struct_size == sizeof(nullarc_air_nir_opts)) or
+ *     nullarc_air_nir_graphics_opts_t work identically on both older and Phase 15 dylibs.
+ *   - Callers passing Phase 15 FC specializations construct nullarc_air_nir_opts_ex or
+ *     nullarc_air_nir_graphics_opts_ex_t with base.struct_size == sizeof(*ex) and pass &ex.base to
+ *     nullarc_air_nir_compile() / nullarc_air_nir_compile_graphics(). Older dylibs reject the unknown struct_size
+ *     cleanly with NULLARC_AIR_NIR_ERR_ARG (fail-closed fallback to SPIR-V/RADV). */
+
+#define NULLARC_AIR_NIR_MAX_FC_SPECS        128u
+#define NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES  32u
+
+typedef enum {
+    NULLARC_AIR_NIR_FC_TYPE_NONE     = 0,
+    NULLARC_AIR_NIR_FC_TYPE_BOOL     = 1,
+    NULLARC_AIR_NIR_FC_TYPE_BOOL2    = 2,
+    NULLARC_AIR_NIR_FC_TYPE_BOOL3    = 3,
+    NULLARC_AIR_NIR_FC_TYPE_BOOL4    = 4,
+    NULLARC_AIR_NIR_FC_TYPE_INT8     = 5,
+    NULLARC_AIR_NIR_FC_TYPE_INT8X2   = 6,
+    NULLARC_AIR_NIR_FC_TYPE_INT8X3   = 7,
+    NULLARC_AIR_NIR_FC_TYPE_INT8X4   = 8,
+    NULLARC_AIR_NIR_FC_TYPE_UINT8    = 9,
+    NULLARC_AIR_NIR_FC_TYPE_UINT8X2  = 10,
+    NULLARC_AIR_NIR_FC_TYPE_UINT8X3  = 11,
+    NULLARC_AIR_NIR_FC_TYPE_UINT8X4  = 12,
+    NULLARC_AIR_NIR_FC_TYPE_INT16    = 13,
+    NULLARC_AIR_NIR_FC_TYPE_INT16X2  = 14,
+    NULLARC_AIR_NIR_FC_TYPE_INT16X3  = 15,
+    NULLARC_AIR_NIR_FC_TYPE_INT16X4  = 16,
+    NULLARC_AIR_NIR_FC_TYPE_UINT16   = 17,
+    NULLARC_AIR_NIR_FC_TYPE_UINT16X2 = 18,
+    NULLARC_AIR_NIR_FC_TYPE_UINT16X3 = 19,
+    NULLARC_AIR_NIR_FC_TYPE_UINT16X4 = 20,
+    NULLARC_AIR_NIR_FC_TYPE_INT32    = 21,
+    NULLARC_AIR_NIR_FC_TYPE_INT32X2  = 22,
+    NULLARC_AIR_NIR_FC_TYPE_INT32X3  = 23,
+    NULLARC_AIR_NIR_FC_TYPE_INT32X4  = 24,
+    NULLARC_AIR_NIR_FC_TYPE_UINT32   = 25,
+    NULLARC_AIR_NIR_FC_TYPE_UINT32X2 = 26,
+    NULLARC_AIR_NIR_FC_TYPE_UINT32X3 = 27,
+    NULLARC_AIR_NIR_FC_TYPE_UINT32X4 = 28,
+    NULLARC_AIR_NIR_FC_TYPE_HALF     = 29,
+    NULLARC_AIR_NIR_FC_TYPE_HALF2    = 30,
+    NULLARC_AIR_NIR_FC_TYPE_HALF3    = 31,
+    NULLARC_AIR_NIR_FC_TYPE_HALF4    = 32,
+    NULLARC_AIR_NIR_FC_TYPE_FLOAT    = 33,
+    NULLARC_AIR_NIR_FC_TYPE_FLOAT2   = 34,
+    NULLARC_AIR_NIR_FC_TYPE_FLOAT3   = 35,
+    NULLARC_AIR_NIR_FC_TYPE_FLOAT4   = 36,
+    NULLARC_AIR_NIR_FC_TYPE_INT64    = 37,
+    NULLARC_AIR_NIR_FC_TYPE_UINT64   = 38,
+} nullarc_air_nir_fc_type_t;
+
+typedef struct {
+    uint32_t index;       /* Metal [[function_constant(index)]] location index */
+    uint32_t data_type;   /* nullarc_air_nir_fc_type_t (0 = infer width from AIR metadata) */
+    uint32_t byte_size;   /* raw payload length in bytes (1..NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES) */
+    uint32_t reserved;    /* must be 0 */
+    uint8_t  value[NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES]; /* little-endian raw constant payload */
+} nullarc_air_nir_fc_spec_t;
+
+/* Additive Phase 15 opt-in capability bits for extended options structs. */
+#define NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC      (1u << 0)
+#define NULLARC_AIR_NIR_EXT_FLAG_ALLOW_ARGBUF  (1u << 1)
+#define NULLARC_AIR_NIR_EXT_FLAG_ALLOW_TEX3D   (1u << 2)
+#define NULLARC_AIR_NIR_EXT_FLAG_ALL           (NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC | \
+                                                NULLARC_AIR_NIR_EXT_FLAG_ALLOW_ARGBUF | \
+                                                NULLARC_AIR_NIR_EXT_FLAG_ALLOW_TEX3D)
+
+typedef struct {
+    nullarc_air_nir_opts             base;          /* base.struct_size = sizeof(nullarc_air_nir_opts_ex) */
+    uint32_t                         ext_flags;     /* bitmask of NULLARC_AIR_NIR_EXT_FLAG_* */
+    uint32_t                         fc_spec_count; /* count of entries in fc_specs (<= NULLARC_AIR_NIR_MAX_FC_SPECS) */
+    const nullarc_air_nir_fc_spec_t *fc_specs;      /* optional typed FC specialization table */
+    const char                      *fc_spec_str;   /* optional "key=val;..." spec string (overrides env when set) */
+} nullarc_air_nir_opts_ex;
+
+typedef struct {
+    nullarc_air_nir_graphics_opts_t  base;          /* base.struct_size = sizeof(nullarc_air_nir_graphics_opts_ex_t) */
+    uint32_t                         ext_flags;     /* bitmask of NULLARC_AIR_NIR_EXT_FLAG_* */
+    uint32_t                         fc_spec_count; /* count of entries in fc_specs (<= NULLARC_AIR_NIR_MAX_FC_SPECS) */
+    const nullarc_air_nir_fc_spec_t *fc_specs;      /* optional typed FC specialization table */
+    const char                      *fc_spec_str;   /* optional "key=val;..." spec string (overrides env when set) */
+} nullarc_air_nir_graphics_opts_ex_t;
+
 #ifdef __cplusplus
 }
 #endif
