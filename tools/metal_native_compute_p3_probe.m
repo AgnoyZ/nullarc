@@ -58,6 +58,11 @@
 #define PROBE_GEMV_COLS          128u
 #define PROBE_GEMV_TG_X          32u
 #define PROBE_GEMV_TG_Y          2u
+/* 2D threadgroup grid: 1 column-threadgroup x (rows / TG_Y) row-threadgroups, each 32x2
+ * threads. Each thread accumulates 4 columns of one row; the 32 lanes per row reduce through
+ * threadgroup LDS, so y[row] is written once with the full 128-column dot product. */
+#define PROBE_GEMV_TG_GRID_X     1u
+#define PROBE_GEMV_TG_GRID_Y     (PROBE_GEMV_ROWS / PROBE_GEMV_TG_Y)
 
 #define PROBE_MOE_STAGES         4u
 #define PROBE_MOE_ELEMENTS       256u
@@ -118,14 +123,28 @@ static NSString *const kProbeShaderSource =
      "                                 device const float *scales [[buffer(1)]],\n"
      "                                 device const float *x [[buffer(2)]],\n"
      "                                 device float *y [[buffer(3)]],\n"
-     "                                 uint gid [[thread_position_in_grid]],\n"
-     "                                 uint2 tg_pos [[threadgroup_position_in_grid]]) {\n"
+     "                                 uint2 gid [[thread_position_in_grid]],\n"
+     "                                 uint2 tg_pos [[threadgroup_position_in_grid]],\n"
+     "                                 uint2 tid [[thread_position_in_threadgroup]],\n"
+     "                                 uint2 tg_size [[threads_per_threadgroup]]) {\n"
+     "    threadgroup float partial[2][32];\n"
+     "    const uint row = tg_pos.y * tg_size.y + tid.y;\n"
+     "    const uint col = tg_pos.x * tg_size.x + tid.x;\n"
      "    float acc = 0.0f;\n"
-     "    uint row = tg_pos.y;\n"
-     "    if (row < 64u) {\n"
-     "        uint base = row * 128u + gid;\n"
-     "        acc = (float)weights[base & 8191u] * scales[row] * x[gid & 127u];\n"
-     "        y[row] = acc;\n"
+     "    if (gid.y < 64u && row < 64u && col < 128u) {\n"
+     "        for (uint c = col; c < 128u; c += 32u) {\n"
+     "            const uint base = row * 128u + c;\n"
+     "            acc += (float)weights[base & 8191u] * scales[row] * x[c];\n"
+     "        }\n"
+     "    }\n"
+     "    if (tid.y < 2u && tid.x < 32u)\n"
+     "        partial[tid.y][tid.x] = acc;\n"
+     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+     "    if (tid.x == 0u && tid.y < 2u && row < 64u) {\n"
+     "        float sum = 0.0f;\n"
+     "        for (uint i = 0; i < 32u; i++)\n"
+     "            sum += partial[tid.y][i];\n"
+     "        y[row] = sum;\n"
      "    }\n"
      "}\n"
      "\n"
@@ -207,10 +226,10 @@ static void print_dry_run(void)
            "chained_dispatches=2 expected=rmsnorm_softmax_invariants\n",
            kWorkloadRmsNorm, kKernelRmsNorm, PROBE_RMS_ELEMENTS, PROBE_RMS_TG_THREADS,
            (unsigned)PROBE_RMS_DYNAMIC_BYTES);
-    printf("plan: workload=%s kernel=%s rows=%u cols=%u tg_xy=%ux%u wave_size=32 "
+    printf("plan: workload=%s kernel=%s rows=%u cols=%u tg_xy=%ux%u tg_grid=%ux%u wave_size=32 "
            "expected=quantized_gemv_match\n",
            kWorkloadQuantMatmul, kKernelQuantMatmul, PROBE_GEMV_ROWS, PROBE_GEMV_COLS,
-           PROBE_GEMV_TG_X, PROBE_GEMV_TG_Y);
+           PROBE_GEMV_TG_X, PROBE_GEMV_TG_Y, PROBE_GEMV_TG_GRID_X, PROBE_GEMV_TG_GRID_Y);
     printf("plan: workload=%s kernel=%s stages=%u elements=%u tg_threads=%u "
            "dispatch=dispatchThreadgroupsWithIndirectBuffer atomic_counter=1 expected=moe_batch_match\n",
            kWorkloadMoeIndirect, kKernelMoeIndirect, PROBE_MOE_STAGES, PROBE_MOE_ELEMENTS,
@@ -240,6 +259,39 @@ static int cpu_ref_quant_matmul(const uint8_t *weights, const float *scales, con
             acc += ((float)weights[(r * PROBE_GEMV_COLS + c) & 8191u]) * scales[r] * x[c];
         }
         y_out[r] = acc;
+    }
+    return 0;
+}
+
+/* Mirrors the p3_quant_matmul_gemv threadgroup tiling and 32-lane LDS reduction so the offline
+ * self-test catches indexing/dispatch drift even when the Metal compiler is unavailable. */
+static int cpu_ref_quant_matmul_tiled(const uint8_t *weights, const float *scales, const float *x,
+                                      float *y_out)
+{
+    for (uint32_t tgx = 0; tgx < PROBE_GEMV_TG_GRID_X; tgx++) {
+        for (uint32_t tgy = 0; tgy < PROBE_GEMV_TG_GRID_Y; tgy++) {
+            for (uint32_t ty = 0; ty < PROBE_GEMV_TG_Y; ty++) {
+                const uint32_t row = tgy * PROBE_GEMV_TG_Y + ty;
+                float partial[PROBE_GEMV_TG_X];
+                for (uint32_t tx = 0; tx < PROBE_GEMV_TG_X; tx++) {
+                    const uint32_t col = tgx * PROBE_GEMV_TG_X + tx;
+                    float acc = 0.0f;
+                    if (row < PROBE_GEMV_ROWS && col < PROBE_GEMV_COLS) {
+                        for (uint32_t c = col; c < PROBE_GEMV_COLS; c += PROBE_GEMV_TG_X) {
+                            acc += ((float)weights[(row * PROBE_GEMV_COLS + c) & 8191u]) *
+                                   scales[row] * x[c];
+                        }
+                    }
+                    partial[tx] = acc;
+                }
+                if (row < PROBE_GEMV_ROWS) {
+                    float sum = 0.0f;
+                    for (uint32_t i = 0; i < PROBE_GEMV_TG_X; i++)
+                        sum += partial[i];
+                    y_out[row] = sum;
+                }
+            }
+        }
     }
     return 0;
 }
@@ -351,20 +403,28 @@ static int run_self_test(void)
         printf("self_test: PASS check=%s rms_scale=%.4f\n", kWorkloadRmsNorm, rms_scale);
     }
 
-    /* Quantized Matmul sanity. */
+    /* Quantized Matmul sanity: scalar CPU reference and the tiled kernel indexing must agree. */
     uint8_t w[PROBE_GEMV_ROWS * PROBE_GEMV_COLS];
-    float sc[PROBE_GEMV_ROWS], x[PROBE_GEMV_COLS], y[PROBE_GEMV_ROWS];
+    float sc[PROBE_GEMV_ROWS], x[PROBE_GEMV_COLS], y[PROBE_GEMV_ROWS], yTiled[PROBE_GEMV_ROWS];
     for (uint32_t r = 0; r < PROBE_GEMV_ROWS; r++) {
         sc[r] = 0.25f;
         for (uint32_t c = 0; c < PROBE_GEMV_COLS; c++) w[r * PROBE_GEMV_COLS + c] = (uint8_t)((r + c) & 15u);
     }
     for (uint32_t c = 0; c < PROBE_GEMV_COLS; c++) x[c] = 0.5f;
     cpu_ref_quant_matmul(w, sc, x, y);
-    if (fabsf(y[0] - 120.0f) > 1e-2f || fabsf(y[PROBE_GEMV_ROWS - 1u] - 120.0f) > 1e-2f) {
-        printf("self_test: FAIL check=%s y0=%.4f\n", kWorkloadQuantMatmul, y[0]);
+    cpu_ref_quant_matmul_tiled(w, sc, x, yTiled);
+    int gemvMismatch = 0;
+    for (uint32_t r = 0; r < PROBE_GEMV_ROWS; r++) {
+        if (fabsf(y[r] - yTiled[r]) > 1e-4f) gemvMismatch = 1;
+    }
+    if (fabsf(y[0] - 120.0f) > 1e-2f || fabsf(y[PROBE_GEMV_ROWS - 1u] - 120.0f) > 1e-2f ||
+        gemvMismatch) {
+        printf("self_test: FAIL check=%s y0=%.4f tiled0=%.4f mismatch=%d\n", kWorkloadQuantMatmul,
+               y[0], yTiled[0], gemvMismatch);
         failures++;
     } else {
-        printf("self_test: PASS check=%s rows=%u y0=%.2f\n", kWorkloadQuantMatmul, PROBE_GEMV_ROWS, y[0]);
+        printf("self_test: PASS check=%s rows=%u y0=%.2f tiled_match=1\n", kWorkloadQuantMatmul,
+               PROBE_GEMV_ROWS, y[0]);
     }
 
     /* MoE Indirect batch sanity. */
