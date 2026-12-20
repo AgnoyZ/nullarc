@@ -153,6 +153,8 @@ typedef struct {
 #define NVMTL_PRESENT_REJECT_IB_OVERFLOW           (1u << 16)
 #define NVMTL_PRESENT_REJECT_INVALID_EPILOGUE      (1u << 17)
 #define NVMTL_PRESENT_REJECT_BAD_ARG               (1u << 18)
+#define NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF       (1u << 19) /* NVMTL_RENDER_PRESENT != "1": RADV present path */
+#define NVMTL_PRESENT_REJECT_MISSING_FENCE         (1u << 20) /* native present requires a valid 64-bit fence witness */
 
 typedef enum {
     NVMTL_PRESENT_OK = 0,
@@ -229,6 +231,77 @@ typedef struct {
     uint64_t present_count;
     nvmtl_present_stats stats;
 } nvmtl_present_tracker;
+
+/* ---- Wave 7C / P10-3b (Item 206): Native Present Opt-In Gate & Fence-Sync Glue -------------------------------- */
+
+/* Explicit opt-in gate: active only when NVMTL_RENDER_PRESENT == exact "1" AND the native render
+ * opt-in contract already holds (NVMTL_RENDER_BACKEND=native + exact NVMTL_RENDER_ALLOW_PROC +
+ * no NVMTL_NO_NATIVE_RENDER=1). Default OFF leaves every present on the untouched RADV path. */
+#define NVMTL_PRESENT_ENV_RENDER_PRESENT "NVMTL_RENDER_PRESENT"
+
+/* -1 uninitialized, 0 disabled (default), 1 opt-in native present fence-sync enabled. */
+extern int nvmtl_present_gate_state_cached;
+
+int nvmtl_present_gate_init_from_env(void);
+void nvmtl_present_gate_reset_cache(void);
+void nvmtl_present_gate_configure(const char *enable_env, int reset_stats);
+int nvmtl_present_gate_parse_env(const char *enable_env);
+
+static inline int nvmtl_present_native_gate_enabled(void)
+{
+    const int st = __atomic_load_n(&nvmtl_present_gate_state_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st >= 0, 1)) return st;
+    return nvmtl_present_gate_init_from_env();
+}
+
+typedef struct {
+    uint64_t attempts;
+    uint64_t native_presents;
+    uint64_t radv_fallbacks;
+    uint64_t gate_off;
+    uint64_t invalid_desc;
+    uint64_t non_linear;
+    uint64_t bad_fence;
+    uint64_t fence_wait_failed;
+    uint64_t state_errors;
+} nvmtl_present_native_stats;
+
+void nvmtl_present_native_stats_reset(void);
+void nvmtl_present_native_stats_get(nvmtl_present_native_stats *out);
+size_t nvmtl_present_native_format_stats(const nvmtl_present_native_stats *st, char *buf, size_t buf_len);
+
+/* Injectable post-fence hooks used by the native completion path (offline tests drive mock hooks). */
+typedef struct {
+    /* Block until the native GPU fence (fence_seq) retires. Return 0 on success. NULL = already waited. */
+    int (*wait_native_fence)(void *ctx, uint64_t fence_seq);
+    /* Present the linear IOSurface drawable (only invoked AFTER wait_native_fence succeeds). */
+    void (*present_drawable)(void *ctx);
+    void *ctx;
+} nvmtl_present_native_ops;
+
+typedef struct {
+    int                         native_used; /* 1 = native present fence-sync succeeded; 0 = RADV fallback */
+    uint32_t                    reject_mask; /* NVMTL_PRESENT_REJECT_* reason when native_used == 0 */
+    uint64_t                    fence_va;
+    uint64_t                    fence_seq;
+    uint32_t                    epilogue_dw;
+    nvmtl_present_epilogue_info epilogue;
+} nvmtl_present_native_result;
+
+/* Pre-submit validation: returns 1 when native present fence-sync is eligible (gate ON + valid
+ * linear IOSurface drawable), 0 to fall back cleanly to RADV. Never mutates the tracker. */
+int nvmtl_present_native_prepare(const nvmtl_present_desc *desc, uint32_t *reject_mask_out);
+
+/* Full native present handoff: gate + descriptor validation -> ACQUIRE -> RENDERING ->
+ * validated Present flush epilogue (fence witness) -> wait native GPU fence -> PRESENTED ->
+ * RETIRED. On any refusal returns non-OK with native_used == 0 (clean RADV fallback). */
+nvmtl_present_status nvmtl_present_native_execute(nvmtl_present_tracker *tracker,
+                                                   const nvmtl_present_desc *desc,
+                                                   uint64_t fence_va,
+                                                   uint64_t fence_seq,
+                                                   int depth_active,
+                                                   const nvmtl_present_native_ops *ops,
+                                                   nvmtl_present_native_result *out);
 
 /* ---- Public API -------------------------------------------------------------------------------------------------- */
 const char *nvmtl_present_status_name(nvmtl_present_status st);
