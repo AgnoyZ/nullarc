@@ -340,12 +340,35 @@ class OfflineCiRunnerTest(unittest.TestCase):
     def test_catalog_is_strictly_offline_and_covers_all_groups(self):
         catalog = ci_mod.build_suite_catalog()
         ci_mod.validate_catalog_offline_only(catalog)
-        groups_present = {s.group for s in catalog}
+        groups_present = {g for s in catalog for g in ci_mod.suite_groups(s)}
         self.assertEqual(groups_present, set(ci_mod.VALID_GROUPS))
         names = [s.name for s in catalog]
         self.assertEqual(len(names), len(set(names)), "Duplicate suite names in catalog")
         self.assertIn("nmplugin-compile", names)
         self.assertIn("privacy-audit", names)
+        # PR #136-#149 offline suites must stay wired into the unified catalog.
+        for expected in (
+            "winsys-compile-and-resilience",
+            "native-metal-compute-p3",
+            "native-metal-render-multipass",
+            "native-metal-isa-cache",
+            "native-metal-scratch-heap-sync",
+            "native-metal-device-cmdsched",
+            "native-metal-render-ext",
+            "native-metal-argbuf-funcconst",
+            "native-metal-icb-query",
+            "native-metal-core-runtime",
+            "stage3-air-nir-phase12-13",
+            "stage3-air-nir-loader",
+            "security-wave6-staging",
+        ):
+            self.assertIn(expected, names)
+        # Legacy groups must remain valid selection tags.
+        for legacy in ("nmplugin", "render", "compute", "vcn", "security"):
+            self.assertTrue(
+                ci_mod.select_suites(catalog, [legacy]),
+                f"legacy group {legacy!r} selected no suites",
+            )
 
     def test_sanitized_env_clears_ambient_live_vars(self):
         dirty = {

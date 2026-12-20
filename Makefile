@@ -2963,3 +2963,54 @@ $(TEST_BIN_DIR)/test_native_argbuf_funcconst: tests/test_native_argbuf_funcconst
 test-native-argbuf-funcconst: $(TEST_BIN_DIR)/test_native_argbuf_funcconst
 	$(TEST_BIN_DIR)/test_native_argbuf_funcconst
 # ---- End Item 188 (P8-3) ----
+
+
+# ---- Item 193 (P9-3): Unified Native Metal C11 offline regression sweep (strictly offline, 0 GPU submissions) ----
+# Runs every standalone Native Metal C11 suite (compute, blit/blit-engine, render G0/G0.5/G1/G2, multi-pass,
+# render extensions, ISA cache, scratch/heap/sync, device/cmd-sched, argbuf/funcconst, ICB/query, core runtime)
+# in sequence under `nice -n 15` with `-j1` so `build/` objects never race. Never touches the live system.
+NATIVE_METAL_ALL_TARGETS = \
+	check-native-compute-compile \
+	check-native-compute-r3n \
+	check-native-blit-compile \
+	check-native-render-g0-compile \
+	check-native-render-g05-compile \
+	check-native-render-g1-plan-compile \
+	check-native-render-g1-runtime-compile \
+	check-native-render-g1-compositor-compile \
+	check-native-render-g2-compile \
+	check-native-render-g2-runtime-compile \
+	check-native-render-multipass-compile \
+	check-native-render-ext-compile \
+	test-native-compute-backend \
+	test-native-compute-p3 \
+	test-metal-native-compute-p3-probe \
+	test-native-blit \
+	test-native-render-g0 \
+	test-native-render-g05 \
+	test-native-render-g1-plan \
+	test-native-render-g1-runtime \
+	test-native-render-g1-compositor \
+	test-metal-native-render-g1-compositor-probe \
+	test-native-render-g2 \
+	test-native-render-g2-probe \
+	test-native-render-g2-runtime \
+	test-metal-native-render-g2-probe \
+	test-native-render-multipass \
+	test-native-render-ext \
+	test-native-isa-cache \
+	test-native-scratch-heap-sync \
+	test-native-device-cmdsched \
+	test-native-argbuf-funcconst \
+	test-native-icb-query \
+	test-native-core-runtime
+
+.PHONY: test-native-all
+test-native-all:
+	@set -e; \
+	for t in $(NATIVE_METAL_ALL_TARGETS); do \
+		echo "=== [test-native-all] $$t ==="; \
+		nice -n 15 $(MAKE) -j1 $$t || exit 1; \
+	done; \
+	echo "test-native-all: OK ($$(echo $(NATIVE_METAL_ALL_TARGETS) | wc -w | tr -d ' ') standalone Native Metal C11 offline targets, 0 GPU submissions)"
+# ---- End Item 193 (P9-3) ----
