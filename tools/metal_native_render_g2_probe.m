@@ -163,10 +163,13 @@ static void print_env_summary(void)
 {
     printf("env: NVMTL_RENDER_BACKEND=%s NVMTL_RENDER_ALLOW_PROC=%s NVMTL_NO_NATIVE_RENDER=%s "
            "NVMTL_RENDER_G2=%s NVMTL_RENDER_G2_ENABLE=%s NVMTL_AIR_GRAPHICS_COMPILER=%s "
+           "NVMTL_RENDER_SHADOW_DIFF=%s NVMTL_RENDER_SHADOW_DIFF_TOL=%s "
            "render_mode=%s\n",
            env_or_unset("NVMTL_RENDER_BACKEND"), env_or_unset("NVMTL_RENDER_ALLOW_PROC"),
            env_or_unset("NVMTL_NO_NATIVE_RENDER"), env_or_unset("NVMTL_RENDER_G2"),
            env_or_unset("NVMTL_RENDER_G2_ENABLE"), env_or_unset("NVMTL_AIR_GRAPHICS_COMPILER"),
+           env_or_unset("NVMTL_RENDER_SHADOW_DIFF"),
+           env_or_unset("NVMTL_RENDER_SHADOW_DIFF_TOL"),
            env_optin_selected() ? "optin" : "control");
 }
 

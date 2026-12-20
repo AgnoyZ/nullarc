@@ -35,6 +35,7 @@ struct nvmtl_ss_binding {
     uint32_t surfaceID;
     uint32_t bo;
     uint64_t length;
+    uint64_t cookie;
     /* A binding is an export on ONE registration. Including its connection and epoch in the identity keeps a
      * re-adopted connection from silently reusing an export made on the closed one, exactly as for a receipt. */
     uint64_t connection;
@@ -1294,6 +1295,7 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         slot->surfaceID = surfaceID;
         slot->bo = bo;
         slot->length = length;
+        slot->cookie = cookie;
         slot->connection = connection;
         slot->epoch = epoch;
         slot->refs = 0;   /* a reclaimed stale slot must not inherit the dead registration's wrapper count */
@@ -1526,6 +1528,19 @@ int nvmtl_surf_share_grant(uint32_t surfaceID, nvmtl_ss_grant *out)
     }
     pthread_mutex_unlock(&g_ss_lock);
     return out->bo ? 0 : -1;
+}
+
+int nvmtl_surf_share_cookie(uint32_t surfaceID, uint64_t *cookieOut)
+{
+    if (cookieOut) *cookieOut = 0ull;
+    if (!surfaceID || !cookieOut) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    const struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
+    if (slot && slot->bo && slot->cookie) {
+        *cookieOut = slot->cookie;
+    }
+    pthread_mutex_unlock(&g_ss_lock);
+    return *cookieOut ? 0 : -1;
 }
 
 /* Publish the grant for exactly one upcoming host import. The Mesa side pairs (pointer, size) with the handle and

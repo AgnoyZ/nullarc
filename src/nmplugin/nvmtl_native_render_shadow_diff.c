@@ -23,11 +23,17 @@ int nvmtl_g1_shadow_diff_state_cached = -1;
 
 static pthread_mutex_t g_diff_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_diff_tol_cached = NVMTL_G1_SHADOW_DIFF_DEFAULT_TOL;
+static uint32_t g_diff_max_logs_cached = NVMTL_G1_SHADOW_DIFF_DEFAULT_MAX_LOGS;
+static uint32_t g_diff_logs_emitted;
+static nvmtl_g1_shadow_diff_log_sink_fn g_diff_log_sink;
+static void *g_diff_log_sink_user;
 
 static uint64_t g_diff_passes_compared;
 static uint64_t g_diff_passes_exact;
 static uint64_t g_diff_passes_within_tol;
 static uint64_t g_diff_passes_mismatched;
+static uint64_t g_diff_passes_skipped;
+static uint64_t g_diff_skip_hist[NVMTL_G1_DIFF_SKIP_REASON_COUNT];
 static uint32_t g_diff_worst_max_delta;
 
 /* ---- Environment Parsing & Configuration ------------------------------------------------------------------------ */
@@ -67,11 +73,21 @@ int nvmtl_g1_shadow_diff_init_from_env(void)
 
     const char *en = getenv(NVMTL_G1_ENV_SHADOW_DIFF);
     const char *tol_s = getenv(NVMTL_G1_ENV_SHADOW_DIFF_TOL);
+    const char *max_logs_s = getenv(NVMTL_G1_ENV_SHADOW_DIFF_MAX_LOGS);
     uint32_t tol = NVMTL_G1_SHADOW_DIFF_DEFAULT_TOL;
+    uint32_t max_logs = NVMTL_G1_SHADOW_DIFF_DEFAULT_MAX_LOGS;
+    if (max_logs_s && max_logs_s[0] >= '0' && max_logs_s[0] <= '9') {
+        char *end = NULL;
+        const unsigned long long v = strtoull(max_logs_s, &end, 10);
+        if (end && end != max_logs_s && *end == '\0' && v <= (unsigned long long)NVMTL_G1_SHADOW_DIFF_MAX_LOGS_CAP) {
+            max_logs = (uint32_t)v;
+        }
+    }
     const int enabled = nvmtl_g1_shadow_diff_parse_env(en, tol_s, &tol);
 
     pthread_mutex_lock(&g_diff_lock);
     __atomic_store_n(&g_diff_tol_cached, tol, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_diff_max_logs_cached, max_logs, __ATOMIC_RELEASE);
     __atomic_store_n(&nvmtl_g1_shadow_diff_state_cached, enabled ? 1 : 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_diff_lock);
     return enabled;
@@ -81,6 +97,7 @@ void nvmtl_g1_shadow_diff_reset_cache(void)
 {
     pthread_mutex_lock(&g_diff_lock);
     __atomic_store_n(&g_diff_tol_cached, NVMTL_G1_SHADOW_DIFF_DEFAULT_TOL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_diff_max_logs_cached, NVMTL_G1_SHADOW_DIFF_DEFAULT_MAX_LOGS, __ATOMIC_RELEASE);
     __atomic_store_n(&nvmtl_g1_shadow_diff_state_cached, -1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_diff_lock);
 }
@@ -267,7 +284,10 @@ void nvmtl_g1_shadow_diff_stats_reset(void)
     g_diff_passes_exact = 0ull;
     g_diff_passes_within_tol = 0ull;
     g_diff_passes_mismatched = 0ull;
+    g_diff_passes_skipped = 0ull;
+    memset(g_diff_skip_hist, 0, sizeof g_diff_skip_hist);
     g_diff_worst_max_delta = 0u;
+    g_diff_logs_emitted = 0u;
     pthread_mutex_unlock(&g_diff_lock);
 }
 
@@ -279,8 +299,77 @@ void nvmtl_g1_shadow_diff_stats_get(nvmtl_g1_shadow_diff_stats *out)
     out->passes_exact = g_diff_passes_exact;
     out->passes_within_tol = g_diff_passes_within_tol;
     out->passes_mismatched = g_diff_passes_mismatched;
+    out->passes_skipped = g_diff_passes_skipped;
+    memcpy(out->skip_reason_hist, g_diff_skip_hist, sizeof out->skip_reason_hist);
     out->worst_max_delta = g_diff_worst_max_delta;
     pthread_mutex_unlock(&g_diff_lock);
+}
+
+void nvmtl_g1_shadow_diff_record_skip(nvmtl_g1_shadow_diff_skip_reason reason)
+{
+    const uint32_t idx = ((unsigned)reason < (unsigned)NVMTL_G1_DIFF_SKIP_REASON_COUNT)
+                             ? (uint32_t)reason
+                             : (uint32_t)NVMTL_G1_DIFF_SKIP_NONE;
+    pthread_mutex_lock(&g_diff_lock);
+    g_diff_passes_skipped++;
+    g_diff_skip_hist[idx]++;
+    pthread_mutex_unlock(&g_diff_lock);
+}
+
+const char *nvmtl_g1_shadow_diff_skip_reason_name(nvmtl_g1_shadow_diff_skip_reason reason)
+{
+    switch (reason) {
+    case NVMTL_G1_DIFF_SKIP_NONE:               return "none";
+    case NVMTL_G1_DIFF_SKIP_DISABLED:           return "disabled";
+    case NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT:    return "unsupported_fmt";
+    case NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM:     return "no_target_geom";
+    case NVMTL_G1_DIFF_SKIP_ALLOC_FAILED:       return "alloc_failed";
+    case NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL: return "native_submit_fail";
+    case NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL:   return "native_wait_fail";
+    case NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL:  return "ref_readback_fail";
+    case NVMTL_G1_DIFF_SKIP_COMPARE_INVALID:    return "compare_invalid";
+    default:                                    return "unknown";
+    }
+}
+
+void nvmtl_g1_shadow_diff_set_log_sink(nvmtl_g1_shadow_diff_log_sink_fn fn, void *user)
+{
+    pthread_mutex_lock(&g_diff_lock);
+    g_diff_log_sink = fn;
+    g_diff_log_sink_user = user;
+    pthread_mutex_unlock(&g_diff_lock);
+}
+
+void nvmtl_g1_shadow_diff_set_max_logs(uint32_t max_logs)
+{
+    if (max_logs > NVMTL_G1_SHADOW_DIFF_MAX_LOGS_CAP)
+        max_logs = NVMTL_G1_SHADOW_DIFF_MAX_LOGS_CAP;
+    pthread_mutex_lock(&g_diff_lock);
+    __atomic_store_n(&g_diff_max_logs_cached, max_logs, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_diff_lock);
+}
+
+uint32_t nvmtl_g1_shadow_diff_max_logs(void)
+{
+    if (__atomic_load_n(&nvmtl_g1_shadow_diff_state_cached, __ATOMIC_ACQUIRE) < 0)
+        (void)nvmtl_g1_shadow_diff_init_from_env();
+    return __atomic_load_n(&g_diff_max_logs_cached, __ATOMIC_ACQUIRE);
+}
+
+static void g1_diff_emit_log(const char *line)
+{
+    if (!line || !line[0]) return;
+    nvmtl_g1_shadow_diff_log_sink_fn fn = NULL;
+    void *user = NULL;
+    pthread_mutex_lock(&g_diff_lock);
+    const uint32_t cap = __atomic_load_n(&g_diff_max_logs_cached, __ATOMIC_ACQUIRE);
+    if (g_diff_log_sink && g_diff_logs_emitted < cap) {
+        g_diff_logs_emitted++;
+        fn = g_diff_log_sink;
+        user = g_diff_log_sink_user;
+    }
+    pthread_mutex_unlock(&g_diff_lock);
+    if (fn) fn(line, user);
 }
 
 void nvmtl_g1_shadow_diff_record_result(const nvmtl_g1_shadow_diff_result *res)
@@ -321,11 +410,12 @@ size_t nvmtl_g1_shadow_diff_format_stats(const nvmtl_g1_shadow_diff_stats *st,
     if (!st) return 0u;
     return g1_diff_append(buf, buf_len, 0u,
                           "passes_compared=%llu passes_exact=%llu passes_within_tol=%llu "
-                          "passes_mismatched=%llu worst_max_delta=%u",
+                          "passes_mismatched=%llu passes_skipped=%llu worst_max_delta=%u",
                           (unsigned long long)st->passes_compared,
                           (unsigned long long)st->passes_exact,
                           (unsigned long long)st->passes_within_tol,
                           (unsigned long long)st->passes_mismatched,
+                          (unsigned long long)st->passes_skipped,
                           st->worst_max_delta);
 }
 
@@ -354,6 +444,133 @@ size_t nvmtl_g1_shadow_diff_format_result(const nvmtl_g1_shadow_diff_result *res
         off = g1_diff_append(buf, buf_len, off, " bbox=%u,%u..%u,%u samples=%u",
                              res->bbox_min_x, res->bbox_min_y, res->bbox_max_x, res->bbox_max_y,
                              res->sample_count);
+        if (res->sample_count > 0u) {
+            const nvmtl_g1_shadow_diff_sample *s0 = &res->samples[0];
+            off = g1_diff_append(buf, buf_len, off,
+                                 " first=(%u,%u) nat=%u,%u,%u,%u ref=%u,%u,%u,%u",
+                                 s0->x, s0->y,
+                                 (unsigned)s0->native_rgba[0], (unsigned)s0->native_rgba[1],
+                                 (unsigned)s0->native_rgba[2], (unsigned)s0->native_rgba[3],
+                                 (unsigned)s0->ref_rgba[0], (unsigned)s0->ref_rgba[1],
+                                 (unsigned)s0->ref_rgba[2], (unsigned)s0->ref_rgba[3]);
+        }
     }
     return off;
+}
+
+int nvmtl_g1_shadow_diff_fmt_from_g1(uint32_t g1_fmt, nvmtl_g1_shadow_diff_fmt *out)
+{
+    if (!out) return -1;
+    switch (g1_fmt) {
+    case 1u: /* NVMTL_G1_FMT_BGRA8_UNORM */
+    case 2u: /* NVMTL_G1_FMT_BGRA8_SRGB */
+        *out = NVMTL_G1_DIFF_FMT_BGRA8;
+        return 0;
+    case 3u: /* NVMTL_G1_FMT_RGBA8_UNORM */
+    case 4u: /* NVMTL_G1_FMT_RGBA8_SRGB */
+        *out = NVMTL_G1_DIFF_FMT_RGBA8;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+int nvmtl_g1_shadow_diff_fmt_from_mtl(uint32_t mtl_fmt, nvmtl_g1_shadow_diff_fmt *out)
+{
+    if (!out) return -1;
+    switch (mtl_fmt) {
+    case 70u: /* MTLPixelFormatRGBA8Unorm */
+    case 71u: /* MTLPixelFormatRGBA8Unorm_sRGB */
+        *out = NVMTL_G1_DIFF_FMT_RGBA8;
+        return 0;
+    case 80u: /* MTLPixelFormatBGRA8Unorm */
+    case 81u: /* MTLPixelFormatBGRA8Unorm_sRGB */
+        *out = NVMTL_G1_DIFF_FMT_BGRA8;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+int nvmtl_g1_shadow_diff_run_live(const nvmtl_g1_shadow_diff_live_ops *ops,
+                                  nvmtl_g1_shadow_diff_backend backend,
+                                  nvmtl_g1_shadow_diff_result *out_res,
+                                  nvmtl_g1_shadow_diff_skip_reason *out_skip)
+{
+    if (out_res) memset(out_res, 0, sizeof *out_res);
+    if (out_skip) *out_skip = NVMTL_G1_DIFF_SKIP_NONE;
+
+    if (!nvmtl_g1_shadow_diff_enabled()) {
+        if (ops && ops->cleanup) ops->cleanup(ops->ctx);
+        if (out_skip) *out_skip = NVMTL_G1_DIFF_SKIP_DISABLED;
+        return 0;
+    }
+
+    const char *tag = (backend == NVMTL_G1_DIFF_BACKEND_G2) ? "g2" : "g1";
+    if (!ops || !ops->wait_native || !ops->readback_pair) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_COMPARE_INVALID);
+        if (out_skip) *out_skip = NVMTL_G1_DIFF_SKIP_COMPARE_INVALID;
+        if (ops && ops->cleanup) ops->cleanup(ops->ctx);
+        return -1;
+    }
+
+    if (ops->wait_native(ops->ctx) != 0) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL);
+        if (out_skip) *out_skip = NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL;
+        char line[192];
+        snprintf(line, sizeof line, "shadow-diff[%s]: skipped reason=%s",
+                 tag, nvmtl_g1_shadow_diff_skip_reason_name(NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL));
+        g1_diff_emit_log(line);
+        if (ops->cleanup) ops->cleanup(ops->ctx);
+        return -1;
+    }
+
+    nvmtl_g1_shadow_diff_live_input io;
+    memset(&io, 0, sizeof io);
+    io.backend = backend;
+    if (ops->readback_pair(ops->ctx, &io) != 0 || !io.native_pixels || !io.ref_pixels) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL);
+        if (out_skip) *out_skip = NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL;
+        char line[192];
+        snprintf(line, sizeof line, "shadow-diff[%s]: skipped reason=%s",
+                 tag, nvmtl_g1_shadow_diff_skip_reason_name(NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL));
+        g1_diff_emit_log(line);
+        if (ops->cleanup) ops->cleanup(ops->ctx);
+        return -1;
+    }
+
+    nvmtl_g1_shadow_diff_image nat_img;
+    nat_img.pixels = io.native_pixels;
+    nat_img.width = io.width;
+    nat_img.height = io.height;
+    nat_img.row_pitch = io.row_pitch;
+    nat_img.buf_bytes = io.buf_bytes;
+    nat_img.format = io.format;
+
+    nvmtl_g1_shadow_diff_image ref_img;
+    ref_img.pixels = io.ref_pixels;
+    ref_img.width = io.width;
+    ref_img.height = io.height;
+    ref_img.row_pitch = io.ref_row_pitch ? io.ref_row_pitch : io.row_pitch;
+    ref_img.buf_bytes = io.ref_buf_bytes ? io.ref_buf_bytes : io.buf_bytes;
+    ref_img.format = io.ref_format;
+
+    nvmtl_g1_shadow_diff_result local_res;
+    nvmtl_g1_shadow_diff_result *dst = out_res ? out_res : &local_res;
+    const int rc = nvmtl_g1_shadow_diff_compare_if_enabled(
+        &nat_img, &ref_img, io.has_roi ? &io.roi : NULL, dst);
+    if (ops->cleanup) ops->cleanup(ops->ctx);
+
+    if (rc != 1) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_COMPARE_INVALID);
+        if (out_skip) *out_skip = NVMTL_G1_DIFF_SKIP_COMPARE_INVALID;
+        return -1;
+    }
+
+    char summary[320];
+    nvmtl_g1_shadow_diff_format_result(dst, summary, sizeof summary);
+    char line[384];
+    snprintf(line, sizeof line, "shadow-diff[%s]: %s", tag, summary);
+    g1_diff_emit_log(line);
+    return 1;
 }

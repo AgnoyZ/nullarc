@@ -1086,7 +1086,86 @@ struct nvmtl_g1_runtime_capture {
     g1_rt_poison_ref poison[NVMTL_G1_RUNTIME_MAX_POISON];
     uint32_t n_poison;
     int poison_overflow;
+
+    /* Wave 7A / P10-3a: real IOSurface -> VMID-B imported BO leases pinned by this capture. */
+    nvmtl_iosurface_vmidb_cache *iosurf_cache_override;
+    nvmtl_iosurface_vmidb_cache *iosurf_lease_caches[NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES];
+    nvmtl_iosurface_vmidb_lease  iosurf_leases[NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES];
+    uint32_t n_iosurf_leases;
 };
+
+static nvmtl_iosurface_vmidb_cache *g_g1_iosurf_vmidb_cache = NULL;
+
+void nvmtl_g1_runtime_set_iosurface_vmidb_cache(nvmtl_iosurface_vmidb_cache *cache)
+{
+    __atomic_store_n(&g_g1_iosurf_vmidb_cache, cache, __ATOMIC_RELEASE);
+}
+
+nvmtl_iosurface_vmidb_cache *nvmtl_g1_runtime_get_iosurface_vmidb_cache(void)
+{
+    return __atomic_load_n(&g_g1_iosurf_vmidb_cache, __ATOMIC_ACQUIRE);
+}
+
+void nvmtl_g1_runtime_capture_set_iosurface_vmidb_cache(nvmtl_g1_runtime_capture *cap,
+                                                        nvmtl_iosurface_vmidb_cache *cache)
+{
+    if (!cap || cap->finalized) return;
+    cap->iosurf_cache_override = cache;
+}
+
+static void g1_rt_capture_resolve_iosurface_vmidb(nvmtl_g1_runtime_capture *cap,
+                                                  nvmtl_g1_surface_desc *surf)
+{
+    if (!cap || !surf || !surf->is_iosurface) return;
+
+    /* Never trust a caller-supplied synthetic VMID-B VA on an IOSurface. Non-linear IOSurfaces
+     * always fail closed with TILED_SURFACE / NO_VMIDB_VA. */
+    surf->vmid_b_va = 0ull;
+    if (surf->tiling != NVMTL_G1_TILING_LINEAR_IOSURFACE) {
+        cap->ineligible_mask |= NVMTL_G1_FB_TILED_SURFACE | NVMTL_G1_FB_NO_VMIDB_VA;
+        return;
+    }
+
+    nvmtl_iosurface_vmidb_cache *cache = cap->iosurf_cache_override
+                                             ? cap->iosurf_cache_override
+                                             : nvmtl_g1_runtime_get_iosurface_vmidb_cache();
+    if (!cache) {
+        /* No live selector-23 import cache attached: keep vmid_b_va == 0 (fail-closed NO_VMIDB_VA). */
+        return;
+    }
+
+    nvmtl_iosurface_vmidb_desc idesc;
+    nvmtl_iosurface_vmidb_desc_from_g1_surface(surf, &idesc);
+    nvmtl_iosurface_vmidb_lease lease;
+    uint64_t fb_mask = NVMTL_G1_FB_NONE;
+    const nvmtl_iosurface_vmidb_status st = nvmtl_iosurface_vmidb_acquire(cache, &idesc, &lease, &fb_mask);
+    if (st != NVMTL_IOSURF_VMIDB_OK || lease.gpu_va == 0ull) {
+        surf->vmid_b_va = 0ull;
+        cap->ineligible_mask |= (fb_mask != NVMTL_G1_FB_NONE) ? fb_mask : NVMTL_G1_FB_NO_VMIDB_VA;
+        return;
+    }
+
+    /* Deduplicate leases already pinned by this capture so rebinding the same surface does not
+     * double-pin or exhaust the capture's lease table. */
+    for (uint32_t i = 0u; i < cap->n_iosurf_leases; i++) {
+        if (cap->iosurf_lease_caches[i] == cache &&
+            cap->iosurf_leases[i].entry_id == lease.entry_id) {
+            nvmtl_iosurface_vmidb_release(cache, &lease);
+            surf->vmid_b_va = cap->iosurf_leases[i].gpu_va;
+            return;
+        }
+    }
+    if (cap->n_iosurf_leases >= NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES) {
+        nvmtl_iosurface_vmidb_release(cache, &lease);
+        surf->vmid_b_va = 0ull;
+        cap->ineligible_mask |= NVMTL_G1_FB_UNSUPPORTED_LAYOUT | NVMTL_G1_FB_NO_VMIDB_VA;
+        return;
+    }
+    cap->iosurf_lease_caches[cap->n_iosurf_leases] = cache;
+    cap->iosurf_leases[cap->n_iosurf_leases] = lease;
+    cap->n_iosurf_leases++;
+    surf->vmid_b_va = lease.gpu_va;
+}
 
 static void g1_rt_capture_add_poison(nvmtl_g1_runtime_capture *cap, uint64_t va, uint64_t size)
 {
@@ -1116,6 +1195,12 @@ nvmtl_g1_runtime_capture *nvmtl_g1_runtime_capture_create(void)
 void nvmtl_g1_runtime_capture_destroy(nvmtl_g1_runtime_capture *cap)
 {
     if (!cap) return;
+    for (uint32_t i = 0; i < cap->n_iosurf_leases; i++) {
+        if (cap->iosurf_lease_caches[i] && cap->iosurf_leases[i].entry_id != 0ull) {
+            nvmtl_iosurface_vmidb_release(cap->iosurf_lease_caches[i], &cap->iosurf_leases[i]);
+        }
+    }
+    cap->n_iosurf_leases = 0u;
     for (uint32_t i = 0; i < cap->n_pipes; i++) {
         free(cap->pipes[i].vs_air);
         free(cap->pipes[i].ps_air);
@@ -1151,10 +1236,10 @@ void nvmtl_g1_runtime_capture_set_color0(nvmtl_g1_runtime_capture *cap,
 {
     if (!cap || !ca0 || cap->finalized) return;
     nvmtl_g1_color_attachment_desc c = *ca0;
-    /* Never trust a synthetic host-shadow VMID B VA for a linear IOSurface: only a real
-     * selector-23 export / VMID B mapping may reach the hardware. */
-    if (c.surface.is_iosurface && c.surface.tiling == NVMTL_G1_TILING_LINEAR_IOSURFACE)
-        c.surface.vmid_b_va = 0ull;
+    /* Resolve real selector-23 VMID-B mapping for linear IOSurfaces when an import cache is
+     * attached; fail closed (vmid_b_va = 0) if detached, non-linear, or import fails. */
+    if (c.surface.is_iosurface)
+        g1_rt_capture_resolve_iosurface_vmidb(cap, &c.surface);
     cap->pass.color[0] = c;
     if (c.surface.vmid_a_va != 0ull && c.surface.alloc_bytes != 0ull)
         g1_rt_capture_add_poison(cap, c.surface.vmid_a_va, c.surface.alloc_bytes);
@@ -1285,8 +1370,8 @@ void nvmtl_g1_runtime_capture_set_frag_texture(nvmtl_g1_runtime_capture *cap,
     }
     if (surf) {
         nvmtl_g1_surface_desc s = *surf;
-        if (s.is_iosurface && s.tiling == NVMTL_G1_TILING_LINEAR_IOSURFACE)
-            s.vmid_b_va = 0ull;
+        if (s.is_iosurface)
+            g1_rt_capture_resolve_iosurface_vmidb(cap, &s);
         cap->frag_textures[slot] = s;
         cap->frag_tex_mask |= (1u << slot);
         if (s.vmid_a_va != 0ull && s.alloc_bytes != 0ull)
@@ -1565,6 +1650,56 @@ int nvmtl_g1_runtime_capture_native_buf_at(const nvmtl_g1_runtime_capture *cap, 
     if (native_buf) *native_buf = cap->native_bufs[idx].nb;
     if (va) *va = cap->native_bufs[idx].va;
     if (size) *size = cap->native_bufs[idx].size;
+    return 0;
+}
+
+uint32_t nvmtl_g1_runtime_capture_iosurface_lease_count(const nvmtl_g1_runtime_capture *cap)
+{
+    return cap ? cap->n_iosurf_leases : 0u;
+}
+
+int nvmtl_g1_runtime_capture_iosurface_lease_at(const nvmtl_g1_runtime_capture *cap, uint32_t idx,
+                                                nvmtl_iosurface_vmidb_cache **cache_out,
+                                                nvmtl_iosurface_vmidb_lease *lease_out)
+{
+    if (!cap || idx >= cap->n_iosurf_leases) return -1;
+    if (cache_out) *cache_out = cap->iosurf_lease_caches[idx];
+    if (lease_out) *lease_out = cap->iosurf_leases[idx];
+    return 0;
+}
+
+int nvmtl_g1_runtime_capture_color0_info(const nvmtl_g1_runtime_capture *cap,
+                                         uint32_t *width_out,
+                                         uint32_t *height_out,
+                                         uint32_t *row_pitch_out,
+                                         uint64_t *alloc_bytes_out,
+                                         nvmtl_g1_pixel_format *fmt_out,
+                                         nvmtl_g1_load_action *load_action_out,
+                                         uint64_t *vmid_b_va_out)
+{
+    if (!cap || cap->pass.color_attachment_count != 1u) return -1;
+    const nvmtl_g1_color_attachment_desc *c0 = &cap->pass.color[0];
+    if (width_out) *width_out = c0->surface.width;
+    if (height_out) *height_out = c0->surface.height;
+    if (row_pitch_out) *row_pitch_out = c0->surface.row_pitch_bytes;
+    if (alloc_bytes_out) *alloc_bytes_out = c0->surface.alloc_bytes;
+    if (fmt_out) *fmt_out = c0->surface.format;
+    if (load_action_out) *load_action_out = c0->load_action;
+    if (vmid_b_va_out) *vmid_b_va_out = c0->surface.vmid_b_va;
+    return 0;
+}
+
+int nvmtl_g1_runtime_capture_override_color0_va(nvmtl_g1_runtime_capture *cap,
+                                                uint64_t shadow_gpu_va,
+                                                uint64_t shadow_bytes)
+{
+    if (!cap || cap->pass.color_attachment_count != 1u) return -1;
+    if (shadow_gpu_va == 0ull || (shadow_gpu_va & (NVMTL_G1_SURF_VA_ALIGN - 1ull)) != 0ull) return -1;
+    nvmtl_g1_surface_desc *s = &cap->pass.color[0].surface;
+    /* Never bypass fail-closed checks: only redirect an already valid VMID-B target. */
+    if (s->vmid_b_va == 0ull) return -1;
+    if (shadow_bytes < s->alloc_bytes) return -1;
+    s->vmid_b_va = shadow_gpu_va;
     return 0;
 }
 

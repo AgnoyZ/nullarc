@@ -33,6 +33,7 @@
 #include "nvmtl_srgb_storage_compat.h"
 #include "nvmtl_rt_desc.h"
 #include "nvmtl_surf_share.h"   /* selector 23, opt-in: bind/arm only, never a pixel path */
+#include "nvmtl_native_iosurface_vmidb.h"
 #include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
 #include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
 #include "nvmtl_air_nir_loader.h" /* Stage 3 Phase 5: strict opt-in libnullarc_air_nir.dylib loader */
@@ -5371,6 +5372,9 @@ static pthread_mutex_t g_native_drv_events_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_drv_event_slot g_native_drv_events[NVMTL_DRV_MAX_EVENTS];
 static nvmtl_phxn_c *g_native_phxn;
 static nvmtl_native_async *g_native_async;
+static struct nvmtl_phx_transport *g_native_iosurf_phx_tr;
+static nvmtl_iosurface_vmidb_cache *g_native_iosurf_vmidb_cache;
+static int g_native_iosurf_init_attempted;
 
 int nvmtl_vk_native_optin_process(void)
 {
@@ -6729,6 +6733,9 @@ typedef struct {
     uint32_t n_tex_stages;
     uint32_t render_bo_handles[4]; /* Item 166: per-submit render BOs freed on retirement */
     uint32_t n_render_bos;
+    nvmtl_iosurface_vmidb_cache *iosurf_caches[NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES];
+    nvmtl_iosurface_vmidb_lease  iosurf_leases[NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES];
+    uint32_t n_iosurf_leases;
     int heap;
     int pool_idx;
 } nvmtl_drv_done_ctx;
@@ -6779,6 +6786,14 @@ static void nvmtl_drv_done_trampoline(void *u, uint64_t seqno, nvmtl_pm4_status 
                 if (c->render_bo_handles[i]) (void)nvmtl_phxn_c_bo_free(tc, c->render_bo_handles[i]);
         }
         c->n_render_bos = 0;
+    }
+    if (c->n_iosurf_leases) {
+        for (uint32_t i = 0; i < c->n_iosurf_leases; i++) {
+            if (c->iosurf_caches[i] && c->iosurf_leases[i].entry_id != 0ull) {
+                nvmtl_iosurface_vmidb_release(c->iosurf_caches[i], &c->iosurf_leases[i]);
+            }
+        }
+        c->n_iosurf_leases = 0;
     }
     /* P2: drain any staged storage texture outputs back into their RADV nvk_image before releasing host buffers
      * and the retained Metal textures. */
@@ -12210,6 +12225,42 @@ int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_compl
         done->native_bufs[done->n_native_bufs++] = nb;
     }
 
+    /* Retain any selector-23 IOSurface VMID-B leases pinned by the capture across async GPU flight. */
+    const uint32_t n_il = nvmtl_g1_runtime_capture_iosurface_lease_count(cap);
+    if (n_il > NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES) {
+        nvmtl_render_io_free_bos(&ioctx);
+        for (uint32_t i = 0; i < done->n_native_bufs; i++)
+            nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
+        done->n_native_bufs = 0u;
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        return -1;
+    }
+    for (uint32_t i = 0; i < n_il; i++) {
+        nvmtl_iosurface_vmidb_cache *ic = NULL;
+        nvmtl_iosurface_vmidb_lease il;
+        memset(&il, 0, sizeof il);
+        if (nvmtl_g1_runtime_capture_iosurface_lease_at(cap, i, &ic, &il) != 0 || !ic || il.entry_id == 0ull)
+            continue;
+        if (nvmtl_iosurface_vmidb_retain(ic, &il) != NVMTL_IOSURF_VMIDB_OK) {
+            for (uint32_t k = 0; k < done->n_iosurf_leases; k++)
+                nvmtl_iosurface_vmidb_release(done->iosurf_caches[k], &done->iosurf_leases[k]);
+            done->n_iosurf_leases = 0u;
+            nvmtl_render_io_free_bos(&ioctx);
+            for (uint32_t k = 0; k < done->n_native_bufs; k++)
+                nvmtl_vk_native_buf_release(done->native_bufs[k], 0);
+            done->n_native_bufs = 0u;
+            nvmtl_drv_done_ctx_discard(done);
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_NO_VMIDB_VA);
+            return -1;
+        }
+        done->iosurf_caches[done->n_iosurf_leases] = ic;
+        done->iosurf_leases[done->n_iosurf_leases] = il;
+        done->n_iosurf_leases++;
+    }
+
     nvmtl_g1_runtime_submit_io io;
     memset(&io, 0, sizeof io);
     io.register_isa = nvmtl_render_io_register_isa;
@@ -12235,6 +12286,9 @@ int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_compl
     if (rc == 0) {
         /* Defensive: encode reported success without submitting. */
         nvmtl_render_io_free_bos(&ioctx);
+        for (uint32_t i = 0; i < done->n_iosurf_leases; i++)
+            nvmtl_iosurface_vmidb_release(done->iosurf_caches[i], &done->iosurf_leases[i]);
+        done->n_iosurf_leases = 0u;
         for (uint32_t i = 0; i < done->n_native_bufs; i++)
             nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
         done->n_native_bufs = 0u;
@@ -12244,6 +12298,9 @@ int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_compl
     }
     /* Nothing was submitted: free render BOs, release native references, recycle completion context. */
     nvmtl_render_io_free_bos(&ioctx);
+    for (uint32_t i = 0; i < done->n_iosurf_leases; i++)
+        nvmtl_iosurface_vmidb_release(done->iosurf_caches[i], &done->iosurf_leases[i]);
+    done->n_iosurf_leases = 0u;
     for (uint32_t i = 0; i < done->n_native_bufs; i++)
         nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
     done->n_native_bufs = 0u;
@@ -12355,4 +12412,369 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
     nvmtl_drv_done_ctx_discard(done);
     pthread_mutex_unlock(&g_native_drv_lock);
     return -1;
+}
+
+/* ---- Wave 7A / P10-3a (Item 198): IOSurface VMID-B Import Cache & Live G1/G2 Shadow-Diff Bridge ------------- */
+
+static void nvmtl_vk_iosurface_ensure_cache_locked(void)
+{
+    if (g_native_iosurf_vmidb_cache || g_native_iosurf_init_attempted) return;
+    if (!nvmtl_vk_native_ensure_open() || !g_native_phxn) return;
+    g_native_iosurf_init_attempted = 1;
+
+    const uint64_t conn = nvmtl_phxn_c_connection(g_native_phxn);
+    if (conn == 0ull) return;
+
+    struct nvmtl_phx_transport *tr = NULL;
+    const int st = nvmtl_phx_iosurface_transport_open_borrowed(conn, 0ull, 1, &tr);
+    if (st != 0 || !tr) {
+        nvlog("native iosurface vmidb: borrowed selector-23 transport init failed (%d); failing closed", st);
+        return;
+    }
+    nvmtl_iosurface_vmidb_ops iops;
+    memset(&iops, 0, sizeof iops);
+    if (nvmtl_phx_iosurface_transport_bind_ops(tr, &iops.bo_import_iosurface, &iops.bo_free, &iops.ctx) != 0) {
+        nvmtl_phx_iosurface_transport_close(tr);
+        return;
+    }
+
+    nvmtl_iosurface_vmidb_cache *cache = nvmtl_iosurface_vmidb_cache_create(&iops, NVMTL_IOSURF_VMIDB_DEFAULT_CAPACITY);
+    if (!cache) {
+        nvmtl_phx_iosurface_transport_close(tr);
+        return;
+    }
+    g_native_iosurf_phx_tr = tr;
+    g_native_iosurf_vmidb_cache = cache;
+    nvmtl_g1_runtime_set_iosurface_vmidb_cache(cache);
+    nvlog("native iosurface vmidb: selector-23 import cache armed (cap=%u)", NVMTL_IOSURF_VMIDB_DEFAULT_CAPACITY);
+}
+
+int nvmtl_vk_native_iosurface_prepare_import(uint32_t surface_id, uint32_t plane)
+{
+    if (surface_id == 0u || plane != 0u) return -1;
+    if (!nvmtl_vk_native_render_optin_process() && !nvmtl_vk_native_render_g2_optin_process()) return -1;
+
+    uint64_t cookie = 0ull;
+    if (nvmtl_surf_share_cookie(surface_id, &cookie) != 0 || cookie == 0ull) return -1;
+
+    pthread_mutex_lock(&g_native_drv_lock);
+    nvmtl_vk_iosurface_ensure_cache_locked();
+    int rc = -1;
+    if (g_native_iosurf_phx_tr && g_native_iosurf_vmidb_cache) {
+        if (nvmtl_phx_iosurface_transport_register_cookie(g_native_iosurf_phx_tr, surface_id, plane, cookie) == 0) {
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_native_drv_lock);
+    return rc;
+}
+
+void nvmtl_vk_native_iosurface_invalidate(uint32_t surface_id, uint32_t plane)
+{
+    if (surface_id == 0u) return;
+    nvmtl_iosurface_vmidb_cache *cache = nvmtl_g1_runtime_get_iosurface_vmidb_cache();
+    if (!cache) return;
+    (void)nvmtl_iosurface_vmidb_invalidate_surface(cache, surface_id, plane);
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (g_native_iosurf_phx_tr && plane == 0u) {
+        (void)nvmtl_phx_iosurface_transport_unregister_cookie(g_native_iosurf_phx_tr, surface_id, 0u);
+    }
+    pthread_mutex_unlock(&g_native_drv_lock);
+}
+
+static void nvmtl_vk_shadow_diff_nvlog_sink(const char *line, void *user)
+{
+    (void)user;
+    if (line && line[0]) nvlog("%s", line);
+}
+
+static void nvmtl_vk_shadow_diff_ensure_sink(void)
+{
+    static int armed = 0;
+    if (!__atomic_exchange_n(&armed, 1, __ATOMIC_ACQ_REL)) {
+        nvmtl_g1_shadow_diff_set_log_sink(nvmtl_vk_shadow_diff_nvlog_sink, NULL);
+    }
+}
+
+struct nvmtl_vk_shadow_diff_session {
+    pthread_mutex_t              lock;
+    pthread_cond_t               cond;
+    int                          done;
+    nvmtl_pm4_status             status;
+    nvmtl_g1_shadow_diff_backend backend;
+    uint32_t                     width;
+    uint32_t                     height;
+    uint32_t                     row_pitch;
+    size_t                       buf_bytes;
+    nvmtl_g1_shadow_diff_fmt     format;
+    uint32_t                     shadow_bo_handle;
+    void                        *shadow_cpu;
+    uint64_t                     shadow_gpu_va;
+};
+
+static void nvmtl_vk_shadow_diff_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status status)
+{
+    (void)seqno;
+    nvmtl_vk_shadow_diff_session *s = (nvmtl_vk_shadow_diff_session *)user;
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    s->status = status;
+    s->done = 1;
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->lock);
+}
+
+static nvmtl_vk_shadow_diff_session *nvmtl_vk_shadow_diff_session_alloc(nvmtl_g1_shadow_diff_backend backend,
+                                                                        uint32_t width,
+                                                                        uint32_t height,
+                                                                        uint32_t row_pitch,
+                                                                        size_t buf_bytes,
+                                                                        nvmtl_g1_shadow_diff_fmt fmt,
+                                                                        const void *initial_ref_pixels,
+                                                                        size_t initial_ref_bytes)
+{
+    if (width == 0u || height == 0u || row_pitch == 0u || buf_bytes == 0u) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
+        return NULL;
+    }
+    nvmtl_vk_shadow_diff_ensure_sink();
+
+    nvmtl_phxn_c *tc = NULL;
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (nvmtl_vk_native_ensure_open()) tc = g_native_phxn;
+    pthread_mutex_unlock(&g_native_drv_lock);
+    if (!tc) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_ALLOC_FAILED);
+        return NULL;
+    }
+
+    uint32_t bo_h = 0u;
+    uint64_t bo_va = 0ull, bo_got = 0ull;
+    if (!nvmtl_phxn_c_bo_alloc(tc, (uint64_t)buf_bytes, 4096u, 0u, 0, &bo_h, &bo_va, &bo_got) ||
+        bo_h == 0u || bo_va == 0ull || bo_got < (uint64_t)buf_bytes) {
+        if (bo_h) (void)nvmtl_phxn_c_bo_free(tc, bo_h);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_ALLOC_FAILED);
+        return NULL;
+    }
+    void *cpu = nvmtl_phxn_c_bo_cpu_map(tc, bo_h);
+    if (!cpu) {
+        (void)nvmtl_phxn_c_bo_free(tc, bo_h);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_ALLOC_FAILED);
+        return NULL;
+    }
+    if (initial_ref_pixels && initial_ref_bytes >= buf_bytes) {
+        memcpy(cpu, initial_ref_pixels, buf_bytes);
+    } else {
+        memset(cpu, 0, buf_bytes);
+    }
+
+    nvmtl_vk_shadow_diff_session *s = (nvmtl_vk_shadow_diff_session *)calloc(1u, sizeof *s);
+    if (!s) {
+        (void)nvmtl_phxn_c_bo_free(tc, bo_h);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_ALLOC_FAILED);
+        return NULL;
+    }
+    if (pthread_mutex_init(&s->lock, NULL) != 0) {
+        free(s);
+        (void)nvmtl_phxn_c_bo_free(tc, bo_h);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_ALLOC_FAILED);
+        return NULL;
+    }
+    if (pthread_cond_init(&s->cond, NULL) != 0) {
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        (void)nvmtl_phxn_c_bo_free(tc, bo_h);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_ALLOC_FAILED);
+        return NULL;
+    }
+    s->backend = backend;
+    s->width = width;
+    s->height = height;
+    s->row_pitch = row_pitch;
+    s->buf_bytes = buf_bytes;
+    s->format = fmt;
+    s->shadow_bo_handle = bo_h;
+    s->shadow_cpu = cpu;
+    s->shadow_gpu_va = bo_va;
+    return s;
+}
+
+static void nvmtl_vk_shadow_diff_session_free(nvmtl_vk_shadow_diff_session *s)
+{
+    if (!s) return;
+    nvmtl_phxn_c *tc = g_native_phxn;
+    if (tc && s->shadow_bo_handle) {
+        (void)nvmtl_phxn_c_bo_free(tc, s->shadow_bo_handle);
+        s->shadow_bo_handle = 0u;
+    }
+    pthread_cond_destroy(&s->cond);
+    pthread_mutex_destroy(&s->lock);
+    free(s);
+}
+
+nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_g1_shadow_diff_start(nvmtl_g1_runtime_capture *cap,
+                                                                         const void *initial_ref_pixels,
+                                                                         size_t initial_ref_bytes)
+{
+    if (!nvmtl_g1_shadow_diff_enabled() || !cap) return NULL;
+    uint32_t w = 0u, h = 0u, pitch = 0u;
+    uint64_t alloc = 0ull, orig_va = 0ull;
+    nvmtl_g1_pixel_format gfmt = NVMTL_G1_FMT_INVALID;
+    nvmtl_g1_load_action load_act = NVMTL_G1_LOAD_DONT_CARE;
+    if (nvmtl_g1_runtime_capture_color0_info(cap, &w, &h, &pitch, &alloc, &gfmt, &load_act, &orig_va) != 0 ||
+        w == 0u || h == 0u || pitch == 0u || alloc == 0ull || orig_va == 0ull) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
+        return NULL;
+    }
+    nvmtl_g1_shadow_diff_fmt dfmt = NVMTL_G1_DIFF_FMT_BGRA8;
+    if (nvmtl_g1_shadow_diff_fmt_from_g1((uint32_t)gfmt, &dfmt) != 0) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT);
+        return NULL;
+    }
+    const size_t need = (size_t)alloc;
+    const void *seed = (load_act == NVMTL_G1_LOAD_LOAD) ? initial_ref_pixels : NULL;
+    nvmtl_vk_shadow_diff_session *s =
+        nvmtl_vk_shadow_diff_session_alloc(NVMTL_G1_DIFF_BACKEND_G1, w, h, pitch, need, dfmt, seed, initial_ref_bytes);
+    if (!s) return NULL;
+
+    if (nvmtl_g1_runtime_capture_override_color0_va(cap, s->shadow_gpu_va, (uint64_t)s->buf_bytes) != 0) {
+        nvmtl_vk_shadow_diff_session_free(s);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
+        return NULL;
+    }
+    if (nvmtl_vk_native_render_commit(cap, nvmtl_vk_shadow_diff_done_cb, s) != 0) {
+        nvmtl_vk_shadow_diff_session_free(s);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL);
+        return NULL;
+    }
+    return s;
+}
+
+nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_g2_shadow_diff_start(nvmtl_g2_runtime_capture *cap,
+                                                                         const void *initial_ref_pixels,
+                                                                         size_t initial_ref_bytes)
+{
+    if (!nvmtl_g1_shadow_diff_enabled() || !cap) return NULL;
+    uint32_t w = 0u, h = 0u, pitch = 0u, mtl_fmt = 0u, load_act = 0u;
+    uint64_t orig_va = 0ull;
+    if (nvmtl_g2_runtime_capture_color0_info(cap, &w, &h, &pitch, &mtl_fmt, &load_act, &orig_va, NULL) != 0 ||
+        w == 0u || h == 0u || pitch == 0u || orig_va == 0ull) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
+        return NULL;
+    }
+    nvmtl_g1_shadow_diff_fmt dfmt = NVMTL_G1_DIFF_FMT_BGRA8;
+    if (nvmtl_g1_shadow_diff_fmt_from_mtl(mtl_fmt, &dfmt) != 0) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT);
+        return NULL;
+    }
+    const uint64_t span = (uint64_t)pitch * (uint64_t)h;
+    if (span == 0ull || span > (uint64_t)SIZE_MAX) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
+        return NULL;
+    }
+    const void *seed = (load_act == NVMTL_G2_MTL_LOAD_LOAD) ? initial_ref_pixels : NULL;
+    nvmtl_vk_shadow_diff_session *s = nvmtl_vk_shadow_diff_session_alloc(
+        NVMTL_G1_DIFF_BACKEND_G2, w, h, pitch, (size_t)span, dfmt, seed, initial_ref_bytes);
+    if (!s) return NULL;
+
+    if (nvmtl_g2_runtime_capture_override_color0_va(cap, s->shadow_gpu_va) != 0) {
+        nvmtl_vk_shadow_diff_session_free(s);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
+        return NULL;
+    }
+    if (nvmtl_vk_native_render_g2_commit(cap, nvmtl_vk_shadow_diff_done_cb, s) != 0) {
+        nvmtl_vk_shadow_diff_session_free(s);
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL);
+        return NULL;
+    }
+    return s;
+}
+
+typedef struct {
+    nvmtl_vk_shadow_diff_session *sess;
+    const uint8_t                *ref_pixels;
+    uint32_t                      ref_row_pitch;
+    size_t                        ref_buf_bytes;
+    nvmtl_g1_shadow_diff_fmt      ref_format;
+} nvmtl_vk_shadow_diff_finish_ctx;
+
+static int nvmtl_vk_shadow_diff_wait_cb(void *ctx)
+{
+    nvmtl_vk_shadow_diff_finish_ctx *fc = (nvmtl_vk_shadow_diff_finish_ctx *)ctx;
+    nvmtl_vk_shadow_diff_session *s = fc ? fc->sess : NULL;
+    if (!s) return -1;
+    pthread_mutex_lock(&s->lock);
+    while (!s->done) pthread_cond_wait(&s->cond, &s->lock);
+    const nvmtl_pm4_status st = s->status;
+    pthread_mutex_unlock(&s->lock);
+    return (st == NVMTL_PM4_OK) ? 0 : -1;
+}
+
+static int nvmtl_vk_shadow_diff_readback_cb(void *ctx, nvmtl_g1_shadow_diff_live_input *io)
+{
+    nvmtl_vk_shadow_diff_finish_ctx *fc = (nvmtl_vk_shadow_diff_finish_ctx *)ctx;
+    if (!fc || !fc->sess || !io || !fc->ref_pixels || !fc->sess->shadow_cpu) return -1;
+    nvmtl_vk_shadow_diff_session *s = fc->sess;
+    io->width = s->width;
+    io->height = s->height;
+    io->row_pitch = s->row_pitch;
+    io->buf_bytes = s->buf_bytes;
+    io->format = s->format;
+    io->native_pixels = (const uint8_t *)s->shadow_cpu;
+    io->ref_pixels = fc->ref_pixels;
+    io->ref_row_pitch = fc->ref_row_pitch ? fc->ref_row_pitch : s->row_pitch;
+    io->ref_buf_bytes = fc->ref_buf_bytes ? fc->ref_buf_bytes : s->buf_bytes;
+    io->ref_format = fc->ref_format;
+    return 0;
+}
+
+static void nvmtl_vk_shadow_diff_cleanup_cb(void *ctx)
+{
+    nvmtl_vk_shadow_diff_finish_ctx *fc = (nvmtl_vk_shadow_diff_finish_ctx *)ctx;
+    if (!fc || !fc->sess) return;
+    nvmtl_vk_shadow_diff_session_free(fc->sess);
+    fc->sess = NULL;
+}
+
+int nvmtl_vk_shadow_diff_session_finish(nvmtl_vk_shadow_diff_session *sess,
+                                        const uint8_t *ref_pixels,
+                                        uint32_t ref_row_pitch,
+                                        size_t ref_buf_bytes,
+                                        uint32_t ref_mtl_format)
+{
+    if (!sess) return 0;
+    nvmtl_g1_shadow_diff_fmt rfmt = sess->format;
+    if (ref_mtl_format != 0u) {
+        if (nvmtl_g1_shadow_diff_fmt_from_mtl(ref_mtl_format, &rfmt) != 0) {
+            nvmtl_vk_shadow_diff_session_discard(sess);
+            nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT);
+            return -1;
+        }
+    }
+    nvmtl_vk_shadow_diff_finish_ctx fc;
+    memset(&fc, 0, sizeof fc);
+    fc.sess = sess;
+    fc.ref_pixels = ref_pixels;
+    fc.ref_row_pitch = ref_row_pitch;
+    fc.ref_buf_bytes = ref_buf_bytes;
+    fc.ref_format = rfmt;
+
+    nvmtl_g1_shadow_diff_live_ops lops;
+    lops.wait_native = nvmtl_vk_shadow_diff_wait_cb;
+    lops.readback_pair = nvmtl_vk_shadow_diff_readback_cb;
+    lops.cleanup = nvmtl_vk_shadow_diff_cleanup_cb;
+    lops.ctx = &fc;
+
+    nvmtl_g1_shadow_diff_result res;
+    nvmtl_g1_shadow_diff_skip_reason skip = NVMTL_G1_DIFF_SKIP_NONE;
+    return nvmtl_g1_shadow_diff_run_live(&lops, sess->backend, &res, &skip);
+}
+
+void nvmtl_vk_shadow_diff_session_discard(nvmtl_vk_shadow_diff_session *sess)
+{
+    if (!sess) return;
+    pthread_mutex_lock(&sess->lock);
+    while (!sess->done) pthread_cond_wait(&sess->cond, &sess->lock);
+    pthread_mutex_unlock(&sess->lock);
+    nvmtl_vk_shadow_diff_session_free(sess);
 }

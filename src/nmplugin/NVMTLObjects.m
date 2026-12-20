@@ -26,7 +26,10 @@ static BOOL nvmtl_native_bus_objc_reject_command(NVMTLCommandBuffer *cb,
 static NSError *nvmtl_native_bus_objc_make_error(nvmtl_native_bus_objc_entry entry,
                                                  const nvmtl_native_bus_objc_decision *dec);
 
-@interface NVMTLCommandBuffer () { @public nvmtl_mp_cb_capture *_nativeRenderMP; } @end
+@interface NVMTLCommandBuffer () {
+    @public nvmtl_mp_cb_capture *_nativeRenderMP;
+    @public NVMTLTexture *_nativeRenderDiffColor0;
+} @end
 #import <objc/runtime.h>
 #import <objc/message.h>
 static int nvmtl_trace_on(void);
@@ -1275,6 +1278,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
             old->_img = (nvk_image){0}; old->_buf = (nvk_buffer){0}; old->_view = old->_storageView = old->_swzView = NULL;
         }
         _retiredBackings = nil;
+    }
+    if (!_parent && _surf) {
+        nvmtl_vk_native_iosurface_invalidate((uint32_t)IOSurfaceGetID(_surf), (uint32_t)_plane);
     }
     if (_surfOwned && _surf) CFRelease(_surf);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
@@ -3142,9 +3148,15 @@ static void nvmtl_g1_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
 
     MTLRenderPassColorAttachmentDescriptor *ca0 = d.colorAttachments[0];
     if (ca0 && ca0.texture && [(id)ca0.texture isKindOfClass:[NVMTLTexture class]]) {
+        NVMTLTexture *c0Tex = (NVMTLTexture *)ca0.texture;
+        NVMTLTexture *c0Root = c0Tex->_parent ? c0Tex->_parent : c0Tex;
+        if (c0Root->_surf && c0Root->_hostOn) {
+            (void)nvmtl_vk_native_iosurface_prepare_import((uint32_t)IOSurfaceGetID(c0Root->_surf),
+                                                           (uint32_t)c0Root->_plane);
+        }
         nvmtl_g1_color_attachment_desc g1ca;
         memset(&g1ca, 0, sizeof g1ca);
-        nvmtl_g1_shadow_fill_surface((NVMTLTexture *)ca0.texture,
+        nvmtl_g1_shadow_fill_surface(c0Tex,
                                      (uint32_t)ca0.level,
                                      (uint32_t)ca0.slice,
                                      1,
@@ -3158,6 +3170,8 @@ static void nvmtl_g1_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
         g1ca.clear_color[2] = (float)cc.blue;
         g1ca.clear_color[3] = (float)cc.alpha;
         nvmtl_g1_runtime_capture_set_color0(cap, &g1ca);
+        if (nvmtl_g1_shadow_diff_enabled() && e->_cb && !e->_cb->_nativeRenderDiffColor0)
+            e->_cb->_nativeRenderDiffColor0 = c0Tex;
     }
     const float zero_blend[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     nvmtl_g1_runtime_capture_set_blend_color(cap, zero_blend);
@@ -3272,6 +3286,8 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
         nvmtl_g2_runtime_color_attachment g2ca;
         if ([(id)ca.texture isKindOfClass:[NVMTLTexture class]]) {
             nvmtl_g2_fill_color_att((NVMTLTexture *)ca.texture, ca, &g2ca);
+            if (i == 0u && nvmtl_g1_shadow_diff_enabled() && e->_cb && !e->_cb->_nativeRenderDiffColor0)
+                e->_cb->_nativeRenderDiffColor0 = (NVMTLTexture *)ca.texture;
         } else {
             memset(&g2ca, 0, sizeof g2ca);
             g2ca.width = (uint32_t)ca.texture.width;
@@ -4172,6 +4188,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_shadow_encoder_set_frag_texture(_g1Shadow, (uint32_t)i, &gsurf);
     }
     if (_g1Cap) {
+        NVMTLTexture *fRoot = (nt && nt->_parent) ? nt->_parent : nt;
+        if (fRoot && fRoot->_surf && fRoot->_hostOn) {
+            (void)nvmtl_vk_native_iosurface_prepare_import((uint32_t)IOSurfaceGetID(fRoot->_surf),
+                                                           (uint32_t)fRoot->_plane);
+        }
         nvmtl_g1_surface_desc gsurf;
         nvmtl_g1_shadow_fill_surface(nt, 0u, 0u, 0, &gsurf);
         nvmtl_g1_runtime_capture_set_frag_texture(_g1Cap, (uint32_t)i, &gsurf);
@@ -8065,6 +8086,109 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     }
 }
 
+static void nvmtl_shadow_diff_snapshot_tex(NVMTLTexture *tex,
+                                           uint8_t **pixels_out,
+                                           uint32_t *pitch_out,
+                                           size_t *bytes_out,
+                                           uint32_t *mtl_fmt_out)
+{
+    if (pixels_out) *pixels_out = NULL;
+    if (pitch_out) *pitch_out = 0u;
+    if (bytes_out) *bytes_out = 0u;
+    if (mtl_fmt_out) *mtl_fmt_out = 0u;
+    if (!tex) return;
+    NVMTLTexture *root = tex->_parent ? tex->_parent : tex;
+    const uint32_t w = (uint32_t)[tex width];
+    const uint32_t h = (uint32_t)[tex height];
+    const uint32_t fmt = (uint32_t)tex->_fmt;
+    if (w == 0u || h == 0u) return;
+    nvmtl_g1_shadow_diff_fmt dfmt = NVMTL_G1_DIFF_FMT_BGRA8;
+    if (nvmtl_g1_shadow_diff_fmt_from_mtl(fmt, &dfmt) != 0) return;
+
+    uint32_t pitch = 0u;
+    size_t bytes = 0u;
+    uint8_t *copy = NULL;
+
+    if (root->_surf && root->_hostOn) {
+        if (IOSurfaceLock(root->_surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+            const void *base = IOSurfaceGetBaseAddressOfPlane(root->_surf, root->_plane);
+            if (!base) base = IOSurfaceGetBaseAddress(root->_surf);
+            pitch = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(root->_surf, root->_plane);
+            if (pitch == 0u) pitch = (uint32_t)IOSurfaceGetBytesPerRow(root->_surf);
+            const size_t alloc = (size_t)IOSurfaceGetAllocSize(root->_surf);
+            const size_t need = (size_t)pitch * (size_t)h;
+            if (base && pitch >= w * 4u && need > 0u && alloc >= need) {
+                copy = (uint8_t *)malloc(need);
+                if (copy) {
+                    memcpy(copy, base, need);
+                    bytes = need;
+                }
+            }
+            IOSurfaceUnlock(root->_surf, kIOSurfaceLockReadOnly, NULL);
+        }
+    } else if (root->_backBuf && root->_backBuf->_b.map && root->_backBPR >= w * 4u) {
+        pitch = (uint32_t)root->_backBPR;
+        const size_t need = (size_t)pitch * (size_t)h;
+        if (root->_backBuf->_b.size >= root->_backOff + need && need > 0u) {
+            copy = (uint8_t *)malloc(need);
+            if (copy) {
+                memcpy(copy, (const uint8_t *)root->_backBuf->_b.map + root->_backOff, need);
+                bytes = need;
+            }
+        }
+    } else {
+        pitch = ((w * 4u) + 255u) & ~255u;
+        const size_t need = (size_t)pitch * (size_t)h;
+        if (need > 0u) {
+            copy = (uint8_t *)malloc(need);
+            if (copy) {
+                [tex getBytes:copy bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+                bytes = need;
+            }
+        }
+    }
+
+    if (copy && bytes > 0u) {
+        if (pixels_out) *pixels_out = copy;
+        else free(copy);
+        if (pitch_out) *pitch_out = pitch;
+        if (bytes_out) *bytes_out = bytes;
+        if (mtl_fmt_out) *mtl_fmt_out = fmt;
+    } else {
+        free(copy);
+    }
+}
+
+static void nvmtl_shadow_diff_attach_completion(NVMTLCommandBuffer *cb,
+                                                nvmtl_vk_shadow_diff_session *sess,
+                                                NVMTLTexture *color0)
+{
+    if (!cb || !sess) return;
+    __block nvmtl_vk_shadow_diff_session *bsess = sess;
+    NVMTLTexture *btex = color0;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        nvmtl_vk_shadow_diff_session *s = bsess;
+        bsess = NULL;
+        if (!s) return;
+        if (!done || done.status != MTLCommandBufferStatusCompleted || !btex) {
+            nvmtl_vk_shadow_diff_session_discard(s);
+            nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL);
+            return;
+        }
+        uint8_t *ref_px = NULL;
+        uint32_t ref_pitch = 0u, ref_fmt = 0u;
+        size_t ref_bytes = 0u;
+        nvmtl_shadow_diff_snapshot_tex(btex, &ref_px, &ref_pitch, &ref_bytes, &ref_fmt);
+        if (!ref_px || ref_bytes == 0u) {
+            nvmtl_vk_shadow_diff_session_discard(s);
+            nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL);
+            return;
+        }
+        (void)nvmtl_vk_shadow_diff_session_finish(s, ref_px, ref_pitch, ref_bytes, ref_fmt);
+        free(ref_px);
+    }];
+}
+
 @implementation NVMTLCommandBuffer (NativeStage2D)
 - (void)nvmtlFinishNative:(int)ok {
     [self nvmtlFinishNativeStatus:ok ? NVMTL_PM4_OK : NVMTL_PM4_ERR_TRANSPORT];
@@ -8145,6 +8269,9 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     _nativeRenderG2Used = NO;
     nvmtl_mp_cb_capture *mpcap = _nativeRenderMP;
     _nativeRenderMP = NULL;
+    NVMTLTexture *diffColor0 = _nativeRenderDiffColor0;
+    _nativeRenderDiffColor0 = nil;
+    const BOOL shadow_diff_on = nvmtl_g1_shadow_diff_enabled() != 0;
 
     /* Preserve strict Metal FIFO order on this MTLCommandQueue across RADV -> Native transitions:
      * if any earlier committed RADV command buffer on the same queue has not yet finished (and
@@ -8246,14 +8373,35 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     BOOL render_submitted = NO;
     if (!submitted_native && render_on && render_used) {
         if (will_try_render && !blocked_by_uncommitted_enqueued && rcap) {
-            void *user = (__bridge_retained void *)self;
-            const int rc = nvmtl_vk_native_render_commit(rcap, nvmtl_native_done_cb, user);
-            if (rc == 0) {
-                submitted_native = YES;
-                render_submitted = YES;
+            if (shadow_diff_on) {
+                /* Opt-in live shadow-diff mode: run Native G1 onto an isolated shadow BO while
+                 * keeping RADV authoritative for the user's render target, then pixel-diff on RADV
+                 * completion. */
+                uint8_t *seed_px = NULL;
+                size_t seed_bytes = 0u;
+                nvmtl_g1_load_action load_act = NVMTL_G1_LOAD_DONT_CARE;
+                if (diffColor0 &&
+                    nvmtl_g1_runtime_capture_color0_info(rcap, NULL, NULL, NULL, NULL, NULL, &load_act, NULL) == 0 &&
+                    load_act == NVMTL_G1_LOAD_LOAD) {
+                    nvmtl_shadow_diff_snapshot_tex(diffColor0, &seed_px, NULL, &seed_bytes, NULL);
+                }
+                nvmtl_vk_shadow_diff_session *sd =
+                    nvmtl_vk_native_render_g1_shadow_diff_start(rcap, seed_px, seed_bytes);
+                free(seed_px);
+                if (sd) {
+                    nvmtl_shadow_diff_attach_completion(self, sd, diffColor0);
+                    render_submitted = YES;
+                }
             } else {
-                id tmp = (__bridge_transfer id)user;
-                (void)tmp;
+                void *user = (__bridge_retained void *)self;
+                const int rc = nvmtl_vk_native_render_commit(rcap, nvmtl_native_done_cb, user);
+                if (rc == 0) {
+                    submitted_native = YES;
+                    render_submitted = YES;
+                } else {
+                    id tmp = (__bridge_transfer id)user;
+                    (void)tmp;
+                }
             }
         } else {
             /* Refused before commit: count one attempt + exact fallback reason. */
@@ -8267,14 +8415,32 @@ static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self)
     BOOL render_g2_submitted = NO;
     if (!submitted_native && g2_on && g2_used) {
         if (will_try_render_g2 && !blocked_by_uncommitted_enqueued && g2cap) {
-            void *user = (__bridge_retained void *)self;
-            const int rc = nvmtl_vk_native_render_g2_commit(g2cap, nvmtl_native_done_cb, user);
-            if (rc == 0) {
-                submitted_native = YES;
-                render_g2_submitted = YES;
+            if (shadow_diff_on) {
+                uint8_t *seed_px = NULL;
+                size_t seed_bytes = 0u;
+                uint32_t load_act = 0u;
+                if (diffColor0 &&
+                    nvmtl_g2_runtime_capture_color0_info(g2cap, NULL, NULL, NULL, NULL, &load_act, NULL, NULL) == 0 &&
+                    load_act == NVMTL_G2_MTL_LOAD_LOAD) {
+                    nvmtl_shadow_diff_snapshot_tex(diffColor0, &seed_px, NULL, &seed_bytes, NULL);
+                }
+                nvmtl_vk_shadow_diff_session *sd =
+                    nvmtl_vk_native_render_g2_shadow_diff_start(g2cap, seed_px, seed_bytes);
+                free(seed_px);
+                if (sd) {
+                    nvmtl_shadow_diff_attach_completion(self, sd, diffColor0);
+                    render_g2_submitted = YES;
+                }
             } else {
-                id tmp = (__bridge_transfer id)user;
-                (void)tmp;
+                void *user = (__bridge_retained void *)self;
+                const int rc = nvmtl_vk_native_render_g2_commit(g2cap, nvmtl_native_done_cb, user);
+                if (rc == 0) {
+                    submitted_native = YES;
+                    render_g2_submitted = YES;
+                } else {
+                    id tmp = (__bridge_transfer id)user;
+                    (void)tmp;
+                }
             }
         } else {
             const uint64_t why = (!g2cap) ? NVMTL_G2_FB_NULL_OR_MALFORMED : NVMTL_G2_FB_UNSUPPORTED_STATE;

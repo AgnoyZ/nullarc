@@ -346,6 +346,43 @@ int nvmtl_vk_native_render_g2_optin_process(void);
  * natively, or -1 to fall back to RADV with G2 telemetry updated (zero GPU submission on refusal). */
 int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user);
 
+/* ---- Wave 7A / P10-3a (Item 198): Real IOSurface -> VMID-B Import & Live G1/G2 Shadow-Diff ---------------- */
+
+/* Ensure the process-global selector-23 IOSurface -> VMID-B import cache (backed by a borrowed
+ * nvmtl_native_phx_transport) is attached to the G1 runtime, and register the live selector-23 share
+ * cookie for (surface_id, plane=0) when available. Fail-closed no-op when native render is off. */
+int nvmtl_vk_native_iosurface_prepare_import(uint32_t surface_id, uint32_t plane);
+
+/* Invalidate cached VMID-B IOSurface BOs on texture dealloc (zero leaks; deferred if in-flight). */
+void nvmtl_vk_native_iosurface_invalidate(uint32_t surface_id, uint32_t plane);
+
+/* Opaque in-flight shadow-diff session (isolated native shadow BO + completion sync). */
+typedef struct nvmtl_vk_shadow_diff_session nvmtl_vk_shadow_diff_session;
+
+/* Start an isolated native G1 shadow-diff submit onto a dedicated CPU-mapped VMID-B BO without
+ * touching the user's authoritative render target. Returns non-NULL session on submit, NULL on
+ * skip/refusal (exact skip reason recorded in nvmtl_g1_shadow_diff_stats). */
+nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_g1_shadow_diff_start(nvmtl_g1_runtime_capture *cap,
+                                                                         const void *initial_ref_pixels,
+                                                                         size_t initial_ref_bytes);
+
+/* Start an isolated native G2 shadow-diff submit onto a dedicated CPU-mapped VMID-B BO without
+ * touching the user's authoritative render target. */
+nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_g2_shadow_diff_start(nvmtl_g2_runtime_capture *cap,
+                                                                         const void *initial_ref_pixels,
+                                                                         size_t initial_ref_bytes);
+
+/* Wait for native completion, compare isolated native pixels against authoritative RADV ref pixels
+ * via nvmtl_g1_shadow_diff_run_live(), free the shadow BO, and release the session. */
+int nvmtl_vk_shadow_diff_session_finish(nvmtl_vk_shadow_diff_session *sess,
+                                        const uint8_t *ref_pixels,
+                                        uint32_t ref_row_pitch,
+                                        size_t ref_buf_bytes,
+                                        uint32_t ref_mtl_format);
+
+/* Discard an active session without comparing (waits for in-flight native BO before freeing). */
+void nvmtl_vk_shadow_diff_session_discard(nvmtl_vk_shadow_diff_session *sess);
+
 /* 1 when compute, blit, or native render (G1 or G2) opt-in is active on this process.
  * Used for P0 persistent VMID B BO allocation and RADV <-> Native coherence boundaries. */
 static inline int nvmtl_vk_native_any_optin_process(void)

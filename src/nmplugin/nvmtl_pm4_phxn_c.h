@@ -88,6 +88,9 @@ int nvmtl_phxn_c_bo_live_count(nvmtl_phxn_c *c);
 /* The context id allocated at open. */
 int nvmtl_phxn_c_ctx_id(nvmtl_phxn_c *c, uint32_t *ctx_id);
 
+/* Borrowed numeric IOKit user-client connection handle (0 when closed). Does not transfer ownership. */
+uint64_t nvmtl_phxn_c_connection(nvmtl_phxn_c *c);
+
 /* Submit one IB on COMPUTE without blocking. Returns 1 and fills *seqno on success. */
 int nvmtl_phxn_c_submit(nvmtl_phxn_c *c, uint32_t ctx_id, uint64_t ib_gpu_va, uint32_t ib_dwords,
                         nvmtl_pm4_ip_type ip, uint64_t *seqno);

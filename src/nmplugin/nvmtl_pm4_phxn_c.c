@@ -455,6 +455,15 @@ int nvmtl_phxn_c_ctx_id(nvmtl_phxn_c *c, uint32_t *ctx_id)
     return ok;
 }
 
+uint64_t nvmtl_phxn_c_connection(nvmtl_phxn_c *c)
+{
+    if (!c) return 0ull;
+    pthread_mutex_lock(&c->lock);
+    const uint64_t conn = (c->opened && c->connection != IO_OBJECT_NULL) ? (uint64_t)c->connection : 0ull;
+    pthread_mutex_unlock(&c->lock);
+    return conn;
+}
+
 int nvmtl_phxn_c_submit(nvmtl_phxn_c *c, uint32_t ctx_id, uint64_t ib_gpu_va, uint32_t ib_dwords,
                         nvmtl_pm4_ip_type ip, uint64_t *seqno)
 {

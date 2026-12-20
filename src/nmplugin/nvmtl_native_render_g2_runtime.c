@@ -1003,6 +1003,38 @@ int nvmtl_g2_runtime_capture_surface_usage(const nvmtl_g2_runtime_capture *cap,
     return 0;
 }
 
+int nvmtl_g2_runtime_capture_color0_info(const nvmtl_g2_runtime_capture *cap,
+                                         uint32_t *width_out,
+                                         uint32_t *height_out,
+                                         uint32_t *pitch_bytes_out,
+                                         uint32_t *mtl_format_out,
+                                         uint32_t *load_action_out,
+                                         uint64_t *gpu_va_out,
+                                         void **native_buf_out)
+{
+    if (!cap || !cap->has_color[0]) return -1;
+    const nvmtl_g2_runtime_color_attachment *ca = &cap->color[0];
+    if (width_out) *width_out = ca->width;
+    if (height_out) *height_out = ca->height;
+    if (pitch_bytes_out) *pitch_bytes_out = ca->pitch_bytes;
+    if (mtl_format_out) *mtl_format_out = ca->format;
+    if (load_action_out) *load_action_out = ca->load_action;
+    if (gpu_va_out) *gpu_va_out = ca->gpu_va;
+    if (native_buf_out) *native_buf_out = ca->native_buf;
+    return 0;
+}
+
+int nvmtl_g2_runtime_capture_override_color0_va(nvmtl_g2_runtime_capture *cap,
+                                                uint64_t shadow_gpu_va)
+{
+    if (!cap || !cap->has_color[0]) return -1;
+    if (shadow_gpu_va == 0ull || (shadow_gpu_va & 255ull) != 0ull) return -1;
+    /* Never bypass fail-closed checks: only redirect an already valid VMID-B target. */
+    if (cap->color[0].gpu_va == 0ull) return -1;
+    cap->color[0].gpu_va = shadow_gpu_va;
+    return 0;
+}
+
 /* ---- GFX11 G2 Invariant Validator ------------------------------------------------------------------------------- */
 
 #define G2_RT_MAX_EXP 96u

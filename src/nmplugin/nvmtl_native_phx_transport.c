@@ -14,6 +14,7 @@
 #include "nvmtl_native_phx_transport.h"
 
 #include <limits.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -310,9 +311,11 @@ typedef struct {
 } phx_ticket_entry;
 
 struct nvmtl_phx_transport {
+    pthread_mutex_t lock;
     nvmtl_phx_iokit_ops iokit;
     uint64_t conn;
     int      open;
+    int      borrowed_conn;
     int      quarantined;
     uint32_t last_fault_queue;
     uint32_t last_fault_reason;
@@ -552,10 +555,9 @@ static void phx_rollback_alloc(nvmtl_phx_transport *tr, uint32_t handle, void *c
 
 /* ---- nvmtl_native_transport_ops callbacks --------------------------------------------------------------------- */
 
-static int tr_op_bo_alloc(void *ctx, uint64_t size, uint64_t align, uint32_t flags,
-                          uint32_t *out_bo_handle, uint64_t *out_gpu_va, void **out_cpu_ptr)
+static int tr_op_bo_alloc_locked(nvmtl_phx_transport *tr, uint64_t size, uint64_t align, uint32_t flags,
+                                 uint32_t *out_bo_handle, uint64_t *out_gpu_va, void **out_cpu_ptr)
 {
-    nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
     if (!tr || !out_bo_handle || !out_gpu_va || !out_cpu_ptr || !tr->open) return NVMTL_NATIVE_ERR_INVALID;
     *out_bo_handle = 0u;
     *out_gpu_va = 0ull;
@@ -665,9 +667,19 @@ static int tr_op_bo_alloc(void *ctx, uint64_t size, uint64_t align, uint32_t fla
     return NVMTL_NATIVE_OK;
 }
 
-static int tr_op_bo_free(void *ctx, uint32_t bo_handle)
+static int tr_op_bo_alloc(void *ctx, uint64_t size, uint64_t align, uint32_t flags,
+                          uint32_t *out_bo_handle, uint64_t *out_gpu_va, void **out_cpu_ptr)
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
+    if (!tr) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    const int rc = tr_op_bo_alloc_locked(tr, size, align, flags, out_bo_handle, out_gpu_va, out_cpu_ptr);
+    pthread_mutex_unlock(&tr->lock);
+    return rc;
+}
+
+static int tr_op_bo_free_locked(nvmtl_phx_transport *tr, uint32_t bo_handle)
+{
     if (!tr || !tr->bos) return NVMTL_NATIVE_ERR_INVALID;
     phx_bo_slot *slot = phx_bo_lookup(tr, bo_handle);
     if (tr->quarantined) {
@@ -716,10 +728,20 @@ static int tr_op_bo_free(void *ctx, uint32_t bo_handle)
     return NVMTL_NATIVE_OK;
 }
 
-static int tr_op_bo_import_iosurface(void *ctx, uint32_t surface_id, uint64_t size, uint64_t align,
-                                     uint32_t flags, uint32_t *out_bo_handle, uint64_t *out_gpu_va)
+static int tr_op_bo_free(void *ctx, uint32_t bo_handle)
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
+    if (!tr) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    const int rc = tr_op_bo_free_locked(tr, bo_handle);
+    pthread_mutex_unlock(&tr->lock);
+    return rc;
+}
+
+static int tr_op_bo_import_iosurface_locked(nvmtl_phx_transport *tr, uint32_t surface_id, uint64_t size,
+                                            uint64_t align, uint32_t flags, uint32_t *out_bo_handle,
+                                            uint64_t *out_gpu_va)
+{
     if (!tr || !out_bo_handle || !out_gpu_va || !tr->open) return NVMTL_NATIVE_ERR_INVALID;
     *out_bo_handle = 0u;
     *out_gpu_va = 0ull;
@@ -818,18 +840,28 @@ static int tr_op_bo_import_iosurface(void *ctx, uint32_t surface_id, uint64_t si
     return NVMTL_NATIVE_OK;
 }
 
-static int tr_op_submit_ib(void *ctx, nvmtl_native_queue_kind queue_kind, uint64_t ib_va,
-                           uint32_t ib_dwords, uint64_t fence_va, uint64_t fence_seq,
-                           uint64_t *out_submit_id)
+static int tr_op_bo_import_iosurface(void *ctx, uint32_t surface_id, uint64_t size, uint64_t align,
+                                     uint32_t flags, uint32_t *out_bo_handle, uint64_t *out_gpu_va)
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
+    if (!tr) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    const int rc = tr_op_bo_import_iosurface_locked(tr, surface_id, size, align, flags, out_bo_handle, out_gpu_va);
+    pthread_mutex_unlock(&tr->lock);
+    return rc;
+}
+
+static int tr_op_submit_ib_locked(nvmtl_phx_transport *tr, nvmtl_native_queue_kind queue_kind, uint64_t ib_va,
+                                  uint32_t ib_dwords, uint64_t fence_va, uint64_t fence_seq,
+                                  uint64_t *out_submit_id)
+{
     if (!tr || !out_submit_id) return NVMTL_NATIVE_ERR_INVALID;
     *out_submit_id = 0ull;
     if (tr->quarantined) {
         tr->stats.post_quarantine_rejects++;
         return NVMTL_NATIVE_ERR_DEVICE_LOST;
     }
-    if (!tr->open || (unsigned)queue_kind >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT)
+    if (!tr->open || tr->borrowed_conn || (unsigned)queue_kind >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT)
         return NVMTL_NATIVE_ERR_INVALID;
     if (ib_dwords == 0u || fence_seq == 0ull) return NVMTL_NATIVE_ERR_INVALID;
     if (ib_dwords > tr->desc.max_ib_dwords) return NVMTL_NATIVE_ERR_OVERFLOW;
@@ -878,10 +910,21 @@ static int tr_op_submit_ib(void *ctx, nvmtl_native_queue_kind queue_kind, uint64
     return NVMTL_NATIVE_OK;
 }
 
-static int tr_op_query_fence(void *ctx, nvmtl_native_queue_kind queue_kind, uint64_t fence_va,
-                             uint64_t *out_completed_seq)
+static int tr_op_submit_ib(void *ctx, nvmtl_native_queue_kind queue_kind, uint64_t ib_va,
+                           uint32_t ib_dwords, uint64_t fence_va, uint64_t fence_seq,
+                           uint64_t *out_submit_id)
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
+    if (!tr) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    const int rc = tr_op_submit_ib_locked(tr, queue_kind, ib_va, ib_dwords, fence_va, fence_seq, out_submit_id);
+    pthread_mutex_unlock(&tr->lock);
+    return rc;
+}
+
+static int tr_op_query_fence_locked(nvmtl_phx_transport *tr, nvmtl_native_queue_kind queue_kind, uint64_t fence_va,
+                                    uint64_t *out_completed_seq)
+{
     if (!tr || !out_completed_seq) return NVMTL_NATIVE_ERR_INVALID;
     *out_completed_seq = 0ull;
     if (tr->quarantined) {
@@ -919,53 +962,94 @@ static int tr_op_query_fence(void *ctx, nvmtl_native_queue_kind queue_kind, uint
     return NVMTL_NATIVE_OK;
 }
 
+static int tr_op_query_fence(void *ctx, nvmtl_native_queue_kind queue_kind, uint64_t fence_va,
+                             uint64_t *out_completed_seq)
+{
+    nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
+    if (!tr) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    const int rc = tr_op_query_fence_locked(tr, queue_kind, fence_va, out_completed_seq);
+    pthread_mutex_unlock(&tr->lock);
+    return rc;
+}
+
 static int tr_op_wait_fence(void *ctx, nvmtl_native_queue_kind queue_kind, uint64_t fence_va,
                             uint64_t target_seq, uint64_t timeout_ns)
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
-    if (!tr || !tr->open) return NVMTL_NATIVE_ERR_INVALID;
+    if (!tr) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    if (!tr->open) {
+        pthread_mutex_unlock(&tr->lock);
+        return NVMTL_NATIVE_ERR_INVALID;
+    }
     if (tr->quarantined) {
         tr->stats.post_quarantine_rejects++;
+        pthread_mutex_unlock(&tr->lock);
         return NVMTL_NATIVE_ERR_DEVICE_LOST;
     }
-    if ((unsigned)queue_kind >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT) return NVMTL_NATIVE_ERR_INVALID;
-    if (target_seq == 0ull || !phx_fence_va_ok(fence_va)) return NVMTL_NATIVE_ERR_INVALID;
+    if ((unsigned)queue_kind >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT || target_seq == 0ull || !phx_fence_va_ok(fence_va)) {
+        pthread_mutex_unlock(&tr->lock);
+        return NVMTL_NATIVE_ERR_INVALID;
+    }
 
     tr->stats.fence_waits++;
     const uint64_t *ptr = phx_fence_mapped_ptr(tr, fence_va);
     const uint64_t ticket = phx_ticket_for_seq(tr, (uint32_t)queue_kind, target_seq);
-    if (!ptr && ticket == 0ull) return NVMTL_NATIVE_ERR_INVALID;
+    if (!ptr && ticket == 0ull) {
+        pthread_mutex_unlock(&tr->lock);
+        return NVMTL_NATIVE_ERR_INVALID;
+    }
 
     const uint64_t start = tr->iokit.monotonic_time_ns(tr->iokit.ctx);
     const uint64_t deadline = (timeout_ns > UINT64_MAX - start) ? UINT64_MAX : start + timeout_ns;
 
     for (;;) {
+        if (!tr->open || tr->quarantined) {
+            pthread_mutex_unlock(&tr->lock);
+            return NVMTL_NATIVE_ERR_DEVICE_LOST;
+        }
         if (ptr) {
             /* Mapped EOP fence slot: the 64-bit value the GPU wrote is authoritative. */
             const uint64_t observed = __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
-            if (phx_seq_reached(observed, target_seq)) return NVMTL_NATIVE_OK;
+            if (phx_seq_reached(observed, target_seq)) {
+                pthread_mutex_unlock(&tr->lock);
+                return NVMTL_NATIVE_OK;
+            }
         } else {
             /* Unmapped fence slot (cmdsched ring fence BO): poll the kernel ticket with a zero-timeout probe. */
             const uint64_t in[3] = { ticket, 0ull, 0ull };
             uint64_t out[3] = { 0ull, 0ull, 0ull };
             uint32_t outn = 3u;
             const int rc = phx_do_call(tr, PHXN_SEL_WAITSEQ, in, 3u, NULL, 0u, out, &outn, NULL, NULL);
-            if (rc != 0) return phx_handle_io_error(tr, rc);
+            if (rc != 0) {
+                const int st = (int)phx_handle_io_error(tr, rc);
+                pthread_mutex_unlock(&tr->lock);
+                return st;
+            }
             if (outn != 3u) {
                 tr->stats.abi_mismatch_rejects++;
+                pthread_mutex_unlock(&tr->lock);
                 return NVMTL_NATIVE_ERR_TRANSPORT;
             }
-            if (out[0] == 0ull && out[1] >= ticket) return NVMTL_NATIVE_OK;
+            if (out[0] == 0ull && out[1] >= ticket) {
+                pthread_mutex_unlock(&tr->lock);
+                return NVMTL_NATIVE_OK;
+            }
         }
         const uint64_t now = tr->iokit.monotonic_time_ns(tr->iokit.ctx);
         if (timeout_ns == 0ull || now >= deadline) {
             tr->stats.fence_timeouts++;
+            pthread_mutex_unlock(&tr->lock);
             return NVMTL_NATIVE_ERR_TIMEOUT;
         }
         const uint64_t remaining = deadline - now;
         const uint64_t slice = remaining < NVMTL_PHX_WAIT_SLICE_NS ? remaining : NVMTL_PHX_WAIT_SLICE_NS;
         if (ptr) {
-            if (tr->iokit.sleep_ns) tr->iokit.sleep_ns(tr->iokit.ctx, slice);
+            void (*sleep_fn)(void *, uint64_t) = tr->iokit.sleep_ns;
+            void *sleep_ctx = tr->iokit.ctx;
+            pthread_mutex_unlock(&tr->lock);
+            if (sleep_fn) sleep_fn(sleep_ctx, slice);
 #ifdef __APPLE__
             else {
                 struct timespec ts;
@@ -974,18 +1058,28 @@ static int tr_op_wait_fence(void *ctx, nvmtl_native_queue_kind queue_kind, uint6
                 (void)nanosleep(&ts, NULL);
             }
 #endif
+            pthread_mutex_lock(&tr->lock);
+            ptr = phx_fence_mapped_ptr(tr, fence_va);
         } else {
             /* Bounded kernel wait slice; the kernel caps this at PHXN_WAIT_CAP_NS (2 s). */
             const uint64_t in[3] = { ticket, slice, 0ull };
             uint64_t out[3] = { 0ull, 0ull, 0ull };
             uint32_t outn = 3u;
             const int rc = phx_do_call(tr, PHXN_SEL_WAITSEQ, in, 3u, NULL, 0u, out, &outn, NULL, NULL);
-            if (rc != 0) return phx_handle_io_error(tr, rc);
+            if (rc != 0) {
+                const int st = (int)phx_handle_io_error(tr, rc);
+                pthread_mutex_unlock(&tr->lock);
+                return st;
+            }
             if (outn != 3u) {
                 tr->stats.abi_mismatch_rejects++;
+                pthread_mutex_unlock(&tr->lock);
                 return NVMTL_NATIVE_ERR_TRANSPORT;
             }
-            if (out[0] == 0ull && out[1] >= ticket) return NVMTL_NATIVE_OK;
+            if (out[0] == 0ull && out[1] >= ticket) {
+                pthread_mutex_unlock(&tr->lock);
+                return NVMTL_NATIVE_OK;
+            }
         }
     }
 }
@@ -994,21 +1088,27 @@ static int tr_op_query_device_caps(void *ctx, nvmtl_native_device_caps *out_caps
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
     if (!tr || !out_caps) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
     if (tr->quarantined) {
         tr->stats.post_quarantine_rejects++;
+        pthread_mutex_unlock(&tr->lock);
         return NVMTL_NATIVE_ERR_DEVICE_LOST;
     }
-    return (int)nvmtl_phxbringup_desc_to_caps(&tr->desc, out_caps);
+    const nvmtl_phxbringup_transport_desc desc = tr->desc;
+    pthread_mutex_unlock(&tr->lock);
+    return (int)nvmtl_phxbringup_desc_to_caps(&desc, out_caps);
 }
 
 static int tr_op_reset_or_quarantine(void *ctx, nvmtl_native_queue_kind queue_kind, uint32_t reason_code)
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
     if (!tr) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
     tr->quarantined = 1;
     tr->stats.quarantine_trips++;
     tr->last_fault_queue = (uint32_t)queue_kind;
     tr->last_fault_reason = reason_code;
+    pthread_mutex_unlock(&tr->lock);
     return NVMTL_NATIVE_OK;
 }
 
@@ -1029,8 +1129,10 @@ static int phx_iokit_ops_complete(const nvmtl_phx_iokit_ops *io)
            io->unmap_memory && io->monotonic_time_ns;
 }
 
-nvmtl_native_status nvmtl_phx_transport_create(const nvmtl_phx_transport_config *cfg,
-                                               nvmtl_phx_transport **out_tr)
+static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_config *cfg,
+                                                     int borrowed_conn,
+                                                     uint64_t va_low_base_override,
+                                                     nvmtl_phx_transport **out_tr)
 {
     if (out_tr) *out_tr = NULL;
     if (!cfg || !out_tr) return NVMTL_NATIVE_ERR_INVALID;
@@ -1046,10 +1148,16 @@ nvmtl_native_status nvmtl_phx_transport_create(const nvmtl_phx_transport_config 
 
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)calloc(1u, sizeof(*tr));
     if (!tr) return NVMTL_NATIVE_ERR_NOMEM;
+    if (pthread_mutex_init(&tr->lock, NULL) != 0) {
+        free(tr);
+        return NVMTL_NATIVE_ERR_NOMEM;
+    }
     tr->iokit = cfg->iokit;
+    tr->borrowed_conn = borrowed_conn ? 1 : 0;
     tr->bo_capacity = NVMTL_PHX_BO_TABLE_CAP;
     tr->bos = (phx_bo_slot *)calloc((size_t)tr->bo_capacity, sizeof(*tr->bos));
     if (!tr->bos) {
+        pthread_mutex_destroy(&tr->lock);
         free(tr);
         return NVMTL_NATIVE_ERR_NOMEM;
     }
@@ -1057,6 +1165,7 @@ nvmtl_native_status nvmtl_phx_transport_create(const nvmtl_phx_transport_config 
     int rc = tr->iokit.open_service(tr->iokit.ctx, PHXN_UC_TYPE, &tr->conn);
     if (rc != 0 || tr->conn == 0ull) {
         free(tr->bos);
+        pthread_mutex_destroy(&tr->lock);
         free(tr);
         return phx_map_io_error(rc != 0 ? rc : NVMTL_PHX_IO_NOT_OPEN, NULL);
     }
@@ -1127,45 +1236,81 @@ nvmtl_native_status nvmtl_phx_transport_create(const nvmtl_phx_transport_config 
     }
     tr->desc = desc;
     tr->info = minfo;
-    tr->low_next = phx_align_up(desc.va_low_first, NVMTL_PHX_VA_STRIDE);
+    if (va_low_base_override != 0ull) {
+        const uint64_t base = phx_align_up(va_low_base_override, NVMTL_PHX_VA_STRIDE);
+        if (base < desc.va_low_first || base > desc.va_low_last) {
+            fail_st = NVMTL_NATIVE_ERR_INVALID;
+            goto fail;
+        }
+        tr->low_next = base;
+    } else if (borrowed_conn) {
+        /* Carve the upper half of the low VA window so shared IOSurface mappings on a borrowed
+         * connection never collide with the owner's low-window bump allocator at va_low_first. */
+        const uint64_t span = desc.va_low_last - desc.va_low_first;
+        const uint64_t half = phx_align_up(desc.va_low_first + (span / 2ull), NVMTL_PHX_VA_STRIDE);
+        tr->low_next = (half >= desc.va_low_first && half <= desc.va_low_last)
+                           ? half
+                           : phx_align_up(desc.va_low_first, NVMTL_PHX_VA_STRIDE);
+    } else {
+        tr->low_next = phx_align_up(desc.va_low_first, NVMTL_PHX_VA_STRIDE);
+    }
     if (tr->low_next > desc.va_low_last) {
         tr->stats.abi_mismatch_rejects++;
         fail_st = NVMTL_NATIVE_ERR_INVALID;
         goto fail;
     }
 
-    /* 3. Allocate one context per hardware queue (GFX + Compute). */
-    for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
-        uint32_t cid = 0u;
-        vrc = phx_ctx_alloc(tr, &cid);
-        if (vrc != NVMTL_NATIVE_OK) {
-            fail_st = vrc;
-            goto fail;
+    /* 3. Allocate one context per hardware queue (GFX + Compute) for owned connections. */
+    if (!borrowed_conn) {
+        for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
+            uint32_t cid = 0u;
+            vrc = phx_ctx_alloc(tr, &cid);
+            if (vrc != NVMTL_NATIVE_OK) {
+                fail_st = vrc;
+                goto fail;
+            }
+            tr->ctx_id[qi] = cid;
         }
-        tr->ctx_id[qi] = cid;
     }
 
     *out_tr = tr;
     return NVMTL_NATIVE_OK;
 
 fail:
-    for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
-        if (tr->ctx_id[qi] != 0u) {
-            phx_ctx_free(tr, tr->ctx_id[qi]);
-            tr->ctx_id[qi] = 0u;
+    if (!tr->borrowed_conn) {
+        for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
+            if (tr->ctx_id[qi] != 0u) {
+                phx_ctx_free(tr, tr->ctx_id[qi]);
+                tr->ctx_id[qi] = 0u;
+            }
         }
+        tr->iokit.close_service(tr->iokit.ctx, tr->conn);
     }
-    tr->iokit.close_service(tr->iokit.ctx, tr->conn);
     tr->conn = 0ull;
     tr->open = 0;
     free(tr->bos);
+    pthread_mutex_destroy(&tr->lock);
     free(tr);
     return fail_st;
+}
+
+nvmtl_native_status nvmtl_phx_transport_create(const nvmtl_phx_transport_config *cfg,
+                                               nvmtl_phx_transport **out_tr)
+{
+    return phx_transport_create_impl(cfg, 0, 0ull, out_tr);
+}
+
+nvmtl_native_status nvmtl_phx_transport_create_borrowed_with_ops(const nvmtl_phx_transport_config *cfg,
+                                                                 uint64_t va_low_base_override,
+                                                                 nvmtl_phx_transport **out_tr)
+{
+    return phx_transport_create_impl(cfg, 1, va_low_base_override, out_tr);
 }
 
 void nvmtl_phx_transport_destroy(nvmtl_phx_transport *tr)
 {
     if (!tr) return;
+    pthread_mutex_lock(&tr->lock);
     if (tr->open && !tr->quarantined && tr->bos) {
         for (uint32_t h = 1u; h < tr->bo_capacity; h++) {
             if (!tr->bos[h].live) continue;
@@ -1191,18 +1336,22 @@ void nvmtl_phx_transport_destroy(nvmtl_phx_transport *tr)
         }
     }
     if (tr->open) {
-        for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
-            if (tr->ctx_id[qi] != 0u) {
-                phx_ctx_free(tr, tr->ctx_id[qi]);
-                tr->ctx_id[qi] = 0u;
+        if (!tr->borrowed_conn) {
+            for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
+                if (tr->ctx_id[qi] != 0u) {
+                    phx_ctx_free(tr, tr->ctx_id[qi]);
+                    tr->ctx_id[qi] = 0u;
+                }
             }
+            tr->iokit.close_service(tr->iokit.ctx, tr->conn);
         }
-        tr->iokit.close_service(tr->iokit.ctx, tr->conn);
         tr->conn = 0ull;
         tr->open = 0;
     }
     free(tr->bos);
     tr->bos = NULL;
+    pthread_mutex_unlock(&tr->lock);
+    pthread_mutex_destroy(&tr->lock);
     memset(tr, 0, sizeof(*tr));
     free(tr);
 }
@@ -1228,35 +1377,50 @@ nvmtl_native_status nvmtl_phx_transport_desc(const nvmtl_phx_transport *tr,
                                              nvmtl_phxbringup_transport_desc *out_desc)
 {
     if (!tr || !out_desc) return NVMTL_NATIVE_ERR_INVALID;
-    *out_desc = tr->desc;
+    nvmtl_phx_transport *mtr = (nvmtl_phx_transport *)tr;
+    pthread_mutex_lock(&mtr->lock);
+    *out_desc = mtr->desc;
+    pthread_mutex_unlock(&mtr->lock);
     return NVMTL_NATIVE_OK;
 }
 
 nvmtl_native_status nvmtl_phx_transport_query_info(nvmtl_phx_transport *tr, nvmtl_phxn_info *out_info)
 {
     if (!tr || !out_info) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
     if (tr->quarantined) {
         tr->stats.post_quarantine_rejects++;
+        pthread_mutex_unlock(&tr->lock);
         return NVMTL_NATIVE_ERR_DEVICE_LOST;
     }
-    if (!tr->open) return NVMTL_NATIVE_ERR_INVALID;
+    if (!tr->open) {
+        pthread_mutex_unlock(&tr->lock);
+        return NVMTL_NATIVE_ERR_INVALID;
+    }
     struct phxn_info raw;
     memset(&raw, 0, sizeof(raw));
     size_t outsz = sizeof(raw);
     const int rc = phx_do_call(tr, PHXN_SEL_QUERYINFO, NULL, 0u, NULL, 0u, NULL, NULL, &raw, &outsz);
-    if (rc != 0) return phx_handle_io_error(tr, rc);
+    if (rc != 0) {
+        const nvmtl_native_status st = phx_handle_io_error(tr, rc);
+        pthread_mutex_unlock(&tr->lock);
+        return st;
+    }
     if (outsz != sizeof(raw)) {
         tr->stats.abi_mismatch_rejects++;
+        pthread_mutex_unlock(&tr->lock);
         return NVMTL_NATIVE_ERR_TRANSPORT;
     }
     if (raw.abi_version != PHXN_ABI_VERSION || raw.kext_build != NVMTL_PHXN_KEXT_BUILD ||
         raw.vmid != PHXN_VMID || raw.max_ibs != PHXN_MAX_IBS ||
         raw.reserved[2] != PHXN_ABI_MINOR) {
         tr->stats.abi_mismatch_rejects++;
+        pthread_mutex_unlock(&tr->lock);
         return NVMTL_NATIVE_ERR_UNSUPPORTED;
     }
     memset(out_info, 0, sizeof(*out_info));
     memcpy(out_info, &raw, sizeof(*out_info));
+    pthread_mutex_unlock(&tr->lock);
     return NVMTL_NATIVE_OK;
 }
 
@@ -1278,6 +1442,7 @@ nvmtl_native_status nvmtl_phx_transport_verify_abi(nvmtl_phx_transport *tr,
     if (!rep.selector_table_ok || !rep.struct_layouts_ok) st = NVMTL_NATIVE_ERR_TRANSPORT;
 
     if (tr) {
+        pthread_mutex_lock(&tr->lock);
         rep.observed_abi_version = tr->hs.abi_version;
         rep.observed_abi_minor = tr->hs.abi_minor;
         rep.observed_kext_build = tr->hs.kext_build;
@@ -1291,6 +1456,7 @@ nvmtl_native_status nvmtl_phx_transport_verify_abi(nvmtl_phx_transport *tr,
         } else if (rep.selector_table_ok && rep.struct_layouts_ok) {
             rep.handshake_ok = 1u;
         }
+        pthread_mutex_unlock(&tr->lock);
     }
     if (out_report) *out_report = rep;
     return st;
@@ -1301,20 +1467,42 @@ nvmtl_native_status nvmtl_phx_transport_register_surface_cookie(nvmtl_phx_transp
                                                                 uint64_t cookie)
 {
     if (!tr || surface_id == 0u || plane != 0u || cookie == 0ull) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
     int free_idx = -1;
     for (uint32_t i = 0u; i < NVMTL_PHX_COOKIE_CAP; i++) {
         if (tr->cookies[i].used && tr->cookies[i].surface_id == surface_id &&
             tr->cookies[i].plane == plane) {
             tr->cookies[i].cookie = cookie;
+            pthread_mutex_unlock(&tr->lock);
             return NVMTL_NATIVE_OK;
         }
         if (!tr->cookies[i].used && free_idx < 0) free_idx = (int)i;
     }
-    if (free_idx < 0) return NVMTL_NATIVE_ERR_NOMEM;
+    if (free_idx < 0) {
+        pthread_mutex_unlock(&tr->lock);
+        return NVMTL_NATIVE_ERR_NOMEM;
+    }
     tr->cookies[free_idx].used = 1;
     tr->cookies[free_idx].surface_id = surface_id;
     tr->cookies[free_idx].plane = plane;
     tr->cookies[free_idx].cookie = cookie;
+    pthread_mutex_unlock(&tr->lock);
+    return NVMTL_NATIVE_OK;
+}
+
+nvmtl_native_status nvmtl_phx_transport_unregister_surface_cookie(nvmtl_phx_transport *tr,
+                                                                  uint32_t surface_id, uint32_t plane)
+{
+    if (!tr || surface_id == 0u || plane != 0u) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    for (uint32_t i = 0u; i < NVMTL_PHX_COOKIE_CAP; i++) {
+        if (tr->cookies[i].used && tr->cookies[i].surface_id == surface_id &&
+            tr->cookies[i].plane == plane) {
+            memset(&tr->cookies[i], 0, sizeof(tr->cookies[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&tr->lock);
     return NVMTL_NATIVE_OK;
 }
 
@@ -1325,12 +1513,20 @@ void nvmtl_phx_transport_get_stats(const nvmtl_phx_transport *tr, nvmtl_phx_tran
         memset(out_stats, 0, sizeof(*out_stats));
         return;
     }
-    *out_stats = tr->stats;
+    nvmtl_phx_transport *mtr = (nvmtl_phx_transport *)tr;
+    pthread_mutex_lock(&mtr->lock);
+    *out_stats = mtr->stats;
+    pthread_mutex_unlock(&mtr->lock);
 }
 
 int nvmtl_phx_transport_is_quarantined(const nvmtl_phx_transport *tr)
 {
-    return tr && tr->quarantined;
+    if (!tr) return 0;
+    nvmtl_phx_transport *mtr = (nvmtl_phx_transport *)tr;
+    pthread_mutex_lock(&mtr->lock);
+    const int q = mtr->quarantined;
+    pthread_mutex_unlock(&mtr->lock);
+    return q;
 }
 
 /* ---- macOS system IOKit implementation (explicit opt-in only) -------------------------------------------------- */
@@ -1515,4 +1711,90 @@ int nvmtl_phx_iokit_ops_is_system(const nvmtl_phx_iokit_ops *ops)
     return ops->open_service == g_phx_system_iokit_ops.open_service &&
            ops->call_method == g_phx_system_iokit_ops.call_method &&
            ops->map_memory == g_phx_system_iokit_ops.map_memory;
+}
+
+static int borrowed_sys_open_service(void *ctx, uint32_t uc_type, uint64_t *out_conn)
+{
+    (void)uc_type;
+    if (!out_conn) return NVMTL_PHX_IO_BAD_ARGUMENT;
+    *out_conn = 0ull;
+    if (!g_phx_system_enabled) return NVMTL_PHX_IO_NOT_OPEN;
+    const uint64_t conn = (uint64_t)(uintptr_t)ctx;
+    if (conn == 0ull) return NVMTL_PHX_IO_NOT_OPEN;
+    *out_conn = conn;
+    return NVMTL_PHX_IO_SUCCESS;
+}
+
+static void borrowed_sys_close_service(void *ctx, uint64_t conn)
+{
+    (void)ctx;
+    (void)conn;
+}
+
+nvmtl_native_status nvmtl_phx_transport_create_borrowed(uint64_t borrowed_conn,
+                                                        uint64_t va_low_base_override,
+                                                        int allow_system_iokit,
+                                                        nvmtl_phx_transport **out_tr)
+{
+    if (out_tr) *out_tr = NULL;
+    if (!out_tr || borrowed_conn == 0ull) return NVMTL_NATIVE_ERR_INVALID;
+    if (!allow_system_iokit || !nvmtl_phx_iokit_system_is_enabled())
+        return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    nvmtl_phx_iokit_ops io = g_phx_system_iokit_ops;
+    io.open_service = borrowed_sys_open_service;
+    io.close_service = borrowed_sys_close_service;
+    io.ctx = (void *)(uintptr_t)borrowed_conn;
+    nvmtl_phx_transport_config cfg;
+    nvmtl_phx_transport_config_init(&cfg, io);
+    cfg.allow_system_iokit = 1;
+    return nvmtl_phx_transport_create_borrowed_with_ops(&cfg, va_low_base_override, out_tr);
+}
+
+/* ---- Narrow pure-C borrowed IOSurface transport bridge (no nvmtl_native_device.h enum clash) ------------------- */
+
+int nvmtl_phx_iosurface_transport_open_borrowed(uint64_t borrowed_conn,
+                                                uint64_t va_low_base_override,
+                                                int allow_system_iokit,
+                                                nvmtl_phx_transport **out_tr)
+{
+    if (out_tr) *out_tr = NULL;
+    if (allow_system_iokit) nvmtl_phx_iokit_system_set_enabled(1);
+    const nvmtl_native_status st =
+        nvmtl_phx_transport_create_borrowed(borrowed_conn, va_low_base_override, allow_system_iokit, out_tr);
+    return (st == NVMTL_NATIVE_OK) ? 0 : (int)st;
+}
+
+void nvmtl_phx_iosurface_transport_close(nvmtl_phx_transport *tr)
+{
+    nvmtl_phx_transport_destroy(tr);
+}
+
+int nvmtl_phx_iosurface_transport_register_cookie(nvmtl_phx_transport *tr,
+                                                  uint32_t surface_id,
+                                                  uint32_t plane,
+                                                  uint64_t cookie)
+{
+    const nvmtl_native_status st = nvmtl_phx_transport_register_surface_cookie(tr, surface_id, plane, cookie);
+    return (st == NVMTL_NATIVE_OK) ? 0 : (int)st;
+}
+
+int nvmtl_phx_iosurface_transport_unregister_cookie(nvmtl_phx_transport *tr,
+                                                    uint32_t surface_id,
+                                                    uint32_t plane)
+{
+    const nvmtl_native_status st = nvmtl_phx_transport_unregister_surface_cookie(tr, surface_id, plane);
+    return (st == NVMTL_NATIVE_OK) ? 0 : (int)st;
+}
+
+int nvmtl_phx_iosurface_transport_bind_ops(nvmtl_phx_transport *tr,
+                                           int (**out_import_fn)(void *, uint32_t, uint64_t, uint64_t, uint32_t,
+                                                                 uint32_t *, uint64_t *),
+                                           int (**out_free_fn)(void *, uint32_t),
+                                           void **out_ctx)
+{
+    if (!tr || !out_import_fn || !out_free_fn || !out_ctx) return -1;
+    *out_import_fn = tr_op_bo_import_iosurface;
+    *out_free_fn = tr_op_bo_free;
+    *out_ctx = tr;
+    return 0;
 }
