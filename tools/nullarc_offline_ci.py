@@ -80,6 +80,7 @@ STRIPPED_ENV_VARS: Tuple[str, ...] = (
     "NVMTL_ALLOW_NN",
     "NVMTL_COMPUTE_WAVE_SIZE",
     "NVMTL_APP_PROFILES",
+    "NVMTL_WS_HOTPATH_OPT",
     "RADV_PERFTEST",
 )
 
@@ -198,6 +199,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "test-nmplugin-video-decode",
             ),
             description="Surface sharing, commit-wait, render-pass, YUV422, caps, device-loss & logging suites",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="nmplugin-ws-hotpath",
+            group="nmplugin",
+            command=("make", "-j1", "test-ws-hotpath"),
+            description="WindowServer 120Hz CPU hot-path cache, state elision, concurrency & equivalence (ASan/UBSan)",
             uses_make=True,
         ),
         SuiteSpec(
