@@ -68,6 +68,27 @@ public:
         return 0;
     }
 
+    // Optional direct-to-destination readback target (zero-copy / no-shadow-buffer output path).
+    // When armed by CvPixelBufferBackend for an eligible locked IOSurface / CVPixelBuffer,
+    // Transport::readback() writes decoded luma/chroma bytes straight into these destination
+    // pointers (bypassing the intermediate LiveBuffer::cpu shadow and the row-by-row copy loop).
+    // Armed targets are single-frame, never owned by the transport, and always cleared by the
+    // caller (and after consumption) before the destination is unlocked.
+    struct DirectReadbackTarget {
+        uint8_t *luma = nullptr;
+        uint64_t lumaBytes = 0;
+        uint8_t *chroma = nullptr;
+        uint64_t chromaOffsetInSurface = 0;
+        uint64_t chromaBytes = 0;
+        bool contiguous = false;
+        bool consumed = false;
+        bool directBoZeroMemcpy = false;
+    };
+
+    virtual void armDirectReadback(DirectReadbackTarget *target) { (void)target; }
+    virtual void clearDirectReadback() {}
+    virtual bool supportsDirectReadback() const { return false; }
+
     // Submits the IB (little-endian dwords) to the decode ring. On success returns 0 and stores a
     // sequence number the transport will report complete exactly when this IB has retired.
     virtual int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) = 0;

@@ -25,6 +25,7 @@
 #include <memory>
 
 #include "phx_vcn_transport.h"
+#include "phx_vcn_zerocopy.h"
 #include "phx_vt_routing.h"
 
 namespace phx_vcn {
@@ -84,6 +85,9 @@ public:
     // writing straight into a caller's locked OutputSink via decodeTo().
     uint64_t intermediateFrameAllocations() const { return intermediateFrameAllocations_; }
     uint64_t intermediateFrameBytes() const { return intermediateFrameBytes_; }
+    // Zero-copy direct-to-IOSurface telemetry (hits & categorized fallback counts).
+    const ZeroCopyStats &zeroCopyStats() const { return zeroCopyStats_; }
+    ZeroCopyFallbackReason lastZeroCopyFallback() const { return lastZeroCopyFallback_; }
 
 private:
     int configureMock(const FormatDescription &format, const PixelBufferPlan &plan);
@@ -110,6 +114,8 @@ private:
     uint32_t frameIndex_ = 0;
     uint64_t intermediateFrameAllocations_ = 0;
     uint64_t intermediateFrameBytes_ = 0;
+    ZeroCopyStats zeroCopyStats_{};
+    ZeroCopyFallbackReason lastZeroCopyFallback_ = ZeroCopyFallbackReason::None;
 };
 
 } // namespace vt
