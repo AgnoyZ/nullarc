@@ -427,6 +427,22 @@ bool PhxBringup::start(IOService *provider) {
                        static_cast<int>(gr));
         }
     }
+    // Fail-closed SDMA6 recovery hook: any SDMA0 stop/resume/recovery fault immediately latches
+    // debug.phx_gfxoff=0 and disarms GFXOFF so GC never parks behind a faulted SDMA0 engine.
+    phx::ip::sdma6SetFaultHook(
+        [](void *ctx, phx::ip::Sdma6Fault fault) {
+            PhxBringup *self = static_cast<PhxBringup *>(ctx);
+            if (!self) return;
+            __atomic_store_n(&self->gfxoffGate_, 0, __ATOMIC_RELEASE);
+            (void)self->gfxoff_.faultDisable();
+            phx::ip::smu13SetGfxParked(self->gfxoff_.parked());
+            if (self->os_) {
+                phx_os_log(self->os_, PHX_OS_LOG_ERROR,
+                           "v2: sdma6 fault (%u); GFXOFF force-disabled (fail-closed)",
+                           static_cast<unsigned>(fault));
+            }
+        },
+        this);
     if (phx_os_timer_periodic(os_, 500, &PhxBringup::watchdogTick, this, &watchdogTimer_) != 0) {
         watchdogTimer_ = nullptr;
     }
@@ -467,6 +483,7 @@ void PhxBringup::teardown() {
     if (vcnHw_.gpuVmGateLock_) { phx_os_mutex_free(vcnHw_.gpuVmGateLock_); vcnHw_.gpuVmGateLock_ = nullptr; }
     // GFX must never be left parked behind a torn-down driver: shutdown() sends DisallowGfxOff while the SMU/PSP
     // are still alive, then the controller's lock is released. Runs after the VCN (whose power-down may wake GFX).
+    phx::ip::sdma6SetFaultHook(nullptr, nullptr);
     gfxoff_.shutdown();
     ip::smu13SetGfxParked(gfxoff_.parked());
     gfxoff_.destroy();

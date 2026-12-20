@@ -2275,11 +2275,22 @@ test-phx-power-tune:
 $(CORE_BIN_DIR)/test_gfxoff_sdma0: tests/test_gfxoff_sdma0.cpp $(CORE_TEST_DEPS) src/phxbringup/v2/PhxV2Tables.h | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
+$(CORE_BIN_DIR)/test_sdma6_recovery: tests/test_sdma6_recovery.cpp $(CORE_TEST_DEPS) src/phxbringup/v2/PhxV2Tables.h | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+.PHONY: test-sdma6-recovery
+test-sdma6-recovery: $(CORE_BIN_DIR)/test_sdma6_recovery
+	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_sdma6_recovery
+	python3 -B tests/test_gfxoff_soak_compat.py -v
+	@echo "test-sdma6-recovery: OK"
+
 .PHONY: test-gfxoff-sdma0
-test-gfxoff-sdma0: $(CORE_BIN_DIR)/test_gfxoff_sdma0 $(CORE_BIN_DIR)/test_v2_gfxoff
+test-gfxoff-sdma0: $(CORE_BIN_DIR)/test_gfxoff_sdma0 $(CORE_BIN_DIR)/test_v2_gfxoff $(CORE_BIN_DIR)/test_sdma6_recovery
 	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_gfxoff_sdma0
 	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_v2_gfxoff
+	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_sdma6_recovery
 	python3 -B tests/test_gfxoff_sdma0_shell.py -v
+	python3 -B tests/test_gfxoff_soak_compat.py -v
 	@echo "test-gfxoff-sdma0: OK"
 
 # Offline: the launchd cutover across two boots with a fake launchctl and a temporary root.

@@ -163,8 +163,9 @@ bool psp13TosUp();
 void vcn4Bind(Device *dev, uint32_t instance, void **ctxOut);
 void mes11Bind(const volatile uint32_t *wb, volatile uint32_t *rptr, void **ctxOut);   // the firmware ring's wptr / rptr
 void dcn314Bind(void **ctxOut);
-// SDMA's lifecycle ops ignore their context, but Device::init requires every block to carry non-null state (a null
-// ctx is refused with NoResources BEFORE any traversal). The block hands out a stable address for that slot.
+// SDMA6 block binding: hands out the block's state (passing os binds MMIO stop/resume/recovery; the
+// no-os overload keeps legacy standalone callers working without an MMIO context).
+void sdma6Bind(phx_os_ctx *os, void **ctxOut);
 void sdma6Bind(void **ctxOut);
 
 // ---- SMU 13.0.4: the PM policy's knobs and what it reports (the debug.phx_pm_* of the live kext) ----------------

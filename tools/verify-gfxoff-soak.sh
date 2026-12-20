@@ -168,8 +168,14 @@ BASE_GF_ERR="$(sget debug.phx_gfxoff_errors)"; BASE_GF_ERR="${BASE_GF_ERR:-0}"
 [ "$BASE_GF_ERR" = "0" ] || die_preflight "debug.phx_gfxoff_errors=$BASE_GF_ERR (must be 0)"
 
 EPP_VAL="$(sget debug.phx_cppc_epp)"
-if [ -n "$EPP_VAL" ] && is_nonneg_int "$EPP_VAL" && [ "$EPP_VAL" -lt 96 ]; then
-    die_preflight "debug.phx_cppc_epp=$EPP_VAL (< 96 unsafe; trips throttler)"
+if [ -n "$EPP_VAL" ]; then
+    if ! is_nonneg_int "$EPP_VAL" || [ "$EPP_VAL" -lt 96 ] || [ "$EPP_VAL" -gt 255 ]; then
+        die_preflight "debug.phx_cppc_epp=$EPP_VAL (unsafe: must be in [96, 255]; <96 such as 64 trips throttler)"
+    fi
+fi
+STAPM_CUR_W="$(sget debug.phx_pm_stapm_cur_mw)"
+if [ -n "$STAPM_CUR_W" ] && is_nonneg_int "$STAPM_CUR_W" && [ "$STAPM_CUR_W" -gt 0 ] && [ "$STAPM_CUR_W" -lt 25 ]; then
+    die_preflight "debug.phx_pm_stapm_cur_mw=${STAPM_CUR_W}W (< 25W; EC STAPM cliff active)"
 fi
 
 if [ "$WITH_MIX" = "1" ]; then
