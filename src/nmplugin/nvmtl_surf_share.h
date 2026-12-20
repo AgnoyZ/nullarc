@@ -107,6 +107,10 @@ typedef struct {
 /* The live cached grant for `surfaceID` on the current registration, or -1. */
 int nvmtl_surf_share_grant(uint32_t surfaceID, nvmtl_ss_grant *out);
 
+/* Returns the selector-23 share cookie for a live exported `surfaceID` on the current registration, or -1.
+ * Used exclusively in-process to pair an exported IOSurface with a borrowed VMID-B selector-23 IMPORT. */
+int nvmtl_surf_share_cookie(uint32_t surfaceID, uint64_t *cookieOut);
+
 /* Pair one host-import attempt with the canonical grant: publishes a nomination carrying (handle, connection,
  * epoch) to the paired RADV. Returns 0 and sets *tokenOut; -1 when the RADV has no nomination ABI, the grant is not
  * the live binding, or the argument is bad. Nothing is claimed by this call. */

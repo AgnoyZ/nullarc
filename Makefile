@@ -2600,6 +2600,7 @@ test-native-render-g1-plan: $(TEST_BIN_DIR)/test_native_render_g1_plan
 # ---- Native Render G1a Runtime Opt-In Wiring (Item 166, offline only) ----
 $(TEST_BIN_DIR)/test_native_render_g1_runtime: tests/test_native_render_g1_runtime.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
         src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
@@ -2609,6 +2610,7 @@ $(TEST_BIN_DIR)/test_native_render_g1_runtime: tests/test_native_render_g1_runti
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
 	    src/nmplugin/nvmtl_native_render_g1_plan.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
 	    src/nmplugin/nvmtl_air_nir_loader.c \
@@ -2618,9 +2620,10 @@ $(TEST_BIN_DIR)/test_native_render_g1_runtime: tests/test_native_render_g1_runti
 
 .PHONY: check-native-render-g1-runtime-compile test-native-render-g1-runtime
 check-native-render-g1-runtime-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_iosurface_vmidb.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_render_g1_runtime.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g1_runtime.c
-	@echo "check-native-render-g1-runtime-compile: OK (2 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+	@echo "check-native-render-g1-runtime-compile: OK (3 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
 
 test-native-render-g1-runtime: $(TEST_BIN_DIR)/test_native_render_g1_runtime
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g1_runtime
@@ -2631,6 +2634,7 @@ test-native-render-g1-runtime: $(TEST_BIN_DIR)/test_native_render_g1_runtime
 # Pure-C11 ASan+UBSan unit suite + offline Metal compositor probe validation (0 GPU submissions).
 $(TEST_BIN_DIR)/test_native_render_g1_compositor: tests/test_native_render_g1_compositor.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
         src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
         src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
@@ -2641,6 +2645,7 @@ $(TEST_BIN_DIR)/test_native_render_g1_compositor: tests/test_native_render_g1_co
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
 	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
 	    src/nmplugin/nvmtl_native_render_g1_plan.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
@@ -2672,6 +2677,7 @@ $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runti
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
         src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
@@ -2683,6 +2689,7 @@ $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runti
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
 	    src/nmplugin/nvmtl_native_render_g1_plan.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
 	    src/nmplugin/nvmtl_air_nir_loader.c \
@@ -2763,6 +2770,7 @@ $(TEST_BIN_DIR)/test_native_render_multipass: tests/test_native_render_multipass
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
         src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
@@ -2776,6 +2784,7 @@ $(TEST_BIN_DIR)/test_native_render_multipass: tests/test_native_render_multipass
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
 	    src/nmplugin/nvmtl_native_render_g1_plan.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
 	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
@@ -3027,6 +3036,7 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
         src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
@@ -3055,6 +3065,7 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
 	    src/nmplugin/nvmtl_native_render_g1_plan.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
 	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
@@ -3105,6 +3116,7 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-native-render-g1-runtime \
 	test-native-render-g1-compositor \
 	test-metal-native-render-g1-compositor-probe \
+	test-native-iosurface-vmidb-shadowdiff \
 	test-native-render-g2 \
 	test-native-render-g2-probe \
 	test-native-render-g2-runtime \
@@ -3179,4 +3191,49 @@ test-ws-hotpath: check-ws-hotpath-compile $(TEST_BIN_DIR)/test_ws_hotpath
 bench-ws-hotpath: $(TEST_BIN_DIR)/bench_ws_hotpath
 	$(TEST_BIN_DIR)/bench_ws_hotpath --bench
 # ---- End Item 199 (Wave 7A / P12-1) ----
+
+# ---- Wave 7A / P10-3a (Item 198): IOSurface VMID-B Selector-23 Import & Live Shadow-Diff (offline only) ----
+$(TEST_BIN_DIR)/test_native_iosurface_vmidb_shadowdiff: tests/test_native_iosurface_vmidb_shadowdiff.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+        src/nmplugin/nvmtl_native_phx_transport.h src/nmplugin/nvmtl_native_phx_transport.c \
+        src/nmplugin/nvmtl_native_device.h src/nmplugin/nvmtl_native_device.c \
+        src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+	    src/nmplugin/nvmtl_native_phx_transport.c \
+	    src/nmplugin/nvmtl_native_device.c \
+	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c \
+	    -framework IOKit -framework CoreFoundation -lm -lpthread -o $@
+
+.PHONY: check-native-iosurface-vmidb-compile test-native-iosurface-vmidb-shadowdiff
+check-native-iosurface-vmidb-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_iosurface_vmidb.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_phx_transport.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_render_shadow_diff.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_iosurface_vmidb_shadowdiff.c
+	@echo "check-native-iosurface-vmidb-compile: OK (4 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-iosurface-vmidb-shadowdiff: $(TEST_BIN_DIR)/test_native_iosurface_vmidb_shadowdiff
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_iosurface_vmidb_shadowdiff
+	@echo "test-native-iosurface-vmidb-shadowdiff: OK (ASan/UBSan IOSurface VMID-B + live shadow-diff suite, 0 GPU submissions)"
+# ---- End Wave 7A / P10-3a (Item 198) ----
 

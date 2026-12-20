@@ -26,12 +26,15 @@ extern "C" {
 
 /* ---- Environment Variable Names & Defaults ---------------------------------------------------------------------- */
 
-#define NVMTL_G1_ENV_SHADOW_DIFF     "NVMTL_RENDER_SHADOW_DIFF"
-#define NVMTL_G1_ENV_SHADOW_DIFF_TOL "NVMTL_RENDER_SHADOW_DIFF_TOL"
+#define NVMTL_G1_ENV_SHADOW_DIFF          "NVMTL_RENDER_SHADOW_DIFF"
+#define NVMTL_G1_ENV_SHADOW_DIFF_TOL      "NVMTL_RENDER_SHADOW_DIFF_TOL"
+#define NVMTL_G1_ENV_SHADOW_DIFF_MAX_LOGS "NVMTL_RENDER_SHADOW_DIFF_MAX_LOGS"
 
-#define NVMTL_G1_SHADOW_DIFF_DEFAULT_TOL    1u   /* default max_delta <= 1 passes tolerance */
-#define NVMTL_G1_SHADOW_DIFF_MAX_TOL        255u
-#define NVMTL_G1_SHADOW_DIFF_MAX_SAMPLES    16u  /* bounded first-N sanitized mismatch coordinates */
+#define NVMTL_G1_SHADOW_DIFF_DEFAULT_TOL      1u   /* default max_delta <= 1 passes tolerance */
+#define NVMTL_G1_SHADOW_DIFF_MAX_TOL          255u
+#define NVMTL_G1_SHADOW_DIFF_MAX_SAMPLES      16u  /* bounded first-N sanitized mismatch coordinates */
+#define NVMTL_G1_SHADOW_DIFF_DEFAULT_MAX_LOGS 32u  /* bounded diagnostic log lines per process */
+#define NVMTL_G1_SHADOW_DIFF_MAX_LOGS_CAP     4096u
 
 /* ---- Pixel Format & Descriptor Types ---------------------------------------------------------------------------- */
 
@@ -93,11 +96,26 @@ typedef struct {
     nvmtl_g1_shadow_diff_sample samples[NVMTL_G1_SHADOW_DIFF_MAX_SAMPLES];
 } nvmtl_g1_shadow_diff_result;
 
+typedef enum {
+    NVMTL_G1_DIFF_SKIP_NONE               = 0,
+    NVMTL_G1_DIFF_SKIP_DISABLED           = 1,
+    NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT    = 2,
+    NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM     = 3,
+    NVMTL_G1_DIFF_SKIP_ALLOC_FAILED       = 4,
+    NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL = 5,
+    NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL   = 6,
+    NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL  = 7,
+    NVMTL_G1_DIFF_SKIP_COMPARE_INVALID    = 8,
+    NVMTL_G1_DIFF_SKIP_REASON_COUNT       = 9,
+} nvmtl_g1_shadow_diff_skip_reason;
+
 typedef struct {
     uint64_t passes_compared;
     uint64_t passes_exact;
     uint64_t passes_within_tol;
     uint64_t passes_mismatched;
+    uint64_t passes_skipped;
+    uint64_t skip_reason_hist[NVMTL_G1_DIFF_SKIP_REASON_COUNT];
     uint32_t worst_max_delta;
 } nvmtl_g1_shadow_diff_stats;
 
@@ -160,6 +178,69 @@ size_t nvmtl_g1_shadow_diff_format_stats(const nvmtl_g1_shadow_diff_stats *st,
 /* Format a single comparison result as a sanitized one-line summary (no pointers or PII). */
 size_t nvmtl_g1_shadow_diff_format_result(const nvmtl_g1_shadow_diff_result *res,
                                           char *buf, size_t buf_len);
+
+/* Record a skipped/fallback shadow-diff attempt in global telemetry. */
+void nvmtl_g1_shadow_diff_record_skip(nvmtl_g1_shadow_diff_skip_reason reason);
+const char *nvmtl_g1_shadow_diff_skip_reason_name(nvmtl_g1_shadow_diff_skip_reason reason);
+
+/* ---- Live G1/G2 Commit-Path Shadow-Diff Coordinator (Wave 7A / P10-3a) ------------------------------------------ */
+
+typedef void (*nvmtl_g1_shadow_diff_log_sink_fn)(const char *line, void *user);
+
+/* Optional diagnostic log sink (receives bounded sanitized one-line diff summaries). */
+void nvmtl_g1_shadow_diff_set_log_sink(nvmtl_g1_shadow_diff_log_sink_fn fn, void *user);
+void nvmtl_g1_shadow_diff_set_max_logs(uint32_t max_logs);
+uint32_t nvmtl_g1_shadow_diff_max_logs(void);
+
+typedef enum {
+    NVMTL_G1_DIFF_BACKEND_G1 = 0,
+    NVMTL_G1_DIFF_BACKEND_G2 = 1,
+} nvmtl_g1_shadow_diff_backend;
+
+typedef struct {
+    nvmtl_g1_shadow_diff_backend backend;
+    uint32_t                     width;
+    uint32_t                     height;
+    uint32_t                     row_pitch;
+    size_t                       buf_bytes;
+    nvmtl_g1_shadow_diff_fmt     format;
+    const uint8_t               *native_pixels;
+    const uint8_t               *ref_pixels;
+    uint32_t                     ref_row_pitch;  /* 0 => same as row_pitch */
+    size_t                       ref_buf_bytes;  /* 0 => same as buf_bytes */
+    nvmtl_g1_shadow_diff_fmt     ref_format;     /* format of ref_pixels (supports mixed RGBA8/BGRA8) */
+    int                          has_roi;
+    nvmtl_g1_shadow_diff_rect    roi;
+} nvmtl_g1_shadow_diff_live_input;
+
+/* Live-commit coordinator callbacks: isolates native rendering onto a shadow render target while
+ * preserving the authoritative RADV output, waits on native fence completion, reads back both
+ * buffers, runs nvmtl_g1_shadow_diff_compare_if_enabled(), updates telemetry, and emits a bounded
+ * sanitized diagnostic log line (first mismatch coordinate included on failure). */
+typedef struct {
+    /* Wait for native GPU submission completion; return 0 on success, nonzero on error/timeout. */
+    int (*wait_native)(void *ctx);
+    /* Populate native_pixels/ref_pixels (and optional ref pitch/size/format); return 0 on success. */
+    int (*readback_pair)(void *ctx, nvmtl_g1_shadow_diff_live_input *io);
+    /* Optional cleanup called unconditionally before coordinator returns. */
+    void (*cleanup)(void *ctx);
+    void *ctx;
+} nvmtl_g1_shadow_diff_live_ops;
+
+/* Execute the live shadow-diff evaluation after RADV has completed authoritatively.
+ * Returns:
+ *   1 if comparison ran (inspect out_res->exact_match / out_res->within_tolerance),
+ *   0 if shadow-diff is disabled (zero work),
+ *  -1 if skipped due to wait/readback/validation failure (records exact skip reason). */
+int nvmtl_g1_shadow_diff_run_live(const nvmtl_g1_shadow_diff_live_ops *ops,
+                                  nvmtl_g1_shadow_diff_backend backend,
+                                  nvmtl_g1_shadow_diff_result *out_res,
+                                  nvmtl_g1_shadow_diff_skip_reason *out_skip);
+
+/* Map G1 pixel format / Metal MTLPixelFormat (70=RGBA8Unorm, 71=RGBA8Unorm_sRGB, 80=BGRA8Unorm,
+ * 81=BGRA8Unorm_sRGB) to shadow-diff 8-bit format. Returns 0 on success, -1 if unsupported. */
+int nvmtl_g1_shadow_diff_fmt_from_g1(uint32_t g1_fmt, nvmtl_g1_shadow_diff_fmt *out);
+int nvmtl_g1_shadow_diff_fmt_from_mtl(uint32_t mtl_fmt, nvmtl_g1_shadow_diff_fmt *out);
 
 #ifdef __cplusplus
 } /* extern "C" */

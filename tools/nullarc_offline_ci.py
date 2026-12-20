@@ -459,6 +459,8 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "check-native-render-g1-compositor-compile",
                 "test-native-render-g1-compositor",
                 "test-metal-native-render-g1-compositor-probe",
+                "check-native-iosurface-vmidb-compile",
+                "test-native-iosurface-vmidb-shadowdiff",
             ),
             description="Native Render G1 plan, runtime, compositor/shadow-diff & probe offline suites",
             uses_make=True,
