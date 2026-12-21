@@ -9,11 +9,11 @@
 //   2. The mirror in backend_sim.cpp (kSysctlCap = 256) so the offline OS contract measures the same bound.
 //   3. The total registered OID demand across all PhxBringup v2 tables:
 //        71 base (kSysctls) + 1 phx_surfshare + 19 power-notify + 15 VCN + 4 VCN-GPUVM + 16 GFXOFF
-//        + 1 phx_pm_gfx_min + 7 PM power-limit/STAPM = 134 rows.
+//        + 1 phx_pm_gfx_min + 7 PM power-limit/STAPM + 5 SMU13 throttler diagnostics = 139 rows.
 //      The table-size literals and all seven PM power-limit/STAPM names are cross-checked against
 //      PhxBringupService.cpp so the mirror cannot silently drift.
-//   4. Through the simulator backend, all 8 registration calls return 0 and the count reaches 134 with zero
-//      dropped tables; a fresh context still accepts the 122 remaining slots and refuses the 123rd whole.
+//   4. Through the simulator backend, all 9 registration calls return 0 and the count reaches 139 with zero
+//      dropped tables; a fresh context still accepts the 117 remaining slots and refuses the 118th whole.
 //   5. kKextBuild stays 36.
 #include "os_sim_harness.h"
 #include "PhxV2Tables.h"
@@ -43,16 +43,17 @@ static constexpr uint32_t kVcnGpuVmOids  = 4;
 static constexpr uint32_t kGfxoffOids    = 16;
 static constexpr uint32_t kPmGfxMinOids  = 1;
 static constexpr uint32_t kPmPowerLimit  = 7;
+static constexpr uint32_t kPmThrottlerDiag = 5;   // Wave 9A: SMU13 ThrottlerStatus diagnostics
 static constexpr uint32_t kTotalOidRows  =
     kBaseOids + kGateOids + kPowerNotify + kVcnOids + kVcnGpuVmOids + kGfxoffOids + kPmGfxMinOids +
-    kPmPowerLimit;
-static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 122
+    kPmPowerLimit + kPmThrottlerDiag;
+static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 117
 
 static_assert(kBaseOids == 71, "base sysctl table is 71 rows");
-static_assert(kTotalOidRows == 134, "KI-11 live demand was 129 rows; +5 Wave 8B wait-timeout rows = 134");
+static_assert(kTotalOidRows == 139, "KI-11 live demand 129; +5 Wave 8B wait-timeout; +5 Wave 9A throttler diag = 139");
 static_assert(kTotalOidRows <= kMaxSysctlOids, "all PhxBringup v2 tables fit in kMaxSysctlOids");
 static_assert(kOidHeadroom >= 64, "at least 64 future OID slots remain as headroom");
-static_assert(kOidHeadroom == 122, "KI-11: 256 - 134 = 122 slots of headroom");
+static_assert(kOidHeadroom == 117, "Wave 9A: 256 - 139 = 117 slots of headroom");
 
 static const char *const kGateNames[] = {"phx_surfshare"};
 
@@ -110,6 +111,17 @@ static const char *const kPmPowerLimitNames[] = {
 };
 static_assert(sizeof(kPmPowerLimitNames) / sizeof(kPmPowerLimitNames[0]) == kPmPowerLimit,
               "PM power-limit/STAPM table is 7 rows");
+
+// Wave 9A W9-GFXOFF: SMU13 ThrottlerStatus transient-vs-sustained diagnostics (read-only additive rows).
+static const char *const kPmThrottlerDiagNames[] = {
+    "phx_pm_throttler_mask_seen",
+    "phx_pm_edc_gfx_count",
+    "phx_pm_edc_gfx_consec",
+    "phx_pm_edc_gfx_max_consec",
+    "phx_pm_throttler_hard_count",
+};
+static_assert(sizeof(kPmThrottlerDiagNames) / sizeof(kPmThrottlerDiagNames[0]) == kPmThrottlerDiag,
+              "PM throttler diagnostics table is 5 rows");
 
 static std::string repoFile(const char *rel) {
     std::string f(__FILE__);
@@ -169,15 +181,20 @@ static void testSourcesMatchMirror() {
     CHECK(has(svc, "phx_os_sysctl_register(os_, &row, 1)"));
     CHECK(has(svc, "struct phx_os_sysctl_def pl[7];"));
     CHECK(has(svc, "phx_os_sysctl_register(os_, pl, 7)"));
+    CHECK(has(svc, "struct phx_os_sysctl_def td[5];"));
+    CHECK(has(svc, "phx_os_sysctl_register(os_, td, 5)"));
     for (const char *name : kPmPowerLimitNames) {
         CHECK(has(svc, name));
     }
-    // Exactly the 8 registration calls above. A new table added without updating this mirror fails here.
+    for (const char *name : kPmThrottlerDiagNames) {
+        CHECK(has(svc, name));
+    }
+    // Exactly the 9 registration calls above. A new table added without updating this mirror fails here.
     size_t calls = 0;
     for (size_t p = svc.find("phx_os_sysctl_register("); p != std::string::npos;
          p = svc.find("phx_os_sysctl_register(", p + 1))
         calls++;
-    CHECK_EQ(calls, 8u);
+    CHECK_EQ(calls, 9u);
 }
 
 static int registerTable(phx_os_ctx *os, const char *const *names, uint32_t count, int64_t *var,
@@ -248,11 +265,16 @@ static void testAllPhxBringupTablesFit() {
     CHECK_EQ(registerTable(os, kPmPowerLimitNames, kPmPowerLimit, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
     CHECK_EQ(registered, 134u);
+
+    // Wave 9A: the 5 SMU13 throttler diagnostic rows still fit comfortably inside the 256-slot cap.
+    CHECK_EQ(registerTable(os, kPmThrottlerDiagNames, kPmThrottlerDiag, &var, &registered), 0);
+    CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
+    CHECK_EQ(registered, 139u);
     CHECK_EQ(registered, kTotalOidRows);
     CHECK_EQ((int)kKextBuild, 36);
     CHECK(registered + kOidHeadroom == kMaxSysctlOids);
 
-    // Use the exact remaining headroom (122 slots) in one call on the same context, then prove the next row is
+    // Use the exact remaining headroom (117 slots) in one call on the same context, then prove the next row is
     // refused whole and leaves the registry untouched (256 total).
     char extraNames[kOidHeadroom][16];
     phx_os_sysctl_def extra[kOidHeadroom];
@@ -300,7 +322,7 @@ static void testAllPhxBringupTablesFit() {
 int main() {
     testSourcesMatchMirror();
     testAllPhxBringupTablesFit();
-    printf("test_sysctl_oid_capacity: OK (134/256 rows, headroom=122, kKextBuild=36, "
-           "7 PM power-limit/STAPM OIDs present, zero dropped tables)\n");
+    printf("test_sysctl_oid_capacity: OK (139/256 rows, headroom=117, kKextBuild=36, "
+           "7 PM power-limit/STAPM + 5 SMU13 throttler-diag OIDs present, zero dropped tables)\n");
     return 0;
 }

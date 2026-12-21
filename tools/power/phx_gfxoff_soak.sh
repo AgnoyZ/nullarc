@@ -13,6 +13,15 @@
 # samples telemetry to CSV + JSON.  Any fault increment, gfxoff_errors > 0,
 # WindowServer PID change, or SIGINT/SIGTERM immediately aborts, sets
 # debug.phx_gfxoff=0, records the failure telemetry, and exits non-zero.
+#
+# Wave 9A W9-GFXOFF (Item 228): the SMU13 ThrottlerStatus preflight/soak gate is
+# STRICT by default (any nonzero mask fails closed).  The explicit opt-in
+# --allow-transient-edc-gfx[=N] tolerates only isolated EDC_GFX (bit 12 = 4096)
+# pulses within N consecutive samples, and only when gfx/soc temperatures are
+# safe, pm_errors == 0, all 7 fault counters == 0, SDMA0 stays unhalted, and no
+# thermal/TDC/VR/PROCHOT/EDC_CPU/reserved bit is set.  Sustained EDC_GFX, any
+# hard bit, SDMA halt/error, or any fault counter aborts immediately and restores
+# debug.phx_gfxoff=0.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -29,6 +38,17 @@ TUNE_CONF="${PHX_SOAK_TUNE_CONF:-/Library/Preferences/local.nullarc.phx-power-tu
 MIN_SAFE_EPP=96
 MAX_SAFE_EPP=255
 MIX_EVERY_SEC="${PHX_SOAK_MIX_EVERY_SEC:-60}"
+# Wave 9A W9-GFXOFF policy knobs (defaults: strict, no baseline phase).
+ALLOW_TRANSIENT_EDC_GFX=0
+MAX_EDC_GFX_CONSEC=2
+MAX_EDC_GFX_CONSEC_SET=0
+MAX_SAFE_TEMP_C=90
+BASELINE_SEC=0
+# SMU 13.0.4 DriverIf 8 ThrottlerStatus masks (mirrors ip/throttler_diag.h).
+# Hard: THM_CORE(4)..THM_SOC(6), TDC_VDD/SOC(7..8), PROCHOT_CPU/GFX(9..10), EDC_CPU(11), reserved(13..15).
+THROTTLER_HARD_MASK=61424     # 0xEFF0
+THROTTLER_EDC_GFX_BIT=4096    # bit 12
+THROTTLER_BENIGN_MASK=15      # bits 0..3: SPL/FPPT/SPPT/SPPT_APU
 
 SYSCTL_BIN="${PHX_SOAK_SYSCTL_BIN:-sysctl}"
 PGREP_BIN="${PHX_SOAK_PGREP_BIN:-pgrep}"
@@ -65,16 +85,34 @@ Usage: tools/power/phx_gfxoff_soak.sh [--dry-run | --self-test | --live] [option
                             VCN probe bursts
   --out-dir <dir>           Output directory for soak.csv, summary.json, mix.log
                             (default: build/gfxoff-soak-<UTC-stamp>)
+  --baseline-sec <sec>      Optional GFXOFF-OFF baseline window before arming
+                            (default 0; used for the idle-power A/B report)
+  --allow-transient-edc-gfx[=N]
+                            Opt-in bounded transient SMU13 EDC_GFX (bit 12)
+                            tolerance: at most N consecutive samples (default 2,
+                            max 10). Default remains strict (any nonzero fails).
+                            Thermal/TDC/VR/PROCHOT/EDC_CPU/reserved bits ALWAYS
+                            fail closed immediately.
+  --max-edc-gfx-consec <N>  Set the opt-in consecutive EDC_GFX bound (1..10);
+                            requires --allow-transient-edc-gfx
+  --max-temp-c <C>          Max safe gfx/soc temperature in degrees C while
+                            EDC_GFX is observed (default 90, range 50..105)
 
 Live pre-flight: Phx fault counters == 0 (5 required + optional VCN/HW-cursor 7-fault
 guard), WindowServer PID present, PhxBringup build 36, SDMA0 unhalted (sysctl
-debug.phx_gfxoff_sdma_ok==1 or phxctl register check), debug.phx_gfxoff_errors == 0,
-CPPC_EPP in safe baseline {128, 160} (or safe conf value >= 96; never < 96 / 64),
-and StapmCurrentLimit / throttler telemetry sanity.
+debug.phx_gfxoff_sdma_ok==1 or ioreg phx-sdma0-halted==0 or phxctl register check),
+debug.phx_gfxoff_errors == 0, CPPC_EPP in safe baseline {128, 160} (or safe conf
+value >= 96; never < 96 / 64), and StapmCurrentLimit / throttler telemetry sanity.
+Live SDMA/GFXOFF keys are the actual PhxBringup build-36 sysctls
+(debug.phx_gfxoff_sdma_ok, debug.phx_gfxoff_sdma_f32/cntl/cgcg/status/rb_cntl,
+debug.phx_gfxoff_{state,entries,wakes,errors,reason}) plus ioreg
+phx-sdma0-halted / phx-gfxoff-enabled / phx-gfxoff-entries.  There are no
+debug.phx_sdma6_* sysctls on kKextBuild=36.
 
 Abort triggers: any fault counter increment, gfxoff_errors > 0, WindowServer
-PID change, SIGINT/SIGTERM.  On abort/exit the harness sets
-debug.phx_gfxoff=0 and writes summary.json with the failure telemetry.
+PID change, SDMA0 not unhalted, throttler hard/thermal bit, sustained EDC_GFX
+(opt-in mode), or strict-mode nonzero throttler, SIGINT/SIGTERM.  On abort/exit
+the harness sets debug.phx_gfxoff=0 and writes summary.json with failure telemetry.
 EOF
 }
 
@@ -98,6 +136,21 @@ is_nonneg_int() {
 
 is_safe_epp_value() {
     is_nonneg_int "$1" && [ "$1" -ge "$MIN_SAFE_EPP" ] && [ "$1" -le "$MAX_SAFE_EPP" ]
+}
+
+# Temperature telemetry is centi-degrees C (e.g. 4100 = 41.00 C). Missing/zero is unreadable and fails closed
+# whenever a caller needs it as an EDC_GFX safety condition.
+check_temp_safe() {
+    local v="$1" label="$2"
+    if ! is_nonneg_int "$v" || [ "$v" -le 0 ]; then
+        echo "$label='${v:-missing}' unreadable"
+        return 1
+    fi
+    if [ "$v" -gt $(( MAX_SAFE_TEMP_C * 100 )) ]; then
+        echo "$label=$v centi-C exceeds safe threshold $(( MAX_SAFE_TEMP_C * 100 )) centi-C (${MAX_SAFE_TEMP_C}C)"
+        return 1
+    fi
+    return 0
 }
 
 # Read CPPC_EPP from phx-power-tune.conf without ever sourcing the file.
@@ -173,6 +226,18 @@ while [ $# -gt 0 ]; do
         --with-mix) WITH_MIX=1; shift ;;
         --out-dir) [ $# -ge 2 ] || die_usage "--out-dir needs a value"; OUT_DIR="$2"; shift 2 ;;
         --out-dir=*) OUT_DIR="${1#--out-dir=}"; shift ;;
+        --baseline-sec) [ $# -ge 2 ] || die_usage "--baseline-sec needs a value"; BASELINE_SEC="$2"; shift 2 ;;
+        --baseline-sec=*) BASELINE_SEC="${1#--baseline-sec=}"; shift ;;
+        --allow-transient-edc-gfx) ALLOW_TRANSIENT_EDC_GFX=1; shift ;;
+        --allow-transient-edc-gfx=*)
+            ALLOW_TRANSIENT_EDC_GFX=1
+            MAX_EDC_GFX_CONSEC="${1#--allow-transient-edc-gfx=}"
+            MAX_EDC_GFX_CONSEC_SET=1
+            shift ;;
+        --max-edc-gfx-consec) [ $# -ge 2 ] || die_usage "--max-edc-gfx-consec needs a value"; MAX_EDC_GFX_CONSEC="$2"; MAX_EDC_GFX_CONSEC_SET=1; shift 2 ;;
+        --max-edc-gfx-consec=*) MAX_EDC_GFX_CONSEC="${1#--max-edc-gfx-consec=}"; MAX_EDC_GFX_CONSEC_SET=1; shift ;;
+        --max-temp-c) [ $# -ge 2 ] || die_usage "--max-temp-c needs a value"; MAX_SAFE_TEMP_C="$2"; shift 2 ;;
+        --max-temp-c=*) MAX_SAFE_TEMP_C="${1#--max-temp-c=}"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die_usage "unknown argument: $1" ;;
     esac
@@ -182,6 +247,14 @@ is_pos_int "$DURATION" || die_usage "--duration must be a positive integer"
 is_nonneg_int "$IDLE_MS" || die_usage "--idle-ms must be a non-negative integer"
 is_pos_int "$SAMPLE_SEC" || die_usage "--sample-sec must be a positive integer"
 is_pos_int "$MIX_EVERY_SEC" || die_usage "PHX_SOAK_MIX_EVERY_SEC must be a positive integer"
+is_nonneg_int "$BASELINE_SEC" || die_usage "--baseline-sec must be a non-negative integer"
+is_pos_int "$MAX_EDC_GFX_CONSEC" || die_usage "--max-edc-gfx-consec must be a positive integer"
+[ "$MAX_EDC_GFX_CONSEC" -le 10 ] || die_usage "--max-edc-gfx-consec must be <= 10 (bounded transient tolerance)"
+if [ "$MAX_EDC_GFX_CONSEC_SET" = "1" ] && [ "$ALLOW_TRANSIENT_EDC_GFX" != "1" ]; then
+    die_usage "--max-edc-gfx-consec requires --allow-transient-edc-gfx"
+fi
+is_pos_int "$MAX_SAFE_TEMP_C" && [ "$MAX_SAFE_TEMP_C" -ge 50 ] && [ "$MAX_SAFE_TEMP_C" -le 105 ] || \
+    die_usage "--max-temp-c must be an integer in [50, 105]"
 if [ -n "$EXPECT_EPP" ]; then
     is_safe_epp_value "$EXPECT_EPP" || die_usage "--expect-epp must be an integer in [$MIN_SAFE_EPP, $MAX_SAFE_EPP] (never 64)"
 fi
@@ -271,9 +344,16 @@ def run_case(base: Path, name: str, epp: str, conf_text: str | None = None,
         "debug.phx_gfxoff_reason": "0",
         "debug.phx_pm_socket_mw": "5000",
         "debug.phx_pm_apu_mw": "12000",
+        "debug.phx_pm_vdd_mw": "6000",
         "debug.phx_pm_gfxclk": "800",
         "debug.phx_pm_busy": "0",
         "debug.phx_pm_gfx_temp": "4100",
+        "debug.phx_pm_soc_temp": "3900",
+        "debug.phx_pm_throttler_mask_seen": "0",
+        "debug.phx_pm_edc_gfx_count": "0",
+        "debug.phx_pm_edc_gfx_consec": "0",
+        "debug.phx_pm_edc_gfx_max_consec": "0",
+        "debug.phx_pm_throttler_hard_count": "0",
         "debug.phxfb_zc_flips": "10",
         "debug.phxfb_vbl_late_us_sum": "0",
         "debug.phx_gfxoff": "0",
@@ -342,13 +422,19 @@ fi
 
 if [ "$DRY_RUN" = "1" ]; then
     echo "phx_gfxoff_soak: DRY-RUN (offline; zero sysctl/GPU/MMIO/mesboot calls)"
-    echo "  duration_s=$DURATION idle_ms=$IDLE_MS sample_sec=$SAMPLE_SEC with_mix=$WITH_MIX"
-    echo "  csv_fields: gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults,phx_vcn_errors,phxfb_hwcur_errors"
+    echo "  duration_s=$DURATION idle_ms=$IDLE_MS sample_sec=$SAMPLE_SEC with_mix=$WITH_MIX baseline_sec=$BASELINE_SEC"
+    if [ "$ALLOW_TRANSIENT_EDC_GFX" = "1" ]; then
+        echo "  throttler_policy: opt-in transient EDC_GFX allowed (max_consec=$MAX_EDC_GFX_CONSEC, max_temp_c=$MAX_SAFE_TEMP_C; hard thermal/TDC/PROCHOT/EDC_CPU bits always abort)"
+    else
+        echo "  throttler_policy: strict (any nonzero debug.phx_pm_throttler fails closed; use --allow-transient-edc-gfx[=N] to opt in)"
+    fi
+    echo "  csv_fields: gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults,phx_vcn_errors,phxfb_hwcur_errors,throttler,throttler_mask_seen,edc_gfx_count,edc_gfx_consec,edc_gfx_max_consec,throttler_hard_count,vdd_mw,soc_temp,sdma_ok"
     echo "  preflight: 7-fault guard==0 (5 core + optional VCN/HW-cursor), WindowServer PID, PhxBringup build 36, SDMA0 unhalted, CPPC_EPP in {128,160} or safe $TUNE_CONF (>=96, never 64), StapmCurrentLimit/throttler"
+    echo "  live_keys: sysctl debug.phx_gfxoff_sdma_ok + debug.phx_gfxoff_* + debug.phx_pm_throttler{,_mask_seen} + debug.phx_pm_edc_gfx_{count,consec,max_consec} + debug.phx_pm_throttler_hard_count; ioreg phx-sdma0-halted/phx-gfxoff-enabled/phx-gfxoff-entries"
     if [ "$WITH_MIX" = "1" ]; then
         echo "  mix: quiet idle + Wave32 Metal compute (NVMTL_COMPUTE_WAVE_SIZE=32, RADV_PERFTEST=cswave32) + VCN probe bursts every ${MIX_EVERY_SEC}s"
     fi
-    echo "  abort: fault increment, gfxoff_errors>0, WindowServer PID change, SIGINT/SIGTERM -> sysctl -w debug.phx_gfxoff=0"
+    echo "  abort: fault increment, gfxoff_errors>0, WindowServer PID change, SDMA0 halted, throttler hard/sustained EDC_GFX (or any nonzero in strict mode), SIGINT/SIGTERM -> sysctl -w debug.phx_gfxoff=0"
     echo "phx_gfxoff_soak: dry-run OK"
     exit 0
 fi
@@ -382,7 +468,7 @@ phxctl_reg_read() {
 }
 
 check_sdma_unhalted() {
-    local ok f32 cntl cgcg
+    local ioreg_text="${1:-}" ok f32 cntl cgcg ioreg_halted
     ok="$(sysctl_val debug.phx_gfxoff_sdma_ok)"
     if [ "$ok" = "1" ]; then
         echo "sysctl debug.phx_gfxoff_sdma_ok=1"
@@ -391,6 +477,19 @@ check_sdma_unhalted() {
     if [ "$ok" = "0" ]; then
         echo "sysctl debug.phx_gfxoff_sdma_ok=0 (SDMA0 halted)"
         return 1
+    fi
+    # Stage S2 reconciliation: kKextBuild=36 has no debug.phx_sdma6_* sysctls. The ioreg property
+    # phx-sdma0-halted is the same sdmaOk snapshot (0 unhalted, 1 halted, -1 / 0xFFFF... sentinel unsampled).
+    if [ -n "$ioreg_text" ]; then
+        ioreg_halted="$(printf '%s\n' "$ioreg_text" | sed -n 's/.*"phx-sdma0-halted" = \([0-9-][0-9]*\).*/\1/p' | head -n1)"
+        if [ "$ioreg_halted" = "0" ]; then
+            echo "ioreg phx-sdma0-halted=0 (SDMA0 unhalted)"
+            return 0
+        fi
+        if [ "$ioreg_halted" = "1" ]; then
+            echo "ioreg phx-sdma0-halted=1 (SDMA0 halted)"
+            return 1
+        fi
     fi
     if have_cmd "$PHXCTL_BIN"; then
         f32="$(phxctl_reg_read 0xF89A)" || return 1
@@ -406,6 +505,44 @@ check_sdma_unhalted() {
     fi
     echo "cannot determine SDMA0 unhalted state (debug.phx_gfxoff_sdma_ok='$ok', phxctl unavailable)"
     return 1
+}
+
+# Preflight SMU13 ThrottlerStatus policy. Strict default: any nonzero mask fails closed. Opt-in: benign
+# power-limit status bits (0..3) and isolated transient EDC_GFX (bit 12) within the consecutive bound are
+# tolerated only when temperatures are safe and no hard bit (thermal/TDC/VR/PROCHOT/EDC_CPU/reserved) is set.
+preflight_throttler_check() {
+    local mask="$1" consec gfx_temp soc_temp msg
+    if [ -z "$mask" ]; then
+        die_preflight "debug.phx_pm_throttler missing (cannot verify PM throttle state)"
+    fi
+    if ! is_nonneg_int "$mask" || [ "$mask" -gt 65535 ]; then
+        die_preflight "debug.phx_pm_throttler='$mask' (not a valid 16-bit ThrottlerStatus mask)"
+    fi
+    if [ $(( mask & THROTTLER_HARD_MASK )) -ne 0 ]; then
+        die_preflight "debug.phx_pm_throttler=$mask has thermal/TDC/PROCHOT/EDC_CPU/reserved hard bit(s) (fail-closed)"
+    fi
+    if [ "$ALLOW_TRANSIENT_EDC_GFX" != "1" ]; then
+        if [ "$mask" -ne 0 ]; then
+            die_preflight "debug.phx_pm_throttler=$mask (must be 0 before soak; strict mode; use --allow-transient-edc-gfx for bounded transient EDC_GFX)"
+        fi
+        log "preflight: throttler strict mask=0"
+        return 0
+    fi
+    if [ $(( mask & THROTTLER_EDC_GFX_BIT )) -ne 0 ]; then
+        consec="$(sysctl_val debug.phx_pm_edc_gfx_consec)"
+        if is_nonneg_int "$consec" && [ "$consec" -gt "$MAX_EDC_GFX_CONSEC" ]; then
+            die_preflight "sustained EDC_GFX at preflight: debug.phx_pm_edc_gfx_consec=$consec > $MAX_EDC_GFX_CONSEC (mask=$mask)"
+        fi
+        gfx_temp="$(sysctl_val debug.phx_pm_gfx_temp)"
+        soc_temp="$(sysctl_val debug.phx_pm_soc_temp)"
+        msg="$(check_temp_safe "$gfx_temp" debug.phx_pm_gfx_temp)" || \
+            die_preflight "EDC_GFX at preflight with unsafe temperature: $msg"
+        msg="$(check_temp_safe "$soc_temp" debug.phx_pm_soc_temp)" || \
+            die_preflight "EDC_GFX at preflight with unsafe temperature: $msg"
+        log "preflight: transient EDC_GFX tolerated (mask=$mask consec=${consec:-unknown} max=$MAX_EDC_GFX_CONSEC gfx_temp=$gfx_temp soc_temp=$soc_temp)"
+    else
+        log "preflight: throttler mask=$mask (benign power-limit bits only under opt-in transient EDC_GFX policy)"
+    fi
 }
 
 # ---- Pre-flight (read-only) ----------------------------------------------
@@ -437,8 +574,13 @@ if ! printf '%s\n' "$bringup_ioreg" | grep -Eq '"phx-build" = 36([^0-9]|$)'; the
     die_preflight "PhxBringup build 36 not found in ioreg"
 fi
 
-sdma_info="$(check_sdma_unhalted)" || die_preflight "SDMA0 unhalted state check failed: $sdma_info"
+sdma_info="$(check_sdma_unhalted "$bringup_ioreg")" || die_preflight "SDMA0 unhalted state check failed: $sdma_info"
 log "preflight: $sdma_info"
+ioreg_gfxoff_enabled="$(printf '%s\n' "$bringup_ioreg" | sed -n 's/.*"phx-gfxoff-enabled" = \([^,}]*\).*/\1/p' | head -n1 | tr -d '[:space:]')"
+ioreg_gfxoff_entries="$(printf '%s\n' "$bringup_ioreg" | sed -n 's/.*"phx-gfxoff-entries" = \([0-9][0-9]*\).*/\1/p' | head -n1)"
+if [ -n "$ioreg_gfxoff_enabled" ] || [ -n "$ioreg_gfxoff_entries" ]; then
+    log "preflight: ioreg phx-gfxoff-enabled=${ioreg_gfxoff_enabled:-missing} phx-gfxoff-entries=${ioreg_gfxoff_entries:-missing}"
+fi
 
 CPPC_EPP="$(sysctl_val debug.phx_cppc_epp)"
 epp_msg="$(validate_cppc_epp "$CPPC_EPP" "$EXPECT_EPP" "$TUNE_CONF")" || die_preflight "$epp_msg"
@@ -450,9 +592,7 @@ if [ -n "$STAPM_CUR_W" ] && is_nonneg_int "$STAPM_CUR_W" && [ "$STAPM_CUR_W" -gt
     die_preflight "debug.phx_pm_stapm_cur_mw=${STAPM_CUR_W}W (< 25W; EC STAPM cliff active)"
 fi
 PM_THROTTLER="$(sysctl_val debug.phx_pm_throttler)"
-if [ -n "$PM_THROTTLER" ] && is_nonneg_int "$PM_THROTTLER" && [ "$PM_THROTTLER" -ne 0 ]; then
-    die_preflight "debug.phx_pm_throttler=$PM_THROTTLER (must be 0 before soak)"
-fi
+preflight_throttler_check "$PM_THROTTLER"
 
 GFXOFF_ERRORS_BASE="$(sysctl_val debug.phx_gfxoff_errors)"
 [ -n "$GFXOFF_ERRORS_BASE" ] || GFXOFF_ERRORS_BASE=0
@@ -477,13 +617,15 @@ BASE_ENTRIES="$(sysctl_val debug.phx_gfxoff_entries)"
 BASE_WAKES="$(sysctl_val debug.phx_gfxoff_wakes)"
 BASE_ZC="$(sysctl_val debug.phxfb_zc_flips)"
 
-CSV_HEADER="timestamp,elapsed_s,phase,gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,gfxoff_state,gfxoff_wakes,gfxoff_reason,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults,phx_vcn_errors,phxfb_hwcur_errors"
+CSV_HEADER="timestamp,elapsed_s,phase,gfxoff_entries,gfxoff_refusals,gfxoff_errors,gfxoff_active,gfxoff_state,gfxoff_wakes,gfxoff_reason,socket_mw,apu_mw,gfxclk,busy,gfx_temp,zc_flips,vbl_late_us,windowserver_pid,phx_pm_errors,phx_hang_kills,phx_soft_resets,phx_uma_vram_faults,phxfb_zc_faults,phx_vcn_errors,phxfb_hwcur_errors,throttler,throttler_mask_seen,edc_gfx_count,edc_gfx_consec,edc_gfx_max_consec,throttler_hard_count,vdd_mw,soc_temp,sdma_ok"
 printf '%s\n' "$CSV_HEADER" > "$CSV_OUT" || die_preflight "cannot write $CSV_OUT"
 
 START_EPOCH="$(date +%s)"
+SOAK_START_EPOCH="$START_EPOCH"
 ABORT_REASON=""
 FINALIZED=0
 ARMED=0
+SHELL_EDC_CONSEC=0
 LAST_WS_PID="$WS_PID"
 LAST_SOCKET_MW=""
 LAST_APU_MW=""
@@ -500,6 +642,10 @@ write_summary() {
     SOAK_IDLE_MS="$IDLE_MS" \
     SOAK_SAMPLE_SEC="$SAMPLE_SEC" \
     SOAK_WITH_MIX="$WITH_MIX" \
+    SOAK_BASELINE_SEC="$BASELINE_SEC" \
+    SOAK_ALLOW_TRANSIENT_EDC_GFX="$ALLOW_TRANSIENT_EDC_GFX" \
+    SOAK_MAX_EDC_GFX_CONSEC="$MAX_EDC_GFX_CONSEC" \
+    SOAK_MAX_SAFE_TEMP_C="$MAX_SAFE_TEMP_C" \
     SOAK_WS_PID="$WS_PID" \
     SOAK_CPPC_EPP="$CPPC_EPP" \
     SOAK_STAPM_CUR_W="$STAPM_CUR_W" \
@@ -535,6 +681,12 @@ def env_int(key):
     except ValueError:
         return None
 
+def avg(vals):
+    return round(sum(vals) / len(vals), 3) if vals else None
+
+def phase_vals(subset, key):
+    return [num(r, key) for r in subset if num(r, key) is not None]
+
 fault_keys = ["phx_pm_errors", "phx_hang_kills", "phx_soft_resets",
               "phx_uma_vram_faults", "phxfb_zc_faults"]
 optional_fault_keys = ["phx_vcn_errors", "phxfb_hwcur_errors"]
@@ -566,7 +718,7 @@ ws_vals = [r.get("windowserver_pid") for r in rows]
 ws_expected = os.environ.get("SOAK_WS_PID", "")
 ws_ok = bool(ws_vals) and all(v == ws_expected for v in ws_vals)
 minmax = {}
-for key in ("socket_mw", "apu_mw", "gfxclk", "busy", "gfx_temp", "vbl_late_us"):
+for key in ("socket_mw", "apu_mw", "vdd_mw", "gfxclk", "busy", "gfx_temp", "soc_temp", "vbl_late_us"):
     vals = series(key)
     minmax[key] = {
         "avg": round(sum(vals) / len(vals), 3) if vals else None,
@@ -574,6 +726,113 @@ for key in ("socket_mw", "apu_mw", "gfxclk", "busy", "gfx_temp", "vbl_late_us"):
         "max": max(vals) if vals else None,
         "last": vals[-1] if vals else None,
     }
+
+# ---- SMU13 ThrottlerStatus bit histogram + transient/sustained diagnostics --------------------------------
+bit_names = ["spl", "fppt", "sppt", "sppt_apu", "thm_core", "thm_gfx", "thm_soc",
+             "tdc_vdd", "tdc_soc", "prochot_cpu", "prochot_gfx", "edc_cpu", "edc_gfx"]
+bit_hist = {name: 0 for name in bit_names}
+bit_hist["reserved_13_15"] = 0
+mask_hist = {}
+throttler_vals = [int(v) for v in series("throttler")]
+mask_or = 0
+hard_samples = 0
+edc_samples = 0
+run = 0
+max_run = 0
+for m in throttler_vals:
+    mask_hist[str(m)] = mask_hist.get(str(m), 0) + 1
+    mask_or |= m
+    for i, name in enumerate(bit_names):
+        if m & (1 << i):
+            bit_hist[name] += 1
+    if m & 0xE000:
+        bit_hist["reserved_13_15"] += 1
+    if m & 61424:
+        hard_samples += 1
+    if m & 4096:
+        edc_samples += 1
+        run += 1
+        if run > max_run:
+            max_run = run
+    else:
+        run = 0
+mask_seen_kernel = series("throttler_mask_seen")
+edc_count_kernel = series("edc_gfx_count")
+edc_consec_kernel = series("edc_gfx_consec")
+edc_max_kernel = series("edc_gfx_max_consec")
+hard_count_kernel = series("throttler_hard_count")
+kernel_mask_last = int(mask_seen_kernel[-1]) if mask_seen_kernel else None
+kernel_edc_count_last = int(edc_count_kernel[-1]) if edc_count_kernel else None
+kernel_edc_consec_last = int(edc_consec_kernel[-1]) if edc_consec_kernel else None
+kernel_edc_max = int(max(edc_max_kernel)) if edc_max_kernel else None
+kernel_hard_count_last = int(hard_count_kernel[-1]) if hard_count_kernel else None
+
+allow_transient = os.environ.get("SOAK_ALLOW_TRANSIENT_EDC_GFX") == "1"
+max_edc_consec = env_int("SOAK_MAX_EDC_GFX_CONSEC")
+if max_edc_consec is None:
+    max_edc_consec = 2
+strict_throttler_ok = allow_transient or all(m == 0 for m in throttler_vals)
+hard_ok = hard_samples == 0
+if allow_transient:
+    edc_ok = (max_run <= max_edc_consec and
+              (kernel_edc_max is None or kernel_edc_max <= max_edc_consec))
+else:
+    edc_ok = edc_samples == 0
+throttler_ok = bool(throttler_vals) and strict_throttler_ok and hard_ok and edc_ok
+throttler_summary = {
+    "policy": "opt-in-transient-edc-gfx" if allow_transient else "strict",
+    "allow_transient_edc_gfx": allow_transient,
+    "max_edc_gfx_consec": max_edc_consec,
+    "max_temp_c": env_int("SOAK_MAX_SAFE_TEMP_C"),
+    "samples": len(throttler_vals),
+    "mask_seen_or": mask_or,
+    "mask_seen_kernel_last": kernel_mask_last,
+    "hard_bit_samples": hard_samples,
+    "edc_gfx_samples": edc_samples,
+    "max_consecutive_edc_gfx_csv": max_run,
+    "kernel_edc_gfx_count_last": kernel_edc_count_last,
+    "kernel_edc_gfx_consec_last": kernel_edc_consec_last,
+    "kernel_edc_gfx_max_consec": kernel_edc_max,
+    "kernel_hard_count_last": kernel_hard_count_last,
+    "bit_histogram": bit_hist,
+    "mask_histogram": mask_hist,
+    "ok": throttler_ok,
+}
+
+# ---- idle-power A/B report (baseline GFXOFF-OFF vs soak window) -------------------------------------------
+baseline_rows = [r for r in rows if (r.get("phase") or "").strip() == "baseline"]
+soak_rows = [r for r in rows if (r.get("phase") or "").strip() != "baseline"]
+idle_rows = [r for r in rows if (r.get("phase") or "").strip() == "idle"]
+ab_keys = ("socket_mw", "apu_mw", "vdd_mw", "gfxclk", "busy", "gfx_temp", "soc_temp")
+baseline_avg = {k: avg(phase_vals(baseline_rows, k)) for k in ab_keys}
+soak_avg = {k: avg(phase_vals(soak_rows, k)) for k in ab_keys}
+idle_avg = {k: avg(phase_vals(idle_rows, k)) for k in ab_keys}
+delta_soak = {
+    k: (round(soak_avg[k] - baseline_avg[k], 3)
+        if soak_avg[k] is not None and baseline_avg[k] is not None else None)
+    for k in ab_keys
+}
+delta_idle = {
+    k: (round(idle_avg[k] - baseline_avg[k], 3)
+        if idle_avg[k] is not None and baseline_avg[k] is not None else None)
+    for k in ab_keys
+}
+idle_power_ab = {
+    "ready": bool(baseline_rows) and bool(soak_rows),
+    "baseline_samples": len(baseline_rows),
+    "soak_samples": len(soak_rows),
+    "idle_samples": len(idle_rows),
+    "baseline": baseline_avg,
+    "soak": soak_avg,
+    "idle": idle_avg,
+    "delta_soak_minus_baseline": delta_soak,
+    "delta_idle_minus_baseline": delta_idle,
+    "gfxoff_entries_delta": entries_delta,
+    "gfxoff_wakes_delta": wakes_delta,
+    "gfxoff_errors_max": max(errors) if errors else None,
+    "throttler_bit_histogram": bit_hist,
+}
+
 abort_reason = os.environ.get("SOAK_ABORT_REASON", "")
 rc = env_int("SOAK_RC")
 rc = 0 if rc is None else rc
@@ -581,7 +840,8 @@ errors_max = max(errors) if errors else None
 pass_soak = (
     rc == 0 and abort_reason == "" and bool(rows) and ws_ok and
     all(f["all_zero"] for f in faults.values()) and
-    errors_max == 0 and entries_delta is not None and entries_delta > 0
+    errors_max == 0 and entries_delta is not None and entries_delta > 0 and
+    throttler_ok
 )
 summary = {
     "tool": "phx-gfxoff-soak",
@@ -593,6 +853,10 @@ summary = {
         "idle_ms": env_int("SOAK_IDLE_MS"),
         "sample_sec": env_int("SOAK_SAMPLE_SEC"),
         "with_mix": os.environ.get("SOAK_WITH_MIX") == "1",
+        "baseline_sec": env_int("SOAK_BASELINE_SEC"),
+        "allow_transient_edc_gfx": allow_transient,
+        "max_edc_gfx_consec": max_edc_consec,
+        "max_temp_c": env_int("SOAK_MAX_SAFE_TEMP_C"),
         "expected_windowserver_pid": ws_expected,
         "cppc_epp": env_int("SOAK_CPPC_EPP"),
         "stapm_cur_w": env_int("SOAK_STAPM_CUR_W"),
@@ -613,8 +877,11 @@ summary = {
         "active_samples": active_samples,
         "state_last": rows[-1].get("gfxoff_state") if rows else None,
         "reason_last": rows[-1].get("gfxoff_reason") if rows else None,
+        "sdma_ok_last": rows[-1].get("sdma_ok") if rows else None,
     },
     "power": minmax,
+    "throttler": throttler_summary,
+    "idle_power_ab": idle_power_ab,
     "zc_flips_delta": zc_delta,
     "fault_counters": faults,
     "windowserver_pid_stable": ws_ok,
@@ -662,42 +929,9 @@ abort_soak() {
     for c in $FAULT_COUNTERS $ACTIVE_EXTRA_FAULTS; do
         log "  telemetry $c=$(sysctl_val "$c")"
     done
-    log "  telemetry gfxoff_state=$(sysctl_val debug.phx_gfxoff_state) entries=$(sysctl_val debug.phx_gfxoff_entries) wakes=$(sysctl_val debug.phx_gfxoff_wakes) errors=$(sysctl_val debug.phx_gfxoff_errors) reason=$(sysctl_val debug.phx_gfxoff_reason)"
-    log "  telemetry windowserver_pid=$(pgrep_ws) expected=$WS_PID socket_mw=$(sysctl_val debug.phx_pm_socket_mw) apu_mw=$(sysctl_val debug.phx_pm_apu_mw) gfxclk=$(sysctl_val debug.phx_pm_gfxclk) gfx_temp=$(sysctl_val debug.phx_pm_gfx_temp)"
+    log "  telemetry gfxoff_state=$(sysctl_val debug.phx_gfxoff_state) entries=$(sysctl_val debug.phx_gfxoff_entries) wakes=$(sysctl_val debug.phx_gfxoff_wakes) errors=$(sysctl_val debug.phx_gfxoff_errors) reason=$(sysctl_val debug.phx_gfxoff_reason) sdma_ok=$(sysctl_val debug.phx_gfxoff_sdma_ok)"
+    log "  telemetry windowserver_pid=$(pgrep_ws) expected=$WS_PID socket_mw=$(sysctl_val debug.phx_pm_socket_mw) apu_mw=$(sysctl_val debug.phx_pm_apu_mw) vdd_mw=$(sysctl_val debug.phx_pm_vdd_mw) gfxclk=$(sysctl_val debug.phx_pm_gfxclk) gfx_temp=$(sysctl_val debug.phx_pm_gfx_temp) soc_temp=$(sysctl_val debug.phx_pm_soc_temp) throttler=$(sysctl_val debug.phx_pm_throttler)"
     exit 1
-}
-
-trap 'on_exit' EXIT
-trap 'handle_signal INT 130' INT
-trap 'handle_signal TERM 143' TERM
-
-log "preflight OK: ws_pid=$WS_PID build=36 sdma=ok cppc_epp=$CPPC_EPP"
-log "arming debug.phx_gfxoff_ms=$IDLE_MS then debug.phx_gfxoff=1 (duration=${DURATION}s sample=${SAMPLE_SEC}s out=$OUT_DIR)"
-if ! "$SYSCTL_BIN" -w "debug.phx_gfxoff_ms=$IDLE_MS" >/dev/null 2>&1; then
-    ABORT_REASON="arm-gfxoff-ms-failed"
-    die_preflight "failed writing debug.phx_gfxoff_ms=$IDLE_MS"
-fi
-if ! "$SYSCTL_BIN" -w debug.phx_gfxoff=1 >/dev/null 2>&1; then
-    ABORT_REASON="arm-gfxoff-failed"
-    die_preflight "failed writing debug.phx_gfxoff=1"
-fi
-ARMED=1
-
-run_mix_compute() {
-    log "mix: Wave32 Metal compute burst"
-    if ! NVMTL_COMPUTE_WAVE_SIZE=32 RADV_PERFTEST="cswave32" \
-         "$METAL_BIN" --wave --mps >>"$MIX_LOG" 2>&1; then
-        abort_soak "wave32-metal-compute-burst-failed"
-    fi
-    log "mix: Wave32 Metal compute burst complete"
-}
-
-run_mix_vcn() {
-    log "mix: VCN probe burst"
-    if ! "$VCN_SCRIPT" --live --expect-pool-mib 128 >>"$MIX_LOG" 2>&1; then
-        abort_soak "vcn-probe-burst-failed"
-    fi
-    log "mix: VCN probe burst complete"
 }
 
 sample_and_check() {
@@ -705,6 +939,8 @@ sample_and_check() {
     local entries refusals errors active state wakes reason
     local socket_mw apu_mw gfxclk busy gfx_temp zc_flips vbl_late ws_now
     local pm_err hang_kills soft_resets uma_faults zc_faults vcn_err hwcur_err c v
+    local throttler mask_seen edc_count edc_consec edc_max_consec hard_count vdd_mw soc_temp sdma_ok
+    local eff_consec tmsg
     now="$(date +%s)"
     elapsed=$((now - START_EPOCH))
     ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -719,9 +955,11 @@ sample_and_check() {
     reason="$(sysctl_val debug.phx_gfxoff_reason)"
     socket_mw="$(sysctl_val debug.phx_pm_socket_mw)"
     apu_mw="$(sysctl_val debug.phx_pm_apu_mw)"
+    vdd_mw="$(sysctl_val debug.phx_pm_vdd_mw)"
     gfxclk="$(sysctl_val debug.phx_pm_gfxclk)"
     busy="$(sysctl_val debug.phx_pm_busy)"
     gfx_temp="$(sysctl_val debug.phx_pm_gfx_temp)"
+    soc_temp="$(sysctl_val debug.phx_pm_soc_temp)"
     zc_flips="$(sysctl_val debug.phxfb_zc_flips)"
     vbl_late="$(sysctl_val debug.phxfb_vbl_late_us_sum)"
     ws_now="$(pgrep_ws)"
@@ -732,15 +970,24 @@ sample_and_check() {
     zc_faults="$(sysctl_val debug.phxfb_zc_faults)"
     vcn_err="$(sysctl_val debug.phx_vcn_errors)"
     hwcur_err="$(sysctl_val debug.phxfb_hwcur_errors)"
+    throttler="$(sysctl_val debug.phx_pm_throttler)"
+    mask_seen="$(sysctl_val debug.phx_pm_throttler_mask_seen)"
+    edc_count="$(sysctl_val debug.phx_pm_edc_gfx_count)"
+    edc_consec="$(sysctl_val debug.phx_pm_edc_gfx_consec)"
+    edc_max_consec="$(sysctl_val debug.phx_pm_edc_gfx_max_consec)"
+    hard_count="$(sysctl_val debug.phx_pm_throttler_hard_count)"
+    sdma_ok="$(sysctl_val debug.phx_gfxoff_sdma_ok)"
 
     LAST_SOCKET_MW="$socket_mw"; LAST_APU_MW="$apu_mw"; LAST_GFXCLK="$gfxclk"
     LAST_BUSY="$busy"; LAST_GFX_TEMP="$gfx_temp"; LAST_WS_PID="$ws_now"
 
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$ts" "$elapsed" "$phase" "$entries" "$refusals" "$errors" "$active" "$state" \
         "$wakes" "$reason" "$socket_mw" "$apu_mw" "$gfxclk" "$busy" "$gfx_temp" \
         "$zc_flips" "$vbl_late" "$ws_now" "$pm_err" "$hang_kills" "$soft_resets" \
-        "$uma_faults" "$zc_faults" "$vcn_err" "$hwcur_err" >> "$CSV_OUT"
+        "$uma_faults" "$zc_faults" "$vcn_err" "$hwcur_err" \
+        "$throttler" "$mask_seen" "$edc_count" "$edc_consec" "$edc_max_consec" "$hard_count" \
+        "$vdd_mw" "$soc_temp" "$sdma_ok" >> "$CSV_OUT"
 
     if [ "$ws_now" != "$WS_PID" ]; then
         abort_soak "WindowServer PID changed $WS_PID->${ws_now:-missing}"
@@ -766,12 +1013,105 @@ sample_and_check() {
     if [ "$errors" -gt 0 ]; then
         abort_soak "gfxoff_errors=$errors"
     fi
+    # SDMA0 must stay unhalted while GFXOFF is enabled; fail closed on 0 or unsampled (-1).
+    if [ -n "$sdma_ok" ] && [ "$sdma_ok" != "1" ]; then
+        abort_soak "SDMA0 not unhalted: debug.phx_gfxoff_sdma_ok=$sdma_ok"
+    fi
+    # SMU13 ThrottlerStatus policy (strict default; opt-in bounded transient EDC_GFX).
+    if [ -z "$throttler" ] || ! is_nonneg_int "$throttler" || [ "$throttler" -gt 65535 ]; then
+        abort_soak "debug.phx_pm_throttler unreadable/invalid ('${throttler:-missing}')"
+    fi
+    if [ $(( throttler & THROTTLER_HARD_MASK )) -ne 0 ]; then
+        abort_soak "throttler hard bit(s) set: mask=$throttler (thermal/TDC/PROCHOT/EDC_CPU/reserved; fail-closed)"
+    fi
+    if [ "$ALLOW_TRANSIENT_EDC_GFX" != "1" ]; then
+        if [ "$throttler" -ne 0 ]; then
+            abort_soak "throttler nonzero mask=$throttler (strict mode; must be 0)"
+        fi
+        SHELL_EDC_CONSEC=0
+    elif [ $(( throttler & THROTTLER_EDC_GFX_BIT )) -ne 0 ]; then
+        SHELL_EDC_CONSEC=$(( SHELL_EDC_CONSEC + 1 ))
+        eff_consec="$SHELL_EDC_CONSEC"
+        if is_nonneg_int "$edc_consec" && [ "$edc_consec" -gt "$eff_consec" ]; then
+            eff_consec="$edc_consec"
+        fi
+        if [ "$eff_consec" -gt "$MAX_EDC_GFX_CONSEC" ]; then
+            abort_soak "sustained EDC_GFX: consec=$eff_consec > max=$MAX_EDC_GFX_CONSEC (mask=$throttler)"
+        fi
+        tmsg="$(check_temp_safe "$gfx_temp" debug.phx_pm_gfx_temp)" || \
+            abort_soak "EDC_GFX with unsafe/unreadable gfx_temp: $tmsg (mask=$throttler)"
+        tmsg="$(check_temp_safe "$soc_temp" debug.phx_pm_soc_temp)" || \
+            abort_soak "EDC_GFX with unsafe/unreadable soc_temp: $tmsg (mask=$throttler)"
+    else
+        SHELL_EDC_CONSEC=0
+        # Hard bits were already rejected; any remaining bit outside the benign power-limit status mask is
+        # unexpected and fails closed.
+        if [ $(( throttler & ~THROTTLER_BENIGN_MASK & 0xFFFF )) -ne 0 ]; then
+            abort_soak "throttler unexpected bit(s): mask=$throttler"
+        fi
+    fi
 }
 
-next_burst=$((START_EPOCH + MIX_EVERY_SEC))
+run_mix_compute() {
+    log "mix: Wave32 Metal compute burst"
+    if ! NVMTL_COMPUTE_WAVE_SIZE=32 RADV_PERFTEST="cswave32" \
+         "$METAL_BIN" --wave --mps >>"$MIX_LOG" 2>&1; then
+        abort_soak "wave32-metal-compute-burst-failed"
+    fi
+    log "mix: Wave32 Metal compute burst complete"
+}
+
+run_mix_vcn() {
+    log "mix: VCN probe burst"
+    if ! "$VCN_SCRIPT" --live --expect-pool-mib 128 >>"$MIX_LOG" 2>&1; then
+        abort_soak "vcn-probe-burst-failed"
+    fi
+    log "mix: VCN probe burst complete"
+}
+trap 'on_exit' EXIT
+trap 'handle_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
+
+# ---- Optional GFXOFF-OFF baseline phase (A/B reference) ----------------------------------------------------
+if [ "$BASELINE_SEC" -gt 0 ]; then
+    log "baseline phase: ${BASELINE_SEC}s with debug.phx_gfxoff=0 (idle-power A/B reference)"
+    sample_and_check "baseline"
+    BASE_START_EPOCH="$(date +%s)"
+    while :; do
+        now="$(date +%s)"
+        elapsed=$((now - BASE_START_EPOCH))
+        [ "$elapsed" -ge "$BASELINE_SEC" ] && break
+        sleep_for="$SAMPLE_SEC"
+        remaining=$((BASELINE_SEC - elapsed))
+        [ "$remaining" -lt "$sleep_for" ] && sleep_for="$remaining"
+        if [ "$sleep_for" -gt 0 ]; then
+            "$SLEEP_BIN" "$sleep_for" || true
+        fi
+        now="$(date +%s)"
+        elapsed=$((now - BASE_START_EPOCH))
+        [ "$elapsed" -ge "$BASELINE_SEC" ] && break
+        sample_and_check "baseline"
+    done
+    log "baseline phase complete"
+fi
+
+log "preflight OK: ws_pid=$WS_PID build=36 sdma=ok cppc_epp=$CPPC_EPP throttler_policy=$([ "$ALLOW_TRANSIENT_EDC_GFX" = "1" ] && echo "opt-in-transient-edc-gfx(max=$MAX_EDC_GFX_CONSEC,max_temp_c=$MAX_SAFE_TEMP_C)" || echo strict)"
+log "arming debug.phx_gfxoff_ms=$IDLE_MS then debug.phx_gfxoff=1 (duration=${DURATION}s sample=${SAMPLE_SEC}s baseline=${BASELINE_SEC}s out=$OUT_DIR)"
+if ! "$SYSCTL_BIN" -w "debug.phx_gfxoff_ms=$IDLE_MS" >/dev/null 2>&1; then
+    ABORT_REASON="arm-gfxoff-ms-failed"
+    die_preflight "failed writing debug.phx_gfxoff_ms=$IDLE_MS"
+fi
+if ! "$SYSCTL_BIN" -w debug.phx_gfxoff=1 >/dev/null 2>&1; then
+    ABORT_REASON="arm-gfxoff-failed"
+    die_preflight "failed writing debug.phx_gfxoff=1"
+fi
+ARMED=1
+SOAK_START_EPOCH="$(date +%s)"
+
+next_burst=$((SOAK_START_EPOCH + MIX_EVERY_SEC))
 while :; do
     now="$(date +%s)"
-    elapsed=$((now - START_EPOCH))
+    elapsed=$((now - SOAK_START_EPOCH))
     [ "$elapsed" -ge "$DURATION" ] && break
     if [ "$WITH_MIX" = "1" ] && [ "$now" -ge "$next_burst" ]; then
         run_mix_compute
@@ -783,7 +1123,7 @@ while :; do
         sample_and_check "idle"
     fi
     now="$(date +%s)"
-    elapsed=$((now - START_EPOCH))
+    elapsed=$((now - SOAK_START_EPOCH))
     [ "$elapsed" -ge "$DURATION" ] && break
     sleep_for="$SAMPLE_SEC"
     remaining=$((DURATION - elapsed))

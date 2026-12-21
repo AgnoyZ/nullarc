@@ -2243,7 +2243,7 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_vcn_coherent_pt test_vcn_vm test_vcn_gpuvm test_v2_vram_telemetry test_v2_gfxoff \
                    test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
                    test_mes11_bootstrap test_fw_stage_bootstrap test_phase2_integration \
-                   test_sysctl_oid_capacity
+                   test_sysctl_oid_capacity test_smu13_throttler_diag
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn
 
@@ -2402,7 +2402,8 @@ test-gfxoff-sdma0: $(CORE_BIN_DIR)/test_gfxoff_sdma0 $(CORE_BIN_DIR)/test_v2_gfx
 	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_sdma6_recovery
 	python3 -B tests/test_gfxoff_sdma0_shell.py -v
 	python3 -B tests/test_gfxoff_soak_compat.py -v
-	@echo "test-gfxoff-sdma0: OK"
+	python3 -B tests/test_p12_sdma6_gfxoff_soak.py -v
+	@echo "test-gfxoff-sdma0: OK (SMU13 EDC_GFX transient policy, A/B report, live key probe)"
 
 # Offline: the launchd cutover across two boots with a fake launchctl and a temporary root.
 .PHONY: test-v2-startup-cutover
