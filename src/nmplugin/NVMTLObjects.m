@@ -2977,11 +2977,14 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void)
 - (NSData *)resolveCounterRange:(NSRange)r {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
-        if (nvmtl_native_bus_objc_encode_query_resolve((__bridge void *)self, (uint64_t)_count,
-                (uint64_t)r.location, (uint64_t)r.length, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+        const nvmtl_native_bus_objc_gate qg = nvmtl_native_bus_objc_encode_query_resolve(
+            (__bridge void *)self, (uint64_t)_count, (uint64_t)r.location, (uint64_t)r.length, &dec);
+        if (qg == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvlog("native bus: resolveCounterRange: fail-closed reject (entry query)");
             return nil;
         }
+        if (qg == NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH)
+            nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "query.resolve");
     }
     if (!r.length || r.location > _count || r.length > _count - r.location) {
         nvlog("resolveCounterRange: %lu+%lu is outside this buffer's %lu samples - nil", (unsigned long)r.location, (unsigned long)r.length, (unsigned long)_count);
@@ -3007,12 +3010,16 @@ static void nvmtl_sample_counter(NVMTLCommandBuffer *cb, id sb, NSUInteger i, id
         NVMTLCounterSampleBuffer *sbp = [sb isKindOfClass:[NVMTLCounterSampleBuffer class]] ? (NVMTLCounterSampleBuffer *)sb : nil;
         int qk = ([who isKindOfClass:[NVMTLComputeCommandEncoder class]] ||
                   [who isKindOfClass:[NVMTLBlitCommandEncoder class]]) ? 1 : 0;
-        if (nvmtl_native_bus_objc_encode_query_sample((__bridge void *)cb, (__bridge void *)sb,
-                (uint64_t)i, sbp ? (uint64_t)sbp->_count : 0ull, qk, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+        const nvmtl_native_bus_objc_gate qg = nvmtl_native_bus_objc_encode_query_sample(
+            (__bridge void *)cb, (__bridge void *)sb,
+            (uint64_t)i, sbp ? (uint64_t)sbp->_count : 0ull, qk, &dec);
+        if (qg == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvlog("native bus: sampleCountersInBuffer: fail-closed reject (entry query)");
             nvmtl_counter_recording_failed(cb);
             return;
         }
+        if (qg == NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH)
+            nvmtl_native_bus_objc_mark_unsupported((__bridge void *)cb, "query.sample");
     }
     if (![sb isKindOfClass:[NVMTLCounterSampleBuffer class]]) {
         if (said_foreign++ < 4) nvlog("%s sampleCountersInBuffer: %s is not a sample buffer this device made - not sampled", object_getClassName(who), sb ? object_getClassName(sb) : "nil");
@@ -6809,6 +6816,137 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
     if (!cb->_nativeBlit) cb->_nativeBlit = nvmtl_vk_native_blit_rec_new();
     return cb->_nativeBlit;
 }
+
+/* ---- Wave 10 / W10-NM2: ObjC -> unified native bus Blit descriptor bridge ------------------------------- */
+
+static int nvmtl_native_bus_blit_format_from_mtl(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR8Unorm:            return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_R8_UNORM;
+    case MTLPixelFormatRG8Unorm:           return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RG8_UNORM;
+    case MTLPixelFormatRGBA8Unorm:         return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA8_UNORM;
+    case MTLPixelFormatRGBA8Unorm_sRGB:    return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA8_UNORM_SRGB;
+    case MTLPixelFormatBGRA8Unorm:         return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BGRA8_UNORM;
+    case MTLPixelFormatBGRA8Unorm_sRGB:    return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BGRA8_UNORM_SRGB;
+    case MTLPixelFormatRGBA16Float:        return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA16_FLOAT;
+    case MTLPixelFormatRGBA32Float:        return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA32_FLOAT;
+    case MTLPixelFormatR32Uint:            return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_R32_UINT;
+    case MTLPixelFormatR32Float:           return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_R32_FLOAT;
+    case MTLPixelFormatDepth32Float:       return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_D32_FLOAT;
+    case MTLPixelFormatBC1_RGBA:           return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BC1_RGBA_UNORM;
+    case MTLPixelFormatBC3_RGBA:           return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BC3_RGBA_UNORM;
+    case MTLPixelFormatBC7_RGBAUnorm:      return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BC7_RGBA_UNORM;
+    default:                               return NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_INVALID;
+    }
+}
+
+static int nvmtl_native_bus_blit_tex_type_from_mtl(MTLTextureType type)
+{
+    switch (type) {
+    case MTLTextureType2D:                 return NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D;
+    case MTLTextureType2DArray:            return NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D_ARRAY;
+    case MTLTextureTypeCube:
+    case MTLTextureTypeCubeArray:          return NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_CUBE;
+    case MTLTextureType3D:                 return NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_3D;
+    case MTLTextureType2DMultisample:
+    case MTLTextureType2DMultisampleArray: return NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D_MS;
+    default:                               return NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_INVALID;
+    }
+}
+
+/* Conservative linear-level-slot byte requirement mirror (256B level alignment, same pitch for every level). */
+static BOOL nvmtl_native_bus_tex_layout_fits(uint32_t bytes_per_row, uint32_t height,
+                                             uint32_t mip_levels, uint32_t array_length,
+                                             uint64_t size_bytes)
+{
+    if (!bytes_per_row || !height || !mip_levels || !array_length) return NO;
+    uint64_t chain = 0;
+    for (uint32_t k = 0; k < mip_levels; k++) {
+        uint32_t h = height >> k;
+        if (!h) h = 1;
+        const uint64_t lsize = (uint64_t)bytes_per_row * (uint64_t)h;
+        if (bytes_per_row && lsize / (uint64_t)bytes_per_row != (uint64_t)h) return NO;
+        const uint64_t slot = (lsize + 255ull) & ~255ull;
+        if (slot < lsize || chain > UINT64_MAX - slot) return NO;
+        chain += slot;
+    }
+    if (array_length && chain > UINT64_MAX / (uint64_t)array_length) return NO;
+    return chain * (uint64_t)array_length <= size_bytes;
+}
+
+static uint64_t nvmtl_native_bus_buffer_va(NVMTLBuffer *b, uint64_t *out_size)
+{
+    if (out_size) *out_size = 0ull;
+    if (!b || !b->_nativeBuf || b->_shadow.map || b->_hostPtr) return 0ull;
+    const uint64_t va = nvmtl_vk_native_buf_va(b->_nativeBuf);
+    if (!va || b->_b.size == 0u) return 0ull;
+    if (out_size) *out_size = (uint64_t)b->_b.size;
+    return va;
+}
+
+/* Fill a plain-C native-bus blit texture descriptor only when `t` is directly backed by a persistent VMID-B
+ * buffer span. Anything else (parent/view/alias/swizzle/private copy/tiled image/no native BO/insufficient linear
+ * span) returns NO so the caller can fail closed to RADV (or strict-reject). */
+static BOOL nvmtl_native_bus_describe_texture(NVMTLTexture *t,
+                                              nvmtl_native_bus_objc_blit_texture *out)
+{
+    if (!out) return NO;
+    memset(out, 0, sizeof(*out));
+    if (!t || ![t isKindOfClass:[NVMTLTexture class]]) return NO;
+    if (t->_parent || t->_viewParent || t->_aliased || t->_hasSwz || t->_bufCopy || t->_tbView ||
+        t->_heap || t->_subHeap || t->_baseLevel != 0u || t->_baseSlice != 0u) return NO;
+    NVMTLBuffer *bb = t->_backBuf;
+    if (!bb || !bb->_nativeBuf || bb->_shadow.map || bb->_hostPtr) return NO;
+    if (bb->_b.size <= t->_backOff || t->_backBPR == 0u) return NO;
+    nvk_image *im = [t nvi];
+    if (!im || !im->img) return NO;
+    const uint32_t w = (uint32_t)[t width], h = (uint32_t)[t height];
+    const uint32_t depth = (uint32_t)(t.depth ? t.depth : 1u);
+    uint32_t array = (uint32_t)nvmtl_texture_slice_count(t);
+    if (!array) array = 1u;
+    uint32_t mips = (uint32_t)t.mipmapLevelCount;
+    if (!mips) mips = 1u;
+    uint32_t samples = (uint32_t)t.sampleCount;
+    if (!samples) samples = 1u;
+    if (!w || !h) return NO;
+    const uint64_t size = (uint64_t)(bb->_b.size - t->_backOff);
+    if (!nvmtl_native_bus_tex_layout_fits((uint32_t)t->_backBPR, h, mips, array, size)) return NO;
+    const uint64_t gpu = nvmtl_vk_native_buf_va(bb->_nativeBuf) + (uint64_t)t->_backOff;
+    if (!gpu) return NO;
+    const int type = nvmtl_native_bus_blit_tex_type_from_mtl(t.textureType);
+    if (type == NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_INVALID) return NO;
+    out->gpu_va = gpu;
+    out->size_bytes = size;
+    out->width = w;
+    out->height = h;
+    out->depth = depth;
+    out->array_length = array;
+    out->mip_levels = mips;
+    out->sample_count = samples;
+    out->sw_mode = NVMTL_NATIVE_BUS_OBJC_BLIT_SW_MODE_LINEAR;
+    out->bytes_per_row = (uint32_t)t->_backBPR;
+    out->bytes_per_image = 0u;
+    out->format = nvmtl_native_bus_blit_format_from_mtl(t->_fmt);
+    out->type = type;
+    if (t->_surf) {
+        out->flags |= NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_IOSURFACE;
+        out->plane = (uint32_t)t->_plane;
+        out->surface_id = (uint32_t)IOSurfaceGetID(t->_surf);
+    }
+    return YES;
+}
+
+/* Gate + poison helper: a PASSTHROUGH from an encode means the same command buffer did RADV-only work, so a
+ * later TAKEOVER commit must fall back to the untouched RADV recording. */
+static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_objc_gate gate,
+                                       nvmtl_native_bus_objc_entry entry, const char *op,
+                                       const nvmtl_native_bus_objc_decision *dec)
+{
+    if (!cb || gate != NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH) return;
+    nvmtl_native_bus_objc_mark_unsupported((__bridge void *)cb, op);
+    (void)entry; (void)dec;
+}
+
 @implementation NVMTLBlitCommandEncoder
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
@@ -6931,6 +7069,39 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof {
     NVMTLTexture *s = (NVMTLTexture *)src, *d = (NVMTLTexture *)dst;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
+        nvmtl_native_bus_objc_decision dec;
+        nvmtl_native_bus_objc_blit_texture st, dt;
+        const BOOL sok = nvmtl_native_bus_describe_texture(s, &st);
+        const BOOL dok = nvmtl_native_bus_describe_texture(d, &dt);
+        if (!s || !d) {
+            if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
+                NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+        } else if (!sok || !dok) {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_gate_blit(
+                0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.t2t", &dec);
+        } else {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_blit_t2t((__bridge void *)_cb,
+                &st, (uint32_t)(ss + s->_baseSlice), (uint32_t)(sl + s->_baseLevel),
+                (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
+                &dt, (uint32_t)(ds + d->_baseSlice), (uint32_t)(dl + d->_baseLevel),
+                (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
+                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1), &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.t2t", &dec);
+        }
+    }
     if (d && dl + d->_baseLevel > 0) (d->_parent ?: d)->_mipsWritten = YES;
     if (!s || !d) { nvlog("blit copyFromTexture: nil"); return; }
     if (sl >= s.mipmapLevelCount || dl >= d.mipmapLevelCount || ss >= nvmtl_texture_slice_count(s) || ds >= nvmtl_texture_slice_count(d)) {
@@ -6985,13 +7156,16 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         NVMTLCounterSampleBuffer *sbp = [sb isKindOfClass:[NVMTLCounterSampleBuffer class]] ? (NVMTLCounterSampleBuffer *)sb : nil;
-        if (nvmtl_native_bus_objc_encode_query_resolve((__bridge void *)sb,
-                sbp ? (uint64_t)sbp->_count : 0ull, (uint64_t)r.location, (uint64_t)r.length, &dec) ==
-            NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+        const nvmtl_native_bus_objc_gate qg = nvmtl_native_bus_objc_encode_query_resolve(
+            (__bridge void *)sb, sbp ? (uint64_t)sbp->_count : 0ull,
+            (uint64_t)r.location, (uint64_t)r.length, &dec);
+        if (qg == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvlog("native bus: resolveCounters: fail-closed reject (entry query)");
             nvmtl_counter_recording_failed(_cb);
             return;
         }
+        if (qg == NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH)
+            nvmtl_native_bus_objc_mark_unsupported((__bridge void *)_cb, "query.resolve");
     }
     nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLBuffer *b = (NVMTLBuffer *)dst;
@@ -7011,6 +7185,34 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
 - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {
     nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLTexture *t = (NVMTLTexture *)tex;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
+        nvmtl_native_bus_objc_decision dec;
+        nvmtl_native_bus_objc_blit_texture tt;
+        const BOOL tok = nvmtl_native_bus_describe_texture(t, &tt);
+        if (!t) {
+            if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
+                NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+        } else if (!tok) {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_gate_blit(
+                0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.mipmap", &dec);
+        } else {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_blit_gen_mipmaps(
+                (__bridge void *)_cb, &tt, 0u, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.mipmap", &dec);
+        }
+    }
     if (!t) { nvlog("generateMipmapsForTexture: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
@@ -7039,10 +7241,14 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t {}
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {}
 - (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+        nvmtl_native_bus_objc_mark_unsupported((__bridge void *)_cb, "blit.icb.reset");
     if ([(id)icb isKindOfClass:[NVMTLIndirectCommandBuffer class]]) [(NVMTLIndirectCommandBuffer *)icb resetWithRange:r];
     else nvlog("blit resetCommandsInBuffer: a %s is not our indirect command buffer — ignored", object_getClassName(icb));
 }
 - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)src sourceRange:(NSRange)r destination:(id<MTLIndirectCommandBuffer>)dst destinationIndex:(NSUInteger)di {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+        nvmtl_native_bus_objc_mark_unsupported((__bridge void *)_cb, "blit.icb.copy");
     if (![(id)src isKindOfClass:[NVMTLIndirectCommandBuffer class]] || ![(id)dst isKindOfClass:[NVMTLIndirectCommandBuffer class]]) {
         nvlog("blit copyIndirectCommandBuffer: not our indirect command buffers — ignored"); return; }
     NVMTLIndirectCommandBuffer *s = (NVMTLIndirectCommandBuffer *)src, *d = (NVMTLIndirectCommandBuffer *)dst;
@@ -7063,6 +7269,39 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof {
     NVMTLBuffer *b = (NVMTLBuffer *)src; NVMTLTexture *t = (NVMTLTexture *)dst;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
+        nvmtl_native_bus_objc_decision dec;
+        nvmtl_native_bus_objc_blit_texture dt;
+        uint64_t src_size = 0ull;
+        const uint64_t src_va = nvmtl_native_bus_buffer_va(b, &src_size);
+        const BOOL tok = nvmtl_native_bus_describe_texture(t, &dt);
+        if (!b || !t) {
+            if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
+                NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+        } else if (!src_va || !tok) {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_gate_blit(
+                0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.b2t", &dec);
+        } else {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_blit_b2t((__bridge void *)_cb,
+                src_va, src_size, (uint64_t)so, (uint64_t)row, (uint64_t)img,
+                &dt, (uint32_t)(ds + t->_baseSlice), (uint32_t)(dl + t->_baseLevel),
+                (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
+                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1), &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.b2t", &dec);
+        }
+    }
     if (!b || !t) { nvlog("blit copyFromBuffer:toTexture: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
@@ -7118,7 +7357,11 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof
                options:(MTLBlitOption)opt {
-    if (opt != MTLBlitOptionNone) nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+    if (opt != MTLBlitOptionNone) {
+        nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+        if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+            nvmtl_native_bus_objc_mark_unsupported((__bridge void *)_cb, "blit.b2t.options");
+    }
     const uint32_t asp = (opt & MTLBlitOptionDepthFromDepthStencil) ? 2u : (opt & MTLBlitOptionStencilFromDepthStencil) ? 4u : 0u;
     if (opt & ~(MTLBlitOptionDepthFromDepthStencil | MTLBlitOptionStencilFromDepthStencil))
         nvlog("blit copyFromBuffer:toTexture:options:%lu — only the depth/stencil options are implemented", (unsigned long)opt);
@@ -7132,6 +7375,39 @@ static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
       destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
 destinationBytesPerImage:(NSUInteger)img {
     NVMTLTexture *t = (NVMTLTexture *)src; NVMTLBuffer *b = (NVMTLBuffer *)dst;
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
+        nvmtl_native_bus_objc_decision dec;
+        nvmtl_native_bus_objc_blit_texture st;
+        uint64_t dst_size = 0ull;
+        const uint64_t dst_va = nvmtl_native_bus_buffer_va(b, &dst_size);
+        const BOOL sok = nvmtl_native_bus_describe_texture(t, &st);
+        if (!t || !b) {
+            if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
+                NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+        } else if (!dst_va || !sok) {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_gate_blit(
+                0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.t2b", &dec);
+        } else {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_blit_t2b((__bridge void *)_cb,
+                &st, (uint32_t)(ss + t->_baseSlice), (uint32_t)(sl + t->_baseLevel),
+                (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
+                (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1),
+                dst_va, dst_size, (uint64_t)dof, (uint64_t)row, (uint64_t)img, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.t2b", &dec);
+        }
+    }
     if (!t || !b) { nvlog("blit copyFromTexture:toBuffer: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
@@ -7178,7 +7454,11 @@ destinationBytesPerImage:(NSUInteger)img {
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
       destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
 destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
-    if (opt != MTLBlitOptionNone) nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+    if (opt != MTLBlitOptionNone) {
+        nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
+        if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+            nvmtl_native_bus_objc_mark_unsupported((__bridge void *)_cb, "blit.t2b.options");
+    }
     const uint32_t asp = (opt & MTLBlitOptionDepthFromDepthStencil) ? 2u : (opt & MTLBlitOptionStencilFromDepthStencil) ? 4u : 0u;
     if (opt & ~(MTLBlitOptionDepthFromDepthStencil | MTLBlitOptionStencilFromDepthStencil))
         nvlog("blit copyFromTexture:toBuffer:options:%lu — only the depth/stencil options are implemented", (unsigned long)opt);
@@ -7190,17 +7470,22 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)updateFence:(id<MTLFence>)f {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
-        if (nvmtl_native_bus_objc_encode_fence_update((__bridge void *)_cb, (__bridge void *)f, 1, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT)
+        const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_fence_update((__bridge void *)_cb, (__bridge void *)f, 1, &dec);
+        if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT)
             nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
+        else
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, "fence.update", &dec);
     }
 }
 - (void)waitForFence:(id<MTLFence>)f {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
-        if (nvmtl_native_bus_objc_encode_fence_wait((__bridge void *)_cb, (__bridge void *)f, 1, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+        const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_fence_wait((__bridge void *)_cb, (__bridge void *)f, 1, &dec);
+        if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, &dec);
             return;
         }
+        nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_FENCE, "fence.wait", &dec);
     }
     nvmtl_vk_cmd_barrier(&_cb->_c);
 }
@@ -7209,6 +7494,42 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)synchronizeResource:(id<MTLResource>)r {
     nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_INELIGIBLE_OP);
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
+        nvmtl_native_bus_objc_decision dec;
+        uint64_t va = 0ull, size = 0ull;
+        if ([(id)r isKindOfClass:[NVMTLBuffer class]]) {
+            va = nvmtl_native_bus_buffer_va((NVMTLBuffer *)r, &size);
+        } else if ([(id)r isKindOfClass:[NVMTLTexture class]]) {
+            nvmtl_native_bus_objc_blit_texture tt;
+            if (nvmtl_native_bus_describe_texture((NVMTLTexture *)r, &tt)) {
+                va = tt.gpu_va;
+                size = tt.size_bytes;
+            }
+        }
+        if (!r) {
+            if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
+                NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+        } else if (!va || !size) {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_gate_blit(
+                0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.sync", &dec);
+        } else {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_blit_sync_resource(
+                (__bridge void *)_cb, va, size, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.sync", &dec);
+        }
+    }
     if (!r) return;
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:r];
@@ -7316,6 +7637,8 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+        nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.parallel_render");
     if (nvmtl_vk_native_optin_process()) {
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
@@ -7333,6 +7656,8 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+        nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.render");
     if (nvmtl_vk_native_optin_process()) {
         _nativeIneligible = YES;
         if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
@@ -7419,11 +7744,13 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
                 default: pfmt = 0xE1; break;
             }
         }
-        if (nvmtl_native_bus_objc_encode_present_record((__bridge void *)self, sid, gva, len,
-                w, h, pitch, pfmt, 0, cookie, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+        const nvmtl_native_bus_objc_gate pg = nvmtl_native_bus_objc_encode_present_record((__bridge void *)self, sid, gva, len,
+                w, h, pitch, pfmt, 0, cookie, 0, &dec);
+        if (pg == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_PRESENT, &dec);
             return;
         }
+        nvmtl_native_bus_note_gate(self, pg, NVMTL_NATIVE_BUS_OBJC_ENTRY_PRESENT, "present.drawable", &dec);
     }
     {
         extern void nvmtl_vk_submit_wait_stats(uint64_t *total_ns, uint64_t *waits);
@@ -7564,20 +7891,24 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
 - (void)encodeSignalEvent:(id<MTLEvent>)e value:(uint64_t)v {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
-        if (nvmtl_native_bus_objc_encode_event_signal((__bridge void *)self, (__bridge void *)e, v, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+        const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_event_signal((__bridge void *)self, (__bridge void *)e, v, 1, &dec);
+        if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_EVENT, &dec);
             return;
         }
+        nvmtl_native_bus_note_gate(self, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_EVENT, "event.signal", &dec);
     }
     [self nvmtlRecordSignal:e value:v];
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
-        if (nvmtl_native_bus_objc_encode_event_wait((__bridge void *)self, (__bridge void *)e, v, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+        const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_event_wait((__bridge void *)self, (__bridge void *)e, v, 1, &dec);
+        if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_EVENT, &dec);
             return;
         }
+        nvmtl_native_bus_note_gate(self, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_EVENT, "event.wait", &dec);
     }
     [self nvmtlRecordWait:e value:v];
 }
@@ -7613,7 +7944,51 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     else [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
+static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t submit_seq, int status)
+{
+    (void)queue_kind;
+    (void)submit_seq;
+    NVMTLCommandBuffer *cb = (__bridge_transfer NVMTLCommandBuffer *)user;
+    [cb nvmtlFinishNativeStatus:(status == NVMTL_NATIVE_BUS_OBJC_STATUS_OK) ? NVMTL_PM4_OK
+                                                                          : NVMTL_PM4_ERR_TRANSPORT];
+}
 - (void)commit {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) &&
+        nvmtl_native_bus_objc_takeover_enabled()) {
+        void *user = (__bridge_retained void *)self;
+        const int tk = nvmtl_native_bus_objc_commit((__bridge void *)self,
+                                                    nvmtl_native_bus_takeover_done, user);
+        if (tk == 1) {
+            /* The bus session owns the GPU work now. Throw away the unused RADV recording so nothing executes
+             * twice, publish Committed/Scheduled, and let the EOP-retirement callback finish the command buffer. */
+            for (id p in _parts) {
+                if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                NVMTLSubmissionPart *part = (NVMTLSubmissionPart *)p;
+                if (part->commands.cb) nvmtl_vk_cmd_abandon(&part->commands);
+                memset(&part->commands, 0, sizeof part->commands);
+            }
+            [_parts removeAllObjects];
+            if (_c.cb) nvmtl_vk_cmd_abandon(&_c);
+            memset(&_c, 0, sizeof _c);
+            _committed = YES;
+            [_completionCondition lock];
+            const BOOL done = _executionDone;
+            if (!done) _cbstatus = MTLCommandBufferStatusCommitted;
+            [_completionCondition unlock];
+            if (!done) [self nvmtlMarkScheduled];
+            return;
+        }
+        id tmp = (__bridge_transfer id)user;
+        (void)tmp;
+        if (tk < 0) {
+            nvmtl_native_bus_objc_decision dec;
+            memset(&dec, 0, sizeof(dec));
+            dec.verdict = NVMTL_NATIVE_BUS_OBJC_VERDICT_REJECT_INVALID;
+            dec.reason = NVMTL_NATIVE_BUS_OBJC_REASON_STRICT_FAIL_CLOSED;
+            dec.operation = "objc.takeover";
+            nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+        }
+    }
     nvmtl_native_bus_objc_session_finish((__bridge void *)self, 0);
     [self nvmtlSubmitWithEvents];
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
@@ -7624,6 +7999,8 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     if (!each) (void)nvmtl_surface_commit_wait(self);
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+        nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.compute");
     if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
@@ -7647,6 +8024,8 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
+        nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.acceleration_structure");
     if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     if (nvmtl_vk_native_optin_process()) {
         _nativeIneligible = YES;

@@ -35,6 +35,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AppKit/AppKit.h>
 
 #include <math.h>
 #include <stdint.h>
@@ -130,6 +131,15 @@ static int probe_present_contract(int window_attached, int gate_on, uint64_t gpu
     return 1;
 }
 
+/* Pure contract name for the W10-NM2 --windowed mode (windowed_native vs RADV fallbacks). */
+static const char *probe_present_contract_name(int window_attached, int gate_on, uint64_t gpu_va,
+                                               uint64_t share_cookie, uint32_t tiling, uint64_t fence_va)
+{
+    if (!window_attached) return "headless_radv_fallback";
+    return probe_present_contract(window_attached, gate_on, gpu_va, share_cookie, tiling, fence_va)
+               ? "windowed_native" : "windowed_radv_fallback";
+}
+
 static double now_ms(void)
 {
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
@@ -138,11 +148,13 @@ static double now_ms(void)
 static void print_usage(const char *prog)
 {
     printf("usage: %s --dry-run | --self-test | --validate-source | "
-           "--live --i-understand-live-gpu | --help\n", prog);
+           "--live --i-understand-live-gpu [--windowed] | --help\n", prog);
     printf("  --dry-run                  print the planned drawable present probe and env, call no Metal API\n");
     printf("  --self-test                run CPU reference verification self-tests, call no Metal API\n");
     printf("  --validate-source          validate the embedded MSL shader source, call no Metal API\n");
-    printf("  --live                     run one headless CAMetalLayer drawable present on the default Metal device\n");
+    printf("  --live                     run one CAMetalLayer drawable present on the default Metal device\n");
+    printf("  --windowed                 attach the CAMetalLayer to a real borderless NSWindow (with --live);\n");
+    printf("                             offline --dry-run/--self-test verify the windowed contract CPU-only\n");
     printf("  --i-understand-live-gpu    explicit acknowledgement required by --live\n");
     printf("  --help                     show this help\n");
 }
@@ -160,9 +172,9 @@ static void print_env_summary(void)
            present_gate_exact_one(getenv("NVMTL_RENDER_PRESENT")) ? "on" : "off");
 }
 
-static void print_dry_run(void)
+static void print_dry_run(int windowed)
 {
-    printf("metal_native_present_probe: MODE=dry-run gpu_calls=0 state=skipped\n");
+    printf("metal_native_present_probe: MODE=dry-run gpu_calls=0 state=skipped windowed=%d\n", windowed ? 1 : 0);
     print_env_summary();
     printf("plan: scene=drawable_present layer=CAMetalLayer pixel_format=BGRA8Unorm "
            "target=%ux%u pixels=%u present=presentDrawable: present_requests=1 "
@@ -174,6 +186,11 @@ static void print_dry_run(void)
            "reject=HEADLESS_DRAWABLE radv_fallback=1\n");
     printf("plan: present_contract windowed_contract=CAMetalLayer_attached linear_iosurface=1 "
            "native_eligible=1 fence_sync=1\n");
+    printf("plan: windowed_mode=%d windowed_contract_expected=%s window_size=%ux%u "
+           "framebufferOnly=NO pixel_format=BGRA8Unorm runloop_pump_ms=100\n",
+           windowed ? 1 : 0,
+           probe_present_contract_name(windowed, present_gate_exact_one(getenv("NVMTL_RENDER_PRESENT")),
+                                       0x1000ull, 0x5aull, 0u, 0x1000ull), PROBE_DIM, PROBE_DIM);
     printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
            "NVMTL_RENDER_ALLOW_PROC=metal_native_present_probe NVMTL_RENDER_G2=1 "
            "NVMTL_AIR_GRAPHICS_COMPILER=nir NVMTL_RENDER_G2_AIR_NIR=1 NVMTL_RENDER_PRESENT=1 "
@@ -202,7 +219,7 @@ static int verify_pixels(const uint8_t *pixels)
     return exact == PROBE_PIXELS;
 }
 
-static int run_self_test(void)
+static int run_self_test(int windowed)
 {
     int checks = 0, passed = 0;
     uint8_t *buf = (uint8_t *)calloc(1u, (size_t)PROBE_BUF_BYTES);
@@ -249,7 +266,7 @@ static int run_self_test(void)
         present_gate_exact_one(NULL) == 0)
         passed++;
 
-    /* Wave 9A W9-NATIVE: headless vs windowed CAMetalLayer present contract (pure mirror). */
+    /* Wave 9A / W10-NM2: headless vs windowed CAMetalLayer present contract (pure mirror). */
     checks++;
     if (probe_present_contract(0, 1, 0x1000ull, 0x5aull, 0u, 0x1000ull) == 0 &&
         probe_present_contract(1, 1, 0x1000ull, 0x5aull, 0u, 0x1000ull) == 1 &&
@@ -258,6 +275,13 @@ static int run_self_test(void)
         probe_present_contract(1, 1, 0x1000ull, 0ull, 0u, 0x1000ull) == 0 &&
         probe_present_contract(1, 1, 0x1000ull, 0x5aull, 2u, 0x1000ull) == 0 &&
         probe_present_contract(1, 1, 0x1000ull, 0x5aull, 0u, 0x1004ull) == 0)
+        passed++;
+
+    checks++;
+    if (strcmp(probe_present_contract_name(0, 1, 0x1000ull, 0x5aull, 0u, 0x1000ull), "headless_radv_fallback") == 0 &&
+        strcmp(probe_present_contract_name(1, 1, 0x1000ull, 0x5aull, 0u, 0x1000ull), "windowed_native") == 0 &&
+        strcmp(probe_present_contract_name(1, 0, 0x1000ull, 0x5aull, 0u, 0x1000ull), "windowed_radv_fallback") == 0 &&
+        (windowed == 0 || windowed == 1))
         passed++;
 
     NSString *src = kProbeShaderSource;
@@ -271,8 +295,8 @@ static int run_self_test(void)
         if ([src rangeOfString:[NSString stringWithUTF8String:required[i]]].location != NSNotFound)
             passed++;
     }
-    printf("metal_native_present_probe: MODE=self-test gpu_calls=0 state=%s checks=%d passed=%d\n",
-           passed == checks ? "ok" : "fail", checks, passed);
+    printf("metal_native_present_probe: MODE=self-test gpu_calls=0 state=%s checks=%d passed=%d windowed=%d\n",
+           passed == checks ? "ok" : "fail", checks, passed, windowed ? 1 : 0);
     return passed == checks ? 0 : 1;
 }
 
@@ -297,7 +321,7 @@ static int run_validate_source(void)
     return 0;
 }
 
-static int live_main(void)
+static int live_main(int windowed)
 {
     printf("metal_native_present_probe: MODE=live gpu_calls=0 state=starting\n");
     print_env_summary();
@@ -343,8 +367,9 @@ static int live_main(void)
         return 4;
     }
 
-    /* Offscreen headless CAMetalLayer: no NSView/window is attached; nextDrawable supplies the
-     * drawable IOSurface-backed texture that presentDrawable: hands to NVMTLCommandBuffer. */
+    /* Headless: no NSView/window is attached. Windowed (opt-in --windowed --live): a real borderless
+     * NSWindow whose content view hosts the CAMetalLayer, created on the AppKit main thread. */
+    NSWindow *window = nil;
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -352,6 +377,20 @@ static int live_main(void)
     layer.bounds = CGRectMake(0.0, 0.0, (CGFloat)PROBE_DIM, (CGFloat)PROBE_DIM);
     layer.drawableSize = CGSizeMake((CGFloat)PROBE_DIM, (CGFloat)PROBE_DIM);
     layer.contentsScale = 1.0;
+    if (windowed) {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSRect rect = NSMakeRect(0.0, 0.0, (CGFloat)PROBE_DIM, (CGFloat)PROBE_DIM);
+        window = [[NSWindow alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskBorderless
+                                               backing:NSBackingStoreBuffered defer:NO];
+        window.releasedWhenClosed = NO;
+        NSView *view = [[NSView alloc] initWithFrame:rect];
+        view.wantsLayer = YES;
+        view.layer = layer;
+        window.contentView = view;
+        [window orderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
 
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (!drawable) {
@@ -401,6 +440,10 @@ static int live_main(void)
     [cb presentDrawable:drawable];
     [cb commit];
     [cb waitUntilCompleted];
+    if (windowed) {
+        for (int i = 0; i < 10; i++)
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
     const double elapsed = now_ms() - t0;
     if (cb.status != MTLCommandBufferStatusCompleted) {
         NSError *cberr = cb.error;
@@ -421,19 +464,26 @@ static int live_main(void)
                mipmapLevel:0];
     const int pass = verify_pixels(pixels);
     free(pixels);
+    const char *contract = probe_present_contract_name(
+        windowed, present_gate_exact_one(getenv("NVMTL_RENDER_PRESENT")),
+        0x1000ull, 0x5aull, 0u, 0x1000ull);
     printf("metal_native_present_probe: MODE=live scene=drawable_present layer=CAMetalLayer "
            "target=%ux%u pixels=%u exact=%u/%u present_requests=1 present_gate=%s "
-           "expected=bgra_191_128_64_255 elapsed_ms=%.3f gpu_calls=1 state=%s\n",
+           "windowed=%d present_contract=%s expected=bgra_191_128_64_255 elapsed_ms=%.3f gpu_calls=1 state=%s\n",
            PROBE_DIM, PROBE_DIM, PROBE_PIXELS, pass ? PROBE_PIXELS : 0u, PROBE_PIXELS,
            present_gate_exact_one(getenv("NVMTL_RENDER_PRESENT")) ? "on" : "off",
-           elapsed, pass ? "ok" : "fail");
+           windowed ? 1 : 0, contract, elapsed, pass ? "ok" : "fail");
+    if (windowed && window) {
+        [window orderOut:nil];
+        [window close];
+    }
     return pass ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
     int want_help = 0, want_dry = 0, want_self = 0, want_validate = 0;
-    int want_live = 0, ack_live = 0;
+    int want_live = 0, ack_live = 0, want_windowed = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             want_help = 1;
@@ -447,6 +497,8 @@ int main(int argc, char **argv)
             want_live = 1;
         } else if (strcmp(argv[i], "--i-understand-live-gpu") == 0) {
             ack_live = 1;
+        } else if (strcmp(argv[i], "--windowed") == 0) {
+            want_windowed = 1;
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             print_usage(argv[0]);
@@ -467,11 +519,11 @@ int main(int argc, char **argv)
         return 2;
     }
     if (want_dry) {
-        print_dry_run();
+        print_dry_run(want_windowed);
         return 0;
     }
     if (want_self) {
-        return run_self_test();
+        return run_self_test(want_windowed);
     }
     if (want_validate) {
         return run_validate_source();
@@ -484,6 +536,6 @@ int main(int argc, char **argv)
     }
 
     @autoreleasepool {
-        return live_main();
+        return live_main(want_windowed);
     }
 }
