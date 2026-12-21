@@ -21,6 +21,18 @@
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_pm4_gfx11_tex.h"
 
+/* Wave 10 (W10-NM3): pure GFX11 graphics binding layout contract + Metal function constant encoder. Both are
+ * embedded for the single-TU test builds that link only this file; production builds compile them as separate
+ * TUs with -DNVMTL_AIR_NIR_GFX_LAYOUT_EXTERNAL -DNVMTL_AIR_NIR_FC_ENCODE_EXTERNAL. */
+#include "nvmtl_air_nir_gfx_layout.h"
+#if !defined(NVMTL_AIR_NIR_GFX_LAYOUT_EXTERNAL)
+#include "nvmtl_air_nir_gfx_layout.c"
+#endif
+#include "nvmtl_air_nir_fc_encode.h"
+#if !defined(NVMTL_AIR_NIR_FC_ENCODE_EXTERNAL)
+#include "nvmtl_air_nir_fc_encode.c"
+#endif
+
 #include <ctype.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -626,7 +638,8 @@ static int loader_build_cache_meta_locked(const char *ll, uint32_t abi_version, 
                                           uint32_t request_flags, uint32_t ext_flags,
                                           uint32_t allow_textures, const uint32_t tg[3],
                                           const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
-                                          const char *fc_spec_str, nvmtl_isa_entry_meta_t *meta)
+                                          const char *fc_spec_str, uint32_t gfx_binding_opts,
+                                          nvmtl_isa_entry_meta_t *meta)
 {
     uint8_t dfp[32];
     const char *path = g_loader.path[0] ? g_loader.path : nvmtl_air_nir_dylib_path();
@@ -650,6 +663,7 @@ static int loader_build_cache_meta_locked(const char *ll, uint32_t abi_version, 
     id.fc_specs = fc_specs;
     id.fc_spec_count = fc_spec_count;
     id.fc_spec_str = fc_spec_str;
+    id.gfx_binding_opts = gfx_binding_opts;
     id.dylib_fingerprint = dfp;
     return nvmtl_air_nir_cache_build_meta(&id, meta) == NVMTL_ISA_OK;
 }
@@ -686,7 +700,8 @@ static int loader_cache_validate_compute(const nvmtl_air_nir_compiled *c, const 
 }
 
 /* Re-run the graphics ABI/GFX11 sanity gate over a cache-hit result. Returns 1 when the entry must be rejected. */
-static int loader_cache_validate_graphics(const nullarc_air_nir_graphics_result_t *r, uint32_t stage)
+static int loader_cache_validate_graphics(const nullarc_air_nir_graphics_result_t *r, uint32_t stage,
+                                          const nvmtl_air_nir_gfx_layout_limits *limits)
 {
     if (!r || !r->isa || r->isa_bytes == 0u || (r->isa_bytes % 4u) != 0u || r->wave_size != 32u)
         return 1;
@@ -706,9 +721,9 @@ static int loader_cache_validate_graphics(const nullarc_air_nir_graphics_result_
         (r->arg_buffer_bytes == 0u || r->arg_buffer_bytes > NULLARC_AIR_NIR_ARG_BUFFER_MAX ||
          (r->arg_buffer_bytes & (NULLARC_AIR_NIR_ARG_BUFFER_ALIGN - 1u)) != 0u))
         return 1;
-    if (stage == NULLARC_AIR_NIR_STAGE_FRAGMENT &&
-        (r->spi_ps_input_ena == 0u || r->spi_ps_input_addr == 0u ||
-         r->spi_ps_input_cntl_count > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL))
+    /* Wave 10: full GFX11 graphics binding layout + hardware invariant contract (multi-buffer / inline scalar /
+     * multi-texture Set-0 desc table). */
+    if (nvmtl_air_nir_gfx_layout_validate(r, limits, NULL, NULL, 0) != 0)
         return 1;
     return 0;
 }
@@ -876,7 +891,7 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
     const uint32_t cache_ext_flags = loader_cache_ext_flags(allow_fc, allow_argbuf, allow_tex3d);
     if (loader_build_cache_meta_locked(ll, NVMTL_ISA_ABI_COMPUTE_V1, NVMTL_ISA_STAGE_CS, opts->flags,
                                        cache_ext_flags, allow_tex ? 1u : 0u, opts->tg, fc_specs,
-                                       fc_spec_count, fc_spec_str, &cache_meta)) {
+                                       fc_spec_count, fc_spec_str, 0u, &cache_meta)) {
         cache = loader_cache_ensure_locked();
     }
     if (cache) {
@@ -1952,6 +1967,24 @@ int nvmtl_air_nir_g2_air_nir_enabled(void)
     return nvmtl_air_nir_g2_air_nir_selected(getenv(NVMTL_AIR_NIR_ENV_G2_AIR_NIR));
 }
 
+int nvmtl_air_nir_gfx_binding_limits_from_opts(const nvmtl_air_nir_graphics_opts *opts,
+                                               nvmtl_air_nir_gfx_layout_limits *out_limits)
+{
+    if (!out_limits)
+        return 0;
+    const uint32_t max_b = (opts && opts->max_buffers) ? opts->max_buffers : NVMTL_AIR_NIR_GFX_MAX_BUFFERS;
+    const uint32_t max_s = (opts && opts->max_scalars) ? opts->max_scalars : NVMTL_AIR_NIR_GFX_MAX_SCALARS;
+    const uint32_t max_t = (opts && opts->max_texture_slots) ? opts->max_texture_slots
+                                                              : NVMTL_AIR_NIR_GFX_MAX_TEX_SLOTS;
+    if (max_b > NVMTL_AIR_NIR_GFX_MAX_BUFFERS || max_s > NVMTL_AIR_NIR_GFX_MAX_SCALARS ||
+        max_t > NVMTL_AIR_NIR_GFX_MAX_TEX_SLOTS)
+        return 0;
+    out_limits->max_buffers = max_b;
+    out_limits->max_scalars = max_s;
+    out_limits->max_texture_slots = max_t;
+    return 1;
+}
+
 /* Lazily probe Graphics ABI v2 symbols on the already-open dylib handle. Caller holds g_loader.lock.
  * Never unloads g_loader.handle on v2 absence so existing v1 compute callers remain 100% unaffected. */
 static int loader_ensure_graphics_locked(const char *path, char *err, size_t err_len)
@@ -2083,6 +2116,18 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
     const int allow_tex3d = nvmtl_air_nir_tex3d_enabled();
     const int has_fc_input = (fc_spec_count > 0u) || (fc_spec_str && fc_spec_str[0] != '\0');
 
+    /* Wave 10: resolve effective graphics binding layout limits (0 fields select 8/8/32) before any cache key or
+     * dylib work. Out-of-contract caps fail closed. */
+    nvmtl_air_nir_gfx_layout_limits gfx_limits;
+    if (!nvmtl_air_nir_gfx_binding_limits_from_opts(opts, &gfx_limits)) {
+        g_loader.tel.graphics_compile_failures++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_INVALID_ARG;
+        set_err(err, err_len, "AIR graphics compiler binding limits exceed the GFX11 contract (8/8/32)");
+        set_gfx_diag(out, "AIR graphics compiler binding limits exceed the GFX11 contract (8/8/32)");
+        return NVMTL_AIR_NIR_ERR_ARG;
+    }
+
     /* Phase 13/15: texture3d/texturecube graphics modules stay strictly fail-closed by default; opt-in via
      * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
     if (air_ll_mentions_3d_or_cube_texture(ll) && !allow_tex3d) {
@@ -2182,9 +2227,12 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
     const uint32_t cache_ext_flags = loader_cache_ext_flags(allow_fc, allow_argbuf, allow_tex3d);
     const uint32_t cache_allow_tex =
         (opts->flags & NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES) ? 1u : 0u;
+    const uint32_t cache_gfx_bind =
+        NVMTL_AIR_NIR_CACHE_GFX_BIND_PACK(gfx_limits.max_buffers, gfx_limits.max_scalars,
+                                          gfx_limits.max_texture_slots);
     if (loader_build_cache_meta_locked(ll, NVMTL_ISA_ABI_GRAPHICS_V2, opts->stage, opts->flags,
                                        cache_ext_flags, cache_allow_tex, zero_tg, fc_specs,
-                                       fc_spec_count, fc_spec_str, &cache_meta)) {
+                                       fc_spec_count, fc_spec_str, cache_gfx_bind, &cache_meta)) {
         cache = loader_cache_ensure_locked();
     }
     if (cache) {
@@ -2192,7 +2240,7 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
         memset(&cached, 0, sizeof cached);
         const nvmtl_isa_status_t cst = nvmtl_air_nir_isa_cache_get_graphics(cache, &cache_meta, &cached);
         if (cst == NVMTL_ISA_OK) {
-            if (!loader_cache_validate_graphics(&cached, opts->stage)) {
+            if (!loader_cache_validate_graphics(&cached, opts->stage, &gfx_limits)) {
                 *out = cached;
                 g_loader.tel.graphics_hits++;
                 g_loader.tel.cache_hits++;
@@ -2284,12 +2332,26 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
              (res.spi_ps_input_ena == 0u || res.spi_ps_input_addr == 0u ||
               res.spi_ps_input_cntl_count > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL))
         bad = 1;
+    /* Wave 10: enforce the full GFX11 graphics binding layout + hardware invariant contract (multi-buffer BDA,
+     * inline scalars, multi-texture/sampler Set-0 desc_table, VS attr ring, PS input/baryc/DB parity). */
+    char gl_err[NULLARC_AIR_NIR_DIAG_MAX];
+    int layout_bad = 0;
+    gl_err[0] = 0;
+    if (!bad) {
+        if (nvmtl_air_nir_gfx_layout_validate(&res, &gfx_limits, NULL, gl_err, sizeof gl_err) != 0) {
+            bad = 1;
+            layout_bad = 1;
+        }
+    }
 
     if (bad) {
         g_loader.tel.graphics_compile_failures++;
         out->reason = NULLARC_AIR_NIR_GFX_REASON_SANITY_GATE;
-        set_err(err, err_len, "graphics compiler result failed ABI/GFX11 sanity gate (fail closed)");
-        set_gfx_diag(out, "graphics compiler result failed ABI/GFX11 sanity gate (fail closed)");
+        const char *why = (layout_bad && gl_err[0])
+                              ? gl_err
+                              : "graphics compiler result failed ABI/GFX11 sanity gate (fail closed)";
+        set_err(err, err_len, why);
+        set_gfx_diag(out, why);
         g_loader.gfx_result_free(&res);
         pthread_mutex_unlock(&g_loader.lock);
         return NVMTL_AIR_NIR_ERR_COMPILE;

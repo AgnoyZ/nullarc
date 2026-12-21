@@ -48,6 +48,8 @@
 
 #include "nvmtl_compute_backend.h"
 #include "nvmtl_air_nir_abi.h"
+#include "nvmtl_air_nir_fc_encode.h"
+#include "nvmtl_air_nir_gfx_layout.h"
 #include "nvmtl_pm4_compute.h"
 
 #ifdef __cplusplus
@@ -339,7 +341,19 @@ typedef struct {
     uint32_t stage;      /* NULLARC_AIR_NIR_STAGE_VERTEX (2) or NULLARC_AIR_NIR_STAGE_FRAGMENT (3) */
     uint32_t wave_size;  /* must be 32 (GFX11 Wave32 interlock) */
     uint32_t flags;      /* 0 or NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES */
+    /* Wave 10 (W10-NM3): graphics binding layout caps (0 = contract default 8 buffers / 8 scalars / 32
+     * texture+sampler slots). Validated by nvmtl_air_nir_gfx_layout_validate() and folded into the persistent
+     * disk ISA cache key. */
+    uint32_t max_buffers;
+    uint32_t max_scalars;
+    uint32_t max_texture_slots;
 } nvmtl_air_nir_graphics_opts;
+
+/* Wave 10 (W10-NM3): resolve effective graphics binding layout limits from `opts` (zero fields select the
+ * GFX11 contract defaults). Returns 1 and fills *out_limits on success, 0 when a requested cap exceeds the
+ * contract (max 8 / 8 / 32). Pure; no getenv, no dlopen. */
+int nvmtl_air_nir_gfx_binding_limits_from_opts(const nvmtl_air_nir_graphics_opts *opts,
+                                               nvmtl_air_nir_gfx_layout_limits *out_limits);
 
 /* Pure selection rule for Graphics ABI v2 (no getenv, no dlopen). Returns 1 only when
  * graphics_compiler_env is exactly "nir". */
