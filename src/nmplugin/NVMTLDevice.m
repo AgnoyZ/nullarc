@@ -721,8 +721,11 @@ static void nvmtl_install_hw_resource_pools(id dev)
               NVMTL_U("featureProfile"), NVMTL_U("maxTextureWidth2D"), NVMTL_U("maxComputeTextures"), NVMTL_U("maxComputeBuffers"));
         #undef NVMTL_U
     } else nvlog("limits: -initLimits not found - every table-served limit stays 0 (CoreImage will refuse renders)");
+    /* Wave 8A / W8-N1: allow_system_iokit=1 only takes effect once NVMTL_BACKEND=native opted the
+     * bridge in; production borrows RADV's adopted N48N connection when present, otherwise opens an
+     * owned transport and tears it down cleanly. Default RADV processes perform zero IOKit calls. */
     nvmtl_native_bus_objc_device_init_with_phx(
-        NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED, 0ull, 0, 0ull, NULL, 0);
+        NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED, 0ull, 1, 0ull, NULL, 0);
     if (nvmtl_native_bus_objc_is_enabled()) {
         nvmtl_native_bus_objc_diag busdiag;
         nvmtl_native_bus_objc_get_diag(&busdiag);

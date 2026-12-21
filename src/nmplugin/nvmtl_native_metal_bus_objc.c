@@ -123,6 +123,7 @@ typedef struct {
 } objc_query_slot;
 
 static pthread_mutex_t g_objc_wire_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_objc_wire_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static objc_session   g_objc_sessions[NVMTL_OBJC_BUS_MAX_SESSIONS];
 static objc_sync_slot g_objc_sync[NVMTL_OBJC_BUS_MAX_SYNC];
 static objc_heap_slot g_objc_heaps[NVMTL_OBJC_BUS_MAX_HEAPS];
@@ -145,6 +146,11 @@ static void objc_wire_teardown_locked(void)
         g_objc_phx_tr = NULL;
     }
     g_objc_phx_source = (int)NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE;
+    /* Per-device/bus lifetime diagnostics restart with the next device. */
+    g_objc_transport_failures = 0;
+    g_objc_sessions_opened = 0;
+    g_objc_sessions_committed = 0;
+    g_objc_sessions_discarded = 0;
     /* The bus (and every command buffer wrapper it owned) is already destroyed when this hook runs;
      * only release host-side encoder scratch here. */
     for (uint32_t i = 0u; i < NVMTL_OBJC_BUS_MAX_ENC; i++) {
@@ -188,11 +194,11 @@ int nvmtl_native_bus_objc_takeover_enabled(void)
     return (e && e[0] == '1') ? 1 : 0;
 }
 
-static int objc_source_is_borrowed(nvmtl_native_bus_objc_transport_source s)
+static void objc_wire_note_failure(void)
 {
-    return s == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED ||
-           s == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_EXPLICIT_BORROWED ||
-           s == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT;
+    pthread_mutex_lock(&g_objc_wire_lock);
+    g_objc_transport_failures++;
+    pthread_mutex_unlock(&g_objc_wire_lock);
 }
 
 nvmtl_native_bus_objc_status nvmtl_native_bus_objc_production_wire(
@@ -205,76 +211,109 @@ nvmtl_native_bus_objc_status nvmtl_native_bus_objc_production_wire(
 {
     if (!nvmtl_native_bus_objc_is_enabled())
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_DISABLED;
-    if (!objc_source_is_borrowed(source))
+    if (source < NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED ||
+        source > NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT)
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
-    if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT &&
-        (!iokit_ops || iokit_ops_size != sizeof(nvmtl_phx_iokit_ops)))
+
+    const int mock = (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT ||
+                      source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT);
+    if (mock && (!iokit_ops || iokit_ops_size != sizeof(nvmtl_phx_iokit_ops)))
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
+
+    pthread_mutex_lock(&g_objc_wire_init_lock);
+
+    nvmtl_native_bus_objc_transport_source resolved = source;
+    uint64_t conn = borrowed_conn;
+    int create_owned = (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM ||
+                        source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT) ? 1 : 0;
+    int use_system = mock ? 0 : 1;
+
+    if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED) {
+        /* Borrow the N48N connection RADV already adopted; never open a second client while it exists. */
+        if (!nvmtl_ss_connection) {
+            pthread_mutex_unlock(&g_objc_wire_init_lock);
+            return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
+        }
+        conn = nvmtl_ss_connection();
+        if (conn == 0ull) {
+            /* No borrowed connection in this process (e.g. Metal-only probe before RADV surf-share):
+             * open a cleanly owned transport when the explicit system-IOKit opt-in holds. */
+            if (!allow_system_iokit) {
+                pthread_mutex_unlock(&g_objc_wire_init_lock);
+                return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
+            }
+            resolved = NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM;
+            create_owned = 1;
+            use_system = 1;
+        }
+    } else if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_EXPLICIT_BORROWED) {
+        if (conn == 0ull) {
+            pthread_mutex_unlock(&g_objc_wire_init_lock);
+            return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
+        }
+        use_system = 1;
+    } else if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM) {
+        if (!allow_system_iokit) {
+            pthread_mutex_unlock(&g_objc_wire_init_lock);
+            return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
+        }
+        use_system = 1;
+    }
 
     nvmtl_phx_transport_config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT) {
+    if (mock) {
         nvmtl_phx_iokit_ops io;
         memcpy(&io, iokit_ops, sizeof(io));
         nvmtl_phx_transport_config_init(&cfg, io);
     } else {
         nvmtl_phx_transport_config_init(&cfg, *nvmtl_phx_iokit_ops_system());
         cfg.allow_system_iokit = allow_system_iokit ? 1 : 0;
+        /* Explicit process opt-in (NVMTL_BACKEND=native + allow_system_iokit): the production adapter
+         * requires the system IOKit table to be enabled before any PhxBringup open/borrow call. */
+        if (use_system && allow_system_iokit) nvmtl_phx_iokit_system_set_enabled(1);
     }
 
-    if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED) {
-        /* Never open a second N48N client: borrow the one RADV already adopted. */
-        if (!nvmtl_ss_connection) return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
-        borrowed_conn = nvmtl_ss_connection();
-        if (borrowed_conn == 0ull) return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
-    }
-    if (source != NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT && borrowed_conn == 0ull)
-        return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
-
-    /* Release session/encoder metadata bound to the previous bus, but keep the previous transport
-     * alive until configure_transport_raw() has destroyed the old bus (that destroy frees the old
-     * bus's BOs through the old transport's bo_free). */
-    nvmtl_native_bus_objc_sessions_reset();
-    pthread_mutex_lock(&g_objc_wire_lock);
-    nvmtl_phx_transport *old_tr = g_objc_phx_tr;
-    g_objc_phx_tr = NULL;
-    g_objc_phx_source = (int)NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE;
-    pthread_mutex_unlock(&g_objc_wire_lock);
-
-    /* Create the transport and configure the bus without holding the wire mutex: the bus bridge lock
-     * is acquired by configure_transport_raw(), and the teardown hook takes these locks in the
-     * opposite order (bus lock -> wire lock). */
     nvmtl_phx_transport *tr = NULL;
     nvmtl_native_status tst;
-    if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT) {
+    if (mock && !create_owned) {
         tst = nvmtl_phx_transport_create_borrowed_with_ops(&cfg, va_low_base_override, &tr);
+    } else if (create_owned) {
+        tst = nvmtl_phx_transport_create(&cfg, &tr);
     } else {
-        tst = nvmtl_phx_transport_create_borrowed(borrowed_conn, va_low_base_override,
-                                                  allow_system_iokit, &tr);
+        tst = nvmtl_phx_transport_create_borrowed(conn, va_low_base_override,
+                                                  use_system ? allow_system_iokit : 0, &tr);
     }
     if (tst != NVMTL_NATIVE_OK || !tr) {
-        nvmtl_phx_transport_destroy(old_tr);
-        pthread_mutex_lock(&g_objc_wire_lock);
-        g_objc_transport_failures++;
-        pthread_mutex_unlock(&g_objc_wire_lock);
+        /* Fail closed: leave any previous working bus/transport untouched (or none on first init). */
+        objc_wire_note_failure();
+        pthread_mutex_unlock(&g_objc_wire_init_lock);
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
     }
 
     nvmtl_native_transport_ops ops = nvmtl_phx_transport_ops(tr);
+    /* Release session/encoder metadata bound to the previous bus. The previous transport stays alive
+     * until configure_transport_raw() has built the new bus and destroyed the old bus (which frees
+     * the old bus's BOs through the old transport's bo_free). */
+    nvmtl_native_bus_objc_sessions_reset();
     const nvmtl_native_bus_objc_status cst =
         nvmtl_native_bus_objc_configure_transport_raw(&ops, sizeof(ops));
-    nvmtl_phx_transport_destroy(old_tr);
     if (cst != NVMTL_NATIVE_BUS_OBJC_STATUS_OK) {
         nvmtl_phx_transport_destroy(tr);
-        pthread_mutex_lock(&g_objc_wire_lock);
-        g_objc_transport_failures++;
-        pthread_mutex_unlock(&g_objc_wire_lock);
+        objc_wire_note_failure();
+        pthread_mutex_unlock(&g_objc_wire_init_lock);
         return cst;
     }
+    nvmtl_phx_transport *old_tr = NULL;
     pthread_mutex_lock(&g_objc_wire_lock);
+    old_tr = g_objc_phx_tr;
     g_objc_phx_tr = tr;
-    g_objc_phx_source = (int)source;
+    g_objc_phx_source = (int)resolved;
     pthread_mutex_unlock(&g_objc_wire_lock);
+    /* The previous bus was destroyed by configure_transport_raw() before it returned OK, so the
+     * previous transport can be released only now without leaving dangling ops in a live bus. */
+    nvmtl_phx_transport_destroy(old_tr);
+    pthread_mutex_unlock(&g_objc_wire_init_lock);
     return NVMTL_NATIVE_BUS_OBJC_STATUS_OK;
 }
 

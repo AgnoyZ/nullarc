@@ -61,6 +61,8 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                 "Metal",
                 "-framework",
                 "Foundation",
+                "-framework",
+                "IOSurface",
                 str(PROBE_SRC),
                 "-o",
                 str(cls.binary),
@@ -79,6 +81,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn("SPDX-License-Identifier: MIT", src)
         self.assertIn("#import <Metal/Metal.h>", src)
         self.assertIn("#import <Foundation/Foundation.h>", src)
+        self.assertIn("#import <IOSurface/IOSurface.h>", src)
 
         # Synthetic MSL 3D shaders and scene identifiers.
         self.assertIn('kVertexShader  = "g2_vbo_vs"', src)
@@ -93,6 +96,14 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn('kSceneTexturedQuad  = "textured_quad"', src)
         self.assertIn('kSceneMsaaResolve   = "msaa4x_resolve"', src)
         self.assertIn('kSceneMultipass     = "multipass_two_pass"', src)
+        self.assertIn('kSceneIosurfaceVbo  = "iosurface_vbo_triangle"', src)
+        self.assertIn('kSceneIosurfaceLoad = "iosurface_textured_load"', src)
+        self.assertIn("IOSurfaceCreate", src)
+        self.assertIn("make_probe_iosurface", src)
+        self.assertIn("newTextureWithDescriptor:td iosurface:surf plane:0", src)
+        self.assertIn("IOSurfaceLock", src)
+        self.assertIn("run_scene_iosurface_vbo", src)
+        self.assertIn("run_scene_iosurface_load", src)
         self.assertIn("fragment float4 g2_textured_fs", src)
         self.assertIn("texture2d<float> tex [[texture(0)]]", src)
         self.assertIn("sampler samp [[sampler(0)]]", src)
@@ -160,6 +171,8 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
             "NVMTL_RENDER_G2",
             "NVMTL_RENDER_G2_ENABLE",
             "NVMTL_AIR_GRAPHICS_COMPILER",
+            "NVMTL_RENDER_PRESENT",
+            "NVMTL_RENDER_SHADOW_DIFF",
         ):
             self.assertIn(key, src)
         for token in (
@@ -228,6 +241,8 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "scene=multipass_two_pass", "passes=2", "encoders=2",
                              "multipass=NVMTL_RENDER_MULTIPASS=1",
                              "present=NVMTL_RENDER_PRESENT=1",
+                             "scene=iosurface_vbo_triangle", "scene=iosurface_textured_load",
+                             "iosurface=BGRA", "shadow_diff_target=nonzero_color0_va",
                              "target=64x64", "pixels=4096"]),
             (["--self-test"], ["MODE=self-test", "gpu_calls=0", "state=ok", "checks="]),
             (["--validate-source"], ["MODE=validate-source", "gpu_calls=0", "state=ok"]),

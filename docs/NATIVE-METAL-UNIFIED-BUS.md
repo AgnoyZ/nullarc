@@ -154,26 +154,31 @@ module `nvmtl_native_metal_bus_objc.c` (registered in `src/nmplugin/build.sh`).
   after successful device bring-up; `-dealloc` calls
   `nvmtl_native_bus_objc_device_dealloc()`. The bus, configured transport, and
   bridge state are destroyed when the last device reference is released.
-- **Production transport wiring (`NVMTL_BACKEND=native` only):**
+- **Production transport wiring (`NVMTL_BACKEND=native` only, Wave 8A / W8-N1):**
   - `nvmtl_native_bus_objc_production_wire()` borrows the already-open
     PhxBringup `'N48N'` connection that RADV adopted (`nvmtl_ss_connection()`),
-    or an explicitly supplied connection (`EXPLICIT_BORROWED`), or an injected
-    offline `nvmtl_phx_iokit_ops` vtable (`MOCK_IOKIT`). It creates the
-    borrowed transport with `nvmtl_phx_transport_create_borrowed()` /
-    `nvmtl_phx_transport_create_borrowed_with_ops()` (ABI 1.12 / build 36
-    handshake + QUERYINFO validation), obtains `nvmtl_phx_transport_ops()`, and
-    configures it into the unified bus via
+    uses an explicitly supplied connection (`EXPLICIT_BORROWED`), opens a cleanly
+    owned transport (`OWNED_SYSTEM`, contexts + connection closed on teardown)
+    when RADV has no adopted connection, or injects an offline
+    `nvmtl_phx_iokit_ops` vtable (`MOCK_IOKIT` borrowed / `OWNED_MOCK_IOKIT`).
+    It validates the ABI 1.12 / build 36 handshake + QUERYINFO, obtains
+    `nvmtl_phx_transport_ops()`, and configures the unified bus through
     `nvmtl_native_bus_objc_configure_transport_raw()`.
-  - It never opens a second `'N48N'` client on the RADV-borrowed path and never
-    runs when `NVMTL_BACKEND` is unset/`radv` (zero IOKit calls, zero BOs, zero
-    transport allocation).
-  - Any failure (no adopted connection, handshake/ABI drift, incomplete vtable,
-    BO allocation failure) fails closed back to RADV, increments
-    `transport_failures` in `nvmtl_native_bus_objc_diag`, and leaves
-    `transport_source = NONE` with no bus active.
+  - System IOKit is used only after the explicit `allow_system_iokit` opt-in
+    (`NVMTLDevice` passes `1`; disabled/default processes return before any
+    transport work). Borrowed transports never close RADV's connection; owned
+    transports allocate both queue contexts and close their own connection once.
+    The wire lifecycle is serialized by an init mutex, and a failed re-wire
+    leaves the previous bus/transport intact.
+  - Any failure (no permitted transport, kernel open failure, handshake/ABI drift,
+    incomplete vtable, BO allocation failure) fails closed back to RADV,
+    increments `transport_failures` in `nvmtl_native_bus_objc_diag`, and leaves
+    `bus_created=0` with `transport_source = NONE` and no bus active. Diagnostics
+    and session counters restart per device lifetime on teardown.
   - Teardown is installed as a hook on the pure-C11 bus core so the bus module
-    stays transport-free: the bus is destroyed first, then the borrowed
-    transport releases every borrowed BO without closing RADV's connection.
+    stays transport-free: the bus is destroyed before the owned/borrowed
+    transport, then the transport releases every still-live BO (and closes its
+    own connection/contexts only when owned).
 - **Transport configuration:** `nvmtl_native_bus_objc_configure_transport_raw()`
   accepts a size-checked copy of `nvmtl_native_transport_ops` (queried via
   `nvmtl_native_bus_objc_transport_ops_size()`) and validates all eight
