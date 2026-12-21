@@ -3453,7 +3453,7 @@ $(TEST_BIN_DIR)/test_ws_schedule_after_writes: tests/test_ws_schedule_after_writ
 test-ws-schedule-after-writes: $(TEST_BIN_DIR)/test_ws_schedule_after_writes
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_ws_schedule_after_writes
 
-# RC2: surface-keep caps, unique (sid,plane) byte accounting, LRU eviction, telemetry formatting.
+# RC2 + Item 229: surface-keep caps, process-scoped defaults, per-root byte accounting, LRU eviction, telemetry formatting.
 $(TEST_BIN_DIR)/test_nmplugin_surface_keep: tests/test_nmplugin_surface_keep.c \
         src/nmplugin/nvmtl_surface_keep.h src/nmplugin/nvmtl_ws_hotpath.h \
         src/nmplugin/nvmtl_ws_hotpath.c Makefile | $(TEST_BIN_DIR)

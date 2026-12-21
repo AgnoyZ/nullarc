@@ -256,7 +256,7 @@ unsigned nvmtl_ws_hotpath_stats_interval_ms(const char *value) {
 }
 
 int nvmtl_ws_hotpath_stats_format(const nvmtl_ws_hotpath_stats *st,
-                                  uint64_t keep_entries, uint64_t keep_unique_bytes,
+                                  uint64_t keep_entries, uint64_t keep_bytes,
                                   uint64_t keep_evictions, char *out, size_t cap) {
     if (!out || cap == 0) return 0;
     nvmtl_ws_hotpath_stats zero;
@@ -264,12 +264,12 @@ int nvmtl_ws_hotpath_stats_format(const nvmtl_ws_hotpath_stats *st,
     const int n = snprintf(
         out, cap,
         "ws-hotpath: lookups=%llu hits=%llu misses=%llu evictions=%llu stale=%llu "
-        "epoch_flushes=%llu aliases=%llu keep_entries=%llu keep_unique_bytes=%llu keep_evictions=%llu",
+        "epoch_flushes=%llu aliases=%llu keep_entries=%llu keep_bytes=%llu keep_evictions=%llu",
         (unsigned long long)st->surf_lookups, (unsigned long long)st->surf_hits,
         (unsigned long long)st->surf_misses, (unsigned long long)st->surf_evictions,
         (unsigned long long)st->surf_stale_rejects, (unsigned long long)st->surf_epoch_flushes,
         (unsigned long long)st->surf_identity_aliases, (unsigned long long)keep_entries,
-        (unsigned long long)keep_unique_bytes, (unsigned long long)keep_evictions);
+        (unsigned long long)keep_bytes, (unsigned long long)keep_evictions);
     return (n > 0 && (size_t)n < cap) ? 1 : 0;
 }
 
