@@ -4020,7 +4020,37 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         g2pd.has_tessellation = (p->_p.tess != 0u) ? 1 : 0;
         g2pd.has_fbfetch = (p->_p.fetch_mask != 0u) ? 1 : 0;
         g2pd.has_storage_write = (p->_p.stex_hi[1] != 0u) ? 1 : 0;
-        g2pd.has_vertex_descriptor = (p->_p.vin_mask != 0u) ? 1 : 0;
+        /* Wave 10 W10-NM1: bounded MTLVertexDescriptor capture ([[stage_in]]). */
+        MTLVertexDescriptor *g2vd = g2rpd ? g2rpd.vertexDescriptor : nil;
+        g2pd.vertex_attr_count = 0u;
+        g2pd.vertex_layout_count = 0u;
+        if (g2vd) {
+            for (NSUInteger a = 0u; a < 31u && g2pd.vertex_attr_count < NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS; a++) {
+                MTLVertexAttributeDescriptor *ad = g2vd.attributes[a];
+                if (!ad || ad.format == MTLVertexFormatInvalid) continue;
+                nvmtl_g2_runtime_vertex_attr *ga = &g2pd.vertex_attrs[g2pd.vertex_attr_count++];
+                ga->attribute_index = (uint32_t)a;
+                ga->buffer_index = (uint32_t)ad.bufferIndex;
+                ga->format = (uint32_t)ad.format;
+                ga->offset = (uint32_t)ad.offset;
+            }
+            for (NSUInteger b = 0u; b < NVMTL_G2_MAX_BUFFER_SLOTS; b++) {
+                BOOL used = NO;
+                for (uint32_t ai = 0u; ai < g2pd.vertex_attr_count; ai++)
+                    if (g2pd.vertex_attrs[ai].buffer_index == (uint32_t)b) { used = YES; break; }
+                if (!used) continue;
+                MTLVertexBufferLayoutDescriptor *ld = g2vd.layouts[b];
+                if (!ld) continue;
+                nvmtl_g2_runtime_vertex_layout *ly = &g2pd.vertex_layouts[b];
+                ly->present = 1u;
+                ly->stride_dynamic = (ld.stride == MTLBufferLayoutStrideDynamic) ? 1u : 0u;
+                ly->stride_bytes = ly->stride_dynamic ? 0u : (uint32_t)ld.stride;
+                ly->step_function = (uint32_t)ld.stepFunction;
+                ly->step_rate = (uint32_t)ld.stepRate;
+                g2pd.vertex_layout_count++;
+            }
+        }
+        g2pd.has_vertex_descriptor = (g2pd.vertex_attr_count > 0u) ? 1 : 0;
         NVMTLFunction *g2vf = p->_linkedVert ?: (NVMTLFunction *)p->_descriptor.vertexFunction;
         NVMTLFunction *g2ff = p->_linkedFrag ?: (NVMTLFunction *)p->_descriptor.fragmentFunction;
         const char *g2vair = ([g2vf isKindOfClass:[NVMTLFunction class]] && g2vf->_air.length) ? g2vf->_air.UTF8String : NULL;
@@ -4173,6 +4203,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nb->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
     }
     if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
+    /* Wave 10 W10-NM1: give a setBytes ring/scratch buffer a native VMID-B backing so G2 can bind it. */
+    if (_g2Cap && !nb->_nativeBuf && nb->_b.map)
+        nb->_nativeBuf = nvmtl_vk_native_buf_create(NULL, nb->_b.map, nb->_b.size);
     if (nvmtl_vk_bind_buffer(&_cb->_c, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
     nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
     if (!ring) {

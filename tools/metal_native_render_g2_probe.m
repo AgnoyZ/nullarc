@@ -81,7 +81,11 @@ static const char *const kSceneMsaaResolve   = "msaa4x_resolve";
 static const char *const kSceneMultipass     = "multipass_two_pass";
 static const char *const kSceneIosurfaceVbo  = "iosurface_vbo_triangle";
 static const char *const kSceneIosurfaceLoad = "iosurface_textured_load";
+static const char *const kSceneMultiPipeline   = "multi_pipeline_state";
+static const char *const kSceneVertexDescriptor = "vertex_descriptor_stage_in";
 static const char *const kTexturedShader     = "g2_textured_fs";
+static const char *const kStageInShader      = "g2_stage_in_vs";
+static const char *const kPremulShader       = "g2_premul_fs";
 
 enum {
     PROBE_SCENE_VBO_TRIANGLE = 0,
@@ -95,7 +99,9 @@ enum {
     PROBE_SCENE_MSAA4X_RESOLVE = 8,
     PROBE_SCENE_MULTIPASS = 9,
     PROBE_SCENE_IOSURFACE_VBO = 10,
-    PROBE_SCENE_IOSURFACE_LOAD = 11
+    PROBE_SCENE_IOSURFACE_LOAD = 11,
+    PROBE_SCENE_MULTI_PIPELINE = 12,
+    PROBE_SCENE_VERTEX_DESCRIPTOR = 13
 };
 
 /* 48-byte synthetic vertex layout: clip-space position + two RGBA colors (MRT0/MRT1). */
@@ -153,6 +159,24 @@ static NSString *const kProbeShaderSource =
      "                               texture2d<float> tex [[texture(0)]],\n"
      "                               sampler samp [[sampler(0)]]) {\n"
      "    return tex.sample(samp, in.uv);\n"
+     "}\n"
+     "\n"
+     "struct G2StageInVertex {\n"
+     "    float3 pos [[attribute(0)]];\n"
+     "    uchar4 color [[attribute(1)]];\n"
+     "};\n"
+     "\n"
+     "vertex G2VSOut g2_stage_in_vs(G2StageInVertex in [[stage_in]]) {\n"
+     "    G2VSOut out;\n"
+     "    out.position = float4(in.pos, 1.0);\n"
+     "    out.c0 = float4(in.color) / 255.0;\n"
+     "    out.c1 = out.c0;\n"
+     "    out.uv = in.pos.xy * 0.5 + 0.5;\n"
+     "    return out;\n"
+     "}\n"
+     "\n"
+     "fragment float4 g2_premul_fs(G2VSOut in [[stage_in]]) {\n"
+     "    return in.c0;\n"
      "}\n";
 
 static const char *env_or_unset(const char *name)
@@ -262,6 +286,13 @@ static void print_dry_run(void)
            "load=Load texture=linear_sample target=%ux%u pixels=%u shadow_diff_seed=load_action "
            "expected=iosurface_bgra_191_128_64_255 exact_required=1\n",
            kSceneIosurfaceLoad, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s passes=1 pipeline_switches=1 state_switches=2 "
+           "format=RGBA8Unorm target=%ux%u pixels=%u draw0=opaque draw1=premul_alpha exact_required=1\n",
+           kSceneMultiPipeline, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s vertex_descriptor=1 layout=interleaved stride=16 "
+           "attrs=float3_pos+uchar4_normalized_color step=per_vertex step_rate=1 format=RGBA8Unorm "
+           "target=%ux%u pixels=%u expected=rgba_64_128_191_255 exact_required=1\n",
+           kSceneVertexDescriptor, kStageInShader, kPremulShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
            "NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe NVMTL_RENDER_G2=1 "
            "NVMTL_AIR_GRAPHICS_COMPILER=nir kill_switch=NVMTL_NO_NATIVE_RENDER=1 "
@@ -322,6 +353,10 @@ static void expected_pixel(int kind, uint32_t x, uint32_t y, uint8_t want[4])
     case PROBE_SCENE_IOSURFACE_LOAD:
         /* BGRA8 IOSurface target byte order for RGB (0.25, 0.50, 0.75). */
         want[0] = 191u; want[1] = 128u; want[2] = 64u; want[3] = 255u;
+        break;
+    case PROBE_SCENE_MULTI_PIPELINE:
+    case PROBE_SCENE_VERTEX_DESCRIPTOR:
+        want[0] = 64u; want[1] = 128u; want[2] = 191u; want[3] = 255u;
         break;
     case PROBE_SCENE_FAILCLOSED_D16:
     default:
@@ -1249,7 +1284,7 @@ static int run_self_test(void)
         printf("metal_native_render_g2_probe: MODE=self-test gpu_calls=0 state=fail error=nomem\n");
         return 1;
     }
-    for (int kind = PROBE_SCENE_VBO_TRIANGLE; kind <= PROBE_SCENE_IOSURFACE_LOAD; kind++) {
+    for (int kind = PROBE_SCENE_VBO_TRIANGLE; kind <= PROBE_SCENE_VERTEX_DESCRIPTOR; kind++) {
         for (uint32_t y = 0; y < PROBE_DIM; y++) {
             for (uint32_t x = 0; x < PROBE_DIM; x++) {
                 uint8_t want[4];
@@ -1309,7 +1344,9 @@ static int run_self_test(void)
         "texture2d<float> tex [[texture(0)]]", "sampler samp [[sampler(0)]]",
         "tex.sample(samp, in.uv)", "float2 uv;",
         "[[vertex_id]]", "[[stage_in]]",
-        "[[buffer(0)]]", "[[color(0)]]", "[[color(1)]]"
+        "[[buffer(0)]]", "[[color(0)]]", "[[color(1)]]",
+        "struct G2StageInVertex", "float3 pos [[attribute(0)]]",
+        "uchar4 color [[attribute(1)]]", "g2_stage_in_vs", "g2_premul_fs"
     };
     for (size_t i = 0; i < sizeof required / sizeof required[0]; i++) {
         checks++;
@@ -1330,7 +1367,8 @@ static int run_validate_source(void)
         "struct G2VSOut", "struct G2FSOut", "[[vertex_id]]", "[[stage_in]]",
         "[[buffer(0)]]", "[[color(0)]]", "[[color(1)]]", "float4 pos",
         "float4 c0", "float4 c1", "texture2d<float>", "sampler", "float2 uv",
-        "tex.sample(samp, in.uv)"
+        "tex.sample(samp, in.uv)", "struct G2StageInVertex", "g2_stage_in_vs", "g2_premul_fs",
+        "uchar4 color [[attribute(1)]]"
     };
     int missing = 0;
     for (size_t i = 0; i < sizeof required / sizeof required[0]; i++) {
