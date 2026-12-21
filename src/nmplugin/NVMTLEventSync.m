@@ -825,6 +825,10 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     nvmtl_ws_gputime(_legacyKernelStart, deviceStart, deviceEnd, _legacyKernelEnd);
     _cbError = error; _cbstatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
     _executionDone = YES;
+    /* Item 210/Issue #63: wake waitUntilScheduled/waitUntilCompleted here,
+     * before the callbacks run.  A bounded fence give-up now reaches this
+     * transition; without the broadcast a waiter could sleep through it. */
+    [_completionCondition broadcast];
     [_completionCondition unlock];
     [_parts removeAllObjects];
     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
@@ -1166,31 +1170,51 @@ static void nvmtl_gsub_ahead_pass1(void) {
 }
 @end
 
+static uint64_t nvmtl_pump_generation;
+/* Synchronous pump.  Like the async worker, it must NEVER hold
+ * @synchronized([NVMTLCommandBuffer class]) across -[cb nvmtlAdvancePart]:
+ * that call can block in nvmtl_vk_submit_finish (now bounded, but still up to
+ * the give-up), and every commit/enqueue/dealloc on another thread needs the
+ * same lock.  Work out the batch and eligibility under the lock, advance
+ * outside it, then reacquire to retire the command buffer.  The generation
+ * counter catches a commit that arrived while the lock was dropped. */
 static void nvmtl_pump_buffers_sync(void) {
+    uint64_t gen;
     @synchronized ([NVMTLCommandBuffer class]) {
+        ++nvmtl_pump_generation;
+        gen = nvmtl_pump_generation;
         if (nvmtl_pumping) return;
         nvmtl_pumping = YES;
-        BOOL progress;
-        do {
-            progress = NO;
-            for (NVMTLCommandBuffer *cb in [nvmtl_pending_buffers copy]) {
+    }
+    for (;;) {
+        NSArray *batch;
+        @synchronized ([NVMTLCommandBuffer class]) { batch = [nvmtl_pending_buffers copy]; }
+        BOOL progress = NO;
+        for (NVMTLCommandBuffer *cb in batch) {
+            BOOL eligible;
+            @synchronized ([NVMTLCommandBuffer class]) {
                 NSMutableArray *reservations = cb->_queue->_reservations;
                 while (reservations.count && !((NVMTLQueueReservation *)reservations.firstObject)->buffer)
                     [reservations removeObjectAtIndex:0];
-                if (reservations.firstObject != cb->_reservation) continue;
-                if ([cb nvmtlAdvancePart]) progress = YES;
+                eligible = reservations.firstObject == cb->_reservation;
+            }
+            if (!eligible) continue;
+            if ([cb nvmtlAdvancePart]) progress = YES;
+            @synchronized ([NVMTLCommandBuffer class]) {
                 if (cb->_executionDone) {
                     [cb nvmtlReleaseReservation];
                     [nvmtl_pending_buffers removeObjectIdenticalTo:cb];
                     [cb nvmtlFinishCallbacks];
                 }
             }
-        } while (progress);
-        nvmtl_pumping = NO;
+        }
+        @synchronized ([NVMTLCommandBuffer class]) {
+            if (!progress && gen == nvmtl_pump_generation) { nvmtl_pumping = NO; return; }
+            gen = nvmtl_pump_generation;
+        }
     }
 }
 
-static uint64_t nvmtl_pump_generation;
 static BOOL nvmtl_commit_ahead_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_COMMIT_AHEAD"); on = !(e && e[0] == '0');

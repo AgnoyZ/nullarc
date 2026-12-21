@@ -84,6 +84,7 @@ static int nvmtl_sample_payload_abi(id value) {
 #define NVLOG_SITES    256
 #define NVLOG_VERBATIM 8
 #define NVLOG_EVERY    4096
+#include "nvmtl_nvlog_safe.h"   /* Item 210 / Issue #57: <=512 B nvlog stack fast path */
 static struct { const char *fmt; uint64_t n; } g_nvlog_sites[NVLOG_SITES];
 static pthread_mutex_t g_nvlog_lock = PTHREAD_MUTEX_INITIALIZER;
 static int nvlog_dropped(const char *fmt, uint64_t *rep) {
@@ -120,16 +121,7 @@ const char *nvmtl_log_path(void) {
 }
 void nvlog(const char *fmt, ...) {
     uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
-    char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
-    char t[640];
-    if (rep) snprintf(t, sizeof t, "%s   [logged %llu times now]", b, (unsigned long long)rep);
-    else     snprintf(t, sizeof t, "%s", b);
-#if NVMTL_RELEASE
-    if (nvmtl_log_failure(t)) syslog(LOG_ERR, "NullMoth: %s", t);
-#else
-    syslog(LOG_NOTICE, "NVMTL: %s", t);
-    FILE *f = nvmtl_safe_fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
-#endif
+    NVMTL_NVLOG_BODY;
 }
 
 #define NVMTL_OOM_STREAK      32
