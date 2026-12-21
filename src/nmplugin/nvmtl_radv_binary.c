@@ -235,6 +235,16 @@ void nvmtl_radv_decode_abi(const nvmtl_radv_shader *s, nvmtl_radv_abi *out)
     out->cs_state_sgpr_idx = -1;
     if (s->binary && s->binary_bytes >= NVMTL_RADV_USERDATA_LOCATIONS_OFFSET + 2u) {
         out->have_userdata_locations = 1;
+        /* The inline push-constant mask lives in radv_shader_info before the userdata table. Only read it
+         * once the blob is proven long enough to carry radv_shader_info + radv_userdata_locations: a
+         * minimal synthetic blob can end before 0x70 with unrelated bytes at 0x48. */
+        if (s->binary_bytes >= NVMTL_RADV_INLINE_PC_MASK_OFFSET + 8u) {
+            uint64_t mask = 0;
+            for (unsigned b = 0; b < 8u; b++)
+                mask |= (uint64_t)s->binary[NVMTL_RADV_INLINE_PC_MASK_OFFSET + b] << (8u * b);
+            out->inline_push_constant_mask = mask;
+            out->have_inline_pc_mask = 1;
+        }
         int8_t sidx = (int8_t)s->binary[NVMTL_RADV_USERDATA_LOCATIONS_OFFSET];
         out->set0_sgpr_idx = (int32_t)sidx;
         out->set0_num_sgprs = s->binary[NVMTL_RADV_USERDATA_LOCATIONS_OFFSET + 1u];

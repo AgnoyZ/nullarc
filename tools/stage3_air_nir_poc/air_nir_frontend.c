@@ -1689,6 +1689,29 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
       }
       return full_comps == 1 ? lanes[0] : nir_vec(&f->b, lanes, full_comps);
    }
+   case AIR_ARG_PATCH_ID: {
+      /* Phase 17: post-tessellation VS patch index. One 32-bit USER_DATA word (or one 4-byte table slot in
+       * overflow mode), exactly the AIR by-value argument; the runtime loader stays fail-closed on air.patch. */
+      nir_def *w = sh->uses_arg_buffer
+                      ? load_arg_buf_entry(f, m->arg_buf_off, 32)
+                      : ac_nir_load_arg(&f->b, &sh->args, sh->patch_id_arg);
+      return bits == 32 || bits == 0 ? w : nir_u2uN(&f->b, w, bits);
+   }
+   case AIR_ARG_POSITION_IN_PATCH: {
+      /* Phase 17: post-tessellation VS in-patch coordinate (float2). Both 32-bit lanes are live arithmetic
+       * inputs; collapsing them to one word with a zero high lane would silently miscompile the basis weights. */
+      nir_def *lo, *hi;
+      if (sh->uses_arg_buffer) {
+         lo = load_arg_buf_entry(f, m->arg_buf_off, 32);
+         hi = load_arg_buf_entry(f, m->arg_buf_off + 4u, 32);
+      } else {
+         nir_def *words = ac_nir_load_arg(&f->b, &sh->args, sh->patch_pos_arg);
+         lo = nir_channel(&f->b, words, 0);
+         hi = nir_channel(&f->b, words, 1);
+      }
+      nir_def *lanes[2] = { lo, hi };
+      return nir_vec(&f->b, lanes, 2);
+   }
    case AIR_ARG_TEXTURE_UNUSED:
       /* A texture/sampler descriptor marked !"air.arg_unused" has no binding slot; if the body still names
        * it, that would silently read a wrong descriptor, so fail closed rather than guess. */
@@ -9529,8 +9552,9 @@ read_kernel_metadata(air_parser *p)
     *   !0 = !{ptr @fn, !outputs, !inputs [, !patch_info]}
     * Child 0 is the output list (empty !{} for compute, output descriptors for VS/PS);
     * Child 1 is the input/argument list (each entry starts with `i32 <arg_idx>`).
-    * Child 2 (if present on VS with !"air.patch") marks a tessellation post-tessellation vertex shader,
-    * which we fail closed on in Phase 9. */
+    * Child 2 (if present on VS with !"air.patch") describes a post-tessellation vertex shader. Phase 17 lowers
+    * it as a Wave32 NGG-VS with the patch id / in-patch coordinate passed as explicit USER_DATA arguments; the
+    * runtime loader still refuses air.patch fail-closed. */
    unsigned child_idx = 0;
    unsigned next_vs_var = 0;
    unsigned next_vs_clip = 0;
@@ -9551,9 +9575,11 @@ read_kernel_metadata(air_parser *p)
       if (!child)
          continue;
 
-      /* Tessellation patch vertex shaders carry !"air.patch" on their 3rd child node: fail closed. */
+      /* Phase 17: a post-tessellation vertex shader carries !"air.patch" on its 3rd child node. It is not an
+       * input list and must not be scanned as one; the patch inputs themselves arrive as normal vertex arguments
+       * (air.patch_id / air.position_in_patch). */
       if (p->stage == AIR_NIR_STAGE_VERTEX && md_has_key(child, "air.patch"))
-         return unsupported(p, "tessellation patch vertex shaders (air.patch) are not supported");
+         continue;
 
       const char *c = child;
       while (*c && isspace((unsigned char)*c))
@@ -9725,6 +9751,13 @@ read_kernel_metadata(air_parser *p)
                return unsupported(p, "vertex input attribute location %ld is out of range (0..31)", loc);
             m->kind = AIR_ARG_VERTEX_INPUT;
             m->input_location = (unsigned)loc;
+         } else if (p->stage == AIR_NIR_STAGE_VERTEX && md_has_key(anode, "air.patch_id")) {
+            /* Phase 17: post-tessellation VS patch index, one 32-bit USER_DATA word. */
+            m->kind = AIR_ARG_PATCH_ID;
+         } else if (p->stage == AIR_NIR_STAGE_VERTEX && md_has_key(anode, "air.position_in_patch")) {
+            /* Phase 17: post-tessellation VS in-patch float2 coordinate, two 32-bit USER_DATA words. The type
+             * name is populated below, so the float2/uint2 check runs in the argument layout step. */
+            m->kind = AIR_ARG_POSITION_IN_PATCH;
          } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has_key(anode, "air.position")) {
             m->kind = AIR_ARG_FRAG_POSITION;
          } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has_key(anode, "air.front_facing")) {
@@ -12751,18 +12784,28 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     *   - System SGPR: prim_mask (required by ac_nir_lower_fs_input_loads & PS prolog).
     *   - System VGPRs: full PS VGPR set compacted via ac_compact_ps_vgpr_args(&sh->args, sh->ps_input_ena). */
    {
-      unsigned nb = 0, ns = 0;
+      unsigned nb = 0, ns = 0;   /* ns: scalar-equivalent USER_DATA words (Phase 17 patch inputs counted by width) */
       bool need_nwg = false, need_tex = false;
       for (unsigned i = 0; i < sh->num_arg_meta; i++) {
-         if (sh->arg_meta[i].kind == AIR_ARG_BUFFER || sh->arg_meta[i].kind == AIR_ARG_TEXTURE_ARRAY_REF)
+         const air_arg_meta *m = &sh->arg_meta[i];
+         if (m->kind == AIR_ARG_BUFFER || m->kind == AIR_ARG_TEXTURE_ARRAY_REF)
             nb++;
-         else if (sh->arg_meta[i].kind == AIR_ARG_SCALAR)
-            ns++;
-         else if (sh->arg_meta[i].kind == AIR_ARG_NUM_TGS_IN_GRID ||
-                  sh->arg_meta[i].kind == AIR_ARG_THREADS_PER_GRID)
+         else if (m->kind == AIR_ARG_SCALAR || m->kind == AIR_ARG_PATCH_ID)
+            ns += 1u;
+         else if (m->kind == AIR_ARG_POSITION_IN_PATCH) {
+            if (air_nir_arg_type_components(m) != 2u || arg_type_bits(m) != 32u) {
+               air_nir_err(err, err_len,
+                           "air_nir_compile_text: air.position_in_patch argument '%s' must be float2/uint2",
+                           m->arg_name);
+               free(sh);
+               return AIR_NIR_ERR_UNSUPPORTED;
+            }
+            ns += 2u;
+         } else if (m->kind == AIR_ARG_NUM_TGS_IN_GRID ||
+                  m->kind == AIR_ARG_THREADS_PER_GRID)
             need_nwg = true;
-         else if (sh->arg_meta[i].kind == AIR_ARG_TEXTURE_2D ||
-                  sh->arg_meta[i].kind == AIR_ARG_SAMPLER)
+         else if (m->kind == AIR_ARG_TEXTURE_2D ||
+                  m->kind == AIR_ARG_SAMPLER)
             need_tex = true;
       }
       const unsigned extra_ud = (need_tex ? 2u : 0u) + (need_nwg ? 3u : 0u) +
@@ -12793,11 +12836,16 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                m->arg_buf_off = off;
                sh->arg_buffer_slots[nslots++] = (air_nir_arg_slot){AIR_NIR_ARG_SLOT_BUFFER, bslot++, off, 8};
                off += 8;
-            } else if (m->kind == AIR_ARG_SCALAR) {
+            } else if (m->kind == AIR_ARG_SCALAR || m->kind == AIR_ARG_PATCH_ID) {
                off = (off + 3) & ~3u;
                m->arg_buf_off = off;
                sh->arg_buffer_slots[nslots++] = (air_nir_arg_slot){AIR_NIR_ARG_SLOT_SCALAR, sslot++, off, 4};
                off += 4;
+            } else if (m->kind == AIR_ARG_POSITION_IN_PATCH) {
+               off = (off + 3) & ~3u;
+               m->arg_buf_off = off;
+               sh->arg_buffer_slots[nslots++] = (air_nir_arg_slot){AIR_NIR_ARG_SLOT_SCALAR, sslot++, off, 8};
+               off += 8;
             }
             if (off > AIR_NIR_ARG_BUFFER_MAX_BYTES) {
                air_nir_err(err, err_len, "air_nir_compile_text: the %u buffer words plus %u scalars exceed the "
@@ -12863,6 +12911,27 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          } else {
             ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->scalar_arg[sh->num_scalars]);
             sh->num_scalars++;
+            sh->num_scalar_words += 1u;
+         }
+         break;
+      case AIR_ARG_PATCH_ID:
+         if (sh->uses_arg_buffer) {
+            sh->num_scalars++;
+         } else {
+            ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->patch_id_arg);
+            sh->vs_has_patch_id = true;
+            sh->num_scalars++;
+            sh->num_scalar_words += 1u;
+         }
+         break;
+      case AIR_ARG_POSITION_IN_PATCH:
+         if (sh->uses_arg_buffer) {
+            sh->num_scalars++;
+         } else {
+            ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->patch_pos_arg);
+            sh->vs_has_pos_in_patch = true;
+            sh->num_scalars++;
+            sh->num_scalar_words += 2u;
          }
          break;
       case AIR_ARG_THREADS_PER_TG: sh->has_tg_size = true; break;
@@ -12970,7 +13039,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       if (sh->has_num_workgroups)
          sh->num_user_sgprs += 3;
    } else {
-      sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalars +
+      sh->num_user_sgprs = sh->num_buffers * 2 + sh->num_scalar_words +
                            (sh->has_textures ? 2 : 0) +
                            (sh->vs_has_attr_ring ? 4 : 0) +
                            (sh->vs_has_vertex_inputs ? 2 : 0) +

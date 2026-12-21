@@ -283,7 +283,10 @@ class Phase12ContractTests(unittest.TestCase):
             'md_has_key(anode, "air.imageblock")',
             "argument %ld is a non-2D AIR texture, which is not yet supported",
             "fragment render target 1 without render target 0 with discard is not supported",
-            "tessellation patch vertex shaders (air.patch) are not supported",
+            # Phase 17 lowered post-tessellation vertex shaders (air.patch) with explicit patch inputs; the
+            # runtime loader still keeps air.patch fail-closed before dlopen.
+            "AIR_ARG_PATCH_ID",
+            "AIR_ARG_POSITION_IN_PATCH",
         ):
             self.assertIn(needle, fe, needle)
         self.assertNotIn('md_has(anode, "texture2d_array")', fe,

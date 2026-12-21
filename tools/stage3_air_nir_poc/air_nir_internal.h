@@ -68,6 +68,8 @@ typedef enum {
    AIR_ARG_UNSUPPORTED,       /* a recognised AIR argument kind this front end does not implement */
    AIR_ARG_TEXTURE_UNUSED,    /* Phase 14: texture/sampler descriptor marked !"air.arg_unused" (no binding slot) */
    AIR_ARG_FRAG_COLOR_IN,     /* Phase 14: !air.fragment air.render_target input (framebuffer fetch; offline zero) */
+   AIR_ARG_PATCH_ID,          /* Phase 17: post-tessellation VS air.patch_id (1 USER_DATA word) */
+   AIR_ARG_POSITION_IN_PATCH, /* Phase 17: post-tessellation VS air.position_in_patch (2 USER_DATA words, float2) */
 } air_arg_kind;
 
 typedef enum {
@@ -216,6 +218,14 @@ struct air_nir_shader {
    bool vs_has_vertex_inputs;
    unsigned vs_num_inputs;
    struct ac_arg vs_input_table_arg;
+   /* Phase 17 post-tessellation VS inputs: AIR carries !"air.patch" on !air.vertex and passes the tessellator's
+    * patch id (uint) and in-patch coordinate (float2) as ordinary by-value entry arguments. They are modelled
+    * as explicit USER_DATA words (1 + 2) rather than dropped; the runtime loader keeps air.patch fail-closed. */
+   bool vs_has_patch_id;
+   bool vs_has_pos_in_patch;
+   struct ac_arg patch_id_arg;      /* VS USER_DATA: 1 word (patch id) */
+   struct ac_arg patch_pos_arg;     /* VS USER_DATA: 2 words (float2 in-patch coordinate) */
+   unsigned num_scalar_words;       /* scalar-equivalent USER_DATA words in the direct layout */
    unsigned ps_num_interp;          /* number of VARYING_SLOT_VAR* interpolated by PS (<= 32) */
    unsigned ps_num_mrt;             /* highest written color render target index + 1 (1..8) */
    uint32_t ps_mrt_mask;            /* bit i set when FRAG_RESULT_DATAi is written */

@@ -561,6 +561,25 @@ static inline uint32_t nvmtl_native_abi_pack_scalars(const nvmtl_native_shader_f
     return n;
 }
 
+/* W8-C1b: reconcile the SPIR-V's statically referenced push-constant member set with the inline mask RADV
+ * actually packed into user data (nvmtl_radv_abi.inline_push_constant_mask / radv_shader_info+0x08). The
+ * static OpAccessChain scan sees every referenced member, including dead lanes of a multi-lane builtin that NIR
+ * DCE removes before argument allocation; RADV packs only the live members, in ascending order. The compiled
+ * mask must be a subset of the static mask (never a member the module does not reference) and its popcount must
+ * equal the packed SGPR count. Returns 1 with the effective mask and word count, or 0 (fail closed). */
+static inline int nvmtl_native_abi_reconcile_pc_mask(uint32_t static_mask, uint32_t packed_mask,
+                                                     uint32_t packed_count, uint32_t *out_mask,
+                                                     uint32_t *out_count)
+{
+    if ((packed_mask & ~static_mask) != 0u) return 0;
+    uint32_t used = 0u, m = packed_mask;
+    while (m) { used += m & 1u; m >>= 1; }
+    if (used != packed_count) return 0;
+    if (out_mask) *out_mask = packed_mask;
+    if (out_count) *out_count = used;
+    return 1;
+}
+
 /* The full gate. Returns NVMTL_NATIVE_OK when this shader can be encoded natively, else the FIRST reason it
  * cannot -- the same enum the Stage 0/2 routing uses, so a fallback is counted under a reason the rest of the
  * backend already understands. */

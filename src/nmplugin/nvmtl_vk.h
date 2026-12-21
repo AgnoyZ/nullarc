@@ -31,6 +31,10 @@ typedef struct {
     uint32_t isa_dwords;
     uint64_t isa_gpu_va;     /* 256-byte-aligned VMID B address from nvmtl_native_async_register_shader */
     uint32_t rsrc1, rsrc2, rsrc3, user_sgpr, set0_ptr_sgprs, set0_user_sgpr, cs_state_sgprs, cs_state_user_sgpr, lds_bytes;
+    /* W8-C1b: the inline push-constant members RADV actually packed into user data for this variant, in
+     * ascending member order. Dead multi-lane builtin members are absent from this mask while still present in
+     * the pipeline's static native_pc_mask, so dispatch packs scalars from these effective fields. */
+    uint32_t pc_mask, pc_count;
     int ready;
     int failed;
 } nvmtl_native_var;

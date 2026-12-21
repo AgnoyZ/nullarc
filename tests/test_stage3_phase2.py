@@ -289,7 +289,10 @@ class Phase1BugRegressionTests(unittest.TestCase):
         direct = [e for e in exprs if "num_buffers" in e]
         self.assertTrue(direct, "the direct layout must count buffers and scalars")
         expr = direct[0]
-        self.assertIn("num_scalars", expr)
+        # Phase 17: scalar-equivalent USER_DATA words (num_scalar_words) covers 1-word scalars plus the 2-word
+        # air.position_in_patch argument; a 1-word-only formula named num_scalars is no longer sufficient.
+        self.assertTrue("num_scalars" in expr or "num_scalar_words" in expr,
+                        "the direct layout must count buffers and scalar words")
         for e in exprs:
             self.assertNotIn("has_wg_id", e)
             self.assertNotIn("has_tg_size", e)
