@@ -643,11 +643,11 @@ private:
     int32_t                gfxoffPropSdmaHalted_ = -2;
     bool                   gfxoffPropsPublished_ = false;
     // debug.phx_pm_gfx_min: the opt-in floor that debug.phx_pm_mode 1/2 applies (MHz, 0 = the PMFW's own
-    // MinGfxClk). Its own additive row, so the pinned 66-row live table stays byte-identical; applyTuningInputs()
+    // MinGfxClk). Its own additive row, so the pinned 71-row live table stays byte-identical; applyTuningInputs()
     // latches it into PmConfig every tick, and phxpm::clampRange keeps it inside [dpmMin, dpmMax] and <= SoftMax.
     volatile int32_t       pmGfxMin_ = 0;
     // ---- opt-in SMU power-limit leveling (debug.phx_pm_power_limit_mw), its own additive rows ----------------
-    // The pinned 66-row live table stays byte-identical. All DEFAULT 0: with the gate at 0 nothing is ever sent.
+    // The pinned 71-row live table stays byte-identical. All DEFAULT 0: with the gate at 0 nothing is ever sent.
     // The kernel backend registers variable-backed sysctls only (no proc handler), so the write itself cannot be
     // refused at the sysctl layer; the value is VALIDATED AND LATCHED here on the PM tick instead, and an
     // out-of-range write is logged, counted in pmPowerLimitRejected_, and ignored. A refused write never reaches
@@ -662,6 +662,10 @@ private:
     int32_t                pmPowerLimitLatched_ = 0; // what the core was last asked for (0 = nothing asked)
     uint32_t               lastPmPropUpdates_ = 0;
     uint64_t               lastPmPropNs_ = 0;
+    // Wave 8B RC3: last clientWaitTimeouts value whose exact WaitTimeout ticket was copied into the read-only
+    // debug.phx_wait_timeout_last_* rows. gpuLock is only taken when this changes (rare), preserving the PM tick's
+    // lock-free fast path.
+    uint32_t               waitTimeoutSnapCount_ = 0;
     phx::telemetry::PhxTelemetryTracker telemetry_;
     phx::vcn::Device        vcn_;
 

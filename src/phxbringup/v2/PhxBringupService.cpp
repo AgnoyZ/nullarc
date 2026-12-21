@@ -1790,6 +1790,21 @@ void PhxBringup::refreshSysctls() {
         __atomic_load_n(&sched_.softResets, __ATOMIC_ACQUIRE);
     ints_[static_cast<uint32_t>(Var::WaitTimeouts)] =
         __atomic_load_n(&sched_.clientWaitTimeouts, __ATOMIC_ACQUIRE);
+    // Wave 8B RC3: copy the last matched budget-timeout ticket into the read-only debug.phx_wait_timeout_last_*
+    // rows. Only when the counter moved, so the PM tick keeps its lock-free fast path (gpuLock is taken only on an
+    // actual timeout observation, which is rare).
+    const uint32_t wtCount = static_cast<uint32_t>(__atomic_load_n(&sched_.clientWaitTimeouts, __ATOMIC_ACQUIRE));
+    if (wtCount != waitTimeoutSnapCount_) {
+        phx::sched::WaitTimeout w{};
+        if (sched_.waitTimeoutSnapshot(&w)) {
+            ints_[static_cast<uint32_t>(Var::WaitTimeoutLastPid)] = w.pid;
+            ints_[static_cast<uint32_t>(Var::WaitTimeoutLastQueue)] = static_cast<int32_t>(w.queue);
+            quads_[static_cast<uint32_t>(Var::WaitTimeoutLastSeq)] = static_cast<int64_t>(w.seq);
+            quads_[static_cast<uint32_t>(Var::WaitTimeoutLastFence)] = static_cast<int64_t>(w.fence);
+            ints_[static_cast<uint32_t>(Var::WaitTimeoutLastCount)] = static_cast<int32_t>(w.count);
+        }
+        waitTimeoutSnapCount_ = wtCount;
+    }
     quads_[static_cast<uint32_t>(Var::S4Saves)] = s4_.counters().savedBos;
     quads_[static_cast<uint32_t>(Var::S4Restores)] = s4_.counters().restoredBos;
     ints_[static_cast<uint32_t>(Var::PmGateSuspended)] = pmGate_.suspended() ? 1 : 0;
@@ -2043,7 +2058,7 @@ void PhxBringup::registerSysctlsOnce() {
         const int r = phx_os_sysctl_register(os_, sysctlDefs_, kSysctlCount);
         if (r == 0) {
             // selector 23's mutating ops are DEFAULT OFF behind their own gate, registered as a second row so the
-            // pinned 66-row live table is untouched. RELEASE/CANCEL/READY stay available when it is 0 so a client
+            // pinned 71-row live table is untouched. RELEASE/CANCEL/READY stay available when it is 0 so a client
             // can always drain; a write takes effect on the next op (the gate is read per call).
             struct phx_os_sysctl_def gate{};
             gate.name = "phx_surfshare";
@@ -2053,7 +2068,7 @@ void PhxBringup::registerSysctlsOnce() {
             gate.flags = 0;
             const int gr = phx_os_sysctl_register(os_, &gate, 1);
             if (gr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: phx_surfshare register failed (%d)", gr);
-            // Power-notification DELIVERY record, as separate read-only rows so the pinned 66-row live table
+            // Power-notification DELIVERY record, as separate read-only rows so the pinned 71-row live table
             // is untouched. The userspace observer proves what the PLATFORM sent; these counters prove what
             // THIS driver received (setPowerState is called once per delivered notification).
             const phx::pmnotify::Counters &pc = powerNotify_.counters();
@@ -2114,7 +2129,7 @@ void PhxBringup::registerSysctlsOnce() {
             const int pnr = phx_os_sysctl_register(os_, pn, 19);
             if (pnr != 0)
                 phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: power-notify sysctls register failed (%d)", pnr);
-            // The VCN gate and its read-only observables are their own rows (the pinned 66-row table stays
+            // The VCN gate and its read-only observables are their own rows (the pinned 71-row table stays
             // byte-identical). Kept in a separate function so this one's stack frame stays under the kernel cap.
             registerVcnSysctls();
             registerVcnGpuVmSysctls();
@@ -2187,7 +2202,7 @@ void PhxBringup::registerVcnGpuVmSysctls() {
     if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN GPUVM sysctls register failed (%d)", r);
 }
 
-// debug.phx_gfxoff and its read-only observables, as their own rows: the pinned 66-row live table stays
+// debug.phx_gfxoff and its read-only observables, as their own rows: the pinned 71-row live table stays
 // byte-identical and the gate is DEFAULT 0, so a service that never turns it on emits exactly the v0.4.0 traffic.
 // phx_gfxoff_ms is the idle window in milliseconds (0 = arm on the first quiet tick); phx_gfxoff_state is
 // 0 Disabled, 1 Armed (waiting/holding), 2 Allowed (PMFW may power GFX down), 3 Refused (a safety gate tripped).
@@ -2302,7 +2317,7 @@ void PhxBringup::latchPmPowerLimit() {
 }
 
 // debug.phx_pm_gfx_min: the opt-in floor the clock policy applies in mode 1/2. Own row (DEFAULT 0), so the pinned
-// 66-row live table stays byte-identical and the default path keeps the PMFW's own MinGfxClk. A plain int variable
+// 71-row live table stays byte-identical and the default path keeps the PMFW's own MinGfxClk. A plain int variable
 // the kernel handler writes; applyTuningInputs() latches it on the next PM tick, and phxpm::clampRange bounds it.
 void PhxBringup::registerPmGfxMinSysctl() {
     struct phx_os_sysctl_def row{};

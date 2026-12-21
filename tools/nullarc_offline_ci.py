@@ -223,6 +223,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="nmplugin-ws-stutter-rootfix",
+            group="nmplugin",
+            command=(
+                "make",
+                "-j1",
+                "test-ws-schedule-after-writes",
+                "test-nmplugin-surface-keep",
+                "test-nmplugin-phxn-wait-zero",
+            ),
+            description="Wave 8B RC1/RC2/RC3: schedule-after-writes policy, surface-keep caps/accounting, WAITSEQ zero timeout",
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="nmplugin-py-guards",
             group="nmplugin",
             command=(

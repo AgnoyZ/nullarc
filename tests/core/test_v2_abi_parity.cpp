@@ -96,8 +96,14 @@ static void testStatusMapping() {
 }
 
 // ---- 2. tables -------------------------------------------------------------------------------------------------------
+static const SysctlSpec *spec(const char *name) {
+    for (uint32_t i = 0; i < kSysctlCount; i++)
+        if (std::strcmp(kSysctls[i].name, name) == 0) return &kSysctls[i];
+    return nullptr;
+}
+
 static void testSysctlTable() {
-    CHECK_EQ(kSysctlCount, 66u);
+    CHECK_EQ(kSysctlCount, 71u);
     CHECK_EQ(kLiveSysctlCount, 61u);
     std::set<std::string> names;
     uint32_t phx = 0, phxbos = 0, ro = 0, quads = 0;
@@ -112,16 +118,32 @@ static void testSysctlTable() {
         if (s.type == 'q') quads++;
     }
     CHECK_EQ(phxbos, 2u);
-    CHECK_EQ(phx, 64u);                               // 59 live + 5 v2
-    CHECK_EQ(ro, 54u);
-    CHECK_EQ(quads, 10u);
-    // the v2 diagnostic added for the budget-timeout/first-fault split: read-only, last, default 0
-    const SysctlSpec &wt = kSysctls[kSysctlCount - 1];
-    CHECK(std::strcmp(wt.name, "phx_wait_timeouts") == 0);
-    CHECK_EQ((uint32_t)wt.var, (uint32_t)Var::WaitTimeouts);
-    CHECK_EQ(wt.type, 'i');
-    CHECK(wt.rd);
-    CHECK_EQ(wt.def, 0);
+    CHECK_EQ(phx, 69u);                               // 59 live + 10 v2
+    CHECK_EQ(ro, 59u);
+    CHECK_EQ(quads, 12u);
+    // the v2 diagnostics added for the budget-timeout/first-fault split: read-only, default 0. The counter comes
+    // first, followed by the last matched WaitTimeout ticket (Wave 8B RC3) that attributes it to pid/queue/seq/fence.
+    const SysctlSpec *wt = spec("phx_wait_timeouts");
+    CHECK(wt != nullptr);
+    CHECK_EQ((uint32_t)wt->var, (uint32_t)Var::WaitTimeouts);
+    CHECK_EQ(wt->type, 'i');
+    CHECK(wt->rd);
+    CHECK_EQ(wt->def, 0);
+    const struct { const char *name; char type; Var var; } wtx[] = {
+        {"phx_wait_timeout_last_pid",   'i', Var::WaitTimeoutLastPid},
+        {"phx_wait_timeout_last_queue", 'i', Var::WaitTimeoutLastQueue},
+        {"phx_wait_timeout_last_seq",   'q', Var::WaitTimeoutLastSeq},
+        {"phx_wait_timeout_last_fence", 'q', Var::WaitTimeoutLastFence},
+        {"phx_wait_timeout_last_count", 'i', Var::WaitTimeoutLastCount},
+    };
+    for (const auto &w : wtx) {
+        const SysctlSpec *sp = spec(w.name);
+        CHECK(sp != nullptr);
+        CHECK_EQ((uint32_t)sp->var, (uint32_t)w.var);
+        CHECK_EQ(sp->type, w.type);
+        CHECK(sp->rd);
+        CHECK_EQ(sp->def, 0);
+    }
     // every live name is present, with the live type
     for (uint32_t i = 0; i < kLiveSysctlCount; i++) {
         const char *want = kLiveSysctlNames[i];
@@ -133,19 +155,14 @@ static void testSysctlTable() {
     // exact types: QUAD only where the live kext used SYSCTL_QUAD
     const char *quadNames[] = {"phxbos_flush_bytes", "phx_vram_used_bytes", "phx_uma_vram_allocs",
                               "phx_uma_vram_frees", "phx_uma_vram_fallbacks", "phx_uma_vram_bytes", "phx_mem_bytes",
-                              "phx_mem_peak", "phx_s4_saves", "phx_s4_restores"};
+                              "phx_mem_peak", "phx_s4_saves", "phx_s4_restores", "phx_wait_timeout_last_seq",
+                              "phx_wait_timeout_last_fence"};
     for (const char *q : quadNames) {
         bool seen = false;
         for (uint32_t j = 0; j < kSysctlCount; j++)
             if (std::strcmp(kSysctls[j].name, q) == 0) { seen = true; CHECK_EQ(kSysctls[j].type, 'q'); }
         CHECK(seen);
     }
-}
-
-static const SysctlSpec *spec(const char *name) {
-    for (uint32_t i = 0; i < kSysctlCount; i++)
-        if (std::strcmp(kSysctls[i].name, name) == 0) return &kSysctls[i];
-    return nullptr;
 }
 
 static void testSysctlDefaults() {
