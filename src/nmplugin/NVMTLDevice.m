@@ -1229,6 +1229,57 @@ static uint64_t nvmtl_surface_keep_grace(void) {
     dispatch_once(&once, ^{ grace = nvmtl_surface_keep_grace_ns(getenv("NVMTL_SURF_KEEP_GRACE_MS")); });
     return grace;
 }
+// Wave 8B RC2: the caps are configurable (NVMTL_SURF_KEEP_MAX_ENTRIES / _MAX_BYTES) and clamped by the pure
+// header policy, so a typo cannot disable retention or pin the whole GPUVM. Parsed once per process.
+typedef struct nvmtl_surface_keep_limits { uint64_t max_entries; uint64_t max_bytes; } nvmtl_surface_keep_limits;
+static nvmtl_surface_keep_limits nvmtl_surface_keep_caps(void) {
+    static nvmtl_surface_keep_limits caps;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        caps.max_entries = nvmtl_surface_keep_max_entries(getenv("NVMTL_SURF_KEEP_MAX_ENTRIES"));
+        caps.max_bytes = nvmtl_surface_keep_max_bytes(getenv("NVMTL_SURF_KEEP_MAX_BYTES"));
+        nvlog("surface keep: caps entries=%llu bytes=%llu grace=%llu ms",
+              (unsigned long long)caps.max_entries, (unsigned long long)caps.max_bytes,
+              (unsigned long long)(nvmtl_surface_keep_grace() / 1000000ull));
+    });
+    return caps;
+}
+// Total entries evicted by grace or by the strict caps, for the opt-in telemetry line.
+static _Atomic uint64_t g_surface_keep_evictions;
+static unsigned nvmtl_surface_keep_stats_ms(void) {
+    static unsigned ms = UINT_MAX;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ms = nvmtl_ws_hotpath_stats_interval_ms(getenv("NVMTL_WS_HOTPATH_STATS_MS"));
+        if (ms) nvlog("ws-hotpath stats: every %u ms", ms);
+    });
+    return ms;
+}
+// Rate-limited, opt-in (NVMTL_WS_HOTPATH_STATS_MS, default 0 = off) surface-cache telemetry: the hot-path
+// counters plus keep entry/unique-byte/eviction totals, so a live Phase A A/B can measure miss and eviction
+// drops instead of inferring them from `sample`. Zero overhead when off (one cached branch per insert).
+static void nvmtl_surface_keep_maybe_log(NSDictionary *keep) {
+    const unsigned ms = nvmtl_surface_keep_stats_ms();
+    if (!ms) return;
+    static _Atomic uint64_t next_ns;
+    const uint64_t now = nvmtl_surface_keep_now();
+    uint64_t next = atomic_load(&next_ns);
+    if (now < next) return;
+    if (!atomic_compare_exchange_strong(&next_ns, &next, now + (uint64_t)ms * 1000000ull)) return;
+    nvmtl_ws_hotpath_stats st;
+    nvmtl_ws_hotpath_stats_snapshot(&st);
+    nvmtl_surface_keep_acct acct;
+    nvmtl_surface_keep_acct_reset(&acct);
+    for (NVMTLTexture *b in keep.allValues)
+        if (b->_surf)
+            (void)nvmtl_surface_keep_acct_add(&acct, (uint32_t)IOSurfaceGetID(b->_surf), (uint32_t)b->_plane,
+                                              b->_surfKeepBytes);
+    char line[512];
+    if (nvmtl_ws_hotpath_stats_format(&st, (uint64_t)keep.count,
+                                      nvmtl_surface_keep_acct_unique_bytes(&acct),
+                                      atomic_load(&g_surface_keep_evictions), line, sizeof line))
+        nvlog("%s", line);
+}
 // Bytes of GPUVM this backing pins. The shared host import's span is the mapped range; the allocation can be larger.
 static uint64_t nvmtl_surface_keep_size(NVMTLTexture *t) {
     if (!t) return 0;
@@ -1259,24 +1310,41 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
             b->_surfKeepUsed = now;
         }
     }
+    if (evict.count) atomic_fetch_add(&g_surface_keep_evictions, (uint64_t)evict.count);
     for (NSString *k in evict) [keep removeObjectForKey:k];
-    // Strict bounds, independent of grace: retain at most NVMTL_SURF_KEEP_MAX_ENTRIES / _MAX_BYTES, evicting the
-    // least recently used first. A single oversized backing is dropped by the same loop.
-    uint64_t bytes = 0;
-    for (NVMTLTexture *b in keep.allValues) bytes += b->_surfKeepBytes;
-    while (keep.count && nvmtl_surface_keep_over_cap((uint64_t)keep.count, bytes)) {
-        NSString *oldestKey = nil; uint64_t oldest = UINT64_MAX;
+    // Strict bounds, independent of grace: retain at most the configured entries / bytes, evicting the least
+    // recently used first. Byte accounting is per unique (IOSurfaceID, plane): descriptor-variant wrappers of one
+    // root surface share one GPUVM span and count once, so a single hot surface cannot consume several slots.
+    const nvmtl_surface_keep_limits caps = nvmtl_surface_keep_caps();
+    nvmtl_surface_keep_acct acct;
+    nvmtl_surface_keep_acct_reset(&acct);
+    for (NVMTLTexture *b in keep.allValues)
+        if (b->_surf)
+            (void)nvmtl_surface_keep_acct_add(&acct, (uint32_t)IOSurfaceGetID(b->_surf), (uint32_t)b->_plane,
+                                              b->_surfKeepBytes);
+    uint64_t bytes = nvmtl_surface_keep_acct_unique_bytes(&acct);
+    uint64_t evicted_by_cap = 0;
+    while (keep.count && nvmtl_surface_keep_over_cap((uint64_t)keep.count, bytes, caps.max_entries, caps.max_bytes)) {
+        uint64_t used[NVMTL_SURF_KEEP_ACCT_CAP];
+        __unsafe_unretained NSString *keys[NVMTL_SURF_KEEP_ACCT_CAP];
+        NSUInteger m = 0;
         for (NSString *k in keep) {
+            if (m >= (NSUInteger)NVMTL_SURF_KEEP_ACCT_CAP) break;
             NVMTLTexture *b = keep[k];
-            if (b->_surfKeepUsed < oldest || (b->_surfKeepUsed == oldest && (!oldestKey || [k compare:oldestKey] == NSOrderedAscending))) {
-                oldest = b->_surfKeepUsed; oldestKey = k;
-            }
+            keys[m] = k; used[m] = b->_surfKeepUsed; m++;
         }
-        if (!oldestKey) break;
+        const uint32_t pick = nvmtl_surface_keep_lru_pick(used, (uint32_t)m);
+        if (pick >= m) break;
+        NSString *oldestKey = keys[pick];
         NVMTLTexture *b = keep[oldestKey];
-        bytes -= b->_surfKeepBytes < bytes ? b->_surfKeepBytes : bytes;
+        if (b->_surf)
+            (void)nvmtl_surface_keep_acct_remove(&acct, (uint32_t)IOSurfaceGetID(b->_surf), (uint32_t)b->_plane);
+        bytes = nvmtl_surface_keep_acct_unique_bytes(&acct);
         [keep removeObjectForKey:oldestKey];
+        evicted_by_cap++;
     }
+    if (evicted_by_cap) atomic_fetch_add(&g_surface_keep_evictions, evicted_by_cap);
+    nvmtl_surface_keep_maybe_log(keep);
 }
 
 /* ---- lazy epoch-change backing upgrade (long-lived wrappers) ----

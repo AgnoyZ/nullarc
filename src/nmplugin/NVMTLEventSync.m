@@ -604,12 +604,30 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
     }
     part->ssReceipt = (nvmtl_ss_receipt){0};
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
-    static int after = -1; if (after < 0) {
+    // Wave 8B RC1 (Item 221): that deferral is required for non-WindowServer strict_sync producers (camera, VT,
+    // UURemote, screen capture) and for the legacy path where kernel completion marks are unavailable. When
+    // WindowServer's display ordering is already provided by kernel marks (nvmtl_ws_kernel_waits()), deferring here
+    // turns waitUntilScheduled into a full GPU-completion wait on the compositor main thread, so
+    // nvmtl_ws_schedule_after_writes_resolve() publishes Scheduled at submit instead. The kernel probe is
+    // re-evaluated every seal and never baked into `static`: it re-reads the mark state at most once a second and
+    // drops to NO while NVMTL_WS_WAIT_COMPLETION is set.
+    static int profileAfter = -2, envAfter = 0;
+    if (profileAfter == -2) {
         const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
         const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();
-        const int profileAfter = profile ? profile->runtime.schedule_after_surface_writes : NVMTL_RUNTIME_INHERIT;
-        after = nvmtl_runtime_flag_resolve(profileAfter, e && e[0] == '1');
+        profileAfter = profile ? profile->runtime.schedule_after_surface_writes : NVMTL_RUNTIME_INHERIT;
+        envAfter = e && e[0] == '1';
     }
+    static int forceAfter = -1;
+    if (forceAfter < 0) {
+        const char *f = getenv("NVMTL_WS_FORCE_SCHEDULE_AFTER_WRITES");
+        forceAfter = f && f[0] == '1';
+    }
+    const char *pn = getprogname();
+    const int isWS = pn && !strcmp(pn, "WindowServer");
+    const int waitCompletion = getenv("NVMTL_WS_WAIT_COMPLETION") != NULL;
+    const int after = nvmtl_ws_schedule_after_writes_resolve(profileAfter, envAfter, isWS,
+                                                             nvmtl_ws_kernel_waits(), waitCompletion, forceAfter);
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;

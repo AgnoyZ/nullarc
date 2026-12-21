@@ -65,7 +65,8 @@ static constexpr uint32_t kStatusCount = 11;
 
 // ---- sysctls -----------------------------------------------------------------------------------------------------
 // One row per live debug.phx* name (4A5DC6E3 registers 61: phxbos_flush, phxbos_flush_bytes and 59 phx_*), plus the
-// five v2 observables. `type` is 'i' (int32) or 'q' (int64); `rd` is true for the live kext's CTLFLAG_RD counters;
+// ten v2 observables (five counters + the last matched WaitTimeout ticket). `type` is 'i' (int32) or 'q' (int64);
+// `rd` is true for the live kext's CTLFLAG_RD counters;
 // `def` is the value the variable holds at registration, which is the live default (checked by G2).
 enum class Var : uint16_t {
     // hang & flush (the pinned file's own four)
@@ -85,8 +86,10 @@ enum class Var : uint16_t {
     PmSocketMw, PmSocketMwAvg, PmCoreMwAvg, PmApuMw, PmVddMw, PmSocMw, PmGfxTemp, PmSocTemp, PmThrottler,
     PmC0, PmHardmin, PmSoftmax, PmUpdates, PmErrors, PmVramWasZero, PmCgState, PmCgApplies,
     // v2 observables (new in the shell: the core's reset count, the S4 mirror, the gate and the matched client
-    // budget timeouts -- which are NOT first faults while the watchdog is armed)
+    // budget timeouts -- which are NOT first faults while the watchdog is armed -- plus the read-only last
+    // matched WaitTimeout ticket, so live attribution needs no first-fault snapshot)
     SoftResets, S4Saves, S4Restores, PmGateSuspended, WaitTimeouts,
+    WaitTimeoutLastPid, WaitTimeoutLastQueue, WaitTimeoutLastSeq, WaitTimeoutLastFence, WaitTimeoutLastCount,
 };
 
 struct SysctlSpec {
@@ -166,11 +169,19 @@ static constexpr SysctlSpec kSysctls[] = {
     {"phx_s4_restores",              'q', true,  0,    Var::S4Restores},
     {"phx_pm_gate_suspended",        'i', true,  0,    Var::PmGateSuspended},
     {"phx_wait_timeouts",            'i', true,  0,    Var::WaitTimeouts},
+    // Wave 8B RC3 (Item 221): the last matched client budget timeout, read-only. `debug.phx_wait_timeouts`
+    // increments on Mesa _wait_generic's 20 ms WAITSEQ polling slices (a slow-fence >20 ms canary, not a GPU hang);
+    // these expose Scheduler::waitTimeoutSnapshot for attribution (which process/queue/seq/fence) without a fault.
+    {"phx_wait_timeout_last_pid",    'i', true,  0,    Var::WaitTimeoutLastPid},
+    {"phx_wait_timeout_last_queue",  'i', true,  0,    Var::WaitTimeoutLastQueue},
+    {"phx_wait_timeout_last_seq",    'q', true,  0,    Var::WaitTimeoutLastSeq},
+    {"phx_wait_timeout_last_fence",  'q', true,  0,    Var::WaitTimeoutLastFence},
+    {"phx_wait_timeout_last_count",  'i', true,  0,    Var::WaitTimeoutLastCount},
 };
 static constexpr uint32_t kSysctlCount = sizeof(kSysctls) / sizeof(kSysctls[0]);
-static constexpr uint32_t kVarCount = static_cast<uint32_t>(Var::WaitTimeouts) + 1;
+static constexpr uint32_t kVarCount = static_cast<uint32_t>(Var::WaitTimeoutLastCount) + 1;
 static_assert(kSysctlCount == kVarCount, "every Var has exactly one row, in enum order");
-static_assert(kSysctlCount == 66, "61 live debug.phx* + 5 v2 observables");
+static_assert(kSysctlCount == 71, "61 live debug.phx* + 10 v2 observables");
 
 // The 59 live phx_* names + phxbos_flush / phxbos_flush_bytes, as the live binary's strings carry them. G2 walks
 // this list against kSysctls: a name dropped from the table (or renamed) fails the gate.

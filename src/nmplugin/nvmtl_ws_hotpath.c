@@ -8,6 +8,7 @@
 
 #include <ctype.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -241,6 +242,35 @@ void nvmtl_ws_hotpath_note_identity_alias(void) {
 
 void nvmtl_ws_hotpath_note_stale_reject(void) {
     ws_stat_inc(&g_ws_stats.surf_stale_rejects, 1u);
+}
+
+/* ---- Rate-limited, opt-in telemetry (Wave 8B RC2) ---- */
+
+unsigned nvmtl_ws_hotpath_stats_interval_ms(const char *value) {
+    if (!value || value[0] == '\0' || value[0] == '-') return 0u;
+    char *end = NULL;
+    const unsigned long long parsed = strtoull(value, &end, 10);
+    if (!end || end == value || *end != '\0') return 0u;
+    if (parsed == 0ull) return 0u;
+    return (unsigned)(parsed > 600000ull ? 600000ull : parsed);
+}
+
+int nvmtl_ws_hotpath_stats_format(const nvmtl_ws_hotpath_stats *st,
+                                  uint64_t keep_entries, uint64_t keep_unique_bytes,
+                                  uint64_t keep_evictions, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    nvmtl_ws_hotpath_stats zero;
+    if (!st) { memset(&zero, 0, sizeof zero); st = &zero; }
+    const int n = snprintf(
+        out, cap,
+        "ws-hotpath: lookups=%llu hits=%llu misses=%llu evictions=%llu stale=%llu "
+        "epoch_flushes=%llu aliases=%llu keep_entries=%llu keep_unique_bytes=%llu keep_evictions=%llu",
+        (unsigned long long)st->surf_lookups, (unsigned long long)st->surf_hits,
+        (unsigned long long)st->surf_misses, (unsigned long long)st->surf_evictions,
+        (unsigned long long)st->surf_stale_rejects, (unsigned long long)st->surf_epoch_flushes,
+        (unsigned long long)st->surf_identity_aliases, (unsigned long long)keep_entries,
+        (unsigned long long)keep_unique_bytes, (unsigned long long)keep_evictions);
+    return (n > 0 && (size_t)n < cap) ? 1 : 0;
 }
 
 /* ---- Fast 64-bit Mixing Hash ---- */

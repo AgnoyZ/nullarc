@@ -124,7 +124,10 @@ class AppProfileWiringTests(unittest.TestCase):
         # Each sync consumer resolves once per process and never reads a file itself.
         self.assertIn("nvmtl_surface_commit_wait_effective(profileOn", self.events)
         self.assertIn("nvmtl_runtime_wait_ms_resolve(profileMs", self.events)
-        self.assertIn("nvmtl_runtime_flag_resolve(profileAfter", self.events)
+        # Wave 8B RC1: schedule_after_surface_writes is resolved by the pure helper (WindowServer defers only when
+        # kernel completion marks are unavailable); the profile resolution itself still happens in NVMTLEventSync.
+        self.assertIn("nvmtl_ws_schedule_after_writes_resolve(profileAfter", self.events)
+        self.assertIn("nvmtl_ws_schedule_after_writes_resolve", self.profile)
         self.assertIn("const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();", self.events)
         self.assertIn("nvmtl_runtime_flag_resolve(profileInternal", self.objects)
         self.assertIn("const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();", self.objects)

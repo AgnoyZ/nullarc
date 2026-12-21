@@ -1,29 +1,57 @@
-diff --git a/src/nmplugin/NVMTLEventSync.m b/src/nmplugin/NVMTLEventSync.m
-index 2a33b04..6796f5a 100644
 --- a/src/nmplugin/NVMTLEventSync.m
 +++ b/src/nmplugin/NVMTLEventSync.m
-@@ -503 +503,2 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
--    static int after = -1; if (after < 0) {
+@@ -604,32 +604,22 @@
+     }
+     part->ssReceipt = (nvmtl_ss_receipt){0};
+     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
+-    // Wave 8B RC1 (Item 221): that deferral is required for non-WindowServer strict_sync producers (camera, VT,
+-    // UURemote, screen capture) and for the legacy path where kernel completion marks are unavailable. When
+-    // WindowServer's display ordering is already provided by kernel marks (nvmtl_ws_kernel_waits()), deferring here
+-    // turns waitUntilScheduled into a full GPU-completion wait on the compositor main thread, so
+-    // nvmtl_ws_schedule_after_writes_resolve() publishes Scheduled at submit instead. The kernel probe is
+-    // re-evaluated every seal and never baked into `static`: it re-reads the mark state at most once a second and
+-    // drops to NO while NVMTL_WS_WAIT_COMPLETION is set.
+-    static int profileAfter = -2, envAfter = 0;
+-    if (profileAfter == -2) {
 +    static int after = -1;
 +    if (after < 0) {
-@@ -507 +508,4 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
--        after = nvmtl_runtime_flag_resolve(profileAfter, e && e[0] == '1');
+         const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
+         const nvmtl_app_profile *profile = nvmtl_app_profile_this_process();
+-        profileAfter = profile ? profile->runtime.schedule_after_surface_writes : NVMTL_RUNTIME_INHERIT;
+-        envAfter = e && e[0] == '1';
+-    }
+-    static int forceAfter = -1;
+-    if (forceAfter < 0) {
+-        const char *f = getenv("NVMTL_WS_FORCE_SCHEDULE_AFTER_WRITES");
+-        forceAfter = f && f[0] == '1';
+-    }
+-    const char *pn = getprogname();
+-    const int isWS = pn && !strcmp(pn, "WindowServer");
+-    const int waitCompletion = getenv("NVMTL_WS_WAIT_COMPLETION") != NULL;
+-    const int after = nvmtl_ws_schedule_after_writes_resolve(profileAfter, envAfter, isWS,
+-                                                             nvmtl_ws_kernel_waits(), waitCompletion, forceAfter);
++        const int profileAfter = profile ? profile->runtime.schedule_after_surface_writes : NVMTL_RUNTIME_INHERIT;
 +        if (profileAfter == 0 || profileAfter == 1) after = profileAfter;
 +        else if (e && e[0] == '1' && !e[1]) after = 1;
 +        else if (e && e[0] == '0' && !e[1]) after = 0;
 +        else after = nvmtl_surface_commit_wait_on() ? 1 : 0;
-@@ -510 +514,5 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
++    }
+     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
 -    for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
 +    if (after) {
 +        for (NVMTLTexture *s in part->surfaces) {
 +            if (s->_surf && (s != drawable || nvmtl_surface_commit_wait_on())) { _scheduleAfterPublish = YES; break; }
 +        }
 +    }
-diff --git a/src/nmplugin/NVMTLObjects.m b/src/nmplugin/NVMTLObjects.m
-index 52e1519..2456671 100644
+     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
+     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
+     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
 --- a/src/nmplugin/NVMTLObjects.m
 +++ b/src/nmplugin/NVMTLObjects.m
-@@ -1393 +1393,12 @@ - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+@@ -1490,7 +1490,18 @@
+         }
+         return YES;
+     }
 -    if (!r->_surf || r->_hostOn) return YES;   // host-backed: the GPU wrote the surface's own pages
 +    if (!r->_surf) return YES;
 +    if (r->_hostOn) {   // host-backed: the GPU wrote the surface's own pages; advance seed so cross-process readers notice
@@ -37,3 +65,6 @@ index 52e1519..2456671 100644
 +        r->_surfSynced = YES;
 +        return YES;
 +    }
+     @synchronized (nvmtl_surface_sync(r)) {
+     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
+     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)r->_vramOn,

@@ -3442,6 +3442,39 @@ bench-ws-hotpath: $(TEST_BIN_DIR)/bench_ws_hotpath
 	$(TEST_BIN_DIR)/bench_ws_hotpath --bench
 # ---- End Item 199 (Wave 7A / P12-1) ----
 
+# ---- Wave 8B (Item 221): 120Hz WindowServer stutter root-fix offline regressions ----
+# RC1: _scheduleAfterPublish policy (WindowServer + kernel marks must not defer Scheduled).
+$(TEST_BIN_DIR)/test_ws_schedule_after_writes: tests/test_ws_schedule_after_writes.c \
+        src/nmplugin/nvmtl_app_profile.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+.PHONY: test-ws-schedule-after-writes
+test-ws-schedule-after-writes: $(TEST_BIN_DIR)/test_ws_schedule_after_writes
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_ws_schedule_after_writes
+
+# RC2: surface-keep caps, unique (sid,plane) byte accounting, LRU eviction, telemetry formatting.
+$(TEST_BIN_DIR)/test_nmplugin_surface_keep: tests/test_nmplugin_surface_keep.c \
+        src/nmplugin/nvmtl_surface_keep.h src/nmplugin/nvmtl_ws_hotpath.h \
+        src/nmplugin/nvmtl_ws_hotpath.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_ws_hotpath.c -lpthread -o $@
+
+.PHONY: test-nmplugin-surface-keep
+test-nmplugin-surface-keep: $(TEST_BIN_DIR)/test_nmplugin_surface_keep
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_nmplugin_surface_keep
+
+# RC3: WAITSEQ zero-timeout must stay a non-blocking query.
+$(TEST_BIN_DIR)/test_nmplugin_phxn_wait_zero: tests/test_nmplugin_phxn_wait_zero.c \
+        src/nmplugin/nvmtl_phxn_wait_policy.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+.PHONY: test-nmplugin-phxn-wait-zero
+test-nmplugin-phxn-wait-zero: $(TEST_BIN_DIR)/test_nmplugin_phxn_wait_zero
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_nmplugin_phxn_wait_zero
+# ---- End Wave 8B (Item 221) ----
+
 # ---- Wave 7A / P10-3a (Item 198): IOSurface VMID-B Selector-23 Import & Live Shadow-Diff (offline only) ----
 $(TEST_BIN_DIR)/test_native_iosurface_vmidb_shadowdiff: tests/test_native_iosurface_vmidb_shadowdiff.c \
         src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
