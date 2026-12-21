@@ -53,6 +53,8 @@ static pthread_mutex_t g_ss_lock = PTHREAD_MUTEX_INITIALIZER;
 static phx_ss_client *g_ss;            /* BORROWED from the process registry; never closed here */
 static int g_ss_state = -1;            /* -1 not decided (retry), 0 unavailable (old path), 1 usable */
 static struct nvmtl_ss_binding g_ss_bindings[NVMTL_SS_MAX_SURFACES];
+static _Atomic unsigned g_ss_live_count;
+static _Atomic int g_ss_from_conf;
 static unsigned g_ss_log;
 
 /* Capability renegotiation. RADV performs Hello once, when it opens the N48N connection. If the runtime gate was
@@ -727,10 +729,98 @@ static int nvmtl_ss_reentrant_publisher(void)
 /* Offline tests cannot turn a fake transport pointer into an io_connect_t (that would dereference a user
  * pointer as a Mach port). They install a fake factory and call this seam with the fake transport's integer
  * identity; it runs the same adoption path with an already-registered C client. Production never uses it. */
+static void nvmtl_ss_recount_live_locked(void)
+{
+    unsigned n = 0;
+    if (g_ss) {
+        for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) {
+            if (g_ss_bindings[i].surfaceID && g_ss_bindings[i].bo &&
+                g_ss_bindings[i].connection == g_ss_connection &&
+                g_ss_bindings[i].epoch == g_ss_epoch)
+                n++;
+        }
+    }
+    atomic_store_explicit(&g_ss_live_count, n, memory_order_release);
+}
+
 static void nvmtl_ss_bindings_invalidate_locked(void)
 {
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) g_ss_bindings[i] = (struct nvmtl_ss_binding){0};
+    atomic_store_explicit(&g_ss_live_count, 0u, memory_order_release);
     atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
+}
+
+void nvmtl_surf_share_note_conf_default(int from_conf)
+{
+    atomic_store_explicit(&g_ss_from_conf, from_conf ? 1 : 0, memory_order_release);
+}
+
+static int nvmtl_ss_allow_proc_matches(const char *allow, const char *progname)
+{
+    if (!allow || !allow[0] || !progname || !progname[0]) return 0;
+    const char *p = allow;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        const size_t len = (size_t)(end - start);
+        if (len == 1u && start[0] == '*') return 0; /* fail-closed wildcard */
+        if (len > 0u && strlen(progname) == len && memcmp(start, progname, len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+int nvmtl_surf_share_process_eligible(const nvmtl_ss_proc_policy_input *in)
+{
+    if (!in || !in->env_surfshare || !in->env_surfshare[0]) return 0;
+    if (strcmp(in->env_surfshare, "all") == 0) return 1;
+    if (in->env_surfshare[0] != '1') return 0;
+    if (!in->from_conf_default) return 1;
+    if (in->progname && strcmp(in->progname, "WindowServer") == 0) return 1;
+    if (in->native_optin) return 1;
+    if (in->explicit_evidence) return 1;
+    return 0;
+}
+
+static int nvmtl_ss_native_optin_env(const char *progname)
+{
+    const char *nb = getenv("NVMTL_BACKEND");
+    if (nb && strcmp(nb, "native") == 0) return 1;
+    const char *g2 = getenv("NVMTL_RENDER_G2");
+    if (g2 && strcmp(g2, "1") == 0) return 1;
+    const char *g2e = getenv("NVMTL_RENDER_G2_ENABLE");
+    if (g2e && strcmp(g2e, "1") == 0) return 1;
+    const char *rp = getenv("NVMTL_RENDER_PRESENT");
+    if (rp && strcmp(rp, "1") == 0) return 1;
+    const char *rb = getenv("NVMTL_RENDER_BACKEND");
+    const char *nr = getenv("NVMTL_NO_NATIVE_RENDER");
+    if (rb && strcmp(rb, "native") == 0 && !(nr && strcmp(nr, "1") == 0)) {
+        const char *allow = getenv("NVMTL_RENDER_ALLOW_PROC");
+        if (nvmtl_ss_allow_proc_matches(allow, progname)) return 1;
+    }
+    return 0;
+}
+
+static int nvmtl_ss_process_allowed(void)
+{
+    const char *prog = getprogname();
+    const char *ev = getenv("NVMTL_PHX_SS_EVIDENCE");
+    nvmtl_ss_proc_policy_input in;
+    in.env_surfshare = getenv("NVMTL_PHX_SURFSHARE");
+    in.progname = prog;
+    in.from_conf_default = atomic_load_explicit(&g_ss_from_conf, memory_order_acquire);
+    in.native_optin = nvmtl_ss_native_optin_env(prog);
+    in.explicit_evidence = (ev && ev[0] == '1') ? 1 : 0;
+    return nvmtl_surf_share_process_eligible(&in);
+}
+
+unsigned nvmtl_surf_share_live_count(void)
+{
+    return atomic_load_explicit(&g_ss_live_count, memory_order_acquire);
 }
 
 static void nvmtl_ss_apply_deferred_locked(void)
@@ -842,6 +932,7 @@ static void *nvmtl_ss_provider_adopt(uint64_t connection, uint64_t registration,
     g_ss_registration = c ? registration : 0;
     g_ss_epoch++;
     g_ss_retry_after_ns = 0;
+    nvmtl_ss_bindings_invalidate_locked();
     const uint64_t epoch = g_ss_epoch;
     pthread_mutex_unlock(&g_ss_lock);
     if (c) nvmtl_ss_log_once("phx surf-share: adopted the RADV N48N connection");
@@ -1003,8 +1094,7 @@ int nvmtl_ss_note_submit_transaction(uint64_t seq, uint32_t surfaceID, uint32_t 
 void nvmtl_surf_share_register_provider(void *icd_handle)
 {
     if (!icd_handle || g_ss_provider_installed) return;
-    const char *e = getenv("NVMTL_PHX_SURFSHARE");
-    if (!e || e[0] != '1') return;
+    if (!nvmtl_ss_process_allowed()) return;
     nvmtl_ss_available_fn available = (nvmtl_ss_available_fn)dlsym(icd_handle, "radv_darwin_surf_share_available");
     g_ss_set_provider = (nvmtl_ss_set_provider_fn)dlsym(icd_handle, "radv_darwin_surf_share_set_provider");
     nvmtl_ss_declare_target_fn declare = (nvmtl_ss_declare_target_fn)dlsym(icd_handle, "radv_darwin_surf_share_declare_target");
@@ -1065,12 +1155,18 @@ int nvmtl_surf_share_on(void)
     }
 
     /* Opt-in: the shared service changes who owns the backing, so it is never chosen by default. */
-    const char *e = getenv("NVMTL_PHX_SURFSHARE");
-    if (!e || e[0] != '1') {
+    if (!nvmtl_ss_process_allowed()) {
         const int was = g_ss_state;
         if (g_ss_state < 0) g_ss_state = 0;
         pthread_mutex_unlock(&g_ss_lock);
-        if (was < 0) nvmtl_ss_log_once("phx surf-share: off (NVMTL_PHX_SURFSHARE unset) - old path");
+        if (was < 0) {
+            const char *e = getenv("NVMTL_PHX_SURFSHARE");
+            if (e && e[0] == '1')
+                nvmtl_ss_log_once("phx surf-share: scoped off for process '%s' (global conf default) - old path",
+                                  getprogname() ? getprogname() : "?");
+            else
+                nvmtl_ss_log_once("phx surf-share: off (NVMTL_PHX_SURFSHARE unset) - old path");
+        }
         return 0;
     }
 
@@ -1310,6 +1406,7 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         slot->connection = connection;
         slot->epoch = epoch;
         slot->refs = 0;   /* a reclaimed stale slot must not inherit the dead registration's wrapper count */
+        nvmtl_ss_recount_live_locked();
         atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
     }
     pthread_mutex_unlock(&g_ss_lock);
@@ -1518,6 +1615,46 @@ int nvmtl_surf_share_release(uint32_t surfaceID)
      * unlock. RELEASE is issued on the connection that exported this BO, and only THAT entry may be retired. */
     struct nvmtl_ss_binding taken = *slot;
     *slot = (struct nvmtl_ss_binding){0};
+    nvmtl_ss_recount_live_locked();
+    atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
+    pthread_mutex_unlock(&g_ss_lock);
+
+    const int r = phx_ss_release(c, taken.bo);
+    return r == PHX_SS_C_OK ? 0 : -1;
+}
+
+int nvmtl_surf_share_acquire_direct_grant(uint32_t surfaceID, nvmtl_ss_grant *grantOut)
+{
+    if (grantOut) memset(grantOut, 0, sizeof *grantOut);
+    if (!surfaceID || !grantOut) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
+    if (!slot || !slot->bo) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return -1;
+    }
+    slot->refs++;
+    grantOut->bo = slot->bo;
+    grantOut->surfaceID = slot->surfaceID;
+    grantOut->connection = slot->connection;
+    grantOut->epoch = slot->epoch;
+    pthread_mutex_unlock(&g_ss_lock);
+    return 0;
+}
+
+int nvmtl_surf_share_release_if_unowned(uint32_t surfaceID)
+{
+    if (!surfaceID) return -1;
+    pthread_mutex_lock(&g_ss_lock);
+    struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
+    phx_ss_client *c = nvmtl_ss_borrowed_client_locked();
+    if (!slot || !c || !slot->bo || slot->refs > 0) {
+        pthread_mutex_unlock(&g_ss_lock);
+        return -1;
+    }
+    struct nvmtl_ss_binding taken = *slot;
+    *slot = (struct nvmtl_ss_binding){0};
+    nvmtl_ss_recount_live_locked();
     atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
     pthread_mutex_unlock(&g_ss_lock);
 
@@ -1653,6 +1790,7 @@ int nvmtl_surf_share_retire_grant(const nvmtl_ss_grant *grant)
             return 0;
         }
         *b = (struct nvmtl_ss_binding){0};
+        nvmtl_ss_recount_live_locked();
         atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
         c = nvmtl_ss_borrowed_client_locked();
         break;
@@ -1709,21 +1847,45 @@ int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t 
 
 void nvmtl_surf_share_close(void)
 {
-    /* RADV clears its registration before it closes the connection; drop our borrowed view here as well so no
-     * later ARM can use a dead ticket. Snapshot the exact lifetime (a numeric number alone is not identity) and
-     * let the provider clear path wait out an in-flight same-connection Hello before this connection goes away. */
+    /* Wait out any in-flight publication or same-connection Hello, snapshot any live bindings owned by THIS
+     * registration so we release their kernel SurfaceShare slots cleanly before dropping the registration, and
+     * clear every cached binding under g_ss_lock so no subsequent retire_grant can double-release. */
+    phx_ss_client *release_client = NULL;
+    uint32_t release_bos[NVMTL_SS_MAX_SURFACES];
+    unsigned n_release = 0;
+
     pthread_mutex_lock(&g_ss_lock);
     const uint64_t connection = g_ss_connection;
     const uint64_t registration = g_ss_registration;
-    pthread_mutex_unlock(&g_ss_lock);
-    nvmtl_ss_provider_clear(connection, registration);
-    pthread_mutex_lock(&g_ss_lock);
-    g_ss = NULL;   /* borrowed: the winsys owns and closes it, and the kernel frees held Shared Bos at close */
+    while (g_ss_publishing) pthread_cond_wait(&g_ss_publish_cv, &g_ss_lock);
+    while (g_ss_retrying && g_ss_retry_connection == connection &&
+           !(g_ss_publishing && pthread_equal(pthread_self(), g_ss_publish_thread)) &&
+           !pthread_equal(pthread_self(), g_ss_retry_thread))
+        pthread_cond_wait(&g_ss_retry_cv, &g_ss_lock);
+    const int matched = nvmtl_ss_identity_matches_locked(connection, registration);
+    if (matched || (g_ss && !connection && !g_ss_connection)) {
+        release_client = nvmtl_ss_borrowed_client_locked();
+        if (release_client) {
+            for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) {
+                struct nvmtl_ss_binding *b = &g_ss_bindings[i];
+                if (b->surfaceID && b->bo &&
+                    b->connection == g_ss_connection && b->epoch == g_ss_epoch) {
+                    release_bos[n_release++] = b->bo;
+                }
+            }
+        }
+        if (matched) nvmtl_ss_provider_clear_locked(connection, registration);
+    }
+    g_ss = NULL;   /* borrowed: the winsys owns and closes it, and the kernel frees any remaining Shared Bos at close */
     g_ss_state = 0;
     g_ss_connection = 0;
     g_ss_registration = 0;
     g_ss_retry_after_ns = 0;
-    for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) g_ss_bindings[i] = (struct nvmtl_ss_binding){0};
-    atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
+    nvmtl_ss_bindings_invalidate_locked();
     pthread_mutex_unlock(&g_ss_lock);
+
+    if (release_client) {
+        for (unsigned i = 0; i < n_release; i++)
+            (void)phx_ss_release(release_client, release_bos[i]);
+    }
 }

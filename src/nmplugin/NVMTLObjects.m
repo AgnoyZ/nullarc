@@ -141,6 +141,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
         if (strncmp(key, "NVMTL_", 6) && strncmp(key, "NVK_", 4) && strncmp(key, "NVRM_", 5)) continue;
         if (getenv(key)) continue;
         if (setenv(key, val, 0) == 0) { took++;
+            if (!strcmp(key, "NVMTL_PHX_SURFSHARE")) nvmtl_surf_share_note_conf_default(1);
             int k = snprintf(recbuf + recn, sizeof recbuf - recn, "%s%s=%s", recn ? ";" : "", key, val);
             if (k > 0 && (size_t)k < sizeof recbuf - recn) recn += (size_t)k; else recbuf[recn] = 0; }
     }
@@ -1019,6 +1020,7 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf && !r->_bufCopy) return;
+    if (r->_surf) r->_ssWantShare = YES;
     // A pre-grant host-backed wrapper gets its selector-23 binding here, before the generation snapshot below:
     // WindowServer's long-lived swapchain wrappers never see newTextureWithDescriptor again, so the lazy in-place
     // upgrade is their only route to a publishable target.
@@ -1251,6 +1253,7 @@ unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 @implementation NVMTLRetiredBacking
 - (void)dealloc {
     if (_view) nvmtl_vk_image_view_destroy(_view);
+    if (_storageView) nvmtl_vk_image_view_destroy(_storageView);
     if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
     if (_img.img) nvmtl_vk_image_destroy(&_img);
     if (_buf.buf) nvmtl_vk_buffer_destroy(&_buf);
@@ -1341,7 +1344,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
         _retiredBackings = nil;
     }
     if (!_parent && _surf) {
-        nvmtl_vk_native_iosurface_invalidate((uint32_t)IOSurfaceGetID(_surf), (uint32_t)_plane);
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(_surf);
+        if (_ssGeneration) (void)nvmtl_surf_share_release_if_unowned(sid);
+        nvmtl_vk_native_iosurface_invalidate(sid, (uint32_t)_plane);
     }
     if (_surfOwned && _surf) CFRelease(_surf);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
@@ -3346,6 +3351,8 @@ static void nvmtl_g1_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
         NVMTLTexture *c0Tex = (NVMTLTexture *)ca0.texture;
         NVMTLTexture *c0Root = c0Tex->_parent ? c0Tex->_parent : c0Tex;
         if (c0Root->_surf && c0Root->_hostOn) {
+            c0Root->_ssWantShare = YES;
+            nvmtl_surface_ensure_shared(c0Root);
             (void)nvmtl_vk_native_iosurface_prepare_import((uint32_t)IOSurfaceGetID(c0Root->_surf),
                                                            (uint32_t)c0Root->_plane);
         }
@@ -3523,6 +3530,8 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
             NVMTLTexture *g2t = (NVMTLTexture *)ca.texture;
             NVMTLTexture *g2rt = g2t->_parent ? g2t->_parent : g2t;
             if (g2rt->_surf && g2rt->_hostOn) {
+                g2rt->_ssWantShare = YES;
+                nvmtl_surface_ensure_shared(g2rt);
                 (void)nvmtl_vk_native_iosurface_prepare_import((uint32_t)IOSurfaceGetID(g2rt->_surf),
                                                                (uint32_t)g2rt->_plane);
             }
@@ -4473,6 +4482,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Cap) {
         NVMTLTexture *fRoot = (nt && nt->_parent) ? nt->_parent : nt;
         if (fRoot && fRoot->_surf && fRoot->_hostOn) {
+            fRoot->_ssWantShare = YES;
+            nvmtl_surface_ensure_shared(fRoot);
             (void)nvmtl_vk_native_iosurface_prepare_import((uint32_t)IOSurfaceGetID(fRoot->_surf),
                                                            (uint32_t)fRoot->_plane);
         }
@@ -4483,6 +4494,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g2Cap) {
         NVMTLTexture *fRoot = (nt && nt->_parent) ? nt->_parent : nt;
         if (fRoot && fRoot->_surf && fRoot->_hostOn) {
+            fRoot->_ssWantShare = YES;
+            nvmtl_surface_ensure_shared(fRoot);
             (void)nvmtl_vk_native_iosurface_prepare_import((uint32_t)IOSurfaceGetID(fRoot->_surf),
                                                            (uint32_t)fRoot->_plane);
         }
@@ -7819,6 +7832,10 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
         NVMTLTexture *root = (pt && pt->_parent) ? pt->_parent : pt;
         uint32_t sid = (root && root->_surf) ? (uint32_t)IOSurfaceGetID(root->_surf) : 0u;
         uint64_t cookie = 0ull;
+        if (sid && root->_hostOn) {
+            root->_ssWantShare = YES;
+            nvmtl_surface_ensure_shared(root);
+        }
         if (sid) (void)nvmtl_surf_share_cookie(sid, &cookie);
         uint64_t gva = 0ull, len = 0ull;
         if (root && root->_backBuf && root->_backBuf->_nativeBuf && root->_backBuf->_b.size > root->_backOff) {
@@ -7904,6 +7921,8 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
             const uint32_t sid = (uint32_t)IOSurfaceGetID(root->_surf);
             /* Ensure the selector-23 VMID-B import cache and share cookie exist for this drawable
              * even when no captured render pass touched it earlier in the command buffer. */
+            root->_ssWantShare = YES;
+            nvmtl_surface_ensure_shared(root);
             (void)nvmtl_vk_native_iosurface_prepare_import(sid, (uint32_t)root->_plane);
             uint64_t native_va = 0ull;
             if (root->_backBuf && root->_backBuf->_nativeBuf && root->_backBuf->_b.size > root->_backOff)

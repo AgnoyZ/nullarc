@@ -1133,13 +1133,29 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
              * sequence: RADV wraps that Bo only when this exact import consumed the nomination, and the grant is
              * attached to the buffer ONLY when that wrap is reported. A missing symbol, a superseded nomination, a
              * duplicate view or an ordinary fallback leaves the buffer a Host Bo over the same pages, and the
-             * cached binding is not retired when it dies. */
-            nvmtl_surf_share_bind_surface(surf, t);
+             * cached binding is released if still unowned (refs == 0) so unclaimed exports never leak slots.
+             * Wave 11 (W11-NM1): explicit read-only sampled surfaces skip selector-23 export and take the direct
+             * zero-copy Host BO path until promoted on demand (nvmtl_surf_dirty, G1/G2/present, writable alias). */
             const uint32_t ssid = (uint32_t)IOSurfaceGetID(surf);
+            const int wantShare = nvmtl_surf_share_usage_eligible((uint32_t)t->_usage, t->_fbo ? 1 : 0,
+                                                                  t->_drawable ? 1 : 0, t->_ssWantShare ? 1 : 0);
             nvk_buffer hb;
             nvmtl_ss_grant grant;
+            memset(&grant, 0, sizeof grant);
             int owns = 0;
-            int imported = nvmtl_surf_share_import_host(ssid, base, span, nvmtl_host_import_cb, &hb, &grant, &owns);
+            int imported = -1;
+            if (wantShare) {
+                nvmtl_surf_share_bind_surface(surf, t);
+                const int didBind = t->_ssGeneration != 0;
+                imported = nvmtl_surf_share_import_host(ssid, base, span, nvmtl_host_import_cb, &hb, &grant, &owns);
+                if (didBind && (imported != 0 || !owns)) {
+                    (void)nvmtl_surf_share_release_if_unowned(ssid);
+                    t->_ssGeneration = 0;
+                    t->_ssBindEpoch = 0;
+                }
+            } else {
+                imported = nvmtl_host_import_cb(&hb, base, span);
+            }
             if (!imported) {
                 if (owns) hb.sharedGrant = grant;   /* the successful import really wrapped THIS grant */
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {
@@ -1162,7 +1178,18 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     if (copyBuf.buf) nvmtl_vk_buffer_destroy(&copyBuf);
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
-                    nvmtl_surf_share_bind_surface(surf, t);
+                    if (nvmtl_surf_share_usage_eligible((uint32_t)t->_usage, t->_fbo ? 1 : 0,
+                                                        t->_drawable ? 1 : 0, t->_ssWantShare ? 1 : 0)) {
+                        nvmtl_surf_share_bind_surface(surf, t);
+                        if (t->_ssGeneration != 0) {
+                            const uint32_t ssid = (uint32_t)IOSurfaceGetID(surf);
+                            if (nvmtl_surf_share_acquire_direct_grant(ssid, &t->_vramBuf.sharedGrant) != 0) {
+                                (void)nvmtl_surf_share_release_if_unowned(ssid);
+                                t->_ssGeneration = 0;
+                                t->_ssBindEpoch = 0;
+                            }
+                        }
+                    }
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);
                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
@@ -1350,6 +1377,42 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     nvmtl_surface_keep_maybe_log(keep);
 }
 
+/* Wave 11 (W11-NM1): when this process's live selector-23 bindings approach the 64-entry kernel table ceiling
+ * during burst churn (e.g. >64 writable IOSurfaces created/destroyed within the 500 ms keep grace window),
+ * proactively evict dead (CFGetRetainCount <= 1) shared-grant entries from the keep table and let their textures
+ * deallocate OUTSIDE @synchronized(dev) so PHXN_SS_OP_RELEASE frees slots before the next bind runs. Active
+ * surfaces with external owners (CFGetRetainCount > 1) are never touched. */
+static void nvmtl_surface_keep_reclaim_dead_shared(id dev) {
+    if (!dev || nvmtl_surf_share_live_count() < 48u) return;
+    @autoreleasepool {
+        NSMutableArray *dropped = nil;
+        @synchronized (dev) {
+            NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
+            if (keep.count) {
+                NSMutableArray *evictKeys = nil;
+                for (NSString *k in keep.allKeys) {
+                    NVMTLTexture *b = keep[k];
+                    if (!b || (!b->_hostBuf.sharedGrant.bo && !b->_vramBuf.sharedGrant.bo)) continue;
+                    if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) {
+                        if (!evictKeys) evictKeys = [NSMutableArray new];
+                        if (!dropped) dropped = [NSMutableArray new];
+                        [evictKeys addObject:k];
+                        [dropped addObject:b];
+                    }
+                }
+                if (evictKeys.count) {
+                    atomic_fetch_add(&g_surface_keep_evictions, (uint64_t)evictKeys.count);
+                    for (NSString *k in evictKeys) [keep removeObjectForKey:k];
+                }
+            }
+        }
+        /* Release strong refs outside @synchronized(dev) and drain this autorelease pool immediately so
+         * -dealloc -> nvmtl_vk_buffer_destroy -> phx_ss_release frees kernel slots before the next bind. */
+        [dropped removeAllObjects];
+        dropped = nil;
+    }
+}
+
 /* ---- lazy epoch-change backing upgrade (long-lived wrappers) ----
  * WindowServer's display swapchain surfaces are imported at boot, before debug.phx_surfshare opens, and
  * WindowServer keeps strong references to those NVMTLTexture wrappers forever: nvmtlNewSurfaceTexture never runs
@@ -1436,9 +1499,11 @@ static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {
         hb.sharedGrant = grant;
         aliasOk = nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, r->_stex, 1, &hb, 0, row, &newImg) == 0;
     } else if (imported == 0) {
-        memset(&hb, 0, sizeof hb);   // the unowned import's plain Host Bo is dropped (its grant, if any, with it)
+        if (hb.buf) nvmtl_vk_buffer_destroy(&hb);   // destroy the unowned plain Host Bo (never leak it)
+        (void)nvmtl_surf_share_release_if_unowned(ssid);
     } else {
         memset(&hb, 0, sizeof hb);   // a failed import owns nothing: never destroy a buffer it did not fill
+        (void)nvmtl_surf_share_release_if_unowned(ssid);
     }
     if (imported == 0 && owns && aliasOk) {
         NVMTLRetiredBacking *old = [NVMTLRetiredBacking new];
@@ -1514,6 +1579,19 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ?: (t->_viewParent ?: t);
     const uint64_t curEpoch = nvmtl_ss_epoch();
     if (curEpoch == 0 || !r->_surf || !r->_hostOn || r->_plane != 0) return;
+    /* Wave 11 (W11-NM1): a writable/drawable/Unknown descriptor-variant alias promotes a read-only shared root
+     * on demand, while pure read-only sampled surfaces stay zero-copy Host BO without consuming a SurfaceShare
+     * slot. Normal newTextureViewWithPixelFormat views (_ownDesc == NO, _usage == 0) inherit the root's usage
+     * and must not spuriously promote a read-only root. */
+    if (t != r && !r->_ssWantShare) {
+        const int tExplicitWrite = ((uint32_t)t->_usage & (2u | 4u)) != 0u || t->_fbo || t->_drawable || t->_ssWantShare;
+        const int tUnknownOwnDesc = (t->_ownDesc && t->_usage == 0);
+        if (tExplicitWrite || tUnknownOwnDesc) r->_ssWantShare = YES;
+    }
+    if (!nvmtl_surf_share_usage_eligible((uint32_t)r->_usage, r->_fbo ? 1 : 0, r->_drawable ? 1 : 0,
+                                         r->_ssWantShare ? 1 : 0)) {
+        return;
+    }
     /* Fast path: upgraded in THIS epoch AND the grant it wrapped is still the live binding. Only a view whose
      * handles predate the root's current image needs work. A generation from an earlier epoch, or one whose
      * binding was retired underneath a long-lived wrapper, must NOT short-circuit the upgrade: publishing it asks
@@ -1737,6 +1815,7 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
     t->_ropt = ropt;
     t->_fbo = fbo;
     t->_drawable = drawable;
+    t->_usage = d.usage;
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
@@ -1744,7 +1823,6 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
     t->_plane = plane;
     t->_fmt = reqFmt;
     t->_stex = t->_i.storage != 0;
-    t->_usage = d.usage;
     nvmtl_texture_desc_swizzle(t, d);
     // Remember where this wrapper is cached, so nvmtl_surface_ensure_shared can re-register an upgraded root
     // (weak references: the cache and the device keep their own lifetime; _surfKey is the wrapper's own copy).
@@ -1967,6 +2045,10 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
         }
         failedRoot = sharedRoot; sharedRoot = nil;
     }
+    // Cold path: if this share-eligible surface arrives while burst churn has accumulated dead shared-grant roots
+    // in the keep table, reclaim those dead entries outside @synchronized(self) before creating the new root.
+    if (surf && nvmtl_surf_share_usage_eligible((uint32_t)d.usage, fbo ? 1 : 0, drawable ? 1 : 0, 0))
+        nvmtl_surface_keep_reclaim_dead_shared(self);
     // Cold path: create one dedicated root under the device monitor, re-checking first so two racing misses import
     // only once. A variant the existing root cannot serve also lands here (fail-closed compatibility).
     @synchronized (self) {

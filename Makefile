@@ -326,6 +326,19 @@ $(TEST_BIN_DIR)/test_phx_surf_provider: tests/test_phx_surf_provider.cpp tests/f
 	    $(TEST_BIN_DIR)/nvmtl_surf_share_provider.o \
 	    $(TEST_BIN_DIR)/phx_surf_share_c_real.o \
 	    src/uapi/phx_surf_share_client.cpp -framework IOKit -framework CoreFoundation -o $@
+
+# Wave 11 (W11-NM1 / Item 235): selector-23 lifecycle under the real 64-entry kernel cap (>64 surface churn,
+# unowned export cleanup, VRAM direct grant refcounting, close teardown, process & usage eligibility).
+$(TEST_BIN_DIR)/test_surf_share_lifecycle: tests/test_surf_share_lifecycle.cpp tests/fake_surf_share.h \
+        src/nmplugin/nvmtl_surf_share.c src/nmplugin/nvmtl_surf_share.h \
+        src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_c.h \
+        src/uapi/phx_surf_share_client.cpp src/uapi/phx_surf_share_client.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -Isrc -Isrc/uapi -c src/nmplugin/nvmtl_surf_share.c -o $(TEST_BIN_DIR)/nvmtl_surf_share_lifecycle.o
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $(INCLUDES) \
+	    tests/test_surf_share_lifecycle.cpp $(TEST_BIN_DIR)/nvmtl_surf_share_lifecycle.o \
+	    src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
+	    -framework IOKit -framework CoreFoundation -o $@
 $(TEST_BIN_DIR)/test_mesa_nominate: tests/test_mesa_nominate.cpp src/nmplugin/ac_darwin_nominate.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
 
@@ -1998,12 +2011,17 @@ test-nmplugin-video-decode: $(TEST_BIN_DIR)/test_nmplugin_video_decode_gate
 # Shared-BO non-exec policy. All offline (fake kernel / CPU fixtures; no device, kext or Metal/Vulkan object).
 SURFSHARE_TESTS = test_surf_share_client test_surf_share_hello_decode test_surf_share_publish \
                   test_nvmtl_publish test_surf_share_renegotiate test_surf_share_two_phase \
-                  test_phx_surf_provider test_mesa_nominate test_mesa_shared_noexec test_surf_export_span
+                  test_phx_surf_provider test_surf_share_lifecycle test_mesa_nominate \
+                  test_mesa_shared_noexec test_surf_export_span
 
 .PHONY: test-nmplugin-surfshare
 test-nmplugin-surfshare: $(addprefix $(TEST_BIN_DIR)/,$(SURFSHARE_TESTS))
 	@for t in $(SURFSHARE_TESTS); do echo "Running $(TEST_BIN_DIR)/$$t..."; ./$(TEST_BIN_DIR)/$$t || exit 1; done
 	@echo "test-nmplugin-surfshare: OK ($(words $(SURFSHARE_TESTS)) suites)"
+
+.PHONY: test-nmplugin-surfshare-lifecycle
+test-nmplugin-surfshare-lifecycle:
+	python3 -B tests/test_nmplugin_surfshare_lifecycle.py
 
 .PHONY: test-nmplugin-surface-epoch
 test-nmplugin-surface-epoch:
