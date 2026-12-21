@@ -3141,8 +3141,8 @@ static void test_present_native_gate_and_execute(void)
           tr.state == NVMTL_PRESENT_STATE_FLUSHED,
           "native fence wait failure fails closed with zero present");
     nvmtl_present_native_stats_get(&st);
-    CHECK(st.fence_wait_failed == 1ull && st.bad_fence >= 1ull && st.invalid_desc >= 3ull &&
-          st.gate_off >= 1ull, "native present failure telemetry");
+    CHECK(st.fence_wait_failed == 1ull && st.bad_fence >= 1ull && st.invalid_desc >= 2ull &&
+          st.non_linear >= 1ull && st.gate_off >= 1ull, "native present failure telemetry");
 
     /* 6. Deep-path epilogue lowering: 4x MSAA present still uses the same fence split. */
     nvmtl_present_gate_configure("1", 1);

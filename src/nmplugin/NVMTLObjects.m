@@ -3341,6 +3341,23 @@ static void nvmtl_g2_fill_color_att(NVMTLTexture *t,
     out->clear_color[1] = (float)cc.green;
     out->clear_color[2] = (float)cc.blue;
     out->clear_color[3] = (float)cc.alpha;
+    /* Wave 8A / W8-N2: linear host-backed IOSurface color target. The pure-C runtime resolves
+     * its selector-23 VMID-B mapping (pinning a lease) from this descriptor; an unavailable
+     * cache/cookie/import fails closed there with gpu_va == 0. */
+    if (!t->_parent && !t->_viewParent && t->_surf && t->_hostOn) {
+        nvmtl_g1_surface_desc gs;
+        memset(&gs, 0, sizeof gs);
+        nvmtl_g1_shadow_fill_surface(t, 0u, 0u, 1, &gs);
+        out->is_iosurface = 1;
+        out->iosurf = gs;
+        out->width = gs.width;
+        out->height = gs.height;
+        out->pitch_bytes = gs.row_pitch_bytes;
+        out->vmid_a_va = gs.vmid_a_va;
+        out->vmid_a_bytes = gs.vmid_a_va ? gs.alloc_bytes : 0ull;
+        out->gpu_va = 0ull; /* resolved fail-closed in nvmtl_g2_runtime_capture_set_color_attachment */
+        return;
+    }
     /* Only buffer-backed linear native VMID B surfaces are eligible (views fail closed). */
     if (t->_parent || t->_viewParent) return;
     NVMTLBuffer *bb = t->_backBuf;
@@ -7463,6 +7480,9 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
         if (root->_surf && root->_hostOn && root->_drawable) {
             uint64_t cookie = 0ull;
             const uint32_t sid = (uint32_t)IOSurfaceGetID(root->_surf);
+            /* Ensure the selector-23 VMID-B import cache and share cookie exist for this drawable
+             * even when no captured render pass touched it earlier in the command buffer. */
+            (void)nvmtl_vk_native_iosurface_prepare_import(sid, (uint32_t)root->_plane);
             uint64_t native_va = 0ull;
             if (root->_backBuf && root->_backBuf->_nativeBuf && root->_backBuf->_b.size > root->_backOff)
                 native_va = nvmtl_vk_native_buf_va(root->_backBuf->_nativeBuf) + (uint64_t)root->_backOff;
@@ -7509,6 +7529,21 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
                 _presentDesc.share_format = 0u;
                 _presentFenceVa = 0x000100A00000ull; /* fixed per-queue 64-bit EOP fence witness slot */
                 _hasPresentDesc = YES;
+            } else {
+                static int said_no_desc;
+                if (!said_no_desc++) {
+                    nvlog("native present: opt-in active but drawable descriptor unavailable "
+                          "(sid=%u va=0x%llx pitch=%u len=%llu cookie=%llu); RADV present fallback",
+                          sid, (unsigned long long)native_va, pbpr, (unsigned long long)plen,
+                          (unsigned long long)cookie);
+                }
+            }
+        } else {
+            static int said_no_surface;
+            if (!said_no_surface++) {
+                nvlog("native present: opt-in active but drawable has no host-backed IOSurface "
+                      "(surf=%d hostOn=%d drawable=%d); RADV present fallback",
+                      root->_surf ? 1 : 0, root->_hostOn ? 1 : 0, root->_drawable ? 1 : 0);
             }
         }
     }
@@ -8535,6 +8570,20 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
             nvmtl_present_tracker_init(&pt);
             nvmtl_present_desc d = _presentDesc;
             (void)nvmtl_present_native_execute(&pt, &d, _presentFenceVa, 1ull, 0, &pops, &pres);
+            {
+                nvmtl_present_native_stats pst;
+                memset(&pst, 0, sizeof pst);
+                nvmtl_present_native_stats_get(&pst);
+                nvlog("native present: used=%d reject_mask=0x%x epilogue_dw=%u "
+                      "(attempts=%llu ok=%llu radv_fallbacks=%llu gate_off=%llu invalid_desc=%llu "
+                      "non_linear=%llu bad_fence=%llu fence_wait_failed=%llu state_errors=%llu)",
+                      pres.native_used, pres.reject_mask, pres.epilogue_dw,
+                      (unsigned long long)pst.attempts, (unsigned long long)pst.native_presents,
+                      (unsigned long long)pst.radv_fallbacks, (unsigned long long)pst.gate_off,
+                      (unsigned long long)pst.invalid_desc, (unsigned long long)pst.non_linear,
+                      (unsigned long long)pst.bad_fence, (unsigned long long)pst.fence_wait_failed,
+                      (unsigned long long)pst.state_errors);
+            }
         }
         for (dispatch_block_t action in _presentations) action();
     }

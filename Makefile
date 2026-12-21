@@ -3318,7 +3318,8 @@ $(TEST_BIN_DIR)/test_native_bus_phx_bridge: tests/test_native_bus_phx_bridge.c \
 .PHONY: test-native-bus-phx-bridge
 test-native-bus-phx-bridge: $(TEST_BIN_DIR)/test_native_bus_phx_bridge
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_bus_phx_bridge
-	@echo "test-native-bus-phx-bridge: OK (production borrowed PhxBringup transport lifecycle, 0 live IOKit calls)"
+	python3 -B tests/test_native_bus_transport_init_contract.py
+	@echo "test-native-bus-phx-bridge: OK (production borrowed/owned PhxBringup transport lifecycle + W8 contract, 0 live IOKit calls)"
 
 .PHONY: check-native-metal-bus-compile test-native-metal-bus
 check-native-metal-bus-compile:
@@ -3375,7 +3376,10 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-native-icb-query \
 	test-native-core-runtime \
 	test-native-metal-bus \
-	test-native-bus-phx-bridge
+	test-native-bus-phx-bridge \
+	check-native-present-closure-compile \
+	test-native-present-closure \
+	test-metal-native-present-probe
 
 .PHONY: test-native-all
 test-native-all:
@@ -3516,3 +3520,30 @@ test-nmplugin-nvlog-stack: $(TEST_BIN_DIR)/test_nmplugin_nvlog_stack
 test-phoenix-surface-visibility-probe:
 	python3 -B tests/test_phoenix_surface_visibility_probe.py
 	@echo "test-phoenix-surface-visibility-probe: OK (offline --help/--dry-run/--self-test, 0 live GPU calls)"
+
+
+# ---- Wave 8A / W8-N1 + W8-N2 (Item 218): Native Bus Transport Init, G2 IOSurface Shadow-Diff & Present Closure ----
+$(TEST_BIN_DIR)/test_native_present_closure: tests/test_native_present_closure.c \
+        src/nmplugin/nvmtl_native_present_iosurface.h src/nmplugin/nvmtl_native_present_iosurface.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_present_iosurface.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c -o $@
+
+.PHONY: check-native-present-closure-compile test-native-present-closure test-metal-native-present-probe
+check-native-present-closure-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_present_iosurface.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_metal_bus_objc.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_render_g2_runtime.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_present_closure.c
+	@echo "check-native-present-closure-compile: OK (4 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+
+test-native-present-closure: check-native-present-closure-compile $(TEST_BIN_DIR)/test_native_present_closure
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_present_closure
+	@echo "test-native-present-closure: OK (ASan/UBSan NVMTL_RENDER_PRESENT=1 gate/telemetry/fail-closed suite, 0 GPU submissions)"
+
+test-metal-native-present-probe:
+	python3 -B tests/test_metal_native_present_probe.py
+	@echo "test-metal-native-present-probe: OK (offline CAMetalLayer drawable present probe source/compile/offline tests, 0 GPU submissions)"
+# ---- End Wave 8A / W8-N1 + W8-N2 (Item 218) ----

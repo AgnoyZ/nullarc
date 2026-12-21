@@ -45,10 +45,12 @@ typedef struct {
     void *bo_map[FAKE_MAX_BO];
 
     uint64_t open_calls, close_calls;
-    uint64_t hello_calls, info_calls;
+    uint64_t hello_calls, info_calls, ctx_calls, ctx_alloc_calls, ctx_free_calls;
     uint64_t bo_create_calls, bo_free_calls, gemva_calls;
     uint64_t map_calls, unmap_calls, submit_calls;
     uint64_t emitted, retired, now_ns;
+    int live_ctxs;
+    int fail_open;
     int fail_hello;
     int fail_submit;
 } fake_kext;
@@ -58,6 +60,7 @@ static int fake_open_service(void *ctx, uint32_t uc_type, uint64_t *out_conn)
     fake_kext *k = (fake_kext *)ctx;
     if (!k || !out_conn) return NVMTL_PHX_IO_BAD_ARGUMENT;
     k->open_calls++;
+    if (k->fail_open) return NVMTL_PHX_IO_NO_DEVICE;
     if (uc_type != PHXN_UC_TYPE) return NVMTL_PHX_IO_UNSUPPORTED;
     k->open = 1;
     k->conn = 0x4E34384Eull;
@@ -123,6 +126,29 @@ static int fake_call_method(void *ctx, uint64_t conn, uint32_t selector, nvmtl_p
         info.reserved[3] = 1u;
         memcpy(c->struct_out, &info, sizeof(info));
         if (c->struct_out_size) *c->struct_out_size = sizeof(info);
+        return 0;
+    }
+    case PHXN_SEL_CTX: {
+        k->ctx_calls++;
+        if (c->struct_in_size != sizeof(struct phxn_ctx) ||
+            c->struct_out_capacity != sizeof(struct phxn_ctx)) return NVMTL_PHX_IO_BAD_ARGUMENT;
+        const struct phxn_ctx *in = (const struct phxn_ctx *)c->struct_in;
+        struct phxn_ctx out;
+        memset(&out, 0, sizeof out);
+        if (in->op == PHX_AMDGPU_CTX_OP_ALLOC_CTX) {
+            k->ctx_alloc_calls++;
+            if ((uint32_t)k->live_ctxs >= (uint32_t)PHXN_MAX_CTX) return NVMTL_PHX_IO_NO_RESOURCES;
+            k->live_ctxs++;
+            out.op = (uint32_t)k->live_ctxs;
+        } else if (in->op == PHX_AMDGPU_CTX_OP_FREE_CTX) {
+            k->ctx_free_calls++;
+            if (in->ctx_id == 0u || k->live_ctxs <= 0) return NVMTL_PHX_IO_NOT_FOUND;
+            k->live_ctxs--;
+        } else {
+            return NVMTL_PHX_IO_BAD_ARGUMENT;
+        }
+        memcpy(c->struct_out, &out, sizeof out);
+        if (c->struct_out_size) *c->struct_out_size = sizeof out;
         return 0;
     }
     case PHXN_SEL_BOCREATE: {
@@ -304,6 +330,7 @@ static void test_mock_iokit_production_lifecycle(void)
     CHECK(d.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT);
     CHECK(d.transport_configured == 1 && d.transport_failures == 0u);
     CHECK(fk.open_calls == 1u && fk.hello_calls == 1u && fk.info_calls == 1u);
+    CHECK(fk.ctx_alloc_calls == 0u && fk.live_ctxs == 0);
     CHECK(fk.bo_create_calls > 0u && fk.live_bos > 0u);
 
     nvmtl_native_bus_objc_decision dec;
@@ -374,13 +401,127 @@ static void test_radv_borrowed_requires_adopted_connection(void)
     nvmtl_native_bus_objc_sessions_reset();
     nvmtl_native_bus_objc_device_dealloc();
     nvmtl_native_bus_objc_device_init();
-    /* No RADV adopted connection in this offline link (weak nvmtl_ss_connection() == 0). */
+    /* No RADV adopted connection in this offline link (weak nvmtl_ss_connection() == 0), and
+     * system IOKit is not permitted: fail closed without attempting any transport open. */
     CHECK(nvmtl_native_bus_objc_production_wire(NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED, 0, 0, 0,
                                                 NULL, 0) == NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED);
     nvmtl_native_bus_objc_diag d;
     memset(&d, 0, sizeof(d));
     nvmtl_native_bus_objc_get_diag(&d);
     CHECK(d.bus_created == 0 && d.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE);
+    nvmtl_native_bus_objc_device_dealloc();
+    restore_env();
+}
+
+/* (a) NVMTL_BACKEND unset/radv: bridge disabled, zero transport/open/bus work and zero IOKit calls. */
+static void test_default_radv_env_untouched(void)
+{
+    restore_env();
+    setenv("NVMTL_BACKEND", "radv", 1);
+    fake_kext fk;
+    nvmtl_phx_iokit_ops ops;
+    fake_init(&fk, &ops);
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    nvmtl_native_bus_objc_decision dec;
+    memset(&dec, 0, sizeof dec);
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT, 0, 0, 0,
+                                                    &ops, sizeof(ops)) == NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_DISABLED);
+    CHECK(nvmtl_native_bus_objc_is_enabled() == 0 && nvmtl_native_bus_objc_bus_is_active() == 0);
+    CHECK(fk.open_calls == 0u && fk.hello_calls == 0u && fk.ctx_calls == 0u && fk.bo_create_calls == 0u);
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill((void *)(uintptr_t)0x301, 0x0000000200000000ull, 4096u,
+                                                 0u, 64u, 0x44u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH);
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(fk.live_bos == 0u && fk.live_ctxs == 0 && fk.close_calls == 0u);
+    restore_env();
+}
+
+/* (c) NVMTL_BACKEND=native with no borrowed transport: owned transport open + contexts + clean teardown. */
+static void test_owned_transport_lifecycle(void)
+{
+    restore_env();
+    setenv("NVMTL_BACKEND", "native", 1);
+    fake_kext fk;
+    nvmtl_phx_iokit_ops ops;
+    fake_init(&fk, &ops);
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT, 0, 0, 0,
+                                                    &ops, sizeof(ops)) == NVMTL_NATIVE_BUS_OBJC_STATUS_OK);
+    nvmtl_native_bus_objc_diag d;
+    memset(&d, 0, sizeof d);
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(nvmtl_native_bus_objc_is_enabled() == 1 && d.bus_created == 1 && d.transport_configured == 1);
+    CHECK(d.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT);
+    CHECK(d.transport_failures == 0u);
+    CHECK(fk.open_calls == 1u && fk.hello_calls == 1u && fk.info_calls == 1u);
+    CHECK(fk.ctx_alloc_calls == 2u && fk.live_ctxs == 2 && fk.bo_create_calls > 0u);
+
+    /* Unified-bus encode path is active (compute blit fill routed through the bus session). */
+    nvmtl_native_bus_objc_decision dec;
+    void *tok = (void *)(uintptr_t)0x401;
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill(tok, 0x0000000200000000ull, 4096u, 0u, 64u, 0x55u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    nvmtl_native_bus_objc_session_finish(tok, 1);
+    unsetenv("NVMTL_NATIVE_BUS_TAKEOVER");
+    memset(&d, 0, sizeof d);
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(d.sessions_committed >= 1u && d.sessions_discarded == 0u);
+    CHECK(fk.submit_calls >= 1u);
+
+    /* Clean teardown: bus BOs freed, both contexts freed, owned connection closed exactly once. */
+    const uint64_t bo_creates = fk.bo_create_calls;
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(fk.live_bos == 0u && fk.bo_free_calls == bo_creates);
+    CHECK(fk.ctx_free_calls == 2u && fk.live_ctxs == 0);
+    CHECK(fk.close_calls == 1u && fk.open == 0);
+    CHECK(nvmtl_native_bus_objc_is_enabled() == 0 && nvmtl_native_bus_objc_bus_is_active() == 0);
+    restore_env();
+}
+
+/* (d) Genuine open failure fails closed to RADV, increments failures and leaks nothing. */
+static void test_owned_transport_open_failure_fail_closed(void)
+{
+    restore_env();
+    setenv("NVMTL_BACKEND", "native", 1);
+    fake_kext fk;
+    nvmtl_phx_iokit_ops ops;
+    fake_init(&fk, &ops);
+    fk.fail_open = 1;
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT, 0, 0, 0,
+                                                    &ops, sizeof(ops)) == NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID);
+    nvmtl_native_bus_objc_diag d;
+    memset(&d, 0, sizeof d);
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(d.bus_created == 0 && d.transport_configured == 0);
+    CHECK(d.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE);
+    CHECK(d.transport_failures == 1u);
+    CHECK(fk.open_calls == 1u && fk.ctx_calls == 0u && fk.bo_create_calls == 0u);
+    CHECK(fk.open == 0 && fk.live_bos == 0u && fk.live_ctxs == 0 && fk.close_calls == 0u);
+
+    nvmtl_native_bus_objc_decision dec;
+    memset(&dec, 0, sizeof dec);
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill((void *)(uintptr_t)0x402, 0x0000000200000000ull, 4096u,
+                                                 0u, 64u, 0x66u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH);
+    memset(&d, 0, sizeof d);
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(d.routing_fallbacks >= 1u && d.routing_rejects == 0u);
+
+    /* Repeated init after failure still fails closed without accumulating state. */
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT, 0, 0, 0,
+                                                    &ops, sizeof(ops)) == NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID);
+    memset(&d, 0, sizeof d);
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(d.bus_created == 0 && d.transport_failures == 2u && fk.live_bos == 0u && fk.live_ctxs == 0);
+    nvmtl_native_bus_objc_device_dealloc();
     nvmtl_native_bus_objc_device_dealloc();
     restore_env();
 }
@@ -429,6 +570,9 @@ int main(void)
     test_mock_iokit_production_lifecycle();
     test_mock_iokit_init_failure_fail_closed();
     test_radv_borrowed_requires_adopted_connection();
+    test_default_radv_env_untouched();
+    test_owned_transport_lifecycle();
+    test_owned_transport_open_failure_fail_closed();
     test_injected_mock_transport_dispatch();
     fprintf(stderr, "test_native_bus_phx_bridge: %d passed, %d failed\n",
             g_checks - g_failures, g_failures);
