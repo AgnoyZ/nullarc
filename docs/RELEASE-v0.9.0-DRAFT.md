@@ -1,5 +1,9 @@
 # NullArc v0.9.0 Release Notes (DRAFT)
 
+> **Status update:** `v0.9.0` has since shipped as the current Wave 7 baseline (`origin/main`
+> `e0dd0ce7`, PR `#156`–`#170`) and was published as the GitHub Release `v0.9.0`; this DRAFT is
+> retained as the historical Wave 7 evidence record. The original draft status note follows.
+>
 > **Status: DRAFT — Wave 7 Stage S3 live acceptance backfilled from owner-approved 2026-12-21 Phase A + Phase B runs.**
 >
 > This draft is based on `origin/main` at `8885a710899f6e9ba0c55b70d5151eeb7365b32a` (PR #169
@@ -308,10 +312,14 @@ are kept outside the repository; nothing is tagged or published).
   `gpuvm_bos=0` drain.
 - **Safari observer flake:** `browser_safari_webgl_vt_observer` 5 s threshold `min_zc_flips_delta=60`
   observed 52 once at `gpuvm=1` (unrelated to VCN/compute; 0 faults); two targeted reruns PASSED 2/2.
+  Addressed offline in Wave 8A (W8-E1 / Item 220) with a window-normalized `min_zc_flip_rate_hz=5.0`
+  floor and 3-segment freeze guard; live re-verification remains pending.
 - **`phx-vcn.sh` cosmetically quotes the ioreg backing value** (`backing="uma-wb-chunk"`): the final
   post-run check logs a benign `WARN: high-UMA arena unavailable; kernel fell back to "uma-wb-chunk"
   pool=134217728` even though `pool=134217728` equals the expected 128 MiB (`134217728`) — the actual
-  backing and pool are correct; not changed in this fix to preserve expected log format.
+  backing and pool are correct. Addressed offline in Wave 8A (W8-E1 / Item 220) by stripping one
+  surrounding quote pair in `ioreg_prop`; genuine `bar0` / short-pool fallbacks still WARN, and live
+  `/Library/Application Support/Nullarc/phx-vcn.sh` stays untouched until owner-approved W8-E2 sync.
 - **VP9 boundary:** macOS x86_64 VideoToolbox broker returns `-12906` before plugin dispatch; `vp09`
   remains experimental and opt-in only (excluded from the default 5-codec bundle).
 - **Deferred / out of scope:** external display bring-up (HDMI / USB-C DP), S3/S0ix/S4 sleep/wake, and

@@ -76,6 +76,7 @@ def _make_exec(path: Path, body: str) -> Path:
 
 class PhxVcnLaunchdGpuvmTest(unittest.TestCase):
     def _setup(self, tmp: Path, *, build: str = "36", gpuvm_present: bool = True,
+               backing: str = '"uma-wb-chunk"', pool: str = "134217728",
                overrides: dict | None = None):
         bdir = tmp / "bin"
         bdir.mkdir(parents=True, exist_ok=True)
@@ -86,8 +87,9 @@ class PhxVcnLaunchdGpuvmTest(unittest.TestCase):
             "#!/bin/bash\n"
             'printf \'+-o PhxBringup\\n  {\\n    "phx-build" = %s\\n'
             '    "phx-vcn-fw-loaded" = Yes\\n'
-            '    "phx-vcn-arena-backing" = "uma-wb-chunk"\\n'
-            '    "phx-vcn-arena-pool-bytes" = 134217728\\n  }\\n\'\n' % build,
+            '    "phx-vcn-arena-backing" = %s\\n'
+            '    "phx-vcn-arena-pool-bytes" = %s\\n  }\\n\'\n'
+            % (build, backing, pool),
         )
         shasum = _make_exec(
             bdir / "shasum",
@@ -311,6 +313,66 @@ class PhxVcnLaunchdGpuvmTest(unittest.TestCase):
             res = self._run(env)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(wf.read_text(), "")
+
+    def test_quoted_uma_backing_no_spurious_warn_and_vcn_ok_contract(self):
+        # Regression (Item 220 / KI-12): ioreg prints string properties wrapped in
+        # double quotes. The old case matcher compared `"uma-wb-chunk"` against
+        # `uma-*`, emitting a false "high-UMA arena unavailable" WARN even though
+        # backing=uma-wb-chunk and pool=134217728 are the expected 128 MiB slice.
+        with tempfile.TemporaryDirectory() as td:
+            env, sf, wf = self._setup(Path(td))
+            res = self._run(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("WARN: high-UMA arena unavailable", res.stdout)
+            self.assertNotIn("WARN: high-UMA arena degraded", res.stdout)
+            self.assertNotIn("arena pool was already initialized", res.stdout)
+            self.assertNotIn('backing="uma-wb-chunk"', res.stdout)
+            ok_lines = [ln for ln in res.stdout.splitlines() if "VCN OK:" in ln]
+            self.assertEqual(len(ok_lines), 1, res.stdout)
+            line = ok_lines[0]
+            self.assertIn(
+                "VCN OK: gate=1 powerdown_mode=0 fw_loaded=Yes arena_source=1 "
+                "gpuvm=0 backing=uma-wb-chunk pool=134217728 ws=4242",
+                line,
+            )
+
+    def test_real_bar0_fallback_still_warns(self):
+        with tempfile.TemporaryDirectory() as td:
+            env, sf, wf = self._setup(
+                Path(td), backing='"bar0"', pool="60817408"
+            )
+            res = self._run(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(
+                "WARN: high-UMA arena unavailable; kernel fell back to bar0 "
+                "pool=60817408 (graceful 58 MiB BAR0)",
+                res.stdout,
+            )
+            ok_lines = [ln for ln in res.stdout.splitlines() if "VCN OK:" in ln]
+            self.assertEqual(len(ok_lines), 1, res.stdout)
+            self.assertIn("backing=bar0", ok_lines[0])
+            self.assertIn("pool=60817408", ok_lines[0])
+
+    def test_unquoted_bar0_and_degraded_uma_pool_still_warn(self):
+        # Real fallback with a bare (unquoted) value must still match the fallback arm.
+        with tempfile.TemporaryDirectory() as td:
+            env, sf, wf = self._setup(Path(td), backing="bar0", pool="60817408")
+            res = self._run(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("WARN: high-UMA arena unavailable", res.stdout)
+        # Correct backing but short pool must still warn about degradation.
+        with tempfile.TemporaryDirectory() as td:
+            env, sf, wf = self._setup(
+                Path(td), backing='"uma-wb-chunk"', pool="67108864"
+            )
+            res = self._run(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(
+                "WARN: high-UMA arena degraded to 67108864 bytes "
+                "(backing=uma-wb-chunk); 128 MiB slice unavailable",
+                res.stdout,
+            )
+            self.assertNotIn("kernel fell back to", res.stdout)
 
 
 if __name__ == "__main__":

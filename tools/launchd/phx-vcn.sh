@@ -102,13 +102,23 @@ is_int() {
 }
 
 ioreg_prop() {
+    local val
     if [ ! -x "$IOREG_BIN" ]; then
         # Keep the WARN on stderr so command substitution captures only a property value.
         log "WARN: ioreg binary not executable: ${IOREG_BIN:-<unset>} (expected /usr/sbin/ioreg); cannot read PhxBringup property $1" >&2
         return 0
     fi
-    "$IOREG_BIN" -r -c PhxBringup -d 1 2>/dev/null | \
-        "$AWK_BIN" -F'= ' -v k="\"$1\"" 'index($0, k) {print $2; exit}'
+    val="$("$IOREG_BIN" -r -c PhxBringup -d 1 2>/dev/null | \
+        "$AWK_BIN" -F'= ' -v k="\"$1\"" 'index($0, k) {print $2; exit}')"
+    # ioreg prints string properties wrapped in double quotes (e.g. "uma-wb-chunk").
+    # Strip one surrounding pair so case matchers and numeric comparisons see the raw value.
+    case "$val" in
+        \"*\")
+            val="${val#\"}"
+            val="${val%\"}"
+            ;;
+    esac
+    printf '%s' "$val"
 }
 
 # Lists every fault counter that is non-zero or unreadable (canonical 7 + optional

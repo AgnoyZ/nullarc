@@ -139,8 +139,8 @@ All compute cases strictly inject `NVMTL_COMPUTE_WAVE_SIZE=32` and `RADV_PERFTES
 
 | Case ID | Mode | Prereq | Checklist & Pass Thresholds |
 |---|---|---|---|
-| `browser_safari_webgl_vt_observer` | Observer | `Safari.app` (`27.2`, `relaxed`) | WebGL/WebGL2 smoke + 1080p60/4K60 HTML5 VideoToolbox playback; `zc_flips delta >= 60`, `VRAM delta <= 96 MiB` after closing tab |
-| `browser_chrome_webgl_webgpu_observer` | Observer (optional) | `Google Chrome.app` (not installed on host) | `chrome://gpu` hardware Metal ANGLE + WebGPU + VT decode; `zc_flips delta >= 60`, `VRAM delta <= 96 MiB` |
+| `browser_safari_webgl_vt_observer` | Observer | `Safari.app` (`27.2`, `relaxed`) | WebGL/WebGL2 smoke + 1080p60/4K60 HTML5 VideoToolbox playback; `zc_flip_rate_hz >= 5.0` over the actual observation window (`--observe-sec`, default 5 s ≈ 25 flips; observed idle cadence ~10.4 Hz) with a 3-segment freeze guard (final segment delta `>= 1`), `VRAM delta <= 96 MiB` after closing tab; 0-flip regressions and counter resets fail |
+| `browser_chrome_webgl_webgpu_observer` | Observer (optional) | `Google Chrome.app` (not installed on host) | `chrome://gpu` hardware Metal ANGLE + WebGPU + VT decode; `zc_flip_rate_hz >= 5.0` over the actual observation window with the same 3-segment freeze guard, `VRAM delta <= 96 MiB` |
 
 ### Suite 4: `render` — Native Offscreen Render & Desktop Soak
 
