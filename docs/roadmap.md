@@ -4,54 +4,62 @@
 
 ---
 
-## Shipped Baseline — `v0.9.0` (`e0dd0ce7`, Wave 7 Final)
+## Shipped Baseline — `v0.10.0` (`eb582242`, Wave 8 + Wave 8B + Wave 8C Final)
 
-`v0.9.0` is the current shipped Wave 7 baseline (`origin/main` at `e0dd0ce7`, landed through PR `#156`–`#170`, and published as the GitHub Release `v0.9.0`). Live acceptance evidence is recorded in
-[`docs/RELEASE-v0.9.0-DRAFT.md`](RELEASE-v0.9.0-DRAFT.md),
-[`docs/WAVE7-ACCEPTANCE-RUNBOOK.md`](WAVE7-ACCEPTANCE-RUNBOOK.md), and the external
-owner-approved Phase A + Phase B evidence archive; nothing in this repository authorizes
-live EFI, AuxKC, NVRAM, SIP, AMFI, kext, or GPU/VCN mutations.
+`v0.10.0` is the current Wave 8 full-stack baseline (`origin/main` at
+`eb58224271f14f4d8764cb6d6f55bd11f2620947`, landed through PR `#171`–`#176`; release-prep
+in `docs/RELEASE-v0.10.0.md`, pending owner merge/tag/publication). Live acceptance evidence
+is recorded in the external Stage S2 + Wave 8C post-reboot reports; nothing in this repository
+authorizes live EFI, AuxKC, NVRAM, SIP, AMFI, kext, or GPU/VCN mutations.
 
 ### Verified 780M Live Stack (`0` GPU / Display / VCN Faults)
 
-- **Kernel & Hardware Telemetry (`kKextBuild=36`)**:
-  - `PhxBringup.kext` v2 + `PhxAccel.kext` running the zero-`phxdebug=1` in-kernel boot
-    (`phx-build=36`, `phx-boot-state=2`, `phx-startup=31`, `phx-debug=No`), 4 GiB UMA VRAM heap,
-    DCN 3.1.4 async zero-copy display + BAR0 double-buffered HW cursor + Gamma-2.2 logarithmic
-    backlight (`debug.phxfb_bl_gamma=1`), opt-in idle GFXOFF, and direct `'N48N'` kernel transport
-    (ABI 1.12).
-  - `SMCPhxSensor.kext` publishing **11/11** native AppleSMC power/thermal keys alongside `PhxCPPC.kext`.
-  - SDMA6 full stop/resume/recovery and `CPPC_EPP=160` soak-harness compatibility (PR `#160`).
-- **Security & Trust**:
-  - **SIP `0x803`** with strict AMFI enforced via `NMTrust.kext` + AuxKC `NMTrustList.kext`
-    (**9** unique CDHashes across 11 trust images, all existing AuxKC kexts preserved, zero
-    `AMFIPass` / `amfi_get_out_of_my_way`).
-- **Metal Runtime & Native Execution Foundation**:
-  - `NVMTLDriver.bundle` with RADV Wave32 compute interlock (`NVMTL_COMPUTE_WAVE_SIZE=32`,
-    scoped `NVMTL_ALLOW_NN`), WindowServer 120 Hz CPU hot-path caches/elision
-    (`NVMTL_WS_HOTPATH_OPT`, PR `#156`), Compute P3 live dispatch + Private/UAV routing (PR `#157`),
-    IOSurface VMID-B selector-23 import + G1/G2 shadow diff (`NVMTL_RENDER_SHADOW_DIFF=1`, PR `#158`),
-    unified default-OFF `NVMTL_BACKEND=native` bus, and persistent shader caches.
-  - Native Blit/ICB/Query opt-in and G1/G2 780M live pixel-exact parity closure (PR `#165`, `#167`).
-- **Stage 3 AIR → NIR → ACO Direct Compiler (`libnullarc_air_nir.dylib`)**:
-  - Exact **6** exported symbols (Compute ABI v1 + Graphics ABI v2), exact **3** `/usr/lib`
-    dependencies (`libc++.1.dylib`, `libSystem.B.dylib`, `libz.1.dylib`), `MAX_LABELS=8192`.
-  - Phase 15 opt-in FC/ArgBuf/3D-Cube loader unblocking (`NVMTL_AIR_COMPILER_PHASE15=1`, PR `#161`)
-    and Phase 16 graphics PS/VS live parity + persistent GFX11 ISA disk cache warm-start
-    (PR `#167`; P3 GEMV 2.70x / UAV 1.67x, G2 graphics 1.20x cold→warm, byte-identical ISA).
-  - Translator B-29/B-36 offline fixes and the 19-export translator ABI (PR `#162`).
-- **VCN 4.0.2 VideoToolbox Media**:
-  - `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle` cold-start CoreMedia plug-in (exact 5 clear
-    default codecs: `avc1`, `avc3`, `hvc1`, `hev1`, `av01`; 0 DRM/FairPlay fourccs; `vp09` opt-in only).
-  - 4K H.264 8-bit / HEVC 8-bit / HEVC Main10 encode+decode with `PHX_VCN_ZEROCOPY_OUT=1` vs `0`
-    bit-identical hashes (PR `#159`), and `debug.phx_vcn_gpuvm=1` 4K decode + `WebKit.GPU`
-    pool-bytes verification (PR `#164`).
-- **CI, Release & Health Gates**:
-  - Unified strictly-offline CI runner (`tools/nullarc_offline_ci.py`) with `security-release-and-bench`,
-    `vcn-browser-and-bundle`, Wave 7 staging (`tools/release/verify_wave7_staging.py`), and privacy audit
-    gates (the prior `v0.8.0` baseline shipped at **39/39 PASS**; `v0.9.0` adds the Wave 7 suites);
-    live `tools/nullarc_health_check.py --strict` **8/8 PASS**; all 7 kernel/VCN fault counters
-    `0 → 0`; release bundle `tools/build_release_bundle.py --version v0.9.0` real archive round-trip PASS.
+- **Kernel & Power (`kKextBuild=36`, `PhxBringup EF2AD9F4`)**:
+  - W8-K1 raised the v2 sysctl OID cap `oids[128]` → `oids[256]`; **134/256 OIDs live**,
+    restoring the 7 PM power-limit/STAPM rows (`debug.phx_pm_power_limit_{mw,hold,applied,errors,rejected}`,
+    `debug.phx_pm_stapm_opn_mw=54`, `debug.phx_pm_stapm_cur_mw=50`) plus the 5
+    `debug.phx_wait_timeout_last_{pid,queue,seq,fence,count}` rows (KI-11 fixed live).
+  - W8-K2 SMU 13.0.4 `EDC_GFX` diagnosis kept the GFXOFF soak gate fail-closed; Stage S2
+    observed `debug.phx_gfxoff=0` throughout (only `SPL` toggled), GFXOFF parked safely for
+    Wave 9A.
+- **WindowServer 120 Hz (Wave 8B + Wave 8C)**:
+  - RC1/RC2/RC3 root-fix (PR `#175`): `waitUntilScheduled` on the compositor main thread
+    `37.4 % → 2.07 %` of `CGXUpdateDisplay`; `CoreDisplay::DisplayPipe::RunFullDisplayPipe`
+    wait branch `98 → 0`; `IOSurfaceCopyValue` tag-bump `8 → 0`.
+  - Wave 8C (PR `#176`, `NVMTLDriver E97BF87A`): per-root surface-keep byte accounting and
+    WindowServer-scoped 128 / 512 MiB caps. `debug.phx_mem_ref_host` `38,760+ → 0`,
+    `debug.phx_mem_bytes` `5.46 GiB → 588 MiB`, WindowServer CPU `68–83 % → 7.7–11.2 %`,
+    `nvmtl_vk_image_write` `21.3 % → 0.0 %`, `newTextureWithDescriptor:iosurface:plane:`
+    `20.3 % → 1.9 %`, `waitUntilScheduled` `2.2 % → 0.9 %` (KI-14 fixed live).
+- **Native Metal (W8-N1 / W8-N2)**:
+  - `NVMTL_BACKEND=native` live `transport_source=1 bus_created=1 failures=0` (borrowed/owned
+    `'N48N'` transport init).
+  - G2 render probe **11/11 exact** `4096/4096` (incl. selector-23 VMID-B IOSurface scenes);
+    headless `CAMetalLayer` present closure exact `4096/4096` `state=ok` with documented
+    `va=0x0` RADV present fallback (windowed native present → Wave 9A).
+- **Stage 3 AIR → NIR → ACO (W8-C1 / W8-C1b)**:
+  - Phase 17 post-tessellation VS lowering (direct + argument-table layouts) and `tg 32x2x1`
+    GEMV native Set-0 PC-mask fix (native AIR/ISA hit, 552 B ISA, 4/4 workloads bit-exact);
+    live-dylib direct compile 25/25 (`s_endpgm 0xBFB00000`).
+  - `libnullarc_air_nir.dylib` `CD31CFEF`, exact **6 exports / 3 `/usr/lib` deps**
+    (Graphics ABI v2).
+- **VCN 4.0.2 Media & Release Gates**:
+  - `libphxvcnvt.dylib` `23C46695` (18 exports), `PhxVcnVideoDecoder.bundle` `65EF6591`
+    (exact 5 clear default codecs), `phx-vcn.sh` PR `#172` `/usr/sbin/ioreg` + quote-strip
+    (post-reboot unquoted `backing=uma-wb-chunk`, 0 false quote-WARNs).
+  - SIP `0x803` with strict AMFI (`NMTrust` + `NMTrustList`, **9** unique CDHashes across 11
+    images, `debug.nmtrust_hashes=9`, `elsewhere=0`); `tools/nullarc_health_check.py --strict`
+    **8/8 PASS**; compat matrix effective **PASS=11 / FAIL=0 / SKIPPED=9**; all 7 fault
+    counters + `debug.phx_vcn_gpuvm_faults` = `0` (the prior `v0.8.0` baseline shipped at
+    **39/39** offline CI).
+
+### Prior Shipped Baseline — `v0.9.0` (`e0dd0ce7`, Wave 7 Final)
+
+`v0.9.0` was the Wave 7 baseline (`origin/main` at `e0dd0ce7`, PR `#156`–`#170`, published
+as the GitHub Release `v0.9.0`). Live acceptance evidence is recorded in
+[`docs/RELEASE-v0.9.0-DRAFT.md`](RELEASE-v0.9.0-DRAFT.md),
+[`docs/WAVE7-ACCEPTANCE-RUNBOOK.md`](WAVE7-ACCEPTANCE-RUNBOOK.md), and the external
+owner-approved Phase A + Phase B evidence archive.
 
 ### Prior Shipped Baseline — `v0.8.0` (`46927cb5`, Wave 6 Final)
 
@@ -60,53 +68,69 @@ Full release record: [`docs/RELEASE-v0.8.0.md`](RELEASE-v0.8.0.md) and
 
 ---
 
-## Active Roadmap — `v0.10.0 / Wave 8` Four-Track Plan
+## Active Roadmap — `v0.11.0 / Wave 9A` Three-Track Plan
 
-All Wave 8 work remains strictly **offline-first** (ASan/UBSan + Python suites + privacy audit,
-`nice -n 15`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) with default-OFF opt-in flags and fail-closed gates
-before any owner-approved 780M live acceptance run. `kKextBuild` MUST remain `36`; never bump it for
-an isolated change.
+All Wave 9A work remains strictly **offline-first** (ASan/UBSan + Python suites + privacy
+audit, `nice -n 15`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) with default-OFF opt-in flags and
+fail-closed gates before any owner-approved 780M live acceptance run. `kKextBuild` MUST
+remain `36`; never bump it for an isolated change.
 
-### Track 1 — Kernel / Power (`W8-K1`, `W8-K2`)
-- **W8-K1 — `PhxBringup` sysctl OID cap (`oids[128]` → `oids[256]`)**: planned next-kext revision
-  (new UUID; `kKextBuild=36` unchanged) restoring the 7 dropped PM STAPM/power-limit OIDs
-  (`debug.phx_pm_power_limit_mw`, `_hold`, `_applied`, `_errors`, `_rejected`,
-  `debug.phx_pm_stapm_opn_mw`, `debug.phx_pm_stapm_cur_mw`). Compose increment in reproducible
-  staging scripts; live deployment only with owner approval.
-- **W8-K2 — SMU13 `EDC_GFX` / P12-3 GFXOFF soak investigation**: root-cause `debug.phx_pm_throttler=4096`
-  (`ThrottlerStatus` bit 12 `THROTTLER_STATUS_BIT_EDC_GFX`) blocking `phx_gfxoff_soak.sh --live`
-  after SDMA0 unhalt. Keep the fail-closed gate intact until PMFW/SDMA6 proof exists; no live soak
-  acceptance is claimed yet.
+### Track W9-WS — WindowServer 120 Hz residual & P12-1 A/B closure
+- **P12-1 standalone env A/B:** capture owner-approved `NVMTL_WS_HOTPATH_OPT=0` vs `=1`
+  `sample WindowServer` dumps plus the Liquid Glass visual check; evaluate with the fixed
+  read-only `tools/bench/p12_ws_hotpath_ab.py` (`:` tree-art prefix + `Total number in stack`
+  terminator regression-tested in the v0.10.0 release-prep PR).
+- **Descriptor-variant root sharing / `_retiredBackings`:** review keep-root accounting for
+  descriptor variants (only cache-hit aliases share a root) and `_retiredBackings`
+  reclamation/telemetry for long-running compositor sessions (KI-14 residual).
+- **Observer settling:** add a `post_settle_sec`/pre-warm segment so observer-only rows such as
+  `render_tessellation_safety_gate` do not trip their VRAM-delta cap on prior-case settling.
 
-### Track 2 — Native Metal & WindowServer (`W8-N1`, `W8-N2`)
-- **W8-N1 — Unified `NVMTL_BACKEND=native` transport & present closure**: establish the live
-  `NVMTL_BACKEND=native` bus transport (`bus_created=0 failures=1` clean RADV fallback today) and
-  close drawable-backed native present + G2 offscreen shadow-diff coverage under explicit opt-in flags.
-- **W8-N2 — P12-1 standalone WindowServer 120 Hz A/B closure**: capture owner-approved
-  `NVMTL_WS_HOTPATH_OPT=0` vs `=1` `sample WindowServer` dumps plus the Liquid Glass visual check,
-  and evaluate them with the read-only `tools/bench/p12_ws_hotpath_ab.py` report helper.
+### Track W9-NATIVE — Native Metal present & G2 shadow-diff closure
+- **Windowed drawable present:** close the native `objc.present` path with a live windowed
+  WindowServer drawable (headless `CAMetalLayer` `va=0x0` falls back to RADV; forced unified
+  bus fail-closes `reason 6 / INVALID_ARG`).
+- **G2 shadow-diff telemetry:** wire a probe log sink (or sysctl counter) so
+  `NVMTL_RENDER_SHADOW_DIFF=1` emits an explicit `shadow-diff[g2]: status=exact N/N` line.
+- **OID naming reconciliation:** document/align SDMA observability (`phx-sdma0-halted` ioreg
+  plus `debug.phx_gfxoff` / `debug.phx_gfxoff_entries`; `debug.phx_sdma6_*` do not exist on
+  build 36).
 
-### Track 3 — Stage 3 AIR → NIR → ACO (`W8-C1`, `W8-C2`)
-- **W8-C1 — Phase 17 compiler coverage expansion**: extend AIR→NIR→ACO loader/graphics parity
-  coverage for remaining MSL edge cases while preserving the exact **6 exports / 3 `/usr/lib` deps**
-  `libnullarc_air_nir.dylib` ABI (Graphics ABI v2) and opt-in isolation.
-- **W8-C2 — Live parity & persistent GFX11 ISA cache validation**: validate Phase 17 parity probes
-  and `.nmisa` warm-start telemetry under explicit opt-in, keeping the RADV fallback and
-  `NVMTL_NO_NATIVE_*` kill-switches unchanged.
+### Track W9-GFXOFF — SMU13 `EDC_GFX` / P12-3 GFXOFF soak closure
+- **W8-K2 follow-through:** root-cause PMFW `EDC_GFX` (`ThrottlerStatus` bit 12, `4096`)
+  assertion on this 780M and determine with owner-approved PMFW/SDMA6 evidence whether the
+  asserted bit is benign for GFXOFF entry/exit. Keep `phx_gfxoff_soak.sh` fail-closed and
+  `debug.phx_gfxoff=0` (safely parked) until that proof exists; no live soak acceptance is
+  claimed.
 
-### Track 4 — Engineering Hygiene & EFI Sync (`W8-E1`, `W8-E2`)
-- **W8-E1 (Item 220, this lane)** — `v0.9.0` roadmap/KNOWN_ISSUES sync, `phx-vcn.sh` quoted
-  `ioreg` backing WARN fix (a genuine `bar0` or short pool still warns), rate-based + segmented
-  zero-copy liveness threshold for `browser_safari_webgl_vt_observer` (fixes the 52-flips/5 s
-  marginal cadence without masking 0-flip regressions or freezes), and the read-only
-  `tools/bench/p12_ws_hotpath_ab.py` `sample` A/B harness with offline fixture tests wired into
-  `tools/nullarc_offline_ci.py`.
-- **W8-E2 — EFI/AuxKC/NVTrustList sync**: synchronize the EFI snapshot, AuxKC `NMTrustList.kext`,
-  `/usr/sbin/ioreg` `phx-vcn.sh` redeploy, and release records with the next owner-approved kext
-  revision, preserving strict AMFI, atomic `RENAME_SWAP` swaps, and the `nvrm610.conf` hardlink inode.
-- **Cross-track hygiene**: keep every Wave 8 lane gated in `tools/nullarc_offline_ci.py` (strictly
-  offline, `nice -n 15`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) and
+### Cross-Track Hygiene
+- Keep every Wave 9A lane gated in `tools/nullarc_offline_ci.py` (strictly offline,
+  `nice -n 15 --jobs 2`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) and
   `.github/scripts/privacy_audit.py --diff origin/main` at 0 violations.
+- W8-E2 EFI/AuxKC/NVTrustList sync and release records stay owner-approved only.
+
+---
+
+## Wave 8 Historical Record (`v0.10.0`, PR `#171`–`#176`)
+
+The Wave 8 full-stack lanes were landed offline first, then accepted live in Stage S2 and
+Wave 8C and shipped on `main` through PR `#171`–`#176`:
+
+- **W8-K1 / W8-K2 (PR `#171`)**: `PhxBringup` sysctl OID cap `oids[128]` → `oids[256]` (new
+  kext UUID `EF2AD9F4`; `kKextBuild=36` unchanged), restoring the 7 PM STAPM/power-limit OIDs;
+  SMU 13.0.4 `EDC_GFX` root-cause diagnosis in
+  [`docs/WAVE8-K2-SMU13-EDC-GFX-DIAGNOSIS.md`](WAVE8-K2-SMU13-EDC-GFX-DIAGNOSIS.md) with the
+  fail-closed soak gate unchanged.
+- **W8-E1 (PR `#172`)**: `phx-vcn.sh` quote-WARN fix, Safari liveness rate threshold,
+  `tools/bench/p12_ws_hotpath_ab.py` sample A/B harness, roadmap sync.
+- **W8-N1 / W8-N2 (PR `#173`)**: unified `NVMTL_BACKEND=native` transport init, G2 IOSurface
+  VMID-B shadow-diff coverage, and headless `CAMetalLayer` present closure + probe.
+- **W8-C1 / W8-C1b (PR `#174`)**: Stage 3 Phase 17 post-tessellation VS lowering + GEMV
+  native Set-0 PC-mask fix; unchanged exact 6-export / 3-system-lib ABI.
+- **Wave 8B RC1/RC2/RC3 (PR `#175`)**: 120 Hz WindowServer stutter root-fix and
+  `debug.phx_wait_timeout_last_*` attribution (KI-13).
+- **Wave 8C (PR `#176`)**: surface-keep per-root byte accounting + WindowServer-scoped caps
+  (KI-14 fixed live on `E97BF87A`).
 
 ---
 
@@ -128,7 +152,7 @@ through PR `#156`–`#170` (including the Wave 7C lanes and P13-E release gates)
   guards behind `NVMTL_AIR_COMPILER_PHASE15=1` with unchanged exact 6-export / 3-`/usr/lib`-dep ABI.
 - **P12-1 — WindowServer 120 Hz `NVMTLDriver` CPU Hot-Path (PR `#156`)**: bounded hot-path caches,
   state elision, and pools with `NVMTL_WS_HOTPATH_OPT` kill-switch; standalone `sample` A/B now
-  supported offline by `tools/bench/p12_ws_hotpath_ab.py` (W8-E1).
+  supported offline by `tools/bench/p12_ws_hotpath_ab.py` (W8-E1; parser fix in v0.10.0 prep).
 - **P12-2 — VCN IOSurface Zero-Copy Direct Decode & 4K AV1 Fixtures (PR `#159`)**: `PHX_VCN_ZEROCOPY_OUT`
   zero-copy output, fail-closed eligibility checks, and 4K AV1 8/10-bit fixtures.
 - **P12-3 — SDMA6 Recovery & `CPPC_EPP=160` Soak Compatibility (PR `#160`)**: SDMA6 full
