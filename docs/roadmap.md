@@ -4,54 +4,72 @@
 
 ---
 
-## Shipped Baseline — `v0.10.0` (`eb582242`, Wave 8 + Wave 8B + Wave 8C Final)
+## Shipped Baseline — `v0.11.0` (`a354477c`, Wave 9A — W9-WS + W9-NATIVE + W9-GFXOFF)
 
-`v0.10.0` is the current Wave 8 full-stack baseline (`origin/main` at
-`eb58224271f14f4d8764cb6d6f55bd11f2620947`, landed through PR `#171`–`#176`; release-prep
-in `docs/RELEASE-v0.10.0.md`, pending owner merge/tag/publication). Live acceptance evidence
-is recorded in the external Stage S2 + Wave 8C post-reboot reports; nothing in this repository
-authorizes live EFI, AuxKC, NVRAM, SIP, AMFI, kext, or GPU/VCN mutations.
+`v0.11.0` is the current Wave 9A baseline (`origin/main` at
+`a354477c21d0f126b9c9dea84e55342c29593684`, landed through PR `#178`–`#180`; release-prep
+in `docs/RELEASE-v0.11.0.md`, pending owner merge/tag/publication). Live acceptance evidence
+is recorded in the external Wave 9B Stage S2 report; nothing in this repository authorizes
+live EFI, AuxKC, NVRAM, SIP, AMFI, kext, or GPU/VCN mutations.
 
 ### Verified 780M Live Stack (`0` GPU / Display / VCN Faults)
 
-- **Kernel & Power (`kKextBuild=36`, `PhxBringup EF2AD9F4`)**:
-  - W8-K1 raised the v2 sysctl OID cap `oids[128]` → `oids[256]`; **134/256 OIDs live**,
-    restoring the 7 PM power-limit/STAPM rows (`debug.phx_pm_power_limit_{mw,hold,applied,errors,rejected}`,
-    `debug.phx_pm_stapm_opn_mw=54`, `debug.phx_pm_stapm_cur_mw=50`) plus the 5
-    `debug.phx_wait_timeout_last_{pid,queue,seq,fence,count}` rows (KI-11 fixed live).
-  - W8-K2 SMU 13.0.4 `EDC_GFX` diagnosis kept the GFXOFF soak gate fail-closed; Stage S2
-    observed `debug.phx_gfxoff=0` throughout (only `SPL` toggled), GFXOFF parked safely for
-    Wave 9A.
-- **WindowServer 120 Hz (Wave 8B + Wave 8C)**:
-  - RC1/RC2/RC3 root-fix (PR `#175`): `waitUntilScheduled` on the compositor main thread
-    `37.4 % → 2.07 %` of `CGXUpdateDisplay`; `CoreDisplay::DisplayPipe::RunFullDisplayPipe`
-    wait branch `98 → 0`; `IOSurfaceCopyValue` tag-bump `8 → 0`.
-  - Wave 8C (PR `#176`, `NVMTLDriver E97BF87A`): per-root surface-keep byte accounting and
-    WindowServer-scoped 128 / 512 MiB caps. `debug.phx_mem_ref_host` `38,760+ → 0`,
-    `debug.phx_mem_bytes` `5.46 GiB → 588 MiB`, WindowServer CPU `68–83 % → 7.7–11.2 %`,
-    `nvmtl_vk_image_write` `21.3 % → 0.0 %`, `newTextureWithDescriptor:iosurface:plane:`
-    `20.3 % → 1.9 %`, `waitUntilScheduled` `2.2 % → 0.9 %` (KI-14 fixed live).
-- **Native Metal (W8-N1 / W8-N2)**:
-  - `NVMTL_BACKEND=native` live `transport_source=1 bus_created=1 failures=0` (borrowed/owned
-    `'N48N'` transport init).
-  - G2 render probe **11/11 exact** `4096/4096` (incl. selector-23 VMID-B IOSurface scenes);
-    headless `CAMetalLayer` present closure exact `4096/4096` `state=ok` with documented
-    `va=0x0` RADV present fallback (windowed native present → Wave 9A).
-- **Stage 3 AIR → NIR → ACO (W8-C1 / W8-C1b)**:
-  - Phase 17 post-tessellation VS lowering (direct + argument-table layouts) and `tg 32x2x1`
-    GEMV native Set-0 PC-mask fix (native AIR/ISA hit, 552 B ISA, 4/4 workloads bit-exact);
-    live-dylib direct compile 25/25 (`s_endpgm 0xBFB00000`).
-  - `libnullarc_air_nir.dylib` `CD31CFEF`, exact **6 exports / 3 `/usr/lib` deps**
-    (Graphics ABI v2).
-- **VCN 4.0.2 Media & Release Gates**:
-  - `libphxvcnvt.dylib` `23C46695` (18 exports), `PhxVcnVideoDecoder.bundle` `65EF6591`
-    (exact 5 clear default codecs), `phx-vcn.sh` PR `#172` `/usr/sbin/ioreg` + quote-strip
-    (post-reboot unquoted `backing=uma-wb-chunk`, 0 false quote-WARNs).
+- **Kernel & Power (`kKextBuild=36`, `PhxBringup 3D16E706`)**:
+  - Stage S2 Gate 1: `phx-build=36`, `phx-boot-state=2`, `phx-startup=31`, `phx-debug=No`,
+    `phx-vcn-fw=True`, **139/256 OIDs live** (7 PM rows + 5 new SMU13 throttler diagnostics
+    + 5 `debug.phx_wait_timeout_last_*` rows + `debug.phx_vcn_gpuvm=1`).
+  - W9-GFXOFF (PR `#180`): 5 read-only SMU13 `ThrottlerStatus` OIDs + pure classifier,
+    bounded opt-in `--allow-transient-edc-gfx[=N]`, `--baseline-sec` A/B report, build-36 key
+    reconciliation (`debug.phx_gfxoff_sdma_*` + ioreg `phx-sdma0-halted`; no
+    `debug.phx_sdma6_*`). Gate 4 completed safely (`exit_code=0`, `abort_reason=""`,
+    `hard_bit_samples=0`, 0 faults, `WindowServer` PID 204 stable, `debug.phx_gfxoff=0`
+    restored) but `pass=false`: active desktop load (`busy=26.5%`, `zc_flips_delta=2403`)
+    prevented `500 ms` idle GFXOFF entry (`entries_delta=0`) and kernel
+    `edc_gfx_max_consec=4 > 2` (temps `33.1–38.8 °C`, 0 hard bits); `PHX_GFXOFF=0` /
+    `PHX_SDMA_UNHALT=0` remain default-OFF.
+- **WindowServer W9-WS (PR `#178`, `NVMTLDriver C5AD9EDF`)**:
+  - Shared root backing per `(IOSurfaceID, plane)` across compatible `fbo` / `ropt` /
+    sRGB-twin variants, `_vramOn` weak cache, `_retiredBackings` byte accounting, lock-scoped
+    alias/root imports, lock-free `nvmtl_ss_epoch()`, kill switch
+    `NVMTL_WS_SHARE_ROOT_BACKING=0`.
+  - Stage S2 Gate 2: `surface root sharing: ON (hotpath=1)`, `debug.phx_mem_ref_host=0` and
+    `debug.phx_mem_ref_cap=0` across 15/15 samples, `debug.phx_mem_bytes=819–866 MiB`
+    (post-check `820.7 MiB`), `nvmtl_vk_image_write=0`, `nvmtl_vk_image_destroy=0`,
+    `waitUntilScheduled` `3.0–3.4%` of `CGXUpdateDisplay`, live `nvmtl_surface_make_alias`
+    observed. Active desktop churn (~35% WindowServer CPU) is normal active compositing,
+    bounded at ~821 MiB.
+- **Native Metal W9-NATIVE (PR `#179`)**:
+  - Opt-in `NVMTL_RENDER_G2_AIR_NIR=1` Graphics ABI v2 bridge (5 GFX11 NGG-VS/PS invariants +
+    fixed binding layout, fail-closed to RADV), structured `shadow-diff[g2]` sink, and pure
+    headless-vs-windowed `CAMetalLayer` present contract (`present_headless_rejects`).
+  - Stage S2 Gate 3: all live probe runs passed `11/11` / `4096/4096` exact / 0 faults; live
+    `libnullarc_air_nir.dylib` (`CD31CFEF`, Graphics ABI v2) compiled and cached 4 real
+    `.nmisa` entries. Honest runtime notes: `metal_native_render_g2_probe` fell back
+    fail-closed to RADV (no `shadow-diff[g2]: status=exact` line emitted yet) and
+    `metal_native_present_probe` fell back cleanly to RADV with headless drawable
+    `va=0x0 cookie=0`.
+- **Security, VCN & Release Gates**:
   - SIP `0x803` with strict AMFI (`NMTrust` + `NMTrustList`, **9** unique CDHashes across 11
-    images, `debug.nmtrust_hashes=9`, `elsewhere=0`); `tools/nullarc_health_check.py --strict`
-    **8/8 PASS**; compat matrix effective **PASS=11 / FAIL=0 / SKIPPED=9**; all 7 fault
-    counters + `debug.phx_vcn_gpuvm_faults` = `0` (the prior `v0.8.0` baseline shipped at
-    **39/39** offline CI).
+    images, regenerated for `C5AD9EDF`, `debug.nmtrust_hashes=9`, `elsewhere=0`), exact 5-kext
+    AuxKC, zero `phxdebug=1`; `tools/nullarc_health_check.py --strict` **8/8 PASS**; all 7
+    fault counters + `debug.phx_vcn_gpuvm_faults` = `0`.
+  - Merged `main` `a354477c` offline CI **54 PASS / 0 FAIL / 0 TIMEOUT / 0 SKIPPED**; privacy
+    audit **0 violations** (1853 tracked files). `libnullarc_air_nir.dylib` unchanged
+    (exact 6 exports / 3 `/usr/lib` deps, Graphics ABI v2); `libphxvcnvt.dylib` `23C46695`
+    (18 exports); `PhxVcnVideoDecoder.bundle` `65EF6591` (exact 5 clear default codecs);
+    `phx-vcn.sh` PR `#172` quote fix (the prior `v0.8.0` baseline shipped at **39/39**
+    offline CI).
+
+### Prior Shipped Baseline — `v0.10.0` (`eb582242`, Wave 8 + Wave 8B + Wave 8C Final)
+
+`v0.10.0` was the Wave 8 full-stack baseline (`origin/main` at
+`eb58224271f14f4d8764cb6d6f55bd11f2620947`, PR `#171`–`#176`; release notes in
+`docs/RELEASE-v0.10.0.md`). Live-verified highlights: `PhxBringup EF2AD9F4` (`134/256` OIDs),
+`NVMTLDriver E97BF87A` (Wave 8B RC1/RC2/RC3 120 Hz stutter root-fix + Wave 8C per-root
+surface-keep byte accounting), `debug.phx_mem_ref_host` `38,760+ → 0`, `debug.phx_mem_bytes`
+`5.46 GiB → 588 MiB`, `nvmtl_vk_image_write` `21.3 % → 0.0 %`, G2 render `11/11` exact
+`4096/4096`, and `libnullarc_air_nir.dylib` Phase 17 + GEMV Set-0 fix. Full record:
+`docs/RELEASE-v0.10.0.md`.
 
 ### Prior Shipped Baseline — `v0.9.0` (`e0dd0ce7`, Wave 7 Final)
 
@@ -68,56 +86,53 @@ Full release record: [`docs/RELEASE-v0.8.0.md`](RELEASE-v0.8.0.md) and
 
 ---
 
-## Active Roadmap — `v0.11.0 / Wave 9A` Three-Track Plan
+## Wave 9A Historical Record (`v0.11.0`, PR `#178`–`#180`)
 
-All Wave 9A work remains strictly **offline-first** (ASan/UBSan + Python suites + privacy
-audit, `nice -n 15`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) with default-OFF opt-in flags and
-fail-closed gates before any owner-approved 780M live acceptance run. `kKextBuild` MUST
-remain `36`; never bump it for an isolated change.
+The Wave 9A lanes landed offline first and were live-verified in Wave 9B Stage S2 on the
+780M (`PhxBringup 3D16E706`, `NVMTLDriver C5AD9EDF`, 0 faults, `nullarc_health_check.py
+--strict` 8/8 PASS):
 
-### Track W9-WS — WindowServer 120 Hz residual & P12-1 A/B closure
-- **P12-1 standalone env A/B:** capture owner-approved `NVMTL_WS_HOTPATH_OPT=0` vs `=1`
-  `sample WindowServer` dumps plus the Liquid Glass visual check; evaluate with the fixed
-  read-only `tools/bench/p12_ws_hotpath_ab.py` (`:` tree-art prefix + `Total number in stack`
-  terminator regression-tested in the v0.10.0 release-prep PR).
-- **Descriptor-variant root sharing / `_retiredBackings`:** implemented (Wave 9A, default ON). One root backing
-  (Host Bo import + selector-23 export + `nvk_image`) is shared per `(IOSurfaceID, plane)` across compatible
-  `fbo` / `ropt` / sRGB-twin pixel-format variants; incompatible dimensions/pitch/format/element size or
-  ShaderWrite on a non-storage root falls back to a dedicated root. `_retiredBackings` bytes are now included in
-  `nvmtl_surface_keep_size` (in-place upgrades can no longer undercount wired memory), and the
-  `NVMTL_WS_SHARE_ROOT_BACKING=0` kill switch (or `NVMTL_WS_HOTPATH_OPT=0`) restores per-variant roots for
-  isolation. `_vramOn` roots are weakly cached/shared (still never pinned by the keep table), and alias creation
-  runs outside the device monitor with a lock-free `nvmtl_ss_epoch()` / cached grant-generation probe.
-- **Observer settling:** add a `post_settle_sec`/pre-warm segment so observer-only rows such as
-  `render_tessellation_safety_gate` do not trip their VRAM-delta cap on prior-case settling.
+- **W9-WS (PR `#178`, Item 226):** shared root backing per `(IOSurfaceID, plane)` across
+  compatible `fbo` / `ropt` / sRGB-twin variants, `_vramOn` weak cache, `_retiredBackings`
+  byte accounting in `nvmtl_surface_keep_size`, lock-scoped alias/root imports, lock-free
+  `nvmtl_ss_epoch()`, kill switch `NVMTL_WS_SHARE_ROOT_BACKING=0`. Live: root sharing
+  `ON (hotpath=1)`, `mem_ref_host=0`, `mem_ref_cap=0`, `mem_bytes=819–866 MiB`,
+  `nvmtl_vk_image_write=0`, `nvmtl_vk_image_destroy=0`, `waitUntilScheduled` `3.0–3.4%`,
+  `nvmtl_surface_make_alias` observed.
+- **W9-NATIVE (PR `#179`, Item 227):** opt-in `NVMTL_RENDER_G2_AIR_NIR=1` AIR→NIR Graphics
+  ABI v2 bridge with five GFX11 NGG-VS/PS invariants + fixed binding layout (fail-closed to
+  RADV), canonical `shadow-diff[g2]` sink, and headless-vs-windowed `CAMetalLayer` present
+  contract; see [`docs/WAVE9A-W9-NATIVE-AIR-NIR-G2.md`](WAVE9A-W9-NATIVE-AIR-NIR-G2.md).
+  Live: all probe runs `11/11` / `4096/4096` exact / 0 faults, real dylib compiled/cached 4
+  `.nmisa` entries; honest fail-closed notes: no `shadow-diff[g2]: status=exact` line emitted
+  live (G2 capture fell back to RADV) and present probe fell back to RADV on headless
+  `va=0x0 cookie=0`.
+- **W9-GFXOFF (PR `#180`, Item 228):** pure SMU13 `ThrottlerStatus` classifier, 5 read-only
+  OIDs (139/256, `kKextBuild=36`), bounded opt-in `--allow-transient-edc-gfx[=N]`,
+  `--baseline-sec` A/B report, build-36 key reconciliation; see
+  [`docs/WAVE9-GFXOFF-AB-RUNBOOK.md`](WAVE9-GFXOFF-AB-RUNBOOK.md). Live: `--check-keys` PASS,
+  SDMA0 unhalt PASS, bounded 20 s + 30 s A/B soak `exit_code=0` / `abort_reason=""` /
+  `hard_bit_samples=0` / 0 faults / `debug.phx_gfxoff=0` restored, but `pass=false`:
+  `entries_delta=0` under active desktop load (`busy=26.5%`, `zc_flips_delta=2403`) and
+  kernel `edc_gfx_max_consec=4 > 2` (temps `33.1–38.8 °C`, 0 hard bits). `PHX_GFXOFF=0` /
+  `PHX_SDMA_UNHALT=0` remain default-OFF.
 
-### Track W9-NATIVE — Native Metal present & G2 shadow-diff closure
-- **AIR→NIR Graphics ABI v2 → Native Render G2 bridge (offline landed):** opt-in `NVMTL_RENDER_G2_AIR_NIR=1`
-  routes G2 VS/PS through the Stage 3 dylib, fail-closed to RADV, enforcing the five GFX11 NGG-VS/PS invariants
-  and fixed USER_DATA binding layout; see [`docs/WAVE9A-W9-NATIVE-AIR-NIR-G2.md`](WAVE9A-W9-NATIVE-AIR-NIR-G2.md).
-- **Windowed drawable present:** close the native `objc.present` path with a live windowed
-  WindowServer drawable (headless `CAMetalLayer` `va=0x0` falls back to RADV; forced unified
-  bus fail-closes `reason 6 / INVALID_ARG`). Offline headless-vs-windowed contract + probe checks landed;
-  live windowed acceptance remains.
-- **G2 shadow-diff telemetry:** wire a probe log sink (or sysctl counter) so
-  `NVMTL_RENDER_SHADOW_DIFF=1` emits an explicit `shadow-diff[g2]: status=exact N/N` line. Offline release-log
-  filter + default stderr sink + plugin stderr mirror landed; live probe capture remains.
-- **OID naming reconciliation:** document/align SDMA observability (`phx-sdma0-halted` ioreg
-  plus `debug.phx_gfxoff` / `debug.phx_gfxoff_entries`; `debug.phx_sdma6_*` do not exist on
-  build 36).
+### Active Roadmap — Wave 10 (offline-first, owner-approved live only)
 
-### Track W9-GFXOFF — SMU13 `EDC_GFX` / P12-3 GFXOFF soak closure
-- **W8-K2 follow-through:** root-cause PMFW `EDC_GFX` (`ThrottlerStatus` bit 12, `4096`)
-  assertion on this 780M and determine with owner-approved PMFW/SDMA6 evidence whether the
-  asserted bit is benign for GFXOFF entry/exit. Keep `phx_gfxoff_soak.sh` fail-closed and
-  `debug.phx_gfxoff=0` (safely parked) until that proof exists; no live soak acceptance is
-  claimed.
-
-### Cross-Track Hygiene
-- Keep every Wave 9A lane gated in `tools/nullarc_offline_ci.py` (strictly offline,
-  `nice -n 15 --jobs 2`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) and
-  `.github/scripts/privacy_audit.py --diff origin/main` at 0 violations.
-- W8-E2 EFI/AuxKC/NVTrustList sync and release records stay owner-approved only.
+- **W10-WS:** capture the standalone P12-1 `NVMTL_WS_HOTPATH_OPT=0` vs `=1` `sample
+  WindowServer` A/B plus Liquid Glass visual check with the fixed
+  `tools/bench/p12_ws_hotpath_ab.py`; add `post_settle_sec`/pre-warm settling for the
+  observer-only `render_tessellation_safety_gate` VRAM-delta cap.
+- **W10-NATIVE:** live windowed WindowServer drawable native present; diagnostic logging for
+  the exact `g2_runtime` refusal mask bit so the live `shadow-diff[g2]: status=exact N/N`
+  line can be captured.
+- **W10-GFXOFF:** quiet-desktop GFXOFF entry/idle-power A/B and policy review of the kernel
+  `edc_gfx_max_consec` counter; keep the soak gate fail-closed and `PHX_GFXOFF=0` /
+  `PHX_SDMA_UNHALT=0` default-OFF until owner-approved PMFW evidence exists.
+- **Cross-track hygiene:** keep every lane gated in `tools/nullarc_offline_ci.py` (strictly
+  offline, `nice -n 15 --jobs 2`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) and
+  `.github/scripts/privacy_audit.py --diff origin/main` at 0 violations; `kKextBuild` MUST
+  remain `36`; W8-E2 EFI/AuxKC/NMTrustList sync and release records stay owner-approved only.
 
 ---
 
