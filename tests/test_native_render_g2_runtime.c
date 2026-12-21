@@ -92,6 +92,7 @@ typedef struct {
     int force_vs_nbuffers;   /* -1 = default */
     int force_ps_nbuffers;   /* -1 = default */
     int force_vs_inputs;     /* default 0: VS [[stage_in]] vertex-input table present */
+    uint32_t force_vs_dw0;   /* 0 = default NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0 */
     int calls;
     int vs_calls;
     int ps_calls;
@@ -215,6 +216,10 @@ static int mock_compile_graphics(const char *air, uint32_t stage, int allow_text
         c->vs_calls++;
         mock_fill_vs_meta(out, c);
         if (mock_make_isa(&out->isa, &out->isa_bytes, stage, c->bad_vs_isa) != 0) return -1;
+        if (c->force_vs_dw0 != 0u && !c->bad_vs_isa) {
+            uint32_t *dw = (uint32_t *)(void *)out->isa;
+            dw[0] = c->force_vs_dw0;
+        }
         return 0;
     }
     if (stage == NULLARC_AIR_NIR_STAGE_FRAGMENT) {
@@ -4297,11 +4302,101 @@ static void test_air_nir_bridge_real_dylib(void)
         nvmtl_g2_runtime_stats_reset();
         CHECK(nvmtl_g2_runtime_compile_graphics_air(vs_patch_ll, NULLARC_AIR_NIR_STAGE_VERTEX, &bad_out) == -1,
               "bridge refuses unsupported air.patch VS fail-closed");
+        CHECK(nvmtl_g2_runtime_last_compile_error() != NULL &&
+              nvmtl_g2_runtime_last_compile_error()[0] != '\0',
+              "bridge compile reject preserves non-empty diagnostic string");
         nvmtl_g2_runtime_stats_get(&st);
         CHECK(st.g2_air_nir_attempts == 1ull && st.g2_air_nir_fallbacks == 1ull &&
               st.g2_air_nir_hits == 0ull && hook_calls == 0,
               "bridge unsupported-feature refusal telemetry");
     }
+
+    /* Wave 11 W11-NM3: unused !"air.position" + !"air.arg_unused" PS and 0-buffer textured PS.
+     * Opt-in via NVMTL_G2_TEST_W11_DYLIB=1 so pre-W11 dylib binaries tested by wave9a remain green
+     * while W11 rebuilt dylibs run the full end-to-end PS regression suite. */
+    const char *w11_dylib_env = getenv("NVMTL_G2_TEST_W11_DYLIB");
+    char *ps_unused_pos_ll = g2_test_read_text("tests/fixtures/stage3_air_nir/gfx_ps_unused_position.ll");
+    char *ps_unused_tex0_ll = g2_test_read_text("tests/fixtures/stage3_air_nir/gfx_ps_unused_position_tex0buf.ll");
+    if (have_vs && w11_dylib_env && strcmp(w11_dylib_env, "1") == 0 &&
+        ps_unused_pos_ll && ps_unused_tex0_ll) {
+        nvmtl_g1_runtime_compiled_shader ps_upos, ps_utex0;
+        memset(&ps_upos, 0, sizeof ps_upos);
+        memset(&ps_utex0, 0, sizeof ps_utex0);
+        const int ok_upos = nvmtl_g2_runtime_compile_graphics_air(
+            ps_unused_pos_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_upos) == 0;
+        const int ok_utex0 = nvmtl_g2_runtime_compile_graphics_air(
+            ps_unused_tex0_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_utex0) == 0;
+        CHECK(ok_upos && ps_upos.spi_baryc_cntl == 0x00020000u && ps_upos.spi_ps_input_ena == 2u,
+              "W11 real dylib: PS with unused air.position compiles with SPI_BARYC_CNTL=0x00020000");
+        CHECK(ok_utex0 && ps_utex0.spi_baryc_cntl == 0x00020000u &&
+              ps_utex0.n_buffers == 0u && ps_utex0.desc_table_sgpr_offset == 0u &&
+              ps_utex0.user_sgprs == 2u && ps_utex0.has_textures == 1u,
+              "W11 real dylib: 0-buffer textured PS with unused air.position compiles cleanly");
+        if (ok_utex0) {
+            uint8_t set0[64];
+            memset(set0, 0, sizeof set0);
+            test_rig r;
+            scene_opts o;
+            scene_opts_defaults(&o);
+            o.with_fbo = 0;
+            rig_init(&r);
+            rig_begin(&r, &o);
+            nvmtl_g2_runtime_pipeline pd;
+            memset(&pd, 0, sizeof pd);
+            pd.color_attachment_count = 1u;
+            pd.sample_count = 1u;
+            pd.color_pixel_format[0] = o.color_fmt0;
+            pd.color_write_mask[0] = 0xFu;
+            nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, vs_ll, ps_unused_tex0_ll);
+            nvmtl_g1_surface_desc tex;
+            memset(&tex, 0, sizeof tex);
+            tex.surface_id = 11u;
+            tex.vmid_b_va = 0xFFFF800000400000ull;
+            tex.vmid_a_va = 0x000100400000ull;
+            tex.width = 64u; tex.height = 64u;
+            tex.row_pitch_bytes = 256u; tex.alloc_bytes = 16384ull;
+            tex.mip_count = 1u; tex.array_length = 1u; tex.sample_count = 1u;
+            tex.format = NVMTL_G1_FMT_RGBA8_UNORM;
+            tex.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+            tex.tex_type = NVMTL_G1_TEX_2D;
+            tex.last_owner = NVMTL_G1_OWNER_NATIVE;
+            nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &tex);
+            nvmtl_g1_sampler_desc samp;
+            memset(&samp, 0, sizeof samp);
+            samp.min_filter = NVMTL_G1_FILTER_LINEAR;
+            samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
+            samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+            samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+            samp.max_anisotropy = 1u;
+            nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, &samp);
+            rig_add_draws(&r, &o);
+            rig_end(&r);
+            r.io.set0_va = T_SET0_VA;
+            r.io.set0_cpu_buf = set0;
+            r.io.set0_cap = sizeof set0;
+            nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+            nvmtl_g2_runtime_stats_reset();
+            const int trc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+            if (trc != 0) fprintf(stderr, "W11 0-buf textured bridge failed: %s\n", nvmtl_g2_runtime_last_error());
+            CHECK(trc == 0 && r.res.textured == 1u && r.res.set0_bytes_written == 64u,
+                  "W11 real dylib: 0-buffer textured PS encodes & submits end-to-end");
+            uint32_t v = 0u;
+            CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                                   NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &v) == 0 &&
+                  v == (uint32_t)(T_SET0_VA & 0xFFFFFFFFull),
+                  "W11 0-buf textured IB USER_DATA_PS[0] = Set-0 table BDA lo");
+            CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                                   NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &v) == 0 &&
+                  v == (uint32_t)(T_SET0_VA >> 32),
+                  "W11 0-buf textured IB USER_DATA_PS[1] = Set-0 table BDA hi");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+        nvmtl_g1_runtime_compiled_shader_free(&ps_upos);
+        nvmtl_g1_runtime_compiled_shader_free(&ps_utex0);
+    }
+    free(ps_unused_pos_ll);
+    free(ps_unused_tex0_ll);
 
     nvmtl_g1_runtime_compiled_shader_free(&vs);
     nvmtl_g1_runtime_compiled_shader_free(&ps);
@@ -4512,6 +4607,335 @@ static void test_vertex_descriptor_stage_in(void)
     free(aux);
 }
 
+/* ---- Wave 11 W11-NM3: VMID-B surface backing planner, split D32F_S8, 0-buf tex PS, UChar4 stage_in, diag log ---- */
+
+static void test_w11_surface_backing_plan(void)
+{
+    nvmtl_g2_surface_backing_plan p;
+    const uint32_t T2D = 2u;     /* MTLTextureType2D */
+    const uint32_t T2D_MS = 4u;  /* MTLTextureType2DMultisample */
+    const uint32_t ALIGN_64K = 65536u;
+
+    /* D32F 1x: 64 KiB-aligned SW_MODE=24 Z plane only. */
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 1 &&
+          p.eligible == 1 && p.is_depth == 1 && p.has_stencil == 0 &&
+          p.sw_mode == 24u && p.align_bytes == ALIGN_64K &&
+          p.primary_bytes >= ALIGN_64K && (p.primary_bytes % ALIGN_64K) == 0u &&
+          p.secondary_bytes == 0u,
+          "W11 backing plan: Depth32Float 1x eligible with 64 KiB alignment and SW_MODE=24");
+
+    /* D32F 4x: 64 KiB-aligned SW_MODE=24 Z plane covering 4 samples. */
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D_MS, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT, 64u, 64u, 4u, 1u, 1u, 1u, &p) == 1 &&
+          p.eligible == 1 && p.is_depth == 1 && p.has_stencil == 0 &&
+          p.sw_mode == 24u &&
+          p.primary_bytes >= 64u * 64u * 4u * 4u && (p.primary_bytes % ALIGN_64K) == 0u,
+          "W11 backing plan: Depth32Float 4x eligible and 64 KiB-aligned");
+
+    /* Depth32Float_Stencil8 1x: split Z + S planes, both 64 KiB-aligned SW_MODE=24. */
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 1 &&
+          p.eligible == 1 && p.is_depth == 1 && p.has_stencil == 1 &&
+          p.sw_mode == 24u && p.align_bytes == ALIGN_64K &&
+          p.primary_bytes >= ALIGN_64K && (p.primary_bytes % ALIGN_64K) == 0u &&
+          p.secondary_bytes >= ALIGN_64K && (p.secondary_bytes % ALIGN_64K) == 0u,
+          "W11 backing plan: Depth32Float_Stencil8 1x yields split 64 KiB Z + S planes");
+
+    /* Depth32Float_Stencil8 4x: unsupported -> fail-closed. */
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D_MS, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, 64u, 64u, 4u, 1u, 1u, 1u, &p) == 0 &&
+          p.eligible == 0,
+          "W11 backing plan: Depth32Float_Stencil8 4x fails closed");
+
+    /* Depth16Unorm / Depth24_Stencil8 / Stencil8: MUST fail closed! */
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH16_UNORM, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 0 &&
+          p.eligible == 0 && p.primary_bytes == 0u,
+          "W11 backing plan: Depth16Unorm fails closed");
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, 255u /* Depth24Unorm_Stencil8 */, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 0 &&
+          p.eligible == 0,
+          "W11 backing plan: Depth24_Stencil8 fails closed");
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_STENCIL8, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 0 &&
+          p.eligible == 0,
+          "W11 backing plan: Stencil8 standalone fails closed");
+
+    /* 4x MSAA color formats: 256B-aligned pitch, 64 KiB-aligned total bytes, sw_mode=0. */
+    static const uint32_t msaa_fmts[5] = {
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB,
+        NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT,
+    };
+    static const uint32_t msaa_bpps[5] = { 4u, 4u, 4u, 8u, 16u };
+    for (size_t i = 0; i < 5u; i++) {
+        CHECK(nvmtl_g2_runtime_plan_surface_backing(
+                  T2D_MS, msaa_fmts[i], 64u, 64u, 4u, 1u, 1u, 1u, &p) == 1 &&
+              p.eligible == 1 && p.is_depth == 0 && p.has_stencil == 0 && p.sw_mode == 0u &&
+              p.align_bytes == ALIGN_64K &&
+              (p.pitch_bytes % 256u) == 0u &&
+              p.pitch_bytes >= 64u * msaa_bpps[i] &&
+              p.primary_bytes >= (uint64_t)p.pitch_bytes * 64ull * 4ull &&
+              (p.primary_bytes % ALIGN_64K) == 0u,
+              "W11 backing plan: 4x MSAA color format eligible with 256B pitch & 64 KiB total");
+    }
+
+    /* 1x color, 2x/8x MSAA, mipmapped, array, depth>1, oversized fail closed. */
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 0 && p.eligible == 0,
+          "W11 backing plan: 1x color fails closed (uses normal buffer/IOSurface backing)");
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D_MS, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, 64u, 64u, 2u, 1u, 1u, 1u, &p) == 0 && p.eligible == 0,
+          "W11 backing plan: 2x MSAA fails closed");
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT, 64u, 64u, 1u, 1u, 2u, 1u, &p) == 0 && p.eligible == 0,
+          "W11 backing plan: mip_levels > 1 fails closed");
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT, 64u, 64u, 1u, 2u, 1u, 1u, &p) == 0 && p.eligible == 0,
+          "W11 backing plan: array_length > 1 fails closed");
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D_MS, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT, 4096u, 4096u, 4u, 1u, 1u, 1u, &p) == 0 && p.eligible == 0,
+          "W11 backing plan: oversized allocation (>64 MiB) fails closed");
+}
+
+static void test_w11_split_d32f_s8_encode(void)
+{
+    test_rig r;
+    scene_opts o;
+    uint32_t v = 0u;
+    nvmtl_g2_runtime_depth_attachment da;
+
+    /* Split DEPTH32_FLOAT_STENCIL8 (two distinct 64 KiB-aligned Z & S planes) + 2-MRT encodes cleanly. */
+    scene_opts_defaults(&o);
+    o.n_color = 2u;
+    o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+    o.color_fmt1 = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+    o.depth_mode = 2; /* sets pass_info has_depth=1, has_stencil=1 */
+    o.depth_load_clear = 1;
+    o.depth_stencil_load_clear = 1;
+    rig_init(&r);
+    rig_begin(&r, &o);
+
+    /* Override depth attachment to combined Metal DEPTH32_FLOAT_STENCIL8 format with split Z + S planes. */
+    fill_depth_att(&da, 2, 64u, 64u);
+    da.format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    da.stencil_format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    da.stencil_separate = 1;
+    da.load_action = NVMTL_G2_MTL_LOAD_CLEAR;
+    da.stencil_load_action = NVMTL_G2_MTL_LOAD_CLEAR;
+    nvmtl_g2_runtime_capture_set_depth_attachment(r.cap, &da);
+
+    nvmtl_g2_runtime_depth_stencil ds;
+    memset(&ds, 0, sizeof ds);
+    ds.depth_compare_function = NVMTL_G2_CMP_ALWAYS;
+    ds.depth_write_enable = 0u;
+    ds.stencil_active = 1u;
+    ds.backface_stencil_enable = 1u;
+    ds.front_compare = NVMTL_G2_CMP_EQUAL;
+    ds.front_fail = NVMTL_G2_STENCIL_OP_KEEP;
+    ds.front_depth_fail = NVMTL_G2_STENCIL_OP_KEEP;
+    ds.front_pass = NVMTL_G2_STENCIL_OP_REPLACE;
+    ds.front_read_mask = 0xFFu;
+    ds.front_write_mask = 0xFFu;
+    ds.back_compare = NVMTL_G2_CMP_EQUAL;
+    ds.back_fail = NVMTL_G2_STENCIL_OP_KEEP;
+    ds.back_depth_fail = NVMTL_G2_STENCIL_OP_KEEP;
+    ds.back_pass = NVMTL_G2_STENCIL_OP_REPLACE;
+    ds.back_read_mask = 0xFFu;
+    ds.back_write_mask = 0xFFu;
+    nvmtl_g2_runtime_capture_set_depth_stencil(r.cap, &ds);
+    nvmtl_g2_runtime_capture_set_stencil_reference(r.cap, 1u, 1u);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W11 split D32F_S8 encode failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.res.draws_emitted == 1u && r.res.mrt_draws == 1u && r.res.depth_stencil_draws == 1u,
+          "W11 split DEPTH32_FLOAT_STENCIL8 + MRT2 encodes & submits");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028048_DB_Z_READ_BASE, &v) == 0 &&
+          v == (uint32_t)(T_D32F_VA >> 8), "W11 split D32F_S8 programs DB_Z_READ_BASE");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_02804C_DB_STENCIL_READ_BASE, &v) == 0 &&
+          v == (uint32_t)(T_S8_VA >> 8), "W11 split D32F_S8 programs distinct DB_STENCIL_READ_BASE");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Aliased Z == S VA on split DEPTH32_FLOAT_STENCIL8 MUST fail closed. */
+    rig_init(&r);
+    rig_begin(&r, &o);
+    da.stencil_gpu_va = T_D32F_VA;
+    da.stencil_native_buf_va = T_D32F_VA;
+    nvmtl_g2_runtime_capture_set_depth_attachment(r.cap, &da);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0,
+          "W11 aliased Z==S VA on DEPTH32_FLOAT_STENCIL8 fails closed");
+    expect_stats_fail(NVMTL_G2_FB_DEPTH_UNALIGNED_OR_LINEAR,
+                      "W11 aliased Z==S VA attributes depth_unaligned_or_linear");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+}
+
+static void test_w11_zero_buf_tex_ps_and_uchar4_stage_in(void)
+{
+    /* 1. 0-buffer textured PS (n_buffers=0, desc_table_sgpr_offset=0, user_sgprs=2) encodes cleanly. */
+    {
+        uint8_t set0[64];
+        memset(set0, 0, sizeof set0);
+        test_rig r;
+        scene_opts o;
+        scene_opts_defaults(&o);
+        o.with_fbo = 0;
+        rig_init(&r);
+        rig_begin(&r, &o);
+        r.mc.force_ps_nbuffers = 0;
+        r.mc.force_ps_textures = 1;
+        nvmtl_g1_surface_desc tex;
+        memset(&tex, 0, sizeof tex);
+        tex.surface_id = 17u;
+        tex.vmid_b_va = 0xFFFF800000400000ull;
+        tex.vmid_a_va = 0x000100400000ull;
+        tex.width = 64u; tex.height = 64u;
+        tex.row_pitch_bytes = 256u; tex.alloc_bytes = 16384ull;
+        tex.mip_count = 1u; tex.array_length = 1u; tex.sample_count = 1u;
+        tex.format = NVMTL_G1_FMT_RGBA8_UNORM;
+        tex.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+        tex.tex_type = NVMTL_G1_TEX_2D;
+        tex.last_owner = NVMTL_G1_OWNER_NATIVE;
+        nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &tex);
+        nvmtl_g1_sampler_desc samp;
+        memset(&samp, 0, sizeof samp);
+        samp.min_filter = NVMTL_G1_FILTER_LINEAR;
+        samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
+        samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        samp.max_anisotropy = 1u;
+        nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, &samp);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "W11 0-buf tex PS failed: %s\n", nvmtl_g2_runtime_last_error());
+        uint32_t v0 = 0u, v1 = 0u;
+        CHECK(rc == 0 && r.res.textured == 1u && r.res.set0_bytes_written == 64u,
+              "W11 0-buffer textured PS encodes cleanly");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &v0) == 0 &&
+              v0 == (uint32_t)(T_SET0_VA & 0xFFFFFFFFull) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &v1) == 0 &&
+              v1 == (uint32_t)(T_SET0_VA >> 32),
+              "W11 0-buffer textured PS binds Set-0 table at USER_DATA_PS[0:1]");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 2. stage_in VS with MTLVertexFormatUChar4 (3 -> GFX11 FMT_8_8_8_8_UINT=46) and non-classic dw[0]. */
+    {
+        test_rig r;
+        scene_opts o;
+        nvmtl_g2_runtime_pipeline pd;
+        uint32_t v = 0u;
+        uint8_t *aux = (uint8_t *)calloc(2048u, 1u);
+        if (!aux) { CHECK(0, "aux alloc"); return; }
+        vdesc_pipe_init(&pd, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, NVMTL_G2_MTL_VFMT_UCHAR4, 16u, 12u);
+        scene_opts_vdesc(&o, &pd);
+        o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        rig_init(&r);
+        rig_begin(&r, &o);
+        r.mc.force_vs_nbuffers = 0;
+        r.mc.force_vs_inputs = 2;
+        r.mc.force_vs_exports = 3;
+        r.mc.force_vs_dw0 = 0xBFB50003u; /* real g2_stage_in_vs s_sendmsg prefix */
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 2048u;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "W11 UChar4 stage_in failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.res.draws_emitted == 1u, "W11 UChar4 stage_in VS encodes with dw0=0xBFB50003");
+        /* Inline V# #1 word 3 is at USER_DATA_GS[13] (offset +52 bytes): bits [18:12] = FMT_8_8_8_8_UINT (46). */
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 52u, &v) == 0 &&
+              ((v >> 12) & 0x7Fu) == NVMTL_G2_V_008F0C_FMT_8_8_8_8_UINT,
+              "W11 UChar4 inline V# word3 encodes GFX11 FMT_8_8_8_8_UINT (46)");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+        free(aux);
+    }
+}
+
+typedef struct {
+    int count;
+    char last[512];
+} w11_log_capture;
+
+static void w11_test_log_cb(const char *msg, void *ctx)
+{
+    w11_log_capture *lc = (w11_log_capture *)ctx;
+    if (!lc || !msg) return;
+    lc->count++;
+    snprintf(lc->last, sizeof lc->last, "%s", msg);
+}
+
+static void test_w11_diagnostic_logging_and_errors(void)
+{
+    /* Exact "1" opt-in check (default OFF). */
+    CHECK(nvmtl_g2_runtime_log_selected("1") == 1 &&
+          nvmtl_g2_runtime_log_selected("0") == 0 &&
+          nvmtl_g2_runtime_log_selected("yes") == 0 &&
+          nvmtl_g2_runtime_log_selected(" 1") == 0 &&
+          nvmtl_g2_runtime_log_selected(NULL) == 0,
+          "W11 log gate accepts exact \"1\" only");
+
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    unsetenv(NVMTL_G2_ENV_LOG);
+    CHECK(nvmtl_g2_runtime_log_enabled() == 0, "W11 log default OFF when env unset");
+    setenv(NVMTL_G2_ENV_LOG, "1", 1);
+    CHECK(nvmtl_g2_runtime_log_enabled() == 1, "W11 log enabled when NVMTL_RENDER_G2_LOG=1");
+    unsetenv(NVMTL_G2_ENV_LOG);
+
+    /* Hook captures structured refusal line on compile reject without needing stderr noise. */
+    w11_log_capture lc;
+    memset(&lc, 0, sizeof lc);
+    nvmtl_g2_runtime_set_log_hook(w11_test_log_cb, &lc);
+
+    test_rig r;
+    scene_opts o;
+    scene_opts_defaults(&o);
+    rig_init(&r);
+    rig_build_scene(&r, &o);
+    r.mc.bad_ps_isa = 1;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0,
+          "W11 diag log: bad PS ISA fails closed");
+    expect_stats_fail(NVMTL_G2_FB_SHADER_COMPILE_REJECT,
+                      "W11 diag log: bad PS ISA attributes shader_compile_reject");
+    CHECK(lc.count >= 1 &&
+          strstr(lc.last, "nvmtl-g2: refuse mask=0x") != NULL &&
+          strstr(lc.last, "PS Graphics ABI v2 compile rejected") != NULL,
+          "W11 diag log hook receives exact refusal mask and PS compile error");
+    CHECK(strstr(nvmtl_g2_runtime_last_error(), "PS Graphics ABI v2 compile rejected") != NULL,
+          "W11 last_error carries PS compile reject reason");
+
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+    rig_destroy(&r);
+    g2_test_env_restore(&env_log);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -4543,6 +4967,10 @@ int main(void)
     test_multi_pipeline_state_switch();
     test_multi_slot_buffers();
     test_vertex_descriptor_stage_in();
+    test_w11_surface_backing_plan();
+    test_w11_split_d32f_s8_encode();
+    test_w11_zero_buf_tex_ps_and_uchar4_stage_in();
+    test_w11_diagnostic_logging_and_errors();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

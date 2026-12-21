@@ -227,6 +227,7 @@ static uint32_t g2_vbo_elem_bytes(nvmtl_g2_vbo_format_t fmt)
     case NVMTL_G2_VBO_FMT_R16G16_UINT:       return 4u;
     case NVMTL_G2_VBO_FMT_R32_UINT:          return 4u;
     case NVMTL_G2_VBO_FMT_R32_SINT:          return 4u;
+    case NVMTL_G2_VBO_FMT_R8G8B8A8_UINT:     return 4u;
     default:                                 return 0u;
     }
 }
@@ -384,6 +385,11 @@ nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, ui
         break;
     case NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM:
         hw_fmt = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UNORM;
+        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
+        elem_bytes = 4u;
+        break;
+    case NVMTL_G2_VBO_FMT_R8G8B8A8_UINT:
+        hw_fmt = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UINT;
         oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
         elem_bytes = 4u;
         break;

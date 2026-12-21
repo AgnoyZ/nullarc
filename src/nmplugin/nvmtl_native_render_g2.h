@@ -328,6 +328,7 @@ extern "C" {
 #define NVMTL_G2_V_008F0C_FMT_32_UINT                20u
 #define NVMTL_G2_V_008F0C_FMT_32_SINT                21u
 #define NVMTL_G2_V_008F0C_FMT_16_16_UINT             27u
+#define NVMTL_G2_V_008F0C_FMT_8_8_8_8_UINT           46u
 
 /* Additional DB/CB barrier event types (amdgfxregs.h:14262-14293) */
 #define NVMTL_G2_V_028A90_VGT_FLUSH                  36u
@@ -478,6 +479,7 @@ typedef enum {
     NVMTL_G2_VBO_FMT_R16G16_UINT    = 5u, /* MTLVertexFormatUShort2 */
     NVMTL_G2_VBO_FMT_R32_UINT       = 6u, /* MTLVertexFormatUInt */
     NVMTL_G2_VBO_FMT_R32_SINT       = 7u, /* MTLVertexFormatInt */
+    NVMTL_G2_VBO_FMT_R8G8B8A8_UINT  = 8u, /* MTLVertexFormatUChar4 */
 } nvmtl_g2_vbo_format_t;
 
 /* Vertex step function values mirror raw Metal MTLVertexStepFunction (PerVertex=1, PerInstance=2). */
