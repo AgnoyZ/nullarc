@@ -1569,6 +1569,7 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->spi_shader_pos_format = 4u;
         out->vs_param_exports = 1u;
         out->vs_has_attr_ring = 1u;
+        out->attr_ring_sgpr_offset = 2u;
         out->n_buffers = 1u;
     } else if (allow_textures && air != NULL && strcmp(air, "air:ps-tex") == 0) {
         c->tex_calls++;
@@ -1590,6 +1591,7 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->has_textures = 1u;
         out->n_textures = 1u;
         out->n_samplers = 1u;
+        out->desc_table_sgpr_offset = 2u;
         out->n_buffers = 1u;
     } else {
         const int is_g2_mrt2 = (air != NULL && strcmp(air, "ps_air") == 0);
@@ -1607,6 +1609,7 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->cb_shader_mask = is_g2_mrt2 ? 0xFFu : 0xFu;
         out->spi_baryc_cntl = NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC;
         out->db_shader_control = NVMTL_G1_DB_SHADER_Z_ORDER_EARLY_LATE;
+        out->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
         out->n_buffers = 1u;
     }
     return mp_make_isa(&out->isa, &out->isa_bytes, stage);

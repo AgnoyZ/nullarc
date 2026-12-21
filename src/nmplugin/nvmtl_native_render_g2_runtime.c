@@ -177,6 +177,9 @@ static uint64_t g2_rt_st_textured_draws;
 static uint64_t g2_rt_st_msaa_draws;
 static uint64_t g2_rt_st_resolve_passes;
 static uint64_t g2_rt_st_clear_passes;
+static uint64_t g2_rt_st_air_nir_attempts;
+static uint64_t g2_rt_st_air_nir_hits;
+static uint64_t g2_rt_st_air_nir_fallbacks;
 static uint64_t g2_rt_st_fb_hist[NVMTL_G2_FB_REASON_COUNT];
 
 void nvmtl_g2_runtime_stats_reset(void)
@@ -194,6 +197,9 @@ void nvmtl_g2_runtime_stats_reset(void)
     __atomic_store_n(&g2_rt_st_msaa_draws, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&g2_rt_st_resolve_passes, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&g2_rt_st_clear_passes, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g2_rt_st_air_nir_attempts, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g2_rt_st_air_nir_hits, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g2_rt_st_air_nir_fallbacks, 0ull, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < (uint32_t)NVMTL_G2_FB_REASON_COUNT; i++)
         __atomic_store_n(&g2_rt_st_fb_hist[i], 0ull, __ATOMIC_RELEASE);
 }
@@ -215,6 +221,9 @@ void nvmtl_g2_runtime_stats_get(nvmtl_g2_runtime_stats *out)
     out->g2_msaa_draws = __atomic_load_n(&g2_rt_st_msaa_draws, __ATOMIC_ACQUIRE);
     out->g2_resolve_passes = __atomic_load_n(&g2_rt_st_resolve_passes, __ATOMIC_ACQUIRE);
     out->g2_clear_passes = __atomic_load_n(&g2_rt_st_clear_passes, __ATOMIC_ACQUIRE);
+    out->g2_air_nir_attempts = __atomic_load_n(&g2_rt_st_air_nir_attempts, __ATOMIC_ACQUIRE);
+    out->g2_air_nir_hits = __atomic_load_n(&g2_rt_st_air_nir_hits, __ATOMIC_ACQUIRE);
+    out->g2_air_nir_fallbacks = __atomic_load_n(&g2_rt_st_air_nir_fallbacks, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < (uint32_t)NVMTL_G2_FB_REASON_COUNT; i++)
         out->fallback_reason_hist[i] = __atomic_load_n(&g2_rt_st_fb_hist[i], __ATOMIC_ACQUIRE);
 }
@@ -281,7 +290,8 @@ size_t nvmtl_g2_runtime_format_stats(const nvmtl_g2_runtime_stats *st, char *buf
                        "g2_indexed_draws=%llu g2_depth_stencil_draws=%llu g2_mrt_draws=%llu "
                        "g2_compile_attempts=%llu g2_compile_rejects=%llu "
                        "g2_textured_draws=%llu g2_msaa_draws=%llu g2_resolve_passes=%llu "
-                       "g2_clear_passes=%llu",
+                       "g2_clear_passes=%llu g2_air_nir_attempts=%llu g2_air_nir_hits=%llu "
+                       "g2_air_nir_fallbacks=%llu",
                        (unsigned long long)st->g2_attempts,
                        (unsigned long long)st->g2_submits,
                        (unsigned long long)st->g2_fallbacks,
@@ -294,7 +304,10 @@ size_t nvmtl_g2_runtime_format_stats(const nvmtl_g2_runtime_stats *st, char *buf
                        (unsigned long long)st->g2_textured_draws,
                        (unsigned long long)st->g2_msaa_draws,
                        (unsigned long long)st->g2_resolve_passes,
-                       (unsigned long long)st->g2_clear_passes);
+                       (unsigned long long)st->g2_clear_passes,
+                       (unsigned long long)st->g2_air_nir_attempts,
+                       (unsigned long long)st->g2_air_nir_hits,
+                       (unsigned long long)st->g2_air_nir_fallbacks);
     static const char *const kHistKeys[NVMTL_G2_FB_REASON_COUNT] = {
         "g2_fallback_gate_off",
         "g2_fallback_depth_unaligned_or_linear",
@@ -324,6 +337,89 @@ void nvmtl_g2_runtime_set_graphics_compiler_hook(nvmtl_g1_runtime_gfx_compile_fn
     nvmtl_g1_runtime_set_graphics_compiler_hook(fn, ctx);
 }
 
+int nvmtl_g2_runtime_air_nir_selected(const char *air_nir_env)
+{
+    return (air_nir_env && strcmp(air_nir_env, "1") == 0) ? 1 : 0;
+}
+
+int nvmtl_g2_runtime_air_nir_enabled(void)
+{
+    return nvmtl_g2_runtime_air_nir_selected(getenv(NVMTL_G2_ENV_AIR_NIR));
+}
+
+int nvmtl_g2_runtime_validate_shader_invariants(uint32_t stage,
+                                                const nvmtl_g1_runtime_compiled_shader *sh,
+                                                const char **err)
+{
+    if (err) *err = NULL;
+    if (!sh) {
+        if (err) *err = "null shader";
+        return -1;
+    }
+    const char *verr = NULL;
+    if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
+        /* Invariants 1/5: NGG-VS s[0:1] ring_offsets prefix, Wave32, endpgm, scratch parity. */
+        if (nvmtl_g1_runtime_validate_vs(sh, &verr) != 0) {
+            if (err) *err = verr ? verr : "VS GFX11 invariant failed";
+            return -1;
+        }
+        /* Invariant 3: GE_PC_ALLOC derivation from RSRC4.LATE_ALLOC_GS must be encodable. */
+        uint32_t ge_pc = 0u;
+        if (nvmtl_g1_runtime_expected_ge_pc_alloc(sh->rsrc4, &ge_pc) != 0) {
+            if (err) *err = "VS GE_PC_ALLOC derivation from RSRC4 failed";
+            return -1;
+        }
+        /* G2 fixed VS binding layout: UBO BDA at USER_DATA_GS[0:1], attribute ring at [2:5]. */
+        if (sh->vs_param_exports > 0u) {
+            if (!sh->vs_has_attr_ring) {
+                if (err) *err = "VS exports varyings without GFX11 attribute ring";
+                return -1;
+            }
+            if (sh->attr_ring_sgpr_offset != 2u) {
+                if (err) *err = "VS attr_ring_sgpr_offset must be 2 (USER_DATA_GS[2:5])";
+                return -1;
+            }
+        } else if (sh->vs_has_attr_ring ||
+                   sh->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE) {
+            if (err) *err = "VS declares attribute ring without varying exports";
+            return -1;
+        }
+        return 0;
+    }
+    if (stage == NULLARC_AIR_NIR_STAGE_FRAGMENT) {
+        /* Invariants 2/5: SPI_PS_INPUT_ENA/ADDR, Wave32, endpgm, discard, Z_ORDER/KILL_ENABLE parity. */
+        if (nvmtl_g1_runtime_validate_ps(sh, &verr) != 0) {
+            if (err) *err = verr ? verr : "PS GFX11 invariant failed";
+            return -1;
+        }
+        if (sh->spi_baryc_cntl != NVMTL_G2_RUNTIME_SPI_BARYC_CNTL) {
+            if (err) *err = "PS SPI_BARYC_CNTL must be 0x00020000";
+            return -1;
+        }
+        if ((sh->spi_ps_in_control & 0x8000u) == 0u) {
+            if (err) *err = "PS SPI_PS_IN_CONTROL missing PS_W32_EN";
+            return -1;
+        }
+        /* G2 fixed PS binding layout: buffer BDA at USER_DATA_PS[0:1], Set-0 table at [2:3]. */
+        if (sh->has_textures) {
+            if (sh->n_buffers == 0u) {
+                if (err) *err = "textured PS requires a buffer BDA at USER_DATA_PS[0:1]";
+                return -1;
+            }
+            if (sh->desc_table_sgpr_offset != 2u) {
+                if (err) *err = "PS desc_table_sgpr_offset must be 2 (USER_DATA_PS[2:3])";
+                return -1;
+            }
+        } else if (sh->desc_table_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE) {
+            if (err) *err = "PS declares Set-0 descriptor table without textures";
+            return -1;
+        }
+        return 0;
+    }
+    if (err) *err = "unsupported shader stage";
+    return -1;
+}
+
 int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
                                           nvmtl_g1_runtime_compiled_shader *out)
 {
@@ -337,7 +433,21 @@ int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
     memset(out, 0, sizeof *out);
 
     const int allow_tex = (stage == NULLARC_AIR_NIR_STAGE_FRAGMENT) ? 1 : 0;
-    if (nvmtl_g1_runtime_compile_graphics_air(air, stage, allow_tex, out) != 0) {
+    const int air_nir_bridge = nvmtl_g2_runtime_air_nir_enabled();
+    int compile_rc;
+    if (air_nir_bridge) {
+        /* Wave 9A W9-NATIVE: explicit AIR -> NIR Graphics ABI v2 bridge. Bypasses any injectable hook and
+         * requires the real loader/ABI v2 dylib; every refusal falls back fail-closed to RADV. */
+        (void)__atomic_fetch_add(&g2_rt_st_air_nir_attempts, 1ull, __ATOMIC_RELAXED);
+        compile_rc = nvmtl_g1_runtime_compile_graphics_air_direct(air, stage, allow_tex, 1, out);
+        if (compile_rc == 0)
+            (void)__atomic_fetch_add(&g2_rt_st_air_nir_hits, 1ull, __ATOMIC_RELAXED);
+        else
+            (void)__atomic_fetch_add(&g2_rt_st_air_nir_fallbacks, 1ull, __ATOMIC_RELAXED);
+    } else {
+        compile_rc = nvmtl_g1_runtime_compile_graphics_air(air, stage, allow_tex, out);
+    }
+    if (compile_rc != 0) {
         (void)__atomic_fetch_add(&g2_rt_st_compile_rejects, 1ull, __ATOMIC_RELAXED);
         return -1;
     }
@@ -366,6 +476,10 @@ int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
                                ((stage == NULLARC_AIR_NIR_STAGE_FRAGMENT && out->has_textures) ? 2u : 0u) +
                                ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->vs_param_exports > 0u) ? 4u : 0u);
     if (out->user_sgprs != want_user) ok = 0;
+    if (ok) {
+        const char *verr = NULL;
+        if (nvmtl_g2_runtime_validate_shader_invariants(stage, out, &verr) != 0) ok = 0;
+    }
     if (!ok) {
         nvmtl_g1_runtime_compiled_shader_free(out);
         (void)__atomic_fetch_add(&g2_rt_st_compile_rejects, 1ull, __ATOMIC_RELAXED);

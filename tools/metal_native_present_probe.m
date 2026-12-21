@@ -117,6 +117,19 @@ static int present_gate_exact_one(const char *v)
     return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
 }
 
+/* Pure mirror of the Wave 9A W9-NATIVE headless vs windowed CAMetalLayer present contract.
+ * A headless drawable is never eligible for native present, even with a valid-looking descriptor. */
+static int probe_present_contract(int window_attached, int gate_on, uint64_t gpu_va,
+                                  uint64_t share_cookie, uint32_t tiling, uint64_t fence_va)
+{
+    if (!window_attached) return 0; /* headless: RADV present only */
+    if (!gate_on) return 0;
+    if (gpu_va == 0ull || share_cookie == 0ull) return 0;
+    if (tiling != 0u) return 0; /* NVMTL_PRESENT_TILING_LINEAR only */
+    if (fence_va == 0ull || (fence_va & 7ull) != 0ull) return 0;
+    return 1;
+}
+
 static double now_ms(void)
 {
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
@@ -137,10 +150,11 @@ static void print_usage(const char *prog)
 static void print_env_summary(void)
 {
     printf("env: NVMTL_RENDER_BACKEND=%s NVMTL_RENDER_ALLOW_PROC=%s NVMTL_NO_NATIVE_RENDER=%s "
-           "NVMTL_RENDER_G2=%s NVMTL_AIR_GRAPHICS_COMPILER=%s NVMTL_RENDER_PRESENT=%s "
-           "render_mode=%s present_gate=%s\n",
+           "NVMTL_RENDER_G2=%s NVMTL_RENDER_G2_AIR_NIR=%s NVMTL_AIR_GRAPHICS_COMPILER=%s "
+           "NVMTL_RENDER_PRESENT=%s render_mode=%s present_gate=%s\n",
            env_or_unset("NVMTL_RENDER_BACKEND"), env_or_unset("NVMTL_RENDER_ALLOW_PROC"),
            env_or_unset("NVMTL_NO_NATIVE_RENDER"), env_or_unset("NVMTL_RENDER_G2"),
+           env_or_unset("NVMTL_RENDER_G2_AIR_NIR"),
            env_or_unset("NVMTL_AIR_GRAPHICS_COMPILER"), env_or_unset("NVMTL_RENDER_PRESENT"),
            env_optin_selected() ? "optin" : "control",
            present_gate_exact_one(getenv("NVMTL_RENDER_PRESENT")) ? "on" : "off");
@@ -156,9 +170,13 @@ static void print_dry_run(void)
            PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: drawable=nextDrawable texture=drawable.texture framebufferOnly=NO "
            "shader_vs=present_vs shader_fs=present_fs\n");
+    printf("plan: present_contract headless_contract=CAMetalLayer_no_window native_eligible=0 "
+           "reject=HEADLESS_DRAWABLE radv_fallback=1\n");
+    printf("plan: present_contract windowed_contract=CAMetalLayer_attached linear_iosurface=1 "
+           "native_eligible=1 fence_sync=1\n");
     printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
            "NVMTL_RENDER_ALLOW_PROC=metal_native_present_probe NVMTL_RENDER_G2=1 "
-           "NVMTL_AIR_GRAPHICS_COMPILER=nir NVMTL_RENDER_PRESENT=1 "
+           "NVMTL_AIR_GRAPHICS_COMPILER=nir NVMTL_RENDER_G2_AIR_NIR=1 NVMTL_RENDER_PRESENT=1 "
            "kill_switch=NVMTL_NO_NATIVE_RENDER=1 present=NVMTL_RENDER_PRESENT=1\n");
 }
 
@@ -229,6 +247,17 @@ static int run_self_test(void)
     if (present_gate_exact_one("1") == 1 && present_gate_exact_one("0") == 0 &&
         present_gate_exact_one("yes") == 0 && present_gate_exact_one("") == 0 &&
         present_gate_exact_one(NULL) == 0)
+        passed++;
+
+    /* Wave 9A W9-NATIVE: headless vs windowed CAMetalLayer present contract (pure mirror). */
+    checks++;
+    if (probe_present_contract(0, 1, 0x1000ull, 0x5aull, 0u, 0x1000ull) == 0 &&
+        probe_present_contract(1, 1, 0x1000ull, 0x5aull, 0u, 0x1000ull) == 1 &&
+        probe_present_contract(1, 0, 0x1000ull, 0x5aull, 0u, 0x1000ull) == 0 &&
+        probe_present_contract(1, 1, 0ull, 0x5aull, 0u, 0x1000ull) == 0 &&
+        probe_present_contract(1, 1, 0x1000ull, 0ull, 0u, 0x1000ull) == 0 &&
+        probe_present_contract(1, 1, 0x1000ull, 0x5aull, 2u, 0x1000ull) == 0 &&
+        probe_present_contract(1, 1, 0x1000ull, 0x5aull, 0u, 0x1004ull) == 0)
         passed++;
 
     NSString *src = kProbeShaderSource;

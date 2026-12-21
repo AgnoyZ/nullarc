@@ -12828,7 +12828,13 @@ void nvmtl_vk_native_iosurface_invalidate(uint32_t surface_id, uint32_t plane)
 static void nvmtl_vk_shadow_diff_nvlog_sink(const char *line, void *user)
 {
     (void)user;
-    if (line && line[0]) nvlog("%s", line);
+    if (!line || !line[0]) return;
+    /* Structured shadow-diff summaries always pass nvmtl_log_failure() (see nvmtl_log_failure.h), so a passing
+     * scene is still visible in release syslog. Also mirror the bounded line to stderr so a live probe that
+     * captures the driver process output sees the literal `shadow-diff[g2]: status=exact N/N` line. */
+    nvlog("%s", line);
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
 }
 
 static void nvmtl_vk_shadow_diff_ensure_sink(void)
