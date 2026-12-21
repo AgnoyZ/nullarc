@@ -113,15 +113,19 @@ fill_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_ni
    /* Direct USER_DATA: compute the word offsets the front end registered with ac_add_arg(). */
    unsigned nb = 0, ns = 0;
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
-      if (sh->arg_meta[i].kind == AIR_ARG_BUFFER || sh->arg_meta[i].kind == AIR_ARG_TEXTURE_ARRAY_REF)
+      const air_arg_kind k = sh->arg_meta[i].kind;
+      if (k == AIR_ARG_BUFFER || k == AIR_ARG_TEXTURE_ARRAY_REF)
          nb++;
-      else if (sh->arg_meta[i].kind == AIR_ARG_SCALAR)
-         ns++;
+      else if (k == AIR_ARG_SCALAR || k == AIR_ARG_PATCH_ID)
+         ns += 1u;
+      else if (k == AIR_ARG_POSITION_IN_PATCH)
+         ns += 2u;
    }
-   unsigned bidx = 0, sidx = 0;
+   unsigned bidx = 0, sidx = 0, sword = 0;
    for (unsigned i = 0; i < sh->num_arg_meta; i++) {
       const air_arg_kind k = sh->arg_meta[i].kind;
-      if (k != AIR_ARG_BUFFER && k != AIR_ARG_TEXTURE_ARRAY_REF && k != AIR_ARG_SCALAR)
+      if (k != AIR_ARG_BUFFER && k != AIR_ARG_TEXTURE_ARRAY_REF && k != AIR_ARG_SCALAR &&
+          k != AIR_ARG_PATCH_ID && k != AIR_ARG_POSITION_IN_PATCH)
          continue;
       if (out->n_arg_slots >= NULLARC_AIR_NIR_MAX_SLOTS)
          break;
@@ -133,11 +137,13 @@ fill_layout(const air_nir_shader *sh, const air_nir_stats *stats, nullarc_air_ni
          dst->size = 2u;
          bidx++;
       } else {
+         const unsigned words = (k == AIR_ARG_POSITION_IN_PATCH) ? 2u : 1u;
          dst->kind = NULLARC_AIR_NIR_SLOT_SCALAR;
          dst->index = sidx;
-         dst->offset = nb * 2u + sidx;
-         dst->size = 1u;
+         dst->offset = nb * 2u + sword;
+         dst->size = words;
          sidx++;
+         sword += words;
       }
    }
    if (sh->has_textures && out->n_arg_slots < NULLARC_AIR_NIR_MAX_SLOTS) {
@@ -438,7 +444,8 @@ fill_graphics_layout(const air_nir_shader *sh, const air_nir_stats *stats, nulla
       unsigned bidx = 0u, sidx = 0u;
       for (unsigned i = 0; i < sh->num_arg_meta; i++) {
          const air_arg_kind k = sh->arg_meta[i].kind;
-         if (k != AIR_ARG_BUFFER && k != AIR_ARG_TEXTURE_ARRAY_REF && k != AIR_ARG_SCALAR)
+         if (k != AIR_ARG_BUFFER && k != AIR_ARG_TEXTURE_ARRAY_REF && k != AIR_ARG_SCALAR &&
+             k != AIR_ARG_PATCH_ID && k != AIR_ARG_POSITION_IN_PATCH)
             continue;
          if (out->n_arg_slots >= NULLARC_AIR_NIR_MAX_SLOTS)
             break;
@@ -450,11 +457,12 @@ fill_graphics_layout(const air_nir_shader *sh, const air_nir_stats *stats, nulla
             dst->size = 2u;
             next_ud += 2u;
          } else {
+            const unsigned words = (k == AIR_ARG_POSITION_IN_PATCH) ? 2u : 1u;
             dst->kind = NULLARC_AIR_NIR_SLOT_SCALAR;
             dst->index = sidx++;
             dst->offset = next_ud;
-            dst->size = 1u;
-            next_ud += 1u;
+            dst->size = words;
+            next_ud += words;
          }
       }
    }
