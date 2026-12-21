@@ -210,6 +210,12 @@ Also note `debug.phx_pm_throttler` is a single 250 ms sample at preflight; an in
 status bit can block the run even when a longer average would show mostly `0`. Any future gate
 refinement should account for sampling and still fail closed on actual fault counters.
 
+**Wave 9A follow-up (offline implementation):** the §8 proposal is now implemented as an explicit
+opt-in harness policy plus read-only kernel diagnostics. See `docs/WAVE9-GFXOFF-AB-RUNBOOK.md` and
+`src/phxbringup/core/ip/throttler_diag.h`: strict remains the default, `--allow-transient-edc-gfx[=N]`
+tolerates only bounded `EDC_GFX` (bit 12) with safe temperatures/faults/SDMA, and thermal/TDC/VR/
+PROCHOT/`EDC_CPU`/reserved bits always abort fail-closed. No live run is performed or authorized here.
+
 ---
 
 ## 6. Why W8-K2 made no kernel code change
@@ -249,8 +255,9 @@ performed by this PR.
 
 1. **Offline prerequisite (already in W8-K1 on this branch):** `kMaxSysctlOids=256` in
    `src/phxbringup/core/backend_iokit.cpp`, mirrored by `backend_sim.cpp`; the regression
-   `test_sysctl_oid_capacity` proves 129/256 rows, 127 slots of headroom, all 7 PM
-   power-limit/STAPM OIDs accepted, and `kKextBuild=36`. Build/sign/stage the next kext
+   `test_sysctl_oid_capacity` at W8-K1 proved 134/256 rows / 122 slots of headroom and all 7 PM
+   power-limit/STAPM OIDs accepted (`kKextBuild=36`); Wave 9A adds 5 read-only throttler diagnostics
+   for **139/256** rows / **117** slots of headroom (see `docs/WAVE9-GFXOFF-AB-RUNBOOK.md`). Build/sign/stage the next kext
    revision as a new UUID (build identity stays 36) only under the existing owner-approved
    staging workflow.
 2. **Install the new kext and verify the OID fix:** confirm all 7 formerly missing OIDs exist,
@@ -265,7 +272,7 @@ performed by this PR.
    kernel path; verify `sdma_ok=1` and the three register readbacks; repeat the same 60 s
    sampling plus fault/WS/PID/temperature checks. Compare bit-12 incidence against `memclk` and
    APU/package power. A controlled reboot restores the halted baseline.
-5. **Owner-reviewed gate refinement (proposal, not implemented):** only if step 3–4 prove bit 12
+5. **Owner-reviewed gate refinement (offline implementation in Wave 9A; live evidence still pending):** only if step 3–4 prove bit 12
    is a normal PMFW EDC limit-status bit (present with SDMA0 halted too, no fault counters,
    temperatures/STAPM normal, GFX clocks/GFXOFF unaffected), consider a minimal harness change
    such as an explicit opt-in flag (for example `--allow-edc-gfx-bit`) or a documented mask

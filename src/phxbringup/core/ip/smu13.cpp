@@ -361,6 +361,7 @@ static void step(Smu &s) {
     s.pm.gfxTemp = m.GfxTemperature;
     s.pm.socTemp = m.SocTemperature;
     s.pm.throttler = m.ThrottlerStatus;
+    s.pm.throttlerDiag.observe(m.ThrottlerStatus);
     // The SMU's own power limits, read back for the leveling feature's telemetry. Raw SmuMetrics_t values at the
     // verified offsets (+88 / +90, static_asserted below): no scaling. These are WATTS on this firmware, settled
     // on live hardware (PhxBringup 33E38673 read 54 / 50 for a 50 W limit); see PmState for the details and for

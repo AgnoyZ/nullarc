@@ -1782,6 +1782,13 @@ void PhxBringup::refreshSysctls() {
     __atomic_store_n(&pmPowerLimitErrors_, static_cast<int32_t>(pm.powerLimitErrors), __ATOMIC_RELAXED);
     __atomic_store_n(&pmStapmOpnMw_, pm.stapmOpnMw, __ATOMIC_RELAXED);
     __atomic_store_n(&pmStapmCurMw_, pm.stapmCurMw, __ATOMIC_RELAXED);
+    // SMU13 ThrottlerStatus transient-vs-sustained diagnostics (read-only additive rows).
+    const phx::ip::ThrottlerDiag &td = pm.throttlerDiag;
+    __atomic_store_n(&pmThrottlerMaskSeenSys_, static_cast<int32_t>(td.maskSeen), __ATOMIC_RELAXED);
+    __atomic_store_n(&pmThrottlerHardCountSys_, static_cast<int32_t>(td.hardCount), __ATOMIC_RELAXED);
+    __atomic_store_n(&pmEdcGfxCountSys_, static_cast<int32_t>(td.edcGfxCount), __ATOMIC_RELAXED);
+    __atomic_store_n(&pmEdcGfxConsecSys_, static_cast<int32_t>(td.edcGfxConsec), __ATOMIC_RELAXED);
+    __atomic_store_n(&pmEdcGfxMaxConsecSys_, static_cast<int32_t>(td.edcGfxMaxConsec), __ATOMIC_RELAXED);
     ints_[static_cast<uint32_t>(Var::HangKills)] = static_cast<int32_t>(ip::gfx11Kills());
     ints_[static_cast<uint32_t>(Var::BoDeferred)] = phx::atomic_load_i32(&boCounters_.deferred, phx::Order::Acquire);
     ints_[static_cast<uint32_t>(Var::BoCloseBusy)] = phx::atomic_load_i32(&boCounters_.closeBusy, phx::Order::Acquire);
@@ -2136,6 +2143,7 @@ void PhxBringup::registerSysctlsOnce() {
             registerGfxoffSysctls();
             registerPmGfxMinSysctl();
             registerPmPowerLimitSysctls();
+            registerPmThrottlerDiagSysctls();
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
@@ -2283,6 +2291,32 @@ void PhxBringup::registerPmPowerLimitSysctls() {
              "SmuMetrics_t.StapmCurrentLimit, the STAPM limit currently in force (mW)", PHX_OS_SYSCTL_RD};
     const int r = phx_os_sysctl_register(os_, pl, 7);
     if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: PM power-limit sysctls register failed (%d)", r);
+}
+
+// Five read-only additive rows for the SMU13 ThrottlerStatus diagnostics (SMU 13.0.4 DriverIf 8 bit map,
+// src/phxbringup/core/ip/throttler_diag.h). They let the soak harness and owner telemetry distinguish an isolated
+// transient EDC_GFX (bit 12) pulse from sustained throttling or a thermal/TDC/PROCHOT/EDC_CPU/reserved hard bit.
+// The pinned 71-row live table stays byte-identical; total registered demand becomes 139/256.
+void PhxBringup::registerPmThrottlerDiagSysctls() {
+    struct phx_os_sysctl_def td[5];
+    memset(td, 0, sizeof(td));
+    td[0] = {"phx_pm_throttler_mask_seen", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmThrottlerMaskSeenSys_),
+             "Bitwise OR of every SMU13 ThrottlerStatus sample since boot", PHX_OS_SYSCTL_RD};
+    td[1] = {"phx_pm_edc_gfx_count", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmEdcGfxCountSys_),
+             "SMU13 ThrottlerStatus samples with EDC_GFX (bit 12) set", PHX_OS_SYSCTL_RD};
+    td[2] = {"phx_pm_edc_gfx_consec", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmEdcGfxConsecSys_),
+             "Consecutive SMU13 samples with EDC_GFX (bit 12) set", PHX_OS_SYSCTL_RD};
+    td[3] = {"phx_pm_edc_gfx_max_consec", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmEdcGfxMaxConsecSys_),
+             "Longest consecutive SMU13 EDC_GFX run since boot", PHX_OS_SYSCTL_RD};
+    td[4] = {"phx_pm_throttler_hard_count", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&pmThrottlerHardCountSys_),
+             "SMU13 samples with thermal/TDC/PROCHOT/EDC_CPU/reserved throttler bits", PHX_OS_SYSCTL_RD};
+    const int r = phx_os_sysctl_register(os_, td, 5);
+    if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: PM throttler-diag sysctls register failed (%d)", r);
 }
 
 // The PM tick's latch: the only place a request becomes a core call. Runs after applyTuningInputs(), so it sees
