@@ -12495,6 +12495,37 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
     const size_t g2_set0_cap = (size_t)(got < NVMTL_G1_RUNTIME_DEFAULT_SET0_BYTES ? got : NVMTL_G1_RUNTIME_DEFAULT_SET0_BYTES);
     nvmtl_render_io_track_bo(&ioctx, h);
 
+    /* Wave 10 W10-NM1: optional aux staging BO for the VS vertex-input table + VBO V# table. */
+    uint64_t g2_aux_va = 0ull;
+    void *g2_aux_cpu = NULL;
+    size_t g2_aux_cap = 0u;
+    const size_t g2_aux_need = nvmtl_g2_runtime_capture_aux_bytes_needed(cap);
+    if (g2_aux_need > 0u) {
+        const size_t aux_bytes = (g2_aux_need + 4095u) & ~(size_t)4095u;
+        h = 0u; va = 0ull; got = 0ull;
+        if (!nvmtl_phxn_c_bo_alloc(g_native_phxn, aux_bytes, 64u, 0u, 1, &h, &va, &got) ||
+            got < g2_aux_need || (va & 63ull) != 0ull || (uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
+            if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
+            nvmtl_render_io_free_bos(&ioctx);
+            nvmtl_drv_done_ctx_discard(done);
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
+            return -1;
+        }
+        g2_aux_cpu = nvmtl_phxn_c_bo_cpu_map(g_native_phxn, h);
+        if (!g2_aux_cpu) {
+            (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
+            nvmtl_render_io_free_bos(&ioctx);
+            nvmtl_drv_done_ctx_discard(done);
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
+            return -1;
+        }
+        g2_aux_va = va;
+        g2_aux_cap = (size_t)(got < aux_bytes ? got : aux_bytes);
+        nvmtl_render_io_track_bo(&ioctx, h);
+    }
+
     /* Acquire zero-copy native backing references (attachments, VBO/FBO, IBO) before submission. */
     const uint32_t n_nb = nvmtl_g2_runtime_capture_native_buf_count(cap);
     if (n_nb > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
@@ -12552,6 +12583,9 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
     io.set0_va = g2_set0_va;
     io.set0_cpu_buf = g2_set0_cpu;
     io.set0_cap = g2_set0_cap;
+    io.aux_va = g2_aux_va;
+    io.aux_cpu_buf = g2_aux_cpu;
+    io.aux_cap = g2_aux_cap;
     io.fence_va = 0ull;
     io.fence_seq = 0ull;
 

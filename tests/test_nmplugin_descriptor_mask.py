@@ -69,7 +69,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 9A / W9-NATIVE (Item 227: structured shadow-diff[g2] log sink
 # stderr mirror in nvmtl_vk.c); the descriptor refresh patch still applies cleanly
 # with zero context drift.
-BASELINE_SHA256 = "3d51a259c1afa1aea1f8b286641ef7862a3fe89be83116c70d2b4edc01346438"
+# Re-pinned for Wave 10 / W10-NM1 (Item 231: G2 vertex-input/V# aux staging BO in
+# the single-pass G2 commit bridge); the descriptor refresh patch still applies
+# cleanly with zero context drift.
+BASELINE_SHA256 = "91da6517f1e3775e45131c7812976f60bcacf7c29c966c6a1126263cd3bf71a9"
 
 
 def function(text, signature):
