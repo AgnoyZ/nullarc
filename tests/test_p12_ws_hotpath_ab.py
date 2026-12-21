@@ -139,6 +139,68 @@ class TestParser(unittest.TestCase):
         self.assertIsNone(parsed.header_total_samples)
         self.assertEqual(parsed.total_samples, 1000)
 
+    def test_real_tree_art_colon_prefix_and_stack_section_terminator(self) -> None:
+        # Real macOS `sample` dumps render nested frames with `+`, `!`, `:`, and
+        # `|` tree-art glyphs. Regression: the old `[+!|]` prefix class dropped
+        # every `:` line (the majority of nested frames) and then kept parsing
+        # the "Total number in stack" summary rows as call-graph frames.
+        text = """\
+Analysis of sampling WindowServer (pid 204) every 1 millisecond
+Process:         WindowServer [204]
+Sample duration: 5.000000 seconds
+Call graph:
+    1000 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 1000 start  (in dyld) + 1  [0x1000]
+    +   1000 main  (in WindowServer) + 2  [0x1010]
+    +     ! 600 CGXUpdateDisplay  (in SkyLight) + 91  [0x1020]
+    +     ! : 400 waitUntilScheduled  (in NVMTLDriver) + 86  [0x1030]
+    +     ! : | 400 __psynch_cvwait  (in libsystem_kernel.dylib) + 10  [0x1040]
+    +     ! 200 newTextureWithDescriptor:iosurface:plane:  (in NVMTLDriver) + 8  [0x1050]
+    +     ! : 100 nvmtl_surface_keep  (in NVMTLDriver) + 4  [0x1060]
+Total number in stack (recursive counted multiple, when >=5):
+        41       mach_msg2_trap  (in libsystem_kernel.dylib) + 0  [0x1070]
+        33       io_connect_method  (in IOKit) + 409  [0x1080]
+Sort by top of stack, same collapsed (when >= 5):
+        400 Thread_1
+Binary Images:
+"""
+        parsed = ab.parse_sample_dump(text)
+        self.assertTrue(parsed.ok, parsed.error)
+        self.assertEqual(parsed.total_samples, 1000)
+        self.assertEqual(parsed.frame_count, 8)
+
+        cgx = parsed.symbols["CGXUpdateDisplay"]
+        self.assertEqual(cgx["inclusive_samples"], 600)
+        self.assertEqual(cgx["self_samples"], 200)
+        self.assertEqual(cgx["binary"], "SkyLight")
+
+        wait = parsed.symbols["waitUntilScheduled"]
+        self.assertEqual(wait["inclusive_samples"], 400)
+        self.assertEqual(wait["self_samples"], 0)
+        self.assertEqual(wait["binary"], "NVMTLDriver")
+        self.assertEqual(parsed.symbols["__psynch_cvwait"]["self_samples"], 400)
+
+        tex = parsed.symbols["newTextureWithDescriptor:iosurface:plane:"]
+        self.assertEqual(tex["inclusive_samples"], 200)
+        self.assertEqual(tex["self_samples"], 100)
+        self.assertEqual(parsed.symbols["nvmtl_surface_keep"]["self_samples"], 100)
+        self.assertEqual(parsed.symbols["main"]["self_samples"], 200)
+
+        # Summary rows after the call graph must not be parsed as frames.
+        self.assertNotIn("mach_msg2_trap", parsed.symbols)
+        self.assertNotIn("io_connect_method", parsed.symbols)
+
+    def test_load_address_tail_keeps_binary(self) -> None:
+        text = MINI_BASELINE.replace(
+            "    +     400 MetalFlush  (in Metal) + 16  [0x1060]\n",
+            "    +     400 MetalFlush  (in Metal) + 16  [0x1060]\n"
+            "    +       1 ???  (in WindowServer)  load address 0x1000 + 0x6d1  [0x106d1]\n",
+        )
+        parsed = ab.parse_sample_dump(text)
+        self.assertTrue(parsed.ok, parsed.error)
+        self.assertEqual(parsed.symbols["???"]["binary"], "WindowServer")
+        self.assertEqual(parsed.symbols["???"]["inclusive_samples"], 1)
+
 
 class TestReportAndCLI(unittest.TestCase):
     def setUp(self) -> None:
