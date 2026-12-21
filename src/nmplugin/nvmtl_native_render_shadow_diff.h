@@ -197,6 +197,12 @@ typedef enum {
     NVMTL_G1_DIFF_BACKEND_G2 = 1,
 } nvmtl_g1_shadow_diff_backend;
 
+/* Format the exact structured live line "shadow-diff[g1|g2]: <result summary>". This is the canonical
+ * telemetry form used by the live coordinator, probes and tests. Always NUL-terminated; returns length. */
+size_t nvmtl_g1_shadow_diff_format_live_line(nvmtl_g1_shadow_diff_backend backend,
+                                             const nvmtl_g1_shadow_diff_result *res,
+                                             char *buf, size_t buf_len);
+
 typedef struct {
     nvmtl_g1_shadow_diff_backend backend;
     uint32_t                     width;

@@ -170,6 +170,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
             "NVMTL_NO_NATIVE_RENDER",
             "NVMTL_RENDER_G2",
             "NVMTL_RENDER_G2_ENABLE",
+            "NVMTL_RENDER_G2_AIR_NIR",
             "NVMTL_AIR_GRAPHICS_COMPILER",
             "NVMTL_RENDER_PRESENT",
             "NVMTL_RENDER_SHADOW_DIFF",
@@ -243,6 +244,8 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "present=NVMTL_RENDER_PRESENT=1",
                              "scene=iosurface_vbo_triangle", "scene=iosurface_textured_load",
                              "iosurface=BGRA", "shadow_diff_target=nonzero_color0_va",
+                             "air_nir_bridge=NVMTL_RENDER_G2_AIR_NIR=1",
+                             "shadow_diff_log=shadow-diff[g2]:",
                              "target=64x64", "pixels=4096"]),
             (["--self-test"], ["MODE=self-test", "gpu_calls=0", "state=ok", "checks="]),
             (["--validate-source"], ["MODE=validate-source", "gpu_calls=0", "state=ok"]),
@@ -294,6 +297,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                 "NVMTL_RENDER_ALLOW_PROC": "metal_native_render_g2_probe",
                 "NVMTL_NO_NATIVE_RENDER": "0",
                 "NVMTL_RENDER_G2": "1",
+                "NVMTL_RENDER_G2_AIR_NIR": "1",
                 "NVMTL_AIR_GRAPHICS_COMPILER": "nir",
             }
         )
@@ -312,6 +316,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
             "NVMTL_NO_NATIVE_RENDER=0",
             "NVMTL_RENDER_G2=1",
             "NVMTL_AIR_GRAPHICS_COMPILER=nir",
+            "NVMTL_RENDER_G2_AIR_NIR=1",
             "render_mode=optin",
         ):
             self.assertIn(tok, dry_optin.stdout)

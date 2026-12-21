@@ -281,11 +281,89 @@ static void test_fail_closed_guards_and_telemetry(void)
     restore_env();
 }
 
+static void test_drawable_contract_headless_vs_windowed(void)
+{
+    restore_env();
+    setenv(NVMTL_PRESENT_ENV_RENDER_PRESENT, "1", 1);
+    nvmtl_present_gate_reset_cache();
+    nvmtl_present_native_stats_reset();
+    CHECK(nvmtl_present_native_gate_enabled() == 1);
+
+    nvmtl_present_desc d = present_desc();
+    nvmtl_present_desc headless = d;
+    headless.gpu_va = 0ull;       /* headless CAMetalLayer: no imported VMID-B drawable VA */
+    headless.share_cookie = 0ull; /* no SurfaceShare registration cookie */
+    nvmtl_present_drawable_verdict v;
+
+    /* Headless: never native eligible, even with an otherwise valid descriptor. */
+    CHECK(nvmtl_present_drawable_contract(0, &headless, T_FENCE_VA, 1ull, 1, &v) == 0);
+    CHECK(v.kind == NVMTL_PRESENT_DRAWABLE_HEADLESS && v.native_eligible == 0);
+    CHECK((v.reject_mask & NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE) != 0u);
+    CHECK((v.reject_mask & NVMTL_PRESENT_REJECT_ZERO_VA) != 0u);
+    CHECK((v.reject_mask & NVMTL_PRESENT_REJECT_ZERO_SHARE_COOKIE) != 0u);
+    CHECK(v.contract && strcmp(v.contract, "headless_radv_fallback") == 0);
+    CHECK(nvmtl_present_drawable_contract(0, &d, T_FENCE_VA, 1ull, 1, &v) == 0);
+    CHECK(v.native_eligible == 0 && v.reject_mask == NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE);
+
+    /* Windowed + gate ON + valid linear descriptor + fence => native eligible. */
+    CHECK(nvmtl_present_drawable_contract(1, &d, T_FENCE_VA, 1ull, 1, &v) == 1);
+    CHECK(v.kind == NVMTL_PRESENT_DRAWABLE_WINDOWED && v.native_eligible == 1);
+    CHECK(v.reject_mask == NVMTL_PRESENT_REJECT_NONE);
+    CHECK(v.contract && strcmp(v.contract, "windowed_native") == 0);
+    CHECK(nvmtl_present_drawable_contract(1, &d, T_FENCE_VA, 1ull, 0, &v) == 0);
+    CHECK(v.reject_mask == NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF);
+    CHECK(v.contract && strcmp(v.contract, "windowed_radv_fallback") == 0);
+    nvmtl_present_desc bad = d;
+    bad.tiling = (uint32_t)NVMTL_PRESENT_TILING_COMPRESSED;
+    CHECK(nvmtl_present_drawable_contract(1, &bad, T_FENCE_VA, 1ull, 1, &v) == 0);
+    CHECK(v.reject_mask == NVMTL_PRESENT_REJECT_NON_DISPLAYABLE_TILING);
+    CHECK(nvmtl_present_drawable_contract(1, &d, 0ull, 1ull, 1, &v) == 0);
+    CHECK(v.reject_mask == NVMTL_PRESENT_REJECT_MISSING_FENCE);
+
+    /* execute_ex headless: zero wait/present side effects; dedicated telemetry bucket. */
+    nvmtl_present_native_ops ops;
+    mock_present_ops mo;
+    mock_ops_init(&ops, &mo);
+    nvmtl_present_native_result res;
+    nvmtl_present_tracker trk;
+    nvmtl_present_tracker_init(&trk);
+    nvmtl_present_native_stats_reset();
+    CHECK(nvmtl_present_native_execute_ex(&trk, &headless, T_FENCE_VA, 3ull, 0, 0, &ops, &res) ==
+              NVMTL_PRESENT_OK);
+    CHECK(res.native_used == 0);
+    CHECK((res.reject_mask & NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE) != 0u);
+    CHECK(mo.wait_calls == 0 && mo.present_calls == 0 && trk.state == NVMTL_PRESENT_STATE_IDLE);
+    nvmtl_present_native_stats st;
+    nvmtl_present_native_stats_get(&st);
+    CHECK(st.attempts == 1ull && st.headless_rejects == 1ull && st.radv_fallbacks == 1ull &&
+              st.native_presents == 0ull);
+    char buf[384];
+    const size_t n = nvmtl_present_native_format_stats(&st, buf, sizeof buf);
+    CHECK(n > 0u && strstr(buf, "present_headless_rejects=1") != NULL);
+
+    /* execute_ex windowed: native present with fence wait strictly before present. */
+    mock_ops_init(&ops, &mo);
+    nvmtl_present_tracker trk2;
+    nvmtl_present_tracker_init(&trk2);
+    nvmtl_present_native_stats_reset();
+    CHECK(nvmtl_present_native_execute_ex(&trk2, &d, T_FENCE_VA, 4ull, 0, 1, &ops, &res) == NVMTL_PRESENT_OK);
+    CHECK(res.native_used == 1);
+    CHECK(mo.wait_calls == 1 && mo.present_calls == 1);
+    CHECK(mo.n_order == 2 && mo.order[0] == 1 && mo.order[1] == 2);
+    CHECK(trk2.state == NVMTL_PRESENT_STATE_RETIRED);
+    nvmtl_present_native_stats_get(&st);
+    CHECK(st.attempts == 1ull && st.native_presents == 1ull && st.headless_rejects == 0ull &&
+              st.radv_fallbacks == 0ull);
+
+    restore_env();
+}
+
 int main(void)
 {
     test_env_gate_default_off();
     test_drawable_present_execute_telemetry();
     test_fail_closed_guards_and_telemetry();
+    test_drawable_contract_headless_vs_windowed();
     printf("test_native_present_closure: %d passed, %d failed (assertions=%d)\n",
            g_checks - g_failures, g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;

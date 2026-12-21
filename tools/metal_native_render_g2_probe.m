@@ -37,6 +37,9 @@
  *   NVMTL_RENDER_G2=1
  *   NVMTL_AIR_GRAPHICS_COMPILER=nir
  *   NVMTL_NO_NATIVE_RENDER=1 is the kill switch and overrides everything.
+ * Optional Wave 9A W9-NATIVE: NVMTL_RENDER_G2_AIR_NIR=1 routes VS/PS compilation through the direct
+ * Stage 3 AIR -> NIR Graphics ABI v2 bridge (fail-closed to RADV on any refusal). With
+ * NVMTL_RENDER_SHADOW_DIFF=1 the plugin emits a structured `shadow-diff[g2]: status=exact N/N` line.
  * Unset / radv environments behave as the RADV control path.
  *
  * Exit codes: 0 pass (or offline mode); 1 pixel/self-test failure; 2 usage error;
@@ -178,6 +181,12 @@ static int env_optin_selected(void)
                                 getenv("NVMTL_RENDER_G2_ENABLE"));
 }
 
+/* Wave 9A W9-NATIVE: pure mirror of the G2 AIR -> NIR Graphics ABI v2 bridge opt-in (exact "1" only). */
+static int probe_air_nir_selected(const char *v)
+{
+    return (v && strcmp(v, "1") == 0) ? 1 : 0;
+}
+
 static void print_usage(const char *prog)
 {
     printf("usage: %s --dry-run | --self-test | --validate-source | "
@@ -194,11 +203,13 @@ static void print_env_summary(void)
 {
     printf("env: NVMTL_RENDER_BACKEND=%s NVMTL_RENDER_ALLOW_PROC=%s NVMTL_NO_NATIVE_RENDER=%s "
            "NVMTL_RENDER_G2=%s NVMTL_RENDER_G2_ENABLE=%s NVMTL_AIR_GRAPHICS_COMPILER=%s "
+           "NVMTL_RENDER_G2_AIR_NIR=%s "
            "NVMTL_RENDER_SHADOW_DIFF=%s NVMTL_RENDER_SHADOW_DIFF_TOL=%s "
            "NVMTL_RENDER_PRESENT=%s render_mode=%s\n",
            env_or_unset("NVMTL_RENDER_BACKEND"), env_or_unset("NVMTL_RENDER_ALLOW_PROC"),
            env_or_unset("NVMTL_NO_NATIVE_RENDER"), env_or_unset("NVMTL_RENDER_G2"),
            env_or_unset("NVMTL_RENDER_G2_ENABLE"), env_or_unset("NVMTL_AIR_GRAPHICS_COMPILER"),
+           env_or_unset("NVMTL_RENDER_G2_AIR_NIR"),
            env_or_unset("NVMTL_RENDER_SHADOW_DIFF"),
            env_or_unset("NVMTL_RENDER_SHADOW_DIFF_TOL"),
            env_or_unset("NVMTL_RENDER_PRESENT"),
@@ -254,6 +265,8 @@ static void print_dry_run(void)
     printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
            "NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe NVMTL_RENDER_G2=1 "
            "NVMTL_AIR_GRAPHICS_COMPILER=nir kill_switch=NVMTL_NO_NATIVE_RENDER=1 "
+           "air_nir_bridge=NVMTL_RENDER_G2_AIR_NIR=1 "
+           "shadow_diff_log=shadow-diff[g2]: "
            "multipass=NVMTL_RENDER_MULTIPASS=1 present=NVMTL_RENDER_PRESENT=1\n");
 }
 
@@ -1280,6 +1293,13 @@ static int run_self_test(void)
             passed++;
         }
     }
+
+    /* Wave 9A W9-NATIVE: AIR -> NIR bridge selector accepts exact "1" only. */
+    checks++;
+    if (probe_air_nir_selected("1") == 1 && probe_air_nir_selected("0") == 0 &&
+        probe_air_nir_selected("yes") == 0 && probe_air_nir_selected(" 1") == 0 &&
+        probe_air_nir_selected("10") == 0 && probe_air_nir_selected(NULL) == 0)
+        passed++;
 
     /* Shader source contract self-check. */
     NSString *src = kProbeShaderSource;

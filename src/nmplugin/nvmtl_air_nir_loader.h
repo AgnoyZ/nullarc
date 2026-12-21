@@ -64,6 +64,10 @@ extern "C" {
 #define NVMTL_AIR_NIR_ENV_DYLIB     "NVMTL_AIR_NIR_DYLIB"
 #define NVMTL_AIR_NIR_COMPILER_NIR  "nir"
 #define NVMTL_AIR_NIR_ENV_GFX_COMPILER "NVMTL_AIR_GRAPHICS_COMPILER"
+/* Wave 9A W9-NATIVE: explicit opt-in for the Native Render G2 AIR -> NIR Graphics ABI v2 bridge.
+ * Default OFF (unset or any value != exact "1"). Independent of NVMTL_AIR_GRAPHICS_COMPILER so the G2
+ * bridge can be opted in on its own; the G1 graphics path keeps requiring NVMTL_AIR_GRAPHICS_COMPILER=nir. */
+#define NVMTL_AIR_NIR_ENV_G2_AIR_NIR "NVMTL_RENDER_G2_AIR_NIR"
 /* Stage 3 Phase 16: atomic disk ISA cache warm-start. Enabled by default; "0" is the explicit kill-switch. */
 #define NVMTL_AIR_NIR_ENV_CACHE      "NVMTL_AIR_NIR_CACHE"
 #define NVMTL_AIR_NIR_ENV_CACHE_DIR  "NVMTL_AIR_NIR_CACHE_DIR"
@@ -357,6 +361,23 @@ int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphi
                                       const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
                                       const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
                                       char *err, size_t err_len);
+
+/* Wave 9A W9-NATIVE: pure selection rule for the Native Render G2 AIR -> NIR bridge (no getenv, no dlopen).
+ * Returns 1 only when the env value is exact "1". Default OFF. */
+int nvmtl_air_nir_g2_air_nir_selected(const char *g2_air_nir_env);
+
+/* Evaluate NVMTL_RENDER_G2_AIR_NIR in the current environment. Default OFF (0). Never calls dlopen. */
+int nvmtl_air_nir_g2_air_nir_enabled(void);
+
+/* G2 bridge compile entry points: identical Graphics ABI v2 contract, sanity gate, disk ISA cache and
+ * fail-closed guards as nvmtl_air_nir_compile_graphics(), but selected by NVMTL_AIR_GRAPHICS_COMPILER=nir OR
+ * NVMTL_RENDER_G2_AIR_NIR=1. Every refusal returns a negative NVMTL_AIR_NIR_ERR_* with out->isa NULL. */
+int nvmtl_air_nir_compile_graphics_g2(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                      nullarc_air_nir_graphics_result_t *out, char *err, size_t err_len);
+int nvmtl_air_nir_compile_graphics_g2_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                         const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                         const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                         char *err, size_t err_len);
 
 void nvmtl_air_nir_graphics_result_free(nullarc_air_nir_graphics_result_t *r);
 

@@ -530,12 +530,67 @@ void nvmtl_g1_runtime_compiled_shader_free(nvmtl_g1_runtime_compiled_shader *s)
     memset(s, 0, sizeof *s);
 }
 
-/* Default Graphics ABI v2 compiler hook: calls nvmtl_air_nir_compile_graphics(), which is itself
- * default-OFF (requires NVMTL_AIR_GRAPHICS_COMPILER=nir) and never dlopens when not selected. */
-static int g1_rt_default_compile(const char *air, uint32_t stage, int allow_textures,
-                                 nvmtl_g1_runtime_compiled_shader *out, void *ctx)
+/* Copy a Graphics ABI v2 compile result into the driver's compiled-shader view. */
+static int g1_rt_convert_graphics_result(const nullarc_air_nir_graphics_result_t *res, uint32_t stage,
+                                         nvmtl_g1_runtime_compiled_shader *out)
 {
-    (void)ctx;
+    if (!res || !out) return -1;
+    if (!res->isa || res->isa_bytes == 0u || (res->isa_bytes & 3u) != 0u ||
+        res->isa_bytes > (size_t)UINT32_MAX) return -1;
+
+    uint8_t *copy = (uint8_t *)malloc(res->isa_bytes);
+    if (!copy) return -1;
+    memcpy(copy, res->isa, res->isa_bytes);
+    memset(out, 0, sizeof *out);
+    out->isa = copy;
+    out->isa_bytes = (uint32_t)res->isa_bytes;
+    out->stage = stage;
+    out->wave_size = res->wave_size;
+    out->rsrc1 = res->rsrc1;
+    out->rsrc2 = res->rsrc2;
+    out->rsrc3 = res->rsrc3;
+    out->rsrc4 = res->rsrc4;
+    out->scratch_bytes_per_wave = res->scratch_bytes_per_wave;
+    out->user_sgprs = res->user_sgprs;
+    out->desc_table_sgpr_offset = res->desc_table_sgpr_offset;
+    out->attr_ring_sgpr_offset = res->attr_ring_sgpr_offset;
+    out->num_inputs = res->num_inputs;
+    out->num_outputs = res->num_outputs;
+    out->has_discard = res->has_discard;
+    out->has_textures = res->has_textures;
+    out->n_textures = res->n_textures;
+    out->n_samplers = res->n_samplers;
+    out->spi_vs_out_config = res->spi_vs_out_config;
+    out->spi_shader_pos_format = res->spi_shader_pos_format;
+    out->pa_cl_vs_out_cntl = res->pa_cl_vs_out_cntl;
+    out->vs_param_exports = res->vs_param_exports;
+    out->vs_has_attr_ring = res->vs_has_attr_ring;
+    out->spi_ps_input_ena = res->spi_ps_input_ena;
+    out->spi_ps_input_addr = res->spi_ps_input_addr;
+    out->spi_ps_in_control = res->spi_ps_in_control;
+    out->spi_shader_col_format = res->spi_shader_col_format;
+    out->cb_shader_mask = res->cb_shader_mask;
+    out->spi_baryc_cntl = res->spi_baryc_cntl;
+    out->db_shader_control = res->db_shader_control;
+    out->spi_ps_input_cntl_count = res->spi_ps_input_cntl_count;
+    uint32_t n_cntl = res->spi_ps_input_cntl_count;
+    if (n_cntl > NVMTL_G1_MAX_PS_INPUT_CNTL) n_cntl = NVMTL_G1_MAX_PS_INPUT_CNTL;
+    for (uint32_t i = 0; i < n_cntl; i++)
+        out->spi_ps_input_cntl[i] = res->spi_ps_input_cntl[i];
+    out->arg_abi = res->arg_abi;
+    out->arg_buffer_bytes = res->arg_buffer_bytes;
+    out->n_buffers = res->n_buffers;
+    out->n_scalars = res->n_scalars;
+    out->n_arg_slots = res->n_arg_slots;
+    return 0;
+}
+
+/* Loader-backed Graphics ABI v2 compile (never invokes the injectable test hook). When allow_g2_air_nir is
+ * non-zero, uses the Wave 9A G2 bridge entry point, which admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to
+ * NVMTL_AIR_GRAPHICS_COMPILER=nir. Both paths fail closed on any refusal. */
+static int g1_rt_loader_compile(const char *air, uint32_t stage, int allow_textures, int allow_g2_air_nir,
+                                nvmtl_g1_runtime_compiled_shader *out)
+{
     if (!air || !out) return -1;
     memset(out, 0, sizeof *out);
 
@@ -549,66 +604,34 @@ static int g1_rt_default_compile(const char *air, uint32_t stage, int allow_text
     memset(&res, 0, sizeof res);
     char err[NULLARC_AIR_NIR_DIAG_MAX];
     err[0] = '\0';
-    const int rc = nvmtl_air_nir_compile_graphics(air, &opts, &res, err, sizeof err);
-    if (rc != NULLARC_AIR_NIR_OK || res.reason != NULLARC_AIR_NIR_GFX_REASON_OK ||
-        !res.isa || res.isa_bytes == 0u || (res.isa_bytes & 3u) != 0u ||
-        res.isa_bytes > (size_t)UINT32_MAX) {
+    const int rc = allow_g2_air_nir
+                       ? nvmtl_air_nir_compile_graphics_g2(air, &opts, &res, err, sizeof err)
+                       : nvmtl_air_nir_compile_graphics(air, &opts, &res, err, sizeof err);
+    if (rc != NULLARC_AIR_NIR_OK || res.reason != NULLARC_AIR_NIR_GFX_REASON_OK) {
         nvmtl_air_nir_graphics_result_free(&res);
         return -1;
     }
-
-    uint8_t *copy = (uint8_t *)malloc(res.isa_bytes);
-    if (!copy) {
-        nvmtl_air_nir_graphics_result_free(&res);
-        return -1;
-    }
-    memcpy(copy, res.isa, res.isa_bytes);
-    out->isa = copy;
-    out->isa_bytes = (uint32_t)res.isa_bytes;
-    out->stage = res.stage;
-    out->wave_size = res.wave_size;
-    out->rsrc1 = res.rsrc1;
-    out->rsrc2 = res.rsrc2;
-    out->rsrc3 = res.rsrc3;
-    out->rsrc4 = res.rsrc4;
-    out->scratch_bytes_per_wave = res.scratch_bytes_per_wave;
-    out->user_sgprs = res.user_sgprs;
-    out->desc_table_sgpr_offset = res.desc_table_sgpr_offset;
-    out->attr_ring_sgpr_offset = res.attr_ring_sgpr_offset;
-    out->num_inputs = res.num_inputs;
-    out->num_outputs = res.num_outputs;
-    out->has_discard = res.has_discard;
-    out->has_textures = res.has_textures;
-    out->n_textures = res.n_textures;
-    out->n_samplers = res.n_samplers;
-    out->spi_vs_out_config = res.spi_vs_out_config;
-    out->spi_shader_pos_format = res.spi_shader_pos_format;
-    out->pa_cl_vs_out_cntl = res.pa_cl_vs_out_cntl;
-    out->vs_param_exports = res.vs_param_exports;
-    out->vs_has_attr_ring = res.vs_has_attr_ring;
-    out->spi_ps_input_ena = res.spi_ps_input_ena;
-    out->spi_ps_input_addr = res.spi_ps_input_addr;
-    out->spi_ps_in_control = res.spi_ps_in_control;
-    out->spi_shader_col_format = res.spi_shader_col_format;
-    out->cb_shader_mask = res.cb_shader_mask;
-    out->spi_baryc_cntl = res.spi_baryc_cntl;
-    out->db_shader_control = res.db_shader_control;
-    out->spi_ps_input_cntl_count = res.spi_ps_input_cntl_count;
-    uint32_t n_cntl = res.spi_ps_input_cntl_count;
-    if (n_cntl > NVMTL_G1_MAX_PS_INPUT_CNTL) n_cntl = NVMTL_G1_MAX_PS_INPUT_CNTL;
-    for (uint32_t i = 0; i < n_cntl; i++)
-        out->spi_ps_input_cntl[i] = res.spi_ps_input_cntl[i];
-    out->arg_abi = res.arg_abi;
-    out->arg_buffer_bytes = res.arg_buffer_bytes;
-    out->n_buffers = res.n_buffers;
-    out->n_scalars = res.n_scalars;
-    out->n_arg_slots = res.n_arg_slots;
+    const int conv = g1_rt_convert_graphics_result(&res, stage, out);
     nvmtl_air_nir_graphics_result_free(&res);
+    if (conv != 0) {
+        nvmtl_g1_runtime_compiled_shader_free(out);
+        return -1;
+    }
     return 0;
 }
 
-int nvmtl_g1_runtime_compile_graphics_air(const char *air, uint32_t stage, int allow_textures,
-                                          nvmtl_g1_runtime_compiled_shader *out)
+/* Default Graphics ABI v2 compiler hook: calls nvmtl_air_nir_compile_graphics(), which is itself
+ * default-OFF (requires NVMTL_AIR_GRAPHICS_COMPILER=nir) and never dlopens when not selected. */
+static int g1_rt_default_compile(const char *air, uint32_t stage, int allow_textures,
+                                 nvmtl_g1_runtime_compiled_shader *out, void *ctx)
+{
+    (void)ctx;
+    return g1_rt_loader_compile(air, stage, allow_textures, 0, out);
+}
+
+static int g1_rt_compile_impl(const char *air, uint32_t stage, int allow_textures,
+                              int allow_g2_air_nir, int use_hook,
+                              nvmtl_g1_runtime_compiled_shader *out)
 {
     (void)__atomic_fetch_add(&g1_rt_st_air_attempts, 1ull, __ATOMIC_RELAXED);
     if (!air || !air[0] || !out ||
@@ -619,13 +642,17 @@ int nvmtl_g1_runtime_compile_graphics_air(const char *air, uint32_t stage, int a
     }
     memset(out, 0, sizeof *out);
 
-    pthread_mutex_lock(&g1_rt_hook_lock);
-    nvmtl_g1_runtime_gfx_compile_fn fn = g1_rt_gfx_hook;
-    void *ctx = g1_rt_gfx_hook_ctx;
-    pthread_mutex_unlock(&g1_rt_hook_lock);
-
-    const int rc = fn ? fn(air, stage, allow_textures, out, ctx)
-                      : g1_rt_default_compile(air, stage, allow_textures, out, NULL);
+    int rc;
+    if (use_hook) {
+        pthread_mutex_lock(&g1_rt_hook_lock);
+        nvmtl_g1_runtime_gfx_compile_fn fn = g1_rt_gfx_hook;
+        void *ctx = g1_rt_gfx_hook_ctx;
+        pthread_mutex_unlock(&g1_rt_hook_lock);
+        rc = fn ? fn(air, stage, allow_textures, out, ctx)
+                : g1_rt_default_compile(air, stage, allow_textures, out, NULL);
+    } else {
+        rc = g1_rt_loader_compile(air, stage, allow_textures, allow_g2_air_nir, out);
+    }
     if (rc != 0 || !out->isa || out->isa_bytes == 0u || (out->isa_bytes & 3u) != 0u) {
         nvmtl_g1_runtime_compiled_shader_free(out);
         (void)__atomic_fetch_add(&g1_rt_st_air_fallbacks, 1ull, __ATOMIC_RELAXED);
@@ -644,6 +671,19 @@ int nvmtl_g1_runtime_compile_graphics_air(const char *air, uint32_t stage, int a
     }
     (void)__atomic_fetch_add(&g1_rt_st_air_hits, 1ull, __ATOMIC_RELAXED);
     return 0;
+}
+
+int nvmtl_g1_runtime_compile_graphics_air(const char *air, uint32_t stage, int allow_textures,
+                                          nvmtl_g1_runtime_compiled_shader *out)
+{
+    return g1_rt_compile_impl(air, stage, allow_textures, 0, 1, out);
+}
+
+int nvmtl_g1_runtime_compile_graphics_air_direct(const char *air, uint32_t stage, int allow_textures,
+                                                 int allow_g2_air_nir,
+                                                 nvmtl_g1_runtime_compiled_shader *out)
+{
+    return g1_rt_compile_impl(air, stage, allow_textures, allow_g2_air_nir, 0, out);
 }
 
 /* ---- GFX11 Hardware Invariant Validators ------------------------------------------------------------------------ */

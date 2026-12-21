@@ -735,12 +735,13 @@ size_t nvmtl_present_native_format_stats(const nvmtl_present_native_stats *st, c
         buf, buf_len,
         "present_native_attempts=%llu present_native_ok=%llu present_radv_fallbacks=%llu "
         "present_gate_off=%llu present_invalid_desc=%llu present_non_linear=%llu "
-        "present_bad_fence=%llu present_fence_wait_failed=%llu present_state_errors=%llu",
+        "present_bad_fence=%llu present_fence_wait_failed=%llu present_state_errors=%llu "
+        "present_headless_rejects=%llu",
         (unsigned long long)st->attempts, (unsigned long long)st->native_presents,
         (unsigned long long)st->radv_fallbacks, (unsigned long long)st->gate_off,
         (unsigned long long)st->invalid_desc, (unsigned long long)st->non_linear,
         (unsigned long long)st->bad_fence, (unsigned long long)st->fence_wait_failed,
-        (unsigned long long)st->state_errors);
+        (unsigned long long)st->state_errors, (unsigned long long)st->headless_rejects);
     if (n < 0) { buf[0] = '\0'; return 0u; }
     if ((size_t)n >= buf_len) { buf[buf_len - 1u] = '\0'; return buf_len - 1u; }
     return (size_t)n;
@@ -855,6 +856,83 @@ nvmtl_present_status nvmtl_present_native_execute(nvmtl_present_tracker *tracker
         out->fence_seq = fence_seq;
         out->epilogue_dw = ib.ndw;
         out->epilogue = einfo;
+    }
+    return NVMTL_PRESENT_OK;
+}
+
+/* ---- Wave 9A W9-NATIVE: headless vs windowed CAMetalLayer drawable present contract ---------------------------- */
+
+int nvmtl_present_drawable_contract(int window_attached, const nvmtl_present_desc *desc,
+                                    uint64_t fence_va, uint64_t fence_seq, int gate_on,
+                                    nvmtl_present_drawable_verdict *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    out->kind = window_attached ? NVMTL_PRESENT_DRAWABLE_WINDOWED : NVMTL_PRESENT_DRAWABLE_HEADLESS;
+    out->native_eligible = 0;
+    out->contract = "windowed_radv_fallback";
+
+    /* Headless CAMetalLayer: no WindowServer drawable/window is attached, so native present/scanout is never
+     * eligible. Preserve the exact descriptor refusal bits and always add the headless marker. */
+    if (!window_attached) {
+        const uint32_t rej = desc ? nvmtl_present_validate_desc(desc, NULL)
+                                  : NVMTL_PRESENT_REJECT_BAD_ARG;
+        out->reject_mask = rej | NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE;
+        out->contract = "headless_radv_fallback";
+        return 0;
+    }
+    if (!gate_on) {
+        out->reject_mask = NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF;
+        return 0;
+    }
+    if (!desc) {
+        out->reject_mask = NVMTL_PRESENT_REJECT_BAD_ARG;
+        return 0;
+    }
+    const uint32_t rej = nvmtl_present_validate_desc(desc, NULL);
+    if (rej != NVMTL_PRESENT_REJECT_NONE) {
+        out->reject_mask = rej;
+        return 0;
+    }
+    if (fence_va == 0ull || (fence_va & (NVMTL_PRESENT_FENCE_VA_ALIGN - 1ull)) != 0ull || fence_seq == 0ull) {
+        out->reject_mask = NVMTL_PRESENT_REJECT_MISSING_FENCE;
+        return 0;
+    }
+    out->native_eligible = 1;
+    out->reject_mask = NVMTL_PRESENT_REJECT_NONE;
+    out->contract = "windowed_native";
+    return 1;
+}
+
+nvmtl_present_status nvmtl_present_native_execute_ex(nvmtl_present_tracker *tracker,
+                                                      const nvmtl_present_desc *desc,
+                                                      uint64_t fence_va, uint64_t fence_seq,
+                                                      int depth_active, int window_attached,
+                                                      const nvmtl_present_native_ops *ops,
+                                                      nvmtl_present_native_result *out)
+{
+    /* Windowed drawable: identical behaviour to the proven native present path. */
+    if (window_attached) {
+        return nvmtl_present_native_execute(tracker, desc, fence_va, fence_seq, depth_active, ops, out);
+    }
+    /* Headless drawable: enforce the contract and fall back cleanly to RADV with zero side effects. */
+    if (out) memset(out, 0, sizeof *out);
+    g_present_native_stats.attempts++;
+    nvmtl_present_drawable_verdict verdict;
+    memset(&verdict, 0, sizeof verdict);
+    (void)nvmtl_present_drawable_contract(0, desc, fence_va, fence_seq,
+                                          nvmtl_present_native_gate_enabled(), &verdict);
+    if ((verdict.reject_mask & NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE) != 0u) {
+        g_present_native_stats.headless_rejects++;
+    } else if (verdict.reject_mask == NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF) {
+        g_present_native_stats.gate_off++;
+    } else {
+        g_present_native_stats.invalid_desc++;
+    }
+    g_present_native_stats.radv_fallbacks++;
+    if (out) {
+        out->native_used = 0;
+        out->reject_mask = verdict.reject_mask;
     }
     return NVMTL_PRESENT_OK;
 }

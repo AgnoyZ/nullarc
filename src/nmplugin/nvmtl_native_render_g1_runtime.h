@@ -285,6 +285,14 @@ void nvmtl_g1_runtime_compiled_shader_free(nvmtl_g1_runtime_compiled_shader *s);
 int nvmtl_g1_runtime_compile_graphics_air(const char *air, uint32_t stage, int allow_textures,
                                           nvmtl_g1_runtime_compiled_shader *out);
 
+/* Wave 9A W9-NATIVE: compile AIR text directly through the Graphics ABI v2 loader, bypassing the injectable
+ * test hook. When allow_g2_air_nir is non-zero, the loader admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to
+ * NVMTL_AIR_GRAPHICS_COMPILER=nir. Enforces the same GFX11 NGG-VS/PS invariants and graphics_air_nir_*
+ * telemetry; returns 0 on success, -1 on any fail-closed refusal. */
+int nvmtl_g1_runtime_compile_graphics_air_direct(const char *air, uint32_t stage, int allow_textures,
+                                                 int allow_g2_air_nir,
+                                                 nvmtl_g1_runtime_compiled_shader *out);
+
 /* ---- GFX11 Hardware Invariant Validators ------------------------------------------------------------------------ */
 
 /* SPI_PS_INPUT_ENA/ADDR Mesa invariant (PERSP/LINEAR/STIPPLE non-zero; POS_W requires PERSP). */

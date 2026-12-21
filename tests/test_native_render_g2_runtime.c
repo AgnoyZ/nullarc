@@ -15,8 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "nvmtl_air_nir_abi.h"
+#include "nvmtl_air_nir_loader.h"
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_pm4_gfx11_render_ext.h"
 
@@ -122,6 +124,8 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->pa_cl_vs_out_cntl = 0u;
     s->vs_param_exports = (uint32_t)(exports > 0 ? exports : 0);
     s->vs_has_attr_ring = exports > 0 ? 1u : 0u;
+    s->attr_ring_sgpr_offset = (exports > 0 && nb > 0) ? 2u : NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    s->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
     s->n_scalars = (uint32_t)c->force_scalars;
@@ -169,6 +173,8 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->has_textures = (uint32_t)ps_tex;
     s->n_textures = (uint32_t)ps_tex;
     s->n_samplers = (uint32_t)ps_tex;
+    s->desc_table_sgpr_offset = ps_tex ? 2u : NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    s->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
     s->n_scalars = (uint32_t)c->force_scalars;
@@ -657,6 +663,9 @@ typedef struct {
     int pass_visibility;
     int pass_prior_encoder;
     int depth_override;
+    /* Wave 9A W9-NATIVE: real AIR text overrides for the AIR -> NIR Graphics ABI v2 bridge tests. */
+    const char *vs_air_text;
+    const char *ps_air_text;
 } scene_opts;
 
 static void scene_opts_defaults(scene_opts *o)
@@ -900,7 +909,9 @@ static void rig_begin(test_rig *r, const scene_opts *o)
             pd.has_vertex_descriptor = o->pipe_vdesc;
         }
         nvmtl_g2_runtime_capture_set_pipeline(r->cap, &pd,
-                                              o->empty_vs_air ? "" : "vs_air", "ps_air");
+                                              o->empty_vs_air ? ""
+                                                  : (o->vs_air_text ? o->vs_air_text : "vs_air"),
+                                              o->ps_air_text ? o->ps_air_text : "ps_air");
         if (o->clear_pipe) nvmtl_g2_runtime_capture_set_pipeline(r->cap, NULL, NULL, NULL);
     }
 
@@ -3722,11 +3733,578 @@ static void test_p10_3b_clear_actions(void)
     rig_destroy(&r);
 }
 
+/* ---- Wave 9A W9-NATIVE: AIR -> NIR Graphics ABI v2 Bridge Tests ------------------------------------------------- */
+
+typedef struct {
+    const char *name;
+    char       *saved;
+} g2_test_env;
+
+static char *g2_test_strdup(const char *s)
+{
+    if (!s) return NULL;
+    const size_t n = strlen(s) + 1u;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static void g2_test_env_save(g2_test_env *e, const char *name)
+{
+    e->name = name;
+    e->saved = g2_test_strdup(getenv(name));
+}
+
+static void g2_test_env_restore(g2_test_env *e)
+{
+    if (e->saved) setenv(e->name, e->saved, 1);
+    else unsetenv(e->name);
+    free(e->saved);
+    e->saved = NULL;
+}
+
+static char *g2_test_read_text(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    const long n = ftell(f);
+    if (n <= 0) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    char *buf = (char *)malloc((size_t)n + 1u);
+    if (!buf) { fclose(f); return NULL; }
+    const size_t got = fread(buf, 1u, (size_t)n, f);
+    fclose(f);
+    buf[got] = '\0';
+    return buf;
+}
+
+static int g2_test_forbidden_hook(const char *air, uint32_t stage, int allow_textures,
+                                  nvmtl_g1_runtime_compiled_shader *out, void *ctx)
+{
+    (void)air; (void)stage; (void)allow_textures;
+    if (out) memset(out, 0, sizeof *out);
+    if (ctx) (*(int *)ctx)++;
+    return -1;
+}
+
+static int g2_test_clone_shader(nvmtl_g1_runtime_compiled_shader *dst,
+                                const nvmtl_g1_runtime_compiled_shader *src)
+{
+    *dst = *src;
+    dst->isa = NULL;
+    if (src->isa && src->isa_bytes > 0u) {
+        dst->isa = (uint8_t *)malloc(src->isa_bytes);
+        if (!dst->isa) return -1;
+        memcpy(dst->isa, src->isa, src->isa_bytes);
+    }
+    return 0;
+}
+
+static void expect_shader_invariant_reject(uint32_t stage,
+                                           const nvmtl_g1_runtime_compiled_shader *src,
+                                           int which, const char *why)
+{
+    nvmtl_g1_runtime_compiled_shader c;
+    memset(&c, 0, sizeof c);
+    if (g2_test_clone_shader(&c, src) != 0) { CHECK(0, "shader clone failed"); return; }
+    if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
+        switch (which) {
+        case 0: ((uint32_t *)(void *)c.isa)[0] = 0x12345678u; break;
+        case 1: ((uint32_t *)(void *)c.isa)[c.isa_bytes / 4u - 1u] = 0u; break;
+        case 2: c.wave_size = 64u; break;
+        case 3: c.attr_ring_sgpr_offset = 0u; break;
+        case 4: c.vs_has_attr_ring = 0u; break;
+        case 5: c.rsrc2 &= ~NVMTL_G1_RSRC2_SCRATCH_EN; break;
+        default: break;
+        }
+    } else {
+        switch (which) {
+        case 0: c.spi_ps_input_ena = 0x00001000u; break;
+        case 1: c.spi_ps_input_addr = 0u; break;
+        case 2: c.spi_baryc_cntl = 0u; break;
+        case 3: c.spi_ps_in_control &= ~0x8000u; break;
+        case 4: c.db_shader_control = 0u; break;
+        case 5: c.has_discard = 1u; break;
+        case 6: ((uint32_t *)(void *)c.isa)[0] = NVMTL_G1_UNCONDITIONAL_DISCARD_DW; break;
+        case 7: c.desc_table_sgpr_offset = 0u; break;
+        case 8: c.n_buffers = 0u; break;
+        case 9: c.desc_table_sgpr_offset = 2u; break;
+        case 10: c.has_textures = 0u; c.n_textures = 0u; c.n_samplers = 0u; break;
+        default: break;
+        }
+    }
+    const char *err = NULL;
+    const int rc = nvmtl_g2_runtime_validate_shader_invariants(stage, &c, &err);
+    if (rc == 0) fprintf(stderr, "expect_shader_invariant_reject [%s]: unexpectedly valid\n", why);
+    CHECK(rc != 0 && err && err[0] != '\0', why);
+    nvmtl_g1_runtime_compiled_shader_free(&c);
+}
+
+static void test_air_nir_bridge_gate_and_fail_closed(void)
+{
+    g2_test_env env_g2, env_gfx, env_dylib, env_cache;
+    g2_test_env_save(&env_g2, NVMTL_G2_ENV_AIR_NIR);
+    g2_test_env_save(&env_gfx, "NVMTL_AIR_GRAPHICS_COMPILER");
+    g2_test_env_save(&env_dylib, "NVMTL_AIR_NIR_DYLIB");
+    g2_test_env_save(&env_cache, "NVMTL_AIR_NIR_CACHE");
+
+    CHECK(nvmtl_g2_runtime_air_nir_selected(NULL) == 0 &&
+          nvmtl_g2_runtime_air_nir_selected("") == 0 &&
+          nvmtl_g2_runtime_air_nir_selected("0") == 0 &&
+          nvmtl_g2_runtime_air_nir_selected("yes") == 0 &&
+          nvmtl_g2_runtime_air_nir_selected(" 1") == 0 &&
+          nvmtl_g2_runtime_air_nir_selected("10") == 0 &&
+          nvmtl_g2_runtime_air_nir_selected("1") == 1,
+          "G2 AIR_NIR pure selector accepts exact '1' only");
+    unsetenv(NVMTL_G2_ENV_AIR_NIR);
+    CHECK(nvmtl_g2_runtime_air_nir_enabled() == 0, "G2 AIR_NIR default OFF");
+    setenv(NVMTL_G2_ENV_AIR_NIR, "1", 1);
+    CHECK(nvmtl_g2_runtime_air_nir_enabled() == 1, "G2 AIR_NIR exact '1' enables");
+
+    /* Missing dylib -> fail closed, bypassing any injectable compiler hook. */
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-g2-bridge-missing.dylib", 1);
+    setenv("NVMTL_AIR_NIR_CACHE", "0", 1);
+    nvmtl_air_nir_loader_reset();
+    int hook_calls = 0;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+    nvmtl_g2_runtime_stats_reset();
+
+    nvmtl_g1_runtime_compiled_shader out;
+    memset(&out, 0, sizeof out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("define void @v() { ret void }",
+                                                NULLARC_AIR_NIR_STAGE_VERTEX, &out) == -1,
+          "G2 AIR_NIR bridge refuses missing dylib (VS)");
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("define void @f() { ret void }",
+                                                NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1,
+          "G2 AIR_NIR bridge refuses missing dylib (PS)");
+    CHECK(hook_calls == 0, "G2 AIR_NIR bridge bypasses injectable hook on refusal");
+    nvmtl_g2_runtime_stats st;
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_compile_attempts == 2ull && st.g2_compile_rejects == 2ull &&
+          st.g2_air_nir_attempts == 2ull && st.g2_air_nir_hits == 0ull &&
+          st.g2_air_nir_fallbacks == 2ull, "G2 AIR_NIR missing-dylib fail-closed telemetry");
+
+    /* A dylib without Graphics ABI v2 symbols (system libz) fails closed with an ABI error. */
+    if (access("/usr/lib/libz.1.dylib", R_OK) == 0) {
+        setenv("NVMTL_AIR_NIR_DYLIB", "/usr/lib/libz.1.dylib", 1);
+        nvmtl_air_nir_loader_reset();
+        nvmtl_g2_runtime_stats_reset();
+        hook_calls = 0;
+        CHECK(nvmtl_g2_runtime_compile_graphics_air("define void @v() { ret void }",
+                                                    NULLARC_AIR_NIR_STAGE_VERTEX, &out) == -1,
+              "G2 AIR_NIR bridge refuses non-v2 dylib (libz)");
+        nvmtl_g2_runtime_stats_get(&st);
+        CHECK(st.g2_air_nir_attempts == 1ull && st.g2_air_nir_fallbacks == 1ull &&
+              st.g2_air_nir_hits == 0ull && st.g2_compile_rejects == 1ull && hook_calls == 0,
+              "G2 AIR_NIR non-v2 ABI fail-closed telemetry");
+    }
+
+    /* Encode path: bridge refusal surfaces as SHADER_COMPILE_REJECT with zero GPU submission. */
+    test_rig r;
+    scene_opts o;
+    scene_opts_defaults(&o);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-g2-bridge-missing.dylib", 1);
+    nvmtl_air_nir_loader_reset();
+    rig_init(&r);
+    rig_build_scene(&r, &o);
+    hook_calls = 0;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+    nvmtl_g2_runtime_stats_reset();
+    const int erc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (erc == 0) fprintf(stderr, "G2 AIR_NIR missing dylib encode unexpectedly succeeded\n");
+    CHECK(erc == -1 && r.m.submit_calls == 0 && r.m.register_calls == 0 && hook_calls == 0,
+          "G2 AIR_NIR bridge refusal fails closed before submit");
+    expect_stats_fail(NVMTL_G2_FB_SHADER_COMPILE_REJECT, "G2 AIR_NIR missing dylib => SHADER_COMPILE_REJECT");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Default OFF: with the flag unset the existing hook path is unchanged. */
+    unsetenv(NVMTL_G2_ENV_AIR_NIR);
+    mock_compile_ctx mc;
+    mock_compile_reset(&mc);
+    nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("vs_air", NULLARC_AIR_NIR_STAGE_VERTEX, &out) == 0,
+          "G2 AIR_NIR unset keeps hook path working");
+    CHECK(mc.vs_calls == 1, "hook path called when AIR_NIR flag unset");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_air_nir_attempts == 0ull && st.g2_air_nir_hits == 0ull &&
+          st.g2_air_nir_fallbacks == 0ull, "AIR_NIR counters stay zero when flag unset");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+
+    nvmtl_air_nir_loader_reset();
+    g2_test_env_restore(&env_cache);
+    g2_test_env_restore(&env_dylib);
+    g2_test_env_restore(&env_gfx);
+    g2_test_env_restore(&env_g2);
+}
+
+static void test_air_nir_bridge_real_dylib(void)
+{
+    const char *dylib = getenv("NVMTL_G2_TEST_DYLIB");
+    if (!dylib || !dylib[0] || access(dylib, R_OK) != 0) {
+        printf("G2_BRIDGE_REAL_DYLIB: skipped (set NVMTL_G2_TEST_DYLIB to a Graphics ABI v2 dylib)\n");
+        return;
+    }
+    const int pass_before = g_pass;
+    const int fail_before = g_fail;
+
+    g2_test_env env_g2, env_gfx, env_dylib, env_cache;
+    g2_test_env_save(&env_g2, NVMTL_G2_ENV_AIR_NIR);
+    g2_test_env_save(&env_gfx, "NVMTL_AIR_GRAPHICS_COMPILER");
+    g2_test_env_save(&env_dylib, "NVMTL_AIR_NIR_DYLIB");
+    g2_test_env_save(&env_cache, "NVMTL_AIR_NIR_CACHE");
+
+    /* NVMTL_RENDER_G2_AIR_NIR=1 alone selects the bridge (NVMTL_AIR_GRAPHICS_COMPILER stays unset). */
+    setenv(NVMTL_G2_ENV_AIR_NIR, "1", 1);
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+    setenv("NVMTL_AIR_NIR_DYLIB", dylib, 1);
+    setenv("NVMTL_AIR_NIR_CACHE", "0", 1);
+    nvmtl_air_nir_loader_reset();
+
+    char *vs_ll = g2_test_read_text("tests/fixtures/stage3_air/gfx_vs_3d_vbo_color.ll");
+    char *ps_ll = g2_test_read_text("tests/fixtures/stage3_air/gfx_ps_3d_vertex_color.ll");
+    char *ps_mrt2_ll = g2_test_read_text("tests/fixtures/stage3_air/gfx_ps_3d_mrt2_color.ll");
+    char *ps_tex_ll = g2_test_read_text("tests/fixtures/stage3_air/gfx_ps_textured_quad.ll");
+    char *vs_patch_ll = g2_test_read_text("tests/fixtures/stage3_air/phase17_gfx_vs_patch_direct.ll");
+    if (!vs_ll || !ps_ll || !ps_mrt2_ll || !ps_tex_ll) {
+        printf("G2_BRIDGE_REAL_DYLIB: skipped (fixtures not found relative to cwd)\n");
+        free(vs_ll); free(ps_ll); free(ps_mrt2_ll); free(ps_tex_ll); free(vs_patch_ll);
+        nvmtl_air_nir_loader_reset();
+        g2_test_env_restore(&env_cache);
+        g2_test_env_restore(&env_dylib);
+        g2_test_env_restore(&env_gfx);
+        g2_test_env_restore(&env_g2);
+        return;
+    }
+
+    int hook_calls = 0;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+    nvmtl_g2_runtime_stats_reset();
+
+    nvmtl_g1_runtime_compiled_shader vs, ps, ps_mrt2, ps_tex;
+    memset(&vs, 0, sizeof vs);
+    memset(&ps, 0, sizeof ps);
+    memset(&ps_mrt2, 0, sizeof ps_mrt2);
+    memset(&ps_tex, 0, sizeof ps_tex);
+    const int have_vs = nvmtl_g2_runtime_compile_graphics_air(vs_ll, NULLARC_AIR_NIR_STAGE_VERTEX, &vs) == 0;
+    const int have_ps = nvmtl_g2_runtime_compile_graphics_air(ps_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps) == 0;
+    const int have_mrt2 = nvmtl_g2_runtime_compile_graphics_air(ps_mrt2_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                                &ps_mrt2) == 0;
+    const int have_tex = nvmtl_g2_runtime_compile_graphics_air(ps_tex_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                               &ps_tex) == 0;
+    CHECK(have_vs, "bridge VS 3D VBO AIR->NIR compile ok");
+    CHECK(have_ps, "bridge PS 3D vertex-color AIR->NIR compile ok");
+    CHECK(have_mrt2, "bridge PS 3D MRT2 AIR->NIR compile ok");
+    CHECK(have_tex, "bridge PS textured AIR->NIR compile ok");
+    CHECK(hook_calls == 0, "bridge compile bypasses injectable hook");
+
+    nvmtl_g2_runtime_stats st;
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_compile_attempts == 4ull && st.g2_compile_rejects == 0ull &&
+          st.g2_air_nir_attempts == 4ull && st.g2_air_nir_hits == 4ull &&
+          st.g2_air_nir_fallbacks == 0ull, "bridge compile telemetry");
+
+    if (have_vs) {
+        const uint32_t *w = (const uint32_t *)(const void *)vs.isa;
+        CHECK(vs.wave_size == 32u && vs.rsrc1 == 0x082C0003u && vs.rsrc2 == 0x0000000Du &&
+              vs.rsrc3 == 0x003FFFFFu && vs.rsrc4 == 0x03800001u &&
+              vs.scratch_bytes_per_wave == 3072u && vs.user_sgprs == 6u &&
+              vs.n_buffers == 1u && vs.n_scalars == 0u &&
+              vs.arg_abi == NULLARC_AIR_NIR_LAYOUT_DIRECT &&
+              vs.vs_param_exports == 1u && vs.vs_has_attr_ring == 1u &&
+              vs.attr_ring_sgpr_offset == 2u && vs.spi_shader_pos_format == 4u,
+              "bridge VS metadata exact (rsrc1..4, user_sgprs=6, attr_ring_sgpr=2)");
+        CHECK(vs.isa_bytes > 0u && (vs.isa_bytes & 3u) == 0u &&
+              w[0] == NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0 &&
+              w[vs.isa_bytes / 4u - 1u] == NVMTL_GFX11_S_ENDPGM,
+              "bridge VS ISA has NGG-VS s[0:1] ring_offsets prefix + s_endpgm");
+        const char *err = NULL;
+        CHECK(nvmtl_g2_runtime_validate_shader_invariants(NULLARC_AIR_NIR_STAGE_VERTEX, &vs, &err) == 0,
+              "bridge VS passes explicit GFX11 invariant gate");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_VERTEX, &vs, 0,
+                                       "invariant rejects VS missing NGG s[0:1] prefix");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_VERTEX, &vs, 1,
+                                       "invariant rejects VS missing s_endpgm");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_VERTEX, &vs, 2,
+                                       "invariant rejects non-Wave32 VS");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_VERTEX, &vs, 3,
+                                       "invariant rejects VS attr_ring_sgpr_offset != 2");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_VERTEX, &vs, 4,
+                                       "invariant rejects VS varyings without attr ring");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_VERTEX, &vs, 5,
+                                       "invariant rejects VS scratch/RSRC2 mismatch");
+    }
+    if (have_ps) {
+        const uint32_t *w = (const uint32_t *)(const void *)ps.isa;
+        CHECK(ps.wave_size == 32u && ps.rsrc1 == 0x002CC001u && ps.rsrc2 == 0u &&
+              ps.rsrc3 == 0x007F003Fu && ps.rsrc4 == 0x00030000u &&
+              ps.user_sgprs == 0u && ps.n_buffers == 0u && ps.scratch_bytes_per_wave == 0u &&
+              ps.desc_table_sgpr_offset == NULLARC_AIR_NIR_GFX_SGPR_NONE &&
+              ps.spi_ps_input_ena == 2u && ps.spi_ps_input_addr == 2u &&
+              ps.spi_ps_in_control == 0x00008001u && ps.spi_shader_col_format == 4u &&
+              ps.cb_shader_mask == 0x0Fu && ps.spi_baryc_cntl == 0x00020000u &&
+              ps.db_shader_control == 0x00000010u && ps.spi_ps_input_cntl_count == 1u &&
+              ps.has_discard == 0u && ps.has_textures == 0u,
+              "bridge PS metadata exact (SPI_PS_INPUT_ENA/ADDR=2, BARYC=0x20000, col_format=4)");
+        CHECK(ps.isa_bytes > 0u && (ps.isa_bytes & 3u) == 0u &&
+              w[ps.isa_bytes / 4u - 1u] == NVMTL_GFX11_S_ENDPGM,
+              "bridge PS ISA ends in s_endpgm");
+        const char *err = NULL;
+        CHECK(nvmtl_g2_runtime_validate_shader_invariants(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, &err) == 0,
+              "bridge PS passes explicit GFX11 invariant gate");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 0,
+                                       "invariant rejects invalid SPI_PS_INPUT_ENA");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 1,
+                                       "invariant rejects zero SPI_PS_INPUT_ADDR");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 2,
+                                       "invariant rejects PS SPI_BARYC_CNTL != 0x20000");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 3,
+                                       "invariant rejects PS missing PS_W32_EN");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 4,
+                                       "invariant rejects PS DB Z_ORDER mismatch");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 5,
+                                       "invariant rejects PS KILL_ENABLE mismatch");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 6,
+                                       "invariant rejects PS unconditional discard dword");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps, 9,
+                                       "invariant rejects PS desc table without textures");
+    }
+    if (have_mrt2) {
+        CHECK(ps_mrt2.spi_shader_col_format == 0x44u && ps_mrt2.cb_shader_mask == 0xFFu &&
+              ps_mrt2.rsrc1 == 0x002C0003u && ps_mrt2.rsrc4 == 0x00070000u &&
+              ps_mrt2.scratch_bytes_per_wave == 3072u && ps_mrt2.spi_baryc_cntl == 0x00020000u &&
+              ps_mrt2.num_outputs == 2u,
+              "bridge PS MRT2 metadata exact (COL_FORMAT=0x44, CB_MASK=0xFF)");
+        const char *err = NULL;
+        CHECK(nvmtl_g2_runtime_validate_shader_invariants(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_mrt2, &err) == 0,
+              "bridge PS MRT2 passes invariant gate");
+    }
+    if (have_tex) {
+        CHECK(ps_tex.has_textures == 1u && ps_tex.n_textures == 1u && ps_tex.n_samplers == 1u &&
+              ps_tex.user_sgprs == 4u && ps_tex.n_buffers == 1u &&
+              ps_tex.desc_table_sgpr_offset == 2u &&
+              ps_tex.attr_ring_sgpr_offset == NULLARC_AIR_NIR_GFX_SGPR_NONE &&
+              ps_tex.scratch_bytes_per_wave == 1024u && ps_tex.rsrc1 == 0x022CC001u &&
+              ps_tex.spi_baryc_cntl == 0x00020000u,
+              "bridge PS textured metadata exact (desc_table_sgpr_offset=2, user_sgprs=4)");
+        const char *err = NULL;
+        CHECK(nvmtl_g2_runtime_validate_shader_invariants(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_tex, &err) == 0,
+              "bridge PS textured passes invariant gate");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_tex, 7,
+                                       "invariant rejects textured PS desc_table offset != 2");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_tex, 8,
+                                       "invariant rejects textured PS without buffer BDA");
+        expect_shader_invariant_reject(NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_tex, 10,
+                                       "invariant rejects PS declaring Set-0 table without textures");
+    }
+
+    if (have_vs && have_ps) {
+        /* End-to-end: real AIR -> NIR VS/PS -> G2 PM4 encode + invariants + submit. */
+        test_rig r;
+        scene_opts o;
+        scene_opts_defaults(&o);
+        o.vs_air_text = vs_ll;
+        o.ps_air_text = ps_ll;
+        rig_init(&r);
+        rig_build_scene(&r, &o);
+        hook_calls = 0;
+        nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "bridge G2 encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.m.register_calls == 2 && r.m.scratch_calls == 1 &&
+              r.res.draws_emitted == 1u, "bridge VS+PS -> G2 encode+submit ok");
+        CHECK(hook_calls == 0, "bridge encode bypasses hook");
+        uint32_t v = 0u;
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 2u, NVMTL_R_030980_GE_PC_ALLOC, &v) == 0 &&
+              v == 0u, "bridge IB GE_PC_ALLOC=0 from VS rsrc4.LATE_ALLOC_GS=0");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_0286CC_SPI_PS_INPUT_ENA, &v) == 0 &&
+              v == 2u, "bridge IB SPI_PS_INPUT_ENA=0x2");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_0286D0_SPI_PS_INPUT_ADDR, &v) == 0 &&
+              v == 2u, "bridge IB SPI_PS_INPUT_ADDR=0x2");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_0286E0_SPI_BARYC_CNTL, &v) == 0 &&
+              v == 0x00020000u, "bridge IB SPI_BARYC_CNTL=0x00020000");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_0286D8_SPI_PS_IN_CONTROL, &v) == 0 &&
+              (v & 0x8000u) != 0u, "bridge IB SPI_PS_IN_CONTROL.PS_W32_EN=1");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028714_SPI_SHADER_COL_FORMAT, &v) == 0 &&
+              v == 4u, "bridge IB SPI_SHADER_COL_FORMAT=4");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02823C_CB_SHADER_MASK, &v) == 0 &&
+              v == 0xFu, "bridge IB CB_SHADER_MASK=0xF");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0, &v) == 0 &&
+              v == (uint32_t)(T_VBO_VA & 0xFFFFFFFFull), "bridge IB USER_DATA_GS_0 = VBO BDA lo");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u, &v) == 0 &&
+              v == (uint32_t)(T_VBO_VA >> 32), "bridge IB USER_DATA_GS_1 = VBO BDA hi");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 8u, &v) == 0 &&
+              v == (uint32_t)(T_ATTR_RING_VA & 0xFFFFFFFFull), "bridge IB USER_DATA_GS_2 = attr ring V# lo");
+        const char *rerr = NULL;
+        CHECK(nvmtl_g1_runtime_check_release_mem_split(r.m.last_ib, r.m.last_ib_dwords, &rerr) == 0,
+              "bridge IB split PWS flush + 64-bit fence invariant holds");
+        CHECK(r.m.last_tail0 == NVMTL_PM4_VERIFIED_CLEAR_NOP &&
+              r.m.last_tail1 == NVMTL_PM4_VERIFIED_CLEAR_NOP, "bridge IB tail NOPs intact");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+
+        /* Multi-draw with the same real VS/PS pair. */
+        scene_opts_defaults(&o);
+        o.vs_air_text = vs_ll;
+        o.ps_air_text = ps_ll;
+        o.draw_count = 2;
+        rig_init(&r);
+        rig_build_scene(&r, &o);
+        nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+        nvmtl_g2_runtime_stats_reset();
+        const int mrc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (mrc != 0) fprintf(stderr, "bridge multi-draw encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(mrc == 0 && r.res.draws_emitted == 2u &&
+              test_ib_count_op(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) == 2u,
+              "bridge multi-draw encodes two DRAW_INDEX_AUTO packets");
+        CHECK(nvmtl_g1_runtime_check_release_mem_split(r.m.last_ib, r.m.last_ib_dwords, &rerr) == 0,
+              "bridge multi-draw IB split PWS+fence invariant holds");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    if (have_vs && have_mrt2) {
+        test_rig r;
+        scene_opts o;
+        scene_opts_defaults(&o);
+        o.n_color = 2u;
+        o.color_fmt1 = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        o.vs_air_text = vs_ll;
+        o.ps_air_text = ps_mrt2_ll;
+        rig_init(&r);
+        rig_build_scene(&r, &o);
+        nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+        nvmtl_g2_runtime_stats_reset();
+        const int mrc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (mrc != 0) fprintf(stderr, "bridge MRT2 encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(mrc == 0 && r.res.mrt_draws == 1u, "bridge MRT2 encode+submit ok");
+        uint32_t v = 0u;
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028714_SPI_SHADER_COL_FORMAT, &v) == 0 &&
+              v == 0x44u, "bridge MRT2 IB SPI_SHADER_COL_FORMAT=0x44");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02823C_CB_SHADER_MASK, &v) == 0 &&
+              v == 0xFFu, "bridge MRT2 IB CB_SHADER_MASK=0xFF");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    if (have_vs && have_tex) {
+        uint8_t set0[64];
+        memset(set0, 0, sizeof set0);
+        test_rig r;
+        scene_opts o;
+        scene_opts_defaults(&o);
+        rig_init(&r);
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_pipeline pd;
+        memset(&pd, 0, sizeof pd);
+        pd.color_attachment_count = 1u;
+        pd.sample_count = 1u;
+        pd.color_pixel_format[0] = o.color_fmt0;
+        pd.color_write_mask[0] = 0xFu;
+        nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, vs_ll, ps_tex_ll);
+        nvmtl_g1_surface_desc tex;
+        memset(&tex, 0, sizeof tex);
+        tex.surface_id = 9u;
+        tex.plane = 0u;
+        tex.vmid_b_va = 0xFFFF800000400000ull;
+        tex.vmid_a_va = 0x000100400000ull;
+        tex.width = 64u;
+        tex.height = 64u;
+        tex.row_pitch_bytes = 256u;
+        tex.alloc_bytes = 16384ull;
+        tex.mip_count = 1u;
+        tex.mip_level = 0u;
+        tex.slice = 0u;
+        tex.array_length = 1u;
+        tex.sample_count = 1u;
+        tex.format = NVMTL_G1_FMT_BGRA8_UNORM;
+        tex.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+        tex.tex_type = NVMTL_G1_TEX_2D;
+        tex.last_owner = NVMTL_G1_OWNER_NATIVE;
+        nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &tex);
+        nvmtl_g1_sampler_desc samp;
+        memset(&samp, 0, sizeof samp);
+        samp.min_filter = NVMTL_G1_FILTER_LINEAR;
+        samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
+        samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        samp.max_anisotropy = 1u;
+        nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, &samp);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+        nvmtl_g2_runtime_stats_reset();
+        const int trc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (trc != 0) fprintf(stderr, "bridge textured encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(trc == 0 && r.res.textured == 1u && r.res.set0_bytes_written == 64u,
+              "bridge textured PS -> G2 encode+submit ok");
+        uint32_t v = 0u;
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &v) == 0 &&
+              v == (uint32_t)(T_FBO_VA & 0xFFFFFFFFull),
+              "bridge textured IB USER_DATA_PS[0] = FBO BDA lo");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &v) == 0 &&
+              v == (uint32_t)(T_FBO_VA >> 32),
+              "bridge textured IB USER_DATA_PS[1] = FBO BDA hi");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 8u, &v) == 0 &&
+              v == (uint32_t)(T_SET0_VA & 0xFFFFFFFFull),
+              "bridge textured IB USER_DATA_PS[2] = Set-0 table BDA lo");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 12u, &v) == 0 &&
+              v == (uint32_t)(T_SET0_VA >> 32),
+              "bridge textured IB USER_DATA_PS[3] = Set-0 table BDA hi");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    if (vs_patch_ll) {
+        nvmtl_g1_runtime_compiled_shader bad_out;
+        memset(&bad_out, 0, sizeof bad_out);
+        hook_calls = 0;
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_compile_graphics_air(vs_patch_ll, NULLARC_AIR_NIR_STAGE_VERTEX, &bad_out) == -1,
+              "bridge refuses unsupported air.patch VS fail-closed");
+        nvmtl_g2_runtime_stats_get(&st);
+        CHECK(st.g2_air_nir_attempts == 1ull && st.g2_air_nir_fallbacks == 1ull &&
+              st.g2_air_nir_hits == 0ull && hook_calls == 0,
+              "bridge unsupported-feature refusal telemetry");
+    }
+
+    nvmtl_g1_runtime_compiled_shader_free(&vs);
+    nvmtl_g1_runtime_compiled_shader_free(&ps);
+    nvmtl_g1_runtime_compiled_shader_free(&ps_mrt2);
+    nvmtl_g1_runtime_compiled_shader_free(&ps_tex);
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    nvmtl_air_nir_loader_reset();
+    free(vs_ll); free(ps_ll); free(ps_mrt2_ll); free(ps_tex_ll); free(vs_patch_ll);
+    g2_test_env_restore(&env_cache);
+    g2_test_env_restore(&env_dylib);
+    g2_test_env_restore(&env_gfx);
+    g2_test_env_restore(&env_g2);
+
+    printf("G2_BRIDGE_REAL_DYLIB checks=%d failed=%d\n", g_pass - pass_before, g_fail - fail_before);
+}
+
 int main(void)
 {
     test_gate_contract();
     test_telemetry_and_format_stats();
     test_compiler_hook();
+    test_air_nir_bridge_gate_and_fail_closed();
+    test_air_nir_bridge_real_dylib();
     test_success_nonindexed_triangle();
     test_indexed_draws();
     test_multi_draw();
