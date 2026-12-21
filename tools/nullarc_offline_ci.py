@@ -87,6 +87,7 @@ STRIPPED_ENV_VARS: Tuple[str, ...] = (
     "NVMTL_COMPUTE_WAVE_SIZE",
     "NVMTL_APP_PROFILES",
     "NVMTL_WS_HOTPATH_OPT",
+    "NVMTL_WS_SHARE_ROOT_BACKING",
     "NVMTL_BACKEND",
     "NVMTL_NATIVE_BUS_CACHE_DIR",
     "NVMTL_NATIVE_BUS_SHADOW_DIFF",
@@ -246,6 +247,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
                     "import subprocess, sys; "
                     "tests = ["
                     "'tests/test_windowserver_opt.py', "
+                    "'tests/test_nmplugin_surface_root_share.py', "
                     "'tests/test_nmplugin_ws_mark_once.py', "
                     "'tests/test_nmplugin_multisample_copy_guard.py', "
                     "'tests/test_nmplugin_upload_ring.py', "

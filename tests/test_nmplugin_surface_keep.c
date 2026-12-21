@@ -16,9 +16,9 @@
 
 static int g_failures;
 
-#define CHECK(cond) do { \
+#define CHECK(cond, ...) do { \
     if (!(cond)) { \
-        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        fprintf(stderr, "FAIL %s:%d: %s %s\n", __FILE__, __LINE__, #cond, "" __VA_ARGS__); \
         g_failures++; \
     } \
 } while (0)
@@ -215,6 +215,108 @@ static void test_telemetry_format_and_interval(void)
     CHECK(strstr(line, "lookups=0") != NULL);
 }
 
+/* ---- Wave 9A: shared root backing policy, retired-backing bytes & kill switch ---- */
+static nvmtl_surface_root_info root_info(uint32_t sid, uint32_t plane, uint32_t fmt, uint32_t vkf, uint32_t bpp,
+                                         uint32_t w, uint32_t h, uint32_t usage, int storage)
+{
+    nvmtl_surface_root_info r;
+    memset(&r, 0, sizeof r);
+    r.surface_id = sid; r.plane = plane; r.width = w; r.height = h;
+    r.surface_pixel_format = 0x42475241u; r.bytes_per_row = (uint64_t)w * 4ull; r.alloc_size = (uint64_t)w * 4ull * h;
+    r.mtl_format = fmt; r.vk_format = vkf; r.bpp = bpp; r.a8 = 0;
+    r.mtl_type = 2; r.mips = 1; r.layers = 1; r.usage = usage;
+    r.has_image = 1; r.storage = storage ? 1 : 0; r.host_backed = 1;
+    return r;
+}
+
+static void test_root_share_kill_switch(void)
+{
+    CHECK(nvmtl_surface_root_share_parse_env(NULL) == 1, "root share default ON (unset)");
+    CHECK(nvmtl_surface_root_share_parse_env("") == 1, "root share default ON (empty)");
+    CHECK(nvmtl_surface_root_share_parse_env("1") == 1, "explicit 1 keeps ON");
+    CHECK(nvmtl_surface_root_share_parse_env("on") == 1, "on keeps ON");
+    CHECK(nvmtl_surface_root_share_parse_env("true") == 1, "true keeps ON");
+    CHECK(nvmtl_surface_root_share_parse_env("0") == 0, "0 disables");
+    CHECK(nvmtl_surface_root_share_parse_env("off") == 0, "off disables");
+    CHECK(nvmtl_surface_root_share_parse_env("FALSE") == 0, "FALSE disables");
+    CHECK(nvmtl_surface_root_share_parse_env("no") == 0, "no disables");
+    CHECK(nvmtl_surface_root_share_parse_env(" 0 ") == 0, "surrounding whitespace tolerated");
+    CHECK(nvmtl_surface_root_share_parse_env("0x") == 1, "unrecognized token keeps the default ON");
+    CHECK(nvmtl_surface_root_share_enabled(1, "0") == 0, "kill switch disables with hot path on");
+    CHECK(nvmtl_surface_root_share_enabled(1, NULL) == 1, "hot path on + default enables");
+    CHECK(nvmtl_surface_root_share_enabled(0, NULL) == 0, "hot path off disables root sharing");
+    CHECK(nvmtl_surface_root_share_enabled(0, "1") == 0, "hot path off wins over explicit 1");
+}
+
+static void test_root_compatibility(void)
+{
+    const uint32_t FMT_BGRA = 80u, VK_BGRA = 44u, FMT_BGRA_SRGB = 81u, VK_BGRA_SRGB = 50u;
+    const uint32_t VK_RGBA = 37u;
+    nvmtl_surface_root_info root = root_info(7, 0, FMT_BGRA, VK_BGRA, 4, 256, 128, 1u, 0);
+
+    /* Same descriptor except fbo/ropt (not part of the backing identity) reuses the root. */
+    nvmtl_surface_root_info req = root_info(7, 0, FMT_BGRA, VK_BGRA, 4, 256, 128, 1u, 0);
+    CHECK(nvmtl_surface_root_compatible(&root, &req) == 1, "same descriptor compatible");
+
+    /* Different dimensions, plane, surface id, pitch, alloc, pixel format are incompatible (dedicated root). */
+    req = root; req.width = 257; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "width mismatch incompatible");
+    req = root; req.height = 129; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "height mismatch incompatible");
+    req = root; req.plane = 1; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "plane mismatch incompatible");
+    req = root; req.surface_id = 8; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "surface id mismatch incompatible");
+    req = root; req.surface_pixel_format = 0x52474241u; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "surface pixel format mismatch incompatible");
+    req = root; req.bytes_per_row += 64; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "pitch mismatch incompatible");
+    req = root; req.alloc_size += 4096; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "alloc mismatch incompatible");
+    req = root; req.mtl_type = 3; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "non-2D request incompatible");
+    req = root; req.mips = 2; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "multi-mip request incompatible");
+    req = root; req.layers = 2; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "multi-layer request incompatible");
+    req = root; req.a8 = 1; CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "A8 mismatch incompatible");
+    req = root; req.vk_format = VK_RGBA; req.bpp = 3;
+    CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "different element size incompatible");
+
+    /* sRGB/linear twin, same element size & no storage write: a view of the same backing. */
+    req = root_info(7, 0, FMT_BGRA_SRGB, VK_BGRA_SRGB, 4, 256, 128, 1u, 0);
+    CHECK(nvmtl_surface_root_compatible(&root, &req) == 1, "sRGB twin read view compatible");
+    req.usage = 1u | NVMTL_SURF_ROOT_USAGE_SHADER_WRITE;
+    CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "cross-format ShaderWrite fails closed");
+
+    /* Exact format ShaderWrite needs a storage-capable root; a read-only root must not be reused. */
+    req = root_info(7, 0, FMT_BGRA, VK_BGRA, 4, 256, 128, 1u | NVMTL_SURF_ROOT_USAGE_SHADER_WRITE, 1);
+    CHECK(nvmtl_surface_root_compatible(&root, &req) == 0, "ShaderWrite on non-storage root incompatible");
+    nvmtl_surface_root_info stor = root_info(7, 0, FMT_BGRA, VK_BGRA, 4, 256, 128, 1u, 1);
+    CHECK(nvmtl_surface_root_compatible(&stor, &req) == 1, "ShaderWrite on storage root compatible");
+
+    /* Missing image / zero id never share. */
+    nvmtl_surface_root_info bad = root; bad.has_image = 0;
+    req = root;
+    CHECK(nvmtl_surface_root_compatible(&bad, &req) == 0, "root without an image incompatible");
+    bad = root; bad.surface_id = 0;
+    CHECK(nvmtl_surface_root_compatible(&bad, &req) == 0, "zero surface id incompatible");
+    CHECK(nvmtl_surface_root_compatible(NULL, &req) == 0, "NULL root incompatible");
+}
+
+static void test_retired_bytes_accounting(void)
+{
+    /* max(surface alloc, host span, vram span) + retired backings; retired Host Bos pin wired memory. */
+    CHECK(nvmtl_surface_keep_root_bytes(16 * MIB, 0, 0, 0) == 16 * MIB, "surface allocation only");
+    CHECK(nvmtl_surface_keep_root_bytes(16 * MIB, 24 * MIB, 0, 0) == 24 * MIB, "host span larger wins");
+    CHECK(nvmtl_surface_keep_root_bytes(16 * MIB, 8 * MIB, 20 * MIB, 0) == 20 * MIB, "vram span larger wins");
+    CHECK(nvmtl_surface_keep_root_bytes(16 * MIB, 8 * MIB, 0, 16 * MIB) == 32 * MIB,
+          "a retired Host Bo is added to the live root size (no undercount)");
+    CHECK(nvmtl_surface_keep_root_bytes(0, 0, 0, 4 * MIB) == 4 * MIB, "retired-only backing counted");
+    CHECK(nvmtl_surface_keep_root_bytes(UINT64_MAX, 0, 0, 1) == UINT64_MAX, "saturates instead of wrapping");
+    CHECK(nvmtl_surface_keep_retired_bytes(8 * MIB, 0) == 8 * MIB, "retired host buffer bytes");
+    CHECK(nvmtl_surface_keep_retired_bytes(0, 12 * MIB) == 12 * MIB, "retired private image bytes");
+    CHECK(nvmtl_surface_keep_retired_bytes(8 * MIB, 12 * MIB) == 12 * MIB, "retired bytes take the larger of buf/image");
+
+    /* Shared-root accounting model: two compatible variants -> ONE keep entry / one root; an incompatible
+     * variant -> a second dedicated root entry; a retired backing on the shared root adds its bytes once. */
+    uint64_t entries[3] = { 20 * MIB + 16 * MIB, 4 * MIB, 0 };   /* shared root (live 20 + retired 16), private root */
+    CHECK(nvmtl_surface_keep_sum_bytes(entries, 2) == 40 * MIB,
+          "shared root counted once + incompatible root counted separately");
+    /* The old dedup budget would have reported one (IOSurfaceID, plane) span and silently missed the extra BO. */
+    CHECK(nvmtl_surface_keep_sum_bytes(entries, 2) > 20 * MIB, "per-root sum never undercounts pinned BOs");
+}
+
 int main(void)
 {
     test_cap_parsing_and_clamping();
@@ -224,7 +326,10 @@ int main(void)
     test_simulated_lru_eviction();
     test_descriptor_variants_bound_pinned_bytes();
     test_telemetry_format_and_interval();
+    test_root_share_kill_switch();
+    test_root_compatibility();
+    test_retired_bytes_accounting();
     if (g_failures) { fprintf(stderr, "test_nmplugin_surface_keep: %d failure(s)\n", g_failures); return 1; }
-    printf("test_nmplugin_surface_keep: OK (caps/clamps, proc defaults, per-root bytes, LRU, variants, telemetry)\n");
+    printf("test_nmplugin_surface_keep: OK (caps/clamps, proc defaults, per-root bytes, LRU, variants, telemetry, root share, retired bytes)\n");
     return 0;
 }

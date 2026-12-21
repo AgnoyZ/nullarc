@@ -165,6 +165,9 @@ int main(void)
         check(g_import_calls == 1, "the upgrade imports exactly once");
         check(g_bind_calls == 1, "the upgrade binds exactly once");
         check(g_alias_calls == 1, "the upgrade builds exactly one alias image");
+        check(v->_viewGen == r->_iGen, "the view that triggered the upgrade follows the root generation");
+        check(v->_ownView != (void *)0xC000, "the triggering view rebuilt its identity view");
+        check(g_view_create_calls == 1, "the triggering view rebuilt exactly one identity view");
 
         /* Calling again in the SAME epoch is a fast no-op: no import, no alias, no generation change. */
         uint32_t gen = r->_ssGeneration;
@@ -178,10 +181,10 @@ int main(void)
         check(r->_ssGeneration == gen && r->_iGen == igen && r->_i.img == img,
               "same-epoch ensure_shared keeps the upgraded backing");
 
-        /* The view resyncs lazily: its stale handles are rebuilt against the NEW image exactly once. */
+        /* The triggering view is already in sync: a repeat ensure_shared rebuilds nothing. */
         check(v->_viewGen == r->_iGen, "the alias view's generation marker follows the root");
         check(v->_ownView != (void *)0xC000, "the alias view rebuilt its identity view");
-        check(g_view_create_calls == 1, "the view rebuilt exactly one identity view");
+        check(g_view_create_calls == 0, "a repeat same-epoch call does not rebuild the view again");
 
         /* The replaced backing is retired, NOT freed: an in-flight CB that retained the root keeps valid handles. */
         check(r->_retiredBackings.count == 1, "the replaced image/buffer ride in _retiredBackings");
@@ -193,6 +196,7 @@ int main(void)
         /* (b) Same epoch, but the live binding was retired underneath the wrapper. A non-zero _ssGeneration
          * from a binding that no longer exists must not short-circuit the upgrade: re-upgrade cleanly. */
         g_grant_live = 0;
+        __atomic_fetch_add(&g_bind_gen, 1u, __ATOMIC_RELEASE);   // the binding identity changed: invalidate the cached verdict
         uint64_t igenB = r->_iGen;
         reset_counters();
         nvmtl_surface_ensure_shared(r);
@@ -316,6 +320,50 @@ int main(void)
         [keep removeAllObjects];
     }
     check(atomic_load(&g_alive) == 0, "rollback cases deallocate cleanly (no leak)");
+
+    /* ---- Wave 9A: descriptor-variant views/aliases resync through the shared root ---- */
+    @autoreleasepool {
+        id dev = [NSObject new];
+        NSMapTable *cache = [NSMapTable strongToWeakObjectsMapTable];
+        NSMutableDictionary *keep = [NSMutableDictionary new];
+        objc_setAssociatedObject(dev, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        struct __IOSurface sf = display_surface();
+        g_epoch = 1; g_bind_ok = 0; g_share_on = 0; g_gen = 0;
+        reset_grant_model();
+        NVMTLTexture *r = pregrant_root(dev, cache, keep, @"7/0/2560x1600/80/0/0", &sf);
+
+        /* A normal Metal texture view: _parent = root, _viewParent = immediate parent (both the root here). */
+        NVMTLTexture *view = [NVMTLTexture new];
+        view->_parent = r; view->_viewParent = r;
+        view->_surf = r->_surf; view->_plane = r->_plane; view->_fmt = r->_fmt; view->_mips = r->_mips;
+        view->_baseLevel = 0; view->_baseSlice = 0; view->_viewType = 2; view->_viewSlices = 1;
+        view->_ownView = (void *)0xD000; view->_viewGen = r->_iGen;
+
+        /* Descriptor-variant identity alias: _parent = root, _viewParent = nil, no own view (image-owned). */
+        NVMTLTexture *ialias = [NVMTLTexture new];
+        ialias->_parent = r; ialias->_surf = r->_surf; ialias->_plane = r->_plane; ialias->_fmt = r->_fmt;
+        ialias->_mips = r->_mips; ialias->_viewType = 2; ialias->_viewSlices = 1; ialias->_viewGen = r->_iGen;
+
+        g_epoch = 2; g_bind_ok = 1; g_share_on = 1;
+        reset_counters();
+        nvmtl_surface_ensure_shared(view);   // the view reaches the root upgrade
+        check(r->_iGen == 1 && view->_viewGen == r->_iGen,
+              "a production-shaped view's _viewGen follows the upgraded root image");
+        check(view->_ownView != (void *)0xD000 && g_view_create_calls == 1,
+              "the production-shaped view rebuilt exactly one identity view");
+        check(view->_retiredBackings && view->_retiredBackings.count == 1,
+              "the replaced view handles are retired until the view dies (zero UAF, no leak)");
+
+        nvmtl_surface_ensure_shared(ialias);   // identity alias: no rebuild needed, only the generation marker moves
+        check(ialias->_viewGen == r->_iGen, "a descriptor identity alias tracks the root's image generation");
+        check(ialias->_ownView == NULL, "an identity alias stays image-owned (no extra VkImageView)");
+
+        r = nil; view = nil; ialias = nil;
+        [cache removeAllObjects];
+        [keep removeAllObjects];
+    }
+    check(atomic_load(&g_alive) == 0, "root/view/alias cases deallocate cleanly (no leak)");
 
     printf("surface epoch cache: OK\n");
     return 0;

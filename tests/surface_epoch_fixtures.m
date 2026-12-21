@@ -24,6 +24,7 @@
 #include "phx_surf_span.h"
 #include "nvmtl_surf_share.h"   /* nvmtl_ss_grant: the import seam's real type */
 #include "nvmtl_srgb_storage_compat.h"
+#include "nvmtl_surface_keep.h" /* nvmtl_surface_keep_root_bytes / _retired_bytes for the keep-size extract */
 
 /* ---- IOSurface doubles ----
  * Importing <Metal/Metal.h> pulls in the real IOSurfaceRef.h, which declares these functions non-static. The
@@ -61,10 +62,17 @@ static char g_last_log[512];
 static nvmtl_ss_grant g_live_grant;
 static int g_grant_live = 1;
 static uint32_t g_next_bo = 100;
+static uint64_t g_bind_gen = 1;
 static void reset_grant_model(void)
 {
     memset(&g_live_grant, 0, sizeof g_live_grant);
     g_grant_live = 1;
+    __atomic_fetch_add(&g_bind_gen, 1u, __ATOMIC_RELEASE);
+}
+/* Offline model of the plugin's binding-table generation (bumped on every identity change). */
+uint64_t nvmtl_surf_share_bindings_gen(void)
+{
+    return __atomic_load_n(&g_bind_gen, __ATOMIC_ACQUIRE);
 }
 
 /* call counters (the cases assert on them) */
@@ -86,6 +94,7 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     if (!g_grant_live || !g_live_grant.bo || g_live_grant.surfaceID != surfaceID) {
         g_live_grant.bo = ++g_next_bo;
         g_live_grant.surfaceID = surfaceID;
+        __atomic_fetch_add(&g_bind_gen, 1u, __ATOMIC_RELEASE);
     }
     g_live_grant.connection = 1;
     g_live_grant.epoch = g_epoch;
@@ -193,7 +202,7 @@ static void nvlog(const char *fmt, ...)
 }
 
 /* ---- the production associated-object keys (the runner checks the declarations still agree) ---- */
-static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch_key;
+static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch_key, nvmtl_surface_roots_key;
 
 /* ---- the retired-backing carrier (production: NVMTLRetiredBacking in NVMTLObjects.m) ----
  * The production implementation is an @implementation that calls nvmtl_vk_* on dealloc; here the same shape is
@@ -209,6 +218,7 @@ static _Atomic int g_alive;
     uint32_t _ssGeneration;
     uint64_t _ssBindEpoch;
     uint64_t _ssAttemptEpoch;
+    uint64_t _ssGrantGen;
     uint64_t _iGen;
     uint64_t _viewGen;
     uint32_t _plane;
@@ -218,8 +228,11 @@ static _Atomic int g_alive;
     IOSurfaceRef _surf;
     nvk_image _i;
     nvk_buffer _hostBuf;
+    nvk_buffer _vramBuf;
     void *_ownView, *_ownStorageView, *_swzView, *_sampledDepthView;
     NSMutableArray *_retiredBackings;
+    uint64_t _retiredBytes;
+    uint64_t _surfKeepBytes;
     id _surfCacheDev;
     NSMapTable *_surfCache;
     NSString *_surfKey;
