@@ -214,8 +214,8 @@ class Wave9AG2AirNirContractTests(unittest.TestCase):
         for tok in (
             "air_nir_bridge",
             "nvmtl_g1_runtime_compile_graphics_air_direct",
-            "attr_ring_sgpr_offset must be 2",
-            "desc_table_sgpr_offset must be 2",
+            "attr_ring_sgpr_offset must follow the buffer BDAs",
+            "desc_table_sgpr_offset must follow the buffer BDAs",
             "SPI_BARYC_CNTL must be 0x00020000",
             "SPI_PS_IN_CONTROL missing PS_W32_EN",
             "GE_PC_ALLOC derivation from RSRC4",

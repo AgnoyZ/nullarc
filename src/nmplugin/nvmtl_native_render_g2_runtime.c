@@ -180,6 +180,8 @@ static uint64_t g2_rt_st_clear_passes;
 static uint64_t g2_rt_st_air_nir_attempts;
 static uint64_t g2_rt_st_air_nir_hits;
 static uint64_t g2_rt_st_air_nir_fallbacks;
+static uint64_t g2_rt_st_pipeline_switches;
+static uint64_t g2_rt_st_state_switches;
 static uint64_t g2_rt_st_fb_hist[NVMTL_G2_FB_REASON_COUNT];
 
 void nvmtl_g2_runtime_stats_reset(void)
@@ -200,6 +202,8 @@ void nvmtl_g2_runtime_stats_reset(void)
     __atomic_store_n(&g2_rt_st_air_nir_attempts, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&g2_rt_st_air_nir_hits, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&g2_rt_st_air_nir_fallbacks, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g2_rt_st_pipeline_switches, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g2_rt_st_state_switches, 0ull, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < (uint32_t)NVMTL_G2_FB_REASON_COUNT; i++)
         __atomic_store_n(&g2_rt_st_fb_hist[i], 0ull, __ATOMIC_RELEASE);
 }
@@ -224,6 +228,8 @@ void nvmtl_g2_runtime_stats_get(nvmtl_g2_runtime_stats *out)
     out->g2_air_nir_attempts = __atomic_load_n(&g2_rt_st_air_nir_attempts, __ATOMIC_ACQUIRE);
     out->g2_air_nir_hits = __atomic_load_n(&g2_rt_st_air_nir_hits, __ATOMIC_ACQUIRE);
     out->g2_air_nir_fallbacks = __atomic_load_n(&g2_rt_st_air_nir_fallbacks, __ATOMIC_ACQUIRE);
+    out->g2_pipeline_switches = __atomic_load_n(&g2_rt_st_pipeline_switches, __ATOMIC_ACQUIRE);
+    out->g2_state_switches = __atomic_load_n(&g2_rt_st_state_switches, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < (uint32_t)NVMTL_G2_FB_REASON_COUNT; i++)
         out->fallback_reason_hist[i] = __atomic_load_n(&g2_rt_st_fb_hist[i], __ATOMIC_ACQUIRE);
 }
@@ -244,6 +250,14 @@ void nvmtl_g2_runtime_note_closure_hit(uint32_t textured, uint32_t msaa, uint32_
     if (msaa) (void)__atomic_fetch_add(&g2_rt_st_msaa_draws, (uint64_t)msaa, __ATOMIC_RELAXED);
     if (resolve) (void)__atomic_fetch_add(&g2_rt_st_resolve_passes, (uint64_t)resolve, __ATOMIC_RELAXED);
     if (clear) (void)__atomic_fetch_add(&g2_rt_st_clear_passes, (uint64_t)clear, __ATOMIC_RELAXED);
+}
+
+void nvmtl_g2_runtime_note_switch_hit(uint32_t pipeline_switches, uint32_t state_switches)
+{
+    if (pipeline_switches)
+        (void)__atomic_fetch_add(&g2_rt_st_pipeline_switches, (uint64_t)pipeline_switches, __ATOMIC_RELAXED);
+    if (state_switches)
+        (void)__atomic_fetch_add(&g2_rt_st_state_switches, (uint64_t)state_switches, __ATOMIC_RELAXED);
 }
 
 void nvmtl_g2_runtime_note_attempt_fallback(uint64_t fallback_mask)
@@ -291,7 +305,7 @@ size_t nvmtl_g2_runtime_format_stats(const nvmtl_g2_runtime_stats *st, char *buf
                        "g2_compile_attempts=%llu g2_compile_rejects=%llu "
                        "g2_textured_draws=%llu g2_msaa_draws=%llu g2_resolve_passes=%llu "
                        "g2_clear_passes=%llu g2_air_nir_attempts=%llu g2_air_nir_hits=%llu "
-                       "g2_air_nir_fallbacks=%llu",
+                       "g2_air_nir_fallbacks=%llu g2_pipeline_switches=%llu g2_state_switches=%llu",
                        (unsigned long long)st->g2_attempts,
                        (unsigned long long)st->g2_submits,
                        (unsigned long long)st->g2_fallbacks,
@@ -307,7 +321,9 @@ size_t nvmtl_g2_runtime_format_stats(const nvmtl_g2_runtime_stats *st, char *buf
                        (unsigned long long)st->g2_clear_passes,
                        (unsigned long long)st->g2_air_nir_attempts,
                        (unsigned long long)st->g2_air_nir_hits,
-                       (unsigned long long)st->g2_air_nir_fallbacks);
+                       (unsigned long long)st->g2_air_nir_fallbacks,
+                       (unsigned long long)st->g2_pipeline_switches,
+                       (unsigned long long)st->g2_state_switches);
     static const char *const kHistKeys[NVMTL_G2_FB_REASON_COUNT] = {
         "g2_fallback_gate_off",
         "g2_fallback_depth_unaligned_or_linear",
@@ -369,20 +385,28 @@ int nvmtl_g2_runtime_validate_shader_invariants(uint32_t stage,
             if (err) *err = "VS GE_PC_ALLOC derivation from RSRC4 failed";
             return -1;
         }
-        /* G2 fixed VS binding layout: UBO BDA at USER_DATA_GS[0:1], attribute ring at [2:5]. */
+        /* G2 fixed VS binding layout: buffer BDAs at [0..2N-1], attribute ring at [2N..2N+3]. */
         if (sh->vs_param_exports > 0u) {
             if (!sh->vs_has_attr_ring) {
                 if (err) *err = "VS exports varyings without GFX11 attribute ring";
                 return -1;
             }
-            if (sh->attr_ring_sgpr_offset != 2u) {
-                if (err) *err = "VS attr_ring_sgpr_offset must be 2 (USER_DATA_GS[2:5])";
+            if (sh->attr_ring_sgpr_offset != 2u * sh->n_buffers) {
+                if (err) *err = "VS attr_ring_sgpr_offset must follow the buffer BDAs";
                 return -1;
             }
         } else if (sh->vs_has_attr_ring ||
                    sh->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE) {
             if (err) *err = "VS declares attribute ring without varying exports";
             return -1;
+        }
+        /* Wave 10 W10-NM1: a VS with [[stage_in]] inputs needs the 2-dword vertex-input table BDA. */
+        if (sh->num_inputs > 0u) {
+            const uint32_t vin_off = 2u * sh->n_buffers + ((sh->vs_param_exports > 0u) ? 4u : 0u);
+            if (sh->user_sgprs < vin_off + 2u) {
+                if (err) *err = "VS stage_in inputs exceed the user-SGPR layout";
+                return -1;
+            }
         }
         return 0;
     }
@@ -400,14 +424,14 @@ int nvmtl_g2_runtime_validate_shader_invariants(uint32_t stage,
             if (err) *err = "PS SPI_PS_IN_CONTROL missing PS_W32_EN";
             return -1;
         }
-        /* G2 fixed PS binding layout: buffer BDA at USER_DATA_PS[0:1], Set-0 table at [2:3]. */
+        /* G2 fixed PS binding layout: buffer BDAs at [0..2N-1], Set-0 table at [2N..2N+1]. */
         if (sh->has_textures) {
             if (sh->n_buffers == 0u) {
                 if (err) *err = "textured PS requires a buffer BDA at USER_DATA_PS[0:1]";
                 return -1;
             }
-            if (sh->desc_table_sgpr_offset != 2u) {
-                if (err) *err = "PS desc_table_sgpr_offset must be 2 (USER_DATA_PS[2:3])";
+            if (sh->desc_table_sgpr_offset != 2u * sh->n_buffers) {
+                if (err) *err = "PS desc_table_sgpr_offset must follow the buffer BDAs (2*n_buffers)";
                 return -1;
             }
         } else if (sh->desc_table_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE) {
@@ -453,28 +477,30 @@ int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
     }
 
     int ok = 1;
-    if (out->n_buffers > 1u || out->user_sgprs == 1u || out->n_scalars != 0u ||
+    if (out->n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS || out->user_sgprs == 1u || out->n_scalars != 0u ||
         out->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT) ok = 0;
     if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
         /* VS textures remain unsupported; PS supports exactly one 2D texture + optional sampler. */
         if (out->has_textures || out->n_textures != 0u || out->n_samplers != 0u) ok = 0;
-        if (out->vs_param_exports > 0u && (out->user_sgprs < 6u || out->n_buffers == 0u)) ok = 0;
-        if (out->n_buffers > 0u && out->user_sgprs < 2u) ok = 0;
+        if (out->vs_param_exports > 0u && (out->user_sgprs < 2u * out->n_buffers + 4u ||
+                                           (out->n_buffers == 0u && out->num_inputs == 0u))) ok = 0;
+        if (out->n_buffers > 0u && out->user_sgprs < 2u * out->n_buffers) ok = 0;
     } else {
         if (out->has_textures) {
-            if (out->n_textures != 1u || out->n_samplers > 1u) ok = 0;
+            if (out->n_textures != 1u || out->n_samplers > 1u || out->n_buffers == 0u ||
+                out->user_sgprs < 2u * out->n_buffers + 2u) ok = 0;
         } else if (out->n_textures != 0u || out->n_samplers != 0u) {
             ok = 0;
         }
         if (out->spi_baryc_cntl != NVMTL_G2_RUNTIME_SPI_BARYC_CNTL) ok = 0;
-        if (out->n_buffers > 0u && out->user_sgprs < 2u) ok = 0;
-        if (out->has_textures && out->user_sgprs < 4u) ok = 0;
+        if (out->n_buffers > 0u && out->user_sgprs < 2u * out->n_buffers) ok = 0;
         if (out->spi_ps_input_cntl_count > NVMTL_G2_MAX_PS_INPUT_CNTL) ok = 0;
     }
-    /* Direct-layout user SGPR count must match the emitter's fixed BDA / attr-ring / Set-0 layout. */
-    const uint32_t want_user = (out->n_buffers > 0u ? 2u : 0u) +
+    /* Direct-layout user SGPR count must match the emitter's fixed BDA / attr-ring / Set-0 / vin-table layout. */
+    const uint32_t want_user = 2u * out->n_buffers +
                                ((stage == NULLARC_AIR_NIR_STAGE_FRAGMENT && out->has_textures) ? 2u : 0u) +
-                               ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->vs_param_exports > 0u) ? 4u : 0u);
+                               ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->vs_param_exports > 0u) ? 4u : 0u) +
+                               ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->num_inputs > 0u) ? 2u : 0u);
     if (out->user_sgprs != want_user) ok = 0;
     if (ok) {
         const char *verr = NULL;
@@ -587,8 +613,11 @@ struct nvmtl_g2_runtime_capture {
     uint32_t draw_pipe_idx[NVMTL_G2_MAX_DRAWS];
     uint64_t draw_vs_ubo_va[NVMTL_G2_MAX_DRAWS];
     uint64_t draw_ps_ubo_va[NVMTL_G2_MAX_DRAWS];
-    g2_rt_buf_slot draw_vs_buf[NVMTL_G2_MAX_DRAWS];
-    g2_rt_buf_slot draw_ps_buf[NVMTL_G2_MAX_DRAWS];
+    /* Wave 10 W10-NM1: all bound buffer slots are snapshotted per draw, not just slot 0. */
+    g2_rt_buf_slot draw_vs_bufs[NVMTL_G2_MAX_DRAWS][NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS];
+    uint32_t        draw_vs_buf_mask[NVMTL_G2_MAX_DRAWS];
+    g2_rt_buf_slot draw_ps_bufs[NVMTL_G2_MAX_DRAWS][NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS];
+    uint32_t        draw_ps_buf_mask[NVMTL_G2_MAX_DRAWS];
     g2_rt_fixed_snapshot draw_fixed[NVMTL_G2_MAX_DRAWS];
     uint32_t draw_count;
     int      draw_overflow;
@@ -786,8 +815,7 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
         cap->ineligible_mask |= NVMTL_G2_FB_SHADER_COMPILE_REJECT;
         return;
     }
-    if (pipe->has_tessellation || pipe->has_fbfetch || pipe->has_storage_write ||
-        pipe->has_vertex_descriptor)
+    if (pipe->has_tessellation || pipe->has_fbfetch || pipe->has_storage_write)
         cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
     if (pipe->sample_count != 1u && pipe->sample_count != 4u)
         cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_MSAA;
@@ -1216,8 +1244,6 @@ void nvmtl_g2_runtime_capture_record_draw(nvmtl_g2_runtime_capture *cap,
     if (cap->has_scissor) snap.scissor = cap->scissor;
     snap.ds = cap->ds;
     cap->draw_fixed[idx] = snap;
-    if (idx > 0u && memcmp(&cap->draw_fixed[0], &snap, sizeof snap) != 0)
-        cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
 
     uint32_t pi = UINT32_MAX;
     if (cap->has_pipeline && cap->cur_pipe_idx < cap->n_pipes) {
@@ -1225,26 +1251,21 @@ void nvmtl_g2_runtime_capture_record_draw(nvmtl_g2_runtime_capture *cap,
     } else {
         cap->ineligible_mask |= NVMTL_G2_FB_SHADER_COMPILE_REJECT;
     }
+    /* Wave 10 W10-NM1: a pass may switch pipelines between draws; each draw records its own pipeline. */
     cap->draw_pipe_idx[idx] = pi;
-    if (idx > 0u && cap->draw_pipe_idx[0] != pi)
-        cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
 
-    memset(&cap->draw_vs_buf[idx], 0, sizeof cap->draw_vs_buf[idx]);
-    memset(&cap->draw_ps_buf[idx], 0, sizeof cap->draw_ps_buf[idx]);
+    memset(cap->draw_vs_bufs[idx], 0, sizeof cap->draw_vs_bufs[idx]);
+    memset(cap->draw_ps_bufs[idx], 0, sizeof cap->draw_ps_bufs[idx]);
+    cap->draw_vs_buf_mask[idx] = cap->vbuf_mask;
+    cap->draw_ps_buf_mask[idx] = cap->fbuf_mask;
     for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS; s++) {
-        if ((cap->vbuf_mask & (1u << s)) != 0u) {
-            cap->draw_vs_buf[idx] = cap->vbufs[s];
-            break;
-        }
+        if ((cap->vbuf_mask & (1u << s)) != 0u) cap->draw_vs_bufs[idx][s] = cap->vbufs[s];
     }
     for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS; s++) {
-        if ((cap->fbuf_mask & (1u << s)) != 0u) {
-            cap->draw_ps_buf[idx] = cap->fbufs[s];
-            break;
-        }
+        if ((cap->fbuf_mask & (1u << s)) != 0u) cap->draw_ps_bufs[idx][s] = cap->fbufs[s];
     }
-    cap->draw_vs_ubo_va[idx] = cap->draw_vs_buf[idx].va_b;
-    cap->draw_ps_ubo_va[idx] = cap->draw_ps_buf[idx].va_b;
+    cap->draw_vs_ubo_va[idx] = ((cap->vbuf_mask & 1u) != 0u) ? cap->vbufs[0].va_b : 0ull;
+    cap->draw_ps_ubo_va[idx] = ((cap->fbuf_mask & 1u) != 0u) ? cap->fbufs[0].va_b : 0ull;
 
     if (draw->indirect || draw->tessellation)
         cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
@@ -1282,6 +1303,20 @@ void nvmtl_g2_runtime_capture_end(nvmtl_g2_runtime_capture *cap)
 int nvmtl_g2_runtime_capture_has_draws(const nvmtl_g2_runtime_capture *cap)
 {
     return cap && cap->draw_count > 0u;
+}
+
+size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture *cap)
+{
+    if (!cap || cap->draw_overflow) return 0u;
+    size_t need = 0u;
+    for (uint32_t i = 0u; i < cap->draw_count; i++) {
+        const uint32_t pidx = cap->draw_pipe_idx[i];
+        if (pidx >= cap->n_pipes) continue;
+        const nvmtl_g2_runtime_pipeline *pd = &cap->pipes[pidx].desc;
+        if (pd->vertex_attr_count > 0u || pd->has_vertex_descriptor)
+            need += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + NVMTL_G2_RUNTIME_VBO_TABLE_BYTES;
+    }
+    return need;
 }
 
 uint64_t nvmtl_g2_runtime_capture_ineligible_mask(const nvmtl_g2_runtime_capture *cap)
@@ -1517,11 +1552,13 @@ static int g2_rt_build_draw_exp(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2
         return -1;
     }
 
-    /* VS user SGPR layout identical to nvmtl_g2_emit_pass(). */
-    if (d->vs.ubo_va != 0ull) {
-        de->vs_ud[0] = (uint32_t)(d->vs.ubo_va & 0xFFFFFFFFull);
-        de->vs_ud[1] = (uint32_t)(d->vs.ubo_va >> 32);
-        de->vs_ud_n = 2u;
+    /* VS user SGPR layout identical to nvmtl_g2_emit_pass() (Wave 10 W10-NM1 multi-buffer). */
+    const uint32_t vs_nb = (d->vs.n_buffers > 0u) ? d->vs.n_buffers
+                              : ((d->vs.ubo_va != 0ull) ? 1u : 0u);
+    for (uint32_t b = 0u; b < vs_nb && de->vs_ud_n + 2u <= vs_ud_max; b++) {
+        const uint64_t va = (d->vs.n_buffers > 0u) ? d->vs.buffer_vas[b] : d->vs.ubo_va;
+        de->vs_ud[de->vs_ud_n++] = (uint32_t)(va & 0xFFFFFFFFull);
+        de->vs_ud[de->vs_ud_n++] = (uint32_t)(va >> 32);
     }
     if (d->vs.vs_param_exports > 0u) {
         uint32_t attr_v[4];
@@ -1530,10 +1567,15 @@ static int g2_rt_build_draw_exp(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2
             if (err) *err = "invalid attr ring V# metadata";
             return -1;
         }
-        const uint32_t off = (de->vs_ud_n < 2u) ? 2u : de->vs_ud_n;
+        const uint32_t off = 2u * vs_nb;
         if (off + 4u > vs_ud_max) { if (err) *err = "VS user SGPR attr-ring overflow"; return -1; }
         memcpy(&de->vs_ud[off], attr_v, sizeof attr_v);
         de->vs_ud_n = off + 4u;
+    }
+    if (d->vs.vin_table_va != 0ull) {
+        if (de->vs_ud_n + 2u > vs_ud_max) { if (err) *err = "VS user SGPR vin-table overflow"; return -1; }
+        de->vs_ud[de->vs_ud_n++] = (uint32_t)(d->vs.vin_table_va & 0xFFFFFFFFull);
+        de->vs_ud[de->vs_ud_n++] = (uint32_t)(d->vs.vin_table_va >> 32);
     }
     if (d->vbo_count > 0u) {
         if (d->vbo_table_va != 0ull) {
@@ -1561,18 +1603,24 @@ static int g2_rt_build_draw_exp(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2
     }
     if (d->vs.user_sgpr_count > de->vs_ud_n) de->vs_ud_n = d->vs.user_sgpr_count;
 
-    /* PS user data layout identical to nvmtl_g2_emit_pass(). */
-    if (d->ps.ubo_va != 0ull || d->ps.user_sgpr_count > 0u || pass->n_frag_textures > 0u) {
+    /* PS user data layout identical to nvmtl_g2_emit_pass() (Wave 10 W10-NM1 multi-buffer + Set-0). */
+    const uint32_t ps_nb = (d->ps.n_buffers > 0u) ? d->ps.n_buffers
+                              : ((d->ps.ubo_va != 0ull) ? 1u : 0u);
+    const int ps_tex = d->ps_uses_textures ? 1 : 0;
+    if (ps_nb > 0u || d->ps.user_sgpr_count > 0u || ps_tex) {
         de->ps_ud_n = d->ps.user_sgpr_count;
-        if (d->ps.ubo_va != 0ull) {
-            de->ps_ud[0] = (uint32_t)(d->ps.ubo_va & 0xFFFFFFFFull);
-            de->ps_ud[1] = (uint32_t)(d->ps.ubo_va >> 32);
-            if (de->ps_ud_n < 2u) de->ps_ud_n = 2u;
+        for (uint32_t b = 0u; b < ps_nb && (b * 2u + 1u) < vs_ud_max; b++) {
+            const uint64_t va = (d->ps.n_buffers > 0u) ? d->ps.buffer_vas[b] : d->ps.ubo_va;
+            de->ps_ud[b * 2u] = (uint32_t)(va & 0xFFFFFFFFull);
+            de->ps_ud[b * 2u + 1u] = (uint32_t)(va >> 32);
+            if (de->ps_ud_n < b * 2u + 2u) de->ps_ud_n = b * 2u + 2u;
         }
-        if (pass->n_frag_textures > 0u) {
-            de->ps_ud[2] = (uint32_t)(pass->set0_table_va & 0xFFFFFFFFull);
-            de->ps_ud[3] = (uint32_t)(pass->set0_table_va >> 32);
-            if (de->ps_ud_n < 4u) de->ps_ud_n = 4u;
+        if (ps_tex) {
+            const uint32_t off = ps_nb * 2u;
+            if (off + 2u > vs_ud_max) { if (err) *err = "PS Set-0 BDA overflow"; return -1; }
+            de->ps_ud[off] = (uint32_t)(pass->set0_table_va & 0xFFFFFFFFull);
+            de->ps_ud[off + 1u] = (uint32_t)(pass->set0_table_va >> 32);
+            if (de->ps_ud_n < off + 2u) de->ps_ud_n = off + 2u;
         }
     }
     de->ps_cntl_n = d->ps.n_ps_input_cntl;
@@ -1688,11 +1736,8 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
         rc |= g2_rt_tbl_add(t, 2u, NVMTL_G2_R_03111C_SPI_ATTRIBUTE_RING_SIZE, attr_size);
     }
 
-    /* MRT / CB pass-level registers */
-    uint32_t cb_target_mask = 0u, sx_down = 0u, sx_eps = 0u;
-    uint32_t cb_blend[4], sx_opt[4];
-    for (uint32_t i = 0u; i < 4u; i++) g2_rt_encode_blend(NVMTL_G2_BLEND_OPAQUE, &cb_blend[i], &sx_opt[i]);
-
+    /* Constant MRT / CB attachment registers (per-target blend/mask live in the per-draw state table). */
+    uint32_t sx_down = 0u, sx_eps = 0u;
     for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
         if (i >= pass->color_target_count) {
             rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_CB_COLOR_INFO(i), 0u);
@@ -1754,68 +1799,25 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_CB_COLOR_DCC_BASE_EXT(i), 0u);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_CB_COLOR_ATTRIB2(i), cb_attrib2);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_CB_COLOR_ATTRIB3(i), cb_attrib3);
-        const uint32_t mask4 = (rt->write_mask == 0u) ? 0xFu : ((uint32_t)rt->write_mask & 0xFu);
-        cb_target_mask |= (mask4 << (i * 4u));
         sx_down |= (mrt_downconv << (i * 4u));
         sx_eps |= (mrt_eps << (i * 4u));
-        g2_rt_encode_blend(rt->blend, &cb_blend[i], &sx_opt[i]);
     }
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028238_CB_TARGET_MASK, cb_target_mask);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028808_CB_COLOR_CONTROL,
                         NVMTL_S_028808_MODE(NVMTL_V_028808_CB_NORMAL) |
                         NVMTL_S_028808_ROP3(NVMTL_V_028808_ROP3_COPY));
-    for (uint32_t i = 0u; i < 4u; i++)
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_CB_BLEND_CONTROL(i), cb_blend[i]);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028754_SX_PS_DOWNCONVERT, sx_down);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028758_SX_BLEND_OPT_EPSILON, sx_eps);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02875C_SX_BLEND_OPT_CONTROL, 0u);
-    for (uint32_t i = 0u; i < 4u; i++)
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_SX_MRT_BLEND_OPT(i), sx_opt[i]);
 
-    /* Viewport / scissor / raster */
+    /* Constant viewport/scissor scaffolding */
     const uint32_t rt_w = (pass->color_target_count > 0u) ? pass->color_targets[0].width : pass->depth_target.width;
     const uint32_t rt_h = (pass->color_target_count > 0u) ? pass->color_targets[0].height : pass->depth_target.height;
-    const uint32_t sc_x0 = pass->has_scissor ? pass->scissor.x : 0u;
-    const uint32_t sc_y0 = pass->has_scissor ? pass->scissor.y : 0u;
-    const uint32_t sc_x1 = pass->has_scissor ? (pass->scissor.x + pass->scissor.width) : rt_w;
-    const uint32_t sc_y1 = pass->has_scissor ? (pass->scissor.y + pass->scissor.height) : rt_h;
     const uint32_t full_br = (rt_w & 0xFFFFu) | ((rt_h & 0xFFFFu) << 16);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028030_PA_SC_SCREEN_SCISSOR_TL, 0u);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028034_PA_SC_SCREEN_SCISSOR_BR, full_br);
-    const uint32_t sc_tl = NVMTL_G2_SCISSOR_TL(sc_x0, sc_y0);
-    const uint32_t sc_br = NVMTL_G2_SCISSOR_BR(sc_x1, sc_y1);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028204_PA_SC_WINDOW_SCISSOR_TL, sc_tl);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028208_PA_SC_WINDOW_SCISSOR_BR, sc_br);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL, sc_tl);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028244_PA_SC_GENERIC_SCISSOR_BR, sc_br);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028250_PA_SC_VPORT_SCISSOR_0_TL, sc_tl);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028254_PA_SC_VPORT_SCISSOR_0_BR, sc_br);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0, g2_rt_f32_to_u32(pass->viewport.min_depth));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_0282D4_PA_SC_VPORT_ZMAX_0, g2_rt_f32_to_u32(pass->viewport.max_depth));
-    const float half_w = 0.5f * pass->viewport.width;
-    const float half_h = 0.5f * pass->viewport.height;
-    const float z_scale = pass->viewport.max_depth - pass->viewport.min_depth;
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02843C_PA_CL_VPORT_XSCALE, g2_rt_f32_to_u32(half_w));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028440_PA_CL_VPORT_XOFFSET, g2_rt_f32_to_u32(pass->viewport.x + half_w));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028444_PA_CL_VPORT_YSCALE, g2_rt_f32_to_u32(half_h));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028448_PA_CL_VPORT_YOFFSET, g2_rt_f32_to_u32(pass->viewport.y + half_h));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02844C_PA_CL_VPORT_ZSCALE, g2_rt_f32_to_u32(z_scale));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028450_PA_CL_VPORT_ZOFFSET, g2_rt_f32_to_u32(pass->viewport.min_depth));
-    const uint32_t clip_cntl = NVMTL_G2_S_028810_DX_CLIP_SPACE_DEF(1u) |
-                               NVMTL_G2_S_028810_DX_LINEAR_ATTR_CLIP_ENA(1u) |
-                               NVMTL_G2_S_028810_ZCLIP_NEAR_DISABLE(pass->depth_stencil.depth_clamp_enable ? 1u : 0u) |
-                               NVMTL_G2_S_028810_ZCLIP_FAR_DISABLE(pass->depth_stencil.depth_clamp_enable ? 1u : 0u);
-    const uint32_t sc_mode = NVMTL_G2_S_028814_CULL_FRONT((pass->raster.cull_mode == NVMTL_G2_CULL_FRONT) ? 1u : 0u) |
-                             NVMTL_G2_S_028814_CULL_BACK((pass->raster.cull_mode == NVMTL_G2_CULL_BACK) ? 1u : 0u) |
-                             NVMTL_G2_S_028814_FACE((uint32_t)pass->raster.front_face) |
-                             NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-                             NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-                             NVMTL_G2_S_028814_PROVOKING_VTX_LAST(pass->raster.provoking_vtx_last ? 1u : 0u);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028810_PA_CL_CLIP_CNTL, clip_cntl);
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028814_PA_SU_SC_MODE_CNTL, sc_mode);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028818_PA_CL_VTE_CNTL, NVMTL_G2_PA_CL_VTE_CNTL_3D_DEFAULT);
 
-    /* Depth / stencil pass-level registers */
+    /* Constant depth / stencil attachment registers */
     const nvmtl_g2_depth_target_t *dt = &pass->depth_target;
     const int depth_active = (dt->format != NVMTL_G2_DEPTH_FMT_NONE);
     const int has_stencil = (dt->format == NVMTL_G2_DEPTH_FMT_D24S8 || dt->format == NVMTL_G2_DEPTH_FMT_D32F_S8);
@@ -1826,8 +1828,6 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028040_DB_Z_INFO,
                             pass_sample_log2 ? NVMTL_G2_S_028040_NUM_SAMPLES(pass_sample_log2) : 0u);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028044_DB_STENCIL_INFO, 0u);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028800_DB_DEPTH_CONTROL, 0u);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02842C_DB_STENCIL_CONTROL, 0u);
     } else {
         uint32_t db_z_fmt = NVMTL_G2_V_028040_Z_INVALID;
         uint32_t db_s_fmt = NVMTL_G2_V_028044_STENCIL_INVALID;
@@ -1891,8 +1891,85 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028074_DB_STENCIL_WRITE_BASE_HI,
                             NVMTL_G2_S_028068_BASE_HI((uint32_t)(s_base_256b >> 32)));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028078_DB_HTILE_DATA_BASE_HI, 0u);
+    }
+    if (pass->sample_count == 4u) {
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, NVMTL_EXT_PA_SC_MODE_CNTL_0_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BE0_PA_SC_AA_CONFIG, NVMTL_EXT_PA_SC_AA_CONFIG_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028804_DB_EQAA, NVMTL_EXT_DB_EQAA_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028B70_DB_ALPHA_TO_MASK, NVMTL_EXT_DB_ALPHA_TO_MASK_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, NVMTL_EXT_AA_MASK_ALL);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C3C_PA_SC_AA_MASK_X0Y1_X1Y1, NVMTL_EXT_AA_MASK_ALL);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, NVMTL_EXT_SAMPLE_LOCS_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, NVMTL_EXT_SAMPLE_LOCS_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, NVMTL_EXT_SAMPLE_LOCS_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, NVMTL_EXT_SAMPLE_LOCS_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0, NVMTL_EXT_CENTROID_PRIORITY_4X);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1, NVMTL_EXT_CENTROID_PRIORITY_4X);
+    }
+    return (rc == 0) ? 0 : -1;
+}
 
-        const nvmtl_g2_depth_stencil_state_t *ds = &pass->depth_stencil;
+/* Wave 10 W10-NM1: expected per-draw dynamic-state register table (viewport/scissor/raster/depth-stencil/blend). */
+static int g2_rt_build_state_tbl(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2_draw_t *d, g2_rt_exp_tbl *t)
+{
+    memset(t, 0, sizeof *t);
+    int rc = 0;
+    nvmtl_g2_draw_state_t st;
+    if (d && d->has_draw_state) {
+        st = d->state;
+    } else {
+        memset(&st, 0, sizeof st);
+        st.viewport = pass->viewport;
+        st.has_scissor = pass->has_scissor;
+        st.scissor = pass->scissor;
+        st.raster = pass->raster;
+        st.depth_stencil = pass->depth_stencil;
+        for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
+            if (i < pass->color_target_count) {
+                st.blend[i] = pass->color_targets[i].blend;
+                st.write_mask[i] = pass->color_targets[i].write_mask;
+            }
+        }
+    }
+    const uint32_t rt_w = (pass->color_target_count > 0u) ? pass->color_targets[0].width : pass->depth_target.width;
+    const uint32_t rt_h = (pass->color_target_count > 0u) ? pass->color_targets[0].height : pass->depth_target.height;
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0, g2_rt_f32_to_u32(st.viewport.min_depth));
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_0282D4_PA_SC_VPORT_ZMAX_0, g2_rt_f32_to_u32(st.viewport.max_depth));
+    const float half_w = 0.5f * st.viewport.width;
+    const float half_h = 0.5f * st.viewport.height;
+    const float z_scale = st.viewport.max_depth - st.viewport.min_depth;
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02843C_PA_CL_VPORT_XSCALE, g2_rt_f32_to_u32(half_w));
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028440_PA_CL_VPORT_XOFFSET, g2_rt_f32_to_u32(st.viewport.x + half_w));
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028444_PA_CL_VPORT_YSCALE, g2_rt_f32_to_u32(half_h));
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028448_PA_CL_VPORT_YOFFSET, g2_rt_f32_to_u32(st.viewport.y + half_h));
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02844C_PA_CL_VPORT_ZSCALE, g2_rt_f32_to_u32(z_scale));
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028450_PA_CL_VPORT_ZOFFSET, g2_rt_f32_to_u32(st.viewport.min_depth));
+    const uint32_t sc_x0 = st.has_scissor ? st.scissor.x : 0u;
+    const uint32_t sc_y0 = st.has_scissor ? st.scissor.y : 0u;
+    const uint32_t sc_x1 = st.has_scissor ? (st.scissor.x + st.scissor.width) : rt_w;
+    const uint32_t sc_y1 = st.has_scissor ? (st.scissor.y + st.scissor.height) : rt_h;
+    const uint32_t sc_tl = NVMTL_G2_SCISSOR_TL(sc_x0, sc_y0);
+    const uint32_t sc_br = NVMTL_G2_SCISSOR_BR(sc_x1, sc_y1);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028204_PA_SC_WINDOW_SCISSOR_TL, sc_tl);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028208_PA_SC_WINDOW_SCISSOR_BR, sc_br);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL, sc_tl);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028244_PA_SC_GENERIC_SCISSOR_BR, sc_br);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028250_PA_SC_VPORT_SCISSOR_0_TL, sc_tl);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028254_PA_SC_VPORT_SCISSOR_0_BR, sc_br);
+    const uint32_t clip_cntl = NVMTL_G2_S_028810_DX_CLIP_SPACE_DEF(1u) |
+                               NVMTL_G2_S_028810_DX_LINEAR_ATTR_CLIP_ENA(1u) |
+                               NVMTL_G2_S_028810_ZCLIP_NEAR_DISABLE(st.depth_stencil.depth_clamp_enable ? 1u : 0u) |
+                               NVMTL_G2_S_028810_ZCLIP_FAR_DISABLE(st.depth_stencil.depth_clamp_enable ? 1u : 0u);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028810_PA_CL_CLIP_CNTL, clip_cntl);
+    const uint32_t sc_mode = NVMTL_G2_S_028814_CULL_FRONT((st.raster.cull_mode == NVMTL_G2_CULL_FRONT) ? 1u : 0u) |
+                             NVMTL_G2_S_028814_CULL_BACK((st.raster.cull_mode == NVMTL_G2_CULL_BACK) ? 1u : 0u) |
+                             NVMTL_G2_S_028814_FACE((uint32_t)st.raster.front_face) |
+                             NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
+                             NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
+                             NVMTL_G2_S_028814_PROVOKING_VTX_LAST(st.raster.provoking_vtx_last ? 1u : 0u);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028814_PA_SU_SC_MODE_CNTL, sc_mode);
+    if (pass->depth_target.format != NVMTL_G2_DEPTH_FMT_NONE) {
+        const nvmtl_g2_depth_stencil_state_t *ds = &st.depth_stencil;
         const nvmtl_g2_stencil_face_t *sf = &ds->front_stencil;
         const nvmtl_g2_stencil_face_t *sb = ds->backface_stencil_enable ? &ds->back_stencil : &ds->front_stencil;
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028800_DB_DEPTH_CONTROL,
@@ -1922,21 +1999,25 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
                             NVMTL_G2_S_028430_STENCILMASK(sb->read_mask) |
                             NVMTL_G2_S_028430_STENCILWRITEMASK(sb->write_mask) |
                             NVMTL_G2_S_028430_STENCILOPVAL(1u));
+    } else {
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028800_DB_DEPTH_CONTROL, 0u);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02842C_DB_STENCIL_CONTROL, 0u);
     }
-    if (pass->sample_count == 4u) {
-        /* Verified 4x MSAA register set from nvmtl_pm4_gfx11_render_ext. */
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, NVMTL_EXT_PA_SC_MODE_CNTL_0_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BE0_PA_SC_AA_CONFIG, NVMTL_EXT_PA_SC_AA_CONFIG_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028804_DB_EQAA, NVMTL_EXT_DB_EQAA_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028B70_DB_ALPHA_TO_MASK, NVMTL_EXT_DB_ALPHA_TO_MASK_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, NVMTL_EXT_AA_MASK_ALL);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C3C_PA_SC_AA_MASK_X0Y1_X1Y1, NVMTL_EXT_AA_MASK_ALL);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0, NVMTL_EXT_CENTROID_PRIORITY_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1, NVMTL_EXT_CENTROID_PRIORITY_4X);
+    uint32_t cb_target_mask = 0u;
+    uint32_t cb_blend[4], sx_opt[4];
+    for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
+        if (i < pass->color_target_count) {
+            const uint32_t mask4 = (st.write_mask[i] == 0u) ? 0xFu : ((uint32_t)st.write_mask[i] & 0xFu);
+            cb_target_mask |= (mask4 << (i * 4u));
+            g2_rt_encode_blend(st.blend[i], &cb_blend[i], &sx_opt[i]);
+        } else {
+            g2_rt_encode_blend(NVMTL_G2_BLEND_OPAQUE, &cb_blend[i], &sx_opt[i]);
+        }
+    }
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028238_CB_TARGET_MASK, cb_target_mask);
+    for (uint32_t i = 0u; i < 4u; i++) {
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_CB_BLEND_CONTROL(i), cb_blend[i]);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_SX_MRT_BLEND_OPT(i), sx_opt[i]);
     }
     return (rc == 0) ? 0 : -1;
 }
@@ -1963,8 +2044,8 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
     }
     if (ps->has_textures) {
         if (pass->n_frag_textures != 1u || ps->n_textures != 1u || ps->n_samplers > 1u ||
-            ps->user_sgprs < 4u) {
-            if (err) *err = "G2 textured PS requires 1 texture, <=1 sampler, and 4 user SGPRs";
+            ps->n_buffers == 0u || ps->user_sgprs < 2u * ps->n_buffers + 2u) {
+            if (err) *err = "G2 textured PS requires 1 texture, <=1 sampler, and buffer BDA + Set-0 user SGPRs";
             return -1;
         }
         if (!g2_rt_va_aligned(pass->set0_table_va, 64u) ||
@@ -1972,12 +2053,17 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
             if (err) *err = "G2 textured PS requires a valid 64B-aligned Set-0 table BDA";
             return -1;
         }
-    } else if (pass->n_frag_textures != 0u || ps->n_textures != 0u || ps->n_samplers != 0u) {
+    } else if (ps->n_textures != 0u || ps->n_samplers != 0u) {
         if (err) *err = "G2 PS binds textures/samplers without has_textures";
         return -1;
     }
-    if (vs->n_buffers > 1u || ps->n_buffers > 1u || vs->user_sgprs == 1u || ps->user_sgprs == 1u) {
-        if (err) *err = "G2 supports at most one buffer BDA and never exactly 1 user SGPR";
+    if ((ps->has_textures != 0u) != (d->ps_uses_textures != 0u)) {
+        if (err) *err = "G2 per-draw PS texture flag disagrees with compiled metadata";
+        return -1;
+    }
+    if (vs->n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS || ps->n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS ||
+        vs->user_sgprs == 1u || ps->user_sgprs == 1u) {
+        if (err) *err = "G2 supports at most 8 buffer BDAs and never exactly 1 user SGPR";
         return -1;
     }
     if (vs->n_scalars != 0u || ps->n_scalars != 0u ||
@@ -1985,8 +2071,9 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
         if (err) *err = "G2 requires direct argument layout with zero scalar arguments";
         return -1;
     }
-    if (vs->vs_param_exports > 0u && vs->user_sgprs < 6u) {
-        if (err) *err = "VS attr-ring export requires >= 6 user SGPRs";
+    if (vs->vs_param_exports > 0u && (vs->user_sgprs < 2u * vs->n_buffers + 4u ||
+                                      (vs->n_buffers == 0u && vs->num_inputs == 0u))) {
+        if (err) *err = "VS attr-ring export requires buffer BDAs + 4 attr-ring user SGPRs";
         return -1;
     }
     if (ps->spi_baryc_cntl != NVMTL_G2_RUNTIME_SPI_BARYC_CNTL) {
@@ -2028,17 +2115,19 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
             return -1;
         }
     }
-    if ((vs->user_sgprs >= 2u && d->vs.ubo_va == 0ull) ||
-        (ps->user_sgprs >= 2u && d->ps.ubo_va == 0ull)) {
+    if ((vs->user_sgprs >= 2u && d->vs.ubo_va == 0ull && vs->n_buffers > 0u) ||
+        (ps->user_sgprs >= 2u && d->ps.ubo_va == 0ull && ps->n_buffers > 0u)) {
         if (err) *err = "shader requires a 64-bit user data BDA but ubo_va is zero";
         return -1;
     }
-    if (vs->n_buffers > 0u && vs->user_sgprs < 2u) {
-        if (err) *err = "VS buffer BDA requires >= 2 user SGPRs";
+    if (vs->n_buffers > 0u && ((d->vs.n_buffers ? d->vs.n_buffers : (d->vs.ubo_va != 0ull ? 1u : 0u)) != vs->n_buffers ||
+                               vs->user_sgprs < 2u * vs->n_buffers)) {
+        if (err) *err = "VS buffer BDAs disagree with compiled metadata";
         return -1;
     }
-    if (ps->n_buffers > 0u && ps->user_sgprs < 2u) {
-        if (err) *err = "PS buffer BDA requires >= 2 user SGPRs";
+    if (ps->n_buffers > 0u && ((d->ps.n_buffers ? d->ps.n_buffers : (d->ps.ubo_va != 0ull ? 1u : 0u)) != ps->n_buffers ||
+                               ps->user_sgprs < 2u * ps->n_buffers)) {
+        if (err) *err = "PS buffer BDAs disagree with compiled metadata";
         return -1;
     }
     /* MRT parity */
@@ -2056,6 +2145,36 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
     } else {
         if (err) *err = "G2 runtime supports 1 or 2 color targets";
         return -1;
+    }
+    return 0;
+}
+
+static int g2_rt_acc_add(g2_rt_exp_tbl *t, uint8_t kind, uint32_t reg, uint32_t val)
+{
+    const int i = g2_rt_tbl_find(t, kind, reg);
+    if (i >= 0) { t->e[i].val = val; return 0; }
+    return g2_rt_tbl_add(t, kind, reg, val);
+}
+
+static void g2_rt_acc_write(g2_rt_exp_tbl *t, uint8_t kind, uint32_t reg, uint32_t val)
+{
+    for (uint32_t i = 0u; i < t->n; i++) {
+        if (t->e[i].kind == kind && t->e[i].reg == reg) {
+            t->last[i] = val;
+            t->seen[i] = 1u;
+        }
+    }
+}
+
+static int g2_rt_acc_check(const g2_rt_exp_tbl *acc, const g2_rt_exp_tbl *want,
+                          const char *what, const char **err)
+{
+    for (uint32_t i = 0u; i < want->n; i++) {
+        const int j = g2_rt_tbl_find(acc, want->e[i].kind, want->e[i].reg);
+        if (j < 0 || !acc->seen[j] || acc->last[j] != want->e[i].val) {
+            if (err) *err = what;
+            return -1;
+        }
     }
     return 0;
 }
@@ -2139,7 +2258,6 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
         return -1;
     }
 
-    /* Shader ISA / metadata / MRT parity validation for every draw. */
     for (uint32_t i = 0; i < draw_count; i++) {
         if (g2_rt_validate_shader_meta(pass, &pass->draws[i], vs_shaders[i], ps_shaders[i], err) != 0)
             return -1;
@@ -2156,13 +2274,34 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
         return -1;
     }
 
-    g2_rt_draw_exp de;
-    if (g2_rt_build_draw_exp(pass, &pass->draws[0], &de, err) != 0) return -1;
+    /* Wave 10 W10-NM1: build every draw's expected pipeline/state tables and their accumulated unions. */
+    g2_rt_draw_exp *des = (g2_rt_draw_exp *)calloc(draw_count, sizeof(g2_rt_draw_exp));
+    g2_rt_exp_tbl *state_tbls = (g2_rt_exp_tbl *)calloc(draw_count, sizeof(g2_rt_exp_tbl));
+    if (!des || !state_tbls) {
+        free(des); free(state_tbls);
+        if (err) *err = "expected-table allocation failed";
+        return -1;
+    }
+    g2_rt_exp_tbl acc_pipe, acc_state;
+    memset(&acc_pipe, 0, sizeof acc_pipe);
+    memset(&acc_state, 0, sizeof acc_state);
+    int rc = 0;
+    for (uint32_t i = 0u; i < draw_count; i++) {
+        if (g2_rt_build_draw_exp(pass, &pass->draws[i], &des[i], err) != 0) { rc = -1; goto done; }
+        if (g2_rt_build_state_tbl(pass, &pass->draws[i], &state_tbls[i]) != 0) { if (err) *err = "failed to build expected state table"; rc = -1; goto done; }
+        for (uint32_t k = 0u; k < des[i].tbl.n; k++)
+            if (g2_rt_acc_add(&acc_pipe, des[i].tbl.e[k].kind, des[i].tbl.e[k].reg, des[i].tbl.e[k].val) != 0) { if (err) *err = "pipeline table overflow"; rc = -1; goto done; }
+        for (uint32_t k = 0u; k < state_tbls[i].n; k++)
+            if (g2_rt_acc_add(&acc_state, state_tbls[i].e[k].kind, state_tbls[i].e[k].reg, state_tbls[i].e[k].val) != 0) { if (err) *err = "state table overflow"; rc = -1; goto done; }
+    }
 
     uint32_t cur_draw = 0u;
     int has_num_inst = 0;
     uint32_t pending_num_inst = 0u;
     uint32_t auto_draws = 0u, idx_draws = 0u;
+    uint32_t cntl_last[NVMTL_G2_MAX_PS_INPUT_CNTL];
+    uint32_t cntl_seen = 0u;
+    memset(cntl_last, 0, sizeof cntl_last);
 
     size_t pos = 0u;
     while (pos < ndw) {
@@ -2172,13 +2311,17 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
         const uint32_t payload_dw = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
         if (payload_dw > ndw - pos - 1u) {
             if (err) *err = "truncated PM4 packet in invariant walk";
-            return -1;
+            rc = -1; goto done;
         }
         if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG || op == NVMTL_GFX11_PKT3_SET_SH_REG ||
             op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG || op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX) {
             if (payload_dw < 2u) {
                 if (err) *err = "short register packet in invariant walk";
-                return -1;
+                rc = -1; goto done;
+            }
+            if (cur_draw >= draw_count) {
+                if (err) *err = "register write after the last draw";
+                rc = -1; goto done;
             }
             const uint32_t raw_idx = ib[pos + 1u];
             const uint32_t nvals = payload_dw - 1u;
@@ -2186,7 +2329,6 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
             uint32_t base_reg = 0u;
             uint8_t kind = 0u;
             uint32_t sel = 0u;
-            /* Register packets carry the register index relative to the register-space base. */
             if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) {
                 base_reg = NVMTL_GFX11_CONTEXT_REG_BASE + idx * 4u;
                 kind = 0u;
@@ -2201,55 +2343,45 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
                 sel = raw_idx >> 28;
                 kind = (sel == 1u) ? 3u : ((sel == 2u) ? 4u : 5u);
             }
+            g2_rt_draw_exp *de = &des[cur_draw];
             for (uint32_t i = 0u; i < nvals; i++) {
                 const uint32_t r = base_reg + i * 4u;
                 const uint32_t v = ib[pos + 2u + i];
                 if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG && r == NVMTL_R_030908_VGT_PRIMITIVE_TYPE) {
                     if (err) *err = "VGT_PRIMITIVE_TYPE must use SET_UCONFIG_REG_INDEX idx=1";
-                    return -1;
+                    rc = -1; goto done;
                 }
                 if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX && r == NVMTL_R_030908_VGT_PRIMITIVE_TYPE && sel != 1u) {
                     if (err) *err = "VGT_PRIMITIVE_TYPE must use UCONFIG index 1";
-                    return -1;
+                    rc = -1; goto done;
                 }
-                /* Per-draw user data ranges. */
                 if (kind == 1u && r >= NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 &&
                     r < NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + NVMTL_GFX11_MAX_USER_SGPRS * 4u) {
-                    if (cur_draw >= draw_count) { if (err) *err = "VS user data after last draw"; return -1; }
                     const uint32_t k = (r - NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0) / 4u;
-                    if (k >= de.vs_ud_n) { if (err) *err = "unexpected USER_DATA_GS index"; return -1; }
-                    de.ud_gs_last[k] = v;
-                    de.ud_gs_seen |= (1u << k);
+                    if (k >= de->vs_ud_n) { if (err) *err = "unexpected USER_DATA_GS index"; rc = -1; goto done; }
+                    de->ud_gs_last[k] = v;
+                    de->ud_gs_seen |= (1u << k);
                     continue;
                 }
                 if (kind == 1u && r >= NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 &&
                     r < NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + NVMTL_GFX11_MAX_USER_SGPRS * 4u) {
-                    if (cur_draw >= draw_count) { if (err) *err = "PS user data after last draw"; return -1; }
                     const uint32_t k = (r - NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0) / 4u;
-                    if (k >= de.ps_ud_n) { if (err) *err = "unexpected USER_DATA_PS index"; return -1; }
-                    de.ud_ps_last[k] = v;
-                    de.ud_ps_seen |= (1u << k);
+                    if (k >= de->ps_ud_n) { if (err) *err = "unexpected USER_DATA_PS index"; rc = -1; goto done; }
+                    de->ud_ps_last[k] = v;
+                    de->ud_ps_seen |= (1u << k);
                     continue;
                 }
                 if (kind == 0u && r >= NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0 &&
                     r < NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0 + NVMTL_G2_MAX_PS_INPUT_CNTL * 4u) {
-                    if (cur_draw >= draw_count) { if (err) *err = "PS input cntl after last draw"; return -1; }
                     const uint32_t k = (r - NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0) / 4u;
-                    if (k >= de.ps_cntl_n) { if (err) *err = "unexpected SPI_PS_INPUT_CNTL index"; return -1; }
-                    de.cntl_last[k] = v;
-                    de.cntl_seen |= (1u << k);
+                    if (k >= de->ps_cntl_n) { if (err) *err = "unexpected SPI_PS_INPUT_CNTL index"; rc = -1; goto done; }
+                    cntl_last[k] = v;
+                    cntl_seen |= (1u << k);
                     continue;
                 }
-                const int pidx = g2_rt_tbl_find(&pass_tbl, kind, r);
-                if (pidx >= 0) {
-                    pass_tbl.last[pidx] = v;
-                    pass_tbl.seen[pidx] = 1;
-                }
-                const int didx = g2_rt_tbl_find(&de.tbl, kind, r);
-                if (didx >= 0) {
-                    de.tbl.last[didx] = v;
-                    de.tbl.seen[didx] = 1;
-                }
+                g2_rt_acc_write(&pass_tbl, kind, r, v);
+                g2_rt_acc_write(&acc_pipe, kind, r, v);
+                g2_rt_acc_write(&acc_state, kind, r, v);
             }
         } else if (op == NVMTL_GFX11_PKT3_NUM_INSTANCES) {
             if (payload_dw == 1u) {
@@ -2259,64 +2391,63 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
         } else if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO || op == NVMTL_G2_PKT3_DRAW_INDEX_2) {
             if (cur_draw >= draw_count) {
                 if (err) *err = "more draw packets than draw_count";
-                return -1;
+                rc = -1; goto done;
             }
             if (!g2_rt_tbl_all_match(&pass_tbl)) {
                 if (err) *err = "pass-level register missing or mismatched before draw";
-                return -1;
+                rc = -1; goto done;
             }
-            if (!g2_rt_tbl_all_match(&de.tbl)) {
-                if (err) *err = "per-draw register missing or mismatched before draw";
-                return -1;
-            }
-            const uint32_t gs_req = (de.vs_ud_n == 32u) ? 0xFFFFFFFFu : ((1u << de.vs_ud_n) - 1u);
-            if ((de.ud_gs_seen & gs_req) != gs_req) {
+            g2_rt_draw_exp *de = &des[cur_draw];
+            if (g2_rt_acc_check(&acc_pipe, &de->tbl, "per-draw pipeline register missing or mismatched before draw", err) != 0) { rc = -1; goto done; }
+            if (g2_rt_acc_check(&acc_state, &state_tbls[cur_draw], "per-draw state register missing or mismatched before draw", err) != 0) { rc = -1; goto done; }
+            const uint32_t gs_req = (de->vs_ud_n == 32u) ? 0xFFFFFFFFu : ((1u << de->vs_ud_n) - 1u);
+            if ((de->ud_gs_seen & gs_req) != gs_req) {
                 if (err) *err = "missing USER_DATA_GS write for draw";
-                return -1;
+                rc = -1; goto done;
             }
-            for (uint32_t k = 0u; k < de.vs_ud_n; k++) {
-                if (de.ud_gs_last[k] != de.vs_ud[k]) {
+            for (uint32_t k = 0u; k < de->vs_ud_n; k++) {
+                if (de->ud_gs_last[k] != de->vs_ud[k]) {
                     if (err) *err = "USER_DATA_GS value mismatch";
-                    return -1;
+                    rc = -1; goto done;
                 }
             }
-            if (de.ps_ud_n > 0u) {
-                const uint32_t ps_req = (de.ps_ud_n == 32u) ? 0xFFFFFFFFu : ((1u << de.ps_ud_n) - 1u);
-                if ((de.ud_ps_seen & ps_req) != ps_req) {
+            if (de->ps_ud_n > 0u) {
+                const uint32_t ps_req = (de->ps_ud_n == 32u) ? 0xFFFFFFFFu : ((1u << de->ps_ud_n) - 1u);
+                if ((de->ud_ps_seen & ps_req) != ps_req) {
                     if (err) *err = "missing USER_DATA_PS write for draw";
-                    return -1;
+                    rc = -1; goto done;
                 }
-                for (uint32_t k = 0u; k < de.ps_ud_n; k++) {
-                    if (de.ud_ps_last[k] != de.ps_ud[k]) {
+                for (uint32_t k = 0u; k < de->ps_ud_n; k++) {
+                    if (de->ud_ps_last[k] != de->ps_ud[k]) {
                         if (err) *err = "USER_DATA_PS value mismatch";
-                        return -1;
+                        rc = -1; goto done;
                     }
                 }
             }
-            if (de.ps_cntl_n > 0u) {
-                const uint32_t c_req = (1u << de.ps_cntl_n) - 1u;
-                if ((de.cntl_seen & c_req) != c_req) {
+            if (de->ps_cntl_n > 0u) {
+                const uint32_t c_req = (1u << de->ps_cntl_n) - 1u;
+                if ((cntl_seen & c_req) != c_req) {
                     if (err) *err = "missing SPI_PS_INPUT_CNTL write for draw";
-                    return -1;
+                    rc = -1; goto done;
                 }
-                for (uint32_t k = 0u; k < de.ps_cntl_n; k++) {
-                    if (de.cntl_last[k] != de.ps_cntl[k]) {
+                for (uint32_t k = 0u; k < de->ps_cntl_n; k++) {
+                    if (cntl_last[k] != de->ps_cntl[k]) {
                         if (err) *err = "SPI_PS_INPUT_CNTL value mismatch";
-                        return -1;
+                        rc = -1; goto done;
                     }
                 }
             }
             const nvmtl_g2_draw_t *d = &pass->draws[cur_draw];
             if (!has_num_inst || pending_num_inst != d->instance_count) {
                 if (err) *err = "NUM_INSTANCES missing or disagrees with draw";
-                return -1;
+                rc = -1; goto done;
             }
             if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) {
                 if (d->index_type != NVMTL_G2_INDEX_NONE ||
                     ib[pos + 1u] != d->vertex_or_index_count ||
                     ib[pos + 2u] != NVMTL_G2_V_0287F0_DI_SRC_SEL_AUTO_INDEX) {
                     if (err) *err = "DRAW_INDEX_AUTO payload mismatch";
-                    return -1;
+                    rc = -1; goto done;
                 }
                 auto_draws++;
             } else {
@@ -2327,7 +2458,7 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
                     ib[pos + 4u] != d->vertex_or_index_count ||
                     ib[pos + 5u] != NVMTL_G2_V_0287F0_DI_SRC_SEL_DMA) {
                     if (err) *err = "DRAW_INDEX_2 payload mismatch";
-                    return -1;
+                    rc = -1; goto done;
                 }
                 idx_draws++;
             }
@@ -2335,7 +2466,9 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
             has_num_inst = 0;
             pending_num_inst = 0u;
             if (cur_draw < draw_count) {
-                if (g2_rt_build_draw_exp(pass, &pass->draws[cur_draw], &de, err) != 0) return -1;
+                /* Reset per-draw USER_DATA expectations; pipeline/state tables stay accumulated (delta emission). */
+                des[cur_draw].ud_gs_seen = 0u;
+                des[cur_draw].ud_ps_seen = 0u;
             }
         }
         pos += 1u + (size_t)payload_dw;
@@ -2343,13 +2476,17 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
 
     if (cur_draw != draw_count || auto_draws + idx_draws != draw_count) {
         if (err) *err = "draw packet count disagrees with draw_count";
-        return -1;
+        rc = -1; goto done;
     }
     if (!g2_rt_tbl_all_match(&pass_tbl)) {
         if (err) *err = "pass-level register missing or mismatched after walk";
-        return -1;
+        rc = -1; goto done;
     }
-    return 0;
+    rc = 0;
+done:
+    free(des);
+    free(state_tbls);
+    return rc;
 }
 
 /* ---- Encode & Submit Bridge ------------------------------------------------------------------------------------ */
@@ -2624,6 +2761,210 @@ static int g2_rt_emit_resolve_suffix(const nvmtl_g2_pass_desc_t *pass,
     return 0;
 }
 
+/* ---- Wave 10 W10-NM1: vertex descriptor / per-draw state helpers ---------------------------------------------- */
+
+static int g2_rt_map_vfmt(uint32_t fmt, nvmtl_g2_vbo_format_t *out, uint32_t *elem)
+{
+    if (!out || !elem) return -1;
+    switch (fmt) {
+    case NVMTL_G2_MTL_VFMT_FLOAT2:            *out = NVMTL_G2_VBO_FMT_R32G32_FLOAT;        *elem = 8u;  return 0;
+    case NVMTL_G2_MTL_VFMT_FLOAT3:            *out = NVMTL_G2_VBO_FMT_R32G32B32_FLOAT;     *elem = 12u; return 0;
+    case NVMTL_G2_MTL_VFMT_FLOAT4:            *out = NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT;  *elem = 16u; return 0;
+    case NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED: *out = NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM;    *elem = 4u;  return 0;
+    case NVMTL_G2_MTL_VFMT_USHORT2:           *out = NVMTL_G2_VBO_FMT_R16G16_UINT;       *elem = 4u;  return 0;
+    case NVMTL_G2_MTL_VFMT_UINT:              *out = NVMTL_G2_VBO_FMT_R32_UINT;          *elem = 4u;  return 0;
+    case NVMTL_G2_MTL_VFMT_INT:               *out = NVMTL_G2_VBO_FMT_R32_SINT;          *elem = 4u;  return 0;
+    default: return -1;
+    }
+}
+
+/* Validate a pipeline's vertex descriptor and normalize its layouts for fast per-draw use. */
+static int g2_rt_validate_vdesc(const nvmtl_g2_runtime_pipeline *pd, const char **msg)
+{
+    if (pd->vertex_attr_count > NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS ||
+        pd->vertex_attr_count > NVMTL_G2_MAX_VBOS ||
+        pd->vertex_layout_count > NVMTL_G2_MAX_BUFFER_SLOTS) {
+        if (msg) *msg = "vertex descriptor attribute/layout count exceeds the G2 bound";
+        return -1;
+    }
+    uint32_t layout_mask = 0u;
+    for (uint32_t l = 0u; l < NVMTL_G2_MAX_BUFFER_SLOTS; l++) {
+        const nvmtl_g2_runtime_vertex_layout *ly = &pd->vertex_layouts[l];
+        if (!ly->present) continue;
+        if (ly->step_function != NVMTL_G2_MTL_VSTEP_PER_VERTEX &&
+            ly->step_function != NVMTL_G2_MTL_VSTEP_PER_INSTANCE) {
+            if (msg) *msg = "unsupported vertex step function"; return -1;
+        }
+        if (ly->step_rate != 1u) { if (msg) *msg = "vertex stepRate must be 1"; return -1; }
+        if (!ly->stride_dynamic && (ly->stride_bytes == 0u || ly->stride_bytes > 0x3FFFu)) {
+            if (msg) *msg = "vertex layout stride out of bounds"; return -1;
+        }
+        if (layout_mask & (1u << l)) { if (msg) *msg = "duplicate vertex layout slot"; return -1; }
+        layout_mask |= (1u << l);
+    }
+    uint32_t loc_mask = 0u;
+    for (uint32_t a = 0u; a < pd->vertex_attr_count; a++) {
+        const nvmtl_g2_runtime_vertex_attr *at = &pd->vertex_attrs[a];
+        nvmtl_g2_vbo_format_t vf; uint32_t eb;
+        if (at->attribute_index >= 32u || (loc_mask & (1u << at->attribute_index)) != 0u) {
+            if (msg) *msg = "duplicate/out-of-range vertex attribute location"; return -1;
+        }
+        loc_mask |= (1u << at->attribute_index);
+        if (at->buffer_index >= NVMTL_G2_MAX_BUFFER_SLOTS ||
+            !pd->vertex_layouts[at->buffer_index].present) {
+            if (msg) *msg = "vertex attribute names an undeclared buffer layout"; return -1;
+        }
+        if (g2_rt_map_vfmt(at->format, &vf, &eb) != 0) { if (msg) *msg = "unsupported vertex attribute format"; return -1; }
+        const nvmtl_g2_runtime_vertex_layout *ly = &pd->vertex_layouts[at->buffer_index];
+        if (!ly->stride_dynamic) {
+            if (at->offset >= ly->stride_bytes ||
+                (uint64_t)at->offset + (uint64_t)eb > (uint64_t)ly->stride_bytes) {
+                if (msg) *msg = "vertex attribute offset/stride out of bounds"; return -1;
+            }
+        }
+        if (at->offset > 0x3FFFu) { if (msg) *msg = "vertex attribute offset out of bounds"; return -1; }
+    }
+    return 0;
+}
+
+/* Convert a raw Metal depth/stencil state into G2 pass/draw state (identical rules at pass and per-draw level). */
+static int g2_rt_convert_ds(const nvmtl_g2_runtime_depth_stencil *ds, uint32_t clip_mode,
+                            nvmtl_g2_depth_format_t g2df, int has_depth_att,
+                            nvmtl_g2_depth_stencil_state_t *out, const char **msg)
+{
+    memset(out, 0, sizeof *out);
+    if (ds->depth_compare_function > 7u || ds->front_compare > 7u || ds->back_compare > 7u ||
+        ds->front_read_mask > 0xFFu || ds->front_write_mask > 0xFFu ||
+        ds->back_read_mask > 0xFFu || ds->back_write_mask > 0xFFu) {
+        if (msg) *msg = "invalid depth/stencil compare or mask";
+        return -1;
+    }
+    if (!has_depth_att) {
+        if (ds->depth_write_enable || ds->depth_compare_function != NVMTL_G2_MTL_CMP_ALWAYS || ds->stencil_active) {
+            if (msg) *msg = "depth/stencil state without attachment";
+            return -1;
+        }
+        out->depth_test_enable = 0;
+        out->depth_write_enable = 0;
+        out->depth_compare_op = NVMTL_G2_CMP_ALWAYS;
+        out->depth_clamp_enable = 0;
+        out->stencil_test_enable = 0;
+        out->backface_stencil_enable = 0;
+        out->front_stencil.compare_op = NVMTL_G2_CMP_ALWAYS;
+        out->front_stencil.fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+        out->front_stencil.depth_fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+        out->front_stencil.pass_op = NVMTL_G2_STENCIL_OP_KEEP;
+        out->front_stencil.read_mask = 0xFFu;
+        out->front_stencil.write_mask = 0xFFu;
+        out->back_stencil = out->front_stencil;
+        return 0;
+    }
+    if (clip_mode != NVMTL_G2_MTL_CLIP_CLIP && clip_mode != NVMTL_G2_MTL_CLIP_CLAMP) {
+        if (msg) *msg = "invalid depth clip mode";
+        return -1;
+    }
+    const int depth_test = (ds->depth_write_enable || ds->depth_compare_function != NVMTL_G2_MTL_CMP_ALWAYS) ? 1 : 0;
+    out->depth_test_enable = depth_test;
+    out->depth_write_enable = (depth_test && ds->depth_write_enable) ? 1 : 0;
+    out->depth_compare_op = (nvmtl_g2_compare_op_t)ds->depth_compare_function;
+    out->depth_clamp_enable = (clip_mode == NVMTL_G2_MTL_CLIP_CLAMP) ? 1 : 0;
+    if (ds->stencil_active) {
+        if (g2df != NVMTL_G2_DEPTH_FMT_D32F_S8) { if (msg) *msg = "stencil test requires separate D32F_S8 attachment"; return -1; }
+        if (ds->front_reference > 0xFFu || ds->back_reference > 0xFFu) { if (msg) *msg = "stencil reference exceeds 8 bits"; return -1; }
+        uint32_t ff = 0u, fz = 0u, fp = 0u, bf_op = 0u, bz = 0u, bp = 0u;
+        if (g2_rt_map_stencil_op(ds->front_fail, &ff) != 0 || g2_rt_map_stencil_op(ds->front_depth_fail, &fz) != 0 ||
+            g2_rt_map_stencil_op(ds->front_pass, &fp) != 0 || g2_rt_map_stencil_op(ds->back_fail, &bf_op) != 0 ||
+            g2_rt_map_stencil_op(ds->back_depth_fail, &bz) != 0 || g2_rt_map_stencil_op(ds->back_pass, &bp) != 0) {
+            if (msg) *msg = "invalid stencil op";
+            return -1;
+        }
+        int bface = ds->backface_stencil_enable ? 1 : 0;
+        if (!bface && (ds->back_compare != ds->front_compare || ds->back_fail != ds->front_fail ||
+                       ds->back_depth_fail != ds->front_depth_fail || ds->back_pass != ds->front_pass ||
+                       ds->back_read_mask != ds->front_read_mask || ds->back_write_mask != ds->front_write_mask ||
+                       ds->back_reference != ds->front_reference))
+            bface = 1;
+        out->stencil_test_enable = 1;
+        out->backface_stencil_enable = bface;
+        out->front_stencil.compare_op = (nvmtl_g2_compare_op_t)ds->front_compare;
+        out->front_stencil.fail_op = (nvmtl_g2_stencil_op_t)ff;
+        out->front_stencil.depth_fail_op = (nvmtl_g2_stencil_op_t)fz;
+        out->front_stencil.pass_op = (nvmtl_g2_stencil_op_t)fp;
+        out->front_stencil.reference = (uint8_t)ds->front_reference;
+        out->front_stencil.read_mask = (uint8_t)ds->front_read_mask;
+        out->front_stencil.write_mask = (uint8_t)ds->front_write_mask;
+        if (bface) {
+            out->back_stencil.compare_op = (nvmtl_g2_compare_op_t)ds->back_compare;
+            out->back_stencil.fail_op = (nvmtl_g2_stencil_op_t)bf_op;
+            out->back_stencil.depth_fail_op = (nvmtl_g2_stencil_op_t)bz;
+            out->back_stencil.pass_op = (nvmtl_g2_stencil_op_t)bp;
+            out->back_stencil.reference = (uint8_t)ds->back_reference;
+            out->back_stencil.read_mask = (uint8_t)ds->back_read_mask;
+            out->back_stencil.write_mask = (uint8_t)ds->back_write_mask;
+        } else {
+            out->back_stencil = out->front_stencil;
+        }
+    } else {
+        out->stencil_test_enable = 0;
+        out->backface_stencil_enable = 0;
+        out->front_stencil.compare_op = NVMTL_G2_CMP_ALWAYS;
+        out->front_stencil.fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+        out->front_stencil.depth_fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+        out->front_stencil.pass_op = NVMTL_G2_STENCIL_OP_KEEP;
+        out->front_stencil.read_mask = 0xFFu;
+        out->front_stencil.write_mask = 0xFFu;
+        out->back_stencil = out->front_stencil;
+    }
+    return 0;
+}
+
+static int g2_rt_cull_from_raw(uint32_t cull, nvmtl_g2_raster_state_t *r, const char **msg)
+{
+    if (cull > NVMTL_G2_MTL_CULL_BACK) { if (msg) *msg = "invalid cull mode"; return -1; }
+    r->cull_mode = (nvmtl_g2_cull_mode_t)cull;
+    return 0;
+}
+
+static int g2_rt_winding_from_raw(uint32_t w, nvmtl_g2_raster_state_t *r, const char **msg)
+{
+    if (w == NVMTL_G2_MTL_WINDING_CW) r->front_face = NVMTL_G2_FRONT_FACE_CW;
+    else if (w == NVMTL_G2_MTL_WINDING_CCW) r->front_face = NVMTL_G2_FRONT_FACE_CCW;
+    else { if (msg) *msg = "invalid front-facing winding"; return -1; }
+    return 0;
+}
+
+static int g2_rt_viewport_scissor_from_fixed(const nvmtl_g2_runtime_capture *cap, uint32_t rt_w, uint32_t rt_h,
+                                             uint32_t idx, nvmtl_g2_draw_state_t *st, const char **msg)
+{
+    const g2_rt_fixed_snapshot *snap = &cap->draw_fixed[idx];
+    if (snap->has_viewport) {
+        const nvmtl_g2_viewport_t *vp = &snap->viewport;
+        if (!isfinite(vp->x) || !isfinite(vp->y) || !isfinite(vp->width) || !isfinite(vp->height) ||
+            !isfinite(vp->min_depth) || !isfinite(vp->max_depth) || vp->width <= 0.0f || vp->height <= 0.0f ||
+            vp->min_depth < 0.0f || vp->max_depth > 1.0f || vp->min_depth > vp->max_depth) {
+            if (msg) *msg = "invalid viewport"; return -1;
+        }
+        st->viewport = *vp;
+    } else {
+        st->viewport.x = 0.0f; st->viewport.y = 0.0f;
+        st->viewport.width = (float)rt_w; st->viewport.height = (float)rt_h;
+        st->viewport.min_depth = 0.0f; st->viewport.max_depth = 1.0f;
+    }
+    if (snap->has_scissor) {
+        const nvmtl_g2_scissor_t *sc = &snap->scissor;
+        if (rt_w == 0u || rt_h == 0u || sc->width == 0u || sc->height == 0u ||
+            (uint64_t)sc->x + (uint64_t)sc->width > (uint64_t)rt_w ||
+            (uint64_t)sc->y + (uint64_t)sc->height > (uint64_t)rt_h) {
+            if (msg) *msg = "scissor out of bounds"; return -1;
+        }
+        st->has_scissor = 1;
+        st->scissor = *sc;
+    } else {
+        st->has_scissor = 0;
+    }
+    return 0;
+}
+
 static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                                       const nvmtl_g2_runtime_submit_io *io,
                                       int require_submit_cb,
@@ -2675,15 +3016,21 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_STATE, "misaligned fence VA");
     if (cap->draw_overflow || cap->draw_count == 0u || cap->draw_count > NVMTL_G2_MAX_DRAWS)
         return g2_rt_fail(NVMTL_G2_FB_NULL_OR_MALFORMED, "invalid draw list");
-    if (!cap->has_pipeline || cap->pipe_overflow || cap->cur_pipe_idx >= cap->n_pipes)
+    if (!cap->has_pipeline || cap->pipe_overflow || cap->n_pipes == 0u)
         return g2_rt_fail(NVMTL_G2_FB_SHADER_COMPILE_REJECT, "missing pipeline");
-    const g2_rt_pipeline *pipe = &cap->pipes[cap->cur_pipe_idx];
+    const uint32_t first_pipe = cap->draw_pipe_idx[0];
+    if (first_pipe >= cap->n_pipes)
+        return g2_rt_fail(NVMTL_G2_FB_SHADER_COMPILE_REJECT, "draw references an unknown pipeline");
+    const g2_rt_pipeline *pipe = &cap->pipes[first_pipe];
     const nvmtl_g2_runtime_pipeline *pd = &pipe->desc;
     if (!pipe->vs_air || !pipe->vs_air[0] || !pipe->ps_air || !pipe->ps_air[0])
         return g2_rt_fail(NVMTL_G2_FB_SHADER_COMPILE_REJECT, "missing shader AIR");
 
     uint64_t fail_mask = NVMTL_G2_FB_NONE;
     const char *fail_msg = "G2 encode failure";
+    nvmtl_g1_runtime_compiled_shader *vs_cs = NULL, *ps_cs = NULL;
+    uint64_t *vs_isa_va = NULL, *ps_isa_va = NULL;
+    int *pipe_used = NULL, *pipe_compiled = NULL;
 
     /* ---- Attachments & fixed-function pass state ------------------------------------------------------------ */
     const int has_c0 = cap->has_color[0] != 0;
@@ -2929,8 +3276,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         }
     }
 
-    /* Depth/stencil test state. */
-    const nvmtl_g2_runtime_depth_stencil *ds = &cap->ds;
+    /* Depth/stencil test state (pass-level reflects draw 0; per-draw deltas follow). */
+    const nvmtl_g2_runtime_depth_stencil *ds = &cap->draw_fixed[0].ds;
     if (ds->depth_compare_function > 7u || ds->front_compare > 7u || ds->back_compare > 7u ||
         ds->front_read_mask > 0xFFu || ds->front_write_mask > 0xFFu ||
         ds->back_read_mask > 0xFFu || ds->back_write_mask > 0xFFu)
@@ -2955,15 +3302,15 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         pass.depth_stencil.front_stencil.write_mask = 0xFFu;
         pass.depth_stencil.back_stencil = pass.depth_stencil.front_stencil;
     } else {
-        if (cap->depth_clip_mode != NVMTL_G2_MTL_CLIP_CLIP &&
-            cap->depth_clip_mode != NVMTL_G2_MTL_CLIP_CLAMP)
+        if (cap->draw_fixed[0].depth_clip_mode != NVMTL_G2_MTL_CLIP_CLIP &&
+            cap->draw_fixed[0].depth_clip_mode != NVMTL_G2_MTL_CLIP_CLAMP)
             return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_STATE, "invalid depth clip mode");
         const int depth_test = (ds->depth_write_enable ||
                                 ds->depth_compare_function != NVMTL_G2_MTL_CMP_ALWAYS) ? 1 : 0;
         pass.depth_stencil.depth_test_enable = depth_test;
         pass.depth_stencil.depth_write_enable = (depth_test && ds->depth_write_enable) ? 1 : 0;
         pass.depth_stencil.depth_compare_op = (nvmtl_g2_compare_op_t)ds->depth_compare_function;
-        pass.depth_stencil.depth_clamp_enable = (cap->depth_clip_mode == NVMTL_G2_MTL_CLIP_CLAMP) ? 1 : 0;
+        pass.depth_stencil.depth_clamp_enable = (cap->draw_fixed[0].depth_clip_mode == NVMTL_G2_MTL_CLIP_CLAMP) ? 1 : 0;
 
         if (ds->stencil_active) {
             if (g2df != NVMTL_G2_DEPTH_FMT_D32F_S8)
@@ -3020,13 +3367,13 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         }
     }
 
-    /* Rasterizer / viewport / scissor. */
-    if (cap->cull_mode > NVMTL_G2_MTL_CULL_BACK)
+    /* Rasterizer / viewport / scissor (pass-level reflects draw 0; per-draw deltas follow). */
+    if (cap->draw_fixed[0].cull_mode > NVMTL_G2_MTL_CULL_BACK)
         return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_STATE, "invalid cull mode");
-    pass.raster.cull_mode = (nvmtl_g2_cull_mode_t)cap->cull_mode;
-    if (cap->front_face_winding == NVMTL_G2_MTL_WINDING_CW)
+    pass.raster.cull_mode = (nvmtl_g2_cull_mode_t)cap->draw_fixed[0].cull_mode;
+    if (cap->draw_fixed[0].front_face_winding == NVMTL_G2_MTL_WINDING_CW)
         pass.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
-    else if (cap->front_face_winding == NVMTL_G2_MTL_WINDING_CCW)
+    else if (cap->draw_fixed[0].front_face_winding == NVMTL_G2_MTL_WINDING_CCW)
         pass.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
     else
         return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_STATE, "invalid front-facing winding");
@@ -3035,8 +3382,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     pass.has_geometry_shader = 0;
     pass.has_mesh_shader = 0;
 
-    if (cap->has_viewport) {
-        const nvmtl_g2_viewport_t *vp = &cap->viewport;
+    if (cap->draw_fixed[0].has_viewport) {
+        const nvmtl_g2_viewport_t *vp = &cap->draw_fixed[0].viewport;
         if (!isfinite(vp->x) || !isfinite(vp->y) || !isfinite(vp->width) || !isfinite(vp->height) ||
             !isfinite(vp->min_depth) || !isfinite(vp->max_depth) || vp->width <= 0.0f ||
             vp->height <= 0.0f || vp->min_depth < 0.0f || vp->max_depth > 1.0f ||
@@ -3051,8 +3398,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         pass.viewport.min_depth = 0.0f;
         pass.viewport.max_depth = 1.0f;
     }
-    if (cap->has_scissor) {
-        const nvmtl_g2_scissor_t *sc = &cap->scissor;
+    if (cap->draw_fixed[0].has_scissor) {
+        const nvmtl_g2_scissor_t *sc = &cap->draw_fixed[0].scissor;
         if (rt_w == 0u || rt_h == 0u || sc->width == 0u || sc->height == 0u ||
             (uint64_t)sc->x + (uint64_t)sc->width > (uint64_t)rt_w ||
             (uint64_t)sc->y + (uint64_t)sc->height > (uint64_t)rt_h)
@@ -3063,35 +3410,113 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         pass.has_scissor = 0;
     }
 
-    /* ---- Compile shaders through Graphics ABI v2 hook -------------------------------------------------------- */
-    nvmtl_g1_runtime_compiled_shader vs_c, ps_c;
-    memset(&vs_c, 0, sizeof vs_c);
-    memset(&ps_c, 0, sizeof ps_c);
-    int have_vs = 0, have_ps = 0;
-    if (nvmtl_g2_runtime_compile_graphics_air(pipe->vs_air, NULLARC_AIR_NIR_STAGE_VERTEX, &vs_c) != 0) {
-        fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
-        fail_msg = "VS Graphics ABI v2 compile rejected";
+    /* ---- Compile shaders for every pipeline referenced by a draw ---------------------------------------------- */
+    vs_cs = (nvmtl_g1_runtime_compiled_shader *)calloc(cap->n_pipes, sizeof(*vs_cs));
+    ps_cs = (nvmtl_g1_runtime_compiled_shader *)calloc(cap->n_pipes, sizeof(*ps_cs));
+    vs_isa_va = (uint64_t *)calloc(cap->n_pipes, sizeof(uint64_t));
+    ps_isa_va = (uint64_t *)calloc(cap->n_pipes, sizeof(uint64_t));
+    pipe_used = (int *)calloc(cap->n_pipes, sizeof(int));
+    pipe_compiled = (int *)calloc(cap->n_pipes, sizeof(int));
+    if (!vs_cs || !ps_cs || !vs_isa_va || !ps_isa_va || !pipe_used || !pipe_compiled) {
+        free(vs_cs); free(ps_cs); free(vs_isa_va); free(ps_isa_va); free(pipe_used); free(pipe_compiled);
+        fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
+        fail_msg = "pipeline compile array allocation failed";
         goto fail;
     }
-    have_vs = 1;
-    if (nvmtl_g2_runtime_compile_graphics_air(pipe->ps_air, NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_c) != 0) {
-        fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
-        fail_msg = "PS Graphics ABI v2 compile rejected";
-        goto fail;
-    }
-    have_ps = 1;
-    if (ps_c.spi_ps_input_cntl_count > NVMTL_G2_MAX_PS_INPUT_CNTL) {
-        fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
-        fail_msg = "PS SPI_PS_INPUT_CNTL count exceeds 16";
-        goto fail;
+    for (uint32_t i = 0u; i < cap->draw_count; i++) {
+        const uint32_t pidx = cap->draw_pipe_idx[i];
+        if (pidx >= cap->n_pipes) {
+            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+            fail_msg = "draw references an unknown pipeline";
+            goto fail;
+        }
+        pipe_used[pidx] = 1;
     }
 
-    /* ---- Scratch requirement (validated pre-I/O; allocation deferred until after descriptor validation) --- */
     uint32_t max_scratch = 0u;
-    if ((vs_c.rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && vs_c.scratch_bytes_per_wave > max_scratch)
-        max_scratch = vs_c.scratch_bytes_per_wave;
-    if ((ps_c.rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && ps_c.scratch_bytes_per_wave > max_scratch)
-        max_scratch = ps_c.scratch_bytes_per_wave;
+    const nvmtl_g1_runtime_compiled_shader *ps_texc = NULL;
+    for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) {
+        if (!pipe_used[pidx]) continue;
+        const g2_rt_pipeline *pl = &cap->pipes[pidx];
+        const nvmtl_g2_runtime_pipeline *pdi = &pl->desc;
+        if (!pl->vs_air || !pl->vs_air[0] || !pl->ps_air || !pl->ps_air[0]) {
+            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+            fail_msg = "missing shader AIR";
+            goto fail;
+        }
+        if (pdi->has_vertex_descriptor && pdi->vertex_attr_count == 0u) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+            fail_msg = "vertex descriptor declared without attributes";
+            goto fail;
+        }
+        if (pdi->has_vertex_descriptor || pdi->vertex_attr_count > 0u) {
+            const char *vmsg = NULL;
+            if (g2_rt_validate_vdesc(pdi, &vmsg) != 0) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = vmsg ? vmsg : "unsupported vertex descriptor";
+                goto fail;
+            }
+        }
+        if (nvmtl_g2_runtime_compile_graphics_air(pl->vs_air, NULLARC_AIR_NIR_STAGE_VERTEX, &vs_cs[pidx]) != 0) {
+            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+            fail_msg = "VS Graphics ABI v2 compile rejected";
+            goto fail;
+        }
+        if (nvmtl_g2_runtime_compile_graphics_air(pl->ps_air, NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_cs[pidx]) != 0) {
+            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+            fail_msg = "PS Graphics ABI v2 compile rejected";
+            goto fail;
+        }
+        if (ps_cs[pidx].spi_ps_input_cntl_count > NVMTL_G2_MAX_PS_INPUT_CNTL) {
+            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+            fail_msg = "PS SPI_PS_INPUT_CNTL count exceeds 16";
+            goto fail;
+        }
+        if (!ps_texc && ps_cs[pidx].has_textures) ps_texc = &ps_cs[pidx];
+        if ((vs_cs[pidx].rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && vs_cs[pidx].scratch_bytes_per_wave > max_scratch)
+            max_scratch = vs_cs[pidx].scratch_bytes_per_wave;
+        if ((ps_cs[pidx].rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && ps_cs[pidx].scratch_bytes_per_wave > max_scratch)
+            max_scratch = ps_cs[pidx].scratch_bytes_per_wave;
+        /* Pipeline attachment compatibility (format / count / sample / write-mask / blend). */
+        if (pdi->color_attachment_count != n_att) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+            fail_msg = "pipeline color attachment count mismatch";
+            goto fail;
+        }
+        const uint32_t psc = pdi->sample_count ? pdi->sample_count : 1u;
+        if (psc != sc) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_MSAA;
+            fail_msg = "pipelines in one G2 pass disagree on sample_count";
+            goto fail;
+        }
+        for (uint32_t ci = 0u; ci < n_att; ci++) {
+            if (pdi->color_pixel_format[ci] != cap->color[ci].format) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_FORMAT;
+                fail_msg = "pipeline color format != attachment format";
+                goto fail;
+            }
+            const uint32_t raw_mask = pdi->color_write_mask[ci];
+            if ((raw_mask & ~0xFu) != 0u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = "invalid color write mask";
+                goto fail;
+            }
+            const uint32_t g2_mask = ((raw_mask & 8u) >> 3) | ((raw_mask & 4u) >> 1) |
+                                     ((raw_mask & 2u) << 1) | ((raw_mask & 1u) << 3);
+            if (g2_mask == 0u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = "zero color write mask unsupported";
+                goto fail;
+            }
+            nvmtl_g2_blend_mode_t bm;
+            if (g2_rt_map_blend(pdi, ci, &bm) != 0) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = "unsupported color blend state";
+                goto fail;
+            }
+        }
+        pipe_compiled[pidx] = 1;
+    }
     if (max_scratch > 0u && (max_scratch & 255u) != 0u) {
         fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
         fail_msg = "shader scratch_bytes_per_wave not 256B aligned";
@@ -3115,11 +3540,10 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS; s++) {
         if ((cap->frag_samp_mask & (1u << s)) != 0u) { if (n_samp_bound == 0u) samp_slot = s; n_samp_bound++; }
     }
-    if (ps_c.has_textures || ps_c.n_textures != 0u || ps_c.n_samplers != 0u) {
-        if (!ps_c.has_textures || ps_c.n_textures != 1u || ps_c.n_samplers > 1u ||
-            ps_c.user_sgprs < 4u) {
+    if (ps_texc) {
+        if (!ps_texc->has_textures || ps_texc->n_textures != 1u || ps_texc->n_samplers > 1u) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-            fail_msg = "PS texture/sampler metadata unsupported (requires 1 texture + <=1 sampler + 4 user SGPRs)";
+            fail_msg = "PS texture/sampler metadata unsupported (requires 1 texture + <=1 sampler)";
             goto fail;
         }
         if (n_tex_bound != 1u || n_samp_bound > 1u) {
@@ -3176,35 +3600,32 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     }
 
     /* ---- Per-draw descriptors -------------------------------------------------------------------------------- */
-    if (cap->vbuf_mask != 0u && cap->vbuf_mask != 1u) {
-        fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-        fail_msg = "G2 supports only vertex buffer slot 0";
-        goto fail;
-    }
-    if (cap->fbuf_mask != 0u && cap->fbuf_mask != 1u) {
-        fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-        fail_msg = "G2 supports only fragment buffer slot 0";
-        goto fail;
-    }
-
     nvmtl_g2_draw_t draws[NVMTL_G2_MAX_DRAWS];
     memset(draws, 0, sizeof draws);
     const nvmtl_g1_runtime_compiled_shader *vs_ptrs[NVMTL_G2_MAX_DRAWS];
     const nvmtl_g1_runtime_compiled_shader *ps_ptrs[NVMTL_G2_MAX_DRAWS];
     const uint32_t draw_count = cap->draw_count;
     uint32_t indexed_count = 0u;
+    uint32_t pipeline_switches = 0u, state_switches = 0u;
+    uint32_t aux_used = 0u;
+    nvmtl_g2_draw_state_t prev_state;
+    memset(&prev_state, 0, sizeof prev_state);
 
     for (uint32_t i = 0u; i < draw_count; i++) {
         const nvmtl_g2_runtime_draw_desc *dd = &cap->draws[i];
         nvmtl_g2_draw_t *d = &draws[i];
-        vs_ptrs[i] = &vs_c;
-        ps_ptrs[i] = &ps_c;
-
-        if (cap->draw_pipe_idx[i] != cap->cur_pipe_idx) {
-            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-            fail_msg = "draw uses a different pipeline than the pass";
+        const uint32_t pidx = cap->draw_pipe_idx[i];
+        if (pidx >= cap->n_pipes || !pipe_compiled[pidx]) {
+            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+            fail_msg = "draw references an uncompiled pipeline";
             goto fail;
         }
+        const nvmtl_g1_runtime_compiled_shader *vsc = &vs_cs[pidx];
+        const nvmtl_g1_runtime_compiled_shader *psc = &ps_cs[pidx];
+        const nvmtl_g2_runtime_pipeline *pdi = &cap->pipes[pidx].desc;
+        vs_ptrs[i] = vsc;
+        ps_ptrs[i] = psc;
+
         if (dd->indirect || dd->tessellation) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
             fail_msg = "indirect/tessellation draws unsupported";
@@ -3227,52 +3648,138 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             goto fail;
         }
 
-        const g2_rt_buf_slot *vb = &cap->draw_vs_buf[i];
-        const g2_rt_buf_slot *fb = &cap->draw_ps_buf[i];
-        uint64_t vs_ubo = 0ull, ps_ubo = 0ull;
-        if (vs_c.user_sgprs >= 2u) {
-            if (!vb->native_buf || !g2_rt_va_aligned(vb->va_b, 4u) || vb->size == 0ull ||
-                vb->offset >= vb->size || vb->stride == 0u || vb->stride > 16383u) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "VS vertex buffer binding lacks valid aligned native VMID B backing";
-                goto fail;
-            }
-            if (vb->stride > vb->size - vb->offset) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "vertex buffer smaller than one vertex stride";
-                goto fail;
-            }
-            vs_ubo = vb->va_b;
+        /* Per-draw dynamic state. */
+        nvmtl_g2_draw_state_t st;
+        memset(&st, 0, sizeof st);
+        const char *smsg = NULL;
+        if (g2_rt_viewport_scissor_from_fixed(cap, rt_w, rt_h, i, &st, &smsg) != 0 ||
+            g2_rt_cull_from_raw(cap->draw_fixed[i].cull_mode, &st.raster, &smsg) != 0 ||
+            g2_rt_winding_from_raw(cap->draw_fixed[i].front_face_winding, &st.raster, &smsg) != 0 ||
+            g2_rt_convert_ds(&cap->draw_fixed[i].ds, cap->draw_fixed[i].depth_clip_mode, g2df, has_depth_att,
+                             &st.depth_stencil, &smsg) != 0) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+            fail_msg = smsg ? smsg : "unsupported per-draw state";
+            goto fail;
         }
-        if (ps_c.user_sgprs >= 2u) {
-            if (!fb->native_buf || !g2_rt_va_aligned(fb->va_b, 4u) || fb->size == 0ull ||
-                fb->offset >= fb->size) {
+        for (uint32_t m = 0u; m < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS; m++) {
+            const uint32_t raw_mask = pdi->color_write_mask[m];
+            if ((raw_mask & ~0xFu) != 0u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "invalid color write mask"; goto fail;
+            }
+            const uint32_t g2_mask = ((raw_mask & 8u) >> 3) | ((raw_mask & 4u) >> 1) |
+                                     ((raw_mask & 2u) << 1) | ((raw_mask & 1u) << 3);
+            st.write_mask[m] = (uint8_t)g2_mask;
+            if (g2_rt_map_blend(pdi, m, &st.blend[m]) != 0) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "unsupported color blend state"; goto fail;
+            }
+        }
+        d->has_draw_state = 1;
+        d->state = st;
+        if (i > 0u) {
+            if (cap->draw_pipe_idx[i] != cap->draw_pipe_idx[i - 1u]) pipeline_switches++;
+            if (memcmp(&prev_state.viewport, &st.viewport, sizeof st.viewport) != 0 ||
+                prev_state.has_scissor != st.has_scissor ||
+                (st.has_scissor && memcmp(&prev_state.scissor, &st.scissor, sizeof st.scissor) != 0) ||
+                memcmp(&prev_state.raster, &st.raster, sizeof st.raster) != 0 ||
+                memcmp(&prev_state.depth_stencil, &st.depth_stencil, sizeof st.depth_stencil) != 0 ||
+                memcmp(prev_state.blend, st.blend, sizeof st.blend) != 0 ||
+                memcmp(prev_state.write_mask, st.write_mask, sizeof st.write_mask) != 0)
+                state_switches++;
+        }
+        prev_state = st;
+
+        /* VS buffer BDAs. Allowed slots = declared BDA slots ∪ vertex-descriptor layout slots. */
+        const uint32_t vs_nb = vsc->n_buffers;
+        const uint32_t ps_nb = psc->n_buffers;
+        if (vs_nb > NVMTL_G2_MAX_BUFFER_SLOTS || ps_nb > NVMTL_G2_MAX_BUFFER_SLOTS) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "shader declares too many buffer BDAs"; goto fail;
+        }
+        uint32_t vs_allowed = (vs_nb >= 32u) ? 0xFFFFFFFFu : ((1u << vs_nb) - 1u);
+        const int has_vdesc = (pdi->vertex_attr_count > 0u || pdi->has_vertex_descriptor) ? 1 : 0;
+        if (has_vdesc) {
+            for (uint32_t l = 0u; l < NVMTL_G2_MAX_BUFFER_SLOTS; l++)
+                if (pdi->vertex_layouts[l].present) vs_allowed |= (1u << l);
+        }
+        const uint32_t vs_mask = cap->draw_vs_buf_mask[i];
+        const uint32_t ps_mask = cap->draw_ps_buf_mask[i];
+        /* Zero-buffer shaders ignore unused bound slots (legacy Metal behaviour); a shader that declares
+         * buffers (or a vertex descriptor) is held strictly to those slots. */
+        if (vs_nb > 0u || has_vdesc) {
+            if ((vs_mask & ~vs_allowed) != 0u) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "PS fragment buffer binding lacks valid aligned native VMID B backing";
+                fail_msg = "bound vertex buffer slot exceeds the shader's declared buffers";
                 goto fail;
             }
-            ps_ubo = fb->va_b;
+        }
+        if (vs_nb > 0u) {
+            for (uint32_t b = 0u; b < vs_nb; b++) {
+                if ((vs_mask & (1u << b)) == 0u) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "missing declared VS buffer BDA"; goto fail;
+                }
+            }
+        }
+        memset(d->vs.buffer_vas, 0, sizeof d->vs.buffer_vas);
+        d->vs.n_buffers = vs_nb;
+        for (uint32_t b = 0u; b < vs_nb; b++) {
+            const g2_rt_buf_slot *vb = &cap->draw_vs_bufs[i][b];
+            if (!vb->native_buf || !g2_rt_va_aligned(vb->va_b, 4u) || vb->size == 0ull || vb->offset >= vb->size) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = "VS buffer binding lacks valid aligned native VMID B backing";
+                goto fail;
+            }
+            d->vs.buffer_vas[b] = vb->va_b;
+        }
+        d->vs.ubo_va = (vs_nb > 0u) ? d->vs.buffer_vas[0] : 0ull;
+        if (!has_vdesc && vs_nb > 0u) {
+            const g2_rt_buf_slot *vb0 = &cap->draw_vs_bufs[i][0];
+            if (vb0->stride == 0u || vb0->stride > 16383u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex buffer stride invalid"; goto fail;
+            }
+            if ((uint64_t)vb0->stride > vb0->size - vb0->offset) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex buffer smaller than one vertex stride"; goto fail;
+            }
+            if (!dd->indexed &&
+                (dd->vertex_start > UINT64_MAX - (uint64_t)dd->vertex_count ||
+                 dd->vertex_start + (uint64_t)dd->vertex_count >
+                     (uint64_t)((vb0->size - vb0->offset) / vb0->stride) ||
+                 dd->vertex_start + (uint64_t)dd->vertex_count > 0x7FFFFFFFull)) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "non-indexed vertex range exceeds VBO bounds"; goto fail;
+            }
         }
 
-        d->prim_type = prim;
-        d->instance_count = dd->instance_count;
-        d->first_instance = (uint32_t)dd->base_instance;
+        /* PS buffer BDAs. */
+        const uint32_t ps_allowed = (ps_nb >= 32u) ? 0xFFFFFFFFu : ((1u << ps_nb) - 1u);
+        if (ps_nb > 0u && (ps_mask & ~ps_allowed) != 0u) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+            fail_msg = "bound fragment buffer slot exceeds the shader's declared buffers";
+            goto fail;
+        }
+        for (uint32_t b = 0u; b < ps_nb; b++) {
+            if ((ps_mask & (1u << b)) == 0u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "missing declared PS buffer BDA"; goto fail;
+            }
+        }
+        memset(d->ps.buffer_vas, 0, sizeof d->ps.buffer_vas);
+        d->ps.n_buffers = ps_nb;
+        for (uint32_t b = 0u; b < ps_nb; b++) {
+            const g2_rt_buf_slot *fb = &cap->draw_ps_bufs[i][b];
+            if (!fb->native_buf || !g2_rt_va_aligned(fb->va_b, 4u) || fb->size == 0ull || fb->offset >= fb->size) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = "PS buffer binding lacks valid aligned native VMID B backing";
+                goto fail;
+            }
+            d->ps.buffer_vas[b] = fb->va_b;
+        }
+        d->ps.ubo_va = (ps_nb > 0u) ? d->ps.buffer_vas[0] : 0ull;
+        d->ps_uses_textures = psc->has_textures ? 1 : 0;
 
+        /* Indexed / non-indexed draw parameters. */
         if (!dd->indexed) {
             if (dd->vertex_count == 0u) {
-                fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
-                fail_msg = "zero vertex count";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED; fail_msg = "zero vertex count"; goto fail;
             }
-            if (dd->vertex_start > 0x7FFFFFFFull ||
-                (vs_c.user_sgprs >= 2u &&
-                 (dd->vertex_start > UINT64_MAX - (uint64_t)dd->vertex_count ||
-                  dd->vertex_start + (uint64_t)dd->vertex_count >
-                      (uint64_t)((vb->size - vb->offset) / vb->stride) ||
-                  dd->vertex_start + (uint64_t)dd->vertex_count > 0x7FFFFFFFull))) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "non-indexed vertex range exceeds VBO bounds";
-                goto fail;
+            if (dd->vertex_start > 0x7FFFFFFFull) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex_start exceeds INT32_MAX"; goto fail;
             }
             d->index_type = NVMTL_G2_INDEX_NONE;
             d->ibo_va = 0ull;
@@ -3282,90 +3789,195 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         } else {
             if (dd->mtl_index_type != NVMTL_G2_MTL_INDEX_UINT16 &&
                 dd->mtl_index_type != NVMTL_G2_MTL_INDEX_UINT32) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "unsupported index type";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "unsupported index type"; goto fail;
             }
             if (dd->index_count == 0u) {
-                fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
-                fail_msg = "zero index count";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED; fail_msg = "zero index count"; goto fail;
             }
             if (dd->base_vertex < 0 || dd->base_vertex > 0x7FFFFFFFll) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "base_vertex out of int32 range";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "base_vertex out of int32 range"; goto fail;
             }
             if (!dd->ibo_native_buf) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "index buffer lacks native VMID B backing";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "index buffer lacks native VMID B backing"; goto fail;
             }
             const uint32_t elem = (dd->mtl_index_type == NVMTL_G2_MTL_INDEX_UINT32) ? 4u : 2u;
             if (!g2_rt_va_aligned(dd->ibo_va_b, elem) || (dd->ibo_offset % elem) != 0u ||
                 dd->ibo_buf_size == 0ull || dd->ibo_offset >= dd->ibo_buf_size) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "index buffer VA/offset invalid";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "index buffer VA/offset invalid"; goto fail;
             }
             const uint64_t avail = dd->ibo_buf_size - dd->ibo_offset;
             const uint64_t need = (uint64_t)dd->index_count * (uint64_t)elem;
             if (avail < need) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "index count exceeds index buffer range";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "index count exceeds index buffer range"; goto fail;
             }
             uint64_t max_idx = avail / elem;
             if (max_idx > 0xFFFFFFFFull) max_idx = 0xFFFFFFFFull;
             if (max_idx < dd->index_count) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "index buffer max index count invalid";
-                goto fail;
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "index buffer max index count invalid"; goto fail;
             }
             d->index_type = (elem == 4u) ? NVMTL_G2_INDEX_UINT32 : NVMTL_G2_INDEX_UINT16;
             d->ibo_va = dd->ibo_va_b;
             d->ibo_max_indices = (uint32_t)max_idx;
             d->vertex_or_index_count = dd->index_count;
             d->base_vertex = (int32_t)dd->base_vertex;
-            d->vbo_count = 0u;
             indexed_count++;
         }
 
+        /* Vertex descriptor -> per-attribute V# descriptors + optional vertex-input table. */
+        d->has_vertex_descriptor = has_vdesc;
+        d->vertex_attr_count = 0u;
         d->vbo_count = 0u;
         d->vbo_table_va = 0ull;
+        d->vs.vin_table_va = 0ull;
+        if (has_vdesc) {
+            for (uint32_t a = 0u; a < pdi->vertex_attr_count; a++) {
+                const nvmtl_g2_runtime_vertex_attr *at = &pdi->vertex_attrs[a];
+                nvmtl_g2_vbo_format_t vf; uint32_t eb;
+                if (g2_rt_map_vfmt(at->format, &vf, &eb) != 0 || at->attribute_index >= 32u ||
+                    at->buffer_index >= NVMTL_G2_MAX_BUFFER_SLOTS ||
+                    !pdi->vertex_layouts[at->buffer_index].present) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "unsupported vertex attribute/formats"; goto fail;
+                }
+                const nvmtl_g2_runtime_vertex_layout *ly = &pdi->vertex_layouts[at->buffer_index];
+                const g2_rt_buf_slot *vb = &cap->draw_vs_bufs[i][at->buffer_index];
+                if ((cap->draw_vs_buf_mask[i] & (1u << at->buffer_index)) == 0u || !vb->native_buf ||
+                    !g2_rt_va_aligned(vb->va_b, 4u) || vb->size == 0ull || vb->offset >= vb->size) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex descriptor buffer lacks native backing"; goto fail;
+                }
+                const uint32_t stride = ly->stride_dynamic ? vb->stride : ly->stride_bytes;
+                if (stride == 0u || stride > 0x3FFFu) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex descriptor stride invalid"; goto fail;
+                }
+                if ((uint64_t)at->offset >= (uint64_t)stride ||
+                    (uint64_t)at->offset + (uint64_t)eb > (uint64_t)stride) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex attribute offset/stride out of bounds"; goto fail;
+                }
+                const uint64_t avail = vb->size - vb->offset;
+                if (avail < (uint64_t)stride) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex buffer smaller than one layout stride"; goto fail;
+                }
+                const uint64_t num_rec = avail / (uint64_t)stride;
+                if (num_rec == 0ull || num_rec > 0xFFFFFFFFull) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex record bounds invalid"; goto fail;
+                }
+                if (ly->step_function == NVMTL_G2_MTL_VSTEP_PER_INSTANCE && (uint64_t)dd->instance_count > num_rec) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "per-instance vertex range exceeds VBO bounds"; goto fail;
+                }
+                const uint64_t gpu = vb->va_b + (uint64_t)at->offset;
+                if (!g2_rt_va_aligned(gpu, 4u)) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex attribute VA unaligned"; goto fail;
+                }
+                nvmtl_g2_vbo_binding_t bind;
+                memset(&bind, 0, sizeof bind);
+                bind.gpu_va = gpu;
+                bind.size_bytes = (uint32_t)num_rec;
+                bind.stride_bytes = stride;
+                bind.format = vf;
+                bind.num_records = (uint32_t)num_rec;
+                d->vbos[d->vbo_count++] = bind;
+                d->vertex_attrs[d->vertex_attr_count].location = at->attribute_index;
+                d->vertex_attrs[d->vertex_attr_count].buffer_index = at->buffer_index;
+                d->vertex_attrs[d->vertex_attr_count].offset_bytes = at->offset;
+                d->vertex_attrs[d->vertex_attr_count].format = vf;
+                d->vertex_attrs[d->vertex_attr_count].step_function = (nvmtl_g2_vertex_step_t)ly->step_function;
+                d->vertex_attrs[d->vertex_attr_count].step_rate = ly->step_rate;
+                d->vertex_attr_count++;
+            }
+            for (uint32_t l = 0u; l < NVMTL_G2_MAX_BUFFER_SLOTS; l++) {
+                if (pdi->vertex_layouts[l].present)
+                    d->vertex_layouts[d->vertex_layout_count++] = (nvmtl_g2_vertex_layout_t){
+                        .buffer_index = l,
+                        .stride_bytes = pdi->vertex_layouts[l].stride_dynamic ? cap->draw_vs_bufs[i][l].stride
+                                                                             : pdi->vertex_layouts[l].stride_bytes,
+                        .step_function = (nvmtl_g2_vertex_step_t)pdi->vertex_layouts[l].step_function,
+                        .step_rate = pdi->vertex_layouts[l].step_rate };
+            }
+            const uint32_t vs_base = 2u * vs_nb + ((vsc->vs_param_exports > 0u) ? 4u : 0u);
+            const int need_vin = (vsc->num_inputs > 0u) ? 1 : 0;
+            if (need_vin) {
+                if (io->aux_va == 0ull || (io->aux_va & 63ull) != 0ull || !io->aux_cpu_buf ||
+                    io->aux_cap < aux_used + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = "vertex stage_in requires a 64B-aligned aux staging slot";
+                    goto fail;
+                }
+                uint8_t *tab = (uint8_t *)io->aux_cpu_buf + aux_used;
+                memset(tab, 0, NVMTL_G2_RUNTIME_VIN_TABLE_BYTES);
+                for (uint32_t a = 0u; a < d->vertex_attr_count; a++) {
+                    const nvmtl_g2_vertex_attr_t *at = &d->vertex_attrs[a];
+                    if (at->location >= 32u) continue;
+                    uint8_t *e = tab + (size_t)at->location * 16u;
+                    const uint64_t bva = cap->draw_vs_bufs[i][at->buffer_index].va_b;
+                    uint32_t stride = 0u;
+                    for (uint32_t l = 0u; l < d->vertex_layout_count; l++)
+                        if (d->vertex_layouts[l].buffer_index == at->buffer_index) stride = d->vertex_layouts[l].stride_bytes;
+                    memcpy(e + 0u, &bva, 8u);
+                    memcpy(e + 8u, &stride, 4u);
+                    memcpy(e + 12u, &at->offset_bytes, 4u);
+                }
+                d->vs.vin_table_va = io->aux_va + aux_used;
+                aux_used += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES;
+            }
+            const uint32_t inline_words = 16u - (vs_base + (need_vin ? 2u : 0u) + 2u);
+            if (d->vbo_count > inline_words / 4u) {
+                if (io->aux_va == 0ull || !io->aux_cpu_buf ||
+                    io->aux_cap < aux_used + NVMTL_G2_RUNTIME_VBO_TABLE_BYTES) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = "VBO V# table requires an aux staging slot";
+                    goto fail;
+                }
+                uint8_t *vtab = (uint8_t *)io->aux_cpu_buf + aux_used;
+                for (uint32_t v = 0u; v < d->vbo_count; v++) {
+                    uint32_t vdesc[4];
+                    if (nvmtl_g2_build_vbo_vdesc(&d->vbos[v], vdesc) != NVMTL_G2_OK) {
+                        fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "VBO V# build failed"; goto fail;
+                    }
+                    memcpy(vtab + (size_t)v * 16u, vdesc, 16u);
+                }
+                d->vbo_table_va = io->aux_va + aux_used;
+                aux_used += NVMTL_G2_RUNTIME_VBO_TABLE_BYTES;
+            }
+        } else if (vsc->num_inputs > 0u) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+            fail_msg = "VS declares stage_in inputs without a vertex descriptor";
+            goto fail;
+        }
+
+        d->prim_type = prim;
+        d->instance_count = dd->instance_count;
+        d->first_instance = (uint32_t)dd->base_instance;
+
         d->vs.isa_va = 0ull;
-        d->vs.wave_size = vs_c.wave_size;
-        d->vs.rsrc1 = vs_c.rsrc1;
-        d->vs.rsrc2 = vs_c.rsrc2;
-        d->vs.rsrc3 = vs_c.rsrc3;
-        d->vs.rsrc4 = vs_c.rsrc4;
-        d->vs.vs_param_exports = vs_c.vs_param_exports;
-        d->vs.ubo_va = vs_ubo;
-        d->vs.user_sgpr_count = vs_c.user_sgprs;
+        d->vs.wave_size = vsc->wave_size;
+        d->vs.rsrc1 = vsc->rsrc1;
+        d->vs.rsrc2 = vsc->rsrc2;
+        d->vs.rsrc3 = vsc->rsrc3;
+        d->vs.rsrc4 = vsc->rsrc4;
+        d->vs.vs_param_exports = vsc->vs_param_exports;
+        d->vs.user_sgpr_count = vsc->user_sgprs;
 
         d->ps.isa_va = 0ull;
-        d->ps.wave_size = ps_c.wave_size;
-        d->ps.rsrc1 = ps_c.rsrc1;
-        d->ps.rsrc2 = ps_c.rsrc2;
-        d->ps.rsrc3 = ps_c.rsrc3;
-        d->ps.rsrc4 = ps_c.rsrc4;
-        d->ps.spi_ps_input_ena = ps_c.spi_ps_input_ena;
-        d->ps.spi_ps_input_addr = ps_c.spi_ps_input_addr;
-        d->ps.num_interp = ps_c.spi_ps_in_control & 0x3Fu;
-        d->ps.spi_shader_col_format = ps_c.spi_shader_col_format;
-        d->ps.cb_shader_mask = ps_c.cb_shader_mask;
-        d->ps.db_shader_control = ps_c.db_shader_control;
-        d->ps.spi_baryc_cntl = ps_c.spi_baryc_cntl;
-        d->ps.n_ps_input_cntl = ps_c.spi_ps_input_cntl_count;
-        for (uint32_t k = 0u; k < ps_c.spi_ps_input_cntl_count && k < NVMTL_G2_MAX_PS_INPUT_CNTL; k++)
-            d->ps.ps_input_cntl[k] = ps_c.spi_ps_input_cntl[k];
-        d->ps.ubo_va = ps_ubo;
-        d->ps.user_sgpr_count = ps_c.user_sgprs;
-        d->ps.has_discard = ps_c.has_discard ? 1 : 0;
+        d->ps.wave_size = psc->wave_size;
+        d->ps.rsrc1 = psc->rsrc1;
+        d->ps.rsrc2 = psc->rsrc2;
+        d->ps.rsrc3 = psc->rsrc3;
+        d->ps.rsrc4 = psc->rsrc4;
+        d->ps.spi_ps_input_ena = psc->spi_ps_input_ena;
+        d->ps.spi_ps_input_addr = psc->spi_ps_input_addr;
+        d->ps.num_interp = psc->spi_ps_in_control & 0x3Fu;
+        d->ps.spi_shader_col_format = psc->spi_shader_col_format;
+        d->ps.cb_shader_mask = psc->cb_shader_mask;
+        d->ps.db_shader_control = psc->db_shader_control;
+        d->ps.spi_baryc_cntl = psc->spi_baryc_cntl;
+        d->ps.n_ps_input_cntl = psc->spi_ps_input_cntl_count;
+        for (uint32_t k = 0u; k < psc->spi_ps_input_cntl_count && k < NVMTL_G2_MAX_PS_INPUT_CNTL; k++)
+            d->ps.ps_input_cntl[k] = psc->spi_ps_input_cntl[k];
+        d->ps.user_sgpr_count = psc->user_sgprs;
+        d->ps.has_discard = psc->has_discard ? 1 : 0;
         d->ps.exports_depth = 0;
 
         const char *verr = NULL;
-        if (g2_rt_validate_shader_meta(&pass, d, &vs_c, &ps_c, &verr) != 0) {
+        if (g2_rt_validate_shader_meta(&pass, d, vsc, psc, &verr) != 0) {
             fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
             fail_msg = verr ? verr : "shader metadata invariant failed";
             goto fail;
@@ -3373,14 +3985,19 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     }
     pass.draw_count = draw_count;
     pass.draws = draws;
+    res_out->pipeline_switches = pipeline_switches;
+    res_out->state_switches = state_switches;
+    res_out->aux_bytes_written = aux_used;
 
     /* ---- Register compiled ISA in VMID B + allocate scratch ring (only after ALL state/descriptor checks) ---- */
-    uint64_t vs_isa_va = 0ull, ps_isa_va = 0ull;
-    if (g2_rt_register_isa(io, &vs_c, &vs_isa_va) != 0 ||
-        g2_rt_register_isa(io, &ps_c, &ps_isa_va) != 0) {
-        fail_mask = NVMTL_G2_FB_IO_OR_SUBMIT;
-        fail_msg = "register_isa failed or returned misaligned VA";
-        goto fail;
+    for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) {
+        if (!pipe_compiled[pidx]) continue;
+        if (g2_rt_register_isa(io, &vs_cs[pidx], &vs_isa_va[pidx]) != 0 ||
+            g2_rt_register_isa(io, &ps_cs[pidx], &ps_isa_va[pidx]) != 0) {
+            fail_mask = NVMTL_G2_FB_IO_OR_SUBMIT;
+            fail_msg = "register_isa failed or returned misaligned VA";
+            goto fail;
+        }
     }
     if (max_scratch > 0u) {
         uint64_t scratch_va = 0ull;
@@ -3399,8 +4016,9 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         pass.scratch_bytes_per_wave = max_scratch;
     }
     for (uint32_t i = 0u; i < draw_count; i++) {
-        draws[i].vs.isa_va = vs_isa_va;
-        draws[i].ps.isa_va = ps_isa_va;
+        const uint32_t pidx = cap->draw_pipe_idx[i];
+        draws[i].vs.isa_va = vs_isa_va[pidx];
+        draws[i].ps.isa_va = ps_isa_va[pidx];
     }
 
     /* ---- Classify, emit, re-validate every GFX11 invariant --------------------------------------------------- */
@@ -3495,8 +4113,9 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     res_out->elig = elig2;
 
     free(ib_buf);
-    nvmtl_g1_runtime_compiled_shader_free(&vs_c);
-    nvmtl_g1_runtime_compiled_shader_free(&ps_c);
+    if (vs_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&vs_cs[pidx]);
+    if (ps_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&ps_cs[pidx]);
+    free(vs_cs); free(ps_cs); free(vs_isa_va); free(ps_isa_va); free(pipe_used); free(pipe_compiled);
     return 0;
 
 fail:
@@ -3505,8 +4124,9 @@ fail:
     if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
     if (!g2_rt_suppress_telemetry)
         nvmtl_g2_runtime_note_attempt_fallback(g2_rt_last_fail_mask);
-    if (have_vs) nvmtl_g1_runtime_compiled_shader_free(&vs_c);
-    if (have_ps) nvmtl_g1_runtime_compiled_shader_free(&ps_c);
+    if (vs_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&vs_cs[pidx]);
+    if (ps_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&ps_cs[pidx]);
+    free(vs_cs); free(ps_cs); free(vs_isa_va); free(ps_isa_va); free(pipe_used); free(pipe_compiled);
     return -1;
 }
 
@@ -3576,6 +4196,7 @@ int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
 
     nvmtl_g2_runtime_note_attempt_hit(res_out->draws_emitted, res_out->indexed_draws,
                                       res_out->depth_stencil_draws, res_out->mrt_draws);
+    nvmtl_g2_runtime_note_switch_hit(res_out->pipeline_switches, res_out->state_switches);
     nvmtl_g2_runtime_note_closure_hit(res_out->textured, res_out->sample_count == 4u ? 1u : 0u,
                                       res_out->resolve_emitted, res_out->clear_emitted);
     res_out->seqno = seqno;

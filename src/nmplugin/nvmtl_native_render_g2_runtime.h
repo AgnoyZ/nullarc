@@ -65,6 +65,9 @@ extern "C" {
 #define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES    8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS    8u
+#define NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS     NVMTL_G2_MAX_VERTEX_ATTRS
+#define NVMTL_G2_RUNTIME_VIN_TABLE_BYTES      512u  /* 32 entries x 16 bytes ({u64 va; u32 stride; u32 offset}) */
+#define NVMTL_G2_RUNTIME_VBO_TABLE_BYTES      128u  /* 8 V# descriptors x 16 bytes */
 #define NVMTL_G2_RUNTIME_MAX_IOSURF_LEASES    32u
 #define NVMTL_G2_RUNTIME_MAX_NATIVE_BUFS      32u
 #define NVMTL_G2_RUNTIME_MAX_POISON           96u
@@ -131,6 +134,18 @@ extern "C" {
 
 #define NVMTL_G2_MTL_CLIP_CLIP                0u
 #define NVMTL_G2_MTL_CLIP_CLAMP               1u
+
+/* Raw Metal MTLVertexFormat values supported by Wave 10 W10-NM1 G2 vertex descriptors. */
+#define NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED   9u
+#define NVMTL_G2_MTL_VFMT_USHORT2             13u
+#define NVMTL_G2_MTL_VFMT_FLOAT2              29u
+#define NVMTL_G2_MTL_VFMT_FLOAT3              30u
+#define NVMTL_G2_MTL_VFMT_FLOAT4              31u
+#define NVMTL_G2_MTL_VFMT_INT                 32u
+#define NVMTL_G2_MTL_VFMT_UINT                36u
+/* Raw Metal MTLVertexStepFunction values. */
+#define NVMTL_G2_MTL_VSTEP_PER_VERTEX         1u
+#define NVMTL_G2_MTL_VSTEP_PER_INSTANCE       2u
 
 /* ---- Fail-Closed Fallback Reason Bitmask ------------------------------------------------------------------------ */
 
@@ -232,6 +247,8 @@ typedef struct {
     uint64_t g2_air_nir_attempts;
     uint64_t g2_air_nir_hits;
     uint64_t g2_air_nir_fallbacks;
+    uint64_t g2_pipeline_switches;
+    uint64_t g2_state_switches;
     uint64_t fallback_reason_hist[NVMTL_G2_FB_REASON_COUNT];
 } nvmtl_g2_runtime_stats;
 
@@ -239,6 +256,8 @@ void nvmtl_g2_runtime_stats_reset(void);
 void nvmtl_g2_runtime_stats_get(nvmtl_g2_runtime_stats *out);
 void nvmtl_g2_runtime_note_attempt_hit(uint32_t draws, uint32_t indexed_draws,
                                        uint32_t depth_stencil_draws, uint32_t mrt_draws);
+/* Wave 10 W10-NM1: count multi-pipeline and per-draw dynamic-state switches on a submitted pass. */
+void nvmtl_g2_runtime_note_switch_hit(uint32_t pipeline_switches, uint32_t state_switches);
 /* Count Wave 7C / P10-3b closure feature usage on a submitted pass (textures/MSAA/resolve/clear). */
 void nvmtl_g2_runtime_note_closure_hit(uint32_t textured, uint32_t msaa, uint32_t resolve, uint32_t clear);
 void nvmtl_g2_runtime_note_attempt_fallback(uint64_t fallback_mask);
@@ -355,6 +374,21 @@ typedef struct {
 } nvmtl_g2_runtime_depth_attachment;
 
 typedef struct {
+    uint32_t attribute_index; /* Metal attribute location 0..31 */
+    uint32_t buffer_index;    /* Vertex buffer slot 0..7 */
+    uint32_t format;          /* raw MTLVertexFormat */
+    uint32_t offset;          /* byte offset within the layout stride */
+} nvmtl_g2_runtime_vertex_attr;
+
+typedef struct {
+    uint32_t present;         /* 1 if this layout slot is declared by MTLVertexDescriptor */
+    uint32_t stride_bytes;    /* static layout stride (0/ignored when stride_dynamic != 0) */
+    uint32_t stride_dynamic;  /* 1 = MTLBufferLayoutStrideDynamic (dynamic attributeStride required) */
+    uint32_t step_function;   /* raw MTLVertexStepFunction */
+    uint32_t step_rate;
+} nvmtl_g2_runtime_vertex_layout;
+
+typedef struct {
     uint32_t color_pixel_format[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
     uint32_t color_write_mask[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
     uint32_t color_blending_enabled[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
@@ -370,6 +404,11 @@ typedef struct {
     int      has_fbfetch;
     int      has_storage_write;
     int      has_vertex_descriptor;
+    /* Wave 10 W10-NM1: bounded MTLVertexDescriptor attribute/layout metadata. */
+    uint32_t vertex_attr_count;
+    nvmtl_g2_runtime_vertex_attr vertex_attrs[NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS];
+    uint32_t vertex_layout_count; /* number of present layouts (0..8) */
+    nvmtl_g2_runtime_vertex_layout vertex_layouts[NVMTL_G2_MAX_BUFFER_SLOTS];
 } nvmtl_g2_runtime_pipeline;
 
 typedef struct {
@@ -486,6 +525,8 @@ void nvmtl_g2_runtime_capture_end(nvmtl_g2_runtime_capture *cap);
 
 int nvmtl_g2_runtime_capture_has_draws(const nvmtl_g2_runtime_capture *cap);
 uint64_t nvmtl_g2_runtime_capture_ineligible_mask(const nvmtl_g2_runtime_capture *cap);
+/* Wave 10 W10-NM1: nonzero when the captured pass needs the aux vertex-input/V# staging slot. */
+size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture *cap);
 uint32_t nvmtl_g2_runtime_capture_native_buf_count(const nvmtl_g2_runtime_capture *cap);
 int nvmtl_g2_runtime_capture_native_buf_at(const nvmtl_g2_runtime_capture *cap, uint32_t idx,
                                            void **native_buf, uint64_t *va, uint64_t *size);
@@ -569,6 +610,13 @@ typedef struct {
     void    *set0_cpu_buf;
     size_t   set0_cap;
 
+    /* Wave 10 W10-NM1: optional 64B-aligned high-window VMID-B staging slot for the VS vertex-input table
+     * (512 B) followed by an optional VBO V# table (128 B). Required when a VS uses [[stage_in]] or when the
+     * inline V# budget is exhausted. Never consumed by the default (no vertex descriptor) path. */
+    uint64_t aux_va;
+    void    *aux_cpu_buf;
+    size_t   aux_cap;
+
     uint64_t fence_va;
     uint64_t fence_seq;
 } nvmtl_g2_runtime_submit_io;
@@ -585,6 +633,9 @@ typedef struct {
     uint32_t               textured;
     uint32_t               resolve_emitted;
     uint32_t               clear_emitted;
+    uint32_t               pipeline_switches;
+    uint32_t               state_switches;
+    uint32_t               aux_bytes_written;
     nvmtl_g2_eligibility_t elig;
 } nvmtl_g2_runtime_submit_result;
 

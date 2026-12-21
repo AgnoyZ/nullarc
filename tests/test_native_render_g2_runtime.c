@@ -59,6 +59,7 @@ static int g_fail;
 #define T_D32F_VA_UNALIGN 0xFFFF800000800100ull /* 256B aligned, NOT 64 KiB aligned */
 #define T_SCRATCH_VA      0x000100800000ull
 #define T_FENCE_VA        0x000100A00000ull
+#define T_AUX_VA          0xFFFF800000340000ull
 
 #define T_NATIVE_VB       ((void *)(uintptr_t)0x11111111u)
 #define T_NATIVE_FB       ((void *)(uintptr_t)0x22222222u)
@@ -90,6 +91,7 @@ typedef struct {
     int force_vs_exports;    /* default 1 */
     int force_vs_nbuffers;   /* -1 = default */
     int force_ps_nbuffers;   /* -1 = default */
+    int force_vs_inputs;     /* default 0: VS [[stage_in]] vertex-input table present */
     int calls;
     int vs_calls;
     int ps_calls;
@@ -116,15 +118,16 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->rsrc4 = c->force_late_alloc ? 0x03810001u : 0x03800001u;
     s->scratch_bytes_per_wave = c->force_vs_scratch
         ? (c->force_vs_scratch > 1 ? (uint32_t)c->force_vs_scratch : 2304u) : 0u;
+    s->num_inputs = c->force_vs_inputs ? (uint32_t)c->force_vs_inputs : 0u;
+    if (s->num_inputs > 0u) us += 2u;
     s->user_sgprs = us;
-    s->num_inputs = nb > 0 ? 1u : 0u;
     s->num_outputs = (uint32_t)(exports > 0 ? 1 : 0);
     s->spi_vs_out_config = exports > 0 ? NVMTL_S_0286C4_VS_EXPORT_COUNT((uint32_t)(exports - 1)) : 0x80u;
     s->spi_shader_pos_format = 4u;
     s->pa_cl_vs_out_cntl = 0u;
     s->vs_param_exports = (uint32_t)(exports > 0 ? exports : 0);
     s->vs_has_attr_ring = exports > 0 ? 1u : 0u;
-    s->attr_ring_sgpr_offset = (exports > 0 && nb > 0) ? 2u : NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    s->attr_ring_sgpr_offset = (exports > 0) ? (uint32_t)(nb * 2) : NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
@@ -173,7 +176,7 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->has_textures = (uint32_t)ps_tex;
     s->n_textures = (uint32_t)ps_tex;
     s->n_samplers = (uint32_t)ps_tex;
-    s->desc_table_sgpr_offset = ps_tex ? 2u : NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    s->desc_table_sgpr_offset = ps_tex ? (uint32_t)(nb * 2) : NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
@@ -234,6 +237,7 @@ static void mock_compile_reset(mock_compile_ctx *c)
     c->force_vs_exports = 1;
     c->force_vs_nbuffers = -1;
     c->force_ps_nbuffers = -1;
+    c->force_vs_inputs = 0;
 }
 
 /* ---- Mock Submit IO ---------------------------------------------------------------------------------------------- */
@@ -507,17 +511,27 @@ static void test_compiler_hook(void)
           "G2 hook accepts textured PS (1 texture + 1 sampler + 4 user SGPRs)");
     if (out.isa) nvmtl_g1_runtime_compiled_shader_free(&out);
 
-    /* n_buffers > 1 rejected. */
+    /* n_buffers 0..8 accepted; > 8 rejected (Wave 10 W10-NM1 multi-buffer). */
     mock_compile_reset(&mc);
-    mc.force_n_buffers = 2;
     mc.force_vs_nbuffers = 2;
     mc.force_ps_nbuffers = 2;
     mock_compile_ctx mc_nb = mc;
     nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc_nb);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("vs", NULLARC_AIR_NIR_STAGE_VERTEX, &out) == 0,
+          "G2 hook accepts VS n_buffers=2");
+    if (out.isa) nvmtl_g1_runtime_compiled_shader_free(&out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == 0,
+          "G2 hook accepts PS n_buffers=2");
+    if (out.isa) nvmtl_g1_runtime_compiled_shader_free(&out);
+    mock_compile_reset(&mc);
+    mc.force_vs_nbuffers = 9;
+    mc.force_ps_nbuffers = 9;
+    mock_compile_ctx mc_nb9 = mc;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc_nb9);
     CHECK(nvmtl_g2_runtime_compile_graphics_air("vs", NULLARC_AIR_NIR_STAGE_VERTEX, &out) == -1,
-          "G2 hook rejects VS n_buffers > 1");
+          "G2 hook rejects VS n_buffers > 8");
     CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1,
-          "G2 hook rejects PS n_buffers > 1");
+          "G2 hook rejects PS n_buffers > 8");
 
     /* VS attr-ring export requires buffer + 6 user SGPRs. */
     mock_compile_reset(&mc);
@@ -721,9 +735,15 @@ static void rig_fill_io(test_rig *r)
     r->io.fence_seq = 0ull;
 }
 
-static uint32_t color_bpp_for_fmt(uint32_t fmt)
+static uint32_t g2_test_f32_bits(float f)
 {
-    switch (fmt) {
+    uint32_t v = 0u;
+    memcpy(&v, &f, sizeof v);
+    return v;
+}
+
+static uint32_t color_bpp_for_fmt(uint32_t fmt)
+{    switch (fmt) {
     case NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT: return 8u;
     case NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT: return 16u;
     default: return 4u;
@@ -4298,6 +4318,200 @@ static void test_air_nir_bridge_real_dylib(void)
     printf("G2_BRIDGE_REAL_DYLIB checks=%d failed=%d\n", g_pass - pass_before, g_fail - fail_before);
 }
 
+
+/* ---- Wave 10 W10-NM1: multi-pipeline / dynamic state / multi-slot / vertex descriptor tests ---------------------- */
+
+static void vdesc_pipe_init(nvmtl_g2_runtime_pipeline *pd, uint32_t fmt, uint32_t attr1_fmt, uint32_t stride,
+                            uint32_t attr1_off)
+{
+    memset(pd, 0, sizeof *pd);
+    pd->color_attachment_count = 1u;
+    pd->sample_count = 1u;
+    pd->color_pixel_format[0] = fmt;
+    pd->color_write_mask[0] = 0xFu;
+    pd->has_vertex_descriptor = 1;
+    pd->vertex_attr_count = 2u;
+    pd->vertex_attrs[0].attribute_index = 0u; pd->vertex_attrs[0].buffer_index = 0u;
+    pd->vertex_attrs[0].format = NVMTL_G2_MTL_VFMT_FLOAT3; pd->vertex_attrs[0].offset = 0u;
+    pd->vertex_attrs[1].attribute_index = 1u; pd->vertex_attrs[1].buffer_index = 0u;
+    pd->vertex_attrs[1].format = attr1_fmt; pd->vertex_attrs[1].offset = attr1_off;
+    pd->vertex_layout_count = 1u;
+    pd->vertex_layouts[0].present = 1u;
+    pd->vertex_layouts[0].stride_bytes = stride;
+    pd->vertex_layouts[0].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+    pd->vertex_layouts[0].step_rate = 1u;
+}
+
+static void scene_opts_vdesc(scene_opts *o, const nvmtl_g2_runtime_pipeline *pd)
+{
+    scene_opts_defaults(o);
+    o->with_vbo = 1;
+    o->vbo_stride = 16u;
+    o->vbo_size = 4096ull;
+    o->set_pipe = 1;
+    o->pipe = *pd;
+}
+
+static void test_multi_pipeline_state_switch(void)
+{
+    test_rig r;
+    scene_opts o;
+    nvmtl_g2_runtime_stats st;
+    uint32_t v = 0u;
+
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+
+    nvmtl_g2_viewport_t vp1 = { 0.0f, 0.0f, 32.0f, 64.0f, 0.0f, 1.0f };
+    nvmtl_g2_scissor_t sc1 = { 0u, 0u, 32u, 64u };
+    nvmtl_g2_runtime_capture_set_viewport(r.cap, &vp1);
+    nvmtl_g2_runtime_capture_set_scissor(r.cap, &sc1);
+    nvmtl_g2_runtime_capture_set_cull_mode(r.cap, NVMTL_G2_MTL_CULL_NONE);
+    nvmtl_g2_runtime_draw_desc d1;
+    memset(&d1, 0, sizeof d1);
+    d1.mtl_prim_type = NVMTL_G2_MTL_PRIM_TRIANGLE; d1.instance_count = 1u; d1.vertex_count = 3u;
+    nvmtl_g2_runtime_capture_record_draw(r.cap, &d1);
+
+    nvmtl_g2_runtime_pipeline pdb;
+    memset(&pdb, 0, sizeof pdb);
+    pdb.color_attachment_count = 1u; pdb.sample_count = 1u;
+    pdb.color_pixel_format[0] = o.color_fmt0; pdb.color_write_mask[0] = 0xFu;
+    pdb.color_blending_enabled[0] = 1u; pdb.color_src_rgb[0] = 1u; pdb.color_dst_rgb[0] = 5u;
+    pdb.color_src_alpha[0] = 1u; pdb.color_dst_alpha[0] = 5u;
+    nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pdb, "vs_b", "ps_b");
+    nvmtl_g2_viewport_t vp2 = { 0.0f, 0.0f, 64.0f, 32.0f, 0.0f, 1.0f };
+    nvmtl_g2_scissor_t sc2 = { 0u, 0u, 64u, 32u };
+    nvmtl_g2_runtime_capture_set_viewport(r.cap, &vp2);
+    nvmtl_g2_runtime_capture_set_scissor(r.cap, &sc2);
+    nvmtl_g2_runtime_capture_set_cull_mode(r.cap, NVMTL_G2_MTL_CULL_BACK);
+    nvmtl_g2_runtime_capture_set_front_facing_winding(r.cap, NVMTL_G2_MTL_WINDING_CCW);
+    nvmtl_g2_runtime_draw_desc d2;
+    memset(&d2, 0, sizeof d2);
+    d2.mtl_prim_type = NVMTL_G2_MTL_PRIM_TRIANGLE; d2.instance_count = 1u; d2.vertex_count = 3u;
+    nvmtl_g2_runtime_capture_record_draw(r.cap, &d2);
+
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "multi-pipeline failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.res.draws_emitted == 2u, "multi-pipeline pass encodes 2 draws");
+    CHECK(r.res.pipeline_switches == 1u && r.res.state_switches >= 1u, "pipeline/state switch counters");
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_pipeline_switches == 1ull && st.g2_state_switches >= 1ull, "telemetry switch counters");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028814_PA_SU_SC_MODE_CNTL, &v) == 0 &&
+          (v & NVMTL_G2_S_028814_CULL_BACK(1u)) != 0u, "last PA_SU_SC_MODE_CNTL reflects switched cull mode");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02843C_PA_CL_VPORT_XSCALE, &v) == 0 &&
+          v == g2_test_f32_bits(32.0f), "last viewport XSCALE reflects switched viewport");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+}
+
+static void test_multi_slot_buffers(void)
+{
+    test_rig r;
+    scene_opts o;
+    uint32_t v = 0u;
+    const uint64_t vb1 = T_VBO_VA + 0x1000ull, fb1 = T_FBO_VA + 0x1000ull;
+
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_vs_nbuffers = 2;
+    r.mc.force_ps_nbuffers = 2;
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, vb1, T_VBO_VA_A + 0x1000ull, T_NATIVE_VB, 4096ull, 0ull, 16u);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 1u, fb1, T_FBO_VA_A + 0x1000ull, T_NATIVE_FB, 256ull, 0ull);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "multi-slot failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0, "multi-slot buffers encode");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 0u, &v) == 0 &&
+          v == (uint32_t)(T_VBO_VA & 0xFFFFFFFFull), "USER_DATA_GS[0] = buffer0 lo");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 8u, &v) == 0 &&
+          v == (uint32_t)(vb1 & 0xFFFFFFFFull), "USER_DATA_GS[2] = buffer1 lo");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 8u, &v) == 0 &&
+          v == (uint32_t)(fb1 & 0xFFFFFFFFull), "USER_DATA_PS[2] = fragment buffer1 lo");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* A bound slot outside the shader's declared n_buffers fails closed. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_vs_nbuffers = 2;
+    r.mc.force_ps_nbuffers = 2;
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 2u, vb1, T_VBO_VA_A, T_NATIVE_VB, 4096ull, 0ull, 16u);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 &&
+          r.m.submit_calls == 0 && r.m.register_calls == 0, "slot beyond declared n_buffers fails closed");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+}
+
+static void test_vertex_descriptor_stage_in(void)
+{
+    test_rig r;
+    scene_opts o;
+    nvmtl_g2_runtime_pipeline pd;
+    uint32_t v = 0u;
+    uint8_t *aux = (uint8_t *)calloc(2048u, 1u);
+    if (!aux) { CHECK(0, "aux alloc"); return; }
+    vdesc_pipe_init(&pd, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED, 16u, 12u);
+    scene_opts_vdesc(&o, &pd);
+    rig_init(&r);
+    rig_begin(&r, &o);
+    r.mc.force_vs_nbuffers = 0;
+    r.mc.force_vs_inputs = 2;
+    r.mc.force_vs_exports = 1;
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 2048u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "vdesc failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.res.draws_emitted == 1u, "vertex descriptor stage_in encodes");
+    CHECK(r.res.aux_bytes_written >= NVMTL_G2_RUNTIME_VIN_TABLE_BYTES, "vertex input table staged");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 0u, &v) == 0 &&
+          v == (uint32_t)(T_ATTR_RING_VA & 0xFFFFFFFFull), "USER_DATA_GS[0] = attribute-ring V# lo");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 16u, &v) == 0 &&
+          v == (uint32_t)(T_AUX_VA & 0xFFFFFFFFull), "USER_DATA_GS[4] = vertex input table lo");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 24u, &v) == 0 &&
+          v == (uint32_t)(T_VBO_VA & 0xFFFFFFFFull), "USER_DATA_GS[6] = first inline V# base lo");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u, NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 40u, &v) == 0 &&
+          v == (uint32_t)((T_VBO_VA + 12ull) & 0xFFFFFFFFull), "second V# base includes attribute offset");
+    uint64_t e0va = 0ull, e1va = 0ull; uint32_t e0stride = 0u, e1stride = 0u, e1off = 0u;
+    memcpy(&e0va, aux + 0u, 8u); memcpy(&e0stride, aux + 8u, 4u);
+    memcpy(&e1va, aux + 16u, 8u); memcpy(&e1stride, aux + 24u, 4u); memcpy(&e1off, aux + 28u, 4u);
+    CHECK(e0va == T_VBO_VA && e0stride == 16u && e1va == T_VBO_VA && e1stride == 16u && e1off == 12u,
+          "vertex input table entries carry buffer VA / stride / attribute offset");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Unsupported format / bad stride / OOB attribute offset fail closed. */
+    nvmtl_g2_runtime_pipeline badp;
+    scene_opts bo;
+    vdesc_pipe_init(&badp, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 27u /* Half4 */, 16u, 12u);
+    scene_opts_vdesc(&bo, &badp);
+    expect_scene_fail(&bo, NVMTL_G2_FB_UNSUPPORTED_STATE, "vertex descriptor unsupported format rejected");
+
+    vdesc_pipe_init(&badp, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED, 8u, 12u);
+    scene_opts_vdesc(&bo, &badp);
+    expect_scene_fail(&bo, NVMTL_G2_FB_UNSUPPORTED_STATE, "vertex descriptor stride too small rejected");
+
+    vdesc_pipe_init(&badp, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED, 16u, 20u);
+    scene_opts_vdesc(&bo, &badp);
+    expect_scene_fail(&bo, NVMTL_G2_FB_UNSUPPORTED_STATE, "vertex descriptor attribute offset OOB rejected");
+    free(aux);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -4326,6 +4540,9 @@ int main(void)
     test_p10_3b_texture_binding();
     test_p10_3b_msaa4x_resolve();
     test_p10_3b_clear_actions();
+    test_multi_pipeline_state_switch();
+    test_multi_slot_buffers();
+    test_vertex_descriptor_stage_in();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

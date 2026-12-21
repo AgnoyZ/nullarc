@@ -622,6 +622,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "test-native-render-g2-probe",
                 "test-native-render-g2-runtime",
                 "test-metal-native-render-g2-probe",
+                "test-wave10-nm1-g2-vdesc",
                 "test-native-render-p10-3b",
             ),
             description="Native Render G2 graphics pipeline, probe, runtime & P10-3b closure/multipass/present suites",

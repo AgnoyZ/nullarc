@@ -215,6 +215,98 @@ static int g2_spi_ps_input_valid(uint32_t v)
     return 1;
 }
 
+/* Wave 10 W10-NM1 helpers: V# format element size and per-stage buffer count/VA resolution. */
+static uint32_t g2_vbo_elem_bytes(nvmtl_g2_vbo_format_t fmt)
+{
+    switch (fmt) {
+    case NVMTL_G2_VBO_FMT_RAW_R32F:          return 4u;
+    case NVMTL_G2_VBO_FMT_R32G32_FLOAT:      return 8u;
+    case NVMTL_G2_VBO_FMT_R32G32B32_FLOAT:   return 12u;
+    case NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT: return 16u;
+    case NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM:    return 4u;
+    case NVMTL_G2_VBO_FMT_R16G16_UINT:       return 4u;
+    case NVMTL_G2_VBO_FMT_R32_UINT:          return 4u;
+    case NVMTL_G2_VBO_FMT_R32_SINT:          return 4u;
+    default:                                 return 0u;
+    }
+}
+
+static uint32_t g2_stage_buffer_count(uint32_t n_buffers, uint64_t legacy_ubo_va)
+{
+    if (n_buffers > 0u) return n_buffers;
+    return (legacy_ubo_va != 0ull) ? 1u : 0u;
+}
+
+static uint64_t g2_stage_buffer_va(uint32_t n_buffers, const uint64_t *vas, uint64_t legacy_ubo_va, uint32_t idx)
+{
+    if (n_buffers > 0u) return (idx < n_buffers) ? vas[idx] : 0ull;
+    return (idx == 0u) ? legacy_ubo_va : 0ull;
+}
+
+static int g2_step_valid(uint32_t step, uint32_t rate)
+{
+    if (step == (uint32_t)NVMTL_G2_VSTEP_PER_VERTEX) return rate == 1u;
+    if (step == (uint32_t)NVMTL_G2_VSTEP_PER_INSTANCE) return rate == 1u;
+    return 0;
+}
+
+static uint32_t g2_validate_state_values(const nvmtl_g2_pass_desc_t *pass,
+                                         const nvmtl_g2_draw_state_t *st,
+                                         uint32_t ref_w, uint32_t ref_h,
+                                         int needs_depth, int needs_stencil)
+{
+    uint32_t rej = NVMTL_G2_REJECT_NONE;
+    if (!st) return NVMTL_G2_REJECT_NULL_PASS;
+    if (!isfinite(st->viewport.x) || !isfinite(st->viewport.y) ||
+        !isfinite(st->viewport.width) || !isfinite(st->viewport.height) ||
+        !isfinite(st->viewport.min_depth) || !isfinite(st->viewport.max_depth) ||
+        st->viewport.width <= 0.0f || st->viewport.height <= 0.0f ||
+        st->viewport.min_depth < 0.0f || st->viewport.max_depth > 1.0f ||
+        st->viewport.min_depth > st->viewport.max_depth)
+        rej |= NVMTL_G2_REJECT_VIEWPORT_SCISSOR;
+    if (st->has_scissor) {
+        if (ref_w == 0u || ref_h == 0u || st->scissor.width == 0u || st->scissor.height == 0u ||
+            (uint64_t)st->scissor.x + (uint64_t)st->scissor.width > (uint64_t)ref_w ||
+            (uint64_t)st->scissor.y + (uint64_t)st->scissor.height > (uint64_t)ref_h)
+            rej |= NVMTL_G2_REJECT_VIEWPORT_SCISSOR;
+    }
+    if (st->raster.cull_mode != NVMTL_G2_CULL_NONE &&
+        st->raster.cull_mode != NVMTL_G2_CULL_FRONT &&
+        st->raster.cull_mode != NVMTL_G2_CULL_BACK)
+        rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+    if (st->raster.front_face != NVMTL_G2_FRONT_FACE_CCW &&
+        st->raster.front_face != NVMTL_G2_FRONT_FACE_CW)
+        rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+    const nvmtl_g2_depth_stencil_state_t *ds = &st->depth_stencil;
+    if ((ds->depth_test_enable || ds->depth_write_enable) && !needs_depth)
+        rej |= NVMTL_G2_REJECT_DEPTH_STATE;
+    if (ds->stencil_test_enable && !needs_stencil)
+        rej |= NVMTL_G2_REJECT_DEPTH_STATE;
+    if (!g2_is_valid_compare_op(ds->depth_compare_op))
+        rej |= NVMTL_G2_REJECT_DEPTH_STATE;
+    if (ds->stencil_test_enable) {
+        if (!g2_is_valid_compare_op(ds->front_stencil.compare_op) ||
+            !g2_is_valid_stencil_op(ds->front_stencil.fail_op) ||
+            !g2_is_valid_stencil_op(ds->front_stencil.depth_fail_op) ||
+            !g2_is_valid_stencil_op(ds->front_stencil.pass_op))
+            rej |= NVMTL_G2_REJECT_DEPTH_STATE;
+        if (ds->backface_stencil_enable) {
+            if (!g2_is_valid_compare_op(ds->back_stencil.compare_op) ||
+                !g2_is_valid_stencil_op(ds->back_stencil.fail_op) ||
+                !g2_is_valid_stencil_op(ds->back_stencil.depth_fail_op) ||
+                !g2_is_valid_stencil_op(ds->back_stencil.pass_op))
+                rej |= NVMTL_G2_REJECT_DEPTH_STATE;
+        }
+    }
+    for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
+        if (i < pass->color_target_count) {
+            if (!g2_is_valid_blend_mode(st->blend[i])) rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+            if ((st->write_mask[i] & ~0x0Fu) != 0u) rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+        }
+    }
+    return rej;
+}
+
 /* ---- Public Utility Functions ------------------------------------------------------------------------------------ */
 
 const char *nvmtl_g2_status_name(nvmtl_g2_status_t st)
@@ -259,11 +351,13 @@ nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, ui
                        NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
                        NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_Z) |
                        NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_W);
+    uint32_t elem_bytes = 0u;
 
     switch (vbo->format) {
     case NVMTL_G2_VBO_FMT_RAW_R32F:
         hw_fmt = NVMTL_G2_V_008F0C_FMT_32_FLOAT;
         oob_sel = NVMTL_G2_V_008F0C_OOB_RAW;
+        elem_bytes = 4u;
         break;
     case NVMTL_G2_VBO_FMT_R32G32_FLOAT:
         hw_fmt = NVMTL_G2_V_008F0C_FMT_32_32_FLOAT;
@@ -272,6 +366,7 @@ nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, ui
                   NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
                   NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
                   NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
+        elem_bytes = 8u;
         break;
     case NVMTL_G2_VBO_FMT_R32G32B32_FLOAT:
         hw_fmt = NVMTL_G2_V_008F0C_FMT_32_32_32_FLOAT;
@@ -280,25 +375,60 @@ nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, ui
                   NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
                   NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_Z) |
                   NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
+        elem_bytes = 12u;
         break;
     case NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT:
         hw_fmt = NVMTL_G2_V_008F0C_FMT_32_32_32_32_FLOAT;
         oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
+        elem_bytes = 16u;
         break;
     case NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM:
         hw_fmt = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UNORM;
         oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
+        elem_bytes = 4u;
+        break;
+    case NVMTL_G2_VBO_FMT_R16G16_UINT:
+        hw_fmt = NVMTL_G2_V_008F0C_FMT_16_16_UINT;
+        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
+        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
+                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
+                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
+                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
+        elem_bytes = 4u;
+        break;
+    case NVMTL_G2_VBO_FMT_R32_UINT:
+        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_UINT;
+        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
+        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
+                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_0) |
+                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
+                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
+        elem_bytes = 4u;
+        break;
+    case NVMTL_G2_VBO_FMT_R32_SINT:
+        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_SINT;
+        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
+        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
+                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_0) |
+                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
+                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
+        elem_bytes = 4u;
         break;
     default:
         return NVMTL_G2_ERR_ARG;
     }
+    /* Wave 10 W10-NM1: structured V# strides must hold at least one whole element. */
+    if (vbo->format != NVMTL_G2_VBO_FMT_RAW_R32F && vbo->stride_bytes > 0u &&
+        vbo->stride_bytes < elem_bytes)
+        return NVMTL_G2_ERR_ARG;
 
     /* Matches ac_build_buffer_descriptor(GFX11, ...) in Mesa ac_descriptors.c:820-885. */
+    const uint32_t num_records = (vbo->num_records != 0u) ? vbo->num_records : vbo->size_bytes;
     out_vdesc[0] = (uint32_t)(vbo->gpu_va & 0xFFFFFFFFull);
     out_vdesc[1] = NVMTL_G2_S_008F04_BASE_ADDRESS_HI((uint32_t)(vbo->gpu_va >> 32)) |
                    NVMTL_G2_S_008F04_STRIDE(vbo->stride_bytes) |
                    NVMTL_G2_S_008F04_SWIZZLE_ENABLE_GFX11(0u);
-    out_vdesc[2] = vbo->size_bytes;
+    out_vdesc[2] = num_records;
     out_vdesc[3] = dst_sel |
                    NVMTL_G2_S_008F0C_FORMAT_GFX10(hw_fmt) |
                    NVMTL_G2_S_008F0C_OOB_SELECT(oob_sel);
@@ -538,6 +668,75 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
                 e.reject_mask |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
             if (d->vertex_or_index_count == 0u || d->instance_count == 0u)
                 e.reject_mask |= NVMTL_G2_REJECT_DRAW_LIST;
+
+            /* Wave 10 W10-NM1: per-draw dynamic state snapshot validation. */
+            if (d->has_draw_state) {
+                e.reject_mask |= g2_validate_state_values(pass, &d->state, ref_w, ref_h,
+                                                          e.needs_depth, e.needs_stencil);
+            }
+
+            /* Wave 10 W10-NM1: multi-buffer BDA arrays + optional vertex-input table BDA. */
+            const uint32_t vs_nb = g2_stage_buffer_count(d->vs.n_buffers, d->vs.ubo_va);
+            const uint32_t ps_nb = g2_stage_buffer_count(d->ps.n_buffers, d->ps.ubo_va);
+            if (d->vs.n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS || ps_nb > NVMTL_G2_MAX_BUFFER_SLOTS)
+                e.reject_mask |= NVMTL_G2_REJECT_SHADER_META;
+            for (uint32_t b = 0u; b < vs_nb && b < NVMTL_G2_MAX_BUFFER_SLOTS; b++) {
+                const uint64_t va = g2_stage_buffer_va(d->vs.n_buffers, d->vs.buffer_vas, d->vs.ubo_va, b);
+                if (!g2_is_valid_va(va, 4u)) e.reject_mask |= NVMTL_G2_REJECT_SHADER_META;
+            }
+            for (uint32_t b = 0u; b < ps_nb && b < NVMTL_G2_MAX_BUFFER_SLOTS; b++) {
+                const uint64_t va = g2_stage_buffer_va(d->ps.n_buffers, d->ps.buffer_vas, d->ps.ubo_va, b);
+                if (!g2_is_valid_va(va, 4u)) e.reject_mask |= NVMTL_G2_REJECT_SHADER_META;
+            }
+            if (d->vs.vin_table_va != 0ull && !g2_is_valid_va(d->vs.vin_table_va, 16u))
+                e.reject_mask |= NVMTL_G2_REJECT_SHADER_META;
+
+            /* Wave 10 W10-NM1: bounded MTLVertexDescriptor metadata. */
+            if (d->has_vertex_descriptor) {
+                if (d->vertex_attr_count == 0u || d->vertex_attr_count > NVMTL_G2_MAX_VERTEX_ATTRS ||
+                    d->vertex_attr_count > NVMTL_G2_MAX_VBOS ||
+                    d->vertex_layout_count == 0u || d->vertex_layout_count > NVMTL_G2_MAX_BUFFER_SLOTS) {
+                    e.reject_mask |= NVMTL_G2_REJECT_VBO_DESC;
+                } else {
+                    uint32_t layout_mask = 0u;
+                    for (uint32_t l = 0u; l < d->vertex_layout_count; l++) {
+                        const nvmtl_g2_vertex_layout_t *ly = &d->vertex_layouts[l];
+                        if (ly->buffer_index >= NVMTL_G2_MAX_BUFFER_SLOTS ||
+                            (layout_mask & (1u << ly->buffer_index)) != 0u ||
+                            !g2_step_valid((uint32_t)ly->step_function, ly->step_rate) ||
+                            ly->stride_bytes == 0u || ly->stride_bytes > 0x3FFFu) {
+                            e.reject_mask |= NVMTL_G2_REJECT_VBO_DESC;
+                        }
+                        layout_mask |= (1u << (ly->buffer_index & 31u));
+                    }
+                    uint32_t loc_mask = 0u;
+                    for (uint32_t a = 0u; a < d->vertex_attr_count; a++) {
+                        const nvmtl_g2_vertex_attr_t *at = &d->vertex_attrs[a];
+                        const uint32_t eb = g2_vbo_elem_bytes(at->format);
+                        if (at->location >= 32u || (loc_mask & (1u << at->location)) != 0u ||
+                            at->buffer_index >= NVMTL_G2_MAX_BUFFER_SLOTS || eb == 0u ||
+                            !g2_step_valid((uint32_t)at->step_function, at->step_rate)) {
+                            e.reject_mask |= NVMTL_G2_REJECT_VBO_DESC;
+                            continue;
+                        }
+                        loc_mask |= (1u << at->location);
+                        if ((layout_mask & (1u << at->buffer_index)) == 0u) {
+                            e.reject_mask |= NVMTL_G2_REJECT_VBO_DESC;
+                            continue;
+                        }
+                        const nvmtl_g2_vertex_layout_t *ly = NULL;
+                        for (uint32_t l = 0u; l < d->vertex_layout_count; l++) {
+                            if (d->vertex_layouts[l].buffer_index == at->buffer_index) {
+                                ly = &d->vertex_layouts[l];
+                                break;
+                            }
+                        }
+                        if (!ly || at->offset_bytes >= ly->stride_bytes ||
+                            (uint64_t)at->offset_bytes + (uint64_t)eb > (uint64_t)ly->stride_bytes)
+                            e.reject_mask |= NVMTL_G2_REJECT_VBO_DESC;
+                    }
+                }
+            }
 
             /* VS metadata */
             if (!g2_is_valid_va(d->vs.isa_va, NVMTL_GFX11_ISA_ALIGN) ||
@@ -821,6 +1020,231 @@ static nvmtl_g2_status_t g2_emit_viewport_scissor_raster(nvmtl_gfx11_ib *ib, con
 
     /* PA_CL_VTE_CNTL (R_028818): viewport X/Y/Z scale+offset + 1/W0 format */
     return g2_emit_ctx_reg(ib, NVMTL_R_028818_PA_CL_VTE_CNTL, NVMTL_G2_PA_CL_VTE_CNTL_3D_DEFAULT);
+}
+
+/* ---- Wave 10 W10-NM1: Per-Draw Dynamic State Helpers & Delta Emitter ------------------------------------------- */
+
+static void g2_encode_blend_regs(nvmtl_g2_blend_mode_t blend, uint32_t *out_cb_blend, uint32_t *out_sx_opt);
+
+static void g2_effective_draw_state(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2_draw_t *d,
+                                    nvmtl_g2_draw_state_t *out)
+{
+    memset(out, 0, sizeof *out);
+    if (d->has_draw_state) {
+        *out = d->state;
+        return;
+    }
+    out->viewport = pass->viewport;
+    out->has_scissor = pass->has_scissor;
+    out->scissor = pass->scissor;
+    out->raster = pass->raster;
+    out->depth_stencil = pass->depth_stencil;
+    for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
+        if (i < pass->color_target_count) {
+            out->blend[i] = pass->color_targets[i].blend;
+            out->write_mask[i] = pass->color_targets[i].write_mask;
+        } else {
+            out->blend[i] = NVMTL_G2_BLEND_OPAQUE;
+            out->write_mask[i] = 0u;
+        }
+    }
+}
+
+static void g2_pass_state(const nvmtl_g2_pass_desc_t *pass, nvmtl_g2_draw_state_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->viewport = pass->viewport;
+    out->has_scissor = pass->has_scissor;
+    out->scissor = pass->scissor;
+    out->raster = pass->raster;
+    out->depth_stencil = pass->depth_stencil;
+    for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
+        if (i < pass->color_target_count) {
+            out->blend[i] = pass->color_targets[i].blend;
+            out->write_mask[i] = pass->color_targets[i].write_mask;
+        } else {
+            out->blend[i] = NVMTL_G2_BLEND_OPAQUE;
+            out->write_mask[i] = 0u;
+        }
+    }
+}
+
+static uint32_t g2_calc_sc_mode(const nvmtl_g2_raster_state_t *r)
+{
+    const uint32_t cull_front = (r->cull_mode == NVMTL_G2_CULL_FRONT) ? 1u : 0u;
+    const uint32_t cull_back  = (r->cull_mode == NVMTL_G2_CULL_BACK) ? 1u : 0u;
+    return NVMTL_G2_S_028814_CULL_FRONT(cull_front) |
+           NVMTL_G2_S_028814_CULL_BACK(cull_back) |
+           NVMTL_G2_S_028814_FACE((uint32_t)r->front_face) |
+           NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
+           NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
+           NVMTL_G2_S_028814_PROVOKING_VTX_LAST(r->provoking_vtx_last ? 1u : 0u);
+}
+
+static uint32_t g2_calc_clip_cntl(int depth_clamp_enable)
+{
+    return NVMTL_G2_S_028810_DX_CLIP_SPACE_DEF(1u) |
+           NVMTL_G2_S_028810_DX_LINEAR_ATTR_CLIP_ENA(1u) |
+           NVMTL_G2_S_028810_ZCLIP_NEAR_DISABLE(depth_clamp_enable ? 1u : 0u) |
+           NVMTL_G2_S_028810_ZCLIP_FAR_DISABLE(depth_clamp_enable ? 1u : 0u);
+}
+
+static uint32_t g2_calc_db_depth_ctrl(const nvmtl_g2_depth_stencil_state_t *ds)
+{
+    const nvmtl_g2_stencil_face_t *sf = &ds->front_stencil;
+    const nvmtl_g2_stencil_face_t *sb = ds->backface_stencil_enable ? &ds->back_stencil : &ds->front_stencil;
+    return NVMTL_G2_S_028800_STENCIL_ENABLE(ds->stencil_test_enable ? 1u : 0u) |
+           NVMTL_G2_S_028800_Z_ENABLE(ds->depth_test_enable ? 1u : 0u) |
+           NVMTL_G2_S_028800_Z_WRITE_ENABLE((ds->depth_test_enable && ds->depth_write_enable) ? 1u : 0u) |
+           NVMTL_G2_S_028800_ZFUNC((uint32_t)ds->depth_compare_op) |
+           NVMTL_G2_S_028800_BACKFACE_ENABLE(ds->backface_stencil_enable ? 1u : 0u) |
+           NVMTL_G2_S_028800_STENCILFUNC(ds->stencil_test_enable ? (uint32_t)sf->compare_op : 0u) |
+           NVMTL_G2_S_028800_STENCILFUNC_BF(ds->stencil_test_enable ? (uint32_t)sb->compare_op : 0u);
+}
+
+static void g2_calc_stencil_seq(const nvmtl_g2_depth_stencil_state_t *ds, uint32_t out[3])
+{
+    const nvmtl_g2_stencil_face_t *sf = &ds->front_stencil;
+    const nvmtl_g2_stencil_face_t *sb = ds->backface_stencil_enable ? &ds->back_stencil : &ds->front_stencil;
+    out[0] = ds->stencil_test_enable
+        ? (NVMTL_G2_S_02842C_STENCILFAIL((uint32_t)sf->fail_op) |
+           NVMTL_G2_S_02842C_STENCILZPASS((uint32_t)sf->pass_op) |
+           NVMTL_G2_S_02842C_STENCILZFAIL((uint32_t)sf->depth_fail_op) |
+           NVMTL_G2_S_02842C_STENCILFAIL_BF((uint32_t)sb->fail_op) |
+           NVMTL_G2_S_02842C_STENCILZPASS_BF((uint32_t)sb->pass_op) |
+           NVMTL_G2_S_02842C_STENCILZFAIL_BF((uint32_t)sb->depth_fail_op))
+        : 0u;
+    out[1] = NVMTL_G2_S_028430_STENCILTESTVAL(sf->reference) |
+             NVMTL_G2_S_028430_STENCILMASK(sf->read_mask) |
+             NVMTL_G2_S_028430_STENCILWRITEMASK(sf->write_mask) |
+             NVMTL_G2_S_028430_STENCILOPVAL(1u);
+    out[2] = NVMTL_G2_S_028430_STENCILTESTVAL(sb->reference) |
+             NVMTL_G2_S_028430_STENCILMASK(sb->read_mask) |
+             NVMTL_G2_S_028430_STENCILWRITEMASK(sb->write_mask) |
+             NVMTL_G2_S_028430_STENCILOPVAL(1u);
+}
+
+static void g2_calc_blend_group(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2_draw_state_t *st,
+                                uint32_t *out_target_mask, uint32_t cb_blend[4], uint32_t sx_opt[4])
+{
+    uint32_t tm = 0u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        if (i < pass->color_target_count) {
+            const uint32_t mask4 = (st->write_mask[i] == 0u) ? 0xFu : ((uint32_t)st->write_mask[i] & 0xFu);
+            tm |= (mask4 << (i * 4u));
+            g2_encode_blend_regs(st->blend[i], &cb_blend[i], &sx_opt[i]);
+        } else {
+            g2_encode_blend_regs(NVMTL_G2_BLEND_OPAQUE, &cb_blend[i], &sx_opt[i]);
+        }
+    }
+    *out_target_mask = tm;
+}
+
+static nvmtl_g2_status_t g2_emit_state_delta(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
+                                             const nvmtl_g2_draw_state_t *cur,
+                                             const nvmtl_g2_draw_state_t *nxt)
+{
+    nvmtl_g2_status_t st;
+    const uint32_t rt_w = (pass->color_target_count > 0u) ? pass->color_targets[0].width : pass->depth_target.width;
+    const uint32_t rt_h = (pass->color_target_count > 0u) ? pass->color_targets[0].height : pass->depth_target.height;
+    const int depth_active = (pass->depth_target.format != NVMTL_G2_DEPTH_FMT_NONE);
+
+    if (memcmp(&cur->viewport, &nxt->viewport, sizeof cur->viewport) != 0) {
+        const uint32_t zrange[2] = {
+            g2_f32_to_u32(nxt->viewport.min_depth),
+            g2_f32_to_u32(nxt->viewport.max_depth),
+        };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0, zrange, 2u)) != NVMTL_G2_OK)
+            return st;
+        const float half_w = 0.5f * nxt->viewport.width;
+        const float half_h = 0.5f * nxt->viewport.height;
+        const float z_scale = nxt->viewport.max_depth - nxt->viewport.min_depth;
+        const uint32_t vp_xform[6] = {
+            g2_f32_to_u32(half_w),
+            g2_f32_to_u32(nxt->viewport.x + half_w),
+            g2_f32_to_u32(half_h),
+            g2_f32_to_u32(nxt->viewport.y + half_h),
+            g2_f32_to_u32(z_scale),
+            g2_f32_to_u32(nxt->viewport.min_depth),
+        };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_02843C_PA_CL_VPORT_XSCALE, vp_xform, 6u)) != NVMTL_G2_OK)
+            return st;
+    }
+
+    if (cur->has_scissor != nxt->has_scissor ||
+        (nxt->has_scissor && memcmp(&cur->scissor, &nxt->scissor, sizeof cur->scissor) != 0)) {
+        const uint32_t sc_x0 = nxt->has_scissor ? nxt->scissor.x : 0u;
+        const uint32_t sc_y0 = nxt->has_scissor ? nxt->scissor.y : 0u;
+        const uint32_t sc_x1 = nxt->has_scissor ? (nxt->scissor.x + nxt->scissor.width) : rt_w;
+        const uint32_t sc_y1 = nxt->has_scissor ? (nxt->scissor.y + nxt->scissor.height) : rt_h;
+        const uint32_t sc_pair[2] = { NVMTL_G2_SCISSOR_TL(sc_x0, sc_y0), NVMTL_G2_SCISSOR_BR(sc_x1, sc_y1) };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028204_PA_SC_WINDOW_SCISSOR_TL, sc_pair, 2u)) != NVMTL_G2_OK)
+            return st;
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL, sc_pair, 2u)) != NVMTL_G2_OK)
+            return st;
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028250_PA_SC_VPORT_SCISSOR_0_TL, sc_pair, 2u)) != NVMTL_G2_OK)
+            return st;
+    }
+
+    const uint32_t sc_mode_cur = g2_calc_sc_mode(&cur->raster);
+    const uint32_t sc_mode_nxt = g2_calc_sc_mode(&nxt->raster);
+    if (sc_mode_cur != sc_mode_nxt) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028814_PA_SU_SC_MODE_CNTL, sc_mode_nxt)) != NVMTL_G2_OK)
+            return st;
+    }
+
+    if (cur->depth_stencil.depth_clamp_enable != nxt->depth_stencil.depth_clamp_enable) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028810_PA_CL_CLIP_CNTL,
+                                  g2_calc_clip_cntl(nxt->depth_stencil.depth_clamp_enable))) != NVMTL_G2_OK)
+            return st;
+    }
+
+    if (depth_active) {
+        const uint32_t dbc_cur = g2_calc_db_depth_ctrl(&cur->depth_stencil);
+        const uint32_t dbc_nxt = g2_calc_db_depth_ctrl(&nxt->depth_stencil);
+        if (dbc_cur != dbc_nxt) {
+            if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028800_DB_DEPTH_CONTROL, dbc_nxt)) != NVMTL_G2_OK)
+                return st;
+        }
+        uint32_t s_cur[3], s_nxt[3];
+        g2_calc_stencil_seq(&cur->depth_stencil, s_cur);
+        g2_calc_stencil_seq(&nxt->depth_stencil, s_nxt);
+        if (s_cur[0] != s_nxt[0]) {
+            if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02842C_DB_STENCIL_CONTROL, s_nxt[0])) != NVMTL_G2_OK)
+                return st;
+        }
+        if (s_cur[1] != s_nxt[1]) {
+            if ((st = g2_emit_ctx_reg(ib, NVMTL_G2_R_028430_DB_STENCILREFMASK, s_nxt[1])) != NVMTL_G2_OK)
+                return st;
+        }
+        if (s_cur[2] != s_nxt[2]) {
+            if ((st = g2_emit_ctx_reg(ib, NVMTL_G2_R_028434_DB_STENCILREFMASK_BF, s_nxt[2])) != NVMTL_G2_OK)
+                return st;
+        }
+    }
+
+    uint32_t tm_cur = 0u, tm_nxt = 0u;
+    uint32_t cb_cur[4], sx_cur[4], cb_nxt[4], sx_nxt[4];
+    g2_calc_blend_group(pass, cur, &tm_cur, cb_cur, sx_cur);
+    g2_calc_blend_group(pass, nxt, &tm_nxt, cb_nxt, sx_nxt);
+    if (tm_cur != tm_nxt || memcmp(cb_cur, cb_nxt, sizeof cb_cur) != 0 ||
+        memcmp(sx_cur, sx_nxt, sizeof sx_cur) != 0) {
+        if (tm_cur != tm_nxt) {
+            if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028238_CB_TARGET_MASK, tm_nxt)) != NVMTL_G2_OK)
+                return st;
+        }
+        if (memcmp(cb_cur, cb_nxt, sizeof cb_cur) != 0) {
+            if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_G2_CB_BLEND_CONTROL(0u), cb_nxt,
+                                          NVMTL_G2_MAX_COLOR_TARGETS)) != NVMTL_G2_OK)
+                return st;
+        }
+        if (memcmp(sx_cur, sx_nxt, sizeof sx_cur) != 0) {
+            if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_G2_SX_MRT_BLEND_OPT(0u), sx_nxt,
+                                          NVMTL_G2_MAX_COLOR_TARGETS)) != NVMTL_G2_OK)
+                return st;
+        }
+    }
+    return NVMTL_G2_OK;
 }
 
 static void g2_encode_blend_regs(nvmtl_g2_blend_mode_t blend, uint32_t *out_cb_blend, uint32_t *out_sx_opt)
@@ -1115,45 +1539,76 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
     return g2_emit_ctx_reg_seq(ib, NVMTL_R_02842C_DB_STENCIL_CONTROL, stencil_seq, 3u);
 }
 
+static uint32_t g2_calc_db_shader_control(const nvmtl_g2_ps_desc_t *ps)
+{
+    uint32_t db_sh_ctrl = ps->db_shader_control;
+    if (db_sh_ctrl == 0u) {
+        db_sh_ctrl = NVMTL_G2_S_02880C_Z_ORDER(ps->exports_depth ? NVMTL_G2_V_02880C_LATE_Z
+                                                                 : NVMTL_G2_V_02880C_EARLY_Z_THEN_LATE_Z);
+    }
+    if (ps->has_discard)
+        db_sh_ctrl |= NVMTL_G2_S_02880C_KILL_ENABLE(1u);
+    if (ps->exports_depth)
+        db_sh_ctrl |= NVMTL_G2_S_02880C_Z_EXPORT_ENABLE(1u);
+    return db_sh_ctrl;
+}
+
 static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
-                                      const nvmtl_g2_draw_t *d)
+                                      const nvmtl_g2_draw_t *d, const nvmtl_g2_draw_t *prev)
 {
     nvmtl_g2_status_t st;
+    const int first = (prev == NULL);
+    const int legacy_full = (!first && !d->has_draw_state && !prev->has_draw_state);
+    const int emit_all = first || legacy_full;
 
     /* 1. NGG-VS (HW GS/ES stage — never legacy VS 0xB120 on GFX11) */
-    const uint32_t pgm_es[2] = {
-        (uint32_t)(d->vs.isa_va >> 8),
-        (uint32_t)((d->vs.isa_va >> 40) & 0xFFu),
-    };
-    if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B320_SPI_SHADER_PGM_LO_ES, pgm_es, 2u)) != NVMTL_G2_OK) return st;
-    const uint32_t gs_rsrc12[2] = { d->vs.rsrc1, d->vs.rsrc2 };
-    if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B228_SPI_SHADER_PGM_RSRC1_GS, gs_rsrc12, 2u)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, d->vs.rsrc3)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B204_SPI_SHADER_PGM_RSRC4_GS, d->vs.rsrc4)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B200_SPI_SHADER_PGM_CHKSUM_GS, 0u)) != NVMTL_G2_OK) return st;
+    const int vs_prog_changed = emit_all ||
+        prev->vs.isa_va != d->vs.isa_va ||
+        prev->vs.rsrc1 != d->vs.rsrc1 || prev->vs.rsrc2 != d->vs.rsrc2 ||
+        prev->vs.rsrc3 != d->vs.rsrc3 || prev->vs.rsrc4 != d->vs.rsrc4;
+    if (vs_prog_changed) {
+        const uint32_t pgm_es[2] = {
+            (uint32_t)(d->vs.isa_va >> 8),
+            (uint32_t)((d->vs.isa_va >> 40) & 0xFFu),
+        };
+        if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B320_SPI_SHADER_PGM_LO_ES, pgm_es, 2u)) != NVMTL_G2_OK) return st;
+        const uint32_t gs_rsrc12[2] = { d->vs.rsrc1, d->vs.rsrc2 };
+        if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B228_SPI_SHADER_PGM_RSRC1_GS, gs_rsrc12, 2u)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, d->vs.rsrc3)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B204_SPI_SHADER_PGM_RSRC4_GS, d->vs.rsrc4)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B200_SPI_SHADER_PGM_CHKSUM_GS, 0u)) != NVMTL_G2_OK) return st;
+    }
 
-    /* VS user SGPR layout (GFX11 G2 ABI):
-     *   [0..1]: VS UBO BDA (lo, hi)
-     *   [2..5]: Attribute-ring V# (if vs_param_exports > 0) OR inline VBO0 V# (if vbo_count == 1 && vbo_table_va == 0)
-     *   [6..9]: Inline VBO0 V# (if attr ring occupies [2..5] and vbo_count == 1 && vbo_table_va == 0)
-     *           OR VBO table BDA (lo, hi) when vbo_table_va != 0
-     *   [10..11]: base_vertex, first_instance (when room remains in <=16 user SGPRs) */
+    /* VS user SGPR layout (GFX11 G2 ABI, Wave 10 W10-NM1 multi-buffer extension):
+     *   [0..2*N-1]: N buffer BDAs (legacy N=1 -> [0..1])
+     *   [2*N..2*N+3]: Attribute-ring V# (if vs_param_exports > 0)
+     *   [next..+1]: Vertex-input table BDA (if vin_table_va != 0)
+     *   [next..]: Inline VBO V#s or VBO table BDA (if vbo_count > 0)
+     *   [last 2]: base_vertex, first_instance (when room remains in <=16 user SGPRs) */
     uint32_t vs_ud[NVMTL_GFX11_MAX_USER_SGPRS];
     memset(vs_ud, 0, sizeof vs_ud);
     uint32_t vs_ud_n = 0u;
-    if (d->vs.ubo_va != 0ull) {
-        vs_ud[0] = (uint32_t)(d->vs.ubo_va & 0xFFFFFFFFull);
-        vs_ud[1] = (uint32_t)(d->vs.ubo_va >> 32);
-        vs_ud_n = 2u;
+    const uint32_t vs_nb = g2_stage_buffer_count(d->vs.n_buffers, d->vs.ubo_va);
+    for (uint32_t b = 0u; b < vs_nb && vs_ud_n + 2u <= NVMTL_GFX11_MAX_USER_SGPRS; b++) {
+        const uint64_t va = g2_stage_buffer_va(d->vs.n_buffers, d->vs.buffer_vas, d->vs.ubo_va, b);
+        if (va == 0ull) return NVMTL_G2_ERR_ARG;
+        vs_ud[vs_ud_n++] = (uint32_t)(va & 0xFFFFFFFFull);
+        vs_ud[vs_ud_n++] = (uint32_t)(va >> 32);
     }
     if (d->vs.vs_param_exports > 0u) {
         uint32_t attr_v[4];
         if ((st = nvmtl_g2_build_attr_ring_vdesc(pass->attr_ring_va, pass->attr_ring_bytes,
                                                  d->vs.vs_param_exports, attr_v)) != NVMTL_G2_OK)
             return st;
-        const uint32_t off = (vs_ud_n < 2u) ? 2u : vs_ud_n;
+        const uint32_t off = 2u * vs_nb;
+        if (off + 4u > NVMTL_GFX11_MAX_USER_SGPRS) return NVMTL_G2_ERR_ARG;
         memcpy(&vs_ud[off], attr_v, sizeof attr_v);
         vs_ud_n = off + 4u;
+    }
+    if (d->vs.vin_table_va != 0ull) {
+        if (vs_ud_n + 2u > NVMTL_GFX11_MAX_USER_SGPRS) return NVMTL_G2_ERR_ARG;
+        vs_ud[vs_ud_n++] = (uint32_t)(d->vs.vin_table_va & 0xFFFFFFFFull);
+        vs_ud[vs_ud_n++] = (uint32_t)(d->vs.vin_table_va >> 32);
     }
     if (d->vbo_count > 0u) {
         if (d->vbo_table_va != 0ull) {
@@ -1162,7 +1617,7 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
                 vs_ud[vs_ud_n++] = (uint32_t)(d->vbo_table_va >> 32);
             }
         } else {
-            /* Emit up to two inline 4-dword V# descriptors directly into VS user SGPRs. */
+            /* Emit inline 4-dword V# descriptors directly into VS user SGPRs. */
             const uint32_t inline_max = (NVMTL_GFX11_MAX_USER_SGPRS - vs_ud_n) / 4u;
             const uint32_t n_inline = (d->vbo_count < inline_max) ? d->vbo_count : inline_max;
             for (uint32_t v = 0u; v < n_inline; v++) {
@@ -1184,116 +1639,153 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
             return st;
     }
 
-    /* NGG pipeline state registers */
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, 0u)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B90_VGT_GS_INSTANCE_CNT, NVMTL_S_028B90_CNT(1u))) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A84_VGT_PRIMITIVEID_EN, 0u)) != NVMTL_G2_OK) return st;
+    /* NGG pipeline state registers (constant per pass; emitted on emit_all draw). */
+    if (emit_all) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, 0u)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B90_VGT_GS_INSTANCE_CNT, NVMTL_S_028B90_CNT(1u))) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A84_VGT_PRIMITIVEID_EN, 0u)) != NVMTL_G2_OK) return st;
 
-    const uint32_t idx_pos[2] = {
-        NVMTL_S_028708_IDX0_EXPORT_FORMAT(NVMTL_V_028708_SPI_SHADER_1COMP),
-        NVMTL_S_02870C_POS0_EXPORT_FORMAT(NVMTL_V_02870C_SPI_SHADER_4COMP),
-    };
-    if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028708_SPI_SHADER_IDX_FORMAT, idx_pos, 2u)) != NVMTL_G2_OK) return st;
+        const uint32_t idx_pos[2] = {
+            NVMTL_S_028708_IDX0_EXPORT_FORMAT(NVMTL_V_028708_SPI_SHADER_1COMP),
+            NVMTL_S_02870C_POS0_EXPORT_FORMAT(NVMTL_V_02870C_SPI_SHADER_4COMP),
+        };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028708_SPI_SHADER_IDX_FORMAT, idx_pos, 2u)) != NVMTL_G2_OK) return st;
 
-    const uint32_t vs_out_cfg = (d->vs.vs_param_exports > 0u)
-        ? NVMTL_S_0286C4_VS_EXPORT_COUNT(d->vs.vs_param_exports - 1u)
-        : (NVMTL_S_0286C4_VS_EXPORT_COUNT(0u) | NVMTL_S_0286C4_NO_PC_EXPORT(1u));
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286C4_SPI_VS_OUT_CONFIG, vs_out_cfg)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP,
+                                  NVMTL_S_0287FC_MAX_VERTS_PER_SUBGROUP(128u))) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B4C_GE_NGG_SUBGRP_CNTL,
+                                  NVMTL_S_028B4C_PRIM_AMP_FACTOR(1u) | NVMTL_S_028B4C_THDS_PER_SUBGRP(0u))) != NVMTL_G2_OK)
+            return st;
 
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP,
-                              NVMTL_S_0287FC_MAX_VERTS_PER_SUBGROUP(128u))) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B4C_GE_NGG_SUBGRP_CNTL,
-                              NVMTL_S_028B4C_PRIM_AMP_FACTOR(1u) | NVMTL_S_028B4C_THDS_PER_SUBGRP(0u))) != NVMTL_G2_OK)
-        return st;
+        const uint32_t vgt_stages = NVMTL_S_028B54_ES_EN(NVMTL_V_028B54_ES_STAGE_REAL) |
+                                    NVMTL_S_028B54_PRIMGEN_EN(1u) |
+                                    NVMTL_S_028B54_MAX_PRIMGRP_IN_WAVE(2u) |
+                                    NVMTL_S_028B54_GS_W32_EN(1u) |
+                                    NVMTL_S_028B54_PRIMGEN_PASSTHRU_EN(1u) |
+                                    NVMTL_S_028B54_PRIMGEN_PASSTHRU_NO_MSG(1u);
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B54_VGT_SHADER_STAGES_EN, vgt_stages)) != NVMTL_G2_OK) return st;
 
-    const uint32_t vgt_stages = NVMTL_S_028B54_ES_EN(NVMTL_V_028B54_ES_STAGE_REAL) |
-                                NVMTL_S_028B54_PRIMGEN_EN(1u) |
-                                NVMTL_S_028B54_MAX_PRIMGRP_IN_WAVE(2u) |
-                                NVMTL_S_028B54_GS_W32_EN(1u) |
-                                NVMTL_S_028B54_PRIMGEN_PASSTHRU_EN(1u) |
-                                NVMTL_S_028B54_PRIMGEN_PASSTHRU_NO_MSG(1u);
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B54_VGT_SHADER_STAGES_EN, vgt_stages)) != NVMTL_G2_OK) return st;
-
-    const uint32_t ge_cntl = NVMTL_S_03096C_PRIMS_PER_SUBGRP(128u) |
-                             NVMTL_S_03096C_VERTS_PER_SUBGRP(128u) |
-                             NVMTL_S_03096C_PRIM_GRP_SIZE_GFX11(252u);
-    if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_03096C_GE_CNTL, ge_cntl)) != NVMTL_G2_OK) return st;
-    /* Dynamic GE_PC_ALLOC matching Mesa RADV / live-proven G1 PR #117:
-     * LATE_ALLOC_GS lives in VS RSRC4 bits [22:16]; when late_alloc == 0, OVERSUB_EN MUST be 0
-     * (NUM_PC_LINES=0); when late_alloc > 0, allocate 256 PC lines (OVERSUB_EN=1, NUM_PC_LINES=255). */
-    const uint32_t late_alloc = (d->vs.rsrc4 >> 16) & 0x7Fu;
-    const uint32_t oversub_pc_lines = late_alloc ? 256u : 0u;
-    const uint32_t ge_pc_alloc = NVMTL_S_030980_OVERSUB_EN(oversub_pc_lines > 0u ? 1u : 0u) |
-                                 NVMTL_S_030980_NUM_PC_LINES(oversub_pc_lines > 0u ? oversub_pc_lines - 1u : 0u);
-    if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030980_GE_PC_ALLOC, ge_pc_alloc)) != NVMTL_G2_OK)
-        return st;
-
-    /* 2. Pixel Shader stage */
-    const uint32_t ps_pgm[4] = {
-        (uint32_t)(d->ps.isa_va >> 8),
-        (uint32_t)((d->ps.isa_va >> 40) & 0xFFu),
-        d->ps.rsrc1,
-        d->ps.rsrc2,
-    };
-    if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B020_SPI_SHADER_PGM_LO_PS, ps_pgm, 4u)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B01C_SPI_SHADER_PGM_RSRC3_PS, d->ps.rsrc3)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B004_SPI_SHADER_PGM_RSRC4_PS, d->ps.rsrc4)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B018_SPI_SHADER_PGM_CHKSUM_PS, 0u)) != NVMTL_G2_OK) return st;
-
-    if (d->ps.ubo_va != 0ull || d->ps.user_sgpr_count > 0u || pass->n_frag_textures > 0u) {
-        uint32_t ps_ud[NVMTL_GFX11_MAX_USER_SGPRS];
-        memset(ps_ud, 0, sizeof ps_ud);
-        uint32_t ps_ud_n = d->ps.user_sgpr_count;
-        if (d->ps.ubo_va != 0ull) {
-            ps_ud[0] = (uint32_t)(d->ps.ubo_va & 0xFFFFFFFFull);
-            ps_ud[1] = (uint32_t)(d->ps.ubo_va >> 32);
-            if (ps_ud_n < 2u) ps_ud_n = 2u;
-        }
-        /* Wave 7C / P10-3b: Set-0 T#/S# descriptor table BDA in USER_DATA_PS[2:3]. */
-        if (pass->n_frag_textures > 0u) {
-            ps_ud[2] = (uint32_t)(pass->set0_table_va & 0xFFFFFFFFull);
-            ps_ud[3] = (uint32_t)(pass->set0_table_va >> 32);
-            if (ps_ud_n < 4u) ps_ud_n = 4u;
-        }
-        if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, ps_ud, ps_ud_n)) != NVMTL_G2_OK)
+        const uint32_t ge_cntl = NVMTL_S_03096C_PRIMS_PER_SUBGRP(128u) |
+                                 NVMTL_S_03096C_VERTS_PER_SUBGRP(128u) |
+                                 NVMTL_S_03096C_PRIM_GRP_SIZE_GFX11(252u);
+        if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_03096C_GE_CNTL, ge_cntl)) != NVMTL_G2_OK) return st;
+    }
+    if (emit_all || prev->vs.vs_param_exports != d->vs.vs_param_exports) {
+        const uint32_t vs_out_cfg = (d->vs.vs_param_exports > 0u)
+            ? NVMTL_S_0286C4_VS_EXPORT_COUNT(d->vs.vs_param_exports - 1u)
+            : (NVMTL_S_0286C4_VS_EXPORT_COUNT(0u) | NVMTL_S_0286C4_NO_PC_EXPORT(1u));
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286C4_SPI_VS_OUT_CONFIG, vs_out_cfg)) != NVMTL_G2_OK) return st;
+    }
+    if (emit_all || prev->vs.rsrc4 != d->vs.rsrc4) {
+        /* Dynamic GE_PC_ALLOC matching Mesa RADV / live-proven G1 PR #117:
+         * LATE_ALLOC_GS lives in VS RSRC4 bits [22:16]; when late_alloc == 0, OVERSUB_EN MUST be 0
+         * (NUM_PC_LINES=0); when late_alloc > 0, allocate 256 PC lines (OVERSUB_EN=1, NUM_PC_LINES=255). */
+        const uint32_t late_alloc = (d->vs.rsrc4 >> 16) & 0x7Fu;
+        const uint32_t oversub_pc_lines = late_alloc ? 256u : 0u;
+        const uint32_t ge_pc_alloc = NVMTL_S_030980_OVERSUB_EN(oversub_pc_lines > 0u ? 1u : 0u) |
+                                     NVMTL_S_030980_NUM_PC_LINES(oversub_pc_lines > 0u ? oversub_pc_lines - 1u : 0u);
+        if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030980_GE_PC_ALLOC, ge_pc_alloc)) != NVMTL_G2_OK)
             return st;
     }
 
-    const uint32_t ps_in_pair[2] = { d->ps.spi_ps_input_ena, d->ps.spi_ps_input_addr };
-    if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_0286CC_SPI_PS_INPUT_ENA, ps_in_pair, 2u)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286D8_SPI_PS_IN_CONTROL,
-                              NVMTL_S_0286D8_NUM_INTERP(d->ps.num_interp) | NVMTL_S_0286D8_PS_W32_EN(1u))) != NVMTL_G2_OK)
-        return st;
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286E0_SPI_BARYC_CNTL, d->ps.spi_baryc_cntl)) != NVMTL_G2_OK)
-        return st;
-    if (d->ps.n_ps_input_cntl > 0u) {
+    /* 2. Pixel Shader stage */
+    const int ps_prog_changed = emit_all ||
+        prev->ps.isa_va != d->ps.isa_va ||
+        prev->ps.rsrc1 != d->ps.rsrc1 || prev->ps.rsrc2 != d->ps.rsrc2 ||
+        prev->ps.rsrc3 != d->ps.rsrc3 || prev->ps.rsrc4 != d->ps.rsrc4;
+    if (ps_prog_changed) {
+        const uint32_t ps_pgm[4] = {
+            (uint32_t)(d->ps.isa_va >> 8),
+            (uint32_t)((d->ps.isa_va >> 40) & 0xFFu),
+            d->ps.rsrc1,
+            d->ps.rsrc2,
+        };
+        if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B020_SPI_SHADER_PGM_LO_PS, ps_pgm, 4u)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B01C_SPI_SHADER_PGM_RSRC3_PS, d->ps.rsrc3)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B004_SPI_SHADER_PGM_RSRC4_PS, d->ps.rsrc4)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_sh_reg(ib, NVMTL_R_00B018_SPI_SHADER_PGM_CHKSUM_PS, 0u)) != NVMTL_G2_OK) return st;
+    }
+
+    const uint32_t ps_nb = g2_stage_buffer_count(d->ps.n_buffers, d->ps.ubo_va);
+    const int ps_tex = d->ps_uses_textures ? 1 : 0;
+    if (ps_nb > 0u || d->ps.user_sgpr_count > 0u || ps_tex) {
+        uint32_t ps_ud[NVMTL_GFX11_MAX_USER_SGPRS];
+        memset(ps_ud, 0, sizeof ps_ud);
+        uint32_t ps_ud_n = d->ps.user_sgpr_count;
+        for (uint32_t b = 0u; b < ps_nb && (b * 2u + 1u) < NVMTL_GFX11_MAX_USER_SGPRS; b++) {
+            const uint64_t va = g2_stage_buffer_va(d->ps.n_buffers, d->ps.buffer_vas, d->ps.ubo_va, b);
+            if (va == 0ull) return NVMTL_G2_ERR_ARG;
+            ps_ud[b * 2u] = (uint32_t)(va & 0xFFFFFFFFull);
+            ps_ud[b * 2u + 1u] = (uint32_t)(va >> 32);
+            if (ps_ud_n < b * 2u + 2u) ps_ud_n = b * 2u + 2u;
+        }
+        /* Wave 7C / P10-3b: Set-0 T#/S# descriptor table BDA after the PS buffer BDAs. */
+        if (ps_tex) {
+            const uint32_t off = ps_nb * 2u;
+            if (off + 2u > NVMTL_GFX11_MAX_USER_SGPRS) return NVMTL_G2_ERR_ARG;
+            ps_ud[off] = (uint32_t)(pass->set0_table_va & 0xFFFFFFFFull);
+            ps_ud[off + 1u] = (uint32_t)(pass->set0_table_va >> 32);
+            if (ps_ud_n < off + 2u) ps_ud_n = off + 2u;
+        }
+        if (ps_ud_n > NVMTL_GFX11_MAX_USER_SGPRS) return NVMTL_G2_ERR_ARG;
+        if (ps_ud_n > 0u) {
+            if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, ps_ud, ps_ud_n)) != NVMTL_G2_OK)
+                return st;
+        }
+    }
+
+    if (emit_all || prev->ps.spi_ps_input_ena != d->ps.spi_ps_input_ena ||
+        prev->ps.spi_ps_input_addr != d->ps.spi_ps_input_addr) {
+        const uint32_t ps_in_pair[2] = { d->ps.spi_ps_input_ena, d->ps.spi_ps_input_addr };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_0286CC_SPI_PS_INPUT_ENA, ps_in_pair, 2u)) != NVMTL_G2_OK) return st;
+    }
+    if (emit_all || prev->ps.num_interp != d->ps.num_interp) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286D8_SPI_PS_IN_CONTROL,
+                                  NVMTL_S_0286D8_NUM_INTERP(d->ps.num_interp) | NVMTL_S_0286D8_PS_W32_EN(1u))) != NVMTL_G2_OK)
+            return st;
+    }
+    if (emit_all || prev->ps.spi_baryc_cntl != d->ps.spi_baryc_cntl) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286E0_SPI_BARYC_CNTL, d->ps.spi_baryc_cntl)) != NVMTL_G2_OK)
+            return st;
+    }
+    int ps_cntl_changed = emit_all || prev->ps.n_ps_input_cntl != d->ps.n_ps_input_cntl;
+    if (!ps_cntl_changed && d->ps.n_ps_input_cntl > 0u) {
+        const uint32_t n = d->ps.n_ps_input_cntl < NVMTL_G2_MAX_PS_INPUT_CNTL
+                               ? d->ps.n_ps_input_cntl : NVMTL_G2_MAX_PS_INPUT_CNTL;
+        if (memcmp(prev->ps.ps_input_cntl, d->ps.ps_input_cntl, (size_t)n * sizeof(uint32_t)) != 0)
+            ps_cntl_changed = 1;
+    }
+    if (ps_cntl_changed && d->ps.n_ps_input_cntl > 0u) {
         if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0,
                                       d->ps.ps_input_cntl, d->ps.n_ps_input_cntl)) != NVMTL_G2_OK)
             return st;
     }
 
-    const uint32_t z_fmt = d->ps.exports_depth ? 1u /* SPI_SHADER_32_R */ : 0u;
-    const uint32_t z_col[2] = { z_fmt, d->ps.spi_shader_col_format };
-    if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028710_SPI_SHADER_Z_FORMAT, z_col, 2u)) != NVMTL_G2_OK) return st;
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02823C_CB_SHADER_MASK, d->ps.cb_shader_mask)) != NVMTL_G2_OK) return st;
-
-    uint32_t db_sh_ctrl = d->ps.db_shader_control;
-    if (db_sh_ctrl == 0u) {
-        db_sh_ctrl = NVMTL_G2_S_02880C_Z_ORDER(d->ps.exports_depth ? NVMTL_G2_V_02880C_LATE_Z
-                                                                   : NVMTL_G2_V_02880C_EARLY_Z_THEN_LATE_Z);
+    if (emit_all || prev->ps.exports_depth != d->ps.exports_depth ||
+        prev->ps.spi_shader_col_format != d->ps.spi_shader_col_format) {
+        const uint32_t z_fmt = d->ps.exports_depth ? 1u /* SPI_SHADER_32_R */ : 0u;
+        const uint32_t z_col[2] = { z_fmt, d->ps.spi_shader_col_format };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028710_SPI_SHADER_Z_FORMAT, z_col, 2u)) != NVMTL_G2_OK) return st;
     }
-    if (d->ps.has_discard)
-        db_sh_ctrl |= NVMTL_G2_S_02880C_KILL_ENABLE(1u);
-    if (d->ps.exports_depth)
-        db_sh_ctrl |= NVMTL_G2_S_02880C_Z_EXPORT_ENABLE(1u);
-    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02880C_DB_SHADER_CONTROL, db_sh_ctrl)) != NVMTL_G2_OK) return st;
+    if (emit_all || prev->ps.cb_shader_mask != d->ps.cb_shader_mask) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02823C_CB_SHADER_MASK, d->ps.cb_shader_mask)) != NVMTL_G2_OK) return st;
+    }
+
+    const uint32_t db_sh_ctrl = g2_calc_db_shader_control(&d->ps);
+    if (emit_all || g2_calc_db_shader_control(&prev->ps) != db_sh_ctrl) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02880C_DB_SHADER_CONTROL, db_sh_ctrl)) != NVMTL_G2_OK) return st;
+    }
 
     /* 3. Primitive topology, base vertex, instance base, instance count, and draw packet */
-    if ((st = g2_emit_ucfg_reg_idx(ib, NVMTL_R_030908_VGT_PRIMITIVE_TYPE, 1u, (uint32_t)d->prim_type)) != NVMTL_G2_OK)
-        return st;
-    if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030998_VGT_GS_OUT_PRIM_TYPE,
-                               NVMTL_S_030998_OUTPRIM_TYPE(NVMTL_V_030998_TRISTRIP))) != NVMTL_G2_OK)
-        return st;
+    if (emit_all || prev->prim_type != d->prim_type) {
+        if ((st = g2_emit_ucfg_reg_idx(ib, NVMTL_R_030908_VGT_PRIMITIVE_TYPE, 1u, (uint32_t)d->prim_type)) != NVMTL_G2_OK)
+            return st;
+    }
+    if (emit_all) {
+        if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030998_VGT_GS_OUT_PRIM_TYPE,
+                                   NVMTL_S_030998_OUTPRIM_TYPE(NVMTL_V_030998_TRISTRIP))) != NVMTL_G2_OK)
+            return st;
+    }
     if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030928_GE_INDX_OFFSET, (uint32_t)d->base_vertex)) != NVMTL_G2_OK)
         return st;
     if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030968_VGT_INSTANCE_BASE_ID, d->first_instance)) != NVMTL_G2_OK)
@@ -1310,12 +1802,14 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
     } else {
         /* Indexed draw: GFX11 R_03090C_VGT_INDEX_TYPE (SET_UCONFIG_REG_INDEX idx=2) +
          * PKT3_NUM_INSTANCES + PKT3_DRAW_INDEX_2 (radv_cmd_buffer.c:7848, 11695-11705). */
-        const uint32_t hw_idx_type = (d->index_type == NVMTL_G2_INDEX_UINT32)
-                                         ? NVMTL_G2_V_03090C_VGT_INDEX_32
-                                         : NVMTL_G2_V_03090C_VGT_INDEX_16;
-        if ((st = g2_emit_ucfg_reg_idx(ib, NVMTL_G2_R_03090C_VGT_INDEX_TYPE,
-                                       NVMTL_G2_V_7A1_INDEX_TYPE, hw_idx_type)) != NVMTL_G2_OK)
-            return st;
+        if (emit_all || prev->index_type != d->index_type) {
+            const uint32_t hw_idx_type = (d->index_type == NVMTL_G2_INDEX_UINT32)
+                                             ? NVMTL_G2_V_03090C_VGT_INDEX_32
+                                             : NVMTL_G2_V_03090C_VGT_INDEX_16;
+            if ((st = g2_emit_ucfg_reg_idx(ib, NVMTL_G2_R_03090C_VGT_INDEX_TYPE,
+                                           NVMTL_G2_V_7A1_INDEX_TYPE, hw_idx_type)) != NVMTL_G2_OK)
+                return st;
+        }
 
         if ((st = g2_ib_reserve(ib, 8u)) != NVMTL_G2_OK) return st;
         g2_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_NUM_INSTANCES, 1u));
@@ -1436,8 +1930,16 @@ nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_des
     if ((st = g2_emit_mrt_color_targets(ib, pass)) != NVMTL_G2_OK) goto fail;
     if ((st = g2_emit_depth_stencil(ib, pass, &elig)) != NVMTL_G2_OK) goto fail;
 
+    /* Wave 10 W10-NM1: emit per-draw dynamic-state deltas and per-draw pipeline state. */
+    nvmtl_g2_draw_state_t cur_state;
+    g2_pass_state(pass, &cur_state);
     for (uint32_t i = 0u; i < pass->draw_count; i++) {
-        if ((st = g2_emit_draw(ib, pass, &pass->draws[i])) != NVMTL_G2_OK) goto fail;
+        nvmtl_g2_draw_state_t eff_state;
+        g2_effective_draw_state(pass, &pass->draws[i], &eff_state);
+        if ((st = g2_emit_state_delta(ib, pass, &cur_state, &eff_state)) != NVMTL_G2_OK) goto fail;
+        cur_state = eff_state;
+        if ((st = g2_emit_draw(ib, pass, &pass->draws[i], i > 0u ? &pass->draws[i - 1u] : NULL)) != NVMTL_G2_OK)
+            goto fail;
     }
 
     if ((st = g2_emit_pass_flush_eop(ib, pass, &elig)) != NVMTL_G2_OK) goto fail;
@@ -1490,6 +1992,13 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
     int saw_eop_after_last_draw = 0, saw_acq_after_eop = 0;
     int saw_fence_after_last_draw = 0;
     uint32_t active_cb_info_mask = 0u;
+    /* Wave 10 W10-NM1: per-draw state delta tracking. */
+    uint32_t prev_pgm_es = 0u, prev_pgm_ps = 0u;
+    int have_pgm_es = 0, have_pgm_ps = 0;
+    uint32_t vp_seen = 0u; /* bit0 XSCALE, 1 XOFF, 2 YSCALE, 3 YOFF, 4 ZSCALE, 5 ZOFF, 6 ZMIN, 7 ZMAX */
+    uint32_t vp_xscale = 0u, vp_yscale = 0u, vp_zscale = 0u, vp_min = 0u, vp_max = 0u;
+    int have_win_tl = 0, have_win_br = 0;
+    uint32_t win_tl = 0u, win_br = 0u;
 
     size_t pos = 0u;
     while (pos < ndw) {
@@ -1544,11 +2053,53 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                 return g2_fail_val(info, (uint32_t)pos, "SET_CONTEXT_REG address out of context space");
 
             info->context_reg_writes += nvals;
+            int dyn_pkt = 0;
             for (uint32_t i = 0u; i < nvals; i++) {
                 const uint32_t r = base_reg + i * 4u;
                 const uint32_t v = ib[pos + 2u + i];
 
-                if (r == NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL) {
+                if (r == NVMTL_R_02843C_PA_CL_VPORT_XSCALE ||
+                    r == NVMTL_R_028440_PA_CL_VPORT_XOFFSET ||
+                    r == NVMTL_R_028444_PA_CL_VPORT_YSCALE ||
+                    r == NVMTL_R_028448_PA_CL_VPORT_YOFFSET ||
+                    r == NVMTL_R_02844C_PA_CL_VPORT_ZSCALE ||
+                    r == NVMTL_R_028450_PA_CL_VPORT_ZOFFSET ||
+                    r == NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0 ||
+                    r == NVMTL_R_0282D4_PA_SC_VPORT_ZMAX_0) {
+                    if (saw_draw) dyn_pkt = 1;
+                    float f;
+                    memcpy(&f, &v, sizeof f);
+                    if (!isfinite(f))
+                        return g2_fail_val(info, (uint32_t)pos, "non-finite viewport register");
+                    if (r == NVMTL_R_02843C_PA_CL_VPORT_XSCALE) { vp_xscale = v; vp_seen |= (1u << 0); if (!(f > 0.0f)) return g2_fail_val(info, (uint32_t)pos, "PA_CL_VPORT_XSCALE must be > 0"); }
+                    else if (r == NVMTL_R_028440_PA_CL_VPORT_XOFFSET) vp_seen |= (1u << 1);
+                    else if (r == NVMTL_R_028444_PA_CL_VPORT_YSCALE) { vp_yscale = v; vp_seen |= (1u << 2); if (!(f > 0.0f)) return g2_fail_val(info, (uint32_t)pos, "PA_CL_VPORT_YSCALE must be > 0"); }
+                    else if (r == NVMTL_R_028448_PA_CL_VPORT_YOFFSET) vp_seen |= (1u << 3);
+                    else if (r == NVMTL_R_02844C_PA_CL_VPORT_ZSCALE) { vp_zscale = v; vp_seen |= (1u << 4); if (f < 0.0f) return g2_fail_val(info, (uint32_t)pos, "PA_CL_VPORT_ZSCALE must be >= 0"); }
+                    else if (r == NVMTL_R_028450_PA_CL_VPORT_ZOFFSET) vp_seen |= (1u << 5);
+                    else if (r == NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0) { vp_min = v; vp_seen |= (1u << 6); }
+                    else { vp_max = v; vp_seen |= (1u << 7); }
+                    if ((vp_seen & 0xC0u) == 0xC0u) {
+                        float fmin, fmax;
+                        memcpy(&fmin, &vp_min, sizeof fmin);
+                        memcpy(&fmax, &vp_max, sizeof fmax);
+                        if (fmin > fmax)
+                            return g2_fail_val(info, (uint32_t)pos, "viewport ZMIN > ZMAX");
+                    }
+                } else if (r == NVMTL_R_028204_PA_SC_WINDOW_SCISSOR_TL) {
+                    if (saw_draw) dyn_pkt = 1;
+                    win_tl = v; have_win_tl = 1;
+                } else if (r == NVMTL_R_028208_PA_SC_WINDOW_SCISSOR_BR) {
+                    if (saw_draw) dyn_pkt = 1;
+                    win_br = v; have_win_br = 1;
+                } else if (r == NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL ||
+                           r == NVMTL_R_028244_PA_SC_GENERIC_SCISSOR_BR ||
+                           r == NVMTL_R_028250_PA_SC_VPORT_SCISSOR_0_TL ||
+                           r == NVMTL_R_028254_PA_SC_VPORT_SCISSOR_0_BR) {
+                    if (saw_draw) dyn_pkt = 1;
+                } else if (r == NVMTL_R_028810_PA_CL_CLIP_CNTL) {
+                    if (saw_draw) dyn_pkt = 1;
+                } else if (r == NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL) {
                     if (!saw_draw && v == 0u) info->saw_vrs_override_1x1 = 1;
                 } else if (r == NVMTL_R_028A48_PA_SC_MODE_CNTL_0) {
                     if (v == 0x23u) msaa_state_sc = 4u;
@@ -1585,9 +2136,11 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                     info->saw_spi_tmpring_size = 1;
                     info->spi_tmpring_size_val = v;
                 } else if (r == NVMTL_R_028238_CB_TARGET_MASK) {
+                    if (saw_draw) dyn_pkt = 1;
                     saw_cb_target_mask = 1;
                     info->cb_target_mask_val = v;
                 } else if (r == NVMTL_R_02823C_CB_SHADER_MASK) {
+                    if (saw_draw) dyn_pkt = 1;
                     saw_cb_shader_mask = 1;
                     info->cb_shader_mask_val = v;
                 } else if (r == NVMTL_R_028040_DB_Z_INFO) {
@@ -1600,7 +2153,12 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                         db_z_base_lo_val = v;
                     }
                 } else if (r == NVMTL_R_028800_DB_DEPTH_CONTROL) {
+                    if (saw_draw) dyn_pkt = 1;
                     info->db_depth_control_val = v;
+                } else if (r == NVMTL_R_02842C_DB_STENCIL_CONTROL ||
+                           r == NVMTL_G2_R_028430_DB_STENCILREFMASK ||
+                           r == NVMTL_G2_R_028434_DB_STENCILREFMASK_BF) {
+                    if (saw_draw) dyn_pkt = 1;
                 } else if (r == NVMTL_R_0286CC_SPI_PS_INPUT_ENA) {
                     if (!g2_spi_ps_input_valid(v))
                         return g2_fail_val(info, (uint32_t)pos,
@@ -1617,6 +2175,10 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                     info->saw_spi_baryc_cntl = 1;
                     info->spi_baryc_cntl_val = v;
                 } else if (r == NVMTL_R_028814_PA_SU_SC_MODE_CNTL) {
+                    if (saw_draw) dyn_pkt = 1;
+                    if ((v & NVMTL_G2_S_028814_CULL_FRONT(1u)) != 0u &&
+                        (v & NVMTL_G2_S_028814_CULL_BACK(1u)) != 0u)
+                        return g2_fail_val(info, (uint32_t)pos, "PA_SU_SC_MODE_CNTL culls both front and back");
                     info->pa_su_sc_mode_cntl_val = v;
                 } else if (r == NVMTL_R_0286C4_SPI_VS_OUT_CONFIG) {
                     if ((v & NVMTL_S_0286C4_NO_PC_EXPORT(1u)) == 0u)
@@ -1632,6 +2194,7 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                         return g2_fail_val(info, (uint32_t)pos, "SPI_PS_IN_CONTROL missing PS_W32_EN (Wave32)");
                     saw_ps_w32 = 1;
                 } else {
+                    int matched = 0;
                     for (uint32_t m = 0u; m < NVMTL_G2_MAX_COLOR_TARGETS; m++) {
                         if (r == NVMTL_G2_CB_COLOR_BASE(m) && v != 0u)
                             info->cb_base_mask |= (1u << m);
@@ -1640,10 +2203,17 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                             else active_cb_info_mask &= ~(1u << m);
                         } else if (r == NVMTL_G2_CB_COLOR_ATTRIB(m)) {
                             cb_attrib_val[m] = v;
+                        } else if (r == NVMTL_G2_CB_BLEND_CONTROL(m) || r == NVMTL_G2_SX_MRT_BLEND_OPT(m)) {
+                            if (saw_draw) dyn_pkt = 1;
+                        } else {
+                            continue;
                         }
+                        matched = 1;
                     }
+                    (void)matched;
                 }
             }
+            if (saw_draw && dyn_pkt) info->state_delta_count++;
             break;
         }
 
@@ -1664,8 +2234,14 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                 const uint32_t v = ib[pos + 2u + i];
                 if (r == NVMTL_R_00B120_SPI_SHADER_PGM_LO_VS_FORBIDDEN)
                     return g2_fail_val(info, (uint32_t)pos, "forbidden legacy VS register 0xB120 written on GFX11");
-                if (r == NVMTL_R_00B320_SPI_SHADER_PGM_LO_ES && v != 0u) saw_es_pgm = 1;
-                if (r == NVMTL_R_00B020_SPI_SHADER_PGM_LO_PS && v != 0u) saw_ps_pgm = 1;
+                if (r == NVMTL_R_00B320_SPI_SHADER_PGM_LO_ES && v != 0u) {
+                    if (saw_draw && have_pgm_es && v != prev_pgm_es) info->pipeline_switch_count++;
+                    prev_pgm_es = v; have_pgm_es = 1; saw_es_pgm = 1;
+                }
+                if (r == NVMTL_R_00B020_SPI_SHADER_PGM_LO_PS && v != 0u) {
+                    if (saw_draw && have_pgm_ps && v != prev_pgm_ps) info->pipeline_switch_count++;
+                    prev_pgm_ps = v; have_pgm_ps = 1; saw_ps_pgm = 1;
+                }
             }
             break;
         }
@@ -1773,6 +2349,21 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                 info->saw_msaa_1x_state = 1;
             }
             info->sample_count = draw_sc;
+            /* Wave 10 W10-NM1: every draw must have a complete viewport/scissor state (possibly inherited). */
+            if (vp_seen != 0xFFu)
+                return g2_fail_val(info, (uint32_t)pos, "draw emitted before complete viewport transform setup");
+            if (!have_win_tl || !have_win_br)
+                return g2_fail_val(info, (uint32_t)pos, "draw emitted before window scissor setup");
+            {
+                const uint32_t tl_x = win_tl & 0xFFFFu;
+                const uint32_t tl_y = (win_tl >> 16) & 0x7FFFu;
+                const uint32_t br_x = win_br & 0xFFFFu;
+                const uint32_t br_y = (win_br >> 16) & 0xFFFFu;
+                if ((win_tl & (1u << 31)) == 0u || br_x <= tl_x || br_y <= tl_y)
+                    return g2_fail_val(info, (uint32_t)pos, "invalid/empty window scissor before draw");
+            }
+            (void)vp_xscale; (void)vp_yscale; (void)vp_zscale;
+            info->draw_packet_count++;
             if (!saw_vgt_prim || !saw_num_inst || !saw_es_pgm || !saw_ps_pgm || !saw_vgt_stages_ngg || !saw_ps_w32)
                 return g2_fail_val(info, (uint32_t)pos, "draw emitted before complete NGG-VS/PS/topology setup");
             if (!info->saw_spi_ps_input)
@@ -1821,6 +2412,7 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                                    "GFX11 DB_STENCIL_INFO SW_MODE=0 (SW_LINEAR) unsupported; require 64KB_Z_X (24)");
 
             saw_draw = 1;
+            saw_num_inst = 0;
             saw_eop_after_last_draw = 0;
             saw_acq_after_eop = 0;
             saw_fence_after_last_draw = 0;

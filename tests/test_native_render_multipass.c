@@ -141,7 +141,7 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->rsrc4 = 0x03800001u;
         out->scratch_bytes_per_wave = 2304u;
         out->user_sgprs = 6u; /* 2-dw UBO BDA + 4-dw attr_ring V# */
-        out->num_inputs = 1u;
+        out->num_inputs = 0u; /* VBO shader loads by vertex_id, not [[stage_in]] */
         out->num_outputs = 1u;
         out->spi_vs_out_config = NVMTL_S_0286C4_VS_EXPORT_COUNT(0u);
         out->spi_shader_pos_format = 4u;

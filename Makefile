@@ -2847,6 +2847,12 @@ test-metal-native-render-g2-probe:
 	python3 -B tests/test_metal_native_render_g2_probe.py
 	@echo "test-metal-native-render-g2-probe: OK (offline Metal API 3D probe source/compile/offline tests, 0 GPU submissions)"
 
+# Wave 10 W10-NM1 (Item 231): G2 multi-pipeline / multi-slot buffers / MTLVertexDescriptor source contract.
+.PHONY: test-wave10-nm1-g2-vdesc
+test-wave10-nm1-g2-vdesc:
+	python3 -B tests/test_wave10_nm1_g2_vdesc.py
+	@echo "test-wave10-nm1-g2-vdesc: OK (offline W10-NM1 G2 expansion source contract, 0 GPU submissions)"
+
 # Wave 9A W9-NATIVE (Item 227): opt-in NVMTL_RENDER_G2_AIR_NIR=1 bridge from the Stage 3 AIR -> NIR Graphics
 # ABI v2 dylib into the Native Render G2 runtime, structured shadow-diff[g2] telemetry, and the headless vs
 # windowed CAMetalLayer present contract. Strictly offline: ASan/UBSan C suites + source/contract checks.

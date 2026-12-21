@@ -98,6 +98,14 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn('kSceneMultipass     = "multipass_two_pass"', src)
         self.assertIn('kSceneIosurfaceVbo  = "iosurface_vbo_triangle"', src)
         self.assertIn('kSceneIosurfaceLoad = "iosurface_textured_load"', src)
+        self.assertIn('kSceneMultiPipeline   = "multi_pipeline_state"', src)
+        self.assertIn('kSceneVertexDescriptor = "vertex_descriptor_stage_in"', src)
+        self.assertIn('kStageInShader      = "g2_stage_in_vs"', src)
+        self.assertIn('kPremulShader       = "g2_premul_fs"', src)
+        self.assertIn("g2_stage_in_vs(G2StageInVertex in [[stage_in]])", src)
+        self.assertIn("float3 pos [[attribute(0)]]", src)
+        self.assertIn("uchar4 color [[attribute(1)]]", src)
+        self.assertIn("fragment float4 g2_premul_fs", src)
         self.assertIn("IOSurfaceCreate", src)
         self.assertIn("make_probe_iosurface", src)
         self.assertIn("newTextureWithDescriptor:td iosurface:surf plane:0", src)
@@ -243,6 +251,11 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "multipass=NVMTL_RENDER_MULTIPASS=1",
                              "present=NVMTL_RENDER_PRESENT=1",
                              "scene=iosurface_vbo_triangle", "scene=iosurface_textured_load",
+                             "scene=multi_pipeline_state", "pipeline_switches=1",
+                             "state_switches=2", "draw0=opaque", "draw1=premul_alpha",
+                             "scene=vertex_descriptor_stage_in", "vertex_descriptor=1",
+                             "layout=interleaved", "attrs=float3_pos+uchar4_normalized_color",
+                             "step=per_vertex", "step_rate=1",
                              "iosurface=BGRA", "shadow_diff_target=nonzero_color0_va",
                              "air_nir_bridge=NVMTL_RENDER_G2_AIR_NIR=1",
                              "shadow_diff_log=shadow-diff[g2]:",

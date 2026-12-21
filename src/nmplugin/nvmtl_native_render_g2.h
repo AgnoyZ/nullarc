@@ -77,6 +77,8 @@ extern "C" {
 /* Limits */
 #define NVMTL_G2_MAX_COLOR_TARGETS              4u   /* MRT CB_COLOR0..3 */
 #define NVMTL_G2_MAX_VBOS                       8u   /* Per-draw V# vertex buffer bindings */
+#define NVMTL_G2_MAX_BUFFER_SLOTS               8u   /* Wave 10 W10-NM1: per-stage buffer BDA slots (0..7) */
+#define NVMTL_G2_MAX_VERTEX_ATTRS               16u  /* Wave 10 W10-NM1: bounded MTLVertexDescriptor attributes */
 #define NVMTL_G2_MAX_DRAWS                      64u  /* Per-pass draw list limit */
 #define NVMTL_G2_MAX_PS_INPUT_CNTL              16u  /* SPI_PS_INPUT_CNTL_0..15 */
 #define NVMTL_G2_FENCE_ALIGN                    8u
@@ -322,6 +324,10 @@ extern "C" {
 #define NVMTL_G2_V_008F0C_FMT_16_16_16_16_FLOAT      57u
 #define NVMTL_G2_V_008F0C_FMT_32_32_32_FLOAT         60u
 #define NVMTL_G2_V_008F0C_FMT_32_32_32_32_FLOAT      63u
+/* Wave 10 W10-NM1: MTLVertexDescriptor scalar/integer V# formats (same GFX10/11 format table). */
+#define NVMTL_G2_V_008F0C_FMT_32_UINT                20u
+#define NVMTL_G2_V_008F0C_FMT_32_SINT                21u
+#define NVMTL_G2_V_008F0C_FMT_16_16_UINT             27u
 
 /* Additional DB/CB barrier event types (amdgfxregs.h:14262-14293) */
 #define NVMTL_G2_V_028A90_VGT_FLUSH                  36u
@@ -465,11 +471,20 @@ typedef enum {
 
 typedef enum {
     NVMTL_G2_VBO_FMT_RAW_R32F       = 0u, /* Raw byte-addressed VBO (OOB_RAW, FMT_32_FLOAT) */
-    NVMTL_G2_VBO_FMT_R32G32_FLOAT   = 1u,
-    NVMTL_G2_VBO_FMT_R32G32B32_FLOAT = 2u,
-    NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT = 3u,
-    NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM = 4u,
+    NVMTL_G2_VBO_FMT_R32G32_FLOAT   = 1u, /* MTLVertexFormatFloat2 */
+    NVMTL_G2_VBO_FMT_R32G32B32_FLOAT = 2u, /* MTLVertexFormatFloat3 */
+    NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT = 3u, /* MTLVertexFormatFloat4 */
+    NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM = 4u, /* MTLVertexFormatUChar4Normalized */
+    NVMTL_G2_VBO_FMT_R16G16_UINT    = 5u, /* MTLVertexFormatUShort2 */
+    NVMTL_G2_VBO_FMT_R32_UINT       = 6u, /* MTLVertexFormatUInt */
+    NVMTL_G2_VBO_FMT_R32_SINT       = 7u, /* MTLVertexFormatInt */
 } nvmtl_g2_vbo_format_t;
+
+/* Vertex step function values mirror raw Metal MTLVertexStepFunction (PerVertex=1, PerInstance=2). */
+typedef enum {
+    NVMTL_G2_VSTEP_PER_VERTEX   = 1u,
+    NVMTL_G2_VSTEP_PER_INSTANCE = 2u,
+} nvmtl_g2_vertex_step_t;
 
 /* ---- Core G2 Pass & Draw Descriptors ----------------------------------------------------------------------------- */
 
@@ -552,11 +567,40 @@ typedef struct {
 } nvmtl_g2_raster_state_t;
 
 typedef struct {
-    uint64_t              gpu_va;       /* 4B-aligned VBO GPU VA */
+    uint64_t              gpu_va;       /* 4B-aligned VBO GPU VA (already includes any buffer offset) */
     uint32_t              size_bytes;   /* Non-zero buffer byte size (or record count for structured) */
     uint32_t              stride_bytes; /* 0..16383 bytes per vertex */
     nvmtl_g2_vbo_format_t format;
+    uint32_t              num_records;  /* Wave 10 W10-NM1: explicit V# WORD2 NUM_RECORDS (0 => size_bytes) */
 } nvmtl_g2_vbo_binding_t;
+
+/* Wave 10 W10-NM1: bounded MTLVertexDescriptor attribute/layout metadata. */
+typedef struct {
+    uint32_t                location;      /* Metal attribute index 0..31 */
+    uint32_t                buffer_index;  /* Vertex buffer slot 0..NVMTL_G2_MAX_BUFFER_SLOTS-1 */
+    uint32_t                offset_bytes;  /* Byte offset within the interleaved layout stride */
+    nvmtl_g2_vbo_format_t   format;
+    nvmtl_g2_vertex_step_t  step_function;
+    uint32_t                step_rate;
+} nvmtl_g2_vertex_attr_t;
+
+typedef struct {
+    uint32_t                buffer_index;
+    uint32_t                stride_bytes;
+    nvmtl_g2_vertex_step_t  step_function;
+    uint32_t                step_rate;
+} nvmtl_g2_vertex_layout_t;
+
+/* Wave 10 W10-NM1: full per-draw dynamic state snapshot (multi-pipeline/state switching). */
+typedef struct {
+    nvmtl_g2_viewport_t             viewport;
+    int                             has_scissor;
+    nvmtl_g2_scissor_t              scissor;
+    nvmtl_g2_raster_state_t         raster;
+    nvmtl_g2_depth_stencil_state_t  depth_stencil;
+    nvmtl_g2_blend_mode_t           blend[NVMTL_G2_MAX_COLOR_TARGETS];
+    uint8_t                         write_mask[NVMTL_G2_MAX_COLOR_TARGETS]; /* GFX11 RGBA mask (R=1,G=2,B=4,A=8) */
+} nvmtl_g2_draw_state_t;
 
 typedef struct {
     uint64_t                isa_va;             /* 256B-aligned Wave32 NGG-VS ISA VA */
@@ -566,8 +610,12 @@ typedef struct {
     uint32_t                rsrc3;              /* SPI_SHADER_PGM_RSRC3_GS */
     uint32_t                rsrc4;              /* SPI_SHADER_PGM_RSRC4_GS */
     uint32_t                vs_param_exports;   /* 0..32 varyings exported to attribute ring */
-    uint64_t                ubo_va;             /* Optional VS BDA in USER_DATA_GS_0..1 (UBO split or vertex-buffer pointer) */
+    uint64_t                ubo_va;             /* Optional VS BDA in USER_DATA_GS_0..1 (buffer 0 / legacy) */
     uint32_t                user_sgpr_count;    /* 0..16 */
+    /* Wave 10 W10-NM1: multi-buffer BDAs (buffer_vas[0..n_buffers-1]) + optional vertex-input table BDA. */
+    uint32_t                n_buffers;          /* 0..NVMTL_G2_MAX_BUFFER_SLOTS (0 => legacy ubo_va) */
+    uint64_t                buffer_vas[NVMTL_G2_MAX_BUFFER_SLOTS];
+    uint64_t                vin_table_va;       /* Optional 32x16B vertex-input table BDA (USER_DATA_GS) */
 } nvmtl_g2_vs_desc_t;
 
 typedef struct {
@@ -590,6 +638,9 @@ typedef struct {
     uint32_t                user_sgpr_count;    /* 0..16 */
     int                     has_discard;        /* Sets DB_SHADER_CONTROL.KILL_ENABLE */
     int                     exports_depth;      /* Sets DB_SHADER_CONTROL.Z_EXPORT_ENABLE + SPI_SHADER_Z_FORMAT */
+    /* Wave 10 W10-NM1: multi-buffer BDAs (buffer_vas[0..n_buffers-1]). */
+    uint32_t                n_buffers;          /* 0..NVMTL_G2_MAX_BUFFER_SLOTS (0 => legacy ubo_va) */
+    uint64_t                buffer_vas[NVMTL_G2_MAX_BUFFER_SLOTS];
 } nvmtl_g2_ps_desc_t;
 
 typedef struct {
@@ -610,6 +661,20 @@ typedef struct {
     int32_t                 base_vertex;        /* Emitted to GE_INDX_OFFSET (R_030928) + VS user SGPR */
     uint32_t                instance_count;     /* >= 1 */
     uint32_t                first_instance;     /* Emitted to VGT_INSTANCE_BASE_ID (R_030968) */
+
+    /* Wave 10 W10-NM1: optional per-draw dynamic state (has_draw_state==0 => inherit pass-level state). */
+    int                     has_draw_state;
+    nvmtl_g2_draw_state_t   state;
+
+    /* Wave 10 W10-NM1: optional MTLVertexDescriptor ([[stage_in]]) metadata for this draw. */
+    int                     has_vertex_descriptor;
+    uint32_t                vertex_attr_count;
+    nvmtl_g2_vertex_attr_t  vertex_attrs[NVMTL_G2_MAX_VERTEX_ATTRS];
+    uint32_t                vertex_layout_count;
+    nvmtl_g2_vertex_layout_t vertex_layouts[NVMTL_G2_MAX_BUFFER_SLOTS];
+
+    /* Wave 10 W10-NM1: per-draw PS texture-table flag (Set-0 BDA placed after PS buffer BDAs). */
+    int                     ps_uses_textures;
 } nvmtl_g2_draw_t;
 
 typedef struct {
@@ -713,6 +778,9 @@ typedef struct {
     int         saw_eop_after_last_draw;
     int         saw_acq_after_last_draw;
     int         saw_fence_after_last_draw;
+    uint32_t    draw_packet_count;
+    uint32_t    pipeline_switch_count; /* Wave 10 W10-NM1: PGM_LO_ES/PS changed after a draw */
+    uint32_t    state_delta_count;     /* Wave 10 W10-NM1: dynamic state register packets after a draw */
     uint32_t    first_bad_dw;
     const char *error_reason;
 } nvmtl_g2_validate_info_t;
