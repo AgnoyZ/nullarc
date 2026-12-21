@@ -406,7 +406,9 @@ nvmtl_isa_status_t nvmtl_air_nir_cache_build_meta(const nvmtl_air_nir_cache_id_t
     out_meta->gfx_ip = NVMTL_ISA_GFX_IP_GFX1103;
     out_meta->wave_size = id->wave_size;
     out_meta->flags = (id->request_flags & 0xFFu) | ((id->ext_flags & 0xFu) << 8) |
-                      (id->allow_textures ? (1u << 12) : 0u);
+                      (id->allow_textures ? (1u << 12) : 0u) |
+                      ((id->gfx_binding_opts & NVMTL_AIR_NIR_CACHE_FLAG_GFX_BIND_MASK)
+                       << NVMTL_AIR_NIR_CACHE_FLAG_GFX_BIND_SHIFT);
     (void)nvmtl_air_nir_cache_entry_name(id->ll, id->ll_len, id->stage, out_meta->entry_name);
     if (nvmtl_isa_sha256_bytes((const uint8_t *)(id->ll ? id->ll : ""), id->ll_len,
                                out_meta->input_ir_sha256) != 0)

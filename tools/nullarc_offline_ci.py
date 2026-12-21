@@ -408,6 +408,18 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="wave10-air-nir-multibuf-fc",
+            group="stage3-air-nir",
+            extra_groups=("render", "compute"),
+            command=(
+                "make",
+                "-j1",
+                "check-wave10-air-nir-multibuf-fc",
+            ),
+            description="Wave 10 W10-NM3: AIR->NIR multi-buffer/inline-scalar/multi-texture GFX11 layout contract + Metal FC persistent ISA cache wiring",
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="stage3-air-nir-isa-cache",
             group="stage3-air-nir",
             command=(

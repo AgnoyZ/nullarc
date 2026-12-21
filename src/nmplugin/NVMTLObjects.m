@@ -2147,6 +2147,36 @@ static NSDictionary *nvmtl_ci_stitch_entry(NVMTLFunction *fn)
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 @end
+
+/* Wave 10 (W10-NM3): forward a specialized NVMTLFunction's retained AIR and its MTLFunctionConstantValues-derived
+ * FC specs into the opt-in AIR -> NIR Graphics ABI v2 compiler. Default path (no opt-in) returns
+ * NVMTL_AIR_NIR_ERR_NOT_SELECTED without dlopen; the G2 bridge selection uses the dedicated g2_ex() entry. */
+int nvmtl_function_air_nir_compile_graphics(NVMTLFunction *fn, uint32_t stage,
+                                            nullarc_air_nir_graphics_result_t *out,
+                                            char *err, size_t err_len)
+{
+    if (!fn || !out || fn->_air.length == 0)
+        return NVMTL_AIR_NIR_ERR_ARG;
+    nvmtl_air_nir_graphics_opts opts;
+    memset(&opts, 0, sizeof opts);
+    opts.stage = stage;
+    opts.wave_size = 32u;
+    opts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+    const nullarc_air_nir_fc_spec_t *specs = NULL;
+    uint32_t nspecs = 0u;
+    if (fn->_airFcSpecs.length &&
+        (fn->_airFcSpecs.length % sizeof(nullarc_air_nir_fc_spec_t)) == 0u) {
+        specs = (const nullarc_air_nir_fc_spec_t *)fn->_airFcSpecs.bytes;
+        nspecs = (uint32_t)(fn->_airFcSpecs.length / sizeof(nullarc_air_nir_fc_spec_t));
+    }
+    const char *spec_str = fn->_airFcSpecStr.length ? fn->_airFcSpecStr.UTF8String : NULL;
+    if (nvmtl_air_nir_g2_air_nir_enabled() && !nvmtl_air_nir_graphics_enabled())
+        return nvmtl_air_nir_compile_graphics_g2_ex(fn->_air.UTF8String, &opts, specs, nspecs, spec_str,
+                                                    out, err, err_len);
+    return nvmtl_air_nir_compile_graphics_ex(fn->_air.UTF8String, &opts, specs, nspecs, spec_str,
+                                             out, err, err_len);
+}
+
 static MTLDataType nvmtl_datatype_for_air_name(NSString *t);
 @implementation NVMTLType
 - (MTLDataType)dataType { return _dataType; }
@@ -2805,26 +2835,55 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
             return nil; }
         idx[n] = (uint32_t)index; dtypes[n] = (uint32_t)dtype; sz[n] = (uint32_t)w; pay[n] = data; n++;
     }
-    /* Stage 3 Phase 15 opt-in: marshal Metal MTLFunctionConstantValues into the AIR->NIR ABI table when
-     * NVMTL_AIR_COMPILER=nir + Phase 15 FC opt-in is active; on any unsupported type or error, leave airFcSpecs
-     * nil so the pipeline transparently falls back to nvmtl_translate_with_fc_cached (translator SPIR-V). */
+    /* Stage 3 Phase 15 / Wave 10 (W10-NM3): marshal Metal MTLFunctionConstantValues into the AIR->NIR ABI table
+     * (deterministic sorted nullarc_air_nir_fc_spec_t[] + canonical string/SHA-256 key) when the Stage 3 opt-in
+     * is active; on any unsupported type or error, leave airFcSpecs nil so the pipeline transparently falls back
+     * to nvmtl_translate_with_fc_cached (translator SPIR-V). Zero cost when no constants are supplied. */
     NSData *airFcSpecs = nil;
-    if (n > 0 && _airs[name].length && nvmtl_air_nir_enabled() && nvmtl_air_nir_fc_enabled()) {
+    NSString *airFcSpecStr = nil;
+    NSData *airFcHash = nil;
+    const int stage3_fc_optin = nvmtl_air_nir_fc_enabled() &&
+        (nvmtl_air_nir_enabled() || nvmtl_air_nir_graphics_enabled() ||
+         nvmtl_air_nir_g2_air_nir_enabled() || nvmtl_air_nir_phase15_enabled());
+    if (n > 0 && _airs[name].length && stage3_fc_optin) {
+        nvmtl_air_nir_fc_entry *entries =
+            (nvmtl_air_nir_fc_entry *)calloc(n, sizeof(nvmtl_air_nir_fc_entry));
         nullarc_air_nir_fc_spec_t *specs =
             (nullarc_air_nir_fc_spec_t *)calloc(n, sizeof(nullarc_air_nir_fc_spec_t));
-        if (specs) {
+        uint8_t fcDigest[32];
+        char fcStr[NVMTL_AIR_NIR_FC_SPEC_STR_MAX];
+        char fcErr[256] = {0};
+        fcStr[0] = 0;
+        if (entries && specs) {
+            for (size_t k = 0; k < n; k++) {
+                entries[k].index = idx[k];
+                entries[k].mtl_data_type = dtypes[k];
+                entries[k].byte_size = sz[k];
+                entries[k].bytes = pay[k];
+            }
             uint32_t nspecs = 0;
-            char fcErr[256] = {0};
-            if (nvmtl_air_nir_fc_marshal_metal(idx, dtypes, sz, pay, n, specs,
-                                               (uint32_t)n, &nspecs, fcErr, sizeof fcErr) == NVMTL_AIR_NIR_OK &&
+            if (nvmtl_air_nir_fc_encode(entries, n, specs, (uint32_t)n, &nspecs,
+                                        fcStr, sizeof fcStr, fcDigest, fcErr, sizeof fcErr) == NVMTL_AIR_NIR_OK &&
                 nspecs > 0) {
                 airFcSpecs = [NSData dataWithBytes:specs length:(size_t)nspecs * sizeof(nullarc_air_nir_fc_spec_t)];
+                airFcSpecStr = [NSString stringWithUTF8String:fcStr];
+                airFcHash = [NSData dataWithBytes:fcDigest length:sizeof fcDigest];
             } else {
-                nvlog("newFunctionWithName:constantValues: \"%s\" Phase 15 AIR FC marshal fallback to SPIR-V: %s",
+                nvlog("newFunctionWithName:constantValues: \"%s\" Wave 10 AIR FC encode fallback to SPIR-V: %s",
                       name.UTF8String, fcErr[0] ? fcErr : "unsupported");
+                /* Legacy fail-closed marshaller (kept for older Stage 3 builds; rejects duplicate indices). */
+                uint32_t legacy_n = 0;
+                char legacy_err[256] = {0};
+                if (nvmtl_air_nir_fc_marshal_metal(idx, dtypes, sz, pay, n, specs, (uint32_t)n,
+                                                   &legacy_n, legacy_err, sizeof legacy_err) == NVMTL_AIR_NIR_OK &&
+                    legacy_n > 0) {
+                    airFcSpecs = [NSData dataWithBytes:specs
+                                                length:(size_t)legacy_n * sizeof(nullarc_air_nir_fc_spec_t)];
+                }
             }
-            free(specs);
         }
+        free(entries);
+        free(specs);
     }
     NSString *e = nil;
     NSMutableDictionary *constants=[NSMutableDictionary new];
@@ -2834,7 +2893,8 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
               name.UTF8String, [_stages[name] UTF8String], n);
         if (error) *error = nil;
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fc = [constants copy]; f->_fname = name; f->_stage = _stages[name];
-        f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; return f;
+        f->_air = _airs[name]; f->_lib = self; f->_fcv = cv;
+        f->_airFcSpecs = airFcSpecs; f->_airFcSpecStr = airFcSpecStr; f->_airFcHash = airFcHash; return f;
     }
     // a function calling visible functions translates only once they are linked in: asking the translator first cost
     // ~4.5 minutes on MPS's depthwise convolution before it failed, on every run (failures are not cached, 2026-10-26)
@@ -2846,7 +2906,8 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         nvlog("newFunctionWithName:constantValues: \"%s\" has visible-function references - DEFERRED to pipeline creation (%zu constant(s))", name.UTF8String, n);
         if (error) *error = nil;
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @"");
-        f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_needsLink = YES; f->_airFcSpecs = airFcSpecs; return f;
+        f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_needsLink = YES;
+        f->_airFcSpecs = airFcSpecs; f->_airFcSpecStr = airFcSpecStr; f->_airFcHash = airFcHash; return f;
     }
     if (!spec) {
         nvlog("newFunctionWithName:constantValues: \"%s\" — %s", name.UTF8String, e.UTF8String ?: "specialization failed");
@@ -2854,7 +2915,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         return nil;
     }
     nvlog("newFunctionWithName:constantValues: \"%s\" specialized with %zu constant(s)", name.UTF8String, n);
-    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spec; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_airFcSpecs = airFcSpecs; return f;
+    NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spec; f->_fc = [constants copy]; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_airFcSpecs = airFcSpecs; f->_airFcSpecStr = airFcSpecStr; f->_airFcHash = airFcHash; return f;
 }
 - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv
           completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {

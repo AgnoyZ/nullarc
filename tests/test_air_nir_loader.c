@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "nvmtl_air_nir_loader.h"
+#include "nvmtl_air_nir_isa_cache.h"
 #include "nvmtl_native_compute.h"
 #include "nvmtl_pm4_compute.h"
 
@@ -61,6 +62,9 @@ static void clear_env(void)
     unsetenv("NVMTL_AIR_COMPILER_TEX3D");
     unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
     unsetenv("NVMTL_AIR_NIR_DYLIB");
+    unsetenv("NVMTL_RENDER_G2_AIR_NIR");
+    unsetenv("NVMTL_AIR_NIR_CACHE");
+    unsetenv("NVMTL_AIR_NIR_CACHE_DIR");
     unsetenv("NULLARC_AIR_FC_SPEC");
 }
 
@@ -1574,6 +1578,449 @@ static void test_phase15_tex3d_cube_layout_slot_validation(void)
     clear_env();
 }
 
+/* ---- Wave 10 (W10-NM3): GFX11 graphics binding layout contract + Metal FC encoder ------------------------- */
+
+static uint32_t g_w10_ps_isa[2] = { 0xBF9F0000u, 0xBFB00000u };
+static uint32_t g_w10_vs_isa[3] = { 0xBF9F0000u, 0xBF9F0001u, 0xBFB00000u };
+
+static void w10_init_fragment(nullarc_air_nir_graphics_result_t *r)
+{
+    memset(r, 0, sizeof *r);
+    r->struct_size = (uint32_t)sizeof *r;
+    r->abi_version = NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION;
+    r->stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    r->reason = NULLARC_AIR_NIR_GFX_REASON_OK;
+    r->isa = (uint8_t *)(void *)g_w10_ps_isa;
+    r->isa_bytes = sizeof g_w10_ps_isa;
+    r->wave_size = 32u;
+    r->rsrc2 = 0x00000001u; /* SCRATCH_EN */
+    r->scratch_bytes_per_wave = 256u;
+    r->spi_ps_input_ena = 0x00000002u;
+    r->spi_ps_input_addr = 0x00000002u;
+    r->spi_ps_in_control = 0x00008001u; /* PS_W32_EN | NUM_INTERP=1 */
+    r->spi_shader_col_format = 0x00000004u;
+    r->cb_shader_mask = 0x0000000Fu;
+    r->spi_baryc_cntl = 0x00020000u;
+    r->db_shader_control = 0x00000010u; /* EARLY_Z_THEN_LATE_Z, no kill */
+    r->num_inputs = 1u;
+    r->spi_ps_input_cntl_count = 1u;
+    r->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    r->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    r->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+}
+
+static void w10_init_vertex(nullarc_air_nir_graphics_result_t *r)
+{
+    memset(r, 0, sizeof *r);
+    r->struct_size = (uint32_t)sizeof *r;
+    r->abi_version = NULLARC_AIR_NIR_GRAPHICS_ABI_VERSION;
+    r->stage = NULLARC_AIR_NIR_STAGE_VERTEX;
+    r->reason = NULLARC_AIR_NIR_GFX_REASON_OK;
+    r->isa = (uint8_t *)(void *)g_w10_vs_isa;
+    r->isa_bytes = sizeof g_w10_vs_isa;
+    r->wave_size = 32u;
+    r->rsrc2 = 0x00000001u;
+    r->scratch_bytes_per_wave = 256u;
+    r->rsrc4 = 0x00020000u; /* LATE_ALLOC_GS = 2 -> GE_PC_ALLOC = OVERSUB_EN | NUM_PC_LINES(255) */
+    r->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    r->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    r->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+}
+
+static void w10_add_slot(nullarc_air_nir_graphics_result_t *r, uint32_t kind, uint32_t index,
+                         uint32_t offset, uint32_t size)
+{
+    nullarc_air_nir_arg_slot *s = &r->arg_slots[r->n_arg_slots++];
+    s->kind = kind;
+    s->index = index;
+    s->offset = offset;
+    s->size = size;
+}
+
+static void test_wave10_gfx_layout_contract(void)
+{
+    nvmtl_air_nir_gfx_layout_info info;
+    char err[256];
+    nullarc_air_nir_graphics_result_t r;
+
+    /* Valid PS: 2 buffers + 1 inline scalar + 2 textures + 2 samplers in the Set-0 desc table. */
+    w10_init_fragment(&r);
+    r.user_sgprs = 7u;
+    r.n_buffers = 2u;
+    r.n_scalars = 1u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 2u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 1u, 2u, 2u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_SCALAR, 0u, 4u, 1u);
+    r.has_textures = 1u;
+    r.n_textures = 2u;
+    r.n_samplers = 2u;
+    r.desc_table_sgpr_offset = 5u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.sgpr_footprint, 7u);
+    CHECK_EQ_U32(info.desc_table_sgpr_offset, 5u);
+    CHECK_EQ_U32(info.n_buffer_slots, 2u);
+    CHECK_EQ_U32(info.n_scalar_slots, 1u);
+    CHECK_EQ_U32(info.n_textures, 2u);
+    CHECK_EQ_U32(info.n_samplers, 2u);
+
+    /* Valid VS: 2 buffers + 1 inline scalar + 4-word attr ring at USER_DATA_GS[5:8]. */
+    w10_init_vertex(&r);
+    r.user_sgprs = 9u;
+    r.n_buffers = 2u;
+    r.n_scalars = 1u;
+    r.vs_param_exports = 1u;
+    r.vs_has_attr_ring = 1u;
+    r.attr_ring_sgpr_offset = 5u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 2u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 1u, 2u, 2u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_SCALAR, 0u, 4u, 1u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.ge_pc_alloc, NVMTL_AIR_NIR_GFX_GE_PC_ALLOC_OVERSUB_EN |
+                                   NVMTL_AIR_NIR_GFX_GE_PC_ALLOC_NUM_PC_LINES_255);
+
+    /* Valid argument-table PS: 8 buffers + 1 scalar (72-byte aligned table). */
+    w10_init_fragment(&r);
+    r.arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    r.user_sgprs = 2u;
+    r.arg_buffer_bytes = 72u;
+    r.n_buffers = 8u;
+    r.n_scalars = 1u;
+    for (uint32_t i = 0; i < 8u; i++)
+        w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, i, i * 8u, 8u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_SCALAR, 0u, 64u, 4u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.sgpr_footprint, 2u);
+
+    /* Valid argument-table textured PS: table pointer [0:1] + Set-0 desc table [2:3]. */
+    w10_init_fragment(&r);
+    r.arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    r.user_sgprs = 4u;
+    r.arg_buffer_bytes = 8u;
+    r.n_buffers = 1u;
+    r.has_textures = 1u;
+    r.n_textures = 1u;
+    r.n_samplers = 1u;
+    r.desc_table_sgpr_offset = 2u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 8u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_DESC_TABLE, 0u, 2u, 2u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.desc_table_sgpr_offset, 2u);
+
+    /* Valid classic NGG-VS shape keeps the exact ring_offsets prefix invariant. */
+    {
+        static uint32_t isa[3] = { 0xBE8E010Cu, 0xBF9F0000u, 0xBFB00000u };
+        w10_init_vertex(&r);
+        r.isa = (uint8_t *)(void *)isa;
+        r.isa_bytes = sizeof isa;
+        r.user_sgprs = 6u;
+        r.n_buffers = 1u;
+        r.vs_param_exports = 1u;
+        r.vs_has_attr_ring = 1u;
+        r.attr_ring_sgpr_offset = 2u;
+        w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 2u);
+        CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+        isa[0] = 0xBF9F0000u; /* corrupt the prefix */
+        CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), -1);
+    }
+
+    /* Negative: direct SGPR overlap / overflow / user_sgprs == 1 / non-Wave32. */
+    w10_init_fragment(&r);
+    r.user_sgprs = 3u;
+    r.n_buffers = 1u;
+    r.n_scalars = 1u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 2u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_SCALAR, 0u, 1u, 1u); /* overlaps buffer word 1 */
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.user_sgprs = 17u; /* exceeds hardware 16-SGPR limit */
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.user_sgprs = 1u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.wave_size = 64u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    /* Negative: scalar slot width out of contract; descriptor table overlap; unknown slot kind. */
+    w10_init_fragment(&r);
+    r.user_sgprs = 4u;
+    r.n_scalars = 1u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_SCALAR, 0u, 0u, 3u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.user_sgprs = 4u;
+    r.n_buffers = 1u;
+    r.has_textures = 1u;
+    r.n_textures = 1u;
+    r.desc_table_sgpr_offset = 0u; /* overlaps buffer BDA [0:1] */
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 2u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.user_sgprs = 2u;
+    w10_add_slot(&r, 9u, 0u, 0u, 2u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    /* Negative: VS varyings without attribute ring; PS input/baryc/DB invariants. */
+    w10_init_vertex(&r);
+    r.user_sgprs = 2u;
+    r.n_buffers = 1u;
+    r.vs_param_exports = 1u;
+    r.vs_has_attr_ring = 0u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 2u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.spi_ps_input_ena = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.spi_ps_input_ena = (1u << 11); /* POS_W without PERSP */
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.num_inputs = 1u;
+    r.spi_baryc_cntl = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.db_shader_control = 0x00000050u; /* KILL_ENABLE without has_discard */
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.db_shader_control = 0x00000000u; /* Z_ORDER not EARLY_Z_THEN_LATE_Z */
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    /* Negative: argument-table misalignment, out-of-bounds, overlap. */
+    w10_init_fragment(&r);
+    r.arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    r.user_sgprs = 2u;
+    r.arg_buffer_bytes = 16u;
+    r.n_buffers = 1u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 4u, 8u); /* not 8-byte aligned */
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    w10_init_fragment(&r);
+    r.arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    r.user_sgprs = 2u;
+    r.arg_buffer_bytes = 16u;
+    r.n_buffers = 1u;
+    r.n_scalars = 1u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 8u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_SCALAR, 0u, 4u, 4u); /* overlaps buffer [0:8) */
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    /* GE_PC_ALLOC derivation / bad value rejection. */
+    uint32_t ge = 0u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_expected_ge_pc_alloc(0x00000000u, &ge), 0);
+    CHECK_EQ_U32(ge, 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_expected_ge_pc_alloc(0x00020000u, &ge), 0);
+    CHECK_EQ_U32(ge, 0x000001FFu);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_check_ge_pc_alloc(0x00020000u, 0x000001FFu, err, sizeof err), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_check_ge_pc_alloc(0x00020000u, 0u, err, sizeof err), -1);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_check_ge_pc_alloc(0u, 0x000001FFu, err, sizeof err), -1);
+
+    /* Split PWS + 64-bit EOP fence invariant. */
+    {
+        uint32_t ib[24];
+        size_t n = 0;
+        /* PWS RELEASE_MEM: PKT3(0x49, 7) header + w1 (PWS_ENABLE) + w2..w7 zero. */
+        ib[n++] = 0xC0064900u; ib[n++] = 0x80000000u;
+        for (int i = 0; i < 6; i++) ib[n++] = 0u;
+        /* PWS ACQUIRE_MEM: PKT3(0x58, 7) header + w1 (PWS_ENA2) + w2..w5 + w6 (PWS_ENA) + w7. */
+        ib[n++] = 0xC0065800u; ib[n++] = (1u << 17); ib[n++] = 0u; ib[n++] = 0u; ib[n++] = 0u;
+        ib[n++] = 0u; ib[n++] = (1u << 31); ib[n++] = 0u;
+        /* 64-bit fence RELEASE_MEM: non-PWS, DATA_SEL=64BIT in w2[31:29]. */
+        ib[n++] = 0xC0064900u; ib[n++] = 0u; ib[n++] = (2u << 29);
+        for (int i = 0; i < 5; i++) ib[n++] = 0u;
+        CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_check_split_pws_fence(ib, n, err, sizeof err), 0);
+        ib[1] = 0u; /* drop PWS on the first RELEASE_MEM */
+        CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_check_split_pws_fence(ib, n, err, sizeof err), -1);
+    }
+}
+
+static void test_wave10_fc_encode(void)
+{
+    nvmtl_air_nir_fc_entry e[4];
+    nullarc_air_nir_fc_spec_t specs[8];
+    uint32_t out_count = 0u;
+    char str[NVMTL_AIR_NIR_FC_SPEC_STR_MAX];
+    char err[256];
+    uint8_t h1[32], h2[32];
+
+    /* Sorting + all supported scalar/vector families: bool, float4, half3, uint64. */
+    uint8_t bval = 0xFFu;
+    uint32_t f4[4] = { 0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u };
+    uint16_t h3[3] = { 0x3C00u, 0x4000u, 0x4200u };
+    uint64_t u64 = 0x1122334455667788ull;
+    memset(e, 0, sizeof e);
+    e[0].index = 3u; e[0].mtl_data_type = 53u; e[0].bytes = &bval; e[0].byte_size = 1u;
+    e[1].index = 0u; e[1].mtl_data_type = 6u; e[1].bytes = (const uint8_t *)f4; e[1].byte_size = 16u;
+    e[2].index = 2u; e[2].mtl_data_type = 18u; e[2].bytes = (const uint8_t *)h3; e[2].byte_size = 6u;
+    e[3].index = 1u; e[3].mtl_data_type = 85u; e[3].bytes = (const uint8_t *)&u64; e[3].byte_size = 8u;
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, 4u, specs, 8u, &out_count, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(out_count, 4u);
+    CHECK_EQ_U32(specs[0].index, 0u);
+    CHECK_EQ_U32(specs[0].data_type, NULLARC_AIR_NIR_FC_TYPE_FLOAT4);
+    CHECK_EQ_U32(specs[0].byte_size, 16u);
+    CHECK_EQ_U32(specs[1].index, 1u);
+    CHECK_EQ_U32(specs[1].data_type, NULLARC_AIR_NIR_FC_TYPE_UINT64);
+    CHECK_EQ_U32(specs[2].index, 2u);
+    CHECK_EQ_U32(specs[2].data_type, NULLARC_AIR_NIR_FC_TYPE_HALF3);
+    CHECK_EQ_U32(specs[3].index, 3u);
+    CHECK_EQ_U32(specs[3].data_type, NULLARC_AIR_NIR_FC_TYPE_BOOL);
+    CHECK_EQ_U32(specs[3].value[0], 1u); /* Bool normalized */
+    CHECK(strncmp(str, "FC1|0:", 6) == 0);
+    CHECK(strstr(str, "|3:") != NULL);
+
+    /* Every supported MTLDataType family / vector width encodes with the exact fixed width. */
+    static const uint32_t all_mtl_types[] = {
+        53u, 54u, 55u, 56u,          /* Bool 1..4 */
+        45u, 46u, 47u, 48u, 49u, 50u, 51u, 52u, /* Char/UChar 1..4 */
+        37u, 38u, 39u, 40u, 41u, 42u, 43u, 44u, /* Short/UShort 1..4 */
+        29u, 30u, 31u, 32u, 33u, 34u, 35u, 36u, /* Int/UInt 1..4 */
+        16u, 17u, 18u, 19u, 3u, 4u, 5u, 6u,     /* Half / Float 1..4 */
+        81u, 85u,
+    };
+    for (size_t i = 0; i < sizeof all_mtl_types / sizeof all_mtl_types[0]; i++) {
+        uint8_t zero[32];
+        memset(zero, 0, sizeof zero);
+        const uint32_t ft = nvmtl_air_nir_fc_type_from_mtl_datatype(all_mtl_types[i]);
+        const uint32_t width = nvmtl_air_nir_fc_type_bytes(ft);
+        CHECK(ft != NULLARC_AIR_NIR_FC_TYPE_NONE);
+        CHECK(width >= 1u && width <= 32u);
+        memset(e, 0, sizeof e);
+        e[0].index = 5u; e[0].mtl_data_type = all_mtl_types[i];
+        e[0].bytes = zero; e[0].byte_size = width;
+        CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, 1u, specs, 8u, &out_count, str, sizeof str, h1,
+                                            err, sizeof err),
+                     NVMTL_AIR_NIR_OK);
+        CHECK_EQ_U32(out_count, 1u);
+        CHECK_EQ_U32(specs[0].data_type, ft);
+        CHECK_EQ_U32(specs[0].byte_size, width);
+    }
+
+    /* Canonical hash: caller order is irrelevant. */
+    memset(e, 0, sizeof e);
+    e[0].index = 3u; e[0].mtl_data_type = 53u; e[0].bytes = &bval; e[0].byte_size = 1u;
+    e[1].index = 0u; e[1].mtl_data_type = 6u; e[1].bytes = (const uint8_t *)f4; e[1].byte_size = 16u;
+    e[2].index = 2u; e[2].mtl_data_type = 18u; e[2].bytes = (const uint8_t *)h3; e[2].byte_size = 6u;
+    e[3].index = 1u; e[3].mtl_data_type = 85u; e[3].bytes = (const uint8_t *)&u64; e[3].byte_size = 8u;
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, 4u, specs, 8u, &out_count, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    nvmtl_air_nir_fc_entry e2[4];
+    memcpy(e2, e, sizeof e);
+    nvmtl_air_nir_fc_entry tmp = e2[0]; e2[0] = e2[3]; e2[3] = e2[1]; e2[1] = tmp;
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e2, 4u, specs, 8u, &out_count, str, sizeof str, h2, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    CHECK(memcmp(h1, h2, 32u) == 0);
+
+    /* Dedup/override: a later duplicate index wins. */
+    memset(e, 0, sizeof e);
+    uint32_t v5 = 5u, v9 = 9u;
+    e[0].index = 1u; e[0].mtl_data_type = 33u; e[0].bytes = (const uint8_t *)&v5; e[0].byte_size = 4u;
+    e[1].index = 1u; e[1].mtl_data_type = 33u; e[1].bytes = (const uint8_t *)&v9; e[1].byte_size = 4u;
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, 2u, specs, 8u, &out_count, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(out_count, 1u);
+    uint32_t got = 0u;
+    memcpy(&got, specs[0].value, 4u);
+    CHECK_EQ_U32(got, 9u);
+
+    /* Fail-closed: unsupported type, byte_size mismatch, null payload, count overflow. */
+    memset(e, 0, sizeof e);
+    e[0].index = 0u; e[0].mtl_data_type = 58u; e[0].bytes = (const uint8_t *)&v5; e[0].byte_size = 4u;
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, 1u, specs, 8u, &out_count, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    e[0].mtl_data_type = 33u; e[0].byte_size = 8u;
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, 1u, specs, 8u, &out_count, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    e[0].byte_size = 4u; e[0].bytes = NULL;
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, 1u, specs, 8u, &out_count, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_encode(e, NULLARC_AIR_NIR_MAX_FC_SPECS + 1u, specs, 8u, &out_count,
+                                        str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+
+    /* Canonicalize typed specs: order-independent, duplicate rejected. */
+    nullarc_air_nir_fc_spec_t typed[2], typed2[2];
+    memset(typed, 0, sizeof typed);
+    typed[0].index = 2u; typed[0].data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32; typed[0].byte_size = 4u;
+    typed[0].value[0] = 7u;
+    typed[1].index = 1u; typed[1].data_type = NULLARC_AIR_NIR_FC_TYPE_FLOAT; typed[1].byte_size = 4u;
+    typed2[0] = typed[1]; typed2[1] = typed[0];
+    CHECK_EQ_U32(nvmtl_air_nir_fc_specs_canonicalize(typed, 2u, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    char str2[NVMTL_AIR_NIR_FC_SPEC_STR_MAX];
+    CHECK_EQ_U32(nvmtl_air_nir_fc_specs_canonicalize(typed2, 2u, str2, sizeof str2, h2, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    CHECK(strcmp(str, str2) == 0);
+    CHECK(memcmp(h1, h2, 32u) == 0);
+    typed2[1] = typed2[0];
+    CHECK_EQ_U32(nvmtl_air_nir_fc_specs_canonicalize(typed2, 2u, str, sizeof str, h1, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+}
+
+static void test_wave10_cache_key_separation(void)
+{
+    static const char ll[] =
+        "!air.fragment = !{!0}\n!0 = !{ptr @ps, !1, !2}\n!1 = !{}\n!2 = !{}\n";
+    uint8_t fp[32];
+    memset(fp, 0x5A, sizeof fp);
+    nvmtl_air_nir_cache_id_t id;
+    nvmtl_isa_entry_meta_t ma, mb;
+    nvmtl_isa_cache_key_t ka, kb;
+
+    /* Same AIR/stage/flags, different graphics binding caps -> distinct cache keys. */
+    memset(&id, 0, sizeof id);
+    id.ll = ll; id.ll_len = strlen(ll);
+    id.abi_version = NVMTL_ISA_ABI_GRAPHICS_V2;
+    id.stage = NVMTL_ISA_STAGE_PS;
+    id.wave_size = 32u;
+    id.allow_textures = 1u;
+    id.dylib_fingerprint = fp;
+    id.gfx_binding_opts = NVMTL_AIR_NIR_CACHE_GFX_BIND_PACK(8u, 8u, 32u);
+    CHECK_EQ_U32(nvmtl_air_nir_cache_build_meta(&id, &ma), NVMTL_ISA_OK);
+    id.gfx_binding_opts = NVMTL_AIR_NIR_CACHE_GFX_BIND_PACK(4u, 8u, 32u);
+    CHECK_EQ_U32(nvmtl_air_nir_cache_build_meta(&id, &mb), NVMTL_ISA_OK);
+    CHECK(nvmtl_isa_cache_compute_key(&ma, &ka) == NVMTL_ISA_OK);
+    CHECK(nvmtl_isa_cache_compute_key(&mb, &kb) == NVMTL_ISA_OK);
+    CHECK(memcmp(ka.bytes, kb.bytes, sizeof ka.bytes) != 0);
+
+    /* Same AIR/function name, different FC value sets -> distinct keys; sorted order -> same key. */
+    nullarc_air_nir_fc_spec_t fa[2], fb[2], fc[2];
+    memset(fa, 0, sizeof fa);
+    fa[0].index = 0u; fa[0].data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32; fa[0].byte_size = 4u; fa[0].value[0] = 1u;
+    fa[1].index = 1u; fa[1].data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32; fa[1].byte_size = 4u; fa[1].value[0] = 2u;
+    fb[0] = fa[0]; fb[0].value[0] = 3u; fb[1] = fa[1];
+    fc[0] = fa[1]; fc[1] = fa[0];
+    memset(&id, 0, sizeof id);
+    id.ll = ll; id.ll_len = strlen(ll);
+    id.abi_version = NVMTL_ISA_ABI_GRAPHICS_V2;
+    id.stage = NVMTL_ISA_STAGE_PS;
+    id.wave_size = 32u;
+    id.ext_flags = NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC;
+    id.dylib_fingerprint = fp;
+    id.fc_specs = fa; id.fc_spec_count = 2u;
+    CHECK_EQ_U32(nvmtl_air_nir_cache_build_meta(&id, &ma), NVMTL_ISA_OK);
+    id.fc_specs = fb;
+    CHECK_EQ_U32(nvmtl_air_nir_cache_build_meta(&id, &mb), NVMTL_ISA_OK);
+    id.fc_specs = fc;
+    nvmtl_isa_entry_meta_t mc;
+    CHECK_EQ_U32(nvmtl_air_nir_cache_build_meta(&id, &mc), NVMTL_ISA_OK);
+    CHECK(nvmtl_isa_cache_compute_key(&ma, &ka) == NVMTL_ISA_OK);
+    CHECK(nvmtl_isa_cache_compute_key(&mb, &kb) == NVMTL_ISA_OK);
+    nvmtl_isa_cache_key_t kc;
+    CHECK(nvmtl_isa_cache_compute_key(&mc, &kc) == NVMTL_ISA_OK);
+    CHECK(memcmp(ka.bytes, kb.bytes, sizeof ka.bytes) != 0);
+    CHECK(memcmp(ka.bytes, kc.bytes, sizeof ka.bytes) == 0);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -1600,6 +2047,9 @@ static int unit_main(void)
     test_phase15_fc_metal_marshaling();
     test_phase15_opt_in_unblocks_and_unsupported_stays_closed();
     test_phase15_tex3d_cube_layout_slot_validation();
+    test_wave10_gfx_layout_contract();
+    test_wave10_fc_encode();
+    test_wave10_cache_key_separation();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);

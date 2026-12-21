@@ -96,9 +96,15 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
 void nvmtl_surface_ensure_shared(NVMTLTexture *t);
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
-  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; NSData *_airFcSpecs; } @end
+  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; NSData *_airFcSpecs; NSString *_airFcSpecStr; NSData *_airFcHash; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
+/* Wave 10 (W10-NM3): compile a specialized function's retained AIR through the opt-in AIR -> NIR Graphics ABI v2
+ * compiler, forwarding the MTLFunctionConstantValues-derived nullarc_air_nir_fc_spec_t table and canonical spec
+ * string. Default path (opt-in off) returns NVMTL_AIR_NIR_ERR_NOT_SELECTED without dlopen. */
+int nvmtl_function_air_nir_compile_graphics(NVMTLFunction *fn, uint32_t stage,
+                                            nullarc_air_nir_graphics_result_t *out,
+                                            char *err, size_t err_len);
 uint64_t nvmtl_resid_for_texture(id t);
 void nvmtl_resid_texture_gone(uint64_t token);
 uint64_t nvmtl_resid_for_sampler(id s);
