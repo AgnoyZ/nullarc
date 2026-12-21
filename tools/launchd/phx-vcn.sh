@@ -43,7 +43,18 @@ V2_TOOL=""
 V2_CONFIG=""
 V2_MODE="legacy"
 SYSCTL_BIN="${PHX_VCN_SYSCTL_BIN:-/usr/sbin/sysctl}"
-IOREG_BIN="${PHX_VCN_IOREG_BIN:-/usr/bin/ioreg}"
+# ioreg lives at /usr/sbin/ioreg on macOS (the legacy /usr/bin path does not exist).
+# Order: explicit PHX_VCN_IOREG_BIN override, /usr/sbin/ioreg, then PATH lookup.
+# ioreg_prop() warns clearly if the resolved binary is not executable instead of
+# silently returning empty.
+if [ -n "${PHX_VCN_IOREG_BIN:-}" ]; then
+    IOREG_BIN="$PHX_VCN_IOREG_BIN"
+elif [ -x /usr/sbin/ioreg ]; then
+    IOREG_BIN=/usr/sbin/ioreg
+else
+    IOREG_BIN="$(command -v ioreg 2>/dev/null || true)"
+    [ -n "$IOREG_BIN" ] || IOREG_BIN=/usr/sbin/ioreg
+fi
 PGREP_BIN="${PHX_VCN_PGREP_BIN:-/usr/bin/pgrep}"
 SHASUM_BIN="${PHX_VCN_SHASUM_BIN:-/usr/bin/shasum}"
 AWK_BIN="${PHX_VCN_AWK_BIN:-/usr/bin/awk}"
@@ -91,6 +102,11 @@ is_int() {
 }
 
 ioreg_prop() {
+    if [ ! -x "$IOREG_BIN" ]; then
+        # Keep the WARN on stderr so command substitution captures only a property value.
+        log "WARN: ioreg binary not executable: ${IOREG_BIN:-<unset>} (expected /usr/sbin/ioreg); cannot read PhxBringup property $1" >&2
+        return 0
+    fi
     "$IOREG_BIN" -r -c PhxBringup -d 1 2>/dev/null | \
         "$AWK_BIN" -F'= ' -v k="\"$1\"" 'index($0, k) {print $2; exit}'
 }
@@ -152,6 +168,12 @@ gpuvm_decide() {
 
 run_self_test() {
     local failures=0 note
+    if [ -x "$IOREG_BIN" ]; then
+        printf 'phx-vcn --self-test: ioreg=%s\n' "$IOREG_BIN"
+    else
+        printf 'phx-vcn --self-test: FAIL (IOREG_BIN not executable: %s; expected /usr/sbin/ioreg or a valid PHX_VCN_IOREG_BIN)\n' "${IOREG_BIN:-<unset>}" >&2
+        failures=$((failures + 1))
+    fi
     expect() {
         local label="$1" want="$2"
         shift 2
