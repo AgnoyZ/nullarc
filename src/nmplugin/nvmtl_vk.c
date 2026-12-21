@@ -5401,6 +5401,7 @@ static int g_native_p2_optin_process = -1;
 static int g_native_blit_optin_process = -1;
 static int g_native_render_optin_process = -1;
 static int g_native_render_g2_optin_process = -1;
+static int g_native_bus_takeover_optin_process = -1;
 static NVMTLNativeBlitStats g_native_blit_stats;
 static pthread_mutex_t g_native_blit_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_native_drv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5473,6 +5474,26 @@ int nvmtl_vk_native_render_g2_optin_process(void)
     g_native_render_g2_optin_process = active ? 1 : 0;
     if (active) nvlog("native render G2: opt-in process confirmed (NVMTL_RENDER_G2=1)");
     return g_native_render_g2_optin_process;
+}
+
+/* Wave 11 / W11-NM2: strict default-OFF unified-bus TAKEOVER opt-in. Active only when
+ * NVMTL_BACKEND=native (or "1") AND NVMTL_NATIVE_BUS_TAKEOVER=1, without requiring
+ * NVMTL_COMPUTE_BACKEND=native. Enables persistent VMID-B _nativeBuf allocation for Shared buffers. */
+int nvmtl_vk_native_bus_takeover_optin_process(void)
+{
+    if (g_native_bus_takeover_optin_process >= 0) return g_native_bus_takeover_optin_process;
+    if (nvmtl_vk_native_fallback_forced()) {
+        g_native_bus_takeover_optin_process = 0;
+        return 0;
+    }
+    const char *be = getenv("NVMTL_BACKEND");
+    const char *tk = getenv("NVMTL_NATIVE_BUS_TAKEOVER");
+    const int be_native = be && (strcasecmp(be, "native") == 0 || (be[0] == '1' && be[1] == '\0'));
+    const int tk_on = tk && tk[0] == '1';
+    const int active = (be_native && tk_on) ? 1 : 0;
+    g_native_bus_takeover_optin_process = active;
+    if (active) nvlog("native bus takeover: opt-in process confirmed (NVMTL_BACKEND=native NVMTL_NATIVE_BUS_TAKEOVER=1)");
+    return g_native_bus_takeover_optin_process;
 }
 
 /* ---- Stage 3 Phase 5: strict opt-in AIR -> NIR -> ACO attempt -------------------------------------------------
@@ -6318,6 +6339,16 @@ static int nvmtl_vk_native_ensure_open(void)
           (unsigned long long)info.va_low_last, (unsigned long long)info.va_high_first,
           (unsigned long long)info.va_high_last);
     return 1;
+}
+
+uint64_t nvmtl_vk_native_phxn_connection(void)
+{
+    if (!nvmtl_vk_native_any_optin_process()) return 0ull;
+    pthread_mutex_lock(&g_native_drv_lock);
+    const int ok = nvmtl_vk_native_ensure_open();
+    const uint64_t conn = (ok && g_native_phxn) ? nvmtl_phxn_c_connection(g_native_phxn) : 0ull;
+    pthread_mutex_unlock(&g_native_drv_lock);
+    return conn;
 }
 
 /* ---- P0 zero-copy: persistent VMID B BOs for Shared MTLBuffers ------------------------------------------------

@@ -122,15 +122,23 @@ static const char *probe_expectation_name(probe_expectation e)
     }
 }
 
-static int probe_native_vmidb_hint(void)
+static int probe_native_vmidb_hint_values(const char *backend, const char *takeover,
+                                          const char *compute, const char *blit, const char *render)
 {
-    const char *backend = getenv("NVMTL_COMPUTE_BACKEND");
-    if (backend && strcasecmp(backend, "native") == 0) return 1;
-    const char *blit = getenv("NVMTL_BLIT_BACKEND");
+    if (probe_parse_mode(backend, takeover) == PROBE_MODE_NATIVE_TAKEOVER) return 1;
+    if (compute && strcasecmp(compute, "native") == 0) return 1;
     if (blit && strcasecmp(blit, "native") == 0) return 1;
-    const char *render = getenv("NVMTL_RENDER_BACKEND");
     if (render && strcasecmp(render, "native") == 0) return 1;
     return 0;
+}
+
+static int probe_native_vmidb_hint(void)
+{
+    return probe_native_vmidb_hint_values(getenv("NVMTL_BACKEND"),
+                                          getenv("NVMTL_NATIVE_BUS_TAKEOVER"),
+                                          getenv("NVMTL_COMPUTE_BACKEND"),
+                                          getenv("NVMTL_BLIT_BACKEND"),
+                                          getenv("NVMTL_RENDER_BACKEND"));
 }
 
 static void probe_pattern_fill(uint8_t *p, size_t n, uint8_t base)
@@ -195,7 +203,7 @@ static void print_dry_run(void)
            probe_expectation_name(probe_takeover_expectation(PROBE_MODE_NATIVE_TAKEOVER, 1, 1, strict)),
            probe_expectation_name(probe_takeover_expectation(PROBE_MODE_NATIVE_TAKEOVER, 1, 1, 1)));
     printf("plan: control_env=unset optin_env=NVMTL_BACKEND=native NVMTL_NATIVE_BUS_TAKEOVER=1 "
-           "vmidb_env=NVMTL_COMPUTE_BACKEND=native (persistent VMID-B buffers)\n");
+           "vmidb_env=automatic_under_takeover (or NVMTL_COMPUTE_BACKEND=native)\n");
     printf("plan: native_vmidb_hint=%d current_expectation=%s\n", vmidb,
            probe_expectation_name(probe_takeover_expectation(mode, vmidb, 0, strict)));
 }
@@ -253,6 +261,11 @@ static int run_self_test(void)
     checks++;
     if (env_exact_one("1") && !env_exact_one("0") && !env_exact_one("yes") && !env_exact_one("") &&
         !env_exact_one(NULL)) passed++;
+    checks++;
+    if (probe_native_vmidb_hint_values("native", "1", NULL, NULL, NULL) == 1 &&
+        probe_native_vmidb_hint_values("native", NULL, NULL, NULL, NULL) == 0 &&
+        probe_native_vmidb_hint_values("radv", "1", NULL, NULL, NULL) == 0 &&
+        probe_native_vmidb_hint_values(NULL, NULL, "native", NULL, NULL) == 1) passed++;
 
     free(a); free(b); free(tex);
     printf("metal_native_bus_takeover_probe: MODE=self-test gpu_calls=0 state=%s checks=%d passed=%d\n",

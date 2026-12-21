@@ -409,12 +409,23 @@ int nvmtl_vk_shadow_diff_session_finish(nvmtl_vk_shadow_diff_session *sess,
 /* Discard an active session without comparing (waits for in-flight native BO before freeing). */
 void nvmtl_vk_shadow_diff_session_discard(nvmtl_vk_shadow_diff_session *sess);
 
-/* 1 when compute, blit, or native render (G1 or G2) opt-in is active on this process.
+/* Wave 11 / W11-NM2: 1 when NVMTL_BACKEND=native and NVMTL_NATIVE_BUS_TAKEOVER=1 are both set
+ * (strictly default-OFF; does not require NVMTL_COMPUTE_BACKEND=native). Enables persistent VMID B
+ * _nativeBuf allocation for Shared MTLBuffers and A<->B coherency boundaries. */
+int nvmtl_vk_native_bus_takeover_optin_process(void);
+
+/* Wave 11 / W11-NM2: returns the process's open VMID-B PhxBringup ('N48N') io_connect_t (g_native_phxn),
+ * opening it lazily when any native opt-in (including bus TAKEOVER) is active. Returns 0 when default-OFF
+ * or if opening fails. */
+uint64_t nvmtl_vk_native_phxn_connection(void);
+
+/* 1 when compute, blit, native render (G1 or G2), or unified-bus TAKEOVER opt-in is active on this process.
  * Used for P0 persistent VMID B BO allocation and RADV <-> Native coherence boundaries. */
 static inline int nvmtl_vk_native_any_optin_process(void)
 {
     return nvmtl_vk_native_optin_process() || nvmtl_vk_native_blit_optin_process() ||
-           nvmtl_vk_native_render_optin_process() || nvmtl_vk_native_render_g2_optin_process();
+           nvmtl_vk_native_render_optin_process() || nvmtl_vk_native_render_g2_optin_process() ||
+           nvmtl_vk_native_bus_takeover_optin_process();
 }
 
 nvmtl_drv_blit_rec *nvmtl_vk_native_blit_rec_new(void);

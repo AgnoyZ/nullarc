@@ -106,6 +106,8 @@ struct nvmtl_native_core_runtime {
     uint32_t               sync_queue_idx[NVMTL_NATIVE_QUEUE_COUNT];
     uint64_t               sync_mem_bo_handle;
     uint64_t               sync_mem_gpu_va;
+    void                  *sync_mem_cpu;
+    uint64_t               sync_mem_size;
     uint32_t               next_sync_slot;
 
     core_pipeline_slot     pipelines[NVMTL_CORE_RT_MAX_PIPELINES];
@@ -660,6 +662,8 @@ nvmtl_native_core_runtime_status nvmtl_native_core_runtime_create(
         return map_device_status(drc);
     }
     rt->sync_mem_gpu_va = sync_bo_info.gpu_va;
+    rt->sync_mem_cpu = sync_bo_info.cpu_ptr;
+    rt->sync_mem_size = sync_bo_info.size;
     if (sync_bo_info.cpu_ptr) {
         memset(sync_bo_info.cpu_ptr, 0, (size_t)sync_bo_info.size);
     }
@@ -1214,6 +1218,18 @@ nvmtl_native_core_runtime_status nvmtl_native_core_runtime_create_event(
     return NVMTL_CORE_RT_OK;
 }
 
+static void core_sync_mem_write_u64(nvmtl_native_core_runtime *rt, uint32_t event_id, uint64_t value)
+{
+    if (!rt || !rt->sync_mem_cpu || event_id >= NVMTL_SYNC_MAX_EVENTS) return;
+    const nvmtl_sync_event *ev = &rt->sync.events[event_id];
+    if (!ev->used || ev->gpu_va < rt->sync_mem_gpu_va) return;
+    const uint64_t offset = ev->gpu_va - rt->sync_mem_gpu_va;
+    if (offset > rt->sync_mem_size || rt->sync_mem_size - offset < sizeof(uint64_t) || (offset & 7ull) != 0ull)
+        return;
+    uint64_t *slot = (uint64_t *)((uint8_t *)rt->sync_mem_cpu + offset);
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+}
+
 nvmtl_native_core_runtime_status nvmtl_native_core_runtime_host_signal_event(
     nvmtl_native_core_runtime *rt,
     uint32_t event_id,
@@ -1222,7 +1238,26 @@ nvmtl_native_core_runtime_status nvmtl_native_core_runtime_host_signal_event(
     if (!rt) return NVMTL_CORE_RT_ERR_INVALID;
     nvmtl_native_core_runtime_status qst = check_not_quarantined(rt);
     if (qst != NVMTL_CORE_RT_OK) return qst;
-    return map_sync_status(nvmtl_sync_host_signal(&rt->sync, event_id, value));
+    const nvmtl_sync_status sst = nvmtl_sync_host_signal(&rt->sync, event_id, value);
+    if (sst == NVMTL_SYNC_OK) core_sync_mem_write_u64(rt, event_id, value);
+    return map_sync_status(sst);
+}
+
+nvmtl_native_core_runtime_status nvmtl_native_core_runtime_host_signal_event_safe(
+    nvmtl_native_core_runtime *rt,
+    uint32_t event_id,
+    uint64_t value,
+    int *out_advanced)
+{
+    if (out_advanced) *out_advanced = 0;
+    if (!rt) return NVMTL_CORE_RT_ERR_INVALID;
+    nvmtl_native_core_runtime_status qst = check_not_quarantined(rt);
+    if (qst != NVMTL_CORE_RT_OK) return qst;
+    int advanced = 0;
+    const nvmtl_sync_status sst = nvmtl_sync_host_complete_or_signal(&rt->sync, event_id, value, &advanced);
+    if (sst == NVMTL_SYNC_OK && advanced) core_sync_mem_write_u64(rt, event_id, value);
+    if (out_advanced) *out_advanced = advanced;
+    return map_sync_status(sst);
 }
 
 nvmtl_native_core_runtime_status nvmtl_native_core_runtime_get_event_state(

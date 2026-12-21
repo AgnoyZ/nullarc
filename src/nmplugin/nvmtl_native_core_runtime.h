@@ -308,6 +308,15 @@ nvmtl_native_core_runtime_status nvmtl_native_core_runtime_host_signal_event(
     uint32_t event_id,
     uint64_t value);
 
+/* Safe host-side setSignaledValue: completion/advance (Wave 11 / W11-NM2): completes already-encoded
+ * signals (e.g. RADV fallback) and accepts idempotent repeats without ERR_MONOTONIC, writing the new
+ * 64-bit timeline value into the CPU-mapped sync BO so live GPU WAIT_REG_MEM64 observes it. */
+nvmtl_native_core_runtime_status nvmtl_native_core_runtime_host_signal_event_safe(
+    nvmtl_native_core_runtime *rt,
+    uint32_t event_id,
+    uint64_t value,
+    int *out_advanced);
+
 nvmtl_native_core_runtime_status nvmtl_native_core_runtime_get_event_state(
     const nvmtl_native_core_runtime *rt,
     uint32_t event_id,
