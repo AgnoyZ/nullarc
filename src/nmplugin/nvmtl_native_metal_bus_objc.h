@@ -148,6 +148,8 @@ typedef struct {
     uint64_t sessions_opened;
     uint64_t sessions_committed;
     uint64_t sessions_discarded;
+    uint64_t bus_takeover_commits;
+    uint64_t bus_takeover_fallbacks;
     char     cache_dir[NVMTL_NATIVE_BUS_OBJC_CACHE_DIR_MAX];
 } nvmtl_native_bus_objc_diag;
 
@@ -175,6 +177,14 @@ typedef struct {
     uint64_t bus_resources_registered;
     uint64_t bus_resources_unregistered;
     uint64_t bus_pipelines_released;
+    /* Wave 10 / W10-NM2: unified-bus TAKEOVER commit and per-op blit counters. */
+    uint64_t bus_takeover_commits;
+    uint64_t bus_takeover_fallbacks;
+    uint64_t bus_blit_b2t_ops;
+    uint64_t bus_blit_t2b_ops;
+    uint64_t bus_blit_t2t_ops;
+    uint64_t bus_blit_mipmap_ops;
+    uint64_t bus_blit_sync_ops;
 } nvmtl_native_bus_objc_telemetry;
 
 /* Device / queue-level opt-in bus lifecycle. device_init parses env once and
@@ -283,6 +293,104 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_fill(
     nvmtl_native_bus_objc_token token,
     uint64_t dst_va, uint64_t dst_size, uint64_t offset, uint64_t length, uint8_t value,
     nvmtl_native_bus_objc_decision *out_decision);
+
+/* ---- Wave 10 / W10-NM2: the remaining MTLBlitCommandEncoder bridge ops ----------------------------------------
+ *
+ * Plain-C mirrors of nvmtl_native_blit_texture / nvmtl_native_blit_format / nvmtl_native_blit_texture_type.
+ * Objective-C never includes the bus subsystem headers (they collide with NVMTLObjects.h), so this struct is the
+ * only description an ObjC encoder hands across. The .c validates every field and converts to the bus type. */
+typedef enum {
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_INVALID = 0,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_R8_UNORM,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RG8_UNORM,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA8_UNORM,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA8_UNORM_SRGB,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BGRA8_UNORM,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BGRA8_UNORM_SRGB,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA16_FLOAT,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA32_FLOAT,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_R32_UINT,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_R32_FLOAT,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_D32_FLOAT,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BC1_RGBA_UNORM,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BC3_RGBA_UNORM,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_BC7_RGBA_UNORM,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_COUNT
+} nvmtl_native_bus_objc_blit_format;
+
+typedef enum {
+    NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_INVALID = 0,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D = 1,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D_ARRAY = 2,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_CUBE = 3,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_3D = 4,
+    NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D_MS = 5
+} nvmtl_native_bus_objc_blit_tex_type;
+
+#define NVMTL_NATIVE_BUS_OBJC_BLIT_SW_MODE_LINEAR   0u
+#define NVMTL_NATIVE_BUS_OBJC_BLIT_SW_MODE_64KB_Z_X 24u
+#define NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_IOSURFACE    (1u << 0)
+
+typedef struct {
+    uint64_t gpu_va;          /* VMID-B native backing base VA (non-zero) */
+    uint64_t size_bytes;      /* native backing bytes from gpu_va */
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;           /* 1 for 2D / 2D_ARRAY */
+    uint32_t array_length;
+    uint32_t mip_levels;
+    uint32_t sample_count;
+    uint32_t sw_mode;         /* 0 linear / 24 64KiB Z-X tiled */
+    uint32_t flags;           /* bit 0: IOSurface plane */
+    uint32_t plane;           /* IOSurface plane index */
+    uint32_t surface_id;      /* IOSurface identity (0 for non-IOSurface) */
+    uint32_t bytes_per_row;
+    uint32_t bytes_per_image;
+    int      format;          /* nvmtl_native_bus_objc_blit_format */
+    int      type;            /* nvmtl_native_bus_objc_blit_tex_type */
+} nvmtl_native_bus_objc_blit_texture;
+
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_b2t(
+    nvmtl_native_bus_objc_token token,
+    uint64_t src_va, uint64_t src_size, uint64_t src_offset,
+    uint64_t src_bytes_per_row, uint64_t src_bytes_per_image,
+    const nvmtl_native_bus_objc_blit_texture *dst_tex,
+    uint32_t dst_slice, uint32_t dst_level,
+    uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+    uint32_t width, uint32_t height, uint32_t depth,
+    nvmtl_native_bus_objc_decision *out_decision);
+
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_t2b(
+    nvmtl_native_bus_objc_token token,
+    const nvmtl_native_bus_objc_blit_texture *src_tex,
+    uint32_t src_slice, uint32_t src_level,
+    uint32_t src_x, uint32_t src_y, uint32_t src_z,
+    uint32_t width, uint32_t height, uint32_t depth,
+    uint64_t dst_va, uint64_t dst_size, uint64_t dst_offset,
+    uint64_t dst_bytes_per_row, uint64_t dst_bytes_per_image,
+    nvmtl_native_bus_objc_decision *out_decision);
+
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_t2t(
+    nvmtl_native_bus_objc_token token,
+    const nvmtl_native_bus_objc_blit_texture *src_tex,
+    uint32_t src_slice, uint32_t src_level,
+    uint32_t src_x, uint32_t src_y, uint32_t src_z,
+    const nvmtl_native_bus_objc_blit_texture *dst_tex,
+    uint32_t dst_slice, uint32_t dst_level,
+    uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+    uint32_t width, uint32_t height, uint32_t depth,
+    nvmtl_native_bus_objc_decision *out_decision);
+
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_gen_mipmaps(
+    nvmtl_native_bus_objc_token token,
+    const nvmtl_native_bus_objc_blit_texture *tex,
+    uint32_t flags,
+    nvmtl_native_bus_objc_decision *out_decision);
+
+nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_sync_resource(
+    nvmtl_native_bus_objc_token token,
+    uint64_t va, uint64_t size,
+    nvmtl_native_bus_objc_decision *out_decision);
 nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_heap_alloc(
     nvmtl_native_bus_objc_token heap_token, uint64_t heap_size, int heap_type, int queue_kind,
     uint64_t size, uint64_t align, nvmtl_native_bus_objc_decision *out_decision);
@@ -339,6 +447,37 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_query_resolve(
  * `submit` is honoured only when NVMTL_NATIVE_BUS_TAKEOVER=1 and the session is healthy; otherwise the session is
  * discarded so the RADV path stays authoritative and nothing is executed twice. Safe on unknown tokens. */
 void nvmtl_native_bus_objc_session_finish(nvmtl_native_bus_objc_token token, int submit);
+
+/* Completion callback fired exactly once, on the bus EOP-retirement thread (or with an error status at teardown
+ * / timeout). `status` is a numeric nvmtl_native_bus_status (0 = OK). */
+typedef void (*nvmtl_native_bus_objc_complete_fn)(void *user_ctx, int queue_kind,
+                                                  uint64_t submit_seq, int status);
+
+/* Wave 10 / W10-NM2: attempt a real bus TAKEOVER commit for `token`.
+ * Returns:
+ *    1  the single healthy bus session was ended and submitted to the transport; `complete` (when non-NULL)
+ *       is invoked exactly once after EOP retirement (or with an error status on timeout/teardown).
+ *    0  no takeover was taken (takeover disabled, no session, session contains an unsupported op, more than one
+ *       queue session, capacity, transport/commit failure). The caller must run its untouched RADV path.
+ *   -1  strict fail-closed refusal (NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED=1): the caller must fail the command
+ *       buffer closed instead of silently falling back. */
+int  nvmtl_native_bus_objc_session_takeover(nvmtl_native_bus_objc_token token,
+                                            nvmtl_native_bus_objc_complete_fn complete,
+                                            void *user_ctx);
+/* Alias used by the NVMTLCommandBuffer commit path; identical contract to session_takeover. */
+int  nvmtl_native_bus_objc_commit(nvmtl_native_bus_objc_token token,
+                                  nvmtl_native_bus_objc_complete_fn complete,
+                                  void *user_ctx);
+
+/* Mark `token`'s bus session(s) incomplete because an unsupported/RADV-only operation was recorded on the same
+ * command buffer (render/compute encoder, non-native resource, present fallback, ...). A later TAKEOVER commit
+ * then falls back to the untouched RADV recording instead of dropping that operation. Safe on unknown tokens. */
+void nvmtl_native_bus_objc_mark_unsupported(nvmtl_native_bus_objc_token token, const char *operation);
+
+/* Format the Wave 10 takeover/blit telemetry counters into one NUL-terminated stats line. Returns the number of
+ * bytes written excluding the NUL, or 0 on bad arguments. Always NUL-terminates when cap > 0. */
+size_t nvmtl_native_bus_objc_format_stats(const nvmtl_native_bus_objc_telemetry *tel,
+                                          char *buf, size_t cap);
 /* Drop every session (device teardown). Safe while disabled. */
 void nvmtl_native_bus_objc_sessions_reset(void);
 /* 1 when NVMTL_NATIVE_BUS_TAKEOVER=1: the caller may skip its RADV path for NATIVE_OK operations. */

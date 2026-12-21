@@ -3939,6 +3939,14 @@ static atomic_int g_nvmtl_objc_bus_enabled = 0;
 static void (*g_nvmtl_objc_bus_teardown_hook)(void);
 /* Production diag augmentation hook (transport source, takeover, session counters). */
 static void (*g_nvmtl_objc_bus_diag_hook)(nvmtl_native_bus_objc_diag *out_diag);
+/* Wave 10 / W10-NM2: called before a bus is destroyed so the ObjC bridge can stop its EOP-retirement poller
+ * (which may be polling this bus) and drain pending takeover completions with an error status. */
+static void (*g_nvmtl_objc_bus_predestroy_hook)(void);
+
+/* Weak defaults keep this translation unit linkable without the production ObjC bridge. The strong definitions
+ * live in nvmtl_native_metal_bus_objc.c. */
+__attribute__((weak)) void nvmtl_native_bus_objc_install_hooks(void) {}
+__attribute__((weak)) void nvmtl_native_bus_objc_fill_extra_telemetry(nvmtl_native_bus_objc_telemetry *out) { (void)out; }
 
 void nvmtl_native_bus_objc_set_teardown_hook(void (*fn)(void))
 {
@@ -3948,6 +3956,11 @@ void nvmtl_native_bus_objc_set_teardown_hook(void (*fn)(void))
 void nvmtl_native_bus_objc_set_diag_hook(void (*fn)(nvmtl_native_bus_objc_diag *))
 {
     g_nvmtl_objc_bus_diag_hook = fn;
+}
+
+void nvmtl_native_bus_objc_set_predestroy_hook(void (*fn)(void))
+{
+    g_nvmtl_objc_bus_predestroy_hook = fn;
 }
 
 nvmtl_native_bus *nvmtl_native_bus_objc_bus_borrow(void)
@@ -4023,6 +4036,8 @@ void nvmtl_native_bus_objc_device_dealloc(void)
         g_nvmtl_objc_bus_state.device_refs--;
     if (g_nvmtl_objc_bus_state.device_refs == 0) {
         if (g_nvmtl_objc_bus_state.bus) {
+            /* Stop any EOP-retirement poller before the bus it polls is destroyed. */
+            if (g_nvmtl_objc_bus_predestroy_hook) g_nvmtl_objc_bus_predestroy_hook();
             nvmtl_native_bus_destroy(g_nvmtl_objc_bus_state.bus);
             g_nvmtl_objc_bus_state.bus = NULL;
         }
@@ -4043,6 +4058,10 @@ size_t nvmtl_native_bus_objc_transport_ops_size(void)
 nvmtl_native_bus_objc_status nvmtl_native_bus_objc_configure_transport_raw(
     const void *transport_ops, size_t transport_ops_size)
 {
+    /* Install the production bridge hooks whenever the bridge is used, including unit tests that call
+     * nvmtl_native_bus_objc_device_init() + configure_transport_raw() directly. The weak no-op default
+     * keeps this TU linkable without the ObjC bridge. */
+    nvmtl_native_bus_objc_install_hooks();
     pthread_mutex_lock(&g_nvmtl_objc_bus_lock);
     if (!g_nvmtl_objc_bus_state.parsed) objc_parse_env_locked();
     if (!g_nvmtl_objc_bus_state.enabled) {
@@ -4085,7 +4104,11 @@ nvmtl_native_bus_objc_status nvmtl_native_bus_objc_configure_transport_raw(
     g_nvmtl_objc_bus_state.transport_supplied = 1;
     g_nvmtl_objc_bus_state.bus = bus;
     g_nvmtl_objc_bus_state.bus_created = 1;
-    if (old_bus) nvmtl_native_bus_destroy(old_bus);
+    if (old_bus) {
+        /* The old bus may still be polled by the ObjC EOP-retirement thread; stop it before the bus dies. */
+        if (g_nvmtl_objc_bus_predestroy_hook) g_nvmtl_objc_bus_predestroy_hook();
+        nvmtl_native_bus_destroy(old_bus);
+    }
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
     return NVMTL_NATIVE_BUS_OBJC_STATUS_OK;
 }
@@ -4173,6 +4196,8 @@ void nvmtl_native_bus_objc_get_telemetry(nvmtl_native_bus_objc_telemetry *out_te
         out_telemetry->bus_pipelines_released = c.bus_pipelines_released;
     }
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
+    /* Wave 10 / W10-NM2 takeover + per-op blit counters live beside the sessions in the ObjC bridge. */
+    nvmtl_native_bus_objc_fill_extra_telemetry(out_telemetry);
 }
 
 static nvmtl_native_route_reason objc_reason_from_int(int reason_hint)

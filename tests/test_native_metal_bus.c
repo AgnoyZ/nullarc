@@ -225,6 +225,39 @@ static int walk_pm4_type3(const uint32_t *ib, uint32_t ndw)
     return count;
 }
 
+static int pm4_first_op_index(const uint32_t *ib, uint32_t ndw, uint32_t op)
+{
+    uint32_t pos = 0u;
+    if (!ib) return -1;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        if ((hdr >> 30) != 3u) return -1;
+        const uint32_t cur = (hdr >> 8) & 0xFFu;
+        const uint32_t pay = ((hdr >> 16) & 0x3FFFu) + 1u;
+        if (cur == op) return (int)pos;
+        if (pos + 1u + pay > ndw) return -1;
+        pos += 1u + pay;
+    }
+    return -1;
+}
+
+static int pm4_count_op(const uint32_t *ib, uint32_t ndw, uint32_t op)
+{
+    uint32_t pos = 0u;
+    int n = 0;
+    if (!ib) return -1;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        if ((hdr >> 30) != 3u) return -1;
+        const uint32_t cur = (hdr >> 8) & 0xFFu;
+        const uint32_t pay = ((hdr >> 16) & 0x3FFFu) + 1u;
+        if (cur == op) n++;
+        if (pos + 1u + pay > ndw) return -1;
+        pos += 1u + pay;
+    }
+    return n;
+}
+
 /* ---- Env Gating Names & Defaults --------------------------------------------------------------------------------- */
 
 static void test_env_gating(void)
@@ -3856,6 +3889,292 @@ static void test_objc_encode_bridge(void)
     }
 }
 
+
+/* ---- Wave 10 / W10-NM2: bus-level mixed Blit + Sync + Compute TAKEOVER / EOP retirement ---------------------- */
+
+typedef struct { int done; int status; uint64_t seq; } bus_eop_ctx;
+static void bus_eop_done(void *user, nvmtl_native_queue_kind q, uint64_t seq, nvmtl_native_bus_status st)
+{
+    (void)q;
+    bus_eop_ctx *c = (bus_eop_ctx *)user;
+    if (!c) return;
+    c->status = (int)st;
+    c->seq = seq;
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
+
+static void test_bus_takeover_mixed_ordering(void)
+{
+    bus_rig r;
+    CHECK(rig_init(&r, 1, 0, NULL, 16384u) == NVMTL_NATIVE_BUS_OK, "mixed takeover rig create");
+    r.mock.auto_complete = 1;
+    nvmtl_native_bus *bus = r.bus;
+    nvmtl_native_bus_decision dec;
+
+    nvmtl_isa_entry_meta_t meta;
+    fill_synth_meta(&meta, "cs_mixed_takeover", NVMTL_ISA_STAGE_CS, 0x31u, 0u);
+    synth_compiler_ctx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.scratch_override = UINT32_MAX;
+    nvmtl_native_bus_pipeline_info pinfo;
+    memset(&pinfo, 0, sizeof(pinfo));
+    CHECK(nvmtl_native_bus_pipeline_resolve(bus, &meta, NULL, synth_compile_fn, &sctx, &pinfo, &dec) ==
+          NVMTL_NATIVE_BUS_OK, "mixed takeover compute pipeline resolved");
+
+    uint64_t src_res = 0ull, dst_res = 0ull, fence_va = 0ull, event_va = 0ull;
+    uint32_t fence_id = 0u, event_id = 0u;
+    nvmtl_native_bo_info src_bo = {0}, dst_bo = {0};
+    CHECK(bus_alloc_bo(bus, 65536u, 4096u, &src_res, &src_bo) &&
+          bus_alloc_bo(bus, 65536u, 4096u, &dst_res, &dst_bo), "mixed takeover buffers allocated");
+    CHECK(nvmtl_native_bus_create_fence(bus, &fence_id, &fence_va, &dec) == NVMTL_NATIVE_BUS_OK &&
+          nvmtl_native_bus_create_event(bus, &event_id, &event_va, &dec) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover fence/event created");
+
+    nvmtl_native_bus_cmdbuf *cb = NULL;
+    CHECK(nvmtl_native_bus_cmdbuf_begin(bus, NVMTL_NATIVE_QUEUE_COMPUTE, &cb, &dec) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover compute cb begin");
+    nvmtl_native_blit_buffer src = { src_bo.gpu_va, src_bo.size };
+    nvmtl_native_blit_buffer dst = { dst_bo.gpu_va, dst_bo.size };
+    CHECK(nvmtl_native_bus_blit_fill_buffer(bus, cb, &dst, 0u, 4096u, 0x5Au, &dec) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover blit fill");
+    CHECK(nvmtl_native_bus_blit_copy_buffer(bus, cb, &src, 0u, &dst, 4096u, 4096u, &dec) ==
+          NVMTL_NATIVE_BUS_OK, "mixed takeover blit copy");
+    CHECK(nvmtl_native_bus_cmdbuf_signal_event(bus, cb, event_id, 9ull,
+                                               NVMTL_SYNC_SIGNAL_BOTTOM_OF_PIPE_TS, &dec) ==
+          NVMTL_NATIVE_BUS_OK, "mixed takeover event signal");
+    CHECK(nvmtl_native_bus_cmdbuf_update_fence(bus, cb, fence_id, &dec) == NVMTL_NATIVE_BUS_OK &&
+          nvmtl_native_bus_cmdbuf_wait_fence(bus, cb, fence_id, &dec) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover fence update/wait");
+    CHECK(nvmtl_native_bus_blit_synchronize_resource(bus, cb, &dst, &dec) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover blit synchronizeResource");
+    nvmtl_native_bus_compute_dispatch_desc cd;
+    memset(&cd, 0, sizeof(cd));
+    cd.pipeline_handle = pinfo.pipeline_handle;
+    cd.grid_x = 4u; cd.grid_y = 1u; cd.grid_z = 1u;
+    cd.tg_x = 64u; cd.tg_y = 1u; cd.tg_z = 1u;
+    CHECK(nvmtl_native_bus_compute_dispatch(bus, cb, &cd, &dec) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover compute dispatch");
+    CHECK(nvmtl_native_bus_cmdbuf_end(cb, &dec) == NVMTL_NATIVE_BUS_OK, "mixed takeover cb end");
+
+    const uint32_t *ib = nvmtl_native_bus_cmdbuf_ib_data(cb);
+    const uint32_t ndw = nvmtl_native_bus_cmdbuf_ib_dwords(cb);
+    const int i_dma = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_DMA_DATA);
+    const int i_flush = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_EVENT_WRITE);
+    const int i_acq = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_ACQUIRE_MEM);
+    const int i_disp = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_DISPATCH_DIRECT);
+    CHECK(i_dma >= 0 && i_flush > i_dma && i_acq > i_flush && i_disp > i_acq,
+          "mixed takeover IB orders DMA -> CS_PARTIAL_FLUSH -> ACQUIRE_MEM -> compute DISPATCH");
+    CHECK(pm4_count_op(ib, ndw, NVMTL_NBLIT_PKT3_OP_ACQUIRE_MEM) >= 2,
+          "mixed takeover blit ops emit their barrier pairs before compute");
+
+    bus_eop_ctx ectx;
+    memset(&ectx, 0, sizeof(ectx));
+    uint64_t seq = 0ull;
+    CHECK(nvmtl_native_bus_cmdbuf_commit(cb, bus_eop_done, &ectx, &seq, &dec) == NVMTL_NATIVE_BUS_OK &&
+          seq != 0ull, "mixed takeover commit returns a submit sequence");
+    nvmtl_native_bus_poll_result pr;
+    memset(&pr, 0, sizeof(pr));
+    CHECK(nvmtl_native_bus_poll(bus, &pr) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover poll retires the EOP fence");
+    CHECK(__atomic_load_n(&ectx.done, __ATOMIC_ACQUIRE) == 1 && ectx.status == 0 && ectx.seq == seq,
+          "mixed takeover completion callback fires after EOP retirement");
+    nvmtl_native_bus_cmdbuf_destroy(cb);
+    CHECK(nvmtl_native_bus_pipeline_release(bus, pinfo.pipeline_handle, &dec) == NVMTL_NATIVE_BUS_OK,
+          "mixed takeover pipeline released");
+    rig_destroy(&r);
+}
+
+/* ---- Wave 10 / W10-NM2: ObjC remaining-Blit bridge + TAKEOVER commit/EOP retirement -------------------------- */
+
+typedef struct {
+    int      done;
+    int      status;
+    uint64_t seq;
+} takeover_cb_ctx;
+
+static void takeover_test_done(void *user, int queue_kind, uint64_t seq, int status)
+{
+    (void)queue_kind;
+    takeover_cb_ctx *c = (takeover_cb_ctx *)user;
+    if (!c) return;
+    c->status = status;
+    c->seq = seq;
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
+
+static void init_bridge_blit_tex(nvmtl_native_bus_objc_blit_texture *t, uint64_t va, uint64_t size,
+                                 uint32_t mips)
+{
+    memset(t, 0, sizeof(*t));
+    t->gpu_va = va;
+    t->size_bytes = size;
+    t->width = 64u;
+    t->height = 64u;
+    t->depth = 1u;
+    t->array_length = 1u;
+    t->mip_levels = mips;
+    t->sample_count = 1u;
+    t->sw_mode = NVMTL_NATIVE_BUS_OBJC_BLIT_SW_MODE_LINEAR;
+    t->bytes_per_row = 256u;
+    t->bytes_per_image = 16384u;
+    t->format = NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA8_UNORM;
+    t->type = NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D;
+}
+
+static void test_objc_bus_takeover_blit_sync(void)
+{
+    const char *envs[] = {
+        "NVMTL_BACKEND", "NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED",
+        "NVMTL_NATIVE_BUS_TAKEOVER", "NVMTL_NATIVE_BUS_PRESENT"
+    };
+    char saved[4][128];
+    memset(saved, 0, sizeof(saved));
+    for (int i = 0; i < 4; i++) {
+        const char *v = getenv(envs[i]);
+        if (v) snprintf(saved[i], sizeof(saved[i]), "%s", v);
+        unsetenv(envs[i]);
+    }
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    nvmtl_native_mock_transport mock;
+    nvmtl_native_mock_init(&mock);
+    mock.auto_complete = 1;
+    const nvmtl_native_transport_ops ops = nvmtl_native_mock_ops(&mock);
+    nvmtl_native_bus_objc_decision dec;
+    nvmtl_native_bus_objc_telemetry tel;
+
+    setenv("NVMTL_BACKEND", "native", 1);
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_configure_transport_raw(&ops, sizeof(ops)) ==
+          NVMTL_NATIVE_BUS_OBJC_STATUS_OK && nvmtl_native_bus_objc_bus_is_active() == 1,
+          "W10 blit bridge opt-in bus active");
+
+    const uint64_t src_va = 0x0000000200000000ull, dst_va = 0x0000000200010000ull;
+    const uint64_t tex_a_va = 0x0000000200020000ull, tex_b_va = 0x0000000200030000ull;
+    const uint64_t tex_mip_va = 0x0000000200040000ull;
+    nvmtl_native_bus_objc_blit_texture tex_a, tex_b, tex_mip, tex_bad;
+    init_bridge_blit_tex(&tex_a, tex_a_va, 131072u, 1u);
+    init_bridge_blit_tex(&tex_b, tex_b_va, 131072u, 1u);
+    init_bridge_blit_tex(&tex_mip, tex_mip_va, 131072u, 2u);
+    tex_mip.bytes_per_image = 0u; /* mip chains need the auto slice stride (>= chain_size) */
+    tex_bad = tex_a;
+    tex_bad.format = NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_INVALID;
+
+    void *tok = (void *)(uintptr_t)0x7101;
+    CHECK(nvmtl_native_bus_objc_encode_blit_b2t(tok, src_va, 65536u, 0u, 256u, 16384u,
+                                                &tex_a, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge B2T encodes natively");
+    CHECK(nvmtl_native_bus_objc_encode_blit_t2b(tok, &tex_a, 0u, 0u, 0u, 0u, 0u,
+                                                64u, 64u, 1u, dst_va, 65536u, 0u, 256u, 16384u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge T2B encodes natively");
+    CHECK(nvmtl_native_bus_objc_encode_blit_t2t(tok, &tex_a, 0u, 0u, 0u, 0u, 0u,
+                                                &tex_b, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge T2T encodes natively");
+    CHECK(nvmtl_native_bus_objc_encode_blit_gen_mipmaps(tok, &tex_mip, 0u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge generateMipmaps encodes natively");
+    CHECK(nvmtl_native_bus_objc_encode_blit_sync_resource(tok, dst_va, 65536u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge synchronizeResource encodes natively");
+
+    /* Event/fence ops join the same COMPUTE session (event/fence gate uses the existing session). */
+    void *tok_ev = (void *)(uintptr_t)0x7202, *tok_fence = (void *)(uintptr_t)0x7303;
+    CHECK(nvmtl_native_bus_objc_encode_event_signal(tok, tok_ev, 5ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge event signal joins the blit session");
+    CHECK(nvmtl_native_bus_objc_encode_fence_update(tok, tok_fence, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge fence update joins the blit session");
+
+    /* Fail-closed invalid VA / unsupported format / overlap on a separate token (a PASSTHROUGH poisons only
+     * that command buffer, exactly as it would in the real encode hooks). */
+    void *tok_bad = (void *)(uintptr_t)0x7606;
+    CHECK(nvmtl_native_bus_objc_encode_blit_b2t(tok_bad, 0ull, 65536u, 0u, 256u, 16384u,
+                                                &tex_a, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT && dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG,
+          "bridge B2T zero source VA rejects INVALID_ARG");
+    CHECK(nvmtl_native_bus_objc_encode_blit_b2t(tok_bad, src_va, 65536u, 0u, 256u, 16384u,
+                                                &tex_bad, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_FORMAT,
+          "bridge B2T unsupported format falls back to RADV");
+    CHECK(nvmtl_native_bus_objc_encode_blit_t2t(tok_bad, &tex_a, 0u, 0u, 0u, 0u, 0u,
+                                                &tex_a, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT && dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_OVERLAP,
+          "bridge T2T self-overlap rejects OVERLAP");
+    CHECK(nvmtl_native_bus_objc_encode_blit_sync_resource(tok_bad, 0ull, 0ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT, "bridge synchronizeResource zero span rejects");
+    nvmtl_native_bus_objc_session_finish(tok_bad, 0);
+
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_blit_b2t_ops == 1u && tel.bus_blit_t2b_ops == 1u && tel.bus_blit_t2t_ops == 1u &&
+          tel.bus_blit_mipmap_ops == 1u && tel.bus_blit_sync_ops == 1u,
+          "bridge per-op blit telemetry counters advance");
+    char stats[512];
+    const size_t sn = nvmtl_native_bus_objc_format_stats(&tel, stats, sizeof(stats));
+    CHECK(sn > 0u && strstr(stats, "bus_blit_b2t_ops=1") != NULL &&
+          strstr(stats, "bus_blit_t2b_ops=1") != NULL && strstr(stats, "bus_blit_t2t_ops=1") != NULL &&
+          strstr(stats, "bus_blit_mipmap_ops=1") != NULL && strstr(stats, "bus_blit_sync_ops=1") != NULL,
+          "bridge telemetry formats into the bus stats line");
+
+    /* TAKEOVER commit: single healthy session is ended, submitted, and completed via the EOP poller. */
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    takeover_cb_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    const int tk = nvmtl_native_bus_objc_session_takeover(tok, takeover_test_done, &ctx);
+    CHECK(tk == 1, "takeover commits the single healthy bus session");
+    for (int i = 0; i < 500 && !__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE); i++) usleep(2000);
+    CHECK(__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE) == 1 && ctx.status == 0 && ctx.seq != 0ull,
+          "takeover completion callback fires on EOP retirement with OK");
+    CHECK(mock.total_submits >= 1u, "takeover submitted exactly on the bus transport");
+    nvmtl_native_bus_objc_diag d;
+    memset(&d, 0, sizeof(d));
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(d.sessions_committed >= 1u && d.bus_takeover_commits >= 1u,
+          "takeover commit/session counters advance");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_takeover_commits >= 1u, "telemetry takeover commit counter advances");
+
+    /* Mixed-unsupported fallback: an unsupported op on the same command buffer poisons the session. */
+    void *tok_poison = (void *)(uintptr_t)0x7404;
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill(tok_poison, dst_va, 65536u, 0u, 64u, 0x33u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "poison token records a supported op first");
+    CHECK(nvmtl_native_bus_objc_encode_blit_b2t(tok_poison, src_va, 65536u, 0u, 256u, 16384u,
+                                                &tex_bad, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH, "poison token records an unsupported op");
+    const uint64_t submits_before = mock.total_submits;
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_poison, NULL, NULL) == 0,
+          "mixed-unsupported session refuses takeover (RADV fallback)");
+    CHECK(mock.total_submits == submits_before, "refused takeover submits nothing");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_takeover_fallbacks >= 1u, "telemetry takeover fallback counter advances");
+    nvmtl_native_bus_objc_session_finish(tok_poison, 0);
+    unsetenv("NVMTL_NATIVE_BUS_TAKEOVER");
+
+    /* Strict fail-closed: an explicitly poisoned session refuses takeover with -1, not a silent fallback. */
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    setenv("NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED", "1", 1);
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_configure_transport_raw(&ops, sizeof(ops)) ==
+          NVMTL_NATIVE_BUS_OBJC_STATUS_OK, "strict bridge reconfigured");
+    void *tok_strict = (void *)(uintptr_t)0x7505;
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill(tok_strict, dst_va, 65536u, 0u, 64u, 0x44u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "strict token records supported op");
+    nvmtl_native_bus_objc_mark_unsupported(tok_strict, "test.strict");
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_strict, NULL, NULL) == -1,
+          "strict poisoned takeover fails closed with -1");
+    unsetenv("NVMTL_NATIVE_BUS_TAKEOVER");
+    unsetenv("NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED");
+
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(mock.live_bos == 0u, "W10 blit/takeover teardown leaves zero mock BOs");
+    nvmtl_native_mock_cleanup(&mock);
+
+    for (int i = 0; i < 4; i++) {
+        if (saved[i][0]) setenv(envs[i], saved[i], 1); else unsetenv(envs[i]);
+    }
+}
+
 int main(void)
 {
     test_env_gating();
@@ -3872,6 +4191,8 @@ int main(void)
     test_strict_fail_closed();
     test_objc_bridge();
     test_objc_encode_bridge();
+    test_objc_bus_takeover_blit_sync();
+    test_bus_takeover_mixed_ordering();
 
     printf("test_native_metal_bus: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

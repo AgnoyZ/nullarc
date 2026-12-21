@@ -61,7 +61,8 @@ class Wave8TransportAndPresentContractTests(unittest.TestCase):
         # Atomic bus replacement: build new bus before destroying previous transport/bus.
         bus = read("src/nmplugin/nvmtl_native_metal_bus.c")
         self.assertIn("nvmtl_native_bus *old_bus = g_nvmtl_objc_bus_state.bus;", bus)
-        self.assertIn("if (old_bus) nvmtl_native_bus_destroy(old_bus);", bus)
+        self.assertIn("if (g_nvmtl_objc_bus_predestroy_hook) g_nvmtl_objc_bus_predestroy_hook();", bus)
+        self.assertIn("nvmtl_native_bus_destroy(old_bus);", bus)
 
         # Plugin build script compiles the transport/bridge units into the bundle.
         build = read("src/nmplugin/build.sh")

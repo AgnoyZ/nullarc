@@ -61,6 +61,8 @@ class MetalNativePresentProbeTests(unittest.TestCase):
                 "QuartzCore",
                 "-framework",
                 "CoreGraphics",
+                "-framework",
+                "AppKit",
                 str(PROBE_SRC),
                 "-o",
                 str(cls.binary),
@@ -80,6 +82,7 @@ class MetalNativePresentProbeTests(unittest.TestCase):
         self.assertIn("#import <Metal/Metal.h>", src)
         self.assertIn("#import <Foundation/Foundation.h>", src)
         self.assertIn("#import <QuartzCore/QuartzCore.h>", src)
+        self.assertIn("#import <AppKit/AppKit.h>", src)
 
         # Drawable-backed present path and synthetic MSL shader.
         self.assertIn("CAMetalLayer", src)
@@ -124,17 +127,23 @@ class MetalNativePresentProbeTests(unittest.TestCase):
             "headless_contract=",
             "windowed_contract=",
             "probe_present_contract",
+            "--windowed",
+            "NSWindow",
+            "windowed_mode=",
+            "windowed_contract_expected=",
+            "windowed_native",
+            "windowed_radv_fallback",
         ):
             self.assertIn(token, src)
 
         # Live device creation only inside live_main(), reached after the explicit ack gate.
         device_expr = "id<MTLDevice> device = MTLCreateSystemDefaultDevice();"
         self.assertEqual(src.count(device_expr), 1)
-        live_def = src.index("static int live_main(void)")
+        live_def = src.index("static int live_main(")
         device_call = src.index(device_expr)
         main_def = src.index("int main(int argc, char **argv)")
         ack_gate = src.index("if (!ack_live)")
-        main_live_call = src.index("return live_main();")
+        main_live_call = src.index("return live_main(want_windowed);")
         self.assertLess(live_def, device_call)
         self.assertLess(device_call, main_def)
         self.assertLess(main_def, ack_gate)
@@ -162,6 +171,7 @@ class MetalNativePresentProbeTests(unittest.TestCase):
         self.assertIn("/Metal.framework/", linkage)
         self.assertIn("/Foundation.framework/", linkage)
         self.assertIn("/QuartzCore.framework/", linkage)
+        self.assertIn("/AppKit.framework/", linkage)
         self.assertNotIn("NVMTLDriver", linkage)
         self.assertNotIn("libnullarc_air_nir", linkage)
 
@@ -178,6 +188,12 @@ class MetalNativePresentProbeTests(unittest.TestCase):
                              "target=64x64", "pixels=4096"]),
             (["--self-test"], ["MODE=self-test", "gpu_calls=0", "state=ok", "checks="]),
             (["--validate-source"], ["MODE=validate-source", "gpu_calls=0", "state=ok"]),
+            (["--dry-run", "--windowed"], ["MODE=dry-run", "gpu_calls=0", "state=skipped",
+                                           "windowed=1", "windowed_mode=1",
+                                           "windowed_contract_expected=windowed_radv_fallback",
+                                           "window_size=64x64", "framebufferOnly=NO"]),
+            (["--self-test", "--windowed"], ["MODE=self-test", "gpu_calls=0", "state=ok",
+                                             "windowed=1", "checks="]),
         ):
             run = subprocess.run(
                 [str(self.binary)] + args,
@@ -266,9 +282,24 @@ class MetalNativePresentProbeTests(unittest.TestCase):
         self.assertEqual(dry_gate_off.returncode, 0, dry_gate_off.stderr)
         self.assertIn("present_gate=off", dry_gate_off.stdout)
 
+        dry_win = subprocess.run(
+            [str(self.binary), "--dry-run", "--windowed"],
+            capture_output=True, text=True, timeout=15, env=env_optin,
+        )
+        self.assertEqual(dry_win.returncode, 0, dry_win.stderr)
+        self.assertIn("windowed=1", dry_win.stdout)
+        self.assertIn("windowed_contract_expected=windowed_native", dry_win.stdout)
+
+        dry_win_off = subprocess.run(
+            [str(self.binary), "--dry-run", "--windowed"],
+            capture_output=True, text=True, timeout=15, env=clean_env(),
+        )
+        self.assertEqual(dry_win_off.returncode, 0, dry_win_off.stderr)
+        self.assertIn("windowed_contract_expected=windowed_radv_fallback", dry_win_off.stdout)
+
     def test_live_requires_explicit_ack_and_usage_errors(self):
         refused = subprocess.run(
-            [str(self.binary), "--live"],
+            [str(self.binary), "--live", "--windowed"],
             capture_output=True, text=True, timeout=15, env=clean_env(),
         )
         self.assertEqual(refused.returncode, 3, refused.stderr)
