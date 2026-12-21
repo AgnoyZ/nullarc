@@ -1229,18 +1229,22 @@ static uint64_t nvmtl_surface_keep_grace(void) {
     dispatch_once(&once, ^{ grace = nvmtl_surface_keep_grace_ns(getenv("NVMTL_SURF_KEEP_GRACE_MS")); });
     return grace;
 }
-// Wave 8B RC2: the caps are configurable (NVMTL_SURF_KEEP_MAX_ENTRIES / _MAX_BYTES) and clamped by the pure
-// header policy, so a typo cannot disable retention or pin the whole GPUVM. Parsed once per process.
+// Wave 8B RC2 + Wave 8C (Item 229): the caps are configurable (NVMTL_SURF_KEEP_MAX_ENTRIES / _MAX_BYTES) and
+// clamped by the pure header policy, so a typo cannot disable retention or pin the whole GPUVM. Parsed once per
+// process. Defaults are process-scoped: WindowServer keeps the larger desktop swapchain bound (128 / 512 MiB),
+// every other process keeps the historical 64 / 256 MiB because all of them share the kernel's wired budget.
 typedef struct nvmtl_surface_keep_limits { uint64_t max_entries; uint64_t max_bytes; } nvmtl_surface_keep_limits;
 static nvmtl_surface_keep_limits nvmtl_surface_keep_caps(void) {
     static nvmtl_surface_keep_limits caps;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        caps.max_entries = nvmtl_surface_keep_max_entries(getenv("NVMTL_SURF_KEEP_MAX_ENTRIES"));
-        caps.max_bytes = nvmtl_surface_keep_max_bytes(getenv("NVMTL_SURF_KEEP_MAX_BYTES"));
-        nvlog("surface keep: caps entries=%llu bytes=%llu grace=%llu ms",
+        const char *pn = getprogname();
+        const int isWS = pn && !strcmp(pn, "WindowServer");
+        caps.max_entries = nvmtl_surface_keep_max_entries_proc(getenv("NVMTL_SURF_KEEP_MAX_ENTRIES"), isWS);
+        caps.max_bytes = nvmtl_surface_keep_max_bytes_proc(getenv("NVMTL_SURF_KEEP_MAX_BYTES"), isWS);
+        nvlog("surface keep: caps entries=%llu bytes=%llu grace=%llu ms (proc=%s, ws=%d)",
               (unsigned long long)caps.max_entries, (unsigned long long)caps.max_bytes,
-              (unsigned long long)(nvmtl_surface_keep_grace() / 1000000ull));
+              (unsigned long long)(nvmtl_surface_keep_grace() / 1000000ull), pn ? pn : "?", isWS);
     });
     return caps;
 }
@@ -1255,8 +1259,15 @@ static unsigned nvmtl_surface_keep_stats_ms(void) {
     });
     return ms;
 }
+// Bytes of GPUVM the keep table pins: the plain sum of every root backing's size (each keep entry owns its own
+// Host Bo / image; descriptor variants are separate roots, not shared spans).
+static uint64_t nvmtl_surface_keep_total_bytes(NSDictionary *keep) {
+    uint64_t bytes = 0;
+    for (NVMTLTexture *b in keep.allValues) bytes += b->_surfKeepBytes;
+    return bytes;
+}
 // Rate-limited, opt-in (NVMTL_WS_HOTPATH_STATS_MS, default 0 = off) surface-cache telemetry: the hot-path
-// counters plus keep entry/unique-byte/eviction totals, so a live Phase A A/B can measure miss and eviction
+// counters plus keep entry/byte/eviction totals, so a live Phase A A/B can measure miss and eviction
 // drops instead of inferring them from `sample`. Zero overhead when off (one cached branch per insert).
 static void nvmtl_surface_keep_maybe_log(NSDictionary *keep) {
     const unsigned ms = nvmtl_surface_keep_stats_ms();
@@ -1268,15 +1279,9 @@ static void nvmtl_surface_keep_maybe_log(NSDictionary *keep) {
     if (!atomic_compare_exchange_strong(&next_ns, &next, now + (uint64_t)ms * 1000000ull)) return;
     nvmtl_ws_hotpath_stats st;
     nvmtl_ws_hotpath_stats_snapshot(&st);
-    nvmtl_surface_keep_acct acct;
-    nvmtl_surface_keep_acct_reset(&acct);
-    for (NVMTLTexture *b in keep.allValues)
-        if (b->_surf)
-            (void)nvmtl_surface_keep_acct_add(&acct, (uint32_t)IOSurfaceGetID(b->_surf), (uint32_t)b->_plane,
-                                              b->_surfKeepBytes);
     char line[512];
     if (nvmtl_ws_hotpath_stats_format(&st, (uint64_t)keep.count,
-                                      nvmtl_surface_keep_acct_unique_bytes(&acct),
+                                      nvmtl_surface_keep_total_bytes(keep),
                                       atomic_load(&g_surface_keep_evictions), line, sizeof line))
         nvlog("%s", line);
 }
@@ -1313,23 +1318,18 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     if (evict.count) atomic_fetch_add(&g_surface_keep_evictions, (uint64_t)evict.count);
     for (NSString *k in evict) [keep removeObjectForKey:k];
     // Strict bounds, independent of grace: retain at most the configured entries / bytes, evicting the least
-    // recently used first. Byte accounting is per unique (IOSurfaceID, plane): descriptor-variant wrappers of one
-    // root surface share one GPUVM span and count once, so a single hot surface cannot consume several slots.
+    // recently used first. Byte accounting sums every root backing: each keep entry owns its own Host Bo or
+    // private image (descriptor variants are separate roots), so deduplicating by (IOSurfaceID, plane) would let
+    // one process pin up to the entry cap while the budget reported a single span (Item 229).
     const nvmtl_surface_keep_limits caps = nvmtl_surface_keep_caps();
-    nvmtl_surface_keep_acct acct;
-    nvmtl_surface_keep_acct_reset(&acct);
-    for (NVMTLTexture *b in keep.allValues)
-        if (b->_surf)
-            (void)nvmtl_surface_keep_acct_add(&acct, (uint32_t)IOSurfaceGetID(b->_surf), (uint32_t)b->_plane,
-                                              b->_surfKeepBytes);
-    uint64_t bytes = nvmtl_surface_keep_acct_unique_bytes(&acct);
+    uint64_t bytes = nvmtl_surface_keep_total_bytes(keep);
     uint64_t evicted_by_cap = 0;
     while (keep.count && nvmtl_surface_keep_over_cap((uint64_t)keep.count, bytes, caps.max_entries, caps.max_bytes)) {
-        uint64_t used[NVMTL_SURF_KEEP_ACCT_CAP];
-        __unsafe_unretained NSString *keys[NVMTL_SURF_KEEP_ACCT_CAP];
+        uint64_t used[NVMTL_SURF_KEEP_PICK_CAP];
+        __unsafe_unretained NSString *keys[NVMTL_SURF_KEEP_PICK_CAP];
         NSUInteger m = 0;
         for (NSString *k in keep) {
-            if (m >= (NSUInteger)NVMTL_SURF_KEEP_ACCT_CAP) break;
+            if (m >= (NSUInteger)NVMTL_SURF_KEEP_PICK_CAP) break;
             NVMTLTexture *b = keep[k];
             keys[m] = k; used[m] = b->_surfKeepUsed; m++;
         }
@@ -1337,9 +1337,7 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
         if (pick >= m) break;
         NSString *oldestKey = keys[pick];
         NVMTLTexture *b = keep[oldestKey];
-        if (b->_surf)
-            (void)nvmtl_surface_keep_acct_remove(&acct, (uint32_t)IOSurfaceGetID(b->_surf), (uint32_t)b->_plane);
-        bytes = nvmtl_surface_keep_acct_unique_bytes(&acct);
+        bytes = nvmtl_surface_keep_sub_bytes(bytes, b->_surfKeepBytes);
         [keep removeObjectForKey:oldestKey];
         evicted_by_cap++;
     }

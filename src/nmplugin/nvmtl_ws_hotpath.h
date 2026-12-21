@@ -146,7 +146,7 @@ unsigned nvmtl_ws_hotpath_stats_interval_ms(const char *value);
 /* Formats one stable, parseable line into out[cap]. Returns 1 when the whole
  * line fit, 0 otherwise (out is always NUL-terminated when cap > 0). */
 int nvmtl_ws_hotpath_stats_format(const nvmtl_ws_hotpath_stats *st,
-                                  uint64_t keep_entries, uint64_t keep_unique_bytes,
+                                  uint64_t keep_entries, uint64_t keep_bytes,
                                   uint64_t keep_evictions, char *out, size_t cap);
 
 /* ---- 1. Bounded Thread-Safe IOSurface Fast-Key Cache ---- */

@@ -473,6 +473,17 @@ int main(void) {
     check(nvmtl_surface_keep_over_cap(0, 512ull * 1024 * 1024 + 1, NVMTL_SURF_KEEP_DEFAULT_MAX_ENTRIES,
                                       NVMTL_SURF_KEEP_DEFAULT_MAX_BYTES), "over 512 MiB");
 
+    // Item 229: non-WindowServer processes keep the historical 64 / 256 MiB default; per-root byte sum.
+    check(nvmtl_surface_keep_max_entries_proc(NULL, 0) == 64u, "app default entries");
+    check(nvmtl_surface_keep_max_bytes_proc(NULL, 0) == 256ull * 1024 * 1024, "app default bytes");
+    check(nvmtl_surface_keep_max_entries_proc(NULL, 1) == 128u, "ws default entries");
+    check(nvmtl_surface_keep_max_bytes_proc(NULL, 1) == 512ull * 1024 * 1024, "ws default bytes");
+    uint64_t roots[4] = {16ull * 1024 * 1024, 16ull * 1024 * 1024, 16ull * 1024 * 1024, 16ull * 1024 * 1024};
+    check(nvmtl_surface_keep_sum_bytes(roots, 4) == 64ull * 1024 * 1024, "per-root byte sum");
+    check(nvmtl_surface_keep_sub_bytes(64ull * 1024 * 1024, 16ull * 1024 * 1024) == 48ull * 1024 * 1024,
+          "eviction subtracts the root's bytes");
+    check(nvmtl_surface_keep_sub_bytes(1, 2) == 0, "saturating subtraction");
+
     uint64_t tstamp = 123, tused = 7;
     nvmtl_surface_keep_touch(4242, &tstamp, &tused);
     check(tstamp == 0 && tused == 4242, "cache hit clears grace and refreshes LRU");
@@ -570,6 +581,27 @@ int main(void) {
         epoch = function(source, "static void nvmtl_surface_cache_epoch_sync(id dev, NSMapTable *cache) {")
         self.assertIn("[keep removeAllObjects]", epoch)
         self.assertIn("CFGetRetainCount(b->_surf) > 1", keep)
+
+    def test_keep_byte_budget_sums_every_root_backing(self):
+        # Item 229: each keep entry owns its own Host Bo / image. The byte budget must sum per entry
+        # (never deduplicate by IOSurfaceID/plane) and the defaults must be scoped to WindowServer.
+        source = (PLUGIN / "NVMTLDevice.m").read_text()
+        header = self.HEADER.read_text()
+        keep = function(source, "static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {")
+        self.assertIn("nvmtl_surface_keep_total_bytes(keep)", keep)
+        self.assertIn("nvmtl_surface_keep_sub_bytes(bytes, b->_surfKeepBytes)", keep)
+        self.assertNotIn("nvmtl_surface_keep_acct", keep)
+        self.assertNotIn("nvmtl_surface_keep_acct", header)
+        self.assertNotIn("nvmtl_surface_keep_uid", header)
+        total = function(source, "static uint64_t nvmtl_surface_keep_total_bytes(NSDictionary *keep) {")
+        self.assertIn("bytes += b->_surfKeepBytes;", total)
+        self.assertNotIn("IOSurfaceGetID", total)
+        caps = function(source, "static nvmtl_surface_keep_limits nvmtl_surface_keep_caps(void) {")
+        self.assertIn('strcmp(pn, "WindowServer")', caps)
+        self.assertIn("nvmtl_surface_keep_max_entries_proc(", caps)
+        self.assertIn("nvmtl_surface_keep_max_bytes_proc(", caps)
+        self.assertIn("NVMTL_SURF_KEEP_APP_MAX_ENTRIES", header)
+        self.assertIn("NVMTL_SURF_KEEP_APP_MAX_BYTES", header)
 
 
 class WsProfileSnapshotTests(unittest.TestCase):
