@@ -577,6 +577,9 @@ void nvmtl_g2_runtime_capture_set_pass_info(nvmtl_g2_runtime_capture *cap,
         cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
 }
 
+static void g2_rt_capture_resolve_iosurface_vmidb(nvmtl_g2_runtime_capture *cap,
+                                                  nvmtl_g1_surface_desc *surf);
+
 void nvmtl_g2_runtime_capture_set_color_attachment(nvmtl_g2_runtime_capture *cap,
                                                    uint32_t index,
                                                    const nvmtl_g2_runtime_color_attachment *ca)
@@ -591,17 +594,47 @@ void nvmtl_g2_runtime_capture_set_color_attachment(nvmtl_g2_runtime_capture *cap
         memset(&cap->color[index], 0, sizeof cap->color[index]);
         return;
     }
+    nvmtl_g2_runtime_color_attachment resolved = *ca;
+    if (resolved.is_iosurface || resolved.iosurf.is_iosurface) {
+        resolved.is_iosurface = 1;
+        nvmtl_g1_surface_desc surf = resolved.iosurf;
+        /* Never trust a caller-supplied synthetic VMID-B VA on an IOSurface. */
+        surf.vmid_b_va = 0ull;
+        if (!surf.is_iosurface ||
+            surf.tiling != NVMTL_G1_TILING_LINEAR_IOSURFACE) {
+            cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+            resolved.gpu_va = 0ull;
+            resolved.iosurf = surf;
+        } else {
+            g2_rt_capture_resolve_iosurface_vmidb(cap, &surf);
+            if (surf.vmid_b_va == 0ull) {
+                cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+                resolved.gpu_va = 0ull;
+                resolved.iosurf = surf;
+            } else {
+                resolved.gpu_va = surf.vmid_b_va;
+                if (surf.row_pitch_bytes != 0u) resolved.pitch_bytes = surf.row_pitch_bytes;
+                if (surf.width != 0u) resolved.width = surf.width;
+                if (surf.height != 0u) resolved.height = surf.height;
+                resolved.vmid_a_va = surf.vmid_a_va;
+                resolved.vmid_a_bytes = surf.vmid_a_va ? surf.alloc_bytes : 0ull;
+                resolved.iosurf = surf;
+            }
+        }
+    }
     cap->has_color[index] = 1;
-    cap->color[index] = *ca;
-    if (ca->vmid_a_va != 0ull && ca->vmid_a_bytes != 0ull)
-        g2_rt_capture_add_poison(cap, ca->vmid_a_va, ca->vmid_a_bytes);
-    if (ca->native_buf)
-        nvmtl_g2_runtime_capture_add_native_buf(cap, ca->native_buf, ca->native_buf_va, ca->native_buf_size);
-    if (ca->resolve_vmid_a_va != 0ull && ca->resolve_vmid_a_bytes != 0ull)
-        g2_rt_capture_add_poison(cap, ca->resolve_vmid_a_va, ca->resolve_vmid_a_bytes);
-    if (ca->resolve_native_buf)
-        nvmtl_g2_runtime_capture_add_native_buf(cap, ca->resolve_native_buf,
-                                                ca->resolve_native_buf_va, ca->resolve_native_buf_size);
+    cap->color[index] = resolved;
+    if (resolved.vmid_a_va != 0ull && resolved.vmid_a_bytes != 0ull)
+        g2_rt_capture_add_poison(cap, resolved.vmid_a_va, resolved.vmid_a_bytes);
+    if (resolved.native_buf)
+        nvmtl_g2_runtime_capture_add_native_buf(cap, resolved.native_buf,
+                                                resolved.native_buf_va, resolved.native_buf_size);
+    if (resolved.resolve_vmid_a_va != 0ull && resolved.resolve_vmid_a_bytes != 0ull)
+        g2_rt_capture_add_poison(cap, resolved.resolve_vmid_a_va, resolved.resolve_vmid_a_bytes);
+    if (resolved.resolve_native_buf)
+        nvmtl_g2_runtime_capture_add_native_buf(cap, resolved.resolve_native_buf,
+                                                resolved.resolve_native_buf_va,
+                                                resolved.resolve_native_buf_size);
 }
 
 void nvmtl_g2_runtime_capture_set_depth_attachment(nvmtl_g2_runtime_capture *cap,

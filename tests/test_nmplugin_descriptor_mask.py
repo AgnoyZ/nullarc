@@ -63,7 +63,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # push-constant mask reconciliation in nvmtl_vk_native_compile_var + dispatch
 # scalar packing); the descriptor refresh patch still applies cleanly with zero
 # context drift.
-BASELINE_SHA256 = "03c33ed60b5d7deb8a3070b44de981dfc1d22702d24197005a88fadffa856fd7"
+# Re-pinned for Wave 8A / W8-N2 (Item 218: G2 IOSurface VMID-B lease retention
+# across async commit flight in nvmtl_vk.c); the descriptor refresh patch still
+# applies cleanly with zero context drift.
+BASELINE_SHA256 = "69e324544fa2f1d1180e803da8e598a6942cd4ddd19404f53ddefd5d24a3c9df"
 
 
 def function(text, signature):

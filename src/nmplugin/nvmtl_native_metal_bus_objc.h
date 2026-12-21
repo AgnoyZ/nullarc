@@ -110,12 +110,14 @@ typedef enum {
     NVMTL_NATIVE_BUS_OBJC_GATE_REJECT = 2       /* fail closed: invalid, unsupported under strict, or quarantined */
 } nvmtl_native_bus_objc_gate;
 
-/* Where the production bridge obtains its borrowed PhxBringup ('N48N') connection. */
+/* Where the production bridge obtains its PhxBringup ('N48N') transport. */
 typedef enum {
     NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE = 0,
-    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED = 1,   /* nvmtl_ss_connection() (RADV's adopted N48N client) */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED = 1,   /* nvmtl_ss_connection() when RADV adopted one; else owned system transport */
     NVMTL_NATIVE_BUS_OBJC_TRANSPORT_EXPLICIT_BORROWED = 2,
-    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT = 3       /* offline injected nvmtl_phx_iokit_ops */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT = 3,       /* offline injected nvmtl_phx_iokit_ops, borrowed connection */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM = 4,     /* owned connection via system IOKit (requires allow_system_iokit) */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT = 5  /* offline injected nvmtl_phx_iokit_ops, owned connection + contexts */
 } nvmtl_native_bus_objc_transport_source;
 
 /* Session token: the ObjC command-buffer / heap / event / fence object pointer. Opaque to this header. */
@@ -235,11 +237,14 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_gate_funcconst(int supported, i
 
 /* ---- Production transport wiring (nvmtl_native_metal_bus_objc.c) ----------------------------------------------
  *
- * Wires a borrowed PhxBringup ('N48N') transport into the unified bus. Only does anything when NVMTL_BACKEND=native.
- * The RADV_BORROWED source uses the connection RADV already adopted (nvmtl_ss_connection()); EXPLICIT_BORROWED uses
- * the caller's connection; MOCK_IOKIT runs the exact production lifecycle over an injected nvmtl_phx_iokit_ops
- * vtable (offline tests, zero IOKit). Never opens a service of its own for RADV_BORROWED. Returns ERR_DISABLED when
- * not opted in, ERR_INVALID on bad arguments, ERR_UNSUPPORTED when no borrowable connection exists (fail-closed). */
+ * Wires a PhxBringup ('N48N') transport into the unified bus. Only does anything when NVMTL_BACKEND=native.
+ * RADV_BORROWED borrows the connection RADV already adopted (nvmtl_ss_connection()) when non-zero; when RADV has
+ * no adopted connection it opens a clean owned transport (contexts + connection closed on teardown) after the
+ * explicit allow_system_iokit opt-in. EXPLICIT_BORROWED loans the caller's connection; OWNED_SYSTEM opens an owned
+ * system transport. MOCK_IOKIT / OWNED_MOCK_IOKIT run the exact production lifecycle over an injected
+ * nvmtl_phx_iokit_ops vtable (offline tests, zero IOKit). Genuine kernel/PxhBringup open or ABI failures fail
+ * closed back to RADV with bus_created=0 and transport_failures incremented. Returns ERR_DISABLED when not opted
+ * in, ERR_INVALID on bad arguments or transport failure, ERR_UNSUPPORTED when no permitted transport exists. */
 nvmtl_native_bus_objc_status nvmtl_native_bus_objc_production_wire(
     nvmtl_native_bus_objc_transport_source source,
     uint64_t borrowed_conn,

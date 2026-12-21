@@ -761,17 +761,19 @@ int nvmtl_present_native_prepare(const nvmtl_present_desc *desc, uint32_t *rejec
         if (reject_mask_out) *reject_mask_out = NVMTL_PRESENT_REJECT_BAD_ARG;
         return 0;
     }
+    /* Classify a non-linear (tiled/compressed) drawable before full descriptor validation so the
+     * dedicated non_linear telemetry bucket is reachable and fail-closed. */
+    if (desc->tiling != (uint32_t)NVMTL_PRESENT_TILING_LINEAR) {
+        g_present_native_stats.non_linear++;
+        g_present_native_stats.radv_fallbacks++;
+        if (reject_mask_out) *reject_mask_out = NVMTL_PRESENT_REJECT_NON_DISPLAYABLE_TILING;
+        return 0;
+    }
     const uint32_t rej = nvmtl_present_validate_desc(desc, NULL);
     if (rej != NVMTL_PRESENT_REJECT_NONE) {
         g_present_native_stats.invalid_desc++;
         g_present_native_stats.radv_fallbacks++;
         if (reject_mask_out) *reject_mask_out = rej;
-        return 0;
-    }
-    if (desc->tiling != (uint32_t)NVMTL_PRESENT_TILING_LINEAR) {
-        g_present_native_stats.non_linear++;
-        g_present_native_stats.radv_fallbacks++;
-        if (reject_mask_out) *reject_mask_out = NVMTL_PRESENT_REJECT_NON_DISPLAYABLE_TILING;
         return 0;
     }
     return 1;

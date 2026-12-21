@@ -12408,6 +12408,19 @@ int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_compl
 
 /* ---- Item 171: opt-in G2 3D native render offscreen commit bridge ------------------------------------------- */
 
+static void nvmtl_g2_bridge_release_refs(nvmtl_drv_done_ctx *done)
+{
+    if (!done) return;
+    for (uint32_t i = 0; i < done->n_iosurf_leases; i++) {
+        if (done->iosurf_caches[i] && done->iosurf_leases[i].entry_id != 0ull)
+            nvmtl_iosurface_vmidb_release(done->iosurf_caches[i], &done->iosurf_leases[i]);
+    }
+    done->n_iosurf_leases = 0u;
+    for (uint32_t i = 0; i < done->n_native_bufs; i++)
+        nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
+    done->n_native_bufs = 0u;
+}
+
 int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user)
 {
     if (!cap) {
@@ -12498,6 +12511,36 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
         done->native_bufs[done->n_native_bufs++] = nb;
     }
 
+    /* Wave 8A / W8-N2: retain selector-23 IOSurface VMID-B leases pinned by the capture (e.g. a
+     * linear IOSurface color0 target) across async GPU flight; the completion context releases them. */
+    const uint32_t n_il = nvmtl_g2_runtime_capture_iosurface_lease_count(cap);
+    if (n_il > NVMTL_G1_RUNTIME_MAX_IOSURF_LEASES) {
+        nvmtl_render_io_free_bos(&ioctx);
+        nvmtl_g2_bridge_release_refs(done);
+        nvmtl_drv_done_ctx_discard(done);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+        return -1;
+    }
+    for (uint32_t i = 0; i < n_il; i++) {
+        nvmtl_iosurface_vmidb_cache *ic = NULL;
+        nvmtl_iosurface_vmidb_lease il;
+        memset(&il, 0, sizeof il);
+        if (nvmtl_g2_runtime_capture_iosurface_lease_at(cap, i, &ic, &il) != 0 || !ic || il.entry_id == 0ull)
+            continue;
+        if (nvmtl_iosurface_vmidb_retain(ic, &il) != NVMTL_IOSURF_VMIDB_OK) {
+            nvmtl_render_io_free_bos(&ioctx);
+            nvmtl_g2_bridge_release_refs(done);
+            nvmtl_drv_done_ctx_discard(done);
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+            return -1;
+        }
+        done->iosurf_caches[done->n_iosurf_leases] = ic;
+        done->iosurf_leases[done->n_iosurf_leases] = il;
+        done->n_iosurf_leases++;
+    }
+
     nvmtl_g2_runtime_submit_io io;
     memset(&io, 0, sizeof io);
     io.register_isa = nvmtl_render_io_register_isa;
@@ -12515,25 +12558,21 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
     nvmtl_g2_runtime_submit_result res;
     const int rc = nvmtl_g2_runtime_encode_and_submit(cap, &io, &res);
     if (ioctx.submitted) {
-        /* Submission succeeded (or is in flight); done owns all render BOs and native references. */
+        /* Submission succeeded (or is in flight); done owns all render BOs, native references and leases. */
         pthread_mutex_unlock(&g_native_drv_lock);
         return 0;
     }
     if (rc == 0) {
         /* Defensive: encode reported success without submitting. */
         nvmtl_render_io_free_bos(&ioctx);
-        for (uint32_t i = 0; i < done->n_native_bufs; i++)
-            nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
-        done->n_native_bufs = 0u;
+        nvmtl_g2_bridge_release_refs(done);
         nvmtl_drv_done_ctx_discard(done);
         pthread_mutex_unlock(&g_native_drv_lock);
         return -1;
     }
-    /* Nothing was submitted: free render BOs, release native references, recycle completion context. */
+    /* Nothing was submitted: free render BOs, release native/lease references, recycle completion context. */
     nvmtl_render_io_free_bos(&ioctx);
-    for (uint32_t i = 0; i < done->n_native_bufs; i++)
-        nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
-    done->n_native_bufs = 0u;
+    nvmtl_g2_bridge_release_refs(done);
     nvmtl_drv_done_ctx_discard(done);
     pthread_mutex_unlock(&g_native_drv_lock);
     return -1;

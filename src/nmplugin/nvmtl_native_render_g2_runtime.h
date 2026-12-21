@@ -283,6 +283,15 @@ typedef struct {
     uint32_t resolve_height;
     uint32_t resolve_pitch_bytes;
     uint32_t resolve_format;      /* raw MTLPixelFormat of resolveTexture */
+
+    /* Wave 8A / W8-N2: linear IOSurface-backed color target (selector-23 VMID-B import).
+     * When is_iosurface != 0, nvmtl_g2_runtime_capture_set_color_attachment() resolves
+     * iosurf.vmid_b_va through the attached nvmtl_iosurface_vmidb cache, pins a refcounted lease
+     * on the capture, and fills gpu_va/pitch_bytes/vmid_a poison from the real imported mapping.
+     * Any refusal (non-linear tiling, missing cache/registration, import failure) fails closed:
+     * gpu_va is cleared and the capture becomes ineligible. Never trusted as a synthetic VA. */
+    int                      is_iosurface;
+    nvmtl_g1_surface_desc    iosurf;
 } nvmtl_g2_runtime_color_attachment;
 
 typedef struct {

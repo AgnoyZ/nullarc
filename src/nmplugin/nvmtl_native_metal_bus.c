@@ -4060,14 +4060,6 @@ nvmtl_native_bus_objc_status nvmtl_native_bus_objc_configure_transport_raw(
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
     }
 
-    if (g_nvmtl_objc_bus_state.bus) {
-        nvmtl_native_bus_destroy(g_nvmtl_objc_bus_state.bus);
-        g_nvmtl_objc_bus_state.bus = NULL;
-        g_nvmtl_objc_bus_state.bus_created = 0;
-    }
-    g_nvmtl_objc_bus_state.transport = transport;
-    g_nvmtl_objc_bus_state.transport_supplied = 1;
-
     nvmtl_native_bus_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.transport = transport;
@@ -4079,17 +4071,23 @@ nvmtl_native_bus_objc_status nvmtl_native_bus_objc_configure_transport_raw(
         bus_str_copy(cfg.cache_dir, sizeof(cfg.cache_dir), g_nvmtl_objc_bus_state.cache_dir);
     }
 
+    /* Build the replacement bus before tearing down the previous one: a create failure leaves the
+     * previous bus and its transport fully intact (and no live bus ever references a freed transport). */
     nvmtl_native_bus *bus = NULL;
     nvmtl_native_bus_status st = nvmtl_native_bus_create(&cfg, &bus);
-    if (st == NVMTL_NATIVE_BUS_OK && bus) {
-        g_nvmtl_objc_bus_state.bus = bus;
-        g_nvmtl_objc_bus_state.bus_created = 1;
-    } else {
-        g_nvmtl_objc_bus_state.bus = NULL;
-        g_nvmtl_objc_bus_state.bus_created = 0;
+    if (st != NVMTL_NATIVE_BUS_OK || !bus) {
+        if (bus) nvmtl_native_bus_destroy(bus);
+        pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
+        return (nvmtl_native_bus_objc_status)st;
     }
+    nvmtl_native_bus *old_bus = g_nvmtl_objc_bus_state.bus;
+    g_nvmtl_objc_bus_state.transport = transport;
+    g_nvmtl_objc_bus_state.transport_supplied = 1;
+    g_nvmtl_objc_bus_state.bus = bus;
+    g_nvmtl_objc_bus_state.bus_created = 1;
+    if (old_bus) nvmtl_native_bus_destroy(old_bus);
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
-    return (nvmtl_native_bus_objc_status)st;
+    return NVMTL_NATIVE_BUS_OBJC_STATUS_OK;
 }
 
 int nvmtl_native_bus_objc_is_enabled(void)

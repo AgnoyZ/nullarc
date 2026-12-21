@@ -577,6 +577,138 @@ static void test_selector23_import_and_g1_capture(void)
     sim_destroy(&k);
 }
 
+/* ---- Wave 8A / W8-N2: G2 IOSurface Color Attachment Resolution & Shadow-Diff Override ------------------------ */
+
+static void test_g2_iosurface_color_attachment_and_shadow_override(void)
+{
+    sim_kext k;
+    sim_init(&k);
+    sim_reg_surf(&k, 201u, 0xCAFE2010ull, 16384ull);
+    sim_reg_surf(&k, 202u, 0xCAFE2020ull, 16384ull);
+
+    nvmtl_phx_transport_config cfg;
+    nvmtl_phx_transport_config_init(&cfg, sim_iokit_ops(&k));
+    nvmtl_phx_transport *tr = NULL;
+    CHECK(nvmtl_phx_transport_create_borrowed_with_ops(&cfg, 0ull, &tr) == NVMTL_NATIVE_OK && tr != NULL,
+          "G2 test borrowed transport created");
+    CHECK(nvmtl_phx_transport_register_surface_cookie(tr, 201u, 0u, 0xCAFE2010ull) == NVMTL_NATIVE_OK,
+          "G2 cookie 201 registered");
+
+    nvmtl_iosurface_vmidb_ops iops;
+    memset(&iops, 0, sizeof iops);
+    CHECK(nvmtl_phx_iosurface_transport_bind_ops(tr, &iops.bo_import_iosurface, &iops.bo_free, &iops.ctx) == 0,
+          "G2 selector-23 ops bound");
+    nvmtl_iosurface_vmidb_cache *cache = nvmtl_iosurface_vmidb_cache_create(&iops, 4u);
+    CHECK(cache != NULL, "G2 cache created");
+    nvmtl_g2_runtime_set_iosurface_vmidb_cache(cache);
+
+    nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+    CHECK(cap != NULL, "G2 capture created");
+    nvmtl_g2_runtime_capture_set_pass_info(cap, 1u, 0, 0, 0, 64u, 64u, 1u, 0, 0);
+
+    nvmtl_g2_runtime_color_attachment ca;
+    memset(&ca, 0, sizeof ca);
+    ca.width = 64u;
+    ca.height = 64u;
+    ca.pitch_bytes = 256u;
+    ca.format = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    ca.sample_count = 1u;
+    ca.load_action = NVMTL_G2_MTL_LOAD_DONT_CARE;
+    ca.store_action = NVMTL_G2_MTL_STORE_STORE;
+    ca.is_iosurface = 1;
+    ca.iosurf = make_linear_iosurf(201u, 1u, 0xFFFF800010700000ull, 0x0000000100000000ull);
+    nvmtl_g2_runtime_capture_set_color_attachment(cap, 0u, &ca);
+
+    CHECK(nvmtl_g2_runtime_capture_ineligible_mask(cap) == NVMTL_G2_FB_NONE,
+          "linear IOSurface G2 color0 resolves without ineligibility");
+    uint32_t w = 0u, h = 0u, pitch = 0u, fmt = 0u, load = 0u;
+    uint64_t va = 0ull;
+    void *nb = (void *)(uintptr_t)1;
+    CHECK(nvmtl_g2_runtime_capture_color0_info(cap, &w, &h, &pitch, &fmt, &load, &va, &nb) == 0,
+          "G2 color0 info retrieved");
+    CHECK(w == 64u && h == 64u && pitch == 256u && fmt == NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM,
+          "G2 IOSurface color0 geometry preserved");
+    CHECK(va != 0ull && va != 0xFFFF800010700000ull && nb == NULL,
+          "G2 color0 original VA resolved through selector-23 (synthetic VA never trusted)");
+    CHECK(nvmtl_g2_runtime_capture_iosurface_lease_count(cap) == 1u,
+          "G2 capture pinned one IOSurface VMID-B lease for color0");
+    nvmtl_iosurface_vmidb_cache *lic = NULL;
+    nvmtl_iosurface_vmidb_lease lil;
+    memset(&lil, 0, sizeof lil);
+    CHECK(nvmtl_g2_runtime_capture_iosurface_lease_at(cap, 0u, &lic, &lil) == 0 &&
+              lic == cache && lil.gpu_va == va,
+          "G2 pinned lease matches resolved color0 VA");
+    CHECK(k.import_calls == 1u && k.live_shared == 1u && k.map_calls == 1u,
+          "G2 color0 performed one selector-23 IMPORT + GEMVA MAP");
+
+    /* Shadow-diff redirection needs a non-zero original VA; the resolved IOSurface satisfies it. */
+    const uint64_t shadow_va = 0x0000001030000000ull;
+    CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap, shadow_va) == 0,
+          "G2IOSurface-backed color0 accepts shadow VA override");
+    uint64_t va_after = 0ull;
+    CHECK(nvmtl_g2_runtime_capture_color0_info(cap, NULL, NULL, NULL, NULL, NULL, &va_after, NULL) == 0 &&
+              va_after == shadow_va,
+          "G2 shadow override redirects resolved IOSurface VA");
+
+    nvmtl_g2_runtime_capture_destroy(cap);
+    nvmtl_iosurface_vmidb_stats st;
+    nvmtl_iosurface_vmidb_stats_get(cache, &st);
+    CHECK(st.imports_ok == 1u && st.live_entries == 1u && st.pinned_entries == 0u,
+          "G2 capture destroy unpinned lease while cache entry remains");
+
+    /* Fail-closed: no selector-23 cache attached -> synthetic VA never accepted. */
+    nvmtl_g2_runtime_set_iosurface_vmidb_cache(NULL);
+    nvmtl_g2_runtime_capture *cap2 = nvmtl_g2_runtime_capture_create();
+    nvmtl_g2_runtime_capture_set_pass_info(cap2, 1u, 0, 0, 0, 64u, 64u, 1u, 0, 0);
+    nvmtl_g2_runtime_capture_set_color_attachment(cap2, 0u, &ca);
+    uint64_t bad_va = 0x1234ull;
+    CHECK(nvmtl_g2_runtime_capture_color0_info(cap2, NULL, NULL, NULL, NULL, NULL, &bad_va, NULL) == 0 &&
+              bad_va == 0ull,
+          "G2 IOSurface color0 without import cache fails closed with zero VA");
+    CHECK((nvmtl_g2_runtime_capture_ineligible_mask(cap2) & NVMTL_G2_FB_UNSUPPORTED_STATE) != 0u,
+          "G2 IOSurface color0 without import cache is ineligible");
+    CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap2, shadow_va) != 0,
+          "G2 shadow override refuses unresolved IOSurface color0");
+    CHECK(nvmtl_g2_runtime_capture_iosurface_lease_count(cap2) == 0u,
+          "failed IOSurface resolution pins zero leases");
+    nvmtl_g2_runtime_capture_destroy(cap2);
+
+    /* Fail-closed: non-linear tiling and missing share cookie are rejected without leaking leases. */
+    nvmtl_g2_runtime_set_iosurface_vmidb_cache(cache);
+    nvmtl_g2_runtime_capture *cap3 = nvmtl_g2_runtime_capture_create();
+    nvmtl_g2_runtime_capture_set_pass_info(cap3, 1u, 0, 0, 0, 64u, 64u, 1u, 0, 0);
+    nvmtl_g2_runtime_color_attachment tiled = ca;
+    tiled.iosurf.tiling = NVMTL_G1_TILING_OPTIMAL_TILED;
+    nvmtl_g2_runtime_capture_set_color_attachment(cap3, 0u, &tiled);
+    uint64_t tiled_va = 0x1ull;
+    CHECK(nvmtl_g2_runtime_capture_color0_info(cap3, NULL, NULL, NULL, NULL, NULL, &tiled_va, NULL) == 0 &&
+              tiled_va == 0ull &&
+              (nvmtl_g2_runtime_capture_ineligible_mask(cap3) & NVMTL_G2_FB_UNSUPPORTED_STATE) != 0u,
+          "non-linear IOSurface G2 color0 fails closed");
+    nvmtl_g2_runtime_color_attachment nocookie = ca;
+    nocookie.iosurf = make_linear_iosurf(202u, 1u, 0xFFFF800010710000ull, 0x0000000100010000ull);
+    nvmtl_g2_runtime_capture_set_color_attachment(cap3, 0u, &nocookie);
+    uint64_t nc_va = 0x1ull;
+    CHECK(nvmtl_g2_runtime_capture_color0_info(cap3, NULL, NULL, NULL, NULL, NULL, &nc_va, NULL) == 0 &&
+              nc_va == 0ull && nvmtl_g2_runtime_capture_iosurface_lease_count(cap3) == 0u,
+          "IOSurface G2 color0 without registered cookie fails closed with zero leases");
+    /* A second valid attachment still resolves and pins exactly one lease. */
+    nvmtl_g2_runtime_capture_set_color_attachment(cap3, 0u, &ca);
+    uint64_t ok_va = 0ull;
+    CHECK(nvmtl_g2_runtime_capture_color0_info(cap3, NULL, NULL, NULL, NULL, NULL, &ok_va, NULL) == 0 &&
+              ok_va == va && nvmtl_g2_runtime_capture_iosurface_lease_count(cap3) == 1u,
+          "recovered valid IOSurface G2 color0 resolves via cache hit");
+    CHECK(k.import_calls == 1u, "cache hit reused imported IOSurface without another IMPORT");
+    nvmtl_g2_runtime_capture_destroy(cap3);
+
+    nvmtl_g2_runtime_set_iosurface_vmidb_cache(NULL);
+    nvmtl_iosurface_vmidb_cache_destroy(cache);
+    CHECK(k.live_shared == 0u && k.release_calls == 1u, "G2 IOSurface BOs released with zero leaks");
+    nvmtl_phx_transport_destroy(tr);
+    CHECK(k.close_calls == 0u, "G2 borrowed transport never closed owner connection");
+    sim_destroy(&k);
+}
+
 /* ---- Test 2: Fail-Closed Rejection Matrix, Eviction, Stale Gen, Deferred Dealloc, Poison ----------------------- */
 
 typedef struct {
@@ -991,6 +1123,7 @@ static void test_live_shadow_diff_coordinator(void)
 int main(void)
 {
     test_selector23_import_and_g1_capture();
+    test_g2_iosurface_color_attachment_and_shadow_override();
     test_cache_eviction_and_fail_closed();
     test_multithread_contention();
     test_live_shadow_diff_coordinator();
