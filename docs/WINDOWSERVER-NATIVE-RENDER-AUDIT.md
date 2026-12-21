@@ -228,13 +228,16 @@ In the current sample:
 
 In `NVMTLDevice.m`:
 
-- `newTextureWithDescriptor:iosurface:plane:` is wrapped in `@synchronized(device)` and calls
-  `nvmtlNewSurfaceTexture:surface:plane:cache:`. The device has a weak cache (strong-to-weak map)
-  keyed by surface ID / plane / width / height / pixel format / resource options / framebuffer-only
-  flag; entries are swept when the cache exceeds 256.
-- On a cache hit with a non-VRAM (`_vramOn == NO`) root, an alias view is created on the root's image
-  (cached handles, lazy view resync) and the root is touched in the keep LRU. On a miss,
-  `nvmtl_surface_image_create()` tries, in order:
+- `newTextureWithDescriptor:iosurface:plane:` resolves the device cache under a short `@synchronized(device)`
+  critical section and builds aliases/imports outside it. The device has a weak cache (strong-to-weak map)
+  keyed by surface ID / plane / width / height / pixel format / resource options / framebuffer-only flag;
+  entries are swept when the cache exceeds 256.
+- On a cache hit with a non-VRAM (`_vramOn == NO`) or (with root sharing on) a VRAM root, a descriptor-variant
+  alias is created on the root's image (cached handles, lazy view resync) and the root is touched in the keep LRU.
+  A canonical root map keyed by `(IOSurfaceID, plane)` shares one Host Bo import + one selector-23 export across
+  compatible `fbo` / `ropt` / sRGB-twin variants; incompatible dimensions, pitch, surface pixel format, element
+  size, or ShaderWrite on a non-storage root falls back to a dedicated root. `NVMTL_WS_SHARE_ROOT_BACKING=0`
+  (or `NVMTL_WS_HOTPATH_OPT=0`) disables root sharing. On a miss, `nvmtl_surface_image_create()` tries, in order:
   1. **Host-backed path** (`_hostOn`): if the IOSurface base is aligned, its pitch/height/alloc guards
      pass (`row % 32 == 0`, 256-byte-ish host import alignment, span computed by
      `phx_surface_export_span`), `nvmtl_surf_share_bind_surface()` exports/binds the surface via
@@ -247,10 +250,12 @@ In `NVMTLDevice.m`:
   3. **Private-copy fallback**: a private image, optionally with a GPU copy buffer over imported pages,
      or CPU copy in/out (`_hostCopy`).
 - `nvmtl_surface_keep()` retains a surface backing across transient IOSurface reference gaps with a
-  bounded grace window (`NVMTL_SURF_KEEP_GRACE_MS`, default 500 ms, `0` = kill switch; caps: 64
-  entries / 256 MiB, LRU eviction, cache-hit touch). Epoch changes still clear the keep cache and
-  re-register/upgrade long-lived WindowServer wrappers in place (`_retiredBackings` keeps old handles
-  alive until root teardown).
+  bounded grace window (`NVMTL_SURF_KEEP_GRACE_MS`, default 500 ms, `0` = kill switch; caps: 128 entries /
+  512 MiB for WindowServer, 64 / 256 MiB for other processes, LRU eviction, cache-hit touch). Its byte budget
+  sums every root entry's `_surfKeepBytes`, including `_retiredBackings` retained by in-place upgrades. Epoch
+  changes still clear the keep cache, the descriptor-variant cache and the shared-root map, and re-register/
+  upgrade long-lived WindowServer wrappers in place (`_retiredBackings` keeps old handles alive until root
+  teardown; view/alias retirements are released with the view).
 - Early per-part mark eligibility (`NVMTLEventSync.m`) is fail-closed: only host-backed textures or
   shared-VRAM textures whose commit dirty mark succeeded are early-safe; private-copy textures keep
   legacy whole-command-buffer ordering. This is what `docs/WINDOWSERVER-OPT-AUDIT.md` §4 documents.

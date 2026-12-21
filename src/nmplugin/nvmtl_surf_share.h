@@ -107,6 +107,11 @@ typedef struct {
 /* The live cached grant for `surfaceID` on the current registration, or -1. */
 int nvmtl_surf_share_grant(uint32_t surfaceID, nvmtl_ss_grant *out);
 
+/* Lock-free binding-table generation: bumped on every export/release/clear that changes a cached grant's
+ * identity. A caller that verified a grant at generation G may skip the g_ss_lock re-read while the generation
+ * is still G (no binding changed underneath it). */
+uint64_t nvmtl_surf_share_bindings_gen(void);
+
 /* Returns the selector-23 share cookie for a live exported `surfaceID` on the current registration, or -1.
  * Used exclusively in-process to pair an exported IOSurface with a borrowed VMID-B selector-23 IMPORT. */
 int nvmtl_surf_share_cookie(uint32_t surfaceID, uint64_t *cookieOut);

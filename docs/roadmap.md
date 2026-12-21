@@ -80,9 +80,14 @@ remain `36`; never bump it for an isolated change.
   `sample WindowServer` dumps plus the Liquid Glass visual check; evaluate with the fixed
   read-only `tools/bench/p12_ws_hotpath_ab.py` (`:` tree-art prefix + `Total number in stack`
   terminator regression-tested in the v0.10.0 release-prep PR).
-- **Descriptor-variant root sharing / `_retiredBackings`:** review keep-root accounting for
-  descriptor variants (only cache-hit aliases share a root) and `_retiredBackings`
-  reclamation/telemetry for long-running compositor sessions (KI-14 residual).
+- **Descriptor-variant root sharing / `_retiredBackings`:** implemented (Wave 9A, default ON). One root backing
+  (Host Bo import + selector-23 export + `nvk_image`) is shared per `(IOSurfaceID, plane)` across compatible
+  `fbo` / `ropt` / sRGB-twin pixel-format variants; incompatible dimensions/pitch/format/element size or
+  ShaderWrite on a non-storage root falls back to a dedicated root. `_retiredBackings` bytes are now included in
+  `nvmtl_surface_keep_size` (in-place upgrades can no longer undercount wired memory), and the
+  `NVMTL_WS_SHARE_ROOT_BACKING=0` kill switch (or `NVMTL_WS_HOTPATH_OPT=0`) restores per-variant roots for
+  isolation. `_vramOn` roots are weakly cached/shared (still never pinned by the keep table), and alias creation
+  runs outside the device monitor with a lock-free `nvmtl_ss_epoch()` / cached grant-generation probe.
 - **Observer settling:** add a `post_settle_sec`/pre-warm segment so observer-only rows such as
   `render_tessellation_safety_gate` do not trip their VRAM-delta cap on prior-case settling.
 

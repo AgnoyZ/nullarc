@@ -8,6 +8,9 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include "nvmtl_srgb_storage_compat.h"   /* nvmtl_srgb_linear_twin: the sRGB/linear view twin pair */
 
 /*
  * WindowServer's surface-backing pin policy (pure; no IOSurface or Objective-C types).
@@ -160,9 +163,29 @@ static inline int nvmtl_surface_keep_over_cap_default(uint64_t count, uint64_t b
  * Every keep entry is a distinct root backing that owns its own imported Host Bo (or private image).
  * The kernel charges each import to the process's host-import budget (and the shared wired budget),
  * so the pinned bytes are the plain sum of every entry's backing size. Two entries for the same
- * (IOSurfaceID, plane) are NOT one GPUVM span: descriptor variants create separate roots, each with
- * its own import. Deduplicating by (IOSurfaceID, plane) let the keep table pin up to max_entries
- * roots while the budget reported a single span (Item 229). */
+ * (IOSurfaceID, plane) are NOT one GPUVM span when root sharing is off (or when the variants are
+ * incompatible): each gets a dedicated root with its own import. Deduplicating by (IOSurfaceID, plane)
+ * let the keep table pin up to max_entries roots while the budget reported a single span (Item 229). */
+
+/* One root backing's pinned bytes: the largest of the surface allocation, the imported host span and
+ * the family-VRAM span, plus every retired backing still alive from an in-place epoch upgrade. Retired
+ * Host Bos stay mapped until the root dies, so omitting them would undercount wired memory. Saturates
+ * instead of wrapping. */
+static inline uint64_t nvmtl_surface_keep_root_bytes(uint64_t surf_alloc, uint64_t host_span,
+                                                     uint64_t vram_size, uint64_t retired_bytes)
+{
+    uint64_t bytes = surf_alloc;
+    if (host_span > bytes) bytes = host_span;
+    if (vram_size > bytes) bytes = vram_size;
+    if (retired_bytes > UINT64_MAX - bytes) return UINT64_MAX;
+    return bytes + retired_bytes;
+}
+
+/* Bytes held by one retired backing: its host buffer span or its private image allocation. */
+static inline uint64_t nvmtl_surface_keep_retired_bytes(uint64_t buf_size, uint64_t img_alloc)
+{
+    return buf_size > img_alloc ? buf_size : img_alloc;
+}
 static inline uint64_t nvmtl_surface_keep_sum_bytes(const uint64_t *entry_bytes, uint32_t n)
 {
     uint64_t total = 0;
@@ -229,6 +252,107 @@ static inline int nvmtl_surface_keep_observe(uint64_t now_ns, uint64_t grace_ns,
     if (now_ns >= *stamp_ns && now_ns - *stamp_ns >= grace_ns)
         return NVMTL_SURF_KEEP_EVICT;
     return NVMTL_SURF_KEEP_HOLD;
+}
+
+/* ---- Wave 9A: shared root backing across compatible descriptor variants ------------------------
+ * One (IOSurfaceID, plane) owns ONE root backing: its imported Host Bo (or private image), its
+ * selector-23 SurfShare export and its nvk_image generation. Descriptor variants (fbo / ropt /
+ * compatible pixel-format views) reuse that root through lightweight alias wrappers instead of each
+ * importing a second Host Bo and exporting again. Compatibility is fail-closed: a descriptor the
+ * root's image cannot serve (different dimensions, pitch/alloc, surface pixel format, element size,
+ * non-sRGB-twin format, ShaderWrite on a non-storage root, non-2D/multi-mip/multi-layer) gets its own
+ * dedicated root exactly as before.
+ *
+ * Kill switch: NVMTL_WS_SHARE_ROOT_BACKING=0 (or "off"/"false"/"no") disables root sharing and
+ * restores per-descriptor-variant roots. NVMTL_WS_HOTPATH_OPT=0 also disables it.
+ */
+#define NVMTL_SURF_ROOT_SHARE_ENV "NVMTL_WS_SHARE_ROOT_BACKING"
+#define NVMTL_SURF_ROOT_USAGE_SHADER_WRITE 0x2u   /* mirrors MTLTextureUsageShaderWrite */
+
+/* Parse the kill switch: absent/empty/anything but an explicit disable string -> ON (1). */
+static inline int nvmtl_surface_root_share_parse_env(const char *value)
+{
+    if (!value || value[0] == '\0') return 1;
+    const char *p = value;
+    while (*p == ' ' || *p == '\t') p++;
+    char norm[8];
+    size_t n = 0;
+    while (*p && *p != ' ' && *p != '\t') {
+        char c = *p++;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (n + 1 < sizeof norm) norm[n++] = c;
+        else return 1;   /* unrecognized long token: keep the default ON */
+    }
+    norm[n] = '\0';
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '\0') return 1;
+    if (!strcmp(norm, "0") || !strcmp(norm, "off") || !strcmp(norm, "false") || !strcmp(norm, "no"))
+        return 0;
+    return 1;
+}
+
+/* Root sharing is active only while the hot path and the explicit kill switch both allow it. */
+static inline int nvmtl_surface_root_share_enabled(int hotpath_enabled, const char *value)
+{
+    return hotpath_enabled && nvmtl_surface_root_share_parse_env(value);
+}
+
+typedef struct nvmtl_surface_root_info {
+    uint32_t surface_id;
+    uint32_t plane;
+    uint32_t width;
+    uint32_t height;
+    uint32_t surface_pixel_format;
+    uint64_t bytes_per_row;
+    uint64_t alloc_size;
+    uint32_t mtl_format;
+    uint32_t vk_format;
+    uint32_t bpp;
+    uint32_t a8;
+    uint32_t mtl_type;
+    uint32_t mips;
+    uint32_t layers;
+    uint32_t usage;
+    uint8_t has_image;
+    uint8_t storage;
+    uint8_t host_backed;
+    uint8_t vram_backed;
+} nvmtl_surface_root_info;
+
+/* A view of a different format is safe only for the sRGB/linear twin pair (same element layout). */
+static inline int nvmtl_surface_root_format_view_compatible(uint32_t root_vk_format, uint32_t req_vk_format)
+{
+    if (root_vk_format == req_vk_format) return 1;
+    if (nvmtl_srgb_linear_twin(root_vk_format) == req_vk_format) return 1;
+    if (nvmtl_srgb_linear_twin(req_vk_format) == root_vk_format) return 1;
+    return 0;
+}
+
+/* Fail-closed compatibility between an existing root backing and a requested descriptor. */
+static inline int nvmtl_surface_root_compatible(const nvmtl_surface_root_info *root,
+                                                const nvmtl_surface_root_info *req)
+{
+    if (!root || !req) return 0;
+    if (!root->has_image || root->surface_id == 0u || root->vk_format == 0u || root->bpp == 0u) return 0;
+    if (root->surface_id != req->surface_id || root->plane != req->plane) return 0;
+    if (root->width != req->width || root->height != req->height) return 0;
+    if (root->surface_pixel_format != req->surface_pixel_format) return 0;
+    if (root->bytes_per_row != req->bytes_per_row || root->alloc_size != req->alloc_size) return 0;
+    if (root->mtl_type != 2u || req->mtl_type != 2u) return 0;
+    if (root->mips != 1u || root->layers != 1u) return 0;
+    if (req->mips > 1u || req->layers > 1u) return 0;
+    if (root->a8 != req->a8) return 0;
+    const int same_vk = (root->vk_format == req->vk_format && root->bpp == req->bpp);
+    if (same_vk) {
+        if ((req->usage & NVMTL_SURF_ROOT_USAGE_SHADER_WRITE) && !root->storage) return 0;
+        return 1;
+    }
+    /* Cross-format view: same element size, sRGB/linear twin pair only, and no ShaderWrite. A storage
+     * view plan is built from the root's own mutable-format image at creation; a different-format
+     * wrapper asking to write storage must get its own root. */
+    if (root->bpp != req->bpp) return 0;
+    if (req->usage & NVMTL_SURF_ROOT_USAGE_SHADER_WRITE) return 0;
+    return nvmtl_surface_root_format_view_compatible(root->vk_format, req->vk_format);
 }
 
 #endif

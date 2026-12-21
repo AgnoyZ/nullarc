@@ -68,9 +68,11 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   uint32_t _ssGeneration;   /* selector-23 registry generation of the last committed write to this backing */
   uint64_t _ssBindEpoch;    /* registration epoch whose upgrade installed the live grant (last SUCCESS, 0 = none) */
   uint64_t _ssAttemptEpoch; /* registration epoch of the last failed upgrade attempt (one-retry-per-epoch gate) */
+  uint64_t _ssGrantGen;     /* binding-table generation at which _hostBuf.sharedGrant was last verified live */
   uint64_t _iGen;           /* bumped when the root backing image is swapped in place; views track it via _viewGen */
   uint64_t _viewGen;        /* root _iGen this view's handles were built against (views/aliases only) */
   NSMutableArray *_retiredBackings;   /* NVMTLRetiredBacking objects freed when this root dies (zero UAF for in-flight CBs) */
+  uint64_t _retiredBytes;   /* sum of retired backing bytes pinned until this texture dies (keep byte accounting) */
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
   BOOL _hostCopy; size_t _hostRow;     // or a private image the GPU copies to and from those pages (_hostBuf, rows _hostRow apart)
@@ -281,6 +283,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
   BOOL _texSeen;
 } @end
 @interface NVMTLTexture () { @public NSString *_label; MTLResourceOptions _ropt; BOOL _shareable; BOOL _fbo;
+  BOOL _ownDesc;   /* descriptor-variant alias: report this wrapper's own _ropt/_fbo/_usage/_drawable, not the root's */
   MTLTextureSwizzleChannels _swz; BOOL _hasSwz; void *_swzView;
   void *_tbView, *_tbAlias; BOOL _tbStorage;
   int _resRefs;
