@@ -3416,7 +3416,8 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-native-bus-phx-bridge \
 	check-native-present-closure-compile \
 	test-native-present-closure \
-	test-metal-native-present-probe
+	test-metal-native-present-probe \
+	test-metal-native-bus-takeover-probe
 
 .PHONY: test-native-all
 test-native-all:
@@ -3601,7 +3602,7 @@ $(TEST_BIN_DIR)/test_native_present_closure: tests/test_native_present_closure.c
 	    src/nmplugin/nvmtl_native_present_iosurface.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render.c -o $@
 
-.PHONY: check-native-present-closure-compile test-native-present-closure test-metal-native-present-probe
+.PHONY: check-native-present-closure-compile test-native-present-closure test-metal-native-present-probe test-metal-native-bus-takeover-probe
 check-native-present-closure-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_present_iosurface.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_metal_bus_objc.c
@@ -3616,4 +3617,8 @@ test-native-present-closure: check-native-present-closure-compile $(TEST_BIN_DIR
 test-metal-native-present-probe:
 	python3 -B tests/test_metal_native_present_probe.py
 	@echo "test-metal-native-present-probe: OK (offline CAMetalLayer drawable present probe source/compile/offline tests, 0 GPU submissions)"
+
+test-metal-native-bus-takeover-probe:
+	python3 -B tests/test_metal_native_bus_takeover_probe.py
+	@echo "test-metal-native-bus-takeover-probe: OK (offline W10-NM2 Blit/Sync TAKEOVER probe source/compile/CLI suite, 0 GPU submissions)"
 # ---- End Wave 8A / W8-N1 + W8-N2 (Item 218) ----

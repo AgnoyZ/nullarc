@@ -559,7 +559,14 @@ def build_suite_catalog() -> List[SuiteSpec]:
             group="render",
             extra_groups=("native-metal",),
             command=("make", "-j1", "test-metal-native-present-probe"),
-            description="W8-N2 offline CAMetalLayer drawable-backed present closure probe source/compile/CLI suite",
+            description="W8-N2 / W10-NM2 offline CAMetalLayer headless+windowed present probe source/compile/CLI suite",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="native-metal-bus-takeover-probe",
+            group="native-metal",
+            command=("make", "-j1", "test-metal-native-bus-takeover-probe"),
+            description="W10-NM2 offline Blit/Sync TAKEOVER probe source/compile/CLI suite (default RADV vs shadow-only vs takeover)",
             uses_make=True,
         ),
         # -------------------------------------------------------------------
