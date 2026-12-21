@@ -24,10 +24,13 @@ zero live system mutations:
    - Optional ``libnvmtl_translate.dylib``: exact 19 exported symbols including
      ``_nvmtl_translate_set_vertex_amplification_count`` (B-36 / Wave 7B ABI).
    - ``NMTrustList.kext/Contents/Info.plist``: exact unique CDHash count (default
-     ``9``), 0 duplicates, covers every staged trust Mach-O.
+     ``9``), 0 duplicates, covers every staged **userspace** trust Mach-O. Kexts are
+     AuxKC/codesign-trusted and are intentionally NOT part of this userspace trust set.
 3. Full-mode additions (``--mode full``): staged ``PhxBringup.kext`` with
-   ``kKextBuild == 36`` (manifest header + staged plist + repo source invariant),
-   AuxKC 5-kext preservation, and a reboot rollback bundle
+   ``kKextBuild == 36`` (manifest header + staged plist + repo source invariant)
+   validated via kext contracts / ``codesign`` -- its CDHash is NOT required inside
+   ``NMTrustList.kext`` (which holds userspace Mach-O CDHashes only), AuxKC 5-kext
+   preservation, and a reboot rollback bundle
    (``reboot-rollback/rollback-reboot.sh`` + ``reboot-rollback/README.txt``).
 4. ``apply-wave7.sh`` and ``rollback-wave7.sh`` static & dry-run verification:
    - ``bash -n`` syntax clean and ``set -euo pipefail``.
@@ -528,10 +531,10 @@ def verify_staged_components(
                 for opt in OPTIONAL_USERLAND_ARTIFACTS:
                     if (stage_dir / opt).is_file():
                         trust_images.append(opt)
-                if mode == "full":
-                    for rel in REQUIRED_FULL_ARTIFACTS:
-                        if (stage_dir / rel).is_file():
-                            trust_images.append(rel)
+                # NMTrustList.kext holds ONLY userspace Mach-O CDHashes (exact 9 unique
+                # across the 11 userspace trust images). Kexts such as PhxBringup.kext are
+                # trusted via AuxKC + codesign + kKextBuild=36 and are validated in §2f;
+                # their CDHashes are intentionally NOT part of the NMTrustList trust set.
                 for rel in trust_images:
                     p = stage_dir / rel
                     if p.is_file():
@@ -1072,7 +1075,9 @@ def build_synthetic_wave7_staging(
         )
         manifest_artifacts.append(REQUIRED_FULL_ARTIFACTS[0])
 
-    # 2. NMTrustList.kext preview with exact 9 unique CDHashes.
+    # 2. NMTrustList.kext preview: exact 9 unique USERSPACE CDHashes only.
+    # Kexts (PhxBringup.kext) are AuxKC/codesign-trusted and must NOT appear here.
+    kext_cdhashes: list[str] = []
     staged_cdhashes: list[str] = []
     manifest_lines = [
         "# WAVE7-STAGING-MANIFEST.txt (synthetic offline fixture)",
@@ -1083,18 +1088,25 @@ def build_synthetic_wave7_staging(
         p = stage_dir / rel
         info = brb.parse_macho_info(p)
         assert info.uuid and info.cdhash20
-        if info.cdhash20 not in staged_cdhashes:
+        if rel in REQUIRED_FULL_ARTIFACTS:
+            # Kext binary: recorded in the manifest but deliberately excluded from the
+            # userspace-only NMTrustList trust set (AuxKC + codesign trust it instead).
+            kext_cdhashes.append(info.cdhash20)
+        elif info.cdhash20 not in staged_cdhashes:
             staged_cdhashes.append(info.cdhash20)
         manifest_lines.append(
             f"artifact={rel} uuid={info.uuid} cdhash={info.cdhash20} sha256={_sha256_file(p)}"
         )
-    # 5 staged unique CDHashes (driver, air_nir, shared vcn, video decoder, translator)
-    # + 4 unchanged baseline placeholders = 9 unique total.
+    # 5 staged userspace unique CDHashes (driver, air_nir, shared vcn, video decoder,
+    # translator) + unchanged-baseline placeholders = exact 9 unique userspace total.
     baseline_needed = EXPECTED_TRUST_CDHASH_COUNT - len(staged_cdhashes)
-    assert baseline_needed >= 0, f"too many staged unique CDHashes: {len(staged_cdhashes)}"
+    assert baseline_needed >= 0, f"too many staged unique userspace CDHashes: {len(staged_cdhashes)}"
     unchanged_cdhashes = [f"{i:040x}" for i in range(0xB1, 0xB1 + baseline_needed)]
     all_9_cdhashes = staged_cdhashes + unchanged_cdhashes
     assert len(set(all_9_cdhashes)) == EXPECTED_TRUST_CDHASH_COUNT
+    assert all(k not in all_9_cdhashes for k in kext_cdhashes), (
+        "synthetic kext CDHash must not appear in the userspace-only NMTrustList"
+    )
 
     trust_plist = stage_dir / "NMTrustList.kext/Contents/Info.plist"
     trust_plist.parent.mkdir(parents=True, exist_ok=True)
@@ -1184,6 +1196,21 @@ def run_self_test(repo_root: pathlib.Path | None = None) -> dict[str, Any]:
             "full_positive",
             res_full["passed"],
             "" if res_full["passed"] else "; ".join(res_full["errors"]),
+        )
+
+        # Regression: full-mode NMTrustList must be a userspace-only 9-CDHash set and
+        # must NOT be required to contain the PhxBringup.kext CDHash (AuxKC-trusted).
+        with open(full / "NMTrustList.kext/Contents/Info.plist", "rb") as _fh:
+            _tpl = plistlib.load(_fh)
+        _trust = {
+            (h.hex() if isinstance(h, (bytes, bytearray)) else h)
+            for h in _tpl["IOKitPersonalities"]["NMTrustList"]["NMTrustCDHashes"]
+        }
+        _kext_cd = brb.parse_macho_info(full / "PhxBringup.kext/Contents/MacOS/PhxBringup").cdhash20
+        _record(
+            "full_kext_cdhash_not_in_nmtrust",
+            res_full["passed"] and len(_trust) == EXPECTED_TRUST_CDHASH_COUNT and (_kext_cd not in _trust),
+            f"trust={len(_trust)} kext_cd_in_trust={_kext_cd in _trust} passed={res_full['passed']}",
         )
 
         def _inject(

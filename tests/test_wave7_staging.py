@@ -173,6 +173,44 @@ class TestWave7StagingChecker(unittest.TestCase):
         self.assertFalse(res3["passed"])
         self.assertTrue(any("reboot rollback bundle doc" in e for e in res3["errors"]))
 
+    def test_full_kext_cdhash_not_required_in_nmtrust(self) -> None:
+        # Regression (Item 212 / bug): a kext CDHash must NOT be required inside
+        # NMTrustList.kext. NMTrustList holds userspace Mach-O CDHashes only (exact 9
+        # unique across the 11 userspace trust images); PhxBringup.kext is
+        # AuxKC/codesign-trusted and validated separately via kKextBuild=36.
+        kext_bin = self.full / "PhxBringup.kext/Contents/MacOS/PhxBringup"
+        kext_cd = brb.parse_macho_info(kext_bin).cdhash20
+        self.assertTrue(kext_cd)
+        assert kext_cd is not None
+        plist_path = self.full / "NMTrustList.kext/Contents/Info.plist"
+        pl = plistlib.loads(plist_path.read_bytes())
+        hashes = [
+            h.hex() if isinstance(h, (bytes, bytearray)) else h
+            for h in pl["IOKitPersonalities"]["NMTrustList"]["NMTrustCDHashes"]
+        ]
+        self.assertEqual(len(hashes), 9)
+        self.assertEqual(len(set(hashes)), 9)
+        self.assertNotIn(kext_cd, hashes)  # kext CDHash deliberately EXCLUDED
+
+        # Full mode must PASS with the kext CDHash absent from the userspace trust list.
+        res = self._verify(self.full, "full")
+        self.assertTrue(res["passed"], res["errors"])
+        self.assertEqual(res["errors"], [])
+        # Kext contract still enforced (kKextBuild=36, codesign, staged binary).
+        self.assertTrue(res["components"]["phxbringup_kext"]["staged"])
+        self.assertEqual(res["components"]["phxbringup_kext"]["kext_build"], 36)
+
+        # Non-regression guard: re-injecting the kext CDHash breaks the 9-unique
+        # userspace invariant, proving it does not belong in NMTrustList.
+        pl["IOKitPersonalities"]["NMTrustList"]["NMTrustCDHashes"] = hashes + [kext_cd]
+        plist_path.write_bytes(plistlib.dumps(pl))
+        res2 = self._verify(self.full, "full")
+        self.assertFalse(res2["passed"])
+        self.assertTrue(
+            any("unique CDHash count=10 expected=9" in e for e in res2["errors"]),
+            res2["errors"],
+        )
+
     def test_optional_artifacts_can_be_absent(self) -> None:
         stage = self.base / "userland-minimal"
         shutil.copytree(self.userland, stage)
