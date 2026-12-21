@@ -297,6 +297,108 @@ class TestWatchdogEvaluation(unittest.TestCase):
         self.assertTrue(v.windowserver_pid_changed)
 
 
+class TestZcFlipLiveness(unittest.TestCase):
+    """Wave 8A / W8-E1 / Item 220: window-normalized zero-copy liveness checks."""
+
+    def test_browser_observers_use_rate_floor_and_segmented_freeze_guard(self) -> None:
+        matrix = {c.case_id: c for c in cm.build_default_matrix()}
+        for case_id in (
+            "browser_safari_webgl_vt_observer",
+            "browser_chrome_webgl_webgpu_observer",
+        ):
+            thresholds = matrix[case_id].thresholds
+            self.assertNotIn("min_zc_flips_delta", thresholds, case_id)
+            self.assertEqual(
+                thresholds["min_zc_flip_rate_hz"],
+                cm.BROWSER_OBSERVER_MIN_ZC_FLIP_RATE_HZ,
+            )
+            self.assertGreaterEqual(thresholds["zc_flip_liveness_segments"], 3)
+            self.assertGreaterEqual(
+                thresholds["min_zc_flip_final_segment_delta"], 1
+            )
+            # 5 Hz stays comfortably below the observed ~10.4 Hz idle cadence
+            # while remaining far above a 0-flip regression / hard freeze.
+            self.assertGreaterEqual(thresholds["min_zc_flip_rate_hz"], 4.0)
+            self.assertLessEqual(thresholds["min_zc_flip_rate_hz"], 6.0)
+
+    def test_52_flips_over_5s_passes_but_old_fixed_60_threshold_would_fail(self) -> None:
+        samples = [(0.0, 1000), (1.666667, 1017), (3.333333, 1034), (5.0, 1052)]
+        ok, errs, detail = cm.evaluate_zc_flip_liveness(
+            samples,
+            min_rate_hz=5.0,
+            min_final_segment_delta=1,
+        )
+        self.assertTrue(ok, errs)
+        self.assertEqual(detail["zc_flips_delta"], 52)
+        self.assertAlmostEqual(detail["zc_flip_rate_hz"], 10.4, places=2)
+        self.assertGreaterEqual(detail["final_segment_delta"], 1)
+
+        # The legacy absolute threshold still rejects the same 52-flip sample;
+        # this documents why the fixed 5 s count was replaced by a rate floor.
+        legacy_ok, legacy_errs, _ = cm.evaluate_zc_flip_liveness(
+            samples, min_delta=60
+        )
+        self.assertFalse(legacy_ok)
+        self.assertTrue(any("zc_flips_delta=52 < 60" in e for e in legacy_errs))
+
+    def test_zero_flip_regression_and_low_rate_fail(self) -> None:
+        samples = [(0.0, 1000), (1.666, 1000), (3.333, 1000), (5.0, 1000)]
+        ok, errs, detail = cm.evaluate_zc_flip_liveness(
+            samples, min_rate_hz=5.0, min_final_segment_delta=1
+        )
+        self.assertFalse(ok)
+        self.assertEqual(detail["zc_flips_delta"], 0)
+        self.assertTrue(any("zc_flip_rate_hz=0.00 < 5.00" in e for e in errs))
+        self.assertTrue(any("stalled in final segment" in e for e in errs))
+
+        slow = [(0.0, 1000), (5.0, 1004)]
+        ok2, errs2, _ = cm.evaluate_zc_flip_liveness(slow, min_rate_hz=5.0)
+        self.assertFalse(ok2)
+        self.assertTrue(any("zc_flip_rate_hz=0.80 < 5.00" in e for e in errs2))
+
+    def test_freeze_after_early_activity_fails_final_segment_guard(self) -> None:
+        # 40 flips happen early (8 Hz average, above the 5 Hz floor), then a
+        # complete stall in the final third must still fail.
+        samples = [(0.0, 2000), (1.667, 2020), (3.333, 2040), (5.0, 2040)]
+        ok, errs, detail = cm.evaluate_zc_flip_liveness(
+            samples, min_rate_hz=5.0, min_final_segment_delta=1
+        )
+        self.assertFalse(ok)
+        self.assertEqual(detail["zc_flips_delta"], 40)
+        self.assertAlmostEqual(detail["zc_flip_rate_hz"], 8.0, places=2)
+        self.assertEqual(detail["final_segment_delta"], 0)
+        self.assertTrue(any("stalled in final segment" in e for e in errs))
+
+    def test_rate_threshold_is_window_length_adaptive(self) -> None:
+        # 20 flips over a 2 s window (~10 Hz) passes despite delta < 60.
+        ok, errs, detail = cm.evaluate_zc_flip_liveness(
+            [(0.0, 500), (2.0, 520)],
+            min_rate_hz=5.0,
+            min_final_segment_delta=1,
+        )
+        self.assertTrue(ok, errs)
+        self.assertAlmostEqual(detail["zc_flip_rate_hz"], 10.0, places=2)
+
+    def test_counter_regression_and_unreadable_fail(self) -> None:
+        ok, errs, _ = cm.evaluate_zc_flip_liveness(
+            [(0.0, 1000), (2.5, 980), (5.0, 1010)],
+            min_rate_hz=5.0,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("counter regressed" in e for e in errs))
+
+        ok_none, errs_none, _ = cm.evaluate_zc_flip_liveness(
+            [(0.0, 1000), (2.5, None), (5.0, 1050)],
+            min_rate_hz=5.0,
+        )
+        self.assertFalse(ok_none)
+        self.assertTrue(any("unreadable" in e for e in errs_none))
+
+        ok_empty, errs_empty, _ = cm.evaluate_zc_flip_liveness([], min_rate_hz=5.0)
+        self.assertFalse(ok_empty)
+        self.assertTrue(any("no samples" in e for e in errs_empty))
+
+
 class TestInventoryDryRunAndGatedRun(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -689,6 +791,81 @@ class TestInventoryDryRunAndGatedRun(unittest.TestCase):
         self.assertEqual(res_active["counts"]["PASS"], 1)
         self.assertEqual(res_active["cases"][0]["status"], "PASS")
         self.assertEqual(res_active["cases"][0]["watchdog"]["vcn_decodes_delta"], 60)
+
+    def test_safari_observer_cadence_52_flips_passes_zero_and_freeze_fail(self) -> None:
+        # Wave 8A / W8-E1 / Item 220: reproduce the observed ~10.4 Hz idle/panel
+        # cadence (52 flips / 5 s, 0 faults) across the 3 segmented samples.
+        fake = FakeSystem(zc_flips=10000)
+        increments = [17, 17, 18]
+
+        def cadence(_sec: float) -> None:
+            if increments:
+                fake.zc_flips += increments.pop(0)
+
+        res = cm.run_live_suite(
+            self._runner(fake),
+            suite="browser",
+            i_understand_live_gpu=True,
+            case_ids=["browser_safari_webgl_vt_observer"],
+            observe_sec=5.0,
+            sleep_fn=cadence,
+        )
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["cases"][0]["status"], "PASS")
+        liveness = res["cases"][0]["zc_liveness"]
+        self.assertEqual(liveness["sample_count"], 4)
+        self.assertEqual(liveness["zc_flips_delta"], 52)
+        self.assertAlmostEqual(liveness["zc_flip_rate_hz"], 10.4, places=2)
+        self.assertGreaterEqual(liveness["final_segment_delta"], 1)
+
+        # 0-flip regression still fails.
+        fake_zero = FakeSystem(zc_flips=10000)
+        res_zero = cm.run_live_suite(
+            self._runner(fake_zero),
+            suite="browser",
+            i_understand_live_gpu=True,
+            case_ids=["browser_safari_webgl_vt_observer"],
+            observe_sec=5.0,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(res_zero["passed"])
+        self.assertEqual(res_zero["cases"][0]["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "zc_flip_rate_hz=0.00 < 5.00" in f
+                for f in res_zero["cases"][0]["failures"]
+            ),
+            res_zero["cases"][0]["failures"],
+        )
+
+        # Freeze after early activity fails the final-segment guard.
+        fake_freeze = FakeSystem(zc_flips=10000)
+        freeze_steps = [20, 20, 0]
+
+        def freeze(_sec: float) -> None:
+            if freeze_steps:
+                fake_freeze.zc_flips += freeze_steps.pop(0)
+
+        res_freeze = cm.run_live_suite(
+            self._runner(fake_freeze),
+            suite="browser",
+            i_understand_live_gpu=True,
+            case_ids=["browser_safari_webgl_vt_observer"],
+            observe_sec=5.0,
+            sleep_fn=freeze,
+        )
+        self.assertFalse(res_freeze["passed"])
+        self.assertEqual(res_freeze["cases"][0]["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "stalled in final segment" in f
+                for f in res_freeze["cases"][0]["failures"]
+            ),
+            res_freeze["cases"][0]["failures"],
+        )
+        self.assertEqual(
+            res_freeze["cases"][0]["zc_liveness"]["final_segment_delta"], 0
+        )
 
     def test_probe_dir_and_staged_build_discovery(self) -> None:
         # Remove probes from repo/build and stage them in an explicit --probe-dir + build-wave5.

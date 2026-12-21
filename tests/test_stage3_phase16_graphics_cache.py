@@ -166,14 +166,16 @@ def gfx_env(extra=None):
 
 
 def ensure_loader_bin():
-    r = run(["make", "-j1", str(LOADER_BIN)])
+    # Makefile rules are relative ("build/tests/..."); pass the repo-relative
+    # target so a clean checkout without prebuilt binaries resolves the rule.
+    r = run(["make", "-j1", str(LOADER_BIN.relative_to(ROOT))])
     if r.returncode != 0:
         raise AssertionError(f"build test_air_nir_loader failed: {r.stdout}\n{r.stderr}")
     return LOADER_BIN
 
 
 def ensure_cache_bin():
-    r = run(["make", "-j1", str(CACHE_BIN)])
+    r = run(["make", "-j1", str(CACHE_BIN.relative_to(ROOT))])
     if r.returncode != 0:
         raise AssertionError(f"build test_air_nir_isa_cache failed: {r.stdout}\n{r.stderr}")
     return CACHE_BIN

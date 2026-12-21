@@ -657,6 +657,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
                     "'tests/test_build_release_bundle.py', "
                     "'tests/test_nullarc_compat_matrix.py', "
                     "'tests/test_nullarc_bench_dashboard.py', "
+                    "'tests/test_p12_ws_hotpath_ab.py', "
                     "'tests/test_nullarc_bench_wave6.py', "
                     "'tests/test_nullarc_health_and_ci.py'"
                     "]; "

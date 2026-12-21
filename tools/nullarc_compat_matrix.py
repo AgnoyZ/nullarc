@@ -841,6 +841,82 @@ def evaluate_watchdog(pre: TelemetrySnapshot, post: TelemetrySnapshot) -> Watchd
     )
 
 
+def evaluate_zc_flip_liveness(
+    samples: Sequence[tuple[float, int | None]],
+    *,
+    min_delta: int | None = None,
+    min_rate_hz: float | None = None,
+    min_final_segment_delta: int | None = None,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Evaluate zero-copy flip progression across one or more observation samples.
+
+    ``samples`` is an ascending ``(elapsed_sec, zc_flips)`` series whose first
+    element is the pre-window baseline. A rate threshold (``min_rate_hz``) is
+    window-length adaptive, so the same idle/panel cadence passes for any
+    ``--observe-sec`` value instead of assuming a fixed 5 s count. The optional
+    final-segment guard catches a freeze after early activity, while a 0-flip
+    regression or counter reset always fails.
+    """
+    failures: list[str] = []
+    detail: dict[str, Any] = {
+        "sample_count": len(samples),
+        "elapsed_sec": None,
+        "zc_flips_delta": None,
+        "zc_flip_rate_hz": None,
+        "final_segment_delta": None,
+        "final_segment_sec": None,
+    }
+    if not samples:
+        failures.append("zc_flips liveness: no samples captured")
+        return False, failures, detail
+
+    values: list[int | None] = [int(v) if v is not None else None for _t, v in samples]
+    if any(v is None for v in values):
+        failures.append("zc_flips liveness: debug.phxfb_zc_flips unreadable during observation")
+        return False, failures, detail
+
+    ints = [int(v) for v in values if v is not None]
+    for idx in range(1, len(ints)):
+        if ints[idx] < ints[idx - 1]:
+            failures.append(
+                f"zc_flips counter regressed: {ints[idx - 1]} -> {ints[idx]} "
+                f"(sample {idx})"
+            )
+
+    elapsed = float(samples[-1][0]) - float(samples[0][0])
+    delta = ints[-1] - ints[0]
+    detail["elapsed_sec"] = round(elapsed, 4)
+    detail["zc_flips_delta"] = delta
+
+    if min_delta is not None and delta < int(min_delta):
+        failures.append(f"zc_flips_delta={delta} < {min_delta}")
+
+    if min_rate_hz is not None:
+        if elapsed <= 0.0:
+            failures.append(f"zc_flips liveness window invalid (elapsed_sec={elapsed:.3f})")
+        else:
+            rate = delta / elapsed
+            detail["zc_flip_rate_hz"] = round(rate, 4)
+            if rate < float(min_rate_hz):
+                failures.append(
+                    f"zc_flip_rate_hz={rate:.2f} < {float(min_rate_hz):.2f} "
+                    f"(delta={delta} over {elapsed:.2f}s)"
+                )
+
+    if min_final_segment_delta is not None and len(samples) >= 2:
+        final_delta = ints[-1] - ints[-2]
+        final_sec = float(samples[-1][0]) - float(samples[-2][0])
+        detail["final_segment_delta"] = final_delta
+        detail["final_segment_sec"] = round(final_sec, 4)
+        if final_delta < int(min_final_segment_delta):
+            failures.append(
+                f"zc_flips stalled in final segment: delta={final_delta} < "
+                f"{min_final_segment_delta} over {final_sec:.2f}s"
+            )
+
+    return len(failures) == 0, failures, detail
+
+
 def validate_wave32_env(env: dict[str, str], *, require_wave32: bool, allow_nn_expected: str | None = None) -> tuple[bool, tuple[str, ...]]:
     """Validate mandatory RDNA 3 Wave32 compute interlock and scoped NVMTL_ALLOW_NN rules."""
     errors: list[str] = []
@@ -871,6 +947,16 @@ def validate_wave32_env(env: dict[str, str], *, require_wave32: bool, allow_nn_e
 # --------------------------------------------------------------------------- #
 # Workload Matrix Definitions
 # --------------------------------------------------------------------------- #
+
+# Browser observer zero-copy liveness thresholds (Wave 8A / W8-E1 / Item 220).
+# The old fixed 60-flips/5 s gate (12 Hz) sat only ~15% above the observed
+# idle/panel cadence (52 flips in 5 s = 10.4 Hz, 0 faults). A 5 Hz rate floor
+# keeps ~2x headroom while still failing 0-flip regressions and freezes; the
+# rate normalizes over --observe-sec, and a 3-segment final check catches a
+# stall after early activity.
+BROWSER_OBSERVER_MIN_ZC_FLIP_RATE_HZ = 5.0
+BROWSER_OBSERVER_ZC_LIVENESS_SEGMENTS = 3
+BROWSER_OBSERVER_MIN_ZC_FINAL_SEGMENT_DELTA = 1
 
 @dataclasses.dataclass(frozen=True)
 class WorkloadCase:
@@ -1287,7 +1373,9 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
             thresholds={
                 "fault_delta_max": 0,
                 "windowserver_pid_stable": True,
-                "min_zc_flips_delta": 60,
+                "min_zc_flip_rate_hz": BROWSER_OBSERVER_MIN_ZC_FLIP_RATE_HZ,
+                "zc_flip_liveness_segments": BROWSER_OBSERVER_ZC_LIVENESS_SEGMENTS,
+                "min_zc_flip_final_segment_delta": BROWSER_OBSERVER_MIN_ZC_FINAL_SEGMENT_DELTA,
                 "vram_leak_max_mib": 96.0,
             },
             checklist=(
@@ -1295,7 +1383,11 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
                 "Play 1080p60 & 4K60 H.264/HEVC HTML5 video: confirm debug.phx_vcn_decodes increments and VTDecoderXPCService uses strict_sync.",
                 "Close video tab and wait 10s: confirm VRAM returns within vram_leak_max_mib of pre-run baseline.",
             ),
-            notes="Automated pre/post telemetry snapshotter paired with interactive browser verification checklist.",
+            notes=(
+                "Automated pre/post telemetry snapshotter paired with interactive browser verification checklist. "
+                "Zero-copy liveness uses a 5.0 Hz rate floor over the actual observation window with a 3-segment "
+                "freeze guard (observed idle cadence ~10.4 Hz / 52 flips per 5 s; 0-flip regression still fails)."
+            ),
         ),
         WorkloadCase(
             case_id="browser_chrome_webgl_webgpu_observer",
@@ -1315,7 +1407,9 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
             thresholds={
                 "fault_delta_max": 0,
                 "windowserver_pid_stable": True,
-                "min_zc_flips_delta": 60,
+                "min_zc_flip_rate_hz": BROWSER_OBSERVER_MIN_ZC_FLIP_RATE_HZ,
+                "zc_flip_liveness_segments": BROWSER_OBSERVER_ZC_LIVENESS_SEGMENTS,
+                "min_zc_flip_final_segment_delta": BROWSER_OBSERVER_MIN_ZC_FINAL_SEGMENT_DELTA,
                 "vram_leak_max_mib": 96.0,
             },
             checklist=(
@@ -1323,7 +1417,10 @@ def build_default_matrix() -> tuple[WorkloadCase, ...]:
                 "Run WebGPU compute/render sample (verify Wave32 stability and 0 debug.phx_hang_kills).",
                 "Play 4K60 HEVC/H.264 stream and confirm VCN decode activity with 0 VCN errors.",
             ),
-            notes="Skipped cleanly if Google Chrome is not installed (host may use Safari / Zen Browser).",
+            notes=(
+                "Skipped cleanly if Google Chrome is not installed (host may use Safari / Zen Browser). "
+                "Uses the same 5.0 Hz window-normalized zero-copy liveness floor and 3-segment freeze guard as Safari."
+            ),
         ),
         # ---------------- Suite 4: Native Offscreen Render & Desktop Soak ---------------- #
         WorkloadCase(
@@ -2096,6 +2193,12 @@ def run_live_suite(
         cmd_rc = 0
         stdout = ""
         stderr = ""
+        zc_has_threshold = (
+            case.thresholds.get("min_zc_flips_delta") is not None
+            or case.thresholds.get("min_zc_flip_rate_hz") is not None
+        )
+        zc_segments = max(1, int(case.thresholds.get("zc_flip_liveness_segments") or 1))
+        zc_samples: list[tuple[float, int | None]] = [(0.0, pre.zc_flips)]
         if case.kind == "automated":
             run_env = dict(os.environ)
             run_env.update(case.env)
@@ -2106,8 +2209,19 @@ def run_live_suite(
             stderr = cmd_res.stderr
         else:
             # Observer / soak case: sleep bounded window without injecting GPU work.
+            # Zero-copy liveness cases split the window into segments so a stall
+            # after early activity cannot hide behind a single end snapshot.
             if observe_sec > 0:
-                sleep_fn(observe_sec)
+                if case.kind == "observer" and zc_has_threshold and zc_segments > 1:
+                    seg_sec = observe_sec / float(zc_segments)
+                    for seg_idx in range(zc_segments):
+                        sleep_fn(seg_sec)
+                        seg_snap = capture_telemetry_snapshot(runner)
+                        zc_samples.append(
+                            (round((seg_idx + 1) * seg_sec, 6), seg_snap.zc_flips)
+                        )
+                else:
+                    sleep_fn(observe_sec)
 
         wall_sec = round(time.monotonic() - t0, 4)
 
@@ -2169,12 +2283,26 @@ def run_live_suite(
                         f"vcn_decodes+encodes_delta={dec_d + enc_d} < {min_vcn_any}"
                     )
 
+        zc_liveness_detail: dict[str, Any] | None = None
         min_zc_flips = case.thresholds.get("min_zc_flips_delta")
-        if min_zc_flips is not None:
-            if verdict.zc_flips_delta is None or verdict.zc_flips_delta < int(min_zc_flips):
-                case_failures.append(
-                    f"zc_flips_delta={verdict.zc_flips_delta} < {min_zc_flips}"
-                )
+        min_zc_rate = case.thresholds.get("min_zc_flip_rate_hz")
+        min_zc_final = case.thresholds.get("min_zc_flip_final_segment_delta")
+        if min_zc_flips is not None or min_zc_rate is not None:
+            if len(zc_samples) == 1:
+                # Single-window modes (automated workload or unsegmented observer)
+                # compare the pre/post snapshots over the planned observation span.
+                span = float(observe_sec) if case.kind != "automated" else wall_sec
+                zc_samples.append((span, post.zc_flips))
+            zc_ok, zc_errs, zc_liveness_detail = evaluate_zc_flip_liveness(
+                zc_samples,
+                min_delta=int(min_zc_flips) if min_zc_flips is not None else None,
+                min_rate_hz=float(min_zc_rate) if min_zc_rate is not None else None,
+                min_final_segment_delta=(
+                    int(min_zc_final) if min_zc_final is not None else None
+                ),
+            )
+            if not zc_ok:
+                case_failures.extend(zc_errs)
 
         min_fps = case.thresholds.get("min_fps")
         if min_fps is not None and "fps" in metrics and float(metrics["fps"]) < float(min_fps):
@@ -2228,6 +2356,8 @@ def run_live_suite(
         if skip_reason is not None:
             result_entry["reason"] = skip_reason
             result_entry["skip_code"] = "interactive_stream_required"
+        if zc_liveness_detail is not None:
+            result_entry["zc_liveness"] = zc_liveness_detail
         results.append(result_entry)
 
         if verdict.abort_remaining:
