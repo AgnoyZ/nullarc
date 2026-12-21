@@ -404,6 +404,8 @@ $(TEST_BIN_DIR)/test_air_nir_loader: tests/test_air_nir_loader.c \
         src/nmplugin/nvmtl_air_nir_isa_cache.c src/nmplugin/nvmtl_native_isa_cache.h \
         src/nmplugin/nvmtl_native_isa_cache.c src/nmplugin/nvmtl_native_compute.h \
         src/nmplugin/nvmtl_native_compute.c src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_air_nir_gfx_layout.h src/nmplugin/nvmtl_air_nir_gfx_layout.c \
+        src/nmplugin/nvmtl_air_nir_fc_encode.h src/nmplugin/nvmtl_air_nir_fc_encode.c \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_air_nir_loader.c \
@@ -551,7 +553,9 @@ check-native-compute-compile:
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_loader.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_loader.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_isa_cache.c
-	@echo "check-native-compute-compile: OK (11 translation units, no warnings, no link, no install)"
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_gfx_layout.c
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_air_nir_fc_encode.c
+	@echo "check-native-compute-compile: OK (13 translation units, no warnings, no link, no install)"
 
 # Compile-only: the whole Metal plugin umbrella (NVMTLDevice.m #includes nvmtl_vk.c) with the Vulkan headers the
 # real build uses. -fsyntax-only, so this never writes NVMTLDriver.new and never runs codesign: it proves the Stage 2
@@ -2852,6 +2856,15 @@ check-wave9a-g2-air-nir:
 	@echo "check-wave9a-g2-air-nir: OK (G2 AIR->NIR bridge, shadow-diff sink & present contract, offline)"
 
 test-wave9a-g2-air-nir: check-wave9a-g2-air-nir
+
+# Wave 10 W10-NM3 (Item 233): Stage 3 AIR -> NIR multi-buffer / inline-scalar / multi-texture graphics binding
+# layout contract + Metal MTLFunctionConstantValues -> persistent disk ISA cache wiring. Strictly offline.
+.PHONY: check-wave10-air-nir-multibuf-fc test-wave10-air-nir-multibuf-fc
+check-wave10-air-nir-multibuf-fc:
+	python3 -B tests/test_wave10_air_nir_multibuf_fc.py
+	@echo "check-wave10-air-nir-multibuf-fc: OK (multi-buffer/scalar/multi-texture layout & FC cache wiring, offline)"
+
+test-wave10-air-nir-multibuf-fc: check-wave10-air-nir-multibuf-fc
 # ---- End Native Render G2a Runtime Opt-In Wiring ----
 
 # ---- Native Render G2 (Item 161): GFX11 IP_GFX 3D Render Pass + Standalone 3D Probe (offline only) ----

@@ -15,7 +15,9 @@
  *   stage                NVMTL_ISA_STAGE_CS (1), _VS (2), _PS (3)
  *   gfx_ip               NVMTL_ISA_GFX_IP_GFX1103 (0x00110001)
  *   wave_size            32 (GFX11 Wave32 interlock)
- *   flags                request flags [7:0] | Phase 15 ext flags [11:8] | allow_textures [12]
+ *   flags                request flags [7:0] | Phase 15 ext flags [11:8] | allow_textures [12] |
+ *                        Wave 10 graphics binding limits [26:13] (max_buffers[3:0] | max_scalars[7:4] |
+ *                        max_texture_slots[13:8], zero for compute)
  *   input_ir_sha256      SHA-256 of the AIR LLVM IR text bytes
  *   SHA-256(entry_name)  entry function name (parsed from !air.kernel / !air.vertex / !air.fragment)
  *   spec_constants_sha256
@@ -86,8 +88,17 @@ typedef struct {
     const nullarc_air_nir_fc_spec_t *fc_specs; /* typed FC table (may be NULL) */
     uint32_t fc_spec_count;
     const char *fc_spec_str;          /* explicit FC spec string (may be NULL) */
+    uint32_t gfx_binding_opts;        /* Wave 10: packed effective graphics binding limits (0 for compute) */
     const uint8_t *dylib_fingerprint; /* 32 bytes; from nvmtl_air_nir_cache_dylib_fingerprint() */
 } nvmtl_air_nir_cache_id_t;
+
+/* Wave 10 graphics binding option packing: 14 bits (max_buffers[3:0] | max_scalars[7:4] |
+ * max_texture_slots[13:8]) folded into nvmtl_isa_entry_meta_t.flags bits [26:13]. */
+#define NVMTL_AIR_NIR_CACHE_FLAG_GFX_BIND_SHIFT 13u
+#define NVMTL_AIR_NIR_CACHE_FLAG_GFX_BIND_MASK  0x3FFFu
+#define NVMTL_AIR_NIR_CACHE_GFX_BIND_PACK(max_b, max_s, max_t) \
+    ((((uint32_t)(max_b)) & 0xFu) | ((((uint32_t)(max_s)) & 0xFu) << 4) | \
+     ((((uint32_t)(max_t)) & 0x3Fu) << 8))
 
 /* ---- Pure selection / identity helpers (no cache I/O) -------------------- */
 
