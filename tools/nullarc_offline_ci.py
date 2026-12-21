@@ -697,6 +697,16 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="security-phx-sysctl-oid-capacity",
+            group="security",
+            command=("make", "-j1", "test-sysctl-oid-capacity"),
+            description=(
+                "PhxBringup v2 sysctl OID-capacity regression (KI-11 / W8-K1: "
+                "129 registered rows <= kMaxSysctlOids=256, 7 PM power-limit/STAPM OIDs present, kKextBuild=36)"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="privacy-audit",
             group="security",
             extra_groups=("privacy",),

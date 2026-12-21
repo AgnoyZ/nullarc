@@ -30,7 +30,7 @@ constexpr uint32_t kMemMagic     = 0x5048584Du;     // 'PHXM'
 constexpr uint64_t kPhysBase     = 0x100000000ull;  // fake physical space starts at 4 GiB
 constexpr uint32_t kLogCap       = 256;
 constexpr uint32_t kWLogCap      = 65536;
-constexpr uint32_t kSysctlCap    = 128;
+constexpr uint32_t kSysctlCap    = 256;   // mirrors backend_iokit.cpp kMaxSysctlOids (KI-11)
 constexpr uint64_t kCacheLine    = 64;
 
 struct LockStack { int depth; int ranks[kMaxLockDepth]; };

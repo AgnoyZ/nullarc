@@ -188,10 +188,15 @@ static void testSysctlRegistration() {
                                                                                    : PHX_OS_SYSCTL_TYPE_INT));
         CHECK_EQ(phx_os_sim_sysctl_flags(os, i), kSysctls[i].rd ? PHX_OS_SYSCTL_RD : 0u);
     }
-    // a table that does not fit must be refused WHOLE (the backend's capacity check)
-    phx_os_sysctl_def tooMany[200];
-    for (uint32_t i = 0; i < 200; i++) { tooMany[i] = defs[0]; tooMany[i].name = "x"; }
-    CHECK_EQ((int)phx_os_sysctl_register(os, tooMany, 200), 1);
+    // a table that does not fit must be refused WHOLE (the backend's capacity check: 256 slots since KI-11)
+    phx_os_sysctl_def tooMany[257];
+    char tooManyNames[257][16];
+    for (uint32_t i = 0; i < 257; i++) {
+        snprintf(tooManyNames[i], sizeof(tooManyNames[i]), "phx_toomany_%u", i);
+        tooMany[i] = defs[0];
+        tooMany[i].name = tooManyNames[i];
+    }
+    CHECK_EQ((int)phx_os_sysctl_register(os, tooMany, 257), 1);
     CHECK_EQ(phx_os_sim_sysctl_count(os), kSysctlCount);   // nothing was added
     phx_os_ctx_destroy(os);
 }
@@ -337,10 +342,15 @@ static void testBackendFixes() {
     CHECK(!has(b, "IOSleep(us ? us : 1)"));
     CHECK(has(b, "IOSleep((us + 999) / 1000)"));
     CHECK(has(b, "if (us < 1000) { IODelay(us); return; }"));
-    // 2. CTLTYPE_QUAD gets sysctl_handle_quad; 128 oid slots; RD/RW honoured
+    // 2. CTLTYPE_QUAD gets sysctl_handle_quad; 256 oid slots (KI-11); RD/RW honoured
     CHECK(has(b, "isInt ? sysctl_handle_int : sysctl_handle_quad"));
     CHECK(!has(b, "oid->oid_handler = sysctl_handle_int;"));
-    CHECK(has(b, "struct sysctl_oid  *oids[128];"));
+    CHECK(has(b, "static constexpr uint32_t kMaxSysctlOids = 256;"));
+    CHECK(has(b, "struct sysctl_oid  *oids[kMaxSysctlOids];"));
+    CHECK(!has(b, "oids[128]"));
+    CHECK(has(b, "count > kMaxOids || c->nOids + count > kMaxOids"));
+    CHECK(has(b, "sysctl OID table rejected: have %u, adding %u, max %u"));
+    CHECK(has(b, "sysctl OID high-water %u/%u registered"));
     CHECK(has(b, "rdOnly ? CTLFLAG_RD : CTLFLAG_RW"));
     // 3. the import error path unprepares before it releases
     CHECK(has(b, "md->complete();\n        md->release();"));

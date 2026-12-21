@@ -68,6 +68,12 @@ SYSCTL_DECL(_debug);   // the "debug" node: the live kext's sysctls live under i
 
 static const uint32_t kMemMagic = 0x5048584Du;
 static const uint32_t kGrbmStatus = 0x0DE3u;   // hdpFlush()'s read-back barrier
+// Per-context sysctl OID capacity. KI-11: 128 slots rejected the whole final 7-row PM power-limit/STAPM table
+// (129 rows registered across all PhxBringup v2 tables); 256 leaves 127 slots of headroom. Keep in sync with
+// backend_sim.cpp's kSysctlCap so offline tests mirror the exact kernel bound.
+static constexpr uint32_t kMaxSysctlOids = 256;
+static constexpr uint32_t kSysctlOidsWarnWater = (kMaxSysctlOids * 3u) / 4u;   // 192: log loudly before overflow
+static_assert(kMaxSysctlOids == 256, "KI-11: per-context sysctl OID capacity is 256");
 
 struct phx_os_ctx {
     struct phx_os_pci_info info;
@@ -78,11 +84,12 @@ struct phx_os_ctx {
     IOLock             *ctxLock;
     // sysctls: registered lazily on the first client, exactly as the live kext does (it starts from the boot
     // collection, before BSD is up).
-    // 128 slots: the live 4A5DC6E3 registers 61 (debug.phxbos_flush, phxbos_flush_bytes and 59 debug.phx_*), v2 adds
-    // phx_soft_resets / phx_s4_saves / phx_s4_restores / phx_pm_gate_suspended, and a later layer still has room.
-    // 64 (the first cut) could not hold the live table plus one more layer.
-    struct sysctl_oid  *oids[128];
+    // 256 slots (KI-11): the live 4A5DC6E3 registers 61 (debug.phxbos_flush, phxbos_flush_bytes and 59 debug.phx_*),
+    // v2 adds the rest of kSysctls (66 rows total), then surfshare, power-notify, VCN, VCN-GPUVM, GFXOFF, PM floor
+    // and the 7 PM power-limit/STAPM rows = 129 rows. The earlier 128-slot cap dropped that final table whole.
+    struct sysctl_oid  *oids[kMaxSysctlOids];
     uint32_t            nOids;
+    bool                oidHighWaterLogged;
     phx_os_efi_desc   *efi;             // a copy taken once at attach
     uint32_t            efiCount;
     uint32_t            efiCursor;   // phx_os_bootargs_efi_map's consumption cursor (reset by a NULL out)
@@ -430,10 +437,16 @@ extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
 extern "C" int phx_os_sysctl_register(phx_os_ctx *c, const struct phx_os_sysctl_def *defs, uint32_t count) {
     if (!defs) return count ? 1 : 0;
     if (!c) return 1;
-    const uint32_t kMaxOids = (uint32_t)(sizeof(c->oids) / sizeof(c->oids[0]));
+    constexpr uint32_t kMaxOids = (uint32_t)(sizeof(c->oids) / sizeof(c->oids[0]));
+    static_assert(kMaxOids == kMaxSysctlOids, "oids[] capacity must match kMaxSysctlOids");
     // Capacity first: a table that does not fit must not register half of itself and leave the rest of the caller's
-    // OIDs pointing at variables the kernel cannot see.
-    if (count > kMaxOids || c->nOids + count > kMaxOids) return 1;
+    // OIDs pointing at variables the kernel cannot see. Log the exact overflow so a future table addition is
+    // immediately visible in the kernel log instead of looking like a generic registration failure.
+    if (count > kMaxOids || c->nOids + count > kMaxOids) {
+        IOLog("phx_os_iokit: sysctl OID table rejected: have %u, adding %u, max %u\n",
+              c->nOids, count, kMaxOids);
+        return 1;
+    }
     for (uint32_t i = 0; i < count; i++) {
         if (!defs[i].name || !defs[i].var || (defs[i].type != PHX_OS_SYSCTL_TYPE_INT && defs[i].type != PHX_OS_SYSCTL_TYPE_QUAD))
             return 1;
@@ -461,6 +474,12 @@ extern "C" int phx_os_sysctl_register(phx_os_ctx *c, const struct phx_os_sysctl_
         oid->oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(oid);
         c->oids[c->nOids++] = oid;
+    }
+    // High-water diagnostic: log once when the table reaches 75% of capacity, so a future addition that pushes the
+    // total toward kMaxSysctlOids is caught before an entire table is dropped.
+    if (!c->oidHighWaterLogged && c->nOids >= kSysctlOidsWarnWater) {
+        c->oidHighWaterLogged = true;
+        IOLog("phx_os_iokit: sysctl OID high-water %u/%u registered\n", c->nOids, kMaxOids);
     }
     return 0;
 }

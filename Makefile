@@ -1470,7 +1470,7 @@ test-security: $(TEST_BIN_DIR)/test_security_hardening $(TEST_BIN_DIR)/test_nmtr
 	python3 -B tests/security/test_file_safety.py
 	python3 -B tests/test_sip_and_gfxoff_soak.py -v
 
-test: $(TESTS) build/phx_surface_accept
+test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
@@ -2166,7 +2166,7 @@ build-build34-map-candidate:
 # ---- phx_core: the NVRM-style core over the phx_os_* contract (gate targets; append-only) --------------------------
 # src/phxbringup/core is pure C++17 with no IOKit outside backend_iokit.cpp. The pinned PhxBringup.cpp is never
 # touched: the core is built and tested beside it. The targets below are offline (no kext is loaded, nothing is
-# installed) and are NOT part of `all` / `test`.
+# installed) and are NOT part of `all` / `test`, except `test-sysctl-oid-capacity` (KI-11), which `test` also runs.
 #
 #   make check-arch         G1: the architecture rules (tools/check_core_arch.py) -- needs KERNEL_SDK for R7 / R8
 #   make test-core          G2: tests/core under ASan + UBSan (leaks: the sim's own counter; LSan is unsupported on macOS)
@@ -2216,7 +2216,8 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_vcn_abi test_vcn_ring test_vcn_device test_vcn_bounds test_vcn_stage5a test_vcn_arena \
                    test_vcn_coherent_pt test_vcn_vm test_vcn_gpuvm test_v2_vram_telemetry test_v2_gfxoff \
                    test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
-                   test_mes11_bootstrap test_fw_stage_bootstrap test_phase2_integration
+                   test_mes11_bootstrap test_fw_stage_bootstrap test_phase2_integration \
+                   test_sysctl_oid_capacity
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn
 
@@ -2296,10 +2297,14 @@ check-arch:
 	@test -n "$(KERNEL_SDK)" || (echo "Set KERNEL_SDK to the reviewed SDK checkout"; exit 2)
 	python3 -B tools/check_core_arch.py --kernel-sdk "$(KERNEL_SDK)"
 
-.PHONY: test-core
+.PHONY: test-core test-sysctl-oid-capacity
 test-core: $(addprefix $(CORE_BIN_DIR)/,$(CORE_UNIT_TESTS))
 	@for t in $(CORE_UNIT_TESTS); do ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/$$t || exit 1; done
 	@echo "test-core: OK ($(words $(CORE_UNIT_TESTS)) tests, ASan + UBSan; test_smu13_dpm is the -O2 TBAA gate)"
+
+# KI-11 (Wave 8A W8-K1): standalone entry, also a prerequisite of `test` and of the unified offline CI catalog.
+test-sysctl-oid-capacity: $(CORE_BIN_DIR)/test_sysctl_oid_capacity
+	ASAN_OPTIONS=detect_leaks=0 $(CORE_BIN_DIR)/test_sysctl_oid_capacity
 
 .PHONY: test-core-tsan
 test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
