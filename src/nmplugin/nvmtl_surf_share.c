@@ -18,6 +18,7 @@
 #include "../uapi/phx_surf_share_c.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -677,8 +678,15 @@ static uint64_t g_ss_registration;
 /* Registration epoch. A connection may be reopened with the same io_connect_t number, so the epoch (not the number
  * alone) identifies registration identity. A receipt captured under one registration never authorizes a later one.
  * g_ss_publishing counts publications in flight; a close/re-register waits for them before reusing the process
- * client, so validation, binding, the borrowed client and both selector calls are one lifetime. */
-static uint64_t g_ss_epoch;
+ * client, so validation, binding, the borrowed client and both selector calls are one lifetime.
+ *
+ * Wave 9A: the epoch is atomic so the per-draw nvmtl_ss_epoch() fast-path probes (surface ensure/view resync) never
+ * take the global g_ss_lock. Writers still hold g_ss_lock; the release/acquire pairing makes a published epoch
+ * visible before any state it names. */
+static _Atomic uint64_t g_ss_epoch;
+/* Binding-table identity generation (Wave 9A). Bumped on every export/release/clear that changes which grant a
+ * surface has; a caller that verified its grant at generation G may re-use that verdict lock-free while G holds. */
+static _Atomic uint64_t g_ss_bindings_gen = 1;
 static unsigned g_ss_publishing;
 static pthread_cond_t g_ss_publish_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_ss_publish_thread;
@@ -722,6 +730,7 @@ static int nvmtl_ss_reentrant_publisher(void)
 static void nvmtl_ss_bindings_invalidate_locked(void)
 {
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) g_ss_bindings[i] = (struct nvmtl_ss_binding){0};
+    atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
 }
 
 static void nvmtl_ss_apply_deferred_locked(void)
@@ -934,10 +943,12 @@ uint64_t nvmtl_ss_connection(void)
 
 uint64_t nvmtl_ss_epoch(void)
 {
-    pthread_mutex_lock(&g_ss_lock);
-    const uint64_t epoch = g_ss_epoch;
-    pthread_mutex_unlock(&g_ss_lock);
-    return epoch;
+    return atomic_load_explicit(&g_ss_epoch, memory_order_acquire);
+}
+
+uint64_t nvmtl_surf_share_bindings_gen(void)
+{
+    return atomic_load_explicit(&g_ss_bindings_gen, memory_order_acquire);
 }
 
 uint64_t nvmtl_ss_registration(void)
@@ -1299,6 +1310,7 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         slot->connection = connection;
         slot->epoch = epoch;
         slot->refs = 0;   /* a reclaimed stale slot must not inherit the dead registration's wrapper count */
+        atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
     }
     pthread_mutex_unlock(&g_ss_lock);
 
@@ -1506,6 +1518,7 @@ int nvmtl_surf_share_release(uint32_t surfaceID)
      * unlock. RELEASE is issued on the connection that exported this BO, and only THAT entry may be retired. */
     struct nvmtl_ss_binding taken = *slot;
     *slot = (struct nvmtl_ss_binding){0};
+    atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
     pthread_mutex_unlock(&g_ss_lock);
 
     const int r = phx_ss_release(c, taken.bo);
@@ -1640,6 +1653,7 @@ int nvmtl_surf_share_retire_grant(const nvmtl_ss_grant *grant)
             return 0;
         }
         *b = (struct nvmtl_ss_binding){0};
+        atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
         c = nvmtl_ss_borrowed_client_locked();
         break;
     }
@@ -1710,5 +1724,6 @@ void nvmtl_surf_share_close(void)
     g_ss_registration = 0;
     g_ss_retry_after_ns = 0;
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) g_ss_bindings[i] = (struct nvmtl_ss_binding){0};
+    atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
     pthread_mutex_unlock(&g_ss_lock);
 }

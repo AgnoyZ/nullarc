@@ -18,7 +18,10 @@ BUILD = ROOT / "build/tests/refresh_surface_publish"
 PATCH = ROOT / "tools/build34_refresh_surface_publish.patch"
 BASELINES = {
     Path("src/nmplugin/NVMTLEventSync.m"): "a3cc2326ca30550d88b468dbfff023f9d3dfcc445742fb965cac86557b6060df",
-    Path("src/nmplugin/NVMTLObjects.m"): "f2db803e5bc06a92287ae3e453ac9966f844a3ae7f73d0116bebeb1942d7f8de",
+    # Re-pinned for Wave 9A (W9-WS): descriptor-variant aliases report their own ropt/fbo/usage/drawable
+    # (_ownDesc) and the retired-backing carrier is released for views as well as roots. The refresh patch
+    # context (host-backed surface-out) is unchanged.
+    Path("src/nmplugin/NVMTLObjects.m"): "72e1160b8517b3d3257e9179b3daa02994b672412a9373a0b4176b02a22b6747",
 }
 
 

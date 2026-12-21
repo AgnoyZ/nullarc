@@ -1505,6 +1505,7 @@ test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_windowserver_opt.py
 	python3 -B tests/test_nmplugin_surface_epoch.py
+	python3 -B tests/test_nmplugin_surface_root_share.py
 	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_metal_capabilities.py
@@ -2003,6 +2004,12 @@ test-nmplugin-surfshare: $(addprefix $(TEST_BIN_DIR)/,$(SURFSHARE_TESTS))
 .PHONY: test-nmplugin-surface-epoch
 test-nmplugin-surface-epoch:
 	python3 -B tests/test_nmplugin_surface_epoch.py
+
+# Wave 9A (W9-WS): shared root backing per (IOSurfaceID, plane) across descriptor variants; root-map helpers and
+# descriptor-alias builder extracted from NVMTLDevice.m and exercised with CPU/IOSurface doubles (ASan/UBSan).
+.PHONY: test-nmplugin-surface-root-share
+test-nmplugin-surface-root-share:
+	python3 -B tests/test_nmplugin_surface_root_share.py
 
 .PHONY: test-nmplugin-cache-integrity
 test-nmplugin-cache-integrity: $(TEST_BIN_DIR)/test_nmplugin_cache_integrity

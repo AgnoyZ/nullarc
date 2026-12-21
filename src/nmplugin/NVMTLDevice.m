@@ -24,7 +24,8 @@
 #include "nvmtl_capability_contract.h"
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
-#include "nvmtl_surface_keep.h"   /* pure bounded grace/cap policy for the WindowServer backing pin */
+#include "nvmtl_surface_keep.h"   /* pure bounded grace/cap policy + root-sharing compatibility for the WS backing pin */
+#include "nvmtl_surface_key.h"    /* compact per-(surfaceID, plane) key for the shared root map */
 #include "nvmtl_ws_hotpath.h"     /* Wave 7A / P12-1: bounded WindowServer hot-path caches, elision & pools */
 #include "nvmtl_compute_backend.h"   /* Stage 0 compute routing: default radv, zero behaviour change (docs/NATIVE-COMPUTE-BACKEND.md) */
 #include "nvmtl_pm4_compute.h"       /* Stage 2: the gfx1103 compute PM4 encoder and the batch engine (offline) */
@@ -1194,7 +1195,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     return rc;
 }
 
-static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch_key;
+static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch_key, nvmtl_surface_roots_key;
 // A surface's backing (a private image, or the surface's own pages imported for the GPU) lives as long as the application
 // keeps the surface, not just as long as one of its wrappers: CoreImage makes a new MTLTexture for every pass over a
 // pooled IOSurface and lets the previous one go first, and with only the weak cache entry the next pass would get a fresh
@@ -1215,6 +1216,8 @@ static void nvmtl_surface_cache_epoch_sync(id dev, NSMapTable *cache) {
     if (seen) {
         NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
         [keep removeAllObjects];                       // wrappers still alive keep their own references
+        NSMutableDictionary *roots = objc_getAssociatedObject(dev, &nvmtl_surface_roots_key);
+        [roots removeAllObjects];                      // shared roots belong to one registration epoch as well
         NSArray *keys = [[cache keyEnumerator] allObjects];
         for (id k in keys) [cache removeObjectForKey:k];
         nvlog("surface backing cache: registration epoch %llu -> %llu, retired %lu backing(s)",
@@ -1286,12 +1289,14 @@ static void nvmtl_surface_keep_maybe_log(NSDictionary *keep) {
         nvlog("%s", line);
 }
 // Bytes of GPUVM this backing pins. The shared host import's span is the mapped range; the allocation can be larger.
+// Wave 9A: a root that has been upgraded in place keeps its replaced Host Bos/images in _retiredBackings until it
+// dies. Those retirements pin wired memory too (one Host Bo per upgrade), so sum them into the keep byte budget;
+// omitting them silently undercounts and lets the cap over-pin the kernel's host-import budget (PR #176 follow-up).
 static uint64_t nvmtl_surface_keep_size(NVMTLTexture *t) {
     if (!t) return 0;
-    uint64_t bytes = t->_surf ? IOSurfaceGetAllocSize(t->_surf) : 0;
-    if (t->_hostBuf.size > bytes) bytes = t->_hostBuf.size;
-    if (t->_vramBuf.size > bytes) bytes = t->_vramBuf.size;
-    return bytes;
+    const uint64_t surf = t->_surf ? (uint64_t)IOSurfaceGetAllocSize(t->_surf) : 0ull;
+    const uint64_t retired = __atomic_load_n(&t->_retiredBytes, __ATOMIC_RELAXED);
+    return nvmtl_surface_keep_root_bytes(surf, (uint64_t)t->_hostBuf.size, (uint64_t)t->_vramBuf.size, retired);
 }
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
@@ -1361,7 +1366,9 @@ static int nvmtl_host_import_cb(void *ctx, const void *base, uint64_t span);
 // (_fmt/_baseLevel/_mips/_baseSlice/_viewSlices/_viewType/_swz) carry everything nvmtlViewWithFormat created the
 // handles from.
 static void nvmtl_surface_view_resync_locked(NVMTLTexture *t, nvk_image *img, uint64_t gen) {
-    if (!t || t->_parent) return;
+    // Roots own their image; only views and descriptor-variant aliases rebuild handles. An identity alias has no
+    // _ownView (nvview falls through to image->view), so it only rebuilds a swizzle/storage view if it has one.
+    if (!t || (!t->_parent && !t->_viewParent)) return;
     void *ownView = NULL, *swzView = NULL;
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt_public(t->_fmt, &vkf, &bpp, &a8)) return;
@@ -1394,7 +1401,8 @@ static void nvmtl_surface_view_resync_locked(NVMTLTexture *t, nvk_image *img, ui
             t->_stex = NO;
         }
     }
-    if (t->_retiredBackings) [t->_retiredBackings addObject:old];
+    if (!t->_retiredBackings) t->_retiredBackings = [NSMutableArray new];
+    [t->_retiredBackings addObject:old];
     t->_ownView = ownView;
     t->_swzView = swzView;
     t->_viewGen = gen;
@@ -1435,22 +1443,32 @@ static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {
     if (imported == 0 && owns && aliasOk) {
         NVMTLRetiredBacking *old = [NVMTLRetiredBacking new];
         old->_img = r->_i; old->_buf = r->_hostBuf;
-        if (!r->_retiredBackings) r->_retiredBackings = [NSMutableArray new];
-        [r->_retiredBackings addObject:old];   // freed only when the root itself dies: zero UAF for in-flight CBs
-        r->_i = newImg; r->_hostBuf = hb; r->_hostOn = YES; r->_iGen++;
-        r->_surfSeed = IOSurfaceGetSeed(surf); r->_surfSynced = YES;
-        // Views built against the old image resync lazily through their _viewGen marker (nvview/nvsampleview);
-        // no child list is kept, so nothing here can race a concurrent view creation.
-        // Re-register the upgraded root in the device caches, so the next newTextureWithDescriptor hits it
-        // instead of creating a competing wrapper that would fight for the same sharedGrant.
+        const uint64_t retiredBytes = nvmtl_surface_keep_retired_bytes((uint64_t)old->_buf.size, (uint64_t)old->_img.alloc);
+        // The image/buffer swap and the retired-backing bookkeeping run under the device monitor so a concurrent
+        // root lookup/keep accounting never reads a half-swapped _i, and the keep byte budget is refreshed with the
+        // newly retired Host Bo in the same critical section (PR #176 follow-up: never silently undercount).
         id dev = r->_surfCacheDev; NSMapTable *cache = r->_surfCache;
-        if (dev && cache && r->_surfKey) {
-            @synchronized (dev) {
+        void (^commit)(void) = ^{
+            if (!r->_retiredBackings) r->_retiredBackings = [NSMutableArray new];
+            [r->_retiredBackings addObject:old];   // freed only when the root itself dies: zero UAF for in-flight CBs
+            __atomic_fetch_add(&r->_retiredBytes, retiredBytes, __ATOMIC_RELAXED);
+            r->_i = newImg; r->_hostBuf = hb; r->_hostOn = YES; r->_iGen++;
+            r->_ssGrantGen = 0;   // the new import's grant is verified lazily by nvmtl_surface_grant_live
+            r->_surfSeed = IOSurfaceGetSeed(surf); r->_surfSynced = YES;
+            // Views built against the old image resync lazily through their _viewGen marker (nvview/nvsampleview);
+            // no child list is kept, so nothing here can race a concurrent view creation.
+            // Re-register the upgraded root in the device caches, so the next newTextureWithDescriptor hits it
+            // instead of creating a competing wrapper that would fight for the same sharedGrant.
+            if (dev && cache && r->_surfKey) {
                 if ([cache objectForKey:r->_surfKey]) [cache setObject:r forKey:r->_surfKey];
                 NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
-                if (keep && keep[r->_surfKey]) keep[r->_surfKey] = r;
+                if (keep && keep[r->_surfKey]) {
+                    keep[r->_surfKey] = r;
+                    r->_surfKeepBytes = nvmtl_surface_keep_size(r);
+                }
             }
-        }
+        };
+        if (dev) @synchronized (dev) { commit(); } else { commit(); }
         static unsigned long long nu; static unsigned said;
         if (said++ < 8 || ++nu % 500 == 0)
             nvlog("surface backing upgrade: surface %u (%ux%u) epoch %llu -> gen=%u (retired backing kept until the wrapper dies)",
@@ -1473,15 +1491,27 @@ static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {
  * this backing's grant. A plain Host Bo (no shared grant) is never "live" and must be allowed to upgrade. */
 static int nvmtl_surface_grant_live(NVMTLTexture *r) {
     if (!r || !r->_surf || !r->_hostBuf.sharedGrant.bo) return 0;
+    /* Hot-path lock elision (Wave 9A): nvview/nvsampleview probe this on every use. When no binding-table entry
+     * changed since the last successful verification, the cached verdict holds without taking g_ss_lock. */
+    const uint64_t gen = nvmtl_surf_share_bindings_gen();
+    if (__atomic_load_n(&r->_ssGrantGen, __ATOMIC_RELAXED) == gen && gen != 0)
+        return 1;
     nvmtl_ss_grant live;
     if (nvmtl_surf_share_grant((uint32_t)IOSurfaceGetID(r->_surf), &live) != 0) return 0;
-    return live.bo == r->_hostBuf.sharedGrant.bo &&
-           live.connection == r->_hostBuf.sharedGrant.connection &&
-           live.epoch == r->_hostBuf.sharedGrant.epoch;
+    if (live.bo == r->_hostBuf.sharedGrant.bo &&
+        live.connection == r->_hostBuf.sharedGrant.connection &&
+        live.epoch == r->_hostBuf.sharedGrant.epoch) {
+        __atomic_store_n(&r->_ssGrantGen, gen, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
 }
 void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
-    if (!t || t->_parent) return;
-    NVMTLTexture *r = t->_viewParent ?: t;
+    if (!t) return;
+    /* A descriptor-variant alias has _parent = root and _viewParent = nil; a real view has _parent = root and
+     * _viewParent = its immediate parent; a root has neither. Resolve to the root so lazy epoch upgrades and
+     * _iGen->_viewGen resync work for aliases and views, not just bare roots (Wave 9A root sharing). */
+    NVMTLTexture *r = t->_parent ?: (t->_viewParent ?: t);
     const uint64_t curEpoch = nvmtl_ss_epoch();
     if (curEpoch == 0 || !r->_surf || !r->_hostOn || r->_plane != 0) return;
     /* Fast path: upgraded in THIS epoch AND the grant it wrapped is still the live binding. Only a view whose
@@ -1491,8 +1521,12 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
      * forever). */
     if (r->_ssGeneration && r->_ssBindEpoch == curEpoch && nvmtl_surface_grant_live(r)) {
         if (t != r && __atomic_load_n(&r->_iGen, __ATOMIC_ACQUIRE) != t->_viewGen) {
-            @synchronized (t) {   // the root moved to a new image: rebuild this view's handles once
-                if (r->_iGen != t->_viewGen) nvmtl_surface_view_resync_locked(t, &r->_i, r->_iGen);
+            @synchronized (r) {   // root monitor serializes with the in-place swap; view monitor protects its handles
+                if (r->_iGen != t->_viewGen) {
+                    @synchronized (t) {
+                        if (r->_iGen != t->_viewGen) nvmtl_surface_view_resync_locked(t, &r->_i, r->_iGen);
+                    }
+                }
             }
         }
         return;
@@ -1513,6 +1547,13 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
         if (r->_ssGeneration && nvmtl_surface_grant_live(r)) {
             r->_ssBindEpoch = ep;    // this epoch now owns the live binding (the upgrade also bumped _iGen)
             r->_ssAttemptEpoch = 0;  // success: no failure stands for this epoch
+            /* The upgrade swapped the root image: a view/alias whose handles predate it (including the caller
+             * that triggered this lazy upgrade) must be rebuilt before its handles are read. */
+            if (t != r && __atomic_load_n(&r->_iGen, __ATOMIC_ACQUIRE) != t->_viewGen) {
+                @synchronized (t) {
+                    if (r->_iGen != t->_viewGen) nvmtl_surface_view_resync_locked(t, &r->_i, r->_iGen);
+                }
+            }
         } else {
             /* bind/import/alias failed: clear the stale generation so NVMTLEventSync reports no-share-target
              * instead of handing a target this registration cannot ARM to the publisher. The old backing is kept
@@ -1523,6 +1564,96 @@ void nvmtl_surface_ensure_shared(NVMTLTexture *t) {
     }
 }
 static char nvmtl_ws_surf_fast_key;
+
+/* ---- Wave 9A: shared root backing per (IOSurfaceID, plane) -----------------------------------------------
+ * The canonical root map is weak: the keep table (or the live wrapper/alias that holds _parent) owns the root's
+ * lifetime, and the epoch gate clears the map exactly like the descriptor-variant cache. All accesses happen under
+ * @synchronized(device), so the NSMutableDictionary / NSHashTable are never touched concurrently. */
+static int nvmtl_surface_root_share_on(void) {
+    static int logged;
+    const int hot = nvmtl_ws_hotpath_enabled();
+    const char *env = getenv(NVMTL_SURF_ROOT_SHARE_ENV);
+    const int on = nvmtl_surface_root_share_enabled(hot, env);
+    if (!logged) { logged = 1; nvlog("surface root sharing: %s (hotpath=%d, %s=%s)",
+                                     on ? "ON" : "OFF", hot, NVMTL_SURF_ROOT_SHARE_ENV, env ?: "unset"); }
+    return on;
+}
+static void nvmtl_surface_root_info_desc(nvmtl_surface_root_info *out, uint32_t sid, NSUInteger plane,
+                                         size_t w, size_t h, uint32_t surfPixFmt, size_t surfBpr, uint64_t surfAlloc,
+                                         MTLPixelFormat reqFmt, uint32_t vkf, uint32_t bpp, int a8, NSUInteger usage) {
+    memset(out, 0, sizeof *out);
+    out->surface_id = sid;
+    out->plane = (uint32_t)plane;
+    out->width = (uint32_t)w;
+    out->height = (uint32_t)h;
+    out->surface_pixel_format = surfPixFmt;
+    out->bytes_per_row = (uint64_t)surfBpr;
+    out->alloc_size = surfAlloc;
+    out->mtl_format = (uint32_t)reqFmt;
+    out->vk_format = vkf;
+    out->bpp = bpp;
+    out->a8 = a8 ? 1u : 0u;
+    out->mtl_type = 2u;
+    out->mips = 1u;
+    out->layers = 1u;
+    out->usage = (uint32_t)usage;
+    out->has_image = 1u;
+    out->storage = ((usage & MTLTextureUsageShaderWrite) != 0) ? 1u : 0u;
+}
+static int nvmtl_surface_root_info_texture(NVMTLTexture *r, nvmtl_surface_root_info *out) {
+    if (!r || !out || !r->_surf || r->_parent || r->_viewParent) return -1;
+    uint32_t vkf = 0, bpp = 0; int a8 = 0;
+    if (nvmtl_pixfmt_public(r->_fmt, &vkf, &bpp, &a8)) return -1;
+    memset(out, 0, sizeof *out);
+    out->surface_id = (uint32_t)IOSurfaceGetID(r->_surf);
+    out->plane = (uint32_t)r->_plane;
+    out->width = r->_i.w;
+    out->height = r->_i.h;
+    out->surface_pixel_format = (uint32_t)IOSurfaceGetPixelFormat(r->_surf);
+    out->bytes_per_row = (uint64_t)(r->_plane ? IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane)
+                                              : IOSurfaceGetBytesPerRow(r->_surf));
+    out->alloc_size = (uint64_t)IOSurfaceGetAllocSize(r->_surf);
+    out->mtl_format = (uint32_t)r->_fmt;
+    out->vk_format = r->_i.fmt ? r->_i.fmt : vkf;
+    out->bpp = r->_i.bpp ? r->_i.bpp : bpp;
+    out->a8 = a8 ? 1u : 0u;
+    out->mtl_type = r->_i.mtl_type;
+    out->mips = r->_i.mips ? r->_i.mips : 1u;
+    out->layers = r->_i.layers ? r->_i.layers : 1u;
+    out->usage = (uint32_t)r->_usage;
+    out->has_image = r->_i.img != NULL ? 1u : 0u;
+    out->storage = (r->_i.storage != 0 || r->_stex) ? 1u : 0u;
+    out->host_backed = r->_hostOn ? 1u : 0u;
+    out->vram_backed = r->_vramOn ? 1u : 0u;
+    return 0;
+}
+static NVMTLTexture *nvmtl_surface_root_find(id dev, const nvmtl_surface_root_info *req) {
+    if (!dev || !req) return nil;
+    NSMutableDictionary *roots = objc_getAssociatedObject(dev, &nvmtl_surface_roots_key);
+    if (!roots) return nil;
+    id sk = nvmtl_surface_key(req->surface_id, req->plane);
+    NSHashTable *set = roots[sk];
+    if (!set) return nil;
+    NVMTLTexture *match = nil;
+    for (NVMTLTexture *r in set) {
+        nvmtl_surface_root_info ri;
+        if (nvmtl_surface_root_info_texture(r, &ri) == 0 && nvmtl_surface_root_compatible(&ri, req)) { match = r; break; }
+    }
+    if (!match && set.count == 0) [roots removeObjectForKey:sk];
+    return match;
+}
+static void nvmtl_surface_root_register(id dev, NVMTLTexture *root) {
+    if (!dev || !root || !root->_surf || root->_parent || root->_viewParent) return;
+    NSMutableDictionary *roots = objc_getAssociatedObject(dev, &nvmtl_surface_roots_key);
+    if (!roots) {
+        roots = [NSMutableDictionary new];
+        objc_setAssociatedObject(dev, &nvmtl_surface_roots_key, roots, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    id sk = nvmtl_surface_key((uint32_t)IOSurfaceGetID(root->_surf), root->_plane);
+    NSHashTable *set = roots[sk];
+    if (!set) { set = [NSHashTable weakObjectsHashTable]; roots[sk] = set; }
+    [set addObject:root];
+}
 
 static inline NVMTLTexture *nvmtl_ws_make_surface_alias(NVMTLTexture *backing,
                                                         MTLTextureDescriptor *d,
@@ -1566,23 +1697,90 @@ static inline NVMTLTexture *nvmtl_ws_make_surface_alias(NVMTLTexture *backing,
     alias->_surfCacheDev = cacheDev;
     alias->_surfCache = cache;
     alias->_surfKey = key ?: backing->_surfKey;
+    alias->_ownDesc = YES;               // a descriptor-variant alias reports its OWN ropt/fbo/usage/drawable
+    alias->_vramOn = backing->_vramOn;   // keep the shared-VRAM early-release eligibility for vram roots
     nvmtl_surface_ensure_shared(alias);
     return alias;
 }
 
+/* Build a descriptor-variant alias of an existing root OUTSIDE the device monitor, under the root monitor so it
+ * cannot interleave with an in-place image swap. hotOpt uses the identity-alias fast path (no VkImageView when the
+ * formats match); otherwise a normal texture view. Both report the descriptor's own ropt/fbo/usage/drawable. */
+static NVMTLTexture *nvmtl_surface_make_alias(NVMTLTexture *backing, MTLTextureDescriptor *d, MTLPixelFormat reqFmt,
+                                              MTLResourceOptions ropt, BOOL fbo, BOOL drawable, int hotOpt,
+                                              id dev, NSMapTable *cache, NSString *key) {
+    if (!backing) return nil;
+    NVMTLTexture *alias = nil;
+    @synchronized (backing) {
+        alias = hotOpt ? nvmtl_ws_make_surface_alias(backing, d, reqFmt, ropt, fbo, drawable, dev, cache, key)
+                       : (NVMTLTexture *)[backing newTextureViewWithPixelFormat:reqFmt];
+        if (!alias) return nil;
+        if (!hotOpt) {
+            alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = ropt; alias->_fbo = fbo; alias->_drawable = drawable;
+            nvmtl_texture_desc_swizzle(alias, d);
+            alias->_viewGen = backing->_iGen;
+            alias->_surfCacheDev = dev; alias->_surfCache = cache; alias->_surfKey = key ?: backing->_surfKey;
+            alias->_ownDesc = YES; alias->_vramOn = backing->_vramOn;
+            nvmtl_surface_ensure_shared(alias);
+        }
+    }
+    return alias;
+}
+
+/* Create one dedicated root under the device monitor (cold path). */
+static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IOSurfaceRef surf, NSUInteger plane,
+                                             size_t w, size_t h, MTLPixelFormat reqFmt, MTLResourceOptions ropt,
+                                             BOOL fbo, BOOL drawable, uint32_t vkf, uint32_t bpp, int a8, int wantStex,
+                                             NSMapTable *cache, NSString *key, NVMTLWsSurfCacheHolder *fastHolder,
+                                             const nvmtl_ws_surf_key *fastKey, int rootShare) {
+    NVMTLTexture *t = [NVMTLTexture new];
+    t->_ropt = ropt;
+    t->_fbo = fbo;
+    t->_drawable = drawable;
+    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
+        nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
+    t->_q = nvmtl_device_queue();
+    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }
+    t->_plane = plane;
+    t->_fmt = reqFmt;
+    t->_stex = t->_i.storage != 0;
+    t->_usage = d.usage;
+    nvmtl_texture_desc_swizzle(t, d);
+    // Remember where this wrapper is cached, so nvmtl_surface_ensure_shared can re-register an upgraded root
+    // (weak references: the cache and the device keep their own lifetime; _surfKey is the wrapper's own copy).
+    t->_surfCacheDev = dev; t->_surfCache = cache; t->_surfKey = key;
+    // Wave 9A: cache vram roots too (weakly). They are still not inserted into the keep table, so the strong pin
+    // still covers only host/private roots; a live wrapper/alias keeps the vram root (and its one family-VRAM
+    // import) alive across descriptor variants instead of re-importing per wrapper.
+    if (key && (!t->_vramOn || rootShare)) [cache setObject:t forKey:key];
+    if (key && !t->_vramOn) nvmtl_surface_keep(dev, key, t);
+    if (fastHolder && (!t->_vramOn || rootShare)) {
+        uint32_t slot = 0u;
+        if (nvmtl_ws_surf_cache_insert(&fastHolder->_cache, fastKey, 0ull, &slot, NULL, NULL, NULL))
+            fastHolder->_slots[slot] = t;
+    }
+    if (surf && key && rootShare) nvmtl_surface_root_register(dev, t);
+    nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
+          (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)reqFmt);
+    return t;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
+    NSMapTable *cache = nil;
     @synchronized(self) {
         static NSMapTable *s_mainSurfCache;
-        NSMapTable *cache = (self == gNVMTLMainDevice && s_mainSurfCache)
-                          ? s_mainSurfCache
-                          : objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
+        cache = (self == gNVMTLMainDevice && s_mainSurfCache)
+              ? s_mainSurfCache
+              : objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
         if (!cache) {
             cache = [NSMapTable strongToWeakObjectsMapTable];
             objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (self == gNVMTLMainDevice) s_mainSurfCache = cache;
         }
-        return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
     }
+    // Do not hold the device monitor across root/alias creation: nvmtlNewSurfaceTexture takes it only for the
+    // cache/keep/root-map critical sections and builds VkImageViews/imports outside it (Wave 9A hot-path lock scope).
+    return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
 }
 - (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache {
     if (nvmtl_vk_init()) return nil;
@@ -1621,54 +1819,74 @@ static inline NVMTLTexture *nvmtl_ws_make_surface_alias(NVMTLTexture *backing,
         }
     }
     const int hotOpt = nvmtl_ws_hotpath_enabled();
+    const int rootShare = nvmtl_surface_root_share_on();
+    const uint32_t surfId = surf ? (uint32_t)IOSurfaceGetID(surf) : 0u;
+    // Query the surface geometry/format once and reuse it for the fast key and the shared-root compatibility test
+    // (avoid redundant IOSurface queries on every alias cache hit).
+    uint32_t surfPixFmt = 0u;
+    uint64_t surfAlloc = 0ull;
+    size_t surfBpr = 0;
+    if (surf) {
+        surfPixFmt = (uint32_t)IOSurfaceGetPixelFormat(surf);
+        surfAlloc = (uint64_t)IOSurfaceGetAllocSize(surf);
+        surfBpr = plane ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane)
+                        : IOSurfaceGetBytesPerRow(surf);
+    }
     NVMTLWsSurfCacheHolder *fastHolder = nil;
     nvmtl_ws_surf_key fastKey;
     memset(&fastKey, 0, sizeof fastKey);
-    const uint32_t surfId = surf ? (uint32_t)IOSurfaceGetID(surf) : 0u;
     if (surf && hotOpt) {
-        static NVMTLWsSurfCacheHolder *s_mainFastHolder;
-        fastHolder = (self == gNVMTLMainDevice && s_mainFastHolder)
-                   ? s_mainFastHolder
-                   : objc_getAssociatedObject(self, &nvmtl_ws_surf_fast_key);
-        if (!fastHolder) {
-            fastHolder = [NVMTLWsSurfCacheHolder new];
-            objc_setAssociatedObject(self, &nvmtl_ws_surf_fast_key, fastHolder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if (self == gNVMTLMainDevice) s_mainFastHolder = fastHolder;
+        @synchronized (self) {
+            static NVMTLWsSurfCacheHolder *s_mainFastHolder;
+            fastHolder = (self == gNVMTLMainDevice && s_mainFastHolder)
+                       ? s_mainFastHolder
+                       : objc_getAssociatedObject(self, &nvmtl_ws_surf_fast_key);
+            if (!fastHolder) {
+                fastHolder = [NVMTLWsSurfCacheHolder new];
+                objc_setAssociatedObject(self, &nvmtl_ws_surf_fast_key, fastHolder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (self == gNVMTLMainDevice) s_mainFastHolder = fastHolder;
+            }
         }
         const uint64_t curEpoch = nvmtl_ss_epoch();
-        const size_t surfBpr = plane ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane)
-                                     : IOSurfaceGetBytesPerRow(surf);
         fastKey.surface_id = surfId;
         fastKey.plane = (uint32_t)plane;
         fastKey.width = (uint32_t)w;
         fastKey.height = (uint32_t)h;
         fastKey.bytes_per_row = (uint32_t)surfBpr;
-        fastKey.surf_pixel_format = (uint32_t)IOSurfaceGetPixelFormat(surf);
+        fastKey.surf_pixel_format = surfPixFmt;
         fastKey.mtl_pixel_format = (uint32_t)reqFmt;
         fastKey.resource_options = (uint32_t)ropt;
         fastKey.usage_flags = 0u; /* root backing is shared across read/write wrapper usages */
         fastKey.fbo = fbo ? 1u : 0u;
         fastKey.surf_seed = 0u;   /* backing maps IOSurface pages across pixel-seed updates */
-        fastKey.alloc_size = (uint64_t)IOSurfaceGetAllocSize(surf);
+        fastKey.alloc_size = surfAlloc;
         fastKey.epoch = curEpoch;
-        if (nvmtl_ws_surf_cache_epoch_matches(&fastHolder->_cache, curEpoch)) {
-            uint32_t slot = 0u;
-            uint64_t gen = 0ull;
-            if (nvmtl_ws_surf_cache_lookup(&fastHolder->_cache, &fastKey, &slot, &gen, NULL)) {
-                NVMTLTexture *fastBacking = fastHolder->_slots[slot];
-                if (fastBacking && !fastBacking->_vramOn) {
-                    NVMTLTexture *alias = nvmtl_ws_make_surface_alias(
-                        fastBacking, d, reqFmt, ropt, fbo, drawable, self, cache, nil);
-                    if (alias) {
+        NVMTLTexture *fastBacking = nil;
+        uint32_t staleSlot = 0u;
+        uint64_t staleGen = 0ull;
+        int stale = 0;
+        @synchronized (self) {   // the lookup and the slot read stay atomic against inserts/epoch clears
+            if (nvmtl_ws_surf_cache_epoch_matches(&fastHolder->_cache, curEpoch)) {
+                uint32_t slot = 0u;
+                uint64_t gen = 0ull;
+                if (nvmtl_ws_surf_cache_lookup(&fastHolder->_cache, &fastKey, &slot, &gen, NULL)) {
+                    fastBacking = fastHolder->_slots[slot];
+                    if (fastBacking && (rootShare || !fastBacking->_vramOn)) {
                         nvmtl_surface_keep_touch(nvmtl_surface_keep_now(),
                                                  &fastBacking->_surfKeepStamp, &fastBacking->_surfKeepUsed);
-                        return alias;
+                    } else {
+                        fastBacking = nil; stale = 1; staleSlot = slot; staleGen = gen;
                     }
-                } else {
-                    nvmtl_ws_surf_cache_invalidate_slot(&fastHolder->_cache, slot, gen);
-                    nvmtl_ws_hotpath_note_stale_reject();
                 }
             }
+        }
+        if (stale) {
+            nvmtl_ws_surf_cache_invalidate_slot(&fastHolder->_cache, staleSlot, staleGen);
+            nvmtl_ws_hotpath_note_stale_reject();
+        } else if (fastBacking) {
+            NVMTLTexture *alias = nvmtl_surface_make_alias(
+                fastBacking, d, reqFmt, ropt, fbo, drawable, hotOpt, self, cache, nil);
+            if (alias) return alias;
         }
     }
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
@@ -1678,78 +1896,115 @@ static inline NVMTLTexture *nvmtl_ws_make_surface_alias(NVMTLTexture *backing,
     // 4.7 fps falling to 3.5 within twenty seconds in Tencent Meeting. Dead entries of the weak cache are swept too.
     NSString *key = surf ? [NSString stringWithFormat:@"%u/%lu/%zux%zu/%lu/%lu/%d", (unsigned)surfId, (unsigned long)plane, w, h,
                             (unsigned long)reqFmt, (unsigned long)ropt, (int)fbo] : nil;
-    if (key && cache.count > 256) {
-        NSMutableArray *dead = [NSMutableArray new];
-        for (NSString *k in cache) if (![cache objectForKey:k]) [dead addObject:k];
-        for (NSString *k in dead) [cache removeObjectForKey:k];
-    }
-    if (surf) nvmtl_surface_cache_epoch_sync(self, cache);
-    if (fastHolder) {
-        const uint64_t syncedEpoch = nvmtl_ss_epoch();
-        if (!nvmtl_ws_surf_cache_epoch_matches(&fastHolder->_cache, syncedEpoch)) {
-            nvmtl_ws_surf_cache_invalidate_epoch(&fastHolder->_cache, syncedEpoch);
-            for (uint32_t si = 0u; si < NVMTL_WS_SURF_CACHE_CAP; si++) fastHolder->_slots[si] = nil;
+    NVMTLTexture *backing = nil;
+    NVMTLTexture *sharedRoot = nil;
+    nvmtl_surface_root_info rootReq;
+    memset(&rootReq, 0, sizeof rootReq);
+    @synchronized (self) {
+        if (key && cache.count > 256) {
+            NSMutableArray *dead = [NSMutableArray new];
+            for (NSString *k in cache) if (![cache objectForKey:k]) [dead addObject:k];
+            for (NSString *k in dead) [cache removeObjectForKey:k];
         }
-        fastKey.epoch = syncedEpoch;
+        if (surf) nvmtl_surface_cache_epoch_sync(self, cache);
+        if (fastHolder) {
+            const uint64_t syncedEpoch = nvmtl_ss_epoch();
+            if (!nvmtl_ws_surf_cache_epoch_matches(&fastHolder->_cache, syncedEpoch)) {
+                nvmtl_ws_surf_cache_invalidate_epoch(&fastHolder->_cache, syncedEpoch);
+                for (uint32_t si = 0u; si < NVMTL_WS_SURF_CACHE_CAP; si++) fastHolder->_slots[si] = nil;
+            }
+            fastKey.epoch = syncedEpoch;
+        }
+        backing = key ? [cache objectForKey:key] : nil;
+        if (backing && backing->_vramOn && !rootShare) backing = nil;
+        if (!backing && rootShare && surf && key) {
+            nvmtl_surface_root_info_desc(&rootReq, surfId, plane, w, h, surfPixFmt, surfBpr, surfAlloc,
+                                         reqFmt, vkf, bpp, a8, d.usage);
+            sharedRoot = nvmtl_surface_root_find(self, &rootReq);
+        }
     }
-    NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     // Failed BAR imports use a private image. Repeated wrappers of the same
     // surface must share that image, just as successful family imports do,
     // whether a wrapper reads it or writes it (the image is made writable).
     // Weak entries do not pin the image after the application's last wrapper.
+    NVMTLTexture *failedRoot = nil;
     if (backing && !backing->_vramOn) {
-        if (fastHolder) {
-            uint32_t slot = 0u;
-            if (nvmtl_ws_surf_cache_insert(&fastHolder->_cache, &fastKey, 0ull, &slot, NULL, NULL, NULL))
-                fastHolder->_slots[slot] = backing;
-        }
-        NVMTLTexture *alias = hotOpt
-            ? nvmtl_ws_make_surface_alias(backing, d, reqFmt, ropt, fbo, drawable, self, cache, key)
-            : (NVMTLTexture *)[backing newTextureViewWithPixelFormat:reqFmt];
+        NVMTLTexture *alias = nvmtl_surface_make_alias(backing, d, reqFmt, ropt, fbo, drawable, hotOpt, self, cache, key);
         if (alias) {
-            if (!hotOpt) {
-                alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = ropt; alias->_fbo = fbo; alias->_drawable = drawable;
-                nvmtl_texture_desc_swizzle(alias, d);
-                // The alias views the root's image through cached handles: it must start in sync with the root's
-                // current image generation, and it shares the root's upgrade cache coordinates so a later in-place
-                // upgrade re-registers the same cached entry the next wrapper will find.
-                alias->_viewGen = backing->_iGen;
-                alias->_surfCacheDev = self; alias->_surfCache = cache; alias->_surfKey = key;
-                nvmtl_surface_ensure_shared(alias);
-            }
             // A hit is active use of the root: clear any grace countdown another insert started while WindowServer's
             // transient local IOSurfaceRef was gone, and refresh LRU recency. Without this a hot surface could be
             // evicted 500 ms after an unrelated miss, then re-imported on the next frame.
-            nvmtl_surface_keep_touch(nvmtl_surface_keep_now(), &backing->_surfKeepStamp, &backing->_surfKeepUsed);
+            @synchronized (self) {
+                nvmtl_surface_keep_touch(nvmtl_surface_keep_now(), &backing->_surfKeepStamp, &backing->_surfKeepUsed);
+            }
+            return alias;
+        }
+        failedRoot = backing; backing = nil;
+    }
+    if (backing && backing->_vramOn) {
+        NVMTLTexture *alias = nvmtl_surface_make_alias(backing, d, reqFmt, ropt, fbo, drawable, hotOpt, self, cache, key);
+        if (alias) {
+            @synchronized (self) {
+                nvmtl_surface_keep_touch(nvmtl_surface_keep_now(), &backing->_surfKeepStamp, &backing->_surfKeepUsed);
+            }
+            return alias;
+        }
+        failedRoot = backing; backing = nil;
+    }
+    if (sharedRoot) {
+        NVMTLTexture *alias = nvmtl_surface_make_alias(sharedRoot, d, reqFmt, ropt, fbo, drawable, hotOpt, self, cache, key);
+        if (alias) {
+            @synchronized (self) {
+                if (key) [cache setObject:sharedRoot forKey:key];
+                if (fastHolder) {
+                    uint32_t slot = 0u;
+                    if (nvmtl_ws_surf_cache_insert(&fastHolder->_cache, &fastKey, 0ull, &slot, NULL, NULL, NULL))
+                        fastHolder->_slots[slot] = sharedRoot;
+                }
+                nvmtl_surface_keep_touch(nvmtl_surface_keep_now(), &sharedRoot->_surfKeepStamp, &sharedRoot->_surfKeepUsed);
+            }
+            return alias;
+        }
+        failedRoot = sharedRoot; sharedRoot = nil;
+    }
+    // Cold path: create one dedicated root under the device monitor, re-checking first so two racing misses import
+    // only once. A variant the existing root cannot serve also lands here (fail-closed compatibility).
+    @synchronized (self) {
+        if (!failedRoot && key) {
+            NVMTLTexture *again = [cache objectForKey:key];
+            if (again && (!again->_vramOn || rootShare)) backing = again;
+            if (!backing && rootShare && surf) {
+                if (!rootReq.surface_id)
+                    nvmtl_surface_root_info_desc(&rootReq, surfId, plane, w, h, surfPixFmt, surfBpr, surfAlloc,
+                                                 reqFmt, vkf, bpp, a8, d.usage);
+                sharedRoot = nvmtl_surface_root_find(self, &rootReq);
+            }
+        }
+        if (!backing && !sharedRoot) {
+            return nvmtl_surface_make_root(self, d, surf, plane, w, h, reqFmt, ropt, fbo, drawable, vkf, bpp, a8,
+                                           wantStex, cache, key, fastHolder, &fastKey, rootShare);
+        }
+    }
+    // A racing thread installed a usable root while we were unlocked: alias it outside the monitor.
+    NVMTLTexture *reuse = backing ?: sharedRoot;
+    if (reuse) {
+        NVMTLTexture *alias = nvmtl_surface_make_alias(reuse, d, reqFmt, ropt, fbo, drawable, hotOpt, self, cache, key);
+        if (alias) {
+            if (reuse == sharedRoot) {
+                @synchronized (self) {
+                    if (key) [cache setObject:sharedRoot forKey:key];
+                    if (fastHolder) {
+                        uint32_t slot = 0u;
+                        if (nvmtl_ws_surf_cache_insert(&fastHolder->_cache, &fastKey, 0ull, &slot, NULL, NULL, NULL))
+                            fastHolder->_slots[slot] = sharedRoot;
+                    }
+                }
+            }
             return alias;
         }
     }
-    NVMTLTexture *t = [NVMTLTexture new];
-    t->_ropt = ropt;
-    t->_fbo = fbo;
-    t->_drawable = drawable;
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
-        nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
-    t->_q = nvmtl_device_queue();
-    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; }
-    t->_plane = plane;
-    t->_fmt = reqFmt;
-    t->_stex = t->_i.storage != 0;
-    t->_usage = d.usage;
-    nvmtl_texture_desc_swizzle(t, d);
-    // Remember where this wrapper is cached, so nvmtl_surface_ensure_shared can re-register an upgraded root
-    // (weak references: the cache and the device keep their own lifetime; _surfKey is the wrapper's own copy).
-    t->_surfCacheDev = self; t->_surfCache = cache; t->_surfKey = key;
-    if (key && !t->_vramOn) [cache setObject:t forKey:key];   // host-backed ones too: one image per surface
-    if (key && !t->_vramOn) nvmtl_surface_keep(self, key, t);
-    if (fastHolder && !t->_vramOn) {
-        uint32_t slot = 0u;
-        if (nvmtl_ws_surf_cache_insert(&fastHolder->_cache, &fastKey, 0ull, &slot, NULL, NULL, NULL))
-            fastHolder->_slots[slot] = t;
-    }
-    nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
-          (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)reqFmt);
-    return t; }
+    return nil;
+}
 
 - (id<MTLLibrary>)nvmtlNewLibraryWithSPIRV:(NSDictionary<NSString *, NSData *> *)fns {
     NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns;

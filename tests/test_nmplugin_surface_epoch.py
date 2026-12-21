@@ -136,6 +136,7 @@ def main():
     source += function(device, "static void nvmtl_surface_cache_epoch_sync(") + "\n"
     source += function(device, "static void nvmtl_surf_share_bind_surface(") + "\n"
     source += function(device, "static int nvmtl_host_import_cb(") + "\n"
+    source += function(device, "static uint64_t nvmtl_surface_keep_size(") + "\n"
     source += function(device, "static void nvmtl_surface_view_resync_locked(") + "\n"
     source += function(device, "static void nvmtl_surface_upgrade_root_locked(") + "\n"
     source += function(device, "static int nvmtl_surface_grant_live(") + "\n"

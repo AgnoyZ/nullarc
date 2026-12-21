@@ -603,6 +603,115 @@ int main(void) {
         self.assertIn("NVMTL_SURF_KEEP_APP_MAX_ENTRIES", header)
         self.assertIn("NVMTL_SURF_KEEP_APP_MAX_BYTES", header)
 
+    # ---- Wave 9A (W9-WS): shared root backing, retired-backing bytes, lock scope ----
+    def test_keep_size_accounts_retired_backings(self):
+        source = (PLUGIN / "NVMTLDevice.m").read_text()
+        size = function(source, "static uint64_t nvmtl_surface_keep_size(NVMTLTexture *t) {")
+        self.assertIn("IOSurfaceGetAllocSize", size)
+        self.assertIn("_hostBuf.size", size)
+        self.assertIn("_vramBuf.size", size)
+        self.assertIn("_retiredBytes", size)
+        self.assertIn("nvmtl_surface_keep_root_bytes(", size)
+        self.assertIn("static inline uint64_t nvmtl_surface_keep_root_bytes(", self.HEADER.read_text())
+        self.assertIn("static inline uint64_t nvmtl_surface_keep_retired_bytes(", self.HEADER.read_text())
+
+    def test_upgrade_accounts_retired_bytes_and_is_locked(self):
+        source = (PLUGIN / "NVMTLDevice.m").read_text()
+        upgrade = function(source, "static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {")
+        self.assertIn("nvmtl_surface_keep_retired_bytes(", upgrade)
+        self.assertIn("__atomic_fetch_add(&r->_retiredBytes", upgrade)
+        self.assertIn("r->_surfKeepBytes = nvmtl_surface_keep_size(r);", upgrade)
+        self.assertIn("r->_ssGrantGen = 0;", upgrade)
+        self.assertIn("@synchronized (dev)", upgrade)
+        # The image/buffer swap (and the keep-budget refresh) run inside the device critical section.
+        self.assertIn("@synchronized (dev) { commit(); }", upgrade)
+
+    def test_new_surface_shares_one_root_per_iosurface_plane(self):
+        source = (PLUGIN / "NVMTLDevice.m").read_text()
+        method = function(source, "- (id<MTLTexture>)nvmtlNewSurfaceTexture:")
+        self.assertIn("nvmtl_surface_root_share_on()", method)
+        self.assertIn("NVMTL_SURF_ROOT_SHARE_ENV", source)
+        # root-map lookup runs before a dedicated root is created
+        self.assertLess(method.index("nvmtl_surface_root_find(self, &rootReq)"),
+                        method.index("nvmtl_surface_make_root(self,"))
+        # a shared/vram-hosted root is aliased, never a second keep entry
+        self.assertIn("nvmtl_surface_make_alias(", method)
+        self.assertIn("[cache setObject:sharedRoot forKey:key]", method)
+        self.assertIn("if (key && (!t->_vramOn || rootShare)) [cache setObject:t forKey:key];", source)
+        self.assertIn("if (key && !t->_vramOn) nvmtl_surface_keep(dev, key, t);", source)
+        self.assertNotIn("nvmtl_surface_keep(self, key, sharedRoot)", method)
+        # epoch gate still precedes the variant-cache lookup
+        sync_at = method.index("if (surf) nvmtl_surface_cache_epoch_sync(self, cache);")
+        lookup_at = method.index("[cache objectForKey:key]")
+        self.assertLess(sync_at, lookup_at)
+
+    def test_epoch_sync_clears_shared_root_map(self):
+        source = (PLUGIN / "NVMTLDevice.m").read_text()
+        epoch = function(source, "static void nvmtl_surface_cache_epoch_sync(id dev, NSMapTable *cache) {")
+        self.assertIn("nvmtl_surface_roots_key", epoch)
+        self.assertIn("[roots removeAllObjects]", epoch)
+
+    def test_descriptor_alias_reports_own_descriptor(self):
+        objects = (PLUGIN / "NVMTLObjects.m").read_text()
+        for signature in ("- (MTLStorageMode)storageMode { NVMTLTexture *r",
+                          "- (BOOL)isFramebufferOnly {",
+                          "- (MTLCPUCacheMode)cpuCacheMode { NVMTLTexture *r",
+                          "- (MTLHazardTrackingMode)hazardTrackingMode { NVMTLTexture *r",
+                          "- (MTLTextureUsage)usage { if (_ownDesc)",
+                          "- (BOOL)isDrawable {"):
+            body = function(objects, signature)
+            self.assertIn("_ownDesc", body, f"{signature} must honor the descriptor alias")
+        self.assertIn("BOOL _ownDesc;", (PLUGIN / "NVMTLObjects.h").read_text())
+
+    def test_root_share_pure_policy_compile(self):
+        harness = r'''
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "nvmtl_surface_keep.h"
+static int errors;
+static void check(int ok, const char *name) { if (!ok) { fprintf(stderr, "FAIL: %s\n", name); errors++; } }
+static nvmtl_surface_root_info info(uint32_t sid, uint32_t plane, uint32_t vkf, uint32_t bpp,
+                                    uint32_t w, uint32_t h, uint32_t usage, int storage) {
+    nvmtl_surface_root_info r; memset(&r, 0, sizeof r);
+    r.surface_id = sid; r.plane = plane; r.width = w; r.height = h;
+    r.surface_pixel_format = 0x42475241u; r.bytes_per_row = (uint64_t)w * 4u; r.alloc_size = (uint64_t)w * 4u * h;
+    r.vk_format = vkf; r.bpp = bpp; r.mtl_type = 2; r.mips = 1; r.layers = 1; r.usage = usage;
+    r.has_image = 1; r.storage = storage ? 1 : 0;
+    return r;
+}
+int main(void) {
+    check(nvmtl_surface_root_share_parse_env(NULL) == 1, "default on");
+    check(nvmtl_surface_root_share_parse_env("0") == 0, "0 off");
+    check(nvmtl_surface_root_share_parse_env("OFF") == 0, "OFF off");
+    check(nvmtl_surface_root_share_enabled(0, NULL) == 0, "hotpath off disables");
+    nvmtl_surface_root_info root = info(7, 0, 44u, 4u, 256u, 128u, 1u, 0), req = root;
+    check(nvmtl_surface_root_compatible(&root, &req) == 1, "exact match shares");
+    req.width = 257; check(nvmtl_surface_root_compatible(&root, &req) == 0, "dimension mismatch splits");
+    req = root; req.vk_format = 37u; check(nvmtl_surface_root_compatible(&root, &req) == 0, "non-twin format splits");
+    req = root; req.vk_format = 50u; check(nvmtl_surface_root_compatible(&root, &req) == 1, "sRGB twin read view shares");
+    req = root; req.usage = 1u | NVMTL_SURF_ROOT_USAGE_SHADER_WRITE;
+    check(nvmtl_surface_root_compatible(&root, &req) == 0, "write on non-storage splits");
+    check(nvmtl_surface_keep_root_bytes(16u, 0u, 0u, 16u) == 32u, "retired bytes added");
+    return errors ? 1 : 0;
+}
+'''
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        src = Path(temp.name) / "rootshare.c"
+        exe = Path(temp.name) / "rootshare"
+        src.write_text(harness)
+        result = subprocess.run([
+            "xcrun", "clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-I" + str(PLUGIN), str(src), "-o", str(exe),
+        ], capture_output=True, text=True, timeout=90)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        if run.returncode:
+            raise RuntimeError(run.stderr or run.stdout)
+
 
 class WsProfileSnapshotTests(unittest.TestCase):
     SCRIPT = ROOT / "tools/bench/ws_profile_snapshot.sh"
