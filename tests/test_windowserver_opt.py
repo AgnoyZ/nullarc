@@ -464,10 +464,14 @@ int main(void) {
     check(nvmtl_surface_keep_observe(0, 1000000, &stamp, 0) == NVMTL_SURF_KEEP_HOLD &&
           stamp == 1, "zero now still starts a usable stamp");
 
-    check(!nvmtl_surface_keep_over_cap(64, 0), "64 entries at cap");
-    check(nvmtl_surface_keep_over_cap(65, 0), "65 entries over cap");
-    check(!nvmtl_surface_keep_over_cap(0, 256ull * 1024 * 1024), "256 MiB at cap");
-    check(nvmtl_surface_keep_over_cap(0, 256ull * 1024 * 1024 + 1), "over 256 MiB");
+    check(!nvmtl_surface_keep_over_cap(128, 0, NVMTL_SURF_KEEP_DEFAULT_MAX_ENTRIES,
+                                       NVMTL_SURF_KEEP_DEFAULT_MAX_BYTES), "128 entries at default cap");
+    check(nvmtl_surface_keep_over_cap(129, 0, NVMTL_SURF_KEEP_DEFAULT_MAX_ENTRIES,
+                                      NVMTL_SURF_KEEP_DEFAULT_MAX_BYTES), "129 entries over default cap");
+    check(!nvmtl_surface_keep_over_cap(0, 512ull * 1024 * 1024, NVMTL_SURF_KEEP_DEFAULT_MAX_ENTRIES,
+                                       NVMTL_SURF_KEEP_DEFAULT_MAX_BYTES), "512 MiB at default cap");
+    check(nvmtl_surface_keep_over_cap(0, 512ull * 1024 * 1024 + 1, NVMTL_SURF_KEEP_DEFAULT_MAX_ENTRIES,
+                                      NVMTL_SURF_KEEP_DEFAULT_MAX_BYTES), "over 512 MiB");
 
     uint64_t tstamp = 123, tused = 7;
     nvmtl_surface_keep_touch(4242, &tstamp, &tused);

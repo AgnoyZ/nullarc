@@ -134,6 +134,21 @@ void nvmtl_ws_hotpath_stats_reset(void);
 void nvmtl_ws_hotpath_note_identity_alias(void);
 void nvmtl_ws_hotpath_note_stale_reject(void);
 
+/* Rate-limited, opt-in telemetry formatting (Wave 8B RC2). The caller owns the
+ * cadence (NVMTL_WS_HOTPATH_STATS_MS, default 0 = off) and passes the current
+ * nvmtl_surface_keep entry count / unique bytes / evictions so a live Phase A/B
+ * can attribute surface-cache miss and eviction drops quantitatively.
+ *
+ * nvmtl_ws_hotpath_stats_interval_ms parses the raw env value: absent/invalid/
+ * negative/non-numeric -> 0 (off); otherwise clamped to [1, 600000]. */
+unsigned nvmtl_ws_hotpath_stats_interval_ms(const char *value);
+
+/* Formats one stable, parseable line into out[cap]. Returns 1 when the whole
+ * line fit, 0 otherwise (out is always NUL-terminated when cap > 0). */
+int nvmtl_ws_hotpath_stats_format(const nvmtl_ws_hotpath_stats *st,
+                                  uint64_t keep_entries, uint64_t keep_unique_bytes,
+                                  uint64_t keep_evictions, char *out, size_t cap);
+
 /* ---- 1. Bounded Thread-Safe IOSurface Fast-Key Cache ---- */
 typedef struct nvmtl_ws_surf_key {
     uint32_t surface_id;

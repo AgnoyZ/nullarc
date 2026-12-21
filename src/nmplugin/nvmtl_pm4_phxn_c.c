@@ -10,6 +10,7 @@
  * a connection (the opt-in native probe or NVMTLDriver with NVMTL_COMPUTE_BACKEND=native).
  */
 #include "nvmtl_pm4_phxn_c.h"
+#include "nvmtl_phxn_wait_policy.h"
 
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -500,7 +501,7 @@ int nvmtl_phxn_c_wait_seq(nvmtl_phxn_c *c, uint64_t seqno, uint64_t timeout_ns, 
 
     /* The kernel caps the timeout itself; a zero timeout is the non-blocking query path. The call is made
      * WITHOUT the state lock so a retirement wait never blocks a concurrent submit or BO allocation. */
-    const uint64_t in[3] = { seqno, timeout_ns, 0 };
+    const uint64_t in[3] = { seqno, nvmtl_phxn_wait_timeout_ns(timeout_ns), 0 };
     uint64_t out[3] = { 0, 0, 0 };
     if (!phxn_call(conn, PHXN_SEL_WAITSEQ, in, 3, NULL, 0, out, 3, NULL, 0)) return 0;
     /* out[0] = busy (1 = not retired), out[1] = retired sequence, out[2] = latest emitted (not the target). */

@@ -29,6 +29,7 @@
 #define NVMTL_PM4_PHXN_TRANSPORT_H
 
 #include "nvmtl_pm4_compute.h"
+#include "nvmtl_phxn_wait_policy.h"
 
 #ifdef __cplusplus
 
@@ -287,7 +288,7 @@ inline int phxn_wait_seq(void *ctx, uint64_t seqno, uint64_t timeout_ns, int *re
 {
     PhxnState *st = static_cast<PhxnState *>(ctx);
     if (!st || !st->connection || !retired) return 0;
-    const uint64_t in[3] = { seqno, timeout_ns ? timeout_ns : PHXN_WAIT_CAP_NS, 0 };
+    const uint64_t in[3] = { seqno, nvmtl_phxn_wait_timeout_ns(timeout_ns), 0 };
     uint64_t out[3] = { 0, 0, 0 };
     if (!phxn_call(st->connection, PHXN_SEL_WAITSEQ, in, 3, nullptr, 0, out, 3, nullptr, 0)) return 0;
     /* out[0] is the busy flag, out[1] the retired sequence, out[2] the sequence asked about. */

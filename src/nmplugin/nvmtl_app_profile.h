@@ -458,6 +458,34 @@ static inline int nvmtl_runtime_flag_resolve(int profile_value, int legacy_value
     return legacy_value ? 1 : 0;
 }
 
+/* Wave 8B RC1 (Item 221): decide whether a sealed part must defer publishing Scheduled until GPU
+ * completion (_scheduleAfterPublish). Deferring is required when another process may read the IOSurface
+ * before the GPU has finished writing it (camera/FaceTime/VideoToolbox/screen capture/UURemote strict_sync,
+ * and the legacy path when kernel completion marks are unavailable). For WindowServer, `nvmtl_ws_kernel_waits()`
+ * means the display swap already waits on the kernel pending/ready marks (nvmtl_ws_mark_pending /
+ * nvmtl_ws_part_landed / nvmtl_ws_mark_ready + NVAccelSurfaceWait + exact receipt publication), so deferring here
+ * only re-introduces a full CPU->GPU serialization on the compositor main thread: commitAndWaitUntilSubmitted ->
+ * waitUntilScheduled blocks until nvmtlFinishExecution runs after the worker's fence wait. When the kernel marks
+ * are active and NVMTL_WS_WAIT_COMPLETION is unset, WindowServer must publish Scheduled at submit.
+ *
+ *   profile_value  app-profiles.conf schedule_after_surface_writes: -1 inherit, 0 off, 1 on
+ *   env_on         NVMTL_SCHEDULE_AFTER_SURFACE_WRITES==1 (the legacy nvrm610.conf default)
+ *   is_window_server  getprogname()=="WindowServer"
+ *   kernel_waits   nvmtl_ws_kernel_waits() (kernel mark probe; caller must re-evaluate, never bake into a static)
+ *   wait_completion NVMTL_WS_WAIT_COMPLETION set (forces the legacy completion wait / deferral)
+ *   force_after    NVMTL_WS_FORCE_SCHEDULE_AFTER_WRITES==1 diagnostic override: restore legacy deferral
+ *
+ * Returns 1 to set _scheduleAfterPublish (defer Scheduled), 0 to publish Scheduled at submit. */
+static inline int nvmtl_ws_schedule_after_writes_resolve(int profile_value, int env_on,
+                                                         int is_window_server, int kernel_waits,
+                                                         int wait_completion, int force_after)
+{
+    const int legacy = nvmtl_runtime_flag_resolve(profile_value, env_on);
+    if (force_after) return 1;                                  /* diagnostic: restore the deferral */
+    if (is_window_server && kernel_waits && !wait_completion) return 0;   /* kernel marks order the swap */
+    return legacy;
+}
+
 static inline int nvmtl_surface_commit_wait_effective(int profile_value, int legacy_on,
                                                       int kill_switch, int is_window_server)
 {

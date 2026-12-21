@@ -8,12 +8,12 @@
 //      whole-table capacity refusal with a loud overflow log, and the 75% high-water diagnostic.
 //   2. The mirror in backend_sim.cpp (kSysctlCap = 256) so the offline OS contract measures the same bound.
 //   3. The total registered OID demand across all PhxBringup v2 tables:
-//        66 base (kSysctls) + 1 phx_surfshare + 19 power-notify + 15 VCN + 4 VCN-GPUVM + 16 GFXOFF
-//        + 1 phx_pm_gfx_min + 7 PM power-limit/STAPM = 129 rows.
+//        71 base (kSysctls) + 1 phx_surfshare + 19 power-notify + 15 VCN + 4 VCN-GPUVM + 16 GFXOFF
+//        + 1 phx_pm_gfx_min + 7 PM power-limit/STAPM = 134 rows.
 //      The table-size literals and all seven PM power-limit/STAPM names are cross-checked against
 //      PhxBringupService.cpp so the mirror cannot silently drift.
-//   4. Through the simulator backend, all 8 registration calls return 0 and the count reaches 129 with zero
-//      dropped tables; a fresh context still accepts the 127 remaining slots and refuses the 128th whole.
+//   4. Through the simulator backend, all 8 registration calls return 0 and the count reaches 134 with zero
+//      dropped tables; a fresh context still accepts the 122 remaining slots and refuses the 123rd whole.
 //   5. kKextBuild stays 36.
 #include "os_sim_harness.h"
 #include "PhxV2Tables.h"
@@ -35,7 +35,7 @@ static_assert(kKextBuild == 36, "phx-build 36");
 static_assert(kMaxSysctlOids == 256, "KI-11: per-context sysctl OID capacity is 256");
 
 // Group sizes, mirroring the registration calls in PhxBringupService.cpp.
-static constexpr uint32_t kBaseOids      = kSysctlCount;   // 66 (61 live + 5 v2 observables)
+static constexpr uint32_t kBaseOids      = kSysctlCount;   // 71 (61 live + 10 v2 observables)
 static constexpr uint32_t kGateOids      = 1;              // phx_surfshare
 static constexpr uint32_t kPowerNotify   = 19;
 static constexpr uint32_t kVcnOids       = 15;
@@ -46,13 +46,13 @@ static constexpr uint32_t kPmPowerLimit  = 7;
 static constexpr uint32_t kTotalOidRows  =
     kBaseOids + kGateOids + kPowerNotify + kVcnOids + kVcnGpuVmOids + kGfxoffOids + kPmGfxMinOids +
     kPmPowerLimit;
-static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 127
+static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 122
 
-static_assert(kBaseOids == 66, "base sysctl table is 66 rows");
-static_assert(kTotalOidRows == 129, "KI-11 live demand was 129 rows");
+static_assert(kBaseOids == 71, "base sysctl table is 71 rows");
+static_assert(kTotalOidRows == 134, "KI-11 live demand was 129 rows; +5 Wave 8B wait-timeout rows = 134");
 static_assert(kTotalOidRows <= kMaxSysctlOids, "all PhxBringup v2 tables fit in kMaxSysctlOids");
 static_assert(kOidHeadroom >= 64, "at least 64 future OID slots remain as headroom");
-static_assert(kOidHeadroom == 127, "KI-11: 256 - 129 = 127 slots of headroom");
+static_assert(kOidHeadroom == 122, "KI-11: 256 - 134 = 122 slots of headroom");
 
 static const char *const kGateNames[] = {"phx_surfshare"};
 
@@ -204,7 +204,7 @@ static void testAllPhxBringupTablesFit() {
     int64_t var = 0;
     uint32_t registered = 0;
 
-    // Base table: all 66 rows from PhxV2Tables.h, with their real types/flags.
+    // Base table: all 71 rows from PhxV2Tables.h, with their real types/flags.
     phx_os_sysctl_def base[kSysctlCount];
     memset(base, 0, sizeof(base));
     for (uint32_t i = 0; i < kSysctlCount; i++) {
@@ -217,42 +217,42 @@ static void testAllPhxBringupTablesFit() {
     CHECK_EQ((int)phx_os_sysctl_register(os, base, kSysctlCount), 0);
     registered = kSysctlCount;
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 66u);
+    CHECK_EQ(registered, 71u);
 
     // The 7 additive registration calls from registerSysctlsOnce() / helpers, in exact source order.
     CHECK_EQ(registerTable(os, kGateNames, kGateOids, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 67u);
+    CHECK_EQ(registered, 72u);
 
     CHECK_EQ(registerTable(os, kPowerNotifyNames, kPowerNotify, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 86u);
+    CHECK_EQ(registered, 91u);
 
     CHECK_EQ(registerTable(os, kVcnNames, kVcnOids, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 101u);
+    CHECK_EQ(registered, 106u);
 
     CHECK_EQ(registerTable(os, kVcnGpuVmNames, kVcnGpuVmOids, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 105u);
+    CHECK_EQ(registered, 110u);
 
     CHECK_EQ(registerTable(os, kGfxoffNames, kGfxoffOids, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 121u);
+    CHECK_EQ(registered, 126u);
 
     CHECK_EQ(registerTable(os, kPmGfxMinNames, kPmGfxMinOids, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 122u);
+    CHECK_EQ(registered, 127u);
 
     // KI-11's exact casualty: this 7-row table overflowed the old 128-slot cap and was dropped whole.
     CHECK_EQ(registerTable(os, kPmPowerLimitNames, kPmPowerLimit, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
-    CHECK_EQ(registered, 129u);
+    CHECK_EQ(registered, 134u);
     CHECK_EQ(registered, kTotalOidRows);
     CHECK_EQ((int)kKextBuild, 36);
     CHECK(registered + kOidHeadroom == kMaxSysctlOids);
 
-    // Use the exact remaining headroom (127 slots) in one call on the same context, then prove the next row is
+    // Use the exact remaining headroom (122 slots) in one call on the same context, then prove the next row is
     // refused whole and leaves the registry untouched (256 total).
     char extraNames[kOidHeadroom][16];
     phx_os_sysctl_def extra[kOidHeadroom];
@@ -300,7 +300,7 @@ static void testAllPhxBringupTablesFit() {
 int main() {
     testSourcesMatchMirror();
     testAllPhxBringupTablesFit();
-    printf("test_sysctl_oid_capacity: OK (129/256 rows, headroom=127, kKextBuild=36, "
+    printf("test_sysctl_oid_capacity: OK (134/256 rows, headroom=122, kKextBuild=36, "
            "7 PM power-limit/STAPM OIDs present, zero dropped tables)\n");
     return 0;
 }
