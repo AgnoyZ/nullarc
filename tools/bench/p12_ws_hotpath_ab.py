@@ -101,12 +101,16 @@ HOTPATH_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
 )
 
+# macOS `sample` renders the call-graph tree with `+`, `!`, `:`, and `|`
+# glyphs (e.g. `+ ! : | 1695 CGXUpdateDisplay ...`). Every glyph is valid
+# tree-art; omitting `:` drops the majority of nested frames on real dumps.
 _FRAME_LINE_RE = re.compile(
-    r"^(?P<prefix>\s*(?:[+!|]\s*)*)(?P<count>\d+)\s+(?P<rest>.+?)\s*$"
+    r"^(?P<prefix>\s*(?:[+!:|]\s*)*)(?P<count>\d+)\s+(?P<rest>.+?)\s*$"
 )
 _FRAME_TAIL_RE = re.compile(
     r"^(?P<symbol>.*?)\s+\(in (?P<binary>[^)]+)\)"
-    r"(?:\s*\+\s*\d+)?(?:\s+\[0x[0-9a-fA-F]+\])?\s*$"
+    r"(?:\s+load address 0x[0-9a-fA-F]+)?"
+    r"(?:\s*\+\s*(?:0x[0-9a-fA-F]+|\d+))?(?:\s+\[0x[0-9a-fA-F]+\])?\s*$"
 )
 _ADDR_RE = re.compile(r"\s*\[0x[0-9a-fA-F]+\]\s*$")
 _DURATION_RE = re.compile(
@@ -206,7 +210,12 @@ def parse_sample_dump(text: str) -> ParsedSample:
         if not stripped:
             continue
         if stripped.startswith(
-            ("Total number of samples:", "Sort by top of stack", "Binary Images:")
+            (
+                "Total number of samples:",
+                "Total number in stack",
+                "Sort by top of stack",
+                "Binary Images:",
+            )
         ):
             break
         match = _FRAME_LINE_RE.match(raw_line)
@@ -214,7 +223,7 @@ def parse_sample_dump(text: str) -> ParsedSample:
             # Continuation / wrapped text line belongs to the previous frame.
             if last_frame is not None:
                 extra = stripped
-                if extra and not extra.startswith(("|", "+", "!")):
+                if extra and not extra.startswith(("|", "+", "!", ":")):
                     last_frame.symbol = f"{last_frame.symbol} {extra}".strip()
             continue
         indent = match.start("count")

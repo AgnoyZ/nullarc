@@ -1,6 +1,6 @@
-> **默认分支 `main`（`AgnoyZ/nullarc:main`，`8a6dc89b`）：本项目当前所有已合并工作的主线，最新正式发布版本为 [`v0.7.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.7.0)（此前已发布 [`v0.6.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.6.0)、[`v0.5.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.5.0)、[`v0.4.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.4.0)）。**
+> **默认分支 `main`（`AgnoyZ/nullarc:main`，`eb582242`）：本项目当前所有已合并工作的主线，最新正式发布版本为 [`v0.9.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.9.0)（此前已发布 [`v0.8.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.8.0)、[`v0.7.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.7.0)、[`v0.6.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.6.0)、[`v0.5.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.5.0)、[`v0.4.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.4.0)）。**
 > 分支拓扑：`main` 为默认开发主线；`upstream-main` 镜像上游 `luuumi-dev/nullarc:main`，`upstream34/vram-layout-fix` 仅作为历史过渡引用保留。已实机验收的预编译驱动包与 `SHA256SUMS.txt` 发布在 [GitHub Releases](https://github.com/AgnoyZ/nullarc/releases)；贡献约束、离线/实机验证边界与硬件安全门禁见 [AGENTS.md](AGENTS.md)。
-> **`v0.8.0` 发行说明（待合并后发布）：[docs/RELEASE-v0.8.0.md](docs/RELEASE-v0.8.0.md)；Wave 6 Final r2（`0642e840`）780M 实机验收归档：[docs/WAVE6-FINAL-ACCEPTANCE-0642E840.md](docs/WAVE6-FINAL-ACCEPTANCE-0642E840.md)。**
+> **`v0.10.0` 发行说明（待合并后发布）：[docs/RELEASE-v0.10.0.md](docs/RELEASE-v0.10.0.md)（Wave 8 + 8B + 8C，PR #171–#176，已 780M 实机验收）；`v0.8.0` 发行说明：[docs/RELEASE-v0.8.0.md](docs/RELEASE-v0.8.0.md)；Wave 6 Final r2（`0642e840`）780M 实机验收归档：[docs/WAVE6-FINAL-ACCEPTANCE-0642E840.md](docs/WAVE6-FINAL-ACCEPTANCE-0642E840.md)。**
 >
 > **近期版本与 `main` 核心里程碑（`v0.5.0` → `v0.7.0` → PR #75）：**
 > - **免 `phxdebug=1` 全内核态自举、最小运行时 SIP 与传感器（`v0.5.0`，PR #23–#44）**：内核 boot-latched selector 128（`PHXN_SEL_BOOT_BRINGUP`）与 129（`PHXN_SEL_BOOT_FW_STAGE`）将 MES/KIQ 与 17 项 PSP 固件暂存全部迁入内核（`phx_boot_bringup`，`kKextBuild=36` 不变，[docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md](docs/INKERNEL-MESBOOT-NO-PHXDEBUG.md)）；最小运行时 SIP `0x803`（保留 Debugging / DTrace / NVRAM / BaseSystem 保护）与严格 AMFI（`NMTrust.kext` + AuxKC `NMTrustList.kext`，无需 `AMFIPass` / `amfi=0x80`）；只读 AMD Zen 4 温度/功耗传感器 `SMCPhxSensor.kext`（7 个 AppleSMC key、零 `wrmsr`、[docs/SMCPHX-SENSOR.md](docs/SMCPHX-SENSOR.md)）；Metal 光追端到端实机通过（`VK_DESCRIPTOR_TYPE_MUTABLE_EXT`，512/512 hits @ 0.318 ms）、`app-profiles.conf` 按进程同步配置与 WindowServer 合成热点优化；VCN 4.0.2 128 MiB 高 UMA 相干 arena（支持 1080p AV1 8/10-bit 硬件解码）。
@@ -31,7 +31,7 @@
   <img alt="macOS Tahoe 26" src="https://img.shields.io/badge/macOS-Tahoe%2026.7.2-0B0D12?logo=apple&logoColor=white">
   <img alt="Radeon 780M gfx1103" src="https://img.shields.io/badge/GPU-Radeon%20780M%20%C2%B7%20gfx1103-FF3D2E?logo=amd&logoColor=white">
   <img alt="Metal + Native GFX11" src="https://img.shields.io/badge/Metal-RADV%20%2B%20Native%20GFX11-7C5CFF">
-  <a href="https://github.com/AgnoyZ/nullarc/releases/tag/v0.7.0"><img alt="Release v0.7.0" src="https://img.shields.io/badge/release-v0.7.0-00B894"></a>
+  <a href="https://github.com/AgnoyZ/nullarc/releases/tag/v0.9.0"><img alt="Release v0.9.0" src="https://img.shields.io/badge/release-v0.9.0-00B894"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-multi-FF2D87"></a>
 </p>
 
@@ -119,7 +119,7 @@ flowchart TD
 
 ## Installing & Operating
 
-Download `nullarc-v0.7.0-macos26-x86_64.tar.gz` and `SHA256SUMS.txt` from the **[AgnoyZ/nullarc Releases page](https://github.com/AgnoyZ/nullarc/releases)**, verify with `shasum -a 256 -c SHA256SUMS.txt`, and follow **[docs/INSTALL.md](docs/INSTALL.md)** and **[docs/NULLARC-CTL.md](docs/NULLARC-CTL.md)**.
+Download `nullarc-v0.9.0-macos26-x86_64.tar.gz` and `SHA256SUMS.txt` from the **[AgnoyZ/nullarc Releases page](https://github.com/AgnoyZ/nullarc/releases)**, verify with `shasum -a 256 -c SHA256SUMS.txt`, and follow **[docs/INSTALL.md](docs/INSTALL.md)** and **[docs/NULLARC-CTL.md](docs/NULLARC-CTL.md)**.
 
 ```sh
 # Health check, OTA readiness, and privacy-scrubbed diagnostic report
