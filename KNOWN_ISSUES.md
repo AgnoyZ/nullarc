@@ -1,4 +1,4 @@
-# Known Issues & Current Boundaries (`main`, post-PR #33)
+# Known Issues & Current Boundaries (`main`, current `v0.9.0` baseline `e0dd0ce7`)
 
 Verified baseline platform: **ThinkBook 16 G6 AHP** (AMD Ryzen 7 8845H, Radeon 780M / RDNA 3 `gfx1103`, 2560×1600 120 Hz eDP, macOS Tahoe 26.7.2 `25G332`, strict AMFI enabled via `NMTrust.kext` + `NMTrustList.kext`).
 Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
@@ -47,11 +47,11 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 ### [KI-12] Wave 7 live opt-in caveats (native bus, present closure, P12-1 visual A/B)
 - **Status**: Documented boundaries for `v0.9.0`; deferred to Wave 8.
 - **Detail**:
-  - `NVMTL_BACKEND=native` live `metal_air_tex_probe` logged `native bus: NVMTL_BACKEND=native (transport_source=0 bus_created=0 failures=1)` and fell back cleanly to RADV with 2/2 kernels `4096/4096 exact`, exit 0, 0 faults. Unified-bus transport establishment in this probe context is not established.
-  - `NVMTL_RENDER_PRESENT=1` was accepted with 9/9 exact G2 checks and 0 faults, but the staged offscreen probes allocate no `CAMetalLayer`/drawable; drawable-backed native present closure and counters were not triggered. G2 offscreen scenes produced no `shadow-diff[g2]` log (needs non-zero color0 original VA); the live shadow-diff engine was exercised via the G1 compositor probe (`status=exact`, 4096/4096 exact, `max_delta=0`).
-  - P12-1 live status is partial: `render_windowserver_120hz_soak` PASS (5.0 s), WindowServer PID 204 stable, 0 faults, 0 `hang_diag`; the standalone `sample` A/B and Liquid Glass visual check were not separately captured and remain PENDING.
-  - `browser_safari_webgl_vt_observer`'s 5 s `min_zc_flips_delta=60` threshold is marginal on this panel cadence (52 observed once at `gpuvm=1`; two targeted reruns PASSED 2/2, 0 faults).
-  - `phx-vcn.sh` passes the quoted ioreg backing value (`backing="uma-wb-chunk"`) into its case matcher, producing a cosmetic `WARN: high-UMA arena unavailable; kernel fell back to "uma-wb-chunk" pool=134217728` even though `pool=134217728` is the expected 128 MiB value; actual backing/pool are correct and the quirk was left unchanged to preserve the verified log format.
+  - `NVMTL_BACKEND=native` live `metal_air_tex_probe` logged `native bus: NVMTL_BACKEND=native (transport_source=0 bus_created=0 failures=1)` and fell back cleanly to RADV with 2/2 kernels `4096/4096 exact`, exit 0, 0 faults. Unified-bus transport establishment in this probe context is not established (Wave 8 W8-N1).
+  - `NVMTL_RENDER_PRESENT=1` was accepted with 9/9 exact G2 checks and 0 faults, but the staged offscreen probes allocate no `CAMetalLayer`/drawable; drawable-backed native present closure and counters were not triggered (Wave 8 W8-N1). G2 offscreen scenes produced no `shadow-diff[g2]` log (needs non-zero color0 original VA); the live shadow-diff engine was exercised via the G1 compositor probe (`status=exact`, 4096/4096 exact, `max_delta=0`).
+  - P12-1 live status is partial: `render_windowserver_120hz_soak` PASS (5.0 s), WindowServer PID 204 stable, 0 faults, 0 `hang_diag`; the standalone `sample` A/B and Liquid Glass visual check remain PENDING for owner-approved Wave 8 live capture, with the read-only `tools/bench/p12_ws_hotpath_ab.py` parser now available (W8-E1).
+  - `browser_safari_webgl_vt_observer`'s old fixed 5 s `min_zc_flips_delta=60` threshold was marginal on this panel cadence (52 observed once at `gpuvm=1`; two targeted reruns PASSED 2/2, 0 faults). **Addressed offline in W8-E1**: replaced by a window-normalized `min_zc_flip_rate_hz=5.0` floor plus a 3-segment final-segment freeze guard (`0`-flip regressions and freezes still fail); live re-verification remains a Wave 8 acceptance item.
+  - `phx-vcn.sh` passed the quoted ioreg backing value (`backing="uma-wb-chunk"`) into its case matcher, producing a cosmetic `WARN: high-UMA arena unavailable; kernel fell back to "uma-wb-chunk" pool=134217728` even though `pool=134217728` is the expected 128 MiB value. **Addressed offline in W8-E1**: `ioreg_prop` now strips one surrounding quote pair, so `uma-wb-chunk` + `pool=134217728` emits no spurious WARN while genuine `bar0` / short-pool fallbacks still WARN; the live `/Library/Application Support/Nullarc/phx-vcn.sh` copy stays untouched until the owner-approved W8-E2 EFI/AuxKC sync.
 
 ---
 

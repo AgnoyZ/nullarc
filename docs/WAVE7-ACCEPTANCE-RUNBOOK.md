@@ -166,7 +166,15 @@ in-place** and re-verify the hardlink inode before and after.
    sudo sample WindowServer 10 -file /tmp/wave7_ws_hotpath_on.sample.txt
    ```
 3. Compare `NVMTLDriver`/WindowServer hot-path frames in both samples and confirm the
-   hot-path sample shows reduced per-frame CPU time with identical visual output.
+   hot-path sample shows reduced per-frame CPU time with identical visual output. The
+   read-only offline report helper parses the two dumps without running `sample`/sysctl:
+   ```sh
+   python3 -B tools/bench/p12_ws_hotpath_ab.py \
+     --baseline /tmp/wave7_ws_hotpath_off.sample.txt \
+     --candidate /tmp/wave7_ws_hotpath_on.sample.txt \
+     --json-out /tmp/wave7_ws_hotpath_ab.json \
+     --md-out /tmp/wave7_ws_hotpath_ab.md
+   ```
 
 **Gate:** Liquid Glass visual check passes in both runs, 7-fault guard delta == `0` after
 each run, WindowServer PID stable within each run, `nvrm610.conf` inode unchanged. Any
