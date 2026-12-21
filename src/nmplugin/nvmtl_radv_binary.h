@@ -92,6 +92,17 @@ extern "C" {
 #define NVMTL_RADV_CS_STATE_LOCATIONS_OFFSET      0xecu
 #define NVMTL_RADV_CS_STATE_IS_COMPUTE_QUEUE_BIT  1u
 
+/* radv_shader_info starts at blob offset 0x40 (after `uint32 type` + `struct ac_shader_config`, the latter
+ * padded to 8-byte alignment). Field offsets inside it are fixed by radv_shader_info.h:
+ *   +0x00 workgroup_size (0x40), +0x04 nir_shared_size (0x44),
+ *   +0x08 inline_push_constant_mask (uint64_t, blob 0x48), +0x10 push_constant_size (0x50),
+ *   +0x14 desc_set_used_mask (0x54), +0x30 radv_userdata_locations (0x70).
+ * The mask is the set of 32-bit push-constant members RADV actually packed into inline USER_DATA after all NIR
+ * optimizations: it can be a strict subset of the members the SPIR-V statically references (NIR DCE removes a
+ * dead lane's constant load, e.g. `uint2 gid.y`-only). Verified against live RADV blobs: popcount(mask) equals
+ * pc_num_sgprs in every Set-0 object. */
+#define NVMTL_RADV_INLINE_PC_MASK_OFFSET          0x48u
+
 /* ---- the decoded view --------------------------------------------------------------------------- */
 
 typedef struct {
@@ -155,6 +166,13 @@ typedef struct {
     uint32_t pc_num_sgprs;
     int32_t  cs_state_sgpr_idx;
     uint32_t cs_state_num_sgprs;
+
+    /* W8-C1b: the inline push-constant mask RADV/ACO actually allocated (radv_shader_info.+
+     * 0x08, blob 0x48). Bit i = push-constant member i sits in USER_DATA in ascending order. The static
+     * SPIR-V OpAccessChain scan can over-count dead multi-lane builtin members; this is the compiler's own
+     * packed set. `have_inline_pc_mask` is 0 when the header is too short (synthetic/minimal blobs). */
+    int      have_inline_pc_mask;
+    uint64_t inline_push_constant_mask;
 } nvmtl_radv_abi;
 
 /* ---- status ------------------------------------------------------------------------------------- */

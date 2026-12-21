@@ -360,6 +360,18 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="stage3-air-nir-phase17",
+            group="stage3-air-nir",
+            extra_groups=("compute",),
+            command=(
+                "make",
+                "-j1",
+                "check-stage3-air-nir-phase17",
+            ),
+            description="Stage 3 phase 17 (air.patch VS lowering + W8-C1b gemv native Set-0 inline PC mask)",
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="stage3-air-nir-isa-cache",
             group="stage3-air-nir",
             command=(

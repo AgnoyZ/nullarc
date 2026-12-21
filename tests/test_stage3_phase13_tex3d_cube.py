@@ -319,7 +319,10 @@ class Phase13ContractTests(unittest.TestCase):
             "is_array_ref && !(array_ref_ok2d || array_ref_ok2da)",
             "argument %ld is a non-2D AIR texture, which is not yet supported",
             "fragment render target 1 without render target 0 with discard is not supported",
-            "tessellation patch vertex shaders (air.patch) are not supported",
+            # Phase 17 lowered post-tessellation vertex shaders (air.patch) with explicit patch inputs; the
+            # runtime loader still keeps air.patch fail-closed before dlopen.
+            "AIR_ARG_PATCH_ID",
+            "AIR_ARG_POSITION_IN_PATCH",
             "#define AIR_LABEL_MAX 512",
         ):
             self.assertIn(needle, fe, needle)

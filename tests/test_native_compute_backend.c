@@ -2303,6 +2303,10 @@ static void test_radv_binary_decoder(void)
     CHECK(ex.abi.vgpr_encoding_matches_wave32);
     CHECK_EQ_U32(ex.abi.lds_size_field, 0u);
     CHECK_EQ_U32(ex.abi.lds_size_decoded, 0u);
+    /* This minimal fixture's header ends before radv_userdata_locations / radv_shader_info+0x08. */
+    CHECK(!ex.abi.have_userdata_locations);
+    CHECK(!ex.abi.have_inline_pc_mask);
+    CHECK_EQ_U32((uint32_t)ex.abi.inline_push_constant_mask, 0u);
     CHECK_EQ_U32(ex.abi.inst_pref_size, 3u);     /* 0x30 >> 4 == 3 */
     CHECK(ex.abi.dx10_clamp);
     /* RSRC2 0x8E is USER_SGPR 7 (bits 5:1), TGID_X_EN (bit 7) and nothing else: 0x8E = 0b1000_1110 has bit 7 set,
@@ -7420,7 +7424,8 @@ static size_t build_synthetic_set0_cache(uint8_t *blob, size_t cap,
                                          uint32_t num_sgprs, uint32_t num_vgprs,
                                          int8_t set0_idx, uint8_t set0_num,
                                          int8_t pc_idx, uint8_t pc_num,
-                                         int8_t cs_state_idx, uint8_t cs_state_num)
+                                         int8_t cs_state_idx, uint8_t cs_state_num,
+                                         uint64_t inline_pc_mask)
 {
     memset(blob, 0, cap);
 
@@ -7439,6 +7444,12 @@ static size_t build_synthetic_set0_cache(uint8_t *blob, size_t cap,
     put_u32(sh, NVMTL_RADV_CFG_RSRC1, rsrc1);
     put_u32(sh, NVMTL_RADV_CFG_RSRC2, rsrc2);
     put_u32(sh, NVMTL_RADV_CFG_RSRC3, rsrc3);
+
+    /* radv_shader_info.workgroup_size/nir_shared_size at 0x40/0x44, then inline_push_constant_mask at 0x48. */
+    put_u32(sh, NVMTL_RADV_INLINE_PC_MASK_OFFSET - 0x08u, 64u);
+    put_u32(sh, NVMTL_RADV_INLINE_PC_MASK_OFFSET - 0x04u, 0u);
+    put_u32(sh, NVMTL_RADV_INLINE_PC_MASK_OFFSET, (uint32_t)(inline_pc_mask & 0xFFFFFFFFu));
+    put_u32(sh, NVMTL_RADV_INLINE_PC_MASK_OFFSET + 4u, (uint32_t)(inline_pc_mask >> 32));
 
     /* Default every radv_userdata_info slot to { sgpr_idx = -1, num_sgprs = 0 }. */
     for (size_t u = NVMTL_RADV_USERDATA_LOCATIONS_OFFSET; u < 0xF0u; u += 2u) {
@@ -7488,6 +7499,130 @@ static size_t build_synthetic_set0_cache(uint8_t *blob, size_t cap,
     if (o > cap) return 0u;
     memcpy(blob, tmp, o);
     return o;
+}
+
+/* ---- Wave 8A / W8-C1b: p3_quant_matmul_gemv (tg 32x2x1) native Set-0 inline push-constant mask ------------ *
+ *
+ * Root cause of the live "native Set-0 ISA compile/extract REFUSED -- radv fallback":
+ *   - p3_quant_matmul_gemv takes `uint2 gid [[thread_position_in_grid]]` but only `gid.y` is live.
+ *   - metal2vulkan lowers uint2 gid to PushConstant members 3 (x) and 4 (y), so the SPIR-V statically
+ *     references members 3, 4, 6, 7 (mask 0xD8, 4 members).
+ *   - RADV/ACO's NIR optimizer removes the dead member-3 load before user-data allocation, so the compiled
+ *     binary packs only members 4, 6, 7 (inline_push_constant_mask 0xD0, pc_num_sgprs 3, USER_SGPR 4).
+ *   - nvmtl_vk_native_compile_var compared pc_num_sgprs (3) against the static popcount (4) and refused.
+ * This test drives the exact decoder + reconciliation + eligibility + dispatch-packing logic offline. */
+static void test_w8c1b_set0_inline_pc_mask_gemv(void)
+{
+    static const uint32_t gemv_spv[] = {
+        0x07230203u, 0x00010400u, 0u, 40u, 0u,
+        (2u << 16) | 17u, 1u,                                 /* OpCapability Shader */
+        (4u << 16) | 71u, 10u, 34u, 0u,                       /* %10 DescriptorSet 0 */
+        (4u << 16) | 71u, 10u, 33u, 0u,                       /* %10 Binding 0 (weights) */
+        (4u << 16) | 71u, 11u, 34u, 0u,
+        (4u << 16) | 71u, 11u, 33u, 1u,                       /* %11 Binding 1 (scales) */
+        (4u << 16) | 71u, 12u, 34u, 0u,
+        (4u << 16) | 71u, 12u, 33u, 2u,                       /* %12 Binding 2 (x) */
+        (4u << 16) | 71u, 13u, 34u, 0u,
+        (4u << 16) | 71u, 13u, 33u, 3u,                       /* %13 Binding 3 (y) */
+        (4u << 16) | 21u, 1u, 32u, 0u,                        /* %1 = OpTypeInt 32 0 */
+        (14u << 16) | 30u, 3u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, /* %3 = PC struct 12 u32 */
+        (4u << 16) | 32u, 4u, 9u, 3u,                         /* %4 = ptr PushConstant %3 */
+        (4u << 16) | 59u, 4u, 5u, 9u,                         /* %5 = PushConstant variable */
+        (3u << 16) | 30u, 6u, 1u,                             /* %6 = StorageBuffer struct */
+        (4u << 16) | 32u, 7u, 12u, 6u,                        /* %7 = ptr StorageBuffer %6 */
+        (4u << 16) | 59u, 7u, 10u, 12u,                       /* %10 = OpVariable StorageBuffer */
+        (4u << 16) | 59u, 7u, 11u, 12u,                       /* %11 */
+        (4u << 16) | 59u, 7u, 12u, 12u,                       /* %12 */
+        (4u << 16) | 59u, 7u, 13u, 12u,                       /* %13 */
+        (4u << 16) | 43u, 1u, 30u, 3u,                        /* %30 = OpConstant 3 */
+        (4u << 16) | 43u, 1u, 31u, 4u,                        /* %31 = OpConstant 4 */
+        (4u << 16) | 43u, 1u, 36u, 6u,                        /* %36 = OpConstant 6 */
+        (4u << 16) | 43u, 1u, 37u, 7u,                        /* %37 = OpConstant 7 */
+        (5u << 16) | 65u, 4u, 40u, 5u, 30u,                   /* OpAccessChain PC member 3 (gid.x, dead) */
+        (5u << 16) | 65u, 4u, 41u, 5u, 31u,                   /* OpAccessChain PC member 4 (gid.y, live) */
+        (5u << 16) | 65u, 4u, 42u, 5u, 36u,                   /* OpAccessChain PC member 6 (tg_pos.x, live) */
+        (5u << 16) | 65u, 4u, 43u, 5u, 37u,                   /* OpAccessChain PC member 7 (tg_pos.y, live) */
+    };
+
+    /* 1. Static SPIR-V facts: 4 storage buffers + 12-word grid block referencing members 3,4,6,7. */
+    nvmtl_native_shader_facts sp;
+    CHECK(nvmtl_native_facts_from_spirv(gemv_spv, sizeof gemv_spv, &sp) == 1);
+    CHECK_EQ_U32(sp.set0_storage_buffers, 4u);
+    CHECK_EQ_U32(sp.set0_storage_mask, 0xFu);
+    CHECK_EQ_U32(sp.pc_scalar_members, 12u);
+    CHECK_EQ_U32(sp.pc_scalar_mask, (1u << 3) | (1u << 4) | (1u << 6) | (1u << 7));
+    CHECK_EQ_U32(sp.pc_scalar_used, 4u);
+    CHECK(nvmtl_native_abi_classify(&sp) == NVMTL_NATIVE_ABI_SET0_STORAGE);
+
+    /* 2. Compiled RADV layout for gemv at tg 32x2x1: set0=(0,1), packed inline PCs at (1,3) with mask 0xD0,
+     *    USER_SGPR 4 (1 set pointer + 3 live PC words), wave32 (32 VGPRs -> field (32-1)/8 = 3), LDS field 1. */
+    static uint8_t cache[2048];
+    const uint32_t rsrc1 = 3u;
+    const uint32_t rsrc2 = (4u << 1) | (1u << 7) | (1u << 8) | (1u << 15);
+    const size_t cbytes = build_synthetic_set0_cache(cache, sizeof cache, rsrc1, rsrc2, 0u,
+                                                     96u, 32u, 0, 1u, 1, 3u, -1, 0u, 0xD0u);
+    CHECK(cbytes > 0u);
+
+    nvmtl_radv_extraction ex;
+    CHECK(nvmtl_radv_extract(cache, cbytes, &ex) == NVMTL_RADV_OK);
+    CHECK(ex.abi.vgpr_encoding_matches_wave32);
+    CHECK(ex.abi.have_inline_pc_mask);
+    CHECK(ex.abi.inline_push_constant_mask == (uint64_t)0xD0u);
+    CHECK_EQ_U32(ex.abi.pc_num_sgprs, 3u);
+    CHECK(ex.abi.pc_sgpr_idx == 1);
+    CHECK_EQ_U32(ex.abi.set0_num_sgprs, 1u);
+    CHECK_EQ_U32(ex.abi.user_sgpr, 4u);
+    CHECK_EQ_U32(ex.abi.lds_size_decoded, 512u);
+
+    /* 3. With only the static mask, USER_SGPR 4 disagrees with 1 + 4 = 5 -> the old refusal shape. */
+    nvmtl_native_shader_facts nf = sp;
+    nf.wave32 = ex.abi.vgpr_encoding_matches_wave32;
+    nf.user_sgpr = ex.abi.user_sgpr;
+    nf.lds_bytes = ex.abi.lds_size_decoded;
+    nf.isa_256_aligned = 1;
+    nf.set0_ptr_sgprs = ex.abi.set0_num_sgprs;
+    nf.set0_user_sgpr = (uint32_t)ex.abi.set0_sgpr_idx;
+    nf.cs_state_sgprs = ex.abi.cs_state_num_sgprs;
+    nf.cs_state_user_sgpr = (uint32_t)ex.abi.cs_state_sgpr_idx;
+    CHECK(nvmtl_native_abi_eligible(&nf) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
+
+    /* 4. Reconciled with RADV's packed inline mask (0xD0, popcount 3 == pc_num_sgprs), eligibility passes. */
+    uint32_t eff_mask = 0u, eff_count = 0u;
+    CHECK(nvmtl_native_abi_reconcile_pc_mask(sp.pc_scalar_mask,
+                                             (uint32_t)ex.abi.inline_push_constant_mask,
+                                             ex.abi.pc_num_sgprs, &eff_mask, &eff_count) == 1);
+    CHECK_EQ_U32(eff_mask, 0xD0u);
+    CHECK_EQ_U32(eff_count, 3u);
+    nf.pc_scalar_mask = eff_mask;
+    nf.pc_scalar_used = eff_count;
+    CHECK(nvmtl_native_abi_eligible(&nf) == NVMTL_NATIVE_OK);
+
+    /* 5. Dispatch packs exactly the 3 live words in ascending member order (members 4, 6, 7). */
+    {
+        uint32_t block[12];
+        for (uint32_t m = 0; m < 12u; m++) block[m] = 0x100u + m;
+        uint32_t scalars[NVMTL_PM4_MAX_USER_DATA];
+        uint32_t nsc = 0u;
+        for (uint32_t m = 0; m < 12u; m++)
+            if ((eff_mask >> m) & 1u) scalars[nsc++] = block[m];
+        CHECK_EQ_U32(nsc, 3u);
+        CHECK_EQ_U32(scalars[0], 0x104u);
+        CHECK_EQ_U32(scalars[1], 0x106u);
+        CHECK_EQ_U32(scalars[2], 0x107u);
+    }
+
+    /* 6. Fail-closed refusals: packed bit not declared by SPIR-V, popcount disagreement, and zero packed set. */
+    CHECK(nvmtl_native_abi_reconcile_pc_mask(sp.pc_scalar_mask, 0xD8u | (1u << 8), 4u, NULL, NULL) == 0);
+    CHECK(nvmtl_native_abi_reconcile_pc_mask(sp.pc_scalar_mask, 0xD0u, 4u, NULL, NULL) == 0);
+    CHECK(nvmtl_native_abi_reconcile_pc_mask(sp.pc_scalar_mask, 0x0u, 0u, &eff_mask, &eff_count) == 1);
+    CHECK_EQ_U32(eff_mask, 0u);
+    CHECK_EQ_U32(eff_count, 0u);
+    nf.pc_scalar_mask = 0u;
+    nf.pc_scalar_used = 0u;
+    nf.user_sgpr = 1u;   /* only the Set-0 pointer */
+    CHECK(nvmtl_native_abi_eligible(&nf) == NVMTL_NATIVE_OK);
+    nf.user_sgpr = 4u;
+    CHECK(nvmtl_native_abi_eligible(&nf) == NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
 }
 
 static void test_p2b_tex_sample_set0_cs_state_extract_and_dispatch(void)
@@ -7553,13 +7688,16 @@ static void test_p2b_tex_sample_set0_cs_state_extract_and_dispatch(void)
     const size_t cbytes = build_synthetic_set0_cache(cache, sizeof cache,
                                                      0x202C0001u, 0x00000988u, 0x00000030u,
                                                      32u, 16u,
-                                                     0, 1u, 1, 2u, 3, 1u);
+                                                     0, 1u, 1, 2u, 3, 1u,
+                                                     (1u << 3) | (1u << 4));
     CHECK(cbytes > 0u);
 
     nvmtl_radv_extraction ex;
     CHECK(nvmtl_radv_extract(cache, cbytes, &ex) == NVMTL_RADV_OK);
     CHECK(ex.abi.vgpr_encoding_matches_wave32);
     CHECK(ex.abi.have_userdata_locations);
+    CHECK(ex.abi.have_inline_pc_mask);
+    CHECK(ex.abi.inline_push_constant_mask == (uint64_t)((1u << 3) | (1u << 4)));
     CHECK_EQ_U32(ex.abi.user_sgpr, 4u);
     CHECK(ex.abi.set0_sgpr_idx == 0);
     CHECK_EQ_U32(ex.abi.set0_num_sgprs, 1u);
@@ -7863,6 +8001,8 @@ int main(void)
     /* Stage 2 P2B: bindless-all auto-disable on NVMTL_COMPUTE_BACKEND=native & spvcache isolation. */
     test_p2b_bindless_all_and_spvcache_isolation();
     test_p2b_tex_sample_set0_cs_state_extract_and_dispatch();
+    /* Wave 8A / W8-C1b: p3_quant_matmul_gemv native Set-0 inline push-constant mask reconciliation. */
+    test_w8c1b_set0_inline_pc_mask_gemv();
 
     if (g_failures) {
         fprintf(stderr, "\n%d of %d checks FAILED\n", g_failures, g_checks);

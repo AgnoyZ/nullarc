@@ -1156,6 +1156,32 @@ stage3-air-nir-phase16-dry-run:
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase16_graphics_cache.py; \
 	fi
 
+# Stage 3 Phase 17 (Wave 8A / W8-C1): post-tessellation vertex shader (!"air.patch") lowering with explicit
+# air.patch_id / air.position_in_patch USER_DATA arguments (runtime loader still keeps air.patch fail-closed), and
+# the W8-C1b native Set-0 inline push-constant mask reconciliation that fixes p3_quant_matmul_gemv (tg 32x2x1).
+#
+#   check-stage3-air-nir-phase17     ALWAYS runs (no Mesa needed). Source/contract + ASan/UBSan C unit suites,
+#                                    Makefile/CI wiring and privacy checks.
+#   test-stage3-phase17              Alias for check-stage3-air-nir-phase17.
+#   stage3-air-nir-phase17-dry-run   Runs only when MESA_DIR and MESA_BUILD are set. Builds the dylib + harness and
+#                                    runs the full host-only Phase 17 suite (no --live; skips cleanly otherwise).
+.PHONY: check-stage3-air-nir-phase17 test-stage3-phase17
+check-stage3-air-nir-phase17:
+	python3 -B tests/test_stage3_phase17_graphics.py
+	@echo "check-stage3-air-nir-phase17: OK (air.patch VS lowering + W8-C1b inline PC mask, no Mesa needed)"
+
+test-stage3-phase17: check-stage3-air-nir-phase17
+
+.PHONY: stage3-air-nir-phase17-dry-run
+stage3-air-nir-phase17-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase17-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase17_graphics.py; \
+	fi
+
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
 # the ONLY target that runs it here is `native-compute-probe-dry-run`, which passes --dry-run: the probe returns
 # before the first IOKit call, so it encodes and walks the IB and opens no device. Never run the binary without

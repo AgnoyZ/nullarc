@@ -59,7 +59,11 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 210 / P13-E (Issue #63/#57 hardening: res2 budget/eviction/
 # timeout guard hooks and bounded fence wait policy in nvmtl_vk.c); the
 # descriptor refresh patch still applies cleanly with zero context drift.
-BASELINE_SHA256 = "4c38f70ce52b35b1181840502b22e3a94238d57a278121a150e03f2bc68af317"
+# Re-pinned for Item 219 / W8-C1b (p3_quant_matmul_gemv native Set-0 inline
+# push-constant mask reconciliation in nvmtl_vk_native_compile_var + dispatch
+# scalar packing); the descriptor refresh patch still applies cleanly with zero
+# context drift.
+BASELINE_SHA256 = "03c33ed60b5d7deb8a3070b44de981dfc1d22702d24197005a88fadffa856fd7"
 
 
 def function(text, signature):

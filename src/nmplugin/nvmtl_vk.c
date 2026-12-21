@@ -6589,6 +6589,7 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
     uint32_t isa_dwords = 0, r1 = 0, r2 = 0, r3 = 0;
     uint32_t user_sgpr = 0, set0_ptr_sgprs = 0, set0_user_sgpr = 0, lds_bytes = 0;
     uint32_t cs_state_sgprs = 0, cs_state_user_sgpr = 0;
+    uint32_t eff_pc_mask = 0u, eff_pc_count = 0u;
     int rc = -1;
 
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
@@ -6686,7 +6687,16 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
     if (!ex.abi.have_userdata_locations) goto done;
     if (ex.abi.set0_num_sgprs != 1u && ex.abi.set0_num_sgprs != 2u) goto done;
     if (ex.abi.set0_sgpr_idx != 0) goto done;
-    if (ex.abi.pc_num_sgprs != p->native_pc_count) goto done;
+    /* W8-C1b: the compiled binary's inline push-constant mask is authoritative. A shader whose SPIR-V references a
+     * multi-lane builtin that partially survives (e.g. p3_quant_matmul_gemv's uint2 gid, only .y live) lists all
+     * lanes in its OpAccessChains, but RADV/ACO eliminates the dead lane's load and packs only the live members.
+     * Reconcile the static mask with the compiler's packed mask and count instead of refusing a valid kernel. */
+    if (!ex.abi.have_inline_pc_mask) goto done;
+    if ((ex.abi.inline_push_constant_mask >> 32) != 0ULL) goto done;
+    if (!nvmtl_native_abi_reconcile_pc_mask(p->native_pc_mask,
+                                            (uint32_t)ex.abi.inline_push_constant_mask,
+                                            ex.abi.pc_num_sgprs, &eff_pc_mask, &eff_pc_count)) goto done;
+    if (ex.abi.pc_num_sgprs != eff_pc_count) goto done;
     if (ex.abi.pc_num_sgprs > 0u && ex.abi.pc_sgpr_idx != (int32_t)ex.abi.set0_num_sgprs) goto done;
     if (ex.abi.cs_state_num_sgprs > 1u) goto done;
     if (ex.abi.cs_state_num_sgprs == 1u &&
@@ -6709,6 +6719,9 @@ static int nvmtl_vk_native_compile_var(nvk_pipeline *p, const uint32_t tg[3])
             if (nf.set0_storage_buffers != p->native_set0_bindings) goto done;
         }
         if (nf.pc_scalar_mask != p->native_pc_mask || nf.pc_scalar_used != p->native_pc_count) goto done;
+        /* Effective packed layout: the live members RADV actually placed in user data. */
+        nf.pc_scalar_mask = eff_pc_mask;
+        nf.pc_scalar_used = eff_pc_count;
         nf.wave32 = ex.abi.vgpr_encoding_matches_wave32;
         nf.user_sgpr = ex.abi.user_sgpr;
         nf.lds_bytes = ex.abi.lds_size_decoded;
@@ -6750,6 +6763,7 @@ done:
             v->user_sgpr = user_sgpr; v->set0_ptr_sgprs = set0_ptr_sgprs;
             v->set0_user_sgpr = set0_user_sgpr; v->cs_state_sgprs = cs_state_sgprs;
             v->cs_state_user_sgpr = cs_state_user_sgpr; v->lds_bytes = lds_bytes;
+            v->pc_mask = eff_pc_mask; v->pc_count = eff_pc_count;
             v->ready = 1;
             p->native_set0_ptr_sgprs = set0_ptr_sgprs;
             p->native_set0_user_sgpr = set0_user_sgpr;
@@ -6760,7 +6774,7 @@ done:
                   (void *)p, tg[0], tg[1], tg[2],
                   is_mixed ? "SET0_MIXED" : "SET0_STORAGE",
                   p->native_set0_bindings, p->native_set0_tex_mask, p->native_set0_stex_mask,
-                  p->native_set0_samp_mask, p->native_pc_count, cs_state_sgprs, user_sgpr, isa_dwords);
+                  p->native_set0_samp_mask, eff_pc_count, cs_state_sgprs, user_sgpr, isa_dwords);
             isa = NULL;
             rc = 0;
         }
@@ -7568,12 +7582,15 @@ int nvmtl_vk_native_commit(nvmtl_drv_native_rec *rec, nvmtl_drv_complete_fn on_c
                 block[9] = rec->disp[i].grid[0]; block[10] = rec->disp[i].grid[1]; block[11] = rec->disp[i].grid[2];
             }
             uint32_t nsc = 0;
+            /* Pack exactly the inline push-constant members RADV placed in user data for this variant, in
+             * ascending member order (the compiled inline_push_constant_mask). The pipeline's static
+             * native_pc_mask can be a superset when a multi-lane builtin lane is dead. */
             for (uint32_t m = 0; m < 32u; m++) {
-                if (!((p->native_pc_mask >> m) & 1u)) continue;
+                if (!((v->pc_mask >> m) & 1u)) continue;
                 if (m >= 12u || nsc >= NVMTL_PM4_MAX_USER_DATA) { built = 0; break; }
                 ad->scalars[nsc++] = block[m];
             }
-            if (nsc != p->native_pc_count) built = 0;
+            if (nsc != v->pc_count) built = 0;
             if (v->cs_state_sgprs == 1u) {
                 if (v->cs_state_user_sgpr != v->set0_ptr_sgprs + nsc ||
                     nsc >= NVMTL_PM4_MAX_USER_DATA - v->set0_ptr_sgprs) {
