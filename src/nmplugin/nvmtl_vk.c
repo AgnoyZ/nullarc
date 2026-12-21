@@ -36,6 +36,7 @@
 #include "nvmtl_native_iosurface_vmidb.h"
 #include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
 #include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
+#include "nvmtl_res2_guard.h"   /* Item 210: pure budget/eviction/timeout guard policy (offline-testable) */
 #include "nvmtl_air_nir_loader.h" /* Stage 3 Phase 5: strict opt-in libnullarc_air_nir.dylib loader */
 #include "nvmtl_native_render_g1_runtime.h" /* Item 166: opt-in G1a native render runtime + capture bridge */
 #include "nvmtl_native_render_g2_runtime.h" /* Item 171: opt-in G2 3D render runtime + capture bridge */
@@ -2100,16 +2101,16 @@ uint64_t nvmtl_vk_vram_bytes(void)
     return best;
 }
 void nvmtl_vk_mem_split(uint64_t *vram, uint64_t *sys) { if (vram) *vram = g_vram_bytes; if (sys) *sys = g_sys_bytes; }
-static int nvmtl_vk_vram_budget(uint64_t *budget, uint64_t *used)
+static int nvmtl_vk_vram_budget_raw(uint64_t *budget, uint64_t *used, uint64_t *fallback_budget)
 {
-    static uint64_t cb, cu, when; static int measured;
+    static uint64_t cb, cu, fb, when; static int measured;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (!when || g_budget_stale || now - when > 50000000ull) {
         g_budget_stale = 0;
         uint32_t heap = 0; uint64_t best = 0;
         for (uint32_t i = 0; i < g_memp.memoryHeapCount; i++)
             if ((g_memp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && g_memp.memoryHeaps[i].size > best) { best = g_memp.memoryHeaps[i].size; heap = i; }
-        measured = 0; cb = best * 7 / 10; cu = g_vram_bytes;
+        measured = 0; cb = best / 10ull * 7ull; fb = cb; cu = g_vram_bytes;
         if (g_budget_ext && pvkGetPhysicalDeviceMemoryProperties2) {
             VkPhysicalDeviceMemoryBudgetPropertiesEXT b = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT, NULL, { 0 }, { 0 } };
             VkPhysicalDeviceMemoryProperties2 mp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &b, { 0 } };
@@ -2119,7 +2120,47 @@ static int nvmtl_vk_vram_budget(uint64_t *budget, uint64_t *used)
         when = now;
         g_budget_delta = 0;
     }
-    *budget = cb; *used = cu; return measured;
+    if (budget) *budget = cb;
+    if (used) *used = cu;
+    if (fallback_budget) *fallback_budget = fb;
+    return measured;
+}
+static int nvmtl_vk_vram_budget(uint64_t *budget, uint64_t *used)
+{
+    uint64_t cb = 0, cu = 0, fb = 0;
+    const int measured = nvmtl_vk_vram_budget_raw(&cb, &cu, &fb);
+    nvmtl_res2_accounting_in in = {
+        .card_bytes = nvmtl_vk_vram_bytes(),
+        .budget_bytes = cb,
+        .used_bytes = cu,
+        .our_vram_bytes = g_vram_bytes,
+        .pending_delta_bytes = 0,
+        .fallback_budget_bytes = fb,
+        .fallback_used_bytes = g_vram_bytes,
+        .measured = measured,
+    };
+    nvmtl_res2_accounting_out acct;
+    nvmtl_res2_guard_account(&in, NVMTL_VRAM_HEADROOM, &acct);
+    if (budget) *budget = acct.budget_bytes;
+    if (used) *used = acct.used_bytes;
+    return acct.measured;
+}
+static void nvmtl_vk_vram_account(uint64_t want, nvmtl_res2_accounting_out *acct)
+{
+    uint64_t cb = 0, cu = 0, fb = 0;
+    const int measured = nvmtl_vk_vram_budget_raw(&cb, &cu, &fb);
+    nvmtl_res2_accounting_in in = {
+        .card_bytes = nvmtl_vk_vram_bytes(),
+        .budget_bytes = cb,
+        .used_bytes = cu,
+        .our_vram_bytes = g_vram_bytes,
+        .pending_delta_bytes = g_budget_delta,
+        .fallback_budget_bytes = fb,
+        .fallback_used_bytes = g_vram_bytes,
+        .measured = measured,
+    };
+    (void)want;
+    nvmtl_res2_guard_account(&in, NVMTL_VRAM_HEADROOM, acct);
 }
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out);
 uint64_t (*nvmtl_reclaim_hook)(uint64_t need);
@@ -2179,24 +2220,13 @@ static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_
 }
 static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out)
 {
-    uint64_t bud = 0, used = 0;
-    int measured = nvmtl_vk_vram_budget(&bud, &used);
-    uint64_t card = nvmtl_vk_vram_bytes();
-    uint64_t inv = bud / 9 * 10;
-    uint64_t freev = card;
-    uint64_t head = NVMTL_VRAM_HEADROOM;
-    int gate;
-    if (!measured || !bud) gate = (used + g_budget_delta + want + head > bud);
-    else if (inv >= card) gate = 0;
-    else { freev = inv > used ? inv - used : 0;
-
-           freev = freev > g_budget_delta ? freev - g_budget_delta : 0;
-           gate = (want + head > freev); }
-    if (freev_out) *freev_out = freev;
-    if (bud_out) *bud_out = bud;
-    if (used_out) *used_out = used;
-    if (measured_out) *measured_out = measured;
-    return gate;
+    nvmtl_res2_accounting_out acct;
+    nvmtl_vk_vram_account(want, &acct);
+    if (freev_out) *freev_out = acct.free_bytes;
+    if (bud_out) *bud_out = acct.budget_bytes;
+    if (used_out) *used_out = acct.used_bytes;
+    if (measured_out) *measured_out = acct.measured;
+    return nvmtl_res2_guard_gate(&acct, want);
 }
 uint64_t nvmtl_vk_working_set(void)
 {
@@ -2208,7 +2238,7 @@ uint64_t nvmtl_vk_working_set(void)
     static long long ovr = -2; if (ovr == -2) { const char *e = getenv("NVMTL_VRAM_WS_NONIMAGE_MB"); ovr = (e && *e) ? atoll(e) : -1; }
     uint64_t nonimg = ovr >= 0 ? (uint64_t)ovr << 20 : NVMTL_VRAM_NONIMAGE;
     if (u > g_vram_bytes && u - g_vram_bytes > nonimg) nonimg = u - g_vram_bytes;
-    uint64_t reserve = NVMTL_VRAM_HEADROOM + nonimg;
+    uint64_t reserve = nvmtl_vk_vram_headroom() + nonimg;
     uint64_t room = b > reserve ? b - reserve : 0;
     { static long long pct = -2; if (pct == -2) { const char *e = getenv("NVMTL_WS_FILL_PCT"); pct = (e && *e) ? atoll(e) : 92;
           if (pct < 50 || pct > 100) pct = 92; }
@@ -9621,24 +9651,28 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     nvk_cmdbuf *const c = f->c; const VkFence fence = f->fence; uint64_t *const pt = f->pt;
     nvmtl_prologue *const pre = &f->pre;
     const long budget_ms = nvmtl_gpu_wait_budget_ms();
+    const char *me = getprogname();
+    const int is_ws = me && strcmp(me, "WindowServer") == 0;
+    static long env_give_up = -2;
+    if (env_give_up == -2) { const char *e = getenv("NVMTL_GPU_WAIT_GIVE_UP_MS"); env_give_up = (e && *e) ? atol(e) : -1; }
+    nvmtl_res2_wait_policy wp;
+    nvmtl_res2_wait_policy_resolve(budget_ms, is_ws, env_give_up, &wp);
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VkResult wr; long waited_ms = 0, said_ms = 0;
     // A fence that is late is a GPU that is busy, not a GPU that is gone. Giving up at the budget used to disable the
     // backend for the rest of the process; in WindowServer every later command buffer was then refused and CoreDisplay
     // aborted the session, which is what three Macs on macOS 26 reported as a crash. The wait now runs on past the
-    // budget, in calls twice as long as the budget: the Vulkan driver's own no-progress detector is armed per call
-    // with a five-second threshold, checked after the call's own deadline, so it turns a stalled channel into
-    // VK_ERROR_DEVICE_LOST only when a single call outlasts that threshold. A fence that neither signals nor errors
-    // for ten budgets (50 s in WindowServer, ten minutes elsewhere) is given up as lost, so a stall nothing reports still ends.
-    const long give_up_ms = budget_ms * 10;
+    // budget, in slices capped so a single driver call cannot outlast the userspace watchdog. In WindowServer the
+    // total give-up is clamped below the 40 s watchdog (25 s) so waitUntilScheduled/waitUntilCompleted waiters are
+    // released with a clean error instead of hanging until the watchdog kills WindowServer.
     for (;;) {
-        const long slice_ms = budget_ms < 250 ? 500 : budget_ms * 2;
+        const long slice_ms = wp.slice_ms;
         wr = pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, (uint64_t)slice_ms * 1000 * 1000);
         waited_ms = (long)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000000ull);
         if (wr != VK_TIMEOUT) break;
         if (g_state != 1) break;
-        if (waited_ms >= give_up_ms) {
-            nvlog("vk: fence still pending after %ld ms in %s with no error from the device; giving it up as lost", waited_ms, getprogname());
+        if (waited_ms >= wp.give_up_ms) {
+            nvlog("vk: fence still pending after %ld ms (give-up %ld ms) in %s with no error from the device; giving it up as lost", waited_ms, wp.give_up_ms, getprogname());
             {
                 char detail[96];
                 snprintf(detail, sizeof detail, "fence never signalled (waited %ld ms)", waited_ms);
@@ -9648,7 +9682,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         }
         if (waited_ms >= budget_ms && waited_ms - said_ms >= budget_ms) {
             said_ms = waited_ms;
-            nvlog("vk: fence still pending after %ld ms (budget %ld ms) in %s - waiting on, the device has not reported a loss", waited_ms, budget_ms, getprogname());
+            nvlog("vk: fence still pending after %ld ms (budget %ld ms, give-up %ld ms) in %s - waiting on, the device has not reported a loss", waited_ms, budget_ms, wp.give_up_ms, getprogname());
         }
     }
     pt[5] = nvmtl_perf_now();
@@ -9859,7 +9893,15 @@ static uint64_t g_res2_off, g_res2_on, g_res2_off_b, g_res2_on_b, g_res2_fail;
 void nvmtl_vk_res2_stats(uint64_t out[5]) { out[0] = g_res2_off; out[1] = g_res2_on; out[2] = g_res2_off_b >> 20; out[3] = g_res2_on_b >> 20; out[4] = g_res2_fail; }
 int nvmtl_vk_vram_room(uint64_t want) { g_budget_stale = 1; return !nvmtl_vk_vram_wall0(want, NULL, NULL, NULL, NULL); }
 uint64_t nvmtl_vk_vram_free_now(void) { uint64_t f = 0; g_budget_stale = 1; (void)nvmtl_vk_vram_wall0(0, &f, NULL, NULL, NULL); return f; }
-uint64_t nvmtl_vk_vram_headroom(void) { return NVMTL_VRAM_HEADROOM; }
+uint64_t nvmtl_vk_vram_headroom(void) { return nvmtl_res2_guard_headroom(NVMTL_VRAM_HEADROOM, nvmtl_vk_vram_bytes()); }
+/* Item 210: pressure-pass target clamped to the card's usable ceiling.  On a
+ * 512 MB card the old raw headroom+margin+want produced a 1292 MB target. */
+uint64_t nvmtl_vk_pressure_target(uint64_t want, uint64_t margin)
+{
+    nvmtl_res2_accounting_out acct;
+    nvmtl_vk_vram_account(want, &acct);
+    return nvmtl_res2_guard_pressure_target(&acct, margin, want);
+}
 void nvmtl_vk_bindless_rewrite(uint32_t slot, void *view)
 {
     if (!g_heapSet || !slot || slot >= NVMTL_BINDLESS_SLOTS || !view) return;

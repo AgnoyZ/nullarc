@@ -12,6 +12,7 @@ void nvlog(const char *fmt, ...);
 static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 
 #import "NVMTLObjects.h"
+#include "nvmtl_res2_guard.h"   /* Item 210: pure budget/eviction/timeout guard policy */
 #import "nvmtl_sampler_key.h"
 #import "nvmtl_surface_key.h"
 #include "nvmtl_native_render_g1_shadow.h"
@@ -304,7 +305,10 @@ static uint64_t nvmtl_ep_now(void) { return atomic_load(&gRes2Epoch); }
 static BOOL nvmtl_ep_room(void) { return atomic_load(&gRes2Epoch) + 2 - atomic_load(&gRes2Drained) < NVMTL_EPN; }
 typedef struct { nvk_image img; uint64_t ep; } nvmtl_grave;
 static os_unfair_lock gGraveLock = OS_UNFAIR_LOCK_INIT;
-static nvmtl_grave *gGrave; static unsigned gGraveCap; static uint64_t gGraveBytes, gGraveVram, gGraveFreed;
+static nvmtl_grave *gGrave; static unsigned gGraveCap; static uint64_t gGraveBytes;
+static _Atomic uint64_t gGraveVram;          /* evicted bytes still in the graveyard */
+static _Atomic uint64_t gGraveDrainedVram;   /* evicted VRAM bytes actually freed by reap */
+static uint64_t gGraveFreed;
 static void nvmtl_res2_reap(void) {
     nvmtl_ep_drain();
     const uint64_t d = atomic_load(&gRes2Drained);
@@ -312,7 +316,7 @@ static void nvmtl_res2_reap(void) {
     unsigned n = atomic_load(&gGraveN), k = 0;
     for (unsigned j = 0; j < n; j++) {
         if (gGrave[j].ep <= d) {
-            gGraveBytes -= gGrave[j].img.alloc; if (!gGrave[j].img.sysmem) gGraveVram -= gGrave[j].img.alloc;
+            gGraveBytes -= gGrave[j].img.alloc; if (!gGrave[j].img.sysmem) { gGraveVram -= gGrave[j].img.alloc; gGraveDrainedVram += gGrave[j].img.alloc; }
             nvmtl_vk_image_free_backing(&gGrave[j].img); gGraveFreed++;
         } else gGrave[k++] = gGrave[j];
     }
@@ -393,29 +397,52 @@ static void nvmtl_res2_pass_guarded(int from_worker) {
     gRes2InPass = 0;
     os_unfair_lock_unlock(&gRes2PassLock);
 }
+static nvmtl_res2_drain_policy gRes2DrainPolicy;
+static int gRes2DrainPolicyInit;
+static void nvmtl_res2_drain_policy_ready(void) {
+    if (gRes2DrainPolicyInit) return;
+    nvmtl_res2_drain_policy_defaults(&gRes2DrainPolicy);
+    nvmtl_res2_drain_policy_from_env(&gRes2DrainPolicy, getenv("NVMTL_RES2_DRAIN_TIMEOUT_US"));
+    gRes2DrainPolicyInit = 1;
+}
 static uint64_t nvmtl_res2_evict(uint64_t want) {
     const int force = (int)(want >> 63); want &= ~(1ull << 63);
     if (gRes2On != 1 || !want || gRes2InPass) return 0;
     if (force) atomic_store(&gRes2Force, 1);
     const uint64_t before = nvmtl_vk_vram_free_now();
+    const uint64_t drained_before = atomic_load(&gGraveDrainedVram);
     uint64_t w = atomic_load(&gRes2Want);
     do { if (want <= w) break; } while (!atomic_compare_exchange_weak(&gRes2Want, &w, want));
     atomic_store(&gRes2Scan, 1);
     @autoreleasepool { nvmtl_res2_pass_guarded(0); }
     uint64_t after = nvmtl_vk_vram_free_now();
     static _Atomic uint64_t blindUntil;
-    if (after <= before && gGraveVram && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= atomic_load(&blindUntil)) {
-        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        while (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 < 16000000ull) {
-            usleep(1000); nvmtl_res2_reap(); after = nvmtl_vk_vram_free_now();
+    nvmtl_res2_drain_policy_ready();
+    nvmtl_res2_drain_wait dwait;
+    const uint64_t t_start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    nvmtl_res2_drain_wait_init(&dwait, &gRes2DrainPolicy, t_start);
+    /* The driver's census can lag the actual frees by one budget refresh.  If
+     * the budget shows no gain but the graveyard holds evicted VRAM, drain it
+     * with a bounded exponential backoff and report the bytes we really freed
+     * instead of the old unconditional "0 MB". */
+    if (after <= before && atomic_load(&gGraveVram) && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= atomic_load(&blindUntil)) {
+        uint64_t sleep_us = 0;
+        while (nvmtl_res2_drain_wait_next(&dwait, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), &sleep_us)) {
+            if (sleep_us) usleep((useconds_t)sleep_us);
+            nvmtl_res2_reap();
+            after = nvmtl_vk_vram_free_now();
             if (after > before) break;
         }
         if (after <= before) { atomic_store(&blindUntil, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 250000000ull);
             static unsigned said; if (said++ < 4 || said % 256 == 0)
-                nvlog("residency (res2): waited 16 ms for %llu MB of evicted VRAM to drain and it did not - this allocation spills (%u)",
-                      (unsigned long long)(gGraveVram >> 20), said); }
+                nvlog("residency (res2): waited %llu us for %llu MB of evicted VRAM to drain and it did not - %llu MB actually drained, %llu MB still in flight, this allocation spills (%u)",
+                      (unsigned long long)dwait.elapsed_us, (unsigned long long)(atomic_load(&gGraveVram) >> 20),
+                      (unsigned long long)((atomic_load(&gGraveDrainedVram) - drained_before) >> 20),
+                      (unsigned long long)(atomic_load(&gGraveVram) >> 20), said); }
     }
-    const uint64_t freed = after > before ? after - before : 0;
+    const uint64_t budget_freed = after > before ? after - before : 0;
+    const uint64_t drained = atomic_load(&gGraveDrainedVram) - drained_before;
+    const uint64_t freed = nvmtl_res2_guard_drained_bytes(budget_freed, drained);
     gRes2EvictCalls++; gRes2EvictBytes += freed;
     return freed;
 }
@@ -434,27 +461,59 @@ static void nvmtl_res2_kick(int scan) {
 }
 extern int nvmtl_vk_mig_batch_begin(void); extern int nvmtl_vk_mig_batch_end(void);
 static int gRes2Batching;
+static nvmtl_res2_batch_policy gRes2BatchPolicy;
+static int gRes2BatchPolicyInit;
+static uint64_t gPendBytes;
+static void nvmtl_res2_batch_policy_ready(void) {
+    if (gRes2BatchPolicyInit) return;
+    nvmtl_res2_batch_policy_defaults(&gRes2BatchPolicy);
+    nvmtl_res2_batch_policy_from_env(&gRes2BatchPolicy, getenv("NVMTL_RES2_BATCH_MAX_TEX"), getenv("NVMTL_RES2_BATCH_MAX_MB"));
+    gRes2BatchPolicyInit = 1;
+}
 typedef struct { __unsafe_unretained NVMTLTexture *t; nvk_image old; } nvmtl_pend_t;
 static nvmtl_pend_t *gPend; static unsigned gPendN, gPendCap; static uint64_t gBatchN, gBatchMoves;
 static void nvmtl_grave_put(const nvk_image *old);
 static void nvmtl_res2_batch_end(void);
 static void nvmtl_res2_pend(NVMTLTexture *t, const nvk_image *old) {
-    if (gPendN == gPendCap) { unsigned c = gPendCap ? gPendCap * 2 : 128; nvmtl_pend_t *n = realloc(gPend, c * sizeof *n); if (n) { gPend = n; gPendCap = c; } }
-    if (gPendN < gPendCap) { gPend[gPendN].t = t; gPend[gPendN].old = *old; gPendN++; }
+    nvmtl_res2_batch_policy_ready();
+    /* Issue #63: cap BOTH the texture count and the bytes copied in one
+     * submission.  A pressure spike used to shove 71+ textures into one
+     * transfer batch; the guard flushes first once either cap would be
+     * exceeded (an oversized single texture still gets its own batch). */
+    if (nvmtl_res2_batch_should_flush(&gRes2BatchPolicy, gPendN, gPendBytes, old->alloc)) {
+        nvmtl_res2_batch_end();
+        nvmtl_vk_mig_batch_begin();
+    }
+    if (gPendN == gPendCap) { unsigned c = gPendCap ? gPendCap * 2 : NVMTL_RES2_BATCH_MAX_TEX_DEFAULT; nvmtl_pend_t *n = realloc(gPend, c * sizeof *n); if (n) { gPend = n; gPendCap = c; } }
+    if (gPendN < gPendCap) { gPend[gPendN].t = t; gPend[gPendN].old = *old; gPendN++; gPendBytes += old->alloc; }
     else { nvmtl_res2_batch_end(); nvmtl_grave_put(old); __atomic_store_n(&t->_rstate, 0, __ATOMIC_RELEASE); }
-    if (gPendN >= 128) { nvmtl_res2_batch_end(); nvmtl_vk_mig_batch_begin(); }
 }
 static void nvmtl_res2_batch_end(void) {
     (void)nvmtl_vk_mig_batch_end();
+    const uint64_t batch_bytes = gPendBytes;
     for (unsigned k = 0; k < gPendN; k++) { nvmtl_grave_put(&gPend[k].old); __atomic_store_n(&gPend[k].t->_rstate, 0, __ATOMIC_RELEASE); }
     if (gPendN) { gBatchN++; gBatchMoves += gPendN;
-        static unsigned said; if (said++ < 4 || said % 256 == 0) nvlog("residency (res2): evict-batch %llu: %u textures copied in ONE submission (%llu moves in %llu batches)",
-            (unsigned long long)gBatchN, gPendN, (unsigned long long)gBatchMoves, (unsigned long long)gBatchN); }
-    gPendN = 0;
+        static unsigned said; if (said++ < 4 || said % 256 == 0) nvlog("residency (res2): evict-batch %llu: %u textures / %llu MB copied in ONE submission (caps %u tex / %llu MB; %llu moves in %llu batches)",
+            (unsigned long long)gBatchN, gPendN, (unsigned long long)(batch_bytes >> 20),
+            gRes2BatchPolicy.max_textures, (unsigned long long)(gRes2BatchPolicy.max_bytes >> 20),
+            (unsigned long long)gBatchMoves, (unsigned long long)gBatchN); }
+    gPendN = 0; gPendBytes = 0;
 }
 static int nvmtl_res2_move(NVMTLTexture *t, int to_sys) {
     int z = 0; if (!__atomic_compare_exchange_n(&t->_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
     int r = 1, held = 0;
+    /* Flush a full batch BEFORE taking the texture lock: nvmtl_res2_batch_end
+     * waits on a submit fence, and that wait must never happen while holding
+     * @synchronized(t) (a waiter on the texture would inherit an unbounded
+     * fence wait).  The conservative estimate is the texture's current VRAM
+     * allocation, which is exactly the size that will enter the graveyard. */
+    if (gRes2Batching) {
+        nvmtl_res2_batch_policy_ready();
+        if (nvmtl_res2_batch_should_flush(&gRes2BatchPolicy, gPendN, gPendBytes, t->_i.alloc)) {
+            nvmtl_res2_batch_end();
+            nvmtl_vk_mig_batch_begin();
+        }
+    }
     @synchronized (t) {
         if (!__atomic_load_n(&t->_resRefs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->_useEp, __ATOMIC_ACQUIRE) <= atomic_load(&gRes2Drained)) {
             nvk_image old; memset(&old, 0, sizeof old);
@@ -559,7 +618,7 @@ static void nvmtl_res2_pass(void) {
         if (r2_move(t, 0) == 0) { on++; onB += tb; onM += a; __atomic_store_n(r2_want(t), 0, __ATOMIC_RELEASE); }
     }
     if (want) {
-        const uint64_t target = nvmtl_vk_vram_headroom() + gRes2Margin + want;
+        const uint64_t target = nvmtl_vk_pressure_target(want, gRes2Margin);
         if (nvmtl_vk_mig_batch_begin() == 0) gRes2Batching = 1;
         { static unsigned said; if (said++ < 16 || said % 1024 == 0)
             nvlog("residency (res2): pressure pass wants %llu MB - registry %lu, victims left %lu of %lu, "
@@ -8455,6 +8514,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     [_completionCondition lock];
     _cbstatus = ok ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError;
     _executionDone = YES;
+    [_completionCondition broadcast];
     [_completionCondition unlock];
     [_scratch removeAllObjects];
     [(NVMTLResSet *)_resources removeAllObjects];
