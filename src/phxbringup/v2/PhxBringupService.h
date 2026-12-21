@@ -255,6 +255,7 @@ public:
     void registerGfxoffSysctls();
     void registerPmGfxMinSysctl();
     void registerPmPowerLimitSysctls();
+    void registerPmThrottlerDiagSysctls();
     void latchPmPowerLimit();
 
 private:
@@ -659,6 +660,14 @@ private:
     volatile int32_t       pmPowerLimitRejected_ = 0; // read-only: writes refused by the bounds check
     // The SMU's own power limits, read back from SmuMetrics_t every PM tick (read-only telemetry).
     volatile int32_t       pmStapmOpnMw_ = 0, pmStapmCurMw_ = 0;
+    // SMU13 ThrottlerStatus diagnostics (read-only rows, updated on the PM tick from PmState::throttlerDiag):
+    // mask_seen is the OR of every sample, edc_gfx_* tracks transient vs sustained bit-12 pulses, hard_count
+    // counts thermal/TDC/PROCHOT/EDC_CPU/reserved samples.
+    volatile int32_t       pmThrottlerMaskSeenSys_ = 0;
+    volatile int32_t       pmThrottlerHardCountSys_ = 0;
+    volatile int32_t       pmEdcGfxCountSys_ = 0;
+    volatile int32_t       pmEdcGfxConsecSys_ = 0;
+    volatile int32_t       pmEdcGfxMaxConsecSys_ = 0;
     int32_t                pmPowerLimitLatched_ = 0; // what the core was last asked for (0 = nothing asked)
     uint32_t               lastPmPropUpdates_ = 0;
     uint64_t               lastPmPropNs_ = 0;

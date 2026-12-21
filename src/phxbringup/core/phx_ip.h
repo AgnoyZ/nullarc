@@ -32,6 +32,7 @@
 #include "phx_err.h"
 #include "phx_atomic.h"
 #include "phx_sched.h"   // for sched::Aperture only: the BAR windows the blocks' registers and tables live in
+#include "ip/throttler_diag.h"   // SMU 13.0.4 ThrottlerStatus bit map + transient/sustained diagnostics
 
 namespace phx {
 namespace ip {
@@ -213,6 +214,7 @@ struct PmState {
     int      socketMw = 0, socketMwAvg = 0, coreMwAvg = 0, apuMw = 0, vddMw = 0, socMw = 0;
     int      gfxTemp = 0, socTemp = 0;
     uint16_t throttler = 0;
+    ThrottlerDiag throttlerDiag;   // per-boot mask/count/consecutive diagnostics for EDC_GFX vs hard bits
     int      c0 = 0;
     int      vramWasZero = 0;  // the SMU table page was clear before first use
     int      cgState = 0;

@@ -739,7 +739,8 @@ def build_suite_catalog() -> List[SuiteSpec]:
             command=("make", "-j1", "test-gfxoff-sdma0"),
             description=(
                 "SDMA6 stop/resume/recovery ASan/UBSan suite, GFXOFF state-machine tests, "
-                "and phx_gfxoff_soak.sh CPPC_EPP=160/128/64 fail-closed tests"
+                "Wave 9A SMU13 EDC_GFX transient/sustained policy + idle-power A/B report + "
+                "live key probe, and phx_gfxoff_soak.sh CPPC_EPP=160/128/64 fail-closed tests"
             ),
             uses_make=True,
         ),
@@ -748,8 +749,9 @@ def build_suite_catalog() -> List[SuiteSpec]:
             group="security",
             command=("make", "-j1", "test-sysctl-oid-capacity"),
             description=(
-                "PhxBringup v2 sysctl OID-capacity regression (KI-11 / W8-K1: "
-                "129 registered rows <= kMaxSysctlOids=256, 7 PM power-limit/STAPM OIDs present, kKextBuild=36)"
+                "PhxBringup v2 sysctl OID-capacity regression (KI-11 / W8-K1 / Wave 9A: "
+                "139 registered rows <= kMaxSysctlOids=256, 7 PM power-limit/STAPM + 5 SMU13 throttler-diag "
+                "OIDs present, kKextBuild=36)"
             ),
             uses_make=True,
         ),

@@ -326,6 +326,72 @@ void testFaultTriggeredFailClosedDisable() {
     }
 }
 
+// Wave 9A W9-GFXOFF audit: runtime debug.phx_gfxoff 1 -> 0 -> 1 toggling under the golden CPPC_EPP=160
+// baseline. The GFXOFF controller never reads CPPC_EPP (only the soak harness validates it); this test proves the
+// state machine has no stale allowed_/refcount/state when the gate is toggled while parked and while a hold is
+// active, and that a re-enable re-arms only after a fresh idle evaluation.
+void testRuntimeToggleOnOffOnWithGoldenEpp160() {
+    Os o;
+    FakeIo io;
+    io.sdmaF32 = 0u;
+    io.sdmaCntl = ip::kGfxoffSdmaCntlCgcg;
+    io.sdmaCgcg = ip::kGfxoffSdmaCgcgIntEn;
+    ip::Gfxoff g;
+    CHECK_EQ(g.init(o.os, &io, /*enabled*/ true, /*idleMs*/ 0), Status::Ok);
+
+    // 1 -> parked.
+    CHECK_EQ(g.tick(o.now(), true, false, false), Status::Ok);
+    CHECK(g.parked());
+    CHECK(g.enabled());
+    CHECK_EQ(g.entries(), 1u);
+    CHECK_EQ(io.smuAllow, 1u);
+
+    // 0 while parked: wake immediately, no stale allow/state, no re-arm while the gate stays off.
+    const uint32_t disallowBefore = io.smuDisallow;
+    g.setEnabled(false);
+    CHECK(!g.enabled());
+    CHECK(!g.parked());
+    CHECK_EQ(io.smuDisallow, disallowBefore + 1u);
+    CHECK_EQ(g.state(), static_cast<int32_t>(ip::Gfxoff::State::Disabled));
+    o.advanceMs(10000);
+    const uint32_t allowBefore = io.smuAllow;
+    CHECK_EQ(g.tick(o.now(), true, false, false), Status::Ok);
+    CHECK_EQ(io.smuAllow, allowBefore);
+    CHECK(!g.parked());
+
+    // 1 again: a fresh idle evaluation arms a new Allow; refcount is still zero.
+    g.setEnabled(true);
+    CHECK(g.enabled());
+    CHECK_EQ(g.refcount(), 0);
+    CHECK_EQ(g.tick(o.now(), true, false, false), Status::Ok);
+    CHECK(g.parked());
+    CHECK_EQ(g.entries(), 2u);
+    CHECK_EQ(io.smuAllow, allowBefore + 1u);
+
+    // A hold then a runtime 0: the hold is left intact, GFX is woken, and gate-off ticks never re-arm.
+    CHECK_EQ(g.disallow(), ip::Gfxoff::Hold::Held);
+    CHECK_EQ(g.refcount(), 1);
+    g.setEnabled(false);
+    CHECK(!g.enabled());
+    CHECK(!g.parked());
+    CHECK_EQ(g.state(), static_cast<int32_t>(ip::Gfxoff::State::Disabled));
+    CHECK_EQ(g.tick(o.now(), true, false, false), Status::Ok);
+    CHECK_EQ(io.smuAllow, allowBefore + 1u);
+    g.allow();
+    CHECK_EQ(g.refcount(), 0);
+
+    // Re-enable after the hold is released; shutdown must still wake and leave Disabled.
+    g.setEnabled(true);
+    CHECK_EQ(g.tick(o.now(), true, false, false), Status::Ok);
+    CHECK(g.parked());
+    CHECK_EQ(g.entries(), 3u);
+    g.shutdown();
+    CHECK(!g.enabled());
+    CHECK(!g.parked());
+    CHECK_EQ(g.state(), static_cast<int32_t>(ip::Gfxoff::State::Disabled));
+    g.destroy();
+}
+
 void testBuildIdentityInvariant() {
     static_assert(phx::v2::kKextBuild == 36u, "kKextBuild MUST remain 36");
     CHECK_EQ(phx::v2::kKextBuild, 36u);
@@ -340,7 +406,8 @@ int main() {
     testSdmaUnhaltWakesParkedGfx();
     testRefcountNestingAndSaturation();
     testFaultTriggeredFailClosedDisable();
+    testRuntimeToggleOnOffOnWithGoldenEpp160();
     std::printf("test_gfxoff_sdma0: OK (kKextBuild=36, unhalt+verify+rollback, parked wake, "
-                "refcount nesting/saturation, fault fail-closed disable)\n");
+                "refcount nesting/saturation, fault fail-closed disable, runtime 1->0->1 toggle)\n");
     return 0;
 }
