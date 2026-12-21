@@ -36,6 +36,23 @@ Repository: `AgnoyZ/nullarc` (forked from `luuumi-dev/nullarc`).
 - **Status**: Platform constraint.
 - **Detail**: While AMFI / Library Validation is now strictly enforced via `NMTrust.kext`, AuxKC management and `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU` still require `csr-active-config = 7F080000`. PR #33 audited the 12-bit SIP mask: live hosts report `0x87F`, while `0x803` / `0x843` are documented as minimal runtime candidates. The audit changed no live SIP/NVRAM value.
 
+### [KI-10] P12-3 live SDMA6/GFXOFF soak deferred — SMU13 `EDC_GFX` blocks soak preflight
+- **Status**: **PENDING** (Wave 8 PMFW/SDMA6 investigation); offline unit tests and `CPPC_EPP=160` harness compatibility PASS, live soak acceptance is **not claimed**.
+- **Detail**: `tools/power/phx_gfxoff_soak.sh --live` fails closed on the default booted baseline (SDMA0 halted, by design). After the kernel's documented opt-in `debug.phx_gfxoff_sdma_unhalt=1`, SDMA0 unhalt succeeds on the 780M (`sdma_ok=1`, `F32=0x08084000`, `CNTL=0x10002440`, `CGCG=0x00400002`) and `CPPC_EPP=160` is accepted, but `debug.phx_pm_throttler=4096` (SMU13 `ThrottlerStatus` bit 12 = `THROTTLER_STATUS_BIT_EDC_GFX`, oscillating with `0`/`1`/`4096`/`4097` vs memory clock) makes the harness refuse before arming GFXOFF. Result: `debug.phx_gfxoff=0`, entries=0, wakes=0, errors=0, 0 fault counters, no soak summary. Do not loosen the fail-closed gate without PMFW proof. Residual after the diagnostic: SDMA0 remains unhalted until the next reboot (`phx-power-tune.conf` stays `PHX_SDMA_UNHALT=0`, `PHX_GFXOFF=0`).
+
+### [KI-11] `PhxBringup 50B241DD` v2 sysctl OID cap (128) drops 7 PM power-limit/STAPM OIDs
+- **Status**: Known kernel kext limitation in `PhxBringup 50B241DD`; fix (`oids[256]`) planned for the next kext revision (new UUID; `kKextBuild=36` unchanged).
+- **Detail**: `src/phxbringup/core/backend_iokit.cpp` binds per-context OIDs to `oids[128]` and registers tables whole-or-nothing. Registered demand on `50B241DD` is 129 rows (66 base + 1 gate + 19 power-notify + 15 VCN + 4 VCN-GPUVM + 16 GFXOFF + 1 PM floor + 7 final PM power-limit rows), so the whole final 7-row table is rejected. Absent (`unknown oid`): `debug.phx_pm_power_limit_mw`, `_hold`, `_applied`, `_errors`, `_rejected`, `debug.phx_pm_stapm_opn_mw`, `debug.phx_pm_stapm_cur_mw`. `debug.phx_pm_target=50` and `debug.phx_cppc_epp=160` remain intact; 0 runtime faults and `phx_gfxoff_soak.sh` skips the optional STAPM check gracefully.
+
+### [KI-12] Wave 7 live opt-in caveats (native bus, present closure, P12-1 visual A/B)
+- **Status**: Documented boundaries for `v0.9.0`; deferred to Wave 8.
+- **Detail**:
+  - `NVMTL_BACKEND=native` live `metal_air_tex_probe` logged `native bus: NVMTL_BACKEND=native (transport_source=0 bus_created=0 failures=1)` and fell back cleanly to RADV with 2/2 kernels `4096/4096 exact`, exit 0, 0 faults. Unified-bus transport establishment in this probe context is not established.
+  - `NVMTL_RENDER_PRESENT=1` was accepted with 9/9 exact G2 checks and 0 faults, but the staged offscreen probes allocate no `CAMetalLayer`/drawable; drawable-backed native present closure and counters were not triggered. G2 offscreen scenes produced no `shadow-diff[g2]` log (needs non-zero color0 original VA); the live shadow-diff engine was exercised via the G1 compositor probe (`status=exact`, 4096/4096 exact, `max_delta=0`).
+  - P12-1 live status is partial: `render_windowserver_120hz_soak` PASS (5.0 s), WindowServer PID 204 stable, 0 faults, 0 `hang_diag`; the standalone `sample` A/B and Liquid Glass visual check were not separately captured and remain PENDING.
+  - `browser_safari_webgl_vt_observer`'s 5 s `min_zc_flips_delta=60` threshold is marginal on this panel cadence (52 observed once at `gpuvm=1`; two targeted reruns PASSED 2/2, 0 faults).
+  - `phx-vcn.sh` passes the quoted ioreg backing value (`backing="uma-wb-chunk"`) into its case matcher, producing a cosmetic `WARN: high-UMA arena unavailable; kernel fell back to "uma-wb-chunk" pool=134217728` even though `pool=134217728` is the expected 128 MiB value; actual backing/pool are correct and the quirk was left unchanged to preserve the verified log format.
+
 ---
 
 ## 2. Resolved After `v0.4.0` (PR #24+, through `v0.8.0`)

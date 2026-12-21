@@ -162,6 +162,46 @@ class PhxVcnLaunchdGpuvmTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("--self-test: OK", res.stdout)
 
+    def test_default_ioreg_bin_is_usr_sbin_not_usr_bin(self):
+        # Regression: macOS ships ioreg at /usr/sbin/ioreg; the old /usr/bin/ioreg
+        # default silently returned empty PhxBringup properties and broke GPUVM opt-in.
+        src = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("/usr/bin/ioreg", src)
+        self.assertIn("/usr/sbin/ioreg", src)
+        env = dict(os.environ)
+        env.pop("PHX_VCN_IOREG_BIN", None)
+        res = subprocess.run(["/bin/bash", str(SCRIPT), "--self-test"], env=env,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("phx-vcn --self-test: ioreg=/usr/sbin/ioreg", res.stdout)
+        if sys.platform == "darwin":
+            self.assertTrue(os.access("/usr/sbin/ioreg", os.X_OK))
+            self.assertFalse(os.path.exists("/usr/bin/ioreg"))
+
+    def test_nonexistent_ioreg_override_fails_clearly(self):
+        bad = "/nonexistent/nullarc-ioreg"
+        env = dict(os.environ, PHX_VCN_IOREG_BIN=bad)
+        res = subprocess.run(["/bin/bash", str(SCRIPT), "--self-test"], env=env,
+                             capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("IOREG_BIN not executable", res.stderr)
+        self.assertIn(bad, res.stderr)
+
+    def test_nonexistent_ioreg_override_warns_and_refuses_gpuvm(self):
+        with tempfile.TemporaryDirectory() as td:
+            env, sf, wf = self._setup(Path(td))
+            bad = "/nonexistent/nullarc-ioreg"
+            env["PHX_VCN_IOREG_BIN"] = bad
+            env["PHX_VCN_GPUVMB"] = "1"
+            res = self._run(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(f"WARN: ioreg binary not executable: {bad}", res.stderr)
+            self.assertIn(
+                "VCN GPUVM opt-in refused (fail-closed): kernel build unknown (need 36)",
+                res.stdout,
+            )
+            self.assertEqual(self._gpuvm_write(wf), "")
+
     def test_default_off_never_writes_gpuvm_one(self):
         with tempfile.TemporaryDirectory() as td:
             env, sf, wf = self._setup(Path(td))
