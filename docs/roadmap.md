@@ -92,11 +92,16 @@ remain `36`; never bump it for an isolated change.
   `render_tessellation_safety_gate` do not trip their VRAM-delta cap on prior-case settling.
 
 ### Track W9-NATIVE — Native Metal present & G2 shadow-diff closure
+- **AIR→NIR Graphics ABI v2 → Native Render G2 bridge (offline landed):** opt-in `NVMTL_RENDER_G2_AIR_NIR=1`
+  routes G2 VS/PS through the Stage 3 dylib, fail-closed to RADV, enforcing the five GFX11 NGG-VS/PS invariants
+  and fixed USER_DATA binding layout; see [`docs/WAVE9A-W9-NATIVE-AIR-NIR-G2.md`](WAVE9A-W9-NATIVE-AIR-NIR-G2.md).
 - **Windowed drawable present:** close the native `objc.present` path with a live windowed
   WindowServer drawable (headless `CAMetalLayer` `va=0x0` falls back to RADV; forced unified
-  bus fail-closes `reason 6 / INVALID_ARG`).
+  bus fail-closes `reason 6 / INVALID_ARG`). Offline headless-vs-windowed contract + probe checks landed;
+  live windowed acceptance remains.
 - **G2 shadow-diff telemetry:** wire a probe log sink (or sysctl counter) so
-  `NVMTL_RENDER_SHADOW_DIFF=1` emits an explicit `shadow-diff[g2]: status=exact N/N` line.
+  `NVMTL_RENDER_SHADOW_DIFF=1` emits an explicit `shadow-diff[g2]: status=exact N/N` line. Offline release-log
+  filter + default stderr sink + plugin stderr mirror landed; live probe capture remains.
 - **OID naming reconciliation:** document/align SDMA observability (`phx-sdma0-halted` ioreg
   plus `debug.phx_gfxoff` / `debug.phx_gfxoff_entries`; `debug.phx_sdma6_*` do not exist on
   build 36).

@@ -1942,6 +1942,16 @@ int nvmtl_air_nir_graphics_enabled(void)
     return nvmtl_air_nir_graphics_selected(getenv(NVMTL_AIR_NIR_ENV_GFX_COMPILER));
 }
 
+int nvmtl_air_nir_g2_air_nir_selected(const char *g2_air_nir_env)
+{
+    return (g2_air_nir_env && strcmp(g2_air_nir_env, "1") == 0) ? 1 : 0;
+}
+
+int nvmtl_air_nir_g2_air_nir_enabled(void)
+{
+    return nvmtl_air_nir_g2_air_nir_selected(getenv(NVMTL_AIR_NIR_ENV_G2_AIR_NIR));
+}
+
 /* Lazily probe Graphics ABI v2 symbols on the already-open dylib handle. Caller holds g_loader.lock.
  * Never unloads g_loader.handle on v2 absence so existing v1 compute callers remain 100% unaffected. */
 static int loader_ensure_graphics_locked(const char *path, char *err, size_t err_len)
@@ -1997,10 +2007,16 @@ int nvmtl_air_nir_compile_graphics(const char *ll, const nvmtl_air_nir_graphics_
     return nvmtl_air_nir_compile_graphics_ex(ll, opts, NULL, 0u, NULL, out, err, err_len);
 }
 
-int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
-                                      const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
-                                      const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
-                                      char *err, size_t err_len)
+int nvmtl_air_nir_compile_graphics_g2(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                      nullarc_air_nir_graphics_result_t *out, char *err, size_t err_len)
+{
+    return nvmtl_air_nir_compile_graphics_g2_ex(ll, opts, NULL, 0u, NULL, out, err, err_len);
+}
+
+static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                    const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                    const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                    char *err, size_t err_len, int g2_selection)
 {
     if (err && err_len)
         err[0] = 0;
@@ -2012,11 +2028,18 @@ int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphi
     out->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     out->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
 
-    /* DEFAULT PATH: opt-in OFF -> zero dlopen, zero telemetry, immediate fail-closed return. */
-    if (!nvmtl_air_nir_graphics_enabled()) {
+    /* DEFAULT PATH: opt-in OFF -> zero dlopen, zero telemetry, immediate fail-closed return.
+     * The G2 bridge selection admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to NVMTL_AIR_GRAPHICS_COMPILER=nir. */
+    const int selected = nvmtl_air_nir_graphics_enabled() ||
+                         (g2_selection && nvmtl_air_nir_g2_air_nir_enabled());
+    if (!selected) {
         out->reason = NULLARC_AIR_NIR_GFX_REASON_NOT_SELECTED;
-        set_err(err, err_len, "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
-        set_gfx_diag(out, "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
+        set_err(err, err_len, g2_selection
+                    ? "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir and NVMTL_RENDER_G2_AIR_NIR!=1)"
+                    : "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
+        set_gfx_diag(out, g2_selection
+                              ? "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir and NVMTL_RENDER_G2_AIR_NIR!=1)"
+                              : "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
         return NVMTL_AIR_NIR_ERR_NOT_SELECTED;
     }
 
@@ -2285,6 +2308,22 @@ int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphi
     g_loader.tel.graphics_hits++;
     pthread_mutex_unlock(&g_loader.lock);
     return NVMTL_AIR_NIR_OK;
+}
+
+int nvmtl_air_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                      const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                      const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                      char *err, size_t err_len)
+{
+    return compile_graphics_ex_impl(ll, opts, fc_specs, fc_spec_count, fc_spec_str, out, err, err_len, 0);
+}
+
+int nvmtl_air_nir_compile_graphics_g2_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                         const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                         const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                         char *err, size_t err_len)
+{
+    return compile_graphics_ex_impl(ll, opts, fc_specs, fc_spec_count, fc_spec_str, out, err, err_len, 1);
 }
 
 void nvmtl_air_nir_graphics_result_free(nullarc_air_nir_graphics_result_t *r)

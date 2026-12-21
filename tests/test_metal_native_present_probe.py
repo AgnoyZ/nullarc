@@ -107,6 +107,7 @@ class MetalNativePresentProbeTests(unittest.TestCase):
             "NVMTL_RENDER_ALLOW_PROC",
             "NVMTL_NO_NATIVE_RENDER",
             "NVMTL_RENDER_G2",
+            "NVMTL_RENDER_G2_AIR_NIR",
             "NVMTL_AIR_GRAPHICS_COMPILER",
             "NVMTL_RENDER_PRESENT",
         ):
@@ -120,6 +121,9 @@ class MetalNativePresentProbeTests(unittest.TestCase):
             "MODE=self-test",
             "MODE=validate-source",
             "present_gate",
+            "headless_contract=",
+            "windowed_contract=",
+            "probe_present_contract",
         ):
             self.assertIn(token, src)
 
@@ -169,6 +173,8 @@ class MetalNativePresentProbeTests(unittest.TestCase):
                              "scene=drawable_present", "layer=CAMetalLayer",
                              "drawable=nextDrawable", "present=presentDrawable:",
                              "present_requests=1", "present=NVMTL_RENDER_PRESENT=1",
+                             "headless_contract=CAMetalLayer_no_window",
+                             "windowed_contract=CAMetalLayer_attached",
                              "target=64x64", "pixels=4096"]),
             (["--self-test"], ["MODE=self-test", "gpu_calls=0", "state=ok", "checks="]),
             (["--validate-source"], ["MODE=validate-source", "gpu_calls=0", "state=ok"]),
@@ -217,6 +223,7 @@ class MetalNativePresentProbeTests(unittest.TestCase):
                 "NVMTL_RENDER_ALLOW_PROC": "metal_native_present_probe",
                 "NVMTL_NO_NATIVE_RENDER": "0",
                 "NVMTL_RENDER_G2": "1",
+                "NVMTL_RENDER_G2_AIR_NIR": "1",
                 "NVMTL_AIR_GRAPHICS_COMPILER": "nir",
                 "NVMTL_RENDER_PRESENT": "1",
             }
@@ -232,6 +239,7 @@ class MetalNativePresentProbeTests(unittest.TestCase):
             "NVMTL_RENDER_ALLOW_PROC=metal_native_present_probe",
             "NVMTL_RENDER_G2=1",
             "NVMTL_AIR_GRAPHICS_COMPILER=nir",
+            "NVMTL_RENDER_G2_AIR_NIR=1",
             "NVMTL_RENDER_PRESENT=1",
             "render_mode=optin",
             "present_gate=on",

@@ -361,15 +361,24 @@ static void g1_diff_emit_log(const char *line)
     if (!line || !line[0]) return;
     nvmtl_g1_shadow_diff_log_sink_fn fn = NULL;
     void *user = NULL;
+    int use_default = 0;
     pthread_mutex_lock(&g_diff_lock);
     const uint32_t cap = __atomic_load_n(&g_diff_max_logs_cached, __ATOMIC_ACQUIRE);
-    if (g_diff_log_sink && g_diff_logs_emitted < cap) {
+    if (g_diff_logs_emitted < cap) {
         g_diff_logs_emitted++;
         fn = g_diff_log_sink;
         user = g_diff_log_sink_user;
+        /* No sink registered (standalone probe / offline test): emit to stderr so the structured line is
+         * observable. The plugin installs its nvlog sink, which takes precedence. */
+        if (!fn) use_default = 1;
     }
     pthread_mutex_unlock(&g_diff_lock);
-    if (fn) fn(line, user);
+    if (fn) {
+        fn(line, user);
+    } else if (use_default) {
+        fprintf(stderr, "%s\n", line);
+        fflush(stderr);
+    }
 }
 
 void nvmtl_g1_shadow_diff_record_result(const nvmtl_g1_shadow_diff_result *res)
@@ -456,6 +465,21 @@ size_t nvmtl_g1_shadow_diff_format_result(const nvmtl_g1_shadow_diff_result *res
         }
     }
     return off;
+}
+
+size_t nvmtl_g1_shadow_diff_format_live_line(nvmtl_g1_shadow_diff_backend backend,
+                                             const nvmtl_g1_shadow_diff_result *res,
+                                             char *buf, size_t buf_len)
+{
+    if (!buf || buf_len == 0u) return 0u;
+    buf[0] = '\0';
+    const char *tag = (backend == NVMTL_G1_DIFF_BACKEND_G2) ? "g2" : "g1";
+    char summary[320];
+    nvmtl_g1_shadow_diff_format_result(res, summary, sizeof summary);
+    const int n = snprintf(buf, buf_len, "shadow-diff[%s]: %s", tag, summary);
+    if (n < 0) { buf[0] = '\0'; return 0u; }
+    if ((size_t)n >= buf_len) { buf[buf_len - 1u] = '\0'; return buf_len - 1u; }
+    return (size_t)n;
 }
 
 int nvmtl_g1_shadow_diff_fmt_from_g1(uint32_t g1_fmt, nvmtl_g1_shadow_diff_fmt *out)
@@ -564,13 +588,15 @@ int nvmtl_g1_shadow_diff_run_live(const nvmtl_g1_shadow_diff_live_ops *ops,
     if (rc != 1) {
         nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_COMPARE_INVALID);
         if (out_skip) *out_skip = NVMTL_G1_DIFF_SKIP_COMPARE_INVALID;
+        char line[192];
+        snprintf(line, sizeof line, "shadow-diff[%s]: skipped reason=%s",
+                 tag, nvmtl_g1_shadow_diff_skip_reason_name(NVMTL_G1_DIFF_SKIP_COMPARE_INVALID));
+        g1_diff_emit_log(line);
         return -1;
     }
 
-    char summary[320];
-    nvmtl_g1_shadow_diff_format_result(dst, summary, sizeof summary);
     char line[384];
-    snprintf(line, sizeof line, "shadow-diff[%s]: %s", tag, summary);
+    nvmtl_g1_shadow_diff_format_live_line(backend, dst, line, sizeof line);
     g1_diff_emit_log(line);
     return 1;
 }

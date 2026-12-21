@@ -55,6 +55,9 @@ extern "C" {
 
 #define NVMTL_G2_ENV_RENDER_G2        "NVMTL_RENDER_G2"
 #define NVMTL_G2_ENV_RENDER_G2_ENABLE "NVMTL_RENDER_G2_ENABLE"
+/* Wave 9A W9-NATIVE: explicit opt-in for the Stage 3 AIR -> NIR Graphics ABI v2 bridge inside the G2 runtime.
+ * Default OFF (unset or any value != exact "1"): the existing Graphics ABI v2 hook path is untouched. */
+#define NVMTL_G2_ENV_AIR_NIR          "NVMTL_RENDER_G2_AIR_NIR"
 
 #define NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS    2u
 #define NVMTL_G2_RUNTIME_MAX_PIPELINES        32u
@@ -225,6 +228,10 @@ typedef struct {
     uint64_t g2_msaa_draws;
     uint64_t g2_resolve_passes;
     uint64_t g2_clear_passes;
+    /* Wave 9A W9-NATIVE: AIR -> NIR Graphics ABI v2 bridge counters (all zero while the flag is unset). */
+    uint64_t g2_air_nir_attempts;
+    uint64_t g2_air_nir_hits;
+    uint64_t g2_air_nir_fallbacks;
     uint64_t fallback_reason_hist[NVMTL_G2_FB_REASON_COUNT];
 } nvmtl_g2_runtime_stats;
 
@@ -246,10 +253,32 @@ size_t nvmtl_g2_runtime_format_stats(const nvmtl_g2_runtime_stats *st, char *buf
 /* Delegates to the shared G1 Graphics ABI v2 compiler hook. */
 void nvmtl_g2_runtime_set_graphics_compiler_hook(nvmtl_g1_runtime_gfx_compile_fn fn, void *ctx);
 
-/* Compile AIR text through the shared G1 hook with allow_textures=0 and enforce G2-specific
- * shader metadata constraints:
- *   - PS: no textures/samplers, SPI_BARYC_CNTL == 0x00020000, n_buffers <= 1, user_sgprs != 1.
+/* Wave 9A W9-NATIVE: pure selection rule for the G2 AIR -> NIR bridge (no getenv, no dlopen).
+ * Returns 1 only when the env value is exact "1". Default OFF. */
+int nvmtl_g2_runtime_air_nir_selected(const char *air_nir_env);
+
+/* Evaluate NVMTL_RENDER_G2_AIR_NIR in the current environment. Default OFF (0). Never calls dlopen. */
+int nvmtl_g2_runtime_air_nir_enabled(void);
+
+/* Wave 9A W9-NATIVE: explicit GFX11 NGG-VS/PS invariant gate for one compiled shader.
+ *   VS: NGG-VS s[0:1] ring_offsets prefix + endpgm + Wave32 + scratch parity + attr-ring layout
+ *       (attr_ring_sgpr_offset == 2 when varyings are exported; no ring without exports) and
+ *       GE_PC_ALLOC derivation from RSRC4.LATE_ALLOC_GS must be encodable.
+ *   PS: Wave32 + endpgm + no unconditional discard + SPI_PS_INPUT_ENA/ADDR validity + PS_W32_EN +
+ *       SPI_BARYC_CNTL == 0x00020000 + DB_SHADER_CONTROL Z_ORDER/KILL_ENABLE parity + Set-0 binding layout
+ *       (desc_table_sgpr_offset == 2 and a buffer BDA at USER_DATA_PS[0:1] whenever textures are declared).
+ * Returns 0 valid; -1 fail-closed with a static diagnostic in *err. */
+int nvmtl_g2_runtime_validate_shader_invariants(uint32_t stage,
+                                                const nvmtl_g1_runtime_compiled_shader *sh,
+                                                const char **err);
+
+/* Compile AIR text through the shared G1 hook with allow_textures=0 for VS and 1 for PS, then enforce
+ * G2-specific shader metadata constraints:
+ *   - PS: no textures/samplers (or exactly 1 texture + <=1 sampler + 4 user SGPRs), SPI_BARYC_CNTL ==
+ *     0x00020000, n_buffers <= 1, user_sgprs != 1.
  *   - VS: n_buffers <= 1, user_sgprs != 1, vs_param_exports > 0 requires user_sgprs >= 6.
+ * When NVMTL_RENDER_G2_AIR_NIR=1, compilation is routed through the direct Graphics ABI v2 loader bridge
+ * (bypassing any test hook); any refusal fails closed to the existing G2/RADV fallback path.
  * Returns 0 on success, -1 on fail-closed refusal (increments g2_compile_attempts/rejects). */
 int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
                                           nvmtl_g1_runtime_compiled_shader *out);

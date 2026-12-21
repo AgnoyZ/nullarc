@@ -35,7 +35,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "nvmtl_log_failure.h"
 #include "nvmtl_native_phx_transport.h"
 #include "nvmtl_native_iosurface_vmidb.h"
 #include "nvmtl_native_render_g1_runtime.h"
@@ -1120,6 +1122,74 @@ static void test_live_shadow_diff_coordinator(void)
     free(ref_orig);
 }
 
+static void test_shadow_diff_default_log_sink(void)
+{
+    /* The release syslog filter must keep structured shadow-diff pass/mismatch lines. */
+    CHECK(nvmtl_log_failure("shadow-diff[g2]: status=exact roi=0,0+64x64 pixels=4096") == 1,
+          "release log filter keeps shadow-diff[g2] exact summary");
+    CHECK(nvmtl_log_failure("shadow-diff[g1]: status=mismatch mismatched=1 max_delta=17") == 1,
+          "release log filter keeps shadow-diff[g1] mismatch summary");
+    CHECK(nvmtl_log_failure("fps: 120.00 over 2.0 s (240 frames)") == 0,
+          "release log filter still drops ordinary fps lines");
+
+    const uint32_t w = 4u, h = 2u, pitch = 256u;
+    const size_t bytes = (size_t)pitch * (size_t)h;
+    uint8_t *buf = (uint8_t *)calloc(1u, bytes);
+    if (!buf) { CHECK(0, "default-sink buffer alloc"); return; }
+
+    mock_live_diff_ctx mctx = { buf, buf, w, h, pitch, bytes, NVMTL_G1_DIFF_FMT_RGBA8, 0, 0, 0 };
+    nvmtl_g1_shadow_diff_live_ops lops = { mld_wait, mld_readback, mld_cleanup, &mctx };
+    nvmtl_g1_shadow_diff_result res;
+    nvmtl_g1_shadow_diff_skip_reason skip = NVMTL_G1_DIFF_SKIP_NONE;
+
+    /* No sink registered: the coordinator must still emit the structured line (stderr default sink). */
+    nvmtl_g1_shadow_diff_set_log_sink(NULL, NULL);
+    nvmtl_g1_shadow_diff_set_max_logs(16u);
+    nvmtl_g1_shadow_diff_configure("1", "1", 1);
+
+    FILE *tmp = tmpfile();
+    if (!tmp) {
+        CHECK(0, "default-sink tmpfile");
+        nvmtl_g1_shadow_diff_configure(NULL, NULL, 1);
+        free(buf);
+        return;
+    }
+    fflush(stderr);
+    const int saved_fd = dup(fileno(stderr));
+    if (saved_fd >= 0) (void)dup2(fileno(tmp), fileno(stderr));
+    const int rc = nvmtl_g1_shadow_diff_run_live(&lops, NVMTL_G1_DIFF_BACKEND_G2, &res, &skip);
+    fflush(stderr);
+    if (saved_fd >= 0) {
+        (void)dup2(saved_fd, fileno(stderr));
+        close(saved_fd);
+    }
+    CHECK(rc == 1 && res.exact_match == 1 && skip == NVMTL_G1_DIFF_SKIP_NONE,
+          "default sink path still compares exact");
+    rewind(tmp);
+    char line[512];
+    const size_t got = fread(line, 1u, sizeof line - 1u, tmp);
+    line[got] = '\0';
+    fclose(tmp);
+    CHECK(strstr(line, "shadow-diff[g2]: status=exact") != NULL,
+          "no-sink coordinator emits structured shadow-diff[g2] line to stderr");
+    CHECK(strstr(line, "exact=") != NULL && strstr(line, "mismatched=0") != NULL,
+          "default sink line carries exact/mismatch summary");
+
+    /* Canonical formatter used by probes/tests. */
+    char canon[384];
+    const size_t cn = nvmtl_g1_shadow_diff_format_live_line(NVMTL_G1_DIFF_BACKEND_G2, &res, canon, sizeof canon);
+    CHECK(cn > 0u && strncmp(canon, "shadow-diff[g2]: status=exact", 29) == 0,
+          "format_live_line emits canonical shadow-diff[g2] summary");
+    char tiny[8];
+    CHECK(nvmtl_g1_shadow_diff_format_live_line(NVMTL_G1_DIFF_BACKEND_G1, &res, tiny, sizeof tiny) == sizeof tiny - 1u &&
+          tiny[sizeof tiny - 1u] == '\0',
+          "format_live_line truncates cleanly into a tiny buffer");
+
+    nvmtl_g1_shadow_diff_set_log_sink(NULL, NULL);
+    nvmtl_g1_shadow_diff_configure(NULL, NULL, 1);
+    free(buf);
+}
+
 int main(void)
 {
     test_selector23_import_and_g1_capture();
@@ -1127,6 +1197,7 @@ int main(void)
     test_cache_eviction_and_fail_closed();
     test_multithread_contention();
     test_live_shadow_diff_coordinator();
+    test_shadow_diff_default_log_sink();
     printf("test_native_iosurface_vmidb_shadowdiff: passed=%d failed=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

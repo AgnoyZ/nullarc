@@ -686,6 +686,61 @@ static void test_graphics_selection_and_fail_closed_defaults(void)
     clear_env();
 }
 
+static void test_g2_air_nir_selection_and_fail_closed(void)
+{
+    /* Wave 9A W9-NATIVE: pure G2 bridge selector is exact "1" only. */
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_selected(NULL), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_selected(""), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_selected("0"), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_selected("yes"), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_selected(" 1"), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_selected("10"), 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_selected("1"), 1u);
+
+    nvmtl_air_nir_graphics_opts gopts;
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_VERTEX;
+    gopts.wave_size = 32u;
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_telemetry t;
+    char err[256];
+
+    /* NVMTL_RENDER_G2_AIR_NIR=1 alone selects the loader (NVMTL_AIR_GRAPHICS_COMPILER stays unset). */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+    setenv("NVMTL_RENDER_G2_AIR_NIR", "1", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-g2-bridge-missing.dylib", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_g2_air_nir_enabled(), 1u);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2("define void @v() { ret void }", &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+    CHECK(r.isa == NULL);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_attempts, 1u);
+    CHECK_EQ_U64(t.graphics_abi_unavailable, 1u);
+    CHECK_EQ_U64(t.dlopen_failures, 1u);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* Both gates unset: the G2 entry point returns NOT_SELECTED without any dlopen/telemetry. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+    unsetenv("NVMTL_RENDER_G2_AIR_NIR");
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2("define void @v() { ret void }", &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_NOT_SELECTED);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_attempts, 0u);
+    CHECK_EQ_U64(t.dlopen_failures, 0u);
+    nvmtl_air_nir_graphics_result_free(&r);
+    clear_env();
+}
+
 static void test_texture_desc_table_pm4(void)
 {
     /* Direct layout with 1 buffer (USER_DATA[0:1]) + Set-0 T#/S# desc table (USER_DATA[2:3]): user_sgpr 4. */
@@ -1540,6 +1595,7 @@ static int unit_main(void)
     test_texture_desc_table_validation();
     test_texture2d_array_layout_slot_validation();
     test_graphics_selection_and_fail_closed_defaults();
+    test_g2_air_nir_selection_and_fail_closed();
     test_phase15_selection_rules();
     test_phase15_fc_metal_marshaling();
     test_phase15_opt_in_unblocks_and_unsupported_stays_closed();

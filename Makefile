@@ -2842,6 +2842,16 @@ test-native-render-g2-runtime: $(TEST_BIN_DIR)/test_native_render_g2_runtime
 test-metal-native-render-g2-probe:
 	python3 -B tests/test_metal_native_render_g2_probe.py
 	@echo "test-metal-native-render-g2-probe: OK (offline Metal API 3D probe source/compile/offline tests, 0 GPU submissions)"
+
+# Wave 9A W9-NATIVE (Item 227): opt-in NVMTL_RENDER_G2_AIR_NIR=1 bridge from the Stage 3 AIR -> NIR Graphics
+# ABI v2 dylib into the Native Render G2 runtime, structured shadow-diff[g2] telemetry, and the headless vs
+# windowed CAMetalLayer present contract. Strictly offline: ASan/UBSan C suites + source/contract checks.
+.PHONY: check-wave9a-g2-air-nir test-wave9a-g2-air-nir
+check-wave9a-g2-air-nir:
+	python3 -B tests/test_wave9a_g2_air_nir.py
+	@echo "check-wave9a-g2-air-nir: OK (G2 AIR->NIR bridge, shadow-diff sink & present contract, offline)"
+
+test-wave9a-g2-air-nir: check-wave9a-g2-air-nir
 # ---- End Native Render G2a Runtime Opt-In Wiring ----
 
 # ---- Native Render G2 (Item 161): GFX11 IP_GFX 3D Render Pass + Standalone 3D Probe (offline only) ----

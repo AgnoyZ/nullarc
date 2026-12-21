@@ -66,7 +66,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 8A / W8-N2 (Item 218: G2 IOSurface VMID-B lease retention
 # across async commit flight in nvmtl_vk.c); the descriptor refresh patch still
 # applies cleanly with zero context drift.
-BASELINE_SHA256 = "69e324544fa2f1d1180e803da8e598a6942cd4ddd19404f53ddefd5d24a3c9df"
+# Re-pinned for Wave 9A / W9-NATIVE (Item 227: structured shadow-diff[g2] log sink
+# stderr mirror in nvmtl_vk.c); the descriptor refresh patch still applies cleanly
+# with zero context drift.
+BASELINE_SHA256 = "3d51a259c1afa1aea1f8b286641ef7862a3fe89be83116c70d2b4edc01346438"
 
 
 def function(text, signature):

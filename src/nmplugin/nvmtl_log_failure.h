@@ -34,6 +34,9 @@ static inline int nvmtl_log_failure(const char *text)
                     strstr(text, "hang_diag:") || strstr(text, "disabling backend") ||
                     /* A PR28 timeout leaves publication unconfirmed, but its message has no generic error keyword. */
                     strstr(text, "surface commit wait: deadline expired") ||
+                    /* Structured shadow-diff telemetry (NVMTL_RENDER_SHADOW_DIFF=1) must never be dropped from
+                     * release syslog just because a passing scene has no "FAIL"/"unsupported" keyword. */
+                    strstr(text, "shadow-diff[") ||
                     /* a draw the plugin dropped leaves the window blank or garbled with nothing else in the log
                      * (GTX 16 Terminal text on 2.2.0 was framebuffer fetch draws dropped this way) */
                     strstr(text, "draw is skipped") || strstr(text, "draw skipped") ||

@@ -155,6 +155,7 @@ typedef struct {
 #define NVMTL_PRESENT_REJECT_BAD_ARG               (1u << 18)
 #define NVMTL_PRESENT_REJECT_NATIVE_GATE_OFF       (1u << 19) /* NVMTL_RENDER_PRESENT != "1": RADV present path */
 #define NVMTL_PRESENT_REJECT_MISSING_FENCE         (1u << 20) /* native present requires a valid 64-bit fence witness */
+#define NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE     (1u << 21) /* headless CAMetalLayer: native present never eligible */
 
 typedef enum {
     NVMTL_PRESENT_OK = 0,
@@ -264,6 +265,7 @@ typedef struct {
     uint64_t bad_fence;
     uint64_t fence_wait_failed;
     uint64_t state_errors;
+    uint64_t headless_rejects; /* headless CAMetalLayer drawable: native present refused, RADV fallback */
 } nvmtl_present_native_stats;
 
 void nvmtl_present_native_stats_reset(void);
@@ -291,6 +293,38 @@ typedef struct {
 /* Pre-submit validation: returns 1 when native present fence-sync is eligible (gate ON + valid
  * linear IOSurface drawable), 0 to fall back cleanly to RADV. Never mutates the tracker. */
 int nvmtl_present_native_prepare(const nvmtl_present_desc *desc, uint32_t *reject_mask_out);
+
+/* ---- Wave 9A W9-NATIVE: headless vs windowed CAMetalLayer drawable present contract ---------------------------- */
+
+typedef enum {
+    NVMTL_PRESENT_DRAWABLE_HEADLESS = 0, /* no WindowServer drawable/window attached: RADV present only */
+    NVMTL_PRESENT_DRAWABLE_WINDOWED = 1, /* attached to a WindowServer CAMetalLayer drawable */
+} nvmtl_present_drawable_kind;
+
+typedef struct {
+    nvmtl_present_drawable_kind kind;
+    int                         native_eligible; /* 1 iff windowed + gate ON + valid linear desc + fence */
+    uint32_t                    reject_mask;     /* exact NVMTL_PRESENT_REJECT_* reason when not eligible */
+    const char                 *contract;        /* "windowed_native" | "windowed_radv_fallback" | "headless_radv_fallback" */
+} nvmtl_present_drawable_verdict;
+
+/* Pure classifier (no getenv, no global telemetry mutation). A headless CAMetalLayer drawable is NEVER eligible
+ * for native present, even if a descriptor happens to look valid: the verdict's reject_mask always includes
+ * NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE. A windowed drawable is eligible only when the gate is ON, the linear
+ * IOSurface descriptor validates, and the 64-bit fence witness is present. Returns 1 when native eligible. */
+int nvmtl_present_drawable_contract(int window_attached, const nvmtl_present_desc *desc,
+                                    uint64_t fence_va, uint64_t fence_seq, int gate_on,
+                                    nvmtl_present_drawable_verdict *out);
+
+/* Window-attached wrapper: when window_attached is non-zero this is exactly nvmtl_present_native_execute();
+ * when zero the headless contract is enforced and the call always returns a clean RADV fallback (native_used=0,
+ * reject_mask containing HEADLESS_DRAWABLE) with zero wait/present side effects. */
+nvmtl_present_status nvmtl_present_native_execute_ex(nvmtl_present_tracker *tracker,
+                                                      const nvmtl_present_desc *desc,
+                                                      uint64_t fence_va, uint64_t fence_seq,
+                                                      int depth_active, int window_attached,
+                                                      const nvmtl_present_native_ops *ops,
+                                                      nvmtl_present_native_result *out);
 
 /* Full native present handoff: gate + descriptor validation -> ACQUIRE -> RENDERING ->
  * validated Present flush epilogue (fence witness) -> wait native GPU fence -> PRESENTED ->
