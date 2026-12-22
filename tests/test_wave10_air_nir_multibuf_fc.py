@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "nmplugin"
 POC = ROOT / "tools" / "stage3_air_nir_poc"
 FIXTURES = ROOT / "tests" / "fixtures" / "stage3_air_nir"
+LEGACY_FIXTURES = ROOT / "tests" / "fixtures" / "stage3_air"
 MAKEFILE = ROOT / "Makefile"
 OFFLINE_CI = ROOT / "tools" / "nullarc_offline_ci.py"
 BUILD_SH = SRC / "build.sh"
@@ -52,8 +53,18 @@ OBJ_M = SRC / "NVMTLObjects.m"
 LOADER_TEST_C = ROOT / "tests" / "test_air_nir_loader.c"
 LOADER_BIN = ROOT / "build" / "tests" / "test_air_nir_loader"
 PREBUILT_DYLIB = POC / "libnullarc_air_nir.dylib"
+LIVE_DYLIB = Path("/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib")
+ENV_DYLIB = os.environ.get("NVMTL_AIR_NIR_DYLIB", "")
 MESA_DIR = os.environ.get("MESA_DIR", "")
 MESA_BUILD = os.environ.get("MESA_BUILD", "")
+
+
+def fixture_path(name: str) -> Path:
+    for base in (FIXTURES, LEGACY_FIXTURES):
+        cand = base / name
+        if cand.is_file():
+            return cand
+    return FIXTURES / name
 
 EXPECTED_SYMBOLS = {
     "_nullarc_air_nir_abi_version",
@@ -187,12 +198,35 @@ def maybe_build_dylib():
 
 
 def available_dylib():
+    if ENV_DYLIB and Path(ENV_DYLIB).is_file():
+        return Path(ENV_DYLIB)
     fresh = maybe_build_dylib()
     if fresh:
         return fresh
     if PREBUILT_DYLIB.is_file():
         return PREBUILT_DYLIB
+    if LIVE_DYLIB.is_file():
+        return LIVE_DYLIB
     return None
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.abspath(str(a)) == os.path.abspath(str(b))
+
+
+def dylib_is_w11_candidate(dylib: Path) -> bool:
+    if os.environ.get("NVMTL_TEST_REQUIRE_W11_DYLIB") == "1":
+        return True
+    if LIVE_DYLIB.is_file() and _same_path(dylib, LIVE_DYLIB):
+        return False
+    if ENV_DYLIB and Path(ENV_DYLIB).is_file() and _same_path(dylib, Path(ENV_DYLIB)):
+        return True
+    if MESA_DIR and MESA_BUILD:
+        return True
+    return False
 
 
 class Wave10ContractTests(unittest.TestCase):
@@ -255,6 +289,22 @@ class Wave10ContractTests(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "36")
         self.assertTrue(DOC.is_file())
+        # Wave 11 W11-NM3: all Wave 10 + Wave 11 MIT fixtures exist and air_nir_frontend.c
+        # gates ps_uses_frag_coord on !m->is_arg_unused.
+        for fname in (
+            "compute_fc_scale_bias.ll",
+            "gfx_vs_multibuf_scalar.ll",
+            "gfx_ps_multibuf_scalar_dualtex_fc.ll",
+            "gfx_ps_argtable_8buf.ll",
+            "gfx_ps_unused_position.ll",
+            "gfx_ps_unused_position_tex0buf.ll",
+        ):
+            fp = fixture_path(fname)
+            self.assertTrue(fp.is_file(), f"missing fixture {fp}")
+            self.assertIn("SPDX-License-Identifier: MIT", read(fp), fname)
+        fe = read(POC / "air_nir_frontend.c")
+        self.assertIn("if (!m->is_arg_unused)", fe)
+        self.assertIn("sh->ps_uses_frag_coord = true;", fe)
 
     def test_dylib_exact_six_symbols_three_system_deps(self):
         dylib = available_dylib()
@@ -287,7 +337,7 @@ class Wave10ContractTests(unittest.TestCase):
         env = {"NVMTL_AIR_GRAPHICS_COMPILER": "nir", "NVMTL_AIR_NIR_DYLIB": str(dylib),
                "NVMTL_AIR_NIR_CACHE": "0"}
 
-        r = run_loader(["--compile-graphics", str(FIXTURES / "gfx_vs_multibuf_scalar.ll"),
+        r = run_loader(["--compile-graphics", str(fixture_path("gfx_vs_multibuf_scalar.ll")),
                         "vertex", "--dump-isa"], env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st, tel, isa = parse_gfx(r.stdout)
@@ -299,7 +349,7 @@ class Wave10ContractTests(unittest.TestCase):
         self.assertEqual(st["n_textures"], "0", st)
         self.assertTrue(isa and isa[-1] == 0xBFB00000, isa[-3:] if isa else isa)
 
-        r = run_loader(["--compile-graphics", str(FIXTURES / "gfx_ps_multibuf_scalar_dualtex_fc.ll"),
+        r = run_loader(["--compile-graphics", str(fixture_path("gfx_ps_multibuf_scalar_dualtex_fc.ll")),
                         "fragment", "--allow-textures", "--dump-isa",
                         "--fc-metal=0:3:2.5,1:53:1"],
                        dict(env, NVMTL_AIR_COMPILER_PHASE15="1"))
@@ -314,7 +364,7 @@ class Wave10ContractTests(unittest.TestCase):
         self.assertEqual(st["n_samplers"], "2", st)
         self.assertTrue(isa and isa[-1] == 0xBFB00000, isa[-3:] if isa else isa)
 
-        r = run_loader(["--compile-graphics", str(FIXTURES / "gfx_ps_argtable_8buf.ll"),
+        r = run_loader(["--compile-graphics", str(fixture_path("gfx_ps_argtable_8buf.ll")),
                         "fragment", "--dump-isa"], env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st, tel, isa = parse_gfx(r.stdout)
@@ -326,6 +376,31 @@ class Wave10ContractTests(unittest.TestCase):
         self.assertEqual(st["arg_buffer_bytes"], "72", st)
         self.assertTrue(isa and isa[-1] == 0xBFB00000)
 
+        if dylib_is_w11_candidate(dylib):
+            r = run_loader(["--compile-graphics", str(fixture_path("gfx_ps_unused_position.ll")),
+                            "fragment", "--dump-isa"], env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            st, _, isa = parse_gfx(r.stdout)
+            self.assertEqual(st["rc"], "0", st)
+            self.assertEqual(st["baryc"], "0x00020000", st)
+            self.assertEqual(st["ps_in_ena"], "0x00000002", st)
+            self.assertEqual(st["n_buffers"], "0", st)
+            self.assertTrue(isa and isa[-1] == 0xBFB00000)
+
+            r = run_loader(["--compile-graphics", str(fixture_path("gfx_ps_unused_position_tex0buf.ll")),
+                            "fragment", "--allow-textures", "--dump-isa"], env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            st, _, isa = parse_gfx(r.stdout)
+            self.assertEqual(st["rc"], "0", st)
+            self.assertEqual(st["baryc"], "0x00020000", st)
+            self.assertEqual(st["ps_in_ena"], "0x00000002", st)
+            self.assertEqual(st["n_buffers"], "0", st)
+            self.assertEqual(st["desc_sgpr"], "0x0", st)
+            self.assertEqual(st["user_sgprs"], "2", st)
+            self.assertEqual(st["n_textures"], "1", st)
+            self.assertEqual(st["n_samplers"], "1", st)
+            self.assertTrue(isa and isa[-1] == 0xBFB00000)
+
     def test_function_constant_isa_separation(self):
         dylib = available_dylib()
         if dylib is None:
@@ -336,9 +411,9 @@ class Wave10ContractTests(unittest.TestCase):
                 "NVMTL_AIR_NIR_DYLIB": str(dylib), "NVMTL_AIR_NIR_CACHE": "0",
                 "NVMTL_AIR_COMPILER_FC": "1"}
 
-        r1 = run_loader(["--compile-graphics", str(FIXTURES / "gfx_ps_multibuf_scalar_dualtex_fc.ll"),
+        r1 = run_loader(["--compile-graphics", str(fixture_path("gfx_ps_multibuf_scalar_dualtex_fc.ll")),
                          "fragment", "--allow-textures", "--dump-isa", "--fc-metal=0:3:0.25,1:53:0"], genv)
-        r2 = run_loader(["--compile-graphics", str(FIXTURES / "gfx_ps_multibuf_scalar_dualtex_fc.ll"),
+        r2 = run_loader(["--compile-graphics", str(fixture_path("gfx_ps_multibuf_scalar_dualtex_fc.ll")),
                          "fragment", "--allow-textures", "--dump-isa", "--fc-metal=0:3:0.75,1:53:1"], genv)
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
@@ -348,9 +423,9 @@ class Wave10ContractTests(unittest.TestCase):
         self.assertTrue(isa2 and isa2[-1] == 0xBFB00000)
         self.assertNotEqual(isa1, isa2, "different PS FC values must compile to distinct GFX11 ISA")
 
-        c1 = run_loader(["--compile", str(FIXTURES / "compute_fc_scale_bias.ll"), "16", "16", "1",
+        c1 = run_loader(["--compile", str(fixture_path("compute_fc_scale_bias.ll")), "16", "16", "1",
                          "--dump-isa", "--fc-metal=0:53:1,1:3:2.5"], cenv)
-        c2 = run_loader(["--compile", str(FIXTURES / "compute_fc_scale_bias.ll"), "16", "16", "1",
+        c2 = run_loader(["--compile", str(fixture_path("compute_fc_scale_bias.ll")), "16", "16", "1",
                          "--dump-isa", "--fc-metal=0:53:1,1:3:-1.5"], cenv)
         self.assertEqual(c1.returncode, 0, c1.stdout + c1.stderr)
         self.assertEqual(c2.returncode, 0, c2.stdout + c2.stderr)
@@ -392,7 +467,7 @@ class Wave10ContractTests(unittest.TestCase):
             self.skipTest("no libnullarc_air_nir.dylib available")
         cenv = {"NVMTL_COMPUTE_BACKEND": "native", "NVMTL_AIR_COMPILER": "nir",
                 "NVMTL_AIR_NIR_DYLIB": str(dylib), "NVMTL_AIR_COMPILER_FC": "1"}
-        self._cache_sequence(["--compile", str(FIXTURES / "compute_fc_scale_bias.ll"), "16", "16", "1"], cenv)
+        self._cache_sequence(["--compile", str(fixture_path("compute_fc_scale_bias.ll")), "16", "16", "1"], cenv)
 
     def test_graphics_persistent_cache_separation(self):
         dylib = available_dylib()
@@ -400,7 +475,7 @@ class Wave10ContractTests(unittest.TestCase):
             self.skipTest("no libnullarc_air_nir.dylib available")
         genv = {"NVMTL_AIR_GRAPHICS_COMPILER": "nir", "NVMTL_AIR_NIR_DYLIB": str(dylib),
                 "NVMTL_AIR_COMPILER_PHASE15": "1"}
-        args = ["--compile-graphics", str(FIXTURES / "gfx_ps_multibuf_scalar_dualtex_fc.ll"),
+        args = ["--compile-graphics", str(fixture_path("gfx_ps_multibuf_scalar_dualtex_fc.ll")),
                 "fragment", "--allow-textures"]
         with tempfile.TemporaryDirectory() as td:
             cache_dir = Path(td) / "isa-cache"

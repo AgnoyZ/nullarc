@@ -80,6 +80,10 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   uint64_t _resid;
   NSUInteger _usage;
   NVMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR;
+  /* Wave 11 W11-NM3: opt-in 64 KiB-aligned VMID-B backing for G2 depth/stencil (Z + optional split S8)
+   * and 4x MSAA color textures. Allocated ONLY when NVMTL_RENDER_G2=1 (default NULL; zero RADV impact). */
+  void *_g2NativeBuf; uint64_t _g2NativeSize; uint32_t _g2NativePitch;
+  void *_g2StencilNativeBuf; uint64_t _g2StencilNativeSize;
 }
 - (nvk_image *)nvi;
 - (void *)nvview;

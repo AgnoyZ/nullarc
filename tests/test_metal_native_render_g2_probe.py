@@ -112,6 +112,16 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn("IOSurfaceLock", src)
         self.assertIn("run_scene_iosurface_vbo", src)
         self.assertIn("run_scene_iosurface_load", src)
+        self.assertIn("make_premul_pipeline", src)
+        self.assertIn("make_stage_in_pipeline", src)
+        self.assertIn("run_scene_multi_pipeline_state", src)
+        self.assertIn("run_scene_vertex_descriptor_stage_in", src)
+        self.assertIn("MTLVertexFormatFloat3", src)
+        self.assertIn("MTLVertexFormatUChar4", src)
+        self.assertIn("MTLVertexStepFunctionPerVertex", src)
+        self.assertIn("MTLBlendFactorOneMinusSourceAlpha", src)
+        self.assertIn("scenes=12 checks=13", src)
+        self.assertIn("NVMTL_RENDER_G2_LOG", src)
         self.assertIn("fragment float4 g2_textured_fs", src)
         self.assertIn("texture2d<float> tex [[texture(0)]]", src)
         self.assertIn("sampler samp [[sampler(0)]]", src)
@@ -208,6 +218,12 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertLess(device_call, main_def)
         self.assertLess(main_def, ack_gate)
         self.assertLess(ack_gate, main_live_call)
+        # Wave 11 W11-NM3: multi_pipeline_state and vertex_descriptor_stage_in wired into live_main().
+        live_body = src[live_def:main_def]
+        self.assertIn("run_scene_multi_pipeline_state(", live_body)
+        self.assertIn("run_scene_vertex_descriptor_stage_in(", live_body)
+        self.assertIn("make_premul_pipeline(", live_body)
+        self.assertIn("make_stage_in_pipeline(", live_body)
 
         # No live driver/system mutation paths or commands in the probe.
         for token in (

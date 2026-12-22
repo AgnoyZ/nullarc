@@ -293,6 +293,9 @@ int nvmtl_g1_runtime_compile_graphics_air_direct(const char *air, uint32_t stage
                                                  int allow_g2_air_nir,
                                                  nvmtl_g1_runtime_compiled_shader *out);
 
+/* Thread-local diagnostic for the most recent G1/direct Graphics ABI v2 compile failure (never NULL, "" if none). */
+const char *nvmtl_g1_runtime_last_compile_error(void);
+
 /* ---- GFX11 Hardware Invariant Validators ------------------------------------------------------------------------ */
 
 /* SPI_PS_INPUT_ENA/ADDR Mesa invariant (PERSP/LINEAR/STIPPLE non-zero; POS_W requires PERSP). */

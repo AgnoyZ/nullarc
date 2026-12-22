@@ -585,13 +585,39 @@ static int g1_rt_convert_graphics_result(const nullarc_air_nir_graphics_result_t
     return 0;
 }
 
+/* Thread-local diagnostic populated by g1_rt_loader_compile() / g1_rt_compile_impl() so callers
+ * (including G2 refusal telemetry/logging) never lose the underlying Graphics ABI v2 loader error. */
+static _Thread_local char g1_rt_tls_compile_err[NULLARC_AIR_NIR_DIAG_MAX];
+
+const char *nvmtl_g1_runtime_last_compile_error(void)
+{
+    return g1_rt_tls_compile_err;
+}
+
+static void g1_rt_set_compile_err(const char *fmt, ...)
+{
+    if (!fmt) {
+        g1_rt_tls_compile_err[0] = '\0';
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g1_rt_tls_compile_err, sizeof g1_rt_tls_compile_err, fmt, ap);
+    va_end(ap);
+    g1_rt_tls_compile_err[sizeof g1_rt_tls_compile_err - 1u] = '\0';
+}
+
 /* Loader-backed Graphics ABI v2 compile (never invokes the injectable test hook). When allow_g2_air_nir is
  * non-zero, uses the Wave 9A G2 bridge entry point, which admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to
  * NVMTL_AIR_GRAPHICS_COMPILER=nir. Both paths fail closed on any refusal. */
 static int g1_rt_loader_compile(const char *air, uint32_t stage, int allow_textures, int allow_g2_air_nir,
                                 nvmtl_g1_runtime_compiled_shader *out)
 {
-    if (!air || !out) return -1;
+    g1_rt_tls_compile_err[0] = '\0';
+    if (!air || !out) {
+        g1_rt_set_compile_err("null AIR or output pointer");
+        return -1;
+    }
     memset(out, 0, sizeof *out);
 
     nvmtl_air_nir_graphics_opts opts;
@@ -608,12 +634,18 @@ static int g1_rt_loader_compile(const char *air, uint32_t stage, int allow_textu
                        ? nvmtl_air_nir_compile_graphics_g2(air, &opts, &res, err, sizeof err)
                        : nvmtl_air_nir_compile_graphics(air, &opts, &res, err, sizeof err);
     if (rc != NULLARC_AIR_NIR_OK || res.reason != NULLARC_AIR_NIR_GFX_REASON_OK) {
+        const char *detail = err[0] ? err : (res.diagnostic[0] ? res.diagnostic : "");
+        if (detail[0])
+            g1_rt_set_compile_err("loader rc=%d reason=%u: %s", rc, res.reason, detail);
+        else
+            g1_rt_set_compile_err("loader rc=%d reason=%u", rc, res.reason);
         nvmtl_air_nir_graphics_result_free(&res);
         return -1;
     }
     const int conv = g1_rt_convert_graphics_result(&res, stage, out);
     nvmtl_air_nir_graphics_result_free(&res);
     if (conv != 0) {
+        g1_rt_set_compile_err("graphics compile result conversion failed");
         nvmtl_g1_runtime_compiled_shader_free(out);
         return -1;
     }
@@ -633,10 +665,12 @@ static int g1_rt_compile_impl(const char *air, uint32_t stage, int allow_texture
                               int allow_g2_air_nir, int use_hook,
                               nvmtl_g1_runtime_compiled_shader *out)
 {
+    g1_rt_tls_compile_err[0] = '\0';
     (void)__atomic_fetch_add(&g1_rt_st_air_attempts, 1ull, __ATOMIC_RELAXED);
     if (!air || !air[0] || !out ||
         (stage != NULLARC_AIR_NIR_STAGE_VERTEX && stage != NULLARC_AIR_NIR_STAGE_FRAGMENT)) {
         if (out) memset(out, 0, sizeof *out);
+        g1_rt_set_compile_err("invalid stage or empty AIR");
         (void)__atomic_fetch_add(&g1_rt_st_air_fallbacks, 1ull, __ATOMIC_RELAXED);
         return -1;
     }
@@ -654,6 +688,12 @@ static int g1_rt_compile_impl(const char *air, uint32_t stage, int allow_texture
         rc = g1_rt_loader_compile(air, stage, allow_textures, allow_g2_air_nir, out);
     }
     if (rc != 0 || !out->isa || out->isa_bytes == 0u || (out->isa_bytes & 3u) != 0u) {
+        if (g1_rt_tls_compile_err[0] == '\0') {
+            if (rc != 0)
+                g1_rt_set_compile_err("graphics compile hook failed (rc=%d)", rc);
+            else
+                g1_rt_set_compile_err("compiled ISA empty or misaligned (bytes=%u)", out->isa_bytes);
+        }
         nvmtl_g1_runtime_compiled_shader_free(out);
         (void)__atomic_fetch_add(&g1_rt_st_air_fallbacks, 1ull, __ATOMIC_RELAXED);
         return -1;
@@ -665,6 +705,7 @@ static int g1_rt_compile_impl(const char *air, uint32_t stage, int allow_texture
                         ? nvmtl_g1_runtime_validate_vs(out, &verr)
                         : nvmtl_g1_runtime_validate_ps(out, &verr);
     if (vok != 0) {
+        g1_rt_set_compile_err("%s", verr ? verr : "GFX11 shader invariant failed");
         nvmtl_g1_runtime_compiled_shader_free(out);
         (void)__atomic_fetch_add(&g1_rt_st_air_fallbacks, 1ull, __ATOMIC_RELAXED);
         return -1;
@@ -732,7 +773,11 @@ int nvmtl_g1_runtime_validate_vs(const nvmtl_g1_runtime_compiled_shader *vs, con
     }
     const uint32_t first = g1_rt_rd32(vs->isa);
     const uint32_t last = g1_rt_rd32(vs->isa + (vs->isa_bytes - 4u));
-    if (first != NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0) {
+    /* Classic NGG-VS (no [[stage_in]] vertex inputs, <=1 buffer BDA, 0 scalars) starts with the
+     * s_mov_b32 ring_offsets prefix (0xBE8E010C). Multi-buffer / [[stage_in]] VS layouts place
+     * the attribute ring or vertex-input table differently and ACO emits a different prologue. */
+    const int classic_ngg = (vs->num_inputs == 0u && vs->n_buffers <= 1u && vs->n_scalars == 0u);
+    if (classic_ngg && first != NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0) {
         if (err) *err = "NGG-VS ISA missing s[0:1] ring_offsets prefix";
         return -1;
     }
