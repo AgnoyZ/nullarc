@@ -1404,6 +1404,22 @@ void nvmtl_native_core_cmdbuf_destroy(nvmtl_native_core_cmdbuf *cb)
     free(cb);
 }
 
+nvmtl_native_core_runtime_status nvmtl_native_core_cmdbuf_set_dependency(
+    nvmtl_native_core_cmdbuf *cb,
+    nvmtl_native_queue_kind dep_queue,
+    uint64_t dep_seq)
+{
+    nvmtl_native_core_runtime_status st = cmdbuf_check_open(cb);
+    if (st != NVMTL_CORE_RT_OK) return st;
+    if ((unsigned)dep_queue >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT ||
+        dep_queue == cb->queue_kind || dep_seq == 0ull)
+        return NVMTL_CORE_RT_ERR_INVALID;
+    cb->has_dep = 1;
+    cb->dep_queue = dep_queue;
+    cb->dep_seq = dep_seq;
+    return NVMTL_CORE_RT_OK;
+}
+
 nvmtl_native_core_runtime_status nvmtl_native_core_cmdbuf_encode_wait_event(
     nvmtl_native_core_cmdbuf *cb,
     uint32_t event_id,

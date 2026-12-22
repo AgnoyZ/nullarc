@@ -425,6 +425,14 @@ nvmtl_native_core_runtime_status nvmtl_native_core_cmdbuf_encode_emit_pm4_dwords
     const uint32_t *dwords,
     uint32_t count);
 
+/* Wave 14 W14-NM2: declare an explicit host-side cross-queue dependency. The
+ * command buffer is not submitted until `dep_queue` has retired `dep_seq`.
+ * Valid only before end/commit, for a different queue and a non-zero seq. */
+nvmtl_native_core_runtime_status nvmtl_native_core_cmdbuf_set_dependency(
+    nvmtl_native_core_cmdbuf *cb,
+    nvmtl_native_queue_kind dep_queue,
+    uint64_t dep_seq);
+
 /* Finalize recording (validates non-empty PM4 stream and locks against further
  * encoding). */
 nvmtl_native_core_runtime_status nvmtl_native_core_cmdbuf_end(

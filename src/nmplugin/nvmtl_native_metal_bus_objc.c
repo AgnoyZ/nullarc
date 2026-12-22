@@ -549,6 +549,13 @@ typedef struct objc_completion_entry {
     nvmtl_native_bus             *bus;
     nvmtl_native_queue_kind       queue;
     uint64_t                      seq;
+    /* Wave 14 W14-NM2: optional second queue session (Compute + GFX in one
+     * command buffer) tracked to retirement together. */
+    nvmtl_native_bus             *bus2;
+    nvmtl_native_queue_kind       queue2;
+    uint64_t                      seq2;
+    int                           has_second;
+    int                           forced_status; /* 0 = OK; else error status once retired */
     uint64_t                      deadline_ns;
     nvmtl_native_bus_objc_complete_fn fn;
     void                         *user_ctx;
@@ -647,13 +654,30 @@ static void *objc_completion_thread_main(void *arg)
                 nvmtl_native_bus_poll_result pr;
                 memset(&pr, 0, sizeof(pr));
                 const nvmtl_native_bus_status pst = nvmtl_native_bus_poll(e->bus, &pr);
-                if (pst == NVMTL_NATIVE_BUS_ERR_QUARANTINED ||
-                    nvmtl_native_bus_is_quarantined(e->bus)) {
+                int quarantined = (pst == NVMTL_NATIVE_BUS_ERR_QUARANTINED ||
+                                   nvmtl_native_bus_is_quarantined(e->bus));
+                int second_done = 1;
+                if (e->has_second && e->bus2) {
+                    nvmtl_native_bus_poll_result pr2;
+                    memset(&pr2, 0, sizeof(pr2));
+                    const nvmtl_native_bus_status pst2 =
+                        (e->bus2 == e->bus) ? pst : nvmtl_native_bus_poll(e->bus2, &pr2);
+                    if (pst2 == NVMTL_NATIVE_BUS_ERR_QUARANTINED ||
+                        nvmtl_native_bus_is_quarantined(e->bus2))
+                        quarantined = 1;
+                    const nvmtl_native_bus_poll_result *use2 = (e->bus2 == e->bus) ? &pr : &pr2;
+                    second_done = (e->queue2 >= 0 && e->queue2 < NVMTL_NATIVE_QUEUE_COUNT &&
+                                   pst2 == NVMTL_NATIVE_BUS_OK &&
+                                   use2->completed_seq[(uint32_t)e->queue2] >= e->seq2) ? 1 : 0;
+                }
+                const int first_done = (pst == NVMTL_NATIVE_BUS_OK &&
+                                        e->queue >= 0 && e->queue < NVMTL_NATIVE_QUEUE_COUNT &&
+                                        pr.completed_seq[(uint32_t)e->queue] >= e->seq) ? 1 : 0;
+                if (quarantined) {
                     status = (int)NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_QUARANTINED;
-                } else if (pst == NVMTL_NATIVE_BUS_OK &&
-                           e->queue >= 0 && e->queue < NVMTL_NATIVE_QUEUE_COUNT &&
-                           pr.completed_seq[(uint32_t)e->queue] >= e->seq) {
-                    status = (int)NVMTL_NATIVE_BUS_OBJC_STATUS_OK;
+                } else if (first_done && second_done) {
+                    status = e->forced_status ? e->forced_status
+                                              : (int)NVMTL_NATIVE_BUS_OBJC_STATUS_OK;
                 } else if (now >= e->deadline_ns) {
                     status = (int)NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_TIMEOUT;
                 }
@@ -959,6 +983,18 @@ static int objc_completion_thread_list(objc_completion_entry *e)
     return 1;
 }
 
+static void objc_discard_token_sessions_locked(void *token)
+{
+    for (uint32_t i = 0u; i < NVMTL_OBJC_BUS_MAX_SESSIONS; i++) {
+        objc_session *s = &g_objc_sessions[i];
+        if (!s->used || s->token != token) continue;
+        if (s->cb) nvmtl_native_bus_cmdbuf_destroy(s->cb);
+        g_objc_sessions_discarded++;
+        memset(s, 0, sizeof(*s));
+    }
+    objc_poison_remove_locked(token);
+}
+
 int nvmtl_native_bus_objc_session_takeover(nvmtl_native_bus_objc_token token,
                                            nvmtl_native_bus_objc_complete_fn complete,
                                            void *user_ctx)
@@ -975,46 +1011,29 @@ int nvmtl_native_bus_objc_session_takeover(nvmtl_native_bus_objc_token token,
     const int strict = diag.strict_fail_closed ? 1 : 0;
     const int quarantined = diag.quarantined ? 1 : 0;
 
-    objc_session *chosen = NULL;
-    uint32_t n_used = 0u, n_with_ops = 0u;
+    /* Wave 14 W14-NM2: a single Metal command buffer may record a COMPUTE session (CP-DMA blit/events) and a
+     * GFX session (present record) together. Collect at most one healthy session per queue and submit them in
+     * dependency order (COMPUTE first; GFX depends on its submit sequence) with one combined completion. */
+    objc_session *comp = NULL;
+    objc_session *gfx = NULL;
     int incomplete = quarantined ? 1 : 0;
-    nvmtl_native_bus *bus = NULL;
-    nvmtl_native_queue_kind queue = NVMTL_NATIVE_QUEUE_COMPUTE;
-
     pthread_mutex_lock(&g_objc_wire_lock);
     for (uint32_t i = 0u; i < NVMTL_OBJC_BUS_MAX_SESSIONS; i++) {
         objc_session *s = &g_objc_sessions[i];
         if (!s->used || s->token != token) continue;
-        n_used++;
-        if (s->shadow_only || s->ops == 0u || !s->cb) incomplete = 1;
-        else { n_with_ops++; chosen = s; }
-    }
-    if (n_with_ops > 1u) incomplete = 1;
-
-    if (!chosen || n_used == 0u || incomplete) {
-        for (uint32_t i = 0u; i < NVMTL_OBJC_BUS_MAX_SESSIONS; i++) {
-            objc_session *s = &g_objc_sessions[i];
-            if (!s->used || s->token != token) continue;
-            if (s->cb) nvmtl_native_bus_cmdbuf_destroy(s->cb);
-            g_objc_sessions_discarded++;
-            memset(s, 0, sizeof(*s));
+        if (s->shadow_only || s->ops == 0u || !s->cb) { incomplete = 1; continue; }
+        if (s->queue == NVMTL_NATIVE_QUEUE_COMPUTE) {
+            if (comp) incomplete = 1; else comp = s;
+        } else if (s->queue == NVMTL_NATIVE_QUEUE_GFX) {
+            if (gfx) incomplete = 1; else gfx = s;
+        } else {
+            incomplete = 1;
         }
-        objc_poison_remove_locked(token);
-        g_objc_takeover_fallbacks++;
-        pthread_mutex_unlock(&g_objc_wire_lock);
-        return strict ? -1 : 0;
     }
+    if (!comp && !gfx) incomplete = 1;
 
-    bus = chosen->bus;
-    queue = chosen->queue;
-
-    nvmtl_native_bus_decision dec;
-    memset(&dec, 0, sizeof(dec));
-    if (nvmtl_native_bus_cmdbuf_end(chosen->cb, &dec) != NVMTL_NATIVE_BUS_OK) {
-        if (chosen->cb) nvmtl_native_bus_cmdbuf_destroy(chosen->cb);
-        g_objc_sessions_discarded++;
-        memset(chosen, 0, sizeof(*chosen));
-        objc_poison_remove_locked(token);
+    if (incomplete) {
+        objc_discard_token_sessions_locked(token);
         g_objc_takeover_fallbacks++;
         pthread_mutex_unlock(&g_objc_wire_lock);
         return strict ? -1 : 0;
@@ -1022,8 +1041,8 @@ int nvmtl_native_bus_objc_session_takeover(nvmtl_native_bus_objc_token token,
 
     objc_completion_entry *entry = (objc_completion_entry *)calloc(1, sizeof(*entry));
     if (entry) {
-        entry->bus = bus;
-        entry->queue = queue;
+        entry->bus = (comp ? comp->bus : gfx->bus);
+        entry->queue = (comp ? comp->queue : gfx->queue);
         entry->fn = complete;
         entry->user_ctx = user_ctx;
         entry->refs = 2; /* list ref + bus-callback ref */
@@ -1031,41 +1050,123 @@ int nvmtl_native_bus_objc_session_takeover(nvmtl_native_bus_objc_token token,
     }
     if (!entry || !objc_completion_thread_prepare()) {
         if (entry) free(entry);
-        if (chosen->cb) nvmtl_native_bus_cmdbuf_destroy(chosen->cb);
-        g_objc_sessions_discarded++;
-        memset(chosen, 0, sizeof(*chosen));
-        objc_poison_remove_locked(token);
+        objc_discard_token_sessions_locked(token);
         g_objc_takeover_fallbacks++;
         pthread_mutex_unlock(&g_objc_wire_lock);
         return strict ? -1 : 0;
     }
 
-    uint64_t seq = 0ull;
-    const nvmtl_native_bus_status cst = nvmtl_native_bus_cmdbuf_commit(
-        chosen->cb, objc_takeover_bus_cb, entry, &seq, &dec);
+    nvmtl_native_bus_decision dec;
+    memset(&dec, 0, sizeof(dec));
+
+    if (!comp || !gfx) {
+        /* Single healthy session: unchanged W10-NM2 behavior. */
+        objc_session *only = comp ? comp : gfx;
+        uint64_t seq = 0ull;
+        const nvmtl_native_bus_status cst =
+            (nvmtl_native_bus_cmdbuf_end(only->cb, &dec) != NVMTL_NATIVE_BUS_OK)
+                ? NVMTL_NATIVE_BUS_ERR_STATE
+                : nvmtl_native_bus_cmdbuf_commit(only->cb, objc_takeover_bus_cb, entry, &seq, &dec);
+        if (cst != NVMTL_NATIVE_BUS_OK) {
+            free(entry);
+            if (only->cb) nvmtl_native_bus_cmdbuf_destroy(only->cb);
+            g_objc_sessions_discarded++;
+            memset(only, 0, sizeof(*only));
+            objc_poison_remove_locked(token);
+            g_objc_takeover_fallbacks++;
+            pthread_mutex_unlock(&g_objc_wire_lock);
+            return strict ? -1 : 0;
+        }
+        entry->bus = only->bus;
+        entry->queue = only->queue;
+        entry->seq = seq;
+        entry->deadline_ns = objc_completion_now_ns() + NVMTL_OBJC_TAKEOVER_TIMEOUT_NS;
+        nvmtl_native_bus_cmdbuf_destroy(only->cb);
+        g_objc_sessions_committed++;
+        g_objc_takeover_commits++;
+        memset(only, 0, sizeof(*only));
+        objc_poison_remove_locked(token);
+        pthread_mutex_unlock(&g_objc_wire_lock);
+        if (!objc_completion_thread_list(entry)) {
+            objc_completion_invoke(entry, (int)NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_STATE);
+            objc_completion_unref(entry); /* list ref */
+        }
+        return 1;
+    }
+
+    /* Two sessions (COMPUTE + GFX): submit COMPUTE first, then declare the GFX dependency on its sequence. */
+    uint64_t seq_c = 0ull, seq_g = 0ull;
+    nvmtl_native_bus *comp_bus = comp->bus;
+    nvmtl_native_queue_kind comp_q = comp->queue;
+    nvmtl_native_bus_status cst =
+        (nvmtl_native_bus_cmdbuf_end(comp->cb, &dec) != NVMTL_NATIVE_BUS_OK)
+            ? NVMTL_NATIVE_BUS_ERR_STATE
+            : nvmtl_native_bus_cmdbuf_commit(comp->cb, NULL, NULL, &seq_c, &dec);
     if (cst != NVMTL_NATIVE_BUS_OK) {
+        /* COMPUTE was not submitted: destroy both and fall back cleanly. */
         free(entry);
-        if (chosen->cb) nvmtl_native_bus_cmdbuf_destroy(chosen->cb);
-        g_objc_sessions_discarded++;
-        memset(chosen, 0, sizeof(*chosen));
+        nvmtl_native_bus_cmdbuf_destroy(comp->cb);
+        nvmtl_native_bus_cmdbuf_destroy(gfx->cb);
+        g_objc_sessions_discarded += 2u;
+        memset(comp, 0, sizeof(*comp));
+        memset(gfx, 0, sizeof(*gfx));
         objc_poison_remove_locked(token);
         g_objc_takeover_fallbacks++;
         pthread_mutex_unlock(&g_objc_wire_lock);
         return strict ? -1 : 0;
     }
 
-    entry->seq = seq;
+    /* From here COMPUTE is in flight. Never fall back to RADV (that would execute the work twice). */
+    if (nvmtl_native_bus_cmdbuf_set_dependency(gfx->cb, NVMTL_NATIVE_QUEUE_COMPUTE, seq_c, &dec) !=
+        NVMTL_NATIVE_BUS_OK)
+        cst = NVMTL_NATIVE_BUS_ERR_STATE;
+    else if (nvmtl_native_bus_cmdbuf_end(gfx->cb, &dec) != NVMTL_NATIVE_BUS_OK)
+        cst = NVMTL_NATIVE_BUS_ERR_STATE;
+    else
+        cst = nvmtl_native_bus_cmdbuf_commit(gfx->cb, objc_takeover_bus_cb, entry, &seq_g, &dec);
+
+    if (cst == NVMTL_NATIVE_BUS_OK) {
+        entry->bus = gfx->bus;
+        entry->queue = gfx->queue;
+        entry->seq = seq_g;
+        entry->bus2 = comp_bus;
+        entry->queue2 = comp_q;
+        entry->seq2 = seq_c;
+        entry->has_second = 1;
+        entry->deadline_ns = objc_completion_now_ns() + NVMTL_OBJC_TAKEOVER_TIMEOUT_NS;
+        nvmtl_native_bus_cmdbuf_destroy(comp->cb);
+        nvmtl_native_bus_cmdbuf_destroy(gfx->cb);
+        g_objc_sessions_committed += 2u;
+        g_objc_takeover_commits++;
+        memset(comp, 0, sizeof(*comp));
+        memset(gfx, 0, sizeof(*gfx));
+        objc_poison_remove_locked(token);
+        pthread_mutex_unlock(&g_objc_wire_lock);
+        if (!objc_completion_thread_list(entry)) {
+            objc_completion_invoke(entry, (int)NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_STATE);
+            objc_completion_unref(entry); /* list ref */
+        }
+        return 1;
+    }
+
+    /* GFX commit failed after COMPUTE was submitted: track COMPUTE retirement and complete with an error status
+     * so the command buffer fails closed instead of re-running RADV. */
+    entry->bus = comp_bus;
+    entry->queue = comp_q;
+    entry->seq = seq_c;
+    entry->has_second = 0;
+    entry->forced_status = (int)NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_STATE;
+    entry->refs = 1; /* list ref only: no bus callback was registered for this partial submit */
     entry->deadline_ns = objc_completion_now_ns() + NVMTL_OBJC_TAKEOVER_TIMEOUT_NS;
-    nvmtl_native_bus_cmdbuf_destroy(chosen->cb);
+    nvmtl_native_bus_cmdbuf_destroy(comp->cb);
+    if (gfx->cb) nvmtl_native_bus_cmdbuf_destroy(gfx->cb);
     g_objc_sessions_committed++;
     g_objc_takeover_commits++;
-    memset(chosen, 0, sizeof(*chosen));
+    memset(comp, 0, sizeof(*comp));
+    memset(gfx, 0, sizeof(*gfx));
     objc_poison_remove_locked(token);
     pthread_mutex_unlock(&g_objc_wire_lock);
-
     if (!objc_completion_thread_list(entry)) {
-        /* The poller could not track it (teardown raced the commit). Fail the completion closed; the bus may still
-         * invoke the callback later, but its done latch makes that a no-op. Keep the callback ref alive for it. */
         objc_completion_invoke(entry, (int)NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_STATE);
         objc_completion_unref(entry); /* list ref */
     }

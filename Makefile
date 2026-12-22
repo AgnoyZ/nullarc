@@ -2693,6 +2693,79 @@ test-wave13-nm1: $(TEST_BIN_DIR)/test_native_render_g2_runtime
 	python3 -B tests/test_wave13_nm1_g2_depth_stencil_deep_fix.py
 	@echo "test-wave13-nm1: OK (G2 depth/stencil normal-render DB_RENDER_CONTROL, host plane clear, Mesa register parity)"
 
+# ---- Wave 14 W14-NM2 (Item 250): multi-frame present/resize lifecycle, 4-stage bus E2E & structured telemetry ----
+$(TEST_BIN_DIR)/test_wave14_nm2_present_telemetry: tests/test_wave14_nm2_present_telemetry.c \
+        src/nmplugin/nvmtl_native_optin.h src/nmplugin/nvmtl_app_profile.h \
+        src/nmplugin/nvmtl_native_telemetry.h src/nmplugin/nvmtl_native_telemetry.c \
+        src/nmplugin/nvmtl_present_drawable_pool.h src/nmplugin/nvmtl_present_drawable_pool.c \
+        src/nmplugin/nvmtl_native_present_iosurface.h src/nmplugin/nvmtl_native_present_iosurface.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_present_iosurface.c \
+	    src/nmplugin/nvmtl_present_drawable_pool.c \
+	    src/nmplugin/nvmtl_native_telemetry.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c -lpthread -o $@
+
+$(TEST_BIN_DIR)/test_wave14_nm2_bus_e2e: tests/test_wave14_nm2_bus_e2e.c \
+        src/nmplugin/nvmtl_native_metal_bus.h src/nmplugin/nvmtl_native_metal_bus.c \
+        src/nmplugin/nvmtl_native_metal_bus_objc.h src/nmplugin/nvmtl_native_metal_bus_objc.c \
+        src/nmplugin/nvmtl_native_core_runtime.h src/nmplugin/nvmtl_native_core_runtime.c \
+        src/nmplugin/nvmtl_native_device.h src/nmplugin/nvmtl_native_device.c \
+        src/nmplugin/nvmtl_native_cmdsched.c src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_native_scratch.c src/nmplugin/nvmtl_native_heap.c \
+        src/nmplugin/nvmtl_native_sync.c src/nmplugin/nvmtl_native_blit.c \
+        src/nmplugin/nvmtl_native_argbuf.c src/nmplugin/nvmtl_native_funcconst.c \
+        src/nmplugin/nvmtl_native_render_multipass.c src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2.c src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.c src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.c src/nmplugin/nvmtl_native_render_shadow_diff.c \
+        src/nmplugin/nvmtl_air_nir_loader.c src/nmplugin/nvmtl_air_nir_isa_cache.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.c src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.c src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_native_present_iosurface.c src/nmplugin/nvmtl_native_icb.c \
+        src/nmplugin/nvmtl_native_query.c src/nmplugin/nvmtl_native_phx_transport.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL \
+	    -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_metal_bus.c \
+	    src/nmplugin/nvmtl_native_metal_bus_objc.c \
+	    src/nmplugin/nvmtl_native_phx_transport.c \
+	    src/nmplugin/nvmtl_native_core_runtime.c \
+	    src/nmplugin/nvmtl_native_device.c \
+	    src/nmplugin/nvmtl_native_cmdsched.c \
+	    src/nmplugin/nvmtl_native_isa_cache.c \
+	    src/nmplugin/nvmtl_native_scratch.c \
+	    src/nmplugin/nvmtl_native_heap.c \
+	    src/nmplugin/nvmtl_native_sync.c \
+	    src/nmplugin/nvmtl_native_blit.c \
+	    src/nmplugin/nvmtl_native_argbuf.c \
+	    src/nmplugin/nvmtl_native_funcconst.c \
+	    src/nmplugin/nvmtl_native_render_multipass.c \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_air_nir_isa_cache.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_native_present_iosurface.c \
+	    src/nmplugin/nvmtl_native_icb.c \
+	    src/nmplugin/nvmtl_native_query.c -lm -lpthread -framework IOKit -framework CoreFoundation -o $@
+
+.PHONY: test-wave14-nm2
+test-wave14-nm2: $(TEST_BIN_DIR)/test_wave14_nm2_present_telemetry $(TEST_BIN_DIR)/test_wave14_nm2_bus_e2e
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave14_nm2_present_telemetry
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave14_nm2_bus_e2e
+	python3 -B tests/test_wave14_nm2_multiframe_present_e2e.py
+	@echo "test-wave14-nm2: OK (100-frame+resize present pool, 4-stage bus E2E ordering, per-app opt-in guard, structured telemetry)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \
@@ -3500,7 +3573,8 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-metal-native-bus-takeover-probe \
 	test-wave12-nm1 \
 	test-wave13-nm2 \
-	test-wave13-nm1
+	test-wave13-nm1 \
+	test-wave14-nm2
 
 .PHONY: test-native-all
 test-native-all:

@@ -26,6 +26,7 @@ void nvlog(const char *fmt, ...);
 #import <CommonCrypto/CommonDigest.h>
 #include "nvmtl_cache_rec.h"
 #include "nvmtl_app_profile.h"
+#include "nvmtl_native_optin.h"
 #include "nvmtl_spv_prewarm.h"
 #ifndef NVMTL_SPV_PREWARM_EXTERNAL
 #include "nvmtl_spv_prewarm.c"
@@ -89,6 +90,58 @@ static int nvmtl_app_profile_read(const char *path, char **out, size_t *out_len)
     return 0;
 }
 
+static void nvmtl_native_optin_apply(const nvmtl_app_profile *p)
+{
+    const char *me = nvmtl_app_identity(getprogname());
+    const char *allow = getenv(NVMTL_NATIVE_OPTIN_ENV_ALLOWLIST);
+    const char *allow_critical = getenv(NVMTL_NATIVE_OPTIN_ENV_ALLOW_CRITICAL);
+    const char *kill = getenv(NVMTL_NATIVE_OPTIN_ENV_KILL);
+    int via_allow = 0, via_profile = 0;
+    const int enabled = nvmtl_native_optin_resolve_ex(me, allow,
+                                                      p ? p->native_optin : NVMTL_RUNTIME_INHERIT,
+                                                      allow_critical, kill, &via_allow, &via_profile);
+    if (!enabled) {
+        if ((allow && allow[0]) && nvmtl_native_optin_critical_process(me))
+            nvlog("native opt-in: refused for critical process %s (set %s=1 for debug override)",
+                  me, NVMTL_NATIVE_OPTIN_ENV_ALLOW_CRITICAL);
+        return;
+    }
+    const char *nc = getenv("NVMTL_NO_NATIVE_COMPUTE");
+    const char *nr = getenv("NVMTL_NO_NATIVE_RENDER");
+    if ((nc && nc[0] == '1' && nc[1] == '\0') || (nr && nr[0] == '1' && nr[1] == '\0')) {
+        nvlog("native opt-in: kill switch active for %s - staying on default RADV", me);
+        return;
+    }
+    /* Per-app opt-in fills only switches the operator has not set: an explicit
+     * environment or nvrm610.conf knob still wins (setenv overwrite=0). */
+    static const struct { const char *key; const char *val; int use_progname; } defaults[] = {
+        { "NVMTL_BACKEND", "native", 0 },
+        { "NVMTL_COMPUTE_BACKEND", "native", 0 },
+        { "NVMTL_COMPUTE_P3", "1", 0 },
+        { "NVMTL_COMPUTE_WAVE_SIZE", "32", 0 },
+        { "NVMTL_BLIT_BACKEND", "native", 0 },
+        { "NVMTL_RENDER_BACKEND", "native", 0 },
+        { "NVMTL_RENDER_ALLOW_PROC", "", 1 },
+        { "NVMTL_RENDER_G2", "1", 0 },
+        { "NVMTL_RENDER_G2_AIR_NIR", "1", 0 },
+        { "NVMTL_AIR_COMPILER", "nir", 0 },
+        { "NVMTL_AIR_GRAPHICS_COMPILER", "nir", 0 },
+        { "NVMTL_RENDER_PRESENT", "1", 0 },
+        { "NVMTL_NATIVE_BUS_TAKEOVER", "1", 0 },
+        { "NVMTL_NATIVE_BUS_PRESENT", "1", 0 },
+    };
+    unsigned applied = 0;
+    for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++) {
+        if (getenv(defaults[i].key) != NULL) continue;
+        const char *val = defaults[i].use_progname ? me : defaults[i].val;
+        if (setenv(defaults[i].key, val, 0) == 0) applied++;
+    }
+    nvlog("native opt-in: enabled for %s via %s%s%s (applied %u default knob(s))", me,
+          via_allow ? "allowlist" : "profile",
+          (via_allow && via_profile) ? "+profile" : "",
+          (kill && kill[0]) ? " (kill env present but not exact 1)" : "", applied);
+}
+
 static void nvmtl_app_profile_init(void)
 {
     nvmtl_profile_default(&gAppProfile);
@@ -97,20 +150,26 @@ static void nvmtl_app_profile_init(void)
     const char *me = nvmtl_app_identity(getprogname());
     char *text = NULL;
     size_t len = 0;
+    int rc = -1;
     if (nvmtl_app_profile_read(path, &text, &len) != 0) {
         /* An absent system file is the ordinary case, not a failure. */
         if (explicitPath || errno != ENOENT)
             nvlog("app profile: cannot use %s: %s - default compile options for %s", path, strerror(errno), me);
         free(text);
+        nvmtl_native_optin_apply(&gAppProfile);
         return;
     }
-    const int rc = nvmtl_profile_parse(text, len, me, &gAppProfile);
+    rc = nvmtl_profile_parse(text, len, me, &gAppProfile);
     free(text);
     if (rc != 0) {
         nvmtl_profile_default(&gAppProfile);
         nvlog("app profile: %s is malformed - default compile options for %s", path, me);
+        nvmtl_native_optin_apply(&gAppProfile);
         return;
     }
+    /* Wave 14 W14-NM2: the per-app native opt-in is evaluated for every
+     * process, including one that matched no profile line (allowlist/env). */
+    nvmtl_native_optin_apply(&gAppProfile);
     if (!gAppProfile.matched) {
         nvlog("app profile: %s has no profile - default compile options, default cache namespace", me);
         return;
