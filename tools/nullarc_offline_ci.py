@@ -828,6 +828,17 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="security-phx-pmf-acpi-guard",
+            group="security",
+            command=("make", "-j1", "test-phx-pmf"),
+            description=(
+                "Item 245 runtime native ACPI PMF guard: PhxPmfCore ASan/UBSan unit suite, "
+                "phx-power-tune resident watch state machine, PM_GFX_MIN and PhxCPPC metadata"
+            ),
+            uses_make=True,
+            timeout_s=420,
+        ),
+        SuiteSpec(
             name="privacy-audit",
             group="security",
             extra_groups=("privacy",),

@@ -193,7 +193,8 @@ class SyntaxTest(unittest.TestCase):
         self.assertIs(plist['KeepAlive'], False)
         self.assertIs(plist['RunAtLoad'], True)
         self.assertEqual(plist['ProgramArguments'],
-                         ['/bin/bash', '/Library/Application Support/Nullarc/phx-power-tune.sh'])
+                         ['/bin/bash', '/Library/Application Support/Nullarc/phx-power-tune.sh',
+                          '--watch'])
 
     def test_shipped_config_matches_the_script_defaults(self):
         config = {}
@@ -207,8 +208,11 @@ class SyntaxTest(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertRegex(script, r'(?m)^' + key + '=' + str(value) + r'$')
         self.assertEqual(sorted(config), sorted([
-            'PM_CG', 'PM_MODE', 'PM_GFX_MAX', 'CPPC_ENABLE', 'CPPC_BOOST', 'CPPC_MIN', 'CPPC_MAX',
-            'CPPC_EPP', 'PHX_SDMA_UNHALT', 'PHX_GFXOFF']))
+            'PM_CG', 'PM_MODE', 'PM_GFX_MIN', 'PM_GFX_MAX', 'CPPC_ENABLE', 'CPPC_BOOST', 'CPPC_MIN',
+            'CPPC_MAX', 'CPPC_EPP', 'PHX_SDMA_UNHALT', 'PHX_GFXOFF', 'PMF_WATCH', 'PMF_POLL_S',
+            'PMF_STAPM_FLOOR_W', 'PMF_THERM_CEIL_C', 'PMF_AC_LIMIT_MW', 'PMF_BATT_LIMIT_MW',
+            'CPPC_BATT_MAX', 'PMF_FALLBACK_CPPC_MAX', 'PMF_HEAL_INTERVAL_S', 'PMF_BACKOFF_S',
+            'PMF_WRITE_GAP_S', 'PMF_RECOVER_W', 'PMF_BACKOFF_W', 'PMF_CONFIRM_SAMPLES']))
 
 
 class TuneTest(unittest.TestCase):

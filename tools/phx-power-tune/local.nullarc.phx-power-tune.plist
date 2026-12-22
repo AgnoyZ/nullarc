@@ -10,6 +10,7 @@
 	<array>
 		<string>/bin/bash</string>
 		<string>/Library/Application Support/Nullarc/phx-power-tune.sh</string>
+		<string>--watch</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
