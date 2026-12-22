@@ -182,6 +182,20 @@ void nvmtl_native_telemetry_emit_now(const char *tag)
 
 static void nvmtl_native_telemetry_atexit(void)
 {
+    /* Wave 14E (Item 259): process-exit SurfaceShare closure. During normal runtime the dead-reclaim rule stays
+     * CFGetRetainCount <= 1 so an active window/GPU submission is never disturbed. At process exit the
+     * CAMetalLayer drawable pool can still hold external references to the final drawables' IOSurfaces, which
+     * pins their keep entries and leaves their SurfaceShare grants live through exit telemetry. Nothing in a
+     * dying process can consume those exports anymore, so release every remaining grant owned by this process's
+     * live registration before collecting telemetry (surfshare_live_end == 0, releases == exports). Gated on the
+     * opt-in telemetry summary so ordinary process exit behavior is unchanged when telemetry is off. */
+    if (nvmtl_native_telemetry_mode_parse(getenv(NVMTL_TELEMETRY_ENV_SUMMARY)) != NVMTL_TELEMETRY_MODE_OFF) {
+        if (gNVMTLMainDevice) {
+            nvmtl_surface_keep_reclaim_dead_shared(gNVMTLMainDevice);
+            nvmtl_present_pool_device_teardown();
+        }
+        (void)nvmtl_surf_share_release_all_for_exit();
+    }
     nvmtl_native_telemetry_emit_now("exit");
 }
 

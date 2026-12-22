@@ -609,6 +609,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W14-NM1 G2 native 4x MSAA resolve, expanded formats + Depth16Unorm, indexed/instanced draws & same-CB RTT",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave14e-shader-pool-reuse-surfshare-exit",
+            group="native-metal",
+            command=("make", "-j1", "test-wave14e"),
+            description="W14E shader ISA registration dedup/reuse (256-slot pool), process-exit SurfaceShare release closure & Case B 6/6 readback",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

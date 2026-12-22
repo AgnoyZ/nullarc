@@ -434,6 +434,67 @@ void testCloseTeardownAndReopenNoDoubleRelease() {
     std::puts("[PASS] teardown close releases all live slots with 0 leaks and 0 double-releases across handle reuse");
 }
 
+// 4b. Wave 14E (Item 259): process-exit release-all closes remaining live bindings (including refs > 0 grants
+// held by the final drawables' keep entries) exactly once, leaves surfshare_live_end == 0, and never double-releases.
+void testExitReleaseAllClosesLiveBindingsOnce() {
+    ensureProviderRegistered();
+    resetNomState();
+    phxtest::FakeSurfShareWorld world;
+    world.setMaxLiveEntries(kKernelShareCap);
+    phxtest::FakeSurfShareTransport *conn = nullptr;
+    phx_ss_client *c = adoptFresh(world, &conn, nullptr);
+
+    nvmtl_surf_share_stats_reset();
+    std::vector<nvmtl_ss_grant> grants;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t sid = 0x5000u + i;
+        assert(nvmtl_surf_share_bind(sid, 0, 1, 640, 360, 2560, 921600ull) == 0);
+        if (i < 2) {
+            nvmtl_ss_grant g{};
+            assert(nvmtl_surf_share_acquire_direct_grant(sid, &g) == 0);
+            grants.push_back(g);
+        }
+    }
+    nvmtl_surf_share_stats before{};
+    nvmtl_surf_share_stats_get(&before);
+    assert(before.exports == 3 && before.releases == 0 && before.live == 3);
+
+    // Normal runtime safety is unchanged: an owned (refs > 0) grant is never released by the unowned-cleanup path.
+    assert(nvmtl_surf_share_release_if_unowned(0x5000u) == -1);
+    assert(world.liveEntryCount() == 3);
+    assert(nvmtl_surf_share_live_count() == 3);
+
+    // Exit teardown releases every live binding exactly once, including refs > 0 and unowned entries.
+    const int callsBefore = conn->calls();
+    assert(nvmtl_surf_share_release_all_for_exit() == 3u);
+    assert(world.liveEntryCount() == 0);
+    assert(nvmtl_surf_share_live_count() == 0);
+    assert(conn->liveBoCount() == 0);
+    assert(conn->releaseCalls() == 3);
+    assert(conn->invalidReleases() == 0);
+    assert(conn->calls() == callsBefore + 3);
+    nvmtl_surf_share_stats after{};
+    nvmtl_surf_share_stats_get(&after);
+    assert(after.exports == 3 && after.releases == 3 && after.live == 0);
+
+    // Idempotent: a second exit call issues zero selector calls.
+    assert(nvmtl_surf_share_release_all_for_exit() == 0u);
+    assert(conn->calls() == callsBefore + 3);
+
+    // Late wrapper destructors see no binding and never double-release.
+    for (const auto &g : grants) assert(nvmtl_surf_share_retire_grant(&g) == -1);
+    assert(conn->invalidReleases() == 0);
+    assert(conn->calls() == callsBefore + 3);
+
+    nvmtl_surf_share_close();
+    assert(conn->releaseCalls() == 3);
+    phx_ss_adopt_process_client(nullptr);
+    phx_ss_close(c);
+    gPhxSsTransportFactory = nullptr;
+    gWorld = nullptr;
+    std::puts("[PASS] process-exit release-all closes remaining live bindings once (live_end=0, 0 double-releases)");
+}
+
 // 5. Process scoping & surface-usage eligibility policy.
 void testProcessAndUsageEligibilityPolicy() {
     // (a) Global nvrm610.conf default (`from_conf_default=1`, `NVMTL_PHX_SURFSHARE=1`):
@@ -568,6 +629,7 @@ int main() {
     testUnownedCleanupAndOwnerProtection();
     testDirectVramGrantLifecycle();
     testCloseTeardownAndReopenNoDoubleRelease();
+    testExitReleaseAllClosesLiveBindingsOnce();
     testProcessAndUsageEligibilityPolicy();
     std::puts("=== all W11-NM1 surf-share lifecycle tests PASSED ===");
     return 0;

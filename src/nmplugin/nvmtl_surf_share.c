@@ -1917,6 +1917,39 @@ int nvmtl_surf_share_import_host(uint32_t surfaceID, const void *base, uint64_t 
     return r;
 }
 
+unsigned nvmtl_surf_share_release_all_for_exit(void)
+{
+    phx_ss_client *release_client = NULL;
+    uint32_t release_bos[NVMTL_SS_MAX_SURFACES];
+    unsigned n_release = 0;
+
+    pthread_mutex_lock(&g_ss_lock);
+    if (g_ss && g_ss_state == 1 && g_ss_connection) {
+        release_client = g_ss;
+        for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++) {
+            const struct nvmtl_ss_binding *b = &g_ss_bindings[i];
+            if (b->surfaceID && b->bo && b->connection == g_ss_connection && b->epoch == g_ss_epoch)
+                release_bos[n_release++] = b->bo;
+        }
+    }
+    /* Clear every cached binding under the lock before releasing so a concurrent/late wrapper destructor can
+     * never find the same grant and double-release it. Stale entries from an older registration are dropped
+     * without a selector call: their connection owns them and the kernel frees them at close. */
+    nvmtl_ss_bindings_invalidate_locked();
+    pthread_mutex_unlock(&g_ss_lock);
+
+    unsigned released = 0;
+    if (release_client) {
+        for (unsigned i = 0; i < n_release; i++) {
+            if (phx_ss_release(release_client, release_bos[i]) == PHX_SS_C_OK) {
+                atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
+                released++;
+            }
+        }
+    }
+    return released;
+}
+
 void nvmtl_surf_share_close(void)
 {
     /* Wait out any in-flight publication or same-connection Hello, snapshot any live bindings owned by THIS
@@ -1957,8 +1990,9 @@ void nvmtl_surf_share_close(void)
     pthread_mutex_unlock(&g_ss_lock);
 
     if (release_client) {
-        for (unsigned i = 0; i < n_release; i++)
-            (void)phx_ss_release(release_client, release_bos[i]);
-            atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
+        for (unsigned i = 0; i < n_release; i++) {
+            if (phx_ss_release(release_client, release_bos[i]) == PHX_SS_C_OK)
+                atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
+        }
     }
 }

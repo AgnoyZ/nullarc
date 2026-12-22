@@ -126,6 +126,13 @@ static uint32_t probe_vertex_stride_bytes(void)
     return (uint32_t)sizeof(ProbeVertex);
 }
 
+/* Case B reads back two frames per drawable size (first and last); `resizes` is the number of transitions, so the
+ * distinct sizes are resizes + 1. Wave 14E (Item 259): fixes the printed denominator from resizes*2+1 (5) to 6. */
+static uint32_t probe_resize_readback_total(uint32_t resizes)
+{
+    return (resizes + 1u) * 2u;
+}
+
 /* ---- Pure contract mirrors (exercised offline by --self-test) ------------------------------------------------ */
 
 static int probe_optin_selected(const char *backend, const char *allow,
@@ -495,6 +502,12 @@ static int run_self_test(void)
         sizeof(ProbeVertex) == 32u)
         passed++;
 
+    /* Wave 14E (Item 259) Case B readback denominator: two readbacks per size across resizes+1 sizes. */
+    checks++;
+    if (probe_resize_readback_total(0u) == 2u &&
+        probe_resize_readback_total(PROBE_RESIZE_COUNT - 1u) == PROBE_RESIZE_COUNT * 2u)
+        passed++;
+
     /* MSL source contract. */
     NSString *src = kProbeShaderSource;
     const char *required[] = {
@@ -835,7 +848,7 @@ static int live_case_b(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
            "resizes=%u frames=%u frames_each=%u readback_ok=%u/%u stale_surfshare_entries_expected=0 "
            "expected_surfshare_live_end=0 teardown_pumped=1 gpu_calls=%u state=%s\n",
            resizes, total_frames, PROBE_RESIZE_FRAMES,
-           readbacks_ok, resizes * 2u + 1u, total_frames,
+           readbacks_ok, probe_resize_readback_total(resizes), total_frames,
            (!fail && resizes == PROBE_RESIZE_COUNT - 1u &&
             total_frames == PROBE_RESIZE_COUNT * PROBE_RESIZE_FRAMES) ? "ok" : "fail");
     return (!fail && resizes == PROBE_RESIZE_COUNT - 1u &&
