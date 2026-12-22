@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include <assert.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "PhxTelemetry.h"
+#include "phx_telemetry_compat.h"
 
 using phx::telemetry::PhxTelemetryTracker;
 using phx::telemetry::clampFallbackNs;
@@ -147,12 +149,126 @@ static void testSmuTelemetryHelpers() {
     assert(effectiveGpuUtilPct(0u, 150u) == 100u);
 }
 
+static void testNativeTelemetryCompat() {
+    using namespace phx::telemetry;
+
+    // Property / sysctl names verified against exelban/stats v3.1.5 reader.swift.
+    assert(strcmp(kInUseSystemMemoryKey, "In use system memory") == 0);
+    assert(strcmp(kIogpuWiredLimitMbSysctl, "iogpu.wired_limit_mb") == 0);
+    assert(strcmp(kAppUsageKey, "AppUsage") == 0);
+    assert(strcmp(kAccumulatedGpuTimeKey, "accumulatedGPUTime") == 0);
+    assert(strcmp(kIOUserClientCreatorKey, "IOUserClientCreator") == 0);
+
+    // iogpu.wired_limit_mb derives from the PhxBringup VRAM total (MiB), with a 4096 fallback and clamp.
+    assert(wiredLimitMbFromVramTotal(0) == 4096u);
+    assert(wiredLimitMbFromVramTotal(1) == 1u);
+    assert(wiredLimitMbFromVramTotal(1ull << 20) == 1u);
+    assert(wiredLimitMbFromVramTotal((1ull << 20) + 1ull) == 2u);
+    assert(wiredLimitMbFromVramTotal(512ull << 20) == 512u);
+    assert(wiredLimitMbFromVramTotal(4ull << 30) == 4096u);
+    assert(wiredLimitMbFromVramTotal((4ull << 30) + 1ull) == 4097u);
+    assert(wiredLimitMbFromVramTotal(1ull << 62) == kMaxWiredLimitMb);
+    assert(wiredLimitMbFromVramTotal(0xFFFFFFFFFFFFFFFFull) == kMaxWiredLimitMb);
+
+    // "In use system memory" is the active VRAM byte count (matches the 4096 MiB ceiling).
+    assert(inUseSystemMemoryBytes(573087744ull) == 573087744ull);
+    assert(inUseSystemMemoryBytes(0ull) == 0ull);
+
+    // accumulatedGPUTime is monotonically non-decreasing across tracker resets / PID reuse.
+    assert(monotonicAccumulatedGpuNs(0ull, 25000000ull) == 25000000ull);
+    assert(monotonicAccumulatedGpuNs(25000000ull, 25000000ull) == 25000000ull);
+    assert(monotonicAccumulatedGpuNs(25000000ull, 0ull) == 25000000ull);
+    assert(monotonicAccumulatedGpuNs(25000000ull, 10000000ull) == 25000000ull);
+    assert(monotonicAccumulatedGpuNs(0xFFFFFFFFFFFFFFF0ull, 5ull) == 0xFFFFFFFFFFFFFFF0ull);
+    assert(monotonicAccumulatedGpuNs(0xFFFFFFFFFFFFFFF0ull, 0xFFFFFFFFFFFFFFFFull) ==
+           0xFFFFFFFFFFFFFFFFull);
+
+    // IOUserClientCreator schema: "pid <pid>, <name>" exactly as Stats parseClient expects.
+    char creator[64];
+    formatUserClientCreator(creator, sizeof(creator), 204, "WindowServer");
+    assert(strcmp(creator, "pid 204, WindowServer") == 0);
+    formatUserClientCreator(creator, sizeof(creator), 42, "");
+    assert(strcmp(creator, "pid 42, unknown") == 0);
+    formatUserClientCreator(creator, sizeof(creator), 42, nullptr);
+    assert(strcmp(creator, "pid 42, unknown") == 0);
+
+    // Stats parseClient: hasPrefix("pid "), split on first comma, trim, pid > 0, non-empty name.
+    assert(strncmp(creator, "pid ", 4) == 0);
+    const char *comma = strchr(creator, ',');
+    assert(comma != nullptr);
+    assert(atoi(creator + 4) == 42);
+    assert(strcmp(comma + 2, "unknown") == 0);
+
+    // Overlong names are bounded to PHX_TELEMETRY_NAME_LEN - 1 bytes.
+    char longName[64];
+    memset(longName, 'a', sizeof(longName) - 1);
+    longName[sizeof(longName) - 1] = '\0';
+    formatUserClientCreator(creator, sizeof(creator), 1234, longName);
+    assert(strlen(creator) == 4 + 4 + 2 + (PHX_TELEMETRY_NAME_LEN - 1));
+
+    // Truncation never overruns or leaves the buffer unterminated.
+    char tiny[8];
+    memset(tiny, 'Z', sizeof(tiny));
+    formatUserClientCreator(tiny, sizeof(tiny), 204, "WindowServer");
+    assert(tiny[sizeof(tiny) - 1] == '\0');
+    assert(strncmp(tiny, "pid 204", 7) == 0);
+
+    // One aggregated AppUsage entry per client keeps Stats' queues.count stable at 1.
+    assert(kAppUsageQueuesPerClient == 1u);
+}
+
+static void testGpuTimeResetAndSaturation() {
+    PhxTelemetryTracker tracker;
+    tracker.reset();
+    for (int32_t pid = 1; pid <= static_cast<int32_t>(PHX_TELEMETRY_MAX_PIDS); ++pid) {
+        assert(tracker.clientOpen(pid, "proc"));
+    }
+    // Table is saturated: a new PID is refused, but an existing PID and the device total still update.
+    assert(!tracker.clientOpen(9999, "overflow"));
+    tracker.addGpuTime(1, 1000000ull, true);
+    const uint64_t totalBefore = tracker.totalGpuBusyNs();
+    tracker.addGpuTime(9999, 5000000ull, true);
+    assert(tracker.totalGpuBusyNs() == totalBefore + 5000000ull);
+
+    PhxGpuTelemetrySnapshot snap{};
+    tracker.snapshot(snap, 1000000000ull, 4ull << 30, 2ull << 30);
+    uint64_t pid1Before = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < snap.pidCount; ++i) {
+        if (snap.pids[i].pid == 1) {
+            pid1Before = snap.pids[i].accumulatedGpuNs;
+            found = true;
+        }
+    }
+    assert(found && pid1Before == 1000000ull);
+
+    // Slot reclaim on close resets the tracker entry; the published value must not move backwards.
+    tracker.clientClose(1);
+    assert(tracker.clientOpen(1, "reused"));
+    tracker.snapshot(snap, 1050000000ull, 4ull << 30, 2ull << 30);
+    uint64_t pid1AfterReset = 0;
+    for (uint32_t i = 0; i < snap.pidCount; ++i) {
+        if (snap.pids[i].pid == 1) {
+            pid1AfterReset = snap.pids[i].accumulatedGpuNs;
+        }
+    }
+    assert(pid1AfterReset == 0ull);
+    assert(phx::telemetry::monotonicAccumulatedGpuNs(pid1Before, pid1AfterReset) == pid1Before);
+
+    // Single-submit sanity cap still rejects absurd durations without moving any accumulator.
+    const uint64_t totalNow = tracker.totalGpuBusyNs();
+    tracker.addGpuTime(1, phx::telemetry::kMaxSingleSubmitNs + 1ull, true);
+    assert(tracker.totalGpuBusyNs() == totalNow);
+}
+
 int main() {
     testTicksToNs();
     testPidLifecycleAndMemory();
     testUtilSlidingWindow();
     testMaxPidsBound();
     testSmuTelemetryHelpers();
+    testNativeTelemetryCompat();
+    testGpuTimeResetAndSaturation();
     printf("test_phx_telemetry: PASS\n");
     return 0;
 }

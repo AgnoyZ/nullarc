@@ -249,13 +249,19 @@ inline float decodeFlt(const uint8_t in[4]) {
 // GPU SMC keys answer SmcNotFound rather than serving frozen readings across sleep/stall.
 constexpr uint32_t kGpuMirrorMaxStaleTicks = 5u;
 
+// GPU die/proximity temperature bounds: 0 C and below are sentinel/unavailable readings (never a
+// plausible GPU die temperature on this APU), and over-range spikes are clamped to the 120 C ceiling
+// rather than forwarded raw into AppleSMC clients (Stats / iStat Menus expect [0, 120] C).
+constexpr int32_t kMaxGpuSaneMilliC = 120000;  // 120.0 C
+
 // Sanitize a GPU die temperature (milli-°C) read from PhxBringup's phx-pm-gfx-temp-mc mirror.
-// Rejects 0 (unpopulated/absent) and values outside [kMinSaneMilliC, kMaxSaneMilliC] rather than
-// clamping invalid sentinel readings into plausible temperatures.
+// Rejects 0 and negative sentinels; clamps over-range readings to kMaxGpuSaneMilliC.
 inline TempSample decodeGpuTempMilliC(int32_t milliC) {
     TempSample s{false, 0};
-    if (milliC <= 0 || milliC < kMinSaneMilliC || milliC > kMaxSaneMilliC)
+    if (milliC <= 0)
         return s;
+    if (milliC > kMaxGpuSaneMilliC)
+        milliC = kMaxGpuSaneMilliC;
     s.valid = true;
     s.milliC = milliC;
     return s;

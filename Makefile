@@ -133,8 +133,8 @@ $(TEST_BIN_DIR)/test_phx_backlight_power: tests/test_phx_backlight_power.cpp src
 $(TEST_BIN_DIR)/test_phx_uma_pool: tests/test_phx_uma_pool.cpp src/phxbringup/PhxUmaPool.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/phxbringup $< -o $@
 
-$(TEST_BIN_DIR)/test_phx_telemetry: tests/test_phx_telemetry.cpp src/phxbringup/PhxTelemetry.h | $(TEST_BIN_DIR)
-	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/phxbringup $< -o $@
+$(TEST_BIN_DIR)/test_phx_telemetry: tests/test_phx_telemetry.cpp src/phxbringup/PhxTelemetry.h src/phxaccel/accel/phx_telemetry_compat.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/phxbringup -Isrc/phxaccel/accel $< -o $@
 
 $(TEST_BIN_DIR)/test_rdna3_discovery_uma: src/amd/rdna3_ip_discovery.cpp src/amd/rdna3_rebar_uma.cpp src/amd/rdna3_chip_profile.cpp tests/test_rdna3_discovery_uma.cpp | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@
@@ -1618,6 +1618,7 @@ test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity $(TEST_BIN_DIR)
 	python3 -B tests/test_phx_frameflow.py
 	python3 -B tests/test_a2_preflight_parse.py
 	python3 -B tests/test_hello_pairing.py
+	python3 -B tests/test_item251_native_telemetry.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
 		echo "Running $$t..."; \

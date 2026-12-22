@@ -846,6 +846,17 @@ def build_suite_catalog() -> List[SuiteSpec]:
             timeout_s=420,
         ),
         SuiteSpec(
+            name="security-native-telemetry",
+            group="security",
+            command=(py, "-B", "tests/test_item251_native_telemetry.py"),
+            description=(
+                "Item 251 native driver telemetry compatibility: PhxAccel PerformanceStatistics "
+                "In use system memory + iogpu.wired_limit_mb + AppUsage/accumulatedGPUTime schema "
+                "and SMCPhxSensor TG0D/TG0P/PCPG registration, 0-wrmsr contract"
+            ),
+            uses_make=False,
+        ),
+        SuiteSpec(
             name="privacy-audit",
             group="security",
             extra_groups=("privacy",),
