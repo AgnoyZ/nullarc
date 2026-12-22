@@ -1622,6 +1622,10 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
       return full_comps == 1 ? lanes[0] : nir_vec(&f->b, lanes, full_comps);
    }
    case AIR_ARG_FRAG_POSITION: {
+      if (m->is_arg_unused) {
+         fail(f->p, "argument '%s' is marked air.arg_unused but the body references it", m->arg_name);
+         return NULL;
+      }
       /* Metal [[position]] in fragment shader -> nir_load_frag_coord (vec4 float). */
       nir_def *fc = nir_load_frag_coord(&f->b);
       unsigned full_comps = air_nir_arg_type_components(m);
@@ -1635,12 +1639,20 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
       return v;
    }
    case AIR_ARG_FRONT_FACING: {
+      if (m->is_arg_unused) {
+         fail(f->p, "argument '%s' is marked air.arg_unused but the body references it", m->arg_name);
+         return NULL;
+      }
       nir_def *ff = nir_load_front_face(&f->b, 1);
       if (bits == 1 || strcmp(m->type_name, "bool") == 0)
          return ff;
       return nir_b2iN(&f->b, ff, bits ? bits : 8);
    }
    case AIR_ARG_SAMPLE_MASK_IN: {
+      if (m->is_arg_unused) {
+         fail(f->p, "argument '%s' is marked air.arg_unused but the body references it", m->arg_name);
+         return NULL;
+      }
       nir_def *mask = nir_load_sample_mask_in(&f->b);
       if (bits == 32 || bits == 0)
          return mask;
@@ -12708,11 +12720,18 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       for (unsigned i = 0; i < sh->num_arg_meta; i++) {
          const air_arg_meta *m = &sh->arg_meta[i];
          if (m->kind == AIR_ARG_FRAG_POSITION) {
-            sh->ps_uses_frag_coord = true;
+            /* Apple's Metal compiler flattens [[stage_in]] structs containing [[position]] into an
+             * air.position argument even when the fragment shader never reads it, tagging the node with
+             * !"air.arg_unused". Do not enable POS_*_FLOAT_ENA or force POS_FLOAT_LOCATION=CENTER
+             * (SPI_BARYC_CNTL=0) when the builtin input is unused. */
+            if (!m->is_arg_unused)
+               sh->ps_uses_frag_coord = true;
          } else if (m->kind == AIR_ARG_FRONT_FACING) {
-            sh->ps_uses_front_face = true;
+            if (!m->is_arg_unused)
+               sh->ps_uses_front_face = true;
          } else if (m->kind == AIR_ARG_SAMPLE_MASK_IN) {
-            sh->ps_uses_sample_mask_in = true;
+            if (!m->is_arg_unused)
+               sh->ps_uses_sample_mask_in = true;
          } else if (m->kind == AIR_ARG_FRAG_INPUT) {
             if (m->varying_idx + 1 > sh->ps_num_interp)
                sh->ps_num_interp = m->varying_idx + 1;

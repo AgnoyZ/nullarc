@@ -25,6 +25,10 @@
  *                            selector-23 import; exercises NVMTL_RENDER_SHADOW_DIFF shadow-diff[g2])
  *   iosurface_textured_load  Wave 8A / W8-N2: textured quad with MTLLoadActionLoad into a linear
  *                            BGRA8Unorm IOSurface-backed render target (shadow-diff LOAD seeding)
+ *   multi_pipeline_state     Wave 11 / W11-NM3: single render pass with mid-pass pipeline switch
+ *                            (opaque -> premul alpha blend) and 2 viewport+scissor state switches
+ *   vertex_descriptor_stage_in Wave 11 / W11-NM3: interleaved 16B MTLVertexDescriptor (float3 pos
+ *                            + uchar4 color) feeding g2_stage_in_vs [[stage_in]] + g2_premul_fs
  *
  * The probe is strictly offline-first:
  *   --help / --dry-run / --self-test / --validate-source exit 0 without calling
@@ -110,6 +114,13 @@ typedef struct {
     float c0[4];
     float c1[4];
 } G2Vertex;
+
+/* 16-byte interleaved vertex layout for vertex_descriptor_stage_in (float3 pos + uchar4 color). */
+typedef struct {
+    float   pos[3];
+    uint8_t color[4];
+} G2StageInVertex;
+_Static_assert(sizeof(G2StageInVertex) == 16u, "G2StageInVertex must be 16 bytes");
 
 static NSString *const kProbeShaderSource =
     @"#include <metal_stdlib>\n"
@@ -227,13 +238,13 @@ static void print_env_summary(void)
 {
     printf("env: NVMTL_RENDER_BACKEND=%s NVMTL_RENDER_ALLOW_PROC=%s NVMTL_NO_NATIVE_RENDER=%s "
            "NVMTL_RENDER_G2=%s NVMTL_RENDER_G2_ENABLE=%s NVMTL_AIR_GRAPHICS_COMPILER=%s "
-           "NVMTL_RENDER_G2_AIR_NIR=%s "
+           "NVMTL_RENDER_G2_AIR_NIR=%s NVMTL_RENDER_G2_LOG=%s "
            "NVMTL_RENDER_SHADOW_DIFF=%s NVMTL_RENDER_SHADOW_DIFF_TOL=%s "
            "NVMTL_RENDER_PRESENT=%s render_mode=%s\n",
            env_or_unset("NVMTL_RENDER_BACKEND"), env_or_unset("NVMTL_RENDER_ALLOW_PROC"),
            env_or_unset("NVMTL_NO_NATIVE_RENDER"), env_or_unset("NVMTL_RENDER_G2"),
            env_or_unset("NVMTL_RENDER_G2_ENABLE"), env_or_unset("NVMTL_AIR_GRAPHICS_COMPILER"),
-           env_or_unset("NVMTL_RENDER_G2_AIR_NIR"),
+           env_or_unset("NVMTL_RENDER_G2_AIR_NIR"), env_or_unset("NVMTL_RENDER_G2_LOG"),
            env_or_unset("NVMTL_RENDER_SHADOW_DIFF"),
            env_or_unset("NVMTL_RENDER_SHADOW_DIFF_TOL"),
            env_or_unset("NVMTL_RENDER_PRESENT"),
@@ -987,6 +998,56 @@ static id<MTLRenderPipelineState> make_msaa_pipeline(id<MTLDevice> device,
     return [device newRenderPipelineStateWithDescriptor:pd error:err];
 }
 
+static id<MTLRenderPipelineState> make_premul_pipeline(id<MTLDevice> device,
+                                                       id<MTLFunction> vs, id<MTLFunction> fs,
+                                                       MTLPixelFormat fmt0,
+                                                       NSString *label, NSError **err)
+{
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.label = label;
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.vertexDescriptor = nil;
+    pd.rasterSampleCount = 1;
+    pd.colorAttachments[0].pixelFormat = fmt0;
+    pd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    return [device newRenderPipelineStateWithDescriptor:pd error:err];
+}
+
+static id<MTLRenderPipelineState> make_stage_in_pipeline(id<MTLDevice> device,
+                                                         id<MTLFunction> vs, id<MTLFunction> fs,
+                                                         MTLPixelFormat fmt0,
+                                                         NSString *label, NSError **err)
+{
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    vd.attributes[0].format = MTLVertexFormatFloat3;
+    vd.attributes[0].offset = 0u;
+    vd.attributes[0].bufferIndex = 0u;
+    vd.attributes[1].format = MTLVertexFormatUChar4;
+    vd.attributes[1].offset = 12u;
+    vd.attributes[1].bufferIndex = 0u;
+    vd.layouts[0].stride = sizeof(G2StageInVertex);
+    vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    vd.layouts[0].stepRate = 1u;
+
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.label = label;
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.vertexDescriptor = vd;
+    pd.rasterSampleCount = 1;
+    pd.colorAttachments[0].pixelFormat = fmt0;
+    pd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    return [device newRenderPipelineStateWithDescriptor:pd error:err];
+}
+
 static id<MTLSamplerState> make_probe_sampler(id<MTLDevice> device)
 {
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
@@ -1276,6 +1337,135 @@ static int run_scene_iosurface_load(id<MTLCommandQueue> queue,
     return verify_iosurface(surf, PROBE_SCENE_IOSURFACE_LOAD, kSceneIosurfaceLoad, elapsed);
 }
 
+/* Wave 11 / W11-NM3: single render pass exercising a mid-pass pipeline switch (opaque ->
+ * premultiplied src-over) plus two viewport + scissor state switches (left half, right half).
+ * Draw 0 writes exact (0, 128, 191, 255) everywhere; draws 1 and 2 blend (64/255, 0, 0, 0)
+ * over the left and right halves respectively, yielding exact (64, 128, 191, 255) everywhere. */
+static int run_scene_multi_pipeline_state(id<MTLCommandQueue> queue,
+                                          id<MTLRenderPipelineState> pso_opaque,
+                                          id<MTLRenderPipelineState> pso_premul,
+                                          id<MTLTexture> rt_tex)
+{
+    id<MTLDevice> device = queue.device;
+    const G2Vertex base_tri[3] = {
+        { { -1.0f, -1.0f, 0.0f, 1.0f }, { 0.0f, 128.0f / 255.0f, 191.0f / 255.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } },
+        { {  3.0f, -1.0f, 0.0f, 1.0f }, { 0.0f, 128.0f / 255.0f, 191.0f / 255.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } },
+        { { -1.0f,  3.0f, 0.0f, 1.0f }, { 0.0f, 128.0f / 255.0f, 191.0f / 255.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 1.0f } }
+    };
+    const G2Vertex premul_tri[3] = {
+        { { -1.0f, -1.0f, 0.0f, 1.0f }, { 64.0f / 255.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } },
+        { {  3.0f, -1.0f, 0.0f, 1.0f }, { 64.0f / 255.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } },
+        { { -1.0f,  3.0f, 0.0f, 1.0f }, { 64.0f / 255.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } }
+    };
+    id<MTLBuffer> vb_base = make_vertex_buffer(device, base_tri, 3u);
+    id<MTLBuffer> vb_premul = make_vertex_buffer(device, premul_tri, 3u);
+    if (!vb_base || !vb_premul || !pso_opaque || !pso_premul || !rt_tex) {
+        printf("scene %s: FAIL error=multi_pipeline_setup\n", kSceneMultiPipeline);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneMultiPipeline);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneMultiPipeline);
+        return 4;
+    }
+    const MTLViewport vp_full  = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc_full = { 0, 0, PROBE_DIM, PROBE_DIM };
+    const MTLViewport vp_left  = { 0.0, 0.0, (double)(PROBE_DIM / 2u), (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc_left = { 0, 0, PROBE_DIM / 2u, PROBE_DIM };
+    const MTLViewport vp_right = { (double)(PROBE_DIM / 2u), 0.0, (double)(PROBE_DIM / 2u), (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc_right = { PROBE_DIM / 2u, 0, PROBE_DIM / 2u, PROBE_DIM };
+
+    /* Draw 0: opaque full-screen base pass. */
+    [enc setRenderPipelineState:pso_opaque];
+    [enc setViewport:vp_full];
+    [enc setScissorRect:sc_full];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setTriangleFillMode:MTLTriangleFillModeFill];
+    [enc setVertexBuffer:vb_base offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    /* Draw 1: pipeline switch #1 (premul alpha) + state switch #1 (left viewport/scissor). */
+    [enc setRenderPipelineState:pso_premul];
+    [enc setViewport:vp_left];
+    [enc setScissorRect:sc_left];
+    [enc setVertexBuffer:vb_premul offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    /* Draw 2: state switch #2 (right viewport/scissor) using premul pipeline. */
+    [enc setViewport:vp_right];
+    [enc setScissorRect:sc_right];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneMultiPipeline, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_MULTI_PIPELINE, kSceneMultiPipeline, elapsed);
+}
+
+/* Wave 11 / W11-NM3: interleaved 16-byte MTLVertexDescriptor (float3 pos + uchar4 color)
+ * feeding g2_stage_in_vs [[stage_in]] + g2_premul_fs. */
+static int run_scene_vertex_descriptor_stage_in(id<MTLCommandQueue> queue,
+                                                id<MTLRenderPipelineState> pso_stage_in,
+                                                id<MTLTexture> rt_tex)
+{
+    id<MTLDevice> device = queue.device;
+    const G2StageInVertex verts[3] = {
+        { { -1.0f, -1.0f, 0.0f }, { 64u, 128u, 191u, 255u } },
+        { {  3.0f, -1.0f, 0.0f }, { 64u, 128u, 191u, 255u } },
+        { { -1.0f,  3.0f, 0.0f }, { 64u, 128u, 191u, 255u } }
+    };
+    id<MTLBuffer> vb = alloc_shared_buffer(device, (NSUInteger)sizeof(verts));
+    if (!vb || !vb.contents || !pso_stage_in || !rt_tex) {
+        printf("scene %s: FAIL error=stage_in_setup\n", kSceneVertexDescriptor);
+        return 4;
+    }
+    memcpy(vb.contents, verts, sizeof(verts));
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneVertexDescriptor);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneVertexDescriptor);
+        return 4;
+    }
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setRenderPipelineState:pso_stage_in];
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setTriangleFillMode:MTLTriangleFillModeFill];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2StageInVertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneVertexDescriptor, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_VERTEX_DESCRIPTOR, kSceneVertexDescriptor, elapsed);
+}
+
 static int run_self_test(void)
 {
     int checks = 0, passed = 0;
@@ -1379,7 +1569,7 @@ static int run_validate_source(void)
         }
     }
     if (missing != 0) return 1;
-    printf("metal_native_render_g2_probe: MODE=validate-source gpu_calls=0 state=ok shaders=3 tokens=%zu\n",
+    printf("metal_native_render_g2_probe: MODE=validate-source gpu_calls=0 state=ok shaders=6 tokens=%zu\n",
            sizeof required / sizeof required[0]);
     return 0;
 }
@@ -1408,9 +1598,12 @@ static int live_main(void)
     id<MTLFunction> solid_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kSolidShader]];
     id<MTLFunction> mrt_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kMrtShader]];
     id<MTLFunction> tex_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kTexturedShader]];
-    if (!vs_fn || !solid_fn || !mrt_fn || !tex_fn) {
-        printf("metal_native_render_g2_probe: FAIL error=missing_shader_function vs=%d solid=%d mrt=%d\n",
-               vs_fn ? 1 : 0, solid_fn ? 1 : 0, mrt_fn ? 1 : 0);
+    id<MTLFunction> stage_in_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kStageInShader]];
+    id<MTLFunction> premul_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kPremulShader]];
+    if (!vs_fn || !solid_fn || !mrt_fn || !tex_fn || !stage_in_fn || !premul_fn) {
+        printf("metal_native_render_g2_probe: FAIL error=missing_shader_function vs=%d solid=%d mrt=%d tex=%d stage_in=%d premul=%d\n",
+               vs_fn ? 1 : 0, solid_fn ? 1 : 0, mrt_fn ? 1 : 0, tex_fn ? 1 : 0,
+               stage_in_fn ? 1 : 0, premul_fn ? 1 : 0);
         return 4;
     }
 
@@ -1445,8 +1638,15 @@ static int live_main(void)
     id<MTLRenderPipelineState> pso_msaa4 =
         make_msaa_pipeline(device, vs_fn, solid_fn, 4u, MTLPixelFormatRGBA8Unorm,
                            @"g2_msaa4_rgba8", &err);
+    id<MTLRenderPipelineState> pso_premul_rgba =
+        make_premul_pipeline(device, vs_fn, premul_fn, MTLPixelFormatRGBA8Unorm,
+                             @"g2_premul_rgba8", &err);
+    id<MTLRenderPipelineState> pso_stage_in =
+        make_stage_in_pipeline(device, stage_in_fn, premul_fn, MTLPixelFormatRGBA8Unorm,
+                               @"g2_stage_in_rgba8", &err);
     if (!pso_solid_rgba || !pso_solid_bgra || !pso_solid_depth || !pso_mrt_bg ||
-        !pso_mrt_depth || !pso_solid_d16 || !pso_textured || !pso_textured_bgra || !pso_msaa4) {
+        !pso_mrt_depth || !pso_solid_d16 || !pso_textured || !pso_textured_bgra ||
+        !pso_msaa4 || !pso_premul_rgba || !pso_stage_in) {
         printf("metal_native_render_g2_probe: FAIL error=pipeline_create detail=%s\n",
                err ? err.localizedDescription.UTF8String : "unknown");
         return 4;
@@ -1559,18 +1759,22 @@ static int live_main(void)
     const int rc9 = run_scene_iosurface_vbo(queue, pso_solid_bgra, ios_tex, ios_surf);
     const int rc10 = run_scene_iosurface_load(queue, pso_textured_bgra, probe_sampler, src_tex,
                                               ios_tex, ios_surf);
+    const int rc11 = run_scene_multi_pipeline_state(queue, pso_solid_rgba, pso_premul_rgba, rt_a);
+    const int rc12 = run_scene_vertex_descriptor_stage_in(queue, pso_stage_in, rt_d);
 
     const double total_ms = now_ms() - total_t0;
     CFRelease(ios_surf);
-    const int rc_all[11] = { rc1, rc2a, rc2b, rc3, rc4, rc5, rc6, rc7, rc8, rc9, rc10 };
+    const int rc_all[13] = {
+        rc1, rc2a, rc2b, rc3, rc4, rc5, rc6, rc7, rc8, rc9, rc10, rc11, rc12
+    };
     int passed = 0, setup_failed = 0;
-    for (int i = 0; i < 11; i++) {
+    for (int i = 0; i < 13; i++) {
         if (rc_all[i] == 0) passed++;
         if (rc_all[i] == 4) setup_failed = 1;
     }
-    const int failed_checks = 11 - passed;
-    printf("summary: scenes=10 checks=11 passed=%d failed=%d pixels_each=%u target=%ux%u "
-           "elapsed_ms=%.3f gpu_calls=11\n",
+    const int failed_checks = 13 - passed;
+    printf("summary: scenes=12 checks=13 passed=%d failed=%d pixels_each=%u target=%ux%u "
+           "elapsed_ms=%.3f gpu_calls=13\n",
            passed, failed_checks, PROBE_PIXELS, PROBE_DIM, PROBE_DIM, total_ms);
     if (setup_failed) return 4;
     return failed_checks ? 1 : 0;

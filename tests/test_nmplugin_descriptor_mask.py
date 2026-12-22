@@ -72,7 +72,11 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 10 / W10-NM1 (Item 231: G2 vertex-input/V# aux staging BO in
 # the single-pass G2 commit bridge); the descriptor refresh patch still applies
 # cleanly with zero context drift.
-BASELINE_SHA256 = "91da6517f1e3775e45131c7812976f60bcacf7c29c966c6a1126263cd3bf71a9"
+# Re-pinned for Wave 11 / W11-NM3 (Item 237: opt-in 64 KiB VMID-B surface backing
+# allocator nvmtl_vk_native_buf_create_g2_surface and NVMTL_RENDER_G2_LOG fallback
+# error logging in nvmtl_vk.c); the descriptor refresh patch still applies cleanly
+# with zero context drift.
+BASELINE_SHA256 = "93142a6657c9e1f006e5b0168f28ccc5490c6bfcc485588ff66f76c6de16b56b"
 
 
 def function(text, signature):

@@ -33,6 +33,7 @@
 #include "nvmtl_pm4_gfx11_blit.h"    /* Stage 2 P3/P3B: GFX11 MEC CP-DMA blit PM4 engine, gate & 2D span planner */
 #include "nvmtl_radv_binary.h"       /* Stage 2: the in-process radv_shader_binary_legacy decoder (offline) */
 #include "nvmtl_native_compute.h"    /* Stage 2: per-command-buffer native eligibility and the batched submit */
+#include "nvmtl_native_render_g2_runtime.h" /* Wave 11 W11-NM3: opt-in G2 depth/MSAA VMID-B backing planner */
 #include "nvmtl_native_abi.h"        /* Stage 2B: the compute argument-ABI classifier (push-constant BDA vs metal2vulkan) */
 #include "nvmtl_native_vmid.h"       /* Stage 2B: the VMID A / VMID B isolation contract */
 #include "nvmtl_native_async.h"      /* Stage 2D: the async multi-CB ring, events and completion callbacks */
@@ -993,6 +994,37 @@ static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
     static int said; if (r && !said++) nvlog("drawable texture: the descriptor says isDrawable, the texture answers YES (CoreImage flips for it)");
     return r;
 }
+static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDescriptor *d) {
+    if (!t || !d || !nvmtl_vk_native_render_g2_optin_process()) return;
+    nvmtl_g2_surface_backing_plan plan;
+    const uint32_t sc = (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray)
+                            ? (uint32_t)d.sampleCount : 1u;
+    if (!nvmtl_g2_runtime_plan_surface_backing((uint32_t)d.textureType,
+                                               (uint32_t)d.pixelFormat,
+                                               (uint32_t)d.width,
+                                               (uint32_t)d.height,
+                                               sc,
+                                               (uint32_t)(d.arrayLength ? d.arrayLength : 1u),
+                                               (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1u),
+                                               (uint32_t)(d.depth ? d.depth : 1u),
+                                               &plan) || !plan.eligible)
+        return;
+    void *primary = nvmtl_vk_native_buf_create_g2_surface((size_t)plan.primary_bytes, plan.align_bytes);
+    if (!primary) return;
+    if (plan.has_stencil && plan.secondary_bytes > 0ull) {
+        void *secondary = nvmtl_vk_native_buf_create_g2_surface((size_t)plan.secondary_bytes, plan.align_bytes);
+        if (!secondary) {
+            nvmtl_vk_native_buf_owner_released(primary);
+            return;
+        }
+        t->_g2StencilNativeBuf = secondary;
+        t->_g2StencilNativeSize = plan.secondary_bytes;
+    }
+    t->_g2NativeBuf = primary;
+    t->_g2NativeSize = plan.primary_bytes;
+    t->_g2NativePitch = plan.pitch_bytes;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
     if (nvmtl_vk_init()) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
@@ -1017,6 +1049,7 @@ static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
         if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt,
                                        nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
         t->_usage = d.usage;
+        nvmtl_g2_maybe_attach_surface_backing(t, d);
         nvlog("newTextureWithDescriptor: %lux%lu DEPTH32F type %lu layers %u mips %u -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, t->_i.layers, t->_i.mips, (__bridge void *)t);
         return t;
     }
@@ -1028,6 +1061,7 @@ static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+        nvmtl_g2_maybe_attach_surface_backing(t, d);
     } else
     if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
     nvmtl_alloc_ok();

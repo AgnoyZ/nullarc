@@ -58,6 +58,9 @@ extern "C" {
 /* Wave 9A W9-NATIVE: explicit opt-in for the Stage 3 AIR -> NIR Graphics ABI v2 bridge inside the G2 runtime.
  * Default OFF (unset or any value != exact "1"): the existing Graphics ABI v2 hook path is untouched. */
 #define NVMTL_G2_ENV_AIR_NIR          "NVMTL_RENDER_G2_AIR_NIR"
+/* Wave 11 W11-NM3: opt-in refusal diagnostic log (exact "1" emits structured G2 refusal mask + loader error
+ * string without requiring DYLD_INSERT_LIBRARIES). Default OFF. */
+#define NVMTL_G2_ENV_LOG              "NVMTL_RENDER_G2_LOG"
 
 #define NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS    2u
 #define NVMTL_G2_RUNTIME_MAX_PIPELINES        32u
@@ -135,7 +138,8 @@ extern "C" {
 #define NVMTL_G2_MTL_CLIP_CLIP                0u
 #define NVMTL_G2_MTL_CLIP_CLAMP               1u
 
-/* Raw Metal MTLVertexFormat values supported by Wave 10 W10-NM1 G2 vertex descriptors. */
+/* Raw Metal MTLVertexFormat values supported by Wave 10 W10-NM1 / Wave 11 W11-NM3 G2 vertex descriptors. */
+#define NVMTL_G2_MTL_VFMT_UCHAR4              3u
 #define NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED   9u
 #define NVMTL_G2_MTL_VFMT_USHORT2             13u
 #define NVMTL_G2_MTL_VFMT_FLOAT2              29u
@@ -146,6 +150,13 @@ extern "C" {
 /* Raw Metal MTLVertexStepFunction values. */
 #define NVMTL_G2_MTL_VSTEP_PER_VERTEX         1u
 #define NVMTL_G2_MTL_VSTEP_PER_INSTANCE       2u
+
+/* Raw Metal MTLTextureType values used by the opt-in G2 depth/MSAA surface backing planner. */
+#define NVMTL_G2_MTL_TEX_TYPE_2D              2u
+#define NVMTL_G2_MTL_TEX_TYPE_2D_MULTISAMPLE  4u
+
+/* Maximum per-texture VMID-B backing bytes for opt-in G2 depth/MSAA surfaces (64 MiB). */
+#define NVMTL_G2_SURFACE_BACKING_MAX_BYTES    (64ull * 1024ull * 1024ull)
 
 /* ---- Fail-Closed Fallback Reason Bitmask ------------------------------------------------------------------------ */
 
@@ -278,6 +289,39 @@ int nvmtl_g2_runtime_air_nir_selected(const char *air_nir_env);
 
 /* Evaluate NVMTL_RENDER_G2_AIR_NIR in the current environment. Default OFF (0). Never calls dlopen. */
 int nvmtl_g2_runtime_air_nir_enabled(void);
+
+/* Wave 11 W11-NM3: opt-in G2 refusal diagnostic logging (exact "1" only; default OFF). */
+int nvmtl_g2_runtime_log_selected(const char *log_env);
+int nvmtl_g2_runtime_log_enabled(void);
+typedef void (*nvmtl_g2_runtime_log_fn)(const char *line, void *ctx);
+void nvmtl_g2_runtime_set_log_hook(nvmtl_g2_runtime_log_fn fn, void *ctx);
+
+/* Thread-local diagnostic for the most recent nvmtl_g2_runtime_compile_graphics_air() refusal (never NULL). */
+const char *nvmtl_g2_runtime_last_compile_error(void);
+
+/* Wave 11 W11-NM3: pure-C sizing/eligibility planner for opt-in 64 KiB-aligned VMID-B backing of G2
+ * depth (Depth32Float 1x/4x, split Depth32Float_Stencil8 1x Z+S planes, SW_MODE=24; fail-closed on
+ * Depth16Unorm/Depth24Unorm_Stencil8) and 4x MSAA color textures. Zero allocation, zero Metal/IOKit. */
+typedef struct {
+    int      eligible;        /* 1 iff G2 native VMID-B backing should be allocated */
+    int      is_depth;        /* 1 for D32F / split D32F_S8 depth/stencil, 0 for 4x MSAA color */
+    int      has_stencil;     /* 1 for split D32F_S8 (secondary_bytes > 0) */
+    uint32_t align_bytes;     /* 65536 (64 KiB: required for GFX11 DB SW_64KB_Z_X) */
+    uint32_t sw_mode;         /* 24 (SW_64KB_Z_X) for depth/stencil; 0 (SW_LINEAR) for 4x MSAA color */
+    uint32_t pitch_bytes;     /* 256B-aligned linear row pitch for 4x MSAA color; 0 for tiled DB */
+    uint64_t primary_bytes;   /* Z plane or 4x MSAA color plane size in bytes (64 KiB aligned) */
+    uint64_t secondary_bytes; /* Separate S8 plane size in bytes (64 KiB aligned) for D32F_S8, else 0 */
+} nvmtl_g2_surface_backing_plan;
+
+int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
+                                          uint32_t mtl_pixel_format,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint32_t sample_count,
+                                          uint32_t array_length,
+                                          uint32_t mip_levels,
+                                          uint32_t depth,
+                                          nvmtl_g2_surface_backing_plan *out);
 
 /* Wave 9A W9-NATIVE: explicit GFX11 NGG-VS/PS invariant gate for one compiled shader.
  *   VS: NGG-VS s[0:1] ring_offsets prefix + endpgm + Wave32 + scratch parity + attr-ring layout

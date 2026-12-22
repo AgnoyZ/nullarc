@@ -232,7 +232,8 @@ static inline void nvmtl_resref(id o, int d) {
 @end
 
 static BOOL nvmtl_purge_eligible(NVMTLTexture *t) {
-    return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
+    return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_g2NativeBuf && !t->_g2StencilNativeBuf
+        && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
         && !t->_shareable && !t->_resid && !__atomic_load_n(&t->_nviews, __ATOMIC_ACQUIRE) && t->_i.img && !t->_i.placed
         && t->_i.usage && !t->_i.vpair && t->_i.samples <= 1 && !(t->_i.usage & 0x20u )
         // a swizzled sampling view (MTLTextureDescriptor.swizzle) is made against this VkImage; re-homing the memory
@@ -1329,6 +1330,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
     if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
     if (!_parent && (_hostOn || _hostCopy)) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = _hostCopy = NO; }
+    if (_g2NativeBuf) { nvmtl_vk_native_buf_owner_released(_g2NativeBuf); _g2NativeBuf = NULL; _g2NativeSize = 0; _g2NativePitch = 0; }
+    if (_g2StencilNativeBuf) { nvmtl_vk_native_buf_owner_released(_g2StencilNativeBuf); _g2StencilNativeBuf = NULL; _g2StencilNativeSize = 0; }
     if (_retiredBackings) {   // in-place upgrades: the replaced images/buffers/views die with their owning texture
         for (NVMTLRetiredBacking *old in _retiredBackings) {
             if (old->_img.img) nvmtl_vk_image_destroy(&old->_img);
@@ -3427,21 +3430,33 @@ static void nvmtl_g2_fill_color_att(NVMTLTexture *t,
         out->gpu_va = 0ull; /* resolved fail-closed in nvmtl_g2_runtime_capture_set_color_attachment */
         return;
     }
-    /* Only buffer-backed linear native VMID B surfaces are eligible (views fail closed). */
+    /* Only buffer-backed linear or opt-in G2 4x MSAA VMID-B surfaces are eligible (views fail closed). */
     if (t->_parent || t->_viewParent) return;
     NVMTLBuffer *bb = t->_backBuf;
-    if (!bb || !bb->_nativeBuf || bb->_b.size <= t->_backOff) return;
-    const uint64_t nbva = nvmtl_vk_native_buf_va(bb->_nativeBuf);
-    const uint64_t rem = (uint64_t)(bb->_b.size - t->_backOff);
-    out->native_buf = bb->_nativeBuf;
-    out->native_buf_va = nbva;
-    out->native_buf_size = (uint64_t)bb->_b.size;
-    out->gpu_va = nbva + (uint64_t)t->_backOff;
-    out->vmid_a_va = nvmtl_vk_buffer_address(&bb->_b) + (uint64_t)t->_backOff;
-    out->pitch_bytes = (uint32_t)t->_backBPR;
-    uint64_t span = (uint64_t)out->pitch_bytes * (uint64_t)out->height;
-    if (span == 0ull || span > rem) span = rem;
-    out->vmid_a_bytes = span;
+    if (bb && bb->_nativeBuf && bb->_b.size > t->_backOff) {
+        const uint64_t nbva = nvmtl_vk_native_buf_va(bb->_nativeBuf);
+        const uint64_t rem = (uint64_t)(bb->_b.size - t->_backOff);
+        out->native_buf = bb->_nativeBuf;
+        out->native_buf_va = nbva;
+        out->native_buf_size = (uint64_t)bb->_b.size;
+        out->gpu_va = nbva + (uint64_t)t->_backOff;
+        out->vmid_a_va = nvmtl_vk_buffer_address(&bb->_b) + (uint64_t)t->_backOff;
+        out->pitch_bytes = (uint32_t)t->_backBPR;
+        uint64_t span = (uint64_t)out->pitch_bytes * (uint64_t)out->height;
+        if (span == 0ull || span > rem) span = rem;
+        out->vmid_a_bytes = span;
+    } else if (t->_g2NativeBuf && t->_g2NativeSize > 0ull && t->_g2NativePitch > 0u) {
+        const uint64_t nbva = nvmtl_vk_native_buf_va(t->_g2NativeBuf);
+        out->native_buf = t->_g2NativeBuf;
+        out->native_buf_va = nbva;
+        out->native_buf_size = t->_g2NativeSize;
+        out->gpu_va = nbva;
+        out->vmid_a_va = 0ull;
+        out->vmid_a_bytes = 0ull;
+        out->pitch_bytes = t->_g2NativePitch;
+    } else {
+        return;
+    }
     /* Wave 7C / P10-3b: optional 4x -> 1x resolve target backing (buffer-backed linear only). */
     if (ca.resolveTexture && [(id)ca.resolveTexture isKindOfClass:[NVMTLTexture class]]) {
         NVMTLTexture *rt = (NVMTLTexture *)ca.resolveTexture;
@@ -3475,17 +3490,26 @@ static void nvmtl_g2_fill_depth_plane(NVMTLTexture *t,
     *native_buf = NULL; *native_buf_va = 0ull; *native_buf_size = 0ull;
     if (!t || t->_parent || t->_viewParent) return;
     NVMTLBuffer *bb = t->_backBuf;
-    if (!bb || !bb->_nativeBuf || bb->_b.size <= t->_backOff) return;
-    const uint64_t nbva = nvmtl_vk_native_buf_va(bb->_nativeBuf);
-    const uint64_t rem = (uint64_t)(bb->_b.size - t->_backOff);
-    *native_buf = bb->_nativeBuf;
-    *native_buf_va = nbva;
-    *native_buf_size = (uint64_t)bb->_b.size;
-    *gpu_va = nbva + (uint64_t)t->_backOff;
-    *va_a = nvmtl_vk_buffer_address(&bb->_b) + (uint64_t)t->_backOff;
-    uint64_t span = (uint64_t)t->_backBPR * (uint64_t)[t height];
-    if (span == 0ull || span > rem) span = rem;
-    *va_a_bytes = span;
+    if (bb && bb->_nativeBuf && bb->_b.size > t->_backOff) {
+        const uint64_t nbva = nvmtl_vk_native_buf_va(bb->_nativeBuf);
+        const uint64_t rem = (uint64_t)(bb->_b.size - t->_backOff);
+        *native_buf = bb->_nativeBuf;
+        *native_buf_va = nbva;
+        *native_buf_size = (uint64_t)bb->_b.size;
+        *gpu_va = nbva + (uint64_t)t->_backOff;
+        *va_a = nvmtl_vk_buffer_address(&bb->_b) + (uint64_t)t->_backOff;
+        uint64_t span = (uint64_t)t->_backBPR * (uint64_t)[t height];
+        if (span == 0ull || span > rem) span = rem;
+        *va_a_bytes = span;
+        return;
+    }
+    if (t->_g2NativeBuf && t->_g2NativeSize > 0ull) {
+        const uint64_t nbva = nvmtl_vk_native_buf_va(t->_g2NativeBuf);
+        *native_buf = t->_g2NativeBuf;
+        *native_buf_va = nbva;
+        *native_buf_size = t->_g2NativeSize;
+        *gpu_va = nbva;
+    }
 }
 
 static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
@@ -3564,10 +3588,22 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
                           (st && d.stencilAttachment.resolveTexture != nil)) ? 1 : 0;
         da.stencil_separate = (dt && st && dt != st) ? 1 : 0;
         if (dt && [(id)dt isKindOfClass:[NVMTLTexture class]]) {
-            nvmtl_g2_fill_depth_plane((NVMTLTexture *)dt, &da.z_gpu_va, &da.z_vmid_a_va, &da.z_vmid_a_bytes,
+            NVMTLTexture *dtex = (NVMTLTexture *)dt;
+            nvmtl_g2_fill_depth_plane(dtex, &da.z_gpu_va, &da.z_vmid_a_va, &da.z_vmid_a_bytes,
                                       &da.z_native_buf, &da.z_native_buf_va, &da.z_native_buf_size);
+            /* Wave 11 W11-NM3: when a Metal Depth32Float_Stencil8 texture has split GFX11 Z + S8
+             * VMID-B planes allocated, bind the dedicated 64 KiB-aligned S8 plane cleanly. */
+            if (!da.stencil_separate && dtex->_g2StencilNativeBuf && dtex->_g2StencilNativeSize > 0ull &&
+                (!st || st == dt)) {
+                const uint64_t sva = nvmtl_vk_native_buf_va(dtex->_g2StencilNativeBuf);
+                da.stencil_separate = 1;
+                da.stencil_gpu_va = sva;
+                da.stencil_native_buf = dtex->_g2StencilNativeBuf;
+                da.stencil_native_buf_va = sva;
+                da.stencil_native_buf_size = dtex->_g2StencilNativeSize;
+            }
         }
-        if (da.stencil_separate && st && [(id)st isKindOfClass:[NVMTLTexture class]]) {
+        if (da.stencil_separate && da.stencil_gpu_va == 0ull && st && [(id)st isKindOfClass:[NVMTLTexture class]]) {
             nvmtl_g2_fill_depth_plane((NVMTLTexture *)st, &da.stencil_gpu_va, &da.stencil_vmid_a_va,
                                       &da.stencil_vmid_a_bytes, &da.stencil_native_buf,
                                       &da.stencil_native_buf_va, &da.stencil_native_buf_size);
@@ -4489,6 +4525,12 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_g1_surface_desc gsurf;
         nvmtl_g1_shadow_fill_surface(nt, 0u, 0u, 0, &gsurf);
         nvmtl_g2_runtime_capture_set_frag_texture(_g2Cap, (uint32_t)i, &gsurf);
+        if (fRoot && fRoot->_backBuf && fRoot->_backBuf->_nativeBuf) {
+            nvmtl_g2_runtime_capture_add_native_buf(_g2Cap,
+                                                    fRoot->_backBuf->_nativeBuf,
+                                                    nvmtl_vk_native_buf_va(fRoot->_backBuf->_nativeBuf),
+                                                    (uint64_t)fRoot->_backBuf->_b.size);
+        }
     }
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count

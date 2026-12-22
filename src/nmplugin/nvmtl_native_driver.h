@@ -205,6 +205,11 @@ void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size);
  * Returns NULL when P3 is off, ineligible, or allocation fails. */
 void *nvmtl_vk_native_buf_create_private(void *owner, void *radv_map, size_t size);
 
+/* Wave 11 W11-NM3: allocate a persistent 64 KiB-aligned VMID B BO for an opt-in G2 depth/stencil plane
+ * (Depth32Float / split Depth32Float_Stencil8, SW_64KB_Z_X) or 4x MSAA color attachment ONLY when
+ * nvmtl_vk_native_render_g2_optin_process() == 1. Returns NULL when G2 is off, ineligible, or allocation fails. */
+void *nvmtl_vk_native_buf_create_g2_surface(size_t size, uint32_t align);
+
 /* 1 when the native buffer's VMID A <-> VMID B coherency is intact (always 1 for Shared; for Private,
  * becomes 0 fail-closed if a RADV boundary occurred without a CPU-mappable RADV backing). */
 int nvmtl_vk_native_buf_is_coherent(void *nb);

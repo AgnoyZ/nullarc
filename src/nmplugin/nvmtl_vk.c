@@ -6420,6 +6420,47 @@ void *nvmtl_vk_native_buf_create_private(void *owner, void *radv_map, size_t siz
     return nb;
 }
 
+void *nvmtl_vk_native_buf_create_g2_surface(size_t size, uint32_t align)
+{
+    if (!nvmtl_vk_native_render_g2_optin_process()) return NULL;
+    if (size == 0u || size > (size_t)NVMTL_G2_SURFACE_BACKING_MAX_BYTES) return NULL;
+    if (align < NVMTL_G2_DEPTH_BASE_ALIGN || (align & (align - 1u)) != 0u) return NULL;
+
+    nvmtl_phxn_c *tc = NULL;
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (nvmtl_vk_native_ensure_open()) tc = g_native_phxn;
+    pthread_mutex_unlock(&g_native_drv_lock);
+    if (!tc) return NULL;
+
+    uint32_t h = 0u;
+    uint64_t va = 0ull, got = 0ull;
+    if (!nvmtl_phxn_c_bo_alloc(tc, (uint64_t)size, align, 0u, 0, &h, &va, &got) ||
+        got < (uint64_t)size || va == 0ull || (va & ((uint64_t)align - 1ull)) != 0ull) {
+        if (h) (void)nvmtl_phxn_c_bo_free(tc, h);
+        return NULL;
+    }
+    void *host = nvmtl_phxn_c_bo_cpu_map(tc, h);
+    if (!host) {
+        (void)nvmtl_phxn_c_bo_free(tc, h);
+        return NULL;
+    }
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)calloc(1, sizeof *nb);
+    if (!nb) {
+        (void)nvmtl_phxn_c_bo_free(tc, h);
+        return NULL;
+    }
+    nb->handle = h;
+    nb->va = va;
+    nb->host = host;
+    nb->radv_map = NULL;
+    nb->size = size;
+    nb->is_private = 1;
+    nvmtl_coh_init(&nb->coh);
+    memset(host, 0, size);
+    nvmtl_coh_mark_both_clean(&nb->coh);
+    return nb;
+}
+
 int nvmtl_vk_native_buf_is_coherent(void *p)
 {
     nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
@@ -12605,6 +12646,8 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
         return -1;
     }
     /* Nothing was submitted: free render BOs, release native/lease references, recycle completion context. */
+    if (nvmtl_g2_runtime_log_enabled())
+        nvlog("native render G2: fallback err=%s", nvmtl_g2_runtime_last_error());
     nvmtl_render_io_free_bos(&ioctx);
     nvmtl_g2_bridge_release_refs(done);
     nvmtl_drv_done_ctx_discard(done);
