@@ -4752,6 +4752,113 @@ static void test_async_runtime_validation_and_close(void)
     host_mock_destroy(&m2);
 }
 
+/* ---- Wave 14E (Item 259): content-addressed shader ISA registration pool -------------------------------------- */
+
+static void test_async_register_shader_dedup_and_capacity(void)
+{
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+
+    const uint32_t base_live = host_mock_live(&m);
+    CHECK_EQ_U32(base_live, NVMTL_NATIVE_ASYNC_DEPTH);
+    nvmtl_native_async_stats st0;
+    nvmtl_native_async_stats_get(rt, &st0);
+
+    /* First registration allocates exactly one BO and consumes one slot. */
+    uint32_t isa[8] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+                        0x55555555u, 0x66666666u, 0x77777777u, NVMTL_GFX11_S_ENDPGM };
+    uint64_t va_first = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, isa, 8u, &va_first) == 0);
+    CHECK(va_first != 0ull);
+    CHECK((va_first & (NVMTL_PM4_ISA_ALIGN - 1u)) == 0ull);
+    nvmtl_native_async_stats st1;
+    nvmtl_native_async_stats_get(rt, &st1);
+    CHECK_EQ_U32(st1.bo_allocs, st0.bo_allocs + 1u);
+    CHECK_EQ_U32(st1.shaders_registered, 1u);
+    CHECK_EQ_U32(st1.shader_reuse_hits, 0u);
+    CHECK_EQ_U32(host_mock_live(&m), base_live + 1u);
+
+    /* 200 identical registrations (e.g. 100 frames x VS+PS) reuse the slot: 0 new BOs, identical VA, 0 failures. */
+    for (int i = 0; i < 200; i++) {
+        uint32_t copy[8];
+        memcpy(copy, isa, sizeof copy);   /* different pointer, identical bytes */
+        uint64_t va = 0;
+        CHECK(nvmtl_native_async_register_shader(rt, copy, 8u, &va) == 0);
+        CHECK(va == va_first);
+    }
+    nvmtl_native_async_stats st2;
+    nvmtl_native_async_stats_get(rt, &st2);
+    CHECK_EQ_U32(st2.bo_allocs, st1.bo_allocs);
+    CHECK_EQ_U32(st2.shaders_registered, 1u);
+    CHECK_EQ_U32(st2.shader_reuse_hits, 200u);
+    CHECK_EQ_U32(host_mock_live(&m), base_live + 1u);
+
+    /* Same dword length with one changed word must allocate a distinct slot and never false-hit. */
+    uint32_t isa2[8];
+    memcpy(isa2, isa, sizeof isa2);
+    isa2[0] ^= 1u;
+    uint64_t va2 = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, isa2, 8u, &va2) == 0);
+    CHECK(va2 != 0ull && va2 != va_first);
+
+    /* Different dword length must also be distinct. */
+    uint32_t isa3[10];
+    memset(isa3, 0x33, sizeof isa3);
+    isa3[9] = NVMTL_GFX11_S_ENDPGM;
+    uint64_t va3 = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, isa3, 10u, &va3) == 0);
+    CHECK(va3 != 0ull && va3 != va_first && va3 != va2);
+    nvmtl_native_async_stats st3;
+    nvmtl_native_async_stats_get(rt, &st3);
+    CHECK_EQ_U32(st3.shaders_registered, 3u);
+    CHECK_EQ_U32(host_mock_live(&m), base_live + 3u);
+
+    /* Fill the remaining distinct slots up to NVMTL_NATIVE_ASYNC_MAX_SHADERS. */
+    uint64_t last_va = va3;
+    uint32_t filled = 0;
+    for (uint32_t i = 3u; i < NVMTL_NATIVE_ASYNC_MAX_SHADERS; i++) {
+        uint32_t d[8];
+        memcpy(d, isa, sizeof d);
+        d[0] = 0xA0000000u + i;
+        uint64_t va = 0;
+        CHECK(nvmtl_native_async_register_shader(rt, d, 8u, &va) == 0);
+        CHECK(va != 0ull && va != last_va);
+        last_va = va;
+        filled++;
+    }
+    CHECK_EQ_U32(filled, NVMTL_NATIVE_ASYNC_MAX_SHADERS - 3u);
+    nvmtl_native_async_stats st4;
+    nvmtl_native_async_stats_get(rt, &st4);
+    CHECK_EQ_U32(st4.shaders_registered, NVMTL_NATIVE_ASYNC_MAX_SHADERS);
+    CHECK_EQ_U32(host_mock_live(&m), base_live + NVMTL_NATIVE_ASYNC_MAX_SHADERS);
+
+    /* A genuinely new shader past capacity fails closed cleanly: no BO leak, no slot consumed. */
+    uint32_t extra[8];
+    memcpy(extra, isa, sizeof extra);
+    extra[0] = 0xDEAD0001u;
+    uint64_t va_extra = 0x1234u;
+    CHECK(nvmtl_native_async_register_shader(rt, extra, 8u, &va_extra) == -1);
+    CHECK_EQ_U32((uint32_t)va_extra, 0u);
+    nvmtl_native_async_stats st5;
+    nvmtl_native_async_stats_get(rt, &st5);
+    CHECK_EQ_U32(st5.bo_allocs, st4.bo_allocs);
+    CHECK_EQ_U32(st5.shaders_registered, NVMTL_NATIVE_ASYNC_MAX_SHADERS);
+    CHECK_EQ_U32(host_mock_live(&m), base_live + NVMTL_NATIVE_ASYNC_MAX_SHADERS);
+
+    /* Reuse is checked before capacity, so an already-held ISA still resolves when the pool is full. */
+    uint64_t va_again = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, isa, 8u, &va_again) == 0);
+    CHECK(va_again == va_first);
+
+    /* Close frees every shader BO and its owned ISA copy with no leaks. */
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    host_mock_destroy(&m);
+}
+
 /* ---- Stage 2D: ABI classification of the three real Set-0 kernels + offline encoding + CP walk -------------------- */
 
 static int s2d_find_user_data(const uint32_t *ib, uint32_t n, uint32_t out[NVMTL_PM4_MAX_USER_DATA],
@@ -7968,6 +8075,7 @@ int main(void)
     test_async_runtime_vmid_refusals();
     test_async_runtime_transport_failures();
     test_async_runtime_validation_and_close();
+    test_async_register_shader_dedup_and_capacity();
     test_set0_storage_kernels();
     test_set0_storage_kernels_async_dispatch_offline();
 

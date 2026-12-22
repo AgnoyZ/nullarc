@@ -2772,6 +2772,14 @@ test-wave14-nm2: $(TEST_BIN_DIR)/test_wave14_nm2_present_telemetry $(TEST_BIN_DI
 	python3 -B tests/test_wave14_nm2_multiframe_present_e2e.py
 	@echo "test-wave14-nm2: OK (100-frame+resize present pool, 4-stage bus E2E ordering, per-app opt-in guard, structured telemetry)"
 
+# ---- Wave 14E (Item 259): shader ISA pool dedup/reuse & process-exit SurfaceShare release closure ----
+.PHONY: test-wave14e
+test-wave14e: $(TEST_BIN_DIR)/test_native_compute_backend $(TEST_BIN_DIR)/test_surf_share_lifecycle
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_compute_backend
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_surf_share_lifecycle
+	python3 -B tests/test_wave14e_shader_pool_and_surfshare_exit.py
+	@echo "test-wave14e: OK (shader ISA dedup/reuse + 256-slot pool, process-exit SurfaceShare release closure, Case B 6/6 readback)"
+
 # ---- Wave 14 W14-NM1 (Item 249): G2 4x MSAA resolve, formats+Depth16, indexed/instanced, same-CB RTT ----
 .PHONY: test-wave14-nm1
 test-wave14-nm1: $(TEST_BIN_DIR)/test_native_render_g2_runtime $(TEST_BIN_DIR)/test_native_render_g2 $(TEST_BIN_DIR)/test_native_render_multipass $(TEST_BIN_DIR)/test_native_render_g2_probe

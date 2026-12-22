@@ -248,6 +248,14 @@ void nvmtl_ss_test_clear_registration(uint64_t connection, uint64_t registration
 // RELEASE the bound Bo for one surface (exactly once; the entry is dropped).
 int nvmtl_surf_share_release(uint32_t surfaceID);
 
+/* Wave 14E (Item 259): PROCESS-EXIT teardown only. Releases every SurfaceShare binding owned by this process's
+ * current registration and clears the binding table (live -> 0), returning the number of kernel RELEASE calls that
+ * succeeded. Idempotent: a second call finds no bindings and issues no selector call. Later wrapper destructors
+ * see no binding and never double-release. MUST only be called from the process-exit (atexit) path: during normal
+ * runtime the CFGetRetainCount <= 1 dead-reclaim rule remains the safe policy so active windows/submissions are
+ * never disturbed. */
+unsigned nvmtl_surf_share_release_all_for_exit(void);
+
 // Drop every binding and close the client. The kernel also frees any remaining Shared Bo when the connection closes.
 void nvmtl_surf_share_close(void);
 

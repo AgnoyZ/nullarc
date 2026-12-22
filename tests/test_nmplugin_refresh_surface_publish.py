@@ -25,7 +25,9 @@ BASELINES = {
     # context (host-backed surface-out) is unchanged.
     # Re-pinned for Wave 14D (Item 257): host-backed IOSurface bus present/blit backing, lease pinning and
     # compute-vs-render candidate gating; the refresh patch context (host-backed surface-out) is unchanged.
-    Path("src/nmplugin/NVMTLObjects.m"): "051e54706243950960fd53ced764c1a897dd03bdb0dfed04a117d6d07cf1837b",
+    # Re-pinned for Wave 14E (Item 259): process-exit SurfaceShare release-all before exit telemetry in
+    # nvmtl_native_telemetry_atexit; the refresh patch context (host-backed surface-out) is unchanged.
+    Path("src/nmplugin/NVMTLObjects.m"): "349f3b6fb145a4c079188cd9164dceed89ff14c4d7b080781843e161282618c0",
 }
 
 
