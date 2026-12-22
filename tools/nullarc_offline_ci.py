@@ -846,6 +846,17 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="Repository-wide privacy & IP leak gate (must report 0 violations)",
             uses_make=False,
         ),
+        SuiteSpec(
+            name="nullarc-status-port",
+            group="security",
+            command=("make", "-j1", "test-nullarc-status"),
+            description=(
+                "Item 247 NullArcStatus.app offline port suite (ErhaiStatus BSD-2-Clause-Patent): "
+                "C11/ObjC per-core CPU, GPU VRAM parser, JSON5 profile, localization & popover layout tests"
+            ),
+            uses_make=True,
+            timeout_s=300,
+        ),
         # -------------------------------------------------------------------
         # Item 210 (P13-E): upstream Issue #63/#57 res2/nvlog hardening
         # -------------------------------------------------------------------
