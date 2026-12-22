@@ -346,6 +346,91 @@ struct GpuMirrorFreshness {
     }
 };
 
+// ---- Read-only EC fan RPM (ThinkBook 16 G6+ AHP GZFD.WMAE getter) ------------------------------
+//
+// Live ACPI audit (DSDT + SSDT-1 "CB-01   "):
+//   \_SB.GZFD.WMAE (Arg0, Arg1=0x11, Arg2 buffer) with DEV0=0x04, FEA0=0x03 returns:
+//     TYP0=1 -> \_SB.PCI0.LPC0.EC0.FA1S * 100
+//     TYP0=2 -> \_SB.PCI0.LPC0.EC0.FA2S * 100
+//   FA1S/FA2S are 8-bit fields in EC0's SystemMemory OperationRegion CCMM (0xFC7E0400) at offsets
+//   0x104 and 0x12B, in units of 100 RPM. The Arg1=0x11 branch only reads those fields; it performs
+//   no EC writes and never calls the mutating ERCD/ERWT/EIDW/ERCD mailbox paths. VFAN._FST is a
+//   static placeholder (FANL -> 0/2500/3500/4500) and is intentionally not used.
+constexpr uint32_t kFanWmiGetFeature = 0x11u;
+constexpr uint8_t kFanWmiDeviceFan = 0x04u;
+constexpr uint8_t kFanWmiFeatureSpeed = 0x03u;
+constexpr uint8_t kFanWmiTypeFan1 = 1u;
+constexpr uint8_t kFanWmiTypeFan2 = 2u;
+
+constexpr uint32_t kFanRpmMax = 10000u;        // sane ceiling (8-bit FAxS * 100 can reach 25500)
+constexpr uint32_t kFanRawSentinelRpm = 0xFF00u;  // 0xFF * 100: EC absent/invalid sentinel
+constexpr uint32_t kFanRpmSentinel16 = 0xFFFFu;
+
+struct FanRpmSample {
+    bool valid;
+    uint32_t rpm;
+};
+
+// Sanitize the integer returned by GZFD.WMAE (already FAxS * 100 RPM). Rejects the 0xFF00 (0xFF*100)
+// and 0xFFFF/0xFFFFFFFF error sentinels instead of clamping them into a plausible-looking fan speed;
+// clamps any remaining over-range value to [0, 10000] RPM.
+inline FanRpmSample decodeFanRpm(uint32_t rawRpm) {
+    FanRpmSample s{false, 0};
+    if (rawRpm == kFanRawSentinelRpm || rawRpm == kFanRpmSentinel16 || rawRpm == 0xFFFFFFFFu)
+        return s;
+    if (rawRpm > kFanRpmMax)
+        rawRpm = kFanRpmMax;
+    s.valid = true;
+    s.rpm = rawRpm;
+    return s;
+}
+
+// Build the 4-byte WMAE Arg2 buffer: CreateWordField(Arg2, 0, TYP0) + byte 2 FEA0 + byte 3 DEV0.
+inline void encodeFanWmiRequest(uint8_t type, uint8_t out[4]) {
+    out[0] = type;
+    out[1] = 0u;
+    out[2] = kFanWmiFeatureSpeed;
+    out[3] = kFanWmiDeviceFan;
+}
+
+// AppleSMC fpe2: unsigned 14.2 fixed point, big-endian on the wire (raw = rpm << 2).
+// Stats v3.1.5 SMC.swift decodes it as (bytes[0] << 6) + (bytes[1] >> 2).
+inline void encodeFpe2(uint32_t rpm, uint8_t out[2]) {
+    if (rpm > kFanRpmMax)
+        rpm = kFanRpmMax;
+    const uint32_t raw = rpm << 2;
+    out[0] = static_cast<uint8_t>((raw >> 8) & 0xFFu);
+    out[1] = static_cast<uint8_t>(raw & 0xFFu);
+}
+
+inline uint32_t decodeFpe2(const uint8_t in[2]) {
+    const uint32_t raw = (static_cast<uint32_t>(in[0]) << 8) | in[1];
+    return raw >> 2;
+}
+
+// {fds 16-byte FanTypeDescStruct: type/zone/location/rsvd + 12-byte space-padded name.
+// Stats v3.1.5 getStringValue() reads bytes 4..15 and trims whitespace.
+constexpr uint8_t kFanDescTypePwmTach = 0u;
+constexpr uint8_t kFanDescZone = 1u;
+constexpr uint8_t kFanDescLocationLeftMidRear = 0x0Cu;
+constexpr uint8_t kFanDescLocationRightMidRear = 0x0Eu;
+constexpr uint32_t kFanDescSize = 16u;
+constexpr uint32_t kFanDescNameLen = 12u;
+
+inline void encodeFanDesc(uint8_t out[kFanDescSize], const char *name, uint8_t location) {
+    out[0] = kFanDescTypePwmTach;
+    out[1] = kFanDescZone;
+    out[2] = location;
+    out[3] = 0u;
+    uint32_t i = 0;
+    if (name) {
+        for (; i < kFanDescNameLen && name[i] != '\0'; i++)
+            out[4 + i] = static_cast<uint8_t>(name[i]);
+    }
+    for (; i < kFanDescNameLen; i++)
+        out[4 + i] = static_cast<uint8_t>(' ');
+}
+
 }  // namespace phxsmc
 
 #endif  // PHX_SMC_MATH_H

@@ -80,7 +80,7 @@ mkdir -p "$OUT/SMCPhxSensor.kext/Contents/MacOS" "$OUT/obj"
 # -Werror on our unit: a warning here is a defect. The Lilu/VirtualSMC headers are opted out of
 # sign-conversion/shadow/unused-parameter/mismatched-tags through the pragmas at the top of the file.
 FLAGS="-arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -mkernel -nostdinc -I$K -I$LSDK -I$VSDK
-  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DPRODUCT_NAME=SMCPhxSensor -DMODULE_VERSION=1.1.0
+  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DPRODUCT_NAME=SMCPhxSensor -DMODULE_VERSION=1.2.0
   -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -fno-strict-aliasing -O2 -g0"
 
 echo "CC  SMCPhxSensor.cpp"
@@ -111,7 +111,8 @@ if nm -u "$BIN" | grep -q '_kmod_info$'; then
 fi
 
 # A missing OSUBundleLibraries entry means the kext never loads even though the link succeeds.
-for lib in as.vit9696.Lilu as.vit9696.VirtualSMC com.apple.iokit.IOPCIFamily \
+for lib in as.vit9696.Lilu as.vit9696.VirtualSMC com.apple.iokit.IOACPIFamily \
+           com.apple.iokit.IOPCIFamily \
            com.apple.kpi.bsd com.apple.kpi.dsep com.apple.kpi.iokit \
            com.apple.kpi.libkern com.apple.kpi.mach com.apple.kpi.unsupported; do
   esc=$(printf '%s' "$lib" | sed 's/\./\\./g')
