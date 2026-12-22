@@ -158,6 +158,8 @@ static void testProbeAndOptInDefaults() {
     CHECK(c.dytcVerRaw() == 0x0503u, "probe stores raw DYTC version/caps");
     CHECK(c.dytcStatusRaw() == 0x000100D2u, "probe stores raw DYTC status");
     CHECK(c.dytcMode() == 0x000100D2u, "probe stores decoded status");
+    CHECK(c.statusCacheValid() && c.statusCacheFresh(), "probe populates a fresh DYTC status cache");
+    CHECK(c.statusFetchedMs() == f.now, "probe records the status fetch timestamp");
     CHECK(c.applies() == 0 && c.errors() == 0 && c.rejected() == 0, "probe performs no write action");
     CHECK(!c.hasWritten() && !c.disarmed(), "probe leaves write state clean");
 
@@ -165,9 +167,84 @@ static void testProbeAndOptInDefaults() {
     f.dytcOk = false;
     CHECK(c.refreshStatus() == kErrEIO, "refreshStatus failure returns EIO");
     CHECK(c.errors() == 1 && c.lastErr() == kErrEIO, "refreshStatus failure counted");
+    CHECK(!c.statusCacheValid(), "failed refresh invalidates the status cache");
     f.dytcOk = true;
     CHECK(c.refreshStatus() == 0 && c.errors() == 1 && c.lastErr() == 0, "success clears last_err, keeps error count");
     CHECK(c.consecutiveErrors() == 0, "success resets consecutive failure streak");
+}
+
+static void testStatusCacheTtlAndPostApplyRefresh() {
+    Fake f;
+    Core c;
+    c.setBackend(backendFor(&f));
+    c.setSupported(true);
+    CHECK(!c.statusCacheValid() && !c.statusCacheFresh(), "status cache empty before probe");
+    CHECK(c.refreshStatusIfStale() == 0, "first stale refresh populates the cache");
+    CHECK(f.dytcCalls == 1 && f.cmds[0] == kDytcCmdGet, "first stale refresh issues one DYTC(2) get");
+    CHECK(c.statusCacheFresh() && c.dytcStatusRaw() == 0x000100D2u, "cache fresh after first refresh");
+    CHECK(!c.statusRefreshDue(), "fresh cache needs no refresh");
+    CHECK(c.refreshStatusIfStale() == 0 && f.dytcCalls == 1, "fresh cache serves reads with zero ACPI calls");
+    f.now += kStatusCacheTtlMs - 1;
+    CHECK(c.statusCacheFresh() && c.refreshStatusIfStale() == 0 && f.dytcCalls == 1,
+          "cache remains fresh just below the 5000 ms TTL");
+    f.now += 1;
+    CHECK(!c.statusCacheFresh(), "cache expires exactly at the TTL boundary");
+    CHECK(c.statusRefreshDue(), "expired cache is due for refresh at the TTL boundary");
+    f.statusResult = 0x00020001u;
+    CHECK(c.refreshStatusIfStale() == 0 && f.dytcCalls == 2, "expired cache refreshes once");
+    CHECK(c.dytcStatusRaw() == 0x00020001u, "expired refresh updates raw status");
+    CHECK(c.dytcMode() == dytcModePacked(decodeDytcStatus(0x00020001u)), "expired refresh updates decoded mode");
+    CHECK(c.statusFetchedMs() == f.now, "expired refresh updates the fetch timestamp");
+    CHECK(!c.statusRefreshDue(), "refreshed cache is no longer due");
+
+    // Explicit refresh bypasses a fresh cache.
+    f.statusResult = 0x00030002u;
+    CHECK(c.refreshStatus() == 0 && f.dytcCalls == 3, "explicit refresh bypasses the fresh cache");
+    CHECK(c.dytcStatusRaw() == 0x00030002u && c.statusFetchedMs() == f.now, "explicit refresh updates the cache");
+
+    // Successful DYTC apply refreshes the cached status and timestamp (two writes + one DYTC(2) get).
+    f.now += 100;
+    f.statusResult = 0x00010012u;
+    int before = f.dytcCalls;
+    CHECK(c.reassertDytc(1) == 0, "DUAP apply succeeds");
+    CHECK(f.dytcCalls == before + 3, "DUAP sends two write commands plus one post-apply status refresh");
+    CHECK(f.cmds[before] == kDytcCmdClearMmcOverride && f.cmds[before + 1] == kDytcCmdDuap &&
+              f.cmds[before + 2] == kDytcCmdGet,
+          "post-apply order is clear-MMC, DUAP, then DYTC(2) status refresh");
+    CHECK(c.dytcStatusRaw() == 0x00010012u && c.statusFetchedMs() == f.now, "post-apply refresh updates the cache");
+    CHECK(c.applies() == 1 && c.errors() == 0 && !c.disarmed(), "post-apply refresh keeps apply state clean");
+
+    // A failed post-apply refresh must not turn a completed apply into a write failure.
+    Fake f2;
+    Core c2;
+    c2.setBackend(backendFor(&f2));
+    c2.setSupported(true);
+    CHECK(c2.probe() == 0 && c2.statusCacheFresh(), "probe populates the cache for the failure case");
+    f2.failAfter = f2.dytcCalls + 2;   // calls 2/3 = DUAP writes, call 4 = post-apply DYTC(2)
+    CHECK(c2.reassertDytc(1) == 0, "apply still succeeds when post-apply status refresh fails");
+    CHECK(c2.applies() == 1 && c2.errors() == 0 && !c2.disarmed(), "post-apply refresh failure is not counted as apply failure");
+    CHECK(!c2.statusCacheValid() && !c2.statusCacheFresh(), "post-apply refresh failure invalidates the cache");
+    CHECK(!c2.statusRefreshDue(), "failed post-apply refresh is throttled for one TTL");
+    f2.now += kStatusCacheTtlMs;
+    CHECK(c2.statusRefreshDue(), "failed post-apply refresh becomes due after the TTL");
+
+    // A stale refresh failure is counted as an ACPI failure, invalidates the cache and is
+    // throttled so repeated reads cannot hammer the slow ACPI call within the TTL.
+    Fake f3;
+    Core c3;
+    c3.setBackend(backendFor(&f3));
+    c3.setSupported(true);
+    CHECK(c3.probe() == 0, "probe succeeds for the stale-failure case");
+    f3.now += kStatusCacheTtlMs;
+    f3.dytcOk = false;
+    CHECK(c3.refreshStatusIfStale() == kErrEIO, "stale refresh failure returns EIO");
+    CHECK(c3.errors() == 1 && c3.lastErr() == kErrEIO, "stale refresh failure is counted");
+    CHECK(!c3.statusCacheValid() && !c3.statusCacheFresh(), "stale refresh failure invalidates the cache");
+    CHECK(!c3.statusRefreshDue(), "failed stale refresh is not retried inside the TTL");
+    f3.now += kStatusCacheTtlMs - 1;
+    CHECK(!c3.statusRefreshDue(), "failed refresh remains throttled just below the TTL");
+    f3.now += 1;
+    CHECK(c3.statusRefreshDue(), "failed refresh becomes due again at the TTL boundary");
 }
 
 static void testAlibRangeAndValidation() {
@@ -215,8 +292,9 @@ static void testReassertWhitelistAndSequence() {
     CHECK(c.rejected() == 5u, "whitelist refusals counted in rejected");
 
     CHECK(c.reassertDytc(1) == 0, "DUAP reassert accepted");
-    CHECK(f.dytcCalls == 2, "DUAP sends exactly two DYTC commands");
+    CHECK(f.dytcCalls == 3, "DUAP sends two write commands then one DYTC(2) status refresh");
     CHECK(f.cmds[0] == 0x000FB001u && f.cmds[1] == 0x00105001u, "DUAP command order is clear-MMC then DUAP");
+    CHECK(f.cmds[2] == kDytcCmdGet, "successful DUAP refreshes the cached DYTC status");
     CHECK(c.applies() == 1, "reassert counted as one applied action");
 
     // First command failure aborts before the second is sent.
@@ -334,6 +412,7 @@ int main() {
     testAlibPacketEncoding();
     testDytcDecodeAndWhitelist();
     testProbeAndOptInDefaults();
+    testStatusCacheTtlAndPostApplyRefresh();
     testAlibRangeAndValidation();
     testReassertWhitelistAndSequence();
     testCooldownAndDisarm();

@@ -46,6 +46,10 @@ constexpr uint32_t kAlibMaxMw = 50000u;
 
 constexpr uint32_t kMinWriteCooldownMs = 1000u;
 constexpr uint32_t kMaxConsecutiveFailures = 3u;
+// Item 248: debug.phx_pmf_dytc_status serves the cached DYTC(2) result and refreshes it at most once
+// per TTL. A DYTC(2) evaluation is a live ACPI call that took 0.27-3.63 s on CB-01; the cache keeps
+// reads instant and lets the bridge evaluate ACPI outside the PMF state lock.
+constexpr uint32_t kStatusCacheTtlMs = 5000u;
 
 // Reassert whitelist. Modes 2/3 (Balanced/Quiet) are intentionally not accepted: only the DUAP
 // encoding is verified on CB-01.
@@ -114,7 +118,21 @@ public:
     // Read-only probe: DYTC(1) then DYTC(2). Returns 0 or an errno.
     int probe();
     int queryVersion();
+    // Force a live DYTC(2) query and refresh the cached status (probe / explicit refresh).
     int refreshStatus();
+    // TTL-bounded refresh: returns 0 without an ACPI call while the cached status is fresh.
+    int refreshStatusIfStale();
+    bool statusCacheFresh() const;
+    // True when a TTL refresh is due (cache missing/expired and the last attempt is at least TTL old,
+    // so failed DYTC(2) attempts are bounded to one per TTL as well).
+    bool statusRefreshDue() const;
+    bool statusCacheValid() const { return statusValid_; }
+    uint64_t statusFetchedMs() const { return statusFetchedMs_; }
+    // Bridge helpers so the slow ACPI DYTC(2) evaluation can run outside the state lock: the bridge
+    // evaluates the backend, then commits the result here under the state lock.
+    void commitStatusSuccess(uint32_t raw);
+    void commitStatusFailure(uint32_t err);
+    void invalidateStatusCache();
 
     // Opt-in write actions. Return 0 or errno (EINVAL / EBUSY / ENOTSUP / EIO).
     int reassertDytc(uint32_t mode);
@@ -145,6 +163,10 @@ private:
     bool hasBackend_;
     bool supported_;
     DytcStatus status_;
+    uint64_t statusFetchedMs_;
+    uint64_t statusAttemptMs_;
+    bool statusValid_;
+    bool statusAttempted_;
     uint32_t dytcVerRaw_;
     uint32_t dytcMode_;
     uint32_t alibMw_;

@@ -47,7 +47,7 @@ GFXOFF_PENDING="${PHX_TUNE_GFXOFF_PENDING:-/var/db/phxgfxoff.pending}"
 GFXOFF_SETTLE_S="${PHX_TUNE_GFXOFF_SETTLE_S:-60}"
 PHXCTL_BIN="${PHX_TUNE_PHXCTL:-/Users/Shared/phx-v2/gpu/phxctl/phxctl}"
 UNSAFE_EPP="${PHX_TUNE_UNSAFE_EPP:-0}"
-# Item 245: opt-in GFX floor + resident PMF/EC guard (default conservative; disable with PMF_WATCH=0)
+# Item 245/248: opt-in GFX floor + resident PMF/EC guard (default conservative; disable with PMF_WATCH=0)
 PM_GFX_MIN=0
 PMF_WATCH=1
 PMF_POLL_S=3
@@ -56,13 +56,14 @@ PMF_THERM_CEIL_C=78
 PMF_AC_LIMIT_MW=45000
 PMF_BATT_LIMIT_MW=25000
 CPPC_BATT_MAX=135
-PMF_FALLBACK_CPPC_MAX=130
-PMF_HEAL_INTERVAL_S=10
+PMF_BACKOFF_CPPC_MAX=130
+PMF_HEAL_COOLDOWN_S=30
 PMF_BACKOFF_S=60
 PMF_WRITE_GAP_S=2
 PMF_RECOVER_W=40
 PMF_BACKOFF_W=25
-PMF_CONFIRM_SAMPLES=2
+PMF_ANOMALY_STREAK=2
+PMF_LOAD_MIN_MW=25000
 WATCH=0
 
 for arg in "$@"; do
@@ -124,13 +125,25 @@ load_conf() {
             PMF_AC_LIMIT_MW)   in_range "$val" 15000 50000 && PMF_AC_LIMIT_MW="$val" || log "WARN: PMF_AC_LIMIT_MW out of range: $val" ;;
             PMF_BATT_LIMIT_MW) in_range "$val" 15000 50000 && PMF_BATT_LIMIT_MW="$val" || log "WARN: PMF_BATT_LIMIT_MW out of range: $val" ;;
             CPPC_BATT_MAX)     in_range "$val" 0 255 && CPPC_BATT_MAX="$val" || log "WARN: CPPC_BATT_MAX out of range: $val" ;;
-            PMF_FALLBACK_CPPC_MAX) in_range "$val" 0 255 && PMF_FALLBACK_CPPC_MAX="$val" || log "WARN: PMF_FALLBACK_CPPC_MAX out of range: $val" ;;
-            PMF_HEAL_INTERVAL_S)   in_range "$val" 1 300 && PMF_HEAL_INTERVAL_S="$val" || log "WARN: PMF_HEAL_INTERVAL_S out of range: $val" ;;
+            PMF_LOAD_MIN_MW)       in_range "$val" 0 60000 && PMF_LOAD_MIN_MW="$val" || log "WARN: PMF_LOAD_MIN_MW out of range: $val" ;;
+            PMF_ANOMALY_STREAK)    in_range "$val" 1 10 && PMF_ANOMALY_STREAK="$val" || log "WARN: PMF_ANOMALY_STREAK out of range: $val" ;;
+            PMF_HEAL_COOLDOWN_S)   in_range "$val" 1 600 && PMF_HEAL_COOLDOWN_S="$val" || log "WARN: PMF_HEAL_COOLDOWN_S out of range: $val" ;;
+            PMF_BACKOFF_CPPC_MAX)  in_range "$val" 0 255 && PMF_BACKOFF_CPPC_MAX="$val" || log "WARN: PMF_BACKOFF_CPPC_MAX out of range: $val" ;;
+            # Legacy Item 245 keys: accepted silently so an existing config keeps parsing cleanly.
+            # PMF_CONFIRM_SAMPLES maps to PMF_ANOMALY_STREAK; PMF_HEAL_INTERVAL_S only raises the
+            # cooldown (the old 10 s default must not defeat the new load-gated cooldown floor).
+            PMF_CONFIRM_SAMPLES)   in_range "$val" 1 10 && PMF_ANOMALY_STREAK="$val" || log "WARN: PMF_CONFIRM_SAMPLES out of range: $val" ;;
+            PMF_FALLBACK_CPPC_MAX) in_range "$val" 0 255 && PMF_BACKOFF_CPPC_MAX="$val" || log "WARN: PMF_FALLBACK_CPPC_MAX out of range: $val" ;;
+            PMF_HEAL_INTERVAL_S)
+                if in_range "$val" 1 600; then
+                    [ "$val" -gt "$PMF_HEAL_COOLDOWN_S" ] && PMF_HEAL_COOLDOWN_S="$val"
+                else
+                    log "WARN: PMF_HEAL_INTERVAL_S out of range: $val"
+                fi ;;
             PMF_BACKOFF_S)         in_range "$val" 5 600 && PMF_BACKOFF_S="$val" || log "WARN: PMF_BACKOFF_S out of range: $val" ;;
             PMF_WRITE_GAP_S)       in_range "$val" 0 10 && PMF_WRITE_GAP_S="$val" || log "WARN: PMF_WRITE_GAP_S out of range: $val" ;;
             PMF_RECOVER_W)         in_range "$val" 20 50 && PMF_RECOVER_W="$val" || log "WARN: PMF_RECOVER_W out of range: $val" ;;
             PMF_BACKOFF_W)         in_range "$val" 10 35 && PMF_BACKOFF_W="$val" || log "WARN: PMF_BACKOFF_W out of range: $val" ;;
-            PMF_CONFIRM_SAMPLES)   in_range "$val" 1 5 && PMF_CONFIRM_SAMPLES="$val" || log "WARN: PMF_CONFIRM_SAMPLES out of range: $val" ;;
             CPPC_ENABLE) in_range "$val" 0 1     && CPPC_ENABLE="$val" || log "WARN: CPPC_ENABLE out of range: $val" ;;
             CPPC_BOOST)  in_range "$val" 0 1     && CPPC_BOOST="$val"  || log "WARN: CPPC_BOOST out of range: $val" ;;
             CPPC_MIN)    in_range "$val" -2 255  && CPPC_MIN="$val"    || log "WARN: CPPC_MIN out of range: $val" ;;
@@ -530,10 +543,14 @@ run_gfxoff_optin() {
     return 0
 }
 
-# ---- Item 245: resident PMF/EC guard (--watch; PMF_WATCH=1) ----
-# Low-overhead poll of sysctls only. Healthy AC operation is strictly zero-write: DYTC/ALIB are
-# touched only after two consecutive EC-drop samples (stapm_cur < floor or throttler & 0x3), never
-# at >= PMF_THERM_CEIL_C, and with a 10 s minimum interval plus a 3-strike backoff to CPPC 130.
+# ---- Item 245/248: resident PMF/EC guard (--watch; PMF_WATCH=1) ----
+# Low-overhead poll of fast sysctls only (never debug.phx_pmf_dytc_status: the kext caches that).
+# Healthy AC operation is strictly zero-write. An anomaly (stapm_cur < floor or throttler & 0x3) is
+# actionable only under meaningful load (socket_mw >= PMF_LOAD_MIN_MW, or PMF_LOAD_MIN_MW=0), so idle
+# EC reporting never heals, never counts strikes and never trips backoff. Under load, a heal needs
+# PMF_ANOMALY_STREAK consecutive samples and respects PMF_HEAL_COOLDOWN_S; three heals still below
+# PMF_BACKOFF_W enter a PMF_BACKOFF_S backoff to PMF_BACKOFF_CPPC_MAX until stapm_cur recovers or the
+# system stays idle through the backoff window. Never heals at >= PMF_THERM_CEIL_C.
 # Battery/AC transitions apply the battery/AC profile; the fake SMCBatteryManager Watts=60 value is
 # never consulted (AC limit stays PMF_AC_LIMIT_MW unless the owner overrides it in the config).
 PMF_W_APPLIED_POWER=""
@@ -541,9 +558,21 @@ PMF_W_BAD_SAMPLES=0
 PMF_W_HEAL_COUNT=0
 PMF_W_BACKOFF=0
 PMF_W_LAST_HEAL_TS=0
+PMF_W_BACKOFF_TS=0
 PMF_W_HOT_LOGGED=0
+PMF_W_IDLE_LOGGED=0
 PMF_W_MISSING_LOGGED=0
 PMF_W_AC_CPPC_MAX=160
+
+pmf_recover_backoff() {
+    local reason="$1"
+    log "watch: recovered ${reason}; restoring CPPC max ${PMF_W_AC_CPPC_MAX} and leaving backoff"
+    pmf_set_cppc_max "$PMF_W_AC_CPPC_MAX" "backoff recovery"
+    PMF_W_BACKOFF=0
+    PMF_W_BACKOFF_TS=0
+    PMF_W_HEAL_COUNT=0
+    PMF_W_LAST_HEAL_TS=0
+}
 
 pmf_read_temp_mc() {
     local smc soc gfx best=""
@@ -664,12 +693,9 @@ pmf_apply_ac_profile() {
 
 pmf_heal_attempt() {
     local stapm="$1" throttler="$2" socket="$3" temp_state="$4" power="$5"
-    local pmf_sup dytc_status="" rc
+    local pmf_sup rc
     pmf_sup="$(sget debug.phx_pmf_supported)"
-    if [ "$pmf_sup" = "1" ]; then
-        dytc_status="$(sget debug.phx_pmf_dytc_status)"
-    fi
-    log "watch: EC anomaly confirmed stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?} temp=${temp_state#*:}mc dytc_status=${dytc_status:-n/a} pmf_supported=${pmf_sup:-missing} power=${power}"
+    log "watch: EC anomaly confirmed stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?} temp=${temp_state#*:}mc pmf_supported=${pmf_sup:-missing} power=${power}"
     if [ "$pmf_sup" = "1" ]; then
         rc=0
         if sset debug.phx_pmf_dytc_reassert 1; then
@@ -702,12 +728,14 @@ run_watch_loop() {
     PMF_W_HEAL_COUNT=0
     PMF_W_BACKOFF=0
     PMF_W_LAST_HEAL_TS=0
+    PMF_W_BACKOFF_TS=0
     PMF_W_HOT_LOGGED=0
+    PMF_W_IDLE_LOGGED=0
     PMF_W_MISSING_LOGGED=0
     PMF_W_AC_CPPC_MAX="$(pmf_ac_cppc_max)"
     local poll=0 max_polls="${PHX_TUNE_WATCH_MAX_POLLS:-0}"
     if ! is_int "$max_polls" || [ "$max_polls" -lt 0 ]; then max_polls=0; fi
-    log "watch: started poll=${PMF_POLL_S}s floor=${PMF_STAPM_FLOOR_W}W ceil=${PMF_THERM_CEIL_C}C ac_limit=${PMF_AC_LIMIT_MW}mW batt_limit=${PMF_BATT_LIMIT_MW}mW ac_cppc=${PMF_W_AC_CPPC_MAX} batt_cppc=${CPPC_BATT_MAX} fallback_cppc=${PMF_FALLBACK_CPPC_MAX} confirm=${PMF_CONFIRM_SAMPLES} heal_interval=${PMF_HEAL_INTERVAL_S}s backoff=${PMF_BACKOFF_S}s"
+    log "watch: started poll=${PMF_POLL_S}s floor=${PMF_STAPM_FLOOR_W}W load_min=${PMF_LOAD_MIN_MW}mW ceil=${PMF_THERM_CEIL_C}C ac_limit=${PMF_AC_LIMIT_MW}mW batt_limit=${PMF_BATT_LIMIT_MW}mW ac_cppc=${PMF_W_AC_CPPC_MAX} batt_cppc=${CPPC_BATT_MAX} backoff_cppc=${PMF_BACKOFF_CPPC_MAX} streak=${PMF_ANOMALY_STREAK} cooldown=${PMF_HEAL_COOLDOWN_S}s backoff=${PMF_BACKOFF_S}s"
     while :; do
         if [ "$max_polls" -gt 0 ] && [ "$poll" -ge "$max_polls" ]; then
             log "watch: max polls (${max_polls}) reached; exiting"
@@ -774,47 +802,70 @@ run_watch_loop() {
             fi
 
             if [ "$power" = "ac" ]; then
-                local anomaly=0
-                if is_int "$stapm" && [ "$stapm" -lt "$PMF_STAPM_FLOOR_W" ]; then anomaly=1; fi
-                if is_int "$throttler" && [ $((throttler & 3)) -ne 0 ]; then anomaly=1; fi
-                if [ "$anomaly" = "1" ]; then
-                    PMF_W_BAD_SAMPLES=$((PMF_W_BAD_SAMPLES + 1))
-                    if [ "$PMF_W_BAD_SAMPLES" -ge "$PMF_CONFIRM_SAMPLES" ]; then
-                        PMF_W_BAD_SAMPLES=0
-                        if [ "$PMF_W_BACKOFF" = "1" ]; then
-                            if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
-                                log "watch: recovered stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W; restoring CPPC max ${PMF_W_AC_CPPC_MAX} and leaving backoff"
-                                pmf_set_cppc_max "$PMF_W_AC_CPPC_MAX" "backoff recovery"
-                                PMF_W_BACKOFF=0
-                                PMF_W_HEAL_COUNT=0
-                                PMF_W_LAST_HEAL_TS=0
-                            elif [ $((now - PMF_W_LAST_HEAL_TS)) -ge "$PMF_BACKOFF_S" ]; then
-                                pmf_heal_attempt "$stapm" "$throttler" "$socket" "$temp_state" "$power"
-                                PMF_W_LAST_HEAL_TS="$now"
-                            fi
-                        elif [ $((now - PMF_W_LAST_HEAL_TS)) -ge "$PMF_HEAL_INTERVAL_S" ]; then
-                            pmf_heal_attempt "$stapm" "$throttler" "$socket" "$temp_state" "$power"
-                            PMF_W_HEAL_COUNT=$((PMF_W_HEAL_COUNT + 1))
-                            PMF_W_LAST_HEAL_TS="$now"
-                            if [ "$PMF_W_HEAL_COUNT" -ge 3 ] && is_int "$stapm" && [ "$stapm" -lt "$PMF_BACKOFF_W" ]; then
-                                log "watch: EC still at stapm_cur=${stapm}W < ${PMF_BACKOFF_W}W after ${PMF_W_HEAL_COUNT} heal attempts; entering backoff and setting CPPC max ${PMF_FALLBACK_CPPC_MAX}"
-                                PMF_W_BACKOFF=1
-                                pmf_set_cppc_max "$PMF_FALLBACK_CPPC_MAX" "EC backoff"
-                            fi
+                local under_load=0 stapm_low=0 throttled=0 anomaly=0
+                if [ "$PMF_LOAD_MIN_MW" -le 0 ] || { is_int "$socket" && [ "$socket" -ge "$PMF_LOAD_MIN_MW" ]; }; then
+                    under_load=1
+                fi
+                if is_int "$stapm" && [ "$stapm" -lt "$PMF_STAPM_FLOOR_W" ]; then stapm_low=1; fi
+                if is_int "$throttler" && [ $((throttler & 3)) -ne 0 ]; then throttled=1; fi
+                if [ "$under_load" = "1" ] && { [ "$stapm_low" = "1" ] || [ "$throttled" = "1" ]; }; then
+                    anomaly=1
+                fi
+
+                if [ "$under_load" = "0" ]; then
+                    # Idle: never heal, never count strikes, never escalate to backoff. Anomaly
+                    # counters are reset so idle EC reporting cannot poison a later loaded sample.
+                    PMF_W_BAD_SAMPLES=0
+                    if [ "$PMF_W_BACKOFF" = "0" ] && [ "$PMF_W_HEAL_COUNT" -gt 0 ]; then
+                        PMF_W_HEAL_COUNT=0
+                    fi
+                    if [ "$stapm_low" = "1" ] || [ "$throttled" = "1" ]; then
+                        if [ "$PMF_W_IDLE_LOGGED" = "0" ]; then
+                            log "watch: low STAPM at idle ignored (stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?} < load_min=${PMF_LOAD_MIN_MW}mW); no heal"
+                            PMF_W_IDLE_LOGGED=1
+                        fi
+                    fi
+                    if [ "$PMF_W_BACKOFF" = "1" ]; then
+                        if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
+                            pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
+                        elif [ "$now" -ge "$PMF_W_BACKOFF_TS" ] && [ $((now - PMF_W_BACKOFF_TS)) -ge "$PMF_BACKOFF_S" ]; then
+                            pmf_recover_backoff "idle for $((now - PMF_W_BACKOFF_TS))s >= ${PMF_BACKOFF_S}s backoff"
                         fi
                     fi
                 else
-                    PMF_W_BAD_SAMPLES=0
-                    if [ "$PMF_W_BACKOFF" = "1" ]; then
-                        if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
-                            log "watch: recovered stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W; restoring CPPC max ${PMF_W_AC_CPPC_MAX} and leaving backoff"
-                            pmf_set_cppc_max "$PMF_W_AC_CPPC_MAX" "backoff recovery"
-                            PMF_W_BACKOFF=0
-                            PMF_W_HEAL_COUNT=0
-                            PMF_W_LAST_HEAL_TS=0
+                    PMF_W_IDLE_LOGGED=0
+                    if [ "$anomaly" = "1" ]; then
+                        PMF_W_BAD_SAMPLES=$((PMF_W_BAD_SAMPLES + 1))
+                        if [ "$PMF_W_BAD_SAMPLES" -ge "$PMF_ANOMALY_STREAK" ]; then
+                            PMF_W_BAD_SAMPLES=0
+                            if [ "$PMF_W_BACKOFF" = "1" ]; then
+                                if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
+                                    pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
+                                elif [ "$now" -ge "$PMF_W_LAST_HEAL_TS" ] && [ $((now - PMF_W_LAST_HEAL_TS)) -ge "$PMF_BACKOFF_S" ]; then
+                                    pmf_heal_attempt "$stapm" "$throttler" "$socket" "$temp_state" "$power"
+                                    PMF_W_LAST_HEAL_TS="$now"
+                                fi
+                            elif [ "$now" -ge "$PMF_W_LAST_HEAL_TS" ] && [ $((now - PMF_W_LAST_HEAL_TS)) -ge "$PMF_HEAL_COOLDOWN_S" ]; then
+                                pmf_heal_attempt "$stapm" "$throttler" "$socket" "$temp_state" "$power"
+                                PMF_W_HEAL_COUNT=$((PMF_W_HEAL_COUNT + 1))
+                                PMF_W_LAST_HEAL_TS="$now"
+                                if [ "$PMF_W_HEAL_COUNT" -ge 3 ] && is_int "$stapm" && [ "$stapm" -lt "$PMF_BACKOFF_W" ]; then
+                                    log "watch: EC still at stapm_cur=${stapm}W < ${PMF_BACKOFF_W}W after ${PMF_W_HEAL_COUNT} heal attempts; entering backoff and setting CPPC max ${PMF_BACKOFF_CPPC_MAX}"
+                                    PMF_W_BACKOFF=1
+                                    PMF_W_BACKOFF_TS="$now"
+                                    pmf_set_cppc_max "$PMF_BACKOFF_CPPC_MAX" "EC backoff"
+                                fi
+                            fi
                         fi
-                    elif [ "$PMF_W_HEAL_COUNT" -gt 0 ]; then
-                        PMF_W_HEAL_COUNT=0
+                    else
+                        PMF_W_BAD_SAMPLES=0
+                        if [ "$PMF_W_BACKOFF" = "1" ]; then
+                            if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
+                                pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
+                            fi
+                        elif [ "$PMF_W_HEAL_COUNT" -gt 0 ]; then
+                            PMF_W_HEAL_COUNT=0
+                        fi
                     fi
                 fi
             fi

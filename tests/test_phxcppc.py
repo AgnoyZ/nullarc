@@ -123,8 +123,15 @@ class PhxCPPCTests(unittest.TestCase):
         self.assertIn('kAlibMaxMw = 50000u', core_h)
         self.assertIn('kMinWriteCooldownMs = 1000u', core_h)
         self.assertIn('kMaxConsecutiveFailures = 3u', core_h)
+        # Item 248: cached DYTC(2) status with a 5000 ms TTL and post-apply refresh.
+        self.assertIn('kStatusCacheTtlMs = 5000u', core_h)
+        self.assertIn('statusCacheFresh()', core_h)
+        self.assertIn('statusRefreshDue()', core_h)
+        self.assertIn('commitStatusSuccess(uint32_t raw)', core_h)
+        self.assertIn('commitStatusFailure(uint32_t err)', core_h)
         self.assertIn('#include \"PhxPmfCore.h\"', TEXT)
         self.assertIn('static IOLock *gPmfLock = nullptr;', TEXT)
+        self.assertIn('static IOLock *gPmfStatusLock = nullptr;', TEXT)
         self.assertIn('IOACPIPlatformDevice *gPmfVpc0', TEXT)
         self.assertIn('evaluateObject("DYTC"', TEXT)
         self.assertIn('evaluateObject("ALIB"', TEXT)
@@ -139,10 +146,43 @@ class PhxCPPCTests(unittest.TestCase):
         self.assertIn('PhxPmfCore.cpp', build)
         self.assertIn('codesign --verify --deep --strict', build)
         # PMF bridge must not touch the CPU MSR path lock or write MSRs.
-        pmf = TEXT[TEXT.index('// ---- Item 245:'):TEXT.index('class PhxCPPC :')]
+        pmf = TEXT[TEXT.index('// ---- Item 245'):TEXT.index('class PhxCPPC :')]
         self.assertNotIn('wrmsr', pmf)
         self.assertNotIn('mp_rendezvous', pmf)
         self.assertIn('IOLockLock(gPmfLock)', pmf)
+
+    def test_dytc_status_cache_and_lock_discipline(self):
+        # Item 248: dytc_status is served from the TTL cache; a slow DYTC(2) refresh runs on
+        # gPmfStatusLock with gPmfLock released, and a concurrent stale reader never blocks.
+        handler = function(TEXT, 'static int handlePmfDytcStatus(')
+        self.assertIn('if (req->newptr)\n        return EINVAL;', handler)
+        self.assertIn('gPmf.statusRefreshDue()', handler)
+        self.assertIn('IOLockTryLock(gPmfStatusLock)', handler)
+        self.assertIn('pmfDytcEval(nullptr, phxpmf::kDytcCmdGet, &raw)', handler)
+        self.assertIn('gPmf.commitStatusSuccess(raw)', handler)
+        self.assertIn('gPmf.commitStatusFailure(phxpmf::kErrEIO)', handler)
+        eval_pos = handler.index('const bool ok = pmfDytcEval(')
+        before = handler[:eval_pos]
+        self.assertGreater(before.rindex('IOLockUnlock(gPmfLock)'), before.rindex('IOLockLock(gPmfLock)'),
+                           'gPmfLock must not be held across the slow DYTC(2) ACPI evaluation')
+        self.assertGreater(before.rindex('IOLockTryLock(gPmfStatusLock)'), 0)
+        self.assertIn('IOLockUnlock(gPmfStatusLock);', handler[eval_pos:])
+        # No live refreshStatus() call from the sysctl read path: the bridge evaluates + commits.
+        self.assertNotIn('gPmf.refreshStatus()', handler)
+        self.assertIn('raw DYTC(2) status DWORD (cached; refreshed at most once per 5000 ms)',
+                      TEXT)
+        start = function(TEXT, 'bool PhxCPPC::start(')
+        self.assertIn('gPmfStatusLock = IOLockAlloc();', start)
+        self.assertIn('if (!gLock || !gPmfLock || !gPmfStatusLock || !regCall)', start)
+        stop = function(TEXT, 'void PhxCPPC::stop(')
+        self.assertLess(stop.index('IOLockLock(gPmfStatusLock)'), stop.index('IOLockLock(gPmfLock)'))
+        self.assertLess(stop.index('gPmfVpc0->release();'), stop.index('IOLockUnlock(gPmfStatusLock)'))
+        core_cpp = (SRC / 'PhxPmfCore.cpp').read_text()
+        reassert = function(core_cpp, 'int Core::reassertDytc(')
+        self.assertIn('dytcCall(kDytcCmdGet, &raw)', reassert)
+        self.assertIn('commitStatusSuccess(raw)', reassert)
+        self.assertIn('invalidateStatusCache();', reassert)
+        self.assertIn('statusFetchedMs_ = nowMs();', function(core_cpp, 'void Core::commitStatusSuccess('))
 
     def test_info_plist_metadata(self):
         with open(SRC / 'Info.plist', 'rb') as f:
@@ -151,6 +191,9 @@ class PhxCPPCTests(unittest.TestCase):
         self.assertEqual(info['CFBundleExecutable'], 'PhxCPPC')
         self.assertEqual(info['CFBundlePackageType'], 'KEXT')
         self.assertEqual(info['CFBundleVersion'], info['CFBundleShortVersionString'])
+        self.assertEqual(info['CFBundleShortVersionString'], '1.0.4')
+        self.assertIn('static constexpr char kPhxCppcVersion[] = "1.0.4";', TEXT)
+        self.assertIn('IOLog("PhxCPPC %s:', TEXT)
         # the kernel reports the kmod version: it must agree with the bundle
         self.assertIn(f'KMOD_EXPLICIT_DECL(org.drip.PhxCPPC, "{info["CFBundleVersion"]}", _start, _stop)',
                       (SRC / 'kmod_info.c').read_text())
