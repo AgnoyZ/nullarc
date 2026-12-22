@@ -80,7 +80,7 @@ mkdir -p "$OUT/SMCPhxSensor.kext/Contents/MacOS" "$OUT/obj"
 # -Werror on our unit: a warning here is a defect. The Lilu/VirtualSMC headers are opted out of
 # sign-conversion/shadow/unused-parameter/mismatched-tags through the pragmas at the top of the file.
 FLAGS="-arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -mkernel -nostdinc -I$K -I$LSDK -I$VSDK
-  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DPRODUCT_NAME=SMCPhxSensor -DMODULE_VERSION=1.0.0
+  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DPRODUCT_NAME=SMCPhxSensor -DMODULE_VERSION=1.1.0
   -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -fno-strict-aliasing -O2 -g0"
 
 echo "CC  SMCPhxSensor.cpp"

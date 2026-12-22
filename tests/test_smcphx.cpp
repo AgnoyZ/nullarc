@@ -231,12 +231,14 @@ void testGpuMirrorAndKeys() {
     // GPU temperature validation from PhxBringup's phx-pm-gfx-temp-mc mirror.
     CHECK(!decodeGpuTempMilliC(0).valid, "GPU temp 0 mC is rejected as unpopulated");
     CHECK(!decodeGpuTempMilliC(-1).valid, "GPU temp -1 mC sentinel is rejected");
-    CHECK(!decodeGpuTempMilliC(-50000).valid, "GPU temp below -40 C is rejected");
-    CHECK(!decodeGpuTempMilliC(125001).valid, "GPU temp above 125 C is rejected");
+    CHECK(!decodeGpuTempMilliC(-50000).valid, "GPU temp below 0 C is rejected as invalid");
     TempSample gt41 = decodeGpuTempMilliC(40870);
     CHECK(gt41.valid && gt41.milliC == 40870, "GPU temp 40.87 C (40870 mC) is accepted");
-    TempSample gtMax = decodeGpuTempMilliC(kMaxSaneMilliC);
-    CHECK(gtMax.valid && gtMax.milliC == kMaxSaneMilliC, "GPU temp 125.0 C ceiling is accepted");
+    TempSample gtCeil = decodeGpuTempMilliC(kMaxGpuSaneMilliC);
+    CHECK(gtCeil.valid && gtCeil.milliC == kMaxGpuSaneMilliC, "GPU temp 120.0 C ceiling is accepted");
+    TempSample gtClamp = decodeGpuTempMilliC(kMaxGpuSaneMilliC + 5001);
+    CHECK(gtClamp.valid && gtClamp.milliC == kMaxGpuSaneMilliC,
+          "GPU temp above 120 C clamps to 120.0 C");
 
     // Encode GPU die temperature as sp78 (TG0D / TG0P).
     uint8_t tg[2] = {0, 0};
@@ -252,10 +254,10 @@ void testGpuMirrorAndKeys() {
     PowerSample gpHi = decodeGpuPowerMilliW(999999u);
     CHECK(gpHi.valid && gpHi.milliW == kMaxSaneMilliW, "GPU power clamps to 200 W ceiling");
 
-    // PCPG (sp96) encoding of GPU power.
-    uint8_t pcpg[2] = {0, 0};
-    encodeSp96(15250u, pcpg);
-    CHECK(decodeSp96(pcpg) == 15250u, "PCPG sp96 encodes 15.25 W exactly");
+    // PCPG (flt , little-endian IEEE-754 float32 Watts) encoding of GPU power.
+    uint8_t pcpg[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+    encodeGpuPowerFlt(15250u, pcpg);
+    CHECK(decodeFlt(pcpg) == 15.25f, "PCPG flt encodes 15.25 W exactly");
 
     // PG0R (flt , little-endian IEEE-754 float32 Watts) pure-integer encoder matches float32 exactly.
     uint8_t pg0r[4] = {0xAA, 0xAA, 0xAA, 0xAA};

@@ -203,17 +203,6 @@ private:
     SMCPhxSensor *owner_;
 };
 
-class GpuPowerSp96Value : public VirtualSMCValue {
-public:
-    explicit GpuPowerSp96Value(SMCPhxSensor *owner) : owner_(owner) {}
-
-protected:
-    SMC_RESULT readAccess() override;
-
-private:
-    SMCPhxSensor *owner_;
-};
-
 class GpuPowerFltValue : public VirtualSMCValue {
 public:
     explicit GpuPowerFltValue(SMCPhxSensor *owner) : owner_(owner) {}
@@ -301,13 +290,6 @@ SMC_RESULT GpuTempValue::readAccess() {
     if (!__atomic_load_n(&owner_->gpuTempValid_, __ATOMIC_ACQUIRE))
         return SmcNotFound;
     phxsmc::encodeSp78(__atomic_load_n(&owner_->gpuTempMilliC, __ATOMIC_RELAXED), data);
-    return SmcSuccess;
-}
-
-SMC_RESULT GpuPowerSp96Value::readAccess() {
-    if (!__atomic_load_n(&owner_->gpuPowerValid_, __ATOMIC_ACQUIRE))
-        return SmcNotFound;
-    phxsmc::encodeSp96(__atomic_load_n(&owner_->gpuMilliW, __ATOMIC_RELAXED), data);
     return SmcSuccess;
 }
 
@@ -533,8 +515,9 @@ void SMCPhxSensor::addKeys() {
     //   PCPC < PCPG < PCPT < PG0R < PSTR < TC0D < TC0E < TC0F < TC0P < TG0D < TG0P.
     //
     // CPU Power: PCPC/PCPT/PSTR (sp96, scale 64) from RAPL.
-    // GPU Power: PCPG (sp96, scale 64) and PG0R (flt , 4-byte IEEE-754 Watts) from PhxBringup's
-    //   1 Hz read-only IOReg mirror; answer SmcNotFound when PhxBringup is absent or stale.
+    // GPU Power: PCPG and PG0R (flt , 4-byte IEEE-754 Watts) from PhxBringup's 1 Hz read-only
+    //   IOReg mirror; answer SmcNotFound when PhxBringup is absent or stale. Stats.app decodes
+    //   AppleSMC values by the advertised key type (SMC/smc.swift getValue()).
     // CPU Temp:  TC0D/TC0E/TC0F/TC0P (sp78, scale 256) from k10temp SMN 0x00059800.
     // GPU Temp:  TG0D/TG0P (sp78, scale 256) from PhxBringup's 1 Hz read-only IOReg mirror.
     static constexpr SMC_KEY kPCPC = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'C');
@@ -570,7 +553,7 @@ void SMCPhxSensor::addKeys() {
     }
     ok &= VirtualSMCAPI::addKey(
         kPCPG, vsmcPlugin_.data,
-        VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp96, new GpuPowerSp96Value(this)));
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFloat, new GpuPowerFltValue(this)));
     if (havePowerKeys_) {
         ok &= VirtualSMCAPI::addKey(
             kPCPT, vsmcPlugin_.data,
@@ -822,6 +805,6 @@ EXPORT extern "C" kern_return_t SMCPhxSensor_kern_stop(kmod_info_t *, void *) {
 }
 
 extern "C" {
-KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.0.0", SMCPhxSensor_kern_start,
+KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.1.0", SMCPhxSensor_kern_start,
                    SMCPhxSensor_kern_stop)
 }

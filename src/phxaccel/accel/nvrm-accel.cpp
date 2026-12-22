@@ -28,6 +28,7 @@
 #include "IOAccelAllocationInfo.h"
 #include "IOAccelSubmitter2.h"
 #include "PhxTelemetry.h"
+#include "phx_telemetry_compat.h"
 #include "phx_iop_copy.h"
 #endif
 #include "../nvrm_gpuva_abi.h"
@@ -46,6 +47,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #define NV_LOG_TAG "NVAccel: "
 #endif
 #define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
 #include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
@@ -72,6 +74,44 @@ uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
 }
+
+// ---- native telemetry compatibility: iogpu.wired_limit_mb -----------------------------------------------
+// Stats.app reads sysctlbyname("iogpu.wired_limit_mb") as the GPU memory ceiling in MiB alongside
+// PerformanceStatistics["In use system memory"] (bytes). Verified against exelban/stats v3.1.5
+// Modules/GPU/reader.swift. The live host has no iogpu sysctl node (sysctl iogpu -> unknown oid), so
+// PhxAccel owns this top-level node while it is started; stop()/_stop() unregister child then node so
+// an unload/reload cycle never leaves a dangling sysctl_oid pointing into unloaded code.
+#ifdef NMX_ACCEL
+static int gIogpuWiredLimitMb = static_cast<int>(phx::telemetry::kDefaultWiredLimitMb);
+static bool gIogpuSysctlInstalled = false;
+
+static int iogpu_wired_limit_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gIogpuWiredLimitMb, __ATOMIC_RELAXED);
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+SYSCTL_NODE(, OID_AUTO, iogpu, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "IOGPU telemetry");
+SYSCTL_PROC(_iogpu, OID_AUTO, wired_limit_mb, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, iogpu_wired_limit_sysctl, "I",
+            "GPU wired memory limit in MiB (derived from PhxBringup VRAM total; read-only)");
+static void nvaccelInstallIogpuSysctl(void)
+{
+    if (gIogpuSysctlInstalled) return;
+    sysctl_register_oid(&sysctl__iogpu);
+    sysctl_register_oid(&sysctl__iogpu_wired_limit_mb);
+    gIogpuSysctlInstalled = true;
+}
+static void nvaccelUninstallIogpuSysctl(void)
+{
+    if (!gIogpuSysctlInstalled) return;
+    sysctl_unregister_oid(&sysctl__iogpu_wired_limit_mb);
+    sysctl_unregister_oid(&sysctl__iogpu);
+    gIogpuSysctlInstalled = false;
+}
+#else
+static void nvaccelInstallIogpuSysctl(void) {}
+static void nvaccelUninstallIogpuSysctl(void) {}
+#endif
 // Layer 3 quiesce barrier, exported to phxfb.cpp (same kext, separate translation unit). These are
 // no-ops until the asynchronous engine has been initialised by the first gated flip.
 extern "C" int  phxAccelIopAsyncDrainAll(void);
@@ -113,7 +153,7 @@ extern "C" { KMOD_EXPLICIT_DECL(com.luuumi.PhxAccel, "0.1", _start, _stop) }
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NVAccel, "0.1", _start, _stop) }
 #endif
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
-extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { (void)ki; (void)d; nvaccelUninstallIogpuSysctl(); return KERN_SUCCESS; }
 
 class NVEventMachine : public IOAccelEventMachineFast2 {
     OSDeclareDefaultStructors(NVEventMachine)
@@ -233,26 +273,73 @@ class NMXTelemetrySubmitter : public IOAccelSubmitter2 {
 public:
     int32_t fPid = 0;
     bool fActive = false;
+    uint64_t fAccumulatedGpuNs = 0;
+    uint64_t fPublishedAccumulatedGpuNs = 0;
+    uint64_t fPublishedLastSubmittedAbs = 0;
+    uint64_t fPublishedVramBytes = 0;
+    uint64_t fPublishedGttBytes = 0;
+    uint64_t fPublishedHostBytes = 0;
+    char fPublishedProcName[PHX_TELEMETRY_NAME_LEN] = {};
+    bool fPublished = false;
     bool initForPid(int32_t pid, const char *procName) {
         if (!IOAccelSubmitter2::init()) return false;
         fPid = pid;
         char creator[64];
-        snprintf(creator, sizeof(creator), "pid %d, %s", pid, (procName && procName[0]) ? procName : "unknown");
-        setProperty("IOUserClientCreator", creator);
+        phx::telemetry::formatUserClientCreator(creator, sizeof(creator), pid, procName);
+        setProperty(phx::telemetry::kIOUserClientCreatorKey, creator);
         setProperty("API", "Metal");
         return true;
     }
-    void updateTelemetry(const PhxPidTelemetry &entry) {
-        if (entry.procName[0]) {
-            char creator[64];
-            snprintf(creator, sizeof(creator), "pid %d, %s", entry.pid, entry.procName);
-            setProperty("IOUserClientCreator", creator);
+    // Materialize the AppUsage OSArray only on the throttled telemetry cadence and only when the
+    // accumulated value changed: never on the GPU submit/retire hotpath. Schema verified against
+    // Stats ProcessReader.parseClient(): AppUsage is an OSArray of OSDictionary entries each carrying
+    // accumulatedGPUTime as a 64-bit OSNumber (nanoseconds). One aggregated entry keeps queues == 1.
+    void publishAppUsage(uint64_t accumulatedNs) {
+        OSDictionary *usage = OSDictionary::withCapacity(1);
+        OSArray *array = OSArray::withCapacity(phx::telemetry::kAppUsageQueuesPerClient);
+        OSNumber *num = OSNumber::withNumber(accumulatedNs, 64);
+        if (usage && array && num) {
+            usage->setObject(phx::telemetry::kAccumulatedGpuTimeKey, num);
+            array->setObject(usage);
+            setProperty(phx::telemetry::kAppUsageKey, array);
         }
-        setProperty("lastSubmittedTime", entry.lastSubmittedAbs, 64);
-        setProperty("accumulatedGPUTime", entry.accumulatedGpuNs, 64);
-        setProperty("vramUsedBytes", entry.vramBytes, 64);
-        setProperty("gttUsedBytes", entry.gttBytes, 64);
-        setProperty("hostUsedBytes", entry.hostBytes, 64);
+        if (num) num->release();
+        if (array) array->release();
+        if (usage) usage->release();
+    }
+    void updateTelemetry(const PhxPidTelemetry &entry) {
+        const uint64_t acc =
+            phx::telemetry::monotonicAccumulatedGpuNs(fAccumulatedGpuNs, entry.accumulatedGpuNs);
+        fAccumulatedGpuNs = acc;
+        if (entry.procName[0] &&
+            strncmp(fPublishedProcName, entry.procName, PHX_TELEMETRY_NAME_LEN) != 0) {
+            char creator[64];
+            phx::telemetry::formatUserClientCreator(creator, sizeof(creator), entry.pid, entry.procName);
+            setProperty(phx::telemetry::kIOUserClientCreatorKey, creator);
+            phx::telemetry::copyProcName(fPublishedProcName, entry.procName);
+        }
+        if (!fPublished || acc != fPublishedAccumulatedGpuNs) {
+            publishAppUsage(acc);
+            setProperty("accumulatedGPUTime", acc, 64);
+            fPublishedAccumulatedGpuNs = acc;
+        }
+        if (!fPublished || entry.lastSubmittedAbs != fPublishedLastSubmittedAbs) {
+            setProperty("lastSubmittedTime", entry.lastSubmittedAbs, 64);
+            fPublishedLastSubmittedAbs = entry.lastSubmittedAbs;
+        }
+        if (!fPublished || entry.vramBytes != fPublishedVramBytes) {
+            setProperty("vramUsedBytes", entry.vramBytes, 64);
+            fPublishedVramBytes = entry.vramBytes;
+        }
+        if (!fPublished || entry.gttBytes != fPublishedGttBytes) {
+            setProperty("gttUsedBytes", entry.gttBytes, 64);
+            fPublishedGttBytes = entry.gttBytes;
+        }
+        if (!fPublished || entry.hostBytes != fPublishedHostBytes) {
+            setProperty("hostUsedBytes", entry.hostBytes, 64);
+            fPublishedHostBytes = entry.hostBytes;
+        }
+        fPublished = true;
     }
     void *getOwningTask() const APPLE_KEXT_OVERRIDE { return nullptr; }
     void *getGPUTask() const APPLE_KEXT_OVERRIDE { return nullptr; }
@@ -298,6 +385,13 @@ public:
         const uint64_t sysUsed = snap.gttUsedBytes + snap.hostUsedBytes;
         const uint64_t gartFree = snap.gttTotalBytes > snap.gttUsedBytes
                                       ? (snap.gttTotalBytes - snap.gttUsedBytes) : 0;
+        // Stats.app reads PerformanceStatistics["In use system memory"] as bytes and divides by
+        // iogpu.wired_limit_mb; vramUsedBytes matches the VRAM ceiling reported by that sysctl.
+        setU64(phx::telemetry::kInUseSystemMemoryKey,
+               phx::telemetry::inUseSystemMemoryBytes(snap.vramUsedBytes));
+        __atomic_store_n(&gIogpuWiredLimitMb,
+                         static_cast<int>(phx::telemetry::wiredLimitMbFromVramTotal(snap.vramTotalBytes)),
+                         __ATOMIC_RELAXED);
         setU32("Device Utilization %", snap.gpuUtilPct);
         setU32("GPU Activity(%)", snap.gpuUtilPct);
         setU64("vramUsedBytes", snap.vramUsedBytes);
@@ -708,6 +802,9 @@ public:
         if (fTelStop || !fTelLock) return;
         PhxGpuTelemetrySnapshot snap;
         if (!queryPhxTelemetry(&snap)) return;
+        __atomic_store_n(&gIogpuWiredLimitMb,
+                         static_cast<int>(phx::telemetry::wiredLimitMbFromVramTotal(snap.vramTotalBytes)),
+                         __ATOMIC_RELAXED);
         IOLockLock(fTelLock);
         if (fTelStop) {
             IOLockUnlock(fTelLock);
@@ -1046,6 +1143,7 @@ public:
     }
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
         ALOG("stop");
+        nvaccelUninstallIogpuSysctl();
 #ifdef NMX_ACCEL
         stopTelemetrySync();
 #endif
@@ -1872,6 +1970,7 @@ SYSCTL_PROC(_debug, OID_AUTO, nvaccel_crc, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LO
 static bool gSysctlInstalled = false;
 static void nvaccelInstallSysctl(void)
 {
+    nvaccelInstallIogpuSysctl();
     if (gSysctlInstalled) return;
 #if defined(NMX_ACCEL) && !defined(PHX_FB)
     // only this one: the NVIDIA accelerator may be loaded too, and owns the debug.nvaccel* names
