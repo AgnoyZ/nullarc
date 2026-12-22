@@ -775,8 +775,14 @@ int nvmtl_g1_runtime_validate_vs(const nvmtl_g1_runtime_compiled_shader *vs, con
     const uint32_t last = g1_rt_rd32(vs->isa + (vs->isa_bytes - 4u));
     /* Classic NGG-VS (no [[stage_in]] vertex inputs, <=1 buffer BDA, 0 scalars) starts with the
      * s_mov_b32 ring_offsets prefix (0xBE8E010C). Multi-buffer / [[stage_in]] VS layouts place
-     * the attribute ring or vertex-input table differently and ACO emits a different prologue. */
-    const int classic_ngg = (vs->num_inputs == 0u && vs->n_buffers <= 1u && vs->n_scalars == 0u);
+     * the attribute ring or vertex-input table differently and ACO emits a different prologue.
+     * A 0-buffer NGG-VS with an exported attribute-ring V# (Wave 14 fullscreen resolve VS) has no
+     * ring_offsets prefix because s[0:1] carry the ring V#; ACO emits 0xBFB50003 there. Keep every
+     * other 0-buffer prologue fail-closed so the classic prefix invariant still rejects bad ISA. */
+    const int zero_buf_ngg = (vs->num_inputs == 0u && vs->n_buffers == 0u &&
+                              vs->n_scalars == 0u && first == 0xBFB50003u);
+    const int classic_ngg = (vs->num_inputs == 0u && vs->n_buffers <= 1u &&
+                             vs->n_scalars == 0u && !zero_buf_ngg);
     if (classic_ngg && first != NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0) {
         if (err) *err = "NGG-VS ISA missing s[0:1] ring_offsets prefix";
         return -1;

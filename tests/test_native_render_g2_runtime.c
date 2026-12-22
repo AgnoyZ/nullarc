@@ -203,18 +203,75 @@ static int mock_make_isa(uint8_t **out_isa, uint32_t *out_bytes, uint32_t stage,
     return 0;
 }
 
+/* Wave 14 W14-NM1: synthetic metadata mirroring the real dylib compile of g2_resolve_vs/ps.ll
+ * (0-buffer NGG-VS exporting one varying via the attr ring; 4-texture 0-sampler resolve PS). */
+static void mock_fill_resolve_vs_meta(nvmtl_g1_runtime_compiled_shader *s)
+{
+    memset(s, 0, sizeof *s);
+    s->wave_size = 32u;
+    s->rsrc1 = 0x082C0003u;
+    s->rsrc2 = 0x00000009u;
+    s->rsrc3 = 0x003FFFFFu;
+    s->rsrc4 = 0x03000001u;
+    s->scratch_bytes_per_wave = 2304u;
+    s->user_sgprs = 4u;
+    s->num_inputs = 0u;
+    s->num_outputs = 2u;
+    s->spi_vs_out_config = 0u;
+    s->spi_shader_pos_format = 4u;
+    s->pa_cl_vs_out_cntl = 0u;
+    s->vs_param_exports = 1u;
+    s->vs_has_attr_ring = 1u;
+    s->attr_ring_sgpr_offset = 0u;
+    s->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    s->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    s->n_buffers = 0u;
+}
+
+static void mock_fill_resolve_ps_meta(nvmtl_g1_runtime_compiled_shader *s)
+{
+    memset(s, 0, sizeof *s);
+    s->wave_size = 32u;
+    s->rsrc1 = 0x002CC003u;
+    s->rsrc2 = 0x00000005u;
+    s->rsrc3 = 0x007F003Fu;
+    s->rsrc4 = 0x00080000u;
+    s->scratch_bytes_per_wave = 4096u;
+    s->user_sgprs = 2u;
+    s->num_inputs = 1u;
+    s->num_outputs = 1u;
+    s->spi_ps_input_ena = 0x00000002u;
+    s->spi_ps_input_addr = 0x00000002u;
+    s->spi_ps_in_control = 0x00008001u;
+    s->spi_shader_col_format = 4u;
+    s->cb_shader_mask = 0x0Fu;
+    s->spi_baryc_cntl = 0x00020000u;
+    s->db_shader_control = 0x00000010u;
+    s->spi_ps_input_cntl_count = 1u;
+    s->spi_ps_input_cntl[0] = 0u;
+    s->has_textures = 1u;
+    s->n_textures = 4u;
+    s->n_samplers = 0u;
+    s->desc_table_sgpr_offset = 0u;
+    s->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
+    s->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    s->n_buffers = 0u;
+}
+
 static int mock_compile_graphics(const char *air, uint32_t stage, int allow_textures,
                                  nvmtl_g1_runtime_compiled_shader *out, void *vctx)
 {
     mock_compile_ctx *c = (mock_compile_ctx *)vctx;
-    (void)air;
     if (!c || !out) return -1;
     c->calls++;
     c->last_allow_textures = allow_textures ? 1 : 0;
     if (c->fail) return -1;
+    const int is_res_vs = (air && strstr(air, "g2_resolve_vs") != NULL);
+    const int is_res_ps = (air && strstr(air, "g2_resolve_ps") != NULL);
     if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
         c->vs_calls++;
-        mock_fill_vs_meta(out, c);
+        if (is_res_vs) mock_fill_resolve_vs_meta(out);
+        else mock_fill_vs_meta(out, c);
         if (mock_make_isa(&out->isa, &out->isa_bytes, stage, c->bad_vs_isa) != 0) return -1;
         if (c->force_vs_dw0 != 0u && !c->bad_vs_isa) {
             uint32_t *dw = (uint32_t *)(void *)out->isa;
@@ -224,7 +281,8 @@ static int mock_compile_graphics(const char *air, uint32_t stage, int allow_text
     }
     if (stage == NULLARC_AIR_NIR_STAGE_FRAGMENT) {
         c->ps_calls++;
-        mock_fill_ps_meta(out, c);
+        if (is_res_ps) mock_fill_resolve_ps_meta(out);
+        else mock_fill_ps_meta(out, c);
         if (mock_make_isa(&out->isa, &out->isa_bytes, stage, c->bad_ps_isa) != 0) return -1;
         return 0;
     }
@@ -314,7 +372,7 @@ static int mock_fill_native(void *ctx, void *native_buf, uint64_t byte_offset, u
 {
     mock_submit_ctx *m = (mock_submit_ctx *)ctx;
     if (!m || !native_buf || bytes == 0ull) return -1;
-    if (elem_bytes != 1u && elem_bytes != 4u) return -1;
+    if (elem_bytes != 1u && elem_bytes != 2u && elem_bytes != 4u) return -1;
     m->fill_calls++;
     if (m->fill_calls <= 4) {
         m->fill_buf_hist[m->fill_calls - 1] = native_buf;
@@ -664,6 +722,7 @@ typedef struct {
     uint32_t vertex_count;
     int64_t base_vertex;
     uint64_t base_instance;
+    uint32_t instance_count;   /* Wave 14: > 1 exercises PKT3_NUM_INSTANCES / instanced draws */
     uint32_t index_count;
     uint64_t ibo_offset;
     uint64_t ibo_buf_size;
@@ -784,6 +843,8 @@ static uint32_t g2_test_f32_bits(float f)
 
 static uint32_t color_bpp_for_fmt(uint32_t fmt)
 {    switch (fmt) {
+    case NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM: return 1u;
+    case NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM: return 2u;
     case NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT: return 8u;
     case NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT: return 16u;
     default: return 4u;
@@ -890,7 +951,7 @@ static void rig_begin(test_rig *r, const scene_opts *o)
         const uint64_t va = (i == 0u) ? T_RT0_VA : T_RT1_VA;
         const uint64_t va_a = (i == 0u) ? T_RT0_VA_A : (T_RT0_VA_A + 0x40000ull);
         nvmtl_g2_runtime_color_attachment ca;
-        uint32_t pitch = o->rt_w * bpp;
+        uint32_t pitch = (o->rt_w * bpp + 255u) & ~255u;
         if (o->color_pitch_unalign) pitch += 4u;
         fill_color_att(&ca, va, va_a, fmt, o->rt_w, o->rt_h, pitch);
         if (i == 0u && o->color_va_unalign) ca.gpu_va += 0x80ull;
@@ -1015,7 +1076,8 @@ static void rig_add_draws(test_rig *r, const scene_opts *o)
         memset(&dd, 0, sizeof dd);
         dd.mtl_prim_type = o->prim_set ? o->prim_type : NVMTL_G2_MTL_PRIM_TRIANGLE;
         dd.mtl_index_type = NVMTL_G2_MTL_INDEX_UINT16;
-        dd.instance_count = o->zero_instance_count ? 0u : 1u;
+        dd.instance_count = o->zero_instance_count ? 0u
+                           : (o->instance_count ? o->instance_count : 1u);
         dd.vertex_count = o->zero_vertex_count ? 0u : ((o->vertex_count != 0u) ? o->vertex_count : 3u);
         dd.indirect = o->indirect_draw;
         dd.tessellation = o->tess_draw;
@@ -1447,6 +1509,7 @@ static void test_multi_draw(void)
     test_rig r;
     scene_opts o;
     uint32_t v = 0u;
+    size_t p = 0u;
     nvmtl_g2_runtime_stats st;
 
     rig_init(&r);
@@ -1468,6 +1531,29 @@ static void test_multi_draw(void)
           v == 5u, "multi-draw VGT_INSTANCE_BASE_ID");
     nvmtl_g2_runtime_stats_get(&st);
     CHECK(st.g2_draws == 3ull && st.g2_submits == 1ull, "multi-draw telemetry counts draws");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Wave 14 W14-NM1: instanced non-indexed draw (instanceCount > 1 + baseInstance). */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    o.instance_count = 4u;
+    o.vertex_start = 2ull;
+    o.vertex_count = 6u;
+    o.base_instance = 9ull;
+    const int rci2 = run_scene(&r, &o);
+    if (rci2 != 0) fprintf(stderr, "instanced non-indexed failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rci2 == 0 && r.res.draws_emitted == 1u && r.res.indexed_draws == 0u,
+          "instanced non-indexed draw encodes/submits");
+    CHECK(test_ib_find_packet(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_NUM_INSTANCES, &p) == 0 &&
+          r.m.last_ib[p + 1u] == 4u, "instanced non-indexed NUM_INSTANCES = 4");
+    CHECK(test_ib_find_packet(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO, &p) == 0 &&
+          r.m.last_ib[p + 1u] == 6u && r.m.last_ib[p + 2u] == NVMTL_G2_V_0287F0_DI_SRC_SEL_AUTO_INDEX,
+          "instanced non-indexed DRAW_INDEX_AUTO count 6");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 2u, NVMTL_R_030928_GE_INDX_OFFSET, &v) == 0 &&
+          v == 2u && test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 2u,
+                                      NVMTL_R_030968_VGT_INSTANCE_BASE_ID, &v) == 0 && v == 9u,
+          "instanced non-indexed offsets = {vertex_start 2, base_instance 9}");
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 
@@ -1513,6 +1599,45 @@ static void test_multi_draw(void)
           "mixed emits two DRAW_INDEX_2");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 4u, NVMTL_G2_R_03090C_VGT_INDEX_TYPE, &v) == 0 &&
           v == NVMTL_G2_V_03090C_VGT_INDEX_32, "last VGT_INDEX_TYPE reflects second draw (u32)");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Wave 14 W14-NM1: instanced indexed draws (instanceCount > 1, baseVertex, baseInstance). */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    o.indexed_mode = 1;
+    o.instance_count = 5u;
+    o.base_vertex = 4;
+    o.base_instance = 7u;
+    const int rci = run_scene(&r, &o);
+    if (rci != 0) fprintf(stderr, "instanced indexed failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rci == 0 && r.res.draws_emitted == 1u && r.res.indexed_draws == 1u,
+          "instanced UInt16 indexed draw encodes/submits");
+    CHECK(test_ib_find_packet(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_NUM_INSTANCES, &p) == 0 &&
+          r.m.last_ib[p + 1u] == 5u, "instanced indexed NUM_INSTANCES = 5");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 2u, NVMTL_R_030928_GE_INDX_OFFSET, &v) == 0 &&
+          v == 4u, "instanced indexed GE_INDX_OFFSET = base_vertex 4");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 2u, NVMTL_R_030968_VGT_INSTANCE_BASE_ID, &v) == 0 &&
+          v == 7u, "instanced indexed VGT_INSTANCE_BASE_ID = base_instance 7");
+    CHECK(test_ib_find_packet(r.m.last_ib, r.m.last_ib_dwords, NVMTL_G2_PKT3_DRAW_INDEX_2, &p) == 0 &&
+          r.m.last_ib[p + 4u] == 6u && r.m.last_ib[p + 5u] == NVMTL_G2_V_0287F0_DI_SRC_SEL_DMA,
+          "instanced indexed DRAW_INDEX_2 still carries index count 6 + DI_SRC_SEL_DMA");
+    /* VS user SGPRs end with {base_vertex, first_instance} pair. */
+    {
+        int pair_ok = 0;
+        for (uint32_t k = 0u; k + 1u < 16u; k++) {
+            uint32_t a = 0u, b = 0u;
+            if (test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                                 NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u * k, &a) == 0 &&
+                test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                                 NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u * (k + 1u), &b) == 0 &&
+                a == 4u && b == 7u) {
+                pair_ok = 1;
+                break;
+            }
+        }
+        CHECK(pair_ok, "instanced indexed USER_DATA_GS tail = {base_vertex 4, first_instance 7}");
+    }
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 }
@@ -1590,38 +1715,54 @@ static void test_split_release_mem_fence(void)
 
 static void test_color_formats(void)
 {
-    static const uint32_t fmts[5] = {
+    /* Wave 14 W14-NM1: extended real-app color format parity (incl. BGRA8 sRGB, R8, RG8) plus
+     * GFX11 ROUND_MODE for float targets and FORCE_DST_ALPHA_1 for single/dual-channel targets. */
+    static const uint32_t fmts[8] = {
         NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM,
         NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB,
         NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB,
+        NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM,
         NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT,
         NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT,
     };
-    static const uint32_t cb_fmts[5] = {
+    static const uint32_t cb_fmts[8] = {
         NVMTL_G2_V_028C70_COLOR_8_8_8_8,
         NVMTL_G2_V_028C70_COLOR_8_8_8_8,
         NVMTL_G2_V_028C70_COLOR_8_8_8_8,
+        NVMTL_G2_V_028C70_COLOR_8_8_8_8,
+        NVMTL_G2_V_028C70_COLOR_8,
+        NVMTL_G2_V_028C70_COLOR_8_8,
         NVMTL_G2_V_028C70_COLOR_16_16_16_16,
         NVMTL_G2_V_028C70_COLOR_32_32_32_32,
     };
-    static const uint32_t num_types[5] = {
+    static const uint32_t num_types[8] = {
         NVMTL_G2_V_028C70_NUMBER_UNORM,
         NVMTL_G2_V_028C70_NUMBER_SRGB,
         NVMTL_G2_V_028C70_NUMBER_UNORM,
+        NVMTL_G2_V_028C70_NUMBER_SRGB,
+        NVMTL_G2_V_028C70_NUMBER_UNORM,
+        NVMTL_G2_V_028C70_NUMBER_UNORM,
         NVMTL_G2_V_028C70_NUMBER_FLOAT,
         NVMTL_G2_V_028C70_NUMBER_FLOAT,
     };
-    static const uint32_t comp_swaps[5] = {
+    static const uint32_t comp_swaps[8] = {
         NVMTL_V_028C70_SWAP_STD,
         NVMTL_V_028C70_SWAP_STD,
         NVMTL_V_028C70_SWAP_ALT,
+        NVMTL_V_028C70_SWAP_ALT,
+        NVMTL_V_028C70_SWAP_STD,
+        NVMTL_V_028C70_SWAP_STD,
         NVMTL_V_028C70_SWAP_STD,
         NVMTL_V_028C70_SWAP_STD,
     };
-    static const uint32_t blend_clamps[5] = { 1u, 1u, 1u, 0u, 0u };
-    static const uint32_t pxs[5] = { 64u, 64u, 64u, 64u, 64u };
+    static const uint32_t blend_clamps[8] = { 1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u };
+    static const uint32_t round_modes[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u };
+    static const uint32_t force_alpha[8] = { 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u };
+    static const uint32_t pxs[8] = { 64u, 64u, 64u, 64u, 256u, 128u, 64u, 64u };
 
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 8; i++) {
         test_rig r;
         scene_opts o;
         uint32_t v = 0u;
@@ -1635,9 +1776,10 @@ static void test_color_formats(void)
                                   NVMTL_S_028C70_NUMBER_TYPE(num_types[i]) |
                                   NVMTL_S_028C70_COMP_SWAP(comp_swaps[i]) |
                                   NVMTL_S_028C70_BLEND_CLAMP(blend_clamps[i]) |
-                                  NVMTL_S_028C70_SIMPLE_FLOAT(1u);
+                                  NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
+                                  NVMTL_G2_S_028C70_ROUND_MODE(round_modes[i]);
         CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_INFO(0u), &v) == 0 &&
-              v == exp_info, "CB_COLOR0_INFO format/number/swap/clamp");
+              v == exp_info, "CB_COLOR0_INFO format/number/swap/clamp/round");
         CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_BASE(0u), &v) == 0 &&
               v == (uint32_t)((T_RT0_VA >> 8) & 0xFFFFFFFFull), "CB_COLOR0_BASE = rt_va >> 8");
         CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_BASE_EXT(0u), &v) == 0 &&
@@ -1645,6 +1787,9 @@ static void test_color_formats(void)
         CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_ATTRIB2(0u), &v) == 0 &&
               v == (NVMTL_S_028EC0_MIP0_HEIGHT(63u) | NVMTL_S_028EC0_MIP0_WIDTH(pxs[i] - 1u) |
                     NVMTL_S_028EC0_MAX_MIP(0u)), "CB_COLOR0_ATTRIB2 pitch/height");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_ATTRIB(0u), &v) == 0 &&
+              v == NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(force_alpha[i]),
+              "CB_COLOR0_ATTRIB FORCE_DST_ALPHA_1 (R8/RG8)");
         CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_ATTRIB3(0u), &v) == 0 &&
               v == (NVMTL_S_028EE0_MIP0_DEPTH(1u) | NVMTL_S_028EE0_COLOR_SW_MODE(NVMTL_ADDR_SW_LINEAR) |
                     NVMTL_S_028EE0_RESOURCE_TYPE(NVMTL_ADDR_RSRC_TEX_2D)), "CB_COLOR0_ATTRIB3 linear 2D");
@@ -1656,10 +1801,7 @@ static void test_color_formats(void)
     {
         scene_opts o;
         scene_opts_defaults(&o);
-        o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB;
-        expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_FORMAT, "BGRA8 sRGB unsupported format");
-        scene_opts_defaults(&o);
-        o.color_fmt0 = 10u;
+        o.color_fmt0 = 199u; /* not a supported G2 CB pixel format */
         expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_FORMAT, "unknown color format rejected");
         scene_opts_defaults(&o);
         o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
@@ -2091,10 +2233,41 @@ static void test_depth_d32f(void)
     o.depth_unalign_s = 1;
     expect_scene_fail(&o, NVMTL_G2_FB_DEPTH_UNALIGNED_OR_LINEAR, "unaligned stencil S8 VA rejected");
 
+    /* Wave 14 W14-NM1: Depth16Unorm (Z_16) 1x depth is supported: DB_Z_INFO FORMAT=Z_16, SW_64KB_Z_X,
+     * ITERATE_256, depth-only DB_STENCIL_INFO, and host clear fill of 16-bit elements. */
+    {
+        test_rig r16;
+        scene_opts o16;
+        uint32_t v = 0u;
+        rig_init(&r16);
+        scene_opts_defaults(&o16);
+        o16.depth_mode = 1;
+        o16.depth_override = 1;
+        o16.depth_load_clear = 1;
+        const int rc16 = run_scene(&r16, &o16);
+        if (rc16 != 0) fprintf(stderr, "Depth16Unorm pass failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc16 == 0 && r16.res.depth_stencil_draws == 1u, "Depth16Unorm depth pass encodes/submits");
+        CHECK(test_ib_find_reg(r16.m.last_ib, r16.m.last_ib_dwords, 0u, NVMTL_R_028040_DB_Z_INFO, &v) == 0 &&
+              v == (NVMTL_G2_S_028040_FORMAT(NVMTL_G2_V_028040_Z_16) |
+                    NVMTL_G2_S_028040_NUM_SAMPLES(0u) |
+                    NVMTL_G2_S_028040_SW_MODE(NVMTL_G2_ADDR_SW_64KB_Z_X) |
+                    NVMTL_G2_S_028040_MAXMIP(0u) |
+                    NVMTL_G2_S_028040_ITERATE_256(1u)),
+              "Depth16Unorm DB_Z_INFO Z_16 + SW_64KB_Z_X + ITERATE_256");
+        CHECK(test_ib_find_reg(r16.m.last_ib, r16.m.last_ib_dwords, 0u, NVMTL_R_028044_DB_STENCIL_INFO, &v) == 0 &&
+              v == NVMTL_G2_S_028044_ITERATE_256(1u), "Depth16Unorm DB_STENCIL_INFO invalid + ITERATE_256");
+        CHECK(r16.m.fill_calls == 1u && r16.m.last_fill_elem == 2u && r16.m.last_fill_pattern == 0xFFFFu,
+              "Depth16Unorm clear fills 16-bit elements with quantized 1.0 (0xFFFF)");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r16);
+    }
+
+    /* Depth16Unorm with a stencil attachment stays fail-closed. */
     scene_opts_defaults(&o);
     o.depth_mode = 1;
     o.depth_override = 1;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_FORMAT, "Depth16Unorm depth format rejected");
+    o.depth_mode = 2;
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_FORMAT, "Depth16Unorm with stencil rejected");
 
     scene_opts_defaults(&o);
     o.depth_mode = 1;
@@ -3632,13 +3805,15 @@ static void test_p10_3b_msaa4x_resolve(void)
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 
-    /* Negative: a 4x MSAA resolve must fail closed. The G2 runtime has no texture2d_ms sampling PS (the AIR
-     * front end refuses that type), so the old "resolve" slice only rebound CB0 and re-ran the caller's solid
-     * PS, painting a flat colour instead of averaging the four samples. That is the msaa4x_resolve failure;
-     * refuse rather than emit a wrong image. */
+    /* Wave 14 W14-NM1 positive: 4x MSAA resolve now emits a native 1x continuation pass:
+     * inter-pass barrier (VGT_FLUSH + PWS CB flush + TCP/GL1/GL2/GLK/GLI invalidation ACQUIRE_MEM +
+     * cold reset), 4 sample-plane T# descriptors at Set-0 offsets 0/32/64/96, fullscreen resolve
+     * VS/PS draw and final PWS flush. */
     {
         test_rig rr;
         scene_opts ro;
+        uint8_t set0[256];
+        memset(set0, 0, sizeof set0);
         rig_init(&rr);
         scene_opts_defaults(&ro);
         ro.color_sample_count = 4u;
@@ -3649,6 +3824,7 @@ static void test_p10_3b_msaa4x_resolve(void)
         rca.sample_count = 4u;
         rca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
         rca.has_resolve = 1;
+        rca.native_buf_size = 64ull * 256ull * 4ull; /* 4 linear sample-split planes */
         rca.resolve_gpu_va = T_RESOLVE_VA;
         rca.resolve_vmid_a_va = T_RT0_VA_A + 0x80000ull;
         rca.resolve_vmid_a_bytes = 64ull * 256ull;
@@ -3662,15 +3838,162 @@ static void test_p10_3b_msaa4x_resolve(void)
         nvmtl_g2_runtime_capture_set_color_attachment(rr.cap, 0u, &rca);
         rig_add_draws(&rr, &ro);
         rig_end(&rr);
+        rr.io.set0_va = T_SET0_VA;
+        rr.io.set0_cpu_buf = set0;
+        rr.io.set0_cap = sizeof set0;
         rig_install_hook(&rr);
+        nvmtl_g2_runtime_stats_reset();
         const int rrc = nvmtl_g2_runtime_encode_and_submit(rr.cap, &rr.io, &rr.res);
-        CHECK(rrc != 0 && rr.m.submit_calls == 0 && rr.res.resolve_emitted == 0u,
-              "G2 4x MSAA resolve fails closed");
-        const char *err = nvmtl_g2_runtime_last_error();
-        CHECK(err && strstr(err, "texture2d_ms") != NULL,
-              "MSAA resolve refusal names the missing texture2d_ms sampling PS");
+        if (rrc != 0) fprintf(stderr, "W14 MSAA resolve encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rrc == 0 && rr.m.submit_calls == 1 && rr.res.resolve_emitted == 1u &&
+              rr.res.sample_count == 4u && rr.res.set0_bytes_written == 128u,
+              "W14 G2 4x MSAA resolve encodes/submits native continuation pass");
+        CHECK(rr.m.register_calls == 4, "W14 resolve registers main VS/PS + resolve VS/PS ISA");
+        CHECK(rr.m.scratch_calls == 1 && rr.m.last_scratch_bpw == 4096u,
+              "W14 resolve scratch ring sized for resolve PS 4096 B/wave");
+        CHECK(test_ib_count_op(rr.m.last_ib, rr.m.last_ib_dwords, NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) == 2u,
+              "W14 resolve emits main draw + 3-vertex resolve DRAW_INDEX_AUTO");
+        uint32_t v = 0u;
+        /* Resolve continuation pass switches CB0 to the 1x target and restores 1x MSAA state. */
+        CHECK(test_ib_find_reg(rr.m.last_ib, rr.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_BASE(0u), &v) == 0,
+              "W14 resolve CB_COLOR0_BASE present");
+        /* Find the LAST CB_COLOR0_BASE write = resolve target. */
+        uint32_t last_base = 0u;
+        for (size_t i = 0u; i + 2u < rr.m.last_ib_dwords; i++) {
+            if (rr.m.last_ib[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u) &&
+                rr.m.last_ib[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_G2_CB_COLOR_BASE(0u)))
+                last_base = rr.m.last_ib[i + 2u];
+        }
+        CHECK(last_base == (uint32_t)((T_RESOLVE_VA >> 8) & 0xFFFFFFFFull),
+              "W14 resolve CB_COLOR0_BASE = resolve target VA >> 8");
+        CHECK(test_ib_find_reg(rr.m.last_ib, rr.m.last_ib_dwords, 0u, NVMTL_G2_CB_COLOR_ATTRIB(0u), &v) == 0,
+              "W14 resolve CB_COLOR0_ATTRIB present");
+        /* PWS barrier ACQUIRE_MEM carries GLV/GL1/GL2/GLK/GLI invalidation + forward ordering. */
+        int saw_interpass_inv = 0;
+        for (size_t i = 0u; i + 8u < rr.m.last_ib_dwords; i++) {
+            if (rr.m.last_ib[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_ACQUIRE_MEM, 7u) &&
+                (rr.m.last_ib[i + 1u] & NVMTL_GFX11_S_581B_PWS_ENA2(1u)) != 0u &&
+                (rr.m.last_ib[i + 6u] & NVMTL_GFX11_S_586B_PWS_ENA(1u)) != 0u) {
+                const uint32_t gcr = rr.m.last_ib[i + 7u];
+                const uint32_t want = NVMTL_GFX11_S_587_SEQ(NVMTL_GFX11_V_587_SEQ_FORWARD) |
+                                      NVMTL_G2_S_587_GLI_INV(NVMTL_G2_V_587_GLI_ALL) |
+                                      NVMTL_GFX11_S_587_GLK_INV(1u) |
+                                      NVMTL_GFX11_S_587_GLV_INV(1u) |
+                                      NVMTL_GFX11_S_587_GL1_INV(1u) |
+                                      NVMTL_GFX11_S_587_GL2_INV(1u);
+                if ((gcr & want) == want) saw_interpass_inv++;
+            }
+        }
+        CHECK(saw_interpass_inv >= 1, "W14 resolve emits inter-pass PWS ACQUIRE_MEM with TCP/GL1/GL2/GLK/GLI invalidation");
+        /* Four sample-plane T# descriptors at Set-0 offsets 0/32/64/96. */
+        uint32_t t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;
+        memcpy(&t0, set0 + 0u, 4u);
+        memcpy(&t1, set0 + 32u, 4u);
+        memcpy(&t2, set0 + 64u, 4u);
+        memcpy(&t3, set0 + 96u, 4u);
+        const uint64_t plane_bytes = 256ull * 64ull;
+        CHECK(t0 == (uint32_t)((T_RT0_VA >> 8) & 0xFFFFFFFFull) &&
+              t1 == (uint32_t)(((T_RT0_VA + plane_bytes) >> 8) & 0xFFFFFFFFull) &&
+              t2 == (uint32_t)(((T_RT0_VA + 2ull * plane_bytes) >> 8) & 0xFFFFFFFFull) &&
+              t3 == (uint32_t)(((T_RT0_VA + 3ull * plane_bytes) >> 8) & 0xFFFFFFFFull),
+              "W14 resolve Set-0 holds four sample-plane T# descriptors at +0/+32/+64/+96");
+        {
+            uint32_t w1 = 0u, w2 = 0u, w3 = 0u;
+            memcpy(&w1, set0 + 4u, 4u);
+            memcpy(&w2, set0 + 8u, 4u);
+            memcpy(&w3, set0 + 12u, 4u);
+            const uint32_t tfmt = (w1 >> 20) & 0x1FFu;
+            const uint32_t w_m1 = ((w1 >> 30) & 0x3u) | ((w2 & 0x3FFFu) << 2);
+            const uint32_t h_m1 = (w2 >> 14) & 0xFFFFu;
+            CHECK(tfmt == NVMTL_GFX11_IMG_FMT_8_8_8_8_UNORM && w_m1 == 63u && h_m1 == 63u &&
+                  ((w3 >> 28) & 0xFu) == NVMTL_GFX11_SQ_RSRC_IMG_2D &&
+                  ((w3 >> 20) & 0x1Fu) == NVMTL_GFX11_SW_LINEAR,
+                  "W14 resolve T# format 8_8_8_8_UNORM, 64x64, 2D SW_LINEAR");
+        }
+        /* Resolve PS user data points at the resolve Set-0 table (offset 0 here). */
+        uint32_t ud0 = 0u, ud1 = 0u;
+        CHECK(test_ib_find_reg(rr.m.last_ib, rr.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &ud0) == 0 &&
+              test_ib_find_reg(rr.m.last_ib, rr.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &ud1) == 0 &&
+              ud0 == (uint32_t)(T_SET0_VA & 0xFFFFFFFFull) &&
+              ud1 == (uint32_t)(T_SET0_VA >> 32),
+              "W14 resolve PS USER_DATA_PS[0:1] = resolve Set-0 table BDA");
+        nvmtl_g2_runtime_stats_get(&st);
+        CHECK(st.g2_msaa_draws == 1ull && st.g2_resolve_passes == 1ull && st.g2_submits == 1ull,
+              "W14 resolve telemetry (msaa + resolve pass)");
         nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
         rig_destroy(&rr);
+    }
+
+    /* Negative: 4x MSAA resolve without a Set-0 staging slot fails closed. */
+    {
+        test_rig rn;
+        scene_opts on;
+        rig_init(&rn);
+        scene_opts_defaults(&on);
+        on.color_sample_count = 4u;
+        on.pipe_sample_count = 4u;
+        rig_begin(&rn, &on);
+        nvmtl_g2_runtime_color_attachment rca;
+        fill_color_att(&rca, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 64u, 64u, 256u);
+        rca.sample_count = 4u;
+        rca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+        rca.has_resolve = 1;
+        rca.native_buf_size = 64ull * 256ull * 4ull;
+        rca.resolve_gpu_va = T_RESOLVE_VA;
+        rca.resolve_native_buf = (void *)(uintptr_t)0x44444447u;
+        rca.resolve_native_buf_va = T_RESOLVE_VA;
+        rca.resolve_native_buf_size = 64ull * 256ull;
+        rca.resolve_width = 64u;
+        rca.resolve_height = 64u;
+        rca.resolve_pitch_bytes = 256u;
+        rca.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        nvmtl_g2_runtime_capture_set_color_attachment(rn.cap, 0u, &rca);
+        rig_add_draws(&rn, &on);
+        rig_end(&rn);
+        rig_install_hook(&rn);
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_encode_and_submit(rn.cap, &rn.io, &rn.res) == -1 && rn.m.submit_calls == 0,
+              "W14 resolve without Set-0 staging slot fails closed");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve missing Set-0 slot => UNSUPPORTED_RESOLVE");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rn);
+    }
+
+    /* Negative: 4x MSAA source without a full 4-plane native backing span fails closed. */
+    {
+        test_rig rs;
+        scene_opts os;
+        rig_init(&rs);
+        scene_opts_defaults(&os);
+        os.color_sample_count = 4u;
+        os.pipe_sample_count = 4u;
+        rig_begin(&rs, &os);
+        nvmtl_g2_runtime_color_attachment rca;
+        fill_color_att(&rca, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 64u, 64u, 256u);
+        rca.sample_count = 4u;
+        rca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+        rca.has_resolve = 1;
+        rca.native_buf_size = 64ull * 256ull; /* only one plane */
+        rca.resolve_gpu_va = T_RESOLVE_VA;
+        rca.resolve_native_buf = (void *)(uintptr_t)0x44444448u;
+        rca.resolve_native_buf_va = T_RESOLVE_VA;
+        rca.resolve_native_buf_size = 64ull * 256ull;
+        rca.resolve_width = 64u;
+        rca.resolve_height = 64u;
+        rca.resolve_pitch_bytes = 256u;
+        rca.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        nvmtl_g2_runtime_capture_set_color_attachment(rs.cap, 0u, &rca);
+        rig_add_draws(&rs, &os);
+        rig_end(&rs);
+        rig_install_hook(&rs);
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_encode_and_submit(rs.cap, &rs.io, &rs.res) == -1 && rs.m.submit_calls == 0,
+              "W14 resolve with undersized source backing span fails closed");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve source span too small => UNSUPPORTED_RESOLVE");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rs);
     }
 
     /* Negative: 8x MSAA rejected fail-closed. */
@@ -4358,6 +4681,54 @@ static void test_air_nir_bridge_real_dylib(void)
         rig_destroy(&r);
     }
 
+    if (have_vs && have_ps) {
+        /* Wave 14 W14-NM1: real dylib compiles the built-in resolve VS + 4-plane PS AIR through the
+         * Graphics ABI v2 bridge and the full 4x MSAA resolve IB encodes + validates. */
+        uint8_t set0[256];
+        memset(set0, 0, sizeof set0);
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.color_sample_count = 4u;
+        o.pipe_sample_count = 4u;
+        o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        o.vs_air_text = vs_ll;
+        o.ps_air_text = ps_ll;
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_color_attachment rca;
+        fill_color_att(&rca, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, 64u, 64u, 256u);
+        rca.sample_count = 4u;
+        rca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+        rca.has_resolve = 1;
+        rca.native_buf_size = 64ull * 256ull * 4ull;
+        rca.resolve_gpu_va = T_RESOLVE_VA;
+        rca.resolve_native_buf = (void *)(uintptr_t)0x44444449u;
+        rca.resolve_native_buf_va = T_RESOLVE_VA;
+        rca.resolve_native_buf_size = 64ull * 256ull;
+        rca.resolve_width = 64u;
+        rca.resolve_height = 64u;
+        rca.resolve_pitch_bytes = 256u;
+        rca.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        nvmtl_g2_runtime_capture_set_color_attachment(r.cap, 0u, &rca);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        hook_calls = 0;
+        nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+        nvmtl_g2_runtime_stats_reset();
+        const int rrc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rrc != 0) fprintf(stderr, "W14 real-dylib resolve encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rrc == 0 && r.m.submit_calls == 1 && r.res.resolve_emitted == 1u && hook_calls == 0,
+              "W14 real dylib: built-in resolve VS/PS compile + native resolve pass encodes/submits");
+        CHECK(test_ib_count_op(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) == 2u,
+              "W14 real dylib: resolve IB emits main + fullscreen resolve draw");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
     if (have_vs && have_mrt2) {
         test_rig r;
         scene_opts o;
@@ -4810,11 +5181,16 @@ static void test_w11_surface_backing_plan(void)
           p.eligible == 0,
           "W11 backing plan: Depth32Float_Stencil8 4x fails closed");
 
-    /* Depth16Unorm / Depth24_Stencil8 / Stencil8: MUST fail closed! */
+    /* Wave 14: Depth16Unorm 1x is eligible (Z_16, SW_64KB_Z_X, 64 KiB aligned); 4x and others fail closed. */
     CHECK(nvmtl_g2_runtime_plan_surface_backing(
-              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH16_UNORM, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 0 &&
-          p.eligible == 0 && p.primary_bytes == 0u,
-          "W11 backing plan: Depth16Unorm fails closed");
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH16_UNORM, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 1 &&
+          p.eligible == 1 && p.is_depth == 1 && p.has_stencil == 0 &&
+          p.sw_mode == 24u && p.align_bytes == ALIGN_64K &&
+          p.primary_bytes >= ALIGN_64K && (p.primary_bytes % ALIGN_64K) == 0u,
+          "W14 backing plan: Depth16Unorm 1x eligible (Z_16 SW_64KB_Z_X 64 KiB)");
+    CHECK(nvmtl_g2_runtime_plan_surface_backing(
+              T2D_MS, NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH16_UNORM, 64u, 64u, 4u, 1u, 1u, 1u, &p) == 0 &&
+          p.eligible == 0, "W14 backing plan: Depth16Unorm 4x fails closed");
     CHECK(nvmtl_g2_runtime_plan_surface_backing(
               T2D, 255u /* Depth24Unorm_Stencil8 */, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 0 &&
           p.eligible == 0,
@@ -5482,11 +5858,126 @@ static void test_wave13_g2_depth_stencil_scenes(void)
     }
 }
 
+/* ---- Wave 14 W14-NM1: SRV descriptor parity for real-app color formats ------------------------------------------ */
+
+static void test_wave14_format_srv_desc_parity(void)
+{
+    struct {
+        nvmtl_g1_pixel_format g1fmt;
+        uint32_t mtl_fmt;
+        uint32_t img_fmt;
+        uint32_t pitch;
+        uint32_t exp_sel[4];
+        uint32_t bc_swz;
+    } cases[5] = {
+        { NVMTL_G1_FMT_BGRA8_SRGB, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB,
+          NVMTL_GFX11_IMG_FMT_8_8_8_8_SRGB, 256u,
+          { NVMTL_GFX11_SQ_SEL_Z, NVMTL_GFX11_SQ_SEL_Y, NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_W },
+          NVMTL_GFX11_BC_SWIZZLE_ZYXW },
+        { NVMTL_G1_FMT_RGBA8_SRGB, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB,
+          NVMTL_GFX11_IMG_FMT_8_8_8_8_SRGB, 256u,
+          { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_Y, NVMTL_GFX11_SQ_SEL_Z, NVMTL_GFX11_SQ_SEL_W },
+          NVMTL_GFX11_BC_SWIZZLE_XYZW },
+        { NVMTL_G1_FMT_RGBA16_FLOAT, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+          NVMTL_GFX11_IMG_FMT_16_16_16_16_FLOAT, 512u,
+          { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_Y, NVMTL_GFX11_SQ_SEL_Z, NVMTL_GFX11_SQ_SEL_W },
+          NVMTL_GFX11_BC_SWIZZLE_XYZW },
+        { NVMTL_G1_FMT_R8_UNORM, NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM,
+          NVMTL_GFX11_IMG_FMT_8_UNORM, 256u,
+          { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_1 },
+          NVMTL_GFX11_BC_SWIZZLE_XYZW },
+        { NVMTL_G1_FMT_RG8_UNORM, NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM,
+          NVMTL_GFX11_IMG_FMT_8_8_UNORM, 256u,
+          { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_Y, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_1 },
+          NVMTL_GFX11_BC_SWIZZLE_XYZW },
+    };
+    for (size_t ci = 0; ci < 5u; ci++) {
+        /* Direct T# encoder parity. */
+        nvmtl_g1_surface_desc surf;
+        memset(&surf, 0, sizeof surf);
+        surf.format = cases[ci].g1fmt;
+        surf.tex_type = NVMTL_G1_TEX_2D;
+        surf.width = 64u;
+        surf.height = 64u;
+        surf.row_pitch_bytes = cases[ci].pitch;
+        surf.alloc_bytes = (uint64_t)cases[ci].pitch * 64ull;
+        surf.vmid_b_va = 0xFFFF800000400000ull;
+        surf.vmid_a_va = 0x000100400000ull;
+        surf.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+        surf.mip_count = 1u;
+        surf.array_length = 1u;
+        surf.sample_count = 1u;
+        uint32_t t[8];
+        memset(t, 0, sizeof t);
+        const nvmtl_g1_exec_status est = nvmtl_g1_exec_encode_tex_desc(&surf, t);
+        const uint32_t bpp = nvmtl_g2_color_format_bpp((nvmtl_g2_color_format_t)(
+            (cases[ci].mtl_fmt == NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM) ? NVMTL_G2_COLOR_FMT_R8_UNORM :
+            (cases[ci].mtl_fmt == NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM) ? NVMTL_G2_COLOR_FMT_RG8_UNORM :
+            (cases[ci].mtl_fmt == NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT) ? NVMTL_G2_COLOR_FMT_RGBA16_FLOAT :
+            (cases[ci].mtl_fmt == NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB) ? NVMTL_G2_COLOR_FMT_BGRA8_SRGB :
+            NVMTL_G2_COLOR_FMT_RGBA8_SRGB));
+        const uint32_t pitch_px = cases[ci].pitch / bpp;
+        CHECK(est == NVMTL_G1_EXEC_OK, "W14 SRV T# encode ok for real-app format");
+        CHECK(((t[1] >> 20) & 0x1FFu) == cases[ci].img_fmt,
+              "W14 SRV T# image format field matches pixel format");
+        CHECK(((t[3] >> 0) & 7u) == cases[ci].exp_sel[0] &&
+              ((t[3] >> 3) & 7u) == cases[ci].exp_sel[1] &&
+              ((t[3] >> 6) & 7u) == cases[ci].exp_sel[2] &&
+              ((t[3] >> 9) & 7u) == cases[ci].exp_sel[3] &&
+              ((t[3] >> 25) & 7u) == cases[ci].bc_swz,
+              "W14 SRV T# DST_SEL swizzle matches channel layout");
+        CHECK((t[4] & 0x1FFFu) == (pitch_px - 1u),
+              "W14 SRV T# custom linear pitch matches row pitch");
+
+        /* G2 textured pass emits the same T# into the Set-0 slot. */
+        uint8_t set0[64];
+        memset(set0, 0, sizeof set0);
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 1;
+        nvmtl_g2_runtime_pipeline pd;
+        memset(&pd, 0, sizeof pd);
+        pd.color_attachment_count = 1u;
+        pd.sample_count = 1u;
+        pd.color_pixel_format[0] = o.color_fmt0;
+        pd.color_write_mask[0] = 0xFu;
+        nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+        nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &surf);
+        nvmtl_g1_sampler_desc samp;
+        memset(&samp, 0, sizeof samp);
+        samp.min_filter = NVMTL_G1_FILTER_LINEAR;
+        samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
+        samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        samp.max_anisotropy = 1u;
+        nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, &samp);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "W14 SRV textured pass failed: %s\n", nvmtl_g2_runtime_last_error());
+        uint32_t sw1 = 0u;
+        memcpy(&sw1, set0 + 4u, 4u);
+        CHECK(rc == 0 && r.res.textured == 1u && ((sw1 >> 20) & 0x1FFu) == cases[ci].img_fmt,
+              "W14 G2 textured pass writes matching SRV T# format to Set-0");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
 int main(void)
 {
     test_gate_contract();
     test_telemetry_and_format_stats();
     test_compiler_hook();
+    test_wave14_format_srv_desc_parity();
     test_air_nir_bridge_gate_and_fail_closed();
     test_air_nir_bridge_real_dylib();
     test_success_nonindexed_triangle();
