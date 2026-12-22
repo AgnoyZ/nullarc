@@ -86,7 +86,7 @@ class FanMathMirrorTests(unittest.TestCase):
     def test_rpm_scaling_sentinels_and_clamp(self) -> None:
         # Mirror phxsmc::decodeFanRpm(): WMAE returns EC0.FAxS * 100.
         def decode(raw_rpm: int) -> tuple[bool, int]:
-            if raw_rpm in (0xFF00, 0xFFFF, 0xFFFFFFFF):
+            if raw_rpm in (25500, 0xFF00, 0xFFFF, 0xFFFFFFFF):
                 return False, 0
             return True, min(raw_rpm, 10000)
 
@@ -94,17 +94,47 @@ class FanMathMirrorTests(unittest.TestCase):
         self.assertEqual(decode(4500), (True, 4500))
         self.assertEqual(decode(10000), (True, 10000))
         self.assertEqual(decode(10100), (True, 10000))
+        self.assertEqual(decode(25500), (False, 0))
         self.assertEqual(decode(0xFF00), (False, 0))
         self.assertEqual(decode(0xFFFF), (False, 0))
         self.assertEqual(decode(0xFFFFFFFF), (False, 0))
 
         math = _read("src/smcphx/phx_smc_math.h")
         self.assertIn("kFanRpmMax = 10000u", math)
-        self.assertIn("kFanRawSentinelRpm = 0xFF00u", math)
+        self.assertIn("kFanRawSentinelRpm = 25500u", math)
+        self.assertIn("kFanRawSentinelWord = 0xFF00u", math)
         self.assertIn("kFanRpmSentinel16 = 0xFFFFu", math)
         self.assertIn("rawRpm == 0xFFFFFFFFu", math)
         self.assertIn("rawRpm > kFanRpmMax", math)
         self.assertIn("rawRpm = kFanRpmMax", math)
+
+    def test_fan_topology_stable_at_zero_rpm(self) -> None:
+        # Mirror phxsmc::computeFanTopology(): topology follows channel validity, never RPM > 0.
+        def topology(v0: bool, r0: int, v1: bool, r1: int) -> tuple[int, bool, bool, int, int]:
+            if not v0:
+                return (0, False, False, -1, -1)
+            return (2 if v1 else 1, True, v1, r0, r1 if v1 else -1)
+
+        # Dual-fan spinning, dual-fan stopped at 0 RPM, and boot-time cool start are all count=2.
+        self.assertEqual(topology(True, 2200, True, 1900), (2, True, True, 2200, 1900))
+        self.assertEqual(topology(True, 0, True, 0), (2, True, True, 0, 0))
+        self.assertEqual(topology(True, 0, True, 0), (2, True, True, 0, 0))
+        # Single-fan: fan 2 returns 0xFF sentinel (25500) or an ACPI error (invalid) -> count=1.
+        self.assertEqual(topology(True, 2200, False, 0), (1, True, False, 2200, -1))
+        # Absent GZFD/WMAE -> fail closed count=0; orphan fan 2 without fan 1 -> count=0.
+        self.assertEqual(topology(False, 0, False, 0), (0, False, False, -1, -1))
+        self.assertEqual(topology(False, 0, True, 1900), (0, False, False, -1, -1))
+
+        math = _read("src/smcphx/phx_smc_math.h")
+        src = _read("src/smcphx/SMCPhxSensor.cpp")
+        self.assertIn("struct FanTopology", math)
+        self.assertIn("inline FanTopology computeFanTopology(bool fan0Valid, uint32_t fan0Rpm,", math)
+        self.assertIn("t.count = fan1Valid ? 2 : 1;", math)
+        self.assertIn("computeFanTopology(fan0.valid, fan0.rpm, fan1.valid, fan1.rpm)", src)
+        # Regression guard: fan count must never depend on a fan spinning (> 0 RPM).
+        code = _strip_comments(src)
+        self.assertNotIn("fan1.rpm > 0u", code)
+        self.assertNotIn("fan1.rpm > 0", code)
 
     def test_wmae_request_bytes(self) -> None:
         # WMAE Arg1=0x11 branch: TYP0 word (LE) + FEA0=0x03 + DEV0=0x04.
@@ -154,6 +184,72 @@ class FanMathMirrorTests(unittest.TestCase):
         self.assertIn("kFanDescLocationLeftMidRear = 0x0Cu", math)
         self.assertIn("kFanDescLocationRightMidRear = 0x0Eu", math)
         self.assertIn("out[4 + i] = static_cast<uint8_t>(' ')", math)
+
+
+class Flt4ByteKeyTests(unittest.TestCase):
+    """Wave 14C Fix #2: PCPG/PG0R must be registered as 4-byte flt  (valueWithFlt, not valueWithFp)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.src = _read("src/smcphx/SMCPhxSensor.cpp")
+        cls.math = _read("src/smcphx/phx_smc_math.h")
+
+    def test_pcpg_pg0r_use_valuewithflt(self) -> None:
+        code = _strip_comments(self.src)
+
+        def block(key: str) -> str:
+            m = re.search(rf"addKey\(\s*k{key},\s*vsmcPlugin_\.data,\s*(.*?)\);", self.src, re.S)
+            self.assertIsNotNone(m, f"addKey block missing for {key}")
+            return m.group(1)
+
+        for key in ("PCPG", "PG0R"):
+            b = block(key)
+            self.assertIn("valueWithFlt(0.0f", b, f"{key} must use 4-byte valueWithFlt")
+            self.assertNotIn("valueWithFp", b, f"{key} must not use 2-byte valueWithFp")
+            self.assertIn("GpuPowerFltValue(this)", b)
+        # valueWithFp must never be paired with SmcKeyTypeFloat anywhere.
+        self.assertNotRegex(code, r"valueWithFp\([^;]*SmcKeyTypeFloat")
+        self.assertEqual(len(re.findall(r"valueWithFlt\(", code)), 2)
+        self.assertIn("static_assert(sizeof(VirtualSMCAPI::encodeFlt(0.0f)) == 4", code)
+
+    def test_flt_four_byte_golden_vectors(self) -> None:
+        # Live-verified stable tick: debug.phx_smc_gpu_mw=6236 -> 6.236 W LE 50 8d c7 40.
+        golden = {
+            6236: bytes([0x50, 0x8D, 0xC7, 0x40]),
+            10925: bytes([0xCD, 0xCC, 0x2E, 0x41]),
+            0: bytes([0x00, 0x00, 0x00, 0x00]),
+        }
+        for mw, wire in golden.items():
+            self.assertEqual(len(wire), 4)
+            self.assertEqual(struct.pack("<f", mw / 1000.0), wire)
+            decoded = _stats_flt_decode(wire)
+            self.assertEqual(struct.pack("<f", decoded), wire)
+            self.assertAlmostEqual(decoded, mw / 1000.0, places=5)
+        # 4-byte encoder in the pure core writes all four bytes.
+        self.assertIn("encodeGpuPowerFlt(uint32_t milliW, uint8_t out[4])", self.math)
+        for idx in range(4):
+            self.assertIn(f"out[{idx}] = static_cast<uint8_t>", self.math)
+        self.assertIn("encodeGpuPowerFlt(__atomic_load_n(&owner_->gpuMilliW", self.src)
+        self.assertIn("kMaxSaneMilliW", self.math)
+
+    def test_other_nine_keys_untouched(self) -> None:
+        code = _strip_comments(self.src)
+
+        def block(key: str) -> str:
+            m = re.search(rf"addKey\(\s*k{key},\s*vsmcPlugin_\.data,\s*(.*?)\);", self.src, re.S)
+            self.assertIsNotNone(m, f"addKey block missing for {key}")
+            return m.group(1)
+
+        for key in ("TC0D", "TC0E", "TC0F", "TC0P", "TG0D", "TG0P"):
+            b = block(key)
+            self.assertIn("valueWithSp(0, SmcKeyTypeSp78", b, f"{key} must stay 2-byte sp78")
+            self.assertNotIn("valueWithFlt", b)
+        for key in ("PCPC", "PCPT", "PSTR"):
+            b = block(key)
+            self.assertIn("valueWithSp(0, SmcKeyTypeSp96", b, f"{key} must stay 2-byte sp96")
+            self.assertNotIn("valueWithFlt", b)
+        self.assertEqual(len(re.findall(r"SmcKeyTypeSp78", code)), 6)
+        self.assertEqual(len(re.findall(r"SmcKeyTypeSp96", code)), 3)
 
 
 class FanKeySchemaTests(unittest.TestCase):
@@ -211,9 +307,9 @@ class FanKeySchemaTests(unittest.TestCase):
         self.assertIn("FNum overrides VirtualSMC's Generic-provider default 0", self.src)
         self.assertIn("<key>com.apple.iokit.IOACPIFamily</key>", self.plist)
         self.assertIn("com.apple.iokit.IOACPIFamily", self.build)
-        self.assertIn("<string>1.2.0</string>", self.plist)
-        self.assertIn("MODULE_VERSION=1.2.0", self.build)
-        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.0"', self.src)
+        self.assertIn("<string>1.2.1</string>", self.plist)
+        self.assertIn("MODULE_VERSION=1.2.1", self.build)
+        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.1"', self.src)
 
     def test_async_sampling_and_no_acpi_in_key_read(self) -> None:
         self.assertIn("kFanSampleIntervalMs = 2000", self.src)

@@ -150,7 +150,10 @@ freshness counter). `SMCPhxSensor` looks up PhxBringup lazily by class name with
   counter has been stale for more than 5 consecutive 1 s ticks (sleep/stall), so stale values are
   never served. `debug.phx_smc_gpu_temp_mc` / `debug.phx_smc_gpu_mw` read `-1` when unavailable.
 
-`SMCPhxSensor.kext` is version `1.2.0`. The strict 0-`wrmsr`, 0-SMU-mailbox contract is unchanged.
+`SMCPhxSensor.kext` is version `1.2.1`. `PCPG`/`PG0R` are registered with `VirtualSMCAPI::valueWithFlt()`
+(4-byte `SmcKeyTypeFloat` payload); `valueWithFp()` is 2-byte `fp*`/`sp*` only and would advertise
+`dataSize=2`, truncating the upper two bytes of the float. The strict 0-`wrmsr`, 0-SMU-mailbox contract
+is unchanged.
 
 ### Fan RPM keys (Item 252, ThinkBook 16 G6+ AHP only)
 
@@ -169,9 +172,12 @@ current tables) found:
 
 `SMCPhxSensor` locates `\_SB.GZFD` lazily in the IOACPIPlane and polls `WMAE` on a dedicated
 `IOWorkLoop` + `IOTimerEventSource` every 2000 ms, **outside** all SMC key reads (the ACPI call can
-take seconds). Results are sanitized (reject `0xFF00`/`0xFFFF`/`0xFFFFFFFF` sentinels, clamp to
+take seconds). Results are sanitized (reject `25500`/`0xFF00`/`0xFFFF`/`0xFFFFFFFF` sentinels, clamp to
 `[0, 10000]` RPM) and stored in atomics. `FNum` is `0` until a valid sample (fail closed when
-`GZFD`/`WMAE` is absent), `1` for `FA1S`, and `2` when `FA2S` is also valid and non-zero. VirtualSMC
+`GZFD`/`WMAE` is absent), `1` for `FA1S`, and `2` when `FA2S` is also valid — including a stopped
+`0 RPM` fan (topology follows channel validity, not RPM, so `FNum` stays `2` and `F1Ac` stays readable
+when both fans idle to a stop). The `FAxS = 0xFF` sentinel (`25500` RPM) and `0xFF00`/`0xFFFF`/`0xFFFFFFFF`
+are rejected as absent/invalid instead of clamped. VirtualSMC
 core ships `FNum = 0` from its Generic provider ("Total fan number, this should be put to a
 plugin"); `VirtualSMCKeystore::loadPlugin()` allows this one-time core-key override, so there is no
 conflict. `F0Mn`/`F0Mx`/`F0Sf`/`F0Tg` report `0` because the EC exposes no such limits; `F0Tg` is

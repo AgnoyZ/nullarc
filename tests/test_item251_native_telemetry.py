@@ -209,8 +209,11 @@ class SmcPhxSensorGpuKeyTests(unittest.TestCase):
 
         self.assertIn("SmcKeyTypeSp78", add_key_block("TG0D"))
         self.assertIn("SmcKeyTypeSp78", add_key_block("TG0P"))
-        self.assertIn("SmcKeyTypeFloat", add_key_block("PCPG"))
-        self.assertIn("SmcKeyTypeFloat", add_key_block("PG0R"))
+        # Wave 14C Fix #2: flt  must be 4 bytes via valueWithFlt (valueWithFp is 2 bytes).
+        for gpu_key in ("PCPG", "PG0R"):
+            b = add_key_block(gpu_key)
+            self.assertIn("valueWithFlt(0.0f", b)
+            self.assertNotIn("valueWithFp", b)
         for cpu_key in ("PCPC", "PCPT", "PSTR"):
             self.assertIn("SmcKeyTypeSp96", add_key_block(cpu_key))
 
@@ -220,9 +223,9 @@ class SmcPhxSensorGpuKeyTests(unittest.TestCase):
         self.assertIn("return SmcNotFound;", self.src)
 
     def test_version_bumped(self) -> None:
-        self.assertIn("<string>1.2.0</string>", self.plist)
-        self.assertIn("MODULE_VERSION=1.2.0", self.build)
-        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.0"', self.src)
+        self.assertIn("<string>1.2.1</string>", self.plist)
+        self.assertIn("MODULE_VERSION=1.2.1", self.build)
+        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.1"', self.src)
 
     def test_zero_wrmsr_contract(self) -> None:
         # Mirrors src/smcphx/build.sh source gates: no wrmsr mnemonic, one configWrite32 (SMN latch).
