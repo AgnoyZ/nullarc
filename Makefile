@@ -1494,6 +1494,10 @@ $(TEST_BIN_DIR)/test_smcphx: tests/test_smcphx.cpp src/smcphx/phx_smc_math.h | $
 test-smcphx: $(TEST_BIN_DIR)/test_smcphx
 	$(TEST_BIN_DIR)/test_smcphx
 
+.PHONY: test-smcphx-fan
+test-smcphx-fan:
+	python3 -B tests/test_smcphx_fan.py
+
 $(TEST_BIN_DIR)/test_nmtrust_policy: tests/security/test_nmtrust_policy.cpp \
         src/nmtrust/nmtrust_policy.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc/nmtrust -fsanitize=address,undefined -fno-sanitize-recover=all $< -o $@
@@ -1619,6 +1623,7 @@ test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity $(TEST_BIN_DIR)
 	python3 -B tests/test_a2_preflight_parse.py
 	python3 -B tests/test_hello_pairing.py
 	python3 -B tests/test_item251_native_telemetry.py
+	python3 -B tests/test_smcphx_fan.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
 		echo "Running $$t..."; \

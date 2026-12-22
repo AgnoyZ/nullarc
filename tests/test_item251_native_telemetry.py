@@ -220,9 +220,9 @@ class SmcPhxSensorGpuKeyTests(unittest.TestCase):
         self.assertIn("return SmcNotFound;", self.src)
 
     def test_version_bumped(self) -> None:
-        self.assertIn("<string>1.1.0</string>", self.plist)
-        self.assertIn("MODULE_VERSION=1.1.0", self.build)
-        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.1.0"', self.src)
+        self.assertIn("<string>1.2.0</string>", self.plist)
+        self.assertIn("MODULE_VERSION=1.2.0", self.build)
+        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.0"', self.src)
 
     def test_zero_wrmsr_contract(self) -> None:
         # Mirrors src/smcphx/build.sh source gates: no wrmsr mnemonic, one configWrite32 (SMN latch).

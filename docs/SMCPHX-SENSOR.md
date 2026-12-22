@@ -39,6 +39,7 @@ The complete hardware surface of the kext:
 | PCI config read | `0:0:0` offset `0x64` (NB_SMN_DATA) | read | same `IOLock`, same transaction |
 | RDMSR | `0xC0010299` `MSR_AMD_RAPL_POWER_UNIT` | read | none needed (read-only MSR) |
 | RDMSR | `0xC001029B` `MSR_AMD_PKG_ENERGY_STATUS` | read | none needed (read-only MSR) |
+| ACPI method | `\_SB.GZFD.WMAE(0, 0x11, {TYP,0,3,4})` | read-only getter branch (`EC0.FA1S`/`FA2S`) | dedicated 2 s fan workloop timer |
 
 * There is **no WRMSR anywhere in the image**. `src/smcphx/build.sh` refuses to ship a binary
   whose disassembly contains the `wrmsr` mnemonic, and refuses a source tree that names it.
@@ -70,11 +71,16 @@ family 19h and simply do not get the "mobile APU" tag.
 
 ## 3. SMC keys
 
-Registered keys (11), all read-only (`SMC_KEY_ATTRIBUTE_READ`), added in ascending key order
+Registered keys (26), all read-only (`SMC_KEY_ATTRIBUTE_READ`), added in ascending key order
 because VirtualSMC's `KeyStorage` must stay sorted and `addKey()` appends:
 
 | Key | Type | Bytes | Source | Scale |
 |---|---|---|---|---|
+| `F0Ac`, `F1Ac` | `fpe2` | 2, big-endian | ACPI `GZFD.WMAE` getter (`EC0.FA1S`/`FA2S`) | `rpm << 2` |
+| `F0ID`, `F1ID` | `{fds` | 16 | static `FanTypeDescStruct` (`CPU Fan` / `System Fan`) | — |
+| `F0Md`, `F1Md` | `ui8 ` | 1 | static `0` (automatic; no fan-control path) | — |
+| `F0Mn`, `F0Mx`, `F0Sf`, `F0Tg` (and `F1*`) | `fpe2` | 2, big-endian | static `0` (min/max/safe/target not exposed by EC; not fabricated) | — |
+| `FNum` | `ui8 ` | 1 | dynamic fan count `0/1/2` (0 until first valid sample) | — |
 | `PCPC` | `sp96` | 2, big-endian | RAPL package energy delta | × 64 |
 | `PCPG` | `flt ` | 4, little-endian IEEE-754 | PhxBringup `phx-pm-gpu-mw` mirror | Watts |
 | `PCPT` | `sp96` | 2, big-endian | RAPL package energy delta | × 64 |
@@ -144,7 +150,32 @@ freshness counter). `SMCPhxSensor` looks up PhxBringup lazily by class name with
   counter has been stale for more than 5 consecutive 1 s ticks (sleep/stall), so stale values are
   never served. `debug.phx_smc_gpu_temp_mc` / `debug.phx_smc_gpu_mw` read `-1` when unavailable.
 
-`SMCPhxSensor.kext` is version `1.1.0`. The strict 0-`wrmsr`, 0-SMU-mailbox contract is unchanged.
+`SMCPhxSensor.kext` is version `1.2.0`. The strict 0-`wrmsr`, 0-SMU-mailbox contract is unchanged.
+
+### Fan RPM keys (Item 252, ThinkBook 16 G6+ AHP only)
+
+Live ACPI audit of the ThinkBook 16 G6+ AHP (`DSDT` + `SSDT-1` `CB-01   `, verified against the
+current tables) found:
+
+* `\_TZ.VFAN._FST` is a **static placeholder**: it maps `\_SB.FANL` (0/1 → 0, 2 → 2500, 3 → 3500,
+  4 → 4500 RPM) and reads no EC register. It is not used.
+* `VPC0` has no fan-RPM getter. Its `DYTC`/`ALIB` paths belong to `PhxCPPC.kext` and are untouched.
+* The real values are `EC0.FA1S` and `EC0.FA2S`, 8-bit fields in EC0's SystemMemory OperationRegion
+  `CCMM` (`0xFC7E0400`) at offsets `0x104` / `0x12B`, in units of 100 RPM. The firmware WMI device
+  `\_SB.GZFD` exposes them through the **read-only** `WMAE` getter branch: `Arg1=0x11`, `Arg2` =
+  4-byte buffer `{TYP0=1|2, 0, FEA0=0x03, DEV0=0x04}` returns `FAxS * 100`. That branch only reads
+  the two fields; it performs no EC writes and never calls the mutating `ERCD`/`ERWT`/`EIDW` paths.
+  No companion SSDT is required.
+
+`SMCPhxSensor` locates `\_SB.GZFD` lazily in the IOACPIPlane and polls `WMAE` on a dedicated
+`IOWorkLoop` + `IOTimerEventSource` every 2000 ms, **outside** all SMC key reads (the ACPI call can
+take seconds). Results are sanitized (reject `0xFF00`/`0xFFFF`/`0xFFFFFFFF` sentinels, clamp to
+`[0, 10000]` RPM) and stored in atomics. `FNum` is `0` until a valid sample (fail closed when
+`GZFD`/`WMAE` is absent), `1` for `FA1S`, and `2` when `FA2S` is also valid and non-zero. VirtualSMC
+core ships `FNum = 0` from its Generic provider ("Total fan number, this should be put to a
+plugin"); `VirtualSMCKeystore::loadPlugin()` allows this one-time core-key override, so there is no
+conflict. `F0Mn`/`F0Mx`/`F0Sf`/`F0Tg` report `0` because the EC exposes no such limits; `F0Tg` is
+read-only and all fan write attempts return `SmcNotWritable`. No fan control exists.
 
 ## 5. Load order and kill switch
 
@@ -155,9 +186,10 @@ OpenCore `Kernel → Add`, in this order:
 3. `SMCPhxSensor.kext`
 4. (existing) `SMCBatteryManager.kext`, `PhxCPPC.kext`, …
 
-`OSBundleLibraries` names `as.vit9696.Lilu`, `as.vit9696.VirtualSMC` and
-`com.apple.iokit.IOPCIFamily` plus the KPIs the image imports. `PhxBringup.kext` is deliberately
-absent, so the plugin loads and samples even when PhxBringup is disabled or fails.
+`OSBundleLibraries` names `as.vit9696.Lilu`, `as.vit9696.VirtualSMC`,
+`com.apple.iokit.IOACPIFamily`, `com.apple.iokit.IOPCIFamily` plus the KPIs the image imports.
+`PhxBringup.kext` is deliberately absent, so the plugin loads and samples even when PhxBringup is
+disabled or fails.
 
 Boot arguments:
 
@@ -177,6 +209,11 @@ Boot arguments:
 | `debug.phx_smc_gpu_mw` | last GPU rail power from the PhxBringup mirror (milliwatts; `-1` when unavailable) |
 | `debug.phx_smc_samples` | successful samples since load |
 | `debug.phx_smc_errors` | invalid/failed samples since load |
+| `debug.phx_smc_fan_count` | read-only fan count from `GZFD.WMAE` (0: unavailable) |
+| `debug.phx_smc_fan0_rpm` | last fan 0 RPM (`-1` when unavailable) |
+| `debug.phx_smc_fan1_rpm` | last fan 1 RPM (`-1` when unavailable/absent) |
+| `debug.phx_smc_fan_samples` | successful read-only fan samples since load |
+| `debug.phx_smc_fan_errors` | failed/invalid read-only fan samples since load |
 
 The oids are registered by a delayed `thread_call` 20 s after `start()` (the same reason
 PhxCPPC defers: `sysctl_register_oid` is not usable that early in boot).
@@ -212,7 +249,10 @@ env -u NVMTL_VCN_VT -u NVMTL_VCNVT taskpolicy -b nice -n 15 make -j2 test
 
 `test-smcphx` (in `make test`) covers CPUID admission, the k10temp word (normal, bit-19 adjust,
 all-zero/all-ones rejection, both clamps), RAPL (normal delta, 32-bit wrap, `esu` 0/29, window
-bounds, clamp) and the `sp78`/`sp96`/`flt ` wire bytes, under ASan + UBSan.
+bounds, clamp), the `sp78`/`sp96`/`flt ` wire bytes and the fan `fpe2`/`{fds`/WMAE getter helpers,
+under ASan + UBSan. `tests/test_smcphx_fan.py` checks the Stats v3.1.5 fan key schema, encoding
+parity, sentinel/clamp rules, fail-closed behavior, read-only source contract and 0-`wrmsr`
+disassembly.
 
 ## 8. Stage 2 live verification (not performed here)
 
@@ -235,6 +275,7 @@ Only after the offline gates pass and with explicit owner approval:
 
 * Package power only (no per-core power), and `PSTR`/`PCPC`/`PCPT` are the same number.
 * One temperature for the whole APU; `TC0D`/`TC0E`/`TC0F`/`TC0P` are aliases of the same sample.
-* No GPU keys yet (section 4).
+* Fan RPM is read-only telemetry from the OEM `GZFD.WMAE` getter (no control path); min/max/safe/
+  target keys report `0` because the EC exposes no limits, and `FNum` is 0 on non-ThinkBook hosts.
 * The kext never unloads (`kern_stop` returns `KERN_FAILURE`): keys already submitted to
   VirtualSMC cannot be withdrawn.

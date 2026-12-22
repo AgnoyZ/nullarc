@@ -25,6 +25,13 @@
 // touch hardware, so an SMC read can never stall in PCI configuration space — and VirtualSMC is free
 // to call readAccess() with preemption disabled, where a sleeping lock is illegal.
 //
+// Fan RPM (Item 252, ThinkBook 16 G6+ AHP only): a second, dedicated low-frequency workloop timer
+// calls the confirmed read-only ACPI getter \_SB.GZFD.WMAE(0, 0x11, {TYP0,0,FEA0=3,DEV0=4}) for
+// TYP0=1/2. That branch only reads EC0.FA1S/FA2S (SystemMemory CCMM offsets 0x104/0x12B, 100 RPM
+// units); it never writes EC registers and never calls the mutating ERCD/ERWT/EIDW mailbox paths.
+// VFAN._FST is a static placeholder (FANL -> 0/2500/3500/4500) and is not used. The fan keys
+// (FNum/F0*/F1*) are served from atomics; if GZFD/WMAE is absent the fan count stays 0 (fail closed).
+//
 // Temperature keys are registered as soon as an admitted AMD Family 19h CPU is seen, NOT only after a
 // successful first sample: at start() time this plugin is attached to IOResources, before the
 // pci1022,14e8@0 root complex is published, so the SMN window is legitimately absent for the first
@@ -34,9 +41,11 @@
 // The decoders and encoders live in phx_smc_math.h and are host-tested (tests/test_smcphx.cpp).
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
 #include <libkern/libkern.h>
@@ -72,6 +81,11 @@ static int gPhxSmcGpuTempMc = -1;  // GPU die temperature from PhxBringup 1 Hz m
 static int gPhxSmcGpuMw = -1;      // GPU rail power from PhxBringup 1 Hz mirror (-1: unavailable)
 static int gPhxSmcRootBound = 0;   // 1 once pci1022,14e8@0 has been bound (lazy, from sample())
 static uint32_t gPhxSmcSmnRaw = 0; // last raw word read from SMN 0x00059800 (0 = not sampled yet)
+static int gPhxSmcFanCount = 0;    // 0 = no read-only fan path / unavailable; 1 or 2 when sampled
+static int gPhxSmcFan0Rpm = -1;    // last fan 0 RPM from GZFD.WMAE (-1: unavailable)
+static int gPhxSmcFan1Rpm = -1;    // last fan 1 RPM from GZFD.WMAE (-1: unavailable / absent)
+static uint64_t gPhxSmcFanSamples = 0;
+static uint64_t gPhxSmcFanErrors = 0;
 static uint64_t gPhxSmcSamples = 0;
 static uint64_t gPhxSmcErrors = 0;
 
@@ -89,6 +103,16 @@ SYSCTL_INT(_debug, OID_AUTO, phx_smc_root_bound, CTLFLAG_RD | CTLFLAG_LOCKED, &g
            "1 once the pci1022,14e8@0 root complex is bound for SMN reads");
 SYSCTL_UINT(_debug, OID_AUTO, phx_smc_smn_raw, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcSmnRaw, 0,
             "last raw word read from k10temp SMN 0x00059800 (0: no valid read yet)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFanCount, 0,
+           "read-only fan count from ACPI GZFD.WMAE (0: unavailable)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan0_rpm, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFan0Rpm, 0,
+           "last fan 0 RPM from ACPI GZFD.WMAE (-1: unavailable)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan1_rpm, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFan1Rpm, 0,
+           "last fan 1 RPM from ACPI GZFD.WMAE (-1: unavailable)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_fan_samples, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFanSamples,
+            "successful read-only fan samples since load");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_fan_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFanErrors,
+            "failed or invalid read-only fan samples since load");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_samples, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcSamples,
             "successful sensor samples since load");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcErrors,
@@ -96,8 +120,9 @@ SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhx
 
 namespace {
 
-constexpr uint32_t kSampleIntervalMs = 1000;  // low frequency: one second is plenty for a sensor
-constexpr uint32_t kSysctlDelayMs = 20000;    // sysctl_register_oid is not usable this early in boot
+constexpr uint32_t kSampleIntervalMs = 1000;    // low frequency: one second is plenty for a sensor
+constexpr uint32_t kFanSampleIntervalMs = 2000; // ACPI GZFD.WMAE can take seconds; poll politely
+constexpr uint32_t kSysctlDelayMs = 20000;      // sysctl_register_oid is not usable this early in boot
 
 constexpr uint32_t kSmnIndexRegister = 0x60;  // NB_SMN_INDEX: the read address is latched here
 constexpr uint32_t kSmnDataRegister = 0x64;   // NB_SMN_DATA: read only, never written
@@ -110,7 +135,9 @@ struct sysctl_oid *const kOids[] = {
     &sysctl__debug_phx_smc_pkg_mw,  &sysctl__debug_phx_smc_gpu_temp_mc,
     &sysctl__debug_phx_smc_gpu_mw,  &sysctl__debug_phx_smc_root_bound,
     &sysctl__debug_phx_smc_smn_raw, &sysctl__debug_phx_smc_samples,
-    &sysctl__debug_phx_smc_errors,
+    &sysctl__debug_phx_smc_errors,  &sysctl__debug_phx_smc_fan_count,
+    &sysctl__debug_phx_smc_fan0_rpm, &sysctl__debug_phx_smc_fan1_rpm,
+    &sysctl__debug_phx_smc_fan_samples, &sysctl__debug_phx_smc_fan_errors,
 };
 
 inline void cpuidLeaf(uint32_t leaf, uint32_t out[4]) {
@@ -214,6 +241,29 @@ private:
     SMCPhxSensor *owner_;
 };
 
+class FanCountValue : public VirtualSMCValue {
+public:
+    explicit FanCountValue(SMCPhxSensor *owner) : owner_(owner) {}
+
+protected:
+    SMC_RESULT readAccess() override;
+
+private:
+    SMCPhxSensor *owner_;
+};
+
+class FanRpmValue : public VirtualSMCValue {
+public:
+    FanRpmValue(SMCPhxSensor *owner, uint8_t fanIndex) : owner_(owner), fanIndex_(fanIndex) {}
+
+protected:
+    SMC_RESULT readAccess() override;
+
+private:
+    SMCPhxSensor *owner_;
+    uint8_t fanIndex_;
+};
+
 class SMCPhxSensor : public IOService {
     OSDeclareDefaultStructors(SMCPhxSensor)
 
@@ -231,17 +281,26 @@ public:
     uint32_t gpuMilliW {0};
     int32_t gpuTempValid_ {0};
     int32_t gpuPowerValid_ {0};
+    // Read-only EC fan RPM sampled asynchronously from \_SB.GZFD.WMAE. fanCount_ is 0 until a valid
+    // sample exists (fail closed when GZFD/WMAE is absent); fanValid_[i] gates F<i>Ac.
+    int32_t fanCount_ {0};
+    uint32_t fanRpm_[2] {0, 0};
+    int32_t fanValid_[2] {0, 0};
 
 private:
     static bool vsmcNotificationHandler(void *target, void *refCon, IOService *vsmc,
                                         IONotifier *notifier);
     static void sysctlLate(thread_call_param_t self, thread_call_param_t);
     static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+    static void fanTimerFired(OSObject *owner, IOTimerEventSource *sender);
 
     void sample();
     void sampleGpuMirror(uint64_t &samples, uint64_t &errors);
+    void sampleFans();
     bool findRootBridge();
     bool findPhxBringup();
+    bool findFanDevice();
+    bool evalFanRaw(uint8_t fanType, uint32_t &rawRpm);
     bool smnRead32(uint32_t address, uint32_t &value);
     void addKeys();
 
@@ -256,14 +315,18 @@ private:
     IONotifier *notifier_ {nullptr};
     IOWorkLoop *workloop_ {nullptr};
     IOTimerEventSource *timer_ {nullptr};
+    IOWorkLoop *fanWorkloop_ {nullptr};
+    IOTimerEventSource *fanTimer_ {nullptr};
     thread_call_t sysctlCall_ {nullptr};
     IOPCIDevice *root_ {nullptr};
     IOService *phxBringup_ {nullptr};
+    IOACPIPlatformDevice *gzfd_ {nullptr};
     IOLock *smnLock_ {nullptr};
     bool sysctlsUp_ {false};
     bool haveTempKeys_ {false};
     bool havePowerKeys_ {false};
     bool havePrevEnergy_ {false};
+    bool fanDeviceLogged_ {false};
     uint64_t prevNs_ {0};
     uint32_t prevEnergy_ {0};
     uint8_t energyExp_ {0};
@@ -297,6 +360,20 @@ SMC_RESULT GpuPowerFltValue::readAccess() {
     if (!__atomic_load_n(&owner_->gpuPowerValid_, __ATOMIC_ACQUIRE))
         return SmcNotFound;
     phxsmc::encodeGpuPowerFlt(__atomic_load_n(&owner_->gpuMilliW, __ATOMIC_RELAXED), data);
+    return SmcSuccess;
+}
+
+SMC_RESULT FanCountValue::readAccess() {
+    const int32_t count = __atomic_load_n(&owner_->fanCount_, __ATOMIC_ACQUIRE);
+    data[0] = static_cast<SMC_DATA>(count < 0 ? 0 : (count > 2 ? 2 : count));
+    return SmcSuccess;
+}
+
+SMC_RESULT FanRpmValue::readAccess() {
+    const uint8_t idx = fanIndex_ < 2 ? fanIndex_ : 0;
+    if (!__atomic_load_n(&owner_->fanValid_[idx], __ATOMIC_ACQUIRE))
+        return SmcNotFound;
+    phxsmc::encodeFpe2(__atomic_load_n(&owner_->fanRpm_[idx], __ATOMIC_RELAXED), data);
     return SmcSuccess;
 }
 
@@ -360,6 +437,132 @@ bool SMCPhxSensor::findPhxBringup() {
     }
     phxBringup_ = svc;
     return true;
+}
+
+// Lazy, non-blocking lookup of \_SB.GZFD (PNP0C14 WMI device holding WMAE). Absent on non-Lenovo
+// hosts; the fan keys then stay fail-closed (FNum = 0, F<i>Ac = SmcNotFound).
+bool SMCPhxSensor::findFanDevice() {
+    if (gzfd_) {
+        if (!gzfd_->isInactive())
+            return true;
+        gzfd_->release();
+        gzfd_ = nullptr;
+    }
+    IORegistryEntry *entry = IORegistryEntry::fromPath("/_SB/GZFD", gIOACPIPlane);
+    if (!entry)
+        return false;
+    IOACPIPlatformDevice *dev = OSDynamicCast(IOACPIPlatformDevice, entry);
+    if (!dev) {
+        entry->release();
+        return false;
+    }
+    gzfd_ = dev;  // owns the retain returned by fromPath()
+    if (!fanDeviceLogged_) {
+        IOLog("SMCPhxSensor: found \\_SB.GZFD for read-only fan RPM\n");
+        fanDeviceLogged_ = true;
+    }
+    return true;
+}
+
+// Call the confirmed read-only WMAE branch: Arg1=0x11 (GetFeature), Arg2={TYP0,0,FEA0=3,DEV0=4}.
+// The AML branch only reads EC0.FA1S/FA2S and returns FAxS * 100; it performs no EC writes.
+bool SMCPhxSensor::evalFanRaw(uint8_t fanType, uint32_t &rawRpm) {
+    if (!gzfd_)
+        return false;
+    OSNumber *arg0 = OSNumber::withNumber(static_cast<unsigned long long>(0), 32);
+    OSNumber *arg1 = OSNumber::withNumber(
+        static_cast<unsigned long long>(phxsmc::kFanWmiGetFeature), 32);
+    uint8_t req[4] = {0, 0, 0, 0};
+    phxsmc::encodeFanWmiRequest(fanType, req);
+    OSData *arg2 = OSData::withBytes(req, sizeof(req));
+    if (!arg0 || !arg1 || !arg2) {
+        if (arg0)
+            arg0->release();
+        if (arg1)
+            arg1->release();
+        if (arg2)
+            arg2->release();
+        return false;
+    }
+    OSObject *params[3] = {arg0, arg1, arg2};
+    OSObject *res = nullptr;
+    const IOReturn kr = gzfd_->evaluateObject("WMAE", &res, params, 3);
+    arg0->release();
+    arg1->release();
+    arg2->release();
+    if (kr != kIOReturnSuccess) {
+        if (res)
+            res->release();
+        return false;
+    }
+    OSNumber *num = OSDynamicCast(OSNumber, res);
+    const bool ok = num != nullptr;
+    if (ok)
+        rawRpm = static_cast<uint32_t>(num->unsigned64BitValue() & 0xFFFFFFFFull);
+    if (res)
+        res->release();
+    return ok;
+}
+
+void SMCPhxSensor::sampleFans() {
+    uint64_t samples = 0, errors = 0;
+    if (!findFanDevice()) {
+        __atomic_store_n(&fanRpm_[0], 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&fanRpm_[1], 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&fanValid_[0], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&fanValid_[1], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&fanCount_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPhxSmcFanCount, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcFan0Rpm, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcFan1Rpm, -1, __ATOMIC_RELAXED);
+        return;
+    }
+
+    uint32_t raw0 = 0, raw1 = 0;
+    const bool eval0 = evalFanRaw(phxsmc::kFanWmiTypeFan1, raw0);
+    const bool eval1 = evalFanRaw(phxsmc::kFanWmiTypeFan2, raw1);
+    const phxsmc::FanRpmSample fan0 =
+        eval0 ? phxsmc::decodeFanRpm(raw0) : phxsmc::FanRpmSample{false, 0};
+    const phxsmc::FanRpmSample fan1 =
+        eval1 ? phxsmc::decodeFanRpm(raw1) : phxsmc::FanRpmSample{false, 0};
+
+    if (!eval0 || !fan0.valid)
+        errors++;
+    else
+        samples++;
+    if (!eval1)
+        errors++;
+    else if (fan1.valid)
+        samples++;
+    // A valid 0xFF00 (raw 0xFF) on fan 2 is the single-fan "absent" sentinel, not an error.
+
+    const int32_t count = fan0.valid ? ((fan1.valid && fan1.rpm > 0u) ? 2 : 1) : 0;
+    __atomic_store_n(&fanRpm_[0], fan0.rpm, __ATOMIC_RELAXED);
+    __atomic_store_n(&fanRpm_[1], fan1.rpm, __ATOMIC_RELAXED);
+    __atomic_store_n(&fanValid_[0], (fan0.valid && count > 0) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fanValid_[1], (count == 2 && fan1.valid) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fanCount_, count, __ATOMIC_RELEASE);
+
+    __atomic_store_n(&gPhxSmcFanCount, count, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPhxSmcFan0Rpm, fan0.valid ? static_cast<int>(fan0.rpm) : -1,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&gPhxSmcFan1Rpm,
+                     (count == 2 && fan1.valid) ? static_cast<int>(fan1.rpm) : -1,
+                     __ATOMIC_RELAXED);
+    if (samples)
+        __atomic_add_fetch(&gPhxSmcFanSamples, samples, __ATOMIC_RELAXED);
+    if (errors)
+        __atomic_add_fetch(&gPhxSmcFanErrors, errors, __ATOMIC_RELAXED);
+}
+
+void SMCPhxSensor::fanTimerFired(OSObject *owner, IOTimerEventSource *sender) {
+    (void)sender;
+    SMCPhxSensor *self = OSDynamicCast(SMCPhxSensor, owner);
+    if (!self)
+        return;
+    self->sampleFans();
+    if (self->fanTimer_)
+        self->fanTimer_->setTimeoutMS(kFanSampleIntervalMs);
 }
 
 // One SMN read = latch the address at 0x60, read the data at 0x64, under one lock. There is no SMN
@@ -512,14 +715,35 @@ void SMCPhxSensor::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 void SMCPhxSensor::addKeys() {
     // Keys are appended in ascending SMC_KEY order and VirtualSMC's KeyStorage must stay sorted
     // (addKey() appends, it does not sort):
-    //   PCPC < PCPG < PCPT < PG0R < PSTR < TC0D < TC0E < TC0F < TC0P < TG0D < TG0P.
+    //   F0Ac < F0ID < F0Md < F0Mn < F0Mx < F0Sf < F0Tg < F1Ac < F1ID < F1Md < F1Mn < F1Mx <
+    //   F1Sf < F1Tg < FNum < PCPC < PCPG < PCPT < PG0R < PSTR < TC0D < TC0E < TC0F < TC0P <
+    //   TG0D < TG0P.
     //
+    // Fan RPM: FNum (ui8, 0/1/2) + per-fan F<i>Ac/Mn/Mx/Sf/Tg (fpe2) and F<i>Md (ui8, 0=auto) /
+    //   F<i>ID ({fds) from read-only ACPI GZFD.WMAE. VirtualSMC's Generic provider ships FNum=0
+    //   ("Total fan number, this should be put to a plugin"); loadPlugin() overrides that core key
+    //   once. All fan keys are read-only (no SMC_KEY_ATTRIBUTE_WRITE): there is no fan-control path.
     // CPU Power: PCPC/PCPT/PSTR (sp96, scale 64) from RAPL.
     // GPU Power: PCPG and PG0R (flt , 4-byte IEEE-754 Watts) from PhxBringup's 1 Hz read-only
     //   IOReg mirror; answer SmcNotFound when PhxBringup is absent or stale. Stats.app decodes
     //   AppleSMC values by the advertised key type (SMC/smc.swift getValue()).
     // CPU Temp:  TC0D/TC0E/TC0F/TC0P (sp78, scale 256) from k10temp SMN 0x00059800.
     // GPU Temp:  TG0D/TG0P (sp78, scale 256) from PhxBringup's 1 Hz read-only IOReg mirror.
+    static constexpr SMC_KEY kF0Ac = SMC_MAKE_IDENTIFIER('F', '0', 'A', 'c');
+    static constexpr SMC_KEY kF0ID = SMC_MAKE_IDENTIFIER('F', '0', 'I', 'D');
+    static constexpr SMC_KEY kF0Md = SMC_MAKE_IDENTIFIER('F', '0', 'M', 'd');
+    static constexpr SMC_KEY kF0Mn = SMC_MAKE_IDENTIFIER('F', '0', 'M', 'n');
+    static constexpr SMC_KEY kF0Mx = SMC_MAKE_IDENTIFIER('F', '0', 'M', 'x');
+    static constexpr SMC_KEY kF0Sf = SMC_MAKE_IDENTIFIER('F', '0', 'S', 'f');
+    static constexpr SMC_KEY kF0Tg = SMC_MAKE_IDENTIFIER('F', '0', 'T', 'g');
+    static constexpr SMC_KEY kF1Ac = SMC_MAKE_IDENTIFIER('F', '1', 'A', 'c');
+    static constexpr SMC_KEY kF1ID = SMC_MAKE_IDENTIFIER('F', '1', 'I', 'D');
+    static constexpr SMC_KEY kF1Md = SMC_MAKE_IDENTIFIER('F', '1', 'M', 'd');
+    static constexpr SMC_KEY kF1Mn = SMC_MAKE_IDENTIFIER('F', '1', 'M', 'n');
+    static constexpr SMC_KEY kF1Mx = SMC_MAKE_IDENTIFIER('F', '1', 'M', 'x');
+    static constexpr SMC_KEY kF1Sf = SMC_MAKE_IDENTIFIER('F', '1', 'S', 'f');
+    static constexpr SMC_KEY kF1Tg = SMC_MAKE_IDENTIFIER('F', '1', 'T', 'g');
+    static constexpr SMC_KEY kFNum = SMC_MAKE_IDENTIFIER('F', 'N', 'u', 'm');
     static constexpr SMC_KEY kPCPC = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'C');
     static constexpr SMC_KEY kPCPG = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'G');
     static constexpr SMC_KEY kPCPT = SMC_MAKE_IDENTIFIER('P', 'C', 'P', 'T');
@@ -538,14 +762,85 @@ void SMCPhxSensor::addKeys() {
         return ((k & 0x000000FFu) << 24) | ((k & 0x0000FF00u) << 8) |
                ((k & 0x00FF0000u) >> 8) | ((k & 0xFF000000u) >> 24);
     };
-    static_assert(smcOrder(kPCPC) < smcOrder(kPCPG) && smcOrder(kPCPG) < smcOrder(kPCPT) &&
-                      smcOrder(kPCPT) < smcOrder(kPG0R) && smcOrder(kPG0R) < smcOrder(kPSTR) &&
-                      smcOrder(kPSTR) < smcOrder(kTC0D) && smcOrder(kTC0D) < smcOrder(kTC0E) &&
-                      smcOrder(kTC0E) < smcOrder(kTC0F) && smcOrder(kTC0F) < smcOrder(kTC0P) &&
-                      smcOrder(kTC0P) < smcOrder(kTG0D) && smcOrder(kTG0D) < smcOrder(kTG0P),
+    static_assert(smcOrder(kF0Ac) < smcOrder(kF0ID) && smcOrder(kF0ID) < smcOrder(kF0Md) &&
+                      smcOrder(kF0Md) < smcOrder(kF0Mn) && smcOrder(kF0Mn) < smcOrder(kF0Mx) &&
+                      smcOrder(kF0Mx) < smcOrder(kF0Sf) && smcOrder(kF0Sf) < smcOrder(kF0Tg) &&
+                      smcOrder(kF0Tg) < smcOrder(kF1Ac) && smcOrder(kF1Ac) < smcOrder(kF1ID) &&
+                      smcOrder(kF1ID) < smcOrder(kF1Md) && smcOrder(kF1Md) < smcOrder(kF1Mn) &&
+                      smcOrder(kF1Mn) < smcOrder(kF1Mx) && smcOrder(kF1Mx) < smcOrder(kF1Sf) &&
+                      smcOrder(kF1Sf) < smcOrder(kF1Tg) && smcOrder(kF1Tg) < smcOrder(kFNum) &&
+                      smcOrder(kFNum) < smcOrder(kPCPC) && smcOrder(kPCPC) < smcOrder(kPCPG) &&
+                      smcOrder(kPCPG) < smcOrder(kPCPT) && smcOrder(kPCPT) < smcOrder(kPG0R) &&
+                      smcOrder(kPG0R) < smcOrder(kPSTR) && smcOrder(kPSTR) < smcOrder(kTC0D) &&
+                      smcOrder(kTC0D) < smcOrder(kTC0E) && smcOrder(kTC0E) < smcOrder(kTC0F) &&
+                      smcOrder(kTC0F) < smcOrder(kTC0P) && smcOrder(kTC0P) < smcOrder(kTG0D) &&
+                      smcOrder(kTG0D) < smcOrder(kTG0P),
                   "VirtualSMC KeyStorage requires strictly ascending SMC_KEY order (OSSwapInt32)");
 
     bool ok = true;
+    // Read-only fan keys first (F < P < T). FNum overrides VirtualSMC's Generic-provider default 0.
+    uint8_t fan0Desc[phxsmc::kFanDescSize] = {};
+    uint8_t fan1Desc[phxsmc::kFanDescSize] = {};
+    phxsmc::encodeFanDesc(fan0Desc, "CPU Fan", phxsmc::kFanDescLocationLeftMidRear);
+    phxsmc::encodeFanDesc(fan1Desc, "System Fan", phxsmc::kFanDescLocationRightMidRear);
+    ok &= VirtualSMCAPI::addKey(
+        kF0Ac, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, new FanRpmValue(this, 0),
+                                   SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF0ID, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithData(fan0Desc, phxsmc::kFanDescSize, SmcKeyTypeFds, nullptr,
+                                     SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF0Md, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithUint8(0, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF0Mn, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF0Mx, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF0Sf, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF0Tg, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF1Ac, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, new FanRpmValue(this, 1),
+                                   SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF1ID, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithData(fan1Desc, phxsmc::kFanDescSize, SmcKeyTypeFds, nullptr,
+                                     SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF1Md, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithUint8(0, nullptr, SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF1Mn, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF1Mx, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF1Sf, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kF1Tg, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2, nullptr,
+                                   SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
+    ok &= VirtualSMCAPI::addKey(
+        kFNum, vsmcPlugin_.data,
+        VirtualSMCAPI::valueWithUint8(0, new FanCountValue(this),
+                                      SMC_KEY_ATTRIBUTE_CONST | SMC_KEY_ATTRIBUTE_READ));
     if (havePowerKeys_) {
         ok &= VirtualSMCAPI::addKey(
             kPCPC, vsmcPlugin_.data,
@@ -699,6 +994,18 @@ bool SMCPhxSensor::start(IOService *provider) {
     }
     timer_->setTimeoutMS(kSampleIntervalMs);
 
+    // Fan RPM uses its own workloop + timer: GZFD.WMAE is an ACPI call that can take seconds, and it
+    // must never delay the 1 Hz CPU/GPU sampling or run inside an SMC key read callback.
+    fanWorkloop_ = IOWorkLoop::workLoop();
+    fanTimer_ = IOTimerEventSource::timerEventSource(this, fanTimerFired);
+    if (!fanWorkloop_ || !fanTimer_ ||
+        fanWorkloop_->addEventSource(fanTimer_) != kIOReturnSuccess) {
+        IOLog("SMCPhxSensor: could not create the fan sampling timer\n");
+        stop(provider);
+        return false;
+    }
+    fanTimer_->setTimeoutMS(kFanSampleIntervalMs);
+
     addKeys();
     notifier_ = VirtualSMCAPI::registerHandler(vsmcNotificationHandler, this);
     if (notifier_) {
@@ -716,8 +1023,8 @@ bool SMCPhxSensor::start(IOService *provider) {
         thread_call_enter_delayed(sysctlCall_, deadline);
     }
 
-    IOLog("SMCPhxSensor: keys temp=%d power=%d, sampling every %u ms\n", haveTempKeys_ ? 1 : 0,
-          havePowerKeys_ ? 1 : 0, kSampleIntervalMs);
+    IOLog("SMCPhxSensor: keys temp=%d power=%d fans=1(read-only), sampling %u ms, fan %u ms\n",
+          haveTempKeys_ ? 1 : 0, havePowerKeys_ ? 1 : 0, kSampleIntervalMs, kFanSampleIntervalMs);
     return true;
 }
 
@@ -767,6 +1074,18 @@ void SMCPhxSensor::stop(IOService *provider) {
         timer_ = nullptr;
     }
     OSSafeReleaseNULL(workloop_);
+    if (fanTimer_) {
+        fanTimer_->cancelTimeout();
+        if (fanWorkloop_)
+            fanWorkloop_->removeEventSource(fanTimer_);
+        fanTimer_->release();
+        fanTimer_ = nullptr;
+    }
+    OSSafeReleaseNULL(fanWorkloop_);
+    if (gzfd_) {
+        gzfd_->release();
+        gzfd_ = nullptr;
+    }
     if (notifier_) {
         notifier_->remove();
         notifier_->release();
@@ -805,6 +1124,6 @@ EXPORT extern "C" kern_return_t SMCPhxSensor_kern_stop(kmod_info_t *, void *) {
 }
 
 extern "C" {
-KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.1.0", SMCPhxSensor_kern_start,
+KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.0", SMCPhxSensor_kern_start,
                    SMCPhxSensor_kern_stop)
 }

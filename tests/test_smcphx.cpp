@@ -299,7 +299,8 @@ void testGpuMirrorAndKeys() {
     CHECK(fresh.observe(2u), "freshness recovers immediately when updates advances");
     CHECK(!fresh.observe(0u), "freshness clears on updates == 0 (PM reset)");
 
-    // Ascending VirtualSMC KeyStorage sort order invariant for all 11 keys.
+    // Ascending VirtualSMC KeyStorage sort order invariant for all 26 keys
+    // (15 fan + 7 CPU + 4 GPU).
     auto makeKey = [](char a, char b, char c, char d) -> uint32_t {
         return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
                (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 16) |
@@ -307,6 +308,21 @@ void testGpuMirrorAndKeys() {
                static_cast<uint32_t>(static_cast<uint8_t>(d));
     };
     const uint32_t orderedKeys[] = {
+        makeKey('F', '0', 'A', 'c'),
+        makeKey('F', '0', 'I', 'D'),
+        makeKey('F', '0', 'M', 'd'),
+        makeKey('F', '0', 'M', 'n'),
+        makeKey('F', '0', 'M', 'x'),
+        makeKey('F', '0', 'S', 'f'),
+        makeKey('F', '0', 'T', 'g'),
+        makeKey('F', '1', 'A', 'c'),
+        makeKey('F', '1', 'I', 'D'),
+        makeKey('F', '1', 'M', 'd'),
+        makeKey('F', '1', 'M', 'n'),
+        makeKey('F', '1', 'M', 'x'),
+        makeKey('F', '1', 'S', 'f'),
+        makeKey('F', '1', 'T', 'g'),
+        makeKey('F', 'N', 'u', 'm'),
         makeKey('P', 'C', 'P', 'C'),
         makeKey('P', 'C', 'P', 'G'),
         makeKey('P', 'C', 'P', 'T'),
@@ -326,7 +342,68 @@ void testGpuMirrorAndKeys() {
             break;
         }
     }
-    CHECK(strictlyAscending, "all 11 SMC keys (7 CPU + 4 GPU) are strictly ascending");
+    CHECK(strictlyAscending, "all 26 SMC keys (15 fan + 7 CPU + 4 GPU) are strictly ascending");
+}
+
+void testFanRpm() {
+    using namespace phxsmc;
+
+    // GZFD.WMAE getter returns EC0.FAxS * 100 RPM. 0/4500/10000 are valid; over-range clamps.
+    FanRpmSample f0 = decodeFanRpm(0u);
+    CHECK(f0.valid && f0.rpm == 0u, "fan RPM 0 is valid (stopped fan)");
+    FanRpmSample f45 = decodeFanRpm(4500u);
+    CHECK(f45.valid && f45.rpm == 4500u, "fan RPM 4500 is accepted");
+    FanRpmSample fMax = decodeFanRpm(kFanRpmMax);
+    CHECK(fMax.valid && fMax.rpm == kFanRpmMax, "fan RPM 10000 ceiling is accepted");
+    FanRpmSample fClamp = decodeFanRpm(10100u);
+    CHECK(fClamp.valid && fClamp.rpm == kFanRpmMax, "fan RPM above 10000 clamps to 10000");
+    CHECK(!decodeFanRpm(kFanRawSentinelRpm).valid,
+          "fan raw 0xFF00 (FAxS=0xFF * 100) is rejected as an absent/invalid sentinel");
+    CHECK(!decodeFanRpm(kFanRpmSentinel16).valid, "fan raw 0xFFFF error sentinel is rejected");
+    CHECK(!decodeFanRpm(0xFFFFFFFFu).valid, "fan raw 0xFFFFFFFF error sentinel is rejected");
+
+    // WMAE Arg2 buffer: CreateWordField TYP0 (LE) + FEA0=0x03 + DEV0=0x04.
+    uint8_t req[4] = {0, 0, 0, 0};
+    encodeFanWmiRequest(kFanWmiTypeFan1, req);
+    CHECK(req[0] == 1 && req[1] == 0 && req[2] == 3 && req[3] == 4,
+          "WMAE fan 1 request is {TYP0=1, 0, FEA0=3, DEV0=4}");
+    encodeFanWmiRequest(kFanWmiTypeFan2, req);
+    CHECK(req[0] == 2 && req[1] == 0 && req[2] == 3 && req[3] == 4,
+          "WMAE fan 2 request is {TYP0=2, 0, FEA0=3, DEV0=4}");
+
+    // AppleSMC fpe2 big-endian wire format, matching Stats v3.1.5 SMC.swift getValue().
+    uint8_t fpe[2] = {0xAA, 0xAA};
+    encodeFpe2(0u, fpe);
+    CHECK(fpe[0] == 0x00 && fpe[1] == 0x00, "fpe2 0 RPM is 0x0000");
+    encodeFpe2(2500u, fpe);
+    CHECK(fpe[0] == 0x27 && fpe[1] == 0x10, "fpe2 2500 RPM is 0x2710 (2500 << 2 = 10000)");
+    CHECK(decodeFpe2(fpe) == 2500u, "fpe2 2500 RPM round-trips");
+    encodeFpe2(4500u, fpe);
+    CHECK(fpe[0] == 0x46 && fpe[1] == 0x50, "fpe2 4500 RPM is 0x4650");
+    encodeFpe2(10000u, fpe);
+    CHECK(fpe[0] == 0x9C && fpe[1] == 0x40, "fpe2 10000 RPM is 0x9C40");
+    encodeFpe2(12000u, fpe);
+    CHECK(fpe[0] == 0x9C && fpe[1] == 0x40, "fpe2 encoder clamps >10000 RPM");
+    for (uint32_t rpm = 0; rpm <= kFanRpmMax; rpm += 137u) {
+        uint8_t b[2] = {0, 0};
+        encodeFpe2(rpm, b);
+        const uint32_t statsDecoded = (static_cast<uint32_t>(b[0]) << 6) + (b[1] >> 2);
+        if (statsDecoded != rpm || decodeFpe2(b) != rpm) {
+            CHECK(false, "fpe2 sweep must match Stats getValue() decode exactly");
+            break;
+        }
+    }
+
+    // {fds 16-byte FanTypeDescStruct: type/zone/location/rsvd + 12-byte space-padded name.
+    uint8_t desc[kFanDescSize] = {};
+    encodeFanDesc(desc, "CPU Fan", kFanDescLocationLeftMidRear);
+    CHECK(desc[0] == 0 && desc[1] == 1 && desc[2] == 0x0C && desc[3] == 0,
+          "F0ID header is type=0 zone=1 location=0x0C rsvd=0");
+    CHECK(std::memcmp(desc + 4, "CPU Fan     ", 12) == 0,
+          "F0ID name bytes 4..15 are space-padded 'CPU Fan' for Stats getStringValue()");
+    encodeFanDesc(desc, "System Fan", kFanDescLocationRightMidRear);
+    CHECK(desc[2] == 0x0E && std::memcmp(desc + 4, "System Fan  ", 12) == 0,
+          "F1ID name bytes 4..15 are space-padded 'System Fan' at location 0x0E");
 }
 
 }  // namespace
@@ -337,6 +414,7 @@ int main() {
     testRapl();
     testEncoders();
     testGpuMirrorAndKeys();
+    testFanRpm();
     if (fails) {
         std::printf("%d smcphx checks FAILED\n", fails);
         return EXIT_FAILURE;

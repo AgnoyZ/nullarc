@@ -857,6 +857,17 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=False,
         ),
         SuiteSpec(
+            name="security-smcphx-fan-rpm",
+            group="security",
+            command=(py, "-B", "tests/test_smcphx_fan.py"),
+            description=(
+                "Item 252 read-only ThinkBook EC fan RPM: Stats v3.1.5 FNum/F<i>Ac/F<i>ID fan key "
+                "schema, fpe2/flt/{fds parity, WMAE getter request, sentinel/clamp, fail-closed and "
+                "0-wrmsr read-only contract"
+            ),
+            uses_make=False,
+        ),
+        SuiteSpec(
             name="privacy-audit",
             group="security",
             extra_groups=("privacy",),
