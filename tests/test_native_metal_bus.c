@@ -4175,6 +4175,197 @@ static void test_objc_bus_takeover_blit_sync(void)
     }
 }
 
+/* ---- Wave 11 / W11-NM2: safe host setSignaledValue: + sync_mem_cpu writeback + telemetry summary log --------- */
+
+static void test_host_event_signal_safe_and_sync_mem(void)
+{
+    bus_rig r;
+    CHECK(rig_init(&r, 1, 0, NULL, 16384u) == NVMTL_NATIVE_BUS_OK, "W11 host sync rig create");
+    nvmtl_native_bus *bus = r.bus;
+    nvmtl_native_bus_decision dec;
+    uint32_t ev_id = 0u;
+    uint64_t ev_va = 0ull;
+    CHECK(nvmtl_native_bus_create_event(bus, &ev_id, &ev_va, &dec) == NVMTL_NATIVE_BUS_OK && ev_va != 0ull,
+          "W11 event created with valid GPU VA");
+    const nvmtl_native_mock_bo *sync_bo = nvmtl_native_mock_find_bo_va(&r.mock, ev_va);
+    CHECK(sync_bo != NULL && sync_bo->cpu_ptr != NULL, "W11 event VA resolves to CPU-mapped sync BO");
+    const uint64_t *slot_ptr = sync_bo
+        ? (const uint64_t *)((const uint8_t *)sync_bo->cpu_ptr + (size_t)(ev_va - sync_bo->gpu_va))
+        : NULL;
+    CHECK(slot_ptr != NULL && *slot_ptr == 0ull, "W11 event slot starts at 0");
+
+    /* 1. Fresh host signal advances timeline and writes mapped sync_bo. */
+    CHECK(nvmtl_native_bus_host_signal_event_safe(bus, ev_id, 3ull, &dec) == NVMTL_NATIVE_BUS_OK,
+          "W11 safe host signal advances fresh event to 3");
+    CHECK(slot_ptr && *slot_ptr == 3ull, "W11 safe host signal writes value 3 to sync_mem_cpu");
+
+    /* 2. Encode GPU signal 5 into a cmdbuf, then discard it (simulates RADV fallback after encode),
+     *    then host completion calls setSignaledValue:5 -> must retire cleanly (no ERR_MONOTONIC). */
+    nvmtl_native_bus_cmdbuf *cb = NULL;
+    CHECK(nvmtl_native_bus_cmdbuf_begin(bus, NVMTL_NATIVE_QUEUE_COMPUTE, &cb, &dec) == NVMTL_NATIVE_BUS_OK,
+          "W11 cb begin for event encode");
+    CHECK(nvmtl_native_bus_cmdbuf_signal_event(bus, cb, ev_id, 5ull,
+                                               NVMTL_SYNC_SIGNAL_EOP_CACHE_FLUSH, &dec) == NVMTL_NATIVE_BUS_OK,
+          "W11 GPU event signal 5 encoded with EOP_CACHE_FLUSH");
+    /* Verify GFX11 MEC EOP cache-flush word (0x06603514) was emitted into the IB. */
+    const uint32_t *ib = nvmtl_native_bus_cmdbuf_ib_data(cb);
+    const uint32_t ndw = nvmtl_native_bus_cmdbuf_ib_dwords(cb);
+    int saw_mec_eop = 0;
+    for (uint32_t i = 0u; i + 1u < ndw; i++) {
+        if (ib[i] == NVMTL_SYNC_PKT3_RELEASE_MEM_N7 && ib[i + 1u] == NVMTL_SYNC_W1_EOP_CACHE_FLUSH_COMPUTE) {
+            saw_mec_eop = 1;
+            break;
+        }
+    }
+    CHECK(saw_mec_eop == 1, "W11 compute event signal emits GFX11 MEC EOP cache-flush word");
+    nvmtl_native_bus_cmdbuf_destroy(cb);
+
+    /* Low-level strict host_signal_event still rejects 5 (already signaled at encode time). */
+    CHECK(nvmtl_native_bus_host_signal_event(bus, ev_id, 5ull, &dec) == NVMTL_NATIVE_BUS_ERR_STATE,
+          "W11 strict host_signal_event remains monotonic");
+    /* Safe host_signal_event_safe retires completed_value to 5 and writes sync_mem_cpu! */
+    CHECK(nvmtl_native_bus_host_signal_event_safe(bus, ev_id, 5ull, &dec) == NVMTL_NATIVE_BUS_OK,
+          "W11 safe host signal retires encoded-but-fallback event 5 cleanly");
+    CHECK(slot_ptr && *slot_ptr == 5ull, "W11 safe host signal writes 5 into sync_mem_cpu");
+
+    /* 3. Idempotent repeat (value == 5) and lower non-zero value (value == 4) succeed without error. */
+    CHECK(nvmtl_native_bus_host_signal_event_safe(bus, ev_id, 5ull, &dec) == NVMTL_NATIVE_BUS_OK,
+          "W11 safe host signal equal repeat is idempotent OK");
+    CHECK(nvmtl_native_bus_host_signal_event_safe(bus, ev_id, 4ull, &dec) == NVMTL_NATIVE_BUS_OK,
+          "W11 safe host signal lower completed value is idempotent OK");
+    CHECK(slot_ptr && *slot_ptr == 5ull, "W11 idempotent lower signal does not regress sync_mem_cpu");
+
+    /* 4. Monotonic forward advance (value == 9) advances and updates sync_mem_cpu. */
+    CHECK(nvmtl_native_bus_host_signal_event_safe(bus, ev_id, 9ull, &dec) == NVMTL_NATIVE_BUS_OK,
+          "W11 safe host signal forward advance to 9 succeeds");
+    CHECK(slot_ptr && *slot_ptr == 9ull, "W11 safe host signal writes 9 into sync_mem_cpu");
+
+    /* 5. Zero value stays invalid at the bus level. */
+    CHECK(nvmtl_native_bus_host_signal_event_safe(bus, ev_id, 0ull, &dec) == NVMTL_NATIVE_BUS_ERR_INVALID,
+          "W11 safe host signal rejects value 0");
+
+    rig_destroy(&r);
+}
+
+static void test_objc_host_event_and_summary_log(void)
+{
+    const char *envs[] = {
+        "NVMTL_BACKEND", "NVMTL_NATIVE_BUS_TAKEOVER", "NVMTL_NATIVE_BUS_LOG",
+        "NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED", "NVMTL_NATIVE_BUS_PRESENT"
+    };
+    char saved[5][128];
+    memset(saved, 0, sizeof(saved));
+    for (int i = 0; i < 5; i++) {
+        const char *v = getenv(envs[i]);
+        if (v) snprintf(saved[i], sizeof(saved[i]), "%s", v);
+        unsetenv(envs[i]);
+    }
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    /* Summary log env gating matrix: strictly silent when default-OFF or before device_init(). */
+    CHECK(nvmtl_native_bus_objc_log_enabled() == 0, "summary log off when NVMTL_BACKEND unset");
+    setenv("NVMTL_NATIVE_BUS_LOG", "1", 1);
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_log_enabled() == 0, "summary log stays off without NVMTL_BACKEND=native");
+    nvmtl_native_bus_objc_device_dealloc();
+
+    setenv("NVMTL_BACKEND", "native", 1);
+    unsetenv("NVMTL_NATIVE_BUS_LOG");
+    unsetenv("NVMTL_NATIVE_BUS_TAKEOVER");
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_log_enabled() == 0, "summary log silent in shadow-only mode");
+    setenv("NVMTL_NATIVE_BUS_LOG", "1", 1);
+    CHECK(nvmtl_native_bus_objc_log_enabled() == 1, "summary log enabled by NVMTL_NATIVE_BUS_LOG=1");
+    unsetenv("NVMTL_NATIVE_BUS_LOG");
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    CHECK(nvmtl_native_bus_objc_log_enabled() == 1, "summary log enabled automatically when TAKEOVER=1");
+    setenv("NVMTL_NATIVE_BUS_LOG", "0", 1);
+    CHECK(nvmtl_native_bus_objc_log_enabled() == 0, "summary log suppressible via NVMTL_NATIVE_BUS_LOG=0");
+
+    /* Bridge-level safe host signal after encoded signal + RADV fallback: 0 routing_rejects. */
+    nvmtl_native_mock_transport mock;
+    nvmtl_native_mock_init(&mock);
+    mock.auto_complete = 1;
+    const nvmtl_native_transport_ops ops = nvmtl_native_mock_ops(&mock);
+    CHECK(nvmtl_native_bus_objc_configure_transport_raw(&ops, sizeof(ops)) ==
+          NVMTL_NATIVE_BUS_OBJC_STATUS_OK, "W11 summary bridge active");
+
+    nvmtl_native_bus_objc_decision dec;
+    void *tok_cb = (void *)(uintptr_t)0x8101;
+    void *tok_ev = (void *)(uintptr_t)0x8102;
+    CHECK(nvmtl_native_bus_objc_encode_event_signal(tok_cb, tok_ev, 1ull, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "W11 bridge event signal=1 encoded");
+    /* Simulate RADV fallback (session discarded) followed by RADV host setSignaledValue:1. */
+    nvmtl_native_bus_objc_session_finish(tok_cb, 0);
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_ev, 1ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "W11 bridge host setSignaledValue:1 succeeds (0 reject)");
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_ev, 1ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "W11 bridge repeat setSignaledValue:1 is idempotent OK");
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_ev, 2ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "W11 bridge monotonic setSignaledValue:2 succeeds");
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_ev, 0ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH, "W11 bridge setSignaledValue:0 remains passthrough");
+
+    nvmtl_native_bus_objc_diag diag;
+    memset(&diag, 0, sizeof(diag));
+    nvmtl_native_bus_objc_get_diag(&diag);
+    CHECK(diag.routing_rejects == 0u, "W11 bridge host event signals produce 0 routing_rejects");
+
+    /* Verify format_stats & log_summary include transport_source + takeover + submits_fail_transport. */
+    nvmtl_native_bus_objc_telemetry tel;
+    memset(&tel, 0, sizeof(tel));
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    char sbuf[512];
+    const size_t sn = nvmtl_native_bus_objc_format_stats(&tel, sbuf, sizeof(sbuf));
+    CHECK(sn > 0u && strstr(sbuf, "transport_source=") != NULL &&
+          strstr(sbuf, "bus_takeover_commits=") != NULL &&
+          strstr(sbuf, "bus_takeover_fallbacks=") != NULL &&
+          strstr(sbuf, "submits_fail_transport=0") != NULL,
+          "W11 format_stats includes transport_source and submits_fail_transport");
+
+    /* Verify log_summary respects gating (returns 0 when suppressed) and emits single-line summary when enabled. */
+    CHECK(nvmtl_native_bus_objc_log_summary("suppressed") == 0,
+          "W11 log_summary returns 0 while NVMTL_NATIVE_BUS_LOG=0");
+    setenv("NVMTL_NATIVE_BUS_LOG", "1", 1);
+    FILE *tf = tmpfile();
+    CHECK(tf != NULL, "W11 tmpfile opened for summary log check");
+    if (tf) {
+        fflush(stderr);
+        const int saved_err = dup(STDERR_FILENO);
+        int wrote = 0;
+        if (saved_err >= 0 && dup2(fileno(tf), STDERR_FILENO) >= 0) {
+            wrote = nvmtl_native_bus_objc_log_summary("test_hook");
+            fflush(stderr);
+            (void)dup2(saved_err, STDERR_FILENO);
+        }
+        if (saved_err >= 0) close(saved_err);
+        rewind(tf);
+        char line[1024];
+        memset(line, 0, sizeof(line));
+        const size_t nread = fread(line, 1, sizeof(line) - 1, tf);
+        fclose(tf);
+        CHECK(wrote == 1 && nread > 0u && strstr(line, "NVMTL_NATIVE_BUS_SUMMARY") != NULL &&
+              strstr(line, "tag=test_hook") != NULL &&
+              strstr(line, "transport_source=") != NULL &&
+              strstr(line, "bus_takeover_commits=") != NULL &&
+              strstr(line, "bus_takeover_fallbacks=") != NULL &&
+              strstr(line, "submits_fail_transport=0") != NULL,
+              "W11 log_summary prints complete single-line telemetry summary");
+    }
+    setenv("NVMTL_NATIVE_BUS_LOG", "0", 1);
+
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(mock.live_bos == 0u, "W11 summary/event teardown leaves zero mock BOs");
+    nvmtl_native_mock_cleanup(&mock);
+
+    for (int i = 0; i < 5; i++) {
+        if (saved[i][0]) setenv(envs[i], saved[i], 1); else unsetenv(envs[i]);
+    }
+}
+
 int main(void)
 {
     test_env_gating();
@@ -4193,6 +4384,8 @@ int main(void)
     test_objc_encode_bridge();
     test_objc_bus_takeover_blit_sync();
     test_bus_takeover_mixed_ordering();
+    test_host_event_signal_safe_and_sync_mem();
+    test_objc_host_event_and_summary_log();
 
     printf("test_native_metal_bus: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

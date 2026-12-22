@@ -315,7 +315,9 @@ struct nvmtl_phx_transport {
     nvmtl_phx_iokit_ops iokit;
     uint64_t conn;
     int      open;
-    int      borrowed_conn;
+    int      borrowed_conn;  /* 1 = external connection (never closed on destroy) */
+    int      owns_conn;      /* 1 = opened by this transport (closed on destroy) */
+    int      submit_capable; /* 1 = owns GFX+COMPUTE contexts and permits PHXN_SEL_SUBMIT */
     int      quarantined;
     uint32_t last_fault_queue;
     uint32_t last_fault_reason;
@@ -861,7 +863,7 @@ static int tr_op_submit_ib_locked(nvmtl_phx_transport *tr, nvmtl_native_queue_ki
         tr->stats.post_quarantine_rejects++;
         return NVMTL_NATIVE_ERR_DEVICE_LOST;
     }
-    if (!tr->open || tr->borrowed_conn || (unsigned)queue_kind >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT)
+    if (!tr->open || !tr->submit_capable || (unsigned)queue_kind >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT)
         return NVMTL_NATIVE_ERR_INVALID;
     if (ib_dwords == 0u || fence_seq == 0ull) return NVMTL_NATIVE_ERR_INVALID;
     if (ib_dwords > tr->desc.max_ib_dwords) return NVMTL_NATIVE_ERR_OVERFLOW;
@@ -1130,7 +1132,8 @@ static int phx_iokit_ops_complete(const nvmtl_phx_iokit_ops *io)
 }
 
 static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_config *cfg,
-                                                     int borrowed_conn,
+                                                     int owns_conn,
+                                                     int submit_capable,
                                                      uint64_t va_low_base_override,
                                                      nvmtl_phx_transport **out_tr)
 {
@@ -1153,7 +1156,9 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
         return NVMTL_NATIVE_ERR_NOMEM;
     }
     tr->iokit = cfg->iokit;
-    tr->borrowed_conn = borrowed_conn ? 1 : 0;
+    tr->owns_conn = owns_conn ? 1 : 0;
+    tr->borrowed_conn = tr->owns_conn ? 0 : 1;
+    tr->submit_capable = submit_capable ? 1 : 0;
     tr->bo_capacity = NVMTL_PHX_BO_TABLE_CAP;
     tr->bos = (phx_bo_slot *)calloc((size_t)tr->bo_capacity, sizeof(*tr->bos));
     if (!tr->bos) {
@@ -1243,7 +1248,16 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
             goto fail;
         }
         tr->low_next = base;
-    } else if (borrowed_conn) {
+    } else if (!tr->owns_conn && tr->submit_capable) {
+        /* Carve the top quarter (3/4 span) of the low VA window for the shared-submit unified bus
+         * transport on g_native_phxn so it stays disjoint from both g_native_phxn's bump allocator
+         * (va_low_first) and borrowed IOSurface mappings (va_low_first + span/2). */
+        const uint64_t span = desc.va_low_last - desc.va_low_first;
+        const uint64_t q3 = phx_align_up(desc.va_low_first + ((span / 4ull) * 3ull), NVMTL_PHX_VA_STRIDE);
+        tr->low_next = (q3 >= desc.va_low_first && q3 <= desc.va_low_last)
+                           ? q3
+                           : phx_align_up(desc.va_low_first, NVMTL_PHX_VA_STRIDE);
+    } else if (!tr->owns_conn) {
         /* Carve the upper half of the low VA window so shared IOSurface mappings on a borrowed
          * connection never collide with the owner's low-window bump allocator at va_low_first. */
         const uint64_t span = desc.va_low_last - desc.va_low_first;
@@ -1260,8 +1274,8 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
         goto fail;
     }
 
-    /* 3. Allocate one context per hardware queue (GFX + Compute) for owned connections. */
-    if (!borrowed_conn) {
+    /* 3. Allocate one context per hardware queue (GFX + Compute) for submit-capable transports. */
+    if (tr->submit_capable) {
         for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
             uint32_t cid = 0u;
             vrc = phx_ctx_alloc(tr, &cid);
@@ -1277,13 +1291,15 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
     return NVMTL_NATIVE_OK;
 
 fail:
-    if (!tr->borrowed_conn) {
+    if (tr->submit_capable) {
         for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
             if (tr->ctx_id[qi] != 0u) {
                 phx_ctx_free(tr, tr->ctx_id[qi]);
                 tr->ctx_id[qi] = 0u;
             }
         }
+    }
+    if (tr->owns_conn) {
         tr->iokit.close_service(tr->iokit.ctx, tr->conn);
     }
     tr->conn = 0ull;
@@ -1297,14 +1313,21 @@ fail:
 nvmtl_native_status nvmtl_phx_transport_create(const nvmtl_phx_transport_config *cfg,
                                                nvmtl_phx_transport **out_tr)
 {
-    return phx_transport_create_impl(cfg, 0, 0ull, out_tr);
+    return phx_transport_create_impl(cfg, 1, 1, 0ull, out_tr);
 }
 
 nvmtl_native_status nvmtl_phx_transport_create_borrowed_with_ops(const nvmtl_phx_transport_config *cfg,
                                                                  uint64_t va_low_base_override,
                                                                  nvmtl_phx_transport **out_tr)
 {
-    return phx_transport_create_impl(cfg, 1, va_low_base_override, out_tr);
+    return phx_transport_create_impl(cfg, 0, 0, va_low_base_override, out_tr);
+}
+
+nvmtl_native_status nvmtl_phx_transport_create_shared_submit_with_ops(const nvmtl_phx_transport_config *cfg,
+                                                                      uint64_t va_low_base_override,
+                                                                      nvmtl_phx_transport **out_tr)
+{
+    return phx_transport_create_impl(cfg, 0, 1, va_low_base_override, out_tr);
 }
 
 void nvmtl_phx_transport_destroy(nvmtl_phx_transport *tr)
@@ -1336,13 +1359,15 @@ void nvmtl_phx_transport_destroy(nvmtl_phx_transport *tr)
         }
     }
     if (tr->open) {
-        if (!tr->borrowed_conn) {
+        if (tr->submit_capable) {
             for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
                 if (tr->ctx_id[qi] != 0u) {
                     phx_ctx_free(tr, tr->ctx_id[qi]);
                     tr->ctx_id[qi] = 0u;
                 }
             }
+        }
+        if (tr->owns_conn) {
             tr->iokit.close_service(tr->iokit.ctx, tr->conn);
         }
         tr->conn = 0ull;
@@ -1748,6 +1773,25 @@ nvmtl_native_status nvmtl_phx_transport_create_borrowed(uint64_t borrowed_conn,
     nvmtl_phx_transport_config_init(&cfg, io);
     cfg.allow_system_iokit = 1;
     return nvmtl_phx_transport_create_borrowed_with_ops(&cfg, va_low_base_override, out_tr);
+}
+
+nvmtl_native_status nvmtl_phx_transport_create_shared_submit(uint64_t shared_conn,
+                                                             uint64_t va_low_base_override,
+                                                             int allow_system_iokit,
+                                                             nvmtl_phx_transport **out_tr)
+{
+    if (out_tr) *out_tr = NULL;
+    if (!out_tr || shared_conn == 0ull) return NVMTL_NATIVE_ERR_INVALID;
+    if (!allow_system_iokit || !nvmtl_phx_iokit_system_is_enabled())
+        return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    nvmtl_phx_iokit_ops io = g_phx_system_iokit_ops;
+    io.open_service = borrowed_sys_open_service;
+    io.close_service = borrowed_sys_close_service;
+    io.ctx = (void *)(uintptr_t)shared_conn;
+    nvmtl_phx_transport_config cfg;
+    nvmtl_phx_transport_config_init(&cfg, io);
+    cfg.allow_system_iokit = 1;
+    return nvmtl_phx_transport_create_shared_submit_with_ops(&cfg, va_low_base_override, out_tr);
 }
 
 /* ---- Narrow pure-C borrowed IOSurface transport bridge (no nvmtl_native_device.h enum clash) ------------------- */

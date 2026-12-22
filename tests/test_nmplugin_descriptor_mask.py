@@ -76,7 +76,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # allocator nvmtl_vk_native_buf_create_g2_surface and NVMTL_RENDER_G2_LOG fallback
 # error logging in nvmtl_vk.c); the descriptor refresh patch still applies cleanly
 # with zero context drift.
-BASELINE_SHA256 = "93142a6657c9e1f006e5b0168f28ccc5490c6bfcc485588ff66f76c6de16b56b"
+# Re-pinned for Wave 11 / W11-NM2 (Item 236: standalone NVMTL_NATIVE_BUS_TAKEOVER
+# opt-in gate + nvmtl_vk_native_phxn_connection() export in nvmtl_vk.c); the
+# descriptor refresh patch still applies cleanly with zero context drift.
+BASELINE_SHA256 = "dadc50326b68fdef68120876c21c1a252b8f54b64994b29bb469fdee963bedc8"
 
 
 def function(text, signature):

@@ -508,6 +508,14 @@ nvmtl_native_bus_status nvmtl_native_bus_host_signal_event(nvmtl_native_bus *bus
                                                            uint64_t value,
                                                            nvmtl_native_bus_decision *out_decision);
 
+/* Safe host-side setSignaledValue: completion/advance (Wave 11 / W11-NM2): completes already-encoded
+ * signals (e.g. RADV fallback) and accepts idempotent repeats without ERR_STATE/routing_rejects while
+ * writing any advanced value into the CPU-mapped sync BO for GPU WAIT_REG_MEM64 visibility. */
+nvmtl_native_bus_status nvmtl_native_bus_host_signal_event_safe(nvmtl_native_bus *bus,
+                                                                uint32_t event_id,
+                                                                uint64_t value,
+                                                                nvmtl_native_bus_decision *out_decision);
+
 nvmtl_native_bus_status nvmtl_native_bus_get_event_state(const nvmtl_native_bus *bus,
                                                          uint32_t event_id,
                                                          uint64_t *out_signaled,

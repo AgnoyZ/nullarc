@@ -568,6 +568,42 @@ nvmtl_sync_status nvmtl_sync_host_signal(nvmtl_sync_engine *e, uint32_t event_id
     return NVMTL_SYNC_OK;
 }
 
+nvmtl_sync_status nvmtl_sync_host_complete_or_signal(nvmtl_sync_engine *e, uint32_t event_id,
+                                                     uint64_t value, int *out_advanced) {
+    if (out_advanced != NULL) {
+        *out_advanced = 0;
+    }
+    if (e == NULL || value == 0ull) {
+        return NVMTL_SYNC_ERR_ARG;
+    }
+    if (event_id >= NVMTL_SYNC_MAX_EVENTS || !e->events[event_id].used) {
+        return NVMTL_SYNC_ERR_NOT_FOUND;
+    }
+    nvmtl_sync_event *ev = &e->events[event_id];
+    if (value > ev->signaled_value) {
+        ev->signaled_value = value;
+        ev->completed_value = value;
+        prune_completed_records(ev);
+        satisfy_pending_waits(e, ev, event_id);
+        e->host_signals_total++;
+        if (out_advanced != NULL) {
+            *out_advanced = 1;
+        }
+        return NVMTL_SYNC_OK;
+    }
+    if (value > ev->completed_value) {
+        ev->completed_value = value;
+        prune_completed_records(ev);
+        satisfy_pending_waits(e, ev, event_id);
+        e->host_signals_total++;
+        if (out_advanced != NULL) {
+            *out_advanced = 1;
+        }
+        return NVMTL_SYNC_OK;
+    }
+    return NVMTL_SYNC_OK;
+}
+
 nvmtl_sync_status nvmtl_sync_fence_update(nvmtl_sync_engine *e, uint32_t queue_idx,
                                           uint32_t fence_id) {
     if (e == NULL) {

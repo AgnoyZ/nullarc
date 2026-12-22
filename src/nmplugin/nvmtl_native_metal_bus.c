@@ -1889,6 +1889,27 @@ nvmtl_native_bus_status nvmtl_native_bus_host_signal_event(nvmtl_native_bus *bus
     return NVMTL_NATIVE_BUS_OK;
 }
 
+nvmtl_native_bus_status nvmtl_native_bus_host_signal_event_safe(nvmtl_native_bus *bus,
+                                                                uint32_t event_id,
+                                                                uint64_t value,
+                                                                nvmtl_native_bus_decision *out_decision)
+{
+    const char *op = "sync.host_signal_event_safe";
+    if (!bus) {
+        return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_INVALID,
+                                 NVMTL_NATIVE_REASON_INVALID_ARG, 0, out_decision);
+    }
+    if (bus_reject_quarantined(bus, op, out_decision))
+        return NVMTL_NATIVE_BUS_ERR_QUARANTINED;
+    int advanced = 0;
+    nvmtl_native_core_runtime_status st =
+        nvmtl_native_core_runtime_host_signal_event_safe(bus->core, event_id, value, &advanced);
+    if (st != NVMTL_CORE_RT_OK) return bus_decide_core_error(bus, op, st, out_decision);
+    if (advanced) bus->counters.bus_events_signaled++;
+    bus_decide_ok(bus, op, out_decision);
+    return NVMTL_NATIVE_BUS_OK;
+}
+
 nvmtl_native_bus_status nvmtl_native_bus_get_event_state(const nvmtl_native_bus *bus,
                                                          uint32_t event_id,
                                                          uint64_t *out_signaled,
@@ -3947,6 +3968,8 @@ static void (*g_nvmtl_objc_bus_predestroy_hook)(void);
  * live in nvmtl_native_metal_bus_objc.c. */
 __attribute__((weak)) void nvmtl_native_bus_objc_install_hooks(void) {}
 __attribute__((weak)) void nvmtl_native_bus_objc_fill_extra_telemetry(nvmtl_native_bus_objc_telemetry *out) { (void)out; }
+__attribute__((weak)) void nvmtl_native_bus_objc_maybe_log_summary(const char *tag) { (void)tag; }
+__attribute__((weak)) void nvmtl_native_bus_objc_reset_summary_latch(void) {}
 
 void nvmtl_native_bus_objc_set_teardown_hook(void (*fn)(void))
 {
@@ -4022,15 +4045,27 @@ const char *nvmtl_native_bus_objc_entry_name(int entry)
 
 void nvmtl_native_bus_objc_device_init(void)
 {
+    int first_ref = 0;
     pthread_mutex_lock(&g_nvmtl_objc_bus_lock);
     objc_parse_env_locked();
+    if (g_nvmtl_objc_bus_state.device_refs == 0) first_ref = 1;
     if (g_nvmtl_objc_bus_state.device_refs < INT32_MAX)
         g_nvmtl_objc_bus_state.device_refs++;
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
+    if (first_ref) nvmtl_native_bus_objc_reset_summary_latch();
 }
 
 void nvmtl_native_bus_objc_device_dealloc(void)
 {
+    int should_log = 0;
+    pthread_mutex_lock(&g_nvmtl_objc_bus_lock);
+    if (g_nvmtl_objc_bus_state.device_refs == 1 && g_nvmtl_objc_bus_state.enabled &&
+        g_nvmtl_objc_bus_state.bus != NULL) {
+        should_log = 1;
+    }
+    pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
+    if (should_log) nvmtl_native_bus_objc_maybe_log_summary("dealloc");
+
     pthread_mutex_lock(&g_nvmtl_objc_bus_lock);
     if (g_nvmtl_objc_bus_state.device_refs > 0)
         g_nvmtl_objc_bus_state.device_refs--;
@@ -4157,6 +4192,12 @@ void nvmtl_native_bus_objc_get_diag(nvmtl_native_bus_objc_diag *out_diag)
     out_diag->routing_native_ok = g_nvmtl_objc_bus_state.routing_native_ok;
     out_diag->routing_fallbacks = g_nvmtl_objc_bus_state.routing_fallbacks;
     out_diag->routing_rejects = g_nvmtl_objc_bus_state.routing_rejects;
+    if (g_nvmtl_objc_bus_state.bus) {
+        nvmtl_native_bus_stats st;
+        memset(&st, 0, sizeof(st));
+        nvmtl_native_bus_get_stats(g_nvmtl_objc_bus_state.bus, &st);
+        out_diag->submits_fail_transport = st.core.cmdsched.submits_fail_transport;
+    }
     memcpy(out_diag->cache_dir, g_nvmtl_objc_bus_state.cache_dir, sizeof(out_diag->cache_dir));
     out_diag->cache_dir[sizeof(out_diag->cache_dir) - 1] = '\0';
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
@@ -4194,6 +4235,10 @@ void nvmtl_native_bus_objc_get_telemetry(nvmtl_native_bus_objc_telemetry *out_te
         out_telemetry->bus_resources_registered = c.bus_resources_registered;
         out_telemetry->bus_resources_unregistered = c.bus_resources_unregistered;
         out_telemetry->bus_pipelines_released = c.bus_pipelines_released;
+        nvmtl_native_bus_stats st;
+        memset(&st, 0, sizeof(st));
+        nvmtl_native_bus_get_stats(g_nvmtl_objc_bus_state.bus, &st);
+        out_telemetry->submits_fail_transport = st.core.cmdsched.submits_fail_transport;
     }
     pthread_mutex_unlock(&g_nvmtl_objc_bus_lock);
     /* Wave 10 / W10-NM2 takeover + per-op blit counters live beside the sessions in the ObjC bridge. */

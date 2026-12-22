@@ -53,6 +53,8 @@
 void nvmtl_native_bus_objc_set_teardown_hook(void (*fn)(void));
 void nvmtl_native_bus_objc_set_diag_hook(void (*fn)(nvmtl_native_bus_objc_diag *));
 void nvmtl_native_bus_objc_set_predestroy_hook(void (*fn)(void));
+void nvmtl_native_bus_objc_maybe_log_summary(const char *tag);
+void nvmtl_native_bus_objc_reset_summary_latch(void);
 nvmtl_native_bus *nvmtl_native_bus_objc_bus_borrow(void);
 static void objc_wire_predestroy_hook(void);
 
@@ -60,6 +62,11 @@ static void objc_wire_predestroy_hook(void);
  * offline link (bus + PhxBringup transport only) resolves it to 0; the plugin bundle's
  * strong definition in nvmtl_surf_share.c overrides it. */
 __attribute__((weak)) uint64_t nvmtl_ss_connection(void) { return 0ull; }
+
+/* Native driver's VMID-B N48N connection (g_native_phxn in nvmtl_vk.c, Wave 11 / W11-NM2).
+ * Weak default resolves to 0 in pure-C offline links; the plugin bundle overrides it so unified-bus
+ * TAKEOVER submits onto the exact same PhxBringup GPUVM context as every _nativeBuf. */
+__attribute__((weak)) uint64_t nvmtl_vk_native_phxn_connection(void) { return 0ull; }
 
 /* ---- Limits -------------------------------------------------------------------------------------------------- */
 
@@ -157,6 +164,9 @@ static uint64_t             g_objc_blit_t2b_ops;
 static uint64_t             g_objc_blit_t2t_ops;
 static uint64_t             g_objc_blit_mipmap_ops;
 static uint64_t             g_objc_blit_sync_ops;
+/* Wave 11 / W11-NM2: opt-in exit/teardown summary latch. */
+static int                  g_objc_summary_emitted;
+static pthread_once_t       g_objc_atexit_once = PTHREAD_ONCE_INIT;
 
 /* The ObjC-safe mirror enums must match the bus blit module exactly. */
 _Static_assert((int)NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_INVALID == (int)NVMTL_NBLIT_FMT_INVALID, "blit fmt INVALID mirror");
@@ -252,18 +262,71 @@ int nvmtl_native_bus_objc_takeover_enabled(void)
     return (e && e[0] == '1') ? 1 : 0;
 }
 
+int nvmtl_native_bus_objc_log_enabled(void)
+{
+    if (!nvmtl_native_bus_objc_is_enabled()) return 0;
+    const char *e = getenv("NVMTL_NATIVE_BUS_LOG");
+    if (e && e[0] != '\0') {
+        if (e[0] == '0' && e[1] == '\0') return 0;
+        return (e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }
+    return nvmtl_native_bus_objc_takeover_enabled();
+}
+
+int nvmtl_native_bus_objc_log_summary(const char *tag)
+{
+    if (!nvmtl_native_bus_objc_log_enabled()) return 0;
+    nvmtl_native_bus_objc_telemetry tel;
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    char stats[512];
+    if (nvmtl_native_bus_objc_format_stats(&tel, stats, sizeof(stats)) == 0u) return 0;
+    fprintf(stderr, "NVMTL_NATIVE_BUS_SUMMARY tag=%s %s\n", tag ? tag : "summary", stats);
+    fflush(stderr);
+    return 1;
+}
+
+void nvmtl_native_bus_objc_reset_summary_latch(void)
+{
+    __atomic_store_n(&g_objc_summary_emitted, 0, __ATOMIC_RELEASE);
+}
+
+void nvmtl_native_bus_objc_maybe_log_summary(const char *tag)
+{
+    if (!nvmtl_native_bus_objc_log_enabled()) return;
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_objc_summary_emitted, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    (void)nvmtl_native_bus_objc_log_summary(tag);
+}
+
+static void objc_bus_atexit_summary(void)
+{
+    if (!nvmtl_native_bus_objc_is_enabled() || !nvmtl_native_bus_objc_bus_is_active()) return;
+    nvmtl_native_bus_objc_maybe_log_summary("exit");
+}
+
+static void objc_bus_register_atexit_once(void)
+{
+    (void)atexit(objc_bus_atexit_summary);
+}
+
 /* Strong replacements for the weak defaults in nvmtl_native_metal_bus.c. */
 void nvmtl_native_bus_objc_install_hooks(void)
 {
     nvmtl_native_bus_objc_set_teardown_hook(objc_wire_teardown_hook);
     nvmtl_native_bus_objc_set_diag_hook(objc_wire_diag_hook);
     nvmtl_native_bus_objc_set_predestroy_hook(objc_wire_predestroy_hook);
+    if (nvmtl_native_bus_objc_is_enabled())
+        (void)pthread_once(&g_objc_atexit_once, objc_bus_register_atexit_once);
 }
 
 void nvmtl_native_bus_objc_fill_extra_telemetry(nvmtl_native_bus_objc_telemetry *out)
 {
     if (!out) return;
     pthread_mutex_lock(&g_objc_wire_lock);
+    out->transport_source = g_objc_phx_source;
     out->bus_takeover_commits = g_objc_takeover_commits;
     out->bus_takeover_fallbacks = g_objc_takeover_fallbacks;
     out->bus_blit_b2t_ops = g_objc_blit_b2t_ops;
@@ -279,11 +342,14 @@ size_t nvmtl_native_bus_objc_format_stats(const nvmtl_native_bus_objc_telemetry 
     if (!tel || !buf || cap == 0u) return 0u;
     const int n = snprintf(
         buf, cap,
-        "bus_takeover_commits=%llu bus_takeover_fallbacks=%llu "
+        "transport_source=%d bus_takeover_commits=%llu bus_takeover_fallbacks=%llu "
+        "submits_fail_transport=%llu "
         "bus_blit_b2t_ops=%llu bus_blit_t2b_ops=%llu bus_blit_t2t_ops=%llu "
         "bus_blit_mipmap_ops=%llu bus_blit_sync_ops=%llu",
+        tel->transport_source,
         (unsigned long long)tel->bus_takeover_commits,
         (unsigned long long)tel->bus_takeover_fallbacks,
+        (unsigned long long)tel->submits_fail_transport,
         (unsigned long long)tel->bus_blit_b2t_ops,
         (unsigned long long)tel->bus_blit_t2b_ops,
         (unsigned long long)tel->bus_blit_t2t_ops,
@@ -312,11 +378,12 @@ nvmtl_native_bus_objc_status nvmtl_native_bus_objc_production_wire(
     if (!nvmtl_native_bus_objc_is_enabled())
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_DISABLED;
     if (source < NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED ||
-        source > NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT)
+        source > NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT)
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
 
     const int mock = (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT ||
-                      source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT);
+                      source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT ||
+                      source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT);
     if (mock && (!iokit_ops || iokit_ops_size != sizeof(nvmtl_phx_iokit_ops)))
         return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID;
 
@@ -326,26 +393,57 @@ nvmtl_native_bus_objc_status nvmtl_native_bus_objc_production_wire(
     uint64_t conn = borrowed_conn;
     int create_owned = (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM ||
                         source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT) ? 1 : 0;
+    int create_shared_submit = (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED ||
+                                source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT) ? 1 : 0;
     int use_system = mock ? 0 : 1;
 
     if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED) {
-        /* Borrow the N48N connection RADV already adopted; never open a second client while it exists. */
-        if (!nvmtl_ss_connection) {
-            pthread_mutex_unlock(&g_objc_wire_init_lock);
-            return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
+        /* Wave 11 / W11-NM2: under opt-in TAKEOVER, prefer the process's VMID-B PhxBringup
+         * connection (g_native_phxn) with a submit-capable shared transport so unified-bus IBs
+         * execute in the exact same GPUVM page table as every _nativeBuf with zero RADV
+         * lock/ticket contention. Shadow-only mode keeps RADV_BORROWED untouched. */
+        if (allow_system_iokit && nvmtl_native_bus_objc_takeover_enabled() &&
+            nvmtl_vk_native_phxn_connection) {
+            const uint64_t vmidb_conn = nvmtl_vk_native_phxn_connection();
+            if (vmidb_conn != 0ull) {
+                conn = vmidb_conn;
+                resolved = NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED;
+                create_shared_submit = 1;
+                use_system = 1;
+            }
         }
-        conn = nvmtl_ss_connection();
-        if (conn == 0ull) {
-            /* No borrowed connection in this process (e.g. Metal-only probe before RADV surf-share):
-             * open a cleanly owned transport when the explicit system-IOKit opt-in holds. */
-            if (!allow_system_iokit) {
+        if (!create_shared_submit) {
+            /* Borrow the N48N connection RADV already adopted; never open a second client while it exists. */
+            if (!nvmtl_ss_connection) {
                 pthread_mutex_unlock(&g_objc_wire_init_lock);
                 return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
             }
-            resolved = NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM;
-            create_owned = 1;
-            use_system = 1;
+            conn = nvmtl_ss_connection();
+            if (conn == 0ull) {
+                /* No borrowed connection in this process (e.g. Metal-only probe before RADV surf-share):
+                 * open a cleanly owned transport when the explicit system-IOKit opt-in holds. */
+                if (!allow_system_iokit) {
+                    pthread_mutex_unlock(&g_objc_wire_init_lock);
+                    return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
+                }
+                resolved = NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM;
+                create_owned = 1;
+                use_system = 1;
+            }
         }
+    } else if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED) {
+        if (!allow_system_iokit) {
+            pthread_mutex_unlock(&g_objc_wire_init_lock);
+            return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
+        }
+        if (conn == 0ull && nvmtl_vk_native_phxn_connection)
+            conn = nvmtl_vk_native_phxn_connection();
+        if (conn == 0ull) {
+            pthread_mutex_unlock(&g_objc_wire_init_lock);
+            return NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED;
+        }
+        create_shared_submit = 1;
+        use_system = 1;
     } else if (source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_EXPLICIT_BORROWED) {
         if (conn == 0ull) {
             pthread_mutex_unlock(&g_objc_wire_init_lock);
@@ -376,8 +474,13 @@ nvmtl_native_bus_objc_status nvmtl_native_bus_objc_production_wire(
 
     nvmtl_phx_transport *tr = NULL;
     nvmtl_native_status tst;
-    if (mock && !create_owned) {
+    if (mock && create_shared_submit) {
+        tst = nvmtl_phx_transport_create_shared_submit_with_ops(&cfg, va_low_base_override, &tr);
+    } else if (mock && !create_owned) {
         tst = nvmtl_phx_transport_create_borrowed_with_ops(&cfg, va_low_base_override, &tr);
+    } else if (create_shared_submit) {
+        tst = nvmtl_phx_transport_create_shared_submit(conn, va_low_base_override,
+                                                       use_system ? allow_system_iokit : 0, &tr);
     } else if (create_owned) {
         tst = nvmtl_phx_transport_create(&cfg, &tr);
     } else {
@@ -1487,7 +1590,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_event_signal(
     if (!s || eid == OBJC_SYNC_ID_INVALID)
         return objc_finish_encode(nvmtl_native_bus_objc_gate_event, NVMTL_NATIVE_BUS_ERR_CAPACITY, &bdec, 1, out_decision);
     const nvmtl_native_bus_status st = nvmtl_native_bus_cmdbuf_signal_event(
-        s->bus, s->cb, eid, value, NVMTL_SYNC_SIGNAL_BOTTOM_OF_PIPE_TS, &bdec);
+        s->bus, s->cb, eid, value, NVMTL_SYNC_SIGNAL_EOP_CACHE_FLUSH, &bdec);
     if (st == NVMTL_NATIVE_BUS_OK) s->ops++;
     return objc_finish_encode(nvmtl_native_bus_objc_gate_event, st, &bdec, 1, out_decision);
 }
@@ -1533,7 +1636,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_event_host_signal(
     memset(&bdec, 0, sizeof(bdec));
     if (!bus || eid == OBJC_SYNC_ID_INVALID)
         return objc_finish_encode(nvmtl_native_bus_objc_gate_event, NVMTL_NATIVE_BUS_ERR_CAPACITY, &bdec, 1, out_decision);
-    const nvmtl_native_bus_status st = nvmtl_native_bus_host_signal_event(bus, eid, value, &bdec);
+    const nvmtl_native_bus_status st = nvmtl_native_bus_host_signal_event_safe(bus, eid, value, &bdec);
     return objc_finish_encode(nvmtl_native_bus_objc_gate_event, st, &bdec, 1, out_decision);
 }
 

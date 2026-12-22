@@ -169,6 +169,21 @@ class MetalNativeBusTakeoverProbeTests(unittest.TestCase):
                     "native_vmidb_hint=1", "current_expectation=native_bus_takeover"):
             self.assertIn(tok, dry_optin.stdout)
 
+        # W11-NM2: NVMTL_BACKEND=native + NVMTL_NATIVE_BUS_TAKEOVER=1 alone enables VMID-B
+        # _nativeBuf allocation without requiring NVMTL_COMPUTE_BACKEND=native.
+        takeover_only = clean_env({
+            "NVMTL_BACKEND": "native",
+            "NVMTL_NATIVE_BUS_TAKEOVER": "1",
+        })
+        dry_takeover_only = subprocess.run([str(self.binary), "--dry-run"], capture_output=True, text=True,
+                                           timeout=15, env=takeover_only)
+        self.assertEqual(dry_takeover_only.returncode, 0, dry_takeover_only.stderr)
+        self.assertEqual(dry_takeover_only.stderr, "")
+        for tok in ("NVMTL_BACKEND=native", "NVMTL_NATIVE_BUS_TAKEOVER=1",
+                    "NVMTL_COMPUTE_BACKEND=(unset)", "takeover_mode=native_takeover",
+                    "native_vmidb_hint=1", "current_expectation=native_bus_takeover"):
+            self.assertIn(tok, dry_takeover_only.stdout)
+
         shadow = dict(optin)
         shadow.pop("NVMTL_NATIVE_BUS_TAKEOVER", None)
         dry_shadow = subprocess.run([str(self.binary), "--dry-run"], capture_output=True, text=True,

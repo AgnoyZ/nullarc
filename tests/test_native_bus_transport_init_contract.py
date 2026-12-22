@@ -159,5 +159,81 @@ class Wave8TransportAndPresentContractTests(unittest.TestCase):
         self.assertIn("test-metal-native-present-probe", ci)
 
 
+class Wave11BusTakeoverTransportContractTests(unittest.TestCase):
+    def test_shared_vmidb_submit_capable_transport_contract(self):
+        phx_h = read("src/nmplugin/nvmtl_native_phx_transport.h")
+        phx_c = read("src/nmplugin/nvmtl_native_phx_transport.c")
+        self.assertIn("nvmtl_phx_transport_create_shared_submit(", phx_h)
+        self.assertIn("nvmtl_phx_transport_create_shared_submit_with_ops(", phx_h)
+        self.assertIn("tr->owns_conn = owns_conn ? 1 : 0;", phx_c)
+        self.assertIn("tr->submit_capable = submit_capable ? 1 : 0;", phx_c)
+        self.assertIn("if (!tr->open || !tr->submit_capable ||", phx_c)
+        self.assertIn("desc.va_low_first + ((span / 4ull) * 3ull)", phx_c)
+        self.assertIn("if (tr->submit_capable) {", phx_c)
+        self.assertIn("if (tr->owns_conn) {", phx_c)
+
+        objc_h = read("src/nmplugin/nvmtl_native_metal_bus_objc.h")
+        objc_c = read("src/nmplugin/nvmtl_native_metal_bus_objc.c")
+        for tok in (
+            "NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED = 6",
+            "NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT = 7",
+            "uint64_t submits_fail_transport;",
+            "nvmtl_native_bus_objc_log_enabled(",
+            "nvmtl_native_bus_objc_log_summary(",
+        ):
+            self.assertIn(tok, objc_h)
+        for tok in (
+            "uint64_t nvmtl_vk_native_phxn_connection(void)",
+            "if (allow_system_iokit && nvmtl_native_bus_objc_takeover_enabled() &&",
+            "resolved = NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED;",
+            "nvmtl_phx_transport_create_shared_submit(",
+            "NVMTL_SYNC_SIGNAL_EOP_CACHE_FLUSH",
+            "nvmtl_native_bus_host_signal_event_safe(",
+            "NVMTL_NATIVE_BUS_LOG",
+            "NVMTL_NATIVE_BUS_SUMMARY",
+        ):
+            self.assertIn(tok, objc_c)
+
+    def test_takeover_standalone_native_buf_and_coherency_contract(self):
+        drv_h = read("src/nmplugin/nvmtl_native_driver.h")
+        vk_c = read("src/nmplugin/nvmtl_vk.c")
+        objs = read("src/nmplugin/NVMTLObjects.m")
+        self.assertIn("int nvmtl_vk_native_bus_takeover_optin_process(void);", drv_h)
+        self.assertIn("nvmtl_vk_native_bus_takeover_optin_process()", drv_h)
+        self.assertIn("uint64_t nvmtl_vk_native_phxn_connection(void);", drv_h)
+        self.assertIn("int nvmtl_vk_native_bus_takeover_optin_process(void)", vk_c)
+        self.assertIn("uint64_t nvmtl_vk_native_phxn_connection(void)", vk_c)
+        # Buffer-backed texture CPU readback/upload syncs VMID-B _nativeBuf before/after RADV access.
+        self.assertIn("void *nb = (nbRoot->_backBuf && nbRoot->_backBuf->_nativeBuf) ? nbRoot->_backBuf->_nativeBuf : NULL;", objs)
+        self.assertIn("if (nb) nvmtl_vk_native_buf_before_radv(nb);", objs)
+        self.assertIn("if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);", objs)
+        self.assertIn("NVMTLBusTakeoverCtx", objs)
+        self.assertIn("nvmtl_native_drain_prior_radv_on_queue(self);", objs)
+
+    def test_safe_host_event_signal_and_ci_env_stripping_contract(self):
+        sync_h = read("src/nmplugin/nvmtl_native_sync.h")
+        sync_c = read("src/nmplugin/nvmtl_native_sync.c")
+        core_c = read("src/nmplugin/nvmtl_native_core_runtime.c")
+        self.assertIn("nvmtl_sync_host_complete_or_signal(", sync_h)
+        self.assertIn("nvmtl_sync_host_complete_or_signal(", sync_c)
+        self.assertIn("core_sync_mem_write_u64(", core_c)
+        self.assertIn("nvmtl_native_core_runtime_host_signal_event_safe(", core_c)
+
+        ci = read("tools/nullarc_offline_ci.py")
+        self.assertIn('"NVMTL_NATIVE_BUS_LOG"', ci)
+
+        phx_test = read("tests/test_native_bus_phx_bridge.c")
+        self.assertIn("test_vmidb_shared_transport_lifecycle", phx_test)
+        self.assertIn("test_vmidb_shared_requires_connection", phx_test)
+
+        bus_test = read("tests/test_native_metal_bus.c")
+        self.assertIn("test_host_event_signal_safe_and_sync_mem", bus_test)
+        self.assertIn("test_objc_host_event_and_summary_log", bus_test)
+
+        doc = read("docs/WAVE11-NM2-BUS-TAKEOVER-TRANSPORT.md")
+        self.assertIn("VMIDB_SHARED", doc)
+        self.assertIn("NVMTL_NATIVE_BUS_TAKEOVER", doc)
+
+
 if __name__ == "__main__":
     unittest.main()

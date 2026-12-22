@@ -731,8 +731,8 @@ static void nvmtl_install_hw_resource_pools(id dev)
     if (nvmtl_native_bus_objc_is_enabled()) {
         nvmtl_native_bus_objc_diag busdiag;
         nvmtl_native_bus_objc_get_diag(&busdiag);
-        nvlog("native bus: NVMTL_BACKEND=native (transport_source=%d bus_created=%d failures=%llu)",
-              busdiag.transport_source, busdiag.bus_created,
+        nvlog("native bus: NVMTL_BACKEND=native (transport_source=%d bus_created=%d takeover=%d failures=%llu)",
+              busdiag.transport_source, busdiag.bus_created, busdiag.takeover_enabled,
               (unsigned long long)busdiag.transport_failures);
     }
     return self;

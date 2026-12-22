@@ -340,6 +340,17 @@ nvmtl_sync_status nvmtl_sync_retire_signal(nvmtl_sync_engine *e, uint32_t event_
 nvmtl_sync_status nvmtl_sync_host_signal(nvmtl_sync_engine *e, uint32_t event_id,
                                          uint64_t value);
 
+/* Metal host-side setSignaledValue: completion/advance helper (Wave 11 / W11-NM2):
+ *   - value > signaled_value: advances both signaled_value and completed_value (same as host_signal).
+ *   - completed_value < value <= signaled_value: retires completed_value to `value`, prunes records
+ *     <= value, and releases pending waits (handles RADV-fallback completion of an event already
+ *     encoded into a bus session without a false ERR_MONOTONIC rejection).
+ *   - value <= completed_value (value > 0): idempotent no-op returning NVMTL_SYNC_OK.
+ * Sets *out_advanced to 1 when completed_value advanced (so the caller writes `value` into the
+ * mapped sync BO for GPU WAIT_REG_MEM64 visibility), else 0. */
+nvmtl_sync_status nvmtl_sync_host_complete_or_signal(nvmtl_sync_engine *e, uint32_t event_id,
+                                                     uint64_t value, int *out_advanced);
+
 /* Intra-queue MTLFence state. A fence is bound to the first queue that updates
  * it; updates/waits from any other queue fail ERR_FENCE_SCOPE. A wait before
  * any update fails ERR_ORDER. */

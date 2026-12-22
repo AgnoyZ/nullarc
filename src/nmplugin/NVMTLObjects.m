@@ -1624,11 +1624,15 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("getBytes: the region does not fit the copy path — REFUSED"); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    NVMTLTexture *nbRoot = _parent ? _parent : self;
+    void *nb = (nbRoot->_backBuf && nbRoot->_backBuf->_nativeBuf) ? nbRoot->_backBuf->_nativeBuf : NULL;
+    if (nb) nvmtl_vk_native_buf_before_radv(nb);
     [self nvmtlSurfaceIn];
     nvmtl_census("getBytes", (uint32_t)region.size.width, (uint32_t)region.size.height, _surf != NULL);
     if (nvmtl_vk_image_read_region_level_layer(_q, [self nvi], (uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
         nvlog("texture getBytes: readback FAILED");
+    if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img
       fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
@@ -1638,6 +1642,9 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
         if (!src || region.origin.x > _i.w || region.size.width > _i.w - region.origin.x) { nvlog("getBytes: texture buffer is not CPU-visible or the region is outside it"); return; }
         memcpy(bytes, src + _backOff + region.origin.x * _i.bpp, region.size.width * _i.bpp); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    NVMTLTexture *nbRoot = _parent ? _parent : self;
+    void *nb = (nbRoot->_backBuf && nbRoot->_backBuf->_nativeBuf) ? nbRoot->_backBuf->_nativeBuf : NULL;
+    if (nb) nvmtl_vk_native_buf_before_radv(nb);
     [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
     NSUInteger per = img ? img : row * region.size.height; int rc = 0;
@@ -1645,6 +1652,7 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
         rc = nvmtl_vk_image_read_region_level_layer(_q, im, (uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                     (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
     if (rc) nvlog("texture getBytes:slice: readback FAILED");
+    if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
 }
 // CoreAnimation uploads only level 0 of the mipmapped texture it draws a Dock badge digit into and samples it trilinear,
 // so the levels nobody wrote need filling; a write to a higher level or generateMipmaps sets _mipsWritten and ends that.
@@ -1688,11 +1696,18 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
             (unsigned long)region.size.height, (unsigned long)region.origin.x, (unsigned long)region.origin.y, (unsigned long)level, (unsigned long)row,
             [self nvi]->w, [self nvi]->h, nvmtl_surf_id(self), nz, nn); }
       g_trace_mute = was; }
+    NVMTLTexture *nbRoot = _parent ? _parent : self;
+    void *nb = (nbRoot->_backBuf && nbRoot->_backBuf->_nativeBuf) ? nbRoot->_backBuf->_nativeBuf : NULL;
+    if (nb) nvmtl_vk_native_buf_before_radv(nb);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceIn];
     if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
-                                                (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
+                                                (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice)) {
         nvlog("replaceRegion: upload FAILED");
-    else { [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level); }
+        if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+    } else {
+        [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level);
+        if (nb) nvmtl_vk_native_buf_after_radv(nb, 1);
+    }
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
@@ -1704,15 +1719,27 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         if (bb.storageMode == MTLStorageModeManaged) [bb didModifyRange:NSMakeRange(at, len)];
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    NVMTLTexture *nbRoot = _parent ? _parent : self;
+    void *nb = (nbRoot->_backBuf && nbRoot->_backBuf->_nativeBuf) ? nbRoot->_backBuf->_nativeBuf : NULL;
+    if (nb) nvmtl_vk_native_buf_before_radv(nb);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
-    if (!vol && (region.size.depth > 1 || region.origin.z)) { nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z); return; }
+    if (!vol && (region.size.depth > 1 || region.origin.z)) {
+        nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z);
+        if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+        return;
+    }
     NSUInteger per = img ? img : row * region.size.height; int rc = 0;
     for (NSUInteger zi = 0; zi < nz && !rc; zi++)
         rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                      (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
-    if (rc) nvlog("replaceRegion:slice: upload FAILED");
-    else { [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level); }
+    if (rc) {
+        nvlog("replaceRegion:slice: upload FAILED");
+        if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+    } else {
+        [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level);
+        if (nb) nvmtl_vk_native_buf_after_radv(nb, 1);
+    }
 }
 // A view of a texture buffer is another texel-buffer view of the same bytes. Apple's GL asks for one whenever a buffer
 // texture is sampled through a sampler of another type (Minecraft 26's R8Sint/R32Float buffer textures), every draw
@@ -7106,16 +7133,23 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
         const BOOL snative = sb && sb->_nativeBuf && !sb->_shadow.map && !sb->_hostPtr;
         const BOOL dnative = db && db->_nativeBuf && !db->_shadow.map && !db->_hostPtr;
         if (!snative || !dnative) {
-            if (nvmtl_native_bus_objc_gate_blit(0, sb != nil && db != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_gate_blit(
+                0, sb != nil && db != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
                 nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
                 return;
             }
-        } else if (nvmtl_native_bus_objc_encode_blit_copy((__bridge void *)_cb,
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.copy", &dec);
+        } else {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_blit_copy((__bridge void *)_cb,
                 nvmtl_vk_native_buf_va(sb->_nativeBuf), (uint64_t)sb->_b.size, (uint64_t)so,
                 nvmtl_vk_native_buf_va(db->_nativeBuf), (uint64_t)db->_b.size, (uint64_t)dof,
-                (uint64_t)size, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
-            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
-            return;
+                (uint64_t)size, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.copy", &dec);
         }
     }
     NVMTLBuffer *s = (NVMTLBuffer *)src, *d = (NVMTLBuffer *)dst;
@@ -7144,16 +7178,22 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
         NVMTLBuffer *fb = (NVMTLBuffer *)buf;
         const BOOL fnative = fb && fb->_nativeBuf && !fb->_shadow.map && !fb->_hostPtr;
         if (!fnative) {
-            if (nvmtl_native_bus_objc_gate_blit(0, fb != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_gate_blit(
+                0, fb != nil, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
                 nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
                 return;
             }
-        } else if (nvmtl_native_bus_objc_encode_blit_fill((__bridge void *)_cb,
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.fill", &dec);
+        } else {
+            const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_blit_fill((__bridge void *)_cb,
                 nvmtl_vk_native_buf_va(fb->_nativeBuf), (uint64_t)fb->_b.size,
-                (uint64_t)range.location, (uint64_t)range.length, (uint8_t)value, &dec) ==
-            NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
-            nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
-            return;
+                (uint64_t)range.location, (uint64_t)range.length, (uint8_t)value, &dec);
+            if (g == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
+                nvmtl_native_bus_objc_reject_command(_cb, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+                return;
+            }
+            nvmtl_native_bus_note_gate(_cb, g, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, "blit.fill", &dec);
         }
     }
     NVMTLBuffer *b = (NVMTLBuffer *)buf;
@@ -7723,6 +7763,21 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     [cb nvmtlFinishNativeStatus:status];
 }
 #import "NVMTLEventSync.m"
+@interface NVMTLBusTakeoverCtx : NSObject {
+@public
+    NVMTLCommandBuffer *cb;
+    NSArray *signals;
+    void **nativeBufs;
+    uint32_t nNativeBufs;
+}
+@end
+@implementation NVMTLBusTakeoverCtx
+- (void)dealloc {
+    free(nativeBufs);
+    nativeBufs = NULL;
+    nNativeBufs = 0u;
+}
+@end
 @implementation NVMTLCommandBuffer
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
 // (Unity 6 does), and this runs on the execution queue that completes it. Vampire Survivors hung on its first frame
@@ -8099,49 +8154,145 @@ static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb) {
     else [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
+static void nvmtl_native_drain_prior_radv_on_queue(NVMTLCommandBuffer *self);
+
+static void nvmtl_bus_takeover_collect_set(NSSet *set, void ***arr, uint32_t *count, uint32_t *cap)
+{
+    if (!set) return;
+    for (id r in set) {
+        void *nb = NULL;
+        if ([r isKindOfClass:[NVMTLBuffer class]]) {
+            nb = ((NVMTLBuffer *)r)->_nativeBuf;
+        } else if ([r isKindOfClass:[NVMTLTexture class]]) {
+            NVMTLTexture *t = (NVMTLTexture *)r;
+            NVMTLTexture *root = t->_parent ? t->_parent : t;
+            if (root->_backBuf) nb = root->_backBuf->_nativeBuf;
+        }
+        if (!nb) continue;
+        int dup = 0;
+        for (uint32_t i = 0u; i < *count; i++) {
+            if ((*arr)[i] == nb) { dup = 1; break; }
+        }
+        if (dup) continue;
+        if (*count >= *cap) {
+            uint32_t ncap = (*cap) ? (*cap * 2u) : 16u;
+            void **nptr = (void **)realloc(*arr, (size_t)ncap * sizeof(void *));
+            if (!nptr) return;
+            *arr = nptr;
+            *cap = ncap;
+        }
+        (*arr)[(*count)++] = nb;
+    }
+}
+
 static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t submit_seq, int status)
 {
     (void)queue_kind;
     (void)submit_seq;
-    NVMTLCommandBuffer *cb = (__bridge_transfer NVMTLCommandBuffer *)user;
-    [cb nvmtlFinishNativeStatus:(status == NVMTL_NATIVE_BUS_OBJC_STATUS_OK) ? NVMTL_PM4_OK
-                                                                          : NVMTL_PM4_ERR_TRANSPORT];
+    NVMTLBusTakeoverCtx *ctx = (__bridge_transfer NVMTLBusTakeoverCtx *)user;
+    const int ok = (status == NVMTL_NATIVE_BUS_OBJC_STATUS_OK) ? 1 : 0;
+    for (uint32_t i = 0u; i < ctx->nNativeBufs; i++) {
+        nvmtl_vk_native_buf_release(ctx->nativeBufs[i], ok);
+    }
+    free(ctx->nativeBufs);
+    ctx->nativeBufs = NULL;
+    ctx->nNativeBufs = 0u;
+    if (ok && ctx->signals.count) {
+        for (NSArray *s in ctx->signals) {
+            id ev = s[0];
+            uint64_t val = [s[1] unsignedLongLongValue];
+            if ([ev respondsToSelector:@selector(setSignaledValue:)]) {
+                ((void(*)(id,SEL,uint64_t))objc_msgSend)(ev, @selector(setSignaledValue:), val);
+            }
+        }
+    }
+    [ctx->cb nvmtlFinishNativeStatus:ok ? NVMTL_PM4_OK : NVMTL_PM4_ERR_TRANSPORT];
 }
 - (void)commit {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) &&
         nvmtl_native_bus_objc_takeover_enabled()) {
-        void *user = (__bridge_retained void *)self;
-        const int tk = nvmtl_native_bus_objc_commit((__bridge void *)self,
-                                                    nvmtl_native_bus_takeover_done, user);
-        if (tk == 1) {
-            /* The bus session owns the GPU work now. Throw away the unused RADV recording so nothing executes
-             * twice, publish Committed/Scheduled, and let the EOP-retirement callback finish the command buffer. */
+        /* Preserve strict Metal FIFO order on this queue across RADV -> Bus TAKEOVER transitions. */
+        nvmtl_native_drain_prior_radv_on_queue(self);
+        BOOL blocked_by_enqueued = NO;
+        @synchronized ([NVMTLCommandBuffer class]) {
+            NSMutableArray *reservations = _queue ? _queue->_reservations : nil;
+            for (NVMTLQueueReservation *r in reservations) {
+                NVMTLCommandBuffer *other = r->buffer;
+                if (!other) continue;
+                if (other == self) break;
+                if (!other->_committed && !other->_executionDone) {
+                    blocked_by_enqueued = YES;
+                    break;
+                }
+            }
+        }
+        if (!blocked_by_enqueued) {
+            NVMTLBusTakeoverCtx *ctx = [NVMTLBusTakeoverCtx new];
+            ctx->cb = self;
+            uint32_t nbCap = 0u;
+            nvmtl_bus_takeover_collect_set(_resources, &ctx->nativeBufs, &ctx->nNativeBufs, &nbCap);
+            NSMutableArray *sigs = nil;
             for (id p in _parts) {
                 if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
                 NVMTLSubmissionPart *part = (NVMTLSubmissionPart *)p;
-                if (part->commands.cb) nvmtl_vk_cmd_abandon(&part->commands);
-                memset(&part->commands, 0, sizeof part->commands);
+                nvmtl_bus_takeover_collect_set(part->resources, &ctx->nativeBufs, &ctx->nNativeBufs, &nbCap);
+                if (part->signalEvent) {
+                    if (!sigs) sigs = [NSMutableArray new];
+                    [sigs addObject:@[part->signalEvent, @(part->value)]];
+                }
+                for (NSArray *s in part->signals) {
+                    if (!sigs) sigs = [NSMutableArray new];
+                    [sigs addObject:s];
+                }
             }
-            [_parts removeAllObjects];
-            if (_c.cb) nvmtl_vk_cmd_abandon(&_c);
-            memset(&_c, 0, sizeof _c);
-            _committed = YES;
-            [_completionCondition lock];
-            const BOOL done = _executionDone;
-            if (!done) _cbstatus = MTLCommandBufferStatusCommitted;
-            [_completionCondition unlock];
-            if (!done) [self nvmtlMarkScheduled];
-            return;
-        }
-        id tmp = (__bridge_transfer id)user;
-        (void)tmp;
-        if (tk < 0) {
-            nvmtl_native_bus_objc_decision dec;
-            memset(&dec, 0, sizeof(dec));
-            dec.verdict = NVMTL_NATIVE_BUS_OBJC_VERDICT_REJECT_INVALID;
-            dec.reason = NVMTL_NATIVE_BUS_OBJC_REASON_STRICT_FAIL_CLOSED;
-            dec.operation = "objc.takeover";
-            nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+            for (NSArray *s in _g79Sig) {
+                if (!sigs) sigs = [NSMutableArray new];
+                [sigs addObject:s];
+            }
+            ctx->signals = sigs;
+            for (uint32_t i = 0u; i < ctx->nNativeBufs; i++) {
+                nvmtl_vk_native_buf_acquire(ctx->nativeBufs[i]);
+            }
+            void *user = (__bridge_retained void *)ctx;
+            const int tk = nvmtl_native_bus_objc_commit((__bridge void *)self,
+                                                        nvmtl_native_bus_takeover_done, user);
+            if (tk == 1) {
+                /* The bus session owns the GPU work now. Throw away the unused RADV recording so nothing executes
+                 * twice, publish Committed/Scheduled, and let the EOP-retirement callback finish the command buffer. */
+                for (id p in _parts) {
+                    if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+                    NVMTLSubmissionPart *part = (NVMTLSubmissionPart *)p;
+                    if (part->commands.cb) nvmtl_vk_cmd_abandon(&part->commands);
+                    memset(&part->commands, 0, sizeof part->commands);
+                }
+                [_parts removeAllObjects];
+                [_g79Sig removeAllObjects];
+                [_g79Promised removeAllObjects];
+                if (_c.cb) nvmtl_vk_cmd_abandon(&_c);
+                memset(&_c, 0, sizeof _c);
+                _committed = YES;
+                [_completionCondition lock];
+                const BOOL done = _executionDone;
+                if (!done) _cbstatus = MTLCommandBufferStatusCommitted;
+                [_completionCondition unlock];
+                if (!done) [self nvmtlMarkScheduled];
+                return;
+            }
+            NVMTLBusTakeoverCtx *unused = (__bridge_transfer NVMTLBusTakeoverCtx *)user;
+            for (uint32_t i = 0u; i < unused->nNativeBufs; i++) {
+                nvmtl_vk_native_buf_release(unused->nativeBufs[i], 0);
+            }
+            free(unused->nativeBufs);
+            unused->nativeBufs = NULL;
+            unused->nNativeBufs = 0u;
+            if (tk < 0) {
+                nvmtl_native_bus_objc_decision dec;
+                memset(&dec, 0, sizeof(dec));
+                dec.verdict = NVMTL_NATIVE_BUS_OBJC_VERDICT_REJECT_INVALID;
+                dec.reason = NVMTL_NATIVE_BUS_OBJC_REASON_STRICT_FAIL_CLOSED;
+                dec.operation = "objc.takeover";
+                nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_BLIT, &dec);
+            }
         }
     }
     nvmtl_native_bus_objc_session_finish((__bridge void *)self, 0);
