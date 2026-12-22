@@ -343,10 +343,162 @@ static void test_objc_multisession_blit_present_takeover(void)
     }
 }
 
+/* Wave 14D (Item 257): host-backed IOSurface drawable present records must be a clean PASSTHROUGH
+ * (never INVALID_ARG aborting the command buffer), and a command buffer that cannot be taken over
+ * because a non-bus encoder poisoned it must not count a spurious bus_takeover_fallback unless it
+ * actually recorded GPU bus work. */
+static void test_objc_present_host_backed_and_no_spurious_fallback(void)
+{
+    const char *envs[] = {
+        "NVMTL_BACKEND", "NVMTL_NATIVE_BUS_TAKEOVER", "NVMTL_NATIVE_BUS_PRESENT",
+        "NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED"
+    };
+    char saved[4][128];
+    memset(saved, 0, sizeof saved);
+    for (int i = 0; i < 4; i++) {
+        const char *v = getenv(envs[i]);
+        if (v) snprintf(saved[i], sizeof saved[i], "%s", v);
+        unsetenv(envs[i]);
+    }
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    nvmtl_native_mock_transport mock;
+    nvmtl_native_mock_init(&mock);
+    mock.auto_complete = 1;
+    const nvmtl_native_transport_ops ops = nvmtl_native_mock_ops(&mock);
+    nvmtl_native_bus_objc_decision dec;
+    nvmtl_native_bus_objc_telemetry tel;
+
+    setenv("NVMTL_BACKEND", "native", 1);
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    setenv("NVMTL_NATIVE_BUS_PRESENT", "1", 1);
+    nvmtl_native_bus_objc_device_init();
+    CHECK(nvmtl_native_bus_objc_configure_transport_raw(&ops, sizeof(ops)) ==
+          NVMTL_NATIVE_BUS_OBJC_STATUS_OK && nvmtl_native_bus_objc_bus_is_active() == 1,
+          "W14D bridge configured for present/fallback contracts");
+
+    const uint64_t present_va = 0x0000000200100000ull;
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    const uint64_t base_commits = tel.bus_takeover_commits;
+    const uint64_t base_fallbacks = tel.bus_takeover_fallbacks;
+
+    /* Host-backed CAMetalLayer drawable shape: _hostOn=YES, _backBuf=nil -> sid/cookie only, no VA/len/pitch.
+     * Must be a clean PASSTHROUGH to the existing native-present / RADV path, never REJECT INVALID_ARG. */
+    void *tok_host = (void *)(uintptr_t)0x9501;
+    memset(&dec, 0, sizeof dec);
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_host, 42u, 0ull, 0ull, 64u, 64u, 0u,
+                                                      1, 0, 0ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH &&
+          dec.verdict == NVMTL_NATIVE_BUS_OBJC_VERDICT_FALLBACK_UNSUPPORTED &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_PRESENT_STATE,
+          "host-backed present record without VMID-B backing passes through cleanly");
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_host, 42u, present_va, 0ull, 64u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH,
+          "present record with zero length passes through");
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_host, 42u, present_va, 16384ull, 64u, 64u, 0u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH,
+          "present record with zero pitch passes through");
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_host, 42u, present_va, 16384ull, 0u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT && dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG,
+          "present record with zero width still rejects INVALID_ARG");
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_host, 42u, present_va, 16384ull, 64u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 2, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_REJECT && dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG,
+          "present record with bad depth flag still rejects INVALID_ARG");
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_host, NULL, NULL) == 0,
+          "pass-through present opened no session and takes over nothing");
+    nvmtl_native_bus_objc_session_finish(tok_host, 0);
+
+    /* A command buffer with no bus work at all is not a bus fallback. */
+    void *tok_none = (void *)(uintptr_t)0x9502;
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_none, NULL, NULL) == 0,
+          "no-session takeover returns 0");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_takeover_commits == base_commits && tel.bus_takeover_fallbacks == base_fallbacks,
+          "clean pass-through/no-session commands count zero fallbacks");
+
+    /* A poisoned command buffer (render/compute encoder) records no present session. */
+    void *tok_pois = (void *)(uintptr_t)0x9503;
+    nvmtl_native_bus_objc_mark_unsupported(tok_pois, "encoder.render");
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_pois, 42u, present_va, 16384ull, 64u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP,
+          "poisoned command buffer present record passes through without a session");
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_pois, NULL, NULL) == 0,
+          "poisoned present-only token takes over nothing");
+    nvmtl_native_bus_objc_session_finish(tok_pois, 0);
+
+    /* Sync-only session on a poisoned command buffer (event wait/signal recorded before the render
+     * encoder) is discarded silently: it never carried GPU bus work, so no spurious fallback. */
+    void *tok_sync = (void *)(uintptr_t)0x9504, *ev = (void *)(uintptr_t)0x9505;
+    CHECK(nvmtl_native_bus_objc_encode_event_signal(tok_sync, ev, 1ull, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "sync-only event signal opens a session");
+    nvmtl_native_bus_objc_mark_unsupported(tok_sync, "encoder.render");
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_sync, NULL, NULL) == 0,
+          "sync-only poisoned session refuses takeover");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_takeover_fallbacks == base_fallbacks,
+          "sync-only poisoned session does not count a bus fallback");
+
+    void *tok_sync2 = (void *)(uintptr_t)0x9506;
+    nvmtl_native_bus_objc_mark_unsupported(tok_sync2, "encoder.render");
+    CHECK(nvmtl_native_bus_objc_encode_event_signal(tok_sync2, ev, 2ull, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP,
+          "event signal on an already-poisoned command buffer opens no session");
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_sync2, NULL, NULL) == 0,
+          "already-poisoned event token takes over nothing");
+    nvmtl_native_bus_objc_session_finish(tok_sync2, 0);
+
+    /* Genuine GPU bus work on a poisoned command buffer still counts one fallback. */
+    void *tok_gpu = (void *)(uintptr_t)0x9507;
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_gpu, 42u, present_va, 16384ull, 64u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "backed present record opens a GFX session");
+    nvmtl_native_bus_objc_mark_unsupported(tok_gpu, "encoder.render");
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_gpu, NULL, NULL) == 0,
+          "poisoned GPU-work session refuses takeover");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_takeover_fallbacks == base_fallbacks + 1ull,
+          "poisoned GPU-work session counts exactly one fallback");
+
+    /* A healthy present-only command buffer still commits through the unified bus. */
+    void *tok_ok = (void *)(uintptr_t)0x9508;
+    CHECK(nvmtl_native_bus_objc_encode_present_record(tok_ok, 42u, present_va, 16384ull, 64u, 64u, 256u,
+                                                      1, 0, 0x1234ull, 0, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "healthy present-only session recorded");
+    takeover_wait_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok_ok, takeover_done_cb, &ctx) == 1,
+          "healthy present-only session commits via TAKEOVER");
+    for (int i = 0; i < 1000 && !__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE); i++) usleep(1000);
+    CHECK(__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE) == 1 && ctx.status == 0 && ctx.seq != 0ull,
+          "present-only takeover completion fires OK");
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.bus_takeover_commits == base_commits + 1ull &&
+          tel.bus_takeover_fallbacks == base_fallbacks + 1ull,
+          "healthy present commit advances commits and leaves fallbacks unchanged");
+
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(mock.live_bos == 0u, "W14D present/fallback teardown leaves zero mock BOs");
+    nvmtl_native_mock_cleanup(&mock);
+
+    for (int i = 0; i < 4; i++) {
+        if (saved[i][0]) setenv(envs[i], saved[i], 1); else unsetenv(envs[i]);
+    }
+}
+
 int main(void)
 {
     test_four_stage_bus_ordering();
     test_objc_multisession_blit_present_takeover();
+    test_objc_present_host_backed_and_no_spurious_fallback();
     printf("test_wave14_nm2_bus_e2e: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

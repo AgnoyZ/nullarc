@@ -6101,7 +6101,94 @@ void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
     @public nvmtl_drv_native_rec *_native; BOOL _nativeIneligible;
     nvmtl_drv_blit_rec *_nativeBlit; BOOL _nativeBlitIneligible;
     BOOL _nativeBlitUsed; nvmtl_blit_fallback_reason _nativeBlitWhy;
+    NSMutableArray *_busIosurfLeases;
 } @end
+
+/* Wave 14D (Item 257): host-backed IOSurface VMID-B import leases referenced by an in-flight unified-bus
+ * blit or present IB are pinned on the command buffer until completion. This matches the G2 commit bridge's
+ * lease-retention contract so a cache LRU eviction or texture dealloc cannot free a BO the GPU still reads. */
+@interface NVMTLBusIosurfLease : NSObject {
+@public
+    nvmtl_iosurface_vmidb_cache *cache;
+    nvmtl_iosurface_vmidb_lease  lease;
+}
+@end
+@implementation NVMTLBusIosurfLease
+- (void)dealloc {
+    if (cache && lease.entry_id != 0ull)
+        nvmtl_iosurface_vmidb_release(cache, &lease);
+    cache = NULL;
+    memset(&lease, 0, sizeof lease);
+}
+@end
+
+static int nvmtl_bus_iosurf_lease_pin(NVMTLCommandBuffer *cb,
+                                      nvmtl_iosurface_vmidb_cache *cache,
+                                      const nvmtl_iosurface_vmidb_lease *lease)
+{
+    if (!cb || !cache || !lease || lease->entry_id == 0ull) return 0;
+    if (!cb->_busIosurfLeases) cb->_busIosurfLeases = [NSMutableArray new];
+    NVMTLBusIosurfLease *holder = [NVMTLBusIosurfLease new];
+    holder->cache = cache;
+    holder->lease = *lease;
+    [cb->_busIosurfLeases addObject:holder];
+    return 1;
+}
+
+static void nvmtl_bus_iosurf_leases_clear(NVMTLCommandBuffer *cb)
+{
+    if (!cb || !cb->_busIosurfLeases) return;
+    [cb->_busIosurfLeases removeAllObjects];
+    cb->_busIosurfLeases = nil;
+}
+
+/* Wave 14D (Item 257): a non-compute encoder latches the compute record ineligible. An event-only
+ * record created by encodeWaitForEvent:/encodeSignalEvent: before this encoder has no dispatches and
+ * can never submit; drop it so it does not block the dedicated native render path or count a
+ * spurious compute fallback. A record with real dispatches keeps the ineligible latch (unchanged). */
+static void nvmtl_cb_mark_native_ineligible(NVMTLCommandBuffer *cb, nvmtl_native_fallback why)
+{
+    if (!cb || !nvmtl_vk_native_optin_process()) return;
+    cb->_nativeIneligible = YES;
+    if (!cb->_native) return;
+    if (cb->_native->n_disp == 0u) {
+        nvmtl_vk_native_rec_free(cb->_native);
+        cb->_native = NULL;
+    } else {
+        nvmtl_vk_native_rec_note_ineligible(cb->_native, why);
+    }
+}
+
+/* Resolve and pin the selector-23 VMID-B import lease for a host-backed linear IOSurface texture.
+ * Mirrors the native present/G2 path: ensure the SurfaceShare grant/cookie, arm the selector-23 import
+ * cache, acquire a VMID-B lease, and keep it on the command buffer until completion. Returns 0 when
+ * unavailable (fail-closed; callers fall back to the existing path). */
+static uint64_t nvmtl_bus_iosurf_vmidb_pin(NVMTLCommandBuffer *cb, NVMTLTexture *t)
+{
+    if (!t) return 0ull;
+    NVMTLTexture *root = t->_parent ? t->_parent : t;
+    if (!root->_surf || !root->_hostOn) return 0ull;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(root->_surf);
+    root->_ssWantShare = YES;
+    nvmtl_surface_ensure_shared(root);
+    (void)nvmtl_vk_native_iosurface_prepare_import(sid, (uint32_t)root->_plane);
+    nvmtl_iosurface_vmidb_cache *ic = nvmtl_g1_runtime_get_iosurface_vmidb_cache();
+    if (!ic) return 0ull;
+    nvmtl_g1_surface_desc gs;
+    nvmtl_g1_shadow_fill_surface(t, 0u, 0u, 1, &gs);
+    nvmtl_iosurface_vmidb_desc idesc;
+    nvmtl_iosurface_vmidb_desc_from_g1_surface(&gs, &idesc);
+    nvmtl_iosurface_vmidb_lease il;
+    uint64_t fb_mask = NVMTL_G1_FB_NONE;
+    if (nvmtl_iosurface_vmidb_acquire(ic, &idesc, &il, &fb_mask) != NVMTL_IOSURF_VMIDB_OK ||
+        il.gpu_va == 0ull)
+        return 0ull;
+    if (!cb || !nvmtl_bus_iosurf_lease_pin(cb, ic, &il)) {
+        nvmtl_iosurface_vmidb_release(ic, &il);
+        return 0ull;
+    }
+    return il.gpu_va;
+}
 @interface NVMTLCommandBuffer () { @public BOOL _g79Owed, _g79C2C; NSMutableArray *_g79Sig, *_g79Promised; } @end
 enum { NVMTL_G79_DUPIDX = 32, NVMTL_G79_DUPMAX = 64 };
 @interface NVMTLCommandBuffer () { @public __unsafe_unretained NVMTLBuffer *_g79BRing[NVMTL_G79_DUPIDX]; size_t _g79BOff[NVMTL_G79_DUPIDX];
@@ -7071,7 +7158,15 @@ static void nvmtl_blit_cb_mark_ineligible(NVMTLCommandBuffer *cb, nvmtl_blit_fal
         cb->_nativeBlitWhy = (why != NVMTL_BLIT_FB_NONE && why < NVMTL_BLIT_FB_REASON_COUNT)
             ? why : NVMTL_BLIT_FB_INELIGIBLE_OP;
     }
-    if (cb->_nativeBlit) nvmtl_vk_native_blit_rec_note_ineligible(cb->_nativeBlit, why);
+    /* Wave 14D (Item 257): an event-only blit record (created by encodeWaitForEvent:/encodeSignalEvent:
+     * before a render/compute encoder) has no blit ops and can never submit; drop it so it does not
+     * block the dedicated native render path or count a spurious blit fallback. */
+    if (cb->_nativeBlit && cb->_nativeBlit->n_ops == 0u) {
+        nvmtl_vk_native_blit_rec_free(cb->_nativeBlit);
+        cb->_nativeBlit = NULL;
+    } else if (cb->_nativeBlit) {
+        nvmtl_vk_native_blit_rec_note_ineligible(cb->_nativeBlit, why);
+    }
 }
 static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
 {
@@ -7148,20 +7243,22 @@ static uint64_t nvmtl_native_bus_buffer_va(NVMTLBuffer *b, uint64_t *out_size)
     return va;
 }
 
-/* Fill a plain-C native-bus blit texture descriptor only when `t` is directly backed by a persistent VMID-B
- * buffer span. Anything else (parent/view/alias/swizzle/private copy/tiled image/no native BO/insufficient linear
- * span) returns NO so the caller can fail closed to RADV (or strict-reject). */
-static BOOL nvmtl_native_bus_describe_texture(NVMTLTexture *t,
+/* Fill a plain-C native-bus blit texture descriptor when `t` is backed by a persistent VMID-B span:
+ *   - a direct linear buffer-backed texture (root or identity alias), or
+ *   - a host-backed linear IOSurface texture (CAMetalLayer drawable or IOSurface offscreen render target),
+ *     resolved through the selector-23 VMID-B import cache and pinned on `cb` until completion.
+ * Anything else (view/alias with its own view, swizzle, private copy, tiled image, no native BO,
+ * insufficient linear span) returns NO so the caller can fail closed to RADV (or strict-reject). */
+static BOOL nvmtl_native_bus_describe_texture(NVMTLCommandBuffer *cb, NVMTLTexture *t,
                                               nvmtl_native_bus_objc_blit_texture *out)
 {
     if (!out) return NO;
     memset(out, 0, sizeof(*out));
     if (!t || ![t isKindOfClass:[NVMTLTexture class]]) return NO;
-    if (t->_parent || t->_viewParent || t->_aliased || t->_hasSwz || t->_bufCopy || t->_tbView ||
+    if (t->_viewParent || t->_aliased || t->_hasSwz || t->_bufCopy || t->_tbView ||
         t->_heap || t->_subHeap || t->_baseLevel != 0u || t->_baseSlice != 0u) return NO;
-    NVMTLBuffer *bb = t->_backBuf;
-    if (!bb || !bb->_nativeBuf || bb->_shadow.map || bb->_hostPtr) return NO;
-    if (bb->_b.size <= t->_backOff || t->_backBPR == 0u) return NO;
+    NVMTLTexture *root = t->_parent ? t->_parent : t;
+    if (t != root && (t->_ownView || t->_ownStorageView)) return NO;
     nvk_image *im = [t nvi];
     if (!im || !im->img) return NO;
     const uint32_t w = (uint32_t)[t width], h = (uint32_t)[t height];
@@ -7173,12 +7270,43 @@ static BOOL nvmtl_native_bus_describe_texture(NVMTLTexture *t,
     uint32_t samples = (uint32_t)t.sampleCount;
     if (!samples) samples = 1u;
     if (!w || !h) return NO;
-    const uint64_t size = (uint64_t)(bb->_b.size - t->_backOff);
-    if (!nvmtl_native_bus_tex_layout_fits((uint32_t)t->_backBPR, h, mips, array, size)) return NO;
-    const uint64_t gpu = nvmtl_vk_native_buf_va(bb->_nativeBuf) + (uint64_t)t->_backOff;
-    if (!gpu) return NO;
     const int type = nvmtl_native_bus_blit_tex_type_from_mtl(t.textureType);
     if (type == NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_INVALID) return NO;
+    const int fmt = nvmtl_native_bus_blit_format_from_mtl(t->_fmt);
+    if (fmt == NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_INVALID) return NO;
+
+    uint64_t gpu = 0ull, size = 0ull;
+    uint32_t bpr = 0u;
+    uint32_t tex_flags = 0u;
+    uint32_t plane = 0u, surface_id = 0u;
+    NVMTLBuffer *bb = root->_backBuf;
+    if (bb && bb->_nativeBuf && !bb->_shadow.map && !bb->_hostPtr) {
+        if (bb->_b.size <= root->_backOff || root->_backBPR == 0u) return NO;
+        size = (uint64_t)(bb->_b.size - root->_backOff);
+        bpr = (uint32_t)root->_backBPR;
+        if (!nvmtl_native_bus_tex_layout_fits(bpr, h, mips, array, size)) return NO;
+        gpu = nvmtl_vk_native_buf_va(bb->_nativeBuf) + (uint64_t)root->_backOff;
+        if (!gpu) return NO;
+        if (root->_surf) {
+            tex_flags |= NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_IOSURFACE;
+            plane = (uint32_t)root->_plane;
+            surface_id = (uint32_t)IOSurfaceGetID(root->_surf);
+        }
+    } else if (root->_surf && root->_hostOn) {
+        surface_id = (uint32_t)IOSurfaceGetID(root->_surf);
+        if (!surface_id) return NO;
+        gpu = nvmtl_bus_iosurf_vmidb_pin(cb, t);
+        if (!gpu) return NO;
+        bpr = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(root->_surf, root->_plane);
+        if (bpr == 0u) bpr = (uint32_t)IOSurfaceGetBytesPerRow(root->_surf);
+        size = (uint64_t)IOSurfaceGetAllocSize(root->_surf);
+        if (!bpr || !size) return NO;
+        if (!nvmtl_native_bus_tex_layout_fits(bpr, h, mips, array, size)) return NO;
+        tex_flags |= NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_IOSURFACE;
+        plane = (uint32_t)root->_plane;
+    } else {
+        return NO;
+    }
     out->gpu_va = gpu;
     out->size_bytes = size;
     out->width = w;
@@ -7188,15 +7316,13 @@ static BOOL nvmtl_native_bus_describe_texture(NVMTLTexture *t,
     out->mip_levels = mips;
     out->sample_count = samples;
     out->sw_mode = NVMTL_NATIVE_BUS_OBJC_BLIT_SW_MODE_LINEAR;
-    out->bytes_per_row = (uint32_t)t->_backBPR;
+    out->bytes_per_row = bpr;
     out->bytes_per_image = 0u;
-    out->format = nvmtl_native_bus_blit_format_from_mtl(t->_fmt);
+    out->format = fmt;
     out->type = type;
-    if (t->_surf) {
-        out->flags |= NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_IOSURFACE;
-        out->plane = (uint32_t)t->_plane;
-        out->surface_id = (uint32_t)IOSurfaceGetID(t->_surf);
-    }
+    out->flags = tex_flags;
+    out->plane = plane;
+    out->surface_id = surface_id;
     return YES;
 }
 
@@ -7349,8 +7475,8 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
         nvmtl_native_bus_objc_decision dec;
         nvmtl_native_bus_objc_blit_texture st, dt;
-        const BOOL sok = nvmtl_native_bus_describe_texture(s, &st);
-        const BOOL dok = nvmtl_native_bus_describe_texture(d, &dt);
+        const BOOL sok = nvmtl_native_bus_describe_texture(_cb, s, &st);
+        const BOOL dok = nvmtl_native_bus_describe_texture(_cb, d, &dt);
         if (!s || !d) {
             if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
                 NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
@@ -7465,7 +7591,7 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
         nvmtl_native_bus_objc_decision dec;
         nvmtl_native_bus_objc_blit_texture tt;
-        const BOOL tok = nvmtl_native_bus_describe_texture(t, &tt);
+        const BOOL tok = nvmtl_native_bus_describe_texture(_cb, t, &tt);
         if (!t) {
             if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
                 NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
@@ -7551,7 +7677,7 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
         nvmtl_native_bus_objc_blit_texture dt;
         uint64_t src_size = 0ull;
         const uint64_t src_va = nvmtl_native_bus_buffer_va(b, &src_size);
-        const BOOL tok = nvmtl_native_bus_describe_texture(t, &dt);
+        const BOOL tok = nvmtl_native_bus_describe_texture(_cb, t, &dt);
         if (!b || !t) {
             if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
                 NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
@@ -7657,7 +7783,7 @@ destinationBytesPerImage:(NSUInteger)img {
         nvmtl_native_bus_objc_blit_texture st;
         uint64_t dst_size = 0ull;
         const uint64_t dst_va = nvmtl_native_bus_buffer_va(b, &dst_size);
-        const BOOL sok = nvmtl_native_bus_describe_texture(t, &st);
+        const BOOL sok = nvmtl_native_bus_describe_texture(_cb, t, &st);
         if (!t || !b) {
             if (nvmtl_native_bus_objc_gate_blit(0, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, &dec) ==
                 NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
@@ -7778,7 +7904,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
             va = nvmtl_native_bus_buffer_va((NVMTLBuffer *)r, &size);
         } else if ([(id)r isKindOfClass:[NVMTLTexture class]]) {
             nvmtl_native_bus_objc_blit_texture tt;
-            if (nvmtl_native_bus_describe_texture((NVMTLTexture *)r, &tt)) {
+            if (nvmtl_native_bus_describe_texture(_cb, (NVMTLTexture *)r, &tt)) {
                 va = tt.gpu_va;
                 size = tt.size_bytes;
             }
@@ -7998,10 +8124,7 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.parallel_render");
-    if (nvmtl_vk_native_optin_process()) {
-        _nativeIneligible = YES;
-        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-    }
+    nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
@@ -8017,10 +8140,7 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.render");
-    if (nvmtl_vk_native_optin_process()) {
-        _nativeIneligible = YES;
-        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-    }
+    nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
@@ -8077,26 +8197,44 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
 }
 - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
     if (!drawable || _committed) return;
-    if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
-        nvmtl_native_bus_objc_decision dec;
-        NVMTLTexture *pt = [drawable respondsToSelector:@selector(texture)]
+    /* Wave 14D (Item 257): resolve the drawable backing ONCE for both the unified-bus present record and
+     * the native-present descriptor. Host-backed CAMetalLayer drawables have no _backBuf; their VMID-B
+     * VA comes from the selector-23 import cache (same path the proven native present uses), with the
+     * lease pinned on this command buffer until completion. */
+    const BOOL bus_on = nvmtl_native_bus_objc_is_enabled();
+    const BOOL present_optin = nvmtl_vk_native_present_optin_process() != 0;
+    NVMTLTexture *pt = nil, *root = nil;
+    uint32_t sid = 0u, pbpr = 0u;
+    uint64_t cookie = 0ull, native_va = 0ull, plen = 0ull;
+    /* Default RADV presents skip the drawable query/backing resolution entirely. */
+    if (bus_on || present_optin) {
+        pt = [drawable respondsToSelector:@selector(texture)]
             ? (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture] : nil;
-        NVMTLTexture *root = (pt && pt->_parent) ? pt->_parent : pt;
-        uint32_t sid = (root && root->_surf) ? (uint32_t)IOSurfaceGetID(root->_surf) : 0u;
-        uint64_t cookie = 0ull;
+        root = (pt && pt->_parent) ? pt->_parent : pt;
+        if (root && root->_surf) sid = (uint32_t)IOSurfaceGetID(root->_surf);
+    }
+    if (pt && root && (bus_on || root->_drawable)) {
         if (sid && root->_hostOn) {
             root->_ssWantShare = YES;
             nvmtl_surface_ensure_shared(root);
         }
         if (sid) (void)nvmtl_surf_share_cookie(sid, &cookie);
-        uint64_t gva = 0ull, len = 0ull;
-        if (root && root->_backBuf && root->_backBuf->_nativeBuf && root->_backBuf->_b.size > root->_backOff) {
-            gva = nvmtl_vk_native_buf_va(root->_backBuf->_nativeBuf) + (uint64_t)root->_backOff;
-            len = (uint64_t)(root->_backBuf->_b.size - root->_backOff);
+        if (root->_backBuf && root->_backBuf->_nativeBuf && root->_backBuf->_b.size > root->_backOff) {
+            native_va = nvmtl_vk_native_buf_va(root->_backBuf->_nativeBuf) + (uint64_t)root->_backOff;
+            plen = (uint64_t)(root->_backBuf->_b.size - root->_backOff);
+        } else if (root->_surf && root->_hostOn) {
+            native_va = nvmtl_bus_iosurf_vmidb_pin(self, pt);
         }
+        pbpr = (uint32_t)root->_backBPR;
+        if (pbpr == 0u && root->_surf)
+            pbpr = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(root->_surf, root->_plane);
+        if (pbpr == 0u && root->_surf) pbpr = (uint32_t)IOSurfaceGetBytesPerRow(root->_surf);
+        if (plen == 0ull && root->_surf) plen = (uint64_t)IOSurfaceGetAllocSize(root->_surf);
+    }
+    if (bus_on) {
+        nvmtl_native_bus_objc_decision dec;
         uint32_t w = root ? (uint32_t)[root width] : 0u;
         uint32_t h = root ? (uint32_t)[root height] : 0u;
-        uint32_t pitch = (root && root->_backBPR) ? (uint32_t)root->_backBPR : 0u;
         int pfmt = 0xE1;
         if (root) {
             switch (root->_fmt) {
@@ -8107,8 +8245,10 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
                 default: pfmt = 0xE1; break;
             }
         }
-        const nvmtl_native_bus_objc_gate pg = nvmtl_native_bus_objc_encode_present_record((__bridge void *)self, sid, gva, len,
-                w, h, pitch, pfmt, 0, cookie, 0, &dec);
+        const nvmtl_native_bus_objc_gate pg = (root && w > 0u && h > 0u)
+            ? nvmtl_native_bus_objc_encode_present_record((__bridge void *)self, sid, native_va, plen,
+                    w, h, pbpr, pfmt, 0, cookie, 0, &dec)
+            : NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH;
         if (pg == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
             nvmtl_native_bus_objc_reject_command(self, NVMTL_NATIVE_BUS_OBJC_ENTRY_PRESENT, &dec);
             return;
@@ -8165,54 +8305,22 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
     /* Wave 7C / P10-3b: record the linear IOSurface present descriptor for the opt-in native
      * present fence-sync path (NVMTL_RENDER_PRESENT=1). Default OFF: descriptor stays absent and
      * every present keeps the untouched RADV completion path. */
-    if (nvmtl_vk_native_present_optin_process() && _present) {
-        NVMTLTexture *pt = _present;
-        NVMTLTexture *root = pt->_parent ? pt->_parent : pt;
-        if (root->_surf && root->_hostOn && root->_drawable) {
-            uint64_t cookie = 0ull;
-            const uint32_t sid = (uint32_t)IOSurfaceGetID(root->_surf);
-            /* Ensure the selector-23 VMID-B import cache and share cookie exist for this drawable
-             * even when no captured render pass touched it earlier in the command buffer. */
-            root->_ssWantShare = YES;
-            nvmtl_surface_ensure_shared(root);
-            (void)nvmtl_vk_native_iosurface_prepare_import(sid, (uint32_t)root->_plane);
-            uint64_t native_va = 0ull;
-            if (root->_backBuf && root->_backBuf->_nativeBuf && root->_backBuf->_b.size > root->_backOff)
-                native_va = nvmtl_vk_native_buf_va(root->_backBuf->_nativeBuf) + (uint64_t)root->_backOff;
-            if (native_va == 0ull && root->_surf && root->_hostOn) {
-                /* Resolve the selector-23 VMID-B VA for a linear host-backed IOSurface drawable. */
-                nvmtl_iosurface_vmidb_cache *ic = nvmtl_g1_runtime_get_iosurface_vmidb_cache();
-                if (ic) {
-                    nvmtl_g1_surface_desc gs;
-                    nvmtl_g1_shadow_fill_surface(pt, 0u, 0u, 1, &gs);
-                    nvmtl_iosurface_vmidb_desc idesc;
-                    nvmtl_iosurface_vmidb_desc_from_g1_surface(&gs, &idesc);
-                    nvmtl_iosurface_vmidb_lease il;
-                    uint64_t fb_mask = NVMTL_G1_FB_NONE;
-                    if (nvmtl_iosurface_vmidb_acquire(ic, &idesc, &il, &fb_mask) == NVMTL_IOSURF_VMIDB_OK &&
-                        il.gpu_va != 0ull) {
-                        native_va = il.gpu_va;
-                        nvmtl_iosurface_vmidb_release(ic, &il);
-                    }
-                }
-            }
-            uint32_t pbpr = (uint32_t)root->_backBPR;
-            if (pbpr == 0u && root->_surf)
-                pbpr = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(root->_surf, root->_plane);
-            if (pbpr == 0u && root->_surf) pbpr = (uint32_t)IOSurfaceGetBytesPerRow(root->_surf);
-            uint64_t plen = root->_backBuf ? (uint64_t)root->_backBuf->_b.size : 0ull;
-            if (plen == 0ull && root->_surf) plen = (uint64_t)IOSurfaceGetAllocSize(root->_surf);
-            if (sid != 0u && native_va != 0ull && (native_va & 255ull) == 0ull &&
-                nvmtl_surf_share_cookie(sid, &cookie) == 0 && cookie != 0ull) {
-                _presentDesc.surface_id = sid;
-                _presentDesc.plane = (uint32_t)root->_plane;
+    if (present_optin && _present) {
+        NVMTLTexture *p_pt = _present;
+        NVMTLTexture *p_root = p_pt->_parent ? p_pt->_parent : p_pt;
+        if (p_root->_surf && p_root->_hostOn && p_root->_drawable) {
+            const uint32_t p_sid = (p_root->_surf) ? (uint32_t)IOSurfaceGetID(p_root->_surf) : sid;
+            if (p_sid != 0u && native_va != 0ull && (native_va & 255ull) == 0ull &&
+                cookie != 0ull && pbpr != 0u && plen != 0ull) {
+                _presentDesc.surface_id = p_sid;
+                _presentDesc.plane = (uint32_t)p_root->_plane;
                 _presentDesc.share_cookie = cookie;
                 _presentDesc.gpu_va = native_va;
-                _presentDesc.width = (uint32_t)[pt width];
-                _presentDesc.height = (uint32_t)[pt height];
+                _presentDesc.width = (uint32_t)[p_pt width];
+                _presentDesc.height = (uint32_t)[p_pt height];
                 _presentDesc.bytes_per_row = pbpr;
                 _presentDesc.length = plen;
-                switch (root->_fmt) {
+                switch (p_root->_fmt) {
                     case MTLPixelFormatBGRA8Unorm: _presentDesc.format = NVMTL_PRESENT_FMT_BGRA8_UNORM; break;
                     case MTLPixelFormatBGRA8Unorm_sRGB: _presentDesc.format = NVMTL_PRESENT_FMT_BGRA8_SRGB; break;
                     default: _presentDesc.format = NVMTL_PRESENT_FMT_UNSUPPORTED_RGBA8; break;
@@ -8244,7 +8352,7 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
                 if (!said_no_desc++) {
                     nvlog("native present: opt-in active but drawable descriptor unavailable "
                           "(sid=%u va=0x%llx pitch=%u len=%llu cookie=%llu); RADV present fallback",
-                          sid, (unsigned long long)native_va, pbpr, (unsigned long long)plen,
+                          p_sid, (unsigned long long)native_va, pbpr, (unsigned long long)plen,
                           (unsigned long long)cookie);
                 }
             }
@@ -8253,7 +8361,7 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
             if (!said_no_surface++) {
                 nvlog("native present: opt-in active but drawable has no host-backed IOSurface "
                       "(surf=%d hostOn=%d drawable=%d); RADV present fallback",
-                      root->_surf ? 1 : 0, root->_hostOn ? 1 : 0, root->_drawable ? 1 : 0);
+                      p_root->_surf ? 1 : 0, p_root->_hostOn ? 1 : 0, p_root->_drawable ? 1 : 0);
             }
         }
     }
@@ -8498,10 +8606,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
-    if (nvmtl_vk_native_optin_process()) {
-        _nativeIneligible = YES;
-        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-    }
+    nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     if (nvmtl_vk_native_blit_optin_process()) _nativeBlitUsed = YES;
     nvmtl_g79_flush(self);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; _nEnc++; return e;
@@ -8510,10 +8615,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.acceleration_structure");
     if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
-    if (nvmtl_vk_native_optin_process()) {
-        _nativeIneligible = YES;
-        if (_native) nvmtl_vk_native_rec_note_ineligible(_native, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-    }
+    nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; _nEnc++; return e;
@@ -8553,6 +8655,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 }
 - (void)dealloc {
     nvmtl_native_bus_objc_session_finish((__bridge void *)self, 0);
+    nvmtl_bus_iosurf_leases_clear(self);
     nvmtl_res2_cb_done(self);
     if (_native) { nvmtl_vk_native_rec_free(_native); _native = NULL; }
     if (_nativeBlit) { nvmtl_vk_native_blit_rec_free(_nativeBlit); _nativeBlit = NULL; }
@@ -9418,6 +9521,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     [_completionCondition unlock];
     [_scratch removeAllObjects];
     [(NVMTLResSet *)_resources removeAllObjects];
+    nvmtl_bus_iosurf_leases_clear(self);
     /* Wave 7C / P10-3b: native present closure. The native GPU fence has retired at this point
      * (this callback runs on the retirement thread), so recorded presentations run now — the Metal
      * contract the RADV path honours in nvmtlFinishExecution. When NVMTL_RENDER_PRESENT=1 and the
@@ -9537,11 +9641,16 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
      * earlier reservation on the same queue, draining only committed RADV CBs cannot complete an
      * uncommitted earlier CB; in that case fail closed to the RADV queue path so Metal's strict
      * enqueue order is preserved rather than executing out-of-order or spinning. */
+    /* Wave 14D (Item 257): _nativeIneligible / _nativeBlitIneligible track eligibility of the COMPUTE and
+     * BLIT native records only. A render encoder sets both when NVMTL_COMPUTE_BACKEND=native or
+     * NVMTL_BLIT_BACKEND=native is also active; that must not block the dedicated native render paths
+     * (G1/G2/multipass) that own the render encoder. A compute record on the same command buffer is
+     * already excluded by !rec (and compute-after-render cannot create one because nvmtlNativeRec refuses
+     * while _nativeIneligible); a blit encoder is excluded by !_nativeBlitUsed / _nEnc == 1. */
     const BOOL render_candidate = render_on && !g2_on && render_used && rcap && _nEnc == 1 &&
-                                  !_nativeBlitUsed && !brec && !rec && !_nativeIneligible &&
-                                  !_nativeBlitIneligible;
+                                  !_nativeBlitUsed && !brec && !rec;
     const BOOL g2_candidate = g2_on && g2_used && g2cap && _nEnc == 1 && !_nativeBlitUsed &&
-                              !brec && !rec && !_nativeIneligible && !_nativeBlitIneligible;
+                              !brec && !rec;
     const BOOL will_try_blit = blit_on && _nativeBlitUsed && brec && !_nativeBlitIneligible &&
                                brec->candidate && brec->n_ops > 0u;
     const BOOL will_try_compute = !will_try_blit && compute_on && rec && !_nativeIneligible &&
@@ -9551,8 +9660,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     const BOOL mp_bridge_on = nvmtl_mp_bridge_enabled() != 0;
     const BOOL mp_candidate = mp_bridge_on && mpcap && nvmtl_mp_cb_capture_pass_count(mpcap) >= 2u &&
                               nvmtl_mp_cb_capture_ineligible_mask(mpcap) == NVMTL_MP_FB_NONE &&
-                              _nEnc >= 1 && !_nativeBlitUsed && !brec && !rec &&
-                              !_nativeIneligible && !_nativeBlitIneligible;
+                              _nEnc >= 1 && !_nativeBlitUsed && !brec && !rec;
     const BOOL will_try_render_g2 = !will_try_blit && !will_try_compute && !mp_candidate && g2_candidate;
     const BOOL will_try_render = !will_try_blit && !will_try_compute && !mp_candidate && !will_try_render_g2 && render_candidate;
     const BOOL will_try_multipass = !will_try_blit && !will_try_compute && !will_try_render_g2 && !will_try_render && mp_candidate;

@@ -87,6 +87,7 @@ typedef struct {
     nvmtl_native_bus_cmdbuf    *cb;
     nvmtl_native_queue_kind     queue;
     int                         shadow_only; /* recorded but not semantically complete for takeover */
+    int                         gpu_work;    /* 1 once a GPU-work op (blit/present) was recorded */
     uint64_t                    ops;
 } objc_session;
 
@@ -783,6 +784,19 @@ static void objc_poison_remove_locked(void *token)
         }
 }
 
+/* Wave 14D (Item 257): 1 when this command-buffer token already recorded a non-bus-encodable operation
+ * (compute/render encoder, unsupported op). A session opened now could never be taken over, so encode
+ * entry points return PASSTHROUGH without creating one; the dedicated native compute/render path or the
+ * untouched RADV recording owns the command buffer. */
+static int objc_token_poisoned(void *token)
+{
+    if (!token) return 0;
+    pthread_mutex_lock(&g_objc_wire_lock);
+    const int poisoned = objc_poison_contains_locked(token);
+    pthread_mutex_unlock(&g_objc_wire_lock);
+    return poisoned;
+}
+
 /* Returns the session for (token, queue), opening a bus command buffer when needed. NULL means
  * "not representable right now" (bus inactive, capacity, or begin failure). One command buffer
  * may hold both a GFX and a COMPUTE session (a Metal command buffer records both kinds of work). */
@@ -1017,10 +1031,14 @@ int nvmtl_native_bus_objc_session_takeover(nvmtl_native_bus_objc_token token,
     objc_session *comp = NULL;
     objc_session *gfx = NULL;
     int incomplete = quarantined ? 1 : 0;
+    int any_session = 0;
+    int any_gpu_work = 0;
     pthread_mutex_lock(&g_objc_wire_lock);
     for (uint32_t i = 0u; i < NVMTL_OBJC_BUS_MAX_SESSIONS; i++) {
         objc_session *s = &g_objc_sessions[i];
         if (!s->used || s->token != token) continue;
+        any_session = 1;
+        if (s->gpu_work) any_gpu_work = 1;
         if (s->shadow_only || s->ops == 0u || !s->cb) { incomplete = 1; continue; }
         if (s->queue == NVMTL_NATIVE_QUEUE_COMPUTE) {
             if (comp) incomplete = 1; else comp = s;
@@ -1030,11 +1048,20 @@ int nvmtl_native_bus_objc_session_takeover(nvmtl_native_bus_objc_token token,
             incomplete = 1;
         }
     }
+    if (!any_session) {
+        /* No unified-bus work was recorded for this command buffer: there is nothing to take over and no
+         * bus fallback happened (compute P3 / render G2 / native blit / RADV own the command buffer). */
+        objc_poison_remove_locked(token);
+        pthread_mutex_unlock(&g_objc_wire_lock);
+        return 0;
+    }
     if (!comp && !gfx) incomplete = 1;
 
     if (incomplete) {
         objc_discard_token_sessions_locked(token);
-        g_objc_takeover_fallbacks++;
+        /* A session that only carried sync ops (event/fence) on a command buffer with a non-bus encoder is
+         * not a lost bus takeover: discard it without counting a spurious fallback. */
+        if (any_gpu_work) g_objc_takeover_fallbacks++;
         pthread_mutex_unlock(&g_objc_wire_lock);
         return strict ? -1 : 0;
     }
@@ -1252,7 +1279,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_copy(
     nvmtl_native_blit_buffer dst = { dst_va, dst_size };
     const nvmtl_native_bus_status st = nvmtl_native_bus_blit_copy_buffer(
         s->bus, s->cb, &src, src_offset, &dst, dst_offset, size, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) s->ops++;
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; }
     return objc_finish_encode(nvmtl_native_bus_objc_gate_blit, st, &bdec, 1, out_decision);
 }
 
@@ -1279,7 +1306,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_fill(
     nvmtl_native_blit_buffer dst = { dst_va, dst_size };
     const nvmtl_native_bus_status st = nvmtl_native_bus_blit_fill_buffer(
         s->bus, s->cb, &dst, offset, length, value, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) s->ops++;
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; }
     return objc_finish_encode(nvmtl_native_bus_objc_gate_blit, st, &bdec, 1, out_decision);
 }
 
@@ -1378,7 +1405,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_b2t(
     desc.width = width; desc.height = height; desc.depth = depth;
     const nvmtl_native_bus_status st = nvmtl_native_bus_blit_copy_buffer_to_texture(
         s->bus, s->cb, &desc, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; g_objc_blit_b2t_ops++; }
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; g_objc_blit_b2t_ops++; }
     return objc_blit_finish_marked(token, "blit.b2t", st, &bdec, out_decision);
 }
 
@@ -1422,7 +1449,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_t2b(
     desc.dst_bytes_per_image = dst_bytes_per_image;
     const nvmtl_native_bus_status st = nvmtl_native_bus_blit_copy_texture_to_buffer(
         s->bus, s->cb, &desc, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; g_objc_blit_t2b_ops++; }
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; g_objc_blit_t2b_ops++; }
     return objc_blit_finish_marked(token, "blit.t2b", st, &bdec, out_decision);
 }
 
@@ -1465,7 +1492,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_t2t(
     desc.width = width; desc.height = height; desc.depth = depth;
     const nvmtl_native_bus_status st = nvmtl_native_bus_blit_copy_texture_to_texture(
         s->bus, s->cb, &desc, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; g_objc_blit_t2t_ops++; }
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; g_objc_blit_t2t_ops++; }
     return objc_blit_finish_marked(token, "blit.t2t", st, &bdec, out_decision);
 }
 
@@ -1494,7 +1521,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_gen_mipmaps(
         return objc_blit_finish_marked(token, "blit.mipmap", NVMTL_NATIVE_BUS_ERR_CAPACITY, &bdec, out_decision);
     const nvmtl_native_bus_status st = nvmtl_native_bus_blit_generate_mipmaps(
         s->bus, s->cb, &t, flags, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; g_objc_blit_mipmap_ops++; }
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; g_objc_blit_mipmap_ops++; }
     return objc_blit_finish_marked(token, "blit.mipmap", st, &bdec, out_decision);
 }
 
@@ -1520,7 +1547,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_blit_sync_resource(
     nvmtl_native_blit_buffer buf = { va, size };
     const nvmtl_native_bus_status st = nvmtl_native_bus_blit_synchronize_resource(
         s->bus, s->cb, &buf, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; g_objc_blit_sync_ops++; }
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; g_objc_blit_sync_ops++; }
     return objc_blit_finish_marked(token, "blit.sync", st, &bdec, out_decision);
 }
 
@@ -1640,6 +1667,8 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_fence_update(
         return nvmtl_native_bus_objc_gate_fence(1, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, out_decision);
     if (!objc_encode_ready())
         return nvmtl_native_bus_objc_gate_fence(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
+    if (objc_token_poisoned(cb_token))
+        return nvmtl_native_bus_objc_gate_fence(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
     objc_session *s = objc_session_get_any(cb_token, (nvmtl_native_queue_kind)queue_kind);
     const uint32_t fid = objc_sync_get(fence_token, 1);
     nvmtl_native_bus_decision bdec;
@@ -1661,6 +1690,8 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_fence_wait(
     if (!valid)
         return nvmtl_native_bus_objc_gate_fence(1, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, out_decision);
     if (!objc_encode_ready())
+        return nvmtl_native_bus_objc_gate_fence(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
+    if (objc_token_poisoned(cb_token))
         return nvmtl_native_bus_objc_gate_fence(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
     objc_session *s = objc_session_get_any(cb_token, (nvmtl_native_queue_kind)queue_kind);
     const uint32_t fid = objc_sync_get(fence_token, 1);
@@ -1684,6 +1715,8 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_event_signal(
         return nvmtl_native_bus_objc_gate_event(1, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, out_decision);
     if (!objc_encode_ready())
         return nvmtl_native_bus_objc_gate_event(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
+    if (objc_token_poisoned(cb_token))
+        return nvmtl_native_bus_objc_gate_event(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
     objc_session *s = objc_session_get_any(cb_token, (nvmtl_native_queue_kind)queue_kind);
     const uint32_t eid = objc_sync_get(event_token, 0);
     nvmtl_native_bus_decision bdec;
@@ -1706,6 +1739,8 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_event_wait(
     if (!valid)
         return nvmtl_native_bus_objc_gate_event(1, 0, NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG, 0, out_decision);
     if (!objc_encode_ready())
+        return nvmtl_native_bus_objc_gate_event(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
+    if (objc_token_poisoned(cb_token))
         return nvmtl_native_bus_objc_gate_event(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
     objc_session *s = objc_session_get_any(cb_token, (nvmtl_native_queue_kind)queue_kind);
     const uint32_t eid = objc_sync_get(event_token, 0);
@@ -2043,9 +2078,13 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_present_record(
 {
     const char *opt = getenv("NVMTL_NATIVE_BUS_PRESENT");
     const int opted = opt && opt[0] == '1' && opt[1] == '\0';
-    const int valid = token && length > 0ull && width > 0u && height > 0u && bytes_per_row > 0u &&
-                      (depth_active == 0 || depth_active == 1);
-    const int backed = surface_id != 0u && gpu_va != 0ull && share_cookie != 0ull;
+    /* Wave 14D (Item 257): a drawable that is not backed by a bus-visible VMID-B span (e.g. a
+     * host-backed IOSurface drawable whose VMID-B import/cookie is unavailable) is a clean
+     * PASSTHROUGH to the existing native-present / RADV path, not an invalid argument. Only
+     * structurally invalid arguments (missing token, zero dimensions, bad depth flag) REJECT. */
+    const int valid = token && width > 0u && height > 0u && (depth_active == 0 || depth_active == 1);
+    const int backed = surface_id != 0u && gpu_va != 0ull && share_cookie != 0ull &&
+                       length > 0ull && bytes_per_row > 0u;
     if (!nvmtl_native_bus_objc_is_enabled())
         return nvmtl_native_bus_objc_gate_present(0, valid, NVMTL_NATIVE_BUS_OBJC_REASON_DISABLED, 0, out_decision);
     if (!valid)
@@ -2053,6 +2092,8 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_present_record(
     if (!opted || !backed)
         return nvmtl_native_bus_objc_gate_present(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_PRESENT_STATE, 0, out_decision);
     if (!objc_encode_ready())
+        return nvmtl_native_bus_objc_gate_present(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
+    if (objc_token_poisoned(token))
         return nvmtl_native_bus_objc_gate_present(0, 1, NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP, 0, out_decision);
     objc_session *s = objc_session_get(token, NVMTL_NATIVE_QUEUE_GFX);
     nvmtl_native_bus_decision bdec;
@@ -2076,7 +2117,7 @@ nvmtl_native_bus_objc_gate nvmtl_native_bus_objc_encode_present_record(
     uint64_t fseq = 0ull;
     const nvmtl_native_bus_status st = nvmtl_native_bus_present_record(
         s->bus, s->cb, &desc, depth_active, &fseq, &bdec);
-    if (st == NVMTL_NATIVE_BUS_OK) s->ops++;
+    if (st == NVMTL_NATIVE_BUS_OK) { s->ops++; s->gpu_work = 1; }
     return objc_finish_encode(nvmtl_native_bus_objc_gate_present, st, &bdec, 1, out_decision);
 }
 
