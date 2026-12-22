@@ -10,6 +10,18 @@ It changes sysctls only: no EFI, kext, SIP or phxboot edits, so a bad value cost
 boot loop. Without #14 it applies only the CPPC tuning, without #21 only the GPU tuning, and
 without both it does nothing.
 
+With `--watch` (the shipped LaunchDaemon plist passes it; `PMF_WATCH=1` by default) the daemon stays
+resident after the boot apply as a low-overhead PMF/EC guard: it polls only lightweight sysctls and the
+AC/battery source, writes nothing while healthy, refuses every write at or above `PMF_THERM_CEIL_C`
+(78 °C), and after two consecutive AC anomaly samples (`debug.phx_pm_stapm_cur_mw` below
+`PMF_STAPM_FLOOR_W` or `debug.phx_pm_throttler & 0x3`) reasserts DYTC DUAP and sends the 17-byte
+`\_SB.ALIB(0x0C)` power limit through `debug.phx_pmf_dytc_reassert` / `debug.phx_pmf_alib_mw`. After
+three failed heals with `stapm_cur < 25 W` it backs off and temporarily lowers `debug.phx_cppc_max` to
+130 until `stapm_cur >= 40 W`. Battery mode uses 25 W + `CPPC_BATT_MAX=135`; AC uses 45 W + `CPPC_MAX`
+(or 160 when `CPPC_MAX` is not 1..255). `AdapterDetails.Watts=60` from `SMCBatteryManager` is ignored.
+`PMF_WATCH=0`, the `phxpm-off` kill switch, or running the script without `--watch` keeps the original
+one-shot behavior. Without `--watch` the script exits after the boot apply as before.
+
 When the PhxBringup v2 startup package is installed, its gate file
 `/Users/Shared/phx-v2/startup/pm-gate.conf` names the startup runner and the startup config, and
 the GPU PM tuning then runs only if **this boot's** startup is ready (`--boot-state` 0) and the
@@ -48,6 +60,21 @@ sudo launchctl kickstart -k system/local.nullarc.phx-power-tune
 | `CPPC_EPP` | `128` | #21 energy-performance preference: `0` performance … `255` power (values `< 96` are refused unless started with `--unsafe-epp`; `64` trips the throttler) |
 | `PHX_SDMA_UNHALT` | `0` | Stage 2 opt-in: `1` unhalts SDMA0 via `phxctl` with readback verification |
 | `PHX_GFXOFF` | `0` | Stage 2 opt-in: `1` arms `debug.phx_gfxoff` after all guards and a 60 s healthy settle |
+| `PM_GFX_MIN` | `0` | #14 GFX floor in MHz for mode 1/2; `0` leaves `debug.phx_pm_gfx_min` untouched |
+| `PMF_WATCH` | `1` | 1 = resident PMF/EC guard under `--watch`; 0 = one-shot only |
+| `PMF_POLL_S` | `3` | watch poll interval (1..60 s) |
+| `PMF_STAPM_FLOOR_W` | `35` | healthy AC STAPM floor in W |
+| `PMF_THERM_CEIL_C` | `78` | thermal ceiling in °C; at or above it every watch write is suppressed |
+| `PMF_AC_LIMIT_MW` | `45000` | AC ALIB(0x0C) wall in mW (15000..50000) |
+| `PMF_BATT_LIMIT_MW` | `25000` | battery ALIB(0x0C) wall in mW (15000..50000) |
+| `CPPC_BATT_MAX` | `135` | battery `debug.phx_cppc_max` |
+| `PMF_FALLBACK_CPPC_MAX` | `130` | backoff `debug.phx_cppc_max` |
+| `PMF_HEAL_INTERVAL_S` | `10` | minimum seconds between heal attempts |
+| `PMF_BACKOFF_S` | `60` | extended heal interval in backoff |
+| `PMF_WRITE_GAP_S` | `2` | gap between reassert and ALIB writes (kernel cooldown is 1 s) |
+| `PMF_RECOVER_W` | `40` | `stapm_cur` at or above this restores the AC CPPC ceiling |
+| `PMF_BACKOFF_W` | `25` | after 3 heals below this, enter backoff |
+| `PMF_CONFIRM_SAMPLES` | `2` | consecutive anomaly samples before a heal |
 
 A value that is not a whole number, or is outside its range, is ignored with a warning and the
 default is used; it never reaches a sysctl.
@@ -96,6 +123,11 @@ make test-phx-power-tune
 
 Offline and macOS only (`plutil`): the daemon, installer and uninstaller run against fake
 `sysctl`, `pgrep`, `id` and `launchctl`, with every system path redirected into a temporary tree.
+
+`make test-phx-pmf` additionally runs the Item 245 core/daemon suites: `tests/test_phx_pmf_core.cpp`
+(ASan/UBSan, pure `PhxPmfCore`), `tests/test_phx_power_tune_pmf.py` (17 end-to-end watch scenarios with
+fake sysctl/ioreg/pmset/sleep/date), `tests/test_phx_power_tune.py` and `tests/test_phxcppc.py`.
+`PHX_TUNE_WATCH_MAX_POLLS` is a test-only bound on the watch loop; leave it unset in production.
 
 `PHX_TUNE_CONF`, `PHX_TUNE_OFF`, `PHX_TUNE_MARK`, `PHX_TUNE_LOG`, `PHX_TUNE_WAIT_MAX`,
 `PHX_TUNE_GUARD_S`, `PHX_TUNE_V2_GATE`, `PHX_TUNE_V2_PYTHON`, `PHX_TUNE_PHXCTL`,

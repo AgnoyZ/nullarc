@@ -1513,7 +1513,7 @@ test-security: $(TEST_BIN_DIR)/test_security_hardening $(TEST_BIN_DIR)/test_nmtr
 	python3 -B tests/security/test_file_safety.py
 	python3 -B tests/test_sip_and_gfxoff_soak.py -v
 
-test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity
+test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity $(TEST_BIN_DIR)/test_phx_pmf_core
 	python3 -B tests/test_release_pci_matches.py
 	python3 -B tests/test_render_surface_clear.py
 	python3 -B tests/test_nmplugin_render_pass_integrity.py
@@ -1591,6 +1591,8 @@ test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity
 	python3 -B tests/test_v2_startup_stage.py
 	python3 -B tests/test_v2_startup_cutover.py
 	python3 -B tests/test_phx_power_tune.py
+	python3 -B tests/test_phx_power_tune_pmf.py
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_pmf_core
 	python3 -B tests/test_sip_and_gfxoff_soak.py -v
 	python3 -B tests/test_phxcppc.py
 	python3 -B tests/test_install_safety.py
@@ -2411,6 +2413,25 @@ kext-v2-compile:
 .PHONY: test-phx-power-tune
 test-phx-power-tune:
 	python3 -B tests/test_phx_power_tune.py
+
+# Item 245: pure PhxPmfCore host unit test under ASan + UBSan (no IOKit, no hardware).
+$(TEST_BIN_DIR)/test_phx_pmf_core: tests/test_phx_pmf_core.cpp src/phxcppc/PhxPmfCore.cpp \
+        src/phxcppc/PhxPmfCore.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc/phxcppc -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g \
+	        tests/test_phx_pmf_core.cpp src/phxcppc/PhxPmfCore.cpp -o $@
+
+.PHONY: test-phx-pmf-core
+test-phx-pmf-core: $(TEST_BIN_DIR)/test_phx_pmf_core
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_pmf_core
+	@echo "test-phx-pmf-core: OK"
+
+# Item 245: full offline PMF/ACPI guard suite (core + resident daemon + existing PhxCPPC/power-tune).
+.PHONY: test-phx-pmf
+test-phx-pmf: test-phx-pmf-core
+	python3 -B tests/test_phx_power_tune_pmf.py
+	python3 -B tests/test_phx_power_tune.py
+	python3 -B tests/test_phxcppc.py
+	@echo "test-phx-pmf: OK"
 
 $(CORE_BIN_DIR)/test_gfxoff_sdma0: tests/test_gfxoff_sdma0.cpp $(CORE_TEST_DEPS) src/phxbringup/v2/PhxV2Tables.h | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
