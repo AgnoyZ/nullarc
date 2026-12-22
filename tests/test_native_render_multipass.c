@@ -370,9 +370,14 @@ typedef struct {
     int use_depth;         /* 0 none, 1 D32F aligned, 2 D32F unaligned */
     int depth_with_blend;  /* unused placeholder */
     uint64_t rt0_va;
+    uint64_t rt0_va_a;
     uint64_t rt1_va;
     uint64_t depth_va;
     int indexed;
+    /* Wave 14 W14-NM1: Pass B samples an earlier pass's color RT as a 2D SRV. */
+    int textured;
+    uint64_t sample_va;
+    uint64_t sample_va_a;
 } mp_g2_opts;
 
 static void mp_g2_opts_defaults(mp_g2_opts *o)
@@ -381,6 +386,7 @@ static void mp_g2_opts_defaults(mp_g2_opts *o)
     o->use_rt1 = 1;
     o->use_depth = 1;
     o->rt0_va = MP_G2_RT0_VA;
+    o->rt0_va_a = MP_G2_RT0_VA_A;
     o->rt1_va = MP_G2_RT1_VA;
     o->depth_va = MP_G2_D32F_VA;
     o->indexed = 1;
@@ -401,7 +407,7 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
         const uint32_t fmt = (i == 0u) ? NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM
                                        : NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
         ca.gpu_va = (i == 0u) ? o->rt0_va : o->rt1_va;
-        ca.vmid_a_va = (i == 0u) ? MP_G2_RT0_VA_A : MP_G2_RT1_VA_A;
+        ca.vmid_a_va = (i == 0u) ? o->rt0_va_a : MP_G2_RT1_VA_A;
         ca.vmid_a_bytes = 64ull * 256ull;
         ca.native_buf = (i == 0u) ? MP_NATIVE_RT0 : MP_NATIVE_RT1;
         ca.native_buf_va = ca.gpu_va;
@@ -447,7 +453,39 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
     pd.color_pixel_format[1] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
     pd.color_write_mask[0] = 0xFu;
     pd.color_write_mask[1] = 0xFu;
-    nvmtl_g2_runtime_capture_set_pipeline(cap, &pd, "vs_air", "ps_air");
+    nvmtl_g2_runtime_capture_set_pipeline(cap, &pd, "vs_air",
+                                          o->textured ? "air:ps-tex"
+                                                      : (n_color == 2u ? "ps_air" : "air:ps-solid"));
+    if (o->textured) {
+        nvmtl_g1_surface_desc ts;
+        memset(&ts, 0, sizeof ts);
+        ts.surface_id = 21u;
+        ts.plane = 0u;
+        ts.vmid_b_va = o->sample_va;
+        ts.vmid_a_va = o->sample_va_a;
+        ts.width = 64u;
+        ts.height = 64u;
+        ts.row_pitch_bytes = 256u;
+        ts.alloc_bytes = 64ull * 256ull;
+        ts.mip_count = 1u;
+        ts.mip_level = 0u;
+        ts.slice = 0u;
+        ts.array_length = 1u;
+        ts.sample_count = 1u;
+        ts.format = NVMTL_G1_FMT_BGRA8_UNORM;
+        ts.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+        ts.tex_type = NVMTL_G1_TEX_2D;
+        ts.last_owner = NVMTL_G1_OWNER_NATIVE;
+        nvmtl_g2_runtime_capture_set_frag_texture(cap, 0u, &ts);
+        nvmtl_g1_sampler_desc ss;
+        memset(&ss, 0, sizeof ss);
+        ss.min_filter = NVMTL_G1_FILTER_NEAREST;
+        ss.mag_filter = NVMTL_G1_FILTER_NEAREST;
+        ss.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        ss.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        ss.max_anisotropy = 1u;
+        nvmtl_g2_runtime_capture_set_frag_sampler(cap, 0u, &ss);
+    }
 
     /* Depth state: LEQUAL test + write enabled when depth attachment present. */
     if (o->use_depth != 0) {
@@ -939,6 +977,83 @@ static void test_g2_to_g1_rt_to_texture_chain(void)
         }
         CHECK(dup == 0, "poison ranges deduplicated across passes");
     }
+
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+/* ---- Wave 14 W14-NM1: G2 -> G2 Render-to-Texture within one command buffer -------------------------------------- */
+
+static void test_g2_to_g2_rt_to_texture_chain(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+
+    /* Pass A: G2 3D renders into MP_G2_RT0_VA with D32F depth (no MRT1). */
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 1;
+    a.indexed = 1;
+    nvmtl_g2_runtime_capture *g2a = mp_make_g2_pass(&a);
+
+    /* Pass B: G2 3D samples Pass A's RT0 as a 2D SRV and writes MP_G1_RT_VA. */
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.use_rt1 = 0;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    b.textured = 1;
+    b.sample_va = MP_G2_RT0_VA;
+    b.sample_va_a = MP_G2_RT0_VA_A;
+    nvmtl_g2_runtime_capture *g2b = mp_make_g2_pass(&b);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, g2a, 1) == 0, "W14 RTT add G2 Pass A");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, g2b, 1) == 0, "W14 RTT add G2 Pass B");
+
+    r.io.fence_va = MP_FENCE_VA;
+    r.io.fence_seq = MP_FENCE_SEQ;
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W14 G2->G2 RTT encode failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1, "W14 G2->G2 RTT encodes & submits in one unified IB");
+    CHECK(r.res.g2_pass_count == 2u && r.res.g1_pass_count == 0u &&
+          r.res.transitions_emitted == 1u && r.res.rt_to_texture_transitions == 1u,
+          "W14 G2->G2 RTT reports 2 G2 passes + 1 RT-to-texture transition");
+    const nvmtl_mp_transition_desc *tr = &r.res.transitions[0];
+    CHECK(tr->from_kind == NVMTL_MP_PASS_G2 && tr->to_kind == NVMTL_MP_PASS_G2 &&
+          tr->flush_cb == 1 && tr->flush_db == 1 && tr->inv_tcp_gl1_gl2 == 1 &&
+          tr->rt_to_texture_edge == 1 && tr->cold_state_reset == 1,
+          "W14 G2->G2 transition flushes CB+DB, invalidates TCP/GL1/GL2, resets cold state");
+    CHECK(tr->rt_width_next == 64u && tr->rt_height_next == 64u, "W14 RTT transition carries next RT dims");
+
+    /* The Set-0 table (Pass A untextured, Pass B textured) holds a 2D SW_LINEAR T# for Pass A's RT. */
+    uint32_t t0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u;
+    memcpy(&t0, r.set0 + 0u, 4u);
+    memcpy(&w1, r.set0 + 4u, 4u);
+    memcpy(&w2, r.set0 + 8u, 4u);
+    memcpy(&w3, r.set0 + 12u, 4u);
+    memcpy(&w4, r.set0 + 16u, 4u);
+    CHECK(t0 == (uint32_t)((MP_G2_RT0_VA >> 8) & 0xFFFFFFFFull) &&
+          ((w1 >> 20) & 0x1FFu) == NVMTL_GFX11_IMG_FMT_8_8_8_8_UNORM &&
+          (((w1 >> 30) & 0x3u) | ((w2 & 0x3FFFu) << 2)) == 63u &&
+          ((w2 >> 14) & 0xFFFFu) == 63u &&
+          ((w3 >> 20) & 0x1Fu) == NVMTL_GFX11_SW_LINEAR &&
+          ((w3 >> 28) & 0xFu) == NVMTL_GFX11_SQ_RSRC_IMG_2D &&
+          (w4 & 0x1FFFu) == 63u,
+          "W14 RTT Pass B Set-0 T# matches Pass A linear BGRA8 64x64 RT layout");
+
+    nvmtl_mp_ib_validate_info vi;
+    CHECK(nvmtl_mp_validate_ib(r.m.last_ib, (size_t)r.m.last_ib_dwords, 1u, 1, &vi) == 0,
+          "W14 G2->G2 RTT unified IB passes all GFX11 multipass invariants");
+    CHECK(vi.draw_index2_count == 1u && vi.draw_auto_count == 1u &&
+          vi.interpass_tex_inv_count >= 1u &&
+          vi.eop_fence_count == 1u && vi.tail_nop_count == 2u,
+          "W14 RTT IB: indexed Pass A + auto Pass B, inter-pass texture invalidation, split 64-bit fence");
 
     nvmtl_mp_cb_capture_destroy(cb);
     nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
@@ -1984,6 +2099,7 @@ static void test_p10_3b_multipass_bridge(void)
 int main(void)
 {
     test_gate_default_off();
+    test_g2_to_g2_rt_to_texture_chain();
     test_g2_to_g1_rt_to_texture_chain();
     test_g1_g2_g1_three_pass_sequence();
     test_feedback_loop_rejected();

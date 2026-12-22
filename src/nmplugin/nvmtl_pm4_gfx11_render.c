@@ -335,15 +335,23 @@ nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
 
 nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble(nvmtl_gfx11_ib *ib)
 {
+    return nvmtl_gfx11_emit_preamble_ex(ib, 1);
+}
+
+nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble_ex(nvmtl_gfx11_ib *ib, int emit_context_control)
+{
     nvmtl_gfx11_render_status st;
 
     /* 1. PKT3_CONTEXT_CONTROL (radv_queue.c:701-703): update load/shadow enables, all load/shadow bits 0.
-     * Note: GFX11 does NOT use PKT3_CLEAR_STATE (ac_gpu_info.c:1126 has_clear_state=false for >= GFX11). */
-    st = ib_reserve(ib, 3u);
-    if (st != NVMTL_GFX11_RENDER_OK) return st;
-    ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_CONTEXT_CONTROL, 2u));
-    ib_push(ib, NVMTL_GFX11_S_281_UPDATE_LOAD_ENABLES(1u));
-    ib_push(ib, NVMTL_GFX11_S_282_UPDATE_SHADOW_ENABLES(1u));
+     * Note: GFX11 does NOT use PKT3_CLEAR_STATE (ac_gpu_info.c:1126 has_clear_state=false for >= GFX11).
+     * A continuation pass (resolve suffix) omits it: the IB already emitted the update at its start. */
+    if (emit_context_control) {
+        st = ib_reserve(ib, 3u);
+        if (st != NVMTL_GFX11_RENDER_OK) return st;
+        ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_CONTEXT_CONTROL, 2u));
+        ib_push(ib, NVMTL_GFX11_S_281_UPDATE_LOAD_ENABLES(1u));
+        ib_push(ib, NVMTL_GFX11_S_282_UPDATE_SHADOW_ENABLES(1u));
+    }
 
     /* 2. SH stage defaults (ac_cmdbuf.c:438-492) */
     const uint32_t zeros4[4] = { 0u, 0u, 0u, 0u };

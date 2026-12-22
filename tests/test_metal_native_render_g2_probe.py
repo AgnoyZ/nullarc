@@ -100,8 +100,28 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn('kSceneIosurfaceLoad = "iosurface_textured_load"', src)
         self.assertIn('kSceneMultiPipeline   = "multi_pipeline_state"', src)
         self.assertIn('kSceneVertexDescriptor = "vertex_descriptor_stage_in"', src)
+        self.assertIn('kSceneDepthD16      = "depth_d16_overlap"', src)
+        self.assertIn('kSceneIndexedU16U32 = "indexed_u16_u32_draw"', src)
+        self.assertIn('kSceneInstanced     = "instanced_draw"', src)
+        self.assertIn('kSceneMultipassRtt  = "multipass_rtt_same_cb"', src)
+        self.assertIn('kSceneSrgbRgba16f   = "srgb_and_rgba16f_formats"', src)
+        self.assertIn('kSceneR8Rg8         = "r8_rg8_mask_sample"', src)
+        self.assertIn('kSceneFailClosedD24S8 = "failclosed_depth24s8"', src)
+        self.assertIn('kSceneFailClosedMsaa2x = "failclosed_msaa2x"', src)
         self.assertIn('kStageInShader      = "g2_stage_in_vs"', src)
         self.assertIn('kPremulShader       = "g2_premul_fs"', src)
+        self.assertIn('kInstancedShader    = "g2_instanced_vs"', src)
+        self.assertIn("g2_instanced_vs(uint vid [[vertex_id]]", src)
+        self.assertIn("uint iid [[instance_id]]", src)
+        self.assertIn("instanceCount:3 baseInstance:0", src)
+        self.assertIn("MTLPixelFormatR8Unorm", src)
+        self.assertIn("MTLPixelFormatRG8Unorm", src)
+        self.assertIn("MTLPixelFormatRGBA16Float", src)
+        self.assertIn("MTLPixelFormatBGRA8Unorm_sRGB", src)
+        self.assertIn("MTLPixelFormatDepth24Unorm_Stencil8", src)
+        self.assertIn("baseVertex:1 baseInstance:0", src)
+        self.assertIn("same_command_buffer=1", src)
+        self.assertIn("resolve_mode=native_4x_sample_split", src)
         self.assertIn("g2_stage_in_vs(G2StageInVertex in [[stage_in]])", src)
         self.assertIn("float3 pos [[attribute(0)]]", src)
         self.assertIn("uchar4 color [[attribute(1)]]", src)
@@ -120,7 +140,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn("MTLVertexFormatUChar4", src)
         self.assertIn("MTLVertexStepFunctionPerVertex", src)
         self.assertIn("MTLBlendFactorOneMinusSourceAlpha", src)
-        self.assertIn("scenes=12 checks=13", src)
+        self.assertIn("scenes=20 checks=21", src)
         self.assertIn("NVMTL_RENDER_G2_LOG", src)
         self.assertIn("fragment float4 g2_textured_fs", src)
         self.assertIn("texture2d<float> tex [[texture(0)]]", src)
@@ -272,6 +292,16 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "scene=vertex_descriptor_stage_in", "vertex_descriptor=1",
                              "layout=interleaved", "attrs=float3_pos+uchar4_normalized_color",
                              "step=per_vertex", "step_rate=1",
+                             "scene=depth_d16_overlap", "depth_format_native=1",
+                             "scene=indexed_u16_u32_draw", "base_vertex=1",
+                             "scene=instanced_draw", "instance_count=3",
+                             "scene=srgb_and_rgba16f_formats",
+                             "formats=BGRA8Unorm_sRGB+RGBA16Float",
+                             "scene=r8_rg8_mask_sample", "formats=R8Unorm+RG8Unorm",
+                             "scene=multipass_rtt_same_cb", "pass1=offscreen_RGBA16Float",
+                             "scene=failclosed_depth24s8", "unsupported_depth_format=1",
+                             "scene=failclosed_msaa2x", "sample_count=2", "msaa=2x",
+                             "unsupported_msaa=1", "resolve_mode=native_4x_sample_split",
                              "iosurface=BGRA", "shadow_diff_target=nonzero_color0_va",
                              "air_nir_bridge=NVMTL_RENDER_G2_AIR_NIR=1",
                              "shadow_diff_log=shadow-diff[g2]:",

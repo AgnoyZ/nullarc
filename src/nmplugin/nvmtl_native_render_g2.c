@@ -328,7 +328,12 @@ uint32_t nvmtl_g2_color_format_bpp(nvmtl_g2_color_format_t fmt)
     case NVMTL_G2_COLOR_FMT_RGBA8_UNORM:
     case NVMTL_G2_COLOR_FMT_BGRA8_UNORM:
     case NVMTL_G2_COLOR_FMT_RGBA8_SRGB:
+    case NVMTL_G2_COLOR_FMT_BGRA8_SRGB:
         return 4u;
+    case NVMTL_G2_COLOR_FMT_R8_UNORM:
+        return 1u;
+    case NVMTL_G2_COLOR_FMT_RG8_UNORM:
+        return 2u;
     case NVMTL_G2_COLOR_FMT_RGBA16_FLOAT:
         return 8u;
     case NVMTL_G2_COLOR_FMT_RGBA32_FLOAT:
@@ -561,12 +566,22 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
         }
     }
 
-    /* Optional fragment texture/sampler Set-0 descriptor table. */
-    if (pass->n_frag_textures > 1u || pass->n_frag_samplers > 1u ||
+    /* Optional fragment texture/sampler Set-0 descriptor table (Wave 14: up to 4 T# slots). */
+    if (pass->n_frag_textures > NVMTL_G2_MAX_FRAG_TEXTURES ||
+        pass->n_frag_samplers > NVMTL_G2_MAX_FRAG_TEXTURES ||
+        (pass->n_frag_samplers > 0u && pass->n_frag_textures == 0u) ||
         (pass->n_frag_textures > 0u &&
          (!g2_is_valid_va(pass->set0_table_va, 64u) ||
           (uint32_t)(pass->set0_table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH))) {
         e.reject_mask |= NVMTL_G2_REJECT_TEXTURE_DESC;
+    }
+    if (pass->is_resolve_pass) {
+        /* Internal resolve continuation: exactly 4 sample-plane T#s, no sampler, 1x RT, no depth. */
+        if (pass->n_frag_textures != 4u || pass->n_frag_samplers != 0u ||
+            pass->sample_count != 1u || pass->color_target_count != 1u ||
+            pass->depth_target.format != NVMTL_G2_DEPTH_FMT_NONE ||
+            pass->color_targets[0].has_resolve)
+            e.reject_mask |= NVMTL_G2_REJECT_RESOLVE;
     }
 
     /* 3. Depth / Stencil attachment & state */
@@ -575,7 +590,8 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
     if (dt->format != NVMTL_G2_DEPTH_FMT_NONE) {
         if (dt->format != NVMTL_G2_DEPTH_FMT_D32F &&
             dt->format != NVMTL_G2_DEPTH_FMT_D24S8 &&
-            dt->format != NVMTL_G2_DEPTH_FMT_D32F_S8) {
+            dt->format != NVMTL_G2_DEPTH_FMT_D32F_S8 &&
+            dt->format != NVMTL_G2_DEPTH_FMT_D16) {
             e.reject_mask |= NVMTL_G2_REJECT_DEPTH_FORMAT;
         } else {
             e.needs_depth = 1;
@@ -834,12 +850,14 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
 /* ---- GFX11 Hardware State Emitters ------------------------------------------------------------------------------- */
 
 static nvmtl_g2_status_t g2_emit_cold_state_preamble(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
-                                                     const nvmtl_g2_eligibility_t *elig)
+                                                     const nvmtl_g2_eligibility_t *elig,
+                                                     int emit_context_control)
 {
     /* Reuse the verified GFX11 Phoenix base preamble (includes PKT3_CONTEXT_CONTROL, SH defaults,
      * PR #113 PA_SC_VRS_OVERRIDE_CNTL=0 [PASSTHRU 1x1], GE_VRS_RATE=0 [1x1], 1x MSAA centroid priority
-     * and pixel-center sample-loc reset, guardband, PBB disabled, and PIXEL_PIPE_STAT_CONTROL). */
-    nvmtl_gfx11_render_status rst = nvmtl_gfx11_emit_preamble(ib);
+     * and pixel-center sample-loc reset, guardband, PBB disabled, and PIXEL_PIPE_STAT_CONTROL).
+     * A continuation pass (resolve suffix) omits PKT3_CONTEXT_CONTROL; the IB already emitted one. */
+    nvmtl_gfx11_render_status rst = nvmtl_gfx11_emit_preamble_ex(ib, emit_context_control);
     if (rst != NVMTL_GFX11_RENDER_OK)
         return (rst == NVMTL_GFX11_RENDER_ERR_OVERFLOW) ? NVMTL_G2_ERR_OVERFLOW : NVMTL_G2_ERR_ARG;
 
@@ -1350,6 +1368,8 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
         uint32_t num_type = NVMTL_G2_V_028C70_NUMBER_UNORM;
         uint32_t comp_swap = NVMTL_V_028C70_SWAP_STD;
         uint32_t blend_clamp = 1u;
+        uint32_t round_mode = 0u;
+        uint32_t force_alpha1 = 0u;
         uint32_t mrt_downconv = NVMTL_V_028754_SX_RT_EXPORT_8_8_8_8;
         uint32_t mrt_eps = NVMTL_V_028758_8BIT_FORMAT_0_5;
 
@@ -1361,11 +1381,26 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
             break;
         case NVMTL_G2_COLOR_FMT_RGBA8_SRGB:
             num_type = NVMTL_G2_V_028C70_NUMBER_SRGB;
+            mrt_eps = 0u; /* Mesa ac_formats.c: NUMBER_SRGB leaves epsilon 0 */
+            break;
+        case NVMTL_G2_COLOR_FMT_BGRA8_SRGB:
+            num_type = NVMTL_G2_V_028C70_NUMBER_SRGB;
+            comp_swap = NVMTL_V_028C70_SWAP_ALT;
+            mrt_eps = 0u;
+            break;
+        case NVMTL_G2_COLOR_FMT_R8_UNORM:
+            cb_fmt = NVMTL_G2_V_028C70_COLOR_8;
+            force_alpha1 = 1u;
+            break;
+        case NVMTL_G2_COLOR_FMT_RG8_UNORM:
+            cb_fmt = NVMTL_G2_V_028C70_COLOR_8_8;
+            force_alpha1 = 1u;
             break;
         case NVMTL_G2_COLOR_FMT_RGBA16_FLOAT:
             cb_fmt = NVMTL_G2_V_028C70_COLOR_16_16_16_16;
             num_type = NVMTL_G2_V_028C70_NUMBER_FLOAT;
             blend_clamp = 0u;
+            round_mode = 1u;
             mrt_downconv = 0u;
             mrt_eps = 0u;
             break;
@@ -1373,6 +1408,7 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
             cb_fmt = NVMTL_G2_V_028C70_COLOR_32_32_32_32;
             num_type = NVMTL_G2_V_028C70_NUMBER_FLOAT;
             blend_clamp = 0u;
+            round_mode = 1u;
             mrt_downconv = 0u;
             mrt_eps = 0u;
             break;
@@ -1387,10 +1423,11 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
                                  NVMTL_S_028C70_NUMBER_TYPE(num_type) |
                                  NVMTL_S_028C70_COMP_SWAP(comp_swap) |
                                  NVMTL_S_028C70_BLEND_CLAMP(blend_clamp) |
-                                 NVMTL_S_028C70_SIMPLE_FLOAT(1u);
+                                 NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
+                                 NVMTL_G2_S_028C70_ROUND_MODE(round_mode);
         const uint32_t sample_log2 = (pass->sample_count == 4u) ? 2u : 0u;
         const uint32_t cb_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(sample_log2) |
-                                   NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(0u);
+                                   NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(force_alpha1);
         const uint32_t cb_fdcc = 0u;
 
         const uint64_t base_256b = rt->gpu_va >> 8;
@@ -1464,6 +1501,8 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
     } else if (dt->format == NVMTL_G2_DEPTH_FMT_D32F_S8) {
         db_z_fmt = NVMTL_G2_V_028040_Z_32_FLOAT;
         db_s_fmt = NVMTL_G2_V_028044_STENCIL_8;
+    } else if (dt->format == NVMTL_G2_DEPTH_FMT_D16) {
+        db_z_fmt = NVMTL_G2_V_028040_Z_16;
     }
 
     /* Matches ac_init_gfx9_ds_surface(GFX11, ...) in ac_descriptors.c:1013-1051 and
@@ -1941,10 +1980,107 @@ static nvmtl_g2_status_t g2_emit_pass_flush_eop(nvmtl_gfx11_ib *ib, const nvmtl_
     return NVMTL_G2_OK;
 }
 
+/* ---- Wave 14 W14-NM1: Inter-Pass Barrier & Cold-State Isolation Reset ------------------------------------------- */
+
+nvmtl_g2_status_t nvmtl_g2_emit_interpass_barrier(nvmtl_gfx11_ib *ib, int flush_db,
+                                                  uint32_t next_rt_width, uint32_t next_rt_height)
+{
+    if (!ib || !ib->buf) return NVMTL_G2_ERR_ARG;
+    const size_t saved_ndw = ib->ndw;
+    nvmtl_g2_status_t st;
+
+    /* 1. Drain VGT and CB metadata when not using the combined CACHE_FLUSH_AND_INV_TS event. */
+    if ((st = g2_ib_reserve(ib, 4u)) != NVMTL_G2_OK) return st;
+    g2_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_EVENT_WRITE, 1u));
+    g2_ib_push(ib, NVMTL_GFX11_EVENT_TYPE(NVMTL_G2_V_028A90_VGT_FLUSH) |
+                   NVMTL_GFX11_EVENT_INDEX(0u));
+    if (!flush_db) {
+        g2_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_EVENT_WRITE, 1u));
+        g2_ib_push(ib, NVMTL_GFX11_EVENT_TYPE(NVMTL_GFX11_V_028A90_FLUSH_AND_INV_CB_META) |
+                       NVMTL_GFX11_EVENT_INDEX(0u));
+    }
+
+    /* 2. PWS RELEASE_MEM: flush CB (+ DB when Pass N used depth/stencil) and GL2 WB+INV.
+     *    PWS_ENABLE=1 never carries a 64-bit fence payload (w2..w7 stay 0). */
+    const uint32_t rel_ev = flush_db ? NVMTL_G2_V_028A90_CACHE_FLUSH_AND_INV_TS
+                                     : NVMTL_GFX11_V_028A90_FLUSH_AND_INV_CB_DATA_TS;
+    const uint32_t rel_w1 = NVMTL_GFX11_S_491_EVENT_TYPE(rel_ev) |
+                            NVMTL_GFX11_S_491_EVENT_INDEX(NVMTL_GFX11_V_491_END_OF_PIPE) |
+                            NVMTL_GFX11_S_491_GLM_WB(1u) |
+                            NVMTL_GFX11_S_491_GLM_INV(1u) |
+                            NVMTL_GFX11_S_491_GLV_INV(1u) |
+                            NVMTL_GFX11_S_491_GL1_INV(1u) |
+                            NVMTL_GFX11_S_491_GL2_INV(1u) |
+                            NVMTL_GFX11_S_491_GL2_WB(1u) |
+                            NVMTL_GFX11_S_491_SEQ(NVMTL_GFX11_V_491_SEQ_FORWARD) |
+                            NVMTL_GFX11_S_491_PWS_ENABLE(1u);
+    if ((st = g2_ib_reserve(ib, 8u)) != NVMTL_G2_OK) goto rollback;
+    g2_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_RELEASE_MEM, 7u));
+    g2_ib_push(ib, rel_w1);
+    for (uint32_t i = 0u; i < 6u; i++) g2_ib_push(ib, 0u);
+
+    /* 3. PWS ACQUIRE_MEM: stall CP_ME on TS_SELECT and invalidate TCP/L0 vector (GLV), GL1, GL2,
+     *    K$ (GLK) and I$ (GLI) in forward order so Pass N+1 texture samplers observe fresh CB output. */
+    const uint32_t gcr = NVMTL_GFX11_S_587_SEQ(NVMTL_GFX11_V_587_SEQ_FORWARD) |
+                         NVMTL_G2_S_587_GLI_INV(NVMTL_G2_V_587_GLI_ALL) |
+                         NVMTL_GFX11_S_587_GLK_INV(1u) |
+                         NVMTL_GFX11_S_587_GLV_INV(1u) |
+                         NVMTL_GFX11_S_587_GL1_INV(1u) |
+                         NVMTL_GFX11_S_587_GL2_INV(1u);
+    const uint32_t acq_w1 = NVMTL_GFX11_S_581B_PWS_STAGE_SEL(NVMTL_GFX11_V_581B_CP_ME) |
+                            NVMTL_GFX11_S_581B_PWS_COUNTER_SEL(NVMTL_GFX11_V_581B_TS_SELECT) |
+                            NVMTL_GFX11_S_581B_PWS_ENA2(1u) |
+                            NVMTL_GFX11_S_581B_PWS_COUNT(0u);
+    if ((st = g2_ib_reserve(ib, 8u)) != NVMTL_G2_OK) goto rollback;
+    g2_ib_push(ib, NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_ACQUIRE_MEM, 7u));
+    g2_ib_push(ib, acq_w1);
+    g2_ib_push(ib, 0xFFFFFFFFu);
+    g2_ib_push(ib, 0x01FFFFFFu);
+    g2_ib_push(ib, 0u);
+    g2_ib_push(ib, 0u);
+    g2_ib_push(ib, NVMTL_GFX11_S_586B_PWS_ENA(1u));
+    g2_ib_push(ib, gcr);
+
+    /* 4. Cold-state isolation reset across the pass boundary. */
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL, 0u)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_03098C_GE_VRS_RATE, 0u)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028800_DB_DEPTH_CONTROL, 0u)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028040_DB_Z_INFO, 0u)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028044_DB_STENCIL_INFO, 0u)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02842C_DB_STENCIL_CONTROL, 0u)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028780_CB_BLEND0_CONTROL, 0u)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_G2_CB_BLEND_CONTROL(1u), 0u)) != NVMTL_G2_OK) goto rollback;
+    const uint32_t cb_cc = NVMTL_S_028808_MODE(NVMTL_V_028808_CB_NORMAL) |
+                           NVMTL_S_028808_ROP3(NVMTL_V_028808_ROP3_COPY);
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028808_CB_COLOR_CONTROL, cb_cc)) != NVMTL_G2_OK) goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028238_CB_TARGET_MASK, 0xFu)) != NVMTL_G2_OK) goto rollback;
+    const uint32_t sw = (next_rt_width > 0u && next_rt_width <= NVMTL_GFX11_RT_MAX_DIM)
+                            ? next_rt_width : NVMTL_GFX11_RT_MAX_DIM;
+    const uint32_t sh = (next_rt_height > 0u && next_rt_height <= NVMTL_GFX11_RT_MAX_DIM)
+                            ? next_rt_height : NVMTL_GFX11_RT_MAX_DIM;
+    const uint32_t sc_pair[2] = { NVMTL_G2_SCISSOR_TL(0u, 0u), NVMTL_G2_SCISSOR_BR(sw, sh) };
+    if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028240_PA_SC_GENERIC_SCISSOR_TL, sc_pair, 2u)) != NVMTL_G2_OK)
+        goto rollback;
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286E0_SPI_BARYC_CNTL, 0x00020000u)) != NVMTL_G2_OK)
+        goto rollback;
+    return NVMTL_G2_OK;
+
+rollback:
+    ib->ndw = saved_ndw;
+    return st;
+}
+
 /* ---- Full G2 Pass Emitter ---------------------------------------------------------------------------------------- */
 
 nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
                                      nvmtl_g2_eligibility_t *elig_out)
+{
+    return nvmtl_g2_emit_pass_ex(ib, pass, elig_out, 1);
+}
+
+nvmtl_g2_status_t nvmtl_g2_emit_pass_ex(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
+                                        nvmtl_g2_eligibility_t *elig_out,
+                                        int emit_context_control)
 {
     nvmtl_g2_eligibility_t elig = nvmtl_g2_classify_pass(pass);
     if (elig_out) *elig_out = elig;
@@ -1955,7 +2091,7 @@ nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_des
     const size_t saved_ndw = ib->ndw;
     nvmtl_g2_status_t st;
 
-    if ((st = g2_emit_cold_state_preamble(ib, pass, &elig)) != NVMTL_G2_OK) goto fail;
+    if ((st = g2_emit_cold_state_preamble(ib, pass, &elig, emit_context_control ? 1 : 0)) != NVMTL_G2_OK) goto fail;
     if ((st = g2_emit_viewport_scissor_raster(ib, pass)) != NVMTL_G2_OK) goto fail;
     if ((st = g2_emit_mrt_color_targets(ib, pass)) != NVMTL_G2_OK) goto fail;
     if ((st = g2_emit_depth_stencil(ib, pass, &elig)) != NVMTL_G2_OK) goto fail;
@@ -1976,8 +2112,9 @@ nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_des
 
     /* Self-check emitted IB fail-closed before returning OK. */
     nvmtl_g2_validate_info_t vinfo;
-    if (nvmtl_g2_validate_ib(ib->buf + saved_ndw, ib->ndw - saved_ndw,
-                             pass->fence_va != 0ull ? 1 : 0, &vinfo) != NVMTL_G2_OK) {
+    if (nvmtl_g2_validate_ib_ex(ib->buf + saved_ndw, ib->ndw - saved_ndw,
+                                pass->fence_va != 0ull ? 1 : 0,
+                                emit_context_control ? 1 : 0, &vinfo) != NVMTL_G2_OK) {
         st = NVMTL_G2_ERR_VALIDATE;
         goto fail;
     }
@@ -2000,6 +2137,13 @@ static nvmtl_g2_status_t g2_fail_val(nvmtl_g2_validate_info_t *info, uint32_t dw
 nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                                        int require_fence,
                                        nvmtl_g2_validate_info_t *info_out)
+{
+    return nvmtl_g2_validate_ib_ex(ib, ndw, require_fence, 1, info_out);
+}
+
+nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
+                                          int require_fence, int require_context_control,
+                                          nvmtl_g2_validate_info_t *info_out)
 {
     nvmtl_g2_validate_info_t local;
     nvmtl_g2_validate_info_t *info = info_out ? info_out : &local;
@@ -2155,13 +2299,13 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                            r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0 ||
                            r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0 ||
                            r == NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0) {
-                    if (!saw_draw) {
-                        const int bit = (r == NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0) ? 1 :
-                                        (r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0) ? 2 :
-                                        (r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0) ? 4 : 8;
-                        if (v == 0u) sample_locs_bits |= bit;
-                        else if (v == NVMTL_EXT_SAMPLE_LOCS_4X) sample_locs_4x_bits |= bit;
-                    }
+                    /* Wave 14: track sample-location resets after a draw too so a 1x resolve continuation
+                     * pass following a 4x MSAA main pass is validated with its actual 1x sample state. */
+                    const int bit = (r == NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0) ? 1 :
+                                    (r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0) ? 2 :
+                                    (r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0) ? 4 : 8;
+                    if (v == 0u) { sample_locs_bits |= bit; sample_locs_4x_bits &= ~bit; }
+                    else if (v == NVMTL_EXT_SAMPLE_LOCS_4X) { sample_locs_4x_bits |= bit; sample_locs_bits &= ~bit; }
                 } else if (r == NVMTL_G2_R_0286E8_SPI_TMPRING_SIZE) {
                     info->saw_spi_tmpring_size = 1;
                     info->spi_tmpring_size_val = v;
@@ -2229,8 +2373,12 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                         if (r == NVMTL_G2_CB_COLOR_BASE(m) && v != 0u)
                             info->cb_base_mask |= (1u << m);
                         else if (r == NVMTL_G2_CB_COLOR_INFO(m)) {
-                            if ((v & 0x1Fu) != 0u) active_cb_info_mask |= (1u << m);
-                            else active_cb_info_mask &= ~(1u << m);
+                            if ((v & 0x1Fu) != 0u) {
+                                active_cb_info_mask |= (1u << m);
+                            } else {
+                                active_cb_info_mask &= ~(1u << m);
+                                info->cb_base_mask &= ~(1u << m); /* disabled slot: ignore stale BASE/ATTRIB */
+                            }
                         } else if (r == NVMTL_G2_CB_COLOR_ATTRIB(m)) {
                             cb_attrib_val[m] = v;
                         } else if (r == NVMTL_G2_CB_BLEND_CONTROL(m) || r == NVMTL_G2_SX_MRT_BLEND_OPT(m)) {
@@ -2527,7 +2675,7 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
     info->saw_acq_after_last_draw = saw_acq_after_eop;
     info->saw_fence_after_last_draw = saw_fence_after_last_draw;
 
-    if (!info->saw_context_control)
+    if (require_context_control && !info->saw_context_control)
         return g2_fail_val(info, 0u, "missing PKT3_CONTEXT_CONTROL");
     if (!info->saw_spi_tmpring_size)
         return g2_fail_val(info, 0u, "missing SPI_TMPRING_SIZE preamble reset");

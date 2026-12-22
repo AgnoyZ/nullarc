@@ -602,6 +602,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W14-NM2 multi-frame present/resize SurfaceShare lifecycle, 4-stage bus E2E, per-app opt-in guard & structured telemetry",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave14-nm1-g2-msaa-formats-indexed-rtt",
+            group="native-metal",
+            command=("make", "-j1", "test-wave14-nm1"),
+            description="W14-NM1 G2 native 4x MSAA resolve, expanded formats + Depth16Unorm, indexed/instanced draws & same-CB RTT",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

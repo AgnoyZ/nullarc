@@ -1166,6 +1166,287 @@ static void test_gfx11_hw_invariants(void)
           "Validator rejects DB_STENCIL_INFO SW_MODE=0 (SW_LINEAR)");
 }
 
+/* ---- Wave 14 W14-NM1: New formats, Depth16Unorm, inter-pass barrier & resolve continuation PM4 -------------- */
+
+static void test_wave14_formats_depth16_and_resolve_pm4(void)
+{
+    uint32_t storage[8192];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_eligibility_t elig;
+
+    /* Format bpp + CB_COLOR_INFO parity for the Wave 14 real-app formats. */
+    CHECK(nvmtl_g2_color_format_bpp(NVMTL_G2_COLOR_FMT_BGRA8_SRGB) == 4u &&
+          nvmtl_g2_color_format_bpp(NVMTL_G2_COLOR_FMT_R8_UNORM) == 1u &&
+          nvmtl_g2_color_format_bpp(NVMTL_G2_COLOR_FMT_RG8_UNORM) == 2u,
+          "W14 color format bpp: BGRA8 sRGB=4, R8=1, RG8=2");
+    {
+        nvmtl_g2_draw_t d = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+        p.fence_va = 0ull;
+        p.color_targets[0] = make_rt(G2_TEST_RT0_VA, 64u, 64u, NVMTL_G2_COLOR_FMT_BGRA8_SRGB,
+                                     NVMTL_G2_BLEND_OPAQUE);
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "BGRA8 sRGB pass emits");
+        uint32_t info = 0u, attrib = 0u;
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_COLOR_INFO(0u), &info) &&
+              info == (NVMTL_S_028C70_FORMAT_GFX11(NVMTL_G2_V_028C70_COLOR_8_8_8_8) |
+                       NVMTL_S_028C70_NUMBER_TYPE(NVMTL_G2_V_028C70_NUMBER_SRGB) |
+                       NVMTL_S_028C70_COMP_SWAP(NVMTL_V_028C70_SWAP_ALT) |
+                       NVMTL_S_028C70_BLEND_CLAMP(1u) |
+                       NVMTL_S_028C70_SIMPLE_FLOAT(1u)),
+              "BGRA8 sRGB CB_COLOR0_INFO: FORMAT 8_8_8_8 + NUMBER_SRGB + SWAP_ALT");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_COLOR_ATTRIB(0u), &attrib) &&
+              attrib == 0u, "BGRA8 sRGB CB_COLOR0_ATTRIB no force-alpha/num-fragments");
+
+        p.color_targets[0] = make_rt(G2_TEST_RT0_VA, 64u, 64u, NVMTL_G2_COLOR_FMT_R8_UNORM,
+                                     NVMTL_G2_BLEND_OPAQUE);
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "R8 pass emits");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_COLOR_INFO(0u), &info) &&
+              info == (NVMTL_S_028C70_FORMAT_GFX11(NVMTL_G2_V_028C70_COLOR_8) |
+                       NVMTL_S_028C70_NUMBER_TYPE(NVMTL_G2_V_028C70_NUMBER_UNORM) |
+                       NVMTL_S_028C70_COMP_SWAP(NVMTL_V_028C70_SWAP_STD) |
+                       NVMTL_S_028C70_BLEND_CLAMP(1u) |
+                       NVMTL_S_028C70_SIMPLE_FLOAT(1u)),
+              "R8 CB_COLOR0_INFO: FORMAT COLOR_8 + UNORM");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_COLOR_ATTRIB(0u), &attrib) &&
+              attrib == NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(1u),
+              "R8 CB_COLOR0_ATTRIB.FORCE_DST_ALPHA_1=1");
+
+        p.color_targets[0] = make_rt(G2_TEST_RT0_VA, 64u, 64u, NVMTL_G2_COLOR_FMT_RG8_UNORM,
+                                     NVMTL_G2_BLEND_OPAQUE);
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "RG8 pass emits");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_COLOR_INFO(0u), &info) &&
+              info == (NVMTL_S_028C70_FORMAT_GFX11(NVMTL_G2_V_028C70_COLOR_8_8) |
+                       NVMTL_S_028C70_NUMBER_TYPE(NVMTL_G2_V_028C70_NUMBER_UNORM) |
+                       NVMTL_S_028C70_COMP_SWAP(NVMTL_V_028C70_SWAP_STD) |
+                       NVMTL_S_028C70_BLEND_CLAMP(1u) |
+                       NVMTL_S_028C70_SIMPLE_FLOAT(1u)),
+              "RG8 CB_COLOR0_INFO: FORMAT COLOR_8_8 + UNORM");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_COLOR_ATTRIB(0u), &attrib) &&
+              attrib == NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(1u),
+              "RG8 CB_COLOR0_ATTRIB.FORCE_DST_ALPHA_1=1");
+
+        p.color_targets[0] = make_rt(G2_TEST_RT0_VA, 64u, 64u, NVMTL_G2_COLOR_FMT_RGBA16_FLOAT,
+                                     NVMTL_G2_BLEND_OPAQUE);
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "RGBA16F pass emits");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_G2_CB_COLOR_INFO(0u), &info) &&
+              info == (NVMTL_S_028C70_FORMAT_GFX11(NVMTL_G2_V_028C70_COLOR_16_16_16_16) |
+                       NVMTL_S_028C70_NUMBER_TYPE(NVMTL_G2_V_028C70_NUMBER_FLOAT) |
+                       NVMTL_S_028C70_COMP_SWAP(NVMTL_V_028C70_SWAP_STD) |
+                       NVMTL_S_028C70_BLEND_CLAMP(0u) |
+                       NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
+                       NVMTL_G2_S_028C70_ROUND_MODE(1u)),
+              "RGBA16F CB_COLOR0_INFO: FORMAT 16_16_16_16 + FLOAT + ROUND_MODE");
+    }
+
+    /* Depth16Unorm: classify, DB_Z_INFO Z_16, DB_STENCIL_INFO, 4x rejected. */
+    {
+        nvmtl_g2_draw_t d = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D16);
+        p.fence_va = 0ull;
+        elig = nvmtl_g2_classify_pass(&p);
+        CHECK(elig.eligible && elig.needs_depth == 1 && elig.needs_stencil == 0,
+              "W14 Depth16Unorm eligible depth-only");
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "W14 Depth16Unorm pass emits");
+        uint32_t zinfo = 0u, sinfo = 0u;
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_028040_DB_Z_INFO, &zinfo) &&
+              zinfo == (NVMTL_G2_S_028040_FORMAT(NVMTL_G2_V_028040_Z_16) |
+                        NVMTL_G2_S_028040_NUM_SAMPLES(0u) |
+                        NVMTL_G2_S_028040_SW_MODE(NVMTL_G2_ADDR_SW_64KB_Z_X) |
+                        NVMTL_G2_S_028040_ITERATE_256(1u)),
+              "W14 Depth16Unorm DB_Z_INFO = Z_16 + SW_64KB_Z_X + ITERATE_256");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_028044_DB_STENCIL_INFO, &sinfo) &&
+              sinfo == NVMTL_G2_S_028044_ITERATE_256(1u),
+              "W14 Depth16Unorm DB_STENCIL_INFO invalid + ITERATE_256");
+
+        p.sample_count = 4u;
+        p.color_targets[0].sample_count = 4u;
+        elig = nvmtl_g2_classify_pass(&p);
+        CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u,
+              "W14 Depth16Unorm 4x MSAA rejected fail-closed");
+    }
+
+    /* 4x MSAA main pass + inter-pass barrier + 1x resolve continuation pass in one IB. */
+    {
+        nvmtl_g2_draw_t md = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        nvmtl_g2_pass_desc_t mp = make_base_3d_pass(&md, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+        mp.fence_va = 0ull;
+        mp.fence_seq = 0ull;
+        mp.sample_count = 4u;
+        mp.color_targets[0].sample_count = 4u;
+        mp.color_targets[0].has_resolve = 1;
+        mp.color_targets[0].resolve_gpu_va = G2_TEST_RT1_VA;
+        mp.color_targets[0].resolve_width = 64u;
+        mp.color_targets[0].resolve_height = 64u;
+        mp.color_targets[0].resolve_pitch_bytes = 256u;
+        mp.color_targets[0].resolve_format = mp.color_targets[0].format;
+
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        CHECK(nvmtl_g2_emit_pass(&ib, &mp, &elig) == NVMTL_G2_OK && elig.needs_msaa && elig.needs_resolve,
+              "W14 4x MSAA main pass emits with resolve metadata");
+        const size_t main_ndw = ib.ndw;
+
+        CHECK(nvmtl_g2_emit_interpass_barrier(&ib, 0, 64u, 64u) == NVMTL_G2_OK,
+              "W14 inter-pass barrier emits after 4x pass");
+        /* Scan barrier packets: PWS release CB flush, full-invalidation ACQUIRE_MEM, cold reset. */
+        int saw_barrier_rel = 0, saw_barrier_inv = 0;
+        for (size_t i = main_ndw; i + 8u < ib.ndw; i++) {
+            if (ib.buf[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_RELEASE_MEM, 7u)) {
+                const uint32_t w1 = ib.buf[i + 1u];
+                if ((w1 & NVMTL_GFX11_S_491_PWS_ENABLE(1u)) != 0u &&
+                    (w1 & 0x3Fu) == NVMTL_GFX11_V_028A90_FLUSH_AND_INV_CB_DATA_TS &&
+                    ib.buf[i + 2u] == 0u && ib.buf[i + 3u] == 0u && ib.buf[i + 7u] == 0u)
+                    saw_barrier_rel = 1;
+            }
+            if (ib.buf[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_ACQUIRE_MEM, 7u)) {
+                const uint32_t gcr = ib.buf[i + 7u];
+                const uint32_t want = NVMTL_GFX11_S_587_SEQ(NVMTL_GFX11_V_587_SEQ_FORWARD) |
+                                      NVMTL_G2_S_587_GLI_INV(NVMTL_G2_V_587_GLI_ALL) |
+                                      NVMTL_GFX11_S_587_GLK_INV(1u) |
+                                      NVMTL_GFX11_S_587_GLV_INV(1u) |
+                                      NVMTL_GFX11_S_587_GL1_INV(1u) |
+                                      NVMTL_GFX11_S_587_GL2_INV(1u);
+                if ((gcr & want) == want) saw_barrier_inv = 1;
+            }
+        }
+        CHECK(saw_barrier_rel, "W14 barrier emits PWS CB flush RELEASE_MEM with w2..w7=0");
+        CHECK(saw_barrier_inv, "W14 barrier emits TCP/GL1/GL2/GLK/GLI invalidation ACQUIRE_MEM");
+        uint32_t v = 0u;
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL, &v) && v == 0u &&
+              find_reg_write(ib.buf, ib.ndw, NVMTL_R_03098C_GE_VRS_RATE, &v) && v == 0u &&
+              find_reg_write(ib.buf, ib.ndw, NVMTL_R_028800_DB_DEPTH_CONTROL, &v) && v == 0u &&
+              find_reg_write(ib.buf, ib.ndw, NVMTL_R_028040_DB_Z_INFO, &v) && v == 0u &&
+              find_reg_write(ib.buf, ib.ndw, NVMTL_R_0286E0_SPI_BARYC_CNTL, &v) && v == 0x00020000u,
+              "W14 barrier cold-state reset (VRS/DB_Z/BARYC)");
+
+        /* Resolve continuation pass: 0-buffer export VS, 4-texture 0-sampler PS, 1x RT. */
+        nvmtl_g2_draw_t rd = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        rd.vs.n_buffers = 0u;
+        rd.vs.ubo_va = 0ull;
+        rd.vs.user_sgpr_count = 4u;
+        rd.vs.vs_param_exports = 1u;
+        rd.ps.n_buffers = 0u;
+        rd.ps.ubo_va = 0ull;
+        rd.ps.user_sgpr_count = 2u;
+        rd.ps.num_interp = 1u;
+        rd.ps.n_ps_input_cntl = 1u;
+        rd.ps.ps_input_cntl[0] = 0u;
+        rd.ps.spi_shader_col_format = 4u;
+        rd.ps.cb_shader_mask = 0xFu;
+        rd.ps.spi_baryc_cntl = 0x00020000u;
+        rd.vbo_count = 0u;
+        rd.ps_uses_textures = 1;
+
+        nvmtl_g2_pass_desc_t rp;
+        memset(&rp, 0, sizeof rp);
+        rp.color_target_count = 1u;
+        rp.color_targets[0] = make_rt(G2_TEST_RT1_VA, 64u, 64u, NVMTL_G2_COLOR_FMT_RGBA8_UNORM,
+                                      NVMTL_G2_BLEND_OPAQUE);
+        rp.color_targets[0].sample_count = 1u;
+        rp.color_targets[0].has_resolve = 0;
+        rp.depth_target.format = NVMTL_G2_DEPTH_FMT_NONE;
+        rp.sample_count = 1u;
+        rp.viewport = mp.viewport;
+        rp.has_scissor = 0;
+        rp.raster.cull_mode = NVMTL_G2_CULL_NONE;
+        rp.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
+        rp.raster.provoking_vtx_last = 0;
+        rp.depth_stencil.depth_compare_op = NVMTL_G2_CMP_ALWAYS;
+        rp.depth_stencil.front_stencil.compare_op = NVMTL_G2_CMP_ALWAYS;
+        rp.depth_stencil.front_stencil.fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+        rp.depth_stencil.front_stencil.depth_fail_op = NVMTL_G2_STENCIL_OP_KEEP;
+        rp.depth_stencil.front_stencil.pass_op = NVMTL_G2_STENCIL_OP_KEEP;
+        rp.depth_stencil.front_stencil.read_mask = 0xFFu;
+        rp.depth_stencil.front_stencil.write_mask = 0xFFu;
+        rp.depth_stencil.back_stencil = rp.depth_stencil.front_stencil;
+        rp.attr_ring_va = G2_TEST_ATTR_RING_VA;
+        rp.attr_ring_bytes = G2_TEST_ATTR_RING_BYTES;
+        rp.fence_va = 0ull;
+        rp.fence_seq = 0ull;
+        rp.n_frag_textures = 4u;
+        rp.n_frag_samplers = 0u;
+        rp.set0_table_va = 0xFFFF800000300000ull;
+        rp.is_resolve_pass = 1;
+        rp.draw_count = 1u;
+        rp.draws = &rd;
+
+        nvmtl_g2_eligibility_t relig;
+        memset(&relig, 0, sizeof relig);
+        const size_t res_start = ib.ndw;
+        const nvmtl_g2_status_t rest = nvmtl_g2_emit_pass_ex(&ib, &rp, &relig, 0);
+        CHECK(rest == NVMTL_G2_OK && relig.eligible && relig.sample_count == 1u,
+              "W14 resolve continuation pass emits (continuation, no CONTEXT_CONTROL)");
+        int res_cc = 0;
+        for (size_t i = res_start; i < ib.ndw; ) {
+            const uint32_t hdr = ib.buf[i];
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+            const uint32_t pay = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+            if (op == NVMTL_GFX11_PKT3_CONTEXT_CONTROL) res_cc = 1;
+            i += 1u + pay;
+        }
+        CHECK(res_cc == 0, "W14 resolve continuation emits no second PKT3_CONTEXT_CONTROL");
+
+        /* Whole combined IB validates with exactly one CONTEXT_CONTROL and 4x -> 1x state. */
+        nvmtl_g2_validate_info_t vinfo;
+        const nvmtl_g2_status_t vst = nvmtl_g2_validate_ib_ex(ib.buf, ib.ndw, 0, 1, &vinfo);
+        if (vst != NVMTL_G2_OK) fprintf(stderr, "W14 combined validate: %s\n", vinfo.error_reason ? vinfo.error_reason : "?");
+        CHECK(vst == NVMTL_G2_OK && vinfo.draw_packet_count == 2u &&
+              vinfo.saw_msaa_4x == 1 && vinfo.saw_msaa_1x_state == 1 &&
+              vinfo.sample_count == 1u && vinfo.saw_context_control == 1,
+              "W14 combined 4x main + barrier + 1x resolve IB passes core validator");
+
+        /* Resolve draw uses CB0=resolve target, NUM_FRAGMENTS=0, USER_DATA_PS[0:1]=Set-0 table. */
+        uint32_t last_cb0 = 0u, ps_ud0 = 0u, ps_ud1 = 0u;
+        for (size_t i = 0u; i + 2u < ib.ndw; i++) {
+            if (ib.buf[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u) &&
+                ib.buf[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_G2_CB_COLOR_BASE(0u)))
+                last_cb0 = ib.buf[i + 2u];
+        }
+        CHECK(last_cb0 == (uint32_t)((G2_TEST_RT1_VA >> 8) & 0xFFFFFFFFull),
+              "W14 resolve draw CB_COLOR0_BASE = resolve target");
+        CHECK(find_reg_write(ib.buf + res_start, ib.ndw - res_start, NVMTL_G2_CB_COLOR_ATTRIB(0u), &v) &&
+              (v & 3u) == 0u, "W14 resolve CB_COLOR0_ATTRIB NUM_FRAGMENTS=0 (1x)");
+        CHECK(find_reg_write(ib.buf + res_start, ib.ndw - res_start,
+                             NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &ps_ud0) &&
+              find_reg_write(ib.buf + res_start, ib.ndw - res_start,
+                             NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &ps_ud1) &&
+              ps_ud0 == (uint32_t)(rp.set0_table_va & 0xFFFFFFFFull) &&
+              ps_ud1 == (uint32_t)(rp.set0_table_va >> 32),
+              "W14 resolve PS USER_DATA_PS[0:1] = resolve Set-0 T# table BDA");
+
+        /* Fail-closed resolve shape boundaries. */
+        nvmtl_g2_pass_desc_t bad = rp;
+        bad.n_frag_textures = 1u;
+        elig = nvmtl_g2_classify_pass(&bad);
+        CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_RESOLVE) != 0u,
+              "W14 resolve pass with !=4 textures rejected");
+        bad = rp;
+        bad.n_frag_samplers = 1u;
+        elig = nvmtl_g2_classify_pass(&bad);
+        CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_RESOLVE) != 0u,
+              "W14 resolve pass with a sampler rejected");
+        bad = rp;
+        bad.sample_count = 4u;
+        elig = nvmtl_g2_classify_pass(&bad);
+        CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_RESOLVE) != 0u,
+              "W14 resolve pass with 4x sample count rejected");
+        bad = rp;
+        bad.depth_target.format = NVMTL_G2_DEPTH_FMT_D16;
+        bad.depth_target.z_gpu_va = G2_TEST_DEPTH_VA;
+        bad.depth_target.width = 64u;
+        bad.depth_target.height = 64u;
+        bad.depth_target.z_sw_mode = NVMTL_G2_ADDR_SW_64KB_Z_X;
+        elig = nvmtl_g2_classify_pass(&bad);
+        CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_RESOLVE) != 0u,
+              "W14 resolve pass with depth attachment rejected");
+    }
+}
+
 int main(void)
 {
     test_sw_depth_occlusion();
@@ -1176,6 +1457,7 @@ int main(void)
     test_fail_closed_rejections_and_validator();
     test_stencil_pm4_and_sw();
     test_gfx11_hw_invariants();
+    test_wave14_formats_depth16_and_resolve_pm4();
 
     printf("test_native_render_g2: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
