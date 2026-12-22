@@ -91,7 +91,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # nvmtl_vk_native_render_g2_commit_ex and host event propagation in
 # nvmtl_vk_native_event_host_signal); the descriptor refresh patch still applies
 # cleanly with zero context drift.
-BASELINE_SHA256 = "37223ee5decc7a8ce94b77087ac6bdb023eb5d5cd7e022eb54ab23999755c35b"
+# Re-pinned for Wave 14C / Item 254 (G2 shadow-diff[g2] color0 shadow span API and
+# shadow_bytes-validated override in nvmtl_vk_native_render_g2_shadow_diff_start);
+# the descriptor refresh patch still applies cleanly with zero context drift.
+BASELINE_SHA256 = "a980d75fc1c28db1db1cd81b3ccd784d60fef94e0fb2e48798a5f8e6de79694f"
 
 
 def function(text, signature):

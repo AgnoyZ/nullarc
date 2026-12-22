@@ -1,11 +1,17 @@
-# Wave 14 W14-NM1 (Item 249) — G2 native 4x MSAA resolve, expanded formats + Depth16, indexed/instanced draws, and same-CB RTT
+# Wave 14 W14-NM1 (Item 249) — G2 formats + Depth16, indexed/instanced draws, same-CB RTT, and Wave 14C 4x MSAA fail-closed
 
 Status: **offline implementation and offline verification only.** No live GPU probe, no `sudo`, no
 system/kext/AuxKC/EFI/NVRAM/`nvrm610.conf` mutation. `kKextBuild` remains **36**
 (`src/phxbringup/v2/PhxV2Tables.h` untouched) and `libnullarc_air_nir.dylib` is **unchanged**
-(exact 6 exports, exact 3 `/usr/lib` dependencies). The new MSAA resolve shaders are compiled through
-the existing Graphics ABI v2 AIR → NIR → ACO compiler path at runtime; no new dylib capability is
-required.
+(exact 6 exports, exact 3 `/usr/lib` dependencies).
+
+> **Wave 14C fix #1 (Item 254) supersedes the native 4x MSAA resolve attempt described in Wave 14B.**
+> The native 4x MSAA path caused a 780M GFX ring hang in Stage S2-3b (`msaa4x_resolve`). Root cause
+> and the full GFX11 hardware-boundary proof are in
+> [`docs/wave14c-fix-g2-msaa4x-resolve-hang.md`](wave14c-fix-g2-msaa4x-resolve-hang.md).
+> G2 now rejects every MSAA pass fail-closed to RADV (`NVMTL_G2_REJECT_MSAA_UNSUPPORTED`;
+> `msaa4x_resolve` falls back with `NVMTL_G2_FB_UNSUPPORTED_RESOLVE` = `0x800`, the exact Wave
+> 12/13 live-proven 4096/4096, 0-fault RADV path). All other Wave 14 features stay native.
 
 ---
 
@@ -19,60 +25,44 @@ target. The reported first mismatch `(63,0) got 128,64,191,255 want 255,0,0,255`
 constant; the `2016/4096` match count was the stale background left where the draw did not cover. The
 4x source was never sampled at all.
 
-## 2. GFX11 native 4x MSAA render + resolve
+## 2. Wave 14 4x MSAA resolve attempt → Wave 14C fail-closed boundary
 
-GFX11 has **no FMASK/CMASK**. G2 color targets use the linear color path (`SW_LINEAR`); linear MSAA
-color is sample-split: the four samples of a pixel live in four planes at
-`base + sample * pitch_bytes * height`, each a valid 2D linear image. The 4x attachment's backing span
-is therefore `pitch_bytes * height * 4` (already the W11 backing plan).
+Wave 14B tried to restore a native 4x→1x resolve by treating linear MSAA as four sample-split planes
+(`base + sample * pitch_bytes * height`) and reading them through four `SW_LINEAR` 2D T# descriptors
+from an embedded AIR resolve PS. That assumption does not match GFX11 hardware and caused a GPUVM
+fault/hang in live Stage S2-3b:
 
-The Wave 14 resolve is a **second 1x continuation pass inside the same IB**:
+- **Shadow-diff BO under-allocation (immediate fault).** `nvmtl_vk_native_render_g2_shadow_diff_start()`
+  allocated the shadow color0 BO as `pitch * height` = **16384 bytes** for the 64×64 RGBA8 target,
+  regardless of sample count, and `nvmtl_g2_runtime_capture_override_color0_va()` redirected only
+  `color[0].gpu_va` without a size check. The four sample-plane T#s therefore pointed at
+  `shadow_va + {0, 16384, 32768, 49152}`; planes 1–3 fell into the unmapped 48 KiB gap before the
+  next VMID-B BO (the BO allocator maps exactly 16 KiB with 4 KiB GPUVM pages and advances the bump
+  cursor to `+64 KiB`). The shader image loads hit unmapped PTEs → GPUVM fault → IP_GFX ring hang →
+  `debug.phx_hang_kills` escalation, RADV completion witness timeout, `command_buffer_status_5`.
+- **Hardware layout boundary (why native 4x MSAA cannot be kept on linear G2).** GFX11 has no
+  FMASK/CMASK; MSAA color is stored in a tiled addrlib surface (`SW_64KB_R_X` / `SW_64KB_S_X` /
+  `SW_64KB_D_X`, or smaller tile swizzles) whose swizzle bits interleave samples, and is sampled via
+  an `SQ_RSRC_IMG_2D_MSAA` T# (`TYPE=14`, `LAST_LEVEL=log2(samples)`), not four `SW_LINEAR` 2D T#s.
+  G2 only models 1x `SW_LINEAR` 2D surfaces and has no `ac_surface`/addrlib MSAA pitch, slice,
+  epitch, or sample-interleaving geometry. This is **Case B**: do not guess or hack the MSAA layout.
 
-1. **Main 4x pass** (`nvmtl_g2_emit_pass`): full 4x state (`PA_SC_AA_CONFIG = 0x2020C002`,
-   `PA_SC_MODE_CNTL_0 = 0x23`, standard 4x sample locations `0x622AE6AE`, centroid priority
-   `0x32103210`, `DB_EQAA = 0x00132202`, `DB_ALPHA_TO_MASK = 0x00018700`,
-   `CB_COLOR0_ATTRIB.NUM_FRAGMENTS = 2`, `DB_Z_INFO.NUM_SAMPLES = 2` for D32F depth).
-2. **Inter-pass barrier** (`nvmtl_g2_emit_interpass_barrier`):
-   - `EVENT_WRITE(VGT_FLUSH)` (+ `FLUSH_AND_INV_CB_META` when color-only),
-   - PWS `RELEASE_MEM` with `FLUSH_AND_INV_CB_DATA_TS` (or `CACHE_FLUSH_AND_INV_TS` when depth active),
-     `GLM/GLV/GL1/GL2 WB+INV`, `SEQ_FORWARD`, `PWS_ENABLE=1` and **`w2..w7 = 0`** (never merged with a
-     64-bit fence),
-   - PWS `ACQUIRE_MEM` waiting in `CP_ME` on `TS_SELECT` with `GCR_CNTL = GLI_INV | GLK_INV | GLV_INV |
-     GL1_INV | GL2_INV | SEQ_FORWARD` so the resolve PS's texture unit reads fresh CB output,
-   - cold-state reset: `PA_SC_VRS_OVERRIDE_CNTL = 0`, `GE_VRS_RATE = 0`, `DB_DEPTH_CONTROL = 0`,
-     `DB_Z_INFO = 0`, `DB_STENCIL_INFO = 0`, `DB_STENCIL_CONTROL = 0`, `CB_BLEND0/1_CONTROL = 0`,
-     `CB_COLOR_CONTROL = CB_NORMAL | ROP3_COPY`, `CB_TARGET_MASK = 0xF`, generic scissor to the
-     resolve target bounds, `SPI_BARYC_CNTL = 0x00020000`.
-3. **Resolve continuation pass** (`nvmtl_g2_emit_pass_ex(..., emit_context_control=0)`): no second
-   `PKT3_CONTEXT_CONTROL`; 1x MSAA state restore, `CB_COLOR0` rebound to the 1x resolve target, full
-   viewport/scissor, NGG-VS + resolve PS, 3-vertex `DRAW_INDEX_AUTO`, post-pass PWS flush and the
-   final separate non-PWS 64-bit EOP fence `RELEASE_MEM` when `fence_va != 0`.
+**Wave 14C fix.**
 
-The resolve VS/PS are built-in AIR (`src/nmplugin/nvmtl_g2_resolve_air.h`, byte-identical to
-`tests/fixtures/stage3_air_nir/g2_resolve_{vs,ps}.ll`):
-
-- `g2_resolve_vs`: fullscreen triangle from `[[vertex_id]]`, exports `[[position]]` and a normalized
-  UV varying through the GFX11 NGG-VS attribute ring (0 vertex buffers, 1 exported varying).
-- `g2_resolve_ps`: reads the four sample planes with `air.read_texture_2d` (texelFetch) using four
-  Set-0 2D T# descriptors at offsets `+0/+32/+64/+96`, sums them and multiplies by `0.25` (exact 1/4
-  box filter). sRGB T# descriptors decode to linear so the average is in linear space and the sRGB
-  resolve target re-encodes on CB write.
-
-T# descriptors are 2D `SW_LINEAR` with the source format's exact `V_008F0C_GFX11_FORMAT_*` and the
-source row pitch (`DEPTH_GFX10`/`PITCH_MSB`). Source backing must cover `pitch * height * 4`; resolve
-target must be 1x, same dimensions/format, non-aliasing, and backed by VMID-B memory. The resolve
-compiles through `g2_rt_compile_resolve_air()` (same injectable hook / `NVMTL_RENDER_G2_AIR_NIR=1`
-bridge selection as application shaders) and is registered/validated like any other G2 pass.
-
-### Fail-closed MSAA boundaries retained
-
-- `sample_count` other than 1 or 4 → `UNSUPPORTED_MSAA` (2x/8x rejected).
-- 4x resolve with MRT1 resolve target, 2x source, missing `resolveTexture`, mismatched format or
-  dimensions, unaligned resolve VA, invalid pitch, aliased ranges, missing/undersized source native
-  span, missing/undersized resolve backing, missing Set-0 staging slot, or depth/stencil resolve →
-  `UNSUPPORTED_RESOLVE` / `UNSUPPORTED_MSAA`.
-- 4x depth is D32F only; Depth16/D24S8 4x fail closed.
-- Resolve shape is fixed to 4 T#s, 0 samplers, 1x RT, no depth; any other shape is rejected.
+- `nvmtl_g2_classify_pass()` rejects any `sample_count != 1` with `NVMTL_G2_REJECT_MSAA_UNSUPPORTED`;
+  `g2_rt_encode_pass_internal()` fails closed before shader compile / ISA registration / Set-0 work
+  with `NVMTL_G2_FB_UNSUPPORTED_RESOLVE` (`0x800`) for 4x MSAA + resolve and
+  `NVMTL_G2_FB_UNSUPPORTED_MSAA` (`0x400`) otherwise.
+- `nvmtl_g2_validate_ib()` is now strictly 1x: any 4x `PA_SC_AA_CONFIG`, sample-loc pattern,
+  `CB_COLORi_ATTRIB.NUM_FRAGMENTS`, or `DB_Z_INFO.NUM_SAMPLES` is rejected.
+- `nvmtl_g2_runtime_plan_surface_backing()` refuses all 4x MSAA color/depth backing; the embedded
+  `nvmtl_g2_resolve_air.h` shaders and `g2_resolve_{vs,ps}.ll` fixtures are removed.
+- Shared shadow-diff fix: `nvmtl_g2_runtime_capture_color0_shadow_span()` computes the required
+  1x `pitch * height` span and refuses MSAA/resolve targets; `nvmtl_g2_runtime_capture_override_color0_va()`
+  now takes `shadow_bytes` and requires `shadow_bytes >= need` (matching the G1 contract).
+- Generic `nvmtl_g2_emit_interpass_barrier()`, `nvmtl_g2_emit_pass_ex()` and `nvmtl_g2_validate_ib_ex()`
+  primitives are retained and unit-tested for future tiled-MSAA/continuation work, but the runtime
+  never emits a 4x MSAA or resolve IB.
 
 ## 3. Expanded color formats and Depth16Unorm
 
@@ -144,41 +134,47 @@ attachments:
 `r8_rg8_mask_sample`, `multipass_rtt_same_cb`, `failclosed_depth24s8`, and `failclosed_msaa2x`
 (summary: `scenes=20 checks=21`). `failclosed_d16_depth` is now a native Depth16 path; the two new
 `failclosed_*` scenes exercise genuinely unsupported depth format / 2x MSAA and must fall back to
-RADV. `msaa4x_resolve` now uses the native 4x sample-split resolve.
+RADV. `msaa4x_resolve` is now also fail-closed to RADV (Wave 14C) and is reported in the plan as
+`unsupported_msaa=1 fail_closed_to_radv=1`.
+
+Wave 14C adds `--scene <name[,name...]>` and `--skip-scene <name[,...]>` (repeatable) to isolate
+individual scenes in `--live` and `--dry-run`, with offline `--self-test` coverage and exit code 2
+for unknown/empty scene names before any Metal call.
 
 Offline verification (all under `nice -n 15 -j2`, zero GPU submissions, zero live mutations):
 
 - `make test-native-render-g2` — core G2 emitter/validator tests including Wave 14 formats, D16,
-  barrier, resolve continuation and combined-IB validation.
+  barrier, continuation primitives and 1x-only validator tamper rejection.
 - `make test-native-render-g2-runtime` — ASan/UBSan mock suite + real Graphics ABI v2 dylib suite
-  (including real-dylib resolve AIR compile + full resolve IB encode).
+  (including Wave 14C 4x MSAA resolve fail-closed + shadow span checks).
 - `make test-native-render-multipass` — G2→G2 RTT, G2→G1 chains, feedback loop and invariant tests.
 - `make test-native-render-g2-probe` — standalone pure-C probe tests.
-- `make test-metal-native-render-g2-probe` — probe source contract, zero-warning compile, offline modes.
-- `make test-wave14-nm1` — the Wave 14 contract suite.
+- `make test-metal-native-render-g2-probe` — probe source contract, zero-warning compile, offline modes,
+  and `--scene`/`--skip-scene` filtering tests.
+- `make test-wave14-nm1` — the Wave 14 + Wave 14C contract suite.
 - `make test-native-iosurface-vmidb-shadowdiff` — IOSurface VMID-B + `shadow-diff[g2]` suite,
-  including Wave 14 sRGB/R8/RG8 color-format resolution and shadow VA override checks.
-- `tools/nullarc_offline_ci.py --jobs 2` — full offline CI.
+  including shadow span / undersized / MSAA refusal checks.
+- `tools/nullarc_offline_ci.py --jobs 1` — full offline CI.
 - `.github/scripts/privacy_audit.py` — 0 violations.
 
 ## 7. Files changed
 
-- `src/nmplugin/nvmtl_native_render_g2.h/.c` — new formats, D16, resolve continuation pass API,
-  inter-pass barrier, continuation-aware validator, sample-loc tracking across passes.
-- `src/nmplugin/nvmtl_g2_resolve_air.h` — embedded resolve VS/PS AIR.
-- `src/nmplugin/nvmtl_native_render_g2_runtime.h/.c` — resolve shader compile/registration/pass,
-  sample-plane T# table, D16 support/planner/clear, expanded format maps, resolve fail-closed checks,
-  sampled-texture surface usage, `validate_ib_invariants_ex`.
+- `src/nmplugin/nvmtl_native_render_g2.h/.c` — new formats, D16, generic barrier/continuation emitter
+  primitives, 1x-only classifier/validator (Wave 14C MSAA fail-closed).
+- `src/nmplugin/nvmtl_native_render_g2_runtime.h/.c` — formats, D16 support/planner/clear, resolve
+  fail-closed, sampled-texture surface usage, shadow-diff color0 span/override size validation.
 - `src/nmplugin/nvmtl_pm4_gfx11_render.h/.c` — `nvmtl_gfx11_emit_preamble_ex` (continuation preamble).
 - `src/nmplugin/nvmtl_native_render_g1_runtime.c` — allow only the exact 0-buffer NGG-VS prologue
   `0xBFB50003` emitted by ACO for the resolve VS; every other 0-buffer prologue still fails closed,
   and the classic ring_offsets prefix remains required for 1-buffer VS.
 - `src/nmplugin/nvmtl_native_render_multipass.c` — G2 sampled texture feedback-loop and RT-to-texture
-  dependency tracking.
+  dependency tracking; shadow-diff override forwards `shadow_bytes`.
+- `src/nmplugin/nvmtl_vk.c` — shadow-diff[g2] allocates the full shadow span and refuses MSAA/resolve.
 - `tools/metal_native_render_g2_probe.m`, `tests/test_native_render_g2*.c`,
   `tests/test_native_render_multipass.c`, `tests/test_native_iosurface_vmidb_shadowdiff.c`,
   `tests/test_metal_native_render_g2_probe.py`,
-  `tests/test_wave14_nm1_g2_msaa_formats_indexed_rtt.py`, `tests/fixtures/stage3_air_nir/g2_resolve_*.ll`,
-  `Makefile`, `tools/nullarc_offline_ci.py`, `docs/wave14-nm1-g2-msaa-formats-indexed-rtt.md`.
+  `tests/test_wave14_nm1_g2_msaa_formats_indexed_rtt.py`,
+  `docs/wave14-nm1-g2-msaa-formats-indexed-rtt.md`, `docs/wave14c-fix-g2-msaa4x-resolve-hang.md`,
+  `Makefile`.
 
 No `src/phxbringup/` change (`kKextBuild` stays 36); no live GPU probe; no `sudo` or system mutation.

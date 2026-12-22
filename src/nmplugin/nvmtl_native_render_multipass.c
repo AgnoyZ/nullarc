@@ -704,7 +704,7 @@ int nvmtl_mp_cb_capture_override_last_color0_va(nvmtl_mp_cb_capture *cb,
     if (slot->kind == NVMTL_MP_PASS_G1 && slot->g1)
         return nvmtl_g1_runtime_capture_override_color0_va(slot->g1, shadow_gpu_va, shadow_bytes);
     if (slot->kind == NVMTL_MP_PASS_G2 && slot->g2)
-        return nvmtl_g2_runtime_capture_override_color0_va(slot->g2, shadow_gpu_va);
+        return nvmtl_g2_runtime_capture_override_color0_va(slot->g2, shadow_gpu_va, shadow_bytes);
     return -1;
 }
 
