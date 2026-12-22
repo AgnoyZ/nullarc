@@ -81,9 +81,10 @@ class Wave13Nm1G2DepthStencilDeepFixTests(unittest.TestCase):
         self.assertIn("NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(0u));", rt)
         self.assertIn("NVMTL_EXT_PA_SC_MODE_CNTL_0_1X", c)
         self.assertIn("NVMTL_R_028A48_PA_SC_MODE_CNTL_0, NVMTL_EXT_PA_SC_MODE_CNTL_0_1X", rt)
-        # 1x override is emitted only outside the 4x branch.
-        idx = c.index("pass->sample_count != 4u")
-        self.assertIn("NVMTL_EXT_PA_SC_MODE_CNTL_0_1X", c[idx:idx + 400])
+        # Wave 14C fix #1: G2 is 1x-only; the 1x PA_SC_MODE_CNTL_0 write is unconditional (no 4x branch).
+        self.assertNotIn("pass->sample_count != 4u", c)
+        idx = c.index("NVMTL_R_028A48_PA_SC_MODE_CNTL_0,\n                              NVMTL_EXT_PA_SC_MODE_CNTL_0_1X")
+        self.assertIn("NVMTL_EXT_PA_SC_MODE_CNTL_0_1X", c[idx:idx + 200])
 
     def test_vk_fill_native_comment_corrected(self) -> None:
         vk = read(VK_C)

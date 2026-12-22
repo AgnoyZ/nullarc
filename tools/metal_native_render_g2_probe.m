@@ -17,7 +17,8 @@
  *                            closed to RADV without crashing; BGRA8 target)
  *   textured_quad            fragment texture + sampler binding sampling a linear RGBA8 texture
  *   msaa4x_resolve           4x MSAA color attachment with MTLStoreActionMultisampleResolve into
- *                            a 1x linear resolve texture
+ *                            a 1x linear resolve texture (Wave 14C: native G2 fails closed to RADV
+ *                            because GFX11 MSAA requires tiled addrlib surface geometry)
  *   multipass_two_pass       two render encoders in one command buffer: offscreen pass 1 rendered
  *                            to texture A, pass 2 samples A and writes the final drawable view
  *   iosurface_vbo_triangle   Wave 8A / W8-N2: full-screen VBO triangle into a linear BGRA8Unorm
@@ -34,6 +35,8 @@
  *   --help / --dry-run / --self-test / --validate-source exit 0 without calling
  *   MTLCreateSystemDefaultDevice() or any other Metal entry point (gpu_calls=0).
  *   --live requires --i-understand-live-gpu or exits 3 with gpu_calls=0.
+ *   --scene <name[,name...]> / --skip-scene <name[,...]> (repeatable) isolate individual scenes
+ *   for --live and --dry-run; unknown or empty scene names exit 2 without touching Metal.
  *
  * Expected native opt-in environment (all required for G2):
  *   NVMTL_RENDER_BACKEND=native
@@ -124,6 +127,137 @@ enum {
     PROBE_SCENE_FAILCLOSED_D24S8 = 18,
     PROBE_SCENE_FAILCLOSED_MSAA2X = 19
 };
+
+/* Wave 14C: per-scene check/gpu-call weights for --scene/--skip-scene selection and the summary
+ * line (default totals: scenes=20 checks=21 gpu_calls=23). */
+typedef struct {
+    const char *name;
+    uint32_t    checks;
+    uint32_t    gpu_calls;
+} probe_scene_meta;
+
+static const probe_scene_meta kProbeSceneMeta[] = {
+    { kSceneVboTriangle,      1u, 1u },
+    { kSceneIndexedQuad,      2u, 2u },
+    { kSceneDepthD32F,        1u, 1u },
+    { kSceneStencilMrt,       1u, 1u },
+    { kSceneFailClosed,       1u, 1u },
+    { kSceneTexturedQuad,     1u, 1u },
+    { kSceneMsaaResolve,      1u, 1u },
+    { kSceneMultipass,        1u, 1u },
+    { kSceneIosurfaceVbo,     1u, 1u },
+    { kSceneIosurfaceLoad,    1u, 1u },
+    { kSceneMultiPipeline,    1u, 1u },
+    { kSceneVertexDescriptor, 1u, 1u },
+    { kSceneDepthD16,         1u, 1u },
+    { kSceneIndexedU16U32,    1u, 1u },
+    { kSceneInstanced,        1u, 1u },
+    { kSceneSrgbRgba16f,      1u, 1u },
+    { kSceneR8Rg8,            1u, 3u },
+    { kSceneMultipassRtt,     1u, 1u },
+    { kSceneFailClosedD24S8,  1u, 1u },
+    { kSceneFailClosedMsaa2x, 1u, 1u }
+};
+#define PROBE_SCENE_META_COUNT (sizeof(kProbeSceneMeta) / sizeof(kProbeSceneMeta[0]))
+
+#define PROBE_SCENE_FILTER_MAX 64
+#define PROBE_SCENE_NAME_BUF   40
+
+typedef struct {
+    char include[PROBE_SCENE_FILTER_MAX][PROBE_SCENE_NAME_BUF];
+    int  n_include;
+    char exclude[PROBE_SCENE_FILTER_MAX][PROBE_SCENE_NAME_BUF];
+    int  n_exclude;
+} probe_scene_filter;
+
+static const probe_scene_meta *probe_scene_meta_find(const char *name)
+{
+    if (!name) return NULL;
+    for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
+        if (strcmp(kProbeSceneMeta[i].name, name) == 0) return &kProbeSceneMeta[i];
+    }
+    return NULL;
+}
+
+static void probe_scene_filter_init(probe_scene_filter *f)
+{
+    if (f) memset(f, 0, sizeof *f);
+}
+
+static int probe_scene_filter_contains(const char names[PROBE_SCENE_FILTER_MAX][PROBE_SCENE_NAME_BUF],
+                                       int count, const char *name)
+{
+    for (int i = 0; i < count; i++) {
+        if (strcmp(names[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int probe_scene_filter_add_name(probe_scene_filter *f, const char *name, int is_skip,
+                                       char *err, size_t errlen)
+{
+    if (!f || !name) return -1;
+    size_t n = strlen(name);
+    while (n > 0 && (name[0] == ' ' || name[0] == '\t')) { name++; n--; }
+    while (n > 0 && (name[n - 1u] == ' ' || name[n - 1u] == '\t')) n--;
+    if (n == 0 || n >= PROBE_SCENE_NAME_BUF) {
+        if (err && errlen) snprintf(err, errlen, "empty or overlong scene name");
+        return -1;
+    }
+    char tmp[PROBE_SCENE_NAME_BUF];
+    memcpy(tmp, name, n);
+    tmp[n] = '\0';
+    if (!probe_scene_meta_find(tmp)) {
+        if (err && errlen) snprintf(err, errlen, "unknown scene '%s'", tmp);
+        return -1;
+    }
+    char (*arr)[PROBE_SCENE_NAME_BUF] = is_skip ? f->exclude : f->include;
+    int *count = is_skip ? &f->n_exclude : &f->n_include;
+    if (probe_scene_filter_contains((const char (*)[PROBE_SCENE_NAME_BUF])arr, *count, tmp)) return 0;
+    if (*count >= PROBE_SCENE_FILTER_MAX) {
+        if (err && errlen) snprintf(err, errlen, "too many scene filters");
+        return -1;
+    }
+    memcpy(arr[*count], tmp, n + 1u);
+    (*count)++;
+    return 0;
+}
+
+static int probe_scene_filter_add_csv(probe_scene_filter *f, const char *csv, int is_skip,
+                                      char *err, size_t errlen)
+{
+    if (!f || !csv || !csv[0]) {
+        if (err && errlen) snprintf(err, errlen, "empty scene list");
+        return -1;
+    }
+    const char *p = csv;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == 0 || len >= PROBE_SCENE_NAME_BUF) {
+            if (err && errlen) snprintf(err, errlen, "empty or overlong scene token");
+            return -1;
+        }
+        char tok[PROBE_SCENE_NAME_BUF];
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+        if (probe_scene_filter_add_name(f, tok, is_skip, err, errlen) != 0) return -1;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+static int probe_scene_filter_run(const probe_scene_filter *f, const char *name)
+{
+    if (!f || !name) return 0;
+    if (f->n_include > 0 &&
+        !probe_scene_filter_contains((const char (*)[PROBE_SCENE_NAME_BUF])f->include, f->n_include, name))
+        return 0;
+    if (probe_scene_filter_contains((const char (*)[PROBE_SCENE_NAME_BUF])f->exclude, f->n_exclude, name))
+        return 0;
+    return 1;
+}
 
 /* 48-byte synthetic vertex layout: clip-space position + two RGBA colors (MRT0/MRT1). */
 typedef struct {
@@ -263,8 +397,14 @@ static void print_usage(const char *prog)
     printf("  --dry-run                  print the planned 3D scenes and active env, call no Metal API\n");
     printf("  --self-test                run CPU reference verification self-tests, call no Metal API\n");
     printf("  --validate-source          validate the embedded MSL shader source, call no Metal API\n");
-    printf("  --live                     run all offscreen 3D scenes on the default Metal device\n");
+    printf("  --live                     run the selected offscreen 3D scenes on the default Metal device\n");
     printf("  --i-understand-live-gpu    explicit acknowledgement required by --live\n");
+    printf("  --scene <name[,name...]>   run only the named scene(s); repeatable. Scenes: ");
+    for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
+        printf("%s%s", i ? "," : "", kProbeSceneMeta[i].name);
+    }
+    printf("\n");
+    printf("  --skip-scene <name[,...]>  skip the named scene(s); repeatable; applied after --scene\n");
     printf("  --help                     show this help\n");
 }
 
@@ -285,89 +425,118 @@ static void print_env_summary(void)
            env_optin_selected() ? "optin" : "control");
 }
 
-static void print_dry_run(void)
+#define PROBE_PLAN_IF(scene_name, ...)                          \
+    do {                                                        \
+        if (probe_scene_filter_run(filter, (scene_name))) {     \
+            printf(__VA_ARGS__);                                \
+        }                                                       \
+    } while (0)
+
+static void print_dry_run(const probe_scene_filter *filter)
 {
     printf("metal_native_render_g2_probe: MODE=dry-run gpu_calls=0 state=skipped\n");
     print_env_summary();
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s index=none format=RGBA8Unorm target=%ux%u "
-           "pixels=%u depth=none stencil=none mrt=1 expected=rgba_64_128_191_255 exact_required=1\n",
-           kSceneVboTriangle, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s variant=u16 shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt16 "
-           "format=RGBA8Unorm target=%ux%u pixels=%u depth=none stencil=none mrt=1 "
-           "expected=rgba_128_64_191_255 exact_required=1\n",
-           kSceneIndexedQuad, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s variant=u32 shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt32 "
-           "format=RGBA8Unorm target=%ux%u pixels=%u depth=none stencil=none mrt=1 "
-           "expected=rgba_128_64_191_255 exact_required=1\n",
-           kSceneIndexedQuad, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm target=%ux%u pixels=%u "
-           "depth=Depth32Float load=clear_depth_1.0 compare=Less write=yes expected=near_green_left_far_blue_right "
-           "exact_required=1\n",
-           kSceneDepthD32F, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm mrt=2 targets=2 "
-           "target=%ux%u pixels=%u depth=Depth32Float_Stencil8 combined=1 load=clear_depth_stencil "
-           "stencil_mask=replace compare=Equal expected=left_green_blue_right_black exact_required=1\n",
-           kSceneStencilMrt, kVertexShader, kMrtShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm target=%ux%u pixels=%u "
-           "depth=Depth16Unorm depth_format_native=1 expected=bgra_191_64_255_255 "
-           "exact_required=1\n",
-           kSceneFailClosed, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s texture=linear format=RGBA8Unorm "
-           "target=%ux%u pixels=%u mrt=1 expected=sampled_texture exact_required=1\n",
-           kSceneTexturedQuad, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm sample_count=4 msaa=4x "
-           "resolve=RGBA8Unorm store=MultisampleResolve resolve_mode=native_4x_sample_split "
-           "target=%ux%u pixels=%u expected=resolved_solid exact_required=1\n",
-           kSceneMsaaResolve, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s passes=2 encoders=2 "
-           "pass1=offscreen_A pass2=textured_sample_A->B format=RGBA8Unorm target=%ux%u pixels=%u "
-           "expected=sampled_offscreen exact_required=1\n",
-           kSceneMultipass, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm iosurface=BGRA linear=1 "
-           "load=DontCare target=%ux%u pixels=%u shadow_diff_target=nonzero_color0_va "
-           "expected=iosurface_bgra_191_128_64_255 exact_required=1\n",
-           kSceneIosurfaceVbo, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm iosurface=BGRA linear=1 "
-           "load=Load texture=linear_sample target=%ux%u pixels=%u shadow_diff_seed=load_action "
-           "expected=iosurface_bgra_191_128_64_255 exact_required=1\n",
-           kSceneIosurfaceLoad, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s passes=1 pipeline_switches=1 state_switches=2 "
-           "format=RGBA8Unorm target=%ux%u pixels=%u draw0=opaque draw1=premul_alpha exact_required=1\n",
-           kSceneMultiPipeline, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s vertex_descriptor=1 layout=interleaved stride=16 "
-           "attrs=float3_pos+uchar4_normalized_color step=per_vertex step_rate=1 format=RGBA8Unorm "
-           "target=%ux%u pixels=%u expected=rgba_64_128_191_255 exact_required=1\n",
-           kSceneVertexDescriptor, kStageInShader, kPremulShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm target=%ux%u pixels=%u "
-           "depth=Depth16Unorm load=clear_depth_1.0 compare=Less write=yes depth_format_native=1 "
-           "expected=near_green_left_far_blue_right exact_required=1\n",
-           kSceneDepthD16, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt16+MTLIndexTypeUInt32 "
-           "base_vertex=1 scissor=left_green_right_blue format=RGBA8Unorm target=%ux%u pixels=%u "
-           "expected=left_green_right_blue exact_required=1\n",
-           kSceneIndexedU16U32, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s instance_count=3 base_instance=0 thirds=rgb "
-           "format=RGBA8Unorm target=%ux%u pixels=%u expected=red_green_blue_thirds exact_required=1\n",
-           kSceneInstanced, kInstancedShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s formats=BGRA8Unorm_sRGB+RGBA16Float mrt=2 "
-           "target=%ux%u pixels=%u expected=srgb_and_half_exact exact_required=1\n",
-           kSceneSrgbRgba16f, kVertexShader, kMrtShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s formats=R8Unorm+RG8Unorm mrt=2 "
-           "sample_srv=RGBA8Unorm target=%ux%u pixels=%u expected=r8_rg8_rt_and_srv_exact "
-           "exact_required=1\n",
-           kSceneR8Rg8, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s passes=2 encoders=2 same_command_buffer=1 "
-           "pass1=offscreen_RGBA16Float pass2=textured_sample_A->RGBA8 format=RGBA8Unorm target=%ux%u pixels=%u "
-           "expected=sampled_offscreen exact_required=1\n",
-           kSceneMultipassRtt, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm target=%ux%u pixels=%u "
-           "depth=Depth24Unorm_Stencil8 unsupported_depth_format=1 fail_closed_to_radv=1 "
-           "expected=bgra_191_64_255_255 exact_required=1\n",
-           kSceneFailClosedD24S8, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
-    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm sample_count=2 msaa=2x "
-           "resolve=RGBA8Unorm store=MultisampleResolve unsupported_msaa=1 fail_closed_to_radv=1 "
-           "target=%ux%u pixels=%u expected=resolved_solid exact_required=1\n",
-           kSceneFailClosedMsaa2x, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneVboTriangle,
+        "plan: scene=%s shader_vs=%s shader_fs=%s index=none format=RGBA8Unorm target=%ux%u "
+        "pixels=%u depth=none stencil=none mrt=1 expected=rgba_64_128_191_255 exact_required=1\n",
+        kSceneVboTriangle, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneIndexedQuad,
+        "plan: scene=%s variant=u16 shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt16 "
+        "format=RGBA8Unorm target=%ux%u pixels=%u depth=none stencil=none mrt=1 "
+        "expected=rgba_128_64_191_255 exact_required=1\n",
+        kSceneIndexedQuad, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneIndexedQuad,
+        "plan: scene=%s variant=u32 shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt32 "
+        "format=RGBA8Unorm target=%ux%u pixels=%u depth=none stencil=none mrt=1 "
+        "expected=rgba_128_64_191_255 exact_required=1\n",
+        kSceneIndexedQuad, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneDepthD32F,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm target=%ux%u pixels=%u "
+        "depth=Depth32Float load=clear_depth_1.0 compare=Less write=yes expected=near_green_left_far_blue_right "
+        "exact_required=1\n",
+        kSceneDepthD32F, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneStencilMrt,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm mrt=2 targets=2 "
+        "target=%ux%u pixels=%u depth=Depth32Float_Stencil8 combined=1 load=clear_depth_stencil "
+        "stencil_mask=replace compare=Equal expected=left_green_blue_right_black exact_required=1\n",
+        kSceneStencilMrt, kVertexShader, kMrtShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneFailClosed,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm target=%ux%u pixels=%u "
+        "depth=Depth16Unorm depth_format_native=1 expected=bgra_191_64_255_255 "
+        "exact_required=1\n",
+        kSceneFailClosed, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneTexturedQuad,
+        "plan: scene=%s shader_vs=%s shader_fs=%s texture=linear format=RGBA8Unorm "
+        "target=%ux%u pixels=%u mrt=1 expected=sampled_texture exact_required=1\n",
+        kSceneTexturedQuad, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    /* Wave 14C fix #1: GFX11 4x MSAA requires tiled addrlib geometry; native G2 fails closed to RADV. */
+    PROBE_PLAN_IF(kSceneMsaaResolve,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm sample_count=4 msaa=4x "
+        "resolve=RGBA8Unorm store=MultisampleResolve unsupported_msaa=1 fail_closed_to_radv=1 "
+        "target=%ux%u pixels=%u expected=resolved_solid exact_required=1\n",
+        kSceneMsaaResolve, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneMultipass,
+        "plan: scene=%s shader_vs=%s shader_fs=%s passes=2 encoders=2 "
+        "pass1=offscreen_A pass2=textured_sample_A->B format=RGBA8Unorm target=%ux%u pixels=%u "
+        "expected=sampled_offscreen exact_required=1\n",
+        kSceneMultipass, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneIosurfaceVbo,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm iosurface=BGRA linear=1 "
+        "load=DontCare target=%ux%u pixels=%u shadow_diff_target=nonzero_color0_va "
+        "expected=iosurface_bgra_191_128_64_255 exact_required=1\n",
+        kSceneIosurfaceVbo, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneIosurfaceLoad,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm iosurface=BGRA linear=1 "
+        "load=Load texture=linear_sample target=%ux%u pixels=%u shadow_diff_seed=load_action "
+        "expected=iosurface_bgra_191_128_64_255 exact_required=1\n",
+        kSceneIosurfaceLoad, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneMultiPipeline,
+        "plan: scene=%s shader_vs=%s shader_fs=%s passes=1 pipeline_switches=1 state_switches=2 "
+        "format=RGBA8Unorm target=%ux%u pixels=%u draw0=opaque draw1=premul_alpha exact_required=1\n",
+        kSceneMultiPipeline, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneVertexDescriptor,
+        "plan: scene=%s shader_vs=%s shader_fs=%s vertex_descriptor=1 layout=interleaved stride=16 "
+        "attrs=float3_pos+uchar4_normalized_color step=per_vertex step_rate=1 format=RGBA8Unorm "
+        "target=%ux%u pixels=%u expected=rgba_64_128_191_255 exact_required=1\n",
+        kSceneVertexDescriptor, kStageInShader, kPremulShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneDepthD16,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm target=%ux%u pixels=%u "
+        "depth=Depth16Unorm load=clear_depth_1.0 compare=Less write=yes depth_format_native=1 "
+        "expected=near_green_left_far_blue_right exact_required=1\n",
+        kSceneDepthD16, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneIndexedU16U32,
+        "plan: scene=%s shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt16+MTLIndexTypeUInt32 "
+        "base_vertex=1 scissor=left_green_right_blue format=RGBA8Unorm target=%ux%u pixels=%u "
+        "expected=left_green_right_blue exact_required=1\n",
+        kSceneIndexedU16U32, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneInstanced,
+        "plan: scene=%s shader_vs=%s shader_fs=%s instance_count=3 base_instance=0 thirds=rgb "
+        "format=RGBA8Unorm target=%ux%u pixels=%u expected=red_green_blue_thirds exact_required=1\n",
+        kSceneInstanced, kInstancedShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneSrgbRgba16f,
+        "plan: scene=%s shader_vs=%s shader_fs=%s formats=BGRA8Unorm_sRGB+RGBA16Float mrt=2 "
+        "target=%ux%u pixels=%u expected=srgb_and_half_exact exact_required=1\n",
+        kSceneSrgbRgba16f, kVertexShader, kMrtShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneR8Rg8,
+        "plan: scene=%s shader_vs=%s shader_fs=%s formats=R8Unorm+RG8Unorm mrt=2 "
+        "sample_srv=RGBA8Unorm target=%ux%u pixels=%u expected=r8_rg8_rt_and_srv_exact "
+        "exact_required=1\n",
+        kSceneR8Rg8, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneMultipassRtt,
+        "plan: scene=%s shader_vs=%s shader_fs=%s passes=2 encoders=2 same_command_buffer=1 "
+        "pass1=offscreen_RGBA16Float pass2=textured_sample_A->RGBA8 format=RGBA8Unorm target=%ux%u pixels=%u "
+        "expected=sampled_offscreen exact_required=1\n",
+        kSceneMultipassRtt, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneFailClosedD24S8,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm target=%ux%u pixels=%u "
+        "depth=Depth24Unorm_Stencil8 unsupported_depth_format=1 fail_closed_to_radv=1 "
+        "expected=bgra_191_64_255_255 exact_required=1\n",
+        kSceneFailClosedD24S8, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    PROBE_PLAN_IF(kSceneFailClosedMsaa2x,
+        "plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm sample_count=2 msaa=2x "
+        "resolve=RGBA8Unorm store=MultisampleResolve unsupported_msaa=1 fail_closed_to_radv=1 "
+        "target=%ux%u pixels=%u expected=resolved_solid exact_required=1\n",
+        kSceneFailClosedMsaa2x, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
            "NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe NVMTL_RENDER_G2=1 "
            "NVMTL_AIR_GRAPHICS_COMPILER=nir kill_switch=NVMTL_NO_NATIVE_RENDER=1 "
@@ -1610,6 +1779,72 @@ static int run_self_test(void)
         probe_air_nir_selected("10") == 0 && probe_air_nir_selected(NULL) == 0)
         passed++;
 
+    /* Wave 14C: --scene / --skip-scene filter metadata and selection semantics. */
+    {
+        uint32_t sum_checks = 0u, sum_gpu = 0u;
+        int all_named = 1;
+        for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
+            sum_checks += kProbeSceneMeta[i].checks;
+            sum_gpu += kProbeSceneMeta[i].gpu_calls;
+            if (!probe_scene_meta_find(kProbeSceneMeta[i].name)) all_named = 0;
+        }
+        checks++;
+        if (PROBE_SCENE_META_COUNT == 20u && sum_checks == 21u && sum_gpu == 23u && all_named)
+            passed++;
+
+        probe_scene_filter f;
+        probe_scene_filter_init(&f);
+        int sel_all = 1;
+        for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
+            if (!probe_scene_filter_run(&f, kProbeSceneMeta[i].name)) sel_all = 0;
+        }
+        checks++;
+        if (sel_all) passed++;
+
+        char err[160];
+        err[0] = '\0';
+        checks++;
+        if (probe_scene_filter_add_csv(&f, "vbo_triangle, instanced_draw", 0, err, sizeof err) == 0 &&
+            probe_scene_filter_run(&f, kSceneVboTriangle) &&
+            probe_scene_filter_run(&f, kSceneInstanced) &&
+            !probe_scene_filter_run(&f, kSceneMsaaResolve) &&
+            !probe_scene_filter_run(&f, kSceneR8Rg8))
+            passed++;
+
+        probe_scene_filter fskip;
+        probe_scene_filter_init(&fskip);
+        err[0] = '\0';
+        const int skip_ok = probe_scene_filter_add_csv(&fskip, "msaa4x_resolve", 1, err, sizeof err) == 0;
+        int skip_count = 0;
+        if (skip_ok) {
+            for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
+                skip_count += probe_scene_filter_run(&fskip, kProbeSceneMeta[i].name);
+            }
+        }
+        checks++;
+        if (skip_ok && skip_count == 19 && !probe_scene_filter_run(&fskip, kSceneMsaaResolve))
+            passed++;
+
+        /* --scene include + --skip-scene exclude: skip wins over include. */
+        err[0] = '\0';
+        const int combo_ok = probe_scene_filter_add_csv(&f, "instanced_draw", 1, err, sizeof err) == 0;
+        checks++;
+        if (combo_ok && probe_scene_filter_run(&f, kSceneVboTriangle) &&
+            !probe_scene_filter_run(&f, kSceneInstanced))
+            passed++;
+
+        probe_scene_filter fbad;
+        probe_scene_filter_init(&fbad);
+        err[0] = '\0';
+        const int bad_unknown = probe_scene_filter_add_csv(&fbad, "no_such_scene", 0, err, sizeof err) != 0;
+        err[0] = '\0';
+        const int bad_empty = probe_scene_filter_add_csv(&fbad, "vbo_triangle,", 0, err, sizeof err) != 0;
+        err[0] = '\0';
+        const int bad_csv_empty = probe_scene_filter_add_csv(&fbad, "", 0, err, sizeof err) != 0;
+        checks++;
+        if (bad_unknown && bad_empty && bad_csv_empty) passed++;
+    }
+
     /* Shader source contract self-check. */
     NSString *src = kProbeShaderSource;
     const char *required[] = {
@@ -2129,7 +2364,7 @@ static int run_scene_failclosed_msaa2x(id<MTLCommandQueue> queue,
     return verify_texture(resolve_tex, PROBE_SCENE_FAILCLOSED_MSAA2X, kSceneFailClosedMsaa2x, elapsed);
 }
 
-static int live_main(void)
+static int live_main(const probe_scene_filter *filter)
 {
     printf("metal_native_render_g2_probe: MODE=live gpu_calls=0 state=starting\n");
     print_env_summary();
@@ -2371,48 +2606,63 @@ static int live_main(void)
         return 4;
     }
 
-    const int rc1 = run_scene_vbo_triangle(queue, pso_solid_rgba, rt_a);
-    const int rc2a = run_scene_indexed_quad(queue, pso_solid_rgba, rt_b, 0);
-    const int rc2b = run_scene_indexed_quad(queue, pso_solid_rgba, rt_c, 1);
-    const int rc3 = run_scene_depth_d32f(queue, pso_solid_depth, rt_d, depth_a, ds_less_write);
-    const int rc4 = run_scene_stencil_mrt(queue, pso_mrt_bg, pso_mrt_depth, rt_e, rt_f, combo_a,
-                                          ds_bg, ds_stencil_mask, ds_stencil_test);
-    const int rc5 = run_scene_failclosed_d16_depth(queue, pso_solid_d16, rt_g, depth16_a, ds_d16_passthrough);
-    const int rc6 = run_scene_textured_quad(queue, pso_textured, probe_sampler, src_tex, rt_b);
-    const int rc7 = run_scene_msaa4x_resolve(queue, pso_msaa4, msaa_tex, rt_c);
-    const int rc8 = run_scene_multipass_two_pass(queue, pso_solid_rgba, pso_textured, probe_sampler, mp_a, mp_b);
-    const int rc9 = run_scene_iosurface_vbo(queue, pso_solid_bgra, ios_tex, ios_surf);
-    const int rc10 = run_scene_iosurface_load(queue, pso_textured_bgra, probe_sampler, src_tex,
-                                              ios_tex, ios_surf);
-    const int rc11 = run_scene_multi_pipeline_state(queue, pso_solid_rgba, pso_premul_rgba, rt_a);
-    const int rc12 = run_scene_vertex_descriptor_stage_in(queue, pso_stage_in, rt_d);
+    int scenes_run = 0, checks_run = 0, gpu_calls_run = 0, passed = 0, setup_failed = 0;
+#define PROBE_RUN_SCENE(scene_name, call_expr)                                     \
+    do {                                                                           \
+        if (probe_scene_filter_run(filter, (scene_name))) {                        \
+            const probe_scene_meta *m_ = probe_scene_meta_find(scene_name);        \
+            scenes_run++;                                                          \
+            checks_run += m_ ? (int)m_->checks : 1;                                \
+            gpu_calls_run += m_ ? (int)m_->gpu_calls : 1;                          \
+            const int rc_ = (call_expr);                                           \
+            if (rc_ == 0) passed++;                                                \
+            else if (rc_ == 4) setup_failed = 1;                                   \
+        }                                                                          \
+    } while (0)
+
+    PROBE_RUN_SCENE(kSceneVboTriangle, run_scene_vbo_triangle(queue, pso_solid_rgba, rt_a));
+    if (probe_scene_filter_run(filter, kSceneIndexedQuad)) {
+        const probe_scene_meta *m_ = probe_scene_meta_find(kSceneIndexedQuad);
+        scenes_run++;
+        checks_run += m_ ? (int)m_->checks : 2;
+        gpu_calls_run += m_ ? (int)m_->gpu_calls : 2;
+        const int rc2a = run_scene_indexed_quad(queue, pso_solid_rgba, rt_b, 0);
+        if (rc2a == 0) passed++; else if (rc2a == 4) setup_failed = 1;
+        const int rc2b = run_scene_indexed_quad(queue, pso_solid_rgba, rt_c, 1);
+        if (rc2b == 0) passed++; else if (rc2b == 4) setup_failed = 1;
+    }
+    PROBE_RUN_SCENE(kSceneDepthD32F, run_scene_depth_d32f(queue, pso_solid_depth, rt_d, depth_a, ds_less_write));
+    PROBE_RUN_SCENE(kSceneStencilMrt, run_scene_stencil_mrt(queue, pso_mrt_bg, pso_mrt_depth, rt_e, rt_f, combo_a,
+                                                            ds_bg, ds_stencil_mask, ds_stencil_test));
+    PROBE_RUN_SCENE(kSceneFailClosed, run_scene_failclosed_d16_depth(queue, pso_solid_d16, rt_g, depth16_a, ds_d16_passthrough));
+    PROBE_RUN_SCENE(kSceneTexturedQuad, run_scene_textured_quad(queue, pso_textured, probe_sampler, src_tex, rt_b));
+    PROBE_RUN_SCENE(kSceneMsaaResolve, run_scene_msaa4x_resolve(queue, pso_msaa4, msaa_tex, rt_c));
+    PROBE_RUN_SCENE(kSceneMultipass, run_scene_multipass_two_pass(queue, pso_solid_rgba, pso_textured, probe_sampler, mp_a, mp_b));
+    PROBE_RUN_SCENE(kSceneIosurfaceVbo, run_scene_iosurface_vbo(queue, pso_solid_bgra, ios_tex, ios_surf));
+    PROBE_RUN_SCENE(kSceneIosurfaceLoad, run_scene_iosurface_load(queue, pso_textured_bgra, probe_sampler, src_tex,
+                                                                  ios_tex, ios_surf));
+    PROBE_RUN_SCENE(kSceneMultiPipeline, run_scene_multi_pipeline_state(queue, pso_solid_rgba, pso_premul_rgba, rt_a));
+    PROBE_RUN_SCENE(kSceneVertexDescriptor, run_scene_vertex_descriptor_stage_in(queue, pso_stage_in, rt_d));
     /* Wave 14 W14-NM1 scenes. */
-    const int rc13 = run_scene_depth_d16_overlap(queue, pso_solid_d16_overlap, rt_m, depth16_b, ds_less_write);
-    const int rc14 = run_scene_indexed_u16_u32_draw(queue, pso_solid_rgba, rt_h);
-    const int rc15 = run_scene_instanced_draw(queue, pso_instanced, rt_i);
-    const int rc16 = run_scene_srgb_rgba16f(queue, pso_mrt_srgb_f16, srgb_tex, f16_tex);
-    const int rc17 = run_scene_r8_rg8_mask_sample(queue, pso_mrt_r8_rg8, pso_textured, probe_sampler);
-    const int rc18 = run_scene_multipass_rtt_same_cb(queue, pso_solid_f16, pso_textured, probe_sampler,
-                                                     mp_f16_tex, rt_j);
-    const int rc19 = run_scene_failclosed_depth24s8(queue, pso_solid_d24s8, rt_l, depth24s8_a,
-                                                    ds_d16_passthrough);
-    const int rc20 = run_scene_failclosed_msaa2x(queue, pso_msaa2, msaa2_tex, rt_k);
+    PROBE_RUN_SCENE(kSceneDepthD16, run_scene_depth_d16_overlap(queue, pso_solid_d16_overlap, rt_m, depth16_b, ds_less_write));
+    PROBE_RUN_SCENE(kSceneIndexedU16U32, run_scene_indexed_u16_u32_draw(queue, pso_solid_rgba, rt_h));
+    PROBE_RUN_SCENE(kSceneInstanced, run_scene_instanced_draw(queue, pso_instanced, rt_i));
+    PROBE_RUN_SCENE(kSceneSrgbRgba16f, run_scene_srgb_rgba16f(queue, pso_mrt_srgb_f16, srgb_tex, f16_tex));
+    PROBE_RUN_SCENE(kSceneR8Rg8, run_scene_r8_rg8_mask_sample(queue, pso_mrt_r8_rg8, pso_textured, probe_sampler));
+    PROBE_RUN_SCENE(kSceneMultipassRtt, run_scene_multipass_rtt_same_cb(queue, pso_solid_f16, pso_textured, probe_sampler,
+                                                                        mp_f16_tex, rt_j));
+    PROBE_RUN_SCENE(kSceneFailClosedD24S8, run_scene_failclosed_depth24s8(queue, pso_solid_d24s8, rt_l, depth24s8_a,
+                                                                          ds_d16_passthrough));
+    PROBE_RUN_SCENE(kSceneFailClosedMsaa2x, run_scene_failclosed_msaa2x(queue, pso_msaa2, msaa2_tex, rt_k));
+#undef PROBE_RUN_SCENE
 
     const double total_ms = now_ms() - total_t0;
     CFRelease(ios_surf);
-    const int rc_all[21] = {
-        rc1, rc2a, rc2b, rc3, rc4, rc5, rc6, rc7, rc8, rc9, rc10, rc11, rc12,
-        rc13, rc14, rc15, rc16, rc17, rc18, rc19, rc20
-    };
-    int passed = 0, setup_failed = 0;
-    for (int i = 0; i < 21; i++) {
-        if (rc_all[i] == 0) passed++;
-        if (rc_all[i] == 4) setup_failed = 1;
-    }
-    const int failed_checks = 21 - passed;
-    printf("summary: scenes=20 checks=21 passed=%d failed=%d pixels_each=%u target=%ux%u "
-           "elapsed_ms=%.3f gpu_calls=23\n",
-           passed, failed_checks, PROBE_PIXELS, PROBE_DIM, PROBE_DIM, total_ms);
+    const int failed_checks = checks_run - passed;
+    printf("summary: scenes=%d checks=%d passed=%d failed=%d pixels_each=%u target=%ux%u "
+           "elapsed_ms=%.3f gpu_calls=%d\n",
+           scenes_run, checks_run, passed, failed_checks, PROBE_PIXELS, PROBE_DIM, PROBE_DIM,
+           total_ms, gpu_calls_run);
     if (setup_failed) return 4;
     return failed_checks ? 1 : 0;
 }
@@ -2421,6 +2671,8 @@ int main(int argc, char **argv)
 {
     int want_help = 0, want_dry = 0, want_self = 0, want_validate = 0;
     int want_live = 0, ack_live = 0;
+    probe_scene_filter filter;
+    probe_scene_filter_init(&filter);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             want_help = 1;
@@ -2434,6 +2686,44 @@ int main(int argc, char **argv)
             want_live = 1;
         } else if (strcmp(argv[i], "--i-understand-live-gpu") == 0) {
             ack_live = 1;
+        } else if (strcmp(argv[i], "--scene") == 0 || strncmp(argv[i], "--scene=", 8) == 0) {
+            const char *val = NULL;
+            if (strncmp(argv[i], "--scene=", 8) == 0) {
+                val = argv[i] + 8;
+            } else if (i + 1 < argc) {
+                val = argv[++i];
+            }
+            if (!val) {
+                fprintf(stderr, "--scene requires a scene name\n");
+                print_usage(argv[0]);
+                return 2;
+            }
+            char ferr[160];
+            ferr[0] = '\0';
+            if (probe_scene_filter_add_csv(&filter, val, 0, ferr, sizeof ferr) != 0) {
+                fprintf(stderr, "invalid --scene: %s\n", ferr[0] ? ferr : val);
+                print_usage(argv[0]);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--skip-scene") == 0 || strncmp(argv[i], "--skip-scene=", 13) == 0) {
+            const char *val = NULL;
+            if (strncmp(argv[i], "--skip-scene=", 13) == 0) {
+                val = argv[i] + 13;
+            } else if (i + 1 < argc) {
+                val = argv[++i];
+            }
+            if (!val) {
+                fprintf(stderr, "--skip-scene requires a scene name\n");
+                print_usage(argv[0]);
+                return 2;
+            }
+            char ferr[160];
+            ferr[0] = '\0';
+            if (probe_scene_filter_add_csv(&filter, val, 1, ferr, sizeof ferr) != 0) {
+                fprintf(stderr, "invalid --skip-scene: %s\n", ferr[0] ? ferr : val);
+                print_usage(argv[0]);
+                return 2;
+            }
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             print_usage(argv[0]);
@@ -2454,7 +2744,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (want_dry) {
-        print_dry_run();
+        print_dry_run(&filter);
         return 0;
     }
     if (want_self) {
@@ -2470,6 +2760,6 @@ int main(int argc, char **argv)
     }
 
     @autoreleasepool {
-        return live_main();
+        return live_main(&filter);
     }
 }

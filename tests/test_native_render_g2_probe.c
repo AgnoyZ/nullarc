@@ -22,7 +22,7 @@
  *      including negative/corruption detection in `nvmtl_g2_probe_check_golden()`.
  *   4. Hardware BGRA8 readback vs software RGBA comparison & tolerance diagnostics in
  *      `nvmtl_g2_probe_compare_bgra_to_rgba()`.
- *   5. Fail-closed rejection gates: MSAA 4x, `SPI_PS_INPUT_ENA/ADDR = 0x0F00 / 0x1000 / 0x0880`,
+ *   5. Fail-closed rejection gates: MSAA 2x/4x, `SPI_PS_INPUT_ENA/ADDR = 0x0F00 / 0x1000 / 0x0880`,
  *      linear/256KB/misaligned DB targets, validator rejection of merged PWS+64-bit fence
  *      `RELEASE_MEM` and of GFX11 linear DB `SW_MODE=0`.
  *   6. Strict CLI safety gate (`--dry-run` default, `--suite`, `--scene`, `--live` without
@@ -520,10 +520,12 @@ static void test_scene_builder_and_pm4_validation(void)
         nvmtl_g2_probe_bundle b0;
         CHECK(nvmtl_g2_probe_build_scene(&spec, &vas, &b0) == 1, "Scene 1 builds for negative tests");
 
-        /* Unsupported MSAA 2x rejected fail-closed (4x is supported since Wave 7C / P10-3b). */
-        {
+        /* Unsupported MSAA 2x and 4x rejected fail-closed (Wave 14C: G2 is 1x SW_LINEAR only;
+         * GFX11 MSAA requires tiled addrlib geometry SW_64KB_R_X + SQ_RSRC_IMG_2D_MSAA). */
+        for (uint32_t sc = 2u; sc <= 4u; sc += 2u) {
             nvmtl_g2_pass_desc_t p = b0.pass;
-            p.sample_count = 2u;
+            p.sample_count = sc;
+            p.color_targets[0].sample_count = sc;
             nvmtl_g2_status_t st = NVMTL_G2_OK;
             uint32_t mask = 0u;
             size_t ndw = 1u;
@@ -531,7 +533,8 @@ static void test_scene_builder_and_pm4_validation(void)
                                                    &st, &mask, &ndw) == 1 &&
                   st == NVMTL_G2_ERR_INELIGIBLE && (mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u &&
                   ndw == 0u,
-                  "MSAA 2x rejected fail-closed with 0 PM4 dwords");
+                  sc == 2u ? "MSAA 2x rejected fail-closed with 0 PM4 dwords"
+                           : "MSAA 4x rejected fail-closed with 0 PM4 dwords");
         }
         /* SPI_PS_INPUT_ENA/ADDR invariant negatives: 0x0F00, 0x1000, 0x0880 (POS_W w/o PERSP). */
         static const uint32_t k_bad_ps_inputs[3] = { 0x00000F00u, 0x00001000u, 0x00000880u };

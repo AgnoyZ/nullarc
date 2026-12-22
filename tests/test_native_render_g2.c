@@ -575,14 +575,23 @@ static void test_fail_closed_rejections_and_validator(void)
     nvmtl_g2_draw_t d = make_base_3d_draw(1u, 1, NVMTL_G2_INDEX_UINT16);
     nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_D32F);
 
-    /* 6a. Unsupported MSAA = 2 rejected fail-closed with zero IB dwords written
-     * (4x is supported since Wave 7C / P10-3b). */
+    /* 6a. Unsupported MSAA (2x and 4x) rejected fail-closed with zero IB dwords written.
+     * Wave 14C fix #1: GFX11 MSAA requires a tiled addrlib surface (SW_64KB_R_X + 2D_MSAA T#);
+     * G2 is 1x SW_LINEAR only, so both 2x and 4x fail closed to RADV. */
     nvmtl_g2_pass_desc_t p_msaa = p;
     p_msaa.sample_count = 2u;
     nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
     CHECK(nvmtl_g2_emit_pass(&ib, &p_msaa, &elig) == NVMTL_G2_ERR_INELIGIBLE &&
           (elig.reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u && ib.ndw == 0u,
           "MSAA=2 rejected fail-closed with 0 dwords written");
+    nvmtl_g2_pass_desc_t p_msaa4 = p;
+    p_msaa4.sample_count = 4u;
+    p_msaa4.color_targets[0].sample_count = 4u;
+    p_msaa4.depth_target.sample_count = 4u;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_msaa4, &elig) == NVMTL_G2_ERR_INELIGIBLE &&
+          (elig.reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u && ib.ndw == 0u,
+          "MSAA=4 rejected fail-closed with 0 dwords written (GFX11 tiled MSAA required)");
 
     /* 6b. MRT = 5 rejected */
     nvmtl_g2_pass_desc_t p_mrt5 = p;
@@ -1270,28 +1279,54 @@ static void test_wave14_formats_depth16_and_resolve_pm4(void)
               "W14 Depth16Unorm 4x MSAA rejected fail-closed");
     }
 
-    /* 4x MSAA main pass + inter-pass barrier + 1x resolve continuation pass in one IB. */
+    /* Wave 14C fix #1: 4x MSAA (with or without resolve) is rejected fail-closed with 0 dwords.
+     * G2's linear SW_LINEAR color path cannot host GFX11's FMASK-free tiled MSAA surface. */
+    {
+        nvmtl_g2_draw_t md = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        nvmtl_g2_pass_desc_t mp4 = make_base_3d_pass(&md, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+        mp4.fence_va = 0ull;
+        mp4.fence_seq = 0ull;
+        mp4.sample_count = 4u;
+        mp4.color_targets[0].sample_count = 4u;
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        elig = nvmtl_g2_classify_pass(&mp4);
+        CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u &&
+              nvmtl_g2_emit_pass(&ib, &mp4, &elig) == NVMTL_G2_ERR_INELIGIBLE && ib.ndw == 0u,
+              "W14C 4x MSAA main pass rejected fail-closed with 0 dwords");
+        mp4.color_targets[0].has_resolve = 1;
+        mp4.color_targets[0].resolve_gpu_va = G2_TEST_RT1_VA;
+        mp4.color_targets[0].resolve_width = 64u;
+        mp4.color_targets[0].resolve_height = 64u;
+        mp4.color_targets[0].resolve_pitch_bytes = 256u;
+        mp4.color_targets[0].resolve_format = mp4.color_targets[0].format;
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
+        elig = nvmtl_g2_classify_pass(&mp4);
+        CHECK(!elig.eligible &&
+              (elig.reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u &&
+              (elig.reject_mask & NVMTL_G2_REJECT_RESOLVE) != 0u &&
+              nvmtl_g2_emit_pass(&ib, &mp4, &elig) == NVMTL_G2_ERR_INELIGIBLE && ib.ndw == 0u,
+              "W14C 4x MSAA resolve rejected fail-closed with 0 dwords (MSAA + RESOLVE bits)");
+    }
+
+    /* 1x pass + inter-pass barrier + 1x continuation pass in one IB (generic emitter primitives
+     * retained for future tiled-MSAA work; G2 runtime never emits 4x MSAA or a resolve suffix). */
     {
         nvmtl_g2_draw_t md = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
         nvmtl_g2_pass_desc_t mp = make_base_3d_pass(&md, 1u, NVMTL_G2_DEPTH_FMT_NONE);
         mp.fence_va = 0ull;
         mp.fence_seq = 0ull;
-        mp.sample_count = 4u;
-        mp.color_targets[0].sample_count = 4u;
-        mp.color_targets[0].has_resolve = 1;
-        mp.color_targets[0].resolve_gpu_va = G2_TEST_RT1_VA;
-        mp.color_targets[0].resolve_width = 64u;
-        mp.color_targets[0].resolve_height = 64u;
-        mp.color_targets[0].resolve_pitch_bytes = 256u;
-        mp.color_targets[0].resolve_format = mp.color_targets[0].format;
+        mp.sample_count = 1u;
+        mp.color_targets[0].sample_count = 1u;
+        mp.color_targets[0].has_resolve = 0;
 
         nvmtl_gfx11_ib_init(&ib, storage, sizeof(storage) / sizeof(storage[0]));
-        CHECK(nvmtl_g2_emit_pass(&ib, &mp, &elig) == NVMTL_G2_OK && elig.needs_msaa && elig.needs_resolve,
-              "W14 4x MSAA main pass emits with resolve metadata");
+        CHECK(nvmtl_g2_emit_pass(&ib, &mp, &elig) == NVMTL_G2_OK && elig.eligible &&
+              elig.sample_count == 1u && !elig.needs_msaa && !elig.needs_resolve,
+              "W14C 1x main pass emits before continuation barrier");
         const size_t main_ndw = ib.ndw;
 
         CHECK(nvmtl_g2_emit_interpass_barrier(&ib, 0, 64u, 64u) == NVMTL_G2_OK,
-              "W14 inter-pass barrier emits after 4x pass");
+              "W14C inter-pass barrier emits after 1x pass");
         /* Scan barrier packets: PWS release CB flush, full-invalidation ACQUIRE_MEM, cold reset. */
         int saw_barrier_rel = 0, saw_barrier_inv = 0;
         for (size_t i = main_ndw; i + 8u < ib.ndw; i++) {
@@ -1391,14 +1426,14 @@ static void test_wave14_formats_depth16_and_resolve_pm4(void)
         }
         CHECK(res_cc == 0, "W14 resolve continuation emits no second PKT3_CONTEXT_CONTROL");
 
-        /* Whole combined IB validates with exactly one CONTEXT_CONTROL and 4x -> 1x state. */
+        /* Whole combined IB validates with exactly one CONTEXT_CONTROL and 1x state on both draws. */
         nvmtl_g2_validate_info_t vinfo;
         const nvmtl_g2_status_t vst = nvmtl_g2_validate_ib_ex(ib.buf, ib.ndw, 0, 1, &vinfo);
-        if (vst != NVMTL_G2_OK) fprintf(stderr, "W14 combined validate: %s\n", vinfo.error_reason ? vinfo.error_reason : "?");
+        if (vst != NVMTL_G2_OK) fprintf(stderr, "W14C combined validate: %s\n", vinfo.error_reason ? vinfo.error_reason : "?");
         CHECK(vst == NVMTL_G2_OK && vinfo.draw_packet_count == 2u &&
-              vinfo.saw_msaa_4x == 1 && vinfo.saw_msaa_1x_state == 1 &&
+              vinfo.saw_msaa_4x == 0 && vinfo.saw_msaa_1x_state == 1 &&
               vinfo.sample_count == 1u && vinfo.saw_context_control == 1,
-              "W14 combined 4x main + barrier + 1x resolve IB passes core validator");
+              "W14C combined 1x main + barrier + 1x continuation IB passes core validator");
 
         /* Resolve draw uses CB0=resolve target, NUM_FRAGMENTS=0, USER_DATA_PS[0:1]=Set-0 table. */
         uint32_t last_cb0 = 0u, ps_ud0 = 0u, ps_ud1 = 0u;
@@ -1418,6 +1453,34 @@ static void test_wave14_formats_depth16_and_resolve_pm4(void)
               ps_ud0 == (uint32_t)(rp.set0_table_va & 0xFFFFFFFFull) &&
               ps_ud1 == (uint32_t)(rp.set0_table_va >> 32),
               "W14 resolve PS USER_DATA_PS[0:1] = resolve Set-0 T# table BDA");
+
+        /* Validator rejects any 4x MSAA state (defence-in-depth for the 1x-only G2 IB contract). */
+        {
+            uint32_t bad_ib[8192];
+            memcpy(bad_ib, ib.buf, ib.ndw * sizeof(uint32_t));
+            size_t dw = 0u;
+            CHECK(find_reg_value_dw(bad_ib, ib.ndw, NVMTL_R_028BE0_PA_SC_AA_CONFIG, &dw),
+                  "W14C found PA_SC_AA_CONFIG value dword");
+            bad_ib[dw] = 0x2020C002u; /* PA_SC_AA_CONFIG 4x MSAA */
+            nvmtl_g2_validate_info_t bvi;
+            CHECK(nvmtl_g2_validate_ib_ex(bad_ib, ib.ndw, 0, 1, &bvi) == NVMTL_G2_ERR_VALIDATE &&
+                  bvi.error_reason && strstr(bvi.error_reason, "4x MSAA") != NULL,
+                  "W14C validator rejects tampered 4x MSAA PA_SC_AA_CONFIG");
+            memcpy(bad_ib, ib.buf, ib.ndw * sizeof(uint32_t));
+            CHECK(find_reg_value_dw(bad_ib, ib.ndw, NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, &dw),
+                  "W14C found sample-loc value dword");
+            bad_ib[dw] = 0x622AE6AEu; /* standard 4x sample locations */
+            CHECK(nvmtl_g2_validate_ib_ex(bad_ib, ib.ndw, 0, 1, &bvi) == NVMTL_G2_ERR_VALIDATE &&
+                  bvi.error_reason && strstr(bvi.error_reason, "4x MSAA") != NULL,
+                  "W14C validator rejects tampered 4x MSAA sample locations");
+            memcpy(bad_ib, ib.buf, ib.ndw * sizeof(uint32_t));
+            CHECK(find_reg_value_dw(bad_ib, ib.ndw, NVMTL_G2_CB_COLOR_ATTRIB(0u), &dw),
+                  "W14C found CB_COLOR0_ATTRIB value dword");
+            bad_ib[dw] = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(2u);
+            CHECK(nvmtl_g2_validate_ib_ex(bad_ib, ib.ndw, 0, 1, &bvi) == NVMTL_G2_ERR_VALIDATE &&
+                  bvi.error_reason && strstr(bvi.error_reason, "NUM_FRAGMENTS") != NULL,
+                  "W14C validator rejects tampered 4x CB_COLOR0_ATTRIB.NUM_FRAGMENTS");
+        }
 
         /* Fail-closed resolve shape boundaries. */
         nvmtl_g2_pass_desc_t bad = rp;

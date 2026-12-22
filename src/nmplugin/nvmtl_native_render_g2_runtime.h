@@ -606,7 +606,8 @@ int nvmtl_g2_runtime_capture_surface_usage(const nvmtl_g2_runtime_capture *cap,
                                            nvmtl_g2_runtime_surface_usage *out);
 
 /* Inspect color attachment 0 geometry/load-action and redirect its VMID-B VA onto an isolated
- * shadow-diff render target BO (only succeeds when color0 already has a valid nonzero VMID-B VA). */
+ * shadow-diff render target BO (only succeeds when color0 already has a valid nonzero VMID-B VA,
+ * is a 1x non-resolve target, and the shadow BO is at least pitch * height bytes). */
 int nvmtl_g2_runtime_capture_color0_info(const nvmtl_g2_runtime_capture *cap,
                                          uint32_t *width_out,
                                          uint32_t *height_out,
@@ -615,8 +616,11 @@ int nvmtl_g2_runtime_capture_color0_info(const nvmtl_g2_runtime_capture *cap,
                                          uint32_t *load_action_out,
                                          uint64_t *gpu_va_out,
                                          void **native_buf_out);
+int nvmtl_g2_runtime_capture_color0_shadow_span(const nvmtl_g2_runtime_capture *cap,
+                                                uint64_t *span_out);
 int nvmtl_g2_runtime_capture_override_color0_va(nvmtl_g2_runtime_capture *cap,
-                                                uint64_t shadow_gpu_va);
+                                                uint64_t shadow_gpu_va,
+                                                uint64_t shadow_bytes);
 
 /* ---- GFX11 G2 Invariant Validator ------------------------------------------------------------------------------- */
 

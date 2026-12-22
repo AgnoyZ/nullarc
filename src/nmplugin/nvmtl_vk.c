@@ -13231,8 +13231,11 @@ nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_g2_shadow_diff_start(nvmtl_
         nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT);
         return NULL;
     }
-    const uint64_t span = (uint64_t)pitch * (uint64_t)h;
-    if (span == 0ull || span > (uint64_t)SIZE_MAX) {
+    /* Wave 14C fix #1: the shadow BO must cover the full native color0 span and the target must be
+     * a 1x non-resolve surface. MSAA / resolve targets are refused before any BO allocation or
+     * native submission (a 16 KiB shadow BO for a 4x MSAA target left sample planes unmapped). */
+    uint64_t span = 0ull;
+    if (nvmtl_g2_runtime_capture_color0_shadow_span(cap, &span) != 0 || span > (uint64_t)SIZE_MAX) {
         nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
         return NULL;
     }
@@ -13241,7 +13244,7 @@ nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_g2_shadow_diff_start(nvmtl_
         NVMTL_G1_DIFF_BACKEND_G2, w, h, pitch, (size_t)span, dfmt, seed, initial_ref_bytes);
     if (!s) return NULL;
 
-    if (nvmtl_g2_runtime_capture_override_color0_va(cap, s->shadow_gpu_va) != 0) {
+    if (nvmtl_g2_runtime_capture_override_color0_va(cap, s->shadow_gpu_va, (uint64_t)s->buf_bytes) != 0) {
         nvmtl_vk_shadow_diff_session_free(s);
         nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM);
         return NULL;
