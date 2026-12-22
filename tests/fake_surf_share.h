@@ -47,7 +47,7 @@ public:
         capable_.store(helloCapable_);
         return true;
     }
-    void close() override { opened_ = false; }
+    void close() override;
     bool capable() const override { return capable_.load(); }
     bool call(const phxn_surf_share &in, phxn_surf_share *out) override;
 
@@ -58,6 +58,9 @@ public:
     int readyCalls() const { return readyCalls_; }
     int opens() const { return opens_; }
     int renegotiates() const { return renegotiates_; }
+    int releaseCalls() const { return releaseCalls_; }
+    int invalidReleases() const { return invalidReleases_; }
+    size_t liveBoCount() const { return bos_.size(); }
     void setRenegotiateHook(std::function<void()> hook) { renegotiateHook_ = std::move(hook); }
     // Change what the connection's LAST Hello said (an already-answered capability), and what the next one says.
     void setCapable(bool c) { capable_.store(c); helloCapable_ = c; }
@@ -108,6 +111,8 @@ private:
     int readyCalls_ = 0;
     int opens_ = 0;
     int renegotiates_ = 0;
+    int releaseCalls_ = 0;
+    int invalidReleases_ = 0;
     std::function<void()> renegotiateHook_;
     std::map<uint32_t, Bo> bos_;
     std::vector<Ticket> tickets_;
@@ -119,6 +124,7 @@ public:
     struct Entry {
         uint32_t surfaceID = 0, plane = 0, perm = 0;
         uint64_t ownerConn = 0, cookie = 0;
+        uint32_t liveRefs = 0;
         phxn_surf_share layout{};
     };
 
@@ -129,6 +135,14 @@ public:
     }
     void setGate(bool g) { gate_ = g; }
     bool gate() const { return gate_; }
+    // Opt-in capacity enforcement mirroring phx::mm::kShareMaxEntries (0 = unbounded, historical default).
+    void setMaxLiveEntries(size_t cap) { maxLiveEntries_ = cap; }
+    size_t maxLiveEntries() const { return maxLiveEntries_; }
+    size_t liveEntryCount() const {
+        size_t n = 0;
+        for (const auto &kv : entries_) if (kv.second.liveRefs > 0) n++;
+        return n;
+    }
 
     // Per-entry state read by the tests.
     uint32_t versionState(uint32_t surfaceID, uint32_t plane, uint64_t seq) const {
@@ -146,9 +160,18 @@ public:
         e.perm = in.flags;
         e.ownerConn = idOf(conn);
         e.cookie = ++lastCookie_;
+        e.liveRefs = 1;
         e.layout = in;
         entries_[e.cookie] = e;
         return e.cookie;
+    }
+    void retainEntry(uint64_t cookie) {
+        auto it = entries_.find(cookie);
+        if (it != entries_.end()) it->second.liveRefs++;
+    }
+    void releaseEntry(uint64_t cookie) {
+        auto it = entries_.find(cookie);
+        if (it != entries_.end() && it->second.liveRefs > 0) it->second.liveRefs--;
     }
     const Entry *entry(uint64_t cookie) const {
         auto it = entries_.find(cookie);
@@ -178,6 +201,7 @@ public:
 
 private:
     bool gate_ = true;
+    size_t maxLiveEntries_ = 0;
     uint64_t lastCookie_ = 0x5000;
     std::map<uint64_t, Entry> entries_;
     std::map<uint64_t, uint32_t> versions_;
@@ -193,6 +217,14 @@ inline FakeSurfShareTransport::FakeSurfShareTransport(FakeSurfShareWorld *world,
     // makes a test catch the mistake of using one connection's handle on another, which would still "work" if
     // every connection counted from 1.
     lastBo_ = world_ ? static_cast<uint32_t>(world_->connCount()) * 1000u : 0u;
+}
+
+inline void FakeSurfShareTransport::close() {
+    opened_ = false;
+    if (world_) {
+        for (const auto &kv : bos_) world_->releaseEntry(kv.second.cookie);
+    }
+    bos_.clear();
 }
 
 inline uint64_t FakeSurfShareTransport::submit(uint32_t surfaceID, uint32_t plane, bool wrote, uint32_t vmid) {
@@ -226,6 +258,16 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
             for (unsigned i = 0; i < 4; i++) r.reserved[i] = exportFail_[i];
             break;
         }
+        if (world_->maxLiveEntries() && world_->liveEntryCount() >= world_->maxLiveEntries()) {
+            const uint32_t live = static_cast<uint32_t>(world_->liveEntryCount());
+            const uint32_t cap = static_cast<uint32_t>(world_->maxLiveEntries());
+            r.status = kNoResources;
+            r.reserved[0] = 1;
+            r.reserved[1] = live;
+            r.reserved[2] = cap;
+            r.reserved[3] = live;
+            break;
+        }
         if (exportHook_) exportHook_();
         r.cookie = world_->addEntry(this, in);
         r.bo_handle = ++lastBo_;
@@ -245,6 +287,7 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
             break;
         r.bo_handle = ++lastBo_;
         bos_[r.bo_handle] = Bo{in.cookie, in.flags};
+        world_->retainEntry(in.cookie);
         r.pitch = e->layout.pitch;
         r.length = e->layout.length;
         r.offset = e->layout.offset;
@@ -255,8 +298,13 @@ inline bool FakeSurfShareTransport::call(const phxn_surf_share &in, phxn_surf_sh
         break;
     }
     case PHXN_SS_OP_RELEASE: {
+        releaseCalls_++;
         auto it = bos_.find(in.bo_handle);
-        if (it == bos_.end()) break;
+        if (it == bos_.end()) {
+            invalidReleases_++;
+            break;
+        }
+        world_->releaseEntry(it->second.cookie);
         bos_.erase(it);
         r.status = kOk;
         break;

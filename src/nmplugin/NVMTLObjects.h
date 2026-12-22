@@ -69,6 +69,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   uint64_t _ssBindEpoch;    /* registration epoch whose upgrade installed the live grant (last SUCCESS, 0 = none) */
   uint64_t _ssAttemptEpoch; /* registration epoch of the last failed upgrade attempt (one-retry-per-epoch gate) */
   uint64_t _ssGrantGen;     /* binding-table generation at which _hostBuf.sharedGrant was last verified live */
+  BOOL _ssWantShare;        /* Wave 11 (W11-NM1): promoted on demand (nvmtl_surf_dirty, G1/G2/present, writable alias) */
   uint64_t _iGen;           /* bumped when the root backing image is swapped in place; views track it via _viewGen */
   uint64_t _viewGen;        /* root _iGen this view's handles were built against (views/aliases only) */
   NSMutableArray *_retiredBackings;   /* NVMTLRetiredBacking objects freed when this root dies (zero UAF for in-flight CBs) */

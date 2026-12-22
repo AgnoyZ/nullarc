@@ -112,9 +112,57 @@ int nvmtl_surf_share_grant(uint32_t surfaceID, nvmtl_ss_grant *out);
  * is still G (no binding changed underneath it). */
 uint64_t nvmtl_surf_share_bindings_gen(void);
 
+/* Live binding count in this process's current registration (lock-free approximate snapshot for proactive
+ * keep-table reclamation under burst churn; authoritative checks still happen under g_ss_lock). */
+unsigned nvmtl_surf_share_live_count(void);
+
+/* Wave 11 (W11-NM1 / Item 235): process-level and surface-usage eligibility policy for selector-23 SurfaceShare.
+ *
+ * The kernel SurfaceShare registry is a single device-wide 64-entry table shared across all processes.
+ * /Library/GPUBundles/nvmtl/nvrm610.conf sets NVMTL_PHX_SURFSHARE=1 globally so WindowServer can publish
+ * direct-scanout swapchains to PhxAccel DCN. Ordinary desktop apps that merely inherit NVMTL_PHX_SURFSHARE=1
+ * from global nvrm610.conf never import via PHXN_SS_OP_IMPORT and never publish ARM/COMPOSITE; keeping them on
+ * selector-21 Host BO (zero-copy VK_EXT_external_memory_host) eliminates ~30-60 unused global SurfaceShare slots
+ * without affecting WindowServer scanout or native-render/present/bus opt-in workloads. */
+typedef struct {
+    const char *env_surfshare;     /* getenv("NVMTL_PHX_SURFSHARE") */
+    const char *progname;          /* getprogname() */
+    int from_conf_default;         /* 1 iff NVMTLObjects.m loaded NVMTL_PHX_SURFSHARE from global nvrm610.conf */
+    int native_optin;              /* 1 iff native render G1/G2, native present, or unified native bus opted in */
+    int explicit_evidence;         /* 1 iff NVMTL_PHX_SS_EVIDENCE=1 explicitly opted in */
+} nvmtl_ss_proc_policy_input;
+
+int nvmtl_surf_share_process_eligible(const nvmtl_ss_proc_policy_input *in);
+
+/* Called only by NVMTLObjects.m's nvmtl_conf_knobs() constructor when NVMTL_PHX_SURFSHARE was injected from
+ * /Library/GPUBundles/nvmtl/nvrm610.conf (as opposed to an explicit process environment override). */
+void nvmtl_surf_share_note_conf_default(int from_conf);
+
+/* Surface-usage eligibility: Metal MTLTextureUsage bitmask values are Unknown=0, ShaderRead=1, ShaderWrite=2,
+ * RenderTarget=4, PixelFormatView=16. Explicit read-only sampled surfaces (usage != 0 with neither ShaderWrite
+ * nor RenderTarget, and !fbo && !drawable && !want_share) stay zero-copy Host BO via VK_EXT_external_memory_host
+ * without consuming a global SurfaceShare slot. Writable/render-target/drawable/Unknown surfaces and surfaces
+ * promoted on demand (nvmtl_surf_dirty, G1/G2 native render, or writable W9-WS aliases) bind selector-23. */
+static inline int nvmtl_surf_share_usage_eligible(uint32_t usage, int fbo, int drawable, int want_share)
+{
+    if (want_share || fbo || drawable) return 1;
+    if (usage == 0u) return 1; /* MTLTextureUsageUnknown */
+    return (usage & (2u | 4u)) != 0u ? 1 : 0; /* ShaderWrite | RenderTarget */
+}
+
 /* Returns the selector-23 share cookie for a live exported `surfaceID` on the current registration, or -1.
  * Used exclusively in-process to pair an exported IOSurface with a borrowed VMID-B selector-23 IMPORT. */
 int nvmtl_surf_share_cookie(uint32_t surfaceID, uint64_t *cookieOut);
+
+/* Acquire a direct refcounted grant on a live bound surface (used by the VRAM backing path, which does not run
+ * through the RADV host-import nomination seam). Increments the binding's wrapper refcount so
+ * nvmtl_surf_share_retire_grant() releases the kernel slot cleanly on texture dealloc without double-release. */
+int nvmtl_surf_share_acquire_direct_grant(uint32_t surfaceID, nvmtl_ss_grant *grantOut);
+
+/* Release a live binding for `surfaceID` ONLY IF its wrapper refcount is 0 (no live Host/VRAM buffer owns it).
+ * Used when an export was made ahead of an import/upgrade that then failed or fell back to owns == 0: frees the
+ * unclaimed kernel SurfaceShare slot immediately while never disturbing another live owner (refs > 0). */
+int nvmtl_surf_share_release_if_unowned(uint32_t surfaceID);
 
 /* Pair one host-import attempt with the canonical grant: publishes a nomination carrying (handle, connection,
  * epoch) to the paired RADV. Returns 0 and sets *tokenOut; -1 when the RADV has no nomination ABI, the grant is not

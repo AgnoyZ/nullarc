@@ -77,7 +77,7 @@ uint64_t nvmtl_surf_share_bindings_gen(void)
 
 /* call counters (the cases assert on them) */
 static int g_import_calls, g_alias_calls, g_view_create_calls, g_view_swz_calls;
-static int g_img_destroy, g_buf_destroy, g_view_destroy;
+static int g_img_destroy, g_buf_destroy, g_view_destroy, g_unowned_release_calls;
 
 uint64_t nvmtl_ss_epoch(void) { return g_epoch; }
 int nvmtl_surf_share_on(void) { return g_share_on; }
@@ -108,6 +108,15 @@ int nvmtl_surf_share_grant(uint32_t surfaceID, nvmtl_ss_grant *out)
     if (out) memset(out, 0, sizeof *out);
     if (!out || !g_grant_live || !g_live_grant.bo || g_live_grant.surfaceID != surfaceID) return -1;
     *out = g_live_grant;
+    return 0;
+}
+int nvmtl_surf_share_release_if_unowned(uint32_t surfaceID)
+{
+    if (!surfaceID || !g_grant_live || !g_live_grant.bo || g_live_grant.surfaceID != surfaceID) return -1;
+    g_unowned_release_calls++;
+    memset(&g_live_grant, 0, sizeof g_live_grant);
+    g_grant_live = 0;
+    __atomic_fetch_add(&g_bind_gen, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
@@ -219,6 +228,9 @@ static _Atomic int g_alive;
     uint64_t _ssBindEpoch;
     uint64_t _ssAttemptEpoch;
     uint64_t _ssGrantGen;
+    BOOL _ssWantShare;
+    BOOL _ownDesc, _fbo, _drawable;
+    NSUInteger _usage;
     uint64_t _iGen;
     uint64_t _viewGen;
     uint32_t _plane;

@@ -104,6 +104,9 @@ STRIPPED_ENV_VARS: Tuple[str, ...] = (
     "NVMTL_NATIVE_BUS_TAKEOVER",
     "NVMTL_NATIVE_BUS_PRESENT",
     "NVMTL_PHX_SURFSHARE",
+    "NVMTL_PHX_SS_EVIDENCE",
+    "NVMTL_PHX_SS_SAMPLE_MS",
+    "NVMTL_CONF_SET",
     "RADV_PERFTEST",
     "PHX_VCN_ZEROCOPY_OUT",
 )
@@ -213,6 +216,7 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "test-nmplugin-surface-key",
                 "test-nmplugin-surface-epoch",
                 "test-nmplugin-surfshare",
+                "test-nmplugin-surfshare-lifecycle",
                 "test-nmplugin-surface-commit-wait",
                 "test-nmplugin-render-surface-clear",
                 "test-nmplugin-render-pass-integrity",
