@@ -14,6 +14,7 @@
 #include "nvmtl_native_metal_bus.h"
 #include "nvmtl_native_phx_transport.h"
 #include "nvmtl_native_device.h"
+#include "nvmtl_native_blit.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +36,15 @@ static int g_failures = 0;
 /* ---- Compact fake PhxBringup ('N48N') user client ---------------------------------------------- */
 
 #define FAKE_MAX_BO 64u
+#define FAKE_MAX_MAPS 256u
+
+typedef struct {
+    uint64_t va;
+    uint64_t size;
+    uint32_t handle;
+    uint32_t flags;
+    int      live;
+} fake_va_map;
 
 typedef struct {
     int open;
@@ -55,6 +65,16 @@ typedef struct {
     int fail_open;
     int fail_hello;
     int fail_submit;
+
+    /* W12-NM1: latest PHXN_SEL_SUBMIT descriptor + VA map snapshot for IB contract checks. */
+    fake_va_map maps[FAKE_MAX_MAPS];
+    uint32_t n_maps;
+    uint64_t last_submit_va;
+    uint64_t last_submit_bytes;
+    uint32_t last_submit_ip;
+    uint32_t last_submit_ctx;
+    uint64_t last_submit_seq;
+    int      last_submit_valid;
 } fake_kext;
 
 static int fake_open_service(void *ctx, uint32_t uc_type, uint64_t *out_conn)
@@ -197,13 +217,45 @@ static int fake_call_method(void *ctx, uint64_t conn, uint32_t selector, nvmtl_p
         if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
             if (k->gemva_min_va == 0ull || v->va_address < k->gemva_min_va) k->gemva_min_va = v->va_address;
             if (v->va_address > k->gemva_max_va) k->gemva_max_va = v->va_address;
+            if (k->n_maps < FAKE_MAX_MAPS) {
+                fake_va_map *m = &k->maps[k->n_maps++];
+                m->va = v->va_address;
+                m->size = v->map_size;
+                m->handle = v->handle;
+                m->flags = v->flags;
+                m->live = 1;
+            }
+        } else {
+            for (uint32_t mi = 0u; mi < k->n_maps; mi++) {
+                if (k->maps[mi].live && k->maps[mi].handle == v->handle &&
+                    k->maps[mi].va == (v->va_address & ((1ull << 48) - 1ull))) {
+                    k->maps[mi].live = 0;
+                    break;
+                }
+            }
         }
         return 0;
     }
     case PHXN_SEL_SUBMIT: {
         k->submit_calls++;
         if (k->fail_submit) return NVMTL_PHX_IO_ERROR;
+        if (c->struct_in_size >= sizeof(struct phxn_cs_in) + sizeof(struct phxn_cs_ib)) {
+            const uint8_t *raw = (const uint8_t *)c->struct_in;
+            struct phxn_cs_in h;
+            struct phxn_cs_ib ib;
+            memcpy(&h, raw, sizeof h);
+            memcpy(&ib, raw + sizeof h, sizeof ib);
+            if (h.abi == PHXN_ABI_VERSION && h.num_ibs == 1u &&
+                sizeof(h) + (size_t)h.num_ibs * sizeof(ib) == c->struct_in_size) {
+                k->last_submit_ctx = h.ctx_id;
+                k->last_submit_ip = ib.ip_type;
+                k->last_submit_va = ib.va_start;
+                k->last_submit_bytes = ib.ib_bytes;
+                k->last_submit_valid = 1;
+            }
+        }
         k->emitted++;
+        k->last_submit_seq = k->emitted;
         if (c->scalar_out && c->scalar_out_capacity >= 1u) {
             c->scalar_out[0] = k->emitted;
             if (c->scalar_out_count) *c->scalar_out_count = 1u;
@@ -283,6 +335,27 @@ static void fake_init(fake_kext *k, nvmtl_phx_iokit_ops *out_ops)
     out_ops->monotonic_time_ns = fake_monotonic_time_ns;
     out_ops->sleep_ns = fake_sleep_ns;
     out_ops->ctx = k;
+}
+
+static const fake_va_map *fake_find_map(const fake_kext *k, uint64_t va, uint64_t *avail)
+{
+    for (uint32_t i = 0u; i < k->n_maps; i++) {
+        const fake_va_map *m = &k->maps[i];
+        if (!m->live || va < m->va) continue;
+        if (va - m->va >= m->size) continue;
+        if (avail) *avail = m->size - (va - m->va);
+        return m;
+    }
+    return NULL;
+}
+
+static const uint8_t *fake_va_ptr(const fake_kext *k, uint64_t va, uint64_t *avail)
+{
+    uint64_t av = 0ull;
+    const fake_va_map *m = fake_find_map(k, va, &av);
+    if (!m || m->handle >= FAKE_MAX_BO || !k->bo_live[m->handle] || !k->bo_map[m->handle]) return NULL;
+    if (avail) *avail = av;
+    return (const uint8_t *)k->bo_map[m->handle] + (size_t)(va - m->va);
 }
 
 /* ---- Test cases ------------------------------------------------------------------------------- */
@@ -742,6 +815,246 @@ static void test_vmidb_shared_requires_connection(void)
     restore_env();
 }
 
+/* W12-NM1: the probe's exact blit/sync geometry (16x16 RGBA8, 256-byte row pitch, 8192-byte
+ * buffers, padded buffer bytesPerRow=256) must reach PHXN_SEL_SUBMIT as a pure verified CP-DMA
+ * packet stream: PKT3_DMA_DATA rows + CS_PARTIAL_FLUSH/ACQUIRE_MEM barrier pairs + the proven
+ * EOP RELEASE_MEM, with ZERO SET_SH_REG / DISPATCH_DIRECT compute-plan packets. */
+typedef struct {
+    uint32_t dma, fill, copy, event_write, acquire, release, wait64, setsh, disp, other;
+    uint32_t raw_wait_dma;
+} ib_contract_counts;
+
+static int walk_contract_ib(const uint32_t *ib, size_t dwords, ib_contract_counts *c)
+{
+    memset(c, 0, sizeof(*c));
+    size_t pos = 0u;
+    while (pos < dwords) {
+        const uint32_t h = ib[pos];
+        if (((h >> 30) & 3u) != 3u) return 0;
+        const uint32_t op = (h >> 8) & 0xFFu;
+        const uint32_t payload = ((h >> 16) & 0x3FFFu) + 1u;
+        const size_t pkt = 1u + (size_t)payload;
+        if (pos + pkt > dwords) return 0;
+        switch (op) {
+        case NVMTL_NBLIT_PKT3_OP_DMA_DATA:
+            c->dma++;
+            if (payload == 6u) {
+                if (ib[pos + 1u] == NVMTL_NBLIT_DMA_W1_MEC_FILL_L2) c->fill++;
+                else if (ib[pos + 1u] == NVMTL_NBLIT_DMA_W1_MEC_COPY_L2) c->copy++;
+                if (ib[pos + 6u] & NVMTL_NBLIT_DMA_W6_RAW_WAIT_BIT) c->raw_wait_dma++;
+            }
+            break;
+        case NVMTL_NBLIT_PKT3_OP_EVENT_WRITE: c->event_write++; break;
+        case NVMTL_NBLIT_PKT3_OP_ACQUIRE_MEM: c->acquire++; break;
+        case NVMTL_NBLIT_PKT3_OP_RELEASE_MEM: c->release++; break;
+        case NVMTL_NBLIT_PKT3_OP_SET_SH_REG: c->setsh++; break;
+        case NVMTL_NBLIT_PKT3_OP_DISPATCH_DIRECT: c->disp++; break;
+        case 0x93u: c->wait64++; break;
+        default: c->other++; break;
+        }
+        pos += pkt;
+    }
+    return pos == dwords;
+}
+
+static void test_vmidb_shared_probe_blit_contract(void)
+{
+    restore_env();
+    setenv("NVMTL_BACKEND", "native", 1);
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    setenv("NVMTL_NATIVE_BUS_LOG", "0", 1);
+
+    fake_kext fk;
+    nvmtl_phx_iokit_ops ops;
+    fake_init(&fk, &ops);
+    fk.open = 1;
+    fk.conn = 0x564D4944ull;
+    fk.live_ctxs = 1; /* pre-existing ctx_[1] on g_native_phxn */
+
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(
+              NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT, fk.conn, 0, 0ull,
+              &ops, sizeof(ops)) == NVMTL_NATIVE_BUS_OBJC_STATUS_OK);
+
+    nvmtl_native_bus_objc_decision dec;
+    const uint64_t src_va = 0x0000000200000000ull;
+    const uint64_t dst_va = 0x0000000200010000ull;
+    const uint64_t tex_src_va = 0x0000000200020000ull;
+    const uint64_t tex_dst_va = 0x0000000200030000ull;
+    const uint64_t tex_two_va = 0x0000000200040000ull;
+
+    nvmtl_native_bus_objc_blit_texture tex_src, tex_dst, tex_two;
+    memset(&tex_src, 0, sizeof tex_src);
+    tex_src.gpu_va = tex_src_va; tex_src.size_bytes = 8192u;
+    tex_src.width = 16u; tex_src.height = 16u; tex_src.depth = 1u;
+    tex_src.array_length = 1u; tex_src.mip_levels = 1u; tex_src.sample_count = 1u;
+    tex_src.sw_mode = NVMTL_NATIVE_BUS_OBJC_BLIT_SW_MODE_LINEAR;
+    tex_src.bytes_per_row = 256u; tex_src.bytes_per_image = 0u;
+    tex_src.format = NVMTL_NATIVE_BUS_OBJC_BLIT_FMT_RGBA8_UNORM;
+    tex_src.type = NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_TYPE_2D;
+    tex_dst = tex_src; tex_dst.gpu_va = tex_dst_va;
+    tex_two = tex_src; tex_two.gpu_va = tex_two_va;
+
+    /* cb1: exact probe operation sequence (fill, copy, b2t, t2b, t2t, sync x2, signal event). */
+    void *tok1 = (void *)(uintptr_t)0x8101;
+    void *tok_ev = (void *)(uintptr_t)0x8102;
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill(tok1, dst_va, 8192u, 0u, 8192u, 0xA5u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_copy(tok1, src_va, 8192u, 0u, dst_va, 8192u, 0u, 8192u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_b2t(tok1, src_va, 8192u, 0u, 256u, 4096u,
+                                                &tex_src, 0u, 0u, 0u, 0u, 0u, 16u, 16u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_t2b(tok1, &tex_src, 0u, 0u, 0u, 0u, 0u,
+                                                16u, 16u, 1u, dst_va, 8192u, 0u, 256u, 4096u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_t2t(tok1, &tex_src, 0u, 0u, 0u, 0u, 0u,
+                                                &tex_dst, 0u, 0u, 0u, 0u, 0u, 16u, 16u, 1u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_sync_resource(tok1, dst_va, 8192u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_sync_resource(tok1, tex_src_va, 8192u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_event_signal(tok1, tok_ev, 1ull, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+
+    phx_bridge_takeover_ctx ctx1;
+    memset(&ctx1, 0, sizeof(ctx1));
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok1, phx_bridge_takeover_done, &ctx1) == 1);
+    for (int i = 0; i < 500 && !__atomic_load_n(&ctx1.done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 2000000L };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&ctx1.done, __ATOMIC_ACQUIRE) == 1 && ctx1.status == 0 && ctx1.seq != 0ull);
+    CHECK(fk.last_submit_valid == 1 && fk.last_submit_ip == PHX_AMDGPU_HW_IP_COMPUTE);
+    CHECK(fk.last_submit_ctx == 2u || fk.last_submit_ctx == 3u);
+    CHECK(fk.last_submit_va != 0ull && (fk.last_submit_va & 3ull) == 0ull);
+    CHECK(fk.last_submit_bytes >= 4ull && (fk.last_submit_bytes & 3ull) == 0ull);
+    uint64_t ib_avail = 0ull;
+    const fake_va_map *ib_map = fake_find_map(&fk, fk.last_submit_va, &ib_avail);
+    CHECK(ib_map != NULL && ib_map->flags == (PHX_AMDGPU_VM_PAGE_READABLE | PHX_AMDGPU_VM_PAGE_WRITEABLE |
+                                             PHX_AMDGPU_VM_PAGE_EXECUTABLE) &&
+          ib_avail >= fk.last_submit_bytes);
+    const uint8_t *ib_bytes = fake_va_ptr(&fk, fk.last_submit_va, NULL);
+    CHECK(ib_bytes != NULL);
+    if (ib_bytes) {
+        const uint32_t *ib = (const uint32_t *)(const void *)ib_bytes;
+        const size_t ndw = (size_t)(fk.last_submit_bytes / 4ull);
+        ib_contract_counts c;
+        CHECK(walk_contract_ib(ib, ndw, &c) == 1);
+        CHECK(c.setsh == 0u && c.disp == 0u && c.wait64 == 0u && c.other == 0u);
+        CHECK(c.fill == 1u && c.copy == 49u && c.dma == 50u);
+        CHECK(c.event_write == 10u && c.acquire == 10u && c.release == 2u);
+        CHECK(c.raw_wait_dma == 4u);
+        int seen_fill = 0, seen_copy = 0, seen_b2t = 0, seen_t2b = 0, seen_t2t = 0;
+        int last_release_value_ok = 0;
+        size_t pos = 0u;
+        while (pos < ndw) {
+            const uint32_t h = ib[pos];
+            const uint32_t op = (h >> 8) & 0xFFu;
+            const size_t payload = (size_t)((h >> 16) & 0x3FFFu) + 1u;
+            const size_t pkt = 1u + payload;
+            if (op == NVMTL_NBLIT_PKT3_OP_DMA_DATA) {
+                const uint32_t w1 = ib[pos + 1u];
+                const uint64_t sva = ((uint64_t)ib[pos + 3u] << 32) | (uint64_t)ib[pos + 2u];
+                const uint64_t dva = ((uint64_t)ib[pos + 5u] << 32) | (uint64_t)ib[pos + 4u];
+                const uint32_t bc = ib[pos + 6u] & NVMTL_NBLIT_DMA_W6_BYTE_COUNT_MASK;
+                const int rw = (ib[pos + 6u] & NVMTL_NBLIT_DMA_W6_RAW_WAIT_BIT) ? 1 : 0;
+                if (w1 == NVMTL_NBLIT_DMA_W1_MEC_FILL_L2) {
+                    CHECK(dva == dst_va && bc == 8192u && ib[pos + 2u] == 0xA5A5A5A5u && rw == 0);
+                    seen_fill++;
+                } else if (sva == src_va && dva == dst_va && bc == 8192u) {
+                    CHECK(rw == 1);
+                    seen_copy++;
+                } else if (sva >= src_va && sva < src_va + 16u * 256u && bc == 64u &&
+                           (sva - src_va) == (uint64_t)seen_b2t * 256u &&
+                           dva == tex_src_va + (uint64_t)seen_b2t * 256u) {
+                    CHECK(rw == (seen_b2t == 0));
+                    seen_b2t++;
+                } else if (sva >= tex_src_va && sva < tex_src_va + 16u * 256u && bc == 64u &&
+                           (sva - tex_src_va) == (uint64_t)seen_t2b * 256u &&
+                           dva == dst_va + (uint64_t)seen_t2b * 256u) {
+                    CHECK(rw == (seen_t2b == 0));
+                    seen_t2b++;
+                } else if (sva >= tex_src_va && sva < tex_src_va + 16u * 256u && bc == 64u &&
+                           (sva - tex_src_va) == (uint64_t)seen_t2t * 256u &&
+                           dva == tex_dst_va + (uint64_t)seen_t2t * 256u) {
+                    CHECK(rw == (seen_t2t == 0));
+                    seen_t2t++;
+                } else {
+                    CHECK(0);
+                }
+            } else if (op == NVMTL_NBLIT_PKT3_OP_RELEASE_MEM) {
+                CHECK(ib[pos + 1u] == NVMTL_NATIVE_MEC_EOP_W1 &&
+                      ib[pos + 2u] == NVMTL_NATIVE_EOP_W2);
+                if (pos + pkt == ndw) {
+                    const uint64_t seq = ((uint64_t)ib[pos + 6u] << 32) | (uint64_t)ib[pos + 5u];
+                    const uint64_t fva = ((uint64_t)ib[pos + 4u] << 32) | (uint64_t)ib[pos + 3u];
+                    last_release_value_ok = (seq == fk.last_submit_seq && fake_find_map(&fk, fva, NULL) != NULL);
+                }
+            }
+            pos += pkt;
+        }
+        CHECK(seen_fill == 1 && seen_copy == 1 && seen_b2t == 16 && seen_t2b == 16 && seen_t2t == 16);
+        CHECK(last_release_value_ok == 1);
+    }
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_ev, 1ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+
+    /* cb2: event wait + synchronizeResource (mirrors probe cb2) -> WAIT_REG_MEM64 + barrier + EOP. */
+    void *tok2 = (void *)(uintptr_t)0x8201;
+    CHECK(nvmtl_native_bus_objc_encode_event_wait(tok2, tok_ev, 1ull, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_sync_resource(tok2, tex_dst_va, 8192u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    phx_bridge_takeover_ctx ctx2;
+    memset(&ctx2, 0, sizeof(ctx2));
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok2, phx_bridge_takeover_done, &ctx2) == 1);
+    for (int i = 0; i < 500 && !__atomic_load_n(&ctx2.done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 2000000L };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&ctx2.done, __ATOMIC_ACQUIRE) == 1 && ctx2.status == 0 && ctx2.seq != 0ull);
+    CHECK(fk.last_submit_valid == 1 && fk.last_submit_ip == PHX_AMDGPU_HW_IP_COMPUTE &&
+          fk.last_submit_ctx == 2u || fk.last_submit_ctx == 3u);
+    const uint8_t *ib2_bytes = fake_va_ptr(&fk, fk.last_submit_va, NULL);
+    CHECK(ib2_bytes != NULL);
+    if (ib2_bytes) {
+        const uint32_t *ib2 = (const uint32_t *)(const void *)ib2_bytes;
+        const size_t ndw = (size_t)(fk.last_submit_bytes / 4ull);
+        ib_contract_counts c2;
+        CHECK(walk_contract_ib(ib2, ndw, &c2) == 1);
+        CHECK(c2.setsh == 0u && c2.disp == 0u && c2.other == 0u);
+        CHECK(c2.wait64 == 1u && c2.event_write == 1u && c2.acquire == 1u && c2.release == 1u);
+        /* WAIT_REG_MEM64 header/control/ref/mask contract (proven GE|MEMORY wait, 64-bit). */
+        int saw_wait = 0;
+        for (size_t pos = 0u; pos < ndw;) {
+            const uint32_t h = ib2[pos];
+            const uint32_t op = (h >> 8) & 0xFFu;
+            const size_t payload = (size_t)((h >> 16) & 0x3FFFu) + 1u;
+            if (op == 0x93u) {
+                CHECK(h == 0xC0079300u && payload == 8u);
+                CHECK(ib2[pos + 1u] == 0x15u);
+                CHECK(ib2[pos + 4u] == 1u && ib2[pos + 5u] == 0u);
+                CHECK(ib2[pos + 6u] == 0xFFFFFFFFu && ib2[pos + 7u] == 0xFFFFFFFFu);
+                const uint64_t wva = ((uint64_t)ib2[pos + 3u] << 32) | (uint64_t)ib2[pos + 2u];
+                CHECK((wva & 7ull) == 0ull && fake_find_map(&fk, wva, NULL) != NULL);
+                saw_wait++;
+            }
+            pos += 1u + payload;
+        }
+        CHECK(saw_wait == 1);
+    }
+
+    /* Teardown: shared connection stays open, bus BOs/contexts released. */
+    const uint64_t bo_creates = fk.bo_create_calls;
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(fk.live_bos == 0u && fk.bo_free_calls == bo_creates);
+    CHECK(fk.ctx_free_calls == 2u && fk.live_ctxs == 1 && fk.close_calls == 0u && fk.open == 1);
+    restore_env();
+}
+
 int main(void)
 {
     test_default_off_never_touches_iokit();
@@ -754,6 +1067,7 @@ int main(void)
     test_injected_mock_transport_dispatch();
     test_vmidb_shared_transport_lifecycle();
     test_vmidb_shared_requires_connection();
+    test_vmidb_shared_probe_blit_contract();
     fprintf(stderr, "test_native_bus_phx_bridge: %d passed, %d failed\n",
             g_checks - g_failures, g_failures);
     return g_failures ? 1 : 0;

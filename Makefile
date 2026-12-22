@@ -2631,6 +2631,19 @@ test-native-blit: $(TEST_BIN_DIR)/test_native_blit $(TEST_BIN_DIR)/test_native_b
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_blit
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_blit_engine
 
+# ---- Wave 12 W12-NM1 (Item 239): VMIDB_SHARED TAKEOVER hang-fix safety & contract suites ----
+$(TEST_BIN_DIR)/test_wave12_nm1_blit_safety: tests/test_wave12_nm1_blit_safety.c \
+        src/nmplugin/nvmtl_native_blit.h src/nmplugin/nvmtl_native_blit.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_blit.c -lm -o $@
+
+.PHONY: test-wave12-nm1
+test-wave12-nm1: $(TEST_BIN_DIR)/test_wave12_nm1_blit_safety
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave12_nm1_blit_safety
+	python3 -B tests/test_wave12_nm1_bus_takeover_hang_fix.py
+	@echo "test-wave12-nm1: OK (default CP-DMA-only blit safety, headless present window gate, success evidence fields)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \
@@ -3435,7 +3448,8 @@ NATIVE_METAL_ALL_TARGETS = \
 	check-native-present-closure-compile \
 	test-native-present-closure \
 	test-metal-native-present-probe \
-	test-metal-native-bus-takeover-probe
+	test-metal-native-bus-takeover-probe \
+	test-wave12-nm1
 
 .PHONY: test-native-all
 test-native-all:

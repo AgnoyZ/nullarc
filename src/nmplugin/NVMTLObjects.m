@@ -35,6 +35,7 @@ static NSError *nvmtl_native_bus_objc_make_error(nvmtl_native_bus_objc_entry ent
 } @end
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <dlfcn.h>
 static int nvmtl_trace_on(void);
 static void nvtrace_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Guard the call site: converting NSString arguments on every draw is expensive
@@ -7778,6 +7779,67 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     nNativeBufs = 0u;
 }
 @end
+/* ---- W12-NM1: headless vs window-attached drawable classification for native present ----------------
+ *
+ * A CAMetalDrawable can exist on a CAMetalLayer that was never attached to any window (headless
+ * offscreen probe/CLI). Native present must never run for such a drawable: only a window-attached
+ * layer is eligible for the native present/scanout handoff. We check public QuartzCore layer state
+ * (superlayer / delegate NSView with a window) and, as a fallback, whether this process owns an
+ * on-screen window in the WindowServer window list (skipped for WindowServer itself). */
+static int nvmtl_present_env_exact_one(const char *name)
+{
+    const char *v = name ? getenv(name) : NULL;
+    return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+}
+
+static int nvmtl_present_drawable_window_attached(id<MTLDrawable> drawable)
+{
+    if (!drawable) return 0;
+    id layer = nil;
+    if ([drawable respondsToSelector:sel_registerName("layer")])
+        layer = ((id(*)(id, SEL))objc_msgSend)(drawable, sel_registerName("layer"));
+    if (layer) {
+        if ([layer respondsToSelector:sel_registerName("superlayer")]) {
+            id sup = ((id(*)(id, SEL))objc_msgSend)(layer, sel_registerName("superlayer"));
+            if (sup) return 1;
+        }
+        if ([layer respondsToSelector:sel_registerName("delegate")]) {
+            id del = ((id(*)(id, SEL))objc_msgSend)(layer, sel_registerName("delegate"));
+            if (del && [del respondsToSelector:sel_registerName("window")]) {
+                id win = ((id(*)(id, SEL))objc_msgSend)(del, sel_registerName("window"));
+                if (win) return 1;
+            }
+        }
+    }
+    const char *pn = getprogname();
+    /* WindowServer owns the display and cannot query its own window list without a recursive
+     * round-trip; its CAMetalDrawables are by construction display/window attached. */
+    if (pn && strcmp(pn, "WindowServer") == 0) return layer ? 1 : 0;
+    typedef CFArrayRef (*nv_cg_window_list_fn)(uint32_t, uint32_t);
+    nv_cg_window_list_fn list_fn = (nv_cg_window_list_fn)dlsym(RTLD_DEFAULT, "CGWindowListCopyWindowInfo");
+    if (!list_fn) return 0;
+    CFArrayRef arr = list_fn(1u, 0u); /* kCGWindowListOptionOnScreenOnly */
+    if (!arr) return 0;
+    const void *pid_sym = dlsym(RTLD_DEFAULT, "kCGWindowOwnerPID");
+    CFStringRef key_pid = pid_sym ? *(const CFStringRef *)pid_sym : NULL;
+    int owns_window = 0;
+    if (key_pid) {
+        const CFIndex n = CFArrayGetCount(arr);
+        const int me = (int)getpid();
+        for (CFIndex i = 0; i < n && !owns_window; i++) {
+            CFDictionaryRef wd = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
+            if (!wd) continue;
+            CFTypeRef v = CFDictionaryGetValue(wd, key_pid);
+            int owner_pid = 0;
+            if (v && CFGetTypeID(v) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &owner_pid) && owner_pid == me)
+                owns_window = 1;
+        }
+    }
+    CFRelease(arr);
+    return owns_window;
+}
+
 @implementation NVMTLCommandBuffer
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
 // (Unity 6 does), and this runs on the execution queue that completes it. Vampire Survivors hung on its first frame
@@ -8066,6 +8128,9 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
                 _presentDesc.fourcc = 0u;
                 _presentDesc.share_format = 0u;
                 _presentFenceVa = 0x000100A00000ull; /* fixed per-queue 64-bit EOP fence witness slot */
+                /* W12-NM1: classify window attachment only on the opt-in native-present path (default RADV
+                 * applications never pay for the layer/window query). */
+                _presentWindowAttached = nvmtl_present_drawable_window_attached(drawable) ? YES : NO;
                 _hasPresentDesc = YES;
             } else {
                 static int said_no_desc;
@@ -9255,20 +9320,36 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
             nvmtl_present_tracker pt;
             nvmtl_present_tracker_init(&pt);
             nvmtl_present_desc d = _presentDesc;
-            (void)nvmtl_present_native_execute(&pt, &d, _presentFenceVa, 1ull, 0, &pops, &pres);
+            const int window_attached = _presentWindowAttached ? 1 : 0;
+            /* W12-NM1: route through the window-attached gate; headless drawables fail closed to
+             * headless_radv_fallback (increments present_headless_rejects, zero wait/present side effects). */
+            (void)nvmtl_present_native_execute_ex(&pt, &d, _presentFenceVa, 1ull, 0, window_attached,
+                                                  &pops, &pres);
             {
                 nvmtl_present_native_stats pst;
                 memset(&pst, 0, sizeof pst);
                 nvmtl_present_native_stats_get(&pst);
                 nvlog("native present: used=%d reject_mask=0x%x epilogue_dw=%u "
                       "(attempts=%llu ok=%llu radv_fallbacks=%llu gate_off=%llu invalid_desc=%llu "
-                      "non_linear=%llu bad_fence=%llu fence_wait_failed=%llu state_errors=%llu)",
+                      "non_linear=%llu bad_fence=%llu fence_wait_failed=%llu state_errors=%llu "
+                      "headless_rejects=%llu)",
                       pres.native_used, pres.reject_mask, pres.epilogue_dw,
                       (unsigned long long)pst.attempts, (unsigned long long)pst.native_presents,
                       (unsigned long long)pst.radv_fallbacks, (unsigned long long)pst.gate_off,
                       (unsigned long long)pst.invalid_desc, (unsigned long long)pst.non_linear,
                       (unsigned long long)pst.bad_fence, (unsigned long long)pst.fence_wait_failed,
-                      (unsigned long long)pst.state_errors);
+                      (unsigned long long)pst.state_errors, (unsigned long long)pst.headless_rejects);
+                static int said_success_desc;
+                const int verbose_desc = nvmtl_present_env_exact_one("NVMTL_RENDER_G2_LOG") ||
+                                         nvmtl_present_env_exact_one("NVMTL_PHX_SS_EVIDENCE");
+                if (pres.native_used && (verbose_desc || !said_success_desc)) {
+                    said_success_desc = 1;
+                    nvlog("native present: success descriptor sid=%u va=0x%llx pitch=%u len=%llu "
+                          "cookie=%llu width=%u height=%u window_attached=%d",
+                          d.surface_id, (unsigned long long)d.gpu_va, d.bytes_per_row,
+                          (unsigned long long)d.length, (unsigned long long)d.share_cookie,
+                          d.width, d.height, window_attached);
+                }
             }
         }
         for (dispatch_block_t action in _presentations) action();
@@ -9276,6 +9357,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     [_presentations removeAllObjects];
     _present = nil;
     _hasPresentDesc = NO;
+    _presentWindowAttached = NO;
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_reservation) {

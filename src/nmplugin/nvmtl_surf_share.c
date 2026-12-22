@@ -100,9 +100,10 @@ static void nvmtl_ss_log_once(const char *fmt, ...)
 
 /* Bounded, explicit opt-in evidence for the selector-23 live run. Default off: it adds no call, no log and no
  * timing change. When NVMTL_PHX_SS_EVIDENCE=1, the production entry points below print one line per event and the
- * publish path performs one READY query between ARM and COMPOSITE on the same captured client. No cookie or raw
- * pointer is printed: the numeric Shared Bo handle is paired with pid, connection and registration epoch, which
- * disambiguates a reused handle across processes/lifetimes. */
+ * publish path performs one READY query between ARM and COMPOSITE on the same captured client. The numeric Shared
+ * Bo handle is paired with pid, connection and registration epoch, which disambiguates a reused handle across
+ * processes/lifetimes; the opt-in export summary additionally carries cookie plus live/cap occupancy so a live
+ * acceptance run can verify the success path without a refusal. No raw pointer is printed. */
 static int g_ss_evidence = -1;
 static unsigned g_ss_evidence_lines;
 /* Opt-in TIME-SAMPLED unified evidence. A sustained 30 fps producer spends the 32-line per-surface budget in ~0.35 s,
@@ -442,8 +443,9 @@ static void nvmtl_ss_evidence_line(uint32_t surfaceID, uint64_t connection, uint
     const int to_unified = nvmtl_ss_unified();
     if (!to_stderr && !to_unified) return;
     /* Format once: the stderr line and the unified-log line must be byte-identical, and neither may exceed the
-     * bounded buffer. The format strings below never carry a cookie, a raw/IOVA/physical address or pixel data;
-     * they name pid, connection, registration epoch, surface/plane, seq, op, state and status only. */
+     * bounded buffer. The format strings below carry no raw/IOVA/physical address or pixel data; the opt-in
+     * export summary names pid, connection, registration epoch, surface/plane, geometry, bo, cookie and live/cap
+     * occupancy so a live acceptance run can verify the success path without a refusal. */
     char line[256];
     va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     if (to_stderr && __atomic_fetch_add(&g_ss_evidence_lines, 1u, __ATOMIC_RELAXED) < 32) {
@@ -1417,13 +1419,17 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         (void)phx_ss_release(c, bo);
         return alreadyBound ? 0 : -1;
     }
-    nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes)", surfaceID, plane, bo,
-                      (unsigned long long)length);
+    nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes, cookie=%llu, "
+                      "live=%u/%u)", surfaceID, plane, bo, (unsigned long long)length,
+                      (unsigned long long)cookie, nvmtl_surf_share_live_count(),
+                      (unsigned)NVMTL_SS_MAX_SURFACES);
     nvmtl_ss_evidence_line(surfaceID, connection, epoch,
                            "phx surf-evidence: pid=%d op=export surface=%u plane=%u fmt=%u %ux%u pitch=%u "
-                           "len=%llu bo=%u conn=%llu epoch=%llu", (int)getpid(), surfaceID, plane, format,
-                           width, height, pitch, (unsigned long long)length, bo,
-                           (unsigned long long)connection, (unsigned long long)epoch);
+                           "len=%llu bo=%u conn=%llu epoch=%llu cookie=%llu live=%u cap=%u", (int)getpid(),
+                           surfaceID, plane, format, width, height, pitch, (unsigned long long)length, bo,
+                           (unsigned long long)connection, (unsigned long long)epoch,
+                           (unsigned long long)cookie, nvmtl_surf_share_live_count(),
+                           (unsigned)NVMTL_SS_MAX_SURFACES);
     return 0;
 }
 
