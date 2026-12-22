@@ -344,8 +344,28 @@ nvmtl_native_status nvmtl_phx_transport_create_borrowed(uint64_t borrowed_conn,
                                                         int allow_system_iokit,
                                                         nvmtl_phx_transport **out_tr);
 
-/* Releases all still-live BOs (when not quarantined), frees the two contexts, closes the connection, and frees
- * the transport. Safe on NULL. */
+/* Creates a submit-capable shared-connection transport (Wave 11 / W11-NM2) over an injectable iokit vtable
+ * whose open_service returns an already-open PhxBringup ('N48N') VMID-B connection (e.g. g_native_phxn).
+ * Performs HELLO (with SURFSHARE) + QUERYINFO ABI 1.12 / build 36 validation, allocates two dedicated
+ * hardware contexts (GFX + COMPUTE) on that shared connection, enables submit_ib onto the same GPUVM page
+ * table as _nativeBuf BOs, and frees only its own BOs and two contexts on destroy without closing the
+ * shared connection. When va_low_base_override == 0, places BOs in the upper quarter of
+ * [va_low_first, va_low_last] (3/4 span) so they stay disjoint from both the owner's low allocator
+ * (va_low_first) and borrowed IOSurface mappings (1/2 span). */
+nvmtl_native_status nvmtl_phx_transport_create_shared_submit_with_ops(const nvmtl_phx_transport_config *cfg,
+                                                                      uint64_t va_low_base_override,
+                                                                      nvmtl_phx_transport **out_tr);
+
+/* System-IOKit convenience wrapper for attaching a submit-capable unified-bus transport to the process's
+ * already-open PhxBringup ('N48N') VMID-B connection (g_native_phxn). Gated behind BOTH
+ * allow_system_iokit == 1 AND nvmtl_phx_iokit_system_is_enabled(). */
+nvmtl_native_status nvmtl_phx_transport_create_shared_submit(uint64_t shared_conn,
+                                                             uint64_t va_low_base_override,
+                                                             int allow_system_iokit,
+                                                             nvmtl_phx_transport **out_tr);
+
+/* Releases all still-live BOs (when not quarantined), frees any contexts owned by this transport, closes
+ * the connection only when owned, and frees the transport. Safe on NULL. */
 void nvmtl_phx_transport_destroy(nvmtl_phx_transport *tr);
 
 /* Returns the 8-callback nvmtl_native_transport_ops bound to `tr`. */

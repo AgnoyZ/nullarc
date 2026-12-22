@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -47,6 +48,7 @@ typedef struct {
     uint64_t open_calls, close_calls;
     uint64_t hello_calls, info_calls, ctx_calls, ctx_alloc_calls, ctx_free_calls;
     uint64_t bo_create_calls, bo_free_calls, gemva_calls;
+    uint64_t gemva_min_va, gemva_max_va;
     uint64_t map_calls, unmap_calls, submit_calls;
     uint64_t emitted, retired, now_ns;
     int live_ctxs;
@@ -192,6 +194,10 @@ static int fake_call_method(void *ctx, uint64_t conn, uint32_t selector, nvmtl_p
             return NVMTL_PHX_IO_NOT_FOUND;
         if (v->operation != PHX_AMDGPU_VA_OP_MAP && v->operation != PHX_AMDGPU_VA_OP_UNMAP)
             return NVMTL_PHX_IO_BAD_ARGUMENT;
+        if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
+            if (k->gemva_min_va == 0ull || v->va_address < k->gemva_min_va) k->gemva_min_va = v->va_address;
+            if (v->va_address > k->gemva_max_va) k->gemva_max_va = v->va_address;
+        }
         return 0;
     }
     case PHXN_SEL_SUBMIT: {
@@ -288,6 +294,7 @@ static void restore_env(void)
     unsetenv("NVMTL_NATIVE_BUS_SHADOW_DIFF");
     unsetenv("NVMTL_NATIVE_BUS_STRICT_FAIL_CLOSED");
     unsetenv("NVMTL_NATIVE_BUS_TAKEOVER");
+    unsetenv("NVMTL_NATIVE_BUS_LOG");
     unsetenv("NVMTL_NATIVE_BUS_PRESENT");
     unsetenv("NVMTL_PHX_SURFSHARE");
 }
@@ -352,11 +359,18 @@ static void test_mock_iokit_production_lifecycle(void)
     /* The borrowed transport deliberately rejects SUBMIT (it owns no contexts): the takeover commit
      * must fail closed, discard the session, and never issue a kernel submit. */
     setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    setenv("NVMTL_NATIVE_BUS_LOG", "0", 1);
     nvmtl_native_bus_objc_session_finish(tok, 1);
     unsetenv("NVMTL_NATIVE_BUS_TAKEOVER");
     memset(&d, 0, sizeof(d));
     nvmtl_native_bus_objc_get_diag(&d);
     CHECK(d.sessions_committed == 0u && d.sessions_discarded >= 1u);
+    CHECK(d.submits_fail_transport >= 1u);
+    nvmtl_native_bus_objc_telemetry tel;
+    memset(&tel, 0, sizeof(tel));
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    CHECK(tel.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT);
+    CHECK(tel.submits_fail_transport >= 1u);
     CHECK(fk.submit_calls == 0u);
 
     /* Teardown releases every borrowed BO and never closes RADV's borrowed connection. */
@@ -564,6 +578,170 @@ static void test_injected_mock_transport_dispatch(void)
     restore_env();
 }
 
+typedef struct {
+    int done;
+    int status;
+    uint64_t seq;
+} phx_bridge_takeover_ctx;
+
+static void phx_bridge_takeover_done(void *user, int queue_kind, uint64_t seq, int status)
+{
+    (void)queue_kind;
+    phx_bridge_takeover_ctx *c = (phx_bridge_takeover_ctx *)user;
+    if (!c) return;
+    c->status = status;
+    c->seq = seq;
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
+
+/* Wave 11 W11-NM2: submit-capable shared VMID-B transport on an existing N48N connection.
+ * Allocates 2 dedicated contexts (GFX + COMPUTE), places bus BOs in the top quarter of the low VA
+ * window (disjoint from both g_native_phxn base VAs and borrowed IOSurface mid-window VAs), executes
+ * TAKEOVER commits with 0 transport failures, and teardown frees BOs + bus contexts WITHOUT closing
+ * the shared connection or touching pre-existing contexts. */
+static void test_vmidb_shared_transport_lifecycle(void)
+{
+    restore_env();
+    setenv("NVMTL_BACKEND", "native", 1);
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    setenv("NVMTL_NATIVE_BUS_LOG", "0", 1);
+
+    fake_kext fk;
+    nvmtl_phx_iokit_ops ops;
+    fake_init(&fk, &ops);
+    /* Simulate g_native_phxn already open with ctx_[1] allocated. */
+    fk.open = 1;
+    fk.conn = 0x564D4944ull;
+    fk.live_ctxs = 1;
+
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(
+              NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT, fk.conn, 0, 0ull,
+              &ops, sizeof(ops)) == NVMTL_NATIVE_BUS_OBJC_STATUS_OK);
+
+    nvmtl_native_bus_objc_diag d;
+    memset(&d, 0, sizeof(d));
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(nvmtl_native_bus_objc_is_enabled() == 1 && d.bus_created == 1 && d.transport_configured == 1);
+    CHECK(d.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT);
+    CHECK(d.takeover_enabled == 1 && d.transport_failures == 0u && d.submits_fail_transport == 0u);
+    CHECK(fk.open_calls == 1u && fk.hello_calls == 1u && fk.info_calls == 1u);
+    CHECK(fk.ctx_alloc_calls == 2u && fk.live_ctxs == 3);
+    CHECK(fk.bo_create_calls > 0u && fk.live_bos > 0u);
+
+    /* Bus BOs must live strictly in the top quarter of [va_low_first, va_low_last]. */
+    const uint64_t va_first = 0x0000000100000000ull;
+    const uint64_t va_last  = 0x00007FFFFFFFFFFFull;
+    const uint64_t q3_floor = va_first + ((va_last - va_first) / 4ull) * 3ull;
+    CHECK(fk.gemva_min_va >= q3_floor && fk.gemva_max_va < va_last);
+
+    /* cb1: blit + fence + event signal -> TAKEOVER commit succeeds on VMIDB_SHARED. */
+    nvmtl_native_bus_objc_decision dec;
+    void *tok1 = (void *)(uintptr_t)0x6101;
+    void *tok_fence = (void *)(uintptr_t)0x6102;
+    void *tok_event = (void *)(uintptr_t)0x6103;
+    const uint64_t src_va = 0x0000000100010000ull; /* simulates g_native_phxn _nativeBuf VA */
+    const uint64_t dst_va = 0x0000000100020000ull;
+    CHECK(nvmtl_native_bus_objc_encode_blit_fill(tok1, dst_va, 4096u, 0u, 256u, 0xA5u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_copy(tok1, src_va, 4096u, 0u, dst_va, 4096u, 0u, 256u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_fence_update(tok1, tok_fence, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_fence_wait(tok1, tok_fence, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_event_signal(tok1, tok_event, 1ull, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+
+    phx_bridge_takeover_ctx ctx1;
+    memset(&ctx1, 0, sizeof(ctx1));
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok1, phx_bridge_takeover_done, &ctx1) == 1);
+    for (int i = 0; i < 500 && !__atomic_load_n(&ctx1.done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 2000000L };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&ctx1.done, __ATOMIC_ACQUIRE) == 1 && ctx1.status == 0 && ctx1.seq != 0ull);
+    /* Host-side completion replay of the encoded event must succeed cleanly (0 rejects). */
+    CHECK(nvmtl_native_bus_objc_encode_event_host_signal(tok_event, 1ull, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+
+    /* cb2: wait on event + syncResource -> second TAKEOVER commit also succeeds. */
+    void *tok2 = (void *)(uintptr_t)0x6201;
+    CHECK(nvmtl_native_bus_objc_encode_event_wait(tok2, tok_event, 1ull, 1, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    CHECK(nvmtl_native_bus_objc_encode_blit_sync_resource(tok2, dst_va, 4096u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK);
+    phx_bridge_takeover_ctx ctx2;
+    memset(&ctx2, 0, sizeof(ctx2));
+    CHECK(nvmtl_native_bus_objc_session_takeover(tok2, phx_bridge_takeover_done, &ctx2) == 1);
+    for (int i = 0; i < 500 && !__atomic_load_n(&ctx2.done, __ATOMIC_ACQUIRE); i++) {
+        struct timespec ts = { 0, 2000000L };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(__atomic_load_n(&ctx2.done, __ATOMIC_ACQUIRE) == 1 && ctx2.status == 0 && ctx2.seq != 0ull);
+
+    nvmtl_native_bus_objc_telemetry tel;
+    memset(&tel, 0, sizeof(tel));
+    nvmtl_native_bus_objc_get_telemetry(&tel);
+    memset(&d, 0, sizeof(d));
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(fk.submit_calls == 2u);
+    CHECK(tel.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT);
+    CHECK(tel.bus_takeover_commits == 2u && tel.bus_takeover_fallbacks == 0u);
+    CHECK(tel.submits_fail_transport == 0u && d.submits_fail_transport == 0u);
+    CHECK(d.routing_rejects == 0u);
+
+    /* Teardown frees bus BOs and bus contexts, but NEVER closes the shared connection or frees ctx_[1]. */
+    const uint64_t bo_creates = fk.bo_create_calls;
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(fk.live_bos == 0u && fk.bo_free_calls == bo_creates);
+    CHECK(fk.ctx_free_calls == 2u && fk.live_ctxs == 1);
+    CHECK(fk.close_calls == 0u && fk.open == 1);
+    CHECK(nvmtl_native_bus_objc_bus_is_active() == 0);
+    restore_env();
+}
+
+static void test_vmidb_shared_requires_connection(void)
+{
+    restore_env();
+    setenv("NVMTL_BACKEND", "native", 1);
+    setenv("NVMTL_NATIVE_BUS_TAKEOVER", "1", 1);
+    setenv("NVMTL_NATIVE_BUS_LOG", "0", 1);
+
+    /* Direct API rejects zero shared connection handle fail-closed. */
+    nvmtl_phx_transport *tr = NULL;
+    CHECK(nvmtl_phx_transport_create_shared_submit(0ull, 0ull, 1, &tr) == NVMTL_NATIVE_ERR_INVALID && tr == NULL);
+
+    /* Production wire with weak nvmtl_vk_native_phxn_connection() == 0 fails closed with ERR_UNSUPPORTED. */
+    nvmtl_native_bus_objc_sessions_reset();
+    nvmtl_native_bus_objc_device_dealloc();
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(
+              NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED, 0ull, 1, 0ull,
+              NULL, 0) == NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_UNSUPPORTED);
+    nvmtl_native_bus_objc_diag d;
+    memset(&d, 0, sizeof(d));
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(d.bus_created == 0 && d.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE);
+    nvmtl_native_bus_objc_device_dealloc();
+
+    /* Mock shared transport hello failure leaves zero leaked BOs/contexts and never closes shared conn. */
+    fake_kext fk;
+    nvmtl_phx_iokit_ops ops;
+    fake_init(&fk, &ops);
+    fk.fail_hello = 1;
+    CHECK(nvmtl_native_bus_objc_device_init_with_phx(
+              NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT, 0ull, 0, 0ull,
+              &ops, sizeof(ops)) == NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_INVALID);
+    memset(&d, 0, sizeof(d));
+    nvmtl_native_bus_objc_get_diag(&d);
+    CHECK(d.bus_created == 0 && d.transport_source == NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE);
+    CHECK(fk.ctx_alloc_calls == 0u && fk.live_bos == 0u && fk.close_calls == 0u);
+    nvmtl_native_bus_objc_device_dealloc();
+    restore_env();
+}
+
 int main(void)
 {
     test_default_off_never_touches_iokit();
@@ -574,6 +752,8 @@ int main(void)
     test_owned_transport_lifecycle();
     test_owned_transport_open_failure_fail_closed();
     test_injected_mock_transport_dispatch();
+    test_vmidb_shared_transport_lifecycle();
+    test_vmidb_shared_requires_connection();
     fprintf(stderr, "test_native_bus_phx_bridge: %d passed, %d failed\n",
             g_checks - g_failures, g_failures);
     return g_failures ? 1 : 0;

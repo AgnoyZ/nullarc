@@ -113,11 +113,13 @@ typedef enum {
 /* Where the production bridge obtains its PhxBringup ('N48N') transport. */
 typedef enum {
     NVMTL_NATIVE_BUS_OBJC_TRANSPORT_NONE = 0,
-    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED = 1,   /* nvmtl_ss_connection() when RADV adopted one; else owned system transport */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED = 1,          /* nvmtl_ss_connection() when RADV adopted one; else owned system transport */
     NVMTL_NATIVE_BUS_OBJC_TRANSPORT_EXPLICIT_BORROWED = 2,
-    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT = 3,       /* offline injected nvmtl_phx_iokit_ops, borrowed connection */
-    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM = 4,     /* owned connection via system IOKit (requires allow_system_iokit) */
-    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT = 5  /* offline injected nvmtl_phx_iokit_ops, owned connection + contexts */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_MOCK_IOKIT = 3,             /* offline injected nvmtl_phx_iokit_ops, borrowed connection */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_SYSTEM = 4,           /* owned connection via system IOKit (requires allow_system_iokit) */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_OWNED_MOCK_IOKIT = 5,       /* offline injected nvmtl_phx_iokit_ops, owned connection + contexts */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED = 6,           /* Wave 11 / W11-NM2: submit-capable shared VMID-B connection (g_native_phxn) */
+    NVMTL_NATIVE_BUS_OBJC_TRANSPORT_VMIDB_SHARED_MOCK_IOKIT = 7 /* offline injected nvmtl_phx_iokit_ops, shared-submit VMID-B + contexts */
 } nvmtl_native_bus_objc_transport_source;
 
 /* Session token: the ObjC command-buffer / heap / event / fence object pointer. Opaque to this header. */
@@ -150,6 +152,7 @@ typedef struct {
     uint64_t sessions_discarded;
     uint64_t bus_takeover_commits;
     uint64_t bus_takeover_fallbacks;
+    uint64_t submits_fail_transport;
     char     cache_dir[NVMTL_NATIVE_BUS_OBJC_CACHE_DIR_MAX];
 } nvmtl_native_bus_objc_diag;
 
@@ -185,6 +188,9 @@ typedef struct {
     uint64_t bus_blit_t2t_ops;
     uint64_t bus_blit_mipmap_ops;
     uint64_t bus_blit_sync_ops;
+    /* Wave 11 / W11-NM2: transport source + transport submit failure telemetry. */
+    int      transport_source;
+    uint64_t submits_fail_transport;
 } nvmtl_native_bus_objc_telemetry;
 
 /* Device / queue-level opt-in bus lifecycle. device_init parses env once and
@@ -474,10 +480,16 @@ int  nvmtl_native_bus_objc_commit(nvmtl_native_bus_objc_token token,
  * then falls back to the untouched RADV recording instead of dropping that operation. Safe on unknown tokens. */
 void nvmtl_native_bus_objc_mark_unsupported(nvmtl_native_bus_objc_token token, const char *operation);
 
-/* Format the Wave 10 takeover/blit telemetry counters into one NUL-terminated stats line. Returns the number of
- * bytes written excluding the NUL, or 0 on bad arguments. Always NUL-terminates when cap > 0. */
+/* Format the Wave 10/11 takeover/blit/transport telemetry counters into one NUL-terminated stats line. Returns
+ * the number of bytes written excluding the NUL, or 0 on bad arguments. Always NUL-terminates when cap > 0. */
 size_t nvmtl_native_bus_objc_format_stats(const nvmtl_native_bus_objc_telemetry *tel,
                                           char *buf, size_t cap);
+/* Wave 11 / W11-NM2: opt-in telemetry summary logging. Active when NVMTL_BACKEND=native and either
+ * NVMTL_NATIVE_BUS_LOG=1 or NVMTL_NATIVE_BUS_TAKEOVER=1 (unless NVMTL_NATIVE_BUS_LOG=0). Strictly 0 when
+ * default-OFF. nvmtl_native_bus_objc_log_summary() prints a single NVMTL_NATIVE_BUS_SUMMARY line to stderr
+ * when enabled and returns 1 if a line was written, 0 otherwise. */
+int  nvmtl_native_bus_objc_log_enabled(void);
+int  nvmtl_native_bus_objc_log_summary(const char *tag);
 /* Drop every session (device teardown). Safe while disabled. */
 void nvmtl_native_bus_objc_sessions_reset(void);
 /* 1 when NVMTL_NATIVE_BUS_TAKEOVER=1: the caller may skip its RADV path for NATIVE_OK operations. */
