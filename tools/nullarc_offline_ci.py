@@ -581,6 +581,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W12-NM1 VMIDB_SHARED TAKEOVER CP-DMA-only blit safety, headless present window gate & success evidence fields",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave13-nm2-windowed-present-attach-fix",
+            group="native-metal",
+            command=("make", "-j1", "test-wave13-nm2"),
+            description="W13-NM2 windowed first-frame orderFront present attach classification, headless no-false-positive & thread-safety",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

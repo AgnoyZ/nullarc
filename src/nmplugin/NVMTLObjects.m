@@ -7779,66 +7779,20 @@ static void nvmtl_native_done_cb(void *user, uint64_t seqno, nvmtl_pm4_status st
     nNativeBufs = 0u;
 }
 @end
-/* ---- W12-NM1: headless vs window-attached drawable classification for native present ----------------
+/* ---- W12-NM1 / W13-NM2: headless vs window-attached drawable classification for native present ----
  *
  * A CAMetalDrawable can exist on a CAMetalLayer that was never attached to any window (headless
  * offscreen probe/CLI). Native present must never run for such a drawable: only a window-attached
- * layer is eligible for the native present/scanout handoff. We check public QuartzCore layer state
- * (superlayer / delegate NSView with a window) and, as a fallback, whether this process owns an
- * on-screen window in the WindowServer window list (skipped for WindowServer itself). */
+ * layer is eligible for the native present/scanout handoff. The classification itself lives in
+ * nvmtl_present_window_attach.h (shared with the offline AppKit unit test): superlayer chain /
+ * delegate NSView window, AppKit NSView ownership via [NSApp windows] for the first frame before
+ * the CA layer tree exists, and a non-AppKit CGWindowList fallback. */
 static int nvmtl_present_env_exact_one(const char *name)
 {
     const char *v = name ? getenv(name) : NULL;
     return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
 }
-
-static int nvmtl_present_drawable_window_attached(id<MTLDrawable> drawable)
-{
-    if (!drawable) return 0;
-    id layer = nil;
-    if ([drawable respondsToSelector:sel_registerName("layer")])
-        layer = ((id(*)(id, SEL))objc_msgSend)(drawable, sel_registerName("layer"));
-    if (layer) {
-        if ([layer respondsToSelector:sel_registerName("superlayer")]) {
-            id sup = ((id(*)(id, SEL))objc_msgSend)(layer, sel_registerName("superlayer"));
-            if (sup) return 1;
-        }
-        if ([layer respondsToSelector:sel_registerName("delegate")]) {
-            id del = ((id(*)(id, SEL))objc_msgSend)(layer, sel_registerName("delegate"));
-            if (del && [del respondsToSelector:sel_registerName("window")]) {
-                id win = ((id(*)(id, SEL))objc_msgSend)(del, sel_registerName("window"));
-                if (win) return 1;
-            }
-        }
-    }
-    const char *pn = getprogname();
-    /* WindowServer owns the display and cannot query its own window list without a recursive
-     * round-trip; its CAMetalDrawables are by construction display/window attached. */
-    if (pn && strcmp(pn, "WindowServer") == 0) return layer ? 1 : 0;
-    typedef CFArrayRef (*nv_cg_window_list_fn)(uint32_t, uint32_t);
-    nv_cg_window_list_fn list_fn = (nv_cg_window_list_fn)dlsym(RTLD_DEFAULT, "CGWindowListCopyWindowInfo");
-    if (!list_fn) return 0;
-    CFArrayRef arr = list_fn(1u, 0u); /* kCGWindowListOptionOnScreenOnly */
-    if (!arr) return 0;
-    const void *pid_sym = dlsym(RTLD_DEFAULT, "kCGWindowOwnerPID");
-    CFStringRef key_pid = pid_sym ? *(const CFStringRef *)pid_sym : NULL;
-    int owns_window = 0;
-    if (key_pid) {
-        const CFIndex n = CFArrayGetCount(arr);
-        const int me = (int)getpid();
-        for (CFIndex i = 0; i < n && !owns_window; i++) {
-            CFDictionaryRef wd = (CFDictionaryRef)CFArrayGetValueAtIndex(arr, i);
-            if (!wd) continue;
-            CFTypeRef v = CFDictionaryGetValue(wd, key_pid);
-            int owner_pid = 0;
-            if (v && CFGetTypeID(v) == CFNumberGetTypeID() &&
-                CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &owner_pid) && owner_pid == me)
-                owns_window = 1;
-        }
-    }
-    CFRelease(arr);
-    return owns_window;
-}
+#include "nvmtl_present_window_attach.h"
 
 @implementation NVMTLCommandBuffer
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
@@ -8128,8 +8082,9 @@ static int nvmtl_present_drawable_window_attached(id<MTLDrawable> drawable)
                 _presentDesc.fourcc = 0u;
                 _presentDesc.share_format = 0u;
                 _presentFenceVa = 0x000100A00000ull; /* fixed per-queue 64-bit EOP fence witness slot */
-                /* W12-NM1: classify window attachment only on the opt-in native-present path (default RADV
-                 * applications never pay for the layer/window query). */
+                /* W12-NM1 / W13-NM2: classify window attachment only on the opt-in native-present
+                 * path (default RADV applications never pay for the layer/window query). */
+                _presentDrawableLayer = nvmtl_present_drawable_layer(drawable);
                 _presentWindowAttached = nvmtl_present_drawable_window_attached(drawable) ? YES : NO;
                 _hasPresentDesc = YES;
             } else {
@@ -8274,6 +8229,11 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
     [ctx->cb nvmtlFinishNativeStatus:ok ? NVMTL_PM4_OK : NVMTL_PM4_ERR_TRANSPORT];
 }
 - (void)commit {
+    /* W13-NM2: presentDrawable: may be recorded before the layer is attached/ordered (first frame
+     * between orderFront and the runloop tick). Re-check once at commit on the caller's thread; the
+     * helper only queries AppKit on the main thread and never initializes AppKit from a CLI process. */
+    if (_hasPresentDesc && !_presentWindowAttached && _presentDrawableLayer)
+        _presentWindowAttached = nvmtl_present_layer_window_attached(_presentDrawableLayer) ? YES : NO;
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) &&
         nvmtl_native_bus_objc_takeover_enabled()) {
         /* Preserve strict Metal FIFO order on this queue across RADV -> Bus TAKEOVER transitions. */
@@ -9358,6 +9318,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     _present = nil;
     _hasPresentDesc = NO;
     _presentWindowAttached = NO;
+    _presentDrawableLayer = nil;
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_reservation) {

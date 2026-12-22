@@ -165,6 +165,7 @@ extern id gNVMTLMainDevice;
   nvmtl_present_desc _presentDesc;   /* Wave 7C / P10-3b: opt-in native present descriptor */
   BOOL _hasPresentDesc;
   BOOL _presentWindowAttached;       /* W12-NM1: drawable's CAMetalLayer is attached to a window */
+  id _presentDrawableLayer;          /* W13-NM2: retained layer for the commit-time attachment re-check */
   uint64_t _presentFenceVa;
   NSMutableArray *_handlers;
   NSMutableArray *_scratch;
