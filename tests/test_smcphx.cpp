@@ -269,6 +269,20 @@ void testGpuMirrorAndKeys() {
     CHECK(pg0r[0] == 0x00 && pg0r[1] == 0x00 && pg0r[2] == 0xE4 && pg0r[3] == 0x41,
           "PG0R pure-int flt 28500 mW matches IEEE-754 28.5f little-endian");
 
+    // Live-verified 4-byte flt  golden vectors (Wave 14B S2B: 6.236 W was truncated to 2 bytes).
+    uint8_t flt4[4] = {0xAA, 0xAA, 0xAA, 0xAA};
+    encodeGpuPowerFlt(6236u, flt4);
+    CHECK(flt4[0] == 0x50 && flt4[1] == 0x8D && flt4[2] == 0xC7 && flt4[3] == 0x40,
+          "PCPG flt 6236 mW is 6.236f LE {50 8d c7 40}");
+    CHECK(decodeFlt(flt4) == 6.236f, "PCPG flt 6.236f round-trips through 4 bytes");
+    encodeGpuPowerFlt(10925u, flt4);
+    CHECK(flt4[0] == 0xCD && flt4[1] == 0xCC && flt4[2] == 0x2E && flt4[3] == 0x41,
+          "PCPG flt 10925 mW is 10.925f LE {cd cc 2e 41}");
+    CHECK(decodeFlt(flt4) == 10.925f, "PCPG flt 10.925f round-trips through 4 bytes");
+    encodeGpuPowerFlt(0u, flt4);
+    CHECK(flt4[0] == 0x00 && flt4[1] == 0x00 && flt4[2] == 0x00 && flt4[3] == 0x00,
+          "PCPG flt 0 mW is 0.0f LE {00 00 00 00}");
+
     // Exhaustive bit-for-bit verification of pure-integer milliWToFloat32Bits across key samples & sweep.
     bool allExact = true;
     for (uint32_t mw = 0; mw <= kMaxSaneMilliW; mw += 37u) {
@@ -358,9 +372,38 @@ void testFanRpm() {
     FanRpmSample fClamp = decodeFanRpm(10100u);
     CHECK(fClamp.valid && fClamp.rpm == kFanRpmMax, "fan RPM above 10000 clamps to 10000");
     CHECK(!decodeFanRpm(kFanRawSentinelRpm).valid,
-          "fan raw 0xFF00 (FAxS=0xFF * 100) is rejected as an absent/invalid sentinel");
+          "fan raw 25500 (FAxS=0xFF * 100) is rejected as an absent/invalid sentinel");
+    CHECK(!decodeFanRpm(25500u).valid,
+          "fan raw 25500 (0xFF * 100, true FAxS=0xFF sentinel) is rejected, not clamped");
+    CHECK(!decodeFanRpm(0xFF00u).valid,
+          "fan raw 0xFF00 legacy sentinel word is rejected");
     CHECK(!decodeFanRpm(kFanRpmSentinel16).valid, "fan raw 0xFFFF error sentinel is rejected");
     CHECK(!decodeFanRpm(0xFFFFFFFFu).valid, "fan raw 0xFFFFFFFF error sentinel is rejected");
+
+    // Fan topology: valid 0 RPM is a stopped installed fan; only an invalid channel removes a fan.
+    FanTopology bothSpinning = computeFanTopology(true, 2200u, true, 1900u);
+    CHECK(bothSpinning.count == 2 && bothSpinning.fan0Valid && bothSpinning.fan1Valid &&
+              bothSpinning.fan0Rpm == 2200 && bothSpinning.fan1Rpm == 1900,
+          "dual fan 2200/1900 -> count=2, F0Ac=2200, F1Ac=1900");
+    FanTopology bothStopped = computeFanTopology(true, 0u, true, 0u);
+    CHECK(bothStopped.count == 2 && bothStopped.fan0Valid && bothStopped.fan1Valid &&
+              bothStopped.fan0Rpm == 0 && bothStopped.fan1Rpm == 0,
+          "dual fan both stopped 0/0 -> count=2, F0Ac=0, F1Ac=0 (F1Ac stays readable)");
+    FanTopology bootCool = computeFanTopology(true, 0u, true, 0u);
+    CHECK(bootCool.count == 2 && bootCool.fan1Valid,
+          "boot-time cool start 0/0 valid -> count=2, both F0*/F1* keys registered");
+    FanRpmSample absentFan2 = decodeFanRpm(25500u);
+    FanTopology single = computeFanTopology(true, 2200u, absentFan2.valid, absentFan2.rpm);
+    CHECK(single.count == 1 && single.fan0Valid && !single.fan1Valid && single.fan0Rpm == 2200 &&
+              single.fan1Rpm == -1,
+          "single fan (fan 2 = 0xFF sentinel) -> count=1, F1Ac invalid");
+    FanTopology absent = computeFanTopology(false, 0u, false, 0u);
+    CHECK(absent.count == 0 && !absent.fan0Valid && !absent.fan1Valid && absent.fan0Rpm == -1 &&
+              absent.fan1Rpm == -1,
+          "absent GZFD/WMAE (both channels invalid) -> fail-closed count=0");
+    FanTopology orphanFan2 = computeFanTopology(false, 0u, true, 1900u);
+    CHECK(orphanFan2.count == 0 && !orphanFan2.fan0Valid && !orphanFan2.fan1Valid,
+          "fan 1 invalid with fan 2 valid -> fail-closed count=0");
 
     // WMAE Arg2 buffer: CreateWordField TYP0 (LE) + FEA0=0x03 + DEV0=0x04.
     uint8_t req[4] = {0, 0, 0, 0};
