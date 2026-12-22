@@ -155,7 +155,8 @@ jobs:
             test-nullarc-ctl \
             test-ai \
             test-display \
-            test-smcphx
+            test-smcphx \
+            test-nullarc-status
           do
             echo "::group::$target"
             nice -n 15 make "$target"

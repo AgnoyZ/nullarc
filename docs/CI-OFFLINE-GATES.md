@@ -29,6 +29,7 @@ Covers strict C11/C++17 syntax checks, ASan+UBSan offline unit suites, dry-run p
 Covers hardware generalization, unified ops CLI, local AI/display/SMC offline suites, and simulator/host C++ suites:
 - **Hardware Generalization**: `check-hw-gen-compile`, `test-hw-gen`
 - **Ops / AI / Display / SMC**: `test-nullarc-ctl`, `test-ai`, `test-display`, `test-smcphx`
+- **NullArcStatus.app port**: `test-nullarc-status` (offline C11/ObjC per-core CPU, GPU VRAM parser, JSON5 profiles, localization & popover tests; see [NULLARC-STATUS.md](NULLARC-STATUS.md))
 - **Core & VCN Host Unit Suites**: `test-core`, `test-vcn` (`-j4`, with `NVMTL_VCN_VT` and `NVMTL_VCNVT` unset)
 - **Optional upcoming targets** (automatically executed once merged into `Makefile`): `test-vcn-browser-audit`, `test-gfxoff-sdma0`
 
@@ -63,7 +64,7 @@ env -u MESA_DIR -u MESA_BUILD nice -n 15 make \
   stage3-air-nir-phase5-dry-run stage3-air-nir-phase6-dry-run stage3-air-nir-phase7-dry-run
 
 # 2. Core, VCN, Hardware Generalization & Ops gates
-nice -n 15 make check-hw-gen-compile test-hw-gen test-nullarc-ctl test-ai test-display test-smcphx
+nice -n 15 make check-hw-gen-compile test-hw-gen test-nullarc-ctl test-ai test-display test-smcphx test-nullarc-status
 env -u NVMTL_VCN_VT -u NVMTL_VCNVT nice -n 15 make -j4 test-core test-vcn
 
 # 3. Shell syntax & Privacy audit gates
