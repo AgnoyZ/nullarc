@@ -32,6 +32,7 @@ int cpu_number(void);
 static constexpr uint32_t kMsrCppcCap1 = 0xC00102B0, kMsrCppcEnable = 0xC00102B1, kMsrCppcReq = 0xC00102B3;
 static constexpr uint32_t kMsrHwcr = 0xC0010015, kMsrPStateStat = 0xC0010063;
 static constexpr uint32_t kMsrMperfRo = 0xC00000E7, kMsrAperfRo = 0xC00000E8, kMsrMperf = 0xE7, kMsrAperf = 0xE8;
+static constexpr char kPhxCppcVersion[] = "1.0.4";
 static uint32_t gMsrMperf = kMsrMperf, gMsrAperf = kMsrAperf;   // read-only copies when CPUID says EffFreqRO
 static constexpr uint64_t kHwcrCpbDis = 1ull << 25;
 static constexpr int kMaxCpus = 64;
@@ -256,11 +257,17 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_apply, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, handleBoost, "I",
             "core performance boost (HWCR CpbDis clear) 1 on / 0 off");
 
-// ---- Item 245: runtime native ACPI PMF guard (VPC0.DYTC + \_SB.ALIB) ----------------------------------------------
+// ---- Item 245/248: runtime native ACPI PMF guard (VPC0.DYTC + \_SB.ALIB) --------------------------------------------
 // Thin IOKit bridge over phxpmf::Core. All ACPI evaluations are serialized on gPmfLock, separate from the MSR
 // lock gLock, and nothing here issues an MSR write. The module is opt-in: startup only probes read-only DYTC
 // query/status; every write requires an explicit sysctl. Refusals return EINVAL / EBUSY / ENOTSUP, never EAGAIN.
+// Item 248: debug.phx_pmf_dytc_status serves the cached DYTC(2) status (TTL 5000 ms). A cache miss/refresh is
+// serialized on gPmfStatusLock and evaluates ACPI WITHOUT holding gPmfLock, so fast PMF sysctls and writes are
+// never stalled by a slow 0.3-3.6 s DYTC(2) call; a concurrent stale reader returns the cached value instead of
+// blocking. The cache is populated by probe(), refreshed after every successful DYTC apply, and TTL-refreshed
+// on read.
 static IOLock *gPmfLock = nullptr;
+static IOLock *gPmfStatusLock = nullptr;
 static IOACPIPlatformDevice *gPmfSb = nullptr;
 static IOACPIPlatformDevice *gPmfVpc0 = nullptr;
 static phxpmf::Core gPmf;
@@ -451,11 +458,34 @@ static int handlePmfDytcStatus(struct sysctl_oid *oidp, void *, int, struct sysc
         return ENOTSUP;
     if (req->newptr)
         return EINVAL;
+    int v = 0;
+    bool refresh = false;
     IOLockLock(gPmfLock);
-    if (gPmf.supported() && !gPmf.disarmed())
-        (void)gPmf.refreshStatus();
-    int v = static_cast<int>(gPmf.dytcStatusRaw());
+    v = static_cast<int>(gPmf.dytcStatusRaw());
+    refresh = gPmf.supported() && !gPmf.disarmed() && gPmf.statusRefreshDue();
     IOLockUnlock(gPmfLock);
+    if (refresh && gPmfStatusLock && IOLockTryLock(gPmfStatusLock)) {
+        // Re-check under the state lock: another reader may have refreshed before we got the status lock.
+        bool need = false;
+        IOLockLock(gPmfLock);
+        need = gPmf.supported() && !gPmf.disarmed() && gPmf.statusRefreshDue();
+        v = static_cast<int>(gPmf.dytcStatusRaw());
+        IOLockUnlock(gPmfLock);
+        if (need) {
+            uint32_t raw = 0u;
+            const bool ok = pmfDytcEval(nullptr, phxpmf::kDytcCmdGet, &raw);
+            IOLockLock(gPmfLock);
+            if (gPmf.supported() && !gPmf.disarmed()) {
+                if (ok)
+                    gPmf.commitStatusSuccess(raw);
+                else
+                    gPmf.commitStatusFailure(phxpmf::kErrEIO);
+                v = static_cast<int>(gPmf.dytcStatusRaw());
+            }
+            IOLockUnlock(gPmfLock);
+        }
+        IOLockUnlock(gPmfStatusLock);
+    }
     return sysctl_handle_int(oidp, &v, 0, req);
 }
 
@@ -565,7 +595,7 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_supported, CTLTYPE_INT | CTLFLAG_RD | CTLF
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_ver, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             handlePmfDytcVer, "I", "raw DYTC(1) version/caps query result");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
-            handlePmfDytcStatus, "I", "raw DYTC(2) status DWORD (refreshed on read)");
+            handlePmfDytcStatus, "I", "raw DYTC(2) status DWORD (cached; refreshed at most once per 5000 ms)");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_mode, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             handlePmfDytcMode, "I", "decoded DYTC v5 status (func[3:0] mode[5:4] lapmode[7:6] mmc[17:16])");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_reassert, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
@@ -617,9 +647,9 @@ void PhxCPPC::late(thread_call_param_t self, thread_call_param_t) {
     IOLockUnlock(gLock);
     const uint64_t c1 = gSnap[0].cap1, r = gSnap[0].req;
     gEnabled = (gSnap[0].en & 1) ? 1 : 0;
-    IOLog("PhxCPPC: %d CPUs, CPPC enabled %d, caps lowest %llu nonlinear %llu nominal %llu highest %llu, request max %llu "
+    IOLog("PhxCPPC %s: %d CPUs, CPPC enabled %d, caps lowest %llu nonlinear %llu nominal %llu highest %llu, request max %llu "
           "min %llu des %llu epp %llu, boost %s\n",
-          static_cast<int>(gNcpu), gEnabled, c1 & 0xff, (c1 >> 8) & 0xff, (c1 >> 16) & 0xff, (c1 >> 24) & 0xff,
+          kPhxCppcVersion, static_cast<int>(gNcpu), gEnabled, c1 & 0xff, (c1 >> 8) & 0xff, (c1 >> 16) & 0xff, (c1 >> 24) & 0xff,
           r & 0xff, (r >> 8) & 0xff, (r >> 16) & 0xff, (r >> 24) & 0xff, (gSnap[0].hwcr & kHwcrCpbDis) ? "off" : "on");
     pmfSetupAndProbe();
 }
@@ -647,8 +677,9 @@ bool PhxCPPC::start(IOService *provider) {
     }
     gLock = IOLockAlloc();
     gPmfLock = IOLockAlloc();
+    gPmfStatusLock = IOLockAlloc();
     regCall = thread_call_allocate(late, this);
-    if (!gLock || !gPmfLock || !regCall)
+    if (!gLock || !gPmfLock || !gPmfStatusLock || !regCall)
         return false;
     uint64_t d;
     clock_interval_to_deadline(20000, kMillisecondScale, &d);
@@ -666,6 +697,10 @@ void PhxCPPC::stop(IOService *provider) {
     if (registered)
         for (struct sysctl_oid *o : kOids)
             sysctl_unregister_oid(o);
+    // Lock order matches the refresh path: status lock -> PMF state lock. Holding the status lock
+    // ensures no in-flight DYTC(2) evaluation can still reference gPmfVpc0/gPmfSb when they are released.
+    if (gPmfStatusLock)
+        IOLockLock(gPmfStatusLock);
     if (gPmfLock) {
         IOLockLock(gPmfLock);
         gPmf.clear();
@@ -681,5 +716,7 @@ void PhxCPPC::stop(IOService *provider) {
         gPmfSb->release();
         gPmfSb = nullptr;
     }
+    if (gPmfStatusLock)
+        IOLockUnlock(gPmfStatusLock);
     IOService::stop(provider);
 }

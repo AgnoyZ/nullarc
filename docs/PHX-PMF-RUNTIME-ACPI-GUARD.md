@@ -1,8 +1,14 @@
-# PhxPMF Runtime Native ACPI Guard (Item 245)
+# PhxPMF Runtime Native ACPI Guard (Item 245 / Item 248)
 
 Status: **offline implementation and tests only.** No kext was installed or loaded, no EFI/AuxKC/NVRAM,
 sysctl or LaunchDaemon on the live host was modified, and no reboot was scheduled. The kext change is
 confined to `src/phxcppc/` (`PhxCPPC.kext`, `kKextBuild=36` and `src/phxbringup/` are untouched).
+
+**Item 248 follow-up (Wave 13B S2-1 live findings):** `PhxCPPC.kext` is now `1.0.4` and caches
+`debug.phx_pmf_dytc_status` (5000 ms TTL, refreshed after every successful DYTC apply) so a slow
+0.27–3.63 s `VPC0.DYTC(2)` ACPI call no longer stalls unrelated PMF sysctls; `phx-power-tune --watch`
+is load-gated (`socket_mw >= PMF_LOAD_MIN_MW`, default 25 W), debounced (`PMF_ANOMALY_STREAK`),
+cooldown-spaced (`PMF_HEAL_COOLDOWN_S`, default 30 s) and never reads `debug.phx_pmf_dytc_status`.
 
 ## 1. Hardware evidence (ThinkBook 16 G6+ AHP, Ryzen 7 8845H / Phoenix 1, Radeon 780M)
 
@@ -44,6 +50,17 @@ setters. `src/phxbringup/` has **zero changes**; `kKextBuild` stays **36**.
 - All ACPI evaluations run on a dedicated `IOLock` (`gPmfLock`), separate from the CPU MSR lock, and the
   PMF path adds no `wrmsr`/`rdmsr`. The kext still only starts on MSR-CPPC-capable AMD CPUs; on other
   hosts the existing `start()` refusal is unchanged.
+- **Item 248 `dytc_status` cache and lock discipline:** `PhxPmfCore` caches the DYTC v5 status
+  (`kStatusCacheTtlMs = 5000 ms`), populated by the startup probe, refreshed best-effort after every
+  successful DUAP apply, and TTL-refreshed on read. `handlePmfDytcStatus` serves a fresh cache with no
+  ACPI call. On a cache miss it takes a separate `gPmfStatusLock` with `IOLockTryLock` and evaluates
+  `VPC0.DYTC(2)` **without holding `gPmfLock`**, then commits the result/counters under `gPmfLock`.
+  Concurrent stale readers return the cached value immediately instead of blocking, and fast PMF
+  sysctls (`supported`, `dytc_ver`, `dytc_mode`, `applies`, `errors`, `rejected`, `disarmed`) are never
+  stalled by a slow DYTC(2) evaluation. A failed post-apply status refresh does not fail the completed
+  apply; it invalidates the cache so the next read retries after the TTL. Failed refresh attempts are
+  also TTL-throttled (`statusRefreshDue`), so repeated reads cannot hammer a slow/failing ACPI call.
+  The kext version is `1.0.4`.
 
 ### ACPI contract
 
@@ -82,7 +99,7 @@ not exposed. `debug.phx_pmf_dytc_reassert` is write-1-to-trigger and always read
 |---|---|---|
 | `phx_pmf_supported` | RO | 1 when `_SB`, `VPC0` and the `\_SB.ALIB` method (`validateObject`) were found |
 | `phx_pmf_dytc_ver` | RO | raw `DYTC(1)` result |
-| `phx_pmf_dytc_status` | RO | raw `DYTC(2)` status; refreshed on read (read-only) |
+| `phx_pmf_dytc_status` | RO | raw `DYTC(2)` status DWORD; cached, refreshed at most once per 5000 ms TTL (and after every successful DYTC apply) |
 | `phx_pmf_dytc_mode` | RO | packed decoded status (`func[3:0] mode[5:4] lapmode[7:6] mmc[17:16]`) |
 | `phx_pmf_dytc_reassert` | RW | write 1: whitelisted DUAP reassert; 0 = noop |
 | `phx_pmf_alib_mw` | RW | 0 disabled; `[15000, 50000]` mW: one ALIB(0x0C) write; reads last applied value |
@@ -101,7 +118,9 @@ not exposed. `debug.phx_pmf_dytc_reassert` is write-1-to-trigger and always read
   until reset/reboot.
 - **No `EAGAIN`:** refusals return `EINVAL` (22), `EBUSY` (16), `ENOTSUP` (45) or `EIO` (5). XNU
   `sysctl_root()` spins forever on `EAGAIN` (35).
-- **Serialization:** every evaluation holds `gPmfLock`; `sysctl_handle_int` runs outside the lock.
+- **Serialization:** write evaluations hold `gPmfLock`; the TTL-cached `dytc_status` refresh holds
+  `gPmfStatusLock` and evaluates ACPI with `gPmfLock` released (lock order `gPmfStatusLock` →
+  `gPmfLock`); `sysctl_handle_int` runs outside the lock.
 
 ## 3. Resident daemon: `phx-power-tune.sh --watch`
 
@@ -117,30 +136,42 @@ New config keys (all validated, out-of-range values warn and keep defaults):
 | `PMF_WATCH` | `1` | 1 = stay resident under `--watch`; 0 = one-shot only |
 | `PMF_POLL_S` | `3` | poll interval (1..60 s) |
 | `PMF_STAPM_FLOOR_W` | `35` | AC STAPM floor in W |
+| `PMF_LOAD_MIN_MW` | `25000` | `debug.phx_pm_socket_mw` load gate in mW; below it (idle) anomalies never heal (`0` = legacy always-on) |
 | `PMF_THERM_CEIL_C` | `78` | hard thermal ceiling in °C |
 | `PMF_AC_LIMIT_MW` | `45000` | AC ALIB wall in mW (override e.g. `32000` for a real 60 W adapter) |
 | `PMF_BATT_LIMIT_MW` | `25000` | battery ALIB wall in mW |
 | `CPPC_BATT_MAX` | `135` | battery `debug.phx_cppc_max` |
-| `PMF_FALLBACK_CPPC_MAX` | `130` | backoff `debug.phx_cppc_max` |
-| `PMF_HEAL_INTERVAL_S` | `10` | minimum seconds between heal attempts |
-| `PMF_BACKOFF_S` | `60` | extended heal interval while in backoff |
+| `PMF_BACKOFF_CPPC_MAX` | `130` | backoff `debug.phx_cppc_max` |
+| `PMF_HEAL_COOLDOWN_S` | `30` | minimum seconds between loaded heal attempts |
+| `PMF_BACKOFF_S` | `60` | extended heal interval in backoff and idle recovery window |
 | `PMF_WRITE_GAP_S` | `2` | gap between reassert and ALIB writes (kernel cooldown is 1 s) |
 | `PMF_RECOVER_W` | `40` | `stapm_cur >= 40 W` restores AC CPPC ceiling and leaves backoff |
 | `PMF_BACKOFF_W` | `25` | after 3 heals with `stapm_cur < 25 W` enter backoff |
-| `PMF_CONFIRM_SAMPLES` | `2` | consecutive anomaly samples required before a heal |
+| `PMF_ANOMALY_STREAK` | `2` | consecutive loaded anomaly samples required before a heal |
+
+Legacy Item 245 keys are accepted silently: `PMF_CONFIRM_SAMPLES` → `PMF_ANOMALY_STREAK`,
+`PMF_FALLBACK_CPPC_MAX` → `PMF_BACKOFF_CPPC_MAX`, and `PMF_HEAL_INTERVAL_S` only when longer than
+`PMF_HEAL_COOLDOWN_S` (the old 10 s default cannot lower the 30 s floor).
 
 Watch behavior:
 
 - **Healthy AC is strictly zero-write:** with `stapm_cur >= PMF_STAPM_FLOOR_W` and
   `(throttler & 0x3) == 0`, no sysctl is written. `EDC_GFX` bit 12 (`0x1000`/`4096`) is ignored.
+- **Load gate:** an anomaly (`stapm_cur < PMF_STAPM_FLOOR_W` or `throttler & 0x3`) is actionable only
+  when `debug.phx_pm_socket_mw >= PMF_LOAD_MIN_MW` (25 W default; idle is 4–15 W, 8-core load is
+  44–50 W). At idle the anomaly counter resets and the watch never heals, never increments the strike
+  counter and never enters backoff; the idle suppression is logged once per episode.
 - **Thermal hard guard:** if the maximum of `debug.phx_smc_temp_mc` (milli-°C),
   `debug.phx_pm_soc_temp` / `debug.phx_pm_gfx_temp` (centi-°C × 10) is `>= PMF_THERM_CEIL_C`, or if no
   sensor is readable, **all** watch writes are suppressed (fail-closed).
-- **Debounce:** two consecutive anomalous samples on AC confirm a heal. One sample is ignored.
-- **Heal:** log `stapm_cur`, `throttler`, `socket_mw`, `temp`, `dytc_status`, `pmf_supported`, then write
+- **Debounce & cooldown:** `PMF_ANOMALY_STREAK` consecutive loaded anomalous samples (2) confirm a
+  heal; `PMF_HEAL_COOLDOWN_S` (30 s) spaces attempts so the watch does not fight the EC mid-load.
+- **Heal:** log `stapm_cur`, `throttler`, `socket_mw`, `temp`, `pmf_supported`, then write
   `debug.phx_pmf_dytc_reassert=1`, wait `PMF_WRITE_GAP_S`, write `debug.phx_pmf_alib_mw=$PMF_AC_LIMIT_MW`.
-- **Backoff:** after 3 heal attempts with `stapm_cur < PMF_BACKOFF_W`, enter backoff and set
-  `debug.phx_cppc_max=130`; recover at `stapm_cur >= PMF_RECOVER_W` back to the AC ceiling.
+  The watch loop never reads `debug.phx_pmf_dytc_status`.
+- **Backoff:** after 3 loaded heal attempts with `stapm_cur < PMF_BACKOFF_W`, enter backoff and set
+  `debug.phx_cppc_max=130`; recover at `stapm_cur >= PMF_RECOVER_W`, or after `PMF_BACKOFF_S` idle,
+  back to the AC ceiling.
 - **Power source:** `ioreg -r -c AppleSmartBattery` `ExternalConnected` first, then `pmset -g batt`
   fallback; `AdapterDetails.Watts` is never parsed. AC ceiling is `CPPC_MAX` when it is `1..255`
   (else `160`), battery is `CPPC_BATT_MAX=135` + `PMF_BATT_LIMIT_MW=25000`. Transitions apply/restore
@@ -164,10 +195,12 @@ Watch behavior:
 ## 5. Offline validation
 
 - `make test-phx-pmf-core` — ASan/UBSan host suite for `PhxPmfCore` (packet bytes, DYTC decode,
-  whitelist, `[15000, 50000]` bounds, cooldown `EBUSY`, 3-failure `disarmed`, never `EAGAIN`).
-- `make test-phx-pmf` — core + `tests/test_phx_power_tune_pmf.py` (17 end-to-end watch state-machine
-  tests with fake sysctl/ioreg/pmset/sleep/date) + existing `tests/test_phx_power_tune.py` and
-  `tests/test_phxcppc.py`.
+  whitelist, `[15000, 50000]` bounds, cooldown `EBUSY`, 3-failure `disarmed`, never `EAGAIN`, DYTC
+  status 5000 ms TTL cache and post-apply refresh).
+- `make test-phx-pmf` — core + `tests/test_phx_power_tune_pmf.py` (25 end-to-end watch state-machine
+  tests with fake sysctl/ioreg/pmset/sleep/date, including idle load gating, debounce, cooldown,
+  backoff/recovery, legacy config parsing and zero `dytc_status` reads) + existing
+  `tests/test_phx_power_tune.py` and `tests/test_phxcppc.py`.
 - `make -j2` / `sh src/phxcppc/build.sh <MacKernelSDK>` — builds `PhxCPPC.kext` with zero warnings and
   verifies `codesign --verify --deep --strict`; every undefined symbol is exported by
   `BootKernelExtensions.kc`.
@@ -196,7 +229,7 @@ Watch behavior:
 ## 7. Files
 
 - `src/phxcppc/PhxPmfCore.h`, `src/phxcppc/PhxPmfCore.cpp`, `src/phxcppc/PhxCPPC.cpp`,
-  `src/phxcppc/Info.plist` (1.0.3, `com.apple.iokit.IOACPIFamily`), `src/phxcppc/kmod_info.c`,
+  `src/phxcppc/Info.plist` (1.0.4, `com.apple.iokit.IOACPIFamily`), `src/phxcppc/kmod_info.c`,
   `src/phxcppc/build.sh` (compiles core, ad-hoc signs, verifies `--deep --strict`).
 - `tools/phx-power-tune/phx-power-tune.sh`, `local.nullarc.phx-power-tune.conf`,
   `local.nullarc.phx-power-tune.plist`, `README.md`.

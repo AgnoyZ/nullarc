@@ -210,9 +210,10 @@ class SyntaxTest(unittest.TestCase):
         self.assertEqual(sorted(config), sorted([
             'PM_CG', 'PM_MODE', 'PM_GFX_MIN', 'PM_GFX_MAX', 'CPPC_ENABLE', 'CPPC_BOOST', 'CPPC_MIN',
             'CPPC_MAX', 'CPPC_EPP', 'PHX_SDMA_UNHALT', 'PHX_GFXOFF', 'PMF_WATCH', 'PMF_POLL_S',
-            'PMF_STAPM_FLOOR_W', 'PMF_THERM_CEIL_C', 'PMF_AC_LIMIT_MW', 'PMF_BATT_LIMIT_MW',
-            'CPPC_BATT_MAX', 'PMF_FALLBACK_CPPC_MAX', 'PMF_HEAL_INTERVAL_S', 'PMF_BACKOFF_S',
-            'PMF_WRITE_GAP_S', 'PMF_RECOVER_W', 'PMF_BACKOFF_W', 'PMF_CONFIRM_SAMPLES']))
+            'PMF_STAPM_FLOOR_W', 'PMF_LOAD_MIN_MW', 'PMF_THERM_CEIL_C', 'PMF_AC_LIMIT_MW',
+            'PMF_BATT_LIMIT_MW', 'CPPC_BATT_MAX', 'PMF_BACKOFF_CPPC_MAX', 'PMF_HEAL_COOLDOWN_S',
+            'PMF_BACKOFF_S', 'PMF_WRITE_GAP_S', 'PMF_RECOVER_W', 'PMF_BACKOFF_W',
+            'PMF_ANOMALY_STREAK']))
 
 
 class TuneTest(unittest.TestCase):

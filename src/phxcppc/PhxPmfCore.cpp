@@ -87,6 +87,10 @@ void Core::reset() {
     status_.mode = 0u;
     status_.lapmode = 0u;
     status_.mmc = 0u;
+    statusFetchedMs_ = 0u;
+    statusAttemptMs_ = 0u;
+    statusValid_ = false;
+    statusAttempted_ = false;
     dytcVerRaw_ = 0u;
     dytcMode_ = 0u;
     alibMw_ = 0u;
@@ -160,18 +164,68 @@ int Core::queryVersion() {
     return 0;
 }
 
+void Core::commitStatusSuccess(uint32_t raw) {
+    status_ = decodeDytcStatus(raw);
+    dytcMode_ = dytcModePacked(status_);
+    statusFetchedMs_ = nowMs();
+    statusAttemptMs_ = statusFetchedMs_;
+    statusValid_ = true;
+    statusAttempted_ = true;
+    noteSuccess();
+}
+
+void Core::commitStatusFailure(uint32_t err) {
+    statusValid_ = false;
+    statusAttemptMs_ = nowMs();
+    statusAttempted_ = true;
+    noteFailure(err);
+}
+
+void Core::invalidateStatusCache() {
+    statusValid_ = false;
+    statusFetchedMs_ = 0u;
+    statusAttemptMs_ = nowMs();
+    statusAttempted_ = true;
+}
+
+bool Core::statusCacheFresh() const {
+    if (!statusValid_)
+        return false;
+    const uint64_t now = nowMs();
+    if (now < statusFetchedMs_)
+        return false;
+    return (now - statusFetchedMs_) < static_cast<uint64_t>(kStatusCacheTtlMs);
+}
+
+bool Core::statusRefreshDue() const {
+    if (statusCacheFresh())
+        return false;
+    if (!statusAttempted_)
+        return true;
+    const uint64_t now = nowMs();
+    if (now < statusAttemptMs_)
+        return true;
+    return (now - statusAttemptMs_) >= static_cast<uint64_t>(kStatusCacheTtlMs);
+}
+
 int Core::refreshStatus() {
     if (!supported_ || !hasBackend_ || !backend_.dytc)
         return kErrENOTSUP;
     uint32_t raw = 0u;
     if (!dytcCall(kDytcCmdGet, &raw)) {
-        noteFailure(kErrEIO);
+        commitStatusFailure(kErrEIO);
         return kErrEIO;
     }
-    status_ = decodeDytcStatus(raw);
-    dytcMode_ = dytcModePacked(status_);
-    noteSuccess();
+    commitStatusSuccess(raw);
     return 0;
+}
+
+int Core::refreshStatusIfStale() {
+    if (!supported_ || !hasBackend_ || !backend_.dytc)
+        return kErrENOTSUP;
+    if (statusCacheFresh())
+        return 0;
+    return refreshStatus();
 }
 
 int Core::probe() {
@@ -213,6 +267,15 @@ int Core::reassertDytc(uint32_t mode) {
     applies_++;
     lastWriteMs_ = now;
     hasWritten_ = true;
+    // Item 248: refresh the cached DYTC status after every successful apply. Best effort: a failed
+    // status query must not turn a completed apply into a write failure; invalidate the cache so the
+    // next dytc_status read retries through the normal refresh path.
+    uint32_t raw = 0u;
+    if (dytcCall(kDytcCmdGet, &raw)) {
+        commitStatusSuccess(raw);
+    } else {
+        invalidateStatusCache();
+    }
     return 0;
 }
 

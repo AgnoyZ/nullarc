@@ -26,6 +26,7 @@ args=("$@")
 
 sysctl_get() {
     local key="$1" line k v
+    printf '%s\n' "$key" >> "$base/reads"
     while IFS= read -r line; do
         k="${line%%=*}"
         v="${line#*=}"
@@ -248,6 +249,7 @@ class Harness:
         for path in (self.off, self.mark, self.log, self.conf):
             path.parent.mkdir(parents=True, exist_ok=True)
         self.writes = self.fake / 'writes'
+        self.reads = self.fake / 'reads'
 
     def run(self, polls, conf=None, args=('--watch',), watch_max=None):
         base_sysctl = dict(BASE)
@@ -282,6 +284,7 @@ class Harness:
         else:
             (self.fake / 'ioreg_empty').unlink(missing_ok=True)
         self.writes.write_text('')
+        self.reads.write_text('')
         self.log.unlink(missing_ok=True)
         self.off.unlink(missing_ok=True)
         self.conf.unlink(missing_ok=True)
@@ -329,11 +332,13 @@ class PmfWatchTest(unittest.TestCase):
 
     def test_single_glitch_sample_is_debounced(self):
         polls = [
-            {'power': 'ac'},
+            {'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '45000'}},
             {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '15',
-                                       'debug.phx_pm_throttler': '1'}},
+                                       'debug.phx_pm_throttler': '1',
+                                       'debug.phx_pm_socket_mw': '45000'}},
             {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '50',
-                                       'debug.phx_pm_throttler': '0'}},
+                                       'debug.phx_pm_throttler': '0',
+                                       'debug.phx_pm_socket_mw': '45000'}},
             {'power': 'ac'},
         ]
         result, writes, log = self.h.run(polls)
@@ -343,10 +348,10 @@ class PmfWatchTest(unittest.TestCase):
 
     def test_ec_drop_to_15w_triggers_dytc_reassert_and_alib_45w(self):
         polls = [
-            {'power': 'ac'},
+            {'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '45000'}},
             {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '15',
                                        'debug.phx_pm_throttler': '1',
-                                       'debug.phx_pm_socket_mw': '25000'}},
+                                       'debug.phx_pm_socket_mw': '45000'}},
             {'power': 'ac'},
         ]
         result, writes, log = self.h.run(polls)
@@ -357,7 +362,8 @@ class PmfWatchTest(unittest.TestCase):
         self.assertLess(ww.index('debug.phx_pmf_dytc_reassert=1'),
                         ww.index('debug.phx_pmf_alib_mw=45000'))
         self.assertIn('EC anomaly confirmed stapm_cur=15 throttler=1', log)
-        self.assertIn('dytc_status=65746', log)
+        self.assertNotIn('dytc_status', log)
+        self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
         self.assertIn('PMF DYTC DUAP reassert triggered', log)
         self.assertIn('PMF ALIB(0x0C) equalized limit -> 45000mW', log)
 
@@ -369,7 +375,8 @@ class PmfWatchTest(unittest.TestCase):
             ('gfx centi-C ceiling', {'debug.phx_pm_gfx_temp': '7800'}),
         ]:
             with self.subTest(case=label):
-                sysctl = {'debug.phx_pm_stapm_cur_mw': '15', 'debug.phx_pm_throttler': '1'}
+                sysctl = {'debug.phx_pm_stapm_cur_mw': '15', 'debug.phx_pm_throttler': '1',
+                          'debug.phx_pm_socket_mw': '45000'}
                 sysctl.update(override)
                 polls = [{'power': 'ac', 'sysctl': sysctl}] * 4
                 result, writes, log = self.h.run(polls)
@@ -381,6 +388,7 @@ class PmfWatchTest(unittest.TestCase):
     def test_just_below_thermal_ceiling_still_heals(self):
         polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '15',
                                              'debug.phx_pm_throttler': '1',
+                                             'debug.phx_pm_socket_mw': '45000',
                                              'debug.phx_smc_temp_mc': '77999'}}] * 3
         result, writes, log = self.h.run(polls)
         self.assertEqual(result.returncode, 0, log)
@@ -391,6 +399,7 @@ class PmfWatchTest(unittest.TestCase):
     def test_missing_thermal_sensor_fails_closed(self):
         polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '15',
                                              'debug.phx_pm_throttler': '1',
+                                             'debug.phx_pm_socket_mw': '45000',
                                              'debug.phx_smc_temp_mc': None,
                                              'debug.phx_pm_soc_temp': None,
                                              'debug.phx_pm_gfx_temp': None}}] * 3
@@ -401,9 +410,10 @@ class PmfWatchTest(unittest.TestCase):
 
     def test_fake_watts_60_on_ac_does_not_limit_ac_power(self):
         # ioreg reports AdapterDetails.Watts=60 (SMCBatteryManager default) with ExternalConnected=Yes.
-        polls = [{'power': 'ac'},
+        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '45000'}},
                  {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '15',
-                                            'debug.phx_pm_throttler': '1'}},
+                                            'debug.phx_pm_throttler': '1',
+                                            'debug.phx_pm_socket_mw': '45000'}},
                  {'power': 'ac'}]
         result, writes, log = self.h.run(polls)
         self.assertEqual(result.returncode, 0, log)
@@ -413,9 +423,10 @@ class PmfWatchTest(unittest.TestCase):
         self.assertNotIn('debug.phx_pmf_alib_mw=36000', ww)
 
     def test_ac_limit_can_be_explicitly_overridden_for_a_real_60w_adapter(self):
-        polls = [{'power': 'ac'},
+        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '45000'}},
                  {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '15',
-                                            'debug.phx_pm_throttler': '1'}},
+                                            'debug.phx_pm_throttler': '1',
+                                            'debug.phx_pm_socket_mw': '45000'}},
                  {'power': 'ac'}]
         result, writes, log = self.h.run(polls, conf='PMF_AC_LIMIT_MW=32000\n')
         self.assertEqual(result.returncode, 0, log)
@@ -455,12 +466,14 @@ class PmfWatchTest(unittest.TestCase):
         self.assertIn('power=battery (AC->battery)', log)
 
     def test_three_heals_below_25w_enter_backoff_with_cppc_130_then_recover(self):
-        polls = [{'power': 'ac'}]
+        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '45000'}}]
         polls += [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '20',
-                                             'debug.phx_pm_throttler': '1'}}] * 10
+                                             'debug.phx_pm_throttler': '1',
+                                             'debug.phx_pm_socket_mw': '45000'}}] * 10
         polls += [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '42',
-                                             'debug.phx_pm_throttler': '0'}}] * 4
-        result, writes, log = self.h.run(polls)
+                                             'debug.phx_pm_throttler': '0',
+                                             'debug.phx_pm_socket_mw': '45000'}}] * 2
+        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertGreaterEqual(ww.count('debug.phx_pmf_dytc_reassert=1'), 3)
@@ -471,11 +484,11 @@ class PmfWatchTest(unittest.TestCase):
         self.assertIn('recovered stapm_cur=42W >= 40W; restoring CPPC max 160', log)
 
     def test_degraded_mode_without_kernel_pmf_sysctls_logs_and_shaves_cppc(self):
-        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pmf_supported': None}},
-                 {'power': 'ac', 'sysctl': {'debug.phx_pmf_supported': None,
+        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pmf_supported': None,
                                             'debug.phx_pm_stapm_cur_mw': '20',
-                                            'debug.phx_pm_throttler': '1'}}] * 10
-        result, writes, log = self.h.run(polls)
+                                            'debug.phx_pm_throttler': '1',
+                                            'debug.phx_pm_socket_mw': '45000'}}] * 10
+        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertFalse(any(w.startswith('debug.phx_pmf_') for w in ww), ww)
@@ -537,6 +550,149 @@ class PmfWatchTest(unittest.TestCase):
         self.assertEqual(writes, BOOT_WRITES)
         self.assertNotIn('watch: started', log)
         self.assertTrue(log.rstrip().endswith('] done'))
+
+    # ---- Item 248: load-gated, debounced, non-intrusive watch ----
+
+    def test_idle_low_stapm_is_load_gated_with_zero_heals_strikes_backoff_or_dytc_reads(self):
+        idle = {'debug.phx_pm_socket_mw': '8000', 'debug.phx_pm_stapm_cur_mw': '10',
+                'debug.phx_pm_throttler': '1'}
+        polls = [{'power': 'ac', 'sysctl': dict(idle)} for _ in range(20)]
+        result, writes, log = self.h.run(polls)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('EC anomaly confirmed', log)
+        self.assertNotIn('entering backoff', log)
+        self.assertNotIn('recovered', log)
+        # Low-noise: the idle suppression is logged once, not once per poll.
+        self.assertEqual(log.count('low STAPM at idle ignored'), 1)
+        self.assertIn('load_min=25000mW', log)
+        self.assertIn('cooldown=30s', log)
+        reads = self.h.reads.read_text().splitlines()
+        self.assertNotIn('debug.phx_pmf_dytc_status', reads)
+
+    def test_loaded_single_sample_dip_is_debounced_by_streak(self):
+        healthy = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '50',
+                   'debug.phx_pm_throttler': '0'}
+        dip = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '20',
+               'debug.phx_pm_throttler': '1'}
+        polls = [
+            {'power': 'ac', 'sysctl': dict(healthy)},
+            {'power': 'ac', 'sysctl': dict(dip)},
+            {'power': 'ac', 'sysctl': dict(healthy)},
+            {'power': 'ac', 'sysctl': dict(healthy)},
+        ]
+        result, writes, log = self.h.run(polls)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('EC anomaly confirmed', log)
+
+        # A two-sample loaded dip is still below PMF_ANOMALY_STREAK=3.
+        polls = [
+            {'power': 'ac', 'sysctl': dict(healthy)},
+            {'power': 'ac', 'sysctl': dict(dip)},
+            {'power': 'ac', 'sysctl': dict(dip)},
+            {'power': 'ac', 'sysctl': dict(healthy)},
+        ]
+        result, writes, log = self.h.run(polls, conf='PMF_ANOMALY_STREAK=3\n')
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('EC anomaly confirmed', log)
+
+    def test_sustained_loaded_dip_heals_once_then_respects_cooldown(self):
+        loaded = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '20',
+                  'debug.phx_pm_throttler': '1'}
+        polls = [{'power': 'ac', 'sysctl': dict(loaded)} for _ in range(10)]
+        result, writes, log = self.h.run(polls)
+        self.assertEqual(result.returncode, 0, log)
+        ww = watch_writes(writes)
+        self.assertEqual(ww.count('debug.phx_pmf_dytc_reassert=1'), 1)
+        self.assertEqual(ww.count('debug.phx_pmf_alib_mw=45000'), 1)
+        self.assertLess(ww.index('debug.phx_pmf_dytc_reassert=1'),
+                        ww.index('debug.phx_pmf_alib_mw=45000'))
+        self.assertEqual(log.count('EC anomaly confirmed'), 1)
+        self.assertNotIn('debug.phx_cppc_max=130', ww)
+        self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
+
+    def test_persistent_loaded_failure_backs_off_then_recovers_when_stable(self):
+        loaded = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '20',
+                  'debug.phx_pm_throttler': '1'}
+        stable = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '45',
+                  'debug.phx_pm_throttler': '0'}
+        polls = [{'power': 'ac', 'sysctl': dict(loaded)} for _ in range(10)]
+        polls += [{'power': 'ac', 'sysctl': dict(stable)} for _ in range(2)]
+        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\n')
+        self.assertEqual(result.returncode, 0, log)
+        ww = watch_writes(writes)
+        self.assertGreaterEqual(ww.count('debug.phx_pmf_dytc_reassert=1'), 3)
+        self.assertIn('debug.phx_cppc_max=130', ww)
+        self.assertIn('debug.phx_cppc_max=160', ww)
+        self.assertLess(ww.index('debug.phx_cppc_max=130'), ww.index('debug.phx_cppc_max=160'))
+        self.assertIn('entering backoff and setting CPPC max 130', log)
+        self.assertIn('recovered stapm_cur=45W >= 40W; restoring CPPC max 160', log)
+        self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
+
+    def test_backoff_recovers_after_idle_cooldown(self):
+        loaded = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '20',
+                  'debug.phx_pm_throttler': '1'}
+        idle = {'debug.phx_pm_socket_mw': '8000', 'debug.phx_pm_stapm_cur_mw': '10',
+                'debug.phx_pm_throttler': '1'}
+        polls = [{'power': 'ac', 'sysctl': dict(loaded)} for _ in range(5)]
+        polls += [{'power': 'ac', 'sysctl': dict(idle)} for _ in range(3)]
+        conf = ('PMF_ANOMALY_STREAK=1\nPMF_HEAL_COOLDOWN_S=1\nPMF_BACKOFF_S=5\n'
+                'PMF_WRITE_GAP_S=0\n')
+        result, writes, log = self.h.run(polls, conf=conf)
+        self.assertEqual(result.returncode, 0, log)
+        ww = watch_writes(writes)
+        self.assertIn('debug.phx_cppc_max=130', ww)
+        self.assertIn('debug.phx_cppc_max=160', ww)
+        self.assertLess(ww.index('debug.phx_cppc_max=130'), ww.index('debug.phx_cppc_max=160'))
+        self.assertIn('entering backoff and setting CPPC max 130', log)
+        self.assertIn('recovered idle for', log)
+        self.assertIn('restoring CPPC max 160 and leaving backoff', log)
+
+    def test_existing_legacy_conf_without_new_keys_parses_with_safe_defaults(self):
+        legacy_conf = '\n'.join([
+            'PM_CG=1', 'PM_MODE=1', 'PM_GFX_MIN=0', 'PM_GFX_MAX=0', 'CPPC_ENABLE=1',
+            'CPPC_BOOST=1', 'CPPC_MIN=-2', 'CPPC_MAX=-2', 'CPPC_EPP=128', 'PHX_SDMA_UNHALT=0',
+            'PHX_GFXOFF=0', 'PMF_WATCH=1', 'PMF_POLL_S=3', 'PMF_STAPM_FLOOR_W=35',
+            'PMF_THERM_CEIL_C=78', 'PMF_AC_LIMIT_MW=45000', 'PMF_BATT_LIMIT_MW=25000',
+            'CPPC_BATT_MAX=135', 'PMF_FALLBACK_CPPC_MAX=130', 'PMF_HEAL_INTERVAL_S=10',
+            'PMF_BACKOFF_S=60', 'PMF_WRITE_GAP_S=2', 'PMF_RECOVER_W=40', 'PMF_BACKOFF_W=25',
+            'PMF_CONFIRM_SAMPLES=2']) + '\n'
+        idle = {'debug.phx_pm_socket_mw': '8000', 'debug.phx_pm_stapm_cur_mw': '10',
+                'debug.phx_pm_throttler': '1'}
+        polls = [{'power': 'ac', 'sysctl': dict(idle)} for _ in range(5)]
+        result, writes, log = self.h.run(polls, conf=legacy_conf)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertNotIn('unknown config key', log)
+        self.assertNotIn('WARN:', log)
+        # New keys fall back to their safe defaults; the legacy 10 s heal interval cannot
+        # lower the 30 s cooldown floor.
+        self.assertIn('load_min=25000mW', log)
+        self.assertIn('backoff_cppc=130', log)
+        self.assertIn('streak=2', log)
+        self.assertIn('cooldown=30s', log)
+        self.assertEqual(watch_writes(writes), [])
+
+    def test_legacy_alias_keys_still_map_to_the_new_knobs(self):
+        conf = 'PMF_HEAL_INTERVAL_S=120\nPMF_FALLBACK_CPPC_MAX=120\nPMF_CONFIRM_SAMPLES=3\n'
+        result, writes, log = self.h.run([{'power': 'ac'}], conf=conf, watch_max=1)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertNotIn('unknown config key', log)
+        self.assertIn('cooldown=120s', log)
+        self.assertIn('backoff_cppc=120', log)
+        self.assertIn('streak=3', log)
+
+    def test_load_gate_zero_restores_legacy_idle_healing(self):
+        idle = {'debug.phx_pm_socket_mw': '8000', 'debug.phx_pm_stapm_cur_mw': '10',
+                'debug.phx_pm_throttler': '1'}
+        polls = [{'power': 'ac', 'sysctl': dict(idle)} for _ in range(3)]
+        result, writes, log = self.h.run(polls, conf='PMF_LOAD_MIN_MW=0\n')
+        self.assertEqual(result.returncode, 0, log)
+        ww = watch_writes(writes)
+        self.assertIn('debug.phx_pmf_dytc_reassert=1', ww)
+        self.assertIn('debug.phx_pmf_alib_mw=45000', ww)
+        self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
 
 
 if __name__ == '__main__':
