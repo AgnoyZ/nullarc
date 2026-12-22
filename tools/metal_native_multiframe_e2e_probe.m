@@ -34,10 +34,17 @@
  *             3 --live refused without --i-understand-live-gpu;
  *             4 Metal setup/runtime failure.
  *
+ * Wave 14D (Item 257): every render stage binds its vertex buffer with an explicit
+ * attributeStride (sizeof(ProbeVertex) == 32 B) and Case C renders into an
+ * IOSurface-backed offscreen target, so the native G2 path can consume both.
+ * Windowed layers are torn down with a runloop pump before exit so QuartzCore
+ * releases drawable IOSurfaces and SurfaceShare teardown telemetry can reach 0.
+ *
  * Build:
  *   xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal \
  *       -framework Foundation -framework QuartzCore -framework CoreGraphics \
- *       -framework AppKit tools/metal_native_multiframe_e2e_probe.m \
+ *       -framework AppKit -framework IOSurface \
+ *       tools/metal_native_multiframe_e2e_probe.m \
  *       -o build/tools/metal_native_multiframe_e2e_probe
  */
 
@@ -45,6 +52,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AppKit/AppKit.h>
+#import <IOSurface/IOSurface.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -105,6 +113,17 @@ static const char *env_or_unset(const char *name)
 static int env_exact_one(const char *v)
 {
     return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+}
+
+typedef struct {
+    float pos[4];
+    float col[4];
+} ProbeVertex;
+
+/* Explicit vertex stride used by every render stage (matches attributeStride:sizeof(ProbeVertex)). */
+static uint32_t probe_vertex_stride_bytes(void)
+{
+    return (uint32_t)sizeof(ProbeVertex);
 }
 
 /* ---- Pure contract mirrors (exercised offline by --self-test) ------------------------------------------------ */
@@ -331,13 +350,17 @@ static void print_env_summary(void)
                                                  getenv("NVMTL_NO_NATIVE_OPTIN"));
     printf("env: NVMTL_BACKEND=%s NVMTL_COMPUTE_BACKEND=%s NVMTL_COMPUTE_P3=%s "
            "NVMTL_BLIT_BACKEND=%s NVMTL_RENDER_BACKEND=%s NVMTL_RENDER_ALLOW_PROC=%s "
-           "NVMTL_RENDER_G2=%s NVMTL_RENDER_PRESENT=%s NVMTL_NATIVE_BUS_TAKEOVER=%s "
-           "NVMTL_NATIVE_BUS_PRESENT=%s NVMTL_NATIVE_APP_ALLOWLIST=%s "
-           "NVMTL_TELEMETRY_SUMMARY=%s render_mode=%s present_gate=%s native_optin_active=%d\n",
+           "NVMTL_RENDER_G2=%s NVMTL_RENDER_PRESENT=%s NVMTL_AIR_COMPILER=%s "
+           "NVMTL_AIR_GRAPHICS_COMPILER=%s NVMTL_RENDER_G2_AIR_NIR=%s "
+           "NVMTL_NATIVE_BUS_TAKEOVER=%s NVMTL_NATIVE_BUS_PRESENT=%s "
+           "NVMTL_NATIVE_APP_ALLOWLIST=%s NVMTL_TELEMETRY_SUMMARY=%s "
+           "render_mode=%s present_gate=%s native_optin_active=%d\n",
            env_or_unset("NVMTL_BACKEND"), env_or_unset("NVMTL_COMPUTE_BACKEND"),
            env_or_unset("NVMTL_COMPUTE_P3"), env_or_unset("NVMTL_BLIT_BACKEND"),
            env_or_unset("NVMTL_RENDER_BACKEND"), env_or_unset("NVMTL_RENDER_ALLOW_PROC"),
            env_or_unset("NVMTL_RENDER_G2"), env_or_unset("NVMTL_RENDER_PRESENT"),
+           env_or_unset("NVMTL_AIR_COMPILER"), env_or_unset("NVMTL_AIR_GRAPHICS_COMPILER"),
+           env_or_unset("NVMTL_RENDER_G2_AIR_NIR"),
            env_or_unset("NVMTL_NATIVE_BUS_TAKEOVER"), env_or_unset("NVMTL_NATIVE_BUS_PRESENT"),
            env_or_unset("NVMTL_NATIVE_APP_ALLOWLIST"), env_or_unset("NVMTL_TELEMETRY_SUMMARY"),
            env_optin_selected() ? "optin" : "control",
@@ -348,17 +371,23 @@ static void print_dry_run(void)
 {
     printf("metal_native_multiframe_e2e_probe: MODE=dry-run gpu_calls=0 state=skipped\n");
     print_env_summary();
+    printf("plan: vertex_binding=MTLBuffer_attributeStride_%u iosurface_offscreen=1 "
+           "teardown_runloop_pump=1\n", probe_vertex_stride_bytes());
     printf("plan: case=A frames=%u layer=CAMetalLayer windowed=1 pixel_format=BGRA8Unorm "
            "animated_color=1 sampled_readback=1 expect_present_native_ok=%u "
            "expect_radv_fallbacks=0 expect_surfshare_peak_live<=%u expect_surfshare_live_end=0\n",
            PROBE_FRAMES_A, PROBE_FRAMES_A, PROBE_POOL_MAX);
     printf("plan: case=B sizes=256x256,384x256,128x128 frames_each=%u resize_midstream=1 "
-           "expect_exact_readback_each=1 expect_stale_surfshare_entries=0\n", PROBE_RESIZE_FRAMES);
+           "expect_exact_readback_each=1 expect_stale_surfshare_entries=0 "
+           "expect_surfshare_live_end=0\n", PROBE_RESIZE_FRAMES);
     printf("plan: case=C stages=compute_p3,render_g2,cp_dma_blit,windowed_native_present "
            "sync=MTLEvent_signal_wait single_process=1 expect_bus_takeover_fallbacks=0 "
-           "expect_radv_fallbacks=0 exact_required=1\n");
-    printf("plan: case=D headless_layer=1 expect_headless_rejects>=1 non_allowlisted=1 "
-           "expect_native_optin_active=0 default_radv=1\n");
+           "expect_radv_fallbacks=0 exact_required=1 expect_present_native_ok>=1 "
+           "expect_surfshare_live_end=0\n");
+    printf("plan: case=D headless_layer=1 expect_headless_rejects>=1 "
+           "expect_present_native_ok=0 default_radv_when_not_allowlisted=1\n");
+    printf("plan: probe_vs_telemetry=probe_output_reports_measured_stage_pixels_only; "
+           "driver_counters_correlated_from=NVMTL_TELEMETRY_SUMMARY\n");
     printf("plan: telemetry=NVMTL_TELEMETRY_SUMMARY fields=g2_native_draws,g2_radv_fallbacks,"
            "air_nir_compute_hits,air_nir_graphics_hits,bus_takeover_commits,bus_takeover_fallbacks,"
            "present_native_attempts,present_native_ok,present_headless_rejects,"
@@ -458,6 +487,14 @@ static int run_self_test(void)
             passed++;
     }
 
+    /* Wave 14D vertex binding contract: 32-byte interleaved pos/col stride. */
+    checks++;
+    if (probe_vertex_stride_bytes() == 32u &&
+        offsetof(ProbeVertex, pos) == 0u &&
+        offsetof(ProbeVertex, col) == 16u &&
+        sizeof(ProbeVertex) == 32u)
+        passed++;
+
     /* MSL source contract. */
     NSString *src = kProbeShaderSource;
     const char *required[] = {
@@ -556,10 +593,6 @@ static id<MTLComputePipelineState> make_compute_pipeline(id<MTLDevice> device, i
     return [device newComputePipelineStateWithFunction:fn error:err];
 }
 
-typedef struct {
-    float pos[4];
-    float col[4];
-} ProbeVertex;
 
 static void fill_vertices(ProbeVertex v[3], float r, float g, float b, float a)
 {
@@ -568,8 +601,12 @@ static void fill_vertices(ProbeVertex v[3], float r, float g, float b, float a)
     v[2] = (ProbeVertex){ { -1.0f,  3.0f, 0.0f, 1.0f }, { r, g, b, a } };
 }
 
+/* Vertex binding contract (Wave 14D): bind a shared MTLBuffer with an explicit
+ * attributeStride == sizeof(ProbeVertex). G2 captures this stride for its V#/VBO
+ * bounds checks; a setVertexBytes-only binding carries no stride and fails closed
+ * (refuse mask=0x10 "vertex buffer stride invalid"). */
 static void encode_fullscreen_render(id<MTLRenderCommandEncoder> enc, id<MTLRenderPipelineState> pso,
-                                     id<MTLBuffer> vb, const ProbeVertex verts[3], uint32_t w, uint32_t h)
+                                     id<MTLBuffer> vb, uint32_t w, uint32_t h)
 {
     [enc setRenderPipelineState:pso];
     const MTLViewport vp = { 0.0, 0.0, (double)w, (double)h, 0.0, 1.0 };
@@ -579,8 +616,7 @@ static void encode_fullscreen_render(id<MTLRenderCommandEncoder> enc, id<MTLRend
     [enc setCullMode:MTLCullModeNone];
     [enc setFrontFacingWinding:MTLWindingCounterClockwise];
     [enc setTriangleFillMode:MTLTriangleFillModeFill];
-    if (vb) [enc setVertexBuffer:vb offset:0 atIndex:0];
-    else [enc setVertexBytes:verts length:sizeof(ProbeVertex) * 3u atIndex:0];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(ProbeVertex) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
 }
@@ -613,6 +649,48 @@ static int setup_windowed_layer(id<MTLDevice> device, NSWindow **window_out, CAM
     return 1;
 }
 
+/* Wave 14D: IOSurface-backed linear offscreen target (64x64 BGRA8) so the native G2
+ * render stage has a VMID-B color attachment; the CP-DMA blit then copies this
+ * IOSurface to the windowed drawable. The texture retains the surface, so the probe
+ * releases its own IOSurfaceCreate reference immediately. */
+static id<MTLTexture> make_iosurface_texture(id<MTLDevice> device, uint32_t w, uint32_t h, MTLPixelFormat fmt,
+                                             MTLTextureUsage usage)
+{
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfacePixelFormat: @(0x42475241u), /* 'BGRA' */
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!surf) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.usage = usage;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td iosurface:surf plane:0];
+    CFRelease(surf);
+    return tex;
+}
+
+/* Wave 14D: tear down the window/layer and pump the runloop so QuartzCore flushes
+ * the layer/drawable release transaction before the driver's exit telemetry runs.
+ * Callers nil any extra strong drawable/texture locals before calling this. */
+static void teardown_windowed_layer(NSWindow **window_io, CAMetalLayer **layer_io)
+{
+    NSWindow *window = window_io ? *window_io : nil;
+    if (window) {
+        [window orderOut:nil];
+        [window close];
+        window.contentView = nil;   /* drops NSView -> releases the CAMetalLayer */
+    }
+    if (window_io) *window_io = nil;
+    if (layer_io) *layer_io = nil;
+    pump_runloop_ms(80);
+}
+
 /* Case A: 60-frame continuous windowed native present with animated colors. */
 static int live_case_a(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib)
 {
@@ -622,11 +700,19 @@ static int live_case_a(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     NSError *err = nil;
     id<MTLRenderPipelineState> pso = make_pipeline(device, lib, MTLPixelFormatBGRA8Unorm, &err);
     if (!pso) {
+        teardown_windowed_layer(&window, &layer);
         printf("metal_native_multiframe_e2e_probe: FAIL case=A error=pipeline_create detail=%s\n",
                err ? err.localizedDescription.UTF8String : "unknown");
         return 4;
     }
     const uint32_t dim = 256u, bpr = dim * 4u;
+    id<MTLBuffer> vbuf = [device newBufferWithLength:sizeof(ProbeVertex) * 3u
+                                            options:MTLResourceStorageModeShared];
+    if (!vbuf || !vbuf.contents) {
+        teardown_windowed_layer(&window, &layer);
+        printf("metal_native_multiframe_e2e_probe: FAIL case=A error=vertex_buffer_alloc\n");
+        return 4;
+    }
     const double t0 = now_ms();
     uint32_t present_ok = 0u, sampled = 0u, sampled_ok = 0u;
     int fail = 0;
@@ -639,13 +725,14 @@ static int live_case_a(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
             float c[4];
             probe_color_floats(f, c);
             fill_vertices(verts, c[0], c[1], c[2], c[3]);
+            memcpy(vbuf.contents, verts, sizeof verts);
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
             rpd.colorAttachments[0].texture = tex;
             rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-            encode_fullscreen_render(enc, pso, nil, verts, dim, dim);
+            encode_fullscreen_render(enc, pso, vbuf, dim, dim);
             [cb presentDrawable:drawable];
             [cb commit];
             [cb waitUntilCompleted];
@@ -662,11 +749,12 @@ static int live_case_a(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
         }
     }
     const double elapsed = now_ms() - t0;
-    if (window) { [window orderOut:nil]; [window close]; }
+    vbuf = nil;
+    teardown_windowed_layer(&window, &layer);
     printf("metal_native_multiframe_e2e_probe: MODE=live case=A frames=%u present_requests=%u "
            "present_ok=%u sampled_readback=%u/%u expected_present_native_ok=%u "
            "expected_radv_fallbacks=0 expected_surfshare_peak_live<=%u "
-           "expected_surfshare_live_end=0 elapsed_ms=%.3f gpu_calls=%u state=%s\n",
+           "expected_surfshare_live_end=0 teardown_pumped=1 elapsed_ms=%.3f gpu_calls=%u state=%s\n",
            PROBE_FRAMES_A, PROBE_FRAMES_A, present_ok, sampled_ok, sampled, PROBE_FRAMES_A,
            PROBE_POOL_MAX, elapsed, present_ok, (!fail && present_ok == PROBE_FRAMES_A) ? "ok" : "fail");
     return (!fail && present_ok == PROBE_FRAMES_A) ? 0 : 1;
@@ -684,8 +772,16 @@ static int live_case_b(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     NSError *err = nil;
     id<MTLRenderPipelineState> pso = make_pipeline(device, lib, MTLPixelFormatBGRA8Unorm, &err);
     if (!pso) {
+        teardown_windowed_layer(&window, &layer);
         printf("metal_native_multiframe_e2e_probe: FAIL case=B error=pipeline_create detail=%s\n",
                err ? err.localizedDescription.UTF8String : "unknown");
+        return 4;
+    }
+    id<MTLBuffer> vbuf = [device newBufferWithLength:sizeof(ProbeVertex) * 3u
+                                            options:MTLResourceStorageModeShared];
+    if (!vbuf || !vbuf.contents) {
+        teardown_windowed_layer(&window, &layer);
+        printf("metal_native_multiframe_e2e_probe: FAIL case=B error=vertex_buffer_alloc\n");
         return 4;
     }
     uint32_t total_frames = 0u, readbacks_ok = 0u, resizes = 0u;
@@ -693,8 +789,6 @@ static int live_case_b(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     for (uint32_t s = 0u; s < PROBE_RESIZE_COUNT && !fail; s++) {
         const uint32_t w = dims[s][0], h = dims[s][1];
         if (s > 0u) {
-            const CGFloat scale = (CGFloat)w / (CGFloat)dims[s - 1u][0];
-            (void)scale;
             layer.drawableSize = CGSizeMake((CGFloat)w, (CGFloat)h);
             layer.bounds = CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h);
             window.contentView.frame = NSMakeRect(0.0, 0.0, (CGFloat)w, (CGFloat)h);
@@ -713,13 +807,14 @@ static int live_case_b(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
                 float c[4];
                 probe_color_floats(100u + s * PROBE_RESIZE_FRAMES + f, c);
                 fill_vertices(verts, c[0], c[1], c[2], c[3]);
+                memcpy(vbuf.contents, verts, sizeof verts);
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                 rpd.colorAttachments[0].texture = tex;
                 rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-                encode_fullscreen_render(enc, pso, nil, verts, w, h);
+                encode_fullscreen_render(enc, pso, vbuf, w, h);
                 [cb presentDrawable:drawable];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -734,10 +829,12 @@ static int live_case_b(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
             }
         }
     }
-    if (window) { [window orderOut:nil]; [window close]; }
+    vbuf = nil;
+    teardown_windowed_layer(&window, &layer);
     printf("metal_native_multiframe_e2e_probe: MODE=live case=B sizes=256x256,384x256,128x128 "
            "resizes=%u frames=%u frames_each=%u readback_ok=%u/%u stale_surfshare_entries_expected=0 "
-           "gpu_calls=%u state=%s\n", resizes, total_frames, PROBE_RESIZE_FRAMES,
+           "expected_surfshare_live_end=0 teardown_pumped=1 gpu_calls=%u state=%s\n",
+           resizes, total_frames, PROBE_RESIZE_FRAMES,
            readbacks_ok, resizes * 2u + 1u, total_frames,
            (!fail && resizes == PROBE_RESIZE_COUNT - 1u &&
             total_frames == PROBE_RESIZE_COUNT * PROBE_RESIZE_FRAMES) ? "ok" : "fail");
@@ -755,6 +852,7 @@ static int live_case_c(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     id<MTLRenderPipelineState> rpso = make_pipeline(device, lib, MTLPixelFormatBGRA8Unorm, &err);
     id<MTLComputePipelineState> cpso = make_compute_pipeline(device, lib, &err);
     if (!rpso || !cpso) {
+        teardown_windowed_layer(&window, &layer);
         printf("metal_native_multiframe_e2e_probe: FAIL case=C error=pipeline_create detail=%s\n",
                err ? err.localizedDescription.UTF8String : "unknown");
         return 4;
@@ -762,21 +860,36 @@ static int live_case_c(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     const uint32_t dim = 64u, bpr = dim * 4u;
     id<MTLBuffer> vbuf = [device newBufferWithLength:sizeof(ProbeVertex) * 3u
                                             options:MTLResourceStorageModeShared];
-    if (!vbuf) { printf("metal_native_multiframe_e2e_probe: FAIL case=C error=buffer_alloc\n"); return 4; }
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:dim height:dim mipmapped:NO];
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    td.storageMode = MTLStorageModeShared;
-    id<MTLTexture> offscreen = [device newTextureWithDescriptor:td];
-    if (!offscreen) { printf("metal_native_multiframe_e2e_probe: FAIL case=C error=offscreen_alloc\n"); return 4; }
+    if (!vbuf) {
+        teardown_windowed_layer(&window, &layer);
+        printf("metal_native_multiframe_e2e_probe: FAIL case=C error=buffer_alloc\n");
+        return 4;
+    }
+    /* Wave 14D: IOSurface-backed offscreen render target so G2 has a VMID-B color attachment. */
+    id<MTLTexture> offscreen = make_iosurface_texture(device, dim, dim, MTLPixelFormatBGRA8Unorm,
+                                                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    if (!offscreen) {
+        teardown_windowed_layer(&window, &layer);
+        printf("metal_native_multiframe_e2e_probe: FAIL case=C error=offscreen_alloc\n");
+        return 4;
+    }
     id<CAMetalDrawable> drawable = [layer nextDrawable];
-    if (!drawable) { printf("metal_native_multiframe_e2e_probe: FAIL case=C error=no_drawable\n"); return 4; }
+    if (!drawable) {
+        teardown_windowed_layer(&window, &layer);
+        printf("metal_native_multiframe_e2e_probe: FAIL case=C error=no_drawable\n");
+        return 4;
+    }
     id<MTLSharedEvent> ev = [device newSharedEvent];
-    if (!ev) { printf("metal_native_multiframe_e2e_probe: FAIL case=C error=event_alloc\n"); return 4; }
+    if (!ev) {
+        teardown_windowed_layer(&window, &layer);
+        printf("metal_native_multiframe_e2e_probe: FAIL case=C error=event_alloc\n");
+        return 4;
+    }
     ev.signaledValue = 0;
 
     const float color[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
     const uint8_t want[4] = { 191u, 128u, 64u, 255u };
+    int compute_ok = 0, render_ok = 0, blit_ok = 0, present_ok = 0;
 
     /* Stage 1: Compute P3 fills the vertex/color buffer. */
     id<MTLCommandBuffer> cb1 = [queue commandBuffer];
@@ -789,12 +902,15 @@ static int live_case_c(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     [cb1 encodeSignalEvent:ev value:1];
     [cb1 commit];
     [cb1 waitUntilCompleted];
-    if (cb1.status != MTLCommandBufferStatusCompleted) {
+    compute_ok = (cb1.status == MTLCommandBufferStatusCompleted) ? 1 : 0;
+    if (!compute_ok) {
         printf("metal_native_multiframe_e2e_probe: FAIL case=C error=compute_stage_status=%ld\n", (long)cb1.status);
+        drawable = nil; offscreen = nil; vbuf = nil;
+        teardown_windowed_layer(&window, &layer);
         return 4;
     }
 
-    /* Stage 2: Render G2 consumes the Compute output into an offscreen target. */
+    /* Stage 2: Render G2 consumes the Compute output into an IOSurface offscreen target. */
     id<MTLCommandBuffer> cb2 = [queue commandBuffer];
     [cb2 encodeWaitForEvent:ev value:1];
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -802,14 +918,15 @@ static int live_case_c(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> renc = [cb2 renderCommandEncoderWithDescriptor:rpd];
-    ProbeVertex dummy[3];
-    memset(dummy, 0, sizeof dummy);
-    encode_fullscreen_render(renc, rpso, vbuf, dummy, dim, dim);
+    encode_fullscreen_render(renc, rpso, vbuf, dim, dim);
     [cb2 encodeSignalEvent:ev value:2];
     [cb2 commit];
     [cb2 waitUntilCompleted];
-    if (cb2.status != MTLCommandBufferStatusCompleted) {
+    render_ok = (cb2.status == MTLCommandBufferStatusCompleted) ? 1 : 0;
+    if (!render_ok) {
         printf("metal_native_multiframe_e2e_probe: FAIL case=C error=render_stage_status=%ld\n", (long)cb2.status);
+        drawable = nil; offscreen = nil; vbuf = nil;
+        teardown_windowed_layer(&window, &layer);
         return 4;
     }
 
@@ -824,8 +941,11 @@ static int live_case_c(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     [cb3 encodeSignalEvent:ev value:3];
     [cb3 commit];
     [cb3 waitUntilCompleted];
-    if (cb3.status != MTLCommandBufferStatusCompleted) {
+    blit_ok = (cb3.status == MTLCommandBufferStatusCompleted) ? 1 : 0;
+    if (!blit_ok) {
         printf("metal_native_multiframe_e2e_probe: FAIL case=C error=blit_stage_status=%ld\n", (long)cb3.status);
+        drawable = nil; offscreen = nil; vbuf = nil;
+        teardown_windowed_layer(&window, &layer);
         return 4;
     }
 
@@ -836,19 +956,29 @@ static int live_case_c(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     [cb4 encodeSignalEvent:ev value:4];
     [cb4 commit];
     [cb4 waitUntilCompleted];
-    if (cb4.status != MTLCommandBufferStatusCompleted) {
+    present_ok = (cb4.status == MTLCommandBufferStatusCompleted) ? 1 : 0;
+    if (!present_ok) {
         printf("metal_native_multiframe_e2e_probe: FAIL case=C error=present_stage_status=%ld\n", (long)cb4.status);
+        drawable = nil; offscreen = nil; vbuf = nil;
+        teardown_windowed_layer(&window, &layer);
         return 4;
     }
     const int exact = readback_verify_texture(drawable.texture, dim, dim, bpr, want, "case=C");
-    if (window) { [window orderOut:nil]; [window close]; }
+    drawable = nil; offscreen = nil; vbuf = nil;
+    teardown_windowed_layer(&window, &layer);
+    /* Measured probe-side stage results are reported separately from the driver telemetry
+     * contract (NVMTL_TELEMETRY_SUMMARY), which an external acceptance harness correlates. */
+    const int probe_ok = compute_ok && render_ok && blit_ok && present_ok && exact;
     printf("metal_native_multiframe_e2e_probe: MODE=live case=C stages=compute_p3,render_g2,"
-           "cp_dma_blit,windowed_native_present sync=MTLEvent_signal_wait compute_ok=1 render_ok=1 "
-           "blit_ok=1 present_ok=1 exact=%d/1 expected_stages_native=4 expected_radv_fallbacks=0 "
-           "expected_bus_takeover_fallbacks=0 expected_g2_native_draws>=1 expected_air_nir_compute_hits>=1 "
-           "expected_air_nir_graphics_hits>=1 expected_bus_takeover_commits>=2 gpu_calls=4 state=%s\n",
-           exact, exact ? "ok" : "fail");
-    return exact ? 0 : 1;
+           "cp_dma_blit,windowed_native_present sync=MTLEvent_signal_wait compute_stage_ok=%d "
+           "render_stage_ok=%d blit_stage_ok=%d present_stage_ok=%d exact=%d/1 "
+           "expected_stages_native=4 expected_radv_fallbacks=0 "
+           "expected_bus_takeover_fallbacks=0 expected_g2_native_draws>=1 "
+           "expected_air_nir_compute_hits>=1 expected_air_nir_graphics_hits>=1 "
+           "expected_bus_takeover_commits>=2 expected_present_native_ok>=1 "
+           "driver_telemetry=NVMTL_TELEMETRY_SUMMARY teardown_pumped=1 gpu_calls=4 state=%s\n",
+           compute_ok, render_ok, blit_ok, present_ok, exact, probe_ok ? "ok" : "fail");
+    return probe_ok ? 0 : 1;
 }
 
 /* Case D: headless present fail-closed + non-allowlisted process stays RADV. */
@@ -868,17 +998,24 @@ static int live_case_d(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     layer.drawableSize = CGSizeMake(64.0, 64.0);
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (!drawable) { printf("metal_native_multiframe_e2e_probe: FAIL case=D error=no_drawable\n"); return 4; }
+    id<MTLBuffer> vbuf = [device newBufferWithLength:sizeof(ProbeVertex) * 3u
+                                            options:MTLResourceStorageModeShared];
+    if (!vbuf || !vbuf.contents) {
+        printf("metal_native_multiframe_e2e_probe: FAIL case=D error=vertex_buffer_alloc\n");
+        return 4;
+    }
     ProbeVertex verts[3];
     float c[4];
     probe_color_floats(0u, c);
     fill_vertices(verts, c[0], c[1], c[2], c[3]);
+    memcpy(vbuf.contents, verts, sizeof verts);
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = drawable.texture;
     rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-    encode_fullscreen_render(enc, pso, nil, verts, 64u, 64u);
+    encode_fullscreen_render(enc, pso, vbuf, 64u, 64u);
     [cb presentDrawable:drawable];
     [cb commit];
     [cb waitUntilCompleted];
@@ -893,12 +1030,15 @@ static int live_case_d(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLi
     const int optin_active = probe_native_optin_resolve(getprogname(), getenv("NVMTL_NATIVE_APP_ALLOWLIST"),
                                                          -1, getenv("NVMTL_NATIVE_OPTIN_ALLOW_CRITICAL"),
                                                          getenv("NVMTL_NO_NATIVE_OPTIN"));
-    printf("metal_native_multiframe_e2e_probe: MODE=live case=D headless=1 present_contract=%s "
-           "expected_headless_rejects>=1 expected_native_optin_active=0 native_optin_active=%d "
-           "exact=%d/1 gpu_calls=1 state=%s\n",
-           contract, optin_active, pixels_ok, (pixels_ok && strcmp(contract, "headless_radv_fallback") == 0)
-                                              ? "ok" : "fail");
-    return (pixels_ok && strcmp(contract, "headless_radv_fallback") == 0) ? 0 : 1;
+    const int ok = pixels_ok && strcmp(contract, "headless_radv_fallback") == 0;
+    drawable = nil; vbuf = nil; layer = nil;
+    pump_runloop_ms(20);
+    printf("metal_native_multiframe_e2e_probe: MODE=live case=D headless=1 "
+           "expected_present_contract=%s native_optin_active=%d "
+           "expected_headless_rejects>=1 expected_present_native_ok=0 "
+           "exact=%d/1 driver_telemetry=NVMTL_TELEMETRY_SUMMARY gpu_calls=1 state=%s\n",
+           contract, optin_active, pixels_ok, ok ? "ok" : "fail");
+    return ok ? 0 : 1;
 }
 
 static int live_main(const char *which_case)
@@ -933,7 +1073,8 @@ static int live_main(const char *which_case)
     const double elapsed = now_ms() - t0;
     printf("metal_native_multiframe_e2e_probe: MODE=live summary cases=%s elapsed_ms=%.3f state=%s\n",
            which_case, elapsed, rc == 0 ? "ok" : "fail");
-    printf("NVMTL_PROBE_SUMMARY tag=live cases=%s state=%s expected_driver_telemetry=NVMTL_TELEMETRY_SUMMARY "
+    printf("NVMTL_PROBE_SUMMARY tag=live cases=%s state=%s probe_scope=probe_only "
+           "driver_telemetry_correlation=external expected_driver_telemetry=NVMTL_TELEMETRY_SUMMARY "
            "expected_stages_native=4 expected_radv_fallbacks=0 expected_bus_takeover_fallbacks=0 "
            "expected_surfshare_live_end=0 expected_surfshare_peak_live<=%u\n",
            which_case, rc == 0 ? "ok" : "fail", PROBE_POOL_MAX);

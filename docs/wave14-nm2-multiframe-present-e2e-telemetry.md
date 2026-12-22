@@ -2,6 +2,11 @@
 
 Offline-verified changes on `main` (no live GPU/system mutation in CI):
 
+> **Wave 14D (Item 257) follow-up:** the host-backed IOSurface unified-bus present gate,
+> multiframe vertex `attributeStride`, IOSurface offscreen render target, compute-vs-G2
+> candidate gating, SurfaceShare teardown pump and honest probe output are fixed in
+> `docs/wave14d-fix-nm2-iosurface-present-and-multiframe.md`.
+
 ## 1. Multi-frame windowed `CAMetalLayer` native present & dynamic resize
 
 - `src/nmplugin/nvmtl_present_drawable_pool.h/.c` (new): bounded per-drawable

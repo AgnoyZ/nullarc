@@ -210,7 +210,7 @@ class Wave14Nm2ProbeTests(unittest.TestCase):
             nice_prefix() + [
                 "xcrun", "clang", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-framework", "Metal", "-framework", "Foundation", "-framework", "QuartzCore",
-                "-framework", "CoreGraphics", "-framework", "AppKit",
+                "-framework", "CoreGraphics", "-framework", "AppKit", "-framework", "IOSurface",
                 str(ROOT / PROBE), "-o", str(cls.binary),
             ],
             capture_output=True, text=True, timeout=180,
@@ -309,6 +309,122 @@ class Wave14Nm2ProbeTests(unittest.TestCase):
             bad = subprocess.run([str(self.binary)] + argv, capture_output=True, text=True,
                                  timeout=20, env=clean_env())
             self.assertEqual(bad.returncode, 2, f"argv={argv} stderr={bad.stderr}")
+
+
+class Wave14DFixContractTests(unittest.TestCase):
+    """Wave 14D (Item 257) contracts: host-backed present PASSTHROUGH, lease pinning,
+    IOSurface bus blit describe, compute-vs-G2 candidate gating and honest probe output."""
+
+    DOC = "docs/wave14d-fix-nm2-iosurface-present-and-multiframe.md"
+
+    def test_bus_objc_present_gate_and_fallback_semantics(self) -> None:
+        c = read("src/nmplugin/nvmtl_native_metal_bus_objc.c")
+        # Host-backed drawables without a VMID-B span are structurally valid but unbacked -> PASSTHROUGH.
+        self.assertIn(
+            "const int valid = token && width > 0u && height > 0u && (depth_active == 0 || depth_active == 1);",
+            c)
+        self.assertIn("const int backed = surface_id != 0u && gpu_va != 0ull && share_cookie != 0ull &&", c)
+        self.assertIn("length > 0ull && bytes_per_row > 0u;", c)
+        self.assertIn("if (objc_token_poisoned(token))", c)
+        # Session GPU-work tracking + no-session no-fallback + sync-only poisoned discard.
+        self.assertIn("int                         gpu_work;", c)
+        self.assertIn("s->gpu_work = 1;", c)
+        self.assertIn("if (!any_session) {", c)
+        self.assertIn("if (any_gpu_work) g_objc_takeover_fallbacks++;", c)
+        self.assertIn("static int objc_token_poisoned(void *token)", c)
+        self.assertIn("objc_poison_remove_locked(token);", c)
+
+    def test_iosurface_backing_resolution_and_lease_pinning(self) -> None:
+        m = read("src/nmplugin/NVMTLObjects.m")
+        for tok in (
+            "static uint64_t nvmtl_bus_iosurf_vmidb_pin(NVMTLCommandBuffer *cb, NVMTLTexture *t)",
+            "nvmtl_iosurface_vmidb_acquire(ic, &idesc, &il, &fb_mask)",
+            "nvmtl_bus_iosurf_lease_pin(cb, ic, &il)",
+            "NVMTLBusIosurfLease",
+            "_busIosurfLeases",
+            "nvmtl_bus_iosurf_leases_clear(self);",
+            "nvmtl_native_bus_describe_texture(NVMTLCommandBuffer *cb, NVMTLTexture *t,",
+            "root->_surf && root->_hostOn",
+            "NVMTL_NATIVE_BUS_OBJC_BLIT_TEX_IOSURFACE",
+            "nvmtl_bus_iosurf_vmidb_pin(cb, t)",
+            "nvmtl_bus_iosurf_vmidb_pin(self, pt)",
+        ):
+            self.assertIn(tok, m)
+        self.assertGreaterEqual(m.count("nvmtl_bus_iosurf_leases_clear(self);"), 2)
+        self.assertIn("nvmtl_bus_iosurf_leases_clear(self);", read("src/nmplugin/NVMTLEventSync.m"))
+        # Present record and native-present descriptor share one resolved backing.
+        rec = m[m.index("- (void)nvmtlRecordDrawable:"):]
+        rec = rec[:rec.index("- (void)presentDrawable:(id<MTLDrawable>)drawable {")]
+        self.assertIn("nvmtl_native_bus_objc_encode_present_record((__bridge void *)self, sid, native_va, plen,", rec)
+        self.assertIn("_presentDesc.gpu_va = native_va;", rec)
+        self.assertIn("const BOOL present_optin = nvmtl_vk_native_present_optin_process() != 0;", rec)
+
+    def test_native_render_candidates_not_blocked_by_compute_ineligible(self) -> None:
+        m = read("src/nmplugin/NVMTLObjects.m")
+        i = m.index("const BOOL g2_candidate =")
+        g2_line = m[i:m.index(";", i)]
+        self.assertNotIn("_nativeIneligible", g2_line)
+        self.assertNotIn("_nativeBlitIneligible", g2_line)
+        self.assertIn("!rec", g2_line)
+        j = m.index("const BOOL render_candidate =")
+        render_line = m[j:m.index(";", j)]
+        self.assertNotIn("_nativeIneligible", render_line)
+        self.assertNotIn("_nativeBlitIneligible", render_line)
+        self.assertIn("!rec", render_line)
+        k = m.index("const BOOL mp_candidate =")
+        mp_line = m[k:m.index(";", k)]
+        self.assertNotIn("_nativeIneligible", mp_line)
+        self.assertNotIn("_nativeBlitIneligible", mp_line)
+
+    def test_probe_wave14d_bindings_teardown_and_honest_output(self) -> None:
+        src = read(PROBE)
+        for tok in (
+            "#import <IOSurface/IOSurface.h>",
+            "attributeStride:sizeof(ProbeVertex) atIndex:0",
+            "probe_vertex_stride_bytes",
+            "static id<MTLTexture> make_iosurface_texture(",
+            "IOSurfaceCreate",
+            "newTextureWithDescriptor:td iosurface:surf plane:0",
+            "static void teardown_windowed_layer(",
+            "pump_runloop_ms(80)",
+            "teardown_pumped=1",
+            "compute_stage_ok=%d",
+            "render_stage_ok=%d",
+            "blit_stage_ok=%d",
+            "present_stage_ok=%d",
+            "expected_present_contract=%s",
+            "probe_scope=probe_only",
+            "driver_telemetry_correlation=external",
+            "driver_telemetry=NVMTL_TELEMETRY_SUMMARY",
+        ):
+            self.assertIn(tok, src)
+        self.assertNotIn("[enc setVertexBytes:", src)
+        self.assertNotIn("else [enc setVertexBytes", src)
+        self.assertIn("compute_stage_ok=%d", src)
+        # Case D reports the measured allowlist state instead of a static expectation.
+        self.assertNotIn("expected_native_optin_active=0", src)
+
+    def test_doc_and_kernel_invariant(self) -> None:
+        doc = read(self.DOC)
+        for tok in (
+            "NVMTL_NATIVE_BUS_OBJC_REASON_INVALID_ARG",
+            "PASSTHROUGH",
+            "nvmtl_bus_iosurf_vmidb_pin",
+            "attributeStride",
+            "IOSurface",
+            "_nativeIneligible",
+            "teardown_windowed_layer",
+            "surfshare_live_end",
+            "bus_takeover_fallbacks",
+            "kKextBuild",
+            "36",
+            "test-wave14-nm2",
+        ):
+            self.assertIn(tok, doc)
+        tables = read("src/phxbringup/v2/PhxV2Tables.h")
+        m = re.search(r"kKextBuild\s*=\s*(\d+)", tables)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "36")
 
 
 if __name__ == "__main__":

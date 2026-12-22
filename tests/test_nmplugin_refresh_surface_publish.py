@@ -17,11 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/tests/refresh_surface_publish"
 PATCH = ROOT / "tools/build34_refresh_surface_publish.patch"
 BASELINES = {
-    Path("src/nmplugin/NVMTLEventSync.m"): "a3cc2326ca30550d88b468dbfff023f9d3dfcc445742fb965cac86557b6060df",
+    # Re-pinned for Wave 14D (Item 257): one lease-clear line in nvmtlFinishExecution; the refresh patch
+    # context (schedule-after-surface-writes) is unchanged.
+    Path("src/nmplugin/NVMTLEventSync.m"): "7688a64d8774a22ab18c2860d765bab4e95363121a2ec64b36540f9a99b1149e",
     # Re-pinned for Wave 9A (W9-WS): descriptor-variant aliases report their own ropt/fbo/usage/drawable
     # (_ownDesc) and the retired-backing carrier is released for views as well as roots. The refresh patch
     # context (host-backed surface-out) is unchanged.
-    Path("src/nmplugin/NVMTLObjects.m"): "72e1160b8517b3d3257e9179b3daa02994b672412a9373a0b4176b02a22b6747",
+    # Re-pinned for Wave 14D (Item 257): host-backed IOSurface bus present/blit backing, lease pinning and
+    # compute-vs-render candidate gating; the refresh patch context (host-backed surface-out) is unchanged.
+    Path("src/nmplugin/NVMTLObjects.m"): "051e54706243950960fd53ced764c1a897dd03bdb0dfed04a117d6d07cf1837b",
 }
 
 
