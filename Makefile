@@ -2666,6 +2666,12 @@ test-wave13-nm2: $(TEST_BIN_DIR)/test_wave13_nm2_window_attach $(TEST_BIN_DIR)/t
 	python3 -B tests/test_wave13_nm2_window_attach_fix.py
 	@echo "test-wave13-nm2: OK (windowed first-frame orderFront attach classification, headless no-false-positive, background-thread safety)"
 
+.PHONY: test-wave13-nm1
+test-wave13-nm1: $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	python3 -B tests/test_wave13_nm1_g2_depth_stencil_deep_fix.py
+	@echo "test-wave13-nm1: OK (G2 depth/stencil normal-render DB_RENDER_CONTROL, host plane clear, Mesa register parity)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \
@@ -3472,7 +3478,8 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-metal-native-present-probe \
 	test-metal-native-bus-takeover-probe \
 	test-wave12-nm1 \
-	test-wave13-nm2
+	test-wave13-nm2 \
+	test-wave13-nm1
 
 .PHONY: test-native-all
 test-native-all:

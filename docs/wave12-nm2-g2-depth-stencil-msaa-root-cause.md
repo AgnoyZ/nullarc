@@ -1,5 +1,12 @@
 # Wave 12 W12-NM2 — G2 native depth / stencil+MRT / 4x MSAA+resolve root-cause
 
+> **Superseded in part by Wave 13 W13-NM1** (`docs/wave13-nm1-g2-depth-stencil-deep-root-cause.md`).
+> Live Gate S2-5b with this change compiled in (`NVMTLDriver C6144CEB`) reproduced the identical
+> `depth_d32f_overlap 0/4096` and `stencil_mrt 2048/4096` symptoms: the actual root cause was
+> `DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE/STENCIL_CLEAR_ENABLE` putting the DB into GFX11 clear-pass
+> mode. The `fill_native` plane clear is retained; the clear-enable bits were removed in W13-NM1,
+> `TILE_STENCIL_DISABLE` is now 0 with HTILE off, and 1x `PA_SC_MODE_CNTL_0` is 0x22.
+
 Status: offline fix + offline regression only. No live GPU probe was run for this change; the live Gate 5b
 numbers below are the pre-fix observation from the W11-NM3 baseline.
 

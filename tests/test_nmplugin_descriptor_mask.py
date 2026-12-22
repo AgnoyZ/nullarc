@@ -83,7 +83,11 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # fill bridge nvmtl_render_io_fill_native + nvmtl_vk_native_buf_size in
 # nvmtl_vk.c); the descriptor refresh patch still applies cleanly with zero
 # context drift.
-BASELINE_SHA256 = "29a9682694c900939d12feb1fe374844e7b59499c596d6683a9cc813b45deb86"
+# Re-pinned for Wave 13 / W13-NM1 (Item 243: comment-only correction in
+# nvmtl_render_io_fill_native documenting that GFX11 DB_RENDER_CONTROL clear
+# enable bits are a clear-pass mode, not a plane clear); the descriptor refresh
+# patch still applies cleanly with zero context drift.
+BASELINE_SHA256 = "c269f86d4a346e21f8c663e397add2d5bf2beff5dd1b0ec8e9c53972fc2f3c9e"
 
 
 def function(text, signature):
