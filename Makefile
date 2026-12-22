@@ -2644,6 +2644,28 @@ test-wave12-nm1: $(TEST_BIN_DIR)/test_wave12_nm1_blit_safety
 	python3 -B tests/test_wave12_nm1_bus_takeover_hang_fix.py
 	@echo "test-wave12-nm1: OK (default CP-DMA-only blit safety, headless present window gate, success evidence fields)"
 
+# ---- Wave 13 W13-NM2 (Item 244): windowed first-frame present attach classification ----
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach: tests/test_wave13_nm2_window_attach.m \
+        src/nmplugin/nvmtl_present_window_attach.h Makefile | $(TEST_BIN_DIR)
+	xcrun clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -fblocks \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	    tests/test_wave13_nm2_window_attach.m \
+	    -framework AppKit -framework QuartzCore -framework CoreGraphics -framework Foundation -o $@
+
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli: tests/test_wave13_nm2_window_attach.m \
+        src/nmplugin/nvmtl_present_window_attach.h Makefile | $(TEST_BIN_DIR)
+	xcrun clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -fblocks \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	    -DW13_CLI_ONLY tests/test_wave13_nm2_window_attach.m \
+	    -framework QuartzCore -framework CoreGraphics -framework Foundation -o $@
+
+.PHONY: test-wave13-nm2
+test-wave13-nm2: $(TEST_BIN_DIR)/test_wave13_nm2_window_attach $(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli
+	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN_DIR)/test_wave13_nm2_window_attach
+	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli
+	python3 -B tests/test_wave13_nm2_window_attach_fix.py
+	@echo "test-wave13-nm2: OK (windowed first-frame orderFront attach classification, headless no-false-positive, background-thread safety)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \
@@ -3449,7 +3471,8 @@ NATIVE_METAL_ALL_TARGETS = \
 	test-native-present-closure \
 	test-metal-native-present-probe \
 	test-metal-native-bus-takeover-probe \
-	test-wave12-nm1
+	test-wave12-nm1 \
+	test-wave13-nm2
 
 .PHONY: test-native-all
 test-native-all:

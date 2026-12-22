@@ -34,6 +34,7 @@ BLIT_H = "src/nmplugin/nvmtl_native_blit.h"
 BUS_C = "src/nmplugin/nvmtl_native_metal_bus.c"
 OBJC_M = "src/nmplugin/NVMTLObjects.m"
 OBJC_H = "src/nmplugin/NVMTLObjects.h"
+WINDOW_ATTACH_H = "src/nmplugin/nvmtl_present_window_attach.h"
 SURF_C = "src/nmplugin/nvmtl_surf_share.c"
 MAKEFILE = "Makefile"
 CI = "tools/nullarc_offline_ci.py"
@@ -89,13 +90,13 @@ class Wave12Nm1Tests(unittest.TestCase):
         self.assertNotIn("nvmtl_present_native_execute(&pt", m)
         self.assertIn("const int window_attached = _presentWindowAttached ? 1 : 0;", m)
         self.assertIn("headless_rejects=%llu", m)
-        # The helper must check layer/delegate window attachment and the on-screen
-        # window fallback, never unconditionally return attached.
-        helper = m[m.index("nvmtl_present_drawable_window_attached"):]
-        self.assertIn('sel_registerName("superlayer")', helper[:2500])
-        self.assertIn('sel_registerName("window")', helper[:2500])
-        self.assertIn("CGWindowListCopyWindowInfo", helper[:4000])
-        self.assertIn("kCGWindowOwnerPID", helper[:4000])
+        # The helper (shared header since W13-NM2) must check layer/delegate window
+        # attachment and the on-screen window fallback, never unconditionally return attached.
+        helper = read(WINDOW_ATTACH_H)
+        self.assertIn('sel_registerName("superlayer")', helper)
+        self.assertIn('"window"', helper)
+        self.assertIn("CGWindowListCopyWindowInfo", helper)
+        self.assertIn("kCGWindowOwnerPID", helper)
 
     def test_success_path_observability_fields(self) -> None:
         surf = read(SURF_C)

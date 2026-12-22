@@ -833,6 +833,7 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
         for (dispatch_block_t action in _presentations) action();
     }
     [_presentations removeAllObjects]; _present = nil;
+    _presentWindowAttached = NO; _presentDrawableLayer = nil;
     double deviceStart = 0, deviceEnd = 0;
     if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
