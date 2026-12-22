@@ -223,8 +223,8 @@ inline uint32_t decodeSp96(const uint8_t in[2]) {
 }
 
 // flt : four bytes, the IEEE-754 single stored little-endian (x86_64 host order, as encodeFlt() in
-// VirtualSMC does with a union). `flt ` is not used by any standard Mac package-power key; the
-// encoder exists so a future GPU-power key can reuse the verified byte order.
+// VirtualSMC does with a union). PCPG/PG0R use this type, so the key must be registered with
+// VirtualSMCAPI::valueWithFlt() (4-byte uint32 payload), never valueWithFp() (2-byte fp/sp payload).
 inline void encodeFlt(float value, uint8_t out[4]) {
     uint32_t bits = 0;
     __builtin_memcpy(&bits, &value, sizeof bits);
@@ -363,7 +363,10 @@ constexpr uint8_t kFanWmiTypeFan1 = 1u;
 constexpr uint8_t kFanWmiTypeFan2 = 2u;
 
 constexpr uint32_t kFanRpmMax = 10000u;        // sane ceiling (8-bit FAxS * 100 can reach 25500)
-constexpr uint32_t kFanRawSentinelRpm = 0xFF00u;  // 0xFF * 100: EC absent/invalid sentinel
+// FAxS is an 8-bit EC field returned as FAxS * 100 RPM. 0xFF (255) is the absent/invalid sentinel
+// and produces 25500 (0x639C), NOT 0xFF00; reject it instead of clamping it to 10000 RPM.
+constexpr uint32_t kFanRawSentinelRpm = 25500u;    // 0xFF * 100: EC absent/invalid sentinel
+constexpr uint32_t kFanRawSentinelWord = 0xFF00u;  // defensive legacy sentinel form
 constexpr uint32_t kFanRpmSentinel16 = 0xFFFFu;
 
 struct FanRpmSample {
@@ -371,18 +374,45 @@ struct FanRpmSample {
     uint32_t rpm;
 };
 
-// Sanitize the integer returned by GZFD.WMAE (already FAxS * 100 RPM). Rejects the 0xFF00 (0xFF*100)
-// and 0xFFFF/0xFFFFFFFF error sentinels instead of clamping them into a plausible-looking fan speed;
-// clamps any remaining over-range value to [0, 10000] RPM.
+// Sanitize the integer returned by GZFD.WMAE (already FAxS * 100 RPM). Rejects the 0xFF00 and
+// 25500 (0xFF*100) absent sentinels and the 0xFFFF/0xFFFFFFFF error sentinels instead of clamping
+// them into a plausible-looking fan speed; clamps any remaining over-range value to [0, 10000] RPM.
+// A 0 RPM reading is valid: it is an installed fan that is currently stopped.
 inline FanRpmSample decodeFanRpm(uint32_t rawRpm) {
     FanRpmSample s{false, 0};
-    if (rawRpm == kFanRawSentinelRpm || rawRpm == kFanRpmSentinel16 || rawRpm == 0xFFFFFFFFu)
+    if (rawRpm == kFanRawSentinelRpm || rawRpm == kFanRawSentinelWord ||
+        rawRpm == kFanRpmSentinel16 || rawRpm == 0xFFFFFFFFu)
         return s;
     if (rawRpm > kFanRpmMax)
         rawRpm = kFanRpmMax;
     s.valid = true;
     s.rpm = rawRpm;
     return s;
+}
+
+// Published fan topology derived from one pair of WMAE channel samples. Each channel is independent:
+// a valid 0 RPM reading means an installed fan that is stopped (both fans idle on the ThinkBook), not
+// an absent fan. An absent/unreadable channel is valid == false (ACPI error or 0xFF sentinel), so the
+// count never depends on whether the fans happen to be spinning. Fail closed: no fan 1 -> count 0.
+struct FanTopology {
+    int32_t count;    // 0 (no fan path / no fan 1), 1 (fan 1 only), 2 (fan 1 + fan 2)
+    bool fan0Valid;   // F0Ac readable
+    bool fan1Valid;   // F1Ac readable
+    int32_t fan0Rpm;  // -1 when unavailable
+    int32_t fan1Rpm;  // -1 when unavailable
+};
+
+inline FanTopology computeFanTopology(bool fan0Valid, uint32_t fan0Rpm,
+                                      bool fan1Valid, uint32_t fan1Rpm) {
+    FanTopology t{0, false, false, -1, -1};
+    if (!fan0Valid)
+        return t;
+    t.count = fan1Valid ? 2 : 1;
+    t.fan0Valid = true;
+    t.fan0Rpm = static_cast<int32_t>(fan0Rpm);
+    t.fan1Valid = fan1Valid;
+    t.fan1Rpm = fan1Valid ? static_cast<int32_t>(fan1Rpm) : -1;
+    return t;
 }
 
 // Build the 4-byte WMAE Arg2 buffer: CreateWordField(Arg2, 0, TYP0) + byte 2 FEA0 + byte 3 DEV0.

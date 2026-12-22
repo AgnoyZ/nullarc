@@ -534,21 +534,22 @@ void SMCPhxSensor::sampleFans() {
         errors++;
     else if (fan1.valid)
         samples++;
-    // A valid 0xFF00 (raw 0xFF) on fan 2 is the single-fan "absent" sentinel, not an error.
+    // A valid 0xFF00 / 25500 (FAxS=0xFF) response on fan 2 is the single-fan "absent" sentinel,
+    // not an error; a valid 0 RPM reading is an installed fan that is currently stopped.
 
-    const int32_t count = fan0.valid ? ((fan1.valid && fan1.rpm > 0u) ? 2 : 1) : 0;
+    // Topology is independent of fan speed: both channels valid => 2 fans even at 0 RPM, so FNum
+    // stays 2 and F1Ac stays readable (0x0000) when the fans idle down to a stop.
+    const phxsmc::FanTopology topology =
+        phxsmc::computeFanTopology(fan0.valid, fan0.rpm, fan1.valid, fan1.rpm);
     __atomic_store_n(&fanRpm_[0], fan0.rpm, __ATOMIC_RELAXED);
     __atomic_store_n(&fanRpm_[1], fan1.rpm, __ATOMIC_RELAXED);
-    __atomic_store_n(&fanValid_[0], (fan0.valid && count > 0) ? 1 : 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&fanValid_[1], (count == 2 && fan1.valid) ? 1 : 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&fanCount_, count, __ATOMIC_RELEASE);
+    __atomic_store_n(&fanValid_[0], topology.fan0Valid ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fanValid_[1], topology.fan1Valid ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fanCount_, topology.count, __ATOMIC_RELEASE);
 
-    __atomic_store_n(&gPhxSmcFanCount, count, __ATOMIC_RELAXED);
-    __atomic_store_n(&gPhxSmcFan0Rpm, fan0.valid ? static_cast<int>(fan0.rpm) : -1,
-                     __ATOMIC_RELAXED);
-    __atomic_store_n(&gPhxSmcFan1Rpm,
-                     (count == 2 && fan1.valid) ? static_cast<int>(fan1.rpm) : -1,
-                     __ATOMIC_RELAXED);
+    __atomic_store_n(&gPhxSmcFanCount, topology.count, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPhxSmcFan0Rpm, topology.fan0Rpm, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPhxSmcFan1Rpm, topology.fan1Rpm, __ATOMIC_RELAXED);
     if (samples)
         __atomic_add_fetch(&gPhxSmcFanSamples, samples, __ATOMIC_RELAXED);
     if (errors)
@@ -726,9 +727,13 @@ void SMCPhxSensor::addKeys() {
     // CPU Power: PCPC/PCPT/PSTR (sp96, scale 64) from RAPL.
     // GPU Power: PCPG and PG0R (flt , 4-byte IEEE-754 Watts) from PhxBringup's 1 Hz read-only
     //   IOReg mirror; answer SmcNotFound when PhxBringup is absent or stale. Stats.app decodes
-    //   AppleSMC values by the advertised key type (SMC/smc.swift getValue()).
+    //   AppleSMC values by the advertised key type (SMC/smc.swift getValue()). flt  MUST use
+    //   valueWithFlt() (4-byte uint32 payload); valueWithFp() is 2-byte fpXX/spXX only and would
+    //   advertise dataSize=2, truncating the upper two bytes of the float.
     // CPU Temp:  TC0D/TC0E/TC0F/TC0P (sp78, scale 256) from k10temp SMN 0x00059800.
     // GPU Temp:  TG0D/TG0P (sp78, scale 256) from PhxBringup's 1 Hz read-only IOReg mirror.
+    static_assert(sizeof(VirtualSMCAPI::encodeFlt(0.0f)) == 4,
+                  "SmcKeyTypeFloat must be a 4-byte IEEE-754 single (valueWithFlt)");
     static constexpr SMC_KEY kF0Ac = SMC_MAKE_IDENTIFIER('F', '0', 'A', 'c');
     static constexpr SMC_KEY kF0ID = SMC_MAKE_IDENTIFIER('F', '0', 'I', 'D');
     static constexpr SMC_KEY kF0Md = SMC_MAKE_IDENTIFIER('F', '0', 'M', 'd');
@@ -848,7 +853,7 @@ void SMCPhxSensor::addKeys() {
     }
     ok &= VirtualSMCAPI::addKey(
         kPCPG, vsmcPlugin_.data,
-        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFloat, new GpuPowerFltValue(this)));
+        VirtualSMCAPI::valueWithFlt(0.0f, new GpuPowerFltValue(this)));
     if (havePowerKeys_) {
         ok &= VirtualSMCAPI::addKey(
             kPCPT, vsmcPlugin_.data,
@@ -856,7 +861,7 @@ void SMCPhxSensor::addKeys() {
     }
     ok &= VirtualSMCAPI::addKey(
         kPG0R, vsmcPlugin_.data,
-        VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFloat, new GpuPowerFltValue(this)));
+        VirtualSMCAPI::valueWithFlt(0.0f, new GpuPowerFltValue(this)));
     if (havePowerKeys_) {
         ok &= VirtualSMCAPI::addKey(
             kPSTR, vsmcPlugin_.data,
@@ -1124,6 +1129,6 @@ EXPORT extern "C" kern_return_t SMCPhxSensor_kern_stop(kmod_info_t *, void *) {
 }
 
 extern "C" {
-KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.0", SMCPhxSensor_kern_start,
+KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.1", SMCPhxSensor_kern_start,
                    SMCPhxSensor_kern_stop)
 }
