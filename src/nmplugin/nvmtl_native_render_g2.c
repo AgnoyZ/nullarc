@@ -1479,10 +1479,17 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
                                NVMTL_G2_S_028040_SW_MODE(dt->z_sw_mode) |
                                NVMTL_G2_S_028040_MAXMIP(0u) |
                                NVMTL_G2_S_028040_ITERATE_256(1u); /* GFX11 requires ITERATE_256=1 */
+    /* TILE_STENCIL_DISABLE mirrors Mesa radv_image_tile_stencil_disabled(): it is 1 only when the surface has
+     * NO stencil plane, i.e. the whole HTILE block is used for depth. For a D24S8/D32F_S8 surface the stencil
+     * plane is live, so the bit must be 0 (Mesa: `if (vk_format_has_stencil(format)) return false;`). Setting
+     * it unconditionally on a stencil-active surface makes DB treat the stencil plane as untracked, so
+     * STENCILFUNC/STENCILZPASS are evaluated against a plane the hardware never loads or writes: every fragment
+     * then sees stencil==0, which is exactly the stencil_mrt symptom (left half writes 1, right half still reads
+     * 0 and the masked draw paints the whole target). */
     const uint32_t db_s_info = NVMTL_G2_S_028044_FORMAT(db_s_fmt) |
                                NVMTL_G2_S_028044_SW_MODE(elig->needs_stencil ? dt->s_sw_mode : 0u) |
                                NVMTL_G2_S_028044_ITERATE_256(1u) |
-                               NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(1u);
+                               NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(elig->needs_stencil ? 0u : 1u);
 
     if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028000_DB_RENDER_CONTROL, db_render_control)) != NVMTL_G2_OK) return st;
     if ((st = g2_emit_ctx_reg(ib, NVMTL_G2_R_028008_DB_DEPTH_VIEW, db_depth_view)) != NVMTL_G2_OK) return st;

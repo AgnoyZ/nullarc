@@ -271,6 +271,13 @@ typedef struct {
     uint32_t last_scratch_bytes;
     uint64_t scratch_va;
     uint64_t next_seqno;
+    /* Wave 12 W12-NM2: host plane-fill bridge (MTLLoadActionClear on depth/stencil). */
+    int fill_calls;
+    void *last_fill_buf;
+    uint64_t last_fill_offset;
+    uint64_t last_fill_bytes;
+    uint32_t last_fill_elem;
+    uint32_t last_fill_pattern;
 } mock_submit_ctx;
 
 static void mock_submit_reset(mock_submit_ctx *m)
@@ -295,9 +302,25 @@ static int mock_register_isa(void *ctx, const uint32_t *isa, uint32_t dwords, ui
     return 0;
 }
 
-static int mock_alloc_scratch(void *ctx, uint32_t bpw, uint32_t waves, uint64_t *out_va, uint32_t *out_bytes)
+/* Wave 12 W12-NM2: record the host plane-fill request. The real bridge resolves the nvmtl_native_buf mapping;
+ * the offline suite only needs to prove the encoder asked for the right plane, span, element size and pattern. */
+static int mock_fill_native(void *ctx, void *native_buf, uint64_t byte_offset, uint64_t bytes,
+                            uint32_t elem_bytes, uint32_t pattern)
 {
     mock_submit_ctx *m = (mock_submit_ctx *)ctx;
+    if (!m || !native_buf || bytes == 0ull) return -1;
+    if (elem_bytes != 1u && elem_bytes != 4u) return -1;
+    m->fill_calls++;
+    m->last_fill_buf = native_buf;
+    m->last_fill_offset = byte_offset;
+    m->last_fill_bytes = bytes;
+    m->last_fill_elem = elem_bytes;
+    m->last_fill_pattern = pattern;
+    return 0;
+}
+
+static int mock_alloc_scratch(void *ctx, uint32_t bpw, uint32_t waves, uint64_t *out_va, uint32_t *out_bytes)
+{    mock_submit_ctx *m = (mock_submit_ctx *)ctx;
     m->scratch_calls++;
     m->last_scratch_bpw = bpw;
     m->last_scratch_waves = waves;
@@ -733,6 +756,7 @@ static void rig_fill_io(test_rig *r)
     r->io.register_isa = mock_register_isa;
     r->io.alloc_scratch = mock_alloc_scratch;
     r->io.submit_ib = mock_submit_ib;
+    r->io.fill_native = mock_fill_native;
     r->io.ctx = &r->m;
     r->io.attr_ring_va = T_ATTR_RING_VA;
     r->io.attr_ring_bytes = T_ATTR_RING_BYTES;
@@ -2198,7 +2222,9 @@ static void test_depth_stencil_state(void)
           v == (NVMTL_G2_S_028044_FORMAT(NVMTL_G2_V_028044_STENCIL_8) |
                 NVMTL_G2_S_028044_SW_MODE(NVMTL_G2_ADDR_SW_64KB_Z_X) |
                 NVMTL_G2_S_028044_ITERATE_256(1u) |
-                NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(1u)), "D32F_S8 DB_STENCIL_INFO STENCIL_8 SW_MODE=24");
+                /* W12-NM2: a live stencil plane must NOT set TILE_STENCIL_DISABLE (Mesa
+                 * radv_image_tile_stencil_disabled() returns false for any format with stencil). */
+                NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(0u)), "D32F_S8 DB_STENCIL_INFO STENCIL_8 SW_MODE=24");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_02804C_DB_STENCIL_READ_BASE, &v) == 0 &&
           v == (uint32_t)((T_S8_VA >> 8) & 0xFFFFFFFFull), "DB_STENCIL_READ_BASE = s8_va >> 8");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028054_DB_STENCIL_WRITE_BASE, &v) == 0 &&
@@ -3559,9 +3585,8 @@ static void test_p10_3b_msaa4x_resolve(void)
     test_rig r;
     scene_opts o;
     nvmtl_g2_runtime_stats st;
-    uint32_t v = 0u;
 
-    /* Positive: 4x MSAA RT0 with MultisampleResolve target -> MSAA state + validated resolve slice. */
+    /* Positive: 4x MSAA RT0 without resolve still encodes the GFX11 MSAA state. */
     rig_init(&r);
     scene_opts_defaults(&o);
     o.color_sample_count = 4u;
@@ -3570,27 +3595,17 @@ static void test_p10_3b_msaa4x_resolve(void)
     nvmtl_g2_runtime_color_attachment ca;
     fill_color_att(&ca, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 64u, 64u, 256u);
     ca.sample_count = 4u;
-    ca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
-    ca.has_resolve = 1;
-    ca.resolve_gpu_va = T_RESOLVE_VA;
-    ca.resolve_vmid_a_va = T_RT0_VA_A + 0x80000ull;
-    ca.resolve_vmid_a_bytes = 64ull * 256ull;
-    ca.resolve_native_buf = (void *)(uintptr_t)0x44444445u;
-    ca.resolve_native_buf_va = T_RESOLVE_VA;
-    ca.resolve_native_buf_size = 64ull * 256ull;
-    ca.resolve_width = 64u;
-    ca.resolve_height = 64u;
-    ca.resolve_pitch_bytes = 256u;
-    ca.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    ca.store_action = NVMTL_G2_MTL_STORE_DONT_CARE;
+    ca.has_resolve = 0;
     nvmtl_g2_runtime_capture_set_color_attachment(r.cap, 0u, &ca);
     rig_add_draws(&r, &o);
     rig_end(&r);
     rig_install_hook(&r);
     nvmtl_g2_runtime_stats_reset();
     const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
-    if (rc != 0) fprintf(stderr, "MSAA 4x+resolve failed: %s\n", nvmtl_g2_runtime_last_error());
-    CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.sample_count == 4u && r.res.resolve_emitted == 1u,
-          "G2 4x MSAA pass with resolve encodes/submits");
+    if (rc != 0) fprintf(stderr, "MSAA 4x pass failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.sample_count == 4u && r.res.resolve_emitted == 0u,
+          "G2 4x MSAA pass encodes/submits");
     CHECK(test_ib_reg_seen(r.m.last_ib, r.m.last_ib_dwords, 0u,
                            NVMTL_R_028BE0_PA_SC_AA_CONFIG, NVMTL_EXT_PA_SC_AA_CONFIG_4X),
           "PA_SC_AA_CONFIG 4x emitted");
@@ -3601,15 +3616,51 @@ static void test_p10_3b_msaa4x_resolve(void)
                            NVMTL_G2_CB_COLOR_ATTRIB(0u),
                            NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(2u)),
           "CB_COLOR0_ATTRIB NUM_FRAGMENTS=2 (4x)");
-    /* Resolve slice ends with CB0 bound to resolve dst + its own fullscreen triangle draw. */
-    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
-                           NVMTL_G2_CB_COLOR_BASE(0u), &v) == 0 &&
-          v == (uint32_t)((T_RESOLVE_VA >> 8) & 0xFFFFFFFFull),
-          "resolve slice binds CB_COLOR0_BASE to resolve target");
     nvmtl_g2_runtime_stats_get(&st);
-    CHECK(st.g2_msaa_draws == 1ull && st.g2_resolve_passes == 1ull, "MSAA/resolve telemetry counted");
+    CHECK(st.g2_msaa_draws == 1ull, "MSAA telemetry counted");
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
+
+    /* Negative: a 4x MSAA resolve must fail closed. The G2 runtime has no texture2d_ms sampling PS (the AIR
+     * front end refuses that type), so the old "resolve" slice only rebound CB0 and re-ran the caller's solid
+     * PS, painting a flat colour instead of averaging the four samples. That is the msaa4x_resolve failure;
+     * refuse rather than emit a wrong image. */
+    {
+        test_rig rr;
+        scene_opts ro;
+        rig_init(&rr);
+        scene_opts_defaults(&ro);
+        ro.color_sample_count = 4u;
+        ro.pipe_sample_count = 4u;
+        rig_begin(&rr, &ro);
+        nvmtl_g2_runtime_color_attachment rca;
+        fill_color_att(&rca, T_RT0_VA, T_RT0_VA_A, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, 64u, 64u, 256u);
+        rca.sample_count = 4u;
+        rca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+        rca.has_resolve = 1;
+        rca.resolve_gpu_va = T_RESOLVE_VA;
+        rca.resolve_vmid_a_va = T_RT0_VA_A + 0x80000ull;
+        rca.resolve_vmid_a_bytes = 64ull * 256ull;
+        rca.resolve_native_buf = (void *)(uintptr_t)0x44444445u;
+        rca.resolve_native_buf_va = T_RESOLVE_VA;
+        rca.resolve_native_buf_size = 64ull * 256ull;
+        rca.resolve_width = 64u;
+        rca.resolve_height = 64u;
+        rca.resolve_pitch_bytes = 256u;
+        rca.resolve_format = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        nvmtl_g2_runtime_capture_set_color_attachment(rr.cap, 0u, &rca);
+        rig_add_draws(&rr, &ro);
+        rig_end(&rr);
+        rig_install_hook(&rr);
+        const int rrc = nvmtl_g2_runtime_encode_and_submit(rr.cap, &rr.io, &rr.res);
+        CHECK(rrc != 0 && rr.m.submit_calls == 0 && rr.res.resolve_emitted == 0u,
+              "G2 4x MSAA resolve fails closed");
+        const char *err = nvmtl_g2_runtime_last_error();
+        CHECK(err && strstr(err, "texture2d_ms") != NULL,
+              "MSAA resolve refusal names the missing texture2d_ms sampling PS");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rr);
+    }
 
     /* Negative: 8x MSAA rejected fail-closed. */
     {
@@ -3754,8 +3805,56 @@ static void test_p10_3b_clear_actions(void)
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
                            NVMTL_G2_R_02802C_DB_DEPTH_CLEAR, &v) == 0 &&
           v == test_f32(0.5f), "DB_DEPTH_CLEAR lowers clear depth value");
+    /* W12-NM2: the plane itself must be filled. G2 runs the DB with HTILE off, so the DB_RENDER_CONTROL clear
+     * bits above have nothing to act on; without the fill the plane keeps its zero-fill (depth 0.0) and every
+     * Less fragment is rejected (the depth_d32f_overlap 0/4096 symptom). */
+    CHECK(r.m.fill_calls == 1 && r.m.last_fill_buf == T_NATIVE_DEPTH &&
+          r.m.last_fill_elem == 4u && r.m.last_fill_pattern == test_f32(0.5f) &&
+          r.m.last_fill_bytes == 64ull * 64ull * 4ull && r.m.last_fill_offset == 0ull,
+          "depth LOAD_CLEAR fills the Z plane with the clear value");
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
+
+    /* Stencil LOAD_CLEAR fills the S8 plane with the clear byte (elem 1). */
+    {
+        test_rig rs;
+        scene_opts so;
+        rig_init(&rs);
+        scene_opts_defaults(&so);
+        so.depth_mode = 2;
+        so.depth_stencil_load_clear = 1;
+        rig_build_scene(&rs, &so);
+        rig_install_hook(&rs);
+        const int rcs = nvmtl_g2_runtime_encode_and_submit(rs.cap, &rs.io, &rs.res);
+        if (rcs != 0) fprintf(stderr, "stencil clear failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rcs == 0 && rs.m.submit_calls == 1, "G2 stencil LOAD_CLEAR pass encodes/submits");
+        /* The rig's D32F_S8 fill sets clear_stencil = 0, so pattern 0 with elem 1 and the S8 span. */
+        CHECK(rs.m.fill_calls == 1 && rs.m.last_fill_buf == (void *)(uintptr_t)0x55555556u &&
+              rs.m.last_fill_elem == 1u && rs.m.last_fill_pattern == 0u &&
+              rs.m.last_fill_bytes == 64ull * 64ull,
+              "stencil LOAD_CLEAR fills the S8 plane with the clear byte");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rs);
+    }
+
+    /* A Clear load action with no host plane-fill bridge must fail closed, not emit a draw against an
+     * uninitialised plane. */
+    {
+        test_rig rn;
+        scene_opts no;
+        rig_init(&rn);
+        scene_opts_defaults(&no);
+        no.depth_mode = 1;
+        no.depth_load_clear = 1;
+        rig_build_scene(&rn, &no);
+        rig_install_hook(&rn);
+        rn.io.fill_native = NULL;
+        const int rcn = nvmtl_g2_runtime_encode_and_submit(rn.cap, &rn.io, &rn.res);
+        CHECK(rcn != 0 && rn.m.submit_calls == 0,
+              "depth LOAD_CLEAR without a fill bridge fails closed");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rn);
+    }
 }
 
 /* ---- Wave 9A W9-NATIVE: AIR -> NIR Graphics ABI v2 Bridge Tests ------------------------------------------------- */

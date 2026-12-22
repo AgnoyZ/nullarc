@@ -265,6 +265,9 @@ typedef struct {
     int (*submit_ib)(void *ctx, const uint32_t *ib, uint32_t dwords,
                      const uint64_t *poison_va, const uint64_t *poison_size, uint32_t n_poison,
                      uint64_t *out_seqno);
+    /* Wave 12 W12-NM2: host plane-fill bridge forwarded to each G2 pass (see nvmtl_g2_runtime_submit_io). */
+    int (*fill_native)(void *ctx, void *native_buf, uint64_t byte_offset, uint64_t bytes,
+                       uint32_t elem_bytes, uint32_t pattern);
     void *ctx;
 
     uint64_t attr_ring_va;
