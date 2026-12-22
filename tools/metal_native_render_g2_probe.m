@@ -87,9 +87,19 @@ static const char *const kSceneIosurfaceVbo  = "iosurface_vbo_triangle";
 static const char *const kSceneIosurfaceLoad = "iosurface_textured_load";
 static const char *const kSceneMultiPipeline   = "multi_pipeline_state";
 static const char *const kSceneVertexDescriptor = "vertex_descriptor_stage_in";
+/* Wave 14 W14-NM1 scenes. */
+static const char *const kSceneDepthD16      = "depth_d16_overlap";
+static const char *const kSceneIndexedU16U32 = "indexed_u16_u32_draw";
+static const char *const kSceneInstanced     = "instanced_draw";
+static const char *const kSceneMultipassRtt  = "multipass_rtt_same_cb";
+static const char *const kSceneSrgbRgba16f   = "srgb_and_rgba16f_formats";
+static const char *const kSceneR8Rg8         = "r8_rg8_mask_sample";
+static const char *const kSceneFailClosedD24S8 = "failclosed_depth24s8";
+static const char *const kSceneFailClosedMsaa2x = "failclosed_msaa2x";
 static const char *const kTexturedShader     = "g2_textured_fs";
 static const char *const kStageInShader      = "g2_stage_in_vs";
 static const char *const kPremulShader       = "g2_premul_fs";
+static const char *const kInstancedShader    = "g2_instanced_vs";
 
 enum {
     PROBE_SCENE_VBO_TRIANGLE = 0,
@@ -105,7 +115,14 @@ enum {
     PROBE_SCENE_IOSURFACE_VBO = 10,
     PROBE_SCENE_IOSURFACE_LOAD = 11,
     PROBE_SCENE_MULTI_PIPELINE = 12,
-    PROBE_SCENE_VERTEX_DESCRIPTOR = 13
+    PROBE_SCENE_VERTEX_DESCRIPTOR = 13,
+    /* Wave 14 W14-NM1 */
+    PROBE_SCENE_DEPTH_D16 = 14,
+    PROBE_SCENE_INDEXED_U16_U32 = 15,
+    PROBE_SCENE_INSTANCED = 16,
+    PROBE_SCENE_MULTIPASS_RTT = 17,
+    PROBE_SCENE_FAILCLOSED_D24S8 = 18,
+    PROBE_SCENE_FAILCLOSED_MSAA2X = 19
 };
 
 /* 48-byte synthetic vertex layout: clip-space position + two RGBA colors (MRT0/MRT1). */
@@ -188,6 +205,23 @@ static NSString *const kProbeShaderSource =
      "\n"
      "fragment float4 g2_premul_fs(G2VSOut in [[stage_in]]) {\n"
      "    return in.c0;\n"
+     "}\n"
+     "\n"
+     "vertex G2VSOut g2_instanced_vs(uint vid [[vertex_id]],\n"
+     "                               uint iid [[instance_id]],\n"
+     "                               device const G2Vertex *verts [[buffer(0)]]) {\n"
+     "    G2Vertex v = verts[vid];\n"
+     "    float third = 1.0 / 3.0;\n"
+     "    float x0 = -1.0 + 2.0 * third * float(iid);\n"
+     "    float x1 = x0 + 2.0 * third;\n"
+     "    float t = v.pos.x * 0.5 + 0.5;\n"
+     "    G2VSOut out;\n"
+     "    out.position = float4(x0 + (x1 - x0) * t, v.pos.y, v.pos.z, 1.0);\n"
+     "    out.c0 = (iid == 0u) ? float4(1.0, 0.0, 0.0, 1.0)\n"
+     "           : ((iid == 1u) ? float4(0.0, 1.0, 0.0, 1.0) : float4(0.0, 0.0, 1.0, 1.0));\n"
+     "    out.c1 = out.c0;\n"
+     "    out.uv = v.pos.xy * 0.5 + 0.5;\n"
+     "    return out;\n"
      "}\n";
 
 static const char *env_or_unset(const char *name)
@@ -275,15 +309,15 @@ static void print_dry_run(void)
            "stencil_mask=replace compare=Equal expected=left_green_blue_right_black exact_required=1\n",
            kSceneStencilMrt, kVertexShader, kMrtShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm target=%ux%u pixels=%u "
-           "depth=Depth16Unorm unsupported_depth_format=1 fail_closed_to_radv=1 expected=bgra_191_64_255_255 "
+           "depth=Depth16Unorm depth_format_native=1 expected=bgra_191_64_255_255 "
            "exact_required=1\n",
            kSceneFailClosed, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: scene=%s shader_vs=%s shader_fs=%s texture=linear format=RGBA8Unorm "
            "target=%ux%u pixels=%u mrt=1 expected=sampled_texture exact_required=1\n",
            kSceneTexturedQuad, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm sample_count=4 msaa=4x "
-           "resolve=RGBA8Unorm store=MultisampleResolve target=%ux%u pixels=%u "
-           "expected=resolved_solid exact_required=1\n",
+           "resolve=RGBA8Unorm store=MultisampleResolve resolve_mode=native_4x_sample_split "
+           "target=%ux%u pixels=%u expected=resolved_solid exact_required=1\n",
            kSceneMsaaResolve, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: scene=%s shader_vs=%s shader_fs=%s passes=2 encoders=2 "
            "pass1=offscreen_A pass2=textured_sample_A->B format=RGBA8Unorm target=%ux%u pixels=%u "
@@ -304,6 +338,36 @@ static void print_dry_run(void)
            "attrs=float3_pos+uchar4_normalized_color step=per_vertex step_rate=1 format=RGBA8Unorm "
            "target=%ux%u pixels=%u expected=rgba_64_128_191_255 exact_required=1\n",
            kSceneVertexDescriptor, kStageInShader, kPremulShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm target=%ux%u pixels=%u "
+           "depth=Depth16Unorm load=clear_depth_1.0 compare=Less write=yes depth_format_native=1 "
+           "expected=near_green_left_far_blue_right exact_required=1\n",
+           kSceneDepthD16, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s index=MTLIndexTypeUInt16+MTLIndexTypeUInt32 "
+           "base_vertex=1 scissor=left_green_right_blue format=RGBA8Unorm target=%ux%u pixels=%u "
+           "expected=left_green_right_blue exact_required=1\n",
+           kSceneIndexedU16U32, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s instance_count=3 base_instance=0 thirds=rgb "
+           "format=RGBA8Unorm target=%ux%u pixels=%u expected=red_green_blue_thirds exact_required=1\n",
+           kSceneInstanced, kInstancedShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s formats=BGRA8Unorm_sRGB+RGBA16Float mrt=2 "
+           "target=%ux%u pixels=%u expected=srgb_and_half_exact exact_required=1\n",
+           kSceneSrgbRgba16f, kVertexShader, kMrtShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s formats=R8Unorm+RG8Unorm mrt=2 "
+           "sample_srv=RGBA8Unorm target=%ux%u pixels=%u expected=r8_rg8_rt_and_srv_exact "
+           "exact_required=1\n",
+           kSceneR8Rg8, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s passes=2 encoders=2 same_command_buffer=1 "
+           "pass1=offscreen_RGBA16Float pass2=textured_sample_A->RGBA8 format=RGBA8Unorm target=%ux%u pixels=%u "
+           "expected=sampled_offscreen exact_required=1\n",
+           kSceneMultipassRtt, kVertexShader, kTexturedShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=BGRA8Unorm target=%ux%u pixels=%u "
+           "depth=Depth24Unorm_Stencil8 unsupported_depth_format=1 fail_closed_to_radv=1 "
+           "expected=bgra_191_64_255_255 exact_required=1\n",
+           kSceneFailClosedD24S8, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
+    printf("plan: scene=%s shader_vs=%s shader_fs=%s format=RGBA8Unorm sample_count=2 msaa=2x "
+           "resolve=RGBA8Unorm store=MultisampleResolve unsupported_msaa=1 fail_closed_to_radv=1 "
+           "target=%ux%u pixels=%u expected=resolved_solid exact_required=1\n",
+           kSceneFailClosedMsaa2x, kVertexShader, kSolidShader, PROBE_DIM, PROBE_DIM, PROBE_PIXELS);
     printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
            "NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe NVMTL_RENDER_G2=1 "
            "NVMTL_AIR_GRAPHICS_COMPILER=nir kill_switch=NVMTL_NO_NATIVE_RENDER=1 "
@@ -333,7 +397,24 @@ static void expected_pixel(int kind, uint32_t x, uint32_t y, uint8_t want[4])
         want[0] = 128u; want[1] = 64u; want[2] = 191u; want[3] = 255u;
         break;
     case PROBE_SCENE_DEPTH_D32F:
+    case PROBE_SCENE_DEPTH_D16:
         if (x < PROBE_DIM / 2u) {
+            want[0] = 0u; want[1] = 255u; want[2] = 0u; want[3] = 255u;
+        } else {
+            want[0] = 0u; want[1] = 0u; want[2] = 255u; want[3] = 255u;
+        }
+        break;
+    case PROBE_SCENE_INDEXED_U16_U32:
+        if (x < PROBE_DIM / 2u) {
+            want[0] = 0u; want[1] = 255u; want[2] = 0u; want[3] = 255u;
+        } else {
+            want[0] = 0u; want[1] = 0u; want[2] = 255u; want[3] = 255u;
+        }
+        break;
+    case PROBE_SCENE_INSTANCED:
+        if (x < 21u) {
+            want[0] = 255u; want[1] = 0u; want[2] = 0u; want[3] = 255u;
+        } else if (x <= 42u) {
             want[0] = 0u; want[1] = 255u; want[2] = 0u; want[3] = 255u;
         } else {
             want[0] = 0u; want[1] = 0u; want[2] = 255u; want[3] = 255u;
@@ -355,9 +436,11 @@ static void expected_pixel(int kind, uint32_t x, uint32_t y, uint8_t want[4])
         break;
     case PROBE_SCENE_TEXTURED_QUAD:
     case PROBE_SCENE_MULTIPASS:
+    case PROBE_SCENE_MULTIPASS_RTT:
         want[0] = 64u; want[1] = 128u; want[2] = 191u; want[3] = 255u;
         break;
     case PROBE_SCENE_MSAA4X_RESOLVE:
+    case PROBE_SCENE_FAILCLOSED_MSAA2X:
         want[0] = 255u; want[1] = 0u; want[2] = 0u; want[3] = 255u;
         break;
     case PROBE_SCENE_IOSURFACE_VBO:
@@ -370,6 +453,7 @@ static void expected_pixel(int kind, uint32_t x, uint32_t y, uint8_t want[4])
         want[0] = 64u; want[1] = 128u; want[2] = 191u; want[3] = 255u;
         break;
     case PROBE_SCENE_FAILCLOSED_D16:
+    case PROBE_SCENE_FAILCLOSED_D24S8:
     default:
         /* BGRA8 byte order for RGB (1.0, 0.25, 0.75, 1.0). */
         want[0] = 191u; want[1] = 64u; want[2] = 255u; want[3] = 255u;
@@ -1536,7 +1620,8 @@ static int run_self_test(void)
         "[[vertex_id]]", "[[stage_in]]",
         "[[buffer(0)]]", "[[color(0)]]", "[[color(1)]]",
         "struct G2StageInVertex", "float3 pos [[attribute(0)]]",
-        "uchar4 color [[attribute(1)]]", "g2_stage_in_vs", "g2_premul_fs"
+        "uchar4 color [[attribute(1)]]", "g2_stage_in_vs", "g2_premul_fs",
+        "g2_instanced_vs", "[[instance_id]]"
     };
     for (size_t i = 0; i < sizeof required / sizeof required[0]; i++) {
         checks++;
@@ -1558,7 +1643,7 @@ static int run_validate_source(void)
         "[[buffer(0)]]", "[[color(0)]]", "[[color(1)]]", "float4 pos",
         "float4 c0", "float4 c1", "texture2d<float>", "sampler", "float2 uv",
         "tex.sample(samp, in.uv)", "struct G2StageInVertex", "g2_stage_in_vs", "g2_premul_fs",
-        "uchar4 color [[attribute(1)]]"
+        "uchar4 color [[attribute(1)]]", "g2_instanced_vs", "[[instance_id]]"
     };
     int missing = 0;
     for (size_t i = 0; i < sizeof required / sizeof required[0]; i++) {
@@ -1569,9 +1654,479 @@ static int run_validate_source(void)
         }
     }
     if (missing != 0) return 1;
-    printf("metal_native_render_g2_probe: MODE=validate-source gpu_calls=0 state=ok shaders=6 tokens=%zu\n",
+    printf("metal_native_render_g2_probe: MODE=validate-source gpu_calls=0 state=ok shaders=7 tokens=%zu\n",
            sizeof required / sizeof required[0]);
     return 0;
+}
+
+/* ---- Wave 14 W14-NM1 scenes ------------------------------------------------------------------------------------ */
+
+static int run_scene_depth_d16_overlap(id<MTLCommandQueue> queue,
+                                       id<MTLRenderPipelineState> pso,
+                                       id<MTLTexture> rt_tex,
+                                       id<MTLTexture> depth_tex,
+                                       id<MTLDepthStencilState> ds_less_write)
+{
+    id<MTLDevice> device = queue.device;
+    const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+    const float red[4]   = { 1.0f, 0.0f, 0.0f, 1.0f };
+    const float blue[4]  = { 0.0f, 0.0f, 1.0f, 1.0f };
+    G2Vertex *near_v = make_quad_verts(-1.0f, 0.0f, 0.2f, green, green);
+    G2Vertex *far_v  = make_quad_verts(-1.0f, 1.0f, 0.8f, red, red);
+    G2Vertex *mid_v  = make_quad_verts(0.0f, 1.0f, 0.5f, blue, blue);
+    id<MTLBuffer> near_b = near_v ? make_vertex_buffer(device, near_v, 6u) : nil;
+    id<MTLBuffer> far_b  = far_v ? make_vertex_buffer(device, far_v, 6u) : nil;
+    id<MTLBuffer> mid_b  = mid_v ? make_vertex_buffer(device, mid_v, 6u) : nil;
+    free(near_v); free(far_v); free(mid_v);
+    if (!near_b || !far_b || !mid_b) {
+        printf("scene %s: FAIL error=vertex_buffer_alloc\n", kSceneDepthD16);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneDepthD16);
+        return 4;
+    }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.depthAttachment.texture = depth_tex;
+    rpd.depthAttachment.loadAction = MTLLoadActionClear;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.depthAttachment.clearDepth = 1.0;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneDepthD16);
+        return 4;
+    }
+    [enc setRenderPipelineState:pso];
+    [enc setDepthStencilState:ds_less_write];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:near_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc setVertexBuffer:far_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc setVertexBuffer:mid_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneDepthD16, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_DEPTH_D16, kSceneDepthD16, elapsed);
+}
+
+static int run_scene_indexed_u16_u32_draw(id<MTLCommandQueue> queue,
+                                          id<MTLRenderPipelineState> pso,
+                                          id<MTLTexture> rt_tex)
+{
+    id<MTLDevice> device = queue.device;
+    const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+    const float blue[4]  = { 0.0f, 0.0f, 1.0f, 1.0f };
+    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    G2Vertex gv[5], bv[5];
+    for (int i = 0; i < 5; i++) {
+        const G2Vertex *src = (i == 0) ? NULL : &kQuadVerts[i - 1];
+        const float *col = (i == 0) ? black : green;
+        memset(&gv[i], 0, sizeof gv[i]);
+        memset(&bv[i], 0, sizeof bv[i]);
+        if (src) { memcpy(gv[i].pos, src->pos, sizeof gv[i].pos); memcpy(bv[i].pos, src->pos, sizeof bv[i].pos); }
+        memcpy(gv[i].c0, col, sizeof gv[i].c0); memcpy(gv[i].c1, col, sizeof gv[i].c1);
+        memcpy(bv[i].c0, blue, sizeof bv[i].c0); memcpy(bv[i].c1, blue, sizeof bv[i].c1);
+    }
+    id<MTLBuffer> vb_g = alloc_shared_buffer(device, sizeof gv);
+    id<MTLBuffer> vb_b = alloc_shared_buffer(device, sizeof bv);
+    id<MTLBuffer> ib16 = alloc_shared_buffer(device, 12u);
+    id<MTLBuffer> ib32 = alloc_shared_buffer(device, 24u);
+    if (!vb_g || !vb_b || !ib16 || !ib32 || !vb_g.contents || !vb_b.contents || !ib16.contents || !ib32.contents) {
+        printf("scene %s: FAIL error=buffer_alloc\n", kSceneIndexedU16U32);
+        return 4;
+    }
+    memcpy(vb_g.contents, gv, sizeof gv);
+    memcpy(vb_b.contents, bv, sizeof bv);
+    const uint16_t idx16[6] = { 0u, 1u, 2u, 2u, 1u, 3u };
+    const uint32_t idx32[6] = { 0u, 1u, 2u, 2u, 1u, 3u };
+    memcpy(ib16.contents, idx16, sizeof idx16);
+    memcpy(ib32.contents, idx32, sizeof idx32);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneIndexedU16U32); return 4; }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) { printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneIndexedU16U32); return 4; }
+    [enc setRenderPipelineState:pso];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    [enc setViewport:vp];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    /* Draw 0: UInt16 IBO + baseVertex 1 on the left half. */
+    MTLScissorRect sc_l = { 0, 0, PROBE_DIM / 2u, PROBE_DIM };
+    [enc setScissorRect:sc_l];
+    [enc setVertexBuffer:vb_g offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                  indexBuffer:ib16 indexBufferOffset:0 instanceCount:1 baseVertex:1 baseInstance:0];
+    /* Draw 1: UInt32 IBO + baseVertex 1 on the right half. */
+    MTLScissorRect sc_r = { PROBE_DIM / 2u, 0, PROBE_DIM / 2u, PROBE_DIM };
+    [enc setScissorRect:sc_r];
+    [enc setVertexBuffer:vb_b offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt32
+                  indexBuffer:ib32 indexBufferOffset:0 instanceCount:1 baseVertex:1 baseInstance:0];
+    [enc endEncoding];
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneIndexedU16U32, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_INDEXED_U16_U32, kSceneIndexedU16U32, elapsed);
+}
+
+static int run_scene_instanced_draw(id<MTLCommandQueue> queue,
+                                    id<MTLRenderPipelineState> pso,
+                                    id<MTLTexture> rt_tex)
+{
+    id<MTLDevice> device = queue.device;
+    const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    G2Vertex *tv = make_quad_verts(-1.0f, 1.0f, 0.0f, white, white);
+    id<MTLBuffer> vb = tv ? make_vertex_buffer(device, tv, 6u) : nil;
+    free(tv);
+    if (!vb) { printf("scene %s: FAIL error=vertex_buffer_alloc\n", kSceneInstanced); return 4; }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneInstanced); return 4; }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) { printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneInstanced); return 4; }
+    [enc setRenderPipelineState:pso];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6
+           instanceCount:3 baseInstance:0];
+    [enc endEncoding];
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneInstanced, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_INSTANCED, kSceneInstanced, elapsed);
+}
+
+static int run_scene_srgb_rgba16f(id<MTLCommandQueue> queue,
+                                  id<MTLRenderPipelineState> pso_mrt,
+                                  id<MTLTexture> srgb_tex,
+                                  id<MTLTexture> f16_tex)
+{
+    id<MTLDevice> device = queue.device;
+    const float c0[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
+    const float c1[4] = { 0.50f, 0.25f, 0.75f, 1.0f };
+    G2Vertex *tv = make_quad_verts(-1.0f, 1.0f, 0.0f, c0, c1);
+    id<MTLBuffer> vb = tv ? make_vertex_buffer(device, tv, 6u) : nil;
+    free(tv);
+    if (!vb || !srgb_tex || !f16_tex) { printf("scene %s: FAIL error=setup\n", kSceneSrgbRgba16f); return 4; }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneSrgbRgba16f); return 4; }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = srgb_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[1].texture = f16_tex;
+    rpd.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[1].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) { printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneSrgbRgba16f); return 4; }
+    [enc setRenderPipelineState:pso_mrt];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp];
+    [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneSrgbRgba16f, &elapsed);
+    if (crc != 0) return crc;
+    uint8_t *bgra = (uint8_t *)calloc(1u, PROBE_BUF_BYTES);
+    uint8_t *f16 = (uint8_t *)calloc(1u, PROBE_BUF_BYTES * 2u);
+    if (!bgra || !f16) { free(bgra); free(f16); return 4; }
+    [srgb_tex getBytes:bgra bytesPerRow:PROBE_ROW_PITCH
+            fromRegion:MTLRegionMake2D(0, 0, PROBE_DIM, PROBE_DIM) mipmapLevel:0];
+    [f16_tex getBytes:f16 bytesPerRow:PROBE_ROW_PITCH * 2u
+           fromRegion:MTLRegionMake2D(0, 0, PROBE_DIM, PROBE_DIM) mipmapLevel:0];
+    const uint8_t want_bgra[4] = { 225u, 188u, 137u, 255u }; /* sRGB(B=0.75,G=0.50,R=0.25), A */
+    const uint8_t want_f16[8]  = { 0x00u, 0x38u, 0x00u, 0x34u, 0x00u, 0x3Au, 0x00u, 0x3Cu }; /* 0.5,0.25,0.75,1.0 */
+    uint32_t ex_srgb = 0u, ex_f16 = 0u;
+    for (uint32_t y = 0; y < PROBE_DIM; y++) {
+        const uint8_t *pr = bgra + (size_t)y * PROBE_ROW_PITCH;
+        const uint8_t *pf = f16 + (size_t)y * PROBE_ROW_PITCH * 2u;
+        for (uint32_t x = 0; x < PROBE_DIM; x++) {
+            if (memcmp(pr + (size_t)x * 4u, want_bgra, 4u) == 0) ex_srgb++;
+            if (memcmp(pf + (size_t)x * 8u, want_f16, 8u) == 0) ex_f16++;
+        }
+    }
+    const int pass = (ex_srgb == PROBE_PIXELS && ex_f16 == PROBE_PIXELS);
+    printf("scene %s: %s pixels=%u exact=%u/%u srgb_exact=%u/%u rgba16f_exact=%u/%u elapsed_ms=%.3f gpu_calls=1\n",
+           kSceneSrgbRgba16f, pass ? "PASS" : "FAIL", PROBE_PIXELS,
+           ex_srgb < ex_f16 ? ex_srgb : ex_f16, PROBE_PIXELS,
+           ex_srgb, PROBE_PIXELS, ex_f16, PROBE_PIXELS, elapsed);
+    if (!pass) {
+        printf("scene %s: first_mismatch srgb_got=%u,%u,%u,%u want=%u,%u,%u,%u f16_got=%02x%02x,%02x%02x,%02x%02x,%02x%02x\n",
+               kSceneSrgbRgba16f, bgra[0], bgra[1], bgra[2], bgra[3],
+               want_bgra[0], want_bgra[1], want_bgra[2], want_bgra[3],
+               f16[1], f16[0], f16[3], f16[2], f16[5], f16[4], f16[7], f16[6]);
+    }
+    free(bgra); free(f16);
+    return pass ? 0 : 1;
+}
+
+static int run_scene_r8_rg8_mask_sample(id<MTLCommandQueue> queue,
+                                        id<MTLRenderPipelineState> pso_mrt,
+                                        id<MTLRenderPipelineState> pso_tex,
+                                        id<MTLSamplerState> sampler)
+{
+    id<MTLDevice> device = queue.device;
+    id<MTLBuffer> r8_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rg8_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> out1_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> out2_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLTexture> r8_tex = make_buffer_texture(r8_buf, MTLPixelFormatR8Unorm, PROBE_DIM, PROBE_DIM,
+                                                PROBE_ROW_PITCH, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> rg8_tex = make_buffer_texture(rg8_buf, MTLPixelFormatRG8Unorm, PROBE_DIM, PROBE_DIM,
+                                                 PROBE_ROW_PITCH, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> out1 = make_buffer_texture(out1_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> out2 = make_buffer_texture(out2_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    const float c0[4] = { 0.50f, 0.25f, 0.75f, 1.0f };
+    const float c1[4] = { 0.25f, 0.75f, 0.50f, 1.0f };
+    G2Vertex *tv = make_quad_verts(-1.0f, 1.0f, 0.0f, c0, c1);
+    id<MTLBuffer> vb = tv ? make_vertex_buffer(device, tv, 6u) : nil;
+    free(tv);
+    if (!r8_buf || !rg8_buf || !out1_buf || !out2_buf || !r8_tex || !rg8_tex || !out1 || !out2 || !vb || !sampler) {
+        printf("scene %s: FAIL error=setup\n", kSceneR8Rg8);
+        return 4;
+    }
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    double elapsed = 0.0;
+    /* CB1: render R8 + RG8 MRT masks. */
+    id<MTLCommandBuffer> cb1 = [queue commandBuffer];
+    if (!cb1) return 4;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = r8_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.colorAttachments[1].texture = rg8_tex;
+    rpd.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[1].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb1 renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) return 4;
+    [enc setRenderPipelineState:pso_mrt];
+    [enc setViewport:vp]; [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone]; [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+    if (commit_and_wait(cb1, kSceneR8Rg8, &elapsed) != 0) return 4;
+    /* CB2/CB3: sample R8 then RG8 masks through the G2 SRV path into RGBA8. */
+    for (int which = 0; which < 2; which++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) return 4;
+        MTLRenderPassDescriptor *rpd2 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd2.colorAttachments[0].texture = (which == 0) ? out1 : out2;
+        rpd2.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd2.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rpd2];
+        if (!e2) return 4;
+        [e2 setRenderPipelineState:pso_tex];
+        [e2 setViewport:vp]; [e2 setScissorRect:sc];
+        [e2 setCullMode:MTLCullModeNone]; [e2 setFrontFacingWinding:MTLWindingCounterClockwise];
+        [e2 setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+        [e2 setFragmentTexture:(which == 0) ? r8_tex : rg8_tex atIndex:0];
+        [e2 setFragmentSamplerState:sampler atIndex:0];
+        [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [e2 endEncoding];
+        if (commit_and_wait(cb, kSceneR8Rg8, &elapsed) != 0) return 4;
+    }
+    uint8_t *r8p = (uint8_t *)calloc(1u, PROBE_BUF_BYTES);
+    uint8_t *rg8p = (uint8_t *)calloc(1u, PROBE_BUF_BYTES);
+    uint8_t *o1 = (uint8_t *)calloc(1u, PROBE_BUF_BYTES);
+    uint8_t *o2 = (uint8_t *)calloc(1u, PROBE_BUF_BYTES);
+    if (!r8p || !rg8p || !o1 || !o2) { free(r8p); free(rg8p); free(o1); free(o2); return 4; }
+    [r8_tex getBytes:r8p bytesPerRow:PROBE_ROW_PITCH fromRegion:MTLRegionMake2D(0, 0, PROBE_DIM, PROBE_DIM) mipmapLevel:0];
+    [rg8_tex getBytes:rg8p bytesPerRow:PROBE_ROW_PITCH fromRegion:MTLRegionMake2D(0, 0, PROBE_DIM, PROBE_DIM) mipmapLevel:0];
+    [out1 getBytes:o1 bytesPerRow:PROBE_ROW_PITCH fromRegion:MTLRegionMake2D(0, 0, PROBE_DIM, PROBE_DIM) mipmapLevel:0];
+    [out2 getBytes:o2 bytesPerRow:PROBE_ROW_PITCH fromRegion:MTLRegionMake2D(0, 0, PROBE_DIM, PROBE_DIM) mipmapLevel:0];
+    uint32_t ex[4] = { 0u, 0u, 0u, 0u };
+    for (uint32_t y = 0; y < PROBE_DIM; y++) {
+        for (uint32_t x = 0; x < PROBE_DIM; x++) {
+            if (r8p[(size_t)y * PROBE_ROW_PITCH + x] == 128u) ex[0]++;
+            const uint8_t *p2 = rg8p + (size_t)y * PROBE_ROW_PITCH + (size_t)x * 2u;
+            if (p2[0] == 64u && p2[1] == 191u) ex[1]++;
+            const uint8_t *p3 = o1 + (size_t)y * PROBE_ROW_PITCH + (size_t)x * 4u;
+            if (p3[0] == 128u && p3[1] == 0u && p3[2] == 0u && p3[3] == 255u) ex[2]++;
+            const uint8_t *p4 = o2 + (size_t)y * PROBE_ROW_PITCH + (size_t)x * 4u;
+            if (p4[0] == 64u && p4[1] == 191u && p4[2] == 0u && p4[3] == 255u) ex[3]++;
+        }
+    }
+    const uint32_t min_ex = ex[0] < ex[1] ? (ex[0] < ex[2] ? (ex[0] < ex[3] ? ex[0] : ex[3]) : (ex[2] < ex[3] ? ex[2] : ex[3]))
+                                          : (ex[1] < ex[2] ? (ex[1] < ex[3] ? ex[1] : ex[3]) : (ex[2] < ex[3] ? ex[2] : ex[3]));
+    const int pass = (ex[0] == PROBE_PIXELS && ex[1] == PROBE_PIXELS &&
+                      ex[2] == PROBE_PIXELS && ex[3] == PROBE_PIXELS);
+    printf("scene %s: %s pixels=%u exact=%u/%u r8_rt=%u rg8_rt=%u r8_srv=%u rg8_srv=%u elapsed_ms=%.3f gpu_calls=3\n",
+           kSceneR8Rg8, pass ? "PASS" : "FAIL", PROBE_PIXELS, min_ex, PROBE_PIXELS,
+           ex[0], ex[1], ex[2], ex[3], elapsed);
+    if (!pass) {
+        printf("scene %s: first_mismatch r8=%u rg8=%u,%u srv_r8=%u,%u,%u,%u srv_rg8=%u,%u,%u,%u\n",
+               kSceneR8Rg8, r8p[0], rg8p[0], rg8p[1], o1[0], o1[1], o1[2], o1[3], o2[0], o2[1], o2[2], o2[3]);
+    }
+    free(r8p); free(rg8p); free(o1); free(o2);
+    return pass ? 0 : 1;
+}
+
+static int run_scene_multipass_rtt_same_cb(id<MTLCommandQueue> queue,
+                                           id<MTLRenderPipelineState> pso_solid_f16,
+                                           id<MTLRenderPipelineState> pso_tex,
+                                           id<MTLSamplerState> sampler,
+                                           id<MTLTexture> f16_tex,
+                                           id<MTLTexture> final_tex)
+{
+    id<MTLDevice> device = queue.device;
+    const float mid[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
+    G2Vertex *tv1 = make_quad_verts(-1.0f, 1.0f, 0.0f, mid, mid);
+    id<MTLBuffer> vb1 = tv1 ? make_vertex_buffer(device, tv1, 6u) : nil;
+    free(tv1);
+    G2Vertex *tv2 = make_quad_verts(-1.0f, 1.0f, 0.0f,
+                                    (const float[4]){ 0.0f, 0.0f, 0.0f, 1.0f },
+                                    (const float[4]){ 0.0f, 0.0f, 0.0f, 1.0f });
+    id<MTLBuffer> vb2 = tv2 ? make_vertex_buffer(device, tv2, 6u) : nil;
+    free(tv2);
+    if (!vb1 || !vb2 || !sampler || !f16_tex || !final_tex) {
+        printf("scene %s: FAIL error=multipass_rtt_setup\n", kSceneMultipassRtt);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneMultipassRtt); return 4; }
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    MTLRenderPassDescriptor *rpd1 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd1.colorAttachments[0].texture = f16_tex;
+    rpd1.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd1.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc1 = [cb renderCommandEncoderWithDescriptor:rpd1];
+    if (!enc1) { printf("scene %s: FAIL error=no_render_encoder_pass1 gpu_calls=0\n", kSceneMultipassRtt); return 4; }
+    [enc1 setRenderPipelineState:pso_solid_f16];
+    [enc1 setViewport:vp]; [enc1 setScissorRect:sc];
+    [enc1 setCullMode:MTLCullModeNone]; [enc1 setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc1 setVertexBuffer:vb1 offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc1 endEncoding];
+    MTLRenderPassDescriptor *rpd2 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd2.colorAttachments[0].texture = final_tex;
+    rpd2.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd2.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc2 = [cb renderCommandEncoderWithDescriptor:rpd2];
+    if (!enc2) { printf("scene %s: FAIL error=no_render_encoder_pass2 gpu_calls=0\n", kSceneMultipassRtt); return 4; }
+    [enc2 setRenderPipelineState:pso_tex];
+    [enc2 setViewport:vp]; [enc2 setScissorRect:sc];
+    [enc2 setCullMode:MTLCullModeNone]; [enc2 setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc2 setVertexBuffer:vb2 offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc2 setFragmentTexture:f16_tex atIndex:0];
+    [enc2 setFragmentSamplerState:sampler atIndex:0];
+    [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc2 endEncoding];
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneMultipassRtt, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(final_tex, PROBE_SCENE_MULTIPASS_RTT, kSceneMultipassRtt, elapsed);
+}
+
+static int run_scene_failclosed_depth24s8(id<MTLCommandQueue> queue,
+                                          id<MTLRenderPipelineState> pso,
+                                          id<MTLTexture> rt_tex,
+                                          id<MTLTexture> depth_tex,
+                                          id<MTLDepthStencilState> ds_state)
+{
+    id<MTLDevice> device = queue.device;
+    const float orange[4] = { 1.0f, 0.25f, 0.75f, 1.0f };
+    G2Vertex *tv = make_quad_verts(-1.0f, 1.0f, 0.5f, orange, orange);
+    id<MTLBuffer> vb = tv ? make_vertex_buffer(device, tv, 6u) : nil;
+    free(tv);
+    if (!vb || !depth_tex) { printf("scene %s: FAIL error=setup\n", kSceneFailClosedD24S8); return 4; }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneFailClosedD24S8); return 4; }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = rt_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd.depthAttachment.texture = depth_tex;
+    rpd.depthAttachment.loadAction = MTLLoadActionDontCare;
+    rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+    rpd.stencilAttachment.texture = depth_tex;
+    rpd.stencilAttachment.loadAction = MTLLoadActionDontCare;
+    rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) { printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneFailClosedD24S8); return 4; }
+    [enc setRenderPipelineState:pso];
+    [enc setDepthStencilState:ds_state];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp]; [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone]; [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneFailClosedD24S8, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(rt_tex, PROBE_SCENE_FAILCLOSED_D24S8, kSceneFailClosedD24S8, elapsed);
+}
+
+static int run_scene_failclosed_msaa2x(id<MTLCommandQueue> queue,
+                                       id<MTLRenderPipelineState> pso_msaa2,
+                                       id<MTLTexture> msaa2_tex,
+                                       id<MTLTexture> resolve_tex)
+{
+    id<MTLDevice> device = queue.device;
+    const float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    G2Vertex *tv = make_quad_verts(-1.0f, 1.0f, 0.0f, red, red);
+    id<MTLBuffer> vb = tv ? make_vertex_buffer(device, tv, 6u) : nil;
+    free(tv);
+    if (!vb || !msaa2_tex || !resolve_tex) {
+        printf("scene %s: FAIL error=msaa2_setup\n", kSceneFailClosedMsaa2x);
+        return 4;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneFailClosedMsaa2x); return 4; }
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = msaa2_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    rpd.colorAttachments[0].resolveTexture = resolve_tex;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) { printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneFailClosedMsaa2x); return 4; }
+    [enc setRenderPipelineState:pso_msaa2];
+    const MTLViewport vp = { 0.0, 0.0, (double)PROBE_DIM, (double)PROBE_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, PROBE_DIM, PROBE_DIM };
+    [enc setViewport:vp]; [enc setScissorRect:sc];
+    [enc setCullMode:MTLCullModeNone]; [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc endEncoding];
+    double elapsed = 0.0;
+    const int crc = commit_and_wait(cb, kSceneFailClosedMsaa2x, &elapsed);
+    if (crc != 0) return crc;
+    return verify_texture(resolve_tex, PROBE_SCENE_FAILCLOSED_MSAA2X, kSceneFailClosedMsaa2x, elapsed);
 }
 
 static int live_main(void)
@@ -1600,10 +2155,11 @@ static int live_main(void)
     id<MTLFunction> tex_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kTexturedShader]];
     id<MTLFunction> stage_in_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kStageInShader]];
     id<MTLFunction> premul_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kPremulShader]];
-    if (!vs_fn || !solid_fn || !mrt_fn || !tex_fn || !stage_in_fn || !premul_fn) {
-        printf("metal_native_render_g2_probe: FAIL error=missing_shader_function vs=%d solid=%d mrt=%d tex=%d stage_in=%d premul=%d\n",
+    id<MTLFunction> inst_fn = [library newFunctionWithName:[NSString stringWithUTF8String:kInstancedShader]];
+    if (!vs_fn || !solid_fn || !mrt_fn || !tex_fn || !stage_in_fn || !premul_fn || !inst_fn) {
+        printf("metal_native_render_g2_probe: FAIL error=missing_shader_function vs=%d solid=%d mrt=%d tex=%d stage_in=%d premul=%d inst=%d\n",
                vs_fn ? 1 : 0, solid_fn ? 1 : 0, mrt_fn ? 1 : 0, tex_fn ? 1 : 0,
-               stage_in_fn ? 1 : 0, premul_fn ? 1 : 0);
+               stage_in_fn ? 1 : 0, premul_fn ? 1 : 0, inst_fn ? 1 : 0);
         return 4;
     }
 
@@ -1644,9 +2200,35 @@ static int live_main(void)
     id<MTLRenderPipelineState> pso_stage_in =
         make_stage_in_pipeline(device, stage_in_fn, premul_fn, MTLPixelFormatRGBA8Unorm,
                                @"g2_stage_in_rgba8", &err);
+    /* Wave 14 W14-NM1 pipelines. */
+    id<MTLRenderPipelineState> pso_solid_d16_overlap =
+        make_depth_pipeline(device, vs_fn, solid_fn, MTLPixelFormatRGBA8Unorm,
+                            MTLPixelFormatDepth16Unorm, MTLPixelFormatInvalid,
+                            0, MTLPixelFormatInvalid, @"g2_solid_d16_overlap", &err);
+    id<MTLRenderPipelineState> pso_mrt_srgb_f16 =
+        make_pipeline(device, vs_fn, mrt_fn, 1, MTLPixelFormatBGRA8Unorm_sRGB,
+                      MTLPixelFormatRGBA16Float, @"g2_mrt_srgb_f16", &err);
+    id<MTLRenderPipelineState> pso_mrt_r8_rg8 =
+        make_pipeline(device, vs_fn, mrt_fn, 1, MTLPixelFormatR8Unorm,
+                      MTLPixelFormatRG8Unorm, @"g2_mrt_r8_rg8", &err);
+    id<MTLRenderPipelineState> pso_solid_f16 =
+        make_pipeline(device, vs_fn, solid_fn, 0, MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid,
+                      @"g2_solid_rgba16f", &err);
+    id<MTLRenderPipelineState> pso_instanced =
+        make_pipeline(device, inst_fn, solid_fn, 0, MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid,
+                      @"g2_instanced_rgba8", &err);
+    id<MTLRenderPipelineState> pso_solid_d24s8 =
+        make_depth_pipeline(device, vs_fn, solid_fn, MTLPixelFormatBGRA8Unorm,
+                            MTLPixelFormatDepth24Unorm_Stencil8, MTLPixelFormatDepth24Unorm_Stencil8,
+                            0, MTLPixelFormatInvalid, @"g2_solid_d24s8", &err);
+    id<MTLRenderPipelineState> pso_msaa2 =
+        make_msaa_pipeline(device, vs_fn, solid_fn, 2u, MTLPixelFormatRGBA8Unorm,
+                           @"g2_msaa2_rgba8", &err);
     if (!pso_solid_rgba || !pso_solid_bgra || !pso_solid_depth || !pso_mrt_bg ||
         !pso_mrt_depth || !pso_solid_d16 || !pso_textured || !pso_textured_bgra ||
-        !pso_msaa4 || !pso_premul_rgba || !pso_stage_in) {
+        !pso_msaa4 || !pso_premul_rgba || !pso_stage_in ||
+        !pso_solid_d16_overlap || !pso_mrt_srgb_f16 || !pso_mrt_r8_rg8 || !pso_solid_f16 ||
+        !pso_instanced || !pso_solid_d24s8 || !pso_msaa2) {
         printf("metal_native_render_g2_probe: FAIL error=pipeline_create detail=%s\n",
                err ? err.localizedDescription.UTF8String : "unknown");
         return 4;
@@ -1666,6 +2248,15 @@ static int live_main(void)
     id<MTLBuffer> rt_e_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
     id<MTLBuffer> rt_f_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
     id<MTLBuffer> rt_g_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_h_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_i_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_j_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_k_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_l_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> rt_m_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> srgb_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
+    id<MTLBuffer> f16_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES * 2u);
+    id<MTLBuffer> mp_f16_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES * 2u);
     id<MTLTexture> rt_a = make_buffer_texture(rt_a_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
                                               PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
     id<MTLTexture> rt_b = make_buffer_texture(rt_b_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
@@ -1680,9 +2271,30 @@ static int live_main(void)
                                               PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
     id<MTLTexture> rt_g = make_buffer_texture(rt_g_buf, MTLPixelFormatBGRA8Unorm, PROBE_DIM, PROBE_DIM,
                                               PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_h = make_buffer_texture(rt_h_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_i = make_buffer_texture(rt_i_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_j = make_buffer_texture(rt_j_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_k = make_buffer_texture(rt_k_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_l = make_buffer_texture(rt_l_buf, MTLPixelFormatBGRA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt_m = make_buffer_texture(rt_m_buf, MTLPixelFormatRGBA8Unorm, PROBE_DIM, PROBE_DIM,
+                                              PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> srgb_tex = make_buffer_texture(srgb_buf, MTLPixelFormatBGRA8Unorm_sRGB, PROBE_DIM, PROBE_DIM,
+                                                  PROBE_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> f16_tex = make_buffer_texture(f16_buf, MTLPixelFormatRGBA16Float, PROBE_DIM, PROBE_DIM,
+                                                 PROBE_ROW_PITCH * 2u, MTLTextureUsageRenderTarget);
+    id<MTLTexture> mp_f16_tex = make_buffer_texture(mp_f16_buf, MTLPixelFormatRGBA16Float, PROBE_DIM, PROBE_DIM,
+                                                    PROBE_ROW_PITCH * 2u,
+                                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     id<MTLTexture> depth_a = make_ds_texture(device, MTLPixelFormatDepth32Float, PROBE_DIM, PROBE_DIM);
     id<MTLTexture> combo_a = make_ds_texture(device, MTLPixelFormatDepth32Float_Stencil8, PROBE_DIM, PROBE_DIM);
     id<MTLTexture> depth16_a = make_ds_texture(device, MTLPixelFormatDepth16Unorm, PROBE_DIM, PROBE_DIM);
+    id<MTLTexture> depth16_b = make_ds_texture(device, MTLPixelFormatDepth16Unorm, PROBE_DIM, PROBE_DIM);
+    id<MTLTexture> depth24s8_a = make_ds_texture(device, MTLPixelFormatDepth24Unorm_Stencil8, PROBE_DIM, PROBE_DIM);
     /* Wave 7C / P10-3b: source texture for textured_quad / multipass, 4x MSAA + resolve targets. */
     id<MTLBuffer> src_tx_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
     id<MTLBuffer> mp_a_buf = alloc_shared_buffer(device, (NSUInteger)PROBE_BUF_BYTES);
@@ -1712,15 +2324,28 @@ static int live_main(void)
     msd.usage = MTLTextureUsageRenderTarget;
     msd.storageMode = MTLStorageModePrivate;
     id<MTLTexture> msaa_tex = [device newTextureWithDescriptor:msd];
+    MTLTextureDescriptor *msd2 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                    width:PROBE_DIM
+                                                                                   height:PROBE_DIM
+                                                                                mipmapped:NO];
+    msd2.textureType = MTLTextureType2DMultisample;
+    msd2.sampleCount = 2u;
+    msd2.usage = MTLTextureUsageRenderTarget;
+    msd2.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> msaa2_tex = [device newTextureWithDescriptor:msd2];
     id<MTLSamplerState> probe_sampler = make_probe_sampler(device);
     /* Wave 8A / W8-N2: linear IOSurface-backed BGRA8 render target for shadow-diff[g2]. */
     IOSurfaceRef ios_surf = make_probe_iosurface();
     id<MTLTexture> ios_tex = make_iosurface_texture(device, ios_surf, MTLPixelFormatBGRA8Unorm,
                                                     MTLTextureUsageRenderTarget);
     if (!rt_a_buf || !rt_b_buf || !rt_c_buf || !rt_d_buf || !rt_e_buf || !rt_f_buf || !rt_g_buf ||
+        !rt_h_buf || !rt_i_buf || !rt_j_buf || !rt_k_buf || !rt_l_buf || !rt_m_buf ||
+        !srgb_buf || !f16_buf || !mp_f16_buf ||
         !rt_a || !rt_b || !rt_c || !rt_d || !rt_e || !rt_f || !rt_g ||
-        !depth_a || !combo_a || !depth16_a || !src_tx_buf || !mp_a_buf || !mp_b_buf ||
-        !src_tex || !mp_a || !mp_b || !msaa_tex || !probe_sampler || !ios_surf || !ios_tex) {
+        !rt_h || !rt_i || !rt_j || !rt_k || !rt_l || !rt_m || !srgb_tex || !f16_tex || !mp_f16_tex ||
+        !depth_a || !combo_a || !depth16_a || !depth16_b || !depth24s8_a ||
+        !src_tx_buf || !mp_a_buf || !mp_b_buf ||
+        !src_tex || !mp_a || !mp_b || !msaa_tex || !msaa2_tex || !probe_sampler || !ios_surf || !ios_tex) {
         if (ios_surf) CFRelease(ios_surf);
         printf("metal_native_render_g2_probe: FAIL error=texture_or_buffer_alloc\n");
         return 4;
@@ -1761,20 +2386,32 @@ static int live_main(void)
                                               ios_tex, ios_surf);
     const int rc11 = run_scene_multi_pipeline_state(queue, pso_solid_rgba, pso_premul_rgba, rt_a);
     const int rc12 = run_scene_vertex_descriptor_stage_in(queue, pso_stage_in, rt_d);
+    /* Wave 14 W14-NM1 scenes. */
+    const int rc13 = run_scene_depth_d16_overlap(queue, pso_solid_d16_overlap, rt_m, depth16_b, ds_less_write);
+    const int rc14 = run_scene_indexed_u16_u32_draw(queue, pso_solid_rgba, rt_h);
+    const int rc15 = run_scene_instanced_draw(queue, pso_instanced, rt_i);
+    const int rc16 = run_scene_srgb_rgba16f(queue, pso_mrt_srgb_f16, srgb_tex, f16_tex);
+    const int rc17 = run_scene_r8_rg8_mask_sample(queue, pso_mrt_r8_rg8, pso_textured, probe_sampler);
+    const int rc18 = run_scene_multipass_rtt_same_cb(queue, pso_solid_f16, pso_textured, probe_sampler,
+                                                     mp_f16_tex, rt_j);
+    const int rc19 = run_scene_failclosed_depth24s8(queue, pso_solid_d24s8, rt_l, depth24s8_a,
+                                                    ds_d16_passthrough);
+    const int rc20 = run_scene_failclosed_msaa2x(queue, pso_msaa2, msaa2_tex, rt_k);
 
     const double total_ms = now_ms() - total_t0;
     CFRelease(ios_surf);
-    const int rc_all[13] = {
-        rc1, rc2a, rc2b, rc3, rc4, rc5, rc6, rc7, rc8, rc9, rc10, rc11, rc12
+    const int rc_all[21] = {
+        rc1, rc2a, rc2b, rc3, rc4, rc5, rc6, rc7, rc8, rc9, rc10, rc11, rc12,
+        rc13, rc14, rc15, rc16, rc17, rc18, rc19, rc20
     };
     int passed = 0, setup_failed = 0;
-    for (int i = 0; i < 13; i++) {
+    for (int i = 0; i < 21; i++) {
         if (rc_all[i] == 0) passed++;
         if (rc_all[i] == 4) setup_failed = 1;
     }
-    const int failed_checks = 13 - passed;
-    printf("summary: scenes=12 checks=13 passed=%d failed=%d pixels_each=%u target=%ux%u "
-           "elapsed_ms=%.3f gpu_calls=13\n",
+    const int failed_checks = 21 - passed;
+    printf("summary: scenes=20 checks=21 passed=%d failed=%d pixels_each=%u target=%ux%u "
+           "elapsed_ms=%.3f gpu_calls=23\n",
            passed, failed_checks, PROBE_PIXELS, PROBE_DIM, PROBE_DIM, total_ms);
     if (setup_failed) return 4;
     return failed_checks ? 1 : 0;

@@ -81,6 +81,7 @@ extern "C" {
 #define NVMTL_G2_MAX_VERTEX_ATTRS               16u  /* Wave 10 W10-NM1: bounded MTLVertexDescriptor attributes */
 #define NVMTL_G2_MAX_DRAWS                      64u  /* Per-pass draw list limit */
 #define NVMTL_G2_MAX_PS_INPUT_CNTL              16u  /* SPI_PS_INPUT_CNTL_0..15 */
+#define NVMTL_G2_MAX_FRAG_TEXTURES              4u   /* Wave 14 W14-NM1: per-pass fragment T# table slots */
 #define NVMTL_G2_FENCE_ALIGN                    8u
 
 /* Additional PM4 opcodes (sid.h:63-65, amd_cp_packets_gfx11.h:623,1644) */
@@ -304,12 +305,15 @@ extern "C" {
 #define NVMTL_G2_SX_MRT_BLEND_OPT(i)                 (NVMTL_R_028760_SX_MRT0_BLEND_OPT + ((uint32_t)(i) * 4u))
 
 /* Additional CB_COLOR_INFO format / number encodings (amdgfxregs.h:15845-15885) */
+#define NVMTL_G2_V_028C70_COLOR_8                    1u   /* R8 */
+#define NVMTL_G2_V_028C70_COLOR_8_8                  3u   /* RG8 */
 #define NVMTL_G2_V_028C70_COLOR_8_8_8_8              10u
 #define NVMTL_G2_V_028C70_COLOR_16_16_16_16          12u
 #define NVMTL_G2_V_028C70_COLOR_32_32_32_32          14u
 #define NVMTL_G2_V_028C70_NUMBER_UNORM               0u
 #define NVMTL_G2_V_028C70_NUMBER_SRGB                6u
 #define NVMTL_G2_V_028C70_NUMBER_FLOAT               7u
+#define NVMTL_G2_S_028C70_ROUND_MODE(x)              (((uint32_t)(x) & 0x1u) << 18)
 
 /* SQ_BUF_RSRC_WORD1 / WORD3 bitfields for GFX11 128-bit V# VBO descriptors (amdgfxregs.h:5446-5890) */
 #define NVMTL_G2_S_008F04_BASE_ADDRESS_HI(x)         (((uint32_t)(x) & 0xFFFFu) << 0)
@@ -417,6 +421,10 @@ typedef enum {
     NVMTL_G2_COLOR_FMT_RGBA8_SRGB  = 3,
     NVMTL_G2_COLOR_FMT_RGBA16_FLOAT = 4,
     NVMTL_G2_COLOR_FMT_RGBA32_FLOAT = 5,
+    /* Wave 14 W14-NM1: real-app format parity. */
+    NVMTL_G2_COLOR_FMT_BGRA8_SRGB  = 6,
+    NVMTL_G2_COLOR_FMT_R8_UNORM    = 7,
+    NVMTL_G2_COLOR_FMT_RG8_UNORM   = 8,
 } nvmtl_g2_color_format_t;
 
 typedef enum {
@@ -424,6 +432,7 @@ typedef enum {
     NVMTL_G2_DEPTH_FMT_D32F  = 1, /* V_028040_Z_32_FLOAT, stencil disabled */
     NVMTL_G2_DEPTH_FMT_D24S8 = 2, /* V_028040_Z_24 + V_028044_STENCIL_8 (separate GFX11 stencil plane) */
     NVMTL_G2_DEPTH_FMT_D32F_S8 = 3, /* V_028040_Z_32_FLOAT + V_028044_STENCIL_8 */
+    NVMTL_G2_DEPTH_FMT_D16   = 4, /* V_028040_Z_16 (MTLPixelFormatDepth16Unorm), stencil disabled */
 } nvmtl_g2_depth_format_t;
 
 /* Compare ops match GFX11 DB_DEPTH_CONTROL V_028800_FRAG_* encodings verbatim (0..7). */
@@ -727,6 +736,11 @@ typedef struct {
     uint32_t                        n_frag_samplers;    /* 0 or 1 */
     uint64_t                        set0_table_va;      /* 64B-aligned VMID-B Set-0 T#/S# table VA */
 
+    /* Wave 14 W14-NM1: internal 4x MSAA resolve continuation pass marker. The runtime sets this on the
+     * second pass of a 4x -> 1x resolve; it relaxes only the app-shader shape checks that the internal
+     * fullscreen resolve VS/PS legitimately need (0-buffer NGG-VS with one exported varying + 4-texture PS). */
+    int                             is_resolve_pass;
+
     /* Draw list */
     uint32_t                        draw_count;         /* 1..NVMTL_G2_MAX_DRAWS */
     const nvmtl_g2_draw_t          *draws;
@@ -848,6 +862,12 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass);
 nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
                                      nvmtl_g2_eligibility_t *elig_out);
 
+/* Wave 14 W14-NM1: continuation-aware emitter. When emit_context_control == 0 the cold-state preamble
+ * omits PKT3_CONTEXT_CONTROL so a resolve continuation pass can follow the main pass inside one IB. */
+nvmtl_g2_status_t nvmtl_g2_emit_pass_ex(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
+                                        nvmtl_g2_eligibility_t *elig_out,
+                                        int emit_context_control);
+
 /* Strict fail-closed GFX11 IP_GFX CP packet-walk validator for G2 3D IBs.
  * Checks packet framing, non-compute, non-legacy-VS, 1x1 VRS & sample-loc reset before first draw,
  * GFX11 SPI_PS_INPUT_ENA/ADDR invariants (PERSP/LINEAR/STIPPLE required; POS_W requires PERSP),
@@ -859,6 +879,19 @@ nvmtl_g2_status_t nvmtl_g2_emit_pass(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_des
 nvmtl_g2_status_t nvmtl_g2_validate_ib(const uint32_t *ib, size_t ndw,
                                        int require_fence,
                                        nvmtl_g2_validate_info_t *info_out);
+
+/* Wave 14 W14-NM1: continuation-aware validator. require_context_control == 0 admits a resolve
+ * continuation slice that starts after the main pass's CONTEXT_CONTROL. */
+nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
+                                          int require_fence, int require_context_control,
+                                          nvmtl_g2_validate_info_t *info_out);
+
+/* Wave 14 W14-NM1: emit the GFX11 inter-pass barrier + cold-state isolation reset used between a
+ * 4x MSAA main pass and its 1x resolve continuation pass (identical sequence to the multi-pass
+ * coordinator: VGT_FLUSH + PWS CB/DB flush RELEASE_MEM + TCP/GL1/GL2/GLK/GLI invalidation ACQUIRE_MEM
+ * + VRS/DB/CB/scissor/SPI_BARYC cold reset). Never merges PWS_ENABLE=1 with a 64-bit fence. */
+nvmtl_g2_status_t nvmtl_g2_emit_interpass_barrier(nvmtl_gfx11_ib *ib, int flush_db,
+                                                  uint32_t next_rt_width, uint32_t next_rt_height);
 
 /* Deterministic CPU software 3D rasterizer with Z-buffer, stencil test, CW/CCW backface culling,
  * indexed/non-indexed meshes (with base_vertex), and simultaneous 2-RT MRT RGBA8 output.

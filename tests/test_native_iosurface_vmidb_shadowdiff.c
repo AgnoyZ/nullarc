@@ -703,6 +703,41 @@ static void test_g2_iosurface_color_attachment_and_shadow_override(void)
     CHECK(k.import_calls == 1u, "cache hit reused imported IOSurface without another IMPORT");
     nvmtl_g2_runtime_capture_destroy(cap3);
 
+    /* Wave 14 W14-NM1: expanded color formats keep IOSurface VMID-B resolution and shadow-diff[g2]
+     * override behavior intact (BGRA8/RGBA8 sRGB, R8, RG8). */
+    nvmtl_g2_runtime_capture *cap4 = nvmtl_g2_runtime_capture_create();
+    CHECK(cap4 != NULL, "Wave 14 G2 capture created");
+    nvmtl_g2_runtime_capture_set_pass_info(cap4, 1u, 0, 0, 0, 64u, 64u, 1u, 0, 0);
+    {
+        static const uint32_t w14_fmts[] = {
+            NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB,
+            NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB,
+            NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM,
+            NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM,
+        };
+        for (size_t i = 0; i < sizeof w14_fmts / sizeof w14_fmts[0]; i++) {
+            nvmtl_g2_runtime_color_attachment wf = ca;
+            wf.format = w14_fmts[i];
+            nvmtl_g2_runtime_capture_set_color_attachment(cap4, 0u, &wf);
+            uint32_t wfmt = 0u;
+            uint64_t wva = 0ull;
+            const uint64_t wshadow = shadow_va + (uint64_t)(i + 1u) * 0x100000ull;
+            CHECK(nvmtl_g2_runtime_capture_ineligible_mask(cap4) == NVMTL_G2_FB_NONE,
+                  "Wave 14 IOSurface color format remains eligible");
+            CHECK(nvmtl_g2_runtime_capture_color0_info(cap4, NULL, NULL, NULL, &wfmt, NULL, &wva, NULL) == 0 &&
+                      wfmt == w14_fmts[i] && wva == va,
+                  "Wave 14 IOSurface color format resolves through VMID-B cache");
+            CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap4, wshadow) == 0,
+                  "Wave 14 IOSurface color format accepts shadow-diff[g2] VA override");
+            CHECK(nvmtl_g2_runtime_capture_color0_info(cap4, NULL, NULL, NULL, NULL, NULL, &wva, NULL) == 0 &&
+                      wva == wshadow,
+                  "Wave 14 shadow-diff[g2] override redirects resolved color0 VA");
+            CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap4, va) == 0,
+                  "Wave 14 shadow-diff[g2] override restored");
+        }
+    }
+    nvmtl_g2_runtime_capture_destroy(cap4);
+
     nvmtl_g2_runtime_set_iosurface_vmidb_cache(NULL);
     nvmtl_iosurface_vmidb_cache_destroy(cache);
     CHECK(k.live_shared == 0u && k.release_calls == 1u, "G2 IOSurface BOs released with zero leaks");

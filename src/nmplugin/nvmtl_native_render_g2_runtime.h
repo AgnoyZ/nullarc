@@ -98,6 +98,8 @@ extern "C" {
 #define NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE 2u
 #define NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE 3u
 
+#define NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM             10u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM            30u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM          70u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB     71u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM          80u
@@ -593,6 +595,11 @@ typedef struct {
     uint64_t depth_bytes;
     uint64_t stencil_va;
     uint64_t stencil_bytes;
+    /* Wave 14 W14-NM1: sampled fragment texture VMID-B ranges for RT-to-texture dependency tracking
+     * and same-pass feedback-loop rejection in the unified multi-pass coordinator. */
+    uint32_t sampled_count;
+    uint64_t sampled_va[8];
+    uint64_t sampled_bytes[8];
 } nvmtl_g2_runtime_surface_usage;
 
 int nvmtl_g2_runtime_capture_surface_usage(const nvmtl_g2_runtime_capture *cap,
@@ -631,6 +638,15 @@ int nvmtl_g2_runtime_validate_ib_invariants(const uint32_t *ib, size_t ndw,
                                             const nvmtl_g1_runtime_compiled_shader *const *vs_shaders,
                                             const nvmtl_g1_runtime_compiled_shader *const *ps_shaders,
                                             uint32_t draw_count, const char **err);
+
+/* Wave 14 W14-NM1: continuation-aware variant used to validate the 4x MSAA resolve suffix (a second
+ * pass inside the same IB that omits PKT3_CONTEXT_CONTROL). require_context_control == 0 admits it. */
+int nvmtl_g2_runtime_validate_ib_invariants_ex(const uint32_t *ib, size_t ndw,
+                                               const nvmtl_g2_pass_desc_t *pass,
+                                               const nvmtl_g1_runtime_compiled_shader *const *vs_shaders,
+                                               const nvmtl_g1_runtime_compiled_shader *const *ps_shaders,
+                                               uint32_t draw_count, int require_context_control,
+                                               const char **err);
 
 /* ---- Encode & Submit Bridge ------------------------------------------------------------------------------------ */
 

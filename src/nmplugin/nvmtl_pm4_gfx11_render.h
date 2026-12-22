@@ -591,6 +591,9 @@ nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
 
 /* Encode building blocks (also usable individually). */
 nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble(nvmtl_gfx11_ib *ib);
+/* Wave 14 W14-NM1: same cold-state preamble; emit_context_control == 0 omits PKT3_CONTEXT_CONTROL
+ * for a continuation pass (e.g. the 4x MSAA resolve suffix) inside an IB that already emitted one. */
+nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble_ex(nvmtl_gfx11_ib *ib, int emit_context_control);
 nvmtl_gfx11_render_status nvmtl_gfx11_emit_viewport_scissor(nvmtl_gfx11_ib *ib, uint32_t width, uint32_t height);
 nvmtl_gfx11_render_status nvmtl_gfx11_emit_cb0(nvmtl_gfx11_ib *ib, const nvmtl_gfx11_rt_desc *rt,
                                                nvmtl_gfx11_blend_mode blend, uint32_t spi_shader_col_format);

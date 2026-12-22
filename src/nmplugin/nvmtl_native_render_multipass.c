@@ -1370,6 +1370,30 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
                 meta[i].rt_height = su.color_height[0];
             }
 
+            /* Wave 14 W14-NM1: G2 RT-to-texture dependency & same-pass feedback-loop checks. */
+            for (uint32_t k = 0u; k < su.sampled_count; k++) {
+                for (uint32_t c = 0u; c < su.color_count; c++) {
+                    if (mp_ranges_overlap(su.color_va[c], su.color_bytes[c],
+                                          su.sampled_va[k], su.sampled_bytes[k]))
+                        return mp_fail(res_out, NVMTL_MP_FB_FEEDBACK_LOOP,
+                                       "feedback loop hazard: G2 active color RT bound as sampled texture in same pass");
+                }
+                if (su.has_depth && su.depth_va != 0ull &&
+                    mp_ranges_overlap(su.depth_va, su.depth_bytes, su.sampled_va[k], su.sampled_bytes[k]))
+                    return mp_fail(res_out, NVMTL_MP_FB_FEEDBACK_LOOP,
+                                   "feedback loop hazard: G2 active depth target bound as sampled texture in same pass");
+                if (su.has_stencil && su.stencil_va != 0ull &&
+                    mp_ranges_overlap(su.stencil_va, su.stencil_bytes, su.sampled_va[k], su.sampled_bytes[k]))
+                    return mp_fail(res_out, NVMTL_MP_FB_FEEDBACK_LOOP,
+                                   "feedback loop hazard: G2 active stencil target bound as sampled texture in same pass");
+                for (uint32_t w = 0u; w < n_written_rts; w++) {
+                    if (mp_ranges_overlap(written_rts[w].va, written_rts[w].bytes,
+                                          su.sampled_va[k], su.sampled_bytes[k])) {
+                        meta[i].samples_prior_rt = 1;
+                    }
+                }
+            }
+
             /* Same-pass attachment aliasing hazard checks (MRT0 vs MRT1, depth/stencil vs color or each other). */
             if (su.color_count >= 2u &&
                 mp_ranges_overlap(su.color_va[0], su.color_bytes[0], su.color_va[1], su.color_bytes[1])) {

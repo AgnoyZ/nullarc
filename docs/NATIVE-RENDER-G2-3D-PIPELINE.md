@@ -88,10 +88,10 @@ Every register offset, bitfield shift, enum value, and PM4 packet layout was cro
 
 | Feature / Precondition | G2 Prototype Status | Reject Bit if Violated |
 |---|---|---|
-| Single-sample (`sample_count == 1`) | **Supported** (MSAA 4x rejected) | `NVMTL_G2_REJECT_MSAA_UNSUPPORTED` |
+| `sample_count == 1` or `4` (4x MSAA linear sample-split; native 4x→1x resolve continuation pass with inter-pass PWS/TCP/GL1/GL2/GLK/GLI invalidation barrier) | **Supported**; 2x/8x and depth resolve rejected | `NVMTL_G2_REJECT_MSAA_UNSUPPORTED` / `NVMTL_G2_REJECT_RESOLVE` |
 | MRT 1..4 color targets (or depth-only pass) | **Supported** | `NVMTL_G2_REJECT_MRT_COUNT` |
-| `RGBA8_UNORM`, `BGRA8_UNORM`, `RGBA8_SRGB`, `RGBA16_FLOAT`, `RGBA32_FLOAT` (`SW_LINEAR`, 256B aligned) | **Supported** | `NVMTL_G2_REJECT_COLOR_FORMAT` / `NVMTL_G2_REJECT_COLOR_GEOMETRY` |
-| Depth/Stencil `D32F`, `D24S8`, `D32F_S8` with **64 KiB-aligned Z/S planes and `SW_64KB_Z_X` (24)** (`SW_MODE=0` linear and `28` rejected) | **Supported** | `NVMTL_G2_REJECT_DEPTH_FORMAT` / `NVMTL_G2_REJECT_DEPTH_GEOMETRY` / `NVMTL_G2_REJECT_DEPTH_STATE` |
+| `RGBA8_UNORM`, `BGRA8_UNORM`, `RGBA8_SRGB`, `BGRA8_SRGB`, `R8_UNORM`, `RG8_UNORM`, `RGBA16_FLOAT`, `RGBA32_FLOAT` (`SW_LINEAR`, 256B aligned; R8/RG8 use `FORCE_DST_ALPHA_1`; float uses `ROUND_MODE=1`) | **Supported** | `NVMTL_G2_REJECT_COLOR_FORMAT` / `NVMTL_G2_REJECT_COLOR_GEOMETRY` |
+| Depth/Stencil `D32F`, `D24S8`, `D32F_S8`, and 1x depth-only `D16` (`Depth16Unorm`, `Z_16`, 16-bit host clear) with **64 KiB-aligned Z/S planes and `SW_64KB_Z_X` (24)** (`SW_MODE=0` linear and `28` rejected) | **Supported**; 4x D16 and Depth16+stencil rejected | `NVMTL_G2_REJECT_DEPTH_FORMAT` / `NVMTL_G2_REJECT_DEPTH_GEOMETRY` / `NVMTL_G2_REJECT_DEPTH_STATE` |
 | Wave32 NGG-VS + Wave32 PS (`isa_va` 256B aligned, valid `spi_ps_input_ena/addr`: low byte nonzero, POS_W requires PERSP, MRT col format & mask) | **Supported** | `NVMTL_G2_REJECT_SHADER_META` |
 | Up to 8 VBO `V#` descriptors + `UINT16`/`UINT32` IBO (`PKT3_DRAW_INDEX_2`) or non-indexed (`DRAW_INDEX_AUTO`) | **Supported** | `NVMTL_G2_REJECT_VBO_DESC` / `NVMTL_G2_REJECT_IBO_DESC` |
 | High-window 64 KiB aligned `SPI_ATTRIBUTE_RING` when `vs_param_exports > 0` | **Supported** | `NVMTL_G2_REJECT_ATTR_RING` |
