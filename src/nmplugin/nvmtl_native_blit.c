@@ -152,6 +152,7 @@ const char *nvmtl_nblit_status_name(nvmtl_native_blit_status status)
     case NVMTL_NBLIT_ERR_TYPE:            return "unsupported texture type";
     case NVMTL_NBLIT_ERR_IB_OVERFLOW:     return "IB capacity too small";
     case NVMTL_NBLIT_ERR_INVALID_IB:      return "invalid GFX11 MEC blit IB";
+    case NVMTL_NBLIT_ERR_UNSUPPORTED_OP:  return "unsupported operation (needs compute shader)";
     }
     return "unknown";
 }
@@ -862,6 +863,8 @@ nvmtl_native_blit_status nvmtl_nblit_init(nvmtl_native_blit_ctx *ctx,
     ctx->ib_capacity_dwords = ib_capacity_dwords;
     ctx->ib_dwords = 0u;
     ctx->overflow = 0;
+    ctx->allow_unverified_compute_plan = 0;
+    ctx->force_raw_wait_first_dma = 0;
     return NVMTL_NBLIT_OK;
 }
 
@@ -870,6 +873,7 @@ void nvmtl_nblit_reset(nvmtl_native_blit_ctx *ctx)
     if (!ctx) return;
     ctx->ib_dwords = 0u;
     ctx->overflow = 0;
+    ctx->force_raw_wait_first_dma = 0;
     memset(&ctx->telemetry, 0, sizeof ctx->telemetry);
 }
 
@@ -923,6 +927,101 @@ static nvmtl_native_blit_status ensure_space(nvmtl_native_blit_ctx *ctx, size_t 
     return NVMTL_NBLIT_OK;
 }
 
+static int nblit_compute_plan_enabled(const nvmtl_native_blit_ctx *ctx)
+{
+    return (ctx && ctx->allow_unverified_compute_plan) ? 1 : 0;
+}
+
+/* Safe row-wise CP-DMA copy plan: copies `rows` rows of `row_bytes` from
+ * src_base + y*src_pitch to dst_base + y*dst_pitch. Emits pre/post
+ * CS_PARTIAL_FLUSH+ACQUIRE_MEM barrier pairs and chunked PKT3_DMA_DATA (MEC
+ * L2->L2 copy) packets only. Every arithmetic check runs before the IB is
+ * mutated, and the whole op is capacity-checked atomically. */
+typedef struct {
+    uint64_t src_base;
+    uint64_t dst_base;
+    uint64_t src_pitch;
+    uint64_t dst_pitch;
+    uint32_t row_bytes;
+    uint32_t rows;
+} nblit_row_copy_plan;
+
+static nvmtl_native_blit_status nblit_row_copy_precheck(const nblit_row_copy_plan *p)
+{
+    if (!p || p->row_bytes == 0u || p->rows == 0u) return NVMTL_NBLIT_ERR_ARG;
+    uint64_t off_src = 0u, off_dst = 0u;
+    if (!mul_u64_checked((uint64_t)(p->rows - 1u), p->src_pitch, &off_src) ||
+        !mul_u64_checked((uint64_t)(p->rows - 1u), p->dst_pitch, &off_dst))
+        return NVMTL_NBLIT_ERR_OVERFLOW;
+    uint64_t src_last = 0u, dst_last = 0u, src_end = 0u, dst_end = 0u;
+    if (!add_u64_checked(p->src_base, off_src, &src_last) ||
+        !add_u64_checked(p->dst_base, off_dst, &dst_last) ||
+        !add_u64_checked(src_last, (uint64_t)p->row_bytes, &src_end) ||
+        !add_u64_checked(dst_last, (uint64_t)p->row_bytes, &dst_end))
+        return NVMTL_NBLIT_ERR_OVERFLOW;
+    uint64_t per_row = dma_chunk_count_u64((uint64_t)p->row_bytes);
+    if (per_row == 0u || (uint64_t)p->rows > UINT64_MAX / per_row) return NVMTL_NBLIT_ERR_OVERFLOW;
+    uint64_t chunks = (uint64_t)p->rows * per_row;
+    if (chunks > (uint64_t)((SIZE_MAX - 2u * NVMTL_NBLIT_BARRIER_PAIR_DWORDS) /
+                             NVMTL_NBLIT_DMA_DATA_DWORDS))
+        return NVMTL_NBLIT_ERR_OVERFLOW;
+    return NVMTL_NBLIT_OK;
+}
+
+static size_t nblit_row_copy_dwords(const nblit_row_copy_plan *p)
+{
+    uint64_t per_row = dma_chunk_count_u64((uint64_t)p->row_bytes);
+    uint64_t chunks = (uint64_t)p->rows * per_row;
+    return (size_t)(chunks * NVMTL_NBLIT_DMA_DATA_DWORDS + 2u * NVMTL_NBLIT_BARRIER_PAIR_DWORDS);
+}
+
+static nvmtl_native_blit_status nblit_emit_row_copy(nvmtl_native_blit_ctx *ctx,
+                                                    const nblit_row_copy_plan *p,
+                                                    int raw_wait_first,
+                                                    uint64_t *out_bytes,
+                                                    uint64_t *out_chunks)
+{
+    nvmtl_native_blit_status st = nblit_row_copy_precheck(p);
+    if (st != NVMTL_NBLIT_OK) return reject_ctx(ctx, st);
+    const size_t need = nblit_row_copy_dwords(p);
+    st = ensure_space(ctx, need);
+    if (st != NVMTL_NBLIT_OK) return reject_ctx(ctx, st);
+
+    uint32_t *out = ctx->ib + ctx->ib_dwords;
+    size_t w = 0u;
+    w += write_barrier_pair_raw(out + w, NVMTL_NBLIT_GCR_FULL_COMPUTE);
+    int first_dma = 1;
+    uint64_t total = 0u;
+    uint64_t chunks = 0u;
+    for (uint32_t y = 0u; y < p->rows; y++) {
+        uint64_t src_row = p->src_base + (uint64_t)y * p->src_pitch;
+        uint64_t dst_row = p->dst_base + (uint64_t)y * p->dst_pitch;
+        uint64_t s = src_row, d = dst_row;
+        uint32_t rem = p->row_bytes;
+        while (rem > 0u) {
+            const uint32_t chunk = (rem > NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES)
+                                       ? NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES : rem;
+            const int rw = (raw_wait_first && first_dma) ? 1 : 0;
+            w += write_dma_data_raw(out + w, NVMTL_NBLIT_DMA_W1_MEC_COPY_L2,
+                                    (uint32_t)(s & 0xFFFFFFFFu), (uint32_t)(s >> 32),
+                                    d, chunk, rw);
+            first_dma = 0;
+            s += (uint64_t)chunk;
+            d += (uint64_t)chunk;
+            rem -= chunk;
+            total += (uint64_t)chunk;
+            chunks++;
+        }
+    }
+    w += write_barrier_pair_raw(out + w, NVMTL_NBLIT_GCR_FULL_COMPUTE);
+    if (w != need) return reject_ctx(ctx, NVMTL_NBLIT_ERR_ARG);
+    ctx->ib_dwords += need;
+    if (out_bytes) *out_bytes = total;
+    if (out_chunks) *out_chunks = chunks;
+    return NVMTL_NBLIT_OK;
+}
+
+
 nvmtl_native_blit_status nvmtl_nblit_emit_tail_nops(nvmtl_native_blit_ctx *ctx)
 {
     if (!ctx_is_valid(ctx)) return NVMTL_NBLIT_ERR_ARG;
@@ -975,12 +1074,15 @@ nvmtl_native_blit_status nvmtl_nblit_fill_buffer(nvmtl_native_blit_ctx *ctx,
         const uint32_t pattern = (uint32_t)value * 0x01010101u;
         uint64_t rem = length;
         uint64_t cur = dst_va;
+        int first_chunk = 1;
         while (rem > 0u) {
             const uint32_t chunk = (rem > (uint64_t)NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES)
                                        ? NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES
                                        : (uint32_t)rem;
             w += write_dma_data_raw(p + w, NVMTL_NBLIT_DMA_W1_MEC_FILL_L2,
-                                    pattern, 0u, cur, chunk, 0);
+                                    pattern, 0u, cur, chunk,
+                                    (first_chunk && ctx->force_raw_wait_first_dma) ? 1 : 0);
+            first_chunk = 0;
             rem -= (uint64_t)chunk;
             cur += (uint64_t)chunk;
         }
@@ -995,7 +1097,11 @@ nvmtl_native_blit_status nvmtl_nblit_fill_buffer(nvmtl_native_blit_ctx *ctx,
         return NVMTL_NBLIT_OK;
     }
 
-    /* Unaligned compute-fill dispatch plan: group 8x8x1, 1 byte per thread. */
+    /* Unaligned spans need a compute shader; the default hardware-safe mode fails closed. */
+    if (!nblit_compute_plan_enabled(ctx))
+        return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
+
+    /* Unaligned compute-fill dispatch plan (offline planner opt-in only): group 8x8x1, 1 byte per thread. */
     const uint64_t threads_per_group =
         (uint64_t)NVMTL_NBLIT_THREAD_GROUP_X * (uint64_t)NVMTL_NBLIT_THREAD_GROUP_Y *
         (uint64_t)NVMTL_NBLIT_THREAD_GROUP_Z;
@@ -1086,10 +1192,11 @@ nvmtl_native_blit_status nvmtl_nblit_copy_buffer(nvmtl_native_blit_ctx *ctx,
         const uint32_t chunk = (rem > (uint64_t)NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES)
                                    ? NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES
                                    : (uint32_t)rem;
+        const int rw = first ? ((same_buffer || ctx->force_raw_wait_first_dma) ? 1 : 0) : 0;
         w += write_dma_data_raw(p + w, NVMTL_NBLIT_DMA_W1_MEC_COPY_L2,
                                 (uint32_t)(cur_src & 0xFFFFFFFFu),
                                 (uint32_t)(cur_src >> 32),
-                                cur_dst, chunk, (same_buffer && first) ? 1 : 0);
+                                cur_dst, chunk, rw);
         rem -= (uint64_t)chunk;
         cur_src += (uint64_t)chunk;
         cur_dst += (uint64_t)chunk;
@@ -1178,6 +1285,7 @@ nvmtl_native_blit_status nvmtl_nblit_copy_buffer_to_texture(
         uint64_t rem = total;
         uint64_t cur_src = buf_va;
         uint64_t cur_dst = dst_va;
+        int first_chunk = 1;
         while (rem > 0u) {
             const uint32_t chunk = (rem > (uint64_t)NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES)
                                        ? NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES
@@ -1185,7 +1293,9 @@ nvmtl_native_blit_status nvmtl_nblit_copy_buffer_to_texture(
             w += write_dma_data_raw(p + w, NVMTL_NBLIT_DMA_W1_MEC_COPY_L2,
                                     (uint32_t)(cur_src & 0xFFFFFFFFu),
                                     (uint32_t)(cur_src >> 32),
-                                    cur_dst, chunk, 0);
+                                    cur_dst, chunk,
+                                    (first_chunk && ctx->force_raw_wait_first_dma) ? 1 : 0);
+            first_chunk = 0;
             rem -= (uint64_t)chunk;
             cur_src += (uint64_t)chunk;
             cur_dst += (uint64_t)chunk;
@@ -1201,7 +1311,35 @@ nvmtl_native_blit_status nvmtl_nblit_copy_buffer_to_texture(
         return NVMTL_NBLIT_OK;
     }
 
-    /* Compute-blit descriptor/dispatch path. */
+    if (!nblit_compute_plan_enabled(ctx)) {
+        /* Hardware-safe row-wise CP-DMA for padded / sub-rect linear textures. */
+        if (dst_tex->sw_mode != NVMTL_NBLIT_SW_MODE_LINEAR || dfi->is_compressed || depth != 1u)
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
+        const uint64_t xoff = (uint64_t)rect.x_blocks * (uint64_t)rect.bytes_per_block;
+        if ((((uint64_t)rect.rect_row_bytes & 3u) != 0u) || (src_bytes_per_row & 3u) != 0u ||
+            (((uint64_t)lay.row_pitch & 3u) != 0u) || ((xoff & 3u) != 0u))
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
+        uint64_t dst_base = 0u;
+        if (!add_u64_checked(lay.gpu_va, xoff, &dst_base))
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
+        nblit_row_copy_plan plan;
+        plan.src_base = buf_va;
+        plan.dst_base = dst_base;
+        plan.src_pitch = src_bytes_per_row;
+        plan.dst_pitch = (uint64_t)lay.row_pitch;
+        plan.row_bytes = rect.rect_row_bytes;
+        plan.rows = rect.blocks_y;
+        uint64_t moved = 0u, chunks = 0u;
+        st = nblit_emit_row_copy(ctx, &plan, ctx->force_raw_wait_first_dma, &moved, &chunks);
+        if (st != NVMTL_NBLIT_OK) return st;
+        ctx->telemetry.buf_to_tex_ops++;
+        ctx->telemetry.dma_chunks_emitted += chunks;
+        ctx->telemetry.barriers_emitted += 2u;
+        ctx->telemetry.bytes_transferred_total += moved;
+        return NVMTL_NBLIT_OK;
+    }
+
+    /* Offline compute-blit descriptor planner (requires allow_unverified_compute_plan). */
     if (src_bytes_per_row > UINT32_MAX || src_bytes_per_image > UINT32_MAX ||
         lay.slice_stride > UINT32_MAX)
         return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
@@ -1322,6 +1460,7 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_buffer(
         uint64_t rem = total;
         uint64_t cur_src = src_va;
         uint64_t cur_dst = buf_va;
+        int first_chunk = 1;
         while (rem > 0u) {
             const uint32_t chunk = (rem > (uint64_t)NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES)
                                        ? NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES
@@ -1329,7 +1468,9 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_buffer(
             w += write_dma_data_raw(p + w, NVMTL_NBLIT_DMA_W1_MEC_COPY_L2,
                                     (uint32_t)(cur_src & 0xFFFFFFFFu),
                                     (uint32_t)(cur_src >> 32),
-                                    cur_dst, chunk, 0);
+                                    cur_dst, chunk,
+                                    (first_chunk && ctx->force_raw_wait_first_dma) ? 1 : 0);
+            first_chunk = 0;
             rem -= (uint64_t)chunk;
             cur_src += (uint64_t)chunk;
             cur_dst += (uint64_t)chunk;
@@ -1345,7 +1486,35 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_buffer(
         return NVMTL_NBLIT_OK;
     }
 
-    /* Compute-blit descriptor/dispatch path. */
+    if (!nblit_compute_plan_enabled(ctx)) {
+        /* Hardware-safe row-wise CP-DMA read for padded / sub-rect linear textures. */
+        if (src_tex->sw_mode != NVMTL_NBLIT_SW_MODE_LINEAR || sfi->is_compressed || depth != 1u)
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
+        const uint64_t xoff = (uint64_t)rect.x_blocks * (uint64_t)rect.bytes_per_block;
+        if ((((uint64_t)rect.rect_row_bytes & 3u) != 0u) || (dst_bytes_per_row & 3u) != 0u ||
+            (((uint64_t)lay.row_pitch & 3u) != 0u) || ((xoff & 3u) != 0u))
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
+        uint64_t src_base = 0u;
+        if (!add_u64_checked(lay.gpu_va, xoff, &src_base))
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
+        nblit_row_copy_plan plan;
+        plan.src_base = src_base;
+        plan.dst_base = buf_va;
+        plan.src_pitch = (uint64_t)lay.row_pitch;
+        plan.dst_pitch = dst_bytes_per_row;
+        plan.row_bytes = rect.rect_row_bytes;
+        plan.rows = rect.blocks_y;
+        uint64_t moved = 0u, chunks = 0u;
+        st = nblit_emit_row_copy(ctx, &plan, ctx->force_raw_wait_first_dma, &moved, &chunks);
+        if (st != NVMTL_NBLIT_OK) return st;
+        ctx->telemetry.tex_to_buf_ops++;
+        ctx->telemetry.dma_chunks_emitted += chunks;
+        ctx->telemetry.barriers_emitted += 2u;
+        ctx->telemetry.bytes_transferred_total += moved;
+        return NVMTL_NBLIT_OK;
+    }
+
+    /* Offline compute-blit descriptor planner (requires allow_unverified_compute_plan). */
     if (dst_bytes_per_row > UINT32_MAX || dst_bytes_per_image > UINT32_MAX ||
         lay.slice_stride > UINT32_MAX)
         return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
@@ -1463,6 +1632,50 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_texture(
     if (slay.slice_stride > UINT32_MAX || dlay.slice_stride > UINT32_MAX)
         return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
 
+    if (!nblit_compute_plan_enabled(ctx)) {
+        /* Hardware-safe row-wise CP-DMA: identical format, linear, uncompressed. */
+        const nvmtl_native_blit_format_info *tfi_s = nvmtl_nblit_format_info(src_tex->format);
+        const nvmtl_native_blit_format_info *tfi_d = nvmtl_nblit_format_info(dst_tex->format);
+        if (!tfi_s || !tfi_d) return reject_ctx(ctx, NVMTL_NBLIT_ERR_FORMAT);
+        if (src_tex->format != dst_tex->format ||
+            src_tex->sw_mode != NVMTL_NBLIT_SW_MODE_LINEAR ||
+            dst_tex->sw_mode != NVMTL_NBLIT_SW_MODE_LINEAR ||
+            tfi_s->is_compressed || tfi_d->is_compressed ||
+            srect.blocks_x != drect.blocks_x || srect.blocks_y != drect.blocks_y ||
+            srect.rect_row_bytes != drect.rect_row_bytes ||
+            tfi_s->bytes_per_block != tfi_d->bytes_per_block ||
+            tfi_s->block_width != tfi_d->block_width ||
+            tfi_s->block_height != tfi_d->block_height)
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
+        const uint64_t sxoff = (uint64_t)srect.x_blocks * (uint64_t)tfi_s->bytes_per_block;
+        const uint64_t dxoff = (uint64_t)drect.x_blocks * (uint64_t)tfi_d->bytes_per_block;
+        if ((((uint64_t)srect.rect_row_bytes & 3u) != 0u) ||
+            (((uint64_t)slay.row_pitch & 3u) != 0u) ||
+            (((uint64_t)dlay.row_pitch & 3u) != 0u) ||
+            (((sxoff | dxoff) & 3u) != 0u))
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
+        uint64_t src_base = 0u, dst_base = 0u;
+        if (!add_u64_checked(slay.gpu_va, sxoff, &src_base) ||
+            !add_u64_checked(dlay.gpu_va, dxoff, &dst_base))
+            return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
+        nblit_row_copy_plan plan;
+        plan.src_base = src_base;
+        plan.dst_base = dst_base;
+        plan.src_pitch = (uint64_t)slay.row_pitch;
+        plan.dst_pitch = (uint64_t)dlay.row_pitch;
+        plan.row_bytes = srect.rect_row_bytes;
+        plan.rows = srect.blocks_y;
+        uint64_t moved = 0u, chunks = 0u;
+        st = nblit_emit_row_copy(ctx, &plan, ctx->force_raw_wait_first_dma, &moved, &chunks);
+        if (st != NVMTL_NBLIT_OK) return st;
+        ctx->telemetry.tex_to_tex_ops++;
+        ctx->telemetry.dma_chunks_emitted += chunks;
+        ctx->telemetry.barriers_emitted += 2u;
+        ctx->telemetry.bytes_transferred_total += moved;
+        return NVMTL_NBLIT_OK;
+    }
+
+    /* Offline compute-blit descriptor planner (requires allow_unverified_compute_plan). */
     const size_t need = (size_t)NVMTL_NBLIT_BARRIER_PAIR_DWORDS +
                         (size_t)NVMTL_NBLIT_COMPUTE_DISPATCH_DWORDS +
                         (size_t)NVMTL_NBLIT_BARRIER_PAIR_DWORDS;
@@ -1539,6 +1752,10 @@ nvmtl_native_blit_status nvmtl_nblit_generate_mipmaps(nvmtl_native_blit_ctx *ctx
     st = texture_layout_compute(tex, 0u, 0u, &lay0);
     if (st != NVMTL_NBLIT_OK) return reject_ctx(ctx, st);
     if (lay0.slice_stride > UINT32_MAX) return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
+
+    /* Downsampling needs a compute shader; default hardware-safe mode fails closed. */
+    if (!nblit_compute_plan_enabled(ctx))
+        return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
 
     const int srgb_linear = (fi->is_srgb && !(flags & NVMTL_NBLIT_MIP_FLAG_NO_SRGB_LINEAR)) ? 1 : 0;
     const int is_ios = (tex->flags & NVMTL_BLIT_TEX_IOSURFACE) != 0u ? 1 : 0;
@@ -2427,6 +2644,26 @@ nvmtl_native_blit_status nvmtl_nblit_verify_ib(const uint32_t *ib, size_t dwords
     return NVMTL_NBLIT_OK;
 
 #undef NBLIT_VFAIL
+}
+
+nvmtl_native_blit_status nvmtl_nblit_verify_ib_safe(const uint32_t *ib, size_t dwords,
+                                                    nvmtl_native_blit_ib_verify_info *out_info,
+                                                    size_t *bad_at)
+{
+    nvmtl_native_blit_ib_verify_info info;
+    memset(&info, 0, sizeof info);
+    nvmtl_native_blit_status st = nvmtl_nblit_verify_ib(ib, dwords, &info, bad_at);
+    if (st != NVMTL_NBLIT_OK) return st;
+    if (info.set_sh_reg_packets != 0u || info.dispatch_direct_packets != 0u ||
+        info.compute_fill_dispatches != 0u || info.compute_blit_dispatches != 0u ||
+        info.compute_buf_to_tex_dispatches != 0u || info.compute_tex_to_buf_dispatches != 0u ||
+        info.compute_tex_to_tex_dispatches != 0u || info.mipmap_dispatches != 0u) {
+        if (bad_at) *bad_at = 0u;
+        if (out_info) *out_info = info;
+        return NVMTL_NBLIT_ERR_UNSUPPORTED_OP;
+    }
+    if (out_info) *out_info = info;
+    return NVMTL_NBLIT_OK;
 }
 
 nvmtl_native_blit_status nvmtl_nblit_verify_mipmap_chain(const uint32_t *ib, size_t dwords,

@@ -341,6 +341,22 @@ static void test_drawable_contract_headless_vs_windowed(void)
     const size_t n = nvmtl_present_native_format_stats(&st, buf, sizeof buf);
     CHECK(n > 0u && strstr(buf, "present_headless_rejects=1") != NULL);
 
+    /* W12-NM1: a headless drawable with an otherwise fully valid descriptor still fails closed
+     * through execute_ex(window_attached=0): zero wait/present side effects, headless_rejects++. */
+    mock_ops_init(&ops, &mo);
+    nvmtl_present_tracker trk_headless_valid;
+    nvmtl_present_tracker_init(&trk_headless_valid);
+    nvmtl_present_native_stats_reset();
+    CHECK(nvmtl_present_native_execute_ex(&trk_headless_valid, &d, T_FENCE_VA, 5ull, 0, 0, &ops, &res) ==
+              NVMTL_PRESENT_OK);
+    CHECK(res.native_used == 0 &&
+          res.reject_mask == NVMTL_PRESENT_REJECT_HEADLESS_DRAWABLE);
+    CHECK(mo.wait_calls == 0 && mo.present_calls == 0 &&
+          trk_headless_valid.state == NVMTL_PRESENT_STATE_IDLE);
+    nvmtl_present_native_stats_get(&st);
+    CHECK(st.attempts == 1ull && st.headless_rejects == 1ull && st.radv_fallbacks == 1ull &&
+          st.native_presents == 0ull && st.state_errors == 0ull);
+
     /* execute_ex windowed: native present with fence wait strictly before present. */
     mock_ops_init(&ops, &mo);
     nvmtl_present_tracker trk2;

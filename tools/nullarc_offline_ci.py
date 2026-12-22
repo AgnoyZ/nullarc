@@ -574,6 +574,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W10-NM2 offline Blit/Sync TAKEOVER probe source/compile/CLI suite (default RADV vs shadow-only vs takeover)",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave12-nm1-bus-takeover-hang-fix",
+            group="native-metal",
+            command=("make", "-j1", "test-wave12-nm1"),
+            description="W12-NM1 VMIDB_SHARED TAKEOVER CP-DMA-only blit safety, headless present window gate & success evidence fields",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
@@ -791,6 +798,10 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "live key probe, and phx_gfxoff_soak.sh CPPC_EPP=160/128/64 fail-closed tests"
             ),
             uses_make=True,
+            # The soak compatibility tests alone take ~125-160 s under ASan and exceed the
+            # 180 s default per-suite timeout under --jobs 2 load (pre-existing; unrelated to
+            # W12-NM1). Give this soak suite the same explicit budget as other long suites.
+            timeout_s=600,
         ),
         SuiteSpec(
             name="security-phx-sysctl-oid-capacity",
