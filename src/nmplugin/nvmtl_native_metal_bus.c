@@ -2287,53 +2287,13 @@ nvmtl_native_bus_status nvmtl_native_bus_compute_dispatch(nvmtl_native_bus *bus,
                                  NVMTL_NATIVE_REASON_OUT_OF_RANGE, 0, out_decision);
     }
 
-    /* Reserve fixed worst-case capacity before mutating the core IB:
-     * compute scratch config (7) + PGM_LO/HI (4) + NUM_THREAD (5) + DISPATCH (5). */
-    const uint32_t need_max = NVMTL_SCRATCH_COMPUTE_CONFIG_DWORDS + 4u + 5u + 5u;
-    uint32_t cur = nvmtl_native_core_cmdbuf_ib_dwords(cb->core);
-    if (cur > bus->effective_ib_cap || need_max > bus->effective_ib_cap - cur) {
-        return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_CAPACITY,
-                                 NVMTL_NATIVE_REASON_IB_CAPACITY, 0, out_decision);
-    }
-
-    nvmtl_native_bus_status pin_st = bus_cb_pin_span_decision(
-        bus, cb, pinfo.isa_gpu_va, pinfo.isa_bo_size, op, out_decision);
-    if (pin_st != NVMTL_NATIVE_BUS_OK) return pin_st;
-
-    uint32_t before = nvmtl_native_core_cmdbuf_ib_dwords(cb->core);
-    uint32_t waves = desc->requested_waves ? desc->requested_waves : 1u;
-    nvmtl_native_core_runtime_status bst =
-        nvmtl_native_core_cmdbuf_encode_bind_pipeline(cb->core, desc->pipeline_handle, waves);
-    if (bst != NVMTL_CORE_RT_OK) return bus_decide_core_error(bus, op, bst, out_decision);
-
-    uint64_t pgm = pinfo.isa_gpu_va >> 8;
-    uint32_t pkt[4u + 5u + 5u];
-    pkt[0] = (3u << 30) | (0x76u << 8) | (2u << 16) | 0x2u; /* SET_SH_REG(3 payloads) */
-    pkt[1] = 0x20Cu; /* PGM_LO: (0xB830 - 0xB000) >> 2 */
-    pkt[2] = (uint32_t)(pgm & 0xFFFFFFFFull);
-    pkt[3] = (uint32_t)(pgm >> 32);
-    pkt[4] = NVMTL_NBLIT_PKT3_SET_SH_REG_NUM_THREAD_HEADER;
-    pkt[5] = NVMTL_NBLIT_SH_REG_COMPUTE_NUM_THREAD_X;
-    pkt[6] = desc->tg_x;
-    pkt[7] = desc->tg_y;
-    pkt[8] = desc->tg_z;
-    pkt[9] = NVMTL_NBLIT_PKT3_DISPATCH_DIRECT_HEADER;
-    pkt[10] = desc->grid_x;
-    pkt[11] = desc->grid_y;
-    pkt[12] = desc->grid_z;
-    pkt[13] = NVMTL_NBLIT_DISPATCH_INITIATOR_COMPUTE;
-
-    nvmtl_native_core_runtime_status est =
-        nvmtl_native_core_cmdbuf_encode_emit_pm4_dwords(cb->core, pkt, 14u);
-    if (est != NVMTL_CORE_RT_OK) return bus_decide_core_error(bus, op, est, out_decision);
-
-    uint32_t after = nvmtl_native_core_cmdbuf_ib_dwords(cb->core);
-    bus->counters.bus_compute_ops++;
-    if (after >= before) bus->counters.bus_compute_pm4_dwords += (uint64_t)(after - before);
-    bus_decide_ok(bus, op, out_decision);
-    return NVMTL_NATIVE_BUS_OK;
+    /* Wave 12 / W12-NM1: fail closed. The unified bus has no hardware-verified complete compute
+     * dispatch sequence (COMPUTE_PGM_LO/HI, PGM_RSRC1/2/3, RESOURCE_LIMITS, TMPRING/scratch and
+     * ACQUIRE/RELEASE_MEM from a validated ISA + USER_DATA binding). The previous emitter wrote
+     * only PGM_LO/HI + NUM_THREAD + DISPATCH_DIRECT, which wedges the MEC; until a proven emitter
+     * is wired, route compute to the untouched RADV path (PASSTHROUGH / FALLBACK_UNSUPPORTED). */
+    return bus_decide_unsupported(bus, op, NVMTL_NATIVE_REASON_UNSUPPORTED_OP, 0, out_decision);
 }
-
 /* ---- Public: Blit Encoder Bridge -------------------------------------------------------------------------------- */
 
 typedef nvmtl_native_blit_status (*bus_blit_emit_fn)(nvmtl_native_blit_ctx *ctx, const void *arg);
@@ -2355,6 +2315,7 @@ static nvmtl_native_bus_status bus_blit_map_status(nvmtl_native_bus *bus, const 
                                       (int32_t)st, out);
     case NVMTL_NBLIT_ERR_SAMPLE_COUNT:
     case NVMTL_NBLIT_ERR_TYPE:
+    case NVMTL_NBLIT_ERR_UNSUPPORTED_OP:
         return bus_decide_unsupported(bus, op, NVMTL_NATIVE_REASON_UNSUPPORTED_OP,
                                       (int32_t)st, out);
     case NVMTL_NBLIT_ERR_OVERLAP:
@@ -2402,6 +2363,7 @@ static nvmtl_native_bus_status bus_blit_run(nvmtl_native_bus *bus,
     nvmtl_native_blit_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     nvmtl_native_blit_status bst = NVMTL_NBLIT_OK;
+    const int prior_packets = (nvmtl_native_core_cmdbuf_ib_dwords(cb->core) > 0u) ? 1 : 0;
 
     for (int attempt = 0; attempt < 32; attempt++) {
         ib = (uint32_t *)calloc(cap, sizeof(uint32_t));
@@ -2414,6 +2376,9 @@ static nvmtl_native_bus_status bus_blit_run(nvmtl_native_bus *bus,
             return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_INVALID,
                                      NVMTL_NATIVE_REASON_INVALID_ARG, 0, out_decision);
         }
+        /* Hardware-safe production contract: CP-DMA + verified barrier packets only. */
+        ctx.allow_unverified_compute_plan = 0;
+        ctx.force_raw_wait_first_dma = prior_packets;
         bst = emit(&ctx, arg);
         if (bst == NVMTL_NBLIT_ERR_IB_OVERFLOW && cap < (size_t)bus->effective_ib_cap) {
             free(ib);
@@ -2440,6 +2405,17 @@ static nvmtl_native_bus_status bus_blit_run(nvmtl_native_bus *bus,
         free(ib);
         return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_CAPACITY,
                                  NVMTL_NATIVE_REASON_IB_CAPACITY, 0, out_decision);
+    }
+
+    /* Strict hardware-safety gate: no compute-dispatch plan packet may ever reach the bus IB
+     * (it has no verified blit shader ISA / COMPUTE_PGM setup and hangs the MEC on 780M). */
+    nvmtl_native_blit_ib_verify_info vinfo;
+    memset(&vinfo, 0, sizeof(vinfo));
+    size_t bad_at = 0u;
+    if (nvmtl_nblit_verify_ib_safe(ib, dwords, &vinfo, &bad_at) != NVMTL_NBLIT_OK) {
+        free(ib);
+        return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_INVALID,
+                                 NVMTL_NATIVE_REASON_PM4_MALFORMED, (int32_t)bad_at, out_decision);
     }
 
     for (uint32_t i = 0u; i < n_pins; i++) {

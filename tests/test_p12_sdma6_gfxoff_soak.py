@@ -226,7 +226,9 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
                 },
                 throttler_seq=seq,
             )
-            res, out, summary = self._run_soak(tmp, env, "--allow-transient-edc-gfx=2", duration="4")
+            # Duration is wall-clock; under loaded CI a sample can take several seconds (many mock
+            # sysctl subprocesses), so allow enough time for at least two 0/4096 samples.
+            res, out, summary = self._run_soak(tmp, env, "--allow-transient-edc-gfx=2", duration="15")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             writes = wf.read_text().splitlines()
             self.assertIn("debug.phx_gfxoff=1", writes)
@@ -252,7 +254,8 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             env, wf = self._setup(tmp, throttler_seq=[0, 4096])
-            res, out, summary = self._run_soak(tmp, env, "--allow-transient-edc-gfx=2", duration="10")
+            # Needs 3 samples (consec 3 > max 2); keep enough wall-clock budget under CI load.
+            res, out, summary = self._run_soak(tmp, env, "--allow-transient-edc-gfx=2", duration="20")
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("sustained EDC_GFX", res.stderr)
             writes = wf.read_text().splitlines()
@@ -270,7 +273,7 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
                 state_overrides={"debug.phx_pm_edc_gfx_consec": "3"},
                 throttler_seq=[0, 4096],
             )
-            res, _, summary = self._run_soak(tmp, env, "--allow-transient-edc-gfx=2", duration="10")
+            res, _, summary = self._run_soak(tmp, env, "--allow-transient-edc-gfx=2", duration="15")
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("sustained EDC_GFX", res.stderr)
             self.assertEqual(wf.read_text().splitlines()[-1], "debug.phx_gfxoff=0")

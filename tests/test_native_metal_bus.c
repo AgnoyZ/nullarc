@@ -1125,12 +1125,15 @@ static void test_compute_blit(void)
     nvmtl_native_bus_counters c;
     nvmtl_native_bus_get_counters(bus, &c);
     compute_dw0 = c.bus_compute_pm4_dwords;
-    CHECK(nvmtl_native_bus_compute_dispatch(bus, cb, &cd, &dec) == NVMTL_NATIVE_BUS_OK &&
-          dec.verdict == NVMTL_NATIVE_ROUTE_NATIVE_OK, "compute dispatch succeeds on compute queue");
+    /* W12-NM1: the bus compute dispatch has no hardware-verified full PGM/RSRC/ACQUIRE
+     * sequence and now fails closed to FALLBACK_UNSUPPORTED without emitting PM4. */
+    CHECK(nvmtl_native_bus_compute_dispatch(bus, cb, &cd, &dec) == NVMTL_NATIVE_BUS_ERR_UNSUPPORTED &&
+          dec.verdict == NVMTL_NATIVE_ROUTE_FALLBACK_UNSUPPORTED &&
+          dec.reason == NVMTL_NATIVE_REASON_UNSUPPORTED_OP, "compute dispatch fails closed unsupported");
     nvmtl_native_bus_get_counters(bus, &c);
-    CHECK(c.bus_compute_ops == 1u && c.bus_compute_pm4_dwords > compute_dw0 &&
-          c.bus_compute_pm4_dwords - compute_dw0 == nvmtl_native_bus_cmdbuf_ib_dwords(cb),
-          "compute telemetry matches emitted PM4");
+    CHECK(c.bus_compute_ops == 0u && c.bus_compute_pm4_dwords == compute_dw0 &&
+          nvmtl_native_bus_cmdbuf_ib_dwords(cb) == 0u,
+          "unsupported compute dispatch emits zero PM4");
 
     CHECK(nvmtl_native_bus_compute_dispatch(bus, cb, NULL, &dec) == NVMTL_NATIVE_BUS_ERR_INVALID &&
           dec.reason == NVMTL_NATIVE_REASON_INVALID_ARG, "compute NULL desc rejected");
@@ -1233,7 +1236,9 @@ static void test_compute_blit(void)
           "blit cross-class format mismatch reports unsupported fallback");
 
     CHECK(nvmtl_native_bus_blit_generate_mipmaps(bus, cb, &tex_a, NVMTL_NBLIT_MIP_FLAG_NONE, &dec) ==
-          NVMTL_NATIVE_BUS_OK, "blit generate_mipmaps succeeds");
+          NVMTL_NATIVE_BUS_ERR_UNSUPPORTED && dec.verdict == NVMTL_NATIVE_ROUTE_FALLBACK_UNSUPPORTED &&
+          dec.reason == NVMTL_NATIVE_REASON_UNSUPPORTED_OP,
+          "blit generate_mipmaps fails closed unsupported (no blit shader ISA)");
     CHECK(nvmtl_native_bus_blit_generate_mipmaps(bus, cb, &tex_b, NVMTL_NBLIT_MIP_FLAG_NONE, &dec) ==
           NVMTL_NATIVE_BUS_ERR_INVALID && dec.reason == NVMTL_NATIVE_REASON_INVALID_ARG,
           "blit generate_mipmaps single-level texture rejected");
@@ -1265,10 +1270,12 @@ static void test_compute_blit(void)
     nvmtl_native_bus_cmdbuf_destroy(gfx_cb);
 
     nvmtl_native_bus_get_counters(bus, &c);
-    CHECK(c.bus_blit_ops == 7u && c.bus_blit_pm4_dwords > blit_dw0 &&
+    CHECK(c.bus_blit_ops == 6u && c.bus_blit_pm4_dwords > blit_dw0 &&
           nvmtl_native_bus_cmdbuf_ib_dwords(cb) ==
               c.bus_compute_pm4_dwords + c.bus_blit_pm4_dwords,
           "blit telemetry matches emitted PM4; successful op count exact");
+    CHECK(c.bus_fallbacks == 4u,
+          "compute dispatch + mipmaps + format/cube unsupported fallbacks counted");
     CHECK(nvmtl_native_bus_cmdbuf_end(cb, &dec) == NVMTL_NATIVE_BUS_OK, "end compute/blit cb");
     CHECK(walk_pm4_type3(nvmtl_native_bus_cmdbuf_ib_data(cb),
                          nvmtl_native_bus_cmdbuf_ib_dwords(cb)) > 0,
@@ -2725,8 +2732,9 @@ static void test_unified_e2e(void)
         cd.requested_waves = 1u;
         cd.grid_x = 4u; cd.grid_y = 2u; cd.grid_z = 1u;
         cd.tg_x = 64u; cd.tg_y = 1u; cd.tg_z = 1u;
-        CHECK(nvmtl_native_bus_compute_dispatch(bus, ccb, &cd, &dec) == NVMTL_NATIVE_BUS_OK,
-              "E2E compute dispatch");
+        CHECK(nvmtl_native_bus_compute_dispatch(bus, ccb, &cd, &dec) == NVMTL_NATIVE_BUS_ERR_UNSUPPORTED &&
+              dec.verdict == NVMTL_NATIVE_ROUTE_FALLBACK_UNSUPPORTED,
+              "E2E compute dispatch falls back unsupported");
 
         nvmtl_native_blit_buffer buf_data = { bo[R_DATA].gpu_va, bo[R_DATA].size };
         nvmtl_native_blit_buffer buf_dst = { bo[R_DST].gpu_va, bo[R_DST].size };
@@ -2756,7 +2764,7 @@ static void test_unified_e2e(void)
         CHECK(nvmtl_native_bus_blit_copy_texture_to_texture(bus, ccb, &t2t, &dec) ==
               NVMTL_NATIVE_BUS_OK, "E2E blit texture_to_texture");
         CHECK(nvmtl_native_bus_blit_generate_mipmaps(bus, ccb, &tex_a, NVMTL_NBLIT_MIP_FLAG_NONE, &dec) ==
-              NVMTL_NATIVE_BUS_OK, "E2E blit generate_mipmaps");
+              NVMTL_NATIVE_BUS_ERR_UNSUPPORTED, "E2E blit generate_mipmaps falls back unsupported");
         CHECK(nvmtl_native_bus_blit_synchronize_resource(bus, ccb, &buf_dst, &dec) ==
               NVMTL_NATIVE_BUS_OK, "E2E blit synchronize_resource");
         CHECK(nvmtl_native_bus_counter_timestamp(bus, ccb, &csb, 0u, &dec) == NVMTL_NATIVE_BUS_OK,
@@ -3023,7 +3031,7 @@ static void test_unified_e2e(void)
     nvmtl_native_bus_counters c;
     nvmtl_native_bus_get_counters(bus, &c);
     CHECK(c.bus_cmdbufs_created == 2u && c.bus_cmdbufs_committed == 2u &&
-          c.bus_compute_ops == 1u && c.bus_blit_ops == 6u &&
+          c.bus_compute_ops == 0u && c.bus_blit_ops == 5u &&
           c.bus_render_ext_ops == 5u && c.bus_render_ops == 8u &&
           c.bus_mp_submits == 1u &&
           c.bus_render_multipass_pm4_dwords == mp_dwords &&
@@ -3035,7 +3043,7 @@ static void test_unified_e2e(void)
           c.bus_present_pm4_dwords == 54u,
           "E2E ICB/query/present counters exact");
     CHECK(c.bus_argbuf_residency_checks == 2u && c.bus_argbuf_residency_rejects == 1u &&
-          c.bus_funcconst_specializations == 1u && c.bus_fallbacks == 0u &&
+          c.bus_funcconst_specializations == 1u && c.bus_fallbacks == 2u &&
           c.bus_quarantine_rejects == 0u && c.bus_events_signaled == 1u &&
           c.bus_events_waited == 1u && c.bus_fences_updated == 1u &&
           c.bus_fences_waited == 1u && c.bus_pipelines_released == 1u,
@@ -3952,8 +3960,9 @@ static void test_bus_takeover_mixed_ordering(void)
     cd.pipeline_handle = pinfo.pipeline_handle;
     cd.grid_x = 4u; cd.grid_y = 1u; cd.grid_z = 1u;
     cd.tg_x = 64u; cd.tg_y = 1u; cd.tg_z = 1u;
-    CHECK(nvmtl_native_bus_compute_dispatch(bus, cb, &cd, &dec) == NVMTL_NATIVE_BUS_OK,
-          "mixed takeover compute dispatch");
+    CHECK(nvmtl_native_bus_compute_dispatch(bus, cb, &cd, &dec) == NVMTL_NATIVE_BUS_ERR_UNSUPPORTED &&
+          dec.verdict == NVMTL_NATIVE_ROUTE_FALLBACK_UNSUPPORTED,
+          "mixed takeover compute dispatch falls back unsupported");
     CHECK(nvmtl_native_bus_cmdbuf_end(cb, &dec) == NVMTL_NATIVE_BUS_OK, "mixed takeover cb end");
 
     const uint32_t *ib = nvmtl_native_bus_cmdbuf_ib_data(cb);
@@ -3961,11 +3970,12 @@ static void test_bus_takeover_mixed_ordering(void)
     const int i_dma = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_DMA_DATA);
     const int i_flush = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_EVENT_WRITE);
     const int i_acq = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_ACQUIRE_MEM);
-    const int i_disp = pm4_first_op_index(ib, ndw, NVMTL_NBLIT_PKT3_OP_DISPATCH_DIRECT);
-    CHECK(i_dma >= 0 && i_flush > i_dma && i_acq > i_flush && i_disp > i_acq,
-          "mixed takeover IB orders DMA -> CS_PARTIAL_FLUSH -> ACQUIRE_MEM -> compute DISPATCH");
-    CHECK(pm4_count_op(ib, ndw, NVMTL_NBLIT_PKT3_OP_ACQUIRE_MEM) >= 2,
-          "mixed takeover blit ops emit their barrier pairs before compute");
+    CHECK(i_dma >= 0 && i_flush > i_dma && i_acq > i_flush,
+          "mixed takeover IB orders DMA -> CS_PARTIAL_FLUSH -> ACQUIRE_MEM");
+    CHECK(pm4_count_op(ib, ndw, NVMTL_NBLIT_PKT3_OP_ACQUIRE_MEM) >= 2 &&
+          pm4_count_op(ib, ndw, NVMTL_NBLIT_PKT3_OP_DISPATCH_DIRECT) == 0u &&
+          pm4_count_op(ib, ndw, NVMTL_NBLIT_PKT3_OP_SET_SH_REG) == 0u,
+          "mixed takeover blit/sync IB carries no unverified compute dispatch");
 
     bus_eop_ctx ectx;
     memset(&ectx, 0, sizeof(ectx));
@@ -4071,8 +4081,13 @@ static void test_objc_bus_takeover_blit_sync(void)
     CHECK(nvmtl_native_bus_objc_encode_blit_t2t(tok, &tex_a, 0u, 0u, 0u, 0u, 0u,
                                                 &tex_b, 0u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, &dec) ==
           NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge T2T encodes natively");
-    CHECK(nvmtl_native_bus_objc_encode_blit_gen_mipmaps(tok, &tex_mip, 0u, &dec) ==
-          NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge generateMipmaps encodes natively");
+    /* W12-NM1: generateMipmaps needs a compute shader that does not exist; fail closed to RADV. */
+    void *tok_mip = (void *)(uintptr_t)0x7607;
+    CHECK(nvmtl_native_bus_objc_encode_blit_gen_mipmaps(tok_mip, &tex_mip, 0u, &dec) ==
+          NVMTL_NATIVE_BUS_OBJC_GATE_PASSTHROUGH &&
+          dec.reason == NVMTL_NATIVE_BUS_OBJC_REASON_UNSUPPORTED_OP,
+          "bridge generateMipmaps falls back unsupported");
+    nvmtl_native_bus_objc_session_finish(tok_mip, 0);
     CHECK(nvmtl_native_bus_objc_encode_blit_sync_resource(tok, dst_va, 65536u, &dec) ==
           NVMTL_NATIVE_BUS_OBJC_GATE_NATIVE_OK, "bridge synchronizeResource encodes natively");
 
@@ -4105,13 +4120,13 @@ static void test_objc_bus_takeover_blit_sync(void)
 
     nvmtl_native_bus_objc_get_telemetry(&tel);
     CHECK(tel.bus_blit_b2t_ops == 1u && tel.bus_blit_t2b_ops == 1u && tel.bus_blit_t2t_ops == 1u &&
-          tel.bus_blit_mipmap_ops == 1u && tel.bus_blit_sync_ops == 1u,
+          tel.bus_blit_mipmap_ops == 0u && tel.bus_blit_sync_ops == 1u,
           "bridge per-op blit telemetry counters advance");
     char stats[512];
     const size_t sn = nvmtl_native_bus_objc_format_stats(&tel, stats, sizeof(stats));
     CHECK(sn > 0u && strstr(stats, "bus_blit_b2t_ops=1") != NULL &&
           strstr(stats, "bus_blit_t2b_ops=1") != NULL && strstr(stats, "bus_blit_t2t_ops=1") != NULL &&
-          strstr(stats, "bus_blit_mipmap_ops=1") != NULL && strstr(stats, "bus_blit_sync_ops=1") != NULL,
+          strstr(stats, "bus_blit_mipmap_ops=0") != NULL && strstr(stats, "bus_blit_sync_ops=1") != NULL,
           "bridge telemetry formats into the bus stats line");
 
     /* TAKEOVER commit: single healthy session is ended, submitted, and completed via the EOP poller. */

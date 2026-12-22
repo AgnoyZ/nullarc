@@ -286,7 +286,8 @@ typedef enum {
     NVMTL_NBLIT_ERR_SAMPLE_COUNT,    /* multisampled texture or mismatched sample counts */
     NVMTL_NBLIT_ERR_TYPE,            /* unsupported texture type / depth extent */
     NVMTL_NBLIT_ERR_IB_OVERFLOW,     /* caller IB capacity too small (atomic, sticky latch) */
-    NVMTL_NBLIT_ERR_INVALID_IB       /* PM4 verifier rejected malformed/forbidden IB */
+    NVMTL_NBLIT_ERR_INVALID_IB,      /* PM4 verifier rejected malformed/forbidden IB */
+    NVMTL_NBLIT_ERR_UNSUPPORTED_OP   /* not representable in the hardware-safe CP-DMA path */
 } nvmtl_native_blit_status;
 
 const char *nvmtl_nblit_status_name(nvmtl_native_blit_status status);
@@ -454,6 +455,17 @@ typedef struct {
     size_t    ib_dwords;          /* committed dwords written so far */
     int       overflow;           /* sticky fail-closed latch after IB capacity overflow */
     nvmtl_native_blit_telemetry telemetry;
+    /* Hardware-safe default: the encoder emits ONLY the verified CP-DMA envelope
+     * (PKT3_DMA_DATA + EVENT_WRITE(CS_PARTIAL_FLUSH) + ACQUIRE_MEM(0xC381)). The
+     * 16-dword compute-blit DISPATCH_DIRECT plan has no verified blit shader ISA
+     * and no COMPUTE_PGM_LO/HI/RSRC/RESOURCE_LIMITS setup, so it is disabled by
+     * default and fails closed with NVMTL_NBLIT_ERR_UNSUPPORTED_OP. Offline
+     * planner/descriptor tests may opt in explicitly; no live caller sets this. */
+    int       allow_unverified_compute_plan;
+    /* Set by the bus when earlier packets already exist in the submitted IB: the
+     * first PKT3_DMA_DATA chunk of this op carries RAW_WAIT (S_506) to serialize
+     * against the preceding op's CP-DMA writes. */
+    int       force_raw_wait_first_dma;
 } nvmtl_native_blit_ctx;
 
 /* Initialize/reset context. `ib` may be NULL only when ib_capacity_dwords == 0. */
@@ -471,8 +483,9 @@ nvmtl_native_blit_status nvmtl_nblit_emit_tail_nops(nvmtl_native_blit_ctx *ctx);
 
 /* fillBuffer:range:value:
  *   Validates non-zero length, buffer bounds and uint64 overflow. 4-byte-aligned
- *   (dst_va, length) uses chunked PKT3_DMA_DATA fills + trailing barrier pair;
- *   unaligned spans emit a compute-fill dispatch bracketed by barrier pairs. */
+ *   (dst_va, length) uses chunked PKT3_DMA_DATA fills + trailing barrier pair.
+ *   Unaligned spans need a compute shader that does not exist and fail closed
+ *   with NVMTL_NBLIT_ERR_UNSUPPORTED_OP in the default hardware-safe mode. */
 nvmtl_native_blit_status nvmtl_nblit_fill_buffer(nvmtl_native_blit_ctx *ctx,
                                                  const nvmtl_native_blit_buffer *buf,
                                                  uint64_t offset, uint64_t length,
@@ -490,8 +503,10 @@ nvmtl_native_blit_status nvmtl_nblit_copy_buffer(nvmtl_native_blit_ctx *ctx,
 
 /* copyFromBuffer:...toTexture:...: 2D / 2D-array, linear or SW_MODE=24 tiled.
  * Contiguous linear full-level copies take the direct chunked PKT3_DMA_DATA
- * fast-path; all other valid copies emit a compute-blit dispatch with explicit
- * pre/post CS_PARTIAL_FLUSH + ACQUIRE_MEM (0xC381) barriers. */
+ * fast-path; padded/sub-rect linear uncompressed copies emit row-wise
+ * PKT3_DMA_DATA with pre/post CS_PARTIAL_FLUSH + ACQUIRE_MEM (0xC381) barriers.
+ * Tiled/compressed/compute-only cases fail closed with
+ * NVMTL_NBLIT_ERR_UNSUPPORTED_OP in the default hardware-safe mode. */
 nvmtl_native_blit_status nvmtl_nblit_copy_buffer_to_texture(
     nvmtl_native_blit_ctx *ctx,
     const nvmtl_native_blit_buffer *src_buf,
@@ -520,8 +535,10 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_buffer(
  * tiled, IOSurface multi-plane aware. Incompatible formats fail with
  * ERR_FORMAT_MISMATCH; mismatched/MSAA sample counts fail with
  * ERR_SAMPLE_COUNT; overlapping sub-rects or aliased backing regions fail
- * closed with ERR_OVERLAP. Always emits a compute-blit dispatch bracketed by
- * explicit pre/post barrier pairs. */
+ * closed with ERR_OVERLAP. Identical-format linear copies emit row-wise
+ * PKT3_DMA_DATA bracketed by pre/post barrier pairs; other valid copies fail
+ * closed with NVMTL_NBLIT_ERR_UNSUPPORTED_OP unless the offline planner opt-in
+ * is set. */
 nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_texture(
     nvmtl_native_blit_ctx *ctx,
     const nvmtl_native_blit_texture *src_tex,
@@ -533,12 +550,11 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_texture(
     uint32_t width, uint32_t height, uint32_t depth);
 
 /* generateMipmapsForTexture:
- *   Chained per-level box downsample passes (k -> k+1) across all array slices.
- *   Emits exactly one compute MIP_GEN dispatch followed by one
- *   CS_PARTIAL_FLUSH + ACQUIRE_MEM (0xC381) barrier per pass:
- *   passes == array_length * (mip_levels - 1). Rejects mip_levels <= 1
- *   (ERR_MIPMAP), depth/stencil/compressed/integer formats (ERR_FORMAT),
- *   and MSAA (ERR_SAMPLE_COUNT). */
+ *   Validates mip_levels <= 1 (ERR_MIPMAP), depth/stencil/compressed/integer
+ *   formats (ERR_FORMAT) and MSAA (ERR_SAMPLE_COUNT). Downsampling needs a
+ *   compute shader that does not exist, so the default hardware-safe mode
+ *   fails closed with NVMTL_NBLIT_ERR_UNSUPPORTED_OP; the offline descriptor
+ *   planner opt-in retains the chained MIP_GEN plan for tooling. */
 nvmtl_native_blit_status nvmtl_nblit_generate_mipmaps(nvmtl_native_blit_ctx *ctx,
                                                       const nvmtl_native_blit_texture *tex,
                                                       uint32_t flags);
@@ -652,6 +668,14 @@ typedef struct {
 nvmtl_native_blit_status nvmtl_nblit_verify_ib(const uint32_t *ib, size_t dwords,
                                                nvmtl_native_blit_ib_verify_info *out_info,
                                                size_t *bad_at);
+
+/* Hardware-safe verifier used by the live bus: same packet walk as verify_ib, and
+ * additionally rejects any compute-dispatch plan packet (SET_SH_REG / DISPATCH_DIRECT)
+ * because no verified blit shader ISA exists. Returns NVMTL_NBLIT_ERR_UNSUPPORTED_OP
+ * when compute packets are present, otherwise the verify_ib result. */
+nvmtl_native_blit_status nvmtl_nblit_verify_ib_safe(const uint32_t *ib, size_t dwords,
+                                                    nvmtl_native_blit_ib_verify_info *out_info,
+                                                    size_t *bad_at);
 
 /* Verify a pure generateMipmaps IB: expected dispatches and barrier pairs are
  * exactly array_length * (mip_levels - 1), descriptors match mip_levels and

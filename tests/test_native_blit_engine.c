@@ -16,6 +16,19 @@
 
 #include "nvmtl_native_blit.h"
 
+/* These suites cover the offline 16-dword compute-blit descriptor planner and the CP-DMA
+ * engine; the live bus rejects the unverified planner (no blit shader ISA exists), so the
+ * legacy planner assertions opt in explicitly here. The dedicated W12-NM1 safety suite
+ * tests the default hardware-safe mode with the flag left at 0. */
+static inline nvmtl_native_blit_status nblit_test_init(nvmtl_native_blit_ctx *ctx,
+                                                       uint32_t *ib, size_t cap)
+{
+    nvmtl_native_blit_status st = nvmtl_nblit_init(ctx, ib, cap);
+    if (st == NVMTL_NBLIT_OK) ctx->allow_unverified_compute_plan = 1;
+    return st;
+}
+#define nvmtl_nblit_init nblit_test_init
+
 static int g_checks = 0;
 static int g_failures = 0;
 
@@ -344,7 +357,7 @@ static void test_constants_and_formats(void)
                                               NVMTL_NBLIT_FMT_COUNT) == 0);
 
     /* Status names exist for every status code. */
-    for (int s = 0; s <= (int)NVMTL_NBLIT_ERR_INVALID_IB; s++)
+    for (int s = 0; s <= (int)NVMTL_NBLIT_ERR_UNSUPPORTED_OP; s++)
         CHECK(nvmtl_nblit_status_name((nvmtl_native_blit_status)s) != NULL);
     CHECK(strcmp(nvmtl_nblit_status_name(NVMTL_NBLIT_OK), "ok") == 0);
 }
