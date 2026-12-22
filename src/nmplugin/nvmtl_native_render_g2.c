@@ -845,6 +845,17 @@ static nvmtl_g2_status_t g2_emit_cold_state_preamble(nvmtl_gfx11_ib *ib, const n
 
     nvmtl_g2_status_t st;
 
+    /* Wave 13 W13-NM1: 1x PA_SC_MODE_CNTL_0 parity with RADV / the GFX11 MSAA ext encoder.
+     * The shared base preamble above sets only VPORT_SCISSOR_ENABLE (0x2); Mesa RADV sets
+     * ALTERNATE_RBS_PER_TILE | VPORT_SCISSOR_ENABLE (0x22) for every gfx9+ 1x pass
+     * (radv_cmd_buffer.c:13682-13713) and NVMTL_EXT_PA_SC_MODE_CNTL_0_1X is the same 0x22.
+     * The 4x branch below emits 0x23 (ALT_RBS | VPORT_SCISSOR | MSAA) via the ext encoder. */
+    if (pass->sample_count != 4u) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A48_PA_SC_MODE_CNTL_0,
+                                  NVMTL_EXT_PA_SC_MODE_CNTL_0_1X)) != NVMTL_G2_OK)
+            return st;
+    }
+
     /* Wave 7C / P10-3b: 4x MSAA state via the verified nvmtl_pm4_gfx11_render_ext encoder.
      * Emits PA_SC_MODE_CNTL_0, PA_SC_AA_CONFIG, DB_EQAA, DB_ALPHA_TO_MASK, standard Metal/D3D
      * 4x sample locations + centroid priority, CB_COLOR0_ATTRIB/ATTRIB3, DB_Z_INFO/STENCIL_INFO. */
@@ -1460,10 +1471,17 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
     const uint64_t z_base_256b = dt->z_gpu_va >> 8;
     const uint64_t s_base_256b = elig->needs_stencil ? (dt->stencil_gpu_va >> 8) : 0ull;
 
-    const uint32_t db_render_control = NVMTL_G2_S_028000_DEPTH_COMPRESS_DISABLE(1u) |
-                                       NVMTL_G2_S_028000_STENCIL_COMPRESS_DISABLE(1u) |
-                                       NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(dt->depth_clear_enable ? 1u : 0u) |
-                                       NVMTL_G2_S_028000_STENCIL_CLEAR_ENABLE(dt->stencil_clear_enable ? 1u : 0u);
+    /* Wave 13 W13-NM1: DB_RENDER_CONTROL MUST stay in normal-render mode (0x60: compress disable only).
+     *
+     * W12-NM2 set DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE from MTLLoadActionClear while also clearing the
+     * plane through the host fill bridge. On GFX11 those bits switch the DB into its hardware clear-pass
+     * mode (the single-draw blitter fast clear that radeonsi enables only around the clear draw and clears
+     * immediately after, si_clear.c:1030/1073): the depth/stencil test and write path is overridden, so
+     * every draw of the pass loses its Z test (depth_d32f_overlap -> 0/4096) or has its stencil test
+     * bypassed (stencil_mrt -> the masked Equal draw paints the full target, 2048/4096). Mesa RADV never
+     * sets these bits; radv_gfx11_emit_fb_ds_state emits only DEPTH/STENCIL_COMPRESS_DISABLE (0x60).
+     * The plane clear is the host fill done before submission, so the clear bits must be 0. */
+    const uint32_t db_render_control = NVMTL_G2_DB_RENDER_CONTROL_HTILE_OFF;
     const uint32_t db_depth_view = NVMTL_G2_S_028008_SLICE_START(0u) |
                                    NVMTL_G2_S_028008_SLICE_MAX(0u) |
                                    NVMTL_G2_S_028008_Z_READ_ONLY(dt->z_read_only ? 1u : 0u) |
@@ -1479,17 +1497,16 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
                                NVMTL_G2_S_028040_SW_MODE(dt->z_sw_mode) |
                                NVMTL_G2_S_028040_MAXMIP(0u) |
                                NVMTL_G2_S_028040_ITERATE_256(1u); /* GFX11 requires ITERATE_256=1 */
-    /* TILE_STENCIL_DISABLE mirrors Mesa radv_image_tile_stencil_disabled(): it is 1 only when the surface has
-     * NO stencil plane, i.e. the whole HTILE block is used for depth. For a D24S8/D32F_S8 surface the stencil
-     * plane is live, so the bit must be 0 (Mesa: `if (vk_format_has_stencil(format)) return false;`). Setting
-     * it unconditionally on a stencil-active surface makes DB treat the stencil plane as untracked, so
-     * STENCILFUNC/STENCILZPASS are evaluated against a plane the hardware never loads or writes: every fragment
-     * then sees stencil==0, which is exactly the stencil_mrt symptom (left half writes 1, right half still reads
-     * 0 and the masked draw paints the whole target). */
+    /* TILE_STENCIL_DISABLE mirrors Mesa ac_init_gfx9_ds_surface(GFX11, ...) exactly:
+     * `if (state->htile_enabled) { ... ds->db_stencil_info |= S_028044_TILE_STENCIL_DISABLE(state->htile_stencil_disabled); }`.
+     * G2 always runs the DB with HTILE off (DB_HTILE_SURFACE=0, DB_HTILE_DATA_BASE=0,
+     * DB_Z_INFO.TILE_SURFACE_ENABLE=0), so Mesa leaves the bit 0 for both depth-only and stencil surfaces.
+     * (The W12-NM2 change that forced it to 1 on depth-only was not Mesa parity and did not fix the live
+     * failure; the live failure was the DB_RENDER_CONTROL clear-enable bits above.) */
     const uint32_t db_s_info = NVMTL_G2_S_028044_FORMAT(db_s_fmt) |
                                NVMTL_G2_S_028044_SW_MODE(elig->needs_stencil ? dt->s_sw_mode : 0u) |
                                NVMTL_G2_S_028044_ITERATE_256(1u) |
-                               NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(elig->needs_stencil ? 0u : 1u);
+                               NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(0u);
 
     if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028000_DB_RENDER_CONTROL, db_render_control)) != NVMTL_G2_OK) return st;
     if ((st = g2_emit_ctx_reg(ib, NVMTL_G2_R_028008_DB_DEPTH_VIEW, db_depth_view)) != NVMTL_G2_OK) return st;

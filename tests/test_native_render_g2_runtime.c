@@ -278,6 +278,11 @@ typedef struct {
     uint64_t last_fill_bytes;
     uint32_t last_fill_elem;
     uint32_t last_fill_pattern;
+    /* Wave 13 W13-NM1: ordered fill history (depth then stencil in a D32F_S8 pass). */
+    void *fill_buf_hist[4];
+    uint64_t fill_bytes_hist[4];
+    uint32_t fill_elem_hist[4];
+    uint32_t fill_pattern_hist[4];
 } mock_submit_ctx;
 
 static void mock_submit_reset(mock_submit_ctx *m)
@@ -311,6 +316,12 @@ static int mock_fill_native(void *ctx, void *native_buf, uint64_t byte_offset, u
     if (!m || !native_buf || bytes == 0ull) return -1;
     if (elem_bytes != 1u && elem_bytes != 4u) return -1;
     m->fill_calls++;
+    if (m->fill_calls <= 4) {
+        m->fill_buf_hist[m->fill_calls - 1] = native_buf;
+        m->fill_bytes_hist[m->fill_calls - 1] = bytes;
+        m->fill_elem_hist[m->fill_calls - 1] = elem_bytes;
+        m->fill_pattern_hist[m->fill_calls - 1] = pattern;
+    }
     m->last_fill_buf = native_buf;
     m->last_fill_offset = byte_offset;
     m->last_fill_bytes = bytes;
@@ -2016,7 +2027,7 @@ static void test_depth_d32f(void)
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028044_DB_STENCIL_INFO, &v) == 0 &&
           v == (NVMTL_G2_S_028044_FORMAT(NVMTL_G2_V_028044_STENCIL_INVALID) |
                 NVMTL_G2_S_028044_SW_MODE(0u) | NVMTL_G2_S_028044_ITERATE_256(1u) |
-                NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(1u)), "DB_STENCIL_INFO invalid stencil + ITERATE_256");
+                NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(0u)), "DB_STENCIL_INFO invalid stencil + ITERATE_256 (HTILE off => TILE_STENCIL_DISABLE=0)");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028048_DB_Z_READ_BASE, &v) == 0 &&
           v == (uint32_t)((T_D32F_VA >> 8) & 0xFFFFFFFFull), "DB_Z_READ_BASE = z_va >> 8");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028050_DB_Z_WRITE_BASE, &v) == 0 &&
@@ -3785,7 +3796,11 @@ static void test_p10_3b_clear_actions(void)
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 
-    /* Positive: depth LOAD_CLEAR lowers to DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE + DB_DEPTH_CLEAR. */
+    /* Positive: depth LOAD_CLEAR fills the host plane and keeps DB_RENDER_CONTROL in normal-render mode.
+     *
+     * Wave 13 W13-NM1: the GFX11 DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE bits are a hardware clear-pass
+     * mode that overrides the normal depth/stencil test and write path of every draw (the live Gate 5b
+     * failure). They MUST stay 0; the plane itself is filled through the host bridge. */
     rig_init(&r);
     scene_opts_defaults(&o);
     o.depth_mode = 1;
@@ -3800,14 +3815,15 @@ static void test_p10_3b_clear_actions(void)
           "G2 depth LOAD_CLEAR pass encodes/submits");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
                            NVMTL_R_028000_DB_RENDER_CONTROL, &v) == 0 &&
-          (v & NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(1u)) != 0u,
-          "depth LOAD_CLEAR sets DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE");
+          v == NVMTL_G2_DB_RENDER_CONTROL_HTILE_OFF &&
+          (v & (NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(1u) |
+                NVMTL_G2_S_028000_STENCIL_CLEAR_ENABLE(1u))) == 0u,
+          "depth LOAD_CLEAR keeps DB_RENDER_CONTROL in normal-render mode (0x60, clear bits 0)");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
                            NVMTL_G2_R_02802C_DB_DEPTH_CLEAR, &v) == 0 &&
           v == test_f32(0.5f), "DB_DEPTH_CLEAR lowers clear depth value");
-    /* W12-NM2: the plane itself must be filled. G2 runs the DB with HTILE off, so the DB_RENDER_CONTROL clear
-     * bits above have nothing to act on; without the fill the plane keeps its zero-fill (depth 0.0) and every
-     * Less fragment is rejected (the depth_d32f_overlap 0/4096 symptom). */
+    /* W12-NM2 + W13-NM1: the plane itself must be filled. G2 runs the DB with HTILE off; without the fill
+     * the plane keeps its zero-fill (depth 0.0) and every Less fragment is rejected. */
     CHECK(r.m.fill_calls == 1 && r.m.last_fill_buf == T_NATIVE_DEPTH &&
           r.m.last_fill_elem == 4u && r.m.last_fill_pattern == test_f32(0.5f) &&
           r.m.last_fill_bytes == 64ull * 64ull * 4ull && r.m.last_fill_offset == 0ull,
@@ -3815,7 +3831,7 @@ static void test_p10_3b_clear_actions(void)
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 
-    /* Stencil LOAD_CLEAR fills the S8 plane with the clear byte (elem 1). */
+    /* Stencil LOAD_CLEAR fills the S8 plane with the clear byte (elem 1), clear bits stay 0. */
     {
         test_rig rs;
         scene_opts so;
@@ -3828,6 +3844,10 @@ static void test_p10_3b_clear_actions(void)
         const int rcs = nvmtl_g2_runtime_encode_and_submit(rs.cap, &rs.io, &rs.res);
         if (rcs != 0) fprintf(stderr, "stencil clear failed: %s\n", nvmtl_g2_runtime_last_error());
         CHECK(rcs == 0 && rs.m.submit_calls == 1, "G2 stencil LOAD_CLEAR pass encodes/submits");
+        CHECK(test_ib_find_reg(rs.m.last_ib, rs.m.last_ib_dwords, 0u,
+                               NVMTL_R_028000_DB_RENDER_CONTROL, &v) == 0 &&
+              v == NVMTL_G2_DB_RENDER_CONTROL_HTILE_OFF,
+              "stencil LOAD_CLEAR keeps DB_RENDER_CONTROL in normal-render mode (0x60)");
         /* The rig's D32F_S8 fill sets clear_stencil = 0, so pattern 0 with elem 1 and the S8 span. */
         CHECK(rs.m.fill_calls == 1 && rs.m.last_fill_buf == (void *)(uintptr_t)0x55555556u &&
               rs.m.last_fill_elem == 1u && rs.m.last_fill_pattern == 0u &&
@@ -3854,6 +3874,49 @@ static void test_p10_3b_clear_actions(void)
               "depth LOAD_CLEAR without a fill bridge fails closed");
         nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
         rig_destroy(&rn);
+    }
+
+    /* Wave 13 W13-NM1: a Clear load action with no host-mapped Z plane must fail closed instead of
+     * silently skipping the fill and drawing against the allocator's zero-fill. */
+    {
+        test_rig rz;
+        scene_opts zo;
+        rig_init(&rz);
+        scene_opts_defaults(&zo);
+        zo.depth_mode = 1;
+        zo.depth_load_clear = 1;
+        zo.depth_no_native = 1;
+        rig_build_scene(&rz, &zo);
+        rig_install_hook(&rz);
+        nvmtl_g2_runtime_stats_reset();
+        const int rcz = nvmtl_g2_runtime_encode_and_submit(rz.cap, &rz.io, &rz.res);
+        CHECK(rcz != 0 && rz.m.submit_calls == 0 && rz.m.fill_calls == 0,
+              "depth LOAD_CLEAR without a host-mapped Z plane fails closed");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
+                          "depth LOAD_CLEAR without native plane => UNSUPPORTED_CLEAR");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rz);
+    }
+
+    /* Same fail-closed rule for a stencil Clear without a host-mapped S8 plane. */
+    {
+        test_rig rs2;
+        scene_opts so2;
+        rig_init(&rs2);
+        scene_opts_defaults(&so2);
+        so2.depth_mode = 2;
+        so2.depth_stencil_load_clear = 1;
+        so2.depth_no_native = 1;
+        rig_build_scene(&rs2, &so2);
+        rig_install_hook(&rs2);
+        nvmtl_g2_runtime_stats_reset();
+        const int rcs2 = nvmtl_g2_runtime_encode_and_submit(rs2.cap, &rs2.io, &rs2.res);
+        CHECK(rcs2 != 0 && rs2.m.submit_calls == 0 && rs2.m.fill_calls == 0,
+              "stencil LOAD_CLEAR without a host-mapped S8 plane fails closed");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
+                          "stencil LOAD_CLEAR without native plane => UNSUPPORTED_CLEAR");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rs2);
     }
 }
 
@@ -5035,6 +5098,390 @@ static void test_w11_diagnostic_logging_and_errors(void)
     g2_test_env_restore(&env_log);
 }
 
+/* ---- Wave 13 W13-NM1: Full multi-draw G2 depth/stencil scene regressions ---------------------------------------- */
+
+/* Collect every context-register write of `reg` in emission order (including multi-register packets). */
+static uint32_t test_ib_collect_ctx_reg(const uint32_t *ib, size_t ndw, uint32_t reg, uint32_t *out, uint32_t max)
+{
+    uint32_t n = 0u;
+    size_t pos = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (payload > ndw - pos - 1u) break;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && payload >= 2u) {
+            const uint32_t base = NVMTL_GFX11_CONTEXT_REG_BASE + (ib[pos + 1u] & 0xFFFFu) * 4u;
+            for (uint32_t i = 0u; i < payload - 1u; i++) {
+                if (base + i * 4u == reg && n < max) out[n++] = ib[pos + 2u + i];
+            }
+        }
+        pos += 1u + (size_t)payload;
+    }
+    return n;
+}
+
+static void test_w13_add_draw(nvmtl_g2_runtime_capture *cap)
+{
+    nvmtl_g2_runtime_draw_desc dd;
+    memset(&dd, 0, sizeof dd);
+    dd.mtl_prim_type = NVMTL_G2_MTL_PRIM_TRIANGLE;
+    dd.mtl_index_type = NVMTL_G2_MTL_INDEX_UINT16;
+    dd.instance_count = 1u;
+    dd.vertex_count = 6u;
+    nvmtl_g2_runtime_capture_record_draw(cap, &dd);
+}
+
+static void test_w13_ds_defaults(nvmtl_g2_runtime_depth_stencil *ds)
+{
+    memset(ds, 0, sizeof *ds);
+    ds->depth_compare_function = NVMTL_G2_MTL_CMP_ALWAYS;
+    ds->front_compare = NVMTL_G2_MTL_CMP_ALWAYS;
+    ds->back_compare = NVMTL_G2_MTL_CMP_ALWAYS;
+    ds->front_read_mask = 0xFFu;
+    ds->front_write_mask = 0xFFu;
+    ds->back_read_mask = 0xFFu;
+    ds->back_write_mask = 0xFFu;
+}
+
+static void test_w13_common_pass_setup(nvmtl_g2_runtime_capture *cap, uint32_t n_color, int has_stencil)
+{
+    nvmtl_g2_runtime_capture_set_pass_info(cap, n_color, 1, has_stencil, 0, 64u, 64u, 1u, 0, 0);
+    for (uint32_t i = 0u; i < n_color; i++) {
+        nvmtl_g2_runtime_color_attachment ca;
+        const uint64_t va = (i == 0u) ? T_RT0_VA : T_RT1_VA;
+        const uint64_t va_a = (i == 0u) ? T_RT0_VA_A : (T_RT0_VA_A + 0x40000ull);
+        fill_color_att(&ca, va, va_a, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, 64u, 64u, 256u);
+        nvmtl_g2_runtime_capture_set_color_attachment(cap, i, &ca);
+    }
+    nvmtl_g2_viewport_t vp = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+    nvmtl_g2_scissor_t sc = { 0u, 0u, 64u, 64u };
+    nvmtl_g2_runtime_capture_set_viewport(cap, &vp);
+    nvmtl_g2_runtime_capture_set_scissor(cap, &sc);
+    nvmtl_g2_runtime_capture_set_cull_mode(cap, NVMTL_G2_MTL_CULL_NONE);
+    nvmtl_g2_runtime_capture_set_front_facing_winding(cap, NVMTL_G2_MTL_WINDING_CCW);
+    nvmtl_g2_runtime_capture_set_vertex_buffer(cap, 0u, T_VBO_VA, T_VBO_VA_A, T_NATIVE_VB, 4096ull, 0ull, 48u);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(cap, 0u, T_FBO_VA, T_FBO_VA_A, T_NATIVE_FB, 256ull, 0ull);
+}
+
+static void test_wave13_g2_depth_stencil_scenes(void)
+{
+    /* Pin every GFX11 register offset used by the depth/stencil path against Mesa amdgfxregs.h (gfx11). */
+    CHECK(NVMTL_R_028000_DB_RENDER_CONTROL == 0x028000u &&
+          NVMTL_G2_R_028008_DB_DEPTH_VIEW == 0x028008u &&
+          NVMTL_R_02800C_DB_RENDER_OVERRIDE == 0x02800Cu &&
+          NVMTL_R_028010_DB_RENDER_OVERRIDE2 == 0x028010u &&
+          NVMTL_G2_R_028014_DB_HTILE_DATA_BASE == 0x028014u &&
+          NVMTL_G2_R_02801C_DB_DEPTH_SIZE_XY == 0x02801Cu &&
+          NVMTL_G2_R_028028_DB_STENCIL_CLEAR == 0x028028u &&
+          NVMTL_G2_R_02802C_DB_DEPTH_CLEAR == 0x02802Cu &&
+          NVMTL_R_028040_DB_Z_INFO == 0x028040u &&
+          NVMTL_R_028044_DB_STENCIL_INFO == 0x028044u &&
+          NVMTL_G2_R_028048_DB_Z_READ_BASE == 0x028048u &&
+          NVMTL_G2_R_02804C_DB_STENCIL_READ_BASE == 0x02804Cu &&
+          NVMTL_G2_R_028050_DB_Z_WRITE_BASE == 0x028050u &&
+          NVMTL_G2_R_028054_DB_STENCIL_WRITE_BASE == 0x028054u &&
+          NVMTL_G2_R_028068_DB_Z_READ_BASE_HI == 0x028068u &&
+          NVMTL_G2_R_02806C_DB_STENCIL_READ_BASE_HI == 0x02806Cu &&
+          NVMTL_G2_R_028070_DB_Z_WRITE_BASE_HI == 0x028070u &&
+          NVMTL_G2_R_028074_DB_STENCIL_WRITE_BASE_HI == 0x028074u &&
+          NVMTL_G2_R_028078_DB_HTILE_DATA_BASE_HI == 0x028078u &&
+          NVMTL_G2_R_028ABC_DB_HTILE_SURFACE == 0x028ABCu &&
+          NVMTL_R_028800_DB_DEPTH_CONTROL == 0x028800u &&
+          NVMTL_R_02880C_DB_SHADER_CONTROL == 0x02880Cu &&
+          NVMTL_R_02842C_DB_STENCIL_CONTROL == 0x02842Cu &&
+          NVMTL_G2_R_028430_DB_STENCILREFMASK == 0x028430u &&
+          NVMTL_G2_R_028434_DB_STENCILREFMASK_BF == 0x028434u &&
+          NVMTL_R_028810_PA_CL_CLIP_CNTL == 0x028810u &&
+          NVMTL_R_028814_PA_SU_SC_MODE_CNTL == 0x028814u &&
+          NVMTL_R_028818_PA_CL_VTE_CNTL == 0x028818u &&
+          NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0 == 0x0282D0u &&
+          NVMTL_R_0282D4_PA_SC_VPORT_ZMAX_0 == 0x0282D4u &&
+          NVMTL_R_02843C_PA_CL_VPORT_XSCALE == 0x02843Cu &&
+          NVMTL_R_02844C_PA_CL_VPORT_ZSCALE == 0x02844Cu &&
+          NVMTL_R_028450_PA_CL_VPORT_ZOFFSET == 0x028450u &&
+          NVMTL_R_028A48_PA_SC_MODE_CNTL_0 == 0x028A48u &&
+          NVMTL_R_028710_SPI_SHADER_Z_FORMAT == 0x028710u,
+          "W13 GFX11 DB/PA register offsets match Mesa amdgfxregs.h (gfx11)");
+
+    /* ---- Scene A: depth_d32f_overlap (3 draws, D32F clear=1.0, Less + write) -------------------------------- */
+    {
+        test_rig r;
+        uint32_t v = 0u, seq[8];
+        nvmtl_g2_runtime_depth_stencil ds;
+
+        rig_init(&r);
+        configure_active();
+        r.cap = nvmtl_g2_runtime_capture_create();
+        CHECK(r.cap != NULL, "W13 depth scene capture allocates");
+        test_w13_common_pass_setup(r.cap, 1u, 0);
+
+        nvmtl_g2_runtime_depth_attachment da;
+        fill_depth_att(&da, 1, 64u, 64u);
+        da.z_native_buf_size = 65536ull; /* 64x64 D32F SW_64KB_Z_X backing (128x128x4) */
+        da.load_action = NVMTL_G2_MTL_LOAD_CLEAR;
+        da.clear_depth = 1.0f;
+        nvmtl_g2_runtime_capture_set_depth_attachment(r.cap, &da);
+
+        nvmtl_g2_runtime_pipeline pd;
+        memset(&pd, 0, sizeof pd);
+        pd.color_attachment_count = 1u;
+        pd.sample_count = 1u;
+        pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        pd.color_write_mask[0] = 0xFu;
+        nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air");
+
+        test_w13_ds_defaults(&ds);
+        ds.depth_compare_function = NVMTL_G2_MTL_CMP_LESS;
+        ds.depth_write_enable = 1u;
+        nvmtl_g2_runtime_capture_set_depth_stencil(r.cap, &ds);
+        test_w13_add_draw(r.cap);
+        test_w13_add_draw(r.cap);
+        test_w13_add_draw(r.cap);
+        nvmtl_g2_runtime_capture_end(r.cap);
+        rig_fill_io(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "W13 depth scene failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 3u &&
+              r.res.depth_stencil_draws == 3u && r.res.clear_emitted == 1u,
+              "W13 depth_d32f_overlap: 3-draw D32F clear pass encodes and submits");
+
+        /* The host Z fill must run and the DB must stay in normal-render mode (clear bits 0). */
+        CHECK(r.m.fill_calls == 1 && r.m.last_fill_buf == T_NATIVE_DEPTH &&
+              r.m.last_fill_bytes == 65536ull && r.m.last_fill_elem == 4u &&
+              r.m.last_fill_pattern == test_f32(1.0f) && r.m.last_fill_offset == 0ull,
+              "W13 depth_d32f_overlap: Z plane filled with clearDepth=1.0 over the full 64 KiB backing");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                               NVMTL_R_028000_DB_RENDER_CONTROL, &v) == 0 &&
+              v == NVMTL_G2_DB_RENDER_CONTROL_HTILE_OFF && v == 0x60u &&
+              (v & (NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(1u) |
+                    NVMTL_G2_S_028000_STENCIL_CLEAR_ENABLE(1u))) == 0u,
+              "W13 depth_d32f_overlap: DB_RENDER_CONTROL=0x60 (DEPTH_CLEAR_ENABLE=0, normal Z test)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028040_DB_Z_INFO, &v) == 0 &&
+              v == 0x00100183u,
+              "W13 depth_d32f_overlap: DB_Z_INFO=0x00100183 (Z_32_FLOAT, SW_64KB_Z_X=24, ITERATE_256)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028044_DB_STENCIL_INFO, &v) == 0 &&
+              v == 0x00100000u,
+              "W13 depth_d32f_overlap: DB_STENCIL_INFO=0x00100000 (INVALID, HTILE off => TILE_STENCIL_DISABLE=0)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028048_DB_Z_READ_BASE, &v) == 0 &&
+              v == (uint32_t)(T_D32F_VA >> 8), "W13 depth_d32f_overlap: DB_Z_READ_BASE");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028050_DB_Z_WRITE_BASE, &v) == 0 &&
+              v == (uint32_t)(T_D32F_VA >> 8), "W13 depth_d32f_overlap: DB_Z_WRITE_BASE");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028068_DB_Z_READ_BASE_HI, &v) == 0 &&
+              v == NVMTL_G2_S_028068_BASE_HI(0x80u) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028070_DB_Z_WRITE_BASE_HI, &v) == 0 &&
+              v == NVMTL_G2_S_028068_BASE_HI(0x80u),
+              "W13 depth_d32f_overlap: DB_Z_*_BASE_HI = VA[47:40]");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_02801C_DB_DEPTH_SIZE_XY, &v) == 0 &&
+              v == (NVMTL_G2_S_02801C_X_MAX(63u) | NVMTL_G2_S_02801C_Y_MAX(63u)),
+              "W13 depth_d32f_overlap: DB_DEPTH_SIZE_XY = 63,63");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_02802C_DB_DEPTH_CLEAR, &v) == 0 &&
+              v == test_f32(1.0f), "W13 depth_d32f_overlap: DB_DEPTH_CLEAR = 1.0f");
+        /* [0] = cold-state preamble disable, [1] = pass depth state. */
+        CHECK(test_ib_collect_ctx_reg(r.m.last_ib, r.m.last_ib_dwords,
+                                      NVMTL_R_028800_DB_DEPTH_CONTROL, seq, 8u) == 2u &&
+              seq[0] == 0x00000000u &&
+              seq[1] == (NVMTL_G2_S_028800_Z_ENABLE(1u) | NVMTL_G2_S_028800_Z_WRITE_ENABLE(1u) |
+                         NVMTL_G2_S_028800_ZFUNC(1u)) && seq[1] == 0x16u,
+              "W13 depth_d32f_overlap: DB_DEPTH_CONTROL=0x16 (Z_ENABLE, Z_WRITE, ZFUNC=LESS)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02842C_DB_STENCIL_CONTROL, &v) == 0 &&
+              v == 0u, "W13 depth_d32f_overlap: DB_STENCIL_CONTROL=0 (stencil disabled)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, &v) == 0 &&
+              v == NVMTL_EXT_PA_SC_MODE_CNTL_0_1X && v == 0x22u,
+              "W13 depth_d32f_overlap: PA_SC_MODE_CNTL_0=0x22 (ALT_RBS | VPORT_SCISSOR)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02844C_PA_CL_VPORT_ZSCALE, &v) == 0 &&
+              v == test_f32(1.0f) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028450_PA_CL_VPORT_ZOFFSET, &v) == 0 &&
+              v == test_f32(0.0f) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_0282D0_PA_SC_VPORT_ZMIN_0, &v) == 0 &&
+              v == test_f32(0.0f) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_0282D4_PA_SC_VPORT_ZMAX_0, &v) == 0 &&
+              v == test_f32(1.0f),
+              "W13 depth_d32f_overlap: viewport Z transform [0,1] (ZSCALE=1, ZOFFSET=0, ZMIN=0, ZMAX=1)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028810_PA_CL_CLIP_CNTL, &v) == 0 &&
+              v == (NVMTL_G2_S_028810_DX_CLIP_SPACE_DEF(1u) |
+                    NVMTL_G2_S_028810_DX_LINEAR_ATTR_CLIP_ENA(1u)) && v == 0x01080000u,
+              "W13 depth_d32f_overlap: PA_CL_CLIP_CNTL DX [0,1] clip space, near/far clip enabled");
+        CHECK(test_ib_count_op(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) == 3u,
+              "W13 depth_d32f_overlap: 3 DRAW_INDEX_AUTO packets");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* ---- Scene B: stencil_mrt (2 MRT, D32F_S8 clear, bg / mask Replace / Equal test) ----------------------- */
+    {
+        test_rig r;
+        uint32_t v = 0u, seq[8];
+        nvmtl_g2_runtime_depth_stencil ds;
+
+        rig_init(&r);
+        configure_active();
+        r.mc.force_mrt2 = 1;
+        r.cap = nvmtl_g2_runtime_capture_create();
+        CHECK(r.cap != NULL, "W13 stencil scene capture allocates");
+        test_w13_common_pass_setup(r.cap, 2u, 1);
+
+        nvmtl_g2_runtime_depth_attachment da;
+        memset(&da, 0, sizeof da);
+        da.present = 1;
+        da.z_gpu_va = T_D32F_VA;
+        da.z_native_buf = T_NATIVE_DEPTH;
+        da.z_native_buf_va = T_D32F_VA;
+        da.z_native_buf_size = 65536ull;
+        da.stencil_gpu_va = T_S8_VA;
+        da.stencil_native_buf = (void *)(uintptr_t)0x55555556u;
+        da.stencil_native_buf_va = T_S8_VA;
+        da.stencil_native_buf_size = 65536ull;
+        da.stencil_separate = 1;
+        da.format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+        da.stencil_format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+        da.width = 64u;
+        da.height = 64u;
+        da.sample_count = 1u;
+        da.load_action = NVMTL_G2_MTL_LOAD_CLEAR;
+        da.store_action = NVMTL_G2_MTL_STORE_DONT_CARE;
+        da.stencil_load_action = NVMTL_G2_MTL_LOAD_CLEAR;
+        da.stencil_store_action = NVMTL_G2_MTL_STORE_DONT_CARE;
+        da.clear_depth = 1.0f;
+        da.clear_stencil = 0u;
+        nvmtl_g2_runtime_capture_set_depth_attachment(r.cap, &da);
+
+        nvmtl_g2_runtime_pipeline pd;
+        memset(&pd, 0, sizeof pd);
+        pd.color_attachment_count = 2u;
+        pd.sample_count = 1u;
+        pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        pd.color_pixel_format[1] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        pd.color_write_mask[0] = 0xFu;
+        pd.color_write_mask[1] = 0xFu;
+        nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air");
+
+        /* Draw 0: background (Always, no depth write, stencil off). */
+        test_w13_ds_defaults(&ds);
+        nvmtl_g2_runtime_capture_set_depth_stencil(r.cap, &ds);
+        test_w13_add_draw(r.cap);
+
+        /* Draw 1: stencil mask (Always, pass Replace, ref=1, read/write masks 0xFF). */
+        test_w13_ds_defaults(&ds);
+        ds.stencil_active = 1u;
+        ds.front_compare = NVMTL_G2_MTL_CMP_ALWAYS;
+        ds.back_compare = NVMTL_G2_MTL_CMP_ALWAYS;
+        ds.front_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.front_depth_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.front_pass = NVMTL_G2_MTL_STENCIL_REPLACE;
+        ds.back_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.back_depth_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.back_pass = NVMTL_G2_MTL_STENCIL_REPLACE;
+        ds.front_read_mask = 0xFFu;
+        ds.front_write_mask = 0xFFu;
+        ds.back_read_mask = 0xFFu;
+        ds.back_write_mask = 0xFFu;
+        nvmtl_g2_runtime_capture_set_depth_stencil(r.cap, &ds);
+        nvmtl_g2_runtime_capture_set_stencil_reference(r.cap, 1u, 1u);
+        test_w13_add_draw(r.cap);
+
+        /* Draw 2: masked test (Equal ref=1, Keep, write mask 0). */
+        test_w13_ds_defaults(&ds);
+        ds.stencil_active = 1u;
+        ds.front_compare = NVMTL_G2_MTL_CMP_EQUAL;
+        ds.back_compare = NVMTL_G2_MTL_CMP_EQUAL;
+        ds.front_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.front_depth_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.front_pass = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.back_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.back_depth_fail = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.back_pass = NVMTL_G2_MTL_STENCIL_KEEP;
+        ds.front_read_mask = 0xFFu;
+        ds.front_write_mask = 0x00u;
+        ds.back_read_mask = 0xFFu;
+        ds.back_write_mask = 0x00u;
+        nvmtl_g2_runtime_capture_set_depth_stencil(r.cap, &ds);
+        nvmtl_g2_runtime_capture_set_stencil_reference(r.cap, 1u, 1u);
+        test_w13_add_draw(r.cap);
+        nvmtl_g2_runtime_capture_end(r.cap);
+        rig_fill_io(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "W13 stencil scene failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 3u &&
+              r.res.depth_stencil_draws == 3u && r.res.mrt_draws == 3u,
+              "W13 stencil_mrt: 3-draw MRT2 + split D32F_S8 clear pass encodes and submits");
+
+        /* Both planes are filled on the host: Z with 1.0f (4-byte), S8 with 0 (1-byte). */
+        CHECK(r.m.fill_calls == 2 &&
+              r.m.fill_buf_hist[0] == T_NATIVE_DEPTH && r.m.fill_elem_hist[0] == 4u &&
+              r.m.fill_pattern_hist[0] == test_f32(1.0f) && r.m.fill_bytes_hist[0] == 65536ull &&
+              r.m.fill_buf_hist[1] == (void *)(uintptr_t)0x55555556u && r.m.fill_elem_hist[1] == 1u &&
+              r.m.fill_pattern_hist[1] == 0u && r.m.fill_bytes_hist[1] == 65536ull,
+              "W13 stencil_mrt: Z plane filled with 1.0f and S8 plane filled with 0 over 64 KiB each");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                               NVMTL_R_028000_DB_RENDER_CONTROL, &v) == 0 &&
+              v == NVMTL_G2_DB_RENDER_CONTROL_HTILE_OFF && v == 0x60u,
+              "W13 stencil_mrt: DB_RENDER_CONTROL=0x60 (STENCIL_CLEAR_ENABLE=0, normal stencil test)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028040_DB_Z_INFO, &v) == 0 &&
+              v == 0x00100183u, "W13 stencil_mrt: DB_Z_INFO=0x00100183");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028044_DB_STENCIL_INFO, &v) == 0 &&
+              v == 0x00100181u &&
+              v == (NVMTL_G2_S_028044_FORMAT(NVMTL_G2_V_028044_STENCIL_8) |
+                    NVMTL_G2_S_028044_SW_MODE(NVMTL_G2_ADDR_SW_64KB_Z_X) |
+                    NVMTL_G2_S_028044_ITERATE_256(1u) | NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(0u)),
+              "W13 stencil_mrt: DB_STENCIL_INFO=0x00100181 (STENCIL_8, SW_64KB_Z_X=24, ITERATE_256, TILE_STENCIL_DISABLE=0)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028048_DB_Z_READ_BASE, &v) == 0 &&
+              v == (uint32_t)(T_D32F_VA >> 8) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_02804C_DB_STENCIL_READ_BASE, &v) == 0 &&
+              v == (uint32_t)(T_S8_VA >> 8) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028050_DB_Z_WRITE_BASE, &v) == 0 &&
+              v == (uint32_t)(T_D32F_VA >> 8) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028054_DB_STENCIL_WRITE_BASE, &v) == 0 &&
+              v == (uint32_t)(T_S8_VA >> 8),
+              "W13 stencil_mrt: distinct Z and S8 read/write bases");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028068_DB_Z_READ_BASE_HI, &v) == 0 &&
+              v == NVMTL_G2_S_028068_BASE_HI(0x80u) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_02806C_DB_STENCIL_READ_BASE_HI, &v) == 0 &&
+              v == NVMTL_G2_S_028068_BASE_HI(0x80u) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028070_DB_Z_WRITE_BASE_HI, &v) == 0 &&
+              v == NVMTL_G2_S_028068_BASE_HI(0x80u) &&
+              test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028074_DB_STENCIL_WRITE_BASE_HI, &v) == 0 &&
+              v == NVMTL_G2_S_028068_BASE_HI(0x80u),
+              "W13 stencil_mrt: Z and S8 *_BASE_HI = VA[47:40]");
+
+        /* Per-draw depth/stencil register sequence: pass-level (draw 0), draw 1 mask, draw 2 test. */
+        /* [0] = cold-state preamble disable, [1] = pass-level bg draw 0, [2] = draw 1 mask, [3] = draw 2 test. */
+        CHECK(test_ib_collect_ctx_reg(r.m.last_ib, r.m.last_ib_dwords,
+                                      NVMTL_R_028800_DB_DEPTH_CONTROL, seq, 8u) == 4u &&
+              seq[0] == 0x00000000u && seq[1] == 0x00000070u &&
+              seq[2] == 0x00700771u && seq[3] == 0x00200271u,
+              "W13 stencil_mrt: DB_DEPTH_CONTROL sequence bg(0x70) -> mask(0x700771, STENCILFUNC=ALWAYS) -> test(0x200271, STENCILFUNC=EQUAL)");
+        CHECK(test_ib_collect_ctx_reg(r.m.last_ib, r.m.last_ib_dwords,
+                                      NVMTL_R_02842C_DB_STENCIL_CONTROL, seq, 8u) == 4u &&
+              seq[0] == 0x00000000u && seq[1] == 0x00000000u &&
+              seq[2] == 0x00030030u && seq[3] == 0x00000000u,
+              "W13 stencil_mrt: DB_STENCIL_CONTROL sequence off -> mask(ZPASS=REPLACE_TEST=3 both faces) -> test(KEEP)");
+        CHECK(test_ib_collect_ctx_reg(r.m.last_ib, r.m.last_ib_dwords,
+                                      NVMTL_G2_R_028430_DB_STENCILREFMASK, seq, 8u) == 3u &&
+              seq[0] == 0x01ffff00u && seq[1] == 0x01ffff01u && seq[2] == 0x0100ff01u,
+              "W13 stencil_mrt: DB_STENCILREFMASK sequence ref0/0xFF/0xFF -> ref1/0xFF/0xFF -> ref1/0xFF/write0");
+        CHECK(test_ib_collect_ctx_reg(r.m.last_ib, r.m.last_ib_dwords,
+                                      NVMTL_G2_R_028434_DB_STENCILREFMASK_BF, seq, 8u) == 3u &&
+              seq[0] == 0x01ffff00u && seq[1] == 0x01ffff01u && seq[2] == 0x0100ff01u,
+              "W13 stencil_mrt: DB_STENCILREFMASK_BF matches front sequence");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, &v) == 0 &&
+              v == NVMTL_EXT_PA_SC_MODE_CNTL_0_1X,
+              "W13 stencil_mrt: PA_SC_MODE_CNTL_0=0x22");
+        CHECK(test_ib_count_op(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) == 3u,
+              "W13 stencil_mrt: 3 DRAW_INDEX_AUTO packets");
+
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -5063,6 +5510,7 @@ int main(void)
     test_p10_3b_texture_binding();
     test_p10_3b_msaa4x_resolve();
     test_p10_3b_clear_actions();
+    test_wave13_g2_depth_stencil_scenes();
     test_multi_pipeline_state_switch();
     test_multi_slot_buffers();
     test_vertex_descriptor_stage_in();

@@ -588,6 +588,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W13-NM2 windowed first-frame orderFront present attach classification, headless no-false-positive & thread-safety",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave13-nm1-g2-depth-stencil-deep-fix",
+            group="native-metal",
+            command=("make", "-j1", "test-wave13-nm1"),
+            description="W13-NM1 G2 depth/stencil deep fix: DB_RENDER_CONTROL normal-render mode, host plane clear, Mesa GFX11 register parity",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

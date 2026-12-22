@@ -204,11 +204,22 @@ extern "C" {
 /* DB_Z_READ/WRITE_BASE_HI & DB_STENCIL_READ/WRITE_BASE_HI (8-bit VA[47:40] = base_256b >> 32) */
 #define NVMTL_G2_S_028068_BASE_HI(x)              (((uint32_t)(x) & 0xFFu) << 0)
 
-/* DB_RENDER_CONTROL (R_028000, amdgfxregs.h:9408-9472) */
+/* DB_RENDER_CONTROL (R_028000, amdgfxregs.h:9408-9472)
+ *
+ * GFX11 hardware-clear-pass bits: DEPTH_CLEAR_ENABLE (bit 0) / STENCIL_CLEAR_ENABLE (bit 1) put the DB
+ * into its clear-pass mode (the mode radeonsi's fast-clear blitter uses for a single clear draw and
+ * clears immediately after, si_clear.c:1030/1073). They are NOT normal-render bits: leaving them set
+ * overrides the depth/stencil test and write path of every subsequent draw. Mesa RADV never sets them
+ * (radv_gfx11_emit_fb_ds_state emits only the compress-disable bits). G2 clears depth/stencil planes by
+ * filling the host-mapped VMID-B plane (nvmtl_render_io_fill_native), so the G2 emitter MUST keep these
+ * bits 0. The macros stay for register-level tests/audits. */
 #define NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(x)   (((uint32_t)(x) & 0x1u) << 0)
 #define NVMTL_G2_S_028000_STENCIL_CLEAR_ENABLE(x) (((uint32_t)(x) & 0x1u) << 1)
 #define NVMTL_G2_S_028000_STENCIL_COMPRESS_DISABLE(x) (((uint32_t)(x) & 0x1u) << 5)
 #define NVMTL_G2_S_028000_DEPTH_COMPRESS_DISABLE(x)   (((uint32_t)(x) & 0x1u) << 6)
+/* Exact value G2 programs for every active depth/stencil pass (HTILE off: compress disable only). */
+#define NVMTL_G2_DB_RENDER_CONTROL_HTILE_OFF \
+    (NVMTL_G2_S_028000_DEPTH_COMPRESS_DISABLE(1u) | NVMTL_G2_S_028000_STENCIL_COMPRESS_DISABLE(1u))
 
 /* DB_RENDER_OVERRIDE (R_02800C, amdgfxregs.h:9540-9620) */
 #define NVMTL_G2_S_02800C_FORCE_HIZ_ENABLE(x)     (((uint32_t)(x) & 0x3u) << 0)
@@ -516,13 +527,11 @@ typedef struct {
     uint32_t                height;           /* Must match color targets */
     uint32_t                z_sw_mode;        /* Must be 24 (SW_64KB_Z_X); 0 (linear) rejected on GFX11 */
     uint32_t                s_sw_mode;        /* Must be 24 (SW_64KB_Z_X); 0 (linear) rejected on GFX11 */
-    float                   clear_depth;      /* [0.0..1.0], programmed into DB_DEPTH_CLEAR */
-    uint8_t                 clear_stencil;    /* Programmed into DB_STENCIL_CLEAR */
+    float                   clear_depth;      /* [0.0..1.0], programmed into DB_DEPTH_CLEAR (documented; host fill clears) */
+    uint8_t                 clear_stencil;    /* Programmed into DB_STENCIL_CLEAR (documented; host fill clears) */
     int                     z_read_only;      /* DB_DEPTH_VIEW.Z_READ_ONLY */
     int                     stencil_read_only;/* DB_DEPTH_VIEW.STENCIL_READ_ONLY */
     uint32_t                sample_count;     /* 1 or 4 (0 = inherit pass->sample_count) */
-    int                     depth_clear_enable;   /* DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE (MTLLoadActionClear) */
-    int                     stencil_clear_enable; /* DB_RENDER_CONTROL.STENCIL_CLEAR_ENABLE (MTLLoadActionClear) */
 } nvmtl_g2_depth_target_t;
 
 typedef struct {

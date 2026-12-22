@@ -1940,10 +1940,7 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
         const uint64_t z_base_256b = dt->z_gpu_va >> 8;
         const uint64_t s_base_256b = has_stencil ? (dt->stencil_gpu_va >> 8) : 0ull;
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028000_DB_RENDER_CONTROL,
-                            NVMTL_G2_S_028000_DEPTH_COMPRESS_DISABLE(1u) |
-                            NVMTL_G2_S_028000_STENCIL_COMPRESS_DISABLE(1u) |
-                            NVMTL_G2_S_028000_DEPTH_CLEAR_ENABLE(dt->depth_clear_enable ? 1u : 0u) |
-                            NVMTL_G2_S_028000_STENCIL_CLEAR_ENABLE(dt->stencil_clear_enable ? 1u : 0u));
+                            NVMTL_G2_DB_RENDER_CONTROL_HTILE_OFF); /* Wave 13 W13-NM1: normal-render mode, never clear-pass */
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028008_DB_DEPTH_VIEW,
                             NVMTL_G2_S_028008_SLICE_START(0u) |
                             NVMTL_G2_S_028008_SLICE_MAX(0u) |
@@ -1972,9 +1969,10 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
                             NVMTL_G2_S_028044_FORMAT(db_s_fmt) |
                             NVMTL_G2_S_028044_SW_MODE(has_stencil ? dt->s_sw_mode : 0u) |
                             NVMTL_G2_S_028044_ITERATE_256(1u) |
-                            /* Parity with the emitter and Mesa radv_image_tile_stencil_disabled(): only a
-                             * depth-only surface may disable the stencil half of the HTILE block. */
-                            NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(has_stencil ? 0u : 1u));
+                            /* Wave 13 W13-NM1: Mesa ac_init_gfx9_ds_surface only sets TILE_STENCIL_DISABLE
+                             * inside `if (state->htile_enabled)`. G2 always runs HTILE off, so the bit is 0
+                             * for depth-only and stencil surfaces alike. */
+                            NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(0u));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028048_DB_Z_READ_BASE, (uint32_t)(z_base_256b & 0xFFFFFFFFull));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_02804C_DB_STENCIL_READ_BASE, (uint32_t)(s_base_256b & 0xFFFFFFFFull));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028050_DB_Z_WRITE_BASE, (uint32_t)(z_base_256b & 0xFFFFFFFFull));
@@ -2002,6 +2000,9 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, NVMTL_EXT_SAMPLE_LOCS_4X);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0, NVMTL_EXT_CENTROID_PRIORITY_4X);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1, NVMTL_EXT_CENTROID_PRIORITY_4X);
+    } else {
+        /* Wave 13 W13-NM1: 1x RADV parity: ALTERNATE_RBS_PER_TILE | VPORT_SCISSOR_ENABLE (0x22). */
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, NVMTL_EXT_PA_SC_MODE_CNTL_0_1X);
     }
     return (rc == 0) ? 0 : -1;
 }
@@ -3440,23 +3441,26 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         if (da->load_action == NVMTL_G2_MTL_LOAD_CLEAR || da->stencil_load_action == NVMTL_G2_MTL_LOAD_CLEAR)
             need_any_clear = 1;
 
-        /* Wave 12 W12-NM2: honour MTLLoadActionClear on the depth/stencil plane itself.
+        /* Wave 12 W12-NM2 + Wave 13 W13-NM1: honour MTLLoadActionClear by filling the host-mapped
+         * VMID-B depth/stencil plane itself.
          *
          * G2 programs the DB with HTILE off (DB_HTILE_SURFACE=0, DB_HTILE_DATA_BASE=0, and
-         * DB_Z_INFO.TILE_SURFACE_ENABLE=0), so DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE
-         * have nothing to clear: on GFX11 those bits act on HiZ/HTILE metadata, not on the plane. RADV never
-         * depends on them either -- radv_fast_clear_depth() writes HTILE metadata and
-         * emit_depthstencil_clear() runs a fullscreen meta shader. With neither, a cleared depth attachment
-         * keeps whatever the backing held.
+         * DB_Z_INFO.TILE_SURFACE_ENABLE=0), so it cannot use the DB hardware clear path. Crucially,
+         * DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE must NOT be set to request a
+         * clear: on GFX11 those bits switch the DB into its clear-pass mode and override the normal
+         * depth/stencil test and write path of every draw in the pass (the live Gate 5b failure).
+         * Mesa RADV never sets them; radeonsi only sets them around a single blitter clear draw
+         * (si_clear.c:1030/1073). The plane is cleared here, before submission, instead.
          *
-         * That backing is zero-filled (nvmtl_vk_native_buf_create_g2_surface: memset(host, 0, size)), i.e.
-         * depth 0.0, while Metal asked for clearDepth (1.0 in the probe) and the pipeline tests Less. Every
-         * fragment then compares z < 0.0 and is rejected, which is exactly the depth_d32f_overlap symptom
-         * (0/4096, all pixels still the cleared 0,0,0,0 -- neither quad drew).
-         *
-         * Fill the plane here instead. A cleared plane holds one repeated element, so the write is invariant
-         * under the SW_64KB_Z_X element permutation and needs no tiling maths. */
-        if (da->load_action == NVMTL_G2_MTL_LOAD_CLEAR && da->z_native_buf) {
+         * A cleared plane holds one repeated element, so the write is invariant under the
+         * SW_64KB_Z_X element permutation and needs no tiling maths. A Clear action without a
+         * host-mapped plane or without the fill bridge MUST fail closed -- silently skipping the
+         * fill would draw against the allocator's zero-fill (depth 0.0 -> every Less fragment
+         * rejected; stencil 0 vs a non-zero reference -> every Equal fragment rejected). */
+        if (da->load_action == NVMTL_G2_MTL_LOAD_CLEAR) {
+            if (!da->z_native_buf)
+                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
+                                  "depth clear requires a host-mapped native VMID-B Z plane");
             if (!io->fill_native)
                 return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
                                   "depth clear requires the host plane-fill bridge (no GPU depth clear exists without HTILE)");
@@ -3469,7 +3473,10 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                                 4u, depth_bits) != 0)
                 return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR, "depth plane clear fill failed");
         }
-        if (da->stencil_load_action == NVMTL_G2_MTL_LOAD_CLEAR && da->stencil_native_buf) {
+        if (da->stencil_load_action == NVMTL_G2_MTL_LOAD_CLEAR) {
+            if (!da->stencil_native_buf)
+                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
+                                  "stencil clear requires a host-mapped native VMID-B S8 plane");
             if (!io->fill_native)
                 return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
                                   "stencil clear requires the host plane-fill bridge (no GPU stencil clear exists without HTILE)");
@@ -3490,8 +3497,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         pass.depth_target.z_read_only = da->z_read_only ? 1 : 0;
         pass.depth_target.stencil_read_only = (g2df == NVMTL_G2_DEPTH_FMT_D32F_S8 && da->stencil_read_only) ? 1 : 0;
         pass.depth_target.sample_count = sc;
-        pass.depth_target.depth_clear_enable = (da->load_action == NVMTL_G2_MTL_LOAD_CLEAR) ? 1 : 0;
-        pass.depth_target.stencil_clear_enable = (da->stencil_load_action == NVMTL_G2_MTL_LOAD_CLEAR) ? 1 : 0;
         if (n_att == 0u) {
             rt_w = da->width;
             rt_h = da->height;

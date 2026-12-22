@@ -12258,12 +12258,14 @@ static int nvmtl_render_io_register_isa(void *ctx, const uint32_t *isa, uint32_t
     return 0;
 }
 
-/* Wave 12 W12-NM2: fill a host-mapped native VMID-B BO with a repeated 32-bit pattern.
+/* Wave 12 W12-NM2 + Wave 13 W13-NM1: fill a host-mapped native VMID-B BO with a repeated pattern.
  *
- * Used for MTLLoadActionClear on a G2 depth/stencil attachment. G2 programs the DB with HTILE off, so
- * DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE cannot clear the plane (they act on HiZ/HTILE
- * metadata on GFX11) and RADV itself never relies on them. The G2 surface BOs are allocated CPU-mapped and
- * coherent (nvmtl_vk_native_buf_create_g2_surface), so the clear is a host fill of the mapping.
+ * Used for MTLLoadActionClear on a G2 depth/stencil attachment. G2 programs the DB with HTILE off, so the
+ * plane has to be cleared by writing it. DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE must NOT
+ * be used for this: on GFX11 those bits switch the DB into its clear-pass mode and override the normal
+ * depth/stencil test/write path of every draw (Mesa RADV never sets them; radeonsi enables them only around
+ * a single blitter clear draw and clears them immediately after). The G2 surface BOs are allocated
+ * CPU-mapped and coherent (nvmtl_vk_native_buf_create_g2_surface), so the clear is a host fill of the mapping.
  *
  * A cleared plane holds one repeated element, so writing the pattern across the whole span is invariant under
  * the SW_64KB_Z_X element permutation. The mapping is marked native-authoritative afterwards so the next
