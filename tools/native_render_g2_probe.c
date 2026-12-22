@@ -22,7 +22,7 @@
  *       3. `3d-mrt2-dual-target`: Simultaneous 2-RT MRT (MRT0 = vertex color,
  *          MRT1 = complementary (1-r, 1-g, 1-b, 1)), both BGRA8Unorm 256x256,
  *          CB_TARGET_MASK/CB_SHADER_MASK=0xFF, SPI_SHADER_COL_FORMAT=0x44.
- *       4. `3d-fallback-rejection`: Fail-closed gate rejecting MSAA 4x and
+ *       4. `3d-fallback-rejection`: Fail-closed gate rejecting MSAA 2x/4x and
  *          invalid SPI_PS_INPUT_ENA=0x0F00/0x1000 with 0 PM4 dwords emitted, and
  *          rejecting a merged PWS_ENABLE=1 + DATA_SEL=64BIT RELEASE_MEM packet
  *          in the strict CP validator.
@@ -1082,7 +1082,7 @@ static inline int nvmtl_g2_probe_run_fallback_checks(const nvmtl_g2_probe_vas *v
     }
 
     /* 1. Unsupported MSAA (2x) -> NVMTL_G2_REJECT_MSAA_UNSUPPORTED, 0 dwords.
-     * 4x is now supported by Wave 7C / P10-3b, so the fail-closed probe uses 2x. */
+     * Wave 14C fix #1: G2 is 1x-only, so 4x MSAA also fails closed (the probe keeps 2x here). */
     {
         nvmtl_g2_pass_desc_t p = base.pass;
         nvmtl_g2_status_t st = NVMTL_G2_OK;

@@ -121,7 +121,11 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn("MTLPixelFormatDepth24Unorm_Stencil8", src)
         self.assertIn("baseVertex:1 baseInstance:0", src)
         self.assertIn("same_command_buffer=1", src)
-        self.assertIn("resolve_mode=native_4x_sample_split", src)
+        self.assertIn("sample_count=4 msaa=4x", src)
+        self.assertIn("unsupported_msaa=1 fail_closed_to_radv=1", src)
+        self.assertIn("--scene", src)
+        self.assertIn("--skip-scene", src)
+        self.assertIn("probe_scene_filter", src)
         self.assertIn("g2_stage_in_vs(G2StageInVertex in [[stage_in]])", src)
         self.assertIn("float3 pos [[attribute(0)]]", src)
         self.assertIn("uchar4 color [[attribute(1)]]", src)
@@ -140,7 +144,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn("MTLVertexFormatUChar4", src)
         self.assertIn("MTLVertexStepFunctionPerVertex", src)
         self.assertIn("MTLBlendFactorOneMinusSourceAlpha", src)
-        self.assertIn("scenes=20 checks=21", src)
+        self.assertIn("summary: scenes=%d checks=%d", src)
         self.assertIn("NVMTL_RENDER_G2_LOG", src)
         self.assertIn("fragment float4 g2_textured_fs", src)
         self.assertIn("texture2d<float> tex [[texture(0)]]", src)
@@ -229,11 +233,11 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         # Live device creation only inside live_main(), reached after the explicit ack gate.
         device_expr = "id<MTLDevice> device = MTLCreateSystemDefaultDevice();"
         self.assertEqual(src.count(device_expr), 1)
-        live_def = src.index("static int live_main(void)")
+        live_def = src.index("static int live_main(const probe_scene_filter *filter)")
         device_call = src.index(device_expr)
         main_def = src.index("int main(int argc, char **argv)")
         ack_gate = src.index("if (!ack_live)")
-        main_live_call = src.index("return live_main();")
+        main_live_call = src.index("return live_main(&filter);")
         self.assertLess(live_def, device_call)
         self.assertLess(device_call, main_def)
         self.assertLess(main_def, ack_gate)
@@ -269,6 +273,67 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertNotIn("NVMTLDriver", linkage)
         self.assertNotIn("libnullarc_air_nir", linkage)
 
+    def test_scene_filter_offline(self):
+        def run(args):
+            return subprocess.run(
+                [str(self.binary)] + args,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=clean_env(),
+            )
+
+        # --scene comma-separated and repeated.
+        r = run(["--dry-run", "--scene", "vbo_triangle,instanced_draw"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("plan: scene=vbo_triangle", r.stdout)
+        self.assertIn("plan: scene=instanced_draw", r.stdout)
+        self.assertNotIn("plan: scene=msaa4x_resolve", r.stdout)
+        self.assertNotIn("plan: scene=textured_quad", r.stdout)
+        r = run(["--dry-run", "--scene", "vbo_triangle", "--scene=instanced_draw"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("plan: scene=vbo_triangle", r.stdout)
+        self.assertIn("plan: scene=instanced_draw", r.stdout)
+
+        # --skip-scene removes a scene; skip wins over include.
+        r = run(["--dry-run", "--skip-scene", "msaa4x_resolve"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("plan: scene=msaa4x_resolve", r.stdout)
+        self.assertIn("plan: scene=vbo_triangle", r.stdout)
+        self.assertIn("plan: scene=failclosed_msaa2x", r.stdout)
+        r = run(["--dry-run", "--scene", "vbo_triangle,instanced_draw",
+                 "--skip-scene", "instanced_draw"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("plan: scene=vbo_triangle", r.stdout)
+        self.assertNotIn("plan: scene=instanced_draw", r.stdout)
+
+        # indexed_quad selection emits both u16/u32 plan lines.
+        r = run(["--dry-run", "--scene", "indexed_quad"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("variant=u16", r.stdout)
+        self.assertIn("variant=u32", r.stdout)
+        self.assertNotIn("plan: scene=vbo_triangle", r.stdout)
+
+        # Unknown / empty / missing scene names fail with exit 2 before touching Metal.
+        for args, needle in (
+            (["--live", "--i-understand-live-gpu", "--scene", "bogus"], "unknown scene"),
+            (["--dry-run", "--skip-scene", "bogus"], "unknown scene"),
+            (["--dry-run", "--scene", "vbo_triangle,"], "empty or overlong"),
+            (["--dry-run", "--skip-scene", ""], "empty scene list"),
+            (["--dry-run", "--scene"], "requires a scene name"),
+            (["--live", "--i-understand-live-gpu", "--skip-scene"], "requires a scene name"),
+        ):
+            r = run(args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn(needle, r.stderr)
+            self.assertNotIn("MODE=live", r.stdout)
+            self.assertNotIn("gpu_calls=1", r.stdout)
+
+        # Offline --self-test covers the filter parser/selection logic.
+        r = run(["--self-test"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("state=ok", r.stdout)
+
     def test_offline_modes_never_touch_metal(self):
         for args, tokens in (
             (["--help"], ["--dry-run", "--self-test", "--validate-source", "--live",
@@ -301,7 +366,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "scene=multipass_rtt_same_cb", "pass1=offscreen_RGBA16Float",
                              "scene=failclosed_depth24s8", "unsupported_depth_format=1",
                              "scene=failclosed_msaa2x", "sample_count=2", "msaa=2x",
-                             "unsupported_msaa=1", "resolve_mode=native_4x_sample_split",
+                             "unsupported_msaa=1", "fail_closed_to_radv=1",
                              "iosurface=BGRA", "shadow_diff_target=nonzero_color0_va",
                              "air_nir_bridge=NVMTL_RENDER_G2_AIR_NIR=1",
                              "shadow_diff_log=shadow-diff[g2]:",

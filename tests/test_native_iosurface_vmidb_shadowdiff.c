@@ -645,12 +645,35 @@ static void test_g2_iosurface_color_attachment_and_shadow_override(void)
 
     /* Shadow-diff redirection needs a non-zero original VA; the resolved IOSurface satisfies it. */
     const uint64_t shadow_va = 0x0000001030000000ull;
-    CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap, shadow_va) == 0,
+    CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap, shadow_va, 16384ull) == 0,
           "G2IOSurface-backed color0 accepts shadow VA override");
     uint64_t va_after = 0ull;
     CHECK(nvmtl_g2_runtime_capture_color0_info(cap, NULL, NULL, NULL, NULL, NULL, &va_after, NULL) == 0 &&
               va_after == shadow_va,
           "G2 shadow override redirects resolved IOSurface VA");
+
+    /* Wave 14C fix #1: shadow span / undersized BO / 4x MSAA refusal. */
+    {
+        uint64_t span = 0ull;
+        CHECK(nvmtl_g2_runtime_capture_color0_shadow_span(cap, &span) == 0 && span == 16384ull,
+              "W14C G2 1x shadow span = pitch * height = 16384");
+        CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap, shadow_va, 16383ull) != 0,
+              "W14C G2 shadow override refuses undersized shadow BO");
+        nvmtl_g2_runtime_capture *cap_ms = nvmtl_g2_runtime_capture_create();
+        CHECK(cap_ms != NULL, "W14C G2 4x MSAA shadow capture created");
+        nvmtl_g2_runtime_capture_set_pass_info(cap_ms, 1u, 0, 0, 0, 64u, 64u, 1u, 0, 0);
+        nvmtl_g2_runtime_color_attachment ca4 = ca;
+        ca4.sample_count = 4u;
+        ca4.has_resolve = 1;
+        ca4.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+        nvmtl_g2_runtime_capture_set_color_attachment(cap_ms, 0u, &ca4);
+        uint64_t span4 = 7ull;
+        CHECK(nvmtl_g2_runtime_capture_color0_shadow_span(cap_ms, &span4) != 0 && span4 == 7ull,
+              "W14C G2 4x MSAA/resolve color0 has no shadow span");
+        CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap_ms, shadow_va, 65536ull) != 0,
+              "W14C G2 shadow override refuses 4x MSAA/resolve color0");
+        nvmtl_g2_runtime_capture_destroy(cap_ms);
+    }
 
     nvmtl_g2_runtime_capture_destroy(cap);
     nvmtl_iosurface_vmidb_stats st;
@@ -669,7 +692,7 @@ static void test_g2_iosurface_color_attachment_and_shadow_override(void)
           "G2 IOSurface color0 without import cache fails closed with zero VA");
     CHECK((nvmtl_g2_runtime_capture_ineligible_mask(cap2) & NVMTL_G2_FB_UNSUPPORTED_STATE) != 0u,
           "G2 IOSurface color0 without import cache is ineligible");
-    CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap2, shadow_va) != 0,
+    CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap2, shadow_va, 16384ull) != 0,
           "G2 shadow override refuses unresolved IOSurface color0");
     CHECK(nvmtl_g2_runtime_capture_iosurface_lease_count(cap2) == 0u,
           "failed IOSurface resolution pins zero leases");
@@ -727,12 +750,12 @@ static void test_g2_iosurface_color_attachment_and_shadow_override(void)
             CHECK(nvmtl_g2_runtime_capture_color0_info(cap4, NULL, NULL, NULL, &wfmt, NULL, &wva, NULL) == 0 &&
                       wfmt == w14_fmts[i] && wva == va,
                   "Wave 14 IOSurface color format resolves through VMID-B cache");
-            CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap4, wshadow) == 0,
+            CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap4, wshadow, 16384ull) == 0,
                   "Wave 14 IOSurface color format accepts shadow-diff[g2] VA override");
             CHECK(nvmtl_g2_runtime_capture_color0_info(cap4, NULL, NULL, NULL, NULL, NULL, &wva, NULL) == 0 &&
                       wva == wshadow,
                   "Wave 14 shadow-diff[g2] override redirects resolved color0 VA");
-            CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap4, va) == 0,
+            CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap4, va, 16384ull) == 0,
                   "Wave 14 shadow-diff[g2] override restored");
         }
     }
@@ -1142,11 +1165,11 @@ static void test_live_shadow_diff_coordinator(void)
     g2ca.width = 64u; g2ca.height = 64u; g2ca.pitch_bytes = 256u; g2ca.format = 80u; g2ca.sample_count = 1u;
     g2ca.gpu_va = 0ull;
     nvmtl_g2_runtime_capture_set_color_attachment(g2c, 0u, &g2ca);
-    CHECK(nvmtl_g2_runtime_capture_override_color0_va(g2c, 0x0000001030000000ull) != 0,
+    CHECK(nvmtl_g2_runtime_capture_override_color0_va(g2c, 0x0000001030000000ull, 16384ull) != 0,
           "G2 shadow override refuses pass without valid VMID-B VA");
     g2ca.gpu_va = 0x0000001010000000ull;
     nvmtl_g2_runtime_capture_set_color_attachment(g2c, 0u, &g2ca);
-    CHECK(nvmtl_g2_runtime_capture_override_color0_va(g2c, 0x0000001030000000ull) == 0,
+    CHECK(nvmtl_g2_runtime_capture_override_color0_va(g2c, 0x0000001030000000ull, 16384ull) == 0,
           "G2 shadow override redirects valid color0 VA onto isolated shadow BO");
     nvmtl_g2_runtime_capture_destroy(g2c);
 

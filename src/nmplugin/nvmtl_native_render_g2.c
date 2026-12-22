@@ -483,12 +483,17 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
         return e;
     }
 
-    /* 1. Unsupported pipeline stages (tessellation / GS / mesh) & MSAA (1x or 4x) */
+    /* 1. Unsupported pipeline stages (tessellation / GS / mesh) & MSAA.
+     * Wave 14C fix #1 (Item 254): GFX11 has no FMASK/CMASK, so MSAA color is stored in a tiled
+     * addrlib surface (SW_64KB_R_X/S_X/D_X or smaller tile swizzles) whose swizzle bits interleave
+     * the samples, and a resolve reads it through an SQ_RSRC_IMG_2D_MSAA T# (TYPE=14). G2 only
+     * models 1x SW_LINEAR 2D surfaces and has no addrlib MSAA pitch/slice/epitch geometry, so
+     * any sample_count != 1 fails closed to RADV (NVMTL_G2_REJECT_MSAA_UNSUPPORTED). */
     const uint32_t sample_count = (pass->sample_count == 0u) ? 1u : pass->sample_count;
-    if (sample_count != 1u && sample_count != 4u)
+    if (sample_count != 1u)
         e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
     e.sample_count = sample_count;
-    e.needs_msaa = (sample_count == 4u) ? 1 : 0;
+    e.needs_msaa = 0;
     if (pass->has_tessellation || pass->has_geometry_shader || pass->has_mesh_shader)
         e.reject_mask |= NVMTL_G2_REJECT_UNSUPPORTED_STAGE;
 
@@ -505,7 +510,7 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
             const nvmtl_g2_color_target_t *rt = &pass->color_targets[i];
             const uint32_t bpp = nvmtl_g2_color_format_bpp(rt->format);
             const uint32_t rt_sc = (rt->sample_count == 0u) ? sample_count : rt->sample_count;
-            if (rt_sc != sample_count || (rt_sc != 1u && rt_sc != 4u))
+            if (rt_sc != 1u || sample_count != 1u)
                 e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
             if (bpp == 0u) {
                 e.reject_mask |= NVMTL_G2_REJECT_COLOR_FORMAT;
@@ -537,30 +542,10 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
                 }
             }
             if (rt->has_resolve) {
+                /* Wave 14C fix #1: a native 4x -> 1x resolve requires the GFX11 tiled MSAA
+                 * surface geometry (SW_64KB_R_X + SQ_RSRC_IMG_2D_MSAA); fail closed. */
                 e.needs_resolve = 1;
-                if (i != 0u) {
-                    e.reject_mask |= NVMTL_G2_REJECT_RESOLVE; /* only RT0 resolve is supported */
-                } else if (sample_count != 4u) {
-                    e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
-                } else {
-                    const uint32_t rbpp = nvmtl_g2_color_format_bpp(rt->resolve_format);
-                    const uint64_t src_span = (uint64_t)rt->pitch_bytes * (uint64_t)rt->height * 4ull;
-                    const uint64_t dst_span = (uint64_t)rt->resolve_pitch_bytes * (uint64_t)rt->resolve_height;
-                    if (rbpp == 0u || rt->resolve_format != rt->format ||
-                        rt->resolve_width != rt->width || rt->resolve_height != rt->height ||
-                        !g2_is_valid_va(rt->resolve_gpu_va, NVMTL_GFX11_RT_BASE_ALIGN) ||
-                        (uint64_t)rt->resolve_pitch_bytes < (uint64_t)rt->resolve_width * (uint64_t)rbpp ||
-                        (rt->resolve_pitch_bytes & (NVMTL_GFX11_RT_PITCH_ALIGN - 1u)) != 0u ||
-                        (rt->resolve_pitch_bytes % rbpp) != 0u ||
-                        (rt->resolve_pitch_bytes / rbpp) == 0u ||
-                        (rt->resolve_pitch_bytes / rbpp) > NVMTL_GFX11_RT_MAX_DIM ||
-                        dst_span == 0ull || dst_span > UINT64_MAX - rt->resolve_gpu_va ||
-                        src_span > UINT64_MAX - rt->gpu_va ||
-                        (rt->resolve_gpu_va < rt->gpu_va + src_span &&
-                         rt->gpu_va < rt->resolve_gpu_va + dst_span)) {
-                        e.reject_mask |= NVMTL_G2_REJECT_RESOLVE;
-                    }
-                }
+                e.reject_mask |= NVMTL_G2_REJECT_RESOLVE;
             }
             e.active_mrt_mask |= (1u << i);
         }
@@ -599,10 +584,8 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
                                      dt->format == NVMTL_G2_DEPTH_FMT_D32F_S8);
             e.needs_stencil = has_stencil;
             const uint32_t dt_sc = (dt->sample_count == 0u) ? sample_count : dt->sample_count;
-            if (dt_sc != sample_count || (dt_sc != 1u && dt_sc != 4u))
+            if (dt_sc != 1u || sample_count != 1u)
                 e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED;
-            if (sample_count == 4u && dt->format != NVMTL_G2_DEPTH_FMT_D32F)
-                e.reject_mask |= NVMTL_G2_REJECT_MSAA_UNSUPPORTED; /* MSAA DB supports D32F only */
             if (!g2_is_valid_va(dt->z_gpu_va, NVMTL_G2_DEPTH_BASE_ALIGN) ||
                 dt->width == 0u || dt->height == 0u ||
                 dt->width > NVMTL_GFX11_RT_MAX_DIM || dt->height > NVMTL_GFX11_RT_MAX_DIM ||
@@ -863,44 +846,15 @@ static nvmtl_g2_status_t g2_emit_cold_state_preamble(nvmtl_gfx11_ib *ib, const n
 
     nvmtl_g2_status_t st;
 
-    /* Wave 13 W13-NM1: 1x PA_SC_MODE_CNTL_0 parity with RADV / the GFX11 MSAA ext encoder.
+    /* Wave 13 W13-NM1: 1x PA_SC_MODE_CNTL_0 parity with RADV.
      * The shared base preamble above sets only VPORT_SCISSOR_ENABLE (0x2); Mesa RADV sets
      * ALTERNATE_RBS_PER_TILE | VPORT_SCISSOR_ENABLE (0x22) for every gfx9+ 1x pass
      * (radv_cmd_buffer.c:13682-13713) and NVMTL_EXT_PA_SC_MODE_CNTL_0_1X is the same 0x22.
-     * The 4x branch below emits 0x23 (ALT_RBS | VPORT_SCISSOR | MSAA) via the ext encoder. */
-    if (pass->sample_count != 4u) {
-        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A48_PA_SC_MODE_CNTL_0,
-                                  NVMTL_EXT_PA_SC_MODE_CNTL_0_1X)) != NVMTL_G2_OK)
-            return st;
-    }
-
-    /* Wave 7C / P10-3b: 4x MSAA state via the verified nvmtl_pm4_gfx11_render_ext encoder.
-     * Emits PA_SC_MODE_CNTL_0, PA_SC_AA_CONFIG, DB_EQAA, DB_ALPHA_TO_MASK, standard Metal/D3D
-     * 4x sample locations + centroid priority, CB_COLOR0_ATTRIB/ATTRIB3, DB_Z_INFO/STENCIL_INFO. */
-    if (pass->sample_count == 4u) {
-        const uint32_t rt_w = (pass->color_target_count > 0u) ? pass->color_targets[0].width : pass->depth_target.width;
-        const uint32_t rt_h = (pass->color_target_count > 0u) ? pass->color_targets[0].height : pass->depth_target.height;
-        nvmtl_gfx11_ext_depth_desc ddesc;
-        memset(&ddesc, 0, sizeof ddesc);
-        const nvmtl_gfx11_ext_depth_desc *dp = NULL;
-        if (elig->needs_depth) {
-            ddesc.format = NVMTL_GFX11_DEPTH_FMT_D32_FLOAT;
-            ddesc.width = pass->depth_target.width;
-            ddesc.height = pass->depth_target.height;
-            ddesc.sample_count = 4u;
-            ddesc.sw_mode = pass->depth_target.z_sw_mode;
-            ddesc.z_gpu_va = pass->depth_target.z_gpu_va;
-            ddesc.clear_depth_bits = g2_f32_to_u32(pass->depth_target.clear_depth);
-            ddesc.z_read_only = pass->depth_target.z_read_only ? 1u : 0u;
-            dp = &ddesc;
-        }
-        nvmtl_gfx11_ext_msaa_state msaa;
-        nvmtl_gfx11_ext_status est = nvmtl_gfx11_ext_encode_msaa_state(rt_w, rt_h, 4u, dp, 0u, &msaa);
-        if (est != NVMTL_GFX11_EXT_OK) return NVMTL_G2_ERR_ARG;
-        est = nvmtl_gfx11_ext_emit_msaa_state(ib, &msaa);
-        if (est == NVMTL_GFX11_EXT_ERR_OVERFLOW) return NVMTL_G2_ERR_OVERFLOW;
-        if (est != NVMTL_GFX11_EXT_OK) return NVMTL_G2_ERR_ARG;
-    }
+     * Wave 14C fix #1: G2 is 1x-only (MSAA is rejected by nvmtl_g2_classify_pass), so the
+     * 4x MSAA state path is no longer emitted. */
+    if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A48_PA_SC_MODE_CNTL_0,
+                              NVMTL_EXT_PA_SC_MODE_CNTL_0_1X)) != NVMTL_G2_OK)
+        return st;
 
     /* GFX11 Graphics Scratch Ring safety programming (ac_cmdbuf_cp.c:388-391):
      * Always explicitly program SPI_TMPRING_SIZE + SPI_GFX_SCRATCH_BASE_LO/HI so a prior
@@ -1425,8 +1379,8 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
                                  NVMTL_S_028C70_BLEND_CLAMP(blend_clamp) |
                                  NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
                                  NVMTL_G2_S_028C70_ROUND_MODE(round_mode);
-        const uint32_t sample_log2 = (pass->sample_count == 4u) ? 2u : 0u;
-        const uint32_t cb_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(sample_log2) |
+        /* Wave 14C fix #1: G2 color targets are strictly 1x (NUM_FRAGMENTS=0). */
+        const uint32_t cb_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(0u) |
                                    NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(force_alpha1);
         const uint32_t cb_fdcc = 0u;
 
@@ -1478,14 +1432,12 @@ static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g
     const nvmtl_g2_depth_target_t *dt = &pass->depth_target;
     const nvmtl_g2_depth_stencil_state_t *ds = &pass->depth_stencil;
 
-    const uint32_t sample_log2 = (pass->sample_count == 4u) ? 2u : 0u;
+    const uint32_t sample_log2 = 0u; /* Wave 14C fix #1: G2 is 1x-only */
     if (!elig->needs_depth) {
-        /* Explicit disabled DB state (matches GFX11 color-only invariant).
-         * For 4x MSAA the null DB_Z_INFO keeps NUM_SAMPLES=2 (log2(4)) per GFX11 MSAA parity. */
-        const uint32_t null_z_info = sample_log2 ? NVMTL_G2_S_028040_NUM_SAMPLES(sample_log2) : 0u;
+        /* Explicit disabled DB state (matches GFX11 color-only invariant). */
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028000_DB_RENDER_CONTROL, 0u)) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02800C_DB_RENDER_OVERRIDE, 0u)) != NVMTL_G2_OK) return st;
-        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028040_DB_Z_INFO, null_z_info)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028040_DB_Z_INFO, 0u)) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028044_DB_STENCIL_INFO, 0u)) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028800_DB_DEPTH_CONTROL, 0u)) != NVMTL_G2_OK) return st;
         return g2_emit_ctx_reg(ib, NVMTL_R_02842C_DB_STENCIL_CONTROL, 0u);
@@ -2156,7 +2108,6 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
     int saw_es_pgm = 0, saw_ps_pgm = 0, saw_vgt_stages_ngg = 0, saw_ps_w32 = 0;
     int saw_vgt_prim = 0, saw_num_inst = 0;
     int sample_locs_bits = 0;
-    int sample_locs_4x_bits = 0;
     uint32_t msaa_state_sc = 0u;
     uint32_t cb_attrib_val[NVMTL_G2_MAX_COLOR_TARGETS] = { 0u, 0u, 0u, 0u };
     int saw_vs_param_export = 0;
@@ -2276,36 +2227,48 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                 } else if (r == NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL) {
                     if (!saw_draw && v == 0u) info->saw_vrs_override_1x1 = 1;
                 } else if (r == NVMTL_R_028A48_PA_SC_MODE_CNTL_0) {
-                    if (v == 0x23u) msaa_state_sc = 4u;
+                    if (v == 0x23u)
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "GFX11 4x MSAA SW_LINEAR CB unsupported; G2 requires 1x PA_SC_MODE_CNTL_0");
                     else if (v == 0x2u || v == 0x22u) msaa_state_sc = 1u;
                     else return g2_fail_val(info, (uint32_t)pos, "invalid PA_SC_MODE_CNTL_0 MSAA state");
                 } else if (r == NVMTL_R_028BE0_PA_SC_AA_CONFIG) {
-                    if (v == NVMTL_EXT_PA_SC_AA_CONFIG_4X) msaa_state_sc = 4u;
+                    if (v == NVMTL_EXT_PA_SC_AA_CONFIG_4X)
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "GFX11 4x MSAA PA_SC_AA_CONFIG unsupported on linear G2 CB");
                     else if (v == NVMTL_EXT_PA_SC_AA_CONFIG_1X) msaa_state_sc = 1u;
                     else return g2_fail_val(info, (uint32_t)pos, "invalid PA_SC_AA_CONFIG state");
                 } else if (r == NVMTL_R_028804_DB_EQAA) {
-                    if (v == NVMTL_EXT_DB_EQAA_4X) msaa_state_sc = 4u;
+                    if (v == NVMTL_EXT_DB_EQAA_4X)
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "GFX11 4x MSAA DB_EQAA unsupported on linear G2 CB");
                     else if (v == NVMTL_EXT_DB_EQAA_BASE) msaa_state_sc = 1u;
                     else return g2_fail_val(info, (uint32_t)pos, "invalid DB_EQAA state");
                 } else if (r == NVMTL_R_028B70_DB_ALPHA_TO_MASK) {
-                    if (v == NVMTL_EXT_DB_ALPHA_TO_MASK_4X) msaa_state_sc = 4u;
+                    if (v == NVMTL_EXT_DB_ALPHA_TO_MASK_4X)
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "GFX11 4x MSAA DB_ALPHA_TO_MASK unsupported on linear G2 CB");
                     else if (v == NVMTL_EXT_DB_ALPHA_TO_MASK_1X) msaa_state_sc = 1u;
                     else return g2_fail_val(info, (uint32_t)pos, "invalid DB_ALPHA_TO_MASK state");
                 } else if (r == NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0 || r == NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1) {
-                    if (v == NVMTL_EXT_CENTROID_PRIORITY_4X) msaa_state_sc = 4u;
+                    if (v == NVMTL_EXT_CENTROID_PRIORITY_4X)
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "GFX11 4x MSAA centroid priority unsupported on linear G2 CB");
                     else if (v == NVMTL_EXT_CENTROID_PRIORITY_1X) msaa_state_sc = 1u;
                     else return g2_fail_val(info, (uint32_t)pos, "invalid centroid priority state");
                 } else if (r == NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 ||
                            r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0 ||
                            r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0 ||
                            r == NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0) {
-                    /* Wave 14: track sample-location resets after a draw too so a 1x resolve continuation
-                     * pass following a 4x MSAA main pass is validated with its actual 1x sample state. */
+                    /* Wave 14C fix #1: G2 is 1x-only; any standard 4x sample-location pattern is
+                     * rejected fail-closed (a 4x SW_LINEAR CB is not a legal GFX11 MSAA surface). */
                     const int bit = (r == NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0) ? 1 :
                                     (r == NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0) ? 2 :
                                     (r == NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0) ? 4 : 8;
-                    if (v == 0u) { sample_locs_bits |= bit; sample_locs_4x_bits &= ~bit; }
-                    else if (v == NVMTL_EXT_SAMPLE_LOCS_4X) { sample_locs_4x_bits |= bit; sample_locs_bits &= ~bit; }
+                    if (v == 0u) sample_locs_bits |= bit;
+                    else if (v == NVMTL_EXT_SAMPLE_LOCS_4X)
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "GFX11 4x MSAA sample locations unsupported on linear G2 CB");
                 } else if (r == NVMTL_G2_R_0286E8_SPI_TMPRING_SIZE) {
                     info->saw_spi_tmpring_size = 1;
                     info->spi_tmpring_size_val = v;
@@ -2499,34 +2462,21 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
 
             if (!info->saw_vrs_override_1x1 || !info->saw_ge_vrs_rate_1x1)
                 return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x1 VRS cold-state reset before draw");
-            const int locs_1x = (sample_locs_bits == 0xF);
-            const int locs_4x = (sample_locs_4x_bits == 0xF);
-            if (!locs_1x && !locs_4x)
-                return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x/4x sample-loc state before draw");
-            const uint32_t draw_sc = locs_4x ? 4u : 1u;
-            if (msaa_state_sc != 0u && msaa_state_sc != draw_sc)
-                return g2_fail_val(info, (uint32_t)pos, "inconsistent GFX11 MSAA state vs sample locations");
-            if (draw_sc == 4u) {
-                for (uint32_t m = 0u; m < NVMTL_G2_MAX_COLOR_TARGETS; m++) {
-                    if ((info->cb_base_mask & (1u << m)) != 0u &&
-                        (cb_attrib_val[m] & 0x3u) != 2u)
-                        return g2_fail_val(info, (uint32_t)pos, "4x MSAA CB_COLORi_ATTRIB.NUM_FRAGMENTS != 2");
-                }
-                if ((info->db_z_info_val & NVMTL_G2_S_028040_NUM_SAMPLES(0x3u)) !=
-                    NVMTL_G2_S_028040_NUM_SAMPLES(2u))
-                    return g2_fail_val(info, (uint32_t)pos, "4x MSAA DB_Z_INFO.NUM_SAMPLES != 2");
-                info->saw_msaa_4x = 1;
-            } else {
-                for (uint32_t m = 0u; m < NVMTL_G2_MAX_COLOR_TARGETS; m++) {
-                    if ((info->cb_base_mask & (1u << m)) != 0u &&
-                        (cb_attrib_val[m] & 0x3u) != 0u)
-                        return g2_fail_val(info, (uint32_t)pos, "1x CB_COLORi_ATTRIB.NUM_FRAGMENTS != 0");
-                }
-                if ((info->db_z_info_val & NVMTL_G2_S_028040_NUM_SAMPLES(0x3u)) != 0u)
-                    return g2_fail_val(info, (uint32_t)pos, "1x DB_Z_INFO.NUM_SAMPLES != 0");
-                info->saw_msaa_1x_state = 1;
+            if (sample_locs_bits != 0xF)
+                return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x sample-loc reset before draw");
+            if (msaa_state_sc != 0u && msaa_state_sc != 1u)
+                return g2_fail_val(info, (uint32_t)pos, "inconsistent GFX11 1x MSAA state vs sample locations");
+            for (uint32_t m = 0u; m < NVMTL_G2_MAX_COLOR_TARGETS; m++) {
+                if ((info->cb_base_mask & (1u << m)) != 0u &&
+                    (cb_attrib_val[m] & 0x3u) != 0u)
+                    return g2_fail_val(info, (uint32_t)pos,
+                                       "GFX11 4x MSAA CB_COLORi_ATTRIB.NUM_FRAGMENTS != 0 unsupported; G2 requires 1x");
             }
-            info->sample_count = draw_sc;
+            if ((info->db_z_info_val & NVMTL_G2_S_028040_NUM_SAMPLES(0x3u)) != 0u)
+                return g2_fail_val(info, (uint32_t)pos,
+                                   "GFX11 4x MSAA DB_Z_INFO.NUM_SAMPLES != 0 unsupported; G2 requires 1x");
+            info->saw_msaa_1x_state = 1;
+            info->sample_count = 1u;
             /* Wave 10 W10-NM1: every draw must have a complete viewport/scissor state (possibly inherited). */
             if (vp_seen != 0xFFu)
                 return g2_fail_val(info, (uint32_t)pos, "draw emitted before complete viewport transform setup");
@@ -2670,7 +2620,7 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
         pos += 1u + (size_t)payload_dw;
     }
 
-    info->saw_sample_locs_reset = (sample_locs_bits == 0xF || sample_locs_4x_bits == 0xF) ? 1 : 0;
+    info->saw_sample_locs_reset = (sample_locs_bits == 0xF) ? 1 : 0;
     info->saw_eop_after_last_draw = saw_eop_after_last_draw;
     info->saw_acq_after_last_draw = saw_acq_after_eop;
     info->saw_fence_after_last_draw = saw_fence_after_last_draw;

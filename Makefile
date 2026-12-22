@@ -2980,7 +2980,6 @@ test-metal-native-render-g1-compositor-probe:
 $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
-        src/nmplugin/nvmtl_g2_resolve_air.h \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
         src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
@@ -3050,7 +3049,6 @@ test-wave10-air-nir-multibuf-fc: check-wave10-air-nir-multibuf-fc
 # `--live --i-understand-live-gpu` execution path (never invoked by `make test-native-render-g2*`).
 $(TEST_BIN_DIR)/test_native_render_g2: tests/test_native_render_g2.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
-        src/nmplugin/nvmtl_g2_resolve_air.h \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
@@ -3070,7 +3068,6 @@ $(TEST_BIN_DIR)/test_native_render_g2_probe: tests/test_native_render_g2_probe.c
 
 build/native_render_g2_probe: tools/native_render_g2_probe.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
-        src/nmplugin/nvmtl_g2_resolve_air.h \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
         src/nmplugin/nvmtl_pm4_phxn_c.h src/nmplugin/nvmtl_pm4_phxn_c.c \
@@ -3109,7 +3106,6 @@ $(TEST_BIN_DIR)/test_native_render_multipass: tests/test_native_render_multipass
         src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
-        src/nmplugin/nvmtl_g2_resolve_air.h \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
         src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
@@ -3701,7 +3697,6 @@ $(TEST_BIN_DIR)/test_native_iosurface_vmidb_shadowdiff: tests/test_native_iosurf
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
-        src/nmplugin/nvmtl_g2_resolve_air.h \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
         src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \

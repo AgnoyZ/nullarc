@@ -22,7 +22,6 @@
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_gfx11_render_ext.h"
-#include "nvmtl_g2_resolve_air.h"
 
 /* ---- Internal Helpers ------------------------------------------------------------------------------------------- */
 
@@ -502,9 +501,8 @@ int nvmtl_g2_runtime_validate_shader_invariants(uint32_t stage,
     return -1;
 }
 
-static int g2_rt_compile_graphics_air_impl(const char *air, uint32_t stage,
-                                           uint32_t max_textures, int allow_zero_buf_exports,
-                                           nvmtl_g1_runtime_compiled_shader *out)
+int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
+                                          nvmtl_g1_runtime_compiled_shader *out)
 {
     g2_rt_tls_compile_err[0] = '\0';
     (void)__atomic_fetch_add(&g2_rt_st_compile_attempts, 1ull, __ATOMIC_RELAXED);
@@ -552,8 +550,7 @@ static int g2_rt_compile_graphics_air_impl(const char *air, uint32_t stage,
             g2_rt_set_compile_err("VS textures/samplers unsupported");
             ok = 0;
         } else if (out->vs_param_exports > 0u && (out->user_sgprs < 2u * out->n_buffers + 4u ||
-                                                  (!allow_zero_buf_exports &&
-                                                   out->n_buffers == 0u && out->num_inputs == 0u))) {
+                                                  (out->n_buffers == 0u && out->num_inputs == 0u))) {
             g2_rt_set_compile_err("VS attr-ring SGPR budget invalid (user_sgprs=%u n_buf=%u inputs=%u)",
                                   out->user_sgprs, out->n_buffers, out->num_inputs);
             ok = 0;
@@ -563,11 +560,10 @@ static int g2_rt_compile_graphics_air_impl(const char *air, uint32_t stage,
         }
     } else if (ok) {
         if (out->has_textures) {
-            if (out->n_textures == 0u || out->n_textures > max_textures ||
-                out->n_samplers > max_textures || out->n_samplers > out->n_textures ||
+            if (out->n_textures != 1u || out->n_samplers > 1u ||
                 out->user_sgprs < 2u * out->n_buffers + 2u) {
-                g2_rt_set_compile_err("PS texture binding unsupported (n_tex=%u n_samp=%u n_buf=%u user_sgprs=%u max_tex=%u)",
-                                      out->n_textures, out->n_samplers, out->n_buffers, out->user_sgprs, max_textures);
+                g2_rt_set_compile_err("PS texture binding unsupported (n_tex=%u n_samp=%u n_buf=%u user_sgprs=%u)",
+                                      out->n_textures, out->n_samplers, out->n_buffers, out->user_sgprs);
                 ok = 0;
             }
         } else if (out->n_textures != 0u || out->n_samplers != 0u) {
@@ -611,23 +607,6 @@ static int g2_rt_compile_graphics_air_impl(const char *air, uint32_t stage,
         return -1;
     }
     return 0;
-}
-
-int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
-                                          nvmtl_g1_runtime_compiled_shader *out)
-{
-    return g2_rt_compile_graphics_air_impl(air, stage, 1u, 0, out);
-}
-
-/* Wave 14 W14-NM1: internal 4x MSAA resolve shader compile. Admits the built-in fullscreen NGG-VS
- * (0 buffers, 1 exported varying via the attribute ring) and the 4-sample-plane resolve PS (4 T#s,
- * 0 samplers). All other G2 ABI / GFX11 invariants stay enforced. */
-static int g2_rt_compile_resolve_air(const char *air, uint32_t stage,
-                                     nvmtl_g1_runtime_compiled_shader *out)
-{
-    if (stage == NULLARC_AIR_NIR_STAGE_VERTEX)
-        return g2_rt_compile_graphics_air_impl(air, stage, 0u, 1, out);
-    return g2_rt_compile_graphics_air_impl(air, stage, NVMTL_G2_MAX_FRAG_TEXTURES, 0, out);
 }
 
 /* ---- Per-Encoder Metal 3D Capture State ------------------------------------------------------------------------- */
@@ -1538,13 +1517,40 @@ int nvmtl_g2_runtime_capture_color0_info(const nvmtl_g2_runtime_capture *cap,
     return 0;
 }
 
+/* Wave 14C fix #1: size and eligibility of an isolated shadow-diff color0 BO. The shadow BO must
+ * cover every byte the native pass writes (pitch * height). MSAA / resolve targets are refused:
+ * the G2 shadow-diff path only models a 1x linear color0, and a 4x MSAA shadow BO sized for one
+ * plane would leave the remaining sample-plane VAs unmapped in VMID B (GPUVM fault -> ring hang). */
+int nvmtl_g2_runtime_capture_color0_shadow_span(const nvmtl_g2_runtime_capture *cap,
+                                                uint64_t *span_out)
+{
+    if (!cap || !span_out || !cap->has_color[0]) return -1;
+    const nvmtl_g2_runtime_color_attachment *ca = &cap->color[0];
+    if (ca->sample_count != 1u) return -1;
+    if (ca->has_resolve ||
+        ca->store_action == NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE ||
+        ca->store_action == NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE)
+        return -1;
+    if (ca->gpu_va == 0ull || ca->pitch_bytes == 0u || ca->height == 0u) return -1;
+    if ((uint64_t)ca->pitch_bytes > UINT64_MAX / (uint64_t)ca->height) return -1;
+    const uint64_t span = (uint64_t)ca->pitch_bytes * (uint64_t)ca->height;
+    if (span == 0ull) return -1;
+    *span_out = span;
+    return 0;
+}
+
 int nvmtl_g2_runtime_capture_override_color0_va(nvmtl_g2_runtime_capture *cap,
-                                                uint64_t shadow_gpu_va)
+                                                uint64_t shadow_gpu_va,
+                                                uint64_t shadow_bytes)
 {
     if (!cap || !cap->has_color[0]) return -1;
     if (shadow_gpu_va == 0ull || (shadow_gpu_va & 255ull) != 0ull) return -1;
-    /* Never bypass fail-closed checks: only redirect an already valid VMID-B target. */
-    if (cap->color[0].gpu_va == 0ull) return -1;
+    /* Never bypass fail-closed checks: only redirect an already valid VMID-B target, and only a
+     * 1x non-resolve color0 whose backing span fits inside the shadow BO (matches G1's
+     * shadow_bytes >= alloc_bytes contract). */
+    uint64_t need = 0ull;
+    if (nvmtl_g2_runtime_capture_color0_shadow_span(cap, &need) != 0) return -1;
+    if (shadow_bytes < need) return -1;
     cap->color[0].gpu_va = shadow_gpu_va;
     return 0;
 }
@@ -1921,8 +1927,8 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
                                  NVMTL_S_028C70_BLEND_CLAMP(blend_clamp) |
                                  NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
                                  NVMTL_G2_S_028C70_ROUND_MODE(round_mode);
-        const uint32_t sample_log2 = (pass->sample_count == 4u) ? 2u : 0u;
-        const uint32_t cb_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(sample_log2) |
+        /* Wave 14C fix #1: G2 runtime is 1x-only (NUM_FRAGMENTS=0). */
+        const uint32_t cb_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(0u) |
                                    NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(force_alpha1);
         const uint64_t base_256b = rt->gpu_va >> 8;
         const uint32_t cb_base = (uint32_t)(base_256b & 0xFFFFFFFFull);
@@ -1966,12 +1972,11 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
     const nvmtl_g2_depth_target_t *dt = &pass->depth_target;
     const int depth_active = (dt->format != NVMTL_G2_DEPTH_FMT_NONE);
     const int has_stencil = (dt->format == NVMTL_G2_DEPTH_FMT_D24S8 || dt->format == NVMTL_G2_DEPTH_FMT_D32F_S8);
-    const uint32_t pass_sample_log2 = (pass->sample_count == 4u) ? 2u : 0u;
+    const uint32_t pass_sample_log2 = 0u; /* Wave 14C fix #1: 1x only */
     if (!depth_active) {
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028000_DB_RENDER_CONTROL, 0u);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02800C_DB_RENDER_OVERRIDE, 0u);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028040_DB_Z_INFO,
-                            pass_sample_log2 ? NVMTL_G2_S_028040_NUM_SAMPLES(pass_sample_log2) : 0u);
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028040_DB_Z_INFO, 0u);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028044_DB_STENCIL_INFO, 0u);
     } else {
         uint32_t db_z_fmt = NVMTL_G2_V_028040_Z_INVALID;
@@ -2039,23 +2044,9 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
                             NVMTL_G2_S_028068_BASE_HI((uint32_t)(s_base_256b >> 32)));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028078_DB_HTILE_DATA_BASE_HI, 0u);
     }
-    if (pass->sample_count == 4u) {
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, NVMTL_EXT_PA_SC_MODE_CNTL_0_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BE0_PA_SC_AA_CONFIG, NVMTL_EXT_PA_SC_AA_CONFIG_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028804_DB_EQAA, NVMTL_EXT_DB_EQAA_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028B70_DB_ALPHA_TO_MASK, NVMTL_EXT_DB_ALPHA_TO_MASK_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, NVMTL_EXT_AA_MASK_ALL);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C3C_PA_SC_AA_MASK_X0Y1_X1Y1, NVMTL_EXT_AA_MASK_ALL);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BF8_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C08_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C18_PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028C28_PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, NVMTL_EXT_SAMPLE_LOCS_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD4_PA_SC_CENTROID_PRIORITY_0, NVMTL_EXT_CENTROID_PRIORITY_4X);
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028BD8_PA_SC_CENTROID_PRIORITY_1, NVMTL_EXT_CENTROID_PRIORITY_4X);
-    } else {
-        /* Wave 13 W13-NM1: 1x RADV parity: ALTERNATE_RBS_PER_TILE | VPORT_SCISSOR_ENABLE (0x22). */
-        rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, NVMTL_EXT_PA_SC_MODE_CNTL_0_1X);
-    }
+    /* Wave 13 W13-NM1: 1x RADV parity: ALTERNATE_RBS_PER_TILE | VPORT_SCISSOR_ENABLE (0x22).
+     * Wave 14C fix #1: G2 is 1x-only; 4x MSAA state is never emitted or accepted. */
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A48_PA_SC_MODE_CNTL_0, NVMTL_EXT_PA_SC_MODE_CNTL_0_1X);
     return (rc == 0) ? 0 : -1;
 }
 
@@ -2193,13 +2184,9 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
         return -1;
     }
     if (ps->has_textures) {
-        const uint32_t want_tex = pass->is_resolve_pass ? 4u : 1u;
-        if (pass->n_frag_textures != want_tex || ps->n_textures != want_tex ||
-            ps->n_samplers > (pass->is_resolve_pass ? 0u : 1u) ||
+        if (pass->n_frag_textures != 1u || ps->n_textures != 1u || ps->n_samplers > 1u ||
             ps->user_sgprs < 2u * ps->n_buffers + 2u) {
-            if (err) *err = pass->is_resolve_pass
-                ? "G2 resolve PS requires 4 textures, 0 samplers, and Set-0 user SGPRs"
-                : "G2 textured PS requires 1 texture, <=1 sampler, and Set-0 user SGPRs";
+            if (err) *err = "G2 textured PS requires 1 texture, <=1 sampler, and Set-0 user SGPRs";
             return -1;
         }
         if (!g2_rt_va_aligned(pass->set0_table_va, 64u) ||
@@ -2226,8 +2213,7 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
         return -1;
     }
     if (vs->vs_param_exports > 0u && (vs->user_sgprs < 2u * vs->n_buffers + 4u ||
-                                      (!pass->is_resolve_pass &&
-                                       vs->n_buffers == 0u && vs->num_inputs == 0u))) {
+                                      (vs->n_buffers == 0u && vs->num_inputs == 0u))) {
         if (err) *err = "VS attr-ring export requires buffer BDAs + 4 attr-ring user SGPRs";
         return -1;
     }
@@ -2362,8 +2348,8 @@ int nvmtl_g2_runtime_validate_ib_invariants_ex(const uint32_t *ib, size_t ndw,
         if (err) *err = "G2 runtime requires 1 or 2 color targets";
         return -1;
     }
-    if (pass->sample_count != 0u && pass->sample_count != 1u && pass->sample_count != 4u) {
-        if (err) *err = "G2 runtime supports only 1x or 4x MSAA sample_count";
+    if (pass->sample_count != 0u && pass->sample_count != 1u) {
+        if (err) *err = "G2 runtime supports only 1x (MSAA fails closed to RADV)";
         return -1;
     }
     for (uint32_t i = 0; i < pass->color_target_count; i++) {
@@ -2373,12 +2359,8 @@ int nvmtl_g2_runtime_validate_ib_invariants_ex(const uint32_t *ib, size_t ndw,
             return -1;
         }
         if (rt->has_resolve) {
-            if (pass->sample_count != 4u || rt->sample_count != 4u || rt->format != rt->resolve_format ||
-                rt->resolve_width != rt->width || rt->resolve_height != rt->height ||
-                !g2_rt_va_aligned(rt->resolve_gpu_va, NVMTL_GFX11_RT_BASE_ALIGN)) {
-                if (err) *err = "G2 resolve target metadata invalid";
-                return -1;
-            }
+            if (err) *err = "G2 resolve target unsupported (GFX11 tiled MSAA required)";
+            return -1;
         }
     }
     if (pass->depth_target.format != NVMTL_G2_DEPTH_FMT_NONE &&
@@ -2735,19 +2717,19 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
         layers != 1u || mips != 1u || dep != 1u)
         return 0;
 
-    /* Depth/stencil attachments: strictly D32F (1x/4x) and split D32F_S8 (1x Z + S8 planes) with GFX11
-     * DB SW_MODE=24 (SW_64KB_Z_X) and 64 KiB alignment. Depth16Unorm and Depth24Unorm_Stencil8 fail closed. */
+    /* Depth/stencil attachments: strictly 1x D32F and split D32F_S8 (1x Z + S8 planes) with GFX11
+     * DB SW_MODE=24 (SW_64KB_Z_X) and 64 KiB alignment. Depth16Unorm 1x is supported; 4x MSAA
+     * depth/color is refused (Wave 14C fix #1: GFX11 MSAA requires tiled addrlib surface geometry,
+     * which the linear G2 path cannot model; 4x MSAA fails closed to RADV). */
     if (mtl_pixel_format == NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT) {
-        if (!((mtl_tex_type == NVMTL_G2_MTL_TEX_TYPE_2D && sc == 1u) ||
-              (mtl_tex_type == NVMTL_G2_MTL_TEX_TYPE_2D_MULTISAMPLE && sc == 4u)))
+        if (!(mtl_tex_type == NVMTL_G2_MTL_TEX_TYPE_2D && sc == 1u))
             return 0;
         const uint64_t tw = g2_rt_align_up_u64((uint64_t)width, 128ull);
         const uint64_t th = g2_rt_align_up_u64((uint64_t)height, 128ull);
         if (tw == 0ull || th == 0ull || tw > UINT64_MAX / th) return 0;
         const uint64_t px = tw * th;
-        const uint64_t mul = 4ull * (uint64_t)sc;
-        if (px > UINT64_MAX / mul) return 0;
-        const uint64_t z_bytes = g2_rt_align_up_u64(px * mul, (uint64_t)NVMTL_G2_DEPTH_BASE_ALIGN);
+        if (px > UINT64_MAX / 4ull) return 0;
+        const uint64_t z_bytes = g2_rt_align_up_u64(px * 4ull, (uint64_t)NVMTL_G2_DEPTH_BASE_ALIGN);
         if (z_bytes == 0ull || z_bytes > NVMTL_G2_SURFACE_BACKING_MAX_BYTES) return 0;
         out->eligible = 1;
         out->is_depth = 1;
@@ -2807,32 +2789,9 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
         return 1;
     }
 
-    /* 4x MSAA color attachment backing (256B-aligned linear row pitch, 64 KiB-aligned total span). */
-    if (mtl_tex_type == NVMTL_G2_MTL_TEX_TYPE_2D_MULTISAMPLE && sc == 4u) {
-        const nvmtl_g2_color_format_t cf = g2_rt_map_color_format(mtl_pixel_format);
-        if (cf == NVMTL_G2_COLOR_FMT_NONE) return 0;
-        const uint32_t bpp = nvmtl_g2_color_format_bpp(cf);
-        if (bpp == 0u) return 0;
-        const uint64_t pitch = g2_rt_align_up_u64((uint64_t)width * (uint64_t)bpp,
-                                                  (uint64_t)NVMTL_GFX11_RT_PITCH_ALIGN);
-        if (pitch == 0ull || pitch > UINT32_MAX || (pitch % bpp) != 0ull ||
-            (pitch / bpp) == 0ull || (pitch / bpp) > NVMTL_GFX11_RT_MAX_DIM)
-            return 0;
-        if (pitch > UINT64_MAX / (uint64_t)height) return 0;
-        const uint64_t slice = pitch * (uint64_t)height;
-        if (slice > UINT64_MAX / 4ull) return 0;
-        const uint64_t total = g2_rt_align_up_u64(slice * 4ull, (uint64_t)NVMTL_G2_DEPTH_BASE_ALIGN);
-        if (total == 0ull || total > NVMTL_G2_SURFACE_BACKING_MAX_BYTES) return 0;
-        out->eligible = 1;
-        out->is_depth = 0;
-        out->has_stencil = 0;
-        out->align_bytes = NVMTL_G2_DEPTH_BASE_ALIGN;
-        out->sw_mode = NVMTL_G2_ADDR_SW_LINEAR;
-        out->pitch_bytes = (uint32_t)pitch;
-        out->primary_bytes = total;
-        out->secondary_bytes = 0ull;
-        return 1;
-    }
+    /* Wave 14C fix #1: 4x MSAA color backing is refused. GFX11 MSAA color is FMASK-free tiled
+     * (SW_64KB_R_X etc.) and sampled via SQ_RSRC_IMG_2D_MSAA; a linear sample-plane layout is
+     * not a valid GFX11 MSAA surface, so the whole 4x path fails closed to RADV. */
     return 0;
 }
 
@@ -3013,56 +2972,6 @@ static int g2_rt_emit_color_clear_prefix(const nvmtl_g2_runtime_submit_io *io,
         *fail_msg = vinfo.error_reason ? vinfo.error_reason : "color clear prefix invariant rejection";
         return -1;
     }
-    return 0;
-}
-
-/* Wave 14 W14-NM1: map a G2 color format to the matching GFX11 T# image format for MSAA sample-plane
- * texelFetch. Every G2 color format has an exact linear 2D T# format; sRGB descriptors decode to linear so
- * the resolve averages in linear space and the sRGB resolve target re-encodes on CB write. */
-static int g2_rt_map_tex_format(nvmtl_g2_color_format_t fmt, nvmtl_gfx11_tex_format *out)
-{
-    if (!out) return -1;
-    switch (fmt) {
-    case NVMTL_G2_COLOR_FMT_RGBA8_UNORM:  *out = NVMTL_GFX11_TEX_FMT_RGBA8_UNORM; return 0;
-    case NVMTL_G2_COLOR_FMT_BGRA8_UNORM:  *out = NVMTL_GFX11_TEX_FMT_BGRA8_UNORM; return 0;
-    case NVMTL_G2_COLOR_FMT_RGBA8_SRGB:   *out = NVMTL_GFX11_TEX_FMT_RGBA8_SRGB; return 0;
-    case NVMTL_G2_COLOR_FMT_BGRA8_SRGB:   *out = NVMTL_GFX11_TEX_FMT_BGRA8_SRGB; return 0;
-    case NVMTL_G2_COLOR_FMT_RGBA16_FLOAT: *out = NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT; return 0;
-    case NVMTL_G2_COLOR_FMT_RGBA32_FLOAT: *out = NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT; return 0;
-    case NVMTL_G2_COLOR_FMT_R8_UNORM:     *out = NVMTL_GFX11_TEX_FMT_R8_UNORM; return 0;
-    case NVMTL_G2_COLOR_FMT_RG8_UNORM:    *out = NVMTL_GFX11_TEX_FMT_RG8_UNORM; return 0;
-    default: return -1;
-    }
-}
-
-/* Encode one of the four linear sample-split 4x MSAA color planes as a 2D SW_LINEAR T# descriptor.
- * GFX11 linear MSAA color uses sample-split planes: sample s lives at base + s * pitch_bytes * height,
- * each plane a valid 2D linear image of width x height with the same row pitch. */
-static int g2_rt_build_msaa_plane_tdesc(const nvmtl_g2_color_target_t *src, uint32_t plane,
-                                        uint32_t out_t[8], uint64_t *plane_va_out)
-{
-    if (!src || !out_t || plane >= 4u) return -1;
-    const uint32_t bpp = nvmtl_g2_color_format_bpp(src->format);
-    nvmtl_gfx11_tex_format texfmt;
-    if (bpp == 0u || g2_rt_map_tex_format(src->format, &texfmt) != 0) return -1;
-    if (src->width == 0u || src->height == 0u || src->pitch_bytes == 0u) return -1;
-    if ((uint64_t)src->pitch_bytes > UINT64_MAX / (uint64_t)src->height) return -1;
-    const uint64_t plane_bytes = (uint64_t)src->pitch_bytes * (uint64_t)src->height;
-    if (plane_bytes > UINT64_MAX / 4ull) return -1;
-    const uint64_t span = plane_bytes * 4ull;
-    if (src->gpu_va > UINT64_MAX - span) return -1;
-    const uint64_t plane_va = src->gpu_va + (uint64_t)plane * plane_bytes;
-    if ((plane_va & (NVMTL_GFX11_TEX_VA_ALIGN - 1u)) != 0u) return -1;
-    nvmtl_gfx11_tex2d_linear_desc td;
-    memset(&td, 0, sizeof td);
-    td.gpu_va = plane_va;
-    td.size_bytes = plane_bytes;
-    td.format = texfmt;
-    td.width = src->width;
-    td.height = src->height;
-    td.row_pitch_bytes = src->pitch_bytes;
-    if (nvmtl_pm4_write_gfx11_tex2d_linear(&td, out_t) != NVMTL_PM4_OK) return -1;
-    if (plane_va_out) *plane_va_out = plane_va;
     return 0;
 }
 
@@ -3337,17 +3246,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     nvmtl_g1_runtime_compiled_shader *vs_cs = NULL, *ps_cs = NULL;
     uint64_t *vs_isa_va = NULL, *ps_isa_va = NULL;
     int *pipe_used = NULL, *pipe_compiled = NULL;
-    /* Wave 14 W14-NM1: 4x MSAA resolve continuation shaders/pass. */
-    nvmtl_g1_runtime_compiled_shader rv_cs, rp_cs;
-    memset(&rv_cs, 0, sizeof rv_cs);
-    memset(&rp_cs, 0, sizeof rp_cs);
-    int have_rv = 0, have_rp = 0;
-    uint64_t rv_isa_va = 0ull, rp_isa_va = 0ull;
-    uint64_t resolve_set0_va = 0ull;
-    nvmtl_g2_pass_desc_t resolve_pass;
-    nvmtl_g2_draw_t resolve_draw;
-    memset(&resolve_pass, 0, sizeof resolve_pass);
-    memset(&resolve_draw, 0, sizeof resolve_draw);
 
     /* ---- Attachments & fixed-function pass state ------------------------------------------------------------ */
     const int has_c0 = cap->has_color[0] != 0;
@@ -3373,11 +3271,27 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     memset(&pass, 0, sizeof pass);
     pass.color_target_count = n_att;
     const uint32_t sc = pd->sample_count ? pd->sample_count : 1u;
-    if (sc != 1u && sc != 4u)
-        return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_MSAA, "unsupported MSAA sample count (only 1x and 4x)");
+    /* Wave 14C fix #1 (Item 254): GFX11 MSAA color has no FMASK/CMASK and must use a tiled addrlib
+     * surface (SW_64KB_R_X/S_X/D_X) read through an SQ_RSRC_IMG_2D_MSAA T# (TYPE=14). G2 only models
+     * 1x SW_LINEAR 2D surfaces and has no addrlib MSAA pitch/slice/epitch geometry, so every MSAA
+     * sample_count fails closed to RADV. A 4x -> 1x resolve keeps the UNSUPPORTED_RESOLVE (0x800)
+     * fallback mask that already passed 4096/4096 on the 780M with 0 faults in Wave 12/13. */
+    if (sc != 1u) {
+        int wants_resolve = 0;
+        for (uint32_t i = 0u; i < n_att; i++) {
+            const nvmtl_g2_runtime_color_attachment *ca = &cap->color[i];
+            if (ca->has_resolve ||
+                ca->store_action == NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE ||
+                ca->store_action == NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE)
+                wants_resolve = 1;
+        }
+        return g2_rt_fail(wants_resolve ? NVMTL_G2_FB_UNSUPPORTED_RESOLVE : NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                          wants_resolve
+                              ? "4x MSAA resolve requires tiled GFX11 MSAA surface geometry (SW_64KB_R_X + SQ_RSRC_IMG_2D_MSAA); native linear G2 fails closed to RADV"
+                              : "GFX11 MSAA requires tiled surface geometry; native linear G2 fails closed to RADV");
+    }
     pass.sample_count = sc;
     int need_color_clear = 0;
-    int need_resolve = 0;
     int need_any_clear = 0;
 
     uint32_t rt_w = 0u, rt_h = 0u;
@@ -3467,39 +3381,9 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         if (want_resolve) {
             if (i != 0u)
                 return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "MRT1 resolve unsupported (RT0 only)");
-            if (sc != 4u)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_MSAA, "resolve action requires 4x MSAA source");
-            if (!ca->has_resolve)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve store action without resolveTexture");
-            const nvmtl_g2_color_format_t rcf = g2_rt_map_color_format(ca->resolve_format);
-            if (rcf == NVMTL_G2_COLOR_FMT_NONE || rcf != cf)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve target format mismatch");
-            if (ca->resolve_width != ca->width || ca->resolve_height != ca->height)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve target dimensions mismatch");
-            if (!g2_rt_va_aligned(ca->resolve_gpu_va, NVMTL_GFX11_RT_BASE_ALIGN))
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve target VA unaligned");
-            if (ca->resolve_pitch_bytes < ca->width * bpp ||
-                (ca->resolve_pitch_bytes & (NVMTL_GFX11_RT_PITCH_ALIGN - 1u)) != 0u ||
-                (ca->resolve_pitch_bytes % bpp) != 0u ||
-                (ca->resolve_pitch_bytes / bpp) == 0u ||
-                (ca->resolve_pitch_bytes / bpp) > NVMTL_GFX11_RT_MAX_DIM)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve target pitch invalid");
-            const uint64_t dst_span = (uint64_t)ca->resolve_pitch_bytes * (uint64_t)ca->resolve_height;
-            const uint64_t src_span = (uint64_t)ca->pitch_bytes * (uint64_t)ca->height * 4ull;
-            if (!ca->native_buf || ca->native_buf_size < src_span)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE,
-                                  "4x MSAA source lacks native VMID-B backing span for 4 sample planes");
-            if (ca->resolve_native_buf && ca->resolve_native_buf_size < dst_span)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve target lacks native VMID-B backing span");
-            if (ca->resolve_gpu_va < ca->gpu_va + src_span && ca->gpu_va < ca->resolve_gpu_va + dst_span)
-                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE, "resolve target aliases 4x source range");
-            pass.color_targets[0].has_resolve = 1;
-            pass.color_targets[0].resolve_gpu_va = ca->resolve_gpu_va;
-            pass.color_targets[0].resolve_width = ca->resolve_width;
-            pass.color_targets[0].resolve_height = ca->resolve_height;
-            pass.color_targets[0].resolve_pitch_bytes = ca->resolve_pitch_bytes;
-            pass.color_targets[0].resolve_format = rcf;
-            need_resolve = 1;
+            /* Wave 14C fix #1: sc is 1 here (4x already failed closed above); a resolve store
+             * action on a 1x source is invalid and keeps the pre-Wave-14 UNSUPPORTED_MSAA mask. */
+            return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_MSAA, "resolve action requires 4x MSAA source");
         }
     }
 
@@ -3927,34 +3811,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         pipe_compiled[pidx] = 1;
     }
 
-    /* Wave 14 W14-NM1: compile the built-in 4x MSAA resolve fullscreen VS + 4-plane box-filter PS through
-     * the same Graphics ABI v2 compiler path. Any refusal fails the pass closed before ISA registration. */
-    if (need_resolve) {
-        if (g2_rt_compile_resolve_air(nvmtl_g2_resolve_vs_air, NULLARC_AIR_NIR_STAGE_VERTEX, &rv_cs) != 0) {
-            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
-            fail_msg = "4x MSAA resolve VS Graphics ABI v2 compile rejected";
-            goto fail;
-        }
-        have_rv = 1;
-        if (g2_rt_compile_resolve_air(nvmtl_g2_resolve_ps_air, NULLARC_AIR_NIR_STAGE_FRAGMENT, &rp_cs) != 0) {
-            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
-            const char *cerr = nvmtl_g2_runtime_last_compile_error();
-            if (cerr && cerr[0]) {
-                (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
-                               "4x MSAA resolve PS Graphics ABI v2 compile rejected: %s", cerr);
-                g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
-                fail_msg = g2_rt_tls_err_buf;
-            } else {
-                fail_msg = "4x MSAA resolve PS Graphics ABI v2 compile rejected";
-            }
-            goto fail;
-        }
-        have_rp = 1;
-        if ((rv_cs.rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && rv_cs.scratch_bytes_per_wave > max_scratch)
-            max_scratch = rv_cs.scratch_bytes_per_wave;
-        if ((rp_cs.rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && rp_cs.scratch_bytes_per_wave > max_scratch)
-            max_scratch = rp_cs.scratch_bytes_per_wave;
-    }
     if (max_scratch > 0u && (max_scratch & 255u) != 0u) {
         fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
         fail_msg = "shader scratch_bytes_per_wave not 256B aligned";
@@ -4035,33 +3891,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
         fail_msg = "fragment texture bound to a PS without texture declarations";
         goto fail;
-    }
-
-    /* Wave 14 W14-NM1: resolve Set-0 table with four 2D T# descriptors (sample planes 0..3 at +0/+32/+64/+96). */
-    if (need_resolve) {
-        const uint32_t main_set0_bytes = (ps_texc != NULL) ? 64u : 0u;
-        const uint32_t res_off = (main_set0_bytes + 63u) & ~63u;
-        const uint32_t res_need = res_off + 128u;
-        if (io->set0_va == 0ull || (io->set0_va & 63ull) != 0ull ||
-            (uint32_t)(io->set0_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH ||
-            !io->set0_cpu_buf || io->set0_cap < res_need) {
-            fail_mask = NVMTL_G2_FB_UNSUPPORTED_RESOLVE;
-            fail_msg = "4x MSAA resolve requires a 64B-aligned high-window Set-0 staging slot (128B T# table)";
-            goto fail;
-        }
-        uint8_t *rcpu = (uint8_t *)io->set0_cpu_buf + res_off;
-        memset(rcpu, 0, 128u);
-        for (uint32_t plane = 0u; plane < 4u; plane++) {
-            uint32_t tdesc[8] = { 0u };
-            if (g2_rt_build_msaa_plane_tdesc(&pass.color_targets[0], plane, tdesc, NULL) != 0) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_RESOLVE;
-                fail_msg = "4x MSAA sample-plane T# encode rejected";
-                goto fail;
-            }
-            memcpy(rcpu + (size_t)plane * 32u, tdesc, 32u);
-        }
-        resolve_set0_va = io->set0_va + (uint64_t)res_off;
-        res_out->set0_bytes_written = res_need;
     }
 
     /* ---- Per-draw descriptors -------------------------------------------------------------------------------- */
@@ -4464,14 +4293,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             goto fail;
         }
     }
-    if (need_resolve) {
-        if (g2_rt_register_isa(io, &rv_cs, &rv_isa_va) != 0 ||
-            g2_rt_register_isa(io, &rp_cs, &rp_isa_va) != 0) {
-            fail_mask = NVMTL_G2_FB_IO_OR_SUBMIT;
-            fail_msg = "resolve register_isa failed or returned misaligned VA";
-            goto fail;
-        }
-    }
     if (max_scratch > 0u) {
         uint64_t scratch_va = 0ull;
         uint32_t scratch_bytes = 0u;
@@ -4492,109 +4313,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         const uint32_t pidx = cap->draw_pipe_idx[i];
         draws[i].vs.isa_va = vs_isa_va[pidx];
         draws[i].ps.isa_va = ps_isa_va[pidx];
-    }
-
-    /* Wave 14 W14-NM1: build the 1x resolve continuation pass descriptor. */
-    if (need_resolve) {
-        const nvmtl_g2_color_target_t *src = &pass.color_targets[0];
-        resolve_pass.color_target_count = 1u;
-        resolve_pass.color_targets[0].gpu_va = src->resolve_gpu_va;
-        resolve_pass.color_targets[0].width = src->resolve_width;
-        resolve_pass.color_targets[0].height = src->resolve_height;
-        resolve_pass.color_targets[0].pitch_bytes = src->resolve_pitch_bytes;
-        resolve_pass.color_targets[0].format = src->resolve_format;
-        resolve_pass.color_targets[0].blend = NVMTL_G2_BLEND_OPAQUE;
-        resolve_pass.color_targets[0].write_mask = 0xFu;
-        resolve_pass.color_targets[0].sample_count = 1u;
-        resolve_pass.color_targets[0].has_resolve = 0;
-        resolve_pass.depth_target.format = NVMTL_G2_DEPTH_FMT_NONE;
-        resolve_pass.sample_count = 1u;
-        resolve_pass.viewport.x = 0.0f;
-        resolve_pass.viewport.y = 0.0f;
-        resolve_pass.viewport.width = (float)src->resolve_width;
-        resolve_pass.viewport.height = (float)src->resolve_height;
-        resolve_pass.viewport.min_depth = 0.0f;
-        resolve_pass.viewport.max_depth = 1.0f;
-        resolve_pass.has_scissor = 0;
-        resolve_pass.raster.cull_mode = NVMTL_G2_CULL_NONE;
-        resolve_pass.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
-        resolve_pass.raster.provoking_vtx_last = 0;
-        resolve_pass.depth_stencil.depth_test_enable = 0;
-        resolve_pass.depth_stencil.depth_write_enable = 0;
-        resolve_pass.depth_stencil.depth_compare_op = NVMTL_G2_CMP_ALWAYS;
-        resolve_pass.depth_stencil.stencil_test_enable = 0;
-        resolve_pass.depth_stencil.backface_stencil_enable = 0;
-        resolve_pass.depth_stencil.front_stencil.compare_op = NVMTL_G2_CMP_ALWAYS;
-        resolve_pass.depth_stencil.front_stencil.fail_op = NVMTL_G2_STENCIL_OP_KEEP;
-        resolve_pass.depth_stencil.front_stencil.depth_fail_op = NVMTL_G2_STENCIL_OP_KEEP;
-        resolve_pass.depth_stencil.front_stencil.pass_op = NVMTL_G2_STENCIL_OP_KEEP;
-        resolve_pass.depth_stencil.front_stencil.read_mask = 0xFFu;
-        resolve_pass.depth_stencil.front_stencil.write_mask = 0xFFu;
-        resolve_pass.depth_stencil.back_stencil = resolve_pass.depth_stencil.front_stencil;
-        resolve_pass.attr_ring_va = io->attr_ring_va;
-        resolve_pass.attr_ring_bytes = io->attr_ring_bytes;
-        resolve_pass.scratch_va = pass.scratch_va;
-        resolve_pass.scratch_waves = pass.scratch_waves;
-        resolve_pass.scratch_bytes_per_wave = pass.scratch_bytes_per_wave;
-        resolve_pass.fence_va = io->fence_va;
-        resolve_pass.fence_seq = io->fence_seq;
-        resolve_pass.n_frag_textures = 4u;
-        resolve_pass.n_frag_samplers = 0u;
-        resolve_pass.set0_table_va = resolve_set0_va;
-        resolve_pass.is_resolve_pass = 1;
-        resolve_pass.draw_count = 1u;
-        resolve_pass.draws = &resolve_draw;
-
-        resolve_draw.vs.isa_va = rv_isa_va;
-        resolve_draw.vs.wave_size = rv_cs.wave_size;
-        resolve_draw.vs.rsrc1 = rv_cs.rsrc1;
-        resolve_draw.vs.rsrc2 = rv_cs.rsrc2;
-        resolve_draw.vs.rsrc3 = rv_cs.rsrc3;
-        resolve_draw.vs.rsrc4 = rv_cs.rsrc4;
-        resolve_draw.vs.vs_param_exports = rv_cs.vs_param_exports;
-        resolve_draw.vs.user_sgpr_count = rv_cs.user_sgprs;
-        resolve_draw.vs.n_buffers = 0u;
-        resolve_draw.vs.ubo_va = 0ull;
-        resolve_draw.vs.vin_table_va = 0ull;
-
-        resolve_draw.ps.isa_va = rp_isa_va;
-        resolve_draw.ps.wave_size = rp_cs.wave_size;
-        resolve_draw.ps.rsrc1 = rp_cs.rsrc1;
-        resolve_draw.ps.rsrc2 = rp_cs.rsrc2;
-        resolve_draw.ps.rsrc3 = rp_cs.rsrc3;
-        resolve_draw.ps.rsrc4 = rp_cs.rsrc4;
-        resolve_draw.ps.spi_ps_input_ena = rp_cs.spi_ps_input_ena;
-        resolve_draw.ps.spi_ps_input_addr = rp_cs.spi_ps_input_addr;
-        resolve_draw.ps.num_interp = rp_cs.spi_ps_in_control & 0x3Fu;
-        resolve_draw.ps.spi_shader_col_format = rp_cs.spi_shader_col_format;
-        resolve_draw.ps.cb_shader_mask = rp_cs.cb_shader_mask;
-        resolve_draw.ps.db_shader_control = rp_cs.db_shader_control;
-        resolve_draw.ps.spi_baryc_cntl = rp_cs.spi_baryc_cntl;
-        resolve_draw.ps.n_ps_input_cntl = rp_cs.spi_ps_input_cntl_count;
-        for (uint32_t k = 0u; k < rp_cs.spi_ps_input_cntl_count && k < NVMTL_G2_MAX_PS_INPUT_CNTL; k++)
-            resolve_draw.ps.ps_input_cntl[k] = rp_cs.spi_ps_input_cntl[k];
-        resolve_draw.ps.user_sgpr_count = rp_cs.user_sgprs;
-        resolve_draw.ps.n_buffers = 0u;
-        resolve_draw.ps.ubo_va = 0ull;
-        resolve_draw.ps.has_discard = rp_cs.has_discard ? 1 : 0;
-        resolve_draw.ps.exports_depth = 0;
-        resolve_draw.ps_uses_textures = 1;
-        resolve_draw.prim_type = NVMTL_G2_PRIM_TRILIST;
-        resolve_draw.index_type = NVMTL_G2_INDEX_NONE;
-        resolve_draw.vertex_or_index_count = 3u;
-        resolve_draw.instance_count = 1u;
-        resolve_draw.first_instance = 0u;
-        resolve_draw.base_vertex = 0;
-        resolve_draw.vbo_count = 0u;
-        resolve_draw.has_draw_state = 0;
-        resolve_draw.has_vertex_descriptor = 0;
-
-        const char *rmerr = NULL;
-        if (g2_rt_validate_shader_meta(&resolve_pass, &resolve_draw, &rv_cs, &rp_cs, &rmerr) != 0) {
-            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
-            fail_msg = rmerr ? rmerr : "resolve shader metadata invariant failed";
-            goto fail;
-        }
     }
 
     /* ---- Classify, emit, re-validate every GFX11 invariant --------------------------------------------------- */
@@ -4623,13 +4341,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         }
     }
     const size_t pass_start = ib.ndw;
-    const uint64_t final_fence_va = pass.fence_va;
-    if (need_resolve) {
-        /* The final 64-bit EOP fence belongs to the resolve continuation pass; the main pass still emits
-         * its PWS flush + ACQUIRE pair (split PWS/fence invariant preserved). */
-        pass.fence_va = 0ull;
-        pass.fence_seq = 0ull;
-    }
     nvmtl_g2_eligibility_t elig2;
     memset(&elig2, 0, sizeof elig2);
     const nvmtl_g2_status_t est = nvmtl_g2_emit_pass(&ib, &pass, &elig2);
@@ -4664,59 +4375,10 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         goto fail;
     }
 
-    /* Wave 14 W14-NM1: optional validated 4x -> 1x GFX11 resolve continuation pass. */
-    if (need_resolve) {
-        if (nvmtl_g2_emit_interpass_barrier(&ib, elig2.needs_depth ? 1 : 0,
-                                            resolve_pass.color_targets[0].width,
-                                            resolve_pass.color_targets[0].height) != NVMTL_G2_OK) {
-            free(ib_buf);
-            fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
-            fail_msg = "resolve inter-pass barrier IB overflow";
-            goto fail;
-        }
-        const size_t res_start = ib.ndw;
-        nvmtl_g2_eligibility_t relig;
-        memset(&relig, 0, sizeof relig);
-        const nvmtl_g2_status_t rest = nvmtl_g2_emit_pass_ex(&ib, &resolve_pass, &relig, 0);
-        if (rest != NVMTL_G2_OK) {
-            free(ib_buf);
-            if (rest == NVMTL_G2_ERR_OVERFLOW) {
-                fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
-                fail_msg = "resolve continuation IB capacity overflow";
-            } else if (rest == NVMTL_G2_ERR_INELIGIBLE || !relig.eligible) {
-                const uint64_t fb = g2_rt_reject_bits_to_fb(relig.reject_mask);
-                fail_mask = fb ? fb : NVMTL_G2_FB_UNSUPPORTED_RESOLVE;
-                fail_msg = "resolve continuation pass classified ineligible";
-            } else {
-                fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
-                fail_msg = "resolve continuation emitter self-validation failed";
-            }
-            goto fail;
-        }
-        const size_t res_ndw = ib.ndw - res_start;
-        const nvmtl_g1_runtime_compiled_shader *rvs[1] = { &rv_cs };
-        const nvmtl_g1_runtime_compiled_shader *rps[1] = { &rp_cs };
-        const char *rverr = NULL;
-        if (nvmtl_g2_runtime_validate_ib_invariants_ex(ib.buf + res_start, res_ndw, &resolve_pass,
-                                                       rvs, rps, 1u, 0, &rverr) != 0) {
-            free(ib_buf);
-            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
-            fail_msg = rverr ? rverr : "resolve invariant validator rejected emitted suffix";
-            goto fail;
-        }
-        nvmtl_g2_validate_info_t vwhole;
-        if (nvmtl_g2_validate_ib_ex(ib.buf + pass_start, ib.ndw - pass_start,
-                                    final_fence_va != 0ull ? 1 : 0, 1, &vwhole) != NVMTL_G2_OK) {
-            free(ib_buf);
-            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
-            fail_msg = vwhole.error_reason ? vwhole.error_reason : "combined resolve IB validation failed";
-            goto fail;
-        }
-    }
     if (ib.ndw > ib_cap_dw || ib.ndw > (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u)) {
         free(ib_buf);
         fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
-        fail_msg = "G2 IB with clear/resolve exceeds capacity";
+        fail_msg = "G2 IB with clear exceeds capacity";
         goto fail;
     }
 
@@ -4733,13 +4395,11 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     res_out->mrt_draws = mrt_draws;
     res_out->sample_count = sc;
     res_out->textured = (pass.n_frag_textures > 0u) ? draw_count : 0u;
-    res_out->resolve_emitted = need_resolve ? 1u : 0u;
+    res_out->resolve_emitted = 0u; /* Wave 14C fix #1: native 4x MSAA resolve fails closed to RADV */
     res_out->clear_emitted = need_any_clear ? 1u : 0u;
     res_out->elig = elig2;
 
     free(ib_buf);
-    if (have_rv) nvmtl_g1_runtime_compiled_shader_free(&rv_cs);
-    if (have_rp) nvmtl_g1_runtime_compiled_shader_free(&rp_cs);
     if (vs_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&vs_cs[pidx]);
     if (ps_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&ps_cs[pidx]);
     free(vs_cs); free(ps_cs); free(vs_isa_va); free(ps_isa_va); free(pipe_used); free(pipe_compiled);
@@ -4753,8 +4413,6 @@ fail:
         nvmtl_g2_runtime_note_attempt_fallback(g2_rt_last_fail_mask);
         g2_rt_emit_refusal_log(g2_rt_last_fail_mask, fail_msg);
     }
-    if (have_rv) nvmtl_g1_runtime_compiled_shader_free(&rv_cs);
-    if (have_rp) nvmtl_g1_runtime_compiled_shader_free(&rp_cs);
     if (vs_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&vs_cs[pidx]);
     if (ps_cs) for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) nvmtl_g1_runtime_compiled_shader_free(&ps_cs[pidx]);
     free(vs_cs); free(ps_cs); free(vs_isa_va); free(ps_isa_va); free(pipe_used); free(pipe_compiled);
@@ -4828,7 +4486,7 @@ int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
     nvmtl_g2_runtime_note_attempt_hit(res_out->draws_emitted, res_out->indexed_draws,
                                       res_out->depth_stencil_draws, res_out->mrt_draws);
     nvmtl_g2_runtime_note_switch_hit(res_out->pipeline_switches, res_out->state_switches);
-    nvmtl_g2_runtime_note_closure_hit(res_out->textured, res_out->sample_count == 4u ? 1u : 0u,
+    nvmtl_g2_runtime_note_closure_hit(res_out->textured, 0u,
                                       res_out->resolve_emitted, res_out->clear_emitted);
     res_out->seqno = seqno;
     res_out->ib_dwords = total_dwords;
