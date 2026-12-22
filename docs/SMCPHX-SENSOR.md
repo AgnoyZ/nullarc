@@ -70,22 +70,28 @@ family 19h and simply do not get the "mobile APU" tag.
 
 ## 3. SMC keys
 
-Registered keys (7), all read-only (`SMC_KEY_ATTRIBUTE_READ`), added in ascending key order
+Registered keys (11), all read-only (`SMC_KEY_ATTRIBUTE_READ`), added in ascending key order
 because VirtualSMC's `KeyStorage` must stay sorted and `addKey()` appends:
 
 | Key | Type | Bytes | Source | Scale |
 |---|---|---|---|---|
 | `PCPC` | `sp96` | 2, big-endian | RAPL package energy delta | × 64 |
+| `PCPG` | `flt ` | 4, little-endian IEEE-754 | PhxBringup `phx-pm-gpu-mw` mirror | Watts |
 | `PCPT` | `sp96` | 2, big-endian | RAPL package energy delta | × 64 |
+| `PG0R` | `flt ` | 4, little-endian IEEE-754 | PhxBringup `phx-pm-gpu-mw` mirror | Watts |
 | `PSTR` | `sp96` | 2, big-endian | RAPL package energy delta | × 64 |
 | `TC0D` | `sp78` | 2, big-endian | k10temp SMN `0x00059800` | × 256 |
 | `TC0E` | `sp78` | 2, big-endian | same sample | × 256 |
 | `TC0F` | `sp78` | 2, big-endian | same sample | × 256 |
 | `TC0P` | `sp78` | 2, big-endian | same sample | × 256 |
+| `TG0D` | `sp78` | 2, big-endian | PhxBringup `phx-pm-gfx-temp-mc` mirror | × 256 |
+| `TG0P` | `sp78` | 2, big-endian | PhxBringup `phx-pm-gfx-temp-mc` mirror | × 256 |
 
-Temperature keys are registered only when the first SMN read decodes; power keys only when the
-RAPL unit MSR and the first package-energy read succeed. A Mac without the counter therefore
-shows no key rather than a constant zero.
+CPU temperature keys are registered as soon as an admitted Family 19h part is seen; CPU power keys
+only when the RAPL unit MSR and the first package-energy read succeed. The GPU keys are registered
+unconditionally and answer `SmcNotFound` until PhxBringup's 1 Hz mirror is present and fresh, so
+nothing is fabricated during early boot. A Mac without a CPU counter shows no CPU key rather than a
+constant zero.
 
 ### Wire format (verified against VirtualSMC 1.3.8)
 
@@ -103,11 +109,12 @@ pinned in `tests/test_smcphx.cpp`:
 | `200 W` (clamp) | `sp96` | `32 00` |
 | `28.5` | `flt ` | `00 00 E4 41` |
 
-Power is `sp96`, not `flt `: `sp96` is what VirtualSMC's own `SMCProcessor` registers for
-`PCPC`/`PCPT`/`PCTR`, it is what the iStat Menus key list expects for `PCPC`/`PCPT`/`PSTR`, and
-AppleSMC clients (Stats included) decode by the type the key advertises. `flt ` is implemented
-and tested anyway, for a future GPU-power key. `PSTR` ("System Total") carries the same package
-counter as `PCPC`: on a monolithic APU that is the closest available number.
+CPU power is `sp96`: `sp96` is what VirtualSMC's own `SMCProcessor` registers for
+`PCPC`/`PCPT`/`PCTR`, and it is what the iStat Menus key list expects for `PCPC`/`PCPT`/`PSTR`.
+GPU power (`PCPG`, `PG0R`) is `flt ` (4-byte little-endian IEEE-754 Watts). AppleSMC clients
+including Stats v3.1.5 decode by the type the key advertises (`SMC/smc.swift getValue()`), so both
+encodings are unambiguous. `PSTR` ("System Total") carries the same package counter as `PCPC`: on
+a monolithic APU that is the closest available number.
 
 ### Decode rules
 
@@ -121,16 +128,23 @@ counter as `PCPC`: on a monolithic APU that is the closest available number.
   reading it from one logical CPU measures one core, and summing it across all 16 SMT threads
   would double-count the 8 physical cores.
 
-## 4. GPU keys (TG0D / PCPG) are omitted
+## 4. GPU keys (`TG0D` / `TG0P` / `PCPG` / `PG0R`)
 
-PhxBringup v2 publishes GPU/SOC temperature and socket power as `debug.phx_pm_*` **sysctls**
-(`phx_pm_gfx_temp`, `phx_pm_soc_temp`, `phx_pm_socket_mw`, …), not as IORegistry properties, and
-the existing `phx-*` property set carries no temperature or power value. There is no clean
-in-kernel read of another kext's sysctl oid by name, and this plugin must not depend on
-PhxBringup in `OSBundleLibraries`. Stage 1 therefore registers no `TG0D`/`PCPG`;
-`debug.phx_smc_gpu_temp_mc` reads `-1` ("not available"). The clean Stage 2 path is a small
-read-only IORegistry property mirror in PhxBringup (e.g. `phx-pm-gfx-temp-mc`, `phx-pm-socket-mw`)
-that this kext picks up when present, with the keys omitted when absent.
+PhxBringup v2 publishes a 1 Hz read-only IORegistry mirror of its already-cached SMU13 telemetry:
+`phx-pm-gfx-temp-mc` (GPU die temperature in milli-°C), `phx-pm-gpu-mw` (GPU rail power in mW),
+`phx-pm-socket-mw`, `phx-pm-gfxclk-mhz`, `phx-pm-memclk-mhz`, and `phx-pm-updates` (monotonic
+freshness counter). `SMCPhxSensor` looks up PhxBringup lazily by class name with zero
+`OSBundleLibraries` dependency, polls the properties with `copyProperty()` once per second, and:
+
+* `TG0D` / `TG0P` — GPU die and proximity temperature as `sp78`, sanitized to `[0, 120] °C`
+  (0/negative sentinels rejected; over-range clamped to 120 °C);
+* `PCPG` / `PG0R` — GPU rail power as `flt ` (little-endian IEEE-754 Watts), clamped to
+  `[0, 200] W`, encoded with a pure-integer bit-exact float32 encoder (no FPU in the kext);
+* `SmcNotFound` is returned whenever PhxBringup is absent, inactive, or its `phx-pm-updates`
+  counter has been stale for more than 5 consecutive 1 s ticks (sleep/stall), so stale values are
+  never served. `debug.phx_smc_gpu_temp_mc` / `debug.phx_smc_gpu_mw` read `-1` when unavailable.
+
+`SMCPhxSensor.kext` is version `1.1.0`. The strict 0-`wrmsr`, 0-SMU-mailbox contract is unchanged.
 
 ## 5. Load order and kill switch
 
@@ -159,7 +173,8 @@ Boot arguments:
 | `debug.phx_smc_enabled` | 1 = CPU admitted and keys registered; 0 with `-smcphxoff` or on refusal |
 | `debug.phx_smc_temp_mc` | last decoded CPU temperature, millidegrees Celsius |
 | `debug.phx_smc_pkg_mw` | last decoded package power, milliwatts |
-| `debug.phx_smc_gpu_temp_mc` | `-1` in Stage 1 (no GPU sensor) |
+| `debug.phx_smc_gpu_temp_mc` | last GPU die temperature from the PhxBringup mirror (millidegrees; `-1` when unavailable) |
+| `debug.phx_smc_gpu_mw` | last GPU rail power from the PhxBringup mirror (milliwatts; `-1` when unavailable) |
 | `debug.phx_smc_samples` | successful samples since load |
 | `debug.phx_smc_errors` | invalid/failed samples since load |
 
