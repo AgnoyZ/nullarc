@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 yzddmr6 and contributors. Modified for NullArcStatus (NullArc / ThinkBook 16 G6+ AHP) by NullArc Contributors, 2026 (BSD-2-Clause-Patent).
+// Built-in NullArcStatus device profile for the NullArc / ThinkBook 16 G6+ AHP (AMD Ryzen 7 8845H + Radeon 780M).
+// Auto-loaded on a NullArc/Phx host when no user profile exists in
+// ~/Library/Application Support/NullArcStatus/profile.json5 or /Library/Application Support/Nullarc/status-profile.json5.
+{
+  schema: 1,
+  device: {
+    symbol: "laptopcomputer",
+    name: { en: "ThinkBook 16 G6+ AHP", "zh-Hans": "ThinkBook 16 G6+ AHP" },
+  },
+  platform: {
+    github: "AgnoyZ/nullarc",
+    upgrade: { en: "docs/NULLARC-STATUS.md", "zh-Hans": "docs/NULLARC-STATUS.md" },
+  },
+  hardware: {
+    cluster_names: { en: ["Zen 4"], "zh-Hans": ["Zen 4"] },
+    // Phoenix PMU temperatures are centi-degrees C (debug.phx_pm_soc_temp = 4750 -> 47.5 C).
+    cpu_temp: { sysctl: "debug.phx_pm_soc_temp", scale: 0.01 },
+    gpu_name: "AMD Radeon 780M",
+    gpu_max_freq: { sysctl: "debug.phx_pm_dpm_max" },
+    gpu_limit_freq: { sysctl: "debug.phx_pm_gfxclk" },
+    gpu_temp: { sysctl: "debug.phx_pm_gfx_temp", scale: 0.01 },
+    // SMCPhxSensor temperatures are milli-degrees C (debug.phx_smc_temp_mc = 38875 -> 38.875 C).
+    skin_temp: { sysctl: "debug.phx_smc_temp_mc", scale: 0.001 },
+    // PhxAMDFB reports the active DRR refresh in milli-Hz (120000 -> 120 Hz).
+    refresh_rate: { iokit: "PhxAMDFB", key: "PhxFBDrrActiveRefreshMilliHz", scale: 0.001 },
+  },
+  // No OnePlus Pad-only controls or multi-OS boot switch on the NullArc ThinkBook profile.
+  controls: [],
+  default_prefs: {
+    ShowBarGpu: true,
+    ShowPanelGpu: true,
+    ShowPanelNullArc: true,
+    ShowHTCores: false,
+  },
+}

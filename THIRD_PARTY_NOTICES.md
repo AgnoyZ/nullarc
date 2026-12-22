@@ -69,6 +69,17 @@ From linux-firmware (https://gitlab.com/kernel-firmware/linux-firmware, `amdgpu/
 [`LICENSES/LICENSE.amdgpu.txt`](LICENSES/LICENSE.amdgpu.txt): Copyright (C) Advanced Micro Devices, Inc.;
 redistribution in binary form only; no reverse engineering, decompilation or disassembly.
 
+## NullArcStatus.app — `tools/nullarc-status`
+
+BSD-2-Clause-Patent — [`LICENSES/BSD-2-Clause-Patent-ErhaiStatus.txt`](LICENSES/BSD-2-Clause-Patent-ErhaiStatus.txt)
+(full text also in [`tools/nullarc-status/LICENSE`](tools/nullarc-status/LICENSE); attribution in
+[`tools/nullarc-status/NOTICE`](tools/nullarc-status/NOTICE)).
+
+Ported from ErhaiStatus (https://github.com/yzddmr6/ErhaiStatus, commit
+`f8a592f925c4b17701b66b7a0e8b21e913e82e07`), Copyright (c) 2026 yzddmr6 and contributors. NullArcStatus modifications
+for the NullArc / ThinkBook 16 G6+ AHP, Copyright (c) 2026 NullArc Contributors. The bundled `AppIcon.icns` is from
+ErhaiStatus (SPDX-FileCopyrightText: 2026 yzddmr6, SPDX-License-Identifier: BSD-2-Clause-Patent).
+
 ## Not included
 
 - **Apple software.** Nothing from macOS or Xcode is redistributed. In particular NullMoth's `air-opt` (an Apple

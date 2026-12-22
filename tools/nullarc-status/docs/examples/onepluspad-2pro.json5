@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The ErhaiStatus device profile of the OnePlus Pad 2 Pro running onepluspad-2pro-macos, which installs it as
+// /Library/Application Support/ErhaiStatus/profile.json5. Its drivers publish the properties and sysctls named here.
+{
+  schema: 1,
+  // The device name is the device tree's /product product-name.
+  device: { symbol: "ipad.landscape" },
+  platform: {
+    github: "yzddmr6/onepluspad-2pro-macos",
+    // The installed release's VERSION and NOTICE.
+    directory: "/Library/Application Support/onepluspad-2pro-macos",
+    // In the repository.
+    upgrade: { en: "docs/INSTALL.en.md#upgrade", "zh-Hans": "docs/INSTALL.md#升级" },
+    // The image's LaunchAgent starts the app and upgrades replace it.
+    manages_app: true,
+  },
+  hardware: {
+    cluster_names: { en: ["2P Prime", "6E Perf"], "zh-Hans": ["2P 超大", "6E 性能"] },
+    // Sm8750Thermal publishes each CPU frequency domain's levels in kHz.
+    cluster_freq: { iokit: "Sm8750Thermal", key: "cpu{i}-current-khz", scale: 0.001 },
+    cluster_max_freq: { iokit: "Sm8750Thermal", key: "cpu{i}-max-khz", scale: 0.001 },
+    cluster_limit_freq: { iokit: "Sm8750Thermal", key: "cpu{i}-ceiling-khz", scale: 0.001 },
+    cpu_temp: { iokit: "Sm8750Thermal", key: "hottest-cpu-deci-c", scale: 0.1 },
+    cpu_speed_limit: { iokit: "Sm8750Thermal", key: "cpu-speed-limit" },
+    gpu_name: "Adreno 830",
+    gpu_max_freq: { sysctl: "machdep.sm8750_gpu_max_available_mhz" },
+    gpu_limit_freq: { sysctl: "machdep.sm8750_gpu_max_mhz" },
+    // Non-zero while the GPU runs on its interrupt rather than polled.
+    gpu_irq: { sysctl: "machdep.sm8750_gpu_irq_active" },
+    gpu_temp: { iokit: "Sm8750Thermal", key: "gpu-temp-deci-c", scale: 0.1 },
+    skin_temp: { iokit: "Sm8750Thermal", key: "skin-mC", scale: 0.001 },
+    refresh_rate: { iokit: "Sm8750Dpu", key: "sm8750-dpu-refresh-hz" },
+    brightness: { iokit: "ErhaiBacklight", key: "IODisplayParameters/brightness" },
+    // The Wi-Fi driver is an Ethernet controller to macOS; the USB network is the device-mode NCM function.
+    network_classes: { Sm8750WifiEthernet: "wifi", Sm8750Wifi80211: "wifi", Sm8750UsbNet: "usb" },
+    fast_charge: "VOOC",
+  },
+  controls: [
+    {
+      id: "auto-rotate",
+      kind: "preference-toggle",
+      label: { en: "Auto-Rotate", "zh-Hans": "自动旋转" },
+      symbol: "rotate.right",
+      // sm8750-rotated reads Locked from its domain again on this notification.
+      domain: "org.erhai.sm8750-rotated",
+      key: "Locked",
+      invert: true,
+      notify: "org.erhai.sm8750-rotated.prefs",
+    },
+  ],
+  boot_switch: {
+    iokit: "ErhaiBootMailbox",
+    request: "request-next",
+    pending: "pending-next",
+    cancel_value: "none",
+    targets: [
+      { id: "linux", label: "Ubuntu", present: "have-linux", symbol: "arrow.clockwise.circle" },
+      { id: "android", label: "Android", present: "have-android", symbol: "power.circle" },
+      { id: "fastboot", label: "Fastboot", symbol: "wrench.and.screwdriver" },
+      // Requests boot-switch can make; named when pending.
+      { id: "macos", label: "macOS", button: false },
+      { id: "menu", label: { en: "Boot Menu", "zh-Hans": "启动菜单" }, button: false },
+    ],
+  },
+  default_prefs: {},
+}
