@@ -116,6 +116,19 @@ uint64_t nvmtl_surf_share_bindings_gen(void);
  * keep-table reclamation under burst churn; authoritative checks still happen under g_ss_lock). */
 unsigned nvmtl_surf_share_live_count(void);
 
+/* Wave 14 (W14-NM2 / Item 250): structured SurfaceShare lifecycle counters for the exit-time telemetry
+ * summary. exports/releases count successful kernel EXPORT/RELEASE calls; live is the current live binding
+ * count; peak_live is the high-water mark since reset/process start. */
+typedef struct {
+    uint64_t exports;
+    uint64_t releases;
+    uint32_t live;
+    uint32_t peak_live;
+} nvmtl_surf_share_stats;
+
+void nvmtl_surf_share_stats_get(nvmtl_surf_share_stats *out);
+void nvmtl_surf_share_stats_reset(void);
+
 /* Wave 11 (W11-NM1 / Item 235): process-level and surface-usage eligibility policy for selector-23 SurfaceShare.
  *
  * The kernel SurfaceShare registry is a single device-wide 64-entry table shared across all processes.

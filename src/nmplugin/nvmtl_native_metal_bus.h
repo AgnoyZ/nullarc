@@ -465,6 +465,14 @@ nvmtl_native_bus_status nvmtl_native_bus_cmdbuf_begin(nvmtl_native_bus *bus,
 nvmtl_native_bus_status nvmtl_native_bus_cmdbuf_end(nvmtl_native_bus_cmdbuf *cb,
                                                     nvmtl_native_bus_decision *out_decision);
 
+/* Wave 14 W14-NM2: explicit host-side cross-queue dependency (e.g. GFX waits
+ * for the COMPUTE session's submit sequence before submission). */
+nvmtl_native_bus_status nvmtl_native_bus_cmdbuf_set_dependency(
+    nvmtl_native_bus_cmdbuf *cb,
+    nvmtl_native_queue_kind dep_queue,
+    uint64_t dep_seq,
+    nvmtl_native_bus_decision *out_decision);
+
 nvmtl_native_bus_status nvmtl_native_bus_cmdbuf_commit(nvmtl_native_bus_cmdbuf *cb,
                                                        nvmtl_native_bus_complete_fn callback,
                                                        void *user_ctx,

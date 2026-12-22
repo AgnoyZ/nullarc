@@ -246,6 +246,11 @@ void nvmtl_vk_native_buf_owner_released(void *nb);
 void nvmtl_vk_native_rec_note_event(nvmtl_drv_native_rec *rec, int is_signal, void *event, uint64_t value,
                                     int have_signaled, uint64_t signaled);
 
+/* Wave 14 W14-NM2: propagate a host-side Metal event signal into the native async event slots so deferred
+ * cross-queue waits (e.g. G2 waiting on a compute or bus-takeover event) observe it. No-op when no native path
+ * is opted in. */
+void nvmtl_vk_native_event_host_signal(void *event, uint64_t value);
+
 /* Record one dispatch. Returns 0 when recorded, -1 when the dispatch made the command buffer ineligible. */
 int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipeline,
                                         const uint32_t grid[3], const uint32_t tg[3], int need_barrier);
@@ -352,6 +357,14 @@ int nvmtl_vk_native_render_g2_optin_process(void);
 /* Try to compile/encode/submit a captured offscreen G2 3D render pass on IP_GFX. Returns 0 when submitted
  * natively, or -1 to fall back to RADV with G2 telemetry updated (zero GPU submission on refusal). */
 int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user);
+
+/* Wave 14 W14-NM2: G2 commit with explicit cross-stage Metal event sync. `wait_event` (when non-NULL and not
+ * already satisfied) defers the async submission until the event reaches `wait_value`; `signal_event` is
+ * signaled on native retirement. Passing NULL/0/0 is identical to nvmtl_vk_native_render_g2_commit(). */
+int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
+                                        void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                        void *signal_event, uint64_t signal_value,
+                                        nvmtl_drv_complete_fn on_complete, void *user);
 
 /* ---- Wave 7C / P10-3b (Item 206): Multi-Pass Commit Bridge & Native Present Opt-In ----------------------- */
 

@@ -37,6 +37,14 @@ struct nvmtl_ss_binding {
     uint32_t bo;
     uint64_t length;
     uint64_t cookie;
+    /* Wave 14 W14-NM2: geometry/format identity of this export. A CAMetalLayer
+     * resize or IOSurface reallocation can reuse a surface id with different
+     * geometry; nvmtl_surf_share_bind() compares these fields and re-exports
+     * instead of returning a stale binding. */
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t format;
     /* A binding is an export on ONE registration. Including its connection and epoch in the identity keeps a
      * re-adopted connection from silently reusing an export made on the closed one, exactly as for a receipt. */
     uint64_t connection;
@@ -54,6 +62,9 @@ static phx_ss_client *g_ss;            /* BORROWED from the process registry; ne
 static int g_ss_state = -1;            /* -1 not decided (retry), 0 unavailable (old path), 1 usable */
 static struct nvmtl_ss_binding g_ss_bindings[NVMTL_SS_MAX_SURFACES];
 static _Atomic unsigned g_ss_live_count;
+static _Atomic unsigned g_ss_peak_live;
+static _Atomic uint64_t g_ss_exports_total;
+static _Atomic uint64_t g_ss_releases_total;
 static _Atomic int g_ss_from_conf;
 static unsigned g_ss_log;
 
@@ -743,6 +754,11 @@ static void nvmtl_ss_recount_live_locked(void)
         }
     }
     atomic_store_explicit(&g_ss_live_count, n, memory_order_release);
+    unsigned peak = atomic_load_explicit(&g_ss_peak_live, memory_order_relaxed);
+    while (n > peak &&
+           !atomic_compare_exchange_weak_explicit(&g_ss_peak_live, &peak, n,
+                                                  memory_order_release, memory_order_relaxed)) {
+    }
 }
 
 static void nvmtl_ss_bindings_invalidate_locked(void)
@@ -823,6 +839,23 @@ static int nvmtl_ss_process_allowed(void)
 unsigned nvmtl_surf_share_live_count(void)
 {
     return atomic_load_explicit(&g_ss_live_count, memory_order_acquire);
+}
+
+void nvmtl_surf_share_stats_get(nvmtl_surf_share_stats *out)
+{
+    if (!out) return;
+    out->exports = atomic_load_explicit(&g_ss_exports_total, memory_order_acquire);
+    out->releases = atomic_load_explicit(&g_ss_releases_total, memory_order_acquire);
+    out->live = (uint32_t)nvmtl_surf_share_live_count();
+    out->peak_live = atomic_load_explicit(&g_ss_peak_live, memory_order_acquire);
+    if (out->live > out->peak_live) out->peak_live = out->live;
+}
+
+void nvmtl_surf_share_stats_reset(void)
+{
+    atomic_store_explicit(&g_ss_exports_total, 0ull, memory_order_release);
+    atomic_store_explicit(&g_ss_releases_total, 0ull, memory_order_release);
+    atomic_store_explicit(&g_ss_peak_live, nvmtl_surf_share_live_count(), memory_order_release);
 }
 
 static void nvmtl_ss_apply_deferred_locked(void)
@@ -1345,7 +1378,27 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
 
     pthread_mutex_lock(&g_ss_lock);
     struct nvmtl_ss_binding *slot = binding_locked(surfaceID);
-    if (slot) { pthread_mutex_unlock(&g_ss_lock); return 0; }   /* already bound on THIS registration */
+    if (slot) {
+        if (slot->width == width && slot->height == height && slot->pitch == pitch &&
+            slot->length == length && slot->format == format) {
+            pthread_mutex_unlock(&g_ss_lock);
+            return 0;   /* already bound on THIS registration with identical geometry */
+        }
+        /* Same IOSurface id with a different geometry/format: a resize or
+         * backing reallocation. Release the stale export first so the slot is
+         * re-exported for the new backing and no stale cookie/geometry is
+         * ever handed to the native present path. */
+        struct nvmtl_ss_binding stale = *slot;
+        *slot = (struct nvmtl_ss_binding){0};
+        nvmtl_ss_recount_live_locked();
+        atomic_fetch_add_explicit(&g_ss_bindings_gen, 1u, memory_order_release);
+        phx_ss_client *stale_c = nvmtl_ss_borrowed_client_locked();
+        pthread_mutex_unlock(&g_ss_lock);
+        if (stale_c && stale.bo && phx_ss_release(stale_c, stale.bo) == PHX_SS_C_OK)
+            atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
+        pthread_mutex_lock(&g_ss_lock);
+        slot = NULL;
+    }
     for (unsigned i = 0; i < NVMTL_SS_MAX_SURFACES; i++)
         if (!g_ss_bindings[i].surfaceID) { slot = &g_ss_bindings[i]; break; }
     if (!slot) {
@@ -1384,6 +1437,7 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
                                   (unsigned long long)connection, (unsigned long long)epoch);
         return -1;
     }
+    atomic_fetch_add_explicit(&g_ss_exports_total, 1ull, memory_order_release);
     pthread_mutex_lock(&g_ss_lock);
     /* The registration can change while export is outside the lock, and a concurrent bind of a DIFFERENT surface
      * can claim this very slot. Accept only a slot that is still free or still holds a superseded registration's
@@ -1405,6 +1459,10 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
         slot->bo = bo;
         slot->length = length;
         slot->cookie = cookie;
+        slot->width = width;
+        slot->height = height;
+        slot->pitch = pitch;
+        slot->format = format;
         slot->connection = connection;
         slot->epoch = epoch;
         slot->refs = 0;   /* a reclaimed stale slot must not inherit the dead registration's wrapper count */
@@ -1416,7 +1474,8 @@ int nvmtl_surf_share_bind(uint32_t surfaceID, uint32_t plane, uint32_t format, u
     if (!keep) {
         /* This handle was exported by THIS connection, so only this connection may retire it. A slot that now
          * belongs to another surface's binding is left untouched. */
-        (void)phx_ss_release(c, bo);
+        if (phx_ss_release(c, bo) == PHX_SS_C_OK)
+            atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
         return alreadyBound ? 0 : -1;
     }
     nvmtl_ss_log_once("phx surf-share: surface %u plane %u exported (bo %u, %llu bytes, cookie=%llu, "
@@ -1626,6 +1685,8 @@ int nvmtl_surf_share_release(uint32_t surfaceID)
     pthread_mutex_unlock(&g_ss_lock);
 
     const int r = phx_ss_release(c, taken.bo);
+    if (r == PHX_SS_C_OK)
+        atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
     return r == PHX_SS_C_OK ? 0 : -1;
 }
 
@@ -1665,6 +1726,8 @@ int nvmtl_surf_share_release_if_unowned(uint32_t surfaceID)
     pthread_mutex_unlock(&g_ss_lock);
 
     const int r = phx_ss_release(c, taken.bo);
+    if (r == PHX_SS_C_OK)
+        atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
     return r == PHX_SS_C_OK ? 0 : -1;
 }
 
@@ -1802,7 +1865,10 @@ int nvmtl_surf_share_retire_grant(const nvmtl_ss_grant *grant)
         break;
     }
     pthread_mutex_unlock(&g_ss_lock);
-    return c && phx_ss_release(c, grant->bo) == PHX_SS_C_OK ? 0 : -1;
+    const int rr = c ? phx_ss_release(c, grant->bo) : -1;
+    if (rr == PHX_SS_C_OK)
+        atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
+    return rr == PHX_SS_C_OK ? 0 : -1;
 }
 
 void nvmtl_ss_test_set_nominate_available(int available)
@@ -1893,5 +1959,6 @@ void nvmtl_surf_share_close(void)
     if (release_client) {
         for (unsigned i = 0; i < n_release; i++)
             (void)phx_ss_release(release_client, release_bos[i]);
+            atomic_fetch_add_explicit(&g_ss_releases_total, 1ull, memory_order_release);
     }
 }

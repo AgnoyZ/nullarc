@@ -167,6 +167,7 @@ extern id gNVMTLMainDevice;
   BOOL _presentWindowAttached;       /* W12-NM1: drawable's CAMetalLayer is attached to a window */
   id _presentDrawableLayer;          /* W13-NM2: retained layer for the commit-time attachment re-check */
   uint64_t _presentFenceVa;
+  uint64_t _presentFenceSeq;         /* Wave 14 W14-NM2: monotonic per-frame fence witness sequence */
   NSMutableArray *_handlers;
   NSMutableArray *_scratch;
   NSMutableSet *_resources;
@@ -399,3 +400,6 @@ extern unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1
 @end
 
 NSDictionary *nvmtl_index_argument_fields(NSArray *fields);
+/* Wave 14 W14-NM2: bounded multi-frame drawable present lifecycle + structured telemetry. */
+void nvmtl_present_pool_device_teardown(void);
+void nvmtl_native_telemetry_emit_now(const char *tag);

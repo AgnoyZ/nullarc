@@ -85,7 +85,7 @@ class Wave12Nm1Tests(unittest.TestCase):
         self.assertIn("_presentWindowAttached", h)
         self.assertIn("_presentWindowAttached", m)
         self.assertIn("nvmtl_present_drawable_window_attached", m)
-        self.assertIn("nvmtl_present_native_execute_ex(&pt, &d, _presentFenceVa, 1ull, 0, window_attached,",
+        self.assertIn("nvmtl_present_native_execute_ex(&pt, &d, _presentFenceVa, _presentFenceSeq, 0, window_attached,",
                       m)
         self.assertNotIn("nvmtl_present_native_execute(&pt", m)
         self.assertIn("const int window_attached = _presentWindowAttached ? 1 : 0;", m)

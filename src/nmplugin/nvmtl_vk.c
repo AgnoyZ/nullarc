@@ -6075,6 +6075,19 @@ void nvmtl_vk_native_rec_note_event(nvmtl_drv_native_rec *rec, int is_signal, vo
     if (rec->event_overflow) nvmtl_vk_native_rec_note_ineligible(rec, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
 }
 
+void nvmtl_vk_native_event_host_signal(void *event, uint64_t value)
+{
+    if (!event) return;
+    if (!nvmtl_vk_native_optin_process() &&
+        !nvmtl_vk_native_render_g2_optin_process() &&
+        !nvmtl_vk_native_bus_takeover_optin_process())
+        return;
+    pthread_mutex_lock(&g_native_drv_events_lock);
+    nvmtl_drv_event_slot *slot = nvmtl_drv_event_slot_locked(event, 0);
+    if (slot) nvmtl_native_event_signal(&slot->ev, value);
+    pthread_mutex_unlock(&g_native_drv_events_lock);
+}
+
 int nvmtl_vk_native_rec_record_dispatch(nvmtl_drv_native_rec *rec, void *pipeline,
                                         const uint32_t grid[3], const uint32_t tg[3], int need_barrier)
 {
@@ -6919,6 +6932,7 @@ static nvmtl_drv_done_ctx *nvmtl_drv_done_ctx_alloc(void)
 static void nvmtl_drv_set_metal_event(void *event, uint64_t value)
 {
     if (!event) return;
+    nvmtl_vk_native_event_host_signal(event, value);
     id obj = (__bridge id)event;
     SEL sel = sel_registerName("setSignaledValue:");
     if ([(id)obj respondsToSelector:sel])
@@ -12218,6 +12232,11 @@ typedef struct {
     uint32_t bo_handles[16];
     uint32_t n_bos;
     int submitted;
+    /* Wave 14 W14-NM2: cross-stage Metal event sync for G2 IP_GFX submissions. */
+    nvmtl_native_event *wait_event;
+    uint64_t wait_value;
+    nvmtl_native_event *signal_event;
+    uint64_t signal_value;
 } nvmtl_render_io_ctx;
 
 static void nvmtl_render_io_track_bo(nvmtl_render_io_ctx *c, uint32_t handle)
@@ -12336,7 +12355,8 @@ static int nvmtl_render_io_submit_ib(void *ctx, const uint32_t *ib, uint32_t dwo
     uint64_t seqno = 0ull;
     const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib_ip(
         g_native_async, ib, (size_t)dwords, poison_va, poison_size, n_poison,
-        NULL, 0ull, NULL, 0ull, nvmtl_drv_done_trampoline, c->done,
+        c->wait_event, c->wait_value, c->signal_event, c->signal_value,
+        nvmtl_drv_done_trampoline, c->done,
         NVMTL_PM4_IP_GFX, &seqno);
     if (st != NVMTL_PM4_OK) {
         /* Submission refused: async did not consume `done`; keep BO handles in c for caller cleanup. */
@@ -12540,6 +12560,14 @@ static void nvmtl_g2_bridge_release_refs(nvmtl_drv_done_ctx *done)
 
 int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user)
 {
+    return nvmtl_vk_native_render_g2_commit_ex(cap, NULL, 0ull, 0, NULL, 0ull, on_complete, user);
+}
+
+int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
+                                        void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                        void *signal_event, uint64_t signal_value,
+                                        nvmtl_drv_complete_fn on_complete, void *user)
+{
     if (!cap) {
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_NULL_OR_MALFORMED);
         return -1;
@@ -12569,6 +12597,38 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
     memset(&ioctx, 0, sizeof ioctx);
     ioctx.tc = g_native_phxn;
     ioctx.done = done;
+
+    /* Wave 14 W14-NM2: resolve cross-stage Metal events to the async runtime event slots. A missing slot or
+     * unsupported event fails closed before any GPU work is submitted (done discards the retained signal). */
+    if (wait_event && !wait_satisfied) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        nvmtl_drv_event_slot *ws = nvmtl_drv_event_slot_locked(wait_event, 1);
+        if (ws) ioctx.wait_event = &ws->ev;
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        if (!ioctx.wait_event) {
+            nvmtl_drv_done_ctx_discard(done);
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+            return -1;
+        }
+        ioctx.wait_value = wait_value;
+    }
+    if (signal_event) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        nvmtl_drv_event_slot *ss = nvmtl_drv_event_slot_locked(signal_event, 1);
+        if (ss) ioctx.signal_event = &ss->ev;
+        if (ss && signal_value > ss->promised) ss->promised = signal_value;
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        if (!ioctx.signal_event) {
+            nvmtl_drv_done_ctx_discard(done);
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+            return -1;
+        }
+        ioctx.signal_value = signal_value;
+        done->signal_metal = (void *)CFRetain((CFTypeRef)signal_event);
+        done->signal_value = signal_value;
+    }
 
     /* Mandatory GFX11 SPI attribute ring BO (high window, 64 KiB aligned, 768 KiB on Phoenix). */
     uint32_t h = 0u;

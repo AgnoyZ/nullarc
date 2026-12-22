@@ -37,7 +37,8 @@
  *                    [surface_commit_wait=0|1|inherit]
  *                    [schedule_after_surface_writes=0|1|inherit]
  *                    [ws_wait_internal=0|1|inherit]
- *                    [surface_commit_wait_ms=1..2000|inherit]...
+ *                    [surface_commit_wait_ms=1..2000|inherit]
+ *                    [native_optin=0|1|inherit]...
  *     app <executable-or-*> <profile-name>
  *     deny <executable-or-*>
  *
@@ -112,6 +113,9 @@ typedef struct nvmtl_app_profile {
     char name[NVMTL_APP_PROFILE_NAME_MAX];
     nvmtl_compile_options options;
     nvmtl_runtime_options runtime;
+    /* Wave 14 W14-NM2: per-app native opt-in (0 off, 1 on, -1 inherit). This is
+     * a runtime option: it never changes generated shader code or the cache tag. */
+    int native_optin;
 } nvmtl_app_profile;
 
 static inline void nvmtl_runtime_default(nvmtl_runtime_options *r)
@@ -129,6 +133,7 @@ static inline void nvmtl_profile_default(nvmtl_app_profile *p)
     memset(p, 0, sizeof *p);
     p->options.unroll = 1;
     nvmtl_runtime_default(&p->runtime);
+    p->native_optin = NVMTL_RUNTIME_INHERIT;
 }
 
 /* The executable name, not a path.  getprogname() already returns the base
@@ -212,7 +217,7 @@ static inline int nvmtl_profile_parse_ms(const char *v, int *out)
 static inline int nvmtl_profile_parse(const char *text, size_t len,
                                       const char *identity, nvmtl_app_profile *out)
 {
-    struct prof { char name[NVMTL_APP_PROFILE_NAME_MAX]; nvmtl_compile_options o; nvmtl_runtime_options r; int has_compile, has_runtime; };
+    struct prof { char name[NVMTL_APP_PROFILE_NAME_MAX]; nvmtl_compile_options o; nvmtl_runtime_options r; int native_optin; int has_compile, has_runtime; };
     struct rule { char app[NVMTL_APP_PROFILE_NAME_MAX]; char prof[NVMTL_APP_PROFILE_NAME_MAX]; int deny; };
     static const struct prof empty_prof;
     static const struct rule empty_rule;
@@ -267,6 +272,7 @@ static inline int nvmtl_profile_parse(const char *text, size_t len,
             strncat(profs[nprof].name, tok[1], sizeof profs[nprof].name - 1);
             profs[nprof].o.unroll = 1;
             nvmtl_runtime_default(&profs[nprof].r);
+            profs[nprof].native_optin = NVMTL_RUNTIME_INHERIT;
             profs[nprof].has_compile = 0;
             profs[nprof].has_runtime = 0;
             for (int i = 2; i < nt; i++) {
@@ -287,6 +293,10 @@ static inline int nvmtl_profile_parse(const char *text, size_t len,
                     profs[nprof].has_runtime = 1;
                 } else if (!strcmp(tok[i], "surface_commit_wait_ms")) {
                     if (nvmtl_profile_parse_ms(eq + 1, &profs[nprof].r.surface_commit_wait_ms) != 0) return -1;
+                    profs[nprof].has_runtime = 1;
+                } else if (!strcmp(tok[i], "native_optin")) {
+                    if (nvmtl_profile_parse_tristate(eq + 1, &profs[nprof].native_optin) != 0) return -1;
+                    /* Runtime-only: never changes the shader cache namespace/tag. */
                     profs[nprof].has_runtime = 1;
                 } else {
                     return -1;                          /* unknown option: refuse, never ignore */
@@ -332,6 +342,7 @@ static inline int nvmtl_profile_parse(const char *text, size_t len,
             out->matched = 1;
             out->options = profs[p].o;
             out->runtime = profs[p].r;
+            out->native_optin = profs[p].native_optin;
             out->runtime_only = (!profs[p].has_compile && profs[p].has_runtime) ? 1 : 0;
             strncat(out->name, profs[p].name, sizeof out->name - 1);
             return 0;

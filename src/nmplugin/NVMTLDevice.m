@@ -25,6 +25,9 @@
 #include "nvmtl_video_decode_gate.h"
 #include "nvmtl_wave_size.h"
 #include "nvmtl_surface_keep.h"   /* pure bounded grace/cap policy + root-sharing compatibility for the WS backing pin */
+#include "nvmtl_app_profile.h"    /* Wave 14 W14-NM2: per-app native opt-in + profile cache namespace */
+#include "nvmtl_native_optin.h"   /* Wave 14 W14-NM2: default-OFF per-app native opt-in guard */
+static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch_key, nvmtl_surface_roots_key;
 #include "nvmtl_surface_key.h"    /* compact per-(surfaceID, plane) key for the shared root map */
 #include "nvmtl_ws_hotpath.h"     /* Wave 7A / P12-1: bounded WindowServer hot-path caches, elision & pools */
 #include "nvmtl_compute_backend.h"   /* Stage 0 compute routing: default radv, zero behaviour change (docs/NATIVE-COMPUTE-BACKEND.md) */
@@ -685,10 +688,27 @@ static void nvmtl_install_hw_resource_pools(id dev)
     nvlog("  hw resource pools: installed 3 (slot 2 + count)");
 }
 - (void)dealloc {
+    nvmtl_present_pool_device_teardown();
+    /* Wave 14 W14-NM2: drop the cached drawable/root backings before the device
+     * goes away so retired/resized IOSurfaces release their SurfaceShare export
+     * slots and live_end returns to 0 on device teardown. */
+    {
+        NSMutableDictionary *keep = objc_getAssociatedObject(self, &nvmtl_surface_keep_key);
+        if (keep) [keep removeAllObjects];
+        NSMutableDictionary *roots = objc_getAssociatedObject(self, &nvmtl_surface_roots_key);
+        if (roots) [roots removeAllObjects];
+        NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
+        if (cache) [cache removeAllObjects];
+    }
+    if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
     nvmtl_native_bus_objc_device_dealloc();
 }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
     nvlog("-[NVMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
+    /* Wave 14 W14-NM2: resolve the per-app profile + native opt-in once per
+     * process BEFORE any native gate caches its decision. Default-OFF: an
+     * unprofiled, non-allowlisted process gets the exact unchanged path. */
+    (void)nvmtl_app_profile_this_process();
     self = [super initWithAcceleratorPort:port];
     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
     {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
@@ -1256,7 +1276,6 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     return rc;
 }
 
-static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch_key, nvmtl_surface_roots_key;
 // A surface's backing (a private image, or the surface's own pages imported for the GPU) lives as long as the application
 // keeps the surface, not just as long as one of its wrappers: CoreImage makes a new MTLTexture for every pass over a
 // pooled IOSurface and lets the previous one go first, and with only the weak cache entry the next pass would get a fresh
@@ -1411,13 +1430,14 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     nvmtl_surface_keep_maybe_log(keep);
 }
 
-/* Wave 11 (W11-NM1): when this process's live selector-23 bindings approach the 64-entry kernel table ceiling
- * during burst churn (e.g. >64 writable IOSurfaces created/destroyed within the 500 ms keep grace window),
- * proactively evict dead (CFGetRetainCount <= 1) shared-grant entries from the keep table and let their textures
- * deallocate OUTSIDE @synchronized(dev) so PHXN_SS_OP_RELEASE frees slots before the next bind runs. Active
- * surfaces with external owners (CFGetRetainCount > 1) are never touched. */
+/* Wave 11 (W11-NM1) + Wave 14 (W14-NM2): evict dead (CFGetRetainCount <= 1) shared-grant entries from the keep
+ * table on demand and let their textures deallocate OUTSIDE @synchronized(dev) so PHXN_SS_OP_RELEASE frees
+ * SurfaceShare slots promptly. This runs on every drawable cold miss, so a CAMetalLayer resize or retired drawable
+ * pool returns its old export slots before the next bind runs (live stays bounded by the drawable pool size, well
+ * below the 64-entry kernel table) instead of waiting for the 500 ms grace or the 48-slot ceiling. Active surfaces
+ * with external owners (CFGetRetainCount > 1) are never touched. */
 static void nvmtl_surface_keep_reclaim_dead_shared(id dev) {
-    if (!dev || nvmtl_surf_share_live_count() < 48u) return;
+    if (!dev || nvmtl_surf_share_live_count() == 0u) return;
     @autoreleasepool {
         NSMutableArray *dropped = nil;
         @synchronized (dev) {
