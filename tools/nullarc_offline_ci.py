@@ -801,10 +801,6 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "live key probe, and phx_gfxoff_soak.sh CPPC_EPP=160/128/64 fail-closed tests"
             ),
             uses_make=True,
-            # The soak compatibility tests alone take ~125-160 s under ASan and exceed the
-            # 180 s default per-suite timeout under --jobs 2 load (pre-existing; unrelated to
-            # W12-NM1). Give this soak suite the same explicit budget as other long suites.
-            timeout_s=600,
         ),
         SuiteSpec(
             name="security-phx-sysctl-oid-capacity",
