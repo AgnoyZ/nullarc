@@ -297,8 +297,9 @@ static void test_stage3_3d_isa_and_metadata(void)
 static void test_scene_builder_and_pm4_validation(void)
 {
     uint32_t ib_words[4096];
-    static const size_t k_expected_ndw[NVMTL_G2_SCENE_COUNT] = { 576u, 828u, 591u, 0u };
-    static const uint32_t k_expected_pkts[NVMTL_G2_SCENE_COUNT] = { 162u, 234u, 167u, 0u };
+    /* Wave 13 W13-NM1: +1 packet (+3 dw) per 1x scene for the RADV-parity PA_SC_MODE_CNTL_0=0x22 write. */
+    static const size_t k_expected_ndw[NVMTL_G2_SCENE_COUNT] = { 579u, 831u, 594u, 0u };
+    static const uint32_t k_expected_pkts[NVMTL_G2_SCENE_COUNT] = { 163u, 235u, 168u, 0u };
     static const uint32_t k_expected_attr_base[3] = { 0x80000000u, 0x8000000Cu, 0x80000018u };
 
     for (uint32_t id = 0u; id < 3u; id++) {
