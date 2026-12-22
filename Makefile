@@ -3188,19 +3188,6 @@ test-v090-release-automation: test-wave7-staging
 	@echo "test-v090-release-automation: OK (v0.9.0 release profile + Wave 7 staging/docs offline gates)"
 # ---- End Wave 7 / v0.9.0 Staging Verifier & Release Bundle Gates ----
 
-# ---- Item 247: NullArcStatus.app (ErhaiStatus BSD-2-Clause-Patent port, strictly offline/userland) ----
-NULLARC_STATUS_OUT ?= build/nullarc-status
-.PHONY: build-nullarc-status test-nullarc-status nullarc-status-dump-json
-build-nullarc-status:
-	nice -n 15 python3 -B tools/nullarc-status/build.py $(NULLARC_STATUS_OUT)
-
-test-nullarc-status:
-	OUT=$(TEST_BIN_DIR)/nullarc-status nice -n 15 bash tools/nullarc-status/tests/run
-
-nullarc-status-dump-json: build-nullarc-status
-	$(NULLARC_STATUS_OUT)/NullArcStatus.app/Contents/MacOS/NullArcStatus --dump-json
-# ---- End Item 247 ----
-
 # ---- Unified Offline CI Gate & Read-Only Host Health Check (Item 176, strictly offline / read-only) ----
 .PHONY: test-health-and-ci offline-ci offline-ci-dry-run health-check
 test-health-and-ci:
