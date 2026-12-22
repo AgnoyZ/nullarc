@@ -785,6 +785,9 @@ def build_suite_catalog() -> List[SuiteSpec]:
             name="security-sdma6-gfxoff-soak",
             group="security",
             command=("make", "-j1", "test-gfxoff-sdma0"),
+            # This ASan/UBSan soak (SDMA6 recovery + SMU13 EDC_GFX + phx_gfxoff_soak) runs ~260 s warm on an
+            # x86_64 host, so the 180 s default timeout always expired before it finished.
+            timeout_s=600,
             description=(
                 "SDMA6 stop/resume/recovery ASan/UBSan suite, GFXOFF state-machine tests, "
                 "Wave 9A SMU13 EDC_GFX transient/sustained policy + idle-power A/B report + "

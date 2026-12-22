@@ -79,7 +79,11 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 11 / W11-NM2 (Item 236: standalone NVMTL_NATIVE_BUS_TAKEOVER
 # opt-in gate + nvmtl_vk_native_phxn_connection() export in nvmtl_vk.c); the
 # descriptor refresh patch still applies cleanly with zero context drift.
-BASELINE_SHA256 = "dadc50326b68fdef68120876c21c1a252b8f54b64994b29bb469fdee963bedc8"
+# Re-pinned for Wave 12 / W12-NM2 (Item 240: G2 depth/stencil plane-clear host
+# fill bridge nvmtl_render_io_fill_native + nvmtl_vk_native_buf_size in
+# nvmtl_vk.c); the descriptor refresh patch still applies cleanly with zero
+# context drift.
+BASELINE_SHA256 = "29a9682694c900939d12feb1fe374844e7b59499c596d6683a9cc813b45deb86"
 
 
 def function(text, signature):
