@@ -856,6 +856,7 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     // and holding these until the command buffer itself died filled VRAM until allocations were refused.
     [_scratch removeAllObjects]; _e78Ring = nil; _e78RingOff = 0; memset(_g79BRing, 0, sizeof _g79BRing);
     [(NVMTLResSet *)_resources removeAllObjects]; [_stTwins removeAllObjects];
+    nvmtl_bus_iosurf_leases_clear(self);
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
