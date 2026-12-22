@@ -1972,7 +1972,9 @@ static int g2_rt_build_pass_tbl(const nvmtl_g2_pass_desc_t *pass, g2_rt_exp_tbl 
                             NVMTL_G2_S_028044_FORMAT(db_s_fmt) |
                             NVMTL_G2_S_028044_SW_MODE(has_stencil ? dt->s_sw_mode : 0u) |
                             NVMTL_G2_S_028044_ITERATE_256(1u) |
-                            NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(1u));
+                            /* Parity with the emitter and Mesa radv_image_tile_stencil_disabled(): only a
+                             * depth-only surface may disable the stencil half of the HTILE block. */
+                            NVMTL_G2_S_028044_TILE_STENCIL_DISABLE(has_stencil ? 0u : 1u));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028048_DB_Z_READ_BASE, (uint32_t)(z_base_256b & 0xFFFFFFFFull));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_02804C_DB_STENCIL_READ_BASE, (uint32_t)(s_base_256b & 0xFFFFFFFFull));
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028050_DB_Z_WRITE_BASE, (uint32_t)(z_base_256b & 0xFFFFFFFFull));
@@ -2824,17 +2826,6 @@ static int g2_rt_register_isa(const nvmtl_g2_runtime_submit_io *io,
     return 0;
 }
 
-static nvmtl_gfx11_ext_format g2_rt_map_ext_format(nvmtl_g2_color_format_t fmt)
-{
-    switch (fmt) {
-    case NVMTL_G2_COLOR_FMT_RGBA8_UNORM: return NVMTL_GFX11_FMT_RGBA8_UNORM;
-    case NVMTL_G2_COLOR_FMT_BGRA8_UNORM: return NVMTL_GFX11_FMT_BGRA8_UNORM;
-    case NVMTL_G2_COLOR_FMT_RGBA8_SRGB: return NVMTL_GFX11_FMT_RGBA8_SRGB;
-    case NVMTL_G2_COLOR_FMT_RGBA16_FLOAT: return NVMTL_GFX11_FMT_RGBA16_FLOAT;
-    default: return NVMTL_GFX11_FMT_INVALID;
-    }
-}
-
 static int g2_rt_map_g0_format(uint32_t mtl_fmt, nvmtl_gfx11_rt_format *out)
 {
     if (!out) return -1;
@@ -2921,47 +2912,23 @@ static int g2_rt_emit_resolve_suffix(const nvmtl_g2_pass_desc_t *pass,
                                      uint64_t *fail_mask, const char **fail_msg)
 {
     const nvmtl_g2_color_target_t *rt0 = &pass->color_targets[0];
+    (void)ib;
     if (!rt0->has_resolve || pass->sample_count != 4u) return 0;
-    nvmtl_gfx11_ext_format efmt = g2_rt_map_ext_format(rt0->format);
-    if (efmt == NVMTL_GFX11_FMT_INVALID) {
-        *fail_mask = NVMTL_G2_FB_UNSUPPORTED_RESOLVE;
-        *fail_msg = "resolve target format unsupported by GFX11 resolve emitter";
-        return -1;
-    }
-    nvmtl_gfx11_ext_resolve_desc rd;
-    memset(&rd, 0, sizeof rd);
-    rd.src.gpu_va = rt0->gpu_va;
-    rd.src.width = rt0->width;
-    rd.src.height = rt0->height;
-    rd.src.pitch_bytes = rt0->pitch_bytes;
-    rd.src.format = efmt;
-    rd.src.sample_count = 4u;
-    rd.src.write_mask = 0u;
-    rd.dst.gpu_va = rt0->resolve_gpu_va;
-    rd.dst.width = rt0->resolve_width;
-    rd.dst.height = rt0->resolve_height;
-    rd.dst.pitch_bytes = rt0->resolve_pitch_bytes;
-    rd.dst.format = efmt;
-    rd.dst.sample_count = 1u;
-    rd.dst.write_mask = 0u;
-    rd.src_span_bytes = (uint64_t)rt0->pitch_bytes * (uint64_t)rt0->height * 4ull;
-    rd.dst_span_bytes = (uint64_t)rt0->resolve_pitch_bytes * (uint64_t)rt0->resolve_height;
-    const size_t saved = ib->ndw;
-    uint32_t ndw = 0u;
-    const nvmtl_gfx11_ext_status est = nvmtl_gfx11_ext_emit_resolve(ib, &rd, &ndw);
-    if (est != NVMTL_GFX11_EXT_OK || ndw != NVMTL_EXT_RESOLVE_DW) {
-        ib->ndw = saved;
-        *fail_mask = NVMTL_G2_FB_UNSUPPORTED_RESOLVE;
-        *fail_msg = "GFX11 resolve slice emit/validation failed";
-        return -1;
-    }
-    if (nvmtl_gfx11_ext_validate_resolve_ib(ib->buf + saved, ndw, &rd, NULL) != NVMTL_GFX11_EXT_OK) {
-        ib->ndw = saved;
-        *fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
-        *fail_msg = "GFX11 resolve slice invariant rejection";
-        return -1;
-    }
-    return 0;
+    /* FAIL-CLOSED: a 4x -> 1x resolve is a *sampling* pass. It has to bind a pixel shader that reads the
+     * multisampled source as a texture2d_ms (RADV does exactly this: radv_meta_nir_build_resolve_fs() samples
+     * nir_txf_ms at each of the four samples and averages them) plus the matching T#/S# and NGG-VS. This
+     * runtime has none of that: nvmtl_gfx11_ext_emit_resolve() only rebinds CB0 to the destination, sets a
+     * fullscreen viewport and issues a 3-vertex draw. Whatever PS happened to be bound for the caller's draws
+     * is what runs, so the "resolved" image is that shader's flat output at stale USER_DATA_PS values -- which
+     * is exactly the msaa4x_resolve symptom (first mismatch (63,0) = 128,64,191,255, a colour no MSAA average
+     * of the red/black source can produce, and only 2016/4096 pixels matching).
+     *
+     * The AIR front end refuses texture2d_ms outright (air_nir_frontend.c: "argument %ld is a non-2D AIR
+     * texture, which is not yet supported"), so a real resolve PS cannot be produced yet. Emitting a draw that
+     * paints garbage is worse than falling back, so refuse until the MSAA sampling shader exists. */
+    *fail_mask = NVMTL_G2_FB_UNSUPPORTED_RESOLVE;
+    *fail_msg = "4x MSAA resolve needs a texture2d_ms sampling PS, which the AIR front end cannot yet emit";
+    return -1;
 }
 
 /* ---- Wave 10 W10-NM1: vertex descriptor / per-draw state helpers ---------------------------------------------- */
@@ -3472,6 +3439,44 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                               "stencil clear requires a separate D32F_S8 stencil plane");
         if (da->load_action == NVMTL_G2_MTL_LOAD_CLEAR || da->stencil_load_action == NVMTL_G2_MTL_LOAD_CLEAR)
             need_any_clear = 1;
+
+        /* Wave 12 W12-NM2: honour MTLLoadActionClear on the depth/stencil plane itself.
+         *
+         * G2 programs the DB with HTILE off (DB_HTILE_SURFACE=0, DB_HTILE_DATA_BASE=0, and
+         * DB_Z_INFO.TILE_SURFACE_ENABLE=0), so DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE
+         * have nothing to clear: on GFX11 those bits act on HiZ/HTILE metadata, not on the plane. RADV never
+         * depends on them either -- radv_fast_clear_depth() writes HTILE metadata and
+         * emit_depthstencil_clear() runs a fullscreen meta shader. With neither, a cleared depth attachment
+         * keeps whatever the backing held.
+         *
+         * That backing is zero-filled (nvmtl_vk_native_buf_create_g2_surface: memset(host, 0, size)), i.e.
+         * depth 0.0, while Metal asked for clearDepth (1.0 in the probe) and the pipeline tests Less. Every
+         * fragment then compares z < 0.0 and is rejected, which is exactly the depth_d32f_overlap symptom
+         * (0/4096, all pixels still the cleared 0,0,0,0 -- neither quad drew).
+         *
+         * Fill the plane here instead. A cleared plane holds one repeated element, so the write is invariant
+         * under the SW_64KB_Z_X element permutation and needs no tiling maths. */
+        if (da->load_action == NVMTL_G2_MTL_LOAD_CLEAR && da->z_native_buf) {
+            if (!io->fill_native)
+                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
+                                  "depth clear requires the host plane-fill bridge (no GPU depth clear exists without HTILE)");
+            uint32_t depth_bits = 0u;
+            {
+                const float cd = da->clear_depth;
+                memcpy(&depth_bits, &cd, sizeof depth_bits);
+            }
+            if (io->fill_native(io->ctx, da->z_native_buf, 0ull, da->z_native_buf_size,
+                                4u, depth_bits) != 0)
+                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR, "depth plane clear fill failed");
+        }
+        if (da->stencil_load_action == NVMTL_G2_MTL_LOAD_CLEAR && da->stencil_native_buf) {
+            if (!io->fill_native)
+                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR,
+                                  "stencil clear requires the host plane-fill bridge (no GPU stencil clear exists without HTILE)");
+            if (io->fill_native(io->ctx, da->stencil_native_buf, 0ull, da->stencil_native_buf_size,
+                                1u, (uint32_t)da->clear_stencil) != 0)
+                return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_CLEAR, "stencil plane clear fill failed");
+        }
 
         pass.depth_target.format = g2df;
         pass.depth_target.z_gpu_va = da->z_gpu_va;

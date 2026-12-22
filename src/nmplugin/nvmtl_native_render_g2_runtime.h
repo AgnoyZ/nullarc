@@ -644,6 +644,20 @@ typedef struct {
     int (*submit_ib)(void *ctx, const uint32_t *ib, uint32_t dwords,
                      const uint64_t *poison_va, const uint64_t *poison_size, uint32_t n_poison,
                      uint64_t *out_seqno);
+    /* Wave 12 W12-NM2: fill a host-mapped native VMID-B BO with a repeating 32-bit pattern.
+     *
+     * GFX11 cannot clear a depth/stencil plane from DB_RENDER_CONTROL when HiZ/HTILE is disabled, which is
+     * exactly how G2 programs the DB (DB_HTILE_SURFACE=0, DB_HTILE_DATA_BASE=0, TILE_SURFACE_ENABLE=0). RADV
+     * therefore never relies on that bit: it either fast-clears HTILE metadata or runs a fullscreen meta clear
+     * shader. G2 has neither, so a Metal `MTLLoadActionClear` on a depth/stencil attachment has to be honoured
+     * by writing the plane itself. Every element of a cleared plane holds the same value, so the write is
+     * invariant under the SW_64KB_Z_X element permutation and needs no tiling maths.
+     *
+     * `native_buf` is the opaque nvmtl_native_buf* the capture recorded; the bridge resolves its CPU mapping.
+     * `elem_bytes` is 4 (D32F) or 1 (S8); `pattern` is repeated every `elem_bytes` for the whole span.
+     * Return 0 on success. When the callback is NULL a Clear load action fails closed. */
+    int (*fill_native)(void *ctx, void *native_buf, uint64_t byte_offset, uint64_t bytes,
+                       uint32_t elem_bytes, uint32_t pattern);
     void *ctx;
 
     uint64_t attr_ring_va;

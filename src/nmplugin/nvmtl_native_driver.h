@@ -218,6 +218,8 @@ int nvmtl_vk_native_buf_is_coherent(void *nb);
 void     *nvmtl_vk_native_buf_host(void *nb);
 uint64_t  nvmtl_vk_native_buf_va(void *nb);
 uint32_t  nvmtl_vk_native_buf_handle(void *nb);
+/* Wave 12 W12-NM2: byte length of the VMID B BO (0 when nb is NULL). */
+uint64_t  nvmtl_vk_native_buf_size(void *nb);
 
 /* CPU may write the native copy (contents / didModifyRange / zero-fill): mark B authoritative. */
 void nvmtl_vk_native_buf_touch(void *nb);

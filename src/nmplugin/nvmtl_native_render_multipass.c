@@ -1471,6 +1471,7 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
             memset(&g2_io, 0, sizeof g2_io);
             g2_io.register_isa = io->register_isa;
             g2_io.alloc_scratch = io->alloc_scratch;
+            g2_io.fill_native = io->fill_native;
             g2_io.ctx = io->ctx;
             g2_io.attr_ring_va = io->attr_ring_va;
             g2_io.attr_ring_bytes = io->attr_ring_bytes;

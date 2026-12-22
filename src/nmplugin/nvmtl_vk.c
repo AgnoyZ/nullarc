@@ -6505,6 +6505,7 @@ int nvmtl_vk_native_buf_is_coherent(void *p)
 void *nvmtl_vk_native_buf_host(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? nb->host : NULL; }
 uint64_t nvmtl_vk_native_buf_va(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? nb->va : 0; }
 uint32_t nvmtl_vk_native_buf_handle(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? nb->handle : 0; }
+uint64_t nvmtl_vk_native_buf_size(void *p) { nvmtl_native_buf *nb = (nvmtl_native_buf *)p; return nb ? (uint64_t)nb->size : 0ull; }
 
 void nvmtl_vk_native_buf_touch(void *p)
 {
@@ -12257,6 +12258,48 @@ static int nvmtl_render_io_register_isa(void *ctx, const uint32_t *isa, uint32_t
     return 0;
 }
 
+/* Wave 12 W12-NM2: fill a host-mapped native VMID-B BO with a repeated 32-bit pattern.
+ *
+ * Used for MTLLoadActionClear on a G2 depth/stencil attachment. G2 programs the DB with HTILE off, so
+ * DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE cannot clear the plane (they act on HiZ/HTILE
+ * metadata on GFX11) and RADV itself never relies on them. The G2 surface BOs are allocated CPU-mapped and
+ * coherent (nvmtl_vk_native_buf_create_g2_surface), so the clear is a host fill of the mapping.
+ *
+ * A cleared plane holds one repeated element, so writing the pattern across the whole span is invariant under
+ * the SW_64KB_Z_X element permutation. The mapping is marked native-authoritative afterwards so the next
+ * submission's acquire does not overwrite it from the (unrelated) RADV fallback mapping. */
+static int nvmtl_render_io_fill_native(void *ctx, void *native_buf, uint64_t byte_offset, uint64_t bytes,
+                                       uint32_t elem_bytes, uint32_t pattern)
+{
+    nvmtl_render_io_ctx *c = (nvmtl_render_io_ctx *)ctx;
+    if (!c || !native_buf || bytes == 0ull) return -1;
+    if (elem_bytes != 1u && elem_bytes != 2u && elem_bytes != 4u) return -1;
+    if ((byte_offset % elem_bytes) != 0ull || (bytes % elem_bytes) != 0ull) return -1;
+    uint8_t *host = (uint8_t *)nvmtl_vk_native_buf_host(native_buf);
+    const uint64_t size = nvmtl_vk_native_buf_size(native_buf);
+    if (!host || size == 0ull || byte_offset > size || bytes > size - byte_offset) return -1;
+
+    uint8_t *dst = host + byte_offset;
+    const uint64_t elems = bytes / elem_bytes;
+    if (elem_bytes == 1u) {
+        memset(dst, (int)(pattern & 0xFFu), (size_t)elems);
+    } else if (elem_bytes == 2u) {
+        for (uint64_t i = 0ull; i < elems; i++) {
+            dst[i * 2ull + 0ull] = (uint8_t)(pattern & 0xFFu);
+            dst[i * 2ull + 1ull] = (uint8_t)((pattern >> 8) & 0xFFu);
+        }
+    } else {
+        for (uint64_t i = 0ull; i < elems; i++) {
+            dst[i * 4ull + 0ull] = (uint8_t)(pattern & 0xFFu);
+            dst[i * 4ull + 1ull] = (uint8_t)((pattern >> 8) & 0xFFu);
+            dst[i * 4ull + 2ull] = (uint8_t)((pattern >> 16) & 0xFFu);
+            dst[i * 4ull + 3ull] = (uint8_t)((pattern >> 24) & 0xFFu);
+        }
+    }
+    nvmtl_vk_native_buf_touch(native_buf);
+    return 0;
+}
+
 static int nvmtl_render_io_alloc_scratch(void *ctx, uint32_t bytes_per_wave, uint32_t waves,
                                          uint64_t *out_va, uint32_t *out_bytes)
 {
@@ -12649,6 +12692,7 @@ int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_co
     io.register_isa = nvmtl_render_io_register_isa;
     io.alloc_scratch = nvmtl_render_io_alloc_scratch;
     io.submit_ib = nvmtl_render_io_submit_ib;
+    io.fill_native = nvmtl_render_io_fill_native;
     io.ctx = &ioctx;
     io.attr_ring_va = attr_va;
     io.attr_ring_bytes = attr_bytes;
@@ -12840,6 +12884,7 @@ int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_c
     bio.io.register_isa = nvmtl_render_io_register_isa;
     bio.io.alloc_scratch = nvmtl_render_io_alloc_scratch;
     bio.io.submit_ib = nvmtl_render_io_submit_ib;
+    bio.io.fill_native = nvmtl_render_io_fill_native;
     bio.io.ctx = &ioctx;
     bio.io.attr_ring_va = attr_va;
     bio.io.attr_ring_bytes = attr_bytes;
