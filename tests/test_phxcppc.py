@@ -82,6 +82,21 @@ class PhxCPPCTests(unittest.TestCase):
         for name in names:
             self.assertEqual(TEXT.count(f'OID_AUTO, {name},'), 1, name)
             self.assertEqual(TEXT.count(f'&sysctl__debug_{name}'), 1, name)
+        # Item 245: runtime ACPI PMF sysctls ride the same late registration list.
+        pmf = re.findall(r'sysctl__debug_(phx_pmf_\w+)', oids)
+        self.assertEqual(pmf, ['phx_pmf_supported', 'phx_pmf_dytc_ver', 'phx_pmf_dytc_status',
+                               'phx_pmf_dytc_mode', 'phx_pmf_dytc_reassert', 'phx_pmf_alib_mw',
+                               'phx_pmf_applies', 'phx_pmf_errors', 'phx_pmf_rejected',
+                               'phx_pmf_last_err', 'phx_pmf_disarmed'])
+        for name in pmf:
+            self.assertEqual(TEXT.count(f'OID_AUTO, {name},'), 1, name)
+            self.assertEqual(TEXT.count(f'&sysctl__debug_{name}'), 1, name)
+        # XNU sysctl_root() spins on EAGAIN: no PMF refusal path may return it.
+        self.assertNotIn('return EAGAIN', TEXT)
+        self.assertNotIn('kErrEAGAIN', TEXT)
+        self.assertIn('kErrEBUSY = 16', (SRC / 'PhxPmfCore.h').read_text())
+        self.assertIn('kErrEINVAL = 22', (SRC / 'PhxPmfCore.h').read_text())
+        self.assertIn('kErrENOTSUP = 45', (SRC / 'PhxPmfCore.h').read_text())
         # injected by the bootloader, started before BSD: the oids go up from a deferred thread call
         late = function(TEXT, 'void PhxCPPC::late(')
         self.assertIn('for (struct sysctl_oid *o : kOids)\n        sysctl_register_oid(o);', late)
@@ -89,6 +104,45 @@ class PhxCPPCTests(unittest.TestCase):
         stop = function(TEXT, 'void PhxCPPC::stop(')
         self.assertIn('if (registered)\n        for (struct sysctl_oid *o : kOids)\n            sysctl_unregister_oid(o);', stop)
         self.assertLess(stop.index('thread_call_cancel_wait(regCall);'), stop.index('sysctl_unregister_oid'))
+
+    def test_pmf_bridge_contract_and_build(self):
+        # Pure core has no IOKit/libkern dependency; bridge serializes ACPI on its own lock.
+        core_h = (SRC / 'PhxPmfCore.h').read_text()
+        core_cpp = (SRC / 'PhxPmfCore.cpp').read_text()
+        for text in (core_h, core_cpp):
+            self.assertNotIn('#include <IOKit', text)
+            self.assertNotIn('#include <libkern', text)
+            self.assertNotIn('wrmsr', text)
+        self.assertIn('kDytcCmdQuery = 0x00000001u', core_h)
+        self.assertIn('kDytcCmdGet = 0x00000002u', core_h)
+        self.assertIn('kDytcCmdClearMmcOverride = 0x000FB001u', core_h)
+        self.assertIn('kDytcCmdDuap = 0x00105001u', core_h)
+        self.assertIn('kAlibFuncPowerLimit = 0x0Cu', core_h)
+        self.assertIn('kAlibPacketBytes = 17u', core_h)
+        self.assertIn('kAlibMinMw = 15000u', core_h)
+        self.assertIn('kAlibMaxMw = 50000u', core_h)
+        self.assertIn('kMinWriteCooldownMs = 1000u', core_h)
+        self.assertIn('kMaxConsecutiveFailures = 3u', core_h)
+        self.assertIn('#include \"PhxPmfCore.h\"', TEXT)
+        self.assertIn('static IOLock *gPmfLock = nullptr;', TEXT)
+        self.assertIn('IOACPIPlatformDevice *gPmfVpc0', TEXT)
+        self.assertIn('evaluateObject("DYTC"', TEXT)
+        self.assertIn('evaluateObject("ALIB"', TEXT)
+        self.assertIn('validateObject("ALIB")', TEXT)
+        self.assertIn('gPmfAlibPresent = sbFound && gPmfSb->validateObject("ALIB") == kIOReturnSuccess;', TEXT)
+        self.assertIn('gPmf.setSupported(vpcFound && sbFound && alibFound);', TEXT)
+        self.assertIn('if (!gPmfSb || !gPmfAlibPresent || !packet || len == 0)', TEXT)
+        # ALIB evaluation discards the ACPI return object via nullptr (no OSObject to leak).
+        self.assertIn('evaluateObject("ALIB", nullptr, params, 2)', TEXT)
+        # The kext build compiles the pure core and signs the bundle for --deep --strict verification.
+        build = (SRC / 'build.sh').read_text()
+        self.assertIn('PhxPmfCore.cpp', build)
+        self.assertIn('codesign --verify --deep --strict', build)
+        # PMF bridge must not touch the CPU MSR path lock or write MSRs.
+        pmf = TEXT[TEXT.index('// ---- Item 245:'):TEXT.index('class PhxCPPC :')]
+        self.assertNotIn('wrmsr', pmf)
+        self.assertNotIn('mp_rendezvous', pmf)
+        self.assertIn('IOLockLock(gPmfLock)', pmf)
 
     def test_info_plist_metadata(self):
         with open(SRC / 'Info.plist', 'rb') as f:
@@ -105,8 +159,9 @@ class PhxCPPCTests(unittest.TestCase):
         self.assertEqual(personality['IOProviderClass'], 'IOResources')
         self.assertEqual(personality['IOMatchCategory'], 'PhxCPPC')
         self.assertEqual(set(info['OSBundleLibraries']),
-                         {'com.apple.kpi.bsd', 'com.apple.kpi.iokit', 'com.apple.kpi.libkern',
-                          'com.apple.kpi.mach', 'com.apple.kpi.unsupported'})
+                         {'com.apple.iokit.IOACPIFamily', 'com.apple.kpi.bsd', 'com.apple.kpi.iokit',
+                          'com.apple.kpi.libkern', 'com.apple.kpi.mach', 'com.apple.kpi.unsupported'})
+        self.assertEqual(info['OSBundleLibraries']['com.apple.iokit.IOACPIFamily'], '1.4')
         # the only external KPI it needs beyond libkern: mp_rendezvous_no_intrs and cpu_number
         self.assertIn('void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);', TEXT)
         self.assertIn('int cpu_number(void);', TEXT)

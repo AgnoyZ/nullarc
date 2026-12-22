@@ -15,10 +15,14 @@
 // MSRs: AMD64 APM vol. 2 / Linux arch/x86/include/asm/msr-index.h.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <libkern/OSAtomic.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 #include <kern/thread_call.h>
+#include <kern/clock.h>
+#include "PhxPmfCore.h"
 
 extern "C" {
 void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);
@@ -251,10 +255,342 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_apply, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
             "write 1: write epp/min/max (desired 0) on every CPU");
 SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, handleBoost, "I",
             "core performance boost (HWCR CpbDis clear) 1 on / 0 off");
+
+// ---- Item 245: runtime native ACPI PMF guard (VPC0.DYTC + \_SB.ALIB) ----------------------------------------------
+// Thin IOKit bridge over phxpmf::Core. All ACPI evaluations are serialized on gPmfLock, separate from the MSR
+// lock gLock, and nothing here issues an MSR write. The module is opt-in: startup only probes read-only DYTC
+// query/status; every write requires an explicit sysctl. Refusals return EINVAL / EBUSY / ENOTSUP, never EAGAIN.
+static IOLock *gPmfLock = nullptr;
+static IOACPIPlatformDevice *gPmfSb = nullptr;
+static IOACPIPlatformDevice *gPmfVpc0 = nullptr;
+static phxpmf::Core gPmf;
+static bool gPmfBackendSet = false;
+static bool gPmfAlibPresent = false;
+
+static uint64_t pmfNowMs(void *) {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ull;
+}
+
+static bool pmfDytcEval(void *, uint32_t cmd, uint32_t *result) {
+    if (!gPmfVpc0)
+        return false;
+    OSNumber *arg = OSNumber::withNumber(static_cast<unsigned long long>(cmd), 32);
+    if (!arg)
+        return false;
+    OSObject *params[1] = { arg };
+    OSObject *res = nullptr;
+    const IOReturn kr = gPmfVpc0->evaluateObject("DYTC", result ? &res : nullptr, params, 1);
+    arg->release();
+    if (kr != kIOReturnSuccess) {
+        if (res)
+            res->release();
+        return false;
+    }
+    if (result) {
+        OSNumber *num = OSDynamicCast(OSNumber, res);
+        if (!num) {
+            if (res)
+                res->release();
+            return false;
+        }
+        *result = static_cast<uint32_t>(num->unsigned64BitValue());
+    }
+    if (res)
+        res->release();
+    return true;
+}
+
+static bool pmfAlibEval(void *, uint32_t func, const uint8_t *packet, uint32_t len) {
+    if (!gPmfSb || !gPmfAlibPresent || !packet || len == 0)
+        return false;
+    OSNumber *fn = OSNumber::withNumber(static_cast<unsigned long long>(func), 32);
+    OSData *data = OSData::withBytes(packet, len);
+    if (!fn || !data) {
+        if (fn)
+            fn->release();
+        if (data)
+            data->release();
+        return false;
+    }
+    OSObject *params[2] = { fn, data };
+    // result = nullptr: IOACPIPlatformDevice evaluates the method and discards any return object
+    // internally, so no OSObject is retained or leaked here, and a method with no return value
+    // (the AE_AML_NO_RETURN_VALUE class seen on Firebat, BUGS.md B-01) is tolerated. Existence is
+    // verified once at probe time with validateObject("ALIB").
+    const IOReturn kr = gPmfSb->evaluateObject("ALIB", nullptr, params, 2);
+    fn->release();
+    data->release();
+    return kr == kIOReturnSuccess;
+}
+
+static bool pmfAcpiNameMatches(IORegistryEntry *e, const char *name) {
+    if (!e || !name)
+        return false;
+    char buf[64];
+    int len = static_cast<int>(sizeof(buf) - 1);
+    if (!e->getPathComponent(buf, &len, gIOACPIPlane))
+        return false;
+    if (len < 0)
+        return false;
+    if (len >= static_cast<int>(sizeof(buf)))
+        len = static_cast<int>(sizeof(buf) - 1);
+    buf[len] = '\0';
+    for (int i = 0; i < len; i++) {
+        if (buf[i] == '@') {
+            buf[i] = '\0';
+            break;
+        }
+    }
+    int i = 0;
+    while (buf[i] != '\0' && name[i] != '\0' && buf[i] == name[i])
+        i++;
+    return buf[i] == '\0' && name[i] == '\0';
+}
+
+static IOACPIPlatformDevice *pmfFindDevice(IORegistryEntry *root, const char *name, int depth) {
+    if (!root || depth > 8)
+        return nullptr;
+    if (pmfAcpiNameMatches(root, name)) {
+        IOACPIPlatformDevice *dev = OSDynamicCast(IOACPIPlatformDevice, root);
+        if (dev) {
+            dev->retain();
+            return dev;
+        }
+    }
+    OSIterator *it = root->getChildIterator(gIOACPIPlane);
+    if (!it)
+        return nullptr;
+    IOACPIPlatformDevice *found = nullptr;
+    OSObject *obj = nullptr;
+    while (!found && (obj = it->getNextObject())) {
+        IORegistryEntry *child = OSDynamicCast(IORegistryEntry, obj);
+        if (child)
+            found = pmfFindDevice(child, name, depth + 1);
+    }
+    it->release();
+    return found;
+}
+
+static void pmfSetupAndProbe() {
+    if (!gPmfLock)
+        return;
+    IOLockLock(gPmfLock);
+    if (!gPmfBackendSet) {
+        phxpmf::Backend b;
+        b.ctx = nullptr;
+        b.dytc = pmfDytcEval;
+        b.alib = pmfAlibEval;
+        b.nowMs = pmfNowMs;
+        gPmf.setBackend(b);
+        gPmfBackendSet = true;
+    }
+    if (!gPmfSb || !gPmfVpc0) {
+        IORegistryEntry *sb = IORegistryEntry::fromPath("/_SB", gIOACPIPlane);
+        if (sb) {
+            IOACPIPlatformDevice *dev = OSDynamicCast(IOACPIPlatformDevice, sb);
+            if (dev && gPmfSb != dev) {
+                dev->retain();
+                if (gPmfSb)
+                    gPmfSb->release();
+                gPmfSb = dev;
+            }
+            sb->release();
+        }
+        if (gPmfSb) {
+            IOACPIPlatformDevice *vpc = pmfFindDevice(gPmfSb, "VPC0", 0);
+            if (vpc) {
+                if (gPmfVpc0)
+                    gPmfVpc0->release();
+                gPmfVpc0 = vpc;
+            }
+        }
+    }
+    const bool vpcFound = gPmfVpc0 != nullptr;
+    const bool sbFound = gPmfSb != nullptr;
+    // ALIB is a \_SB method (not a registry node): verify it once at probe time so a host with
+    // VPC0 but no ALIB does not advertise support and then fail every ALIB write.
+    gPmfAlibPresent = sbFound && gPmfSb->validateObject("ALIB") == kIOReturnSuccess;
+    const bool alibFound = gPmfAlibPresent;
+    gPmf.setSupported(vpcFound && sbFound && alibFound);
+    int rc = phxpmf::kErrENOTSUP;
+    if (gPmf.supported())
+        rc = gPmf.probe();
+    const uint32_t ver = gPmf.dytcVerRaw(), st = gPmf.dytcStatusRaw(), mode = gPmf.dytcMode();
+    const uint32_t errs = gPmf.errors(), dis = gPmf.disarmed() ? 1u : 0u;
+    IOLockUnlock(gPmfLock);
+    IOLog("PhxCPPC: PMF VPC0 %s, _SB %s, ALIB %s, probe rc=%d dytc_ver=0x%x dytc_status=0x%x dytc_mode=0x%x errors=%u disarmed=%u\n",
+          vpcFound ? "found" : "absent", sbFound ? "found" : "absent", alibFound ? "found" : "absent", rc,
+          ver, st, mode, errs, dis);
+}
+
+static int handlePmfSupported(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = gPmf.supported() ? 1 : 0;
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfDytcVer(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = static_cast<int>(gPmf.dytcVerRaw());
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfDytcStatus(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    if (!gPmfLock)
+        return ENOTSUP;
+    if (req->newptr)
+        return EINVAL;
+    IOLockLock(gPmfLock);
+    if (gPmf.supported() && !gPmf.disarmed())
+        (void)gPmf.refreshStatus();
+    int v = static_cast<int>(gPmf.dytcStatusRaw());
+    IOLockUnlock(gPmfLock);
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfDytcMode(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = static_cast<int>(gPmf.dytcMode());
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfDytcReassert(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    if (!gPmfLock)
+        return ENOTSUP;
+    int v = 0;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (v != 0 && v != 1)
+        return EINVAL;
+    if (v == 0)
+        return 0;
+    IOLockLock(gPmfLock);
+    const int rc = gPmf.reassertDytc(phxpmf::kReassertDuap);
+    const uint32_t applies = gPmf.applies(), errors = gPmf.errors(), last = gPmf.lastErr();
+    const uint32_t dis = gPmf.disarmed() ? 1u : 0u;
+    IOLockUnlock(gPmfLock);
+    IOLog("PhxCPPC: PMF DYTC DUAP reassert rc=%d applies=%u errors=%u last_err=%u disarmed=%u\n", rc, applies,
+          errors, last, dis);
+    return rc;
+}
+
+static int handlePmfAlibMw(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    if (!gPmfLock)
+        return ENOTSUP;
+    int v = 0;
+    IOLockLock(gPmfLock);
+    v = static_cast<int>(gPmf.alibMw());
+    IOLockUnlock(gPmfLock);
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    IOLockLock(gPmfLock);
+    const int rc = gPmf.applyAlibMw(static_cast<uint32_t>(v));
+    const uint32_t applies = gPmf.applies(), errors = gPmf.errors(), rejected = gPmf.rejected(), last = gPmf.lastErr();
+    const uint32_t dis = gPmf.disarmed() ? 1u : 0u;
+    IOLockUnlock(gPmfLock);
+    IOLog("PhxCPPC: PMF ALIB(0x0C) mw=%d rc=%d applies=%u errors=%u rejected=%u last_err=%u disarmed=%u\n", v, rc,
+          applies, errors, rejected, last, dis);
+    return rc;
+}
+
+static int handlePmfApplies(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = static_cast<int>(gPmf.applies());
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfErrors(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = static_cast<int>(gPmf.errors());
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfRejected(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = static_cast<int>(gPmf.rejected());
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfLastErr(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = static_cast<int>(gPmf.lastErr());
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int handlePmfDisarmed(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int v = 0;
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        v = gPmf.disarmed() ? 1 : 0;
+        IOLockUnlock(gPmfLock);
+    }
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_supported, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfSupported, "I", "runtime ACPI PMF ready (VPC0 and _SB.ALIB found)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_ver, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfDytcVer, "I", "raw DYTC(1) version/caps query result");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfDytcStatus, "I", "raw DYTC(2) status DWORD (refreshed on read)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_mode, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfDytcMode, "I", "decoded DYTC v5 status (func[3:0] mode[5:4] lapmode[7:6] mmc[17:16])");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_reassert, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfDytcReassert, "I", "write 1: whitelisted DUAP reassert (0x000FB001 then 0x00105001)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_alib_mw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfAlibMw, "I", "0 disabled; [15000,50000] mW: ALIB(0x0C) equalized STAPM=fPPT=sPPT");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_applies, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfApplies, "I", "completed PMF write actions");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_errors, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfErrors, "I", "ACPI PMF evaluation failures");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_rejected, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfRejected, "I", "requests refused by value/whitelist validation");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_last_err, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfLastErr, "I", "last PMF errno (0 after success)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_disarmed, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            handlePmfDisarmed, "I", "latched after 3 consecutive ACPI failures");
+
 static struct sysctl_oid *const kOids[] = {
     &sysctl__debug_phx_cppc_supported, &sysctl__debug_phx_cppc_dump, &sysctl__debug_phx_cppc_enable,
     &sysctl__debug_phx_cppc_epp,       &sysctl__debug_phx_cppc_min,  &sysctl__debug_phx_cppc_max,
     &sysctl__debug_phx_cppc_apply,     &sysctl__debug_phx_cppc_boost,
+    &sysctl__debug_phx_pmf_supported,  &sysctl__debug_phx_pmf_dytc_ver, &sysctl__debug_phx_pmf_dytc_status,
+    &sysctl__debug_phx_pmf_dytc_mode,  &sysctl__debug_phx_pmf_dytc_reassert, &sysctl__debug_phx_pmf_alib_mw,
+    &sysctl__debug_phx_pmf_applies,    &sysctl__debug_phx_pmf_errors, &sysctl__debug_phx_pmf_rejected,
+    &sysctl__debug_phx_pmf_last_err,   &sysctl__debug_phx_pmf_disarmed,
 };
 
 // ---- the service -----------------------------------------------------------------------------------------------------
@@ -285,6 +621,7 @@ void PhxCPPC::late(thread_call_param_t self, thread_call_param_t) {
           "min %llu des %llu epp %llu, boost %s\n",
           static_cast<int>(gNcpu), gEnabled, c1 & 0xff, (c1 >> 8) & 0xff, (c1 >> 16) & 0xff, (c1 >> 24) & 0xff,
           r & 0xff, (r >> 8) & 0xff, (r >> 16) & 0xff, (r >> 24) & 0xff, (gSnap[0].hwcr & kHwcrCpbDis) ? "off" : "on");
+    pmfSetupAndProbe();
 }
 
 bool PhxCPPC::start(IOService *provider) {
@@ -309,8 +646,9 @@ bool PhxCPPC::start(IOService *provider) {
         return false;
     }
     gLock = IOLockAlloc();
+    gPmfLock = IOLockAlloc();
     regCall = thread_call_allocate(late, this);
-    if (!gLock || !regCall)
+    if (!gLock || !gPmfLock || !regCall)
         return false;
     uint64_t d;
     clock_interval_to_deadline(20000, kMillisecondScale, &d);
@@ -328,5 +666,20 @@ void PhxCPPC::stop(IOService *provider) {
     if (registered)
         for (struct sysctl_oid *o : kOids)
             sysctl_unregister_oid(o);
+    if (gPmfLock) {
+        IOLockLock(gPmfLock);
+        gPmf.clear();
+        gPmfBackendSet = false;
+        gPmfAlibPresent = false;
+        IOLockUnlock(gPmfLock);
+    }
+    if (gPmfVpc0) {
+        gPmfVpc0->release();
+        gPmfVpc0 = nullptr;
+    }
+    if (gPmfSb) {
+        gPmfSb->release();
+        gPmfSb = nullptr;
+    }
     IOService::stop(provider);
 }
