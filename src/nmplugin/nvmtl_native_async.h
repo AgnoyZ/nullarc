@@ -73,7 +73,11 @@ extern "C" {
 #define NVMTL_NATIVE_ASYNC_TABLE_STRIDE   NVMTL_SET0_MIXED_MAX_BYTES
 #define NVMTL_NATIVE_ASYNC_MAX_BINDINGS   16u      /* buffers per command buffer */
 #define NVMTL_NATIVE_ASYNC_MAX_DISPATCHES NVMTL_PM4_BATCH_MAX_DISPATCHES
-#define NVMTL_NATIVE_ASYNC_MAX_SHADERS    64u
+/* Wave 14E (Item 259): distinct shader ISA pool. Registration is content-addressed: an identical ISA returns the
+ * existing aligned GPU VA without allocating a BO or consuming a slot, so a steady-state renderer that registers
+ * VS+PS every pass uses 2 slots total. 256 distinct ISAs give real multi-shader apps generous headroom while the
+ * pool still fails closed cleanly when truly exhausted. */
+#define NVMTL_NATIVE_ASYNC_MAX_SHADERS    256u
 #define NVMTL_NATIVE_ASYNC_WAIT_FOREVER   UINT64_MAX
 
 /* Return codes beyond nvmtl_pm4_status: -2 is a wait timeout, -1 a bad argument / unopened runtime. */
@@ -323,6 +327,8 @@ typedef struct {
     uint64_t p2_rejects[NVMTL_NATIVE_P2_REJECT_REASON_COUNT]; /* P2: fail-closed reject counts */
     uint64_t dispatches_p3_uav;     /* P3: dispatches with strict 2D/2D-Array UAV storage textures */
     uint64_t p3_uav_coherency_flushes; /* P3: post-UAV-store CS_PARTIAL_FLUSH + ACQUIRE_MEM flushes emitted */
+    uint64_t shaders_registered;    /* Wave 14E: distinct shader ISAs that allocated a BO + slot */
+    uint64_t shader_reuse_hits;     /* Wave 14E: identical-ISA registrations served from the existing slot */
 } nvmtl_native_async_stats;
 
 typedef struct nvmtl_native_async nvmtl_native_async;
@@ -339,7 +345,9 @@ int nvmtl_native_async_open(nvmtl_native_async **out, nvmtl_pm4_transport t, nvm
 void nvmtl_native_async_close(nvmtl_native_async *rt);
 
 /* Upload one compiled shader's ISA into a VMID B BO and return its 256-byte-aligned GPU address. The BO lives
- * until close. Refuses an ISA that is empty or does not end in s_endpgm. Returns 0 on success, -1 on refusal. */
+ * until close. Refuses an ISA that is empty or does not end in s_endpgm. Registration is content-addressed: an
+ * identical ISA (same dword length and exact bytes) returns the already-registered aligned GPU VA without a new
+ * BO allocation or pool slot, even when the pool is full. Returns 0 on success, -1 on refusal. */
 int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *isa, uint32_t isa_dwords,
                                        uint64_t *out_isa_gpu_va);
 

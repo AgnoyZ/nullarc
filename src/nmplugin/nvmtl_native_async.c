@@ -216,6 +216,12 @@ typedef struct {
     uint64_t gpu_va;
     uint64_t size;
     uint64_t arena_id;
+    /* Wave 14E (Item 259): exact ISA identity for content-addressed dedup. `isa_copy` is an owned copy of the
+     * registered bytes so a later registration can be matched with hash + length + memcmp regardless of the BO's
+     * CPU mapping lifetime. */
+    uint32_t *isa_copy;
+    uint32_t  isa_dwords;
+    uint64_t  isa_hash;
 } async_shader;
 
 struct nvmtl_native_async {
@@ -1462,6 +1468,7 @@ static void async_free_owned_resources(nvmtl_native_async *rt)
             rt->stats.bo_frees++;
         }
         if (sh->arena_id) async_arena_remove(rt, sh->arena_id);
+        free(sh->isa_copy);
         memset(sh, 0, sizeof *sh);
     }
     rt->n_shaders = 0;
@@ -1632,6 +1639,20 @@ void nvmtl_native_async_close(nvmtl_native_async *rt)
 
 /* ---- shader registration --------------------------------------------------------------------------------------- */
 
+/* 64-bit FNV-1a over the ISA dwords; a fast first filter before the exact length + memcmp check. */
+static uint64_t async_shader_hash(const uint32_t *isa, uint32_t isa_dwords)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < isa_dwords; i++) {
+        const uint32_t w = isa[i];
+        for (unsigned b = 0; b < 4u; b++) {
+            h ^= (uint64_t)((w >> (b * 8u)) & 0xFFu);
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
 int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *isa, uint32_t isa_dwords,
                                        uint64_t *out_isa_gpu_va)
 {
@@ -1639,15 +1660,41 @@ int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *i
     if (!rt || !isa || !isa_dwords || !out_isa_gpu_va) return -1;
     if (isa[isa_dwords - 1u] != NVMTL_GFX11_S_ENDPGM) return -1;
 
+    const uint64_t bytes = (uint64_t)isa_dwords * 4u;
+    const uint64_t hash = async_shader_hash(isa, isa_dwords);
+
     pthread_mutex_lock(&rt->lock);
-    if (!rt->opened || rt->closing || rt->n_shaders >= NVMTL_NATIVE_ASYNC_MAX_SHADERS) {
+    if (!rt->opened || rt->closing) {
         pthread_mutex_unlock(&rt->lock);
         return -1;
     }
-    const uint64_t bytes = (uint64_t)isa_dwords * 4u;
+    /* Content-addressed reuse: identical ISA (length + exact bytes) returns the existing aligned GPU VA with no
+     * new BO allocation and no new pool slot. Checked before the capacity limit so a full pool can still serve
+     * shaders it already holds. */
+    for (uint32_t i = 0; i < rt->n_shaders; i++) {
+        const async_shader *sh = &rt->shaders[i];
+        if (sh->isa_dwords == isa_dwords && sh->isa_hash == hash && sh->isa_copy &&
+            memcmp(sh->isa_copy, isa, (size_t)bytes) == 0) {
+            rt->stats.shader_reuse_hits++;
+            *out_isa_gpu_va = sh->gpu_va;
+            pthread_mutex_unlock(&rt->lock);
+            return 0;
+        }
+    }
+    if (rt->n_shaders >= NVMTL_NATIVE_ASYNC_MAX_SHADERS) {
+        pthread_mutex_unlock(&rt->lock);
+        return -1;
+    }
+    uint32_t *copy = (uint32_t *)malloc((size_t)bytes);
+    if (!copy) {
+        pthread_mutex_unlock(&rt->lock);
+        return -1;
+    }
+    memcpy(copy, isa, (size_t)bytes);
     uint32_t h = 0;
     uint64_t va = 0, got = 0;
     if (!async_bo_alloc(rt, bytes, 256u, 0, &h, &va, &got) || (va & (NVMTL_PM4_ISA_ALIGN - 1u))) {
+        free(copy);
         if (h) {
             if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
             rt->stats.bo_frees++;
@@ -1657,6 +1704,7 @@ int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *i
     }
     void *cpu = rt->maps.bo_cpu_map ? rt->maps.bo_cpu_map(rt->maps.ctx, h) : NULL;
     if (!cpu || got < bytes) {
+        free(copy);
         if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
         rt->stats.bo_frees++;
         pthread_mutex_unlock(&rt->lock);
@@ -1664,6 +1712,7 @@ int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *i
     }
     uint64_t aid = 0;
     if (!async_arena_add(rt, h, va, got, cpu, 1, &aid, NULL)) {
+        free(copy);
         if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, h);
         rt->stats.bo_frees++;
         pthread_mutex_unlock(&rt->lock);
@@ -1675,6 +1724,10 @@ int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *i
     sh->gpu_va = va;
     sh->size = got;
     sh->arena_id = aid;
+    sh->isa_copy = copy;
+    sh->isa_dwords = isa_dwords;
+    sh->isa_hash = hash;
+    rt->stats.shaders_registered++;
     *out_isa_gpu_va = va;
     pthread_mutex_unlock(&rt->lock);
     return 0;
