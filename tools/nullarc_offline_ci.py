@@ -595,6 +595,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W13-NM1 G2 depth/stencil deep fix: DB_RENDER_CONTROL normal-render mode, host plane clear, Mesa GFX11 register parity",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave14-nm2-multiframe-present-e2e-telemetry",
+            group="native-metal",
+            command=("make", "-j1", "test-wave14-nm2"),
+            description="W14-NM2 multi-frame present/resize SurfaceShare lifecycle, 4-stage bus E2E, per-app opt-in guard & structured telemetry",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

@@ -1630,6 +1630,28 @@ nvmtl_native_bus_status nvmtl_native_bus_cmdbuf_begin(nvmtl_native_bus *bus,
     return NVMTL_NATIVE_BUS_OK;
 }
 
+nvmtl_native_bus_status nvmtl_native_bus_cmdbuf_set_dependency(
+    nvmtl_native_bus_cmdbuf *cb,
+    nvmtl_native_queue_kind dep_queue,
+    uint64_t dep_seq,
+    nvmtl_native_bus_decision *out_decision)
+{
+    const char *op = "cmdbuf.set_dependency";
+    nvmtl_native_bus *bus = cb ? cb->bus : NULL;
+    nvmtl_native_bus_status rj = NVMTL_NATIVE_BUS_ERR_INVALID;
+    if (!bus_cb_open_check(bus, cb, op, out_decision, &rj)) return rj;
+    if ((unsigned)dep_queue >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT ||
+        dep_queue == cb->queue_kind || dep_seq == 0ull) {
+        return bus_decide_reject(bus, op, NVMTL_NATIVE_BUS_ERR_INVALID,
+                                 NVMTL_NATIVE_REASON_INVALID_ARG, 0, out_decision);
+    }
+    nvmtl_native_core_runtime_status st =
+        nvmtl_native_core_cmdbuf_set_dependency(cb->core, dep_queue, dep_seq);
+    if (st != NVMTL_CORE_RT_OK) return bus_decide_core_error(bus, op, st, out_decision);
+    bus_decide_ok(bus, op, out_decision);
+    return NVMTL_NATIVE_BUS_OK;
+}
+
 nvmtl_native_bus_status nvmtl_native_bus_cmdbuf_end(nvmtl_native_bus_cmdbuf *cb,
                                                     nvmtl_native_bus_decision *out_decision)
 {

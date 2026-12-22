@@ -22,6 +22,9 @@ static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type);
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_native_render_multipass.h"
 #include "nvmtl_native_present_iosurface.h"
+#include "nvmtl_present_drawable_pool.h"
+#include "nvmtl_native_telemetry.h"
+#include "nvmtl_air_nir_loader.h"
 #include "nvmtl_surf_share.h"
 static BOOL nvmtl_native_bus_objc_reject_command(NVMTLCommandBuffer *cb,
                                                  nvmtl_native_bus_objc_entry entry,
@@ -102,8 +105,91 @@ static _Atomic uint64_t gRes2Tick;
 static void nvmtl_res2_note_use(NVMTLTexture *t);
 static uint64_t nvmtl_res2_evict(uint64_t want);
 extern uint64_t (*nvmtl_res2_evict_hook)(uint64_t want);
+
+/* ---- Wave 14 W14-NM2 (Item 250): bounded multi-frame drawable present lifecycle + structured telemetry ---- */
+static nvmtl_present_drawable_pool gPresentPool;
+static pthread_once_t gPresentPoolOnce = PTHREAD_ONCE_INIT;
+static void nvmtl_present_pool_init_once(void)
+{
+    nvmtl_present_pool_init(&gPresentPool, NVMTL_PRESENT_POOL_MAX_SLOTS);
+}
+static nvmtl_present_drawable_pool *nvmtl_present_pool_get(void)
+{
+    pthread_once(&gPresentPoolOnce, nvmtl_present_pool_init_once);
+    return &gPresentPool;
+}
+void nvmtl_present_pool_device_teardown(void)
+{
+    (void)nvmtl_present_pool_retire_all(nvmtl_present_pool_get());
+}
+
+static void nvmtl_native_telemetry_collect(nvmtl_native_telemetry_counters *c)
+{
+    if (!c) return;
+    memset(c, 0, sizeof *c);
+    nvmtl_g2_runtime_stats g2;
+    memset(&g2, 0, sizeof g2);
+    nvmtl_g2_runtime_stats_get(&g2);
+    c->g2_native_draws = g2.g2_draws;
+    c->g2_radv_fallbacks = g2.g2_fallbacks;
+    nvmtl_air_nir_telemetry an;
+    memset(&an, 0, sizeof an);
+    nvmtl_air_nir_telemetry_get(&an);
+    c->air_nir_compute_hits = an.hits;
+    c->air_nir_graphics_hits = an.graphics_hits;
+    nvmtl_native_bus_objc_telemetry bt;
+    memset(&bt, 0, sizeof bt);
+    nvmtl_native_bus_objc_get_telemetry(&bt);
+    c->bus_takeover_commits = bt.bus_takeover_commits;
+    c->bus_takeover_fallbacks = bt.bus_takeover_fallbacks;
+    nvmtl_present_native_stats ps;
+    memset(&ps, 0, sizeof ps);
+    nvmtl_present_native_stats_get(&ps);
+    c->present_native_attempts = ps.attempts;
+    c->present_native_ok = ps.native_presents;
+    c->present_headless_rejects = ps.headless_rejects;
+    c->present_radv_fallbacks = ps.radv_fallbacks;
+    nvmtl_surf_share_stats ss;
+    memset(&ss, 0, sizeof ss);
+    nvmtl_surf_share_stats_get(&ss);
+    c->surfshare_exports = ss.exports;
+    c->surfshare_releases = ss.releases;
+    c->surfshare_live_end = ss.live;
+    c->surfshare_peak_live = ss.peak_live;
+}
+
+static void nvmtl_surface_keep_reclaim_dead_shared(id dev);
+
+void nvmtl_native_telemetry_emit_now(const char *tag)
+{
+    const nvmtl_native_telemetry_mode mode =
+        nvmtl_native_telemetry_mode_parse(getenv(NVMTL_TELEMETRY_ENV_SUMMARY));
+    if (mode == NVMTL_TELEMETRY_MODE_OFF) return;
+    /* Wave 14 W14-NM2: if the process is exiting with a closed layer, reclaim
+     * any dead shared-grant backings so surfshare_live_end reflects true
+     * teardown state instead of keep-grace leftovers. */
+    if (gNVMTLMainDevice) {
+        nvmtl_surface_keep_reclaim_dead_shared(gNVMTLMainDevice);
+        nvmtl_present_pool_device_teardown();
+    }
+    nvmtl_native_telemetry_counters c;
+    nvmtl_native_telemetry_collect(&c);
+    char line[1024];
+    if (nvmtl_native_telemetry_format(mode, &c, tag, line, sizeof line) == 0u) return;
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+}
+
+static void nvmtl_native_telemetry_atexit(void)
+{
+    nvmtl_native_telemetry_emit_now("exit");
+}
+
 __attribute__((constructor)) static void nvmtl_conf_knobs(void)
 {
+    /* Wave 14 W14-NM2: opt-in structured exit telemetry (NVMTL_TELEMETRY_SUMMARY=1|json). */
+    { static int telemetry_atexit_registered;
+      if (!telemetry_atexit_registered) { telemetry_atexit_registered = 1; (void)atexit(nvmtl_native_telemetry_atexit); } }
 #if NVMTL_RELEASE
     { extern char **environ; char *names[256]; unsigned n = 0;
       for (char **e = environ; e && *e && n < 256; e++)
@@ -1349,6 +1435,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     }
     if (!_parent && _surf) {
         const uint32_t sid = (uint32_t)IOSurfaceGetID(_surf);
+        if (_drawable) nvmtl_present_pool_retire_surface(nvmtl_present_pool_get(), sid, (uint32_t)_plane);
         if (_ssGeneration) (void)nvmtl_surf_share_release_if_unowned(sid);
         nvmtl_vk_native_iosurface_invalidate(sid, (uint32_t)_plane);
     }
@@ -7794,6 +7881,58 @@ static int nvmtl_present_env_exact_one(const char *name)
 }
 #include "nvmtl_present_window_attach.h"
 
+/* Wave 14 W14-NM2: collect the command buffer's recorded cross-stage Metal event sync (wait/signal) for the
+ * native G2 commit path. More than one wait or signal fails closed (the caller falls back to RADV, which
+ * handles arbitrary event lists). */
+static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint64_t *wait_val, int *wait_sat,
+                                       id *sig_ev, uint64_t *sig_val, int *overflow)
+{
+    if (wait_ev) *wait_ev = nil;
+    if (wait_val) *wait_val = 0ull;
+    if (wait_sat) *wait_sat = 0;
+    if (sig_ev) *sig_ev = nil;
+    if (sig_val) *sig_val = 0ull;
+    if (overflow) *overflow = 0;
+    if (!cb) return;
+    int nwait = 0, nsig = 0;
+    id w = nil, s = nil;
+    uint64_t wv = 0ull, sv = 0ull;
+    for (id p in cb->_parts) {
+        if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        NVMTLSubmissionPart *part = (NVMTLSubmissionPart *)p;
+        if (part->waitEvent) {
+            nwait++;
+            if (nwait == 1) { w = part->waitEvent; wv = part->value; }
+        }
+        if (part->signalEvent) {
+            nsig++;
+            if (nsig == 1) { s = part->signalEvent; sv = part->value; }
+        }
+        for (NSArray *pair in part->signals) {
+            if (![pair isKindOfClass:[NSArray class]] || pair.count < 2) continue;
+            nsig++;
+            if (nsig == 1) { s = pair[0]; sv = [pair[1] unsignedLongLongValue]; }
+        }
+    }
+    for (NSArray *pair in cb->_g79Sig) {
+        if (![pair isKindOfClass:[NSArray class]] || pair.count < 2) continue;
+        nsig++;
+        if (nsig == 1) { s = pair[0]; sv = [pair[1] unsignedLongLongValue]; }
+    }
+    if (nwait > 1 || nsig > 1) {
+        if (overflow) *overflow = 1;
+        return;
+    }
+    if (w && [w respondsToSelector:@selector(signaledValue)]) {
+        const uint64_t cur = ((uint64_t(*)(id, SEL))objc_msgSend)(w, @selector(signaledValue));
+        if (cur >= wv && wait_sat) *wait_sat = 1;
+    }
+    if (wait_ev) *wait_ev = w;
+    if (wait_val) *wait_val = wv;
+    if (sig_ev) *sig_ev = s;
+    if (sig_val) *sig_val = sv;
+}
+
 @implementation NVMTLCommandBuffer
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
 // (Unity 6 does), and this runs on the execution queue that completes it. Vampire Survivors hung on its first frame
@@ -8082,11 +8221,24 @@ static int nvmtl_present_env_exact_one(const char *name)
                 _presentDesc.fourcc = 0u;
                 _presentDesc.share_format = 0u;
                 _presentFenceVa = 0x000100A00000ull; /* fixed per-queue 64-bit EOP fence witness slot */
-                /* W12-NM1 / W13-NM2: classify window attachment only on the opt-in native-present
-                 * path (default RADV applications never pay for the layer/window query). */
-                _presentDrawableLayer = nvmtl_present_drawable_layer(drawable);
-                _presentWindowAttached = nvmtl_present_drawable_window_attached(drawable) ? YES : NO;
-                _hasPresentDesc = YES;
+                /* Wave 14 W14-NM2: bounded drawable identity cache + monotonic per-frame fence
+                 * sequence. A resize / reallocated IOSurface with the same id but different
+                 * geometry, pitch, VA or cookie retires the stale slot and assigns a fresh fence
+                 * sequence, so back-to-back frames never reuse a stale descriptor. */
+                nvmtl_present_identity pid;
+                uint64_t pfence = 0ull;
+                if (nvmtl_present_identity_from_desc(&_presentDesc, &pid) &&
+                    nvmtl_present_pool_acquire(nvmtl_present_pool_get(), &pid, &pfence, NULL) == 0) {
+                    _presentFenceSeq = pfence;
+                    /* W12-NM1 / W13-NM2: classify window attachment only on the opt-in native-present
+                     * path (default RADV applications never pay for the layer/window query). */
+                    _presentDrawableLayer = nvmtl_present_drawable_layer(drawable);
+                    _presentWindowAttached = nvmtl_present_drawable_window_attached(drawable) ? YES : NO;
+                    _hasPresentDesc = YES;
+                } else {
+                    static int said_pool;
+                    if (!said_pool++) nvlog("native present: drawable pool refused identity; RADV present fallback");
+                }
             } else {
                 static int said_no_desc;
                 if (!said_no_desc++) {
@@ -8535,6 +8687,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
 - (void)setSignaledValue:(uint64_t)v {
+    nvmtl_vk_native_event_host_signal((__bridge void *)self, v);
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         if (nvmtl_native_bus_objc_encode_event_host_signal((__bridge void *)self, v, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
@@ -8552,6 +8705,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
 - (void)setSignaledValue:(uint64_t)v {
+    nvmtl_vk_native_event_host_signal((__bridge void *)self, v);
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         if (nvmtl_native_bus_objc_encode_event_host_signal((__bridge void *)self, v, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
@@ -9283,7 +9437,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
             const int window_attached = _presentWindowAttached ? 1 : 0;
             /* W12-NM1: route through the window-attached gate; headless drawables fail closed to
              * headless_radv_fallback (increments present_headless_rejects, zero wait/present side effects). */
-            (void)nvmtl_present_native_execute_ex(&pt, &d, _presentFenceVa, 1ull, 0, window_attached,
+            (void)nvmtl_present_native_execute_ex(&pt, &d, _presentFenceVa, _presentFenceSeq, 0, window_attached,
                                                   &pops, &pres);
             {
                 nvmtl_present_native_stats pst;
@@ -9319,6 +9473,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     _hasPresentDesc = NO;
     _presentWindowAttached = NO;
     _presentDrawableLayer = nil;
+    _presentFenceSeq = 0ull;
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_reservation) {
@@ -9540,14 +9695,24 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                     render_g2_submitted = YES;
                 }
             } else {
-                void *user = (__bridge_retained void *)self;
-                const int rc = nvmtl_vk_native_render_g2_commit(g2cap, nvmtl_native_done_cb, user);
-                if (rc == 0) {
-                    submitted_native = YES;
-                    render_g2_submitted = YES;
+                id g2w = nil, g2s = nil;
+                uint64_t g2wv = 0ull, g2sv = 0ull;
+                int g2wsat = 0, g2ovf = 0;
+                nvmtl_cb_collect_g2_events(self, &g2w, &g2wv, &g2wsat, &g2s, &g2sv, &g2ovf);
+                if (g2ovf) {
+                    nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
                 } else {
-                    id tmp = (__bridge_transfer id)user;
-                    (void)tmp;
+                    void *user = (__bridge_retained void *)self;
+                    const int rc = nvmtl_vk_native_render_g2_commit_ex(g2cap, (__bridge void *)g2w, g2wv, g2wsat,
+                                                                       (__bridge void *)g2s, g2sv,
+                                                                       nvmtl_native_done_cb, user);
+                    if (rc == 0) {
+                        submitted_native = YES;
+                        render_g2_submitted = YES;
+                    } else {
+                        id tmp = (__bridge_transfer id)user;
+                        (void)tmp;
+                    }
                 }
             }
         } else {
