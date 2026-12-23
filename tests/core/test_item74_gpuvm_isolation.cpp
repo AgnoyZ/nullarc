@@ -284,10 +284,10 @@ void testPrepareRangeAdversarial() {
         CHECK_EQ(s2.init(d.os), Status::Ok);
         CHECK_EQ(s2.prepareRange((1ull << 39) - 4096, 8192, 0), Status::Ok);
         CHECK_EQ(s2.reserved, 7u);
-        // usedNow + need beyond kMaxTables clamps the reservation rather than refusing a range that may reuse
-        // existing tables (the walk still enforces the hard cap).
-        CHECK_EQ(s2.prepareRange(0x1000, 4096, kMaxTables - 2), Status::Ok);
-        CHECK_EQ(s2.reserved, kMaxTables);
+        // Item 268: usedNow + need beyond kMaxTables is refused cleanly with NoResources instead of silently
+        // clamping the reservation to kMaxTables (the old clamp returned Ok and failed late inside walk()).
+        CHECK_EQ(s2.prepareRange(0x1000, 4096, kMaxTables - 2), Status::NoResources);
+        CHECK_EQ(s2.reserved, 7u);                 // unchanged: the refusal reserved nothing
         s.releaseChunks(); s1.releaseChunks(); s2.releaseChunks();
     }
     {

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
-// PhxDebugClient.cpp — selectors 100..113: root AND phxdebug=1, exactly the live kext's gate.
+// PhxDebugClient.cpp — selectors 100..113: root AND phxdebug=1, exactly the live kext's gate. Selector 114 is
+// split: op 0 (first-fault snapshot) keeps that debugAllowed() gate, while op 1 (Item 268 log-ring readout) is
+// root-only, needs no phxdebug=1, and is compiled in even when PHX_DEBUG_SELECTORS == 0 (read-only, bounded,
+// allocation-free, no GPU hardware access).
 //
 // These are the selectors tools/phxctl/{vcnboot,vcndecode} and the bring-up scripts drive: a register read or
 // write, a VRAM dword, a doorbell, a system-memory window, the PSP GPCOM ring, and the one SMU mailbox. They are
@@ -7,8 +10,48 @@
 // owner methods), and the SMU lock they take is the ip::Device's own smuLock, so a debug message and the PM tick
 // cannot interleave in the mailbox.
 #include "PhxNativeClient.h"
+#include "../core/phx_log_ring.h"
+#include <string.h>
 
 using namespace phx::v2;
+
+static_assert(sizeof(phxn_log_entry) == sizeof(phx_log_ring_entry), "ABI log entry matches the core ring entry");
+static_assert(sizeof(phxn_log_entry) == 192, "log ring entry is 192 B");
+
+// Item 268: selector 114 op 1 — read-only bounded snapshot of the in-kernel 12 KiB static log ring (64 x 192 B).
+// Root-only (privileged_); it does NOT require phxdebug=1 and is compiled in even when PHX_DEBUG_SELECTORS == 0,
+// like selectors 128/129: it is strictly read-only, bounded, allocation-free and never touches GPU hardware.
+// Copies at most maxEntries (1..64) entries directly into structureOutput; no stack array of entries, no writes.
+IOReturn IOAccelPhxNativeClient::doDbgLogRing(IOExternalMethodArguments *a) {
+    if (a->scalarInputCount != 3 || a->scalarOutputCount != 6 || a->structureInputSize != 0 ||
+        a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureOutput)
+        return kIOReturnBadArgument;
+    const uint64_t fromSeq = a->scalarInput[1];
+    const uint64_t maxEntries = a->scalarInput[2];
+    if (maxEntries < 1 || maxEntries > phx::logring::kSlots ||
+        a->structureOutputSize != maxEntries * sizeof(phxn_log_entry))
+        return kIOReturnBadArgument;
+    struct phx_log_ring_info ri;
+    if (!phx_log_ring_get_info(&ri)) return kIOReturnError;
+    uint64_t start = fromSeq ? fromSeq : ri.first_seq;
+    if (start && start < ri.first_seq) start = ri.first_seq;
+    uint64_t copied = 0;
+    for (uint64_t seq = start; start && seq <= ri.last_seq && copied < maxEntries; seq++) {
+        struct phx_log_ring_entry e;
+        if (!phx_log_ring_read(seq, &e)) continue;
+        bcopy(&e, static_cast<uint8_t *>(a->structureOutput) + copied * sizeof(phxn_log_entry),
+              sizeof(phxn_log_entry));
+        copied++;
+    }
+    for (uint32_t i = 0; i < 6; i++) a->scalarOutput[i] = 0;
+    a->scalarOutput[0] = 0x50484C31u;   // 'PHL1': proves selector 114 op 1 answers, also when the ring is empty
+    a->scalarOutput[1] = ri.last_seq;
+    a->scalarOutput[2] = ri.first_seq;
+    a->scalarOutput[3] = ri.count;
+    a->scalarOutput[4] = ri.capacity;
+    a->scalarOutput[5] = copied;
+    return kIOReturnSuccess;
+}
 
 #if PHX_DEBUG_SELECTORS
 
@@ -187,15 +230,44 @@ IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *a) {
     return owner_->claimAccel();
 }
 
+#else   // PHX_DEBUG_SELECTORS: a release kext drops the whole block; the dispatcher still answers
+IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspRing(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgVramRead(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspSubmit(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgFwStage(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgLoadIpFw(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspCtl(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgPspRaw(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgWriteReg(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgVramWrite(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgDoorbell(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgSysMem(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgAdoptQueue(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+#endif
+
 // The first-fault snapshot, packed for exactly 16 scalar outputs (see PhxNativeABI.h's selector comment). Read
 // only: nothing here captures, resets, clears or writes. A healthy device answers magic + valid == 0.
+#if PHX_DEBUG_SELECTORS
 static uint64_t faultNameWord(const char name[16], uint32_t word) {
     uint64_t v = 0;
     for (uint32_t i = 0; i < 8; i++) v |= static_cast<uint64_t>(static_cast<uint8_t>(name[word * 8 + i])) << (8 * i);
     return v;
 }
+#endif
 
+// Selector 114 has two ops with deliberately different gates:
+//   op 1 (log ring, Item 268): root-only (privileged_); no phxdebug=1 and compiled in every build. Strictly
+//        read-only, bounded, allocation-free, never touches GPU hardware.
+//   op 0 (first-fault snapshot): the original gate -- debugAllowed() (privileged_ AND phxdebug=1) and only when
+//        PHX_DEBUG_SELECTORS is compiled in.
 IOReturn IOAccelPhxNativeClient::doDbgFault(IOExternalMethodArguments *a) {
+    if (a->scalarInputCount >= 1 && a->scalarInput[0] == 1) {
+        if (!privileged_) return kIOReturnNotPrivileged;
+        return doDbgLogRing(a);
+    }
+#if PHX_DEBUG_SELECTORS
     if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
     if (!shape(a, 1, 16, 0, 0) || a->scalarInput[0] != 0) return kIOReturnBadArgument;
     phx::sched::Fault f{};
@@ -221,22 +293,7 @@ IOReturn IOAccelPhxNativeClient::doDbgFault(IOExternalMethodArguments *a) {
     a->scalarOutput[14] = faultNameWord(f.name, 0);
     a->scalarOutput[15] = faultNameWord(f.name, 1);
     return kIOReturnSuccess;
-}
-
-#else   // PHX_DEBUG_SELECTORS: a release kext drops the whole block; the dispatcher still answers
-IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgPspRing(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgVramRead(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgPspSubmit(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgFwStage(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgLoadIpFw(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgPspCtl(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgPspRaw(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgWriteReg(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgVramWrite(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgDoorbell(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgSysMem(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgAdoptQueue(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
-IOReturn IOAccelPhxNativeClient::doDbgFault(IOExternalMethodArguments *) { return kIOReturnUnsupported; }
+#else
+    return kIOReturnUnsupported;
 #endif
+}

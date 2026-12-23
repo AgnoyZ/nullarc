@@ -29,6 +29,7 @@
 #include "phx_atomic.h"
 
 namespace phx {
+namespace mm { class WiredBudget; }
 namespace vm {
 
 // ---- geometry: the live kext's, which tools/phxctl/mesboot.c proved on the 780M ---------------------------------
@@ -118,6 +119,10 @@ struct Space {
     uint64_t    chunkPhys[kPtChunks] = {};
     uint8_t    *chunkKva[kPtChunks] = {};  // the kernel's mapping of each chunk
     phx_os_ctx *os     = nullptr;
+    // Optional refusal sink (Item 268): a page-table budget refusal increments Refusal::Pt; a page-table chunk
+    // allocation/mapping failure inside ensureTables() increments Refusal::Alloc. Set once by the owner
+    // (PhxBringup::start) before acquire(); NULL in tests that do not measure refusal counters.
+    mm::WiredBudget *budget = nullptr;
     uint64_t    rootPhys = 0;              // physical address of table 0 (the page-directory base)
     uint32_t    used     = 0;              // tables handed out so far, root included; table `used` is next free
     uint32_t    reserved = 0;              // tables this context may hand out (prepare()): the walk stops here
@@ -134,6 +139,8 @@ struct Space {
     // prepare() for a known range: reserves exactly the tables its walk can create (the shared directories plus
     // one leaf table per 2 MiB window), so a large contiguous mapping does not reserve the 4-tables-a-page worst
     // case and fail against kMaxTables. Same contract as prepare(): NO mutex held, may block, may fail.
+    // Item 268: when usedNow + need would exceed kMaxTables it refuses cleanly with Status::NoResources (and counts
+    // Refusal::Pt) instead of silently clamping the reservation to kMaxTables and failing later inside walk().
     // `usedNow` is the caller's snapshot of `used` taken under the lock that serializes walk() (gpuLock_): this
     // function never reads the live counter, so a concurrent walk cannot race the reservation (RC4).
     Status prepareRange(uint64_t va, uint64_t bytes, uint32_t usedNow);
