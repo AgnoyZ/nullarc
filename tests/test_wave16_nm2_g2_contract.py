@@ -24,6 +24,11 @@ class Wave16NM2ContractTests(unittest.TestCase):
         self.assertIn("uint32_t    fc_specs_len;", h)
         self.assertIn("void nvmtl_g2_runtime_set_pipeline_fc(", h)
         self.assertIn("uint32_t nvmtl_g2_runtime_last_fail_mask(const nvmtl_g2_runtime_capture *cap);", h)
+        # Wave 16 integration: per-stage FC tables + thread-local mask reset (additive, shared API unchanged).
+        self.assertIn("const void *fc_specs_vs;", h)
+        self.assertIn("const void *fc_specs_ps;", h)
+        self.assertIn("void nvmtl_g2_runtime_set_pipeline_fc_stage(", h)
+        self.assertIn("void nvmtl_g2_runtime_reset_last_fail_mask(void);", h)
         self.assertIn("nvmtl_g2_runtime_capture_set_frag_texture_ex(", h)
         self.assertIn("nvmtl_g2_runtime_capture_set_frag_sampler_compare(", h)
         c = read("src/nmplugin/nvmtl_native_render_g2_runtime.c")

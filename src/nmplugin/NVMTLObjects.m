@@ -4422,6 +4422,25 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         NVMTLFunction *g2ff = p->_linkedFrag ?: (NVMTLFunction *)p->_descriptor.fragmentFunction;
         const char *g2vair = ([g2vf isKindOfClass:[NVMTLFunction class]] && g2vf->_air.length) ? g2vf->_air.UTF8String : NULL;
         const char *g2pair = ([g2ff isKindOfClass:[NVMTLFunction class]] && g2ff->_air.length) ? g2ff->_air.UTF8String : NULL;
+        /* Wave 16 integration (Item 266): I-1 FC hand-off. Populate W16-NM2's per-stage pipeline FC tables from
+         * the linked functions only when the loader's NVMTL_AIR_COMPILER_FC=1 / PHASE15=1 opt-in is active
+         * (nvmtl_g2_pipeline_fc_specs() fails closed otherwise). VS and PS function constants are independent
+         * Metal/AIR tables, so each stage's specs are forwarded only to that stage's compile. */
+        {
+            const nullarc_air_nir_fc_spec_t *g2_vfc = NULL;
+            const nullarc_air_nir_fc_spec_t *g2_pfc = NULL;
+            uint32_t g2_vfc_n = 0u, g2_pfc_n = 0u;
+            if (nvmtl_g2_pipeline_fc_specs(p, 0, &g2_vfc, &g2_vfc_n, NULL) &&
+                g2_vfc && g2_vfc_n > 0u) {
+                g2pd.fc_specs_vs = g2_vfc;
+                g2pd.fc_specs_vs_len = g2_vfc_n;
+            }
+            if (nvmtl_g2_pipeline_fc_specs(p, 1, &g2_pfc, &g2_pfc_n, NULL) &&
+                g2_pfc && g2_pfc_n > 0u) {
+                g2pd.fc_specs_ps = g2_pfc;
+                g2pd.fc_specs_ps_len = g2_pfc_n;
+            }
+        }
         nvmtl_g2_runtime_capture_set_pipeline(_g2Cap, &g2pd, g2vair, g2pair);
     }
     if (_cb->_c.pt_open && _cb->_c.pt_pool) {
@@ -9810,6 +9829,9 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     const BOOL render_on = nvmtl_vk_native_render_optin_process() != 0;
     const BOOL g2_on = nvmtl_vk_native_render_g2_optin_process() != 0;
     if (!compute_on && !blit_on && !render_on && !g2_on) return NO;
+    /* Wave 16 integration (Item 266): clear the thread-local G2 refusal mask before evaluating this CB so
+     * nvmtl_g2_runtime_last_fail_mask() can never report a stale refusal from an unrelated command buffer. */
+    nvmtl_g2_runtime_reset_last_fail_mask();
 
     nvmtl_drv_native_rec *rec = _native;
     _native = NULL;
@@ -10016,9 +10038,11 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                 int g2wsat = 0, g2ovf = 0;
                 nvmtl_cb_collect_g2_events(self, &g2w, &g2wv, &g2wsat, &g2s, &g2sv, &g2ovf);
                 if (g2ovf) {
-                    /* Wave 16 W16-NM3: distinct CB-level event-overflow counter; preserve the capture's exact
-                     * refusal mask in the 13-bucket histogram instead of a generic state collapse. */
-                    const uint64_t g2_cm = nvmtl_g2_runtime_capture_ineligible_mask(g2cap);
+                    /* Wave 16 W16-NM3 + integration: distinct CB-level event-overflow counter; preserve the
+                     * capture's exact refusal mask (W16-NM2 I-3 encode-time last_fail_mask | capture mask) in
+                     * the 13-bucket histogram instead of a generic state collapse. */
+                    const uint64_t g2_cm = nvmtl_g2_runtime_capture_ineligible_mask(g2cap) |
+                                           (uint64_t)nvmtl_g2_runtime_last_fail_mask(g2cap);
                     nvmtl_native_telemetry_note_g2_cb_fallback(NVMTL_TELEMETRY_CB_FB_EVENT_OVERFLOW);
                     nvmtl_g2_runtime_note_attempt_refusal(g2_cm ? g2_cm : NVMTL_G2_FB_UNSUPPORTED_STATE);
                 } else {
@@ -10038,7 +10062,9 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
         } else {
             /* Wave 16 W16-NM3: propagate the capture's exact refusal mask (encode-time or capture-level) and
              * record the distinct CB-level mixed-encoder / uncommitted-enqueue reason. */
-            const uint64_t g2_cm = g2cap ? nvmtl_g2_runtime_capture_ineligible_mask(g2cap) : NVMTL_G2_FB_NONE;
+            const uint64_t g2_cm = g2cap ? (nvmtl_g2_runtime_capture_ineligible_mask(g2cap) |
+                                             (uint64_t)nvmtl_g2_runtime_last_fail_mask(g2cap))
+                                          : NVMTL_G2_FB_NONE;
             const uint32_t g2_cbr = nvmtl_native_g2_cb_fallback_reasons(
                 1, (int)_nEnc, _nativeBlitUsed ? 1 : 0, cb_had_blit_rec ? 1 : 0,
                 cb_had_compute_rec ? 1 : 0, blocked_by_uncommitted_enqueued ? 1 : 0, 0);

@@ -508,6 +508,14 @@ typedef struct {
      * nvmtl_air_nir_compile_graphics_g2_ex() during the AIR->NIR bridge compile. */
     const void *fc_specs;
     uint32_t    fc_specs_len;
+    /* Wave 16 integration (Item 266): optional per-stage Function Constant specializations. Metal/AIR
+     * function constants are per-stage (VS and PS indices are independent and each module rejects any
+     * spec index it does not declare), so a non-NULL per-stage table takes precedence over the shared
+     * fc_specs list for that stage's compile only. 0/NULL falls back to the shared fc_specs list. */
+    const void *fc_specs_vs;
+    uint32_t    fc_specs_vs_len;
+    const void *fc_specs_ps;
+    uint32_t    fc_specs_ps_len;
 } nvmtl_g2_runtime_pipeline;
 
 typedef struct {
@@ -570,6 +578,11 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
  * into the capture; NULL/0 clears. Refuses (marks capture ineligible SHADER_COMPILE_REJECT) on malformed input. */
 void nvmtl_g2_runtime_set_pipeline_fc(nvmtl_g2_runtime_capture *cap,
                                       const void *fc_specs, uint32_t fc_specs_len);
+/* Wave 16 integration (Item 266): per-stage variant of nvmtl_g2_runtime_set_pipeline_fc(). `stage` is
+ * NULLARC_AIR_NIR_STAGE_VERTEX or NULLARC_AIR_NIR_STAGE_FRAGMENT; the deep-copied specs apply only to that
+ * stage's compile. NULL/0 clears that stage's table; malformed input marks the capture ineligible. */
+void nvmtl_g2_runtime_set_pipeline_fc_stage(nvmtl_g2_runtime_capture *cap, uint32_t stage,
+                                            const void *fc_specs, uint32_t fc_specs_len);
 void nvmtl_g2_runtime_capture_set_depth_stencil(nvmtl_g2_runtime_capture *cap,
                                                 const nvmtl_g2_runtime_depth_stencil *ds);
 void nvmtl_g2_runtime_capture_set_stencil_reference(nvmtl_g2_runtime_capture *cap,
@@ -822,6 +835,10 @@ const char *nvmtl_g2_runtime_last_error(void);
  * capture's recorded mask from its most recent encode attempt, falling back to the thread-local mask when
  * the capture has not recorded one yet. Never collapses the reason to a generic bit. */
 uint32_t nvmtl_g2_runtime_last_fail_mask(const nvmtl_g2_runtime_capture *cap);
+
+/* Wave 16 integration (Item 266): clear the calling thread's last refusal mask so a later
+ * nvmtl_g2_runtime_last_fail_mask(cap) cannot observe a stale refusal from an unrelated capture. */
+void nvmtl_g2_runtime_reset_last_fail_mask(void);
 
 #ifdef __cplusplus
 } /* extern "C" */
