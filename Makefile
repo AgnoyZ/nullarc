@@ -2839,6 +2839,20 @@ test-wave15-nm2: $(TEST_BIN_DIR)/test_wave15_nm2_g2_realapp $(TEST_BIN_DIR)/test
 	python3 -B tests/test_wave15_nm2_realapp_probe.py
 	@echo "test-wave15-nm2: OK (G2 exhaustive blend matrix, dynamic per-draw states, multi-texture/sampler, real-dylib bridge 0 failed, real-app probe offline gpu_calls=0)"
 
+# ---- Wave 15C (Item 264): G2 color-clear reference ISA s_code_end registration + real-app full-chain audit ----
+.PHONY: test-wave15c
+test-wave15c: $(TEST_BIN_DIR)/test_native_compute_backend $(TEST_BIN_DIR)/test_native_render_g2_runtime \
+              $(TEST_BIN_DIR)/test_native_render_g2 $(WAVE15_REALAPP_PROBE)
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_compute_backend
+	ASAN_OPTIONS=detect_leaks=0 NVMTL_G2_TEST_DYLIB=$(WAVE15_REAL_DYLIB) $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2
+	python3 -B tests/test_wave14e_shader_pool_and_surfshare_exit.py
+	$(WAVE15_REALAPP_PROBE) --self-test
+	$(WAVE15_REALAPP_PROBE) --validate-source
+	$(WAVE15_REALAPP_PROBE) --dry-run
+	python3 -B tests/test_wave15_nm2_realapp_probe.py
+	@echo "test-wave15c: OK (register_shader accepts GFX11 s_code_end prefetch pad + uploads full ISA; real register_shader + real dylib + MTLLoadActionClear over all 5 real-app scenes; Metal viewport YSCALE=-h/2; offline probe gpu_calls=0)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \
@@ -3044,7 +3058,9 @@ $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runti
         src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
         src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
         src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
-        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
@@ -3057,7 +3073,9 @@ $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runti
 	    src/nmplugin/nvmtl_air_nir_loader.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
-	    src/nmplugin/nvmtl_pm4_compute.c -lm -o $@
+	    src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_native_async.c \
+	    src/nmplugin/nvmtl_native_runtime.c -lm -o $@
 
 .PHONY: check-native-render-g2-runtime-compile test-native-render-g2-runtime test-metal-native-render-g2-probe
 check-native-render-g2-runtime-compile:

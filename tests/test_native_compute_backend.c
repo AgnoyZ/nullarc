@@ -4859,6 +4859,129 @@ static void test_async_register_shader_dedup_and_capacity(void)
     host_mock_destroy(&m);
 }
 
+/* ---- Wave 15C (Item 264): GFX11 s_code_end instruction-prefetch padding after s_endpgm -------------------------- */
+
+/* Return the host mapping of the live BO that backs `gpu_va` so a test can inspect what was uploaded to VMID B. */
+static const uint8_t *host_mock_bytes_at(host_mock *m, uint64_t gpu_va, uint64_t *size_out)
+{
+    const uint8_t *mem = NULL;
+    if (size_out) *size_out = 0;
+    if (!m) return NULL;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0; i < m->n_bo; i++) {
+        if (m->bo[i].live && gpu_va >= m->bo[i].gpu_va && gpu_va < m->bo[i].gpu_va + m->bo[i].size) {
+            mem = (const uint8_t *)m->bo[i].mem + (size_t)(gpu_va - m->bo[i].gpu_va);
+            if (size_out) *size_out = m->bo[i].size - (gpu_va - m->bo[i].gpu_va);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return mem;
+}
+
+/* Wave 15C: the G0/G2 checked-in reference clear shaders (nvmtl_pm4_gfx11_render.c k_ref_fullscreen_ngg_vs_isa[34]
+ * and k_ref_solid_ps_isa[12]) end in s_endpgm (0xBFB00000) followed by 5x s_code_end / s_nop 0 (0xBF9F0000)
+ * instruction-prefetch padding. G2's color-clear prefix registers these through nvmtl_native_async_register_shader()
+ * on real hardware; the exact dword arrays below are mirrored here so this binary stays free of the renderer. */
+static void test_async_register_shader_s_code_end_padding(void)
+{
+    static const uint32_t ref_vs_isa[34] = {
+        0xBFB50003u, 0x84008803u, 0xBF870009u, 0x937E00C1u,
+        0xBFA50002u, 0xF8000941u, 0x80808000u, 0x95808003u,
+        0xBF89FFF0u, 0xBF870009u, 0xBEFE0000u, 0xBFA50010u,
+        0x36000A81u, 0x360A0A82u, 0xCA1000F2u, 0x04020080u,
+        0xBF870003u, 0x7C8A0080u, 0xD4450000u, 0x02020A80u,
+        0xD5010001u, 0x01A9FEF3u, 0x40400000u, 0xD5010002u,
+        0x0001FEF3u, 0x40400000u, 0xF80008CFu, 0x04030201u,
+        0xBFB00000u, 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u,
+        0xBF9F0000u, 0xBF9F0000u,
+    };
+    static const uint32_t ref_ps_isa[12] = {
+        0xD52F0000u, 0x02000200u, 0xD52F0001u, 0x02000602u,
+        0xF8000803u, 0x80800100u, 0xBFB00000u, 0xBF9F0000u,
+        0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u,
+    };
+    CHECK_EQ_U32(ref_vs_isa[28], NVMTL_GFX11_S_ENDPGM);
+    CHECK_EQ_U32(ref_ps_isa[6], NVMTL_GFX11_S_ENDPGM);
+    CHECK_EQ_U32(ref_vs_isa[33], NVMTL_GFX11_S_NOP);
+    CHECK_EQ_U32(ref_ps_isa[11], NVMTL_GFX11_S_NOP);
+
+    host_mock m;
+    host_mock_init(&m);
+    nvmtl_native_async *rt = NULL;
+    CHECK(s2d_open(&m, &rt, 1000000000ull) == 0);
+    if (!rt) { host_mock_destroy(&m); return; }
+    const uint32_t base_live = host_mock_live(&m);
+
+    /* 1. s_endpgm + 5x s_code_end (both reference shaders): accepted, 256B aligned, FULL padded ISA uploaded. */
+    uint64_t va_vs = 0;
+    nvmtl_native_async_stats st0, st1;
+    nvmtl_native_async_stats_get(rt, &st0);
+    CHECK(nvmtl_native_async_register_shader(rt, ref_vs_isa, 34u, &va_vs) == 0);
+    CHECK(va_vs != 0ull && (va_vs & (NVMTL_PM4_ISA_ALIGN - 1u)) == 0ull);
+    uint64_t sz = 0;
+    const uint8_t *bytes = host_mock_bytes_at(&m, va_vs, &sz);
+    CHECK(bytes != NULL && sz >= 34ull * 4ull && memcmp(bytes, ref_vs_isa, 34u * 4u) == 0);
+    nvmtl_native_async_stats_get(rt, &st1);
+    CHECK_EQ_U32(st1.bo_allocs, st0.bo_allocs + 1u);
+    CHECK_EQ_U32(st1.shaders_registered, 1u);
+
+    uint64_t va_ps = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, ref_ps_isa, 12u, &va_ps) == 0);
+    CHECK(va_ps != 0ull && (va_ps & (NVMTL_PM4_ISA_ALIGN - 1u)) == 0ull && va_ps != va_vs);
+    bytes = host_mock_bytes_at(&m, va_ps, &sz);
+    CHECK(bytes != NULL && sz >= 12ull * 4ull && memcmp(bytes, ref_ps_isa, 12u * 4u) == 0);
+
+    /* 2. Content-addressed dedup covers the padded ISA byte-for-byte: re-register returns the same VA; a code-dword
+     *    change with identical trailing padding allocates a distinct slot. */
+    uint32_t vs_copy[34];
+    memcpy(vs_copy, ref_vs_isa, sizeof vs_copy);
+    uint64_t va_vs2 = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, vs_copy, 34u, &va_vs2) == 0 && va_vs2 == va_vs);
+    uint32_t vs_changed[34];
+    memcpy(vs_changed, ref_vs_isa, sizeof vs_changed);
+    vs_changed[0] ^= 1u;
+    uint64_t va_vs3 = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, vs_changed, 34u, &va_vs3) == 0 &&
+          va_vs3 != 0ull && va_vs3 != va_vs);
+
+    /* 3. s_endpgm with 0 trailing padding stays accepted (ACO-compiled ISA shape); trailing padding after s_endpgm
+     *    (1 or 2 dwords) is accepted because the last real instruction is s_endpgm. */
+    uint32_t plain[4] = { 0x11111111u, 0x22222222u, 0x33333333u, NVMTL_GFX11_S_ENDPGM };
+    uint64_t va_plain = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, plain, 4u, &va_plain) == 0 && va_plain != 0ull);
+    uint32_t pad1[3] = { 0xAAAAAAAAu, NVMTL_GFX11_S_ENDPGM, NVMTL_GFX11_S_NOP };
+    uint64_t va_pad1 = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, pad1, 3u, &va_pad1) == 0 && va_pad1 != 0ull);
+    uint32_t pad2[4] = { 0xBBBBBBBBu, NVMTL_GFX11_S_ENDPGM, NVMTL_GFX11_S_NOP, NVMTL_GFX11_S_NOP };
+    uint64_t va_pad2 = 0;
+    CHECK(nvmtl_native_async_register_shader(rt, pad2, 4u, &va_pad2) == 0 && va_pad2 != 0ull);
+
+    /* 4. Fail-closed edge cases: all s_code_end (no s_endpgm), s_endpgm + non-padding trailing dword, single pad. */
+    nvmtl_native_async_stats before_bad;
+    nvmtl_native_async_stats_get(rt, &before_bad);
+    const uint32_t no_end[8] = { 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u,
+                                 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u };
+    uint64_t bad_va = 0x55AAu;
+    CHECK(nvmtl_native_async_register_shader(rt, no_end, 8u, &bad_va) == -1 && bad_va == 0ull);
+    const uint32_t tail_garbage[4] = { 0x11111111u, 0x22222222u, NVMTL_GFX11_S_ENDPGM, 0x12345678u };
+    bad_va = 0x55AAu;
+    CHECK(nvmtl_native_async_register_shader(rt, tail_garbage, 4u, &bad_va) == -1 && bad_va == 0ull);
+    const uint32_t single_nop[1] = { NVMTL_GFX11_S_NOP };
+    bad_va = 0x55AAu;
+    CHECK(nvmtl_native_async_register_shader(rt, single_nop, 1u, &bad_va) == -1 && bad_va == 0ull);
+    nvmtl_native_async_stats after_bad;
+    nvmtl_native_async_stats_get(rt, &after_bad);
+    CHECK_EQ_U32(after_bad.bo_allocs, before_bad.bo_allocs);
+    CHECK_EQ_U32(after_bad.shaders_registered, before_bad.shaders_registered);
+
+    /* Close frees every shader BO (padded and unpadded) with no leaks. */
+    nvmtl_native_async_close(rt);
+    CHECK_EQ_U32(host_mock_live(&m), 0u);
+    CHECK_EQ_U32(base_live, NVMTL_NATIVE_ASYNC_DEPTH);
+    host_mock_destroy(&m);
+}
+
 /* ---- Stage 2D: ABI classification of the three real Set-0 kernels + offline encoding + CP walk -------------------- */
 
 static int s2d_find_user_data(const uint32_t *ib, uint32_t n, uint32_t out[NVMTL_PM4_MAX_USER_DATA],
@@ -8076,6 +8199,7 @@ int main(void)
     test_async_runtime_transport_failures();
     test_async_runtime_validation_and_close();
     test_async_register_shader_dedup_and_capacity();
+    test_async_register_shader_s_code_end_padding();
     test_set0_storage_kernels();
     test_set0_storage_kernels_async_dispatch_offline();
 

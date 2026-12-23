@@ -92,6 +92,29 @@ class Wave14EShaderPoolContractTests(unittest.TestCase):
         self.assertIn("test_async_register_shader_dedup_and_capacity();", t)
         self.assertIn("CHECK_EQ_U32(st2.shader_reuse_hits, 200u);", t)
 
+    def test_register_shader_accepts_gfx11_s_code_end_padding(self) -> None:
+        """Wave 15C (Item 264): the G0/G2 reference clear shaders end in s_endpgm + 5x s_code_end (0xBF9F0000)
+        prefetch padding. register_shader must walk past trailing padding, require s_endpgm as the last real
+        instruction, and still upload the FULL padded ISA (never truncate it)."""
+        c = read("src/nmplugin/nvmtl_native_async.c")
+        h = read("src/nmplugin/nvmtl_native_async.h")
+        fn = function(c, "static int async_isa_terminated(const uint32_t *isa, uint32_t isa_dwords)")
+        self.assertIn("isa[term - 1u] == NVMTL_GFX11_S_NOP", fn)
+        self.assertIn("return term > 0u && isa[term - 1u] == NVMTL_GFX11_S_ENDPGM;", fn)
+        reg = function(c, "int nvmtl_native_async_register_shader(")
+        self.assertIn("if (!async_isa_terminated(isa, isa_dwords)) return -1;", reg)
+        self.assertNotIn("isa[isa_dwords - 1u] != NVMTL_GFX11_S_ENDPGM", reg)
+        self.assertLess(reg.index("async_isa_terminated(isa, isa_dwords)"),
+                        reg.index("async_shader_hash(isa, isa_dwords)"))
+        self.assertIn("s_code_end", h)
+        t = read("tests/test_native_compute_backend.c")
+        self.assertIn("static void test_async_register_shader_s_code_end_padding(void)", t)
+        self.assertIn("test_async_register_shader_s_code_end_padding();", t)
+        g2rt = read("tests/test_native_render_g2_runtime.c")
+        self.assertIn("static void test_wave15c_realapp_color_clear_real_register_shader(void)", g2rt)
+        self.assertIn("test_wave15c_realapp_color_clear_real_register_shader();", g2rt)
+        self.assertIn("nvmtl_native_async_register_shader(c->rt, isa, dwords, &va)", g2rt)
+
 
 class Wave14ESurfShareExitContractTests(unittest.TestCase):
     def test_release_all_for_exit_implementation(self) -> None:

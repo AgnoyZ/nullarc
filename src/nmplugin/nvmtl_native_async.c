@@ -1653,13 +1653,27 @@ static uint64_t async_shader_hash(const uint32_t *isa, uint32_t isa_dwords)
     return h;
 }
 
+/* Fail-closed ISA terminator check. The executable code must end in s_endpgm (0xBFB00000), but GFX11 ACO shaders
+ * (and the checked-in G0/G2 reference shaders in nvmtl_pm4_gfx11_render.c: k_ref_fullscreen_ngg_vs_isa[34],
+ * k_ref_solid_ps_isa[12]) carry trailing s_code_end / s_nop 0 (0xBF9F0000) hardware instruction-prefetch padding
+ * after s_endpgm. The padding is NOT truncated: it must stay in the uploaded VMID-B BO so the shader prefetcher
+ * never reads past the allocation. Walk backwards over zero or more trailing 0xBF9F0000 dwords and require the
+ * last real instruction to be s_endpgm; all-s_code_end (no s_endpgm) and any non-padding trailing dword fail. */
+static int async_isa_terminated(const uint32_t *isa, uint32_t isa_dwords)
+{
+    uint32_t term = isa_dwords;
+    while (term > 0u && isa[term - 1u] == NVMTL_GFX11_S_NOP) term--;
+    return term > 0u && isa[term - 1u] == NVMTL_GFX11_S_ENDPGM;
+}
+
 int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *isa, uint32_t isa_dwords,
                                        uint64_t *out_isa_gpu_va)
 {
     if (out_isa_gpu_va) *out_isa_gpu_va = 0;
     if (!rt || !isa || !isa_dwords || !out_isa_gpu_va) return -1;
-    if (isa[isa_dwords - 1u] != NVMTL_GFX11_S_ENDPGM) return -1;
+    if (!async_isa_terminated(isa, isa_dwords)) return -1;
 
+    /* The whole padded ISA (including any trailing s_code_end prefetch pad) is hashed, copied and uploaded. */
     const uint64_t bytes = (uint64_t)isa_dwords * 4u;
     const uint64_t hash = async_shader_hash(isa, isa_dwords);
 
