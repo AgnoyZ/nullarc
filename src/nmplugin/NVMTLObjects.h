@@ -202,6 +202,12 @@ extern id gNVMTLMainDevice;
   nvmtl_cb_state _fault;   // first failure retained for -error and the completion callbacks
   NSMutableArray *_signals;
   NSMutableArray *_waits;
+  /* Wave 17 W17-NM1 (Item 269): encoder order + per-CB G2 surface plane usage for mixed-CB split and
+   * overwrite-aware coherency recovery. */
+  uint8_t _encSeq[32];
+  unsigned _encSeqN;
+  nvmtl_g2_plane_usage_rec _g2Planes[NVMTL_G2_PLANE_MAX_RECS];
+  uint32_t _g2PlaneCount;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;

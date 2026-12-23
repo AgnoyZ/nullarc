@@ -557,6 +557,23 @@ nvmtl_blit_fallback_reason nvmtl_blit_check_tex2d_rect(const nvmtl_blit_tex2d_in
                                                        uint32_t ox, uint32_t oy, uint32_t oz,
                                                        uint32_t w, uint32_t h, uint32_t d);
 
+/* Wave 17 W17-NM1 (Item 269): build/validate a pure-C 2D linear blit descriptor for a G2 surface plane
+ * (_g2NativeBuf SW_LINEAR color texture). Accepts only a plain level-0/slice-0 1x 2D linear texture with a
+ * live VMID-B VA, a 256B-aligned row pitch covering the plane, and a supported GFX11 linear color format.
+ * Fail-closed (non-NONE reason, out->is_linear == 0) when !is_linear, non-2D, non-zero base level/slice,
+ * mip/array/MSAA/depth/compressed, unsupported format, missing VA/pitch, or pitch/span out of bounds. */
+nvmtl_blit_fallback_reason nvmtl_blit_describe_g2_linear_tex2d(uint64_t gpu_va, uint64_t buf_size,
+                                                              uint32_t bytes_per_row,
+                                                              uint32_t width, uint32_t height,
+                                                              uint32_t bpp,
+                                                              int is_2d, int is_linear,
+                                                              uint32_t base_level, uint32_t base_slice,
+                                                              uint32_t mip_levels, uint32_t array_length,
+                                                              uint32_t sample_count,
+                                                              int is_compressed, int is_depth_stencil,
+                                                              int format_supported,
+                                                              nvmtl_blit_tex2d_info *out_info);
+
 /* Compute and validate the exact 1D/2D linear byte span for Buffer -> 2D Linear Texture. */
 nvmtl_blit_fallback_reason nvmtl_blit_plan_buf_to_tex2d(uint64_t buf_va, uint64_t buf_size,
                                                         uint64_t buf_offset, uint64_t buf_bpr,

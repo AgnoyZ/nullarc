@@ -3631,6 +3631,31 @@ static void nvmtl_g1_capture_bind_buffer(nvmtl_g1_runtime_capture *cap,
  * Allocated per NVMTLRenderCommandEncoder ONLY when the strict G2 opt-in gate is active (default OFF,
  * independent of G1). Mirrors 3D pass attachments and fixed-function state into the pure-C G2 capture;
  * any unsupported state fails closed to the untouched RADV path at commit. */
+/* Wave 17 W17-NM1: per-CB G2 plane usage + encoder-order helpers (used by capture + commit). */
+static void nvmtl_cb_g2_plane_note(NVMTLCommandBuffer *cb, void *native_buf, uint32_t flags)
+{
+    if (!cb || !native_buf) return;
+    nvmtl_g2_plane_note(cb->_g2Planes, &cb->_g2PlaneCount, native_buf, flags);
+}
+
+static void nvmtl_cb_note_encoder(NVMTLCommandBuffer *cb, uint8_t kind)
+{
+    if (!cb) return;
+    if (cb->_encSeqN < (unsigned)(sizeof(cb->_encSeq) / sizeof(cb->_encSeq[0])))
+        cb->_encSeq[cb->_encSeqN++] = kind;
+    else
+        cb->_encSeqN = 0xFFFFFFFFu; /* overflow: mixed-CB sequence classification fails closed */
+}
+
+static int nvmtl_cb_prior_has_non_render(NVMTLCommandBuffer *cb)
+{
+    if (!cb) return 0;
+    if (cb->_encSeqN == 0xFFFFFFFFu) return 1;
+    for (unsigned i = 0u; i < cb->_encSeqN; i++)
+        if (cb->_encSeq[i] != NVMTL_MIXED_ENC_KIND_RENDER) return 1;
+    return 0;
+}
+
 static void nvmtl_g2_fill_color_att(NVMTLTexture *t,
                                     MTLRenderPassColorAttachmentDescriptor *ca,
                                     nvmtl_g2_runtime_color_attachment *out)
@@ -3796,6 +3821,15 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
                                                                (uint32_t)g2rt->_plane);
             }
             nvmtl_g2_fill_color_att(g2t, ca, &g2ca);
+            /* Wave 17 W17-NM1: classify this plane for overwrite-aware desync recovery. Only a full-overwrite
+             * attachment (Clear, or DontCare with full Store) is recoverable; Load/DontCare-discard stays unsafe. */
+            if (g2ca.native_buf) {
+                const uint32_t pf = nvmtl_g2_plane_action_is_full_overwrite(g2ca.load_action, g2ca.store_action)
+                    ? NVMTL_G2_PLANE_F_OVERWRITE : NVMTL_G2_PLANE_F_UNSAFE;
+                nvmtl_cb_g2_plane_note(e->_cb, g2ca.native_buf, pf);
+            }
+            if (g2ca.resolve_native_buf)
+                nvmtl_cb_g2_plane_note(e->_cb, g2ca.resolve_native_buf, NVMTL_G2_PLANE_F_UNSAFE);
             /* Wave 16 W16-NM3: fail closed on any non-zero attachment subresource (render-to-mip/slice/plane is
              * not modeled by G2 yet — never silently target mip 0 / slice 0). */
             if (!nvmtl_g2_attachment_subresource_supported((uint32_t)ca.level, (uint32_t)ca.slice,
@@ -3871,6 +3905,19 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
             da.z_gpu_va = 0ull;
             da.stencil_gpu_va = 0ull;
         }
+        /* Wave 17 W17-NM1: classify depth/stencil planes for overwrite-aware desync recovery. */
+        if (da.z_native_buf) {
+            const uint32_t zf = nvmtl_g2_plane_action_is_full_overwrite(da.load_action, da.store_action)
+                ? NVMTL_G2_PLANE_F_OVERWRITE : NVMTL_G2_PLANE_F_UNSAFE;
+            nvmtl_cb_g2_plane_note(e->_cb, da.z_native_buf, zf);
+        }
+        if (da.stencil_native_buf) {
+            uint32_t sf = NVMTL_G2_PLANE_F_UNSAFE;
+            if (da.stencil_separate &&
+                nvmtl_g2_plane_action_is_full_overwrite(da.stencil_load_action, da.stencil_store_action))
+                sf = NVMTL_G2_PLANE_F_OVERWRITE;
+            nvmtl_cb_g2_plane_note(e->_cb, da.stencil_native_buf, sf);
+        }
         nvmtl_g2_runtime_capture_set_depth_attachment(cap, &da);
     }
     const float zero_blend[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -3880,7 +3927,8 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
 /*
  * G2 capture binding helper for buffer slots.
  */
-static void nvmtl_g2_capture_bind_buffer(nvmtl_g2_runtime_capture *cap,
+static void nvmtl_g2_capture_bind_buffer(NVMTLCommandBuffer *cb,
+                                         nvmtl_g2_runtime_capture *cap,
                                          int is_fragment,
                                          uint32_t slot,
                                          NVMTLBuffer *nb,
@@ -3888,6 +3936,8 @@ static void nvmtl_g2_capture_bind_buffer(nvmtl_g2_runtime_capture *cap,
                                          uint32_t stride)
 {
     if (!cap || !nb) return;
+    /* A plane bound as a vertex/fragment buffer is read by the pass: never overwrite-recoverable. */
+    if (nb->_nativeBuf) nvmtl_cb_g2_plane_note(cb, nb->_nativeBuf, NVMTL_G2_PLANE_F_UNSAFE);
     const uint64_t va_b = nb->_nativeBuf ? (nvmtl_vk_native_buf_va(nb->_nativeBuf) + off) : 0ull;
     const uint64_t va_a = nvmtl_vk_buffer_address(&nb->_b) + off;
     if (is_fragment)
@@ -4502,7 +4552,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         else nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
     }
     if (_g2Cap) {
-        nvmtl_g2_capture_bind_buffer(_g2Cap, 0, (uint32_t)i, nb, (uint64_t)off, nvmtl_capture_vstride(self, i));
+        nvmtl_g2_capture_bind_buffer(_cb, _g2Cap, 0, (uint32_t)i, nb, (uint64_t)off, nvmtl_capture_vstride(self, i));
     }
 }
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
@@ -4571,7 +4621,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         else nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
     }
     if (_g2Cap) {
-        nvmtl_g2_capture_bind_buffer(_g2Cap, 1, (uint32_t)i, nb, (uint64_t)off, 0u);
+        nvmtl_g2_capture_bind_buffer(_cb, _g2Cap, 1, (uint32_t)i, nb, (uint64_t)off, 0u);
     }
 }
 static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
@@ -4617,7 +4667,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
     }
     if (_g2Cap && (set == NVMTL_SET_VERTEX || set == NVMTL_SET_FRAGMENT)) {
-        nvmtl_g2_capture_bind_buffer(_g2Cap, set == NVMTL_SET_FRAGMENT, (uint32_t)i, nb, (uint64_t)roff,
+        nvmtl_g2_capture_bind_buffer(_cb, _g2Cap, set == NVMTL_SET_FRAGMENT, (uint32_t)i, nb, (uint64_t)roff,
                                      (set == NVMTL_SET_VERTEX) ? nvmtl_capture_vstride(self, i) : 0u);
     }
 }
@@ -4841,11 +4891,14 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                                     fRoot->_backBuf->_nativeBuf,
                                                     nvmtl_vk_native_buf_va(fRoot->_backBuf->_nativeBuf),
                                                     (uint64_t)fRoot->_backBuf->_b.size);
+            nvmtl_cb_g2_plane_note(_cb, fRoot->_backBuf->_nativeBuf, NVMTL_G2_PLANE_F_UNSAFE);
         }
         if (fRoot && fRoot->_g2NativeBuf) {
             nvmtl_g2_runtime_capture_add_native_buf(_g2Cap, fRoot->_g2NativeBuf,
                                                     nvmtl_vk_native_buf_va(fRoot->_g2NativeBuf),
                                                     fRoot->_g2NativeSize);
+            /* Wave 17 W17-NM1: a sampled plane is never overwrite-recoverable. */
+            nvmtl_cb_g2_plane_note(_cb, fRoot->_g2NativeBuf, NVMTL_G2_PLANE_F_UNSAFE);
         }
     }
 }
@@ -5082,6 +5135,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                     if (nvmtl_mp_bridge_enabled() == 0)
                         nvmtl_mp_cb_capture_note_ineligible(_cb->_nativeRenderMP,
                                                             NVMTL_MP_FB_MIXED_UNSUPPORTED);
+                    else if (nvmtl_cb_prior_has_non_render(_cb))
+                        nvmtl_mp_cb_capture_note_ineligible(_cb->_nativeRenderMP,
+                                                            NVMTL_MP_FB_MIXED_UNSUPPORTED);
                 } else {
                     nvmtl_g1_runtime_capture_destroy(_g1Cap);
                 }
@@ -5108,6 +5164,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                     if (nvmtl_mp_cb_capture_add_g2_pass(_cb->_nativeRenderMP, _g2Cap, 1) != 0)
                         nvmtl_g2_runtime_capture_destroy(_g2Cap);
                     if (nvmtl_mp_bridge_enabled() == 0)
+                        nvmtl_mp_cb_capture_note_ineligible(_cb->_nativeRenderMP,
+                                                            NVMTL_MP_FB_MIXED_UNSUPPORTED);
+                    else if (nvmtl_cb_prior_has_non_render(_cb))
                         nvmtl_mp_cb_capture_note_ineligible(_cb->_nativeRenderMP,
                                                             NVMTL_MP_FB_MIXED_UNSUPPORTED);
                 } else {
@@ -5441,7 +5500,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         [(id)_vbufAt[i] isKindOfClass:[NVMTLBuffer class]])
         nvmtl_g1_capture_bind_buffer(_g1Cap, 0, (uint32_t)i, _vbufAt[i], (uint64_t)off);
     if (_g2Cap && i < NVMTL_NBUFAT && _vbufAt[i] && [(id)_vbufAt[i] isKindOfClass:[NVMTLBuffer class]])
-        nvmtl_g2_capture_bind_buffer(_g2Cap, 0, (uint32_t)i, _vbufAt[i], (uint64_t)off, nvmtl_capture_vstride(self, i));
+        nvmtl_g2_capture_bind_buffer(_cb, _g2Cap, 0, (uint32_t)i, _vbufAt[i], (uint64_t)off, nvmtl_capture_vstride(self, i));
 }
 - (void)nvmtlVertexStride:(NSUInteger)st atIndex:(NSUInteger)i {
     if (i >= NVMTL_NVIN) { nvlog("apps-dyn: attributeStride at vertex buffer index %lu is outside [0,%d) — ignored", (unsigned long)i, NVMTL_NVIN); return; }
@@ -5484,7 +5543,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         [(id)_fbufAt[i] isKindOfClass:[NVMTLBuffer class]])
         nvmtl_g1_capture_bind_buffer(_g1Cap, 1, (uint32_t)i, _fbufAt[i], (uint64_t)off);
     if (_g2Cap && i < NVMTL_NBUFAT && _fbufAt[i] && [(id)_fbufAt[i] isKindOfClass:[NVMTLBuffer class]])
-        nvmtl_g2_capture_bind_buffer(_g2Cap, 1, (uint32_t)i, _fbufAt[i], (uint64_t)off, 0u);
+        nvmtl_g2_capture_bind_buffer(_cb, _g2Cap, 1, (uint32_t)i, _fbufAt[i], (uint64_t)off, 0u);
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) if (bufs[k]) [self setVertexBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
@@ -7308,17 +7367,28 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
     MTLTextureType type = t.textureType;
     return type == MTLTextureTypeCube ? 6 : type == MTLTextureTypeCubeArray ? t.arrayLength * 6 : t.arrayLength;
 }
-/* P3B: fill a pure-C 2D linear texture blit descriptor for `NVMTLTexture`.
- * Returns the backing `NVMTLBuffer *` when the texture is directly backed by a plain linear VMID B buffer,
- * or nil otherwise (populating `info` with the exact flags so `nvmtl_blit_check_tex2d_rect` records the exact
- * fail-closed fallback reason). */
-static NVMTLBuffer *nvmtl_blit_describe_tex2d(NVMTLTexture *t, nvmtl_blit_tex2d_info *info, uint32_t *out_vk_fmt)
+typedef struct {
+    NVMTLBuffer *back_buf;   /* _backBuf-backed texture (NULL for a _g2NativeBuf surface) */
+    void        *native_buf; /* opaque VMID-B native_buf* for the blit record (may be NULL) */
+    uint64_t     native_va;  /* base VMID-B VA of native_buf */
+    uint64_t     buf_size;   /* backing buffer size in bytes */
+    uint64_t     vmid_a;     /* RADV VMID A address (poison) or 0 for VMID-B-only G2 planes */
+} nvmtl_blit_backing;
+
+/* P3B + Wave 17 W17-NM1: fill a pure-C 2D linear texture blit descriptor for `NVMTLTexture`.
+ * Accepts a direct linear buffer-backed texture (`_backBuf`) OR a plain linear 1x 2D G2 surface plane
+ * (`_g2NativeBuf`, SW_LINEAR color attachment). Returns YES and fills `out_bk` when the texture is backed by a
+ * linear VMID-B span; NO otherwise (populating `info` with exact fail-closed flags so the planner records the
+ * exact fallback reason: !is_linear, non-2D, non-zero level/slice, or missing VA all fail closed). */
+static BOOL nvmtl_blit_describe_tex2d(NVMTLTexture *t, nvmtl_blit_tex2d_info *info,
+                                      uint32_t *out_vk_fmt, nvmtl_blit_backing *out_bk)
 {
+    if (out_bk) memset(out_bk, 0, sizeof *out_bk);
     memset(info, 0, sizeof *info);
     if (out_vk_fmt) *out_vk_fmt = 0u;
-    if (!t || ![t isKindOfClass:[NVMTLTexture class]]) return nil;
+    if (!t || ![t isKindOfClass:[NVMTLTexture class]]) return NO;
     nvk_image *im = [t nvi];
-    if (!im || !im->img) return nil;
+    if (!im || !im->img) return NO;
     if (out_vk_fmt) *out_vk_fmt = im->fmt;
     info->width = im->w;
     info->height = im->h;
@@ -7336,21 +7406,52 @@ static NVMTLBuffer *nvmtl_blit_describe_tex2d(NVMTLTexture *t, nvmtl_blit_tex2d_
                               nvmtl_gfx11_tex_format_from_vk(im->fmt) != NVMTL_GFX11_TEX_FMT_INVALID) ? 1 : 0;
     /* Direct linear buffer-backed texture (no IOSurface, no parent/view, no alias, no private bufCopy twin,
      * no swizzle, no sub-heap). Optimal-tiled device textures have `_backBuf == nil` and fail closed as TILED. */
-    const BOOL is_direct_linear = (t->_surf == NULL && t->_parent == nil && t->_viewParent == nil &&
-                                   !t->_aliased && !t->_hasSwz && !t->_bufCopy &&
-                                   t->_heap == nil && t->_subHeap == nil &&
-                                   t->_baseLevel == 0u && t->_baseSlice == 0u &&
-                                   t->_backBuf != nil && t->_backBPR > 0u);
-    info->is_linear = is_direct_linear ? 1 : 0;
-    if (!is_direct_linear) return nil;
-    NVMTLBuffer *bb = t->_backBuf;
-    info->base_offset = (uint64_t)t->_backOff;
-    info->bytes_per_row = (uint32_t)t->_backBPR;
-    info->buf_size = (uint64_t)bb->_b.size;
-    if (bb->_nativeBuf && !bb->_shadow.map && !bb->_hostPtr) {
-        info->gpu_va = nvmtl_vk_native_buf_va(bb->_nativeBuf);
+    const BOOL plain_linear = (t->_surf == NULL && t->_parent == nil && t->_viewParent == nil &&
+                               !t->_aliased && !t->_hasSwz && !t->_bufCopy &&
+                               t->_heap == nil && t->_subHeap == nil &&
+                               t->_baseLevel == 0u && t->_baseSlice == 0u);
+    if (plain_linear && t->_backBuf != nil && t->_backBPR > 0u) {
+        info->is_linear = 1;
+        NVMTLBuffer *bb = t->_backBuf;
+        info->base_offset = (uint64_t)t->_backOff;
+        info->bytes_per_row = (uint32_t)t->_backBPR;
+        info->buf_size = (uint64_t)bb->_b.size;
+        if (bb->_nativeBuf && !bb->_shadow.map && !bb->_hostPtr) {
+            info->gpu_va = nvmtl_vk_native_buf_va(bb->_nativeBuf);
+        }
+        if (out_bk) {
+            out_bk->back_buf = bb;
+            out_bk->native_buf = bb->_nativeBuf;
+            out_bk->native_va = info->gpu_va;
+            out_bk->buf_size = (uint64_t)bb->_b.size;
+            out_bk->vmid_a = nvmtl_vk_buffer_address(&bb->_b);
+        }
+        return YES;
     }
-    return bb;
+    /* Wave 17 W17-NM1: plain linear 1x 2D _g2NativeBuf G2 surface plane (SW_LINEAR color attachment).
+     * Fail closed for anything else (tiled/IOSurface/view/alias/swizzle/heap/mip/slice). */
+    if (plain_linear && t->_backBuf == nil && t->_g2NativeBuf != NULL &&
+        t->_g2NativeSize > 0ull && t->_g2NativePitch > 0u) {
+        const uint64_t g2va = nvmtl_vk_native_buf_va(t->_g2NativeBuf);
+        nvmtl_blit_tex2d_info gi;
+        const nvmtl_blit_fallback_reason gr = nvmtl_blit_describe_g2_linear_tex2d(
+            g2va, t->_g2NativeSize, t->_g2NativePitch,
+            info->width, info->height, info->bpp,
+            info->is_2d, 1, (uint32_t)t->_baseLevel, (uint32_t)t->_baseSlice,
+            info->mip_levels, info->array_length, info->sample_count,
+            info->is_compressed, info->is_depth_stencil, info->format_supported, &gi);
+        *info = gi;
+        if (gr != NVMTL_BLIT_FB_NONE) return NO;
+        if (out_bk) {
+            out_bk->native_buf = t->_g2NativeBuf;
+            out_bk->native_va = g2va;
+            out_bk->buf_size = t->_g2NativeSize;
+            out_bk->vmid_a = 0ull; /* VMID-B-only plane: no RADV alias/poison */
+        }
+        return YES;
+    }
+    info->is_linear = 0;
+    return NO;
 }
 static void nvmtl_blit_cb_mark_ineligible(NVMTLCommandBuffer *cb, nvmtl_blit_fallback_reason why)
 {
@@ -7494,6 +7595,17 @@ static BOOL nvmtl_native_bus_describe_texture(NVMTLCommandBuffer *cb, NVMTLTextu
             plane = (uint32_t)root->_plane;
             surface_id = (uint32_t)IOSurfaceGetID(root->_surf);
         }
+    } else if (root->_backBuf == nil && root->_g2NativeBuf && root->_g2NativeSize > 0ull &&
+               root->_g2NativePitch > 0u) {
+        /* Wave 17 W17-NM1: plain linear 1x 2D G2 surface plane (_g2NativeBuf SW_LINEAR color attachment).
+         * Fail closed unless the plane is a linear 2D span that fits the requested layout. */
+        if (t.textureType != MTLTextureType2D || mips != 1u || array != 1u || samples != 1u) return NO;
+        if (root->_surf || root->_parent || root->_viewParent) return NO;
+        bpr = root->_g2NativePitch;
+        size = root->_g2NativeSize;
+        if (!nvmtl_native_bus_tex_layout_fits(bpr, h, mips, array, size)) return NO;
+        gpu = nvmtl_vk_native_buf_va(root->_g2NativeBuf);
+        if (!gpu) return NO;
     } else if (root->_surf && root->_hostOn) {
         surface_id = (uint32_t)IOSurfaceGetID(root->_surf);
         if (!surface_id) return NO;
@@ -7733,21 +7845,22 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
         nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
         if (rec) {
             nvmtl_blit_tex2d_info si, di; uint32_t svk = 0u, dvk = 0u;
-            NVMTLBuffer *sbb = nvmtl_blit_describe_tex2d(s, &si, &svk);
-            NVMTLBuffer *dbb = nvmtl_blit_describe_tex2d(d, &di, &dvk);
+            nvmtl_blit_backing sbk, dbk;
+            const BOOL sok = nvmtl_blit_describe_tex2d(s, &si, &svk, &sbk);
+            const BOOL dok = nvmtl_blit_describe_tex2d(d, &di, &dvk, &dbk);
             nvmtl_blit_2d_span span;
             const nvmtl_blit_fallback_reason r = nvmtl_blit_plan_tex2d_to_tex2d(
                 &si, (uint32_t)ss, (uint32_t)sl, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
                 (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1),
                 &di, (uint32_t)ds, (uint32_t)dl, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
                 (svk == dvk && s->_fmt == d->_fmt) ? 1 : 0, &span);
-            if (r != NVMTL_BLIT_FB_NONE || !sbb || !dbb) {
+            if (r != NVMTL_BLIT_FB_NONE || !sok || !dok || !sbk.native_buf || !dbk.native_buf) {
                 nvmtl_blit_cb_mark_ineligible(_cb, r != NVMTL_BLIT_FB_NONE ? r : NVMTL_BLIT_FB_TILED);
             } else {
                 (void)nvmtl_vk_native_blit_rec_add_span2d(
                     rec, NVMTL_DRV_BLIT_TEX_TO_TEX,
-                    sbb->_nativeBuf, (uint64_t)sbb->_b.size, nvmtl_vk_buffer_address(&sbb->_b),
-                    dbb->_nativeBuf, (uint64_t)dbb->_b.size, nvmtl_vk_buffer_address(&dbb->_b), &span);
+                    sbk.native_buf, sbk.buf_size, sbk.vmid_a,
+                    dbk.native_buf, dbk.buf_size, dbk.vmid_a, &span);
                 if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
             }
         }
@@ -7938,7 +8051,8 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
         nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
         if (rec) {
             nvmtl_blit_tex2d_info ti;
-            NVMTLBuffer *tbb = nvmtl_blit_describe_tex2d(t, &ti, NULL);
+            nvmtl_blit_backing tbk;
+            const BOOL tok = nvmtl_blit_describe_tex2d(t, &ti, NULL, &tbk);
             void *bnb = (!b->_shadow.map && !b->_hostPtr) ? b->_nativeBuf : NULL;
             const uint64_t bva = bnb ? nvmtl_vk_native_buf_va(bnb) : 0u;
             nvmtl_blit_2d_span span;
@@ -7946,13 +8060,13 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
                 bva, (uint64_t)b->_b.size, (uint64_t)so, (uint64_t)row, (uint64_t)img,
                 &ti, (uint32_t)ds, (uint32_t)dl, (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z,
                 (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1), &span);
-            if (r != NVMTL_BLIT_FB_NONE || !tbb || !bnb) {
+            if (r != NVMTL_BLIT_FB_NONE || !tok || !bnb || !tbk.native_buf) {
                 nvmtl_blit_cb_mark_ineligible(_cb, r != NVMTL_BLIT_FB_NONE ? r : NVMTL_BLIT_FB_MISSING_GPUVA);
             } else {
                 (void)nvmtl_vk_native_blit_rec_add_span2d(
                     rec, NVMTL_DRV_BLIT_BUF_TO_TEX,
                     bnb, (uint64_t)b->_b.size, nvmtl_vk_buffer_address(&b->_b),
-                    tbb->_nativeBuf, (uint64_t)tbb->_b.size, nvmtl_vk_buffer_address(&tbb->_b), &span);
+                    tbk.native_buf, tbk.buf_size, tbk.vmid_a, &span);
                 if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
             }
         }
@@ -8035,7 +8149,8 @@ destinationBytesPerImage:(NSUInteger)img {
         nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
         if (rec) {
             nvmtl_blit_tex2d_info ti;
-            NVMTLBuffer *tbb = nvmtl_blit_describe_tex2d(t, &ti, NULL);
+            nvmtl_blit_backing tbk;
+            const BOOL tok = nvmtl_blit_describe_tex2d(t, &ti, NULL, &tbk);
             void *bnb = (!b->_shadow.map && !b->_hostPtr) ? b->_nativeBuf : NULL;
             const uint64_t bva = bnb ? nvmtl_vk_native_buf_va(bnb) : 0u;
             nvmtl_blit_2d_span span;
@@ -8043,12 +8158,12 @@ destinationBytesPerImage:(NSUInteger)img {
                 &ti, (uint32_t)ss, (uint32_t)sl, (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z,
                 (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1),
                 bva, (uint64_t)b->_b.size, (uint64_t)dof, (uint64_t)row, (uint64_t)img, &span);
-            if (r != NVMTL_BLIT_FB_NONE || !tbb || !bnb) {
+            if (r != NVMTL_BLIT_FB_NONE || !tok || !bnb || !tbk.native_buf) {
                 nvmtl_blit_cb_mark_ineligible(_cb, r != NVMTL_BLIT_FB_NONE ? r : NVMTL_BLIT_FB_MISSING_GPUVA);
             } else {
                 (void)nvmtl_vk_native_blit_rec_add_span2d(
                     rec, NVMTL_DRV_BLIT_TEX_TO_BUF,
-                    tbb->_nativeBuf, (uint64_t)tbb->_b.size, nvmtl_vk_buffer_address(&tbb->_b),
+                    tbk.native_buf, tbk.buf_size, tbk.vmid_a,
                     bnb, (uint64_t)b->_b.size, nvmtl_vk_buffer_address(&b->_b), &span);
                 if (!rec->candidate) nvmtl_blit_cb_mark_ineligible(_cb, rec->why);
             }
@@ -8326,6 +8441,8 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.parallel_render");
+    nvmtl_cb_note_encoder(self, NVMTL_MIXED_ENC_KIND_OTHER);
+    if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
@@ -8342,8 +8459,16 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.render");
+    /* Wave 17 W17-NM1: a render encoder first in the CB may be followed by one native MEC blit encoder
+     * (mixed Render G2 -> Blit split). Only a render encoder after a non-render encoder latches the blit
+     * record ineligible; the commit-time encoder-sequence classifier fails every other pattern closed. */
+    const int prior_non_render = nvmtl_cb_prior_has_non_render(self);
+    nvmtl_cb_note_encoder(self, NVMTL_MIXED_ENC_KIND_RENDER);
+    if (prior_non_render) {
+        nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
+        if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
+    }
     nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
-    nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
@@ -8801,6 +8926,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.compute");
+    nvmtl_cb_note_encoder(self, NVMTL_MIXED_ENC_KIND_OTHER);
     if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
@@ -8814,7 +8940,12 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
-    if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
+    /* Wave 17 W17-NM1: one blit encoder after render encoder(s) may join the mixed Render G2 -> Blit chain;
+     * any other interleaving (prior compute/other/blit encoder) still latches the multi-pass capture ineligible. */
+    const int prior_non_render = nvmtl_cb_prior_has_non_render(self);
+    nvmtl_cb_note_encoder(self, NVMTL_MIXED_ENC_KIND_BLIT);
+    if (_nativeRenderMP && prior_non_render)
+        nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     if (nvmtl_vk_native_blit_optin_process()) _nativeBlitUsed = YES;
     nvmtl_g79_flush(self);
@@ -8823,6 +8954,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.acceleration_structure");
+    nvmtl_cb_note_encoder(self, NVMTL_MIXED_ENC_KIND_OTHER);
     if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
     nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
@@ -9855,7 +9987,59 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     const BOOL cb_had_blit_rec = (brec != NULL);
     const BOOL cb_had_compute_rec = (rec != NULL);
     const uint32_t cb_mp_g2_passes = mpcap ? nvmtl_mp_cb_capture_g2_pass_count(mpcap) : 0u;
+    const uint32_t cb_mp_g1_passes = mpcap ? nvmtl_mp_cb_capture_g1_pass_count(mpcap) : 0u;
     const BOOL cb_mp_has_g2 = (mpcap != NULL) && nvmtl_mp_cb_capture_has_g2_pass(mpcap) ? YES : NO;
+    const BOOL cb_has_render_capture = (render_used || g2_used || mpcap != NULL) ? YES : NO;
+    const BOOL mp_bridge_on = nvmtl_mp_bridge_enabled() != 0;
+    const uint32_t mp_pass_count = mpcap ? nvmtl_mp_cb_capture_pass_count(mpcap) : 0u;
+
+    /* Wave 17 W17-NM1: mixed-encoder (Render G2 -> native MEC blit) decision inputs. The pure-C classifier
+     * fails every unsupported pattern closed; both segments must be individually eligible. */
+    uint32_t seq_render_encoders = 0u;
+    const uint32_t seq_n = (_encSeqN == 0xFFFFFFFFu) ? 0u : _encSeqN;
+    const int seq_ok = nvmtl_mixed_cb_seq_render_then_blit(_encSeq, seq_n, &seq_render_encoders) ? 1 : 0;
+    int n_other_enc = 0;
+    if (_encSeqN == 0xFFFFFFFFu) n_other_enc = 1;
+    else for (unsigned si = 0u; si < _encSeqN; si++)
+        if (_encSeq[si] == NVMTL_MIXED_ENC_KIND_OTHER) n_other_enc++;
+    const BOOL mixed_render_g2 = g2_on && blit_on && _nativeBlitUsed && _nEnc >= 2 && !rec &&
+        ((g2cap != NULL && g2_used) ||
+         (mpcap != NULL && cb_mp_has_g2 && mp_pass_count >= 2u &&
+          cb_mp_g2_passes == mp_pass_count && cb_mp_g1_passes == 0u));
+    id mixed_g2w = nil, mixed_g2s = nil;
+    uint64_t mixed_g2wv = 0ull, mixed_g2sv = 0ull;
+    int mixed_g2wsat = 0, mixed_g2ovf = 0;
+    if (mixed_render_g2 && g2cap)
+        nvmtl_cb_collect_g2_events(self, &mixed_g2w, &mixed_g2wv, &mixed_g2wsat, &mixed_g2s, &mixed_g2sv, &mixed_g2ovf);
+    nvmtl_mixed_cb_inputs mixed_in;
+    memset(&mixed_in, 0, sizeof mixed_in);
+    if (mixed_render_g2) {
+        mixed_in.g2_used = 1;
+        mixed_in.render_kind = (g2cap != NULL) ? 1 : 2;
+        mixed_in.n_enc = (int)_nEnc;
+        mixed_in.render_encoders = (int)seq_render_encoders;
+        mixed_in.blit_used = 1;
+        mixed_in.blit_after_render = seq_ok ? 1 : 0;
+        mixed_in.has_compute_rec = (rec != NULL || n_other_enc > 0) ? 1 : 0;
+        mixed_in.has_other_encoder = (n_other_enc > 0) ? 1 : 0;
+        mixed_in.blit_eligible = (brec && !_nativeBlitIneligible && nvmtl_mixed_cb_blit_rec_eligible(brec)) ? 1 : 0;
+        mixed_in.event_overflow = mixed_g2ovf ? 1 : 0;
+        if (g2cap) {
+            const uint64_t cm = nvmtl_g2_runtime_capture_ineligible_mask(g2cap);
+            mixed_in.render_eligible = (cm == NVMTL_G2_FB_NONE && seq_render_encoders == 1u) ? 1 : 0;
+            mixed_in.prior_radv = (seq_render_encoders > 1u && (cm & NVMTL_G2_FB_UNSUPPORTED_STATE)) ? 1 : 0;
+        } else if (mpcap) {
+            const uint64_t mm = nvmtl_mp_cb_capture_ineligible_mask(mpcap);
+            mixed_in.render_eligible = (mp_bridge_on && mp_pass_count >= 2u &&
+                                        mp_pass_count == seq_render_encoders &&
+                                        cb_mp_g2_passes == mp_pass_count && cb_mp_g1_passes == 0u &&
+                                        mm == NVMTL_MP_FB_NONE) ? 1 : 0;
+            mixed_in.prior_radv = (mm & NVMTL_MP_FB_MIXED_UNSUPPORTED) ? 1 : 0;
+        }
+    }
+    const nvmtl_mixed_cb_decision mixed_pre_dec =
+        mixed_render_g2 ? nvmtl_mixed_cb_decide(&mixed_in) : NVMTL_MIXED_CB_NONE;
+    const BOOL mixed_possible = (mixed_pre_dec == NVMTL_MIXED_CB_RENDER_BLIT_CHAIN);
 
     /* Preserve strict Metal FIFO order on this MTLCommandQueue across RADV -> Native transitions:
      * if any earlier committed RADV command buffer on the same queue has not yet finished (and
@@ -9876,17 +10060,15 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                                   !_nativeBlitUsed && !brec && !rec;
     const BOOL g2_candidate = g2_on && g2_used && g2cap && _nEnc == 1 && !_nativeBlitUsed &&
                               !brec && !rec;
-    const BOOL will_try_blit = blit_on && _nativeBlitUsed && brec && !_nativeBlitIneligible &&
-                               brec->candidate && brec->n_ops > 0u;
-    const BOOL will_try_compute = !will_try_blit && compute_on && rec && !_nativeIneligible &&
-                                  rec->candidate && rec->n_disp > 0u;
+    const BOOL will_try_blit = !cb_has_render_capture && blit_on && _nativeBlitUsed && brec &&
+                               !_nativeBlitIneligible && brec->candidate && brec->n_ops > 0u;
+    const BOOL will_try_compute = !will_try_blit && !cb_has_render_capture && compute_on && rec &&
+                                  !_nativeIneligible && rec->candidate && rec->n_disp > 0u;
     /* Wave 7C / P10-3b + Wave 15 W15-NM1: a captured multi-pass command buffer (>=2 render passes) takes
      * priority over the single-pass G1/G2 candidates when the multi-pass bridge is armed (default-ON under
      * NVMTL_RENDER_G2=1, kill switch NVMTL_RENDER_MULTIPASS=0). Every encoder in the CB must be one of the
      * captured native render passes (`_nEnc == pass_count`) so an interleaved blit/compute/parallel encoder
      * can never be silently dropped from the abandoned RADV recording. */
-    const BOOL mp_bridge_on = nvmtl_mp_bridge_enabled() != 0;
-    const uint32_t mp_pass_count = mpcap ? nvmtl_mp_cb_capture_pass_count(mpcap) : 0u;
     const BOOL mp_candidate = mp_bridge_on && mpcap && mp_pass_count >= 2u &&
                               (uint32_t)_nEnc == mp_pass_count &&
                               nvmtl_mp_cb_capture_ineligible_mask(mpcap) == NVMTL_MP_FB_NONE &&
@@ -9895,7 +10077,8 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     const BOOL will_try_render = !will_try_blit && !will_try_compute && !mp_candidate && !will_try_render_g2 && render_candidate;
     const BOOL will_try_multipass = !will_try_blit && !will_try_compute && !will_try_render_g2 && !will_try_render && mp_candidate;
     BOOL blocked_by_uncommitted_enqueued = NO;
-    if (will_try_blit || will_try_compute || will_try_render || will_try_render_g2 || will_try_multipass) {
+    if (will_try_blit || will_try_compute || will_try_render || will_try_render_g2 ||
+        will_try_multipass || mixed_possible) {
         nvmtl_native_drain_prior_radv_on_queue(self);
         @synchronized ([NVMTLCommandBuffer class]) {
             NSMutableArray *reservations = _queue ? _queue->_reservations : nil;
@@ -9911,27 +10094,83 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
         }
     }
 
+    mixed_in.uncommitted = blocked_by_uncommitted_enqueued ? 1 : 0;
+    const nvmtl_mixed_cb_decision mixed_dec =
+        mixed_render_g2 ? nvmtl_mixed_cb_decide(&mixed_in) : NVMTL_MIXED_CB_NONE;
+    const BOOL mixed_try = (mixed_dec == NVMTL_MIXED_CB_RENDER_BLIT_CHAIN) ? YES : NO;
     BOOL submitted_native = NO;
+    BOOL mixed_attempted = NO;
+    BOOL mixed_submitted = NO;
+    BOOL render_g2_submitted = NO;
+
+    /* Wave 17 W17-NM1: whole-CB mixed-encoder chain commit (Render G2 IP_GFX -> native MEC blit IP_COMPUTE).
+     * Both segments are validated/encoded and all resources acquired before either is submitted; the blit is
+     * ordered strictly after render retirement by an internal native event. Any refusal leaves the RADV
+     * recording untouched with zero native submission and all refs released. */
+    if (mixed_try) {
+        mixed_attempted = YES;
+        void *muser = (__bridge_retained void *)self;
+        int mrc = -1;
+        if (g2cap) {
+            mrc = nvmtl_vk_native_render_g2_blit_chain_commit(
+                g2cap, (__bridge void *)mixed_g2w, mixed_g2wv, mixed_g2wsat,
+                (__bridge void *)mixed_g2s, mixed_g2sv,
+                _g2Planes, _g2PlaneCount, brec, nvmtl_native_done_cb, muser);
+        } else if (mpcap) {
+            mrc = nvmtl_vk_native_render_multipass_blit_chain_commit(
+                mpcap, _g2Planes, _g2PlaneCount, brec, nvmtl_native_done_cb, muser);
+        }
+        if (mrc == 0) {
+            submitted_native = YES;
+            mixed_submitted = YES;
+            render_g2_submitted = YES;
+            nvmtl_native_telemetry_note_g2_cb(1);
+            if (mpcap)
+                nvmtl_native_telemetry_note_g2_passes((uint64_t)cb_mp_g2_passes, (uint64_t)cb_mp_g2_passes);
+            else
+                nvmtl_native_telemetry_note_g2_passes(1ull, 1ull);
+        } else {
+            id tmp = (__bridge_transfer id)muser;
+            (void)tmp;
+            if (mpcap) {
+                const uint64_t g2_cm = nvmtl_mp_cb_capture_g2_ineligible_mask(mpcap);
+                nvmtl_g2_runtime_note_attempt_refusal(g2_cm ? g2_cm : NVMTL_G2_FB_UNSUPPORTED_STATE);
+            }
+        }
+    }
+
     /* P3B: try standalone native blit CB when NVMTL_BLIT_BACKEND=native and a blit encoder ran with no
      * compute/render/accel/ineligible op on this command buffer. */
     if (blit_on && _nativeBlitUsed) {
-        if (blocked_by_uncommitted_enqueued && brec && brec->candidate)
-            nvmtl_vk_native_blit_rec_note_ineligible(brec, NVMTL_BLIT_FB_INELIGIBLE_OP);
-        if (brec && _nativeBlitIneligible && brec->candidate)
-            nvmtl_vk_native_blit_rec_note_ineligible(brec, _nativeBlitWhy);
-        if (brec && brec->candidate && brec->n_ops > 0u) {
-            void *user = (__bridge_retained void *)self;
-            const int rc = nvmtl_vk_native_blit_commit(brec, nvmtl_native_done_cb, user);
-            if (rc == 0) {
-                submitted_native = YES;
-            } else {
-                id tmp = (__bridge_transfer id)user;
-                (void)tmp;
+        if (mixed_submitted) {
+            /* The blit segment already executed natively as the final link of the mixed chain. */
+        } else if (cb_has_render_capture || mixed_attempted) {
+            /* Mixed/unsupported render+blit CB stays wholly on RADV. A chain attempt already counted its blit
+             * fallback reason; pre-decision refusals count exactly one fallback here without submitting. */
+            if (!mixed_attempted) {
+                if (brec && !brec->candidate) nvmtl_vk_native_blit_count_fallback(brec->why);
+                else if (!brec) nvmtl_vk_native_blit_count_fallback(_nativeBlitWhy);
+                else nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_INELIGIBLE_OP);
             }
-        } else if (brec) {
-            (void)nvmtl_vk_native_blit_commit(brec, NULL, NULL);
         } else {
-            nvmtl_vk_native_blit_count_fallback(_nativeBlitWhy);
+            if (blocked_by_uncommitted_enqueued && brec && brec->candidate)
+                nvmtl_vk_native_blit_rec_note_ineligible(brec, NVMTL_BLIT_FB_INELIGIBLE_OP);
+            if (brec && _nativeBlitIneligible && brec->candidate)
+                nvmtl_vk_native_blit_rec_note_ineligible(brec, _nativeBlitWhy);
+            if (brec && brec->candidate && brec->n_ops > 0u) {
+                void *user = (__bridge_retained void *)self;
+                const int rc = nvmtl_vk_native_blit_commit(brec, nvmtl_native_done_cb, user);
+                if (rc == 0) {
+                    submitted_native = YES;
+                } else {
+                    id tmp = (__bridge_transfer id)user;
+                    (void)tmp;
+                }
+            } else if (brec) {
+                (void)nvmtl_vk_native_blit_commit(brec, NULL, NULL);
+            } else {
+                nvmtl_vk_native_blit_count_fallback(_nativeBlitWhy);
+            }
         }
     }
     if (brec) nvmtl_vk_native_blit_rec_free(brec);
@@ -10013,7 +10252,6 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
         /* Another native path submitted or the CB fell back to RADV: count render refusal once. */
         nvmtl_g1_runtime_note_attempt_refusal(rcap ? NVMTL_G1_FB_UNSUPPORTED_LAYOUT : NVMTL_G1_FB_NULL_OR_MALFORMED);
     }
-    BOOL render_g2_submitted = NO;
     if (!submitted_native && g2_on && g2_used && !mp_candidate) {
         if (will_try_render_g2 && !blocked_by_uncommitted_enqueued && g2cap) {
             if (shadow_diff_on) {
@@ -10047,9 +10285,10 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                     nvmtl_g2_runtime_note_attempt_refusal(g2_cm ? g2_cm : NVMTL_G2_FB_UNSUPPORTED_STATE);
                 } else {
                     void *user = (__bridge_retained void *)self;
-                    const int rc = nvmtl_vk_native_render_g2_commit_ex(g2cap, (__bridge void *)g2w, g2wv, g2wsat,
-                                                                       (__bridge void *)g2s, g2sv,
-                                                                       nvmtl_native_done_cb, user);
+                    const int rc = nvmtl_vk_native_render_g2_commit_ex2(g2cap, (__bridge void *)g2w, g2wv, g2wsat,
+                                                                        (__bridge void *)g2s, g2sv,
+                                                                        _g2Planes, _g2PlaneCount,
+                                                                        nvmtl_native_done_cb, user);
                     if (rc == 0) {
                         submitted_native = YES;
                         render_g2_submitted = YES;
@@ -10087,7 +10326,9 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
          * it is default-ON (kill switch NVMTL_RENDER_MULTIPASS=0). Any ineligible pass, invalid transition,
          * missing VMID-B backing, or validation failure fails the WHOLE command buffer closed to the untouched
          * RADV recording with explicit telemetry and zero partial submission. */
-        if (submitted_native || render_submitted || render_g2_submitted) {
+        if (mixed_submitted) {
+            /* Mixed Render G2 -> Blit chain already submitted the multi-pass render segment natively. */
+        } else if (submitted_native || render_submitted || render_g2_submitted) {
             /* A single-pass native path already submitted; the multi-pass capture is redundant. */
             nvmtl_mp_note_refusal(NVMTL_MP_FB_COMMIT_BRIDGE_OFF);
         } else if (will_try_multipass && !blocked_by_uncommitted_enqueued) {
@@ -10111,7 +10352,8 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                 }
             } else {
                 void *user = (__bridge_retained void *)self;
-                const int rc = nvmtl_vk_native_render_multipass_commit(mpcap, nvmtl_native_done_cb, user);
+                const int rc = nvmtl_vk_native_render_multipass_commit_ex(mpcap, _g2Planes, _g2PlaneCount,
+                                                                          nvmtl_native_done_cb, user);
                 if (rc == 0) {
                     submitted_native = YES;
                     mp_submitted = YES;
@@ -10122,7 +10364,8 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
             }
         } else {
             nvmtl_mp_note_refusal(!mp_bridge_on ? NVMTL_MP_FB_COMMIT_BRIDGE_OFF
-                                                : NVMTL_MP_FB_NULL_OR_MALFORMED);
+                                                : (mixed_render_g2 ? NVMTL_MP_FB_MIXED_UNSUPPORTED
+                                                                   : NVMTL_MP_FB_NULL_OR_MALFORMED));
         }
         /* Whole-CB fail-closed telemetry: a refused multi-pass sequence counts exactly one G2 (and/or G1)
          * RADV fallback so g2_radv_fallbacks reflects the refusal without per-pass double counting.
@@ -10137,7 +10380,9 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                 nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
         }
         if (cb_mp_has_g2) {
-            if (mp_candidate) {
+            if (mixed_submitted) {
+                /* Mixed chain already recorded g2_cb_native + all passes as native. */
+            } else if (mp_candidate) {
                 nvmtl_native_telemetry_note_g2_cb(mp_submitted ? 1 : 0);
                 nvmtl_native_telemetry_note_g2_passes((uint64_t)cb_mp_g2_passes,
                                                      mp_submitted ? (uint64_t)cb_mp_g2_passes : 0ull);

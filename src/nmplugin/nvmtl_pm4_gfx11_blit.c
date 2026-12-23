@@ -1094,6 +1094,61 @@ nvmtl_blit_fallback_reason nvmtl_blit_check_tex2d_rect(const nvmtl_blit_tex2d_in
     return NVMTL_BLIT_FB_NONE;
 }
 
+/* Wave 17 W17-NM1 (Item 269): pure-C descriptor builder/validator for a G2 _g2NativeBuf SW_LINEAR color
+ * texture (linear 1x 2D plane). Fail-closed for anything outside that shape; the returned descriptor is
+ * directly consumable by nvmtl_blit_plan_tex2d_to_buf()/nvmtl_blit_check_tex2d_rect(). */
+nvmtl_blit_fallback_reason nvmtl_blit_describe_g2_linear_tex2d(uint64_t gpu_va, uint64_t buf_size,
+                                                              uint32_t bytes_per_row,
+                                                              uint32_t width, uint32_t height,
+                                                              uint32_t bpp,
+                                                              int is_2d, int is_linear,
+                                                              uint32_t base_level, uint32_t base_slice,
+                                                              uint32_t mip_levels, uint32_t array_length,
+                                                              uint32_t sample_count,
+                                                              int is_compressed, int is_depth_stencil,
+                                                              int format_supported,
+                                                              nvmtl_blit_tex2d_info *out_info)
+{
+    nvmtl_blit_tex2d_info t;
+    memset(&t, 0, sizeof t);
+    t.gpu_va = gpu_va;
+    t.buf_size = buf_size;
+    t.base_offset = 0ull;
+    t.bytes_per_row = bytes_per_row;
+    t.width = width;
+    t.height = height;
+    t.bpp = bpp;
+    t.mip_levels = mip_levels;
+    t.array_length = array_length;
+    t.sample_count = sample_count;
+    t.is_2d = is_2d ? 1 : 0;
+    t.is_compressed = is_compressed ? 1 : 0;
+    t.is_depth_stencil = is_depth_stencil ? 1 : 0;
+    t.format_supported = format_supported ? 1 : 0;
+    /* The plane is linear only when it is a plain level-0/slice-0 1x 2D attachment with no mip/array/format
+     * refusal; missing VA/pitch/span is reported with the planner's exact MISSING_GPUVA/UNALIGNED reasons. */
+    const int shape_ok = is_linear && is_2d && base_level == 0u && base_slice == 0u &&
+                         mip_levels == 1u && array_length == 1u && sample_count <= 1u &&
+                         !is_compressed && !is_depth_stencil && format_supported;
+    t.is_linear = shape_ok ? 1 : 0;
+    if (out_info) *out_info = t;
+
+    if (!t.is_2d) return NVMTL_BLIT_FB_TEXTURE_TYPE;
+    if (t.sample_count > 1u) return NVMTL_BLIT_FB_MULTISAMPLE;
+    if (base_level != 0u || mip_levels != 1u) return NVMTL_BLIT_FB_MIP_LEVEL;
+    if (base_slice != 0u || array_length != 1u) return NVMTL_BLIT_FB_ARRAY_SLICE;
+    if (t.is_compressed || t.is_depth_stencil || !t.format_supported || !bpp_is_supported(t.bpp))
+        return NVMTL_BLIT_FB_UNSUPPORTED_FMT;
+    if (!is_linear) return NVMTL_BLIT_FB_TILED;
+    if (!t.gpu_va || !t.buf_size || !t.bytes_per_row) return NVMTL_BLIT_FB_MISSING_GPUVA;
+    uint64_t full_row = 0ull;
+    if (!mul_u64_checked((uint64_t)t.width, (uint64_t)t.bpp, &full_row)) return NVMTL_BLIT_FB_OVERLAP;
+    if ((uint64_t)t.bytes_per_row < full_row || (t.bytes_per_row % t.bpp) != 0u)
+        return NVMTL_BLIT_FB_UNALIGNED;
+    if (!t.width || !t.height) return NVMTL_BLIT_FB_OVERLAP;
+    return nvmtl_blit_check_tex2d_rect(&t, 0u, 0u, 0u, 0u, 0u, t.width, t.height, 1u);
+}
+
 static int span2d_ranges_overlap(uint64_t src_va, uint64_t src_stride,
                                  uint64_t dst_va, uint64_t dst_stride,
                                  uint64_t row_bytes, uint32_t rows)

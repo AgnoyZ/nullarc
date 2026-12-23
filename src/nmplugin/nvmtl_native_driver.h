@@ -570,6 +570,123 @@ static inline int nvmtl_g2_coh_native_usable(const nvmtl_buf_coh *c, int fail_cl
     return c->state != NVMTL_COH_RADV;
 }
 
+/* Wave 17 W17-NM1 (Item 269): recoverable overwrite-aware desync clearance.
+ *
+ * A G2 surface plane whose sticky desync latch is set (VMID-B-only plane touched by a prior RADV
+ * fallback with no CPU-mappable RADV alias) may be reused natively ONLY when ALL hold:
+ *   - no RADV submission still references the plane (in_flight_radv_refs == 0);
+ *   - the current native capture uses the plane ONLY as a full-overwrite attachment
+ *     (MTLLoadActionClear, or MTLLoadActionDontCare with MTLStoreActionStore) and never as
+ *     MTLLoadActionLoad, a sampled texture, or any other read binding (enforced by the caller via
+ *     nvmtl_g2_plane_overwrite_ok());
+ *   - the native overwrite/clear actually executes (existing fill_native for depth/stencil, the G0
+ *     clear draw for color) and the recovery is committed before the submission becomes visible.
+ * LoadActionLoad and sampled uses stay strictly fail-closed (g2_coh_desync_rejects). IOSurface /
+ * SurfaceShare drawables are never _g2NativeBuf planes and stay disjoint from this state machine. */
+static inline int nvmtl_g2_coh_overwrite_recoverable(const nvmtl_buf_coh *c, int fail_closed)
+{
+    if (!c || !fail_closed) return 0;
+    if (c->in_flight_radv_refs != 0u) return 0;
+    return 1;
+}
+
+/* Acquire the native reference for a recoverable full-overwrite pass. The sticky desync latch stays
+ * set (nvmtl_g2_coh_native_usable() still refuses) until nvmtl_g2_coh_overwrite_committed() is called
+ * after the native overwrite/clear actually submitted. */
+static inline void nvmtl_g2_coh_overwrite_acquire(nvmtl_buf_coh *c)
+{
+    if (!c) return;
+    c->state = NVMTL_COH_NATIVE;
+    c->in_flight_native_refs++;
+    c->native_submits++;
+    c->overwrite_recoveries++;
+}
+
+/* The native full-overwrite/clear executed and was submitted: B is now native-authoritative and the
+ * sticky desync latch clears atomically. */
+static inline void nvmtl_g2_coh_overwrite_committed(nvmtl_buf_coh *c, int *fail_closed)
+{
+    if (c) c->state = NVMTL_COH_NATIVE;
+    if (fail_closed) *fail_closed = 0;
+}
+
+/* ---- Wave 17 W17-NM1: I-ALIGN G2 surface allocator alignment contract ------------------------------------ */
+
+/* nvmtl_vk_native_buf_create_g2_surface(size, align) accepts any power-of-two align >= 256 and always
+ * allocates at max(align, 64 KiB) so the returned VA satisfies the 64 KiB DB/SW alignment rule. */
+#define NVMTL_G2_SURFACE_MIN_ALIGN   256u
+#define NVMTL_G2_SURFACE_BASE_ALIGN  65536u
+
+static inline int nvmtl_g2_surface_align_resolve(uint32_t align, uint32_t *out_eff_align)
+{
+    if (out_eff_align) *out_eff_align = 0u;
+    if (!out_eff_align) return -1;
+    if (align < NVMTL_G2_SURFACE_MIN_ALIGN) return -1;
+    if ((align & (align - 1u)) != 0u) return -1;
+    *out_eff_align = align < NVMTL_G2_SURFACE_BASE_ALIGN ? NVMTL_G2_SURFACE_BASE_ALIGN : align;
+    return 0;
+}
+
+/* ---- Wave 17 W17-NM1: overwrite-aware plane usage classification ------------------------------------------ */
+
+#define NVMTL_G2_PLANE_MAX_RECS   16u
+#define NVMTL_G2_PLANE_F_OVERWRITE (1u << 0) /* used as a full-overwrite attachment (Clear or DontCare+Store) */
+#define NVMTL_G2_PLANE_F_UNSAFE    (1u << 1) /* LoadActionLoad, sampled, buffer binding, resolve, or overflow */
+
+#define NVMTL_G2_PLANE_LOAD_DONT_CARE 0u
+#define NVMTL_G2_PLANE_LOAD_LOAD      1u
+#define NVMTL_G2_PLANE_LOAD_CLEAR     2u
+#define NVMTL_G2_PLANE_STORE_DONT_CARE 0u
+#define NVMTL_G2_PLANE_STORE_STORE     1u
+
+typedef struct {
+    void    *native_buf; /* opaque nvmtl_native_buf* */
+    uint32_t flags;      /* NVMTL_G2_PLANE_F_* */
+} nvmtl_g2_plane_usage_rec;
+
+/* A full-overwrite attachment action is Clear, or DontCare with a full Store. */
+static inline int nvmtl_g2_plane_action_is_full_overwrite(uint32_t load_action, uint32_t store_action)
+{
+    if (load_action == NVMTL_G2_PLANE_LOAD_CLEAR) return 1;
+    if (load_action == NVMTL_G2_PLANE_LOAD_DONT_CARE &&
+        store_action == NVMTL_G2_PLANE_STORE_STORE) return 1;
+    return 0;
+}
+
+static inline void nvmtl_g2_plane_note(nvmtl_g2_plane_usage_rec *recs, uint32_t *n,
+                                       void *native_buf, uint32_t flags)
+{
+    if (!recs || !n || !native_buf) return;
+    for (uint32_t i = 0u; i < *n && i < NVMTL_G2_PLANE_MAX_RECS; i++) {
+        if (recs[i].native_buf == native_buf) {
+            recs[i].flags |= flags;
+            return;
+        }
+    }
+    if (*n < NVMTL_G2_PLANE_MAX_RECS) {
+        recs[*n].native_buf = native_buf;
+        recs[*n].flags = flags;
+        (*n)++;
+        return;
+    }
+    /* Overflow: fail closed — no plane in the table may be treated as overwrite-recoverable. */
+    for (uint32_t i = 0u; i < NVMTL_G2_PLANE_MAX_RECS; i++) recs[i].flags |= NVMTL_G2_PLANE_F_UNSAFE;
+}
+
+/* 1 iff `native_buf` appears in the table and was used ONLY as a full-overwrite attachment. */
+static inline int nvmtl_g2_plane_overwrite_ok(const nvmtl_g2_plane_usage_rec *recs, uint32_t n,
+                                              const void *native_buf)
+{
+    if (!recs || !native_buf) return 0;
+    for (uint32_t i = 0u; i < n && i < NVMTL_G2_PLANE_MAX_RECS; i++) {
+        if (recs[i].native_buf == native_buf) {
+            return (recs[i].flags & NVMTL_G2_PLANE_F_OVERWRITE) != 0u &&
+                   (recs[i].flags & NVMTL_G2_PLANE_F_UNSAFE) == 0u;
+        }
+    }
+    return 0;
+}
+
 /* Attachment subresource guard: G2 captures only level 0 / slice 0 / depthPlane 0 until render-to-mip/slice
  * support lands; any other subresource fails closed (never silently target mip 0 / slice 0). */
 static inline int nvmtl_g2_attachment_subresource_supported(uint32_t level, uint32_t slice, uint32_t depth_plane)
@@ -604,6 +721,122 @@ static inline uint32_t nvmtl_native_g2_cb_fallback_reasons(int g2_used, int n_en
     if (uncommitted_enqueued) r |= NVMTL_NATIVE_CB_FB_UNCOMMITTED_ENQUEUE;
     if (event_overflow) r |= NVMTL_NATIVE_CB_FB_EVENT_OVERFLOW;
     return r;
+}
+
+/* ---- Wave 17 W17-NM1 (Item 269): mixed-encoder (Render G2 -> native MEC blit) CB split decision matrix ----
+ *
+ * A command buffer whose encoder sequence is exactly [render G2 pass(es)] followed by [one native MEC blit]
+ * may execute wholly natively: the render segment runs on IP_GFX (single-pass G2 capture or the unified
+ * multi-pass G2 coordinator) and the blit segment runs on IP_COMPUTE (MEC CP-DMA), ordered strictly by an
+ * internal native event signaled from the render retirement callback (no GPU-side cross-ring packets).
+ *
+ * The decision is fail-closed: ANY other mixed pattern (blit->render, compute+render, interleaved encoders,
+ * RADV-contaminated capture, uncommitted enqueued predecessor, event overflow, or an ineligible segment)
+ * returns a FALLBACK_* verdict and the whole CB stays on the untouched RADV recording with zero native work. */
+
+#define NVMTL_MIXED_ENC_KIND_RENDER 1u
+#define NVMTL_MIXED_ENC_KIND_BLIT   2u
+#define NVMTL_MIXED_ENC_KIND_OTHER  3u /* compute / parallel / acceleration / unknown */
+
+typedef enum {
+    NVMTL_MIXED_CB_NONE = 0,                  /* not a mixed render+blit CB (single encoder or unrelated) */
+    NVMTL_MIXED_CB_RENDER_BLIT_CHAIN,         /* supported: render G2 then one final native MEC blit */
+    NVMTL_MIXED_CB_FALLBACK_UNSUPPORTED_SEQ,  /* wrong encoder order/kind or extra encoder */
+    NVMTL_MIXED_CB_FALLBACK_PRIOR_RADV,       /* capture contaminated by a prior RADV encoder */
+    NVMTL_MIXED_CB_FALLBACK_UNCOMMITTED,      /* blocked by an uncommitted enqueued predecessor */
+    NVMTL_MIXED_CB_FALLBACK_EVENT_OVERFLOW,   /* >1 wait/signal event recorded on the render capture */
+    NVMTL_MIXED_CB_FALLBACK_RENDER_INELIGIBLE,/* render segment capture is ineligible / not validated */
+    NVMTL_MIXED_CB_FALLBACK_BLIT_INELIGIBLE   /* blit record ineligible / empty / unsatisfied wait */
+} nvmtl_mixed_cb_decision;
+
+typedef struct {
+    int g2_used;            /* CB has a G2 render capture */
+    int render_kind;        /* 1 = single-pass G2 capture, 2 = unified multi-pass capture, 0 = none */
+    int n_enc;              /* total encoders created on the CB */
+    int render_encoders;    /* number of render encoders (1 single, N multipass) */
+    int blit_used;          /* CB created a blit encoder under the native blit opt-in */
+    int blit_after_render;  /* 1 iff the encoder sequence is exactly [render]*(N) + [blit] (1) */
+    int has_compute_rec;    /* CB also recorded a compute encoder/record */
+    int has_other_encoder;  /* CB also created a non-render/non-blit encoder */
+    int render_eligible;    /* render capture mask == 0 and every pass is G2 */
+    int blit_eligible;      /* blit record candidate, >0 ops, no unsatisfied wait / event overflow */
+    int prior_radv;         /* capture poisoned by a prior RADV encoder */
+    int uncommitted;        /* blocked by an uncommitted enqueued predecessor */
+    int event_overflow;     /* CB event overflow */
+} nvmtl_mixed_cb_inputs;
+
+/* Pure-C encoder sequence check: exactly N>=1 render encoders followed by one blit encoder.
+ * Returns 1 and writes *out_render_encoders on success; 0 fail-closed otherwise. */
+static inline int nvmtl_mixed_cb_seq_render_then_blit(const uint8_t *seq, uint32_t n,
+                                                      uint32_t *out_render_encoders)
+{
+    if (out_render_encoders) *out_render_encoders = 0u;
+    if (!seq || n < 2u) return 0;
+    for (uint32_t i = 0u; i + 1u < n; i++) {
+        if (seq[i] != NVMTL_MIXED_ENC_KIND_RENDER) return 0;
+    }
+    if (seq[n - 1u] != NVMTL_MIXED_ENC_KIND_BLIT) return 0;
+    if (out_render_encoders) *out_render_encoders = n - 1u;
+    return 1;
+}
+
+static inline nvmtl_mixed_cb_decision nvmtl_mixed_cb_decide(const nvmtl_mixed_cb_inputs *in)
+{
+    if (!in) return NVMTL_MIXED_CB_NONE;
+    if (!in->g2_used || !in->blit_used || in->n_enc < 2) return NVMTL_MIXED_CB_NONE;
+    if (in->has_compute_rec || in->has_other_encoder) return NVMTL_MIXED_CB_FALLBACK_UNSUPPORTED_SEQ;
+    if (in->render_encoders < 1 || in->n_enc != in->render_encoders + 1)
+        return NVMTL_MIXED_CB_FALLBACK_UNSUPPORTED_SEQ;
+    if (!in->blit_after_render) return NVMTL_MIXED_CB_FALLBACK_UNSUPPORTED_SEQ;
+    if (in->prior_radv) return NVMTL_MIXED_CB_FALLBACK_PRIOR_RADV;
+    if (in->uncommitted) return NVMTL_MIXED_CB_FALLBACK_UNCOMMITTED;
+    if (in->event_overflow) return NVMTL_MIXED_CB_FALLBACK_EVENT_OVERFLOW;
+    if (!in->render_eligible) return NVMTL_MIXED_CB_FALLBACK_RENDER_INELIGIBLE;
+    if (!in->blit_eligible) return NVMTL_MIXED_CB_FALLBACK_BLIT_INELIGIBLE;
+    return NVMTL_MIXED_CB_RENDER_BLIT_CHAIN;
+}
+
+/* ---- Wave 17 W17-NM1: overwrite-aware coherency + mixed-CB commit entry points --------------------------- */
+
+/* Overwrite-aware desync recovery counter (new additive telemetry; existing key names unchanged). */
+void nvmtl_vk_native_coh_recovery_stats(uint64_t *desync_recoveries);
+
+/* Wave 17 W17-NM1: G2 commit with the per-CB plane usage table (overwrite-aware desync recovery). */
+int nvmtl_vk_native_render_g2_commit_ex2(nvmtl_g2_runtime_capture *cap,
+                                         void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                         void *signal_event, uint64_t signal_value,
+                                         const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                         nvmtl_drv_complete_fn on_complete, void *user);
+
+/* Wave 17 W17-NM1: unified multi-pass commit with the per-CB plane usage table. */
+int nvmtl_vk_native_render_multipass_commit_ex(nvmtl_mp_cb_capture *cb,
+                                               const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                               nvmtl_drv_complete_fn on_complete, void *user);
+
+/* Wave 17 W17-NM1: fail-closed whole-CB mixed-encoder chain commits.
+ * Validate/encode/acquire BOTH segments before submitting either; render (IP_GFX) and native MEC blit
+ * (IP_COMPUTE) are enqueued atomically on the shared async ring with the blit ordered strictly after render
+ * retirement by an internal native event. On any refusal nothing is submitted and all refs are released. */
+int nvmtl_vk_native_render_g2_blit_chain_commit(nvmtl_g2_runtime_capture *cap,
+                                                void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                                void *signal_event, uint64_t signal_value,
+                                                const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                                nvmtl_drv_blit_rec *blit_rec,
+                                                nvmtl_drv_complete_fn on_complete, void *user);
+int nvmtl_vk_native_render_multipass_blit_chain_commit(nvmtl_mp_cb_capture *cb,
+                                                       const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                                       nvmtl_drv_blit_rec *blit_rec,
+                                                       nvmtl_drv_complete_fn on_complete, void *user);
+
+/* Wave 17 W17-NM1: expose whether a native blit record is eligible for the mixed chain (candidate, >0 ops,
+ * no unsatisfied Metal wait, no event overflow). Pure-C helper mirroring the classifier input. */
+static inline int nvmtl_mixed_cb_blit_rec_eligible(const nvmtl_drv_blit_rec *rec)
+{
+    if (!rec) return 0;
+    if (!rec->candidate || rec->n_ops == 0u) return 0;
+    if (rec->event_overflow) return 0;
+    if (rec->has_wait && !rec->wait_satisfied) return 0;
+    return 1;
 }
 
 #ifdef __cplusplus

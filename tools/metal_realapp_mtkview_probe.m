@@ -389,6 +389,17 @@ static id<MTLRenderPipelineState> mtk_pipeline(id<MTLDevice> dev, id<MTLFunction
 {
     id<CAMetalDrawable> dr = [view currentDrawable];
     if (!dr || !dr.texture) return NO;
+    /* Wave 17 W17-NM1: make frame-1 drawable vs depth dimension parity observable so a transient
+     * drawable/depth size disagreement can be diagnosed empirically (never silently assumed). */
+    {
+        id<MTLTexture> dtex = view.depthStencilTexture;
+        const CGSize dsz = view.drawableSize;
+        fprintf(stderr, "mtkview_probe: frame=%u drawable_w=%lu drawable_h=%lu depth_w=%lu depth_h=%lu "
+                        "drawableSize=%gx%g\n",
+                self.framesDone, (unsigned long)dr.texture.width, (unsigned long)dr.texture.height,
+                (unsigned long)(dtex ? dtex.width : 0u), (unsigned long)(dtex ? dtex.height : 0u),
+                (double)dsz.width, (double)dsz.height);
+    }
     id<MTLCommandBuffer> cb = [self.queue commandBuffer];
     if (!cb) return NO;
     MTLRenderPassDescriptor *rp = view.currentRenderPassDescriptor;
@@ -475,6 +486,9 @@ static int run_live(uint32_t frames)
         view.depthStencilStorageMode = contract.depthStorage;
         view.sampleCount = contract.sampleCount;
         view.framebufferOnly = YES;
+        /* Wave 17 W17-NM1: pin the drawable to the exact requested size before ordering the window so a
+         * backing-scale auto-resize cannot desynchronise the lazily created depth texture on frame 1. */
+        view.autoResizeDrawable = NO;
         view.drawableSize = CGSizeMake((CGFloat)MTKP_DIM, (CGFloat)MTKP_DIM);
         view.clearColor = MTLClearColorMake(0.1, 0.1, 0.1, 1.0);
         view.paused = YES;
