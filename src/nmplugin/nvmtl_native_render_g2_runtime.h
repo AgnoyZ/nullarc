@@ -70,6 +70,8 @@ extern "C" {
 #define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES    8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS    8u
+/* Wave 17 W17-NM2 (Item 269): total Set-0 T#/S# table slots (8 T# + 8 S# = 16 slots x 32B = 512B). */
+#define NVMTL_G2_RUNTIME_MAX_FRAG_SLOTS       (NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES + NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS)
 #define NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS     NVMTL_G2_MAX_VERTEX_ATTRS
 #define NVMTL_G2_RUNTIME_VIN_TABLE_BYTES      512u  /* 32 entries x 16 bytes ({u64 va; u32 stride; u32 offset}) */
 #define NVMTL_G2_RUNTIME_VBO_TABLE_BYTES      128u  /* 8 V# descriptors x 16 bytes */
@@ -657,6 +659,97 @@ void nvmtl_g2_runtime_capture_end(nvmtl_g2_runtime_capture *cap);
 
 int nvmtl_g2_runtime_capture_has_draws(const nvmtl_g2_runtime_capture *cap);
 uint64_t nvmtl_g2_runtime_capture_ineligible_mask(const nvmtl_g2_runtime_capture *cap);
+
+/* ---- Wave 17 W17-NM2 (Item 269): Additive Per-Attempt Capture Diagnostics --------------------------------------
+ * I-CAP frozen contract: nvmtl_g2_runtime_capture_ineligible_mask() and nvmtl_g2_runtime_last_fail_mask()
+ * keep their exact signatures and refusal masks. Every capture-level ineligible_mask latch additionally
+ * records a compact structured sub-reason bit in a separate uint64_t on the capture. With
+ * NVMTL_RENDER_G2_LOG=1 each latch emits a single structured line and the encode refusal at the capture
+ * mask check appends the sub-reason names; with the log unset/0 nothing is emitted. */
+#define NVMTL_G2_CAP_DIAG_BIT_CUSTOM_SAMPLE_POS         0u
+#define NVMTL_G2_CAP_DIAG_BIT_RT_ARRAY                  1u
+#define NVMTL_G2_CAP_DIAG_BIT_VISIBILITY_BUF            2u
+#define NVMTL_G2_CAP_DIAG_BIT_COUNTER_BUF               3u
+#define NVMTL_G2_CAP_DIAG_BIT_PRIOR_RADV_ENCODER        4u
+#define NVMTL_G2_CAP_DIAG_BIT_RT_DIM_OVERFLOW           5u
+#define NVMTL_G2_CAP_DIAG_BIT_MRT_OVERFLOW              6u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_TILING          7u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_STATE           8u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_VMIDB           9u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_LEASE          10u
+#define NVMTL_G2_CAP_DIAG_BIT_PIPELINE_NULL            11u
+#define NVMTL_G2_CAP_DIAG_BIT_TESS_FBFETCH_STORAGE     12u
+#define NVMTL_G2_CAP_DIAG_BIT_SAMPLE_COUNT             13u
+#define NVMTL_G2_CAP_DIAG_BIT_PIPELINE_FC_MALFORMED    14u
+#define NVMTL_G2_CAP_DIAG_BIT_PIPELINE_OVERFLOW        15u
+#define NVMTL_G2_CAP_DIAG_BIT_DEPTH_BIAS               16u
+#define NVMTL_G2_CAP_DIAG_BIT_BLEND_COLOR_NONFINITE    17u
+#define NVMTL_G2_CAP_DIAG_BIT_VBUF_SLOT_OOB            18u
+#define NVMTL_G2_CAP_DIAG_BIT_FBUF_SLOT_OOB            19u
+#define NVMTL_G2_CAP_DIAG_BIT_FRAG_TEX_SLOT_OOB        20u
+#define NVMTL_G2_CAP_DIAG_BIT_FRAG_SAMP_SLOT_OOB       21u
+#define NVMTL_G2_CAP_DIAG_BIT_SAMPLER_COMPARE_RANGE    22u
+#define NVMTL_G2_CAP_DIAG_BIT_COLOR_STORE_ACTION       23u
+#define NVMTL_G2_CAP_DIAG_BIT_DEPTH_STORE_RESOLVE      24u
+#define NVMTL_G2_CAP_DIAG_BIT_STENCIL_STORE_RESOLVE    25u
+#define NVMTL_G2_CAP_DIAG_BIT_NON2D_OR_MIP_TEX         26u
+#define NVMTL_G2_CAP_DIAG_BIT_SUBRESOURCE_STATE        27u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_NULL                28u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_OVERFLOW            29u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_PIPELINE_MISSING    30u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_INDIRECT_TESS       31u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_PRIM_TYPE           32u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_INDEX_TYPE          33u
+#define NVMTL_G2_CAP_DIAG_BIT_POISON_OVERFLOW          34u
+#define NVMTL_G2_CAP_DIAG_BIT_NATIVE_BUF_OVERFLOW      35u
+#define NVMTL_G2_CAP_DIAG_BIT_OTHER                    36u
+#define NVMTL_G2_CAP_DIAG_COUNT                        37u
+
+#define NVMTL_G2_CAP_DIAG_CUSTOM_SAMPLE_POS         (1ull << NVMTL_G2_CAP_DIAG_BIT_CUSTOM_SAMPLE_POS)
+#define NVMTL_G2_CAP_DIAG_RT_ARRAY                  (1ull << NVMTL_G2_CAP_DIAG_BIT_RT_ARRAY)
+#define NVMTL_G2_CAP_DIAG_VISIBILITY_BUF            (1ull << NVMTL_G2_CAP_DIAG_BIT_VISIBILITY_BUF)
+#define NVMTL_G2_CAP_DIAG_COUNTER_BUF               (1ull << NVMTL_G2_CAP_DIAG_BIT_COUNTER_BUF)
+#define NVMTL_G2_CAP_DIAG_PRIOR_RADV_ENCODER        (1ull << NVMTL_G2_CAP_DIAG_BIT_PRIOR_RADV_ENCODER)
+#define NVMTL_G2_CAP_DIAG_RT_DIM_OVERFLOW           (1ull << NVMTL_G2_CAP_DIAG_BIT_RT_DIM_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_MRT_OVERFLOW              (1ull << NVMTL_G2_CAP_DIAG_BIT_MRT_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_TILING          (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_TILING)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_STATE           (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_STATE)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_VMIDB           (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_VMIDB)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_LEASE           (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_LEASE)
+#define NVMTL_G2_CAP_DIAG_PIPELINE_NULL             (1ull << NVMTL_G2_CAP_DIAG_BIT_PIPELINE_NULL)
+#define NVMTL_G2_CAP_DIAG_TESS_FBFETCH_STORAGE      (1ull << NVMTL_G2_CAP_DIAG_BIT_TESS_FBFETCH_STORAGE)
+#define NVMTL_G2_CAP_DIAG_SAMPLE_COUNT              (1ull << NVMTL_G2_CAP_DIAG_BIT_SAMPLE_COUNT)
+#define NVMTL_G2_CAP_DIAG_PIPELINE_FC_MALFORMED     (1ull << NVMTL_G2_CAP_DIAG_BIT_PIPELINE_FC_MALFORMED)
+#define NVMTL_G2_CAP_DIAG_PIPELINE_OVERFLOW         (1ull << NVMTL_G2_CAP_DIAG_BIT_PIPELINE_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_DEPTH_BIAS                (1ull << NVMTL_G2_CAP_DIAG_BIT_DEPTH_BIAS)
+#define NVMTL_G2_CAP_DIAG_BLEND_COLOR_NONFINITE     (1ull << NVMTL_G2_CAP_DIAG_BIT_BLEND_COLOR_NONFINITE)
+#define NVMTL_G2_CAP_DIAG_VBUF_SLOT_OOB             (1ull << NVMTL_G2_CAP_DIAG_BIT_VBUF_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_FBUF_SLOT_OOB             (1ull << NVMTL_G2_CAP_DIAG_BIT_FBUF_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_FRAG_TEX_SLOT_OOB         (1ull << NVMTL_G2_CAP_DIAG_BIT_FRAG_TEX_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_FRAG_SAMP_SLOT_OOB        (1ull << NVMTL_G2_CAP_DIAG_BIT_FRAG_SAMP_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_SAMPLER_COMPARE_RANGE     (1ull << NVMTL_G2_CAP_DIAG_BIT_SAMPLER_COMPARE_RANGE)
+#define NVMTL_G2_CAP_DIAG_COLOR_STORE_ACTION        (1ull << NVMTL_G2_CAP_DIAG_BIT_COLOR_STORE_ACTION)
+#define NVMTL_G2_CAP_DIAG_DEPTH_STORE_RESOLVE       (1ull << NVMTL_G2_CAP_DIAG_BIT_DEPTH_STORE_RESOLVE)
+#define NVMTL_G2_CAP_DIAG_STENCIL_STORE_RESOLVE     (1ull << NVMTL_G2_CAP_DIAG_BIT_STENCIL_STORE_RESOLVE)
+#define NVMTL_G2_CAP_DIAG_NON2D_OR_MIP_TEX          (1ull << NVMTL_G2_CAP_DIAG_BIT_NON2D_OR_MIP_TEX)
+#define NVMTL_G2_CAP_DIAG_SUBRESOURCE_STATE         (1ull << NVMTL_G2_CAP_DIAG_BIT_SUBRESOURCE_STATE)
+#define NVMTL_G2_CAP_DIAG_DRAW_NULL                 (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_NULL)
+#define NVMTL_G2_CAP_DIAG_DRAW_OVERFLOW             (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_DRAW_PIPELINE_MISSING     (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_PIPELINE_MISSING)
+#define NVMTL_G2_CAP_DIAG_DRAW_INDIRECT_TESS        (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_INDIRECT_TESS)
+#define NVMTL_G2_CAP_DIAG_DRAW_PRIM_TYPE            (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_PRIM_TYPE)
+#define NVMTL_G2_CAP_DIAG_DRAW_INDEX_TYPE           (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_INDEX_TYPE)
+#define NVMTL_G2_CAP_DIAG_POISON_OVERFLOW           (1ull << NVMTL_G2_CAP_DIAG_BIT_POISON_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_NATIVE_BUF_OVERFLOW       (1ull << NVMTL_G2_CAP_DIAG_BIT_NATIVE_BUF_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_OTHER                     (1ull << NVMTL_G2_CAP_DIAG_BIT_OTHER)
+
+/* Structured sub-reason bitmask recorded on the capture (0 when no latch fired or none classified). */
+uint64_t nvmtl_g2_runtime_capture_diag_reasons(const nvmtl_g2_runtime_capture *cap);
+/* Static lowercase name for a diag bit index (0..NVMTL_G2_CAP_DIAG_COUNT-1), or "unknown". */
+const char *nvmtl_g2_runtime_capture_diag_name(uint32_t bit_index);
+/* Format "sub=0x%llx [name,name,...]" into buf (always NUL-terminated). Returns bytes written. */
+size_t nvmtl_g2_runtime_capture_format_diag(const nvmtl_g2_runtime_capture *cap,
+                                            char *buf, size_t buf_len);
 /* Wave 10 W10-NM1: nonzero when the captured pass needs the aux vertex-input/V# staging slot. */
 size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture *cap);
 uint32_t nvmtl_g2_runtime_capture_native_buf_count(const nvmtl_g2_runtime_capture *cap);
