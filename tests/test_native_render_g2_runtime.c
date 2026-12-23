@@ -85,6 +85,7 @@ typedef struct {
     int force_user_sgprs;    /* -1 = default */
     int force_ps_baryc;      /* -1 = default */
     int force_mrt2;          /* default 0 */
+    int force_mrt_n;         /* Wave 16: explicit MRT count 1..4 */
     int force_ps_col_format; /* -1 = default */
     int force_ps_cb_mask;    /* -1 = default */
     int force_late_alloc;    /* default 0 */
@@ -166,12 +167,16 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->spi_ps_input_ena = 0x00000002u;
     s->spi_ps_input_addr = 0x00000002u;
     s->spi_ps_in_control = 0x00008000u | interp;
+    uint32_t mrt_n = (c->force_mrt_n > 0) ? (uint32_t)c->force_mrt_n : (c->force_mrt2 ? 2u : 1u);
+    uint32_t mrt_col = 0u, mrt_mask = 0u;
+    for (uint32_t mi = 0u; mi < mrt_n && mi < 4u; mi++) {
+        mrt_col |= (4u << (mi * 4u));
+        mrt_mask |= (0xFu << (mi * 4u));
+    }
     s->spi_shader_col_format = (c->force_ps_col_format >= 0)
-        ? (uint32_t)c->force_ps_col_format
-        : (c->force_mrt2 ? 0x44u : 4u);
+        ? (uint32_t)c->force_ps_col_format : mrt_col;
     s->cb_shader_mask = (c->force_ps_cb_mask >= 0)
-        ? (uint32_t)c->force_ps_cb_mask
-        : (c->force_mrt2 ? 0xFFu : 0x0Fu);
+        ? (uint32_t)c->force_ps_cb_mask : mrt_mask;
     s->spi_baryc_cntl = (c->force_ps_baryc >= 0) ? (uint32_t)c->force_ps_baryc : 0x00020000u;
     s->db_shader_control = 0x00000010u | (c->force_ps_discard ? NVMTL_G1_DB_SHADER_KILL_ENABLE : 0u);
     s->spi_ps_input_cntl_count = interp > 0 ? interp : 0u;
@@ -271,6 +276,9 @@ typedef struct {
     uint64_t last_poison_va[NVMTL_G2_RUNTIME_MAX_POISON];
     uint64_t last_poison_size[NVMTL_G2_RUNTIME_MAX_POISON];
     uint32_t last_scratch_bpw;
+    /* Wave 16 W16-NM2: registered ISA history (first 12 dwords of up to 16 ISAs). */
+    uint32_t reg_hist[16][12];
+    uint32_t reg_ndw[16];
     uint32_t last_scratch_waves;
     uint32_t last_scratch_bytes;
     uint64_t scratch_va;
@@ -306,6 +314,11 @@ static int mock_register_isa(void *ctx, const uint32_t *isa, uint32_t dwords, ui
     m->register_calls++;
     if (m->fail_register) return -1;
     if (!isa || dwords == 0u || !out_va) return -1;
+    if (m->register_calls >= 1 && m->register_calls <= 16) {
+        const uint32_t idx = (uint32_t)(m->register_calls - 1);
+        m->reg_ndw[idx] = dwords;
+        for (uint32_t i = 0u; i < dwords && i < 12u; i++) m->reg_hist[idx][i] = isa[i];
+    }
     *out_va = m->next_isa_va + (m->misalign_isa_va ? 0x80ull : 0ull);
     m->next_isa_va += 0x10000ull;
     return 0;
@@ -641,6 +654,9 @@ typedef struct {
     int with_vbo;
     int with_fbo;
     int load_clear;            /* color loadAction=Clear */
+    int clear_nan;             /* Wave 16: non-finite color clear value */
+    int clear_color_set;       /* Wave 16: use clear_color[4] */
+    float clear_color[4];
     uint32_t rt_w;
     uint32_t rt_h;
     int draw_count;
@@ -903,6 +919,8 @@ static void rig_begin(test_rig *r, const scene_opts *o)
         if (i == 0u && o->color_va_unalign) ca.gpu_va += 0x80ull;
         if (i == 1u && o->mrt1_dim_bad) ca.width = o->rt_w - 1u;
         if (o->load_clear) ca.load_action = NVMTL_G2_MTL_LOAD_CLEAR;
+        if (o->clear_nan) ca.clear_color[0] = NAN;
+        if (o->clear_color_set) memcpy(ca.clear_color, o->clear_color, sizeof ca.clear_color);
         if (o->color_has_resolve) ca.has_resolve = 1;
         if (o->color_sample_count != 0u) ca.sample_count = o->color_sample_count;
         nvmtl_g2_runtime_capture_set_color_attachment(r->cap, i, &ca);
@@ -1922,8 +1940,8 @@ static void test_mrt_validation(void)
 {
     scene_opts o;
     scene_opts_defaults(&o);
-    o.n_color = 3u;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MRT, "3 color attachments => unsupported_mrt");
+    o.n_color = NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS + 1u;
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MRT, ">4 color attachments => unsupported_mrt");
 
     scene_opts_defaults(&o);
     o.n_color = 0u;
@@ -1936,8 +1954,13 @@ static void test_mrt_validation(void)
 
     scene_opts_defaults(&o);
     o.n_color = 1u;
+    o.pipe_color_att_count_override = NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS + 1;
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MRT, "pipeline declares >4 attachments => unsupported_mrt");
+
+    scene_opts_defaults(&o);
+    o.n_color = 1u;
     o.pipe_color_att_count_override = 3;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_MRT, "pipeline declares >2 attachments => unsupported_mrt");
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "pipeline declares 3 attachments for 1 RT => unsupported_state");
 
     scene_opts_defaults(&o);
     o.n_color = 2u;
@@ -2638,11 +2661,11 @@ static void test_fail_closed_state_matrix(void)
     test_rig r;
 
     /* Load/store actions, resolve, sample count. */
-    /* Wave 7C / P10-3b: Clear is now supported for 1x RGBA8/BGRA8 RT0; unsupported clear formats fail closed. */
+    /* Wave 16 W16-NM2: sRGB/HDR/R8/RG8/MRT clears are supported; non-finite clear values fail closed. */
     scene_opts_defaults(&o);
     o.load_clear = 1;
-    o.color_fmt0 = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_CLEAR, "color loadAction Clear on RGBA16F rejected");
+    o.clear_nan = 1;
+    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_CLEAR, "non-finite color clear value rejected");
 
     scene_opts_defaults(&o);
     o.color_has_resolve = 1;
@@ -2804,8 +2827,8 @@ static void test_fail_closed_state_matrix(void)
     expect_scene_fail(&o, NVMTL_G2_FB_NULL_OR_MALFORMED, "zero draws rejected");
 
     scene_opts_defaults(&o);
-    o.draw_count = 65;
-    expect_scene_fail(&o, NVMTL_G2_FB_NULL_OR_MALFORMED, "draw overflow >64 rejected");
+    o.draw_count = (int)NVMTL_G2_MAX_DRAWS + 1;
+    expect_scene_fail(&o, NVMTL_G2_FB_NULL_OR_MALFORMED, "draw overflow >256 rejected");
 
     scene_opts_defaults(&o);
     o.indirect_draw = 1;
@@ -2814,11 +2837,6 @@ static void test_fail_closed_state_matrix(void)
     scene_opts_defaults(&o);
     o.tess_draw = 1;
     expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "tessellation draw rejected");
-
-    scene_opts_defaults(&o);
-    o.prim_set = 1;
-    o.prim_type = NVMTL_G2_MTL_PRIM_LINE_STRIP;
-    expect_scene_fail(&o, NVMTL_G2_FB_UNSUPPORTED_STATE, "LineStrip topology rejected");
 
     scene_opts_defaults(&o);
     o.prim_set = 1;
@@ -5416,10 +5434,32 @@ static void test_w11_surface_backing_plan(void)
               "W14C backing plan: 4x MSAA color fails closed (GFX11 tiled MSAA required)");
     }
 
-    /* 1x color, 2x/8x MSAA, mipmapped, array, depth>1, oversized fail closed. */
+    /* Wave 16 W16-NM2 (I-2): supported 1x color formats produce linear VMID-B plans. */
+    static const uint32_t color_fmts[8] = {
+        NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB,
+        NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT,
+    };
+    for (size_t i = 0; i < 8u; i++) {
+        const uint32_t bpp = color_bpp_for_fmt(color_fmts[i]);
+        const uint32_t pitch = (100u * bpp + 255u) & ~255u;
+        CHECK(nvmtl_g2_runtime_plan_surface_backing(
+                  T2D, color_fmts[i], 100u, 64u, 1u, 1u, 1u, 1u, &p) == 1 &&
+              p.eligible == 1 && p.is_depth == 0 && p.has_stencil == 0 &&
+              p.align_bytes == 256u && p.sw_mode == 0u &&
+              p.pitch_bytes == pitch && p.primary_bytes == (uint64_t)pitch * 64ull &&
+              p.secondary_bytes == 0ull,
+              "W16 I-2 backing plan: 1x color format eligible linear VMID-B plan");
+    }
     CHECK(nvmtl_g2_runtime_plan_surface_backing(
-              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, 64u, 64u, 1u, 1u, 1u, 1u, &p) == 0 && p.eligible == 0,
-          "W11 backing plan: 1x color fails closed (uses normal buffer/IOSurface backing)");
+              T2D, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT, 4096u, 4096u, 1u, 1u, 1u, 1u, &p) == 0 && p.eligible == 0,
+          "W16 I-2 backing plan: 1x color >64 MiB fails closed");
+    /* 2x/8x MSAA, mipmapped, array, depth>1 fail closed. */
     CHECK(nvmtl_g2_runtime_plan_surface_backing(
               T2D_MS, NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, 64u, 64u, 2u, 1u, 1u, 1u, &p) == 0 && p.eligible == 0,
           "W11 backing plan: 2x MSAA fails closed");
@@ -7569,6 +7609,520 @@ static void test_wave15c_realapp_color_clear_real_register_shader(void)
     printf("W15C_COLOR_CLEAR_REAL_REGISTER_SHADER checks=%d failed=%d\n", g_pass - pass_before, g_fail - fail_before);
 }
 
+
+/* ---- Wave 16 W16-NM2: color clears, MRT3/4, vertex formats, texture breadth, I-1/I-2/I-3, limits -------- */
+
+static uint32_t w16_ctx_offsets(const uint32_t *ib, size_t ndw, size_t *offs, uint32_t max)
+{
+    uint32_t n = 0u;
+    size_t pos = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (payload > ndw - pos - 1u) return n;
+        if (op == NVMTL_GFX11_PKT3_CONTEXT_CONTROL && n < max) offs[n++] = pos;
+        pos += 1u + payload;
+    }
+    return n;
+}
+
+static void test_wave16_nm2_color_clears(void)
+{
+    static const struct {
+        uint32_t fmt;
+        uint32_t cb_fmt;
+        uint32_t num_type;
+        uint32_t sx_dc;
+        uint32_t sx_eps;
+        uint32_t first_ps_word;
+    } cases[] = {
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM,     10u, 0u, 5u, 6u, 0xD52F0000u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB,10u, 6u, 5u, 0u, 0xD52F0000u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB,10u, 6u, 5u, 0u, 0xD52F0000u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM,         1u, 0u, 5u, 6u, 0xD52F0000u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM,        3u, 0u, 5u, 6u, 0xD52F0000u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT,    12u, 7u, 0u, 0u, 0xD52F0000u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT,    14u, 7u, 0u, 0u, 0x7E000300u },
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.load_clear = 1;
+        o.color_fmt0 = cases[ci].fmt;
+        o.clear_color_set = 1;
+        o.clear_color[0] = 0.25f; o.clear_color[1] = 0.5f;
+        o.clear_color[2] = 0.75f; o.clear_color[3] = 1.0f;
+        const int rc = run_scene(&r, &o);
+        if (rc != 0) fprintf(stderr, "W16 clear fmt=%u failed: %s\n", cases[ci].fmt, nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.res.clear_emitted == 1u && r.res.draws_emitted == 1u && r.m.submit_calls == 1,
+              "W16 color clear encodes and submits");
+        const size_t ndw = r.m.last_ib_dwords - 2u;
+        const size_t prefix = w15c_find_second_context_control(r.m.last_ib, ndw);
+        nvmtl_gfx11_validate_info pinfo;
+        memset(&pinfo, 0, sizeof pinfo);
+        CHECK(prefix > 0u && prefix < ndw &&
+              nvmtl_pm4_gfx11_render_validate_ib(r.m.last_ib, prefix, &pinfo) == NVMTL_GFX11_RENDER_OK &&
+              pinfo.draw_count == 1u, "W16 clear prefix is a valid standalone G0 segment");
+        uint32_t v = 0u;
+        const uint32_t exp_info = NVMTL_S_028C70_FORMAT_GFX11(cases[ci].cb_fmt) |
+                                  NVMTL_S_028C70_NUMBER_TYPE(cases[ci].num_type) |
+                                  NVMTL_S_028C70_COMP_SWAP(cases[ci].fmt == NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB ? 1u : 0u) |
+                                  (cases[ci].num_type == 7u ? 0u : NVMTL_S_028C70_BLEND_CLAMP(1u)) |
+                                  NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
+                                  (cases[ci].num_type == 7u ? NVMTL_S_028C70_ROUND_MODE(1u) : 0u);
+        CHECK(test_ib_find_reg(r.m.last_ib, prefix, 0u, NVMTL_R_028C70_CB_COLOR0_INFO, &v) == 0 && v == exp_info,
+              "W16 clear CB_COLOR0_INFO carries exact format/NUMBER_SRGB/NUMBER_FLOAT");
+        CHECK(test_ib_find_reg(r.m.last_ib, prefix, 0u, NVMTL_R_028754_SX_PS_DOWNCONVERT, &v) == 0 &&
+              (v & 0xFu) == cases[ci].sx_dc, "W16 clear SX_PS_DOWNCONVERT parity");
+        CHECK(test_ib_find_reg(r.m.last_ib, prefix, 0u, NVMTL_R_028758_SX_BLEND_OPT_EPSILON, &v) == 0 &&
+              (v & 0xFu) == cases[ci].sx_eps, "W16 clear SX_BLEND_OPT_EPSILON parity");
+        uint32_t ud[4] = { 0, 0, 0, 0 };
+        CHECK(w15c_find_clear_color_ps_ud(r.m.last_ib, prefix, ud) == 0 &&
+              ud[0] == g2_test_f32_bits(0.25f) && ud[1] == g2_test_f32_bits(0.5f) &&
+              ud[2] == g2_test_f32_bits(0.75f) && ud[3] == g2_test_f32_bits(1.0f),
+              "W16 clear PS user data carries exact linear clear color");
+        int found_ps = 0;
+        for (int k = 0; k < r.m.register_calls && k < 16; k++) {
+            if (r.m.reg_ndw[k] == 12u && r.m.reg_hist[k][0] == cases[ci].first_ps_word) found_ps = 1;
+        }
+        CHECK(found_ps, "W16 clear registers the matching FP16_ABGR / 32_ABGR solid PS blob");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
+static void test_wave16_nm2_mrt3_mrt4(void)
+{
+    static const uint32_t fmts[4] = {
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT,
+        NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT,
+    };
+    static const uint32_t bpps[4] = { 4u, 1u, 8u, 16u };
+    static const uint32_t cb_fmt[4] = { 10u, 1u, 12u, 14u };
+    static const uint32_t num_type[4] = { 0u, 0u, 7u, 7u };
+    for (int nt = 3; nt <= 4; nt++) {
+        test_rig r;
+        scene_opts o;
+        nvmtl_g2_runtime_pipeline pd;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.n_color = (uint32_t)nt;
+        o.color_fmt0 = fmts[0];
+        o.color_fmt1 = fmts[1];
+        o.load_clear = 1;
+        o.set_pipe = 1;
+        memset(&pd, 0, sizeof pd);
+        pd.color_attachment_count = (uint32_t)nt;
+        pd.sample_count = 1u;
+        for (int i = 0; i < nt; i++) {
+            pd.color_pixel_format[i] = fmts[i];
+            pd.color_write_mask[i] = 0xFu;
+        }
+        o.pipe = pd;
+        rig_begin(&r, &o);
+        r.mc.force_mrt_n = nt;
+        for (int i = 0; i < nt; i++) {
+            nvmtl_g2_runtime_color_attachment ca;
+            const uint32_t pitch = (64u * bpps[i] + 255u) & ~255u;
+            fill_color_att(&ca, T_RT0_VA + (uint64_t)i * 0x40000ull,
+                           T_RT0_VA_A + (uint64_t)i * 0x40000ull, fmts[i], 64u, 64u, pitch);
+            ca.load_action = NVMTL_G2_MTL_LOAD_CLEAR;
+            ca.clear_color[0] = 0.1f * (float)(i + 1);
+            ca.clear_color[1] = 0.2f * (float)(i + 1);
+            ca.clear_color[2] = 0.3f * (float)(i + 1);
+            ca.clear_color[3] = 1.0f;
+            nvmtl_g2_runtime_capture_set_color_attachment(r.cap, (uint32_t)i, &ca);
+        }
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "W16 MRT%d failed: %s\n", nt, nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.res.mrt_draws == 1u && r.res.draws_emitted == 1u && r.res.clear_emitted == 1u &&
+              r.m.submit_calls == 1, "W16 MRT3/4 encodes with per-target clears");
+        const size_t ndw = r.m.last_ib_dwords - 2u;
+        size_t offs[8];
+        const uint32_t nctx = w16_ctx_offsets(r.m.last_ib, ndw, offs, 8u);
+        CHECK(nctx == (uint32_t)nt + 1u, "W16 MRT3/4 emits one G0 clear segment per RT plus the G2 pass");
+        for (uint32_t k = 0u; k < nctx; k++) {
+            const size_t start = offs[k];
+            const size_t end = (k + 1u < nctx) ? offs[k + 1u] : ndw;
+            const uint32_t seg = (uint32_t)(end - start);
+            uint32_t v = 0u;
+            if (k < (uint32_t)nt) {
+                nvmtl_gfx11_validate_info pinfo;
+                memset(&pinfo, 0, sizeof pinfo);
+                CHECK(nvmtl_pm4_gfx11_render_validate_ib(r.m.last_ib + start, seg, &pinfo) == NVMTL_GFX11_RENDER_OK &&
+                      pinfo.draw_count == 1u, "W16 MRT clear segment is a valid G0 draw");
+                CHECK(test_ib_find_reg(r.m.last_ib + start, seg, 0u, NVMTL_R_028C60_CB_COLOR0_BASE, &v) == 0 &&
+                      v == (uint32_t)(((T_RT0_VA + (uint64_t)k * 0x40000ull) >> 8) & 0xFFFFFFFFull),
+                      "W16 MRT clear segment targets its own RT VA");
+                const uint32_t exp_info = NVMTL_S_028C70_FORMAT_GFX11(cb_fmt[k]) |
+                                          NVMTL_S_028C70_NUMBER_TYPE(num_type[k]) |
+                                          (num_type[k] == 7u ? 0u : NVMTL_S_028C70_BLEND_CLAMP(1u)) |
+                                          NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
+                                          (num_type[k] == 7u ? NVMTL_S_028C70_ROUND_MODE(1u) : 0u);
+                CHECK(test_ib_find_reg(r.m.last_ib + start, seg, 0u, NVMTL_R_028C70_CB_COLOR0_INFO, &v) == 0 &&
+                      v == exp_info, "W16 MRT clear segment uses its own RT format");
+                uint32_t ud[4] = { 0, 0, 0, 0 };
+                CHECK(w15c_find_clear_color_ps_ud(r.m.last_ib + start, seg, ud) == 0 &&
+                      ud[0] == g2_test_f32_bits(0.1f * (float)(k + 1)) &&
+                      ud[3] == g2_test_f32_bits(1.0f), "W16 MRT clear segment carries its own clear color");
+            } else {
+                nvmtl_g2_validate_info_t ginfo;
+                memset(&ginfo, 0, sizeof ginfo);
+                CHECK(nvmtl_g2_validate_ib_ex(r.m.last_ib + start, seg, 0, 1, &ginfo) == NVMTL_G2_OK &&
+                      ginfo.draw_packet_count == 1u, "W16 MRT G2 pass segment validates");
+                CHECK(test_ib_find_reg(r.m.last_ib + start, seg, 0u, NVMTL_G2_CB_COLOR_BASE((uint32_t)nt - 1u), &v) == 0 &&
+                      v == (uint32_t)(((T_RT0_VA + (uint64_t)(nt - 1) * 0x40000ull) >> 8) & 0xFFFFFFFFull),
+                      "W16 MRT pass programs the last CB_COLORi_BASE");
+            }
+        }
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
+static void test_wave16_nm2_vertex_formats(void)
+{
+    static const uint32_t fmts[] = {
+        NVMTL_G2_MTL_VFMT_UCHAR2, NVMTL_G2_MTL_VFMT_UCHAR3, NVMTL_G2_MTL_VFMT_UCHAR4,
+        NVMTL_G2_MTL_VFMT_UCHAR2_NORMALIZED, NVMTL_G2_MTL_VFMT_UCHAR3_NORMALIZED, NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED,
+        NVMTL_G2_MTL_VFMT_USHORT2, NVMTL_G2_MTL_VFMT_USHORT3, NVMTL_G2_MTL_VFMT_USHORT4,
+        NVMTL_G2_MTL_VFMT_SHORT2, NVMTL_G2_MTL_VFMT_SHORT3, NVMTL_G2_MTL_VFMT_SHORT4,
+        NVMTL_G2_MTL_VFMT_USHORT2_NORMALIZED, NVMTL_G2_MTL_VFMT_USHORT3_NORMALIZED, NVMTL_G2_MTL_VFMT_USHORT4_NORMALIZED,
+        NVMTL_G2_MTL_VFMT_SHORT2_NORMALIZED, NVMTL_G2_MTL_VFMT_SHORT3_NORMALIZED, NVMTL_G2_MTL_VFMT_SHORT4_NORMALIZED,
+        NVMTL_G2_MTL_VFMT_HALF2, NVMTL_G2_MTL_VFMT_HALF3, NVMTL_G2_MTL_VFMT_HALF4,
+        NVMTL_G2_MTL_VFMT_FLOAT, NVMTL_G2_MTL_VFMT_FLOAT2, NVMTL_G2_MTL_VFMT_FLOAT3, NVMTL_G2_MTL_VFMT_FLOAT4,
+        NVMTL_G2_MTL_VFMT_INT, NVMTL_G2_MTL_VFMT_INT2, NVMTL_G2_MTL_VFMT_INT3, NVMTL_G2_MTL_VFMT_INT4,
+        NVMTL_G2_MTL_VFMT_UINT, NVMTL_G2_MTL_VFMT_UINT2, NVMTL_G2_MTL_VFMT_UINT3, NVMTL_G2_MTL_VFMT_UINT4,
+    };
+    uint8_t *aux = (uint8_t *)calloc(1024u, 1u);
+    if (!aux) { CHECK(0, "aux alloc"); return; }
+    for (size_t fi = 0; fi < sizeof(fmts) / sizeof(fmts[0]); fi++) {
+        nvmtl_g2_runtime_pipeline pd;
+        memset(&pd, 0, sizeof pd);
+        pd.color_attachment_count = 1u;
+        pd.sample_count = 1u;
+        pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        pd.color_write_mask[0] = 0xFu;
+        pd.has_vertex_descriptor = 1u;
+        pd.vertex_attr_count = 1u;
+        pd.vertex_attrs[0].attribute_index = 0u;
+        pd.vertex_attrs[0].buffer_index = 0u;
+        pd.vertex_attrs[0].format = fmts[fi];
+        pd.vertex_attrs[0].offset = 0u;
+        pd.vertex_layout_count = 1u;
+        pd.vertex_layouts[0].present = 1u;
+        pd.vertex_layouts[0].stride_bytes = 32u;
+        pd.vertex_layouts[0].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+        pd.vertex_layouts[0].step_rate = 1u;
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 1;
+        o.vbo_stride = 32u;
+        o.vbo_size = 4096ull;
+        o.set_pipe = 1;
+        o.pipe = pd;
+        rig_begin(&r, &o);
+        r.mc.force_vs_nbuffers = 0;
+        r.mc.force_vs_inputs = 1;
+        r.mc.force_vs_exports = 1;
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 1024u;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "W16 vfmt=%u failed: %s\n", fmts[fi], nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.res.draws_emitted == 1u, "W16 expanded vertex format encodes through V# + stage_in");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    free(aux);
+
+    /* Unsupported raw Metal vertex format (Int1010102Normalized=40) still fails closed. */
+    nvmtl_g2_runtime_pipeline bad;
+    memset(&bad, 0, sizeof bad);
+    bad.color_attachment_count = 1u;
+    bad.sample_count = 1u;
+    bad.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    bad.color_write_mask[0] = 0xFu;
+    bad.has_vertex_descriptor = 1u;
+    bad.vertex_attr_count = 1u;
+    bad.vertex_attrs[0].attribute_index = 0u;
+    bad.vertex_attrs[0].buffer_index = 0u;
+    bad.vertex_attrs[0].format = 40u;
+    bad.vertex_attrs[0].offset = 0u;
+    bad.vertex_layout_count = 1u;
+    bad.vertex_layouts[0].present = 1u;
+    bad.vertex_layouts[0].stride_bytes = 32u;
+    bad.vertex_layouts[0].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+    bad.vertex_layouts[0].step_rate = 1u;
+    scene_opts bo;
+    scene_opts_defaults(&bo);
+    bo.set_pipe = 1;
+    bo.pipe = bad;
+    expect_scene_fail(&bo, NVMTL_G2_FB_UNSUPPORTED_STATE, "unsupported MTL vertex format fails closed");
+}
+
+typedef struct {
+    int rc;
+    uint64_t fail_mask;
+    uint32_t t[8];
+    uint32_t s[4];
+} w16_tex_res;
+
+static void w16_tex_encode_one(const nvmtl_g1_surface_desc *tex, uint32_t override_fmt,
+                               const nvmtl_g1_sampler_desc *samp, int set_cmp, uint32_t cmp,
+                               w16_tex_res *out)
+{
+    memset(out, 0, sizeof *out);
+    test_rig r;
+    scene_opts o;
+    nvmtl_g2_runtime_pipeline pd;
+    uint32_t set0[64];
+    memset(set0, 0, sizeof set0);
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_ps_textures = 1;
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = o.color_fmt0;
+    pd.color_write_mask[0] = 0xFu;
+    nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+    nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, tex, override_fmt);
+    if (samp) nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, samp);
+    if (set_cmp) nvmtl_g2_runtime_capture_set_frag_sampler_compare(r.cap, 0u, cmp);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    r.io.set0_va = T_SET0_VA;
+    r.io.set0_cpu_buf = set0;
+    r.io.set0_cap = sizeof set0;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    out->rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    out->fail_mask = (out->rc != 0) ? (uint64_t)nvmtl_g2_runtime_last_fail_mask(r.cap) : 0ull;
+    memcpy(out->t, set0, 32u);
+    memcpy(out->s, set0 + 8u, 16u);
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+}
+
+static nvmtl_g1_sampler_desc w16_default_sampler(void)
+{
+    nvmtl_g1_sampler_desc s;
+    memset(&s, 0, sizeof s);
+    s.min_filter = NVMTL_G1_FILTER_LINEAR;
+    s.mag_filter = NVMTL_G1_FILTER_LINEAR;
+    s.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    s.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    s.max_anisotropy = 1u;
+    return s;
+}
+
+static void test_wave16_nm2_texture_breadth(void)
+{
+    nvmtl_g1_surface_desc base;
+    memset(&base, 0, sizeof base);
+    base.vmid_b_va = 0xFFFF800000400000ull;
+    base.vmid_a_va = 0x000100400000ull;
+    base.width = 16u;
+    base.height = 16u;
+    base.row_pitch_bytes = 256u;
+    base.alloc_bytes = 4096ull;
+    base.mip_count = 1u;
+    base.mip_level = 0u;
+    base.slice = 0u;
+    base.array_length = 1u;
+    base.sample_count = 1u;
+    base.format = NVMTL_G1_FMT_BGRA8_UNORM;
+    base.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+    base.tex_type = NVMTL_G1_TEX_2D;
+    const nvmtl_g1_sampler_desc samp = w16_default_sampler();
+
+    /* 2D-array T#: TYPE=13, DEPTH=layers-1. */
+    nvmtl_g1_surface_desc arr = base;
+    arr.width = 64u; arr.height = 32u;
+    arr.row_pitch_bytes = 256u;
+    arr.alloc_bytes = 256ull * 32ull * 4ull;
+    arr.tex_type = NVMTL_G1_TEX_2D_ARRAY;
+    arr.array_length = 4u;
+    w16_tex_res tr;
+    w16_tex_encode_one(&arr, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 && (tr.t[3] & 0xF0000000u) == NVMTL_GFX11_T3_TYPE(NVMTL_GFX11_SQ_RSRC_IMG_2D_ARRAY) &&
+          (tr.t[4] & 0x1FFFu) == 3u, "W16 2D-array T# reaches Set-0 (TYPE=13, DEPTH=layers-1)");
+
+    /* Extra sampled formats via explicit format override. */
+    static const struct { uint32_t mtl; nvmtl_gfx11_tex_format fmt; uint32_t img; } fmts[] = {
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT, NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT, 63u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_R16_FLOAT,    NVMTL_GFX11_TEX_FMT_R16_FLOAT,    13u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RG16_FLOAT,   NVMTL_GFX11_TEX_FMT_RG16_FLOAT,   29u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_R32_FLOAT,    NVMTL_GFX11_TEX_FMT_R32_FLOAT,    22u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_BGR10A2_UNORM, NVMTL_GFX11_TEX_FMT_BGR10A2_UNORM, 36u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB, NVMTL_GFX11_TEX_FMT_BGRA8_SRGB, 66u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB, NVMTL_GFX11_TEX_FMT_RGBA8_SRGB, 66u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_R32_UINT,     NVMTL_GFX11_TEX_FMT_R32_UINT,     20u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_R32_SINT,     NVMTL_GFX11_TEX_FMT_R32_SINT,     21u },
+        { NVMTL_G2_MTL_PIXEL_FORMAT_R8_UINT,      NVMTL_GFX11_TEX_FMT_R8_UINT,       5u },
+    };
+    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+        CHECK(nvmtl_g2_runtime_tex_format_from_mtl(fmts[i].mtl) == fmts[i].fmt,
+              "W16 MTLPixelFormat -> nvmtl_gfx11_tex_format mapping");
+        nvmtl_g1_surface_desc t = base;
+        t.format = NVMTL_G1_FMT_OTHER;
+        w16_tex_encode_one(&t, (uint32_t)fmts[i].fmt, &samp, 0, 0u, &tr);
+        CHECK(tr.rc == 0 && ((tr.t[1] >> 20) & 0x1FFu) == fmts[i].img,
+              "W16 extra sampled format T# encodes exact GFX11 image format");
+    }
+
+    /* Depth2D sampleable T# + sampler compare function. */
+    CHECK(nvmtl_g2_runtime_tex_format_from_mtl(NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT) ==
+          NVMTL_GFX11_TEX_FMT_D32_FLOAT, "Depth32Float maps to D32_FLOAT T#");
+    nvmtl_g1_surface_desc dt = base;
+    dt.format = NVMTL_G1_FMT_OTHER;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 && ((tr.t[1] >> 20) & 0x1FFu) == 22u && ((tr.s[0] >> 12) & 7u) == 0u,
+          "Depth2D D32F T# (fmt 22) with non-compare sampler encodes");
+    nvmtl_g1_sampler_desc cs = samp;
+    cs.compare_enable = 1;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &cs, 1, 1u, &tr);
+    CHECK(tr.rc == 0 && ((tr.s[0] >> 12) & 7u) == 1u, "Depth2D + compare sampler sets DEPTH_COMPARE_FUNC=LESS");
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &cs, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "compare sampler without compare function fails closed");
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 1, 3u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "non-compare sampler with compare function fails closed");
+
+    /* Strict metadata fail-closed at the runtime boundary. */
+    nvmtl_g1_surface_desc bad = base;
+    bad.mip_count = 2u;
+    w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "mip_count=2 texture fails closed");
+    bad = base; bad.array_length = 2u;
+    w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "2D array_length=2 without 2D_ARRAY fails closed");
+    bad = base; bad.sample_count = 4u;
+    w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "sample_count=4 texture fails closed");
+    bad = base; bad.tex_type = NVMTL_G1_TEX_3D;
+    w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "3D texture type fails closed");
+}
+
+static void test_wave16_nm2_interfaces_and_limits(void)
+{
+    /* Compile-time / header invariants (limits + IB cap alignment). */
+    CHECK(NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS == 4u && NVMTL_G2_RUNTIME_MAX_PIPELINES == 128u &&
+          NVMTL_G2_MAX_DRAWS == 256u && NVMTL_G2_RUNTIME_MAX_IB_DWORDS <= NVMTL_NATIVE_ASYNC_IB_DWORDS,
+          "W16 raised limits and unified IB capacity");
+
+    /* I-3: exact last-fail mask accessor (not collapsed to 0x10). */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.color_pitch_unalign = 1;
+        rig_build_scene(&r, &o);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0,
+              "W16 I-3 refusal scene fails closed");
+        CHECK(nvmtl_g2_runtime_last_fail_mask(r.cap) == NVMTL_G2_FB_UNSUPPORTED_STATE &&
+              nvmtl_g2_runtime_last_fail_mask(NULL) == NVMTL_G2_FB_UNSUPPORTED_STATE,
+              "W16 I-3 last_fail_mask returns exact capture/TLS refusal bitmask");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        CHECK(run_scene(&r, &o) == 0 && nvmtl_g2_runtime_last_fail_mask(r.cap) == 0u,
+              "W16 I-3 successful encode clears last_fail_mask");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* I-1: FC capture/forwarding. Without the AIR->NIR loader selected, FC specs fail closed and bypass the hook. */
+    {
+        nullarc_air_nir_fc_spec_t spec;
+        memset(&spec, 0, sizeof spec);
+        spec.index = 0u;
+        spec.data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32;
+        spec.byte_size = 4u;
+        spec.value[0] = 1u;
+        nvmtl_g1_runtime_compiled_shader out;
+        memset(&out, 0, sizeof out);
+        nvmtl_g2_runtime_stats_reset();
+        CHECK(nvmtl_g2_runtime_compile_graphics_air_fc("air", NULLARC_AIR_NIR_STAGE_VERTEX, &spec, 1u, &out) == -1,
+              "W16 I-1 FC compile fails closed when loader not selected");
+        CHECK(nvmtl_g2_runtime_last_compile_error()[0] != '\0', "W16 I-1 FC refusal preserves diagnostic");
+        nvmtl_g2_runtime_stats st;
+        nvmtl_g2_runtime_stats_get(&st);
+        CHECK(st.g2_compile_rejects == 1ull && st.g2_air_nir_attempts == 1ull && st.g2_air_nir_fallbacks == 1ull,
+              "W16 I-1 FC compile telemetry counted");
+
+        /* Capture staging setter: attach FC before pipeline, then encode fails closed SHADER_COMPILE_REJECT and
+         * never invokes the mock hook. Clearing FC restores the normal hook path. */
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_set_pipeline_fc(r.cap, &spec, 1u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int frc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        CHECK(frc == -1 && r.mc.calls == 0 && nvmtl_g2_runtime_last_fail_mask(r.cap) == NVMTL_G2_FB_SHADER_COMPILE_REJECT,
+              "W16 I-1 captured FC specs force the g2_ex path and fail closed without the loader");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+        /* Malformed FC count rejects a fresh capture. */
+        nvmtl_g2_runtime_capture *badcap = nvmtl_g2_runtime_capture_create();
+        if (badcap) {
+            nvmtl_g2_runtime_set_pipeline_fc(badcap, &spec, NULLARC_AIR_NIR_MAX_FC_SPECS + 1u);
+            CHECK(nvmtl_g2_runtime_capture_ineligible_mask(badcap) == NVMTL_G2_FB_SHADER_COMPILE_REJECT,
+                  "W16 I-1 oversized FC spec list marks capture ineligible");
+            nvmtl_g2_runtime_capture_destroy(badcap);
+        } else {
+            CHECK(0, "W16 I-1 capture alloc");
+        }
+    }
+
+    /* Raised draw cap: 256 draws encode cleanly in one pass within the unified 32768-dword IB cap. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.draw_count = (int)NVMTL_G2_MAX_DRAWS;
+        const int rc = run_scene(&r, &o);
+        if (rc != 0) fprintf(stderr, "W16 256-draw pass failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.res.draws_emitted == NVMTL_G2_MAX_DRAWS && r.m.submit_calls == 1 &&
+              r.res.ib_dwords <= NVMTL_NATIVE_ASYNC_IB_DWORDS,
+              "W16 256-draw pass encodes within the unified IB cap");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -7581,6 +8135,11 @@ int main(void)
     test_wave15b_gfx_binding_parser();
     test_wave15b_realapp_real_dylib_bridge();
     test_wave15c_realapp_color_clear_real_register_shader();
+    test_wave16_nm2_color_clears();
+    test_wave16_nm2_mrt3_mrt4();
+    test_wave16_nm2_vertex_formats();
+    test_wave16_nm2_texture_breadth();
+    test_wave16_nm2_interfaces_and_limits();
     test_success_nonindexed_triangle();
     test_indexed_draws();
     test_multi_draw();

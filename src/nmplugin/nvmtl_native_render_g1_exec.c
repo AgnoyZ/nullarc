@@ -338,6 +338,112 @@ nvmtl_g1_exec_status nvmtl_g1_exec_compute_tmpring_size(uint32_t scratch_bytes_p
     return NVMTL_G1_EXEC_OK;
 }
 
+static int g1_map_tex_format(nvmtl_g1_pixel_format fmt, nvmtl_gfx11_tex_format *out, int *is_a8)
+{
+    if (!out) return -1;
+    if (is_a8) *is_a8 = 0;
+    switch (fmt) {
+    case NVMTL_G1_FMT_BGRA8_UNORM:  *out = NVMTL_GFX11_TEX_FMT_BGRA8_UNORM;  return 0;
+    case NVMTL_G1_FMT_BGRA8_SRGB:   *out = NVMTL_GFX11_TEX_FMT_BGRA8_SRGB;   return 0;
+    case NVMTL_G1_FMT_RGBA8_UNORM:  *out = NVMTL_GFX11_TEX_FMT_RGBA8_UNORM;  return 0;
+    case NVMTL_G1_FMT_RGBA8_SRGB:   *out = NVMTL_GFX11_TEX_FMT_RGBA8_SRGB;   return 0;
+    case NVMTL_G1_FMT_BGR10A2_UNORM:*out = NVMTL_GFX11_TEX_FMT_BGR10A2_UNORM;return 0;
+    case NVMTL_G1_FMT_RGBA16_FLOAT: *out = NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT; return 0;
+    case NVMTL_G1_FMT_R8_UNORM:     *out = NVMTL_GFX11_TEX_FMT_R8_UNORM;     return 0;
+    case NVMTL_G1_FMT_RG8_UNORM:    *out = NVMTL_GFX11_TEX_FMT_RG8_UNORM;    return 0;
+    case NVMTL_G1_FMT_A8_UNORM:
+        *out = NVMTL_GFX11_TEX_FMT_R8_UNORM;
+        if (is_a8) *is_a8 = 1;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+/* Shared strict T# encoder. `is_2d_array` selects the SQ_RSRC_IMG_2D_ARRAY builder; otherwise 2D. */
+static nvmtl_g1_exec_status g1_encode_tex_common(uint64_t vmid_b_va, uint64_t alloc_bytes,
+                                                 uint32_t width, uint32_t height,
+                                                 uint32_t row_pitch_bytes, uint32_t array_len,
+                                                 int is_2d_array, nvmtl_gfx11_tex_format fmt,
+                                                 int is_a8, uint32_t out_t[8])
+{
+    if (!out_t) return NVMTL_G1_EXEC_ERR_ARG;
+    if (fmt <= NVMTL_GFX11_TEX_FMT_INVALID || fmt >= NVMTL_GFX11_TEX_FMT_COUNT)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    uint32_t t[8];
+    if (is_2d_array) {
+        nvmtl_gfx11_tex2d_array_linear_desc d;
+        memset(&d, 0, sizeof d);
+        d.gpu_va = vmid_b_va;
+        d.size_bytes = alloc_bytes;
+        d.format = fmt;
+        d.width = width;
+        d.height = height;
+        d.array_len = array_len;
+        d.row_pitch_bytes = row_pitch_bytes;
+        if (nvmtl_pm4_write_gfx11_tex2d_array_linear(&d, t) != NVMTL_PM4_OK)
+            return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    } else {
+        nvmtl_gfx11_tex2d_linear_desc d;
+        memset(&d, 0, sizeof d);
+        d.gpu_va = vmid_b_va;
+        d.size_bytes = alloc_bytes;
+        d.format = fmt;
+        d.width = width;
+        d.height = height;
+        d.row_pitch_bytes = row_pitch_bytes;
+        if (nvmtl_pm4_write_gfx11_tex2d_linear(&d, t) != NVMTL_PM4_OK)
+            return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    }
+    if (is_a8) {
+        /* A8Unorm places channel 0 in W (alpha) and zeros RGB: DST_SEL = (0, 0, 0, X). */
+        t[3] = (t[3] & ~0x0FFFu) |
+               NVMTL_GFX11_T3_DST_SEL_X(NVMTL_GFX11_SQ_SEL_0) |
+               NVMTL_GFX11_T3_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_0) |
+               NVMTL_GFX11_T3_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
+               NVMTL_GFX11_T3_DST_SEL_W(NVMTL_GFX11_SQ_SEL_X);
+    }
+    memcpy(out_t, t, sizeof t);
+    return NVMTL_G1_EXEC_OK;
+}
+
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc_ex(const nvmtl_g1_exec_tex_desc_ex *t, uint32_t out_t[8])
+{
+    if (!t || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
+    const uint32_t mips = t->mip_count ? t->mip_count : 1u;
+    const uint32_t samples = t->sample_count ? t->sample_count : 1u;
+    const uint32_t layers = t->array_length ? t->array_length : 1u;
+    if (mips != 1u || samples != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (t->tex_type != (uint32_t)NVMTL_G1_TEX_2D &&
+        t->tex_type != (uint32_t)NVMTL_G1_TEX_2D_ARRAY)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    const int is_array = (t->tex_type == (uint32_t)NVMTL_G1_TEX_2D_ARRAY);
+    if (!is_array && layers != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (is_array && (layers == 0u || layers > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS))
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    /* Depth formats are single-layer 2D sampleable descriptors only; arrayed depth stays fail-closed. */
+    const int is_depth_fmt = (t->format == NVMTL_GFX11_TEX_FMT_D32_FLOAT ||
+                              t->format == NVMTL_GFX11_TEX_FMT_D16_UNORM);
+    if (is_depth_fmt && (is_array || layers != 1u))
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    /* Depth buffers use the canonical linear pitch (row_pitch_bytes 0 derives it; a mismatching explicit
+     * pitch fails closed). Non-depth 2D textures keep the explicit 256B-aligned custom pitch. */
+    uint32_t pitch = t->row_pitch_bytes;
+    if (is_depth_fmt) {
+        const uint32_t canonical = nvmtl_gfx11_tex_linear_pitch(t->width, t->format);
+        if (pitch == 0u) pitch = canonical;
+        else if (canonical == 0u || pitch != canonical) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    }
+    if (pitch == 0u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (is_array && pitch != nvmtl_gfx11_tex_linear_pitch(t->width, t->format))
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    return g1_encode_tex_common(t->vmid_b_va, t->alloc_bytes, t->width, t->height,
+                                pitch, layers, is_array, t->format, 0, out_t);
+}
+
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *surf, uint32_t out_t[8])
 {
     if (!surf || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
@@ -345,90 +451,26 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *
         surf->tiling != NVMTL_G1_TILING_LINEAR_BUFFER)
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
 
-    /* BGR10A2Unorm (G1b) is encoded via GFX11_FORMAT_2_10_10_10_UNORM (36) + ZYXW swizzle. */
-    if (surf->format == NVMTL_G1_FMT_BGR10A2_UNORM) {
-        if (!g1_is_valid_va(surf->vmid_b_va, NVMTL_GFX11_TEX_VA_ALIGN))
-            return NVMTL_G1_EXEC_ERR_TEX_DESC;
-        if (surf->width == 0u || surf->width > NVMTL_GFX11_TEX_MAX_DIM ||
-            surf->height == 0u || surf->height > NVMTL_GFX11_TEX_MAX_DIM)
-            return NVMTL_G1_EXEC_ERR_TEX_DESC;
-        if (surf->row_pitch_bytes == 0u ||
-            (surf->row_pitch_bytes % NVMTL_GFX11_TEX_PITCH_ALIGN) != 0u ||
-            (uint64_t)surf->row_pitch_bytes < (uint64_t)surf->width * 4ull)
-            return NVMTL_G1_EXEC_ERR_TEX_DESC;
-        const uint32_t pitch_px = surf->row_pitch_bytes / 4u;
-        if (pitch_px == 0u || pitch_px > NVMTL_GFX11_TEX_MAX_DIM)
-            return NVMTL_G1_EXEC_ERR_TEX_DESC;
-        if ((uint64_t)surf->row_pitch_bytes > UINT64_MAX / (uint64_t)surf->height ||
-            surf->alloc_bytes < (uint64_t)surf->row_pitch_bytes * (uint64_t)surf->height)
-            return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    /* Wave 16 W16-NM2 correctness fix: the legacy encoder silently ignored mip/array/sample metadata and
+     * always emitted a 1-mip 1-layer 2D T#. Strictly fail closed unless the metadata matches what the
+     * encoder can actually describe (1 mip, 1 sample, 2D or 2D-array). */
+    const uint32_t mips = surf->mip_count ? surf->mip_count : 1u;
+    const uint32_t samples = surf->sample_count ? surf->sample_count : 1u;
+    const uint32_t layers = surf->array_length ? surf->array_length : 1u;
+    if (mips != 1u || samples != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (surf->tex_type != NVMTL_G1_TEX_2D && surf->tex_type != NVMTL_G1_TEX_2D_ARRAY)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    const int is_array = (surf->tex_type == NVMTL_G1_TEX_2D_ARRAY);
+    if (!is_array && layers != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (is_array && (layers == 0u || layers > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS))
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
 
-        const uint64_t va = surf->vmid_b_va & NVMTL_PM4_VA_MASK;
-        const uint32_t w_m1 = surf->width - 1u;
-        const uint32_t h_m1 = surf->height - 1u;
-        const uint32_t p_m1 = pitch_px - 1u;
-        out_t[0] = (uint32_t)(va >> 8);
-        out_t[1] = NVMTL_GFX11_T1_BASE_HI(va >> 40) |
-                   NVMTL_GFX11_T1_MAX_MIP(0u) |
-                   NVMTL_GFX11_T1_FORMAT(36u /* V_008F0C_GFX11_FORMAT_2_10_10_10_UNORM */) |
-                   NVMTL_GFX11_T1_WIDTH_LO(w_m1);
-        out_t[2] = NVMTL_GFX11_T2_WIDTH_HI(w_m1 >> 2) |
-                   NVMTL_GFX11_T2_HEIGHT(h_m1);
-        out_t[3] = NVMTL_GFX11_T3_DST_SEL_X(NVMTL_GFX11_SQ_SEL_Z) |
-                   NVMTL_GFX11_T3_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
-                   NVMTL_GFX11_T3_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_X) |
-                   NVMTL_GFX11_T3_DST_SEL_W(NVMTL_GFX11_SQ_SEL_W) |
-                   NVMTL_GFX11_T3_BASE_LEVEL(0u) |
-                   NVMTL_GFX11_T3_LAST_LEVEL(0u) |
-                   NVMTL_GFX11_T3_SW_MODE(NVMTL_GFX11_SW_LINEAR) |
-                   NVMTL_GFX11_T3_BC_SWIZZLE(NVMTL_GFX11_BC_SWIZZLE_ZYXW) |
-                   NVMTL_GFX11_T3_TYPE(NVMTL_GFX11_SQ_RSRC_IMG_2D);
-        out_t[4] = NVMTL_GFX11_T4_DEPTH(p_m1) |
-                   NVMTL_GFX11_T4_PITCH_MSB(p_m1 >> 13) |
-                   NVMTL_GFX11_T4_BASE_ARRAY(0u);
-        out_t[5] = NVMTL_GFX11_T5_PERF_MOD(NVMTL_GFX11_T5_PERF_MOD_DEFAULT);
-        out_t[6] = 0u;
-        out_t[7] = 0u;
-        return NVMTL_G1_EXEC_OK;
-    }
-
-    nvmtl_gfx11_tex2d_linear_desc td;
-    memset(&td, 0, sizeof td);
-    td.gpu_va = surf->vmid_b_va;
-    td.size_bytes = surf->alloc_bytes;
-    td.width = surf->width;
-    td.height = surf->height;
-    td.row_pitch_bytes = surf->row_pitch_bytes;
-
+    nvmtl_gfx11_tex_format fmt;
     int is_a8 = 0;
-    switch (surf->format) {
-    case NVMTL_G1_FMT_BGRA8_UNORM:  td.format = NVMTL_GFX11_TEX_FMT_BGRA8_UNORM; break;
-    case NVMTL_G1_FMT_BGRA8_SRGB:   td.format = NVMTL_GFX11_TEX_FMT_BGRA8_SRGB;  break;
-    case NVMTL_G1_FMT_RGBA8_UNORM:  td.format = NVMTL_GFX11_TEX_FMT_RGBA8_UNORM; break;
-    case NVMTL_G1_FMT_RGBA8_SRGB:   td.format = NVMTL_GFX11_TEX_FMT_RGBA8_SRGB;  break;
-    case NVMTL_G1_FMT_RGBA16_FLOAT: td.format = NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT;break;
-    case NVMTL_G1_FMT_R8_UNORM:     td.format = NVMTL_GFX11_TEX_FMT_R8_UNORM;    break;
-    case NVMTL_G1_FMT_RG8_UNORM:    td.format = NVMTL_GFX11_TEX_FMT_RG8_UNORM;   break;
-    case NVMTL_G1_FMT_A8_UNORM:
-        td.format = NVMTL_GFX11_TEX_FMT_R8_UNORM;
-        is_a8 = 1;
-        break;
-    default:
+    if (g1_map_tex_format(surf->format, &fmt, &is_a8) != 0)
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
-    }
-
-    if (nvmtl_pm4_write_gfx11_tex2d_linear(&td, out_t) != NVMTL_PM4_OK)
-        return NVMTL_G1_EXEC_ERR_TEX_DESC;
-
-    if (is_a8) {
-        /* A8Unorm places channel 0 in W (alpha) and zeros RGB: DST_SEL = (0, 0, 0, X). */
-        out_t[3] = (out_t[3] & ~0x0FFFu) |
-                   NVMTL_GFX11_T3_DST_SEL_X(NVMTL_GFX11_SQ_SEL_0) |
-                   NVMTL_GFX11_T3_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_0) |
-                   NVMTL_GFX11_T3_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
-                   NVMTL_GFX11_T3_DST_SEL_W(NVMTL_GFX11_SQ_SEL_X);
-    }
-    return NVMTL_G1_EXEC_OK;
+    return g1_encode_tex_common(surf->vmid_b_va, surf->alloc_bytes, surf->width, surf->height,
+                                surf->row_pitch_bytes, layers, is_array, fmt, is_a8, out_t);
 }
 
 static uint32_t g1_map_wrap(nvmtl_g1_wrap w, int *ok)
@@ -444,7 +486,9 @@ static uint32_t g1_map_wrap(nvmtl_g1_wrap w, int *ok)
     }
 }
 
-nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_desc *samp, uint32_t out_s[4])
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc_ex(const nvmtl_g1_sampler_desc *samp,
+                                                          uint32_t depth_compare_func,
+                                                          uint32_t out_s[4])
 {
     if (!samp || !out_s) return NVMTL_G1_EXEC_ERR_ARG;
 
@@ -465,10 +509,19 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_de
     sd.mip_filter = NVMTL_GFX11_MIP_NONE;
     sd.border_color = NVMTL_GFX11_BORDER_TRANS_BLACK;
     sd.unnormalized_coords = samp->unnormalized_coords ? 1 : 0;
-    sd.compare_enable = samp->compare_enable;
+    sd.compare_enable = samp->compare_enable ? 1 : 0;
     sd.max_anisotropy = samp->max_anisotropy;
     sd.min_lod = 0.0f;
     sd.max_lod = 0.0f;
+    /* Wave 16 W16-NM2: compare sampler mapping. compare_enable == 0 requires a zero function; compare_enable
+     * == 1 requires a GFX11 depth compare function 1..7 (0/NEVER is the disabled sentinel). */
+    if (sd.compare_enable) {
+        if (depth_compare_func < 1u || depth_compare_func > 7u)
+            return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    } else if (depth_compare_func != 0u) {
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    }
+    sd.depth_compare_func = depth_compare_func;
 
     if (samp->custom_border_color != 0)
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
@@ -476,6 +529,11 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_de
     if (nvmtl_pm4_write_gfx11_sampler(&sd, out_s) != NVMTL_PM4_OK)
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
     return NVMTL_G1_EXEC_OK;
+}
+
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_desc *samp, uint32_t out_s[4])
+{
+    return nvmtl_g1_exec_encode_sampler_desc_ex(samp, 0u, out_s);
 }
 
 /* ---- GFX11 IP_GFX Building Blocks -------------------------------------------------------------------------------- */
