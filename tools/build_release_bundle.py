@@ -4,9 +4,11 @@
 
 Offline, stdlib-only Python 3 release bundler that:
   1. Enforces source invariants: ``kKextBuild == 36`` in
-     ``src/phxbringup/v2/PhxV2Tables.h``, the 11-key SMCPhxSensor contract,
-     PhxAccel ``debug.phxfb_bl_gamma``, and the Stage 3 AIR-NIR Graphics ABI v2
-     surface (6 exported symbols, ``NVMTL_AIR_COMPILER_TEX`` opt-in gate).
+     ``src/phxbringup/v2/PhxV2Tables.h``, the SMCPhxSensor contract (11 core
+     CPU/GPU AppleSMC keys; v0.12.0+ also enforces the 15 read-only fan keys +
+     ``1.2.1`` version), PhxAccel ``debug.phxfb_bl_gamma``, and the Stage 3
+     AIR-NIR Graphics ABI v2 surface (6 exported symbols, ``NVMTL_AIR_COMPILER_TEX``
+     opt-in gate).
   2. Validates every required release artifact exists inside ``--stage-dir``
      (PhxBringup v2, NMTrust, SMCPhxSensor, PhxAccel, NMTrustList, NVMTLDriver,
      libnullarc_air_nir.dylib, libphxvcnvt.dylib, PhxVcnVideoDecoder.bundle,
@@ -181,9 +183,21 @@ TRANSLATOR_DYLIB_REL = "PhxGPU/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_transl
 # Release profiles: v0.8.0 keeps the original Wave 6 Final gates; v0.9.0 adds
 # Wave 7 runbook/release-notes inventory, strict 5-codec default video bundle,
 # Phase 15 AIR-NIR source gate, and optional staged translator 19-export ABI.
+# v0.12.0 (Waves 10-14E) inherits every v0.9.0 gate and adds the SMCPhxSensor
+# 1.2.1 26-key contract (11 CPU/GPU telemetry keys + 15 read-only EC fan keys).
 RELEASE_PROFILE_V080 = "v0.8.0"
 RELEASE_PROFILE_V090 = "v0.9.0"
-RELEASE_PROFILES: tuple[str, ...] = (RELEASE_PROFILE_V080, RELEASE_PROFILE_V090)
+RELEASE_PROFILE_V0120 = "v0.12.0"
+RELEASE_PROFILES: tuple[str, ...] = (
+    RELEASE_PROFILE_V080,
+    RELEASE_PROFILE_V090,
+    RELEASE_PROFILE_V0120,
+)
+
+
+def profile_includes_wave7_gates(profile: str) -> bool:
+    """v0.9.0+ profiles enforce the Wave 7 gates and strict 5-codec video bundle."""
+    return profile in (RELEASE_PROFILE_V090, RELEASE_PROFILE_V0120)
 
 WAVE7_RUNBOOK_REL = "docs/WAVE7-ACCEPTANCE-RUNBOOK.md"
 WAVE7_RELEASE_DRAFT_REL = "docs/RELEASE-v0.9.0-DRAFT.md"
@@ -234,6 +248,26 @@ EXPECTED_SMC_KEYS: tuple[str, ...] = (
     "TC0P",
     "TG0D",
     "TG0P",
+)
+
+# SMCPhxSensor 1.2.1 (Item 252 / 255) read-only ThinkBook EC fan contract
+# (FNum + per-fan F0*/F1*). Enforced by the v0.12.0+ release profile.
+EXPECTED_SMC_FAN_KEYS: tuple[str, ...] = (
+    "F0Ac",
+    "F0ID",
+    "F0Md",
+    "F0Mn",
+    "F0Mx",
+    "F0Sf",
+    "F0Tg",
+    "F1Ac",
+    "F1ID",
+    "F1Md",
+    "F1Mn",
+    "F1Mx",
+    "F1Sf",
+    "F1Tg",
+    "FNum",
 )
 
 EXPECTED_SMC_LIBRARIES: tuple[str, ...] = (
@@ -839,6 +873,29 @@ def verify_source_invariants(
             + ", ".join(missing_smc_keys)
         )
 
+    smc_fan_keys: list[str] = []
+    if profile == RELEASE_PROFILE_V0120:
+        missing_fan_keys: list[str] = []
+        for key in EXPECTED_SMC_FAN_KEYS:
+            pattern = (
+                r"SMC_MAKE_IDENTIFIER\(\s*"
+                + r"\s*,\s*".join("'" + ch + "'" for ch in key)
+                + r"\s*\)"
+            )
+            if not re.search(pattern, smc):
+                missing_fan_keys.append(key)
+        if missing_fan_keys:
+            raise ReleaseError(
+                "source invariant check failed: SMCPhxSensor.cpp missing SMC fan key(s): "
+                + ", ".join(missing_fan_keys)
+            )
+        smc_fan_keys = list(EXPECTED_SMC_FAN_KEYS)
+        if "1.2.1" not in _read_repo_text(root, "src/smcphx/Info.plist"):
+            raise ReleaseError(
+                "source invariant check failed: src/smcphx/Info.plist must declare "
+                "SMCPhxSensor 1.2.1 for the v0.12.0 profile"
+            )
+
     fb = _read_repo_text(root, "src/phxaccel/accel/phxfb.cpp")
     if "phxfb_bl_gamma" not in fb:
         raise ReleaseError(
@@ -908,16 +965,17 @@ def verify_source_invariants(
 
     wave7_gates: dict[str, bool] = {}
     wave7_missing: list[str] = []
+    wave7_enforced = profile_includes_wave7_gates(profile)
     for rel, token in WAVE7_SOURCE_GATES:
         p = root / rel
         if not p.is_file():
             wave7_gates[token] = False
-            if profile == RELEASE_PROFILE_V090:
+            if wave7_enforced:
                 wave7_missing.append(f"{rel} missing (expected {token})")
             continue
         ok = token in p.read_text(encoding="utf-8")
         wave7_gates[token] = ok
-        if profile == RELEASE_PROFILE_V090 and not ok:
+        if wave7_enforced and not ok:
             wave7_missing.append(f"{rel} missing {token}")
     if wave7_missing:
         raise ReleaseError(
@@ -929,6 +987,9 @@ def verify_source_invariants(
         "release_profile": profile,
         "smc_keys": list(EXPECTED_SMC_KEYS),
         "smc_key_count": len(EXPECTED_SMC_KEYS),
+        "smc_fan_keys": smc_fan_keys,
+        "smc_fan_key_count": len(smc_fan_keys),
+        "smc_total_key_count": len(EXPECTED_SMC_KEYS) + len(smc_fan_keys),
         "phxfb_bl_gamma": True,
         "air_nir_graphics_abi": 2,
         "air_nir_exports_declared": indexed_symbols,
@@ -942,12 +1003,15 @@ def verify_source_invariants(
 
 
 def release_profile_for_version(version: str) -> str:
-    """Map a semantic release tag to its gate profile (v0.9.0+ uses Wave 7 gates)."""
+    """Map a semantic release tag to its gate profile (v0.12.0+ adds SMCPhxSensor 1.2.1)."""
     validate_version(version)
     match = re.match(r"^v(\d+)\.(\d+)\.", version)
     if not match:
         raise ReleaseError(f"invalid release version {version!r}")
-    if (int(match.group(1)), int(match.group(2))) >= (0, 9):
+    major, minor = int(match.group(1)), int(match.group(2))
+    if (major, minor) >= (0, 12):
+        return RELEASE_PROFILE_V0120
+    if (major, minor) >= (0, 9):
         return RELEASE_PROFILE_V090
     return RELEASE_PROFILE_V080
 
@@ -961,7 +1025,7 @@ def verify_wave7_doc_inventory(
     if profile not in RELEASE_PROFILES:
         raise ReleaseError(f"unknown release profile {profile!r}")
     root = pathlib.Path(repo_root).resolve() if repo_root else DEFAULT_REPO_ROOT
-    if profile != RELEASE_PROFILE_V090:
+    if not profile_includes_wave7_gates(profile):
         return {"profile": profile, "checked": False, "docs": {}}
 
     docs_info: dict[str, Any] = {}
@@ -1647,6 +1711,8 @@ def render_manifest(
     ]
     if release_profile == RELEASE_PROFILE_V090:
         lines.append(f"# Release profile: {release_profile} (Wave 7)")
+    elif release_profile == RELEASE_PROFILE_V0120:
+        lines.append(f"# Release profile: {release_profile} (Wave 7+ / Waves 10-14E)")
     if trust_image_count is not None:
         lines.append(f"# Trust images: {trust_image_count}")
     lines.extend(
@@ -1894,7 +1960,7 @@ def render_release_notes(
                 "- **PCI ID match:** verified against source for `PhxBringup.kext` and `PhxAccel.kext`",
             ]
         )
-        if profile == RELEASE_PROFILE_V090:
+        if profile_includes_wave7_gates(profile):
             translator_info = verification.get("translator_abi") or {}
             if translator_info.get("staged"):
                 lines.append(
@@ -1902,9 +1968,15 @@ def render_release_notes(
                     f"{translator_info.get('export_count', 19)} exported symbols incl. "
                     "`_nvmtl_translate_set_vertex_amplification_count`"
                 )
-            lines.append(
-                "- **Release profile:** `v0.9.0` (Wave 7 runbook/release-notes inventory verified)"
-            )
+            if profile == RELEASE_PROFILE_V0120:
+                lines.append(
+                    "- **Release profile:** `v0.12.0` (Wave 7+ / Waves 10-14E inventory verified; "
+                    "SMCPhxSensor 1.2.1 26-key contract)"
+                )
+            else:
+                lines.append(
+                    "- **Release profile:** `v0.9.0` (Wave 7 runbook/release-notes inventory verified)"
+                )
     if git_commit:
         lines.append(f"- **Source commit:** `{git_commit}`")
     lines.extend(
@@ -1917,7 +1989,14 @@ def render_release_notes(
             "and the `'N48N'` ABI 1.12 direct kernel transport surface.",
             "- `PhxAccel.kext`: Gamma-2.2 logarithmic backlight (`debug.phxfb_bl_gamma`), hardware cursor "
             "VRAM double-buffer, async zero-copy present, and `IOAccelerator` clocks/temperature/power telemetry.",
-            "- `SMCPhxSensor.kext`: 11 AppleSMC keys (incl. `TG0D`, `TG0P`, `PCPG`, `PG0R`) + IOAccelerator telemetry.",
+            "- `SMCPhxSensor.kext`: "
+            + (
+                "26 read-only AppleSMC keys (`SMCPhxSensor 1.2.1`: 11 CPU/GPU telemetry keys incl. "
+                "`TG0D`, `TG0P`, `PCPG`, `PG0R` + 15 ThinkBook EC fan keys incl. `FNum`, `F0Ac`, `F1Ac`) "
+                "+ IOAccelerator telemetry."
+                if profile == RELEASE_PROFILE_V0120
+                else "11 AppleSMC keys (incl. `TG0D`, `TG0P`, `PCPG`, `PG0R`) + IOAccelerator telemetry."
+            ),
             "- `NMTrust.kext` + `NMTrustList.kext`: strict AMFI CDHash parity across every staged userspace trust image.",
             "- `NVMTLDriver.bundle`: Native Compute P0-P3 (LDS/atomics/batched indirect, quant GEMV/storage "
             "texture), P3B Native Blit, SPV prewarm index, Native Render G0.5/G1/G2 opt-in wiring (Graphics "
@@ -1936,7 +2015,7 @@ def render_release_notes(
             "- `phx_boot_bringup`, `SSDT-DYTC-50W.aml`, `tools/recovery-rescue.sh`, `install/` scripts.",
         ]
     )
-    if profile == RELEASE_PROFILE_V090:
+    if profile_includes_wave7_gates(profile):
         lines.extend(
             [
                 "",
@@ -1961,6 +2040,36 @@ def render_release_notes(
                 "`compute_metal_e2e` compat-matrix offline probe updates (PR #162).",
                 "- **Live acceptance status:** Wave 7 live hardware acceptance is pending owner "
                 "approval; this release bundle contains no live hardware claims.",
+            ]
+        )
+    if profile == RELEASE_PROFILE_V0120:
+        lines.extend(
+            [
+                "",
+                "## Wave 10-14E (`v0.12.0`) Artifact Inventory",
+                "",
+                "- `NVMTLDriver.bundle` (`6730A68A` / CDHash `0d46e050`): W14-NM2 60-frame sustained "
+                "native render + windowed present (`60/60` native draws, `0` RADV fallbacks, "
+                "`present_native_ok=60/60`), dynamic resize (`30/30` native, `readback_ok=6/6`, "
+                "`surfshare_releases=9/9`), 4-stage Compute->Render->CP-DMA Blit->Present "
+                "`VMIDB_SHARED` TAKEOVER E2E (`bus_takeover_commits=2`, `fallbacks=0`, `t2t=1`), "
+                "content-addressed 256-slot shader ISA pool dedup/reuse, process-exit SurfaceShare "
+                "closure (`surfshare_live_end=0`), G2 20-scene/21-check native render "
+                "(`4096/4096` exact, 17/17 `shadow-diff[g2] mismatched=0`), and fail-closed 4x MSAA "
+                "to RADV (`mask=0x800`).",
+                "- `libnullarc_air_nir.dylib` (`CEFD4E77` / CDHash `c619f884`): Stage 3 AIR->NIR "
+                "Graphics ABI v2 with multi-buffer/scalar/multi-texture layout and Function "
+                "Constants persistent ISA cache; unchanged exact 6 exports / 3 `/usr/lib` deps.",
+                "- `PhxAccel.kext` (`0.3` / `FCEA4C07`): native `IOAccelerator` VRAM / per-process "
+                "`AppUsage` telemetry + `iogpu.wired_limit_mb` (PR #198).",
+                "- `SMCPhxSensor.kext` (`1.2.1` / `C2B91AF3`): 4-byte `flt ` `PCPG`/`PG0R` exact mW "
+                "parity, `TG0D`/`TG0P`/`TG0D/TG0P`, and dual ThinkBook EC fan keys "
+                "(`FNum=2` stable at 0 RPM, PR #200/#201).",
+                "- `PhxCPPC.kext` (`1.0.4` / `ECE7997D`): runtime native ACPI PMF (`VPC0.DYTC` + "
+                "`ALIB 0x0C`) with load-gated `phx-power-tune --watch` and cached `dytc_status` "
+                "(PR #193/#196).",
+                "- **Live acceptance status:** Waves 10-14E live acceptance evidence is recorded in "
+                "`docs/RELEASE-v0.12.0.md`; merge, tag, and publication remain pending owner approval.",
             ]
         )
     lines.extend(
@@ -2771,7 +2880,7 @@ def build_release_bundle(
     pci_info = verify_pci_matches(stage_path, root)
     kext_info = verify_kext_contracts(stage_path)
     video_info = verify_video_bundle(
-        stage_path, strict_default_codecs=(profile == RELEASE_PROFILE_V090)
+        stage_path, strict_default_codecs=profile_includes_wave7_gates(profile)
     )
     acpi_info = verify_acpi_ssdt(stage_path)
     recovery_info = verify_recovery_and_install(stage_path)
@@ -2781,7 +2890,7 @@ def build_release_bundle(
     records_by_rel = {r.rel_path: r for r in records}
     air_nir_info = verify_air_nir_dylib_abi(records_by_rel)
     vcn_info = verify_phxvcnvt_contract(records_by_rel)
-    if profile == RELEASE_PROFILE_V090:
+    if profile_includes_wave7_gates(profile):
         translator_info = verify_translator_dylib_abi(records_by_rel, required=False)
     else:
         translator_info = {
@@ -2818,6 +2927,11 @@ def build_release_bundle(
         "pci_matches": pci_info,
         "smc_keys": source_invariants["smc_keys"],
         "smc_key_count": len(source_invariants["smc_keys"]),
+        "smc_fan_keys": source_invariants.get("smc_fan_keys", []),
+        "smc_fan_key_count": source_invariants.get("smc_fan_key_count", 0),
+        "smc_total_key_count": source_invariants.get(
+            "smc_total_key_count", len(source_invariants["smc_keys"])
+        ),
         "phxfb_bl_gamma": source_invariants["phxfb_bl_gamma"],
         "tessellation_hardened": source_invariants["tessellation_hardened"],
         "native_render_g1_optin": source_invariants["native_render_g1_optin"],
@@ -3082,7 +3196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"  AirNIR ABI:     Graphics ABI v2 ({len(res.verification.get('air_nir_exports', []))} exports, "
             f"{len(res.verification.get('air_nir_system_libs', []))} system libs)"
         )
-        if res.verification.get("release_profile") == RELEASE_PROFILE_V090:
+        if res.verification.get("release_profile") in (RELEASE_PROFILE_V090, RELEASE_PROFILE_V0120):
             tr = res.verification.get("translator_abi") or {}
             print(
                 f"  Profile:        v0.9.0 (Wave 7); translator staged={tr.get('staged')} "
