@@ -617,8 +617,13 @@ static void g1_rt_set_compile_err(const char *fmt, ...)
 
 /* Loader-backed Graphics ABI v2 compile (never invokes the injectable test hook). When allow_g2_air_nir is
  * non-zero, uses the Wave 9A G2 bridge entry point, which admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to
- * NVMTL_AIR_GRAPHICS_COMPILER=nir. Both paths fail closed on any refusal. */
+ * NVMTL_AIR_GRAPHICS_COMPILER=nir. Both paths fail closed on any refusal.
+ * Wave 16 W16-NM3 (Item 266): when function-constant specializations are supplied, forwards them through the
+ * existing `_ex` Graphics ABI v2 entry points; the loader's NVMTL_AIR_COMPILER_FC=1 gate still applies and any
+ * FC refusal falls back fail-closed with zero dlopen on the default path. */
 static int g1_rt_loader_compile(const char *air, uint32_t stage, int allow_textures, int allow_g2_air_nir,
+                                const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                const char *fc_spec_str,
                                 nvmtl_g1_runtime_compiled_shader *out)
 {
     g1_rt_tls_compile_err[0] = '\0';
@@ -638,9 +643,19 @@ static int g1_rt_loader_compile(const char *air, uint32_t stage, int allow_textu
     memset(&res, 0, sizeof res);
     char err[NULLARC_AIR_NIR_DIAG_MAX];
     err[0] = '\0';
-    const int rc = allow_g2_air_nir
-                       ? nvmtl_air_nir_compile_graphics_g2(air, &opts, &res, err, sizeof err)
-                       : nvmtl_air_nir_compile_graphics(air, &opts, &res, err, sizeof err);
+    const int has_fc = (fc_specs != NULL) || (fc_spec_count > 0u) || (fc_spec_str != NULL);
+    int rc;
+    if (has_fc) {
+        rc = allow_g2_air_nir
+                 ? nvmtl_air_nir_compile_graphics_g2_ex(air, &opts, fc_specs, fc_spec_count, fc_spec_str,
+                                                        &res, err, sizeof err)
+                 : nvmtl_air_nir_compile_graphics_ex(air, &opts, fc_specs, fc_spec_count, fc_spec_str,
+                                                     &res, err, sizeof err);
+    } else {
+        rc = allow_g2_air_nir
+                 ? nvmtl_air_nir_compile_graphics_g2(air, &opts, &res, err, sizeof err)
+                 : nvmtl_air_nir_compile_graphics(air, &opts, &res, err, sizeof err);
+    }
     if (rc != NULLARC_AIR_NIR_OK || res.reason != NULLARC_AIR_NIR_GFX_REASON_OK) {
         const char *detail = err[0] ? err : (res.diagnostic[0] ? res.diagnostic : "");
         if (detail[0])
@@ -687,11 +702,13 @@ static int g1_rt_default_compile(const char *air, uint32_t stage, int allow_text
                                  nvmtl_g1_runtime_compiled_shader *out, void *ctx)
 {
     (void)ctx;
-    return g1_rt_loader_compile(air, stage, allow_textures, 0, out);
+    return g1_rt_loader_compile(air, stage, allow_textures, 0, NULL, 0u, NULL, out);
 }
 
 static int g1_rt_compile_impl(const char *air, uint32_t stage, int allow_textures,
                               int allow_g2_air_nir, int use_hook,
+                              const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                              const char *fc_spec_str,
                               nvmtl_g1_runtime_compiled_shader *out)
 {
     g1_rt_tls_compile_err[0] = '\0';
@@ -714,7 +731,8 @@ static int g1_rt_compile_impl(const char *air, uint32_t stage, int allow_texture
         rc = fn ? fn(air, stage, allow_textures, out, ctx)
                 : g1_rt_default_compile(air, stage, allow_textures, out, NULL);
     } else {
-        rc = g1_rt_loader_compile(air, stage, allow_textures, allow_g2_air_nir, out);
+        rc = g1_rt_loader_compile(air, stage, allow_textures, allow_g2_air_nir,
+                                  fc_specs, fc_spec_count, fc_spec_str, out);
     }
     if (rc != 0 || !out->isa || out->isa_bytes == 0u || (out->isa_bytes & 3u) != 0u) {
         if (g1_rt_tls_compile_err[0] == '\0') {
@@ -746,14 +764,40 @@ static int g1_rt_compile_impl(const char *air, uint32_t stage, int allow_texture
 int nvmtl_g1_runtime_compile_graphics_air(const char *air, uint32_t stage, int allow_textures,
                                           nvmtl_g1_runtime_compiled_shader *out)
 {
-    return g1_rt_compile_impl(air, stage, allow_textures, 0, 1, out);
+    return g1_rt_compile_impl(air, stage, allow_textures, 0, 1, NULL, 0u, NULL, out);
 }
 
 int nvmtl_g1_runtime_compile_graphics_air_direct(const char *air, uint32_t stage, int allow_textures,
                                                  int allow_g2_air_nir,
                                                  nvmtl_g1_runtime_compiled_shader *out)
 {
-    return g1_rt_compile_impl(air, stage, allow_textures, allow_g2_air_nir, 0, out);
+    return g1_rt_compile_impl(air, stage, allow_textures, allow_g2_air_nir, 0, NULL, 0u, NULL, out);
+}
+
+/* Wave 16 W16-NM3 (Item 266): additive function-constant forwarding wrapper. Always routes through the direct
+ * Graphics ABI v2 loader (never the injectable test hook). Non-empty FC specs require the loader's
+ * NVMTL_AIR_COMPILER_FC=1 / NVMTL_AIR_COMPILER_PHASE15=1 opt-in; any refusal returns -1 fail-closed. */
+int nvmtl_g1_runtime_compile_graphics_air_fc(const char *air, uint32_t stage, int allow_textures,
+                                             int allow_g2_air_nir,
+                                             const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                             const char *fc_spec_str,
+                                             nvmtl_g1_runtime_compiled_shader *out)
+{
+    if (fc_spec_count > 0u && !fc_specs) {
+        if (out) memset(out, 0, sizeof *out);
+        g1_rt_set_compile_err("function constant specs pointer is null with non-zero count");
+        return -1;
+    }
+    return g1_rt_compile_impl(air, stage, allow_textures, allow_g2_air_nir, 0,
+                              fc_specs, fc_spec_count, fc_spec_str, out);
+}
+
+/* Pure FC opt-in gate mirror: exact "1" in NVMTL_AIR_COMPILER_FC or NVMTL_AIR_COMPILER_PHASE15 only. */
+int nvmtl_g1_runtime_fc_optin_enabled(const char *fc_env, const char *phase15_env)
+{
+    if (fc_env && fc_env[0] == '1' && fc_env[1] == '\0') return 1;
+    if (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\0') return 1;
+    return 0;
 }
 
 /* ---- GFX11 Hardware Invariant Validators ------------------------------------------------------------------------ */

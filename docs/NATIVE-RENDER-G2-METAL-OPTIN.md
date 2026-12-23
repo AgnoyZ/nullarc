@@ -196,3 +196,83 @@ Verified offline results for this change (no live Metal/Vulkan device was opened
 - The probe and all unit tests are standalone offline binaries; none of the offline commands opens a Metal device, submits a GPU command, or touches `/System`, `/Library`, `/Users/Shared`, `NVMTLDriver.bundle`, `NMTrustList.kext`, `nvrm610.conf`, EFI, AuxKC, or NVRAM.
 - `--live --i-understand-live-gpu` is strictly owner-approved hardware acceptance work and must never be run by automated offline CI or offline tasks. On any live failure, stop immediately, keep the driver bundle untouched, and fall back to RADV by unsetting `NVMTL_RENDER_G2` (G1-only), unsetting `NVMTL_RENDER_BACKEND` (full RADV), or setting `NVMTL_NO_NATIVE_RENDER=1` (global kill switch).
 - Build identity invariants are unchanged: `kKextBuild` remains `36`; legacy `src/phxbringup/PhxBringup.cpp` is untouched; `LICENSE`, `LICENSES/`, and `THIRD_PARTY_NOTICES.md` are untouched.
+
+---
+
+## 9. Wave 16 W16-NM3 Additions (Item 266) — Opt-In Interaction, Telemetry, Coherency
+
+Full design and verification notes live in `docs/wave16-nm3-realapp-optin-telemetry.md`.
+
+### 9.1 Exact opt-in environment interaction
+
+Per-app opt-in (`NVMTL_NATIVE_APP_ALLOWLIST=<exact progname>` or `app-profiles.conf` `native_optin=1`)
+fills **only knobs the operator has not set** (`setenv(..., overwrite=0)`):
+
+| Knob | Default filled by opt-in | Notes |
+| --- | --- | --- |
+| `NVMTL_BACKEND` | `native` | Unified native bus |
+| `NVMTL_COMPUTE_BACKEND` | `native` | Native compute (P3) |
+| `NVMTL_COMPUTE_P3` | `1` | Bounded Private buffer VMID-B backing |
+| `NVMTL_COMPUTE_WAVE_SIZE` | `32` | **Wave32 interlock — never override** |
+| `NVMTL_BLIT_BACKEND` | `native` | MEC CP-DMA blit |
+| `NVMTL_RENDER_BACKEND` | `native` | G1/G2 render gate (strict `native` spelling) |
+| `NVMTL_RENDER_ALLOW_PROC` | exact `getprogname()` | Never a wildcard/blanket token |
+| `NVMTL_RENDER_G2` | `1` | G2 3D backend |
+| `NVMTL_RENDER_G2_AIR_NIR` | `1` | G2 AIR -> NIR bridge selection |
+| `NVMTL_AIR_COMPILER` | `nir` | Compute AIR -> NIR selection |
+| `NVMTL_AIR_GRAPHICS_COMPILER` | `nir` | Graphics ABI v2 selection |
+| `NVMTL_RENDER_PRESENT` | `1` | Native present epilogue (window-attached drawables only) |
+| `NVMTL_NATIVE_BUS_TAKEOVER` / `NVMTL_NATIVE_BUS_PRESENT` | `1` | Unified bus takeover/present |
+| `NVMTL_AIR_COMPILER_FC`, `NVMTL_AIR_COMPILER_TEX`, `NVMTL_COMPUTE_P2` | **not set by opt-in** | Stay operator-set until W16-NM1/NM2 FC/TEX/P2 checks are green. `NVMTL_AIR_COMPILER_FC=1` is required for the FC forwarding wrapper / `nvmtl_g2_pipeline_fc_specs()` hand-off. |
+
+Guard precedence (unchanged by Wave 16):
+
+1. `NVMTL_NO_NATIVE_OPTIN=1` (exact `"1"`) kills opt-in unconditionally.
+2. Critical processes (`WindowServer`, `loginwindow`, `CoreDisplay`, `Dock`, `WindowManager`,
+   `SystemUIServer`) are never auto-opted; only `NVMTL_NATIVE_OPTIN_ALLOW_CRITICAL=1` (exact `"1"`)
+   with an explicit exact-name match overrides the guard for documented debugging.
+3. `NVMTL_NO_NATIVE_RENDER=1` / `NVMTL_NO_NATIVE_COMPUTE=1` suppress the whole opt-in application.
+4. An explicit operator environment or `nvrm610.conf` knob always wins over opt-in defaults.
+5. Auto-demotion: `>=2` native transport failures within 30 s (or kernel fail-closed) latches
+   `native_fallback_forced`; every later command buffer stays on RADV, and telemetry reports
+   `native_fallback_forced=1` + `native_transport_failures=<n>`.
+
+### 9.2 Telemetry additions
+
+`NVMTL_TELEMETRY_SUMMARY=1|json` now also emits (when non-zero, appended after the unchanged Wave 14
+keys): `app`, `g2_attempts`, `g2_submits`, `g2_pass_attempts`, `g2_passes_native`, `g2_cb_total`,
+`g2_cb_native`, `g2_compile_rejects`, hit-rate ppm values, the 13 `g2_fallback_*` refusal buckets,
+`g2_cb_mixed_encoder_fallbacks`, `g2_cb_uncommitted_enqueue_fallbacks`,
+`g2_cb_event_overflow_fallbacks`, `g2_coh_radv_boundaries`, `g2_coh_desync_rejects`,
+`multipass_*`, `blit_*`, `air_nir_graphics_unsupported_fallbacks`,
+`air_nir_graphics_compile_failures`, `native_fallback_forced`, `native_transport_failures`.
+
+Commit-time refusal telemetry now propagates the exact capture mask
+(`nvmtl_g2_runtime_capture_ineligible_mask()` / `nvmtl_mp_cb_capture_g2_ineligible_mask()`); the
+former generic `0x10` collapse at the event-overflow, mixed-encoder and multipass sites is gone.
+
+### 9.3 Backing, capture guards & coherency
+
+- Plain non-multisample color textures call `nvmtl_g2_runtime_plan_surface_backing()` and receive a
+  VMID-B `_g2NativeBuf` once the planner (I-2, W16-NM2) returns `is_depth=0` eligible; on
+  `origin/main` the planner still returns ineligible, so the change is inert and fail-closed.
+- `_g2NativeBuf` color attachments and sampled textures are accepted when `pitch*height` fits the
+  allocated plane; `nvmtl_g1_shadow_fill_surface()` emits a `LINEAR_BUFFER` descriptor for them.
+- Fail-closed capture guards: attachment `level`/`slice`/`depthPlane != 0` (`UNSUPPORTED_STATE`), and
+  sampled textures with mip count > 1, array length > 1, sample count > 1, or non-2D type
+  (`UNSUPPORTED_TEXTURE` / G1 `UNSUPPORTED_LAYOUT`).
+- `_g2NativeBuf` (depth/stencil **and** color/sampled) is tracked at RADV boundaries in
+  `NVMTLEventSync.m` + `nvmtl_vk.c`. A dirty B<->A transfer without a RADV alias latches sticky
+  `desync`; native G1/G2/multipass commits refuse fail-closed and count `g2_coh_desync_rejects`.
+  Linear color/sampled B<->A transfer via the RADV image<->buffer path is deferred to Wave 17.
+
+### 9.4 Probes
+
+- `tools/metal_native_realapp_e2e_probe.m --windowed / --plain-rt`: windowed `CAMetalLayer`
+  (runtime class lookup, no QuartzCore link dependency) + sRGB `BGRA8Unorm_sRGB` drawable + plain
+  `MTLStorageModePrivate` RT + private `Depth32Float` depth. Offline `--self-test`,
+  `--validate-source`, `--dry-run` stay `gpu_calls=0`.
+- `tools/metal_realapp_mtkview_probe.m`: minimal MTKView app (private depth + sRGB drawable + 3
+  pipelines / 6 draws per frame).
+- `tools/metal_realapp_scenekit_probe.m`: SceneKit offscreen harness documenting 4x MSAA fail-closed
+  (`0x400` / resolve `0x800`; deferred to Wave 17).

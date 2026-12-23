@@ -30,14 +30,22 @@
  *   - Color-only pipelines render in color-only passes; the depth pipeline renders in a color+depth
  *     pass with an explicit MTLDepthStencilState.
  *   - The color target and the two sampled textures are buffer-backed MTLStorageModeShared linear
- *     textures with 256-byte-aligned rows, matching the other G2 probes' eligible-target convention
- *     (plain [device newTextureWithDescriptor:] color targets have no G2 backing VA and fail closed
- *     with "color attachment VA unaligned").
+ *     textures with 256-byte-aligned rows, matching the other G2 probes' eligible-target convention.
+ *     Wave 16 W16-NM3 adds a plain MTLStorageModePrivate drawable + plain private-RT windowed mode
+ *     (`--windowed` / `--plain-rt`) exercising the new color VMID-B backing planner and sRGB drawables.
  *
  * Strictly offline-first:
  *   --help / --dry-run / --self-test / --validate-source exit 0 WITHOUT calling
  *   MTLCreateSystemDefaultDevice() or any other Metal entry point (gpu_calls=0).
  *   --live requires --i-understand-live-gpu or exits 3 with gpu_calls=0.
+ *
+ * Wave 16 W16-NM3 (Item 266) additions:
+ *   --windowed   live: windowed CAMetalLayer (runtime class lookup, no QuartzCore link dependency),
+ *                sRGB BGRA8Unorm_sRGB drawable, drawable resize sequence, plain private color+depth RT
+ *                with CPU readback verification; dry-run prints the planned windowed matrix.
+ *   --plain-rt   live: single plain MTLStorageModePrivate RT + private D32F depth scene, no drawable.
+ *                Offline: --dry-run prints the plain private-RT plan; --self-test adds sRGB/descriptor
+ *                policy checks (gpu_calls=0).
  *
  * Exit codes: 0 pass/offline, 1 self-test/pixel failure, 2 usage error, 3 live refused, 4 Metal setup failure.
  *
@@ -48,6 +56,8 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <math.h>
 #include <stdint.h>
@@ -104,6 +114,71 @@ static NSString *const kSourceFragmentAlt = @""
 "    float4 b = t1.sample(s1, in.uv);\n"
 "    return a * mix_u.rgba + b * (1.0 - mix_u.rgba);\n"
 "}\n";
+
+/* Wave 16 W16-NM3: plain private-RT / sRGB drawable scene fragment shader (own library, one struct VOut). */
+static NSString *const kSourceFragmentPlainRT = @""
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct VOut { float4 pos [[position]]; float4 color; float2 uv; };\n"
+"struct RtTint { float4 rgba; };\n"
+"fragment float4 plain_rt_fs(VOut in [[stage_in]], constant RtTint &t [[buffer(0)]]) {\n"
+"    return in.color * t.rgba;\n"
+"}\n";
+
+/* ---- Wave 16 W16-NM3 offline windowed / plain-RT policy (pure CPU; gpu_calls=0) ---------------------------------- */
+
+#define RAP_WINDOW_DIM            128u
+#define RAP_WINDOW_MAX_FRAMES     32u
+#define RAP_WINDOW_DRAWABLE_POOL  3u
+/* G2 refusal mask bits mirrored for offline policy checks (nvmtl_native_render_g2_runtime.h). */
+#define RAP_G2_FB_UNSUPPORTED_MSAA   (1ull << 10)   /* 0x400 */
+#define RAP_G2_FB_UNSUPPORTED_RESOLVE (1ull << 11)  /* 0x800 */
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+} rap_window_size;
+
+static const rap_window_size kRapWindowResizeSequence[3] = {
+    { RAP_WINDOW_DIM, RAP_WINDOW_DIM },
+    { RAP_WINDOW_DIM * 2u, RAP_WINDOW_DIM },
+    { RAP_WINDOW_DIM / 2u, RAP_WINDOW_DIM / 2u },
+};
+
+static MTLPixelFormat rap_drawable_pixel_format(int srgb)
+{
+    return srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
+}
+
+/* Linear [0,1] -> sRGB byte (IEC 61966-2-1 transfer). Pure CPU reference for sRGB drawable checks. */
+static double rap_srgb_encode_cpu(double lin)
+{
+    lin = lin < 0.0 ? 0.0 : (lin > 1.0 ? 1.0 : lin);
+    const double s = (lin <= 0.0031308) ? (lin * 12.92) : (1.055 * pow(lin, 1.0 / 2.4) - 0.055);
+    return s < 0.0 ? 0.0 : (s > 1.0 ? 1.0 : s);
+}
+
+/* Plain private RT descriptor contract: 2D BGRA8Unorm, MTLStorageModePrivate, RenderTarget|ShaderRead,
+ * 1 mip, 1 sample. Anything else is refused fail-closed (MSAA 4x -> G2 UNSUPPORTED_MSAA 0x400). */
+static int rap_plain_private_rt_descriptor_valid(MTLPixelFormat fmt, MTLStorageMode storage,
+                                                 MTLTextureUsage usage, NSUInteger mips,
+                                                 NSUInteger samples)
+{
+    if (fmt != MTLPixelFormatBGRA8Unorm) return 0;
+    if (storage != MTLStorageModePrivate) return 0;
+    if ((usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) !=
+        (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead))
+        return 0;
+    if (mips != 1u || samples != 1u) return 0;
+    return 1;
+}
+
+/* G2 fail-closed mask classification for a 4x MSAA drawable/pass (Wave 14C fix #1; deferred to Wave 17). */
+static uint64_t rap_classify_msaa_refusal(uint32_t sample_count, int has_resolve)
+{
+    if (sample_count <= 1u) return 0ull;
+    return has_resolve ? RAP_G2_FB_UNSUPPORTED_RESOLVE : RAP_G2_FB_UNSUPPORTED_MSAA;
+}
 
 /* ---- Scene model ------------------------------------------------------------------------------------------------- */
 
@@ -689,6 +764,29 @@ static int run_self_test(void)
             free(frame);
         }
     }
+    /* Wave 16 W16-NM3: sRGB drawable + plain private-RT policy (pure CPU, gpu_calls=0). */
+    ST_CHECK(rap_drawable_pixel_format(1) == MTLPixelFormatBGRA8Unorm_sRGB, "sRGB drawable format selection");
+    ST_CHECK(rap_drawable_pixel_format(0) == MTLPixelFormatBGRA8Unorm, "linear drawable format selection");
+    ST_CHECK(fabs(rap_srgb_encode_cpu(0.0) - 0.0) < 1e-9 && fabs(rap_srgb_encode_cpu(1.0) - 1.0) < 1e-9,
+             "sRGB transfer endpoints");
+    ST_CHECK(fabs(rap_srgb_encode_cpu(0.5) - 0.7353569830524495) < 1e-6, "sRGB transfer mid-grey 0.5 -> 0.735");
+    ST_CHECK(rap_plain_private_rt_descriptor_valid(MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate,
+                                                   MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, 1u, 1u),
+             "plain private RT descriptor accepted");
+    ST_CHECK(!rap_plain_private_rt_descriptor_valid(MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, 1u, 1u),
+             "shared RT descriptor is not plain-private");
+    ST_CHECK(!rap_plain_private_rt_descriptor_valid(MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate,
+                                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, 2u, 1u),
+             "mipmapped private RT refused");
+    ST_CHECK(!rap_plain_private_rt_descriptor_valid(MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate,
+                                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, 1u, 4u),
+             "4x MSAA private RT refused");
+    ST_CHECK(rap_classify_msaa_refusal(4u, 0) == RAP_G2_FB_UNSUPPORTED_MSAA, "4x MSAA classifies 0x400");
+    ST_CHECK(rap_classify_msaa_refusal(4u, 1) == RAP_G2_FB_UNSUPPORTED_RESOLVE, "4x MSAA resolve classifies 0x800");
+    ST_CHECK(rap_classify_msaa_refusal(1u, 1) == 0ull, "1x MSAA no refusal");
+    ST_CHECK(kRapWindowResizeSequence[0].width == 128u && kRapWindowResizeSequence[1].width == 256u &&
+             kRapWindowResizeSequence[2].width == 64u, "windowed resize sequence");
     printf("metal_native_realapp_e2e_probe: MODE=self-test checks=%d failed=%d gpu_calls=%u\n",
            pass, fail, g_gpu_calls);
     return fail == 0 ? 0 : 1;
@@ -723,6 +821,12 @@ static int run_validate_source(void)
     else { fail++; fprintf(stderr, "source FAIL: fragment shader source\n"); }
     if (validate_source(kSourceFragmentAlt, mt_must, sizeof mt_must / sizeof mt_must[0], NULL, 0u)) pass++;
     else { fail++; fprintf(stderr, "source FAIL: multi-texture fragment shader source\n"); }
+    {
+        const char *prt_must[] = { "#include <metal_stdlib>", "using namespace metal;",
+                                   "fragment float4 plain_rt_fs", "constant RtTint &t [[buffer(0)]]" };
+        if (validate_source(kSourceFragmentPlainRT, prt_must, sizeof prt_must / sizeof prt_must[0], NULL, 0u)) pass++;
+        else { fail++; fprintf(stderr, "source FAIL: plain private-RT fragment shader source\n"); }
+    }
 
     /* Scene table must cover the required real-app feature matrix. */
     int have_multitex = 0, have_scissor = 0, have_viewport = 0, have_blend_color = 0, have_depth = 0;
@@ -745,12 +849,14 @@ static int run_validate_source(void)
                     have_vertex_bytes && have_frag_bytes && have_frames && total_draws >= 14u;
     if (all) pass++; else { fail++; fprintf(stderr, "source FAIL: scene matrix coverage\n"); }
 
+    /* Wave 16 W16-NM3: windowed CAMetalLayer + sRGB drawable + plain private-RT policy token checks are also
+     * enforced by the offline Python probe test; the shader source above is validated here (gpu_calls=0). */
     printf("metal_native_realapp_e2e_probe: MODE=validate-source checks=%d failed=%d scenes=%zu draws=%u gpu_calls=%u\n",
            pass, fail, RAP_SCENE_COUNT, total_draws, g_gpu_calls);
     return fail == 0 ? 0 : 1;
 }
 
-static int run_dry_run(uint32_t frames)
+static int run_dry_run(uint32_t frames, int windowed, int plain_rt)
 {
     printf("metal_native_realapp_e2e_probe: MODE=dry-run gpu_calls=0 frames=%u scenes=%zu\n",
            frames, RAP_SCENE_COUNT);
@@ -762,6 +868,22 @@ static int run_dry_run(uint32_t frames)
                "write_mask=%d vertex_bytes=%d fragment_bytes=%d desc=\"%s\"\n",
                s->name, draws, s->uses_multitex, s->uses_depth, s->uses_blend_color, s->uses_scissor,
                s->uses_viewport, s->uses_write_mask, s->uses_vertex_bytes, s->uses_fragment_bytes, s->desc);
+    }
+    if (windowed) {
+        printf("windowed_plan: layer=CAMetalLayer drawable_format=BGRA8Unorm_sRGB drawable_format_raw=%u "
+               "width=%u height=%u drawable_pool=%u resize_sequence=%ux%u,%ux%u,%ux%u plain_private_rt=1 "
+               "sRGB=1 windowed=1 gpu_calls=0\n",
+               (uint32_t)rap_drawable_pixel_format(1), RAP_WINDOW_DIM, RAP_WINDOW_DIM,
+               RAP_WINDOW_DRAWABLE_POOL,
+               kRapWindowResizeSequence[0].width, kRapWindowResizeSequence[0].height,
+               kRapWindowResizeSequence[1].width, kRapWindowResizeSequence[1].height,
+               kRapWindowResizeSequence[2].width, kRapWindowResizeSequence[2].height);
+    }
+    if (plain_rt) {
+        printf("plain_private_rt_plan: format=BGRA8Unorm storage=MTLStorageModePrivate "
+               "usage=RenderTarget|ShaderRead mips=1 samples=1 depth=Depth32Float depth_storage=Private "
+               "native_backing=g2_color_planner msaa4x_mask=0x%llx gpu_calls=0\n",
+               (unsigned long long)RAP_G2_FB_UNSUPPORTED_MSAA);
     }
     printf("metal_native_realapp_e2e_probe: MODE=dry-run state=skipped gpu_calls=0 telemetry_summary=pending\n");
     return 0;
@@ -1419,23 +1541,248 @@ static int run_live(uint32_t frames)
     }
 }
 
+/* ---- Wave 16 W16-NM3 live windowed CAMetalLayer / plain private-RT path (owner-gated --live only) ------------ */
+
+/* Minimal runtime-lookup protocols for CAMetalLayer so this probe links with Metal + Foundation only (no
+ * QuartzCore link dependency); the class is resolved with NSClassFromString(@"CAMetalLayer") at live time. */
+@protocol RAPMetalDrawable <MTLDrawable>
+@property (readonly) id<MTLTexture> texture;
+@end
+@protocol RAPCAMetalLayer <NSObject>
+- (void)setDevice:(id<MTLDevice>)device;
+- (void)setPixelFormat:(MTLPixelFormat)format;
+- (void)setDrawableSize:(CGSize)size;
+- (void)setFramebufferOnly:(BOOL)framebufferOnly;
+- (void)setMaximumDrawableCount:(NSUInteger)count;
+- (id<RAPMetalDrawable>)nextDrawable;
+@end
+
+static id rap_cametal_layer_new(void)
+{
+    Class cls = NSClassFromString(@"CAMetalLayer");
+    if (!cls) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("layer"));
+}
+
+static int run_live_plain_rt(uint32_t frames, int windowed)
+{
+    @autoreleasepool {
+        g_gpu_calls++;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            fprintf(stderr, "probe: plain_rt Metal setup failed stage=device\n");
+            return 4;
+        }
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) {
+            fprintf(stderr, "probe: plain_rt Metal setup failed stage=command_queue\n");
+            return 4;
+        }
+        NSError *err = nil;
+        id<MTLLibrary> vlib = rap_library(dev, kSourceVertex, "vertex", &err);
+        if (!vlib) return 4;
+        id<MTLLibrary> flib_ui = rap_library(dev, kSourceFragment, "fragment_ui", &err);
+        if (!flib_ui) return 4;
+        id<MTLLibrary> flib_rt = rap_library(dev, kSourceFragmentPlainRT, "fragment_plain_rt", &err);
+        if (!flib_rt) return 4;
+        id<MTLFunction> vs = rap_function(vlib, @"realapp_vs", "vertex");
+        id<MTLFunction> fs_ui = rap_function(flib_ui, @"ui_color_fs", "fragment_ui");
+        id<MTLFunction> fs_rt = rap_function(flib_rt, @"plain_rt_fs", "fragment_plain_rt");
+        if (!vs || !fs_ui || !fs_rt) return 4;
+
+        NSError *perr = nil;
+        id<MTLRenderPipelineState> p_rt = rap_pipeline(
+            dev, vs, fs_ui, "plain_private_rt", MTLBlendOperationAdd,
+            MTLBlendFactorSourceAlpha, MTLBlendFactorOneMinusSourceAlpha,
+            MTLBlendFactorOne, MTLBlendFactorOneMinusSourceAlpha,
+            MTLColorWriteMaskAll, MTLPixelFormatBGRA8Unorm, 1, &perr);
+        if (!p_rt) { fprintf(stderr, "probe: pipeline creation failed tag=plain_private_rt: %s\n", rap_err_desc(perr)); return 4; }
+        id<MTLRenderPipelineState> p_srgb = rap_pipeline(
+            dev, vs, fs_rt, "cametal_srgb_drawable", MTLBlendOperationAdd,
+            MTLBlendFactorOne, MTLBlendFactorZero, MTLBlendFactorOne, MTLBlendFactorZero,
+            MTLColorWriteMaskAll, MTLPixelFormatBGRA8Unorm_sRGB, 0, &perr);
+        if (!p_srgb) { fprintf(stderr, "probe: pipeline creation failed tag=cametal_srgb_drawable: %s\n", rap_err_desc(perr)); return 4; }
+
+        MTLTextureDescriptor *rtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:RAP_WINDOW_DIM
+                                                                                      height:RAP_WINDOW_DIM
+                                                                                   mipmapped:NO];
+        rtd.storageMode = MTLStorageModePrivate;
+        rtd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        rtd.sampleCount = 1;
+        if (!rap_plain_private_rt_descriptor_valid(rtd.pixelFormat, rtd.storageMode, rtd.usage,
+                                                   rtd.mipmapLevelCount, rtd.sampleCount)) {
+            fprintf(stderr, "probe: plain_rt descriptor failed policy validation\n");
+            return 4;
+        }
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:rtd];
+        if (!rt) { fprintf(stderr, "probe: plain_rt Metal setup failed stage=texture[rt]\n"); return 4; }
+        id<MTLTexture> depth = rap_depth_texture(dev, RAP_WINDOW_DIM, RAP_WINDOW_DIM);
+        if (!depth) { fprintf(stderr, "probe: plain_rt Metal setup failed stage=texture[depth]\n"); return 4; }
+        const NSUInteger rb_bpr = 512u; /* 256B-aligned row for a 128 px BGRA8 RT */
+        id<MTLBuffer> rb = [dev newBufferWithLength:rb_bpr * RAP_WINDOW_DIM options:MTLResourceStorageModeShared];
+        if (!rb) { fprintf(stderr, "probe: plain_rt Metal setup failed stage=readback_buffer\n"); return 4; }
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
+        dsd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> ds = [dev newDepthStencilStateWithDescriptor:dsd];
+        if (!ds) { fprintf(stderr, "probe: plain_rt Metal setup failed stage=depth_stencil_state\n"); return 4; }
+
+        id layer = nil;
+        if (windowed) {
+            layer = rap_cametal_layer_new();
+            if (!layer) { fprintf(stderr, "probe: windowed Metal setup failed stage=cametal_layer\n"); return 4; }
+            id<RAPCAMetalLayer> ml = (id<RAPCAMetalLayer>)layer;
+            [ml setDevice:dev];
+            [ml setPixelFormat:rap_drawable_pixel_format(1)];
+            [ml setFramebufferOnly:YES];
+            [ml setMaximumDrawableCount:RAP_WINDOW_DRAWABLE_POOL];
+            [ml setDrawableSize:CGSizeMake((CGFloat)RAP_WINDOW_DIM, (CGFloat)RAP_WINDOW_DIM)];
+        }
+
+        uint8_t *expected = (uint8_t *)calloc(1u, RAP_PIXELS * 4u);
+        uint8_t *got = (uint8_t *)calloc(1u, RAP_PIXELS * 4u);
+        if (!expected || !got) { free(expected); free(got); return 4; }
+        rap_expected_scene(RAP_SCENE_STRAIGHT, expected);
+
+        /* ---- Render the straight-alpha reference scene into the plain PRIVATE color+depth RT, read back ---- */
+        uint32_t draws = 0u;
+        {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            if (!cb) { free(expected); free(got); return 4; }
+            MTLRenderPassDescriptor *rp = rap_color_pass_desc(rt, MTLClearColorMake(0.1, 0.1, 0.1, 1.0));
+            rp.depthAttachment.texture = depth;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.clearDepth = 1.0;
+            rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            if (!enc) { free(expected); free(got); return 4; }
+            const rap_tint white = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+            const MTLViewport full_vp = { 0.0, 0.0, (double)RAP_WINDOW_DIM, (double)RAP_WINDOW_DIM, 0.0, 1.0 };
+            const MTLScissorRect full_sc = { 0u, 0u, RAP_WINDOW_DIM, RAP_WINDOW_DIM };
+            [enc setRenderPipelineState:p_rt];
+            [enc setDepthStencilState:ds];
+            [enc setVertexBytes:kQuadVerts length:sizeof kQuadVerts atIndex:0];
+            [enc setFragmentBytes:&white length:sizeof white atIndex:0];
+            [enc setViewport:full_vp];
+            [enc setScissorRect:full_sc];
+            [enc setCullMode:MTLCullModeNone];
+            rap_xform xf;
+            rap_xf_set(&xf, 0.0f, 0.0f, 1.0f, 1.0f, 0.8f, 0.4f, 0.2f, 0.5f);
+            [enc setVertexBytes:&xf length:sizeof xf atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            draws++;
+            rap_xf_set(&xf, 0.25f, 0.25f, 0.5f, 0.5f, 0.2f, 0.6f, 0.8f, 0.25f);
+            [enc setVertexBytes:&xf length:sizeof xf atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            draws++;
+            [enc endEncoding];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            if (!bl) { free(expected); free(got); return 4; }
+            [bl copyFromTexture:rt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(RAP_WINDOW_DIM, RAP_WINDOW_DIM, 1)
+                       toBuffer:rb destinationOffset:0 destinationBytesPerRow:rb_bpr
+          destinationBytesPerImage:rb_bpr * RAP_WINDOW_DIM];
+            [bl endEncoding];
+            [cb commit];
+            g_gpu_calls++;
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                fprintf(stderr, "probe: plain_rt command buffer error: %s\n", rap_err_desc(cb.error));
+                free(expected); free(got);
+                return 4;
+            }
+            for (uint32_t y = 0u; y < RAP_WINDOW_DIM; y++)
+                memcpy(got + (size_t)y * RAP_WINDOW_DIM * 4u,
+                       (const uint8_t *)rb.contents + (size_t)y * rb_bpr, RAP_WINDOW_DIM * 4u);
+        }
+        rap_verify_result vr;
+        rap_verify_scene(RAP_SCENE_STRAIGHT, got, expected, 1u, &vr);
+        const int plain_ok = (vr.mismatched == 0u) && (vr.checks_pass == vr.checks_total);
+        printf("scene=plain_private_rt status=%s exact=%u within_tol=%u mismatched=%u max_delta=%u draws=%u "
+               "pixel_format=BGRA8Unorm storage=Private mips=1 samples=1 gpu_calls=1\n",
+               plain_ok ? "PASS" : "FAIL", vr.exact, vr.within_tol, vr.mismatched, vr.max_delta, draws);
+
+        /* ---- Windowed CAMetalLayer sRGB drawable loop (resizes across frames, presentDrawable:) ---- */
+        uint32_t presents = 0u;
+        if (windowed) {
+            id<RAPCAMetalLayer> ml = (id<RAPCAMetalLayer>)layer;
+            for (uint32_t f = 0u; f < frames; f++) {
+                const rap_window_size sz = kRapWindowResizeSequence[f % 3u];
+                [ml setDrawableSize:CGSizeMake((CGFloat)sz.width, (CGFloat)sz.height)];
+                id<RAPMetalDrawable> dr = [ml nextDrawable];
+                if (!dr || !dr.texture ||
+                    dr.texture.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) {
+                    fprintf(stderr, "probe: windowed nextDrawable/sRGB drawable failed frame=%u\n", f);
+                    free(expected); free(got);
+                    return 4;
+                }
+                id<MTLCommandBuffer> dcb = [queue commandBuffer];
+                if (!dcb) { free(expected); free(got); return 4; }
+                MTLRenderPassDescriptor *drp = [MTLRenderPassDescriptor renderPassDescriptor];
+                drp.colorAttachments[0].texture = dr.texture;
+                drp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                drp.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.1, 0.1, 1.0);
+                drp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> denc = [dcb renderCommandEncoderWithDescriptor:drp];
+                if (!denc) { free(expected); free(got); return 4; }
+                [denc setRenderPipelineState:p_srgb];
+                [denc setVertexBytes:kQuadVerts length:sizeof kQuadVerts atIndex:0];
+                rap_tint tint;
+                tint.rgba[0] = 0.8f; tint.rgba[1] = 0.4f; tint.rgba[2] = 0.2f; tint.rgba[3] = 1.0f;
+                [denc setFragmentBytes:&tint length:sizeof tint atIndex:0];
+                rap_xform xf;
+                rap_xf_set(&xf, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+                [denc setVertexBytes:&xf length:sizeof xf atIndex:1];
+                const MTLViewport dvp = { 0.0, 0.0, (double)sz.width, (double)sz.height, 0.0, 1.0 };
+                const MTLScissorRect dsc = { 0u, 0u, sz.width, sz.height };
+                [denc setViewport:dvp];
+                [denc setScissorRect:dsc];
+                [denc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                draws++;
+                [denc endEncoding];
+                [dcb presentDrawable:dr];
+                [dcb commit];
+                g_gpu_calls++;
+                [dcb waitUntilCompleted];
+                if (dcb.status == MTLCommandBufferStatusError) {
+                    fprintf(stderr, "probe: windowed frame=%u command buffer error: %s\n", f, rap_err_desc(dcb.error));
+                    free(expected); free(got);
+                    return 4;
+                }
+                presents++;
+            }
+        }
+        const int all_ok = plain_ok;
+        printf("metal_native_realapp_e2e_probe: MODE=live-plain-rt windowed=%d frames=%u presents=%u draws=%u "
+               "gpu_calls=%u state=%s\n",
+               windowed, frames, presents, draws, g_gpu_calls, all_ok ? "done" : "failed");
+        free(expected);
+        free(got);
+        return all_ok ? 0 : 1;
+    }
+}
+
 /* ---- CLI -------------------------------------------------------------------------------------------------------- */
 
 static void usage(const char *argv0)
 {
     fprintf(stderr,
             "usage: %s --dry-run | --self-test | --validate-source | --live --i-understand-live-gpu [--frames N]\n"
+            "            [--windowed] [--plain-rt]\n"
             "  --dry-run           print planned scenes/feature matrix (gpu_calls=0)\n"
             "  --self-test         run CPU reference checks (gpu_calls=0)\n"
             "  --validate-source   validate embedded MSL shader sources + scene matrix (gpu_calls=0)\n"
             "  --live              run Metal scenes (requires --i-understand-live-gpu; never run offline)\n"
+            "  --windowed          live/--dry-run: windowed CAMetalLayer sRGB drawable + plain private-RT mode\n"
+            "  --plain-rt          live/--dry-run: plain MTLStorageModePrivate RT + private D32F depth mode\n"
             "  --frames N          multi-frame loop count for --dry-run/--live (1..%u, default %u)\n",
             argv0, RAP_MAX_FRAMES, RAP_DEFAULT_FRAMES);
 }
 
 int main(int argc, char **argv)
 {
-    int dry = 0, self = 0, vind = 0, live = 0, ack = 0;
+    int dry = 0, self = 0, vind = 0, live = 0, ack = 0, windowed = 0, plain_rt = 0;
     uint32_t frames = RAP_DEFAULT_FRAMES;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dry-run") == 0) dry = 1;
@@ -1443,6 +1790,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--validate-source") == 0) vind = 1;
         else if (strcmp(argv[i], "--live") == 0) live = 1;
         else if (strcmp(argv[i], "--i-understand-live-gpu") == 0) ack = 1;
+        else if (strcmp(argv[i], "--windowed") == 0) windowed = 1;
+        else if (strcmp(argv[i], "--plain-rt") == 0) plain_rt = 1;
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { usage(argv[0]); return 0; }
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             const long v = strtol(argv[++i], NULL, 10);
@@ -1456,11 +1805,12 @@ int main(int argc, char **argv)
             printf("metal_native_realapp_e2e_probe: MODE=live gpu_calls=0 state=refused\n");
             return 3;
         }
+        if (windowed || plain_rt) return run_live_plain_rt(frames, windowed);
         return run_live(frames);
     }
     if (self) return run_self_test();
     if (vind) return run_validate_source();
-    if (dry) return run_dry_run(frames);
+    if (dry) return run_dry_run(frames, windowed, plain_rt);
     usage(argv[0]);
     return 2;
 }

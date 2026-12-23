@@ -127,16 +127,67 @@ static void nvmtl_native_telemetry_collect(nvmtl_native_telemetry_counters *c)
 {
     if (!c) return;
     memset(c, 0, sizeof *c);
+    /* Wave 16 W16-NM3: sanitized exact executable basename only (no path, no PII). */
+    nvmtl_native_telemetry_sanitize_app(getprogname(), c->app, sizeof c->app);
     nvmtl_g2_runtime_stats g2;
     memset(&g2, 0, sizeof g2);
     nvmtl_g2_runtime_stats_get(&g2);
     c->g2_native_draws = g2.g2_draws;
     c->g2_radv_fallbacks = g2.g2_fallbacks;
+    /* Wave 16 W16-NM3: full G2 runtime telemetry + 13-bucket refusal histogram. */
+    c->g2_attempts = g2.g2_attempts;
+    c->g2_submits = g2.g2_submits;
+    c->g2_compile_rejects = g2.g2_compile_rejects;
+    for (uint32_t i = 0u; i < NVMTL_NATIVE_TELEMETRY_G2_REASON_COUNT && i < (uint32_t)NVMTL_G2_FB_REASON_COUNT; i++)
+        c->g2_fallback_hist[i] = g2.fallback_reason_hist[i];
+    nvmtl_native_telemetry_cb_stats cb;
+    nvmtl_native_telemetry_cb_stats_get(&cb);
+    c->g2_cb_total = cb.g2_cb_total;
+    c->g2_cb_native = cb.g2_cb_native;
+    c->g2_pass_attempts = cb.g2_pass_attempts;
+    c->g2_passes_native = cb.g2_passes_native;
+    c->g2_cb_mixed_encoder_fallbacks = cb.g2_cb_mixed_encoder_fallbacks;
+    c->g2_cb_uncommitted_enqueue_fallbacks = cb.g2_cb_uncommitted_enqueue_fallbacks;
+    c->g2_cb_event_overflow_fallbacks = cb.g2_cb_event_overflow_fallbacks;
+    {
+        uint64_t coh_b = 0ull, coh_r = 0ull;
+        nvmtl_vk_native_coh_stats(&coh_b, &coh_r);
+        c->g2_coh_radv_boundaries = coh_b;
+        c->g2_coh_desync_rejects = coh_r;
+        uint64_t tf = 0ull;
+        int forced = 0;
+        nvmtl_vk_native_resilience_stats(&tf, &forced);
+        c->native_transport_failures = tf;
+        c->native_fallback_forced = forced ? 1ull : 0ull;
+    }
+    nvmtl_mp_stats mp;
+    memset(&mp, 0, sizeof mp);
+    nvmtl_mp_stats_get(&mp);
+    c->multipass_attempts = mp.multipass_attempts;
+    c->multipass_submits = mp.multipass_submits;
+    c->multipass_fallbacks = mp.multipass_fallbacks;
+    c->multipass_passes_emitted = mp.multipass_passes_emitted;
+    c->multipass_transitions_emitted = mp.multipass_transitions_emitted;
+    c->multipass_rt_to_tex_edges = mp.multipass_rt_to_tex_edges;
+    NVMTLNativeBlitStats blit;
+    memset(&blit, 0, sizeof blit);
+    nvmtl_vk_native_blit_stats(&blit);
+    c->blit_native_ok = blit.blits_native_ok;
+    c->blit_native_fallbacks = blit.blits_native_fallback;
+    c->blit_native_cb_submitted = blit.blits_native_cb_submitted;
+    c->blit_native_bytes = blit.blits_native_bytes;
+    c->blit_copy_buf = blit.blits_native_copy_buf;
+    c->blit_fill_buf = blit.blits_native_fill_buf;
+    c->blit_buf_to_tex = blit.blits_native_buf_to_tex;
+    c->blit_tex_to_buf = blit.blits_native_tex_to_buf;
+    c->blit_tex_to_tex = blit.blits_native_tex_to_tex;
     nvmtl_air_nir_telemetry an;
     memset(&an, 0, sizeof an);
     nvmtl_air_nir_telemetry_get(&an);
     c->air_nir_compute_hits = an.hits;
     c->air_nir_graphics_hits = an.graphics_hits;
+    c->air_nir_graphics_unsupported_fallbacks = an.graphics_unsupported_fallbacks;
+    c->air_nir_graphics_compile_failures = an.graphics_compile_failures;
     nvmtl_native_bus_objc_telemetry bt;
     memset(&bt, 0, sizeof bt);
     nvmtl_native_bus_objc_get_telemetry(&bt);
@@ -174,7 +225,7 @@ void nvmtl_native_telemetry_emit_now(const char *tag)
     }
     nvmtl_native_telemetry_counters c;
     nvmtl_native_telemetry_collect(&c);
-    char line[1024];
+    char line[4096];
     if (nvmtl_native_telemetry_format(mode, &c, tag, line, sizeof line) == 0u) return;
     fprintf(stderr, "%s\n", line);
     fflush(stderr);
@@ -2314,6 +2365,47 @@ int nvmtl_function_air_nir_compile_graphics(NVMTLFunction *fn, uint32_t stage,
                                              out, err, err_len);
 }
 
+/* Wave 16 W16-NM3 (Item 266): I-1 FC specialization hand-off for the opt-in G2 pipeline capture. The loader
+ * owns the NVMTL_AIR_COMPILER_FC=1 / NVMTL_AIR_COMPILER_PHASE15=1 gate (fail-closed when unset). When active,
+ * the linked VS/PS function's retained nullarc_air_nir_fc_spec_t table and canonical spec string are returned
+ * without copying; the additive nvmtl_g2_runtime_pipeline capture fields (I-1, owned by W16-NM2) consume them. */
+int nvmtl_g2_pipeline_fc_specs(NVMTLRenderPipelineState *p, int is_fragment,
+                               const nullarc_air_nir_fc_spec_t **specs_out, uint32_t *count_out,
+                               const char **spec_str_out)
+{
+    if (specs_out) *specs_out = NULL;
+    if (count_out) *count_out = 0u;
+    if (spec_str_out) *spec_str_out = NULL;
+    if (!p) return 0;
+    if (!nvmtl_g1_runtime_fc_optin_enabled(getenv(NVMTL_AIR_NIR_ENV_FC),
+                                           getenv(NVMTL_AIR_NIR_ENV_PHASE15)))
+        return 0;
+    NVMTLFunction *fn = nil;
+    if (is_fragment) {
+        fn = p->_linkedFrag;
+        if (!fn && [p->_descriptor.fragmentFunction isKindOfClass:[NVMTLFunction class]])
+            fn = (NVMTLFunction *)p->_descriptor.fragmentFunction;
+    } else {
+        fn = p->_linkedVert;
+        if (!fn && [p->_descriptor.vertexFunction isKindOfClass:[NVMTLFunction class]])
+            fn = (NVMTLFunction *)p->_descriptor.vertexFunction;
+    }
+    if (!fn) return 0;
+    const nullarc_air_nir_fc_spec_t *specs = NULL;
+    uint32_t nspecs = 0u;
+    if (fn->_airFcSpecs.length &&
+        (fn->_airFcSpecs.length % sizeof(nullarc_air_nir_fc_spec_t)) == 0u) {
+        specs = (const nullarc_air_nir_fc_spec_t *)fn->_airFcSpecs.bytes;
+        nspecs = (uint32_t)(fn->_airFcSpecs.length / sizeof(nullarc_air_nir_fc_spec_t));
+    }
+    const char *str = fn->_airFcSpecStr.length ? fn->_airFcSpecStr.UTF8String : NULL;
+    if (!specs && !str) return 0;
+    if (specs_out) *specs_out = specs;
+    if (count_out) *count_out = nspecs;
+    if (spec_str_out) *spec_str_out = str;
+    return 1;
+}
+
 static MTLDataType nvmtl_datatype_for_air_name(NSString *t);
 @implementation NVMTLType
 - (MTLDataType)dataType { return _dataType; }
@@ -3322,6 +3414,15 @@ static void nvmtl_g1_shadow_fill_surface(NVMTLTexture *t,
         if (root->_backBuf->_nativeBuf) {
             out->vmid_b_va = nvmtl_vk_native_buf_va(root->_backBuf->_nativeBuf) + (uint64_t)root->_backOff;
         }
+    } else if (root->_g2NativeBuf && root->_g2NativeSize > 0ull && root->_g2NativePitch > 0u) {
+        /* Wave 16 W16-NM3: plain color/sampled texture with a coherent linear VMID-B backing (planner I-2).
+         * Emit the same LINEAR_BUFFER descriptor as the buffer-backed path so the T# encoder samples it.
+         * Depth/stencil planes have _g2NativePitch == 0 and never take this branch. */
+        out->tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+        out->row_pitch_bytes = root->_g2NativePitch;
+        out->alloc_bytes = root->_g2NativeSize;
+        out->vmid_b_va = nvmtl_vk_native_buf_va(root->_g2NativeBuf);
+        out->vmid_a_va = 0ull;
     } else {
         out->tiling = NVMTL_G1_TILING_OPTIMAL_TILED;
         const uint32_t bpp = nvmtl_g1_format_bpp(out->format);
@@ -3582,7 +3683,13 @@ static void nvmtl_g2_fill_color_att(NVMTLTexture *t,
         if (span == 0ull || span > rem) span = rem;
         out->vmid_a_bytes = span;
     } else if (t->_g2NativeBuf && t->_g2NativeSize > 0ull && t->_g2NativePitch > 0u) {
+        /* Wave 16 W16-NM3: plain color attachment with a coherent linear VMID-B backing allocated by the
+         * I-2 color surface planner (non-multisample 2D color formats). Fail closed unless pitch*height fits
+         * inside the allocated VMID-B plane. */
+        const uint64_t span = (uint64_t)t->_g2NativePitch * (uint64_t)out->height;
+        if (span == 0ull || span > t->_g2NativeSize) return;
         const uint64_t nbva = nvmtl_vk_native_buf_va(t->_g2NativeBuf);
+        if (nbva == 0ull) return;
         out->native_buf = t->_g2NativeBuf;
         out->native_buf_va = nbva;
         out->native_buf_size = t->_g2NativeSize;
@@ -3689,6 +3796,13 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
                                                                (uint32_t)g2rt->_plane);
             }
             nvmtl_g2_fill_color_att(g2t, ca, &g2ca);
+            /* Wave 16 W16-NM3: fail closed on any non-zero attachment subresource (render-to-mip/slice/plane is
+             * not modeled by G2 yet — never silently target mip 0 / slice 0). */
+            if (!nvmtl_g2_attachment_subresource_supported((uint32_t)ca.level, (uint32_t)ca.slice,
+                                                           (uint32_t)ca.depthPlane)) {
+                nvmtl_g2_runtime_capture_note_ineligible(cap, NVMTL_G2_FB_UNSUPPORTED_STATE);
+                g2ca.gpu_va = 0ull;
+            }
             if (i == 0u && nvmtl_g1_shadow_diff_enabled() && e->_cb)
                 e->_cb->_nativeRenderDiffColor0 = g2t;
         } else {
@@ -3745,6 +3859,17 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
             nvmtl_g2_fill_depth_plane((NVMTLTexture *)st, &da.stencil_gpu_va, &da.stencil_vmid_a_va,
                                       &da.stencil_vmid_a_bytes, &da.stencil_native_buf,
                                       &da.stencil_native_buf_va, &da.stencil_native_buf_size);
+        }
+        /* Wave 16 W16-NM3: fail closed on non-zero depth/stencil attachment level/slice/depthPlane. */
+        if ((dt && !nvmtl_g2_attachment_subresource_supported((uint32_t)d.depthAttachment.level,
+                                                              (uint32_t)d.depthAttachment.slice,
+                                                              (uint32_t)d.depthAttachment.depthPlane)) ||
+            (st && !nvmtl_g2_attachment_subresource_supported((uint32_t)d.stencilAttachment.level,
+                                                              (uint32_t)d.stencilAttachment.slice,
+                                                              (uint32_t)d.stencilAttachment.depthPlane))) {
+            nvmtl_g2_runtime_capture_note_ineligible(cap, NVMTL_G2_FB_UNSUPPORTED_STATE);
+            da.z_gpu_va = 0ull;
+            da.stencil_gpu_va = 0ull;
         }
         nvmtl_g2_runtime_capture_set_depth_attachment(cap, &da);
     }
@@ -4667,7 +4792,15 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         }
         nvmtl_g1_surface_desc gsurf;
         nvmtl_g1_shadow_fill_surface(nt, 0u, 0u, 0, &gsurf);
+        /* Wave 16 W16-NM3: sampled T# encoding models only 1-mip, non-array, 1x 2D textures. */
+        if (!nvmtl_g2_sampled_texture_supported((uint32_t)[nt textureType], (uint32_t)[nt mipmapLevelCount],
+                                                (uint32_t)[nt arrayLength], (uint32_t)[nt sampleCount]))
+            nvmtl_g1_runtime_capture_note_ineligible(_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
         nvmtl_g1_runtime_capture_set_frag_texture(_g1Cap, (uint32_t)i, &gsurf);
+        if (fRoot && fRoot->_g2NativeBuf)
+            nvmtl_g1_runtime_capture_add_native_buf(_g1Cap, fRoot->_g2NativeBuf,
+                                                    nvmtl_vk_native_buf_va(fRoot->_g2NativeBuf),
+                                                    fRoot->_g2NativeSize);
     }
     if (_g2Cap) {
         NVMTLTexture *fRoot = (nt && nt->_parent) ? nt->_parent : nt;
@@ -4679,12 +4812,21 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         }
         nvmtl_g1_surface_desc gsurf;
         nvmtl_g1_shadow_fill_surface(nt, 0u, 0u, 0, &gsurf);
+        /* Wave 16 W16-NM3: fail closed on mipmapped / arrayed / multisampled / non-2D sampled textures. */
+        if (!nvmtl_g2_sampled_texture_supported((uint32_t)[nt textureType], (uint32_t)[nt mipmapLevelCount],
+                                                (uint32_t)[nt arrayLength], (uint32_t)[nt sampleCount]))
+            nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);
         nvmtl_g2_runtime_capture_set_frag_texture(_g2Cap, (uint32_t)i, &gsurf);
         if (fRoot && fRoot->_backBuf && fRoot->_backBuf->_nativeBuf) {
             nvmtl_g2_runtime_capture_add_native_buf(_g2Cap,
                                                     fRoot->_backBuf->_nativeBuf,
                                                     nvmtl_vk_native_buf_va(fRoot->_backBuf->_nativeBuf),
                                                     (uint64_t)fRoot->_backBuf->_b.size);
+        }
+        if (fRoot && fRoot->_g2NativeBuf) {
+            nvmtl_g2_runtime_capture_add_native_buf(_g2Cap, fRoot->_g2NativeBuf,
+                                                    nvmtl_vk_native_buf_va(fRoot->_g2NativeBuf),
+                                                    fRoot->_g2NativeSize);
         }
     }
 }
@@ -9644,10 +9786,17 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
         }
         if (_nativeRenderG2) {
             nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_GATE_OFF);
+            nvmtl_native_telemetry_note_g2_cb(0);
+            nvmtl_native_telemetry_note_g2_passes(1ull, 0ull);
             nvmtl_g2_runtime_capture_destroy(_nativeRenderG2);
             _nativeRenderG2 = NULL;
         }
         if (_nativeRenderMP) {
+            if (nvmtl_mp_cb_capture_has_g2_pass(_nativeRenderMP)) {
+                nvmtl_native_telemetry_note_g2_cb(0);
+                nvmtl_native_telemetry_note_g2_passes(
+                    (uint64_t)nvmtl_mp_cb_capture_g2_pass_count(_nativeRenderMP), 0ull);
+            }
             nvmtl_mp_note_refusal(NVMTL_MP_FB_GATE_OFF);
             nvmtl_mp_cb_capture_destroy(_nativeRenderMP);
             _nativeRenderMP = NULL;
@@ -9679,6 +9828,12 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     NVMTLTexture *diffColor0 = _nativeRenderDiffColor0;
     _nativeRenderDiffColor0 = nil;
     const BOOL shadow_diff_on = nvmtl_g1_shadow_diff_enabled() != 0;
+    /* Wave 16 W16-NM3 (Item 266): snapshot CB composition before blit/compute records are consumed so the
+     * CB-level mixed-encoder / uncommitted-enqueue fallback telemetry is exact. */
+    const BOOL cb_had_blit_rec = (brec != NULL);
+    const BOOL cb_had_compute_rec = (rec != NULL);
+    const uint32_t cb_mp_g2_passes = mpcap ? nvmtl_mp_cb_capture_g2_pass_count(mpcap) : 0u;
+    const BOOL cb_mp_has_g2 = (mpcap != NULL) && nvmtl_mp_cb_capture_has_g2_pass(mpcap) ? YES : NO;
 
     /* Preserve strict Metal FIFO order on this MTLCommandQueue across RADV -> Native transitions:
      * if any earlier committed RADV command buffer on the same queue has not yet finished (and
@@ -9861,7 +10016,11 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                 int g2wsat = 0, g2ovf = 0;
                 nvmtl_cb_collect_g2_events(self, &g2w, &g2wv, &g2wsat, &g2s, &g2sv, &g2ovf);
                 if (g2ovf) {
-                    nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+                    /* Wave 16 W16-NM3: distinct CB-level event-overflow counter; preserve the capture's exact
+                     * refusal mask in the 13-bucket histogram instead of a generic state collapse. */
+                    const uint64_t g2_cm = nvmtl_g2_runtime_capture_ineligible_mask(g2cap);
+                    nvmtl_native_telemetry_note_g2_cb_fallback(NVMTL_TELEMETRY_CB_FB_EVENT_OVERFLOW);
+                    nvmtl_g2_runtime_note_attempt_refusal(g2_cm ? g2_cm : NVMTL_G2_FB_UNSUPPORTED_STATE);
                 } else {
                     void *user = (__bridge_retained void *)self;
                     const int rc = nvmtl_vk_native_render_g2_commit_ex(g2cap, (__bridge void *)g2w, g2wv, g2wsat,
@@ -9877,10 +10036,22 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                 }
             }
         } else {
-            const uint64_t why = (!g2cap) ? NVMTL_G2_FB_NULL_OR_MALFORMED : NVMTL_G2_FB_UNSUPPORTED_STATE;
+            /* Wave 16 W16-NM3: propagate the capture's exact refusal mask (encode-time or capture-level) and
+             * record the distinct CB-level mixed-encoder / uncommitted-enqueue reason. */
+            const uint64_t g2_cm = g2cap ? nvmtl_g2_runtime_capture_ineligible_mask(g2cap) : NVMTL_G2_FB_NONE;
+            const uint32_t g2_cbr = nvmtl_native_g2_cb_fallback_reasons(
+                1, (int)_nEnc, _nativeBlitUsed ? 1 : 0, cb_had_blit_rec ? 1 : 0,
+                cb_had_compute_rec ? 1 : 0, blocked_by_uncommitted_enqueued ? 1 : 0, 0);
+            if (g2_cbr) nvmtl_native_telemetry_note_g2_cb_fallback(g2_cbr);
+            const uint64_t why = (!g2cap) ? NVMTL_G2_FB_NULL_OR_MALFORMED
+                                          : (g2_cm ? g2_cm : NVMTL_G2_FB_UNSUPPORTED_STATE);
             nvmtl_g2_runtime_note_attempt_refusal(why);
         }
+        nvmtl_native_telemetry_note_g2_cb(render_g2_submitted ? 1 : 0);
+        nvmtl_native_telemetry_note_g2_passes(1ull, render_g2_submitted ? 1ull : 0ull);
     } else if (g2_on && g2_used && !render_g2_submitted && !mp_candidate) {
+        nvmtl_native_telemetry_note_g2_cb(0);
+        nvmtl_native_telemetry_note_g2_passes(1ull, 0ull);
         nvmtl_g2_runtime_note_attempt_refusal(g2cap ? NVMTL_G2_FB_UNSUPPORTED_STATE : NVMTL_G2_FB_NULL_OR_MALFORMED);
     }
     BOOL mp_submitted = NO;
@@ -9928,12 +10099,30 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                                                 : NVMTL_MP_FB_NULL_OR_MALFORMED);
         }
         /* Whole-CB fail-closed telemetry: a refused multi-pass sequence counts exactly one G2 (and/or G1)
-         * RADV fallback so g2_radv_fallbacks reflects the refusal without per-pass double counting. */
+         * RADV fallback so g2_radv_fallbacks reflects the refusal without per-pass double counting.
+         * Wave 16 W16-NM3: propagate the exact captured G2 refusal mask (OR across captured G2 passes) and
+         * count CB-level mixed-encoder refusals instead of collapsing everything to 0x10. */
         if (mp_attempted && !mp_submitted && !submitted_native) {
-            if (nvmtl_mp_cb_capture_has_g2_pass(mpcap))
-                nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+            if (nvmtl_mp_cb_capture_has_g2_pass(mpcap)) {
+                const uint64_t g2_cm = nvmtl_mp_cb_capture_g2_ineligible_mask(mpcap);
+                nvmtl_g2_runtime_note_attempt_refusal(g2_cm ? g2_cm : NVMTL_G2_FB_UNSUPPORTED_STATE);
+            }
             if (nvmtl_mp_cb_capture_has_g1_pass(mpcap))
                 nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+        }
+        if (cb_mp_has_g2) {
+            if (mp_candidate) {
+                nvmtl_native_telemetry_note_g2_cb(mp_submitted ? 1 : 0);
+                nvmtl_native_telemetry_note_g2_passes((uint64_t)cb_mp_g2_passes,
+                                                     mp_submitted ? (uint64_t)cb_mp_g2_passes : 0ull);
+            } else {
+                const uint32_t g2_cbr = nvmtl_native_g2_cb_fallback_reasons(
+                    1, (int)_nEnc, _nativeBlitUsed ? 1 : 0, cb_had_blit_rec ? 1 : 0,
+                    cb_had_compute_rec ? 1 : 0, blocked_by_uncommitted_enqueued ? 1 : 0, 0);
+                if (g2_cbr) nvmtl_native_telemetry_note_g2_cb_fallback(g2_cbr);
+                nvmtl_native_telemetry_note_g2_cb(0);
+                nvmtl_native_telemetry_note_g2_passes((uint64_t)cb_mp_g2_passes, 0ull);
+            }
         }
         nvmtl_mp_cb_capture_destroy(mpcap);
     }
