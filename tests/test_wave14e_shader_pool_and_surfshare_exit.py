@@ -8,8 +8,8 @@ Pins:
      - content-addressed dedup/reuse (64-bit hash + dword length + exact memcmp)
        returns the existing aligned GPU VA with 0 new BO allocations / 0 new slots;
      - dedup runs before the capacity check, so a full pool still serves held ISAs;
-     - NVMTL_NATIVE_ASYNC_MAX_SHADERS raised 64 -> 256 while truly distinct ISAs
-       past capacity still fail closed cleanly;
+     - NVMTL_NATIVE_ASYNC_MAX_SHADERS raised 64 -> 256 -> 1024 (Wave 16 W16-NM2) while
+       truly distinct ISAs past capacity fail closed cleanly (or evict an idle LRU shader);
      - owned ISA copies are freed on close.
   2. Process-exit SurfaceShare release closure:
      - nvmtl_surf_share_release_all_for_exit() releases every live binding of the
@@ -65,7 +65,7 @@ def clean_env(extra=None):
 class Wave14EShaderPoolContractTests(unittest.TestCase):
     def test_async_header_pool_and_stats(self) -> None:
         h = read("src/nmplugin/nvmtl_native_async.h")
-        self.assertIn("#define NVMTL_NATIVE_ASYNC_MAX_SHADERS    256u", h)
+        self.assertIn("#define NVMTL_NATIVE_ASYNC_MAX_SHADERS    1024u", h)
         self.assertIn("content-addressed", h)
         self.assertIn("uint64_t shaders_registered;", h)
         self.assertIn("uint64_t shader_reuse_hits;", h)

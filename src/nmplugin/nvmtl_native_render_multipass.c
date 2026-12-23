@@ -502,6 +502,38 @@ int nvmtl_mp_cb_capture_has_g1_pass(const nvmtl_mp_cb_capture *cb)
     return cb ? cb->has_g1 : 0;
 }
 
+uint32_t nvmtl_mp_cb_capture_g2_pass_count(const nvmtl_mp_cb_capture *cb)
+{
+    if (!cb) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < cb->pass_count; i++)
+        if (cb->passes[i].kind == NVMTL_MP_PASS_G2) n++;
+    return n;
+}
+
+uint32_t nvmtl_mp_cb_capture_g1_pass_count(const nvmtl_mp_cb_capture *cb)
+{
+    if (!cb) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < cb->pass_count; i++)
+        if (cb->passes[i].kind == NVMTL_MP_PASS_G1) n++;
+    return n;
+}
+
+uint64_t nvmtl_mp_cb_capture_g2_ineligible_mask(const nvmtl_mp_cb_capture *cb)
+{
+    if (!cb) return NVMTL_G2_FB_NONE;
+    uint64_t m = NVMTL_G2_FB_NONE;
+    for (uint32_t i = 0u; i < cb->pass_count; i++) {
+        if (cb->passes[i].kind != NVMTL_MP_PASS_G2 || !cb->passes[i].g2) continue;
+        /* Wave 16 integration (Item 266): OR the exact capture-level mask with W16-NM2 I-3's encode-time
+         * last_fail_mask() so a pass that fails during G2 encode keeps its precise refusal bucket. */
+        m |= nvmtl_g2_runtime_capture_ineligible_mask(cb->passes[i].g2);
+        m |= (uint64_t)nvmtl_g2_runtime_last_fail_mask(cb->passes[i].g2);
+    }
+    return m;
+}
+
 uint32_t nvmtl_mp_cb_capture_native_buf_count(const nvmtl_mp_cb_capture *cb)
 {
     return cb ? cb->n_native_bufs : 0u;
@@ -1313,6 +1345,9 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
 
     if (!cb || !io || !res_out || !io->submit_ib)
         return mp_fail(res_out, NVMTL_MP_FB_NULL_OR_MALFORMED, "null capture, io, result, or submit_ib");
+    /* Wave 16 integration (Item 266): clear any stale thread-local G2 refusal mask before encoding passes so
+     * nvmtl_mp_cb_capture_g2_ineligible_mask() only observes masks recorded by this multipass attempt. */
+    nvmtl_g2_runtime_reset_last_fail_mask();
 
     /* 1. Strict default-OFF opt-in gates: G1 always required; G2 additionally required if any G2 pass exists. */
     if (!nvmtl_g1_runtime_enabled())

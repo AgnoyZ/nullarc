@@ -65,7 +65,9 @@ extern "C" {
 #endif
 
 #define NVMTL_NATIVE_ASYNC_DEPTH          16u
-#define NVMTL_NATIVE_ASYNC_IB_DWORDS      16384u   /* 64 KiB per slot */
+/* Wave 16 W16-NM2: 32768 dwords (128 KiB per slot) aligned with NVMTL_G2_RUNTIME_MAX_IB_DWORDS so large
+ * native G2 passes (up to 256 draws / MRT4 / multi-clear) never fail late with IO_OR_SUBMIT. */
+#define NVMTL_NATIVE_ASYNC_IB_DWORDS      32768u   /* 128 KiB per slot */
 #define NVMTL_NATIVE_ASYNC_TABLE_SLOTS    NVMTL_PM4_BATCH_MAX_DISPATCHES  /* 256 tables per slot BO */
 /* One table slot is sized for both the full 32-binding Set-0 storage-buffer band (512 B) and P2 mixed
  * buffer + 2D linear texture (T#, 32 B) + sampler (S#, 16 B) tables up to 1024 B (256 slots * 1 KiB = 256 KiB
@@ -75,9 +77,11 @@ extern "C" {
 #define NVMTL_NATIVE_ASYNC_MAX_DISPATCHES NVMTL_PM4_BATCH_MAX_DISPATCHES
 /* Wave 14E (Item 259): distinct shader ISA pool. Registration is content-addressed: an identical ISA returns the
  * existing aligned GPU VA without allocating a BO or consuming a slot, so a steady-state renderer that registers
- * VS+PS every pass uses 2 slots total. 256 distinct ISAs give real multi-shader apps generous headroom while the
- * pool still fails closed cleanly when truly exhausted. */
-#define NVMTL_NATIVE_ASYNC_MAX_SHADERS    256u
+ * VS+PS every pass uses 2 slots total. Wave 16 W16-NM2 raises the pool 256 -> 1024 entries and adds bounded LRU
+ * eviction: when the pool is full, the least-recently-used shader that has been retired from every in-flight IB
+ * (and was registered before the latest submitted IB epoch) is freed and recycled; a shader still referenced by
+ * any queued/submitted slot is never freed, and exhaustion with no evictable candidate fails closed cleanly. */
+#define NVMTL_NATIVE_ASYNC_MAX_SHADERS    1024u
 #define NVMTL_NATIVE_ASYNC_WAIT_FOREVER   UINT64_MAX
 
 /* Return codes beyond nvmtl_pm4_status: -2 is a wait timeout, -1 a bad argument / unopened runtime. */
@@ -329,6 +333,7 @@ typedef struct {
     uint64_t p3_uav_coherency_flushes; /* P3: post-UAV-store CS_PARTIAL_FLUSH + ACQUIRE_MEM flushes emitted */
     uint64_t shaders_registered;    /* Wave 14E: distinct shader ISAs that allocated a BO + slot */
     uint64_t shader_reuse_hits;     /* Wave 14E: identical-ISA registrations served from the existing slot */
+    uint64_t shaders_evicted;       /* Wave 16 W16-NM2: idle LRU shaders evicted to admit a new ISA */
 } nvmtl_native_async_stats;
 
 typedef struct nvmtl_native_async nvmtl_native_async;
@@ -345,9 +350,10 @@ int nvmtl_native_async_open(nvmtl_native_async **out, nvmtl_pm4_transport t, nvm
 void nvmtl_native_async_close(nvmtl_native_async *rt);
 
 /* Upload one compiled shader's ISA into a VMID B BO and return its 256-byte-aligned GPU address. The BO lives
- * until close. Refuses an ISA that is empty or whose last non-padding dword is not s_endpgm; trailing GFX11
- * s_code_end / s_nop 0 (0xBF9F0000) instruction-prefetch padding after s_endpgm is accepted and uploaded intact
- * with the rest of the ISA (never truncated; the G0/G2 reference clear shaders end in s_endpgm + 5x 0xBF9F0000).
+ * until close or until it is evicted as an idle LRU entry (never while referenced by an in-flight IB). Refuses an
+ * ISA that is empty or whose last non-padding dword is not s_endpgm; trailing GFX11 s_code_end / s_nop 0
+ * (0xBF9F0000) instruction-prefetch padding after s_endpgm is accepted and uploaded intact with the rest of the
+ * ISA (never truncated; the G0/G2 reference clear shaders end in s_endpgm + 5x 0xBF9F0000).
  * Registration is content-addressed: an identical ISA (same dword length and exact bytes) returns the
  * already-registered aligned GPU VA without a new BO allocation or pool slot, even when the pool is full.
  * Returns 0 on success, -1 on refusal. */

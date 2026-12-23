@@ -400,11 +400,47 @@ nvmtl_g1_exec_status nvmtl_g1_exec_compute_tmpring_size(uint32_t scratch_bytes_p
                                                         uint32_t *tmpring_out);
 
 /* Map a G1 pixel format + surface descriptor into a P2 GFX11 2D linear T# (8 dwords) using
- * nvmtl_pm4_write_gfx11_tex2d_linear(), with A8Unorm swizzle fixup (0,0,0,X) and BGR10A2Unorm support. */
+ * nvmtl_pm4_write_gfx11_tex2d_linear(), with A8Unorm swizzle fixup (0,0,0,X) and BGR10A2Unorm support.
+ *
+ * Wave 16 W16-NM2 fail-closed metadata contract: the input surface metadata is strictly validated BEFORE
+ * any descriptor is written. Supported shapes are exactly:
+ *   - NVMTL_G1_TEX_2D        with array_length 0/1 (SW_LINEAR 2D, 1 mip, 1 sample)
+ *   - NVMTL_G1_TEX_2D_ARRAY  with array_length 1..8192 (SQ_RSRC_IMG_2D_ARRAY, DEPTH=layers-1,
+ *                            canonical linear row pitch = align(width*bpp, 256))
+ * Any mip_count > 1, sample_count > 1, unsupported tex_type (2D_MS/3D/CUBE/1D), array_length > 1 on a
+ * non-array type, or array_length 0 / > 8192 on an array type fails closed (NVMTL_G1_EXEC_ERR_TEX_DESC)
+ * without touching out_t. */
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *surf, uint32_t out_t[8]);
+
+/* Wave 16 W16-NM2: extended sampled-texture T# descriptor with an explicit GFX11 image format. Admits the
+ * extra sampled formats that the G1 pixel-format enum cannot name (RGBA32Float, R16Float, RG16Float, R32Float,
+ * BGR10A2Unorm, BGRA8/RGBA8 sRGB) plus sampleable linear depth formats (D32Float / D16Unorm). Strict
+ * 1-mip / 1-sample / 2D-or-2D-array fail-closed validation identical to nvmtl_g1_exec_encode_tex_desc().
+ * Depth formats are admitted only as 2D (not arrays). */
+typedef struct {
+    uint64_t               vmid_b_va;
+    uint64_t               alloc_bytes;
+    uint32_t               width;
+    uint32_t               height;
+    uint32_t               row_pitch_bytes;
+    uint32_t               mip_count;      /* 0 or 1 */
+    uint32_t               array_length;   /* 0/1 for 2D; 1..8192 for 2D array */
+    uint32_t               sample_count;   /* 0 or 1 */
+    uint32_t               tex_type;       /* nvmtl_g1_tex_type value */
+    nvmtl_gfx11_tex_format format;         /* explicit GFX11 sampled/depth image format */
+} nvmtl_g1_exec_tex_desc_ex;
+
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc_ex(const nvmtl_g1_exec_tex_desc_ex *t, uint32_t out_t[8]);
 
 /* Map a G1 sampler descriptor into a P2 GFX11 S# (4 dwords) using nvmtl_pm4_write_gfx11_sampler(). */
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_desc *samp, uint32_t out_s[4]);
+
+/* Wave 16 W16-NM2: sampler encoder with an explicit Metal/GFX11 compare function (MTLCompareFunction raw
+ * value 0..7; 0 = Never/disabled). compare_enable == 1 requires depth_compare_func in 1..7; compare_enable
+ * == 0 requires depth_compare_func == 0. Any mismatch fails closed. */
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc_ex(const nvmtl_g1_sampler_desc *samp,
+                                                          uint32_t depth_compare_func,
+                                                          uint32_t out_s[4]);
 
 /* Standalone G1a/G1b compositor pass PM4 encoder.
  *   1. Runs nvmtl_g1_classify_pass() first — if ANY fallback bit is set (or effective_mode != NATIVE),

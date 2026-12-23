@@ -63,6 +63,11 @@ extern "C" {
 #define NVMTL_AIR_NIR_ENV_FC        "NVMTL_AIR_COMPILER_FC"
 #define NVMTL_AIR_NIR_ENV_ARGBUF    "NVMTL_AIR_COMPILER_ARGBUF"
 #define NVMTL_AIR_NIR_ENV_TEX3D     "NVMTL_AIR_COMPILER_TEX3D"
+/* Wave 16 Phase 18: explicit opt-in admission of texture2d_array / depth2d graphics modules into the G2
+ * native render path and the graphics binding-map parser. Default OFF (unset or any value != exact "1");
+ * NVMTL_AIR_COMPILER_TEX=1 is honoured as the existing texture opt-in token too. Everything else stays
+ * fail-closed. */
+#define NVMTL_AIR_NIR_ENV_GFX_TEX_EXT "NVMTL_AIR_COMPILER_GFX_TEX_EXT"
 #define NVMTL_AIR_NIR_ENV_DYLIB     "NVMTL_AIR_NIR_DYLIB"
 #define NVMTL_AIR_NIR_COMPILER_NIR  "nir"
 #define NVMTL_AIR_NIR_ENV_GFX_COMPILER "NVMTL_AIR_GRAPHICS_COMPILER"
@@ -131,10 +136,11 @@ typedef struct {
 #define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY 2u /* only reachable with NVMTL_AIR_COMPILER_TEX=1 */
 #define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D       3u /* Phase 15 opt-in: NVMTL_AIR_COMPILER_TEX3D=1 / PHASE15=1 */
 #define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE     4u /* Phase 15 opt-in: NVMTL_AIR_COMPILER_TEX3D=1 / PHASE15=1 */
+#define NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D         5u /* Phase 18 opt-in: NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 / TEX=1 */
 #define NVMTL_AIR_NIR_SGPR_NONE           0xFFFFFFFFu
 
 typedef struct {
-    uint32_t kind;            /* NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, _TEXTURE_2D_ARRAY or _SAMPLER */
+    uint32_t kind;            /* NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D, _TEXTURE_2D_ARRAY, _DEPTH_2D or _SAMPLER */
     uint32_t metal_index;     /* Metal [[texture(N)]] or [[sampler(N)]] index */
     uint32_t table_byte_off;  /* 32-byte-aligned offset in Set-0 T#/S# descriptor table BO */
     uint32_t access_write;    /* 1 for write/read_write storage texture, 0 for read/sample/sampler */
@@ -258,6 +264,10 @@ int nvmtl_air_nir_argbuf_selected(const char *phase15_env, const char *argbuf_en
 int nvmtl_air_nir_argbuf_enabled(void);
 int nvmtl_air_nir_tex3d_selected(const char *phase15_env, const char *tex3d_env);
 int nvmtl_air_nir_tex3d_enabled(void);
+/* Phase 18: pure selection rule for the explicit texture2d_array/depth2d graphics opt-in token
+ * (NVMTL_AIR_COMPILER_GFX_TEX_EXT; exact "1" only, no getenv/dlopen). */
+int nvmtl_air_nir_gfx_tex_ext_selected(const char *gfx_tex_ext_env);
+int nvmtl_air_nir_gfx_tex_ext_enabled(void);
 
 /* Phase 15 Function Constant Metal marshaling helpers (pure C11, fail closed on unknown/mismatched types). */
 uint32_t nvmtl_air_nir_fc_type_from_mtl_datatype(uint32_t mtl_data_type);
