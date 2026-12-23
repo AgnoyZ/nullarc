@@ -21,14 +21,20 @@ static_assert(sizeof(phxn_log_entry) == 192, "log ring entry is 192 B");
 // Item 268: selector 114 op 1 — read-only bounded snapshot of the in-kernel 12 KiB static log ring (64 x 192 B).
 // Root-only (privileged_); it does NOT require phxdebug=1 and is compiled in even when PHX_DEBUG_SELECTORS == 0,
 // like selectors 128/129: it is strictly read-only, bounded, allocation-free and never touches GPU hardware.
-// Copies at most maxEntries (1..64) entries directly into structureOutput; no stack array of entries, no writes.
+// Copies at most maxEntries entries directly into structureOutput; no stack array of entries, no writes.
+// macOS IOKit switches structureOutput > 4096 B to an out-of-line structureOutputDescriptor, which op 1 rejects,
+// so a single call is capped at kMaxInlineEntries = 21 (21 * 192 = 4032 B <= 4096 B; PHXN_LOG_RING_MAX_INLINE_ENTRIES);
+// callers paginate with from_seq = last returned entry.seq + 1.
+static constexpr uint64_t kMaxInlineEntries = PHXN_LOG_RING_MAX_INLINE_ENTRIES;
+static_assert(kMaxInlineEntries == 21 && kMaxInlineEntries * sizeof(phxn_log_entry) <= 4096,
+              "single-call log-ring readout must stay inline (<= 4096 B)");
 IOReturn IOAccelPhxNativeClient::doDbgLogRing(IOExternalMethodArguments *a) {
     if (a->scalarInputCount != 3 || a->scalarOutputCount != 6 || a->structureInputSize != 0 ||
         a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureOutput)
         return kIOReturnBadArgument;
     const uint64_t fromSeq = a->scalarInput[1];
     const uint64_t maxEntries = a->scalarInput[2];
-    if (maxEntries < 1 || maxEntries > phx::logring::kSlots ||
+    if (maxEntries < 1 || maxEntries > kMaxInlineEntries ||
         a->structureOutputSize != maxEntries * sizeof(phxn_log_entry))
         return kIOReturnBadArgument;
     struct phx_log_ring_info ri;

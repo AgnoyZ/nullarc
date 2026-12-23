@@ -8,7 +8,15 @@
  * phxdebug=1, read-only, bounded, allocation-free, and never touches GPU hardware. The reply carries at most
  * --max entries (1..64) of 192 B each (phxn_log_entry: seq, level 'E'/'I'/'D', reserved[7], text[176]).
  *
- * Default output is one line per entry: `[seq] [level] text`. --json emits one JSON object.
+ * macOS IOKit only keeps structureOutput inline when it is <= 4096 B; larger outputs switch to an out-of-line
+ * structureOutputDescriptor, which selector 114 op 1 rejects (kIOReturnBadArgument). Each single call therefore
+ * requests at most PHX_LOG_DUMP_INLINE_CHUNK = 21 entries (21 * 192 = 4032 B <= 4096 B) and the CLI paginates
+ * with from_seq = last returned entry.seq + 1 until --max entries are collected, the ring has no more entries,
+ * or the kext returns 0 entries. This works against both the live build-36 kext (single-call cap 64) and future
+ * kexts that enforce the 21-entry inline cap themselves.
+ *
+ * Default output is one line per entry: `[seq] [level] text`. --json emits one JSON object aggregating all
+ * chunks (entries[] in sequence order, copied = total collected, header metadata from the first reply).
  *
  * Exit codes: 0 ok, 1 usage, 74 selector/open failure, 77 not root (kIOReturnNotPrivileged).
  */
@@ -28,7 +36,11 @@
 #define LOG_ENTRY_BYTES 192u
 #define LOG_ENTRY_TEXT 176u
 #define LOG_MAX_ENTRIES 64u
-#define LOG_MAX_BYTES (LOG_MAX_ENTRIES * LOG_ENTRY_BYTES)
+/* 21 * 192 = 4032 B <= 4096 B: keeps every IOKit structureOutput inline (no structureOutputDescriptor). */
+#define PHX_LOG_DUMP_INLINE_CHUNK 21u
+_Static_assert(PHX_LOG_DUMP_INLINE_CHUNK * LOG_ENTRY_BYTES <= 4096u,
+               "inline chunk must stay within the 4096 B IOKit structureOutput limit");
+_Static_assert(PHX_LOG_DUMP_INLINE_CHUNK <= LOG_MAX_ENTRIES, "chunk fits within --max");
 
 #define KIOR_NOT_PRIVILEGED 0xE00002C1u
 #define KIOR_BAD_ARGUMENT   0xE00002C2u
@@ -56,7 +68,7 @@ static void usage(FILE *out)
             "Root-only; does NOT require phxdebug=1. Never writes, never touches the GPU.\n"
             "\n"
             "  --from-seq N   first sequence number to read (0 = oldest retained, the default)\n"
-            "  --max N        entries to request, 1..64 (default 64)\n"
+            "  --max N        entries to collect, 1..64 (default 64; read in <=21-entry inline chunks)\n"
             "  --json         print one JSON object instead of `[seq] [level] text` lines\n"
             "  --help         show this help and exit\n"
             "\n"
@@ -193,44 +205,84 @@ int main(int argc, char **argv)
 
     static struct log_entry entries[LOG_MAX_ENTRIES];
     memset(entries, 0, sizeof(entries));
-    uint64_t in[3] = {OP_LOG_RING, from_seq, max};
-    uint64_t out[6] = {0, 0, 0, 0, 0, 0};
-    uint32_t nout = 6;
-    size_t bytes = (size_t)max * sizeof(struct log_entry);
-    const kern_return_t kr = IOConnectCallMethod(conn, SEL_DBG_FAULT, in, 3, NULL, 0, out, &nout,
-                                                 entries, &bytes);
-    IOServiceClose(conn);
-    if (kr) return explain(kr);
+    uint64_t total = 0;
+    uint64_t next_from = from_seq;
+    uint64_t last_seq = 0;
+    uint64_t first_seq = 0;
+    uint32_t count = 0;
+    uint32_t capacity = 0;
+    int have_header = 0;
 
-    if (nout != 6) {
-        fprintf(stderr, "selector 114 op 1: unexpected scalar count %u/6\n", (unsigned)nout);
-        return EX_STEP_FAILED;
+    while (total < max) {
+        uint64_t chunk = max - total;
+        if (chunk > PHX_LOG_DUMP_INLINE_CHUNK) chunk = PHX_LOG_DUMP_INLINE_CHUNK;
+        uint64_t in[3] = {OP_LOG_RING, next_from, chunk};
+        uint64_t out[6] = {0, 0, 0, 0, 0, 0};
+        uint32_t nout = 6;
+        size_t bytes = (size_t)chunk * sizeof(struct log_entry);
+        const kern_return_t kr = IOConnectCallMethod(conn, SEL_DBG_FAULT, in, 3, NULL, 0, out, &nout,
+                                                     entries + (size_t)total, &bytes);
+        if (kr) {
+            IOServiceClose(conn);
+            return explain(kr);
+        }
+        if (nout != 6) {
+            IOServiceClose(conn);
+            fprintf(stderr, "selector 114 op 1: unexpected scalar count %u/6\n", (unsigned)nout);
+            return EX_STEP_FAILED;
+        }
+        if ((uint32_t)out[0] != LOG_RING_MAGIC) {
+            IOServiceClose(conn);
+            fprintf(stderr, "selector 114 op 1: bad magic 0x%08llx (want PHL1/0x%08x)\n",
+                    (unsigned long long)out[0], LOG_RING_MAGIC);
+            return EX_STEP_FAILED;
+        }
+        if (bytes > (size_t)chunk * sizeof(struct log_entry)) {
+            IOServiceClose(conn);
+            fprintf(stderr, "selector 114 op 1: reply too large (%zu bytes, chunk %llu)\n", bytes,
+                    (unsigned long long)chunk);
+            return EX_STEP_FAILED;
+        }
+        const uint64_t reply_last = out[1];
+        const uint32_t reply_copied = (uint32_t)out[5];
+        if (reply_copied > chunk || reply_copied > max - total || reply_copied > LOG_MAX_ENTRIES) {
+            IOServiceClose(conn);
+            fprintf(stderr, "selector 114 op 1: invalid entry count %u (chunk %llu, remaining %llu)\n",
+                    reply_copied, (unsigned long long)chunk, (unsigned long long)(max - total));
+            return EX_STEP_FAILED;
+        }
+        for (uint32_t i = 0; i < reply_copied; i++) {
+            const uint64_t seq = entries[total + i].seq;
+            if (seq == 0 || (i ? seq <= entries[total + i - 1].seq : (next_from && seq < next_from))) {
+                IOServiceClose(conn);
+                fprintf(stderr, "selector 114 op 1: non-monotonic entry seq %llu (from_seq %llu)\n",
+                        (unsigned long long)seq, (unsigned long long)next_from);
+                return EX_STEP_FAILED;
+            }
+        }
+        if (!have_header) {
+            last_seq = reply_last;
+            first_seq = out[2];
+            count = (uint32_t)out[3];
+            capacity = (uint32_t)out[4];
+            have_header = 1;
+        }
+        if (reply_copied == 0) break;
+        total += reply_copied;
+        const uint64_t last_copied_seq = entries[total - 1].seq;
+        if (last_copied_seq >= reply_last) break;
+        /* The kext scans forward from from_seq (skipping evicted/gap seqs), so resume right after the last
+         * returned entry. */
+        next_from = last_copied_seq + 1;
     }
-    if ((uint32_t)out[0] != LOG_RING_MAGIC) {
-        fprintf(stderr, "selector 114 op 1: bad magic 0x%08llx (want PHL1/0x%08x)\n",
-                (unsigned long long)out[0], LOG_RING_MAGIC);
-        return EX_STEP_FAILED;
-    }
-    if (bytes > (size_t)LOG_MAX_BYTES) {
-        fprintf(stderr, "selector 114 op 1: reply too large (%zu bytes)\n", bytes);
-        return EX_STEP_FAILED;
-    }
-    const uint64_t last_seq = out[1];
-    const uint64_t first_seq = out[2];
-    const uint32_t count = (uint32_t)out[3];
-    const uint32_t capacity = (uint32_t)out[4];
-    const uint32_t copied = (uint32_t)out[5];
-    if (copied > max || copied > LOG_MAX_ENTRIES) {
-        fprintf(stderr, "selector 114 op 1: invalid entry count %u (max %llu)\n", copied,
-                (unsigned long long)max);
-        return EX_STEP_FAILED;
-    }
+    IOServiceClose(conn);
 
     if (json) {
         printf("{\"magic\":\"PHL1\",\"last_seq\":%llu,\"first_seq\":%llu,\"count\":%u,\"capacity\":%u,"
-               "\"copied\":%u,\"entries\":[",
-               (unsigned long long)last_seq, (unsigned long long)first_seq, count, capacity, copied);
-        for (uint32_t i = 0; i < copied; i++) {
+               "\"copied\":%llu,\"entries\":[",
+               (unsigned long long)last_seq, (unsigned long long)first_seq, count, capacity,
+               (unsigned long long)total);
+        for (uint64_t i = 0; i < total; i++) {
             if (i) putchar(',');
             printf("{\"seq\":%llu,\"level\":\"%c\",\"text\":",
                    (unsigned long long)entries[i].seq, entry_level(&entries[i]));
@@ -239,7 +291,7 @@ int main(int argc, char **argv)
         }
         printf("]}\n");
     } else {
-        for (uint32_t i = 0; i < copied; i++) print_text_entry(&entries[i]);
+        for (uint64_t i = 0; i < total; i++) print_text_entry(&entries[i]);
     }
     return 0;
 }
