@@ -60,6 +60,7 @@ static void clear_env(void)
     unsetenv("NVMTL_AIR_COMPILER_FC");
     unsetenv("NVMTL_AIR_COMPILER_ARGBUF");
     unsetenv("NVMTL_AIR_COMPILER_TEX3D");
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
     unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
     unsetenv("NVMTL_AIR_NIR_DYLIB");
     unsetenv("NVMTL_RENDER_G2_AIR_NIR");
@@ -1573,7 +1574,7 @@ static void test_phase15_tex3d_cube_layout_slot_validation(void)
     CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
     CHECK_EQ_U32(l.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE);
 
-    s.c.tex_slots[0].kind = 5u; /* unknown kind always rejected */
+    s.c.tex_slots[0].kind = 6u; /* unknown kind always rejected */
     CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
     clear_env();
 }
@@ -2021,6 +2022,287 @@ static void test_wave10_cache_key_separation(void)
     CHECK(memcmp(ka.bytes, kc.bytes, sizeof ka.bytes) == 0);
 }
 
+static void test_phase18_selection_rules(void)
+{
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_selected(NULL), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_selected(""), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_selected("0"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_selected("true"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_selected("1 "), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_selected("10"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_selected("1"), 1);
+
+    clear_env();
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_enabled(), 0);
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_enabled(), 1);
+    clear_env();
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_enabled(), 1);
+    clear_env();
+    setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_tex_ext_enabled(), 0);
+    clear_env();
+}
+
+static void test_phase18_compute_depth2d_kind_validation(void)
+{
+    synthetic_shader s;
+    nvmtl_air_nir_layout l;
+    char err[256] = {0};
+    clear_env();
+    fill_texture_synthetic(&s);
+    s.c.tex_slots[0].kind = NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&s.c, &l, err, sizeof err), NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(l.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D);
+    CHECK_EQ_U32(l.tex_slots[1].kind, NVMTL_AIR_NIR_TEX_KIND_SAMPLER);
+
+    /* depth2d counts as a texture, never as a sampler. */
+    synthetic_shader b = s;
+    b.c.n_textures = 0u;
+    b.c.n_samplers = 2u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+    /* depth2d_array never reaches a runtime slot kind (kind 6 remains unknown). */
+    b = s;
+    b.c.tex_slots[0].kind = 6u;
+    CHECK_EQ_U32(nvmtl_air_nir_get_layout(&b.c, &l, err, sizeof err), NVMTL_AIR_NIR_ERR_LAYOUT);
+}
+
+static void test_phase18_graphics_binding_map_tex_kinds_and_sysvals(void)
+{
+    nvmtl_air_nir_gfx_binding_map bm;
+    char err[256] = {0};
+    static const char arr_ll[] =
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5, !6}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1}\n"
+        "!5 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"tex\"}\n"
+        "!6 = !{i32 2, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"sampler\", !\"air.arg_name\", !\"smp\"}\n";
+    static const char depth_ll[] =
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+        "!4 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"depth2d<float, access::sample>\", !\"air.arg_name\", !\"dtex\"}\n"
+        "!5 = !{i32 1, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"sampler\", !\"air.arg_name\", !\"smp\"}\n";
+    static const char sysval_ll[] =
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5, !6}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.address_space\", i32 1}\n"
+        "!5 = !{i32 1, !\"air.point_coord\", !\"air.arg_type_name\", !\"float2\", !\"air.arg_name\", !\"pc\"}\n"
+        "!6 = !{i32 2, !\"air.base_instance\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"bi\"}\n";
+
+    clear_env();
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(arr_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, 1u, 1u, 1u,
+                                                       &bm, err, sizeof err), 0);
+    CHECK(err[0] != 0);
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(depth_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, 0u, 1u, 1u,
+                                                       &bm, err, sizeof err), 0);
+    CHECK(err[0] != 0);
+
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(arr_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, 1u, 1u, 1u,
+                                                       &bm, err, sizeof err), 1);
+    CHECK_EQ_U32(bm.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY);
+    CHECK_EQ_U32(bm.tex_slots[0].metal_index, 0u);
+    CHECK_EQ_U32(bm.tex_slots[1].kind, NVMTL_AIR_NIR_TEX_KIND_SAMPLER);
+    CHECK_EQ_U32(bm.buffer_binding[0], 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(depth_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, 0u, 1u, 1u,
+                                                       &bm, err, sizeof err), 1);
+    CHECK_EQ_U32(bm.tex_slots[0].kind, NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D);
+    CHECK_EQ_U32(bm.tex_slots[1].kind, NVMTL_AIR_NIR_TEX_KIND_SAMPLER);
+
+    /* Phase 18 sysvals (air.point_coord / air.base_instance) are skipped like other non-binding arguments. */
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(sysval_ll, NULLARC_AIR_NIR_STAGE_FRAGMENT, 1u, 0u, 0u,
+                                                       &bm, err, sizeof err), 1);
+    CHECK_EQ_U32(bm.n_buffers, 1u);
+    CHECK_EQ_U32(bm.buffer_binding[0], 2u);
+    CHECK_EQ_U32(bm.n_tex_slots, 0u);
+    clear_env();
+}
+
+static void test_phase18_graphics_texture_guard_relaxation(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_graphics_opts gopts;
+    char err[256];
+    static const char arr_ll[] = "define void @f() { ret void }\n; texture2d_array<float, access::sample>\n";
+    static const char depth_ll[] = "define void @f() { ret void }\n; depth2d<float, access::sample>\n";
+    static const char arr_ref_ll[] =
+        "define void @f() { ret void }\n; array_ref<texture2d<float, sample>>\n";
+    static const char *const always_closed[] = {
+        "define void @f() { ret void }\n; texture3d<float, access::sample>\n",
+        "define void @f() { ret void }\n; texturecube<float, access::sample>\n",
+        "define void @f() { ret void }\n; texture1d<float, access::sample>\n",
+        "define void @f() { ret void }\n; texture2d_ms<float, access::read>\n",
+        "define void @f() { ret void }\n; texture_buffer<float, access::read>\n",
+        "define void @f() { ret void }\n; depth2d_array<float, access::sample>\n",
+        "define void @f() { ret void }\n; !\"air.patch\"\n",
+        "define void @f() { ret void }\n; MTL_VISIBLE_FN_REF\n",
+        "define void @f() { ret void }\n; !\"air.indirect_argument\"\n",
+    };
+
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    gopts.wave_size = 32u;
+    gopts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+
+    /* Default: G2 graphics compile refuses texture2d_array and depth2d fail-closed before dlopen. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase18-gfx-tex.dylib", 1);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(arr_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    CHECK(strstr(err, "AIR texture2d_array graphics descriptors are not supported at runtime (fail closed)") != NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(depth_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    CHECK(strstr(err, "AIR depth2d graphics descriptors are not supported at runtime (fail closed)") != NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+    /* Legacy Graphics ABI v2 compile gates texture2d_array too, but keeps the Phase 13 depth2d contract. */
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(arr_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    nvmtl_air_nir_graphics_result_free(&r);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(depth_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 3u);
+    CHECK_EQ_U64(t.dlopen_failures, 1u);
+    CHECK_EQ_U64(t.dlopen_ok, 0u);
+
+    /* Explicit token (NVMTL_AIR_COMPILER_GFX_TEX_EXT=1) admits both kinds to dylib loading. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase18-gfx-tex-optin.dylib", 1);
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(arr_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(depth_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(arr_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    /* The token never relaxes the always-closed feature set. */
+    for (size_t i = 0; i < sizeof always_closed / sizeof always_closed[0]; i++) {
+        memset(&r, 0, sizeof r);
+        CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(always_closed[i], &gopts, &r, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+        nvmtl_air_nir_graphics_result_free(&r);
+    }
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(arr_ref_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* NVMTL_AIR_COMPILER_TEX=1 is accepted as the existing texture opt-in token too. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase18-gfx-tex-texx.dylib", 1);
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(arr_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    memset(&r, 0, sizeof r);
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(depth_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    clear_env();
+}
+
+static void test_phase18_base_instance_layout_contract(void)
+{
+    nvmtl_air_nir_gfx_layout_info info;
+    char err[256];
+    nullarc_air_nir_graphics_result_t r;
+
+    /* VS: 1 buffer + attr ring + {base_vertex, base_instance} pair (8 SGPRs total). */
+    w10_init_vertex(&r);
+    r.user_sgprs = 8u;
+    r.n_buffers = 1u;
+    r.vs_param_exports = 1u;
+    r.vs_has_attr_ring = 1u;
+    r.attr_ring_sgpr_offset = 2u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 2u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BASE_INSTANCE, 0u, 6u, 2u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.base_instance_sgpr_offset, 6u);
+    CHECK_EQ_U32(info.sgpr_footprint, 8u);
+    /* VS pair must be 2 words and unique. */
+    r.arg_slots[1].size = 1u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+    r.arg_slots[1].size = 2u;
+    r.arg_slots[1].index = 1u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    /* PS: base_instance as the only USER_DATA word (user_sgprs == 1 is valid only for this shape). */
+    w10_init_fragment(&r);
+    r.user_sgprs = 1u;
+    r.num_inputs = 0u;
+    r.spi_ps_input_cntl_count = 0u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BASE_INSTANCE, 0u, 0u, 1u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.base_instance_sgpr_offset, 0u);
+    /* PS base_instance width must be 1 word. */
+    r.arg_slots[0].size = 2u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    /* VS texture binding layout contract: Set-0 table [0:1] followed by the attr ring [2:5]. */
+    w10_init_vertex(&r);
+    r.user_sgprs = 6u;
+    r.has_textures = 1u;
+    r.n_textures = 1u;
+    r.n_samplers = 1u;
+    r.desc_table_sgpr_offset = 0u;
+    r.vs_param_exports = 1u;
+    r.vs_has_attr_ring = 1u;
+    r.attr_ring_sgpr_offset = 2u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.desc_table_sgpr_offset, 0u);
+    CHECK_EQ_U32(info.attr_ring_sgpr_offset, 2u);
+
+    /* Argument-table VS with base_instance pair after the table pointer + attr ring. */
+    w10_init_vertex(&r);
+    r.arg_abi = NULLARC_AIR_NIR_LAYOUT_ARG_TABLE;
+    r.user_sgprs = 8u;
+    r.arg_buffer_bytes = 8u;
+    r.n_buffers = 1u;
+    r.vs_param_exports = 1u;
+    r.vs_has_attr_ring = 1u;
+    r.attr_ring_sgpr_offset = 2u;
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BUFFER, 0u, 0u, 8u);
+    w10_add_slot(&r, NULLARC_AIR_NIR_SLOT_BASE_INSTANCE, 0u, 6u, 2u);
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err), 0);
+    CHECK_EQ_U32(info.base_instance_sgpr_offset, 6u);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -2050,6 +2332,11 @@ static int unit_main(void)
     test_wave10_gfx_layout_contract();
     test_wave10_fc_encode();
     test_wave10_cache_key_separation();
+    test_phase18_selection_rules();
+    test_phase18_compute_depth2d_kind_validation();
+    test_phase18_graphics_binding_map_tex_kinds_and_sysvals();
+    test_phase18_graphics_texture_guard_relaxation();
+    test_phase18_base_instance_layout_contract();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
@@ -2358,7 +2645,7 @@ static int compile_main(const char *path, uint32_t tgx, uint32_t tgy, uint32_t t
 }
 
 static int compile_graphics_main(const char *path, const char *stage_str, uint32_t flags, int dump_isa,
-                                 const char *fc_spec_str, const char *fc_metal_arg)
+                                 const char *fc_spec_str, const char *fc_metal_arg, int g2_mode)
 {
     nvmtl_air_nir_telemetry t;
     nullarc_air_nir_graphics_result_t r;
@@ -2398,10 +2685,14 @@ static int compile_graphics_main(const char *path, const char *stage_str, uint32
         return 1;
     }
 
-    const int rc = (fc_spec_count > 0u || (fc_spec_str && fc_spec_str[0]))
-        ? nvmtl_air_nir_compile_graphics_ex(ll, &gopts, fc_spec_count ? fc_specs : NULL, fc_spec_count,
-                                            fc_spec_str, &r, err, sizeof err)
-        : nvmtl_air_nir_compile_graphics(ll, &gopts, &r, err, sizeof err);
+    const int has_fc = (fc_spec_count > 0u || (fc_spec_str && fc_spec_str[0]));
+    const int rc = g2_mode
+        ? (has_fc ? nvmtl_air_nir_compile_graphics_g2_ex(ll, &gopts, fc_spec_count ? fc_specs : NULL,
+                                                         fc_spec_count, fc_spec_str, &r, err, sizeof err)
+                  : nvmtl_air_nir_compile_graphics_g2(ll, &gopts, &r, err, sizeof err))
+        : (has_fc ? nvmtl_air_nir_compile_graphics_ex(ll, &gopts, fc_spec_count ? fc_specs : NULL,
+                                                       fc_spec_count, fc_spec_str, &r, err, sizeof err)
+                  : nvmtl_air_nir_compile_graphics(ll, &gopts, &r, err, sizeof err));
     free(ll);
     nvmtl_air_nir_telemetry_get(&t);
 
@@ -2611,6 +2902,7 @@ int main(int argc, char **argv)
         }
         uint32_t flags = 0u;
         int dump_isa = 0;
+        int g2_mode = 0;
         const char *fc_spec_str = NULL;
         const char *fc_metal = NULL;
         for (int i = 4; i < argc; i++) {
@@ -2618,6 +2910,8 @@ int main(int argc, char **argv)
                 flags |= NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
             else if (strcmp(argv[i], "--dump-isa") == 0)
                 dump_isa = 1;
+            else if (strcmp(argv[i], "--g2") == 0)
+                g2_mode = 1;
             else if (strncmp(argv[i], "--fc-spec=", 10) == 0)
                 fc_spec_str = argv[i] + 10;
             else if (strncmp(argv[i], "--fc-metal=", 11) == 0)
@@ -2627,7 +2921,7 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
-        return compile_graphics_main(argv[2], argv[3], flags, dump_isa, fc_spec_str, fc_metal);
+        return compile_graphics_main(argv[2], argv[3], flags, dump_isa, fc_spec_str, fc_metal, g2_mode);
     }
     if (argc >= 4 && strcmp(argv[1], "--direct-dylib") == 0) {
         uint32_t flags = 0u;
