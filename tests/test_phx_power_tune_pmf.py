@@ -251,7 +251,7 @@ class Harness:
         self.writes = self.fake / 'writes'
         self.reads = self.fake / 'reads'
 
-    def run(self, polls, conf=None, args=('--watch',), watch_max=None):
+    def run(self, polls, conf=None, args=('--watch',), watch_max=None, off_at_start=False):
         base_sysctl = dict(BASE)
         for key, value in (polls[0].get('sysctl') or {}).items():
             if value is None:
@@ -287,6 +287,8 @@ class Harness:
         self.reads.write_text('')
         self.log.unlink(missing_ok=True)
         self.off.unlink(missing_ok=True)
+        if off_at_start:
+            self.off.touch()
         self.conf.unlink(missing_ok=True)
         if conf is not None:
             self.conf.write_text(conf)
@@ -828,6 +830,108 @@ class PmfWatchTest(unittest.TestCase):
         self.assertEqual(watch_writes(writes), [])
         self.assertIn('SPL cliff detected', log)
         self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
+
+    # ---- Item 267: opt-in one-shot boot DYTC mode (DYTC_BOOT_MODE) ----
+
+    def test_dytc_boot_mode_keep_values_are_noop(self):
+        for val in ('', 'keep', 'off', '0'):
+            with self.subTest(value=val):
+                result, writes, log = self.h.run(
+                    [{'power': 'ac'}], conf='DYTC_BOOT_MODE=%s\n' % val, args=(), watch_max=0)
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(writes, BOOT_WRITES)
+                self.assertNotIn('debug.phx_pmf_dytc_reassert', '\n'.join(writes))
+                reads = self.h.reads.read_text().splitlines()
+                self.assertNotIn('debug.phx_pmf_dytc_status', reads)
+                self.assertNotIn('WARN:', log)
+
+    def test_dytc_boot_mode_applies_duap_dupf_dubt_once(self):
+        cases = [('duap', '1'), ('1', '1'), ('dupf', '2'), ('2', '2'), ('dubt', '3'), ('3', '3')]
+        for val, expect in cases:
+            with self.subTest(value=val):
+                result, writes, log = self.h.run(
+                    [{'power': 'ac', 'sysctl': {'debug.phx_pmf_supported': '1',
+                                                'debug.phx_pmf_disarmed': '0'}}],
+                    conf='DYTC_BOOT_MODE=%s\n' % val, args=(), watch_max=0)
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(writes, BOOT_WRITES + ['debug.phx_pmf_dytc_reassert=%s' % expect])
+                self.assertIn('DYTC boot mode', log)
+                self.assertIn('applied: debug.phx_pmf_dytc_reassert=%s' % expect, log)
+                reads = self.h.reads.read_text().splitlines()
+                self.assertEqual(reads.count('debug.phx_pmf_dytc_status'), 1)
+                self.assertNotIn('debug.phx_pmf_alib_mw', '\n'.join(writes))
+
+    def test_dytc_boot_mode_invalid_value_warns_and_skips(self):
+        for val in ('bogus', '4', '9'):
+            with self.subTest(value=val):
+                result, writes, log = self.h.run(
+                    [{'power': 'ac'}], conf='DYTC_BOOT_MODE=%s\n' % val, args=(), watch_max=0)
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(writes, BOOT_WRITES)
+                self.assertIn('WARN: ignoring invalid DYTC_BOOT_MODE=%s' % val, log)
+                self.assertNotIn('debug.phx_pmf_dytc_reassert', '\n'.join(writes))
+
+    def test_dytc_boot_mode_requires_pmf_supported_and_not_disarmed(self):
+        cases = [
+            ('supported=0', {'debug.phx_pmf_supported': '0'}, 'debug.phx_pmf_supported=0'),
+            ('supported missing', {'debug.phx_pmf_supported': None}, 'debug.phx_pmf_supported=missing'),
+            ('disarmed=1', {'debug.phx_pmf_disarmed': '1'}, 'debug.phx_pmf_disarmed=1'),
+            ('disarmed missing', {'debug.phx_pmf_disarmed': None}, 'debug.phx_pmf_disarmed=missing'),
+        ]
+        for label, sysctl, expected in cases:
+            with self.subTest(case=label):
+                result, writes, log = self.h.run(
+                    [{'power': 'ac', 'sysctl': dict(sysctl)}],
+                    conf='DYTC_BOOT_MODE=dupf\n', args=(), watch_max=0)
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(writes, BOOT_WRITES)
+                self.assertIn('DYTC boot mode DUPF skipped: ' + expected, log)
+                self.assertNotIn('debug.phx_pmf_dytc_reassert', '\n'.join(writes))
+                reads = self.h.reads.read_text().splitlines()
+                self.assertNotIn('debug.phx_pmf_dytc_status', reads)
+
+    def test_dytc_boot_mode_skipped_on_kill_switch(self):
+        result, writes, log = self.h.run(
+            [{'power': 'ac'}], conf='DYTC_BOOT_MODE=dupf\n', args=(), watch_max=0,
+            off_at_start=True)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(writes, [])
+        self.assertIn('kill switch present', log)
+        self.assertNotIn('debug.phx_pmf_dytc_reassert', self.h.reads.read_text())
+
+    def test_dytc_boot_mode_skipped_when_gate_or_faults_block(self):
+        # pm_state != 1 -> the v2 gate/fault path never sets GATE_OK; CPPC still applies.
+        result, writes, log = self.h.run(
+            [{'power': 'ac', 'sysctl': {'debug.phx_pm_state': '0'}}],
+            conf='DYTC_BOOT_MODE=dupf\n', args=(), watch_max=0)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertNotIn('debug.phx_pmf_dytc_reassert', '\n'.join(writes))
+        self.assertIn('DYTC boot mode DUPF skipped: v2 boot-state/pm-ready gate did not pass', log)
+        # Non-zero pre-existing fault counter also refuses the boot DYTC write.
+        result, writes, log = self.h.run(
+            [{'power': 'ac', 'sysctl': {'debug.phx_pm_errors': '1'}}],
+            conf='DYTC_BOOT_MODE=dupf\n', args=(), watch_max=0)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertNotIn('debug.phx_pmf_dytc_reassert', '\n'.join(writes))
+        self.assertIn('DYTC boot mode DUPF skipped: pre-existing Phx fault counter is non-zero', log)
+
+    def test_dytc_boot_mode_watch_write_zero_stays_zero_write(self):
+        polls = [
+            {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '50',
+                                       'debug.phx_pm_throttler': '0',
+                                       'debug.phx_pm_socket_mw': '12000'}},
+        ] + [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '5',
+                                        'debug.phx_pm_throttler': '1',
+                                        'debug.phx_pm_socket_mw': '3600'}}] * 4
+        result, writes, log = self.h.run(polls, conf='DYTC_BOOT_MODE=dupf\nPMF_WATCH_WRITE=0\n')
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(writes, BOOT_WRITES + ['debug.phx_pmf_dytc_reassert=2'])
+        self.assertIn('watch: started mode=read-only', log)
+        self.assertIn('SPL cliff detected', log)
+        self.assertNotIn('debug.phx_pmf_alib_mw', '\n'.join(writes))
+        reads = self.h.reads.read_text().splitlines()
+        self.assertEqual(reads.count('debug.phx_pmf_dytc_status'), 1)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
