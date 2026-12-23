@@ -188,6 +188,163 @@ static int g2_is_valid_blend_mode(nvmtl_g2_blend_mode_t b)
             b == NVMTL_G2_BLEND_ADDITIVE);
 }
 
+/* ---- Wave 15 W15-NM2: Full Metal Blend State -> GFX11 CB_BLENDn_CONTROL / SX_MRTn_BLEND_OPT ---------------- */
+
+static int g2_map_blend_factor(uint32_t f, uint32_t *hw)
+{
+    switch (f) {
+    case NVMTL_G2_MTL_BLEND_ZERO:                         *hw = NVMTL_G2_V_028780_BLEND_ZERO; return 0;
+    case NVMTL_G2_MTL_BLEND_ONE:                          *hw = NVMTL_G2_V_028780_BLEND_ONE; return 0;
+    case NVMTL_G2_MTL_BLEND_SOURCE_COLOR:                 *hw = NVMTL_G2_V_028780_BLEND_SRC_COLOR; return 0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_COLOR:       *hw = NVMTL_G2_V_028780_BLEND_ONE_MINUS_SRC_COLOR; return 0;
+    case NVMTL_G2_MTL_BLEND_SOURCE_ALPHA:                 *hw = NVMTL_G2_V_028780_BLEND_SRC_ALPHA; return 0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA:       *hw = NVMTL_G2_V_028780_BLEND_ONE_MINUS_SRC_ALPHA; return 0;
+    case NVMTL_G2_MTL_BLEND_DESTINATION_ALPHA:            *hw = NVMTL_G2_V_028780_BLEND_DST_ALPHA; return 0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_DESTINATION_ALPHA:  *hw = NVMTL_G2_V_028780_BLEND_ONE_MINUS_DST_ALPHA; return 0;
+    case NVMTL_G2_MTL_BLEND_DESTINATION_COLOR:            *hw = NVMTL_G2_V_028780_BLEND_DST_COLOR; return 0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_DESTINATION_COLOR:  *hw = NVMTL_G2_V_028780_BLEND_ONE_MINUS_DST_COLOR; return 0;
+    case NVMTL_G2_MTL_BLEND_SOURCE_ALPHA_SATURATE:        *hw = NVMTL_G2_V_028780_BLEND_SRC_ALPHA_SATURATE; return 0;
+    case NVMTL_G2_MTL_BLEND_BLEND_COLOR:                  *hw = NVMTL_G2_V_028780_BLEND_CONSTANT_COLOR_GFX11; return 0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_BLEND_COLOR:        *hw = NVMTL_G2_V_028780_BLEND_ONE_MINUS_CONSTANT_COLOR_GFX11; return 0;
+    case NVMTL_G2_MTL_BLEND_BLEND_ALPHA:                  *hw = NVMTL_G2_V_028780_BLEND_CONSTANT_ALPHA_GFX11; return 0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_BLEND_ALPHA:        *hw = NVMTL_G2_V_028780_BLEND_ONE_MINUS_CONSTANT_ALPHA_GFX11; return 0;
+    default:
+        /* Dual-source Source1* (15..18) and out-of-range factors fail closed to RADV. */
+        return -1;
+    }
+}
+
+static int g2_map_blend_op(uint32_t op, uint32_t *hw_comb, uint32_t *opt_comb)
+{
+    switch (op) {
+    case NVMTL_G2_MTL_BLEND_OP_ADD:
+        *hw_comb = NVMTL_G2_V_028780_COMB_DST_PLUS_SRC;
+        *opt_comb = NVMTL_G2_V_028760_OPT_COMB_ADD;
+        return 0;
+    case NVMTL_G2_MTL_BLEND_OP_SUBTRACT:
+        *hw_comb = NVMTL_G2_V_028780_COMB_SRC_MINUS_DST;
+        *opt_comb = NVMTL_G2_V_028760_OPT_COMB_SUBTRACT;
+        return 0;
+    case NVMTL_G2_MTL_BLEND_OP_REVERSE_SUBTRACT:
+        *hw_comb = NVMTL_G2_V_028780_COMB_DST_MINUS_SRC;
+        *opt_comb = NVMTL_G2_V_028760_OPT_COMB_REVSUBTRACT;
+        return 0;
+    case NVMTL_G2_MTL_BLEND_OP_MIN:
+        *hw_comb = NVMTL_G2_V_028780_COMB_MIN_DST_SRC;
+        *opt_comb = NVMTL_G2_V_028760_OPT_COMB_MIN;
+        return 0;
+    case NVMTL_G2_MTL_BLEND_OP_MAX:
+        *hw_comb = NVMTL_G2_V_028780_COMB_MAX_DST_SRC;
+        *opt_comb = NVMTL_G2_V_028760_OPT_COMB_MAX;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+static int g2_blend_factor_uses_dst(uint32_t f)
+{
+    return (f == NVMTL_G2_MTL_BLEND_DESTINATION_COLOR ||
+            f == NVMTL_G2_MTL_BLEND_DESTINATION_ALPHA ||
+            f == NVMTL_G2_MTL_BLEND_SOURCE_ALPHA_SATURATE ||
+            f == NVMTL_G2_MTL_BLEND_ONE_MINUS_DESTINATION_ALPHA ||
+            f == NVMTL_G2_MTL_BLEND_ONE_MINUS_DESTINATION_COLOR);
+}
+
+/* Matches radv_translate_blend_opt_factor() (radv_pipeline_graphics.h:514-540). */
+static uint32_t g2_blend_opt_factor(uint32_t f, int is_alpha)
+{
+    switch (f) {
+    case NVMTL_G2_MTL_BLEND_ZERO:                   return NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_ALL;
+    case NVMTL_G2_MTL_BLEND_ONE:                    return NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE;
+    case NVMTL_G2_MTL_BLEND_SOURCE_COLOR:
+        return is_alpha ? NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_A1_IGNORE_A0
+                        : NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_C1_IGNORE_C0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_COLOR:
+        return is_alpha ? NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_A0_IGNORE_A1
+                        : NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_C0_IGNORE_C1;
+    case NVMTL_G2_MTL_BLEND_SOURCE_ALPHA:           return NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_A1_IGNORE_A0;
+    case NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA: return NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_A0_IGNORE_A1;
+    case NVMTL_G2_MTL_BLEND_SOURCE_ALPHA_SATURATE:
+        return is_alpha ? NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE
+                        : NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_A0;
+    default:
+        return NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_NONE;
+    }
+}
+
+nvmtl_g2_status_t nvmtl_g2_encode_blend_state(const nvmtl_g2_blend_state_t *bs,
+                                              uint32_t *out_cb_blend, uint32_t *out_sx_opt)
+{
+    if (!bs || !out_cb_blend || !out_sx_opt) return NVMTL_G2_ERR_ARG;
+    if (bs->enabled != 0 && bs->enabled != 1) return NVMTL_G2_ERR_ARG;
+    if (!bs->enabled) {
+        *out_cb_blend = 0u;
+        *out_sx_opt = NVMTL_S_028760_COLOR_COMB_FCN(NVMTL_G2_V_028760_OPT_COMB_BLEND_DISABLED) |
+                      NVMTL_S_028760_ALPHA_COMB_FCN(NVMTL_G2_V_028760_OPT_COMB_BLEND_DISABLED);
+        return NVMTL_G2_OK;
+    }
+    /* Fail closed on dual-source Source1* factors in the ORIGINAL equation even when a MIN/MAX op would
+     * normalize the factor to ONE (Metal binds dual-source per pipeline, not per op). */
+    uint32_t probe = 0u;
+    if (g2_map_blend_factor(bs->src_rgb, &probe) != 0 || g2_map_blend_factor(bs->dst_rgb, &probe) != 0 ||
+        g2_map_blend_factor(bs->src_alpha, &probe) != 0 || g2_map_blend_factor(bs->dst_alpha, &probe) != 0)
+        return NVMTL_G2_ERR_ARG;
+    /* radv_normalize_blend_factor(): MIN/MAX use ONE/ONE factors. */
+    uint32_t srgb = bs->src_rgb, drgb = bs->dst_rgb;
+    uint32_t sa = bs->src_alpha, da = bs->dst_alpha;
+    if (bs->rgb_op == NVMTL_G2_MTL_BLEND_OP_MIN || bs->rgb_op == NVMTL_G2_MTL_BLEND_OP_MAX)
+        srgb = drgb = NVMTL_G2_MTL_BLEND_ONE;
+    if (bs->alpha_op == NVMTL_G2_MTL_BLEND_OP_MIN || bs->alpha_op == NVMTL_G2_MTL_BLEND_OP_MAX)
+        sa = da = NVMTL_G2_MTL_BLEND_ONE;
+
+    uint32_t h_srgb = 0u, h_drgb = 0u, h_sa = 0u, h_da = 0u;
+    uint32_t c_rgb = 0u, c_a = 0u, o_rgb = 0u, o_a = 0u;
+    if (g2_map_blend_factor(srgb, &h_srgb) != 0 || g2_map_blend_factor(drgb, &h_drgb) != 0 ||
+        g2_map_blend_factor(sa, &h_sa) != 0 || g2_map_blend_factor(da, &h_da) != 0 ||
+        g2_map_blend_op(bs->rgb_op, &c_rgb, &o_rgb) != 0 ||
+        g2_map_blend_op(bs->alpha_op, &c_a, &o_a) != 0)
+        return NVMTL_G2_ERR_ARG;
+
+    const uint32_t opt_s_rgb = g2_blend_opt_factor(srgb, 0);
+    uint32_t opt_d_rgb = g2_blend_opt_factor(drgb, 0);
+    const uint32_t opt_s_a = g2_blend_opt_factor(sa, 1);
+    uint32_t opt_d_a = g2_blend_opt_factor(da, 1);
+    if (g2_blend_factor_uses_dst(srgb))
+        opt_d_rgb = NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_NONE;
+    if (g2_blend_factor_uses_dst(sa))
+        opt_d_a = NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_NONE;
+    if (srgb == NVMTL_G2_MTL_BLEND_SOURCE_ALPHA_SATURATE &&
+        (drgb == NVMTL_G2_MTL_BLEND_ZERO || drgb == NVMTL_G2_MTL_BLEND_SOURCE_ALPHA ||
+         drgb == NVMTL_G2_MTL_BLEND_SOURCE_ALPHA_SATURATE))
+        opt_d_rgb = NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_A0;
+
+    /* Always program the alpha equation with SEPARATE_ALPHA_BLEND=1: for equal RGB/alpha equations this is
+     * bit-identical to RADV's non-separate encoding while keeping the register fields deterministic. */
+    *out_cb_blend = NVMTL_S_028780_COLOR_SRCBLEND(h_srgb) |
+                    NVMTL_S_028780_COLOR_COMB_FCN(c_rgb) |
+                    NVMTL_S_028780_COLOR_DESTBLEND(h_drgb) |
+                    NVMTL_S_028780_ALPHA_SRCBLEND(h_sa) |
+                    NVMTL_S_028780_ALPHA_COMB_FCN(c_a) |
+                    NVMTL_S_028780_ALPHA_DESTBLEND(h_da) |
+                    NVMTL_S_028780_SEPARATE_ALPHA_BLEND(1u) |
+                    NVMTL_S_028780_ENABLE(1u);
+    *out_sx_opt = NVMTL_S_028760_COLOR_SRC_OPT(opt_s_rgb) |
+                  NVMTL_S_028760_COLOR_DST_OPT(opt_d_rgb) |
+                  NVMTL_S_028760_COLOR_COMB_FCN(o_rgb) |
+                  NVMTL_S_028760_ALPHA_SRC_OPT(opt_s_a) |
+                  NVMTL_S_028760_ALPHA_DST_OPT(opt_d_a) |
+                  NVMTL_S_028760_ALPHA_COMB_FCN(o_a);
+    return NVMTL_G2_OK;
+}
+
+static int g2_is_valid_blend_state(const nvmtl_g2_blend_state_t *bs)
+{
+    uint32_t cb = 0u, sx = 0u;
+    return bs && nvmtl_g2_encode_blend_state(bs, &cb, &sx) == NVMTL_G2_OK;
+}
+
+
 static int g2_is_valid_prim_type(nvmtl_g2_prim_type_t p)
 {
     return (p == NVMTL_G2_PRIM_TRILIST ||
@@ -278,6 +435,12 @@ static uint32_t g2_validate_state_values(const nvmtl_g2_pass_desc_t *pass,
     if (st->raster.front_face != NVMTL_G2_FRONT_FACE_CCW &&
         st->raster.front_face != NVMTL_G2_FRONT_FACE_CW)
         rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+    if (st->raster.line_fill != 0 && st->raster.line_fill != 1)
+        rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+    if (st->has_blend_color &&
+        (!isfinite(st->blend_color[0]) || !isfinite(st->blend_color[1]) ||
+         !isfinite(st->blend_color[2]) || !isfinite(st->blend_color[3])))
+        rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
     const nvmtl_g2_depth_stencil_state_t *ds = &st->depth_stencil;
     if ((ds->depth_test_enable || ds->depth_write_enable) && !needs_depth)
         rej |= NVMTL_G2_REJECT_DEPTH_STATE;
@@ -301,7 +464,12 @@ static uint32_t g2_validate_state_values(const nvmtl_g2_pass_desc_t *pass,
     }
     for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
         if (i < pass->color_target_count) {
-            if (!g2_is_valid_blend_mode(st->blend[i])) rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+            if (st->has_blend_state[i]) {
+                if (!g2_is_valid_blend_state(&st->blend_state[i]))
+                    rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+            } else if (!g2_is_valid_blend_mode(st->blend[i])) {
+                rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+            }
             if ((st->write_mask[i] & ~0x0Fu) != 0u) rej |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
         }
     }
@@ -516,8 +684,12 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
                 e.reject_mask |= NVMTL_G2_REJECT_COLOR_FORMAT;
                 continue;
             }
-            if (!g2_is_valid_blend_mode(rt->blend))
+            if (rt->has_blend_state) {
+                if (!g2_is_valid_blend_state(&rt->blend_state))
+                    e.reject_mask |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+            } else if (!g2_is_valid_blend_mode(rt->blend)) {
                 e.reject_mask |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+            }
             if ((rt->write_mask & ~0x0Fu) != 0u)
                 e.reject_mask |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
 
@@ -639,6 +811,12 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
         pass->raster.front_face != NVMTL_G2_FRONT_FACE_CW) {
         e.reject_mask |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
     }
+    if (pass->raster.line_fill != 0 && pass->raster.line_fill != 1)
+        e.reject_mask |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
+    if (pass->has_blend_color &&
+        (!isfinite(pass->blend_color[0]) || !isfinite(pass->blend_color[1]) ||
+         !isfinite(pass->blend_color[2]) || !isfinite(pass->blend_color[3])))
+        e.reject_mask |= NVMTL_G2_REJECT_BLEND_OR_RASTER;
 
     if (!isfinite(pass->viewport.x) || !isfinite(pass->viewport.y) ||
         !isfinite(pass->viewport.width) || !isfinite(pass->viewport.height) ||
@@ -941,6 +1119,8 @@ static nvmtl_g2_status_t g2_emit_cold_state_preamble(nvmtl_gfx11_ib *ib, const n
     return NVMTL_G2_OK;
 }
 
+static uint32_t g2_calc_sc_mode(const nvmtl_g2_raster_state_t *r);
+
 static nvmtl_g2_status_t g2_emit_viewport_scissor_raster(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass)
 {
     nvmtl_g2_status_t st;
@@ -996,14 +1176,7 @@ static nvmtl_g2_status_t g2_emit_viewport_scissor_raster(nvmtl_gfx11_ib *ib, con
         return st;
 
     /* PA_SU_SC_MODE_CNTL (R_028814): cull front/back, CW/CCW front face, triangle fill, provoking vertex */
-    const uint32_t cull_front = (pass->raster.cull_mode == NVMTL_G2_CULL_FRONT) ? 1u : 0u;
-    const uint32_t cull_back  = (pass->raster.cull_mode == NVMTL_G2_CULL_BACK) ? 1u : 0u;
-    const uint32_t sc_mode = NVMTL_G2_S_028814_CULL_FRONT(cull_front) |
-                             NVMTL_G2_S_028814_CULL_BACK(cull_back) |
-                             NVMTL_G2_S_028814_FACE((uint32_t)pass->raster.front_face) |
-                             NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-                             NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-                             NVMTL_G2_S_028814_PROVOKING_VTX_LAST(pass->raster.provoking_vtx_last ? 1u : 0u);
+    const uint32_t sc_mode = g2_calc_sc_mode(&pass->raster);
     if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028814_PA_SU_SC_MODE_CNTL, sc_mode)) != NVMTL_G2_OK)
         return st;
 
@@ -1021,6 +1194,10 @@ static void g2_effective_draw_state(const nvmtl_g2_pass_desc_t *pass, const nvmt
     memset(out, 0, sizeof *out);
     if (d->has_draw_state) {
         *out = d->state;
+        if (!out->has_blend_color && pass->has_blend_color) {
+            out->has_blend_color = 1;
+            memcpy(out->blend_color, pass->blend_color, sizeof out->blend_color);
+        }
         return;
     }
     out->viewport = pass->viewport;
@@ -1028,13 +1205,20 @@ static void g2_effective_draw_state(const nvmtl_g2_pass_desc_t *pass, const nvmt
     out->scissor = pass->scissor;
     out->raster = pass->raster;
     out->depth_stencil = pass->depth_stencil;
+    if (pass->has_blend_color) {
+        out->has_blend_color = 1;
+        memcpy(out->blend_color, pass->blend_color, sizeof out->blend_color);
+    }
     for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
         if (i < pass->color_target_count) {
             out->blend[i] = pass->color_targets[i].blend;
             out->write_mask[i] = pass->color_targets[i].write_mask;
+            out->has_blend_state[i] = pass->color_targets[i].has_blend_state;
+            if (out->has_blend_state[i]) out->blend_state[i] = pass->color_targets[i].blend_state;
         } else {
             out->blend[i] = NVMTL_G2_BLEND_OPAQUE;
             out->write_mask[i] = 0u;
+            out->has_blend_state[i] = 0;
         }
     }
 }
@@ -1047,13 +1231,20 @@ static void g2_pass_state(const nvmtl_g2_pass_desc_t *pass, nvmtl_g2_draw_state_
     out->scissor = pass->scissor;
     out->raster = pass->raster;
     out->depth_stencil = pass->depth_stencil;
+    if (pass->has_blend_color) {
+        out->has_blend_color = 1;
+        memcpy(out->blend_color, pass->blend_color, sizeof out->blend_color);
+    }
     for (uint32_t i = 0u; i < NVMTL_G2_MAX_COLOR_TARGETS; i++) {
         if (i < pass->color_target_count) {
             out->blend[i] = pass->color_targets[i].blend;
             out->write_mask[i] = pass->color_targets[i].write_mask;
+            out->has_blend_state[i] = pass->color_targets[i].has_blend_state;
+            if (out->has_blend_state[i]) out->blend_state[i] = pass->color_targets[i].blend_state;
         } else {
             out->blend[i] = NVMTL_G2_BLEND_OPAQUE;
             out->write_mask[i] = 0u;
+            out->has_blend_state[i] = 0;
         }
     }
 }
@@ -1062,12 +1253,16 @@ static uint32_t g2_calc_sc_mode(const nvmtl_g2_raster_state_t *r)
 {
     const uint32_t cull_front = (r->cull_mode == NVMTL_G2_CULL_FRONT) ? 1u : 0u;
     const uint32_t cull_back  = (r->cull_mode == NVMTL_G2_CULL_BACK) ? 1u : 0u;
+    const uint32_t ptype = r->line_fill ? NVMTL_G2_V_028814_X_DRAW_LINES : NVMTL_G2_V_028814_X_DRAW_TRIANGLES;
+    /* Matches radv_emit_raster_state(): POLY_MODE != TRIANGLES enables DUAL_MODE + KEEP_TOGETHER_ENABLE (gfx10-11). */
     return NVMTL_G2_S_028814_CULL_FRONT(cull_front) |
            NVMTL_G2_S_028814_CULL_BACK(cull_back) |
            NVMTL_G2_S_028814_FACE((uint32_t)r->front_face) |
-           NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-           NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-           NVMTL_G2_S_028814_PROVOKING_VTX_LAST(r->provoking_vtx_last ? 1u : 0u);
+           NVMTL_G2_S_028814_POLY_MODE(r->line_fill ? NVMTL_G2_V_028814_X_DUAL_MODE : NVMTL_G2_V_028814_X_DISABLE_POLY_MODE) |
+           NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(ptype) |
+           NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(ptype) |
+           NVMTL_G2_S_028814_PROVOKING_VTX_LAST(r->provoking_vtx_last ? 1u : 0u) |
+           NVMTL_G2_S_028814_KEEP_TOGETHER_ENABLE(r->line_fill ? 1u : 0u);
 }
 
 static uint32_t g2_calc_clip_cntl(int depth_clamp_enable)
@@ -1121,7 +1316,13 @@ static void g2_calc_blend_group(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2
         if (i < pass->color_target_count) {
             const uint32_t mask4 = (st->write_mask[i] == 0u) ? 0xFu : ((uint32_t)st->write_mask[i] & 0xFu);
             tm |= (mask4 << (i * 4u));
-            g2_encode_blend_regs(st->blend[i], &cb_blend[i], &sx_opt[i]);
+            if (st->has_blend_state[i]) {
+                if (nvmtl_g2_encode_blend_state(&st->blend_state[i], &cb_blend[i], &sx_opt[i]) != NVMTL_G2_OK) {
+                    g2_encode_blend_regs(NVMTL_G2_BLEND_OPAQUE, &cb_blend[i], &sx_opt[i]);
+                }
+            } else {
+                g2_encode_blend_regs(st->blend[i], &cb_blend[i], &sx_opt[i]);
+            }
         } else {
             g2_encode_blend_regs(NVMTL_G2_BLEND_OPAQUE, &cb_blend[i], &sx_opt[i]);
         }
@@ -1232,6 +1433,21 @@ static nvmtl_g2_status_t g2_emit_state_delta(nvmtl_gfx11_ib *ib, const nvmtl_g2_
                                           NVMTL_G2_MAX_COLOR_TARGETS)) != NVMTL_G2_OK)
                 return st;
         }
+    }
+    if (cur->has_blend_color != nxt->has_blend_color ||
+        (nxt->has_blend_color && memcmp(cur->blend_color, nxt->blend_color, sizeof nxt->blend_color) != 0)) {
+        const float bc[4] = {
+            nxt->has_blend_color ? nxt->blend_color[0] : 0.0f,
+            nxt->has_blend_color ? nxt->blend_color[1] : 0.0f,
+            nxt->has_blend_color ? nxt->blend_color[2] : 0.0f,
+            nxt->has_blend_color ? nxt->blend_color[3] : 0.0f,
+        };
+        const uint32_t bcu[4] = {
+            g2_f32_to_u32(bc[0]), g2_f32_to_u32(bc[1]),
+            g2_f32_to_u32(bc[2]), g2_f32_to_u32(bc[3]),
+        };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_G2_R_028414_CB_BLEND_RED, bcu, 4u)) != NVMTL_G2_OK)
+            return st;
     }
     return NVMTL_G2_OK;
 }
@@ -1409,7 +1625,12 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
         cb_target_mask |= (mask4 << (i * 4u));
         sx_downconvert |= (mrt_downconv << (i * 4u));
         sx_epsilon |= (mrt_eps << (i * 4u));
-        g2_encode_blend_regs(rt->blend, &cb_blend_regs[i], &sx_opt_regs[i]);
+        if (rt->has_blend_state) {
+            if (nvmtl_g2_encode_blend_state(&rt->blend_state, &cb_blend_regs[i], &sx_opt_regs[i]) != NVMTL_G2_OK)
+                return NVMTL_G2_ERR_ARG;
+        } else {
+            g2_encode_blend_regs(rt->blend, &cb_blend_regs[i], &sx_opt_regs[i]);
+        }
     }
 
     if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028238_CB_TARGET_MASK, cb_target_mask)) != NVMTL_G2_OK) return st;
@@ -1422,7 +1643,19 @@ static nvmtl_g2_status_t g2_emit_mrt_color_targets(nvmtl_gfx11_ib *ib, const nvm
     const uint32_t sx_seq[3] = { sx_downconvert, sx_epsilon, 0u };
     if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028754_SX_PS_DOWNCONVERT, sx_seq, 3u)) != NVMTL_G2_OK)
         return st;
-    return g2_emit_ctx_reg_seq(ib, NVMTL_G2_SX_MRT_BLEND_OPT(0u), sx_opt_regs, NVMTL_G2_MAX_COLOR_TARGETS);
+    if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_G2_SX_MRT_BLEND_OPT(0u), sx_opt_regs,
+                                  NVMTL_G2_MAX_COLOR_TARGETS)) != NVMTL_G2_OK)
+        return st;
+    /* Wave 15 W15-NM2: dynamic blend constants CB_BLEND_RED..ALPHA (4 contiguous float32 regs). */
+    if (pass->has_blend_color) {
+        const uint32_t bcu[4] = {
+            g2_f32_to_u32(pass->blend_color[0]), g2_f32_to_u32(pass->blend_color[1]),
+            g2_f32_to_u32(pass->blend_color[2]), g2_f32_to_u32(pass->blend_color[3]),
+        };
+        if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_G2_R_028414_CB_BLEND_RED, bcu, 4u)) != NVMTL_G2_OK)
+            return st;
+    }
+    return NVMTL_G2_OK;
 }
 
 static nvmtl_g2_status_t g2_emit_depth_stencil(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
@@ -2316,7 +2549,27 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                     if ((v & NVMTL_G2_S_028814_CULL_FRONT(1u)) != 0u &&
                         (v & NVMTL_G2_S_028814_CULL_BACK(1u)) != 0u)
                         return g2_fail_val(info, (uint32_t)pos, "PA_SU_SC_MODE_CNTL culls both front and back");
+                    const uint32_t poly_mode = (v >> 3) & 0x3u;
+                    const uint32_t front_pt = (v >> 5) & 0x7u;
+                    const uint32_t back_pt = (v >> 8) & 0x7u;
+                    if (poly_mode > NVMTL_G2_V_028814_X_DUAL_MODE)
+                        return g2_fail_val(info, (uint32_t)pos, "PA_SU_SC_MODE_CNTL invalid POLY_MODE");
+                    if (poly_mode == 0u &&
+                        (front_pt != NVMTL_G2_V_028814_X_DRAW_TRIANGLES ||
+                         back_pt != NVMTL_G2_V_028814_X_DRAW_TRIANGLES))
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "PA_SU_SC_MODE_CNTL fill PTYPE != TRIANGLES with POLY_MODE disabled");
+                    if (poly_mode == 1u && (v & NVMTL_G2_S_028814_KEEP_TOGETHER_ENABLE(1u)) == 0u)
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "GFX11 POLY_MODE=DUAL_MODE requires KEEP_TOGETHER_ENABLE=1");
                     info->pa_su_sc_mode_cntl_val = v;
+                } else if (r == NVMTL_G2_R_028414_CB_BLEND_RED || r == NVMTL_G2_R_028418_CB_BLEND_GREEN ||
+                           r == NVMTL_G2_R_02841C_CB_BLEND_BLUE || r == NVMTL_G2_R_028420_CB_BLEND_ALPHA) {
+                    if (saw_draw) dyn_pkt = 1;
+                    float f;
+                    memcpy(&f, &v, sizeof f);
+                    if (!isfinite(f))
+                        return g2_fail_val(info, (uint32_t)pos, "non-finite CB_BLEND_RED/GREEN/BLUE/ALPHA");
                 } else if (r == NVMTL_R_0286C4_SPI_VS_OUT_CONFIG) {
                     if ((v & NVMTL_S_0286C4_NO_PC_EXPORT(1u)) == 0u)
                         saw_vs_param_export = 1;
@@ -2344,7 +2597,21 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                             }
                         } else if (r == NVMTL_G2_CB_COLOR_ATTRIB(m)) {
                             cb_attrib_val[m] = v;
-                        } else if (r == NVMTL_G2_CB_BLEND_CONTROL(m) || r == NVMTL_G2_SX_MRT_BLEND_OPT(m)) {
+                        } else if (r == NVMTL_G2_CB_BLEND_CONTROL(m)) {
+                            if (saw_draw) dyn_pkt = 1;
+                            /* Fail closed on GFX11 dual-source factors (SRC1_COLOR..INV_SRC1_ALPHA = 13..16). */
+                            const uint32_t f[4] = { v & 0x1Fu, (v >> 8) & 0x1Fu,
+                                                    (v >> 16) & 0x1Fu, (v >> 24) & 0x1Fu };
+                            for (uint32_t q = 0u; q < 4u; q++) {
+                                if (f[q] >= NVMTL_G2_V_028780_BLEND_SRC1_COLOR_GFX11 &&
+                                    f[q] <= NVMTL_G2_V_028780_BLEND_INV_SRC1_ALPHA_GFX11)
+                                    return g2_fail_val(info, (uint32_t)pos,
+                                                       "CB_BLENDn_CONTROL dual-source SRC1 factor unsupported");
+                                if (f[q] > NVMTL_G2_V_028780_BLEND_ONE_MINUS_CONSTANT_ALPHA_GFX11)
+                                    return g2_fail_val(info, (uint32_t)pos,
+                                                       "CB_BLENDn_CONTROL blend factor out of range");
+                            }
+                        } else if (r == NVMTL_G2_SX_MRT_BLEND_OPT(m)) {
                             if (saw_draw) dyn_pkt = 1;
                         } else {
                             continue;

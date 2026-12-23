@@ -2808,6 +2808,37 @@ test-wave15-nm1: $(TEST_BIN_DIR)/test_native_render_g2_runtime $(TEST_BIN_DIR)/t
 	python3 -B tests/test_wave15_nm1_g2_multipass_rtt.py
 	@echo "test-wave15-nm1: OK (same-CB multi-pass G2 RTT default-on under NVMTL_RENDER_G2=1, kill switch, 3-pass chain, fail-closed MSAA whole CB, shadow-diff span safety, real-dylib G2 bridge)"
 
+# ---- Wave 15 W15-NM2 (Item 263): G2 real-app dynamic states, full blend, multi-texture/sampler & probe ----
+$(TEST_BIN_DIR)/test_wave15_nm2_g2_realapp: tests/test_wave15_nm2_g2_realapp.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c -lm -o $@
+
+WAVE15_REALAPP_PROBE := build/tools/metal_native_realapp_e2e_probe
+$(WAVE15_REALAPP_PROBE): tools/metal_native_realapp_e2e_probe.m Makefile
+	mkdir -p build/tools
+	xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation $< -o $@
+	codesign --force --sign - $@
+
+WAVE15_REAL_DYLIB := /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib
+
+.PHONY: test-wave15-nm2
+test-wave15-nm2: $(TEST_BIN_DIR)/test_wave15_nm2_g2_realapp $(TEST_BIN_DIR)/test_native_render_g2_runtime \
+                 $(TEST_BIN_DIR)/test_native_render_g2 $(WAVE15_REALAPP_PROBE)
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave15_nm2_g2_realapp
+	ASAN_OPTIONS=detect_leaks=0 NVMTL_G2_TEST_DYLIB=$(WAVE15_REAL_DYLIB) $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2
+	$(WAVE15_REALAPP_PROBE) --self-test
+	$(WAVE15_REALAPP_PROBE) --validate-source
+	$(WAVE15_REALAPP_PROBE) --dry-run
+	python3 -B tests/test_wave15_nm2_realapp_probe.py
+	@echo "test-wave15-nm2: OK (G2 exhaustive blend matrix, dynamic per-draw states, multi-texture/sampler, real-dylib bridge 0 failed, real-app probe offline gpu_calls=0)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \

@@ -624,6 +624,13 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W15-NM1 same-CB multi-pass G2 RTT closure default-on under NVMTL_RENDER_G2=1 (kill switch, 3-pass chain, fail-closed MSAA whole CB, shadow-diff span safety, real-dylib G2 bridge)",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave15-nm2-g2-realapp-states-blend-textures",
+            group="native-metal",
+            command=("make", "-j1", "test-wave15-nm2"),
+            description="W15-NM2 G2 real-app dynamic raster states, full Metal blend matrix, multi-texture/sampler Set-0, real-dylib bridge & offline real-app probe",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

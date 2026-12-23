@@ -545,7 +545,7 @@ int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
         ok = 0;
     }
     if (ok && stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
-        /* VS textures remain unsupported; PS supports exactly one 2D texture + optional sampler. */
+        /* VS textures remain unsupported; PS supports up to 4 2D textures + 4 samplers (Wave 15 W15-NM2). */
         if (out->has_textures || out->n_textures != 0u || out->n_samplers != 0u) {
             g2_rt_set_compile_err("VS textures/samplers unsupported");
             ok = 0;
@@ -560,7 +560,9 @@ int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
         }
     } else if (ok) {
         if (out->has_textures) {
-            if (out->n_textures != 1u || out->n_samplers > 1u ||
+            if (out->n_textures < 1u || out->n_textures > NVMTL_G2_MAX_FRAG_TEXTURES ||
+                out->n_samplers > NVMTL_G2_MAX_FRAG_TEXTURES ||
+                out->n_textures + out->n_samplers > NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES ||
                 out->user_sgprs < 2u * out->n_buffers + 2u) {
                 g2_rt_set_compile_err("PS texture binding unsupported (n_tex=%u n_samp=%u n_buf=%u user_sgprs=%u)",
                                       out->n_textures, out->n_samplers, out->n_buffers, out->user_sgprs);
@@ -648,6 +650,9 @@ typedef struct {
     int      has_scissor;
     nvmtl_g2_scissor_t scissor;
     nvmtl_g2_runtime_depth_stencil ds;
+    /* Wave 15 W15-NM2: per-draw blend constants snapshot (CB_BLEND_RED..ALPHA). */
+    int      has_blend_color;
+    float    blend_color[4];
 } g2_rt_fixed_snapshot;
 
 struct nvmtl_g2_runtime_capture {
@@ -683,6 +688,7 @@ struct nvmtl_g2_runtime_capture {
     int      depth_bias;
     uint32_t depth_clip_mode;
     float    blend_color[4];
+    int      has_blend_color;
 
     g2_rt_buf_slot vbufs[NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS];
     uint32_t vbuf_mask;
@@ -1005,7 +1011,7 @@ void nvmtl_g2_runtime_capture_set_line_fill(nvmtl_g2_runtime_capture *cap, int l
 {
     if (!cap || cap->finalized) return;
     cap->line_fill = line_fill ? 1 : 0;
-    if (cap->line_fill) cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+    /* Wave 15 W15-NM2: MTLTriangleFillModeLines is encoded natively via PA_SU_SC_MODE_CNTL. */
 }
 
 void nvmtl_g2_runtime_capture_set_depth_bias(nvmtl_g2_runtime_capture *cap, int enabled)
@@ -1025,8 +1031,13 @@ void nvmtl_g2_runtime_capture_set_blend_color(nvmtl_g2_runtime_capture *cap, con
 {
     if (!cap || !rgba || cap->finalized) return;
     memcpy(cap->blend_color, rgba, sizeof cap->blend_color);
-    if (rgba[0] != 0.0f || rgba[1] != 0.0f || rgba[2] != 0.0f || rgba[3] != 0.0f)
+    /* Wave 15 W15-NM2: CB_BLEND_RED..ALPHA are programmed natively; non-finite values fail closed. */
+    if (!isfinite(rgba[0]) || !isfinite(rgba[1]) || !isfinite(rgba[2]) || !isfinite(rgba[3])) {
         cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+        return;
+    }
+    cap->has_blend_color = (rgba[0] != 0.0f || rgba[1] != 0.0f ||
+                            rgba[2] != 0.0f || rgba[3] != 0.0f) ? 1 : 0;
 }
 
 void nvmtl_g2_runtime_capture_set_vertex_buffer(nvmtl_g2_runtime_capture *cap,
@@ -1338,6 +1349,8 @@ void nvmtl_g2_runtime_capture_record_draw(nvmtl_g2_runtime_capture *cap,
     snap.has_scissor = cap->has_scissor;
     if (cap->has_scissor) snap.scissor = cap->scissor;
     snap.ds = cap->ds;
+    snap.has_blend_color = cap->has_blend_color;
+    memcpy(snap.blend_color, cap->blend_color, sizeof snap.blend_color);
     cap->draw_fixed[idx] = snap;
 
     uint32_t pi = UINT32_MAX;
@@ -2069,8 +2082,18 @@ static int g2_rt_build_state_tbl(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g
             if (i < pass->color_target_count) {
                 st.blend[i] = pass->color_targets[i].blend;
                 st.write_mask[i] = pass->color_targets[i].write_mask;
+                st.has_blend_state[i] = pass->color_targets[i].has_blend_state;
+                if (st.has_blend_state[i]) st.blend_state[i] = pass->color_targets[i].blend_state;
             }
         }
+        if (pass->has_blend_color) {
+            st.has_blend_color = 1;
+            memcpy(st.blend_color, pass->blend_color, sizeof st.blend_color);
+        }
+    }
+    if (!st.has_blend_color && pass->has_blend_color) {
+        st.has_blend_color = 1;
+        memcpy(st.blend_color, pass->blend_color, sizeof st.blend_color);
     }
     const uint32_t rt_w = (pass->color_target_count > 0u) ? pass->color_targets[0].width : pass->depth_target.width;
     const uint32_t rt_h = (pass->color_target_count > 0u) ? pass->color_targets[0].height : pass->depth_target.height;
@@ -2102,12 +2125,17 @@ static int g2_rt_build_state_tbl(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g
                                NVMTL_G2_S_028810_ZCLIP_NEAR_DISABLE(st.depth_stencil.depth_clamp_enable ? 1u : 0u) |
                                NVMTL_G2_S_028810_ZCLIP_FAR_DISABLE(st.depth_stencil.depth_clamp_enable ? 1u : 0u);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028810_PA_CL_CLIP_CNTL, clip_cntl);
+    const uint32_t sc_ptype = st.raster.line_fill ? NVMTL_G2_V_028814_X_DRAW_LINES
+                                                  : NVMTL_G2_V_028814_X_DRAW_TRIANGLES;
     const uint32_t sc_mode = NVMTL_G2_S_028814_CULL_FRONT((st.raster.cull_mode == NVMTL_G2_CULL_FRONT) ? 1u : 0u) |
                              NVMTL_G2_S_028814_CULL_BACK((st.raster.cull_mode == NVMTL_G2_CULL_BACK) ? 1u : 0u) |
                              NVMTL_G2_S_028814_FACE((uint32_t)st.raster.front_face) |
-                             NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-                             NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(NVMTL_G2_V_028814_X_DRAW_TRIANGLES) |
-                             NVMTL_G2_S_028814_PROVOKING_VTX_LAST(st.raster.provoking_vtx_last ? 1u : 0u);
+                             NVMTL_G2_S_028814_POLY_MODE(st.raster.line_fill ? NVMTL_G2_V_028814_X_DUAL_MODE
+                                                                            : NVMTL_G2_V_028814_X_DISABLE_POLY_MODE) |
+                             NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(sc_ptype) |
+                             NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(sc_ptype) |
+                             NVMTL_G2_S_028814_PROVOKING_VTX_LAST(st.raster.provoking_vtx_last ? 1u : 0u) |
+                             NVMTL_G2_S_028814_KEEP_TOGETHER_ENABLE(st.raster.line_fill ? 1u : 0u);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028814_PA_SU_SC_MODE_CNTL, sc_mode);
     if (pass->depth_target.format != NVMTL_G2_DEPTH_FMT_NONE) {
         const nvmtl_g2_depth_stencil_state_t *ds = &st.depth_stencil;
@@ -2150,7 +2178,12 @@ static int g2_rt_build_state_tbl(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g
         if (i < pass->color_target_count) {
             const uint32_t mask4 = (st.write_mask[i] == 0u) ? 0xFu : ((uint32_t)st.write_mask[i] & 0xFu);
             cb_target_mask |= (mask4 << (i * 4u));
-            g2_rt_encode_blend(st.blend[i], &cb_blend[i], &sx_opt[i]);
+            if (st.has_blend_state[i]) {
+                if (nvmtl_g2_encode_blend_state(&st.blend_state[i], &cb_blend[i], &sx_opt[i]) != NVMTL_G2_OK)
+                    return -1;
+            } else {
+                g2_rt_encode_blend(st.blend[i], &cb_blend[i], &sx_opt[i]);
+            }
         } else {
             g2_rt_encode_blend(NVMTL_G2_BLEND_OPAQUE, &cb_blend[i], &sx_opt[i]);
         }
@@ -2159,6 +2192,12 @@ static int g2_rt_build_state_tbl(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g
     for (uint32_t i = 0u; i < 4u; i++) {
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_CB_BLEND_CONTROL(i), cb_blend[i]);
         rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_SX_MRT_BLEND_OPT(i), sx_opt[i]);
+    }
+    if (st.has_blend_color) {
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028414_CB_BLEND_RED, g2_rt_f32_to_u32(st.blend_color[0]));
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028418_CB_BLEND_GREEN, g2_rt_f32_to_u32(st.blend_color[1]));
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_02841C_CB_BLEND_BLUE, g2_rt_f32_to_u32(st.blend_color[2]));
+        rc |= g2_rt_tbl_add(t, 0u, NVMTL_G2_R_028420_CB_BLEND_ALPHA, g2_rt_f32_to_u32(st.blend_color[3]));
     }
     return (rc == 0) ? 0 : -1;
 }
@@ -2184,9 +2223,13 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
         return -1;
     }
     if (ps->has_textures) {
-        if (pass->n_frag_textures != 1u || ps->n_textures != 1u || ps->n_samplers > 1u ||
+        if (ps->n_textures < 1u || ps->n_textures > NVMTL_G2_MAX_FRAG_TEXTURES ||
+            ps->n_samplers > NVMTL_G2_MAX_FRAG_TEXTURES ||
+            ps->n_textures + ps->n_samplers > NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES ||
+            pass->n_frag_textures != ps->n_textures ||
+            pass->n_frag_samplers > ps->n_samplers ||
             ps->user_sgprs < 2u * ps->n_buffers + 2u) {
-            if (err) *err = "G2 textured PS requires 1 texture, <=1 sampler, and Set-0 user SGPRs";
+            if (err) *err = "G2 textured PS requires bound textures == compiled textures, <= samplers, and Set-0 user SGPRs";
             return -1;
         }
         if (!g2_rt_va_aligned(pass->set0_table_va, 64u) ||
@@ -2823,33 +2866,54 @@ static int g2_rt_map_prim(uint32_t mtl_prim, nvmtl_g2_prim_type_t *out)
     }
 }
 
-/* Metal MTLBlendOperationAdd == 0; MTLBlendFactor One == 1, SrcAlpha == 4, OneMinusSrcAlpha == 5. */
+/* Map a Metal pipeline color-attachment blend descriptor to the full G2 blend state.
+ * Dual-source factors (Source1* 15..18) and out-of-range ops/factors fail closed (-1). */
+static int g2_rt_map_blend_state(const nvmtl_g2_runtime_pipeline *pd, uint32_t idx,
+                                 nvmtl_g2_blend_state_t *out)
+{
+    if (!pd || !out || idx >= NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS) return -1;
+    memset(out, 0, sizeof *out);
+    if (pd->color_blending_enabled[idx] == 0u) {
+        out->enabled = 0;
+        return 0;
+    }
+    out->enabled = 1;
+    out->src_rgb = pd->color_src_rgb[idx];
+    out->dst_rgb = pd->color_dst_rgb[idx];
+    out->rgb_op = pd->color_rgb_op[idx];
+    out->src_alpha = pd->color_src_alpha[idx];
+    out->dst_alpha = pd->color_dst_alpha[idx];
+    out->alpha_op = pd->color_alpha_op[idx];
+    uint32_t cb = 0u, sx = 0u;
+    if (nvmtl_g2_encode_blend_state(out, &cb, &sx) != NVMTL_G2_OK) return -1;
+    return 0;
+}
+
 static int g2_rt_map_blend(const nvmtl_g2_runtime_pipeline *pd, uint32_t idx,
                            nvmtl_g2_blend_mode_t *out)
 {
-    if (!pd || !out || idx >= NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS) return -1;
-    if (pd->color_blending_enabled[idx] == 0u) {
-        *out = NVMTL_G2_BLEND_OPAQUE;
-        return 0;
-    }
-    if (pd->color_rgb_op[idx] != 0u || pd->color_alpha_op[idx] != 0u) return -1;
-    const uint32_t sr = pd->color_src_rgb[idx];
-    const uint32_t dr = pd->color_dst_rgb[idx];
-    const uint32_t sa = pd->color_src_alpha[idx];
-    const uint32_t da = pd->color_dst_alpha[idx];
-    if (sr == 1u && dr == 5u && sa == 1u && da == 5u) {
+    nvmtl_g2_blend_state_t bs;
+    if (g2_rt_map_blend_state(pd, idx, &bs) != 0) return -1;
+    if (!bs.enabled) { *out = NVMTL_G2_BLEND_OPAQUE; return 0; }
+    const int add = bs.rgb_op == NVMTL_G2_MTL_BLEND_OP_ADD && bs.alpha_op == NVMTL_G2_MTL_BLEND_OP_ADD;
+    if (add && bs.src_rgb == NVMTL_G2_MTL_BLEND_ONE && bs.dst_rgb == NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA &&
+        bs.src_alpha == NVMTL_G2_MTL_BLEND_ONE && bs.dst_alpha == NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA) {
         *out = NVMTL_G2_BLEND_PREMUL_SRCOVER;
         return 0;
     }
-    if (sr == 4u && dr == 5u && sa == 1u && da == 5u) {
+    if (add && bs.src_rgb == NVMTL_G2_MTL_BLEND_SOURCE_ALPHA && bs.dst_rgb == NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA &&
+        bs.src_alpha == NVMTL_G2_MTL_BLEND_ONE && bs.dst_alpha == NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA) {
         *out = NVMTL_G2_BLEND_SRC_ALPHA_OVER;
         return 0;
     }
-    if (sr == 1u && dr == 1u && sa == 1u && da == 1u) {
+    if (add && bs.src_rgb == NVMTL_G2_MTL_BLEND_ONE && bs.dst_rgb == NVMTL_G2_MTL_BLEND_ONE &&
+        bs.src_alpha == NVMTL_G2_MTL_BLEND_ONE && bs.dst_alpha == NVMTL_G2_MTL_BLEND_ONE) {
         *out = NVMTL_G2_BLEND_ADDITIVE;
         return 0;
     }
-    return -1;
+    /* Full state carries the exact equation; legacy enum is advisory only. */
+    *out = NVMTL_G2_BLEND_OPAQUE;
+    return 0;
 }
 
 static uint64_t g2_rt_reject_bits_to_fb(uint32_t reject_mask)
@@ -3349,6 +3413,9 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         nvmtl_g2_blend_mode_t blend = NVMTL_G2_BLEND_OPAQUE;
         if (g2_rt_map_blend(pd, i, &blend) != 0)
             return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_STATE, "unsupported color blend state");
+        nvmtl_g2_blend_state_t bstate;
+        if (g2_rt_map_blend_state(pd, i, &bstate) != 0)
+            return g2_rt_fail(NVMTL_G2_FB_UNSUPPORTED_STATE, "unsupported color blend state");
 
         pass.color_targets[i].gpu_va = ca->gpu_va;
         pass.color_targets[i].width = ca->width;
@@ -3356,6 +3423,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         pass.color_targets[i].pitch_bytes = ca->pitch_bytes;
         pass.color_targets[i].format = cf;
         pass.color_targets[i].blend = blend;
+        pass.color_targets[i].has_blend_state = 1;
+        pass.color_targets[i].blend_state = bstate;
         pass.color_targets[i].write_mask = (uint8_t)g2_mask;
         pass.color_targets[i].sample_count = sc;
 
@@ -3686,6 +3755,11 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     } else {
         pass.has_scissor = 0;
     }
+    /* Wave 15 W15-NM2: pass-level blend constants reflect draw 0; per-draw deltas follow. */
+    if (cap->draw_fixed[0].has_blend_color) {
+        pass.has_blend_color = 1;
+        memcpy(pass.blend_color, cap->draw_fixed[0].blend_color, sizeof pass.blend_color);
+    }
 
     /* ---- Compile shaders for every pipeline referenced by a draw ---------------------------------------------- */
     vs_cs = (nvmtl_g1_runtime_compiled_shader *)calloc(cap->n_pipes, sizeof(*vs_cs));
@@ -3827,66 +3901,91 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         fail_msg = "fragment texture/sampler slot index out of bounds";
         goto fail;
     }
-    uint32_t n_tex_bound = 0u, n_samp_bound = 0u, tex_slot = 0u, samp_slot = 0u;
+    /* Wave 15 W15-NM2: up to 4 T# + 4 S# in one Set-0 table. Descriptor order follows the AIR-NIR
+     * Graphics ABI v2 contract: texture slots 0..n_textures-1 (32B stride) then sampler slots
+     * n_textures..n_textures+n_samplers-1 (32B stride). Metal binding indices must be contiguous. */
+    uint32_t n_tex_bound = 0u, n_samp_bound = 0u;
     for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES; s++) {
-        if ((cap->frag_tex_mask & (1u << s)) != 0u) { if (n_tex_bound == 0u) tex_slot = s; n_tex_bound++; }
+        if ((cap->frag_tex_mask & (1u << s)) != 0u) n_tex_bound++;
     }
     for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS; s++) {
-        if ((cap->frag_samp_mask & (1u << s)) != 0u) { if (n_samp_bound == 0u) samp_slot = s; n_samp_bound++; }
+        if ((cap->frag_samp_mask & (1u << s)) != 0u) n_samp_bound++;
     }
     if (ps_texc) {
-        if (!ps_texc->has_textures || ps_texc->n_textures != 1u || ps_texc->n_samplers > 1u) {
+        if (!ps_texc->has_textures || ps_texc->n_textures < 1u ||
+            ps_texc->n_textures > NVMTL_G2_MAX_FRAG_TEXTURES ||
+            ps_texc->n_samplers > NVMTL_G2_MAX_FRAG_TEXTURES ||
+            ps_texc->n_textures + ps_texc->n_samplers > NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-            fail_msg = "PS texture/sampler metadata unsupported (requires 1 texture + <=1 sampler)";
+            fail_msg = "PS texture/sampler metadata unsupported (requires 1..4 textures + 0..4 samplers)";
             goto fail;
         }
-        if (n_tex_bound != 1u || n_samp_bound > 1u) {
+        if (n_tex_bound != ps_texc->n_textures || n_samp_bound > ps_texc->n_samplers) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-            fail_msg = "textured PS requires exactly one fragment texture and at most one sampler";
+            fail_msg = "textured PS requires all compiled fragment textures bound and at most n_samplers samplers";
             goto fail;
         }
+        for (uint32_t s = 0u; s < n_tex_bound; s++) {
+            if ((cap->frag_tex_mask & (1u << s)) == 0u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
+                fail_msg = "fragment texture binding slots must be contiguous from slot 0";
+                goto fail;
+            }
+        }
+        for (uint32_t s = 0u; s < n_samp_bound; s++) {
+            if ((cap->frag_samp_mask & (1u << s)) == 0u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
+                fail_msg = "fragment sampler binding slots must be contiguous from slot 0";
+                goto fail;
+            }
+        }
+        const uint32_t n_slots = ps_texc->n_textures + ps_texc->n_samplers;
+        const size_t table_bytes = (size_t)n_slots * NVMTL_GFX11_TEX_DESC_BYTES;
         if (io->set0_va == 0ull || (io->set0_va & 63ull) != 0ull ||
             (uint32_t)(io->set0_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH ||
-            !io->set0_cpu_buf || io->set0_cap < 64u) {
+            !io->set0_cpu_buf || io->set0_cap < 64u || io->set0_cap < table_bytes) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-            fail_msg = "textured G2 pass requires a 64B-aligned high-window Set-0 staging slot";
+            fail_msg = "textured G2 pass requires a 64B-aligned high-window Set-0 staging slot sized for all slots";
             goto fail;
         }
-        uint32_t t_desc[8] = { 0u };
-        uint32_t s_desc[4] = { 0u };
-        if (nvmtl_g1_exec_encode_tex_desc(&cap->frag_tex[tex_slot], t_desc) != NVMTL_G1_EXEC_OK) {
-            fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-            fail_msg = "fragment texture T# encode rejected (unsupported format/tiling/VMID-B VA)";
-            goto fail;
+        uint8_t *slot_cpu = (uint8_t *)io->set0_cpu_buf;
+        memset(slot_cpu, 0, table_bytes);
+        for (uint32_t t = 0u; t < ps_texc->n_textures; t++) {
+            uint32_t t_desc[8] = { 0u };
+            if (nvmtl_g1_exec_encode_tex_desc(&cap->frag_tex[t], t_desc) != NVMTL_G1_EXEC_OK) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
+                fail_msg = "fragment texture T# encode rejected (unsupported format/tiling/VMID-B VA)";
+                goto fail;
+            }
+            memcpy(slot_cpu + (size_t)t * NVMTL_GFX11_TEX_DESC_BYTES, t_desc, 32u);
         }
-        if (n_samp_bound == 1u) {
-            if (nvmtl_g1_exec_encode_sampler_desc(&cap->frag_samp[samp_slot], s_desc) != NVMTL_G1_EXEC_OK) {
+        for (uint32_t j = 0u; j < ps_texc->n_samplers; j++) {
+            uint32_t s_desc[4] = { 0u };
+            nvmtl_g1_sampler_desc def_samp;
+            const nvmtl_g1_sampler_desc *use = NULL;
+            if (j < n_samp_bound) {
+                use = &cap->frag_samp[j];
+            } else {
+                memset(&def_samp, 0, sizeof def_samp);
+                def_samp.min_filter = NVMTL_G1_FILTER_LINEAR;
+                def_samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
+                def_samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+                def_samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+                def_samp.max_anisotropy = 1u;
+                use = &def_samp;
+            }
+            if (nvmtl_g1_exec_encode_sampler_desc(use, s_desc) != NVMTL_G1_EXEC_OK) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
                 fail_msg = "fragment sampler S# encode rejected";
                 goto fail;
             }
-        } else {
-            nvmtl_g1_sampler_desc def_samp;
-            memset(&def_samp, 0, sizeof def_samp);
-            def_samp.min_filter = NVMTL_G1_FILTER_LINEAR;
-            def_samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
-            def_samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
-            def_samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
-            def_samp.max_anisotropy = 1u;
-            if (nvmtl_g1_exec_encode_sampler_desc(&def_samp, s_desc) != NVMTL_G1_EXEC_OK) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-                fail_msg = "default sampler S# encode rejected";
-                goto fail;
-            }
+            const size_t off = (size_t)(ps_texc->n_textures + j) * NVMTL_GFX11_TEX_DESC_BYTES;
+            memcpy(slot_cpu + off, s_desc, 16u);
         }
-        uint8_t *slot_cpu = (uint8_t *)io->set0_cpu_buf;
-        memset(slot_cpu, 0, 64u);
-        memcpy(slot_cpu + 0u, t_desc, 32u);
-        memcpy(slot_cpu + 32u, s_desc, 16u);
-        pass.n_frag_textures = 1u;
+        pass.n_frag_textures = n_tex_bound;
         pass.n_frag_samplers = n_samp_bound;
         pass.set0_table_va = io->set0_va;
-        res_out->set0_bytes_written = 64u;
+        res_out->set0_bytes_written = (uint32_t)table_bytes;
     } else if (n_tex_bound != 0u) {
         fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
         fail_msg = "fragment texture bound to a PS without texture declarations";
@@ -3955,6 +4054,9 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             fail_msg = smsg ? smsg : "unsupported per-draw state";
             goto fail;
         }
+        st.raster.line_fill = cap->draw_fixed[i].line_fill ? 1 : 0;
+        st.has_blend_color = cap->draw_fixed[i].has_blend_color ? 1 : 0;
+        memcpy(st.blend_color, cap->draw_fixed[i].blend_color, sizeof st.blend_color);
         for (uint32_t m = 0u; m < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS; m++) {
             const uint32_t raw_mask = pdi->color_write_mask[m];
             if ((raw_mask & ~0xFu) != 0u) {
@@ -3963,9 +4065,11 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             const uint32_t g2_mask = ((raw_mask & 8u) >> 3) | ((raw_mask & 4u) >> 1) |
                                      ((raw_mask & 2u) << 1) | ((raw_mask & 1u) << 3);
             st.write_mask[m] = (uint8_t)g2_mask;
-            if (g2_rt_map_blend(pdi, m, &st.blend[m]) != 0) {
+            if (g2_rt_map_blend(pdi, m, &st.blend[m]) != 0 ||
+                g2_rt_map_blend_state(pdi, m, &st.blend_state[m]) != 0) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "unsupported color blend state"; goto fail;
             }
+            st.has_blend_state[m] = 1;
         }
         d->has_draw_state = 1;
         d->state = st;
@@ -3977,7 +4081,11 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 memcmp(&prev_state.raster, &st.raster, sizeof st.raster) != 0 ||
                 memcmp(&prev_state.depth_stencil, &st.depth_stencil, sizeof st.depth_stencil) != 0 ||
                 memcmp(prev_state.blend, st.blend, sizeof st.blend) != 0 ||
-                memcmp(prev_state.write_mask, st.write_mask, sizeof st.write_mask) != 0)
+                memcmp(prev_state.write_mask, st.write_mask, sizeof st.write_mask) != 0 ||
+                memcmp(prev_state.blend_state, st.blend_state, sizeof st.blend_state) != 0 ||
+                memcmp(prev_state.has_blend_state, st.has_blend_state, sizeof st.has_blend_state) != 0 ||
+                prev_state.has_blend_color != st.has_blend_color ||
+                memcmp(prev_state.blend_color, st.blend_color, sizeof st.blend_color) != 0)
                 state_switches++;
         }
         prev_state = st;
