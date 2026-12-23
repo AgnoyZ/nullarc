@@ -113,7 +113,7 @@ class PhxCPPCTests(unittest.TestCase):
             self.assertNotIn('#include <IOKit', text)
             self.assertNotIn('#include <libkern', text)
             self.assertNotIn('wrmsr', text)
-        self.assertIn('kDytcCmdQuery = 0x00000001u', core_h)
+        self.assertIn('kDytcCmdQuery = 0x00000000u', core_h)   # DYTC_CMD_QUERY (0x1 was DYTC_CMD_SET)
         self.assertIn('kDytcCmdGet = 0x00000002u', core_h)
         self.assertIn('kDytcCmdClearMmcOverride = 0x000FB001u', core_h)
         self.assertIn('kDytcCmdDuap = 0x00105001u', core_h)

@@ -31,8 +31,8 @@ struct Fake {
     int alibCalls = 0;
     uint32_t lastCmd = 0;
     uint32_t cmds[8] = {};
-    uint32_t queryResult = 0x0503;  // version 3, caps 0x05
-    uint32_t statusResult = 0x000100D2u;
+    uint32_t queryResult = 0x50340100u;  // DYTC(0) QUERY: rev 5, subrev 0x034, enabled 1
+    uint32_t statusResult = 0x0021F501u; // CB-01 DYTC(2) GET: function 5 (DUAP), mode 0xF (BALANCE)
     uint32_t alibFunc = 0;
     uint32_t alibLen = 0;
     uint8_t alibPacket[32] = {};
@@ -120,15 +120,58 @@ static void testAlibPacketEncoding() {
 }
 
 static void testDytcDecodeAndWhitelist() {
-    const uint32_t raw = (2u & 0xFu) | ((1u & 0x3u) << 4) | ((3u & 0x3u) << 6) | ((1u & 0x3u) << 16);
-    const DytcStatus s = decodeDytcStatus(raw);
-    CHECK(s.function == 2u, "DYTC status function bits [3:0]");
-    CHECK(s.mode == 1u, "DYTC status mode bits [5:4]");
-    CHECK(s.lapmode == 3u, "DYTC status lapmode bits [7:6]");
-    CHECK(s.mmc == 1u, "DYTC status mmc bits [17:16]");
-    CHECK(dytcModePacked(s) == raw, "DYTC decoded packed summary round-trips");
-    CHECK(decodeDytcVersion(0x0503) == 0x03u, "DYTC version low byte");
-    CHECK(decodeDytcVersion(0x00000000) == 0u, "DYTC version zero");
+    // Real ThinkBook CB-01 DYTC(2) GET replies (Item 267): DYTC v5 function bits [11:8], mode
+    // bits [15:12] (Linux drivers/platform/x86/ideapad-laptop.c); low nibble 1/2 is vendor status.
+    const DytcStatus s1 = decodeDytcStatus(0x0021F501u);
+    CHECK(s1.raw == 0x0021F501u, "DYTC status raw word preserved verbatim");
+    CHECK(s1.function == 5u, "CB-01 0x0021F501 function bits [11:8] = 5 (DUAP)");
+    CHECK(s1.mode == 0xFu, "CB-01 0x0021F501 mode bits [15:12] = 0xF (BALANCE)");
+    CHECK(dytcModePacked(s1) == 0x0000F500u, "CB-01 status packs function[11:8]/mode[15:12] = 0xF500");
+    CHECK((dytcModePacked(s1) & ~(kDytcFunctionMask | kDytcModeMask)) == 0u,
+          "packed status only carries DYTC v5 function/mode bits");
+    const DytcStatus s2 = decodeDytcStatus(0x0021F502u);
+    CHECK(s2.function == 5u && s2.mode == 0xFu, "CB-01 0x0021F502 same function 5 / mode 0xF");
+    CHECK(s2.raw == 0x0021F502u, "0x0021F502 raw kept (low nibble is vendor status, not function)");
+    CHECK(s1.function != 1u, "function is not raw[3:0] (old buggy 0x0F mask)");
+    const DytcStatus vendor = decodeDytcStatus(0x0020F000u);
+    CHECK(vendor.function == 0u && vendor.mode == 0xFu, "function/mode masks [11:8]/[15:12] independent");
+
+    // DYTC v5 command words: opcode bits[3:0] (0 QUERY, 1 SET, 2 GET, 0x1FF RESET); a SET word
+    // carries function bits[15:12], mode bits[19:16], valid bit[20].
+    CHECK(kDytcCmdQuery == 0u, "DYTC_CMD_QUERY is 0 (read-only)");
+    CHECK(kDytcCmdQuery != kDytcCmdSet, "query word is not DYTC_CMD_SET (old 0x1 bug)");
+    CHECK(kDytcCmdGet == 2u, "DYTC_CMD_GET is 2 (read-only)");
+    CHECK(kDytcCmdReset == 0x1FFu, "DYTC_CMD_RESET is 0x1FF (never sent)");
+    struct CmdVec {
+        uint32_t word, fn, mode, valid;
+        const char *what;
+    };
+    const CmdVec vecs[] = {
+        {0x000FB001u, 11u, 0xFu, 0u, "0x000FB001 clear MMC override: SET fn 11 mode 0xF valid 0"},
+        {0x00105001u, 5u, 0u, 1u, "0x00105001 DUAP: SET fn 5 mode 0 valid 1"},
+        {0x0012B001u, 11u, 2u, 1u, "0x0012B001 DUPF: SET fn 11 mode 2 (PERFORM) valid 1"},
+        {0x0013B001u, 11u, 3u, 1u, "0x0013B001 DUBT: SET fn 11 mode 3 (LOW_POWER) valid 1"},
+    };
+    for (const CmdVec &v : vecs) {
+        CHECK((v.word & kDytcOpcodeMask) == kDytcCmdSet, v.what);
+        CHECK(((v.word & kDytcSetFunctionMask) >> kDytcSetFunctionShift) == v.fn, v.what);
+        CHECK(((v.word & kDytcSetModeMask) >> kDytcSetModeShift) == v.mode, v.what);
+        CHECK(((v.word & kDytcSetValidMask) >> kDytcSetValidShift) == v.valid, v.what);
+    }
+
+    // DYTC(0) QUERY reply: revision [31:28], subrevision [27:16], enabled [8]. The old probe's
+    // DYTC(1) reply 0x0021F502 has revision 0 and must decode as unknown, never as raw & 0xFF.
+    const DytcVersion unknown = decodeDytcVersionInfo(0x0021F502u);
+    CHECK(unknown.revision == 0u && unknown.subrevision == 0u && unknown.enabled == 0u,
+          "0x0021F502 is not a DYTC v5 version word (rev nibble 0 -> fields 0)");
+    CHECK(decodeDytcVersion(0x0021F502u) == 0u, "non-version reply decodes to 0 (unknown), not 2");
+    CHECK(decodeDytcVersion(0x00000000u) == 0u, "zero version word decodes to 0");
+    const DytcVersion v5 = decodeDytcVersionInfo(0x50340100u);
+    CHECK(v5.raw == 0x50340100u, "QUERY raw preserved");
+    CHECK(v5.revision == 5u, "QUERY revision bits [31:28]");
+    CHECK(v5.subrevision == 0x034u, "QUERY subrevision bits [27:16]");
+    CHECK(v5.enabled == 1u, "QUERY enabled bit [8]");
+    CHECK(decodeDytcVersion(0x50340100u) == 0x5034u, "packed version (revision<<12)|subrevision");
 
     uint32_t cmds[2] = {0, 0};
     CHECK(isAllowedReassertMode(0), "reassert mode 0 noop whitelisted");
@@ -153,11 +196,12 @@ static void testProbeAndOptInDefaults() {
     c.setSupported(true);
     CHECK(c.probe() == 0, "probe succeeds when VPC0/DYTC answers");
     CHECK(f.dytcCalls == 2, "probe issues exactly DYTC query + get (read-only)");
-    CHECK(f.cmds[0] == 0x00000001u && f.cmds[1] == 0x00000002u, "probe commands are 0x1 query then 0x2 get");
+    CHECK(f.cmds[0] == 0x00000000u && f.cmds[1] == 0x00000002u,
+          "probe commands are 0x0 DYTC_CMD_QUERY then 0x2 DYTC_CMD_GET");
     CHECK(f.alibCalls == 0, "probe never calls ALIB");
-    CHECK(c.dytcVerRaw() == 0x0503u, "probe stores raw DYTC version/caps");
-    CHECK(c.dytcStatusRaw() == 0x000100D2u, "probe stores raw DYTC status");
-    CHECK(c.dytcMode() == 0x000100D2u, "probe stores decoded status");
+    CHECK(c.dytcVerRaw() == 0x50340100u, "probe stores raw DYTC(0) version/caps");
+    CHECK(c.dytcStatusRaw() == 0x0021F501u, "probe stores raw DYTC status");
+    CHECK(c.dytcMode() == 0x0000F500u, "probe stores decoded status (function 5, mode 0xF)");
     CHECK(c.statusCacheValid() && c.statusCacheFresh(), "probe populates a fresh DYTC status cache");
     CHECK(c.statusFetchedMs() == f.now, "probe records the status fetch timestamp");
     CHECK(c.applies() == 0 && c.errors() == 0 && c.rejected() == 0, "probe performs no write action");
@@ -181,7 +225,7 @@ static void testStatusCacheTtlAndPostApplyRefresh() {
     CHECK(!c.statusCacheValid() && !c.statusCacheFresh(), "status cache empty before probe");
     CHECK(c.refreshStatusIfStale() == 0, "first stale refresh populates the cache");
     CHECK(f.dytcCalls == 1 && f.cmds[0] == kDytcCmdGet, "first stale refresh issues one DYTC(2) get");
-    CHECK(c.statusCacheFresh() && c.dytcStatusRaw() == 0x000100D2u, "cache fresh after first refresh");
+    CHECK(c.statusCacheFresh() && c.dytcStatusRaw() == 0x0021F501u, "cache fresh after first refresh");
     CHECK(!c.statusRefreshDue(), "fresh cache needs no refresh");
     CHECK(c.refreshStatusIfStale() == 0 && f.dytcCalls == 1, "fresh cache serves reads with zero ACPI calls");
     f.now += kStatusCacheTtlMs - 1;
