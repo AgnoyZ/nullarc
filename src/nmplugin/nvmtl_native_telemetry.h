@@ -6,6 +6,12 @@
  * nvmtl_native_telemetry.h - Wave 14 (W14-NM2 / Item 250) structured
  * exit-time / on-demand telemetry summary for the opt-in native stack.
  *
+ * Wave 16 (W16-NM3 / Item 266) extends the summary with real-app hit-rate
+ * counters (G2 CB/pass totals, compile rejects, 13-bucket refusal histogram,
+ * CB-level mixed-encoder / uncommitted-enqueue / event-overflow fallbacks,
+ * multipass, blit, AIR->NIR graphics failures, auto-demotion state) and a
+ * sanitized per-app identity (exact executable basename only; zero paths/PII).
+ *
  * Pure C11 formatter (no driver/GPU dependencies) so the exact line format is
  * exercised offline. The driver collects the counters from the existing
  * subsystem accessors and emits one line on stderr when NVMTL_TELEMETRY_SUMMARY
@@ -14,6 +20,14 @@
  *   NVMTL_TELEMETRY_SUMMARY=1     key=value single line (default when enabled)
  *   NVMTL_TELEMETRY_SUMMARY=json  single-line JSON object
  *   unset / 0 / anything else     disabled (strictly default-OFF)
+ *
+ * Backward compatibility: the 14 legacy counters and their KV/JSON key names
+ * are emitted first, byte-for-byte unchanged. The Wave 16 keys are appended
+ * and are emitted only when non-zero (and `app` only when non-empty) so a
+ * fixed-size pre-Wave-16 consumer buffer still observes a complete legacy
+ * line/object. `g2_pass_hit_rate_ppm` / `g2_cb_hit_rate_ppm` are integer
+ * parts-per-million ratios (0 when the denominator is 0) emitted whenever the
+ * corresponding attempt counter is non-zero.
  */
 #ifndef NVMTL_NATIVE_TELEMETRY_H
 #define NVMTL_NATIVE_TELEMETRY_H
@@ -28,6 +42,10 @@ extern "C" {
 #define NVMTL_TELEMETRY_ENV_SUMMARY "NVMTL_TELEMETRY_SUMMARY"
 #define NVMTL_TELEMETRY_EVENT_NAME  "NVMTL_TELEMETRY_SUMMARY"
 
+/* Number of G2 fail-closed refusal buckets (mask bits 0x1 .. 0x1000). */
+#define NVMTL_NATIVE_TELEMETRY_G2_REASON_COUNT 13u
+#define NVMTL_NATIVE_TELEMETRY_APP_MAX         64u
+
 typedef enum {
     NVMTL_TELEMETRY_MODE_OFF = 0,
     NVMTL_TELEMETRY_MODE_KV = 1,
@@ -35,6 +53,7 @@ typedef enum {
 } nvmtl_native_telemetry_mode;
 
 typedef struct {
+    /* ---- Legacy Wave 14 counters (always emitted, unchanged key names) ---- */
     uint64_t g2_native_draws;
     uint64_t g2_radv_fallbacks;
     uint64_t air_nir_compute_hits;
@@ -49,7 +68,69 @@ typedef struct {
     uint64_t surfshare_releases;
     uint64_t surfshare_live_end;
     uint64_t surfshare_peak_live;
+
+    /* ---- Wave 16 W16-NM3 (Item 266) real-app telemetry ---- */
+    char     app[NVMTL_NATIVE_TELEMETRY_APP_MAX]; /* sanitized exact progname, no path */
+    uint64_t g2_attempts;                          /* G2 pass encode/submit attempts (runtime) */
+    uint64_t g2_submits;                           /* G2 pass native submits (runtime) */
+    uint64_t g2_pass_attempts;                     /* G2 pass attempts seen at commit (CB-level) */
+    uint64_t g2_passes_native;                     /* G2 passes that submitted natively (CB-level) */
+    uint64_t g2_cb_total;                          /* command buffers that attempted G2 */
+    uint64_t g2_cb_native;                         /* command buffers with >=1 native G2 pass */
+    uint64_t g2_compile_rejects;                   /* G2 VS/PS graphics compile refusals */
+    /* 13-bucket refusal histogram, index i == mask bit (1 << i): 0x1..0x1000. */
+    uint64_t g2_fallback_hist[NVMTL_NATIVE_TELEMETRY_G2_REASON_COUNT];
+    uint64_t g2_cb_mixed_encoder_fallbacks;        /* G2 CB refused: render+blit/compute/multi-encoder */
+    uint64_t g2_cb_uncommitted_enqueue_fallbacks;  /* G2 CB refused: uncommitted enqueued predecessor */
+    uint64_t g2_cb_event_overflow_fallbacks;       /* G2 CB refused: >1 wait/signal event */
+    uint64_t g2_coh_radv_boundaries;               /* G2-surface VMID-B planes crossing a RADV boundary */
+    uint64_t g2_coh_desync_rejects;                /* native G2 commits refused fail-closed (coherency) */
+    uint64_t multipass_attempts;
+    uint64_t multipass_submits;
+    uint64_t multipass_fallbacks;
+    uint64_t multipass_passes_emitted;
+    uint64_t multipass_transitions_emitted;
+    uint64_t multipass_rt_to_tex_edges;
+    uint64_t blit_native_ok;
+    uint64_t blit_native_fallbacks;
+    uint64_t blit_native_cb_submitted;
+    uint64_t blit_native_bytes;
+    uint64_t blit_copy_buf;
+    uint64_t blit_fill_buf;
+    uint64_t blit_buf_to_tex;
+    uint64_t blit_tex_to_buf;
+    uint64_t blit_tex_to_tex;
+    uint64_t air_nir_graphics_unsupported_fallbacks;
+    uint64_t air_nir_graphics_compile_failures;
+    uint64_t native_fallback_forced;               /* 1 once auto-demotion latched RADV */
+    uint64_t native_transport_failures;            /* native transport failures counted by resilience */
 } nvmtl_native_telemetry_counters;
+
+/* Command-buffer-level G2 counters owned by the telemetry module (lock-free atomics). */
+typedef struct {
+    uint64_t g2_cb_total;
+    uint64_t g2_cb_native;
+    uint64_t g2_pass_attempts;
+    uint64_t g2_passes_native;
+    uint64_t g2_cb_mixed_encoder_fallbacks;
+    uint64_t g2_cb_uncommitted_enqueue_fallbacks;
+    uint64_t g2_cb_event_overflow_fallbacks;
+} nvmtl_native_telemetry_cb_stats;
+
+/* CB-level fallback reason bits for nvmtl_native_telemetry_note_g2_cb_fallback(). */
+#define NVMTL_TELEMETRY_CB_FB_MIXED_ENCODER        (1u << 0)
+#define NVMTL_TELEMETRY_CB_FB_UNCOMMITTED_ENQUEUE  (1u << 1)
+#define NVMTL_TELEMETRY_CB_FB_EVENT_OVERFLOW       (1u << 2)
+
+void nvmtl_native_telemetry_cb_stats_reset(void);
+void nvmtl_native_telemetry_cb_stats_get(nvmtl_native_telemetry_cb_stats *out);
+void nvmtl_native_telemetry_note_g2_cb(int native);
+void nvmtl_native_telemetry_note_g2_passes(uint64_t attempted, uint64_t native);
+void nvmtl_native_telemetry_note_g2_cb_fallback(uint32_t reasons);
+
+/* Sanitize an executable identity into `out` (basename only, [A-Za-z0-9_.-], other bytes '_').
+ * Never emits a path separator or a personal path. Always NUL-terminates when cap > 0. */
+void nvmtl_native_telemetry_sanitize_app(const char *progname, char *out, size_t cap);
 
 /* Parse NVMTL_TELEMETRY_SUMMARY. Only "1"/"kv" (KV) and "json" (JSON) enable
  * output; everything else stays OFF. NULL-safe. */

@@ -33,6 +33,7 @@
 #include "nvmtl_pm4_gfx11_tex.h"
 #include "nvmtl_pm4_gfx11_blit.h"
 #include "nvmtl_native_compute.h"
+#include "nvmtl_native_buf_coh.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -476,6 +477,134 @@ void nvmtl_vk_native_blit_count_fallback(nvmtl_blit_fallback_reason why);
 
 /* Copy a snapshot of the native blit telemetry counters into *out. */
 void nvmtl_vk_native_blit_stats(NVMTLNativeBlitStats *out);
+
+/* ---- Wave 16 W16-NM3 (Item 266): real-app coherency, auto-demotion & capture guards ------------------------ */
+
+/* Auto-demotion / transport-failure observability. `transport_failures` is the cumulative count of native
+ * transport failures recorded by the resilience policy; `fallback_forced` is 1 once native fallback has been
+ * latched (>=2 failures in 30 s, or kernel fail-closed). Safe to call on the default (RADV) path. */
+void nvmtl_vk_native_resilience_stats(uint64_t *transport_failures, int *fallback_forced);
+
+/* G2-surface VMID-B plane RADV-boundary counters. `radv_boundaries` counts RADV submissions that touched a
+ * G2-surface (depth/stencil or color/sampled) plane; `desync_rejects` counts native G2 commits refused
+ * fail-closed because such a plane's VMID-A/RADV backing could not be synchronized. */
+void nvmtl_vk_native_coh_stats(uint64_t *radv_boundaries, uint64_t *desync_rejects);
+void nvmtl_vk_native_coh_note_desync_reject(void);
+
+/* Pure-C G2 surface backing coherency policy (nvmtl_native_buf_coh.h state machine).
+ *
+ * A G2 surface plane (depth/stencil SW_64KB_Z_X or color/sampled SW_LINEAR) is a dedicated VMID-B BO with
+ * radv_map == NULL. It is written by native G2 and read/written by RADV fallback passes through the separate
+ * VMID-A image. Because there is no CPU-mappable RADV alias to copy through, any boundary that would need a
+ * B->A or A->B transfer latches the sticky `fail_closed` flag (desync): subsequent native G2 commits refuse
+ * fail-closed to RADV instead of binding a stale VMID-B copy. All helpers mutate the state machine exactly
+ * like nvmtl_vk.c so tests/test_wave16_nm3_coherency.c exercises the production rules. */
+typedef enum {
+    NVMTL_G2_COH_OK = 0,              /* no copy needed */
+    NVMTL_G2_COH_WAIT_RADV_REFS = 1,  /* native acquire must wait for in-flight RADV refs to drain */
+    NVMTL_G2_COH_WAIT_NATIVE_REFS = 2,/* RADV boundary must wait for in-flight native refs to drain */
+    NVMTL_G2_COH_COPY_A_TO_B = 3,     /* caller must copy VMID-A -> VMID-B (requires has_radv_alias) */
+    NVMTL_G2_COH_COPY_B_TO_A = 4,     /* caller must copy VMID-B -> VMID-A (requires has_radv_alias) */
+    NVMTL_G2_COH_FAIL_CLOSED = 5      /* dirty transfer impossible: sticky fail_closed latched */
+} nvmtl_g2_surface_coh_action;
+
+static inline nvmtl_g2_surface_coh_action nvmtl_g2_coh_native_acquire(nvmtl_buf_coh *c,
+                                                                      int has_radv_alias,
+                                                                      int *fail_closed)
+{
+    if (!c) return NVMTL_G2_COH_FAIL_CLOSED;
+    if (c->in_flight_radv_refs > 0u) return NVMTL_G2_COH_WAIT_RADV_REFS;
+    const int need = nvmtl_coh_native_acquire(c);
+    if (need == 1 && !has_radv_alias) {
+        if (fail_closed) *fail_closed = 1;
+        return NVMTL_G2_COH_FAIL_CLOSED;
+    }
+    if (fail_closed && *fail_closed) return NVMTL_G2_COH_FAIL_CLOSED;
+    return need ? NVMTL_G2_COH_COPY_A_TO_B : NVMTL_G2_COH_OK;
+}
+
+static inline nvmtl_g2_surface_coh_action nvmtl_g2_coh_radv_before(nvmtl_buf_coh *c,
+                                                                  int has_radv_alias,
+                                                                  int *fail_closed)
+{
+    if (!c) return NVMTL_G2_COH_FAIL_CLOSED;
+    if (c->in_flight_native_refs > 0u) return NVMTL_G2_COH_WAIT_NATIVE_REFS;
+    const int need = nvmtl_coh_radv_acquire(c);
+    if (need < 0) return NVMTL_G2_COH_FAIL_CLOSED;
+    if (need == 1 && !has_radv_alias) {
+        if (fail_closed) *fail_closed = 1;
+        return NVMTL_G2_COH_FAIL_CLOSED;
+    }
+    if (fail_closed && *fail_closed) return NVMTL_G2_COH_FAIL_CLOSED;
+    return need ? NVMTL_G2_COH_COPY_B_TO_A : NVMTL_G2_COH_OK;
+}
+
+static inline nvmtl_g2_surface_coh_action nvmtl_g2_coh_radv_after(nvmtl_buf_coh *c,
+                                                                 int gpu_wrote,
+                                                                 int has_radv_alias,
+                                                                 int *fail_closed)
+{
+    if (!c) return NVMTL_G2_COH_FAIL_CLOSED;
+    const int need = nvmtl_coh_radv_release(c, gpu_wrote ? 1 : 0);
+    if (need == 1) {
+        if (!has_radv_alias) {
+            if (fail_closed) *fail_closed = 1;
+            return NVMTL_G2_COH_FAIL_CLOSED;
+        }
+        return NVMTL_G2_COH_COPY_A_TO_B;
+    }
+    return NVMTL_G2_COH_OK;
+}
+
+static inline void nvmtl_g2_coh_radv_abort(nvmtl_buf_coh *c, int *fail_closed)
+{
+    (void)fail_closed; /* sticky desync is never cleared by an aborted boundary */
+    if (c) nvmtl_coh_radv_abort(c);
+}
+
+/* Native G2 may bind the VMID-B plane only when the sticky desync flag is clear and no RADV ref is live. */
+static inline int nvmtl_g2_coh_native_usable(const nvmtl_buf_coh *c, int fail_closed)
+{
+    if (!c || fail_closed) return 0;
+    if (c->in_flight_radv_refs != 0u) return 0;
+    return c->state != NVMTL_COH_RADV;
+}
+
+/* Attachment subresource guard: G2 captures only level 0 / slice 0 / depthPlane 0 until render-to-mip/slice
+ * support lands; any other subresource fails closed (never silently target mip 0 / slice 0). */
+static inline int nvmtl_g2_attachment_subresource_supported(uint32_t level, uint32_t slice, uint32_t depth_plane)
+{
+    return level == 0u && slice == 0u && depth_plane == 0u;
+}
+
+/* Sampled fragment texture guard: G2/G1 T# encoding only models 1-mip, non-array, 1x 2D linear textures.
+ * Mipmapped / arrayed / multisampled / non-2D textures fail closed until the T# encoder supports them. */
+static inline int nvmtl_g2_sampled_texture_supported(uint32_t mtl_tex_type, uint32_t mip_count,
+                                                     uint32_t array_length, uint32_t sample_count)
+{
+    if (mtl_tex_type != 2u /* MTLTextureType2D */) return 0;
+    if (mip_count > 1u || array_length > 1u || sample_count > 1u) return 0;
+    return 1;
+}
+
+/* Command-buffer-level G2 fallback classifier (mirrors nvmtlTryNativeCommit in NVMTLObjects.m). Returns a
+ * bitmask of NVMTL_NATIVE_CB_FB_* reasons; 0 when the CB was not a G2 attempt or had no CB-level reason. */
+#define NVMTL_NATIVE_CB_FB_MIXED_ENCODER        (1u << 0)
+#define NVMTL_NATIVE_CB_FB_UNCOMMITTED_ENQUEUE  (1u << 1)
+#define NVMTL_NATIVE_CB_FB_EVENT_OVERFLOW       (1u << 2)
+
+static inline uint32_t nvmtl_native_g2_cb_fallback_reasons(int g2_used, int n_enc, int blit_used,
+                                                           int has_blit_rec, int has_compute_rec,
+                                                           int uncommitted_enqueued, int event_overflow)
+{
+    if (!g2_used) return 0u;
+    uint32_t r = 0u;
+    if (n_enc != 1 || blit_used || has_blit_rec || has_compute_rec)
+        r |= NVMTL_NATIVE_CB_FB_MIXED_ENCODER;
+    if (uncommitted_enqueued) r |= NVMTL_NATIVE_CB_FB_UNCOMMITTED_ENQUEUE;
+    if (event_overflow) r |= NVMTL_NATIVE_CB_FB_EVENT_OVERFLOW;
+    return r;
+}
 
 #ifdef __cplusplus
 } /* extern "C" */

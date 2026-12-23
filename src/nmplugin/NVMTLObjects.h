@@ -114,6 +114,15 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *function);
 int nvmtl_function_air_nir_compile_graphics(NVMTLFunction *fn, uint32_t stage,
                                             nullarc_air_nir_graphics_result_t *out,
                                             char *err, size_t err_len);
+/* Wave 16 W16-NM3 (Item 266): I-1 FC specialization hand-off for the opt-in G2 pipeline capture. Returns 1 only
+ * when the stage's linked function carries function-constant specializations AND the loader's FC opt-in env
+ * (NVMTL_AIR_COMPILER_FC=1 or NVMTL_AIR_COMPILER_PHASE15=1) is active; outputs point into the function's retained
+ * data. Returns 0 fail-closed (no specs, or FC opt-in off) so an FC module is never compiled without its
+ * specialization values. */
+@class NVMTLRenderPipelineState;
+int nvmtl_g2_pipeline_fc_specs(NVMTLRenderPipelineState *p, int is_fragment,
+                               const nullarc_air_nir_fc_spec_t **specs_out, uint32_t *count_out,
+                               const char **spec_str_out);
 uint64_t nvmtl_resid_for_texture(id t);
 void nvmtl_resid_texture_gone(uint64_t token);
 uint64_t nvmtl_resid_for_sampler(id s);
