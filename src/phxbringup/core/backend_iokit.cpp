@@ -9,6 +9,7 @@
 // Compiled with: -mkernel -fapple-kext -fno-rtti -fno-exceptions -nostdinc -std=c++17 (gate G4).
 // No C++ runtime: no new/delete, no STL, no static constructors that allocate.
 #include "os_iface.h"
+#include "phx_log_ring.h"
 
 #include <IOKit/IOLib.h>
 #include <libkern/OSKextLib.h>
@@ -420,6 +421,14 @@ extern "C" void phx_os_delay_us(phx_os_ctx *c, uint32_t us) { (void)c; IODelay(u
 // libkern/libkern.h, which recommends it over the deprecated vsprintf). Bounded: no unbounded varargs go into IOLog
 // and no allocation. (An earlier version kept a 64-line ring in the ctx for a shell to republish; nothing ever read
 // it, and it needed a second unproven libc call, strlcpy. Both the ring and the copy are gone. See gate K2.)
+//
+// Item 268 (Part A): the 12 KiB static BSS ring below is that observability gap closed properly: every formatted
+// phx[E/I/D] line is recorded with a monotonic sequence number, level and NUL-terminated truncated text BEFORE the
+// unchanged IOLog/os_log calls. On this macOS the EFI-injected image's IOLog/os_log lines are dropped by the kernel's
+// unified-log sender resolution, so the ring is the only in-kernel copy; it is read back read-only through selector
+// 114 op 1 (no new sysctl OID, no KPI import, no allocation, lock-free/atomic). 64 slots x 192 B = 12 KiB BSS.
+static phx::logring::Ring g_phxLogRing;
+
 extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
     (void)c;
     char buf[192];
@@ -429,6 +438,7 @@ extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
     va_end(ap);
     buf[sizeof(buf) - 1] = 0;
     const char levelChar = level == PHX_OS_LOG_ERROR ? 'E' : level == PHX_OS_LOG_INFO ? 'I' : 'D';
+    g_phxLogRing.write(levelChar, buf);
     IOLog("phx[%c] %s\n", levelChar, buf);
     // Item 265 P1: IOLog is not persisted to the unified log or /var/log/system.log on this machine (the
     // 2026-12-23 hang left no phx[I]/phx[E] line in either), which is the observability gap behind the unattributed
@@ -441,6 +451,21 @@ extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
         os_log(OS_LOG_DEFAULT, "phx[I] %{public}s", buf);
     else
         os_log(OS_LOG_DEFAULT, "phx[D] %{public}s", buf);
+}
+
+// Read-only accessors over the static log ring (phx_log_ring.h). Defined here for the kernel; backend_sim.cpp
+// provides the same two symbols for the offline tests. No allocation, no lock, bounded copy.
+extern "C" int phx_log_ring_get_info(struct phx_log_ring_info *out) {
+    if (!out) return 0;
+    const phx_log_ring_info i = g_phxLogRing.info();
+    out->last_seq = i.last_seq;
+    out->first_seq = i.first_seq;
+    out->count = i.count;
+    out->capacity = i.capacity;
+    return 1;
+}
+extern "C" int phx_log_ring_read(uint64_t seq, struct phx_log_ring_entry *out) {
+    return g_phxLogRing.readEntry(seq, out) ? 1 : 0;
 }
 
 // ---- 18 sysctl: lazily registered, as the live kext does on the first client --------------------------------

@@ -47,7 +47,8 @@ enum {
                                       PHXN_HELLO_F_SURFSHARE / PHXN_INFO_SURFSHARE; the selector number is reserved
                                       here, the struct is versioned, and ABI 1.12 itself is unchanged. */
     PHXN_SEL_BOIMPORTHOST = 21,    /* ABI 1.9: in [0] host VA [1] size [2] flags 0 [3] GPU VA 0 -> out [0] handle [1] size [2] 0 [3] bits */
-    /* Phoenix-only debug selectors: root, and only with the boot-arg phxdebug=1. */
+    /* Phoenix-only debug selectors: root, and only with the boot-arg phxdebug=1. Exception (Item 268): selector
+     * 114 op 1 (log-ring readout) is root-only WITHOUT phxdebug=1 and is compiled in every build (read-only). */
     PHXN_SEL_DBG_SMU   = 100,  /* in: [0] SMU 13.0.4 message id (allow-list) [1] argument   out: [0] response [1] argument register after */
     PHXN_SEL_DBG_PSP_RING = 101, /* in: [0] op (1 create KM ring, 2 destroy, 3 status) [1] VRAM byte offset (create)
                                     out: [0] C2PMSG_64 after [1] ring MC address [2] region was zero (create) [3] C2PMSG_67 (wptr) */
@@ -70,7 +71,9 @@ enum {
     PHXN_SEL_DBG_VRAM_WRITE = 109, /* in: [0] VRAM byte offset (dword-aligned) [1] dword value; writes via BAR0. */
     PHXN_SEL_DBG_ADOPTQ = 112,     /* in: [0] ring VRAM off [1] ring dwords [2] wb VRAM off (wptr shadow at +16) [3] doorbell byte off [4] wptr [5] fence VRAM off | queue (0 compute, 1 gfx) */
     PHXN_SEL_DBG_CLAIM = 113,      /* in: [0] 1 = mark the GPU driven (nmxgpu-claimed) and re-run matching so PhxAccel starts. */
-    PHXN_SEL_DBG_FAULT = 114,      /* in: [0] 0 (query). Read-only first-fault snapshot, 16 scalar outputs:
+    PHXN_SEL_DBG_FAULT = 114,      /* in: [0] op. Read-only first-fault snapshot + in-kernel log-ring readout.
+                                      op 0 (first-fault query; root AND phxdebug=1, dropped when PHX_DEBUG_SELECTORS=0):
+                                      in: [0] 0; out: 16 scalar outputs:
                                       [0] magic 0x50484631 ('PHF1')
                                       [1] valid | reason<<8 | queue<<16 | stage<<24
                                           (reason: 1 hang stage 1, 2 stage 2, 3 stage 3, 4 wait timeout, 5 soft reset;
@@ -81,7 +84,17 @@ enum {
                                       [10] head | tail<<32       [11] wptr | doneEnd<<32
                                       [12] GPUVM context          [13] GPUVM last seq for that VMID
                                       [14] proc_name[0..7]        [15] proc_name[8..15]
-                                      All zero but the magic when valid == 0 (a healthy device). Never writes. */
+                                      All zero but the magic when valid == 0 (a healthy device). Never writes.
+                                      op 1 (log ring, Item 268 additive op on the same selector):
+                                      root-only (kIOClientPrivilegeAdministrator) and does NOT require phxdebug=1;
+                                      compiled in even when PHX_DEBUG_SELECTORS == 0 (strictly read-only, bounded,
+                                      allocation-free, no GPU hardware access). Non-root -> kIOReturnNotPrivileged.
+                                      in: [0] 1 [1] from_seq (0 = oldest retained) [2] max entries (1..64);
+                                          structureOutput = max * sizeof(phxn_log_entry) (192 B each)
+                                      out: [0] magic 0x50484C31 ('PHL1') [1] last_seq [2] first_seq
+                                           [3] retained count [4] capacity (64) [5] entries copied
+                                      Read-only bounded snapshot of the 12 KiB in-kernel static log ring
+                                      (64 x 192 B; entries are phxn_log_entry). Never writes, never allocates. */
     PHXN_SEL_DBG_SYSMEM = 111,     /* in: [0] op (1 alloc [1] bytes, 2 read [1] off, 3 write [1] off [2] val, 4 free)  out: [0] phys  [1] len/value */
     PHXN_SEL_DBG_DOORBELL = 110,   /* in: [0] doorbell BAR2 byte offset (8-aligned) [1] value lo [2] value hi; writes a 64-bit doorbell. */
 
@@ -375,12 +388,22 @@ struct phxn_info {
     uint32_t reserved[8];
 };
 
+/* One entry of the selector-114 op-1 log-ring readout (Item 268): 192 B, the same layout as the kernel's
+ * core/phx_log_ring.h phx_log_ring_entry. */
+struct phxn_log_entry {
+    uint64_t seq;          /* 1-based monotonic sequence number */
+    uint8_t  level;        /* 'E', 'I' or 'D' */
+    uint8_t  reserved[7];  /* zero */
+    char     text[176];    /* NUL-terminated, truncated to 175 characters */
+};
+
 static_assert(sizeof(struct phxn_gem_create_in) == 32, "gem_create_in is 32 B");
 static_assert(sizeof(struct phxn_gem_va) == 64, "gem_va is 64 B");
 static_assert(sizeof(struct phxn_ctx) == 16, "ctx is 16 B");
 static_assert(sizeof(struct phxn_cs_ib) == 32, "cs_ib is 32 B");
 static_assert(sizeof(struct phxn_cs_in) == 32, "cs_in is 32 B");
 static_assert(sizeof(struct phxn_info) == 192, "info is 192 B");
+static_assert(sizeof(struct phxn_log_entry) == 192, "log entry is 192 B");
 
 /* The non-root VCN 4.0.2 decode ABI (Item #36 Milestone 2) is additive on 1.12: selectors 120..125, the
  * PHXN_HELLO_F_VCN / PHXN_INFO_VCN capability bits and the phxn_vcn_* wire structs. Kept in its own header so the

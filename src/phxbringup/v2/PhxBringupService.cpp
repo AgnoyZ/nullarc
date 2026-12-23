@@ -279,6 +279,7 @@ bool PhxBringup::start(IOService *provider) {
     budget_.init(os_);
     for (uint32_t i = 0; i < phx::vm::kMaxCtx; i++) {
         spaces_[i].init(os_);
+        spaces_[i].budget = &budget_;   // Item 268: page-table refusals count in debug.phx_mem_ref_pt / _alloc
         ctxInUse_[i] = false;
     }
     retire_.d = this;

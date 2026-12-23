@@ -10,6 +10,7 @@
 // No IOKit. Only POSIX threads. Nothing here is ever linked into a kext.
 #include "os_iface.h"
 #include "os_iface_sim.h"
+#include "phx_log_ring.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -111,6 +112,9 @@ struct phx_os_ctx {
     uint64_t  next_phys;
     int64_t   live_objects, live_bytes, peak_objects, peak_bytes;
     uint32_t  fail_alloc_after;   // guarded by ctx_lock
+    uint32_t  fail_info_after;    // guarded by ctx_lock (Item 268: deterministic "kernel map" refusal test)
+    void    (*alloc_hook)(void *);  // Item 268: test-only hook after a successful SYS_PAGES/CONTIG alloc
+    void     *alloc_hook_user;
     // sysctl registry
     Sysctl   *sysctls;  uint32_t nsysctl;
     // EFI map
@@ -412,6 +416,11 @@ extern "C" int phx_os_mem_alloc(phx_os_ctx *c, int kind, uint64_t bytes, uint64_
     if (o > __atomic_load_n(&c->peak_objects, __ATOMIC_ACQUIRE)) __atomic_store_n(&c->peak_objects, o, __ATOMIC_RELEASE);
     if (b > __atomic_load_n(&c->peak_bytes, __ATOMIC_ACQUIRE))     __atomic_store_n(&c->peak_bytes, b, __ATOMIC_RELEASE);
     *out = m;
+    pthread_mutex_lock(&c->ctx_lock);
+    void (*hook)(void *) = c->alloc_hook;
+    void *hookUser = c->alloc_hook_user;
+    pthread_mutex_unlock(&c->ctx_lock);
+    if (hook) hook(hookUser);
     return 0;
 }
 
@@ -441,6 +450,16 @@ extern "C" void phx_os_mem_free(phx_os_ctx *c, phx_os_mem *m) {
 
 extern "C" int phx_os_mem_info(phx_os_ctx *c, const phx_os_mem *m, uint64_t offset, struct phx_os_mem_info *out) {
     if (!m || m->magic != kMemMagic || offset >= m->bytes) return 1;
+    if (c) {
+        pthread_mutex_lock(&c->ctx_lock);
+        int fail = 0;
+        if (c->fail_info_after) {
+            c->fail_info_after--;
+            if (c->fail_info_after == 0) fail = 1;
+        }
+        pthread_mutex_unlock(&c->ctx_lock);
+        if (fail) return 1;
+    }
     if (out) {
         out->bytes = m->bytes; out->kind = m->kind; out->kva = m->kva;
         const uint64_t off = offset & ~(PHX_OS_PAGE_BYTES - 1);
@@ -697,13 +716,20 @@ extern "C" void phx_os_sim_advance(phx_os_ctx *c, uint64_t ns) { __atomic_fetch_
 // =====================================================================================================
 //  17-18 bounded log and sysctl registry
 // =====================================================================================================
+// Item 268: the static 12 KiB ring mirrors the kext backend's (phx_log_ring.h); the sim records every formatted
+// line here too so offline tests can exercise the exact recording path and the read-only accessors.
+static phx::logring::Ring g_phxLogRing;
+
 extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
     char buf[160];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    buf[sizeof(buf) - 1] = 0;
+    const char levelChar = level == PHX_OS_LOG_ERROR ? 'E' : level == PHX_OS_LOG_INFO ? 'I' : 'D';
+    g_phxLogRing.write(levelChar, buf);
     pthread_mutex_lock(&c->ctx_lock);
     if (c->log_count < kLogCap) {
         snprintf(c->log_lines[(c->log_head + c->log_count) % kLogCap], sizeof(c->log_lines[0]), "[%c] %s",
-                 level == PHX_OS_LOG_ERROR ? 'E' : level == PHX_OS_LOG_INFO ? 'I' : 'D', buf);
+                 levelChar, buf);
         c->log_count++;
     } else {
         c->log_dropped++;   // the ring is full: the oldest line is overwritten (bounded, rate-capped by design)
@@ -714,6 +740,19 @@ extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
     const int stderr_too = c->cfg.log_to_stderr;
     pthread_mutex_unlock(&c->ctx_lock);
     if (stderr_too) { fprintf(stderr, "phx_os_sim: %s\n", buf); }
+}
+
+extern "C" int phx_log_ring_get_info(struct phx_log_ring_info *out) {
+    if (!out) return 0;
+    const phx_log_ring_info i = g_phxLogRing.info();
+    out->last_seq = i.last_seq;
+    out->first_seq = i.first_seq;
+    out->count = i.count;
+    out->capacity = i.capacity;
+    return 1;
+}
+extern "C" int phx_log_ring_read(uint64_t seq, struct phx_log_ring_entry *out) {
+    return g_phxLogRing.readEntry(seq, out) ? 1 : 0;
 }
 
 extern "C" int phx_os_sysctl_register(phx_os_ctx *c, const struct phx_os_sysctl_def *defs, uint32_t count) {
@@ -815,6 +854,12 @@ extern "C" void phx_os_sim_leaks(phx_os_ctx *c, uint32_t *objects, uint64_t *byt
 
 extern "C" void phx_os_sim_fail_next_alloc(phx_os_ctx *c, uint32_t n) {
     pthread_mutex_lock(&c->ctx_lock); c->fail_alloc_after = n; pthread_mutex_unlock(&c->ctx_lock);
+}
+extern "C" void phx_os_sim_fail_next_info(phx_os_ctx *c, uint32_t n) {
+    pthread_mutex_lock(&c->ctx_lock); c->fail_info_after = n; pthread_mutex_unlock(&c->ctx_lock);
+}
+extern "C" void phx_os_sim_mem_alloc_hook(phx_os_ctx *c, void (*fn)(void *), void *user) {
+    pthread_mutex_lock(&c->ctx_lock); c->alloc_hook = fn; c->alloc_hook_user = user; pthread_mutex_unlock(&c->ctx_lock);
 }
 
 extern "C" const struct phx_os_sim_violation *phx_os_sim_last_violation(phx_os_ctx *c) {

@@ -191,6 +191,9 @@ build/vcndecode: tools/phxctl/vcndecode.cpp src/vcn/phx_vcn_vram_device.cpp src/
 # Phase 1 selector-23 acceptance workload: ObjC++/Metal + the production selector-23 C client. Its GPU/driver path
 # is opt-in (`--live`); `make test-surface-accept` and tests/test_phx_surface_accept.py only run `--self-check`
 # (pure logic + a CPU-fixture two-process Mach-port/IOSurface plumbing run), which needs no GPU and no kext.
+build/phx_log_dump: tools/phx-log-dump/phx_log_dump.c | build
+	clang -std=gnu11 -O2 -Wall -Wextra -Werror tools/phx-log-dump/phx_log_dump.c -framework IOKit -framework CoreFoundation -o $@
+
 build/phx_surface_accept: tools/phx_surface_accept.mm tools/phx_publish_evidence.h tools/phx_warmup.h src/uapi/phx_surf_share_c.cpp src/uapi/phx_surf_share_client.cpp \
         src/uapi/phx_surf_share_c.h src/uapi/phx_surf_share_client.h src/uapi/phx_surf_span.h src/phxbringup/PhxNativeABI.h
 	mkdir -p build
@@ -1593,6 +1596,7 @@ test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity $(TEST_BIN_DIR)
 	python3 -B tests/test_phxctl_cli.py
 	python3 -B tests/test_phxctl_mesboot_idle.py
 	python3 -B tests/test_phx_boot_bringup.py
+	python3 -B tests/test_phx_log_dump_cli.py
 	python3 -B tests/test_phx_v2_startup.py
 	python3 -B tests/test_v2_startup_stage.py
 	python3 -B tests/test_v2_startup_cutover.py
@@ -2291,9 +2295,10 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
                    test_mes11_bootstrap test_fw_stage_bootstrap test_phase2_integration \
                    test_sysctl_oid_capacity test_smu13_throttler_diag \
-                   test_gfx11_reset test_softreset_liveness test_bo_table_spill
+                   test_gfx11_reset test_softreset_liveness test_bo_table_spill \
+                   test_log_ring test_pt_refusal_accounting
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
-                   tsan_gpuvm_prepare tsan_vcn_churn
+                   tsan_gpuvm_prepare tsan_vcn_churn tsan_log_ring
 
 # G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
 # live kext runs, made by tools/build34_uma_stage.py from the pinned file), for test_pinned_parity.
