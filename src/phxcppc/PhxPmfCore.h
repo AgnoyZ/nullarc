@@ -9,8 +9,14 @@
 //   VPC0.DYTC(0x00000000)  read-only DYTC v5 QUERY (version/caps; DYTC_CMD_QUERY)
 //   VPC0.DYTC(0x00000002)  read-only DYTC v5 GET status (function/mode; DYTC_CMD_GET)
 //   VPC0.DYTC(0x000FB001)  clear any BIOS MMC override (DYTC SET: function 11, mode 0xF, valid 0)
-//   VPC0.DYTC(0x00105001)  enter DUAP (DYTC SET: function 5, mode 0, valid 1; AC 50 W SPL/sPPT, 65 W fPPT)
-//   \_SB.ALIB(0x0C, Buffer(17))  equalized SMU13 STAPM = fPPT = sPPT power limit in mW
+//   VPC0.DYTC(0x00105001)  enter DUAP (DYTC SET: function 5, mode 0, valid 1; AC 50 W OEM table)
+//   VPC0.DYTC(0x0012B001)  enter DUPF (DYTC SET: function 11 MMC, mode 2, valid 1; AC 65 W OEM table)
+//   VPC0.DYTC(0x0013B001)  enter DUBT (DYTC SET: function 11 MMC, mode 3, valid 1; AC 22 W OEM table)
+//   \_SB.ALIB(0x0C, Buffer(17))  legacy 17-byte STAPM/fPPT/sPPT packet, kept backward-compatible.
+//       CB-01 Item 267 RCA: the OEM power path is the 27-byte XSMU packet sent by VPC0.TCAM/DYTC
+//       (tags 0x2E/0x26/0x27/0x2C/0x22 -> MP1 0x4A/0x37/0x38/0x3D/0x33), not these ALIB tags
+//       0x05/0x06/0x07 (a proven no-op for StapmCurrentLimit on CB-01). The sysctl/encoder remain
+//       unchanged for existing tests and ABI compatibility.
 //
 // Item 267: DYTC v5 command/status bit positions now follow Linux
 // drivers/platform/x86/ideapad-laptop.c (DYTC_CMD_* / DYTC_GET_*):
@@ -24,8 +30,9 @@
 // Safety rails enforced here (never EAGAIN: XNU sysctl_root() spins forever on EAGAIN):
 //   * ALIB mW is 0 (disabled, no call) or strictly within [15000, 50000]; anything else returns
 //     EINVAL and counts in `rejected` without touching the firmware.
-//   * DYTC reassert is whitelisted to 0 (noop) and 1 (DUAP: 0x000FB001 then 0x00105001). No raw
-//     32-bit command can be injected; unknown modes return EINVAL.
+//   * DYTC reassert is a strict whitelist: 0 (noop), 1 (DUAP: 0x000FB001 then 0x00105001),
+//     2 (DUPF: 0x0012B001), 3 (DUBT: 0x0013B001). No raw 32-bit command can be injected; unknown
+//     modes return EINVAL and count in `rejected` without touching the firmware.
 //   * Two write actions must be at least 1000 ms apart; a faster request returns EBUSY.
 //   * Three consecutive ACPI failures latch `disarmed` (writes return EBUSY) until reset/reboot.
 //   * Default state is disabled: probe() only issues read-only queries; no write happens until a
@@ -45,9 +52,16 @@ constexpr uint32_t kDytcCmdQuery = 0x00000000u;
 constexpr uint32_t kDytcCmdSet = 0x00000001u;
 constexpr uint32_t kDytcCmdGet = 0x00000002u;
 constexpr uint32_t kDytcCmdReset = 0x000001FFu;
-// The two CB-01 SET words verified by SSDT-DYTC-50W.aml: clear MMC override, then enter DUAP.
+// CB-01 SET words verified from the live SSDT-1 VPC0.DYTC ASL: clear MMC override, then enter DUAP
+// (function 5, valid 1 -> ITSV |= 0x20, ITSM=5). DUPF/DUBT use the MMC function 11 with mode 2/3:
+//   DUPF 0x0012B001 -> ITSV |= 0x800, MMCM=0x15, ITSM=0x15, XSMU [65000, 13, 512, 3751, 10880]
+//   DUBT 0x0013B001 -> ITSV |= 0x800, MMCM=0x19, ITSM=0x19, XSMU [22000, 171, 169, 4796, 7936]
+// Because ITSV bit 11 (0x800) outranks DUAP's ITSV bit 5 (0x20) in the ASL priority chain, reverting
+// from DUPF/DUBT to DUAP must send 0x000FB001 (clear MMC) before 0x00105001 (DUAP).
 constexpr uint32_t kDytcCmdClearMmcOverride = 0x000FB001u;
 constexpr uint32_t kDytcCmdDuap = 0x00105001u;
+constexpr uint32_t kDytcCmdDupf = 0x0012B001u;
+constexpr uint32_t kDytcCmdDubt = 0x0013B001u;
 // DYTC SET word encoding (Linux DYTC_SET_FUNCTION / DYTC_SET_VALID_CMD / DYTC_CMD_SET):
 constexpr uint32_t kDytcOpcodeMask = 0x0000000Fu;
 constexpr uint32_t kDytcSetFunctionMask = 0x0000F000u;
@@ -59,7 +73,9 @@ constexpr uint32_t kDytcSetValidShift = 20u;
 
 // ALIB power-limit packet (SSDT-DYTC-50W.aml PLVL / firmware A032->A018 contract):
 //   { 0x11, 0x00, 0x05, mw_le32, 0x06, mw_le32, 0x07, mw_le32 }
-// Tags 0x05 = STAPM, 0x06 = fPPT, 0x07 = sPPT, each little-endian mW.
+// Tags 0x05 = STAPM, 0x06 = fPPT, 0x07 = sPPT, each little-endian mW. Kept backward-compatible for
+// the existing Item 245 sysctl ABI; on CB-01 the OEM modes above use the 27-byte XSMU table via
+// VPC0.TCAM instead (see the header contract note).
 constexpr uint32_t kAlibFuncPowerLimit = 0x0Cu;
 constexpr uint32_t kAlibPacketBytes = 17u;
 constexpr uint32_t kAlibMinMw = 15000u;
@@ -72,10 +88,12 @@ constexpr uint32_t kMaxConsecutiveFailures = 3u;
 // reads instant and lets the bridge evaluate ACPI outside the PMF state lock.
 constexpr uint32_t kStatusCacheTtlMs = 5000u;
 
-// Reassert whitelist. Modes 2/3 (Balanced/Quiet) are intentionally not accepted: only the DUAP
-// encoding is verified on CB-01.
+// Reassert whitelist (strict enum; a raw DYTC word is never accepted as a mode):
+//   0 noop, 1 DUAP (clear MMC then DUAP), 2 DUPF (0x0012B001), 3 DUBT (0x0013B001).
 constexpr uint32_t kReassertNoop = 0u;
 constexpr uint32_t kReassertDuap = 1u;
+constexpr uint32_t kReassertDupf = 2u;
+constexpr uint32_t kReassertDubt = 3u;
 
 // Errno values, mirrored from XNU/Linux <sys/errno.h>. EAGAIN (35) is deliberately absent.
 constexpr int kErrEIO = 5;
@@ -92,6 +110,10 @@ constexpr uint32_t kDytcFunctionMask = 0x00000F00u;
 constexpr uint32_t kDytcFunctionShift = 8u;
 constexpr uint32_t kDytcModeMask = 0x0000F000u;
 constexpr uint32_t kDytcModeShift = 12u;
+// Vendor ITSV status lives in bits [31:16]; ITSV bit 11 (0x800) is the MMC override flag set by the
+// DUPF/DUBT SET words (CB-01 GET replies 0x08212B01 / 0x08213B01) and cleared by 0x000FB001.
+constexpr uint32_t kDytcItsvShift = 16u;
+constexpr uint32_t kDytcItsvMmcMask = 0x00000800u;
 
 struct DytcStatus {
     uint32_t raw;       // raw DYTC(2) GET reply, vendor status bits preserved verbatim
@@ -133,7 +155,8 @@ uint32_t decodeDytcVersion(uint32_t raw);
 uint32_t dytcModePacked(const DytcStatus &s);
 
 bool isAllowedReassertMode(uint32_t mode);
-// Returns 0 (invalid/no commands) or 2 and fills cmds for the whitelisted mode.
+// Returns 0 (noop/invalid/no commands) or 1/2 and fills cmds with the fixed whitelisted sequence
+// (DUAP: 0x000FB001 then 0x00105001; DUPF: 0x0012B001; DUBT: 0x0013B001).
 uint32_t reassertCommands(uint32_t mode, uint32_t cmds[2]);
 
 struct Backend {
