@@ -328,6 +328,7 @@ const char *nvmtl_g1_shadow_diff_skip_reason_name(nvmtl_g1_shadow_diff_skip_reas
     case NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL:   return "native_wait_fail";
     case NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL:  return "ref_readback_fail";
     case NVMTL_G1_DIFF_SKIP_COMPARE_INVALID:    return "compare_invalid";
+    case NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED: return "multipass_unsupported";
     default:                                    return "unknown";
     }
 }

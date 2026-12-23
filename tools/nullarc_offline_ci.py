@@ -616,6 +616,14 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W14E shader ISA registration dedup/reuse (256-slot pool), process-exit SurfaceShare release closure & Case B 6/6 readback",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave15-nm1-g2-multipass-rtt",
+            group="native-metal",
+            extra_groups=("render",),
+            command=("make", "-j1", "test-wave15-nm1"),
+            description="W15-NM1 same-CB multi-pass G2 RTT closure default-on under NVMTL_RENDER_G2=1 (kill switch, 3-pass chain, fail-closed MSAA whole CB, shadow-diff span safety, real-dylib G2 bridge)",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

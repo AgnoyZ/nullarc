@@ -39,11 +39,21 @@ extern "C" {
 
 /* ---- Limits & Constants ----------------------------------------------------------------------------------------- */
 
-/* Wave 7C / P10-3b (Item 206): opt-in live multi-pass commit bridge gate (default OFF).
- * The bridge is active ONLY when NVMTL_RENDER_MULTIPASS is exact "1" AND the G1/G2 native
- * render opt-in contract already holds. Any other value leaves the bridge disabled and
- * every captured multi-pass command buffer fails closed to RADV with COMMIT_BRIDGE_OFF. */
+/* Wave 7C / P10-3b (Item 206) + Wave 15 W15-NM1 (Item 262): live multi-pass commit bridge gate.
+ *
+ * Strict contract:
+ *   - NVMTL_RENDER_MULTIPASS == "0"  -> kill switch: bridge OFF unconditionally.
+ *   - NVMTL_RENDER_MULTIPASS == "1"  -> legacy explicit opt-in: bridge ON (G1/G2 native gates still required).
+ *   - NVMTL_RENDER_MULTIPASS unset/empty -> bridge is DEFAULT-ON iff the native G2 gate is active
+ *     (NVMTL_RENDER_G2=1 / NVMTL_RENDER_G2_ENABLE=1 with the strict G1 contract); default-OFF when
+ *     NVMTL_RENDER_G2 is unset/0.
+ *   - NVMTL_RENDER_MULTIPASS any other value -> OFF (strict fail-closed).
+ * When OFF, every captured multi-pass command buffer fails closed to RADV with COMMIT_BRIDGE_OFF. */
 #define NVMTL_MP_ENV_RENDER_MULTIPASS        "NVMTL_RENDER_MULTIPASS"
+
+/* Pure default-on/kill-switch decision (no getenv): exact "0" always disables; exact "1" enables;
+ * unset/empty/other defers to g2_optin_active (default-ON under NVMTL_RENDER_G2=1). */
+int nvmtl_mp_bridge_parse_env_ex(const char *enable_env, int g2_optin_active);
 
 #define NVMTL_MP_MAX_PASSES                 16u
 #define NVMTL_MP_MAX_IB_DWORDS              131072u
@@ -292,8 +302,15 @@ typedef struct {
     uint32_t rt_to_texture_transitions;
     uint32_t total_draws;
     uint32_t ib_dwords;
-    uint32_t set0_bytes_written;
-    uint64_t fallback_mask;
+    uint32_t                 set0_bytes_written;
+    uint64_t                 fallback_mask;
+    /* Wave 15 W15-NM1 (Item 262): per-G2-pass native telemetry aggregated across the sequence so
+     * g2_native_draws / indexed / depth / mrt / textured counters account for multi-pass commits. */
+    uint32_t                 g2_draws;
+    uint32_t                 g2_indexed_draws;
+    uint32_t                 g2_depth_stencil_draws;
+    uint32_t                 g2_mrt_draws;
+    uint32_t                 g2_textured_draws;
     nvmtl_mp_transition_desc transitions[NVMTL_MP_MAX_PASSES];
     nvmtl_mp_ib_validate_info validate_info;
 } nvmtl_mp_submit_result;
@@ -317,9 +334,11 @@ extern int nvmtl_mp_bridge_state_cached;
 
 int nvmtl_mp_bridge_init_from_env(void);
 void nvmtl_mp_bridge_reset_cache(void);
-/* Explicit configuration helper for offline tests / deterministic tooling (no getenv). */
+/* Explicit configuration helper for offline tests / deterministic tooling (no getenv).
+ * enable_env follows the same default-on/kill-switch contract as the live gate ("0" OFF,
+ * "1" ON, NULL/empty -> default-ON when the configured G2 gate is active). */
 void nvmtl_mp_bridge_configure(const char *enable_env, int reset_stats);
-/* Pure parser: returns 1 iff enable_env is exact "1". */
+/* Pure legacy parser: returns 1 iff enable_env is exact "1" (kept for callers/tests). */
 int nvmtl_mp_bridge_parse_env(const char *enable_env);
 
 static inline int nvmtl_mp_bridge_enabled(void)

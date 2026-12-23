@@ -125,16 +125,33 @@ int nvmtl_mp_bridge_parse_env(const char *enable_env)
     return (enable_env && enable_env[0] == '1' && enable_env[1] == '\0') ? 1 : 0;
 }
 
+int nvmtl_mp_bridge_parse_env_ex(const char *enable_env, int g2_optin_active)
+{
+    /* Wave 15 W15-NM1 (Item 262): NVMTL_RENDER_MULTIPASS is a kill switch / explicit override.
+     *   "0"            -> OFF unconditionally (kill switch)
+     *   "1"            -> ON (legacy explicit opt-in; G1/G2 native gates still required)
+     *   unset/empty    -> default-ON iff the native G2 gate (NVMTL_RENDER_G2=1) is active
+     *   any other value -> OFF (strict fail-closed) */
+    if (enable_env && enable_env[0] != '\0') {
+        if (enable_env[0] == '0' && enable_env[1] == '\0') return 0;
+        if (enable_env[0] == '1' && enable_env[1] == '\0') return 1;
+        return 0;
+    }
+    return g2_optin_active ? 1 : 0;
+}
+
 void nvmtl_mp_bridge_configure(const char *enable_env, int reset_stats)
 {
     __atomic_store_n(&nvmtl_mp_bridge_state_cached,
-                     nvmtl_mp_bridge_parse_env(enable_env) ? 1 : 0, __ATOMIC_RELEASE);
+                     nvmtl_mp_bridge_parse_env_ex(enable_env, nvmtl_g2_runtime_enabled()) ? 1 : 0,
+                     __ATOMIC_RELEASE);
     if (reset_stats) nvmtl_mp_stats_reset();
 }
 
 int nvmtl_mp_bridge_init_from_env(void)
 {
-    const int st = nvmtl_mp_bridge_parse_env(getenv(NVMTL_MP_ENV_RENDER_MULTIPASS)) ? 1 : 0;
+    const int st = nvmtl_mp_bridge_parse_env_ex(getenv(NVMTL_MP_ENV_RENDER_MULTIPASS),
+                                                nvmtl_g2_runtime_enabled()) ? 1 : 0;
     __atomic_store_n(&nvmtl_mp_bridge_state_cached, st, __ATOMIC_RELEASE);
     return st;
 }
@@ -1448,6 +1465,10 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
     size_t set0_off = 0u;
     uint32_t g1_count = 0u, g2_count = 0u, total_draws = 0u;
     uint32_t transitions_emitted = 0u, rt_to_tex_transitions = 0u;
+    /* Wave 15 W15-NM1: aggregate G2 pass telemetry for accurate g2_native_draws accounting. */
+    uint32_t g2_draws = 0u, g2_indexed_draws = 0u, g2_ds_draws = 0u, g2_mrt_draws = 0u;
+    uint32_t g2_textured_draws = 0u, g2_resolve_passes = 0u, g2_clear_passes = 0u;
+    uint32_t g2_pipe_switches = 0u, g2_state_switches = 0u;
     int last_used_db = 0;
 
     for (uint32_t i = 0u; i < cb->pass_count; i++) {
@@ -1531,6 +1552,15 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
             }
             g2_count++;
             total_draws += g2_res.draws_emitted;
+            g2_draws += g2_res.draws_emitted;
+            g2_indexed_draws += g2_res.indexed_draws;
+            g2_ds_draws += g2_res.depth_stencil_draws;
+            g2_mrt_draws += g2_res.mrt_draws;
+            g2_textured_draws += g2_res.textured;
+            g2_resolve_passes += g2_res.resolve_emitted;
+            g2_clear_passes += g2_res.clear_emitted;
+            g2_pipe_switches += g2_res.pipeline_switches;
+            g2_state_switches += g2_res.state_switches;
         }
 
         if (pass_ndw == 0u || pass_ndw > ib.cap_dw - ib.ndw) {
@@ -1595,6 +1625,23 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
                        vinfo.error_reason ? vinfo.error_reason : "multi-pass IB validator rejected stream");
     }
 
+    /* 8b. Wave 15 W15-NM1: strict G2 multi-pass validator parity. When the whole sequence is G2
+     * passes, independently split the IB at each PKT3_CONTEXT_CONTROL pass preamble, re-validate
+     * every pass segment with the core G2 validator (1x-only invariant, EOP/PWS split), verify an
+     * inter-pass barrier (VGT_FLUSH + PWS RELEASE_MEM + full-inv PWS ACQUIRE_MEM + DB cold reset)
+     * sits between every consecutive pass, and confirm the single 64-bit EOP fence only at CB tail. */
+    if (g1_count == 0u && g2_count == cb->pass_count && cb->pass_count >= 2u) {
+        nvmtl_g2_multipass_validate_info g2vinfo;
+        if (nvmtl_g2_validate_multipass_ib(unified_buf, (size_t)total_dwords,
+                                           cb->pass_count, io->fence_va != 0ull ? 1 : 0,
+                                           &g2vinfo) != 0) {
+            free(unified_buf);
+            return mp_fail(res_out, NVMTL_MP_FB_INVARIANT_REJECT,
+                           g2vinfo.error_reason ? g2vinfo.error_reason
+                                                : "G2 multi-pass validator rejected stream");
+        }
+    }
+
     /* 9. Collect deduplicated VMID A poison ranges across all passes and submit once. */
     uint64_t p_va[NVMTL_MP_MAX_POISON];
     uint64_t p_sz[NVMTL_MP_MAX_POISON];
@@ -1618,6 +1665,14 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
     (void)__atomic_fetch_add(&mp_st_transitions_emitted, (uint64_t)transitions_emitted, __ATOMIC_RELAXED);
     (void)__atomic_fetch_add(&mp_st_rt_to_tex_edges, (uint64_t)rt_to_tex_transitions, __ATOMIC_RELAXED);
 
+    /* Wave 15 W15-NM1: account multi-pass G2 draws in the G2 telemetry so g2_native_draws reflects
+     * native multi-pass commits accurately (one attempt/submit per committed sequence, all draws). */
+    if (g2_count > 0u && g2_draws > 0u) {
+        nvmtl_g2_runtime_note_attempt_hit(g2_draws, g2_indexed_draws, g2_ds_draws, g2_mrt_draws);
+        nvmtl_g2_runtime_note_switch_hit(g2_pipe_switches, g2_state_switches);
+        nvmtl_g2_runtime_note_closure_hit(g2_textured_draws, 0u, g2_resolve_passes, g2_clear_passes);
+    }
+
     res_out->seqno = seqno;
     res_out->pass_count = cb->pass_count;
     res_out->g1_pass_count = g1_count;
@@ -1625,6 +1680,11 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
     res_out->transitions_emitted = transitions_emitted;
     res_out->rt_to_texture_transitions = rt_to_tex_transitions;
     res_out->total_draws = total_draws;
+    res_out->g2_draws = g2_draws;
+    res_out->g2_indexed_draws = g2_indexed_draws;
+    res_out->g2_depth_stencil_draws = g2_ds_draws;
+    res_out->g2_mrt_draws = g2_mrt_draws;
+    res_out->g2_textured_draws = g2_textured_draws;
     res_out->ib_dwords = total_dwords;
     res_out->set0_bytes_written = (uint32_t)set0_off;
     res_out->fallback_mask = NVMTL_MP_FB_NONE;

@@ -106,7 +106,11 @@ typedef enum {
     NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL   = 6,
     NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL  = 7,
     NVMTL_G1_DIFF_SKIP_COMPARE_INVALID    = 8,
-    NVMTL_G1_DIFF_SKIP_REASON_COUNT       = 9,
+    /* Wave 15 W15-NM1: same-CB multi-pass sequence under NVMTL_RENDER_SHADOW_DIFF=1.
+     * Shadow-diff isolates only the final color0 onto a shadow BO; native intermediate RTT passes would
+     * still write the RADV-authoritative intermediate VMID-B VAs, so the whole CB fails closed to RADV. */
+    NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED = 9,
+    NVMTL_G1_DIFF_SKIP_REASON_COUNT       = 10,
 } nvmtl_g1_shadow_diff_skip_reason;
 
 typedef struct {
