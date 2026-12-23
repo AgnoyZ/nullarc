@@ -345,9 +345,12 @@ int nvmtl_native_async_open(nvmtl_native_async **out, nvmtl_pm4_transport t, nvm
 void nvmtl_native_async_close(nvmtl_native_async *rt);
 
 /* Upload one compiled shader's ISA into a VMID B BO and return its 256-byte-aligned GPU address. The BO lives
- * until close. Refuses an ISA that is empty or does not end in s_endpgm. Registration is content-addressed: an
- * identical ISA (same dword length and exact bytes) returns the already-registered aligned GPU VA without a new
- * BO allocation or pool slot, even when the pool is full. Returns 0 on success, -1 on refusal. */
+ * until close. Refuses an ISA that is empty or whose last non-padding dword is not s_endpgm; trailing GFX11
+ * s_code_end / s_nop 0 (0xBF9F0000) instruction-prefetch padding after s_endpgm is accepted and uploaded intact
+ * with the rest of the ISA (never truncated; the G0/G2 reference clear shaders end in s_endpgm + 5x 0xBF9F0000).
+ * Registration is content-addressed: an identical ISA (same dword length and exact bytes) returns the
+ * already-registered aligned GPU VA without a new BO allocation or pool slot, even when the pool is full.
+ * Returns 0 on success, -1 on refusal. */
 int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *isa, uint32_t isa_dwords,
                                        uint64_t *out_isa_gpu_va);
 

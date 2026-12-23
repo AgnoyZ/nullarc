@@ -1156,10 +1156,15 @@ static nvmtl_g2_status_t g2_emit_viewport_scissor_raster(nvmtl_gfx11_ib *ib, con
     const float half_w = 0.5f * pass->viewport.width;
     const float half_h = 0.5f * pass->viewport.height;
     const float z_scale = pass->viewport.max_depth - pass->viewport.min_depth;
+    /* Metal clip space has +Y up, while the GFX11 window/framebuffer Y axis increases downward (top-left
+     * origin). PA_CL_VPORT_YSCALE = -half_h maps NDC y = +1 to window y = viewport.y (the viewport top) and
+     * NDC y = -1 to viewport.y + height, exactly matching the negative-height Vulkan viewport
+     * ({x, y + h, w, -h}) the RADV path programs for the same MTLViewport (nvmtl_vk_cmd_set_viewport), and
+     * keeping Metal's visual winding order intact for PA_SU_SC_MODE_CNTL.FACE. */
     const uint32_t vp_xform[6] = {
         g2_f32_to_u32(half_w),
         g2_f32_to_u32(pass->viewport.x + half_w),
-        g2_f32_to_u32(half_h),
+        g2_f32_to_u32(-half_h),
         g2_f32_to_u32(pass->viewport.y + half_h),
         g2_f32_to_u32(z_scale),
         g2_f32_to_u32(pass->viewport.min_depth),
@@ -1349,10 +1354,12 @@ static nvmtl_g2_status_t g2_emit_state_delta(nvmtl_gfx11_ib *ib, const nvmtl_g2_
         const float half_w = 0.5f * nxt->viewport.width;
         const float half_h = 0.5f * nxt->viewport.height;
         const float z_scale = nxt->viewport.max_depth - nxt->viewport.min_depth;
+        /* Same Metal-convention transform as g2_emit_viewport_scissor_raster(): negative YSCALE maps NDC +Y
+         * (Metal clip-space up) to the viewport's top edge. */
         const uint32_t vp_xform[6] = {
             g2_f32_to_u32(half_w),
             g2_f32_to_u32(nxt->viewport.x + half_w),
-            g2_f32_to_u32(half_h),
+            g2_f32_to_u32(-half_h),
             g2_f32_to_u32(nxt->viewport.y + half_h),
             g2_f32_to_u32(z_scale),
             g2_f32_to_u32(nxt->viewport.min_depth),
@@ -2431,7 +2438,7 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                         return g2_fail_val(info, (uint32_t)pos, "non-finite viewport register");
                     if (r == NVMTL_R_02843C_PA_CL_VPORT_XSCALE) { vp_xscale = v; vp_seen |= (1u << 0); if (!(f > 0.0f)) return g2_fail_val(info, (uint32_t)pos, "PA_CL_VPORT_XSCALE must be > 0"); }
                     else if (r == NVMTL_R_028440_PA_CL_VPORT_XOFFSET) vp_seen |= (1u << 1);
-                    else if (r == NVMTL_R_028444_PA_CL_VPORT_YSCALE) { vp_yscale = v; vp_seen |= (1u << 2); if (!(f > 0.0f)) return g2_fail_val(info, (uint32_t)pos, "PA_CL_VPORT_YSCALE must be > 0"); }
+                    else if (r == NVMTL_R_028444_PA_CL_VPORT_YSCALE) { vp_yscale = v; vp_seen |= (1u << 2); if (!(f < 0.0f)) return g2_fail_val(info, (uint32_t)pos, "PA_CL_VPORT_YSCALE must be < 0 (Metal clip +Y maps to viewport top)"); }
                     else if (r == NVMTL_R_028448_PA_CL_VPORT_YOFFSET) vp_seen |= (1u << 3);
                     else if (r == NVMTL_R_02844C_PA_CL_VPORT_ZSCALE) { vp_zscale = v; vp_seen |= (1u << 4); if (f < 0.0f) return g2_fail_val(info, (uint32_t)pos, "PA_CL_VPORT_ZSCALE must be >= 0"); }
                     else if (r == NVMTL_R_028450_PA_CL_VPORT_ZOFFSET) vp_seen |= (1u << 5);
@@ -3273,17 +3280,19 @@ nvmtl_g2_status_t nvmtl_g2_sw_render_scene(const nvmtl_g2_sw_scene_t *scene,
             const float inv_w1 = 1.0f / v1->pos[3];
             const float inv_w2 = 1.0f / v2->pos[3];
 
-            /* Viewport transform: NDC [-1,1]x[-1,1] -> [0,w]x[0,h] (y-down screen coordinates). */
+            /* Viewport transform: Metal clip space (+Y up) -> framebuffer [0,w]x[0,h] (origin top-left, y down).
+             * NDC y = +1 is the viewport top (sy = 0). This matches the emitter's PA_CL_VPORT_YSCALE = -h/2,
+             * YOFFSET = h/2 (and the RADV path's negative-height Vulkan viewport for Metal MTLViewport). */
             const float sx0 = (v0->pos[0] * inv_w0 * 0.5f + 0.5f) * (float)w;
-            const float sy0 = (v0->pos[1] * inv_w0 * 0.5f + 0.5f) * (float)h;
+            const float sy0 = (1.0f - v0->pos[1] * inv_w0) * 0.5f * (float)h;
             const float sz0 = v0->pos[2] * inv_w0;
 
             const float sx1 = (v1->pos[0] * inv_w1 * 0.5f + 0.5f) * (float)w;
-            const float sy1 = (v1->pos[1] * inv_w1 * 0.5f + 0.5f) * (float)h;
+            const float sy1 = (1.0f - v1->pos[1] * inv_w1) * 0.5f * (float)h;
             const float sz1 = v1->pos[2] * inv_w1;
 
             const float sx2 = (v2->pos[0] * inv_w2 * 0.5f + 0.5f) * (float)w;
-            const float sy2 = (v2->pos[1] * inv_w2 * 0.5f + 0.5f) * (float)h;
+            const float sy2 = (1.0f - v2->pos[1] * inv_w2) * 0.5f * (float)h;
             const float sz2 = v2->pos[2] * inv_w2;
 
             /* Signed area in screen coordinates (x right, y down):

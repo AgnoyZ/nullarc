@@ -397,13 +397,16 @@ static void test_backface_culling(void)
           (vinfo.pa_su_sc_mode_cntl_val & NVMTL_G2_S_028814_FACE(1u)) == 0u,
           "PA_SU_SC_MODE_CNTL encodes CULL_FRONT=1, FACE=0 (CCW)");
 
-    /* Software culling: CW triangle in screen space (y-down): (-0.8,-0.8) -> (0.8,-0.8) -> (0,0.8) has area > 0 */
-    const nvmtl_g2_sw_vertex_t cw_tri[3] = {
+    /* Software culling under the Metal viewport convention (clip +Y up -> framebuffer y down, top-left origin;
+     * the G2 emitter programs PA_CL_VPORT_YSCALE = -h/2 to match the RADV path's negative-height Vulkan
+     * viewport). (-0.8,-0.8) -> (0.8,-0.8) -> (0,0.8) is CCW in clip space and therefore visually CCW in
+     * screen space (screen area < 0 in y-down coordinates): CCW is front-facing for FACE=0. */
+    const nvmtl_g2_sw_vertex_t ccw_tri[3] = {
         { { -0.8f, -0.8f, 0.5f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0, 0, 0, 1 } },
         { {  0.8f, -0.8f, 0.5f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0, 0, 0, 1 } },
         { {  0.0f,  0.8f, 0.5f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f }, { 0, 0, 0, 1 } },
     };
-    nvmtl_g2_sw_mesh_t m = { cw_tri, 3u, NULL, NULL, 0u, 0 };
+    nvmtl_g2_sw_mesh_t m = { ccw_tri, 3u, NULL, NULL, 0u, 0 };
     uint8_t rt[16u * 16u * 4u];
     const size_t c = (8u * 16u + 8u) * 4u;
 
@@ -414,33 +417,49 @@ static void test_backface_culling(void)
     sc.mesh_count = 1u;
     sc.meshes = &m;
 
-    /* Front=CW, Cull=BACK -> CW is front -> visible */
-    memset(rt, 0, sizeof rt);
-    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
-    sc.raster.cull_mode = NVMTL_G2_CULL_BACK;
-    nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
-    CHECK(rt[c] == 255u, "SW cull BACK + front CW keeps CW triangle");
-
-    /* Front=CCW, Cull=BACK -> CW is back -> culled */
+    /* Front=CCW, Cull=BACK -> CCW is front -> visible */
     memset(rt, 0, sizeof rt);
     sc.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
     sc.raster.cull_mode = NVMTL_G2_CULL_BACK;
     nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
-    CHECK(rt[c] == 0u, "SW cull BACK + front CCW culls CW triangle");
+    CHECK(rt[c] == 255u, "SW cull BACK + front CCW keeps CCW triangle");
 
-    /* Front=CW, Cull=FRONT -> CW is front -> culled */
+    /* Front=CW, Cull=BACK -> CCW is back -> culled */
     memset(rt, 0, sizeof rt);
     sc.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
-    sc.raster.cull_mode = NVMTL_G2_CULL_FRONT;
+    sc.raster.cull_mode = NVMTL_G2_CULL_BACK;
     nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
-    CHECK(rt[c] == 0u, "SW cull FRONT + front CW culls CW triangle");
+    CHECK(rt[c] == 0u, "SW cull BACK + front CW culls CCW triangle");
 
-    /* Front=CCW, Cull=FRONT -> CW is back -> visible */
+    /* Front=CCW, Cull=FRONT -> CCW is front -> culled */
     memset(rt, 0, sizeof rt);
     sc.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
     sc.raster.cull_mode = NVMTL_G2_CULL_FRONT;
     nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
-    CHECK(rt[c] == 255u, "SW cull FRONT + front CCW keeps CW triangle");
+    CHECK(rt[c] == 0u, "SW cull FRONT + front CCW culls CCW triangle");
+
+    /* Front=CW, Cull=FRONT -> CCW is back -> visible */
+    memset(rt, 0, sizeof rt);
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
+    sc.raster.cull_mode = NVMTL_G2_CULL_FRONT;
+    nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
+    CHECK(rt[c] == 255u, "SW cull FRONT + front CW keeps CCW triangle");
+
+    /* Metal Y orientation: clip +Y (top) maps to framebuffer row 0, clip -Y to row h-1. A triangle confined to
+     * clip y in [0.0, 0.9] (the top part of the screen) must leave the bottom row untouched. */
+    const nvmtl_g2_sw_vertex_t top_tri[3] = {
+        { { -0.9f, 0.0f, 0.5f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } },
+        { {  0.9f, 0.0f, 0.5f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } },
+        { {  0.0f, 0.9f, 0.5f, 1.0f }, { 0.0f, 1.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 } },
+    };
+    nvmtl_g2_sw_mesh_t m_top = { top_tri, 3u, NULL, NULL, 0u, 0 };
+    memset(rt, 0, sizeof rt);
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
+    sc.raster.cull_mode = NVMTL_G2_CULL_NONE;
+    sc.meshes = &m_top;
+    nvmtl_g2_sw_render_scene(&sc, rt, NULL, NULL, NULL);
+    CHECK(rt[(1u * 16u + 8u) * 4u + 1u] == 255u && rt[(15u * 16u + 8u) * 4u + 1u] == 0u,
+          "SW viewport maps clip +Y to the top framebuffer row (Metal convention, YSCALE < 0)");
 }
 
 /* ---- Test 4: MRT 2-RT & 4-RT Simultaneous Color Targets (CB_COLOR0..3, Masks, Per-RT Blend) ---------------------- */
@@ -725,6 +744,24 @@ static void test_fail_closed_rejections_and_validator(void)
     CHECK(patched_db == 1, "Found active DB_Z_INFO packet to corrupt");
     CHECK(nvmtl_g2_validate_ib(bad_db, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
           "Validator rejects depth enabled with invalid DB_Z_INFO=0");
+
+    /* Metal viewport Y convention: PA_CL_VPORT_YSCALE must be negative (-h/2) so clip +Y maps to the
+     * framebuffer top; a mutated positive YSCALE (flipped image + inverted FACE winding) MUST be rejected. */
+    uint32_t bad_vp[1024];
+    memcpy(bad_vp, ib.buf, ib.ndw * sizeof(uint32_t));
+    int patched_vp = 0;
+    for (size_t i = 0u; i + 7u < ib.ndw; i++) {
+        if (bad_vp[i] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 7u) &&
+            bad_vp[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_R_02843C_PA_CL_VPORT_XSCALE)) {
+            const float half_h = 0.5f * p.viewport.height;
+            memcpy(&bad_vp[i + 4u], &half_h, sizeof half_h); /* YSCALE slot: +h/2 instead of -h/2 */
+            patched_vp = 1;
+            break;
+        }
+    }
+    CHECK(patched_vp == 1, "Found PA_CL_VPORT_XSCALE transform packet to corrupt");
+    CHECK(nvmtl_g2_validate_ib(bad_vp, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE,
+          "Validator rejects positive PA_CL_VPORT_YSCALE (Metal clip +Y must map to viewport top)");
 }
 
 /* ---- Test 7: Stencil Test & Stencil Write Ops (PM4 + Software Golden Reference) ---------------------------------- */
@@ -784,7 +821,10 @@ static void test_stencil_pm4_and_sw(void)
     memset(&sc, 0, sizeof sc);
     sc.width = 16u;
     sc.height = 16u;
-    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CW;
+    /* Under the Metal viewport convention (clip +Y up -> framebuffer y down) the mask/full triangles are
+     * visually CCW, i.e. front-facing with FACE=0 (CCW); the front stencil state (ALWAYS -> REPLACE 0x5A,
+     * then EQUAL) applies to the draw. */
+    sc.raster.front_face = NVMTL_G2_FRONT_FACE_CCW;
     sc.depth_stencil = p.depth_stencil;
     sc.mesh_count = 1u;
     sc.meshes = &m_mask;

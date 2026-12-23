@@ -147,6 +147,10 @@ def ensure_g2_binary():
         SRC / "nvmtl_pm4_gfx11_render.c",
         SRC / "nvmtl_pm4_gfx11_tex.c",
         SRC / "nvmtl_pm4_compute.c",
+        # Wave 15C (Item 264): the runtime suite now drives the REAL nvmtl_native_async_register_shader()
+        # (VMID-B shader pool) for the MTLLoadActionClear color-clear prefix, so link the async runtime too.
+        SRC / "nvmtl_native_async.c",
+        SRC / "nvmtl_native_runtime.c",
     ]
     if _needs_build(G2_RUNTIME_BIN, sources):
         _compile(G2_RUNTIME_BIN, sources, extra=["-lm"])

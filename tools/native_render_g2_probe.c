@@ -479,11 +479,15 @@ static inline int nvmtl_g2_probe_build_scene(const nvmtl_g2_scene_spec *spec,
     const nvmtl_g2_scene_id shape = spec->expect_fallback ? NVMTL_G2_SCENE_INDEXED_TRIANGLE_COLOR : spec->id;
 
     if (shape == NVMTL_G2_SCENE_INDEXED_TRIANGLE_COLOR) {
-        /* VBO[0] is unused padding (base_vertex=1); VBO[1..3] front CW triangle; VBO[4..6] CCW backface triangle. */
+        /* Vertices are in Metal clip space (+Y up; the G2 pass programs PA_CL_VPORT_YSCALE = -h/2, matching the
+         * RADV path's negative-height Vulkan viewport, so clip +Y is the framebuffer TOP and PA_SU_SC_MODE_CNTL
+         * FACE=1 (CW) means visually clockwise on screen).
+         * VBO[0] is unused padding (base_vertex=1); VBO[1..3] front screen-space CW triangle (top-left);
+         * VBO[4..6] screen-space CCW backface triangle (bottom-right, culled). */
         const float fpos[3][4] = {
-            { -0.8f, -0.8f, 0.5f, 1.0f },
-            {  0.2f, -0.8f, 0.5f, 1.0f },
-            { -0.8f,  0.2f, 0.5f, 1.0f },
+            { -0.8f,  0.8f, 0.5f, 1.0f },
+            {  0.2f,  0.8f, 0.5f, 1.0f },
+            { -0.8f, -0.2f, 0.5f, 1.0f },
         };
         const float fcol[3][4] = {
             { 1.0f, 0.0f, 0.0f, 1.0f },
@@ -491,9 +495,9 @@ static inline int nvmtl_g2_probe_build_scene(const nvmtl_g2_scene_spec *spec,
             { 0.0f, 0.0f, 1.0f, 1.0f },
         };
         const float bpos[3][4] = {
-            { 0.8f, -0.8f, 0.5f, 1.0f },
-            { 0.2f,  0.8f, 0.5f, 1.0f },
             { 0.8f,  0.8f, 0.5f, 1.0f },
+            { 0.2f, -0.8f, 0.5f, 1.0f },
+            { 0.8f, -0.8f, 0.5f, 1.0f },
         };
         const float bcol[3][4] = {
             { 1.0f, 1.0f, 0.0f, 1.0f },
@@ -560,10 +564,12 @@ static inline int nvmtl_g2_probe_build_scene(const nvmtl_g2_scene_spec *spec,
         for (int d = 0; d < 3; d++) {
             const float a = a_vals[d];
             const float z = z_vals[d];
+            /* Metal clip space (+Y up): clip -a is the framebuffer top under PA_CL_VPORT_YSCALE = -h/2, so the
+             * triangle covers top-left / top-right / bottom-centre on screen (visually clockwise = front). */
             const float pos[3][4] = {
-                { -a, -a, z, 1.0f },
-                {  a, -a, z, 1.0f },
-                { 0.0f, a, z, 1.0f },
+                { -a,  a, z, 1.0f },
+                {  a,  a, z, 1.0f },
+                { 0.0f, -a, z, 1.0f },
             };
             for (int v = 0; v < 3; v++) {
                 const int idx = d * 3 + v;
@@ -598,10 +604,11 @@ static inline int nvmtl_g2_probe_build_scene(const nvmtl_g2_scene_spec *spec,
         out->sw_scene.mesh_count = 3u;
         out->sw_scene.blend_rt0 = NVMTL_G2_BLEND_OPAQUE;
     } else if (shape == NVMTL_G2_SCENE_MRT2_DUAL_TARGET) {
+        /* Metal clip space (+Y up): clip +Y is the framebuffer top (PA_CL_VPORT_YSCALE = -h/2). */
         const float pos[3][4] = {
-            { -0.7f, -0.7f, 0.5f, 1.0f },
-            {  0.7f, -0.7f, 0.5f, 1.0f },
-            {  0.0f,  0.7f, 0.5f, 1.0f },
+            { -0.7f,  0.7f, 0.5f, 1.0f },
+            {  0.7f,  0.7f, 0.5f, 1.0f },
+            {  0.0f, -0.7f, 0.5f, 1.0f },
         };
         const float col[3][4] = {
             { 1.0f, 0.0f, 0.0f, 1.0f },
