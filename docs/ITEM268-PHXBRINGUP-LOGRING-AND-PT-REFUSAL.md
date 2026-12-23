@@ -45,7 +45,8 @@ Read-only, shape-checked, no new selector number, no new sysctl row (zero new OI
 PR #219's SMU13 STT rows), no ABI size change, `kKextBuild` stays 36.
 
 ```
-in:  scalarInput[0] = 1 (op), [1] from_seq (0 = oldest retained), [2] max entries (1..64)
+in:  scalarInput[0] = 1 (op), [1] from_seq (0 = oldest retained),
+     [2] max entries (1..21 = PHXN_LOG_RING_MAX_INLINE_ENTRIES)
      structureOutput = max entries * sizeof(phxn_log_entry)   (192 B each)
 out: scalarOutput[0] = 0x50484C31 ('PHL1')
      [1] last_seq  [2] first_seq  [3] retained count  [4] capacity (64)  [5] entries copied
@@ -53,19 +54,27 @@ phxn_log_entry: uint64_t seq; uint8_t level ('E'/'I'/'D'); uint8_t reserved[7]; 
 ```
 
 Entries are copied directly into `structureOutput` one 192 B entry at a time (no 12 KiB stack frame).
+A single call is capped at `kMaxInlineEntries = 21` (`21 * 192 = 4032 B <= 4096 B`): macOS IOKit switches
+`structureOutput` > 4096 B to an out-of-line `structureOutputDescriptor`, which op 1 rejects with
+`kIOReturnBadArgument`. Callers collect more than 21 entries by paginating with `from_seq = last returned
+entry.seq + 1` (this also works against the live build-36 kext, whose single-call cap is 64).
 
 ### Standalone reader CLI
 
 `tools/phx-log-dump/phx_log_dump.c` (built offline by `make build/phx_log_dump`, clang `-Wall -Wextra -Werror`):
-opens `PhxBringup`, performs HELLO, calls selector 114 op 1, validates magic `0x50484C31` (`PHL1`), and prints
-`[seq] [level] text` lines or one JSON object:
+opens `PhxBringup`, performs HELLO, calls selector 114 op 1 in `PHX_LOG_DUMP_INLINE_CHUNK = 21` entry chunks
+(`min(remaining, 21)`, advancing `from_seq` from the last returned `entry.seq + 1` until `--max` is collected,
+`copied == 0`, or `last_copied_seq >= last_seq`), validates magic `0x50484C31` (`PHL1`) on every chunk, and prints
+`[seq] [level] text` lines or one JSON object aggregating all chunks (`entries[]`, `copied`, header metadata):
 
 ```
 phx_log_dump [--from-seq N] [--max N] [--json] | --help
 ```
 
 Exit codes: 0 ok, 1 usage, 74 selector/open failure, 77 not root (`kIOReturnNotPrivileged`). Offline regression:
-`tests/test_phx_log_dump_cli.py` (fake IOKit; `--help`/argument validation/selector shape/text/JSON/non-root/bad magic).
+`tests/test_phx_log_dump_cli.py` (fake IOKit enforcing the real 4096 B inline limit and the 21-entry single-call
+cap; `--help`/argument validation/selector shape/text/JSON/non-root/bad magic/empty/3/21/22/64 entries/`--from-seq`/
+wraparound/gaps/non-monotonic reply).
 
 ## Part B — refusal accounting and `Space::prepareRange`
 
