@@ -280,17 +280,26 @@ eviction pass found every registered texture undrained and evicted 0 MB, and NVM
 
 ## 6. Offline validation
 
-(Commands run under `nice -n 15`; results recorded in the Item 265 report — `kKextBuild = 36` verified by
-`test_v2_abi_parity` / `test_sysctl_oid_capacity`.)
+All commands ran under `nice -n 15` with `-j2`. `kKextBuild = 36` is checked by `test_v2_abi_parity`,
+`test_sysctl_oid_capacity` and `test_item265_hang_recovery_contract`.
 
-* `sh src/phxbringup/v2/build.sh <MacKernelSDK>`: clean, `-Wall -Wextra -Werror -Wframe-larger-than=1024`
-  (largest frame 904 B), ad-hoc signed, 3-file bundle; 397 imports (395 + `__os_log_default`/`__os_log_internal`).
-* `sh src/nmplugin/build.sh <Vulkan-Headers>`: clean; links CoreFoundation/Foundation/IOKit/IOSurface/Metal/libc++/
-  libobjc/libSystem (no AppKit).
-* `make test-core` / `make test-core-tsan`, `make test-winsys-resilience-hang-diag`,
-  `make test-surface-upgrade-liveness`, `make test-nmplugin-device-loss`, `make test-nmplugin-surface-root-share`.
-* `python3 tools/check_core_arch.py --audit-kext-bundle` K5 against the live kernel collection is to be run by the
-  owner/CI on macOS (K1-K4 verified offline: K1 904 B, K2 no C++ runtime/STL, K3 bundle+signature, K4 clflush/mfence).
+| Gate | Result |
+| --- | --- |
+| `sh src/phxbringup/v2/build.sh <MacKernelSDK>` | PASS — `-Wall -Wextra -Werror -Wframe-larger-than=1024`, largest frame 904 B, ad-hoc signed, 3-file bundle, 397 imports (395 + `__os_log_default`/`__os_log_internal`) |
+| `tools/check_core_arch.py --audit-kext-bundle` (K1–K4) | PASS — K1 904 B, K2 no C++/STL runtime, K3 bundle+codesign `--deep --strict`, K4 clflush/mfence/PTE policy; K5 (live KC exports) deferred to CI/owner (needs the live kernel collection) |
+| `sh src/nmplugin/build.sh <Vulkan-Headers>` | PASS — no new warnings from the changed files, no AppKit linkage (CoreFoundation/Foundation/IOKit/IOSurface/Metal/libc++/libobjc/libSystem) |
+| `make test-core` | PASS — **45/45** tests (ASan+UBSan), incl. new `test_gfx11_reset`, `test_softreset_liveness`, `test_bo_table_spill` |
+| `make test-core-tsan` | PASS — **7/7** tests, ThreadSanitizer, 0 races (incl. `tsan_fault_churn` with 347 resets / 1000 submits / 0 false-Ok, `tsan_sched_vm_churn`) |
+| `make test-winsys-resilience-hang-diag` | PASS — 249 checks (device-lost fail-closed + attribution formatter added) |
+| `python3 -B tests/test_nmplugin_surface_upgrade_liveness.py` | PASS — 3 rapid upgrades (gen 56/58/60) with in-flight CB handles, resync, retire/free-once, unowned/alias-failure rollback |
+| `python3 -B tests/test_item265_hang_recovery_contract.py` | PASS — kKextBuild 36, WAITSEQ lost-generation rejection, no EAGAIN, os_log K2 justification, ABI/plan/budget wiring |
+| `python3 -B tests/test_nmplugin_device_loss.py` / `test_nmplugin_surface_root_share.py` / `test_nmplugin_surface_epoch.py` / `test_nmplugin_surfshare_lifecycle.py` | PASS |
+
+Staging-pin maintenance required by the additive changes: `tools/build34_dcn_render_map_stage.py` `ABI_SHA256`
+(new `PHXN_INFO_DEVICE_LOST` define in `PhxNativeABI.h`; ABI 1.12 structures/selectors unchanged) and
+`tools/build34_dcn_render_write_stage.py` `INPUTS` digests for `NVMTLDevice.m`/`NVMTLObjects.m`/`nvmtl_vk.c`/
+`nvmtl_vk.h` (plus `NVMTLEventSync.m`, which had already drifted on `main` after Wave 14d). Every staged anchor still
+matches exactly once.
 
 ---
 
