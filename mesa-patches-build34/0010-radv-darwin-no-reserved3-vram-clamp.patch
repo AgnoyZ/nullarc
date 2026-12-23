@@ -1,0 +1,253 @@
+From: nullarc build34 maintainers
+Subject: [PATCH] radv-darwin: retire the legacy reserved[3..7] VRAM budget clamp
+
+SPDX-License-Identifier: MIT
+
+acd_info_memory() applied a per-session VRAM budget whenever bit 0 of
+phxn_info.reserved[3] was set: it read reserved[4..5] as the budget cap and
+reserved[6..7] as the bytes still available, clamped the VRAM heaps to
+min(total, cap), and reported cap - avail as AMDGPU_INFO_VRAM_USAGE.
+
+That encoding was defined by Navi48 kext ABI 1.10 (kext 0.0.640). NullArc
+Phoenix shares the same 192-byte info block (struct phxn_info == struct
+n48n_info, PhxNativeABI.h:364-376) and uses those words for different things
+(PhxNativeClient.cpp:289-295):
+
+  reserved[2]    = PHXN_ABI_MINOR (12)
+  reserved[3]    = PHXN_VCN_ABI / PHXN_SURF_SHARE_VERSION (both 1), so bit 0 is
+                   set as soon as debug.phx_vcn_vt=1 or debug.phx_surfshare=1
+  reserved[4..5] = per-context recovery telemetry: hang_count, innocent_drops
+  reserved[6..7] = per-context recovery telemetry: state_role, global_bans_and_trips
+
+On a healthy context reserved[4..7] are zero, so every post-login client
+(created after the launchd gates enabled at 16:45:43 on 2026-12-23) got
+cap = 0: vram.total_heap_size and cpu_accessible_vram.total_heap_size became 0,
+the RADV APU heap split turned 2/3 x (4800 MiB + 2048 MiB) = 4565.33 MiB of
+DEVICE_LOCAL into 2/3 x 2048 MiB = 1365.33 MiB (-70%), and VRAM_USAGE reported
+reserved[6..7] telemetry instead of real usage.  A context with a non-zero
+hang_count would clamp the heap to a few bytes (cap = hang_count).
+
+reserved[3] bit 0 is indistinguishable between the two ABIs and the block
+carries no owner tag, so the legacy budget channel is retired rather than
+guessed from reserved[2] or a cap threshold:
+
+1. ac_darwin_budget.h: acd_budget_valid() always returns false and
+   acd_apply_budget() is a no-op; the cap/avail/used decoders are removed so
+   nothing can read telemetry as a budget.
+2. acd_info_memory(): AMDGPU_INFO_VRAM_USAGE reports vram_total - vram_free
+   directly; the heap info keeps the kernel's real vram_vis_total +
+   vram_hi_total and cpu_accessible_vram = vram_vis_total.
+3. acd_budget_test.c: updated to assert that NullArc reserved[3]=1 with zero
+   or non-zero telemetry, and legacy ABI 1.10-shaped words, never validate or
+   modify the heap info.
+
+Userspace-only: no kernel ABI change, no kKextBuild change, no live state.
+
+diff --git a/src/amd/common/darwin/ac_darwin_budget.h b/src/amd/common/darwin/ac_darwin_budget.h
+index e2b54e2..9f3c01a 100644
+--- a/src/amd/common/darwin/ac_darwin_budget.h
++++ b/src/amd/common/darwin/ac_darwin_budget.h
+@@ -1,9 +1,34 @@
+ /*
+  * SPDX-License-Identifier: MIT
+  *
+- * Per-session VRAM budget (kext ABI 1.10, n48n_info.reserved[3..7]).  Pure helpers so the
+- * host test can drive them without a kext.  All of them are no-ops / "not valid" when
+- * N48N_BUDGET_VALID is clear (WindowServer's session and older kexts report zeros).
++ * Legacy per-session VRAM budget (Navi48 kext ABI 1.10, n48n_info.reserved[3..7]):
++ * RETIRED.  In the NullArc Phoenix ABI those words are not a VRAM budget.
++ *
++ * Navi48 ABI 1.10 (kext 0.0.640) defined:
++ *   reserved[2]    = ABI minor (10/11)
++ *   reserved[3]    = N48N_BUDGET_* flags (bit 0 = N48N_BUDGET_VALID)
++ *   reserved[4..5] = VRAM budget CAP in bytes
++ *   reserved[6..7] = bytes still AVAILABLE to this session, low / high dword
++ *
++ * NullArc Phoenix shares the same 192-byte info block (struct phxn_info ==
++ * struct n48n_info, PhxNativeABI.h:364-376) and uses the words for different
++ * things (PhxNativeClient.cpp:289-295):
++ *   reserved[0..1] = VCN pool bytes + PHXN_VCN_POOLS_ABI (VCN on)
++ *   reserved[2]    = PHXN_ABI_MINOR (12)
++ *   reserved[3]    = PHXN_VCN_ABI / PHXN_SURF_SHARE_VERSION (both 1, so bit 0
++ *                    is set whenever debug.phx_vcn_vt or debug.phx_surfshare is 1)
++ *   reserved[4..5] = per-context recovery telemetry: hang_count, innocent_drops
++ *   reserved[6..7] = per-context recovery telemetry: state_role, global_bans_and_trips
++ *
++ * Decoding reserved[3] bit 0 as N48N_BUDGET_VALID therefore read a Phoenix
++ * feature version as a budget flag and reserved[4..7] telemetry as cap/avail.
++ * A healthy context (telemetry 0) got cap = 0, clamping vram.total_heap_size
++ * and cpu_accessible_vram.total_heap_size to 0 (APU DEVICE_LOCAL 4565.33 MiB ->
++ * 1365.33 MiB, -70%) and reporting reserved[6..7] as AMDGPU_INFO_VRAM_USAGE.
++ * reserved[3] bit 0 is indistinguishable between the two ABIs and the block
++ * has no owner tag, so the legacy channel is retired: the helpers stay for
++ * source compatibility, acd_budget_valid() is always false and
++ * acd_apply_budget() never modifies the heap info.
+  */
+ #ifndef AC_DARWIN_BUDGET_H
+ #define AC_DARWIN_BUDGET_H
+@@ -17,50 +42,20 @@
+ static inline bool
+ acd_budget_valid(const struct n48n_info *k)
+ {
+-   return (k->reserved[N48N_INFO_R_BUDGET_FLAGS] & N48N_BUDGET_VALID) != 0;
+-}
+-
+-static inline uint64_t
+-acd_budget_cap(const struct n48n_info *k)
+-{
+-   return (uint64_t)k->reserved[N48N_INFO_R_BUDGET_CAP_LO] |
+-          ((uint64_t)k->reserved[N48N_INFO_R_BUDGET_CAP_HI] << 32);
+-}
+-
+-static inline uint64_t
+-acd_budget_avail(const struct n48n_info *k)
+-{
+-   return (uint64_t)k->reserved[N48N_INFO_R_BUDGET_AVAIL_LO] |
+-          ((uint64_t)k->reserved[N48N_INFO_R_BUDGET_AVAIL_HI] << 32);
+-}
+-
+-/* cap - avail, clamped at 0 */
+-static inline uint64_t
+-acd_budget_used(const struct n48n_info *k)
+-{
+-   const uint64_t cap = acd_budget_cap(k), avail = acd_budget_avail(k);
+-   return cap > avail ? cap - avail : 0;
++   (void)k;
++   return false;
+ }
+ 
+-/* Fills the VRAM and CPU-visible heaps of an AMDGPU_INFO_MEMORY answer that was built from
+- * the unbudgeted totals; returns false (touching nothing) when no budget applies. */
++/* No-op: the heaps always come from the kernel's real vram_vis_total + vram_hi_total. */
+ static inline bool
+ acd_apply_budget(struct drm_amdgpu_memory_info *m, const struct n48n_info *k, uint64_t vram_total,
+                  uint64_t vis_total)
+ {
+-   if (!acd_budget_valid(k))
+-      return false;
+-   const uint64_t cap = acd_budget_cap(k), avail = acd_budget_avail(k);
+-   const uint64_t heap = vram_total < cap ? vram_total : cap;
+-   const uint64_t vis_max = vis_total * 3 / 4;
+-   m->vram.total_heap_size = heap;
+-   m->vram.usable_heap_size = heap;
+-   m->vram.heap_usage = acd_budget_used(k);
+-   m->vram.max_allocation = vis_max < avail ? vis_max : avail;
+-   const uint64_t vis_heap = vis_total < cap ? vis_total : cap;
+-   m->cpu_accessible_vram.total_heap_size = vis_heap;
+-   m->cpu_accessible_vram.usable_heap_size = vis_heap;
+-   return true;
++   (void)m;
++   (void)k;
++   (void)vram_total;
++   (void)vis_total;
++   return false;
+ }
+ 
+ #endif
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 9e35f84..b2fe3b8 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -405,7 +405,9 @@ acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void
+    const uint64_t vram_free = k.vram_vis_free + k.vram_hi_free;
+    switch (info->query) {
+    case AMDGPU_INFO_VRAM_USAGE:
+-      *(uint64_t *)out = acd_budget_valid(&k) ? acd_budget_used(&k) : vram_total - vram_free;
++      /* The legacy reserved[3..7] budget clamp is retired (ac_darwin_budget.h): those words
++         are Phoenix feature-version / recovery telemetry, so report the kernel's real usage. */
++      *(uint64_t *)out = vram_total - vram_free;
+       return 0;
+    case AMDGPU_INFO_VIS_VRAM_USAGE:
+       *(uint64_t *)out = k.vram_vis_total - k.vram_vis_free;
+@@ -427,7 +429,8 @@ acd_info_memory(struct acd_device *dev, const struct drm_amdgpu_info *info, void
+    m->cpu_accessible_vram.usable_heap_size = k.vram_vis_total;
+    m->cpu_accessible_vram.heap_usage = k.vram_vis_total - k.vram_vis_free;
+    m->cpu_accessible_vram.max_allocation = k.vram_vis_total * 3 / 4;
+-   /* ABI 1.10: a per-session VRAM budget (apps) caps the VRAM heaps; no-op when the flag is clear */
++   /* Legacy Navi48 ABI 1.10 reserved[3..7] budget clamp retired (ac_darwin_budget.h): never
++      shrink the heaps from NullArc's feature-version / recovery-telemetry words. */
+    acd_apply_budget(m, &k, vram_total, k.vram_vis_total);
+    m->gtt.total_heap_size = k.gtt_cap;
+    m->gtt.usable_heap_size = k.gtt_cap;
+diff --git a/src/amd/common/darwin/test/acd_budget_test.c b/src/amd/common/darwin/test/acd_budget_test.c
+index 0563eba..a5fdda5 100644
+--- a/src/amd/common/darwin/test/acd_budget_test.c
++++ b/src/amd/common/darwin/test/acd_budget_test.c
+@@ -1,6 +1,8 @@
+ /*
+  * SPDX-License-Identifier: MIT
+- * Host test of acd_apply_budget (ac_darwin_budget.h).  Build and run:
++ * Host test of ac_darwin_budget.h: the legacy Navi48 ABI 1.10 reserved[3..7]
++ * VRAM budget decode is retired and never clamps the heaps or reports
++ * telemetry as VRAM usage.  Build and run:
+  *   clang -std=gnu11 -I include -I include/darwin -I src/amd/common/darwin \
+  *     src/amd/common/darwin/test/acd_budget_test.c -o acd_budget_test && ./acd_budget_test
+  */
+@@ -24,50 +26,36 @@ set64(struct n48n_info *k, uint32_t lo, uint32_t hi, uint64_t v)
+ int
+ main(void)
+ {
+-   const uint64_t vis = 256ull << 20, total = 16 * GiB;
++   const uint64_t vis = 4800ull << 20, total = 4800ull << 20;
+    struct n48n_info k;
+    struct drm_amdgpu_memory_info m, ref;
+ 
+-   /* flag clear: untouched, even with nonzero cap words */
++   /* NullArc Phoenix: reserved[3] = 1 (SURFSHARE/VCN version), reserved[4..7] = 0 (healthy telemetry) */
+    memset(&k, 0, sizeof(k));
+-   set64(&k, N48N_INFO_R_BUDGET_CAP_LO, N48N_INFO_R_BUDGET_CAP_HI, 4 * GiB);
++   k.reserved[2] = 12;
++   k.reserved[N48N_INFO_R_BUDGET_FLAGS] = 1;
+    memset(&m, 0x5a, sizeof(m));
+    ref = m;
++   CHECK(!acd_budget_valid(&k));
++   CHECK(!acd_apply_budget(&m, &k, total, vis));
++   CHECK(memcmp(&m, &ref, sizeof(m)) == 0);
++
++   /* Phoenix with non-zero recovery telemetry in reserved[4..7] is still not a budget */
++   set64(&k, N48N_INFO_R_BUDGET_CAP_LO, N48N_INFO_R_BUDGET_CAP_HI, 2);
++   set64(&k, N48N_INFO_R_BUDGET_AVAIL_LO, N48N_INFO_R_BUDGET_AVAIL_HI, 0x100000001ull);
++   CHECK(!acd_budget_valid(&k));
+    CHECK(!acd_apply_budget(&m, &k, total, vis));
+    CHECK(memcmp(&m, &ref, sizeof(m)) == 0);
+-   memset(&k, 0, sizeof(k));
+-   CHECK(!acd_apply_budget(&m, &k, total, vis) && !acd_budget_valid(&k));
+ 
+-   /* flag set: cap 4 GiB (above the 32-bit range), 3 GiB available */
++   /* legacy ABI 1.10-shaped words are retired too: never clamp, never touch the heaps */
+    memset(&k, 0, sizeof(k));
++   k.reserved[2] = 10;
+    k.reserved[N48N_INFO_R_BUDGET_FLAGS] = N48N_BUDGET_VALID | N48N_BUDGET_APP;
+    set64(&k, N48N_INFO_R_BUDGET_CAP_LO, N48N_INFO_R_BUDGET_CAP_HI, 4 * GiB);
+    set64(&k, N48N_INFO_R_BUDGET_AVAIL_LO, N48N_INFO_R_BUDGET_AVAIL_HI, 3 * GiB);
+-   memset(&m, 0, sizeof(m));
+-   CHECK(acd_apply_budget(&m, &k, total, vis));
+-   CHECK(m.vram.total_heap_size == 4 * GiB && m.vram.usable_heap_size == 4 * GiB);
+-   CHECK(m.vram.heap_usage == 1 * GiB);
+-   CHECK(m.vram.max_allocation == vis * 3 / 4);
+-   CHECK(m.cpu_accessible_vram.total_heap_size == vis && m.cpu_accessible_vram.usable_heap_size == vis);
+-   CHECK(acd_budget_used(&k) == 1 * GiB);
+-
+-   /* avail smaller than 3/4 vis -> max_allocation = avail */
+-   set64(&k, N48N_INFO_R_BUDGET_AVAIL_LO, N48N_INFO_R_BUDGET_AVAIL_HI, 1ull << 20);
+-   acd_apply_budget(&m, &k, total, vis);
+-   CHECK(m.vram.max_allocation == (1ull << 20));
+-   CHECK(m.vram.heap_usage == 4 * GiB - (1ull << 20));
+-
+-   /* avail > cap clamps usage at 0; cap above total -> total; cap below vis caps the visible heap */
+-   set64(&k, N48N_INFO_R_BUDGET_AVAIL_LO, N48N_INFO_R_BUDGET_AVAIL_HI, 5 * GiB);
+-   acd_apply_budget(&m, &k, total, vis);
+-   CHECK(m.vram.heap_usage == 0);
+-   set64(&k, N48N_INFO_R_BUDGET_CAP_LO, N48N_INFO_R_BUDGET_CAP_HI, 64 * GiB);
+-   acd_apply_budget(&m, &k, total, vis);
+-   CHECK(m.vram.total_heap_size == total);
+-   set64(&k, N48N_INFO_R_BUDGET_CAP_LO, N48N_INFO_R_BUDGET_CAP_HI, 100ull << 20);
+-   set64(&k, N48N_INFO_R_BUDGET_AVAIL_LO, N48N_INFO_R_BUDGET_AVAIL_HI, 40ull << 20);
+-   acd_apply_budget(&m, &k, total, vis);
+-   CHECK(m.cpu_accessible_vram.total_heap_size == (100ull << 20) && m.vram.heap_usage == (60ull << 20));
++   CHECK(!acd_budget_valid(&k));
++   CHECK(!acd_apply_budget(&m, &k, total, vis));
++   CHECK(memcmp(&m, &ref, sizeof(m)) == 0);
+ 
+    printf("acd_budget_test: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
