@@ -41,6 +41,8 @@ extern "C" {
 #define NVMTL_RESILIENCE_NATIVE_FAIL_WINDOW_NS    (30ull * PHX_CTX_NS_PER_SEC)
 #define NVMTL_RESILIENCE_NATIVE_FAIL_THRESHOLD    2u
 #define NVMTL_HANG_DIAG_DRAW_MAX                  64u
+#define NVMTL_HANG_DIAG_PROC_MAX                  24u   /* Item 265: sanitized process name (no path) */
+#define NVMTL_HANG_DIAG_SURF_MAX                  4u    /* Item 265: bound IOSurface IDs (numeric only) */
 
 typedef enum nvmtl_loss_action {
     NVMTL_LOSS_DISABLE_BACKEND = 0,   /* Latch g_state = -1 (guilty/banned app or exhausted budget) */
@@ -69,6 +71,15 @@ typedef struct nvmtl_hang_diag_info {
     uint32_t                draw_count;           /* Draws/dispatches recorded in the stalled CB */
     uint32_t                skipped_draws;        /* Draws/dispatches skipped in the stalled CB */
     char                    last_draw_summary[NVMTL_HANG_DIAG_DRAW_MAX]; /* Bounded sanitized tag */
+    /* Item 265 P1 attribution: WHOSE command buffer failed, WHICH pipeline it last bound and WHICH IOSurface
+     * IDs it touched. All fixed-size, privacy-safe (process name sanitized, numeric surface ids only). */
+    int32_t                 pid;                  /* failing process pid */
+    char                    proc_name[NVMTL_HANG_DIAG_PROC_MAX]; /* process name (sanitized by the formatter) */
+    uint32_t                pipe_kind;            /* 0 none, 1 graphics, 2 compute */
+    uint64_t                pipe_hash;            /* pipeline shape identity (nvk_pipeline.shape_identity) */
+    uint32_t                shader_count;         /* shader modules in the last bound pipeline (best effort) */
+    uint32_t                surface_count;        /* bound IOSurface IDs recorded (<= NVMTL_HANG_DIAG_SURF_MAX) */
+    uint32_t                surface_ids[NVMTL_HANG_DIAG_SURF_MAX];
 } nvmtl_hang_diag_info_t;
 
 typedef struct nvmtl_ctx_resilience {
@@ -76,6 +87,10 @@ typedef struct nvmtl_ctx_resilience {
     bool           initialized;
     bool           backend_latched_down;
     bool           native_fallback_forced;
+    bool           device_lost_latched;   /* Item 265: VK_ERROR_DEVICE_LOST / kernel fail-closed latched */
+
+    uint32_t       device_lost_events;
+    uint32_t       verified_reset_recoveries;
 
     uint32_t       compositor_recoveries;
     uint32_t       compositor_synth_cbs;
@@ -193,11 +208,16 @@ static inline size_t nvmtl_hang_diag_format(const nvmtl_hang_diag_info_t *info,
 
     char draw_tag[NVMTL_HANG_DIAG_DRAW_MAX];
     nvmtl_hang_diag_sanitize_tag(info->last_draw_summary, draw_tag, sizeof draw_tag);
+    char proc_tag[NVMTL_HANG_DIAG_PROC_MAX];
+    nvmtl_hang_diag_sanitize_tag(info->proc_name, proc_tag, sizeof proc_tag);
+    const char *pipe = info->pipe_kind == 1u ? "graphics" : info->pipe_kind == 2u ? "compute" : "none";
+    uint32_t ns = info->surface_count;
+    if (ns > NVMTL_HANG_DIAG_SURF_MAX) ns = NVMTL_HANG_DIAG_SURF_MAX;
 
     const int n = snprintf(
         out, out_cap,
         "hang_diag: queue=%s dur_ms=%llu budget_ms=%llu witness_exp=%u witness_obs=%u "
-        "reason=%s vk=%d draws=%u skipped=%u last=%s",
+        "reason=%s vk=%d draws=%u skipped=%u last=%s proc=%s pid=%d pipe=%s hash=0x%llx shaders=%u surf=%u:%u,%u,%u,%u",
         nvmtl_diag_queue_kind_name(info->queue_kind),
         (unsigned long long)info->submit_duration_ms,
         (unsigned long long)info->budget_ms,
@@ -207,7 +227,17 @@ static inline size_t nvmtl_hang_diag_format(const nvmtl_hang_diag_info_t *info,
         (int)info->vk_result,
         info->draw_count,
         info->skipped_draws,
-        draw_tag);
+        draw_tag,
+        proc_tag,
+        (int)info->pid,
+        pipe,
+        (unsigned long long)info->pipe_hash,
+        info->shader_count,
+        ns,
+        ns > 0u ? info->surface_ids[0] : 0u,
+        ns > 1u ? info->surface_ids[1] : 0u,
+        ns > 2u ? info->surface_ids[2] : 0u,
+        ns > 3u ? info->surface_ids[3] : 0u);
     if (n < 0) {
         out[0] = '\0';
         return 0u;
@@ -235,7 +265,7 @@ static inline nvmtl_loss_action_t nvmtl_ctx_resilience_on_vk_failure(
     nvmtl_ctx_resilience_t *r, uint64_t now_ns, bool is_transient_reset, bool kernel_ctx_banned)
 {
     if (!r) return NVMTL_LOSS_DISABLE_BACKEND;
-    if (r->backend_latched_down) {
+    if (r->backend_latched_down || r->device_lost_latched) {
         r->post_disable_refusals++;
         return NVMTL_LOSS_DISABLE_BACKEND;
     }
@@ -256,6 +286,57 @@ static inline nvmtl_loss_action_t nvmtl_ctx_resilience_on_vk_failure(
     if (r->latch_reason == NVMTL_REFUSE_NONE) {
         r->latch_reason = kernel_ctx_banned ? NVMTL_REFUSE_CTX_BANNED : NVMTL_REFUSE_BACKEND_DOWN;
     }
+    return NVMTL_LOSS_DISABLE_BACKEND;
+}
+
+/* Item 265 P0: a VK_ERROR_DEVICE_LOST (or a kernel fail-closed / device-lost answer) is NOT an innocent soft-reset
+ * transient. Latch the backend down for EVERY role -- WindowServer included -- so the compositor fails its command
+ * buffer cleanly once instead of burning the 6 x 25 s grace loop against hardware the kernel already declared lost.
+ * Idempotent: later calls keep the first latch reason and never resurrect the backend. */
+static inline nvmtl_loss_action_t nvmtl_ctx_resilience_on_device_lost(nvmtl_ctx_resilience_t *r, uint64_t now_ns,
+                                                                        nvmtl_refusal reason)
+{
+    (void)now_ns;
+    if (!r) return NVMTL_LOSS_DISABLE_BACKEND;
+    r->device_lost_events++;
+    if (r->backend_latched_down) return NVMTL_LOSS_DISABLE_BACKEND;
+    r->device_lost_latched = true;
+    r->backend_latched_down = true;
+    r->backend_disables++;
+    r->latch_reason = (reason != NVMTL_REFUSE_NONE) ? reason : NVMTL_REFUSE_DEVICE_LOST;
+    return NVMTL_LOSS_DISABLE_BACKEND;
+}
+
+/* Item 265 P0: the bounded compositor grace exists ONLY for a verified reset recovery (the kernel's post-reset
+ * liveness probe passed, so the queue is alive again; a lost generation's wait now answers kIOReturnAborted ->
+ * VK_ERROR_DEVICE_LOST instead of a false VK_SUCCESS). Returns COMPOSITOR_RECOVER for an innocent compositor inside
+ * the 6-per-30 s budget and DISABLE_BACKEND otherwise (non-compositor, banned context, exhausted budget, or a
+ * device already latched lost). */
+static inline nvmtl_loss_action_t nvmtl_ctx_resilience_on_verified_reset(nvmtl_ctx_resilience_t *r, uint64_t now_ns,
+                                                                          bool kernel_ctx_banned)
+{
+    if (!r) return NVMTL_LOSS_DISABLE_BACKEND;
+    if (r->device_lost_latched || r->backend_latched_down) {
+        r->post_disable_refusals++;
+        return NVMTL_LOSS_DISABLE_BACKEND;
+    }
+    if (r->role == PHX_CTX_ROLE_COMPOSITOR && !kernel_ctx_banned) {
+        const uint32_t recent = nvmtl_resil_count_window(
+            r->comp_fail_ts, NVMTL_RESILIENCE_COMP_MAX_RECOVERIES,
+            r->comp_fail_head, r->comp_fail_count,
+            now_ns, NVMTL_RESILIENCE_COMP_RECOVERY_WINDOW_NS);
+        if (recent < NVMTL_RESILIENCE_COMP_MAX_RECOVERIES) {
+            nvmtl_resil_push_ts(r->comp_fail_ts, NVMTL_RESILIENCE_COMP_MAX_RECOVERIES,
+                                &r->comp_fail_head, &r->comp_fail_count, now_ns);
+            r->compositor_recoveries++;
+            r->verified_reset_recoveries++;
+            return NVMTL_LOSS_COMPOSITOR_RECOVER;
+        }
+    }
+    r->backend_latched_down = true;
+    r->backend_disables++;
+    if (r->latch_reason == NVMTL_REFUSE_NONE)
+        r->latch_reason = kernel_ctx_banned ? NVMTL_REFUSE_CTX_BANNED : NVMTL_REFUSE_BACKEND_DOWN;
     return NVMTL_LOSS_DISABLE_BACKEND;
 }
 

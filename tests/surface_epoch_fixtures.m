@@ -244,6 +244,8 @@ static _Atomic int g_alive;
     void *_ownView, *_ownStorageView, *_swzView, *_sampledDepthView;
     NSMutableArray *_retiredBackings;
     uint64_t _retiredBytes;
+    uint64_t _lastUpgradeNs;   /* Item 265 P2: upgrade churn telemetry */
+    uint32_t _rapidUpgrades;
     uint64_t _surfKeepBytes;
     id _surfCacheDev;
     NSMapTable *_surfCache;

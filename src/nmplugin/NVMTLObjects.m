@@ -4503,6 +4503,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_in_for_cb(_cb, nt);
+    // Item 265 P1: record the bound IOSurface ID for the first-failure attribution line (bounded, no allocation).
+    if (nt->_surf) nvmtl_vk_cmd_note_surface(&_cb->_c, (uint32_t)IOSurfaceGetID(nt->_surf));
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nt->_stex && !_cb->_c.in_rp) (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], 1);
@@ -4631,6 +4633,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     nvmtl_surface_in_for_cb(_cb, nt);
     { nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
         rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil); }
+    if (nt->_surf) nvmtl_vk_cmd_note_surface(&_cb->_c, (uint32_t)IOSurfaceGetID(nt->_surf));
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nt->_stex && !_cb->_c.in_rp) (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], 1);
@@ -6867,6 +6870,7 @@ static void nvmtl_zprobe_drain(void) {
     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_in_for_cb(_cb, nt); if (nt->_stex) nvmtl_surf_dirty(_cb, nt);
+    if (nt->_surf) nvmtl_vk_cmd_note_surface(&_cb->_c, (uint32_t)IOSurfaceGetID(nt->_surf));
     if (nt->_tbView) nvmtl_vk_bind_texel_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [nt nvi], nt->_stex)) { nvlog("compute setTexture: image layout preparation refused"); return; }

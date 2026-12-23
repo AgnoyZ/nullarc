@@ -32,6 +32,19 @@ Status Scheduler::init(phx_os_ctx *ctx, const Aperture *ap, uint64_t mc, phx_os_
     __atomic_store_n(&faultPublished, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&clientWaitTimeouts, 0, __ATOMIC_RELAXED);
     lastWaitTimeout = WaitTimeout{};
+    // Item 265: a re-init is a fresh device view (tests, a reload): clear the device-lost latch and reset counters.
+    __atomic_store_n(&deviceLost, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&deviceLostReason, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&resetInProgress, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&resetAttempts, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&probePasses, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&probeFailures, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&resetFailures, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&resetRetryCapHits, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&lastProbeMs, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&lastResetHwStatus, 0, __ATOMIC_RELAXED);
+    resetWindowStartNs = 0; resetsInWindow = 0;
+    __atomic_store_n(&deviceLostLogged, 0u, __ATOMIC_RELAXED);
     (void)phx_ctx_recovery_init(&recovery, nullptr);
     for (uint32_t i = 0; i < kDepth; i++) recoveryBatch[i] = phx_batch_submission_t{};
     recoveryClass = phx_batch_classification_t{};
@@ -48,6 +61,7 @@ void Scheduler::clearQueue(Queue &c) {
     c.generation = 0; c.resets = 0;
     for (uint32_t i = 0; i < kDepth; i++) {
         c.fseq[i] = 0; c.fend[i] = 0; c.fvmid[i] = 0; c.fctx[i] = 0; c.fgen[i] = 0; c.fpid[i] = 0;
+        c.fibVa[i] = 0; c.fibDw[i] = 0;
         c.fSubmitNs[i] = 0; c.fHasTs[i] = 0;
     }
     c.head = 0; c.tail = 0;

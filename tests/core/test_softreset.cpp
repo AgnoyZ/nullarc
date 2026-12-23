@@ -2,7 +2,9 @@
 // test_softreset.cpp — the queue soft reset: what a reset owes its callers.
 //   1. a submission that will never finish is reported FAILED (Faulted), never Ok and never a wedge;
 //   2. every such submission is announced exactly once (Ops::lost), each queue's history in order;
-//   3. the ring restarts in place: wptr / rptr / writeback / fence back to a clean state, the same BAR0 offsets;
+//   3. the ring restarts in place and is PROVEN alive (Item 265): the liveness probe packet (10 dwords) is retired
+//      by the restarted ring, so wptr / writeback stand right after it, the packets are scrubbed, fence == gSeq, the
+//      same BAR0 offsets;
 //   4. the tickets of submissions that DID finish before the reset stay Ok (the lost range is exact);
 //   5. generation: a ticket from before the reset can never be confused with one after it, and once
 //      kLostHistory resets have passed an old ticket is StaleHandle rather than a guess;
@@ -61,16 +63,27 @@ int main() {
     CHECK_EQ(f.s.result(lostC), Status::Faulted);
     // 4: the finished one is still Ok
     CHECK_EQ(f.s.result(done), Status::Ok);
-    // 3: the ring restarted in place
-    CHECK_EQ(f.s.q[1].wptr, 0u);
-    CHECK_EQ(f.s.q[0].wptr, 0u);
+    // 3: the ring restarted in place; the liveness probe was emitted at slot 0 and retired (Item 265), so the
+    // write pointer and its writeback shadow stand right after the 10 probe dwords, and the probe packets are
+    // scrubbed behind the CP's read pointer.
+    CHECK_EQ(f.h.probeCompletions, 2u);                       // both adopted queues retired their probe
+    CHECK_EQ(f.s.q[1].wptr, static_cast<uint64_t>(sched::kProbeDwords));
+    CHECK_EQ(f.s.q[0].wptr, static_cast<uint64_t>(sched::kProbeDwords));
+    for (uint32_t i = 0; i < sched::kProbeDwords; i++) {
+        CHECK_EQ(*reinterpret_cast<const volatile uint32_t *>(f.fb.data() + kSfGeo[1][0] + i * 4u), 0u);
+        CHECK_EQ(*reinterpret_cast<const volatile uint32_t *>(f.fb.data() + kSfGeo[0][0] + i * 4u), 0u);
+    }
+    CHECK_EQ(f.s.probePasses, 2);
+    CHECK_EQ(f.s.probeFailures, 0);
+    CHECK(!f.s.deviceLostLatch());
     CHECK_EQ(f.s.q[1].head, 0u); CHECK_EQ(f.s.q[1].tail, 0u);
     CHECK_EQ(f.s.q[0].head, 0u); CHECK_EQ(f.s.q[0].tail, 0u);
     CHECK_EQ(f.s.q[1].ringOff, kSfGeo[1][0]);                // the same BAR0 offsets
     CHECK_EQ(f.s.q[1].fenceOff, kSfGeo[1][2]);
     {
         const volatile uint32_t *wb = reinterpret_cast<const volatile uint32_t *>(f.fb.data() + kSfGeo[1][1] + 16);
-        CHECK_EQ(__atomic_load_n(wb, __ATOMIC_ACQUIRE), 0u);
+        CHECK_EQ(__atomic_load_n(wb, __ATOMIC_ACQUIRE), static_cast<uint32_t>(sched::kProbeDwords));
+        CHECK_EQ(__atomic_load_n(wb + 1, __ATOMIC_ACQUIRE), 0u);
         // the fence is the sequence the reset found: nothing before it is unfinished
         CHECK_EQ(f.s.queueFence(f.s.q[1]), f.s.gSeq);
         CHECK_EQ(f.s.queueFence(f.s.q[0]), f.s.gSeq);
