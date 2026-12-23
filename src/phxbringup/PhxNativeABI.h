@@ -89,12 +89,18 @@ enum {
                                       root-only (kIOClientPrivilegeAdministrator) and does NOT require phxdebug=1;
                                       compiled in even when PHX_DEBUG_SELECTORS == 0 (strictly read-only, bounded,
                                       allocation-free, no GPU hardware access). Non-root -> kIOReturnNotPrivileged.
-                                      in: [0] 1 [1] from_seq (0 = oldest retained) [2] max entries (1..64);
+                                      in: [0] 1 [1] from_seq (0 = oldest retained)
+                                          [2] max entries (1..21, PHXN_LOG_RING_MAX_INLINE_ENTRIES);
                                           structureOutput = max * sizeof(phxn_log_entry) (192 B each)
                                       out: [0] magic 0x50484C31 ('PHL1') [1] last_seq [2] first_seq
                                            [3] retained count [4] capacity (64) [5] entries copied
                                       Read-only bounded snapshot of the 12 KiB in-kernel static log ring
-                                      (64 x 192 B; entries are phxn_log_entry). Never writes, never allocates. */
+                                      (64 x 192 B; entries are phxn_log_entry). Never writes, never allocates.
+                                      A single call is capped at kMaxInlineEntries = 21 entries
+                                      (21 * 192 = 4032 B <= 4096 B) because macOS IOKit switches
+                                      structureOutput > 4096 B to an out-of-line structureOutputDescriptor,
+                                      which op 1 rejects. Callers paginate with from_seq = last returned
+                                      entry.seq + 1 (the CLI loops <=21-entry chunks to collect --max up to 64). */
     PHXN_SEL_DBG_SYSMEM = 111,     /* in: [0] op (1 alloc [1] bytes, 2 read [1] off, 3 write [1] off [2] val, 4 free)  out: [0] phys  [1] len/value */
     PHXN_SEL_DBG_DOORBELL = 110,   /* in: [0] doorbell BAR2 byte offset (8-aligned) [1] value lo [2] value hi; writes a 64-bit doorbell. */
 
@@ -396,6 +402,13 @@ struct phxn_log_entry {
     uint8_t  reserved[7];  /* zero */
     char     text[176];    /* NUL-terminated, truncated to 175 characters */
 };
+
+/* Selector 114 op 1 single-call inline cap (Item 268): 21 * 192 = 4032 B <= 4096 B, macOS IOKit's inline
+ * structureOutput limit. Larger structureOutput sizes switch to a structureOutputDescriptor, which op 1 rejects
+ * with kIOReturnBadArgument, so a single call requests 1..21 entries and callers paginate via from_seq. */
+#define PHXN_LOG_RING_MAX_INLINE_ENTRIES 21u
+static_assert(PHXN_LOG_RING_MAX_INLINE_ENTRIES * sizeof(struct phxn_log_entry) <= 4096,
+              "selector 114 op 1 inline structureOutput must stay within 4096 B");
 
 static_assert(sizeof(struct phxn_gem_create_in) == 32, "gem_create_in is 32 B");
 static_assert(sizeof(struct phxn_gem_va) == 64, "gem_va is 64 B");

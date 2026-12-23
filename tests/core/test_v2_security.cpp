@@ -362,6 +362,9 @@ void testLogRingSelectorAccess() {
     CHECK(!ringBody.empty());
     CHECK(secHas(ringBody, "a->scalarInputCount != 3 || a->scalarOutputCount != 6"));
     CHECK(secHas(ringBody, "a->structureOutputSize != maxEntries * sizeof(phxn_log_entry)"));
+    CHECK(secHas(ringBody, "maxEntries > kMaxInlineEntries"));
+    CHECK(secHas(dbg, "kMaxInlineEntries = PHXN_LOG_RING_MAX_INLINE_ENTRIES"));
+    CHECK(secHas(dbg, "kMaxInlineEntries * sizeof(phxn_log_entry) <= 4096"));
     CHECK(secHas(ringBody, "0x50484C31u"));
     CHECK(!secHas(ringBody, "debugAllowed"));
     CHECK(!secHas(ringBody, "debugEnabled"));
@@ -389,6 +392,8 @@ void testLogRingSelectorAccess() {
     CHECK(secHas(abi, "root-only (kIOClientPrivilegeAdministrator) and does NOT require phxdebug=1"));
     CHECK(secHas(abi, "compiled in even when PHX_DEBUG_SELECTORS == 0"));
     CHECK(secHas(abi, "op 0 (first-fault query; root AND phxdebug=1"));
+    CHECK(secHas(abi, "#define PHXN_LOG_RING_MAX_INLINE_ENTRIES 21u"));
+    CHECK(secHas(abi, "PHXN_LOG_RING_MAX_INLINE_ENTRIES * sizeof(struct phxn_log_entry) <= 4096"));
     static_assert(v2::kKextBuild == 36, "phx-build 36");
     static_assert(v2::kSysctlCount == 71, "base sysctl table unchanged (zero new OID rows)");
     CHECK_EQ(v2::kKextBuild, 36u);
