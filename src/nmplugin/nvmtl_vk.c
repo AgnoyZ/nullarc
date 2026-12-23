@@ -115,6 +115,16 @@ int nvmtl_vk_note_native_transport_failure(void)
     pthread_mutex_unlock(&g_resil_lock);
     return forced ? 1 : 0;
 }
+/* Wave 16 W16-NM3 (Item 266): observability for the auto-demotion policy (native_transport_failures /
+ * native_fallback_forced in the structured exit telemetry). */
+void nvmtl_vk_native_resilience_stats(uint64_t *transport_failures, int *fallback_forced)
+{
+    pthread_mutex_lock(&g_resil_lock);
+    nvmtl_resil_ensure_locked();
+    if (transport_failures) *transport_failures = (uint64_t)g_resil.native_transport_fails;
+    if (fallback_forced) *fallback_forced = g_resil.native_fallback_forced ? 1 : 0;
+    pthread_mutex_unlock(&g_resil_lock);
+}
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
@@ -6421,11 +6431,25 @@ typedef struct nvmtl_native_buf {
     size_t   size;       /* logical MTLBuffer length */
     int      owner_gone;
     int      is_private; /* P3 opt-in: 1 when backing a bounded MTLStorageModePrivate buffer */
-    int      desync;     /* P3 fail-closed: 1 if RADV touched a Private buffer without a CPU map */
+    int      desync;     /* fail-closed: 1 if a RADV boundary needed a copy with no CPU-mappable RADV alias */
+    int      is_g2_surface; /* Wave 16 W16-NM3: dedicated VMID-B plane for a G2 depth/stencil/color/sampled surface */
 } nvmtl_native_buf;
 
 static pthread_mutex_t g_native_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_native_buf_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t g_native_g2_coh_radv_boundaries;
+static uint64_t g_native_g2_coh_desync_rejects;
+
+void nvmtl_vk_native_coh_stats(uint64_t *radv_boundaries, uint64_t *desync_rejects)
+{
+    if (radv_boundaries) *radv_boundaries = __atomic_load_n(&g_native_g2_coh_radv_boundaries, __ATOMIC_ACQUIRE);
+    if (desync_rejects) *desync_rejects = __atomic_load_n(&g_native_g2_coh_desync_rejects, __ATOMIC_ACQUIRE);
+}
+
+void nvmtl_vk_native_coh_note_desync_reject(void)
+{
+    (void)__atomic_fetch_add(&g_native_g2_coh_desync_rejects, 1ull, __ATOMIC_RELAXED);
+}
 
 static void native_buf_free_resources(nvmtl_native_buf *nb)
 {
@@ -6539,6 +6563,7 @@ void *nvmtl_vk_native_buf_create_g2_surface(size_t size, uint32_t align)
     nb->radv_map = NULL;
     nb->size = size;
     nb->is_private = 1;
+    nb->is_g2_surface = 1;
     nvmtl_coh_init(&nb->coh);
     memset(host, 0, size);
     nvmtl_coh_mark_both_clean(&nb->coh);
@@ -6550,7 +6575,10 @@ int nvmtl_vk_native_buf_is_coherent(void *p)
     nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
     if (!nb) return 0;
     pthread_mutex_lock(&g_native_buf_lock);
-    const int ok = !nb->desync && nb->va != 0u && nb->handle != 0u && nb->host != NULL;
+    int ok = !nb->desync && nb->va != 0u && nb->handle != 0u && nb->host != NULL;
+    /* Wave 16 W16-NM3: a G2 surface plane is native-usable only when the coherency policy allows it
+     * (clear desync latch and no live RADV-boundary reference). */
+    if (ok && nb->is_g2_surface) ok = nvmtl_g2_coh_native_usable(&nb->coh, nb->desync);
     pthread_mutex_unlock(&g_native_buf_lock);
     return ok;
 }
@@ -6576,13 +6604,24 @@ void nvmtl_vk_native_buf_acquire(void *p)
     pthread_mutex_lock(&g_native_buf_lock);
     while (nb->coh.in_flight_radv_refs > 0)
         pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
-    const int need = nvmtl_coh_native_acquire(&nb->coh);
-    if (need) {
-        if (nb->radv_map) {
+    if (nb->is_g2_surface) {
+        /* Wave 16 W16-NM3: G2 depth/stencil/color/sampled planes are VMID-B-only (radv_map == NULL). A RADV-dirty
+         * plane cannot be synchronized back, so the policy latches desync and the G2 commit refuses fail-closed. */
+        const nvmtl_g2_surface_coh_action act =
+            nvmtl_g2_coh_native_acquire(&nb->coh, nb->radv_map != NULL, &nb->desync);
+        if (act == NVMTL_G2_COH_COPY_A_TO_B && nb->radv_map) {
             memcpy(nb->host, nb->radv_map, nb->size);
             nvmtl_coh_native_synced(&nb->coh);
-        } else {
-            nb->desync = 1;
+        }
+    } else {
+        const int need = nvmtl_coh_native_acquire(&nb->coh);
+        if (need) {
+            if (nb->radv_map) {
+                memcpy(nb->host, nb->radv_map, nb->size);
+                nvmtl_coh_native_synced(&nb->coh);
+            } else {
+                nb->desync = 1;
+            }
         }
     }
     pthread_cond_broadcast(&g_native_buf_cond);
@@ -6609,13 +6648,27 @@ void nvmtl_vk_native_buf_before_radv(void *p)
     pthread_mutex_lock(&g_native_buf_lock);
     while (nb->coh.in_flight_native_refs > 0)
         pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
-    const int need = nvmtl_coh_radv_acquire(&nb->coh);
-    if (need == 1) {
-        if (nb->radv_map) {
+    if (nb->is_g2_surface) {
+        (void)__atomic_fetch_add(&g_native_g2_coh_radv_boundaries, 1ull, __ATOMIC_RELAXED);
+        const int was_desync = nb->desync;
+        const nvmtl_g2_surface_coh_action act =
+            nvmtl_g2_coh_radv_before(&nb->coh, nb->radv_map != NULL, &nb->desync);
+        if (act == NVMTL_G2_COH_COPY_B_TO_A && nb->radv_map) {
             memcpy(nb->radv_map, nb->host, nb->size);
             nvmtl_coh_radv_synced(&nb->coh);
-        } else {
-            nb->desync = 1;
+        } else if (act == NVMTL_G2_COH_FAIL_CLOSED && !was_desync) {
+            static int said; if (!said++) nvlog("native G2 surface coherency: RADV boundary on a VMID-B-only plane; "
+                                                "native reuse fails closed to RADV (desync latched)");
+        }
+    } else {
+        const int need = nvmtl_coh_radv_acquire(&nb->coh);
+        if (need == 1) {
+            if (nb->radv_map) {
+                memcpy(nb->radv_map, nb->host, nb->size);
+                nvmtl_coh_radv_synced(&nb->coh);
+            } else {
+                nb->desync = 1;
+            }
         }
     }
     pthread_cond_broadcast(&g_native_buf_cond);
@@ -6628,13 +6681,22 @@ void nvmtl_vk_native_buf_after_radv(void *p, int ok)
     if (!nb) return;
     int free_it = 0;
     pthread_mutex_lock(&g_native_buf_lock);
-    const int need = nvmtl_coh_radv_release(&nb->coh, ok ? 1 : 0);
-    if (need) {
-        if (nb->radv_map) {
+    if (nb->is_g2_surface) {
+        const nvmtl_g2_surface_coh_action act =
+            nvmtl_g2_coh_radv_after(&nb->coh, ok ? 1 : 0, nb->radv_map != NULL, &nb->desync);
+        if (act == NVMTL_G2_COH_COPY_A_TO_B && nb->radv_map) {
             memcpy(nb->host, nb->radv_map, nb->size);
             nvmtl_coh_radv_writeback_done(&nb->coh);
-        } else {
-            nb->desync = 1;
+        }
+    } else {
+        const int need = nvmtl_coh_radv_release(&nb->coh, ok ? 1 : 0);
+        if (need) {
+            if (nb->radv_map) {
+                memcpy(nb->host, nb->radv_map, nb->size);
+                nvmtl_coh_radv_writeback_done(&nb->coh);
+            } else {
+                nb->desync = 1;
+            }
         }
     }
     if (nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
@@ -6649,7 +6711,8 @@ void nvmtl_vk_native_buf_abort_radv(void *p)
     if (!nb) return;
     int free_it = 0;
     pthread_mutex_lock(&g_native_buf_lock);
-    nvmtl_coh_radv_abort(&nb->coh);
+    if (nb->is_g2_surface) nvmtl_g2_coh_radv_abort(&nb->coh, &nb->desync);
+    else nvmtl_coh_radv_abort(&nb->coh);
     if (nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
     pthread_cond_broadcast(&g_native_buf_cond);
     pthread_mutex_unlock(&g_native_buf_lock);
@@ -12536,6 +12599,20 @@ int nvmtl_vk_native_render_commit(nvmtl_g1_runtime_capture *cap, nvmtl_drv_compl
         nvmtl_vk_native_buf_acquire(nb);
         done->native_bufs[done->n_native_bufs++] = nb;
     }
+    /* Wave 16 W16-NM3: fail closed on a desynchronized VMID-B plane (see the G2 commit path). */
+    for (uint32_t i = 0; i < done->n_native_bufs; i++) {
+        if (!nvmtl_vk_native_buf_is_coherent(done->native_bufs[i])) {
+            nvmtl_render_io_free_bos(&ioctx);
+            for (uint32_t k = 0; k < done->n_native_bufs; k++)
+                nvmtl_vk_native_buf_release(done->native_bufs[k], 0);
+            done->n_native_bufs = 0u;
+            nvmtl_drv_done_ctx_discard(done);
+            nvmtl_vk_native_coh_note_desync_reject();
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
+            return -1;
+        }
+    }
 
     /* Retain any selector-23 IOSurface VMID-B leases pinned by the capture across async GPU flight. */
     const uint32_t n_il = nvmtl_g1_runtime_capture_iosurface_lease_count(cap);
@@ -12796,6 +12873,19 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         nvmtl_vk_native_buf_acquire(nb);
         done->native_bufs[done->n_native_bufs++] = nb;
     }
+    /* Wave 16 W16-NM3: fail closed when any bound VMID-B plane is desynchronized from a RADV boundary
+     * (G2 depth/stencil/color/sampled surface planes have no CPU-mappable RADV alias). Zero GPU submission. */
+    for (uint32_t i = 0; i < done->n_native_bufs; i++) {
+        if (!nvmtl_vk_native_buf_is_coherent(done->native_bufs[i])) {
+            nvmtl_render_io_free_bos(&ioctx);
+            nvmtl_g2_bridge_release_refs(done);
+            nvmtl_drv_done_ctx_discard(done);
+            nvmtl_vk_native_coh_note_desync_reject();
+            pthread_mutex_unlock(&g_native_drv_lock);
+            nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+            return -1;
+        }
+    }
 
     /* Wave 8A / W8-N2: retain selector-23 IOSurface VMID-B leases pinned by the capture (e.g. a
      * linear IOSurface color0 target) across async GPU flight; the completion context releases them. */
@@ -12913,6 +13003,14 @@ static int nvmtl_mp_bridge_retain_resources(void *ctx, const nvmtl_mp_cb_capture
         if (nvmtl_mp_cb_capture_native_buf_at(cb, i, &nb, NULL, NULL) != 0 || !nb) continue;
         nvmtl_vk_native_buf_acquire(nb);
         done->native_bufs[done->n_native_bufs++] = nb;
+    }
+    /* Wave 16 W16-NM3: fail closed when any bound VMID-B plane is desynchronized from a RADV boundary. */
+    for (uint32_t i = 0; i < done->n_native_bufs; i++) {
+        if (!nvmtl_vk_native_buf_is_coherent(done->native_bufs[i])) {
+            nvmtl_vk_native_coh_note_desync_reject();
+            nvmtl_mp_bridge_release_resources(ctx, 0);
+            return -1;
+        }
     }
 
     const uint32_t n_il = nvmtl_mp_cb_capture_iosurface_lease_count(cb);
