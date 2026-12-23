@@ -98,7 +98,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # nvmtl_vk_native_render_multipass_shadow_diff_start fails a >=2-pass CB closed to RADV
 # with NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED); the descriptor refresh patch still
 # applies cleanly with zero context drift.
-BASELINE_SHA256 = "8b1d1f7016d6d1b42e50bff6da74663464350138e164cbec40044d19a66b6e9b"
+# Re-pinned for Item 265 (GFX11 hang recovery, honest DEVICE_LOST, first-fault telemetry
+# and colour-image spill fix in nvmtl_vk.c); the descriptor refresh patch still applies
+# cleanly with zero context drift.
+BASELINE_SHA256 = "516b3a98ee4b0e509a9e89ab6a27ec58e16eae0022e0ce35c37c8647b94e40cc"
 
 
 def function(text, signature):
