@@ -63,6 +63,10 @@ PMF_WRITE_GAP_S=2
 PMF_RECOVER_W=40
 PMF_BACKOFF_W=25
 PMF_ANOMALY_STREAK=2
+# Item 267: the resident watch is a READ-ONLY diagnostic logger by default (PMF_WATCH_WRITE=0).
+# PMF_WATCH_WRITE=1 (alias PMF_WATCH_HEAL=1) is an explicit opt-in that restores the legacy watch
+# heal writes (DYTC reassert / ALIB(0x0C) / CPPC backoff). Boot-time tuning is never affected.
+PMF_WATCH_WRITE=0
 PMF_LOAD_MIN_MW=25000
 WATCH=0
 
@@ -125,6 +129,10 @@ load_conf() {
             PMF_AC_LIMIT_MW)   in_range "$val" 15000 50000 && PMF_AC_LIMIT_MW="$val" || log "WARN: PMF_AC_LIMIT_MW out of range: $val" ;;
             PMF_BATT_LIMIT_MW) in_range "$val" 15000 50000 && PMF_BATT_LIMIT_MW="$val" || log "WARN: PMF_BATT_LIMIT_MW out of range: $val" ;;
             CPPC_BATT_MAX)     in_range "$val" 0 255 && CPPC_BATT_MAX="$val" || log "WARN: CPPC_BATT_MAX out of range: $val" ;;
+            # Item 267: watch writes are opt-in. PMF_WATCH_WRITE=0 (default) keeps the watch a
+            # read-only diagnostic logger; 1 (alias PMF_WATCH_HEAL=1) enables the heal writes.
+            PMF_WATCH_WRITE)       in_range "$val" 0 1 && PMF_WATCH_WRITE="$val" || log "WARN: PMF_WATCH_WRITE out of range: $val" ;;
+            PMF_WATCH_HEAL)        in_range "$val" 0 1 && PMF_WATCH_WRITE="$val" || log "WARN: PMF_WATCH_HEAL out of range: $val" ;;
             PMF_LOAD_MIN_MW)       in_range "$val" 0 60000 && PMF_LOAD_MIN_MW="$val" || log "WARN: PMF_LOAD_MIN_MW out of range: $val" ;;
             PMF_ANOMALY_STREAK)    in_range "$val" 1 10 && PMF_ANOMALY_STREAK="$val" || log "WARN: PMF_ANOMALY_STREAK out of range: $val" ;;
             PMF_HEAL_COOLDOWN_S)   in_range "$val" 1 600 && PMF_HEAL_COOLDOWN_S="$val" || log "WARN: PMF_HEAL_COOLDOWN_S out of range: $val" ;;
@@ -543,16 +551,20 @@ run_gfxoff_optin() {
     return 0
 }
 
-# ---- Item 245/248: resident PMF/EC guard (--watch; PMF_WATCH=1) ----
-# Low-overhead poll of fast sysctls only (never debug.phx_pmf_dytc_status: the kext caches that).
-# Healthy AC operation is strictly zero-write. An anomaly (stapm_cur < floor or throttler & 0x3) is
-# actionable only under meaningful load (socket_mw >= PMF_LOAD_MIN_MW, or PMF_LOAD_MIN_MW=0), so idle
-# EC reporting never heals, never counts strikes and never trips backoff. Under load, a heal needs
-# PMF_ANOMALY_STREAK consecutive samples and respects PMF_HEAL_COOLDOWN_S; three heals still below
-# PMF_BACKOFF_W enter a PMF_BACKOFF_S backoff to PMF_BACKOFF_CPPC_MAX until stapm_cur recovers or the
-# system stays idle through the backoff window. Never heals at >= PMF_THERM_CEIL_C.
-# Battery/AC transitions apply the battery/AC profile; the fake SMCBatteryManager Watts=60 value is
-# never consulted (AC limit stays PMF_AC_LIMIT_MW unless the owner overrides it in the config).
+# ---- Item 245/248/267: resident PMF/EC guard (--watch; PMF_WATCH=1) ----
+# Low-overhead poll of fast sysctls only (never debug.phx_pmf_dytc_status: the kext caches that;
+# a stale read triggers a 0.3-3.6 s live ACPI DYTC(2) evaluation).
+# Item 267: the default is READ-ONLY diagnostics (PMF_WATCH_WRITE=0): the watch logs confirmed SPL
+# cliff episodes and issues no sysctl writes at all. The legacy heal writes (DYTC DUAP reassert,
+# ALIB(0x0C), CPPC max backoff, battery/AC profile) run only with the explicit opt-in
+# PMF_WATCH_WRITE=1 (alias PMF_WATCH_HEAL=1). Boot-time PM_CG/PM_MODE/CPPC tuning is unaffected.
+# Cliff criterion (Item 267 A/B): throttler bit 0 (SPL) is set AND stapm_cur < PMF_STAPM_FLOOR_W,
+# REGARDLESS of socket_mw (the cliff itself clamps socket_mw to 3-6 W, far below the old
+# 25000 mW gate, which is why every real cliff was ignored as "idle"). A throttler == 0 sample,
+# even with low stapm_cur, is a smooth recovery ramp and is never classified as a cliff.
+# Consecutive cliff samples are debounced by PMF_ANOMALY_STREAK and an episode is reported once.
+# Write mode keeps the legacy cooldown/backoff/thermal-ceiling semantics; PMF_LOAD_MIN_MW is
+# still parsed for config compatibility but no longer gates anomaly detection.
 PMF_W_APPLIED_POWER=""
 PMF_W_BAD_SAMPLES=0
 PMF_W_HEAL_COUNT=0
@@ -560,8 +572,8 @@ PMF_W_BACKOFF=0
 PMF_W_LAST_HEAL_TS=0
 PMF_W_BACKOFF_TS=0
 PMF_W_HOT_LOGGED=0
-PMF_W_IDLE_LOGGED=0
 PMF_W_MISSING_LOGGED=0
+PMF_W_CLIFF_ACTIVE=0
 PMF_W_AC_CPPC_MAX=160
 
 pmf_recover_backoff() {
@@ -730,12 +742,17 @@ run_watch_loop() {
     PMF_W_LAST_HEAL_TS=0
     PMF_W_BACKOFF_TS=0
     PMF_W_HOT_LOGGED=0
-    PMF_W_IDLE_LOGGED=0
     PMF_W_MISSING_LOGGED=0
+    PMF_W_CLIFF_ACTIVE=0
     PMF_W_AC_CPPC_MAX="$(pmf_ac_cppc_max)"
     local poll=0 max_polls="${PHX_TUNE_WATCH_MAX_POLLS:-0}"
     if ! is_int "$max_polls" || [ "$max_polls" -lt 0 ]; then max_polls=0; fi
-    log "watch: started poll=${PMF_POLL_S}s floor=${PMF_STAPM_FLOOR_W}W load_min=${PMF_LOAD_MIN_MW}mW ceil=${PMF_THERM_CEIL_C}C ac_limit=${PMF_AC_LIMIT_MW}mW batt_limit=${PMF_BATT_LIMIT_MW}mW ac_cppc=${PMF_W_AC_CPPC_MAX} batt_cppc=${CPPC_BATT_MAX} backoff_cppc=${PMF_BACKOFF_CPPC_MAX} streak=${PMF_ANOMALY_STREAK} cooldown=${PMF_HEAL_COOLDOWN_S}s backoff=${PMF_BACKOFF_S}s"
+    local wmode="read-only"
+    [ "$PMF_WATCH_WRITE" = "1" ] && wmode="write"
+    log "watch: started mode=${wmode} poll=${PMF_POLL_S}s floor=${PMF_STAPM_FLOOR_W}W load_min=${PMF_LOAD_MIN_MW}mW(ignored) ceil=${PMF_THERM_CEIL_C}C ac_limit=${PMF_AC_LIMIT_MW}mW batt_limit=${PMF_BATT_LIMIT_MW}mW ac_cppc=${PMF_W_AC_CPPC_MAX} batt_cppc=${CPPC_BATT_MAX} backoff_cppc=${PMF_BACKOFF_CPPC_MAX} streak=${PMF_ANOMALY_STREAK} cooldown=${PMF_HEAL_COOLDOWN_S}s backoff=${PMF_BACKOFF_S}s write=${PMF_WATCH_WRITE}"
+    if [ "$PMF_WATCH_WRITE" != "1" ]; then
+        log "watch: read-only diagnostic mode (PMF_WATCH_WRITE=0): SPL cliff logging only, no sysctl writes"
+    fi
     while :; do
         if [ "$max_polls" -gt 0 ] && [ "$poll" -ge "$max_polls" ]; then
             log "watch: max polls (${max_polls}) reached; exiting"
@@ -746,98 +763,95 @@ run_watch_loop() {
             break
         fi
         poll=$((poll + 1))
-        local now power temp_state stapm throttler socket
+        local now stapm throttler socket spl stapm_low cliff
         now="$(date +%s 2>/dev/null || echo 0)"
         is_int "$now" || now=0
-        power="$(pmf_power_source)"
-        temp_state="$(pmf_temp_state)"
         stapm="$(sget debug.phx_pm_stapm_cur_mw)"
         throttler="$(sget debug.phx_pm_throttler)"
         socket="$(sget debug.phx_pm_socket_mw)"
 
-        local blocked=0
-        case "$temp_state" in
-            hot:*)
-                if [ "$PMF_W_HOT_LOGGED" = "0" ]; then
-                    log "watch: thermal guard active temp_mc=${temp_state#hot:} >= ceil_c=${PMF_THERM_CEIL_C}; suppressing all watch writes"
-                    PMF_W_HOT_LOGGED=1
-                fi
-                blocked=1
-                PMF_W_BAD_SAMPLES=0 ;;
-            unknown)
-                if [ "$PMF_W_HOT_LOGGED" = "0" ]; then
-                    log "watch: thermal sensors unavailable; suppressing all watch writes (fail-closed)"
-                    PMF_W_HOT_LOGGED=1
-                fi
-                blocked=1
-                PMF_W_BAD_SAMPLES=0 ;;
-            *)
-                PMF_W_HOT_LOGGED=0 ;;
-        esac
+        # Item 267 cliff criterion: SPL bit (throttler & 0x1) AND stapm_cur < floor, regardless of
+        # socket_mw. throttler == 0 (even with low stapm_cur) is a smooth recovery ramp, not a cliff.
+        spl=0
+        stapm_low=0
+        cliff=0
+        if is_int "$throttler" && [ $((throttler & 1)) -ne 0 ]; then spl=1; fi
+        if is_int "$stapm" && [ "$stapm" -lt "$PMF_STAPM_FLOOR_W" ]; then stapm_low=1; fi
+        if [ "$spl" = "1" ] && [ "$stapm_low" = "1" ]; then cliff=1; fi
 
-        if [ "$blocked" = "0" ]; then
-            if [ -z "$PMF_W_APPLIED_POWER" ]; then
-                if [ "$power" = "batt" ]; then
-                    pmf_apply_battery_profile "initial battery"
-                    PMF_W_APPLIED_POWER="batt"
-                else
-                    PMF_W_APPLIED_POWER="ac"
-                fi
-            elif [ "$power" != "$PMF_W_APPLIED_POWER" ]; then
-                if [ "$power" = "batt" ]; then
-                    pmf_apply_battery_profile "AC->battery"
-                    PMF_W_APPLIED_POWER="batt"
-                    PMF_W_BAD_SAMPLES=0
-                    PMF_W_HEAL_COUNT=0
-                    PMF_W_BACKOFF=0
-                    PMF_W_LAST_HEAL_TS=0
-                else
-                    pmf_apply_ac_profile "battery->AC"
-                    PMF_W_APPLIED_POWER="ac"
-                    PMF_W_BAD_SAMPLES=0
-                    PMF_W_HEAL_COUNT=0
-                    PMF_W_BACKOFF=0
-                    PMF_W_LAST_HEAL_TS=0
-                fi
+        if [ "$cliff" = "1" ]; then
+            PMF_W_BAD_SAMPLES=$((PMF_W_BAD_SAMPLES + 1))
+        else
+            PMF_W_BAD_SAMPLES=0
+            if [ "$PMF_W_CLIFF_ACTIVE" = "1" ]; then
+                log "watch: SPL cliff cleared (stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?})"
+                PMF_W_CLIFF_ACTIVE=0
             fi
+        fi
 
-            if [ "$power" = "ac" ]; then
-                local under_load=0 stapm_low=0 throttled=0 anomaly=0
-                if [ "$PMF_LOAD_MIN_MW" -le 0 ] || { is_int "$socket" && [ "$socket" -ge "$PMF_LOAD_MIN_MW" ]; }; then
-                    under_load=1
-                fi
-                if is_int "$stapm" && [ "$stapm" -lt "$PMF_STAPM_FLOOR_W" ]; then stapm_low=1; fi
-                if is_int "$throttler" && [ $((throttler & 3)) -ne 0 ]; then throttled=1; fi
-                if [ "$under_load" = "1" ] && { [ "$stapm_low" = "1" ] || [ "$throttled" = "1" ]; }; then
-                    anomaly=1
-                fi
+        if [ "$PMF_WATCH_WRITE" != "1" ]; then
+            # Default read-only diagnostic mode: report a confirmed cliff episode once and never write.
+            if [ "$cliff" = "1" ] && [ "$PMF_W_CLIFF_ACTIVE" = "0" ] && [ "$PMF_W_BAD_SAMPLES" -ge "$PMF_ANOMALY_STREAK" ]; then
+                log "watch: SPL cliff detected stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?} (read-only PMF_WATCH_WRITE=0; no heal)"
+                PMF_W_CLIFF_ACTIVE=1
+            fi
+        else
+            # Explicit opt-in write mode (PMF_WATCH_WRITE=1): legacy heal semantics, fixed cliff
+            # criterion (no socket_mw gate), thermal ceiling, cooldown and CPPC backoff.
+            local power temp_state blocked
+            power="$(pmf_power_source)"
+            temp_state="$(pmf_temp_state)"
+            blocked=0
+            case "$temp_state" in
+                hot:*)
+                    if [ "$PMF_W_HOT_LOGGED" = "0" ]; then
+                        log "watch: thermal guard active temp_mc=${temp_state#hot:} >= ceil_c=${PMF_THERM_CEIL_C}; suppressing all watch writes"
+                        PMF_W_HOT_LOGGED=1
+                    fi
+                    blocked=1
+                    PMF_W_BAD_SAMPLES=0 ;;
+                unknown)
+                    if [ "$PMF_W_HOT_LOGGED" = "0" ]; then
+                        log "watch: thermal sensors unavailable; suppressing all watch writes (fail-closed)"
+                        PMF_W_HOT_LOGGED=1
+                    fi
+                    blocked=1
+                    PMF_W_BAD_SAMPLES=0 ;;
+                *)
+                    PMF_W_HOT_LOGGED=0 ;;
+            esac
 
-                if [ "$under_load" = "0" ]; then
-                    # Idle: never heal, never count strikes, never escalate to backoff. Anomaly
-                    # counters are reset so idle EC reporting cannot poison a later loaded sample.
-                    PMF_W_BAD_SAMPLES=0
-                    if [ "$PMF_W_BACKOFF" = "0" ] && [ "$PMF_W_HEAL_COUNT" -gt 0 ]; then
+            if [ "$blocked" = "0" ]; then
+                if [ -z "$PMF_W_APPLIED_POWER" ]; then
+                    if [ "$power" = "batt" ]; then
+                        pmf_apply_battery_profile "initial battery"
+                        PMF_W_APPLIED_POWER="batt"
+                    else
+                        PMF_W_APPLIED_POWER="ac"
+                    fi
+                elif [ "$power" != "$PMF_W_APPLIED_POWER" ]; then
+                    if [ "$power" = "batt" ]; then
+                        pmf_apply_battery_profile "AC->battery"
+                        PMF_W_APPLIED_POWER="batt"
+                        PMF_W_BAD_SAMPLES=0
                         PMF_W_HEAL_COUNT=0
+                        PMF_W_BACKOFF=0
+                        PMF_W_LAST_HEAL_TS=0
+                    else
+                        pmf_apply_ac_profile "battery->AC"
+                        PMF_W_APPLIED_POWER="ac"
+                        PMF_W_BAD_SAMPLES=0
+                        PMF_W_HEAL_COUNT=0
+                        PMF_W_BACKOFF=0
+                        PMF_W_LAST_HEAL_TS=0
                     fi
-                    if [ "$stapm_low" = "1" ] || [ "$throttled" = "1" ]; then
-                        if [ "$PMF_W_IDLE_LOGGED" = "0" ]; then
-                            log "watch: low STAPM at idle ignored (stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?} < load_min=${PMF_LOAD_MIN_MW}mW); no heal"
-                            PMF_W_IDLE_LOGGED=1
-                        fi
-                    fi
-                    if [ "$PMF_W_BACKOFF" = "1" ]; then
-                        if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
-                            pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
-                        elif [ "$now" -ge "$PMF_W_BACKOFF_TS" ] && [ $((now - PMF_W_BACKOFF_TS)) -ge "$PMF_BACKOFF_S" ]; then
-                            pmf_recover_backoff "idle for $((now - PMF_W_BACKOFF_TS))s >= ${PMF_BACKOFF_S}s backoff"
-                        fi
-                    fi
-                else
-                    PMF_W_IDLE_LOGGED=0
-                    if [ "$anomaly" = "1" ]; then
-                        PMF_W_BAD_SAMPLES=$((PMF_W_BAD_SAMPLES + 1))
+                fi
+
+                if [ "$power" = "ac" ]; then
+                    if [ "$cliff" = "1" ]; then
                         if [ "$PMF_W_BAD_SAMPLES" -ge "$PMF_ANOMALY_STREAK" ]; then
                             PMF_W_BAD_SAMPLES=0
+                            PMF_W_CLIFF_ACTIVE=1
                             if [ "$PMF_W_BACKOFF" = "1" ]; then
                                 if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
                                     pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
@@ -858,10 +872,11 @@ run_watch_loop() {
                             fi
                         fi
                     else
-                        PMF_W_BAD_SAMPLES=0
                         if [ "$PMF_W_BACKOFF" = "1" ]; then
                             if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
                                 pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
+                            elif [ "$now" -ge "$PMF_W_BACKOFF_TS" ] && [ $((now - PMF_W_BACKOFF_TS)) -ge "$PMF_BACKOFF_S" ]; then
+                                pmf_recover_backoff "idle for $((now - PMF_W_BACKOFF_TS))s >= ${PMF_BACKOFF_S}s backoff"
                             fi
                         elif [ "$PMF_W_HEAL_COUNT" -gt 0 ]; then
                             PMF_W_HEAL_COUNT=0
@@ -908,7 +923,7 @@ else
     V2_MODE="refuse"
     log "WARN: unusable v2 gate path $V2_GATE: skipping GPU PM (CPPC stays independent)"
 fi
-log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MIN=$PM_GFX_MIN PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF PMF_WATCH=$PMF_WATCH"
+log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MIN=$PM_GFX_MIN PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF PMF_WATCH=$PMF_WATCH PMF_WATCH_WRITE=$PMF_WATCH_WRITE"
 
 if [ "$DRY_RUN" = "1" ]; then
     sset debug.phx_pm_gfx_max "$PM_GFX_MAX"

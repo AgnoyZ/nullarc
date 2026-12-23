@@ -6,11 +6,20 @@
 // PhxCPPC.cpp supplies the two ACPI evaluations and a millisecond clock through Backend.
 //
 // Contract (verified on the ThinkBook 16 G6+ AHP, Lenovo SSDT OEM Table ID "CB-01"):
-//   VPC0.DYTC(0x00000001)  read-only DYTC version/caps query
-//   VPC0.DYTC(0x00000002)  read-only DYTC v5 status query (function/mode/lapmode/MMC)
-//   VPC0.DYTC(0x000FB001)  clear any BIOS MMC override
-//   VPC0.DYTC(0x00105001)  enter DUAP (AC 50 W SPL/sPPT, 65 W fPPT)
+//   VPC0.DYTC(0x00000000)  read-only DYTC v5 QUERY (version/caps; DYTC_CMD_QUERY)
+//   VPC0.DYTC(0x00000002)  read-only DYTC v5 GET status (function/mode; DYTC_CMD_GET)
+//   VPC0.DYTC(0x000FB001)  clear any BIOS MMC override (DYTC SET: function 11, mode 0xF, valid 0)
+//   VPC0.DYTC(0x00105001)  enter DUAP (DYTC SET: function 5, mode 0, valid 1; AC 50 W SPL/sPPT, 65 W fPPT)
 //   \_SB.ALIB(0x0C, Buffer(17))  equalized SMU13 STAPM = fPPT = sPPT power limit in mW
+//
+// Item 267: DYTC v5 command/status bit positions now follow Linux
+// drivers/platform/x86/ideapad-laptop.c (DYTC_CMD_* / DYTC_GET_*):
+//   command word: bits[3:0] opcode (0 QUERY, 1 SET, 2 GET, 0x1FF RESET); a SET word carries
+//                 function bits[15:12], mode bits[19:16], valid bit[20]
+//   GET status:   function bits[11:8], mode bits[15:12]; every other bit is a vendor status
+//                 field preserved verbatim in `raw` (CB-01 reply 0x0021F501 = function 5,
+//                 mode 0xF BALANCE). The old 0x1 "query" was DYTC_CMD_SET and its [3:0]/[5:4]/
+//                 [7:6]/[17:16] decode fabricated lapmode/mmc fields that DYTC v5 does not have.
 //
 // Safety rails enforced here (never EAGAIN: XNU sysctl_root() spins forever on EAGAIN):
 //   * ALIB mW is 0 (disabled, no call) or strictly within [15000, 50000]; anything else returns
@@ -30,11 +39,23 @@
 namespace phxpmf {
 
 // DYTC v5 commands (Linux drivers/platform/x86/ideapad-laptop.c DYTC protocol).
-constexpr uint32_t kDytcCmdQuery = 0x00000001u;
+//   0 = QUERY (read-only version/caps reply), 1 = SET (write), 2 = GET (read-only status),
+//   0x1FF = RESET (never sent by this core).
+constexpr uint32_t kDytcCmdQuery = 0x00000000u;
+constexpr uint32_t kDytcCmdSet = 0x00000001u;
 constexpr uint32_t kDytcCmdGet = 0x00000002u;
-// The two CB-01 words verified by SSDT-DYTC-50W.aml: clear MMC override, then enter DUAP.
+constexpr uint32_t kDytcCmdReset = 0x000001FFu;
+// The two CB-01 SET words verified by SSDT-DYTC-50W.aml: clear MMC override, then enter DUAP.
 constexpr uint32_t kDytcCmdClearMmcOverride = 0x000FB001u;
 constexpr uint32_t kDytcCmdDuap = 0x00105001u;
+// DYTC SET word encoding (Linux DYTC_SET_FUNCTION / DYTC_SET_VALID_CMD / DYTC_CMD_SET):
+constexpr uint32_t kDytcOpcodeMask = 0x0000000Fu;
+constexpr uint32_t kDytcSetFunctionMask = 0x0000F000u;
+constexpr uint32_t kDytcSetFunctionShift = 12u;
+constexpr uint32_t kDytcSetModeMask = 0x000F0000u;
+constexpr uint32_t kDytcSetModeShift = 16u;
+constexpr uint32_t kDytcSetValidMask = 0x00100000u;
+constexpr uint32_t kDytcSetValidShift = 20u;
 
 // ALIB power-limit packet (SSDT-DYTC-50W.aml PLVL / firmware A032->A018 contract):
 //   { 0x11, 0x00, 0x05, mw_le32, 0x06, mw_le32, 0x07, mw_le32 }
@@ -62,25 +83,38 @@ constexpr int kErrEBUSY = 16;
 constexpr int kErrEINVAL = 22;
 constexpr int kErrENOTSUP = 45;
 
-// DYTC v5 status decode (Linux ideapad-laptop DYTC v5 bit positions):
-//   bits [3:0]  function (0 STD, 1 CQL, 2 MMC, 6 PSC)
-//   bits [5:4]  mode     (1 balance, 2 performance, 3 quiet)
-//   bits [7:6]  lapmode
-//   bits [17:16] mmc
-constexpr uint32_t kDytcFunctionMask = 0x0000000Fu;
-constexpr uint32_t kDytcModeMask = 0x00000030u;
-constexpr uint32_t kDytcModeShift = 4u;
-constexpr uint32_t kDytcLapmodeMask = 0x000000C0u;
-constexpr uint32_t kDytcLapmodeShift = 6u;
-constexpr uint32_t kDytcMmcMask = 0x00030000u;
-constexpr uint32_t kDytcMmcShift = 16u;
+// DYTC v5 GET status decode (Linux ideapad-laptop.c DYTC_GET_FUNCTION_MASK / DYTC_GET_MODE_MASK):
+//   bits [11:8]  function (0 STD, 1 CQL, 6 PSC, 11 MMC; CB-01 DUAP = 5)
+//   bits [15:12] mode     (2 PERFORM, 3 LOW_POWER, 0xF BALANCE)
+// All other bits are vendor status bits preserved verbatim in DytcStatus::raw; this core never
+// interprets them as lapmode or MMC state.
+constexpr uint32_t kDytcFunctionMask = 0x00000F00u;
+constexpr uint32_t kDytcFunctionShift = 8u;
+constexpr uint32_t kDytcModeMask = 0x0000F000u;
+constexpr uint32_t kDytcModeShift = 12u;
 
 struct DytcStatus {
+    uint32_t raw;       // raw DYTC(2) GET reply, vendor status bits preserved verbatim
+    uint32_t function;  // (raw >> 8) & 0xF
+    uint32_t mode;      // (raw >> 12) & 0xF
+};
+
+// DYTC v5 QUERY (DYTC(0)) result decode (Linux ideapad-laptop.c DYTC_QUERY_*):
+//   bits [31:28] revision, bits [27:16] subrevision, bit [8] enabled.
+// revision == 0 means the reply is not a DYTC v5 version word (the old DYTC(1) SET probe answered
+// 0x0021F502: its high nibble is 0, so every decoded field is 0 = unknown).
+constexpr uint32_t kDytcVerRevisionMask = 0xF0000000u;
+constexpr uint32_t kDytcVerRevisionShift = 28u;
+constexpr uint32_t kDytcVerSubrevisionMask = 0x0FFF0000u;
+constexpr uint32_t kDytcVerSubrevisionShift = 16u;
+constexpr uint32_t kDytcVerEnabledMask = 0x00000100u;
+constexpr uint32_t kDytcVerEnabledShift = 8u;
+
+struct DytcVersion {
     uint32_t raw;
-    uint32_t function;
-    uint32_t mode;
-    uint32_t lapmode;
-    uint32_t mmc;
+    uint32_t revision;     // (raw >> 28) & 0xF
+    uint32_t subrevision;  // (raw >> 16) & 0xFFF
+    uint32_t enabled;      // (raw >> 8) & 1
 };
 
 // 0 = disabled; nonzero must be in [15000, 50000] mW (hard ceiling aligned with the DUAP 50 W wall).
@@ -91,7 +125,11 @@ bool isValidAlibMw(uint32_t mw);
 bool encodeAlibPacket(uint32_t mw, uint8_t out[kAlibPacketBytes]);
 
 DytcStatus decodeDytcStatus(uint32_t raw);
+DytcVersion decodeDytcVersionInfo(uint32_t raw);
+// Packed (revision << 12) | subrevision for a DYTC v5 QUERY reply; 0 (unknown) when
+// revision == 0, i.e. the word is not a DYTC v5 version reply.
 uint32_t decodeDytcVersion(uint32_t raw);
+// Packs the decoded function/mode back into their DYTC GET status bit positions ([11:8]/[15:12]).
 uint32_t dytcModePacked(const DytcStatus &s);
 
 bool isAllowedReassertMode(uint32_t mode);
