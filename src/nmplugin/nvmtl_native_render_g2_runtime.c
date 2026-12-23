@@ -2140,7 +2140,10 @@ static int g2_rt_build_state_tbl(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g
     const float z_scale = st.viewport.max_depth - st.viewport.min_depth;
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02843C_PA_CL_VPORT_XSCALE, g2_rt_f32_to_u32(half_w));
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028440_PA_CL_VPORT_XOFFSET, g2_rt_f32_to_u32(st.viewport.x + half_w));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028444_PA_CL_VPORT_YSCALE, g2_rt_f32_to_u32(half_h));
+    /* Metal clip space is +Y up; the viewport Y axis runs downward from viewport.y (Metal's originY is the top
+     * edge). Negative YSCALE mirrors the RADV path's negative-height Vulkan viewport and keeps the winding/FACE
+     * semantics consistent with Metal. */
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028444_PA_CL_VPORT_YSCALE, g2_rt_f32_to_u32(-half_h));
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028448_PA_CL_VPORT_YOFFSET, g2_rt_f32_to_u32(st.viewport.y + half_h));
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02844C_PA_CL_VPORT_ZSCALE, g2_rt_f32_to_u32(z_scale));
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028450_PA_CL_VPORT_ZOFFSET, g2_rt_f32_to_u32(st.viewport.min_depth));
@@ -4582,6 +4585,11 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     const size_t pass_start = ib.ndw;
     nvmtl_g2_eligibility_t elig2;
     memset(&elig2, 0, sizeof elig2);
+    /* Wave 15C: the G2 pass keeps its own self-contained cold-state preamble + PKT3_CONTEXT_CONTROL even after a
+     * G0 color-clear prefix. On GFX11 CONTEXT_CONTROL only writes the load/shadow enable registers to 0 (payload
+     * 0x80000000, 0x80000000, the RADV radv_queue.c convention); it is idempotent and resets no state, so the
+     * second packet is legal mid-IB, and each segment stays independently validated (prefix via
+     * nvmtl_pm4_gfx11_render_validate_ib, pass via nvmtl_g2_validate_ib_ex with CONTEXT_CONTROL required). */
     const nvmtl_g2_status_t est = nvmtl_g2_emit_pass(&ib, &pass, &elig2);
     if (est != NVMTL_G2_OK) {
         if (est == NVMTL_G2_ERR_OVERFLOW) {
