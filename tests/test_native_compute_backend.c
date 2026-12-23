@@ -3824,7 +3824,8 @@ static void test_zerocopy_binding(void)
  * lets a test hold retirement or inject submit/wait failures. It is thread-safe: the retirement thread calls
  * wait_seq while the test thread calls submit_ib. No device, no IOKit. */
 
-#define HOST_MOCK_MAX_BOS 512
+/* Wave 16 W16-NM2 raised the shader ISA pool to 1024 entries; keep enough mock BO headroom. */
+#define HOST_MOCK_MAX_BOS 2048
 typedef struct {
     pthread_mutex_t lock;
     int auto_retire;

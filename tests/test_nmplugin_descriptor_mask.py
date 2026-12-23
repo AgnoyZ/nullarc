@@ -101,7 +101,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 265 (GFX11 hang recovery, honest DEVICE_LOST, first-fault telemetry
 # and colour-image spill fix in nvmtl_vk.c); the descriptor refresh patch still applies
 # cleanly with zero context drift.
-BASELINE_SHA256 = "516b3a98ee4b0e509a9e89ab6a27ec58e16eae0022e0ce35c37c8647b94e40cc"
+# Re-pinned for Wave 16 integration (Item 266: W16-NM2 G2 surface backing/planner + W16-NM3
+# color/sampled VMID-B coherency hooks in nvmtl_vk.c); the descriptor refresh patch still
+# applies cleanly with zero context drift.
+BASELINE_SHA256 = "c106213fc09e794c21b3d3fee63abdfa6571dbf137c4a1444ba6828d00640162"
 
 
 def function(text, signature):

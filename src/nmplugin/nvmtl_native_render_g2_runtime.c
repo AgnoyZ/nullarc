@@ -797,6 +797,11 @@ typedef struct {
     /* Wave 16 W16-NM2 (I-1): owned copy of desc.fc_specs (fc_specs_count nullarc_air_nir_fc_spec_t entries). */
     void    *fc_specs_copy;
     uint32_t fc_specs_count;
+    /* Wave 16 integration (Item 266): owned per-stage FC copies (override the shared list for that stage). */
+    void    *fc_vs_copy;
+    uint32_t fc_vs_count;
+    void    *fc_ps_copy;
+    uint32_t fc_ps_count;
 } g2_rt_pipeline;
 
 typedef struct {
@@ -919,6 +924,11 @@ struct nvmtl_g2_runtime_capture {
     /* Wave 16 W16-NM2 (I-1): staged FC specs applied to the next pipeline capture. */
     void    *pending_fc_specs;
     uint32_t pending_fc_count;
+    /* Wave 16 integration (Item 266): staged per-stage FC specs applied to the next pipeline capture. */
+    void    *pending_fc_vs_specs;
+    uint32_t pending_fc_vs_count;
+    void    *pending_fc_ps_specs;
+    uint32_t pending_fc_ps_count;
     /* Wave 16 W16-NM2 (I-3): exact bitmask of the most recent encode refusal on this capture. */
     uint32_t last_fail_mask;
 };
@@ -971,10 +981,18 @@ void nvmtl_g2_runtime_capture_destroy(nvmtl_g2_runtime_capture *cap)
         free(cap->pipes[i].vs_air);
         free(cap->pipes[i].ps_air);
         free(cap->pipes[i].fc_specs_copy);
+        free(cap->pipes[i].fc_vs_copy);
+        free(cap->pipes[i].fc_ps_copy);
     }
     free(cap->pending_fc_specs);
     cap->pending_fc_specs = NULL;
     cap->pending_fc_count = 0u;
+    free(cap->pending_fc_vs_specs);
+    cap->pending_fc_vs_specs = NULL;
+    cap->pending_fc_vs_count = 0u;
+    free(cap->pending_fc_ps_specs);
+    cap->pending_fc_ps_specs = NULL;
+    cap->pending_fc_ps_count = 0u;
     for (uint32_t i = 0; i < cap->n_iosurf_leases; i++) {
         if (cap->iosurf_lease_caches[i] && cap->iosurf_leases[i].entry_id != 0ull)
             nvmtl_iosurface_vmidb_release(cap->iosurf_lease_caches[i], &cap->iosurf_leases[i]);
@@ -1115,21 +1133,30 @@ static int g2_rt_fc_copy(const void *specs, uint32_t count, void **out, uint32_t
     return 0;
 }
 
+static int g2_rt_fc_equal(const void *a, uint32_t a_n, const void *b, uint32_t b_n)
+{
+    if (a_n != b_n) return 0;
+    if (a_n == 0u) return 1;
+    if (!a || !b) return 0;
+    return memcmp(a, b, (size_t)a_n * sizeof(nullarc_air_nir_fc_spec_t)) == 0;
+}
+
 static int g2_rt_pipe_matches(const g2_rt_pipeline *e, const nvmtl_g2_runtime_pipeline *pipe,
                               const char *vs_air, const char *ps_air,
-                              const void *fc_specs, uint32_t fc_count)
+                              const void *fc_specs, uint32_t fc_count,
+                              const void *vs_specs, uint32_t vs_count,
+                              const void *ps_specs, uint32_t ps_count)
 {
     if (!e || !pipe) return 0;
     if (strcmp(e->vs_air ? e->vs_air : "", vs_air ? vs_air : "") != 0 ||
         strcmp(e->ps_air ? e->ps_air : "", ps_air ? ps_air : "") != 0)
         return 0;
-    /* Compare all descriptor fields before the trailing FC pointer/len pair. */
+    /* Compare all descriptor fields before the trailing FC pointer/len pairs. */
     const size_t base = offsetof(nvmtl_g2_runtime_pipeline, fc_specs);
     if (memcmp(&e->desc, pipe, base) != 0) return 0;
-    if (e->fc_specs_count != fc_count) return 0;
-    if (fc_count == 0u) return 1;
-    if (!e->fc_specs_copy || !fc_specs) return 0;
-    return memcmp(e->fc_specs_copy, fc_specs, (size_t)fc_count * sizeof(nullarc_air_nir_fc_spec_t)) == 0;
+    if (!g2_rt_fc_equal(e->fc_specs_copy, e->fc_specs_count, fc_specs, fc_count)) return 0;
+    if (!g2_rt_fc_equal(e->fc_vs_copy, e->fc_vs_count, vs_specs, vs_count)) return 0;
+    return g2_rt_fc_equal(e->fc_ps_copy, e->fc_ps_count, ps_specs, ps_count);
 }
 
 void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
@@ -1145,6 +1172,12 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
         free(cap->pending_fc_specs);
         cap->pending_fc_specs = NULL;
         cap->pending_fc_count = 0u;
+        free(cap->pending_fc_vs_specs);
+        cap->pending_fc_vs_specs = NULL;
+        cap->pending_fc_vs_count = 0u;
+        free(cap->pending_fc_ps_specs);
+        cap->pending_fc_ps_specs = NULL;
+        cap->pending_fc_ps_count = 0u;
         return;
     }
     if (pipe->has_tessellation || pipe->has_fbfetch || pipe->has_storage_write)
@@ -1154,41 +1187,61 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
     if (pipe->color_attachment_count > NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS)
         cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_MRT;
 
-    /* Wave 16 W16-NM2 (I-1): FC specs may arrive inline on `pipe` or staged via set_pipeline_fc(). */
+    /* Wave 16 W16-NM2 (I-1): FC specs may arrive inline on `pipe` or staged via set_pipeline_fc().
+     * Wave 16 integration (Item 266): per-stage tables (inline or staged) take precedence for that stage. */
     const void *fc_src = (pipe->fc_specs != NULL && pipe->fc_specs_len > 0u) ? pipe->fc_specs : NULL;
     uint32_t fc_n = fc_src ? pipe->fc_specs_len : 0u;
     if (!fc_src && cap->pending_fc_count > 0u) {
         fc_src = cap->pending_fc_specs;
         fc_n = cap->pending_fc_count;
     }
-    if ((pipe->fc_specs != NULL) != (pipe->fc_specs_len > 0u)) {
-        cap->ineligible_mask |= NVMTL_G2_FB_SHADER_COMPILE_REJECT;
-        cap->has_pipeline = 0;
-        cap->cur_pipe_idx = UINT32_MAX;
-        free(cap->pending_fc_specs);
-        cap->pending_fc_specs = NULL;
-        cap->pending_fc_count = 0u;
-        return;
+    const void *vs_src = (pipe->fc_specs_vs != NULL && pipe->fc_specs_vs_len > 0u) ? pipe->fc_specs_vs : NULL;
+    uint32_t vs_n = vs_src ? pipe->fc_specs_vs_len : 0u;
+    if (!vs_src && cap->pending_fc_vs_count > 0u) {
+        vs_src = cap->pending_fc_vs_specs;
+        vs_n = cap->pending_fc_vs_count;
     }
-    if (fc_n > NULLARC_AIR_NIR_MAX_FC_SPECS) {
+    const void *ps_src = (pipe->fc_specs_ps != NULL && pipe->fc_specs_ps_len > 0u) ? pipe->fc_specs_ps : NULL;
+    uint32_t ps_n = ps_src ? pipe->fc_specs_ps_len : 0u;
+    if (!ps_src && cap->pending_fc_ps_count > 0u) {
+        ps_src = cap->pending_fc_ps_specs;
+        ps_n = cap->pending_fc_ps_count;
+    }
+    if ((pipe->fc_specs != NULL) != (pipe->fc_specs_len > 0u) ||
+        (pipe->fc_specs_vs != NULL) != (pipe->fc_specs_vs_len > 0u) ||
+        (pipe->fc_specs_ps != NULL) != (pipe->fc_specs_ps_len > 0u) ||
+        fc_n > NULLARC_AIR_NIR_MAX_FC_SPECS || vs_n > NULLARC_AIR_NIR_MAX_FC_SPECS ||
+        ps_n > NULLARC_AIR_NIR_MAX_FC_SPECS) {
         cap->ineligible_mask |= NVMTL_G2_FB_SHADER_COMPILE_REJECT;
         cap->has_pipeline = 0;
         cap->cur_pipe_idx = UINT32_MAX;
         free(cap->pending_fc_specs);
         cap->pending_fc_specs = NULL;
         cap->pending_fc_count = 0u;
+        free(cap->pending_fc_vs_specs);
+        cap->pending_fc_vs_specs = NULL;
+        cap->pending_fc_vs_count = 0u;
+        free(cap->pending_fc_ps_specs);
+        cap->pending_fc_ps_specs = NULL;
+        cap->pending_fc_ps_count = 0u;
         return;
     }
 
     const char *vair = vs_air ? vs_air : "";
     const char *pair = ps_air ? ps_air : "";
     for (uint32_t i = 0; i < cap->n_pipes; i++) {
-        if (g2_rt_pipe_matches(&cap->pipes[i], pipe, vair, pair, fc_src, fc_n)) {
+        if (g2_rt_pipe_matches(&cap->pipes[i], pipe, vair, pair, fc_src, fc_n, vs_src, vs_n, ps_src, ps_n)) {
             cap->cur_pipe_idx = i;
             cap->has_pipeline = 1;
             free(cap->pending_fc_specs);
             cap->pending_fc_specs = NULL;
             cap->pending_fc_count = 0u;
+            free(cap->pending_fc_vs_specs);
+            cap->pending_fc_vs_specs = NULL;
+            cap->pending_fc_vs_count = 0u;
+            free(cap->pending_fc_ps_specs);
+            cap->pending_fc_ps_specs = NULL;
+            cap->pending_fc_ps_count = 0u;
             return;
         }
     }
@@ -1200,22 +1253,42 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
         free(cap->pending_fc_specs);
         cap->pending_fc_specs = NULL;
         cap->pending_fc_count = 0u;
+        free(cap->pending_fc_vs_specs);
+        cap->pending_fc_vs_specs = NULL;
+        cap->pending_fc_vs_count = 0u;
+        free(cap->pending_fc_ps_specs);
+        cap->pending_fc_ps_specs = NULL;
+        cap->pending_fc_ps_count = 0u;
         return;
     }
     char *vcopy = g2_rt_strdup(vair);
     char *pcopy = g2_rt_strdup(pair);
     void *fc_copy = NULL;
     uint32_t fc_copy_n = 0u;
-    if (!vcopy || !pcopy || g2_rt_fc_copy(fc_src, fc_n, &fc_copy, &fc_copy_n) != 0) {
+    void *vs_copy = NULL;
+    uint32_t vs_copy_n = 0u;
+    void *ps_copy = NULL;
+    uint32_t ps_copy_n = 0u;
+    if (!vcopy || !pcopy || g2_rt_fc_copy(fc_src, fc_n, &fc_copy, &fc_copy_n) != 0 ||
+        g2_rt_fc_copy(vs_src, vs_n, &vs_copy, &vs_copy_n) != 0 ||
+        g2_rt_fc_copy(ps_src, ps_n, &ps_copy, &ps_copy_n) != 0) {
         free(vcopy);
         free(pcopy);
         free(fc_copy);
+        free(vs_copy);
+        free(ps_copy);
         cap->cur_pipe_idx = UINT32_MAX;
         cap->has_pipeline = 0;
         cap->ineligible_mask |= NVMTL_G2_FB_SHADER_COMPILE_REJECT;
         free(cap->pending_fc_specs);
         cap->pending_fc_specs = NULL;
         cap->pending_fc_count = 0u;
+        free(cap->pending_fc_vs_specs);
+        cap->pending_fc_vs_specs = NULL;
+        cap->pending_fc_vs_count = 0u;
+        free(cap->pending_fc_ps_specs);
+        cap->pending_fc_ps_specs = NULL;
+        cap->pending_fc_ps_count = 0u;
         return;
     }
     g2_rt_pipeline *e = &cap->pipes[cap->n_pipes];
@@ -1223,16 +1296,30 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
     e->desc = *pipe;
     e->desc.fc_specs = fc_copy;
     e->desc.fc_specs_len = fc_copy_n;
+    e->desc.fc_specs_vs = vs_copy;
+    e->desc.fc_specs_vs_len = vs_copy_n;
+    e->desc.fc_specs_ps = ps_copy;
+    e->desc.fc_specs_ps_len = ps_copy_n;
     e->vs_air = vcopy;
     e->ps_air = pcopy;
     e->fc_specs_copy = fc_copy;
     e->fc_specs_count = fc_copy_n;
+    e->fc_vs_copy = vs_copy;
+    e->fc_vs_count = vs_copy_n;
+    e->fc_ps_copy = ps_copy;
+    e->fc_ps_count = ps_copy_n;
     cap->cur_pipe_idx = cap->n_pipes;
     cap->has_pipeline = 1;
     cap->n_pipes++;
     free(cap->pending_fc_specs);
     cap->pending_fc_specs = NULL;
     cap->pending_fc_count = 0u;
+    free(cap->pending_fc_vs_specs);
+    cap->pending_fc_vs_specs = NULL;
+    cap->pending_fc_vs_count = 0u;
+    free(cap->pending_fc_ps_specs);
+    cap->pending_fc_ps_specs = NULL;
+    cap->pending_fc_ps_count = 0u;
 }
 
 void nvmtl_g2_runtime_set_pipeline_fc(nvmtl_g2_runtime_capture *cap,
@@ -1257,6 +1344,49 @@ void nvmtl_g2_runtime_set_pipeline_fc(nvmtl_g2_runtime_capture *cap,
     free(cap->pending_fc_specs);
     cap->pending_fc_specs = copy;
     cap->pending_fc_count = n;
+}
+
+void nvmtl_g2_runtime_set_pipeline_fc_stage(nvmtl_g2_runtime_capture *cap, uint32_t stage,
+                                            const void *fc_specs, uint32_t fc_specs_len)
+{
+    if (!cap || cap->finalized) return;
+    if (stage != NULLARC_AIR_NIR_STAGE_VERTEX && stage != NULLARC_AIR_NIR_STAGE_FRAGMENT) {
+        cap->ineligible_mask |= NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+        return;
+    }
+    void *copy = NULL;
+    uint32_t n = 0u;
+    if (g2_rt_fc_copy(fc_specs, fc_specs_len, &copy, &n) != 0) {
+        cap->ineligible_mask |= NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+        return;
+    }
+    const int is_ps = (stage == NULLARC_AIR_NIR_STAGE_FRAGMENT);
+    if (cap->has_pipeline && cap->cur_pipe_idx < cap->n_pipes) {
+        g2_rt_pipeline *p = &cap->pipes[cap->cur_pipe_idx];
+        if (is_ps) {
+            free(p->fc_ps_copy);
+            p->fc_ps_copy = copy;
+            p->fc_ps_count = n;
+            p->desc.fc_specs_ps = copy;
+            p->desc.fc_specs_ps_len = n;
+        } else {
+            free(p->fc_vs_copy);
+            p->fc_vs_copy = copy;
+            p->fc_vs_count = n;
+            p->desc.fc_specs_vs = copy;
+            p->desc.fc_specs_vs_len = n;
+        }
+        return;
+    }
+    if (is_ps) {
+        free(cap->pending_fc_ps_specs);
+        cap->pending_fc_ps_specs = copy;
+        cap->pending_fc_ps_count = n;
+    } else {
+        free(cap->pending_fc_vs_specs);
+        cap->pending_fc_vs_specs = copy;
+        cap->pending_fc_vs_count = n;
+    }
 }
 
 void nvmtl_g2_runtime_capture_set_depth_stencil(nvmtl_g2_runtime_capture *cap,
@@ -3082,6 +3212,11 @@ uint32_t nvmtl_g2_runtime_last_fail_mask(const nvmtl_g2_runtime_capture *cap)
     return (uint32_t)g2_rt_last_fail_mask;
 }
 
+void nvmtl_g2_runtime_reset_last_fail_mask(void)
+{
+    g2_rt_last_fail_mask = NVMTL_G2_FB_NONE;
+}
+
 static nvmtl_g2_color_format_t g2_rt_map_color_format(uint32_t mtl_fmt)
 {
     switch (mtl_fmt) {
@@ -4282,9 +4417,13 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 goto fail;
             }
         }
-        const int vs_rc = pl->fc_specs_count > 0u
+        const void *vs_fc = pl->fc_vs_count > 0u ? pl->fc_vs_copy : pl->fc_specs_copy;
+        const uint32_t vs_fc_n = pl->fc_vs_count > 0u ? pl->fc_vs_count : pl->fc_specs_count;
+        const void *ps_fc = pl->fc_ps_count > 0u ? pl->fc_ps_copy : pl->fc_specs_copy;
+        const uint32_t ps_fc_n = pl->fc_ps_count > 0u ? pl->fc_ps_count : pl->fc_specs_count;
+        const int vs_rc = vs_fc_n > 0u
             ? nvmtl_g2_runtime_compile_graphics_air_fc(pl->vs_air, NULLARC_AIR_NIR_STAGE_VERTEX,
-                                                       pl->fc_specs_copy, pl->fc_specs_count, &vs_cs[pidx])
+                                                       vs_fc, vs_fc_n, &vs_cs[pidx])
             : nvmtl_g2_runtime_compile_graphics_air(pl->vs_air, NULLARC_AIR_NIR_STAGE_VERTEX, &vs_cs[pidx]);
         if (vs_rc != 0) {
             fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
@@ -4299,9 +4438,9 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             }
             goto fail;
         }
-        const int ps_rc = pl->fc_specs_count > 0u
+        const int ps_rc = ps_fc_n > 0u
             ? nvmtl_g2_runtime_compile_graphics_air_fc(pl->ps_air, NULLARC_AIR_NIR_STAGE_FRAGMENT,
-                                                       pl->fc_specs_copy, pl->fc_specs_count, &ps_cs[pidx])
+                                                       ps_fc, ps_fc_n, &ps_cs[pidx])
             : nvmtl_g2_runtime_compile_graphics_air(pl->ps_air, NULLARC_AIR_NIR_STAGE_FRAGMENT, &ps_cs[pidx]);
         if (ps_rc != 0) {
             fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;

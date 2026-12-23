@@ -190,6 +190,16 @@ def main() -> int:
             failures.append(f"FC forwarding wrapper does not call {needle}")
     if "nvmtl_g2_pipeline_fc_specs" not in objs or "nvmtl_g2_pipeline_fc_specs" not in objs_h:
         failures.append("NVMTLObjects.m missing nvmtl_g2_pipeline_fc_specs FC hand-off")
+    # Wave 16 integration: the hand-off must populate W16-NM2's per-stage FC pipeline fields end-to-end.
+    if "nvmtl_g2_pipeline_fc_specs(p, 0," not in objs or "nvmtl_g2_pipeline_fc_specs(p, 1," not in objs:
+        failures.append("NVMTLObjects.m does not query both VS/PS FC specs from nvmtl_g2_pipeline_fc_specs")
+    if "g2pd.fc_specs_vs" not in objs or "g2pd.fc_specs_ps" not in objs:
+        failures.append("NVMTLObjects.m does not populate per-stage W16-NM2 FC pipeline fields")
+    # Wave 16 integration: commit sites consume W16-NM2 I-3 last_fail_mask() in addition to capture masks.
+    if "nvmtl_g2_runtime_last_fail_mask(" not in commit:
+        failures.append("nvmtlTryNativeCommit does not consume nvmtl_g2_runtime_last_fail_mask()")
+    if "nvmtl_g2_runtime_reset_last_fail_mask();" not in commit:
+        failures.append("nvmtlTryNativeCommit does not clear the thread-local last_fail_mask")
 
     # --- Opt-in safety invariants ---
     for crit in ("WindowServer", "loginwindow", "CoreDisplay", "Dock", "WindowManager", "SystemUIServer"):

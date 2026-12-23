@@ -8104,6 +8104,48 @@ static void test_wave16_nm2_interfaces_and_limits(void)
         } else {
             CHECK(0, "W16 I-1 capture alloc");
         }
+        /* Wave 16 integration: per-stage FC tables validate independently and fail closed on malformed input. */
+        nvmtl_g2_runtime_capture *pcap = nvmtl_g2_runtime_capture_create();
+        if (pcap) {
+            nvmtl_g2_runtime_set_pipeline_fc_stage(pcap, 99u, &spec, 1u);
+            CHECK(nvmtl_g2_runtime_capture_ineligible_mask(pcap) == NVMTL_G2_FB_SHADER_COMPILE_REJECT,
+                  "per-stage FC setter rejects an unknown stage fail-closed");
+            nvmtl_g2_runtime_capture_destroy(pcap);
+        } else {
+            CHECK(0, "W16 integration per-stage FC capture alloc");
+        }
+        pcap = nvmtl_g2_runtime_capture_create();
+        if (pcap) {
+            nvmtl_g2_runtime_pipeline pd;
+            memset(&pd, 0, sizeof pd);
+            pd.color_attachment_count = 1u;
+            pd.sample_count = 1u;
+            pd.fc_specs_vs = &spec;
+            pd.fc_specs_vs_len = 0u; /* pointer/len mismatch */
+            nvmtl_g2_runtime_capture_set_pipeline(pcap, &pd, "vs", "ps");
+            CHECK(nvmtl_g2_runtime_capture_ineligible_mask(pcap) == NVMTL_G2_FB_SHADER_COMPILE_REJECT,
+                  "per-stage FC pointer/len mismatch marks the capture ineligible");
+            nvmtl_g2_runtime_capture_destroy(pcap);
+        } else {
+            CHECK(0, "W16 integration per-stage FC pipeline alloc");
+        }
+        pcap = nvmtl_g2_runtime_capture_create();
+        if (pcap) {
+            nvmtl_g2_runtime_pipeline pd;
+            memset(&pd, 0, sizeof pd);
+            pd.color_attachment_count = 1u;
+            pd.sample_count = 1u;
+            pd.fc_specs_vs = &spec;
+            pd.fc_specs_vs_len = 1u;
+            pd.fc_specs_ps = &spec;
+            pd.fc_specs_ps_len = 1u;
+            nvmtl_g2_runtime_capture_set_pipeline(pcap, &pd, "vs", "ps");
+            CHECK(nvmtl_g2_runtime_capture_ineligible_mask(pcap) == NVMTL_G2_FB_NONE,
+                  "valid per-stage FC tables are captured without marking the capture ineligible");
+            nvmtl_g2_runtime_capture_destroy(pcap);
+        } else {
+            CHECK(0, "W16 integration per-stage FC valid capture alloc");
+        }
     }
 
     /* Raised draw cap: 256 draws encode cleanly in one pass within the unified 32768-dword IB cap. */

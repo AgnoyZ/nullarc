@@ -76,7 +76,9 @@ PINNED_CANONICAL_SHA256 = {
     "gfx_ps_3d_mrt2_color.ll": "3c0c54e22b67e5076a67db33939e33c080c8b798395513677083d5435f8621a4",
     "gfx_vs_quad_pos_uv.ll": "9db47078320a0fdc23248329283973e382b68bb747892dfd49a3750a9fc6e096",
     "gfx_ps_solid_color.ll": "e4b77995ae4fd76d65413a7158117653b60fa477ab73691a528f5e26c4e4707b",
-    "gfx_ps_textured_quad.ll": "101f4e9b9b00da8fcc6ff123cca9ac4b6d0de8a5cd4d9ea54c74feed7a6f8094",
+    # Wave 16 W16-NM1: implicit-LOD sample_texture_2d (is_lod=false) now lowers to nir_texop_tex
+    # instead of txl; the ISA hash was refreshed while instruction count/rsrc metadata stayed identical.
+    "gfx_ps_textured_quad.ll": "ca76927ebb93707b4156f0f83e491efe15717d71886e29bcfd048323f6e84c8a",
     "gfx_ps_rounded_rect_mask.ll": "c195c9ad287e36515cd4427acb53804c0650b18f9453b1c1e9fd1c4795b7cca2",
 }
 
