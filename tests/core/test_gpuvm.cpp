@@ -153,17 +153,19 @@ int main() {
         CHECK_EQ(sp.readPte(va), sysPte(pageOf(m, d.os, 0)));
     }
 
-    // A range that reuses existing tables near the hard cap must not be refused by used + need > kMaxTables: the
-    // reservation is clamped to kMaxTables and the walk decides (it may reuse every table it needs). Old code
-    // answered NoResources here even though no new table was needed.
+    // Item 268: usedNow + need beyond kMaxTables is refused cleanly with NoResources instead of silently clamping
+    // the reservation to kMaxTables and returning Ok (which failed late inside walk()). Nothing is reserved and
+    // no table is handed out.
     {
         Space s2;
         CHECK_EQ(s2.init(d.os), Status::Ok);
         s2.used = kMaxTables - 2;
         s2.reserved = kMaxTables;
-        CHECK_EQ(s2.prepareRange(0x400000000ull, 64ull << 20, s2.used), Status::Ok);
+        CHECK_EQ(s2.prepareRange(0x400000000ull, 64ull << 20, s2.used), Status::NoResources);
         CHECK_EQ(s2.used, kMaxTables - 2);        // prepareRange reserves only; it hands no table out
-        CHECK_EQ(s2.reserved, kMaxTables);
+        CHECK_EQ(s2.reserved, kMaxTables);        // unchanged: no silent clamp or growth
+        // A range whose need fits under the cap is still accepted (usedNow + need <= kMaxTables).
+        CHECK_EQ(s2.prepareRange(0x400000000ull, 4096, kMaxTables - 4), Status::Ok);
         s2.releaseChunks();
     }
 

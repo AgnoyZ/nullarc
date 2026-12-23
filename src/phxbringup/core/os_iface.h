@@ -245,6 +245,10 @@ int         phx_os_sim_sysctl_type (phx_os_ctx *ctx, uint32_t index);
 uint32_t    phx_os_sim_sysctl_flags(phx_os_ctx *ctx, uint32_t index);
 // Allocation fault injection: the Nth mem_alloc from now fails (0 = off).
 void        phx_os_sim_fail_next_alloc(phx_os_ctx *ctx, uint32_t n);
+// Item 268: the Nth phx_os_mem_info from now fails (0 = off), and a hook run after a successful SYS_PAGES /
+// CONTIG allocation (no lock held), used by the BoTable "kernel map" and "pool race" refusal-accounting tests.
+void        phx_os_sim_fail_next_info(phx_os_ctx *ctx, uint32_t n);
+void        phx_os_sim_mem_alloc_hook(phx_os_ctx *ctx, void (*fn)(void *), void *user);
 void        phx_os_sim_timer_pause(phx_os_ctx *ctx, void *timer);  // stop firing without freeing
 #endif
 

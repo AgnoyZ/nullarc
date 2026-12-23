@@ -218,7 +218,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     struct phx_os_mem_info info;
     if (phx_os_mem_info(os_, mem, 0, &info) != 0 || !info.kva) {
         phx_os_mem_free(os_, mem);
-        if (budget_) budget_->uncharge(size);
+        if (budget_) { budget_->uncharge(size); budget_->refused(Refusal::Alloc, "kernel map", size); }
         lock(); putFreeSlotLocked(h); unlock();
         logRefusal("kernel map", size, d, f);
         return Status::NoMemory;
@@ -228,7 +228,12 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     if (!phx::quotaAllows(*pool, size, poolCap)) {
         unlock();
         phx_os_mem_free(os_, mem);
-        if (budget_) budget_->uncharge(size);
+        if (budget_) {
+            budget_->uncharge(size);
+            // The pool that lost the race is the limit that refused; count it in that pool's slot (Item 268).
+            const Refusal pr = pool == &visUsed_ ? Refusal::Vis : pool == &hiUsed_ ? Refusal::Hi : Refusal::Gtt;
+            budget_->refused(pr, "pool race", size);
+        }
         lock(); putFreeSlotLocked(h); unlock();
         logRefusal("pool race", size, d, f);
         return Status::NoMemory;
@@ -588,7 +593,11 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
                 else
                     r = gpu_->mapSys(vmid_, va, b->mem, off, size);
             }
-            if (!r) { m.used = false; liveMaps_--; unlock(); return Status::NoResources; }
+            if (!r) {
+                // Item 268: the GPUVM page-table map refused; this is the client-visible page-table refusal.
+                if (budget_) budget_->refused(Refusal::Pt, "GPUVM map", size);
+                m.used = false; liveMaps_--; unlock(); return Status::NoResources;
+            }
         }
         unlock();
         return Status::Ok;
