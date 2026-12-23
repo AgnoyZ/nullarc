@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "nvmtl_air_nir_abi.h"
 #include "nvmtl_native_render_g1_plan.h"
 #include "nvmtl_native_render_g1_exec.h"
 #include "nvmtl_native_iosurface_vmidb.h"
@@ -235,6 +236,17 @@ size_t nvmtl_g1_runtime_format_stats(const nvmtl_g1_runtime_stats *st, char *buf
 
 /* ---- Graphics ABI v2 Compiler Hook & Compiled Shader Metadata --------------------------------------------------- */
 
+/* Wave 15B (Item 264): maximum texture/sampler table slots carried by the compiled-shader binding map. Must match
+ * NVMTL_AIR_NIR_MAX_TEX_SLOTS from nvmtl_air_nir_loader.h (enforced with a static assert in the runtime TU). */
+#define NVMTL_G1_MAX_TEX_SLOTS            32u
+#define NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D 0u
+#define NVMTL_G1_TEX_SLOT_KIND_SAMPLER    1u
+
+typedef struct {
+    uint32_t kind;        /* NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D or _SAMPLER */
+    uint32_t metal_index; /* Metal [[texture(N)]] / [[sampler(N)]] binding index */
+} nvmtl_g1_tex_slot_binding;
+
 typedef struct {
     uint8_t *isa;                      /* owned heap copy; freed by nvmtl_g1_runtime_compiled_shader_free() */
     uint32_t isa_bytes;
@@ -270,6 +282,12 @@ typedef struct {
     uint32_t n_buffers;
     uint32_t n_scalars;
     uint32_t n_arg_slots;
+    /* Wave 15B (Item 264): binding map parsed from real !air.vertex / !air.fragment metadata. has_binding_map == 0
+     * for injectable test-hook synthetic shaders, which keep the legacy dense identity slot mapping. */
+    uint32_t has_binding_map;
+    uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS]; /* dense compiler slot -> Metal [[buffer(N)]] index */
+    uint32_t tex_slot_count;                              /* 0..NVMTL_G1_MAX_TEX_SLOTS */
+    nvmtl_g1_tex_slot_binding tex_slots[NVMTL_G1_MAX_TEX_SLOTS]; /* Set-0 table order -> Metal binding index */
 } nvmtl_g1_runtime_compiled_shader;
 
 /* Offline-test injectable compiler hook. Return 0 on success with out->isa malloc'd (freed by free()).
