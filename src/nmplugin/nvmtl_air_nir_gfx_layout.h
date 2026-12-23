@@ -16,19 +16,22 @@
  *   - ISA must be 4-byte aligned, end in s_endpgm (0xBFB00000), and for VS begin with the NGG-VS s[0:1]
  *     ring_offsets prefix (0xBE8E010C). PS must not contain the unconditional-discard dword (0x917E7E7E).
  *   - RSRC2.SCRATCH_EN must agree with scratch_bytes_per_wave (256-byte granularity when enabled).
- *   - USER_DATA budget is the hardware 16-SGPR limit. user_sgprs == 1 is always invalid.
+ *   - USER_DATA budget is the hardware 16-SGPR limit. user_sgprs == 1 is always invalid except for the
+ *     Phase 18 PS layout whose single word is the NULLARC_AIR_NIR_SLOT_BASE_INSTANCE slot.
  *   - n_buffers <= 8, n_scalars <= 8, texture/sampler slots <= 32 (matching the front end's direct
  *     USER_DATA budget and the Set-0 T#/S# descriptor table limit).
  *   - Direct layout: every buffer BDA (2 words), inline scalar (1 or 2 words), optional Set-0 descriptor-table
- *     pointer (2 words), optional VS attribute-ring V# (4 words) and optional VS vertex-input table pointer
- *     (2 words) must be in range, non-overlapping, and cover USER_DATA[0..user_sgprs) with no holes.
+ *     pointer (2 words), optional VS attribute-ring V# (4 words), optional VS vertex-input table pointer
+ *     (2 words) and optional Phase 18 base_instance slot (2 words for the VS {base_vertex, base_instance}
+ *     pair, 1 word for PS) must be in range, non-overlapping, and cover USER_DATA[0..user_sgprs) with no holes.
  *   - Argument-table layout: USER_DATA[0:1] is the 8-byte-aligned table GPUVA; buffer (8-byte) and scalar
  *     (4/8-byte) entries must be aligned, non-overlapping and inside arg_buffer_bytes (8-byte aligned, <= 1024);
- *     the optional Set-0 descriptor-table pointer and VS attribute ring live in USER_DATA after [0:1] and must
- *     not overlap anything else or overflow user_sgprs.
+ *     the optional Set-0 descriptor-table pointer, VS attribute ring, VS vertex-input table and base_instance
+ *     slot live in USER_DATA after [0:1] and must not overlap anything else or overflow user_sgprs.
  *   - VS invariants: varyings require vs_has_attr_ring with a valid 4-word attr_ring_sgpr_offset; zero varyings
  *     must not declare an attribute ring. GE_PC_ALLOC is derived from RSRC4.LATE_ALLOC_GS (late_alloc == 0 =>
- *     0, else OVERSUB_EN | NUM_PC_LINES(255)).
+ *     0, else OVERSUB_EN | NUM_PC_LINES(255)). A VS with textures carries the Set-0 descriptor table followed
+ *     by the attribute ring/vertex-input table/base_instance slots (PS layout unchanged).
  *   - PS invariants: SPI_PS_INPUT_ENA/ADDR must satisfy Mesa's GFX11 validity rule, SPI_PS_IN_CONTROL must set
  *     PS_W32_EN, SPI_SHADER_COL_FORMAT and CB_SHADER_MASK must be non-zero, SPI_BARYC_CNTL must be 0x00020000,
  *     DB_SHADER_CONTROL must select EARLY_Z_THEN_LATE_Z and set KILL_ENABLE iff has_discard.
@@ -88,6 +91,7 @@ typedef struct {
     uint32_t desc_table_sgpr_offset;  /* USER_DATA word offset, or SGPR_NONE */
     uint32_t attr_ring_sgpr_offset;   /* USER_DATA word offset, or SGPR_NONE */
     uint32_t vertex_input_sgpr_offset;/* USER_DATA word offset, or SGPR_NONE */
+    uint32_t base_instance_sgpr_offset;/* Phase 18: USER_DATA word offset of the base_instance slot, or 0 when absent */
     uint32_t n_textures;
     uint32_t n_samplers;
     uint32_t ge_pc_alloc;             /* VS: derived GE_PC_ALLOC (0 for PS) */
