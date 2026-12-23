@@ -458,7 +458,9 @@ static void testV2VmFixes() {
     CHECK(!cl.empty());
     const std::string gv = functionBody(cl, "IOReturn IOAccelPhxNativeClient::doGemVa(");
     CHECK(!gv.empty());
-    CHECK(has(gv, "if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->gpuReady()) return kIOReturnNotReady;"));
+    // Item 265: the refusal keeps the same guard and now logs its sub-reason (gemVaRefusedLog) before returning.
+    CHECK(has(gv, "if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->gpuReady()) {"));
+    CHECK(has(gv, "return kIOReturnNotReady;"));
     CHECK(gv.find("!owner_->gpuReady()") < gv.find("table_.map("));
     CHECK(has(gv, "beginGemVa()"));
     CHECK(has(gv, "endGemVa()"));
@@ -521,7 +523,7 @@ static void testV2StartupFixes() {
     // softReset snapshots BEFORE the hardware callback (and keeps the callback lock-free).
     const std::string sr = repoFile("src/phxbringup/core/sched/softreset.cpp");
     CHECK(!sr.empty());
-    CHECK(sr.find("captureFaultLocked(FaultReason::SoftReset") < sr.find("ops.softReset(ops.ctx);"));
+    CHECK(sr.find("captureFaultLocked(FaultReason::SoftReset") < sr.find("ops.softReset(ops.ctx, &plan);"));
     // adoption is once per boot inside the scheduler too: same geometry is Ok, a different one is refused
     const std::string ring = repoFile("src/phxbringup/core/sched/ring.cpp");
     CHECK(has(ring, "return same ? Status::Ok : Status::Busy;"));

@@ -37,6 +37,14 @@ struct SchedHooks {
     uint32_t genAtReset = 0;
     uint32_t genAtLost = 0;
     bool sawLost = false;
+    // Item 265: the reset plan the fixture's Ops::softReset returns, the status it returns, and the liveness probe
+    // emulation: `probeSilent` makes the fake CP never retire the probe (a dead ring); otherwise probeArm stores
+    // kProbeMagic into the queue's fence synchronously (the CP retiring the probe packet).
+    sched::ResetPlan resetPlan{};
+    bool            resetPlanSet = false;
+    Status          resetStatus = Status::Ok;
+    bool            probeSilent = false;
+    uint32_t        probeCompletions = 0;
 };
 
 struct SchedFixture {
@@ -45,6 +53,7 @@ struct SchedFixture {
         SchedHooks *h;
         phx_os_mutex *rlc;
         sched::Scheduler *s;
+        uint8_t *fb;
     } c;
     std::vector<uint8_t> fb, db;
     sched::Aperture aper;
@@ -69,7 +78,7 @@ struct SchedFixture {
         (void)ip::gfxKillWaves(c->os, vmid, all);
         phx_os_mutex_unlock(c->rlc);
     }
-    static void reset(void *cv) {
+    static Status reset(void *cv, sched::ResetPlan *plan) {
         Ctx *c = static_cast<Ctx *>(cv);
         c->h->resets++;
         // The ordering probe: softReset() must have published the snapshot BEFORE it calls the hardware, so the
@@ -78,6 +87,18 @@ struct SchedFixture {
         sched::Fault f{};
         c->h->faultReasonAtReset = c->s->faultSnapshot(&f) ? f.reason : 0u;
         c->h->genAtReset = __atomic_load_n(&c->s->generation, __ATOMIC_ACQUIRE);
+        if (plan && c->h->resetPlanSet) *plan = c->h->resetPlan;
+        return c->h->resetStatus;
+    }
+    // The liveness-probe emulation: the restarted CP retires the NOP+RELEASE_MEM probe by writing kProbeMagic to
+    // the queue's fence. Synchronous and single-threaded, so TSan sees no helper-thread race.
+    static void probeArm(void *cv, uint32_t qi, uint32_t fenceOff) {
+        Ctx *c = static_cast<Ctx *>(cv);
+        if (!c || !c->h || c->h->probeSilent || qi > 1 || !c->fb) return;
+        volatile uint32_t *f = reinterpret_cast<volatile uint32_t *>(c->fb + fenceOff);
+        __atomic_store_n(&f[0], static_cast<uint32_t>(sched::kProbeMagic), __ATOMIC_RELEASE);
+        __atomic_store_n(&f[1], static_cast<uint32_t>(sched::kProbeMagic >> 32), __ATOMIC_RELEASE);
+        c->h->probeCompletions++;
     }
     static void gpuTime(void *cv, int32_t pid, uint64_t ns, bool hw) {
         SchedHooks *h = static_cast<Ctx *>(cv)->h;
@@ -101,8 +122,9 @@ struct SchedFixture {
     }
 
     void init(phx_os_ctx *os) {
-        c = Ctx{os, &h, nullptr, &s};
+        c = Ctx{os, &h, nullptr, &s, nullptr};
         fb.assign(kSfFbBytes, 0); db.assign(kSfDbBytes, 0);
+        c.fb = fb.data();
         aper = sched::Aperture{fb.data(), kSfFbBytes, db.data(), kSfDbBytes};
         gpuLock = phx_os_mutex_alloc(os, "gpu", PHX_OS_RANK_GPU);
         rlcLock = phx_os_mutex_alloc(os, "rlc", PHX_OS_RANK_RLC);
@@ -119,6 +141,7 @@ struct SchedFixture {
         ops.ctx = &c;
         ops.killWaves = kill; ops.softReset = reset; ops.gpuTime = gpuTime; ops.noteSubmit = noteSubmit; ops.lost = lost;
         ops.procName = procName;
+        ops.probeArm = probeArm;
         return ops;
     }
     // context `ctx` gets a VM space (tables) and may submit

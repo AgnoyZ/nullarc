@@ -63,6 +63,11 @@ struct Budgets {
     uint64_t gttMaxBo     = 256ull << 20;
     uint64_t hostCap      = 4096ull << 20;
     uint64_t hostMaxBo    = 1024ull << 20;
+    // Item 265 P2 (additive, DEFAULT FALSE so the pinned-parity path is byte-identical): when a device-local VRAM
+    // request that does NOT require CPU access (no CPU_ACCESS_REQUIRED; e.g. an opaque colour image BO) overflows
+    // the CPU-visible pool and the wired high pool, try the high-UMA carve-out instead of refusing. The v2 shell
+    // enables it alongside the #17 pool sizes (PhxV2Tables kClient*). CPU-mappable requests are never routed here.
+    bool     vramOverflowToHiUma = false;
 };
 
 // ---- generational handle: kills the "BO handle 308 twice" ABA class --------------------------------------
@@ -254,6 +259,9 @@ public:
     void   closeAll    ();
     Stats  stats       ();        // takes lock_
     Stats  statsLocked () const;   // caller holds lock_
+    // The pools this table enforces (what the shell passed to init). Used by QUERYINFO so the client sees the real
+    // budget instead of a compiled default (Item 265 P2).
+    const Budgets &budgets() const { return budgets_; }
     void   lock()   { phx_os_mutex_lock(lock_); }
     void   unlock() { phx_os_mutex_unlock(lock_); }
     Bo    *lookupUserspace(uint32_t userspaceHandle);   // caller holds lock_; NULL when unknown / stale / zombie
@@ -285,6 +293,9 @@ private:
     void   reapLocked      (bool all);            // lock_ held; drops it around the releases
     uint32_t takeFreeSlotLocked();
     void   putFreeSlotLocked(uint32_t slot);
+    // Item 265 P1: rate-limited refusal telemetry (caller holds NO lock): names the pool that said no, the
+    // request's size/domains/flags and every pool's occupancy. First 16 and every 1024th are logged.
+    void   logRefusal(const char *pool, uint64_t size, uint64_t domains, uint64_t flags);
 
     phx_os_ctx   *os_     = nullptr;
     uint64_t      ownerId_ = 0;
@@ -332,6 +343,7 @@ private:
     uint64_t visUsed_ = 0, hiUsed_ = 0, gttUsed_ = 0, hostUsed_ = 0, umaUsed_ = 0, sharedUsed_ = 0;
     uint32_t sharedBos_ = 0;
     uint64_t lastSeq_ = 0;
+    volatile uint32_t refusalLogs_ = 0;   // Item 265 P1: rate limit for logRefusal
 };
 
 } // namespace phx::mm

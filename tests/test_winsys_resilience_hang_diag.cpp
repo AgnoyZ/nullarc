@@ -508,8 +508,94 @@ void test_upload_ring_wrap_tail_regression_and_bounds() {
 
 } // namespace
 
+
+// Item 265 P0: VK_ERROR_DEVICE_LOST latches the backend down for EVERY role (the compositor's 6/30 s grace is only
+// for verified reset transients), and the attribution fields are formatted privacy-safely.
+void test_device_lost_fail_closed_and_attribution() {
+    const uint64_t t0 = 20ull * PHX_CTX_NS_PER_SEC;
+    // Compositor: a transient reset still recovers inside the bounded budget ...
+    nvmtl_ctx_resilience_t ws{};
+    nvmtl_ctx_resilience_init(&ws, "WindowServer");
+    CHECK_EQ(nvmtl_ctx_resilience_on_verified_reset(&ws, t0, false), NVMTL_LOSS_COMPOSITOR_RECOVER);
+    CHECK_EQ(ws.verified_reset_recoveries, 1u);
+    CHECK(!ws.backend_latched_down);
+    // ... but a DEVICE_LOST answer latches every role closed immediately, with no grace left.
+    CHECK_EQ(nvmtl_ctx_resilience_on_device_lost(&ws, t0 + 1u, NVMTL_REFUSE_DEVICE_LOST),
+             NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK(ws.device_lost_latched);
+    CHECK(ws.backend_latched_down);
+    CHECK_EQ(ws.latch_reason, NVMTL_REFUSE_DEVICE_LOST);
+    CHECK_EQ(nvmtl_refusal_is_sticky(NVMTL_REFUSE_DEVICE_LOST), 1);
+    CHECK(std::strcmp(nvmtl_refusal_code_name(NVMTL_REFUSE_DEVICE_LOST), "DEVICE_LOST") == 0);
+    CHECK_EQ(ws.backend_disables, 1u);
+    // idempotent: later calls (transient, verified-reset, device-lost) keep it disabled and do not double count
+    CHECK_EQ(nvmtl_ctx_resilience_on_device_lost(&ws, t0 + 2u, NVMTL_REFUSE_DEVICE_LOST),
+             NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK_EQ(nvmtl_ctx_resilience_on_verified_reset(&ws, t0 + 3u, false), NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK_EQ(nvmtl_ctx_resilience_on_vk_failure(&ws, t0 + 4u, true, false), NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK_EQ(ws.backend_disables, 1u);
+    CHECK(ws.device_lost_events >= 2u);
+    CHECK_EQ(nvmtl_ctx_resilience_check_refusal(&ws), NVMTL_REFUSE_DEVICE_LOST);
+
+    // Non-compositor: verified-reset grace never applies; device-lost latches immediately.
+    nvmtl_ctx_resilience_t app{};
+    nvmtl_ctx_resilience_init(&app, "SyntheticApp");
+    CHECK_EQ(nvmtl_ctx_resilience_on_verified_reset(&app, t0, false), NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK(app.backend_latched_down);
+    nvmtl_ctx_resilience_t app2{};
+    nvmtl_ctx_resilience_init(&app2, "SyntheticApp");
+    CHECK_EQ(nvmtl_ctx_resilience_on_device_lost(&app2, t0, NVMTL_REFUSE_DEVICE_LOST), NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK(app2.device_lost_latched && app2.backend_latched_down);
+    CHECK_EQ(nvmtl_ctx_resilience_on_device_lost(nullptr, t0, NVMTL_REFUSE_DEVICE_LOST),
+             NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK_EQ(nvmtl_ctx_resilience_on_verified_reset(nullptr, t0, false), NVMTL_LOSS_DISABLE_BACKEND);
+
+    // Compositor grace: at most 6 verified-reset recoveries per 30 s window.
+    nvmtl_ctx_resilience_t ws2{};
+    nvmtl_ctx_resilience_init(&ws2, "WindowServer");
+    for (uint32_t i = 0; i < NVMTL_RESILIENCE_COMP_MAX_RECOVERIES; ++i)
+        CHECK_EQ(nvmtl_ctx_resilience_on_verified_reset(&ws2, t0 + i * PHX_CTX_NS_PER_MS, false),
+                 NVMTL_LOSS_COMPOSITOR_RECOVER);
+    CHECK_EQ(nvmtl_ctx_resilience_on_verified_reset(&ws2, t0 + 10ull * PHX_CTX_NS_PER_MS, false),
+             NVMTL_LOSS_DISABLE_BACKEND);
+    CHECK(ws2.backend_latched_down);
+    CHECK(!ws2.device_lost_latched);
+
+    // Attribution formatter: process name sanitized (never a path), pipeline kind/hash/shader count, surface ids.
+    nvmtl_hang_diag_info_t d{};
+    d.queue_kind = NVMTL_DIAG_QUEUE_COMPUTE;
+    d.refusal_reason = NVMTL_REFUSE_WITNESS_MISSING;
+    d.vk_result = NVMTL_VK_ERROR_DEVICE_LOST;
+    d.pid = 4242;
+    std::strcpy(d.proc_name, "WallpaperAerialsExt");
+    d.pipe_kind = 2u;
+    d.pipe_hash = 0x1122334455667788ull;
+    d.shader_count = 3u;
+    d.surface_count = 3u;
+    d.surface_ids[0] = 61u; d.surface_ids[1] = 427u; d.surface_ids[2] = 431u;
+    d.draw_count = 5u;
+    std::snprintf(d.last_draw_summary, sizeof d.last_draw_summary, "VTMTSComputeFunction");
+    char buf[512] = {};
+    nvmtl_hang_diag_format(&d, buf, sizeof(buf));
+    CHECK(std::strstr(buf, "proc=WallpaperAerialsExt") != nullptr);
+    CHECK(std::strstr(buf, "pid=4242") != nullptr);
+    CHECK(std::strstr(buf, "pipe=compute") != nullptr);
+    CHECK(std::strstr(buf, "hash=0x1122334455667788") != nullptr);
+    CHECK(std::strstr(buf, "shaders=3") != nullptr);
+    CHECK(std::strstr(buf, "surf=3:61,427,431,0") != nullptr);
+    CHECK(std::strstr(buf, "queue=compute") != nullptr);
+    // a path-like process name is redacted, never emitted
+    const char *privPath = "/Applications/Private.app/Contents/MacOS/Private";
+    std::snprintf(d.proc_name, sizeof d.proc_name, "%s", privPath);
+    nvmtl_hang_diag_format(&d, buf, sizeof(buf));
+    CHECK(std::strstr(buf, "/Applications") == nullptr);
+    CHECK(std::strstr(buf, "Private") == nullptr);
+    CHECK(std::strstr(buf, "proc=redacted") != nullptr);
+}
+
 int main() {
     test_winsys_init_and_rebar_underflow_guard();
+    test_device_lost_fail_closed_and_attribution();
     test_winsys_bo_va_bounds_and_refcounts();
     test_winsys_cs_bounds_and_fence_waits();
     test_winsys_share_open_idempotent_no_transport_leak();

@@ -212,12 +212,14 @@ uint32_t PinnedDev::vmBind(uint32_t handle) {
 // ---- the core side ---------------------------------------------------------------------------------------------
 struct Hooks;
 static void coreKill(void *c, uint32_t vmid, bool all);
-static void coreReset(void *c);
+static Status coreReset(void *c, sched::ResetPlan *plan);
 static void coreGpuTime(void *c, int32_t pid, uint64_t ns, bool hw);
 static void coreNoteSubmit(void *c, int32_t pid, uint64_t ns);
 static void coreLost(void *c, uint64_t seq, int32_t pid);
+static void coreProbeArm(void *c, uint32_t qi, uint32_t fenceOff);
 struct Hooks {
     phx_os_mutex *rlcLock = nullptr;
+    uint8_t *fb = nullptr;   // Item 265: the probe emulation writes kProbeMagic into the queue's fence
     std::vector<Kill> kills;
     uint64_t resets = 0, gpuTime = 0, noteSubmits = 0;
     std::vector<uint64_t> lost;
@@ -245,8 +247,10 @@ struct CoreDev {
         lender.init(g_os, spaces, &r);
         sched::Ops ops{};
         h.rlcLock = rlcLock;
+        h.fb = d->fb;
         ops.ctx = &h;
         ops.killWaves = coreKill; ops.softReset = coreReset; ops.gpuTime = coreGpuTime; ops.noteSubmit = coreNoteSubmit; ops.lost = coreLost;
+        ops.probeArm = coreProbeArm;
         CHECK_EQ(s.init(g_os, &aper, kMcBase, lock, &lender, ops), Status::Ok);
     }
     void detach() {
@@ -269,7 +273,15 @@ static void coreKill(void *c, uint32_t vmid, bool all) {
     phx::ip::gfxKillWaves(g_os, vmid, all);
     phx_os_mutex_unlock(h->rlcLock);
 }
-static void coreReset(void *c) { static_cast<Hooks *>(c)->resets++; }
+static Status coreReset(void *c, sched::ResetPlan *plan) { (void)plan; static_cast<Hooks *>(c)->resets++; return Status::Ok; }
+// The restarted CP retires the liveness probe: the fixture writes the probe magic into the queue's fence.
+static void coreProbeArm(void *c, uint32_t, uint32_t fenceOff) {
+    Hooks *h = static_cast<Hooks *>(c);
+    if (!h || !h->fb) return;
+    volatile uint32_t *f = reinterpret_cast<volatile uint32_t *>(h->fb + fenceOff);
+    __atomic_store_n(&f[0], static_cast<uint32_t>(sched::kProbeMagic), __ATOMIC_RELEASE);
+    __atomic_store_n(&f[1], static_cast<uint32_t>(sched::kProbeMagic >> 32), __ATOMIC_RELEASE);
+}
 static void coreGpuTime(void *c, int32_t pid, uint64_t, bool) { if (pid > 0) static_cast<Hooks *>(c)->gpuTime++; }
 static void coreNoteSubmit(void *c, int32_t pid, uint64_t) { if (pid > 0) static_cast<Hooks *>(c)->noteSubmits++; }
 static void coreLost(void *c, uint64_t seq, int32_t) { static_cast<Hooks *>(c)->lost.push_back(seq); }

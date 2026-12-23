@@ -246,7 +246,9 @@ public:
 
     // The scheduler's Ops: they only forward; no algorithm here.
     void schedKillWaves(uint32_t vmid, bool all);
-    void schedSoftReset();
+    // Item 265: returns the hardware reset's Status and fills the restarted-ring plan (the GFX11 clear-state
+    // preamble prefix) from the GFX11 recovery outcome. Called by Scheduler::softReset with NO lock held.
+    phx::Status schedSoftReset(phx::sched::ResetPlan *plan);
 
     // Registers the 65-row table once, on the first client (the live kext's lazy point).
     void registerSysctlsOnce();
@@ -256,6 +258,7 @@ public:
     void registerPmGfxMinSysctl();
     void registerPmPowerLimitSysctls();
     void registerPmThrottlerDiagSysctls();
+    void registerHangTelemetrySysctls();   // Item 265 P1: additive read-only debug.phx_hang_last_* / phx_soft_reset_*
     void latchPmPowerLimit();
 
 private:
@@ -531,6 +534,7 @@ private:
     void publishHwProfileProps();
     void hdpFlush();
     void applyTuningInputs();
+    void refreshHangTelemetry();   // Item 265: scheduler fault/reset/deviceLost -> the phx_hang_last_* cells + log
     bool lazyBringup();          // hwInitAll, once, on the first adoptQueue
     void teardown();
 
@@ -697,6 +701,24 @@ private:
     uint64_t fwBufOff_ = 0, fwBufMc_ = 0, fwBufSize_ = 0;
     bool     tmrSetUp_ = false;
     IOBufferMemoryDescriptor *sysBuf_ = nullptr;
+
+    // ---- Item 265 P1: durable first-fault / reset / device-lost telemetry ------------------------------------
+    // Additive read-only sysctl cells (their own table, registered by registerHangTelemetrySysctls so the pinned
+    // 71-row live table stays byte-identical). Updated by refreshHangTelemetry() from the scheduler on every
+    // watchdog tick / PM tick and right after a soft reset. Copied here because the sysctl rows point at stable
+    // cells, never at the scheduler's lock-protected history.
+    volatile int32_t hangLastReason_ = 0, hangLastStage_ = 0, hangLastQueue_ = 0, hangLastGeneration_ = 0;
+    volatile int32_t hangLastVmid_ = 0, hangLastPid_ = 0, hangLastCtx_ = 0, hangLastIbDw_ = 0;
+    volatile int32_t hangLastWptr_ = 0, hangLastRptr_ = 0, hangLastLaterEvents_ = 0, hangLastResets_ = 0;
+    volatile int64_t hangLastSeq_ = 0, hangLastFence_ = 0, hangLastIbVa_ = 0, hangLastVmFaultAddr_ = 0;
+    volatile int64_t hangLastGrbmStatus_ = 0, hangLastGrbmStatus2_ = 0, hangLastCpStat_ = 0, hangLastRlcStat_ = 0;
+    volatile int64_t hangLastVmFaultStatus_ = 0;
+    volatile int32_t softResetAttemptsSys_ = 0, softResetProbeOkSys_ = 0, softResetProbeFailSys_ = 0;
+    volatile int32_t softResetFailSys_ = 0, softResetLastMsSys_ = 0, softResetLastStatusSys_ = 0;
+    volatile int32_t softResetMesOkSys_ = 0, softResetGrbmUsedSys_ = 0, softResetTlbFailSys_ = 0;
+    volatile int32_t softResetRetryCapSys_ = 0, deviceLostSys_ = 0, deviceLostReasonSys_ = 0;
+    volatile SInt32 hangSnapDone_ = 0;     // the retained first-fault snapshot has been copied and logged once
+    volatile SInt32 deviceLostLogged_ = 0; // the device-lost latch has been reported (log once)
 
     // ---- the sysctl table's storage: 'i' rows in ints_, 'q' rows in quads_, indexed by Var ---------------
     int32_t  ints_[phx::v2::kVarCount];

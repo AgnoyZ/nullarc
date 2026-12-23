@@ -1527,6 +1527,8 @@ test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity $(TEST_BIN_DIR)
 	python3 -B tests/test_windowserver_opt.py
 	python3 -B tests/test_nmplugin_surface_epoch.py
 	python3 -B tests/test_nmplugin_surface_root_share.py
+	python3 -B tests/test_nmplugin_surface_upgrade_liveness.py
+	python3 -B tests/test_item265_hang_recovery_contract.py
 	python3 -B tests/test_nmplugin_device_loss.py
 	python3 -B tests/test_nmplugin_multisample_copy_guard.py
 	python3 -B tests/test_nmplugin_metal_capabilities.py
@@ -2037,9 +2039,17 @@ test-nmplugin-surface-epoch:
 
 # Wave 9A (W9-WS): shared root backing per (IOSurfaceID, plane) across descriptor variants; root-map helpers and
 # descriptor-alias builder extracted from NVMTLDevice.m and exercised with CPU/IOSurface doubles (ASan/UBSan).
-.PHONY: test-nmplugin-surface-root-share
+.PHONY: test-nmplugin-surface-root-share test-surface-upgrade-liveness test-item265-hang-recovery-contract
 test-nmplugin-surface-root-share:
 	python3 -B tests/test_nmplugin_surface_root_share.py
+
+test-item265-hang-recovery-contract:
+	python3 -B tests/test_item265_hang_recovery_contract.py
+
+# Item 265 P2: rapid multi-generation surface backing upgrades under in-flight command buffers (real
+# NVMTLDevice.m functions over doubles; ASan/UBSan).
+test-surface-upgrade-liveness:
+	python3 -B tests/test_nmplugin_surface_upgrade_liveness.py
 
 .PHONY: test-nmplugin-cache-integrity
 test-nmplugin-cache-integrity: $(TEST_BIN_DIR)/test_nmplugin_cache_integrity
@@ -2280,7 +2290,8 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_vcn_coherent_pt test_vcn_vm test_vcn_gpuvm test_v2_vram_telemetry test_v2_gfxoff \
                    test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
                    test_mes11_bootstrap test_fw_stage_bootstrap test_phase2_integration \
-                   test_sysctl_oid_capacity test_smu13_throttler_diag
+                   test_sysctl_oid_capacity test_smu13_throttler_diag \
+                   test_gfx11_reset test_softreset_liveness test_bo_table_spill
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn
 

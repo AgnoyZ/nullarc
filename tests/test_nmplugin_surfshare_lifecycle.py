@@ -398,6 +398,8 @@ static _Atomic int g_alive;
     NSUInteger _usage, _ropt;
     uint64_t _iGen, _viewGen;
     uint64_t _surfKeepStamp, _surfKeepUsed, _surfKeepBytes, _retiredBytes;
+    uint64_t _lastUpgradeNs;
+    uint32_t _rapidUpgrades;
     uint32_t _plane, _surfSeed, _surfGen, _stex, _fmt, _mips, _baseLevel, _baseSlice, _viewType, _viewSlices;
     int _nviews;
     IOSurfaceRef _surf;

@@ -1522,7 +1522,11 @@ static void nvmtl_surface_view_resync_locked(NVMTLTexture *t, nvk_image *img, ui
     [t->_retiredBackings addObject:old];
     t->_ownView = ownView;
     t->_swzView = swzView;
-    t->_viewGen = gen;
+    // Item 265 P2: publish the rebuilt handles (and the retired old ones into _retiredBackings above) BEFORE the
+    // generation marker becomes visible: a concurrent reader that sees _viewGen == root->_iGen has then observed
+    // the new handles. The old handles stay alive in _retiredBackings until the root dies, so a reader still holding
+    // them cannot hit a freed VkImageView/VkImage.
+    __atomic_store_n(&t->_viewGen, gen, __ATOMIC_RELEASE);
 }
 static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {
     IOSurfaceRef surf = r->_surf;
@@ -1571,7 +1575,12 @@ static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {
             if (!r->_retiredBackings) r->_retiredBackings = [NSMutableArray new];
             [r->_retiredBackings addObject:old];   // freed only when the root itself dies: zero UAF for in-flight CBs
             __atomic_fetch_add(&r->_retiredBytes, retiredBytes, __ATOMIC_RELAXED);
-            r->_i = newImg; r->_hostBuf = hb; r->_hostOn = YES; r->_iGen++;
+            // Item 265 P2: swap image + host buffer, then RELEASE-publish the bumped image generation LAST, so a
+            // reader that samples the new _iGen with acquire semantics also sees the new _i/_hostBuf pair (the old
+            // pair was captured into `old` and is appended to _retiredBackings above: never freed mid-upgrade, so
+            // an in-flight command buffer holding its handles stays valid).
+            r->_i = newImg; r->_hostBuf = hb; r->_hostOn = YES;
+            __atomic_store_n(&r->_iGen, r->_iGen + 1, __ATOMIC_RELEASE);
             r->_ssGrantGen = 0;   // the new import's grant is verified lazily by nvmtl_surface_grant_live
             r->_surfSeed = IOSurfaceGetSeed(surf); r->_surfSynced = YES;
             // Views built against the old image resync lazily through their _viewGen marker (nvview/nvsampleview);
@@ -1588,10 +1597,23 @@ static void nvmtl_surface_upgrade_root_locked(NVMTLTexture *r) {
             }
         };
         if (dev) @synchronized (dev) { commit(); } else { commit(); }
+        // Item 265 P2: rapid-upgrade churn telemetry (diagnostic). The 13:02 surface 61 upgraded three times in
+        // 71 ms (gen 56 -> 58 -> 60) with compositor command buffers in flight; each retired backing stays pinned
+        // in _retiredBackings until the root dies, which is the zero-UAF contract — count the churn so the log
+        // names it when it happens.
+        {
+            const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            if (r->_lastUpgradeNs && now_ns > r->_lastUpgradeNs && now_ns - r->_lastUpgradeNs < 1000000000ull)
+                r->_rapidUpgrades++;
+            else
+                r->_rapidUpgrades = 0;
+            r->_lastUpgradeNs = now_ns;
+        }
         static unsigned long long nu; static unsigned said;
-        if (said++ < 8 || ++nu % 500 == 0)
-            nvlog("surface backing upgrade: surface %u (%ux%u) epoch %llu -> gen=%u (retired backing kept until the wrapper dies)",
-                  (unsigned)ssid, w, h, (unsigned long long)r->_ssBindEpoch, r->_ssGeneration);
+        if (said++ < 8 || ++nu % 500 == 0 || r->_rapidUpgrades >= 2)
+            nvlog("surface backing upgrade: surface %u (%ux%u) epoch %llu -> gen=%u rapid=%u (retired backing kept until the wrapper dies)",
+                  (unsigned)ssid, w, h, (unsigned long long)r->_ssBindEpoch, r->_ssGeneration,
+                  (unsigned)r->_rapidUpgrades);
         return;
     }
     // No upgrade: keep the original backing exactly as it was. A buffer the import DID create (the alias failed)

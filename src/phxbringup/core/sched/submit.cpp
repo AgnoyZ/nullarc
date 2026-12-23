@@ -13,16 +13,8 @@
 namespace phx {
 namespace sched {
 
-// The packet constants, the live ones. Packet 3 is 0xC0000000 | (opcode << 8).
-static constexpr uint32_t kP3ReleaseMem    = 0xC0064900u;   // PACKET3_RELEASE_MEM
-static constexpr uint32_t kP3IndirectBuf   = 0xC0023F00u;   // PACKET3_INDIRECT_BUFFER
-static constexpr uint32_t kTsEvent         = 0x00000514u;   // event 0x14 (CACHE_FLUSH_AND_INV_TS), idx 5
-static constexpr uint32_t kTsDataSel       = 0x60000000u;   // DATA_SEL 3 (64-bit GPU clock)
-static constexpr uint32_t kFenceGcr        = 0x06603514u;   // GCR SEQ|GL2_WB|GLM_INV|GLM_WB, CP 3, CACHE_FLUSH_AND_INV_TS, idx 5
-static constexpr uint32_t kFenceDataSel    = 0x40000000u;   // DATA_SEL 2 (64-bit), no interrupt
-static constexpr uint32_t kIbValid         = 1u << 23;      // INDIRECT_BUFFER VALID: compute rings only
-static constexpr uint64_t kUpperHalf       = 1ull << 47;    // an IB with bit 47 set is upper-half: sign-extend it
-static constexpr uint64_t kSignExtend      = 0xFFFF000000000000ull;
+// The packet constants are phx_sched.h's: the live ones, shared with the post-reset liveness probe (softreset.cpp)
+// so the two emitters cannot drift.
 
 // The live ringPut: dword `idx` of this submission, at (wptr + idx) mod ringDw.
 static void ringPut(const Aperture *aper, const Queue &c, uint32_t idx, uint32_t value) {
@@ -70,6 +62,21 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
         if (!isReady(*qp) || !lender->lent(ctx)) {
             phx_os_mutex_unlock(gpuLock);
             return Status::NotReady;
+        }
+        // Item 265: a latched device-lost refuses every new submission; a reset whose liveness probe is still
+        // running refuses too (retryable Busy: the probe is bounded). Neither can enqueue onto a dead ring.
+        if (__atomic_load_n(&deviceLost, __ATOMIC_ACQUIRE) != 0) {
+            phx_os_mutex_unlock(gpuLock);
+            return Status::Faulted;
+        }
+        if (__atomic_load_n(&resetInProgress, __ATOMIC_RELAXED) != 0) {
+            if (phx_os_time_ns(os) - start >= kRetryBudgetNs) {
+                phx_os_mutex_unlock(gpuLock);
+                return Status::Busy;
+            }
+            phx_os_mutex_unlock(gpuLock);
+            phx_os_sleep_us(os, 1000);
+            continue;
         }
         const phx_submit_verdict_t verdict = phx_ctx_recovery_check_submit(&recovery, ctx, start);
         if (verdict == PHX_SUBMIT_REJECT_BANNED || verdict == PHX_SUBMIT_REJECT_FAIL_CLOSED) {
@@ -150,6 +157,10 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
     c.fctx[slot] = ctx;
     c.fgen[slot] = gen;                // the exact generation the Ticket carries; noteWaitTimeout re-checks it
     c.fpid[slot] = pid;
+    // Item 265: the first IB's GPU VA and length ride with the history entry so the retained first-fault snapshot
+    // can name the offending submission without any allocation or extra bookkeeping later.
+    c.fibVa[slot] = n ? ibVa[0] : 0;
+    c.fibDw[slot] = n ? ibDw[0] : 0;
     c.fSubmitNs[slot] = submitNs;
     c.fHasTs[slot] = emitTs ? 1u : 0u;
     // published: a lock-free reader (retired()) may now see this entry. The history fields are plain writes under
