@@ -68,6 +68,9 @@ PMF_ANOMALY_STREAK=2
 # heal writes (DYTC reassert / ALIB(0x0C) / CPPC backoff). Boot-time tuning is never affected.
 PMF_WATCH_WRITE=0
 PMF_LOAD_MIN_MW=25000
+# Item 267: opt-in one-shot boot DYTC mode (default keep = no extra write). Applied once in the
+# boot apply path after the v2 gate/fault checks; never written inside the --watch loop.
+DYTC_BOOT_MODE=""
 WATCH=0
 
 for arg in "$@"; do
@@ -113,6 +116,18 @@ load_conf() {
         key="${line%%=*}"
         val="${line#*=}"
         [ "$key" != "$line" ] || continue
+        # Item 267: DYTC_BOOT_MODE is a string key (keep/duap/dupf/dubt or 0/1/2/3). Invalid values
+        # warn and fall back to keep (fail-closed, the daemon never exits non-zero for a bad value).
+        if [ "$key" = "DYTC_BOOT_MODE" ]; then
+            case "$val" in
+                ''|keep|off|0) DYTC_BOOT_MODE="" ;;
+                duap|1) DYTC_BOOT_MODE="duap" ;;
+                dupf|2) DYTC_BOOT_MODE="dupf" ;;
+                dubt|3) DYTC_BOOT_MODE="dubt" ;;
+                *) log "WARN: ignoring invalid DYTC_BOOT_MODE=$val in $CONF"; DYTC_BOOT_MODE="" ;;
+            esac
+            continue
+        fi
         if ! is_int "$val"; then
             log "WARN: ignoring non-integer $key=$val in $CONF"
             continue
@@ -551,6 +566,77 @@ run_gfxoff_optin() {
     return 0
 }
 
+# ---- Item 267: opt-in one-shot boot DYTC mode (DYTC_BOOT_MODE; default keep) ----
+# Maps the configured mode to the kernel whitelist value: 1 DUAP, 2 DUPF, 3 DUBT. Keep/off/0/unset
+# return non-zero (no write). This runs once in the boot apply path only, never inside --watch.
+dytc_boot_reassert_word() {
+    case "${1:-}" in
+        duap|1) printf '1\n' ;;
+        dupf|2) printf '2\n' ;;
+        dubt|3) printf '3\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+dytc_boot_faults_zero() {
+    local c v
+    for c in debug.phx_pm_errors debug.phx_hang_kills debug.phx_soft_resets debug.phx_uma_vram_faults debug.phxfb_zc_faults; do
+        v="$(sget "$c")"; v="${v:-0}"
+        if [ "$v" != "0" ]; then
+            log "DYTC boot mode guard: fault counter $c=$v (must be 0)"
+            return 1
+        fi
+    done
+    return 0
+}
+
+apply_dytc_boot_mode() {
+    local val label sup disarmed status modev
+    if ! val="$(dytc_boot_reassert_word "$DYTC_BOOT_MODE")"; then
+        case "$DYTC_BOOT_MODE" in
+            ''|keep|off|0) return 0 ;;
+        esac
+        log "WARN: DYTC_BOOT_MODE=$DYTC_BOOT_MODE is not supported; skipping"
+        return 0
+    fi
+    case "$val" in
+        1) label="DUAP" ;;
+        2) label="DUPF" ;;
+        3) label="DUBT" ;;
+    esac
+    if [ -e "$KILL_SWITCH" ]; then
+        log "DYTC boot mode $label skipped: kill switch present ($KILL_SWITCH)"
+        return 0
+    fi
+    if [ "$GATE_OK" != "1" ]; then
+        log "DYTC boot mode $label skipped: v2 boot-state/pm-ready gate did not pass"
+        return 0
+    fi
+    if ! dytc_boot_faults_zero; then
+        log "DYTC boot mode $label skipped: pre-existing Phx fault counter is non-zero"
+        return 0
+    fi
+    sup="$(sget debug.phx_pmf_supported)"
+    if [ "$sup" != "1" ]; then
+        log "DYTC boot mode $label skipped: debug.phx_pmf_supported=${sup:-missing} (must be 1)"
+        return 0
+    fi
+    disarmed="$(sget debug.phx_pmf_disarmed)"
+    if [ "$disarmed" != "0" ]; then
+        log "DYTC boot mode $label skipped: debug.phx_pmf_disarmed=${disarmed:-missing} (must be 0)"
+        return 0
+    fi
+    if ! sset debug.phx_pmf_dytc_reassert "$val"; then
+        log "WARN: DYTC boot mode $label: debug.phx_pmf_dytc_reassert=$val failed"
+        return 0
+    fi
+    # Single post-apply log read only; the --watch loop never reads debug.phx_pmf_dytc_status.
+    status="$(sget debug.phx_pmf_dytc_status)"
+    modev="$(sget debug.phx_pmf_dytc_mode)"
+    log "DYTC boot mode $label applied: debug.phx_pmf_dytc_reassert=$val dytc_status=${status:-missing} dytc_mode=${modev:-missing} pmf_errors=$(sget debug.phx_pmf_errors) disarmed=$(sget debug.phx_pmf_disarmed)"
+    return 0
+}
+
 # ---- Item 245/248/267: resident PMF/EC guard (--watch; PMF_WATCH=1) ----
 # Low-overhead poll of fast sysctls only (never debug.phx_pmf_dytc_status: the kext caches that;
 # a stale read triggers a 0.3-3.6 s live ACPI DYTC(2) evaluation).
@@ -923,7 +1009,7 @@ else
     V2_MODE="refuse"
     log "WARN: unusable v2 gate path $V2_GATE: skipping GPU PM (CPPC stays independent)"
 fi
-log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MIN=$PM_GFX_MIN PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF PMF_WATCH=$PMF_WATCH PMF_WATCH_WRITE=$PMF_WATCH_WRITE"
+log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MIN=$PM_GFX_MIN PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF PMF_WATCH=$PMF_WATCH PMF_WATCH_WRITE=$PMF_WATCH_WRITE DYTC_BOOT_MODE=${DYTC_BOOT_MODE:-keep}"
 
 if [ "$DRY_RUN" = "1" ]; then
     sset debug.phx_pm_gfx_max "$PM_GFX_MAX"
@@ -937,6 +1023,9 @@ if [ "$DRY_RUN" = "1" ]; then
     sset debug.phx_cppc_epp "$CPPC_EPP"
     sset debug.phx_cppc_apply 1
     plan_gfxoff_optin_dry_run
+    if dytc_val="$(dytc_boot_reassert_word "$DYTC_BOOT_MODE")"; then
+        log "DRY_RUN: would write debug.phx_pmf_dytc_reassert=$dytc_val once at boot (after the v2 gate/fault checks; requires debug.phx_pmf_supported=1 and debug.phx_pmf_disarmed=0)"
+    fi
     log "dry-run complete"
     exit 0
 fi
@@ -1034,7 +1123,10 @@ else
     log "INFO: PhxCPPC skipped (supported=${cppc_sup:-missing}, CPPC_ENABLE=$CPPC_ENABLE)"
 fi
 
-# ---- 3. Optional boot-persistent SDMA0 unhalt + GFXOFF (default off) ----
+# ---- 3. Optional one-shot boot DYTC mode (DYTC_BOOT_MODE; default keep) ----
+apply_dytc_boot_mode
+
+# ---- 4. Optional boot-persistent SDMA0 unhalt + GFXOFF (default off) ----
 if optin_enabled; then
     if ! run_gfxoff_optin; then
         log "ERROR: GFXOFF/SDMA opt-in failed; base PM/CPPC tuning remains applied, opt-in disabled/restored"
@@ -1043,7 +1135,7 @@ if optin_enabled; then
     fi
 fi
 
-# ---- 4. Optional resident PMF/EC guard (--watch; PMF_WATCH=1 by default) ----
+# ---- 5. Optional resident PMF/EC guard (--watch; PMF_WATCH=1 by default) ----
 if [ "$WATCH" = "1" ]; then
     if [ "$PMF_WATCH" = "1" ]; then
         run_watch_loop

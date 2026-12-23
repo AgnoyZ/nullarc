@@ -83,6 +83,7 @@ sudo launchctl kickstart -k system/local.nullarc.phx-power-tune
 | `PMF_RECOVER_W` | `40` | `stapm_cur` at or above this restores the AC CPPC ceiling |
 | `PMF_BACKOFF_W` | `25` | after 3 heals below this, enter backoff |
 | `PMF_ANOMALY_STREAK` | `2` | consecutive loaded anomaly samples before a heal |
+| `DYTC_BOOT_MODE` | `keep` | Item 267 one-shot boot DYTC mode applied once after the v2 gate/fault checks: `keep`/`off`/`0`/unset no write, `duap`/`1` → `debug.phx_pmf_dytc_reassert=1` (DUAP 50 W), `dupf`/`2` → `=2` (DUPF 65 W), `dubt`/`3` → `=3` (DUBT 22 W); invalid values warn and skip. Requires `debug.phx_pmf_supported=1` and `debug.phx_pmf_disarmed=0`; never written inside the `--watch` loop and never while `PMF_WATCH_WRITE=0` |
 
 Legacy Item 245 config keys are still accepted silently so an existing config parses cleanly:
 `PMF_CONFIRM_SAMPLES` maps to `PMF_ANOMALY_STREAK`, `PMF_FALLBACK_CPPC_MAX` maps to
@@ -90,7 +91,8 @@ Legacy Item 245 config keys are still accepted silently so an existing config pa
 `PMF_HEAL_COOLDOWN_S` (the old 10 s default cannot lower the new 30 s cooldown floor).
 
 A value that is not a whole number, or is outside its range, is ignored with a warning and the
-default is used; it never reaches a sysctl.
+default is used; it never reaches a sysctl. `DYTC_BOOT_MODE` is the one string key: unknown values
+log a warning and are treated as `keep` (fail-closed, never a non-zero boot exit).
 
 ## What keeps it safe
 
@@ -139,9 +141,10 @@ Offline and macOS only (`plutil`): the daemon, installer and uninstaller run aga
 
 `make test-phx-pmf` additionally runs the Item 245/248 core/daemon suites: `tests/test_phx_pmf_core.cpp`
 (ASan/UBSan, pure `PhxPmfCore`, including the DYTC status TTL cache and post-apply refresh),
-`tests/test_phx_power_tune_pmf.py` (25 end-to-end watch scenarios with fake sysctl/ioreg/pmset/sleep/date,
-including idle load gating, debounce, cooldown, backoff/recovery, legacy config parsing and zero
-`dytc_status` reads), `tests/test_phx_power_tune.py` and `tests/test_phxcppc.py`.
+`tests/test_phx_power_tune_pmf.py` (37 end-to-end scenarios with fake sysctl/ioreg/pmset/sleep/date,
+including read-only watch default, idle load gating, debounce, cooldown, backoff/recovery, legacy
+config parsing, zero `dytc_status` reads and every `DYTC_BOOT_MODE` value/guard),
+`tests/test_phx_power_tune.py` and `tests/test_phxcppc.py`.
 `PHX_TUNE_WATCH_MAX_POLLS` is a test-only bound on the watch loop; leave it unset in production.
 
 `PHX_TUNE_CONF`, `PHX_TUNE_OFF`, `PHX_TUNE_MARK`, `PHX_TUNE_LOG`, `PHX_TUNE_WAIT_MAX`,

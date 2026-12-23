@@ -238,3 +238,21 @@ staged binary parity report; no live kext swap, no EFI/AuxKC/NVRAM/sysctl change
 - Tests: `tests/test_phx_pmf_core.cpp` (ASan/UBSan), `tests/test_phxcppc.py`, plus the existing
   PMF/power-tune suites. Staged build and parity report live under
   `/Users/Shared/nullarc-item267-stage-20261223/` (not in the repository).
+
+---
+
+## Part 4 — Zero-reboot DUPF boot persistence (`DYTC_BOOT_MODE`)
+
+`tools/phx-power-tune/phx-power-tune.sh` gains an opt-in one-shot boot key `DYTC_BOOT_MODE`:
+
+- `keep`/`off`/`0`/unset (default) = no write; `duap`/`1` → `debug.phx_pmf_dytc_reassert=1`;
+  `dupf`/`2` → `=2` (65 W OEM DUPF); `dubt`/`3` → `=3` (22 W OEM DUBT). Any other value logs a
+  warning and skips without a non-zero exit.
+- Applied once in the boot apply path only, after the v2 gate/fault checks and the
+  `/Users/Shared/gpu/phxpm-off` kill switch, and only when `debug.phx_pmf_supported=1` and
+  `debug.phx_pmf_disarmed=0`. It never writes `debug.phx_pmf_alib_mw`, and the `--watch` loop
+  keeps `PMF_WATCH_WRITE=0` read-only with zero `dytc_status` reads; a single post-apply
+  `dytc_status`/`dytc_mode` read is logged in the one-shot apply.
+- Offline coverage lives in `tests/test_phx_power_tune_pmf.py` (all modes/aliases, invalid value,
+  supported/disarmed gates, kill switch, fault/gate skip, and `--watch` zero-write) and the shipped
+  config check in `tests/test_phx_power_tune.py`.
