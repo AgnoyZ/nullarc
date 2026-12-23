@@ -104,6 +104,10 @@ typedef struct {
 #define NULLARC_AIR_NIR_SLOT_SCALAR       1u
 #define NULLARC_AIR_NIR_SLOT_DESC_TABLE   2u  /* opt-in 2D texture/sampler Set-0 T#/S# table GPUVA (2 USER_DATA words) */
 #define NULLARC_AIR_NIR_SLOT_VERTEX_INPUT_TABLE 3u /* opt-in VS vertex-input descriptor table GPUVA (2 USER_DATA words) */
+/* Phase 18: air.base_instance graphics sysval USER_DATA slot (additive; no struct layout change).
+ * VS size 2 = { base_vertex, base_instance } pair (matches the driver's appended VS pair order);
+ * PS size 1 = base_instance word after the optional Set-0 table. index is always 0. */
+#define NULLARC_AIR_NIR_SLOT_BASE_INSTANCE 4u
 
 typedef struct {
     uint32_t kind;    /* NULLARC_AIR_NIR_SLOT_BUFFER or NULLARC_AIR_NIR_SLOT_SCALAR */
