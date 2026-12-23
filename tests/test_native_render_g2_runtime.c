@@ -11,6 +11,7 @@
  * validate -> compile -> emit -> invariant-validate -> tail-NOP -> submit path.
  */
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 
 #include "nvmtl_air_nir_abi.h"
 #include "nvmtl_air_nir_loader.h"
+#include "nvmtl_native_async.h"
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_pm4_gfx11_render_ext.h"
 
@@ -2497,13 +2499,14 @@ static void test_raster_viewport_scissor(void)
           test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028440_PA_CL_VPORT_XOFFSET, &v) == 0 &&
           v == test_f32(20.0f) &&
           test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028444_PA_CL_VPORT_YSCALE, &v) == 0 &&
-          v == test_f32(8.0f) &&
+          v == test_f32(-8.0f) &&
           test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028448_PA_CL_VPORT_YOFFSET, &v) == 0 &&
           v == test_f32(16.0f) &&
           test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02844C_PA_CL_VPORT_ZSCALE, &v) == 0 &&
           v == test_f32(0.5f) &&
           test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028450_PA_CL_VPORT_ZOFFSET, &v) == 0 &&
-          v == test_f32(0.25f), "PA_CL_VPORT_X/Y/Z scale+offset");
+          v == test_f32(0.25f),
+          "PA_CL_VPORT_X/Y/Z scale+offset (Metal clip +Y -> viewport top: YSCALE = -8, YOFFSET = 16)");
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 
@@ -6978,6 +6981,594 @@ static void test_wave15b_realapp_real_dylib_bridge(void)
     printf("W15B_REALAPP_REAL_DYLIB checks=%d failed=%d\n", g_pass - pass_before, g_fail - fail_before);
 }
 
+/* ---- Wave 15C (Item 264): REAL nvmtl_native_async_register_shader + REAL dylib + MTLLoadActionClear ------------ *
+ *
+ * Live Gate S2-1 fell back 45/45 CBs with "color clear reference ISA registration failed": g2_rt_emit_color_clear_prefix()
+ * registers the checked-in G0 clear shaders (k_ref_fullscreen_ngg_vs_isa[34], k_ref_solid_ps_isa[12]) through the
+ * real io->register_isa -> nvmtl_native_async_register_shader(), which used to require isa[dwords-1] == s_endpgm even
+ * though those shaders end in s_endpgm + 5x s_code_end (0xBF9F0000) instruction-prefetch padding. This suite wires
+ * the REAL nvmtl_native_async runtime (register_shader + submit_raw_ib_ip over a pure host-memory mock transport) into
+ * the G2 runtime for all five real-app scenes (every one uses MTLLoadActionClear) with the REAL Graphics ABI v2 dylib;
+ * the AIR fixtures are the checked-in equivalents of the probe's embedded MSL shaders. */
+
+#define W15C_MOCK_MAX_BOS 160
+#define W15C_ASYNC_LOW_BASE  0x0000000200000000ull
+#define W15C_ASYNC_LOW_LAST  (W15C_ASYNC_LOW_BASE + 0x40000000ull)
+#define W15C_ASYNC_HIGH_BASE 0xFFFF800000000000ull
+#define W15C_ASYNC_HIGH_LAST (W15C_ASYNC_HIGH_BASE + 0x40000000ull)
+#define W15C_REG_HIST 32
+
+typedef struct {
+    pthread_mutex_t lock;
+    uint32_t next_handle;
+    uint64_t next_seqno, retired_seqno, submit_count;
+    uint32_t live_bos;
+    uint64_t low_next, high_next;
+    struct { uint32_t handle; uint64_t gpu_va, size; void *mem; int live; } bo[W15C_MOCK_MAX_BOS];
+    uint32_t n_bo;
+} w15c_bo_mock;
+
+typedef struct {
+    nvmtl_native_async *rt;
+    mock_submit_ctx *m;
+    uint32_t n_reg_calls;
+    uint32_t reg_dwords[W15C_REG_HIST];
+    uint64_t reg_va[W15C_REG_HIST];
+    int submit_failures;
+    int wait_failures;
+} w15c_async_ctx;
+
+static uint64_t w15c_align_up(uint64_t v, uint64_t a)
+{
+    if (!a) a = 4096u;
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static void w15c_mock_init(w15c_bo_mock *m)
+{
+    memset(m, 0, sizeof *m);
+    pthread_mutex_init(&m->lock, NULL);
+    m->low_next = W15C_ASYNC_LOW_BASE;
+    m->high_next = W15C_ASYNC_HIGH_BASE;
+}
+
+static void w15c_mock_destroy(w15c_bo_mock *m)
+{
+    if (!m) return;
+    for (uint32_t i = 0u; i < m->n_bo; i++)
+        if (m->bo[i].live) { free(m->bo[i].mem); m->bo[i].live = 0; }
+    pthread_mutex_destroy(&m->lock);
+}
+
+static int w15c_alloc_window(void *ctx, uint64_t size, uint32_t align, uint32_t domain, int high,
+                             uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size)
+{
+    w15c_bo_mock *m = (w15c_bo_mock *)ctx;
+    (void)domain;
+    if (!m || !size || !handle || !gpu_va || !out_size) return 0;
+    pthread_mutex_lock(&m->lock);
+    if (m->n_bo >= W15C_MOCK_MAX_BOS) { pthread_mutex_unlock(&m->lock); return 0; }
+    const uint64_t rounded = w15c_align_up(size, 4096u);
+    const uint64_t step = align < 0x10000u ? 0x10000u : (uint64_t)align;
+    const uint64_t base = high ? m->high_next : m->low_next;
+    const uint64_t last = high ? W15C_ASYNC_HIGH_LAST : W15C_ASYNC_LOW_LAST;
+    const uint64_t va = w15c_align_up(base, step);
+    if (va + rounded - 1u < va || va + rounded - 1u > last) { pthread_mutex_unlock(&m->lock); return 0; }
+    void *mem = calloc(1u, (size_t)rounded);
+    if (!mem) { pthread_mutex_unlock(&m->lock); return 0; }
+    const uint32_t h = ++m->next_handle;
+    m->bo[m->n_bo].handle = h;
+    m->bo[m->n_bo].gpu_va = va;
+    m->bo[m->n_bo].size = rounded;
+    m->bo[m->n_bo].mem = mem;
+    m->bo[m->n_bo].live = 1;
+    m->n_bo++;
+    if (high) m->high_next = w15c_align_up(va + rounded, 0x10000u);
+    else m->low_next = w15c_align_up(va + rounded, 0x10000u);
+    m->live_bos++;
+    pthread_mutex_unlock(&m->lock);
+    *handle = h; *gpu_va = va; *out_size = rounded;
+    return 1;
+}
+
+static int w15c_bo_alloc_cb(void *ctx, uint64_t size, uint32_t align, uint32_t domain,
+                            uint32_t *handle, uint64_t *gpu_va, uint64_t *out_size)
+{
+    return w15c_alloc_window(ctx, size, align, domain, 0, handle, gpu_va, out_size);
+}
+
+static int w15c_bo_free_cb(void *ctx, uint32_t handle)
+{
+    w15c_bo_mock *m = (w15c_bo_mock *)ctx;
+    if (!m || !handle) return 0;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0u; i < m->n_bo; i++) {
+        if (m->bo[i].live && m->bo[i].handle == handle) {
+            free(m->bo[i].mem); m->bo[i].mem = NULL; m->bo[i].live = 0;
+            if (m->live_bos) m->live_bos--;
+            pthread_mutex_unlock(&m->lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static void *w15c_cpu_map_cb(void *ctx, uint32_t handle)
+{
+    w15c_bo_mock *m = (w15c_bo_mock *)ctx;
+    if (!m || !handle) return NULL;
+    void *mem = NULL;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0u; i < m->n_bo; i++)
+        if (m->bo[i].live && m->bo[i].handle == handle) { mem = m->bo[i].mem; break; }
+    pthread_mutex_unlock(&m->lock);
+    return mem;
+}
+
+static const uint8_t *w15c_mock_bytes_at(w15c_bo_mock *m, uint64_t gpu_va, uint64_t *size_out)
+{
+    const uint8_t *mem = NULL;
+    if (size_out) *size_out = 0u;
+    if (!m) return NULL;
+    pthread_mutex_lock(&m->lock);
+    for (uint32_t i = 0u; i < m->n_bo; i++) {
+        if (m->bo[i].live && gpu_va >= m->bo[i].gpu_va && gpu_va < m->bo[i].gpu_va + m->bo[i].size) {
+            mem = (const uint8_t *)m->bo[i].mem + (size_t)(gpu_va - m->bo[i].gpu_va);
+            if (size_out) *size_out = m->bo[i].size - (gpu_va - m->bo[i].gpu_va);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return mem;
+}
+
+static int w15c_ctx_create_cb(void *ctx, uint32_t *ctx_id)
+{
+    (void)ctx;
+    if (!ctx_id) return 0;
+    *ctx_id = 1u;
+    return 1;
+}
+
+static int w15c_transport_submit_cb(void *ctx, uint32_t ctx_id, uint64_t ib_gpu_va, uint32_t ib_dwords,
+                                    nvmtl_pm4_ip_type ip, uint64_t *seqno)
+{
+    w15c_bo_mock *m = (w15c_bo_mock *)ctx;
+    if (!m || !seqno || ctx_id != 1u || !ib_dwords || (ib_gpu_va & 3u) || ip != NVMTL_PM4_IP_GFX) return 0;
+    pthread_mutex_lock(&m->lock);
+    m->submit_count++;
+    const uint64_t seq = ++m->next_seqno;
+    m->retired_seqno = seq; /* auto-retire so nvmtl_native_async_wait() returns immediately */
+    pthread_mutex_unlock(&m->lock);
+    *seqno = seq;
+    return 1;
+}
+
+static int w15c_transport_wait_cb(void *ctx, uint64_t seqno, uint64_t timeout_ns, int *retired)
+{
+    w15c_bo_mock *m = (w15c_bo_mock *)ctx;
+    (void)timeout_ns;
+    if (!m || !retired) return 0;
+    pthread_mutex_lock(&m->lock);
+    *retired = (seqno && seqno <= m->retired_seqno) ? 1 : 0;
+    pthread_mutex_unlock(&m->lock);
+    return 1;
+}
+
+/* io->register_isa == the real VMID-B shader pool (nvmtl_native_async_register_shader), exactly what
+ * nvmtl_render_io_register_isa() does live. */
+static int w15c_register_isa(void *ctx, const uint32_t *isa, uint32_t dwords, uint64_t *out_va)
+{
+    w15c_async_ctx *c = (w15c_async_ctx *)ctx;
+    if (!c || !c->rt || !isa || !dwords || !out_va) return -1;
+    uint64_t va = 0ull;
+    if (nvmtl_native_async_register_shader(c->rt, isa, dwords, &va) != 0) return -1;
+    if (va == 0ull || (va & (NVMTL_PM4_ISA_ALIGN - 1u)) != 0ull) return -1;
+    if (c->n_reg_calls < W15C_REG_HIST) {
+        c->reg_dwords[c->n_reg_calls] = dwords;
+        c->reg_va[c->n_reg_calls] = va;
+    }
+    c->n_reg_calls++;
+    *out_va = va;
+    return 0;
+}
+
+static int w15c_alloc_scratch(void *ctx, uint32_t bpw, uint32_t waves, uint64_t *out_va, uint32_t *out_bytes)
+{
+    w15c_async_ctx *c = (w15c_async_ctx *)ctx;
+    return mock_alloc_scratch(c ? c->m : NULL, bpw, waves, out_va, out_bytes);
+}
+
+static int w15c_fill_native(void *ctx, void *native_buf, uint64_t byte_offset, uint64_t bytes,
+                            uint32_t elem_bytes, uint32_t pattern)
+{
+    w15c_async_ctx *c = (w15c_async_ctx *)ctx;
+    return mock_fill_native(c ? c->m : NULL, native_buf, byte_offset, bytes, elem_bytes, pattern);
+}
+
+/* io->submit_ib: record the IB in the mock submit ctx AND submit it through the real async raw-IB path
+ * (tail-NOP sentinel, NVMTL_NATIVE_ASYNC_IB_DWORDS bound, VMID-A poison scan, transport submit + wait). */
+static int w15c_submit_ib(void *ctx, const uint32_t *ib, uint32_t dwords,
+                          const uint64_t *poison_va, const uint64_t *poison_size, uint32_t n_poison,
+                          uint64_t *out_seqno)
+{
+    w15c_async_ctx *c = (w15c_async_ctx *)ctx;
+    if (!c || !c->rt || !c->m) return -1;
+    uint64_t mock_seq = 0ull;
+    if (mock_submit_ib(c->m, ib, dwords, poison_va, poison_size, n_poison, &mock_seq) != 0) return -1;
+    uint64_t seqno = 0ull;
+    const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib_ip(
+        c->rt, ib, (size_t)dwords, poison_va, poison_size, n_poison,
+        NULL, 0, NULL, 0, NULL, NULL, NVMTL_PM4_IP_GFX, &seqno);
+    if (st != NVMTL_PM4_OK) { c->submit_failures++; return -1; }
+    if (nvmtl_native_async_wait(c->rt, 2000000000ull) != 0) { c->wait_failures++; return -1; }
+    if (out_seqno) *out_seqno = seqno;
+    return 0;
+}
+
+static void w15c_install_real_io(test_rig *r, w15c_async_ctx *c)
+{
+    r->io.register_isa = w15c_register_isa;
+    r->io.alloc_scratch = w15c_alloc_scratch;
+    r->io.submit_ib = w15c_submit_ib;
+    r->io.fill_native = w15c_fill_native;
+    r->io.ctx = c;
+}
+
+/* Multitexture real-app scene (realapp_vs + multitex_fs): 2 textures + 2 samplers + setFragmentBytes,
+ * MTLLoadActionClear on the 128x128 BGRA8 RT, 2 draws. */
+static int w15c_build_multitex_scene(test_rig *r, const char *vs_ll, const char *mt_ll,
+                                     uint8_t *aux, uint8_t set0[256])
+{
+    w15b_rig_scene_begin(r, 128u, 128u, 0, 1.0f);
+    if (!r->cap) return -1;
+    nvmtl_g1_surface_desc t0, t1;
+    w15b_fill_surface(&t0, 21u, 0xFFFF800000400000ull, 0x000100400000ull, NVMTL_G1_FMT_RGBA8_UNORM);
+    w15b_fill_surface(&t1, 22u, 0xFFFF800000440000ull, 0x000100440000ull, NVMTL_G1_FMT_RGBA8_UNORM);
+    nvmtl_g1_sampler_desc s0, s1;
+    memset(&s0, 0, sizeof s0);
+    s0.min_filter = NVMTL_G1_FILTER_NEAREST; s0.mag_filter = NVMTL_G1_FILTER_NEAREST;
+    s0.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE; s0.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    s0.max_anisotropy = 1u;
+    memset(&s1, 0, sizeof s1);
+    s1.min_filter = NVMTL_G1_FILTER_LINEAR; s1.mag_filter = NVMTL_G1_FILTER_LINEAR;
+    s1.address_u = NVMTL_G1_WRAP_REPEAT; s1.address_v = NVMTL_G1_WRAP_REPEAT;
+    s1.max_anisotropy = 1u;
+    nvmtl_g2_runtime_pipeline pd;
+    w15b_realapp_pipe(&pd, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, NVMTL_G1_MTL_WRITE_MASK_ALL, 1, 0);
+    nvmtl_g2_runtime_capture_set_pipeline(r->cap, &pd, vs_ll, mt_ll);
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, 0u, T_VBO_VA, T_VBO_VA_A, T_NATIVE_VB, 4096ull, 0ull, 0u);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r->cap, 0u, T_FBO_VA, T_FBO_VA_A, T_NATIVE_FB, 256ull, 0ull);
+    const nvmtl_g2_viewport_t vp = { 0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f };
+    const nvmtl_g2_scissor_t sc = { 0u, 0u, 128u, 128u };
+    nvmtl_g2_runtime_capture_set_viewport(r->cap, &vp);
+    nvmtl_g2_runtime_capture_set_scissor(r->cap, &sc);
+    nvmtl_g2_runtime_capture_set_cull_mode(r->cap, NVMTL_G2_MTL_CULL_NONE);
+    nvmtl_g2_runtime_capture_set_front_facing_winding(r->cap, NVMTL_G2_MTL_WINDING_CCW);
+    nvmtl_g2_runtime_capture_set_frag_texture(r->cap, 0u, &t0);
+    nvmtl_g2_runtime_capture_set_frag_texture(r->cap, 1u, &t1);
+    nvmtl_g2_runtime_capture_set_frag_sampler(r->cap, 0u, &s0);
+    nvmtl_g2_runtime_capture_set_frag_sampler(r->cap, 1u, &s1);
+    for (uint32_t d = 0u; d < 2u; d++) {
+        const uint64_t off = W15B_XF_BASE_OFF + (uint64_t)d * W15B_XF_STRIDE;
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, 1u, T_VBO_VA + off, T_VBO_VA_A + off,
+                                                   W15B_NATIVE_XF, 256ull, 0ull, 0u);
+        w15b_record_tri_draw(r->cap, 6u);
+    }
+    nvmtl_g2_runtime_capture_end(r->cap);
+    rig_fill_io(r);
+    r->io.aux_va = T_AUX_VA; r->io.aux_cpu_buf = aux; r->io.aux_cap = 4096u;
+    r->io.set0_va = T_SET0_VA; r->io.set0_cpu_buf = set0; r->io.set0_cap = 256u;
+    return 0;
+}
+
+/* mini3d real-app scene (realapp_vs + ui_color_fs): Depth32Float LOAD_CLEAR clearDepth=1.0, LessEqual +
+ * depth write, per-draw cull Back/Front + CW/CCW winding, clip mode, 4 draws. */
+static int w15c_build_mini3d_scene(test_rig *r, const char *vs_ll, const char *fs_ll, uint8_t *aux)
+{
+    w15b_rig_scene_begin(r, 128u, 128u, 1, 1.0f);
+    if (!r->cap) return -1;
+    nvmtl_g2_runtime_pipeline pd;
+    w15b_realapp_pipe(&pd, NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM, NVMTL_G1_MTL_WRITE_MASK_ALL, 0, 0);
+    nvmtl_g2_runtime_capture_set_pipeline(r->cap, &pd, vs_ll, fs_ll);
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, 0u, T_VBO_VA, T_VBO_VA_A, T_NATIVE_VB, 4096ull, 0ull, 0u);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r->cap, 0u, T_FBO_VA, T_FBO_VA_A, T_NATIVE_FB, 256ull, 0ull);
+    nvmtl_g2_runtime_depth_stencil ds;
+    memset(&ds, 0, sizeof ds);
+    ds.depth_compare_function = NVMTL_G2_MTL_CMP_LEQUAL;
+    ds.depth_write_enable = 1u;
+    ds.front_compare = NVMTL_G2_MTL_CMP_ALWAYS;
+    ds.back_compare = NVMTL_G2_MTL_CMP_ALWAYS;
+    ds.front_read_mask = 0xFFu; ds.front_write_mask = 0xFFu;
+    ds.back_read_mask = 0xFFu; ds.back_write_mask = 0xFFu;
+    nvmtl_g2_runtime_capture_set_depth_stencil(r->cap, &ds);
+    nvmtl_g2_runtime_capture_set_depth_clip_mode(r->cap, NVMTL_G2_MTL_CLIP_CLIP);
+    const nvmtl_g2_viewport_t vp = { 0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f };
+    const nvmtl_g2_scissor_t sc = { 0u, 0u, 128u, 128u };
+    nvmtl_g2_runtime_capture_set_viewport(r->cap, &vp);
+    nvmtl_g2_runtime_capture_set_scissor(r->cap, &sc);
+    const uint32_t cull[4] = { NVMTL_G2_MTL_CULL_BACK, NVMTL_G2_MTL_CULL_BACK,
+                               NVMTL_G2_MTL_CULL_FRONT, NVMTL_G2_MTL_CULL_BACK };
+    const uint32_t wind[4] = { NVMTL_G2_MTL_WINDING_CCW, NVMTL_G2_MTL_WINDING_CCW,
+                               NVMTL_G2_MTL_WINDING_CW, NVMTL_G2_MTL_WINDING_CW };
+    for (uint32_t k = 0u; k < 4u; k++) {
+        nvmtl_g2_runtime_capture_set_cull_mode(r->cap, cull[k]);
+        nvmtl_g2_runtime_capture_set_front_facing_winding(r->cap, wind[k]);
+        const uint64_t off = W15B_XF_BASE_OFF + (uint64_t)k * W15B_XF_STRIDE;
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, 1u, T_VBO_VA + off, T_VBO_VA_A + off,
+                                                   W15B_NATIVE_XF, 256ull, 0ull, 0u);
+        w15b_record_tri_draw(r->cap, 6u);
+    }
+    nvmtl_g2_runtime_capture_end(r->cap);
+    rig_fill_io(r);
+    r->io.aux_va = T_AUX_VA; r->io.aux_cpu_buf = aux; r->io.aux_cap = 4096u;
+    return 0;
+}
+
+/* First CONTEXT_CONTROL after offset 0: the pass preamble that follows the G0 color-clear prefix. */
+static size_t w15c_find_second_context_control(const uint32_t *ib, size_t ndw)
+{
+    size_t pos = 0u;
+    int seen = 0;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (payload > ndw - pos - 1u) return ndw;
+        if (op == NVMTL_GFX11_PKT3_CONTEXT_CONTROL) {
+            if (seen) return pos;
+            seen = 1;
+        }
+        pos += 1u + (size_t)payload;
+    }
+    return ndw;
+}
+
+/* First PS user data write in the IB (the G0 color-clear draw's RGBA clear color in SPI_SHADER_USER_DATA_PS_0..3). */
+static int w15c_find_clear_color_ps_ud(const uint32_t *ib, size_t ndw, uint32_t out[4])
+{
+    size_t pos = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (payload > ndw - pos - 1u) return -1;
+        if (op == NVMTL_GFX11_PKT3_SET_SH_REG && payload >= 5u) {
+            const uint32_t base = NVMTL_GFX11_SH_REG_BASE + ((ib[pos + 1u] & 0xFFFFu) << 2);
+            if (base == NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 && payload - 1u == 4u) {
+                for (uint32_t i = 0u; i < 4u; i++) out[i] = ib[pos + 2u + i];
+                return 0;
+            }
+        }
+        pos += 1u + (size_t)payload;
+    }
+    return -1;
+}
+
+static void test_wave15c_realapp_color_clear_real_register_shader(void)
+{
+    const char *dylib = getenv("NVMTL_G2_TEST_DYLIB");
+    if (!dylib || !dylib[0] || access(dylib, R_OK) != 0) {
+        printf("W15C_COLOR_CLEAR_REAL_REGISTER_SHADER: skipped (set NVMTL_G2_TEST_DYLIB to a Graphics ABI v2 dylib)\n");
+        return;
+    }
+    const int pass_before = g_pass;
+    const int fail_before = g_fail;
+
+    g2_test_env env_g2, env_gfx, env_dylib, env_cache;
+    g2_test_env_save(&env_g2, NVMTL_G2_ENV_AIR_NIR);
+    g2_test_env_save(&env_gfx, "NVMTL_AIR_GRAPHICS_COMPILER");
+    g2_test_env_save(&env_dylib, "NVMTL_AIR_NIR_DYLIB");
+    g2_test_env_save(&env_cache, "NVMTL_AIR_NIR_CACHE");
+    setenv(NVMTL_G2_ENV_AIR_NIR, "1", 1);
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+    setenv("NVMTL_AIR_NIR_DYLIB", dylib, 1);
+    setenv("NVMTL_AIR_NIR_CACHE", "0", 1);
+    nvmtl_air_nir_loader_reset();
+
+    char *vs_ll = g2_test_read_text("tests/fixtures/stage3_air/wave15b_realapp_vs.ll");
+    char *fs_ll = g2_test_read_text("tests/fixtures/stage3_air/wave15b_realapp_fs_tint.ll");
+    char *mt_ll = g2_test_read_text("tests/fixtures/stage3_air/wave15_ps_multitex.ll");
+    if (!vs_ll || !fs_ll || !mt_ll) {
+        printf("W15C_COLOR_CLEAR_REAL_REGISTER_SHADER: skipped (fixtures not found relative to cwd)\n");
+        free(vs_ll); free(fs_ll); free(mt_ll);
+        nvmtl_air_nir_loader_reset();
+        g2_test_env_restore(&env_cache);
+        g2_test_env_restore(&env_dylib);
+        g2_test_env_restore(&env_gfx);
+        g2_test_env_restore(&env_g2);
+        return;
+    }
+
+    /* The checked-in G2 clear reference shaders: s_endpgm + 5x s_code_end (0xBF9F0000) padding. */
+    nvmtl_gfx11_ref_shader vs_ref, ps_ref;
+    nvmtl_gfx11_get_ref_fullscreen_ngg_vs(&vs_ref);
+    nvmtl_gfx11_get_ref_solid_ps(&ps_ref);
+    CHECK(vs_ref.ndw == 34u && vs_ref.dwords[28] == NVMTL_GFX11_S_ENDPGM &&
+          vs_ref.dwords[33] == NVMTL_GFX11_S_CODE_END,
+          "W15C: ref clear NGG-VS is 34 dw with s_endpgm at 28 + 5x s_code_end pad");
+    CHECK(ps_ref.ndw == 12u && ps_ref.dwords[6] == NVMTL_GFX11_S_ENDPGM &&
+          ps_ref.dwords[11] == NVMTL_GFX11_S_CODE_END,
+          "W15C: ref clear solid PS is 12 dw with s_endpgm at 6 + 5x s_code_end pad");
+
+    w15c_bo_mock hm;
+    w15c_mock_init(&hm);
+    nvmtl_pm4_transport tr;
+    memset(&tr, 0, sizeof tr);
+    tr.bo_alloc = w15c_bo_alloc_cb; tr.bo_free = w15c_bo_free_cb; tr.ctx_create = w15c_ctx_create_cb;
+    tr.submit_ib = w15c_transport_submit_cb; tr.wait_seq = w15c_transport_wait_cb; tr.ctx = &hm;
+    const nvmtl_native_async_maps maps = { w15c_alloc_window, w15c_cpu_map_cb, &hm };
+    nvmtl_native_async *rt = NULL;
+    CHECK(nvmtl_native_async_open(&rt, tr, maps, W15C_ASYNC_LOW_BASE, W15C_ASYNC_LOW_LAST,
+                                  W15C_ASYNC_HIGH_BASE, W15C_ASYNC_HIGH_LAST, 1000000000ull) == 0 && rt != NULL,
+          "W15C: real nvmtl_native_async runtime opens over host-mock transport");
+
+    uint8_t *aux = (uint8_t *)calloc(4096u, 1u);
+    CHECK(aux != NULL, "W15C: aux staging buffer allocated");
+
+    static const char *const scene_names[5] = {
+        "ui_premul_stack", "ui_straight_alpha", "ui_additive_glow", "multitex_quad", "mini3d_transformed"
+    };
+    static const uint32_t scene_draws[5] = { 5u, 2u, 2u, 2u, 4u };
+    static const float scene_clear_alpha[5] = { 0.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+    static const uint32_t scene_reg_calls[5] = { 6u, 4u, 4u, 4u, 4u };
+
+    uint64_t clear_vs_va = 0ull, clear_ps_va = 0ull;
+    uint32_t total_draws = 0u, total_reg_calls = 0u, cues = 0u;
+    int hook_calls = 0;
+
+    if (rt && aux) {
+        nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+        for (int scene = 0; scene < 5; scene++) {
+            test_rig r;
+            memset(&r, 0, sizeof r);
+            uint8_t set0[256];
+            memset(set0, 0, sizeof set0);
+            int built = -1;
+            if (scene == 0) built = w15b_build_premul_scene(&r, vs_ll, fs_ll, 0u, 1, 0, aux);
+            else if (scene == 1) built = w15b_build_blend_scene(&r, vs_ll, fs_ll,
+                NVMTL_G2_MTL_BLEND_SOURCE_ALPHA, NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA,
+                NVMTL_G2_MTL_BLEND_ONE, NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA, 0, aux);
+            else if (scene == 2) built = w15b_build_blend_scene(&r, vs_ll, fs_ll,
+                NVMTL_G2_MTL_BLEND_ONE, NVMTL_G2_MTL_BLEND_ONE,
+                NVMTL_G2_MTL_BLEND_ONE, NVMTL_G2_MTL_BLEND_ONE, 1, aux);
+            else if (scene == 3) built = w15c_build_multitex_scene(&r, vs_ll, mt_ll, aux, set0);
+            else built = w15c_build_mini3d_scene(&r, vs_ll, fs_ll, aux);
+            CHECK(built == 0 && r.cap != NULL, "W15C: real-app scene capture builds");
+            if (built != 0 || !r.cap) { rig_destroy(&r); continue; }
+
+            w15c_async_ctx c;
+            memset(&c, 0, sizeof c);
+            c.rt = rt;
+            c.m = &r.m;
+            w15c_install_real_io(&r, &c);
+            nvmtl_g2_runtime_stats_reset();
+            hook_calls = 0;
+            const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+            if (rc != 0)
+                fprintf(stderr, "W15C %s encode failed: %s\n", scene_names[scene], nvmtl_g2_runtime_last_error());
+            CHECK(rc == 0 && r.m.submit_calls == 1 && hook_calls == 0,
+                  "W15C: MTLLoadActionClear real-app scene encodes+submits with real register_shader + real dylib");
+            CHECK(r.res.clear_emitted == 1u && r.res.draws_emitted == scene_draws[scene],
+                  "W15C: clear_emitted=1 and exact real-app draw count");
+            CHECK(r.res.ib_dwords == r.m.last_ib_dwords &&
+                  r.res.ib_dwords <= NVMTL_NATIVE_ASYNC_IB_DWORDS &&
+                  r.m.last_tail0 == NVMTL_PM4_VERIFIED_CLEAR_NOP &&
+                  r.m.last_tail1 == NVMTL_PM4_VERIFIED_CLEAR_NOP,
+                  "W15C: combined clear+G2 IB fits NVMTL_NATIVE_ASYNC_IB_DWORDS with verified tail NOPs");
+            CHECK(c.submit_failures == 0 && c.wait_failures == 0 && hm.submit_count == (uint64_t)(scene + 1),
+                  "W15C: nvmtl_native_async_submit_raw_ib_ip accepted the IP_GFX IB (no refusals)");
+            nvmtl_g2_runtime_stats rst;
+            nvmtl_g2_runtime_stats_get(&rst);
+            CHECK(rst.g2_submits == 1ull && rst.g2_fallbacks == 0ull && rst.g2_clear_passes == 1ull &&
+                  rst.g2_air_nir_hits >= 2ull && rst.g2_air_nir_fallbacks == 0ull,
+                  "W15C: G2 telemetry counts one clear pass, zero fallbacks and real-dylib AIR hits");
+
+            total_draws += r.res.draws_emitted;
+            total_reg_calls += c.n_reg_calls;
+            CHECK(c.n_reg_calls == scene_reg_calls[scene],
+                  "W15C: expected number of register_isa calls (compiled shaders + 2 clear ref shaders)");
+
+            /* The last two registrations of every pass are the G0 reference clear VS (34 dw) and PS (12 dw). */
+            if (c.n_reg_calls >= 2u) {
+                const uint32_t n = c.n_reg_calls;
+                const uint64_t vs_va = c.reg_va[n - 2u], ps_va = c.reg_va[n - 1u];
+                CHECK(c.reg_dwords[n - 2u] == 34u && c.reg_dwords[n - 1u] == 12u,
+                      "W15C: clear prefix registers ref NGG-VS (34 dw) then ref solid PS (12 dw)");
+                CHECK((vs_va & (NVMTL_GFX11_ISA_ALIGN - 1u)) == 0ull &&
+                      (ps_va & (NVMTL_GFX11_ISA_ALIGN - 1u)) == 0ull &&
+                      vs_va != 0ull && ps_va != 0ull && vs_va != ps_va,
+                      "W15C: clear ref shader VAs are distinct, non-zero and 256B aligned");
+                if (clear_vs_va == 0ull) { clear_vs_va = vs_va; clear_ps_va = ps_va; }
+                CHECK(vs_va == clear_vs_va && ps_va == clear_ps_va,
+                      "W15C: content-addressed shader pool reuses the same clear ref VAs across scenes");
+                uint64_t sz = 0;
+                const uint8_t *bvs = w15c_mock_bytes_at(&hm, vs_va, &sz);
+                CHECK(bvs != NULL && sz >= 34ull * 4ull &&
+                      memcmp(bvs, vs_ref.dwords, 34u * 4u) == 0,
+                      "W15C: VMID-B BO holds the FULL 34-dw ref VS incl. 5x s_code_end padding (untruncated)");
+                const uint8_t *bps = w15c_mock_bytes_at(&hm, ps_va, &sz);
+                CHECK(bps != NULL && sz >= 12ull * 4ull &&
+                      memcmp(bps, ps_ref.dwords, 12u * 4u) == 0,
+                      "W15C: VMID-B BO holds the FULL 12-dw ref PS incl. 5x s_code_end padding (untruncated)");
+            }
+
+            /* Combined IB: clear prefix draw (3-vertex fullscreen tri) + exact scene draws. */
+            CHECK(r.m.last_ib != NULL &&
+                  test_ib_count_op(r.m.last_ib, r.m.last_ib_dwords, NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) ==
+                      scene_draws[scene] + 1u,
+                  "W15C: IB carries one G0 clear draw plus the exact G2 scene draws");
+            const size_t pass_start = r.m.last_ib ? w15c_find_second_context_control(r.m.last_ib, r.m.last_ib_dwords - 2u)
+                                                  : 0u;
+            CHECK(r.m.last_ib != NULL && r.m.last_ib[0] == NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_CONTEXT_CONTROL, 2u) &&
+                  pass_start > 0u && pass_start < r.m.last_ib_dwords - 2u,
+                  "W15C: combined IB is clear prefix (CONTEXT_CONTROL at 0) followed by a self-contained G2 pass");
+            if (pass_start > 0u && pass_start < r.m.last_ib_dwords - 2u && r.m.last_ib) {
+                nvmtl_gfx11_validate_info pinfo;
+                memset(&pinfo, 0, sizeof pinfo);
+                CHECK(nvmtl_pm4_gfx11_render_validate_ib(r.m.last_ib, pass_start, &pinfo) == NVMTL_GFX11_RENDER_OK &&
+                      pinfo.draw_count == 1u,
+                      "W15C: clear prefix slice passes nvmtl_pm4_gfx11_render_validate_ib (1 draw)");
+                nvmtl_g2_validate_info_t ginfo;
+                memset(&ginfo, 0, sizeof ginfo);
+                const size_t pass_ndw = (r.m.last_ib_dwords - 2u) - pass_start;
+                CHECK(nvmtl_g2_validate_ib_ex(r.m.last_ib + pass_start, pass_ndw, 0, 1, &ginfo) == NVMTL_G2_OK &&
+                      ginfo.draw_auto_count == scene_draws[scene],
+                      "W15C: G2 pass slice passes the core G2 validator (exact scene draws)");
+                /* Clear color reaches the G0 solid PS user SGPRs in RGBA order. */
+                uint32_t ps_ud[4] = { 0u, 0u, 0u, 0u };
+                CHECK(w15c_find_clear_color_ps_ud(r.m.last_ib, pass_start, ps_ud) == 0 &&
+                      ps_ud[0] == g2_test_f32_bits(0.1f) && ps_ud[1] == g2_test_f32_bits(0.1f) &&
+                      ps_ud[2] == g2_test_f32_bits(0.1f) && ps_ud[3] == g2_test_f32_bits(scene_clear_alpha[scene]),
+                      "W15C: clear prefix PS user data carries the exact clear RGBA color");
+            }
+            /* Metal viewport Y convention in the emitted G2 pass: PA_CL_VPORT_YSCALE = -half_h (-64 for 128). */
+            uint32_t yv = 0u;
+            CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u,
+                                   NVMTL_R_028444_PA_CL_VPORT_YSCALE, &yv) == 0 &&
+                  yv == g2_test_f32_bits(-64.0f),
+                  "W15C: G2 pass emits PA_CL_VPORT_YSCALE = -64 (Metal clip +Y maps to viewport top)");
+
+            printf("W15C scene=%s clear=1 draws=%u ib_dwords=%u reg_calls=%u ref_vs_va=0x%llx ref_ps_va=0x%llx\n",
+                   scene_names[scene], r.res.draws_emitted, r.res.ib_dwords, c.n_reg_calls,
+                   (unsigned long long)clear_vs_va, (unsigned long long)clear_ps_va);
+            rig_destroy(&r);
+            cues++;
+        }
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    }
+
+    CHECK(cues == 5u, "W15C: all 5 real-app scenes produced a validated combined clear+G2 IB");
+    CHECK(total_draws == 15u, "W15C: 5+2+2+2+4 = 15 G2 draws encoded across the 5 real-app scenes");
+    if (rt) {
+        /* 5 distinct ISAs: ref clear VS, ref clear PS, realapp_vs, ui_color_fs, multitex_fs. */
+        nvmtl_native_async_stats st;
+        nvmtl_native_async_stats_get(rt, &st);
+        CHECK(st.shaders_registered == 5u,
+              "W15C: shader pool holds exactly 5 distinct VMID-B ISAs (2 ref clear + 3 real-app shaders)");
+        CHECK(st.shader_reuse_hits == (uint64_t)(total_reg_calls - 5u),
+              "W15C: every repeated shader registration is served from the content-addressed pool");
+        CHECK(total_reg_calls == 22u, "W15C: 22 register_isa calls total (refs + compiled shaders x scenes)");
+        nvmtl_native_async_close(rt);
+        rt = NULL;
+    }
+    CHECK(hm.live_bos == 0u, "W15C: closing the real async runtime frees every VMID-B shader/IB BO");
+    w15c_mock_destroy(&hm);
+    free(aux);
+    free(vs_ll); free(fs_ll); free(mt_ll);
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    nvmtl_air_nir_loader_reset();
+    g2_test_env_restore(&env_cache);
+    g2_test_env_restore(&env_dylib);
+    g2_test_env_restore(&env_gfx);
+    g2_test_env_restore(&env_g2);
+
+    printf("W15C_COLOR_CLEAR_REAL_REGISTER_SHADER checks=%d failed=%d\n", g_pass - pass_before, g_fail - fail_before);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -6989,6 +7580,7 @@ int main(void)
     test_wave15_multipass_real_dylib_bridge();
     test_wave15b_gfx_binding_parser();
     test_wave15b_realapp_real_dylib_bridge();
+    test_wave15c_realapp_color_clear_real_register_shader();
     test_success_nonindexed_triangle();
     test_indexed_draws();
     test_multi_draw();

@@ -631,6 +631,14 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="W15-NM2 G2 real-app dynamic raster states, full Metal blend matrix, multi-texture/sampler Set-0, real-dylib bridge & offline real-app probe",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave15c-g2-color-clear-isa-realapp-audit",
+            group="native-metal",
+            extra_groups=("render",),
+            command=("make", "-j1", "test-wave15c"),
+            description="W15C (Item 264) nvmtl_native_async_register_shader accepts GFX11 s_endpgm+5x s_code_end prefetch padding (full ISA uploaded); real register_shader + real dylib + MTLLoadActionClear over all 5 real-app scenes; Metal viewport YSCALE=-h/2 orientation audit",
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
