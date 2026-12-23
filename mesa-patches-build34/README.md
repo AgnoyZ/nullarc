@@ -50,6 +50,33 @@ make test-build34-bo-handle-dup-before  # unpatched order: reproduces the dup an
 python3 -B tests/test_build34_bo_handle_dup_patch.py --mesa-source /path/to/mesa  # git apply --check, fwd and -R
 ```
 
+Patch 0010 retires the legacy Navi48 ABI 1.10 `reserved[3..7]` per-session VRAM
+budget clamp in `src/amd/common/darwin/ac_darwin_budget.h` and
+`ac_darwin_drm.c`. NullArc Phoenix shares the same 192-byte info block
+(`PhxNativeABI.h:364-376`) but sets `reserved[3] = PHXN_SURF_SHARE_VERSION /
+PHXN_VCN_ABI` (1 when `debug.phx_surfshare` or `debug.phx_vcn_vt` is on) and
+`reserved[4..7]` to per-context recovery telemetry (`0` on a healthy context).
+The old decode read bit 0 of `reserved[3]` as `N48N_BUDGET_VALID` with cap and
+avail from telemetry, clamping `vram.total_heap_size` and
+`cpu_accessible_vram.total_heap_size` to **0** and shrinking a post-login
+client's APU `DEVICE_LOCAL` heap from `4565.33 MiB` to `1365.33 MiB` (`-70%`)
+while reporting telemetry as `AMDGPU_INFO_VRAM_USAGE`. Because `reserved[3]`
+bit 0 is indistinguishable between the two ABIs, the legacy budget channel is
+retired: `acd_budget_valid()` is always false, `acd_apply_budget()` is a no-op,
+and `acd_info_memory()` reports the kernel's real `vram_vis_total +
+vram_hi_total` and `vram_total - vram_free`. Patch 0009 and 0010 touch
+disjoint regions of `ac_darwin_drm.c` and apply sequentially in either order.
+It is userspace-only: no kernel ABI or `kKextBuild` change. Reproduce and
+verify offline (a Mesa checkout is optional; the C harness runs under
+ASan/UBSan in both modes):
+
+```sh
+python3 -B tests/test_item268_radv_vram_clamp_patch.py  # standalone patch + before/after C harness
+python3 -B tests/test_item268_radv_vram_clamp_patch.py --mesa-source /path/to/mesa  # + 0009/0010 apply both ways
+```
+
+See [Item 268 provenance, dry-run build and staging recipe](../docs/ITEM268-RADV-VRAM-CLAMP-AND-DUP-HANDLE.md).
+
 `0001-radv-original34-immutable-ib-tail.patch` modifies exactly three MIT Mesa
 Darwin transport files. The input hashes and the 30-file build/test dependency
 closure are pinned by `tools/upstream34_layout/radv_ib_tail_sources.json`.
