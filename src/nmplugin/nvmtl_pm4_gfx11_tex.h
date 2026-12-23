@@ -67,11 +67,14 @@ extern "C" {
 /* GFX11 image format encodings (amdgfxregs.h V_008F0C_GFX11_FORMAT_*). */
 #define NVMTL_GFX11_IMG_FMT_8_UNORM             1u
 #define NVMTL_GFX11_IMG_FMT_8_UINT              5u
+#define NVMTL_GFX11_IMG_FMT_16_UNORM            7u
 #define NVMTL_GFX11_IMG_FMT_16_FLOAT            13u
 #define NVMTL_GFX11_IMG_FMT_8_8_UNORM           14u
 #define NVMTL_GFX11_IMG_FMT_32_UINT             20u
 #define NVMTL_GFX11_IMG_FMT_32_SINT             21u
 #define NVMTL_GFX11_IMG_FMT_32_FLOAT            22u
+#define NVMTL_GFX11_IMG_FMT_16_16_FLOAT         29u
+#define NVMTL_GFX11_IMG_FMT_2_10_10_10_UNORM    36u
 #define NVMTL_GFX11_IMG_FMT_8_8_8_8_UNORM       42u
 #define NVMTL_GFX11_IMG_FMT_16_16_16_16_FLOAT   57u
 #define NVMTL_GFX11_IMG_FMT_32_32_32_32_FLOAT   63u
@@ -124,6 +127,11 @@ typedef enum {
     NVMTL_GFX11_TEX_FMT_BGRA8_SRGB,
     NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT,
     NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT,
+    /* Wave 16 W16-NM2: additional sampled / depth-compare image formats. */
+    NVMTL_GFX11_TEX_FMT_RG16_FLOAT,
+    NVMTL_GFX11_TEX_FMT_BGR10A2_UNORM,
+    NVMTL_GFX11_TEX_FMT_D32_FLOAT,
+    NVMTL_GFX11_TEX_FMT_D16_UNORM,
     NVMTL_GFX11_TEX_FMT_COUNT
 } nvmtl_gfx11_tex_format;
 
@@ -334,10 +342,13 @@ typedef struct {
     uint32_t mip_filter;         /* nvmtl_gfx11_sampler_mip_filter */
     uint32_t border_color;       /* nvmtl_gfx11_border_color (0..2); custom (3) refused */
     int      unnormalized_coords;/* 0 or 1 */
-    int      compare_enable;     /* must be 0 (comparison samplers refused fail-closed) */
+    int      compare_enable;     /* Wave 16: 1 enables depth comparison (depth_compare_func 1..7) */
     uint32_t max_anisotropy;     /* 0 or 1 (anisotropy > 1 refused fail-closed) */
     float    min_lod;            /* finite; clamped to [0, 15] -> 4.8 unsigned fixed */
     float    max_lod;            /* finite, >= min_lod; clamped to [0, 15] -> 4.8 unsigned fixed */
+    /* Wave 16 W16-NM2: GFX11 V_008F30_SQ_TEX_DEPTH_COMPARE_* (0=NEVER disabled, 1..7 = Less..Always).
+     * Must be 0 when compare_enable == 0; must be 1..7 when compare_enable != 0. */
+    uint32_t depth_compare_func;
 } nvmtl_gfx11_sampler_desc;
 
 /* Build a 4-dword GFX11 S# (`SQ_IMG_SAMP_WORD0..3`) matching `ac_build_sampler_descriptor(GFX11, ...)`.
