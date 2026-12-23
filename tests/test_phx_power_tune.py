@@ -202,18 +202,23 @@ class SyntaxTest(unittest.TestCase):
             line = line.split('#')[0].strip()
             if line:
                 key, value = line.split('=')
-                config[key] = int(value)
+                # Item 267: DYTC_BOOT_MODE is the one string key; keep/off/0/unset are the same no-op default.
+                config[key] = value if key == 'DYTC_BOOT_MODE' else int(value)
         script = (KIT / 'phx-power-tune.sh').read_text()
         for key, value in config.items():
             with self.subTest(key=key):
-                self.assertRegex(script, r'(?m)^' + key + '=' + str(value) + r'$')
+                if key == 'DYTC_BOOT_MODE':
+                    self.assertIn(value, ('', 'keep', 'off', '0'))
+                    self.assertRegex(script, r'(?m)^DYTC_BOOT_MODE=""$')
+                else:
+                    self.assertRegex(script, r'(?m)^' + key + '=' + str(value) + r'$')
         self.assertEqual(sorted(config), sorted([
             'PM_CG', 'PM_MODE', 'PM_GFX_MIN', 'PM_GFX_MAX', 'CPPC_ENABLE', 'CPPC_BOOST', 'CPPC_MIN',
             'CPPC_MAX', 'CPPC_EPP', 'PHX_SDMA_UNHALT', 'PHX_GFXOFF', 'PMF_WATCH', 'PMF_POLL_S',
             'PMF_STAPM_FLOOR_W', 'PMF_LOAD_MIN_MW', 'PMF_THERM_CEIL_C', 'PMF_AC_LIMIT_MW',
             'PMF_BATT_LIMIT_MW', 'CPPC_BATT_MAX', 'PMF_BACKOFF_CPPC_MAX', 'PMF_HEAL_COOLDOWN_S',
             'PMF_BACKOFF_S', 'PMF_WRITE_GAP_S', 'PMF_RECOVER_W', 'PMF_BACKOFF_W',
-            'PMF_ANOMALY_STREAK']))
+            'PMF_ANOMALY_STREAK', 'DYTC_BOOT_MODE']))
 
 
 class TuneTest(unittest.TestCase):

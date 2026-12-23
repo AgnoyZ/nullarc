@@ -163,6 +163,7 @@ New config keys (all validated, out-of-range values warn and keep defaults):
 | `PMF_RECOVER_W` | `40` | `stapm_cur >= 40 W` restores AC CPPC ceiling and leaves backoff |
 | `PMF_BACKOFF_W` | `25` | after 3 heals with `stapm_cur < 25 W` enter backoff |
 | `PMF_ANOMALY_STREAK` | `2` | consecutive loaded anomaly samples required before a heal |
+| `DYTC_BOOT_MODE` | `keep` | Item 267 opt-in one-shot boot DYTC mode: `keep`/`off`/`0`/unset = no write, `duap`/`1` → `debug.phx_pmf_dytc_reassert=1`, `dupf`/`2` → `=2`, `dubt`/`3` → `=3`; invalid values warn and skip |
 
 Legacy Item 245 keys are accepted silently: `PMF_CONFIRM_SAMPLES` → `PMF_ANOMALY_STREAK`,
 `PMF_FALLBACK_CPPC_MAX` → `PMF_BACKOFF_CPPC_MAX`, and `PMF_HEAL_INTERVAL_S` only when longer than
@@ -196,6 +197,12 @@ Watch behavior:
   with an error for that reason.
 - **Kill switch:** `/Users/Shared/gpu/phxpm-off` (checked every poll) exits cleanly; `PMF_WATCH=0`
   disables the watch loop entirely. `--dry-run` never enters the loop.
+- **Boot DYTC mode (Item 267):** `DYTC_BOOT_MODE` is applied once in the boot one-shot path, after
+  the v2 gate and fault checks and only when `debug.phx_pmf_supported=1` and
+  `debug.phx_pmf_disarmed=0`. It writes only `debug.phx_pmf_dytc_reassert` (`1`/`2`/`3`), logs one
+  post-apply `dytc_status`/`dytc_mode` read, and never writes `debug.phx_pmf_alib_mw`. The `--watch`
+  loop never issues this write while `PMF_WATCH_WRITE=0` (default) and never reads
+  `debug.phx_pmf_dytc_status`.
 
 ## 4. Rollback switches
 
