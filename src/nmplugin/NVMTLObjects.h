@@ -74,6 +74,10 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   uint64_t _viewGen;        /* root _iGen this view's handles were built against (views/aliases only) */
   NSMutableArray *_retiredBackings;   /* NVMTLRetiredBacking objects freed when this root dies (zero UAF for in-flight CBs) */
   uint64_t _retiredBytes;   /* sum of retired backing bytes pinned until this texture dies (keep byte accounting) */
+  /* Item 265 P2: in-place upgrade churn telemetry — how recently this root was upgraded and how many upgrades
+   * happened inside the 1 s churn window (the 13:02 surface 61 did three in 71 ms). Diagnostic only. */
+  uint64_t _lastUpgradeNs;
+  uint32_t _rapidUpgrades;
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
   BOOL _hostCopy; size_t _hostRow;     // or a private image the GPU copies to and from those pages (_hostBuf, rows _hostRow apart)

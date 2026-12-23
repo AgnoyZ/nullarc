@@ -620,6 +620,11 @@ K2_JUSTIFIED = {
     "_IOLockSleepDeadline_darwin14": "phx_os_mutex_sleep with a timeout -- IOKit/IOLocks.h IOLockSleepDeadline",
     # phx_os_log: one bounded formatting of the caller's variadic arguments. libkern/libkern.h.
     "_vsnprintf":                    "phx_os_log formats into a 192-byte stack buffer -- libkern/libkern.h vsnprintf",
+    # Item 265 P1: phx_os_log also mirrors every line to the unified log through the public <os/log.h> kext KPI
+    # (OS_LOG_DEFAULT + the _os_log_internal varargs entry). The live kext only called IOLog, which is not
+    # persisted on this machine; the kernel collection exports both symbols (verified by K5).
+    "_os_log_default":               "phx_os_log unified-log mirror -- <os/log.h> KPI",
+    "_os_log_internal":              "phx_os_log unified-log mirror -- <os/log.h> KPI",
 }
 
 def self_test():

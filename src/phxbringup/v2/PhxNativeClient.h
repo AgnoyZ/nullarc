@@ -88,7 +88,10 @@ private:
     // generation the ticket carries), so a client cannot arm a made-up sequence or a CPU-simulated completion.
     void     noteTicket(uint64_t seq, uint32_t generation);
     bool     recentTicket(uint64_t seq, uint32_t *generationOut) const;
-    static constexpr uint32_t kRecentTickets = 8;
+    // Item 265: the per-connection ticket ring remembers (seq, generation) so doWaitSeq can answer a lost
+    // generation's ticket honestly (kIOReturnAborted) instead of reading the restarted fence as completion.
+    // 64 entries: the scheduler's lost history spans several resets and a wait may follow many submits.
+    static constexpr uint32_t kRecentTickets = 64;
     uint64_t recentSeq_[kRecentTickets] = {};
     uint32_t recentGen_[kRecentTickets] = {};
     uint32_t recentPos_ = 0;

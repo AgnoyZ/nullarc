@@ -12,8 +12,9 @@
 //        + 1 phx_pm_gfx_min + 7 PM power-limit/STAPM + 5 SMU13 throttler diagnostics = 139 rows.
 //      The table-size literals and all seven PM power-limit/STAPM names are cross-checked against
 //      PhxBringupService.cpp so the mirror cannot silently drift.
-//   4. Through the simulator backend, all 9 registration calls return 0 and the count reaches 139 with zero
-//      dropped tables; a fresh context still accepts the 117 remaining slots and refuses the 118th whole.
+//   4. Through the simulator backend, all 12 registration calls return 0 and the count reaches 172 (Item 265 adds
+//      33 read-only hang/reset/device-lost rows in three tables: 12 + 12 + 9) with zero dropped tables; a fresh
+//      context still accepts the 84 remaining slots and refuses the 85th whole.
 //   5. kKextBuild stays 36.
 #include "os_sim_harness.h"
 #include "PhxV2Tables.h"
@@ -44,16 +45,20 @@ static constexpr uint32_t kGfxoffOids    = 16;
 static constexpr uint32_t kPmGfxMinOids  = 1;
 static constexpr uint32_t kPmPowerLimit  = 7;
 static constexpr uint32_t kPmThrottlerDiag = 5;   // Wave 9A: SMU13 ThrottlerStatus diagnostics
+static constexpr uint32_t kHangTelemetry1 = 12;   // Item 265 P1: first-fault rows 1 (ids/seq/fence)
+static constexpr uint32_t kHangTelemetry2 = 12;   // Item 265 P1: first-fault rows 2 (regs + reset liveness)
+static constexpr uint32_t kHangTelemetry3 = 9;    // Item 265 P1: reset outcome + device-lost rows
+static constexpr uint32_t kHangTelemetry  = kHangTelemetry1 + kHangTelemetry2 + kHangTelemetry3;   // 33
 static constexpr uint32_t kTotalOidRows  =
     kBaseOids + kGateOids + kPowerNotify + kVcnOids + kVcnGpuVmOids + kGfxoffOids + kPmGfxMinOids +
-    kPmPowerLimit + kPmThrottlerDiag;
-static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 117
+    kPmPowerLimit + kPmThrottlerDiag + kHangTelemetry;
+static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 84
 
 static_assert(kBaseOids == 71, "base sysctl table is 71 rows");
-static_assert(kTotalOidRows == 139, "KI-11 live demand 129; +5 Wave 8B wait-timeout; +5 Wave 9A throttler diag = 139");
+static_assert(kTotalOidRows == 172, "139 + 33 Item 265 hang/reset/device-lost rows = 172");
 static_assert(kTotalOidRows <= kMaxSysctlOids, "all PhxBringup v2 tables fit in kMaxSysctlOids");
 static_assert(kOidHeadroom >= 64, "at least 64 future OID slots remain as headroom");
-static_assert(kOidHeadroom == 117, "Wave 9A: 256 - 139 = 117 slots of headroom");
+static_assert(kOidHeadroom == 84, "Item 265: 256 - 172 = 84 slots of headroom");
 
 static const char *const kGateNames[] = {"phx_surfshare"};
 
@@ -123,6 +128,22 @@ static const char *const kPmThrottlerDiagNames[] = {
 static_assert(sizeof(kPmThrottlerDiagNames) / sizeof(kPmThrottlerDiagNames[0]) == kPmThrottlerDiag,
               "PM throttler diagnostics table is 5 rows");
 
+// Item 265 P1: the 33 additive read-only hang / soft-reset / device-lost rows (three registration tables).
+static const char *const kHangTelemetryNames[] = {
+    "phx_hang_last_reason", "phx_hang_last_stage", "phx_hang_last_queue", "phx_hang_last_generation",
+    "phx_hang_last_vmid", "phx_hang_last_pid", "phx_hang_last_ctx", "phx_hang_last_ib_dw",
+    "phx_hang_last_wptr", "phx_hang_last_rptr", "phx_hang_last_seq", "phx_hang_last_fence",
+    "phx_hang_last_ib_va", "phx_hang_last_vm_fault_addr", "phx_hang_last_grbm_status",
+    "phx_hang_last_grbm_status2", "phx_hang_last_cp_stat", "phx_hang_last_rlc_stat",
+    "phx_hang_last_vm_fault_status", "phx_hang_last_later_events", "phx_hang_last_resets",
+    "phx_soft_reset_attempts", "phx_soft_reset_probe_ok", "phx_soft_reset_probe_fail",
+    "phx_soft_reset_fail", "phx_soft_reset_last_ms", "phx_soft_reset_last_status",
+    "phx_soft_reset_mes_ok", "phx_soft_reset_grbm_used", "phx_soft_reset_tlb_fail",
+    "phx_soft_reset_retry_cap", "phx_device_lost", "phx_device_lost_reason",
+};
+static_assert(sizeof(kHangTelemetryNames) / sizeof(kHangTelemetryNames[0]) == kHangTelemetry,
+              "Item 265 hang telemetry table is 33 rows");
+
 static std::string repoFile(const char *rel) {
     std::string f(__FILE__);
     for (int i = 0; i < 3; i++) {
@@ -183,18 +204,33 @@ static void testSourcesMatchMirror() {
     CHECK(has(svc, "phx_os_sysctl_register(os_, pl, 7)"));
     CHECK(has(svc, "struct phx_os_sysctl_def td[5];"));
     CHECK(has(svc, "phx_os_sysctl_register(os_, td, 5)"));
+    // Item 265 P1: the three additive hang telemetry tables (12 + 12 + 9 = 33 rows).
+    CHECK_EQ(svc.find("struct phx_os_sysctl_def d[12];") != std::string::npos, true);
+    CHECK_EQ(svc.find("struct phx_os_sysctl_def d[9];") != std::string::npos, true);
+    CHECK_EQ(svc.find("phx_os_sysctl_register(os_, d, 12)") != std::string::npos, true);
+    CHECK_EQ(svc.find("phx_os_sysctl_register(os_, d, 9)") != std::string::npos, true);
     for (const char *name : kPmPowerLimitNames) {
         CHECK(has(svc, name));
     }
     for (const char *name : kPmThrottlerDiagNames) {
         CHECK(has(svc, name));
     }
-    // Exactly the 9 registration calls above. A new table added without updating this mirror fails here.
+    for (const char *name : kHangTelemetryNames) {
+        CHECK(has(svc, name));
+    }
+    // Exactly the 12 registration calls above (9 + 3 Item 265 tables). A new table added without updating this
+    // mirror fails here.
     size_t calls = 0;
     for (size_t p = svc.find("phx_os_sysctl_register("); p != std::string::npos;
          p = svc.find("phx_os_sysctl_register(", p + 1))
         calls++;
-    CHECK_EQ(calls, 9u);
+    CHECK_EQ(calls, 12u);
+    // the three new registration calls name the 12/12/9 literals: count them individually
+    size_t calls12 = 0;
+    for (size_t p = svc.find("phx_os_sysctl_register(os_, d, 12)"); p != std::string::npos;
+         p = svc.find("phx_os_sysctl_register(os_, d, 12)", p + 1))
+        calls12++;
+    CHECK_EQ(calls12, 2u);
 }
 
 static int registerTable(phx_os_ctx *os, const char *const *names, uint32_t count, int64_t *var,
@@ -270,11 +306,22 @@ static void testAllPhxBringupTablesFit() {
     CHECK_EQ(registerTable(os, kPmThrottlerDiagNames, kPmThrottlerDiag, &var, &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
     CHECK_EQ(registered, 139u);
+    // Item 265 P1: the 33 additive hang / soft-reset / device-lost rows in three tables (12 + 12 + 9).
+    CHECK_EQ(registerTable(os, kHangTelemetryNames, kHangTelemetry1, &var, &registered), 0);
+    CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
+    CHECK_EQ(registered, 151u);
+    CHECK_EQ(registerTable(os, kHangTelemetryNames + kHangTelemetry1, kHangTelemetry2, &var, &registered), 0);
+    CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
+    CHECK_EQ(registered, 163u);
+    CHECK_EQ(registerTable(os, kHangTelemetryNames + kHangTelemetry1 + kHangTelemetry2, kHangTelemetry3, &var,
+                           &registered), 0);
+    CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
+    CHECK_EQ(registered, 172u);
     CHECK_EQ(registered, kTotalOidRows);
     CHECK_EQ((int)kKextBuild, 36);
     CHECK(registered + kOidHeadroom == kMaxSysctlOids);
 
-    // Use the exact remaining headroom (117 slots) in one call on the same context, then prove the next row is
+    // Use the exact remaining headroom (84 slots) in one call on the same context, then prove the next row is
     // refused whole and leaves the registry untouched (256 total).
     char extraNames[kOidHeadroom][16];
     phx_os_sysctl_def extra[kOidHeadroom];

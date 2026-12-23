@@ -52,8 +52,22 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     if (owner_->sessionClaim()) sessionClaimed_ = true;
     prepareLock_ = phx_os_mutex_alloc(owner_->osCtx(), "v2-client-prep", PHX_OS_RANK_NONE);
     if (!prepareLock_) return false;
+    // Item 265 P2: the shell's per-client pools are the proven #17 sizes (1 GiB visible / 3 GiB wired high /
+    // 2 GiB GTT / 512 MiB max BO); the core Budgets{} default (256 MiB visible) spilled opaque colour images to
+    // system memory while the card had gigabytes free. See PhxV2Tables.h kClient* and docs/gfx11-hang-recovery-and-attribution.md.
+    phx::mm::Budgets budgets{};
+    budgets.visTotal = phx::v2::kClientVisTotal;
+    budgets.hiTotal = phx::v2::kClientHiTotal;
+    budgets.gttCap = phx::v2::kClientGttCap;
+    budgets.umaFullGttCap = phx::v2::kClientUmaFullGttCap;
+    budgets.gttMaxBo = phx::v2::kClientGttMaxBo;
+    budgets.hostCap = phx::v2::kClientHostCap;
+    budgets.hostMaxBo = phx::v2::kClientHostMaxBo;
+    // Item 265 P2: a device-local (CPU access not required) VRAM BO that overflows the visible + wired high pools
+    // tries the high-UMA carve-out before failing; CPU_ACCESS_REQUIRED BOs stay on the CPU-mappable path.
+    budgets.vramOverflowToHiUma = true;
     const phx::Status r = table_.init(owner_->osCtx(), reinterpret_cast<uint64_t>(this), &owner_->budget(),
-                                      &owner_->uma(), owner_->mapper(), 0, phx::mm::Budgets{},
+                                      &owner_->uma(), owner_->mapper(), 0, budgets,
                                       &owner_->boCounters(), &owner_->surfaceShare());
     if (r != phx::Status::Ok) {
         phx_os_mutex_free(prepareLock_);
@@ -249,7 +263,7 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
 IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     if (!shape(a, 0, 0, 0, sizeof(phxn_info))) return kIOReturnBadArgument;
     const phx::mm::Stats st = table_.stats();
-    const phx::mm::Budgets b{};
+    const phx::mm::Budgets &b = table_.budgets();   // Item 265 P2: the pools this table actually enforces
     const uint64_t visFree = b.visTotal > st.visUsed ? b.visTotal - st.visUsed : 0;
     // tools/build34_uma_stage.py:1104-1140: ask the pool (which re-checks the BAR0/FB alias on demand), then
     // report the combined visible+high heap for mode 2 and the split heaps for mode 1. The GTT cap changes with
@@ -265,8 +279,10 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     // version is advertised with it; a client that reads 0 falls back to the copy path without probing selector 23.
     const bool ctxHung = owner_->sched().ctxFailClosed() ||
                          (vmid_ != 0 && owner_->sched().isCtxBanned(vmid_));
+    const bool devLost = owner_->sched().deviceLostLatch();
     inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT |
                 (ctxHung ? PHXN_INFO_HUNG : 0u) |
+                (devLost ? PHXN_INFO_DEVICE_LOST : 0u) |
                 (owner_->surfShareEnabled() ? PHXN_INFO_SURFSHARE : 0u) |
                 (owner_->vcnEnabled() ? PHXN_INFO_VCN : 0u) |
                 (owner_->vcnGpuVmEnabled() ? PHXN_INFO_VCN_GPUVMB : 0u);
@@ -402,6 +418,20 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     return kIOReturnSuccess;
 }
 
+// Item 265 P1: a rate-limited, bounded refusal line for doGemVa so a future allocation/map refusal names the exact
+// sub-reason (op, handle, VA, size, offset, flags, status) instead of vanishing. First 16 and every 1024th after.
+static void gemVaRefusedLog(phx_os_ctx *os, const phxn_gem_va *v, IOReturn ior, int32_t status, const char *why) {
+    static volatile int32_t logs;
+    const int32_t n = __atomic_fetch_add(&logs, 1, __ATOMIC_RELAXED);
+    if (n >= 16 && (n & 1023) != 0) return;
+    phx_os_log(os, PHX_OS_LOG_ERROR,
+               "v2: gemva refused (%s): op=%u handle=%u va=0x%llx size=%llu off=%llu flags=0x%x status=%d ior=0x%x pid=%d",
+               why, static_cast<unsigned>(v->operation), static_cast<unsigned>(v->handle),
+               static_cast<unsigned long long>(v->va_address), static_cast<unsigned long long>(v->map_size),
+               static_cast<unsigned long long>(v->offset_in_bo), static_cast<unsigned>(v->flags), status,
+               static_cast<unsigned>(ior), static_cast<int>(proc_selfpid()));
+}
+
 IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     if (!shape(a, 0, 0, sizeof(phxn_gem_va), 0)) return kIOReturnBadArgument;
     const phxn_gem_va *v = static_cast<const phxn_gem_va *>(a->structureInput);
@@ -411,16 +441,29 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     if (v->handle == 0 || (v->flags & PHX_AMDGPU_VM_PAGE_PRT)) return kIOReturnUnsupported;
     if (v->operation == PHX_AMDGPU_VA_OP_CLEAR || v->operation == PHX_AMDGPU_VA_OP_REPLACE) return kIOReturnUnsupported;
     if (v->operation != PHX_AMDGPU_VA_OP_MAP && v->operation != PHX_AMDGPU_VA_OP_UNMAP) return kIOReturnBadArgument;
-    if (!vaCanonical(v->va_address)) return kIOReturnBadArgument;
+    if (!vaCanonical(v->va_address)) {
+        gemVaRefusedLog(owner_->osCtx(), v, kIOReturnBadArgument, -1, "non-canonical VA");
+        return kIOReturnBadArgument;
+    }
     // RC3: a MAP is refused while the GPU is not ready. The old code skipped ensureVmid/prepareSpace and still
     // fell through to table_.map, recording a VA range with vmid_ == 0 -- no page tables behind it, yet
     // ibCovered() then vouched for the range on a later submit. The live doGemVa has the same hole (it records
     // maps[] and skips vmMap); the v2 shell refuses instead of keeping a mapping the GPU cannot see.
-    if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->gpuReady()) return kIOReturnNotReady;
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->gpuReady()) {
+        gemVaRefusedLog(owner_->osCtx(), v, kIOReturnNotReady, 0, "gpu not ready");
+        return kIOReturnNotReady;
+    }
     // A MAP also needs the device awake: arming a first frame against page tables built while the mappings were
     // not proven back is exactly the premature first frame the power lifecycle must refuse. UNMAP stays allowed
     // so a client can still tear down.
-    if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->powerAwake()) return kIOReturnNotReady;
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP && !owner_->powerAwake()) {
+        gemVaRefusedLog(owner_->osCtx(), v, kIOReturnNotReady, 0, "device asleep");
+        return kIOReturnNotReady;
+    }
+    if (v->operation == PHX_AMDGPU_VA_OP_MAP && owner_->sched().deviceLostLatch()) {
+        gemVaRefusedLog(owner_->osCtx(), v, kIOReturnAborted, 0, "device lost latched");
+        return kIOReturnAborted;
+    }
     // Count a MAP against a suspend exactly like SUBMIT: without this, a mapping that arrived during the drain
     // could still mutate page tables while the blocks were being parked. Bounded so a terminal ResumeFailed
     // cannot wedge the caller.
@@ -442,14 +485,24 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         } else if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
             if (!ensureVmid()) {
                 ret = kIOReturnNoResources;
+                gemVaRefusedLog(owner_->osCtx(), v, ret, 0, "no vmid");
             } else {
                 const phx::Status pr = owner_->spacePrepare(vmid_, v->va_address & phx::vm::kVaMask, v->map_size);
-                ret = pr == phx::Status::Ok
-                          ? statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation))
-                          : statusToIor(pr);
+                const phx::Status mr = pr == phx::Status::Ok
+                                           ? table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size,
+                                                        v->flags, v->operation)
+                                           : pr;
+                ret = statusToIor(mr);
+                if (ret != kIOReturnSuccess)
+                    gemVaRefusedLog(owner_->osCtx(), v, ret, static_cast<int32_t>(mr),
+                                    pr == phx::Status::Ok ? "map refused" : "page tables");
             }
         } else {
-            ret = statusToIor(table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags, v->operation));
+            const phx::Status mr = table_.map(v->handle, v->va_address, v->offset_in_bo, v->map_size, v->flags,
+                                              v->operation);
+            ret = statusToIor(mr);
+            if (ret != kIOReturnSuccess)
+                gemVaRefusedLog(owner_->osCtx(), v, ret, static_cast<int32_t>(mr), "unmap refused");
         }
     }
     endGemVa();
@@ -544,6 +597,9 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     if (owner_->gpuReady() && !gate.enter(owner_->pmGate(), kAdmissionWaitNs)) return kIOReturnNotReady;
     flushBos();
     if (owner_->gpuReady()) {
+        // Item 265: a latched device-lost refuses new work cleanly (kIOReturnAborted -> DEVICE_LOST in the
+        // winsys) instead of enqueueing onto dead hardware; Scheduler::submit enforces the same latch.
+        if (owner_->sched().deviceLostLatch()) return kIOReturnAborted;
         if (!ensureVmid()) return kIOReturnNoResources;
         // GFXOFF hold for the ring submission only: the scheduler takes gpuLock (rank Gpu) under it. Released
         // before the BoTable bookkeeping below, whose lock is rank Client (same rank as the controller's).
@@ -624,21 +680,53 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
     if (target == PHXN_SEQ_LAST) target = em;
     if (target > em) return kIOReturnBadArgument;
     if (owner_->gpuReady()) {
+        // Item 265: a latched device-lost is reported at once; a wait over dropped work must never read the
+        // restarted fence as completion (the 2026-12-23 10:56/13:02 false VK_SUCCESS -> 1 s witness miss path).
+        if (owner_->sched().deviceLostLatch()) return kIOReturnAborted;
         uint64_t timeout = a->scalarInput[1];
         if (timeout > PHXN_WAIT_CAP_NS) timeout = PHXN_WAIT_CAP_NS;
         const uint64_t start = phx_os_time_ns(owner_->osCtx());
         uint64_t retired = owner_->gpuRetired();
-        while (retired < target) {
+        bool aborted = false, timedOut = false;
+        // The exact ticket this connection submitted for `target`, when the per-connection ticket ring still
+        // remembers its generation. Its generation decides whether the ticket was dropped by a reset (Faulted),
+        // completed before one (Ok) or is still running (Busy); the shared fence alone cannot tell those apart.
+        uint32_t gen = 0;
+        const bool haveTicket = recentTicket(target, &gen);
+        phx::sched::Ticket tk{};
+        tk.seq = target;
+        tk.generation = gen;
+        for (;;) {
+            if (owner_->sched().deviceLostLatch()) { aborted = true; break; }
+            if (haveTicket) {
+                const phx::Status r = owner_->sched().resultLockFree(tk);
+                if (r == phx::Status::Ok) { retired = owner_->gpuRetired(); break; }
+                if (r == phx::Status::Faulted) { aborted = true; break; }
+                if (r == phx::Status::StaleHandle) {
+                    // Generation changed (or older than the lock-free horizon): take the exact cold answer.
+                    // doWaitSeq holds no lock, and result() only scans the history under gpuLock.
+                    const phx::Status c = owner_->sched().result(tk);
+                    if (c == phx::Status::Ok) { retired = owner_->gpuRetired(); break; }
+                    if (c != phx::Status::Busy) { aborted = true; break; }   // Faulted / StaleHandle: lost or unknown
+                }
+                // Busy: the submission is genuinely still on the ring.
+            } else {
+                // Older than the ticket ring: its generation is unknown. A sequence the lost history still names
+                // is dropped work; otherwise the monotonic retired watermark is the only remaining evidence.
+                if (owner_->sched().lostSeq(target)) { aborted = true; break; }
+                retired = owner_->gpuRetired();
+                if (retired >= target) break;
+            }
             const uint64_t elapsed = phx_os_time_ns(owner_->osCtx()) - start;
-            if (elapsed >= timeout) break;
+            if (timeout == 0 || elapsed >= timeout) { timedOut = timeout != 0; break; }
             if (elapsed < 1000000ull) phx_os_delay_us(owner_->osCtx(), 50);
             else phx_os_sleep_us(owner_->osCtx(), 1000);
-            retired = owner_->gpuRetired();
         }
+        if (aborted) return kIOReturnAborted;   // dropped/lost generation: RADV/native transport -> DEVICE_LOST
         if (retired >= target) {
             flushBos();
             if (pendFenceSeq_ && pendFenceSeq_ <= retired) writePendingFence(pendFenceSeq_);
-        } else if (timeout != 0) {
+        } else if (timedOut) {
             // A client-observed wait TIMEOUT (the RADV VK_TIMEOUT path): retain it as the first fault, once, if
             // the queue's own fence still says this sequence has not finished. A zero-timeout call is a query,
             // not a failed submission, and never captures. Failure path only, never per submit.

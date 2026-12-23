@@ -22,6 +22,7 @@
 #include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <os/log.h>        // Item 265 P1: the unified-log mirror of phx_os_log (public kext KPI; MacKernelSDK Headers/os)
 #include <string.h>
 #include <stdarg.h>
 
@@ -424,10 +425,22 @@ extern "C" void phx_os_log(phx_os_ctx *c, int level, const char *fmt, ...) {
     char buf[192];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    (void)vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     buf[sizeof(buf) - 1] = 0;
-    IOLog("phx[%c] %s\n", level == PHX_OS_LOG_ERROR ? 'E' : level == PHX_OS_LOG_INFO ? 'I' : 'D', buf);
+    const char levelChar = level == PHX_OS_LOG_ERROR ? 'E' : level == PHX_OS_LOG_INFO ? 'I' : 'D';
+    IOLog("phx[%c] %s\n", levelChar, buf);
+    // Item 265 P1: IOLog is not persisted to the unified log or /var/log/system.log on this machine (the
+    // 2026-12-23 hang left no phx[I]/phx[E] line in either), which is the observability gap behind the unattributed
+    // debug.phx_hang_kills 0->4. Mirror every line through the public <os/log.h> KPI: os_log_error for errors and
+    // os_log (OS_LOG_TYPE_DEFAULT, persisted) otherwise. The format strings are constants, as the os_log macro
+    // requires; buf is already bounded to 191 bytes (the 256-byte physical cap of one entry).
+    if (level == PHX_OS_LOG_ERROR)
+        os_log_error(OS_LOG_DEFAULT, "phx[E] %{public}s", buf);
+    else if (level == PHX_OS_LOG_INFO)
+        os_log(OS_LOG_DEFAULT, "phx[I] %{public}s", buf);
+    else
+        os_log(OS_LOG_DEFAULT, "phx[D] %{public}s", buf);
 }
 
 // ---- 18 sysctl: lazily registered, as the live kext does on the first client --------------------------------

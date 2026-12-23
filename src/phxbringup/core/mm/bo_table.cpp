@@ -110,6 +110,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     if (h >= kMaxBos) {
         if (budget_) budget_->refused(Refusal::Handles, "BO handle", size);
         unlock();
+        logRefusal("handles", size, d, f);
         return Status::NoResources;
     }
 
@@ -143,11 +144,39 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
             domain = 4; bits = kPlacedCpuMappable | kPlacedZeroed; pool = &visUsed_; poolCap = budgets_.visTotal;
         } else if (wantsHiUma && phx::quotaAllows(hiUsed_, size, budgets_.hiTotal)) {
             domain = 4; bits = kPlacedHiPool | kPlacedZeroed; pool = &hiUsed_; poolCap = budgets_.hiTotal;
+        } else if (!wantsHiUma && !(f & kCreateCpuAccessRequired) && budgets_.vramOverflowToHiUma && uma_) {
+            // Item 265 P2: device-local VRAM that does not require CPU access overflows the visible + wired high
+            // pools -> try the verified high-UMA carve-out (a UMA Bo has no CPU map, which is exactly the
+            // contract of a request that did not set CPU_ACCESS_REQUIRED). The lock is dropped for umaAlloc, the
+            // same dance as the wantsHiUma path above; the slot stays reserved.
+            unlock();
+            phx::uma::HighUmaAllocator::Allocation a{};
+            const Status ur = uma_->alloc(ownerId_, size, align, &a);
+            lock();
+            if (ur == Status::Ok) {
+                Bo &b = bos_[h];
+                b = Bo{};
+                b.backing = Backing::Uma; b.gen = gen_[h]; b.size = a.bytes; b.domain = 4;
+                b.bits = kPlacedHiPool | kPlacedZeroed;
+                b.uma.ownerId = ownerId_; b.uma.serial = a.serial; b.uma.offset = a.vramOffset; b.uma.slot = a.slot;
+                liveBos_++;
+                umaUsed_ += a.bytes;
+                accountMemory(b, true);
+                *out = makeHandle(h, b.gen); *outSize = a.bytes; *outDomain = 4; *outBits = b.bits;
+                unlock();
+                return Status::Ok;
+            }
+            if (budget_) budget_->refused(Refusal::Vis, "CPU-visible VRAM / high-UMA", size);
+            putFreeSlotLocked(h);
+            unlock();
+            logRefusal("visible+hiuma", size, d, f);
+            return Status::NoMemory;
         } else {
             if (budget_) budget_->refused(wantsHiUma ? Refusal::Hi : Refusal::Vis,
                                           wantsHiUma ? "VRAM (CPU-visible and wired high pools full)" : "CPU-visible VRAM", size);
             putFreeSlotLocked(h);
             unlock();
+            logRefusal(wantsHiUma ? "vram high" : "vram visible", size, d, f);
             return Status::NoMemory;
         }
     } else {
@@ -158,6 +187,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
             if (budget_) budget_->refused(Refusal::Gtt, "GTT", size);
             putFreeSlotLocked(h);
             unlock();
+            logRefusal("gtt", size, d, f);
             return Status::NoMemory;
         }
         domain = 2; bits = kPlacedZeroed; pool = &gttUsed_; poolCap = effectiveGttCap;
@@ -170,6 +200,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     if (!charged) {
         putFreeSlotLocked(h);
         unlock();
+        logRefusal("wired cap", size, d, f);
         return Status::NoMemory;
     }
     unlock();
@@ -177,6 +208,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     if (phx_os_mem_alloc(os_, PHX_OS_MEM_SYS_PAGES, size, PHX_OS_PAGE_BYTES, &mem) != 0) {
         if (budget_) { budget_->uncharge(size); budget_->refused(Refusal::Alloc, "kernel allocation", size); }
         lock(); putFreeSlotLocked(h); unlock();
+        logRefusal("kernel alloc", size, d, f);
         return Status::NoMemory;
     }
     // No OS call under lock_ (os_iface.h's rule): resolve the kernel mapping and the memory info, and zero the fresh
@@ -188,6 +220,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         phx_os_mem_free(os_, mem);
         if (budget_) budget_->uncharge(size);
         lock(); putFreeSlotLocked(h); unlock();
+        logRefusal("kernel map", size, d, f);
         return Status::NoMemory;
     }
     zeroBytes(static_cast<volatile uint8_t *>(info.kva), size);
@@ -197,6 +230,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         phx_os_mem_free(os_, mem);
         if (budget_) budget_->uncharge(size);
         lock(); putFreeSlotLocked(h); unlock();
+        logRefusal("pool race", size, d, f);
         return Status::NoMemory;
     }
     *pool += size;
@@ -218,12 +252,14 @@ Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle
     if (bytes > budgets_.hostMaxBo || !phx::quotaAllows(hostUsed_, bytes, budgets_.hostCap)) {
         if (budget_) budget_->refused(Refusal::Host, "host import", bytes);
         unlock();
+        logRefusal("host import", bytes, 0, 0);
         return Status::NoMemory;
     }
     const uint32_t h = takeFreeSlotLocked();
     if (h >= kMaxBos) {
         if (budget_) budget_->refused(Refusal::Handles, "BO handle (host import)", bytes);
         unlock();
+        logRefusal("handles host import", bytes, 0, 0);
         return Status::NoResources;
     }
     unlock();
@@ -599,6 +635,29 @@ bool BoTable::ibCovered(uint64_t vaCanon, uint64_t bytes) const {
         if (!ok) return false;
     }
     return true;
+}
+
+// Item 265 P1: one bounded, rate-limited line naming WHY an allocation was refused and how full each pool is.
+// Called with lock_ NOT held (it takes it briefly for a consistent snapshot; no allocation, no blocking).
+void BoTable::logRefusal(const char *pool, uint64_t size, uint64_t domains, uint64_t flags) {
+    if (!os_) return;
+    const uint32_t n = __atomic_fetch_add(&refusalLogs_, 1u, __ATOMIC_RELAXED);
+    if (n >= 16u && (n & 1023u) != 0u) return;
+    lock();
+    const uint64_t visU = visUsed_, visT = budgets_.visTotal;
+    const uint64_t hiU = hiUsed_, hiT = budgets_.hiTotal;
+    const uint64_t gttU = gttUsed_, gttT = budgets_.gttCap;
+    const uint64_t hU = hostUsed_, hT = budgets_.hostCap;
+    const uint32_t bos = liveBos_;
+    unlock();
+    phx_os_log(os_, PHX_OS_LOG_ERROR,
+               "bo refused: %s sz=%llu dom=0x%llx flg=0x%llx vis=%llu/%llu hi=%llu/%llu gtt=%llu/%llu host=%llu/%llu bos=%u/%u",
+               pool, static_cast<unsigned long long>(size), static_cast<unsigned long long>(domains),
+               static_cast<unsigned long long>(flags), static_cast<unsigned long long>(visU),
+               static_cast<unsigned long long>(visT), static_cast<unsigned long long>(hiU),
+               static_cast<unsigned long long>(hiT), static_cast<unsigned long long>(gttU),
+               static_cast<unsigned long long>(gttT), static_cast<unsigned long long>(hU),
+               static_cast<unsigned long long>(hT), bos, kMaxBos);
 }
 
 Stats BoTable::stats() { lock(); Stats s = statsLocked(); unlock(); return s; }

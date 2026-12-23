@@ -89,6 +89,10 @@ void Scheduler::captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq
             f.vmid = c.fvmid[slot];
             if (f.pid <= 0) f.pid = c.fpid[slot];
             f.submitNs = c.fSubmitNs[slot];
+            // Item 265: the offending submission itself (first IB VA/length and GPUVM context handle).
+            f.ctx = c.fctx[slot];
+            f.ibVa = c.fibVa[slot];
+            f.ibDw = c.fibDw[slot];
         } else {
             f.seq = seq;
         }
@@ -96,6 +100,16 @@ void Scheduler::captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq
         f.queue = 0xFFFFFFFFu;
         f.seq = seq;
     }
+    // Item 265: the hardware state at capture. Verified BAR5 dword indexes (phx_sched.h kFaultReg*): GRBM_STATUS,
+    // GRBM_STATUS2, CP_STAT, RLC_STAT and the GCVM L2 protection-fault status/address. These are plain reads (no
+    // blocking, no lock), so taking them under gpuLock is legal and keeps them consistent with the history entry.
+    f.grbmStatus     = phx_os_mmio_read(os, kFaultRegGrbmStatus);
+    f.grbmStatus2    = phx_os_mmio_read(os, kFaultRegGrbmStatus2);
+    f.cpStat         = phx_os_mmio_read(os, kFaultRegCpStat);
+    f.rlcStat        = phx_os_mmio_read(os, kFaultRegRlcStat);
+    f.vmFaultStatus  = phx_os_mmio_read(os, kFaultRegVmFaultStatus);
+    f.vmFaultAddr    = static_cast<uint64_t>(phx_os_mmio_read(os, kFaultRegVmFaultAddrLo)) |
+                       (static_cast<uint64_t>(phx_os_mmio_read(os, kFaultRegVmFaultAddrHi)) << 32);
     // GPUVM's last transition for that VMID: the lender's binding is written under gpuLock (bind / noteSeq), so
     // reading it here is the same critical section universe the submissions use.
     if (lender && f.vmid && lender->valid(f.vmid)) {
