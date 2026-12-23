@@ -1029,6 +1029,13 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
                                                (uint32_t)(d.depth ? d.depth : 1u),
                                                &plan) || !plan.eligible)
         return;
+    /* Wave 16 W16-NM3 (I-2): the planner now also returns 1x non-multisample color plans (is_depth == 0,
+     * SW_LINEAR, 256B-aligned pitch, primary_bytes = pitch*height). Depth plans keep their SW_64KB_Z_X plane
+     * (pitch 0). Any attachment failure returns without backing: the texture stays fully usable on RADV and
+     * native G2 capture fails closed. */
+    if (!plan.is_depth && (plan.pitch_bytes == 0u || plan.primary_bytes == 0ull ||
+                           (uint64_t)plan.pitch_bytes * (uint64_t)d.height > plan.primary_bytes))
+        return;
     void *primary = nvmtl_vk_native_buf_create_g2_surface((size_t)plan.primary_bytes, plan.align_bytes);
     if (!primary) return;
     if (plan.has_stencil && plan.secondary_bytes > 0ull) {
@@ -1088,6 +1095,11 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage != 0;
     t->_usage = d.usage;
+    /* Wave 16 W16-NM3 (I-2): wire the color surface backing planner for plain 1x color textures (never MSAA;
+     * that branch already ran above). Inert until W16-NM2's planner returns eligible=1, is_depth=0; a NULL BO
+     * from the transport leaves _g2NativeBuf unset and native G2 capture fails closed to RADV. */
+    if (d.textureType != MTLTextureType2DMultisample && d.textureType != MTLTextureType2DMultisampleArray)
+        nvmtl_g2_maybe_attach_surface_backing(t, d);
     if (wantStex && !t->_stex) { static unsigned long lost; lost++;
         if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, lost); }
     nvmtl_texture_desc_swizzle(t, d);

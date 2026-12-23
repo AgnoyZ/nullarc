@@ -1658,6 +1658,48 @@ load_named_arg(air_fn *f, const char *name, bool *is_ptr, unsigned *as)
          return mask;
       return nir_u2uN(&f->b, mask, bits);
    }
+   case AIR_ARG_POINT_COORD: {
+      /* Phase 18: fragment air.point_coord (float2). Lower directly to two scalar smooth interpolated
+       * input loads on the PS input slot allocated for the PT_SPRITE_TEX SPI_PS_INPUT_CNTL entry: the
+       * hardware synthesises the point-sprite coordinates for that slot, and ac_nir_lower_fs_input_loads
+       * turns the pair into load_interpolated_input_amd like every other PS varying. */
+      if (m->is_arg_unused) {
+         fail(f->p, "argument '%s' is marked air.arg_unused but the body references it", m->arg_name);
+         return NULL;
+      }
+      unsigned full_comps = air_nir_arg_type_components(m);
+      if (full_comps == 0)
+         full_comps = 2;
+      if (full_comps > 2)
+         full_comps = 2;
+      nir_def *baryc = nir_load_barycentric_pixel(&f->b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_io_semantics sem = {0};
+      sem.location = VARYING_SLOT_PNTC;
+      sem.num_slots = 1;
+      nir_def *lanes[2];
+      for (unsigned c = 0; c < full_comps; c++) {
+         nir_def *ch = nir_load_interpolated_input(&f->b, 1, 32, baryc, nir_imm_int(&f->b, 0),
+                                                   .base = m->varying_idx,
+                                                   .component = c,
+                                                   .dest_type = nir_type_float32,
+                                                   .io_semantics = sem);
+         if (bits == 16)
+            ch = nir_f2f_exact(&f->b, ch, 16);
+         lanes[c] = ch;
+      }
+      return full_comps == 1 ? lanes[0] : nir_vec(&f->b, lanes, full_comps);
+   }
+   case AIR_ARG_BASE_INSTANCE: {
+      /* Phase 18: graphics air.base_instance (uint). nir_load_base_instance is lowered by
+       * ac_nir_lower_intrinsics_to_args to sh->args.start_instance, which the layout reserves in USER_DATA
+       * (VS {base_vertex, start_instance} pair; PS single word). */
+      if (m->is_arg_unused) {
+         fail(f->p, "argument '%s' is marked air.arg_unused but the body references it", m->arg_name);
+         return NULL;
+      }
+      nir_def *bi = nir_load_base_instance(&f->b);
+      return bits == 32 || bits == 0 ? bi : nir_u2uN(&f->b, bi, bits);
+   }
    case AIR_ARG_FRAG_INPUT: {
       /* Interpolated fragment shader varying input -> scalar nir_load_interpolated_input (or flat load_input)
        * per component, assembled into the declared vector width.
@@ -3773,6 +3815,34 @@ air_tex_take_offset(air_fn *f, const air_val *flag, const air_val *offset, unsig
    return true;
 }
 
+/* AIR sample intrinsics carry an `i1 is_lod` flag next to the scalar lod/bias operand. Returns 1 when the
+ * flag is present and constant true (explicit LOD), 0 when present and constant false (implicit derivative
+ * path, where the scalar operand is a bias if non-zero), -1 when there is no flag operand at this position
+ * (short legacy form), and -2 when the flag is present but not an i1 constant (fail closed). */
+static int
+air_tex_lod_flag(const air_val *ops, unsigned nops, unsigned idx)
+{
+   if (idx >= nops)
+      return -1;
+   const air_val *a = &ops[idx];
+   if (a->is_ptr || a->v->bit_size != 1)
+      return -1;
+   if (!nir_src_is_const(nir_src_for_ssa(a->v)))
+      return -2;
+   return nir_src_as_uint(nir_src_for_ssa(a->v)) ? 1 : 0;
+}
+
+/* True when the scalar operand is a non-zero constant (or a dynamic value), i.e. worth wiring as a bias. */
+static bool
+air_tex_operand_nonzero(const air_val *a)
+{
+   if (a->is_ptr || a->v->num_components != 1)
+      return false;
+   if (!nir_src_is_const(nir_src_for_ssa(a->v)))
+      return true;
+   return nir_src_as_uint(nir_src_for_ssa(a->v)) != 0u;
+}
+
 /* Add a signed integer texel offset to an image_load coordinate (NIR bindless image loads have no offset
  * source), converting a narrow offset to 32-bit first. */
 static nir_def *
@@ -4727,9 +4797,12 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
    }
 
    case AIR_INTR_SAMPLE_TEXTURE_2D: {
-      /* air.sample_texture_2d.<type>(tex_ptr, samp_ptr, coord_v2f, [is_offset, offset, is_lod, lod, min_lod, ...])
-       * Lowers to nir_texop_txl (explicit LOD 0 in compute) with bindless T# (8 dwords) and S# (4 dwords)
-       * loaded via SMEM from the Set-0 descriptor table. */
+      /* air.sample_texture_2d.<type>(tex_ptr, samp_ptr, coord_v2f,
+       *                                   is_offset, offset_v2i, is_lod, lod_or_bias, min_lod, flags)
+       * Lowers to nir_texop_tex (implicit derivatives) in the fragment stage when is_lod is false, or to
+       * nir_texop_txl with the explicit LOD otherwise. In compute there are no implicit derivatives, so an
+       * is_lod=false call still selects txl with its scalar operand (0.0 when omitted). The scalar slot next
+       * to is_lod is a bias operand in the implicit fragment path, matching Apple AIR's shared signature. */
       if (!f->p->allow_textures)
          return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
       if (nops < 3 || !ops[0].is_ptr || !ops[1].is_ptr)
@@ -4740,14 +4813,35 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       if (coord->bit_size != 32)
          coord = nir_f2f_exact(&f->b, coord, 32);
       nir_def *c2 = nir_trim_vector(&f->b, coord, 2);
-      /* Compute shaders have no implicit screen-space derivatives; always use explicit LOD (default 0.0). */
+      nir_def *offset = NULL;
+      if (nops >= 5 && !ops[3].is_ptr && ops[3].v->bit_size == 1) {
+         if (!air_tex_take_offset(f, &ops[3], &ops[4], 2, &offset))
+            return fail(f->p, "%s has a malformed texel offset", name);
+      }
+      const int lod_flag = air_tex_lod_flag(ops, nops, 5);
+      if (lod_flag == -2)
+         return fail(f->p, "%s requires a constant i1 is_lod flag", name);
+      const bool have_lod_flag = (lod_flag >= 0);
+      unsigned scalar_idx = have_lod_flag ? 6u : 5u;
       nir_def *lod = nir_imm_float(&f->b, 0.0f);
-      if (nops >= 7 && !ops[6].is_ptr && ops[6].v->num_components == 1)
-         lod = ops[6].v->bit_size == 32 ? ops[6].v : nir_f2f_exact(&f->b, ops[6].v, 32);
-      nir_def *t_desc = nir_load_global(&f->b, 8, 32, ops[0].v, .align_mul = 32,
-                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-      nir_def *s_desc = nir_load_global(&f->b, 4, 32, ops[1].v, .align_mul = 16,
-                                        .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      bool have_scalar = false;
+      if (nops > scalar_idx && !ops[scalar_idx].is_ptr && ops[scalar_idx].v->num_components == 1) {
+         have_scalar = true;
+         lod = ops[scalar_idx].v->bit_size == 32 ? ops[scalar_idx].v
+                                                 : nir_f2f_exact(&f->b, ops[scalar_idx].v, 32);
+      }
+      nir_def *min_lod = NULL;
+      if (nops > scalar_idx + 1 && !ops[scalar_idx + 1].is_ptr &&
+          ops[scalar_idx + 1].v->num_components == 1 && air_tex_operand_nonzero(&ops[scalar_idx + 1])) {
+         min_lod = ops[scalar_idx + 1].v->bit_size == 32
+                      ? ops[scalar_idx + 1].v
+                      : nir_f2f_exact(&f->b, ops[scalar_idx + 1].v, 32);
+      }
+      const bool use_implicit_lod =
+         (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) &&
+         (have_lod_flag ? (lod_flag == 0) : (nops < 7));
+      nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
+      nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
       const air_type *vec_t = dst_t;
       bool wrap_struct = (dst_t->kind == TY_STRUCT && dst_t->num_fields >= 1 && dst_t->field_ty[0]);
       if (wrap_struct)
@@ -4758,23 +4852,29 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       nir_alu_type dest_type = ty_is_float(vec_t) ? (res_bits == 16 ? nir_type_float16 : nir_type_float32)
                                                   : (res_bits == 16 ? nir_type_uint16 : nir_type_uint32);
 
-      nir_tex_instr *tex;
-      bool use_implicit_lod = (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) && (nops < 7);
-      if (use_implicit_lod) {
-         tex = nir_tex_instr_create(f->sh->nir, 3);
-         tex->op = nir_texop_tex;
-      } else {
-         tex = nir_tex_instr_create(f->sh->nir, 4);
-         tex->op = nir_texop_txl;
-         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
-      }
+      nir_def *bias = NULL;
+      if (use_implicit_lod && have_scalar && air_tex_operand_nonzero(&ops[scalar_idx]))
+         bias = lod;
+      unsigned nsrc = 3u + (use_implicit_lod ? 0u : 1u) + (bias ? 1u : 0u) + (offset ? 1u : 0u) +
+                      (min_lod ? 1u : 0u);
+      nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, nsrc);
+      tex->op = use_implicit_lod ? nir_texop_tex : nir_texop_txl;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       tex->is_array = false;
       tex->coord_components = 2;
       tex->dest_type = dest_type;
-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
-      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
-      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
+      unsigned si = 0;
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
+      if (!use_implicit_lod)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      if (bias)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_bias, bias);
+      if (offset)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      if (min_lod)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_min_lod, min_lod);
       nir_def_init(&tex->instr, &tex->def, 4, res_bits);
       nir_builder_instr_insert(&f->b, &tex->instr);
 
@@ -4937,9 +5037,9 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
 
    case AIR_INTR_SAMPLE_TEXTURE_2D_ARRAY: {
       /* air.sample_texture_2d_array.<type>(tex, samp, uv_v2f, slice_i, is_offset, offset_v2i,
-       *                                    is_lod, lod, min_lod, flags)
-       * Lowers to nir_texop_txl (or implicit-LOD tex when short) with is_array=true and a 3-component
-       * (u, v, slice) coordinate. */
+       *                                    is_lod, lod_or_bias, min_lod, flags)
+       * Lowers to nir_texop_tex (fragment, is_lod=false) or nir_texop_txl with is_array=true and a
+       * 3-component (u, v, slice) coordinate. */
       if (!f->p->allow_textures)
          return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
       if (nops < 4 || !ops[0].is_ptr || !ops[1].is_ptr)
@@ -4955,14 +5055,36 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       nir_def *slice_f = nir_u2f32(&f->b, slice_i);
       nir_def *c3 = nir_vec3(&f->b, nir_channel(&f->b, coord, 0),
                              nir_channel(&f->b, coord, 1), slice_f);
-      nir_def *lod = nir_imm_float(&f->b, 0.0f);
-      if (nops >= 8 && !ops[7].is_ptr && ops[7].v->num_components == 1)
-         lod = ops[7].v->bit_size == 32 ? ops[7].v : nir_f2f_exact(&f->b, ops[7].v, 32);
       nir_def *offset = NULL;
-      if (nops >= 6) {
+      if (nops >= 6 && !ops[4].is_ptr && ops[4].v->bit_size == 1) {
          if (!air_tex_take_offset(f, &ops[4], &ops[5], 2, &offset))
             return fail(f->p, "%s has a malformed texel offset", name);
       }
+      const int lod_flag = air_tex_lod_flag(ops, nops, 6);
+      if (lod_flag == -2)
+         return fail(f->p, "%s requires a constant i1 is_lod flag", name);
+      const bool have_lod_flag = (lod_flag >= 0);
+      unsigned scalar_idx = have_lod_flag ? 7u : 6u;
+      nir_def *lod = nir_imm_float(&f->b, 0.0f);
+      bool have_scalar = false;
+      if (nops > scalar_idx && !ops[scalar_idx].is_ptr && ops[scalar_idx].v->num_components == 1) {
+         have_scalar = true;
+         lod = ops[scalar_idx].v->bit_size == 32 ? ops[scalar_idx].v
+                                                 : nir_f2f_exact(&f->b, ops[scalar_idx].v, 32);
+      }
+      nir_def *min_lod = NULL;
+      if (nops > scalar_idx + 1 && !ops[scalar_idx + 1].is_ptr &&
+          ops[scalar_idx + 1].v->num_components == 1 && air_tex_operand_nonzero(&ops[scalar_idx + 1])) {
+         min_lod = ops[scalar_idx + 1].v->bit_size == 32
+                      ? ops[scalar_idx + 1].v
+                      : nir_f2f_exact(&f->b, ops[scalar_idx + 1].v, 32);
+      }
+      const bool use_implicit_lod =
+         (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) &&
+         (have_lod_flag ? (lod_flag == 0) : (nops < 8));
+      nir_def *bias = NULL;
+      if (use_implicit_lod && have_scalar && air_tex_operand_nonzero(&ops[scalar_idx]))
+         bias = lod;
       nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
       nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
       bool wrap_struct = false;
@@ -4971,8 +5093,8 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       if (res_bits != 16 && res_bits != 32)
          res_bits = 32;
       nir_alu_type dest_type = air_tex_result_type(vec_t);
-      bool use_implicit_lod = (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) && (nops < 8);
-      unsigned nsrc = 3 + (use_implicit_lod ? 0u : 1u) + (offset ? 1u : 0u);
+      unsigned nsrc = 3u + (use_implicit_lod ? 0u : 1u) + (bias ? 1u : 0u) + (offset ? 1u : 0u) +
+                      (min_lod ? 1u : 0u);
       nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, nsrc);
       tex->op = use_implicit_lod ? nir_texop_tex : nir_texop_txl;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -4985,8 +5107,12 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c3);
       if (!use_implicit_lod)
          tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      if (bias)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_bias, bias);
       if (offset)
          tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      if (min_lod)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_min_lod, min_lod);
       nir_def_init(&tex->instr, &tex->def, 4, res_bits);
       nir_builder_instr_insert(&f->b, &tex->instr);
       return air_tex_finish(f, dst_t, &tex->def, out);
@@ -5089,8 +5215,8 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
    }
 
    case AIR_INTR_SAMPLE_DEPTH_2D: {
-      /* air.sample_depth_2d.f32(tex, samp, i32 plane, uv_v2f, is_offset, offset_v2i,
-       *                         is_lod, lod, min_lod, flags) -> { float, i8 } */
+      /* air.sample_depth_2d.f32(tex, samp, [i32 plane], uv_v2f, is_offset, offset_v2i,
+       *                         is_lod, lod_or_bias, min_lod, flags) -> { float, i8 } */
       if (!f->p->allow_textures)
          return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
       if (nops < 3 || !ops[0].is_ptr || !ops[1].is_ptr)
@@ -5108,20 +5234,39 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          coord = nir_f2f_exact(&f->b, coord, 32);
       nir_def *c2 = nir_trim_vector(&f->b, coord, 2);
       nir_def *offset = NULL;
-      if (coord_idx + 2 < nops) {
+      if (nops > coord_idx + 2 && !ops[coord_idx + 1].is_ptr && ops[coord_idx + 1].v->bit_size == 1) {
          if (!air_tex_take_offset(f, &ops[coord_idx + 1], &ops[coord_idx + 2], 2, &offset))
             return fail(f->p, "%s has a malformed texel offset", name);
       }
+      const int lod_flag = air_tex_lod_flag(ops, nops, coord_idx + 3);
+      if (lod_flag == -2)
+         return fail(f->p, "%s requires a constant i1 is_lod flag", name);
+      const bool have_lod_flag = (lod_flag >= 0);
+      unsigned scalar_idx = coord_idx + (have_lod_flag ? 4u : 3u);
       nir_def *lod = nir_imm_float(&f->b, 0.0f);
-      if (coord_idx + 4 < nops && !ops[coord_idx + 4].is_ptr &&
-          ops[coord_idx + 4].v->num_components == 1)
-         lod = ops[coord_idx + 4].v->bit_size == 32 ? ops[coord_idx + 4].v
-                                                    : nir_f2f_exact(&f->b, ops[coord_idx + 4].v, 32);
+      bool have_scalar = false;
+      if (nops > scalar_idx && !ops[scalar_idx].is_ptr && ops[scalar_idx].v->num_components == 1) {
+         have_scalar = true;
+         lod = ops[scalar_idx].v->bit_size == 32 ? ops[scalar_idx].v
+                                                 : nir_f2f_exact(&f->b, ops[scalar_idx].v, 32);
+      }
+      nir_def *min_lod = NULL;
+      if (nops > scalar_idx + 1 && !ops[scalar_idx + 1].is_ptr &&
+          ops[scalar_idx + 1].v->num_components == 1 && air_tex_operand_nonzero(&ops[scalar_idx + 1])) {
+         min_lod = ops[scalar_idx + 1].v->bit_size == 32
+                      ? ops[scalar_idx + 1].v
+                      : nir_f2f_exact(&f->b, ops[scalar_idx + 1].v, 32);
+      }
+      const bool use_implicit_lod =
+         (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) &&
+         (have_lod_flag ? (lod_flag == 0) : (nops <= scalar_idx));
+      nir_def *bias = NULL;
+      if (use_implicit_lod && have_scalar && air_tex_operand_nonzero(&ops[scalar_idx]))
+         bias = lod;
       nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
       nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
-      bool use_implicit_lod = (f->sh->stage == AIR_NIR_STAGE_FRAGMENT) &&
-                              (nops < coord_idx + 5);
-      unsigned nsrc = 3 + (use_implicit_lod ? 0u : 1u) + (offset ? 1u : 0u);
+      unsigned nsrc = 3u + (use_implicit_lod ? 0u : 1u) + (bias ? 1u : 0u) + (offset ? 1u : 0u) +
+                      (min_lod ? 1u : 0u);
       nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, nsrc);
       tex->op = use_implicit_lod ? nir_texop_tex : nir_texop_txl;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -5134,8 +5279,12 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c2);
       if (!use_implicit_lod)
          tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      if (bias)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_bias, bias);
       if (offset)
          tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
+      if (min_lod)
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_min_lod, min_lod);
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&f->b, &tex->instr);
       nir_def *scalar = nir_channel(&f->b, &tex->def, 0);
@@ -9757,6 +9906,10 @@ read_kernel_metadata(air_parser *p)
             m->kind = AIR_ARG_VERTEX_ID;
          } else if (p->stage == AIR_NIR_STAGE_VERTEX && md_has_key(anode, "air.instance_id")) {
             m->kind = AIR_ARG_INSTANCE_ID;
+         } else if ((p->stage == AIR_NIR_STAGE_VERTEX || p->stage == AIR_NIR_STAGE_FRAGMENT) &&
+                    md_has_key(anode, "air.base_instance")) {
+            /* Phase 18: uint base_instance graphics sysval (USER_DATA start_instance word/pair). */
+            m->kind = AIR_ARG_BASE_INSTANCE;
          } else if (p->stage == AIR_NIR_STAGE_VERTEX && md_has_key(anode, "air.vertex_input")) {
             long loc = md_int_after(anode, "air.location_index");
             if (loc < 0 || loc >= 32)
@@ -9776,6 +9929,9 @@ read_kernel_metadata(air_parser *p)
             m->kind = AIR_ARG_FRONT_FACING;
          } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has_key(anode, "air.sample_mask_in")) {
             m->kind = AIR_ARG_SAMPLE_MASK_IN;
+         } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has_key(anode, "air.point_coord")) {
+            /* Phase 18: fragment air.point_coord (float2); allocated a PS input slot after varyings below. */
+            m->kind = AIR_ARG_POINT_COORD;
          } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && md_has_key(anode, "air.fragment_input")) {
             if (next_ps_var >= 32)
                return unsupported(p, "more than 32 fragment shader varying inputs");
@@ -12685,6 +12841,8 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             sh->vs_needs_instance_id = true;
          else if (sh->arg_meta[i].kind == AIR_ARG_VERTEX_INPUT)
             sh->vs_num_inputs++;
+         else if (sh->arg_meta[i].kind == AIR_ARG_BASE_INSTANCE && !sh->arg_meta[i].is_arg_unused)
+            sh->has_base_instance = true;
       }
       sh->vs_has_vertex_inputs = (sh->vs_num_inputs > 0);
    } else if (sh->stage == AIR_NIR_STAGE_FRAGMENT) {
@@ -12732,6 +12890,9 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          } else if (m->kind == AIR_ARG_SAMPLE_MASK_IN) {
             if (!m->is_arg_unused)
                sh->ps_uses_sample_mask_in = true;
+         } else if (m->kind == AIR_ARG_BASE_INSTANCE) {
+            if (!m->is_arg_unused)
+               sh->has_base_instance = true;
          } else if (m->kind == AIR_ARG_FRAG_INPUT) {
             if (m->varying_idx + 1 > sh->ps_num_interp)
                sh->ps_num_interp = m->varying_idx + 1;
@@ -12745,6 +12906,25 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             else if (m->interp_mode == AIR_INTERP_PERSP_CENTER)
                sh->ps_uses_persp_center = true;
          }
+      }
+      /* Phase 18: air.point_coord gets its own PS input slot after every interpolated varying so existing
+       * varying slot numbers and OFFSET fields are unchanged. SPI_PS_INPUT_CNTL_i advertises PT_SPRITE_TEX(1)
+       * with OFFSET(0x20), matching RADV's pcoord slot encoding; the fragment body reads that slot through
+       * nir_load_interpolated_input on a smooth pixel barycentric (which also requires PERSP_CENTER_ENA). */
+      for (unsigned i = 0; i < sh->num_arg_meta; i++) {
+         air_arg_meta *m = &sh->arg_meta[i];
+         if (m->kind != AIR_ARG_POINT_COORD || m->is_arg_unused)
+            continue;
+         if (sh->ps_num_interp >= 32u) {
+            air_nir_err(err, err_len,
+                        "air_nir_compile_text: air.point_coord exceeds the 32-entry PS input limit");
+            free(sh);
+            return AIR_NIR_ERR_UNSUPPORTED;
+         }
+         m->varying_idx = sh->ps_num_interp++;
+         sh->ps_input_cntl[m->varying_idx] = 0x00020020u; /* PT_SPRITE_TEX(1) | OFFSET(0x20) */
+         sh->ps_uses_point_coord = true;
+         sh->ps_uses_persp_center = true;
       }
       /* GFX11 SPI_PS_INPUT_ENA / ADDR hardware invariants (aligned with Mesa radv_compute_spi_ps_input):
        *  1. POS_W_FLOAT_ENA (bit 11) requires at least one PERSP_* barycentric bit (bits 0..3).
@@ -12827,9 +13007,11 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                   m->kind == AIR_ARG_SAMPLER)
             need_tex = true;
       }
+      const unsigned base_inst_words =
+         sh->has_base_instance ? ((sh->stage == AIR_NIR_STAGE_VERTEX) ? 2u : 1u) : 0u;
       const unsigned extra_ud = (need_tex ? 2u : 0u) + (need_nwg ? 3u : 0u) +
                                 (sh->vs_has_attr_ring ? 4u : 0u) +
-                                (sh->vs_has_vertex_inputs ? 2u : 0u);
+                                (sh->vs_has_vertex_inputs ? 2u : 0u) + base_inst_words;
       const bool direct = nb <= AIR_NIR_MAX_BUFFERS && ns <= AIR_NIR_MAX_SCALARS &&
                           nb * 2 + ns <= AIR_NIR_MAX_USER_DATA &&
                           nb * 2 + ns + extra_ud <= AIR_NIR_MAX_USER_DATA;
@@ -12999,6 +13181,14 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       ac_add_arg(&sh->args, AC_ARG_SGPR, 4, AC_ARG_VALUE, &sh->attr_ring_arg);
    if (sh->vs_has_vertex_inputs)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sh->vs_input_table_arg);
+   if (sh->has_base_instance) {
+      /* Phase 18: VS reserves {base_vertex, start_instance} so start_instance is the second word of the
+       * pair the driver already appends to VS USER_DATA; PS takes a single start_instance USER_DATA word.
+       * ac_nir_lower_intrinsics_to_args maps nir_load_base_instance onto sh->args.start_instance. */
+      if (sh->stage == AIR_NIR_STAGE_VERTEX)
+         ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.base_vertex);
+      ac_add_arg(&sh->args, AC_ARG_SGPR, 1, AC_ARG_VALUE, &sh->args.start_instance);
+   }
    if (sh->has_num_workgroups)
       ac_add_arg(&sh->args, AC_ARG_SGPR, 3, AC_ARG_VALUE, &sh->args.num_work_groups);
 
@@ -13055,6 +13245,8 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
          sh->num_user_sgprs += 4;
       if (sh->vs_has_vertex_inputs)
          sh->num_user_sgprs += 2;
+      if (sh->has_base_instance)
+         sh->num_user_sgprs += (sh->stage == AIR_NIR_STAGE_VERTEX) ? 2 : 1;
       if (sh->has_num_workgroups)
          sh->num_user_sgprs += 3;
    } else {
@@ -13062,6 +13254,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                            (sh->has_textures ? 2 : 0) +
                            (sh->vs_has_attr_ring ? 4 : 0) +
                            (sh->vs_has_vertex_inputs ? 2 : 0) +
+                           ((sh->has_base_instance ? ((sh->stage == AIR_NIR_STAGE_VERTEX) ? 2u : 1u) : 0u)) +
                            (sh->has_num_workgroups ? 3 : 0);
       if (sh->num_user_sgprs > AIR_NIR_MAX_USER_DATA) {
          air_nir_err(err, err_len, "air_nir_compile_text: %u user-data words exceed the %u USER_DATA "

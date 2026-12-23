@@ -350,7 +350,16 @@ static int g2_is_valid_prim_type(nvmtl_g2_prim_type_t p)
     return (p == NVMTL_G2_PRIM_TRILIST ||
             p == NVMTL_G2_PRIM_TRISTRIP ||
             p == NVMTL_G2_PRIM_LINELIST ||
+            p == NVMTL_G2_PRIM_LINESTRIP ||
             p == NVMTL_G2_PRIM_POINTLIST);
+}
+
+/* Mesa radv_cmd_buffer.c:257-259 VGT_GS_OUT_PRIM_TYPE selection for the passthrough NGG-VS topology. */
+static uint32_t g2_outprim_for_prim(nvmtl_g2_prim_type_t p)
+{
+    if (p == NVMTL_G2_PRIM_POINTLIST) return NVMTL_G2_V_030998_POINTLIST;
+    if (p == NVMTL_G2_PRIM_LINELIST || p == NVMTL_G2_PRIM_LINESTRIP) return NVMTL_G2_V_030998_LINESTRIP;
+    return NVMTL_G2_V_030998_TRISTRIP;
 }
 
 static int g2_is_valid_depth_sw_mode(uint32_t sw)
@@ -372,21 +381,111 @@ static int g2_spi_ps_input_valid(uint32_t v)
     return 1;
 }
 
-/* Wave 10 W10-NM1 helpers: V# format element size and per-stage buffer count/VA resolution. */
+/* Wave 10 W10-NM1 / Wave 16 W16-NM2: single source of truth for V# format metadata. */
+#define G2_DSEL_1C  (NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_0) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1))
+#define G2_DSEL_2C  (NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1))
+#define G2_DSEL_3C  (NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_Z) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1))
+#define G2_DSEL_4C  (NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_Z) | \
+                     NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_W))
+
+int nvmtl_g2_vbo_format_info(nvmtl_g2_vbo_format_t fmt, nvmtl_g2_vbo_format_desc_t *out)
+{
+    nvmtl_g2_vbo_format_desc_t d;
+    memset(&d, 0, sizeof d);
+    d.dst_sel = G2_DSEL_4C;
+    switch (fmt) {
+    case NVMTL_G2_VBO_FMT_RAW_R32F:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_FLOAT; d.elem_bytes = 4u; d.is_raw = 1; d.is_float32 = 1; break;
+    case NVMTL_G2_VBO_FMT_R32G32_FLOAT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_FLOAT; d.elem_bytes = 8u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R32G32B32_FLOAT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_32_FLOAT; d.elem_bytes = 12u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_32_32_FLOAT; d.elem_bytes = 16u; break;
+    case NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UNORM; d.elem_bytes = 4u; break;
+    case NVMTL_G2_VBO_FMT_R16G16_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_UINT; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R32_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_UINT; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_1C; break;
+    case NVMTL_G2_VBO_FMT_R32_SINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_SINT; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_1C; break;
+    case NVMTL_G2_VBO_FMT_R8G8B8A8_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UINT; d.elem_bytes = 4u; break;
+    /* Wave 16 W16-NM2: expanded vertex format matrix (3-component formats use the 4-component GFX11
+     * format code with DST_SEL W=1, matching Mesa ac_vtx_format_info dst_sel (X,Y,Z,1)). */
+    case NVMTL_G2_VBO_FMT_R32_FLOAT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_FLOAT; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_1C; d.is_float32 = 1; break;
+    case NVMTL_G2_VBO_FMT_R16G16_FLOAT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_FLOAT; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16_FLOAT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_FLOAT; d.elem_bytes = 6u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16A16_FLOAT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_FLOAT; d.elem_bytes = 8u; break;
+    case NVMTL_G2_VBO_FMT_R16G16_SINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_SINT; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16_SINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_SINT; d.elem_bytes = 6u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16A16_SINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_SINT; d.elem_bytes = 8u; break;
+    case NVMTL_G2_VBO_FMT_R16G16_SNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_SNORM; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16_SNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_SNORM; d.elem_bytes = 6u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16A16_SNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_SNORM; d.elem_bytes = 8u; break;
+    case NVMTL_G2_VBO_FMT_R8G8_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_8_8_UINT; d.elem_bytes = 2u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R8G8B8_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UINT; d.elem_bytes = 3u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R8G8_UNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_8_8_UNORM; d.elem_bytes = 2u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R8G8B8_UNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UNORM; d.elem_bytes = 3u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R16G16_UNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_UNORM; d.elem_bytes = 4u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16_UNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_UNORM; d.elem_bytes = 6u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16A16_UNORM:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_UNORM; d.elem_bytes = 8u; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16A16_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_UINT; d.elem_bytes = 8u; break;
+    case NVMTL_G2_VBO_FMT_R32G32_SINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_SINT; d.elem_bytes = 8u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R32G32B32_SINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_32_SINT; d.elem_bytes = 12u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R32G32B32A32_SINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_32_32_SINT; d.elem_bytes = 16u; break;
+    case NVMTL_G2_VBO_FMT_R32G32_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_UINT; d.elem_bytes = 8u; d.dst_sel = G2_DSEL_2C; break;
+    case NVMTL_G2_VBO_FMT_R32G32B32_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_32_UINT; d.elem_bytes = 12u; d.dst_sel = G2_DSEL_3C; break;
+    case NVMTL_G2_VBO_FMT_R32G32B32A32_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_32_32_32_32_UINT; d.elem_bytes = 16u; break;
+    case NVMTL_G2_VBO_FMT_R16G16B16_UINT:
+        d.hw_format = NVMTL_G2_V_008F0C_FMT_16_16_16_16_UINT; d.elem_bytes = 6u; d.dst_sel = G2_DSEL_3C; break;
+    default:
+        return 0;
+    }
+    if (out) *out = d;
+    return 1;
+}
+
 static uint32_t g2_vbo_elem_bytes(nvmtl_g2_vbo_format_t fmt)
 {
-    switch (fmt) {
-    case NVMTL_G2_VBO_FMT_RAW_R32F:          return 4u;
-    case NVMTL_G2_VBO_FMT_R32G32_FLOAT:      return 8u;
-    case NVMTL_G2_VBO_FMT_R32G32B32_FLOAT:   return 12u;
-    case NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT: return 16u;
-    case NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM:    return 4u;
-    case NVMTL_G2_VBO_FMT_R16G16_UINT:       return 4u;
-    case NVMTL_G2_VBO_FMT_R32_UINT:          return 4u;
-    case NVMTL_G2_VBO_FMT_R32_SINT:          return 4u;
-    case NVMTL_G2_VBO_FMT_R8G8B8A8_UINT:     return 4u;
-    default:                                 return 0u;
-    }
+    nvmtl_g2_vbo_format_desc_t d;
+    return nvmtl_g2_vbo_format_info(fmt, &d) ? d.elem_bytes : 0u;
 }
 
 static uint32_t g2_stage_buffer_count(uint32_t n_buffers, uint64_t legacy_ubo_va)
@@ -519,86 +618,17 @@ nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, ui
     if (!g2_is_valid_va(vbo->gpu_va, 4u)) return NVMTL_G2_ERR_ARG;
     if (vbo->size_bytes == 0u || vbo->stride_bytes > 0x3FFFu) return NVMTL_G2_ERR_ARG;
 
-    uint32_t hw_fmt = 0u;
-    uint32_t oob_sel = NVMTL_G2_V_008F0C_OOB_RAW;
-    uint32_t dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
-                       NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
-                       NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_Z) |
-                       NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_W);
-    uint32_t elem_bytes = 0u;
+    nvmtl_g2_vbo_format_desc_t fi;
+    if (!nvmtl_g2_vbo_format_info(vbo->format, &fi)) return NVMTL_G2_ERR_ARG;
+    const uint32_t hw_fmt = fi.hw_format;
+    const uint32_t dst_sel = fi.dst_sel;
+    const uint32_t elem_bytes = fi.elem_bytes;
+    const uint32_t oob_sel = fi.is_raw
+        ? NVMTL_G2_V_008F0C_OOB_RAW
+        : ((vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW);
 
-    switch (vbo->format) {
-    case NVMTL_G2_VBO_FMT_RAW_R32F:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_FLOAT;
-        oob_sel = NVMTL_G2_V_008F0C_OOB_RAW;
-        elem_bytes = 4u;
-        break;
-    case NVMTL_G2_VBO_FMT_R32G32_FLOAT:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_32_FLOAT;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
-                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
-        elem_bytes = 8u;
-        break;
-    case NVMTL_G2_VBO_FMT_R32G32B32_FLOAT:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_32_32_FLOAT;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_Z) |
-                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
-        elem_bytes = 12u;
-        break;
-    case NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_32_32_32_FLOAT;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        elem_bytes = 16u;
-        break;
-    case NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UNORM;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        elem_bytes = 4u;
-        break;
-    case NVMTL_G2_VBO_FMT_R8G8B8A8_UINT:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_8_8_8_8_UINT;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        elem_bytes = 4u;
-        break;
-    case NVMTL_G2_VBO_FMT_R16G16_UINT:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_16_16_UINT;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
-                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
-        elem_bytes = 4u;
-        break;
-    case NVMTL_G2_VBO_FMT_R32_UINT:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_UINT;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_0) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
-                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
-        elem_bytes = 4u;
-        break;
-    case NVMTL_G2_VBO_FMT_R32_SINT:
-        hw_fmt = NVMTL_G2_V_008F0C_FMT_32_SINT;
-        oob_sel = (vbo->stride_bytes > 0u) ? NVMTL_G2_V_008F0C_OOB_STRUCTURED : NVMTL_G2_V_008F0C_OOB_RAW;
-        dst_sel = NVMTL_G2_S_008F0C_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_0) |
-                  NVMTL_G2_S_008F0C_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_0) |
-                  NVMTL_G2_S_008F0C_DST_SEL_W(NVMTL_GFX11_SQ_SEL_1);
-        elem_bytes = 4u;
-        break;
-    default:
-        return NVMTL_G2_ERR_ARG;
-    }
     /* Wave 10 W10-NM1: structured V# strides must hold at least one whole element. */
-    if (vbo->format != NVMTL_G2_VBO_FMT_RAW_R32F && vbo->stride_bytes > 0u &&
-        vbo->stride_bytes < elem_bytes)
+    if (!fi.is_raw && vbo->stride_bytes > 0u && vbo->stride_bytes < elem_bytes)
         return NVMTL_G2_ERR_ARG;
 
     /* Matches ac_build_buffer_descriptor(GFX11, ...) in Mesa ac_descriptors.c:820-885. */
@@ -2042,9 +2072,10 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
         if ((st = g2_emit_ucfg_reg_idx(ib, NVMTL_R_030908_VGT_PRIMITIVE_TYPE, 1u, (uint32_t)d->prim_type)) != NVMTL_G2_OK)
             return st;
     }
-    if (emit_all) {
+    if (emit_all || prev->prim_type != d->prim_type) {
+        const uint32_t outprim = g2_outprim_for_prim(d->prim_type);
         if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030998_VGT_GS_OUT_PRIM_TYPE,
-                                   NVMTL_S_030998_OUTPRIM_TYPE(NVMTL_V_030998_TRISTRIP))) != NVMTL_G2_OK)
+                                   NVMTL_S_030998_OUTPRIM_TYPE(outprim))) != NVMTL_G2_OK)
             return st;
     }
     if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_030928_GE_INDX_OFFSET, (uint32_t)d->base_vertex)) != NVMTL_G2_OK)
@@ -2347,6 +2378,9 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
     int saw_draw = 0;
     int saw_es_pgm = 0, saw_ps_pgm = 0, saw_vgt_stages_ngg = 0, saw_ps_w32 = 0;
     int saw_vgt_prim = 0, saw_num_inst = 0;
+    uint32_t vgt_prim_val = 0u;
+    int saw_outprim = 0;
+    uint32_t outprim_val = 0u;
     int sample_locs_bits = 0;
     uint32_t msaa_state_sc = 0u;
     uint32_t cb_attrib_val[NVMTL_G2_MAX_COLOR_TARGETS] = { 0u, 0u, 0u, 0u };
@@ -2689,7 +2723,19 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                     info->saw_attr_ring_size = 1;
                     info->attr_ring_size_val = v;
                 } else if (r == NVMTL_R_030908_VGT_PRIMITIVE_TYPE) {
+                    if (v != NVMTL_G2_V_008958_DI_PT_POINTLIST &&
+                        v != NVMTL_G2_V_008958_DI_PT_LINELIST &&
+                        v != NVMTL_G2_V_008958_DI_PT_LINESTRIP &&
+                        v != NVMTL_G2_V_008958_DI_PT_TRILIST &&
+                        v != NVMTL_G2_V_008958_DI_PT_TRISTRIP)
+                        return g2_fail_val(info, (uint32_t)pos, "VGT_PRIMITIVE_TYPE unsupported topology");
                     saw_vgt_prim = 1;
+                    vgt_prim_val = v;
+                } else if (r == NVMTL_R_030998_VGT_GS_OUT_PRIM_TYPE) {
+                    if (v > NVMTL_S_030998_OUTPRIM_TYPE(NVMTL_G2_V_030998_TRISTRIP))
+                        return g2_fail_val(info, (uint32_t)pos, "VGT_GS_OUT_PRIM_TYPE invalid value");
+                    saw_outprim = 1;
+                    outprim_val = v;
                 } else if (r == NVMTL_R_030980_GE_PC_ALLOC) {
                     info->saw_ge_pc_alloc = 1;
                     info->ge_pc_alloc_val = v;
@@ -2768,6 +2814,19 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
             info->draw_packet_count++;
             if (!saw_vgt_prim || !saw_num_inst || !saw_es_pgm || !saw_ps_pgm || !saw_vgt_stages_ngg || !saw_ps_w32)
                 return g2_fail_val(info, (uint32_t)pos, "draw emitted before complete NGG-VS/PS/topology setup");
+            if (!saw_outprim)
+                return g2_fail_val(info, (uint32_t)pos, "draw emitted without VGT_GS_OUT_PRIM_TYPE");
+            {
+                /* VGT_GS_OUT_PRIM_TYPE must match the topology class (radv_cmd_buffer.c:257-259). */
+                const uint32_t exp_out = (vgt_prim_val == NVMTL_G2_V_008958_DI_PT_POINTLIST)
+                                             ? NVMTL_G2_V_030998_POINTLIST
+                                             : ((vgt_prim_val == NVMTL_G2_V_008958_DI_PT_LINELIST ||
+                                                 vgt_prim_val == NVMTL_G2_V_008958_DI_PT_LINESTRIP)
+                                                    ? NVMTL_G2_V_030998_LINESTRIP
+                                                    : NVMTL_G2_V_030998_TRISTRIP);
+                if (outprim_val != exp_out)
+                    return g2_fail_val(info, (uint32_t)pos, "VGT_GS_OUT_PRIM_TYPE disagrees with VGT_PRIMITIVE_TYPE");
+            }
             if (!info->saw_spi_ps_input)
                 return g2_fail_val(info, (uint32_t)pos, "draw emitted without SPI_PS_INPUT_ENA/ADDR");
             if (saw_vs_param_export && (!info->saw_attr_ring_base || info->attr_ring_base_val == 0u ||

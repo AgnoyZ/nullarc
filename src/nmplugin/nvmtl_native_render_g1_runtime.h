@@ -311,6 +311,18 @@ int nvmtl_g1_runtime_compile_graphics_air_direct(const char *air, uint32_t stage
                                                  int allow_g2_air_nir,
                                                  nvmtl_g1_runtime_compiled_shader *out);
 
+/* Wave 16 W16-NM3 (Item 266): additive function-constant forwarding wrapper through the direct Graphics ABI v2
+ * loader (`nvmtl_air_nir_compile_graphics[_g2]_ex`). Passing NULL/0/NULL is identical to the direct entry point.
+ * Non-empty FC specs require the loader's NVMTL_AIR_COMPILER_FC=1 / _PHASE15=1 gate; any refusal returns -1. */
+int nvmtl_g1_runtime_compile_graphics_air_fc(const char *air, uint32_t stage, int allow_textures,
+                                             int allow_g2_air_nir,
+                                             const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                             const char *fc_spec_str,
+                                             nvmtl_g1_runtime_compiled_shader *out);
+
+/* Pure FC opt-in gate mirror: exact "1" in NVMTL_AIR_COMPILER_FC or NVMTL_AIR_COMPILER_PHASE15 only. */
+int nvmtl_g1_runtime_fc_optin_enabled(const char *fc_env, const char *phase15_env);
+
 /* Thread-local diagnostic for the most recent G1/direct Graphics ABI v2 compile failure (never NULL, "" if none). */
 const char *nvmtl_g1_runtime_last_compile_error(void);
 

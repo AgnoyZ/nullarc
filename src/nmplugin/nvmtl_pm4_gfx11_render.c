@@ -165,6 +165,21 @@ static const uint32_t k_ref_solid_ps_isa[12] = {
     0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u,
 };
 
+/* Wave 16 W16-NM2: exact 32-bit FP32 solid-color PS (Wave32) for RGBA32Float clears. Hand-assembled with
+ * Mesa's RDNA3 VALU encodings (src/amd/compiler/aco_assembler.cpp emit_vop1_instruction / emit_exp_instruction):
+ *   v_mov_b32 v0, s0     (VOP1 op=0x01, vdst=0, src0=0x100)
+ *   v_mov_b32 v1, s1     (VOP1 op=0x01, vdst=1, src0=0x101)
+ *   v_mov_b32 v2, s2     (VOP1 op=0x01, vdst=2, src0=0x102)
+ *   v_mov_b32 v3, s3     (VOP1 op=0x01, vdst=3, src0=0x103)
+ *   exp mrt0 v0, v1, v2, v3 done        (GFX11 EXP: enabled_mask=0xF, done=1, dest=MRT0)
+ *   s_endpgm + 5x s_code_end (0xBF9F0000) prefetch pad
+ * RSrc metadata matches the FP16 solid PS (4 user SGPRs, Wave32). */
+static const uint32_t k_ref_solid_ps_32abgr_isa[12] = {
+    0x7E000300u, 0x7E020301u, 0x7E040302u, 0x7E060303u,
+    0xF800080Fu, 0x03020100u, 0xBFB00000u, 0xBF9F0000u,
+    0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u, 0xBF9F0000u,
+};
+
 /* Precomputed RSRC words verified against radv_shader.c:1880-1912, 2064-2072, 2332-2591:
  *   NGG-VS: RSRC1 = VGPRS(1) | FLOAT_MODE(0xC0) | DX10_CLAMP(1) | WGP_MODE(1) | GS_VGPR_COMP_CNT(0) = 0x082C0001
  *           RSRC2 = USER_SGPR(0) | ES_VGPR_COMP_CNT(0) | LDS_SIZE(0)                                = 0x00000000
@@ -245,6 +260,88 @@ void nvmtl_gfx11_get_ref_solid_ps(nvmtl_gfx11_ref_shader *out)
     out->user_sgpr_count = 4u;
 }
 
+void nvmtl_gfx11_get_ref_solid_ps_32abgr(nvmtl_gfx11_ref_shader *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->dwords = k_ref_solid_ps_32abgr_isa;
+    out->ndw = (uint32_t)(sizeof(k_ref_solid_ps_32abgr_isa) / sizeof(k_ref_solid_ps_32abgr_isa[0]));
+    out->exec_bytes = 28u;
+    out->rsrc1 = NVMTL_GFX11_REF_PS_RSRC1;
+    out->rsrc2 = NVMTL_GFX11_REF_PS_RSRC2;
+    out->rsrc3 = NVMTL_GFX11_REF_PS_RSRC3;
+    out->rsrc4 = NVMTL_GFX11_REF_PS_RSRC4;
+    out->spi_ps_input_ena = NVMTL_S_0286CC_PERSP_CENTER_ENA(1u);
+    out->spi_ps_input_addr = NVMTL_S_0286CC_PERSP_CENTER_ENA(1u);
+    out->spi_shader_col_format = 9u; /* V_028714_SPI_SHADER_32_ABGR */
+    out->user_sgpr_count = 4u;
+}
+
+/* Wave 16 W16-NM2: per-format CB_COLOR0_INFO / RB+ configuration matching Mesa ac_formats.c:
+ *   ac_get_cb_format + ac_get_cb_number_type + ac_translate_colorswap + ac_set_sx_downconvert_state_for_mrt. */
+typedef struct {
+    uint32_t bpp;
+    uint32_t cb_format;    /* V_028C70_COLOR_* (GFX11 FORMAT field, shift 0) */
+    uint32_t number_type;  /* V_028C70_NUMBER_* */
+    uint32_t comp_swap;    /* V_028C70_SWAP_* */
+    uint32_t blend_clamp;
+    uint32_t round_mode;
+    uint32_t force_alpha1; /* CB_COLOR0_ATTRIB.FORCE_DST_ALPHA_1_GFX11 */
+} rt_format_info;
+
+static int get_rt_format_info(nvmtl_gfx11_rt_format fmt, rt_format_info *out)
+{
+    if (!out) return 0;
+    rt_format_info fi;
+    memset(&fi, 0, sizeof fi);
+    switch (fmt) {
+    case NVMTL_GFX11_RT_RGBA8_UNORM:
+        fi.bpp = 4u; fi.cb_format = NVMTL_V_028C70_COLOR_8_8_8_8;
+        fi.number_type = NVMTL_V_028C70_NUMBER_UNORM; fi.comp_swap = NVMTL_V_028C70_SWAP_STD;
+        fi.blend_clamp = 1u;
+        break;
+    case NVMTL_GFX11_RT_BGRA8_UNORM:
+        fi.bpp = 4u; fi.cb_format = NVMTL_V_028C70_COLOR_8_8_8_8;
+        fi.number_type = NVMTL_V_028C70_NUMBER_UNORM; fi.comp_swap = NVMTL_V_028C70_SWAP_ALT;
+        fi.blend_clamp = 1u;
+        break;
+    case NVMTL_GFX11_RT_RGBA8_SRGB:
+        fi.bpp = 4u; fi.cb_format = NVMTL_V_028C70_COLOR_8_8_8_8;
+        fi.number_type = NVMTL_V_028C70_NUMBER_SRGB; fi.comp_swap = NVMTL_V_028C70_SWAP_STD;
+        fi.blend_clamp = 1u;
+        break;
+    case NVMTL_GFX11_RT_BGRA8_SRGB:
+        fi.bpp = 4u; fi.cb_format = NVMTL_V_028C70_COLOR_8_8_8_8;
+        fi.number_type = NVMTL_V_028C70_NUMBER_SRGB; fi.comp_swap = NVMTL_V_028C70_SWAP_ALT;
+        fi.blend_clamp = 1u;
+        break;
+    case NVMTL_GFX11_RT_R8_UNORM:
+        fi.bpp = 1u; fi.cb_format = NVMTL_V_028C70_COLOR_8;
+        fi.number_type = NVMTL_V_028C70_NUMBER_UNORM; fi.comp_swap = NVMTL_V_028C70_SWAP_STD;
+        fi.blend_clamp = 1u; fi.force_alpha1 = 1u;
+        break;
+    case NVMTL_GFX11_RT_RG8_UNORM:
+        fi.bpp = 2u; fi.cb_format = NVMTL_V_028C70_COLOR_8_8;
+        fi.number_type = NVMTL_V_028C70_NUMBER_UNORM; fi.comp_swap = NVMTL_V_028C70_SWAP_STD;
+        fi.blend_clamp = 1u; fi.force_alpha1 = 1u;
+        break;
+    case NVMTL_GFX11_RT_RGBA16_FLOAT:
+        fi.bpp = 8u; fi.cb_format = NVMTL_V_028C70_COLOR_16_16_16_16;
+        fi.number_type = NVMTL_V_028C70_NUMBER_FLOAT; fi.comp_swap = NVMTL_V_028C70_SWAP_STD;
+        fi.blend_clamp = 0u; fi.round_mode = 1u;
+        break;
+    case NVMTL_GFX11_RT_RGBA32_FLOAT:
+        fi.bpp = 16u; fi.cb_format = NVMTL_V_028C70_COLOR_32_32_32_32;
+        fi.number_type = NVMTL_V_028C70_NUMBER_FLOAT; fi.comp_swap = NVMTL_V_028C70_SWAP_STD;
+        fi.blend_clamp = 0u; fi.round_mode = 1u;
+        break;
+    default:
+        return 0;
+    }
+    *out = fi;
+    return 1;
+}
+
 static nvmtl_gfx11_render_status validate_rt_desc(const nvmtl_gfx11_rt_desc *rt)
 {
     if (!rt) return NVMTL_GFX11_RENDER_ERR_ARG;
@@ -253,15 +350,18 @@ static nvmtl_gfx11_render_status validate_rt_desc(const nvmtl_gfx11_rt_desc *rt)
     if (rt->width == 0 || rt->height == 0 ||
         rt->width > NVMTL_GFX11_RT_MAX_DIM || rt->height > NVMTL_GFX11_RT_MAX_DIM)
         return NVMTL_GFX11_RENDER_ERR_RT_DIM;
-    if (rt->format != NVMTL_GFX11_RT_RGBA8_UNORM && rt->format != NVMTL_GFX11_RT_BGRA8_UNORM)
+    rt_format_info fi;
+    if (!get_rt_format_info(rt->format, &fi))
         return NVMTL_GFX11_RENDER_ERR_RT_FORMAT;
-    const uint64_t min_pitch = (uint64_t)rt->width * 4ull;
+    const uint64_t min_pitch = (uint64_t)rt->width * (uint64_t)fi.bpp;
     if ((uint64_t)rt->pitch_bytes < min_pitch)
         return NVMTL_GFX11_RENDER_ERR_RT_PITCH;
     if ((rt->pitch_bytes & (NVMTL_GFX11_RT_PITCH_ALIGN - 1u)) != 0)
         return NVMTL_GFX11_RENDER_ERR_RT_PITCH;
-    /* MIP0_WIDTH encodes (pitch_pixels - 1) in 14 bits -> max 16384 pixels (65536 bytes/row). */
-    const uint32_t pitch_pixels = rt->pitch_bytes / 4u;
+    if ((rt->pitch_bytes % fi.bpp) != 0u)
+        return NVMTL_GFX11_RENDER_ERR_RT_PITCH;
+    /* MIP0_WIDTH encodes (pitch_pixels - 1) in 14 bits -> max 16384 pixels. */
+    const uint32_t pitch_pixels = rt->pitch_bytes / fi.bpp;
     if (pitch_pixels == 0 || pitch_pixels > NVMTL_GFX11_RT_MAX_DIM)
         return NVMTL_GFX11_RENDER_ERR_RT_PITCH;
     return NVMTL_GFX11_RENDER_OK;
@@ -277,13 +377,14 @@ static nvmtl_gfx11_render_status validate_shader_binding(const nvmtl_gfx11_shade
     return NVMTL_GFX11_RENDER_OK;
 }
 
-nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
+nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw_ex(
     nvmtl_gfx11_render_draw_desc *out,
     const nvmtl_gfx11_rt_desc *rt,
     nvmtl_gfx11_blend_mode blend,
     uint64_t vs_isa_va,
     uint64_t ps_isa_va,
-    const float rgba[4])
+    const float rgba[4],
+    uint32_t spi_col_format)
 {
     if (!out || !rt || !rgba) return NVMTL_GFX11_RENDER_ERR_ARG;
     nvmtl_gfx11_render_status st = validate_rt_desc(rt);
@@ -295,10 +396,17 @@ nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
     if (!is_valid_gfx11_va(vs_isa_va, NVMTL_GFX11_ISA_ALIGN) ||
         !is_valid_gfx11_va(ps_isa_va, NVMTL_GFX11_ISA_ALIGN))
         return NVMTL_GFX11_RENDER_ERR_SHADER_VA;
+    /* Export format must match the reference PS shape (FP16_ABGR for 8/16-bit, 32_ABGR for RGBA32F). */
+    const uint32_t want_spi = (rt->format == NVMTL_GFX11_RT_RGBA32_FLOAT)
+                                  ? 9u /* V_028714_SPI_SHADER_32_ABGR */
+                                  : NVMTL_V_028714_SPI_SHADER_FP16_ABGR;
+    if ((spi_col_format & ~0xFu) != 0u || spi_col_format != want_spi)
+        return NVMTL_GFX11_RENDER_ERR_SHADER_META;
 
     nvmtl_gfx11_ref_shader vs_ref, ps_ref;
     nvmtl_gfx11_get_ref_fullscreen_ngg_vs(&vs_ref);
-    nvmtl_gfx11_get_ref_solid_ps(&ps_ref);
+    if (spi_col_format == 9u) nvmtl_gfx11_get_ref_solid_ps_32abgr(&ps_ref);
+    else nvmtl_gfx11_get_ref_solid_ps(&ps_ref);
 
     memset(out, 0, sizeof *out);
     out->rt = *rt;
@@ -324,11 +432,23 @@ nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
 
     out->spi_ps_input_ena = ps_ref.spi_ps_input_ena;
     out->spi_ps_input_addr = ps_ref.spi_ps_input_addr;
-    out->spi_shader_col_format = ps_ref.spi_shader_col_format;
+    out->spi_shader_col_format = spi_col_format;
     out->vertex_count = 3u;
     out->instance_count = 1u;
     out->prim_type = NVMTL_V_008958_DI_PT_TRILIST;
     return NVMTL_GFX11_RENDER_OK;
+}
+
+nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
+    nvmtl_gfx11_render_draw_desc *out,
+    const nvmtl_gfx11_rt_desc *rt,
+    nvmtl_gfx11_blend_mode blend,
+    uint64_t vs_isa_va,
+    uint64_t ps_isa_va,
+    const float rgba[4])
+{
+    return nvmtl_gfx11_init_solid_fullscreen_draw_ex(out, rt, blend, vs_isa_va, ps_isa_va, rgba,
+                                                     NVMTL_V_028714_SPI_SHADER_FP16_ABGR);
 }
 
 /* ---- Stage 1: GFX11 Phoenix IP_GFX Preamble (radv_queue.c:700-825, ac_cmdbuf.c:438-625) ------------------------- */
@@ -611,25 +731,25 @@ nvmtl_gfx11_render_status nvmtl_gfx11_emit_cb0(nvmtl_gfx11_ib *ib, const nvmtl_g
         return NVMTL_GFX11_RENDER_ERR_BLEND_MODE;
     }
 
-    const uint32_t comp_swap = (rt->format == NVMTL_GFX11_RT_BGRA8_UNORM)
-                                   ? NVMTL_V_028C70_SWAP_ALT
-                                   : NVMTL_V_028C70_SWAP_STD;
+    rt_format_info fi;
+    if (!get_rt_format_info(rt->format, &fi)) return NVMTL_GFX11_RENDER_ERR_RT_FORMAT;
     const uint32_t cb_color0_view = NVMTL_S_028C6C_SLICE_START(0u) |
                                     NVMTL_S_028C6C_SLICE_MAX_GFX10(0u) |
                                     NVMTL_S_028C6C_MIP_LEVEL_GFX10(0u);
-    const uint32_t cb_color0_info = NVMTL_S_028C70_FORMAT_GFX11(NVMTL_V_028C70_COLOR_8_8_8_8) |
-                                    NVMTL_S_028C70_NUMBER_TYPE(NVMTL_V_028C70_NUMBER_UNORM) |
-                                    NVMTL_S_028C70_COMP_SWAP(comp_swap) |
-                                    NVMTL_S_028C70_BLEND_CLAMP(1u) |
-                                    NVMTL_S_028C70_SIMPLE_FLOAT(1u);
+    const uint32_t cb_color0_info = NVMTL_S_028C70_FORMAT_GFX11(fi.cb_format) |
+                                    NVMTL_S_028C70_NUMBER_TYPE(fi.number_type) |
+                                    NVMTL_S_028C70_COMP_SWAP(fi.comp_swap) |
+                                    NVMTL_S_028C70_BLEND_CLAMP(fi.blend_clamp) |
+                                    NVMTL_S_028C70_SIMPLE_FLOAT(1u) |
+                                    NVMTL_S_028C70_ROUND_MODE(fi.round_mode);
     const uint32_t cb_color0_attrib = NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(0u) |
-                                      NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(0u);
+                                      NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(fi.force_alpha1);
     const uint32_t cb_color0_fdcc = 0u; /* DCC disabled for SW_LINEAR */
 
     const uint64_t base_256b = rt->gpu_va >> 8;
     const uint32_t cb_color0_base = (uint32_t)(base_256b & 0xFFFFFFFFull);
     const uint32_t cb_color0_base_ext = NVMTL_S_028E40_BASE_256B((uint32_t)(base_256b >> 32));
-    const uint32_t pitch_pixels = rt->pitch_bytes / 4u;
+    const uint32_t pitch_pixels = rt->pitch_bytes / fi.bpp;
     const uint32_t cb_color0_attrib2 = NVMTL_S_028EC0_MIP0_HEIGHT(rt->height - 1u) |
                                        NVMTL_S_028EC0_MIP0_WIDTH(pitch_pixels - 1u) |
                                        NVMTL_S_028EC0_MAX_MIP(0u);
@@ -655,12 +775,19 @@ nvmtl_gfx11_render_status nvmtl_gfx11_emit_cb0(nvmtl_gfx11_ib *ib, const nvmtl_g
     if ((st = emit_ctx_reg(ib, NVMTL_R_028808_CB_COLOR_CONTROL, cb_color_ctrl)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_028780_CB_BLEND0_CONTROL, cb_blend0)) != NVMTL_GFX11_RENDER_OK) return st;
 
-    /* RB+ / SX downconvert + blend opt (ac_formats.c:870-879, radv_cmd_buffer.c:3185-3187, 13536) */
+    /* RB+ / SX downconvert + blend opt (ac_formats.c:870-879, radv_cmd_buffer.c:3185-3187, 13536).
+     * Mirrors ac_set_sx_downconvert_state_for_mrt(): only the FP16_ABGR export needs the 8-bit RB+ downconvert
+     * (SRGB RTs keep epsilon 0); 16F/32F/32_ABGR exports need no downconvert. */
     uint32_t sx_downconvert = 0u;
     uint32_t sx_epsilon = 0u;
     if ((spi_shader_col_format & 0xFu) == NVMTL_V_028714_SPI_SHADER_FP16_ABGR) {
-        sx_downconvert = NVMTL_V_028754_SX_RT_EXPORT_8_8_8_8;
-        sx_epsilon = NVMTL_V_028758_8BIT_FORMAT_0_5;
+        if (fi.cb_format == NVMTL_V_028C70_COLOR_8 ||
+            fi.cb_format == NVMTL_V_028C70_COLOR_8_8 ||
+            fi.cb_format == NVMTL_V_028C70_COLOR_8_8_8_8) {
+            sx_downconvert = NVMTL_V_028754_SX_RT_EXPORT_8_8_8_8;
+            if (fi.number_type != NVMTL_V_028C70_NUMBER_SRGB)
+                sx_epsilon = NVMTL_V_028758_8BIT_FORMAT_0_5;
+        }
     }
     const uint32_t sx_seq[3] = { sx_downconvert, sx_epsilon, 0u };
     if ((st = emit_ctx_reg_seq(ib, NVMTL_R_028754_SX_PS_DOWNCONVERT, sx_seq, 3u)) != NVMTL_GFX11_RENDER_OK) return st;

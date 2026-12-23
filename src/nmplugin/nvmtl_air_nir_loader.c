@@ -180,6 +180,53 @@ static int air_ll_mentions_unverified_gfx_outputs(const char *ll)
            strstr(ll, "air.viewport_array_index") != NULL;
 }
 
+/* Phase 18 runtime guard helpers. Match actual AIR descriptor type spellings while ignoring argument-buffer
+ * `texture2d_array_wrapper` type names and array_ref<texture2d_array<...>> handles (which have their own
+ * array_ref / ARGBUF guards). depth2d_array / depthcube remain unsupported. */
+static int air_ll_mentions_texture2d_array_descriptor(const char *ll)
+{
+    if (!ll)
+        return 0;
+    const char *p = ll;
+    while ((p = strstr(p, "texture2d_array")) != NULL) {
+        const size_t off = (size_t)(p - ll);
+        const int is_wrapper = strncmp(p + strlen("texture2d_array"), "_wrapper", 8) == 0;
+        const int is_array_ref = off >= 10u && memcmp(p - 10, "array_ref<", 10) == 0;
+        if (!is_wrapper && !is_array_ref)
+            return 1;
+        p += strlen("texture2d_array");
+    }
+    return 0;
+}
+
+static int air_ll_mentions_depth2d_array(const char *ll)
+{
+    if (!ll)
+        return 0;
+    const char *p = ll;
+    while ((p = strstr(p, "depth2d_array")) != NULL) {
+        if (strncmp(p + strlen("depth2d_array"), "_wrapper", 8) != 0)
+            return 1;
+        p += strlen("depth2d_array");
+    }
+    return 0;
+}
+
+static int air_ll_mentions_depth2d_descriptor(const char *ll)
+{
+    if (!ll)
+        return 0;
+    const char *p = ll;
+    while ((p = strstr(p, "depth2d")) != NULL) {
+        const int is_array = strncmp(p + strlen("depth2d"), "_array", 6) == 0;
+        const int is_wrapper = strncmp(p + strlen("depth2d"), "_wrapper", 8) == 0;
+        if (!is_array && !is_wrapper)
+            return 1;
+        p += strlen("depth2d");
+    }
+    return 0;
+}
+
 /* Phase 15 always-fail-closed guard for AIR features not lowered by the dylib compiler (raytracing,
  * mesh/object shaders, tessellation patches, unsupported texture dimensions/array_ref forms). These stay
  * refused pre-dlopen even when NVMTL_AIR_COMPILER_PHASE15=1 is active. */
@@ -197,6 +244,7 @@ static int air_ll_mentions_unsupported_runtime_feature(const char *ll)
            strstr(ll, "air.patch") != NULL ||
            strstr(ll, "texturecube_array") != NULL ||
            strstr(ll, "depthcube") != NULL ||
+           air_ll_mentions_depth2d_array(ll) ||
            strstr(ll, "texture1d") != NULL ||
            strstr(ll, "texture2d_ms") != NULL ||
            strstr(ll, "texture_buffer") != NULL ||
@@ -302,6 +350,17 @@ int nvmtl_air_nir_tex3d_selected(const char *phase15_env, const char *tex3d_env)
 int nvmtl_air_nir_tex3d_enabled(void)
 {
     return nvmtl_air_nir_tex3d_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), getenv(NVMTL_AIR_NIR_ENV_TEX3D));
+}
+
+int nvmtl_air_nir_gfx_tex_ext_selected(const char *gfx_tex_ext_env)
+{
+    return (gfx_tex_ext_env && gfx_tex_ext_env[0] == '1' && gfx_tex_ext_env[1] == '\0') ? 1 : 0;
+}
+
+int nvmtl_air_nir_gfx_tex_ext_enabled(void)
+{
+    return nvmtl_air_nir_gfx_tex_ext_selected(getenv(NVMTL_AIR_NIR_ENV_GFX_TEX_EXT)) ||
+           nvmtl_air_nir_textures_enabled();
 }
 
 uint32_t nvmtl_air_nir_fc_type_from_mtl_datatype(uint32_t mtl_data_type)
@@ -799,6 +858,16 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
         pthread_mutex_unlock(&g_loader.lock);
         set_err(err, err_len, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
         set_compile_diag(out, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 18: depth2d descriptors stay fail-closed without the texture opt-in (NVMTL_AIR_COMPILER_TEX=1
+     * or Phase 15 TEX3D=1). */
+    if (air_ll_mentions_depth2d_descriptor(ll) && !allow_tex) {
+        g_loader.tel.unsupported_fallbacks++;
+        g_loader.tel.fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        set_err(err, err_len, "AIR depth2d descriptors are not supported at runtime (fail closed)");
+        set_compile_diag(out, "AIR depth2d descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
     /* Phase 13/15: texture3d/texturecube stay strictly fail-closed by default; opt-in via
@@ -1338,15 +1407,20 @@ static int air_parse_bindings(const char *ll, int allow_tex, int allow_argbuf, i
                 return 0;
             if (is_tex) {
                 /* Plain 2D textures are always accepted; 2D-array with TEX=1; 3D and cube with
-                 * Phase 15 TEX3D=1 / PHASE15=1. Every other texture shape fails closed. */
+                 * Phase 15 TEX3D=1 / PHASE15=1; depth2d only with TEX opt-in (Phase 18 kind). Every
+                 * other texture shape fails closed. */
                 const int is_array = air_mem_find(c, clen, "texture2d_array") != NULL;
                 const int is_3d = air_mem_find(c, clen, "texture3d") != NULL;
                 const int is_cube = air_mem_find(c, clen, "texturecube") != NULL;
+                const int is_depth = air_mem_find(c, clen, "depth2d") != NULL;
                 if (air_mem_find(c, clen, "texturecube_array") || air_mem_find(c, clen, "depthcube") ||
+                    air_mem_find(c, clen, "depth2d_array") ||
                     air_mem_find(c, clen, "texture1d") || air_mem_find(c, clen, "texture2d_ms") ||
                     air_mem_find(c, clen, "texture_buffer"))
                     return 0;
                 if (is_array && !allow_tex)
+                    return 0;
+                if (is_depth && !allow_tex)
                     return 0;
                 if ((is_3d || is_cube) && !allow_tex3d)
                     return 0;
@@ -1356,6 +1430,8 @@ static int air_parse_bindings(const char *ll, int allow_tex, int allow_argbuf, i
                 } else if (is_cube) {
                     texs[ntslots].kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE;
                     has_tex3d_or_cube = 1u;
+                } else if (is_depth) {
+                    texs[ntslots].kind = NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D;
                 } else {
                     texs[ntslots].kind = is_array ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY
                                                   : NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D;
@@ -1492,6 +1568,7 @@ typedef struct {
     int      has_loc;
     uint32_t kind;
     uint32_t access_write;
+    uint32_t tex_kind;   /* Phase 18: NVMTL_AIR_NIR_TEX_KIND_* for texture slots */
 } air_gfx_elem;
 
 /* Return the metadata node text after '=' with leading whitespace skipped. `line` is the full "!N = ..." line. */
@@ -1710,6 +1787,30 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
                 elems[n_elems].access_write =
                     (is_tex && (air_has_token(abody, ablen, "air.write") ||
                                 air_has_token(abody, ablen, "air.read_write"))) ? 1u : 0u;
+                elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
+                if (is_tex) {
+                    /* Phase 18: map AIR texture type spellings to the slot kind contract. depth2d_array /
+                     * cube_array / 1D / MS / buffer shapes stay unsupported fail-closed. */
+                    if (air_mem_find(abody, ablen, "depth2d_array") ||
+                        air_mem_find(abody, ablen, "depthcube") ||
+                        air_mem_find(abody, ablen, "texturecube_array") ||
+                        air_mem_find(abody, ablen, "texture1d") ||
+                        air_mem_find(abody, ablen, "texture2d_ms") ||
+                        air_mem_find(abody, ablen, "texture_buffer")) {
+                        set_err(err, err_len, "graphics AIR texture shape is unsupported");
+                        return 0;
+                    }
+                    if (air_mem_find(abody, ablen, "depth2d"))
+                        elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D;
+                    else if (air_mem_find(abody, ablen, "texture2d_array"))
+                        elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY;
+                    else if (air_mem_find(abody, ablen, "texture3d"))
+                        elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D;
+                    else if (air_mem_find(abody, ablen, "texturecube"))
+                        elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE;
+                    else
+                        elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D;
+                }
                 n_elems++;
                 if (is_tex) n_tex++; else n_samp++;
                 continue;
@@ -1803,8 +1904,18 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
             return 0;
         }
         nvmtl_air_nir_tex_slot *ts = &out->tex_slots[tslot];
-        ts->kind = (elems[i].kind == NVMTL_AIR_GFX_ELEM_TEXTURE) ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D
+        ts->kind = (elems[i].kind == NVMTL_AIR_GFX_ELEM_TEXTURE) ? elems[i].tex_kind
                                                                  : NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
+        if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY ||
+            ts->kind == NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D) {
+            /* Phase 18: texture2d_array / depth2d graphics binding admission is explicit opt-in only. */
+            if (!nvmtl_air_nir_gfx_tex_ext_enabled()) {
+                set_err(err, err_len,
+                        "graphics AIR texture2d_array/depth2d bindings require "
+                        "NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 or NVMTL_AIR_COMPILER_TEX=1 (fail closed)");
+                return 0;
+            }
+        }
         ts->metal_index = (uint32_t)loc;
         ts->table_byte_off = tslot * 32u;
         ts->access_write = elems[i].access_write;
@@ -1872,6 +1983,7 @@ static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t er
             const int allow_tex3d_slot = nvmtl_air_nir_tex3d_enabled();
             if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D ||
                 ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY ||
+                ts->kind == NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D ||
                 (allow_tex3d_slot && (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D ||
                                       ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE))) {
                 seen_t++;
@@ -2499,6 +2611,29 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
         set_err(err, err_len, "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
         set_gfx_diag(out,
                      "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Phase 18 controlled guard relaxations: texture2d_array and depth2d graphics modules are admitted
+     * only under the explicit opt-in token (NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 or NVMTL_AIR_COMPILER_TEX=1);
+     * the default is fail-closed before dlopen. depth2d admission is enforced on the G2 native render compile
+     * entry (where the depth T# encoder lands) while the legacy Graphics ABI v2 compile path keeps the
+     * Phase 13 depth2d compare contract intact. */
+    if (air_ll_mentions_texture2d_array_descriptor(ll) && !nvmtl_air_nir_gfx_tex_ext_enabled()) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len,
+                "AIR texture2d_array graphics descriptors are not supported at runtime (fail closed)");
+        set_gfx_diag(out,
+                     "AIR texture2d_array graphics descriptors are not supported at runtime (fail closed)");
+        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    if (g2_selection && air_ll_mentions_depth2d_descriptor(ll) && !nvmtl_air_nir_gfx_tex_ext_enabled()) {
+        g_loader.tel.graphics_unsupported_fallbacks++;
+        pthread_mutex_unlock(&g_loader.lock);
+        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+        set_err(err, err_len, "AIR depth2d graphics descriptors are not supported at runtime (fail closed)");
+        set_gfx_diag(out, "AIR depth2d graphics descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
     /* Phase 14/15: AIR function constants stay strictly fail-closed for graphics modules by default; opt-in via

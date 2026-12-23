@@ -4,10 +4,13 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * nvmtl_native_telemetry.c - Wave 14 (W14-NM2 / Item 250) structured
- * telemetry summary formatter. Pure C11, no driver/GPU dependencies.
+ * telemetry summary formatter + Wave 16 (W16-NM3 / Item 266) real-app
+ * hit-rate / 13-bucket histogram extension. Pure C11, no driver/GPU
+ * dependencies.
  */
 #include "nvmtl_native_telemetry.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -28,14 +31,124 @@ static void telemetry_sanitize_tag(const char *tag, char *out, size_t cap)
     out[n] = '\0';
 }
 
-static size_t telemetry_finish(char *buf, size_t cap, int n)
+void nvmtl_native_telemetry_sanitize_app(const char *progname, char *out, size_t cap)
 {
-    if (n < 0) { if (cap) buf[0] = '\0'; return 0u; }
-    if ((size_t)n >= cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!progname || !progname[0]) return;
+    /* Exact executable basename only: drop any directory prefix defensively so a
+     * caller that passes a path can never leak host/user paths. */
+    const char *base = progname;
+    for (const char *p = progname; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    if (!base[0]) return;
+    size_t n = 0u;
+    for (size_t i = 0u; base[i] && n + 1u < cap; i++) {
+        const unsigned char c = (unsigned char)base[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+            out[n++] = (char)c;
+        } else {
+            out[n++] = '_';
+        }
+    }
+    out[n] = '\0';
+}
+
+static size_t telemetry_append(char *buf, size_t cap, size_t off, const char *fmt, ...)
+{
+    if (!buf || cap == 0u) return 0u;
+    if (off >= cap) return cap - 1u;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(buf + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
         buf[cap - 1u] = '\0';
         return cap - 1u;
     }
-    return (size_t)n;
+    const size_t un = (size_t)n;
+    if (off + un >= cap) {
+        buf[cap - 1u] = '\0';
+        return cap - 1u;
+    }
+    return off + un;
+}
+
+/* Wave 16: 13-bucket G2 refusal histogram keys (index == mask bit 0..12 == 0x1..0x1000). */
+static const char *const kG2HistKeys[NVMTL_NATIVE_TELEMETRY_G2_REASON_COUNT] = {
+    "g2_fallback_gate_off",
+    "g2_fallback_depth_unaligned_or_linear",
+    "g2_fallback_unsupported_mrt",
+    "g2_fallback_unsupported_format",
+    "g2_fallback_unsupported_state",
+    "g2_fallback_shader_compile_reject",
+    "g2_fallback_invariant_reject",
+    "g2_fallback_null_or_malformed",
+    "g2_fallback_io_or_submit",
+    "g2_fallback_unsupported_texture",
+    "g2_fallback_unsupported_msaa",
+    "g2_fallback_unsupported_resolve",
+    "g2_fallback_unsupported_clear",
+};
+
+typedef struct {
+    const char *key;
+    uint64_t    val;
+} telemetry_u64_field;
+
+static uint64_t telemetry_rate_ppm(uint64_t num, uint64_t den)
+{
+    if (den == 0ull) return 0ull;
+    return (num * 1000000ull) / den;
+}
+
+/* Build the ordered list of Wave 16 conditional fields. Returns count. */
+static size_t telemetry_collect_extra(const nvmtl_native_telemetry_counters *c,
+                                      telemetry_u64_field *out, size_t cap)
+{
+    size_t n = 0u;
+#define TEL_PUSH(k, v) do { if (n < cap) { out[n].key = (k); out[n].val = (v); n++; } } while (0)
+    TEL_PUSH("g2_attempts", c->g2_attempts);
+    TEL_PUSH("g2_submits", c->g2_submits);
+    TEL_PUSH("g2_pass_attempts", c->g2_pass_attempts);
+    TEL_PUSH("g2_passes_native", c->g2_passes_native);
+    TEL_PUSH("g2_cb_total", c->g2_cb_total);
+    TEL_PUSH("g2_cb_native", c->g2_cb_native);
+    TEL_PUSH("g2_compile_rejects", c->g2_compile_rejects);
+    if (c->g2_pass_attempts != 0ull)
+        TEL_PUSH("g2_pass_hit_rate_ppm", telemetry_rate_ppm(c->g2_passes_native, c->g2_pass_attempts));
+    if (c->g2_cb_total != 0ull)
+        TEL_PUSH("g2_cb_hit_rate_ppm", telemetry_rate_ppm(c->g2_cb_native, c->g2_cb_total));
+    for (uint32_t i = 0u; i < NVMTL_NATIVE_TELEMETRY_G2_REASON_COUNT; i++)
+        TEL_PUSH(kG2HistKeys[i], c->g2_fallback_hist[i]);
+    TEL_PUSH("g2_cb_mixed_encoder_fallbacks", c->g2_cb_mixed_encoder_fallbacks);
+    TEL_PUSH("g2_cb_uncommitted_enqueue_fallbacks", c->g2_cb_uncommitted_enqueue_fallbacks);
+    TEL_PUSH("g2_cb_event_overflow_fallbacks", c->g2_cb_event_overflow_fallbacks);
+    TEL_PUSH("g2_coh_radv_boundaries", c->g2_coh_radv_boundaries);
+    TEL_PUSH("g2_coh_desync_rejects", c->g2_coh_desync_rejects);
+    TEL_PUSH("multipass_attempts", c->multipass_attempts);
+    TEL_PUSH("multipass_submits", c->multipass_submits);
+    TEL_PUSH("multipass_fallbacks", c->multipass_fallbacks);
+    TEL_PUSH("multipass_passes_emitted", c->multipass_passes_emitted);
+    TEL_PUSH("multipass_transitions_emitted", c->multipass_transitions_emitted);
+    TEL_PUSH("multipass_rt_to_tex_edges", c->multipass_rt_to_tex_edges);
+    TEL_PUSH("blit_native_ok", c->blit_native_ok);
+    TEL_PUSH("blit_native_fallbacks", c->blit_native_fallbacks);
+    TEL_PUSH("blit_native_cb_submitted", c->blit_native_cb_submitted);
+    TEL_PUSH("blit_native_bytes", c->blit_native_bytes);
+    TEL_PUSH("blit_copy_buf", c->blit_copy_buf);
+    TEL_PUSH("blit_fill_buf", c->blit_fill_buf);
+    TEL_PUSH("blit_buf_to_tex", c->blit_buf_to_tex);
+    TEL_PUSH("blit_tex_to_buf", c->blit_tex_to_buf);
+    TEL_PUSH("blit_tex_to_tex", c->blit_tex_to_tex);
+    TEL_PUSH("air_nir_graphics_unsupported_fallbacks", c->air_nir_graphics_unsupported_fallbacks);
+    TEL_PUSH("air_nir_graphics_compile_failures", c->air_nir_graphics_compile_failures);
+    TEL_PUSH("native_fallback_forced", c->native_fallback_forced);
+    TEL_PUSH("native_transport_failures", c->native_transport_failures);
+#undef TEL_PUSH
+    return n;
 }
 
 size_t nvmtl_native_telemetry_format_kv(const nvmtl_native_telemetry_counters *c,
@@ -44,8 +157,10 @@ size_t nvmtl_native_telemetry_format_kv(const nvmtl_native_telemetry_counters *c
     if (!c || !buf || cap == 0u) return 0u;
     char t[48];
     telemetry_sanitize_tag(tag, t, sizeof t);
-    const int n = snprintf(
-        buf, cap,
+    buf[0] = '\0';
+    size_t off = 0u;
+    off = telemetry_append(
+        buf, cap, off,
         "%s tag=%s "
         "g2_native_draws=%llu g2_radv_fallbacks=%llu "
         "air_nir_compute_hits=%llu air_nir_graphics_hits=%llu "
@@ -69,7 +184,20 @@ size_t nvmtl_native_telemetry_format_kv(const nvmtl_native_telemetry_counters *c
         (unsigned long long)c->surfshare_releases,
         (unsigned long long)c->surfshare_live_end,
         (unsigned long long)c->surfshare_peak_live);
-    return telemetry_finish(buf, cap, n);
+
+    char app[NVMTL_NATIVE_TELEMETRY_APP_MAX];
+    nvmtl_native_telemetry_sanitize_app(c->app, app, sizeof app);
+    if (app[0])
+        off = telemetry_append(buf, cap, off, " app=%s", app);
+
+    telemetry_u64_field fields[64];
+    const size_t nf = telemetry_collect_extra(c, fields, sizeof fields / sizeof fields[0]);
+    for (size_t i = 0u; i < nf; i++) {
+        if (fields[i].val == 0ull) continue;
+        off = telemetry_append(buf, cap, off, " %s=%llu", fields[i].key,
+                               (unsigned long long)fields[i].val);
+    }
+    return off;
 }
 
 size_t nvmtl_native_telemetry_format_json(const nvmtl_native_telemetry_counters *c,
@@ -78,8 +206,10 @@ size_t nvmtl_native_telemetry_format_json(const nvmtl_native_telemetry_counters 
     if (!c || !buf || cap == 0u) return 0u;
     char t[48];
     telemetry_sanitize_tag(tag, t, sizeof t);
-    const int n = snprintf(
-        buf, cap,
+    buf[0] = '\0';
+    size_t off = 0u;
+    off = telemetry_append(
+        buf, cap, off,
         "{\"event\":\"%s\",\"tag\":\"%s\","
         "\"g2_native_draws\":%llu,\"g2_radv_fallbacks\":%llu,"
         "\"air_nir_compute_hits\":%llu,\"air_nir_graphics_hits\":%llu,"
@@ -87,7 +217,7 @@ size_t nvmtl_native_telemetry_format_json(const nvmtl_native_telemetry_counters 
         "\"present_native_attempts\":%llu,\"present_native_ok\":%llu,"
         "\"present_headless_rejects\":%llu,\"present_radv_fallbacks\":%llu,"
         "\"surfshare_exports\":%llu,\"surfshare_releases\":%llu,"
-        "\"surfshare_live_end\":%llu,\"surfshare_peak_live\":%llu}",
+        "\"surfshare_live_end\":%llu,\"surfshare_peak_live\":%llu",
         NVMTL_TELEMETRY_EVENT_NAME, t,
         (unsigned long long)c->g2_native_draws,
         (unsigned long long)c->g2_radv_fallbacks,
@@ -103,7 +233,21 @@ size_t nvmtl_native_telemetry_format_json(const nvmtl_native_telemetry_counters 
         (unsigned long long)c->surfshare_releases,
         (unsigned long long)c->surfshare_live_end,
         (unsigned long long)c->surfshare_peak_live);
-    return telemetry_finish(buf, cap, n);
+
+    char app[NVMTL_NATIVE_TELEMETRY_APP_MAX];
+    nvmtl_native_telemetry_sanitize_app(c->app, app, sizeof app);
+    if (app[0])
+        off = telemetry_append(buf, cap, off, ",\"app\":\"%s\"", app);
+
+    telemetry_u64_field fields[64];
+    const size_t nf = telemetry_collect_extra(c, fields, sizeof fields / sizeof fields[0]);
+    for (size_t i = 0u; i < nf; i++) {
+        if (fields[i].val == 0ull) continue;
+        off = telemetry_append(buf, cap, off, ",\"%s\":%llu", fields[i].key,
+                               (unsigned long long)fields[i].val);
+    }
+    off = telemetry_append(buf, cap, off, "}");
+    return off;
 }
 
 size_t nvmtl_native_telemetry_format(nvmtl_native_telemetry_mode mode,
@@ -116,4 +260,60 @@ size_t nvmtl_native_telemetry_format(nvmtl_native_telemetry_mode mode,
     if (mode == NVMTL_TELEMETRY_MODE_JSON)
         return nvmtl_native_telemetry_format_json(c, tag, buf, cap);
     return 0u;
+}
+
+/* ---- Wave 16 W16-NM3: command-buffer-level G2 counters (lock-free atomics) ---- */
+
+static uint64_t g_tel_cb_total;
+static uint64_t g_tel_cb_native;
+static uint64_t g_tel_pass_attempts;
+static uint64_t g_tel_passes_native;
+static uint64_t g_tel_cb_mixed;
+static uint64_t g_tel_cb_uncommitted;
+static uint64_t g_tel_cb_event_overflow;
+
+void nvmtl_native_telemetry_cb_stats_reset(void)
+{
+    __atomic_store_n(&g_tel_cb_total, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tel_cb_native, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tel_pass_attempts, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tel_passes_native, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tel_cb_mixed, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tel_cb_uncommitted, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tel_cb_event_overflow, 0ull, __ATOMIC_RELEASE);
+}
+
+void nvmtl_native_telemetry_cb_stats_get(nvmtl_native_telemetry_cb_stats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->g2_cb_total = __atomic_load_n(&g_tel_cb_total, __ATOMIC_ACQUIRE);
+    out->g2_cb_native = __atomic_load_n(&g_tel_cb_native, __ATOMIC_ACQUIRE);
+    out->g2_pass_attempts = __atomic_load_n(&g_tel_pass_attempts, __ATOMIC_ACQUIRE);
+    out->g2_passes_native = __atomic_load_n(&g_tel_passes_native, __ATOMIC_ACQUIRE);
+    out->g2_cb_mixed_encoder_fallbacks = __atomic_load_n(&g_tel_cb_mixed, __ATOMIC_ACQUIRE);
+    out->g2_cb_uncommitted_enqueue_fallbacks = __atomic_load_n(&g_tel_cb_uncommitted, __ATOMIC_ACQUIRE);
+    out->g2_cb_event_overflow_fallbacks = __atomic_load_n(&g_tel_cb_event_overflow, __ATOMIC_ACQUIRE);
+}
+
+void nvmtl_native_telemetry_note_g2_cb(int native)
+{
+    (void)__atomic_fetch_add(&g_tel_cb_total, 1ull, __ATOMIC_RELAXED);
+    if (native) (void)__atomic_fetch_add(&g_tel_cb_native, 1ull, __ATOMIC_RELAXED);
+}
+
+void nvmtl_native_telemetry_note_g2_passes(uint64_t attempted, uint64_t native)
+{
+    if (attempted) (void)__atomic_fetch_add(&g_tel_pass_attempts, attempted, __ATOMIC_RELAXED);
+    if (native) (void)__atomic_fetch_add(&g_tel_passes_native, native, __ATOMIC_RELAXED);
+}
+
+void nvmtl_native_telemetry_note_g2_cb_fallback(uint32_t reasons)
+{
+    if (reasons & NVMTL_TELEMETRY_CB_FB_MIXED_ENCODER)
+        (void)__atomic_fetch_add(&g_tel_cb_mixed, 1ull, __ATOMIC_RELAXED);
+    if (reasons & NVMTL_TELEMETRY_CB_FB_UNCOMMITTED_ENQUEUE)
+        (void)__atomic_fetch_add(&g_tel_cb_uncommitted, 1ull, __ATOMIC_RELAXED);
+    if (reasons & NVMTL_TELEMETRY_CB_FB_EVENT_OVERFLOW)
+        (void)__atomic_fetch_add(&g_tel_cb_event_overflow, 1ull, __ATOMIC_RELAXED);
 }

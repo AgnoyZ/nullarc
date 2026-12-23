@@ -1162,6 +1162,12 @@ stage3-air-nir-phase15-dry-run:
 .PHONY: check-stage3-air-nir-phase16 test-stage3-phase16
 check-stage3-air-nir-phase16:
 	python3 -B tests/test_stage3_phase16_graphics_cache.py
+	python3 -B tests/test_stage3_phase18_graphics.py
+	python3 -B tests/test_wave16_nm2_g2_contract.py
+	python3 -B tests/test_wave16_nm3_telemetry.py
+	python3 -B tests/test_wave16_nm3_coherency.py
+	python3 -B tests/test_wave16_nm3_mixed_cb.py
+	python3 -B tests/test_wave16_nm3_probes.py
 	@echo "check-stage3-air-nir-phase16: OK (MRT1+discard, visible-fn fail-closed, disk ISA cache warm-start, no Mesa needed)"
 
 test-stage3-phase16: check-stage3-air-nir-phase16
@@ -1200,6 +1206,33 @@ stage3-air-nir-phase17-dry-run:
 	else \
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 sh $(STAGE3_POC_DIR)/build_dylib.sh $(STAGE3_P5_DYLIB) && \
 	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase17_graphics.py; \
+	fi
+
+# Stage 3 Phase 18 (Wave 16 / W16-NM1, Item 266): AIR->NIR graphics Function Constant specialization contract,
+# point_coord/base_instance sysvals, sampling completeness, and controlled 2D-array/depth2d opt-in guards.
+#
+#   check-stage3-air-nir-phase18     ALWAYS runs (no Mesa needed). Source/contract + loader C ASan/UBSan suite;
+#                                    with MESA_DIR/MESA_BUILD set it also builds the dylib + harness, verifies the
+#                                    exact 6 exports / 3 /usr/lib deps, and runs the full Phase 18 Mesa suite.
+#   test-stage3-phase18              Alias for check-stage3-air-nir-phase18.
+#   test-wave16-nm1                  Wave 16 W16-NM1 alias.
+#   stage3-air-nir-phase18-dry-run   Runs the full Phase 18 suite only when MESA_DIR and MESA_BUILD are set;
+#                                    skips cleanly (exit 0) otherwise. NEVER passes --live.
+.PHONY: check-stage3-air-nir-phase18 test-stage3-phase18 test-wave16-nm1
+check-stage3-air-nir-phase18:
+	python3 -B tests/test_stage3_phase18_graphics.py
+	@echo "check-stage3-air-nir-phase18: OK (AIR->NIR graphics FC contract, sysvals, sampling, 2D-array/depth2d guards)"
+
+test-stage3-phase18: check-stage3-air-nir-phase18
+test-wave16-nm1: check-stage3-air-nir-phase18
+
+.PHONY: stage3-air-nir-phase18-dry-run
+stage3-air-nir-phase18-dry-run:
+	@if [ -z "$(MESA_DIR)" ] || [ -z "$(MESA_BUILD)" ]; then \
+	    echo "stage3-air-nir-phase18-dry-run: set MESA_DIR and MESA_BUILD (see docs/STAGE3-AIR-NIR-POC.md §2); skipping."; \
+	    exit 0; \
+	else \
+	    MESA_DIR=$(MESA_DIR) MESA_BUILD=$(MESA_BUILD) nice -n 15 python3 -B tests/test_stage3_phase18_graphics.py; \
 	fi
 
 # Stage 1B's standalone probe. It links the encoder and the live PhxBringup transport, so it can submit GPU work;
@@ -2868,6 +2901,53 @@ test-wave15c: $(TEST_BIN_DIR)/test_native_compute_backend $(TEST_BIN_DIR)/test_n
 	$(WAVE15_REALAPP_PROBE) --dry-run
 	python3 -B tests/test_wave15_nm2_realapp_probe.py
 	@echo "test-wave15c: OK (register_shader accepts GFX11 s_code_end prefetch pad + uploads full ISA; real register_shader + real dylib + MTLLoadActionClear over all 5 real-app scenes; Metal viewport YSCALE=-h/2; offline probe gpu_calls=0)"
+
+# ---- Wave 16 W16-NM2 (Item 266): G2 draw/pipeline/format/clear/T# coverage (1024-entry shader pool, MRT3/4, clears) ----
+$(TEST_BIN_DIR)/test_wave16_nm2_g2_core: tests/test_wave16_nm2_g2_core.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c -lm -o $@
+
+$(TEST_BIN_DIR)/test_wave16_nm2_g2_async_pool: tests/test_wave16_nm2_g2_async_pool.c \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_async.c \
+	    src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_native_runtime.c -lpthread -lm -o $@
+
+.PHONY: test-wave16-nm2
+test-wave16-nm2: $(TEST_BIN_DIR)/test_wave16_nm2_g2_core $(TEST_BIN_DIR)/test_wave16_nm2_g2_async_pool
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave16_nm2_g2_core
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave16_nm2_g2_async_pool
+	python3 -B tests/test_wave16_nm2_g2_contract.py
+	@echo "test-wave16-nm2: OK (G2 clear/format/MRT3-4/T# breadth/vertex formats, 1024-entry shader pool + LRU eviction, I-1/I-2/I-3)"
+
+# ---- Wave 16 W16-NM3 (Item 266): real-app opt-in telemetry, 13-bucket histogram, coherency & probes ----
+.PHONY: test-wave16-nm3
+test-wave16-nm3:
+	python3 -B tests/test_wave16_nm3_telemetry.py
+	python3 -B tests/test_wave16_nm3_coherency.py
+	python3 -B tests/test_wave16_nm3_mixed_cb.py
+	python3 -B tests/test_wave16_nm3_probes.py
+	@echo "test-wave16-nm3: OK (real-app opt-in telemetry, 13-bucket histogram, mixed-CB exact masks, coherency, offline probes gpu_calls=0)"
 
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e

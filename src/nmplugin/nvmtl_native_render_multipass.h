@@ -190,6 +190,11 @@ nvmtl_mp_pass_kind nvmtl_mp_cb_capture_pass_kind_at(const nvmtl_mp_cb_capture *c
 uint64_t nvmtl_mp_cb_capture_ineligible_mask(const nvmtl_mp_cb_capture *cb);
 int nvmtl_mp_cb_capture_has_g2_pass(const nvmtl_mp_cb_capture *cb);
 int nvmtl_mp_cb_capture_has_g1_pass(const nvmtl_mp_cb_capture *cb);
+/* Wave 16 W16-NM3 (Item 266): per-kind pass counts and the OR of every captured G2 pass's exact capture
+ * refusal mask (NVMTL_G2_FB_NONE when there is no G2 pass), used for exact commit-refusal telemetry. */
+uint32_t nvmtl_mp_cb_capture_g2_pass_count(const nvmtl_mp_cb_capture *cb);
+uint32_t nvmtl_mp_cb_capture_g1_pass_count(const nvmtl_mp_cb_capture *cb);
+uint64_t nvmtl_mp_cb_capture_g2_ineligible_mask(const nvmtl_mp_cb_capture *cb);
 
 /* Deduplicated native VMID B buffer references across all captured passes. */
 uint32_t nvmtl_mp_cb_capture_native_buf_count(const nvmtl_mp_cb_capture *cb);

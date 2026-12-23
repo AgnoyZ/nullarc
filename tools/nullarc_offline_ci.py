@@ -447,6 +447,18 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="nvmtl_air_nir_loader C11 ASan/UBSan ABI + fail-closed runtime guard unit suite",
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave16-nm1-air-nir-phase18",
+            group="stage3-air-nir",
+            extra_groups=("compute",),
+            command=("make", "-j1", "check-stage3-air-nir-phase18"),
+            description=(
+                "Wave 16 W16-NM1 (Item 266): AIR->NIR graphics FC specialization contract, "
+                "point_coord/base_instance sysvals, sampling completeness & 2D-array/depth2d opt-in "
+                "guards (Mesa dylib/phase1 integration runs when MESA_DIR/MESA_BUILD are set)"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: native-metal (Standalone Native Metal C11 suites, PR #138-#148)
         # -------------------------------------------------------------------
@@ -637,6 +649,28 @@ def build_suite_catalog() -> List[SuiteSpec]:
             extra_groups=("render",),
             command=("make", "-j1", "test-wave15c"),
             description="W15C (Item 264) nvmtl_native_async_register_shader accepts GFX11 s_endpgm+5x s_code_end prefetch padding (full ISA uploaded); real register_shader + real dylib + MTLLoadActionClear over all 5 real-app scenes; Metal viewport YSCALE=-h/2 orientation audit",
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="wave16-nm2-g2-coverage",
+            group="native-metal",
+            extra_groups=("render",),
+            command=("make", "-j1", "test-wave16-nm2"),
+            description=(
+                "Wave 16 W16-NM2 (Item 266): G2 clears/sRGB/HDR/MRT3-4/vertex formats/T# breadth/"
+                "compare samplers/limits, 1024-entry shader pool with safe LRU eviction & I-1/I-2/I-3"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="wave16-nm3-realapp-optin-telemetry",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-wave16-nm3"),
+            description=(
+                "Wave 16 W16-NM3 (Item 266): real-app opt-in telemetry, 13-bucket refusal histogram, "
+                "mixed-CB exact masks, VMID-B color/sampled coherency & offline real-app probes"
+            ),
             uses_make=True,
         ),
         # -------------------------------------------------------------------
