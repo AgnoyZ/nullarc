@@ -27,6 +27,14 @@ struct Gfx {
     phx_os_ctx *os;
     phx_os_mutex *rlcLock;     // the device's leaf lock (rank Rlc)
     uint32_t    kills;         // = debug.phx_hang_kills
+    // Item 265: the GFX11 hardware recovery seam (BootIo over the shell's BAR0/BAR2/MMIO mappings + the proven
+    // bootstrap layout). Bound by the shell after bind780m; NULL in block-level/offline tests, where soft_reset
+    // stays the verified RLC-safe-mode wave kill.
+    BootIo           *resetIo = nullptr;
+    Gfx11ResetInputs  rio{};
+    bool              hasResetIo = false;
+    Gfx11ResetOutcome lastReset{};
+    bool              hasLastReset = false;
 };
 
 static Gfx g;
@@ -41,15 +49,38 @@ static bool   isIdle(void *ctx) {
     return (phx_os_mmio_read(s->os, 0x0DE3) & 0x80000000u) == 0;
 }
 static Status softReset(void *ctx) {
-    // every wave, under the RLC lock and nothing else (the caller holds no lock of rank above a leaf)
+    // 1. every wave, under the RLC lock and nothing else (the caller holds no lock of rank above a leaf). This is
+    //    the live killWaves(); keeping it first preserves debug.phx_hang_kills' meaning (one more kill).
     Gfx *s = static_cast<Gfx *>(ctx);
-    return gfxKillWavesLocked(s, 0, true);
+    const Status r = gfxKillWavesLocked(s, 0, true);
+    if (!s->hasResetIo) return r;
+    // 2. the GPU-path recovery (Item 265): MES legacy-queue reset or GRBM CP+GFX soft reset, GCVM fault clear,
+    //    TLB flush and the clear-state preamble. The scheduler's liveness probe then proves the restarted ring.
+    Gfx11ResetOutcome o{};
+    const Status hr = gfx11HardwareReset(s->os, s->rlcLock, s->resetIo, s->rio, &o);
+    s->lastReset = o;
+    s->hasLastReset = true;
+    // A failed wave kill with a successful hardware reset is still a successful reset; a failed hardware reset is
+    // reported to the scheduler, which latches deviceLost instead of looping.
+    return hr == Status::Ok ? Status::Ok : hr;
 }
 static Status hwFini(void *) { return Status::Ok; }
 
 void gfx11Bind(phx_os_ctx *os, phx_os_mutex *rlcLock, void **ctxOut) {
     g.os = os; g.rlcLock = rlcLock; g.kills = 0;
+    g.resetIo = nullptr; g.rio = Gfx11ResetInputs{}; g.hasResetIo = false;
+    g.lastReset = Gfx11ResetOutcome{}; g.hasLastReset = false;
     if (ctxOut) *ctxOut = &g;
+}
+
+void gfx11BindReset(BootIo *io, const Gfx11ResetInputs &in) {
+    g.resetIo = io; g.rio = in; g.hasResetIo = (io != nullptr);
+}
+
+bool gfx11LastReset(Gfx11ResetOutcome *out) {
+    if (!g.hasLastReset) return false;
+    if (out) *out = g.lastReset;
+    return true;
 }
 
 // What the scheduler's watchdog calls (Ops::killWaves): the same recovery, one VMID or all, under rlcLock.

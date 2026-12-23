@@ -196,7 +196,11 @@ Status Device::hwFiniAll() {
 Status bind780m(Device *dev, const BindParams &p) {
     if (!dev || !p.os || !p.aperture) return Status::BadArgument;
     void *c = nullptr;
-    if (Block *b = dev->find(IdGfx))  { gfx11Bind(p.os, p.rlcLock, &c); b->ctx = c; }
+    if (Block *b = dev->find(IdGfx))  {
+        gfx11Bind(p.os, p.rlcLock, &c);
+        if (p.bootIo) gfx11BindReset(p.bootIo, gfx11DefaultResetInputs(p.mcBase));
+        b->ctx = c;
+    }
     if (Block *b = dev->find(IdMes))  { mes11Bind(nullptr, nullptr, &c); b->ctx = c; }
     if (Block *b = dev->find(IdSdma)) { sdma6Bind(p.os, &c); b->ctx = c; }
     if (Block *b = dev->find(IdDcn))  { dcn314Bind(&c); b->ctx = c; }

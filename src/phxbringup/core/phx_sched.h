@@ -82,6 +82,8 @@ struct Queue {
     volatile uint32_t fctx[kDepth];       // the GPUVM context handle each outstanding submission belongs to
     volatile uint32_t fgen[kDepth];       // the scheduler generation its Ticket carries (exact-attribution check)
     volatile int32_t  fpid[kDepth];
+    volatile uint64_t fibVa[kDepth];      // first IB's GPU virtual address (first-fault attribution; 0 when none)
+    volatile uint32_t fibDw[kDepth];      // its length in dwords
     volatile uint64_t fSubmitNs[kDepth];
     volatile uint32_t fHasTs[kDepth];     // bool, as a word
     volatile uint32_t head, tail;
@@ -110,21 +112,68 @@ struct Ticket {
     uint32_t generation = 0; // the scheduler's generation at submission
 };
 
+// ---- what a soft reset tells the scheduler about the restarted rings ------------------------------------------------
+// The hardware callback (Ops::softReset) fills this when it re-programmed a ring itself: a GFX11 queue reset
+// re-emits the RLC clear-state preamble at the head of the gfx ring (Linux gfx_v11_0_cp_gfx_start does this every
+// time the legacy ring is restarted), so the restarted ring must keep those dwords and continue right after them
+// instead of restarting empty at 0. Zero-initialized, the plan is the historical empty-ring restart.
+struct RingRestart {
+    uint64_t wptr = 0;          // write pointer the restarted ring continues from (0 = empty ring)
+    uint32_t keepPrefixDw = 0;  // leading ring dwords the reset already wrote; kept, never zeroed (<= wptr)
+};
+struct ResetPlan {
+    RingRestart q[kQueues]{};   // [0] compute, [1] gfx
+};
+
+// ---- why the scheduler latched deviceLost ---------------------------------------------------------------------------
+// Once latched the device is never reset again, the watchdog stops escalating, submits are refused, and every
+// unfinished ticket reports Faulted: the caller learns the device is gone instead of waiting on a dead ring.
+enum class DeviceLostReason : uint32_t {
+    None = 0,
+    ResetCallbackFailed = 1,   // Ops::softReset returned a failure status (the hardware reset did not complete)
+    ProbeTimeout = 2,          // the restarted ring never retired the liveness probe packet
+    ResetRetryCap = 3,         // too many soft resets in the retry window: the "recovery" is not recovering
+};
+
+// The ring liveness probe: after a reset the scheduler writes a NOP + one RELEASE_MEM that stores kProbeMagic into
+// the queue's fence location, kicks the doorbell and waits (bounded) for the CP to retire it. kProbeMagic is far
+// above any sequence number this driver hands out, so a stale fence can never be mistaken for the probe.
+static constexpr uint64_t kProbeMagic  = 0x5048523100000001ull;   // 'PHR1' | 1
+static constexpr uint32_t kProbeDwords = 10;                     // NOP (2) + RELEASE_MEM (8)
+// PM4 packet words shared by submit.cpp (the live gpuSubmit packets) and the liveness probe. Packet 3 is
+// 0xC0000000 | (opcode << 8) | (count << 16); count = total dwords - 2.
+static constexpr uint32_t kP3Nop          = 0xC0001000u;   // PACKET3_NOP, 2 dwords (header + 1 ignored payload word)
+static constexpr uint32_t kP3ReleaseMem   = 0xC0064900u;   // PACKET3_RELEASE_MEM, 8 dwords
+static constexpr uint32_t kP3IndirectBuf  = 0xC0023F00u;   // PACKET3_INDIRECT_BUFFER, 4 dwords
+static constexpr uint32_t kTsEvent        = 0x00000514u;   // event 0x14 (CACHE_FLUSH_AND_INV_TS), idx 5
+static constexpr uint32_t kTsDataSel      = 0x60000000u;   // DATA_SEL 3 (64-bit GPU clock)
+static constexpr uint32_t kFenceGcr       = 0x06603514u;   // GCR SEQ|GL2_WB|GLM_INV|GLM_WB, CP 3, CACHE_FLUSH_AND_INV_TS, idx 5
+static constexpr uint32_t kFenceDataSel   = 0x40000000u;   // DATA_SEL 2 (64-bit), no interrupt
+static constexpr uint32_t kIbValid        = 1u << 23;      // INDIRECT_BUFFER VALID: compute rings only
+static constexpr uint64_t kUpperHalf      = 1ull << 47;    // an IB with bit 47 set is upper-half: sign-extend it
+static constexpr uint64_t kSignExtend     = 0xFFFF000000000000ull;
+
 // ---- what the scheduler needs from the rest of the driver -----------------------------------------------------------
 struct Ops {
     void *ctx = nullptr;
     // gfx_v11_0_ring_soft_recovery: SQ_CMD kill of one VMID's waves, or of every wave. Called with gpuLock NOT
     // held (it takes the RLC lock, a leaf). Required.
     void (*killWaves)(void *ctx, uint32_t vmid, bool all) = nullptr;
-    // The IP layer's reset (ip::Device::softReset). Called with gpuLock NOT held: the IP blocks take their own
-    // leaf locks. Required.
-    void (*softReset)(void *ctx) = nullptr;
+    // The IP layer's reset (ip::Device::softReset + the GFX11 recovery sequence). Called with gpuLock NOT held:
+    // the IP blocks take their own leaf locks. Required. Returns the hardware reset's status (Ok only when every
+    // block reset succeeded) and may fill `plan` with the ring restart it prepared.
+    Status (*softReset)(void *ctx, ResetPlan *plan) = nullptr;
     // Telemetry, the live retireQueueLocked's calls (optional). gpuTime runs under gpuLock.
     void (*gpuTime)(void *ctx, int32_t pid, uint64_t gpuNs, bool fromHw) = nullptr;
     void (*noteSubmit)(void *ctx, int32_t pid, uint64_t submitNs) = nullptr;
     // A submission dropped by a soft reset (it will never finish). Runs under gpuLock, before the queue is
     // restarted, so the shell can account for it and tell the client (optional).
     void (*lost)(void *ctx, uint64_t seq, int32_t pid) = nullptr;
+    // Item 265 liveness-probe seam (optional; NULL in production): called with gpuLock NOT held right after the
+    // probe packets and doorbell were published on queue `qi`, so the offline sim fixture (and a TSan build) can
+    // emulate the CP retiring the probe synchronously instead of racing a helper thread. Production retires it on
+    // the real hardware, which is the point of the probe.
+    void (*probeArm)(void *ctx, uint32_t qi, uint32_t fenceOff) = nullptr;
     // The process name for the first-fault snapshot, resolved ONCE at capture time (optional). Runs under gpuLock;
     // the shell's implementation takes its telemetry lock, which is rank Telemetry (3) -- Gpu (2) -> Telemetry (3)
     // is the documented ascending order. Returns the length copied (0 when unknown). No allocation, no blocking.
@@ -140,6 +189,8 @@ enum class FaultReason : uint32_t {
     None = 0, HangStage1 = 1, HangStage2 = 2, HangStage3 = 3,
     WaitTimeout = 4,   // only when the watchdog is disabled (no confirmation path); otherwise a WaitTimeout record
     SoftReset = 5,
+    ResetRetryCap = 6, // Item 265: the reset streak hit the retry cap; deviceLost latched instead of resetting again
+    DeviceLost = 7,    // Item 265: deviceLost latched (hardware reset callback failed / liveness probe timed out)
 };
 // A matched client budget timeout. It is NOT the first-fault snapshot: while the watchdog is armed, only the
 // watchdog/soft-reset paths may occupy that snapshot, so a short or even a long client wait cannot mask the first
@@ -175,7 +226,27 @@ struct Fault {
     uint32_t wptr, doneEnd;
     uint32_t vmCtx;        // the context the VMID was bound to (GPUVM's last transition for it)
     uint64_t vmLastSeq;    // the newest sequence noted on that VMID
+    // ---- Item 265 first-fault attribution: the offending submission and the hardware state at capture ----------
+    uint32_t ctx;          // GPUVM context handle of the oldest unfinished submission
+    uint64_t ibVa;         // first IB GPUVA of that submission (0 unknown)
+    uint32_t ibDw;         // its length in dwords
+    uint32_t grbmStatus;   // GRBM_STATUS  (SEG0(0x0DA4) = 0x2004)
+    uint32_t grbmStatus2;  // GRBM_STATUS2 (SEG0(0x0DA2) = 0x2002)
+    uint32_t cpStat;       // CP_STAT      (SEG0(0x0F40) = 0x21A0)
+    uint32_t rlcStat;      // RLC_STAT     (SEG1(0x4C04) = 0xEC04)
+    uint32_t vmFaultStatus;// GCVM_L2_PROTECTION_FAULT_STATUS (SEG0(0x15C8) = 0x2828)
+    uint64_t vmFaultAddr;  // GCVM_L2_PROTECTION_FAULT_ADDR   (SEG0(0x15C9) lo : SEG0(0x15CA) hi)
 };
+
+// The fault-snapshot register dword indexes (BAR5). Every one is verified in-tree: phxctl.c gc_regs, ip/gfxoff.h
+// (GRBM_STATUS / GRBM_STATUS2), phxctl/mesboot.c (CP_STAT via phxctl.c; GCVM fault status/addr at SEG0(0x15c8/9/a)).
+static constexpr uint32_t kFaultRegGrbmStatus      = 0x1260u + 0x0DA4u;
+static constexpr uint32_t kFaultRegGrbmStatus2     = 0x1260u + 0x0DA2u;
+static constexpr uint32_t kFaultRegCpStat          = 0x1260u + 0x0F40u;
+static constexpr uint32_t kFaultRegRlcStat         = 0xA000u + 0x4C04u;
+static constexpr uint32_t kFaultRegVmFaultStatus   = 0x1260u + 0x15C8u;
+static constexpr uint32_t kFaultRegVmFaultAddrLo   = 0x1260u + 0x15C9u;
+static constexpr uint32_t kFaultRegVmFaultAddrHi   = 0x1260u + 0x15CAu;
 
 // ---- the scheduler -------------------------------------------------------------------------------------------------
 // The state is one object with no heap and no allocation after init. `gpuLock` is the device's (rank Gpu), owned
@@ -219,6 +290,23 @@ struct Scheduler {
     // The lock-free publication of `fault`. `fault` itself is written plainly under gpuLock and is only copied under
     // gpuLock; the separate release-published flag is the only field a lock-free reader touches.
     mutable volatile uint32_t faultPublished;
+    // ---- Item 265: soft reset liveness, bounded retries and the device-lost latch -----------------------------------
+    volatile uint32_t deviceLost;        // latched 1: unrecoverable; no more resets, no submits, unfinished = Faulted
+    volatile uint32_t deviceLostReason;  // DeviceLostReason
+    volatile uint32_t resetInProgress;   // 1 while the post-reset liveness probe runs (submits return Busy/refused)
+    volatile int32_t  resetAttempts;     // softReset() calls that reached Ops::softReset
+    volatile int32_t  probePasses;       // restarted rings that retired the liveness probe
+    volatile int32_t  probeFailures;     // restarted rings that did not
+    volatile int32_t  resetFailures;     // Ops::softReset returned a failure
+    volatile int32_t  resetRetryCapHits; // deviceLost latched by the retry cap
+    volatile uint32_t lastProbeMs;       // duration of the last liveness probe (the slowest queue's)
+    volatile int32_t  lastResetHwStatus; // raw Status of the last Ops::softReset
+    uint32_t probeTimeoutMs = 50;        // bounded liveness-probe window per queue
+    uint32_t resetRetryWindowMs = 30000; // sliding window for the reset retry cap
+    uint32_t resetRetryMax = 2;          // resets allowed inside the window before deviceLost latches
+    uint64_t resetWindowStartNs = 0;     // under gpuLock
+    uint32_t resetsInWindow = 0;         // under gpuLock
+    volatile uint32_t deviceLostLogged;  // shell/test helper: latch already reported
     // Matched client budget timeouts (not first faults while the watchdog is armed).
     volatile int32_t clientWaitTimeouts;
     WaitTimeout lastWaitTimeout{};     // the last matched one, written/read under gpuLock
@@ -290,13 +378,30 @@ struct Scheduler {
     bool waitTimeoutSnapshot(WaitTimeout *out);
     // Lock-free "has anything been captured": the shell's PM tick uses it to avoid taking gpuLock every tick.
     bool faultValid() const { return __atomic_load_n(&faultPublished, __ATOMIC_ACQUIRE) != 0; }
+    // True once the device-lost latch is set (Item 265). Lock-free.
+    bool deviceLostLatch() const { return __atomic_load_n(&deviceLost, __ATOMIC_ACQUIRE) != 0; }
+    uint32_t deviceLostWhy() const { return __atomic_load_n(&deviceLostReason, __ATOMIC_RELAXED); }
+    bool resetBusy() const { return __atomic_load_n(&resetInProgress, __ATOMIC_ACQUIRE) != 0; }
+    // True when `seq` lies in a lost range the scheduler still remembers (a soft reset dropped it). Takes gpuLock
+    // on the cold path; never call with gpuLock held. Used by the client wait path for tickets older than its
+    // per-connection ticket ring (which no longer knows their generation).
+    bool lostSeq(uint64_t seq);
 
     // ---- reset -----------------------------------------------------------------------------------------------------
-    // Drops the work that will never finish and restarts the rings. Ops::softReset first (no lock held: the IP
-    // layer's own reset, under its leaf lock), then under gpuLock: every submission still in flight is reported
-    // lost (Ops::lost, the lost[] ranges), each queue restarts empty from wptr 0 with its fence at the newest
-    // sequence, and `generation` is bumped -- so a ticket from before the reset reports Faulted, and every
-    // waiter on gpuRetired() is released. Ok / NotReady. Never under a mutex: Ops::softReset may block.
+    // Drops the work that will never finish and restarts the rings, then PROVES the restarted ring retired a
+    // probe packet before reporting Ok (Item 265):
+    //   1. Ops::softReset first (no lock held: the IP layer's own reset, under its leaf lock); its status and the
+    //      ring restart plan it returned are recorded. A failure latches deviceLost(ResetCallbackFailed).
+    //   2. Under gpuLock: every submission still in flight is reported lost (Ops::lost, the lost[] ranges), each
+    //      queue restarts from the plan's wptr (0 = empty, with the plan's preamble prefix kept) with its fence at
+    //      the newest sequence, `generation` is bumped and `resetInProgress` is set so no submit touches the ring.
+    //   3. With no lock held: on each restarted queue a NOP + fence RELEASE_MEM probe is written, the doorbell is
+    //      rung and the fence is polled for kProbeMagic for at most probeTimeoutMs. A queue that never retires the
+    //      probe latches deviceLost(ProbeTimeout): Ok is never returned for a ring that did not answer.
+    //   4. Under gpuLock: the queue's fence is restored to the reset sequence, resetInProgress is cleared.
+    // Also latches deviceLost(ResetRetryCap) when the reset streak exceeds resetRetryMax inside resetRetryWindowMs.
+    // Returns Ok only when the hardware reset succeeded AND every restarted queue passed the probe.
+    // Ok / NotReady / Faulted / Timeout / the Ops::softReset status. Never under a mutex: Ops::softReset may block.
     Status softReset();
 
     // ---- per-context hang isolation & recovery (Phase 2) ----------------------------------------------------------
@@ -326,7 +431,11 @@ private:
     void clearQueue(Queue &c);
     void takeTsWindow(Queue &c, uint64_t fenceOff);
     void rememberLost(uint64_t lo, uint64_t hi, uint32_t lostGen);
-    void restartQueue(Queue &c, uint32_t lostGen, uint64_t nowNs);
+    void restartQueue(Queue &c, uint32_t lostGen, uint64_t nowNs, const RingRestart &rr);
+    // The post-reset liveness probe on one restarted queue. Emission and cleanup under gpuLock; the poll runs with
+    // no lock held (it sleeps). True only when the restarted CP retired the probe packet.
+    bool probeQueue(Queue &c);
+    void latchDeviceLostLocked(DeviceLostReason why);
     // Per-context recovery helpers (gpuLock held).
     bool isCtxRegisteredLocked(uint32_t ctx) const;
     void classifyQueueLocked(const Queue &c, uint64_t done, bool creditInnocentDrop);

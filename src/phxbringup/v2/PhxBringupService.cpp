@@ -292,7 +292,9 @@ bool PhxBringup::start(IOService *provider) {
     ops.killWaves = [](void *c, uint32_t vmid, bool all) {
         static_cast<PhxBringup *>(c)->schedKillWaves(vmid, all);
     };
-    ops.softReset = [](void *c) { static_cast<PhxBringup *>(c)->schedSoftReset(); };
+    ops.softReset = [](void *c, phx::sched::ResetPlan *plan) -> phx::Status {
+        return static_cast<PhxBringup *>(c)->schedSoftReset(plan);
+    };
     ops.gpuTime = [](void *c, int32_t pid, uint64_t ns, bool hw) {
         static_cast<PhxBringup *>(c)->telemetryGpuTime(pid, ns, hw);
     };
@@ -673,6 +675,7 @@ void PhxBringup::watchdogTick(void *arg) {
     if (!d || d->stopped_ || d->sleeping_) return;
     if (!d->pmGate_.try_enter()) return;   // never blocks: the watchdog must not wait behind a suspend
     d->sched_.tick(phx_os_time_ns(d->os_));
+    d->refreshHangTelemetry();   // Item 265: surface the first-fault snapshot / reset / deviceLost promptly
     d->pmGate_.exit();
 }
 
@@ -1648,14 +1651,32 @@ void PhxBringup::schedKillWaves(uint32_t vmid, bool all) {
     phx::ip::Block *b = ipDev_.find(phx::ip::IdGfx);
     if (b && b->ctx) ip::gfxKillWavesLocked(b->ctx, vmid, all);
 }
-void PhxBringup::schedSoftReset() {
-    // Last-resort reset: force GFXOFF fail-closed (gate 0) and wake GFX first, then run softReset
-    // even if DisallowGfxOff did not answer, because nothing else can free a wedged ring.
+phx::Status PhxBringup::schedSoftReset(phx::sched::ResetPlan *plan) {
+    // Last-resort reset: force GFXOFF fail-closed (gate 0) and wake GFX first, then run the IP reset even if
+    // DisallowGfxOff did not answer, because nothing else can free a wedged ring.
     __atomic_store_n(&gfxoffGate_, 0, __ATOMIC_RELEASE);
     (void)gfxoff_.faultDisable();
     ip::smu13SetGfxParked(gfxoff_.parked());
-    ipDev_.softReset();
-    phx::atomic_fetch_add_i32(&softResets_, 1);
+    // Item 265: the IP walk now runs the real GFX11 recovery (MES legacy-queue reset / GRBM CP+GFX soft reset,
+    // GCVM fault clear, TLB flush, clear-state preamble) and returns its Status. The scheduler's liveness probe
+    // then PROVES the restarted ring; a non-Ok status latches deviceLost there instead of looping.
+    const phx::Status r = ipDev_.softReset();
+    ip::Gfx11ResetOutcome o{};
+    const bool have = ip::gfx11LastReset(&o);
+    if (have) {
+        __atomic_store_n(&softResetMesOkSys_, static_cast<int32_t>(o.mesResetOk), __ATOMIC_RELAXED);
+        __atomic_store_n(&softResetGrbmUsedSys_, static_cast<int32_t>(o.grbmResetUsed), __ATOMIC_RELAXED);
+        __atomic_store_n(&softResetTlbFailSys_, static_cast<int32_t>(o.tlbFailures), __ATOMIC_RELAXED);
+    }
+    // A gfx-ring prefix the hardware reset wrote (the clear-state preamble) is kept by the scheduler, which
+    // continues the restarted ring at the outcome's write pointer.
+    if (r == phx::Status::Ok && have && o.gfxPreambleDwords > 0 && plan) {
+        plan->q[1].keepPrefixDw = o.gfxPreambleDwords;
+        plan->q[1].wptr = o.gfxWptrAfter;
+    }
+    refreshHangTelemetry();
+    if (r == phx::Status::Ok) phx::atomic_fetch_add_i32(&softResets_, 1);
+    return r;
 }
 
 // ---- the IP DAG's block state ------------------------------------------------------------------------------------
@@ -1679,6 +1700,11 @@ phx::Status PhxBringup::bindBlocks(phx::ip::Device *dev, void *ctx) {
     const int tickMs = d->ints_[static_cast<uint32_t>(Var::PmMs)];
     p.pm.tickMs = tickMs > 50 ? tickMs : 50;   // the period the shell's PM timer runs at
     p.pm.pciDeviceId = d->pci_->configRead16(2);   // the live pmSetup's SMU 13.0.4 device gate
+    // Item 265: the GFX11 recovery sequence's hardware seam is the same BootIo the in-kernel bring-up uses
+    // (MMIO + BAR0 VRAM + BAR2 doorbell); bind it before bind780m installs the gfx11 block so a stage-3 reset
+    // can program the MES scheduler ring, GRBM_SOFT_RESET and the clear-state preamble.
+    if (d->bootHw_.d == nullptr) { d->bootHw_.d = d; d->bootHwBound_ = true; }
+    p.bootIo = &d->bootHw_;
     return phx::ip::bind780m(dev, p);
 }
 
@@ -1891,6 +1917,7 @@ void PhxBringup::refreshSysctls() {
         __atomic_or_fetch(&startupFlags_, kStartupPm, __ATOMIC_ACQ_REL);
     if (!(__atomic_load_n(&startupFlags_, __ATOMIC_ACQUIRE) & kStartupFault) && sched_.faultValid())
         __atomic_or_fetch(&startupFlags_, kStartupFault, __ATOMIC_ACQ_REL);
+    refreshHangTelemetry();
     publishStartup();
 }
 
@@ -2144,6 +2171,7 @@ void PhxBringup::registerSysctlsOnce() {
             registerPmGfxMinSysctl();
             registerPmPowerLimitSysctls();
             registerPmThrottlerDiagSysctls();
+            registerHangTelemetrySysctls();
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
             phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: sysctl table register failed (%d)", r);
@@ -3755,4 +3783,163 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
     }
     *handler = client;
     return kIOReturnSuccess;
+}
+
+// ---- Item 265 P1: additive hang / reset / device-lost telemetry sysctls -----------------------------------------
+// Three small tables (each far below the 1024-byte kernel stack frame cap) registered outside the pinned 71-row
+// live table. All read-only: they mirror the scheduler's retained first-fault snapshot, the soft-reset liveness
+// counters and the latched device-lost state. The matching unified-log lines are emitted once by
+// refreshHangTelemetry() through phx_os_log (mirrored to os_log by backend_iokit.cpp).
+void PhxBringup::registerHangTelemetrySysctls() {
+    {
+        struct phx_os_sysctl_def d[12];
+        memset(d, 0, sizeof(d));
+        d[0]  = {"phx_hang_last_reason", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastReason_),
+                 "First-fault reason (0 none,1 stage1,2 stage2,3 stage3,4 wait,5 reset,6 retry cap,7 device lost)",
+                 PHX_OS_SYSCTL_RD};
+        d[1]  = {"phx_hang_last_stage", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastStage_),
+                 "Watchdog stage at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[2]  = {"phx_hang_last_queue", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastQueue_),
+                 "Queue of the first fault (0 compute, 1 gfx, -1 unknown)", PHX_OS_SYSCTL_RD};
+        d[3]  = {"phx_hang_last_generation", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastGeneration_),
+                 "Scheduler generation at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[4]  = {"phx_hang_last_vmid", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastVmid_),
+                 "Hardware VMID of the oldest unfinished submission", PHX_OS_SYSCTL_RD};
+        d[5]  = {"phx_hang_last_pid", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastPid_),
+                 "Submitting process pid of the first fault", PHX_OS_SYSCTL_RD};
+        d[6]  = {"phx_hang_last_ctx", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastCtx_),
+                 "GPUVM context handle of the offending submission", PHX_OS_SYSCTL_RD};
+        d[7]  = {"phx_hang_last_ib_dw", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastIbDw_),
+                 "First IB length in dwords of the offending submission", PHX_OS_SYSCTL_RD};
+        d[8]  = {"phx_hang_last_wptr", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastWptr_),
+                 "Queue ring wptr at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[9]  = {"phx_hang_last_rptr", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastRptr_),
+                 "Queue done-end (last retired ring end, rptr) at capture", PHX_OS_SYSCTL_RD};
+        d[10] = {"phx_hang_last_seq", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastSeq_),
+                 "Oldest unfinished sequence at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[11] = {"phx_hang_last_fence", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastFence_),
+                 "Queue fence read at the first-fault capture", PHX_OS_SYSCTL_RD};
+        const int r = phx_os_sysctl_register(os_, d, 12);
+        if (r != 0) { phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: hang telemetry sysctls (1) register failed (%d)", r); return; }
+    }
+    {
+        struct phx_os_sysctl_def d[12];
+        memset(d, 0, sizeof(d));
+        d[0]  = {"phx_hang_last_ib_va", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastIbVa_),
+                 "First IB GPU virtual address of the offending submission", PHX_OS_SYSCTL_RD};
+        d[1]  = {"phx_hang_last_vm_fault_addr", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastVmFaultAddr_),
+                 "GCVM_L2_PROTECTION_FAULT_ADDR at capture (hi<<32 | lo)", PHX_OS_SYSCTL_RD};
+        d[2]  = {"phx_hang_last_grbm_status", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastGrbmStatus_),
+                 "GRBM_STATUS (0x2004) at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[3]  = {"phx_hang_last_grbm_status2", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastGrbmStatus2_),
+                 "GRBM_STATUS2 (0x2002) at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[4]  = {"phx_hang_last_cp_stat", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastCpStat_),
+                 "CP_STAT (0x21A0) at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[5]  = {"phx_hang_last_rlc_stat", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&hangLastRlcStat_),
+                 "RLC_STAT (0xEC04) at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[6]  = {"phx_hang_last_vm_fault_status", PHX_OS_SYSCTL_TYPE_QUAD,
+                 const_cast<int64_t *>(&hangLastVmFaultStatus_),
+                 "GCVM_L2_PROTECTION_FAULT_STATUS (0x2828) at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[7]  = {"phx_hang_last_later_events", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastLaterEvents_),
+                 "Later fault events after the retained snapshot", PHX_OS_SYSCTL_RD};
+        d[8]  = {"phx_hang_last_resets", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&hangLastResets_),
+                 "Queue soft-reset count at the first-fault capture", PHX_OS_SYSCTL_RD};
+        d[9]  = {"phx_soft_reset_attempts", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetAttemptsSys_),
+                 "Soft resets that reached the hardware callback", PHX_OS_SYSCTL_RD};
+        d[10] = {"phx_soft_reset_probe_ok", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetProbeOkSys_),
+                 "Restarted rings that retired the liveness probe", PHX_OS_SYSCTL_RD};
+        d[11] = {"phx_soft_reset_probe_fail", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetProbeFailSys_),
+                 "Restarted rings that did not retire the liveness probe", PHX_OS_SYSCTL_RD};
+        const int r = phx_os_sysctl_register(os_, d, 12);
+        if (r != 0) { phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: hang telemetry sysctls (2) register failed (%d)", r); return; }
+    }
+    {
+        struct phx_os_sysctl_def d[9];
+        memset(d, 0, sizeof(d));
+        d[0] = {"phx_soft_reset_fail", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetFailSys_),
+                "Soft resets whose hardware callback failed", PHX_OS_SYSCTL_RD};
+        d[1] = {"phx_soft_reset_last_ms", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetLastMsSys_),
+                "Duration of the last liveness probe, milliseconds", PHX_OS_SYSCTL_RD};
+        d[2] = {"phx_soft_reset_last_status", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetLastStatusSys_),
+                "Raw status of the last hardware reset callback (phx::Status)", PHX_OS_SYSCTL_RD};
+        d[3] = {"phx_soft_reset_mes_ok", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetMesOkSys_),
+                "Last GFX11 reset: MES legacy-queue reset accepted (0/1)", PHX_OS_SYSCTL_RD};
+        d[4] = {"phx_soft_reset_grbm_used", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetGrbmUsedSys_),
+                "Last GFX11 reset: GRBM CP+GFX soft reset used (0/1)", PHX_OS_SYSCTL_RD};
+        d[5] = {"phx_soft_reset_tlb_fail", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetTlbFailSys_),
+                "Last GFX11 reset: VMID TLB invalidation acks that timed out", PHX_OS_SYSCTL_RD};
+        d[6] = {"phx_soft_reset_retry_cap", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&softResetRetryCapSys_),
+                "Resets that hit the retry cap and latched device lost", PHX_OS_SYSCTL_RD};
+        d[7] = {"phx_device_lost", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&deviceLostSys_),
+                "Device-lost latch (1: reset failed / probe failed / retry cap; no more resets or submits)",
+                PHX_OS_SYSCTL_RD};
+        d[8] = {"phx_device_lost_reason", PHX_OS_SYSCTL_TYPE_INT, const_cast<int32_t *>(&deviceLostReasonSys_),
+                "Device-lost reason (0 none,1 reset callback failed,2 probe timeout,3 reset retry cap)",
+                PHX_OS_SYSCTL_RD};
+        const int r = phx_os_sysctl_register(os_, d, 9);
+        if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: hang telemetry sysctls (3) register failed (%d)", r);
+    }
+}
+
+// ---- Item 265: mirror the scheduler's retained first fault, reset liveness and device-lost latch ----------------
+// Runs on the watchdog timer / PM tick / right after a soft reset (no mutex held): the fault snapshot is fetched
+// under gpuLock ONCE (it is immutable once captured) and every field is copied into the stable sysctl cells; the
+// complete attribution is also written to the unified log through phx_os_log (os_log mirror in backend_iokit.cpp).
+void PhxBringup::refreshHangTelemetry() {
+    if (!os_) return;
+    softResetAttemptsSys_ = static_cast<int32_t>(__atomic_load_n(&sched_.resetAttempts, __ATOMIC_RELAXED));
+    softResetProbeOkSys_ = static_cast<int32_t>(__atomic_load_n(&sched_.probePasses, __ATOMIC_RELAXED));
+    softResetProbeFailSys_ = static_cast<int32_t>(__atomic_load_n(&sched_.probeFailures, __ATOMIC_RELAXED));
+    softResetFailSys_ = static_cast<int32_t>(__atomic_load_n(&sched_.resetFailures, __ATOMIC_RELAXED));
+    softResetLastMsSys_ = static_cast<int32_t>(__atomic_load_n(&sched_.lastProbeMs, __ATOMIC_RELAXED));
+    softResetLastStatusSys_ = static_cast<int32_t>(__atomic_load_n(&sched_.lastResetHwStatus, __ATOMIC_RELAXED));
+    softResetRetryCapSys_ = static_cast<int32_t>(__atomic_load_n(&sched_.resetRetryCapHits, __ATOMIC_RELAXED));
+    deviceLostSys_ = sched_.deviceLostLatch() ? 1 : 0;
+    deviceLostReasonSys_ = static_cast<int32_t>(sched_.deviceLostWhy());
+    if (!__atomic_load_n(&hangSnapDone_, __ATOMIC_ACQUIRE) && sched_.faultValid()) {
+        phx::sched::Fault f{};
+        if (sched_.faultSnapshot(&f) && OSCompareAndSwap(0, 1, &hangSnapDone_)) {
+            hangLastReason_ = static_cast<int32_t>(f.reason);
+            hangLastStage_ = static_cast<int32_t>(f.stage);
+            hangLastQueue_ = f.queue == 0xFFFFFFFFu ? -1 : static_cast<int32_t>(f.queue);
+            hangLastGeneration_ = static_cast<int32_t>(f.generation);
+            hangLastVmid_ = static_cast<int32_t>(f.vmid);
+            hangLastPid_ = f.pid;
+            hangLastCtx_ = static_cast<int32_t>(f.ctx);
+            hangLastIbDw_ = static_cast<int32_t>(f.ibDw);
+            hangLastWptr_ = static_cast<int32_t>(f.wptr);
+            hangLastRptr_ = static_cast<int32_t>(f.doneEnd);
+            hangLastLaterEvents_ = static_cast<int32_t>(f.laterEvents);
+            hangLastResets_ = static_cast<int32_t>(f.resets);
+            hangLastSeq_ = static_cast<int64_t>(f.seq);
+            hangLastFence_ = static_cast<int64_t>(f.fence);
+            hangLastIbVa_ = static_cast<int64_t>(f.ibVa);
+            hangLastVmFaultAddr_ = static_cast<int64_t>(f.vmFaultAddr);
+            hangLastGrbmStatus_ = static_cast<int64_t>(f.grbmStatus);
+            hangLastGrbmStatus2_ = static_cast<int64_t>(f.grbmStatus2);
+            hangLastCpStat_ = static_cast<int64_t>(f.cpStat);
+            hangLastRlcStat_ = static_cast<int64_t>(f.rlcStat);
+            hangLastVmFaultStatus_ = static_cast<int64_t>(f.vmFaultStatus);
+            phx_os_log(os_, PHX_OS_LOG_ERROR,
+                       "phxf r=%u st=%u q=%d gen=%u seq=%llu fence=%llu vmid=%u pid=%d ctx=%u name=%s",
+                       static_cast<unsigned>(f.reason), static_cast<unsigned>(f.stage), hangLastQueue_,
+                       static_cast<unsigned>(f.generation), static_cast<unsigned long long>(f.seq),
+                       static_cast<unsigned long long>(f.fence), static_cast<unsigned>(f.vmid), f.pid,
+                       static_cast<unsigned>(f.ctx), f.name[0] ? f.name : "?");
+            phx_os_log(os_, PHX_OS_LOG_ERROR,
+                       "phxr ib=0x%llx/%udw wptr=%u rptr=%u grbm=0x%x/%x cps=0x%x rlcs=0x%x vmf=0x%x@0x%llx",
+                       static_cast<unsigned long long>(f.ibVa), static_cast<unsigned>(f.ibDw),
+                       static_cast<unsigned>(f.wptr), static_cast<unsigned>(f.doneEnd),
+                       static_cast<unsigned>(f.grbmStatus), static_cast<unsigned>(f.grbmStatus2),
+                       static_cast<unsigned>(f.cpStat), static_cast<unsigned>(f.rlcStat),
+                       static_cast<unsigned>(f.vmFaultStatus), static_cast<unsigned long long>(f.vmFaultAddr));
+        }
+    }
+    if (deviceLostSys_ && !__atomic_load_n(&deviceLostLogged_, __ATOMIC_ACQUIRE) &&
+        OSCompareAndSwap(0, 1, &deviceLostLogged_)) {
+        phx_os_log(os_, PHX_OS_LOG_ERROR,
+                   "phx device lost latched: reason=%d attempts=%d probe_ok=%d probe_fail=%d reset_fail=%d retry_cap=%d",
+                   deviceLostReasonSys_, softResetAttemptsSys_, softResetProbeOkSys_, softResetProbeFailSys_,
+                   softResetFailSys_, softResetRetryCapSys_);
+    }
 }

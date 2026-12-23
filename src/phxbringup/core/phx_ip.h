@@ -33,6 +33,7 @@
 #include "phx_atomic.h"
 #include "phx_sched.h"   // for sched::Aperture only: the BAR windows the blocks' registers and tables live in
 #include "ip/throttler_diag.h"   // SMU 13.0.4 ThrottlerStatus bit map + transient/sustained diagnostics
+#include "ip/gfx11_reset.h"      // Item 265: Gfx11ResetInputs / Gfx11ResetOutcome + the hardware recovery sequence
 
 namespace phx {
 namespace ip {
@@ -158,6 +159,11 @@ uint32_t gfx11Kills();
 Status gfxKillWavesLocked(void *ctx, uint32_t vmid, bool all);
 // Installs each block's state: what the Device's blocks[].ctx point at. Called before the traversals.
 void gfx11Bind(phx_os_ctx *os, phx_os_mutex *rlcLock, void **ctxOut);
+// Item 265: installs the GFX11 hardware recovery seam (BootIo over the shell's mappings + the proven layout) and
+// reads the last recovery outcome for telemetry. The reset plan for the scheduler is derived from the outcome's
+// gfxPreambleDwords / gfxWptrAfter by the shell's Ops::softReset.
+void gfx11BindReset(BootIo *io, const Gfx11ResetInputs &in);
+bool gfx11LastReset(Gfx11ResetOutcome *out);
 void psp13Bind(phx_os_ctx *os, void **ctxOut);
 // The TOS response flag as last observed by psp13's hw_init (telemetry only: the block never refuses bring-up).
 bool psp13TosUp();
@@ -197,6 +203,9 @@ struct BindParams {
     const sched::Aperture *aperture = nullptr;
     uint64_t mcBase = 0;
     PmConfig pm{};
+    // Item 265: the shell's hardware seam for the GFX11 recovery sequence (BootIo; NULL leaves gfx11::soft_reset as
+    // the wave kill alone, which is what block-level tests exercise).
+    BootIo *bootIo = nullptr;
 };
 Status bind780m(Device *dev, const BindParams &p);
 

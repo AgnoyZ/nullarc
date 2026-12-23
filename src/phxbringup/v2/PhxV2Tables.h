@@ -28,6 +28,20 @@ static constexpr const char *kStage = "V2";
 static constexpr uint32_t kAbiVersion = PHXN_ABI_VERSION;
 static constexpr uint32_t kAbiMinor = PHXN_ABI_MINOR;
 
+// ---- per-client BO pools of the v2 shell (Item 265 P2) ------------------------------------------------------------
+// The live build34 budget module (#17, tools/upstream34_layout/apu_mem_budgets.py) sizes a client 1 GiB
+// CPU-visible VRAM / 3 GiB wired high / 2 GiB GTT / 512 MiB max BO. The core's legacy Budgets{} defaults (256 MiB
+// visible) silently spilled a sub-1 MiB opaque colour image to system memory once that pool filled (2026-12-23
+// 13:02: colour image SPILLED to system memory (RM refused it) with 2250 MB free). The shell passes these proven
+// #17 sizes to every client BoTable; the core defaults stay untouched for the pinned-parity gate.
+static constexpr uint64_t kClientVisTotal      = 1024ull << 20;
+static constexpr uint64_t kClientHiTotal       = 3072ull << 20;
+static constexpr uint64_t kClientGttCap        = 2048ull << 20;
+static constexpr uint64_t kClientUmaFullGttCap = 2048ull << 20;
+static constexpr uint64_t kClientGttMaxBo      = 512ull << 20;
+static constexpr uint64_t kClientHostCap       = 4096ull << 20;
+static constexpr uint64_t kClientHostMaxBo     = 1024ull << 20;
+
 // ---- IOReturn mapping (the ONE place a phx::Status becomes an IOReturn) -------------------------------------------
 // Values are the documented IOKit constants (IOKit/IOReturn.h: iokit_common_err(n) = 0xe0000000 | n). The shell
 // static_asserts each one against the SDK's kIOReturn* so a wrong constant cannot ship.

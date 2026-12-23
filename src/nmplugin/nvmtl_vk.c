@@ -55,6 +55,41 @@ static nvmtl_loss_action_t nvmtl_vk_handle_loss_locked(bool is_transient_reset)
     const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     return nvmtl_ctx_resilience_on_vk_failure(&g_resil, now_ns, is_transient_reset, false);
 }
+/* Item 265 P0: VK_ERROR_DEVICE_LOST (the kernel's WAITSEQ/SUBMIT answer kIOReturnAborted for a lost generation or a
+ * latched deviceLost) is not a transient reset: latch the backend down for every role, WindowServer included, so
+ * the compositor fails one command buffer cleanly instead of looping 6 x 25 s against dead hardware. */
+static nvmtl_loss_action_t nvmtl_vk_handle_device_lost_locked(nvmtl_refusal reason)
+{
+    nvmtl_resil_ensure_locked();
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    return nvmtl_ctx_resilience_on_device_lost(&g_resil, now_ns, reason);
+}
+/* Item 265 P1: bounded, privacy-safe attribution for the first failing command buffer: process name + pid, last
+ * bound pipeline kind/hash/shader count, and bound IOSurface IDs. Stack buffer only, no heap allocation. */
+static void nvmtl_vk_log_cb_attrib(const char *stage, nvk_cmdbuf *c, int vk_result)
+{
+    nvmtl_hang_diag_info_t d;
+    memset(&d, 0, sizeof d);
+    d.queue_kind = (c && c->diag_pipe_kind == 2u) ? NVMTL_DIAG_QUEUE_COMPUTE : NVMTL_DIAG_QUEUE_GFX;
+    d.vk_result = vk_result;
+    d.refusal_reason = NVMTL_REFUSE_WITNESS_MISSING;
+    d.pid = (int32_t)getpid();
+    const char *pn = getprogname();
+    if (pn) snprintf(d.proc_name, sizeof d.proc_name, "%s", pn);
+    if (c) {
+        d.pipe_kind = c->diag_pipe_kind;
+        d.pipe_hash = c->diag_pipe_hash;
+        d.shader_count = c->diag_shader_count;
+        d.surface_count = c->diag_surface_n;
+        for (unsigned i = 0; i < c->diag_surface_n && i < NVMTL_HANG_DIAG_SURF_MAX; i++) d.surface_ids[i] = c->diag_surfaces[i];
+        d.draw_count = c->diag_draw_count;
+        d.skipped_draws = c->skipped;
+    }
+    snprintf(d.last_draw_summary, sizeof d.last_draw_summary, "%s", stage ? stage : "submit");
+    char line[512];
+    (void)nvmtl_hang_diag_format(&d, line, sizeof line);
+    nvlog("%s", line);
+}
 int nvmtl_vk_use_synthetic_error_cb(void)
 {
     pthread_mutex_lock(&g_resil_lock);
@@ -84,6 +119,7 @@ static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 
 void nvlog(const char *fmt, ...);
+static void nvmtl_cb_diag_pipe(nvk_cmdbuf *c, const nvk_pipeline *p, uint32_t kind, uint32_t shaders);   /* Item 265 P1 */
 
 static __thread uint32_t g_copy_aspect_override, g_copy_bpp_override;
 void nvmtl_vk_copy_aspect_override(uint32_t aspect, uint32_t bpp) { g_copy_aspect_override = aspect; g_copy_bpp_override = bpp; }
@@ -5210,6 +5246,8 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
 
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])
 {
+    nvmtl_cb_diag_pipe(c, p, 2u, 1u);
+    c->diag_draw_count++;
     uint32_t tg[3], groups[3];
     for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
     if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
@@ -5258,6 +5296,8 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
 }
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tgIn[3])
 {
+    nvmtl_cb_diag_pipe(c, p, 2u, 1u);
+    c->diag_draw_count++;
     uint32_t tg[3], g[3] = { 0, 0, 0 };
     for (int d = 0; d < 3; d++) { if (!tgIn[d]) return; tg[d] = tgIn[d]; }
     if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
@@ -8288,6 +8328,8 @@ int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn o
 }
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
 {
+    nvmtl_cb_diag_pipe(c, p, 2u, 1u);
+    c->diag_draw_count++;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_md_dims(c, 0, p->stex_hi[0], NULL, p->tbany ? p->tbm[0] : NULL, p->stex_dim[0], VK_NULL_HANDLE, NULL),
                              nvmtl_snapshot_set_md_dims(c, 1, p->stex_hi[1], NULL, p->tbany ? p->tbm[1] : NULL, p->stex_dim[1], VK_NULL_HANDLE, NULL), g_heapSet };
@@ -9260,6 +9302,7 @@ static int nvmtl_fetch_split(nvk_cmdbuf *c, uint32_t count, uint32_t instances)
 void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance)
 {
     if (c->nobind) return;
+    c->diag_draw_count++;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
         for (uint32_t k = 0; k < n; k++) for (uint32_t i = 0; i + 3 <= count; i += 3) {
@@ -9279,8 +9322,25 @@ void nvmtl_vk_cmd_reapply_sample_locations(nvk_cmdbuf *c)
     VkSampleLocationsInfoEXT locations = nvmtl_sample_info(&c->sample_pattern, vkpos);
     pvkCmdSetSampleLocationsEXT(c->cb, &locations);
 }
+/* Item 265 P1: bounded attribution recording (no heap; fixed slots). */
+void nvmtl_vk_cmd_note_surface(nvk_cmdbuf *c, uint32_t surface_id)
+{
+    if (!c || !surface_id) return;
+    for (uint32_t i = 0; i < c->diag_surface_n && i < 4u; i++)
+        if (c->diag_surfaces[i] == surface_id) return;
+    if (c->diag_surface_n >= 4u) return;
+    c->diag_surfaces[c->diag_surface_n++] = surface_id;
+}
+static void nvmtl_cb_diag_pipe(nvk_cmdbuf *c, const nvk_pipeline *p, uint32_t kind, uint32_t shaders)
+{
+    if (!c || !p) return;
+    c->diag_pipe_kind = kind;
+    c->diag_pipe_hash = p->shape_identity;
+    c->diag_shader_count = shaders;
+}
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     if (!c || !p || !p->pipe) return;
+    nvmtl_cb_diag_pipe(c, p, 1u, p->tess ? 4u : 2u);
     nvmtl_g12_pipe_state prev = {
         c->graphics_pipeline, c->graphics_layout, c->graphics_tess,
         c->graphics_has_depth, c->graphics_has_stencil, c->graphics_vin_dyn,
@@ -9732,19 +9792,24 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f,
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;
     if (result != VK_SUCCESS) {
-        const bool transient = (result == VK_ERROR_DEVICE_LOST);
+        // Item 265 P0: VK_ERROR_DEVICE_LOST (the kernel's lost-generation / deviceLost answer) latches the device
+        // lost for EVERY role; only a non-lost transient keeps the bounded compositor grace.
+        const bool device_lost = (result == VK_ERROR_DEVICE_LOST);
         pthread_mutex_lock(&g_resil_lock);
-        const nvmtl_loss_action_t act = nvmtl_vk_handle_loss_locked(transient);
+        const nvmtl_loss_action_t act = device_lost ? nvmtl_vk_handle_device_lost_locked(NVMTL_REFUSE_DEVICE_LOST)
+                                                    : nvmtl_vk_handle_loss_locked(false);
         pthread_mutex_unlock(&g_resil_lock);
-        nvmtl_vk_note_fault(result == VK_ERROR_DEVICE_LOST ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_SUBMIT,
+        nvmtl_vk_note_fault(device_lost ? NVMTL_CB_FAULT_LOST : NVMTL_CB_FAULT_SUBMIT,
                             (int)result, "vkQueueSubmit");
-        if (act == NVMTL_LOSS_COMPOSITOR_RECOVER) {
+        nvmtl_vk_log_cb_attrib("vkQueueSubmit", c, (int)result);
+        if (!device_lost && act == NVMTL_LOSS_COMPOSITOR_RECOVER) {
             nvlog("vk: queue submit -> %d in compositor %s; failing command buffer cleanly without latching g_state=-1",
                   result, getprogname());
             return -2;
         }
         g_state = -1;
-        nvlog("vk: queue submit -> %d; disabling backend and retaining uncertain in-flight resources", result);
+        nvlog(device_lost ? "vk: queue submit -> %d: device lost latched (no compositor grace); disabling backend and retaining uncertain in-flight resources"
+                          : "vk: queue submit -> %d; disabling backend and retaining uncertain in-flight resources", result);
         return -2;
     }
     f->fence = fence;
@@ -9798,10 +9863,16 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvlog("vk: slowest submit so far %ld ms (budget %ld ms) - this is the wait the old 5 s watchdog called a dead device", waited_ms, budget_ms);
     }
     if (wr != VK_SUCCESS || g_state != 1) {
-        const bool transient = (wr == VK_ERROR_DEVICE_LOST || wr == VK_TIMEOUT);
+        // Item 265 P0: VK_ERROR_DEVICE_LOST is the kernel's honest answer for a lost generation / latched
+        // deviceLost: fail closed for every role (no 6 x 25 s compositor grace loop). VK_TIMEOUT (our own give-up
+        // without a device-loss answer) and the witness-miss path below keep the bounded compositor grace: after
+        // the P0 fix those only occur when the queue was proven alive again by the kernel's liveness probe.
+        const bool device_lost = (wr == VK_ERROR_DEVICE_LOST) || (g_state != 1);
+        const bool transient = (wr == VK_TIMEOUT);
         pthread_mutex_lock(&g_resil_lock);
         const nvmtl_loss_action_t act = (g_state == 1)
-            ? nvmtl_vk_handle_loss_locked(transient)
+            ? (device_lost ? nvmtl_vk_handle_device_lost_locked(NVMTL_REFUSE_DEVICE_LOST)
+                           : nvmtl_vk_handle_loss_locked(transient))
             : NVMTL_LOSS_DISABLE_BACKEND;
         pthread_mutex_unlock(&g_resil_lock);
         if (wr != VK_SUCCESS && wr != VK_TIMEOUT)
@@ -9811,6 +9882,8 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvmtl_vk_note_fault(wr == VK_TIMEOUT ? NVMTL_CB_FAULT_TIMEOUT : NVMTL_CB_FAULT_LOST, 0,
                                 wr == VK_TIMEOUT
                                 ? "fence timed out without a device error" : "backend disabled while waiting for a fence");
+        nvmtl_vk_log_cb_attrib(wr == VK_ERROR_DEVICE_LOST ? "vkWaitForFences DEVICE_LOST" : "vkWaitForFences", c,
+                               (int)wr);
         if (act == NVMTL_LOSS_COMPOSITOR_RECOVER) {
             nvlog("vk: fence wait -> %d after %ld ms in compositor %s; failing command buffer cleanly without latching g_state=-1",
                   wr, waited_ms, getprogname());
@@ -9822,6 +9895,9 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
         if (nvmtl_keep_verdict(c->wseq) < 0) {
+            // Item 265 P1: first-failure attribution BEFORE the backend latches (process/pid, queue, last bound
+            // pipeline kind/shape hash/shader count, bound IOSurface IDs) — bounded, no heap.
+            nvmtl_vk_log_cb_attrib("completion witness missing", c, 0);
             pthread_mutex_lock(&g_resil_lock);
             const nvmtl_loss_action_t act = nvmtl_vk_handle_loss_locked(true);
             pthread_mutex_unlock(&g_resil_lock);
@@ -10787,6 +10863,8 @@ void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t i
 }
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {
+    nvmtl_cb_diag_pipe(c, p, 2u, 1u);
+    c->diag_draw_count++;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p->pipe);
     if (c->nobind) return;
     pvkCmdDispatchIndirect(c->cb, (VkBuffer)b->buf, off);

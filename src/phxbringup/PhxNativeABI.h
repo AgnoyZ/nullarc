@@ -223,6 +223,10 @@ enum {
 #define PHXN_INFO_HUNG         (1u << 0)
 #define PHXN_INFO_S1B_POSITIVE (1u << 1)
 #define PHXN_INFO_NATIVE_BOOT  (1u << 2)
+/* Item 265: the kernel latched deviceLost (hardware reset failed, the restarted ring never retired its liveness
+ * probe, or the reset retry cap was hit). Additive: an older client ignores it; WAITSEQ/SUBMIT answer
+ * kIOReturnAborted and the device needs a reload. */
+#define PHXN_INFO_DEVICE_LOST  (1u << 3)
 #define PHXN_INFO_SURFSHARE    (1u << 8)   /* PHXN_SEL_SURF_SHARE is implemented; info.reserved[3] carries its version */
 
 /* ---- PHXN_SEL_SURF_SHARE (selector 23, version 1): cross-process surface backing + async version fence --------

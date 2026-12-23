@@ -163,6 +163,13 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* G12 multi-pipeline state isolation: attributes of the last bound graphics pipeline. */
                  uint32_t graphics_tess, graphics_has_depth, graphics_has_stencil, graphics_vin_dyn;
                  uint32_t graphics_fetch_mask, graphics_fetch_zero, graphics_stencil_emu, graphics_samples;
+                 /* Item 265 P1: bounded first-failure attribution recorded while encoding (fixed size, no heap):
+                  * the last bound pipeline (kind 1 graphics / 2 compute, shape identity hash, shader count), the
+                  * dispatch/draw count and the IOSurface IDs bound since the submit. Logged by the witness-miss /
+                  * device-lost paths; never read on the happy path. */
+                 uint64_t diag_pipe_hash;
+                 uint32_t diag_pipe_kind, diag_shader_count, diag_draw_count;
+                 uint32_t diag_surface_n, diag_surfaces[4];
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);
@@ -404,6 +411,9 @@ int nvmtl_vk_pipeline_create_vin(const void *vs, size_t vn, const void *fs, size
 int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint32_t *vstride, uint32_t vset);
 int  nvmtl_vk_pipeline_create_ex2(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, nvk_pipeline *out);
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p);
+/* Item 265 P1: record one bound IOSurface id in the command buffer's bounded attribution list (dedup, max 4;
+ * no allocation, callable from the hot texture-binding path). */
+void nvmtl_vk_cmd_note_surface(nvk_cmdbuf *c, uint32_t surface_id);
 void nvmtl_vk_cmd_reapply_sample_locations(nvk_cmdbuf *c);
 int  nvmtl_vk_image_gen_mipmaps(nvk_queue *q, nvk_image *img);
 int  nvmtl_vk_image_view_create(nvk_image *img, int bgra, uint32_t baseLevel, uint32_t levelCount, void **out_view);

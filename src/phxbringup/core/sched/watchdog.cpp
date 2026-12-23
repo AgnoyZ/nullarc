@@ -17,12 +17,17 @@ namespace sched {
 
 void Scheduler::tick(uint64_t nowNs) {
     if (!os || !aper || !gpuLock) return;
+    // Item 265: a latched device-lost is terminal. The watchdog stops escalating (no kill/reset loop against dead
+    // hardware); submits are refused and unfinished tickets report Faulted, so the clients learn the device is gone.
+    if (__atomic_load_n(&deviceLost, __ATOMIC_ACQUIRE) != 0) return;
+    // A soft reset's liveness probe owns the ring while it runs: the timer tick must not race it.
+    if (__atomic_load_n(&resetInProgress, __ATOMIC_ACQUIRE) != 0) return;
     // What the kills will name, decided under the lock.
     struct Action {
         Queue  *queue;
         uint32_t vmid;
         uint64_t seq;
-        // 0: nothing, 1: kill one VMID's waves, 2: kill every wave, 3: soft reset
+        // 0: nothing, 1: kill one VMID's waves, 2: kill every wave, 3: soft reset, 4: latch deviceLost (retry cap)
         uint32_t stage;
     } act[kQueues]{};
     bool retireFirst = false;
@@ -30,6 +35,7 @@ void Scheduler::tick(uint64_t nowNs) {
 
     phx_os_mutex_lock(gpuLock);
     (void)phx_ctx_recovery_tick(&recovery, nowNs);
+    if (__atomic_load_n(&deviceLost, __ATOMIC_ACQUIRE) != 0) { phx_os_mutex_unlock(gpuLock); return; }
     for (uint32_t k = 0; k < kQueues; k++)
         if (isReady(q[k])) { retireLocked(q[k]); retireFirst = true; }
     const int limitMs = hangMs;
@@ -94,11 +100,26 @@ void Scheduler::tick(uint64_t nowNs) {
                 // fires on the very next tick (dt == 0) and the kill is never given a chance to work.
                 c.lastProgress = nowNs;
             } else {
-                // stage 3: every wave was killed a full limit ago and the fence still has not moved. The clock
-                // is NOT restarted here: if the reset does not free the queue, the next tick resets again.
-                act[k].stage = 3;
+                // stage 3: every wave was killed a full limit ago and the fence still has not moved. Bounded
+                // retries (Item 265): once the reset streak has used resetRetryMax resets inside the retry window,
+                // the "recovery" is plainly not recovering. Latch deviceLost instead of resetting forever.
                 act[k].seq = histLoad(&c.fseq[oldest]);
-                captureFaultLocked(FaultReason::HangStage3, k, act[k].seq, 0, 3);
+                const uint64_t winNs = static_cast<uint64_t>(resetRetryWindowMs) * 1000000ull;
+                const bool windowLive = resetsInWindow != 0 && nowNs >= resetWindowStartNs &&
+                                        nowNs - resetWindowStartNs < winNs;
+                if (windowLive && resetsInWindow >= resetRetryMax) {
+                    act[k].stage = 4;
+                    captureFaultLocked(FaultReason::ResetRetryCap, k, act[k].seq, 0, 4);
+                    if (__atomic_load_n(&deviceLost, __ATOMIC_RELAXED) == 0) {
+                        latchDeviceLostLocked(DeviceLostReason::ResetRetryCap);
+                        atomic_add_i32(&resetRetryCapHits, 1);
+                    }
+                } else {
+                    // The clock is NOT restarted here: if the reset does not free the queue, the next tick applies
+                    // the retry cap / resets again, bounded by the window above.
+                    act[k].stage = 3;
+                    captureFaultLocked(FaultReason::HangStage3, k, act[k].seq, 0, 3);
+                }
             }
         }
     }
@@ -117,8 +138,17 @@ void Scheduler::tick(uint64_t nowNs) {
         } else if (a.stage == 3) {
             phx_os_log(os, PHX_OS_LOG_INFO, "%s queue dead at seq %llu after two kills: soft reset",
                        a.queue->gfx ? "gfx" : "compute", (unsigned long long)a.seq);
-            softReset();
+            const Status r = softReset();
+            if (r != Status::Ok)
+                phx_os_log(os, PHX_OS_LOG_ERROR,
+                           "sched: soft reset from watchdog stage 3 failed (%d); device lost latched", (int)r);
             break;   // the reset restarted every queue: nothing is left to act on
+        } else if (a.stage == 4) {
+            phx_os_log(os, PHX_OS_LOG_ERROR,
+                       "%s queue dead at seq %llu: reset retry cap (%u in %u ms) reached; latching device lost",
+                       a.queue->gfx ? "gfx" : "compute", (unsigned long long)a.seq, resetRetryMax,
+                       resetRetryWindowMs);
+            break;
         }
     }
 }
