@@ -69,9 +69,19 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertEqual(brb.release_profile_for_version("v0.8.1"), "v0.8.0")
         self.assertEqual(brb.release_profile_for_version("v0.9.0"), "v0.9.0")
         self.assertEqual(brb.release_profile_for_version("v0.9.0-rc1"), "v0.9.0")
-        self.assertEqual(brb.release_profile_for_version("v1.0.0"), "v0.9.0")
+        self.assertEqual(brb.release_profile_for_version("v0.11.0"), "v0.9.0")
+        self.assertEqual(brb.release_profile_for_version("v0.12.0"), "v0.12.0")
+        self.assertEqual(brb.release_profile_for_version("v0.12.0-rc1"), "v0.12.0")
+        self.assertEqual(brb.release_profile_for_version("v1.0.0"), "v0.12.0")
         with self.assertRaises(brb.ReleaseError):
             brb.release_profile_for_version("not-a-version")
+
+    def test_smc_fan_key_contract_is_exact_15(self) -> None:
+        self.assertEqual(len(brb.EXPECTED_SMC_FAN_KEYS), 15)
+        self.assertEqual(len(set(brb.EXPECTED_SMC_FAN_KEYS)), 15)
+        self.assertEqual(set(brb.EXPECTED_SMC_FAN_KEYS) & set(brb.EXPECTED_SMC_KEYS), set())
+        for key in ("FNum", "F0Ac", "F1Ac"):
+            self.assertIn(key, brb.EXPECTED_SMC_FAN_KEYS)
 
     def test_translator_export_constant_is_exact_19(self) -> None:
         self.assertEqual(len(brb.EXPECTED_TRANSLATOR_EXPORTS), 19)
@@ -134,6 +144,39 @@ class SyntheticV090CLITests(unittest.TestCase):
         self.assertIn(brb.WAVE7_RUNBOOK_REL, v["wave7_docs"]["docs"])
         self.assertIn(brb.WAVE7_RELEASE_DRAFT_REL, v["wave7_docs"]["docs"])
         self.assertTrue(all(v["wave7_gates"].values()), v["wave7_gates"])
+
+    def test_v0120_synthetic_cli_dry_run_json(self) -> None:
+        proc = _run_cli("--version", "v0.12.0", "--synthetic-fixture", "--dry-run", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["dry_run"])
+        self.assertEqual(data["version"], "v0.12.0")
+        self.assertEqual(data["kext_build"], 36)
+        self.assertEqual(data["trust_cdhash_count"], 9)
+        self.assertTrue(data["verified_roundtrip"])
+        v = data["verification"]
+        self.assertEqual(v["release_profile"], "v0.12.0")
+        self.assertEqual(v["smc_key_count"], 11)
+        self.assertEqual(v["smc_fan_key_count"], 15)
+        self.assertEqual(v["smc_total_key_count"], 26)
+        self.assertTrue(v["wave7_docs"]["checked"])
+        self.assertTrue(v["translator_abi"]["validated"])
+        self.assertEqual(v["translator_abi"]["export_count"], 19)
+
+    def test_v0120_package_manifest_profile_and_notes(self) -> None:
+        out = self.root / "out-v0120"
+        res = self._build(version="v0.12.0", out_dir=out)
+        manifest = (out / "MANIFEST.txt").read_text(encoding="utf-8")
+        self.assertIn("# Release profile: v0.12.0 (Wave 7+ / Waves 10-14E)", manifest)
+        self.assertIn("# Schema: nullarc-release-manifest/2", manifest)
+        self.assertIn("# Kext build: 36", manifest)
+        notes = (out / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+        self.assertIn("Wave 7 (`v0.9.0`) Artifact Inventory", notes)
+        self.assertIn("Wave 10-14E (`v0.12.0`) Artifact Inventory", notes)
+        self.assertIn("26 read-only AppleSMC keys", notes)
+        self.assertIn("SMCPhxSensor 1.2.1", notes)
+        self.assertEqual(res.verification["smc_total_key_count"], 26)
+        self.assertEqual(len(res.verification["smc_fan_keys"]), 15)
 
     def test_v080_synthetic_backward_compatible(self) -> None:
         proc = _run_cli("--synthetic-fixture", "--dry-run", "--json")
@@ -288,6 +331,32 @@ class SourceInvariantAndDocGateTests(unittest.TestCase):
         self.assertTrue(docs["checked"])
         self.assertIn(brb.WAVE7_RUNBOOK_REL, docs["docs"])
         self.assertIn(brb.WAVE7_RELEASE_DRAFT_REL, docs["docs"])
+
+    def test_real_repo_passes_v0120_source_invariants_and_26_smc_keys(self) -> None:
+        inv = brb.verify_source_invariants(REPO_ROOT, profile="v0.12.0")
+        self.assertEqual(inv["release_profile"], "v0.12.0")
+        self.assertEqual(inv["kkext_build"], 36)
+        self.assertEqual(inv["smc_key_count"], 11)
+        self.assertEqual(inv["smc_fan_key_count"], 15)
+        self.assertEqual(inv["smc_total_key_count"], 26)
+        self.assertEqual(inv["smc_fan_keys"], list(brb.EXPECTED_SMC_FAN_KEYS))
+        self.assertTrue(all(inv["wave7_gates"].values()), inv["wave7_gates"])
+        docs = brb.verify_wave7_doc_inventory(REPO_ROOT, profile="v0.12.0")
+        self.assertTrue(docs["checked"])
+        self.assertIn(brb.WAVE7_RUNBOOK_REL, docs["docs"])
+
+    def test_v0120_fake_repo_missing_fan_keys_fails_while_v090_passes(self) -> None:
+        repo = self._make_fake_repo()  # legacy 11-key-only SMCPhxSensor source
+        legacy = brb.verify_source_invariants(repo, profile="v0.9.0")
+        self.assertEqual(legacy["smc_key_count"], 11)
+        self.assertEqual(legacy["smc_fan_key_count"], 0)
+        self.assertEqual(legacy["smc_total_key_count"], 11)
+        with self.assertRaises(brb.ReleaseError) as ctx:
+            brb.verify_source_invariants(repo, profile="v0.12.0")
+        msg = str(ctx.exception)
+        self.assertIn("missing SMC fan key(s)", msg)
+        self.assertIn("FNum", msg)
+        self.assertIn("F0Ac", msg)
 
     def test_fake_repo_missing_wave7_gate_fails_v090(self) -> None:
         repo = self._make_fake_repo(wave7_tokens={brb.WAVE7_SOURCE_GATES[0][0]: "MISSING"})
