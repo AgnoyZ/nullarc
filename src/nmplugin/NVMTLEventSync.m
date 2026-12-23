@@ -46,8 +46,15 @@ static void nvmtl_native_radv_before(NVMTLSubmissionPart *part)
                 if (b->_nativeBuf) nvmtl_vk_native_buf_before_radv(b->_nativeBuf);
             } else if ([o isKindOfClass:[NVMTLTexture class]]) {
                 /* A texture whose texels live in a buffer (newTextureWithDescriptor:offset:) reads the RADV copy. */
-                NVMTLBuffer *bb = ((NVMTLTexture *)o)->_backBuf;
+                NVMTLTexture *t = (NVMTLTexture *)o;
+                NVMTLTexture *root = t->_parent ? t->_parent : t;
+                NVMTLBuffer *bb = root->_backBuf ? root->_backBuf : t->_backBuf;
                 if (bb && bb->_nativeBuf) nvmtl_vk_native_buf_before_radv(bb->_nativeBuf);
+                /* Wave 16 W16-NM3: G2 dedicated VMID-B depth/stencil AND color/sampled surface planes cross the
+                 * RADV boundary through the same coherency state machine; a dirty B->A transfer without a RADV
+                 * alias latches desync so later native G2 commits fail closed to RADV. */
+                if (root->_g2NativeBuf) nvmtl_vk_native_buf_before_radv(root->_g2NativeBuf);
+                if (root->_g2StencilNativeBuf) nvmtl_vk_native_buf_before_radv(root->_g2StencilNativeBuf);
             }
         }
     }
@@ -62,8 +69,12 @@ static void nvmtl_native_radv_after(NVMTLSubmissionPart *part, int ok)
                 NVMTLBuffer *b = (NVMTLBuffer *)o;
                 if (b->_nativeBuf) nvmtl_vk_native_buf_after_radv(b->_nativeBuf, ok);
             } else if ([o isKindOfClass:[NVMTLTexture class]]) {
-                NVMTLBuffer *bb = ((NVMTLTexture *)o)->_backBuf;
+                NVMTLTexture *t = (NVMTLTexture *)o;
+                NVMTLTexture *root = t->_parent ? t->_parent : t;
+                NVMTLBuffer *bb = root->_backBuf ? root->_backBuf : t->_backBuf;
                 if (bb && bb->_nativeBuf) nvmtl_vk_native_buf_after_radv(bb->_nativeBuf, ok);
+                if (root->_g2NativeBuf) nvmtl_vk_native_buf_after_radv(root->_g2NativeBuf, ok);
+                if (root->_g2StencilNativeBuf) nvmtl_vk_native_buf_after_radv(root->_g2StencilNativeBuf, ok);
             }
         }
     }
@@ -78,8 +89,12 @@ static void nvmtl_native_radv_abort(NVMTLSubmissionPart *part)
                 NVMTLBuffer *b = (NVMTLBuffer *)o;
                 if (b->_nativeBuf) nvmtl_vk_native_buf_abort_radv(b->_nativeBuf);
             } else if ([o isKindOfClass:[NVMTLTexture class]]) {
-                NVMTLBuffer *bb = ((NVMTLTexture *)o)->_backBuf;
+                NVMTLTexture *t = (NVMTLTexture *)o;
+                NVMTLTexture *root = t->_parent ? t->_parent : t;
+                NVMTLBuffer *bb = root->_backBuf ? root->_backBuf : t->_backBuf;
                 if (bb && bb->_nativeBuf) nvmtl_vk_native_buf_abort_radv(bb->_nativeBuf);
+                if (root->_g2NativeBuf) nvmtl_vk_native_buf_abort_radv(root->_g2NativeBuf);
+                if (root->_g2StencilNativeBuf) nvmtl_vk_native_buf_abort_radv(root->_g2StencilNativeBuf);
             }
         }
     }
