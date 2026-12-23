@@ -222,6 +222,9 @@ typedef struct {
     uint32_t *isa_copy;
     uint32_t  isa_dwords;
     uint64_t  isa_hash;
+    /* Wave 16 W16-NM2: LRU timestamp and registration submit-epoch for safe idle eviction. */
+    uint64_t  last_use;
+    uint64_t  epoch;
 } async_shader;
 
 struct nvmtl_native_async {
@@ -262,6 +265,8 @@ struct nvmtl_native_async {
     async_pool pool;
     async_shader shaders[NVMTL_NATIVE_ASYNC_MAX_SHADERS];
     uint32_t     n_shaders;
+    uint64_t     shader_use_seq;   /* Wave 16: monotonic LRU clock */
+    uint64_t     submit_epoch;     /* Wave 16: bumped on every enqueued IB; only older shaders are evictable */
 
     nvmtl_native_async_stats stats;
 };
@@ -1637,6 +1642,51 @@ void nvmtl_native_async_close(nvmtl_native_async *rt)
     free(rt);
 }
 
+/* Wave 16 W16-NM2: true iff any queued or submitted slot's IB references the shader program address
+ * (hardware PGM_LO = va >> 8). Conservative: any matching 32-bit IB word pins the shader. Lock held. */
+static int async_shader_in_flight(const nvmtl_native_async *rt, uint64_t shader_va)
+{
+    if (!rt || shader_va == 0ull) return 1;
+    const uint32_t lo = (uint32_t)(shader_va >> 8);
+    for (uint32_t i = 0; i < NVMTL_NATIVE_ASYNC_DEPTH; i++) {
+        const async_slot *s = &rt->slots[i];
+        if (!s->in_use || !s->ib_cpu || s->ib_dwords == 0u) continue;
+        for (size_t d = 0; d < s->ib_dwords; d++) {
+            if (s->ib_cpu[d] == lo) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Wave 16 W16-NM2: evict one idle LRU shader to make room. Only shaders registered before the current submit
+ * epoch (so a registration burst in a never-submitted pool still fails closed at capacity) and not referenced by
+ * any in-flight IB are eligible. Returns 1 on eviction, 0 if no safe candidate exists. Lock held. */
+static int async_shader_try_evict(nvmtl_native_async *rt)
+{
+    if (!rt || rt->n_shaders == 0u) return 0;
+    int best = -1;
+    for (uint32_t i = 0; i < rt->n_shaders; i++) {
+        const async_shader *sh = &rt->shaders[i];
+        if (!sh->handle || sh->epoch >= rt->submit_epoch) continue;
+        if (async_shader_in_flight(rt, sh->gpu_va)) continue;
+        if (best < 0 || sh->last_use < rt->shaders[best].last_use) best = (int)i;
+    }
+    if (best < 0) return 0;
+    async_shader *sh = &rt->shaders[best];
+    if (rt->t.bo_free) (void)rt->t.bo_free(rt->t.ctx, sh->handle);
+    rt->stats.bo_frees++;
+    if (sh->arena_id) async_arena_remove(rt, sh->arena_id);
+    free(sh->isa_copy);
+    memset(sh, 0, sizeof *sh);
+    /* Swap-remove keeps the pool dense; ordering is tracked by last_use, not array position. */
+    if ((uint32_t)best + 1u < rt->n_shaders)
+        rt->shaders[best] = rt->shaders[rt->n_shaders - 1u];
+    memset(&rt->shaders[rt->n_shaders - 1u], 0, sizeof rt->shaders[0]);
+    rt->n_shaders--;
+    rt->stats.shaders_evicted++;
+    return 1;
+}
+
 /* ---- shader registration --------------------------------------------------------------------------------------- */
 
 /* 64-bit FNV-1a over the ISA dwords; a fast first filter before the exact length + memcmp check. */
@@ -1686,18 +1736,23 @@ int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *i
      * new BO allocation and no new pool slot. Checked before the capacity limit so a full pool can still serve
      * shaders it already holds. */
     for (uint32_t i = 0; i < rt->n_shaders; i++) {
-        const async_shader *sh = &rt->shaders[i];
+        async_shader *sh = &rt->shaders[i];
         if (sh->isa_dwords == isa_dwords && sh->isa_hash == hash && sh->isa_copy &&
             memcmp(sh->isa_copy, isa, (size_t)bytes) == 0) {
             rt->stats.shader_reuse_hits++;
+            sh->last_use = ++rt->shader_use_seq;
             *out_isa_gpu_va = sh->gpu_va;
             pthread_mutex_unlock(&rt->lock);
             return 0;
         }
     }
     if (rt->n_shaders >= NVMTL_NATIVE_ASYNC_MAX_SHADERS) {
-        pthread_mutex_unlock(&rt->lock);
-        return -1;
+        /* Wave 16 W16-NM2: bounded LRU eviction of an idle (retired, non-in-flight) shader; fail closed if
+         * every entry is still referenced or the pool has never served a submit. */
+        if (!async_shader_try_evict(rt)) {
+            pthread_mutex_unlock(&rt->lock);
+            return -1;
+        }
     }
     uint32_t *copy = (uint32_t *)malloc((size_t)bytes);
     if (!copy) {
@@ -1741,6 +1796,8 @@ int nvmtl_native_async_register_shader(nvmtl_native_async *rt, const uint32_t *i
     sh->isa_copy = copy;
     sh->isa_dwords = isa_dwords;
     sh->isa_hash = hash;
+    sh->last_use = ++rt->shader_use_seq;
+    sh->epoch = rt->submit_epoch;
     rt->stats.shaders_registered++;
     *out_isa_gpu_va = va;
     pthread_mutex_unlock(&rt->lock);
@@ -2434,6 +2491,7 @@ nvmtl_pm4_status nvmtl_native_async_submit(nvmtl_native_async *rt, const nvmtl_n
         rt->stats.deferred++;
         if (out_seqno) *out_seqno = 0;
     }
+    rt->submit_epoch++;
     rt->count++;
     pthread_cond_signal(&rt->cond_work);
     pthread_mutex_unlock(&rt->lock);
@@ -2543,6 +2601,7 @@ nvmtl_pm4_status nvmtl_native_async_submit_raw_ib_ip(nvmtl_native_async *rt,
         rt->stats.deferred++;
         if (out_seqno) *out_seqno = 0;
     }
+    rt->submit_epoch++;
     rt->count++;
     pthread_cond_signal(&rt->cond_work);
     pthread_mutex_unlock(&rt->lock);
