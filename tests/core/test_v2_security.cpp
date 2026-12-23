@@ -20,6 +20,7 @@
 #include "mm/surface_share.h"
 #include "ip/mes11_bootstrap.h"
 #include "ip/fw_stage_bootstrap.h"
+#include "PhxV2Tables.h"
 
 using namespace phx;
 using namespace phx::test;
@@ -345,6 +346,54 @@ void testFwStageAccess() {
     CHECK(secHas(boot, "OSCompareAndSwap(0u, 1u, &fwStageBusy_)"));
 }
 
+// Item 268: selector 114 op 1 (log-ring readout) is root-only WITHOUT phxdebug=1 and compiled in even when
+// PHX_DEBUG_SELECTORS == 0; op 0 keeps its original debugAllowed() gate; kKextBuild stays 36 and no sysctl OID
+// row was added (zero new OIDs on top of PR #219's 181/256).
+void testLogRingSelectorAccess() {
+    const std::string dbg = secRepoFile("src/phxbringup/v2/PhxDebugClient.cpp");
+    CHECK(!dbg.empty());
+    // doDbgLogRing is defined before the PHX_DEBUG_SELECTORS block, so it is present in a release kext too.
+    const size_t ringPos = dbg.find("IOAccelPhxNativeClient::doDbgLogRing(");
+    const size_t ifPos = dbg.find("#if PHX_DEBUG_SELECTORS");
+    CHECK(ringPos != std::string::npos);
+    CHECK(ifPos != std::string::npos);
+    CHECK(ringPos < ifPos);
+    const std::string ringBody = secBody(dbg, "IOReturn IOAccelPhxNativeClient::doDbgLogRing(");
+    CHECK(!ringBody.empty());
+    CHECK(secHas(ringBody, "a->scalarInputCount != 3 || a->scalarOutputCount != 6"));
+    CHECK(secHas(ringBody, "a->structureOutputSize != maxEntries * sizeof(phxn_log_entry)"));
+    CHECK(secHas(ringBody, "0x50484C31u"));
+    CHECK(!secHas(ringBody, "debugAllowed"));
+    CHECK(!secHas(ringBody, "debugEnabled"));
+
+    // doDbgFault is unconditional: op 1 checks privileged_ before the PHX_DEBUG_SELECTORS/debugAllowed op 0 block.
+    const std::string faultBody = secBody(dbg, "IOReturn IOAccelPhxNativeClient::doDbgFault(");
+    CHECK(!faultBody.empty());
+    const size_t op1 = faultBody.find("if (a->scalarInputCount >= 1 && a->scalarInput[0] == 1)");
+    const size_t priv = faultBody.find("if (!privileged_) return kIOReturnNotPrivileged;");
+    const size_t dbgGate = faultBody.find("#if PHX_DEBUG_SELECTORS");
+    const size_t dbgAllowedPos = faultBody.find("if (!debugAllowed())");
+    CHECK(op1 != std::string::npos && priv != std::string::npos && dbgGate != std::string::npos &&
+          dbgAllowedPos != std::string::npos);
+    CHECK(op1 < priv);
+    CHECK(priv < dbgGate);
+    CHECK(dbgGate < dbgAllowedPos);
+    CHECK(secHas(faultBody, "return doDbgLogRing(a);"));
+    CHECK(secHas(faultBody, "if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;"));
+    CHECK(secHas(faultBody, "#else\n    return kIOReturnUnsupported;\n#endif"));
+    // The release build no longer stubs doDbgFault out.
+    CHECK(!secHas(dbg, "IOReturn IOAccelPhxNativeClient::doDbgFault(IOExternalMethodArguments *) { return kIOReturnUnsupported; }"));
+
+    const std::string abi = secRepoFile("src/phxbringup/PhxNativeABI.h");
+    CHECK(!abi.empty());
+    CHECK(secHas(abi, "root-only (kIOClientPrivilegeAdministrator) and does NOT require phxdebug=1"));
+    CHECK(secHas(abi, "compiled in even when PHX_DEBUG_SELECTORS == 0"));
+    CHECK(secHas(abi, "op 0 (first-fault query; root AND phxdebug=1"));
+    static_assert(v2::kKextBuild == 36, "phx-build 36");
+    static_assert(v2::kSysctlCount == 71, "base sysctl table unchanged (zero new OID rows)");
+    CHECK_EQ(v2::kKextBuild, 36u);
+}
+
 } // namespace
 
 int main() {
@@ -366,6 +415,7 @@ int main() {
     testBoTableOverflow(nullptr);   // SimDev owns its own context
     testBootBringupAccess();
     testFwStageAccess();
+    testLogRingSelectorAccess();
 
     std::printf("v2 security: OK\n");
     return 0;

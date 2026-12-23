@@ -31,9 +31,18 @@ its own copy of every formatted `phx[E/I/D]` line:
 
 ### Readout: additive op under existing `PHXN_SEL_DBG_FAULT` (selector 114), zero new OIDs
 
-`src/phxbringup/PhxNativeABI.h` + `src/phxbringup/v2/PhxDebugClient.cpp` add **op 1** to selector 114 (op 0 is the
-unchanged first-fault snapshot). Privileged + `phxdebug=1` (`debugAllowed()`), read-only, shape-checked, no new
-selector number, no new sysctl row (no merge conflict with Item 267's SMU13 OIDs), no ABI size change.
+`src/phxbringup/PhxNativeABI.h` + `src/phxbringup/v2/PhxDebugClient.cpp` add **op 1** to selector 114.
+
+Gate split (owner-approved Item 268 e5437):
+- **op 1 (log-ring readout):** **root-only** (`privileged_` / `kIOClientPrivilegeAdministrator`) and does **NOT**
+  require `phxdebug=1` (`owner_->debugEnabled()`); compiled in even when `PHX_DEBUG_SELECTORS == 0`, like selectors
+  128/129, because it is strictly read-only, bounded, allocation-free and never touches GPU hardware. Non-root
+  callers get `kIOReturnNotPrivileged`.
+- **op 0 (first-fault snapshot):** unchanged gate — `debugAllowed()` (`privileged_` AND `phxdebug=1`,
+  `kIOReturnNotPrivileged` / `kIOReturnUnsupported`) inside `#if PHX_DEBUG_SELECTORS`.
+
+Read-only, shape-checked, no new selector number, no new sysctl row (zero new OIDs; total stays 181/256 alongside
+PR #219's SMU13 STT rows), no ABI size change, `kKextBuild` stays 36.
 
 ```
 in:  scalarInput[0] = 1 (op), [1] from_seq (0 = oldest retained), [2] max entries (1..64)
@@ -44,6 +53,19 @@ phxn_log_entry: uint64_t seq; uint8_t level ('E'/'I'/'D'); uint8_t reserved[7]; 
 ```
 
 Entries are copied directly into `structureOutput` one 192 B entry at a time (no 12 KiB stack frame).
+
+### Standalone reader CLI
+
+`tools/phx-log-dump/phx_log_dump.c` (built offline by `make build/phx_log_dump`, clang `-Wall -Wextra -Werror`):
+opens `PhxBringup`, performs HELLO, calls selector 114 op 1, validates magic `0x50484C31` (`PHL1`), and prints
+`[seq] [level] text` lines or one JSON object:
+
+```
+phx_log_dump [--from-seq N] [--max N] [--json] | --help
+```
+
+Exit codes: 0 ok, 1 usage, 74 selector/open failure, 77 not root (`kIOReturnNotPrivileged`). Offline regression:
+`tests/test_phx_log_dump_cli.py` (fake IOKit; `--help`/argument validation/selector shape/text/JSON/non-root/bad magic).
 
 ## Part B — refusal accounting and `Space::prepareRange`
 
@@ -87,18 +109,31 @@ Existing offline tests that pinned the old clamp (`tests/core/test_gpuvm.cpp`,
 - `tests/core/test_pt_refusal_accounting.cpp` (ASan/UBSan): `prepareRange`/`prepare` budget refusal -> `Pt`,
   `ensureTables` chunk-alloc failure -> `Alloc`, `mapEncoded` exhaustion -> `Pt`, `BoTable::create` `"kernel map"`
   -> `Alloc`, `"pool race"` -> `Vis` (deterministic via the alloc hook barrier), `BoTable::map` mapper refusal -> `Pt`.
+- `tests/core/test_v2_security.cpp`: source-contract check that op 1 is root-only without `phxdebug=1`, defined
+  before `#if PHX_DEBUG_SELECTORS`, non-root rejected, op 0 retains `debugAllowed()`, release build no longer stubs
+  `doDbgFault`, `kKextBuild == 36`, base sysctl table unchanged (zero new OIDs).
+- `tests/test_phx_log_dump_cli.py`: offline fake-IOKit CLI parser/selector smoke test.
 
 ## Offline verification (all under `nice -n 15`)
 
-- `make test-core`: **OK (47 tests, ASan + UBSan)**.
+Branch synced with `origin/main` `5b09b575` (PR #219 SMU13 STT telemetry + PR #217 RADV clamp/dup-handle patch).
+
+- `make test-core`: **OK (47 tests, ASan + UBSan)**, including `test_smu13_dpm`, `test_sysctl_oid_capacity`
+  (**181/256 rows**, 75 headroom, `kKextBuild=36`), `test_log_ring`, `test_pt_refusal_accounting`, `test_gpuvm`,
+  `test_v2_security`.
 - `make test-core-tsan`: **OK (8 tests, TSan, 0 races)** including `tsan_log_ring`.
 - `make kext-v2-compile KERNEL_SDK=...`: core compiles with `-Wframe-larger-than=1024 -Werror=atomic-memory-ordering`;
   **K1** (pure core -> 19 `phx_os_*`), **K3** (no C++ runtime/STL), **K4** (max frame 856 B, cap 1024), **K5** (all
-  42 undefined symbols exported by the live KC) pass. **K2** still fails on the pre-existing Item 265 P1
-  `__os_log_default` / `__os_log_internal` / `___dso_handle` imports (present on `origin/main`); this change adds
+  42 undefined symbols exported by the live KC) pass. **K2** still reports only the pre-existing Item 265 P1
+  `__os_log_default` / `__os_log_internal` / `___dso_handle` imports (identical on `origin/main`); this change adds
   no imports.
-- `sh src/phxbringup/v2/build.sh <MacKernelSDK>`: v2 shell (including `PhxDebugClient.cpp`) compiles and links
-  offline with the frame cap; no bundle installed or loaded.
+- `sh src/phxbringup/v2/build.sh <MacKernelSDK>`: combined PR #219 + PR #218 `PhxBringup.kext` (including
+  `PhxDebugClient.cpp`) compiles and links offline with the frame cap (`doDbgLogRing` present, `g_phxLogRing` in
+  `__DATA,__bss`); no bundle installed or loaded.
+- `PhxDebugClient.cpp` also compiles clean with `-DPHX_DEBUG_SELECTORS=0` (`doDbgFault`/`doDbgLogRing` both present
+  in the release-gate object; op 1 stays available).
+- `make build/phx_log_dump` + `python3 -B tests/test_phx_log_dump_cli.py`: **OK (6 tests)**; CLI `--help` runs with
+  no IOKit calls.
 - `python3 -B .github/scripts/privacy_audit.py`: **OK, 0 violations**.
 - `tools/check_core_arch.py`: R1–R8 clean; R9 reports the pre-existing v2 shell size over its 4000-line cap
   (baseline on `origin/main` already exceeds it), not caused by this change.

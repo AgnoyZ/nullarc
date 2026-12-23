@@ -76,8 +76,8 @@ private:
     IOReturn doDbgSysMem(IOExternalMethodArguments *a);
     IOReturn doDbgAdoptQueue(IOExternalMethodArguments *a);
     IOReturn doDbgClaim(IOExternalMethodArguments *a);
-    IOReturn doDbgFault(IOExternalMethodArguments *a);
-    IOReturn doDbgLogRing(IOExternalMethodArguments *a);   // selector 114 op 1 (Item 268)
+    IOReturn doDbgFault(IOExternalMethodArguments *a);     // selector 114: op 0 first-fault, op 1 log ring
+    IOReturn doDbgLogRing(IOExternalMethodArguments *a);   // selector 114 op 1 (Item 268): root-only, no phxdebug
 
     bool     debugAllowed() const;
     bool     ensureVmid();
