@@ -12,9 +12,10 @@
 //        + 1 phx_pm_gfx_min + 7 PM power-limit/STAPM + 5 SMU13 throttler diagnostics = 139 rows.
 //      The table-size literals and all seven PM power-limit/STAPM names are cross-checked against
 //      PhxBringupService.cpp so the mirror cannot silently drift.
-//   4. Through the simulator backend, all 12 registration calls return 0 and the count reaches 172 (Item 265 adds
-//      33 read-only hang/reset/device-lost rows in three tables: 12 + 12 + 9) with zero dropped tables; a fresh
-//      context still accepts the 84 remaining slots and refuses the 85th whole.
+//   4. Through the simulator backend, all 13 registration calls return 0 and the count reaches 181 (Item 265 adds
+//      33 read-only hang/reset/device-lost rows in three tables: 12 + 12 + 9; Item 267 adds 9 read-only SMU13
+//      STT/power telemetry rows) with zero dropped tables; a fresh context still accepts the 75 remaining slots
+//      and refuses the 76th whole.
 //   5. kKextBuild stays 36.
 #include "os_sim_harness.h"
 #include "PhxV2Tables.h"
@@ -45,20 +46,21 @@ static constexpr uint32_t kGfxoffOids    = 16;
 static constexpr uint32_t kPmGfxMinOids  = 1;
 static constexpr uint32_t kPmPowerLimit  = 7;
 static constexpr uint32_t kPmThrottlerDiag = 5;   // Wave 9A: SMU13 ThrottlerStatus diagnostics
+static constexpr uint32_t kPmSttTelemetry = 9;    // Item 267: read-only SMU13 STT/power telemetry rows
 static constexpr uint32_t kHangTelemetry1 = 12;   // Item 265 P1: first-fault rows 1 (ids/seq/fence)
 static constexpr uint32_t kHangTelemetry2 = 12;   // Item 265 P1: first-fault rows 2 (regs + reset liveness)
 static constexpr uint32_t kHangTelemetry3 = 9;    // Item 265 P1: reset outcome + device-lost rows
 static constexpr uint32_t kHangTelemetry  = kHangTelemetry1 + kHangTelemetry2 + kHangTelemetry3;   // 33
 static constexpr uint32_t kTotalOidRows  =
     kBaseOids + kGateOids + kPowerNotify + kVcnOids + kVcnGpuVmOids + kGfxoffOids + kPmGfxMinOids +
-    kPmPowerLimit + kPmThrottlerDiag + kHangTelemetry;
-static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 84
+    kPmPowerLimit + kPmThrottlerDiag + kPmSttTelemetry + kHangTelemetry;
+static constexpr uint32_t kOidHeadroom   = kMaxSysctlOids - kTotalOidRows;   // 75
 
 static_assert(kBaseOids == 71, "base sysctl table is 71 rows");
-static_assert(kTotalOidRows == 172, "139 + 33 Item 265 hang/reset/device-lost rows = 172");
+static_assert(kTotalOidRows == 181, "172 + 9 Item 267 SMU13 STT telemetry rows = 181");
 static_assert(kTotalOidRows <= kMaxSysctlOids, "all PhxBringup v2 tables fit in kMaxSysctlOids");
 static_assert(kOidHeadroom >= 64, "at least 64 future OID slots remain as headroom");
-static_assert(kOidHeadroom == 84, "Item 265: 256 - 172 = 84 slots of headroom");
+static_assert(kOidHeadroom == 75, "Item 267: 256 - 181 = 75 slots of headroom");
 
 static const char *const kGateNames[] = {"phx_surfshare"};
 
@@ -127,6 +129,21 @@ static const char *const kPmThrottlerDiagNames[] = {
 };
 static_assert(sizeof(kPmThrottlerDiagNames) / sizeof(kPmThrottlerDiagNames[0]) == kPmThrottlerDiag,
               "PM throttler diagnostics table is 5 rows");
+
+// Item 267: the 9 additive read-only SMU13 STT / power telemetry rows (SmuMetrics_t DriverIf 8).
+static const char *const kPmSttTelemetryNames[] = {
+    "phx_pm_skin_temp",
+    "phx_pm_cur_temp",
+    "phx_pm_device_state",
+    "phx_pm_filter_alpha",
+    "phx_pm_avg_socket_mw",
+    "phx_pm_vdd_tdc",
+    "phx_pm_soc_tdc",
+    "phx_pm_vdd_edc",
+    "phx_pm_soc_edc",
+};
+static_assert(sizeof(kPmSttTelemetryNames) / sizeof(kPmSttTelemetryNames[0]) == kPmSttTelemetry,
+              "PM STT telemetry table is 9 rows");
 
 // Item 265 P1: the 33 additive read-only hang / soft-reset / device-lost rows (three registration tables).
 static const char *const kHangTelemetryNames[] = {
@@ -204,6 +221,10 @@ static void testSourcesMatchMirror() {
     CHECK(has(svc, "phx_os_sysctl_register(os_, pl, 7)"));
     CHECK(has(svc, "struct phx_os_sysctl_def td[5];"));
     CHECK(has(svc, "phx_os_sysctl_register(os_, td, 5)"));
+    // Item 267: the additive read-only SMU13 STT / power telemetry table (9 rows, free function).
+    CHECK(has(svc, "struct phx_os_sysctl_def st[9];"));
+    CHECK(has(svc, "phx_os_sysctl_register(os_, st, 9)"));
+    CHECK(has(svc, "registerPmSttTelemetrySysctls(os_)"));
     // Item 265 P1: the three additive hang telemetry tables (12 + 12 + 9 = 33 rows).
     CHECK_EQ(svc.find("struct phx_os_sysctl_def d[12];") != std::string::npos, true);
     CHECK_EQ(svc.find("struct phx_os_sysctl_def d[9];") != std::string::npos, true);
@@ -215,16 +236,19 @@ static void testSourcesMatchMirror() {
     for (const char *name : kPmThrottlerDiagNames) {
         CHECK(has(svc, name));
     }
+    for (const char *name : kPmSttTelemetryNames) {
+        CHECK(has(svc, name));
+    }
     for (const char *name : kHangTelemetryNames) {
         CHECK(has(svc, name));
     }
-    // Exactly the 12 registration calls above (9 + 3 Item 265 tables). A new table added without updating this
-    // mirror fails here.
+    // Exactly the 13 registration calls above (9 + 3 Item 265 tables + 1 Item 267 STT table). A new table added
+    // without updating this mirror fails here.
     size_t calls = 0;
     for (size_t p = svc.find("phx_os_sysctl_register("); p != std::string::npos;
          p = svc.find("phx_os_sysctl_register(", p + 1))
         calls++;
-    CHECK_EQ(calls, 12u);
+    CHECK_EQ(calls, 13u);
     // the three new registration calls name the 12/12/9 literals: count them individually
     size_t calls12 = 0;
     for (size_t p = svc.find("phx_os_sysctl_register(os_, d, 12)"); p != std::string::npos;
@@ -317,11 +341,15 @@ static void testAllPhxBringupTablesFit() {
                            &registered), 0);
     CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
     CHECK_EQ(registered, 172u);
+    // Item 267: the 9 read-only SMU13 STT / power telemetry rows.
+    CHECK_EQ(registerTable(os, kPmSttTelemetryNames, kPmSttTelemetry, &var, &registered), 0);
+    CHECK_EQ(phx_os_sim_sysctl_count(os), registered);
+    CHECK_EQ(registered, 181u);
     CHECK_EQ(registered, kTotalOidRows);
     CHECK_EQ((int)kKextBuild, 36);
     CHECK(registered + kOidHeadroom == kMaxSysctlOids);
 
-    // Use the exact remaining headroom (84 slots) in one call on the same context, then prove the next row is
+    // Use the exact remaining headroom (75 slots) in one call on the same context, then prove the next row is
     // refused whole and leaves the registry untouched (256 total).
     char extraNames[kOidHeadroom][16];
     phx_os_sysctl_def extra[kOidHeadroom];
@@ -370,7 +398,7 @@ int main() {
     testSourcesMatchMirror();
     testAllPhxBringupTablesFit();
     printf("test_sysctl_oid_capacity: OK (%u/%u rows, headroom=%u, kKextBuild=%u, "
-           "7 PM power-limit/STAPM + 5 SMU13 throttler-diag OIDs present, zero dropped tables)\n",
+           "7 PM power-limit/STAPM + 5 SMU13 throttler-diag + 9 STT telemetry OIDs present, zero dropped tables)\n",
            (unsigned)kTotalOidRows, (unsigned)kMaxSysctlOids, (unsigned)kOidHeadroom,
            (unsigned)kKextBuild);
     return 0;

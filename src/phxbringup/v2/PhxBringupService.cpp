@@ -1755,6 +1755,19 @@ void PhxBringup::applyTuningInputs() {
     gfxoff_.setEnabled(!ctxFailClosed && (__atomic_load_n(&gfxoffGate_, __ATOMIC_RELAXED) != 0));
 }
 
+// Item 267: read-only SMU13 STT / power telemetry sysctl storage. File-scope so the pinned PhxBringupService.h
+// member layout and the pinned 71-row base table stay untouched. Written on the PM timer thread by
+// refreshSysctls() from the already-cached PmState fields (no new SMU mailbox traffic), read by the sysctl rows.
+static volatile int32_t gPmSkinTempSys = 0;
+static volatile int32_t gPmCurTempSys = 0;
+static volatile int32_t gPmDeviceStateSys = 0;
+static volatile int32_t gPmFilterAlphaSys = 0;
+static volatile int32_t gPmAvgSocketMwSys = 0;
+static volatile int32_t gPmVddTdcSys = 0;
+static volatile int32_t gPmSocTdcSys = 0;
+static volatile int32_t gPmVddEdcSys = 0;
+static volatile int32_t gPmSocEdcSys = 0;
+
 void PhxBringup::refreshSysctls() {
     publishAliasProps();   // an on-demand alias re-check inside queryHiPool/alloc updated the members
     const phx::mm::UmaCounters &uc = uma_.counters();
@@ -1809,6 +1822,16 @@ void PhxBringup::refreshSysctls() {
     __atomic_store_n(&pmPowerLimitErrors_, static_cast<int32_t>(pm.powerLimitErrors), __ATOMIC_RELAXED);
     __atomic_store_n(&pmStapmOpnMw_, pm.stapmOpnMw, __ATOMIC_RELAXED);
     __atomic_store_n(&pmStapmCurMw_, pm.stapmCurMw, __ATOMIC_RELAXED);
+    // Item 267: read-only SMU13 STT / power telemetry (cached SmuMetrics_t fields; zero extra mailbox traffic).
+    __atomic_store_n(&gPmSkinTempSys, pm.skinTemp, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmCurTempSys, pm.curTemp, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmDeviceStateSys, pm.deviceState, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmFilterAlphaSys, pm.filterAlpha, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmAvgSocketMwSys, pm.avgSocketMw, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmVddTdcSys, pm.vddTdc, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmSocTdcSys, pm.socTdc, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmVddEdcSys, pm.vddEdc, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmSocEdcSys, pm.socEdc, __ATOMIC_RELAXED);
     // SMU13 ThrottlerStatus transient-vs-sustained diagnostics (read-only additive rows).
     const phx::ip::ThrottlerDiag &td = pm.throttlerDiag;
     __atomic_store_n(&pmThrottlerMaskSeenSys_, static_cast<int32_t>(td.maskSeen), __ATOMIC_RELAXED);
@@ -2079,6 +2102,9 @@ void *PhxBringup::sysctlVar(uint32_t i) {
     return kSysctls[i].type == 'q' ? static_cast<void *>(&quads_[i]) : static_cast<void *>(&ints_[i]);
 }
 
+// noinline: the 9-row table must stay in its own frame so registerSysctlsOnce stays under the 1024 B cap.
+static __attribute__((noinline)) void registerPmSttTelemetrySysctls(phx_os_ctx *os_);   // Item 267
+
 void PhxBringup::registerSysctlsOnce() {
     if (__atomic_load_n(&sysctlUp_, __ATOMIC_ACQUIRE) != 0) return;
     phx_os_mutex_lock(sysctlLock_);
@@ -2172,6 +2198,7 @@ void PhxBringup::registerSysctlsOnce() {
             registerPmGfxMinSysctl();
             registerPmPowerLimitSysctls();
             registerPmThrottlerDiagSysctls();
+            registerPmSttTelemetrySysctls(os_);
             registerHangTelemetrySysctls();
             __atomic_store_n(&sysctlUp_, 1u, __ATOMIC_RELEASE);
         } else {
@@ -2346,6 +2373,44 @@ void PhxBringup::registerPmThrottlerDiagSysctls() {
              "SMU13 samples with thermal/TDC/PROCHOT/EDC_CPU/reserved throttler bits", PHX_OS_SYSCTL_RD};
     const int r = phx_os_sysctl_register(os_, td, 5);
     if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: PM throttler-diag sysctls register failed (%d)", r);
+}
+
+// Item 267: nine read-only additive rows for the SMU13 STT / power telemetry fields of SmuMetrics_t (DriverIf 8).
+// All cached from the existing per-tick metrics transfer (zero new SMU mailbox writes, zero new polling timers).
+// The pinned 71-row live table stays byte-identical; total registered demand becomes 181/256. A free function so
+// registerSysctlsOnce's kernel stack frame is untouched and PhxBringupService.h needs no new members.
+static __attribute__((noinline)) void registerPmSttTelemetrySysctls(phx_os_ctx *os_) {
+    struct phx_os_sysctl_def st[9];
+    memset(st, 0, sizeof(st));
+    st[0] = {"phx_pm_skin_temp", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmSkinTempSys),
+             "SmuMetrics_t.SkinTemp, STT skin temperature (centi-C, raw uint16)", PHX_OS_SYSCTL_RD};
+    st[1] = {"phx_pm_cur_temp", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmCurTempSys),
+             "SmuMetrics_t.CurTemp, current temperature (centi-C, raw uint16)", PHX_OS_SYSCTL_RD};
+    st[2] = {"phx_pm_device_state", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmDeviceStateSys),
+             "SmuMetrics_t.DeviceState, PMFW device state (raw uint16)", PHX_OS_SYSCTL_RD};
+    st[3] = {"phx_pm_filter_alpha", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmFilterAlphaSys),
+             "SmuMetrics_t.FilterAlphaValue, STT filter alpha (raw uint16)", PHX_OS_SYSCTL_RD};
+    st[4] = {"phx_pm_avg_socket_mw", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmAvgSocketMwSys),
+             "SmuMetrics_t.AverageSocketPower, filtered socket power (mW)", PHX_OS_SYSCTL_RD};
+    st[5] = {"phx_pm_vdd_tdc", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmVddTdcSys),
+             "SmuMetrics_t.VddTdcValue, VDDCR_VDD TDC (raw uint16, mA)", PHX_OS_SYSCTL_RD};
+    st[6] = {"phx_pm_soc_tdc", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmSocTdcSys),
+             "SmuMetrics_t.SocTdcValue, VDDCR_SOC TDC (raw uint16, mA)", PHX_OS_SYSCTL_RD};
+    st[7] = {"phx_pm_vdd_edc", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmVddEdcSys),
+             "SmuMetrics_t.VddEdcValue, VDDCR_VDD EDC (raw uint16, mA)", PHX_OS_SYSCTL_RD};
+    st[8] = {"phx_pm_soc_edc", PHX_OS_SYSCTL_TYPE_INT,
+             const_cast<int32_t *>(&gPmSocEdcSys),
+             "SmuMetrics_t.SocEdcValue, VDDCR_SOC EDC (raw uint16, mA)", PHX_OS_SYSCTL_RD};
+    const int r = phx_os_sysctl_register(os_, st, 9);
+    if (r != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: PM STT telemetry sysctls register failed (%d)", r);
 }
 
 // The PM tick's latch: the only place a request becomes a core call. Runs after applyTuningInputs(), so it sees
