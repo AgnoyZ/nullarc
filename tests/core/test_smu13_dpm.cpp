@@ -65,6 +65,16 @@ static_assert(offsetof(Metrics, ApuPower) == 92, "ApuPower at 92");
 static_assert(offsetof(Metrics, AverageGfxclkFrequency) == 120, "averages at 120");
 static_assert(offsetof(Metrics, AverageCoreC0Residency) == 140, "C0 at 140");
 static_assert(offsetof(Metrics, MetricsCounter) == 156, "MetricsCounter at 156");
+// Item 267: the read-only STT / power telemetry offsets, pinned independently of smu13.cpp.
+static_assert(offsetof(Metrics, VddTdcValue) == 100, "VddTdcValue at 100");
+static_assert(offsetof(Metrics, SocTdcValue) == 102, "SocTdcValue at 102");
+static_assert(offsetof(Metrics, VddEdcValue) == 104, "VddEdcValue at 104");
+static_assert(offsetof(Metrics, SocEdcValue) == 106, "SocEdcValue at 106");
+static_assert(offsetof(Metrics, SkinTemp) == 112, "SkinTemp at 112");
+static_assert(offsetof(Metrics, DeviceState) == 114, "DeviceState at 114");
+static_assert(offsetof(Metrics, CurTemp) == 116, "CurTemp at 116");
+static_assert(offsetof(Metrics, FilterAlphaValue) == 118, "FilterAlphaValue at 118");
+static_assert(offsetof(Metrics, AverageSocketPower) == 136, "AverageSocketPower at 136");
 
 // Every value the fixture puts in the table, named once: a field the compiler folds to 0 (or reads at the wrong
 // offset) cannot equal these. All non-zero.
@@ -287,6 +297,17 @@ int main() {
         CHECK_EQ(pm.socTemp, static_cast<int>(kSocTemp));
         CHECK_EQ(pm.throttler, kThrottler);
         CHECK_EQ(pm.c0, 45);                            // (10+20+30+40+50+60+70+80) / 8
+        // Item 267: the read-only STT / power telemetry fields from the same Metrics transfer.
+        CHECK_EQ(pm.skinTemp, 25005);
+        CHECK_EQ(pm.curTemp, 25006);
+        CHECK_EQ(pm.deviceState, 3);
+        CHECK_EQ(pm.filterAlpha, 25007);
+        CHECK_EQ(pm.avgSocketMw, static_cast<int>(kSocketMwAvg));
+        CHECK_EQ(pm.avgSocketMw, pm.socketMwAvg);        // alias of AverageSocketPower (+136)
+        CHECK_EQ(pm.vddTdc, 25001);
+        CHECK_EQ(pm.socTdc, 25002);
+        CHECK_EQ(pm.vddEdc, 25003);
+        CHECK_EQ(pm.socEdc, 25004);
         f.destroy();
     }
 
@@ -524,6 +545,43 @@ int main() {
         CHECK_EQ(ip::smu13State().powerLimitAppliedMw, 0);
         // The gate is not an error: the firmware was never asked.
         CHECK_EQ(ip::smu13State().powerLimitErrors, 0u);
+        f.destroy();
+    }
+
+    // ---- 14. Item 267 STT / power telemetry: cached from the existing transfer, zero extra mailbox writes ----
+    // One PM tick sends exactly the existing messages (setup: GetDriverIfVersion + SetDriverDramAddrHigh/Low +
+    // TransferTable(DpmClocks); step: TransferTable(SmuMetrics)). No new message id is emitted, and the nine new
+    // PmState fields are populated from that same SmuMetrics_t copy.
+    {
+        Fixture f;
+        f.mode = 0;                                     // telemetry only: no clock messages
+        f.init();
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        const ip::PmState &pm = ip::smu13State();
+        CHECK_EQ(pm.vddTdc, 25001);
+        CHECK_EQ(pm.socTdc, 25002);
+        CHECK_EQ(pm.vddEdc, 25003);
+        CHECK_EQ(pm.socEdc, 25004);
+        CHECK_EQ(pm.skinTemp, 25005);
+        CHECK_EQ(pm.deviceState, 3);
+        CHECK_EQ(pm.curTemp, 25006);
+        CHECK_EQ(pm.filterAlpha, 25007);
+        CHECK_EQ(pm.avgSocketMw, static_cast<int>(kSocketMwAvg));
+        // setup messages + the one SmuMetrics transfer = 5 messages; no STT-specific mailbox message exists.
+        CHECK_EQ(f.countMsg(0x03u, 0u), 1u);            // GetDriverIfVersion
+        CHECK_EQ(f.countMsg(0x0Du, 0x80u), 1u);         // SetDriverDramAddrHigh of MC 0x8001200000
+        CHECK_EQ(f.countMsg(0x0Eu, 0x01200000u), 1u);   // SetDriverDramAddrLow of MC 0x8001200000
+        CHECK_EQ(f.countMsg(kMsgTransferTableSmu2Dram, 4u), 1u);
+        CHECK_EQ(f.countMsg(kMsgTransferTableSmu2Dram, 7u), 1u);
+        CHECK_EQ(f.msgs.size(), 5u);
+        const size_t firstTickMsgs = f.msgs.size();
+        // Every later tick adds exactly one message: the existing SmuMetrics transfer (table 7).
+        CHECK_EQ(ip::smu13Tick(), Status::Ok);
+        CHECK_EQ(f.msgs.size(), firstTickMsgs + 1u);
+        CHECK_EQ(f.msgs.back().first, kMsgTransferTableSmu2Dram);
+        CHECK_EQ(f.msgs.back().second, 7u);
+        CHECK_EQ(pm.skinTemp, 25005);                   // still populated on the next tick
+        CHECK_EQ(pm.vddTdc, 25001);
         f.destroy();
     }
 
