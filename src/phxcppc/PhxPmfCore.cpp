@@ -41,22 +41,36 @@ bool encodeAlibPacket(uint32_t mw, uint8_t out[kAlibPacketBytes]) {
 DytcStatus decodeDytcStatus(uint32_t raw) {
     DytcStatus s;
     s.raw = raw;
-    s.function = raw & kDytcFunctionMask;
+    s.function = (raw & kDytcFunctionMask) >> kDytcFunctionShift;
     s.mode = (raw & kDytcModeMask) >> kDytcModeShift;
-    s.lapmode = (raw & kDytcLapmodeMask) >> kDytcLapmodeShift;
-    s.mmc = (raw & kDytcMmcMask) >> kDytcMmcShift;
     return s;
 }
 
+DytcVersion decodeDytcVersionInfo(uint32_t raw) {
+    DytcVersion v;
+    v.raw = raw;
+    v.revision = (raw & kDytcVerRevisionMask) >> kDytcVerRevisionShift;
+    if (v.revision == 0u) {
+        // Not a DYTC v5 QUERY reply: keep `raw` only, never fabricate rev/subrev/enable fields.
+        v.subrevision = 0u;
+        v.enabled = 0u;
+        return v;
+    }
+    v.subrevision = (raw & kDytcVerSubrevisionMask) >> kDytcVerSubrevisionShift;
+    v.enabled = (raw & kDytcVerEnabledMask) >> kDytcVerEnabledShift;
+    return v;
+}
+
 uint32_t decodeDytcVersion(uint32_t raw) {
-    return raw & 0xFFu;
+    const DytcVersion v = decodeDytcVersionInfo(raw);
+    if (v.revision == 0u)
+        return 0u;
+    return ((v.revision & 0xFu) << 12) | (v.subrevision & 0xFFFu);
 }
 
 uint32_t dytcModePacked(const DytcStatus &s) {
-    return (s.function & kDytcFunctionMask) |
-           ((s.mode << kDytcModeShift) & kDytcModeMask) |
-           ((s.lapmode << kDytcLapmodeShift) & kDytcLapmodeMask) |
-           ((s.mmc << kDytcMmcShift) & kDytcMmcMask);
+    return ((s.function << kDytcFunctionShift) & kDytcFunctionMask) |
+           ((s.mode << kDytcModeShift) & kDytcModeMask);
 }
 
 bool isAllowedReassertMode(uint32_t mode) {
@@ -85,8 +99,6 @@ void Core::reset() {
     status_.raw = 0u;
     status_.function = 0u;
     status_.mode = 0u;
-    status_.lapmode = 0u;
-    status_.mmc = 0u;
     statusFetchedMs_ = 0u;
     statusAttemptMs_ = 0u;
     statusValid_ = false;

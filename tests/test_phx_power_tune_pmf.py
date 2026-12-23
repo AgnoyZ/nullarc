@@ -354,7 +354,7 @@ class PmfWatchTest(unittest.TestCase):
                                        'debug.phx_pm_socket_mw': '45000'}},
             {'power': 'ac'},
         ]
-        result, writes, log = self.h.run(polls)
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertIn('debug.phx_pmf_dytc_reassert=1', ww)
@@ -379,7 +379,7 @@ class PmfWatchTest(unittest.TestCase):
                           'debug.phx_pm_socket_mw': '45000'}
                 sysctl.update(override)
                 polls = [{'power': 'ac', 'sysctl': sysctl}] * 4
-                result, writes, log = self.h.run(polls)
+                result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
                 self.assertEqual(result.returncode, 0, log)
                 self.assertEqual(watch_writes(writes), [])
                 self.assertIn('thermal guard active', log)
@@ -390,7 +390,7 @@ class PmfWatchTest(unittest.TestCase):
                                              'debug.phx_pm_throttler': '1',
                                              'debug.phx_pm_socket_mw': '45000',
                                              'debug.phx_smc_temp_mc': '77999'}}] * 3
-        result, writes, log = self.h.run(polls)
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertIn('debug.phx_pmf_dytc_reassert=1', ww)
@@ -403,7 +403,7 @@ class PmfWatchTest(unittest.TestCase):
                                              'debug.phx_smc_temp_mc': None,
                                              'debug.phx_pm_soc_temp': None,
                                              'debug.phx_pm_gfx_temp': None}}] * 3
-        result, writes, log = self.h.run(polls)
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         self.assertEqual(watch_writes(writes), [])
         self.assertIn('thermal sensors unavailable', log)
@@ -415,7 +415,7 @@ class PmfWatchTest(unittest.TestCase):
                                             'debug.phx_pm_throttler': '1',
                                             'debug.phx_pm_socket_mw': '45000'}},
                  {'power': 'ac'}]
-        result, writes, log = self.h.run(polls)
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertIn('debug.phx_pmf_alib_mw=45000', ww)
@@ -428,7 +428,7 @@ class PmfWatchTest(unittest.TestCase):
                                             'debug.phx_pm_throttler': '1',
                                             'debug.phx_pm_socket_mw': '45000'}},
                  {'power': 'ac'}]
-        result, writes, log = self.h.run(polls, conf='PMF_AC_LIMIT_MW=32000\n')
+        result, writes, log = self.h.run(polls, conf='PMF_AC_LIMIT_MW=32000\nPMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertIn('debug.phx_pmf_alib_mw=32000', ww)
@@ -442,7 +442,7 @@ class PmfWatchTest(unittest.TestCase):
             {'power': 'batt', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '25'}},
             {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '50'}},
         ]
-        result, writes, log = self.h.run(polls)
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertEqual(ww, [
@@ -461,7 +461,7 @@ class PmfWatchTest(unittest.TestCase):
             {'power': 'ac', 'ioreg_empty': True},
             {'power': 'batt', 'ioreg_empty': True},
         ]
-        result, writes, log = self.h.run(polls)
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         self.assertIn('power=battery (AC->battery)', log)
 
@@ -473,7 +473,7 @@ class PmfWatchTest(unittest.TestCase):
         polls += [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '42',
                                              'debug.phx_pm_throttler': '0',
                                              'debug.phx_pm_socket_mw': '45000'}}] * 2
-        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\n')
+        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\nPMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertGreaterEqual(ww.count('debug.phx_pmf_dytc_reassert=1'), 3)
@@ -488,7 +488,7 @@ class PmfWatchTest(unittest.TestCase):
                                             'debug.phx_pm_stapm_cur_mw': '20',
                                             'debug.phx_pm_throttler': '1',
                                             'debug.phx_pm_socket_mw': '45000'}}] * 10
-        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\n')
+        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\nPMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertFalse(any(w.startswith('debug.phx_pmf_') for w in ww), ww)
@@ -551,24 +551,142 @@ class PmfWatchTest(unittest.TestCase):
         self.assertNotIn('watch: started', log)
         self.assertTrue(log.rstrip().endswith('] done'))
 
-    # ---- Item 248: load-gated, debounced, non-intrusive watch ----
+    # ---- Item 267: read-only watch default, opt-in writes, fixed SPL cliff criterion ----
 
-    def test_idle_low_stapm_is_load_gated_with_zero_heals_strikes_backoff_or_dytc_reads(self):
-        idle = {'debug.phx_pm_socket_mw': '8000', 'debug.phx_pm_stapm_cur_mw': '10',
-                'debug.phx_pm_throttler': '1'}
-        polls = [{'power': 'ac', 'sysctl': dict(idle)} for _ in range(20)]
+    def test_default_watch_is_read_only_and_detects_spl_cliff_at_3600mw_socket(self):
+        # The SPL cliff itself clamps socket_mw to 3-6 W, far below the old 25000 mW load gate.
+        # The default watch must detect it regardless of socket_mw and issue zero sysctl writes.
+        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '12000',
+                                             'debug.phx_pm_stapm_cur_mw': '50',
+                                             'debug.phx_pm_throttler': '0'}}]
+        polls += [{'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '3600',
+                                             'debug.phx_pm_stapm_cur_mw': '5',
+                                             'debug.phx_pm_throttler': '1'}}] * 4
+        # Smooth recovery ramp (throttler == 0, low stapm, low socket): never a cliff.
+        polls += [{'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '3200',
+                                             'debug.phx_pm_stapm_cur_mw': '12',
+                                             'debug.phx_pm_throttler': '0'}},
+                  {'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '3200',
+                                             'debug.phx_pm_stapm_cur_mw': '25',
+                                             'debug.phx_pm_throttler': '0'}}]
         result, writes, log = self.h.run(polls)
         self.assertEqual(result.returncode, 0, log)
         self.assertEqual(watch_writes(writes), [])
+        self.assertIn('watch: started mode=read-only', log)
+        self.assertIn('watch: read-only diagnostic mode (PMF_WATCH_WRITE=0)', log)
+        self.assertEqual(log.count('SPL cliff detected'), 1)
+        self.assertIn('SPL cliff detected stapm_cur=5 throttler=1 socket_mw=3600', log)
+        self.assertEqual(log.count('SPL cliff cleared'), 1)
+        self.assertNotIn('EC anomaly confirmed', log)
+        self.assertNotIn('low STAPM at idle ignored', log)
+        reads = self.h.reads.read_text().splitlines()
+        self.assertNotIn('debug.phx_pmf_dytc_status', reads)
+        self.assertNotIn('debug.phx_pmf_dytc_reassert', reads)
+        self.assertNotIn('debug.phx_pmf_alib_mw', reads)
+
+    def test_read_only_default_never_writes_on_ac_battery_transitions(self):
+        polls = [
+            {'power': 'ac', 'sysctl': {'debug.phx_pm_socket_mw': '3600',
+                                       'debug.phx_pm_stapm_cur_mw': '5',
+                                       'debug.phx_pm_throttler': '1'}},
+            {'power': 'batt', 'sysctl': {'debug.phx_pm_socket_mw': '3000',
+                                         'debug.phx_pm_stapm_cur_mw': '8',
+                                         'debug.phx_pm_throttler': '1'}},
+            {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '50',
+                                       'debug.phx_pm_throttler': '0'}},
+        ]
+        result, writes, log = self.h.run(polls)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('debug.phx_pmf_alib_mw', '\n'.join(writes))
+        self.assertNotIn('debug.phx_cppc_max=135', writes)
+        self.assertIn('SPL cliff detected', log)
+
+    def test_spl_cliff_criterion_requires_spl_bit_and_low_stapm(self):
+        cases = [
+            ('throttler=0 low stapm recovery ramp', {'debug.phx_pm_stapm_cur_mw': '10',
+                                                     'debug.phx_pm_throttler': '0',
+                                                     'debug.phx_pm_socket_mw': '3600'}, False),
+            ('non-SPL throttler bit (0x2) only', {'debug.phx_pm_stapm_cur_mw': '10',
+                                                  'debug.phx_pm_throttler': '2',
+                                                  'debug.phx_pm_socket_mw': '3600'}, False),
+            ('SPL bit with stapm above floor', {'debug.phx_pm_stapm_cur_mw': '50',
+                                                'debug.phx_pm_throttler': '1',
+                                                'debug.phx_pm_socket_mw': '3600'}, False),
+            ('SPL bit + low stapm at low socket', {'debug.phx_pm_stapm_cur_mw': '5',
+                                                   'debug.phx_pm_throttler': '1',
+                                                   'debug.phx_pm_socket_mw': '3600'}, True),
+            ('SPL bit + low stapm at high socket', {'debug.phx_pm_stapm_cur_mw': '5',
+                                                    'debug.phx_pm_throttler': '1',
+                                                    'debug.phx_pm_socket_mw': '45000'}, True),
+        ]
+        for label, sysctl, expect_cliff in cases:
+            with self.subTest(case=label):
+                polls = [{'power': 'ac', 'sysctl': dict(sysctl)}] * 3
+                result, writes, log = self.h.run(polls)
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(watch_writes(writes), [])
+                self.assertEqual('SPL cliff detected' in log, expect_cliff, log)
+
+    def test_read_only_cliff_episode_logs_once_and_ignores_edc_gfx_bit(self):
+        # debounce: a single cliff sample is not reported (streak default 2)
+        single = [
+            {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '5',
+                                       'debug.phx_pm_throttler': '1',
+                                       'debug.phx_pm_socket_mw': '3600'}},
+            {'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '50',
+                                       'debug.phx_pm_throttler': '0'}},
+        ]
+        result, writes, log = self.h.run(single)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('SPL cliff detected', log)
+        # a sustained episode at low socket is reported exactly once, not per poll
+        episode = [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '5',
+                                              'debug.phx_pm_throttler': '1',
+                                              'debug.phx_pm_socket_mw': '3600'}}] * 20
+        result, writes, log = self.h.run(episode)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertEqual(log.count('SPL cliff detected'), 1)
         self.assertNotIn('EC anomaly confirmed', log)
         self.assertNotIn('entering backoff', log)
         self.assertNotIn('recovered', log)
-        # Low-noise: the idle suppression is logged once, not once per poll.
-        self.assertEqual(log.count('low STAPM at idle ignored'), 1)
-        self.assertIn('load_min=25000mW', log)
-        self.assertIn('cooldown=30s', log)
-        reads = self.h.reads.read_text().splitlines()
-        self.assertNotIn('debug.phx_pmf_dytc_status', reads)
+        self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
+        # throttler bit 12 (EDC/GFX) is not SPL: never a cliff
+        edc = [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '5',
+                                          'debug.phx_pm_throttler': '4096',
+                                          'debug.phx_pm_socket_mw': '3600'}}] * 4
+        result, writes, log = self.h.run(edc)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('SPL cliff detected', log)
+
+    def test_pmf_watch_write_opt_in_enables_heal_writes_at_low_socket(self):
+        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '5',
+                                            'debug.phx_pm_throttler': '1',
+                                            'debug.phx_pm_socket_mw': '3600'}}] * 4
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
+        self.assertEqual(result.returncode, 0, log)
+        ww = watch_writes(writes)
+        self.assertEqual(ww.count('debug.phx_pmf_dytc_reassert=1'), 1)
+        self.assertEqual(ww.count('debug.phx_pmf_alib_mw=45000'), 1)
+        self.assertLess(ww.index('debug.phx_pmf_dytc_reassert=1'),
+                        ww.index('debug.phx_pmf_alib_mw=45000'))
+        self.assertIn('watch: started mode=write', log)
+        self.assertIn('EC anomaly confirmed stapm_cur=5 throttler=1 socket_mw=3600', log)
+        self.assertNotIn('SPL cliff detected', log)
+
+    def test_pmf_watch_heal_alias_enables_heal_writes(self):
+        polls = [{'power': 'ac', 'sysctl': {'debug.phx_pm_stapm_cur_mw': '5',
+                                            'debug.phx_pm_throttler': '1',
+                                            'debug.phx_pm_socket_mw': '3600'}}] * 4
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_HEAL=1\n')
+        self.assertEqual(result.returncode, 0, log)
+        self.assertNotIn('unknown config key', log)
+        ww = watch_writes(writes)
+        self.assertIn('debug.phx_pmf_dytc_reassert=1', ww)
+        self.assertIn('debug.phx_pmf_alib_mw=45000', ww)
 
     def test_loaded_single_sample_dip_is_debounced_by_streak(self):
         healthy = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '50',
@@ -581,11 +699,17 @@ class PmfWatchTest(unittest.TestCase):
             {'power': 'ac', 'sysctl': dict(healthy)},
             {'power': 'ac', 'sysctl': dict(healthy)},
         ]
+        # Read-only default: a single-sample dip is not reported.
         result, writes, log = self.h.run(polls)
         self.assertEqual(result.returncode, 0, log)
         self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('SPL cliff detected', log)
         self.assertNotIn('EC anomaly confirmed', log)
-
+        # Opt-in write mode: single-sample dip is debounced by PMF_ANOMALY_STREAK=2.
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertNotIn('EC anomaly confirmed', log)
         # A two-sample loaded dip is still below PMF_ANOMALY_STREAK=3.
         polls = [
             {'power': 'ac', 'sysctl': dict(healthy)},
@@ -593,7 +717,7 @@ class PmfWatchTest(unittest.TestCase):
             {'power': 'ac', 'sysctl': dict(dip)},
             {'power': 'ac', 'sysctl': dict(healthy)},
         ]
-        result, writes, log = self.h.run(polls, conf='PMF_ANOMALY_STREAK=3\n')
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\nPMF_ANOMALY_STREAK=3\n')
         self.assertEqual(result.returncode, 0, log)
         self.assertEqual(watch_writes(writes), [])
         self.assertNotIn('EC anomaly confirmed', log)
@@ -602,7 +726,13 @@ class PmfWatchTest(unittest.TestCase):
         loaded = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '20',
                   'debug.phx_pm_throttler': '1'}
         polls = [{'power': 'ac', 'sysctl': dict(loaded)} for _ in range(10)]
+        # Read-only default: detect the cliff, zero writes.
         result, writes, log = self.h.run(polls)
+        self.assertEqual(result.returncode, 0, log)
+        self.assertEqual(watch_writes(writes), [])
+        self.assertIn('SPL cliff detected', log)
+        # Opt-in write mode: heal once then respect the 30 s cooldown.
+        result, writes, log = self.h.run(polls, conf='PMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertEqual(ww.count('debug.phx_pmf_dytc_reassert=1'), 1)
@@ -620,7 +750,7 @@ class PmfWatchTest(unittest.TestCase):
                   'debug.phx_pm_throttler': '0'}
         polls = [{'power': 'ac', 'sysctl': dict(loaded)} for _ in range(10)]
         polls += [{'power': 'ac', 'sysctl': dict(stable)} for _ in range(2)]
-        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\n')
+        result, writes, log = self.h.run(polls, conf='PMF_HEAL_COOLDOWN_S=10\nPMF_WATCH_WRITE=1\n')
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
         self.assertGreaterEqual(ww.count('debug.phx_pmf_dytc_reassert=1'), 3)
@@ -631,15 +761,17 @@ class PmfWatchTest(unittest.TestCase):
         self.assertIn('recovered stapm_cur=45W >= 40W; restoring CPPC max 160', log)
         self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
 
-    def test_backoff_recovers_after_idle_cooldown(self):
-        loaded = {'debug.phx_pm_socket_mw': '45000', 'debug.phx_pm_stapm_cur_mw': '20',
+    def test_backoff_recovers_after_smooth_ramp_window(self):
+        loaded = {'debug.phx_pm_socket_mw': '3600', 'debug.phx_pm_stapm_cur_mw': '20',
                   'debug.phx_pm_throttler': '1'}
-        idle = {'debug.phx_pm_socket_mw': '8000', 'debug.phx_pm_stapm_cur_mw': '10',
-                'debug.phx_pm_throttler': '1'}
-        polls = [{'power': 'ac', 'sysctl': dict(loaded)} for _ in range(5)]
-        polls += [{'power': 'ac', 'sysctl': dict(idle)} for _ in range(3)]
-        conf = ('PMF_ANOMALY_STREAK=1\nPMF_HEAL_COOLDOWN_S=1\nPMF_BACKOFF_S=5\n'
-                'PMF_WRITE_GAP_S=0\n')
+        # throttler == 0 low-stapm samples are smooth recovery ramps, not cliffs; the backoff
+        # window still expires after PMF_BACKOFF_S and restores the AC CPPC ceiling.
+        ramp = {'debug.phx_pm_socket_mw': '3200', 'debug.phx_pm_stapm_cur_mw': '10',
+                'debug.phx_pm_throttler': '0'}
+        polls = [{'power': 'ac', 'sysctl': dict(loaded)} for _ in range(3)]
+        polls += [{'power': 'ac', 'sysctl': dict(ramp)} for _ in range(2)]
+        conf = ('PMF_WATCH_WRITE=1\nPMF_ANOMALY_STREAK=1\nPMF_HEAL_COOLDOWN_S=1\n'
+                'PMF_BACKOFF_S=5\nPMF_WRITE_GAP_S=0\n')
         result, writes, log = self.h.run(polls, conf=conf)
         self.assertEqual(result.returncode, 0, log)
         ww = watch_writes(writes)
@@ -666,13 +798,15 @@ class PmfWatchTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, log)
         self.assertNotIn('unknown config key', log)
         self.assertNotIn('WARN:', log)
-        # New keys fall back to their safe defaults; the legacy 10 s heal interval cannot
-        # lower the 30 s cooldown floor.
+        # New keys fall back to their safe defaults: read-only watch (zero writes) and the
+        # legacy 10 s heal interval cannot lower the 30 s cooldown floor.
         self.assertIn('load_min=25000mW', log)
         self.assertIn('backoff_cppc=130', log)
         self.assertIn('streak=2', log)
         self.assertIn('cooldown=30s', log)
+        self.assertIn('mode=read-only', log)
         self.assertEqual(watch_writes(writes), [])
+        self.assertIn('SPL cliff detected', log)
 
     def test_legacy_alias_keys_still_map_to_the_new_knobs(self):
         conf = 'PMF_HEAL_INTERVAL_S=120\nPMF_FALLBACK_CPPC_MAX=120\nPMF_CONFIRM_SAMPLES=3\n'
@@ -683,17 +817,17 @@ class PmfWatchTest(unittest.TestCase):
         self.assertIn('backoff_cppc=120', log)
         self.assertIn('streak=3', log)
 
-    def test_load_gate_zero_restores_legacy_idle_healing(self):
+    def test_legacy_load_gate_zero_keeps_read_only_watch(self):
         idle = {'debug.phx_pm_socket_mw': '8000', 'debug.phx_pm_stapm_cur_mw': '10',
                 'debug.phx_pm_throttler': '1'}
         polls = [{'power': 'ac', 'sysctl': dict(idle)} for _ in range(3)]
         result, writes, log = self.h.run(polls, conf='PMF_LOAD_MIN_MW=0\n')
         self.assertEqual(result.returncode, 0, log)
-        ww = watch_writes(writes)
-        self.assertIn('debug.phx_pmf_dytc_reassert=1', ww)
-        self.assertIn('debug.phx_pmf_alib_mw=45000', ww)
+        # PMF_LOAD_MIN_MW is accepted for config compatibility but no longer enables writes or
+        # gates the cliff: detection ignores socket_mw in every mode.
+        self.assertEqual(watch_writes(writes), [])
+        self.assertIn('SPL cliff detected', log)
         self.assertNotIn('debug.phx_pmf_dytc_status', self.h.reads.read_text().splitlines())
-
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -593,11 +593,11 @@ static int handlePmfDisarmed(struct sysctl_oid *oidp, void *, int, struct sysctl
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_supported, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             handlePmfSupported, "I", "runtime ACPI PMF ready (VPC0 and _SB.ALIB found)");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_ver, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
-            handlePmfDytcVer, "I", "raw DYTC(1) version/caps query result");
+            handlePmfDytcVer, "I", "raw DYTC(0) QUERY version/caps result");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             handlePmfDytcStatus, "I", "raw DYTC(2) status DWORD (cached; refreshed at most once per 5000 ms)");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_mode, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
-            handlePmfDytcMode, "I", "decoded DYTC v5 status (func[3:0] mode[5:4] lapmode[7:6] mmc[17:16])");
+            handlePmfDytcMode, "I", "decoded DYTC v5 status (function[11:8] mode[15:12])");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_reassert, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             handlePmfDytcReassert, "I", "write 1: whitelisted DUAP reassert (0x000FB001 then 0x00105001)");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_alib_mw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
