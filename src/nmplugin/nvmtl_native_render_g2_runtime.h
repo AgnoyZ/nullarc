@@ -26,17 +26,19 @@
  *   G2 extends G1 with 3D-only state:
  *     - VBO BDA (device const Vertex* in USER_DATA_GS[0:1]) + UInt16/UInt32 IBO
  *       (PKT3_DRAW_INDEX_2 + R_03090C_VGT_INDEX_TYPE via SET_UCONFIG_REG_INDEX idx=2),
- *     - D32F / D32F_S8 depth/stencil with GFX11 DB SW_64KB_Z_X (24) + 64 KiB-aligned
+ *     - D32F / D32F_S8 / D16 depth/stencil with GFX11 DB SW_64KB_Z_X (24) + 64 KiB-aligned
  *       DB VAs (linear SW_MODE=0 / unaligned / combined interleaved D32F_S8 fail closed),
- *     - Up to 2 color render targets (MRT0 + MRT1: SPI_SHADER_COL_FORMAT=0x44,
- *       CB_SHADER_MASK=0xFF) with clean single-RT parity,
+ *     - Up to 4 color render targets (MRT0..MRT3, CB_COLOR0..3), per-RT blend/write-mask and
+ *       per-RT G0 solid clears for 1x RGBA8/BGRA8 (UNORM+sRGB), R8, RG8, RGBA16F, RGBA32F,
  *     - Cull mode, front-facing winding, depth compare/write, stencil compare/ops/refs/
- *       masks, depth clip clamp, depth/color store actions and clear values.
+ *       masks, depth clip clamp, depth/color store actions and clear values,
+ *     - Wave 16 W16-NM2: expanded vertex-format matrix, 2D-array/depth/extra sampled T#s with
+ *       compare samplers, LineStrip, 256 draws / 128 pipelines / 1024-entry shader pool.
  *
- *   Anything outside the supported 3D subset (textures/samplers, tessellation, MSAA,
- *   indirect draws, clears, resolve actions, line fill, depth bias, vertex descriptors,
- *   framebuffer fetch, storage writes, LineStrip, invalid state, missing native VMID B
- *   backing) fails closed back to RADV with an explicit telemetry reject counter.
+ *   Anything outside the supported 3D subset (4x MSAA, resolve actions, indirect draws,
+ *   tessellation/geometry/mesh, dual-source blend, depth bias, framebuffer fetch, storage
+ *   writes, invalid state, missing native VMID B backing) fails closed back to RADV with an
+ *   explicit telemetry reject counter.
  */
 #ifndef NVMTL_NATIVE_RENDER_G2_RUNTIME_H
 #define NVMTL_NATIVE_RENDER_G2_RUNTIME_H
@@ -62,8 +64,8 @@ extern "C" {
  * string without requiring DYLD_INSERT_LIBRARIES). Default OFF. */
 #define NVMTL_G2_ENV_LOG              "NVMTL_RENDER_G2_LOG"
 
-#define NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS    2u
-#define NVMTL_G2_RUNTIME_MAX_PIPELINES        32u
+#define NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS    4u   /* Wave 16 W16-NM2: MRT0..MRT3 */
+#define NVMTL_G2_RUNTIME_MAX_PIPELINES        128u /* Wave 16 W16-NM2: raised 32 -> 128 */
 #define NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS   8u
 #define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES    8u
@@ -99,11 +101,18 @@ extern "C" {
 #define NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE 3u
 
 #define NVMTL_G2_MTL_PIXEL_FORMAT_R8_UNORM             10u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_R8_UINT              13u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_R16_FLOAT            25u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RG8_UNORM            30u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_R32_UINT             53u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_R32_SINT             54u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_R32_FLOAT            55u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_RG16_FLOAT           65u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM          70u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM_SRGB     71u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM          80u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM_SRGB     81u
+#define NVMTL_G2_MTL_PIXEL_FORMAT_BGR10A2_UNORM        94u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT         115u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_RGBA32_FLOAT         125u
 #define NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH16_UNORM        250u
@@ -140,15 +149,40 @@ extern "C" {
 #define NVMTL_G2_MTL_CLIP_CLIP                0u
 #define NVMTL_G2_MTL_CLIP_CLAMP               1u
 
-/* Raw Metal MTLVertexFormat values supported by Wave 10 W10-NM1 / Wave 11 W11-NM3 G2 vertex descriptors. */
+/* Raw Metal MTLVertexFormat values supported by G2 vertex descriptors (Wave 10 / Wave 11 / Wave 16). */
+#define NVMTL_G2_MTL_VFMT_UCHAR2              1u
+#define NVMTL_G2_MTL_VFMT_UCHAR3              2u
 #define NVMTL_G2_MTL_VFMT_UCHAR4              3u
+#define NVMTL_G2_MTL_VFMT_UCHAR2_NORMALIZED   7u
+#define NVMTL_G2_MTL_VFMT_UCHAR3_NORMALIZED   8u
 #define NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED   9u
 #define NVMTL_G2_MTL_VFMT_USHORT2             13u
+#define NVMTL_G2_MTL_VFMT_USHORT3             14u
+#define NVMTL_G2_MTL_VFMT_USHORT4             15u
+#define NVMTL_G2_MTL_VFMT_SHORT2              16u
+#define NVMTL_G2_MTL_VFMT_SHORT3              17u
+#define NVMTL_G2_MTL_VFMT_SHORT4              18u
+#define NVMTL_G2_MTL_VFMT_USHORT2_NORMALIZED  19u
+#define NVMTL_G2_MTL_VFMT_USHORT3_NORMALIZED  20u
+#define NVMTL_G2_MTL_VFMT_USHORT4_NORMALIZED  21u
+#define NVMTL_G2_MTL_VFMT_SHORT2_NORMALIZED   22u
+#define NVMTL_G2_MTL_VFMT_SHORT3_NORMALIZED   23u
+#define NVMTL_G2_MTL_VFMT_SHORT4_NORMALIZED   24u
+#define NVMTL_G2_MTL_VFMT_HALF2               25u
+#define NVMTL_G2_MTL_VFMT_HALF3               26u
+#define NVMTL_G2_MTL_VFMT_HALF4               27u
+#define NVMTL_G2_MTL_VFMT_FLOAT               28u
 #define NVMTL_G2_MTL_VFMT_FLOAT2              29u
 #define NVMTL_G2_MTL_VFMT_FLOAT3              30u
 #define NVMTL_G2_MTL_VFMT_FLOAT4              31u
 #define NVMTL_G2_MTL_VFMT_INT                 32u
+#define NVMTL_G2_MTL_VFMT_INT2                33u
+#define NVMTL_G2_MTL_VFMT_INT3                34u
+#define NVMTL_G2_MTL_VFMT_INT4                35u
 #define NVMTL_G2_MTL_VFMT_UINT                36u
+#define NVMTL_G2_MTL_VFMT_UINT2               37u
+#define NVMTL_G2_MTL_VFMT_UINT3               38u
+#define NVMTL_G2_MTL_VFMT_UINT4               39u
 /* Raw Metal MTLVertexStepFunction values. */
 #define NVMTL_G2_MTL_VSTEP_PER_VERTEX         1u
 #define NVMTL_G2_MTL_VSTEP_PER_INSTANCE       2u
@@ -303,15 +337,21 @@ const char *nvmtl_g2_runtime_last_compile_error(void);
 
 /* Wave 11 W11-NM3: pure-C sizing/eligibility planner for opt-in 64 KiB-aligned VMID-B backing of G2
  * depth (Depth32Float 1x/4x, split Depth32Float_Stencil8 1x Z+S planes, SW_MODE=24; fail-closed on
- * Depth16Unorm/Depth24Unorm_Stencil8) and 4x MSAA color textures. Zero allocation, zero Metal/IOKit. */
+ * Depth16Unorm/Depth24Unorm_Stencil8) and 4x MSAA color textures. Zero allocation, zero Metal/IOKit.
+ *
+ * Wave 16 W16-NM2 interface I-2: for supported 1x 2D color formats (R8Unorm, RG8Unorm, RGBA8Unorm,
+ * RGBA8Unorm_sRGB, BGRA8Unorm, BGRA8Unorm_sRGB, RGBA16Float, RGBA32Float) the planner returns an eligible
+ * SW_LINEAR VMID-B plan: eligible=1, is_depth=0, has_stencil=0, align_bytes=256, sw_mode=0,
+ * pitch_bytes=align(width*bpp, 256), primary_bytes=pitch_bytes*height, secondary_bytes=0, capped at 64 MiB.
+ * 4x MSAA color (sample_count != 1), arrays, mip chains and 3D textures remain refused (returns 0). */
 typedef struct {
     int      eligible;        /* 1 iff G2 native VMID-B backing should be allocated */
-    int      is_depth;        /* 1 for D32F / split D32F_S8 depth/stencil, 0 for 4x MSAA color */
+    int      is_depth;        /* 1 for D32F / split D32F_S8 depth/stencil, 0 for 1x linear color */
     int      has_stencil;     /* 1 for split D32F_S8 (secondary_bytes > 0) */
-    uint32_t align_bytes;     /* 65536 (64 KiB: required for GFX11 DB SW_64KB_Z_X) */
-    uint32_t sw_mode;         /* 24 (SW_64KB_Z_X) for depth/stencil; 0 (SW_LINEAR) for 4x MSAA color */
-    uint32_t pitch_bytes;     /* 256B-aligned linear row pitch for 4x MSAA color; 0 for tiled DB */
-    uint64_t primary_bytes;   /* Z plane or 4x MSAA color plane size in bytes (64 KiB aligned) */
+    uint32_t align_bytes;     /* 65536 for DB SW_64KB_Z_X; 256 for SW_LINEAR color */
+    uint32_t sw_mode;         /* 24 (SW_64KB_Z_X) for depth/stencil; 0 (SW_LINEAR) for color */
+    uint32_t pitch_bytes;     /* 256B-aligned linear row pitch for color; 0 for tiled DB */
+    uint64_t primary_bytes;   /* Z plane or color plane size in bytes */
     uint64_t secondary_bytes; /* Separate S8 plane size in bytes (64 KiB aligned) for D32F_S8, else 0 */
 } nvmtl_g2_surface_backing_plan;
 
@@ -347,6 +387,13 @@ int nvmtl_g2_runtime_validate_shader_invariants(uint32_t stage,
  * Returns 0 on success, -1 on fail-closed refusal (increments g2_compile_attempts/rejects). */
 int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
                                           nvmtl_g1_runtime_compiled_shader *out);
+
+/* Wave 16 W16-NM2 (I-1): FC-aware compile entry. When fc_specs_len > 0, `fc_specs` (array of fc_specs_len
+ * nullarc_air_nir_fc_spec_t entries) is forwarded to nvmtl_air_nir_compile_graphics_g2_ex(); when 0/NULL this
+ * is identical to nvmtl_g2_runtime_compile_graphics_air(). All G2 ABI / invariant checks are enforced. */
+int nvmtl_g2_runtime_compile_graphics_air_fc(const char *air, uint32_t stage,
+                                             const void *fc_specs, uint32_t fc_specs_len,
+                                             nvmtl_g1_runtime_compiled_shader *out);
 
 /* ---- Per-Encoder Metal 3D Capture State ------------------------------------------------------------------------- */
 
@@ -455,6 +502,12 @@ typedef struct {
     nvmtl_g2_runtime_vertex_attr vertex_attrs[NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS];
     uint32_t vertex_layout_count; /* number of present layouts (0..8) */
     nvmtl_g2_runtime_vertex_layout vertex_layouts[NVMTL_G2_MAX_BUFFER_SLOTS];
+    /* Wave 16 W16-NM2 interface I-1: optional Function Constant specializations for this pipeline.
+     * fc_specs points to fc_specs_len nullarc_air_nir_fc_spec_t entries (0/NULL = none). Captured by
+     * nvmtl_g2_runtime_capture_set_pipeline() / nvmtl_g2_runtime_set_pipeline_fc() and forwarded to
+     * nvmtl_air_nir_compile_graphics_g2_ex() during the AIR->NIR bridge compile. */
+    const void *fc_specs;
+    uint32_t    fc_specs_len;
 } nvmtl_g2_runtime_pipeline;
 
 typedef struct {
@@ -511,6 +564,12 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
                                            const nvmtl_g2_runtime_pipeline *pipe,
                                            const char *vs_air,
                                            const char *ps_air);
+/* Wave 16 W16-NM2 interface I-1: attach Function Constant specializations to the most recently captured
+ * pipeline (or stage them for the next nvmtl_g2_runtime_capture_set_pipeline() call when no pipeline has been
+ * captured yet). `fc_specs` is an array of `fc_specs_len` nullarc_air_nir_fc_spec_t entries and is deep-copied
+ * into the capture; NULL/0 clears. Refuses (marks capture ineligible SHADER_COMPILE_REJECT) on malformed input. */
+void nvmtl_g2_runtime_set_pipeline_fc(nvmtl_g2_runtime_capture *cap,
+                                      const void *fc_specs, uint32_t fc_specs_len);
 void nvmtl_g2_runtime_capture_set_depth_stencil(nvmtl_g2_runtime_capture *cap,
                                                 const nvmtl_g2_runtime_depth_stencil *ds);
 void nvmtl_g2_runtime_capture_set_stencil_reference(nvmtl_g2_runtime_capture *cap,
@@ -547,9 +606,23 @@ void nvmtl_g2_runtime_capture_set_iosurface_vmidb_cache(nvmtl_g2_runtime_capture
 void nvmtl_g2_runtime_capture_set_frag_texture(nvmtl_g2_runtime_capture *cap,
                                                uint32_t slot,
                                                const nvmtl_g1_surface_desc *surf);
+/* Wave 16 W16-NM2: extended fragment texture setter with an explicit GFX11 sampled/depth image format
+ * (nvmtl_gfx11_tex_format value; 0 = derive from surf->format). Enables RGBA32Float/R16Float/RG16Float/R32Float,
+ * BGR10A2Unorm and sampleable Depth32Float/Depth16Unorm linear textures. */
+void nvmtl_g2_runtime_capture_set_frag_texture_ex(nvmtl_g2_runtime_capture *cap,
+                                                  uint32_t slot,
+                                                  const nvmtl_g1_surface_desc *surf,
+                                                  uint32_t gfx_tex_format);
+/* Map a raw MTLPixelFormat value to nvmtl_gfx11_tex_format (returns NVMTL_GFX11_TEX_FMT_INVALID if unsupported). */
+nvmtl_gfx11_tex_format nvmtl_g2_runtime_tex_format_from_mtl(uint32_t mtl_pixel_format);
 void nvmtl_g2_runtime_capture_set_frag_sampler(nvmtl_g2_runtime_capture *cap,
                                                uint32_t slot,
                                                const nvmtl_g1_sampler_desc *samp);
+/* Wave 16 W16-NM2: depth-compare function for a fragment sampler slot (MTLCompareFunction raw 0..7;
+ * 0 = Never/disabled). Requires the bound sampler's compare_enable flag to agree (1 => 1..7). */
+void nvmtl_g2_runtime_capture_set_frag_sampler_compare(nvmtl_g2_runtime_capture *cap,
+                                                       uint32_t slot,
+                                                       uint32_t mtl_compare_function);
 uint32_t nvmtl_g2_runtime_capture_iosurface_lease_count(const nvmtl_g2_runtime_capture *cap);
 int nvmtl_g2_runtime_capture_iosurface_lease_at(const nvmtl_g2_runtime_capture *cap, uint32_t idx,
                                                 nvmtl_iosurface_vmidb_cache **cache_out,
@@ -743,6 +816,12 @@ int nvmtl_g2_runtime_encode_and_submit(const nvmtl_g2_runtime_capture *cap,
 
 /* Thread-local diagnostic for the most recent encode_and_submit() refusal (never NULL, "" if none). */
 const char *nvmtl_g2_runtime_last_error(void);
+
+/* Wave 16 W16-NM2 interface I-3: exact fail-closed bitmask of the most recent encode-time refusal.
+ * `cap == NULL` returns the calling thread's last refusal mask (0 if none). With a capture, returns the
+ * capture's recorded mask from its most recent encode attempt, falling back to the thread-local mask when
+ * the capture has not recorded one yet. Never collapses the reason to a generic bit. */
+uint32_t nvmtl_g2_runtime_last_fail_mask(const nvmtl_g2_runtime_capture *cap);
 
 #ifdef __cplusplus
 } /* extern "C" */

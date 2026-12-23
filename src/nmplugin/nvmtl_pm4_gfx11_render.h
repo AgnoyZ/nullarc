@@ -407,14 +407,21 @@ extern "C" {
 #define NVMTL_S_028C6C_MIP_LEVEL_GFX10(x)         (((uint32_t)(x) & 0xFu)    << 26)
 
 #define NVMTL_S_028C70_FORMAT_GFX11(x)            (((uint32_t)(x) & 0x1Fu) << 0)
-#define NVMTL_V_028C70_COLOR_8_8_8_8              10u
+#define NVMTL_V_028C70_COLOR_8                   1u   /* R8 */
+#define NVMTL_V_028C70_COLOR_8_8                 3u   /* RG8 */
+#define NVMTL_V_028C70_COLOR_8_8_8_8             10u
+#define NVMTL_V_028C70_COLOR_16_16_16_16         12u
+#define NVMTL_V_028C70_COLOR_32_32_32_32         14u
 #define NVMTL_S_028C70_NUMBER_TYPE(x)             (((uint32_t)(x) & 0x7u)  << 8)
-#define NVMTL_V_028C70_NUMBER_UNORM               0u
+#define NVMTL_V_028C70_NUMBER_UNORM              0u
+#define NVMTL_V_028C70_NUMBER_SRGB               6u
+#define NVMTL_V_028C70_NUMBER_FLOAT              7u
 #define NVMTL_S_028C70_COMP_SWAP(x)               (((uint32_t)(x) & 0x3u)  << 11)
-#define NVMTL_V_028C70_SWAP_STD                   0u /* RGBA8 */
-#define NVMTL_V_028C70_SWAP_ALT                   1u /* BGRA8 */
+#define NVMTL_V_028C70_SWAP_STD                  0u /* RGBA8 */
+#define NVMTL_V_028C70_SWAP_ALT                  1u /* BGRA8 */
 #define NVMTL_S_028C70_BLEND_CLAMP(x)             (((uint32_t)(x) & 0x1u)  << 15)
 #define NVMTL_S_028C70_SIMPLE_FLOAT(x)            (((uint32_t)(x) & 0x1u)  << 17)
+#define NVMTL_S_028C70_ROUND_MODE(x)              (((uint32_t)(x) & 0x1u)  << 18)
 
 #define NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(x)     (((uint32_t)(x) & 0x3u)  << 0)
 #define NVMTL_S_028C74_FORCE_DST_ALPHA_1_GFX11(x) (((uint32_t)(x) & 0x1u)  << 2)
@@ -493,6 +500,13 @@ typedef enum {
 typedef enum {
     NVMTL_GFX11_RT_RGBA8_UNORM = 1,
     NVMTL_GFX11_RT_BGRA8_UNORM = 2,
+    /* Wave 16 W16-NM2: color clear format matrix (all SW_LINEAR 1x). */
+    NVMTL_GFX11_RT_RGBA8_SRGB = 3,
+    NVMTL_GFX11_RT_BGRA8_SRGB = 4,
+    NVMTL_GFX11_RT_R8_UNORM = 5,
+    NVMTL_GFX11_RT_RG8_UNORM = 6,
+    NVMTL_GFX11_RT_RGBA16_FLOAT = 7,
+    NVMTL_GFX11_RT_RGBA32_FLOAT = 8,
 } nvmtl_gfx11_rt_format;
 
 typedef enum {
@@ -505,8 +519,8 @@ typedef struct {
     uint64_t              gpu_va;           /* 256-byte aligned GPU VA of SW_LINEAR 2D surface */
     uint32_t              width;            /* 1..16384 pixels */
     uint32_t              height;           /* 1..16384 pixels */
-    uint32_t              pitch_bytes;      /* >= width*4, multiple of 256 bytes */
-    nvmtl_gfx11_rt_format format;           /* RGBA8_UNORM or BGRA8_UNORM */
+    uint32_t              pitch_bytes;      /* >= width*bpp, multiple of 256 bytes and bpp */
+    nvmtl_gfx11_rt_format format;           /* RGBA8/BGRA8 UNORM+SRGB, R8, RG8, RGBA16F, RGBA32F */
 } nvmtl_gfx11_rt_desc;
 
 typedef struct {
@@ -578,9 +592,12 @@ void nvmtl_gfx11_ib_init(nvmtl_gfx11_ib *ib, uint32_t *storage, size_t cap_dw);
 /* Reference GFX11 Wave32 fullscreen-triangle NGG-VS and solid-color PS metadata + ISA blobs. */
 void nvmtl_gfx11_get_ref_fullscreen_ngg_vs(nvmtl_gfx11_ref_shader *out);
 void nvmtl_gfx11_get_ref_solid_ps(nvmtl_gfx11_ref_shader *out);
+/* Wave 16 W16-NM2: exact 32-bit FP32 solid-color PS (v_mov_b32 v0..v3, s0..s3; exp mrt0 32_ABGR) for
+ * RGBA32Float clears, mirroring RADV's SPI_SHADER_32_ABGR export path. */
+void nvmtl_gfx11_get_ref_solid_ps_32abgr(nvmtl_gfx11_ref_shader *out);
 
 /* Populate a solid-color fullscreen-triangle draw descriptor using the reference shaders.
- * rgba[4] holds linear float32 RGBA components passed to PS user SGPRs s0..s3. */
+ * rgba[4] holds float32 RGBA components passed to PS user SGPRs s0..s3. */
 nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
     nvmtl_gfx11_render_draw_desc *out,
     const nvmtl_gfx11_rt_desc *rt,
@@ -588,6 +605,17 @@ nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw(
     uint64_t vs_isa_va,
     uint64_t ps_isa_va,
     const float rgba[4]);
+
+/* Wave 16 W16-NM2: format-aware solid draw init. `spi_col_format` selects the matching reference PS export
+ * format: FP16_ABGR (4) for all 8-bit/16-bit formats, 32_ABGR (9) for RGBA32Float (mismatch fails closed). */
+nvmtl_gfx11_render_status nvmtl_gfx11_init_solid_fullscreen_draw_ex(
+    nvmtl_gfx11_render_draw_desc *out,
+    const nvmtl_gfx11_rt_desc *rt,
+    nvmtl_gfx11_blend_mode blend,
+    uint64_t vs_isa_va,
+    uint64_t ps_isa_va,
+    const float rgba[4],
+    uint32_t spi_col_format);
 
 /* Encode building blocks (also usable individually). */
 nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble(nvmtl_gfx11_ib *ib);

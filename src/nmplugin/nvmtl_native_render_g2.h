@@ -79,7 +79,7 @@ extern "C" {
 #define NVMTL_G2_MAX_VBOS                       8u   /* Per-draw V# vertex buffer bindings */
 #define NVMTL_G2_MAX_BUFFER_SLOTS               8u   /* Wave 10 W10-NM1: per-stage buffer BDA slots (0..7) */
 #define NVMTL_G2_MAX_VERTEX_ATTRS               16u  /* Wave 10 W10-NM1: bounded MTLVertexDescriptor attributes */
-#define NVMTL_G2_MAX_DRAWS                      64u  /* Per-pass draw list limit */
+#define NVMTL_G2_MAX_DRAWS                      256u /* Wave 16 W16-NM2: raised 64 -> 256 with IB sizing bound */
 #define NVMTL_G2_MAX_PS_INPUT_CNTL              16u  /* SPI_PS_INPUT_CNTL_0..15 */
 #define NVMTL_G2_MAX_FRAG_TEXTURES              4u   /* Wave 14 W14-NM1: per-pass fragment T# table slots */
 #define NVMTL_G2_FENCE_ALIGN                    8u
@@ -106,6 +106,11 @@ extern "C" {
 #define NVMTL_G2_V_008958_DI_PT_LINESTRIP       3u
 #define NVMTL_G2_V_008958_DI_PT_TRILIST         4u
 #define NVMTL_G2_V_008958_DI_PT_TRISTRIP        6u
+
+/* VGT_GS_OUT_PRIM_TYPE (R_030998, radv_cmd_buffer.c:257-259: point -> POINTLIST, line -> LINESTRIP, else TRISTRIP) */
+#define NVMTL_G2_V_030998_POINTLIST             0u
+#define NVMTL_G2_V_030998_LINESTRIP             1u
+#define NVMTL_G2_V_030998_TRISTRIP              2u
 
 /* GFX11 Attribute Ring UCONFIG registers (amdgfxregs.h:18633-18696, ac_cmdbuf_cp.c:295-310) */
 #define NVMTL_G2_R_031110_SPI_GS_THROTTLE_CNTL1   0x00031110u
@@ -428,6 +433,28 @@ extern "C" {
 #define NVMTL_G2_V_008F0C_FMT_32_SINT                21u
 #define NVMTL_G2_V_008F0C_FMT_16_16_UINT             27u
 #define NVMTL_G2_V_008F0C_FMT_8_8_8_8_UINT           46u
+/* Wave 16 W16-NM2: expanded V# format codes (amdgfxregs.h V_008F0C_GFX11_FORMAT_*). */
+#define NVMTL_G2_V_008F0C_FMT_8_UNORM                1u
+#define NVMTL_G2_V_008F0C_FMT_16_UNORM               7u
+#define NVMTL_G2_V_008F0C_FMT_16_SNORM               8u
+#define NVMTL_G2_V_008F0C_FMT_16_UINT                11u
+#define NVMTL_G2_V_008F0C_FMT_16_SINT                12u
+#define NVMTL_G2_V_008F0C_FMT_16_FLOAT               13u
+#define NVMTL_G2_V_008F0C_FMT_8_8_UNORM              14u
+#define NVMTL_G2_V_008F0C_FMT_8_8_UINT               18u
+#define NVMTL_G2_V_008F0C_FMT_16_16_UNORM            23u
+#define NVMTL_G2_V_008F0C_FMT_16_16_SNORM            24u
+#define NVMTL_G2_V_008F0C_FMT_16_16_SINT             28u
+#define NVMTL_G2_V_008F0C_FMT_16_16_16_16_UNORM      51u
+#define NVMTL_G2_V_008F0C_FMT_16_16_16_16_SNORM      52u
+#define NVMTL_G2_V_008F0C_FMT_16_16_16_16_UINT       55u
+#define NVMTL_G2_V_008F0C_FMT_16_16_16_16_SINT       56u
+#define NVMTL_G2_V_008F0C_FMT_32_32_UINT             48u
+#define NVMTL_G2_V_008F0C_FMT_32_32_SINT             49u
+#define NVMTL_G2_V_008F0C_FMT_32_32_32_UINT          58u
+#define NVMTL_G2_V_008F0C_FMT_32_32_32_SINT          59u
+#define NVMTL_G2_V_008F0C_FMT_32_32_32_32_UINT       61u
+#define NVMTL_G2_V_008F0C_FMT_32_32_32_32_SINT       62u
 
 /* Additional DB/CB barrier event types (amdgfxregs.h:14262-14293) */
 #define NVMTL_G2_V_028A90_VGT_FLUSH                  36u
@@ -564,6 +591,7 @@ typedef enum {
     NVMTL_G2_PRIM_TRILIST  = NVMTL_G2_V_008958_DI_PT_TRILIST,
     NVMTL_G2_PRIM_TRISTRIP = NVMTL_G2_V_008958_DI_PT_TRISTRIP,
     NVMTL_G2_PRIM_LINELIST = NVMTL_G2_V_008958_DI_PT_LINELIST,
+    NVMTL_G2_PRIM_LINESTRIP = NVMTL_G2_V_008958_DI_PT_LINESTRIP,
     NVMTL_G2_PRIM_POINTLIST = NVMTL_G2_V_008958_DI_PT_POINTLIST,
 } nvmtl_g2_prim_type_t;
 
@@ -593,7 +621,43 @@ typedef enum {
     NVMTL_G2_VBO_FMT_R32_UINT       = 6u, /* MTLVertexFormatUInt */
     NVMTL_G2_VBO_FMT_R32_SINT       = 7u, /* MTLVertexFormatInt */
     NVMTL_G2_VBO_FMT_R8G8B8A8_UINT  = 8u, /* MTLVertexFormatUChar4 */
+    /* Wave 16 W16-NM2: expanded GFX11 VGT / Mesa ac_vtx_format matrix (appended to preserve enum ABI). */
+    NVMTL_G2_VBO_FMT_R32_FLOAT            = 9u,  /* Float */
+    NVMTL_G2_VBO_FMT_R16G16_FLOAT         = 10u, /* Half2 */
+    NVMTL_G2_VBO_FMT_R16G16B16_FLOAT      = 11u, /* Half3 */
+    NVMTL_G2_VBO_FMT_R16G16B16A16_FLOAT   = 12u, /* Half4 */
+    NVMTL_G2_VBO_FMT_R16G16_SINT          = 13u, /* Short2 */
+    NVMTL_G2_VBO_FMT_R16G16B16_SINT       = 14u, /* Short3 */
+    NVMTL_G2_VBO_FMT_R16G16B16A16_SINT    = 15u, /* Short4 */
+    NVMTL_G2_VBO_FMT_R16G16_SNORM         = 16u, /* Short2Normalized */
+    NVMTL_G2_VBO_FMT_R16G16B16_SNORM      = 17u, /* Short3Normalized */
+    NVMTL_G2_VBO_FMT_R16G16B16A16_SNORM   = 18u, /* Short4Normalized */
+    NVMTL_G2_VBO_FMT_R8G8_UINT            = 19u, /* UChar2 */
+    NVMTL_G2_VBO_FMT_R8G8B8_UINT          = 20u, /* UChar3 (4-comp hw format, dst XYZ1) */
+    NVMTL_G2_VBO_FMT_R8G8_UNORM           = 21u, /* UChar2Normalized */
+    NVMTL_G2_VBO_FMT_R8G8B8_UNORM         = 22u, /* UChar3Normalized (4-comp hw format, dst XYZ1) */
+    NVMTL_G2_VBO_FMT_R16G16_UNORM         = 23u, /* UShort2Normalized */
+    NVMTL_G2_VBO_FMT_R16G16B16_UNORM      = 24u, /* UShort3Normalized */
+    NVMTL_G2_VBO_FMT_R16G16B16A16_UNORM   = 25u, /* UShort4Normalized */
+    NVMTL_G2_VBO_FMT_R16G16B16A16_UINT    = 26u, /* UShort4 */
+    NVMTL_G2_VBO_FMT_R32G32_SINT          = 27u, /* Int2 */
+    NVMTL_G2_VBO_FMT_R32G32B32_SINT       = 28u, /* Int3 */
+    NVMTL_G2_VBO_FMT_R32G32B32A32_SINT    = 29u, /* Int4 */
+    NVMTL_G2_VBO_FMT_R32G32_UINT          = 30u, /* UInt2 */
+    NVMTL_G2_VBO_FMT_R32G32B32_UINT       = 31u, /* UInt3 */
+    NVMTL_G2_VBO_FMT_R32G32B32A32_UINT    = 32u, /* UInt4 */
+    NVMTL_G2_VBO_FMT_R16G16B16_UINT       = 33u, /* UShort3 (4-comp hw format, dst XYZ1) */
+    NVMTL_G2_VBO_FMT_COUNT                = 34u,
 } nvmtl_g2_vbo_format_t;
+
+/* Wave 16 W16-NM2: decoded GFX11 V# format metadata (amdgfxregs.h GFX11_FORMAT_* + Mesa ac_vtx_format_info). */
+typedef struct {
+    uint32_t hw_format;   /* V_008F0C_GFX11_FORMAT_* (7-bit) */
+    uint32_t dst_sel;     /* packed S_008F0C_DST_SEL_X|Y|Z|W */
+    uint32_t elem_bytes;  /* 1..16: attribute element byte footprint in the vertex layout */
+    int      is_raw;      /* 1 for RAW_R32F (byte-addressed OOB_RAW default) */
+    int      is_float32;  /* 1 for single 32-bit float RAW_R32F / R32_FLOAT */
+} nvmtl_g2_vbo_format_desc_t;
 
 /* Vertex step function values mirror raw Metal MTLVertexStepFunction (PerVertex=1, PerInstance=2). */
 typedef enum {
@@ -957,6 +1021,10 @@ uint32_t nvmtl_g2_color_format_bpp(nvmtl_g2_color_format_t fmt);
  * (NVMTL_G2_ERR_ARG) without touching the outputs. */
 nvmtl_g2_status_t nvmtl_g2_encode_blend_state(const nvmtl_g2_blend_state_t *bs,
                                               uint32_t *out_cb_blend, uint32_t *out_sx_opt);
+
+/* Decode a G2 vertex-buffer format into its GFX11 V# format code, DST_SEL swizzle, and element byte size.
+ * Returns 1 if supported, 0 otherwise (out untouched on refusal). */
+int nvmtl_g2_vbo_format_info(nvmtl_g2_vbo_format_t fmt, nvmtl_g2_vbo_format_desc_t *out);
 
 /* Build a GFX11 128-bit V# buffer descriptor (SQ_BUF_RSRC_WORD0..3) for a vertex buffer binding. */
 nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, uint32_t out_vdesc[4]);

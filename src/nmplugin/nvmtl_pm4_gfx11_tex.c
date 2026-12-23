@@ -82,6 +82,28 @@ static const nvmtl_gfx11_tex_format_info k_tex_formats[NVMTL_GFX11_TEX_FMT_COUNT
         NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT, NVMTL_GFX11_IMG_FMT_32_32_32_32_FLOAT, 16u,
         { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_Y, NVMTL_GFX11_SQ_SEL_Z, NVMTL_GFX11_SQ_SEL_W },
         NVMTL_GFX11_BC_SWIZZLE_XYZW
+    },
+    [NVMTL_GFX11_TEX_FMT_RG16_FLOAT] = {
+        NVMTL_GFX11_TEX_FMT_RG16_FLOAT, NVMTL_GFX11_IMG_FMT_16_16_FLOAT, 4u,
+        { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_Y, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_1 },
+        NVMTL_GFX11_BC_SWIZZLE_XYZW
+    },
+    [NVMTL_GFX11_TEX_FMT_BGR10A2_UNORM] = {
+        NVMTL_GFX11_TEX_FMT_BGR10A2_UNORM, NVMTL_GFX11_IMG_FMT_2_10_10_10_UNORM, 4u,
+        { NVMTL_GFX11_SQ_SEL_Z, NVMTL_GFX11_SQ_SEL_Y, NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_W },
+        NVMTL_GFX11_BC_SWIZZLE_ZYXW
+    },
+    /* Sampleable depth formats: linear SW_LINEAR 2D image data, scalar R in X (X,0,0,1). Depth comparison
+     * itself is enabled through the paired S# DEPTH_COMPARE_FUNC field, not through a special T# type. */
+    [NVMTL_GFX11_TEX_FMT_D32_FLOAT] = {
+        NVMTL_GFX11_TEX_FMT_D32_FLOAT, NVMTL_GFX11_IMG_FMT_32_FLOAT, 4u,
+        { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_1 },
+        NVMTL_GFX11_BC_SWIZZLE_XYZW
+    },
+    [NVMTL_GFX11_TEX_FMT_D16_UNORM] = {
+        NVMTL_GFX11_TEX_FMT_D16_UNORM, NVMTL_GFX11_IMG_FMT_16_UNORM, 2u,
+        { NVMTL_GFX11_SQ_SEL_X, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_0, NVMTL_GFX11_SQ_SEL_1 },
+        NVMTL_GFX11_BC_SWIZZLE_XYZW
     }
 };
 
@@ -461,8 +483,15 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s
     if (s->border_color > NVMTL_GFX11_BORDER_OPAQUE_WHITE) return NVMTL_PM4_ERR_ARG;
     if (s->unnormalized_coords != 0 && s->unnormalized_coords != 1) return NVMTL_PM4_ERR_ARG;
 
-    /* Fail closed on comparison samplers and anisotropy > 1. */
-    if (s->compare_enable != 0) return NVMTL_PM4_ERR_ARG;
+    /* GFX11 fail-closed checks. Wave 16 W16-NM2: depth-compare samplers are admitted when compare_enable
+     * requests one of the 1..7 GFX11 SQ_TEX_DEPTH_COMPARE_* functions; a mismatch between the enable flag
+     * and the encoded function fails closed (never silently emits a non-compare sampler).
+     * Anisotropy > 1 remains refused. */
+    if (s->compare_enable != 0) {
+        if (s->depth_compare_func < 1u || s->depth_compare_func > 7u) return NVMTL_PM4_ERR_ARG;
+    } else if (s->depth_compare_func != 0u) {
+        return NVMTL_PM4_ERR_ARG;
+    }
     if (s->max_anisotropy > 1u) return NVMTL_PM4_ERR_ARG;
 
     if (!isfinite(s->min_lod) || !isfinite(s->max_lod) || s->max_lod < s->min_lod)
@@ -489,7 +518,7 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s
              NVMTL_GFX11_S0_CLAMP_Y(s->address_v) |
              NVMTL_GFX11_S0_CLAMP_Z(s->address_w) |
              NVMTL_GFX11_S0_MAX_ANISO_RATIO(0u) |
-             NVMTL_GFX11_S0_DEPTH_COMPARE_FUNC(0u) |
+             NVMTL_GFX11_S0_DEPTH_COMPARE_FUNC(s->compare_enable ? s->depth_compare_func : 0u) |
              NVMTL_GFX11_S0_FORCE_UNNORMALIZED((uint32_t)s->unnormalized_coords) |
              NVMTL_GFX11_S0_ANISO_THRESHOLD(0u) |
              NVMTL_GFX11_S0_ANISO_BIAS(0u) |
