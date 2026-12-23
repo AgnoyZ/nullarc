@@ -369,7 +369,9 @@ static void testAllPhxBringupTablesFit() {
 int main() {
     testSourcesMatchMirror();
     testAllPhxBringupTablesFit();
-    printf("test_sysctl_oid_capacity: OK (139/256 rows, headroom=117, kKextBuild=36, "
-           "7 PM power-limit/STAPM + 5 SMU13 throttler-diag OIDs present, zero dropped tables)\n");
+    printf("test_sysctl_oid_capacity: OK (%u/%u rows, headroom=%u, kKextBuild=%u, "
+           "7 PM power-limit/STAPM + 5 SMU13 throttler-diag OIDs present, zero dropped tables)\n",
+           (unsigned)kTotalOidRows, (unsigned)kMaxSysctlOids, (unsigned)kOidHeadroom,
+           (unsigned)kKextBuild);
     return 0;
 }
