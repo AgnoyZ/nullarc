@@ -117,6 +117,12 @@ class PhxCPPCTests(unittest.TestCase):
         self.assertIn('kDytcCmdGet = 0x00000002u', core_h)
         self.assertIn('kDytcCmdClearMmcOverride = 0x000FB001u', core_h)
         self.assertIn('kDytcCmdDuap = 0x00105001u', core_h)
+        self.assertIn('kDytcCmdDupf = 0x0012B001u', core_h)
+        self.assertIn('kDytcCmdDubt = 0x0013B001u', core_h)
+        self.assertIn('kReassertNoop = 0u', core_h)
+        self.assertIn('kReassertDuap = 1u', core_h)
+        self.assertIn('kReassertDupf = 2u', core_h)
+        self.assertIn('kReassertDubt = 3u', core_h)
         self.assertIn('kAlibFuncPowerLimit = 0x0Cu', core_h)
         self.assertIn('kAlibPacketBytes = 17u', core_h)
         self.assertIn('kAlibMinMw = 15000u', core_h)
@@ -183,6 +189,32 @@ class PhxCPPCTests(unittest.TestCase):
         self.assertIn('commitStatusSuccess(raw)', reassert)
         self.assertIn('invalidateStatusCache();', reassert)
         self.assertIn('statusFetchedMs_ = nowMs();', function(core_cpp, 'void Core::commitStatusSuccess('))
+
+    def test_pmf_dytc_reassert_oem_mode_whitelist(self):
+        # Item 267: the bridge forwards only the enum value to the core whitelist; a raw DYTC word
+        # is never accepted as a mode and out-of-range values return EINVAL before any ACPI call.
+        handler = function(TEXT, 'static int handlePmfDytcReassert(')
+        self.assertIn('if (v == 0)\n        return 0;', handler)
+        self.assertIn('gPmf.reassertDytc(static_cast<uint32_t>(v))', handler)
+        self.assertNotIn('kReassertDuap', handler)             # no hard-coded single mode
+        self.assertNotIn('0x0012B001u', handler)               # no raw command literal in the handler
+        self.assertNotIn('0x0013B001u', handler)
+        self.assertNotIn('kDytcCmd', handler)                  # raw DYTC words live only in the core
+        self.assertIn('gPmf.rejected()', handler)              # rejected accounting preserved
+        self.assertIn('gPmf.applies()', handler)
+        self.assertIn('gPmf.errors()', handler)
+        self.assertIn('gPmf.disarmed()', handler)
+        core_cpp = (SRC / 'PhxPmfCore.cpp').read_text()
+        allowed = function(core_cpp, 'bool isAllowedReassertMode(')
+        for mode in ('kReassertNoop', 'kReassertDuap', 'kReassertDupf', 'kReassertDubt'):
+            self.assertIn(f'case {mode}:', allowed)
+        cmds = function(core_cpp, 'uint32_t reassertCommands(')
+        self.assertIn('cmds[0] = kDytcCmdClearMmcOverride;\n        cmds[1] = kDytcCmdDuap;', cmds)
+        self.assertIn('cmds[0] = kDytcCmdDupf;', cmds)
+        self.assertIn('cmds[0] = kDytcCmdDubt;', cmds)
+        # CB-01 OEM power is the 27-byte XSMU packet via DYTC; ALIB 17-byte stays backward-compatible.
+        self.assertIn('kAlibPacketBytes = 17u', (SRC / 'PhxPmfCore.h').read_text())
+        self.assertIn('CB-01 OEM power is DYTC XSMU', TEXT)
 
     def test_info_plist_metadata(self):
         with open(SRC / 'Info.plist', 'rb') as f:

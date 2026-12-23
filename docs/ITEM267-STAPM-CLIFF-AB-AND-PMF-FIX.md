@@ -207,3 +207,34 @@ to `/Library/Application Support/Nullarc/phx-power-tune.sh`, SHA-256 `7b215039â€
 - `tests/test_phx_power_tune_pmf.py`
 - `tests/test_phxcppc.py` (stale `kDytcCmdQuery` assertion only)
 - `docs/ITEM267-STAPM-CLIFF-AB-AND-PMF-FIX.md`
+
+---
+
+## Part 3 â€” Follow-up: OEM DYTC mode whitelist (branch `AgnoyZ/item267-phxcppc-dytc-oem-modes`)
+
+Base: `origin/main` after PR #214. Scope: offline-only `PhxCPPC`/`PhxPmfCore` change, unit tests,
+staged binary parity report; no live kext swap, no EFI/AuxKC/NVRAM/sysctl changes.
+
+- `debug.phx_pmf_dytc_reassert` now accepts the strict whitelist `{0=noop, 1=DUAP, 2=DUPF,
+  3=DUBT}` mapped to fixed CB-01 `SSDT-1` `VPC0.DYTC` SET words:
+  - `1` DUAP: `0x000FB001` (clear MMC) then `0x00105001` (SET fn 5 valid; `ITSV |= 0x20`,
+    `ITSM=5`, 50 W OEM table).
+  - `2` DUPF: `0x0012B001` (SET fn 11 mode 2 valid; `ITSV |= 0x800`, `MMCM=0x15`, `ITSM=0x15`,
+    65 W OEM table `XSMU [65000, 13, 512, 3751, 10880]`).
+  - `3` DUBT: `0x0013B001` (SET fn 11 mode 3 valid; `ITSV |= 0x800`, `MMCM=0x19`, `ITSM=0x19`,
+    22 W OEM table `XSMU [22000, 171, 169, 4796, 7936]`).
+- Any value outside `[0, 3]` (including negatives and raw DYTC words such as `0x0012B001` or
+  `0x01FF`) returns `EINVAL` before any ACPI call and increments `rejected`. No arbitrary 32-bit
+  word injection. Cooldown (1000 ms), 3-failure disarm, post-apply `DYTC(2)` status refresh and
+  `applies`/`errors`/`rejected` accounting are unchanged.
+- `decodeDytcStatus()` verified against CB-01 ASL vectors: DUAP `0x0021F501` (function 5, mode
+  0xF), DUPF `0x08212B01` (function 0xB, mode 2, ITSV bit 11 set), DUBT `0x08213B01` (function
+  0xB, mode 3, ITSV bit 11 set). DUPF/DUBT set `ITSV & 0x800`, which outranks DUAP's `ITSV & 0x20`,
+  so revert to DUAP is always `0x000FB001` then `0x00105001`.
+- `debug.phx_pmf_alib_mw` and its 17-byte `ALIB(0x0C)` encoder are kept backward-compatible.
+  Per the CB-01 ACPI deep RCA, CB-01's OEM power path is the 27-byte `XSMU` packet via
+  `VPC0.TCAM`/`DYTC` (tags `0x2E/0x26/0x27/0x2C/0x22`), not the 17-byte ALIB tags
+  `0x05/0x06/0x07` (a proven no-op for `StapmCurrentLimit`).
+- Tests: `tests/test_phx_pmf_core.cpp` (ASan/UBSan), `tests/test_phxcppc.py`, plus the existing
+  PMF/power-tune suites. Staged build and parity report live under
+  `/Users/Shared/nullarc-item267-stage-20261223/` (not in the repository).

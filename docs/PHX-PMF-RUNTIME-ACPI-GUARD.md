@@ -10,6 +10,14 @@ confined to `src/phxcppc/` (`PhxCPPC.kext`, `kKextBuild=36` and `src/phxbringup/
 is load-gated (`socket_mw >= PMF_LOAD_MIN_MW`, default 25 W), debounced (`PMF_ANOMALY_STREAK`),
 cooldown-spaced (`PMF_HEAL_COOLDOWN_S`, default 30 s) and never reads `debug.phx_pmf_dytc_status`.
 
+**Item 267 follow-up (CB-01 ACPI deep RCA):** `PhxPmfCore` DYTC v5 decode/query now matches
+Linux `ideapad-laptop.c` (`DYTC(0)` QUERY, `DYTC(2)` GET; function `[11:8]`, mode `[15:12]`), and
+`debug.phx_pmf_dytc_reassert` accepts the strict OEM-mode whitelist `{0=noop, 1=DUAP, 2=DUPF,
+3=DUBT}` mapped to fixed ASL-verified DYTC SET words. CB-01's OEM power path is the 27-byte `XSMU`
+packet sent by `VPC0.TCAM`/`DYTC` (tags `0x2E/0x26/0x27/0x2C/0x22`), not the 17-byte `ALIB(0x0C)`
+tags `0x05/0x06/0x07` (a proven no-op for `StapmCurrentLimit`); `debug.phx_pmf_alib_mw` and its
+17-byte encoder remain unchanged for backward compatibility with existing callers and tests.
+
 ## 1. Hardware evidence (ThinkBook 16 G6+ AHP, Ryzen 7 8845H / Phoenix 1, Radeon 780M)
 
 - The owner confirmed the **original 100 W adapter**. `SMCBatteryManager` reports
@@ -66,25 +74,32 @@ setters. `src/phxbringup/` has **zero changes**; `kKextBuild` stays **36**.
 
 | call | direction | purpose |
 |---|---|---|
-| `VPC0.DYTC(0x00000001)` | read-only | DYTC version/caps query (`debug.phx_pmf_dytc_ver`, low byte = version) |
-| `VPC0.DYTC(0x00000002)` | read-only | DYTC v5 status (`debug.phx_pmf_dytc_status`, decoded in `..._dytc_mode`) |
-| `VPC0.DYTC(0x000FB001)` then `DYTC(0x00105001)` | whitelisted write | DUAP reassert (`debug.phx_pmf_dytc_reassert=1`) |
-| `\_SB.ALIB(0x0C, Buffer(17))` | opt-in write | equalized SMU13 STAPM = fPPT = sPPT limit in mW (`debug.phx_pmf_alib_mw`) |
+| `VPC0.DYTC(0x00000000)` | read-only | DYTC v5 QUERY (version/caps; `debug.phx_pmf_dytc_ver`) |
+| `VPC0.DYTC(0x00000002)` | read-only | DYTC v5 GET status (`debug.phx_pmf_dytc_status`, decoded in `..._dytc_mode`) |
+| `VPC0.DYTC(0x000FB001)` then `DYTC(0x00105001)` | whitelisted write | DUAP (`debug.phx_pmf_dytc_reassert=1`): clear MMC, then enter DUAP (50 W OEM table) |
+| `VPC0.DYTC(0x0012B001)` | whitelisted write | DUPF (`debug.phx_pmf_dytc_reassert=2`): MMC mode 2, 65 W OEM table |
+| `VPC0.DYTC(0x0013B001)` | whitelisted write | DUBT (`debug.phx_pmf_dytc_reassert=3`): MMC mode 3, 22 W OEM table |
+| `\_SB.ALIB(0x0C, Buffer(17))` | opt-in write | legacy equalized STAPM = fPPT = sPPT limit in mW (`debug.phx_pmf_alib_mw`); no-op for CB-01 STAPM |
 
-DYTC v5 status decode (documented bitfield, raw DWORD always available in `dytc_status`):
+DYTC v5 status decode (raw DWORD always available in `dytc_status`):
 
 | bits | field |
 |---|---|
-| `[3:0]` | function (0 STD, 1 CQL, 2 MMC, 6 PSC) |
-| `[5:4]` | mode (1 balance, 2 performance, 3 quiet) |
-| `[7:6]` | lapmode |
-| `[17:16]` | MMC |
+| `[11:8]` | function (`0` STD, `1` CQL, `6` PSC, `11` MMC; CB-01 DUAP = `5`) |
+| `[15:12]` | mode (`2` PERFORM, `3` LOW_POWER, `0xF` BALANCE) |
+| `[31:16]` | vendor ITSV status; bit 11 (`0x800`, raw bit 27) is the MMC override set by DUPF/DUBT |
 
-Only reassert modes `0` (noop) and `1` (DUAP: `0x000FB001` then `0x00105001`) are accepted. Modes 2/3
-and any raw 32-bit word return `EINVAL`; the CB-01 Balanced/Quiet encodings are not verified, so they are
-not exposed. `debug.phx_pmf_dytc_reassert` is write-1-to-trigger and always reads back 0.
+CB-01 ASL vectors: DUAP GET `0x0021F501` (function 5, mode 0xF), DUPF GET `0x08212B01`
+(function 0xB, mode 2, ITSV bit 11 set), DUBT GET `0x08213B01` (function 0xB, mode 3, ITSV bit 11
+set). Because `ITSV & 0x800` outranks DUAP's `ITSV & 0x20` in `VPC0.DYTC`, reverting DUPF/DUBT to
+DUAP always sends `0x000FB001` before `0x00105001`.
 
-`ALIB(0x0C)` packet (exactly 17 bytes, little-endian):
+`debug.phx_pmf_dytc_reassert` accepts only `{0=noop, 1=DUAP, 2=DUPF, 3=DUBT}`. Out-of-range values
+(`4+`, negatives, raw DYTC words such as `0x0012B001`, `0x01FF`) return `EINVAL`, increment
+`rejected`, and never reach ACPI/firmware. No raw 32-bit word is accepted as a mode; mode `0` is
+write-noop and reads back as the last stored counter state.
+
+`ALIB(0x0C)` packet (exactly 17 bytes, little-endian, kept backward-compatible):
 
 ```
 11 00  05 <mw:4>  06 <mw:4>  07 <mw:4>
@@ -98,11 +113,11 @@ not exposed. `debug.phx_pmf_dytc_reassert` is write-1-to-trigger and always read
 | sysctl | access | meaning |
 |---|---|---|
 | `phx_pmf_supported` | RO | 1 when `_SB`, `VPC0` and the `\_SB.ALIB` method (`validateObject`) were found |
-| `phx_pmf_dytc_ver` | RO | raw `DYTC(1)` result |
+| `phx_pmf_dytc_ver` | RO | raw `DYTC(0)` QUERY result |
 | `phx_pmf_dytc_status` | RO | raw `DYTC(2)` status DWORD; cached, refreshed at most once per 5000 ms TTL (and after every successful DYTC apply) |
-| `phx_pmf_dytc_mode` | RO | packed decoded status (`func[3:0] mode[5:4] lapmode[7:6] mmc[17:16]`) |
-| `phx_pmf_dytc_reassert` | RW | write 1: whitelisted DUAP reassert; 0 = noop |
-| `phx_pmf_alib_mw` | RW | 0 disabled; `[15000, 50000]` mW: one ALIB(0x0C) write; reads last applied value |
+| `phx_pmf_dytc_mode` | RO | packed decoded status (`function[11:8] mode[15:12]`) |
+| `phx_pmf_dytc_reassert` | RW | 0 noop; 1 DUAP (`0x000FB001` then `0x00105001`); 2 DUPF (`0x0012B001`); 3 DUBT (`0x0013B001`); other `EINVAL` |
+| `phx_pmf_alib_mw` | RW | 0 disabled; `[15000, 50000]` mW: legacy 17-byte ALIB(0x0C) write (CB-01 OEM power is DYTC XSMU); reads last applied value |
 | `phx_pmf_applies` | RO | completed write actions |
 | `phx_pmf_errors` | RO | failed ACPI evaluations |
 | `phx_pmf_rejected` | RO | requests refused by value/whitelist validation |
@@ -194,9 +209,11 @@ Watch behavior:
 
 ## 5. Offline validation
 
-- `make test-phx-pmf-core` — ASan/UBSan host suite for `PhxPmfCore` (packet bytes, DYTC decode,
-  whitelist, `[15000, 50000]` bounds, cooldown `EBUSY`, 3-failure `disarmed`, never `EAGAIN`, DYTC
-  status 5000 ms TTL cache and post-apply refresh).
+- `make test-phx-pmf-core` — ASan/UBSan host suite for `PhxPmfCore` (packet bytes, DYTC v5
+  decode for DUAP/DUPF/DUBT, strict reassert whitelist `{0,1,2,3}` and out-of-range refusals,
+  DUPF/DUBT -> DUAP clear-MMC-before-DUAP revert sequence, `[15000, 50000]` ALIB bounds, cooldown
+  `EBUSY`, 3-failure `disarmed`, never `EAGAIN`, DYTC status 5000 ms TTL cache and post-apply
+  refresh).
 - `make test-phx-pmf` — core + `tests/test_phx_power_tune_pmf.py` (25 end-to-end watch state-machine
   tests with fake sysctl/ioreg/pmset/sleep/date, including idle load gating, debounce, cooldown,
   backoff/recovery, legacy config parsing and zero `dytc_status` reads) + existing
