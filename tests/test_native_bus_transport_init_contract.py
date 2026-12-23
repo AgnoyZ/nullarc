@@ -96,7 +96,11 @@ class Wave8TransportAndPresentContractTests(unittest.TestCase):
         rt = read("src/nmplugin/nvmtl_native_render_g2_runtime.c")
         self.assertIn("g2_rt_capture_resolve_iosurface_vmidb(cap, &surf);", rt)
         self.assertIn("resolved.gpu_va = surf.vmid_b_va;", rt)
-        self.assertIn("cap->ineligible_mask |= NVMTL_G2_FB_UNSUPPORTED_STATE;", rt)
+        # Wave 17 W17-NM2 routed every capture-level ineligible latch through g2_rt_capture_latch() with a
+        # structured diagnostic sub-reason; the exact mask is still preserved on the capture.
+        self.assertIn("g2_rt_capture_latch(cap, NVMTL_G2_FB_UNSUPPORTED_STATE, NVMTL_G2_CAP_DIAG_IOSURFACE_TILING);", rt)
+        self.assertIn("g2_rt_capture_latch(cap, NVMTL_G2_FB_UNSUPPORTED_STATE, NVMTL_G2_CAP_DIAG_IOSURFACE_VMIDB);", rt)
+        self.assertIn("cap->ineligible_mask |= mask;", rt)
 
         vk = read("src/nmplugin/nvmtl_vk.c")
         self.assertIn("nvmtl_g2_runtime_capture_iosurface_lease_count(cap)", vk)

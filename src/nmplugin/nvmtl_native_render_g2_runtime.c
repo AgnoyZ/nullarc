@@ -3408,8 +3408,13 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
     const uint32_t mips = mip_levels ? mip_levels : 1u;
     const uint32_t dep = depth ? depth : 1u;
     if (width == 0u || height == 0u || width > NVMTL_GFX11_RT_MAX_DIM || height > NVMTL_GFX11_RT_MAX_DIM ||
-        layers != 1u || mips != 1u || dep != 1u)
+        mips != 1u || dep != 1u)
         return 0;
+    const int is_2d = (mtl_tex_type == NVMTL_G2_MTL_TEX_TYPE_2D);
+    const int is_2d_array = (mtl_tex_type == NVMTL_G2_MTL_TEX_TYPE_2D_ARRAY);
+    /* 1D / cube / 3D / MSAA types stay fail-closed; a non-array type must have exactly 1 layer. */
+    if (!is_2d && !is_2d_array) return 0;
+    if (is_2d && layers != 1u) return 0;
 
     /* Depth/stencil attachments: strictly 1x D32F and split D32F_S8 (1x Z + S8 planes) with GFX11
      * DB SW_MODE=24 (SW_64KB_Z_X) and 64 KiB alignment. Depth16Unorm 1x is supported; 4x MSAA
@@ -3433,6 +3438,8 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
         out->pitch_bytes = 0u;
         out->primary_bytes = z_bytes;
         out->secondary_bytes = 0ull;
+        out->array_length = layers;
+        out->slice_stride_bytes = 0u;
         return 1;
     }
     if (mtl_pixel_format == NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8) {
@@ -3457,6 +3464,8 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
         out->pitch_bytes = 0u;
         out->primary_bytes = z_bytes;
         out->secondary_bytes = s_bytes;
+        out->array_length = layers;
+        out->slice_stride_bytes = 0u;
         return 1;
     }
 
@@ -3480,16 +3489,22 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
         out->pitch_bytes = 0u;
         out->primary_bytes = z_bytes;
         out->secondary_bytes = 0ull;
+        out->array_length = layers;
+        out->slice_stride_bytes = 0u;
         return 1;
     }
 
     /* Wave 14C fix #1: 4x MSAA color backing is refused. GFX11 MSAA color is FMASK-free tiled
      * (SW_64KB_R_X etc.) and sampled via SQ_RSRC_IMG_2D_MSAA; a linear sample-plane layout is
      * not a valid GFX11 MSAA surface, so the whole 4x path fails closed to RADV. */
-    if (mtl_tex_type != NVMTL_G2_MTL_TEX_TYPE_2D || sc != 1u) return 0;
+    if (sc != 1u) return 0;
 
     /* Wave 16 W16-NM2 interface I-2: 1x linear color surface backing plan. Supported color formats are
-     * SW_LINEAR 256B-pitched VMID-B planes (align_bytes=256, sw_mode=0). 4x MSAA stays refused above. */
+     * SW_LINEAR 256B-pitched VMID-B planes (align_bytes=256, sw_mode=0). 4x MSAA stays refused above.
+     * Wave 17 integration (Item 269): linear 2D-array color textures (MTLTextureType2DArray, 1-mip, 1-sample,
+     * 2..NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS layers) get slice_stride = pitch * height (256B aligned) and
+     * primary_bytes = slice_stride * layers, capped at NVMTL_G2_SURFACE_BACKING_MAX_BYTES. */
+    if (is_2d_array && (layers < 2u || layers > NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS)) return 0;
     const nvmtl_g2_color_format_t cf = g2_rt_map_color_format(mtl_pixel_format);
     if (cf != NVMTL_G2_COLOR_FMT_NONE) {
         const uint32_t bpp = nvmtl_g2_color_format_bpp(cf);
@@ -3500,7 +3515,12 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
         const uint64_t pitch_px = pitch / (uint64_t)bpp;
         if (pitch_px == 0ull || pitch_px > (uint64_t)NVMTL_GFX11_RT_MAX_DIM) return 0;
         if (pitch > UINT64_MAX / (uint64_t)height) return 0;
-        const uint64_t bytes = pitch * (uint64_t)height;
+        const uint64_t slice_stride = pitch * (uint64_t)height;
+        if (slice_stride == 0ull || slice_stride > NVMTL_G2_SURFACE_BACKING_MAX_BYTES ||
+            slice_stride > (uint64_t)UINT32_MAX)
+            return 0;
+        if (slice_stride > UINT64_MAX / (uint64_t)layers) return 0;
+        const uint64_t bytes = slice_stride * (uint64_t)layers;
         if (bytes == 0ull || bytes > NVMTL_G2_SURFACE_BACKING_MAX_BYTES) return 0;
         out->eligible = 1;
         out->is_depth = 0;
@@ -3510,6 +3530,8 @@ int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
         out->pitch_bytes = (uint32_t)pitch;
         out->primary_bytes = bytes;
         out->secondary_bytes = 0ull;
+        out->array_length = layers;
+        out->slice_stride_bytes = is_2d_array ? (uint32_t)slice_stride : 0u;
         return 1;
     }
     return 0;
@@ -4795,9 +4817,15 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 const nvmtl_g1_surface_desc *ts = &cap->frag_tex[mi];
                 nvmtl_g1_exec_status tst;
                 const uint32_t ov = cap->frag_tex_fmt[mi];
+                /* Wave 17 integration (Item 269): an explicit slice_stride_bytes supplied for a 2D-array
+                 * sampled texture must match the canonical linear pitch * height the T# encoder derives. */
+                const uint32_t n_layers = ts->array_length ? ts->array_length : 1u;
+                const int stride_ok = nvmtl_g2_tex_slice_stride_ok(n_layers, ts->row_pitch_bytes, ts->height,
+                                                                  ts->slice_stride_bytes);
                 if (ov != 0u) {
-                    if (ts->tiling != NVMTL_G1_TILING_LINEAR_IOSURFACE &&
-                        ts->tiling != NVMTL_G1_TILING_LINEAR_BUFFER) {
+                    if (!stride_ok ||
+                        (ts->tiling != NVMTL_G1_TILING_LINEAR_IOSURFACE &&
+                         ts->tiling != NVMTL_G1_TILING_LINEAR_BUFFER)) {
                         tst = NVMTL_G1_EXEC_ERR_TEX_DESC;
                     } else {
                         nvmtl_g1_exec_tex_desc_ex ex;
@@ -4815,7 +4843,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                         tst = nvmtl_g1_exec_encode_tex_desc_ex(&ex, t_desc);
                     }
                 } else {
-                    tst = nvmtl_g1_exec_encode_tex_desc(ts, t_desc);
+                    tst = stride_ok ? nvmtl_g1_exec_encode_tex_desc(ts, t_desc)
+                                    : NVMTL_G1_EXEC_ERR_TEX_DESC;
                 }
                 if (tst != NVMTL_G1_EXEC_OK) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;

@@ -1485,7 +1485,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
     if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
     if (!_parent && (_hostOn || _hostCopy)) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = _hostCopy = NO; }
-    if (_g2NativeBuf) { nvmtl_vk_native_buf_owner_released(_g2NativeBuf); _g2NativeBuf = NULL; _g2NativeSize = 0; _g2NativePitch = 0; }
+    if (_g2NativeBuf) { nvmtl_vk_native_buf_owner_released(_g2NativeBuf); _g2NativeBuf = NULL; _g2NativeSize = 0; _g2NativePitch = 0; _g2NativeSliceStride = 0; }
     if (_g2StencilNativeBuf) { nvmtl_vk_native_buf_owner_released(_g2StencilNativeBuf); _g2StencilNativeBuf = NULL; _g2StencilNativeSize = 0; }
     if (_retiredBackings) {   // in-place upgrades: the replaced images/buffers/views die with their owning texture
         for (NVMTLRetiredBacking *old in _retiredBackings) {
@@ -1838,6 +1838,50 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     }
     free(cur); free(nxt);
 }
+/* Wave 17 integration (Item 269): CPU upload of a region into a linear VMID-B _g2NativeBuf plane (2D color or
+ * linear 2D-array, slice_stride = pitch * height). The existing RADV VkImage upload still runs for the RADV
+ * fallback path; this copies the same bytes into the VMID-B host map so the native G2 sampler reads valid pixel
+ * data, then marks A/B coherent (BOTH_CLEAN) without latching a spurious RADV-boundary desync. Only level 0 /
+ * in-bounds linear geometry is handled; anything else returns 0 and leaves the VkImage upload authoritative. */
+static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level, uint32_t slice,
+                                             MTLRegion region, const void *bytes,
+                                             size_t bytes_per_row)
+{
+    if (!root || !bytes) return 0;
+    if (!root->_g2NativeBuf || root->_g2NativeSize == 0ull || root->_g2NativePitch == 0u) return 0;
+    if (level != 0u) return 0;
+    nvk_image *im = [root nvi];
+    if (!im) return 0;
+    const uint32_t iw = im->w, ih = im->h;
+    const uint32_t bpp = im->bpp ? im->bpp : 4u;
+    const uint32_t pitch = root->_g2NativePitch;
+    const uint32_t layers = im->layers ? im->layers : 1u;
+    const uint32_t x = (uint32_t)region.origin.x, y = (uint32_t)region.origin.y;
+    const uint32_t w = (uint32_t)region.size.width, h = (uint32_t)region.size.height;
+    if (w == 0u || h == 0u) return 0;
+    if (x > iw || w > iw - x || y > ih || h > ih - y) return 0;
+    if (bytes_per_row < (size_t)w * (size_t)bpp) return 0;
+    if ((uint64_t)pitch < (uint64_t)iw * (uint64_t)bpp) return 0;
+    if (slice >= layers) return 0;
+    const uint64_t slice_stride = (layers > 1u)
+        ? (root->_g2NativeSliceStride ? (uint64_t)root->_g2NativeSliceStride
+                                      : (uint64_t)pitch * (uint64_t)ih)
+        : (uint64_t)pitch * (uint64_t)ih;
+    if (slice_stride == 0ull || slice_stride > (uint64_t)root->_g2NativeSize) return 0;
+    const uint64_t base = (uint64_t)slice * slice_stride;
+    const uint64_t row_off = (uint64_t)(y + h - 1u) * (uint64_t)pitch + (uint64_t)x * (uint64_t)bpp;
+    if (row_off > UINT64_MAX - (uint64_t)w * (uint64_t)bpp) return 0;
+    if (base > UINT64_MAX - row_off - (uint64_t)w * (uint64_t)bpp) return 0;
+    if (base + row_off + (uint64_t)w * (uint64_t)bpp > root->_g2NativeSize) return 0;
+    uint8_t *dst = (uint8_t *)nvmtl_vk_native_buf_host(root->_g2NativeBuf);
+    if (!dst) return 0;
+    for (uint32_t r = 0u; r < h; r++) {
+        memcpy(dst + base + (uint64_t)(y + r) * (uint64_t)pitch + (uint64_t)x * (uint64_t)bpp,
+               (const uint8_t *)bytes + (size_t)r * bytes_per_row, (size_t)w * (size_t)bpp);
+    }
+    nvmtl_vk_native_buf_mark_cpu_upload(root->_g2NativeBuf);
+    return 1;
+}
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
@@ -1860,6 +1904,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     } else {
         [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level);
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 1);
+        else if (bytes) (void)nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, _baseSlice, region, bytes, row);
     }
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
@@ -1892,6 +1937,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
     } else {
         [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level);
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 1);
+        else if (bytes && !vol) (void)nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, (uint32_t)slice + _baseSlice, region, bytes, row);
     }
 }
 // A view of a texture buffer is another texel-buffer view of the same bytes. Apple's GL asks for one whenever a buffer
@@ -3414,6 +3460,9 @@ static void nvmtl_g1_shadow_fill_surface(NVMTLTexture *t,
         if (root->_backBuf->_nativeBuf) {
             out->vmid_b_va = nvmtl_vk_native_buf_va(root->_backBuf->_nativeBuf) + (uint64_t)root->_backOff;
         }
+        /* Wave 17 integration (Item 269): linear 2D-array slice stride = row pitch * height. */
+        if (out->array_length > 1u)
+            out->slice_stride_bytes = (uint64_t)out->row_pitch_bytes * (uint64_t)out->height;
     } else if (root->_g2NativeBuf && root->_g2NativeSize > 0ull && root->_g2NativePitch > 0u) {
         /* Wave 16 W16-NM3: plain color/sampled texture with a coherent linear VMID-B backing (planner I-2).
          * Emit the same LINEAR_BUFFER descriptor as the buffer-backed path so the T# encoder samples it.
@@ -3423,6 +3472,11 @@ static void nvmtl_g1_shadow_fill_surface(NVMTLTexture *t,
         out->alloc_bytes = root->_g2NativeSize;
         out->vmid_b_va = nvmtl_vk_native_buf_va(root->_g2NativeBuf);
         out->vmid_a_va = 0ull;
+        /* Wave 17 integration (Item 269): linear 2D-array plane slice stride (pitch * height). */
+        if (out->array_length > 1u)
+            out->slice_stride_bytes = root->_g2NativeSliceStride
+                                          ? (uint64_t)root->_g2NativeSliceStride
+                                          : (uint64_t)root->_g2NativePitch * (uint64_t)out->height;
     } else {
         out->tiling = NVMTL_G1_TILING_OPTIMAL_TILED;
         const uint32_t bpp = nvmtl_g1_format_bpp(out->format);
@@ -4764,8 +4818,14 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvmtl_g1_sampler_desc gsd;
             nvmtl_g1_shadow_fill_sampler(ns, &gsd);
             nvmtl_g2_runtime_capture_set_frag_sampler(_g2Cap, (uint32_t)i, &gsd);
+            /* Wave 17 integration (Item 269): forward the Metal compare function (MTLCompareFunction raw 0..7;
+             * 0 = Never/disabled) into the G2 S# DEPTH_COMPARE_FUNC field. Without this compare samplers fail
+             * closed at S# encode. Only full-state (normalized) samplers carry a descriptor compare function. */
+            const uint32_t cmp = (ns->_s.full_state) ? (uint32_t)ns->_s.desc.compare_function : 0u;
+            nvmtl_g2_runtime_capture_set_frag_sampler_compare(_g2Cap, (uint32_t)i, cmp);
         } else {
             nvmtl_g2_runtime_capture_set_frag_sampler(_g2Cap, (uint32_t)i, NULL);
+            nvmtl_g2_runtime_capture_set_frag_sampler_compare(_g2Cap, (uint32_t)i, 0u);
         }
     }
 }
@@ -4881,11 +4941,22 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         }
         nvmtl_g1_surface_desc gsurf;
         nvmtl_g1_shadow_fill_surface(nt, 0u, 0u, 0, &gsurf);
-        /* Wave 16 W16-NM3: fail closed on mipmapped / arrayed / multisampled / non-2D sampled textures. */
-        if (!nvmtl_g2_sampled_texture_supported((uint32_t)[nt textureType], (uint32_t)[nt mipmapLevelCount],
-                                                (uint32_t)[nt arrayLength], (uint32_t)[nt sampleCount]))
+        /* Wave 16 W16-NM3 + Wave 17 integration (Item 269): sampled-texture admission. 1-mip 1x 2D stays
+         * default-on; linear 2D-array is admitted ONLY when the exact NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 (or
+         * NVMTL_AIR_COMPILER_TEX=1) opt-in is active, bounded to 2..NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS layers.
+         * Non-2D / mipmapped / arrayed / multisampled textures stay strictly fail-closed without the token. */
+        const int gfx_tex_ext = nvmtl_air_nir_gfx_tex_ext_enabled();
+        if (!nvmtl_g2_sampled_texture_supported_ex((uint32_t)[nt textureType],
+                                                   (uint32_t)[nt mipmapLevelCount],
+                                                   (uint32_t)[nt arrayLength],
+                                                   (uint32_t)[nt sampleCount],
+                                                   gfx_tex_ext))
             nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);
-        nvmtl_g2_runtime_capture_set_frag_texture(_g2Cap, (uint32_t)i, &gsurf);
+        /* Wave 17 integration: explicit-format T# forwarding (R16F/RG16F/R32F/R32UInt/R32SInt/BGR10A2/sRGB/
+         * RGBA32F and sampleable linear D32F/D16). Unsupported formats map to INVALID (0) and fall back to the
+         * legacy surface-format path; non-linear tiling fails closed inside the runtime T# encode. */
+        const uint32_t g2_fmt = (uint32_t)nvmtl_g2_runtime_tex_format_from_mtl((uint32_t)[nt pixelFormat]);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(_g2Cap, (uint32_t)i, &gsurf, g2_fmt);
         if (fRoot && fRoot->_backBuf && fRoot->_backBuf->_nativeBuf) {
             nvmtl_g2_runtime_capture_add_native_buf(_g2Cap,
                                                     fRoot->_backBuf->_nativeBuf,

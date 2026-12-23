@@ -191,7 +191,12 @@ extern "C" {
 
 /* Raw Metal MTLTextureType values used by the opt-in G2 depth/MSAA surface backing planner. */
 #define NVMTL_G2_MTL_TEX_TYPE_2D              2u
+#define NVMTL_G2_MTL_TEX_TYPE_2D_ARRAY        3u
 #define NVMTL_G2_MTL_TEX_TYPE_2D_MULTISAMPLE  4u
+/* Wave 17 integration (Item 269): bounded linear 2D-array VMID-B backing / sampled texture cap (layers). */
+#ifndef NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS
+#define NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS     8u
+#endif
 
 /* Maximum per-texture VMID-B backing bytes for opt-in G2 depth/MSAA surfaces (64 MiB). */
 #define NVMTL_G2_SURFACE_BACKING_MAX_BYTES    (64ull * 1024ull * 1024ull)
@@ -345,7 +350,11 @@ const char *nvmtl_g2_runtime_last_compile_error(void);
  * RGBA8Unorm_sRGB, BGRA8Unorm, BGRA8Unorm_sRGB, RGBA16Float, RGBA32Float) the planner returns an eligible
  * SW_LINEAR VMID-B plan: eligible=1, is_depth=0, has_stencil=0, align_bytes=256, sw_mode=0,
  * pitch_bytes=align(width*bpp, 256), primary_bytes=pitch_bytes*height, secondary_bytes=0, capped at 64 MiB.
- * 4x MSAA color (sample_count != 1), arrays, mip chains and 3D textures remain refused (returns 0). */
+ * Wave 17 integration (Item 269): for a 1-mip 1-sample linear 2D-array color texture
+ * (MTLTextureType2DArray, array_length 2..NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS) the planner returns an eligible
+ * SW_LINEAR VMID-B plan with pitch_bytes = align(width*bpp, 256), slice_stride_bytes = pitch_bytes*height
+ * (256B aligned), array_length = layers and primary_bytes = slice_stride_bytes*layers, capped at 64 MiB.
+ * Depth/stencil arrays, mip chains, MSAA and 3D textures remain refused (returns 0). */
 typedef struct {
     int      eligible;        /* 1 iff G2 native VMID-B backing should be allocated */
     int      is_depth;        /* 1 for D32F / split D32F_S8 depth/stencil, 0 for 1x linear color */
@@ -355,6 +364,8 @@ typedef struct {
     uint32_t pitch_bytes;     /* 256B-aligned linear row pitch for color; 0 for tiled DB */
     uint64_t primary_bytes;   /* Z plane or color plane size in bytes */
     uint64_t secondary_bytes; /* Separate S8 plane size in bytes (64 KiB aligned) for D32F_S8, else 0 */
+    uint32_t array_length;    /* 1 for 2D/depth; 2..8 for linear 2D-array color */
+    uint32_t slice_stride_bytes; /* pitch_bytes*height for 2D-array color; 0 for 2D/depth */
 } nvmtl_g2_surface_backing_plan;
 
 int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
@@ -630,6 +641,16 @@ void nvmtl_g2_runtime_capture_set_frag_texture_ex(nvmtl_g2_runtime_capture *cap,
                                                   uint32_t gfx_tex_format);
 /* Map a raw MTLPixelFormat value to nvmtl_gfx11_tex_format (returns NVMTL_GFX11_TEX_FMT_INVALID if unsupported). */
 nvmtl_gfx11_tex_format nvmtl_g2_runtime_tex_format_from_mtl(uint32_t mtl_pixel_format);
+/* Wave 17 integration (Item 269): validate an explicit slice_stride_bytes supplied for a 2D-array sampled
+ * texture against the canonical linear pitch * height that the GFX11 2D-array T# encoder derives. A zero
+ * stride means "derive" and is always accepted; a non-array texture ignores the field. */
+static inline int nvmtl_g2_tex_slice_stride_ok(uint32_t array_length, uint32_t row_pitch_bytes,
+                                               uint32_t height, uint64_t slice_stride_bytes)
+{
+    if (array_length <= 1u) return 1;
+    if (slice_stride_bytes == 0ull) return 1;
+    return slice_stride_bytes == (uint64_t)row_pitch_bytes * (uint64_t)height;
+}
 void nvmtl_g2_runtime_capture_set_frag_sampler(nvmtl_g2_runtime_capture *cap,
                                                uint32_t slot,
                                                const nvmtl_g1_sampler_desc *samp);

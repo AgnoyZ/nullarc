@@ -6610,6 +6610,25 @@ void nvmtl_vk_native_buf_touch(void *p)
     pthread_mutex_unlock(&g_native_buf_lock);
 }
 
+/* Wave 17 integration (Item 269): a CPU upload (replaceRegion:) wrote identical bytes into BOTH the RADV
+ * VkImage (via the existing upload path) and the VMID-B plane (host copy), so A and B are coherent again.
+ * For a G2 surface plane this only marks BOTH_CLEAN when the sticky desync latch is clear; a desynced plane
+ * stays fail-closed until an overwrite-aware recovery commits. */
+void nvmtl_vk_native_buf_mark_cpu_upload(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    pthread_mutex_lock(&g_native_buf_lock);
+    if (nb->is_g2_surface) {
+        if (!nb->desync) nvmtl_coh_mark_both_clean(&nb->coh);
+    } else if (nb->radv_map) {
+        memcpy(nb->radv_map, nb->host, nb->size);
+        nvmtl_coh_mark_both_clean(&nb->coh);
+    }
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+}
+
 void nvmtl_vk_native_buf_acquire_ex(void *p, int allow_overwrite, int *recovered);
 void nvmtl_vk_native_buf_g2_overwrite_commit(void *p);
 

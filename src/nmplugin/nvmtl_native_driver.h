@@ -225,6 +225,11 @@ uint64_t  nvmtl_vk_native_buf_size(void *nb);
 /* CPU may write the native copy (contents / didModifyRange / zero-fill): mark B authoritative. */
 void nvmtl_vk_native_buf_touch(void *nb);
 
+/* Wave 17 integration (Item 269): a CPU upload (replaceRegion:) wrote identical bytes into BOTH the RADV
+ * VkImage and the VMID-B plane, so A and B are coherent again without a RADV boundary. For a G2 surface plane
+ * with radv_map == NULL this clears a clean (BOTH_CLEAN) state only; a sticky desync latch is never cleared. */
+void nvmtl_vk_native_buf_mark_cpu_upload(void *nb);
+
 /* Coherence boundaries driven by the driver:
  *   acquire   wait for any RADV in-flight user, copy A -> B when needed, hold a native reference until release
  *   release   native submission retired (called on the runtime retirement thread before the user callback)
@@ -701,6 +706,31 @@ static inline int nvmtl_g2_sampled_texture_supported(uint32_t mtl_tex_type, uint
 {
     if (mtl_tex_type != 2u /* MTLTextureType2D */) return 0;
     if (mip_count > 1u || array_length > 1u || sample_count > 1u) return 0;
+    return 1;
+}
+
+/* Wave 17 integration (Item 269): bounded linear 2D-array sampled textures.
+ *
+ * The GFX11 2D-array T# (SQ_RSRC_IMG_2D_ARRAY, SW_LINEAR, canonical pitch = align(width*bpp, 256)) already
+ * exists; Wave 17 adds a matching linear VMID-B backing plan (slice_stride = pitch * height) and the
+ * NVMTLObjects.m explicit-format T# wiring. Admission stays strictly OPT-IN: an arrayed sampled texture is
+ * admitted ONLY when the caller passes allow_2d_array != 0 (derived from the loader's exact
+ * NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 / NVMTL_AIR_COMPILER_TEX=1 opt-in) and is bounded to 1 mip, 1 sample and
+ * 2..NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS layers. Non-array / mipmapped / multisampled / non-2D textures keep
+ * the exact legacy nvmtl_g2_sampled_texture_supported() verdict. */
+#ifndef NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS
+#define NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS 8u
+#endif
+
+static inline int nvmtl_g2_sampled_texture_supported_ex(uint32_t mtl_tex_type, uint32_t mip_count,
+                                                        uint32_t array_length, uint32_t sample_count,
+                                                        int allow_2d_array)
+{
+    if (nvmtl_g2_sampled_texture_supported(mtl_tex_type, mip_count, array_length, sample_count)) return 1;
+    if (!allow_2d_array) return 0;
+    if (mtl_tex_type != 3u /* MTLTextureType2DArray */) return 0;
+    if (mip_count > 1u || sample_count > 1u) return 0;
+    if (array_length < 2u || array_length > NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS) return 0;
     return 1;
 }
 
