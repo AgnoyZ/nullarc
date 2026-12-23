@@ -886,6 +886,35 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                                           int require_fence, int require_context_control,
                                           nvmtl_g2_validate_info_t *info_out);
 
+/* Wave 15 W15-NM1 (Item 262): strict same-CommandBuffer G2 multi-pass unified-IB validator.
+ * Splits the concatenated G2 pass IB at each PKT3_CONTEXT_CONTROL pass preamble and re-validates
+ * every pass segment through nvmtl_g2_validate_ib_ex() (1x-only CB_COLORi_ATTRIB.NUM_FRAGMENTS==0 /
+ * PA_SC_AA_CONFIG != 4x invariant on every pass, VRS/sample-loc reset, split PWS/fence RELEASE_MEM).
+ * Requires every pass to begin with PKT3_CONTEXT_CONTROL at offset 0 of its own segment (a color-clear
+ * prefix before a pass preamble is not a valid multi-pass pass), an inter-pass barrier (PWS ACQUIRE_MEM
+ * with GLV/GL1/GL2 invalidation + DB_DEPTH_CONTROL=0 cold reset after the pass's last draw) before each
+ * consecutive pass, exactly `expected_passes` passes, and the single separate 64-bit EOP fence (if
+ * expect_fence) only at the CB tail after the final draw. Returns NVMTL_G2_OK valid, NVMTL_G2_ERR_VALIDATE
+ * invalid with info_out->error_reason populated. */
+#define NVMTL_G2_MAX_MULTIPASS_PASSES 16u
+typedef struct {
+    uint32_t    pass_count;
+    uint32_t    draw_count;
+    uint32_t    interpass_barrier_count;
+    uint32_t    eop_fence_count;
+    uint32_t    pws_release_count;
+    uint32_t    pws_acquire_count;
+    uint32_t    vrs_reset_count;
+    uint32_t    db_reset_count;
+    uint32_t    tail_nop_count;
+    const char *error_reason;
+} nvmtl_g2_multipass_validate_info;
+
+nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
+                                                 uint32_t expected_passes,
+                                                 int expect_fence,
+                                                 nvmtl_g2_multipass_validate_info *info_out);
+
 /* Wave 14 W14-NM1: emit the GFX11 inter-pass barrier + cold-state isolation reset used between a
  * 4x MSAA main pass and its 1x resolve continuation pass (identical sequence to the multi-pass
  * coordinator: VGT_FLUSH + PWS CB/DB flush RELEASE_MEM + TCP/GL1/GL2/GLK/GLI invalidation ACQUIRE_MEM

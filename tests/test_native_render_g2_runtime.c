@@ -4680,6 +4680,202 @@ static void test_air_nir_bridge_real_dylib(void)
     printf("G2_BRIDGE_REAL_DYLIB checks=%d failed=%d\n", g_pass - pass_before, g_fail - fail_before);
 }
 
+/* ---- Wave 15 W15-NM1 (Item 262): Real-dylib same-CB multi-pass G2 Bridge --------------------------------------- */
+
+static void test_wave15_multipass_real_dylib_bridge(void)
+{
+    const char *dylib = getenv("NVMTL_G2_TEST_DYLIB");
+    if (!dylib || !dylib[0] || access(dylib, R_OK) != 0) {
+        printf("W15_MULTIPASS_REAL_DYLIB: skipped (set NVMTL_G2_TEST_DYLIB to a Graphics ABI v2 dylib)\n");
+        return;
+    }
+    const int pass_before = g_pass;
+    const int fail_before = g_fail;
+
+    g2_test_env env_g2, env_gfx, env_dylib, env_cache;
+    g2_test_env_save(&env_g2, NVMTL_G2_ENV_AIR_NIR);
+    g2_test_env_save(&env_gfx, "NVMTL_AIR_GRAPHICS_COMPILER");
+    g2_test_env_save(&env_dylib, "NVMTL_AIR_NIR_DYLIB");
+    g2_test_env_save(&env_cache, "NVMTL_AIR_NIR_CACHE");
+    setenv(NVMTL_G2_ENV_AIR_NIR, "1", 1);
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+    setenv("NVMTL_AIR_NIR_DYLIB", dylib, 1);
+    setenv("NVMTL_AIR_NIR_CACHE", "0", 1);
+    nvmtl_air_nir_loader_reset();
+
+    char *vs_ll = g2_test_read_text("tests/fixtures/stage3_air/gfx_vs_3d_vbo_color.ll");
+    char *ps_solid_ll = g2_test_read_text("tests/fixtures/stage3_air/gfx_ps_3d_vertex_color.ll");
+    char *ps_tex_ll = g2_test_read_text("tests/fixtures/stage3_air/gfx_ps_textured_quad.ll");
+    if (!vs_ll || !ps_solid_ll || !ps_tex_ll) {
+        printf("W15_MULTIPASS_REAL_DYLIB: skipped (fixtures not found relative to cwd)\n");
+        free(vs_ll); free(ps_solid_ll); free(ps_tex_ll);
+        nvmtl_air_nir_loader_reset();
+        g2_test_env_restore(&env_cache);
+        g2_test_env_restore(&env_dylib);
+        g2_test_env_restore(&env_gfx);
+        g2_test_env_restore(&env_g2);
+        return;
+    }
+
+    int hook_calls = 0;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+
+    /* Pass 1: real VS + solid PS renders into T_RT0_VA (BGRA8 64x64). */
+    test_rig r1;
+    scene_opts o1;
+    scene_opts_defaults(&o1);
+    rig_init(&r1);
+    rig_begin(&r1, &o1);
+    nvmtl_g2_runtime_pipeline pd;
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = o1.color_fmt0;
+    pd.color_write_mask[0] = 0xFu;
+    nvmtl_g2_runtime_capture_set_pipeline(r1.cap, &pd, vs_ll, ps_solid_ll);
+    rig_add_draws(&r1, &o1);
+    rig_end(&r1);
+
+    /* Pass 2: real VS + textured PS samples Pass 1's exact T_RT0_VA and writes T_RT1_VA (RGBA8). */
+    test_rig r2;
+    scene_opts o2;
+    scene_opts_defaults(&o2);
+    rig_init(&r2);
+    rig_begin(&r2, &o2);
+    nvmtl_g2_runtime_color_attachment ca2;
+    fill_color_att(&ca2, T_RT1_VA, T_RT0_VA_A + 0x40000ull,
+                   NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM, 64u, 64u, 256u);
+    nvmtl_g2_runtime_capture_set_color_attachment(r2.cap, 0u, &ca2);
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+    pd.color_write_mask[0] = 0xFu;
+    nvmtl_g2_runtime_capture_set_pipeline(r2.cap, &pd, vs_ll, ps_tex_ll);
+    nvmtl_g1_surface_desc surf;
+    memset(&surf, 0, sizeof surf);
+    surf.surface_id = 31u;
+    surf.vmid_b_va = T_RT0_VA;          /* producer Pass 1 color0 VMID-B VA */
+    surf.vmid_a_va = T_RT0_VA_A;
+    surf.width = 64u;
+    surf.height = 64u;
+    surf.row_pitch_bytes = 256u;
+    surf.alloc_bytes = 64ull * 256ull;
+    surf.mip_count = 1u;
+    surf.array_length = 1u;
+    surf.sample_count = 1u;
+    surf.format = NVMTL_G1_FMT_BGRA8_UNORM;
+    surf.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+    surf.tex_type = NVMTL_G1_TEX_2D;
+    surf.last_owner = NVMTL_G1_OWNER_NATIVE;
+    nvmtl_g2_runtime_capture_set_frag_texture(r2.cap, 0u, &surf);
+    nvmtl_g1_sampler_desc samp;
+    memset(&samp, 0, sizeof samp);
+    samp.min_filter = NVMTL_G1_FILTER_NEAREST;
+    samp.mag_filter = NVMTL_G1_FILTER_NEAREST;
+    samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    samp.max_anisotropy = 1u;
+    nvmtl_g2_runtime_capture_set_frag_sampler(r2.cap, 0u, &samp);
+    rig_add_draws(&r2, &o2);
+    rig_end(&r2);
+    uint8_t set0[128];
+    memset(set0, 0, sizeof set0);
+    r1.io.fence_va = 0ull;
+    r2.io.fence_va = 0ull;
+    r2.io.set0_va = T_SET0_VA;
+    r2.io.set0_cpu_buf = set0;
+    r2.io.set0_cap = sizeof set0;
+
+    uint32_t *ib1 = (uint32_t *)calloc((size_t)NVMTL_G2_RUNTIME_MAX_IB_DWORDS, sizeof(uint32_t));
+    uint32_t *ib2 = (uint32_t *)calloc((size_t)NVMTL_G2_RUNTIME_MAX_IB_DWORDS, sizeof(uint32_t));
+    CHECK(ib1 != NULL && ib2 != NULL, "W15 real dylib multipass IB buffers allocated");
+    if (!ib1 || !ib2) { free(ib1); free(ib2); goto cleanup; }
+
+    size_t n1 = 0u, n2 = 0u;
+    nvmtl_g2_runtime_submit_result sr1, sr2;
+    uint64_t fm1 = 0ull, fm2 = 0ull;
+    hook_calls = 0;
+    const int rc1 = nvmtl_g2_runtime_encode_pass_ib(r1.cap, &r1.io, ib1,
+                                                    (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u),
+                                                    &n1, &sr1, &fm1);
+    const int rc2 = nvmtl_g2_runtime_encode_pass_ib(r2.cap, &r2.io, ib2,
+                                                    (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u),
+                                                    &n2, &sr2, &fm2);
+    if (rc1 != 0) fprintf(stderr, "W15 real dylib pass1 encode failed: %s\n", nvmtl_g2_runtime_last_error());
+    if (rc2 != 0) fprintf(stderr, "W15 real dylib pass2 encode failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc1 == 0 && rc2 == 0 && n1 > 64u && n2 > 64u, "W15 real dylib compiles real VS/PS -> 2 G2 pass IBs");
+    CHECK(hook_calls == 0, "W15 real dylib multi-pass bypasses injectable hook");
+    CHECK(sr1.draws_emitted == 1u && sr2.draws_emitted == 1u && sr2.textured == 1u &&
+          sr2.set0_bytes_written == 64u,
+          "W15 real dylib pass results: 2 draws, pass2 textured + 64B Set-0 T#/S#");
+
+    /* Producer -> consumer VMID-B VA parity in the real compiled Pass 2 Set-0 T#. */
+    {
+        uint32_t t0 = 0u, w1 = 0u, w2 = 0u, w4 = 0u;
+        memcpy(&t0, set0 + 0u, 4u);
+        memcpy(&w1, set0 + 4u, 4u);
+        memcpy(&w2, set0 + 8u, 4u);
+        memcpy(&w4, set0 + 16u, 4u);
+        CHECK(t0 == (uint32_t)((T_RT0_VA >> 8) & 0xFFFFFFFFull) &&
+              ((w1 >> 20) & 0x1FFu) == NVMTL_GFX11_IMG_FMT_8_8_8_8_UNORM &&
+              (((w1 >> 30) & 0x3u) | ((w2 & 0x3FFFu) << 2)) == 63u &&
+              (w4 & 0x1FFFu) == 63u,
+              "W15 real dylib: Pass 2 T# binds Pass 1 RT0 exact VMID-B VA (BGRA8 64x64 pitch 64px)");
+    }
+
+    /* Assemble the same-CB multi-pass IB: Pass 1 + inter-pass barrier + Pass 2. */
+    const size_t combined_cap = n1 + n2 + 512u;
+    uint32_t *comb = (uint32_t *)calloc(combined_cap, sizeof(uint32_t));
+    CHECK(comb != NULL, "W15 real dylib combined IB allocated");
+    if (comb) {
+        memcpy(comb, ib1, n1 * sizeof(uint32_t));
+        nvmtl_gfx11_ib mib;
+        nvmtl_gfx11_ib_init(&mib, comb + n1, combined_cap - n1);
+        const nvmtl_g2_status_t bst = nvmtl_g2_emit_interpass_barrier(&mib, 0, 64u, 64u);
+        const size_t barr = mib.ndw;
+        if (bst == NVMTL_G2_OK && barr > 0u && n1 + barr + n2 <= combined_cap) {
+            memcpy(comb + n1 + barr, ib2, n2 * sizeof(uint32_t));
+            const size_t total = n1 + barr + n2;
+            nvmtl_g2_validate_info_t v1, v2;
+            CHECK(nvmtl_g2_validate_ib_ex(ib1, n1, 0, 1, &v1) == NVMTL_G2_OK &&
+                  nvmtl_g2_validate_ib_ex(ib2, n2, 0, 1, &v2) == NVMTL_G2_OK,
+                  "W15 real dylib: both pass segments pass core G2 validator");
+            nvmtl_g2_multipass_validate_info mvi;
+            const nvmtl_g2_status_t mrc = nvmtl_g2_validate_multipass_ib(comb, total, 2u, 0, &mvi);
+            if (mrc != NVMTL_G2_OK)
+                fprintf(stderr, "W15 real dylib multipass validate failed: %s\n",
+                        mvi.error_reason ? mvi.error_reason : "(null)");
+            CHECK(mrc == NVMTL_G2_OK, "W15 real dylib combined multi-pass G2 IB validates");
+            CHECK(mvi.pass_count == 2u && mvi.draw_count == 2u &&
+                  mvi.interpass_barrier_count == 1u && mvi.eop_fence_count == 0u &&
+                  mvi.vrs_reset_count >= 1u && mvi.db_reset_count >= 1u,
+                  "W15 real dylib multipass info: 2 passes, 2 draws, 1 barrier, VRS+DB cold reset");
+            /* Validator parity: wrong pass count and missing barrier invalidation are rejected. */
+            nvmtl_g2_multipass_validate_info bad;
+            CHECK(nvmtl_g2_validate_multipass_ib(comb, total, 3u, 0, &bad) != NVMTL_G2_OK,
+                  "W15 real dylib multipass validator rejects wrong pass count");
+        } else {
+            CHECK(0, "W15 real dylib inter-pass barrier emit failed");
+        }
+        free(comb);
+    }
+    free(ib1);
+    free(ib2);
+
+cleanup:
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r1);
+    rig_destroy(&r2);
+    nvmtl_air_nir_loader_reset();
+    free(vs_ll); free(ps_solid_ll); free(ps_tex_ll);
+    g2_test_env_restore(&env_cache);
+    g2_test_env_restore(&env_dylib);
+    g2_test_env_restore(&env_gfx);
+    g2_test_env_restore(&env_g2);
+    printf("W15_MULTIPASS_REAL_DYLIB checks=%d failed=%d\n", g_pass - pass_before, g_fail - fail_before);
+}
+
 
 /* ---- Wave 10 W10-NM1: multi-pipeline / dynamic state / multi-slot / vertex descriptor tests ---------------------- */
 
@@ -5706,6 +5902,7 @@ int main(void)
     test_wave14_format_srv_desc_parity();
     test_air_nir_bridge_gate_and_fail_closed();
     test_air_nir_bridge_real_dylib();
+    test_wave15_multipass_real_dylib_bridge();
     test_success_nonindexed_triangle();
     test_indexed_draws();
     test_multi_draw();

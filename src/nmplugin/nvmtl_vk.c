@@ -13262,6 +13262,22 @@ nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_multipass_shadow_diff_start
                                                                                 size_t initial_ref_bytes)
 {
     if (!nvmtl_g1_shadow_diff_enabled() || !cb) return NULL;
+    /* Wave 15 W15-NM1: exact shadow-diff semantics for same-CB multi-pass captures.
+     *
+     * Shadow-diff runs the native sequence against an isolated shadow BO and pixel-compares it with
+     * the RADV-authoritative result. For a single render pass the final color0 is the only native
+     * write surface, so redirecting it to the shadow BO leaves the RADV target untouched.
+     *
+     * For a same-CB multi-pass sequence (>= 2 passes) the intermediate passes write their RTTs and
+     * depths directly into native VMID-B buffers that RADV also owns; native execution would race
+     * with the RADV recording and corrupt the producer->consumer intermediate pixels. Shadow-diff
+     * therefore fails the whole CB closed to RADV (zero native submission, zero shadow BO allocation)
+     * and records a structured skip reason. Multi-pass RTT correctness is validated by the offline
+     * VA/T# parity + inter-pass barrier audit and by exact probe pixel checks, not shadow-diff. */
+    if (nvmtl_mp_cb_capture_pass_count(cb) != 1u) {
+        nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED);
+        return NULL;
+    }
     int is_g2 = 0;
     uint32_t w = 0u, h = 0u, pitch = 0u, fmt_raw = 0u, load_act = 0u;
     uint64_t orig_va = 0ull;
