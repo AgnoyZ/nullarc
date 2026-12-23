@@ -10,9 +10,22 @@
 // tables the context already reserved (prepare() did that, with no lock held). So the walk cannot block and
 // cannot fail for want of memory under gpuLock, and its frame is a few locals whatever the depth.
 #include "phx_vm.h"
+#include "../mm/wired_budget.h"
 
 namespace phx {
 namespace vm {
+
+// Item 268 refusal accounting: a page-table budget refusal (range/table cap, walk out of reserved tables) is
+// Refusal::Pt; a chunk allocation/mapping failure inside ensureTables() is Refusal::Alloc (the kernel had no
+// memory for the page-table chunk, consistent with BoTable's "kernel allocation" -> Alloc).
+namespace {
+inline void notePt(mm::WiredBudget *b, const char *why, uint64_t bytes) {
+    if (b) b->refused(mm::Refusal::Pt, why, bytes);
+}
+inline void noteAlloc(mm::WiredBudget *b, const char *why, uint64_t bytes) {
+    if (b) b->refused(mm::Refusal::Alloc, why, bytes);
+}
+} // namespace
 
 // ---- shared-state discipline (RC4) ------------------------------------------------------------------------------
 // walk() runs under gpuLock and is the only writer of `used`; prepare()/prepareRange() run with NO lock held
@@ -39,7 +52,10 @@ Status Space::prepare(uint32_t pages) {
     // Worst case each of the `pages` pages needs its own leaf table and three new directories: 4 tables a page.
     // Reserving that is what lets the walk never allocate. (A sparse client touches a fraction of it.)
     const uint64_t want = 1ull + 4ull * pages;
-    if (want > kMaxTables) return Status::NoResources;
+    if (want > kMaxTables) {
+        notePt(budget, "page-table budget", static_cast<uint64_t>(pages) * kPageBytes);
+        return Status::NoResources;
+    }
     if (__atomic_load_n(&reserved, __ATOMIC_ACQUIRE) >= want) return Status::Ok;   // the steady state: one compare
     return ensureTables(static_cast<uint32_t>(want)) ? Status::Ok : Status::NoMemory;
 }
@@ -65,16 +81,19 @@ Status Space::prepareRange(uint64_t va, uint64_t bytes, uint32_t usedNow) {
         need++;                              // this window's leaf table
         // Stop as soon as the table budget is exceeded: a huge page-aligned range would otherwise walk every
         // 2 MiB window (up to 134M iterations) before the check below rejects it.
-        if (need > kMaxTables) return Status::NoResources;
+        if (need > kMaxTables) { notePt(budget, "page-table budget", bytes); return Status::NoResources; }
         cur = (cur & ~((1ull << 21) - 1)) + (1ull << 21);
     }
-    if (need > kMaxTables) return Status::NoResources;
+    if (need > kMaxTables) { notePt(budget, "page-table budget", bytes); return Status::NoResources; }
     // The walk allocates at `used`, so the reservation must cover the tables already handed out plus this
-    // range's own. It may reuse directories and leaf tables this context already has, so used + need can exceed
-    // kMaxTables for a perfectly valid map into existing tables: clamp the reservation to the hard cap instead of
-    // refusing here. A walk that really needs a new table past kMaxTables still answers NoResources in walk().
-    uint64_t want = static_cast<uint64_t>(usedNow) + need;
-    if (want > kMaxTables) want = kMaxTables;
+    // range's own. Item 268: do NOT silently clamp the reservation to kMaxTables here. When usedNow + need exceeds
+    // the hard cap, refuse cleanly with NoResources and count Refusal::Pt rather than returning Ok and failing
+    // later inside walk() (where the same refusal used to be invisible). The walk stays allocation-free.
+    if (usedNow > kMaxTables || need > static_cast<uint64_t>(kMaxTables) - usedNow) {
+        notePt(budget, "page-table budget", bytes);
+        return Status::NoResources;
+    }
+    const uint64_t want = static_cast<uint64_t>(usedNow) + need;
     if (__atomic_load_n(&reserved, __ATOMIC_ACQUIRE) >= want) return Status::Ok;
     return ensureTables(static_cast<uint32_t>(want)) ? Status::Ok : Status::NoMemory;
 }
@@ -87,14 +106,22 @@ uint32_t Space::capacityPages() const {
 // The live ptTablePhys(), for a whole range of tables: allocates, zeroes and flushes the chunks that hold
 // tables [0, upto). A chunk already present is kept. NO mutex held: phx_os_mem_alloc may sleep.
 bool Space::ensureTables(uint32_t upto) {
+    if (upto > kMaxTables) upto = kMaxTables;
     const uint32_t chunksNeeded = (upto + kPtChunkPages - 1) / kPtChunkPages;
     for (uint32_t k = 0; k < chunksNeeded; k++) {
         if (__atomic_load_n(&chunk[k], __ATOMIC_ACQUIRE)) continue;
         phx_os_mem *m = nullptr;
         // inTaskWithPhysicalMask(kernel_task, PhysicallyContiguous, 64 KiB, kPtAddrMask), as the live code
-        if (phx_os_mem_alloc(os, PHX_OS_MEM_CONTIG, kPtChunkBytes, kPageBytes, &m) != 0 || !m) return false;
+        if (phx_os_mem_alloc(os, PHX_OS_MEM_CONTIG, kPtChunkBytes, kPageBytes, &m) != 0 || !m) {
+            noteAlloc(budget, "page-table chunk allocation", kPtChunkBytes);
+            return false;
+        }
         struct phx_os_mem_info info;
-        if (phx_os_mem_info(os, m, 0, &info) != 0 || !info.kva) { phx_os_mem_free(os, m); return false; }
+        if (phx_os_mem_info(os, m, 0, &info) != 0 || !info.kva) {
+            phx_os_mem_free(os, m);
+            noteAlloc(budget, "page-table chunk map", kPtChunkBytes);
+            return false;
+        }
         uint8_t *p = static_cast<uint8_t *>(info.kva);
         for (uint32_t o = 0; o < kPtChunkBytes; o += 64)
             for (uint32_t q = 0; q < 64; q += 8) reinterpret_cast<uint64_t *>(p + o + q)[0] = 0;
@@ -204,7 +231,11 @@ Status Space::mapEncoded(uint64_t va, uint64_t off, uint64_t bytes, EncodePage e
         uint64_t *pte = walk(va + p, true);
         // NULL only when the reserved tables ran out: the walk itself never allocates, so this is the caller's
         // prepare() having been too small (NoResources), never a memory failure at this point.
-        if (!pte) { r = Status::NoResources; break; }
+        if (!pte) {
+            notePt(budget, "page tables", bytes);
+            r = Status::NoResources;
+            break;
+        }
         *pte = leaf;
         phx_os_cache_maint(os, PHX_OS_CACHE_FLUSH_LINE, pte, sizeof(uint64_t));
     }

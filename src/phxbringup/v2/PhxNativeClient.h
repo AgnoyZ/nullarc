@@ -77,6 +77,7 @@ private:
     IOReturn doDbgAdoptQueue(IOExternalMethodArguments *a);
     IOReturn doDbgClaim(IOExternalMethodArguments *a);
     IOReturn doDbgFault(IOExternalMethodArguments *a);
+    IOReturn doDbgLogRing(IOExternalMethodArguments *a);   // selector 114 op 1 (Item 268)
 
     bool     debugAllowed() const;
     bool     ensureVmid();

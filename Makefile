@@ -2291,9 +2291,10 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
                    test_item74_uma_bo_stress test_item74_gpuvm_isolation test_item74_hang_recovery \
                    test_mes11_bootstrap test_fw_stage_bootstrap test_phase2_integration \
                    test_sysctl_oid_capacity test_smu13_throttler_diag \
-                   test_gfx11_reset test_softreset_liveness test_bo_table_spill
+                   test_gfx11_reset test_softreset_liveness test_bo_table_spill \
+                   test_log_ring test_pt_refusal_accounting
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
-                   tsan_gpuvm_prepare tsan_vcn_churn
+                   tsan_gpuvm_prepare tsan_vcn_churn tsan_log_ring
 
 # G6: the pinned driver's doBoCreate / doBoFree / doGemVa, sliced verbatim from the UMA-STAGED source (what the
 # live kext runs, made by tools/build34_uma_stage.py from the pinned file), for test_pinned_parity.
