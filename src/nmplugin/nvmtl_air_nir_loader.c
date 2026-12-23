@@ -1467,6 +1467,357 @@ static int air_parse_bindings(const char *ll, int allow_tex, int allow_argbuf, i
     return 1;
 }
 
+/* ---- Wave 15B (Item 264): Graphics AIR metadata binding-map parser ------------------------------------------------
+ *
+ * Mirrors the front end's !air.vertex / !air.fragment argument walk:
+ *   - the argument list is the entry node's second child metadata list (child 0 holds graphics output descriptors);
+ *   - arguments are ordered by the leading i32 argument index on each node (same order the compiler emits USER_DATA
+ *     and Set-0 table slots in);
+ *   - `air.buffer` / `air.indirect_buffer` / `air.indirect_constant` with address_space != 3 occupy a dense buffer
+ *     slot; `air.texture` (non-array_ref) and `air.sampler` occupy a dense texture/sampler table slot in argument
+ *     order unless marked `air.arg_unused`; threadgroup buffers and array_ref textures are handled exactly as the
+ *     front end does (threadgroup skipped; array_ref lowered as a 64-bit buffer BDA).
+ * The Metal binding index is the first i32 after air.location_index (falling back to the argument index for
+ * texture/sampler, or sequential order for buffers, matching the front end). Any malformed metadata, out-of-range
+ * or duplicate Metal binding index, or count disagreement with the compiled result fails closed. */
+
+#define NVMTL_AIR_GFX_PARSE_MAX_ARGS  256u
+#define NVMTL_AIR_GFX_ELEM_BUFFER     1u
+#define NVMTL_AIR_GFX_ELEM_TEXTURE    2u
+#define NVMTL_AIR_GFX_ELEM_SAMPLER    3u
+
+typedef struct {
+    int      idx;
+    int      loc;
+    int      has_loc;
+    uint32_t kind;
+    uint32_t access_write;
+} air_gfx_elem;
+
+/* Return the metadata node text after '=' with leading whitespace skipped. `line` is the full "!N = ..." line. */
+static const char *air_meta_body(const char *line, size_t len, size_t *body_len)
+{
+    const char *eq = memchr(line, '=', len);
+    if (!eq) return NULL;
+    const char *p = eq + 1;
+    const char *end = line + len;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (body_len) *body_len = (size_t)(end - p);
+    return p;
+}
+
+/* Parse the leading `!{i32 <idx>, ...` argument-index prefix. Returns 1 and sets *idx plus the remaining body. */
+static int air_gfx_arg_index(const char *body, size_t len, int *idx)
+{
+    const char *p = body;
+    const char *end = body + len;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p + 3 > end || memcmp(p, "!{", 2) != 0) return 0;
+    p += 2;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p + 4 > end || memcmp(p, "i32 ", 4) != 0) return 0;
+    p += 4;
+    int neg = 0, any = 0;
+    long v = 0;
+    if (p < end && *p == '-') { neg = 1; p++; }
+    while (p < end && *p >= '0' && *p <= '9') {
+        any = 1;
+        if (v < 1000000L) v = v * 10 + (*p - '0');
+        p++;
+    }
+    if (!any) return 0;
+    if (p < end && *p != ',' && *p != ' ' && *p != '\t' && *p != '}') return 0;
+    *idx = (int)(neg ? -v : v);
+    return 1;
+}
+
+static int air_gfx_elem_cmp(const void *a, const void *b)
+{
+    const air_gfx_elem *x = (const air_gfx_elem *)a;
+    const air_gfx_elem *y = (const air_gfx_elem *)b;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
+                                          uint32_t expected_n_buffers,
+                                          uint32_t expected_n_textures,
+                                          uint32_t expected_n_samplers,
+                                          nvmtl_air_nir_gfx_binding_map *out,
+                                          char *err, size_t err_len)
+{
+    if (err && err_len) err[0] = 0;
+    if (out) memset(out, 0, sizeof *out);
+    if (!ll || !out ||
+        (stage != NULLARC_AIR_NIR_STAGE_VERTEX && stage != NULLARC_AIR_NIR_STAGE_FRAGMENT)) {
+        set_err(err, err_len, "invalid graphics binding-map parse arguments");
+        return 0;
+    }
+    if (expected_n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS ||
+        expected_n_textures > NVMTL_AIR_NIR_MAX_TEX_SLOTS ||
+        expected_n_samplers > NVMTL_AIR_NIR_MAX_TEX_SLOTS ||
+        expected_n_textures + expected_n_samplers > NVMTL_AIR_NIR_MAX_TEX_SLOTS) {
+        set_err(err, err_len, "compiled graphics binding counts exceed the AIR ABI limits");
+        return 0;
+    }
+
+    const char *key = (stage == NULLARC_AIR_NIR_STAGE_VERTEX) ? "!air.vertex" : "!air.fragment";
+    size_t klen = 0;
+    const char *kl = air_find_meta_line(ll, key, &klen);
+    if (!kl) {
+        set_err(err, err_len, "graphics AIR metadata for the shader stage is missing");
+        return 0;
+    }
+    size_t kbody_len = 0;
+    const char *kbody = air_meta_body(kl, klen, &kbody_len);
+    if (!kbody) {
+        set_err(err, err_len, "graphics AIR stage metadata has no value");
+        return 0;
+    }
+    const char *kp = kbody;
+    char entry_id[48];
+    if (!air_next_ref(&kp, kbody + kbody_len, entry_id, sizeof entry_id)) {
+        set_err(err, err_len, "graphics AIR stage metadata does not reference an entry node");
+        return 0;
+    }
+    size_t elen = 0;
+    const char *ent_line = air_find_meta_line(ll, entry_id, &elen);
+    if (!ent_line) {
+        set_err(err, err_len, "graphics AIR entry metadata node is missing");
+        return 0;
+    }
+    size_t ebody_len = 0;
+    const char *ebody = air_meta_body(ent_line, elen, &ebody_len);
+    if (!ebody) {
+        set_err(err, err_len, "graphics AIR entry metadata node has no value");
+        return 0;
+    }
+
+    /* The input/argument list is the first child node after the output list whose metadata starts with `!{!`. */
+    const char *ep = ebody;
+    const char *eend = ebody + ebody_len;
+    unsigned child_idx = 0;
+    int found_args = 0;
+    const char *args_body = NULL;
+    size_t args_len = 0;
+    char ref[48];
+    while (air_next_ref(&ep, eend, ref, sizeof ref)) {
+        const unsigned cur = child_idx++;
+        if (cur == 0u) continue;   /* child 0 is the graphics output descriptor list */
+        size_t nlen = 0;
+        const char *nline = air_find_meta_line(ll, ref, &nlen);
+        if (!nline) continue;
+        size_t nblen = 0;
+        const char *nbody = air_meta_body(nline, nlen, &nblen);
+        if (!nbody || nblen < 3u || nbody[0] != '!' || nbody[1] != '{' || nbody[2] != '!') continue;
+        args_body = nbody;
+        args_len = nblen;
+        found_args = 1;
+        break;
+    }
+
+    air_gfx_elem elems[NVMTL_AIR_GFX_PARSE_MAX_ARGS];
+    uint8_t seen_idx[NVMTL_AIR_GFX_PARSE_MAX_ARGS];
+    memset(elems, 0, sizeof elems);
+    memset(seen_idx, 0, sizeof seen_idx);
+    uint32_t n_elems = 0u;
+    uint32_t n_buf = 0u, n_tex = 0u, n_samp = 0u;
+
+    if (found_args) {
+        const char *ap = args_body;
+        const char *aend = args_body + args_len;
+        char aid[48];
+        while (air_next_ref(&ap, aend, aid, sizeof aid)) {
+            size_t alen = 0;
+            const char *aline = air_find_meta_line(ll, aid, &alen);
+            if (!aline) {
+                set_err(err, err_len, "graphics AIR argument metadata node is missing");
+                return 0;
+            }
+            size_t ablen = 0;
+            const char *abody = air_meta_body(aline, alen, &ablen);
+            int aidx = -1;
+            if (!abody || !air_gfx_arg_index(abody, ablen, &aidx) || aidx < 0 ||
+                (uint32_t)aidx >= NVMTL_AIR_GFX_PARSE_MAX_ARGS) {
+                set_err(err, err_len, "graphics AIR argument metadata is malformed");
+                return 0;
+            }
+            if (seen_idx[aidx]) {
+                set_err(err, err_len, "graphics AIR argument metadata repeats an argument index");
+                return 0;
+            }
+            seen_idx[aidx] = 1u;
+
+            const int is_unused = air_has_token(abody, ablen, "air.arg_unused");
+            const int is_imageblock = air_has_token(abody, ablen, "air.imageblock");
+            const int is_tex = air_has_token(abody, ablen, "air.texture");
+            const int is_samp = air_has_token(abody, ablen, "air.sampler");
+            const int is_indirect_buf = air_has_token(abody, ablen, "air.indirect_buffer") ||
+                                        air_has_token(abody, ablen, "air.indirect_constant");
+            const int is_buf = air_has_token(abody, ablen, "air.buffer") || is_indirect_buf;
+            if (is_imageblock) {
+                if (!is_unused) {
+                    set_err(err, err_len, "graphics AIR argument buffer imageblock is unsupported");
+                    return 0;
+                }
+                continue;
+            }
+            if (is_tex || is_samp) {
+                if (is_unused) continue;   /* unused texture/sampler has no table slot */
+                int is_tex_or_samp_buf = 0;
+                if (is_tex && air_mem_find(abody, ablen, "array_ref")) {
+                    const int ok2d = air_mem_find(abody, ablen, "array_ref<texture2d<") != NULL;
+                    const int ok2da = air_mem_find(abody, ablen, "array_ref<texture2d_array<") != NULL;
+                    if (!(ok2d || ok2da)) {
+                        set_err(err, err_len, "graphics AIR array_ref texture shape is unsupported");
+                        return 0;
+                    }
+                    is_tex_or_samp_buf = 1;   /* front end lowers array_ref as a 64-bit buffer BDA */
+                }
+                if (is_tex_or_samp_buf) {
+                    int loc = -1;
+                    const int lr = air_meta_get_i32(abody, ablen, "air.location_index", &loc);
+                    if (lr < 0) {
+                        set_err(err, err_len, "graphics AIR buffer location_index is malformed");
+                        return 0;
+                    }
+                    if (n_elems >= NVMTL_AIR_GFX_PARSE_MAX_ARGS) {
+                        set_err(err, err_len, "graphics AIR declares too many arguments");
+                        return 0;
+                    }
+                    elems[n_elems].idx = aidx;
+                    elems[n_elems].kind = NVMTL_AIR_GFX_ELEM_BUFFER;
+                    elems[n_elems].loc = loc;
+                    elems[n_elems].has_loc = (lr == 1) ? 1 : 0;
+                    elems[n_elems].access_write = 0u;
+                    n_elems++;
+                    n_buf++;
+                    continue;
+                }
+                int loc = -1;
+                const int lr = air_meta_get_i32(abody, ablen, "air.location_index", &loc);
+                if (lr < 0) {
+                    set_err(err, err_len, "graphics AIR texture/sampler location_index is malformed");
+                    return 0;
+                }
+                if (n_elems >= NVMTL_AIR_GFX_PARSE_MAX_ARGS) {
+                    set_err(err, err_len, "graphics AIR declares too many arguments");
+                    return 0;
+                }
+                elems[n_elems].idx = aidx;
+                elems[n_elems].kind = is_tex ? NVMTL_AIR_GFX_ELEM_TEXTURE : NVMTL_AIR_GFX_ELEM_SAMPLER;
+                elems[n_elems].loc = (lr == 1) ? loc : aidx;
+                elems[n_elems].has_loc = 1;
+                elems[n_elems].access_write =
+                    (is_tex && (air_has_token(abody, ablen, "air.write") ||
+                                air_has_token(abody, ablen, "air.read_write"))) ? 1u : 0u;
+                n_elems++;
+                if (is_tex) n_tex++; else n_samp++;
+                continue;
+            }
+            if (is_buf) {
+                int as = 0;
+                const int ar = air_meta_get_i32(abody, ablen, "air.address_space", &as);
+                if (ar < 0) {
+                    set_err(err, err_len, "graphics AIR buffer address_space is malformed");
+                    return 0;
+                }
+                if (ar == 1 && as == 3) continue;   /* threadgroup buffer: LDS slice, not a USER_DATA slot */
+                int loc = -1;
+                const int lr = air_meta_get_i32(abody, ablen, "air.location_index", &loc);
+                if (lr < 0) {
+                    set_err(err, err_len, "graphics AIR buffer location_index is malformed");
+                    return 0;
+                }
+                if (n_elems >= NVMTL_AIR_GFX_PARSE_MAX_ARGS) {
+                    set_err(err, err_len, "graphics AIR declares too many arguments");
+                    return 0;
+                }
+                elems[n_elems].idx = aidx;
+                elems[n_elems].kind = NVMTL_AIR_GFX_ELEM_BUFFER;
+                elems[n_elems].loc = loc;
+                elems[n_elems].has_loc = (lr == 1) ? 1 : 0;
+                elems[n_elems].access_write = 0u;
+                n_elems++;
+                n_buf++;
+            }
+        }
+        if (n_elems > 1u) qsort(elems, n_elems, sizeof elems[0], air_gfx_elem_cmp);
+    }
+
+    if (n_buf != expected_n_buffers || n_tex != expected_n_textures || n_samp != expected_n_samplers) {
+        set_err(err, err_len, "graphics AIR binding metadata disagrees with the compiled layout counts");
+        return 0;
+    }
+
+    /* Buffers: dense compiler slots in ascending argument order; Metal indices must be unique and in range. */
+    uint64_t seen_buf_metal = 0ull;
+    uint32_t bslot = 0u;
+    int next_loc = 0;
+    for (uint32_t i = 0u; i < n_elems; i++) {
+        if (elems[i].kind != NVMTL_AIR_GFX_ELEM_BUFFER) continue;
+        int loc = elems[i].has_loc ? elems[i].loc : next_loc;
+        if (loc < 0 || (uint32_t)loc >= NULLARC_AIR_NIR_MAX_BUFFERS) {
+            set_err(err, err_len, "graphics AIR buffer [[buffer(N)]] index is out of range");
+            return 0;
+        }
+        if ((seen_buf_metal & (1ull << (uint32_t)loc)) != 0ull) {
+            set_err(err, err_len, "graphics AIR declares a duplicate buffer [[buffer(N)]] index");
+            return 0;
+        }
+        seen_buf_metal |= (1ull << (uint32_t)loc);
+        next_loc = loc + 1;
+        if (bslot >= NULLARC_AIR_NIR_MAX_BUFFERS) {
+            set_err(err, err_len, "graphics AIR declares too many buffer bindings");
+            return 0;
+        }
+        out->buffer_binding[bslot++] = (uint32_t)loc;
+    }
+
+    /* Textures/samplers: Set-0 table slots follow argument order (front-end `load_named_arg` slot numbering). */
+    uint32_t seen_tex_metal = 0u, seen_samp_metal = 0u;
+    uint32_t tslot = 0u;
+    for (uint32_t i = 0u; i < n_elems; i++) {
+        if (elems[i].kind != NVMTL_AIR_GFX_ELEM_TEXTURE && elems[i].kind != NVMTL_AIR_GFX_ELEM_SAMPLER)
+            continue;
+        int loc = elems[i].loc;
+        if (loc < 0 || (uint32_t)loc >= NVMTL_AIR_NIR_MAX_TEX_SLOTS) {
+            set_err(err, err_len, "graphics AIR texture/sampler binding index is out of range");
+            return 0;
+        }
+        const uint32_t bit = 1u << (uint32_t)loc;
+        if (elems[i].kind == NVMTL_AIR_GFX_ELEM_TEXTURE) {
+            if ((seen_tex_metal & bit) != 0u) {
+                set_err(err, err_len, "graphics AIR declares a duplicate texture [[texture(N)]] index");
+                return 0;
+            }
+            seen_tex_metal |= bit;
+        } else {
+            if ((seen_samp_metal & bit) != 0u) {
+                set_err(err, err_len, "graphics AIR declares a duplicate sampler [[sampler(N)]] index");
+                return 0;
+            }
+            seen_samp_metal |= bit;
+        }
+        if (tslot >= NVMTL_AIR_NIR_MAX_TEX_SLOTS) {
+            set_err(err, err_len, "graphics AIR declares too many texture/sampler table slots");
+            return 0;
+        }
+        nvmtl_air_nir_tex_slot *ts = &out->tex_slots[tslot];
+        ts->kind = (elems[i].kind == NVMTL_AIR_GFX_ELEM_TEXTURE) ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D
+                                                                 : NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
+        ts->metal_index = (uint32_t)loc;
+        ts->table_byte_off = tslot * 32u;
+        ts->access_write = elems[i].access_write;
+        tslot++;
+    }
+
+    out->has_buffer_bindings = 1u;
+    out->n_buffers = n_buf;
+    out->has_tex_slots = 1u;
+    out->n_tex_slots = tslot;
+    return 1;
+}
+
 /* Validate the compiled layout metadata itself: kinds, indices, bounds, coverage, uniqueness. */
 static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t err_len)
 {

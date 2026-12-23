@@ -4448,6 +4448,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     /* Wave 10 W10-NM1: give a setBytes ring/scratch buffer a native VMID-B backing so G2 can bind it. */
     if (_g2Cap && !nb->_nativeBuf && nb->_b.map)
         nb->_nativeBuf = nvmtl_vk_native_buf_create(NULL, nb->_b.map, nb->_b.size);
+    /* Wave 15B (Item 264): the setBytes ring chunk is reused across calls within one command buffer and its
+     * VMID-B BO is seeded only once at creation. Mirror every later write into the native host mapping so G2
+     * draws never read stale/zero vertex or fragment constants from a reused ring offset. */
+    if (nb->_nativeBuf) {
+        void *nh = nvmtl_vk_native_buf_host(nb->_nativeBuf);
+        if (nh && (uint64_t)roff + (uint64_t)len <= nvmtl_vk_native_buf_size(nb->_nativeBuf)) {
+            memcpy((uint8_t *)nh + roff, bytes, len);
+            nvmtl_vk_native_buf_touch(nb->_nativeBuf);
+        }
+    }
     if (nvmtl_vk_bind_buffer(&_cb->_c, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
     nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
     if (!ring) {

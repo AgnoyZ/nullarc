@@ -398,6 +398,35 @@ void nvmtl_air_nir_graphics_result_free(nullarc_air_nir_graphics_result_t *r);
 /* Human-readable Graphics ABI v2 fail-closed reason name; never NULL. */
 const char *nvmtl_air_nir_graphics_reason_name(uint32_t reason);
 
+/* ---- Wave 15B (Item 264): Graphics AIR metadata binding map ----------------------------------------------------
+ *
+ * The Graphics ABI v2 result carries dense compiler slots (n_buffers, n_textures, n_samplers) but not the
+ * Metal [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] binding indices the application binds. Air records those
+ * as air.location_index. nvmtl_air_nir_parse_graphics_bindings() mirrors the front end's !air.vertex /
+ * !air.fragment argument walk (ascending argument index order; threadgroup buffers skipped; unused texture and
+ * sampler arguments skipped; Set-0 table slots in argument order) and fails closed on malformed or disagreeing
+ * metadata. */
+
+typedef struct {
+    uint32_t has_buffer_bindings; /* 1 when buffer_binding[] carries parsed Metal buffer indices */
+    uint32_t n_buffers;           /* dense compiler buffer slots (0..n_buffers-1) */
+    uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t has_tex_slots;       /* 1 when tex_slots[] carries the parsed Set-0 T#/S# table order */
+    uint32_t n_tex_slots;         /* == expected_n_textures + expected_n_samplers */
+    nvmtl_air_nir_tex_slot tex_slots[NVMTL_AIR_NIR_MAX_TEX_SLOTS];
+} nvmtl_air_nir_gfx_binding_map;
+
+/* Parse !air.vertex / !air.fragment metadata from `ll` and verify the parsed buffer/texture/sampler counts agree
+ * with the compiled result (`expected_n_*`). `stage` must be NULLARC_AIR_NIR_STAGE_VERTEX or _FRAGMENT. Returns 1
+ * on success with `out` filled; returns 0 fail-closed on missing/malformed metadata, out-of-range or duplicate
+ * Metal binding indices, or any disagreement with the compiled counts. `err` receives a single-line reason. */
+int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
+                                          uint32_t expected_n_buffers,
+                                          uint32_t expected_n_textures,
+                                          uint32_t expected_n_samplers,
+                                          nvmtl_air_nir_gfx_binding_map *out,
+                                          char *err, size_t err_len);
+
 #ifdef __cplusplus
 }
 #endif

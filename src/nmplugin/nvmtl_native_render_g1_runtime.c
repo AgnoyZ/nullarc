@@ -21,6 +21,14 @@
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_pm4_compute.h"
 
+/* Wave 15B (Item 264): keep the compiled-shader binding-map limits in lockstep with the AIR ABI/loader contract. */
+_Static_assert(NVMTL_G1_MAX_TEX_SLOTS == NVMTL_AIR_NIR_MAX_TEX_SLOTS,
+               "NVMTL_G1_MAX_TEX_SLOTS must match NVMTL_AIR_NIR_MAX_TEX_SLOTS");
+_Static_assert(NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D,
+               "texture slot kind 0 must match the AIR loader contract");
+_Static_assert(NVMTL_G1_TEX_SLOT_KIND_SAMPLER == NVMTL_AIR_NIR_TEX_KIND_SAMPLER,
+               "sampler slot kind 1 must match the AIR loader contract");
+
 /* ---- Internal Helpers ------------------------------------------------------------------------------------------- */
 
 static char *g1_rt_strdup(const char *s)
@@ -648,6 +656,27 @@ static int g1_rt_loader_compile(const char *air, uint32_t stage, int allow_textu
         g1_rt_set_compile_err("graphics compile result conversion failed");
         nvmtl_g1_runtime_compiled_shader_free(out);
         return -1;
+    }
+
+    /* Wave 15B (Item 264): recover the Metal binding indices the Graphics ABI v2 result does not carry. The dense
+     * compiler buffer/texture/sampler slots are mapped back to [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] from
+     * the AIR metadata; malformed metadata or any disagreement with the compiled counts fails closed. */
+    nvmtl_air_nir_gfx_binding_map bmap;
+    char berr[160];
+    berr[0] = '\0';
+    if (!nvmtl_air_nir_parse_graphics_bindings(air, stage, out->n_buffers, out->n_textures,
+                                               out->n_samplers, &bmap, berr, sizeof berr)) {
+        g1_rt_set_compile_err("graphics AIR binding metadata rejected: %s",
+                              berr[0] ? berr : "invalid or disagrees with the compiled layout");
+        nvmtl_g1_runtime_compiled_shader_free(out);
+        return -1;
+    }
+    out->has_binding_map = 1u;
+    memcpy(out->buffer_binding, bmap.buffer_binding, sizeof out->buffer_binding);
+    out->tex_slot_count = bmap.n_tex_slots;
+    for (uint32_t i = 0u; i < bmap.n_tex_slots && i < NVMTL_G1_MAX_TEX_SLOTS; i++) {
+        out->tex_slots[i].kind = bmap.tex_slots[i].kind;
+        out->tex_slots[i].metal_index = bmap.tex_slots[i].metal_index;
     }
     return 0;
 }
