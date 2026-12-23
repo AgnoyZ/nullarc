@@ -238,6 +238,20 @@ struct PmState {
     // ONLY because renaming them would change the shipped kext's UUID; read them as Watts. Raw, unscaled.
     int      stapmOpnMw = 0;      // m.StapmOpnLimit, in W: the STAPM platform limit the PMFW is holding
     int      stapmCurMw = 0;      // m.StapmCurrentLimit, in W: the STAPM limit currently in force
+    // ---- Item 267: read-only SMU13 STT / power telemetry (cached SmuMetrics_t fields, no extra polling) -----
+    // Every field is copied from the same Metrics transfer step() already performs; zero new SMU mailbox writes.
+    // Offsets in SmuMetrics_t (smu13_driver_if_v13_0_4.h, DriverIf 8) are static_asserted in ip/smu13.cpp.
+    // Raw uint16 values, unscaled: SkinTemp / CurTemp centi-C; DeviceState / FilterAlphaValue raw; AverageSocketPower
+    // mW (the same field as socketMwAvg); Vdd/Soc TDC/EDC raw (the DriverIf 8 header unit is mA).
+    int      skinTemp = 0;        // +112, centi-C
+    int      deviceState = 0;     // +114, raw PMFW device state
+    int      curTemp = 0;         // +116, centi-C
+    int      filterAlpha = 0;     // +118, raw filter alpha value
+    int      avgSocketMw = 0;     // +136, mW (alias of socketMwAvg)
+    int      vddTdc = 0;          // +100, raw (mA)
+    int      socTdc = 0;          // +102, raw (mA)
+    int      vddEdc = 0;          // +104, raw (mA)
+    int      socEdc = 0;          // +106, raw (mA)
     // ---- opt-in power-limit leveling (default 0: nothing is ever sent) --------------------------------------
     // appliedMw is the value a completed SetStapmLimit/SetFastLimit/SetSlowLimit sequence accepted (0 = none).
     // errors counts refused/failed sequences; holdArmed is 1 while the ~2 s re-apply is active, and it is

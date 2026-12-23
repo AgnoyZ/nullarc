@@ -270,6 +270,18 @@ static_assert(__builtin_offsetof(Metrics, ThrottlerStatus) == 84, "ThrottlerStat
 static_assert(__builtin_offsetof(Metrics, CurrentSocketPower) == 86, "CurrentSocketPower at 86");
 static_assert(__builtin_offsetof(Metrics, StapmOpnLimit) == 88, "StapmOpnLimit at 88");
 static_assert(__builtin_offsetof(Metrics, StapmCurrentLimit) == 90, "StapmCurrentLimit at 90");
+// Item 267: the read-only STT / power telemetry fields. Every offset is pinned against the DriverIf 8
+// SmuMetrics_t layout (the same header the existing asserts above were cross-checked against): Vdd/Soc TDC/EDC at
+// +100..+106, SkinTemp / DeviceState / CurTemp / FilterAlphaValue at +112..+118, AverageSocketPower at +136.
+static_assert(__builtin_offsetof(Metrics, VddTdcValue) == 100, "VddTdcValue at 100");
+static_assert(__builtin_offsetof(Metrics, SocTdcValue) == 102, "SocTdcValue at 102");
+static_assert(__builtin_offsetof(Metrics, VddEdcValue) == 104, "VddEdcValue at 104");
+static_assert(__builtin_offsetof(Metrics, SocEdcValue) == 106, "SocEdcValue at 106");
+static_assert(__builtin_offsetof(Metrics, SkinTemp) == 112, "SkinTemp at 112");
+static_assert(__builtin_offsetof(Metrics, DeviceState) == 114, "DeviceState at 114");
+static_assert(__builtin_offsetof(Metrics, CurTemp) == 116, "CurTemp at 116");
+static_assert(__builtin_offsetof(Metrics, FilterAlphaValue) == 118, "FilterAlphaValue at 118");
+static_assert(__builtin_offsetof(Metrics, AverageSocketPower) == 136, "AverageSocketPower at 136");
 
 // ---- setup: the live pmSetup() --------------------------------------------------------------------------------------
 static bool setup(Smu &s) {
@@ -368,6 +380,18 @@ static void step(Smu &s) {
     // why the _mw suffix survives in the member and sysctl names.
     s.pm.stapmOpnMw = m.StapmOpnLimit;
     s.pm.stapmCurMw = m.StapmCurrentLimit;
+    // Item 267: read-only SMU13 STT / power telemetry from the SAME Metrics transfer (no extra mailbox traffic).
+    // Raw, unscaled: SkinTemp / CurTemp centi-C; DeviceState / FilterAlphaValue raw; AverageSocketPower mW (same
+    // field as socketMwAvg); Vdd/Soc TDC/EDC raw (DriverIf 8 header unit mA).
+    s.pm.skinTemp = m.SkinTemp;
+    s.pm.deviceState = m.DeviceState;
+    s.pm.curTemp = m.CurTemp;
+    s.pm.filterAlpha = m.FilterAlphaValue;
+    s.pm.avgSocketMw = m.AverageSocketPower;
+    s.pm.vddTdc = m.VddTdcValue;
+    s.pm.socTdc = m.SocTdcValue;
+    s.pm.vddEdc = m.VddEdcValue;
+    s.pm.socEdc = m.SocEdcValue;
     uint32_t c0 = 0;
     for (uint16_t r : m.AverageCoreC0Residency) c0 += r;
     s.pm.c0 = static_cast<int>(c0 / 8);
