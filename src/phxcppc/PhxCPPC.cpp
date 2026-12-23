@@ -261,6 +261,9 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 // Thin IOKit bridge over phxpmf::Core. All ACPI evaluations are serialized on gPmfLock, separate from the MSR
 // lock gLock, and nothing here issues an MSR write. The module is opt-in: startup only probes read-only DYTC
 // query/status; every write requires an explicit sysctl. Refusals return EINVAL / EBUSY / ENOTSUP, never EAGAIN.
+// Item 267: CB-01 OEM power modes are selected by DYTC SET words (DUAP/DUPF/DUBT -> VPC0.TCAM -> 27-byte XSMU
+// ALIB(0x0C) packet); the legacy 17-byte PLVL packet exposed through phx_pmf_alib_mw is not a CB-01 power lever
+// and stays only for backward compatibility with existing callers/tests.
 // Item 248: debug.phx_pmf_dytc_status serves the cached DYTC(2) status (TTL 5000 ms). A cache miss/refresh is
 // serialized on gPmfStatusLock and evaluates ACPI WITHOUT holding gPmfLock, so fast PMF sysctls and writes are
 // never stalled by a slow 0.3-3.6 s DYTC(2) call; a concurrent stale reader returns the cached value instead of
@@ -506,17 +509,19 @@ static int handlePmfDytcReassert(struct sysctl_oid *oidp, void *, int, struct sy
     const int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr)
         return err;
-    if (v != 0 && v != 1)
-        return EINVAL;
     if (v == 0)
         return 0;
+    // Item 267: strict whitelist in phxpmf::isAllowedReassertMode: 1 DUAP (0x000FB001 then
+    // 0x00105001), 2 DUPF (0x0012B001), 3 DUBT (0x0013B001). Any other value (negative, 4+ or a
+    // raw DYTC word) is refused with EINVAL before any ACPI call and counted in `rejected` by the
+    // core; no user-supplied 32-bit word is ever forwarded to DYTC.
     IOLockLock(gPmfLock);
-    const int rc = gPmf.reassertDytc(phxpmf::kReassertDuap);
-    const uint32_t applies = gPmf.applies(), errors = gPmf.errors(), last = gPmf.lastErr();
+    const int rc = gPmf.reassertDytc(static_cast<uint32_t>(v));
+    const uint32_t applies = gPmf.applies(), errors = gPmf.errors(), rejected = gPmf.rejected(), last = gPmf.lastErr();
     const uint32_t dis = gPmf.disarmed() ? 1u : 0u;
     IOLockUnlock(gPmfLock);
-    IOLog("PhxCPPC: PMF DYTC DUAP reassert rc=%d applies=%u errors=%u last_err=%u disarmed=%u\n", rc, applies,
-          errors, last, dis);
+    IOLog("PhxCPPC: PMF DYTC reassert mode=%d rc=%d applies=%u errors=%u rejected=%u last_err=%u disarmed=%u\n", v, rc,
+          applies, errors, rejected, last, dis);
     return rc;
 }
 
@@ -599,9 +604,11 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_status, CTLTYPE_INT | CTLFLAG_RD | CT
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_mode, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             handlePmfDytcMode, "I", "decoded DYTC v5 status (function[11:8] mode[15:12])");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_dytc_reassert, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
-            handlePmfDytcReassert, "I", "write 1: whitelisted DUAP reassert (0x000FB001 then 0x00105001)");
+            handlePmfDytcReassert, "I",
+            "0 noop; 1 DUAP (0x000FB001 then 0x00105001); 2 DUPF (0x0012B001); 3 DUBT (0x0013B001)");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_alib_mw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
-            handlePmfAlibMw, "I", "0 disabled; [15000,50000] mW: ALIB(0x0C) equalized STAPM=fPPT=sPPT");
+            handlePmfAlibMw, "I",
+            "0 disabled; [15000,50000] mW: legacy ALIB(0x0C) 17-byte packet (CB-01 OEM power is DYTC XSMU)");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_applies, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             handlePmfApplies, "I", "completed PMF write actions");
 SYSCTL_PROC(_debug, OID_AUTO, phx_pmf_errors, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,

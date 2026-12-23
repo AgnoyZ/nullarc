@@ -136,6 +136,28 @@ static void testDytcDecodeAndWhitelist() {
     const DytcStatus vendor = decodeDytcStatus(0x0020F000u);
     CHECK(vendor.function == 0u && vendor.mode == 0xFu, "function/mode masks [11:8]/[15:12] independent");
 
+    // Item 267: CB-01 SSDT-1 VPC0.DYTC GET replies for the three whitelisted OEM modes.
+    // DUAP 0x0021F501: ITSM=5 (function 5), mode nibble 0xF, ITSV=0x21 (bit0 valid, bit5 DUAP).
+    const DytcStatus duap = decodeDytcStatus(0x0021F501u);
+    CHECK(duap.raw == 0x0021F501u && duap.function == 5u && duap.mode == 0xFu,
+          "DUAP 0x0021F501 decodes function=5 mode=0xF");
+    CHECK(((duap.raw >> kDytcItsvShift) & kDytcItsvMmcMask) == 0u,
+          "DUAP ITSV bit11 (MMC override) clear");
+    // DUPF 0x08212B01: ITSM=0x15 (function 0xB), mode 2, ITSV=0x0821 (bit11 MMC override set).
+    const DytcStatus dupf = decodeDytcStatus(0x08212B01u);
+    CHECK(dupf.raw == 0x08212B01u && dupf.function == 0xBu && dupf.mode == 2u,
+          "DUPF 0x08212B01 decodes function=0xB mode=2");
+    CHECK(dytcModePacked(dupf) == 0x00002B00u, "DUPF packs function[11:8]/mode[15:12] = 0x2B00");
+    CHECK(((dupf.raw >> kDytcItsvShift) & kDytcItsvMmcMask) == kDytcItsvMmcMask,
+          "DUPF ITSV bit11 (0x800) MMC override set");
+    // DUBT 0x08213B01: ITSM=0x19 (function 0xB), mode 3, ITSV=0x0821 (bit11 MMC override set).
+    const DytcStatus dubt = decodeDytcStatus(0x08213B01u);
+    CHECK(dubt.raw == 0x08213B01u && dubt.function == 0xBu && dubt.mode == 3u,
+          "DUBT 0x08213B01 decodes function=0xB mode=3");
+    CHECK(dytcModePacked(dubt) == 0x00003B00u, "DUBT packs function[11:8]/mode[15:12] = 0x3B00");
+    CHECK(((dubt.raw >> kDytcItsvShift) & kDytcItsvMmcMask) == kDytcItsvMmcMask,
+          "DUBT ITSV bit11 (0x800) MMC override set");
+
     // DYTC v5 command words: opcode bits[3:0] (0 QUERY, 1 SET, 2 GET, 0x1FF RESET); a SET word
     // carries function bits[15:12], mode bits[19:16], valid bit[20].
     CHECK(kDytcCmdQuery == 0u, "DYTC_CMD_QUERY is 0 (read-only)");
@@ -173,17 +195,31 @@ static void testDytcDecodeAndWhitelist() {
     CHECK(v5.enabled == 1u, "QUERY enabled bit [8]");
     CHECK(decodeDytcVersion(0x50340100u) == 0x5034u, "packed version (revision<<12)|subrevision");
 
-    uint32_t cmds[2] = {0, 0};
+    CHECK(kDytcCmdDupf == 0x0012B001u, "DUPF SET word is 0x0012B001");
+    CHECK(kDytcCmdDubt == 0x0013B001u, "DUBT SET word is 0x0013B001");
+
+    uint32_t cmds[2] = {0xDEADBEEFu, 0xDEADBEEFu};
+    CHECK(kReassertNoop == 0u && kReassertDuap == 1u && kReassertDupf == 2u && kReassertDubt == 3u,
+          "reassert enum is {0=noop, 1=DUAP, 2=DUPF, 3=DUBT}");
     CHECK(isAllowedReassertMode(0), "reassert mode 0 noop whitelisted");
     CHECK(isAllowedReassertMode(1), "reassert mode 1 DUAP whitelisted");
-    CHECK(!isAllowedReassertMode(2), "reassert mode 2 Balanced rejected (no verified CB-01 word)");
-    CHECK(!isAllowedReassertMode(3), "reassert mode 3 Quiet rejected (no verified CB-01 word)");
-    CHECK(!isAllowedReassertMode(kDytcCmdClearMmcOverride), "raw 32-bit command rejected as mode");
+    CHECK(isAllowedReassertMode(2), "reassert mode 2 DUPF whitelisted");
+    CHECK(isAllowedReassertMode(3), "reassert mode 3 DUBT whitelisted");
+    CHECK(!isAllowedReassertMode(4), "reassert mode 4 rejected");
     CHECK(!isAllowedReassertMode(0xFFFFFFFFu), "0xFFFFFFFF mode rejected");
+    CHECK(!isAllowedReassertMode(kDytcCmdClearMmcOverride), "raw clear-MMC word rejected as mode");
+    CHECK(!isAllowedReassertMode(kDytcCmdDupf), "raw DUPF word rejected as mode");
+    CHECK(!isAllowedReassertMode(kDytcCmdDubt), "raw DUBT word rejected as mode");
+    CHECK(!isAllowedReassertMode(kDytcCmdReset), "DYTC_CMD_RESET rejected as mode");
     CHECK(reassertCommands(0, cmds) == 0u, "noop yields zero commands");
     CHECK(reassertCommands(1, cmds) == 2u, "DUAP yields two commands");
     CHECK(cmds[0] == 0x000FB001u && cmds[1] == 0x00105001u, "DUAP exact command sequence (clear MMC then DUAP)");
-    CHECK(reassertCommands(2, cmds) == 0u, "unwhitelisted mode yields no commands");
+    CHECK(reassertCommands(2, cmds) == 1u, "DUPF yields one command");
+    CHECK(cmds[0] == 0x0012B001u && cmds[1] == 0u, "DUPF exact command word 0x0012B001");
+    CHECK(reassertCommands(3, cmds) == 1u, "DUBT yields one command");
+    CHECK(cmds[0] == 0x0013B001u && cmds[1] == 0u, "DUBT exact command word 0x0013B001");
+    CHECK(reassertCommands(4, cmds) == 0u, "out-of-range mode yields no commands");
+    CHECK(reassertCommands(1, nullptr) == 0u, "null command output refused");
 }
 
 static void testProbeAndOptInDefaults() {
@@ -327,13 +363,16 @@ static void testReassertWhitelistAndSequence() {
 
     CHECK(c.reassertDytc(0) == 0, "reassert mode 0 is noop");
     CHECK(f.dytcCalls == 0, "noop sends no command");
-    for (uint32_t mode : {2u, 3u, 0x000FB001u, 0x00105001u, 0xFFFFFFFFu}) {
+    const uint32_t badModes[] = {4u, 5u, 0x0012B001u, 0x0013B001u, 0x00105001u, 0x000FB001u, 0x01FFu,
+                                 static_cast<uint32_t>(-1), 0xFFFFFFFFu};
+    for (uint32_t mode : badModes) {
         const int rc = c.reassertDytc(mode);
         CHECK(rc == kErrEINVAL, "non-whitelisted reassert mode returns EINVAL");
         CHECK(rc != 35, "whitelist refusal is never EAGAIN");
     }
     CHECK(f.dytcCalls == 0, "non-whitelisted modes send no command");
-    CHECK(c.rejected() == 5u, "whitelist refusals counted in rejected");
+    CHECK(c.rejected() == sizeof(badModes) / sizeof(badModes[0]), "whitelist refusals counted in rejected");
+    CHECK(c.errors() == 0 && c.applies() == 0 && !c.disarmed(), "validation refusal is not an ACPI failure");
 
     CHECK(c.reassertDytc(1) == 0, "DUAP reassert accepted");
     CHECK(f.dytcCalls == 3, "DUAP sends two write commands then one DYTC(2) status refresh");
@@ -452,6 +491,103 @@ static void testCooldownAndDisarm() {
     CHECK(c4.errors() == 3 && c4.lastErr() == kErrEIO, "DYTC failures tracked");
 }
 
+static void testOemModeSequencesAndRevert() {
+    // DUPF: one write (0x0012B001) then one post-apply DYTC(2) status refresh.
+    Fake f;
+    f.statusResult = 0x08212B01u;
+    Core c;
+    c.setBackend(backendFor(&f));
+    c.setSupported(true);
+    CHECK(c.reassertDytc(2) == 0, "DUPF reassert accepted");
+    CHECK(f.dytcCalls == 2, "DUPF sends one write command then one DYTC(2) status refresh");
+    CHECK(f.cmds[0] == 0x0012B001u && f.cmds[1] == kDytcCmdGet,
+          "DUPF command order is 0x0012B001 then DYTC(2)");
+    CHECK(c.dytcStatusRaw() == 0x08212B01u, "DUPF post-apply status refresh stores DUPF raw status");
+    CHECK(c.dytcMode() == 0x00002B00u, "DUPF status decodes function 0xB mode 2");
+    CHECK(c.applies() == 1 && c.errors() == 0 && c.rejected() == 0 && !c.disarmed(),
+          "DUPF apply state clean");
+
+    // DUBT: one write (0x0013B001) then one post-apply DYTC(2) status refresh.
+    Fake fb;
+    fb.statusResult = 0x08213B01u;
+    Core cb;
+    cb.setBackend(backendFor(&fb));
+    cb.setSupported(true);
+    CHECK(cb.reassertDytc(3) == 0, "DUBT reassert accepted");
+    CHECK(fb.dytcCalls == 2, "DUBT sends one write command then one DYTC(2) status refresh");
+    CHECK(fb.cmds[0] == 0x0013B001u && fb.cmds[1] == kDytcCmdGet,
+          "DUBT command order is 0x0013B001 then DYTC(2)");
+    CHECK(cb.dytcStatusRaw() == 0x08213B01u, "DUBT post-apply status refresh stores DUBT raw status");
+    CHECK(cb.dytcMode() == 0x00003B00u, "DUBT status decodes function 0xB mode 3");
+    CHECK(cb.applies() == 1 && cb.errors() == 0 && cb.rejected() == 0 && !cb.disarmed(),
+          "DUBT apply state clean");
+
+    // DUPF -> DUAP clean revert: clear MMC (0x000FB001) must precede DUAP (0x00105001).
+    f.now += kMinWriteCooldownMs;
+    f.statusResult = 0x0021F501u;
+    int before = f.dytcCalls;
+    CHECK(c.reassertDytc(1) == 0, "DUPF to DUAP revert accepted");
+    CHECK(f.dytcCalls == before + 3, "revert sends clear-MMC, DUAP, then status refresh");
+    CHECK(f.cmds[before] == 0x000FB001u && f.cmds[before + 1] == 0x00105001u && f.cmds[before + 2] == kDytcCmdGet,
+          "DUPF revert sequence is 0x000FB001 then 0x00105001 then DYTC(2)");
+    CHECK(c.dytcStatusRaw() == 0x0021F501u && c.dytcMode() == 0x0000F500u,
+          "revert status refresh decodes back to DUAP function 5 mode 0xF");
+    CHECK(c.applies() == 2 && c.errors() == 0 && !c.disarmed(), "revert counted as a second apply");
+
+    // DUBT -> DUAP clean revert.
+    fb.now += kMinWriteCooldownMs;
+    fb.statusResult = 0x0021F501u;
+    before = fb.dytcCalls;
+    CHECK(cb.reassertDytc(1) == 0, "DUBT to DUAP revert accepted");
+    CHECK(fb.dytcCalls == before + 3, "DUBT revert sends clear-MMC, DUAP, then status refresh");
+    CHECK(fb.cmds[before] == 0x000FB001u && fb.cmds[before + 1] == 0x00105001u && fb.cmds[before + 2] == kDytcCmdGet,
+          "DUBT revert sequence is 0x000FB001 then 0x00105001 then DYTC(2)");
+    CHECK(cb.applies() == 2 && cb.errors() == 0 && !cb.disarmed(), "DUBT revert counted as a second apply");
+
+    // A failed DUPF write counts one error and never refreshes status.
+    Fake ff;
+    ff.failOnCmd = true;
+    ff.failCmd = 0x0012B001u;
+    Core cf;
+    cf.setBackend(backendFor(&ff));
+    cf.setSupported(true);
+    CHECK(cf.reassertDytc(2) == kErrEIO, "DUPF command failure returns EIO");
+    CHECK(ff.dytcCalls == 1 && cf.errors() == 1 && cf.applies() == 0 && !cf.disarmed(),
+          "failed DUPF write counted, no status refresh sent");
+
+    // Cooldown applies to DUPF/DUBT and is shared with DUAP/ALIB.
+    Fake fc;
+    Core cc;
+    cc.setBackend(backendFor(&fc));
+    cc.setSupported(true);
+    CHECK(cc.reassertDytc(2) == 0, "DUPF at t=1000 succeeds");
+    fc.now = 1999;
+    CHECK(cc.reassertDytc(3) == kErrEBUSY, "DUBT within 1000 ms of DUPF returns EBUSY");
+    CHECK(fc.dytcCalls == 2, "cooldown blocks DUBT write and status refresh");
+    CHECK(cc.applies() == 1 && cc.errors() == 0, "cooldown refusal is not an error");
+    fc.now = 2000;
+    CHECK(cc.reassertDytc(3) == 0, "DUBT at exactly +1000 ms accepted");
+    CHECK(fc.cmds[2] == 0x0013B001u && fc.cmds[3] == kDytcCmdGet, "DUBT sequence after cooldown");
+
+    // Three consecutive DUBT failures disarm the core.
+    Fake fd;
+    fd.failOnCmd = true;
+    fd.failCmd = 0x0013B001u;
+    Core cd;
+    cd.setBackend(backendFor(&fd));
+    cd.setSupported(true);
+    for (int i = 0; i < 3; i++) {
+        fd.now = static_cast<uint64_t>(1000 + i * 2000);
+        CHECK(cd.reassertDytc(3) == kErrEIO, "DUBT ACPI failure returns EIO");
+    }
+    CHECK(cd.errors() == 3 && cd.consecutiveErrors() == 3 && cd.disarmed(),
+          "three DUBT failures disarm the core");
+    const int callsBefore = fd.dytcCalls;
+    fd.now = 10000;
+    CHECK(cd.reassertDytc(2) == kErrEBUSY, "disarmed core refuses DUPF with EBUSY");
+    CHECK(fd.dytcCalls == callsBefore, "disarmed core issues no DYTC call");
+}
+
 int main() {
     testAlibPacketEncoding();
     testDytcDecodeAndWhitelist();
@@ -459,6 +595,7 @@ int main() {
     testStatusCacheTtlAndPostApplyRefresh();
     testAlibRangeAndValidation();
     testReassertWhitelistAndSequence();
+    testOemModeSequencesAndRevert();
     testCooldownAndDisarm();
     if (fails != 0) {
         std::printf("FAILED: %d check(s)\n", fails);

@@ -74,15 +74,36 @@ uint32_t dytcModePacked(const DytcStatus &s) {
 }
 
 bool isAllowedReassertMode(uint32_t mode) {
-    return mode == kReassertNoop || mode == kReassertDuap;
+    switch (mode) {
+    case kReassertNoop:
+    case kReassertDuap:
+    case kReassertDupf:
+    case kReassertDubt:
+        return true;
+    default:
+        return false;
+    }
 }
 
 uint32_t reassertCommands(uint32_t mode, uint32_t cmds[2]) {
-    if (mode != kReassertDuap || !cmds)
+    if (!cmds)
         return 0u;
-    cmds[0] = kDytcCmdClearMmcOverride;
-    cmds[1] = kDytcCmdDuap;
-    return 2u;
+    cmds[0] = 0u;
+    cmds[1] = 0u;
+    switch (mode) {
+    case kReassertDuap:
+        cmds[0] = kDytcCmdClearMmcOverride;
+        cmds[1] = kDytcCmdDuap;
+        return 2u;
+    case kReassertDupf:
+        cmds[0] = kDytcCmdDupf;
+        return 1u;
+    case kReassertDubt:
+        cmds[0] = kDytcCmdDubt;
+        return 1u;
+    default:
+        return 0u;
+    }
 }
 
 Core::Core() {
