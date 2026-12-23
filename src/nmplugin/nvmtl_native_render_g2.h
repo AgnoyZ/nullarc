@@ -276,8 +276,92 @@ extern "C" {
 #define NVMTL_G2_S_028814_POLY_MODE(x)               (((uint32_t)(x) & 0x3u) << 3)
 #define NVMTL_G2_S_028814_POLYMODE_FRONT_PTYPE(x)    (((uint32_t)(x) & 0x7u) << 5)
 #define NVMTL_G2_S_028814_POLYMODE_BACK_PTYPE(x)     (((uint32_t)(x) & 0x7u) << 8)
+#define NVMTL_G2_V_028814_X_DRAW_POINTS              0u   /* amdgfxregs.h:13186 */
+#define NVMTL_G2_V_028814_X_DRAW_LINES               1u   /* amdgfxregs.h:13187 */
 #define NVMTL_G2_V_028814_X_DRAW_TRIANGLES           2u
+#define NVMTL_G2_V_028814_X_DISABLE_POLY_MODE        0u   /* amdgfxregs.h:13181 */
+#define NVMTL_G2_V_028814_X_DUAL_MODE                1u   /* amdgfxregs.h:13182 */
 #define NVMTL_G2_S_028814_PROVOKING_VTX_LAST(x)      (((uint32_t)(x) & 0x1u) << 19)
+#define NVMTL_G2_S_028814_KEEP_TOGETHER_ENABLE(x)    (((uint32_t)(x) & 0x1u) << 24) /* gfx10-11 */
+
+/* CB_BLEND_RED..ALPHA (R_028414..R_028420, amdgfxregs.h:11435-11438): 4 contiguous float32 regs. */
+#define NVMTL_G2_R_028414_CB_BLEND_RED               0x00028414u
+#define NVMTL_G2_R_028418_CB_BLEND_GREEN             0x00028418u
+#define NVMTL_G2_R_02841C_CB_BLEND_BLUE              0x0002841Cu
+#define NVMTL_G2_R_028420_CB_BLEND_ALPHA             0x00028420u
+
+/* GFX11 CB_BLENDn_CONTROL factor encodings (amdgfxregs.h:12744-12770, >= GFX11 column).
+ * 13..16 are the dual-source SRC1 factors: G2 fails those closed (see nvmtl_g2_encode_blend_state). */
+#define NVMTL_G2_V_028780_BLEND_ZERO                         0u
+#define NVMTL_G2_V_028780_BLEND_ONE                          1u
+#define NVMTL_G2_V_028780_BLEND_SRC_COLOR                    2u
+#define NVMTL_G2_V_028780_BLEND_ONE_MINUS_SRC_COLOR          3u
+#define NVMTL_G2_V_028780_BLEND_SRC_ALPHA                    4u
+#define NVMTL_G2_V_028780_BLEND_ONE_MINUS_SRC_ALPHA          5u
+#define NVMTL_G2_V_028780_BLEND_DST_ALPHA                    6u
+#define NVMTL_G2_V_028780_BLEND_ONE_MINUS_DST_ALPHA          7u
+#define NVMTL_G2_V_028780_BLEND_DST_COLOR                    8u
+#define NVMTL_G2_V_028780_BLEND_ONE_MINUS_DST_COLOR          9u
+#define NVMTL_G2_V_028780_BLEND_SRC_ALPHA_SATURATE          10u
+#define NVMTL_G2_V_028780_BLEND_CONSTANT_COLOR_GFX11        11u
+#define NVMTL_G2_V_028780_BLEND_ONE_MINUS_CONSTANT_COLOR_GFX11 12u
+#define NVMTL_G2_V_028780_BLEND_SRC1_COLOR_GFX11            13u /* dual-source: fail closed */
+#define NVMTL_G2_V_028780_BLEND_INV_SRC1_COLOR_GFX11        14u /* dual-source: fail closed */
+#define NVMTL_G2_V_028780_BLEND_SRC1_ALPHA_GFX11            15u /* dual-source: fail closed */
+#define NVMTL_G2_V_028780_BLEND_INV_SRC1_ALPHA_GFX11        16u /* dual-source: fail closed */
+#define NVMTL_G2_V_028780_BLEND_CONSTANT_ALPHA_GFX11        17u
+#define NVMTL_G2_V_028780_BLEND_ONE_MINUS_CONSTANT_ALPHA_GFX11 18u
+
+/* GFX11 CB_BLENDn_CONTROL COMB_FCN (amdgfxregs.h:12776-12780). */
+#define NVMTL_G2_V_028780_COMB_DST_PLUS_SRC                  0u
+#define NVMTL_G2_V_028780_COMB_SRC_MINUS_DST                 1u
+#define NVMTL_G2_V_028780_COMB_MIN_DST_SRC                   2u
+#define NVMTL_G2_V_028780_COMB_MAX_DST_SRC                   3u
+#define NVMTL_G2_V_028780_COMB_DST_MINUS_SRC                 4u
+
+/* GFX11 SX_MRTn_BLEND_OPT blend-optimization encodings (amdgfxregs.h:12702-12722, radv_pipeline_graphics.h). */
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_ALL   0u
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_ALL_IGNORE_NONE   1u
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_C1_IGNORE_C0      2u
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_C0_IGNORE_C1      3u
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_A1_IGNORE_A0      4u
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_A0_IGNORE_A1      5u
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_A0    6u
+#define NVMTL_G2_V_028760_BLEND_OPT_PRESERVE_NONE_IGNORE_NONE  7u
+#define NVMTL_G2_V_028760_OPT_COMB_NONE                       0u
+#define NVMTL_G2_V_028760_OPT_COMB_ADD                        1u
+#define NVMTL_G2_V_028760_OPT_COMB_SUBTRACT                   2u
+#define NVMTL_G2_V_028760_OPT_COMB_MIN                        3u
+#define NVMTL_G2_V_028760_OPT_COMB_MAX                        4u
+#define NVMTL_G2_V_028760_OPT_COMB_REVSUBTRACT                5u
+#define NVMTL_G2_V_028760_OPT_COMB_BLEND_DISABLED             6u
+
+/* Metal MTLBlendOperation / MTLBlendFactor raw values (numeric parity with <Metal/MTLRenderPipeline.h>). */
+#define NVMTL_G2_MTL_BLEND_OP_ADD              0u
+#define NVMTL_G2_MTL_BLEND_OP_SUBTRACT         1u
+#define NVMTL_G2_MTL_BLEND_OP_REVERSE_SUBTRACT 2u
+#define NVMTL_G2_MTL_BLEND_OP_MIN              3u
+#define NVMTL_G2_MTL_BLEND_OP_MAX              4u
+
+#define NVMTL_G2_MTL_BLEND_ZERO                         0u
+#define NVMTL_G2_MTL_BLEND_ONE                          1u
+#define NVMTL_G2_MTL_BLEND_SOURCE_COLOR                 2u
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_COLOR       3u
+#define NVMTL_G2_MTL_BLEND_SOURCE_ALPHA                 4u
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE_ALPHA       5u
+#define NVMTL_G2_MTL_BLEND_DESTINATION_COLOR            6u
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_DESTINATION_COLOR  7u
+#define NVMTL_G2_MTL_BLEND_DESTINATION_ALPHA            8u
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_DESTINATION_ALPHA  9u
+#define NVMTL_G2_MTL_BLEND_SOURCE_ALPHA_SATURATE       10u
+#define NVMTL_G2_MTL_BLEND_BLEND_COLOR                 11u
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_BLEND_COLOR       12u
+#define NVMTL_G2_MTL_BLEND_BLEND_ALPHA                 13u
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_BLEND_ALPHA       14u
+#define NVMTL_G2_MTL_BLEND_SOURCE1_COLOR               15u /* dual-source: fail closed */
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE1_COLOR     16u
+#define NVMTL_G2_MTL_BLEND_SOURCE1_ALPHA               17u
+#define NVMTL_G2_MTL_BLEND_ONE_MINUS_SOURCE1_ALPHA     18u
 
 /* PA_CL_VTE_CNTL (R_028818, amdgfxregs.h:13310-13340) */
 #define NVMTL_G2_S_028818_VPORT_X_SCALE_ENA(x)       (((uint32_t)(x) & 0x1u) << 0)
@@ -490,6 +574,15 @@ typedef enum {
     NVMTL_G2_BLEND_ADDITIVE         = 3u,
 } nvmtl_g2_blend_mode_t;
 
+/* Full Metal 1-source blend state (RGB and Alpha equations, blendingEnabled=0 -> direct write).
+ * Factors/ops use the raw Metal enum values above; nvmtl_g2_encode_blend_state() translates them to
+ * the exact GFX11 CB_BLENDn_CONTROL + SX_MRTn_BLEND_OPT pair (radv_translate_blend_equation). */
+typedef struct {
+    int      enabled;
+    uint32_t src_rgb, dst_rgb, rgb_op;
+    uint32_t src_alpha, dst_alpha, alpha_op;
+} nvmtl_g2_blend_state_t;
+
 typedef enum {
     NVMTL_G2_VBO_FMT_RAW_R32F       = 0u, /* Raw byte-addressed VBO (OOB_RAW, FMT_32_FLOAT) */
     NVMTL_G2_VBO_FMT_R32G32_FLOAT   = 1u, /* MTLVertexFormatFloat2 */
@@ -518,6 +611,8 @@ typedef struct {
     nvmtl_g2_color_format_t format;
     nvmtl_g2_blend_mode_t   blend;
     uint8_t                 write_mask;       /* 4-bit RGBA channel mask (0x1..0xF; 0 defaults to 0xF) */
+    int                     has_blend_state;  /* Wave 15 W15-NM2: use full blend_state instead of legacy blend */
+    nvmtl_g2_blend_state_t  blend_state;
     uint32_t                sample_count;     /* 1 or 4 (0 = inherit pass->sample_count) */
     /* Optional 4x -> 1x resolve target (RT0 only; populated when has_resolve != 0). */
     int                     has_resolve;
@@ -584,6 +679,7 @@ typedef struct {
     nvmtl_g2_cull_mode_t    cull_mode;
     nvmtl_g2_front_face_t   front_face;
     int                     provoking_vtx_last;
+    int                     line_fill; /* 1 = MTLTriangleFillModeLines (PA_SU_SC_MODE_CNTL POLY_MODE) */
 } nvmtl_g2_raster_state_t;
 
 typedef struct {
@@ -620,6 +716,11 @@ typedef struct {
     nvmtl_g2_depth_stencil_state_t  depth_stencil;
     nvmtl_g2_blend_mode_t           blend[NVMTL_G2_MAX_COLOR_TARGETS];
     uint8_t                         write_mask[NVMTL_G2_MAX_COLOR_TARGETS]; /* GFX11 RGBA mask (R=1,G=2,B=4,A=8) */
+    /* Wave 15 W15-NM2: full per-target blend state + dynamic CB_BLEND_RED..ALPHA color. */
+    int                             has_blend_state[NVMTL_G2_MAX_COLOR_TARGETS];
+    nvmtl_g2_blend_state_t          blend_state[NVMTL_G2_MAX_COLOR_TARGETS];
+    int                             has_blend_color;
+    float                           blend_color[4];
 } nvmtl_g2_draw_state_t;
 
 typedef struct {
@@ -710,6 +811,9 @@ typedef struct {
     nvmtl_g2_scissor_t              scissor;
     nvmtl_g2_raster_state_t         raster;
     nvmtl_g2_depth_stencil_state_t  depth_stencil;
+    /* Wave 15 W15-NM2: dynamic blend constants (CB_BLEND_RED..ALPHA); 0 when has_blend_color == 0. */
+    int                             has_blend_color;
+    float                           blend_color[4];
 
     /* Unsupported stage flags (non-zero -> fail-closed rejection) */
     int                             has_tessellation;
@@ -846,6 +950,13 @@ const char *nvmtl_g2_status_name(nvmtl_g2_status_t st);
 
 /* Return bytes-per-pixel for a supported G2 color format (4, 8, or 16), or 0 if invalid. */
 uint32_t nvmtl_g2_color_format_bpp(nvmtl_g2_color_format_t fmt);
+
+/* Wave 15 W15-NM2: translate a full Metal 1-source blend state into the exact GFX11
+ * CB_BLENDn_CONTROL and SX_MRTn_BLEND_OPT register values (radv_translate_blend_equation).
+ * Dual-source factors (Source1Color/Alpha 15..18) and out-of-range ops/factors fail closed
+ * (NVMTL_G2_ERR_ARG) without touching the outputs. */
+nvmtl_g2_status_t nvmtl_g2_encode_blend_state(const nvmtl_g2_blend_state_t *bs,
+                                              uint32_t *out_cb_blend, uint32_t *out_sx_opt);
 
 /* Build a GFX11 128-bit V# buffer descriptor (SQ_BUF_RSRC_WORD0..3) for a vertex buffer binding. */
 nvmtl_g2_status_t nvmtl_g2_build_vbo_vdesc(const nvmtl_g2_vbo_binding_t *vbo, uint32_t out_vdesc[4]);
