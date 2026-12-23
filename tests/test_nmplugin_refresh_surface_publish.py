@@ -27,7 +27,11 @@ BASELINES = {
     # compute-vs-render candidate gating; the refresh patch context (host-backed surface-out) is unchanged.
     # Re-pinned for Wave 14E (Item 259): process-exit SurfaceShare release-all before exit telemetry in
     # nvmtl_native_telemetry_atexit; the refresh patch context (host-backed surface-out) is unchanged.
-    Path("src/nmplugin/NVMTLObjects.m"): "349f3b6fb145a4c079188cd9164dceed89ff14c4d7b080781843e161282618c0",
+    # Re-pinned for Wave 15 / W15-NM1 (Item 262): same-CB multi-pass G2 capture eligibility (prior_radv_enc
+    # while the default-on multi-pass bridge is armed), multi-pass capture ownership transfer, encoder-count
+    # guard and whole-CB refusal telemetry in NVMTLObjects.m; the refresh patch context (lines 604/1490,
+    # host-backed surface-out) still applies cleanly with zero drift.
+    Path("src/nmplugin/NVMTLObjects.m"): "9ff9b6f563dd2033d0d159cdf6f447ae5ed29acc39ce61372d60743c1f983012",
 }
 
 

@@ -108,6 +108,11 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIn('kSceneR8Rg8         = "r8_rg8_mask_sample"', src)
         self.assertIn('kSceneFailClosedD24S8 = "failclosed_depth24s8"', src)
         self.assertIn('kSceneFailClosedMsaa2x = "failclosed_msaa2x"', src)
+        # Wave 15 W15-NM1 scenes.
+        self.assertIn('kSceneMultipassThreePass = "multipass_three_pass_chain"', src)
+        self.assertIn('kSceneFailClosedMultipassMsaa = "failclosed_multipass_msaa4x_pass2"', src)
+        self.assertIn("run_scene_multipass_three_pass_chain", src)
+        self.assertIn("run_scene_failclosed_multipass_msaa4x", src)
         self.assertIn('kStageInShader      = "g2_stage_in_vs"', src)
         self.assertIn('kPremulShader       = "g2_premul_fs"', src)
         self.assertIn('kInstancedShader    = "g2_instanced_vs"', src)
@@ -349,7 +354,8 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "scene=msaa4x_resolve", "sample_count=4", "msaa=4x",
                              "resolve=RGBA8Unorm", "store=MultisampleResolve",
                              "scene=multipass_two_pass", "passes=2", "encoders=2",
-                             "multipass=NVMTL_RENDER_MULTIPASS=1",
+                             "multipass=NVMTL_RENDER_G2_default_on",
+                             "multipass_kill_switch=NVMTL_RENDER_MULTIPASS=0",
                              "present=NVMTL_RENDER_PRESENT=1",
                              "scene=iosurface_vbo_triangle", "scene=iosurface_textured_load",
                              "scene=multi_pipeline_state", "pipeline_switches=1",
@@ -367,6 +373,11 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
                              "scene=failclosed_depth24s8", "unsupported_depth_format=1",
                              "scene=failclosed_msaa2x", "sample_count=2", "msaa=2x",
                              "unsupported_msaa=1", "fail_closed_to_radv=1",
+                             "scene=multipass_three_pass_chain", "passes=3", "encoders=3",
+                             "pass2=postprocess_RGBA16Float", "pass3=final_RGBA8",
+                             "interpass_barriers=2", "rtt_edges=2",
+                             "scene=failclosed_multipass_msaa4x_pass2",
+                             "whole_cb_fallback=1",
                              "iosurface=BGRA", "shadow_diff_target=nonzero_color0_va",
                              "air_nir_bridge=NVMTL_RENDER_G2_AIR_NIR=1",
                              "shadow_diff_log=shadow-diff[g2]:",

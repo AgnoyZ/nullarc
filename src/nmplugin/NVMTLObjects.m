@@ -4887,21 +4887,30 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g1Cap) {
         nvmtl_g1_runtime_capture_end(_g1Cap);
         if (_cb) {
-            if (!_cb->_nativeRender) {
+            if (!_cb->_nativeRenderMP && !_cb->_nativeRender) {
                 _cb->_nativeRender = _g1Cap;
             } else {
-                if (!_cb->_nativeRenderMP) {
+                /* Wave 15 W15-NM1: move the prior pass into the unified multi-pass capture ONCE and
+                 * transfer ownership so the CB pointer is cleared (a 3rd encoder appends to
+                 * _nativeRenderMP instead of starting a new single-pass capture; no duplicate pass 1,
+                 * no leak). If the multi-pass bridge is OFF, latch the whole CB ineligible exactly as
+                 * before so the single-pass path fails closed. */
+                if (!_cb->_nativeRenderMP)
                     _cb->_nativeRenderMP = nvmtl_mp_cb_capture_create();
-                    if (_cb->_nativeRenderMP)
-                        (void)nvmtl_mp_cb_capture_add_g1_pass(_cb->_nativeRenderMP, _cb->_nativeRender, 0);
-                }
                 if (_cb->_nativeRenderMP) {
+                    if (_cb->_nativeRender) {
+                        if (nvmtl_mp_cb_capture_add_g1_pass(_cb->_nativeRenderMP, _cb->_nativeRender, 1) != 0)
+                            nvmtl_g1_runtime_capture_destroy(_cb->_nativeRender);
+                        _cb->_nativeRender = NULL;
+                    }
                     if (nvmtl_mp_cb_capture_add_g1_pass(_cb->_nativeRenderMP, _g1Cap, 1) != 0)
                         nvmtl_g1_runtime_capture_destroy(_g1Cap);
+                    if (nvmtl_mp_bridge_enabled() == 0)
+                        nvmtl_mp_cb_capture_note_ineligible(_cb->_nativeRenderMP,
+                                                            NVMTL_MP_FB_MIXED_UNSUPPORTED);
                 } else {
                     nvmtl_g1_runtime_capture_destroy(_g1Cap);
                 }
-                nvmtl_g1_runtime_capture_note_ineligible(_cb->_nativeRender, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
             }
         } else {
             nvmtl_g1_runtime_capture_destroy(_g1Cap);
@@ -4911,21 +4920,25 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (_g2Cap) {
         nvmtl_g2_runtime_capture_end(_g2Cap);
         if (_cb) {
-            if (!_cb->_nativeRenderG2) {
+            if (!_cb->_nativeRenderMP && !_cb->_nativeRenderG2) {
                 _cb->_nativeRenderG2 = _g2Cap;
             } else {
-                if (!_cb->_nativeRenderMP) {
+                if (!_cb->_nativeRenderMP)
                     _cb->_nativeRenderMP = nvmtl_mp_cb_capture_create();
-                    if (_cb->_nativeRenderMP)
-                        (void)nvmtl_mp_cb_capture_add_g2_pass(_cb->_nativeRenderMP, _cb->_nativeRenderG2, 0);
-                }
                 if (_cb->_nativeRenderMP) {
+                    if (_cb->_nativeRenderG2) {
+                        if (nvmtl_mp_cb_capture_add_g2_pass(_cb->_nativeRenderMP, _cb->_nativeRenderG2, 1) != 0)
+                            nvmtl_g2_runtime_capture_destroy(_cb->_nativeRenderG2);
+                        _cb->_nativeRenderG2 = NULL;
+                    }
                     if (nvmtl_mp_cb_capture_add_g2_pass(_cb->_nativeRenderMP, _g2Cap, 1) != 0)
                         nvmtl_g2_runtime_capture_destroy(_g2Cap);
+                    if (nvmtl_mp_bridge_enabled() == 0)
+                        nvmtl_mp_cb_capture_note_ineligible(_cb->_nativeRenderMP,
+                                                            NVMTL_MP_FB_MIXED_UNSUPPORTED);
                 } else {
                     nvmtl_g2_runtime_capture_destroy(_g2Cap);
                 }
-                nvmtl_g2_runtime_capture_note_ineligible(_cb->_nativeRenderG2, NVMTL_G2_FB_UNSUPPORTED_STATE);
             }
         } else {
             nvmtl_g2_runtime_capture_destroy(_g2Cap);
@@ -8194,17 +8207,24 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
     e->_clear[0] = ca8 ? (float)cc.alpha : (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
     if (![e nvmtlBuildPass:d]) e->_refused = YES;
     if (nvmtl_g1_shadow_enabled()) nvmtl_g1_shadow_capture_pass(e, d, _nEnc > 1);
+    /* Wave 15 W15-NM1 (Item 262): under NVMTL_RENDER_G2=1 the same-CommandBuffer multi-pass bridge is
+     * default-ON (unless NVMTL_RENDER_MULTIPASS=0). While it is armed, a second/third render encoder is a
+     * native multi-pass sibling owned by the unified multi-pass coordinator, NOT a prior RADV encoder:
+     * do not poison the earlier capture or this capture with the single-pass-only UNSUPPORTED latch.
+     * When the bridge is OFF (default when G2 is unset/0), behavior is byte-for-byte unchanged. */
+    const BOOL mp_on = (nvmtl_mp_bridge_enabled() != 0);
+    const BOOL prior_radv_enc = (_nEnc > 1) && !mp_on;
     if (nvmtl_g2_runtime_enabled()) {
-        if (_nEnc > 1 && _nativeRenderG2)
+        if (prior_radv_enc && _nativeRenderG2)
             nvmtl_g2_runtime_capture_note_ineligible(_nativeRenderG2, NVMTL_G2_FB_UNSUPPORTED_STATE);
-        nvmtl_g2_runtime_capture_pass(e, d, _nEnc > 1);
-        if (_nEnc > 1 && e->_g2Cap)
+        nvmtl_g2_runtime_capture_pass(e, d, prior_radv_enc);
+        if (prior_radv_enc && e->_g2Cap)
             nvmtl_g2_runtime_capture_note_ineligible(e->_g2Cap, NVMTL_G2_FB_UNSUPPORTED_STATE);
     } else if (nvmtl_g1_runtime_enabled()) {
-        if (_nEnc > 1 && _nativeRender)
+        if (prior_radv_enc && _nativeRender)
             nvmtl_g1_runtime_capture_note_ineligible(_nativeRender, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
-        nvmtl_g1_runtime_capture_pass(e, d, _nEnc > 1);
-        if (_nEnc > 1 && e->_g1Cap)
+        nvmtl_g1_runtime_capture_pass(e, d, prior_radv_enc);
+        if (prior_radv_enc && e->_g1Cap)
             nvmtl_g1_runtime_capture_note_ineligible(e->_g1Cap, NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
     }
     return e;
@@ -9669,10 +9689,15 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
                                brec->candidate && brec->n_ops > 0u;
     const BOOL will_try_compute = !will_try_blit && compute_on && rec && !_nativeIneligible &&
                                   rec->candidate && rec->n_disp > 0u;
-    /* Wave 7C / P10-3b: a captured multi-pass command buffer (>=2 render passes) takes priority over
-     * the single-pass G1/G2 candidates when the NVMTL_RENDER_MULTIPASS=1 bridge is armed. */
+    /* Wave 7C / P10-3b + Wave 15 W15-NM1: a captured multi-pass command buffer (>=2 render passes) takes
+     * priority over the single-pass G1/G2 candidates when the multi-pass bridge is armed (default-ON under
+     * NVMTL_RENDER_G2=1, kill switch NVMTL_RENDER_MULTIPASS=0). Every encoder in the CB must be one of the
+     * captured native render passes (`_nEnc == pass_count`) so an interleaved blit/compute/parallel encoder
+     * can never be silently dropped from the abandoned RADV recording. */
     const BOOL mp_bridge_on = nvmtl_mp_bridge_enabled() != 0;
-    const BOOL mp_candidate = mp_bridge_on && mpcap && nvmtl_mp_cb_capture_pass_count(mpcap) >= 2u &&
+    const uint32_t mp_pass_count = mpcap ? nvmtl_mp_cb_capture_pass_count(mpcap) : 0u;
+    const BOOL mp_candidate = mp_bridge_on && mpcap && mp_pass_count >= 2u &&
+                              (uint32_t)_nEnc == mp_pass_count &&
                               nvmtl_mp_cb_capture_ineligible_mask(mpcap) == NVMTL_MP_FB_NONE &&
                               _nEnc >= 1 && !_nativeBlitUsed && !brec && !rec;
     const BOOL will_try_render_g2 = !will_try_blit && !will_try_compute && !mp_candidate && g2_candidate;
@@ -9756,7 +9781,7 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     }
 
     BOOL render_submitted = NO;
-    if (!submitted_native && render_on && render_used) {
+    if (!submitted_native && render_on && render_used && !mp_candidate) {
         if (will_try_render && !blocked_by_uncommitted_enqueued && rcap) {
             if (shadow_diff_on) {
                 /* Opt-in live shadow-diff mode: run Native G1 onto an isolated shadow BO while
@@ -9793,12 +9818,12 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
             const uint64_t why = (!rcap) ? NVMTL_G1_FB_NULL_OR_MALFORMED : NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
             nvmtl_g1_runtime_note_attempt_refusal(why);
         }
-    } else if (render_on && render_used && !render_submitted) {
+    } else if (render_on && render_used && !render_submitted && !mp_candidate) {
         /* Another native path submitted or the CB fell back to RADV: count render refusal once. */
         nvmtl_g1_runtime_note_attempt_refusal(rcap ? NVMTL_G1_FB_UNSUPPORTED_LAYOUT : NVMTL_G1_FB_NULL_OR_MALFORMED);
     }
     BOOL render_g2_submitted = NO;
-    if (!submitted_native && g2_on && g2_used) {
+    if (!submitted_native && g2_on && g2_used && !mp_candidate) {
         if (will_try_render_g2 && !blocked_by_uncommitted_enqueued && g2cap) {
             if (shadow_diff_on) {
                 uint8_t *seed_px = NULL;
@@ -9841,18 +9866,21 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
             const uint64_t why = (!g2cap) ? NVMTL_G2_FB_NULL_OR_MALFORMED : NVMTL_G2_FB_UNSUPPORTED_STATE;
             nvmtl_g2_runtime_note_attempt_refusal(why);
         }
-    } else if (g2_on && g2_used && !render_g2_submitted) {
+    } else if (g2_on && g2_used && !render_g2_submitted && !mp_candidate) {
         nvmtl_g2_runtime_note_attempt_refusal(g2cap ? NVMTL_G2_FB_UNSUPPORTED_STATE : NVMTL_G2_FB_NULL_OR_MALFORMED);
     }
     BOOL mp_submitted = NO;
+    BOOL mp_attempted = NO;
     if (mpcap) {
-        /* Wave 7C / P10-3b: real multi-pass live commit bridge, gated behind NVMTL_RENDER_MULTIPASS=1
-         * (default OFF). Any invalid pass transition, missing VMID-B backing, or validation failure
-         * fails the whole command buffer closed to the untouched RADV recording with explicit telemetry. */
+        /* Wave 7C / P10-3b + Wave 15 W15-NM1: real same-CB multi-pass commit bridge. Under NVMTL_RENDER_G2=1
+         * it is default-ON (kill switch NVMTL_RENDER_MULTIPASS=0). Any ineligible pass, invalid transition,
+         * missing VMID-B backing, or validation failure fails the WHOLE command buffer closed to the untouched
+         * RADV recording with explicit telemetry and zero partial submission. */
         if (submitted_native || render_submitted || render_g2_submitted) {
             /* A single-pass native path already submitted; the multi-pass capture is redundant. */
             nvmtl_mp_note_refusal(NVMTL_MP_FB_COMMIT_BRIDGE_OFF);
         } else if (will_try_multipass && !blocked_by_uncommitted_enqueued) {
+            mp_attempted = YES;
             if (shadow_diff_on) {
                 uint8_t *seed_px = NULL;
                 size_t seed_bytes = 0u;
@@ -9884,6 +9912,14 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
         } else {
             nvmtl_mp_note_refusal(!mp_bridge_on ? NVMTL_MP_FB_COMMIT_BRIDGE_OFF
                                                 : NVMTL_MP_FB_NULL_OR_MALFORMED);
+        }
+        /* Whole-CB fail-closed telemetry: a refused multi-pass sequence counts exactly one G2 (and/or G1)
+         * RADV fallback so g2_radv_fallbacks reflects the refusal without per-pass double counting. */
+        if (mp_attempted && !mp_submitted && !submitted_native) {
+            if (nvmtl_mp_cb_capture_has_g2_pass(mpcap))
+                nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
+            if (nvmtl_mp_cb_capture_has_g1_pass(mpcap))
+                nvmtl_g1_runtime_note_attempt_refusal(NVMTL_G1_FB_UNSUPPORTED_LAYOUT);
         }
         nvmtl_mp_cb_capture_destroy(mpcap);
     }

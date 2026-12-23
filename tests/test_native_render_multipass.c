@@ -378,6 +378,12 @@ typedef struct {
     int textured;
     uint64_t sample_va;
     uint64_t sample_va_a;
+    /* Wave 15 W15-NM1: per-pass RT0 format/pitch, sampled SRV format/pitch, and 4x MSAA fail-closed. */
+    uint32_t rt0_fmt;       /* 0 => BGRA8_UNORM */
+    uint32_t rt0_pitch;     /* 0 => 256 */
+    uint32_t sample_fmt;    /* 0 => NVMTL_G1_FMT_BGRA8_UNORM */
+    uint32_t sample_pitch;  /* 0 => 256 */
+    int msaa4;              /* 1 => 4x MSAA color0/pipeline (must fail closed to RADV) */
 } mp_g2_opts;
 
 static void mp_g2_opts_defaults(mp_g2_opts *o)
@@ -404,19 +410,21 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
     for (uint32_t i = 0u; i < n_color; i++) {
         nvmtl_g2_runtime_color_attachment ca;
         memset(&ca, 0, sizeof ca);
-        const uint32_t fmt = (i == 0u) ? NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM
-                                       : NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        const uint32_t fmt0 = o->rt0_fmt ? o->rt0_fmt : NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        const uint32_t pitch0 = o->rt0_pitch ? o->rt0_pitch : 256u;
+        const uint32_t fmt = (i == 0u) ? fmt0 : NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        const uint32_t pitch = (i == 0u) ? pitch0 : 256u;
         ca.gpu_va = (i == 0u) ? o->rt0_va : o->rt1_va;
         ca.vmid_a_va = (i == 0u) ? o->rt0_va_a : MP_G2_RT1_VA_A;
-        ca.vmid_a_bytes = 64ull * 256ull;
+        ca.vmid_a_bytes = 64ull * pitch;
         ca.native_buf = (i == 0u) ? MP_NATIVE_RT0 : MP_NATIVE_RT1;
         ca.native_buf_va = ca.gpu_va;
-        ca.native_buf_size = 64ull * 256ull;
+        ca.native_buf_size = 64ull * pitch;
         ca.width = 64u;
         ca.height = 64u;
-        ca.pitch_bytes = 256u;
+        ca.pitch_bytes = pitch;
         ca.format = fmt;
-        ca.sample_count = 1u;
+        ca.sample_count = (i == 0u && o->msaa4) ? 4u : 1u;
         ca.load_action = NVMTL_G2_MTL_LOAD_DONT_CARE;
         ca.store_action = NVMTL_G2_MTL_STORE_STORE;
         ca.clear_color[3] = 1.0f;
@@ -448,8 +456,8 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
     nvmtl_g2_runtime_pipeline pd;
     memset(&pd, 0, sizeof pd);
     pd.color_attachment_count = n_color;
-    pd.sample_count = 1u;
-    pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    pd.sample_count = o->msaa4 ? 4u : 1u;
+    pd.color_pixel_format[0] = o->rt0_fmt ? o->rt0_fmt : NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
     pd.color_pixel_format[1] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
     pd.color_write_mask[0] = 0xFu;
     pd.color_write_mask[1] = 0xFu;
@@ -465,14 +473,14 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
         ts.vmid_a_va = o->sample_va_a;
         ts.width = 64u;
         ts.height = 64u;
-        ts.row_pitch_bytes = 256u;
-        ts.alloc_bytes = 64ull * 256ull;
+        ts.row_pitch_bytes = o->sample_pitch ? o->sample_pitch : 256u;
+        ts.alloc_bytes = 64ull * (uint64_t)ts.row_pitch_bytes;
         ts.mip_count = 1u;
         ts.mip_level = 0u;
         ts.slice = 0u;
         ts.array_length = 1u;
         ts.sample_count = 1u;
-        ts.format = NVMTL_G1_FMT_BGRA8_UNORM;
+        ts.format = o->sample_fmt ? o->sample_fmt : NVMTL_G1_FMT_BGRA8_UNORM;
         ts.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
         ts.tex_type = NVMTL_G1_TEX_2D;
         ts.last_owner = NVMTL_G1_OWNER_NATIVE;
@@ -1793,11 +1801,6 @@ static void test_multipass_telemetry(void)
     mp_rig_destroy(&r);
 }
 
-/* ---- Main -------------------------------------------------------------------------------------------------------- */
-
-
-/* ---- Wave 7C / P10-3b (Item 206): Live Multi-Pass Commit Bridge Tests ------------------------------------------ */
-
 typedef struct {
     int imports;
     int frees;
@@ -1942,10 +1945,20 @@ static void test_p10_3b_multipass_bridge(void)
     bio.ctx = &bm;
     bio.io = r.io;
 
-    /* 1. Opt-in OFF: fails closed with COMMIT_BRIDGE_OFF and zero GPU submissions. */
+    /* Wave 15 W15-NM1 gate contract: kill switch "0" always disables; unset defaults-ON under G2=1;
+     * unset stays default-OFF when the G2 gate is inactive; legacy "1" still enables. */
+    CHECK(nvmtl_mp_bridge_parse_env_ex("0", 1) == 0 &&
+          nvmtl_mp_bridge_parse_env_ex("0", 0) == 0 &&
+          nvmtl_mp_bridge_parse_env_ex(NULL, 1) == 1 &&
+          nvmtl_mp_bridge_parse_env_ex(NULL, 0) == 0 &&
+          nvmtl_mp_bridge_parse_env_ex("1", 0) == 1 &&
+          nvmtl_mp_bridge_parse_env_ex("bogus", 1) == 0,
+          "W15 gate parse: default-on under G2=1, kill switch 0, default-off without G2, strict unknown");
+
+    /* 1. Kill switch NVMTL_RENDER_MULTIPASS=0: fails closed with COMMIT_BRIDGE_OFF and zero GPU submissions. */
     nvmtl_mp_stats_reset();
-    nvmtl_mp_bridge_configure(NULL, 1);
-    CHECK(nvmtl_mp_bridge_commit(cb, &bio, &r.res) == -1, "bridge default OFF fails closed");
+    nvmtl_mp_bridge_configure("0", 1);
+    CHECK(nvmtl_mp_bridge_commit(cb, &bio, &r.res) == -1, "bridge kill switch 0 fails closed");
     nvmtl_mp_stats st;
     nvmtl_mp_stats_get(&st);
     CHECK(r.m.submit_calls == 0 && bm.retain_calls == 0 &&
@@ -1953,13 +1966,16 @@ static void test_p10_3b_multipass_bridge(void)
           st.fallback_reason_hist[NVMTL_MP_FB_BIT_COMMIT_BRIDGE_OFF] == 1ull,
           "bridge OFF => COMMIT_BRIDGE_OFF telemetry + 0 submissions");
 
-    /* 2. Opt-in ON: 2-pass render -> inter-pass barrier -> submit once. */
+    /* 1b. Default-ON under NVMTL_RENDER_G2=1 (mp_configure_g1_g2 sets G2=1): unset env => bridge armed. */
+    nvmtl_mp_bridge_configure(NULL, 1);
+    CHECK(nvmtl_mp_bridge_enabled() == 1, "W15 bridge default-ON under NVMTL_RENDER_G2=1");
+
+    /* 2. Default-ON: 2-pass render -> inter-pass barrier -> submit once (no explicit NVMTL_RENDER_MULTIPASS=1). */
     nvmtl_mp_stats_reset();
-    nvmtl_mp_bridge_configure("1", 1);
     const int rc = nvmtl_mp_bridge_commit(cb, &bio, &r.res);
     if (rc != 0) fprintf(stderr, "bridge commit failed: %s\n", nvmtl_mp_last_error());
     CHECK(rc == 0 && r.m.submit_calls == 1 && bm.retain_calls == 1 && bm.release_calls == 0,
-          "bridge ON submits 2-pass unified IB and retains resources");
+          "bridge default-ON submits 2-pass unified IB and retains resources");
     CHECK(r.res.pass_count == 2u && r.res.g2_pass_count == 1u && r.res.g1_pass_count == 1u &&
           r.res.transitions_emitted == 1u && r.res.fallback_mask == NVMTL_MP_FB_NONE,
           "bridge result: 2 passes, 1 inter-pass barrier, zero fallback");
@@ -2096,6 +2112,402 @@ static void test_p10_3b_multipass_bridge(void)
     mp_rig_destroy(&r);
 }
 
+/* ---- Wave 15 W15-NM1 (Item 262): Same-CB Multi-Pass RTT Closure Tests ------------------------------------------ */
+
+typedef struct {
+    uint32_t color0_base_lo[NVMTL_MP_MAX_PASSES];
+    uint32_t color0_base_count;
+    uint32_t color1_base_count;
+    uint32_t full_inv_acquire_gcr_pos[NVMTL_MP_MAX_PASSES];
+    uint32_t full_inv_acquire_count;
+    uint32_t cb_color0_attrib_pos[NVMTL_MP_MAX_PASSES];
+    uint32_t cb_color0_attrib_count;
+} w15_trace;
+
+static int w15_trace_cb(const uint32_t *ib, size_t pos, uint32_t op, uint32_t pay, void *vctx)
+{
+    w15_trace *t = (w15_trace *)vctx;
+    if (op == NVMTL_GFX11_PKT3_ACQUIRE_MEM && pay >= 7u) {
+        const uint32_t w1 = ib[pos + 1u];
+        const uint32_t w6 = ib[pos + 6u];
+        const uint32_t gcr = ib[pos + 7u];
+        const int is_pws = ((w1 & NVMTL_GFX11_S_581B_PWS_ENA2(1u)) != 0u) &&
+                           ((w6 & NVMTL_GFX11_S_586B_PWS_ENA(1u)) != 0u);
+        if (is_pws && (gcr & NVMTL_MP_INTERPASS_GCR_INV_MASK) == NVMTL_MP_INTERPASS_GCR_INV_MASK &&
+            t->full_inv_acquire_count < NVMTL_MP_MAX_PASSES) {
+            t->full_inv_acquire_gcr_pos[t->full_inv_acquire_count++] = (uint32_t)(pos + 7u);
+        }
+    } else if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && pay >= 2u) {
+        const uint32_t base = NVMTL_GFX11_CONTEXT_REG_BASE + ((ib[pos + 1u] & 0xFFFFu) << 2);
+        const uint32_t nv = pay - 1u;
+        for (uint32_t i = 0u; i < nv; i++) {
+            const uint32_t r = base + i * 4u;
+            const uint32_t v = ib[pos + 2u + i];
+            if (r == NVMTL_G2_CB_COLOR_BASE(0u) && v != 0u) {
+                if (t->color0_base_count < NVMTL_MP_MAX_PASSES)
+                    t->color0_base_lo[t->color0_base_count++] = v;
+            } else if (r == NVMTL_G2_CB_COLOR_BASE(1u) && v != 0u) {
+                t->color1_base_count++;
+            } else if (r == NVMTL_G2_CB_COLOR_ATTRIB(0u)) {
+                if (t->cb_color0_attrib_count < NVMTL_MP_MAX_PASSES)
+                    t->cb_color0_attrib_pos[t->cb_color0_attrib_count++] = (uint32_t)(pos + 2u + i);
+            }
+        }
+    }
+    return 0;
+}
+
+static uint32_t w15_va_lo256(uint64_t va)
+{
+    return (uint32_t)((va >> 8) & 0xFFFFFFFFull);
+}
+
+static uint32_t w15_rd32(const uint8_t *p, uint32_t off)
+{
+    uint32_t v = 0u;
+    memcpy(&v, p + off, 4u);
+    return v;
+}
+
+static void test_wave15_g2_three_pass_rtt_chain(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_g2_runtime_stats_reset();
+
+    /* Pass 1 (depth + color): G2 3D indexed render into BGRA8 MP_G2_RT0_VA with D32F depth. */
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 1;
+    a.indexed = 1;
+    nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&a);
+
+    /* Pass 2 (postprocess): samples Pass 1's color0 (exact same VMID-B VA) into an RGBA16Float RT. */
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.use_rt1 = 0;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.textured = 1;
+    b.sample_va = a.rt0_va;
+    b.sample_va_a = a.rt0_va_a;
+    b.sample_fmt = NVMTL_G1_FMT_BGRA8_UNORM;
+    b.sample_pitch = 256u;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    b.rt0_fmt = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT;
+    b.rt0_pitch = 512u;
+    nvmtl_g2_runtime_capture *p2 = mp_make_g2_pass(&b);
+
+    /* Pass 3 (final composite): samples Pass 2's RGBA16Float RT into BGRA8 MP_G2_RT1_VA. */
+    mp_g2_opts c;
+    mp_g2_opts_defaults(&c);
+    c.use_rt1 = 0;
+    c.use_depth = 0;
+    c.indexed = 0;
+    c.textured = 1;
+    c.sample_va = b.rt0_va;
+    c.sample_va_a = b.rt0_va_a;
+    c.sample_fmt = NVMTL_G1_FMT_RGBA16_FLOAT;
+    c.sample_pitch = 512u;
+    c.rt0_va = MP_G2_RT1_VA;
+    c.rt0_va_a = MP_G2_RT1_VA_A;
+    nvmtl_g2_runtime_capture *p3 = mp_make_g2_pass(&c);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(cb && p1 && p2 && p3, "W15 3-pass captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p2, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p3, 1) == 0, "W15 3-pass G2 chain added");
+
+    r.io.fence_va = MP_FENCE_VA;
+    r.io.fence_seq = MP_FENCE_SEQ;
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W15 3-pass RTT encode failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1, "W15 3-pass RTT encodes & submits in one unified IB");
+    CHECK(r.res.pass_count == 3u && r.res.g2_pass_count == 3u && r.res.g1_pass_count == 0u &&
+          r.res.transitions_emitted == 2u && r.res.rt_to_texture_transitions == 2u &&
+          r.res.total_draws == 3u && r.res.fallback_mask == NVMTL_MP_FB_NONE,
+          "W15 3-pass result: 3 G2 passes, 2 RT-to-texture barriers, zero fallback");
+
+    /* G2 telemetry accounting for multi-pass draws. */
+    CHECK(r.res.g2_draws == 3u && r.res.g2_indexed_draws == 1u &&
+          r.res.g2_depth_stencil_draws == 1u && r.res.g2_mrt_draws == 0u &&
+          r.res.g2_textured_draws == 2u,
+          "W15 3-pass G2 telemetry: 3 draws (1 indexed, 1 depth, 0 mrt, 2 textured)");
+    {
+        nvmtl_g2_runtime_stats st;
+        nvmtl_g2_runtime_stats_get(&st);
+        CHECK(st.g2_draws == 3ull && st.g2_indexed_draws == 1ull &&
+              st.g2_depth_stencil_draws == 1ull && st.g2_textured_draws == 2ull,
+              "W15 g2_native_draws accounts multi-pass draws accurately");
+    }
+
+    /* Inter-pass descriptors: transition 0 flushes DB (pass 1 used D32F); transition 1 does not. */
+    const nvmtl_mp_transition_desc *t0 = &r.res.transitions[0];
+    const nvmtl_mp_transition_desc *t1 = &r.res.transitions[1];
+    CHECK(t0->from_kind == NVMTL_MP_PASS_G2 && t0->to_kind == NVMTL_MP_PASS_G2 &&
+          t0->flush_db == 1 && t0->rt_to_texture_edge == 1 && t0->cold_state_reset == 1 &&
+          t0->rt_width_next == 64u && t0->rt_height_next == 64u,
+          "W15 transition 0: CB+DB flush + TCP/GL1/GL2 inv + cold reset + RT-to-texture");
+    CHECK(t1->flush_db == 0 && t1->rt_to_texture_edge == 1 && t1->cold_state_reset == 1,
+          "W15 transition 1: CB-only flush (pass 2 has no depth) + RT-to-texture");
+
+    /* Producer -> consumer VMID-B VA parity: each pass's CB_COLOR0_BASE is the next pass's T# base. */
+    w15_trace wt;
+    memset(&wt, 0, sizeof wt);
+    CHECK(mp_walk_packets(r.m.last_ib, (size_t)r.m.last_ib_dwords - 2u, w15_trace_cb, &wt) == 0,
+          "W15 3-pass IB packet framing intact");
+    CHECK(wt.color0_base_count == 3u, "W15 3-pass IB emits CB_COLOR0_BASE for all 3 passes");
+    CHECK(wt.color0_base_lo[0] == w15_va_lo256(MP_G2_RT0_VA) &&
+          wt.color0_base_lo[1] == w15_va_lo256(MP_G1_RT_VA) &&
+          wt.color0_base_lo[2] == w15_va_lo256(MP_G2_RT1_VA),
+          "W15 3-pass CB_COLOR0_BASE order matches pass1 BGRA8 -> pass2 RGBA16F -> pass3 BGRA8");
+    CHECK(wt.full_inv_acquire_count == 2u, "W15 3-pass IB has 2 full-inv inter-pass PWS ACQUIRE packets");
+
+    /* Set-0 T# descriptors: 2 textured passes at 64B slots 0 and 64. */
+    {
+        const uint32_t t0_base = w15_rd32(r.set0, 0u);
+        const uint32_t t0_w1 = w15_rd32(r.set0, 4u);
+        const uint32_t t0_w2 = w15_rd32(r.set0, 8u);
+        const uint32_t t0_w4 = w15_rd32(r.set0, 16u);
+        const uint32_t t1_base = w15_rd32(r.set0, 64u);
+        const uint32_t t1_w1 = w15_rd32(r.set0, 68u);
+        const uint32_t t1_w2 = w15_rd32(r.set0, 72u);
+        const uint32_t t1_w4 = w15_rd32(r.set0, 80u);
+        CHECK(t0_base == w15_va_lo256(MP_G2_RT0_VA) &&
+              ((t0_w1 >> 20) & 0x1FFu) == NVMTL_GFX11_IMG_FMT_8_8_8_8_UNORM &&
+              (((t0_w1 >> 30) & 0x3u) | ((t0_w2 & 0x3FFFu) << 2)) == 63u &&
+              (t0_w4 & 0x1FFFu) == 63u,
+              "W15 Pass 2 T# binds Pass 1 BGRA8 RT exact VMID-B VA + pitch 64px");
+        CHECK(t1_base == w15_va_lo256(MP_G1_RT_VA) &&
+              ((t1_w1 >> 20) & 0x1FFu) == NVMTL_GFX11_IMG_FMT_16_16_16_16_FLOAT &&
+              (((t1_w1 >> 30) & 0x3u) | ((t1_w2 & 0x3FFFu) << 2)) == 63u &&
+              (t1_w4 & 0x1FFFu) == 63u,
+              "W15 Pass 3 T# binds Pass 2 RGBA16F RT exact VMID-B VA + format 57 + pitch 64px");
+    }
+
+    /* Packet-level validators (multipass invariants + strict G2 multi-pass validator). */
+    nvmtl_mp_ib_validate_info vi;
+    CHECK(nvmtl_mp_validate_ib(r.m.last_ib, (size_t)r.m.last_ib_dwords, 2u, 1, &vi) == 0,
+          "W15 3-pass IB passes all 7 GFX11 multipass invariants");
+    CHECK(vi.draw_index2_count == 1u && vi.draw_auto_count == 2u &&
+          vi.interpass_tex_inv_count == 2u && vi.eop_fence_count == 1u &&
+          vi.tail_nop_count == 2u && vi.db_sw_mode24_count >= 1u,
+          "W15 validate_info: 1 indexed + 2 auto draws, 2 interpass invs, 1 EOP fence, 2 tail NOPs");
+
+    nvmtl_g2_multipass_validate_info g2vi;
+    CHECK(nvmtl_g2_validate_multipass_ib(r.m.last_ib, (size_t)r.m.last_ib_dwords, 3u, 1, &g2vi) ==
+              NVMTL_G2_OK,
+          "W15 G2 multi-pass validator accepts 3-pass IB");
+    CHECK(g2vi.pass_count == 3u && g2vi.draw_count == 3u &&
+          g2vi.interpass_barrier_count == 2u && g2vi.eop_fence_count == 1u &&
+          g2vi.tail_nop_count == 2u,
+          "W15 G2 multi-pass validate info: 3 passes, 3 draws, 2 barriers, 1 fence");
+
+    /* Negative validator parity: wrong pass count, missing barrier invalidation, 4x MSAA tamper. */
+    {
+        const size_t ndw = (size_t)r.m.last_ib_dwords;
+        uint32_t *copy = (uint32_t *)malloc(ndw * sizeof(uint32_t));
+        CHECK(copy != NULL, "W15 tamper buffer allocated");
+        if (copy) {
+            memcpy(copy, r.m.last_ib, ndw * sizeof(uint32_t));
+            nvmtl_g2_multipass_validate_info bad;
+            CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw, 2u, 1, &bad) != NVMTL_G2_OK &&
+                  bad.error_reason != NULL,
+                  "W15 G2 multi-pass validator rejects wrong expected_passes");
+            CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw, 3u, 0, &bad) != NVMTL_G2_OK,
+                  "W15 G2 multi-pass validator rejects unexpected EOP fence");
+            if (wt.full_inv_acquire_count >= 1u) {
+                const uint32_t gpos = wt.full_inv_acquire_gcr_pos[0];
+                const uint32_t saved = copy[gpos];
+                copy[gpos] = NVMTL_GFX11_S_587_SEQ(NVMTL_GFX11_V_587_SEQ_FORWARD);
+                CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw, 3u, 1, &bad) != NVMTL_G2_OK &&
+                      strstr(bad.error_reason ? bad.error_reason : "", "inter-pass") != NULL,
+                      "W15 G2 multi-pass validator rejects missing TCP/GL1/GL2 inter-pass invalidation");
+                copy[gpos] = saved;
+            }
+            if (wt.cb_color0_attrib_count >= 1u) {
+                const uint32_t apos = wt.cb_color0_attrib_pos[0];
+                const uint32_t saved = copy[apos];
+                copy[apos] = saved | NVMTL_S_028C74_NUM_FRAGMENTS_GFX11(1u);
+                CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw, 3u, 1, &bad) != NVMTL_G2_OK &&
+                      strstr(bad.error_reason ? bad.error_reason : "", "1x-only") != NULL,
+                      "W15 G2 multi-pass validator rejects 4x MSAA NUM_FRAGMENTS on any pass");
+                copy[apos] = saved;
+            }
+            CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw, 3u, 1, &bad) == NVMTL_G2_OK,
+                  "W15 restored IB validates cleanly again");
+            free(copy);
+        }
+    }
+
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+static void test_wave15_multipass_failclose_pass2_msaa(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_g2_runtime_stats_reset();
+
+    /* Pass 1 eligible BGRA8; Pass 2 uses 4x MSAA color/pipeline (strictly fail-closed to RADV). */
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 0;
+    a.indexed = 0;
+    nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&a);
+
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.use_rt1 = 0;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.textured = 1;
+    b.sample_va = a.rt0_va;
+    b.sample_va_a = a.rt0_va_a;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    b.msaa4 = 1;
+    nvmtl_g2_runtime_capture *p2 = mp_make_g2_pass(&b);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(cb && p1 && p2, "W15 failclose captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p2, 1) == 0, "W15 failclose 2-pass chain added");
+
+    nvmtl_mp_stats_reset();
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc == 0) fprintf(stderr, "W15 MSAA pass2 unexpectedly encoded\n");
+    CHECK(rc == -1 && r.m.submit_calls == 0, "W15 pass2 4x MSAA fails whole CB closed with 0 submissions");
+    CHECK(r.res.fallback_mask == NVMTL_MP_FB_PASS_INELIGIBLE,
+          "W15 pass2 MSAA => whole-CB PASS_INELIGIBLE fallback mask");
+    CHECK(nvmtl_mp_last_error()[0] != '\0', "W15 pass2 MSAA refusal diagnostic populated");
+    nvmtl_mp_stats st;
+    nvmtl_mp_stats_get(&st);
+    CHECK(st.multipass_fallbacks == 1ull &&
+          st.fallback_reason_hist[NVMTL_MP_FB_BIT_PASS_INELIGIBLE] == 1ull &&
+          st.multipass_submits == 0ull,
+          "W15 pass2 MSAA => exactly one multipass fallback, 0 submits");
+    /* G2 multi-pass pass encoding must not touch single-pass G2 attempt/fallback telemetry. */
+    {
+        nvmtl_g2_runtime_stats g2st;
+        nvmtl_g2_runtime_stats_get(&g2st);
+        CHECK(g2st.g2_attempts == 0ull && g2st.g2_fallbacks == 0ull && g2st.g2_draws == 0ull,
+              "W15 pass2 MSAA refusal keeps single-pass G2 telemetry isolated");
+    }
+
+    /* Bridge-level zero-leak contract: retain called once, release called once, zero submits. */
+    {
+        mp_bridge_mock bm;
+        memset(&bm, 0, sizeof bm);
+        nvmtl_mp_bridge_io bio;
+        memset(&bio, 0, sizeof bio);
+        bio.retain_resources = mp_bridge_mock_retain;
+        bio.release_resources = mp_bridge_mock_release;
+        bio.ctx = &bm;
+        bio.io = r.io;
+        nvmtl_mp_bridge_configure(NULL, 1);
+        CHECK(nvmtl_mp_bridge_commit(cb, &bio, &r.res) == -1 &&
+              r.m.submit_calls == 0 && bm.retain_calls == 1 && bm.release_calls == 1,
+              "W15 bridge releases retained resources on whole-CB MSAA fallback (zero BO leak)");
+    }
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+static void test_wave15_shadow_diff_multipass_span_safety(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+
+    /* 2-pass G2 chain: pass1 RT0 (BGRA8) -> pass2 samples RT0 -> RT MP_G1_RT_VA (BGRA8). */
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 1;
+    a.indexed = 0;
+    nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&a);
+
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.use_rt1 = 0;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.textured = 1;
+    b.sample_va = a.rt0_va;
+    b.sample_va_a = a.rt0_va_a;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    nvmtl_g2_runtime_capture *p2 = mp_make_g2_pass(&b);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(cb && p1 && p2, "W15 shadow-diff captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p2, 1) == 0, "W15 shadow-diff chain added");
+
+    /* Last-pass accessor reports the final pass color0 exactly (not the intermediate producer). */
+    int is_g2 = 0;
+    uint32_t w = 0u, h = 0u, pitch = 0u, fmt = 0u, load = 0u;
+    uint64_t va = 0ull;
+    CHECK(nvmtl_mp_cb_capture_last_color0_info(cb, &is_g2, &w, &h, &pitch, &fmt, &load, &va) == 0 &&
+          is_g2 == 1 && w == 64u && h == 64u && pitch == 256u &&
+          fmt == NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM && va == MP_G1_RT_VA,
+          "W15 shadow-diff last color0 info = final pass (BGRA8 64x64 pitch 256 MP_G1_RT_VA)");
+
+    /* Exact span check: undersized shadow BO is refused (intermediate + final VA untouched). */
+    const uint64_t shadow_va = 0xFFFF800000900000ull;
+    const uint64_t exact_span = (uint64_t)pitch * (uint64_t)h; /* 16384 */
+    CHECK(nvmtl_mp_cb_capture_override_last_color0_va(cb, shadow_va, exact_span - 1ull) == -1,
+          "W15 shadow-diff override refuses undersized shadow BO (< pitch*height)");
+    CHECK(nvmtl_mp_cb_capture_override_last_color0_va(cb, shadow_va | 0xFFull, exact_span) == -1,
+          "W15 shadow-diff override refuses unaligned shadow VA");
+    r.io.fence_va = 0ull;
+    CHECK(nvmtl_mp_encode_and_submit(cb, &r.io, &r.res) == 0, "W15 shadow-diff chain encodes");
+    {
+        w15_trace wt;
+        memset(&wt, 0, sizeof wt);
+        CHECK(mp_walk_packets(r.m.last_ib, (size_t)r.m.last_ib_dwords - 2u, w15_trace_cb, &wt) == 0 &&
+              wt.color0_base_count == 2u &&
+              wt.color0_base_lo[0] == w15_va_lo256(MP_G2_RT0_VA) &&
+              wt.color0_base_lo[1] == w15_va_lo256(MP_G1_RT_VA),
+              "W15 refused override leaves both pass color0 VAs untouched");
+        CHECK(w15_rd32(r.set0, 0u) == w15_va_lo256(MP_G2_RT0_VA),
+              "W15 refused override leaves producer T# VA untouched");
+    }
+
+    /* Exact-span override rewrites ONLY the final pass color0; producer RT + producer T# stay intact. */
+    CHECK(nvmtl_mp_cb_capture_override_last_color0_va(cb, shadow_va, exact_span) == 0,
+          "W15 shadow-diff override accepts exact-span shadow BO");
+    CHECK(nvmtl_mp_encode_and_submit(cb, &r.io, &r.res) == 0, "W15 shadow-diff overridden chain encodes");
+    {
+        w15_trace wt;
+        memset(&wt, 0, sizeof wt);
+        CHECK(mp_walk_packets(r.m.last_ib, (size_t)r.m.last_ib_dwords - 2u, w15_trace_cb, &wt) == 0 &&
+              wt.color0_base_count == 2u,
+              "W15 overridden 2-pass IB framing intact");
+        CHECK(wt.color0_base_lo[0] == w15_va_lo256(MP_G2_RT0_VA) &&
+              wt.color0_base_lo[1] == w15_va_lo256(shadow_va),
+              "W15 override redirects ONLY final pass color0; intermediate RTT VA preserved");
+        CHECK(w15_rd32(r.set0, 0u) == w15_va_lo256(MP_G2_RT0_VA),
+              "W15 override leaves Pass 2 sampled producer T# VMID-B VA unchanged (no feedback corruption)");
+    }
+
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+/* ---- Main -------------------------------------------------------------------------------------------------------- */
+
 int main(void)
 {
     test_gate_default_off();
@@ -2108,6 +2520,9 @@ int main(void)
     test_shadow_diff_multipass_report();
     test_multipass_telemetry();
     test_p10_3b_multipass_bridge();
+    test_wave15_g2_three_pass_rtt_chain();
+    test_wave15_multipass_failclose_pass2_msaa();
+    test_wave15_shadow_diff_multipass_span_safety();
 
     printf("test_native_render_multipass: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

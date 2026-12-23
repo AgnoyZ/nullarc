@@ -2791,6 +2791,23 @@ test-wave14-nm1: $(TEST_BIN_DIR)/test_native_render_g2_runtime $(TEST_BIN_DIR)/t
 	python3 -B tests/test_wave14_nm1_g2_msaa_formats_indexed_rtt.py
 	@echo "test-wave14-nm1: OK (G2 native 4x MSAA resolve, formats+Depth16, indexed/instanced draws, same-CB RTT)"
 
+# ---- Wave 15 W15-NM1 (Item 262): same-CB multi-pass G2 RTT closure (default-on under NVMTL_RENDER_G2=1) ----
+W15_REAL_DYLIB := /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib
+.PHONY: test-wave15-nm1
+test-wave15-nm1: $(TEST_BIN_DIR)/test_native_render_g2_runtime $(TEST_BIN_DIR)/test_native_render_g2 $(TEST_BIN_DIR)/test_native_render_multipass $(TEST_BIN_DIR)/test_native_render_g2_probe
+	@d="$(W15_REAL_DYLIB)"; \
+	if [ -r "$$d" ]; then \
+	    NVMTL_G2_TEST_DYLIB="$$d" ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_runtime; \
+	else \
+	    ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_runtime; \
+	fi
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_multipass
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_probe
+	python3 -B tests/test_metal_native_render_g2_probe.py
+	python3 -B tests/test_wave15_nm1_g2_multipass_rtt.py
+	@echo "test-wave15-nm1: OK (same-CB multi-pass G2 RTT default-on under NVMTL_RENDER_G2=1, kill switch, 3-pass chain, fail-closed MSAA whole CB, shadow-diff span safety, real-dylib G2 bridge)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \
