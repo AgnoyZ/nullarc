@@ -483,6 +483,19 @@ fill_graphics_layout(const air_nir_shader *sh, const air_nir_stats *stats, nulla
       dst->size = 2u;
       next_ud += 2u;
    }
+   if (sh->has_base_instance && out->n_arg_slots < NULLARC_AIR_NIR_MAX_SLOTS) {
+      /* Phase 18: air.base_instance graphics sysval. VS reserves the {base_vertex, start_instance} pair
+       * after the optional attribute ring / vertex-input table so start_instance matches the driver's
+       * appended VS USER_DATA pair; PS reserves the single start_instance word after the optional Set-0
+       * descriptor table. Neither counts toward n_scalars (no Metal scalar binding owns it). */
+      const uint32_t words = (sh->stage == AIR_NIR_STAGE_VERTEX) ? 2u : 1u;
+      nullarc_air_nir_arg_slot *dst = &out->arg_slots[out->n_arg_slots++];
+      dst->kind = NULLARC_AIR_NIR_SLOT_BASE_INSTANCE;
+      dst->index = 0u;
+      dst->offset = next_ud;
+      dst->size = words;
+      next_ud += words;
+   }
 }
 
 uint32_t

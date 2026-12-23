@@ -70,6 +70,8 @@ typedef enum {
    AIR_ARG_FRAG_COLOR_IN,     /* Phase 14: !air.fragment air.render_target input (framebuffer fetch; offline zero) */
    AIR_ARG_PATCH_ID,          /* Phase 17: post-tessellation VS air.patch_id (1 USER_DATA word) */
    AIR_ARG_POSITION_IN_PATCH, /* Phase 17: post-tessellation VS air.position_in_patch (2 USER_DATA words, float2) */
+   AIR_ARG_POINT_COORD,       /* Phase 18: fragment air.point_coord -> PT_SPRITE_TEX PS input slot (float2) */
+   AIR_ARG_BASE_INSTANCE,     /* Phase 18: uint air.base_instance -> VS {base_vertex, base_instance} pair or PS word */
 } air_arg_kind;
 
 typedef enum {
@@ -225,6 +227,10 @@ struct air_nir_shader {
    bool vs_has_pos_in_patch;
    struct ac_arg patch_id_arg;      /* VS USER_DATA: 1 word (patch id) */
    struct ac_arg patch_pos_arg;     /* VS USER_DATA: 2 words (float2 in-patch coordinate) */
+   /* Phase 18: air.base_instance graphics sysval. VS reserves a 2-word USER_DATA pair {base_vertex,
+    * start_instance} so it matches the driver's existing appended VS pair and start_instance lands in the
+    * second word; PS declares the single start_instance word (G2 runtime rejects it fail-closed for now). */
+   bool has_base_instance;
    unsigned num_scalar_words;       /* scalar-equivalent USER_DATA words in the direct layout */
    unsigned ps_num_interp;          /* number of VARYING_SLOT_VAR* interpolated by PS (<= 32) */
    unsigned ps_num_mrt;             /* highest written color render target index + 1 (1..8) */
@@ -241,6 +247,7 @@ struct air_nir_shader {
    bool ps_uses_frag_coord;
    bool ps_uses_front_face;
    bool ps_uses_sample_mask_in;
+   bool ps_uses_point_coord;
    bool ps_uses_persp_center;
    bool ps_uses_linear_center;
 

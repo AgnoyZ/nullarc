@@ -88,14 +88,16 @@ static int gl_check_isa(const nullarc_air_nir_graphics_result_t *r, uint32_t sta
          * allocate ring-offset copies into different SGPRs, so the exact first dword no longer applies; the G2
          * runtime's own validate_vs() keeps the strict check for the fixed live form. */
         int has_vertex_input_table = 0;
+        int has_base_instance_slot = 0;
         for (uint32_t i = 0; i < r->n_arg_slots && i < NULLARC_AIR_NIR_MAX_SLOTS; i++) {
-            if (r->arg_slots[i].kind == NULLARC_AIR_NIR_SLOT_VERTEX_INPUT_TABLE) {
+            if (r->arg_slots[i].kind == NULLARC_AIR_NIR_SLOT_VERTEX_INPUT_TABLE)
                 has_vertex_input_table = 1;
-                break;
-            }
+            if (r->arg_slots[i].kind == NULLARC_AIR_NIR_SLOT_BASE_INSTANCE)
+                has_base_instance_slot = 1;
         }
-        const int classic_ngg = !has_vertex_input_table && r->n_buffers <= 1u && r->n_scalars == 0u &&
-                                r->vs_param_exports > 0u && r->attr_ring_sgpr_offset == 2u;
+        const int classic_ngg = !has_vertex_input_table && !has_base_instance_slot && !r->has_textures &&
+                                r->n_buffers <= 1u && r->n_scalars == 0u && r->vs_param_exports > 0u &&
+                                r->attr_ring_sgpr_offset == 2u;
         if (classic_ngg && words[0] != NVMTL_AIR_NIR_GFX_NGG_VS_SGPR_PREFIX_DW0)
             return gl_fail(err, err_len, "NGG-VS ISA missing s[0:1] ring_offsets prefix (0xBE8E010C)");
     } else {
@@ -196,6 +198,7 @@ static int gl_validate_direct(const nullarc_air_nir_graphics_result_t *r, uint32
     uint32_t mask = 0u;
     uint64_t seen_b = 0u, seen_s = 0u;
     uint32_t seen_desc = 0u, seen_vi = 0u;
+    uint32_t seen_bi = 0u;
     uint32_t buf_off[NVMTL_AIR_NIR_GFX_MAX_BUFFERS];
     uint32_t sc_off[NVMTL_AIR_NIR_GFX_MAX_SCALARS];
     for (uint32_t i = 0; i < NVMTL_AIR_NIR_GFX_MAX_BUFFERS; i++)
@@ -239,6 +242,18 @@ static int gl_validate_direct(const nullarc_air_nir_graphics_result_t *r, uint32
             seen_vi = 1u;
             if (info)
                 info->vertex_input_sgpr_offset = s->offset;
+        } else if (s->kind == NULLARC_AIR_NIR_SLOT_BASE_INSTANCE) {
+            if (s->index != 0u || seen_bi != 0u)
+                return gl_fail(err, err_len, "direct base_instance slot is unexpected or duplicated");
+            const uint32_t want_words = (stage == NULLARC_AIR_NIR_STAGE_VERTEX) ? 2u : 1u;
+            if (s->size != want_words)
+                return gl_fail(err, err_len,
+                               "direct base_instance slot width disagrees with the stage (VS 2 / PS 1)");
+            if (gl_mark_sgpr(&mask, s->offset, s->size, r->user_sgprs, "base_instance", err, err_len) != 0)
+                return -1;
+            seen_bi = 1u;
+            if (info)
+                info->base_instance_sgpr_offset = s->offset;
         } else {
             return gl_fail(err, err_len, "direct argument slot has an unknown kind");
         }
@@ -306,7 +321,7 @@ static int gl_validate_arg_table(const nullarc_air_nir_graphics_result_t *r, uin
 
     uint32_t ud_mask = 0x3u;   /* USER_DATA[0:1] = 8-byte-aligned argument-table GPUVA */
     uint64_t seen_b = 0u, seen_s = 0u;
-    uint32_t seen_desc = 0u, seen_vi = 0u;
+    uint32_t seen_desc = 0u, seen_vi = 0u, seen_bi = 0u;
 
     /* Table byte ranges for overlap checking. */
     uint32_t tab_off[NULLARC_AIR_NIR_MAX_SLOTS];
@@ -358,6 +373,18 @@ static int gl_validate_arg_table(const nullarc_air_nir_graphics_result_t *r, uin
             seen_vi = 1u;
             if (info)
                 info->vertex_input_sgpr_offset = s->offset;
+        } else if (s->kind == NULLARC_AIR_NIR_SLOT_BASE_INSTANCE) {
+            if (s->index != 0u || seen_bi != 0u)
+                return gl_fail(err, err_len, "argument-table base_instance slot is unexpected or duplicated");
+            const uint32_t want_words = (stage == NULLARC_AIR_NIR_STAGE_VERTEX) ? 2u : 1u;
+            if (s->size != want_words)
+                return gl_fail(err, err_len,
+                               "argument-table base_instance slot width disagrees with the stage (VS 2 / PS 1)");
+            if (gl_mark_sgpr(&ud_mask, s->offset, s->size, r->user_sgprs, "base_instance", err, err_len) != 0)
+                return -1;
+            seen_bi = 1u;
+            if (info)
+                info->base_instance_sgpr_offset = s->offset;
         } else {
             return gl_fail(err, err_len, "argument-table slot has an unknown kind");
         }
@@ -439,8 +466,19 @@ int nvmtl_air_nir_gfx_layout_validate(const nullarc_air_nir_graphics_result_t *r
 
     if (r->user_sgprs > NVMTL_AIR_NIR_GFX_MAX_USER_SGPRS)
         return gl_fail(err, err_len, "user_sgprs exceeds the hardware 16-SGPR limit");
-    if (r->user_sgprs == 1u)
-        return gl_fail(err, err_len, "user_sgprs == 1 is not a valid graphics USER_DATA layout");
+    if (r->user_sgprs == 1u) {
+        /* Phase 18: a PS shader whose only USER_DATA word is the air.base_instance slot is a valid direct
+         * layout; every other one-word layout remains refused (the historical invalid shape). */
+        int base_instance_only = 0;
+        for (uint32_t i = 0; i < r->n_arg_slots && i < NULLARC_AIR_NIR_MAX_SLOTS; i++) {
+            const nullarc_air_nir_arg_slot *s = &r->arg_slots[i];
+            if (s->kind == NULLARC_AIR_NIR_SLOT_BASE_INSTANCE && s->index == 0u && s->size == 1u &&
+                s->offset == 0u)
+                base_instance_only = 1;
+        }
+        if (!base_instance_only)
+            return gl_fail(err, err_len, "user_sgprs == 1 is not a valid graphics USER_DATA layout");
+    }
     if (r->n_buffers > max_buffers)
         return gl_fail(err, err_len, "n_buffers exceeds the graphics binding contract limit (max 8)");
     if (r->n_scalars > max_scalars)
