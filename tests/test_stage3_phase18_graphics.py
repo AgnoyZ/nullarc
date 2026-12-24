@@ -168,7 +168,7 @@ def parse_compute_output(text: str):
 
 
 def ensure_loader_bin():
-    r = run(["make", "-j1", str(LOADER_BIN)])
+    r = run(["make", "-j1", str(LOADER_BIN.relative_to(ROOT))])
     if r.returncode != 0:
         raise AssertionError(f"build test_air_nir_loader failed: {r.stdout}\n{r.stderr}")
     return LOADER_BIN

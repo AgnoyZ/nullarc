@@ -453,6 +453,8 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(
     const nvmtl_g1_exec_tiled_depth_tex_desc_ex *t,
     uint32_t out_t[8])
 {
+    _Static_assert((uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X,
+                   "NVMTL_G1_TILING_TILED_64KB_Z_X must carry GFX11 SW_MODE 24 (SW_64KB_Z_X)");
     if (!t || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
 
     /* Strict fail-closed metadata contract: 2D, 1 mip, 1 layer, 1 sample, explicit depth format only. */

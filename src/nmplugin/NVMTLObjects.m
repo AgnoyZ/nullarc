@@ -3563,6 +3563,17 @@ static void nvmtl_g1_shadow_fill_surface(NVMTLTexture *t,
             out->slice_stride_bytes = root->_g2NativeSliceStride
                                           ? (uint64_t)root->_g2NativeSliceStride
                                           : (uint64_t)root->_g2NativePitch * (uint64_t)out->height;
+    } else if (root->_g2NativeBuf && root->_g2NativeSize > 0ull && root->_g2NativePitch == 0u) {
+        /* Wave 18A-4 (Item 270): private VMID-B G2 depth plane (D32F / D16; depth/stencil plans have
+         * _g2NativePitch == 0, 64 KiB-aligned SW_64KB_Z_X backing). NVMTL_G1_TILING_TILED_64KB_Z_X carries
+         * sw_mode 24 and row_pitch_bytes stays 0 (tiled planes have no linear pitch). Only the G2
+         * sampled-depth seam consumes this tiling for D32F/D16; the G1 planner/runtime keeps it
+         * fail-closed (NVMTL_G1_FB_TILED_SURFACE), and RADV-only planes below stay OPTIMAL_TILED. */
+        out->tiling = NVMTL_G1_TILING_TILED_64KB_Z_X;
+        out->row_pitch_bytes = 0u;
+        out->alloc_bytes = root->_g2NativeSize;
+        out->vmid_b_va = nvmtl_vk_native_buf_va(root->_g2NativeBuf);
+        out->vmid_a_va = 0ull;
     } else {
         out->tiling = NVMTL_G1_TILING_OPTIMAL_TILED;
         const uint32_t bpp = nvmtl_g1_format_bpp(out->format);
