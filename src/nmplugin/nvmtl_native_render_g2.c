@@ -978,6 +978,18 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
             }
             if (d->ps.ubo_va != 0ull && !g2_is_valid_va(d->ps.ubo_va, 4u))
                 e.reject_mask |= NVMTL_G2_REJECT_SHADER_META;
+            /* Wave 18B W18B-NM1 (Item 272): per-draw PS Set-0 descriptor table override validation.
+             * 0 inherits pass->set0_table_va; a non-zero override (or a dirty re-emit request) must
+             * resolve to a non-zero 64B-aligned high-window VMID-B Set-0 table VA. */
+            {
+                const uint64_t ps_tbl_va = (d->ps_desc_table_va != 0ull)
+                                               ? d->ps_desc_table_va : pass->set0_table_va;
+                if ((d->ps_desc_table_va != 0ull || d->ps_desc_table_dirty != 0u) &&
+                    (ps_tbl_va == 0ull || !g2_is_valid_va(ps_tbl_va, 64u) ||
+                     (uint32_t)(ps_tbl_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH)) {
+                    e.reject_mask |= NVMTL_G2_REJECT_TEXTURE_DESC;
+                }
+            }
             if ((d->ps.rsrc2 & 1u) != 0u)
                 any_scratch_en = 1;
             if (pass->color_target_count > 0u) {
@@ -1846,7 +1858,8 @@ static uint32_t g2_calc_db_shader_control(const nvmtl_g2_ps_desc_t *ps)
 }
 
 static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_desc_t *pass,
-                                      const nvmtl_g2_draw_t *d, const nvmtl_g2_draw_t *prev)
+                                      const nvmtl_g2_draw_t *d, const nvmtl_g2_draw_t *prev,
+                                      uint64_t ps_desc_table_va, int ps_desc_table_dirty)
 {
     nvmtl_g2_status_t st;
     const int first = (prev == NULL);
@@ -2041,12 +2054,15 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
             ps_ud[b * 2u + 1u] = (uint32_t)(va >> 32);
             if (ps_ud_n < b * 2u + 2u) ps_ud_n = b * 2u + 2u;
         }
-        /* Wave 7C / P10-3b: Set-0 T#/S# descriptor table BDA after the PS buffer BDAs. */
+        /* Wave 7C / P10-3b: Set-0 T#/S# descriptor table BDA after the PS buffer BDAs.
+         * Wave 18B W18B-NM1 (Item 272): use the effective per-draw table VA (pass-level
+         * set0_table_va unless this draw overrides it). A dirty/changed draw also emits a
+         * dedicated SET_SH_REG pair below. */
         if (ps_tex) {
             const uint32_t off = ps_nb * 2u;
             if (off + 2u > NVMTL_GFX11_MAX_USER_SGPRS) return NVMTL_G2_ERR_ARG;
-            ps_ud[off] = (uint32_t)(pass->set0_table_va & 0xFFFFFFFFull);
-            ps_ud[off + 1u] = (uint32_t)(pass->set0_table_va >> 32);
+            ps_ud[off] = (uint32_t)(ps_desc_table_va & 0xFFFFFFFFull);
+            ps_ud[off + 1u] = (uint32_t)(ps_desc_table_va >> 32);
             if (ps_ud_n < off + 2u) ps_ud_n = off + 2u;
         }
         if (ps_ud_n > NVMTL_GFX11_MAX_USER_SGPRS) return NVMTL_G2_ERR_ARG;
@@ -2054,6 +2070,20 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
             if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, ps_ud, ps_ud_n)) != NVMTL_G2_OK)
                 return st;
         }
+    }
+    /* Wave 18B W18B-NM1 (Item 272): dedicated PS Set-0 descriptor-table SGPR pair update when a
+     * draw overrides the table VA or requests a dirty re-emit. Emitted at SPI_SHADER_USER_DATA_PS_0
+     * + off (off = 2*ps_nb, matching the Set-0 table slot after the PS buffer BDAs). */
+    if (ps_desc_table_dirty) {
+        const uint32_t off = ps_nb * 2u;
+        if (off + 2u > NVMTL_GFX11_MAX_USER_SGPRS) return NVMTL_G2_ERR_ARG;
+        const uint32_t tbl_pair[2] = {
+            (uint32_t)(ps_desc_table_va & 0xFFFFFFFFull),
+            (uint32_t)(ps_desc_table_va >> 32),
+        };
+        if ((st = g2_emit_sh_reg_seq(ib, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + off * 4u,
+                                     tbl_pair, 2u)) != NVMTL_G2_OK)
+            return st;
     }
 
     if (emit_all || prev->ps.spi_ps_input_ena != d->ps.spi_ps_input_ena ||
@@ -2353,13 +2383,32 @@ nvmtl_g2_status_t nvmtl_g2_emit_pass_ex(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_
     /* Wave 10 W10-NM1: emit per-draw dynamic-state deltas and per-draw pipeline state. */
     nvmtl_g2_draw_state_t cur_state;
     g2_pass_state(pass, &cur_state);
+    /* Wave 18B W18B-NM1 (Item 272): per-draw PS Set-0 descriptor table tracking. Initialized from
+     * pass->set0_table_va; a draw overrides it via ps_desc_table_va (0 = inherit) and
+     * ps_desc_table_dirty forces a SET_SH_REG re-emit of the table SGPR pair before the draw. */
+    uint64_t cur_ps_desc_table_va = pass->set0_table_va;
     for (uint32_t i = 0u; i < pass->draw_count; i++) {
         nvmtl_g2_draw_state_t eff_state;
         g2_effective_draw_state(pass, &pass->draws[i], &eff_state);
         if ((st = g2_emit_state_delta(ib, pass, &cur_state, &eff_state)) != NVMTL_G2_OK) goto fail;
         cur_state = eff_state;
-        if ((st = g2_emit_draw(ib, pass, &pass->draws[i], i > 0u ? &pass->draws[i - 1u] : NULL)) != NVMTL_G2_OK)
+        const nvmtl_g2_draw_t *d = &pass->draws[i];
+        const uint64_t want_ps_desc_table_va = (d->ps_desc_table_va != 0ull)
+                                                   ? d->ps_desc_table_va : pass->set0_table_va;
+        const int ps_desc_table_dirty = (d->ps_desc_table_dirty != 0u) ||
+                                        (want_ps_desc_table_va != cur_ps_desc_table_va);
+        if (ps_desc_table_dirty) {
+            if (want_ps_desc_table_va == 0ull ||
+                !g2_is_valid_va(want_ps_desc_table_va, 64u) ||
+                (uint32_t)(want_ps_desc_table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
+                st = NVMTL_G2_ERR_ARG;
+                goto fail;
+            }
+        }
+        if ((st = g2_emit_draw(ib, pass, d, i > 0u ? &pass->draws[i - 1u] : NULL,
+                               want_ps_desc_table_va, ps_desc_table_dirty)) != NVMTL_G2_OK)
             goto fail;
+        if (ps_desc_table_dirty) cur_ps_desc_table_va = want_ps_desc_table_va;
     }
 
     if ((st = g2_emit_pass_flush_eop(ib, pass, &elig)) != NVMTL_G2_OK) goto fail;
@@ -2429,6 +2478,10 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
     uint32_t vp_xscale = 0u, vp_yscale = 0u, vp_zscale = 0u, vp_min = 0u, vp_max = 0u;
     int have_win_tl = 0, have_win_br = 0;
     uint32_t win_tl = 0u, win_br = 0u;
+    /* Wave 18B W18B-NM1 (Item 272): trailing PS user-data SGPR pair tracking for per-draw
+     * PS Set-0 descriptor-table validation (G2 ABI: buffer BDAs followed by the Set-0 table). */
+    int saw_ps_ud = 0;
+    uint32_t ps_ud_last_lo = 0u, ps_ud_last_hi = 0u;
 
     size_t pos = 0u;
     while (pos < ndw) {
@@ -2709,6 +2762,15 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                 return g2_fail_val(info, (uint32_t)pos, "SET_SH_REG address out of SH space");
 
             info->sh_reg_writes += nvals;
+            /* Wave 18B W18B-NM1 (Item 272): remember the trailing 64-bit pair of any PS user-data
+             * write so the draw site can validate a per-draw Set-0 descriptor-table VA update. */
+            if (base_reg >= NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 &&
+                base_reg < NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + NVMTL_GFX11_MAX_USER_SGPRS * 4u &&
+                nvals >= 2u) {
+                ps_ud_last_lo = ib[pos + 2u + nvals - 2u];
+                ps_ud_last_hi = ib[pos + 2u + nvals - 1u];
+                saw_ps_ud = 1;
+            }
             for (uint32_t i = 0u; i < nvals; i++) {
                 const uint32_t r = base_reg + i * 4u;
                 const uint32_t v = ib[pos + 2u + i];
@@ -2813,6 +2875,15 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
 
             if (!info->saw_vrs_override_1x1 || !info->saw_ge_vrs_rate_1x1)
                 return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x1 VRS cold-state reset before draw");
+            /* Wave 18B W18B-NM1 (Item 272): a PS Set-0 descriptor-table update must resolve to a
+             * non-zero 64B-aligned high-window VMID-B table VA (fail closed on zero/misaligned). */
+            if (saw_ps_ud) {
+                if (ps_ud_last_lo == 0u && ps_ud_last_hi == 0u)
+                    return g2_fail_val(info, (uint32_t)pos, "PS Set-0 descriptor table VA is zero");
+                if (ps_ud_last_hi == NVMTL_PM4_DESC_PTR_HIGH && (ps_ud_last_lo & 0x3Fu) != 0u)
+                    return g2_fail_val(info, (uint32_t)pos,
+                                       "PS Set-0 descriptor table VA not 64-byte aligned");
+            }
             if (sample_locs_bits != 0xF)
                 return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x sample-loc reset before draw");
             if (msaa_state_sc != 0u && msaa_state_sc != 1u)
@@ -3013,6 +3084,36 @@ static nvmtl_g2_status_t g2_mp_fail_val(nvmtl_g2_multipass_validate_info *info, 
     return NVMTL_G2_ERR_VALIDATE;
 }
 
+/* Wave 18B W18B-NM1 (Item 272): total CONTEXT_CONTROL segments in a multi-pass IB = G2 passes +
+ * per-pass G0 color-clear prefixes (bounded at NVMTL_G2_MAX_CLEAR_PREFIXES_PER_PASS per pass). */
+#define G2_MP_MAX_SEGMENTS \
+    (NVMTL_G2_MAX_MULTIPASS_PASSES * (1u + NVMTL_G2_MAX_CLEAR_PREFIXES_PER_PASS))
+
+/* Wave 18B W18B-NM1 (Item 272): every G2 pass preamble unconditionally emits an SPI_TMPRING_SIZE
+ * reset; G0 color-clear prefixes never do. Used to prevent a malformed G2 pass segment from being
+ * reclassified as a color-clear prefix segment. */
+static int g2_segment_has_spi_tmpring_size(const uint32_t *ib, size_t ndw)
+{
+    size_t pos = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload_dw = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (payload_dw > ndw - pos - 1u) return 0;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && payload_dw >= 2u) {
+            const uint32_t raw_idx = ib[pos + 1u];
+            const uint32_t nvals = payload_dw - 1u;
+            const uint32_t base_reg = NVMTL_GFX11_CONTEXT_REG_BASE + ((raw_idx & 0xFFFFu) << 2);
+            for (uint32_t i = 0u; i < nvals; i++) {
+                if (base_reg + i * 4u == NVMTL_G2_R_0286E8_SPI_TMPRING_SIZE) return 1;
+            }
+        }
+        pos += 1u + (size_t)payload_dw;
+    }
+    return 0;
+}
+
 nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
                                                  uint32_t expected_passes,
                                                  int expect_fence,
@@ -3030,9 +3131,9 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
                                         NVMTL_GFX11_S_587_GL1_INV(1u) |
                                         NVMTL_GFX11_S_587_GL2_INV(1u);
 
-    size_t ctx_off[NVMTL_G2_MAX_MULTIPASS_PASSES];
-    uint32_t seg_barrier_acq[NVMTL_G2_MAX_MULTIPASS_PASSES];
-    uint32_t seg_db_cold_reset[NVMTL_G2_MAX_MULTIPASS_PASSES];
+    size_t ctx_off[G2_MP_MAX_SEGMENTS];
+    uint32_t seg_barrier_acq[G2_MP_MAX_SEGMENTS];
+    uint32_t seg_db_cold_reset[G2_MP_MAX_SEGMENTS];
     memset(ctx_off, 0, sizeof ctx_off);
     memset(seg_barrier_acq, 0, sizeof seg_barrier_acq);
     memset(seg_db_cold_reset, 0, sizeof seg_db_cold_reset);
@@ -3042,6 +3143,10 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
     int saw_draw = 0;
     uint32_t fence_count = 0u;
     size_t fence_off = 0u;
+    /* Wave 18B W18B-NM1 (Item 272): GFX11 sample-location invariant at every draw (including G0
+     * color-clear prefix draws): effective SPI_BARYC_CNTL must be 0x00020000. */
+    int saw_baryc_write = 0;
+    uint32_t cur_baryc_cntl = 0u;
 
     size_t pos = 0u;
     while (pos < ndw) {
@@ -3065,8 +3170,8 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
         } else if (op == NVMTL_GFX11_PKT3_CONTEXT_CONTROL) {
             if (payload_dw != 2u)
                 return g2_mp_fail_val(info, "CONTEXT_CONTROL must have 2 payload dwords");
-            if (n_ctx >= NVMTL_G2_MAX_MULTIPASS_PASSES)
-                return g2_mp_fail_val(info, "too many pass preambles in multi-pass IB");
+            if (n_ctx >= G2_MP_MAX_SEGMENTS)
+                return g2_mp_fail_val(info, "too many pass/clear preambles in multi-pass IB");
             ctx_off[n_ctx++] = pos;
             cur_seg = (int32_t)(n_ctx - 1u);
         } else if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO || op == NVMTL_G2_PKT3_DRAW_INDEX_2) {
@@ -3074,6 +3179,8 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
                 return g2_mp_fail_val(info, "draw before first PKT3_CONTEXT_CONTROL pass preamble");
             if (fence_count > 0u)
                 return g2_mp_fail_val(info, "draw emitted after the final 64-bit EOP fence RELEASE_MEM");
+            if (!saw_baryc_write || cur_baryc_cntl != 0x00020000u)
+                return g2_mp_fail_val(info, "SPI_BARYC_CNTL != 0x00020000 (GFX11 sample invariant)");
             saw_draw = 1;
             last_draw_off = pos;
             info->draw_count++;
@@ -3133,6 +3240,9 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
                         return g2_mp_fail_val(info, "1x-only invariant: PA_SC_AA_CONFIG 4x MSAA in multi-pass IB");
                 } else if (r == NVMTL_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL && v == 0u) {
                     info->vrs_reset_count++;
+                } else if (r == NVMTL_R_0286E0_SPI_BARYC_CNTL) {
+                    saw_baryc_write = 1;
+                    cur_baryc_cntl = v;
                 } else if (r == NVMTL_R_028800_DB_DEPTH_CONTROL && v == 0u) {
                     info->db_reset_count++;
                     if (saw_draw && cur_seg >= 0) seg_db_cold_reset[cur_seg] = 1u;
@@ -3154,16 +3264,18 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
         pos += 1u + (size_t)payload_dw;
     }
 
-    info->pass_count = n_ctx;
-    if (n_ctx != expected_passes)
-        return g2_mp_fail_val(info, "multi-pass pass preamble count != expected_passes");
     if (ctx_off[0] != 0u)
         return g2_mp_fail_val(info, "first multi-pass pass must begin with PKT3_CONTEXT_CONTROL at offset 0");
-    if (info->draw_count == 0u)
-        return g2_mp_fail_val(info, "multi-pass IB contains zero draws");
 
-    /* Independent per-pass re-validation with the core G2 validator (1x-only, PWS split, VRS reset,
-     * SPI_PS_INPUT invariants, DB SW_MODE=24/ITERATE_256/64KiB align, bar-yc invariant, tail flush). */
+    /* Wave 18B W18B-NM1 (Item 272): classify every CONTEXT_CONTROL-delimited segment. A segment is
+     * either a G2 pass segment (validated by the core G2 validator) or a G0 color-clear prefix
+     * segment (validated strictly by the G0 render validator). Each G2 pass may be preceded by
+     * 0..NVMTL_G2_MAX_CLEAR_PREFIXES_PER_PASS clear prefixes; only G2 pass segments count against
+     * expected_passes, while every preamble (G2 + clear) is still bounded by G2_MP_MAX_SEGMENTS. */
+    uint32_t pass_ctx_idx[NVMTL_G2_MAX_MULTIPASS_PASSES];
+    uint32_t pass_count = 0u;
+    uint32_t clear_count = 0u;
+    uint32_t clear_run = 0u;
     for (uint32_t k = 0u; k < n_ctx; k++) {
         const size_t start = ctx_off[k];
         const size_t end = (k + 1u < n_ctx) ? ctx_off[k + 1u] : ndw;
@@ -3171,17 +3283,51 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
             return g2_mp_fail_val(info, "empty multi-pass pass segment");
         nvmtl_g2_validate_info_t sub;
         memset(&sub, 0, sizeof sub);
-        if (nvmtl_g2_validate_ib_ex(ib + start, end - start, 0, 1, &sub) != NVMTL_G2_OK)
+        if (nvmtl_g2_validate_ib_ex(ib + start, end - start, 0, 1, &sub) == NVMTL_G2_OK) {
+            if (sub.draw_packet_count == 0u)
+                return g2_mp_fail_val(info, "multi-pass pass segment contains zero draws");
+            if (pass_count >= expected_passes)
+                return g2_mp_fail_val(info, "multi-pass G2 pass preamble count != expected_passes");
+            pass_ctx_idx[pass_count++] = k;
+            clear_run = 0u;
+            continue;
+        }
+        /* Not a valid G2 pass segment: it must be a G0 color-clear prefix segment. Reject
+         * fail-closed if the segment carries G2-only state (SPI_TMPRING_SIZE) so a malformed G2
+         * pass can never be reclassified as a clear prefix. */
+        if (g2_segment_has_spi_tmpring_size(ib + start, end - start))
             return g2_mp_fail_val(info, sub.error_reason ? sub.error_reason
                                                           : "pass segment rejected by core G2 validator");
-        if (sub.draw_packet_count == 0u)
-            return g2_mp_fail_val(info, "multi-pass pass segment contains zero draws");
-        /* Between pass k and pass k+1 the coordinator must have emitted the inter-pass barrier:
-         * PWS ACQUIRE_MEM with full GLV/GL1/GL2 invalidation and DB_DEPTH_CONTROL=0 cold reset. */
-        if (k + 1u < n_ctx) {
-            if (seg_barrier_acq[k] == 0u)
+        nvmtl_gfx11_validate_info g0info;
+        if (nvmtl_pm4_gfx11_render_validate_ib(ib + start, end - start, &g0info) != NVMTL_GFX11_RENDER_OK)
+            return g2_mp_fail_val(info, g0info.error_reason ? g0info.error_reason
+                                                             : "malformed color-clear prefix segment");
+        if (g0info.draw_count != 1u || !g0info.saw_context_control)
+            return g2_mp_fail_val(info, "color-clear prefix segment must contain exactly one clear draw");
+        clear_count++;
+        clear_run++;
+        if (clear_run > NVMTL_G2_MAX_CLEAR_PREFIXES_PER_PASS)
+            return g2_mp_fail_val(info, "too many color-clear prefix segments before a G2 pass");
+    }
+
+    info->pass_count = pass_count;
+    info->clear_prefix_count = clear_count;
+    if (clear_run != 0u)
+        return g2_mp_fail_val(info, "multi-pass IB ends with a color-clear prefix without a following G2 pass");
+    if (pass_count != expected_passes)
+        return g2_mp_fail_val(info, "multi-pass G2 pass preamble count != expected_passes");
+    if (info->draw_count == 0u)
+        return g2_mp_fail_val(info, "multi-pass IB contains zero draws");
+
+    /* Between G2 pass k and pass k+1 the coordinator must have emitted the inter-pass barrier:
+     * PWS ACQUIRE_MEM with full GLV/GL1/GL2 invalidation and DB_DEPTH_CONTROL=0 cold reset.
+     * The barrier trails the G2 pass's last draw, so it is tracked on the G2 pass segment index. */
+    for (uint32_t k = 0u; k < pass_count; k++) {
+        if (k + 1u < pass_count) {
+            const uint32_t seg = pass_ctx_idx[k];
+            if (seg_barrier_acq[seg] == 0u)
                 return g2_mp_fail_val(info, "missing inter-pass PWS ACQUIRE_MEM TCP/GL1/GL2 invalidation");
-            if (seg_db_cold_reset[k] == 0u)
+            if (seg_db_cold_reset[seg] == 0u)
                 return g2_mp_fail_val(info, "missing inter-pass DB_DEPTH_CONTROL=0 cold-state reset");
             info->interpass_barrier_count++;
         }

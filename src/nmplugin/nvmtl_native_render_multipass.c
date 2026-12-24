@@ -21,6 +21,10 @@
 /* ---- Thread-Local Diagnostic & Atomic Telemetry ----------------------------------------------------------------- */
 
 static _Thread_local const char *mp_tls_err = NULL;
+/* Wave 18B W18B-NM1 (Item 272): exact TLS fallback mask of the most recent mp_fail() refusal
+ * (cleared at multipass entry/success) + current pass index for the NVMTL_RENDER_G2_LOG=1 line. */
+static _Thread_local uint64_t mp_tls_fail_mask = 0ull;
+static _Thread_local uint32_t mp_tls_pass_index = 0u;
 
 static uint64_t mp_st_attempts = 0ull;
 static uint64_t mp_st_submits = 0ull;
@@ -33,6 +37,20 @@ static uint64_t mp_st_reason_hist[NVMTL_MP_FB_REASON_COUNT];
 const char *nvmtl_mp_last_error(void)
 {
     return mp_tls_err ? mp_tls_err : "";
+}
+
+uint64_t nvmtl_mp_last_fail_mask(void)
+{
+    return mp_tls_fail_mask;
+}
+
+/* Wave 18B W18B-NM1 (Item 272): self-contained exact-"1" gate for multipass refusal logging.
+ * Matches nvmtl_g2_runtime_log_enabled()'s exact strcmp(v, "1") == 0 semantics without a cross-file
+ * dependency; unset, "0", "true", or any other value keeps the log silent. */
+static int mp_log_enabled(void)
+{
+    const char *v = getenv("NVMTL_RENDER_G2_LOG");
+    return (v && strcmp(v, "1") == 0) ? 1 : 0;
 }
 
 void nvmtl_mp_stats_reset(void)
@@ -1328,8 +1346,14 @@ typedef struct {
 static int mp_fail(nvmtl_mp_submit_result *res_out, uint64_t mask, const char *msg)
 {
     mp_tls_err = msg;
+    mp_tls_fail_mask = mask;
     if (res_out) res_out->fallback_mask |= mask;
     mp_record_fallback_bits(mask);
+    if (mp_log_enabled()) {
+        fprintf(stderr, "nvmtl-g2: mp-refuse mp_mask=0x%llx pass=%u reason=%s\n",
+                (unsigned long long)mask, mp_tls_pass_index,
+                (msg && msg[0] != '\0') ? msg : "unknown");
+    }
     return -1;
 }
 
@@ -1340,6 +1364,8 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
                                nvmtl_mp_submit_result *res_out)
 {
     mp_tls_err = NULL;
+    mp_tls_fail_mask = 0ull;
+    mp_tls_pass_index = 0u;
     if (res_out) memset(res_out, 0, sizeof *res_out);
     (void)__atomic_fetch_add(&mp_st_attempts, 1ull, __ATOMIC_RELAXED);
 
@@ -1373,6 +1399,7 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
 
     for (uint32_t i = 0u; i < cb->pass_count; i++) {
         const mp_pass_slot *slot = &cb->passes[i];
+        mp_tls_pass_index = i;
         meta[i].kind = slot->kind;
 
         if (slot->kind == NVMTL_MP_PASS_G1) {
@@ -1479,6 +1506,22 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
                     n_written_rts++;
                 }
             }
+            /* Wave 18B W18B-NM1 (Item 272): track depth/stencil RT writes in written_rts so a
+             * prior-depth -> sampled-depth edge (e.g. compare_sampler_shadow / gfx_tex_ext_formats)
+             * increments samples_prior_rt / rt_to_texture_edge accurately alongside color-RT edges.
+             * The inter-pass TCP/GL1/GL2 barrier invalidations remain unconditional. */
+            if (su.has_depth && su.depth_va != 0ull &&
+                n_written_rts < (uint32_t)(sizeof(written_rts) / sizeof(written_rts[0]))) {
+                written_rts[n_written_rts].va = su.depth_va;
+                written_rts[n_written_rts].bytes = su.depth_bytes;
+                n_written_rts++;
+            }
+            if (su.has_stencil && su.stencil_va != 0ull &&
+                n_written_rts < (uint32_t)(sizeof(written_rts) / sizeof(written_rts[0]))) {
+                written_rts[n_written_rts].va = su.stencil_va;
+                written_rts[n_written_rts].bytes = su.stencil_bytes;
+                n_written_rts++;
+            }
         } else {
             return mp_fail(res_out, NVMTL_MP_FB_NULL_OR_MALFORMED, "unknown pass kind");
         }
@@ -1509,6 +1552,7 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
     for (uint32_t i = 0u; i < cb->pass_count; i++) {
         const mp_pass_slot *slot = &cb->passes[i];
         size_t pass_ndw = 0u;
+        mp_tls_pass_index = i;
 
         if (slot->kind == NVMTL_MP_PASS_G1) {
             nvmtl_g1_runtime_submit_io g1_io;
@@ -1724,6 +1768,8 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
     res_out->set0_bytes_written = (uint32_t)set0_off;
     res_out->fallback_mask = NVMTL_MP_FB_NONE;
     res_out->validate_info = vinfo;
+    mp_tls_fail_mask = 0ull;
+    mp_tls_pass_index = 0u;
     return 0;
 }
 
@@ -1737,18 +1783,21 @@ int nvmtl_mp_bridge_commit(const nvmtl_mp_cb_capture *cb,
     if (!cb || !bio || !bio->io.submit_ib) {
         nvmtl_mp_note_refusal(NVMTL_MP_FB_NULL_OR_MALFORMED);
         mp_tls_err = "null capture, bridge io, or submit callback";
+        mp_tls_fail_mask = NVMTL_MP_FB_NULL_OR_MALFORMED;
         return -1;
     }
     if (!nvmtl_mp_bridge_enabled()) {
         /* Opt-in gate default OFF: fail closed to RADV with explicit telemetry. */
         nvmtl_mp_note_refusal(NVMTL_MP_FB_COMMIT_BRIDGE_OFF);
         mp_tls_err = "NVMTL_RENDER_MULTIPASS != 1 (multi-pass commit bridge disabled)";
+        mp_tls_fail_mask = NVMTL_MP_FB_COMMIT_BRIDGE_OFF;
         return -1;
     }
     if (bio->retain_resources) {
         if (bio->retain_resources(bio->ctx, cb) != 0) {
             nvmtl_mp_note_refusal(NVMTL_MP_FB_IO_OR_SUBMIT);
             mp_tls_err = "failed to retain multi-pass native VMID-B buffers or IOSurface leases";
+            mp_tls_fail_mask = NVMTL_MP_FB_IO_OR_SUBMIT;
             return -1;
         }
     }
