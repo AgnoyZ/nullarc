@@ -357,11 +357,12 @@ static NSString *const kProbeShaderSource =
      "}\n"
      "\n"
      "/* Wave 18B (Item 272) fc_matrix: bool + int32 (VS) and float + float4 (PS) function constants with\n"
-     " * is_function_constant_defined() predicates across both stages. */\n"
-     "constant bool kFcMatrixVsEnable [[function_constant(0)]];\n"
-     "constant int kFcMatrixVsScale [[function_constant(1)]];\n"
-     "constant float kFcMatrixPsGain [[function_constant(2)]];\n"
-     "constant float4 kFcMatrixPsTint [[function_constant(3)]];\n"
+     " * is_function_constant_defined() predicates across both stages. Indices 4..7 stay disjoint from the\n"
+     " * fc_shader kFcUseAlt index 0 declared above (all scenes share one MSL library). */\n"
+     "constant bool kFcMatrixVsEnable [[function_constant(4)]];\n"
+     "constant int kFcMatrixVsScale [[function_constant(5)]];\n"
+     "constant float kFcMatrixPsGain [[function_constant(6)]];\n"
+     "constant float4 kFcMatrixPsTint [[function_constant(7)]];\n"
      "vertex W17VSOut w17_vs_fc_matrix(uint vid [[vertex_id]],\n"
      "                                 device const W17Vertex *verts [[buffer(0)]]) {\n"
      "    W17Vertex v = verts[vid];\n"
@@ -1122,8 +1123,8 @@ static int run_validate_source(void)
         "vertex W17VSOut w17_vs_base_inst", "[[instance_id]]", "[[base_instance]]",
         "[[function_constant(0)]]", "w17_fs_fc",
         "w17_vs_fc_matrix", "w17_fs_fc_matrix",
-        "kFcMatrixVsEnable [[function_constant(0)]]", "kFcMatrixVsScale [[function_constant(1)]]",
-        "kFcMatrixPsGain [[function_constant(2)]]", "kFcMatrixPsTint [[function_constant(3)]]",
+        "kFcMatrixVsEnable [[function_constant(4)]]", "kFcMatrixVsScale [[function_constant(5)]]",
+        "kFcMatrixPsGain [[function_constant(6)]]", "kFcMatrixPsTint [[function_constant(7)]]",
         "is_function_constant_defined(kFcMatrixVsEnable)",
         "is_function_constant_defined(kFcMatrixVsScale)",
         "is_function_constant_defined(kFcMatrixPsGain)",
@@ -2006,31 +2007,33 @@ static int run_scene_fc(id<MTLDevice> device, id<MTLCommandQueue> queue,
 }
 
 /* Wave 18B (Item 272) opt-in fc_matrix scene: bool + int32 (VS) and float + float4 (PS) function constants
- * with is_function_constant_defined() predicates across both stages. Variant 0 defines all four constants;
- * variant 1 omits the float4 tint so is_function_constant_defined(kFcMatrixPsTint) takes the false path.
- * Each variant renders in its own single-pass command buffer (mirrors fc_shader) for a native G2 certificate. */
+ * with is_function_constant_defined() predicates across both stages. The four constants use indices 4..7 so
+ * they stay disjoint from fc_shader's kFcUseAlt (index 0) in the shared MSL library source. Variant 0 defines
+ * all four constants; variant 1 omits the float4 tint so is_function_constant_defined(kFcMatrixPsTint) takes
+ * the false path. Each variant renders in its own single-pass command buffer (mirrors fc_shader) for a native
+ * G2 certificate. */
 static int run_scene_fc_matrix(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library)
 {
     NSError *err = nil;
     MTLFunctionConstantValues *vs_fc0 = [MTLFunctionConstantValues new];
     bool vs_en0 = true;
     int32_t vs_sc0 = 2;
-    [vs_fc0 setConstantValue:&vs_en0 type:MTLDataTypeBool atIndex:0];
-    [vs_fc0 setConstantValue:&vs_sc0 type:MTLDataTypeInt atIndex:1];
+    [vs_fc0 setConstantValue:&vs_en0 type:MTLDataTypeBool atIndex:4];
+    [vs_fc0 setConstantValue:&vs_sc0 type:MTLDataTypeInt atIndex:5];
     MTLFunctionConstantValues *ps_fc0 = [MTLFunctionConstantValues new];
     float ps_gain0 = 0.0f;
     float ps_tint0[4] = { 1.0f, 0.5f, 0.0f, 1.0f };
-    [ps_fc0 setConstantValue:&ps_gain0 type:MTLDataTypeFloat atIndex:2];
-    [ps_fc0 setConstantValue:ps_tint0 type:MTLDataTypeFloat4 atIndex:3];
+    [ps_fc0 setConstantValue:&ps_gain0 type:MTLDataTypeFloat atIndex:6];
+    [ps_fc0 setConstantValue:ps_tint0 type:MTLDataTypeFloat4 atIndex:7];
 
     MTLFunctionConstantValues *vs_fc1 = [MTLFunctionConstantValues new];
     bool vs_en1 = false;
     int32_t vs_sc1 = 5;
-    [vs_fc1 setConstantValue:&vs_en1 type:MTLDataTypeBool atIndex:0];
-    [vs_fc1 setConstantValue:&vs_sc1 type:MTLDataTypeInt atIndex:1];
+    [vs_fc1 setConstantValue:&vs_en1 type:MTLDataTypeBool atIndex:4];
+    [vs_fc1 setConstantValue:&vs_sc1 type:MTLDataTypeInt atIndex:5];
     MTLFunctionConstantValues *ps_fc1 = [MTLFunctionConstantValues new];
     float ps_gain1 = 0.25f;
-    [ps_fc1 setConstantValue:&ps_gain1 type:MTLDataTypeFloat atIndex:2];
+    [ps_fc1 setConstantValue:&ps_gain1 type:MTLDataTypeFloat atIndex:6];
 
     id<MTLFunction> vs0 = [library newFunctionWithName:@"w17_vs_fc_matrix" constantValues:vs_fc0 error:&err];
     id<MTLFunction> fs0 = [library newFunctionWithName:@"w17_fs_fc_matrix" constantValues:ps_fc0 error:&err];
