@@ -4,9 +4,63 @@
 
 ---
 
-## Shipped Baseline — `v0.12.0` (`4c3ab7fd`, Waves 10–14E — Native Metal Closure + Native PMF & Telemetry)
+## Shipped Baseline — `v0.13.0` (`75869bb2`, Waves 15–18A — Native Metal Breadth, Kernel Observability & Wave 18A Exactness)
 
-`v0.12.0` is the current Waves 10–14E baseline (`origin/main` at
+`v0.13.0` is the current Waves 15–18A baseline (`origin/main` at
+`75869bb213c258e46b2b5ff04909781cbb2342b4`, landed through PR `#205`–`#231`; release-prep in
+`docs/RELEASE-v0.13.0.md`, pending owner merge/tag/publication). Live acceptance evidence is
+recorded in the external Wave 18A Stage S2 report (`2026-12-24`); nothing in this repository
+authorizes live EFI, AuxKC, NVRAM, SIP, AMFI, kext, or GPU/VCN mutations.
+
+### Verified 780M Live Stack (`0` GPU / Display / VCN Faults, 64/64 `GATE_OK`)
+
+- **Boot / Identity (`PhxBringup 2B1E2E5B`, `kKextBuild=36`):** `phx-build=36`,
+  `phx-boot-state=2`, `phx-startup=31`, `phx-debug=No`, `phx-vcn-fw=True`, **181/256 OIDs live**
+  (Items 265/267/268: 9 read-only SMU13 STT sysctls, 12 KiB static log ring + root-only selector
+  114 op 1 without `phxdebug=1`, `phx_log_dump` 21-entry paged CLI, `Refusal::Pt`/`Alloc` and
+  `Space::prepareRange` clean refusal); minimal runtime SIP `0x803`; strict AMFI via
+  `NMTrust.kext` (`E5E800F4`) + live 15-CDHash `NMTrustList.kext` (`22eb361c`, rollback hashes
+  retained on host; shipped release tarball carries the clean 9-CDHash set `851eb3c0`, 9 unique
+  across 11 trust images); exact 5-kext AuxKC; zero `phxdebug=1`;
+  `nullarc_health_check.py --strict` **8/8 PASS**; all 8 fault counters + `debug.phx_device_lost`
+  + `debug.phx_mem_ref_pt` = **0**; `WindowServer` PID **204** stable; `disk0s1` `Mounted: No`.
+- **Native Metal — `NVMTLDriver 31D420D2` / `fb901c0e` (`libnullarc_air_nir E9C202C9` / `adc8e082`):**
+  - **Wave 15B/15C:** same-CB multi-pass G2 RTT default-ON under `NVMTL_RENDER_G2=1`
+    (`NVMTL_RENDER_MULTIPASS=0` kill switch), full 15-factor × 5-op blend model, multi-texture/
+    sampler states, real-app `135/135` native G2 draws, 0 RADV fallbacks.
+  - **Wave 16:** 13-bucket G2 fallback telemetry, AIR→NIR FC/GFX_TEX_EXT opt-in plumbing,
+    color/sampled VMID-B coherency, auto-demotion, real-app probes; G2 clears/MRT3-4/34 vertex
+    formats/T# breadth/limits/1024-slot LRU shader pool.
+  - **Wave 17/17B:** mixed Render+Blit CB `realapp --plain-rt` 1/1 native, `--windowed` 9/9
+    native, MTKView 8/8 native, `present_native_ok=8`, Multiframe Case C recovered `1/0`;
+    10-scene coverage matrix; 8 T# + 8 S# fragment slots; `NVMTL_RENDER_G2_LOG=1` capture
+    diagnostics.
+  - **Wave 18A:** `point_sprite_coord` POS1 export fixed `4096/4096` exact, `vfmt_matrix` 16 B
+    aux alignment fixed `29/29` exact, `fc_shader` Candidate B `air.static_init` indirection +
+    driver FC hardening fixed `fc_false`+`fc_true` `4096/4096` exact, `PHASE15=1 FC=0` override
+    verified, B2 6/6 exact, B4 9/9 exact, 32/32 live runs / 64/64 `GATE_OK` / 0 faults, Group C
+    13/13 zero regressions. Honest fallbacks: `compare_sampler_shadow` and
+    `gfx_tex_ext_formats` remain RADV; `NVMTL_AIR_COMPILER_FC` and
+    `NVMTL_AIR_COMPILER_GFX_TEX_EXT` stay exact-`"1"` default-OFF; SceneKit 1x
+    `vbuf_slot_oob`/`non2d_or_mip_tex`; 4x MSAA fail-closed `0x800`; GFXOFF default-OFF.
+- **Power & Telemetry — `PhxCPPC 1.0.4 48ED9675`, `PhxAccel 0.3 FCEA4C07`, `SMCPhxSensor 1.2.1 C2B91AF3`:**
+  - ThinkBook 16 G6+ AHP 540/400 MHz cliff root-cause fix: `PhxCPPC 1.0.4` OEM `DUPF`/`DUBT`
+    DYTC whitelist, read-only-default `phx-power-tune.sh` watch (`PMF_WATCH_WRITE=0`), opt-in
+    one-shot `DYTC_BOOT_MODE=dupf`, clean 355-byte pre-ALIB `SSDT-DYTC-50W.aml`
+    (`820a095a…dcec70`). Both are owner-managed OpenCore EFI components not inside the GPU
+    tarball.
+  - `PhxAccel 0.3` + `SMCPhxSensor 1.2.1` 26 read-only AppleSMC keys (11 telemetry +
+    15 EC fan, 0 `wrmsr`) unchanged.
+- **Release Gates:** `libphxvcnvt.dylib` `23C46695` (18 exports); `PhxVcnVideoDecoder.bundle`
+  `65EF6591` (exact 5 clear default codecs, 0 DRM); `libnvmtl_translate.dylib` `0B6419BA`
+  (19 exports); `tools/nullarc_offline_ci.py --jobs 1` **0 FAIL / 0 TIMEOUT / 0 SKIPPED**;
+  privacy audit **0 violations**; `build_release_bundle.py` v0.13.0 profile enforces the
+  Wave 15–18A source gates, 355-byte clean SSDT, 26-key `SMCPhxSensor 1.2.1` contract,
+  and `docs/RELEASE-v0.13.0.md` inventory.
+
+### Prior Shipped Baseline — `v0.12.0` (`4c3ab7fd`, Waves 10–14E — Native Metal Closure + Native PMF & Telemetry)
+
+`v0.12.0` is the Waves 10–14E baseline (`origin/main` at
 `4c3ab7fdd96f16b5fa08d701b2cbf39fe2d68ec4`, landed through PR `#182`–`#204`; release-prep in
 `docs/RELEASE-v0.12.0.md`, pending owner merge/tag/publication). Live acceptance evidence is
 recorded in the external Wave 14E Stage S2B report; nothing in this
@@ -151,6 +205,57 @@ post-reboot run (2026-12-23, `NVMTLDriver 6730A68A` / `0d46e050`, `NMTrustList a
 
 ---
 
+## Wave 15–18A Historical Record (`v0.13.0`, PR `#205`–`#231`)
+
+The Waves 15–18A lanes landed offline first and were live-verified across Wave 15B/15C, 16, 17,
+17B, and Wave 18A Stage S2 (2026-12-24, `NVMTLDriver 31D420D2` / `fb901c0e`,
+`libnullarc_air_nir E9C202C9` / `adc8e082`, `PhxBringup 2B1E2E5B`, `PhxCPPC 1.0.4 48ED9675`,
+clean 355-byte `SSDT-DYTC-50W.aml`, 0 faults, 64/64 `GATE_OK`, `WindowServer` PID 204):
+
+- **Wave 15 (`PR #205`, `#207`–`#210`):** W15-NM1 default-on same-CB multi-pass G2 RTT closure
+  (3-pass chain, strict whole-CB fail-closed, multi-pass IB validator); W15-NM2 real-app dynamic
+  states, full 15-factor × 5-op blend model, 4 T# + 4 S# Set-0 table, real-app probe; W15B
+  graphics AIR sparse binding map; W15C color-clear reference ISA `s_code_end` fix + Metal
+  viewport Y fix. Live: realapp `135/135` native G2, 0 RADV fallbacks.
+- **Wave 16 (`PR #211`, `#212`, `#220`):** Item 265 GFX11 hang recovery, honest `device_lost`,
+  first-fault capture, auto-demotion; W16-NM1 AIR→NIR FC contract + `point_coord`/
+  `base_instance`; W16-NM2 G2 clears/MRT3-4/34 vertex formats/T# breadth/limits/1024-slot LRU
+  shader pool; W16-NM3 13-bucket fallback telemetry, color/sampled VMID-B coherency, real-app
+  probes.
+- **Items 267/268 (`PR #214`, `#217`–`#219`, `#221`–`#223`):** `PhxBringup` 12 KiB static log
+  ring + root-only selector 114 op 1 without `phxdebug=1` + `phx_log_dump` 21-entry paged CLI +
+  `Refusal::Pt`/`Alloc` + `Space::prepareRange` clean refusal; 9 read-only SMU13 STT sysctls
+  (181/256 OIDs); Mesa RADV Darwin VRAM clamp fix (patch 0010) + duplicate-handle patch (0009);
+  `PhxCPPC` DYTC v5 decode fix, OEM `DUPF`/`DUBT` whitelist, read-only-default
+  `phx-power-tune.sh` watch, `DYTC_BOOT_MODE=dupf`; clean 355-byte pre-ALIB `SSDT-DYTC-50W.aml`.
+- **Wave 17/17B (`PR #224`–`#227`):** W17-NM1 mixed Render+Blit CB coherency/blit chain,
+  event-only blit record drop (Case C recovered `1/0`); W17-NM2 10-scene coverage matrix,
+  8 T# + 8 S# fragment slots, capture diagnostics; W17B vertex-format conversion matrix,
+  point-sprite registers, `TEXTURE_2D_ARRAY`/`DEPTH_2D` kind gate. Live: `--plain-rt` 1/1
+  native, `--windowed` 9/9 native, MTKView 8/8 native, `present_native_ok=8`.
+- **Wave 18A (`PR #228`–`#231`):** `SW_64KB_Z_X` tiled-depth T# seam; G2
+  `SPI_SHADER_POS_FORMAT` POS1 export (`point_sprite_coord` fixed `4096/4096`);
+  16 B aux vertex-format alignment (`vfmt_matrix` fixed `29/29`); real Apple AIR
+  `air.static_init` FC indirection (Candidate B) + driver FC hardening (`fc_false`+`fc_true`
+  `4096/4096`); B2 6/6 exact, B4 9/9 exact, 32/32 runs / 64/64 `GATE_OK`, 0 faults, Group C
+  13/13 zero regressions.
+- **Historical documents:** [`docs/RELEASE-v0.13.0.md`](RELEASE-v0.13.0.md),
+  [`docs/wave15-nm1-g2-multipass-rtt.md`](wave15-nm1-g2-multipass-rtt.md),
+  [`docs/wave15-nm2-g2-realapp-states-blend-textures.md`](wave15-nm2-g2-realapp-states-blend-textures.md),
+  [`docs/wave15c-g2-color-clear-isa-and-realapp-audit.md`](wave15c-g2-color-clear-isa-and-realapp-audit.md),
+  [`docs/wave16-nm2-g2-coverage.md`](wave16-nm2-g2-coverage.md),
+  [`docs/wave16-nm3-realapp-optin-telemetry.md`](wave16-nm3-realapp-optin-telemetry.md),
+  [`docs/wave17-integration.md`](wave17-integration.md),
+  [`docs/wave17-nm1-mixed-cb-coherency-blit.md`](wave17-nm1-mixed-cb-coherency-blit.md),
+  [`docs/wave17-nm2-g2-coverage-matrix.md`](wave17-nm2-g2-coverage-matrix.md),
+  [`docs/wave17b-live-fixes.md`](wave17b-live-fixes.md),
+  [`docs/ITEM267-SMU13-STT-TELEMETRY.md`](ITEM267-SMU13-STT-TELEMETRY.md),
+  [`docs/ITEM267-STAPM-CLIFF-AB-AND-PMF-FIX.md`](ITEM267-STAPM-CLIFF-AB-AND-PMF-FIX.md),
+  [`docs/ITEM268-PHXBRINGUP-LOGRING-AND-PT-REFUSAL.md`](ITEM268-PHXBRINGUP-LOGRING-AND-PT-REFUSAL.md),
+  [`docs/ITEM268-RADV-VRAM-CLAMP-AND-DUP-HANDLE.md`](ITEM268-RADV-VRAM-CLAMP-AND-DUP-HANDLE.md).
+
+---
+
 ## Wave 9A Historical Record (`v0.11.0`, PR `#178`–`#180`)
 
 The Wave 9A lanes landed offline first and were live-verified in Wave 9B Stage S2 on the
@@ -184,25 +289,28 @@ The Wave 9A lanes landed offline first and were live-verified in Wave 9B Stage S
 
 ---
 
-## Active Roadmap — Wave 15 (offline-first, owner-approved live only)
+## Active Roadmap — Wave 19 (post-`v0.13.0`, offline-first, owner-approved live only)
 
-- **W15-NM1 — Tiled 4x MSAA research (honest boundary):** model GFX11 tiled MSAA surface geometry
+- **W19-NM1 — Tiled 4x MSAA research (honest boundary):** model GFX11 tiled MSAA surface geometry
   (`SW_64KB_R_X`/`S_X`/`D_X` + `SQ_RSRC_IMG_2D_MSAA` T#) in `nmplugin` before lifting the
   fail-closed `NVMTL_G2_REJECT_MSAA_UNSUPPORTED` / `mask=0x800` RADV fallback. Until then, 4x
   MSAA stays RADV-fail-closed with `4096/4096` exact and 0 faults.
-- **W15-NM2 — Real-app dynamic state, blend and multi-texture G2 expansion:** broaden G2
-  per-draw blend/state deltas and multi-texture/sampler layouts against real SceneKit/CoreImage
-  workloads while keeping `native_optin` default-OFF and critical processes hard-guarded.
-- **W15-NM3 — Same-CB multi-pass RTT hardening:** validate the opt-in
-  `NVMTL_RENDER_MULTIPASS=1` path across 2-encoder command buffers and multipass shadow-diff;
-  keep single-pass capture refused fail-closed by default.
-- **W15-PM — Quiet-desktop GFXOFF idle A/B + PMF policy:** rerun `phx_gfxoff_soak.sh` on a true
-  quiet desktop for real GFXOFF entry/idle power evidence and review the kernel
-  `edc_gfx_max_consec` counter policy; keep `PHX_GFXOFF=0` / `PHX_SDMA_UNHALT=0` default-OFF.
-- **W15-WS — Remaining v0.11 residual items:** standalone `NVMTL_WS_HOTPATH_OPT=0` vs `=1`
-  `sample WindowServer` A/B plus Liquid Glass visual check with `tools/bench/p12_ws_hotpath_ab.py`;
-  `post_settle_sec`/pre-warm settling for the observer-only `render_tessellation_safety_gate`
-  VRAM-delta cap.
+- **W19-NM2 — Coverage-scene closure:** make `compare_sampler_shadow` exercise the Wave 18A-4
+  `SW_64KB_Z_X` tiled-depth T# seam natively (or document the remaining gap) and make
+  `gfx_tex_ext_formats` compile/run native (or document why it is unsupported); add refusal-log
+  coverage for the `unsupported_state` fallback path before any `FC` / `GFX_TEX_EXT` graduation
+  review. Both opt-ins stay exact-`"1"` default-OFF until then.
+- **W19-NM3 — SceneKit 1x native path:** resolve `vbuf_slot_oob` / `non2d_or_mip_tex` capture
+  blockers observed in `metal_realapp_scenekit_probe --live` while keeping 4x MSAA fail-closed.
+- **W19-PM — Quiet-desktop GFXOFF idle A/B + PMF/STT policy:** rerun `phx_gfxoff_soak.sh` on a
+  true quiet desktop for real GFXOFF entry/idle power evidence and review the kernel
+  `edc_gfx_max_consec` counter policy; capture an owner-approved STT waveform during an SPL=1
+  cliff to correlate the 9 read-only SMU13 STT fields. Keep `PHX_GFXOFF=0` /
+  `PHX_SDMA_UNHALT=0` default-OFF.
+- **W19-WS — Remaining v0.11/v0.12 residual items:** standalone `NVMTL_WS_HOTPATH_OPT=0` vs
+  `=1` `sample WindowServer` A/B plus Liquid Glass visual check with
+  `tools/bench/p12_ws_hotpath_ab.py`; `post_settle_sec`/pre-warm settling for the observer-only
+  `render_tessellation_safety_gate` VRAM-delta cap.
 - **Cross-track hygiene:** keep every lane gated in `tools/nullarc_offline_ci.py` (strictly
   offline, `nice -n 15 --jobs 1`, 0 FAIL / 0 TIMEOUT / 0 SKIPPED) and
   `.github/scripts/privacy_audit.py --diff origin/main` at 0 violations; `kKextBuild` MUST
