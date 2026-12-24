@@ -251,6 +251,149 @@ static void test_tex_desc_strict_and_formats(void)
     CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&de, t) == NVMTL_G1_EXEC_ERR_TEX_DESC, "depth mip_count > 1 refused");
 }
 
+/* Wave 18A-3 (Item 270): GFX11 sampled tiled-depth (SW_64KB_Z_X, SW_MODE=24) T#. Pins the exact SQ_IMG_RSRC
+ * WORD0..7 layout, DB producer constant parity, and the strict fail-closed boundary of the explicit tiled-depth
+ * entry point, plus confirmation that the linear-only encode_tex_desc_ex still rejects tiled surfaces. */
+static void test_wave18a_tiled_depth_tsharp(void)
+{
+    /* DB_Z_INFO / backing-plan constants must agree with the sampled T# encoder contract. */
+    CHECK(NVMTL_GFX11_SW_64KB_Z_X == 24u && NVMTL_G2_ADDR_SW_64KB_Z_X == 24u &&
+              NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X == 24u,
+          "W18A-3 SW_64KB_Z_X == 24 across DB/T#/G1 contracts");
+    CHECK(NVMTL_GFX11_TEX_TILED_VA_ALIGN == 0x10000u &&
+              NVMTL_G2_DEPTH_BASE_ALIGN == NVMTL_GFX11_TEX_TILED_VA_ALIGN,
+          "W18A-3 tiled T# VA alignment == 64 KiB DB depth base alignment");
+
+    const uint64_t va = 0xFFFF800000400000ull;
+    static const struct {
+        nvmtl_gfx11_tex_format fmt;
+        uint32_t width;
+        uint32_t height;
+        uint64_t bytes;
+        uint32_t word1;
+        uint32_t word2;
+    } cases[] = {
+        { NVMTL_GFX11_TEX_FMT_D32_FLOAT, 64u, 64u, 65536ull, 0xC1600080u, 0x000FC00Fu },
+        { NVMTL_GFX11_TEX_FMT_D16_UNORM, 64u, 64u, 65536ull, 0xC0700080u, 0x000FC00Fu },
+        { NVMTL_GFX11_TEX_FMT_D32_FLOAT, 65u, 65u, 65536ull, 0x01600080u, 0x00100010u },
+        { NVMTL_GFX11_TEX_FMT_D16_UNORM, 65u, 65u, 65536ull, 0x00700080u, 0x00100010u },
+        { NVMTL_GFX11_TEX_FMT_D32_FLOAT, 256u, 128u, 131072ull, 0xC1600080u, 0x001FC03Fu },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        nvmtl_g1_exec_tiled_depth_tex_desc_ex t;
+        memset(&t, 0, sizeof t);
+        t.vmid_b_va = va;
+        t.alloc_bytes = cases[i].bytes;
+        t.width = cases[i].width;
+        t.height = cases[i].height;
+        t.mip_count = 1u;
+        t.array_length = 1u;
+        t.sample_count = 1u;
+        t.tex_type = (uint32_t)NVMTL_G1_TEX_2D;
+        t.format = cases[i].fmt;
+        t.depth_surface.sw_mode = 24u;
+        t.depth_surface.pipe_bank_xor = 0u;
+        t.depth_surface.db_iterate_256 = 1u;
+        uint32_t w[8];
+        memset(w, 0xCC, sizeof w);
+        const uint32_t expect[8] = {
+            0x00004000u, cases[i].word1, cases[i].word2, 0x91800204u, 0u, 0x00400000u, 0u, 0u
+        };
+        CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&t, w) == NVMTL_G1_EXEC_OK &&
+                  memcmp(w, expect, sizeof expect) == 0,
+              "W18A-3 exact SW_64KB_Z_X D32F/D16 WORD0..7");
+        CHECK(((w[3] >> 20) & 0x1Fu) == 24u && ((w[3] >> 28) & 0xFu) == 9u &&
+                  (w[3] & 0x7u) == 4u && ((w[3] >> 9) & 7u) == 1u &&
+                  w[4] == 0u && w[6] == 0u && w[7] == 0u,
+              "W18A-3 tiled depth T# SW_MODE=24 TYPE=2D DST_SEL=X,0,0,1 WORD4/6/7=0");
+    }
+
+    /* Fail-closed matrix. */
+    nvmtl_g1_exec_tiled_depth_tex_desc_ex base;
+    memset(&base, 0, sizeof base);
+    base.vmid_b_va = va;
+    base.alloc_bytes = 65536ull;
+    base.width = 64u;
+    base.height = 64u;
+    base.mip_count = 1u;
+    base.array_length = 1u;
+    base.sample_count = 1u;
+    base.tex_type = (uint32_t)NVMTL_G1_TEX_2D;
+    base.format = NVMTL_GFX11_TEX_FMT_D32_FLOAT;
+    base.depth_surface.sw_mode = 24u;
+    base.depth_surface.db_iterate_256 = 1u;
+
+    uint32_t w[8];
+    uint32_t sentinel[8];
+    memset(sentinel, 0x5A, sizeof sentinel);
+    nvmtl_g1_exec_tiled_depth_tex_desc_ex b;
+
+    b = base; b.format = NVMTL_GFX11_TEX_FMT_R32_FLOAT;
+    memcpy(w, sentinel, sizeof w);
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC &&
+              memcmp(w, sentinel, sizeof w) == 0,
+          "W18A-3 non-depth format refused, out untouched");
+    b = base; b.format = NVMTL_GFX11_TEX_FMT_RGBA8_UNORM;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 color format refused");
+    b = base; b.depth_surface.sw_mode = 0u;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 sw_mode 0 refused");
+    b = base; b.depth_surface.sw_mode = 28u;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 sw_mode 28 refused");
+    b = base; b.vmid_b_va = va + 0x1000ull;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 misaligned VA refused");
+    b = base; b.alloc_bytes = 65535ull;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 insufficient alloc_bytes refused");
+    b = base; b.mip_count = 2u;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 mip > 1 refused");
+    b = base; b.array_length = 2u;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 array > 1 refused");
+    b = base; b.sample_count = 4u;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 MSAA > 1 refused");
+    b = base; b.depth_surface.db_iterate_256 = 0u;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 db_iterate_256 != 1 refused");
+    b = base; b.depth_surface.pipe_bank_xor = 4u;
+    CHECK(nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&b, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 nonzero pipe_bank_xor refused");
+
+    /* Linear-only encode_tex_desc_ex keeps rejecting tiled surfaces (color and depth). */
+    nvmtl_g1_exec_tex_desc_ex ex;
+    memset(&ex, 0, sizeof ex);
+    ex.vmid_b_va = va;
+    ex.width = 64u; ex.height = 64u;
+    ex.row_pitch_bytes = 256u;
+    ex.alloc_bytes = 256ull * 64ull;
+    ex.mip_count = 1u; ex.array_length = 1u; ex.sample_count = 1u;
+    ex.tex_type = (uint32_t)NVMTL_G1_TEX_2D;
+    ex.format = NVMTL_GFX11_TEX_FMT_RGBA8_UNORM;
+    ex.tiling = (uint32_t)NVMTL_G1_TILING_LINEAR_BUFFER;
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, w) == NVMTL_G1_EXEC_OK &&
+              ((w[3] >> 20) & 0x1Fu) == 0u,
+          "W18A-3 linear color ex accepted with SW_MODE=0");
+    ex.tiling = (uint32_t)NVMTL_G1_TILING_OPTIMAL_TILED;
+    memcpy(w, sentinel, sizeof w);
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, w) == NVMTL_G1_EXEC_ERR_TEX_DESC &&
+              memcmp(w, sentinel, sizeof w) == 0,
+          "W18A-3 tiled color surface still refused by linear-only ex");
+    ex.format = NVMTL_GFX11_TEX_FMT_D32_FLOAT;
+    ex.row_pitch_bytes = 0u;
+    ex.alloc_bytes = 65536ull;
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-3 tiled depth refused by linear-only ex");
+    ex.tiling = (uint32_t)NVMTL_G1_TILING_LINEAR_IOSURFACE;
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, w) == NVMTL_G1_EXEC_OK &&
+              ((w[3] >> 20) & 0x1Fu) == 0u,
+          "W18A-3 linear depth ex still accepted with SW_MODE=0");
+}
+
 static void test_sampler_compare(void)
 {
     nvmtl_g1_sampler_desc sp;
@@ -487,6 +630,7 @@ int main(void)
 {
     test_vbo_format_matrix();
     test_tex_desc_strict_and_formats();
+    test_wave18a_tiled_depth_tsharp();
     test_sampler_compare();
     test_g0_clear_formats_and_32abgr();
     test_linestrip_and_outprim();

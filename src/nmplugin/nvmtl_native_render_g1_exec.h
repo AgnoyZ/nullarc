@@ -416,7 +416,11 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *
  * extra sampled formats that the G1 pixel-format enum cannot name (RGBA32Float, R16Float, RG16Float, R32Float,
  * BGR10A2Unorm, BGRA8/RGBA8 sRGB) plus sampleable linear depth formats (D32Float / D16Unorm). Strict
  * 1-mip / 1-sample / 2D-or-2D-array fail-closed validation identical to nvmtl_g1_exec_encode_tex_desc().
- * Depth formats are admitted only as 2D (not arrays). */
+ * Depth formats are admitted only as 2D (not arrays).
+ *
+ * Wave 18A-3: strictly linear-only. `tiling` must be NVMTL_G1_TILING_LINEAR_IOSURFACE (0, also the zero-init
+ * default) or NVMTL_G1_TILING_LINEAR_BUFFER (1); NVMTL_G1_TILING_OPTIMAL_TILED (2) / PRIVATE_COPY (3) are
+ * refused fail-closed. Tiled surfaces must go through the explicit SW_64KB_Z_X depth entry point below. */
 typedef struct {
     uint64_t               vmid_b_va;
     uint64_t               alloc_bytes;
@@ -428,9 +432,49 @@ typedef struct {
     uint32_t               sample_count;   /* 0 or 1 */
     uint32_t               tex_type;       /* nvmtl_g1_tex_type value */
     nvmtl_gfx11_tex_format format;         /* explicit GFX11 sampled/depth image format */
+    uint32_t               tiling;         /* nvmtl_g1_surface_tiling; linear only (0 = LINEAR_IOSURFACE default) */
 } nvmtl_g1_exec_tex_desc_ex;
 
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc_ex(const nvmtl_g1_exec_tex_desc_ex *t, uint32_t out_t[8]);
+
+/* Wave 18A-3 (Item 270): GFX11 sampled tiled-depth T# (`SW_64KB_Z_X`, SW_MODE = 24).
+ *
+ * Producer-surface metadata mirroring the G2 DB depth plane that wrote the tiled surface
+ * (nvmtl_g2_depth_target_t / DB_Z_INFO in nvmtl_native_render_g2.c):
+ *   sw_mode        : must be NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X (24); SW_LINEAR (0) and any other mode refused.
+ *   pipe_bank_xor  : must be 0 (GFX11 addrlib HwlComputePipeBankXor() always returns 0; tile_swizzle = 0).
+ *   db_iterate_256 : must be 1 (G2 programs DB_Z_INFO.ITERATE_256 = 1 on GFX11; 0 is a producer mismatch).
+ *
+ * `nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex` admits ONLY:
+ *   - format D32_FLOAT or D16_UNORM (no color, no combined depth/stencil),
+ *   - tex_type NVMTL_G1_TEX_2D, 1 mip, 1 layer (non-array), 1 sample,
+ *   - 64 KiB-aligned vmid_b_va (NVMTL_GFX11_TEX_TILED_VA_ALIGN),
+ *   - alloc_bytes >= nvmtl_gfx11_tex_tiled64k_z_x_required_bytes(format, width, height).
+ * Every other input fails closed (NVMTL_G1_EXEC_ERR_TEX_DESC) without touching out_t. */
+#define NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X NVMTL_GFX11_SW_64KB_Z_X /* 24 */
+
+typedef struct {
+    uint32_t sw_mode;         /* must be NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X (24) */
+    uint32_t pipe_bank_xor;   /* must be 0 */
+    uint32_t db_iterate_256;  /* must be 1 */
+} nvmtl_g1_exec_depth_surface_meta;
+
+typedef struct {
+    uint64_t                        vmid_b_va;      /* 64 KiB-aligned VMID B GPU VA */
+    uint64_t                        alloc_bytes;    /* >= required SW_64KB_Z_X tiled surface bytes */
+    uint32_t                        width;          /* 1..16384 */
+    uint32_t                        height;         /* 1..16384 */
+    uint32_t                        mip_count;      /* 0 or 1 */
+    uint32_t                        array_length;   /* 0 or 1 */
+    uint32_t                        sample_count;   /* 0 or 1 */
+    uint32_t                        tex_type;       /* must be NVMTL_G1_TEX_2D */
+    nvmtl_gfx11_tex_format          format;         /* D32_FLOAT or D16_UNORM only */
+    nvmtl_g1_exec_depth_surface_meta depth_surface; /* producer DB surface metadata (24 / 0 / 1) */
+} nvmtl_g1_exec_tiled_depth_tex_desc_ex;
+
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(
+    const nvmtl_g1_exec_tiled_depth_tex_desc_ex *t,
+    uint32_t out_t[8]);
 
 /* Map a G1 sampler descriptor into a P2 GFX11 S# (4 dwords) using nvmtl_pm4_write_gfx11_sampler(). */
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_desc *samp, uint32_t out_s[4]);
