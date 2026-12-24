@@ -2481,11 +2481,11 @@ static void test_wave18b_fc_gate_and_type_guard(void)
         "!3 = !{ptr addrspace(2) @fc_d.MTL_FC_INIT_0_d, !\"double\", !\"d\", i32 0, i1 true}\n"
         "!air.function_constants = !{!3}\n";
     static const char fc_struct_ll[] =
-        "%struct.FCParams = type { float, i32 }\n"
-        "@fc_s.MTL_FC_INIT_0_s = internal addrspace(2) externally_initialized constant %struct.FCParams undef, section \"air.fc_initializer\", align 8\n"
+        "%struct.fcparams = type { float, i32 }\n"
+        "@fc_s.MTL_FC_INIT_0_s = internal addrspace(2) externally_initialized constant %struct.fcparams undef, section \"air.fc_initializer\", align 8\n"
         "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
         "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
-        "!3 = !{ptr addrspace(2) @fc_s.MTL_FC_INIT_0_s, !\"struct.FCParams\", !\"s\", i32 0, i1 true}\n"
+        "!3 = !{ptr addrspace(2) @fc_s.MTL_FC_INIT_0_s, !\"struct.fcparams\", !\"s\", i32 0, i1 true}\n"
         "!air.function_constants = !{!3}\n";
     static const char fc_array_ll[] =
         "@fc_a.MTL_FC_INIT_0_a = internal addrspace(2) externally_initialized constant [4 x float] undef, section \"air.fc_initializer\", align 16\n"
@@ -2530,7 +2530,7 @@ static void test_wave18b_fc_gate_and_type_guard(void)
 
     const struct { const char *ll; const char *type; } bad[] = {
         { fc_double_ll, "double" },
-        { fc_struct_ll, "struct.FCParams" },
+        { fc_struct_ll, "struct.fcparams" },
         { fc_array_ll, "float[4]" },
         { fc_matrix_ll, "float2x2" },
         { fc_longvec_ll, "long2" },

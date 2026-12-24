@@ -241,7 +241,7 @@ TYPES_METAL = "0:53:true,1:29:3,2:33:7,3:3:1.5,4:16:0.5,5:4:1.0/2.0,6:6:0.25/0.5
 
 BAD_FC_FIXTURES = [
     ("phase18_fc_unsupported_double.ll", "double", "fragment"),
-    ("phase18_fc_unsupported_struct.ll", "struct.FCParams", "fragment"),
+    ("phase18_fc_unsupported_struct.ll", "struct.fcparams", "fragment"),
     ("phase18_fc_unsupported_array.ll", "float[4]", "fragment"),
     ("phase18_fc_unsupported_matrix.ll", "float2x2", "fragment"),
     ("phase18_compute_fc_unsupported_double.ll", "double", "compute"),
@@ -281,7 +281,7 @@ class Wave18BFCContractTests(unittest.TestCase):
             "phase18_compute_fc_types.ll": ["!air.kernel", '!"bool"', '!"int"', '!"uint"',
                                             '!"float"', '!"half"', '!"float2"', '!"float4"'],
             "phase18_fc_unsupported_double.ll": ['!"double"'],
-            "phase18_fc_unsupported_struct.ll": ['!"struct.FCParams"'],
+            "phase18_fc_unsupported_struct.ll": ['!"struct.fcparams"'],
             "phase18_fc_unsupported_array.ll": ['!"float[4]"'],
             "phase18_fc_unsupported_matrix.ll": ['!"float2x2"'],
             "phase18_compute_fc_unsupported_double.ll": ['!"double"', "!air.kernel"],
