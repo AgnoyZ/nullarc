@@ -7,8 +7,8 @@
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
 target triple = "air64-apple-macosx15.0.0"
 
-%struct.FCParams = type { float, i32 }
-@fc_params.MTL_FC_INIT_0_s = internal addrspace(2) externally_initialized constant %struct.FCParams undef, section "air.fc_initializer", align 8
+%struct.fcparams = type { float, i32 }
+@fc_params.MTL_FC_INIT_0_s = internal addrspace(2) externally_initialized constant %struct.fcparams undef, section "air.fc_initializer", align 8
 
 define <4 x float> @phase18_fc_unsupported_struct(<2 x float> %uv) {
 entry:
@@ -21,5 +21,5 @@ entry:
 !2 = !{!4}
 !3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
 !4 = !{i32 0, !"air.fragment_input", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
-!5 = !{ptr addrspace(2) @fc_params.MTL_FC_INIT_0_s, !"struct.FCParams", !"params", i32 0, i1 true}
+!5 = !{ptr addrspace(2) @fc_params.MTL_FC_INIT_0_s, !"struct.fcparams", !"params", i32 0, i1 true}
 !air.function_constants = !{!5}

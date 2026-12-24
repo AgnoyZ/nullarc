@@ -454,7 +454,7 @@ class Phase18ContractTests(unittest.TestCase):
             "phase18_gfx_ps_fc_defined.ll": ["air.is_function_constant_defined", "i1 true", "i1 false"],
             "phase18_compute_fc_types.ll": ["!air.kernel", "bool", "int", "uint", "float", "half", "float2", "float4"],
             "phase18_fc_unsupported_double.ll": ['!"double"'],
-            "phase18_fc_unsupported_struct.ll": ['!"struct.FCParams"'],
+            "phase18_fc_unsupported_struct.ll": ['!"struct.fcparams"'],
             "phase18_fc_unsupported_array.ll": ['!"float[4]"'],
             "phase18_fc_unsupported_matrix.ll": ['!"float2x2"'],
             "phase18_compute_fc_unsupported_double.ll": ['!"double"', "!air.kernel"],
