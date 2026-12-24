@@ -332,6 +332,12 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
 /* Thread-local diagnostic for the most recent multipass refusal (never NULL, "" if none). */
 const char *nvmtl_mp_last_error(void);
 
+/* Wave 18B W18B-NM1 (Item 272): exact TLS fallback mask recorded by the most recent mp_fail()
+ * refusal (0 at multipass entry and after a successful encode/submit). Shared contract marker so
+ * the commit-site attribution path can map multipass failures to the closest G2 refusal bucket. */
+#define NVMTL_MP_HAS_LAST_FAIL_MASK 1
+uint64_t nvmtl_mp_last_fail_mask(void);
+
 /* ---- Wave 7C / P10-3b (Item 206): Live Multi-Pass Commit Bridge Gate ------------------------------------------- */
 
 /* -1 uninitialized, 0 disabled (default), 1 opt-in multi-pass bridge enabled. */
