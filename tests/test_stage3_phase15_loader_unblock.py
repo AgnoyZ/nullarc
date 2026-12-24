@@ -263,6 +263,42 @@ class Phase15ContractTests(unittest.TestCase):
         self.assertIn("stage3_fc_optin = nvmtl_air_nir_fc_enabled() &&", om)
         self.assertIn("test_wave18a_fc_gate_audit", read(LOADER_TEST_C))
 
+    def test_wave18b_fc_hardening_contract(self):
+        """Wave 18B (Item 272): G1 FC gate parity, unsupported FC type fail-closed guard, and FC matrix
+        fixtures/tests stay offline and default-OFF."""
+        lc = read(LOADER_C)
+        lh = read(LOADER_H)
+        g1 = read(ROOT / "src/nmplugin/nvmtl_native_render_g1_runtime.c")
+        for needle in (
+            "air_fc_type_name_supported",
+            "air_fc_metadata_types_supported",
+            "AIR function constant type '%.*s' is not supported at runtime (fail closed)",
+            "AIR function constant metadata node %.*s is missing (fail closed)",
+        ):
+            self.assertIn(needle, lc, needle)
+        self.assertIn("(double/struct/array/matrix)", lh)
+        self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", g1)
+        ltc = read(LOADER_TEST_C)
+        for needle in (
+            "test_wave18b_fc_gate_and_type_guard",
+            "test_wave18b_fc_cache_key_distinctness",
+            "w18b_fc_cache_key",
+        ):
+            self.assertIn(needle, ltc, needle)
+        for fx in (
+            "phase18_gfx_vs_fc_types.ll",
+            "phase18_gfx_ps_fc_types.ll",
+            "phase18_gfx_ps_fc_multi.ll",
+            "phase18_gfx_ps_fc_defined.ll",
+            "phase18_compute_fc_types.ll",
+            "phase18_fc_unsupported_double.ll",
+            "phase18_fc_unsupported_struct.ll",
+            "phase18_fc_unsupported_array.ll",
+            "phase18_fc_unsupported_matrix.ll",
+            "phase18_compute_fc_unsupported_double.ll",
+        ):
+            self.assertTrue((FIXTURES / fx).is_file(), f"missing FC matrix fixture {fx}")
+
     def test_asan_ubsan_loader_unit_suite_passes(self):
         r = run_loader([])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -273,6 +309,8 @@ class Phase15ContractTests(unittest.TestCase):
             "test_phase15_fc_metal_marshaling",
             "test_phase15_opt_in_unblocks_and_unsupported_stays_closed",
             "test_phase15_tex3d_cube_layout_slot_validation",
+            "test_wave18b_fc_gate_and_type_guard",
+            "test_wave18b_fc_cache_key_distinctness",
         ):
             self.assertIn(needle, ltc, needle)
 
