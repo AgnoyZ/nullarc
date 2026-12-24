@@ -246,6 +246,23 @@ class Phase15ContractTests(unittest.TestCase):
         self.assertIn("nvmtl_air_nir_compile_ex", vk_c)
         self.assertIn("nvmtl_air_nir_tex3d_enabled", vk_c)
 
+    def test_wave18a_fc_graduation_gate_contract(self):
+        """Wave 18A-2 (Item 270): FC stays exact-"1" opt-in; the G2 hand-off uses the loader's single FC gate
+        (NVMTL_AIR_COMPILER_FC=0 overrides PHASE15=1); FC metadata stays fail-closed before dlopen."""
+        lc = read(LOADER_C)
+        lh = read(LOADER_H)
+        om = read(NVMTL_OBJ_M)
+        self.assertIn("int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)", lc)
+        self.assertIn("if (granular_env[0] == '0' && granular_env[1] == '\\0')", lc)
+        self.assertIn("int nvmtl_air_nir_fc_enabled(void)", lh)
+        self.assertIn("(air_ll_mentions_function_constants(ll) || has_fc_input) && !allow_fc", lc)
+        start = om.index("int nvmtl_g2_pipeline_fc_specs(")
+        end = om.index("\n}", start)
+        body = om[start:end]
+        self.assertIn("if (!nvmtl_air_nir_fc_enabled())", body)
+        self.assertIn("stage3_fc_optin = nvmtl_air_nir_fc_enabled() &&", om)
+        self.assertIn("test_wave18a_fc_gate_audit", read(LOADER_TEST_C))
+
     def test_asan_ubsan_loader_unit_suite_passes(self):
         r = run_loader([])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
