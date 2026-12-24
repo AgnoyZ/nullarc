@@ -720,6 +720,55 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave18b-nm1-multipass-clear",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-wave18b-multipass"),
+            description=(
+                "Wave 18B W18B-NM1 (Item 272): multipass G0 clear-prefix closure (SPI_BARYC_CNTL "
+                "0x00020000), per-draw PS Set-0 table VA overrides, depth-RT dependency tracking and "
+                "NVMTL_RENDER_G2_LOG=1 mp-refuse + fail-mask contracts (strictly offline)"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="wave18b-nm2-scenekit-contract",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-wave18b-scenekit"),
+            description=(
+                "Wave 18B W18B-NM2 (Item 272): SceneKit 1x sparse buffer remap breadth, per-draw "
+                "texture/sampler snapshot + Set-0 table plan, refusal/texture-shape/shadow-compile "
+                "diagnostics and commit-site multipass attribution (strictly offline)"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="wave18b-nm3-fc-hardening",
+            group="native-metal",
+            extra_groups=("stage3-air-nir", "render"),
+            command=("make", "-j1", "test-wave18b-fc"),
+            description=(
+                "Wave 18B W18B-NM3 (Item 272): FC graduation hardening, G1/G2 gate parity "
+                "(PHASE15=1 + FC=0 fail-closed), unsupported FC type pre-dlopen refusal and offline "
+                "FC matrix (strictly offline)"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="wave18b-integration-cross-track",
+            group="native-metal",
+            extra_groups=("nmplugin", "render", "stage3-air-nir"),
+            command=("make", "-j1", "check-wave18b"),
+            description=(
+                "Wave 18B integration (Item 272): combined runtime + multipass + G2 cross-track seams "
+                "(3-pass clear-prefix chain with depth-RT edge, 7-draw per-draw Set-0 table VAs across "
+                "a pipeline switch, 4B-aligned PS buffer BDA validator fix, mp-refuse attribution and "
+                "FC gate parity; strictly offline)"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
