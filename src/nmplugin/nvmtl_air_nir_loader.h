@@ -255,7 +255,11 @@ int nvmtl_air_nir_textures_enabled(void);
 
 /* Phase 15 pure selection rules (no getenv, no dlopen; default OFF).
  * Master switch NVMTL_AIR_COMPILER_PHASE15=1 enables FC, ARGBUF and TEX3D unless a granular env explicitly
- * sets "0"; any granular env set to exact "1" enables that capability independently. */
+ * sets "0"; any granular env set to exact "1" enables that capability independently.
+ * Wave 18B (Item 272): NVMTL_AIR_COMPILER_FC stays exact-"1" default-OFF; FC=0 strictly overrides
+ * PHASE15=1, and nvmtl_g1_runtime_fc_optin_enabled() mirrors nvmtl_air_nir_fc_selected() identically.
+ * Function-constant modules declaring unsupported FC types (double/struct/array/matrix) fail closed
+ * pre-dlopen with a deterministic diagnostic once FC is opted in. */
 int nvmtl_air_nir_phase15_selected(const char *phase15_env);
 int nvmtl_air_nir_phase15_enabled(void);
 int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env);

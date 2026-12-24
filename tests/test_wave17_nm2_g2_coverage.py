@@ -166,7 +166,7 @@ class Wave17NM2ContractTests(unittest.TestCase):
         for scene in (
             "mrt4_clear_blend", "vfmt_matrix", "compare_sampler_shadow", "texture2d_array_sample",
             "linestrip_prim", "point_sprite_coord", "instanced_base_instance", "fc_shader",
-            "gfx_tex_ext_formats", "mrt3_depth_stencil",
+            "gfx_tex_ext_formats", "mrt3_depth_stencil", "fc_matrix",
         ):
             self.assertIn(f'"{scene}"', src)
         for tok in (
@@ -182,6 +182,17 @@ class Wave17NM2ContractTests(unittest.TestCase):
             "MTLPrimitiveTypeLineStrip", "MTLPrimitiveTypePoint", "[[point_size]]", "[[point_coord]]",
             "instanceCount:3 baseInstance:5", "[[instance_id]]", "[[base_instance]]",
             "[[function_constant(0)]]", "MTLFunctionConstantValues", "constantValues:fc_false",
+            # Wave 18B (Item 272) opt-in fc_matrix scene: bool+int32+float+float4 FCs with
+            # is_function_constant_defined across VS+PS, explicit --scene fc_matrix only.
+            "fc_matrix", "w17_vs_fc_matrix", "w17_fs_fc_matrix",
+            "kFcMatrixVsEnable [[function_constant(0)]]", "kFcMatrixVsScale [[function_constant(1)]]",
+            "kFcMatrixPsGain [[function_constant(2)]]", "kFcMatrixPsTint [[function_constant(3)]]",
+            "is_function_constant_defined(kFcMatrixVsEnable)",
+            "is_function_constant_defined(kFcMatrixVsScale)",
+            "is_function_constant_defined(kFcMatrixPsGain)",
+            "is_function_constant_defined(kFcMatrixPsTint)",
+            "MTLDataTypeBool", "MTLDataTypeInt", "MTLDataTypeFloat", "MTLDataTypeFloat4",
+            "kProbeOptInSceneMeta", "probe_scene_is_opt_in",
             "MTLPixelFormatR16Float", "MTLPixelFormatRG16Float", "MTLPixelFormatR32Float",
             "MTLPixelFormatBGR10A2Unorm", "MTLPixelFormatDepth32Float", "MTLPixelFormatDepth16Unorm",
             "MTLPixelFormatDepth32Float_Stencil8", "NVMTL_RENDER_G2_LOG",
@@ -217,11 +228,23 @@ class Wave17NM2ContractTests(unittest.TestCase):
         self.assertGreaterEqual(len(fragment_lines), 10, "MSL fragment function count")
         for fn in (
             "w17_vs(", "w17_fs_solid", "w17_fs_mrt4", "w17_fs_mrt3", "w17_vs_point", "w17_fs_point",
-            "w17_vs_base_inst", "w17_fs_fc", "w17_fs_tex2d", "w17_fs_tex2d_array", "w17_fs_compare",
+            "w17_vs_base_inst", "w17_fs_fc", "w17_vs_fc_matrix", "w17_fs_fc_matrix",
+            "w17_fs_tex2d", "w17_fs_tex2d_array", "w17_fs_compare",
             "w17_fs_depth", "w17_vs_h2", "w17_vs_s4", "w17_vs_sn3", "w17_vs_usn4", "w17_vs_ucn3",
             "w17_vs_i4", "w17_vs_u4", "w17_fs_passthrough",
         ):
             self.assertIn(fn, msl)
+        for tok in (
+            "constant bool kFcMatrixVsEnable [[function_constant(0)]];",
+            "constant int kFcMatrixVsScale [[function_constant(1)]];",
+            "constant float kFcMatrixPsGain [[function_constant(2)]];",
+            "constant float4 kFcMatrixPsTint [[function_constant(3)]];",
+            "is_function_constant_defined(kFcMatrixVsEnable)",
+            "is_function_constant_defined(kFcMatrixVsScale)",
+            "is_function_constant_defined(kFcMatrixPsGain)",
+            "is_function_constant_defined(kFcMatrixPsTint)",
+        ):
+            self.assertIn(tok, msl)
         # Every vertex-format function uses a named [[stage_in]] struct (valid runtime Metal MSL).
         for fn in (
             "w17_vs_h2", "w17_vs_h3", "w17_vs_s2", "w17_vs_s3", "w17_vs_s4",
@@ -316,6 +339,24 @@ class Wave17NM2ContractTests(unittest.TestCase):
             dr_csv = run("--dry-run", "--scene", "mrt4_clear_blend,compare_sampler_shadow")
             self.assertEqual(dr_csv.returncode, 0)
             self.assertEqual(dr_csv.stdout.count("plan: scene="), 2)
+            # Wave 18B (Item 272): fc_matrix is opt-in only — absent from default/all runs, runnable explicitly.
+            self.assertNotIn("plan: scene=fc_matrix", dr.stdout)
+            self.assertNotIn("plan: scene=fc_matrix", dr_all.stdout)
+            dr_fcm = run("--dry-run", "--scene", "fc_matrix")
+            self.assertEqual(dr_fcm.returncode, 0, dr_fcm.stdout + dr_fcm.stderr)
+            self.assertEqual(dr_fcm.stdout.count("plan: scene="), 1)
+            self.assertIn("plan: scene=fc_matrix", dr_fcm.stdout)
+            self.assertIn("requires=NVMTL_AIR_COMPILER_FC=1", dr_fcm.stdout)
+            self.assertIn("opt_in=1", dr_fcm.stdout)
+            dr_fcm_csv = run("--dry-run", "--scene", "fc_matrix,fc_shader")
+            self.assertEqual(dr_fcm_csv.returncode, 0)
+            self.assertEqual(dr_fcm_csv.stdout.count("plan: scene="), 2)
+            self.assertIn("plan: scene=fc_matrix", dr_fcm_csv.stdout)
+            self.assertIn("plan: scene=fc_shader", dr_fcm_csv.stdout)
+            dr_fcm_optin = run("--dry-run", "--scene", "fc_matrix", env=envs[1])
+            self.assertEqual(dr_fcm_optin.returncode, 0)
+            self.assertEqual(dr_fcm_optin.stdout.count("plan: scene="), 1)
+            self.assertIn("plan: scene=fc_matrix", dr_fcm_optin.stdout)
             bad = run("--dry-run", "--scene", "no_such_scene")
             self.assertEqual(bad.returncode, 2)
             bad2 = run("--dry-run", "--skip-scene", "all")
