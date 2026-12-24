@@ -72,9 +72,28 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertEqual(brb.release_profile_for_version("v0.11.0"), "v0.9.0")
         self.assertEqual(brb.release_profile_for_version("v0.12.0"), "v0.12.0")
         self.assertEqual(brb.release_profile_for_version("v0.12.0-rc1"), "v0.12.0")
-        self.assertEqual(brb.release_profile_for_version("v1.0.0"), "v0.12.0")
+        self.assertEqual(brb.release_profile_for_version("v0.13.0"), "v0.13.0")
+        self.assertEqual(brb.release_profile_for_version("v0.13.0-rc1"), "v0.13.0")
+        self.assertEqual(brb.release_profile_for_version("v1.0.0"), "v0.13.0")
         with self.assertRaises(brb.ReleaseError):
             brb.release_profile_for_version("not-a-version")
+
+    def test_v0130_source_gate_contract(self) -> None:
+        self.assertEqual(len(brb.V0130_SOURCE_GATES), 8)
+        tokens = {token for _rel, token in brb.V0130_SOURCE_GATES}
+        for token in (
+            "kSlotBytes = 192",
+            "PHXN_LOG_RING_MAX_INLINE_ENTRIES 21u",
+            "registerPmSttTelemetrySysctls",
+            "phx_pm_avg_socket_mw",
+            "G2 SPI_SHADER_POS_FORMAT",
+            "NVMTL_AIR_COMPILER_FC",
+            "NVMTL_AIR_COMPILER_GFX_TEX_EXT",
+        ):
+            self.assertIn(token, tokens)
+        self.assertEqual(brb.EXPECTED_V0130_SSDT_LENGTH, 355)
+        self.assertTrue(brb.profile_includes_wave7_gates("v0.13.0"))
+        self.assertTrue(brb.profile_includes_v0120_smc_contract("v0.13.0"))
 
     def test_smc_fan_key_contract_is_exact_15(self) -> None:
         self.assertEqual(len(brb.EXPECTED_SMC_FAN_KEYS), 15)
@@ -178,6 +197,52 @@ class SyntheticV090CLITests(unittest.TestCase):
         self.assertEqual(res.verification["smc_total_key_count"], 26)
         self.assertEqual(len(res.verification["smc_fan_keys"]), 15)
 
+    def test_v0130_synthetic_cli_dry_run_json(self) -> None:
+        proc = _run_cli("--version", "v0.13.0", "--synthetic-fixture", "--dry-run", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["dry_run"])
+        self.assertEqual(data["version"], "v0.13.0")
+        self.assertEqual(data["kext_build"], 36)
+        self.assertEqual(data["trust_cdhash_count"], 9)
+        self.assertTrue(data["verified_roundtrip"])
+        v = data["verification"]
+        self.assertEqual(v["release_profile"], "v0.13.0")
+        self.assertEqual(v["smc_key_count"], 11)
+        self.assertEqual(v["smc_fan_key_count"], 15)
+        self.assertEqual(v["smc_total_key_count"], 26)
+        self.assertTrue(v["v0130_gates_checked"])
+        self.assertTrue(all(v["v0130_gates"].values()), v["v0130_gates"])
+        self.assertEqual(v["acpi_ssdt_length"], 355)
+        self.assertEqual(len(v["acpi_ssdt_sha256"]), 64)
+        self.assertTrue(v["wave7_docs"]["checked"])
+        self.assertIn(brb.V0130_RELEASE_NOTES_REL, v["wave7_docs"]["docs"])
+        self.assertTrue(v["translator_abi"]["validated"])
+        self.assertEqual(v["translator_abi"]["export_count"], 19)
+
+    def test_v0130_package_manifest_profile_and_notes(self) -> None:
+        out = self.root / "out-v0130"
+        stage13 = self.root / "stage-v0130"
+        brb.build_synthetic_v080_stage(stage13, ssdt_length=355)
+        res = self._build(version="v0.13.0", stage_dir=stage13, out_dir=out)
+        manifest = (out / "MANIFEST.txt").read_text(encoding="utf-8")
+        self.assertIn(
+            "# Release profile: v0.13.0 (Wave 7+ / Waves 10-14E / Waves 15-18A)", manifest
+        )
+        self.assertIn("# Schema: nullarc-release-manifest/2", manifest)
+        self.assertIn("# Kext build: 36", manifest)
+        notes = (out / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+        self.assertIn("Wave 7 (`v0.9.0`) Artifact Inventory", notes)
+        self.assertIn("Wave 10-14E (`v0.12.0`) Artifact Inventory", notes)
+        self.assertIn("Wave 15-18A (`v0.13.0`) Artifact Inventory", notes)
+        self.assertIn("26 read-only AppleSMC keys", notes)
+        self.assertIn("SMCPhxSensor 1.2.1", notes)
+        self.assertIn("pending owner approval", notes)
+        self.assertEqual(res.verification["smc_total_key_count"], 26)
+        self.assertEqual(res.verification["acpi_ssdt_length"], 355)
+        self.assertTrue(res.verification["v0130_gates_checked"])
+        self.assertTrue(all(res.verification["v0130_gates"].values()))
+
     def test_v080_synthetic_backward_compatible(self) -> None:
         proc = _run_cli("--synthetic-fixture", "--dry-run", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -267,7 +332,8 @@ class SyntheticV090CLITests(unittest.TestCase):
 
 class SourceInvariantAndDocGateTests(unittest.TestCase):
     def _make_fake_repo(self, *, kext_build: str = "36", wave7_tokens: dict[str, str] | None = None,
-                         docs: dict[str, str] | None = None) -> pathlib.Path:
+                         docs: dict[str, str] | None = None,
+                         smc_fan_keys: bool = False) -> pathlib.Path:
         tmp = tempfile.TemporaryDirectory(prefix="nullarc-fake-repo-v090-")
         self.addCleanup(tmp.cleanup)
         root = pathlib.Path(tmp.name)
@@ -279,13 +345,21 @@ class SourceInvariantAndDocGateTests(unittest.TestCase):
         (root / "src/phxbringup/v2/PhxV2Tables.h").write_text(
             f"static constexpr uint32_t kKextBuild = {kext_build};\n", encoding="utf-8"
         )
+        smc_keys = list(brb.EXPECTED_SMC_KEYS)
+        if smc_fan_keys:
+            smc_keys += list(brb.EXPECTED_SMC_FAN_KEYS)
         smc_lines = [
             "SMC_MAKE_IDENTIFIER(" + ", ".join(f"'{ch}'" for ch in key) + ");"
-            for key in brb.EXPECTED_SMC_KEYS
+            for key in smc_keys
         ]
         (root / "src/smcphx/SMCPhxSensor.cpp").write_text(
             "\n".join(smc_lines) + "\n", encoding="utf-8"
         )
+        if smc_fan_keys:
+            (root / "src/smcphx/Info.plist").write_text(
+                "<key>CFBundleShortVersionString</key><string>1.2.1</string>\n",
+                encoding="utf-8",
+            )
         (root / "src/phxaccel/accel/phxfb.cpp").write_text(
             "SYSCTL_INT(_debug, OID_AUTO, phxfb_bl_gamma, 0, 0);\n", encoding="utf-8"
         )
@@ -341,9 +415,27 @@ class SourceInvariantAndDocGateTests(unittest.TestCase):
         self.assertEqual(inv["smc_total_key_count"], 26)
         self.assertEqual(inv["smc_fan_keys"], list(brb.EXPECTED_SMC_FAN_KEYS))
         self.assertTrue(all(inv["wave7_gates"].values()), inv["wave7_gates"])
+        self.assertFalse(inv["v0130_gates_checked"])
         docs = brb.verify_wave7_doc_inventory(REPO_ROOT, profile="v0.12.0")
         self.assertTrue(docs["checked"])
         self.assertIn(brb.WAVE7_RUNBOOK_REL, docs["docs"])
+        self.assertNotIn(brb.V0130_RELEASE_NOTES_REL, docs["docs"])
+
+    def test_real_repo_passes_v0130_source_invariants_and_wave15_18a_gates(self) -> None:
+        inv = brb.verify_source_invariants(REPO_ROOT, profile="v0.13.0")
+        self.assertEqual(inv["release_profile"], "v0.13.0")
+        self.assertEqual(inv["kkext_build"], 36)
+        self.assertEqual(inv["smc_total_key_count"], 26)
+        self.assertTrue(inv["v0130_gates_checked"])
+        self.assertTrue(all(inv["v0130_gates"].values()), inv["v0130_gates"])
+        self.assertTrue(all(inv["wave7_gates"].values()), inv["wave7_gates"])
+        docs = brb.verify_wave7_doc_inventory(REPO_ROOT, profile="v0.13.0")
+        self.assertTrue(docs["checked"])
+        self.assertIn(brb.V0130_RELEASE_NOTES_REL, docs["docs"])
+        self.assertEqual(
+            docs["docs"][brb.V0130_RELEASE_NOTES_REL]["tokens_verified"],
+            docs["docs"][brb.V0130_RELEASE_NOTES_REL]["tokens_expected"],
+        )
 
     def test_v0120_fake_repo_missing_fan_keys_fails_while_v090_passes(self) -> None:
         repo = self._make_fake_repo()  # legacy 11-key-only SMCPhxSensor source
@@ -357,6 +449,19 @@ class SourceInvariantAndDocGateTests(unittest.TestCase):
         self.assertIn("missing SMC fan key(s)", msg)
         self.assertIn("FNum", msg)
         self.assertIn("F0Ac", msg)
+
+    def test_v0130_fake_repo_missing_wave15_18a_gates_fails_while_v0120_passes(self) -> None:
+        repo = self._make_fake_repo(smc_fan_keys=True)
+        # v0.12.0 does not enforce the v0.13.0 source gates.
+        inv = brb.verify_source_invariants(repo, profile="v0.12.0")
+        self.assertEqual(inv["kkext_build"], 36)
+        self.assertFalse(inv["v0130_gates_checked"])
+        with self.assertRaises(brb.ReleaseError) as ctx:
+            brb.verify_source_invariants(repo, profile="v0.13.0")
+        msg = str(ctx.exception)
+        self.assertIn("Wave 15-18A gates", msg)
+        self.assertIn("phx_log_ring.h", msg)
+        self.assertIn("PHXN_LOG_RING_MAX_INLINE_ENTRIES 21u", msg)
 
     def test_fake_repo_missing_wave7_gate_fails_v090(self) -> None:
         repo = self._make_fake_repo(wave7_tokens={brb.WAVE7_SOURCE_GATES[0][0]: "MISSING"})
