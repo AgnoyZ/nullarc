@@ -6439,11 +6439,19 @@ static pthread_mutex_t g_native_buf_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_native_buf_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t g_native_g2_coh_radv_boundaries;
 static uint64_t g_native_g2_coh_desync_rejects;
+static uint64_t g_native_g2_coh_desync_recoveries;
 
 void nvmtl_vk_native_coh_stats(uint64_t *radv_boundaries, uint64_t *desync_rejects)
 {
     if (radv_boundaries) *radv_boundaries = __atomic_load_n(&g_native_g2_coh_radv_boundaries, __ATOMIC_ACQUIRE);
     if (desync_rejects) *desync_rejects = __atomic_load_n(&g_native_g2_coh_desync_rejects, __ATOMIC_ACQUIRE);
+}
+
+/* Wave 17 W17-NM1: additive overwrite-aware desync recovery counter (existing keys unchanged). */
+void nvmtl_vk_native_coh_recovery_stats(uint64_t *desync_recoveries)
+{
+    if (desync_recoveries)
+        *desync_recoveries = __atomic_load_n(&g_native_g2_coh_desync_recoveries, __ATOMIC_ACQUIRE);
 }
 
 void nvmtl_vk_native_coh_note_desync_reject(void)
@@ -6532,7 +6540,12 @@ void *nvmtl_vk_native_buf_create_g2_surface(size_t size, uint32_t align)
 {
     if (!nvmtl_vk_native_render_g2_optin_process()) return NULL;
     if (size == 0u || size > (size_t)NVMTL_G2_SURFACE_BACKING_MAX_BYTES) return NULL;
-    if (align < NVMTL_G2_DEPTH_BASE_ALIGN || (align & (align - 1u)) != 0u) return NULL;
+    /* Wave 17 W17-NM1 I-ALIGN: accept any power-of-two align >= 256 (including the 1x color planner's
+     * 256-byte minimum) and always allocate at >= 64 KiB so the returned VA satisfies the DB/SW alignment
+     * rule. Plain private 1x color textures therefore receive a coherent _g2NativeBuf. */
+    uint32_t eff_align = 0u;
+    if (nvmtl_g2_surface_align_resolve(align, &eff_align) != 0 || eff_align == 0u) return NULL;
+    if (eff_align < NVMTL_G2_DEPTH_BASE_ALIGN) eff_align = NVMTL_G2_DEPTH_BASE_ALIGN;
 
     nvmtl_phxn_c *tc = NULL;
     pthread_mutex_lock(&g_native_drv_lock);
@@ -6542,8 +6555,8 @@ void *nvmtl_vk_native_buf_create_g2_surface(size_t size, uint32_t align)
 
     uint32_t h = 0u;
     uint64_t va = 0ull, got = 0ull;
-    if (!nvmtl_phxn_c_bo_alloc(tc, (uint64_t)size, align, 0u, 0, &h, &va, &got) ||
-        got < (uint64_t)size || va == 0ull || (va & ((uint64_t)align - 1ull)) != 0ull) {
+    if (!nvmtl_phxn_c_bo_alloc(tc, (uint64_t)size, eff_align, 0u, 0, &h, &va, &got) ||
+        got < (uint64_t)size || va == 0ull || (va & ((uint64_t)eff_align - 1ull)) != 0ull) {
         if (h) (void)nvmtl_phxn_c_bo_free(tc, h);
         return NULL;
     }
@@ -6597,21 +6610,58 @@ void nvmtl_vk_native_buf_touch(void *p)
     pthread_mutex_unlock(&g_native_buf_lock);
 }
 
-void nvmtl_vk_native_buf_acquire(void *p)
+/* Wave 17 integration (Item 269): a CPU upload (replaceRegion:) wrote identical bytes into BOTH the RADV
+ * VkImage (via the existing upload path) and the VMID-B plane (host copy), so A and B are coherent again.
+ * For a G2 surface plane this only marks BOTH_CLEAN when the sticky desync latch is clear; a desynced plane
+ * stays fail-closed until an overwrite-aware recovery commits. */
+void nvmtl_vk_native_buf_mark_cpu_upload(void *p)
 {
     nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    pthread_mutex_lock(&g_native_buf_lock);
+    if (nb->is_g2_surface) {
+        if (!nb->desync) nvmtl_coh_mark_both_clean(&nb->coh);
+    } else if (nb->radv_map) {
+        memcpy(nb->radv_map, nb->host, nb->size);
+        nvmtl_coh_mark_both_clean(&nb->coh);
+    }
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+}
+
+void nvmtl_vk_native_buf_acquire_ex(void *p, int allow_overwrite, int *recovered);
+void nvmtl_vk_native_buf_g2_overwrite_commit(void *p);
+
+void nvmtl_vk_native_buf_acquire(void *p)
+{
+    nvmtl_vk_native_buf_acquire_ex(p, 0, NULL);
+}
+
+/* Wave 17 W17-NM1: overwrite-aware acquire. When `allow_overwrite` is non-zero and the G2 surface plane is
+ * desynced with no live RADV reference, acquire the native reference without touching the sticky desync latch
+ * and report *recovered = 1. The latch is cleared only by nvmtl_vk_native_buf_g2_overwrite_commit() after the
+ * native clear/overwrite actually submitted. */
+void nvmtl_vk_native_buf_acquire_ex(void *p, int allow_overwrite, int *recovered)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (recovered) *recovered = 0;
     if (!nb) return;
     pthread_mutex_lock(&g_native_buf_lock);
     while (nb->coh.in_flight_radv_refs > 0)
         pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
     if (nb->is_g2_surface) {
-        /* Wave 16 W16-NM3: G2 depth/stencil/color/sampled planes are VMID-B-only (radv_map == NULL). A RADV-dirty
-         * plane cannot be synchronized back, so the policy latches desync and the G2 commit refuses fail-closed. */
-        const nvmtl_g2_surface_coh_action act =
-            nvmtl_g2_coh_native_acquire(&nb->coh, nb->radv_map != NULL, &nb->desync);
-        if (act == NVMTL_G2_COH_COPY_A_TO_B && nb->radv_map) {
-            memcpy(nb->host, nb->radv_map, nb->size);
-            nvmtl_coh_native_synced(&nb->coh);
+        if (allow_overwrite && nvmtl_g2_coh_overwrite_recoverable(&nb->coh, nb->desync)) {
+            nvmtl_g2_coh_overwrite_acquire(&nb->coh);
+            if (recovered) *recovered = 1;
+        } else {
+            /* Wave 16 W16-NM3: G2 depth/stencil/color/sampled planes are VMID-B-only (radv_map == NULL). A RADV-dirty
+             * plane cannot be synchronized back, so the policy latches desync and the G2 commit refuses fail-closed. */
+            const nvmtl_g2_surface_coh_action act =
+                nvmtl_g2_coh_native_acquire(&nb->coh, nb->radv_map != NULL, &nb->desync);
+            if (act == NVMTL_G2_COH_COPY_A_TO_B && nb->radv_map) {
+                memcpy(nb->host, nb->radv_map, nb->size);
+                nvmtl_coh_native_synced(&nb->coh);
+            }
         }
     } else {
         const int need = nvmtl_coh_native_acquire(&nb->coh);
@@ -6626,6 +6676,30 @@ void nvmtl_vk_native_buf_acquire(void *p)
     }
     pthread_cond_broadcast(&g_native_buf_cond);
     pthread_mutex_unlock(&g_native_buf_lock);
+}
+
+/* Wave 17 W17-NM1: the native full-overwrite/clear for a recovered plane executed and was submitted. */
+void nvmtl_vk_native_buf_g2_overwrite_commit(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    int logged = 0;
+    pthread_mutex_lock(&g_native_buf_lock);
+    if (nb->is_g2_surface) {
+        const int was = nb->desync;
+        nvmtl_g2_coh_overwrite_committed(&nb->coh, &nb->desync);
+        if (was && !nb->desync) {
+            (void)__atomic_fetch_add(&g_native_g2_coh_desync_recoveries, 1ull, __ATOMIC_RELAXED);
+            logged = 1;
+        }
+    }
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+    if (logged) {
+        static int said;
+        if (!said++) nvlog("native G2 surface coherency: overwrite-aware desync recovery committed "
+                           "(full-overwrite attachment, no live RADV alias)");
+    }
 }
 
 void nvmtl_vk_native_buf_release(void *p, int ok)
@@ -8188,34 +8262,103 @@ int nvmtl_vk_native_blit_rec_add_span2d(nvmtl_drv_blit_rec *rec, nvmtl_drv_blit_
     return 0;
 }
 
-int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn on_complete, void *user)
+/* ---- Wave 17 W17-NM1: native blit plan + internal render->blit chain ordering -------------------------------- */
+
+typedef struct {
+    uint32_t *ib;                              /* heap IB buffer (owned until freed after submit) */
+    size_t    ib_dwords;
+    uint64_t  p_va[NVMTL_DRV_BLIT_MAX_BUFS];   /* VMID A poison ranges */
+    uint64_t  p_sz[NVMTL_DRV_BLIT_MAX_BUFS];
+    uint32_t  n_poison;
+    uint64_t  total_bytes;
+    uint32_t  n_ops;
+    nvmtl_drv_blit_kind kinds[NVMTL_DRV_BLIT_MAX_OPS];
+} nvmtl_blit_plan;
+
+typedef struct {
+    nvmtl_drv_done_ctx   *ctx;
+    nvmtl_drv_event_slot *wait_slot;
+    nvmtl_drv_event_slot *sig_slot;
+    uint64_t              signal_value;
+} nvmtl_blit_submit_ctx;
+
+typedef struct nvmtl_render_chain {
+    nvmtl_native_event ev;            /* internal ordering event: render retirement -> blit slot wait */
+    int                ev_init;
+    int                refs;          /* render done + final blit done */
+    int                render_status;
+    nvmtl_drv_complete_fn final_fn;
+    void              *final_user;
+} nvmtl_render_chain;
+
+static void nvmtl_render_chain_destroy(nvmtl_render_chain *ch)
 {
-    if (!rec) { nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED); return -1; }
-    if (!rec->candidate) {
-        nvmtl_vk_native_blit_count_fallback(rec->why);
-        return -1;
+    if (!ch) return;
+    if (ch->ev_init) nvmtl_native_event_destroy(&ch->ev);
+    free(ch);
+}
+
+static nvmtl_render_chain *nvmtl_render_chain_new(nvmtl_drv_complete_fn final_fn, void *final_user)
+{
+    nvmtl_render_chain *ch = (nvmtl_render_chain *)calloc(1, sizeof *ch);
+    if (!ch) return NULL;
+    if (nvmtl_native_event_init(&ch->ev) != 0) {
+        free(ch);
+        return NULL;
     }
-    if (rec->n_ops == 0u) {
-        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED);
-        return -1;
-    }
+    ch->ev_init = 1;
+    ch->refs = 2;
+    ch->render_status = (int)NVMTL_PM4_OK;
+    ch->final_fn = final_fn;
+    ch->final_user = final_user;
+    return ch;
+}
+
+/* Runs on the async retirement thread when the render (first) slot retires. Signals the internal ordering
+ * event so the deferred blit slot can submit only after render retirement; never runs on the commit thread. */
+static void nvmtl_chain_render_done(void *user, uint64_t seqno, nvmtl_pm4_status status)
+{
+    (void)seqno;
+    nvmtl_render_chain *ch = (nvmtl_render_chain *)user;
+    if (!ch) return;
+    ch->render_status = (int)status;
+    if (ch->ev_init) nvmtl_native_event_signal(&ch->ev, 1ull);
+    if (--ch->refs == 0) nvmtl_render_chain_destroy(ch);
+}
+
+/* Runs on the async retirement thread when the FINAL (blit) slot retires: combines both segment statuses
+ * and invokes the command buffer's completion callback. */
+static void nvmtl_chain_final_done(void *user, uint64_t seqno, nvmtl_pm4_status status)
+{
+    nvmtl_render_chain *ch = (nvmtl_render_chain *)user;
+    if (!ch) return;
+    nvmtl_pm4_status final_st = status;
+    if (ch->render_status != (int)NVMTL_PM4_OK) final_st = (nvmtl_pm4_status)ch->render_status;
+    nvmtl_drv_complete_fn fn = ch->final_fn;
+    void *fu = ch->final_user;
+    if (--ch->refs == 0) nvmtl_render_chain_destroy(ch);
+    if (fn) fn(fu, seqno, final_st);
+}
+
+static nvmtl_blit_fallback_reason nvmtl_vk_native_blit_build_plan(const nvmtl_drv_blit_rec *rec,
+                                                                   nvmtl_blit_plan *out)
+{
+    if (!rec || !out) return NVMTL_BLIT_FB_DISABLED;
+    memset(out, 0, sizeof *out);
+    if (!rec->candidate) return rec->why != NVMTL_BLIT_FB_NONE ? rec->why : NVMTL_BLIT_FB_INELIGIBLE_OP;
+    if (rec->n_ops == 0u) return NVMTL_BLIT_FB_DISABLED;
 
     /* Build the standalone GFX11 MEC CP-DMA IB into a temporary host buffer and run the strict packet-walk
      * validator BEFORE acquiring any coherence refs or taking a ring slot. On any refusal nothing is submitted.
      * Pre-barrier: CS_PARTIAL_FLUSH + ACQUIRE_MEM(0xC381) so prior compute waves flush to L2.
      * Post-barrier: ACQUIRE_MEM(0xC381) so subsequent compute shaders and host/RADV readers see fresh L2/DRAM. */
     uint32_t *ib = (uint32_t *)malloc((size_t)NVMTL_NATIVE_ASYNC_IB_DWORDS * sizeof(uint32_t));
-    if (!ib) {
-        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
-        return -1;
-    }
+    if (!ib) return NVMTL_BLIT_FB_NOT_INITIALISED;
     nvmtl_pm4_cmd cmd;
     if (nvmtl_pm4_begin(&cmd, ib, NVMTL_NATIVE_ASYNC_IB_DWORDS) != NVMTL_PM4_OK) {
         free(ib);
-        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
-        return -1;
+        return NVMTL_BLIT_FB_NOT_INITIALISED;
     }
-
     nvmtl_blit_status bst = nvmtl_pm4_gfx11_emit_cs_partial_flush(&cmd);
     if (bst == NVMTL_BLIT_OK) bst = nvmtl_pm4_gfx11_emit_mec_acquire_mem(&cmd, NVMTL_BLIT_GCR_FULL_COMPUTE);
     uint64_t total_bytes = 0;
@@ -8253,30 +8396,25 @@ int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn o
     }
     if (bst != NVMTL_BLIT_OK) {
         free(ib);
-        nvmtl_vk_native_blit_count_fallback(bst == NVMTL_BLIT_ERR_IB_OVERFLOW ? NVMTL_BLIT_FB_LIMIT
-                                          : bst == NVMTL_BLIT_ERR_UNALIGNED   ? NVMTL_BLIT_FB_UNALIGNED
-                                          : bst == NVMTL_BLIT_ERR_OVERLAP     ? NVMTL_BLIT_FB_OVERLAP
-                                          : NVMTL_BLIT_FB_INELIGIBLE_OP);
-        return -1;
+        return bst == NVMTL_BLIT_ERR_IB_OVERFLOW ? NVMTL_BLIT_FB_LIMIT
+             : bst == NVMTL_BLIT_ERR_UNALIGNED   ? NVMTL_BLIT_FB_UNALIGNED
+             : bst == NVMTL_BLIT_ERR_OVERLAP     ? NVMTL_BLIT_FB_OVERLAP
+             : NVMTL_BLIT_FB_INELIGIBLE_OP;
     }
 
     nvmtl_native_poison poison;
     nvmtl_native_poison_reset(&poison);
-    uint64_t p_va[NVMTL_DRV_BLIT_MAX_BUFS];
-    uint64_t p_sz[NVMTL_DRV_BLIT_MAX_BUFS];
-    uint32_t n_poison = 0;
     for (uint32_t i = 0; i < rec->n_bufs && i < NVMTL_DRV_BLIT_MAX_BUFS; i++) {
         if (rec->bufs[i].vmid_a && rec->bufs[i].size) {
             int p_ovf = 0;
             (void)nvmtl_native_poison_add(&poison, rec->bufs[i].vmid_a, rec->bufs[i].size, &p_ovf);
             if (p_ovf) {
                 free(ib);
-                nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_VMID_GATE);
-                return -1;
+                return NVMTL_BLIT_FB_VMID_GATE;
             }
-            p_va[n_poison] = rec->bufs[i].vmid_a;
-            p_sz[n_poison] = rec->bufs[i].size;
-            n_poison++;
+            out->p_va[out->n_poison] = rec->bufs[i].vmid_a;
+            out->p_sz[out->n_poison] = rec->bufs[i].size;
+            out->n_poison++;
         }
     }
     size_t bad_at = 0;
@@ -8286,99 +8424,44 @@ int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn o
                                            NULL, &poison, NULL, &bad_at);
     if (bst != NVMTL_BLIT_OK || nvmtl_native_ib_scan_poison(ib, ib_dwords, &poison, &bad_at)) {
         free(ib);
-        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_VMID_GATE);
-        return -1;
+        return NVMTL_BLIT_FB_VMID_GATE;
     }
+    out->ib = ib;
+    out->ib_dwords = ib_dwords;
+    out->total_bytes = total_bytes;
+    out->n_ops = rec->n_ops;
+    for (uint32_t i = 0; i < rec->n_ops && i < NVMTL_DRV_BLIT_MAX_OPS; i++) out->kinds[i] = rec->ops[i].kind;
+    return NVMTL_BLIT_FB_NONE;
+}
 
-    pthread_mutex_lock(&g_native_drv_lock);
-    if (!nvmtl_vk_native_blit_optin_process()) {
-        pthread_mutex_unlock(&g_native_drv_lock);
-        free(ib);
-        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED);
-        return -1;
-    }
-    if (!nvmtl_vk_native_ensure_open()) {
-        pthread_mutex_unlock(&g_native_drv_lock);
-        free(ib);
-        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
-        return -1;
-    }
+static void nvmtl_vk_native_blit_plan_free(nvmtl_blit_plan *p)
+{
+    if (!p) return;
+    free(p->ib);
+    p->ib = NULL;
+}
 
-    nvmtl_drv_event_slot *wait_slot = NULL, *sig_slot = NULL;
-    if (rec->has_wait && !rec->wait_satisfied) {
-        pthread_mutex_lock(&g_native_drv_events_lock);
-        wait_slot = nvmtl_drv_event_slot_locked(rec->wait_event, 0);
-        pthread_mutex_unlock(&g_native_drv_events_lock);
-        if (!wait_slot) {
-            pthread_mutex_unlock(&g_native_drv_lock);
-            free(ib);
-            nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_INELIGIBLE_OP);
-            return -1;
-        }
-    }
-    if (rec->has_signal) {
-        pthread_mutex_lock(&g_native_drv_events_lock);
-        sig_slot = nvmtl_drv_event_slot_locked(rec->signal_event, 1);
-        pthread_mutex_unlock(&g_native_drv_events_lock);
-        if (!sig_slot) {
-            pthread_mutex_unlock(&g_native_drv_lock);
-            free(ib);
-            nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_LIMIT);
-            return -1;
-        }
-    }
+static void nvmtl_vk_native_blit_release_ctx(nvmtl_drv_done_ctx *ctx)
+{
+    if (!ctx) return;
+    for (uint32_t k = 0; k < ctx->n_native_bufs; k++)
+        nvmtl_vk_native_buf_release(ctx->native_bufs[k], 0);
+    ctx->n_native_bufs = 0;
+    if (ctx->signal_metal) CFRelease(ctx->signal_metal);
+    ctx->signal_metal = NULL;
+    if (ctx->heap) free(ctx);
+    else if (ctx->pool_idx >= 0) __atomic_store_n(&g_native_done_used[ctx->pool_idx], 0, __ATOMIC_RELEASE);
+}
 
-    nvmtl_drv_done_ctx *ctx = nvmtl_drv_done_ctx_alloc();
-    if (!ctx) {
-        pthread_mutex_unlock(&g_native_drv_lock);
-        free(ib);
-        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
-        return -1;
-    }
-    ctx->fn = on_complete;
-    ctx->user = user;
-    if (sig_slot) {
-        ctx->signal_metal = (void *)CFRetain((CFTypeRef)rec->signal_event);
-        ctx->signal_value = rec->signal_value;
-    }
-    for (uint32_t k = 0; k < rec->n_bufs && k < NVMTL_NATIVE_ASYNC_MAX_BINDINGS; k++) {
-        nvmtl_vk_native_buf_acquire(rec->bufs[k].native_buf);
-        ctx->native_bufs[ctx->n_native_bufs++] = rec->bufs[k].native_buf;
-    }
-
-    uint64_t seqno = 0;
-    const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib(
-        g_native_async, ib, ib_dwords, p_va, p_sz, n_poison,
-        wait_slot ? &wait_slot->ev : NULL, rec->wait_value,
-        sig_slot ? &sig_slot->ev : NULL, rec->signal_value,
-        nvmtl_drv_done_trampoline, ctx, &seqno);
-    free(ib);
-    if (st != NVMTL_PM4_OK) {
-        for (uint32_t k = 0; k < ctx->n_native_bufs; k++)
-            nvmtl_vk_native_buf_release(ctx->native_bufs[k], 0);
-        ctx->n_native_bufs = 0;
-        if (ctx->signal_metal) CFRelease(ctx->signal_metal);
-        if (ctx->heap) free(ctx);
-        else if (ctx->pool_idx >= 0) __atomic_store_n(&g_native_done_used[ctx->pool_idx], 0, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&g_native_drv_lock);
-        nvmtl_vk_native_blit_count_fallback(st == NVMTL_PM4_ERR_OVERFLOW ? NVMTL_BLIT_FB_LIMIT
-                                          : st == NVMTL_PM4_ERR_STATE    ? NVMTL_BLIT_FB_VMID_GATE
-                                          : NVMTL_BLIT_FB_NOT_INITIALISED);
-        return -1;
-    }
-    if (sig_slot && rec->signal_value > sig_slot->promised) {
-        pthread_mutex_lock(&g_native_drv_events_lock);
-        if (rec->signal_value > sig_slot->promised) sig_slot->promised = rec->signal_value;
-        pthread_mutex_unlock(&g_native_drv_events_lock);
-    }
-    pthread_mutex_unlock(&g_native_drv_lock);
-
+static void nvmtl_vk_native_blit_note_stats(const nvmtl_blit_plan *plan)
+{
+    if (!plan) return;
     pthread_mutex_lock(&g_native_blit_stats_lock);
-    g_native_blit_stats.blits_native_ok += rec->n_ops;
+    g_native_blit_stats.blits_native_ok += plan->n_ops;
     g_native_blit_stats.blits_native_cb_submitted++;
-    g_native_blit_stats.blits_native_bytes += total_bytes;
-    for (uint32_t i = 0; i < rec->n_ops; i++) {
-        switch (rec->ops[i].kind) {
+    g_native_blit_stats.blits_native_bytes += plan->total_bytes;
+    for (uint32_t i = 0; i < plan->n_ops; i++) {
+        switch (plan->kinds[i]) {
         case NVMTL_DRV_BLIT_COPY_BUF:   g_native_blit_stats.blits_native_copy_buf++; break;
         case NVMTL_DRV_BLIT_FILL_BUF:   g_native_blit_stats.blits_native_fill_buf++; break;
         case NVMTL_DRV_BLIT_BUF_TO_TEX: g_native_blit_stats.blits_native_buf_to_tex++; break;
@@ -8387,6 +8470,91 @@ int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn o
         }
     }
     pthread_mutex_unlock(&g_native_blit_stats_lock);
+}
+
+/* Prepare the done ctx + Metal event slots + native buffer references for a blit submission. Caller holds
+ * g_native_drv_lock. On refusal no references are acquired and no done ctx is consumed. */
+static nvmtl_blit_fallback_reason nvmtl_vk_native_blit_prepare_submit_locked(
+    const nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn on_complete, void *user,
+    int need_wait_slot, nvmtl_blit_submit_ctx *out)
+{
+    if (out) memset(out, 0, sizeof *out);
+    if (!rec || !out) return NVMTL_BLIT_FB_DISABLED;
+    if (!nvmtl_vk_native_blit_optin_process()) return NVMTL_BLIT_FB_DISABLED;
+    if (!nvmtl_vk_native_ensure_open()) return NVMTL_BLIT_FB_NOT_INITIALISED;
+
+    if (need_wait_slot && rec->has_wait && !rec->wait_satisfied) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        out->wait_slot = nvmtl_drv_event_slot_locked(rec->wait_event, 0);
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        if (!out->wait_slot) return NVMTL_BLIT_FB_INELIGIBLE_OP;
+    }
+    if (rec->has_signal) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        out->sig_slot = nvmtl_drv_event_slot_locked(rec->signal_event, 1);
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+        if (!out->sig_slot) return NVMTL_BLIT_FB_LIMIT;
+    }
+    nvmtl_drv_done_ctx *ctx = nvmtl_drv_done_ctx_alloc();
+    if (!ctx) return NVMTL_BLIT_FB_NOT_INITIALISED;
+    ctx->fn = on_complete;
+    ctx->user = user;
+    if (out->sig_slot) {
+        ctx->signal_metal = (void *)CFRetain((CFTypeRef)rec->signal_event);
+        ctx->signal_value = rec->signal_value;
+        out->signal_value = rec->signal_value;
+    }
+    for (uint32_t k = 0; k < rec->n_bufs && k < NVMTL_NATIVE_ASYNC_MAX_BINDINGS; k++) {
+        nvmtl_vk_native_buf_acquire(rec->bufs[k].native_buf);
+        ctx->native_bufs[ctx->n_native_bufs++] = rec->bufs[k].native_buf;
+    }
+    out->ctx = ctx;
+    return NVMTL_BLIT_FB_NONE;
+}
+
+int nvmtl_vk_native_blit_commit(nvmtl_drv_blit_rec *rec, nvmtl_drv_complete_fn on_complete, void *user)
+{
+    if (!rec) { nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED); return -1; }
+    nvmtl_blit_plan plan;
+    nvmtl_blit_fallback_reason why = nvmtl_vk_native_blit_build_plan(rec, &plan);
+    if (why != NVMTL_BLIT_FB_NONE) {
+        nvmtl_vk_native_blit_count_fallback(why);
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_native_drv_lock);
+    nvmtl_blit_submit_ctx sc;
+    why = nvmtl_vk_native_blit_prepare_submit_locked(rec, on_complete, user, 1, &sc);
+    if (why != NVMTL_BLIT_FB_NONE) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_vk_native_blit_plan_free(&plan);
+        nvmtl_vk_native_blit_count_fallback(why);
+        return -1;
+    }
+
+    uint64_t seqno = 0;
+    const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib(
+        g_native_async, plan.ib, plan.ib_dwords, plan.p_va, plan.p_sz, plan.n_poison,
+        sc.wait_slot ? &sc.wait_slot->ev : NULL, rec->wait_value,
+        sc.sig_slot ? &sc.sig_slot->ev : NULL, rec->signal_value,
+        nvmtl_drv_done_trampoline, sc.ctx, &seqno);
+    if (st != NVMTL_PM4_OK) {
+        nvmtl_vk_native_blit_release_ctx(sc.ctx);
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_vk_native_blit_plan_free(&plan);
+        nvmtl_vk_native_blit_count_fallback(st == NVMTL_PM4_ERR_OVERFLOW ? NVMTL_BLIT_FB_LIMIT
+                                          : st == NVMTL_PM4_ERR_STATE    ? NVMTL_BLIT_FB_VMID_GATE
+                                          : NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+    if (sc.sig_slot && rec->signal_value > sc.sig_slot->promised) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        if (rec->signal_value > sc.sig_slot->promised) sc.sig_slot->promised = rec->signal_value;
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+    }
+    pthread_mutex_unlock(&g_native_drv_lock);
+    nvmtl_vk_native_blit_note_stats(&plan);
+    nvmtl_vk_native_blit_plan_free(&plan);
     return 0;
 }
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
@@ -12378,6 +12546,11 @@ typedef struct {
     uint64_t wait_value;
     nvmtl_native_event *signal_event;
     uint64_t signal_value;
+    /* Wave 17 W17-NM1: optional chained native MEC blit segment (Render G2 -> Blit split). */
+    nvmtl_render_chain *chain;
+    const nvmtl_blit_plan *chain_plan;
+    nvmtl_blit_submit_ctx chain_blit;
+    int chain_blit_armed;
 } nvmtl_render_io_ctx;
 
 static void nvmtl_render_io_track_bo(nvmtl_render_io_ctx *c, uint32_t handle)
@@ -12494,6 +12667,32 @@ static int nvmtl_render_io_submit_ib(void *ctx, const uint32_t *ib, uint32_t dwo
     c->done->n_render_bos = 0u;
     for (uint32_t i = 0; i < c->n_bos; i++) c->done->render_bo_handles[c->done->n_render_bos++] = c->bo_handles[i];
     uint64_t seqno = 0ull;
+    if (c->chain && c->chain_plan && c->chain_blit_armed) {
+        /* Wave 17 W17-NM1: enqueue the render IB (IP_GFX) and the prepared native MEC blit IB (IP_COMPUTE)
+         * atomically. The blit slot waits on the internal chain event, signaled from the render retirement
+         * callback on the retirement thread, so it can never run before the render retires. */
+        uint64_t seq2 = 0ull;
+        const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib_chain(
+            g_native_async,
+            ib, (size_t)dwords, poison_va, poison_size, n_poison, NVMTL_PM4_IP_GFX,
+            c->wait_event, c->wait_value, c->signal_event, c->signal_value,
+            nvmtl_drv_done_trampoline, c->done,
+            c->chain_plan->ib, c->chain_plan->ib_dwords, c->chain_plan->p_va, c->chain_plan->p_sz,
+            c->chain_plan->n_poison, NVMTL_PM4_IP_COMPUTE,
+            &c->chain->ev, 1ull,
+            c->chain_blit.sig_slot ? &c->chain_blit.sig_slot->ev : NULL,
+            c->chain_blit.sig_slot ? c->chain_blit.signal_value : 0ull,
+            nvmtl_drv_done_trampoline, c->chain_blit.ctx,
+            &seqno, &seq2);
+        if (st != NVMTL_PM4_OK) {
+            c->done->n_render_bos = 0u;
+            return -1;
+        }
+        c->n_bos = 0u;
+        c->submitted = 1;
+        if (out_seqno) *out_seqno = seqno;
+        return 0;
+    }
     const nvmtl_pm4_status st = nvmtl_native_async_submit_raw_ib_ip(
         g_native_async, ib, (size_t)dwords, poison_va, poison_size, n_poison,
         c->wait_event, c->wait_value, c->signal_event, c->signal_value,
@@ -12713,40 +12912,54 @@ static void nvmtl_g2_bridge_release_refs(nvmtl_drv_done_ctx *done)
     done->n_native_bufs = 0u;
 }
 
-int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user)
+static int nvmtl_vk_pending_has(void *const *arr, uint32_t n, const void *nb)
 {
-    return nvmtl_vk_native_render_g2_commit_ex(cap, NULL, 0ull, 0, NULL, 0ull, on_complete, user);
+    if (!arr || !nb) return 0;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (arr[i] == nb) return 1;
+    }
+    return 0;
 }
 
-int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
-                                        void *wait_event, uint64_t wait_value, int wait_satisfied,
-                                        void *signal_event, uint64_t signal_value,
-                                        nvmtl_drv_complete_fn on_complete, void *user)
+/* Wave 17 W17-NM1: G2 commit implementation. Caller holds g_native_drv_lock.
+ * `planes` is the per-CB plane usage table used for overwrite-aware desync recovery (a desynced plane may be
+ * reused natively only when this capture uses it purely as a full-overwrite attachment with no live RADV
+ * reference; the sticky latch is cleared only after the native clear/overwrite actually submitted).
+ * When `chain`/`chain_plan`/`chain_blit` are non-NULL the render IB and the prepared native MEC blit IB are
+ * submitted atomically as a mixed-CB chain with an internal ordering event. */
+static int nvmtl_g2_commit_ex_locked(nvmtl_g2_runtime_capture *cap,
+                                     void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                     void *signal_event, uint64_t signal_value,
+                                     const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                     nvmtl_render_chain *chain, const nvmtl_blit_plan *chain_plan,
+                                     const nvmtl_blit_submit_ctx *chain_blit,
+                                     nvmtl_drv_complete_fn on_complete, void *user)
 {
     if (!cap) {
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_NULL_OR_MALFORMED);
         return -1;
     }
-    pthread_mutex_lock(&g_native_drv_lock);
     if (!nvmtl_vk_native_render_g2_optin_process()) {
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_GATE_OFF);
         return -1;
     }
     if (!nvmtl_vk_native_ensure_open()) {
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
         return -1;
     }
 
     nvmtl_drv_done_ctx *done = nvmtl_drv_done_ctx_alloc();
     if (!done) {
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_NULL_OR_MALFORMED);
         return -1;
     }
-    done->fn = on_complete;
-    done->user = user;
+    if (chain) {
+        done->fn = nvmtl_chain_render_done;
+        done->user = chain;
+    } else {
+        done->fn = on_complete;
+        done->user = user;
+    }
 
     nvmtl_render_io_ctx ioctx;
     memset(&ioctx, 0, sizeof ioctx);
@@ -12762,7 +12975,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         pthread_mutex_unlock(&g_native_drv_events_lock);
         if (!ioctx.wait_event) {
             nvmtl_drv_done_ctx_discard(done);
-            pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
             return -1;
         }
@@ -12776,7 +12988,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         pthread_mutex_unlock(&g_native_drv_events_lock);
         if (!ioctx.signal_event) {
             nvmtl_drv_done_ctx_discard(done);
-            pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
             return -1;
         }
@@ -12794,7 +13005,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         (uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
         if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
         return -1;
     }
@@ -12810,7 +13020,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
         return -1;
     }
@@ -12819,7 +13028,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
         return -1;
     }
@@ -12840,7 +13048,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
             if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
             nvmtl_render_io_free_bos(&ioctx);
             nvmtl_drv_done_ctx_discard(done);
-            pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
             return -1;
         }
@@ -12849,7 +13056,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
             (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
             nvmtl_render_io_free_bos(&ioctx);
             nvmtl_drv_done_ctx_discard(done);
-            pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_IO_OR_SUBMIT);
             return -1;
         }
@@ -12863,25 +13069,31 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
     if (n_nb > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_NULL_OR_MALFORMED);
         return -1;
     }
+    void *pending_recover[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
+    uint32_t n_pending_recover = 0u;
     for (uint32_t i = 0; i < n_nb; i++) {
         void *nb = NULL;
         if (nvmtl_g2_runtime_capture_native_buf_at(cap, i, &nb, NULL, NULL) != 0 || !nb) continue;
-        nvmtl_vk_native_buf_acquire(nb);
+        int recovered = 0;
+        const int allow_overwrite = nvmtl_g2_plane_overwrite_ok(planes, n_planes, nb);
+        nvmtl_vk_native_buf_acquire_ex(nb, allow_overwrite, &recovered);
         done->native_bufs[done->n_native_bufs++] = nb;
+        if (recovered && n_pending_recover < NVMTL_NATIVE_ASYNC_MAX_BINDINGS)
+            pending_recover[n_pending_recover++] = nb;
     }
-    /* Wave 16 W16-NM3: fail closed when any bound VMID-B plane is desynchronized from a RADV boundary
-     * (G2 depth/stencil/color/sampled surface planes have no CPU-mappable RADV alias). Zero GPU submission. */
+    /* Wave 16 W16-NM3 + Wave 17 W17-NM1: fail closed when any bound VMID-B plane is desynchronized from a
+     * RADV boundary, EXCEPT a plane whose overwrite-aware recovery is pending for this capture (its native
+     * clear/overwrite executes below and the latch clears only after submission). Zero GPU submission otherwise. */
     for (uint32_t i = 0; i < done->n_native_bufs; i++) {
-        if (!nvmtl_vk_native_buf_is_coherent(done->native_bufs[i])) {
+        if (!nvmtl_vk_native_buf_is_coherent(done->native_bufs[i]) &&
+            !nvmtl_vk_pending_has(pending_recover, n_pending_recover, done->native_bufs[i])) {
             nvmtl_render_io_free_bos(&ioctx);
             nvmtl_g2_bridge_release_refs(done);
             nvmtl_drv_done_ctx_discard(done);
             nvmtl_vk_native_coh_note_desync_reject();
-            pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
             return -1;
         }
@@ -12894,7 +13106,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_g2_bridge_release_refs(done);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
         return -1;
     }
@@ -12908,13 +13119,19 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
             nvmtl_render_io_free_bos(&ioctx);
             nvmtl_g2_bridge_release_refs(done);
             nvmtl_drv_done_ctx_discard(done);
-            pthread_mutex_unlock(&g_native_drv_lock);
             nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);
             return -1;
         }
         done->iosurf_caches[done->n_iosurf_leases] = ic;
         done->iosurf_leases[done->n_iosurf_leases] = il;
         done->n_iosurf_leases++;
+    }
+
+    if (chain && chain_plan && chain_blit) {
+        ioctx.chain = chain;
+        ioctx.chain_plan = chain_plan;
+        ioctx.chain_blit = *chain_blit;
+        ioctx.chain_blit_armed = 1;
     }
 
     nvmtl_g2_runtime_submit_io io;
@@ -12938,8 +13155,10 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
     nvmtl_g2_runtime_submit_result res;
     const int rc = nvmtl_g2_runtime_encode_and_submit(cap, &io, &res);
     if (ioctx.submitted) {
-        /* Submission succeeded (or is in flight); done owns all render BOs, native references and leases. */
-        pthread_mutex_unlock(&g_native_drv_lock);
+        /* Submission succeeded (or is in flight); done owns all render BOs, native references and leases.
+         * Overwrite-aware desync recoveries are committed now that the native clear/overwrite executed. */
+        for (uint32_t i = 0u; i < n_pending_recover; i++)
+            nvmtl_vk_native_buf_g2_overwrite_commit(pending_recover[i]);
         return 0;
     }
     if (rc == 0) {
@@ -12947,7 +13166,6 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_g2_bridge_release_refs(done);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         return -1;
     }
     /* Nothing was submitted: free render BOs, release native/lease references, recycle completion context. */
@@ -12956,8 +13174,35 @@ int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
     nvmtl_render_io_free_bos(&ioctx);
     nvmtl_g2_bridge_release_refs(done);
     nvmtl_drv_done_ctx_discard(done);
-    pthread_mutex_unlock(&g_native_drv_lock);
     return -1;
+}
+
+int nvmtl_vk_native_render_g2_commit(nvmtl_g2_runtime_capture *cap, nvmtl_drv_complete_fn on_complete, void *user)
+{
+    return nvmtl_vk_native_render_g2_commit_ex(cap, NULL, 0ull, 0, NULL, 0ull, on_complete, user);
+}
+
+int nvmtl_vk_native_render_g2_commit_ex(nvmtl_g2_runtime_capture *cap,
+                                        void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                        void *signal_event, uint64_t signal_value,
+                                        nvmtl_drv_complete_fn on_complete, void *user)
+{
+    return nvmtl_vk_native_render_g2_commit_ex2(cap, wait_event, wait_value, wait_satisfied,
+                                                signal_event, signal_value, NULL, 0u, on_complete, user);
+}
+
+int nvmtl_vk_native_render_g2_commit_ex2(nvmtl_g2_runtime_capture *cap,
+                                         void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                         void *signal_event, uint64_t signal_value,
+                                         const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                         nvmtl_drv_complete_fn on_complete, void *user)
+{
+    pthread_mutex_lock(&g_native_drv_lock);
+    const int rc = nvmtl_g2_commit_ex_locked(cap, wait_event, wait_value, wait_satisfied,
+                                             signal_event, signal_value, planes, n_planes,
+                                             NULL, NULL, NULL, on_complete, user);
+    pthread_mutex_unlock(&g_native_drv_lock);
+    return rc;
 }
 
 /* ---- Wave 7C / P10-3b (Item 206): Multi-Pass Live Commit Bridge + Present Opt-In --------------------------- */
@@ -12971,6 +13216,11 @@ int nvmtl_vk_native_present_optin_process(void)
 typedef struct {
     nvmtl_drv_done_ctx *done;
     int any;
+    /* Wave 17 W17-NM1: overwrite-aware desync recovery for this multipass capture. */
+    const nvmtl_g2_plane_usage_rec *planes;
+    uint32_t n_planes;
+    void *pending_recover[NVMTL_NATIVE_ASYNC_MAX_BINDINGS];
+    uint32_t n_pending_recover;
 } nvmtl_mp_bridge_res_ctx;
 
 static void nvmtl_mp_bridge_release_resources(void *ctx, int gpu_ok)
@@ -12987,6 +13237,7 @@ static void nvmtl_mp_bridge_release_resources(void *ctx, int gpu_ok)
     for (uint32_t i = 0; i < done->n_native_bufs; i++)
         nvmtl_vk_native_buf_release(done->native_bufs[i], 0);
     done->n_native_bufs = 0u;
+    rc->n_pending_recover = 0u; /* pending overwrite recoveries stay latched on encode failure */
     rc->any = 0;
 }
 
@@ -12998,15 +13249,22 @@ static int nvmtl_mp_bridge_retain_resources(void *ctx, const nvmtl_mp_cb_capture
 
     const uint32_t n_nb = nvmtl_mp_cb_capture_native_buf_count(cb);
     if (n_nb > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) return -1;
+    rc->n_pending_recover = 0u;
     for (uint32_t i = 0; i < n_nb; i++) {
         void *nb = NULL;
         if (nvmtl_mp_cb_capture_native_buf_at(cb, i, &nb, NULL, NULL) != 0 || !nb) continue;
-        nvmtl_vk_native_buf_acquire(nb);
+        int recovered = 0;
+        const int allow_overwrite = nvmtl_g2_plane_overwrite_ok(rc->planes, rc->n_planes, nb);
+        nvmtl_vk_native_buf_acquire_ex(nb, allow_overwrite, &recovered);
         done->native_bufs[done->n_native_bufs++] = nb;
+        if (recovered && rc->n_pending_recover < NVMTL_NATIVE_ASYNC_MAX_BINDINGS)
+            rc->pending_recover[rc->n_pending_recover++] = nb;
     }
-    /* Wave 16 W16-NM3: fail closed when any bound VMID-B plane is desynchronized from a RADV boundary. */
+    /* Wave 16 W16-NM3 + Wave 17 W17-NM1: fail closed when any bound VMID-B plane is desynchronized from a
+     * RADV boundary, except a pending overwrite-aware recovery committed after submission. */
     for (uint32_t i = 0; i < done->n_native_bufs; i++) {
-        if (!nvmtl_vk_native_buf_is_coherent(done->native_bufs[i])) {
+        if (!nvmtl_vk_native_buf_is_coherent(done->native_bufs[i]) &&
+            !nvmtl_vk_pending_has(rc->pending_recover, rc->n_pending_recover, done->native_bufs[i])) {
             nvmtl_vk_native_coh_note_desync_reject();
             nvmtl_mp_bridge_release_resources(ctx, 0);
             return -1;
@@ -13036,7 +13294,12 @@ static int nvmtl_mp_bridge_retain_resources(void *ctx, const nvmtl_mp_cb_capture
     return 0;
 }
 
-int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_complete_fn on_complete, void *user)
+/* Wave 17 W17-NM1: multipass commit implementation. Caller holds g_native_drv_lock. */
+static int nvmtl_mp_commit_locked(nvmtl_mp_cb_capture *cb,
+                                  const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                  nvmtl_render_chain *chain, const nvmtl_blit_plan *chain_plan,
+                                  const nvmtl_blit_submit_ctx *chain_blit,
+                                  nvmtl_drv_complete_fn on_complete, void *user)
 {
     if (!cb) {
         nvmtl_mp_note_refusal(NVMTL_MP_FB_NULL_OR_MALFORMED);
@@ -13050,20 +13313,22 @@ int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_c
         nvmtl_mp_note_refusal(NVMTL_MP_FB_COMMIT_BRIDGE_OFF);
         return -1;
     }
-    pthread_mutex_lock(&g_native_drv_lock);
     if (!nvmtl_vk_native_ensure_open()) {
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_mp_note_refusal(NVMTL_MP_FB_IO_OR_SUBMIT);
         return -1;
     }
     nvmtl_drv_done_ctx *done = nvmtl_drv_done_ctx_alloc();
     if (!done) {
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_mp_note_refusal(NVMTL_MP_FB_NULL_OR_MALFORMED);
         return -1;
     }
-    done->fn = on_complete;
-    done->user = user;
+    if (chain) {
+        done->fn = nvmtl_chain_render_done;
+        done->user = chain;
+    } else {
+        done->fn = on_complete;
+        done->user = user;
+    }
 
     nvmtl_render_io_ctx ioctx;
     memset(&ioctx, 0, sizeof ioctx);
@@ -13078,7 +13343,6 @@ int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_c
         (uint32_t)(va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
         if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_mp_note_refusal(NVMTL_MP_FB_IO_OR_SUBMIT);
         return -1;
     }
@@ -13093,7 +13357,6 @@ int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_c
         if (h) (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_mp_note_refusal(NVMTL_MP_FB_IO_OR_SUBMIT);
         return -1;
     }
@@ -13102,7 +13365,6 @@ int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_c
         (void)nvmtl_phxn_c_bo_free(g_native_phxn, h);
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_drv_done_ctx_discard(done);
-        pthread_mutex_unlock(&g_native_drv_lock);
         nvmtl_mp_note_refusal(NVMTL_MP_FB_IO_OR_SUBMIT);
         return -1;
     }
@@ -13110,9 +13372,18 @@ int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_c
     const size_t set0_cap = (size_t)(got < NVMTL_G1_RUNTIME_DEFAULT_SET0_BYTES ? got : NVMTL_G1_RUNTIME_DEFAULT_SET0_BYTES);
     nvmtl_render_io_track_bo(&ioctx, h);
 
+    if (chain && chain_plan && chain_blit) {
+        ioctx.chain = chain;
+        ioctx.chain_plan = chain_plan;
+        ioctx.chain_blit = *chain_blit;
+        ioctx.chain_blit_armed = 1;
+    }
+
     nvmtl_mp_bridge_res_ctx rctx;
     memset(&rctx, 0, sizeof rctx);
     rctx.done = done;
+    rctx.planes = planes;
+    rctx.n_planes = n_planes;
 
     nvmtl_mp_bridge_io bio;
     memset(&bio, 0, sizeof bio);
@@ -13135,16 +13406,195 @@ int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_c
     nvmtl_mp_submit_result res;
     (void)nvmtl_mp_bridge_commit(cb, &bio, &res);
     if (ioctx.submitted) {
-        /* Submission in flight: done owns render BOs, native references, and IOSurface leases. */
-        pthread_mutex_unlock(&g_native_drv_lock);
+        /* Submission in flight: done owns render BOs, native references, and IOSurface leases. Commit any
+         * overwrite-aware desync recoveries now that the native clear/overwrite executed. */
+        for (uint32_t i = 0u; i < rctx.n_pending_recover; i++)
+            nvmtl_vk_native_buf_g2_overwrite_commit(rctx.pending_recover[i]);
         return 0;
     }
     /* Failure: bridge already released retained resources on encode failure; clean any remainder. */
     nvmtl_mp_bridge_release_resources(&rctx, 0);
     nvmtl_render_io_free_bos(&ioctx);
     nvmtl_drv_done_ctx_discard(done);
-    pthread_mutex_unlock(&g_native_drv_lock);
     return -1;
+}
+
+int nvmtl_vk_native_render_multipass_commit(nvmtl_mp_cb_capture *cb, nvmtl_drv_complete_fn on_complete, void *user)
+{
+    return nvmtl_vk_native_render_multipass_commit_ex(cb, NULL, 0u, on_complete, user);
+}
+
+int nvmtl_vk_native_render_multipass_commit_ex(nvmtl_mp_cb_capture *cb,
+                                               const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                               nvmtl_drv_complete_fn on_complete, void *user)
+{
+    pthread_mutex_lock(&g_native_drv_lock);
+    const int rc = nvmtl_mp_commit_locked(cb, planes, n_planes, NULL, NULL, NULL, on_complete, user);
+    pthread_mutex_unlock(&g_native_drv_lock);
+    return rc;
+}
+
+/* ---- Wave 17 W17-NM1: fail-closed Render G2 -> native MEC blit whole-CB chain commit ------------------------ */
+
+/* Every blit buffer that is NOT already a render-capture native plane must be coherent before we submit.
+ * Render-owned planes are ordered by the internal chain event and validated by the render segment's own
+ * coherency gate (which may recover a desynced full-overwrite plane before the blit reads it). */
+static int nvmtl_vk_chain_blit_bufs_coherent(const nvmtl_drv_blit_rec *rec,
+                                             const nvmtl_g2_runtime_capture *cap,
+                                             const nvmtl_mp_cb_capture *mp)
+{
+    if (!rec) return 0;
+    for (uint32_t i = 0u; i < rec->n_bufs && i < NVMTL_DRV_BLIT_MAX_BUFS; i++) {
+        void *nb = rec->bufs[i].native_buf;
+        if (!nb) continue;
+        int in_render = 0;
+        if (cap) {
+            const uint32_t n = nvmtl_g2_runtime_capture_native_buf_count(cap);
+            for (uint32_t k = 0u; k < n && !in_render; k++) {
+                void *rnb = NULL;
+                if (nvmtl_g2_runtime_capture_native_buf_at(cap, k, &rnb, NULL, NULL) == 0 && rnb == nb)
+                    in_render = 1;
+            }
+        } else if (mp) {
+            const uint32_t n = nvmtl_mp_cb_capture_native_buf_count(mp);
+            for (uint32_t k = 0u; k < n && !in_render; k++) {
+                void *rnb = NULL;
+                if (nvmtl_mp_cb_capture_native_buf_at(mp, k, &rnb, NULL, NULL) == 0 && rnb == nb)
+                    in_render = 1;
+            }
+        }
+        if (in_render) continue;
+        if (!nvmtl_vk_native_buf_is_coherent(nb)) return 0;
+    }
+    return 1;
+}
+
+/* Shared chain prologue: validate/encode the blit segment, check non-render blit buffers, take the driver lock,
+ * allocate the internal ordering chain and prepare (acquire) the blit resources. On failure releases everything
+ * and counts one blit fallback reason. Returns 0 with g_native_drv_lock HELD on success. */
+static int nvmtl_vk_blit_chain_prepare_locked(const nvmtl_drv_blit_rec *blit_rec,
+                                              const nvmtl_g2_runtime_capture *cap,
+                                              const nvmtl_mp_cb_capture *mp,
+                                              nvmtl_drv_complete_fn on_complete, void *user,
+                                              nvmtl_blit_plan *plan, nvmtl_render_chain **out_chain,
+                                              nvmtl_blit_submit_ctx *out_bsc)
+{
+    nvmtl_blit_fallback_reason why = nvmtl_vk_native_blit_build_plan(blit_rec, plan);
+    if (why != NVMTL_BLIT_FB_NONE) {
+        nvmtl_vk_native_blit_count_fallback(why);
+        return -1;
+    }
+    if (!nvmtl_vk_chain_blit_bufs_coherent(blit_rec, cap, mp)) {
+        nvmtl_vk_native_blit_plan_free(plan);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_VMID_GATE);
+        return -1;
+    }
+    pthread_mutex_lock(&g_native_drv_lock);
+    if (!nvmtl_vk_native_blit_optin_process()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_vk_native_blit_plan_free(plan);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_DISABLED);
+        return -1;
+    }
+    if (!nvmtl_vk_native_ensure_open()) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_vk_native_blit_plan_free(plan);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+    nvmtl_render_chain *ch = nvmtl_render_chain_new(on_complete, user);
+    if (!ch) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_vk_native_blit_plan_free(plan);
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_NOT_INITIALISED);
+        return -1;
+    }
+    why = nvmtl_vk_native_blit_prepare_submit_locked(blit_rec, nvmtl_chain_final_done, ch, 0, out_bsc);
+    if (why != NVMTL_BLIT_FB_NONE) {
+        pthread_mutex_unlock(&g_native_drv_lock);
+        nvmtl_render_chain_destroy(ch);
+        nvmtl_vk_native_blit_plan_free(plan);
+        nvmtl_vk_native_blit_count_fallback(why);
+        return -1;
+    }
+    *out_chain = ch;
+    return 0;
+}
+
+static void nvmtl_vk_blit_chain_cleanup_failure_locked(nvmtl_blit_plan *plan, nvmtl_render_chain *ch,
+                                                       nvmtl_blit_submit_ctx *bsc)
+{
+    if (bsc && bsc->ctx) nvmtl_vk_native_blit_release_ctx(bsc->ctx);
+    if (ch) nvmtl_render_chain_destroy(ch);
+    pthread_mutex_unlock(&g_native_drv_lock);
+    nvmtl_vk_native_blit_plan_free(plan);
+    nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_INELIGIBLE_OP);
+}
+
+static void nvmtl_vk_blit_chain_cleanup_success(nvmtl_blit_plan *plan, nvmtl_blit_submit_ctx *bsc)
+{
+    if (bsc && bsc->sig_slot && bsc->signal_value > bsc->sig_slot->promised) {
+        pthread_mutex_lock(&g_native_drv_events_lock);
+        if (bsc->signal_value > bsc->sig_slot->promised) bsc->sig_slot->promised = bsc->signal_value;
+        pthread_mutex_unlock(&g_native_drv_events_lock);
+    }
+    pthread_mutex_unlock(&g_native_drv_lock);
+    nvmtl_vk_native_blit_note_stats(plan);
+    nvmtl_vk_native_blit_plan_free(plan);
+}
+
+int nvmtl_vk_native_render_g2_blit_chain_commit(nvmtl_g2_runtime_capture *cap,
+                                                void *wait_event, uint64_t wait_value, int wait_satisfied,
+                                                void *signal_event, uint64_t signal_value,
+                                                const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                                nvmtl_drv_blit_rec *blit_rec,
+                                                nvmtl_drv_complete_fn on_complete, void *user)
+{
+    if (!cap || !blit_rec) {
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_INELIGIBLE_OP);
+        return -1;
+    }
+    nvmtl_blit_plan plan;
+    nvmtl_render_chain *ch = NULL;
+    nvmtl_blit_submit_ctx bsc;
+    memset(&bsc, 0, sizeof bsc);
+    if (nvmtl_vk_blit_chain_prepare_locked(blit_rec, cap, NULL, on_complete, user, &plan, &ch, &bsc) != 0)
+        return -1;
+    /* Both segments' resources are now acquired and the blit IB is validated. Encode the render segment and
+     * enqueue both IBs atomically (render IP_GFX first, blit IP_COMPUTE deferred on the internal chain event). */
+    const int rc = nvmtl_g2_commit_ex_locked(cap, wait_event, wait_value, wait_satisfied,
+                                             signal_event, signal_value, planes, n_planes,
+                                             ch, &plan, &bsc, NULL, NULL);
+    if (rc != 0) {
+        nvmtl_vk_blit_chain_cleanup_failure_locked(&plan, ch, &bsc);
+        return -1;
+    }
+    nvmtl_vk_blit_chain_cleanup_success(&plan, &bsc);
+    return 0;
+}
+
+int nvmtl_vk_native_render_multipass_blit_chain_commit(nvmtl_mp_cb_capture *cb,
+                                                       const nvmtl_g2_plane_usage_rec *planes, uint32_t n_planes,
+                                                       nvmtl_drv_blit_rec *blit_rec,
+                                                       nvmtl_drv_complete_fn on_complete, void *user)
+{
+    if (!cb || !blit_rec) {
+        nvmtl_vk_native_blit_count_fallback(NVMTL_BLIT_FB_INELIGIBLE_OP);
+        return -1;
+    }
+    nvmtl_blit_plan plan;
+    nvmtl_render_chain *ch = NULL;
+    nvmtl_blit_submit_ctx bsc;
+    memset(&bsc, 0, sizeof bsc);
+    if (nvmtl_vk_blit_chain_prepare_locked(blit_rec, NULL, cb, on_complete, user, &plan, &ch, &bsc) != 0)
+        return -1;
+    const int rc = nvmtl_mp_commit_locked(cb, planes, n_planes, ch, &plan, &bsc, NULL, NULL);
+    if (rc != 0) {
+        nvmtl_vk_blit_chain_cleanup_failure_locked(&plan, ch, &bsc);
+        return -1;
+    }
+    nvmtl_vk_blit_chain_cleanup_success(&plan, &bsc);
+    return 0;
 }
 
 /* ---- Wave 7A / P10-3a (Item 198): IOSurface VMID-B Import Cache & Live G1/G2 Shadow-Diff Bridge ------------- */

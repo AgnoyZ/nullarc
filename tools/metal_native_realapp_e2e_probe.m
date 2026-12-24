@@ -59,6 +59,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1552,6 +1553,8 @@ static int run_live(uint32_t frames)
 - (void)setDevice:(id<MTLDevice>)device;
 - (void)setPixelFormat:(MTLPixelFormat)format;
 - (void)setDrawableSize:(CGSize)size;
+- (void)setBounds:(CGRect)bounds;
+- (void)setContentsScale:(CGFloat)scale;
 - (void)setFramebufferOnly:(BOOL)framebufferOnly;
 - (void)setMaximumDrawableCount:(NSUInteger)count;
 - (id<RAPMetalDrawable>)nextDrawable;
@@ -1562,6 +1565,46 @@ static id rap_cametal_layer_new(void)
     Class cls = NSClassFromString(@"CAMetalLayer");
     if (!cls) return nil;
     return ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("layer"));
+}
+
+/* Wave 17 W17-NM1: attach the CAMetalLayer to an NSWindow content view (mirroring
+ * metal_native_present_probe --windowed) so --windowed exercises real window_attached=1 native present.
+ * AppKit is resolved dynamically at live time only: offline modes never load it and this probe keeps its
+ * Metal + Foundation link surface (no QuartzCore/AppKit link dependency). */
+static void *rap_attach_layer_to_window(id layer)
+{
+    if (!layer) return NULL;
+    static void *appkit;
+    if (!appkit)
+        appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW | RTLD_GLOBAL);
+    Class app_cls = objc_getClass("NSApplication");
+    Class win_cls = objc_getClass("NSWindow");
+    Class view_cls = objc_getClass("NSView");
+    if (!app_cls || !win_cls || !view_cls) return NULL;
+    id app = ((id (*)(id, SEL))objc_msgSend)((id)app_cls, sel_registerName("sharedApplication"));
+    if (!app) return NULL;
+    ((void (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 1L);
+    const NSRect rect = NSMakeRect(0.0, 0.0, (CGFloat)RAP_WINDOW_DIM, (CGFloat)RAP_WINDOW_DIM);
+    id win_alloc = ((id (*)(id, SEL))objc_msgSend)((id)win_cls, sel_registerName("alloc"));
+    id win = ((id (*)(id, SEL, NSRect, NSUInteger, NSUInteger, BOOL))objc_msgSend)(
+        win_alloc, sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+        rect, (NSUInteger)1 /* NSWindowStyleMaskBorderless */,
+        (NSUInteger)2 /* NSBackingStoreBuffered */, (BOOL)NO);
+    if (!win) return NULL;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setReleasedWhenClosed:"), NO);
+    id view_alloc = ((id (*)(id, SEL))objc_msgSend)((id)view_cls, sel_registerName("alloc"));
+    id view = ((id (*)(id, SEL, NSRect))objc_msgSend)(view_alloc, sel_registerName("initWithFrame:"), rect);
+    if (!view) return NULL;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setWantsLayer:"), YES);
+    ((void (*)(id, SEL, id))objc_msgSend)(view, sel_registerName("setLayer:"), layer);
+    ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setContentView:"), view);
+    ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("orderFront:"), nil);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
+    /* Pin the window/view for the short-lived probe (released by process exit). */
+    void *keep_win = (__bridge_retained void *)win;
+    void *keep_view = (__bridge_retained void *)view;
+    (void)keep_view;
+    return keep_win;
 }
 
 static int run_live_plain_rt(uint32_t frames, int windowed)
@@ -1637,7 +1680,15 @@ static int run_live_plain_rt(uint32_t frames, int windowed)
             [ml setPixelFormat:rap_drawable_pixel_format(1)];
             [ml setFramebufferOnly:YES];
             [ml setMaximumDrawableCount:RAP_WINDOW_DRAWABLE_POOL];
+            [ml setBounds:CGRectMake(0.0, 0.0, (CGFloat)RAP_WINDOW_DIM, (CGFloat)RAP_WINDOW_DIM)];
+            [ml setContentsScale:1.0];
             [ml setDrawableSize:CGSizeMake((CGFloat)RAP_WINDOW_DIM, (CGFloat)RAP_WINDOW_DIM)];
+            /* Wave 17 W17-NM1: host the layer in a real NSWindow so presentDrawable: classifies as
+             * window_attached=1 and executes the windowed native present contract. */
+            if (!rap_attach_layer_to_window(layer)) {
+                fprintf(stderr, "probe: windowed Metal setup failed stage=window_attach\n");
+                return 4;
+            }
         }
 
         uint8_t *expected = (uint8_t *)calloc(1u, RAP_PIXELS * 4u);

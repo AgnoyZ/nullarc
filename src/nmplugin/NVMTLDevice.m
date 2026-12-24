@@ -43,6 +43,7 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch
 #include "nvmtl_native_compute_p3.h" /* P3 / Item 197: Private buffer, 2D-Array UAV & live P3 routing */
 #include "nvmtl_pm4_phxn_c.h"        /* Stage 2D: the pure-C PhxNativeABI transport */
 #include "nvmtl_native_driver.h"     /* Stage 2D: the opt-in NVMTLDriver native compute commit surface */
+#include "nvmtl_air_nir_loader.h"    /* Wave 17 integration: opt-in GFX_TEX_EXT gate for linear 2D-array backing */
 #include "nvmtl_log_failure.h"
 #include "nvmtl_file_safety.h"   /* O_NOFOLLOW + fstat(S_ISREG, nlink==1, owner) for every log/config file */
 #include "nvmtl_surf_share.h"   /* selector 23: bind/arm only, opt-in, never a pixel path */
@@ -1019,12 +1020,16 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
     nvmtl_g2_surface_backing_plan plan;
     const uint32_t sc = (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray)
                             ? (uint32_t)d.sampleCount : 1u;
+    const uint32_t layers = (uint32_t)(d.arrayLength ? d.arrayLength : 1u);
+    /* Wave 17 integration (Item 269): linear 2D-array VMID-B backing is strictly opt-in (GFX_TEX_EXT / TEX=1).
+     * Without the token no array plane is allocated; arrayed sampled textures stay fail-closed in NVMTLObjects.m. */
+    if (layers > 1u && !nvmtl_air_nir_gfx_tex_ext_enabled()) return;
     if (!nvmtl_g2_runtime_plan_surface_backing((uint32_t)d.textureType,
                                                (uint32_t)d.pixelFormat,
                                                (uint32_t)d.width,
                                                (uint32_t)d.height,
                                                sc,
-                                               (uint32_t)(d.arrayLength ? d.arrayLength : 1u),
+                                               layers,
                                                (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1u),
                                                (uint32_t)(d.depth ? d.depth : 1u),
                                                &plan) || !plan.eligible)
@@ -1036,6 +1041,15 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
     if (!plan.is_depth && (plan.pitch_bytes == 0u || plan.primary_bytes == 0ull ||
                            (uint64_t)plan.pitch_bytes * (uint64_t)d.height > plan.primary_bytes))
         return;
+    /* Wave 17 integration: validate the linear 2D-array geometry (slice_stride = pitch * height, 256B aligned)
+     * before allocating; any mismatch fails closed without backing. */
+    if (!plan.is_depth && layers > 1u) {
+        const uint64_t slice = (uint64_t)plan.pitch_bytes * (uint64_t)d.height;
+        if (plan.array_length != layers || slice == 0ull || (slice & 255ull) != 0ull ||
+            plan.slice_stride_bytes != (uint32_t)slice ||
+            slice > plan.primary_bytes || (uint64_t)layers > plan.primary_bytes / slice)
+            return;
+    }
     void *primary = nvmtl_vk_native_buf_create_g2_surface((size_t)plan.primary_bytes, plan.align_bytes);
     if (!primary) return;
     if (plan.has_stencil && plan.secondary_bytes > 0ull) {
@@ -1050,6 +1064,7 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
     t->_g2NativeBuf = primary;
     t->_g2NativeSize = plan.primary_bytes;
     t->_g2NativePitch = plan.pitch_bytes;
+    t->_g2NativeSliceStride = (layers > 1u) ? plan.slice_stride_bytes : 0u;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {

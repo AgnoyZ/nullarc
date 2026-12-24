@@ -264,6 +264,9 @@ typedef struct {
     int                     is_display_target;/* 1 if this surface is a WindowServer display swapchain target */
     int                     surfshare_bound;  /* 1 if exported/imported on selector 23 with active grant */
     int                     has_storage_write;/* 1 if bound as ShaderWrite / UAV */
+    /* Wave 17 integration (Item 269): byte distance between array slices for linear 2D-array sampled textures
+     * (pitch * height, 256B aligned). 0 = derive/not-array; the T# encoder derives pitch*height for arrays. */
+    uint64_t                slice_stride_bytes;
 } nvmtl_g1_surface_desc;
 
 typedef struct {

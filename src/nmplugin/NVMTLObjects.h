@@ -87,7 +87,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   NVMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR;
   /* Wave 11 W11-NM3: opt-in 64 KiB-aligned VMID-B backing for G2 depth/stencil (Z + optional split S8)
    * and 4x MSAA color textures. Allocated ONLY when NVMTL_RENDER_G2=1 (default NULL; zero RADV impact). */
-  void *_g2NativeBuf; uint64_t _g2NativeSize; uint32_t _g2NativePitch;
+  void *_g2NativeBuf; uint64_t _g2NativeSize; uint32_t _g2NativePitch; uint32_t _g2NativeSliceStride;
   void *_g2StencilNativeBuf; uint64_t _g2StencilNativeSize;
 }
 - (nvk_image *)nvi;
@@ -202,6 +202,12 @@ extern id gNVMTLMainDevice;
   nvmtl_cb_state _fault;   // first failure retained for -error and the completion callbacks
   NSMutableArray *_signals;
   NSMutableArray *_waits;
+  /* Wave 17 W17-NM1 (Item 269): encoder order + per-CB G2 surface plane usage for mixed-CB split and
+   * overwrite-aware coherency recovery. */
+  uint8_t _encSeq[32];
+  unsigned _encSeqN;
+  nvmtl_g2_plane_usage_rec _g2Planes[NVMTL_G2_PLANE_MAX_RECS];
+  uint32_t _g2PlaneCount;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;

@@ -753,9 +753,10 @@ nvmtl_g2_eligibility_t nvmtl_g2_classify_pass(const nvmtl_g2_pass_desc_t *pass)
         }
     }
 
-    /* Optional fragment texture/sampler Set-0 descriptor table (Wave 14: up to 4 T# slots). */
+    /* Optional fragment texture/sampler Set-0 descriptor table (Wave 17 W17-NM2: up to 8 T# + 8 S# slots). */
     if (pass->n_frag_textures > NVMTL_G2_MAX_FRAG_TEXTURES ||
-        pass->n_frag_samplers > NVMTL_G2_MAX_FRAG_TEXTURES ||
+        pass->n_frag_samplers > NVMTL_G2_MAX_FRAG_SAMPLERS ||
+        pass->n_frag_textures + pass->n_frag_samplers > NVMTL_G2_MAX_FRAG_TEX_SLOTS ||
         (pass->n_frag_samplers > 0u && pass->n_frag_textures == 0u) ||
         (pass->n_frag_textures > 0u &&
          (!g2_is_valid_va(pass->set0_table_va, 64u) ||

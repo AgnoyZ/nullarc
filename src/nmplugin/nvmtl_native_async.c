@@ -2622,6 +2622,176 @@ nvmtl_pm4_status nvmtl_native_async_submit_raw_ib(nvmtl_native_async *rt,
                                                on_complete, user, NVMTL_PM4_IP_COMPUTE, out_seqno);
 }
 
+nvmtl_pm4_status nvmtl_native_async_submit_raw_ib_chain(nvmtl_native_async *rt,
+                                                        const uint32_t *ib_first, size_t dwords_first,
+                                                        const uint64_t *poison_va_first,
+                                                        const uint64_t *poison_size_first,
+                                                        uint32_t n_poison_first,
+                                                        nvmtl_pm4_ip_type ip_first,
+                                                        nvmtl_native_event *wait_event_first,
+                                                        uint64_t wait_value_first,
+                                                        nvmtl_native_event *signal_event_first,
+                                                        uint64_t signal_value_first,
+                                                        nvmtl_native_async_complete_fn on_complete_first,
+                                                        void *user_first,
+                                                        const uint32_t *ib_second, size_t dwords_second,
+                                                        const uint64_t *poison_va_second,
+                                                        const uint64_t *poison_size_second,
+                                                        uint32_t n_poison_second,
+                                                        nvmtl_pm4_ip_type ip_second,
+                                                        nvmtl_native_event *chain_event,
+                                                        uint64_t chain_value,
+                                                        nvmtl_native_event *signal_event_second,
+                                                        uint64_t signal_value_second,
+                                                        nvmtl_native_async_complete_fn on_complete_second,
+                                                        void *user_second,
+                                                        uint64_t *out_seqno_first,
+                                                        uint64_t *out_seqno_second)
+{
+    if (out_seqno_first) *out_seqno_first = 0;
+    if (out_seqno_second) *out_seqno_second = 0;
+    if (!rt || !ib_first || !ib_second || !chain_event) return NVMTL_PM4_ERR_ARG;
+    if (dwords_first < 2u || dwords_first > NVMTL_NATIVE_ASYNC_IB_DWORDS ||
+        dwords_second < 2u || dwords_second > NVMTL_NATIVE_ASYNC_IB_DWORDS)
+        return NVMTL_PM4_ERR_ARG;
+    if ((ip_first != NVMTL_PM4_IP_GFX && ip_first != NVMTL_PM4_IP_COMPUTE && ip_first != NVMTL_PM4_IP_SDMA) ||
+        (ip_second != NVMTL_PM4_IP_GFX && ip_second != NVMTL_PM4_IP_COMPUTE && ip_second != NVMTL_PM4_IP_SDMA))
+        return NVMTL_PM4_ERR_ARG;
+    if ((n_poison_first > 0u && (!poison_va_first || !poison_size_first)) ||
+        (n_poison_second > 0u && (!poison_va_second || !poison_size_second)))
+        return NVMTL_PM4_ERR_ARG;
+    if (ib_first[dwords_first - 2u] != NVMTL_PM4_VERIFIED_CLEAR_NOP ||
+        ib_first[dwords_first - 1u] != NVMTL_PM4_VERIFIED_CLEAR_NOP ||
+        ib_second[dwords_second - 2u] != NVMTL_PM4_VERIFIED_CLEAR_NOP ||
+        ib_second[dwords_second - 1u] != NVMTL_PM4_VERIFIED_CLEAR_NOP)
+        return NVMTL_PM4_ERR_STATE;
+    /* The ordering event must start below the wait value so the second slot cannot be submitted before the
+     * first slot retires and signals it from the retirement callback. */
+    if (nvmtl_native_event_value(chain_event) >= chain_value) return NVMTL_PM4_ERR_STATE;
+
+    pthread_mutex_lock(&rt->lock);
+    if (!rt->opened || rt->closing) {
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    /* Validate both poison tables and scan both IBs BEFORE reserving or submitting anything. */
+    for (uint32_t i = 0; i < n_poison_first; i++) {
+        if (poison_va_first[i] && poison_size_first[i]) {
+            if (!async_poison_add(rt, poison_va_first[i], poison_size_first[i])) {
+                pthread_mutex_unlock(&rt->lock);
+                return NVMTL_PM4_ERR_STATE;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n_poison_second; i++) {
+        if (poison_va_second[i] && poison_size_second[i]) {
+            if (!async_poison_add(rt, poison_va_second[i], poison_size_second[i])) {
+                pthread_mutex_unlock(&rt->lock);
+                return NVMTL_PM4_ERR_STATE;
+            }
+        }
+    }
+    size_t bad_at = 0;
+    if (async_ib_scan_poison(rt, ib_first, dwords_first, &bad_at) ||
+        async_ib_scan_poison(rt, ib_second, dwords_second, &bad_at)) {
+        rt->stats.vmid_refusals++;
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    /* Reserve TWO ring slots atomically (backpressure waits for space). */
+    while (rt->count + 2u > NVMTL_NATIVE_ASYNC_DEPTH && !rt->closing) {
+        if (tls_in_async_callback) {
+            pthread_mutex_unlock(&rt->lock);
+            return NVMTL_PM4_ERR_STATE;
+        }
+        rt->stats.backpressure_waits++;
+        pthread_cond_wait(&rt->cond_progress, &rt->lock);
+    }
+    if (rt->closing || rt->count + 2u > NVMTL_NATIVE_ASYNC_DEPTH) {
+        pthread_mutex_unlock(&rt->lock);
+        return NVMTL_PM4_ERR_STATE;
+    }
+    const uint32_t idx1 = (rt->head + rt->count) % NVMTL_NATIVE_ASYNC_DEPTH;
+    const uint32_t idx2 = (rt->head + rt->count + 1u) % NVMTL_NATIVE_ASYNC_DEPTH;
+    async_slot *s1 = &rt->slots[idx1];
+    async_slot *s2 = &rt->slots[idx2];
+    if (s1->in_use || s2->in_use ||
+        dwords_first > s1->ib_capacity_dwords || dwords_second > s2->ib_capacity_dwords) {
+        const nvmtl_pm4_status est =
+            (dwords_first > s1->ib_capacity_dwords || dwords_second > s2->ib_capacity_dwords)
+                ? NVMTL_PM4_ERR_OVERFLOW : NVMTL_PM4_ERR_STATE;
+        pthread_mutex_unlock(&rt->lock);
+        return est;
+    }
+    async_slot_reset_transient(s1);
+    s1->ip = ip_first;
+    memcpy(s1->ib_cpu, ib_first, dwords_first * sizeof(uint32_t));
+    s1->ib_dwords = dwords_first;
+    s1->wait_event = wait_event_first;
+    s1->wait_value = wait_value_first;
+    s1->signal_event = signal_event_first;
+    s1->signal_value = signal_value_first;
+    s1->on_complete = on_complete_first;
+    s1->user = user_first;
+    s1->status = NVMTL_PM4_OK;
+    s1->submit_failed = 0;
+    s1->submitted = 0;
+    s1->seqno = 0;
+    s1->enqueue_ns = mono_ns();
+    s1->in_use = 1;
+
+    async_slot_reset_transient(s2);
+    s2->ip = ip_second;
+    memcpy(s2->ib_cpu, ib_second, dwords_second * sizeof(uint32_t));
+    s2->ib_dwords = dwords_second;
+    s2->wait_event = chain_event;
+    s2->wait_value = chain_value;
+    s2->signal_event = signal_event_second;
+    s2->signal_value = signal_value_second;
+    s2->on_complete = on_complete_second;
+    s2->user = user_second;
+    s2->status = NVMTL_PM4_OK;
+    s2->submit_failed = 0;
+    s2->submitted = 0;
+    s2->seqno = 0;
+    s2->enqueue_ns = s1->enqueue_ns;
+    s2->in_use = 1;
+
+    rt->stats.submits += 2u;
+    rt->stats.ib_dwords_total += dwords_first + dwords_second;
+
+    const int can_submit_first = (rt->n_submitted == rt->count) &&
+        (!s1->wait_event || nvmtl_native_event_value(s1->wait_event) >= s1->wait_value);
+    if (can_submit_first) {
+        uint64_t seq = 0;
+        const int ok = rt->t.submit_ib(rt->t.ctx, rt->ctx_id, s1->ib_gpu_va, (uint32_t)s1->ib_dwords,
+                                       s1->ip, &seq);
+        s1->submitted = 1;
+        s1->submit_ns = mono_ns();
+        if (ok && seq) {
+            s1->seqno = seq;
+            if (out_seqno_first) *out_seqno_first = seq;
+        } else {
+            /* The first IB never reached hardware: fail the dependent second slot without submitting it. */
+            s1->submit_failed = 1;
+            s1->status = NVMTL_PM4_ERR_TRANSPORT;
+            s2->submitted = 1;
+            s2->submit_failed = 1;
+            s2->status = NVMTL_PM4_ERR_TRANSPORT;
+            s2->submit_ns = s1->submit_ns;
+        }
+        rt->n_submitted++;
+        if (s2->submitted) rt->n_submitted++;
+    } else {
+        rt->stats.deferred += 2u;
+    }
+    rt->submit_epoch++;
+    rt->count += 2u;
+    pthread_cond_signal(&rt->cond_work);
+    pthread_mutex_unlock(&rt->lock);
+    return NVMTL_PM4_OK;
+}
+
 /* ---- poll / wait / stats --------------------------------------------------------------------------------------- */
 
 int nvmtl_native_async_poll(nvmtl_native_async *rt, uint32_t *out_completed)

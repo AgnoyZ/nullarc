@@ -81,7 +81,13 @@ extern "C" {
 #define NVMTL_G2_MAX_VERTEX_ATTRS               16u  /* Wave 10 W10-NM1: bounded MTLVertexDescriptor attributes */
 #define NVMTL_G2_MAX_DRAWS                      256u /* Wave 16 W16-NM2: raised 64 -> 256 with IB sizing bound */
 #define NVMTL_G2_MAX_PS_INPUT_CNTL              16u  /* SPI_PS_INPUT_CNTL_0..15 */
-#define NVMTL_G2_MAX_FRAG_TEXTURES              4u   /* Wave 14 W14-NM1: per-pass fragment T# table slots */
+/* Wave 17 W17-NM2 (Item 269): fragment T#/S# table capacity raised 4 -> 8 textures + 8 samplers.
+ * Runtime capture already sized NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES/SAMPLERS at 8; the core pass
+ * descriptor now admits the full 8 + 8 = 16 Set-0 table slots (32B each = 512B, well inside the
+ * 1024B NVMTL_SET0_MIXED_MAX_BYTES contract and the 16 KiB runtime Set-0 staging slot). */
+#define NVMTL_G2_MAX_FRAG_TEXTURES              8u   /* per-pass fragment T# table slots (0..8) */
+#define NVMTL_G2_MAX_FRAG_SAMPLERS              8u   /* per-pass fragment S# table slots (0..8) */
+#define NVMTL_G2_MAX_FRAG_TEX_SLOTS             (NVMTL_G2_MAX_FRAG_TEXTURES + NVMTL_G2_MAX_FRAG_SAMPLERS)
 #define NVMTL_G2_FENCE_ALIGN                    8u
 
 /* Additional PM4 opcodes (sid.h:63-65, amd_cp_packets_gfx11.h:623,1644) */
@@ -898,10 +904,11 @@ typedef struct {
     uint64_t                        fence_seq;
 
     /* Wave 7C / P10-3b: optional fragment texture/sampler Set-0 descriptor table.
-     * When n_frag_textures == 1 the PS USER_DATA_PS[2:3] carries `set0_table_va` (64B-aligned
-     * high-window VMID-B Set-0 slot holding T# at +0 and S# at +32). */
-    uint32_t                        n_frag_textures;    /* 0 or 1 */
-    uint32_t                        n_frag_samplers;    /* 0 or 1 */
+     * The PS USER_DATA_PS carries `set0_table_va` (64B-aligned high-window VMID-B Set-0 slot holding
+     * n_frag_textures T# entries followed by n_frag_samplers S# entries, 32B per table slot).
+     * Wave 17 W17-NM2: up to 8 T# + 8 S# (16 slots / 512B) in one table. */
+    uint32_t                        n_frag_textures;    /* 0..NVMTL_G2_MAX_FRAG_TEXTURES */
+    uint32_t                        n_frag_samplers;    /* 0..NVMTL_G2_MAX_FRAG_SAMPLERS */
     uint64_t                        set0_table_va;      /* 64B-aligned VMID-B Set-0 T#/S# table VA */
 
     /* Wave 14 W14-NM1: internal 4x MSAA resolve continuation pass marker. The runtime sets this on the
