@@ -1649,6 +1649,182 @@ static void test_wave18a_pos_format_emit(void)
           "W18A per-draw SPI_SHADER_POS_FORMAT switches 0x04 -> 0x44 -> 0x04 across draws");
 }
 
+/* ---- Wave 18B W18B-NM1 (Item 272): Per-Draw PS Set-0 Descriptor Table VA Overrides ----------------------------- */
+
+static void test_wave18b_per_draw_ps_desc_table(void)
+{
+    uint32_t storage[8192];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_eligibility_t elig;
+    nvmtl_g2_validate_info_t vinfo;
+
+    CHECK(NVMTL_G2_DRAW_HAS_PS_DESC_TABLE == 1, "W18B shared contract NVMTL_G2_DRAW_HAS_PS_DESC_TABLE == 1");
+
+    const uint64_t tbl_base = 0xFFFF800000300000ull; /* 64B-aligned high-window Set-0 table */
+    const uint32_t n_draws = 7u;
+    nvmtl_g2_draw_t draws[7];
+    for (uint32_t i = 0u; i < n_draws; i++) {
+        draws[i] = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        draws[i].ps.n_buffers = 0u;
+        draws[i].ps.ubo_va = 0ull;
+        draws[i].ps.user_sgpr_count = 2u; /* one PS Set-0 descriptor-table SGPR pair */
+        draws[i].ps_uses_textures = 1;
+        draws[i].ps_desc_table_va = tbl_base + (uint64_t)i * 64ull;
+        draws[i].ps_desc_table_dirty = 0u;
+    }
+    /* Draw 4 reuses Draw 3's VA but forces a dirty re-emit (dirty flag path). */
+    draws[4].ps_desc_table_va = draws[3].ps_desc_table_va;
+    draws[4].ps_desc_table_dirty = 1u;
+
+    nvmtl_g2_pass_desc_t p = make_base_3d_pass(&draws[0], 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    p.draw_count = n_draws;
+    p.draws = draws;
+    p.n_frag_textures = 7u;
+    p.n_frag_samplers = 0u;
+    p.set0_table_va = tbl_base;
+
+    elig = nvmtl_g2_classify_pass(&p);
+    CHECK(elig.eligible && elig.reject_mask == 0u, "W18B 7-draw per-draw Set-0 pass is eligible");
+
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "W18B 7-draw per-draw Set-0 pass emits");
+    CHECK(nvmtl_g2_validate_ib(ib.buf, ib.ndw, 1, &vinfo) == NVMTL_G2_OK,
+          "W18B G2 IB validator accepts per-draw PS Set-0 SGPR updates");
+
+    /* Walk the emitted IB: record the effective PS Set-0 table VA in force at each draw. */
+    uint64_t seen_va[16];
+    uint32_t seen_n = 0u;
+    uint32_t cur_lo = 0u, cur_hi = 0u;
+    int have_pair = 0;
+    size_t pos = 0u;
+    while (pos < ib.ndw) {
+        const uint32_t hdr = ib.buf[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t pay = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pay > ib.ndw - pos - 1u) break;
+        if (op == NVMTL_GFX11_PKT3_SET_SH_REG && pay >= 2u) {
+            const uint32_t base = NVMTL_GFX11_SH_REG_BASE + ((ib.buf[pos + 1u] & 0xFFFFu) << 2);
+            const uint32_t nv = pay - 1u;
+            for (uint32_t i = 0u; i < nv; i++) {
+                const uint32_t r = base + i * 4u;
+                const uint32_t v = ib.buf[pos + 2u + i];
+                if (r == NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0) { cur_lo = v; have_pair = 1; }
+                else if (r == NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u) cur_hi = v;
+            }
+        } else if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO || op == NVMTL_G2_PKT3_DRAW_INDEX_2) {
+            if (have_pair && seen_n < 16u)
+                seen_va[seen_n++] = ((uint64_t)cur_hi << 32) | (uint64_t)cur_lo;
+        }
+        pos += 1u + pay;
+    }
+    CHECK(seen_n == n_draws, "W18B emitted 7 draws with PS Set-0 table pairs");
+    uint32_t ok = 0u;
+    for (uint32_t i = 0u; i < n_draws && i < seen_n; i++) {
+        if (seen_va[i] == draws[i].ps_desc_table_va) ok++;
+    }
+    CHECK(ok == n_draws, "W18B each of the 7 draws emits its exact per-draw Set-0 table VA");
+
+    /* Zero-initialized override inherits pass->set0_table_va (100% backward compatible). */
+    nvmtl_g2_draw_t d_inh = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+    d_inh.ps.n_buffers = 0u;
+    d_inh.ps.ubo_va = 0ull;
+    d_inh.ps.user_sgpr_count = 2u;
+    d_inh.ps_uses_textures = 1;
+    d_inh.ps_desc_table_va = 0ull;
+    d_inh.ps_desc_table_dirty = 0u;
+    nvmtl_g2_pass_desc_t p_inh = make_base_3d_pass(&d_inh, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    p_inh.n_frag_textures = 1u;
+    p_inh.set0_table_va = tbl_base + 0x1000ull;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_inh, &elig) == NVMTL_G2_OK, "W18B inherit pass emits");
+    uint32_t lo_v = 0u, hi_v = 0u;
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &lo_v) &&
+          find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &hi_v) &&
+          lo_v == (uint32_t)(p_inh.set0_table_va & 0xFFFFFFFFull) &&
+          hi_v == (uint32_t)(p_inh.set0_table_va >> 32),
+          "W18B zero per-draw table inherits pass->set0_table_va (backward compatible)");
+
+    /* PS buffer BDA + Set-0 table layout: override emits the pair at SPI_SHADER_USER_DATA_PS_0 + 2*4. */
+    nvmtl_g2_draw_t d_buf = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+    d_buf.ps.n_buffers = 1u;
+    d_buf.ps.buffer_vas[0] = G2_TEST_PS_UBO_VA;
+    d_buf.ps.ubo_va = G2_TEST_PS_UBO_VA;
+    d_buf.ps.user_sgpr_count = 4u; /* 1 buffer BDA + 1 Set-0 table pair */
+    d_buf.ps_uses_textures = 1;
+    d_buf.ps_desc_table_va = tbl_base + 0x200ull;
+    d_buf.ps_desc_table_dirty = 1u;
+    nvmtl_g2_pass_desc_t p_buf = make_base_3d_pass(&d_buf, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    p_buf.n_frag_textures = 1u;
+    p_buf.set0_table_va = tbl_base;
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_buf, &elig) == NVMTL_G2_OK,
+          "W18B 1-buffer + per-draw Set-0 table pass emits");
+    {
+        uint32_t buf_lo = 0u, tbl_lo = 0u, tbl_hi = 0u;
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &buf_lo) &&
+              buf_lo == (uint32_t)(G2_TEST_PS_UBO_VA & 0xFFFFFFFFull),
+              "W18B PS buffer BDA remains at USER_DATA_PS_0");
+        CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 8u, &tbl_lo) &&
+              find_reg_write(ib.buf, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 12u, &tbl_hi) &&
+              tbl_lo == (uint32_t)((tbl_base + 0x200ull) & 0xFFFFFFFFull) &&
+              tbl_hi == (uint32_t)((tbl_base + 0x200ull) >> 32),
+              "W18B per-draw Set-0 table pair emitted at USER_DATA_PS_0 + 2*4 (after buffer BDA)");
+    }
+
+    /* Negative: misaligned per-draw VA rejected by classifier + emitter (fail closed). */
+    nvmtl_g2_draw_t d_bad = d_inh;
+    d_bad.ps_desc_table_va = tbl_base + 32ull; /* 32B misaligned */
+    nvmtl_g2_pass_desc_t p_bad = make_base_3d_pass(&d_bad, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    p_bad.n_frag_textures = 1u;
+    p_bad.set0_table_va = tbl_base;
+    elig = nvmtl_g2_classify_pass(&p_bad);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_TEXTURE_DESC) != 0u,
+          "W18B classifier rejects 32B-misaligned per-draw ps_desc_table_va");
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &p_bad, &elig) != NVMTL_G2_OK,
+          "W18B emitter refuses misaligned per-draw ps_desc_table_va");
+
+    /* Negative: dirty zero table VA (no per-draw and no pass-level table) rejected. */
+    nvmtl_g2_draw_t d_zero = d_inh;
+    d_zero.ps_desc_table_va = 0ull;
+    d_zero.ps_desc_table_dirty = 1u;
+    nvmtl_g2_pass_desc_t p_zero = make_base_3d_pass(&d_zero, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    p_zero.n_frag_textures = 0u;
+    p_zero.set0_table_va = 0ull;
+    elig = nvmtl_g2_classify_pass(&p_zero);
+    CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_TEXTURE_DESC) != 0u,
+          "W18B classifier rejects dirty zero PS Set-0 table VA");
+
+    /* Negative: IB validator rejects tampered misaligned / zero PS Set-0 table VAs. */
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "W18B baseline 7-draw pass re-emits");
+    {
+        uint32_t *copy = (uint32_t *)malloc(ib.ndw * sizeof(uint32_t));
+        CHECK(copy != NULL, "W18B validator tamper buffer allocated");
+        if (copy) {
+            memcpy(copy, ib.buf, ib.ndw * sizeof(uint32_t));
+            size_t lo_dw = 0u, hi_dw = 0u;
+            const int have_lo = find_reg_value_dw(copy, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, &lo_dw);
+            const int have_hi = find_reg_value_dw(copy, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &hi_dw);
+            CHECK(have_lo && have_hi, "W18B located PS Set-0 table pair for tamper");
+            if (have_lo) {
+                copy[lo_dw] = (uint32_t)((tbl_base & 0xFFFFFFFFull) + 32ull);
+                CHECK(nvmtl_g2_validate_ib(copy, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+                      vinfo.error_reason && strstr(vinfo.error_reason, "64-byte aligned") != NULL,
+                      "W18B G2 validator rejects misaligned PS Set-0 table VA");
+                memcpy(copy, ib.buf, ib.ndw * sizeof(uint32_t));
+                copy[lo_dw] = 0u;
+                if (have_hi) copy[hi_dw] = 0u;
+                CHECK(nvmtl_g2_validate_ib(copy, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+                      vinfo.error_reason && strstr(vinfo.error_reason, "is zero") != NULL,
+                      "W18B G2 validator rejects zero PS Set-0 table VA");
+            }
+            free(copy);
+        }
+    }
+}
+
 int main(void)
 {
     test_sw_depth_occlusion();
@@ -1661,6 +1837,7 @@ int main(void)
     test_gfx11_hw_invariants();
     test_wave14_formats_depth16_and_resolve_pm4();
     test_wave18a_pos_format_emit();
+    test_wave18b_per_draw_ps_desc_table();
 
     printf("test_native_render_g2: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
