@@ -2558,6 +2558,9 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
     NVMTLFunction *df = [NVMTLFunction new];
     df->_spirv = nil; df->_fname = fn->_fname; df->_stage = fn->_stage; df->_air = linked; df->_fc = fn->_fc;
     df->_lib = fn->_lib; df->_fcv = fn->_fcv; df->_specName = fn->_specName; df->_needsLink = YES;
+    /* Preserve the function-constant hand-off across the dylib-link rebuild: the linked function is the one a
+     * pipeline captures, so its AIR->NIR FC table must travel with it. */
+    df->_airFcSpecs = fn->_airFcSpecs; df->_airFcSpecStr = fn->_airFcSpecStr; df->_airFcHash = fn->_airFcHash;
     return df;
 }
 
@@ -2753,6 +2756,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
             NVMTLFunction *mf = [NVMTLFunction new];
             mf->_fname = fn->_fname; mf->_stage = fn->_stage; mf->_air = linked; mf->_fc = [fc copy];
             mf->_lib = fn->_lib; mf->_fcv = fn->_fcv; mf->_specName = fn->_specName; mf->_sassKernel = sass;
+            mf->_airFcSpecs = fn->_airFcSpecs; mf->_airFcSpecStr = fn->_airFcSpecStr; mf->_airFcHash = fn->_airFcHash;
             nvlog("link: \"%s\" runs from its compiled machine code; no translation", fn->_fname.UTF8String);
             return mf;
         }
@@ -2770,6 +2774,10 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     NVMTLFunction *nf = [NVMTLFunction new];
     nf->_spirv = spv; nf->_fname = fn->_fname; nf->_stage = fn->_stage; nf->_air = linked; nf->_fc = [fc copy];
     nf->_lib = fn->_lib; nf->_fcv = fn->_fcv; nf->_specName = fn->_specName;
+    /* Wave 18A-2 (Item 270): the _needsLink path rebuilds the function; carry the retained AIR->NIR FC table,
+     * canonical spec string and digest so nvmtl_g2_pipeline_fc_specs() still finds them on the linked stage
+     * (without this, a deferred function compiled natively unspecialised and an optional bool folded to false). */
+    nf->_airFcSpecs = fn->_airFcSpecs; nf->_airFcSpecStr = fn->_airFcSpecStr; nf->_airFcHash = fn->_airFcHash;
     if (usesTable) objc_setAssociatedObject(nf, &kNVMTLTableFns, [tc copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return nf;
 }

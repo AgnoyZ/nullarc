@@ -81,6 +81,10 @@ EXPECTED_DEPS = {"/usr/lib/libc++.1.dylib", "/usr/lib/libSystem.B.dylib", "/usr/
 PHASE18_FIXTURES = [
     "phase18_gfx_vs_fc.ll",
     "phase18_gfx_ps_fc.ll",
+    "phase18_gfx_ps_fc_staticinit.ll",
+    "phase18_gfx_ps_fc_staticinit_optional.ll",
+    "phase18_gfx_ps_fc_i1.ll",
+    "phase18_gfx_ps_i1_runtime.ll",
     "phase18_gfx_ps_point_coord.ll",
     "phase18_gfx_ps_point_coord_only.ll",
     "phase18_gfx_vs_base_instance.ll",
@@ -407,6 +411,24 @@ class Phase18ContractTests(unittest.TestCase):
             for pat in forbidden:
                 self.assertIsNone(pat.search(txt), f"privacy violation {pat.pattern!r} in {p}")
         self.assertTrue((ROOT / ".github" / "scripts" / "privacy_audit.py").is_file())
+
+    def test_fc_static_init_frontend_contract(self):
+        """Wave 18A-2 (Item 270): real Apple AIR binds function constants through an air.static_init /
+        llvm.global_ctors copy from the MTL_FC_INIT global into an internal program global. The front end must
+        resolve that alias (specialized / optional-zero / required fail-closed) and refuse 1-bit memory loads."""
+        fe = read(FRONTEND_C)
+        for needle in (
+            "air.static_init",
+            "llvm.global_ctors",
+            "collect_fc_static_init_aliases",
+            "fc_by_global_or_alias",
+            "fc_alias",
+            "a 1-bit load from memory is not supported (fail closed)",
+            "a 1-bit store to memory is not supported (fail closed)",
+            "nir_imm_bool(&f->b, ptr.sym->const_bytes[ptr.sym_off] != 0)",
+        ):
+            self.assertIn(needle, fe, needle)
+        self.assertIn("fc_by_global_or_alias(p, name)", fe)
 
     def test_loader_unit_suite(self):
         lb = ensure_loader_bin()
@@ -801,6 +823,105 @@ class Phase18MesaIntegrationTests(unittest.TestCase):
         st, tel, _ = parse_gfx_output(r_bad.stdout + r_bad.stderr)
         self.assertEqual(st["rc"], "-6", st)
         self.assertEqual(tel["graphics_compile_failures"], "0", tel)
+
+    def test_fc_static_init_and_i1_bool_contract(self):
+        """Wave 18A-2 (Item 270): real Apple AIR function-constant indirection through air.static_init /
+        llvm.global_ctors, required fail-closed through the alias, optional-zero fold, and load i1 handling."""
+        staticinit = FIXTURES / "phase18_gfx_ps_fc_staticinit.ll"
+        optional = FIXTURES / "phase18_gfx_ps_fc_staticinit_optional.ll"
+        i1fx = FIXTURES / "phase18_gfx_ps_fc_i1.ll"
+        i1runtime = FIXTURES / "phase18_gfx_ps_i1_runtime.ll"
+
+        def gfx(fixture, fc_args, g2=False, env_extra=None):
+            argv = [str(LOADER_BIN), "--compile-graphics", str(fixture), "fragment", "--dump-isa"]
+            if g2:
+                argv.append("--g2")
+            if fc_args:
+                argv.append("--fc-metal=" + fc_args)
+            extra = {"NVMTL_AIR_COMPILER_FC": "1"}
+            if g2:
+                extra = {"NVMTL_RENDER_G2_AIR_NIR": "1", "NVMTL_AIR_COMPILER_FC": "1"}
+            if env_extra is not None:
+                extra = env_extra
+            return run(argv, env=gfx_env(extra))
+
+        for g2 in (False, True):
+            # Required bool through static_init: false vs true must produce distinct specialized ISA.
+            r0 = gfx(staticinit, "0:53:0", g2=g2)
+            r1 = gfx(staticinit, "0:53:1", g2=g2)
+            self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            st0, tel0, isa0 = parse_gfx_output(r0.stdout + r0.stderr)
+            st1, tel1, isa1 = parse_gfx_output(r1.stdout + r1.stderr)
+            self.assertEqual(st0["rc"], "0", st0)
+            self.assertEqual(st1["rc"], "0", st1)
+            self.assertEqual(tel0["graphics_hits"], "1", tel0)
+            self.assertEqual(tel1["graphics_hits"], "1", tel1)
+            self.assertTrue(isa0 and isa0[-1] == 0xBFB00000)
+            self.assertTrue(isa1 and isa1[-1] == 0xBFB00000)
+            self.assertNotEqual(isa0, isa1,
+                                f"static_init bool FC: false and true must produce distinct ISA (g2={g2})")
+
+            # Required static_init bool omitted -> fail closed (not silently folded to false).
+            rm = gfx(staticinit, None, g2=g2)
+            self.assertNotEqual(rm.returncode, 0, rm.stdout + rm.stderr)
+            stm, telm, isam = parse_gfx_output(rm.stdout + rm.stderr)
+            self.assertEqual(stm["rc"], "-6", stm)
+            self.assertEqual(stm["reason_name"], "unsupported_feature", stm)
+            self.assertIn("is required but not specialized", stm.get("diag", ""), stm)
+            self.assertEqual(telm["graphics_hits"], "0", telm)
+            self.assertIsNone(isam)
+
+            # Optional static_init bool: omitted == explicit zero, != explicit one.
+            ro = gfx(optional, None, g2=g2)
+            rz = gfx(optional, "0:53:0", g2=g2)
+            r1o = gfx(optional, "0:53:1", g2=g2)
+            for r in (ro, rz, r1o):
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            _, _, isa_o = parse_gfx_output(ro.stdout + ro.stderr)
+            _, _, isa_z = parse_gfx_output(rz.stdout + rz.stderr)
+            _, _, isa_1o = parse_gfx_output(r1o.stdout + r1o.stderr)
+            self.assertEqual(isa_o, isa_z,
+                             f"optional static_init FC omitted must fold to false (g2={g2})")
+            self.assertNotEqual(isa_o, isa_1o,
+                                f"optional static_init FC true must change ISA (g2={g2})")
+
+            # Direct `load i1` bool function constant: folds cleanly, distinct ISA, no crash.
+            ri0 = gfx(i1fx, "0:53:0", g2=g2)
+            ri1 = gfx(i1fx, "0:53:1", g2=g2)
+            self.assertEqual(ri0.returncode, 0, ri0.stdout + ri0.stderr)
+            self.assertEqual(ri1.returncode, 0, ri1.stdout + ri1.stderr)
+            sti0, _, isai0 = parse_gfx_output(ri0.stdout + ri0.stderr)
+            sti1, _, isai1 = parse_gfx_output(ri1.stdout + ri1.stderr)
+            self.assertEqual(sti0["rc"], "0", sti0)
+            self.assertEqual(sti1["rc"], "0", sti1)
+            self.assertNotEqual(isai0, isai1, f"i1 bool FC false vs true must differ (g2={g2})")
+            self.assertEqual(isai0, isa0)
+            self.assertEqual(isai1, isa1)
+
+            # Non-constant i1 load: fail closed cleanly, no crash.
+            rr = gfx(i1runtime, None, g2=g2)
+            self.assertNotEqual(rr.returncode, 0, rr.stdout + rr.stderr)
+            strr, telr, isar = parse_gfx_output(rr.stdout + rr.stderr)
+            self.assertEqual(strr["rc"], "-6", strr)
+            self.assertEqual(strr["reason_name"], "unsupported_feature", strr)
+            self.assertIn("1-bit load", strr.get("diag", ""), strr)
+            self.assertIsNone(isar)
+
+        # FC=0 must override PHASE15=1: static_init module fails closed before dlopen.
+        rfc0 = gfx(staticinit, "0:53:1",
+                   env_extra={"NVMTL_AIR_COMPILER_PHASE15": "1", "NVMTL_AIR_COMPILER_FC": "0"})
+        self.assertNotEqual(rfc0.returncode, 0, rfc0.stdout + rfc0.stderr)
+        stfc0, telfc0, isafc0 = parse_gfx_output(rfc0.stdout + rfc0.stderr)
+        self.assertEqual(stfc0["rc"], "-6", stfc0)
+        self.assertEqual(stfc0["reason_name"], "unsupported_feature", stfc0)
+        self.assertEqual(telfc0["dlopen_ok"], "0", telfc0)
+        self.assertIsNone(isafc0)
+
+        # Direct dylib parity: the static_init AIR without a specialization fails closed through the alias.
+        dd = compile_graphics_direct(DYLIB, staticinit, 3, False)
+        self.assertNotEqual(dd["rc"], 0, dd)
+        self.assertIn("is required but not specialized", dd["diag"], dd)
 
     def test_direct_dylib_fixtures_and_layouts(self):
         cases = [
