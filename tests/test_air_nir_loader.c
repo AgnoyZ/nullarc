@@ -2303,6 +2303,115 @@ static void test_phase18_base_instance_layout_contract(void)
     CHECK_EQ_U32(info.base_instance_sgpr_offset, 6u);
 }
 
+static void test_wave18a_fc_gate_audit(void)
+{
+    /* Wave 18A-2 (Item 270): graduation-readiness audit of the FC opt-in gates. NVMTL_AIR_COMPILER_FC stays
+     * exact-"1" opt-in (no default flip in this wave); NVMTL_AIR_COMPILER_FC=0 overrides
+     * NVMTL_AIR_COMPILER_PHASE15=1; FC metadata modules stay fail-closed before dlopen unless FC is active;
+     * malformed/unsupported typed specs fail closed before dlopen. */
+    clear_env();
+    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 0);
+    setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 1);
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+    setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 0);
+    unsetenv("NVMTL_AIR_COMPILER_PHASE15");
+    setenv("NVMTL_AIR_COMPILER_FC", "true", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 0);
+    setenv("NVMTL_AIR_COMPILER_FC", "1 ", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 0);
+    unsetenv("NVMTL_AIR_COMPILER_FC");
+    setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 1);
+    clear_env();
+
+    static const char fc_ll[] =
+        "@fc_b.MTL_FC_INIT_0_b = internal addrspace(2) externally_initialized constant i8 undef, section \"air.fc_initializer\", align 1\n"
+        "define <4 x float> @f(<2 x float> %uv) {\n"
+        "entry:\n"
+        "  %v = load i8, ptr addrspace(2) @fc_b.MTL_FC_INIT_0_b, align 1\n"
+        "  %c = icmp ne i8 %v, 0\n"
+        "  ret <4 x float> zeroinitializer\n"
+        "}\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+        "!4 = !{ptr addrspace(2) @fc_b.MTL_FC_INIT_0_b, !\"bool\", !\"b\", i32 0, i1 false}\n"
+        "!air.function_constants = !{!4}\n";
+
+    nvmtl_air_nir_graphics_opts gopts;
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    gopts.wave_size = 32u;
+    gopts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-wave18a-fc.dylib", 1);
+    nullarc_air_nir_graphics_result_t r;
+    char err[256];
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "AIR function constants graphics modules are not supported at runtime (fail closed)") != NULL);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* FC=0 overrides PHASE15=1: still refused before dlopen. */
+    setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* FC=1 admits the module past the pre-dlopen guard (reaches the missing dylib). */
+    setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc_ll, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* Unsupported typed FC spec data_type fails closed before dlopen. */
+    nullarc_air_nir_fc_spec_t bad_spec;
+    memset(&bad_spec, 0, sizeof bad_spec);
+    bad_spec.index = 0u;
+    bad_spec.data_type = 999u;
+    bad_spec.byte_size = 1u;
+    bad_spec.value[0] = 1u;
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_ex(fc_ll, &gopts, &bad_spec, 1u, NULL, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    CHECK(strstr(err, "fail closed") != NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* Valid typed bool spec passes the pre-dlopen validation (reaches the missing dylib). */
+    bad_spec.data_type = NULLARC_AIR_NIR_FC_TYPE_BOOL;
+    bad_spec.byte_size = 1u;
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_ex(fc_ll, &gopts, &bad_spec, 1u, NULL, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.dlopen_ok, 0u);
+    clear_env();
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -2337,6 +2446,7 @@ static int unit_main(void)
     test_phase18_graphics_binding_map_tex_kinds_and_sysvals();
     test_phase18_graphics_texture_guard_relaxation();
     test_phase18_base_instance_layout_contract();
+    test_wave18a_fc_gate_audit();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);

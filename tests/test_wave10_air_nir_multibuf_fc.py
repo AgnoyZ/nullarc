@@ -50,10 +50,121 @@ FC_ENCODE_H = SRC / "nvmtl_air_nir_fc_encode.h"
 FC_ENCODE_C = SRC / "nvmtl_air_nir_fc_encode.c"
 OBJ_H = SRC / "NVMTLObjects.h"
 OBJ_M = SRC / "NVMTLObjects.m"
+LOADED_LIB_M = SRC / "NVMTLLibraryLoad.m"
 LOADER_TEST_C = ROOT / "tests" / "test_air_nir_loader.c"
 LOADER_BIN = ROOT / "build" / "tests" / "test_air_nir_loader"
 PREBUILT_DYLIB = POC / "libnullarc_air_nir.dylib"
 LIVE_DYLIB = Path("/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib")
+OBJC_HANDOFF_TEST = ROOT / "tests" / "test_wave18a_fc_handoff.m"
+
+FAKE_TRANSLATOR_C = r"""
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+static int copy_out(const void *src, size_t n, uint8_t **out, size_t *out_len) {
+    uint8_t *b = (uint8_t *)malloc(n ? n : 1);
+    if (!b) return -1;
+    if (src && n) memcpy(b, src, n);
+    *out = b; *out_len = n;
+    return 0;
+}
+int nvmtl_translate(const char *ll, const char *stage, uint8_t **out, size_t *out_len, char *err, size_t err_len) {
+    static const uint32_t spv[5] = {0x07230203u, 0x00010000u, 0u, 5u, 0u};
+    (void)ll; (void)stage; (void)err; (void)err_len;
+    return copy_out(spv, sizeof spv, out, out_len);
+}
+int nvmtl_translate_fc(const char *ll, const char *stage, const uint32_t *idx, const uint32_t *sizes,
+                       const uint8_t *const *payloads, size_t n, uint8_t **out, size_t *out_len,
+                       char *err, size_t err_len) {
+    static const uint32_t spv[5] = {0x07230203u, 0x00010000u, 0u, 5u, 0u};
+    (void)ll; (void)stage; (void)idx; (void)sizes; (void)payloads; (void)n; (void)err; (void)err_len;
+    return copy_out(spv, sizeof spv, out, out_len);
+}
+void nvmtl_translate_free(void *p, size_t n) { (void)n; free(p); }
+int nvmtl_visible_refs(const char *ll, uint8_t **out, size_t *out_len, char *err, size_t err_len) {
+    const char *json = (ll && strstr(ll, "NEEDS_LINK")) ? "[\"helper\"]" : "[]";
+    (void)err; (void)err_len;
+    return copy_out(json, strlen(json), out, out_len);
+}
+int nvmtl_link_visible(const char *ll, const char *stage, const char *const *syms, const char *const *mods,
+                       size_t n, uint8_t **out, size_t *out_len, char *err, size_t err_len) {
+    const char *linked = "define void @linked() {\nentry:\n  ret void\n}\n";
+    (void)ll; (void)stage; (void)syms; (void)mods; (void)n; (void)err; (void)err_len;
+    return copy_out(linked, strlen(linked), out, out_len);
+}
+"""
+
+
+def _vulkan_headers_dir():
+    cands = [os.environ.get("VULKAN_HEADERS"), os.environ.get("VULKAN_HEADERS_INCLUDE")]
+    try:
+        cands.append(str(Path.home() / "gpu" / "Vulkan-Headers" / "include"))
+    except RuntimeError:
+        pass
+    for c in cands:
+        if c and (Path(c) / "vulkan" / "vulkan_core.h").is_file():
+            return Path(c)
+    return None
+
+
+def _newest_mtime(paths):
+    return max((p.stat().st_mtime for p in paths if p.exists()), default=0.0)
+
+
+def _run_quiet(argv, **kw):
+    r = subprocess.run(nice_argv(argv), capture_output=True, text=True, timeout=1800, **kw)
+    if r.returncode != 0:
+        raise AssertionError(f"command failed: {' '.join(str(x) for x in argv)}\n{r.stdout}\n{r.stderr}")
+    return r
+
+
+def ensure_objc_handoff_binary():
+    """Build tests/test_wave18a_fc_handoff.m against the real driver sources (offline, cached)."""
+    vk = _vulkan_headers_dir()
+    if vk is None:
+        raise unittest.SkipTest("Vulkan headers not found (set VULKAN_HEADERS)")
+    build = ROOT / "build" / "tests"
+    objdir = build / "wave18a_obj"
+    objdir.mkdir(parents=True, exist_ok=True)
+    fake_src = build / "wave18a_fake_translate.c"
+    fake_dylib = build / "libnvmtl_translate.dylib"
+    if not fake_src.exists() or fake_src.read_text(encoding="utf-8") != FAKE_TRANSLATOR_C:
+        fake_src.write_text(FAKE_TRANSLATOR_C, encoding="utf-8")
+    if not fake_dylib.exists() or fake_dylib.stat().st_mtime < fake_src.stat().st_mtime:
+        _run_quiet(["clang", "-std=c11", "-O1", "-dynamiclib", str(fake_src), "-o", str(fake_dylib)])
+    nm = SRC
+    src_files = list(nm.glob("*.c")) + list(nm.glob("*.m")) + list(nm.glob("*.h"))
+    c_src = list(nm.glob("*.c")) + list(nm.glob("*.h"))
+    newest = _newest_mtime(src_files)
+    newest_c = _newest_mtime(c_src)
+    stamp = objdir / "NVMTLDriver.test.new"
+    if not stamp.exists() or stamp.stat().st_mtime < newest_c:
+        env = dict(clean_env(), OUT=str(objdir), DRIVER_OUT=str(stamp))
+        r = subprocess.run(nice_argv(["sh", str(nm / "build.sh"), str(vk)]), cwd=str(ROOT),
+                           capture_output=True, text=True, timeout=1800, env=env)
+        if r.returncode != 0:
+            raise AssertionError(f"build.sh failed:\n{r.stdout}\n{r.stderr}")
+    dev_obj = build / "wave18a_nvmtl_device.o"
+    if not dev_obj.exists() or dev_obj.stat().st_mtime < newest:
+        _run_quiet(["clang", "-arch", "x86_64", "-fobjc-arc", "-O1", "-Wno-protocol",
+                    "-Wno-incomplete-implementation", "-Wno-deprecated-declarations",
+                    f"-I{vk}", f"-I{nm}", "-c", str(nm / "NVMTLDevice.m"), "-o", str(dev_obj)])
+    test_obj = build / "wave18a_fc_handoff_test.o"
+    hdr = nm / "NVMTLObjects.h"
+    if (not test_obj.exists() or test_obj.stat().st_mtime < OBJC_HANDOFF_TEST.stat().st_mtime
+            or test_obj.stat().st_mtime < hdr.stat().st_mtime):
+        _run_quiet(["clang", "-arch", "x86_64", "-fobjc-arc", "-O1", "-Wno-protocol",
+                    "-Wno-incomplete-implementation", "-Wno-deprecated-declarations",
+                    f"-I{vk}", f"-I{nm}", "-c", str(OBJC_HANDOFF_TEST), "-o", str(test_obj)])
+    exe = build / "test_wave18a_fc_handoff"
+    objs = sorted(str(p) for p in objdir.glob("*.o"))
+    deps = [dev_obj, test_obj] + [Path(p) for p in objs]
+    if not exe.exists() or exe.stat().st_mtime < _newest_mtime(deps):
+        _run_quiet(["clang", "-arch", "x86_64", str(test_obj), str(dev_obj), *objs,
+                    "-framework", "CoreFoundation", "-framework", "Foundation",
+                    "-framework", "IOKit", "-framework", "IOSurface", "-framework", "Metal",
+                    "-lc++", "-o", str(exe)])
+    return exe
 ENV_DYLIB = os.environ.get("NVMTL_AIR_NIR_DYLIB", "")
 MESA_DIR = os.environ.get("MESA_DIR", "")
 MESA_BUILD = os.environ.get("MESA_BUILD", "")
@@ -498,6 +609,52 @@ class Wave10ContractTests(unittest.TestCase):
             _, t, _ = parse_gfx(r.stdout)
             self.assertEqual((t["cache_misses"], t["cache_stores"], t["cache_hits"]), ("0", "0", "1"), t)
             self.assertGreaterEqual(len(list(cache_dir.glob("*.nmisa"))), 2)
+
+    def test_wave18a_fc_handoff_wiring(self):
+        """Wave 18A-2 (Item 270): driver FC hand-off hardening in NVMTLLibraryLoad.m and NVMTLObjects.m."""
+        ll = read(LOADED_LIB_M)
+        for needle in (
+            "df->_airFcSpecs = fn->_airFcSpecs",
+            "mf->_airFcSpecs = fn->_airFcSpecs",
+            "nf->_airFcSpecs = fn->_airFcSpecs",
+            "nf->_airFcSpecStr = fn->_airFcSpecStr",
+            "nf->_airFcHash = fn->_airFcHash",
+        ):
+            self.assertIn(needle, ll, needle)
+        om = read(OBJ_M)
+        for needle in (
+            "nvmtl_fc_specs_of_function",
+            "nvmtl_indexed_constant_read",
+            "linked and descriptor functions for %s disagree on function constants - failing closed",
+            "malformed FC spec table - failing closed",
+            "unrecognized indexed-constant representation",
+            "has an unreadable index/dataType/data shape - fail closed",
+            "nvmtl_g2_pipeline_fc_specs",
+        ):
+            self.assertIn(needle, om, needle)
+        self.assertIn("nvmtl_air_nir_fc_enabled()", om)
+        self.assertIn("NVMTL_AIR_COMPILER_FC", read(LOADER_H))
+
+    def test_wave18a_objc_fc_handoff(self):
+        """Wave 18A-2 (Item 270): real ObjC path newFunctionWithName:constantValues: -> nvmtl_link_stage ->
+        nvmtl_g2_pipeline_fc_specs for fc_false/fc_true (byte 0 vs 1, distinct hashes, link copy, fallback,
+        mismatch/malformed/opt-in fail-closed). Offline: no Metal device, no Vulkan, no GPU submission."""
+        exe = ensure_objc_handoff_binary()
+        r = subprocess.run(nice_argv([str(exe)]), capture_output=True, text=True, timeout=120,
+                           env=clean_env({"PATH": os.environ.get("PATH", ""),
+                                          "HOME": os.environ.get("HOME", "/tmp")}))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("test_wave18a_fc_handoff: PASS", r.stdout)
+        for needle in (
+            "fc_false: index=0 type=1 size=1 value=0",
+            "fc_true: index=0 type=1 size=1 value=1",
+            "linked_fc_false: index=0 type=1 size=1 value=0",
+            "linked_fc_true: index=0 type=1 size=1 value=1",
+            "plain_fc_false: index=0 type=1 size=1 value=0",
+            "plain_fc_true: index=0 type=1 size=1 value=1",
+            "plain_after_link_stage: index=0 type=1 size=1 value=0",
+        ):
+            self.assertIn(needle, r.stdout, r.stdout + r.stderr)
 
     def test_privacy_and_doc(self):
         forbidden = [re.compile("/" + "Users/")]
