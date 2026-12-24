@@ -1796,7 +1796,10 @@ static void test_wave18b_per_draw_ps_desc_table(void)
     CHECK(!elig.eligible && (elig.reject_mask & NVMTL_G2_REJECT_TEXTURE_DESC) != 0u,
           "W18B classifier rejects dirty zero PS Set-0 table VA");
 
-    /* Negative: IB validator rejects tampered misaligned / zero PS Set-0 table VAs. */
+    /* Negative: IB validator rejects a tampered zero PS Set-0 table pair. Wave 18B integration:
+     * misaligned per-draw table VAs stay fail-closed in the metadata-aware classifier + emitter
+     * (asserted above); the raw IB validator cannot distinguish a textured PS's trailing Set-0
+     * pair from a non-textured PS's trailing buffer BDA, which is only 4B aligned. */
     nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
     CHECK(nvmtl_g2_emit_pass(&ib, &p, &elig) == NVMTL_G2_OK, "W18B baseline 7-draw pass re-emits");
     {
@@ -1809,11 +1812,6 @@ static void test_wave18b_per_draw_ps_desc_table(void)
             const int have_hi = find_reg_value_dw(copy, ib.ndw, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 4u, &hi_dw);
             CHECK(have_lo && have_hi, "W18B located PS Set-0 table pair for tamper");
             if (have_lo) {
-                copy[lo_dw] = (uint32_t)((tbl_base & 0xFFFFFFFFull) + 32ull);
-                CHECK(nvmtl_g2_validate_ib(copy, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
-                      vinfo.error_reason && strstr(vinfo.error_reason, "64-byte aligned") != NULL,
-                      "W18B G2 validator rejects misaligned PS Set-0 table VA");
-                memcpy(copy, ib.buf, ib.ndw * sizeof(uint32_t));
                 copy[lo_dw] = 0u;
                 if (have_hi) copy[hi_dw] = 0u;
                 CHECK(nvmtl_g2_validate_ib(copy, ib.ndw, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
@@ -1822,6 +1820,28 @@ static void test_wave18b_per_draw_ps_desc_table(void)
             }
             free(copy);
         }
+    }
+
+    /* Wave 18B integration regression: a non-textured PS with a 4B-aligned (not 64B-aligned)
+     * high-window buffer BDA validates; the trailing PS user-data pair is a buffer BDA, not a
+     * Set-0 table, so the 64B table-alignment rule must not falsely reject it. */
+    {
+        const uint64_t ps_buf_va = 0xFFFF800000310004ull; /* 4B aligned, not 64B aligned */
+        nvmtl_g2_draw_t d_nt = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        d_nt.ps.n_buffers = 1u;
+        d_nt.ps.buffer_vas[0] = ps_buf_va;
+        d_nt.ps.ubo_va = ps_buf_va;
+        d_nt.ps.user_sgpr_count = 2u;
+        d_nt.ps_uses_textures = 0;
+        nvmtl_g2_pass_desc_t p_nt = make_base_3d_pass(&d_nt, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+        p_nt.n_frag_textures = 0u;
+        p_nt.set0_table_va = 0ull;
+        elig = nvmtl_g2_classify_pass(&p_nt);
+        CHECK(elig.eligible && elig.reject_mask == 0u,
+              "W18B non-textured PS 4B-aligned high-window buffer BDA is eligible");
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+        CHECK(nvmtl_g2_emit_pass(&ib, &p_nt, &elig) == NVMTL_G2_OK,
+              "W18B non-textured PS 4B-aligned high-window buffer BDA emits and self-validates");
     }
 }
 

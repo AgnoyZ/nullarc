@@ -2875,15 +2875,14 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
 
             if (!info->saw_vrs_override_1x1 || !info->saw_ge_vrs_rate_1x1)
                 return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x1 VRS cold-state reset before draw");
-            /* Wave 18B W18B-NM1 (Item 272): a PS Set-0 descriptor-table update must resolve to a
-             * non-zero 64B-aligned high-window VMID-B table VA (fail closed on zero/misaligned). */
-            if (saw_ps_ud) {
-                if (ps_ud_last_lo == 0u && ps_ud_last_hi == 0u)
-                    return g2_fail_val(info, (uint32_t)pos, "PS Set-0 descriptor table VA is zero");
-                if (ps_ud_last_hi == NVMTL_PM4_DESC_PTR_HIGH && (ps_ud_last_lo & 0x3Fu) != 0u)
-                    return g2_fail_val(info, (uint32_t)pos,
-                                       "PS Set-0 descriptor table VA not 64-byte aligned");
-            }
+            /* Wave 18B W18B-NM1 (Item 272): the PS user-data write must resolve to a non-zero
+             * trailing SGPR pair. Wave 18B integration (Item 272): the raw IB cannot distinguish
+             * a textured PS's trailing Set-0 table pair from a non-textured PS's trailing buffer
+             * BDA (valid at 4B alignment), so 64B table alignment is enforced with full metadata
+             * in nvmtl_g2_classify_pass() and nvmtl_g2_emit_pass_ex(); a zero pair is invalid for
+             * both a buffer BDA and a Set-0 table VA and stays fail-closed here. */
+            if (saw_ps_ud && ps_ud_last_lo == 0u && ps_ud_last_hi == 0u)
+                return g2_fail_val(info, (uint32_t)pos, "PS Set-0 descriptor table VA is zero");
             if (sample_locs_bits != 0xF)
                 return g2_fail_val(info, (uint32_t)pos, "missing GFX11 1x sample-loc reset before draw");
             if (msaa_state_sc != 0u && msaa_state_sc != 1u)

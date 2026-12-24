@@ -113,7 +113,10 @@ class Wave18bNm1MultipassClearTests(unittest.TestCase):
             "ps_ud[off] = (uint32_t)(ps_desc_table_va & 0xFFFFFFFFull);",
             "ps_ud[off + 1u] = (uint32_t)(ps_desc_table_va >> 32);",
             "PS Set-0 descriptor table VA is zero",
-            "PS Set-0 descriptor table VA not 64-byte aligned",
+            # Wave 18B integration: raw IB validator keeps zero fail-closed; 64B table alignment is
+            # enforced with full metadata in the classifier + emitter (non-textured PS trailing pair
+            # is a 4B-aligned buffer BDA, not a Set-0 table).
+            "nvmtl_g2_classify_pass() and nvmtl_g2_emit_pass_ex()",
         ), 'g2_c')
         # Classifier rejects misaligned / zero per-draw overrides.
         self.assertIn("(d->ps_desc_table_va != 0ull || d->ps_desc_table_dirty != 0u)", c)

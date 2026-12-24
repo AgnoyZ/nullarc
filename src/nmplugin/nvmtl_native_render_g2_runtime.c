@@ -2592,8 +2592,14 @@ static int g2_rt_build_draw_exp(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2
         if (ps_tex) {
             const uint32_t off = ps_nb * 2u;
             if (off + 2u > vs_ud_max) { if (err) *err = "PS Set-0 BDA overflow"; return -1; }
-            de->ps_ud[off] = (uint32_t)(pass->set0_table_va & 0xFFFFFFFFull);
-            de->ps_ud[off + 1u] = (uint32_t)(pass->set0_table_va >> 32);
+            /* Wave 18B integration (Item 272): match the emitter's effective per-draw Set-0 table VA
+             * (Track A's ps_desc_table_va override, 0 = inherit pass->set0_table_va). */
+            uint64_t ps_tbl_va = pass->set0_table_va;
+#ifdef NVMTL_G2_DRAW_HAS_PS_DESC_TABLE
+            if (d->ps_desc_table_va != 0ull) ps_tbl_va = d->ps_desc_table_va;
+#endif
+            de->ps_ud[off] = (uint32_t)(ps_tbl_va & 0xFFFFFFFFull);
+            de->ps_ud[off + 1u] = (uint32_t)(ps_tbl_va >> 32);
             if (de->ps_ud_n < off + 2u) de->ps_ud_n = off + 2u;
         }
     }

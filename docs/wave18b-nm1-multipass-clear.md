@@ -70,9 +70,11 @@ the emitter validates `want_va` (non-zero, 64B-aligned, high-window
 `NVMTL_PM4_DESC_PTR_HIGH`; fail closed otherwise) and emits a `SET_SH_REG` for the PS
 descriptor-table SGPR pair at `SPI_SHADER_USER_DATA_PS_0 + off` (`off = 2 * ps_nb`, the
 Set-0 slot after the PS buffer BDAs). The classifier rejects misaligned/zero per-draw
-table VAs, and the IB validator rejects a zero or non-64B-aligned Set-0 descriptor-table
-SGPR pair (the trailing pair of the PS user-data block; the G2 ABI places the Set-0
-table last after buffer BDAs, and PS scalars are forbidden).
+table VAs, and the IB validator rejects a zero trailing PS user-data SGPR pair. (Wave 18B
+integration refinement: the raw IB validator does not enforce 64B alignment on that trailing
+pair because a non-textured PS's trailing pair is its last buffer BDA, which is valid at 4B
+alignment; 64B table alignment stays fail-closed in the metadata-aware classifier and
+emitter.)
 
 Zero-initialized fields preserve pass-level behavior for all existing callers.
 
