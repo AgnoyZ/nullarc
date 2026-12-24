@@ -538,6 +538,97 @@ static void test_linear_ex_remains_linear_only(void)
           "tiled vs linear differ only in WORD3.SW_MODE (0 -> 24) and WORD4 (pitch -> 0)");
 }
 
+/* Wave 18A-4 (Item 270) integration seam: the sw-mode-carrying tiling enum value is fail-closed in the
+ * G1 planner/runtime and the linear-only T# entry points. */
+static void test_integration_tiling_fail_closed(void)
+{
+    CHECK((uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == 24u &&
+              (uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == NVMTL_GFX11_SW_64KB_Z_X,
+          "W18A-4 tiling enum carries GFX11 SW_64KB_Z_X (24)");
+
+    /* Legacy and explicit linear T# entry points refuse the tiled-depth tiling. */
+    nvmtl_g1_exec_tex_desc_ex ex;
+    memset(&ex, 0, sizeof ex);
+    ex.vmid_b_va = T_VA;
+    ex.alloc_bytes = 65536ull;
+    ex.width = 64u;
+    ex.height = 64u;
+    ex.row_pitch_bytes = 0u;
+    ex.mip_count = 1u;
+    ex.array_length = 1u;
+    ex.sample_count = 1u;
+    ex.tex_type = (uint32_t)NVMTL_G1_TEX_2D;
+    ex.format = NVMTL_GFX11_TEX_FMT_D32_FLOAT;
+    ex.tiling = (uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X;
+    uint32_t w[8];
+    uint32_t sentinel[8];
+    memset(sentinel, 0x5A, sizeof sentinel);
+    memcpy(w, sentinel, sizeof w);
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, w) == NVMTL_G1_EXEC_ERR_TEX_DESC &&
+              memcmp(w, sentinel, sizeof w) == 0,
+          "W18A-4 linear-only ex refuses TILED_64KB_Z_X depth, out untouched");
+
+    nvmtl_g1_surface_desc surf;
+    memset(&surf, 0, sizeof surf);
+    surf.vmid_b_va = T_VA;
+    surf.alloc_bytes = 65536ull;
+    surf.width = 64u;
+    surf.height = 64u;
+    surf.mip_count = 1u;
+    surf.array_length = 1u;
+    surf.sample_count = 1u;
+    surf.tex_type = NVMTL_G1_TEX_2D;
+    surf.format = NVMTL_G1_FMT_OTHER;
+    surf.tiling = NVMTL_G1_TILING_TILED_64KB_Z_X;
+    CHECK(nvmtl_g1_exec_encode_tex_desc(&surf, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-4 legacy T# encoder refuses TILED_64KB_Z_X");
+
+    /* G1 classifier keeps the tiling fail-closed under NVMTL_G1_FB_TILED_SURFACE. */
+    nvmtl_g1_gate_config gate;
+    nvmtl_g1_parse_gate_env("native_render_g1_harness", "native", NULL, NULL, 0, &gate);
+
+    nvmtl_g1_draw_desc dd;
+    memset(&dd, 0, sizeof dd);
+    dd.pipeline.archetype = NVMTL_G1_SHADER_TEXTURED_QUAD;
+    dd.pipeline.wave_size = 32u;
+    dd.pipeline.blend = NVMTL_G1_BLEND_OPAQUE;
+    dd.pipeline.color_write_mask = 0xFu;
+    dd.prim_type = NVMTL_G1_PRIM_TRIANGLE;
+    dd.vertex_or_index_count = 3u;
+    dd.instance_count = 1u;
+    dd.n_frag_textures = 1u;
+    dd.frag_textures[0] = surf;
+    dd.frag_textures[0].format = NVMTL_G1_FMT_BGRA8_UNORM;
+    dd.frag_textures[0].row_pitch_bytes = 256u;
+    dd.n_frag_samplers = 1u;
+    dd.frag_samplers[0].min_filter = NVMTL_G1_FILTER_NEAREST;
+    dd.frag_samplers[0].mag_filter = NVMTL_G1_FILTER_NEAREST;
+    dd.frag_samplers[0].address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    dd.frag_samplers[0].address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    dd.frag_samplers[0].max_anisotropy = 1u;
+    nvmtl_g1_draw_verdict dv;
+    nvmtl_g1_classify_draw(&gate, &dd, &dv);
+    CHECK(!dv.eligible && (dv.fallback_mask & NVMTL_G1_FB_TILED_SURFACE) != 0u,
+          "W18A-4 G1 classifier keeps TILED_64KB_Z_X sampled texture fail-closed");
+
+    nvmtl_g1_render_pass_desc rp;
+    memset(&rp, 0, sizeof rp);
+    rp.color_attachment_count = 1u;
+    rp.render_target_width = 64u;
+    rp.render_target_height = 64u;
+    rp.render_target_array_length = 1u;
+    rp.color[0].surface = surf;
+    rp.color[0].surface.format = NVMTL_G1_FMT_BGRA8_UNORM;
+    rp.color[0].surface.row_pitch_bytes = 0u;
+    rp.color[0].surface.alloc_bytes = 65536ull;
+    rp.color[0].load_action = NVMTL_G1_LOAD_CLEAR;
+    rp.color[0].store_action = NVMTL_G1_STORE_STORE;
+    nvmtl_g1_pass_verdict pv;
+    nvmtl_g1_classify_pass(&gate, &rp, &pv);
+    CHECK(!pv.eligible && (pv.fallback_mask & NVMTL_G1_FB_TILED_SURFACE) != 0u,
+          "W18A-4 G1 classifier keeps TILED_64KB_Z_X render target fail-closed");
+}
+
 int main(void)
 {
     test_geometry_and_required_bytes();
@@ -546,6 +637,7 @@ int main(void)
     test_writer_fail_closed();
     test_g1_exec_tiled_depth_entry();
     test_linear_ex_remains_linear_only();
+    test_integration_tiling_fail_closed();
     printf("test_wave18a_tiled_depth_tex: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

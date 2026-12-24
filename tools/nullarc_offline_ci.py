@@ -708,6 +708,18 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave18a-integration-cross-track",
+            group="native-metal",
+            extra_groups=("nmplugin", "render", "stage3-air-nir"),
+            command=("make", "-j1", "check-wave18a"),
+            description=(
+                "Wave 18A integration (Item 270): G2 point-sprite POS format + 16B vfmt aux alignment, "
+                "AIR static_init FC hand-off, GFX11 SW_64KB_Z_X tiled-depth sampled T# seam and "
+                "fail-closed boundaries (strictly offline)"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

@@ -5254,7 +5254,32 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 const int stride_ok = nvmtl_g2_tex_slice_stride_ok(n_layers, ts->row_pitch_bytes, ts->height,
                                                                   ts->slice_stride_bytes);
                 if (ov != 0u) {
-                    if (!stride_ok ||
+                    if (ts->tiling == NVMTL_G1_TILING_TILED_64KB_Z_X &&
+                        (ov == (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT ||
+                         ov == (uint32_t)NVMTL_GFX11_TEX_FMT_D16_UNORM)) {
+                        /* Wave 18A-4 (Item 270): private G2 SW_64KB_Z_X depth plane sampled through the
+                         * explicit tiled-depth T# seam. Producer DB metadata is fixed (SW_MODE 24,
+                         * pipe_bank_xor 0, ITERATE_256 1); only D32F/D16 are admitted here and every other
+                         * tiled tiling/format stays fail-closed below. */
+                        _Static_assert((uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X ==
+                                           NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X,
+                                       "tiled-depth tiling enum must carry SW_MODE 24");
+                        nvmtl_g1_exec_tiled_depth_tex_desc_ex td;
+                        memset(&td, 0, sizeof td);
+                        td.vmid_b_va = ts->vmid_b_va;
+                        td.alloc_bytes = ts->alloc_bytes;
+                        td.width = ts->width;
+                        td.height = ts->height;
+                        td.mip_count = ts->mip_count;
+                        td.array_length = ts->array_length;
+                        td.sample_count = ts->sample_count;
+                        td.tex_type = (uint32_t)ts->tex_type;
+                        td.format = (nvmtl_gfx11_tex_format)ov;
+                        td.depth_surface.sw_mode = NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X; /* 24 */
+                        td.depth_surface.pipe_bank_xor = 0u;
+                        td.depth_surface.db_iterate_256 = 1u;
+                        tst = nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&td, t_desc);
+                    } else if (!stride_ok ||
                         (ts->tiling != NVMTL_G1_TILING_LINEAR_IOSURFACE &&
                          ts->tiling != NVMTL_G1_TILING_LINEAR_BUFFER)) {
                         tst = NVMTL_G1_EXEC_ERR_TEX_DESC;
@@ -5271,6 +5296,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                         ex.sample_count = ts->sample_count;
                         ex.tex_type = (uint32_t)ts->tex_type;
                         ex.format = (nvmtl_gfx11_tex_format)ov;
+                        ex.tiling = (uint32_t)ts->tiling;
                         tst = nvmtl_g1_exec_encode_tex_desc_ex(&ex, t_desc);
                     }
                 } else {

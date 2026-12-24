@@ -8061,6 +8061,118 @@ static void test_wave16_nm2_texture_breadth(void)
     CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "3D texture type fails closed");
 }
 
+/* ---- Wave 18A-4 (Item 270): GFX11 SW_64KB_Z_X tiled-depth sampled T# seam ----------------------------- */
+static void test_wave18a_tiled_depth_tex_seam(void)
+{
+    const nvmtl_g1_sampler_desc samp = w16_default_sampler();
+    nvmtl_g1_surface_desc base;
+    memset(&base, 0, sizeof base);
+    base.vmid_b_va = 0xFFFF800000400000ull; /* 64 KiB aligned high-window VMID B VA */
+    base.vmid_a_va = 0ull;
+    base.width = 64u;
+    base.height = 64u;
+    base.row_pitch_bytes = 0u; /* tiled depth planes carry no linear pitch */
+    base.alloc_bytes = 65536ull;
+    base.mip_count = 1u;
+    base.mip_level = 0u;
+    base.slice = 0u;
+    base.array_length = 1u;
+    base.sample_count = 1u;
+    base.format = NVMTL_G1_FMT_OTHER;
+    base.tiling = NVMTL_G1_TILING_TILED_64KB_Z_X;
+    base.tex_type = NVMTL_G1_TEX_2D;
+    base.last_owner = NVMTL_G1_OWNER_NATIVE;
+
+    CHECK((uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == 24u &&
+              (uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X,
+          "W18A-4 tiled-depth tiling enum carries GFX11 SW_64KB_Z_X (sw_mode 24)");
+
+    w16_tex_res tr;
+
+    /* D32F tiled depth plane: SW_MODE=24, TYPE=2D, WORD4=0, WORD5 PERF_MOD=4, format 22. */
+    nvmtl_g1_surface_desc dt = base;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 &&
+              tr.t[0] == (uint32_t)((dt.vmid_b_va >> 8) & 0xFFFFFFFFull) &&
+              ((tr.t[1] >> 20) & 0x1FFu) == 22u &&
+              ((tr.t[3] >> 20) & 0x1Fu) == 24u &&
+              ((tr.t[3] >> 28) & 0xFu) == 9u &&
+              tr.t[4] == 0u && tr.t[5] == 0x00400000u && tr.t[6] == 0u && tr.t[7] == 0u,
+          "W18A-4 D32F tiled depth T# encodes SW_MODE=24 with no linear pitch");
+
+    /* D16 tiled depth plane (256x128 elements -> 64 KiB). */
+    dt = base;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D16_UNORM, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 && ((tr.t[1] >> 20) & 0x1FFu) == 7u &&
+              ((tr.t[3] >> 20) & 0x1Fu) == 24u && tr.t[4] == 0u,
+          "W18A-4 D16 tiled depth T# encodes SW_MODE=24");
+
+    /* Non-tile-multiple 65x65 D32F still pads to the same 64 KiB Z_X tile. */
+    dt = base;
+    dt.width = 65u; dt.height = 65u;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 && ((tr.t[3] >> 20) & 0x1Fu) == 24u &&
+              ((tr.t[1] >> 20) & 0x1FFu) == 22u,
+          "W18A-4 65x65 D32F tiled depth T# encodes");
+
+    /* Other tiled formats stay fail-closed (only D32F/D16 are admitted on tiled tiling). */
+    dt = base;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA8_UNORM, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 tiled tiling with color format fails closed");
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_R32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 tiled tiling with R32F (same FORMAT code as D32F) fails closed");
+
+    /* OPTIMAL_TILED depth still fails closed on the explicit-format path. */
+    dt = base;
+    dt.tiling = NVMTL_G1_TILING_OPTIMAL_TILED;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 OPTIMAL_TILED D32F still fails closed");
+
+    /* Linear ex path forwards ex.tiling = ts->tiling and stays SW_MODE=0. */
+    dt = base;
+    dt.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+    dt.row_pitch_bytes = 256u;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 && ((tr.t[3] >> 20) & 0x1Fu) == 0u,
+          "W18A-4 linear ex path accepts LINEAR_BUFFER depth with SW_MODE=0");
+    dt.tiling = NVMTL_G1_TILING_LINEAR_IOSURFACE;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 && ((tr.t[3] >> 20) & 0x1Fu) == 0u,
+          "W18A-4 linear ex path accepts LINEAR_IOSURFACE depth with SW_MODE=0");
+
+    /* Tiled-depth T# metadata fail-closed at the runtime boundary. */
+    dt = base;
+    dt.vmid_b_va = 0xFFFF800000408000ull; /* 32 KiB aligned, not 64 KiB */
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 tiled depth VA not 64 KiB aligned fails closed");
+    dt = base; dt.alloc_bytes = 65535ull;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 undersized tiled depth backing fails closed");
+    dt = base; dt.mip_count = 2u;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 tiled depth mip chain fails closed");
+    dt = base; dt.array_length = 2u;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 tiled depth array fails closed");
+    dt = base; dt.sample_count = 4u;
+    w16_tex_encode_one(&dt, (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 tiled depth MSAA fails closed");
+
+    /* ov == 0 legacy path stays fail-closed for tiled depth (format OTHER unsupported). */
+    dt = base;
+    w16_tex_encode_one(&dt, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE,
+          "W18A-4 tiled depth without explicit format override fails closed");
+}
+
 static void test_wave16_nm2_interfaces_and_limits(void)
 {
     /* Compile-time / header invariants (limits + IB cap alignment). */
@@ -9278,6 +9390,7 @@ int main(void)
     test_wave17b_point_sprite_emit();
     test_wave17b_vdesc_conversion_encode();
     test_wave18a_two_draw_vfmt_aux_align();
+    test_wave18a_tiled_depth_tex_seam();
     test_wave17b_case_c_event_only_blit_rec();
     test_wave17b_live_dylib_fixes();
 

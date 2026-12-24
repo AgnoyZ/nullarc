@@ -1823,6 +1823,68 @@ static void test_wave18a_tiled_depth_tex_contract(void)
     CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, w) == NVMTL_G1_EXEC_OK &&
               ((w[3] >> 20) & 0x1Fu) == 0u,
           "W18A-3 linear-only ex still accepts LINEAR_BUFFER depth with SW_MODE=0");
+
+    /* Wave 18A-4 (Item 270): the sw-mode-carrying tiled-depth tiling enum stays fail-closed in the
+     * G1 planner/runtime (NVMTL_G1_FB_TILED_SURFACE) and in both linear-only T# entry points. */
+    CHECK((uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == 24u &&
+              (uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X,
+          "W18A-4 tiling enum carries GFX11 SW_64KB_Z_X (sw_mode 24)");
+    ex.tiling = (uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X;
+    memset(w, 0x5A, sizeof w);
+    const uint32_t w_sentinel[8] = { 0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au,
+                                     0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au };
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, w) == NVMTL_G1_EXEC_ERR_TEX_DESC &&
+              memcmp(w, w_sentinel, sizeof w) == 0,
+          "W18A-4 linear-only ex refuses TILED_64KB_Z_X depth, out untouched");
+    nvmtl_g1_surface_desc tiled_s = make_surface(8u, 64u, 64u, NVMTL_G1_FMT_BGRA8_UNORM,
+                                                 T_TEX_VA, T_TEX_VA_A, 0);
+    tiled_s.tiling = NVMTL_G1_TILING_TILED_64KB_Z_X;
+    tiled_s.row_pitch_bytes = 0u;
+    tiled_s.alloc_bytes = 65536ull;
+    CHECK(nvmtl_g1_exec_encode_tex_desc(&tiled_s, w) == NVMTL_G1_EXEC_ERR_TEX_DESC,
+          "W18A-4 legacy T# encoder refuses TILED_64KB_Z_X");
+
+    nvmtl_g1_gate_config gate;
+    nvmtl_g1_parse_gate_env("native_render_g1_harness", "native", NULL, NULL, 0, &gate);
+    nvmtl_g1_draw_desc dd;
+    memset(&dd, 0, sizeof dd);
+    dd.pipeline.archetype = NVMTL_G1_SHADER_TEXTURED_QUAD;
+    dd.pipeline.wave_size = 32u;
+    dd.pipeline.blend = NVMTL_G1_BLEND_OPAQUE;
+    dd.pipeline.color_write_mask = 0xFu;
+    dd.prim_type = NVMTL_G1_PRIM_TRIANGLE;
+    dd.vertex_or_index_count = 3u;
+    dd.instance_count = 1u;
+    dd.n_frag_textures = 1u;
+    dd.frag_textures[0] = tiled_s;
+    dd.n_frag_samplers = 1u;
+    dd.frag_samplers[0].min_filter = NVMTL_G1_FILTER_NEAREST;
+    dd.frag_samplers[0].mag_filter = NVMTL_G1_FILTER_NEAREST;
+    dd.frag_samplers[0].address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    dd.frag_samplers[0].address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    dd.frag_samplers[0].max_anisotropy = 1u;
+    nvmtl_g1_draw_verdict dv;
+    nvmtl_g1_classify_draw(&gate, &dd, &dv);
+    CHECK(!dv.eligible && (dv.fallback_mask & NVMTL_G1_FB_TILED_SURFACE) != 0u,
+          "W18A-4 G1 classifier keeps TILED_64KB_Z_X sampled texture fail-closed");
+
+    nvmtl_g1_render_pass_desc rp;
+    memset(&rp, 0, sizeof rp);
+    rp.color_attachment_count = 1u;
+    rp.render_target_width = 64u;
+    rp.render_target_height = 64u;
+    rp.render_target_array_length = 1u;
+    rp.color[0].surface = make_surface(7u, 64u, 64u, NVMTL_G1_FMT_BGRA8_UNORM,
+                                       T_RT_VA, T_RT_VA_A, 0);
+    rp.color[0].surface.tiling = NVMTL_G1_TILING_TILED_64KB_Z_X;
+    rp.color[0].surface.row_pitch_bytes = 0u;
+    rp.color[0].surface.alloc_bytes = 65536ull;
+    rp.color[0].load_action = NVMTL_G1_LOAD_CLEAR;
+    rp.color[0].store_action = NVMTL_G1_STORE_STORE;
+    nvmtl_g1_pass_verdict pv;
+    nvmtl_g1_classify_pass(&gate, &rp, &pv);
+    CHECK(!pv.eligible && (pv.fallback_mask & NVMTL_G1_FB_TILED_SURFACE) != 0u,
+          "W18A-4 G1 classifier keeps TILED_64KB_Z_X render target fail-closed");
 }
 
 int main(void)
