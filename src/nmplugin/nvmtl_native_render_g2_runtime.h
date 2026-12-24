@@ -70,6 +70,8 @@ extern "C" {
 #define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES    8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS    8u
+/* Wave 17 W17-NM2 (Item 269): total Set-0 T#/S# table slots (8 T# + 8 S# = 16 slots x 32B = 512B). */
+#define NVMTL_G2_RUNTIME_MAX_FRAG_SLOTS       (NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES + NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS)
 #define NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS     NVMTL_G2_MAX_VERTEX_ATTRS
 #define NVMTL_G2_RUNTIME_VIN_TABLE_BYTES      512u  /* 32 entries x 16 bytes ({u64 va; u32 stride; u32 offset}) */
 #define NVMTL_G2_RUNTIME_VBO_TABLE_BYTES      128u  /* 8 V# descriptors x 16 bytes */
@@ -189,7 +191,12 @@ extern "C" {
 
 /* Raw Metal MTLTextureType values used by the opt-in G2 depth/MSAA surface backing planner. */
 #define NVMTL_G2_MTL_TEX_TYPE_2D              2u
+#define NVMTL_G2_MTL_TEX_TYPE_2D_ARRAY        3u
 #define NVMTL_G2_MTL_TEX_TYPE_2D_MULTISAMPLE  4u
+/* Wave 17 integration (Item 269): bounded linear 2D-array VMID-B backing / sampled texture cap (layers). */
+#ifndef NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS
+#define NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS     8u
+#endif
 
 /* Maximum per-texture VMID-B backing bytes for opt-in G2 depth/MSAA surfaces (64 MiB). */
 #define NVMTL_G2_SURFACE_BACKING_MAX_BYTES    (64ull * 1024ull * 1024ull)
@@ -343,7 +350,11 @@ const char *nvmtl_g2_runtime_last_compile_error(void);
  * RGBA8Unorm_sRGB, BGRA8Unorm, BGRA8Unorm_sRGB, RGBA16Float, RGBA32Float) the planner returns an eligible
  * SW_LINEAR VMID-B plan: eligible=1, is_depth=0, has_stencil=0, align_bytes=256, sw_mode=0,
  * pitch_bytes=align(width*bpp, 256), primary_bytes=pitch_bytes*height, secondary_bytes=0, capped at 64 MiB.
- * 4x MSAA color (sample_count != 1), arrays, mip chains and 3D textures remain refused (returns 0). */
+ * Wave 17 integration (Item 269): for a 1-mip 1-sample linear 2D-array color texture
+ * (MTLTextureType2DArray, array_length 2..NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS) the planner returns an eligible
+ * SW_LINEAR VMID-B plan with pitch_bytes = align(width*bpp, 256), slice_stride_bytes = pitch_bytes*height
+ * (256B aligned), array_length = layers and primary_bytes = slice_stride_bytes*layers, capped at 64 MiB.
+ * Depth/stencil arrays, mip chains, MSAA and 3D textures remain refused (returns 0). */
 typedef struct {
     int      eligible;        /* 1 iff G2 native VMID-B backing should be allocated */
     int      is_depth;        /* 1 for D32F / split D32F_S8 depth/stencil, 0 for 1x linear color */
@@ -353,6 +364,8 @@ typedef struct {
     uint32_t pitch_bytes;     /* 256B-aligned linear row pitch for color; 0 for tiled DB */
     uint64_t primary_bytes;   /* Z plane or color plane size in bytes */
     uint64_t secondary_bytes; /* Separate S8 plane size in bytes (64 KiB aligned) for D32F_S8, else 0 */
+    uint32_t array_length;    /* 1 for 2D/depth; 2..8 for linear 2D-array color */
+    uint32_t slice_stride_bytes; /* pitch_bytes*height for 2D-array color; 0 for 2D/depth */
 } nvmtl_g2_surface_backing_plan;
 
 int nvmtl_g2_runtime_plan_surface_backing(uint32_t mtl_tex_type,
@@ -628,6 +641,16 @@ void nvmtl_g2_runtime_capture_set_frag_texture_ex(nvmtl_g2_runtime_capture *cap,
                                                   uint32_t gfx_tex_format);
 /* Map a raw MTLPixelFormat value to nvmtl_gfx11_tex_format (returns NVMTL_GFX11_TEX_FMT_INVALID if unsupported). */
 nvmtl_gfx11_tex_format nvmtl_g2_runtime_tex_format_from_mtl(uint32_t mtl_pixel_format);
+/* Wave 17 integration (Item 269): validate an explicit slice_stride_bytes supplied for a 2D-array sampled
+ * texture against the canonical linear pitch * height that the GFX11 2D-array T# encoder derives. A zero
+ * stride means "derive" and is always accepted; a non-array texture ignores the field. */
+static inline int nvmtl_g2_tex_slice_stride_ok(uint32_t array_length, uint32_t row_pitch_bytes,
+                                               uint32_t height, uint64_t slice_stride_bytes)
+{
+    if (array_length <= 1u) return 1;
+    if (slice_stride_bytes == 0ull) return 1;
+    return slice_stride_bytes == (uint64_t)row_pitch_bytes * (uint64_t)height;
+}
 void nvmtl_g2_runtime_capture_set_frag_sampler(nvmtl_g2_runtime_capture *cap,
                                                uint32_t slot,
                                                const nvmtl_g1_sampler_desc *samp);
@@ -657,6 +680,97 @@ void nvmtl_g2_runtime_capture_end(nvmtl_g2_runtime_capture *cap);
 
 int nvmtl_g2_runtime_capture_has_draws(const nvmtl_g2_runtime_capture *cap);
 uint64_t nvmtl_g2_runtime_capture_ineligible_mask(const nvmtl_g2_runtime_capture *cap);
+
+/* ---- Wave 17 W17-NM2 (Item 269): Additive Per-Attempt Capture Diagnostics --------------------------------------
+ * I-CAP frozen contract: nvmtl_g2_runtime_capture_ineligible_mask() and nvmtl_g2_runtime_last_fail_mask()
+ * keep their exact signatures and refusal masks. Every capture-level ineligible_mask latch additionally
+ * records a compact structured sub-reason bit in a separate uint64_t on the capture. With
+ * NVMTL_RENDER_G2_LOG=1 each latch emits a single structured line and the encode refusal at the capture
+ * mask check appends the sub-reason names; with the log unset/0 nothing is emitted. */
+#define NVMTL_G2_CAP_DIAG_BIT_CUSTOM_SAMPLE_POS         0u
+#define NVMTL_G2_CAP_DIAG_BIT_RT_ARRAY                  1u
+#define NVMTL_G2_CAP_DIAG_BIT_VISIBILITY_BUF            2u
+#define NVMTL_G2_CAP_DIAG_BIT_COUNTER_BUF               3u
+#define NVMTL_G2_CAP_DIAG_BIT_PRIOR_RADV_ENCODER        4u
+#define NVMTL_G2_CAP_DIAG_BIT_RT_DIM_OVERFLOW           5u
+#define NVMTL_G2_CAP_DIAG_BIT_MRT_OVERFLOW              6u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_TILING          7u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_STATE           8u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_VMIDB           9u
+#define NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_LEASE          10u
+#define NVMTL_G2_CAP_DIAG_BIT_PIPELINE_NULL            11u
+#define NVMTL_G2_CAP_DIAG_BIT_TESS_FBFETCH_STORAGE     12u
+#define NVMTL_G2_CAP_DIAG_BIT_SAMPLE_COUNT             13u
+#define NVMTL_G2_CAP_DIAG_BIT_PIPELINE_FC_MALFORMED    14u
+#define NVMTL_G2_CAP_DIAG_BIT_PIPELINE_OVERFLOW        15u
+#define NVMTL_G2_CAP_DIAG_BIT_DEPTH_BIAS               16u
+#define NVMTL_G2_CAP_DIAG_BIT_BLEND_COLOR_NONFINITE    17u
+#define NVMTL_G2_CAP_DIAG_BIT_VBUF_SLOT_OOB            18u
+#define NVMTL_G2_CAP_DIAG_BIT_FBUF_SLOT_OOB            19u
+#define NVMTL_G2_CAP_DIAG_BIT_FRAG_TEX_SLOT_OOB        20u
+#define NVMTL_G2_CAP_DIAG_BIT_FRAG_SAMP_SLOT_OOB       21u
+#define NVMTL_G2_CAP_DIAG_BIT_SAMPLER_COMPARE_RANGE    22u
+#define NVMTL_G2_CAP_DIAG_BIT_COLOR_STORE_ACTION       23u
+#define NVMTL_G2_CAP_DIAG_BIT_DEPTH_STORE_RESOLVE      24u
+#define NVMTL_G2_CAP_DIAG_BIT_STENCIL_STORE_RESOLVE    25u
+#define NVMTL_G2_CAP_DIAG_BIT_NON2D_OR_MIP_TEX         26u
+#define NVMTL_G2_CAP_DIAG_BIT_SUBRESOURCE_STATE        27u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_NULL                28u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_OVERFLOW            29u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_PIPELINE_MISSING    30u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_INDIRECT_TESS       31u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_PRIM_TYPE           32u
+#define NVMTL_G2_CAP_DIAG_BIT_DRAW_INDEX_TYPE          33u
+#define NVMTL_G2_CAP_DIAG_BIT_POISON_OVERFLOW          34u
+#define NVMTL_G2_CAP_DIAG_BIT_NATIVE_BUF_OVERFLOW      35u
+#define NVMTL_G2_CAP_DIAG_BIT_OTHER                    36u
+#define NVMTL_G2_CAP_DIAG_COUNT                        37u
+
+#define NVMTL_G2_CAP_DIAG_CUSTOM_SAMPLE_POS         (1ull << NVMTL_G2_CAP_DIAG_BIT_CUSTOM_SAMPLE_POS)
+#define NVMTL_G2_CAP_DIAG_RT_ARRAY                  (1ull << NVMTL_G2_CAP_DIAG_BIT_RT_ARRAY)
+#define NVMTL_G2_CAP_DIAG_VISIBILITY_BUF            (1ull << NVMTL_G2_CAP_DIAG_BIT_VISIBILITY_BUF)
+#define NVMTL_G2_CAP_DIAG_COUNTER_BUF               (1ull << NVMTL_G2_CAP_DIAG_BIT_COUNTER_BUF)
+#define NVMTL_G2_CAP_DIAG_PRIOR_RADV_ENCODER        (1ull << NVMTL_G2_CAP_DIAG_BIT_PRIOR_RADV_ENCODER)
+#define NVMTL_G2_CAP_DIAG_RT_DIM_OVERFLOW           (1ull << NVMTL_G2_CAP_DIAG_BIT_RT_DIM_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_MRT_OVERFLOW              (1ull << NVMTL_G2_CAP_DIAG_BIT_MRT_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_TILING          (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_TILING)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_STATE           (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_STATE)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_VMIDB           (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_VMIDB)
+#define NVMTL_G2_CAP_DIAG_IOSURFACE_LEASE           (1ull << NVMTL_G2_CAP_DIAG_BIT_IOSURFACE_LEASE)
+#define NVMTL_G2_CAP_DIAG_PIPELINE_NULL             (1ull << NVMTL_G2_CAP_DIAG_BIT_PIPELINE_NULL)
+#define NVMTL_G2_CAP_DIAG_TESS_FBFETCH_STORAGE      (1ull << NVMTL_G2_CAP_DIAG_BIT_TESS_FBFETCH_STORAGE)
+#define NVMTL_G2_CAP_DIAG_SAMPLE_COUNT              (1ull << NVMTL_G2_CAP_DIAG_BIT_SAMPLE_COUNT)
+#define NVMTL_G2_CAP_DIAG_PIPELINE_FC_MALFORMED     (1ull << NVMTL_G2_CAP_DIAG_BIT_PIPELINE_FC_MALFORMED)
+#define NVMTL_G2_CAP_DIAG_PIPELINE_OVERFLOW         (1ull << NVMTL_G2_CAP_DIAG_BIT_PIPELINE_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_DEPTH_BIAS                (1ull << NVMTL_G2_CAP_DIAG_BIT_DEPTH_BIAS)
+#define NVMTL_G2_CAP_DIAG_BLEND_COLOR_NONFINITE     (1ull << NVMTL_G2_CAP_DIAG_BIT_BLEND_COLOR_NONFINITE)
+#define NVMTL_G2_CAP_DIAG_VBUF_SLOT_OOB             (1ull << NVMTL_G2_CAP_DIAG_BIT_VBUF_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_FBUF_SLOT_OOB             (1ull << NVMTL_G2_CAP_DIAG_BIT_FBUF_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_FRAG_TEX_SLOT_OOB         (1ull << NVMTL_G2_CAP_DIAG_BIT_FRAG_TEX_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_FRAG_SAMP_SLOT_OOB        (1ull << NVMTL_G2_CAP_DIAG_BIT_FRAG_SAMP_SLOT_OOB)
+#define NVMTL_G2_CAP_DIAG_SAMPLER_COMPARE_RANGE     (1ull << NVMTL_G2_CAP_DIAG_BIT_SAMPLER_COMPARE_RANGE)
+#define NVMTL_G2_CAP_DIAG_COLOR_STORE_ACTION        (1ull << NVMTL_G2_CAP_DIAG_BIT_COLOR_STORE_ACTION)
+#define NVMTL_G2_CAP_DIAG_DEPTH_STORE_RESOLVE       (1ull << NVMTL_G2_CAP_DIAG_BIT_DEPTH_STORE_RESOLVE)
+#define NVMTL_G2_CAP_DIAG_STENCIL_STORE_RESOLVE     (1ull << NVMTL_G2_CAP_DIAG_BIT_STENCIL_STORE_RESOLVE)
+#define NVMTL_G2_CAP_DIAG_NON2D_OR_MIP_TEX          (1ull << NVMTL_G2_CAP_DIAG_BIT_NON2D_OR_MIP_TEX)
+#define NVMTL_G2_CAP_DIAG_SUBRESOURCE_STATE         (1ull << NVMTL_G2_CAP_DIAG_BIT_SUBRESOURCE_STATE)
+#define NVMTL_G2_CAP_DIAG_DRAW_NULL                 (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_NULL)
+#define NVMTL_G2_CAP_DIAG_DRAW_OVERFLOW             (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_DRAW_PIPELINE_MISSING     (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_PIPELINE_MISSING)
+#define NVMTL_G2_CAP_DIAG_DRAW_INDIRECT_TESS        (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_INDIRECT_TESS)
+#define NVMTL_G2_CAP_DIAG_DRAW_PRIM_TYPE            (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_PRIM_TYPE)
+#define NVMTL_G2_CAP_DIAG_DRAW_INDEX_TYPE           (1ull << NVMTL_G2_CAP_DIAG_BIT_DRAW_INDEX_TYPE)
+#define NVMTL_G2_CAP_DIAG_POISON_OVERFLOW           (1ull << NVMTL_G2_CAP_DIAG_BIT_POISON_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_NATIVE_BUF_OVERFLOW       (1ull << NVMTL_G2_CAP_DIAG_BIT_NATIVE_BUF_OVERFLOW)
+#define NVMTL_G2_CAP_DIAG_OTHER                     (1ull << NVMTL_G2_CAP_DIAG_BIT_OTHER)
+
+/* Structured sub-reason bitmask recorded on the capture (0 when no latch fired or none classified). */
+uint64_t nvmtl_g2_runtime_capture_diag_reasons(const nvmtl_g2_runtime_capture *cap);
+/* Static lowercase name for a diag bit index (0..NVMTL_G2_CAP_DIAG_COUNT-1), or "unknown". */
+const char *nvmtl_g2_runtime_capture_diag_name(uint32_t bit_index);
+/* Format "sub=0x%llx [name,name,...]" into buf (always NUL-terminated). Returns bytes written. */
+size_t nvmtl_g2_runtime_capture_format_diag(const nvmtl_g2_runtime_capture *cap,
+                                            char *buf, size_t buf_len);
 /* Wave 10 W10-NM1: nonzero when the captured pass needs the aux vertex-input/V# staging slot. */
 size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture *cap);
 uint32_t nvmtl_g2_runtime_capture_native_buf_count(const nvmtl_g2_runtime_capture *cap);

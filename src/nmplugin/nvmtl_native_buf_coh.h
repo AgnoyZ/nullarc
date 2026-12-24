@@ -83,6 +83,7 @@ typedef struct nvmtl_buf_coh {
     uint64_t sync_in_copies;    /* A -> B copies requested (RADV -> native boundary) */
     uint64_t sync_out_copies;   /* B -> A copies requested (native -> RADV boundary) */
     uint64_t copies_skipped;    /* boundaries that needed no copy because both copies were clean */
+    uint64_t overwrite_recoveries; /* Wave 17 W17-NM1: overwrite-aware desync recoveries committed */
 } nvmtl_buf_coh;
 
 /* P3 extended buffer eligibility predicate (Item 197 / P10-1):

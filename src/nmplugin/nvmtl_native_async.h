@@ -394,6 +394,39 @@ nvmtl_pm4_status nvmtl_native_async_submit_raw_ib_ip(nvmtl_native_async *rt,
                                                      nvmtl_pm4_ip_type ip,
                                                      uint64_t *out_seqno);
 
+/* Wave 17 W17-NM1 (Item 269): atomically enqueue two raw pre-encoded IBs on the shared ring in strict FIFO
+ * order (used for the mixed Render G2 (IP_GFX) -> native MEC blit (IP_COMPUTE) CB split). Both IBs, their
+ * poison tables and both ring slots are validated/reserved under the runtime lock BEFORE either is submitted
+ * to hardware: on any refusal nothing is submitted, no slot is consumed, and no callback runs. The second
+ * slot is deferred until `chain_event` reaches `chain_value`; the caller signals that internal event from the
+ * first slot's retirement callback (retirement thread), so the blit can never run before the render retires.
+ * `chain_event` must be a live event below `chain_value` at enqueue time. */
+nvmtl_pm4_status nvmtl_native_async_submit_raw_ib_chain(nvmtl_native_async *rt,
+                                                        const uint32_t *ib_first, size_t dwords_first,
+                                                        const uint64_t *poison_va_first,
+                                                        const uint64_t *poison_size_first,
+                                                        uint32_t n_poison_first,
+                                                        nvmtl_pm4_ip_type ip_first,
+                                                        nvmtl_native_event *wait_event_first,
+                                                        uint64_t wait_value_first,
+                                                        nvmtl_native_event *signal_event_first,
+                                                        uint64_t signal_value_first,
+                                                        nvmtl_native_async_complete_fn on_complete_first,
+                                                        void *user_first,
+                                                        const uint32_t *ib_second, size_t dwords_second,
+                                                        const uint64_t *poison_va_second,
+                                                        const uint64_t *poison_size_second,
+                                                        uint32_t n_poison_second,
+                                                        nvmtl_pm4_ip_type ip_second,
+                                                        nvmtl_native_event *chain_event,
+                                                        uint64_t chain_value,
+                                                        nvmtl_native_event *signal_event_second,
+                                                        uint64_t signal_value_second,
+                                                        nvmtl_native_async_complete_fn on_complete_second,
+                                                        void *user_second,
+                                                        uint64_t *out_seqno_first,
+                                                        uint64_t *out_seqno_second);
+
 /* Non-blocking: submit any deferred slots whose wait is satisfied and retire whatever has completed with a
  * zero-timeout WAITSEQ query. Writes the number retired this call to *out_completed (optional). Returns the
  * number retired, or -1 on a bad argument. */

@@ -31,7 +31,10 @@ BASELINES = {
     # while the default-on multi-pass bridge is armed), multi-pass capture ownership transfer, encoder-count
     # guard and whole-CB refusal telemetry in NVMTLObjects.m; the refresh patch context (lines 604/1490,
     # host-backed surface-out) still applies cleanly with zero drift.
-    Path("src/nmplugin/NVMTLObjects.m"): "9ff9b6f563dd2033d0d159cdf6f447ae5ed29acc39ce61372d60743c1f983012",
+    # Re-pinned for Wave 17 integration (Item 269): compare sampler forwarding, explicit-format T# +
+    # 2D-array opt-in admission, linear 2D-array slice_stride and replaceRegion _g2NativeBuf CPU upload
+    # in NVMTLObjects.m; the refresh patch context still applies cleanly with zero drift.
+    Path("src/nmplugin/NVMTLObjects.m"): "4a113ed687bfb1226463c4d70b361b372a0d07e8c2cd6455a601e1334235cba9",
 }
 
 

@@ -2949,6 +2949,67 @@ test-wave16-nm3:
 	python3 -B tests/test_wave16_nm3_probes.py
 	@echo "test-wave16-nm3: OK (real-app opt-in telemetry, 13-bucket histogram, mixed-CB exact masks, coherency, offline probes gpu_calls=0)"
 
+# ---- Wave 17 W17-NM1 (Item 269): mixed Render G2 -> MEC blit chain, color backing align, coherency recovery ----
+$(TEST_BIN_DIR)/test_wave17_nm1_core: tests/test_wave17_nm1_core.c \
+        src/nmplugin/nvmtl_native_driver.h src/nmplugin/nvmtl_native_buf_coh.h \
+        src/nmplugin/nvmtl_pm4_gfx11_blit.h src/nmplugin/nvmtl_pm4_gfx11_blit.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_pm4_gfx11_blit.c src/nmplugin/nvmtl_pm4_compute.c -lm -o $@
+
+$(TEST_BIN_DIR)/test_wave17_nm1_async_chain: tests/test_wave17_nm1_async_chain.c \
+        src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_async.c src/nmplugin/nvmtl_pm4_compute.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c src/nmplugin/nvmtl_native_runtime.c -lpthread -lm -o $@
+
+.PHONY: test-wave17-nm1
+test-wave17-nm1: $(TEST_BIN_DIR)/test_wave17_nm1_core $(TEST_BIN_DIR)/test_wave17_nm1_async_chain
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave17_nm1_core
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave17_nm1_async_chain
+	python3 -B tests/test_wave17_nm1_wiring.py
+	python3 -B tests/test_wave17_nm1_probes.py
+	@echo "test-wave17-nm1: OK (I-ALIGN allocator, mixed Render->Blit whole-CB chain, overwrite-aware coherency recovery, real-app probes gpu_calls=0)"
+
+# ---- Wave 17 W17-NM2 (Item 269): 8 fragment T#/S# coverage, additive capture diagnostics & 10-scene probe ----
+$(TEST_BIN_DIR)/test_wave17_nm2_g2_coverage: tests/test_wave17_nm2_g2_coverage.c \
+        src/nmplugin/nvmtl_native_render_g2_runtime.c src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.c src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.c src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.c src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.c src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_async.c \
+        src/nmplugin/nvmtl_native_runtime.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_async.c \
+	    src/nmplugin/nvmtl_native_runtime.c -lm -o $@
+
+.PHONY: test-wave17-nm2
+test-wave17-nm2: $(TEST_BIN_DIR)/test_wave17_nm2_g2_coverage
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave17_nm2_g2_coverage
+	python3 -B tests/test_wave17_nm2_g2_coverage.py
+	@echo "test-wave17-nm2: OK (8+8 fragment T#/S#, 512B Set-0 table, additive capture diagnostics, 10-scene coverage probe gpu_calls=0)"
+
+# ---- Wave 17 integration (Item 269): cross-track wiring (compare sampler, explicit-format T#, 2D-array, replaceRegion) ----
+.PHONY: test-wave17-integration check-wave17
+test-wave17-integration:
+	python3 -B tests/test_wave17_integration_wiring.py
+	@echo "test-wave17-integration: OK (compare sampler forwarding, explicit-format T# + 2D-array opt-in admission/default fail-closed, 8-texture loop, replaceRegion _g2NativeBuf upload)"
+
+check-wave17: test-wave17-nm1 test-wave17-nm2 test-wave17-integration
+	@echo "check-wave17: OK (Wave 17 NM1 + NM2 + integration cross-track wiring; strictly offline)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \

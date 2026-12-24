@@ -673,6 +673,41 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave17-nm1-mixed-cb-coherency-blit",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-wave17-nm1"),
+            description=(
+                "Wave 17 W17-NM1 (Item 269): I-ALIGN color surface allocator, _g2NativeBuf linear blit, "
+                "mixed Render G2 -> MEC blit whole-CB chain with internal-event ordering, overwrite-aware "
+                "coherency recovery & real-app probes (offline gpu_calls=0)"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="wave17-nm2-g2-coverage-matrix",
+            group="native-metal",
+            extra_groups=("render",),
+            command=("make", "-j1", "test-wave17-nm2"),
+            description=(
+                "Wave 17 W17-NM2 (Item 269): 8 fragment T# + 8 S# (512B Set-0 table), additive capture "
+                "diagnostics (NVMTL_RENDER_G2_LOG=1), exact depth/color dims logging & 10-scene coverage probe"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="wave17-integration-cross-track",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-wave17-integration"),
+            description=(
+                "Wave 17 integration (Item 269): compare sampler forwarding, explicit-format T# + "
+                "2D-array opt-in admission/default fail-closed, 8-texture capture loop & replaceRegion "
+                "_g2NativeBuf CPU upload"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

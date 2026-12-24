@@ -255,6 +255,110 @@ static void test_realapp_mixed_sequence(void)
     CHECK(nvmtl_g2_coh_native_usable(&c, fail_closed) == 0);
 }
 
+static void test_overwrite_aware_recovery(void)
+{
+    /* Wave 17 W17-NM1: a desynced G2 plane (VMID-B-only, no RADV alias) may recover natively ONLY when
+     * the capture uses it purely as a full-overwrite attachment, no RADV ref is in flight, and the native
+     * clear/overwrite actually executes. Load and sampled uses stay strictly fail-closed. */
+    nvmtl_buf_coh c;
+    nvmtl_coh_init(&c);
+    int fail_closed = 0;
+
+    /* Latch sticky desync through a RADV boundary on a VMID-B-only plane. */
+    CHECK(nvmtl_g2_coh_radv_before(&c, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(nvmtl_g2_coh_radv_after(&c, 1, 0, &fail_closed) == NVMTL_G2_COH_FAIL_CLOSED);
+    CHECK(fail_closed == 1 && c.in_flight_radv_refs == 0u);
+    CHECK(nvmtl_g2_coh_native_usable(&c, fail_closed) == 0);
+
+    /* Clear recovers when in_flight_radv_refs == 0. The latch stays set until the overwrite commits. */
+    CHECK(nvmtl_g2_coh_overwrite_recoverable(&c, fail_closed) == 1);
+    nvmtl_g2_coh_overwrite_acquire(&c);
+    CHECK(c.in_flight_native_refs == 1u);
+    CHECK(c.overwrite_recoveries == 1ull);
+    CHECK(fail_closed == 1 && nvmtl_g2_coh_native_usable(&c, fail_closed) == 0);
+    nvmtl_g2_coh_overwrite_committed(&c, &fail_closed);
+    CHECK(fail_closed == 0 && c.state == NVMTL_COH_NATIVE);
+    CHECK(nvmtl_g2_coh_native_usable(&c, fail_closed) == 1);
+    (void)nvmtl_coh_native_release(&c, 1);
+    CHECK(c.in_flight_native_refs == 0u && fail_closed == 0);
+
+    /* Plane usage classification: Clear and DontCare+Store are full overwrite; Load/sampled stay unsafe. */
+    CHECK(nvmtl_g2_plane_action_is_full_overwrite(NVMTL_G2_PLANE_LOAD_CLEAR, NVMTL_G2_PLANE_STORE_DONT_CARE) == 1);
+    CHECK(nvmtl_g2_plane_action_is_full_overwrite(NVMTL_G2_PLANE_LOAD_CLEAR, NVMTL_G2_PLANE_STORE_STORE) == 1);
+    CHECK(nvmtl_g2_plane_action_is_full_overwrite(NVMTL_G2_PLANE_LOAD_DONT_CARE, NVMTL_G2_PLANE_STORE_STORE) == 1);
+    CHECK(nvmtl_g2_plane_action_is_full_overwrite(NVMTL_G2_PLANE_LOAD_DONT_CARE, NVMTL_G2_PLANE_STORE_DONT_CARE) == 0);
+    CHECK(nvmtl_g2_plane_action_is_full_overwrite(NVMTL_G2_PLANE_LOAD_LOAD, NVMTL_G2_PLANE_STORE_STORE) == 0);
+
+    nvmtl_g2_plane_usage_rec recs[NVMTL_G2_PLANE_MAX_RECS];
+    memset(recs, 0, sizeof recs);
+    uint32_t n = 0u;
+    int plane_clear = 0, plane_load = 0, plane_sampled = 0, plane_other = 0;
+    nvmtl_g2_plane_note(recs, &n, &plane_clear, NVMTL_G2_PLANE_F_OVERWRITE);
+    nvmtl_g2_plane_note(recs, &n, &plane_load, NVMTL_G2_PLANE_F_UNSAFE);
+    nvmtl_g2_plane_note(recs, &n, &plane_sampled, NVMTL_G2_PLANE_F_OVERWRITE);
+    nvmtl_g2_plane_note(recs, &n, &plane_sampled, NVMTL_G2_PLANE_F_UNSAFE);
+    nvmtl_g2_plane_note(recs, &n, &plane_other, NVMTL_G2_PLANE_F_OVERWRITE);
+    nvmtl_g2_plane_note(recs, &n, &plane_other, NVMTL_G2_PLANE_F_UNSAFE);
+    CHECK(n == 4u);
+    CHECK(nvmtl_g2_plane_overwrite_ok(recs, n, &plane_clear) == 1);
+    CHECK(nvmtl_g2_plane_overwrite_ok(recs, n, &plane_load) == 0);    /* Load stays fail-closed */
+    CHECK(nvmtl_g2_plane_overwrite_ok(recs, n, &plane_sampled) == 0); /* sampled stays fail-closed */
+    CHECK(nvmtl_g2_plane_overwrite_ok(recs, n, &plane_other) == 0);   /* mixed overwrite+read fails closed */
+    int unknown_plane = 0;
+    CHECK(nvmtl_g2_plane_overwrite_ok(recs, n, &unknown_plane) == 0);
+
+    /* in_flight_radv_refs > 0 blocks overwrite recovery. */
+    nvmtl_coh_init(&c);
+    fail_closed = 0;
+    CHECK(nvmtl_g2_coh_radv_before(&c, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(c.in_flight_radv_refs == 1u);
+    /* Even with fail_closed latched from a prior boundary, an in-flight RADV ref refuses recovery. */
+    c.state = NVMTL_COH_RADV;
+    fail_closed = 1;
+    CHECK(nvmtl_g2_coh_overwrite_recoverable(&c, fail_closed) == 0);
+    CHECK(nvmtl_g2_coh_native_acquire(&c, 0, &fail_closed) == NVMTL_G2_COH_WAIT_RADV_REFS);
+    (void)nvmtl_g2_coh_radv_after(&c, 0, 0, &fail_closed);
+    CHECK(c.in_flight_radv_refs == 0u);
+    CHECK(nvmtl_g2_coh_overwrite_recoverable(&c, fail_closed) == 1);
+
+    /* A clear (non-desynced) plane is not a "recovery": overwrite_recoverable requires the desync latch. */
+    nvmtl_coh_init(&c);
+    fail_closed = 0;
+    CHECK(nvmtl_g2_coh_overwrite_recoverable(&c, fail_closed) == 0);
+
+    /* LoadActionLoad stays fail-closed on a desynced plane: no overwrite action -> native acquire refuses. */
+    nvmtl_coh_init(&c);
+    fail_closed = 0;
+    CHECK(nvmtl_g2_coh_radv_before(&c, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(nvmtl_g2_coh_radv_after(&c, 1, 0, &fail_closed) == NVMTL_G2_COH_FAIL_CLOSED);
+    CHECK(fail_closed == 1);
+    nvmtl_g2_plane_usage_rec load_only[NVMTL_G2_PLANE_MAX_RECS];
+    uint32_t ln = 0u;
+    int load_plane = 0;
+    nvmtl_g2_plane_note(load_only, &ln, &load_plane, NVMTL_G2_PLANE_F_UNSAFE);
+    CHECK(nvmtl_g2_plane_overwrite_ok(load_only, ln, &load_plane) == 0);
+    CHECK(nvmtl_g2_coh_native_acquire(&c, 0, &fail_closed) == NVMTL_G2_COH_FAIL_CLOSED);
+    CHECK(nvmtl_g2_coh_native_usable(&c, fail_closed) == 0);
+    (void)nvmtl_coh_native_release(&c, 0);
+
+    /* Plane table overflow fails closed for every plane. */
+    nvmtl_g2_plane_usage_rec full[NVMTL_G2_PLANE_MAX_RECS];
+    memset(full, 0, sizeof full);
+    static uint32_t dummies[NVMTL_G2_PLANE_MAX_RECS + 1];
+    memset(dummies, 0, sizeof dummies);
+    uint32_t fn = 0u;
+    for (uint32_t i = 0u; i < NVMTL_G2_PLANE_MAX_RECS; i++)
+        nvmtl_g2_plane_note(full, &fn, &dummies[i], NVMTL_G2_PLANE_F_OVERWRITE);
+    CHECK(fn == NVMTL_G2_PLANE_MAX_RECS);
+    int overflow_plane = 0;
+    nvmtl_g2_plane_note(full, &fn, &overflow_plane, NVMTL_G2_PLANE_F_OVERWRITE);
+    CHECK(fn == NVMTL_G2_PLANE_MAX_RECS);
+    CHECK(nvmtl_g2_plane_overwrite_ok(full, fn, &overflow_plane) == 0);
+    /* Every existing entry was marked unsafe by the overflow: none is recoverable. */
+    for (uint32_t i = 0u; i < NVMTL_G2_PLANE_MAX_RECS; i++)
+        CHECK(nvmtl_g2_plane_overwrite_ok(full, fn, &dummies[i]) == 0);
+}
+
 static void test_auto_demotion_latch(void)
 {
     /* G2 transport failures flow into nvmtl_vk_note_native_transport_failure() ->
@@ -289,6 +393,7 @@ int main(void)
     test_capture_guards();
     test_cb_fallback_classifier();
     test_realapp_mixed_sequence();
+    test_overwrite_aware_recovery();
     test_auto_demotion_latch();
     printf("test_wave16_nm3_coherency: %d passed, %d failed (assertions=%d)\n",
            g_checks - g_failures, g_failures, g_checks);
