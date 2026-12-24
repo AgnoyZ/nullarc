@@ -241,6 +241,10 @@ size_t nvmtl_g1_runtime_format_stats(const nvmtl_g1_runtime_stats *st, char *buf
 #define NVMTL_G1_MAX_TEX_SLOTS            32u
 #define NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D 0u
 #define NVMTL_G1_TEX_SLOT_KIND_SAMPLER    1u
+/* Wave 17B (Item 269): GFX_TEX_EXT / linear T# opt-in kinds (mirror NVMTL_AIR_NIR_TEX_KIND_* values).
+ * Admitted by the G2 compile/encode validators only when the loader's explicit opt-in token is active. */
+#define NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY 2u
+#define NVMTL_G1_TEX_SLOT_KIND_DEPTH_2D         5u
 
 typedef struct {
     uint32_t kind;        /* NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D or _SAMPLER */
@@ -282,6 +286,7 @@ typedef struct {
     uint32_t n_buffers;
     uint32_t n_scalars;
     uint32_t n_arg_slots;
+    uint32_t has_base_instance_slot; /* Wave 17B: compiled result declares a base_instance USER_DATA slot */
     /* Wave 15B (Item 264): binding map parsed from real !air.vertex / !air.fragment metadata. has_binding_map == 0
      * for injectable test-hook synthetic shaders, which keep the legacy dense identity slot mapping. */
     uint32_t has_binding_map;

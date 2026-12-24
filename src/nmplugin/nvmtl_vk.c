@@ -12656,6 +12656,15 @@ static int nvmtl_render_io_alloc_scratch(void *ctx, uint32_t bytes_per_wave, uin
     return 0;
 }
 
+/* Wave 17B (Item 269): read-only host mapping of a VMID-B native buffer for vertex-format conversion
+ * staging (the encode path copies converted records into the aux slot; it never mutates the source VBO,
+ * so coherency state is untouched). */
+static void *nvmtl_render_io_native_buf_host(void *ctx, void *native_buf)
+{
+    (void)ctx;
+    return native_buf ? nvmtl_vk_native_buf_host(native_buf) : NULL;
+}
+
 static int nvmtl_render_io_submit_ib(void *ctx, const uint32_t *ib, uint32_t dwords,
                                      const uint64_t *poison_va, const uint64_t *poison_size, uint32_t n_poison,
                                      uint64_t *out_seqno)
@@ -13140,6 +13149,7 @@ static int nvmtl_g2_commit_ex_locked(nvmtl_g2_runtime_capture *cap,
     io.alloc_scratch = nvmtl_render_io_alloc_scratch;
     io.submit_ib = nvmtl_render_io_submit_ib;
     io.fill_native = nvmtl_render_io_fill_native;
+    io.native_buf_host = nvmtl_render_io_native_buf_host;
     io.ctx = &ioctx;
     io.attr_ring_va = attr_va;
     io.attr_ring_bytes = attr_bytes;

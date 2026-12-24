@@ -145,6 +145,33 @@ extern "C" {
 /* SPI_PS_INPUT_CNTL_0..15 (amdgfxregs.h:11839) */
 #define NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0     0x00028644u
 
+/* SPI_INTERP_CONTROL_0 (R_0286D4, amdgfxregs.h:12363) point-sprite coordinate source.
+ * Wave 17B (Item 269): Metal [[point_coord]] is top-left origin with 0 at the top, so PNT_SPRITE_ENA with
+ * OVRD=(S,T,0,1) and TOP_1=0 (matches RADV radv_queue.c: "top to bottom - 1.0 at bottom"). */
+#define NVMTL_G2_R_0286D4_SPI_INTERP_CONTROL_0    0x000286D4u
+#define NVMTL_G2_S_0286D4_FLAT_SHADE_ENA(x)       (((uint32_t)(x) & 0x1u) << 0)
+#define NVMTL_G2_S_0286D4_PNT_SPRITE_ENA(x)       (((uint32_t)(x) & 0x1u) << 1)
+#define NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_X(x)    (((uint32_t)(x) & 0x7u) << 2)
+#define NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_Y(x)    (((uint32_t)(x) & 0x7u) << 5)
+#define NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_Z(x)    (((uint32_t)(x) & 0x7u) << 8)
+#define NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_W(x)    (((uint32_t)(x) & 0x7u) << 11)
+#define NVMTL_G2_S_0286D4_PNT_SPRITE_TOP_1(x)     (((uint32_t)(x) & 0x1u) << 14)
+#define NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_0    0u
+#define NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_1    1u
+#define NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_S    2u
+#define NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_T    3u
+#define NVMTL_G2_SPI_INTERP_CONTROL_0_POINT_SPRITE \
+    (NVMTL_G2_S_0286D4_FLAT_SHADE_ENA(1u) | NVMTL_G2_S_0286D4_PNT_SPRITE_ENA(1u) | \
+     NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_X(NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_S) | \
+     NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_Y(NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_T) | \
+     NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_Z(NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_0) | \
+     NVMTL_G2_S_0286D4_PNT_SPRITE_OVRD_W(NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_1) | \
+     NVMTL_G2_S_0286D4_PNT_SPRITE_TOP_1(0u))
+/* PA_SU_POINT_SIZE / PA_SU_POINT_MINMAX fallback window (8px), matching the G0/G1 emitters. With
+ * PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE hardware uses the VS PSIZE export ([[point_size]]) instead. */
+#define NVMTL_G2_PA_SU_POINT_SIZE_DEFAULT        (8u | (8u << 16))
+#define NVMTL_G2_PA_SU_POINT_MINMAX_DEFAULT      (0xFFFFu << 16)
+
 /* GFX11 SPI_PS_INPUT_ENA / SPI_PS_INPUT_ADDR hardware invariants (radv_compute_spi_ps_input):
  *   1. At least one of PERSP_x (0..3), LINEAR_x (4..6), or LINE_STIPPLE_TEX_ENA (7) must be set.
  *   2. POS_W_FLOAT_ENA (bit 11) requires at least one PERSP_x bit (0..3). */
@@ -801,6 +828,7 @@ typedef struct {
     uint32_t                rsrc3;              /* SPI_SHADER_PGM_RSRC3_GS */
     uint32_t                rsrc4;              /* SPI_SHADER_PGM_RSRC4_GS */
     uint32_t                vs_param_exports;   /* 0..32 varyings exported to attribute ring */
+    uint32_t                pa_cl_vs_out_cntl;  /* Wave 17B: compiled PA_CL_VS_OUT_CNTL (USE_VTX_POINT_SIZE) */
     uint64_t                ubo_va;             /* Optional VS BDA in USER_DATA_GS_0..1 (buffer 0 / legacy) */
     uint32_t                user_sgpr_count;    /* 0..16 */
     /* Wave 10 W10-NM1: multi-buffer BDAs (buffer_vas[0..n_buffers-1]) + optional vertex-input table BDA. */

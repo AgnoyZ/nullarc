@@ -1933,7 +1933,15 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
 
     /* NGG pipeline state registers (constant per pass; emitted on emit_all draw). */
     if (emit_all) {
-        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, 0u)) != NVMTL_G2_OK) return st;
+        /* Wave 17B (Item 269): point-sprite interpolation + PA point-size window. Programs the same
+         * default ctx state as G0/G1 so [[point_coord]] (SPI_PS_INPUT_CNTL PT_SPRITE_TEX slot) gets the
+         * top-left sprite coordinate and [[point_size]] (VS PSIZE export) drives the sprite extent. */
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_0286D4_SPI_INTERP_CONTROL_0,
+                                  NVMTL_G2_SPI_INTERP_CONTROL_0_POINT_SPRITE)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A00_PA_SU_POINT_SIZE,
+                                  NVMTL_G2_PA_SU_POINT_SIZE_DEFAULT)) != NVMTL_G2_OK) return st;
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A04_PA_SU_POINT_MINMAX,
+                                  NVMTL_G2_PA_SU_POINT_MINMAX_DEFAULT)) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B90_VGT_GS_INSTANCE_CNT, NVMTL_S_028B90_CNT(1u))) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A84_VGT_PRIMITIVEID_EN, 0u)) != NVMTL_G2_OK) return st;
 
@@ -1961,6 +1969,12 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
                                  NVMTL_S_03096C_VERTS_PER_SUBGRP(128u) |
                                  NVMTL_S_03096C_PRIM_GRP_SIZE_GFX11(252u);
         if ((st = g2_emit_ucfg_reg(ib, NVMTL_R_03096C_GE_CNTL, ge_cntl)) != NVMTL_G2_OK) return st;
+    }
+    /* Wave 17B (Item 269): PA_CL_VS_OUT_CNTL now carries the compiled VS setting (USE_VTX_POINT_SIZE /
+     * VS_OUT_MISC_VEC_ENA / VS_OUT_MISC_SIDE_BUS_ENA when the VS exports [[point_size]]). Emitted whenever
+     * the pipeline changes, not only on the first draw, so multi-pipeline G2 passes match per-draw metadata. */
+    if (emit_all || (prev && prev->vs.pa_cl_vs_out_cntl != d->vs.pa_cl_vs_out_cntl)) {
+        if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, d->vs.pa_cl_vs_out_cntl)) != NVMTL_G2_OK) return st;
     }
     if (emit_all || prev->vs.vs_param_exports != d->vs.vs_param_exports) {
         const uint32_t vs_out_cfg = (d->vs.vs_param_exports > 0u)

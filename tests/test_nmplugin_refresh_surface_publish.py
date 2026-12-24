@@ -34,7 +34,9 @@ BASELINES = {
     # Re-pinned for Wave 17 integration (Item 269): compare sampler forwarding, explicit-format T# +
     # 2D-array opt-in admission, linear 2D-array slice_stride and replaceRegion _g2NativeBuf CPU upload
     # in NVMTLObjects.m; the refresh patch context still applies cleanly with zero drift.
-    Path("src/nmplugin/NVMTLObjects.m"): "4a113ed687bfb1226463c4d70b361b372a0d07e8c2cd6455a601e1334235cba9",
+        # Re-pinned for Wave 17B (Item 269): render-first event-only blit record drop (Case C regression) in
+    # NVMTLObjects.m; the refresh patch context still applies cleanly with zero drift.
+    Path("src/nmplugin/NVMTLObjects.m"): "f128abc60e091f67ead10230ea2894d6514fa87badd6ca17e48fa62ce0cf5492",
 }
 
 

@@ -21,6 +21,7 @@
 #include "nvmtl_air_nir_abi.h"
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_native_async.h"
+#include "nvmtl_native_driver.h"
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_pm4_gfx11_render_ext.h"
 
@@ -98,6 +99,11 @@ typedef struct {
     int force_ps_nbuffers;   /* -1 = default */
     int force_vs_inputs;     /* default 0: VS [[stage_in]] vertex-input table present */
     uint32_t force_vs_dw0;   /* 0 = default NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0 */
+    uint32_t force_pa_cl_vs_out; /* Wave 17B: compiled PA_CL_VS_OUT_CNTL (point_size export) */
+    int force_ps_cntl0;          /* Wave 17B: override spi_ps_input_cntl[0] (0 = default) */
+    int force_tex_binding_map;   /* Wave 17B: emit has_binding_map with the texture kind below */
+    int force_tex_kind;          /* >=0: kind of the first texture slot in the binding map */
+    int force_tex_metal_index;   /* >=0: Metal index of the first texture slot */
     int calls;
     int vs_calls;
     int ps_calls;
@@ -130,7 +136,7 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->num_outputs = (uint32_t)(exports > 0 ? 1 : 0);
     s->spi_vs_out_config = exports > 0 ? NVMTL_S_0286C4_VS_EXPORT_COUNT((uint32_t)(exports - 1)) : 0x80u;
     s->spi_shader_pos_format = 4u;
-    s->pa_cl_vs_out_cntl = 0u;
+    s->pa_cl_vs_out_cntl = c->force_pa_cl_vs_out;
     s->vs_param_exports = (uint32_t)(exports > 0 ? exports : 0);
     s->vs_has_attr_ring = exports > 0 ? 1u : 0u;
     s->attr_ring_sgpr_offset = (exports > 0) ? (uint32_t)(nb * 2) : NULLARC_AIR_NIR_GFX_SGPR_NONE;
@@ -179,9 +185,10 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
         ? (uint32_t)c->force_ps_cb_mask : mrt_mask;
     s->spi_baryc_cntl = (c->force_ps_baryc >= 0) ? (uint32_t)c->force_ps_baryc : 0x00020000u;
     s->db_shader_control = 0x00000010u | (c->force_ps_discard ? NVMTL_G1_DB_SHADER_KILL_ENABLE : 0u);
-    s->spi_ps_input_cntl_count = interp > 0 ? interp : 0u;
+    s->spi_ps_input_cntl_count = (interp > 0 || c->force_ps_cntl0) ? (interp > 0 ? interp : 1u) : 0u;
     for (uint32_t i = 0u; i < interp && i < NVMTL_G1_MAX_PS_INPUT_CNTL; i++)
         s->spi_ps_input_cntl[i] = i;
+    if (c->force_ps_cntl0) s->spi_ps_input_cntl[0] = (uint32_t)c->force_ps_cntl0;
     s->has_discard = c->force_ps_discard ? 1u : 0u;
     s->has_textures = (uint32_t)ps_tex;
     s->n_textures = (uint32_t)(c->force_n_tex > 0 ? c->force_n_tex : ps_tex);
@@ -191,6 +198,23 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
     s->n_scalars = (uint32_t)c->force_scalars;
+    if (c->force_tex_binding_map && ps_tex) {
+        const uint32_t nt = s->n_textures, ns = s->n_samplers;
+        if (nt + ns <= NVMTL_G1_MAX_TEX_SLOTS) {
+            s->has_binding_map = 1u;
+            s->tex_slot_count = nt + ns;
+            uint32_t k = 0u;
+            for (uint32_t t = 0u; t < nt; t++, k++) {
+                s->tex_slots[k].kind = (c->force_tex_kind >= 0) ? (uint32_t)c->force_tex_kind
+                                                                : NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D;
+                s->tex_slots[k].metal_index = (c->force_tex_metal_index >= 0) ? (uint32_t)c->force_tex_metal_index : t;
+            }
+            for (uint32_t j = 0u; j < ns; j++, k++) {
+                s->tex_slots[k].kind = NVMTL_G1_TEX_SLOT_KIND_SAMPLER;
+                s->tex_slots[k].metal_index = j;
+            }
+        }
+    }
 }
 
 static int mock_make_isa(uint8_t **out_isa, uint32_t *out_bytes, uint32_t stage, int bad)
@@ -252,6 +276,8 @@ static void mock_compile_reset(mock_compile_ctx *c)
     c->force_vs_nbuffers = -1;
     c->force_ps_nbuffers = -1;
     c->force_vs_inputs = 0;
+    c->force_tex_kind = -1;
+    c->force_tex_metal_index = -1;
 }
 
 /* ---- Mock Submit IO ---------------------------------------------------------------------------------------------- */
@@ -295,6 +321,9 @@ typedef struct {
     uint64_t fill_bytes_hist[4];
     uint32_t fill_elem_hist[4];
     uint32_t fill_pattern_hist[4];
+    /* Wave 17B: host mapping returned by the mock native_buf_host callback (vertex conversion). */
+    void *host_vbo;
+    int host_vbo_lookups;
 } mock_submit_ctx;
 
 static void mock_submit_reset(mock_submit_ctx *m)
@@ -345,6 +374,14 @@ static int mock_fill_native(void *ctx, void *native_buf, uint64_t byte_offset, u
     m->last_fill_elem = elem_bytes;
     m->last_fill_pattern = pattern;
     return 0;
+}
+
+static void *mock_native_buf_host(void *ctx, void *native_buf)
+{
+    mock_submit_ctx *m = (mock_submit_ctx *)ctx;
+    if (!m || !native_buf) return NULL;
+    m->host_vbo_lookups++;
+    return m->host_vbo;
 }
 
 static int mock_alloc_scratch(void *ctx, uint32_t bpw, uint32_t waves, uint64_t *out_va, uint32_t *out_bytes)
@@ -789,6 +826,7 @@ static void rig_fill_io(test_rig *r)
     r->io.alloc_scratch = mock_alloc_scratch;
     r->io.submit_ib = mock_submit_ib;
     r->io.fill_native = mock_fill_native;
+    r->io.native_buf_host = mock_native_buf_host;
     r->io.ctx = &r->m;
     r->io.attr_ring_va = T_ATTR_RING_VA;
     r->io.attr_ring_bytes = T_ATTR_RING_BYTES;
@@ -8165,6 +8203,854 @@ static void test_wave16_nm2_interfaces_and_limits(void)
     }
 }
 
+
+/* =========================== Wave 17B (Item 269) surgical offline fixes =========================== */
+
+static void w17b_type_of(const char *name, nvmtl_g2_vin_type *t)
+{
+    memset(t, 0, sizeof *t);
+    if (!nvmtl_g2_vin_type_parse_name(name, t)) memset(t, 0, sizeof *t);
+}
+
+/* Fix 2a: exhaustive GFX11 V# FORMAT + DST_SEL_X/Y/Z/W audit for all 34 VBO formats. */
+static void test_wave17b_vin_format_matrix(void)
+{
+    typedef struct { nvmtl_g2_vbo_format_t fmt; uint32_t hw; uint32_t elem; uint32_t comps; } vfmt34;
+    static const vfmt34 tab[34] = {
+        { NVMTL_G2_VBO_FMT_RAW_R32F,           22u, 4u,  4u },
+        { NVMTL_G2_VBO_FMT_R32G32_FLOAT,       50u, 8u,  2u },
+        { NVMTL_G2_VBO_FMT_R32G32B32_FLOAT,    60u, 12u, 3u },
+        { NVMTL_G2_VBO_FMT_R32G32B32A32_FLOAT, 63u, 16u, 4u },
+        { NVMTL_G2_VBO_FMT_R8G8B8A8_UNORM,     42u, 4u,  4u },
+        { NVMTL_G2_VBO_FMT_R16G16_UINT,        27u, 4u,  2u },
+        { NVMTL_G2_VBO_FMT_R32_UINT,           20u, 4u,  1u },
+        { NVMTL_G2_VBO_FMT_R32_SINT,           21u, 4u,  1u },
+        { NVMTL_G2_VBO_FMT_R8G8B8A8_UINT,      46u, 4u,  4u },
+        { NVMTL_G2_VBO_FMT_R32_FLOAT,          22u, 4u,  1u },
+        { NVMTL_G2_VBO_FMT_R16G16_FLOAT,       29u, 4u,  2u },
+        { NVMTL_G2_VBO_FMT_R16G16B16_FLOAT,    57u, 6u,  3u },
+        { NVMTL_G2_VBO_FMT_R16G16B16A16_FLOAT, 57u, 8u,  4u },
+        { NVMTL_G2_VBO_FMT_R16G16_SINT,        28u, 4u,  2u },
+        { NVMTL_G2_VBO_FMT_R16G16B16_SINT,     56u, 6u,  3u },
+        { NVMTL_G2_VBO_FMT_R16G16B16A16_SINT,  56u, 8u,  4u },
+        { NVMTL_G2_VBO_FMT_R16G16_SNORM,       24u, 4u,  2u },
+        { NVMTL_G2_VBO_FMT_R16G16B16_SNORM,    52u, 6u,  3u },
+        { NVMTL_G2_VBO_FMT_R16G16B16A16_SNORM, 52u, 8u,  4u },
+        { NVMTL_G2_VBO_FMT_R8G8_UINT,          18u, 2u,  2u },
+        { NVMTL_G2_VBO_FMT_R8G8B8_UINT,        46u, 3u,  3u },
+        { NVMTL_G2_VBO_FMT_R8G8_UNORM,         14u, 2u,  2u },
+        { NVMTL_G2_VBO_FMT_R8G8B8_UNORM,       42u, 3u,  3u },
+        { NVMTL_G2_VBO_FMT_R16G16_UNORM,       23u, 4u,  2u },
+        { NVMTL_G2_VBO_FMT_R16G16B16_UNORM,    51u, 6u,  3u },
+        { NVMTL_G2_VBO_FMT_R16G16B16A16_UNORM, 51u, 8u,  4u },
+        { NVMTL_G2_VBO_FMT_R16G16B16A16_UINT,  55u, 8u,  4u },
+        { NVMTL_G2_VBO_FMT_R32G32_SINT,        49u, 8u,  2u },
+        { NVMTL_G2_VBO_FMT_R32G32B32_SINT,     59u, 12u, 3u },
+        { NVMTL_G2_VBO_FMT_R32G32B32A32_SINT,  62u, 16u, 4u },
+        { NVMTL_G2_VBO_FMT_R32G32_UINT,        48u, 8u,  2u },
+        { NVMTL_G2_VBO_FMT_R32G32B32_UINT,     58u, 12u, 3u },
+        { NVMTL_G2_VBO_FMT_R32G32B32A32_UINT,  61u, 16u, 4u },
+        { NVMTL_G2_VBO_FMT_R16G16B16_UINT,     55u, 6u,  3u },
+    };
+    CHECK(NVMTL_G2_VBO_FMT_COUNT == 34u, "W17B VBO format enum has 34 entries");
+    for (uint32_t i = 0u; i < 34u; i++) {
+        const vfmt34 *c = &tab[i];
+        CHECK((uint32_t)c->fmt == i, "W17B V# table covers format enum index in order");
+        nvmtl_g2_vbo_format_desc_t d;
+        const int ok = nvmtl_g2_vbo_format_info(c->fmt, &d);
+        CHECK(ok && d.hw_format == c->hw && d.elem_bytes == c->elem,
+              "W17B V# format info decodes exact GFX11 FORMAT + element size");
+        const uint32_t x = (d.dst_sel >> 0) & 0x7u;
+        const uint32_t y = (d.dst_sel >> 3) & 0x7u;
+        const uint32_t z = (d.dst_sel >> 6) & 0x7u;
+        const uint32_t w = (d.dst_sel >> 9) & 0x7u;
+        CHECK(ok && x == NVMTL_GFX11_SQ_SEL_X &&
+              y == (c->comps >= 2u ? NVMTL_GFX11_SQ_SEL_Y : NVMTL_GFX11_SQ_SEL_0) &&
+              z == (c->comps >= 3u ? NVMTL_GFX11_SQ_SEL_Z : NVMTL_GFX11_SQ_SEL_0) &&
+              w == (c->comps >= 4u ? NVMTL_GFX11_SQ_SEL_W : NVMTL_GFX11_SQ_SEL_1),
+              "W17B V# DST_SEL exact: missing Y/Z read 0, missing W reads 1");
+        CHECK(((d.dst_sel >> 12) & 0x7Fu) == 0u && ((d.dst_sel >> 28) & 0x3u) == 0u,
+              "W17B dst_sel is packed cleanly without FORMAT/OOB bits");
+        if (c->fmt == NVMTL_G2_VBO_FMT_RAW_R32F) continue;
+        nvmtl_g2_vbo_binding_t b;
+        memset(&b, 0, sizeof b);
+        b.gpu_va = 0xFFFF800001000000ull;
+        b.stride_bytes = c->elem < 4u ? 4u : c->elem;
+        b.size_bytes = 4096u;
+        b.num_records = 16u;
+        b.format = c->fmt;
+        uint32_t vd[4] = { 0u, 0u, 0u, 0u };
+        const int vok = nvmtl_g2_build_vbo_vdesc(&b, vd) != NVMTL_G2_OK ? 0 : 1;
+        CHECK(vok && (vd[3] & 0xFFFu) == (d.dst_sel & 0xFFFu) &&
+              ((vd[3] >> 12) & 0x7Fu) == c->hw && ((vd[3] >> 28) & 0x3u) == NVMTL_G2_V_008F0C_OOB_STRUCTURED &&
+              vd[2] == 16u && ((vd[1] >> 16) & 0x3FFFu) == b.stride_bytes,
+              "W17B V# SQ_BUF_RSRC_WORD3 carries exact DST_SEL + FORMAT + structured OOB");
+    }
+    nvmtl_g2_vbo_format_desc_t d;
+    CHECK(nvmtl_g2_vbo_format_info((nvmtl_g2_vbo_format_t)999, &d) == 0, "W17B unknown V# format refused");
+}
+
+/* Fix 2b: AIR-typed vertex-input parsing, direct-layout decision and Metal vertex-format conversion. */
+static void test_wave17b_vin_convert_unit(void)
+{
+    nvmtl_g2_vin_type t;
+    CHECK(nvmtl_g2_vin_type_parse_name("half4", &t) && t.present && t.valid && t.comps == 4u && t.bits == 16u &&
+          t.kind == NVMTL_G2_VIN_KIND_FLOAT, "W17B AIR type half4 -> 4x16 float");
+    CHECK(nvmtl_g2_vin_type_parse_name("float2", &t) && t.comps == 2u && t.bits == 32u &&
+          t.kind == NVMTL_G2_VIN_KIND_FLOAT, "W17B AIR type float2 -> 2x32 float");
+    CHECK(nvmtl_g2_vin_type_parse_name("short4", &t) && t.comps == 4u && t.bits == 16u &&
+          t.kind == NVMTL_G2_VIN_KIND_SINT, "W17B AIR type short4 -> 4x16 sint");
+    CHECK(nvmtl_g2_vin_type_parse_name("ushort3", &t) && t.comps == 3u && t.bits == 16u &&
+          t.kind == NVMTL_G2_VIN_KIND_UINT, "W17B AIR type ushort3 -> 3x16 uint");
+    CHECK(nvmtl_g2_vin_type_parse_name("uchar2", &t) && t.comps == 2u && t.bits == 8u &&
+          t.kind == NVMTL_G2_VIN_KIND_UINT, "W17B AIR type uchar2 -> 2x8 uint");
+    CHECK(nvmtl_g2_vin_type_parse_name("int4", &t) && t.comps == 4u && t.bits == 32u &&
+          t.kind == NVMTL_G2_VIN_KIND_SINT, "W17B AIR type int4 -> 4x32 sint");
+    CHECK(nvmtl_g2_vin_type_parse_name("uint", &t) && t.comps == 1u && t.bits == 32u &&
+          t.kind == NVMTL_G2_VIN_KIND_UINT, "W17B AIR type uint -> 1x32 uint");
+    CHECK(!nvmtl_g2_vin_type_parse_name("long4", &t), "W17B unknown AIR type rejected");
+
+    static const char *kAir =
+        "!5 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, "
+        "!\"air.arg_type_name\", !\"half4\", !\"air.arg_name\", !\"a\"}\n"
+        "!6 = !{i32 1, !\"air.vertex_input\", !\"air.location_index\", i32 1, i32 1, "
+        "!\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"pos\"}\n"
+        "!7 = !{i32 2, !\"air.vertex_input\", !\"air.location_index\", i32 2, i32 1, "
+        "!\"air.arg_type_name\", !\"weird4\", !\"air.arg_name\", !\"bad\"}\n";
+    nvmtl_g2_vin_type by_loc[32];
+    const uint32_t seen = nvmtl_g2_vin_parse_air_inputs(kAir, by_loc);
+    CHECK(seen == 3u && by_loc[0].present && by_loc[0].valid && by_loc[0].comps == 4u && by_loc[0].bits == 16u &&
+          by_loc[1].present && by_loc[1].valid && by_loc[1].comps == 4u && by_loc[1].bits == 32u &&
+          by_loc[2].present && !by_loc[2].valid && !by_loc[3].present,
+          "W17B AIR metadata parser maps locations 0/1/2 (unrecognised type present-but-invalid)");
+    CHECK(nvmtl_g2_vin_parse_air_inputs("vs_air", by_loc) == 0u && !by_loc[0].present,
+          "W17B synthetic AIR without vertex_input metadata reports 0 nodes");
+
+    nvmtl_g2_vin_type h3, h4, f3, f4, s3, s4, us3, us4, uc3, uc4, i3, i4, u4, sn3, h2, f2;
+    w17b_type_of("half3", &h3); w17b_type_of("half4", &h4); w17b_type_of("float3", &f3);
+    w17b_type_of("float4", &f4); w17b_type_of("short3", &s3); w17b_type_of("short4", &s4);
+    w17b_type_of("ushort3", &us3); w17b_type_of("ushort4", &us4); w17b_type_of("uchar3", &uc3);
+    w17b_type_of("uchar4", &uc4); w17b_type_of("int3", &i3); w17b_type_of("int4", &i4);
+    w17b_type_of("uint4", &u4); w17b_type_of("float4", &sn3); w17b_type_of("half2", &h2);
+    w17b_type_of("float2", &f2);
+    CHECK(nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_HALF3, &h3) == 1 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_HALF3, &h4) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_HALF4, &h4) == 1 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_HALF2, &h4) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_FLOAT4, &f4) == 1 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_FLOAT3, &f4) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_FLOAT3, &f3) == 1 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_SHORT3, &s3) == 1 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_SHORT3, &s4) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_UCHAR4, &uc4) == 1 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_UCHAR3, &uc4) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_SHORT3_NORMALIZED, &sn3) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_INT3, &i4) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_INT4, &i4) == 1 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_UCHAR2_NORMALIZED, &f2) == 0 &&
+          nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_HALF2, &h2) == 1,
+          "W17B direct-vs-convert decision matrix (3-comp wider / normalized require staging)");
+    nvmtl_g2_vin_type absent; memset(&absent, 0, sizeof absent);
+    CHECK(nvmtl_g2_vin_format_direct(NVMTL_G2_MTL_VFMT_HALF3, &absent) == 1,
+          "W17B absent AIR vertex_input (unused attribute) keeps direct path");
+    CHECK(nvmtl_g2_vin_record_bytes(&h4) == 8u && nvmtl_g2_vin_record_bytes(&f4) == 16u &&
+          nvmtl_g2_vin_record_bytes(&h3) == 6u && nvmtl_g2_vin_record_bytes(&h2) == 4u &&
+          nvmtl_g2_vin_record_bytes(&absent) == 0u, "W17B conversion record stride");
+
+    uint8_t src[32], dst[32];
+    /* Half3 (6-byte format) -> half4 AIR type: missing W becomes 1.0 (0x3C00), bytes 6..7 ignored. */
+    { static const uint8_t in[8] = { 0x00,0x34, 0x00,0x38, 0x00,0x3A, 0xAA,0xBB };
+      static const uint8_t want[8] = { 0x00,0x34, 0x00,0x38, 0x00,0x3A, 0x00,0x3C };
+      memset(dst, 0xEE, sizeof dst);
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_HALF3, &h4, in, dst) == 8 &&
+            memcmp(dst, want, 8) == 0, "W17B Half3 -> half4 converts with W=1.0"); }
+    /* Short3 -> short4 and UShort3 -> ushort4: missing W becomes integer 1. */
+    { static const uint8_t in[8] = { 0x10,0x00, 0x20,0x00, 0x30,0x00, 0x99,0x99 };
+      static const uint8_t want[8] = { 0x10,0x00, 0x20,0x00, 0x30,0x00, 0x01,0x00 };
+      memset(src, 0, sizeof src); memcpy(src, in, 8);
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_SHORT3, &s4, src, dst) == 8 &&
+            memcmp(dst, want, 8) == 0, "W17B Short3 -> short4 converts with W=1");
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_USHORT3, &us4, src, dst) == 8 &&
+            memcmp(dst, want, 8) == 0, "W17B UShort3 -> ushort4 converts with W=1"); }
+    /* UChar3 -> uchar4: missing W becomes integer 1. */
+    { static const uint8_t in[4] = { 0x10, 0x20, 0x30, 0xEE };
+      static const uint8_t want[4] = { 0x10, 0x20, 0x30, 0x01 };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_UCHAR3, &uc4, in, dst) == 4 &&
+            memcmp(dst, want, 4) == 0, "W17B UChar3 -> uchar4 converts with W=1"); }
+    /* Int3 -> int4 and UInt3 -> uint4: W=1; stored bytes ignored. */
+    { static const uint8_t in[16] = { 0x40,0,0,0, 0x80,0,0,0, 0xBF,0,0,0, 0x77,0x77,0x77,0x77 };
+      uint32_t v4[4];
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_INT3, &i4, in, dst) == 16, "W17B Int3 -> int4 writes 16B");
+      memcpy(v4, dst, 16);
+      CHECK(v4[0] == 0x40u && v4[1] == 0x80u && v4[2] == 0xBFu && v4[3] == 1u,
+            "W17B Int3 -> int4 converts with W=1");
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_UINT3, &u4, in, dst) == 16, "W17B UInt3 -> uint4 writes 16B");
+      memcpy(v4, dst, 16);
+      CHECK(v4[0] == 0x40u && v4[1] == 0x80u && v4[2] == 0xBFu && v4[3] == 1u,
+            "W17B UInt3 -> uint4 converts with W=1"); }
+    /* Short2Normalized -> float2: snorm16 / 32767. */
+    { const uint8_t in[4] = { 0x00,0x20, 0x00,0x40 };
+      const float want[2] = { (float)0x2000 / 32767.0f, (float)0x4000 / 32767.0f };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_SHORT2_NORMALIZED, &f2, in, dst) == 8 &&
+            memcmp(dst, want, 8) == 0, "W17B Short2Normalized -> float2 conversion exact"); }
+    /* Short3Normalized -> float4: third lane + default W=1.0 ; 0x8000 clamps to -1.0. */
+    { const uint8_t in[8] = { 0x00,0x20, 0x00,0x40, 0x00,0x80, 0x11,0x11 };
+      const float want[4] = { (float)0x2000 / 32767.0f, (float)0x4000 / 32767.0f, -1.0f, 1.0f };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_SHORT3_NORMALIZED, &f4, in, dst) == 16 &&
+            memcmp(dst, want, 16) == 0, "W17B Short3Normalized -> float4 converts with W=1.0 and snorm clamp"); }
+    /* UShort3Normalized -> float4: unorm16 / 65535 with W=1.0. */
+    { const uint8_t in[8] = { 0x00,0x40, 0x00,0x80, 0x00,0xC0, 0x22,0x22 };
+      const float want[4] = { (float)0x4000 / 65535.0f, (float)0x8000 / 65535.0f,
+                              (float)0xC000 / 65535.0f, 1.0f };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_USHORT3_NORMALIZED, &f4, in, dst) == 16 &&
+            memcmp(dst, want, 16) == 0, "W17B UShort3Normalized -> float4 converts with W=1.0"); }
+    /* UChar3Normalized -> float4: unorm8 / 255 with W=1.0. */
+    { const uint8_t in[4] = { 0x40, 0x80, 0xBF, 0x33 };
+      const float want[4] = { 64.0f / 255.0f, 128.0f / 255.0f, 191.0f / 255.0f, 1.0f };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_UCHAR3_NORMALIZED, &f4, in, dst) == 16 &&
+            memcmp(dst, want, 16) == 0, "W17B UChar3Normalized -> float4 converts with W=1.0"); }
+    /* UChar4Normalized -> half4: exact 0.0 / 1.0 endpoints as half (0x0000 / 0x3C00). */
+    { const uint8_t in[4] = { 0x00, 0xFF, 0xFF, 0xFF };
+      const uint16_t want[4] = { 0x0000u, 0x3C00u, 0x3C00u, 0x3C00u };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED, &h4, in, dst) == 8 &&
+            memcmp(dst, want, 8) == 0, "W17B UChar4Normalized -> half4 converts exact 0.0/1.0 half"); }
+    /* Half2 -> half4: missing Z=0, W=1.0. */
+    { const uint8_t in[4] = { 0x00,0x34, 0x00,0x38 };
+      const uint16_t want[4] = { 0x3400u, 0x3800u, 0x0000u, 0x3C00u };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_HALF2, &h4, in, dst) == 8 &&
+            memcmp(dst, want, 8) == 0, "W17B Half2 -> half4 fills Z=0 and W=1.0"); }
+    /* Float3 -> float4: missing W=1.0f. */
+    { const float in[3] = { 0.25f, 0.5f, 0.75f };
+      const float want[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_FLOAT3, &f4, (const uint8_t *)in, dst) == 16 &&
+            memcmp(dst, want, 16) == 0, "W17B Float3 -> float4 fills W=1.0"); }
+    /* Half3 -> float4 (f16 -> f32). */
+    { const uint16_t in[3] = { 0x3400u, 0x3800u, 0x3A00u };
+      const float want[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_HALF3, &f4, (const uint8_t *)in, dst) == 16 &&
+            memcmp(dst, want, 16) == 0, "W17B Half3 -> float4 widens f16 to f32 with W=1.0"); }
+    /* Short3Normalized -> half4: endpoint conversion (-1.0, 0.0, 1.0, 1.0). */
+    { const int16_t in[3] = { -32768, 0, 32767 };
+      const uint16_t want[4] = { 0xBC00u, 0x0000u, 0x3C00u, 0x3C00u };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_SHORT3_NORMALIZED, &h4, (const uint8_t *)in, dst) == 8 &&
+            memcmp(dst, want, 8) == 0, "W17B Short3Normalized -> half4 converts -1/0/1 endpoints + W=1.0"); }
+    /* Unsupported combinations fail closed. */
+    { const uint8_t in[16] = { 0 };
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED, &i4, in, dst) == -1,
+            "W17B normalized format -> int AIR type fails closed");
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_SHORT4, &u4, in, dst) == -1,
+            "W17B sint format -> uint AIR type fails closed");
+      CHECK(nvmtl_g2_vin_format_convert(NVMTL_G2_MTL_VFMT_FLOAT4, &i4, in, dst) == -1,
+            "W17B float format -> int AIR type fails closed"); }
+}
+
+/* Fix 4: validate_compiled_air texture-kind gate (GFX_TEX_EXT default-off fail-closed, opt-in admitted). */
+static void test_wave17b_tex_kind_gate_hook(void)
+{
+    g2_test_env e_ext, e_tex;
+    g2_test_env_save(&e_ext, "NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    g2_test_env_save(&e_tex, "NVMTL_AIR_COMPILER_TEX");
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    unsetenv("NVMTL_AIR_COMPILER_TEX");
+
+    mock_compile_ctx mc;
+    mock_compile_reset(&mc);
+    mc.force_textures = 1;
+    mc.force_ps_textures = 1;
+    mc.force_n_tex = 1;
+    mc.force_n_samp = 1;
+    mc.force_tex_binding_map = 1;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc);
+
+    nvmtl_g1_runtime_compiled_shader out;
+    mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+    mc.force_tex_metal_index = 0;
+    memset(&out, 0, sizeof out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1 &&
+          strstr(nvmtl_g2_runtime_last_compile_error(), "kind 2 is not admitted") != NULL,
+          "W17B GFX_TEX_EXT default-off rejects TEXTURE_2D_ARRAY kind with a distinct kind diagnostic");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+    mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_DEPTH_2D;
+    memset(&out, 0, sizeof out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1 &&
+          strstr(nvmtl_g2_runtime_last_compile_error(), "kind 5 is not admitted") != NULL,
+          "W17B GFX_TEX_EXT default-off rejects DEPTH_2D kind fail-closed");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "yes", 1);
+    mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+    memset(&out, 0, sizeof out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1,
+          "W17B GFX_TEX_EXT non-exact value stays fail-closed");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+
+    mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+    memset(&out, 0, sizeof out);
+    const int rc_arr = nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out);
+    if (rc_arr != 0) fprintf(stderr, "W17B kind=2 opt-in failed: %s\n", nvmtl_g2_runtime_last_compile_error());
+    CHECK(rc_arr == 0 && out.has_textures && out.n_textures == 1u && out.tex_slots[0].kind == 2u,
+          "W17B GFX_TEX_EXT=1 admits TEXTURE_2D_ARRAY (kind 2) within the 8-slot limit");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+    mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_DEPTH_2D;
+    memset(&out, 0, sizeof out);
+    const int rc_dep = nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out);
+    if (rc_dep != 0) fprintf(stderr, "W17B kind=5 opt-in failed: %s\n", nvmtl_g2_runtime_last_compile_error());
+    CHECK(rc_dep == 0 && out.tex_slots[0].kind == 5u,
+          "W17B GFX_TEX_EXT=1 admits DEPTH_2D (kind 5) within the 8-slot limit");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+    mc.force_tex_kind = 3; /* TEXTURE_3D is never admitted by this gate */
+    memset(&out, 0, sizeof out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1 &&
+          strstr(nvmtl_g2_runtime_last_compile_error(), "kind 3 is not admitted") != NULL,
+          "W17B kind 3 (TEXTURE_3D) remains fail-closed under the GFX_TEX_EXT gate");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+    mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+    mc.force_tex_metal_index = NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES; /* 8 -> OOB */
+    memset(&out, 0, sizeof out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1 &&
+          strstr(nvmtl_g2_runtime_last_compile_error(), "exceeds G2 slot limit") != NULL &&
+          strstr(nvmtl_g2_runtime_last_compile_error(), "not admitted") == NULL,
+          "W17B slot OOB keeps the distinct slot-limit diagnostic (not the kind error)");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+    mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D;
+    memset(&out, 0, sizeof out);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1 &&
+          strstr(nvmtl_g2_runtime_last_compile_error(), "exceeds G2 slot limit") != NULL,
+          "W17B TEXTURE_2D slot index 8 exceeds the G2 slot limit 8");
+    nvmtl_g1_runtime_compiled_shader_free(&out);
+
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    g2_test_env_restore(&e_tex);
+    g2_test_env_restore(&e_ext);
+}
+
+/* Fix 3: point-sprite ctx registers + compiled PA_CL_VS_OUT_CNTL (USE_VTX_POINT_SIZE) in the G2 IB. */
+static void test_wave17b_point_sprite_emit(void)
+{
+    test_rig r;
+    scene_opts o;
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    o.set_pipe = 1;
+    memset(&o.pipe, 0, sizeof o.pipe);
+    o.pipe.color_attachment_count = 1u;
+    o.pipe.sample_count = 1u;
+    o.pipe.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    o.pipe.color_write_mask[0] = 0xFu;
+    o.prim_set = 1;
+    o.prim_type = NVMTL_G2_MTL_PRIM_POINT;
+    rig_build_scene(&r, &o);
+    r.mc.force_pa_cl_vs_out = 0x01210000u; /* USE_VTX_POINT_SIZE | MISC_VEC/SIDE_BUS (compiled [[point_size]]) */
+    r.mc.force_ps_interp = 1;
+    r.mc.force_ps_cntl0 = 0x00020020;       /* PT_SPRITE_TEX(1) | OFFSET(0x20) for [[point_coord]] */
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W17B point-sprite encode failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.res.draws_emitted == 1u && r.m.submit_calls == 1,
+          "W17B point-sprite pass with compiled PA_CL_VS_OUT_CNTL encodes and validates");
+    uint32_t v = 0u;
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_0286D4_SPI_INTERP_CONTROL_0, &v) == 0 &&
+          v == NVMTL_G2_SPI_INTERP_CONTROL_0_POINT_SPRITE && v == 0x0000086Bu,
+          "W17B SPI_INTERP_CONTROL_0 = PNT_SPRITE_ENA | OVRD(S,T,0,1) | TOP_1=0 (top-left 0 origin)");
+    CHECK((v & NVMTL_G2_S_0286D4_PNT_SPRITE_ENA(1u)) != 0u &&
+          ((v >> 2) & 0x7u) == NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_S &&
+          ((v >> 5) & 0x7u) == NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_T &&
+          ((v >> 8) & 0x7u) == NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_0 &&
+          ((v >> 11) & 0x7u) == NVMTL_G2_V_0286D4_SPI_PNT_SPRITE_SEL_1 &&
+          ((v >> 14) & 0x1u) == 0u,
+          "W17B SPI_INTERP_CONTROL_0 field-by-field sprite override encodings");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028A00_PA_SU_POINT_SIZE, &v) == 0 &&
+          v == NVMTL_G2_PA_SU_POINT_SIZE_DEFAULT && v == (8u | (8u << 16)),
+          "W17B PA_SU_POINT_SIZE fallback window 8x8 (matches RADV/G0/G1)");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_028A04_PA_SU_POINT_MINMAX, &v) == 0 &&
+          v == NVMTL_G2_PA_SU_POINT_MINMAX_DEFAULT && v == 0xFFFF0000u,
+          "W17B PA_SU_POINT_MINMAX default window");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, &v) == 0 &&
+          v == 0x01210000u,
+          "W17B PA_CL_VS_OUT_CNTL carries compiled USE_VTX_POINT_SIZE from the VS");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0, &v) == 0 &&
+          v == 0x00020020u,
+          "W17B SPI_PS_INPUT_CNTL_0 carries PT_SPRITE_TEX for the [[point_coord]] slot");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Pure-C descriptor-table check: PA_CL_VS_OUT_CNTL default 0 still accepted (no point_size export). */
+    {
+        test_rig r2;
+        scene_opts o2;
+        rig_init(&r2);
+        scene_opts_defaults(&o2);
+        const int rc2 = run_scene(&r2, &o2);
+        CHECK(rc2 == 0 && test_ib_find_reg(r2.m.last_ib, r2.m.last_ib_dwords, 0u,
+                                           NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, &v) == 0 && v == 0u,
+              "W17B default pipeline still emits PA_CL_VS_OUT_CNTL=0 and sprite defaults");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r2);
+    }
+}
+
+/* Fix 2c: runtime encode stages converted vertex records into the aux slot and points the vin table at them. */
+static void test_wave17b_vdesc_conversion_encode(void)
+{
+    static const char *kAir =
+        "!5 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, "
+        "!\"air.arg_type_name\", !\"half4\", !\"air.arg_name\", !\"a\"}\n"
+        "!6 = !{i32 1, !\"air.vertex_input\", !\"air.location_index\", i32 1, i32 1, "
+        "!\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"pos\"}\n";
+    static const char *kAirNorm =
+        "!5 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, "
+        "!\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"a\"}\n";
+    uint8_t host[256];
+    uint8_t *aux = (uint8_t *)calloc(4096u, 1u);
+    if (!aux) { CHECK(0, "aux alloc"); return; }
+    /* Build host vertex records: stride 32, location 0 at +0, location 1 (float4 pos) at +16. */
+    memset(host, 0xEE, sizeof host);
+    for (int v = 0; v < 3; v++) {
+        uint8_t *rec = host + (size_t)v * 32u;
+        const uint16_t hs[3] = { (uint16_t)(0x3400u + (uint16_t)v * 0x0400u), 0x3800u, 0x3A00u };
+        memcpy(rec + 0, hs, 6u);            /* bytes 6..7 stay 0xEE (must be ignored; W synthesized) */
+        const float pos[4] = { 0.25f * (float)v, 0.5f, 0.0f, 1.0f };
+        memcpy(rec + 16, pos, 16u);
+    }
+
+    nvmtl_g2_runtime_pipeline pd;
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    pd.color_write_mask[0] = 0xFu;
+    pd.has_vertex_descriptor = 1;
+    pd.vertex_attr_count = 2u;
+    pd.vertex_attrs[0].attribute_index = 0u; pd.vertex_attrs[0].buffer_index = 0u;
+    pd.vertex_attrs[0].format = NVMTL_G2_MTL_VFMT_HALF3; pd.vertex_attrs[0].offset = 0u;
+    pd.vertex_attrs[1].attribute_index = 1u; pd.vertex_attrs[1].buffer_index = 0u;
+    pd.vertex_attrs[1].format = NVMTL_G2_MTL_VFMT_FLOAT4; pd.vertex_attrs[1].offset = 16u;
+    pd.vertex_layout_count = 1u;
+    pd.vertex_layouts[0].present = 1u;
+    pd.vertex_layouts[0].stride_bytes = 32u;
+    pd.vertex_layouts[0].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+    pd.vertex_layouts[0].step_rate = 1u;
+
+    scene_opts o;
+    scene_opts_defaults(&o);
+    o.set_pipe = 1; o.pipe = pd;
+    o.with_vbo = 1; o.vbo_stride = 32u; o.vbo_size = 256ull;
+    o.draw_count = 1; o.vertex_count = 3u;
+    o.vs_air_text = kAir;
+
+    test_rig r;
+    rig_init(&r);
+    rig_build_scene(&r, &o);
+    r.m.host_vbo = host;
+    r.mc.force_vs_nbuffers = 0;
+    r.mc.force_vs_inputs = 2;
+    r.mc.force_vs_exports = 1;
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const uint32_t need = (uint32_t)nvmtl_g2_runtime_capture_aux_bytes_needed(r.cap);
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W17B vdesc conversion encode failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.res.draws_emitted == 1u && r.m.submit_calls == 1 && r.m.host_vbo_lookups == 1,
+          "W17B Half3 stage_in draw encodes with one host lookup");
+    CHECK(need == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 3u * 8u + NVMTL_G2_RUNTIME_VBO_TABLE_BYTES &&
+          r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 3u * 8u,
+          "W17B aux budget reserves the exact converted-record bytes (3 x 8B Half3)");
+    uint64_t e0va = 0ull, e1va = 0ull; uint32_t e0s = 0u, e0o = 0u, e1s = 0u, e1o = 0u;
+    memcpy(&e0va, aux + 0u, 8u); memcpy(&e0s, aux + 8u, 4u); memcpy(&e0o, aux + 12u, 4u);
+    memcpy(&e1va, aux + 16u, 8u); memcpy(&e1s, aux + 24u, 4u); memcpy(&e1o, aux + 28u, 4u);
+    CHECK(e0va == T_AUX_VA + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES && e0s == 8u && e0o == 0u,
+          "W17B converted Half3 vin entry points at the staged record block (stride 8, offset 0)");
+    CHECK(e1va == T_VBO_VA && e1s == 32u && e1o == 16u,
+          "W17B direct Float4 vin entry still points at the original VBO");
+    for (int v = 0; v < 3; v++) {
+        const uint8_t *rec = aux + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + (size_t)v * 8u;
+        const uint16_t want[4] = { (uint16_t)(0x3400u + (uint16_t)v * 0x0400u), 0x3800u, 0x3A00u, 0x3C00u };
+        CHECK(memcmp(rec, want, 8u) == 0, "W17B staged Half3 record has synthesized W=1.0 (0x3C00)");
+    }
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Short3Normalized -> float4 AIR type: norm conversion staged with W=1.0. */
+    memset(aux, 0, 4096u);
+    memset(host, 0, sizeof host);
+    for (int v = 0; v < 3; v++) {
+        uint8_t *rec = host + (size_t)v * 32u;
+        const int16_t hs[3] = { 0x2000, 0x4000, 0x7FFF };
+        memcpy(rec, hs, 6u);
+    }
+    nvmtl_g2_runtime_pipeline pdn = pd;
+    pdn.vertex_attrs[0].format = NVMTL_G2_MTL_VFMT_SHORT3_NORMALIZED;
+    pdn.vertex_attr_count = 1u;
+    pdn.vertex_attrs[1] = (nvmtl_g2_runtime_vertex_attr){0};
+    scene_opts on = o;
+    on.pipe = pdn;
+    on.vs_air_text = kAirNorm;
+    rig_init(&r);
+    rig_build_scene(&r, &on);
+    r.m.host_vbo = host;
+    r.mc.force_vs_nbuffers = 0;
+    r.mc.force_vs_inputs = 1;
+    r.mc.force_vs_exports = 1;
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rcn = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rcn != 0) fprintf(stderr, "W17B norm conversion encode failed: %s\n", nvmtl_g2_runtime_last_error());
+    uint64_t nva = 0ull; uint32_t ns = 0u, no = 0u;
+    memcpy(&nva, aux + 0u, 8u); memcpy(&ns, aux + 8u, 4u); memcpy(&no, aux + 12u, 4u);
+    const float wantf[4] = { (float)0x2000 / 32767.0f, (float)0x4000 / 32767.0f, 1.0f, 1.0f };
+    CHECK(rcn == 0 && r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 3u * 16u,
+          "W17B Short3Normalized draw stages 3 x 16B float4 records");
+    CHECK(nva == T_AUX_VA + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES && ns == 16u && no == 0u &&
+          memcmp(aux + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES, wantf, 16u) == 0,
+          "W17B staged Short3Normalized record is normalized float4 with W=1.0");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Direct-format compat (UChar4 + uchar4) keeps the raw vin table (no aux staging bytes). */
+    memset(aux, 0, 4096u);
+    nvmtl_g2_runtime_pipeline pdd = pdn;
+    pdd.vertex_attrs[0].format = NVMTL_G2_MTL_VFMT_UCHAR4;
+    static const char *kAirUc =
+        "!5 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, "
+        "!\"air.arg_type_name\", !\"uchar4\", !\"air.arg_name\", !\"a\"}\n";
+    scene_opts od = on;
+    od.pipe = pdd; od.vs_air_text = kAirUc;
+    rig_init(&r);
+    rig_build_scene(&r, &od);
+    r.mc.force_vs_nbuffers = 0; r.mc.force_vs_inputs = 1; r.mc.force_vs_exports = 1;
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rcd = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    memcpy(&nva, aux + 0u, 8u); memcpy(&ns, aux + 8u, 4u); memcpy(&no, aux + 12u, 4u);
+    CHECK(rcd == 0 && r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES &&
+          nva == T_VBO_VA && ns == 32u && no == 0u && r.m.host_vbo_lookups == 0,
+          "W17B direct uchar4 stage_in skips conversion staging and keeps the raw vin entry");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Fail-closed paths: indexed draw needing conversion, missing host map, unsupported AIR type. */
+    scene_opts oi = o; oi.indexed_mode = 1; oi.vbo_stride = 32u; oi.pipe = pd;
+    rig_init(&r);
+    rig_build_scene(&r, &oi);
+    r.m.host_vbo = host;
+    r.mc.force_vs_nbuffers = 0; r.mc.force_vs_inputs = 2; r.mc.force_vs_exports = 1;
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0 &&
+          strstr(nvmtl_g2_runtime_last_error(), "conversion stage unsupported") != NULL,
+          "W17B indexed draw requiring vertex conversion fails closed to RADV");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    rig_init(&r);
+    rig_build_scene(&r, &o);
+    r.m.host_vbo = NULL; /* no host mapping available */
+    r.mc.force_vs_nbuffers = 0; r.mc.force_vs_inputs = 2; r.mc.force_vs_exports = 1;
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0,
+          "W17B conversion without a host buffer mapping fails closed");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    static const char *kAirBad =
+        "!5 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, "
+        "!\"air.arg_type_name\", !\"long4\", !\"air.arg_name\", !\"a\"}\n";
+    scene_opts ob = o; ob.vs_air_text = kAirBad;
+    rig_init(&r);
+    rig_build_scene(&r, &ob);
+    r.m.host_vbo = host;
+    r.mc.force_vs_nbuffers = 0; r.mc.force_vs_inputs = 2; r.mc.force_vs_exports = 1;
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0 &&
+          strstr(nvmtl_g2_runtime_last_error(), "vertex-input type is unsupported") != NULL,
+          "W17B unrecognised AIR vertex-input type fails closed");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+    free(aux);
+}
+
+/* Fix 1: encoder-sequence / event-only blit record contract (pure-C mirror of NVMTLObjects.m). */
+static void test_wave17b_case_c_event_only_blit_rec(void)
+{
+    nvmtl_drv_blit_rec evrec;
+    memset(&evrec, 0, sizeof evrec);
+    evrec.candidate = 1;
+    evrec.n_ops = 0u;
+    nvmtl_drv_blit_rec realrec = evrec;
+    realrec.n_ops = 1u;
+
+    /* 1. encodeWaitForEvent (0-op event-only blit record) -> render encoder -> single-pass G2 commit admitted. */
+    const int drop1 = nvmtl_blit_rec_event_only_drop(&evrec, 0);
+    const uint32_t fb1 = nvmtl_native_g2_cb_fallback_reasons(1, 1, 0, drop1 ? 0 : 1, 0, 0, 0);
+    CHECK(drop1 == 1 && fb1 == 0u,
+          "W17B Case C: event-only blit record dropped before render-first G2 snapshot (mixed_encoder falls back = 0)");
+
+    /* 2. render -> blit encoder with a real blit copy: mixed Render G2 -> MEC Blit chain admitted. */
+    uint8_t seq2[2] = { NVMTL_MIXED_ENC_KIND_RENDER, NVMTL_MIXED_ENC_KIND_BLIT };
+    uint32_t nre = 0u;
+    nvmtl_mixed_cb_inputs in2;
+    memset(&in2, 0, sizeof in2);
+    in2.g2_used = 1; in2.render_kind = 1; in2.n_enc = 2; in2.render_encoders = 1;
+    in2.blit_used = 1; in2.blit_after_render = nvmtl_mixed_cb_seq_render_then_blit(seq2, 2u, &nre);
+    in2.render_eligible = 1;
+    in2.blit_eligible = (nvmtl_blit_rec_event_only_drop(&realrec, 1) == 0) &&
+                        nvmtl_mixed_cb_blit_rec_eligible(&realrec);
+    CHECK(nre == 1u && in2.blit_after_render == 1 && in2.blit_eligible == 1 &&
+          nvmtl_mixed_cb_decide(&in2) == NVMTL_MIXED_CB_RENDER_BLIT_CHAIN &&
+          nvmtl_blit_rec_event_only_drop(&realrec, 1) == 0,
+          "W17B mixed split: render -> real blit copy still admitted as RENDER_BLIT_CHAIN");
+
+    /* 3. blit encoder with a real op -> render encoder: fail closed, record never dropped. */
+    uint8_t seq3[2] = { NVMTL_MIXED_ENC_KIND_BLIT, NVMTL_MIXED_ENC_KIND_RENDER };
+    nvmtl_mixed_cb_inputs in3;
+    memset(&in3, 0, sizeof in3);
+    in3.g2_used = 1; in3.render_kind = 1; in3.n_enc = 2; in3.render_encoders = 1;
+    in3.blit_used = 1; in3.blit_after_render = nvmtl_mixed_cb_seq_render_then_blit(seq3, 2u, &nre);
+    in3.render_eligible = 1; in3.blit_eligible = 0; /* prior blit latched ineligible */
+    const nvmtl_mixed_cb_decision d3 = nvmtl_mixed_cb_decide(&in3);
+    const uint32_t fb3 = nvmtl_native_g2_cb_fallback_reasons(1, 2, 1, 1, 0, 0, 0);
+    CHECK(nvmtl_blit_rec_event_only_drop(&realrec, 1) == 0 &&
+          d3 == NVMTL_MIXED_CB_FALLBACK_UNSUPPORTED_SEQ && fb3 == NVMTL_NATIVE_CB_FB_MIXED_ENCODER,
+          "W17B fail-closed: real blit op -> render encoder stays RADV with mixed-encoder fallback");
+    (void)seq2; (void)seq3;
+    (void)evrec; (void)realrec;
+}
+
+/* Fix 2/3/4/5 live-dylib tests (read-only /Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib; CPU only). */
+static void test_wave17b_live_dylib_fixes(void)
+{
+    const char *dylib = getenv("NVMTL_G2_TEST_DYLIB");
+    if (!dylib || !dylib[0] || access(dylib, R_OK) != 0) {
+        printf("W17B_REAL_DYLIB: skipped (set NVMTL_G2_TEST_DYLIB to a Graphics ABI v2 dylib)\n");
+        return;
+    }
+    g2_test_env e_g2, e_gfx, e_dylib, e_cache, e_fc, e_ext;
+    g2_test_env_save(&e_g2, NVMTL_G2_ENV_AIR_NIR);
+    g2_test_env_save(&e_gfx, "NVMTL_AIR_GRAPHICS_COMPILER");
+    g2_test_env_save(&e_dylib, "NVMTL_AIR_NIR_DYLIB");
+    g2_test_env_save(&e_cache, "NVMTL_AIR_NIR_CACHE");
+    g2_test_env_save(&e_fc, "NVMTL_AIR_COMPILER_FC");
+    g2_test_env_save(&e_ext, "NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    setenv(NVMTL_G2_ENV_AIR_NIR, "1", 1);
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", dylib, 1);
+    setenv("NVMTL_AIR_NIR_CACHE", "0", 1);
+    unsetenv("NVMTL_AIR_COMPILER_FC");
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    nvmtl_air_nir_loader_reset();
+
+    int hook_calls = 0;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+
+    /* --- Fix 2: vfmt Half3 AIR fixture compiles through the real dylib and stages converted records. --- */
+    char *vs_h3 = g2_test_read_text("tests/fixtures/stage3_air/wave17b_gfx_vs_vfmt_half3.ll");
+    char *ps_col = g2_test_read_text("tests/fixtures/stage3_air/gfx_ps_3d_vertex_color.ll");
+    if (vs_h3 && ps_col) {
+        nvmtl_g1_runtime_compiled_shader vsm;
+        memset(&vsm, 0, sizeof vsm);
+        const int okc = nvmtl_g2_runtime_compile_graphics_air(vs_h3, NULLARC_AIR_NIR_STAGE_VERTEX, &vsm) == 0;
+        if (!okc) fprintf(stderr, "W17B live VS vfmt compile: %s\n", nvmtl_g2_runtime_last_compile_error());
+        CHECK(okc && vsm.num_inputs == 2u && vsm.n_buffers == 0u && vsm.user_sgprs == 6u,
+              "W17B real dylib: stage_in half4 + float4 VS compiles (2 inputs, 6 user SGPRs)");
+        nvmtl_g1_runtime_compiled_shader_free(&vsm);
+
+        /* Encode the Half3 vertex descriptor through the live dylib + conversion staging. */
+        uint8_t host[128], *aux = (uint8_t *)calloc(4096u, 1u);
+        if (aux) {
+            memset(host, 0xEE, sizeof host);
+            for (int v = 0; v < 3; v++) {
+                uint8_t *rec = host + (size_t)v * 32u;
+                const uint16_t hs[3] = { 0x3400u, 0x3800u, 0x3A00u };
+                memcpy(rec, hs, 6u);
+                const float pos[4] = { 1.0f, 2.0f, 0.0f, 1.0f };
+                memcpy(rec + 16, pos, 16u);
+            }
+            nvmtl_g2_runtime_pipeline pd;
+            memset(&pd, 0, sizeof pd);
+            pd.color_attachment_count = 1u;
+            pd.sample_count = 1u;
+            pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+            pd.color_write_mask[0] = 0xFu;
+            pd.has_vertex_descriptor = 1;
+            pd.vertex_attr_count = 2u;
+            pd.vertex_attrs[0] = (nvmtl_g2_runtime_vertex_attr){ .attribute_index = 0u, .buffer_index = 0u,
+                                    .offset = 0u, .format = NVMTL_G2_MTL_VFMT_HALF3 };
+            pd.vertex_attrs[1] = (nvmtl_g2_runtime_vertex_attr){ .attribute_index = 1u, .buffer_index = 0u,
+                                    .offset = 16u, .format = NVMTL_G2_MTL_VFMT_FLOAT4 };
+            pd.vertex_layout_count = 1u;
+            pd.vertex_layouts[0].present = 1u;
+            pd.vertex_layouts[0].stride_bytes = 32u;
+            pd.vertex_layouts[0].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+            pd.vertex_layouts[0].step_rate = 1u;
+            scene_opts o;
+            scene_opts_defaults(&o);
+            o.set_pipe = 1; o.pipe = pd;
+            o.with_vbo = 1; o.vbo_stride = 32u; o.vbo_size = 128ull;
+            o.draw_count = 1; o.vertex_count = 3u;
+            o.vs_air_text = vs_h3; o.ps_air_text = ps_col;
+            test_rig r;
+            rig_init(&r);
+            rig_build_scene(&r, &o);
+            r.m.host_vbo = host;
+            r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+            hook_calls = 0;
+            nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
+            nvmtl_g2_runtime_stats_reset();
+            const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+            if (rc != 0) fprintf(stderr, "W17B live vdesc Half3 encode: %s\n", nvmtl_g2_runtime_last_error());
+            uint64_t e0va = 0ull; uint32_t e0s = 0u, e0o = 0u;
+            memcpy(&e0va, aux, 8u); memcpy(&e0s, aux + 8u, 4u); memcpy(&e0o, aux + 12u, 4u);
+            static const uint8_t wantrec[8] = { 0x00,0x34, 0x00,0x38, 0x00,0x3A, 0x00,0x3C };
+            CHECK(rc == 0 && r.m.submit_calls == 1 && hook_calls == 0 &&
+                  r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 3u * 8u &&
+                  e0va == T_AUX_VA + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES && e0s == 8u && e0o == 0u &&
+                  memcmp(aux + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES, wantrec, 8u) == 0,
+                  "W17B real dylib + Half3 stage_in: native encode stages W=1.0 record with 0 hook calls");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+            free(aux);
+        }
+        free(vs_h3); free(ps_col);
+    }
+
+    /* --- Fix 3: point-size VS emits USE_VTX_POINT_SIZE; point_coord PS carries PT_SPRITE_TEX. --- */
+    char *vs_pt = g2_test_read_text("tests/fixtures/stage3_air/wave17b_gfx_vs_point_size.ll");
+    char *ps_pt = g2_test_read_text("tests/fixtures/stage3_air/phase18_gfx_ps_point_coord.ll");
+    char *ps_pt_only = g2_test_read_text("tests/fixtures/stage3_air/phase18_gfx_ps_point_coord_only.ll");
+    if (vs_pt && ps_pt && ps_pt_only) {
+        nvmtl_g1_runtime_compiled_shader vsm, psm, pso;
+        memset(&vsm, 0, sizeof vsm); memset(&psm, 0, sizeof psm); memset(&pso, 0, sizeof pso);
+        const int vok = nvmtl_g2_runtime_compile_graphics_air(vs_pt, NULLARC_AIR_NIR_STAGE_VERTEX, &vsm) == 0;
+        const int pok = nvmtl_g2_runtime_compile_graphics_air(ps_pt, NULLARC_AIR_NIR_STAGE_FRAGMENT, &psm) == 0;
+        const int pook = nvmtl_g2_runtime_compile_graphics_air(ps_pt_only, NULLARC_AIR_NIR_STAGE_FRAGMENT, &pso) == 0;
+        if (!vok) fprintf(stderr, "W17B live VS point_size: %s\n", nvmtl_g2_runtime_last_compile_error());
+        if (!pok) fprintf(stderr, "W17B live PS point_coord: %s\n", nvmtl_g2_runtime_last_compile_error());
+        CHECK(vok && (vsm.pa_cl_vs_out_cntl & 0x00010000u) != 0u &&
+              (vsm.pa_cl_vs_out_cntl & 0x00200000u) != 0u && (vsm.pa_cl_vs_out_cntl & 0x01000000u) != 0u,
+              "W17B real dylib: [[point_size]] VS sets PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE|MISC export bits");
+        CHECK(pok && pook && pso.spi_ps_input_cntl_count == 1u && pso.spi_ps_input_cntl[0] == 0x00020020u &&
+              psm.spi_ps_input_cntl_count == 2u && psm.spi_ps_input_cntl[1] == 0x00020020u,
+              "W17B real dylib: [[point_coord]] allocates PT_SPRITE_TEX(1)|OFFSET(0x20) PS input slot");
+        nvmtl_g1_runtime_compiled_shader_free(&vsm);
+        nvmtl_g1_runtime_compiled_shader_free(&psm);
+        nvmtl_g1_runtime_compiled_shader_free(&pso);
+        free(vs_pt); free(ps_pt); free(ps_pt_only);
+    }
+
+    /* --- Fix 4: GFX_TEX_EXT opt-in admits 2D-array/depth2d PS; default-off fails closed in the loader. --- */
+    char *ps_arr = g2_test_read_text("tests/fixtures/stage3_air/phase18_gfx_ps_tex2d_array.ll");
+    char *ps_dep = g2_test_read_text("tests/fixtures/stage3_air/phase18_gfx_ps_depth2d_compare.ll");
+    if (ps_arr && ps_dep) {
+        nvmtl_air_nir_loader_reset();
+        nvmtl_g1_runtime_compiled_shader s;
+        memset(&s, 0, sizeof s);
+        CHECK(nvmtl_g2_runtime_compile_graphics_air(ps_arr, NULLARC_AIR_NIR_STAGE_FRAGMENT, &s) == -1,
+              "W17B real dylib: texture2d_array PS fails closed with GFX_TEX_EXT off");
+        nvmtl_g1_runtime_compiled_shader_free(&s);
+        memset(&s, 0, sizeof s);
+        CHECK(nvmtl_g2_runtime_compile_graphics_air(ps_dep, NULLARC_AIR_NIR_STAGE_FRAGMENT, &s) == -1,
+              "W17B real dylib: depth2d PS fails closed with GFX_TEX_EXT off");
+        nvmtl_g1_runtime_compiled_shader_free(&s);
+        setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+        nvmtl_air_nir_loader_reset();
+        memset(&s, 0, sizeof s);
+        const int ok_arr = nvmtl_g2_runtime_compile_graphics_air(ps_arr, NULLARC_AIR_NIR_STAGE_FRAGMENT, &s) == 0;
+        if (!ok_arr) fprintf(stderr, "W17B live array PS: %s\n", nvmtl_g2_runtime_last_compile_error());
+        CHECK(ok_arr && s.has_textures && s.n_textures == 1u && s.n_samplers == 1u &&
+              s.tex_slot_count == 2u && s.tex_slots[0].kind == NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY &&
+              s.tex_slots[0].metal_index == 0u && s.tex_slots[1].kind == NVMTL_G1_TEX_SLOT_KIND_SAMPLER,
+              "W17B real dylib: GFX_TEX_EXT=1 admits texture2d_array PS (kind 2 slot 0 + sampler slot 1)");
+        nvmtl_g1_runtime_compiled_shader_free(&s);
+        memset(&s, 0, sizeof s);
+        const int ok_dep = nvmtl_g2_runtime_compile_graphics_air(ps_dep, NULLARC_AIR_NIR_STAGE_FRAGMENT, &s) == 0;
+        if (!ok_dep) fprintf(stderr, "W17B live depth PS: %s\n", nvmtl_g2_runtime_last_compile_error());
+        CHECK(ok_dep && s.has_textures && s.tex_slot_count == 2u &&
+              s.tex_slots[0].kind == NVMTL_G1_TEX_SLOT_KIND_DEPTH_2D && s.tex_slots[0].metal_index == 0u,
+              "W17B real dylib: GFX_TEX_EXT=1 admits depth2d PS (kind 5 slot 0 + sampler slot 1)");
+        nvmtl_g1_runtime_compiled_shader_free(&s);
+        unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+        nvmtl_air_nir_loader_reset();
+        free(ps_arr); free(ps_dep);
+    }
+
+    /* --- Fix 4 / Fix 5: FC-specialized PS compiles and binds through the capture FC table (fc_shader). --- */
+    char *ps_fc = g2_test_read_text("tests/fixtures/stage3_air/phase18_gfx_ps_fc.ll");
+    char *vs_fc = g2_test_read_text("tests/fixtures/stage3_air/phase18_gfx_vs_fc.ll");
+    if (ps_fc && vs_fc) {
+        setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+        nvmtl_air_nir_loader_reset();
+        union { uint32_t u; float f; } fv;
+        fv.f = 2.0f;
+        nullarc_air_nir_fc_spec_t spec;
+        memset(&spec, 0, sizeof spec);
+        spec.index = 0u;
+        spec.data_type = NULLARC_AIR_NIR_FC_TYPE_FLOAT;
+        spec.byte_size = 4u;
+        spec.value[0] = fv.u;
+        nvmtl_g1_runtime_compiled_shader a, b;
+        memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+        const int oka = nvmtl_g2_runtime_compile_graphics_air_fc(ps_fc, NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                                 &spec, 1u, &a) == 0;
+        if (!oka) fprintf(stderr, "W17B live FC PS: %s\n", nvmtl_g2_runtime_last_compile_error());
+        CHECK(oka && a.has_textures == 0u && a.n_buffers == 0u && a.spi_ps_input_cntl_count == 1u,
+              "W17B real dylib: FC-specialized fc_shader PS compiles with the FC spec list");
+        /* Capture FC table binding: set_pipeline_fc + encode with the mock VS and real FC-failing PS? Use
+         * the capture-level binding contract: fc specs attached to the pipeline are copied/forwarded. */
+        nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+        if (cap) {
+            nvmtl_g2_runtime_pipeline pd;
+            memset(&pd, 0, sizeof pd);
+            pd.color_attachment_count = 1u;
+            pd.sample_count = 1u;
+            pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+            pd.color_write_mask[0] = 0xFu;
+            pd.fc_specs_ps = &spec;
+            pd.fc_specs_ps_len = 1u;
+            nvmtl_g2_runtime_capture_set_pipeline(cap, &pd, vs_fc, ps_fc);
+            CHECK(nvmtl_g2_runtime_capture_ineligible_mask(cap) == NVMTL_G2_FB_NONE,
+                  "W17B fc_shader capture binds the per-stage FC spec table cleanly");
+            nvmtl_g2_runtime_capture_destroy(cap);
+        }
+        nvmtl_g1_runtime_compiled_shader_free(&a);
+        nvmtl_g1_runtime_compiled_shader_free(&b);
+        unsetenv("NVMTL_AIR_COMPILER_FC");
+        nvmtl_air_nir_loader_reset();
+        free(ps_fc); free(vs_fc);
+    }
+
+    /* --- Fix 4: base_instance VS (instanced_base_instance) passes G2 validation. --- */
+    char *vs_bi = g2_test_read_text("tests/fixtures/stage3_air/phase18_gfx_vs_base_instance.ll");
+    if (vs_bi) {
+        nvmtl_g1_runtime_compiled_shader s;
+        memset(&s, 0, sizeof s);
+        const int okbi = nvmtl_g2_runtime_compile_graphics_air(vs_bi, NULLARC_AIR_NIR_STAGE_VERTEX, &s) == 0;
+        if (!okbi) fprintf(stderr, "W17B live base_instance VS: %s\n", nvmtl_g2_runtime_last_compile_error());
+        CHECK(okbi && s.user_sgprs == 8u && s.has_base_instance_slot == 1u,
+              "W17B real dylib: base_instance VS compiles with 8 user SGPRs and skips the classic NGG prefix rule");
+        nvmtl_g1_runtime_compiled_shader_free(&s);
+        free(vs_bi);
+    }
+
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    nvmtl_air_nir_loader_reset();
+    g2_test_env_restore(&e_ext);
+    g2_test_env_restore(&e_fc);
+    g2_test_env_restore(&e_cache);
+    g2_test_env_restore(&e_dylib);
+    g2_test_env_restore(&e_gfx);
+    g2_test_env_restore(&e_g2);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -8212,6 +9098,14 @@ int main(void)
     test_w11_split_d32f_s8_encode();
     test_w11_zero_buf_tex_ps_and_uchar4_stage_in();
     test_w11_diagnostic_logging_and_errors();
+    /* Wave 17B (Item 269) surgical offline fixes. */
+    test_wave17b_vin_format_matrix();
+    test_wave17b_vin_convert_unit();
+    test_wave17b_tex_kind_gate_hook();
+    test_wave17b_point_sprite_emit();
+    test_wave17b_vdesc_conversion_encode();
+    test_wave17b_case_c_event_only_blit_rec();
+    test_wave17b_live_dylib_fixes();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

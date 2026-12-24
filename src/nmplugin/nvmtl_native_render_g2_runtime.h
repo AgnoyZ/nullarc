@@ -852,6 +852,43 @@ int nvmtl_g2_runtime_validate_ib_invariants_ex(const uint32_t *ib, size_t ndw,
                                                uint32_t draw_count, int require_context_control,
                                                const char **err);
 
+/* ---- Wave 17B (Item 269): AIR-typed vertex-input layout + Metal vertex-format conversion ---------------- */
+
+/* The unchanged AIR -> NIR frontend lowers `air.vertex_input` to raw per-lane global-memory loads whose lane
+ * count/width/kind come from the AIR metadata type name (half4 -> 4 x 16-bit float, float2 -> 2 x 32-bit
+ * float, short4 -> 4 x 16-bit int, ...). It never consults the GFX11 V# format/DST_SEL. For a Metal vertex
+ * format whose stored layout differs from that AIR-typed load (3-component formats declared wider -> missing W
+ * must read 1.0/1, 2-component declared wider -> Z=0, normalized integer formats -> converted float), the G2
+ * runtime stages a converted per-vertex record in the aux VMID-B slot and points the vertex-input table at it.
+ * `nvmtl_g2_vin_type_t` mirrors the frontend's type-name decoding. */
+#define NVMTL_G2_VIN_KIND_FLOAT   0u
+#define NVMTL_G2_VIN_KIND_SINT    1u
+#define NVMTL_G2_VIN_KIND_UINT    2u
+
+typedef struct {
+    uint32_t present; /* 1 if AIR metadata declared a vertex_input at this location */
+    uint32_t valid;   /* 1 if `present` and the type name was recognised */
+    uint32_t comps;   /* 1..4 lanes loaded by the frontend */
+    uint32_t bits;    /* 8, 16 or 32 lane width */
+    uint32_t kind;    /* NVMTL_G2_VIN_KIND_* */
+} nvmtl_g2_vin_type;
+
+/* Decode an AIR `air.arg_type_name` string exactly as the frontend does (digit suffix = lane count). */
+int nvmtl_g2_vin_type_parse_name(const char *type_name, nvmtl_g2_vin_type *out);
+/* Scan AIR text for `air.vertex_input` metadata nodes and fill `by_loc[0..31]`. Returns the number of
+ * metadata nodes seen (0 = legacy/no stage_in metadata; then the raw vertex-input table path is unchanged). */
+uint32_t nvmtl_g2_vin_parse_air_inputs(const char *air, nvmtl_g2_vin_type by_loc[32]);
+/* 1 when the raw stored components of `mtl_fmt` read as AIR type `t` already match Metal semantics
+ * (identical scalar class/width and the AIR load reads no more components than the format stores). */
+int nvmtl_g2_vin_format_direct(uint32_t mtl_fmt, const nvmtl_g2_vin_type *t);
+/* Bytes per converted vertex record for AIR type `t` (0 on invalid type). */
+uint32_t nvmtl_g2_vin_record_bytes(const nvmtl_g2_vin_type *t);
+/* Convert one stored vertex-format record into the AIR-typed record layout: missing Y/Z lanes become 0,
+ * missing W becomes 1.0 (float/half/norm) or 1 (int/uint), normalized integers convert to float/half with
+ * Metal/Vulkan rounding rules (unorm n/max, snorm clamp(n/max_pos,-1,1)). Returns bytes written or -1. */
+int nvmtl_g2_vin_format_convert(uint32_t mtl_fmt, const nvmtl_g2_vin_type *t,
+                                const uint8_t *src, uint8_t *dst);
+
 /* ---- Encode & Submit Bridge ------------------------------------------------------------------------------------ */
 
 typedef struct {
@@ -881,6 +918,10 @@ typedef struct {
      * action fails closed. */
     int (*fill_native)(void *ctx, void *native_buf, uint64_t byte_offset, uint64_t bytes,
                        uint32_t elem_bytes, uint32_t pattern);
+    /* Wave 17B (Item 269): host CPU mapping of a VMID-B native buffer (NULL when unavailable). Used only to
+     * stage converted vertex-format records into the aux slot when the AIR-typed load does not match the
+     * Metal vertex format; NULL makes such draws fail closed to RADV. */
+    void *(*native_buf_host)(void *ctx, void *native_buf);
     void *ctx;
 
     uint64_t attr_ring_va;

@@ -159,6 +159,18 @@ def main() -> int:
     # Encoder order relaxation must still fail closed for other patterns.
     if "prior_non_render" not in objs or "nvmtl_cb_prior_has_non_render" not in objs:
         failures.append("encoder sequence fail-closed gating missing")
+    # Wave 17B (Item 269): Case C regression fix. A render-first CB drops a 0-op event-only blit record
+    # (encodeWaitForEvent:/encodeSignalEvent:) without latching blit ineligibility, and the commit snapshot
+    # drops any remaining event-only record when no blit encoder ran; real blit ops / mixed chains survive.
+    for needle in ("nvmtl_blit_cb_drop_event_only(NVMTLCommandBuffer *cb)",
+                   "nvmtl_blit_cb_drop_event_only(self);",
+                   "nvmtl_blit_rec_event_only_drop(brec, _nativeBlitUsed ? 1 : 0)",
+                   "if (nvmtl_blit_rec_event_only_drop(brec, _nativeBlitUsed ? 1 : 0)) {"):
+        if needle not in objs:
+            failures.append(f"NVMTLObjects.m missing Wave 17B event-only blit-record drop wiring: {needle}")
+    if "nvmtl_blit_rec_event_only_drop" not in driver_h or \
+       "rec->n_ops == 0u" not in driver_h:
+        failures.append("nvmtl_native_driver.h missing Wave 17B event-only blit-record drop helper")
 
     # --- Overwrite-aware coherency recovery ---
     for needle in ("nvmtl_g2_coh_overwrite_recoverable", "nvmtl_g2_coh_overwrite_acquire",

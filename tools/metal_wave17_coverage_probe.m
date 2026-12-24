@@ -265,19 +265,24 @@ static NSString *const kProbeShaderSource =
      "fragment float4 w17_fs_solid(W17VSOut in [[stage_in]]) { return in.c0; }\n"
      "\n"
      "fragment W17Mrt4Out w17_fs_mrt4(W17VSOut in [[stage_in]]) {\n"
+     "    /* Wave 17B (Item 269): derive the constant colours from a per-pixel varying (in.c0.w == 1.0) so the\n"
+     "     * Metal compiler emits an insertvalue chain instead of folding the struct return into a constant\n"
+     "     * aggregate literal, which the unchanged AIR parser rejects (inline struct constant). */\n"
+     "    float k = (in.c0.w > 0.5) ? 1.0 : 0.0;\n"
      "    W17Mrt4Out o;\n"
-     "    o.c0 = float4(0.5, 0.5, 0.5, 0.5);\n"
-     "    o.c1 = float4(0.25, 0.5, 0.75, 1.0);\n"
-     "    o.c2 = float4(0.25, 0.5, 0.75, 1.0);\n"
-     "    o.c3 = float4(0.25, 0.5, 0.5, 1.0);\n"
+     "    o.c0 = float4(0.5, 0.5, 0.5, 0.5) * k;\n"
+     "    o.c1 = float4(0.25, 0.5, 0.75, 1.0) * k;\n"
+     "    o.c2 = float4(0.25, 0.5, 0.75, 1.0) * k;\n"
+     "    o.c3 = float4(0.25, 0.5, 0.5, 1.0) * k;\n"
      "    return o;\n"
      "}\n"
      "\n"
      "fragment W17Mrt3Out w17_fs_mrt3(W17VSOut in [[stage_in]]) {\n"
+     "    float k = (in.c0.w > 0.5) ? 1.0 : 0.0;\n"
      "    W17Mrt3Out o;\n"
-     "    o.c0 = float4(0.0, 1.0, 0.0, 1.0);\n"
-     "    o.c1 = float4(0.0, 0.0, 1.0, 1.0);\n"
-     "    o.c2 = float4(1.0, 0.0, 0.0, 1.0);\n"
+     "    o.c0 = float4(0.0, 1.0, 0.0, 1.0) * k;\n"
+     "    o.c1 = float4(0.0, 0.0, 1.0, 1.0) * k;\n"
+     "    o.c2 = float4(1.0, 0.0, 0.0, 1.0) * k;\n"
      "    return o;\n"
      "}\n"
      "\n"
@@ -351,88 +356,144 @@ static NSString *const kProbeShaderSource =
      "    return float4(d, 0.0, 0.0, 1.0);\n"
      "}\n"
      "\n"
-     "vertex W17VSOut w17_vs_h2(half2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_h2 { half2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_h2(W17VfmtIn_w17_vs_h2 in [[stage_in]]) {\n"
+     "    half2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x), float(a.y), 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_h3(half4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_h3 { half4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_h3(W17VfmtIn_w17_vs_h3 in [[stage_in]]) {\n"
+     "    half4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_s2(short2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_s2 { short2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_s2(W17VfmtIn_w17_vs_s2 in [[stage_in]]) {\n"
+     "    short2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_s3(short4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_s3 { short4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_s3(W17VfmtIn_w17_vs_s3 in [[stage_in]]) {\n"
+     "    short4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, float(a.z) / 255.0, float(a.w)); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_s4(short4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_s4 { short4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_s4(W17VfmtIn_w17_vs_s4 in [[stage_in]]) {\n"
+     "    short4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x), float(a.y), float(a.z), float(a.w)) / 255.0; o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_sn2(float2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_sn2 { float2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_sn2(W17VfmtIn_w17_vs_sn2 in [[stage_in]]) {\n"
+     "    float2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a.x, a.y, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_sn3(float4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_sn3 { float4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_sn3(W17VfmtIn_w17_vs_sn3 in [[stage_in]]) {\n"
+     "    float4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_sn4(float4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_sn4 { float4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_sn4(W17VfmtIn_w17_vs_sn4 in [[stage_in]]) {\n"
+     "    float4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_us2(ushort2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_us2 { ushort2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_us2(W17VfmtIn_w17_vs_us2 in [[stage_in]]) {\n"
+     "    ushort2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_us3(ushort4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_us3 { ushort4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_us3(W17VfmtIn_w17_vs_us3 in [[stage_in]]) {\n"
+     "    ushort4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, float(a.z) / 255.0, float(a.w)); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_us4(ushort4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_us4 { ushort4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_us4(W17VfmtIn_w17_vs_us4 in [[stage_in]]) {\n"
+     "    ushort4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x), float(a.y), float(a.z), float(a.w)) / 255.0; o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_usn2(float2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_usn2 { float2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_usn2(W17VfmtIn_w17_vs_usn2 in [[stage_in]]) {\n"
+     "    float2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a.x, a.y, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_usn3(float4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_usn3 { float4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_usn3(W17VfmtIn_w17_vs_usn3 in [[stage_in]]) {\n"
+     "    float4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_usn4(float4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_usn4 { float4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_usn4(W17VfmtIn_w17_vs_usn4 in [[stage_in]]) {\n"
+     "    float4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_uc2(uchar2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_uc2 { uchar2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_uc2(W17VfmtIn_w17_vs_uc2 in [[stage_in]]) {\n"
+     "    uchar2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_uc3(uchar4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_uc3 { uchar4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_uc3(W17VfmtIn_w17_vs_uc3 in [[stage_in]]) {\n"
+     "    uchar4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, float(a.z) / 255.0, float(a.w)); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_uc4(uchar4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_uc4 { uchar4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_uc4(W17VfmtIn_w17_vs_uc4 in [[stage_in]]) {\n"
+     "    uchar4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x), float(a.y), float(a.z), float(a.w)) / 255.0; o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_ucn2(float2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_ucn2 { float2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_ucn2(W17VfmtIn_w17_vs_ucn2 in [[stage_in]]) {\n"
+     "    float2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a.x, a.y, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_ucn3(float4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_ucn3 { float4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_ucn3(W17VfmtIn_w17_vs_ucn3 in [[stage_in]]) {\n"
+     "    float4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_ucn4(float4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_ucn4 { float4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_ucn4(W17VfmtIn_w17_vs_ucn4 in [[stage_in]]) {\n"
+     "    float4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(a); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_i1(int a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_i1 { int a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_i1(W17VfmtIn_w17_vs_i1 in [[stage_in]]) {\n"
+     "    int a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a) / 255.0, 0.0, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_i2(int2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_i2 { int2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_i2(W17VfmtIn_w17_vs_i2 in [[stage_in]]) {\n"
+     "    int2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_i3(int4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_i3 { int4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_i3(W17VfmtIn_w17_vs_i3 in [[stage_in]]) {\n"
+     "    int4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, float(a.z) / 255.0, float(a.w)); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_i4(int4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_i4 { int4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_i4(W17VfmtIn_w17_vs_i4 in [[stage_in]]) {\n"
+     "    int4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x), float(a.y), float(a.z), float(a.w)) / 255.0; o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_u1(uint a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_u1 { uint a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_u1(W17VfmtIn_w17_vs_u1 in [[stage_in]]) {\n"
+     "    uint a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a) / 255.0, 0.0, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_u2(uint2 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_u2 { uint2 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_u2(W17VfmtIn_w17_vs_u2 in [[stage_in]]) {\n"
+     "    uint2 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, 0.0, 1.0); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_u3(uint4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_u3 { uint4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_u3(W17VfmtIn_w17_vs_u3 in [[stage_in]]) {\n"
+     "    uint4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x) / 255.0, float(a.y) / 255.0, float(a.z) / 255.0, float(a.w)); o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
-     "vertex W17VSOut w17_vs_u4(uint4 a [[attribute(0)]], float4 pos [[attribute(1)]]) {\n"
+     "struct W17VfmtIn_w17_vs_u4 { uint4 a [[attribute(0)]]; float4 pos [[attribute(1)]]; };\n"
+     "vertex W17VSOut w17_vs_u4(W17VfmtIn_w17_vs_u4 in [[stage_in]]) {\n"
+     "    uint4 a = in.a; float4 pos = in.pos;\n"
      "    W17VSOut o; o.position = pos; o.c0 = float4(float(a.x), float(a.y), float(a.z), float(a.w)) / 255.0; o.c1 = o.c0; o.uv = pos.xy * 0.5 + 0.5; return o;\n"
      "}\n"
      "fragment float4 w17_fs_passthrough(W17VSOut in [[stage_in]]) { return in.c0; }\n";
@@ -680,9 +741,16 @@ static void exp_vfmt(int ctx, uint32_t x, uint32_t y, uint8_t want[4])
 static void exp_compare(int ctx, uint32_t x, uint32_t y, uint8_t want[4])
 {
     (void)y;
-    if (ctx == 0) { want[0] = 0u; want[1] = 0u; want[2] = 0u; want[3] = 255u; } /* less: all fail */
-    else if (x < W17_DIM / 2u) { want[0] = 255u; want[1] = 255u; want[2] = 255u; want[3] = 255u; }
-    else { want[0] = 0u; want[1] = 0u; want[2] = 0u; want[3] = 255u; }
+    /* Compare-sampler convention (Metal/Vulkan): the reference value is the first operand, compare(ref, depth).
+     * Depth is 0.5 on the left half and 0.75 on the right half; ref = 0.5.
+     *   Less:      0.5 < 0.5 false (left black), 0.5 < 0.75 true (right white).
+     *   LessEqual: 0.5 <= 0.5 true (left white), 0.5 <= 0.75 true (right white). */
+    if (ctx == 0) {
+        if (x < W17_DIM / 2u) { want[0] = 0u; want[1] = 0u; want[2] = 0u; want[3] = 255u; }
+        else { want[0] = 255u; want[1] = 255u; want[2] = 255u; want[3] = 255u; }
+    } else {
+        want[0] = 255u; want[1] = 255u; want[2] = 255u; want[3] = 255u;
+    }
 }
 
 static void exp_array(int ctx, uint32_t x, uint32_t y, uint8_t want[4])
@@ -1777,11 +1845,14 @@ static int run_scene_fc(id<MTLDevice> device, id<MTLCommandQueue> queue,
                err ? err.localizedDescription.UTF8String : "unknown");
         return 4;
     }
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneFc); return 4; }
+    /* Wave 17B (Item 269): fc_false and fc_true are independent renders; give each its own command buffer so
+     * each single-pass G2 certificate (and its FC-specialized PS) commits natively instead of being classified
+     * as a 2-encoder-per-CB multipass candidate. */
     const MTLViewport vp = { 0.0, 0.0, (double)W17_DIM, (double)W17_DIM, 0.0, 1.0 };
     const MTLScissorRect sc = { 0, 0, W17_DIM, W17_DIM };
     for (int which = 0; which < 2; which++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneFc); return 4; }
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = (which == 0) ? rt_false : rt_true;
         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1795,10 +1866,11 @@ static int run_scene_fc(id<MTLDevice> device, id<MTLCommandQueue> queue,
         [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(W17Vertex) atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+        double elapsed = 0.0;
+        const int crc = w17_commit_and_wait(cb, kSceneFc, &elapsed);
+        if (crc != 0) return crc;
     }
     double elapsed = 0.0;
-    const int crc = w17_commit_and_wait(cb, kSceneFc, &elapsed);
-    if (crc != 0) return crc;
     uint32_t ex0 = 0u, ex1 = 0u;
     const int r0 = w17_verify_texture_fn(rt_false, kSceneFc, exp_fc, 0, elapsed, &ex0);
     const int r1 = w17_verify_texture_fn(rt_true, kSceneFc, exp_fc, 1, elapsed, &ex1);

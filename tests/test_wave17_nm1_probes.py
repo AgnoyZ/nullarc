@@ -92,6 +92,22 @@ def main() -> int:
         failures.append(f"{realapp_src} must not #import QuartzCore (links Metal+Foundation only)")
     if "#import <AppKit" in src_realapp or "#include <AppKit" in src_realapp:
         failures.append(f"{realapp_src} must resolve AppKit at live time only (no link dependency)")
+    # Wave 17B (Item 269) A2 probe fixes: borderless NSWindow (styleMask 0, not Titled 1) and AppKit dlopen
+    # before CAMetalLayer is realized.
+    if "rect, (NSUInteger)0 /* NSWindowStyleMaskBorderless" not in src_realapp:
+        failures.append(f"{realapp_src} must pass NSWindowStyleMaskBorderless (0) to initWithContentRect:")
+    if "(NSUInteger)1 /* NSWindowStyleMaskBorderless" in src_realapp:
+        failures.append(f"{realapp_src} still passes the titled styleMask 1 for the borderless window")
+    try:
+        layer_fn = src_realapp.index("static id rap_cametal_layer_new(void)")
+        layer_end = src_realapp.index("\n}", layer_fn)
+        layer_body = src_realapp[layer_fn:layer_end]
+        ak = layer_body.index('dlopen("/System/Library/Frameworks/AppKit.framework/AppKit"')
+        cls = layer_body.index('NSClassFromString(@"CAMetalLayer")')
+        if not ak < cls:
+            failures.append(f"{realapp_src} must dlopen AppKit before NSClassFromString(@\"CAMetalLayer\")")
+    except ValueError:
+        failures.append(f"{realapp_src} rap_cametal_layer_new must dlopen AppKit and resolve CAMetalLayer")
     # The AppKit dlopen/NSWindow attach must be called only inside the live windowed layer setup.
     attach_call = src_realapp.index("if (!rap_attach_layer_to_window(layer))")
     live_fn = src_realapp.index("static int run_live_plain_rt(")
