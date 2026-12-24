@@ -2076,6 +2076,8 @@ size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture 
         const g2_rt_pipeline *pl = &cap->pipes[pidx];
         const nvmtl_g2_runtime_pipeline *pd = &pl->desc;
         if (pd->vertex_attr_count > 0u || pd->has_vertex_descriptor) {
+            /* Wave 18A (Item 270): mirror the encoder's 16-byte VIN table start alignment. */
+            need = (need + (G2_VIN_STAGE_ALIGN - 1u)) & ~(size_t)(G2_VIN_STAGE_ALIGN - 1u);
             need += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES;
             /* Wave 17B (Item 269): reserve aux space for vertex-format conversion staging (non-direct
              * AIR-typed attributes of non-indexed draws). Encode fails closed if the budget is exceeded. */
@@ -2097,6 +2099,8 @@ size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture 
                     need = (need + (G2_VIN_STAGE_ALIGN - 1u)) & ~(size_t)(G2_VIN_STAGE_ALIGN - 1u);
                     const size_t add = (size_t)dd->vertex_count * (size_t)rec;
                     if (need + add <= (size_t)G2_VIN_CONVERT_MAX_TOTAL) need += add;
+                    /* Wave 18A (Item 270): align the cursor after each staged conversion block. */
+                    need = (need + (G2_VIN_STAGE_ALIGN - 1u)) & ~(size_t)(G2_VIN_STAGE_ALIGN - 1u);
                 }
             }
             need += NVMTL_G2_RUNTIME_VBO_TABLE_BYTES;
@@ -2508,8 +2512,11 @@ static int g2_rt_build_draw_exp(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A84_VGT_PRIMITIVEID_EN, 0u);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028708_SPI_SHADER_IDX_FORMAT,
                         NVMTL_S_028708_IDX0_EXPORT_FORMAT(NVMTL_V_028708_SPI_SHADER_1COMP));
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02870C_SPI_SHADER_POS_FORMAT,
-                        NVMTL_S_02870C_POS0_EXPORT_FORMAT(NVMTL_V_02870C_SPI_SHADER_4COMP));
+    /* Wave 18A (Item 270): carry the compiled VS SPI_SHADER_POS_FORMAT (POS0=4COMP | POS1=4COMP when
+     * the VS exports [[point_size]]); legacy descriptors that omit it keep POS0=4COMP. */
+    const uint32_t vs_pos_fmt = d->vs.spi_shader_pos_format
+        ? d->vs.spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT;
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02870C_SPI_SHADER_POS_FORMAT, vs_pos_fmt);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_0286C4_SPI_VS_OUT_CONFIG, vs_out_cfg);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP,
                         NVMTL_S_0287FC_MAX_VERTS_PER_SUBGROUP(128u));
@@ -2960,12 +2967,27 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
         if (err) *err = "G2 requires Wave32 VS/PS";
         return -1;
     }
+    const uint32_t vs_pos_fmt = vs->spi_shader_pos_format;
+    const uint32_t d_vs_pos_fmt = d->vs.spi_shader_pos_format
+        ? d->vs.spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT;
     if (vs->rsrc1 != d->vs.rsrc1 || vs->rsrc2 != d->vs.rsrc2 ||
         vs->rsrc3 != d->vs.rsrc3 || vs->rsrc4 != d->vs.rsrc4 ||
         vs->wave_size != d->vs.wave_size || vs->user_sgprs != d->vs.user_sgpr_count ||
         vs->vs_param_exports != d->vs.vs_param_exports ||
-        vs->pa_cl_vs_out_cntl != d->vs.pa_cl_vs_out_cntl) {
+        vs->pa_cl_vs_out_cntl != d->vs.pa_cl_vs_out_cntl ||
+        vs_pos_fmt != d_vs_pos_fmt) {
         if (err) *err = "VS descriptor disagrees with compiled metadata";
+        return -1;
+    }
+    /* Wave 18A (Item 270): SPI_SHADER_POS_FORMAT must export POS0; USE_VTX_POINT_SIZE makes the PA read
+     * the point size from the POS1 export slot, so a disabled POS1 would rasterise a zero-size point. */
+    if ((d_vs_pos_fmt & NVMTL_S_02870C_POS0_EXPORT_FORMAT(0xFu)) == 0u) {
+        if (err) *err = "G2 SPI_SHADER_POS_FORMAT requires a non-zero POS0 export";
+        return -1;
+    }
+    if ((d->vs.pa_cl_vs_out_cntl & NVMTL_G2_S_02881C_USE_VTX_POINT_SIZE(1u)) != 0u &&
+        (d_vs_pos_fmt & NVMTL_G2_S_02870C_POS1_EXPORT_FORMAT(0xFu)) == 0u) {
+        if (err) *err = "G2 PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE requires SPI_SHADER_POS_FORMAT POS1 export";
         return -1;
     }
     if (ps->rsrc1 != d->ps.rsrc1 || ps->rsrc2 != d->ps.rsrc2 ||
@@ -5637,14 +5659,17 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             const uint32_t vs_base = 2u * vs_nb + ((vsc->vs_param_exports > 0u) ? 4u : 0u);
             const int need_vin = (vsc->num_inputs > 0u) ? 1 : 0;
             if (need_vin) {
-                const uint32_t tab_off = aux_used;
+                /* Wave 18A (Item 270): each aux allocation (VIN table, staged conversion records, VBO
+                 * V# table) is 16-byte aligned; the previous draw's staged records can end at 8 mod 16. */
+                const uint32_t tab_off = (aux_used + (G2_VIN_STAGE_ALIGN - 1u)) &
+                                         ~(G2_VIN_STAGE_ALIGN - 1u);
                 if (io->aux_va == 0ull || (io->aux_va & 63ull) != 0ull || !io->aux_cpu_buf ||
                     io->aux_cap < tab_off + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
                     fail_msg = "vertex stage_in requires a 64B-aligned aux staging slot";
                     goto fail;
                 }
-                aux_used += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES;
+                aux_used = tab_off + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES;
                 uint8_t *tab = (uint8_t *)io->aux_cpu_buf + tab_off;
                 memset(tab, 0, NVMTL_G2_RUNTIME_VIN_TABLE_BYTES);
                 for (uint32_t a = 0u; a < d->vertex_attr_count; a++) {
@@ -5719,7 +5744,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                                     goto fail;
                                 }
                             }
-                            aux_used = stage_off + (uint32_t)stage_bytes;
+                            aux_used = (stage_off + (uint32_t)stage_bytes + (G2_VIN_STAGE_ALIGN - 1u)) &
+                                       ~(G2_VIN_STAGE_ALIGN - 1u);
                             bva = io->aux_va + (uint64_t)stage_off;
                             stride = rec;
                             off = 0u;
@@ -5768,6 +5794,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         d->vs.rsrc4 = vsc->rsrc4;
         d->vs.vs_param_exports = vsc->vs_param_exports;
         d->vs.pa_cl_vs_out_cntl = vsc->pa_cl_vs_out_cntl;
+        d->vs.spi_shader_pos_format = vsc->spi_shader_pos_format
+            ? vsc->spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT;
         d->vs.user_sgpr_count = vsc->user_sgprs;
 
         d->ps.isa_va = 0ull;

@@ -100,6 +100,7 @@ typedef struct {
     int force_vs_inputs;     /* default 0: VS [[stage_in]] vertex-input table present */
     uint32_t force_vs_dw0;   /* 0 = default NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0 */
     uint32_t force_pa_cl_vs_out; /* Wave 17B: compiled PA_CL_VS_OUT_CNTL (point_size export) */
+    uint32_t force_vs_pos_format; /* Wave 18A: compiled SPI_SHADER_POS_FORMAT (0 => legacy 4) */
     int force_ps_cntl0;          /* Wave 17B: override spi_ps_input_cntl[0] (0 = default) */
     int force_tex_binding_map;   /* Wave 17B: emit has_binding_map with the texture kind below */
     int force_tex_kind;          /* >=0: kind of the first texture slot in the binding map */
@@ -135,7 +136,7 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->user_sgprs = us;
     s->num_outputs = (uint32_t)(exports > 0 ? 1 : 0);
     s->spi_vs_out_config = exports > 0 ? NVMTL_S_0286C4_VS_EXPORT_COUNT((uint32_t)(exports - 1)) : 0x80u;
-    s->spi_shader_pos_format = 4u;
+    s->spi_shader_pos_format = c->force_vs_pos_format ? c->force_vs_pos_format : 4u;
     s->pa_cl_vs_out_cntl = c->force_pa_cl_vs_out;
     s->vs_param_exports = (uint32_t)(exports > 0 ? exports : 0);
     s->vs_has_attr_ring = exports > 0 ? 1u : 0u;
@@ -8542,6 +8543,7 @@ static void test_wave17b_point_sprite_emit(void)
     o.prim_type = NVMTL_G2_MTL_PRIM_POINT;
     rig_build_scene(&r, &o);
     r.mc.force_pa_cl_vs_out = 0x01210000u; /* USE_VTX_POINT_SIZE | MISC_VEC/SIDE_BUS (compiled [[point_size]]) */
+    r.mc.force_vs_pos_format = 0x44u;      /* Wave 18A: POS0=4COMP | POS1=4COMP (PSIZE export slot) */
     r.mc.force_ps_interp = 1;
     r.mc.force_ps_cntl0 = 0x00020020;       /* PT_SPRITE_TEX(1) | OFFSET(0x20) for [[point_coord]] */
     rig_install_hook(&r);
@@ -8570,11 +8572,41 @@ static void test_wave17b_point_sprite_emit(void)
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, &v) == 0 &&
           v == 0x01210000u,
           "W17B PA_CL_VS_OUT_CNTL carries compiled USE_VTX_POINT_SIZE from the VS");
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_R_02870C_SPI_SHADER_POS_FORMAT, &v) == 0 &&
+          v == 0x00000044u,
+          "W18A SPI_SHADER_POS_FORMAT carries compiled POS0=4COMP | POS1=4COMP for the point-size VS");
     CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 0u, NVMTL_G2_R_028644_SPI_PS_INPUT_CNTL_0, &v) == 0 &&
           v == 0x00020020u,
           "W17B SPI_PS_INPUT_CNTL_0 carries PT_SPRITE_TEX for the [[point_coord]] slot");
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
+
+    /* Wave 18A: USE_VTX_POINT_SIZE with POS1 disabled must fail closed (zero-size point rasterisation). */
+    {
+        test_rig rbad;
+        scene_opts obad;
+        rig_init(&rbad);
+        scene_opts_defaults(&obad);
+        obad.set_pipe = 1;
+        memset(&obad.pipe, 0, sizeof obad.pipe);
+        obad.pipe.color_attachment_count = 1u;
+        obad.pipe.sample_count = 1u;
+        obad.pipe.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        obad.pipe.color_write_mask[0] = 0xFu;
+        obad.prim_set = 1;
+        obad.prim_type = NVMTL_G2_MTL_PRIM_POINT;
+        rig_build_scene(&rbad, &obad);
+        rbad.mc.force_pa_cl_vs_out = 0x01210000u;
+        rbad.mc.force_vs_pos_format = 0x04u; /* POS0 only: POS1 export missing */
+        rig_install_hook(&rbad);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc_bad = nvmtl_g2_runtime_encode_and_submit(rbad.cap, &rbad.io, &rbad.res);
+        CHECK(rc_bad == -1 && rbad.m.submit_calls == 0 &&
+              strstr(nvmtl_g2_runtime_last_error(), "POS1 export") != NULL,
+              "W18A USE_VTX_POINT_SIZE without SPI_SHADER_POS_FORMAT POS1 export fails closed");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&rbad);
+    }
 
     /* Pure-C descriptor-table check: PA_CL_VS_OUT_CNTL default 0 still accepted (no point_size export). */
     {
@@ -8586,6 +8618,9 @@ static void test_wave17b_point_sprite_emit(void)
         CHECK(rc2 == 0 && test_ib_find_reg(r2.m.last_ib, r2.m.last_ib_dwords, 0u,
                                            NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, &v) == 0 && v == 0u,
               "W17B default pipeline still emits PA_CL_VS_OUT_CNTL=0 and sprite defaults");
+        CHECK(test_ib_find_reg(r2.m.last_ib, r2.m.last_ib_dwords, 0u,
+                               NVMTL_R_02870C_SPI_SHADER_POS_FORMAT, &v) == 0 && v == 0x00000004u,
+              "W18A default pipeline emits SPI_SHADER_POS_FORMAT=POS0_4COMP (0x04)");
         nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
         rig_destroy(&r2);
     }
@@ -8655,9 +8690,9 @@ static void test_wave17b_vdesc_conversion_encode(void)
     if (rc != 0) fprintf(stderr, "W17B vdesc conversion encode failed: %s\n", nvmtl_g2_runtime_last_error());
     CHECK(rc == 0 && r.res.draws_emitted == 1u && r.m.submit_calls == 1 && r.m.host_vbo_lookups == 1,
           "W17B Half3 stage_in draw encodes with one host lookup");
-    CHECK(need == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 3u * 8u + NVMTL_G2_RUNTIME_VBO_TABLE_BYTES &&
-          r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 3u * 8u,
-          "W17B aux budget reserves the exact converted-record bytes (3 x 8B Half3)");
+    CHECK(need == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 32u + NVMTL_G2_RUNTIME_VBO_TABLE_BYTES &&
+          r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 32u,
+          "W17B/W18A aux budget reserves the 16B-aligned converted-record bytes (3 x 8B Half3 -> 32B)");
     uint64_t e0va = 0ull, e1va = 0ull; uint32_t e0s = 0u, e0o = 0u, e1s = 0u, e1o = 0u;
     memcpy(&e0va, aux + 0u, 8u); memcpy(&e0s, aux + 8u, 4u); memcpy(&e0o, aux + 12u, 4u);
     memcpy(&e1va, aux + 16u, 8u); memcpy(&e1s, aux + 24u, 4u); memcpy(&e1o, aux + 28u, 4u);
@@ -8774,6 +8809,128 @@ static void test_wave17b_vdesc_conversion_encode(void)
     CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 && r.m.submit_calls == 0 &&
           strstr(nvmtl_g2_runtime_last_error(), "vertex-input type is unsupported") != NULL,
           "W17B unrecognised AIR vertex-input type fails closed");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+    free(aux);
+}
+
+/* Wave 18A (Item 270): two-draw Half3 conversion + stage_in keeps both VIN tables 16B aligned. */
+static void test_wave18a_two_draw_vfmt_aux_align(void)
+{
+    static const char *kAir =
+        "!5 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, "
+        "!\"air.arg_type_name\", !\"half4\", !\"air.arg_name\", !\"a\"}\n"
+        "!6 = !{i32 1, !\"air.vertex_input\", !\"air.location_index\", i32 1, i32 1, "
+        "!\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"pos\"}\n";
+    uint8_t host[256];
+    uint8_t *aux = (uint8_t *)calloc(4096u, 1u);
+    if (!aux) { CHECK(0, "aux alloc"); return; }
+    memset(host, 0xEE, sizeof host);
+    for (int v = 0; v < 3; v++) {
+        uint8_t *rec = host + (size_t)v * 32u;
+        const uint16_t hs[3] = { (uint16_t)(0x3400u + (uint16_t)v * 0x0400u), 0x3800u, 0x3A00u };
+        memcpy(rec + 0, hs, 6u);
+        const float pos[4] = { 0.25f * (float)v, 0.5f, 0.0f, 1.0f };
+        memcpy(rec + 16, pos, 16u);
+    }
+
+    nvmtl_g2_runtime_pipeline pd;
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    pd.color_write_mask[0] = 0xFu;
+    pd.has_vertex_descriptor = 1;
+    pd.vertex_attr_count = 2u;
+    pd.vertex_attrs[0] = (nvmtl_g2_runtime_vertex_attr){ .attribute_index = 0u, .buffer_index = 0u,
+                            .offset = 0u, .format = NVMTL_G2_MTL_VFMT_HALF3 };
+    pd.vertex_attrs[1] = (nvmtl_g2_runtime_vertex_attr){ .attribute_index = 1u, .buffer_index = 0u,
+                            .offset = 16u, .format = NVMTL_G2_MTL_VFMT_FLOAT4 };
+    pd.vertex_layout_count = 1u;
+    pd.vertex_layouts[0].present = 1u;
+    pd.vertex_layouts[0].stride_bytes = 32u;
+    pd.vertex_layouts[0].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+    pd.vertex_layouts[0].step_rate = 1u;
+
+    scene_opts o;
+    scene_opts_defaults(&o);
+    o.set_pipe = 1; o.pipe = pd;
+    o.with_vbo = 1; o.vbo_stride = 32u; o.vbo_size = 256ull;
+    o.draw_count = 2; o.vertex_count = 3u;
+    o.vs_air_text = kAir;
+
+    test_rig r;
+    rig_init(&r);
+    rig_build_scene(&r, &o);
+    r.m.host_vbo = host;
+    r.mc.force_vs_nbuffers = 0;
+    r.mc.force_vs_inputs = 2;
+    r.mc.force_vs_exports = 1;
+    r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const uint32_t need = (uint32_t)nvmtl_g2_runtime_capture_aux_bytes_needed(r.cap);
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18A two-draw Half3 encode failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.res.draws_emitted == 2u && r.m.submit_calls == 1,
+          "W18A two-draw Half3 conversion + stage_in encodes both draws");
+    /* Per draw: aligned VIN table (512) + aligned staged block (3 x 8B -> 32B) + VBO table reserve. */
+    CHECK(need == 2u * (NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 32u + NVMTL_G2_RUNTIME_VBO_TABLE_BYTES) &&
+          r.res.aux_bytes_written == 2u * (NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 32u),
+          "W18A two-draw aux_bytes_needed mirrors the aligned encoder cursor exactly");
+
+    /* Recover each draw's VIN table BDA from the VS user SGPRs (slots 4/5: GS_0 + 16/20). */
+    uint64_t vin_va[2] = { 0ull, 0ull };
+    int vin_seen[2] = { 0, 0 };
+    uint32_t cur_draw = 0u, lo[2] = { 0u, 0u }, hi[2] = { 0u, 0u };
+    int have_lo[2] = { 0, 0 }, have_hi[2] = { 0, 0 };
+    size_t pos = 0u;
+    while (pos < r.m.last_ib_dwords) {
+        const uint32_t hdr = r.m.last_ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (payload > r.m.last_ib_dwords - pos - 1u) break;
+        if (op == NVMTL_GFX11_PKT3_SET_SH_REG && payload >= 2u) {
+            const uint32_t base = NVMTL_GFX11_SH_REG_BASE + ((r.m.last_ib[pos + 1u] & 0xFFFFu) << 2);
+            for (uint32_t k = 0u; k < payload - 1u; k++) {
+                const uint32_t reg = base + k * 4u;
+                if (cur_draw < 2u && reg == NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 16u) {
+                    lo[cur_draw] = r.m.last_ib[pos + 2u + k]; have_lo[cur_draw] = 1;
+                } else if (cur_draw < 2u && reg == NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 20u) {
+                    hi[cur_draw] = r.m.last_ib[pos + 2u + k]; have_hi[cur_draw] = 1;
+                }
+            }
+        } else if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) {
+            if (cur_draw < 2u && have_lo[cur_draw] && have_hi[cur_draw]) {
+                vin_va[cur_draw] = ((uint64_t)hi[cur_draw] << 32) | lo[cur_draw];
+                vin_seen[cur_draw] = 1;
+            }
+            cur_draw++;
+        }
+        pos += 1u + (size_t)payload;
+    }
+    CHECK(vin_seen[0] && vin_seen[1] &&
+          (vin_va[0] % 16ull) == 0ull && (vin_va[1] % 16ull) == 0ull &&
+          vin_va[0] == T_AUX_VA && vin_va[1] == T_AUX_VA + 544ull,
+          "W18A both draws' vin_table_va are 16B aligned (second table at aux+544 after 32B staging)");
+
+    uint64_t bva0 = 0ull, bva1 = 0ull; uint32_t s0 = 0u, o0 = 0u, s1 = 0u, o1 = 0u;
+    memcpy(&bva0, aux + 0u, 8u); memcpy(&s0, aux + 8u, 4u); memcpy(&o0, aux + 12u, 4u);
+    memcpy(&bva1, aux + 544u, 8u); memcpy(&s1, aux + 552u, 4u); memcpy(&o1, aux + 556u, 4u);
+    CHECK(bva0 == T_AUX_VA + 512ull && s0 == 8u && o0 == 0u &&
+          bva1 == T_AUX_VA + 1056ull && s1 == 8u && o1 == 0u,
+          "W18A draw 0/1 VIN entries point at 16B-aligned staged Half3 blocks (aux+512, aux+1056)");
+
+    int rec_ok = 1;
+    for (int d = 0; d < 2; d++) {
+        const size_t base = (d == 0) ? 512u : 1056u;
+        for (int v = 0; v < 3; v++) {
+            const uint16_t want[4] = { (uint16_t)(0x3400u + (uint16_t)v * 0x0400u), 0x3800u, 0x3A00u, 0x3C00u };
+            if (memcmp(aux + base + (size_t)v * 8u, want, 8u) != 0) rec_ok = 0;
+        }
+    }
+    CHECK(rec_ok, "W18A both draws stage converted Half3 records with synthesized W=1.0");
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
     free(aux);
@@ -8912,7 +9069,7 @@ static void test_wave17b_live_dylib_fixes(void)
             memcpy(&e0va, aux, 8u); memcpy(&e0s, aux + 8u, 4u); memcpy(&e0o, aux + 12u, 4u);
             static const uint8_t wantrec[8] = { 0x00,0x34, 0x00,0x38, 0x00,0x3A, 0x00,0x3C };
             CHECK(rc == 0 && r.m.submit_calls == 1 && hook_calls == 0 &&
-                  r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 3u * 8u &&
+                  r.res.aux_bytes_written == NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + 32u &&
                   e0va == T_AUX_VA + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES && e0s == 8u && e0o == 0u &&
                   memcmp(aux + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES, wantrec, 8u) == 0,
                   "W17B real dylib + Half3 stage_in: native encode stages W=1.0 record with 0 hook calls");
@@ -8935,9 +9092,25 @@ static void test_wave17b_live_dylib_fixes(void)
         const int pook = nvmtl_g2_runtime_compile_graphics_air(ps_pt_only, NULLARC_AIR_NIR_STAGE_FRAGMENT, &pso) == 0;
         if (!vok) fprintf(stderr, "W17B live VS point_size: %s\n", nvmtl_g2_runtime_last_compile_error());
         if (!pok) fprintf(stderr, "W17B live PS point_coord: %s\n", nvmtl_g2_runtime_last_compile_error());
-        CHECK(vok && (vsm.pa_cl_vs_out_cntl & 0x00010000u) != 0u &&
+        CHECK(vok && vsm.spi_shader_pos_format == 0x44u &&
+              (vsm.pa_cl_vs_out_cntl & 0x00010000u) != 0u &&
               (vsm.pa_cl_vs_out_cntl & 0x00200000u) != 0u && (vsm.pa_cl_vs_out_cntl & 0x01000000u) != 0u,
-              "W17B real dylib: [[point_size]] VS sets PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE|MISC export bits");
+              "W17B/W18A real dylib: [[point_size]] VS sets POS0|POS1=4COMP and PA_CL_VS_OUT_CNTL USE_VTX_POINT_SIZE|MISC export bits");
+        int pos0_export = 0, psize_pos1 = 0;
+        if (vok && vsm.isa && vsm.isa_bytes >= 8u) {
+            const uint32_t *dw = (const uint32_t *)(const void *)vsm.isa;
+            const uint32_t ndw = vsm.isa_bytes / 4u;
+            for (uint32_t i = 0u; i < ndw; i++) {
+                const uint32_t w = dw[i];
+                if ((w & 0xFC000000u) != 0xF8000000u) continue; /* GFX11 EXP (aco_assembler.cpp) */
+                const uint32_t dest = (w >> 4) & 0x3Fu;
+                const uint32_t mask = w & 0xFu;
+                if (dest == 12u) pos0_export = 1;               /* V_008DFC_SQ_EXP_POS */
+                if (dest == 13u && mask == 0x1u) psize_pos1 = 1; /* POS1, PSIZE lane only */
+            }
+        }
+        CHECK(vok && pos0_export && psize_pos1,
+              "W18A real dylib: ac_nir_lower_ngg_nogs exports POS0 and PSIZE to POS1 (EXP dest=13 mask=0x1)");
         CHECK(pok && pook && pso.spi_ps_input_cntl_count == 1u && pso.spi_ps_input_cntl[0] == 0x00020020u &&
               psm.spi_ps_input_cntl_count == 2u && psm.spi_ps_input_cntl[1] == 0x00020020u,
               "W17B real dylib: [[point_coord]] allocates PT_SPRITE_TEX(1)|OFFSET(0x20) PS input slot");
@@ -9104,6 +9277,7 @@ int main(void)
     test_wave17b_tex_kind_gate_hook();
     test_wave17b_point_sprite_emit();
     test_wave17b_vdesc_conversion_encode();
+    test_wave18a_two_draw_vfmt_aux_align();
     test_wave17b_case_c_event_only_blit_rec();
     test_wave17b_live_dylib_fixes();
 
