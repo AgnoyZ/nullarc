@@ -66,8 +66,13 @@ extern "C" {
 
 #define NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS    4u   /* Wave 16 W16-NM2: MRT0..MRT3 */
 #define NVMTL_G2_RUNTIME_MAX_PIPELINES        128u /* Wave 16 W16-NM2: raised 32 -> 128 */
-#define NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS   8u
-#define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 8u
+/* Wave 18B (Item 272): capture vertex/fragment buffer slots to Metal breadth (indices 0..31; Metal allows
+ * 0..30). The compact G2 BDA slot cap (NVMTL_G2_MAX_BUFFER_SLOTS = 8) still applies to declared bindings. */
+#define NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS   32u
+#define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 32u
+/* Wave 18B (Item 272): MTLVertexDescriptor layout slots (Metal bufferIndex 0..30). Active layouts are
+ * remapped to compact G2 slots 0..7 at encode/compile validation time. */
+#define NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS   31u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES    8u
 #define NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS    8u
 /* Wave 17 W17-NM2 (Item 269): total Set-0 T#/S# table slots (8 T# + 8 S# = 16 slots x 32B = 512B). */
@@ -338,6 +343,9 @@ int nvmtl_g2_runtime_log_selected(const char *log_env);
 int nvmtl_g2_runtime_log_enabled(void);
 typedef void (*nvmtl_g2_runtime_log_fn)(const char *line, void *ctx);
 void nvmtl_g2_runtime_set_log_hook(nvmtl_g2_runtime_log_fn fn, void *ctx);
+/* Wave 18B (Item 272): emit one structured diagnostic line through the G2 log seam (hook or stderr) when
+ * NVMTL_RENDER_G2_LOG=1. Used by the ObjC commit site for multipass refusal attribution. No-op otherwise. */
+void nvmtl_g2_runtime_log_line(const char *line);
 
 /* Thread-local diagnostic for the most recent nvmtl_g2_runtime_compile_graphics_air() refusal (never NULL). */
 const char *nvmtl_g2_runtime_last_compile_error(void);
@@ -510,11 +518,13 @@ typedef struct {
     int      has_fbfetch;
     int      has_storage_write;
     int      has_vertex_descriptor;
-    /* Wave 10 W10-NM1: bounded MTLVertexDescriptor attribute/layout metadata. */
+    /* Wave 10 W10-NM1: bounded MTLVertexDescriptor attribute/layout metadata.
+     * Wave 18B (Item 272): layouts are indexed by the sparse Metal bufferIndex 0..30; active layouts are
+     * remapped to compact G2 slots 0..7 at encode/compile validation time. */
     uint32_t vertex_attr_count;
     nvmtl_g2_runtime_vertex_attr vertex_attrs[NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS];
-    uint32_t vertex_layout_count; /* number of present layouts (0..8) */
-    nvmtl_g2_runtime_vertex_layout vertex_layouts[NVMTL_G2_MAX_BUFFER_SLOTS];
+    uint32_t vertex_layout_count; /* number of present layouts (0..31) */
+    nvmtl_g2_runtime_vertex_layout vertex_layouts[NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS];
     /* Wave 16 W16-NM2 interface I-1: optional Function Constant specializations for this pipeline.
      * fc_specs points to fc_specs_len nullarc_air_nir_fc_spec_t entries (0/NULL = none). Captured by
      * nvmtl_g2_runtime_capture_set_pipeline() / nvmtl_g2_runtime_set_pipeline_fc() and forwarded to
@@ -672,6 +682,23 @@ void nvmtl_g2_runtime_capture_note_stencil_store_action(nvmtl_g2_runtime_capture
 void nvmtl_g2_runtime_capture_note_visibility_or_counter(nvmtl_g2_runtime_capture *cap,
                                                          int is_visibility, int is_counter);
 void nvmtl_g2_runtime_capture_note_ineligible(nvmtl_g2_runtime_capture *cap, uint64_t fallback_mask);
+/* Wave 18B (Item 272): record the exact rejected sampled-texture shape (raw Metal values) for capture
+ * diagnostics. Bounded: the first offending shape is kept; never changes the frozen ineligible_mask. */
+void nvmtl_g2_runtime_capture_note_texture_shape(nvmtl_g2_runtime_capture *cap,
+                                                 uint32_t slot,
+                                                 uint32_t mtl_tex_type,
+                                                 uint32_t mip_levels,
+                                                 uint32_t array_length,
+                                                 uint32_t sample_count,
+                                                 uint32_t mtl_pixel_format);
+/* Wave 18B (Item 272): record which attachment/plane subresource triggered the attachment-subresource latch
+ * (kind: 0=color, 1=depth, 2=stencil). Bounded: the first offending subresource is kept. */
+void nvmtl_g2_runtime_capture_note_attachment_subresource(nvmtl_g2_runtime_capture *cap,
+                                                          uint32_t kind,
+                                                          uint32_t index,
+                                                          uint32_t level,
+                                                          uint32_t slice,
+                                                          uint32_t depth_plane);
 void nvmtl_g2_runtime_capture_add_native_buf(nvmtl_g2_runtime_capture *cap,
                                              void *native_buf, uint64_t va, uint64_t size);
 void nvmtl_g2_runtime_capture_record_draw(nvmtl_g2_runtime_capture *cap,
@@ -958,6 +985,11 @@ typedef struct {
     uint32_t               pipeline_switches;
     uint32_t               state_switches;
     uint32_t               aux_bytes_written;
+    /* Wave 18B (Item 272): per-draw 64B-aligned PS Set-0 descriptor-table plan. draw_ps_desc_table_va[i]
+     * is the VA wired to nvmtl_g2_draw_t.ps_desc_table_va when Track A's NVMTL_G2_DRAW_HAS_PS_DESC_TABLE
+     * contract is present; always populated so tests can observe the runtime plan. */
+    uint32_t               draw_ps_desc_table_count;
+    uint64_t               draw_ps_desc_table_va[NVMTL_G2_MAX_DRAWS];
     nvmtl_g2_eligibility_t elig;
 } nvmtl_g2_runtime_submit_result;
 
