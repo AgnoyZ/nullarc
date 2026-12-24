@@ -151,6 +151,147 @@ static int air_ll_mentions_function_constants(const char *ll)
            strstr(ll, "MTL_FC_INIT") != NULL;
 }
 
+/* Wave 18B (Item 272): return 1 only for function-constant type names modeled by the runtime FC ABI:
+ * scalar/vector bool/boolean/char/uchar/short/ushort/int/uint/half/float (1..4 components) and scalar
+ * long/ulong. double, struct, array and matrix function constants are unsupported and must fail closed
+ * before dlopen (never silently mis-encoded or truncated). */
+static int air_fc_type_name_supported(const char *tn, size_t tn_len)
+{
+    if (!tn || tn_len == 0u)
+        return 0;
+    size_t b = 0u;
+    while (b < tn_len && tn[b] >= 'a' && tn[b] <= 'z')
+        b++;
+    const size_t base_len = b;
+    unsigned comps = 1u;
+    if (b < tn_len) {
+        if (tn_len - b != 1u)
+            return 0;
+        const char c = tn[b];
+        if (c < '1' || c > '4')
+            return 0;
+        comps = (unsigned)(c - '0');
+        b++;
+    }
+    if (b != tn_len)
+        return 0;
+    if ((base_len == 4u && memcmp(tn, "long", 4u) == 0) ||
+        (base_len == 5u && memcmp(tn, "ulong", 5u) == 0))
+        return comps == 1u;
+    if ((base_len == 4u && memcmp(tn, "bool", 4u) == 0) ||
+        (base_len == 7u && memcmp(tn, "boolean", 7u) == 0) ||
+        (base_len == 4u && memcmp(tn, "char", 4u) == 0) ||
+        (base_len == 5u && memcmp(tn, "uchar", 5u) == 0) ||
+        (base_len == 5u && memcmp(tn, "short", 5u) == 0) ||
+        (base_len == 6u && memcmp(tn, "ushort", 6u) == 0) ||
+        (base_len == 3u && memcmp(tn, "int", 3u) == 0) ||
+        (base_len == 4u && memcmp(tn, "uint", 4u) == 0) ||
+        (base_len == 4u && memcmp(tn, "half", 4u) == 0) ||
+        (base_len == 5u && memcmp(tn, "float", 5u) == 0))
+        return 1;
+    return 0;
+}
+
+/* Validate every !air.function_constants metadata type name before dlopen. Returns 1 when all declared
+ * types are supported (or no FC metadata exists); returns 0 and fills `msg` with a deterministic
+ * fail-closed diagnostic for unsupported/malformed declarations. */
+static int air_fc_metadata_types_supported(const char *ll, char *msg, size_t msg_len)
+{
+    if (!ll)
+        return 1;
+    const char *meta = NULL;
+    size_t meta_len = 0u;
+    const char *p = ll;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        const size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len >= 23u && memcmp(p, "!air.function_constants", 23u) == 0) {
+            const char after = (len > 23u) ? p[23] : '\0';
+            if (after == '\0' || after == ' ' || after == '\t' || after == '=') {
+                meta = p;
+                meta_len = len;
+                break;
+            }
+        }
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    if (!meta)
+        return 1;
+    const char *end = meta + meta_len;
+    const char *q = memchr(meta, '=', meta_len);
+    if (!q)
+        return 1;
+    q++;
+    while (q < end) {
+        const char *bang = memchr(q, '!', (size_t)(end - q));
+        if (!bang)
+            break;
+        q = bang + 1;
+        if (q >= end || *q < '0' || *q > '9')
+            continue;
+        const char *id = bang;
+        while (q < end && *q >= '0' && *q <= '9')
+            q++;
+        const size_t id_len = (size_t)(q - id);
+        /* Locate the metadata node definition `!N = !{...}`. */
+        const char *def = NULL;
+        size_t def_len = 0u;
+        const char *lp = ll;
+        while (*lp) {
+            const char *lnl = strchr(lp, '\n');
+            const size_t llen = lnl ? (size_t)(lnl - lp) : strlen(lp);
+            if (llen > id_len && memcmp(lp, id, id_len) == 0) {
+                size_t k = id_len;
+                while (k < llen && (lp[k] == ' ' || lp[k] == '\t'))
+                    k++;
+                if (k < llen && lp[k] == '=') {
+                    def = lp;
+                    def_len = llen;
+                    break;
+                }
+            }
+            if (!lnl)
+                break;
+            lp = lnl + 1;
+        }
+        if (!def) {
+            snprintf(msg, msg_len,
+                     "AIR function constant metadata node %.*s is missing (fail closed)",
+                     (int)id_len, id);
+            return 0;
+        }
+        /* The first !"..." string literal in the node is the AIR type name. */
+        const char *str = NULL;
+        size_t str_len = 0u;
+        for (size_t i = 0u; i + 2u < def_len; i++) {
+            if (def[i] == '!' && def[i + 1u] == '"') {
+                const char *s = def + i + 2u;
+                const char *close = memchr(s, '"', def_len - (size_t)(s - def));
+                if (!close)
+                    break;
+                str = s;
+                str_len = (size_t)(close - s);
+                break;
+            }
+        }
+        if (!str || !air_fc_type_name_supported(str, str_len)) {
+            if (str && str_len) {
+                snprintf(msg, msg_len,
+                         "AIR function constant type '%.*s' is not supported at runtime (fail closed)",
+                         (int)str_len, str);
+            } else {
+                snprintf(msg, msg_len,
+                         "AIR function constant metadata node %.*s has no type name (fail closed)",
+                         (int)id_len, id);
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Phase 14 runtime fail-closed guard for AIR argument-buffer / bindless descriptor structs (Phase 15 opt-in via
  * NVMTL_AIR_COMPILER_ARGBUF=1 or NVMTL_AIR_COMPILER_PHASE15=1). The descriptor type wrappers are matched too so
  * a module with wrapper types but no `air.indirect_argument` node is still refused before dlopen by default. */
@@ -904,6 +1045,19 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
         set_err(err, err_len, "AIR function constants are not supported at runtime (fail closed)");
         set_compile_diag(out, "AIR function constants are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Wave 18B (Item 272): unsupported FC types (double/struct/array/matrix) fail closed pre-dlopen with a
+     * deterministic diagnostic instead of being silently mis-encoded or reported as a compiler failure. */
+    if (air_ll_mentions_function_constants(ll)) {
+        char fc_type_err[NULLARC_AIR_NIR_DIAG_MAX] = {0};
+        if (!air_fc_metadata_types_supported(ll, fc_type_err, sizeof fc_type_err)) {
+            g_loader.tel.unsupported_fallbacks++;
+            g_loader.tel.fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            set_err(err, err_len, fc_type_err);
+            set_compile_diag(out, fc_type_err);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
     if (fc_spec_count > 0u) {
         char fc_err[NULLARC_AIR_NIR_DIAG_MAX] = {0};
@@ -2651,6 +2805,19 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
         set_gfx_diag(out,
                      "AIR function constants graphics modules are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+    }
+    /* Wave 18B (Item 272): unsupported FC types (double/struct/array/matrix) fail closed pre-dlopen with a
+     * deterministic diagnostic on the graphics path too (G1/G2 parity). */
+    if (air_ll_mentions_function_constants(ll)) {
+        char fc_type_err[NULLARC_AIR_NIR_DIAG_MAX] = {0};
+        if (!air_fc_metadata_types_supported(ll, fc_type_err, sizeof fc_type_err)) {
+            g_loader.tel.graphics_unsupported_fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+            set_err(err, err_len, fc_type_err);
+            set_gfx_diag(out, fc_type_err);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
     if (fc_spec_count > 0u) {
         char fc_err[NULLARC_AIR_NIR_DIAG_MAX] = {0};

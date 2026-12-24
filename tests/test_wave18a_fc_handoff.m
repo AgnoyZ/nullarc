@@ -33,6 +33,10 @@ void nvlog(const char *fmt, ...);
 @end
 #import "NVMTLObjects.h"
 
+/* Wave 18B (Item 272): G1 FC mirror gate and G2/loader FC gate for parity checks. */
+extern int nvmtl_g1_runtime_fc_optin_enabled(const char *fc_env, const char *phase15_env);
+extern int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env);
+
 static int g_checks;
 static int g_failures;
 
@@ -261,6 +265,31 @@ int main(void) {
             id same = nvmtl_link_stage(pf, nil, nil, &err);
             CHECK(same == (id)pf);
             check_fc_payload((NVMTLFunction *)same, 0u, "plain_after_link_stage");
+        }
+
+        /* ---- 5. Wave 18B (Item 272): G1/G2 FC gate parity across all (PHASE15, FC) combinations ---- */
+        {
+            const struct { const char *p15; const char *fc; int want; } gate_cases[] = {
+                { NULL, NULL, 0 },
+                { "1", NULL, 1 },
+                { "1", "0", 0 },
+                { "1", "1", 1 },
+                { NULL, "1", 1 },
+                { NULL, "true", 0 },
+                { "0", "1", 1 },
+                { "1", "true", 1 },
+                { "true", "1", 1 },
+            };
+            int parity_ok = 1;
+            for (size_t i = 0; i < sizeof gate_cases / sizeof gate_cases[0]; i++) {
+                const int g2 = nvmtl_air_nir_fc_selected(gate_cases[i].p15, gate_cases[i].fc);
+                const int g1 = nvmtl_g1_runtime_fc_optin_enabled(gate_cases[i].fc, gate_cases[i].p15);
+                CHECK(g2 == gate_cases[i].want);
+                CHECK(g1 == g2);
+                if (g1 != g2 || g2 != gate_cases[i].want) parity_ok = 0;
+            }
+            printf("fc_gate_parity: %s cases=%zu\n", parity_ok ? "PASS" : "FAIL",
+                   sizeof gate_cases / sizeof gate_cases[0]);
         }
 
         [[NSFileManager defaultManager] removeItemAtPath:cacheDir error:NULL];
