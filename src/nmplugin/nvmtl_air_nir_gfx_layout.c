@@ -199,6 +199,7 @@ static int gl_validate_direct(const nullarc_air_nir_graphics_result_t *r, uint32
     uint64_t seen_b = 0u, seen_s = 0u;
     uint32_t seen_desc = 0u, seen_vi = 0u;
     uint32_t seen_bi = 0u;
+    uint32_t n_seen_b = 0u;
     uint32_t buf_off[NVMTL_AIR_NIR_GFX_MAX_BUFFERS];
     uint32_t sc_off[NVMTL_AIR_NIR_GFX_MAX_SCALARS];
     for (uint32_t i = 0; i < NVMTL_AIR_NIR_GFX_MAX_BUFFERS; i++)
@@ -209,12 +210,18 @@ static int gl_validate_direct(const nullarc_air_nir_graphics_result_t *r, uint32
     for (uint32_t i = 0; i < r->n_arg_slots; i++) {
         const nullarc_air_nir_arg_slot *s = &r->arg_slots[i];
         if (s->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
-            if (s->index >= r->n_buffers || s->index >= max_buffers || (seen_b & (1ull << s->index)) != 0u)
+            /* Wave 18B (Item 272): accept sparse Metal [[buffer(N)]] indices 0..30 (dense compiler slots
+             * map to compact G2 BDA slots 0..n-1). The declared buffer count stays capped at max_buffers. */
+            if (s->index >= NULLARC_AIR_NIR_MAX_BUFFERS || (seen_b & (1ull << s->index)) != 0u)
                 return gl_fail(err, err_len, "direct buffer slot index is out of range or duplicated");
+            if (n_seen_b >= max_buffers || n_seen_b >= NVMTL_AIR_NIR_GFX_MAX_BUFFERS)
+                return gl_fail(err, err_len,
+                               "direct buffer slot count exceeds the compact G2 BDA slot limit (max 8)");
             if (s->size != 2u)
                 return gl_fail(err, err_len, "direct buffer BDA slot width must be 2 words");
             seen_b |= 1ull << s->index;
-            buf_off[s->index] = s->offset;
+            buf_off[n_seen_b] = s->offset;
+            n_seen_b++;
             if (gl_mark_sgpr(&mask, s->offset, 2u, r->user_sgprs, "buffer BDA", err, err_len) != 0)
                 return -1;
         } else if (s->kind == NULLARC_AIR_NIR_SLOT_SCALAR) {
@@ -286,9 +293,8 @@ static int gl_validate_direct(const nullarc_air_nir_graphics_result_t *r, uint32
     }
 
     const uint32_t full = (r->user_sgprs == 0u) ? 0u : ((1u << r->user_sgprs) - 1u);
-    const uint64_t all_b = r->n_buffers ? ((1ull << r->n_buffers) - 1ull) : 0ull;
     const uint64_t all_s = r->n_scalars ? ((1ull << r->n_scalars) - 1ull) : 0ull;
-    if (mask != full || seen_b != all_b || seen_s != all_s)
+    if (mask != full || n_seen_b != r->n_buffers || seen_s != all_s)
         return gl_fail(err, err_len, "direct USER_DATA layout has SGPR holes or missing arguments");
 
     if (info) {
@@ -516,6 +522,32 @@ int nvmtl_air_nir_gfx_layout_validate(const nullarc_air_nir_graphics_result_t *r
     if (info) {
         info->n_textures = r->n_textures;
         info->n_samplers = r->n_samplers;
+    }
+    return 0;
+}
+
+int nvmtl_air_nir_gfx_layout_validate_sparse_buffers(const uint32_t *buffer_binding,
+                                                     uint32_t n_buffers,
+                                                     uint32_t *compact_slot,
+                                                     char *err, size_t err_len)
+{
+    if (err && err_len)
+        err[0] = 0;
+    if (n_buffers > NVMTL_AIR_NIR_GFX_MAX_BUFFERS)
+        return gl_fail(err, err_len,
+                       "declared buffer bindings exceed the compact G2 BDA slot limit (max 8)");
+    if (n_buffers > 0u && !buffer_binding)
+        return gl_fail(err, err_len, "sparse buffer binding map is null");
+    uint64_t seen = 0ull;
+    for (uint32_t b = 0u; b < n_buffers; b++) {
+        const uint32_t mi = buffer_binding[b];
+        if (mi >= NULLARC_AIR_NIR_MAX_BUFFERS) /* Metal buffer indices 0..30 */
+            return gl_fail(err, err_len, "sparse Metal buffer binding index exceeds 30");
+        if ((seen & (1ull << mi)) != 0ull)
+            return gl_fail(err, err_len, "duplicate sparse Metal buffer binding index");
+        seen |= 1ull << mi;
+        if (compact_slot)
+            compact_slot[b] = b; /* dense compiler slot b -> compact G2 BDA slot b */
     }
     return 0;
 }

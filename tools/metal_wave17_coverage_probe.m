@@ -21,6 +21,10 @@
  *                              Depth16Unorm (GFX_TEX_EXT=1)
  *  10. mrt3_depth_stencil      MRT3 + D32F_S8 split depth/stencil planes
  *
+ * Wave 18B (Item 272) opt-in scene (NOT part of the 10 default scenes; explicit --scene fc_matrix only):
+ *  11. fc_matrix              bool + int32 + float + float4 function constants with
+ *                              is_function_constant_defined across VS + PS (requires NVMTL_AIR_COMPILER_FC=1)
+ *
  * Offline-first contract (mirrors tools/metal_native_render_g2_probe.m):
  *   --help / --dry-run / --self-test / --validate-source exit 0 without touching Metal (gpu_calls=0).
  *   --live requires --i-understand-live-gpu or exits 3 with gpu_calls=0.
@@ -68,6 +72,7 @@ static const char *const kSceneBaseInst    = "instanced_base_instance";
 static const char *const kSceneFc          = "fc_shader";
 static const char *const kSceneTexExt      = "gfx_tex_ext_formats";
 static const char *const kSceneMrt3Ds      = "mrt3_depth_stencil";
+static const char *const kSceneFcMatrix    = "fc_matrix"; /* Wave 18B opt-in: explicit --scene only */
 
 typedef struct {
     const char *name;
@@ -89,6 +94,13 @@ static const probe_scene_meta kProbeSceneMeta[] = {
 };
 #define PROBE_SCENE_META_COUNT (sizeof(kProbeSceneMeta) / sizeof(kProbeSceneMeta[0]))
 
+/* Wave 18B (Item 272): opt-in scene metadata. Never selected by default or by --scene all; must be named
+ * explicitly via --scene fc_matrix so the 10 default Wave 17 scenes stay unchanged. */
+static const probe_scene_meta kProbeOptInSceneMeta[] = {
+    { kSceneFcMatrix,  1u, 1u },
+};
+#define PROBE_OPTIN_SCENE_META_COUNT (sizeof(kProbeOptInSceneMeta) / sizeof(kProbeOptInSceneMeta[0]))
+
 #define PROBE_SCENE_FILTER_MAX 32
 #define PROBE_SCENE_NAME_BUF   40
 
@@ -106,7 +118,19 @@ static const probe_scene_meta *probe_scene_meta_find(const char *name)
     for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
         if (strcmp(kProbeSceneMeta[i].name, name) == 0) return &kProbeSceneMeta[i];
     }
+    for (size_t i = 0; i < PROBE_OPTIN_SCENE_META_COUNT; i++) {
+        if (strcmp(kProbeOptInSceneMeta[i].name, name) == 0) return &kProbeOptInSceneMeta[i];
+    }
     return NULL;
+}
+
+static int probe_scene_is_opt_in(const char *name)
+{
+    if (!name) return 0;
+    for (size_t i = 0; i < PROBE_OPTIN_SCENE_META_COUNT; i++) {
+        if (strcmp(kProbeOptInSceneMeta[i].name, name) == 0) return 1;
+    }
+    return 0;
 }
 
 static void probe_scene_filter_init(probe_scene_filter *f)
@@ -190,8 +214,11 @@ static int probe_scene_filter_add_csv(probe_scene_filter *f, const char *csv, in
 static int probe_scene_filter_run(const probe_scene_filter *f, const char *name)
 {
     if (!f || !name) return 0;
-    if (!f->include_all && f->n_include > 0 &&
-        !probe_scene_filter_contains((const char (*)[PROBE_SCENE_NAME_BUF])f->include, f->n_include, name))
+    const int explicit_include =
+        probe_scene_filter_contains((const char (*)[PROBE_SCENE_NAME_BUF])f->include, f->n_include, name);
+    if (probe_scene_is_opt_in(name) && !explicit_include)
+        return 0;
+    if (!f->include_all && f->n_include > 0 && !explicit_include)
         return 0;
     if (probe_scene_filter_contains((const char (*)[PROBE_SCENE_NAME_BUF])f->exclude, f->n_exclude, name))
         return 0;
@@ -327,6 +354,31 @@ static NSString *const kProbeShaderSource =
      "constant bool kFcUseAlt [[function_constant(0)]];\n"
      "fragment float4 w17_fs_fc(W17VSOut in [[stage_in]]) {\n"
      "    return kFcUseAlt ? float4(0.25, 0.5, 0.75, 1.0) : float4(0.75, 0.5, 0.25, 1.0);\n"
+     "}\n"
+     "\n"
+     "/* Wave 18B (Item 272) fc_matrix: bool + int32 (VS) and float + float4 (PS) function constants with\n"
+     " * is_function_constant_defined() predicates across both stages. */\n"
+     "constant bool kFcMatrixVsEnable [[function_constant(0)]];\n"
+     "constant int kFcMatrixVsScale [[function_constant(1)]];\n"
+     "constant float kFcMatrixPsGain [[function_constant(2)]];\n"
+     "constant float4 kFcMatrixPsTint [[function_constant(3)]];\n"
+     "vertex W17VSOut w17_vs_fc_matrix(uint vid [[vertex_id]],\n"
+     "                                 device const W17Vertex *verts [[buffer(0)]]) {\n"
+     "    W17Vertex v = verts[vid];\n"
+     "    bool en = is_function_constant_defined(kFcMatrixVsEnable) ? kFcMatrixVsEnable : false;\n"
+     "    int sc = is_function_constant_defined(kFcMatrixVsScale) ? kFcMatrixVsScale : 1;\n"
+     "    W17VSOut o;\n"
+     "    o.position = v.pos;\n"
+     "    o.c0 = float4(float(sc) / 8.0, en ? 1.0 : 0.0, 0.5, 1.0);\n"
+     "    o.c1 = o.c0;\n"
+     "    o.uv = v.pos.xy * 0.5 + 0.5;\n"
+     "    return o;\n"
+     "}\n"
+     "\n"
+     "fragment float4 w17_fs_fc_matrix(W17VSOut in [[stage_in]]) {\n"
+     "    float g = is_function_constant_defined(kFcMatrixPsGain) ? kFcMatrixPsGain : 0.0;\n"
+     "    float4 tint = is_function_constant_defined(kFcMatrixPsTint) ? kFcMatrixPsTint : float4(1.0, 1.0, 1.0, 1.0);\n"
+     "    return float4(in.c0.rgb * tint.rgb + float3(g), 1.0);\n"
      "}\n"
      "\n"
      "fragment float4 w17_fs_tex2d(W17VSOut in [[stage_in]],\n"
@@ -536,7 +588,11 @@ static void print_usage(const char *prog)
     for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
         printf("%s%s", i ? "," : "", kProbeSceneMeta[i].name);
     }
-    printf("\n");
+    printf(" (opt-in, explicit --scene only: ");
+    for (size_t i = 0; i < PROBE_OPTIN_SCENE_META_COUNT; i++) {
+        printf("%s%s", i ? "," : "", kProbeOptInSceneMeta[i].name);
+    }
+    printf(")\n");
     printf("  --skip-scene <name[,...]>  skip the named scene(s); repeatable; applied after --scene\n");
     printf("  --help                     show this help\n");
 }
@@ -613,6 +669,11 @@ static void print_dry_run(const probe_scene_filter *filter)
         "plan: scene=%s rts=3 depth=Depth32Float_Stencil8 split_planes=Z+S8 stencil=mask_then_equal "
         "target=%ux%u pixels=%u expected=left_green_blue_red_right_black exact_required=1\n",
         kSceneMrt3Ds, W17_DIM, W17_DIM, W17_PIXELS);
+    PROBE_PLAN_IF(kSceneFcMatrix,
+        "plan: scene=%s opt_in=1 function_constants=bool+int32+float+float4 "
+        "is_function_constant_defined=VS+PS variants=2 defined_plus_omitted "
+        "requires=NVMTL_AIR_COMPILER_FC=1 target=%ux%u pixels=%u exact_required=1\n",
+        kSceneFcMatrix, W17_DIM, W17_DIM, W17_PIXELS);
     printf("plan: control_env=unset optin_env=NVMTL_RENDER_BACKEND=native "
            "NVMTL_RENDER_ALLOW_PROC=metal_wave17_coverage_probe NVMTL_RENDER_G2=1 "
            "NVMTL_AIR_GRAPHICS_COMPILER=nir kill_switch=NVMTL_NO_NATIVE_RENDER=1 "
@@ -793,6 +854,21 @@ static void exp_fc(int ctx, uint32_t x, uint32_t y, uint8_t want[4])
     else { want[0] = 64u; want[1] = 128u; want[2] = 191u; want[3] = 255u; }
 }
 
+/* Wave 18B fc_matrix CPU reference:
+ *   variant 0 (all four FCs defined): bool=true, int32=2, float=0.0, float4=(1.0,0.5,0.0,1.0)
+ *     VS c0 = (2/8, 1, 0.5, 1) = (0.25, 1.0, 0.5, 1.0)
+ *     PS rgb = (0.25, 1.0, 0.5) * (1.0, 0.5, 0.0) + 0.0 = (0.25, 0.5, 0.0) -> (64, 128, 0)
+ *   variant 1 (float4 tint omitted -> is_function_constant_defined false -> (1,1,1)):
+ *     bool=false, int32=5, float=0.25
+ *     VS c0 = (5/8, 0, 0.5, 1) = (0.625, 0.0, 0.5, 1.0)
+ *     PS rgb = (0.625, 0.0, 0.5) * (1,1,1) + 0.25 = (0.875, 0.25, 0.75) -> (223, 64, 191) */
+static void exp_fc_matrix(int ctx, uint32_t x, uint32_t y, uint8_t want[4])
+{
+    (void)x; (void)y;
+    if (ctx == 0) { want[0] = 64u; want[1] = 128u; want[2] = 0u; want[3] = 255u; }
+    else { want[0] = 223u; want[1] = 64u; want[2] = 191u; want[3] = 255u; }
+}
+
 static void exp_tex_ext(int ctx, uint32_t x, uint32_t y, uint8_t want[4])
 {
     (void)ctx; (void)x;
@@ -861,6 +937,7 @@ static int run_self_test(void)
         { "array", exp_array, 0 }, { "linestrip", exp_linestrip, 0 }, { "point", exp_point, 0 },
         { "base_instance", exp_base_inst, 0 },
         { "fc_false", exp_fc, 0 }, { "fc_true", exp_fc, 1 },
+        { "fc_matrix_variant0", exp_fc_matrix, 0 }, { "fc_matrix_variant1", exp_fc_matrix, 1 },
         { "tex_ext", exp_tex_ext, 0 },
         { "mrt3_rt0", exp_mrt3, 0 }, { "mrt3_rt1", exp_mrt3, 1 }, { "mrt3_rt2", exp_mrt3, 2 },
     };
@@ -986,6 +1063,47 @@ static int run_self_test(void)
         const int bad_empty = probe_scene_filter_add_csv(&fbad, "vfmt_matrix,", 0, err, sizeof err) != 0;
         checks++;
         if (bad_unknown && bad_empty) passed++;
+
+        /* Wave 18B (Item 272): fc_matrix is a valid opt-in scene name, never selected by default or
+         * --scene all, and selectable explicitly without changing the 10 default scenes. */
+        const probe_scene_meta *fcm_meta = probe_scene_meta_find(kSceneFcMatrix);
+        probe_scene_filter fdefault;
+        probe_scene_filter_init(&fdefault);
+        int default_runs_fc_matrix = 0, default_runs_10 = 0;
+        for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++) {
+            default_runs_10 += probe_scene_filter_run(&fdefault, kProbeSceneMeta[i].name);
+            default_runs_fc_matrix += probe_scene_filter_run(&fdefault, kProbeSceneMeta[i].name) &&
+                                      strcmp(kProbeSceneMeta[i].name, kSceneFcMatrix) == 0;
+        }
+        const int default_fcm = probe_scene_filter_run(&fdefault, kSceneFcMatrix);
+        checks++;
+        if (fcm_meta && probe_scene_is_opt_in(kSceneFcMatrix) && default_runs_10 == 10 &&
+            default_fcm == 0 && default_runs_fc_matrix == 0)
+            passed++;
+
+        probe_scene_filter fall_fcm;
+        probe_scene_filter_init(&fall_fcm);
+        err[0] = '\0';
+        int all_default = 0, all_fcm = 0;
+        if (probe_scene_filter_add_csv(&fall_fcm, "all", 0, err, sizeof err) == 0) {
+            for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++)
+                all_default += probe_scene_filter_run(&fall_fcm, kProbeSceneMeta[i].name);
+            all_fcm = probe_scene_filter_run(&fall_fcm, kSceneFcMatrix);
+        }
+        checks++;
+        if (all_default == 10 && all_fcm == 0) passed++;
+
+        probe_scene_filter fexplicit;
+        probe_scene_filter_init(&fexplicit);
+        err[0] = '\0';
+        int explicit_fcm = 0, explicit_defaults = 0;
+        if (probe_scene_filter_add_csv(&fexplicit, kSceneFcMatrix, 0, err, sizeof err) == 0) {
+            explicit_fcm = probe_scene_filter_run(&fexplicit, kSceneFcMatrix);
+            for (size_t i = 0; i < PROBE_SCENE_META_COUNT; i++)
+                explicit_defaults += probe_scene_filter_run(&fexplicit, kProbeSceneMeta[i].name);
+        }
+        checks++;
+        if (explicit_fcm == 1 && explicit_defaults == 0) passed++;
     }
 
     printf("metal_wave17_coverage_probe: MODE=self-test gpu_calls=0 state=%s checks=%d passed=%d\n",
@@ -1003,6 +1121,13 @@ static int run_validate_source(void)
         "vertex W17PointOut w17_vs_point", "[[point_size]]", "[[point_coord]]", "w17_fs_point",
         "vertex W17VSOut w17_vs_base_inst", "[[instance_id]]", "[[base_instance]]",
         "[[function_constant(0)]]", "w17_fs_fc",
+        "w17_vs_fc_matrix", "w17_fs_fc_matrix",
+        "kFcMatrixVsEnable [[function_constant(0)]]", "kFcMatrixVsScale [[function_constant(1)]]",
+        "kFcMatrixPsGain [[function_constant(2)]]", "kFcMatrixPsTint [[function_constant(3)]]",
+        "is_function_constant_defined(kFcMatrixVsEnable)",
+        "is_function_constant_defined(kFcMatrixVsScale)",
+        "is_function_constant_defined(kFcMatrixPsGain)",
+        "is_function_constant_defined(kFcMatrixPsTint)",
         "texture2d<float> tex [[texture(0)]]", "sampler samp [[sampler(0)]]", "w17_fs_tex2d",
         "texture2d_array<float> tex [[texture(0)]]", "w17_fs_tex2d_array",
         "tex.sample(samp, in.uv, layer)",
@@ -1880,6 +2005,92 @@ static int run_scene_fc(id<MTLDevice> device, id<MTLCommandQueue> queue,
     return pass ? 0 : 1;
 }
 
+/* Wave 18B (Item 272) opt-in fc_matrix scene: bool + int32 (VS) and float + float4 (PS) function constants
+ * with is_function_constant_defined() predicates across both stages. Variant 0 defines all four constants;
+ * variant 1 omits the float4 tint so is_function_constant_defined(kFcMatrixPsTint) takes the false path.
+ * Each variant renders in its own single-pass command buffer (mirrors fc_shader) for a native G2 certificate. */
+static int run_scene_fc_matrix(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> library)
+{
+    NSError *err = nil;
+    MTLFunctionConstantValues *vs_fc0 = [MTLFunctionConstantValues new];
+    bool vs_en0 = true;
+    int32_t vs_sc0 = 2;
+    [vs_fc0 setConstantValue:&vs_en0 type:MTLDataTypeBool atIndex:0];
+    [vs_fc0 setConstantValue:&vs_sc0 type:MTLDataTypeInt atIndex:1];
+    MTLFunctionConstantValues *ps_fc0 = [MTLFunctionConstantValues new];
+    float ps_gain0 = 0.0f;
+    float ps_tint0[4] = { 1.0f, 0.5f, 0.0f, 1.0f };
+    [ps_fc0 setConstantValue:&ps_gain0 type:MTLDataTypeFloat atIndex:2];
+    [ps_fc0 setConstantValue:ps_tint0 type:MTLDataTypeFloat4 atIndex:3];
+
+    MTLFunctionConstantValues *vs_fc1 = [MTLFunctionConstantValues new];
+    bool vs_en1 = false;
+    int32_t vs_sc1 = 5;
+    [vs_fc1 setConstantValue:&vs_en1 type:MTLDataTypeBool atIndex:0];
+    [vs_fc1 setConstantValue:&vs_sc1 type:MTLDataTypeInt atIndex:1];
+    MTLFunctionConstantValues *ps_fc1 = [MTLFunctionConstantValues new];
+    float ps_gain1 = 0.25f;
+    [ps_fc1 setConstantValue:&ps_gain1 type:MTLDataTypeFloat atIndex:2];
+
+    id<MTLFunction> vs0 = [library newFunctionWithName:@"w17_vs_fc_matrix" constantValues:vs_fc0 error:&err];
+    id<MTLFunction> fs0 = [library newFunctionWithName:@"w17_fs_fc_matrix" constantValues:ps_fc0 error:&err];
+    id<MTLFunction> vs1 = [library newFunctionWithName:@"w17_vs_fc_matrix" constantValues:vs_fc1 error:&err];
+    id<MTLFunction> fs1 = [library newFunctionWithName:@"w17_fs_fc_matrix" constantValues:ps_fc1 error:&err];
+    id<MTLBuffer> b0 = w17_shared_buffer(device, (NSUInteger)W17_BUF_BYTES);
+    id<MTLBuffer> b1 = w17_shared_buffer(device, (NSUInteger)W17_BUF_BYTES);
+    id<MTLTexture> rt0 = w17_buffer_texture(b0, MTLPixelFormatRGBA8Unorm, W17_DIM, W17_DIM,
+                                            W17_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLTexture> rt1 = w17_buffer_texture(b1, MTLPixelFormatRGBA8Unorm, W17_DIM, W17_DIM,
+                                            W17_ROW_PITCH, MTLTextureUsageRenderTarget);
+    id<MTLBuffer> vb = w17_make_vertex_buffer(device, kW17FullTri, 3u);
+    if (!vs0 || !fs0 || !vs1 || !fs1 || !rt0 || !rt1 || !vb) {
+        printf("scene %s: FAIL error=setup detail=%s\n", kSceneFcMatrix,
+               err ? err.localizedDescription.UTF8String : "unknown");
+        return 4;
+    }
+    id<MTLRenderPipelineState> pso0 = w17_make_pipeline(device, vs0, fs0,
+                                                        @[@(MTLPixelFormatRGBA8Unorm)],
+                                                        MTLPixelFormatInvalid, MTLPixelFormatInvalid, &err);
+    id<MTLRenderPipelineState> pso1 = w17_make_pipeline(device, vs1, fs1,
+                                                        @[@(MTLPixelFormatRGBA8Unorm)],
+                                                        MTLPixelFormatInvalid, MTLPixelFormatInvalid, &err);
+    if (!pso0 || !pso1) {
+        printf("scene %s: FAIL error=pipeline detail=%s\n", kSceneFcMatrix,
+               err ? err.localizedDescription.UTF8String : "unknown");
+        return 4;
+    }
+    const MTLViewport vp = { 0.0, 0.0, (double)W17_DIM, (double)W17_DIM, 0.0, 1.0 };
+    const MTLScissorRect sc = { 0, 0, W17_DIM, W17_DIM };
+    for (int which = 0; which < 2; which++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) { printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", kSceneFcMatrix); return 4; }
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = (which == 0) ? rt0 : rt1;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) { printf("scene %s: FAIL error=no_render_encoder gpu_calls=0\n", kSceneFcMatrix); return 4; }
+        [enc setRenderPipelineState:(which == 0) ? pso0 : pso1];
+        [enc setViewport:vp]; [enc setScissorRect:sc];
+        [enc setCullMode:MTLCullModeNone]; [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(W17Vertex) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        double elapsed = 0.0;
+        const int crc = w17_commit_and_wait(cb, kSceneFcMatrix, &elapsed);
+        if (crc != 0) return crc;
+    }
+    double elapsed = 0.0;
+    uint32_t ex0 = 0u, ex1 = 0u;
+    const int r0 = w17_verify_texture_fn(rt0, kSceneFcMatrix, exp_fc_matrix, 0, elapsed, &ex0);
+    const int r1 = w17_verify_texture_fn(rt1, kSceneFcMatrix, exp_fc_matrix, 1, elapsed, &ex1);
+    const int pass = (r0 == 0 && r1 == 0);
+    printf("scene %s: %s variant0_exact=%u/%u variant1_exact=%u/%u elapsed_ms=%.3f gpu_calls=1\n",
+           kSceneFcMatrix, pass ? "PASS" : "FAIL", ex0, W17_PIXELS, ex1, W17_PIXELS, elapsed);
+    return pass ? 0 : 1;
+}
+
 static int run_scene_tex_ext(id<MTLDevice> device, id<MTLCommandQueue> queue,
                              id<MTLFunction> vs, id<MTLFunction> fs_solid,
                              id<MTLFunction> fs_tex2d, id<MTLFunction> fs_depth)
@@ -2212,6 +2423,7 @@ static int live_main(const probe_scene_filter *filter)
     W17_RUN_SCENE(kSceneFc,        run_scene_fc(device, queue, library, vs));
     W17_RUN_SCENE(kSceneTexExt,    run_scene_tex_ext(device, queue, vs, fs_solid, fs_tex2d, fs_depth));
     W17_RUN_SCENE(kSceneMrt3Ds,    run_scene_mrt3_ds(device, queue, vs, fs_mrt3));
+    W17_RUN_SCENE(kSceneFcMatrix,  run_scene_fc_matrix(device, queue, library));
 #undef W17_RUN_SCENE
     const double total_ms = now_ms() - total_t0;
     const int failed_checks = checks_run - passed;

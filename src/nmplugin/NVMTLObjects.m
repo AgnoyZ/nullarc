@@ -3985,6 +3985,10 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
              * not modeled by G2 yet — never silently target mip 0 / slice 0). */
             if (!nvmtl_g2_attachment_subresource_supported((uint32_t)ca.level, (uint32_t)ca.slice,
                                                            (uint32_t)ca.depthPlane)) {
+                /* Wave 18B (Item 272): record the offending color attachment/plane subresource. */
+                nvmtl_g2_runtime_capture_note_attachment_subresource(cap, 0u, i, (uint32_t)ca.level,
+                                                                     (uint32_t)ca.slice,
+                                                                     (uint32_t)ca.depthPlane);
                 nvmtl_g2_runtime_capture_note_ineligible(cap, NVMTL_G2_FB_UNSUPPORTED_STATE);
                 g2ca.gpu_va = 0ull;
             }
@@ -4045,16 +4049,28 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
                                       &da.stencil_vmid_a_bytes, &da.stencil_native_buf,
                                       &da.stencil_native_buf_va, &da.stencil_native_buf_size);
         }
-        /* Wave 16 W16-NM3: fail closed on non-zero depth/stencil attachment level/slice/depthPlane. */
-        if ((dt && !nvmtl_g2_attachment_subresource_supported((uint32_t)d.depthAttachment.level,
-                                                              (uint32_t)d.depthAttachment.slice,
-                                                              (uint32_t)d.depthAttachment.depthPlane)) ||
-            (st && !nvmtl_g2_attachment_subresource_supported((uint32_t)d.stencilAttachment.level,
-                                                              (uint32_t)d.stencilAttachment.slice,
-                                                              (uint32_t)d.stencilAttachment.depthPlane))) {
-            nvmtl_g2_runtime_capture_note_ineligible(cap, NVMTL_G2_FB_UNSUPPORTED_STATE);
-            da.z_gpu_va = 0ull;
-            da.stencil_gpu_va = 0ull;
+        /* Wave 16 W16-NM3: fail closed on non-zero depth/stencil attachment level/slice/depthPlane.
+         * Wave 18B (Item 272): record the offending attachment/plane subresource for diagnostics. */
+        {
+            const int depth_sub_bad = dt && !nvmtl_g2_attachment_subresource_supported(
+                (uint32_t)d.depthAttachment.level, (uint32_t)d.depthAttachment.slice,
+                (uint32_t)d.depthAttachment.depthPlane);
+            const int stencil_sub_bad = st && !nvmtl_g2_attachment_subresource_supported(
+                (uint32_t)d.stencilAttachment.level, (uint32_t)d.stencilAttachment.slice,
+                (uint32_t)d.stencilAttachment.depthPlane);
+            if (depth_sub_bad || stencil_sub_bad) {
+                if (depth_sub_bad)
+                    nvmtl_g2_runtime_capture_note_attachment_subresource(
+                        cap, 1u, 0u, (uint32_t)d.depthAttachment.level,
+                        (uint32_t)d.depthAttachment.slice, (uint32_t)d.depthAttachment.depthPlane);
+                else
+                    nvmtl_g2_runtime_capture_note_attachment_subresource(
+                        cap, 2u, 0u, (uint32_t)d.stencilAttachment.level,
+                        (uint32_t)d.stencilAttachment.slice, (uint32_t)d.stencilAttachment.depthPlane);
+                nvmtl_g2_runtime_capture_note_ineligible(cap, NVMTL_G2_FB_UNSUPPORTED_STATE);
+                da.z_gpu_va = 0ull;
+                da.stencil_gpu_va = 0ull;
+            }
         }
         /* Wave 17 W17-NM1: classify depth/stencil planes for overwrite-aware desync recovery. */
         if (da.z_native_buf) {
@@ -4602,7 +4618,9 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 ga->format = (uint32_t)ad.format;
                 ga->offset = (uint32_t)ad.offset;
             }
-            for (NSUInteger b = 0u; b < NVMTL_G2_MAX_BUFFER_SLOTS; b++) {
+            /* Wave 18B (Item 272): capture sparse MTLVertexDescriptor layouts for Metal bufferIndex 0..30;
+             * active layouts are remapped to compact G2 slots 0..7 at encode/compile validation time. */
+            for (NSUInteger b = 0u; b < NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS; b++) {
                 BOOL used = NO;
                 for (uint32_t ai = 0u; ai < g2pd.vertex_attr_count; ai++)
                     if (g2pd.vertex_attrs[ai].buffer_index == (uint32_t)b) { used = YES; break; }
@@ -5047,8 +5065,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                                    (uint32_t)[nt mipmapLevelCount],
                                                    (uint32_t)[nt arrayLength],
                                                    (uint32_t)[nt sampleCount],
-                                                   gfx_tex_ext))
+                                                   gfx_tex_ext)) {
+            /* Wave 18B (Item 272): record the exact rejected texture shape for capture diagnostics. */
+            nvmtl_g2_runtime_capture_note_texture_shape(_g2Cap, (uint32_t)i,
+                                                        (uint32_t)[nt textureType],
+                                                        (uint32_t)[nt mipmapLevelCount],
+                                                        (uint32_t)[nt arrayLength],
+                                                        (uint32_t)[nt sampleCount],
+                                                        (uint32_t)[nt pixelFormat]);
             nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);
+        }
         /* Wave 17 integration: explicit-format T# forwarding (R16F/RG16F/R32F/R32UInt/R32SInt/BGR10A2/sRGB/
          * RGBA32F and sampleable linear D32F/D16). Unsupported formats map to INVALID (0) and fall back to the
          * legacy surface-format path; non-linear tiling fails closed inside the runtime T# encode. */
@@ -8555,6 +8581,43 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
     if (sig_val) *sig_val = sv;
 }
 
+/* Wave 18B (Item 272): map a multipass failure mask to the exact existing 13 G2 fallback buckets.
+ * Keeps the frozen G2 bucket set (no 14th key). */
+#ifdef NVMTL_MP_HAS_LAST_FAIL_MASK
+static uint64_t nvmtl_g2_fb_from_mp_mask(uint64_t mp_mask)
+{
+    uint64_t g2 = 0ull;
+    if (!mp_mask) return 0ull;
+    if ((mp_mask & NVMTL_MP_FB_GATE_OFF) != 0ull) g2 |= NVMTL_G2_FB_GATE_OFF;
+    if ((mp_mask & NVMTL_MP_FB_EMPTY_OR_OVERFLOW) != 0ull) g2 |= NVMTL_G2_FB_NULL_OR_MALFORMED;
+    if ((mp_mask & NVMTL_MP_FB_FEEDBACK_LOOP) != 0ull) g2 |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+    if ((mp_mask & NVMTL_MP_FB_PASS_INELIGIBLE) != 0ull) g2 |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+    if ((mp_mask & NVMTL_MP_FB_INVARIANT_REJECT) != 0ull) g2 |= NVMTL_G2_FB_INVARIANT_REJECT;
+    if ((mp_mask & NVMTL_MP_FB_MIXED_UNSUPPORTED) != 0ull) g2 |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+    if ((mp_mask & NVMTL_MP_FB_IO_OR_SUBMIT) != 0ull) g2 |= NVMTL_G2_FB_IO_OR_SUBMIT;
+    if ((mp_mask & NVMTL_MP_FB_NULL_OR_MALFORMED) != 0ull) g2 |= NVMTL_G2_FB_NULL_OR_MALFORMED;
+    if ((mp_mask & NVMTL_MP_FB_COMMIT_BRIDGE_OFF) != 0ull) g2 |= NVMTL_G2_FB_UNSUPPORTED_STATE;
+    return g2;
+}
+#else
+/* Standalone fallback (Track A's NVMTL_MP_HAS_LAST_FAIL_MASK not yet merged): best-effort text mapping of
+ * nvmtl_mp_last_error() into the same frozen G2 buckets. */
+static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
+{
+    if (!reason || !reason[0]) return 0ull;
+    uint64_t g2 = 0ull;
+    if (strstr(reason, "invariant") != NULL) g2 |= NVMTL_G2_FB_INVARIANT_REJECT;
+    if (strstr(reason, "submit") != NULL || strstr(reason, "register") != NULL ||
+        strstr(reason, "scratch") != NULL || strstr(reason, "Set-0") != NULL)
+        g2 |= NVMTL_G2_FB_IO_OR_SUBMIT;
+    if (strstr(reason, "gate") != NULL || strstr(reason, "opt-in") != NULL) g2 |= NVMTL_G2_FB_GATE_OFF;
+    if (strstr(reason, "null") != NULL || strstr(reason, "malformed") != NULL ||
+        strstr(reason, "empty") != NULL || strstr(reason, "overflow") != NULL)
+        g2 |= NVMTL_G2_FB_NULL_OR_MALFORMED;
+    return g2;
+}
+#endif
+
 @implementation NVMTLCommandBuffer
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
 // (Unity 6 does), and this runs on the execution queue that completes it. Vampire Survivors hung on its first frame
@@ -10565,7 +10628,25 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
          * count CB-level mixed-encoder refusals instead of collapsing everything to 0x10. */
         if (mp_attempted && !mp_submitted && !submitted_native) {
             if (nvmtl_mp_cb_capture_has_g2_pass(mpcap)) {
-                const uint64_t g2_cm = nvmtl_mp_cb_capture_g2_ineligible_mask(mpcap);
+                uint64_t g2_cm = nvmtl_mp_cb_capture_g2_ineligible_mask(mpcap);
+                /* Wave 18B (Item 272): attribute multipass failures to the exact frozen 13 G2 bucket set
+                 * instead of collapsing g2_cm == 0 to UNSUPPORTED_STATE. Track A exposes the exact
+                 * multipass fail mask; standalone builds fall back to nvmtl_mp_last_error() text. */
+#ifdef NVMTL_MP_HAS_LAST_FAIL_MASK
+                const uint64_t mp_fm = nvmtl_mp_last_fail_mask();
+                if (g2_cm == 0ull) g2_cm = nvmtl_g2_fb_from_mp_mask(mp_fm);
+                if (nvmtl_g2_runtime_log_enabled()) {
+                    char mp_line[640];
+                    (void)snprintf(mp_line, sizeof mp_line,
+                                   "nvmtl-g2: mp-refuse mp_mask=0x%llx g2_mask=0x%llx reason=%s",
+                                   (unsigned long long)mp_fm, (unsigned long long)g2_cm,
+                                   nvmtl_mp_last_error());
+                    mp_line[sizeof mp_line - 1u] = '\0';
+                    nvmtl_g2_runtime_log_line(mp_line);
+                }
+#else
+                if (g2_cm == 0ull) g2_cm = nvmtl_g2_fb_from_mp_reason(nvmtl_mp_last_error());
+#endif
                 nvmtl_g2_runtime_note_attempt_refusal(g2_cm ? g2_cm : NVMTL_G2_FB_UNSUPPORTED_STATE);
             }
             if (nvmtl_mp_cb_capture_has_g1_pass(mpcap))

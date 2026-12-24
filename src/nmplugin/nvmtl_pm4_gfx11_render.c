@@ -517,8 +517,10 @@ nvmtl_gfx11_render_status nvmtl_gfx11_emit_preamble_ex(nvmtl_gfx11_ib *ib, int e
     /* SPI_INTERP_CONTROL_0: FLAT_SHADE_ENA(1)|PNT_SPRITE_ENA(1)|OVRD_X(S=2)|OVRD_Y(T=3)|OVRD_Z(0)|OVRD_W(1) = 0x086B */
     if ((st = emit_ctx_reg(ib, NVMTL_R_0286D4_SPI_INTERP_CONTROL_0, 0x0000086Bu)) != NVMTL_GFX11_RENDER_OK) return st;
     if ((st = emit_ctx_reg(ib, NVMTL_R_0286DC_SPI_BARYC_SSAA_CNTL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
-    /* SPI_BARYC_CNTL: POS_FLOAT_ULC=0, POS_FLOAT_LOCATION=0 (center) -> 0 */
-    if ((st = emit_ctx_reg(ib, NVMTL_R_0286E0_SPI_BARYC_CNTL, 0u)) != NVMTL_GFX11_RENDER_OK) return st;
+    /* SPI_BARYC_CNTL: POS_FLOAT_ULC=0, POS_FLOAT_LOCATION=SAMPLE (2) -> 0x00020000.
+     * Wave 18B W18B-NM1 (Item 272): matches the GFX11 G1/G2/multipass sample invariant so a
+     * G0 color-clear prefix draw validates cleanly inside a same-CB multi-pass G2 IB. */
+    if ((st = emit_ctx_reg(ib, NVMTL_R_0286E0_SPI_BARYC_CNTL, 0x00020000u)) != NVMTL_GFX11_RENDER_OK) return st;
 
     /* PA point/clip/raster defaults (ac_cmdbuf.c:503-514, radv_queue.c:740-814, radv_cmd_buffer.c:13364-13444) */
     if ((st = emit_ctx_reg_seq(ib, NVMTL_R_0287D4_PA_CL_POINT_X_RAD, zeros4, 4u)) != NVMTL_GFX11_RENDER_OK) return st;
