@@ -656,6 +656,25 @@ class DocumentationSyncTests(unittest.TestCase):
         assert match is not None
         self.assertEqual(int(match.group(1)), 36)
 
+    def test_wave18b_fc_default_off_and_gate_parity_contract(self) -> None:
+        """Wave 18B (Item 272): NVMTL_AIR_COMPILER_FC stays exact-"1" default-OFF (no default flip in this
+        wave), FC=0 overrides PHASE15=1, the G1 mirror gate delegates to the loader gate, and the FC
+        readiness doc records the graduation criteria."""
+        loader = (REPO_ROOT / "src/nmplugin/nvmtl_air_nir_loader.c").read_text(encoding="utf-8")
+        g1 = (REPO_ROOT / "src/nmplugin/nvmtl_native_render_g1_runtime.c").read_text(encoding="utf-8")
+        self.assertIn("int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)", loader)
+        self.assertIn("if (granular_env[0] == '0' && granular_env[1] == '\\0')", loader)
+        self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", g1)
+        self.assertIn("air_fc_metadata_types_supported", loader)
+        doc = (REPO_ROOT / "docs/wave18b-fc-readiness.md").read_text(encoding="utf-8")
+        for tok in (
+            "Wave 18B", "Item 272", "NVMTL_AIR_COMPILER_FC", "default-OFF", "FC=0",
+            "G1", "G2", "parity", "double", "struct", "air.static_init",
+            "fc_matrix", "GO", "NO-GO", "kKextBuild=36",
+        ):
+            self.assertIn(tok, doc, f"docs/wave18b-fc-readiness.md missing {tok!r}")
+        self.assertIsNone(PERSONAL_PATH_RE.search(doc))
+
 
 if __name__ == "__main__":
     unittest.main()

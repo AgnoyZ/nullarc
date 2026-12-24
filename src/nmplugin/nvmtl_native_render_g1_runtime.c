@@ -796,12 +796,12 @@ int nvmtl_g1_runtime_compile_graphics_air_fc(const char *air, uint32_t stage, in
                               fc_specs, fc_spec_count, fc_spec_str, out);
 }
 
-/* Pure FC opt-in gate mirror: exact "1" in NVMTL_AIR_COMPILER_FC or NVMTL_AIR_COMPILER_PHASE15 only. */
+/* Pure FC opt-in gate mirror. Wave 18B (Item 272): delegate to the loader's single FC gate so G1 and G2
+ * have identical fail-closed semantics: NVMTL_AIR_COMPILER_FC exact "1" opts in, exact "0" strictly
+ * overrides NVMTL_AIR_COMPILER_PHASE15=1, otherwise PHASE15 exact "1" opts in; default OFF. */
 int nvmtl_g1_runtime_fc_optin_enabled(const char *fc_env, const char *phase15_env)
 {
-    if (fc_env && fc_env[0] == '1' && fc_env[1] == '\0') return 1;
-    if (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\0') return 1;
-    return 0;
+    return nvmtl_air_nir_fc_selected(phase15_env, fc_env);
 }
 
 /* ---- GFX11 Hardware Invariant Validators ------------------------------------------------------------------------ */
