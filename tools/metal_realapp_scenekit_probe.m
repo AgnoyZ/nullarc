@@ -108,6 +108,52 @@ static int scn_projection_plan_valid(float aspect, float fovy_rad, float znear, 
     return 1;
 }
 
+/* ---- Wave 18B (Item 272): G2 capture/remap breadth plan (offline only) ------------------------------------------ */
+
+#define SCNP_G2_CAPTURE_BUFFER_SLOTS     32u
+#define SCNP_G2_METAL_MAX_BUFFER_INDEX   30u
+#define SCNP_G2_COMPACT_BDA_SLOTS        8u
+#define SCNP_G2_VERTEX_LAYOUT_MAX_INDEX  30u
+#define SCNP_G2_SET0_TABLE_STRIDE        64u
+
+/* Remap sparse Metal buffer indices (0..30) to compact G2 BDA slots (0..7). Returns the number of compact slots,
+ * or -1 when a declared index is > 30, duplicated, or more than 8 distinct slots are declared. */
+static int scn_g2_sparse_remap(const uint32_t *metal_indices, uint32_t n, uint32_t *compact_out)
+{
+    if (!metal_indices || n > SCNP_G2_COMPACT_BDA_SLOTS) return -1;
+    uint32_t seen_mask = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        const uint32_t mi = metal_indices[i];
+        if (mi > SCNP_G2_METAL_MAX_BUFFER_INDEX) return -1;
+        if ((seen_mask & (1u << mi)) != 0u) return -1;
+        seen_mask |= (1u << mi);
+        if (compact_out) compact_out[i] = i;
+    }
+    return (int)n;
+}
+
+/* Classify a sampled Metal texture shape for NVMTL_RENDER_G2_LOG=1 capture diagnostics. "2d" is the only
+ * default-admitted shape; every other shape is fail-closed with its exact shape recorded. */
+static const char *scn_g2_texture_shape_name(uint32_t mtl_type, uint32_t mips, uint32_t array_len,
+                                             uint32_t samples)
+{
+    if (samples > 1u) return "multisample";
+    if (mtl_type == 2u) {
+        if (mips > 1u) return "2d_mipmapped";
+        if (array_len > 1u) return "2d_array_layers";
+        return "2d";
+    }
+    if (mtl_type == 3u) return (mips > 1u) ? "2d_array_mipmapped" : "2d_array";
+    if (mtl_type == 4u) return "2d_multisample";
+    if (mtl_type == 5u) return "cube";
+    if (mtl_type == 6u) return "cube_array";
+    if (mtl_type == 7u) return "3d";
+    if (mtl_type == 8u) return "2d_array_multisample";
+    if (mtl_type == 0u) return "1d";
+    if (mtl_type == 1u) return "1d_array";
+    return "unknown";
+}
+
 /* ---- Offline modes (gpu_calls = 0) ------------------------------------------------------------------------------ */
 
 static int run_self_test(void)
@@ -145,6 +191,22 @@ static int run_self_test(void)
         SCN_CHECK(!scn_projection_plan_valid(0.0f, 1.0f, 0.1f, 100.0f, m), "zero aspect refused");
         SCN_CHECK(!scn_projection_plan_valid(1.0f, 1.0f, 1.0f, 0.5f, m), "near >= far refused");
     }
+    {
+        uint32_t compact[8];
+        const uint32_t sparse[4] = { 0u, 12u, 24u, 30u };
+        SCN_CHECK(scn_g2_sparse_remap(sparse, 4u, compact) == 4 &&
+                  compact[0] == 0u && compact[1] == 1u && compact[2] == 2u && compact[3] == 3u,
+                  "G2 sparse buffer remap 0/12/24/30 -> compact 0..3");
+        const uint32_t nine[9] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+        SCN_CHECK(scn_g2_sparse_remap(nine, 9u, compact) == -1, "G2 >8 declared buffers fails closed");
+        const uint32_t bad[1] = { 31u };
+        SCN_CHECK(scn_g2_sparse_remap(bad, 1u, compact) == -1, "G2 Metal buffer index 31 fails closed");
+        SCN_CHECK(strcmp(scn_g2_texture_shape_name(2u, 1u, 1u, 1u), "2d") == 0 &&
+                  strcmp(scn_g2_texture_shape_name(2u, 9u, 1u, 1u), "2d_mipmapped") == 0 &&
+                  strcmp(scn_g2_texture_shape_name(5u, 1u, 1u, 1u), "cube") == 0 &&
+                  strcmp(scn_g2_texture_shape_name(4u, 1u, 1u, 4u), "multisample") == 0,
+                  "G2 texture shape diagnostics classify exact rejected shapes");
+    }
     printf("metal_realapp_scenekit_probe: MODE=self-test checks=%d failed=%d gpu_calls=%u\n",
            pass, fail, g_gpu_calls);
     return fail == 0 ? 0 : 1;
@@ -162,6 +224,10 @@ static int run_validate_source(void)
     if (ok) pass++; else { fail++; fprintf(stderr, "source FAIL: fragment shader modifier\n"); }
     if (SCNP_AA_PLAN_COUNT == 4u) pass++; else { fail++; fprintf(stderr, "source FAIL: AA plan count\n"); }
     if (SCNP_NODE_COUNT == 3u) pass++; else { fail++; fprintf(stderr, "source FAIL: node plan count\n"); }
+    if (SCNP_G2_CAPTURE_BUFFER_SLOTS == 32u && SCNP_G2_METAL_MAX_BUFFER_INDEX == 30u &&
+        SCNP_G2_COMPACT_BDA_SLOTS == 8u && SCNP_G2_SET0_TABLE_STRIDE == 64u)
+        pass++;
+    else { fail++; fprintf(stderr, "source FAIL: G2 breadth constants\n"); }
     printf("metal_realapp_scenekit_probe: MODE=validate-source checks=%d failed=%d nodes=%zu aa_modes=%zu gpu_calls=%u\n",
            pass, fail, SCNP_NODE_COUNT, SCNP_AA_PLAN_COUNT, g_gpu_calls);
     return fail == 0 ? 0 : 1;
@@ -184,6 +250,11 @@ static int run_dry_run(uint32_t frames)
                kScnNodes[i].name, kScnNodes[i].geometry, kScnNodes[i].material_count, kScnNodes[i].casts_shadow);
     printf("msaa4x_policy: resolve_mask=0x%llx no_resolve_mask=0x%llx status=deferred_wave17 gpu_calls=0\n",
            (unsigned long long)SCNP_G2_FB_UNSUPPORTED_RESOLVE, (unsigned long long)SCNP_G2_FB_UNSUPPORTED_MSAA);
+    printf("g2_breadth: capture_buffer_slots=%u metal_max_buffer_index=%u compact_bda_slots=%u "
+           "vertex_layout_max_index=%u set0_table_stride=%u per_draw_texture_snapshot=1 "
+           "shadow_compile_diag=NVMTL_RENDER_G2_LOG_opt_in gpu_calls=0\n",
+           SCNP_G2_CAPTURE_BUFFER_SLOTS, SCNP_G2_METAL_MAX_BUFFER_INDEX, SCNP_G2_COMPACT_BDA_SLOTS,
+           SCNP_G2_VERTEX_LAYOUT_MAX_INDEX, SCNP_G2_SET0_TABLE_STRIDE);
     printf("metal_realapp_scenekit_probe: MODE=dry-run state=skipped gpu_calls=0 telemetry_summary=pending\n");
     return 0;
 }

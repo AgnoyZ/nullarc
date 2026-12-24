@@ -105,6 +105,11 @@ typedef struct {
     int force_tex_binding_map;   /* Wave 17B: emit has_binding_map with the texture kind below */
     int force_tex_kind;          /* >=0: kind of the first texture slot in the binding map */
     int force_tex_metal_index;   /* >=0: Metal index of the first texture slot */
+    /* Wave 18B (Item 272): sparse Metal buffer binding maps for VS/PS. */
+    int force_vs_binding_map;
+    int force_ps_binding_map;
+    uint32_t force_vs_bindings[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t force_ps_bindings[NULLARC_AIR_NIR_MAX_BUFFERS];
     int calls;
     int vs_calls;
     int ps_calls;
@@ -119,8 +124,7 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     unsigned extra = c->force_textures ? 2u : 0u;
     if (c->force_scalars > 0) extra += (unsigned)c->force_scalars;
     if (c->force_arg_table) us = 2u + (exports > 0 ? 4u : 0u);
-    if (c->force_user_sgprs >= 0) us = (unsigned)c->force_user_sgprs;
-    else us += extra;
+    if (c->force_user_sgprs < 0) us += extra;
     if (nb > 1) us += (unsigned)(nb - 1) * 2u;
 
     memset(s, 0, sizeof *s);
@@ -133,6 +137,7 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
         ? (c->force_vs_scratch > 1 ? (uint32_t)c->force_vs_scratch : 2304u) : 0u;
     s->num_inputs = c->force_vs_inputs ? (uint32_t)c->force_vs_inputs : 0u;
     if (s->num_inputs > 0u) us += 2u;
+    if (c->force_user_sgprs >= 0) us = (unsigned)c->force_user_sgprs;
     s->user_sgprs = us;
     s->num_outputs = (uint32_t)(exports > 0 ? 1 : 0);
     s->spi_vs_out_config = exports > 0 ? NVMTL_S_0286C4_VS_EXPORT_COUNT((uint32_t)(exports - 1)) : 0x80u;
@@ -148,6 +153,11 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->has_textures = (uint32_t)(c->force_textures ? 1 : 0);
     s->n_textures = (uint32_t)(c->force_textures ? 1 : 0);
     s->n_samplers = (uint32_t)(c->force_textures ? 1 : 0);
+    if (c->force_vs_binding_map && nb > 0) {
+        s->has_binding_map = 1u;
+        for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
+            s->buffer_binding[b] = c->force_vs_bindings[b];
+    }
 }
 
 static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_compile_ctx *c)
@@ -158,8 +168,8 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     if (ps_tex) us += 2u;
     if (c->force_scalars > 0) us += (unsigned)c->force_scalars;
     if (c->force_arg_table) us = 2u;
-    if (c->force_user_sgprs >= 0) us = (unsigned)c->force_user_sgprs;
     if (nb > 1) us += (unsigned)(nb - 1) * 2u;
+    if (c->force_user_sgprs >= 0) us = (unsigned)c->force_user_sgprs;
     const uint32_t interp = (uint32_t)(c->force_ps_interp > 0 ? c->force_ps_interp : 0);
 
     memset(s, 0, sizeof *s);
@@ -199,6 +209,11 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
     s->n_scalars = (uint32_t)c->force_scalars;
+    if (c->force_ps_binding_map && nb > 0) {
+        s->has_binding_map = 1u;
+        for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
+            s->buffer_binding[b] = c->force_ps_bindings[b];
+    }
     if (c->force_tex_binding_map && ps_tex) {
         const uint32_t nt = s->n_textures, ns = s->n_samplers;
         if (nt + ns <= NVMTL_G1_MAX_TEX_SLOTS) {
@@ -2998,6 +3013,7 @@ static void test_fail_closed_state_matrix(void)
     rig_end(&r);
     expect_rig_fail(&r, NVMTL_G2_FB_UNSUPPORTED_STATE, "unaligned VBO VA rejected");
 
+    /* Wave 18B (Item 272): bound-but-undeclared buffer slots are pruned (ignored), matching Metal semantics. */
     rig_init(&r);
     scene_opts_defaults(&o);
     rig_begin(&r, &o);
@@ -3005,7 +3021,12 @@ static void test_fail_closed_state_matrix(void)
                                                T_NATIVE_VB, 4096ull, 0ull, 16u);
     rig_add_draws(&r, &o);
     rig_end(&r);
-    expect_rig_fail(&r, NVMTL_G2_FB_UNSUPPORTED_STATE, "vertex buffer slot 1 rejected");
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == 0 && r.m.submit_calls == 1,
+          "bound-but-undeclared vertex buffer slot 1 is pruned");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
 
     rig_init(&r);
     scene_opts_defaults(&o);
@@ -3014,7 +3035,12 @@ static void test_fail_closed_state_matrix(void)
                                                  T_NATIVE_FB, 256ull, 0ull);
     rig_add_draws(&r, &o);
     rig_end(&r);
-    expect_rig_fail(&r, NVMTL_G2_FB_UNSUPPORTED_STATE, "fragment buffer slot 1 rejected");
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == 0 && r.m.submit_calls == 1,
+          "bound-but-undeclared fragment buffer slot 1 is pruned");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
 
     /* Compiler / invariant rejections after a valid capture exists. */
     rig_init(&r);
@@ -5326,19 +5352,38 @@ static void test_multi_slot_buffers(void)
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 
-    /* A bound slot outside the shader's declared n_buffers fails closed. */
+    /* Wave 18B (Item 272): a bound slot outside the shader's declared n_buffers is pruned (ignored), while a
+     * missing declared slot still fails closed. */
     rig_init(&r);
     scene_opts_defaults(&o);
     rig_begin(&r, &o);
     r.mc.force_vs_nbuffers = 2;
     r.mc.force_ps_nbuffers = 2;
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, vb1, T_VBO_VA_A + 0x1000ull, T_NATIVE_VB, 4096ull, 0ull, 16u);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 1u, fb1, T_FBO_VA_A + 0x1000ull, T_NATIVE_FB, 256ull, 0ull);
     nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 2u, vb1, T_VBO_VA_A, T_NATIVE_VB, 4096ull, 0ull, 16u);
     rig_add_draws(&r, &o);
     rig_end(&r);
     rig_install_hook(&r);
     nvmtl_g2_runtime_stats_reset();
+    CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == 0 && r.m.submit_calls == 1,
+          "bound-but-undeclared slot 2 is pruned when declared slots 0/1 are bound");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Missing declared slot fails closed. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    o.with_vbo = 0;
+    rig_begin(&r, &o);
+    r.mc.force_vs_nbuffers = 1;
+    r.mc.force_ps_nbuffers = 1;
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
     CHECK(nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res) == -1 &&
-          r.m.submit_calls == 0 && r.m.register_calls == 0, "slot beyond declared n_buffers fails closed");
+          r.m.submit_calls == 0 && r.m.register_calls == 0, "missing declared VS buffer slot fails closed");
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
     rig_destroy(&r);
 }
@@ -6984,7 +7029,7 @@ static void test_wave15b_realapp_real_dylib_bridge(void)
                         nvmtl_g2_runtime_stats_reset();
                         const int wrc = nvmtl_g2_runtime_encode_and_submit(rw.cap, &rw.io, &rw.res);
                         CHECK(wrc == -1 && rw.m.submit_calls == 0 && rw.m.register_calls == 0 &&
-                              strstr(nvmtl_g2_runtime_last_error(), "bound fragment buffer slot exceeds") != NULL,
+                              strstr(nvmtl_g2_runtime_last_error(), "missing declared PS buffer BDA") != NULL,
                               "W15B PS sparse: binding slot 0 instead of declared buffer(2) fails closed");
                     }
                     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
@@ -7018,9 +7063,9 @@ static void test_wave15b_realapp_real_dylib_bridge(void)
                 nvmtl_g2_runtime_set_graphics_compiler_hook(g2_test_forbidden_hook, &hook_calls);
                 nvmtl_g2_runtime_stats_reset();
                 const int rc = nvmtl_g2_runtime_encode_and_submit(re.cap, &re.io, &re.res);
-                CHECK(rc == -1 && re.m.submit_calls == 0 && re.m.register_calls == 0 &&
-                      strstr(nvmtl_g2_runtime_last_error(), "bound vertex buffer slot exceeds") != NULL,
-                      "W15B sparse VS: unexpected extra bound slot 2 fails closed before ISA/submit");
+                if (rc != 0) fprintf(stderr, "W15B sparse VS extra slot failed: %s\n", nvmtl_g2_runtime_last_error());
+                CHECK(rc == 0 && re.m.submit_calls == 1 && re.res.draws_emitted == 5u,
+                      "W15B sparse VS: unexpected extra bound slot 2 is pruned (Metal semantics)");
             }
             nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
             rig_destroy(&re);
@@ -7028,18 +7073,34 @@ static void test_wave15b_realapp_real_dylib_bridge(void)
         free(aux);
     }
 
-    /* ---- Metadata-level fail-closed: out-of-range [[buffer(9)]] (> G2 slot limit 8) and duplicate buffers ---- */
+    /* ---- Metadata-level breadth + fail-closed: sparse [[buffer(9)]] is valid; [[buffer(31)]] is out of range ---- */
     if (have_vs) {
+        int replaced9 = 0;
+        char *vs_b9 = w15b_replace_once(vs_ll,
+            "!\"air.buffer\", !\"air.location_index\", i32 1, i32 1",
+            "!\"air.buffer\", !\"air.location_index\", i32 9, i32 1", &replaced9);
+        CHECK(replaced9 && vs_b9 != NULL, "W15B VS sparse fixture mutation buffer(1) -> buffer(9)");
+        if (replaced9 && vs_b9) {
+            nvmtl_g1_runtime_compiled_shader b9;
+            memset(&b9, 0, sizeof b9);
+            const int ok9 = nvmtl_g2_runtime_compile_graphics_air(vs_b9, NULLARC_AIR_NIR_STAGE_VERTEX, &b9) == 0;
+            if (!ok9) fprintf(stderr, "W15B VS buffer(9) compile failed: %s\n", nvmtl_g2_runtime_last_compile_error());
+            CHECK(ok9 && b9.has_binding_map == 1u && b9.n_buffers == 1u && b9.buffer_binding[0] == 9u,
+                  "W15B VS sparse [[buffer(9)]] compiles (Metal buffer indices 0..30 admitted)");
+            nvmtl_g1_runtime_compiled_shader_free(&b9);
+            free(vs_b9);
+        }
+
         int replaced = 0;
         char *vs_bad = w15b_replace_once(vs_ll,
             "!\"air.buffer\", !\"air.location_index\", i32 1, i32 1",
-            "!\"air.buffer\", !\"air.location_index\", i32 9, i32 1", &replaced);
-        CHECK(replaced && vs_bad != NULL, "W15B VS out-of-range fixture mutation buffer(1) -> buffer(9)");
+            "!\"air.buffer\", !\"air.location_index\", i32 31, i32 1", &replaced);
+        CHECK(replaced && vs_bad != NULL, "W15B VS out-of-range fixture mutation buffer(1) -> buffer(31)");
         if (replaced && vs_bad) {
             nvmtl_g1_runtime_compiled_shader bad;
             memset(&bad, 0, sizeof bad);
             CHECK(nvmtl_g2_runtime_compile_graphics_air(vs_bad, NULLARC_AIR_NIR_STAGE_VERTEX, &bad) == -1,
-                  "W15B VS [[buffer(9)]] exceeding the G2 8-slot limit fails closed at compile");
+                  "W15B VS [[buffer(31)]] beyond the Metal buffer range fails closed at compile");
             CHECK(nvmtl_g2_runtime_last_compile_error()[0] != '\0',
                   "W15B VS out-of-range compile reject preserves a non-empty diagnostic");
             free(vs_bad);
@@ -9336,6 +9397,522 @@ static void test_wave17b_live_dylib_fixes(void)
     g2_test_env_restore(&e_g2);
 }
 
+/* ---- Wave 18B (Item 272): SceneKit 1x capture/remap breadth, per-draw Set-0 tables & diagnostics --------------- */
+
+typedef struct {
+    int count;
+    char buf[4096];
+    char last[512];
+} w18b_log_capture;
+
+static void w18b_log_cb(const char *msg, void *ctx)
+{
+    w18b_log_capture *lc = (w18b_log_capture *)ctx;
+    if (!lc || !msg) return;
+    lc->count++;
+    snprintf(lc->last, sizeof lc->last, "%s", msg);
+    const size_t used = strlen(lc->buf);
+    const size_t room = sizeof lc->buf - used - 1u;
+    if (room > 0u) snprintf(lc->buf + used, room + 1u, "%s\n", msg);
+}
+
+static void w18b_fill_tex(nvmtl_g1_surface_desc *t, uint32_t sid, uint64_t va_b, uint64_t va_a)
+{
+    memset(t, 0, sizeof *t);
+    t->surface_id = sid;
+    t->plane = 0u;
+    t->vmid_b_va = va_b;
+    t->vmid_a_va = va_a;
+    t->width = 16u;
+    t->height = 16u;
+    t->row_pitch_bytes = 256u;
+    t->alloc_bytes = 4096ull;
+    t->mip_count = 1u;
+    t->mip_level = 0u;
+    t->slice = 0u;
+    t->array_length = 1u;
+    t->sample_count = 1u;
+    t->format = NVMTL_G1_FMT_BGRA8_UNORM;
+    t->tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+    t->tex_type = NVMTL_G1_TEX_2D;
+    t->last_owner = NVMTL_G1_OWNER_NATIVE;
+}
+
+static void test_wave18b_sparse_buffers_and_prune(void)
+{
+    test_rig r;
+    scene_opts o;
+    uint32_t v = 0u;
+
+    /* 1. Sparse Metal VS buffer slots (0, 12, 24, 30) -> compact G2 BDA slots 0..3; PS slot 20 -> slot 0.
+     *    Bound-but-undeclared slots 15 are pruned (ignored), matching Metal semantics. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_vs_nbuffers = 4;
+    r.mc.force_vs_binding_map = 1;
+    r.mc.force_vs_bindings[0] = 0u;
+    r.mc.force_vs_bindings[1] = 12u;
+    r.mc.force_vs_bindings[2] = 24u;
+    r.mc.force_vs_bindings[3] = 30u;
+    r.mc.force_ps_nbuffers = 1;
+    r.mc.force_ps_binding_map = 1;
+    r.mc.force_ps_bindings[0] = 20u;
+    const uint64_t vas[4] = { T_VBO_VA, T_VBO_VA + 0x1000ull, T_VBO_VA + 0x2000ull, T_VBO_VA + 0x3000ull };
+    for (uint32_t b = 0u; b < 4u; b++)
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, r.mc.force_vs_bindings[b], vas[b],
+                                                   T_VBO_VA_A + (uint64_t)b * 0x1000ull,
+                                                   T_NATIVE_VB, 4096ull, 0ull, 16u);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 20u, T_FBO_VA + 0x2000ull,
+                                                 T_FBO_VA_A + 0x2000ull, T_NATIVE_FB, 256ull, 0ull);
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 15u, T_VBO_VA + 0x8000ull, T_VBO_VA_A + 0x8000ull,
+                                               T_NATIVE_VB, 256ull, 0ull, 16u);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 15u, T_FBO_VA + 0x8000ull, T_FBO_VA_A + 0x8000ull,
+                                                 T_NATIVE_FB, 256ull, 0ull);
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18B sparse buffers failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u,
+          "W18B sparse VS slots 0/12/24/30 + PS slot 20 encode with undeclared slot 15 pruned");
+    for (uint32_t b = 0u; b < 4u; b++) {
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + b * 8u, &v) == 0 &&
+              v == (uint32_t)(vas[b] & 0xFFFFFFFFull),
+              "W18B compact VS BDA slot carries the sparse Metal buffer VA lo");
+    }
+    CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                           NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 0u, &v) == 0 &&
+          v == (uint32_t)((T_FBO_VA + 0x2000ull) & 0xFFFFFFFFull),
+          "W18B PS sparse buffer(20) maps to compact USER_DATA_PS[0]");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* 2. > 8 declared buffers fails closed at compile with an explicit compact-slot diagnostic. */
+    {
+        mock_compile_ctx mc;
+        mock_compile_reset(&mc);
+        mc.force_vs_nbuffers = 9;
+        mc.force_vs_exports = 0;
+        mc.force_user_sgprs = 16; /* keep the G1 invariant gate green so G2's compact-slot check fires */
+        mc.force_vs_binding_map = 1;
+        for (uint32_t b = 0u; b < 9u; b++) mc.force_vs_bindings[b] = b;
+        nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc);
+        nvmtl_g1_runtime_compiled_shader out;
+        memset(&out, 0, sizeof out);
+        const int rc9 = nvmtl_g2_runtime_compile_graphics_air("vs", NULLARC_AIR_NIR_STAGE_VERTEX, &out);
+        if (rc9 != -1 || strstr(nvmtl_g2_runtime_last_compile_error(), "compact G2 BDA slot limit") == NULL)
+            fprintf(stderr, "W18B >8 compile rc=%d err='%s'\n", rc9, nvmtl_g2_runtime_last_compile_error());
+        CHECK(rc9 == -1 &&
+              strstr(nvmtl_g2_runtime_last_compile_error(), "compact G2 BDA slot limit") != NULL,
+              "W18B >8 declared buffers fails closed with explicit compact slot diagnostic");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    }
+
+    /* 3. slot >= 32 latches vbuf_slot_oob with the exact offending slot in diagnostics/log. */
+    {
+        g2_test_env env_log;
+        g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        w18b_log_capture lc;
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(w18b_log_cb, &lc);
+        nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+        nvmtl_g2_runtime_capture_set_vertex_buffer(cap, 32u, T_VBO_VA, T_VBO_VA_A, T_NATIVE_VB, 64ull, 0ull, 16u);
+        CHECK(nvmtl_g2_runtime_capture_ineligible_mask(cap) == NVMTL_G2_FB_UNSUPPORTED_STATE &&
+              (nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_VBUF_SLOT_OOB) != 0ull,
+              "W18B slot 32 latches vbuf_slot_oob");
+        char dbuf[384];
+        nvmtl_g2_runtime_capture_format_diag(cap, dbuf, sizeof dbuf);
+        CHECK(strstr(dbuf, "buf_oob={stage=vertex slot=32}") != NULL,
+              "W18B buffer OOB diagnostic records the exact offending slot index");
+        CHECK(lc.count >= 1 && strstr(lc.last, "buf_oob={stage=vertex slot=32}") != NULL,
+              "W18B NVMTL_RENDER_G2_LOG=1 logs the offending buffer slot index");
+        nvmtl_g2_runtime_capture_destroy(cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        g2_test_env_restore(&env_log);
+    }
+
+    /* 4. MTLVertexDescriptor at sparse bufferIndex 16/24 remaps to compact G2 slots 0..1. */
+    {
+        nvmtl_g2_runtime_pipeline pd;
+        memset(&pd, 0, sizeof pd);
+        pd.color_attachment_count = 1u;
+        pd.sample_count = 1u;
+        pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        pd.color_write_mask[0] = 0xFu;
+        pd.has_vertex_descriptor = 1;
+        pd.vertex_attr_count = 2u;
+        pd.vertex_attrs[0].attribute_index = 0u; pd.vertex_attrs[0].buffer_index = 16u;
+        pd.vertex_attrs[0].format = NVMTL_G2_MTL_VFMT_FLOAT3; pd.vertex_attrs[0].offset = 0u;
+        pd.vertex_attrs[1].attribute_index = 1u; pd.vertex_attrs[1].buffer_index = 24u;
+        pd.vertex_attrs[1].format = NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED; pd.vertex_attrs[1].offset = 12u;
+        pd.vertex_layout_count = 2u;
+        pd.vertex_layouts[16].present = 1u;
+        pd.vertex_layouts[16].stride_bytes = 16u;
+        pd.vertex_layouts[16].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+        pd.vertex_layouts[16].step_rate = 1u;
+        pd.vertex_layouts[24].present = 1u;
+        pd.vertex_layouts[24].stride_bytes = 16u;
+        pd.vertex_layouts[24].step_function = NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+        pd.vertex_layouts[24].step_rate = 1u;
+        uint8_t *aux = (uint8_t *)calloc(4096u, 1u);
+        if (aux) {
+            rig_init(&r);
+            scene_opts_vdesc(&o, &pd);
+            rig_begin(&r, &o);
+            r.mc.force_vs_nbuffers = 2;
+            r.mc.force_vs_binding_map = 1;
+            r.mc.force_vs_bindings[0] = 16u;
+            r.mc.force_vs_bindings[1] = 24u;
+            r.mc.force_vs_inputs = 2;
+            r.mc.force_vs_exports = 1;
+            r.mc.force_ps_nbuffers = 0;
+            nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 16u, T_VBO_VA + 0x1000ull, T_VBO_VA_A + 0x1000ull,
+                                                       T_NATIVE_VB, 4096ull, 0ull, 16u);
+            nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 24u, T_VBO_VA + 0x2000ull, T_VBO_VA_A + 0x2000ull,
+                                                       T_NATIVE_VB, 4096ull, 0ull, 16u);
+            nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 3u, T_VBO_VA + 0x3000ull, T_VBO_VA_A + 0x3000ull,
+                                                       T_NATIVE_VB, 256ull, 0ull, 16u); /* undeclared -> pruned */
+            rig_add_draws(&r, &o);
+            rig_end(&r);
+            r.io.aux_va = T_AUX_VA; r.io.aux_cpu_buf = aux; r.io.aux_cap = 4096u;
+            rig_install_hook(&r);
+            nvmtl_g2_runtime_stats_reset();
+            const int vrc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+            if (vrc != 0) fprintf(stderr, "W18B vdesc sparse failed: %s\n", nvmtl_g2_runtime_last_error());
+            CHECK(vrc == 0 && r.res.draws_emitted == 1u &&
+                  r.res.aux_bytes_written >= NVMTL_G2_RUNTIME_VIN_TABLE_BYTES,
+                  "W18B vertex descriptor at sparse bufferIndex 16/24 remaps to compact G2 slots");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+            free(aux);
+        } else {
+            CHECK(0, "W18B vdesc aux alloc");
+        }
+    }
+}
+
+static void test_wave18b_per_draw_texture_tables(void)
+{
+    test_rig r;
+    scene_opts o;
+    uint8_t set0[1024];
+    memset(set0, 0, sizeof set0);
+
+    /* 7 draws binding 7 distinct textures to slot 0 in one encoder -> 7 distinct 64B-aligned Set-0 tables. */
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    r.mc.force_ps_textures = 1;
+    nvmtl_g2_runtime_pipeline pd;
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = o.color_fmt0;
+    pd.color_write_mask[0] = 0xFu;
+    nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+    nvmtl_g1_sampler_desc samp;
+    memset(&samp, 0, sizeof samp);
+    samp.min_filter = NVMTL_G1_FILTER_LINEAR; samp.mag_filter = NVMTL_G1_FILTER_LINEAR;
+    samp.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE; samp.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+    samp.max_anisotropy = 1u;
+    nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, &samp);
+    for (uint32_t d = 0u; d < 7u; d++) {
+        nvmtl_g1_surface_desc t;
+        w18b_fill_tex(&t, 100u + d, 0xFFFF800000400000ull + (uint64_t)d * 0x10000ull,
+                      0x000100400000ull + (uint64_t)d * 0x10000ull);
+        nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &t);
+        nvmtl_g2_runtime_draw_desc dd;
+        memset(&dd, 0, sizeof dd);
+        dd.mtl_prim_type = NVMTL_G2_MTL_PRIM_TRIANGLE;
+        dd.instance_count = 1u;
+        dd.vertex_count = 3u;
+        nvmtl_g2_runtime_capture_record_draw(r.cap, &dd);
+    }
+    rig_end(&r);
+    r.io.set0_va = T_SET0_VA;
+    r.io.set0_cpu_buf = set0;
+    r.io.set0_cap = sizeof set0;
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18B 7-draw textures failed: %s\n", nvmtl_g2_runtime_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 7u && r.res.textured == 7u,
+          "W18B 7 draws binding 7 distinct textures encode");
+    CHECK(r.res.draw_ps_desc_table_count == 7u && r.res.set0_bytes_written == 448u,
+          "W18B 7 distinct per-draw Set-0 tables (448B) planned");
+    int distinct = 1, aligned = 1, tds_ok = 1;
+    for (uint32_t d = 0u; d < 7u; d++) {
+        const uint64_t va = r.res.draw_ps_desc_table_va[d];
+        if (va == 0ull || (va & 63ull) != 0ull) aligned = 0;
+        if (d > 0u && va != r.res.draw_ps_desc_table_va[0] + (uint64_t)d * 64ull) aligned = 0;
+        if (d > 0u && va == r.res.draw_ps_desc_table_va[d - 1u]) distinct = 0;
+        uint32_t tw = 0u;
+        memcpy(&tw, set0 + (size_t)d * 64u, 4u);
+        const uint64_t tex_va = 0xFFFF800000400000ull + (uint64_t)d * 0x10000ull;
+        if (tw != (uint32_t)((tex_va >> 8) & 0xFFFFFFFFull)) tds_ok = 0;
+    }
+    CHECK(distinct == 1 && aligned == 1 && tds_ok == 1,
+          "W18B 7 per-draw Set-0 table VAs are distinct, 64B-aligned, each holding its draw's T#");
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    rig_destroy(&r);
+
+    /* Same texture, alternating sampler state -> 2 distinct per-draw tables (sampler snapshot per draw). */
+    {
+        uint8_t set0b[256];
+        memset(set0b, 0, sizeof set0b);
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 1;
+        nvmtl_g2_runtime_capture_set_pipeline(r.cap, &pd, "vs_air", "ps_air_tex");
+        nvmtl_g1_surface_desc t;
+        w18b_fill_tex(&t, 200u, 0xFFFF800000400000ull, 0x000100400000ull);
+        nvmtl_g2_runtime_capture_set_frag_texture(r.cap, 0u, &t);
+        nvmtl_g1_sampler_desc s0, s1;
+        memset(&s0, 0, sizeof s0);
+        s0.min_filter = NVMTL_G1_FILTER_NEAREST; s0.mag_filter = NVMTL_G1_FILTER_NEAREST;
+        s0.address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE; s0.address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE;
+        s0.max_anisotropy = 1u;
+        memset(&s1, 0, sizeof s1);
+        s1.min_filter = NVMTL_G1_FILTER_LINEAR; s1.mag_filter = NVMTL_G1_FILTER_LINEAR;
+        s1.address_u = NVMTL_G1_WRAP_REPEAT; s1.address_v = NVMTL_G1_WRAP_REPEAT;
+        s1.max_anisotropy = 1u;
+        for (uint32_t d = 0u; d < 2u; d++) {
+            nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, d == 0u ? &s0 : &s1);
+            nvmtl_g2_runtime_draw_desc dd;
+            memset(&dd, 0, sizeof dd);
+            dd.mtl_prim_type = NVMTL_G2_MTL_PRIM_TRIANGLE;
+            dd.instance_count = 1u;
+            dd.vertex_count = 3u;
+            nvmtl_g2_runtime_capture_record_draw(r.cap, &dd);
+        }
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0b;
+        r.io.set0_cap = sizeof set0b;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc2 = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc2 != 0) fprintf(stderr, "W18B 2-sampler textures failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc2 == 0 && r.res.draw_ps_desc_table_count == 2u && r.res.set0_bytes_written == 128u &&
+              r.res.draw_ps_desc_table_va[1] == r.res.draw_ps_desc_table_va[0] + 64ull,
+              "W18B per-draw sampler snapshot allocates 2 distinct Set-0 tables");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
+static void test_wave18b_texture_shape_and_shadow_diag(void)
+{
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    setenv(NVMTL_G2_ENV_LOG, "1", 1);
+    w18b_log_capture lc;
+    memset(&lc, 0, sizeof lc);
+    nvmtl_g2_runtime_set_log_hook(w18b_log_cb, &lc);
+
+    /* Exact rejected texture shape is recorded and printed on NVMTL_RENDER_G2_LOG=1. */
+    nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+    nvmtl_g2_runtime_capture_note_texture_shape(cap, 0u, 2u /* 2D */, 9u, 1u, 1u, 70u /* RGBA8Unorm */);
+    nvmtl_g2_runtime_capture_note_ineligible(cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);
+    CHECK((nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_NON2D_OR_MIP_TEX) != 0ull,
+          "W18B texture shape guard keeps the frozen non2d_or_mip_tex diag bit");
+    char dbuf[384];
+    nvmtl_g2_runtime_capture_format_diag(cap, dbuf, sizeof dbuf);
+    CHECK(strstr(dbuf, "tex={slot=0 type=2 mips=9 array=1 samples=1 format=70}") != NULL,
+          "W18B texture shape diagnostic records exact type/mips/array/samples/format/slot");
+    CHECK(lc.count >= 1 && strstr(lc.last, "tex={slot=0 type=2 mips=9 array=1 samples=1 format=70}") != NULL,
+          "W18B NVMTL_RENDER_G2_LOG=1 prints the exact rejected texture shape");
+    nvmtl_g2_runtime_capture_note_texture_shape(cap, 1u, 5u, 1u, 6u, 1u, 80u);
+    nvmtl_g2_runtime_capture_format_diag(cap, dbuf, sizeof dbuf);
+    CHECK(strstr(dbuf, "tex={slot=0 type=2 mips=9 array=1 samples=1 format=70}") != NULL,
+          "W18B first rejected texture shape is retained (bounded detail)");
+    nvmtl_g2_runtime_capture_destroy(cap);
+
+    /* Shadow compile diagnostic: capture ineligible + log=1 compiles pipelines read-only, never submits. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_depth_bias(r.cap, 1);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        CHECK(rc == -1 && r.m.submit_calls == 0 && r.m.register_calls == 0,
+              "W18B capture-ineligible shadow compile never submits or registers ISA");
+        CHECK(r.mc.calls >= 2, "W18B NVMTL_RENDER_G2_LOG=1 runs a bounded shadow compile of captured pipelines");
+        CHECK(strstr(lc.buf, "nvmtl-g2: shadow-compile") != NULL &&
+              strstr(lc.buf, "vs=ok") != NULL && strstr(lc.buf, "ps=ok") != NULL,
+              "W18B shadow compile logs VS/PS eligibility behind capture rejection");
+        CHECK(strstr(lc.buf, "nvmtl-g2: refuse mask=0x10") != NULL,
+              "W18B capture-ineligible refusal is logged");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* With the log unset, no shadow compile runs (zero extra compile overhead). */
+    {
+        unsetenv(NVMTL_G2_ENV_LOG);
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_depth_bias(r.cap, 1);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        CHECK(rc == -1 && r.mc.calls == 0 && r.m.submit_calls == 0,
+              "W18B NVMTL_RENDER_G2_LOG unset skips shadow compile (zero overhead)");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+    g2_test_env_restore(&env_log);
+}
+
+static void test_wave18b_suppressed_refusal_log(void)
+{
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    setenv(NVMTL_G2_ENV_LOG, "1", 1);
+    w18b_log_capture lc;
+    memset(&lc, 0, sizeof lc);
+    nvmtl_g2_runtime_set_log_hook(w18b_log_cb, &lc);
+
+    /* encode_pass_ib runs under g2_rt_suppress_telemetry=1 (multipass sub-encode). A pass-level refusal
+     * must still emit nvmtl-g2: refuse, without incrementing fallback telemetry. */
+    test_rig r;
+    scene_opts o;
+    rig_init(&r);
+    scene_opts_defaults(&o);
+    rig_begin(&r, &o);
+    nvmtl_g2_runtime_capture_set_depth_bias(r.cap, 1); /* latches ineligible UNSUPPORTED_STATE */
+    rig_add_draws(&r, &o);
+    rig_end(&r);
+    rig_install_hook(&r);
+    nvmtl_g2_runtime_stats_reset();
+    uint32_t *ib = (uint32_t *)calloc(1024u, sizeof(uint32_t));
+    size_t ndw = 0u;
+    nvmtl_g2_runtime_submit_result sr;
+    uint64_t fm = 0ull;
+    const int rc = nvmtl_g2_runtime_encode_pass_ib(r.cap, &r.io, ib, 1024u, &ndw, &sr, &fm);
+    CHECK(rc == -1 && ndw == 0u && fm == NVMTL_G2_FB_UNSUPPORTED_STATE,
+          "W18B suppressed encode_pass_ib refuses ineligible capture");
+    nvmtl_g2_runtime_stats st;
+    nvmtl_g2_runtime_stats_get(&st);
+    CHECK(st.g2_fallbacks == 0ull, "W18B suppressed encode_pass_ib does not double-count fallback telemetry");
+    CHECK(lc.count >= 1 && strstr(lc.buf, "nvmtl-g2: refuse mask=0x10") != NULL &&
+          strstr(lc.buf, "depth_bias") != NULL,
+          "W18B pass-level nvmtl-g2: refuse is emitted even under g2_rt_suppress_telemetry=1");
+    free(ib);
+    nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+    nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+    rig_destroy(&r);
+    g2_test_env_restore(&env_log);
+}
+
+static void w18b_init_ps_result(nullarc_air_nir_graphics_result_t *r)
+{
+    static uint32_t isa[2] = { 0xD3D10000u, NVMTL_AIR_NIR_GFX_S_ENDPGM };
+    memset(r, 0, sizeof *r);
+    r->stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    r->isa = (uint8_t *)(void *)isa;
+    r->isa_bytes = sizeof isa;
+    r->wave_size = 32u;
+    r->user_sgprs = 4u;
+    r->spi_ps_input_ena = 0x00000002u;
+    r->spi_ps_input_addr = 0x00000002u;
+    r->spi_ps_in_control = 0x00008000u;
+    r->spi_shader_col_format = 4u;
+    r->cb_shader_mask = 0xFu;
+    r->spi_baryc_cntl = 0u;
+    r->db_shader_control = 0x00000010u;
+    r->attr_ring_sgpr_offset = NVMTL_AIR_NIR_GFX_SGPR_NONE;
+    r->desc_table_sgpr_offset = NVMTL_AIR_NIR_GFX_SGPR_NONE;
+    r->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+}
+
+static void test_wave18b_layout_sparse_buffers(void)
+{
+    uint32_t compact[8];
+    char err[160];
+
+    const uint32_t good[4] = { 0u, 12u, 24u, 30u };
+    err[0] = 0;
+    CHECK(nvmtl_air_nir_gfx_layout_validate_sparse_buffers(good, 4u, compact, err, sizeof err) == 0 &&
+          compact[0] == 0u && compact[1] == 1u && compact[2] == 2u && compact[3] == 3u,
+          "W18B layout sparse buffers: 0/12/24/30 with n_buffers=4 maps to compact 0..3");
+    const uint32_t eight[8] = { 0u, 3u, 5u, 7u, 11u, 16u, 24u, 30u };
+    CHECK(nvmtl_air_nir_gfx_layout_validate_sparse_buffers(eight, 8u, compact, err, sizeof err) == 0 &&
+          compact[7] == 7u, "W18B layout sparse buffers: 8 declared sparse buffers PASS");
+    const uint32_t nine[9] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+    err[0] = 0;
+    CHECK(nvmtl_air_nir_gfx_layout_validate_sparse_buffers(nine, 9u, compact, err, sizeof err) == -1 &&
+          err[0] != '\0', "W18B layout sparse buffers: n_buffers=9 FAILS closed");
+    const uint32_t bad31[1] = { 31u };
+    err[0] = 0;
+    CHECK(nvmtl_air_nir_gfx_layout_validate_sparse_buffers(bad31, 1u, compact, err, sizeof err) == -1 &&
+          err[0] != '\0', "W18B layout sparse buffers: binding 31 FAILS closed");
+    const uint32_t dup[2] = { 5u, 5u };
+    err[0] = 0;
+    CHECK(nvmtl_air_nir_gfx_layout_validate_sparse_buffers(dup, 2u, compact, err, sizeof err) == -1,
+          "W18B layout sparse buffers: duplicate binding FAILS closed");
+
+    /* Direct layout validator accepts sparse arg_slots indices 0..30 (n_buffers <= 8) and fails closed on > 8. */
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_gfx_layout_info info;
+    w18b_init_ps_result(&r);
+    r.n_buffers = 2u;
+    r.n_arg_slots = 2u;
+    r.arg_slots[0].kind = NULLARC_AIR_NIR_SLOT_BUFFER; r.arg_slots[0].index = 12u;
+    r.arg_slots[0].offset = 0u; r.arg_slots[0].size = 2u;
+    r.arg_slots[1].kind = NULLARC_AIR_NIR_SLOT_BUFFER; r.arg_slots[1].index = 24u;
+    r.arg_slots[1].offset = 2u; r.arg_slots[1].size = 2u;
+    err[0] = 0;
+    CHECK(nvmtl_air_nir_gfx_layout_validate(&r, NULL, &info, err, sizeof err) == 0 &&
+          info.n_buffer_slots == 2u && info.buffer_sgpr_offset[0] == 0u &&
+          info.buffer_sgpr_offset[1] == 2u,
+          "W18B layout validate: sparse arg_slots 12/24 PASS and map to compact SGPR offsets 0/2");
+
+    w18b_init_ps_result(&r);
+    r.n_buffers = 9u;
+    r.n_arg_slots = 9u;
+    for (uint32_t i = 0u; i < 9u; i++) {
+        r.arg_slots[i].kind = NULLARC_AIR_NIR_SLOT_BUFFER;
+        r.arg_slots[i].index = i * 3u;
+        r.arg_slots[i].offset = i * 2u;
+        r.arg_slots[i].size = 2u;
+    }
+    r.user_sgprs = 18u;
+    err[0] = 0;
+    CHECK(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err) == -1,
+          "W18B layout validate: n_buffers=9 FAILS closed (max 8)");
+
+    w18b_init_ps_result(&r);
+    r.n_buffers = 1u;
+    r.n_arg_slots = 1u;
+    r.arg_slots[0].kind = NULLARC_AIR_NIR_SLOT_BUFFER;
+    r.arg_slots[0].index = 31u;
+    r.arg_slots[0].offset = 0u;
+    r.arg_slots[0].size = 2u;
+    err[0] = 0;
+    CHECK(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err) == -1,
+          "W18B layout validate: sparse arg_slot index 31 FAILS closed");
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -9393,6 +9970,12 @@ int main(void)
     test_wave18a_tiled_depth_tex_seam();
     test_wave17b_case_c_event_only_blit_rec();
     test_wave17b_live_dylib_fixes();
+    /* Wave 18B (Item 272) SceneKit breadth, per-draw Set-0 tables & refusal diagnostics. */
+    test_wave18b_sparse_buffers_and_prune();
+    test_wave18b_per_draw_texture_tables();
+    test_wave18b_texture_shape_and_shadow_diag();
+    test_wave18b_suppressed_refusal_log();
+    test_wave18b_layout_sparse_buffers();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
