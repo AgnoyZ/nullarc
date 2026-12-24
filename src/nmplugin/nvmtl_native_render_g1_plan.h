@@ -177,7 +177,13 @@ typedef enum {
     NVMTL_G1_TILING_LINEAR_IOSURFACE = 0,  /* Host-backed or selector-23 SW_LINEAR IOSurface */
     NVMTL_G1_TILING_LINEAR_BUFFER    = 1,  /* SW_LINEAR VMID B buffer-backed 2D texture */
     NVMTL_G1_TILING_OPTIMAL_TILED    = 2,  /* RADV GFX11 micro/macro tiled private image */
-    NVMTL_G1_TILING_PRIVATE_COPY     = 3   /* CPU copy-in/copy-out staging fallback surface */
+    NVMTL_G1_TILING_PRIVATE_COPY     = 3,  /* CPU copy-in/copy-out staging fallback surface */
+    /* Wave 18A-4 (Item 270): GFX11 DB depth plane tiled SW_64KB_Z_X. The enum value IS the GFX11
+     * SW_MODE (ADDR_SW_64KB_Z_X = 24, NVMTL_GFX11_SW_64KB_Z_X), so emitting this tiling carries
+     * sw_mode 24 with it. Only the G2 sampled-depth seam admits it for D32F/D16 planes (64 KiB
+     * aligned, row_pitch_bytes == 0); the G1 planner/runtime keeps it fail-closed under
+     * NVMTL_G1_FB_TILED_SURFACE. */
+    NVMTL_G1_TILING_TILED_64KB_Z_X   = 24
 } nvmtl_g1_surface_tiling;
 
 typedef enum {

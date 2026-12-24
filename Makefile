@@ -3010,6 +3010,35 @@ test-wave17-integration:
 check-wave17: test-wave17-nm1 test-wave17-nm2 test-wave17-integration
 	@echo "check-wave17: OK (Wave 17 NM1 + NM2 + integration cross-track wiring; strictly offline)"
 
+# ---- Wave 18A integration (Item 270): G2 point-sprite/vfmt, FC hand-off, SW_64KB_Z_X tiled-depth seam ----
+$(TEST_BIN_DIR)/test_wave18a_tiled_depth_tex: tests/test_wave18a_tiled_depth_tex.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c -lm -o $@
+
+.PHONY: test-wave18a-tiled-depth-tex test-wave18a check-wave18a
+test-wave18a-tiled-depth-tex: $(TEST_BIN_DIR)/test_wave18a_tiled_depth_tex
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18a_tiled_depth_tex
+	@echo "test-wave18a-tiled-depth-tex: OK (GFX11 SW_64KB_Z_X tiled-depth T# encoder + G1 fail-closed seam, 0 GPU submissions)"
+
+test-wave18a: test-wave18a-tiled-depth-tex test-native-render-g2 test-native-render-g2-runtime test-native-render-g1-runtime
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave16_nm2_g2_core
+	python3 -B tests/test_wave10_air_nir_multibuf_fc.py
+	python3 -B tests/test_stage3_phase18_graphics.py
+	@echo "test-wave18a: OK (W18A-1 point-sprite/vfmt, W18A-2 FC hand-off, W18A-3/4 tiled-depth seam; strictly offline)"
+
+check-wave18a: test-wave18a test-native-render-g1-plan
+	@echo "check-wave18a: OK (Wave 18A cross-track integration + full offline suites; strictly offline)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \

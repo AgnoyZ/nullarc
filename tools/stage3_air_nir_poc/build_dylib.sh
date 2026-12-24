@@ -113,8 +113,14 @@ $B/src/amd/addrlib/libaddrlib.a
 "
 
 # The narrow export list: exact 3 Compute ABI v1 + 3 Graphics ABI v2 symbols with Mach-O leading underscore.
+# Build into a private temp dir in the destination directory and publish with an atomic rename so
+# concurrent offline suites rebuilding this shared dylib never observe a truncated/partial file.
+OUT_DIR=$(dirname "$OUT")
+mkdir -p "$OUT_DIR"
+TMP_DIR=$(mktemp -d "$OUT_DIR/.nullarc_air_nir_build.XXXXXX") || exit 2
+TMP_OUT="$TMP_DIR/libnullarc_air_nir.dylib"
 EXPORTS=$(mktemp "${TMPDIR:-/tmp}/nullarc_air_nir_exports.XXXXXX") || exit 2
-trap 'rm -f "$EXPORTS"' EXIT INT TERM
+trap 'rm -rf "$TMP_DIR"; rm -f "$EXPORTS"' EXIT INT TERM
 cat > "$EXPORTS" <<'EOF'
 _nullarc_air_nir_abi_version
 _nullarc_air_nir_compile
@@ -133,6 +139,7 @@ $CC -std=c11 -O1 -g -dynamiclib -fvisibility=hidden \
     -Wno-unused-but-set-variable -Wno-sign-compare \
     $INCLUDES $DEFINES \
     "$here/air_nir_frontend.c" "$here/air_nir_compiler.c" "$here/air_nir_dylib.c" \
-    -o "$OUT" $LIBS
+    -o "$TMP_OUT" $LIBS
 
+mv -f "$TMP_OUT" "$OUT"
 echo "build_dylib.sh: built $OUT"

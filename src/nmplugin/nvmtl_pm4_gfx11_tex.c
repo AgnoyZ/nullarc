@@ -280,6 +280,133 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_array_linear(const nvmtl_gfx11_tex2
     return NVMTL_PM4_OK;
 }
 
+/* ---- Wave 18A-3 (Item 270): GFX11 sampled tiled-depth (SW_64KB_Z_X, SW_MODE=24) T# ----------------------------- */
+
+/* Thin 2D 64 KiB Z_X tile block dimensions in elements (addrlib2.cpp ComputeThinBlockDimension:
+ * log2BlkSize = 16, log2Samples = 0, widthPrecedent = TRUE since 16 is even ->
+ * log2Width = (log2NumEle + 1) / 2; D32F: 2^14 elements -> 128x128; D16: 2^15 elements -> 256x128). */
+static int tiled64k_z_x_block_dims(nvmtl_gfx11_tex_format fmt, uint32_t *block_w, uint32_t *block_h)
+{
+    switch (fmt) {
+    case NVMTL_GFX11_TEX_FMT_D32_FLOAT:
+        *block_w = 128u;
+        *block_h = 128u;
+        return 1;
+    case NVMTL_GFX11_TEX_FMT_D16_UNORM:
+        *block_w = 256u;
+        *block_h = 128u;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int nvmtl_gfx11_tex_tiled64k_z_x_geometry_get(nvmtl_gfx11_tex_format fmt,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              nvmtl_gfx11_tex_tiled64k_z_x_geometry *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+
+    nvmtl_gfx11_tex_format_info info;
+    if (!nvmtl_gfx11_tex_format_get_info(fmt, &info)) return 0;
+
+    uint32_t block_w = 0u, block_h = 0u;
+    if (!tiled64k_z_x_block_dims(fmt, &block_w, &block_h)) return 0;
+    if (width == 0u || width > NVMTL_GFX11_TEX_MAX_DIM ||
+        height == 0u || height > NVMTL_GFX11_TEX_MAX_DIM)
+        return 0;
+
+    /* addrlib ComputeSurfaceInfoMacroTiled: pitch = PowTwoAlign(width, blockWidth),
+     * height = PowTwoAlign(height, blockHeight), sliceSize = pitch * height * (bpp >> 3). */
+    const uint64_t pitch = ((uint64_t)width + (uint64_t)block_w - 1u) /
+                           (uint64_t)block_w * (uint64_t)block_w;
+    const uint64_t aligned_h = ((uint64_t)height + (uint64_t)block_h - 1u) /
+                               (uint64_t)block_h * (uint64_t)block_h;
+    if (pitch == 0ull || aligned_h == 0ull ||
+        pitch > NVMTL_GFX11_TEX_MAX_DIM || aligned_h > NVMTL_GFX11_TEX_MAX_DIM)
+        return 0;
+    if (pitch > UINT64_MAX / aligned_h) return 0;
+    const uint64_t px = pitch * aligned_h;
+    if (px > UINT64_MAX / (uint64_t)info.bpp) return 0;
+
+    out->block_width = block_w;
+    out->block_height = block_h;
+    out->pitch_elements = (uint32_t)pitch;
+    out->height_elements = (uint32_t)aligned_h;
+    out->slice_bytes = px * (uint64_t)info.bpp;
+    return 1;
+}
+
+uint64_t nvmtl_gfx11_tex_tiled64k_z_x_required_bytes(nvmtl_gfx11_tex_format fmt, uint32_t width, uint32_t height)
+{
+    nvmtl_gfx11_tex_tiled64k_z_x_geometry geo;
+    if (!nvmtl_gfx11_tex_tiled64k_z_x_geometry_get(fmt, width, height, &geo)) return 0ull;
+    return geo.slice_bytes;
+}
+
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_tiled_depth(const nvmtl_gfx11_tex2d_tiled_depth_desc *t,
+                                                         uint32_t out[8])
+{
+    if (!t || !out) return NVMTL_PM4_ERR_ARG;
+
+    nvmtl_gfx11_tex_format_info info;
+    if (!nvmtl_gfx11_tex_format_get_info(t->format, &info)) return NVMTL_PM4_ERR_ARG;
+    /* Sampled tiled-depth is strictly D32_FLOAT / D16_UNORM. */
+    if (t->format != NVMTL_GFX11_TEX_FMT_D32_FLOAT && t->format != NVMTL_GFX11_TEX_FMT_D16_UNORM)
+        return NVMTL_PM4_ERR_ARG;
+    if (t->sw_mode != NVMTL_GFX11_SW_64KB_Z_X) return NVMTL_PM4_ERR_ARG;
+    if (t->pipe_bank_xor != 0u) return NVMTL_PM4_ERR_ARG;
+
+    /* 64 KiB aligned: addrlib baseAlign for 64 KiB swizzle blocks is blockSize = 64 KiB, and 64 KiB alignment
+     * also guarantees WORD0[7:0] (tile_swizzle) == 0. */
+    const uint64_t va = t->gpu_va & NVMTL_PM4_VA_MASK;
+    if (!va || (va & (NVMTL_GFX11_TEX_TILED_VA_ALIGN - 1u)) != 0u) return NVMTL_PM4_ERR_ARG;
+
+    nvmtl_gfx11_tex_tiled64k_z_x_geometry geo;
+    if (!nvmtl_gfx11_tex_tiled64k_z_x_geometry_get(t->format, t->width, t->height, &geo))
+        return NVMTL_PM4_ERR_ARG;
+    if (t->size_bytes < geo.slice_bytes) return NVMTL_PM4_ERR_ARG;
+
+    const uint32_t w_m1 = t->width - 1u;
+    const uint32_t h_m1 = t->height - 1u;
+
+    /* Exact GFX11 SQ_IMG_RSRC_WORD0..7 encoding matching ac_build_gfx10_texture_descriptor +
+     * ac_set_mutable_tex_desc_fields (Mesa ac_descriptors.c:506-566, 625-715) for a tiled SW_64KB_Z_X
+     * 2D depth SRV:
+     *   - WORD0 = va >> 8 (tile_swizzle = 0 via 64 KiB alignment and HwlComputePipeBankXor() == 0).
+     *   - WORD1/2/3 identical to the linear builder except WORD3.SW_MODE = 24 (ADDR_SW_64KB_Z_X).
+     *   - WORD4 = 0: tiled surfaces never use the linear custom-pitch DEPTH_GFX10/PITCH_MSB_GFX103 fields;
+     *     DEPTH = last accessible layer 0 and BASE_ARRAY = 0 for a single-layer 2D SRV.
+     *   - WORD5 = PERF_MOD(4) | MIN_LOD_LO(0) | ARRAY_PITCH(uav3d = 0).
+     *   - WORD6/7 = 0 (uncompressed; native DB Z plane runs HTILE-off, no meta_va). */
+    uint32_t d[8];
+    d[0] = (uint32_t)(va >> 8);
+    d[1] = NVMTL_GFX11_T1_BASE_HI(va >> 40) |
+           NVMTL_GFX11_T1_MAX_MIP(0u) |
+           NVMTL_GFX11_T1_FORMAT(info.img_format) |
+           NVMTL_GFX11_T1_WIDTH_LO(w_m1);
+    d[2] = NVMTL_GFX11_T2_WIDTH_HI(w_m1 >> 2) |
+           NVMTL_GFX11_T2_HEIGHT(h_m1);
+    d[3] = NVMTL_GFX11_T3_DST_SEL_X(info.swizzle[0]) |
+           NVMTL_GFX11_T3_DST_SEL_Y(info.swizzle[1]) |
+           NVMTL_GFX11_T3_DST_SEL_Z(info.swizzle[2]) |
+           NVMTL_GFX11_T3_DST_SEL_W(info.swizzle[3]) |
+           NVMTL_GFX11_T3_BASE_LEVEL(0u) |
+           NVMTL_GFX11_T3_LAST_LEVEL(0u) |
+           NVMTL_GFX11_T3_SW_MODE(NVMTL_GFX11_SW_64KB_Z_X) |
+           NVMTL_GFX11_T3_BC_SWIZZLE(info.bc_swizzle) |
+           NVMTL_GFX11_T3_TYPE(NVMTL_GFX11_SQ_RSRC_IMG_2D);
+    d[4] = NVMTL_GFX11_T4_DEPTH(0u) | NVMTL_GFX11_T4_BASE_ARRAY(0u);
+    d[5] = NVMTL_GFX11_T5_PERF_MOD(NVMTL_GFX11_T5_PERF_MOD_DEFAULT);
+    d[6] = 0u;
+    d[7] = 0u;
+
+    memcpy(out, d, sizeof d);
+    return NVMTL_PM4_OK;
+}
+
 /* ---- Native Compute P3: GFX11 2D / 2D-Array Storage Texture (UAV Image Store) SRD builders --------------------- */
 
 const char *nvmtl_gfx11_uav_status_name(nvmtl_gfx11_uav_status st)
