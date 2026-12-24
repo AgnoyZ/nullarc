@@ -1945,9 +1945,12 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028B90_VGT_GS_INSTANCE_CNT, NVMTL_S_028B90_CNT(1u))) != NVMTL_G2_OK) return st;
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_028A84_VGT_PRIMITIVEID_EN, 0u)) != NVMTL_G2_OK) return st;
 
+        /* Wave 18A (Item 270): SPI_SHADER_POS_FORMAT carries the compiled VS POS0/POS1 export format
+         * (POS1=4COMP when the VS exports [[point_size]] into the POS1 slot read by USE_VTX_POINT_SIZE). */
         const uint32_t idx_pos[2] = {
             NVMTL_S_028708_IDX0_EXPORT_FORMAT(NVMTL_V_028708_SPI_SHADER_1COMP),
-            NVMTL_S_02870C_POS0_EXPORT_FORMAT(NVMTL_V_02870C_SPI_SHADER_4COMP),
+            d->vs.spi_shader_pos_format
+                ? d->vs.spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT,
         };
         if ((st = g2_emit_ctx_reg_seq(ib, NVMTL_R_028708_SPI_SHADER_IDX_FORMAT, idx_pos, 2u)) != NVMTL_G2_OK) return st;
 
@@ -1975,6 +1978,19 @@ static nvmtl_g2_status_t g2_emit_draw(nvmtl_gfx11_ib *ib, const nvmtl_g2_pass_de
      * the pipeline changes, not only on the first draw, so multi-pipeline G2 passes match per-draw metadata. */
     if (emit_all || (prev && prev->vs.pa_cl_vs_out_cntl != d->vs.pa_cl_vs_out_cntl)) {
         if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, d->vs.pa_cl_vs_out_cntl)) != NVMTL_G2_OK) return st;
+    }
+    /* Wave 18A (Item 270): emit the compiled SPI_SHADER_POS_FORMAT when a multi-pipeline pass switches
+     * between a point-size VS (POS1=4COMP) and a legacy POS0-only VS (the first draw emits it above). */
+    {
+        const uint32_t cur_pos_fmt = d->vs.spi_shader_pos_format
+            ? d->vs.spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT;
+        const uint32_t prev_pos_fmt = prev
+            ? (prev->vs.spi_shader_pos_format
+                   ? prev->vs.spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT)
+            : 0u;
+        if (!emit_all && prev && prev_pos_fmt != cur_pos_fmt) {
+            if ((st = g2_emit_ctx_reg(ib, NVMTL_R_02870C_SPI_SHADER_POS_FORMAT, cur_pos_fmt)) != NVMTL_G2_OK) return st;
+        }
     }
     if (emit_all || prev->vs.vs_param_exports != d->vs.vs_param_exports) {
         const uint32_t vs_out_cfg = (d->vs.vs_param_exports > 0u)

@@ -1550,6 +1550,105 @@ static void test_wave14_formats_depth16_and_resolve_pm4(void)
     }
 }
 
+/* Helper: collect every value written to target_reg across the IB in emission order. */
+static uint32_t collect_reg_writes(const uint32_t *ib, size_t ndw, uint32_t target_reg,
+                                   uint32_t *vals, uint32_t max)
+{
+    uint32_t n = 0u;
+    size_t pos = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pos + 1u + payload > ndw) break;
+        uint32_t space_base = 0u;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) space_base = NVMTL_GFX11_CONTEXT_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_SH_REG) space_base = NVMTL_GFX11_SH_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG || op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX)
+            space_base = NVMTL_GFX11_UCONFIG_REG_BASE;
+        if (space_base != 0u && payload >= 2u) {
+            const uint32_t base = space_base + ((ib[pos + 1u] & 0xFFFFu) << 2);
+            for (uint32_t i = 0u; i < payload - 1u; i++) {
+                if (base + i * 4u == target_reg && n < max) vals[n++] = ib[pos + 2u + i];
+            }
+        }
+        pos += 1u + payload;
+    }
+    return n;
+}
+
+/* ---- Wave 18A (Item 270): SPI_SHADER_POS_FORMAT emission (initial + per-draw pipeline switch) --------------- */
+
+static void test_wave18a_pos_format_emit(void)
+{
+    uint32_t storage[2048];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_eligibility_t elig;
+    uint32_t vals[8];
+    uint32_t v = 0u;
+
+    /* Initial emission: legacy descriptor without the field keeps POS0_4COMP; compiled value emitted verbatim. */
+    nvmtl_g2_draw_t d0 = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+    nvmtl_g2_pass_desc_t p0 = make_base_3d_pass(&d0, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &p0, &elig) == NVMTL_G2_OK, "W18A default pass emits");
+    CHECK(collect_reg_writes(ib.buf, ib.ndw, NVMTL_R_02870C_SPI_SHADER_POS_FORMAT, vals, 8u) == 1u &&
+          vals[0] == 0x00000004u,
+          "W18A initial SPI_SHADER_POS_FORMAT defaults to POS0=4COMP (0x04)");
+
+    nvmtl_g2_draw_t dp = d0;
+    dp.vs.spi_shader_pos_format = 0x00000044u;
+    dp.vs.pa_cl_vs_out_cntl = 0x01210000u;
+    nvmtl_g2_pass_desc_t pp = make_base_3d_pass(&dp, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &pp, &elig) == NVMTL_G2_OK, "W18A point-size pass emits");
+    CHECK(collect_reg_writes(ib.buf, ib.ndw, NVMTL_R_02870C_SPI_SHADER_POS_FORMAT, vals, 8u) == 1u &&
+          vals[0] == 0x00000044u,
+          "W18A compiled SPI_SHADER_POS_FORMAT 0x44 (POS0|POS1=4COMP) is emitted");
+    CHECK(find_reg_write(ib.buf, ib.ndw, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, &v) && v == 0x01210000u,
+          "W18A point-size pass still emits compiled PA_CL_VS_OUT_CNTL");
+
+    /* Per-draw switch: 0x04 -> 0x44 -> 0x04 across three draws with draw state present. */
+    nvmtl_g2_draw_t sw[3];
+    sw[0] = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+    sw[0].vs.spi_shader_pos_format = 0x00000004u;
+    sw[1] = sw[0];
+    sw[1].vs.spi_shader_pos_format = 0x00000044u;
+    sw[1].vs.pa_cl_vs_out_cntl = 0x01210000u;
+    sw[2] = sw[0];
+    nvmtl_g2_pass_desc_t ps = make_base_3d_pass(&sw[0], 1u, NVMTL_G2_DEPTH_FMT_NONE);
+    ps.draw_count = 3u;
+    ps.draws = sw;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        nvmtl_g2_draw_state_t st;
+        memset(&st, 0, sizeof st);
+        st.viewport = ps.viewport;
+        st.has_scissor = ps.has_scissor;
+        st.scissor = ps.scissor;
+        st.raster = ps.raster;
+        st.depth_stencil = ps.depth_stencil;
+        for (uint32_t m = 0u; m < NVMTL_G2_MAX_COLOR_TARGETS; m++) {
+            if (m < ps.color_target_count) {
+                st.blend[m] = ps.color_targets[m].blend;
+                st.write_mask[m] = ps.color_targets[m].write_mask;
+                st.has_blend_state[m] = ps.color_targets[m].has_blend_state;
+                if (st.has_blend_state[m]) st.blend_state[m] = ps.color_targets[m].blend_state;
+            } else {
+                st.blend[m] = NVMTL_G2_BLEND_OPAQUE;
+            }
+        }
+        sw[i].has_draw_state = 1;
+        sw[i].state = st;
+    }
+    nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+    CHECK(nvmtl_g2_emit_pass(&ib, &ps, &elig) == NVMTL_G2_OK,
+          "W18A multi-draw pipeline-switch pass emits and self-validates");
+    CHECK(collect_reg_writes(ib.buf, ib.ndw, NVMTL_R_02870C_SPI_SHADER_POS_FORMAT, vals, 8u) == 3u &&
+          vals[0] == 0x00000004u && vals[1] == 0x00000044u && vals[2] == 0x00000004u,
+          "W18A per-draw SPI_SHADER_POS_FORMAT switches 0x04 -> 0x44 -> 0x04 across draws");
+}
+
 int main(void)
 {
     test_sw_depth_occlusion();
@@ -1561,6 +1660,7 @@ int main(void)
     test_stencil_pm4_and_sw();
     test_gfx11_hw_invariants();
     test_wave14_formats_depth16_and_resolve_pm4();
+    test_wave18a_pos_format_emit();
 
     printf("test_native_render_g2: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

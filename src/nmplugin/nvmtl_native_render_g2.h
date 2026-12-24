@@ -171,6 +171,12 @@ extern "C" {
  * PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE hardware uses the VS PSIZE export ([[point_size]]) instead. */
 #define NVMTL_G2_PA_SU_POINT_SIZE_DEFAULT        (8u | (8u << 16))
 #define NVMTL_G2_PA_SU_POINT_MINMAX_DEFAULT      (0xFFFFu << 16)
+/* PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE (amdgfxregs.h:13390, bit 16): PA reads point size from the
+ * VS PSIZE export, which lands in SPI_SHADER_POS_FORMAT POS1 (bits [7:4]). */
+#define NVMTL_G2_S_02881C_USE_VTX_POINT_SIZE(x)  (((uint32_t)(x) & 0x1u) << 16)
+/* Legacy synthetic VS descriptors that omit spi_shader_pos_format keep the pre-Wave 18A POS0=4COMP state. */
+#define NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT \
+    NVMTL_S_02870C_POS0_EXPORT_FORMAT(NVMTL_V_02870C_SPI_SHADER_4COMP)
 
 /* GFX11 SPI_PS_INPUT_ENA / SPI_PS_INPUT_ADDR hardware invariants (radv_compute_spi_ps_input):
  *   1. At least one of PERSP_x (0..3), LINEAR_x (4..6), or LINE_STIPPLE_TEX_ENA (7) must be set.
@@ -829,6 +835,7 @@ typedef struct {
     uint32_t                rsrc4;              /* SPI_SHADER_PGM_RSRC4_GS */
     uint32_t                vs_param_exports;   /* 0..32 varyings exported to attribute ring */
     uint32_t                pa_cl_vs_out_cntl;  /* Wave 17B: compiled PA_CL_VS_OUT_CNTL (USE_VTX_POINT_SIZE) */
+    uint32_t                spi_shader_pos_format; /* Wave 18A: compiled SPI_SHADER_POS_FORMAT (POS0/POS1 exports) */
     uint64_t                ubo_va;             /* Optional VS BDA in USER_DATA_GS_0..1 (buffer 0 / legacy) */
     uint32_t                user_sgpr_count;    /* 0..16 */
     /* Wave 10 W10-NM1: multi-buffer BDAs (buffer_vas[0..n_buffers-1]) + optional vertex-input table BDA. */
