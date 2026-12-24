@@ -108,8 +108,10 @@ class Wave13Nm1G2DepthStencilDeepFixTests(unittest.TestCase):
         ):
             self.assertIn(tok, t)
         probe_test = read(PROBE_TEST)
-        self.assertIn("{ 579u, 831u, 594u, 0u }", probe_test)
-        self.assertIn("{ 163u, 235u, 168u, 0u }", probe_test)
+        # Wave 17B (Item 269): +3 static ctx-reg packets (+9 dw per emit-all draw; depth-occlusion has 3
+        # draws) for SPI_INTERP_CONTROL_0 / PA_SU_POINT_SIZE / PA_SU_POINT_MINMAX.
+        self.assertIn("{ 588u, 858u, 603u, 0u }", probe_test)
+        self.assertIn("{ 166u, 244u, 171u, 0u }", probe_test)
         probe = read(PROBE)
         for tok in ("depth_d32f_overlap", "stencil_mrt", "MTLLoadActionClear", "MTLCompareFunctionEqual",
                     "MTLStencilOperationReplace"):

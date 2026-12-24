@@ -590,6 +590,10 @@ static int g1_rt_convert_graphics_result(const nullarc_air_nir_graphics_result_t
     out->n_buffers = res->n_buffers;
     out->n_scalars = res->n_scalars;
     out->n_arg_slots = res->n_arg_slots;
+    out->has_base_instance_slot = 0u;
+    for (uint32_t i = 0; i < res->n_arg_slots && i < NULLARC_AIR_NIR_MAX_SLOTS; i++)
+        if (res->arg_slots[i].kind == NULLARC_AIR_NIR_SLOT_BASE_INSTANCE)
+            out->has_base_instance_slot = 1u;
     return 0;
 }
 
@@ -854,8 +858,11 @@ int nvmtl_g1_runtime_validate_vs(const nvmtl_g1_runtime_compiled_shader *vs, con
      * other 0-buffer prologue fail-closed so the classic prefix invariant still rejects bad ISA. */
     const int zero_buf_ngg = (vs->num_inputs == 0u && vs->n_buffers == 0u &&
                               vs->n_scalars == 0u && first == 0xBFB50003u);
+    /* Wave 17B (Item 269): a VS declaring the Phase 18 base_instance USER_DATA slot places its
+     * prologue moves differently (mirrors nvmtl_air_nir_gfx_layout.c gl_check_isa): skip the classic
+     * s[0:1] ring_offsets prefix invariant instead of rejecting a valid base_instance shader. */
     const int classic_ngg = (vs->num_inputs == 0u && vs->n_buffers <= 1u &&
-                             vs->n_scalars == 0u && !zero_buf_ngg);
+                             vs->n_scalars == 0u && !zero_buf_ngg && !vs->has_base_instance_slot);
     if (classic_ngg && first != NVMTL_G1_NGG_VS_SGPR_PREFIX_DW0) {
         if (err) *err = "NGG-VS ISA missing s[0:1] ring_offsets prefix";
         return -1;

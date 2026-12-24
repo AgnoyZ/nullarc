@@ -37,6 +37,12 @@ _Static_assert(NVMTL_G2_RUNTIME_MAX_FRAG_SLOTS * NVMTL_GFX11_TEX_DESC_BYTES <=
 _Static_assert(NVMTL_G2_RUNTIME_MAX_FRAG_SLOTS * NVMTL_GFX11_TEX_DESC_BYTES <= NVMTL_SET0_MIXED_MAX_BYTES,
                "G2 Set-0 table must fit the GFX11 mixed descriptor-table limit");
 
+/* Wave 17B (Item 269): vertex-format conversion staging bounds. */
+#define G2_VIN_STAGE_ALIGN             16u
+#define G2_VIN_CONVERT_MAX_VERTS       4096u
+#define G2_VIN_CONVERT_MAX_BYTES       (1u << 20)
+#define G2_VIN_CONVERT_MAX_TOTAL       (4u << 20)
+
 /* ---- Internal Helpers ------------------------------------------------------------------------------------------- */
 
 static char *g2_rt_strdup(const char *s)
@@ -574,6 +580,10 @@ static int g2_rt_convert_graphics_result(const nullarc_air_nir_graphics_result_t
     out->n_buffers = res->n_buffers;
     out->n_scalars = res->n_scalars;
     out->n_arg_slots = res->n_arg_slots;
+    out->has_base_instance_slot = 0u;
+    for (uint32_t i = 0; i < res->n_arg_slots && i < NULLARC_AIR_NIR_MAX_SLOTS; i++)
+        if (res->arg_slots[i].kind == NULLARC_AIR_NIR_SLOT_BASE_INSTANCE)
+            out->has_base_instance_slot = 1u;
     return 0;
 }
 
@@ -630,6 +640,15 @@ static int g2_rt_compile_graphics_fc_direct(const char *air, uint32_t stage, int
         out->tex_slots[i].metal_index = bmap.tex_slots[i].metal_index;
     }
     return 0;
+}
+
+/* Wave 17B (Item 269): texture/sampler table slot kind gate. TEXTURE_2D / SAMPLER are always admitted;
+ * TEXTURE_2D_ARRAY (2) and DEPTH_2D (5) only under the loader's explicit GFX_TEX_EXT opt-in token. */
+static int g2_rt_tex_kind_admitted(uint32_t kind)
+{
+    if (kind == NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D || kind == NVMTL_G1_TEX_SLOT_KIND_SAMPLER) return 1;
+    if (!nvmtl_air_nir_gfx_tex_ext_enabled()) return 0;
+    return kind == NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY || kind == NVMTL_G1_TEX_SLOT_KIND_DEPTH_2D;
 }
 
 /* Post-compile G2 ABI / binding-map / GFX11 invariant gate shared by the hook, bridge and FC paths. */
@@ -689,7 +708,8 @@ static int g2_rt_validate_compiled_air(uint32_t stage, nvmtl_g1_runtime_compiled
     const uint32_t want_user = 2u * out->n_buffers +
                                ((stage == NULLARC_AIR_NIR_STAGE_FRAGMENT && out->has_textures) ? 2u : 0u) +
                                ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->vs_param_exports > 0u) ? 4u : 0u) +
-                               ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->num_inputs > 0u) ? 2u : 0u);
+                               ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->num_inputs > 0u) ? 2u : 0u) +
+                               ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->has_base_instance_slot) ? 2u : 0u);
     if (ok && out->user_sgprs != want_user) {
         g2_rt_set_compile_err("G2 direct-layout user_sgprs mismatch (got %u want %u)", out->user_sgprs, want_user);
         ok = 0;
@@ -724,8 +744,13 @@ static int g2_rt_validate_compiled_air(uint32_t stage, nvmtl_g1_runtime_compiled
             const uint32_t cap = (kind == NVMTL_G1_TEX_SLOT_KIND_SAMPLER)
                                      ? NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS
                                      : NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES;
-            if (mi >= cap ||
-                (kind != NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D && kind != NVMTL_G1_TEX_SLOT_KIND_SAMPLER)) {
+            if (!g2_rt_tex_kind_admitted(kind)) {
+                /* Distinct from the slot-limit diagnostic below: the binding index itself is fine, the
+                 * kind (e.g. TEXTURE_2D_ARRAY/DEPTH_2D without the GFX_TEX_EXT opt-in) is not admitted. */
+                g2_rt_set_compile_err("texture/sampler table slot kind %u is not admitted (requires GFX_TEX_EXT opt-in for 2D-array/depth2d)",
+                                      kind);
+                ok = 0;
+            } else if (mi >= cap) {
                 g2_rt_set_compile_err("texture/sampler [[%s(%u)]] binding exceeds G2 slot limit %u",
                                       kind == NVMTL_G1_TEX_SLOT_KIND_SAMPLER ? "sampler" : "texture",
                                       mi, cap);
@@ -825,6 +850,9 @@ typedef struct {
     uint32_t fc_vs_count;
     void    *fc_ps_copy;
     uint32_t fc_ps_count;
+    /* Wave 17B (Item 269): AIR `air.vertex_input` per-location lane types (parsed from vs_air once). */
+    nvmtl_g2_vin_type vin_types[32];
+    uint32_t vin_has_inputs;
 } g2_rt_pipeline;
 
 typedef struct {
@@ -1428,6 +1456,7 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
     e->desc.fc_specs_ps_len = ps_copy_n;
     e->vs_air = vcopy;
     e->ps_air = pcopy;
+    e->vin_has_inputs = nvmtl_g2_vin_parse_air_inputs(vcopy, e->vin_types);
     e->fc_specs_copy = fc_copy;
     e->fc_specs_count = fc_copy_n;
     e->fc_vs_copy = vs_copy;
@@ -2044,9 +2073,34 @@ size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture 
     for (uint32_t i = 0u; i < cap->draw_count; i++) {
         const uint32_t pidx = cap->draw_pipe_idx[i];
         if (pidx >= cap->n_pipes) continue;
-        const nvmtl_g2_runtime_pipeline *pd = &cap->pipes[pidx].desc;
-        if (pd->vertex_attr_count > 0u || pd->has_vertex_descriptor)
-            need += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES + NVMTL_G2_RUNTIME_VBO_TABLE_BYTES;
+        const g2_rt_pipeline *pl = &cap->pipes[pidx];
+        const nvmtl_g2_runtime_pipeline *pd = &pl->desc;
+        if (pd->vertex_attr_count > 0u || pd->has_vertex_descriptor) {
+            need += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES;
+            /* Wave 17B (Item 269): reserve aux space for vertex-format conversion staging (non-direct
+             * AIR-typed attributes of non-indexed draws). Encode fails closed if the budget is exceeded. */
+            if (pl->vin_has_inputs > 0u) {
+                const nvmtl_g2_runtime_draw_desc *dd = &cap->draws[i];
+                for (uint32_t a = 0u; a < pd->vertex_attr_count; a++) {
+                    const nvmtl_g2_runtime_vertex_attr *at = &pd->vertex_attrs[a];
+                    if (at->attribute_index >= 32u) continue;
+                    const nvmtl_g2_vin_type *vt = &pl->vin_types[at->attribute_index];
+                    if (!vt->present || !vt->valid || nvmtl_g2_vin_format_direct(at->format, vt)) continue;
+                    if (dd->indexed || dd->vertex_start != 0ull || dd->vertex_count == 0u ||
+                        dd->vertex_count > G2_VIN_CONVERT_MAX_VERTS) continue;
+                    if (at->buffer_index >= NVMTL_G2_MAX_BUFFER_SLOTS ||
+                        !pd->vertex_layouts[at->buffer_index].present ||
+                        pd->vertex_layouts[at->buffer_index].step_function != NVMTL_G2_MTL_VSTEP_PER_VERTEX)
+                        continue;
+                    const uint32_t rec = nvmtl_g2_vin_record_bytes(vt);
+                    if (rec == 0u) continue;
+                    need = (need + (G2_VIN_STAGE_ALIGN - 1u)) & ~(size_t)(G2_VIN_STAGE_ALIGN - 1u);
+                    const size_t add = (size_t)dd->vertex_count * (size_t)rec;
+                    if (need + add <= (size_t)G2_VIN_CONVERT_MAX_TOTAL) need += add;
+                }
+            }
+            need += NVMTL_G2_RUNTIME_VBO_TABLE_BYTES;
+        }
     }
     return need;
 }
@@ -2444,7 +2498,12 @@ static int g2_rt_build_draw_exp(const nvmtl_g2_pass_desc_t *pass, const nvmtl_g2
     if (d->ps.has_discard) db_sh_ctrl |= NVMTL_G2_S_02880C_KILL_ENABLE(1u);
     if (d->ps.exports_depth) db_sh_ctrl |= NVMTL_G2_S_02880C_Z_EXPORT_ENABLE(1u);
 
-    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, 0u);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_02881C_PA_CL_VS_OUT_CNTL, d->vs.pa_cl_vs_out_cntl);
+    /* Wave 17B (Item 269): point-sprite ctx regs + compiled PA_CL_VS_OUT_CNTL (USE_VTX_POINT_SIZE). */
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_0286D4_SPI_INTERP_CONTROL_0,
+                        NVMTL_G2_SPI_INTERP_CONTROL_0_POINT_SPRITE);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A00_PA_SU_POINT_SIZE, NVMTL_G2_PA_SU_POINT_SIZE_DEFAULT);
+    rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A04_PA_SU_POINT_MINMAX, NVMTL_G2_PA_SU_POINT_MINMAX_DEFAULT);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028B90_VGT_GS_INSTANCE_CNT, NVMTL_S_028B90_CNT(1u));
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028A84_VGT_PRIMITIVEID_EN, 0u);
     rc |= g2_rt_tbl_add(t, 0u, NVMTL_R_028708_SPI_SHADER_IDX_FORMAT,
@@ -2904,7 +2963,8 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
     if (vs->rsrc1 != d->vs.rsrc1 || vs->rsrc2 != d->vs.rsrc2 ||
         vs->rsrc3 != d->vs.rsrc3 || vs->rsrc4 != d->vs.rsrc4 ||
         vs->wave_size != d->vs.wave_size || vs->user_sgprs != d->vs.user_sgpr_count ||
-        vs->vs_param_exports != d->vs.vs_param_exports) {
+        vs->vs_param_exports != d->vs.vs_param_exports ||
+        vs->pa_cl_vs_out_cntl != d->vs.pa_cl_vs_out_cntl) {
         if (err) *err = "VS descriptor disagrees with compiled metadata";
         return -1;
     }
@@ -3765,6 +3825,355 @@ static int g2_rt_emit_color_clear_prefix(const nvmtl_g2_runtime_submit_io *io,
         return -1;
     }
     return 0;
+}
+
+/* ---- Wave 17B (Item 269): AIR-typed vertex-input layout + Metal vertex-format conversion ---------------- */
+
+
+enum {
+    G2_VIN_CLS_F16 = 1,
+    G2_VIN_CLS_F32,
+    G2_VIN_CLS_UINT,    /* non-normalized unsigned integer (8/16/32) */
+    G2_VIN_CLS_SINT,    /* non-normalized signed integer (8/16/32) */
+    G2_VIN_CLS_UNORM,   /* normalized unsigned integer -> float [0,1] (8/16) */
+    G2_VIN_CLS_SNORM,   /* normalized signed integer -> float [-1,1] (8/16) */
+};
+
+typedef struct {
+    uint32_t comps;  /* stored component count (1..4) */
+    uint32_t bytes;  /* stored scalar byte width (1/2/4) */
+    uint32_t cls;    /* G2_VIN_CLS_* */
+} g2_vin_fmt_info;
+
+/* Raw Metal MTLVertexFormat table (matches g2_rt_map_vfmt / NVMTL_G2_MTL_VFMT_*). */
+static int g2_vin_fmt_info_get(uint32_t mtl_fmt, g2_vin_fmt_info *out)
+{
+    if (!out) return 0;
+    g2_vin_fmt_info f;
+    memset(&f, 0, sizeof f);
+    switch (mtl_fmt) {
+    case NVMTL_G2_MTL_VFMT_UCHAR2:             f.comps = 2; f.bytes = 1; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_UCHAR3:             f.comps = 3; f.bytes = 1; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_UCHAR4:             f.comps = 4; f.bytes = 1; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_UCHAR2_NORMALIZED:  f.comps = 2; f.bytes = 1; f.cls = G2_VIN_CLS_UNORM; break;
+    case NVMTL_G2_MTL_VFMT_UCHAR3_NORMALIZED:  f.comps = 3; f.bytes = 1; f.cls = G2_VIN_CLS_UNORM; break;
+    case NVMTL_G2_MTL_VFMT_UCHAR4_NORMALIZED:  f.comps = 4; f.bytes = 1; f.cls = G2_VIN_CLS_UNORM; break;
+    case NVMTL_G2_MTL_VFMT_USHORT2:            f.comps = 2; f.bytes = 2; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_USHORT3:            f.comps = 3; f.bytes = 2; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_USHORT4:            f.comps = 4; f.bytes = 2; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_SHORT2:             f.comps = 2; f.bytes = 2; f.cls = G2_VIN_CLS_SINT; break;
+    case NVMTL_G2_MTL_VFMT_SHORT3:             f.comps = 3; f.bytes = 2; f.cls = G2_VIN_CLS_SINT; break;
+    case NVMTL_G2_MTL_VFMT_SHORT4:             f.comps = 4; f.bytes = 2; f.cls = G2_VIN_CLS_SINT; break;
+    case NVMTL_G2_MTL_VFMT_USHORT2_NORMALIZED: f.comps = 2; f.bytes = 2; f.cls = G2_VIN_CLS_UNORM; break;
+    case NVMTL_G2_MTL_VFMT_USHORT3_NORMALIZED: f.comps = 3; f.bytes = 2; f.cls = G2_VIN_CLS_UNORM; break;
+    case NVMTL_G2_MTL_VFMT_USHORT4_NORMALIZED: f.comps = 4; f.bytes = 2; f.cls = G2_VIN_CLS_UNORM; break;
+    case NVMTL_G2_MTL_VFMT_SHORT2_NORMALIZED:  f.comps = 2; f.bytes = 2; f.cls = G2_VIN_CLS_SNORM; break;
+    case NVMTL_G2_MTL_VFMT_SHORT3_NORMALIZED:  f.comps = 3; f.bytes = 2; f.cls = G2_VIN_CLS_SNORM; break;
+    case NVMTL_G2_MTL_VFMT_SHORT4_NORMALIZED:  f.comps = 4; f.bytes = 2; f.cls = G2_VIN_CLS_SNORM; break;
+    case NVMTL_G2_MTL_VFMT_HALF2:              f.comps = 2; f.bytes = 2; f.cls = G2_VIN_CLS_F16; break;
+    case NVMTL_G2_MTL_VFMT_HALF3:              f.comps = 3; f.bytes = 2; f.cls = G2_VIN_CLS_F16; break;
+    case NVMTL_G2_MTL_VFMT_HALF4:              f.comps = 4; f.bytes = 2; f.cls = G2_VIN_CLS_F16; break;
+    case NVMTL_G2_MTL_VFMT_FLOAT:              f.comps = 1; f.bytes = 4; f.cls = G2_VIN_CLS_F32; break;
+    case NVMTL_G2_MTL_VFMT_FLOAT2:             f.comps = 2; f.bytes = 4; f.cls = G2_VIN_CLS_F32; break;
+    case NVMTL_G2_MTL_VFMT_FLOAT3:             f.comps = 3; f.bytes = 4; f.cls = G2_VIN_CLS_F32; break;
+    case NVMTL_G2_MTL_VFMT_FLOAT4:             f.comps = 4; f.bytes = 4; f.cls = G2_VIN_CLS_F32; break;
+    case NVMTL_G2_MTL_VFMT_INT:                f.comps = 1; f.bytes = 4; f.cls = G2_VIN_CLS_SINT; break;
+    case NVMTL_G2_MTL_VFMT_INT2:               f.comps = 2; f.bytes = 4; f.cls = G2_VIN_CLS_SINT; break;
+    case NVMTL_G2_MTL_VFMT_INT3:               f.comps = 3; f.bytes = 4; f.cls = G2_VIN_CLS_SINT; break;
+    case NVMTL_G2_MTL_VFMT_INT4:               f.comps = 4; f.bytes = 4; f.cls = G2_VIN_CLS_SINT; break;
+    case NVMTL_G2_MTL_VFMT_UINT:               f.comps = 1; f.bytes = 4; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_UINT2:              f.comps = 2; f.bytes = 4; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_UINT3:              f.comps = 3; f.bytes = 4; f.cls = G2_VIN_CLS_UINT; break;
+    case NVMTL_G2_MTL_VFMT_UINT4:              f.comps = 4; f.bytes = 4; f.cls = G2_VIN_CLS_UINT; break;
+    default: return 0;
+    }
+    *out = f;
+    return 1;
+}
+
+static uint16_t g2_vin_f32_to_f16_bits(float f)
+{
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t exp = (int32_t)((x >> 23) & 0xFFu);
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFF) return (uint16_t)(sign | 0x7C00u | (mant ? 0x200u : 0u));
+    int32_t he = exp - 127 + 15;
+    if (he >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (he <= 0) {
+        if (he < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        const int shift = 14 - he;
+        uint32_t hm = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        const uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (hm & 1u))) hm++;
+        return (uint16_t)(sign | hm);
+    }
+    uint32_t hm = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
+        hm++;
+        if (hm == 0x400u) {
+            hm = 0u;
+            he++;
+            if (he >= 31) return (uint16_t)(sign | 0x7C00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)he << 10) | hm);
+}
+
+static float g2_vin_f16_bits_to_f32(uint16_t h)
+{
+    const uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    int32_t exp = (int32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = h & 0x3FFu;
+    uint32_t x;
+    if (exp == 0) {
+        if (mant == 0u) {
+            x = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0u) { mant <<= 1; exp--; }
+            mant &= 0x3FFu;
+            x = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        x = sign | 0x7F800000u | (mant << 13);
+    } else {
+        x = sign | ((uint32_t)(exp + 112) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &x, 4);
+    return f;
+}
+
+static uint32_t g2_vin_rd_u(const uint8_t *p, uint32_t bytes)
+{
+    if (bytes == 1u) return p[0];
+    if (bytes == 2u) return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void g2_vin_wr_u(uint8_t *p, uint32_t bytes, uint32_t v)
+{
+    for (uint32_t k = 0u; k < bytes; k++) p[k] = (uint8_t)(v >> (8u * k));
+}
+
+static int32_t g2_vin_rd_s(const uint8_t *p, uint32_t bytes)
+{
+    uint32_t u = g2_vin_rd_u(p, bytes);
+    if (bytes == 1u) return (int8_t)(u & 0xFFu);
+    if (bytes == 2u) return (int16_t)(u & 0xFFFFu);
+    int32_t s;
+    memcpy(&s, &u, 4);
+    return s;
+}
+
+int nvmtl_g2_vin_type_parse_name(const char *type_name, nvmtl_g2_vin_type *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    if (!type_name || !type_name[0]) return 0;
+    const char *t = type_name;
+    uint32_t kind = 0u;
+    if (strncmp(t, "float", 5) == 0 || strncmp(t, "half", 4) == 0) kind = NVMTL_G2_VIN_KIND_FLOAT;
+    else if (strncmp(t, "uint", 4) == 0 || strncmp(t, "ushort", 6) == 0 ||
+             strncmp(t, "uchar", 5) == 0 || strncmp(t, "bool", 4) == 0) kind = NVMTL_G2_VIN_KIND_UINT;
+    else if (strncmp(t, "int", 3) == 0 || strncmp(t, "short", 5) == 0 ||
+             strncmp(t, "char", 4) == 0) kind = NVMTL_G2_VIN_KIND_SINT;
+    else return 0;
+    uint32_t bits = 32u;
+    if (strncmp(t, "ushort", 6) == 0 || strncmp(t, "short", 5) == 0 || strncmp(t, "half", 4) == 0)
+        bits = 16u;
+    else if (strncmp(t, "uchar", 5) == 0 || strncmp(t, "char", 4) == 0 || strncmp(t, "bool", 4) == 0)
+        bits = 8u;
+    const size_t n = strlen(t);
+    uint32_t comps = 1u;
+    const char last = t[n - 1u];
+    if (last >= '2' && last <= '4') comps = (uint32_t)(last - '0');
+    out->present = 1u;
+    out->valid = 1u;
+    out->comps = comps;
+    out->bits = bits;
+    out->kind = kind;
+    return 1;
+}
+
+uint32_t nvmtl_g2_vin_parse_air_inputs(const char *air, nvmtl_g2_vin_type by_loc[32])
+{
+    if (by_loc) memset(by_loc, 0, sizeof(nvmtl_g2_vin_type) * 32u);
+    if (!air) return 0u;
+    uint32_t seen = 0u;
+    const char *p = air;
+    while ((p = strstr(p, "\"air.vertex_input\"")) != NULL) {
+        seen++;
+        /* Enclosing metadata node: nearest preceding "!{" .. matching "}". */
+        const char *q = p;
+        while (q > air && !(q[-1] == '!' && q[0] == '{')) q--;
+        if (q <= air || q[-1] != '!' || q[0] != '{') { p += 18; continue; }
+        int depth = 0;
+        const char *end = NULL;
+        for (const char *r = q; *r; r++) {
+            if (*r == '{') depth++;
+            else if (*r == '}') { depth--; if (depth == 0) { end = r; break; } }
+        }
+        if (!end) { p += 18; continue; }
+        const size_t nlen = (size_t)(end - q) + 1u;
+        char node[1024];
+        const size_t copy = nlen < sizeof node - 1u ? nlen : sizeof node - 1u;
+        memcpy(node, q, copy);
+        node[copy] = '\0';
+        p = end + 1;
+        if (strstr(node, "\"air.arg_unused\"")) continue;
+        /* Location: `"air.location_index", i32 <loc> ...` */
+        const char *li = strstr(node, "\"air.location_index\"");
+        if (!li) continue;
+        const char *s = strstr(li, "i32");
+        if (!s) continue;
+        s += 3;
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == ',') s++;
+        char *ep = NULL;
+        long loc = strtol(s, &ep, 10);
+        if (ep == s || loc < 0 || loc >= 32) continue;
+        /* Type name: `"air.arg_type_name", !"<type>"` */
+        const char *tn = strstr(node, "\"air.arg_type_name\"");
+        if (!tn) continue;
+        const char *ts = strchr(tn + 19, '"');
+        if (!ts) continue;
+        ts++;
+        const char *te = strchr(ts, '"');
+        if (!te) continue;
+        char name[32];
+        const size_t nn = (size_t)(te - ts);
+        if (nn == 0u || nn >= sizeof name) continue;
+        memcpy(name, ts, nn);
+        name[nn] = '\0';
+        nvmtl_g2_vin_type vt;
+        memset(&vt, 0, sizeof vt);
+        if (!nvmtl_g2_vin_type_parse_name(name, &vt)) {
+            vt.present = 1u;
+            vt.valid = 0u;
+        }
+        if (by_loc) by_loc[loc] = vt;
+    }
+    return seen;
+}
+
+int nvmtl_g2_vin_format_direct(uint32_t mtl_fmt, const nvmtl_g2_vin_type *t)
+{
+    if (!t || !t->present) return 1; /* attribute not consumed by the AIR stage_in metadata */
+    if (!t->valid) return 0;
+    g2_vin_fmt_info fi;
+    if (!g2_vin_fmt_info_get(mtl_fmt, &fi)) return 0;
+    if (t->comps > fi.comps) return 0; /* missing components need the Metal default fill */
+    switch (fi.cls) {
+    case G2_VIN_CLS_F16:  return t->kind == NVMTL_G2_VIN_KIND_FLOAT && t->bits == 16u;
+    case G2_VIN_CLS_F32:  return t->kind == NVMTL_G2_VIN_KIND_FLOAT && t->bits == 32u;
+    case G2_VIN_CLS_UINT: return t->kind == NVMTL_G2_VIN_KIND_UINT && t->bits == fi.bytes * 8u;
+    case G2_VIN_CLS_SINT: return t->kind == NVMTL_G2_VIN_KIND_SINT && t->bits == fi.bytes * 8u;
+    case G2_VIN_CLS_UNORM:
+    case G2_VIN_CLS_SNORM: return 0; /* normalized -> float conversion always required */
+    default: return 0;
+    }
+}
+
+uint32_t nvmtl_g2_vin_record_bytes(const nvmtl_g2_vin_type *t)
+{
+    if (!t || !t->valid || t->comps < 1u || t->comps > 4u) return 0u;
+    if (t->bits != 8u && t->bits != 16u && t->bits != 32u) return 0u;
+    return t->comps * (t->bits / 8u);
+}
+
+int nvmtl_g2_vin_format_convert(uint32_t mtl_fmt, const nvmtl_g2_vin_type *t,
+                                const uint8_t *src, uint8_t *dst)
+{
+    if (!t || !t->valid || !src || !dst) return -1;
+    const uint32_t rec = nvmtl_g2_vin_record_bytes(t);
+    if (rec == 0u) return -1;
+    g2_vin_fmt_info fi;
+    if (!g2_vin_fmt_info_get(mtl_fmt, &fi)) return -1;
+    const uint32_t lane_bytes = t->bits / 8u;
+    memset(dst, 0, rec);
+    for (uint32_t c = 0u; c < t->comps; c++) {
+        const int present = (c < fi.comps) ? 1 : 0;
+        const uint8_t *sp = present ? (src + (size_t)c * fi.bytes) : NULL;
+        const int is_w = (c == 3u);
+        /* Semantic value: class F* / UNORM / SNORM -> float; SINT/UINT -> integer (signed/unsigned). */
+        int cls = fi.cls;
+        float fv = 0.0f;
+        int64_t iv = 0;
+        unsigned uv = 0u;
+        const int default_one = is_w ? 1 : 0;
+        switch (cls) {
+        case G2_VIN_CLS_F16: {
+            const uint16_t hb = present ? (uint16_t)g2_vin_rd_u(sp, 2u)
+                                        : (default_one ? (uint16_t)0x3C00u : 0u);
+            fv = g2_vin_f16_bits_to_f32(hb);
+            break;
+        }
+        case G2_VIN_CLS_F32: {
+            uint32_t x = present ? g2_vin_rd_u(sp, 4u) : (default_one ? 0x3F800000u : 0u);
+            memcpy(&fv, &x, 4);
+            break;
+        }
+        case G2_VIN_CLS_UNORM: {
+            const uint32_t mx = (fi.bytes == 1u) ? 255u : 65535u;
+            const uint32_t u = present ? g2_vin_rd_u(sp, fi.bytes) : (default_one ? mx : 0u);
+            fv = (float)u / (float)mx;
+            break;
+        }
+        case G2_VIN_CLS_SNORM: {
+            const int32_t mx = (fi.bytes == 1u) ? 127 : 32767;
+            const int32_t sv = present ? g2_vin_rd_s(sp, fi.bytes) : (default_one ? mx : 0);
+            fv = (float)sv / (float)mx;
+            if (fv < -1.0f) fv = -1.0f;
+            if (fv > 1.0f) fv = 1.0f;
+            break;
+        }
+        case G2_VIN_CLS_SINT: {
+            iv = present ? (int64_t)g2_vin_rd_s(sp, fi.bytes) : (default_one ? 1 : 0);
+            break;
+        }
+        case G2_VIN_CLS_UINT: {
+            uv = present ? g2_vin_rd_u(sp, fi.bytes) : (default_one ? 1u : 0u);
+            break;
+        }
+        default:
+            return -1;
+        }
+        uint8_t *dp = dst + (size_t)c * lane_bytes;
+        if (t->kind == NVMTL_G2_VIN_KIND_FLOAT) {
+            if (cls == G2_VIN_CLS_SINT || cls == G2_VIN_CLS_UINT) return -1;
+            if (t->bits == 32u) {
+                uint32_t x;
+                memcpy(&x, &fv, 4);
+                g2_vin_wr_u(dp, 4u, x);
+            } else if (t->bits == 16u) {
+                g2_vin_wr_u(dp, 2u, g2_vin_f32_to_f16_bits(fv));
+            } else {
+                return -1;
+            }
+        } else if (t->kind == NVMTL_G2_VIN_KIND_SINT) {
+            if (cls == G2_VIN_CLS_UNORM || cls == G2_VIN_CLS_SNORM ||
+                cls == G2_VIN_CLS_F16 || cls == G2_VIN_CLS_F32) return -1;
+            if (fi.cls != G2_VIN_CLS_SINT) return -1;
+            if (t->bits < fi.bytes * 8u) return -1;
+            if (t->bits == 32u && (iv < INT32_MIN || iv > INT32_MAX)) return -1;
+            g2_vin_wr_u(dp, lane_bytes, (uint32_t)(int32_t)iv);
+        } else if (t->kind == NVMTL_G2_VIN_KIND_UINT) {
+            if (cls == G2_VIN_CLS_UNORM || cls == G2_VIN_CLS_SNORM ||
+                cls == G2_VIN_CLS_F16 || cls == G2_VIN_CLS_F32) return -1;
+            if (fi.cls != G2_VIN_CLS_UINT) return -1;
+            if (t->bits < fi.bytes * 8u) return -1;
+            if (t->bits == 32u && uv > UINT32_MAX) return -1;
+            g2_vin_wr_u(dp, lane_bytes, uv);
+        } else {
+            return -1;
+        }
+    }
+    return (int)rec;
 }
 
 /* ---- Wave 10 W10-NM1: vertex descriptor / per-draw state helpers ---------------------------------------------- */
@@ -4730,9 +5139,9 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             for (uint32_t k = 0u; k < n_slots; k++) {
                 const uint32_t mi = ps_texc->tex_slots[k].metal_index;
                 const uint32_t kind = ps_texc->tex_slots[k].kind;
-                if (kind != NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D && kind != NVMTL_G1_TEX_SLOT_KIND_SAMPLER) {
+                if (!g2_rt_tex_kind_admitted(kind)) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-                    fail_msg = "PS texture/sampler table slot has an invalid kind";
+                    fail_msg = "PS texture/sampler table slot kind is not admitted";
                     goto fail;
                 }
                 const uint32_t mi_cap = (kind == NVMTL_G1_TEX_SLOT_KIND_SAMPLER)
@@ -4743,7 +5152,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                     fail_msg = "PS texture/sampler Metal binding index exceeds the G2 slot limit";
                     goto fail;
                 }
-                if (kind == NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D) {
+                if (kind != NVMTL_G1_TEX_SLOT_KIND_SAMPLER) {
                     tex_decl_mask |= (1u << mi);
                 } else {
                     samp_decl_mask |= (1u << mi);
@@ -4812,7 +5221,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         for (uint32_t k = 0u; k < n_slots; k++) {
             const size_t off = (size_t)k * NVMTL_GFX11_TEX_DESC_BYTES;
             const uint32_t mi = slot_map[k].metal_index;
-            if (slot_map[k].kind == NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D) {
+            if (slot_map[k].kind != NVMTL_G1_TEX_SLOT_KIND_SAMPLER) {
                 uint32_t t_desc[8] = { 0u };
                 const nvmtl_g1_surface_desc *ts = &cap->frag_tex[mi];
                 nvmtl_g1_exec_status tst;
@@ -4913,6 +5322,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         const nvmtl_g1_runtime_compiled_shader *vsc = &vs_cs[pidx];
         const nvmtl_g1_runtime_compiled_shader *psc = &ps_cs[pidx];
         const nvmtl_g2_runtime_pipeline *pdi = &cap->pipes[pidx].desc;
+        const g2_rt_pipeline *pl = &cap->pipes[pidx];
         vs_ptrs[i] = vsc;
         ps_ptrs[i] = psc;
 
@@ -5227,28 +5637,99 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             const uint32_t vs_base = 2u * vs_nb + ((vsc->vs_param_exports > 0u) ? 4u : 0u);
             const int need_vin = (vsc->num_inputs > 0u) ? 1 : 0;
             if (need_vin) {
+                const uint32_t tab_off = aux_used;
                 if (io->aux_va == 0ull || (io->aux_va & 63ull) != 0ull || !io->aux_cpu_buf ||
-                    io->aux_cap < aux_used + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES) {
+                    io->aux_cap < tab_off + NVMTL_G2_RUNTIME_VIN_TABLE_BYTES) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
                     fail_msg = "vertex stage_in requires a 64B-aligned aux staging slot";
                     goto fail;
                 }
-                uint8_t *tab = (uint8_t *)io->aux_cpu_buf + aux_used;
+                aux_used += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES;
+                uint8_t *tab = (uint8_t *)io->aux_cpu_buf + tab_off;
                 memset(tab, 0, NVMTL_G2_RUNTIME_VIN_TABLE_BYTES);
                 for (uint32_t a = 0u; a < d->vertex_attr_count; a++) {
                     const nvmtl_g2_vertex_attr_t *at = &d->vertex_attrs[a];
                     if (at->location >= 32u) continue;
                     uint8_t *e = tab + (size_t)at->location * 16u;
-                    const uint64_t bva = cap->draw_vs_bufs[i][at->buffer_index].va_b;
+                    const g2_rt_buf_slot *vb = &cap->draw_vs_bufs[i][at->buffer_index];
+                    uint64_t bva = vb->va_b;
                     uint32_t stride = 0u;
+                    uint32_t off = at->offset_bytes;
                     for (uint32_t l = 0u; l < d->vertex_layout_count; l++)
                         if (d->vertex_layouts[l].buffer_index == at->buffer_index) stride = d->vertex_layouts[l].stride_bytes;
+                    /* Wave 17B (Item 269): the unchanged AIR->NIR stage_in lowering loads raw lanes typed by
+                     * the AIR argument and ignores the V# format/DST_SEL. When the Metal vertex format does not
+                     * match that raw layout (3-component W=1 / 2-component Z=0 / normalized conversion), stage
+                     * converted per-vertex records in the aux VMID-B slot and point this vin-table entry at
+                     * them. Legacy synthetic hook shaders (no air.vertex_input metadata) keep the raw path. */
+                    if (pl->vin_has_inputs > 0u) {
+                        /* d->vertex_attrs stores the VBO format enum; the raw MTLVertexFormat lives in the
+                         * pipeline descriptor's parallel attribute entry. */
+                        const uint32_t raw_fmt = (a < pdi->vertex_attr_count) ? pdi->vertex_attrs[a].format : 0u;
+                        const nvmtl_g2_vin_type *vt = &pl->vin_types[at->location];
+                        if (vt->present && !vt->valid) {
+                            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                            fail_msg = "AIR vertex-input type is unsupported";
+                            goto fail;
+                        }
+                        if (vt->present && !nvmtl_g2_vin_format_direct(raw_fmt, vt)) {
+                            const uint32_t rec = nvmtl_g2_vin_record_bytes(vt);
+                            g2_vin_fmt_info fi;
+                            const uint32_t stored = g2_vin_fmt_info_get(raw_fmt, &fi) ? fi.comps * fi.bytes : 0u;
+                            if (rec == 0u || stored == 0u) {
+                                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                                fail_msg = "vertex format conversion metadata invalid";
+                                goto fail;
+                            }
+                            const int per_vertex = pdi->vertex_layouts[at->buffer_index].step_function ==
+                                                   NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+                            void *host = io->native_buf_host ? io->native_buf_host(io->ctx, vb->native_buf) : NULL;
+                            if (dd->indexed || dd->vertex_start != 0ull || !per_vertex || stride == 0u ||
+                                dd->vertex_count == 0u || dd->vertex_count > G2_VIN_CONVERT_MAX_VERTS || !host) {
+                                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                                fail_msg = "vertex format conversion stage unsupported (indexed/range/host)";
+                                goto fail;
+                            }
+                            const uint64_t avail = vb->size - vb->offset;
+                            const uint64_t need_end = (uint64_t)(dd->vertex_count - 1u) * (uint64_t)stride +
+                                                      (uint64_t)at->offset_bytes + (uint64_t)stored;
+                            if (need_end > avail) {
+                                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                                fail_msg = "vertex format conversion range exceeds VBO bounds";
+                                goto fail;
+                            }
+                            const uint64_t stage_bytes = (uint64_t)dd->vertex_count * (uint64_t)rec;
+                            const uint32_t stage_off = (aux_used + (G2_VIN_STAGE_ALIGN - 1u)) &
+                                                       ~(G2_VIN_STAGE_ALIGN - 1u);
+                            if (stage_bytes > (uint64_t)G2_VIN_CONVERT_MAX_BYTES ||
+                                (uint64_t)stage_off + stage_bytes > (uint64_t)G2_VIN_CONVERT_MAX_TOTAL ||
+                                (uint64_t)stage_off + stage_bytes > (uint64_t)io->aux_cap) {
+                                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                                fail_msg = "vertex format conversion exceeds aux staging budget";
+                                goto fail;
+                            }
+                            uint8_t *dst_base = (uint8_t *)io->aux_cpu_buf + stage_off;
+                            for (uint32_t v = 0u; v < dd->vertex_count; v++) {
+                                const uint8_t *src = (const uint8_t *)host + (size_t)vb->offset +
+                                                     (size_t)at->offset_bytes + (size_t)v * (size_t)stride;
+                                uint8_t *dst = dst_base + (size_t)v * (size_t)rec;
+                                if (nvmtl_g2_vin_format_convert(raw_fmt, vt, src, dst) != (int)rec) {
+                                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                                    fail_msg = "vertex format conversion failed";
+                                    goto fail;
+                                }
+                            }
+                            aux_used = stage_off + (uint32_t)stage_bytes;
+                            bva = io->aux_va + (uint64_t)stage_off;
+                            stride = rec;
+                            off = 0u;
+                        }
+                    }
                     memcpy(e + 0u, &bva, 8u);
                     memcpy(e + 8u, &stride, 4u);
-                    memcpy(e + 12u, &at->offset_bytes, 4u);
+                    memcpy(e + 12u, &off, 4u);
                 }
-                d->vs.vin_table_va = io->aux_va + aux_used;
-                aux_used += NVMTL_G2_RUNTIME_VIN_TABLE_BYTES;
+                d->vs.vin_table_va = io->aux_va + tab_off;
             }
             const uint32_t inline_words = 16u - (vs_base + (need_vin ? 2u : 0u) + 2u);
             if (d->vbo_count > inline_words / 4u) {
@@ -5286,6 +5767,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         d->vs.rsrc3 = vsc->rsrc3;
         d->vs.rsrc4 = vsc->rsrc4;
         d->vs.vs_param_exports = vsc->vs_param_exports;
+        d->vs.pa_cl_vs_out_cntl = vsc->pa_cl_vs_out_cntl;
         d->vs.user_sgpr_count = vsc->user_sgprs;
 
         d->ps.isa_va = 0ull;

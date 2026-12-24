@@ -33,11 +33,14 @@ INPUTS = {
     # NVMTLObjects.m, and surface-upgrade generation publish + churn telemetry in NVMTLDevice.m. Every DCN anchor
     # below is still present exactly once; only these four digests moved.
     "NVMTLDevice.m": "23cb8bf9977c2f3bdf45f28d239c958b839a7fd1f1b448abb59ba07ce7b0891d",
-    "NVMTLObjects.m": "576ddaac68e0cb0ded050ba9aca6544f1d0865adb4deea00bf7d74dc1700b3a0",
+    # Wave 17B (Item 269): render-first event-only blit record drop in NVMTLObjects.m and the read-only
+    # native_buf_host callback wiring for G2 vertex-format conversion staging in nvmtl_vk.c; every DCN anchor
+    # below is untouched and still matches exactly once, only these two digests moved.
+    "NVMTLObjects.m": "f128abc60e091f67ead10230ea2894d6514fa87badd6ca17e48fa62ce0cf5492",
     # NVMTLEventSync.m moved with the Wave 14d host-backed present gate after the previous pin; re-pinned so
     # the offline DCN attachment suite tracks main (Item 265 touches none of its anchors).
     "NVMTLEventSync.m": "7688a64d8774a22ab18c2860d765bab4e95363121a2ec64b36540f9a99b1149e",
-    "nvmtl_vk.c": "516b3a98ee4b0e509a9e89ab6a27ec58e16eae0022e0ce35c37c8647b94e40cc",
+    "nvmtl_vk.c": "6bc3d66b6c9f509c5b03c1060c6173d562d0c9ec4c937efcbee16cf6daa1baa9",
     "nvmtl_vk.h": "67f0cb05bc124b0e31d6d25cb04ce15e23e877b5cea466e7a4b92c61f4a068a0",
 }
 

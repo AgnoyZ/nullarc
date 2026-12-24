@@ -869,6 +869,16 @@ static inline int nvmtl_mixed_cb_blit_rec_eligible(const nvmtl_drv_blit_rec *rec
     return 1;
 }
 
+/* Wave 17B (Item 269): an event-only native blit record (0 ops, created by encodeWaitForEvent:/
+ * encodeSignalEvent: before or after a render encoder) can never submit. When no blit encoder ran on the
+ * command buffer it must be dropped (Wave 14D semantics) so it neither blocks a single-encoder native G2
+ * render commit nor counts a spurious mixed-encoder fallback. A record with real blit ops (the Wave 17
+ * mixed Render G2 -> MEC blit chain), or any CB that created a blit encoder, is never dropped. */
+static inline int nvmtl_blit_rec_event_only_drop(const nvmtl_drv_blit_rec *rec, int blit_used)
+{
+    return (rec && !blit_used && rec->n_ops == 0u) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -1562,6 +1562,10 @@ static int run_live(uint32_t frames)
 
 static id rap_cametal_layer_new(void)
 {
+    /* Wave 17B (Item 269): load AppKit before QuartzCore/CAMetalLayer is realized. On Darwin 25.6 creating
+     * CAMetalLayer before AppKit dlopen leaves NSViewBackingLayer without NS_setView: (class_respondsToSelector
+     * == 0), so any later NSWindow content view creation aborts with NSInvalidArgumentException. */
+    { static void *ak; if (!ak) ak = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_NOW | RTLD_GLOBAL); (void)ak; }
     Class cls = NSClassFromString(@"CAMetalLayer");
     if (!cls) return nil;
     return ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("layer"));
@@ -1588,7 +1592,7 @@ static void *rap_attach_layer_to_window(id layer)
     id win_alloc = ((id (*)(id, SEL))objc_msgSend)((id)win_cls, sel_registerName("alloc"));
     id win = ((id (*)(id, SEL, NSRect, NSUInteger, NSUInteger, BOOL))objc_msgSend)(
         win_alloc, sel_registerName("initWithContentRect:styleMask:backing:defer:"),
-        rect, (NSUInteger)1 /* NSWindowStyleMaskBorderless */,
+        rect, (NSUInteger)0 /* NSWindowStyleMaskBorderless (Wave 17B: 1 is NSWindowStyleMaskTitled) */,
         (NSUInteger)2 /* NSBackingStoreBuffered */, (BOOL)NO);
     if (!win) return NULL;
     ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setReleasedWhenClosed:"), NO);
