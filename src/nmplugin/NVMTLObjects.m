@@ -7542,6 +7542,17 @@ static void nvmtl_blit_cb_mark_ineligible(NVMTLCommandBuffer *cb, nvmtl_blit_fal
         nvmtl_vk_native_blit_rec_note_ineligible(cb->_nativeBlit, why);
     }
 }
+static void nvmtl_blit_cb_drop_event_only(NVMTLCommandBuffer *cb)
+{
+    /* Wave 17B (Item 269): render-first CB path. Drop a 0-op event-only blit record without latching the
+     * blit record ineligible, so a later blit encoder on the same CB can still join the Wave 17 W17-NM1
+     * mixed Render G2 -> MEC Blit chain (nvmtl_blit_cb_rec creates a fresh record). */
+    if (!cb || !nvmtl_vk_native_blit_optin_process()) return;
+    if (cb->_nativeBlit && nvmtl_blit_rec_event_only_drop(cb->_nativeBlit, 0)) {
+        nvmtl_vk_native_blit_rec_free(cb->_nativeBlit);
+        cb->_nativeBlit = NULL;
+    }
+}
 static nvmtl_drv_blit_rec *nvmtl_blit_cb_rec(NVMTLCommandBuffer *cb)
 {
     if (!cb || !nvmtl_vk_native_blit_optin_process()) return NULL;
@@ -8538,6 +8549,11 @@ static void nvmtl_cb_collect_g2_events(NVMTLCommandBuffer *cb, id *wait_ev, uint
     if (prior_non_render) {
         nvmtl_blit_cb_mark_ineligible(self, NVMTL_BLIT_FB_INELIGIBLE_OP);
         if (_nativeRenderMP) nvmtl_mp_cb_capture_note_ineligible(_nativeRenderMP, NVMTL_MP_FB_MIXED_UNSUPPORTED);
+    } else {
+        /* Wave 17B (Item 269): a render-first CB with an event-only 0-op blit record (encodeWaitForEvent:/
+         * encodeSignalEvent:) drops it here (Wave 14D semantics) without latching blit ineligibility, so a
+         * later real blit encoder can still form the mixed Render G2 -> MEC Blit chain. */
+        nvmtl_blit_cb_drop_event_only(self);
     }
     nvmtl_cb_mark_native_ineligible(self, NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING);
     nvmtl_g79_flush(self);
@@ -10040,6 +10056,14 @@ static int nvmtl_native_present_fence_retired(void *ctx, uint64_t fence_seq)
     _native = NULL;
     nvmtl_drv_blit_rec *brec = _nativeBlit;
     _nativeBlit = NULL;
+    /* Wave 17B (Item 269): an event-only 0-op blit record (e.g. encodeSignalEvent: after a render encoder)
+     * with no blit encoder on this command buffer can never submit. Drop it before the composition snapshot
+     * (Wave 14D semantics) so it neither blocks a single-encoder native G2 render commit nor counts a spurious
+     * mixed-encoder fallback. Real blit ops / any blit encoder are never dropped. */
+    if (nvmtl_blit_rec_event_only_drop(brec, _nativeBlitUsed ? 1 : 0)) {
+        nvmtl_vk_native_blit_rec_free(brec);
+        brec = NULL;
+    }
     nvmtl_g1_runtime_capture *rcap = _nativeRender;
     _nativeRender = NULL;
     const BOOL render_used = _nativeRenderUsed ? YES : NO;

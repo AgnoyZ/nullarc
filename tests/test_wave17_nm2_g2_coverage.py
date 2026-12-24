@@ -190,6 +190,20 @@ class Wave17NM2ContractTests(unittest.TestCase):
             "--skip-scene", "MODE=self-test", "MODE=validate-source", "MODE=dry-run",
         ):
             self.assertIn(tok, src)
+        # Wave 17B (Item 269) probe fixes: stage_in structs for all 28 vertex-format functions, data-dependent
+        # MRT returns (avoiding constant inline-struct aggregate AIR), reference-first compare-sampler
+        # expectations, and fc_false/fc_true split into separate command buffers.
+        self.assertNotIn("vertex W17VSOut w17_vs_h2(half2 a [[attribute(0)]]", src)
+        self.assertIn("vertex W17VSOut w17_vs_h2(W17VfmtIn_w17_vs_h2 in [[stage_in]])", src)
+        self.assertIn("(in.c0.w > 0.5) ? 1.0 : 0.0", src)
+        self.assertIn("0.5 < 0.75 true (right white)", src)
+        fc_idx = src.index("static int run_scene_fc(")
+        fc_body = src[fc_idx:src.index("static int run_scene_tex_ext(", fc_idx)]
+        loop_idx = fc_body.index("for (int which = 0; which < 2; which++)")
+        self.assertIn("id<MTLCommandBuffer> cb = [queue commandBuffer];", fc_body[loop_idx:])
+        self.assertLess(fc_body.index("for (int which = 0; which < 2; which++)"),
+                        fc_body.index("id<MTLCommandBuffer> cb = [queue commandBuffer];"),
+                        "fc_false/fc_true must each commit their own command buffer")
 
     def test_probe_msl_source_structure(self) -> None:
         msl = extract_msl(read(PROBE_SRC))
@@ -208,6 +222,16 @@ class Wave17NM2ContractTests(unittest.TestCase):
             "w17_vs_i4", "w17_vs_u4", "w17_fs_passthrough",
         ):
             self.assertIn(fn, msl)
+        # Every vertex-format function uses a named [[stage_in]] struct (valid runtime Metal MSL).
+        for fn in (
+            "w17_vs_h2", "w17_vs_h3", "w17_vs_s2", "w17_vs_s3", "w17_vs_s4",
+            "w17_vs_sn2", "w17_vs_sn3", "w17_vs_sn4", "w17_vs_us2", "w17_vs_us3", "w17_vs_us4",
+            "w17_vs_usn2", "w17_vs_usn3", "w17_vs_usn4", "w17_vs_uc2", "w17_vs_uc3", "w17_vs_uc4",
+            "w17_vs_ucn2", "w17_vs_ucn3", "w17_vs_ucn4", "w17_vs_i1", "w17_vs_i2", "w17_vs_i3",
+            "w17_vs_i4", "w17_vs_u1", "w17_vs_u2", "w17_vs_u3", "w17_vs_u4",
+        ):
+            self.assertIn(f"struct W17VfmtIn_{fn} {{", msl)
+            self.assertIn(f"vertex W17VSOut {fn}(W17VfmtIn_{fn} in [[stage_in]]) {{", msl)
         # If the offline Metal compiler is present, compile the extracted MSL (no GPU needed).
         metal = shutil.which("xcrun")
         has_metal = False

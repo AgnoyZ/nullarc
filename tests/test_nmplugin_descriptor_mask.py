@@ -107,7 +107,9 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 17 integration (Item 269: nvmtl_vk_native_buf_mark_cpu_upload BOTH_CLEAN
 # marker for replaceRegion CPU uploads into linear _g2NativeBuf planes); the descriptor refresh
 # patch still applies cleanly with zero context drift.
-BASELINE_SHA256 = "da42eff5d199530863c41f564b854e5e58b35ab154cc20f27c9c3dfe8058097c"
+# Wave 17B (Item 269): re-pinned for the read-only native_buf_host callback wiring in nvmtl_vk.c;
+# tools/build34_refresh_descriptor.patch still applies cleanly with zero context drift.
+BASELINE_SHA256 = "c528fe04ebb29fa05897a3beb040ba610695ca66aa8ded0c2d9dc917d4a3ee2b"
 
 
 def function(text, signature):

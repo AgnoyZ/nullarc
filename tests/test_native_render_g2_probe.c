@@ -297,9 +297,12 @@ static void test_stage3_3d_isa_and_metadata(void)
 static void test_scene_builder_and_pm4_validation(void)
 {
     uint32_t ib_words[4096];
-    /* Wave 13 W13-NM1: +1 packet (+3 dw) per 1x scene for the RADV-parity PA_SC_MODE_CNTL_0=0x22 write. */
-    static const size_t k_expected_ndw[NVMTL_G2_SCENE_COUNT] = { 579u, 831u, 594u, 0u };
-    static const uint32_t k_expected_pkts[NVMTL_G2_SCENE_COUNT] = { 163u, 235u, 168u, 0u };
+    /* Wave 13 W13-NM1: +1 packet (+3 dw) per 1x scene for the RADV-parity PA_SC_MODE_CNTL_0=0x22 write.
+     * Wave 17B (Item 269): +3 packets (+9 dw) per emit-all draw for SPI_INTERP_CONTROL_0, PA_SU_POINT_SIZE
+     * and PA_SU_POINT_MINMAX (point-sprite coordinate + [[point_size]] defaults; the 3-draw depth-occlusion
+     * scene re-emits the legacy full state per draw: +9 packets / +27 dw). */
+    static const size_t k_expected_ndw[NVMTL_G2_SCENE_COUNT] = { 588u, 858u, 603u, 0u };
+    static const uint32_t k_expected_pkts[NVMTL_G2_SCENE_COUNT] = { 166u, 244u, 171u, 0u };
     static const uint32_t k_expected_attr_base[3] = { 0x80000000u, 0x8000000Cu, 0x80000018u };
 
     for (uint32_t id = 0u; id < 3u; id++) {
