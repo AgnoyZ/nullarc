@@ -411,6 +411,11 @@ static nvmtl_g1_exec_status g1_encode_tex_common(uint64_t vmid_b_va, uint64_t al
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc_ex(const nvmtl_g1_exec_tex_desc_ex *t, uint32_t out_t[8])
 {
     if (!t || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
+    /* Wave 18A-3: strictly linear-only. Tiled color/depth surfaces are refused here; only the explicit
+     * SW_64KB_Z_X depth entry point below may emit a tiled T#. (0 = LINEAR_IOSURFACE default for zero-init.) */
+    if (t->tiling != (uint32_t)NVMTL_G1_TILING_LINEAR_IOSURFACE &&
+        t->tiling != (uint32_t)NVMTL_G1_TILING_LINEAR_BUFFER)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
     const uint32_t mips = t->mip_count ? t->mip_count : 1u;
     const uint32_t samples = t->sample_count ? t->sample_count : 1u;
     const uint32_t layers = t->array_length ? t->array_length : 1u;
@@ -442,6 +447,46 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc_ex(const nvmtl_g1_exec_tex_de
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
     return g1_encode_tex_common(t->vmid_b_va, t->alloc_bytes, t->width, t->height,
                                 pitch, layers, is_array, t->format, 0, out_t);
+}
+
+nvmtl_g1_exec_status nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(
+    const nvmtl_g1_exec_tiled_depth_tex_desc_ex *t,
+    uint32_t out_t[8])
+{
+    _Static_assert((uint32_t)NVMTL_G1_TILING_TILED_64KB_Z_X == NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X,
+                   "NVMTL_G1_TILING_TILED_64KB_Z_X must carry GFX11 SW_MODE 24 (SW_64KB_Z_X)");
+    if (!t || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
+
+    /* Strict fail-closed metadata contract: 2D, 1 mip, 1 layer, 1 sample, explicit depth format only. */
+    const uint32_t mips = t->mip_count ? t->mip_count : 1u;
+    const uint32_t samples = t->sample_count ? t->sample_count : 1u;
+    const uint32_t layers = t->array_length ? t->array_length : 1u;
+    if (mips != 1u || samples != 1u || layers != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (t->tex_type != (uint32_t)NVMTL_G1_TEX_2D) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (t->format != NVMTL_GFX11_TEX_FMT_D32_FLOAT && t->format != NVMTL_GFX11_TEX_FMT_D16_UNORM)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    /* Producer DB surface metadata must match the GFX11 SW_64KB_Z_X contract. */
+    if (t->depth_surface.sw_mode != NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (t->depth_surface.pipe_bank_xor != 0u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    if (t->depth_surface.db_iterate_256 != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    nvmtl_gfx11_tex2d_tiled_depth_desc d;
+    memset(&d, 0, sizeof d);
+    d.gpu_va = t->vmid_b_va;
+    d.size_bytes = t->alloc_bytes;
+    d.format = t->format;
+    d.width = t->width;
+    d.height = t->height;
+    d.sw_mode = t->depth_surface.sw_mode;
+    d.pipe_bank_xor = t->depth_surface.pipe_bank_xor;
+
+    uint32_t tmp[8];
+    if (nvmtl_pm4_write_gfx11_tex2d_tiled_depth(&d, tmp) != NVMTL_PM4_OK)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    memcpy(out_t, tmp, sizeof tmp);
+    return NVMTL_G1_EXEC_OK;
 }
 
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *surf, uint32_t out_t[8])

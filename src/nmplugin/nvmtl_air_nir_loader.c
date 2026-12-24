@@ -322,6 +322,10 @@ int nvmtl_air_nir_phase15_enabled(void)
     return nvmtl_air_nir_phase15_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15));
 }
 
+/* Wave 18A-2 (Item 270) graduation audit: FC stays exact-"1" opt-in until W18A-4 proves fc_shader 4096/4096 on
+ * the 780M. Flipping default-ON later is localized here (treat unset granular_env as 1) plus
+ * NVMTLObjects.m's stage3_fc_optin; granular "0" must keep overriding NVMTL_AIR_COMPILER_PHASE15=1 as it does
+ * today (phase15_opt_selected checks granular_env first). */
 int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)
 {
     return phase15_opt_selected(phase15_env, fc_env);

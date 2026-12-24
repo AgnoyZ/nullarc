@@ -113,6 +113,11 @@ $B/src/amd/addrlib/libaddrlib.a
 -lc++ -lm -lpthread -lz
 "
 
+# Link each harness into a private temp dir and publish it with an atomic rename so concurrent
+# offline suites executing the shared binaries never see a truncated/partially written image.
+TMP_DIR=$(mktemp -d "$here/.stage3_build.XXXXXX") || exit 2
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
 # -Wall -Wextra -Werror on this harness's own code, with the four suppressions Mesa's own build uses for its
 # headers (they are not -Werror-clean when included from a translation unit outside libnir).
 # shellcheck disable=SC2086
@@ -120,7 +125,8 @@ $CC -std=c11 -O1 -g -Wall -Wextra -Werror \
     -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-variable \
     -Wno-unused-but-set-variable \
     $INCLUDES $DEFINES \
-    "$here/air_nir_poc.c" -o "$here/air_nir_poc" $LIBS
+    "$here/air_nir_poc.c" -o "$TMP_DIR/air_nir_poc" $LIBS
+mv -f "$TMP_DIR/air_nir_poc" "$here/air_nir_poc"
 
 echo "build.sh: built $here/air_nir_poc"
 
@@ -133,7 +139,8 @@ $CC -std=c11 -O1 -g -Wall -Wextra -Werror \
     -Wno-unused-but-set-variable -Wno-sign-compare \
     $INCLUDES $DEFINES \
     "$here/air_nir_frontend.c" "$here/air_nir_compiler.c" "$here/air_nir_phase1.c" \
-    -o "$here/air_nir_phase1" $LIBS
+    -o "$TMP_DIR/air_nir_phase1" $LIBS
+mv -f "$TMP_DIR/air_nir_phase1" "$here/air_nir_phase1"
 
 echo "build.sh: built $here/air_nir_phase1"
 
@@ -145,7 +152,8 @@ $CC -std=c11 -O1 -g -Wall -Wextra -Werror \
     -Wno-unused-but-set-variable -Wno-sign-compare \
     $INCLUDES $DEFINES \
     "$here/air_nir_frontend.c" "$here/air_nir_compiler.c" "$here/air_nir_scan.c" \
-    -o "$here/air_nir_scan" $LIBS
+    -o "$TMP_DIR/air_nir_scan" $LIBS
+mv -f "$TMP_DIR/air_nir_scan" "$here/air_nir_scan"
 
 echo "build.sh: built $here/air_nir_scan"
 
@@ -158,8 +166,9 @@ if [ -f "$B/src/compiler/spirv/libvtn.a" ]; then
         -Wno-unused-but-set-variable -Wno-sign-compare \
         $INCLUDES $DEFINES -I$MESA_DIR/src/compiler/spirv \
         "$here/air_nir_frontend.c" "$here/air_nir_compiler.c" "$here/air_nir_spv_bench.c" \
-        -o "$here/air_nir_spv_bench" \
+        -o "$TMP_DIR/air_nir_spv_bench" \
         $B/src/compiler/spirv/libvtn.a $LIBS
+    mv -f "$TMP_DIR/air_nir_spv_bench" "$here/air_nir_spv_bench"
     echo "build.sh: built $here/air_nir_spv_bench"
 else
     echo "build.sh: $B/src/compiler/spirv/libvtn.a is absent; skipped air_nir_spv_bench" >&2

@@ -388,7 +388,20 @@ extern "C" {
 #define NVMTL_S_028708_IDX0_EXPORT_FORMAT(x)      (((uint32_t)(x) & 0xFu) << 0)
 #define NVMTL_V_028708_SPI_SHADER_1COMP           1u
 #define NVMTL_S_02870C_POS0_EXPORT_FORMAT(x)      (((uint32_t)(x) & 0xFu) << 0)
+/* Wave 18A (Item 270): GFX11 SPI_SHADER_POS_FORMAT packs POS0 at [3:0], POS1 at [7:4] (amdgfxregs.h:12485). */
+#define NVMTL_G2_S_02870C_POS1_EXPORT_FORMAT(x)   (((uint32_t)(x) & 0xFu) << 4)
 #define NVMTL_V_02870C_SPI_SHADER_4COMP           4u
+#if defined(__cplusplus)
+static_assert(NVMTL_S_02870C_POS0_EXPORT_FORMAT(0xFu) == 0x0000000Fu,
+              "SPI_SHADER_POS_FORMAT POS0 must occupy bits [3:0]");
+static_assert(NVMTL_G2_S_02870C_POS1_EXPORT_FORMAT(0xFu) == 0x000000F0u,
+              "SPI_SHADER_POS_FORMAT POS1 must occupy bits [7:4]");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(NVMTL_S_02870C_POS0_EXPORT_FORMAT(0xFu) == 0x0000000Fu,
+               "SPI_SHADER_POS_FORMAT POS0 must occupy bits [3:0]");
+_Static_assert(NVMTL_G2_S_02870C_POS1_EXPORT_FORMAT(0xFu) == 0x000000F0u,
+               "SPI_SHADER_POS_FORMAT POS1 must occupy bits [7:4]");
+#endif
 #define NVMTL_S_028714_COL0_EXPORT_FORMAT(x)      (((uint32_t)(x) & 0xFu) << 0)
 #define NVMTL_V_028714_SPI_SHADER_FP16_ABGR       4u
 #define NVMTL_V_028714_SPI_SHADER_32_ABGR         9u

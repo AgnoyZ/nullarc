@@ -2415,6 +2415,33 @@ int nvmtl_function_air_nir_compile_graphics(NVMTLFunction *fn, uint32_t stage,
  * owns the NVMTL_AIR_COMPILER_FC=1 / NVMTL_AIR_COMPILER_PHASE15=1 gate (fail-closed when unset). When active,
  * the linked VS/PS function's retained nullarc_air_nir_fc_spec_t table and canonical spec string are returned
  * without copying; the additive nvmtl_g2_runtime_pipeline capture fields (I-1, owned by W16-NM2) consume them. */
+/* Wave 18A-2 (Item 270): extract the retained AIR->NIR FC table from one function. Returns 1 for a valid table
+ * or canonical spec string, 0 when the function carries none, and -1 when _airFcSpecs is malformed (callers
+ * fail closed rather than reinterpreting it). */
+static int nvmtl_fc_specs_of_function(NVMTLFunction *fn,
+                                      const nullarc_air_nir_fc_spec_t **specs_out, uint32_t *count_out,
+                                      const char **spec_str_out)
+{
+    if (specs_out) *specs_out = NULL;
+    if (count_out) *count_out = 0u;
+    if (spec_str_out) *spec_str_out = NULL;
+    if (!fn || ![fn isKindOfClass:[NVMTLFunction class]]) return 0;
+    const nullarc_air_nir_fc_spec_t *specs = NULL;
+    uint32_t nspecs = 0u;
+    if (fn->_airFcSpecs.length) {
+        if ((fn->_airFcSpecs.length % sizeof(nullarc_air_nir_fc_spec_t)) != 0u)
+            return -1;
+        specs = (const nullarc_air_nir_fc_spec_t *)fn->_airFcSpecs.bytes;
+        nspecs = (uint32_t)(fn->_airFcSpecs.length / sizeof(nullarc_air_nir_fc_spec_t));
+    }
+    const char *str = fn->_airFcSpecStr.length ? fn->_airFcSpecStr.UTF8String : NULL;
+    if (!specs && !str) return 0;
+    if (specs_out) *specs_out = specs;
+    if (count_out) *count_out = nspecs;
+    if (spec_str_out) *spec_str_out = str;
+    return 1;
+}
+
 int nvmtl_g2_pipeline_fc_specs(NVMTLRenderPipelineState *p, int is_fragment,
                                const nullarc_air_nir_fc_spec_t **specs_out, uint32_t *count_out,
                                const char **spec_str_out)
@@ -2423,28 +2450,53 @@ int nvmtl_g2_pipeline_fc_specs(NVMTLRenderPipelineState *p, int is_fragment,
     if (count_out) *count_out = 0u;
     if (spec_str_out) *spec_str_out = NULL;
     if (!p) return 0;
-    if (!nvmtl_g1_runtime_fc_optin_enabled(getenv(NVMTL_AIR_NIR_ENV_FC),
-                                           getenv(NVMTL_AIR_NIR_ENV_PHASE15)))
+    /* Wave 18A-2 (Item 270): use the loader's single FC opt-in gate so NVMTL_AIR_COMPILER_FC=0 overrides
+     * NVMTL_AIR_COMPILER_PHASE15=1 exactly as it does in nvmtl_air_nir_loader.c (the G1 mirror
+     * nvmtl_g1_runtime_fc_optin_enabled() has no FC=0 override over PHASE15=1). Exact-"1" opt-in until W18A-4. */
+    if (!nvmtl_air_nir_fc_enabled())
         return 0;
-    NVMTLFunction *fn = nil;
+    NVMTLFunction *primary = nil;
+    id altId = nil;
     if (is_fragment) {
-        fn = p->_linkedFrag;
-        if (!fn && [p->_descriptor.fragmentFunction isKindOfClass:[NVMTLFunction class]])
-            fn = (NVMTLFunction *)p->_descriptor.fragmentFunction;
+        primary = p->_linkedFrag;
+        altId = p->_descriptor.fragmentFunction;
     } else {
-        fn = p->_linkedVert;
-        if (!fn && [p->_descriptor.vertexFunction isKindOfClass:[NVMTLFunction class]])
-            fn = (NVMTLFunction *)p->_descriptor.vertexFunction;
+        primary = p->_linkedVert;
+        altId = p->_descriptor.vertexFunction;
     }
-    if (!fn) return 0;
-    const nullarc_air_nir_fc_spec_t *specs = NULL;
-    uint32_t nspecs = 0u;
-    if (fn->_airFcSpecs.length &&
-        (fn->_airFcSpecs.length % sizeof(nullarc_air_nir_fc_spec_t)) == 0u) {
-        specs = (const nullarc_air_nir_fc_spec_t *)fn->_airFcSpecs.bytes;
-        nspecs = (uint32_t)(fn->_airFcSpecs.length / sizeof(nullarc_air_nir_fc_spec_t));
+    NVMTLFunction *alt = [altId isKindOfClass:[NVMTLFunction class]] ? (NVMTLFunction *)altId : nil;
+    if (!primary && alt) primary = alt;
+    const nullarc_air_nir_fc_spec_t *pspecs = NULL, *aspecs = NULL;
+    uint32_t pcount = 0u, acount = 0u;
+    const char *pstr = NULL, *astr = NULL;
+    const int have_primary = nvmtl_fc_specs_of_function(primary, &pspecs, &pcount, &pstr);
+    const int have_alt = nvmtl_fc_specs_of_function(alt, &aspecs, &acount, &astr);
+    if (have_primary < 0 || have_alt < 0) {
+        static _Atomic int said_bad;
+        if (atomic_fetch_add(&said_bad, 1) < 8)
+            nvlog("g2 pipeline FC: %s function carries a malformed FC spec table - failing closed",
+                  is_fragment ? "fragment" : "vertex");
+        return 0;
     }
-    const char *str = fn->_airFcSpecStr.length ? fn->_airFcSpecStr.UTF8String : NULL;
+    if (have_primary && have_alt) {
+        /* Both the linked stage and the descriptor's function carry FC metadata: they must agree. An ambiguous
+         * specialization fails closed (no specs) instead of silently choosing one side. */
+        int same = (pcount == acount) &&
+                   ((pcount == 0u) || (pspecs && aspecs &&
+                        memcmp(pspecs, aspecs, (size_t)pcount * sizeof(nullarc_air_nir_fc_spec_t)) == 0));
+        if (same && (pstr != NULL) != (astr != NULL)) same = 0;
+        if (same && pstr && astr && strcmp(pstr, astr) != 0) same = 0;
+        if (!same) {
+            static _Atomic int said;
+            if (atomic_fetch_add(&said, 1) < 8)
+                nvlog("g2 pipeline FC: linked and descriptor functions for %s disagree on function constants - failing closed",
+                      is_fragment ? "fragment" : "vertex");
+            return 0;
+        }
+    }
+    const nullarc_air_nir_fc_spec_t *specs = have_primary ? pspecs : (have_alt ? aspecs : NULL);
+    uint32_t nspecs = have_primary ? pcount : (have_alt ? acount : 0u);
+    const char *str = have_primary ? pstr : (have_alt ? astr : NULL);
     if (!specs && !str) return 0;
     if (specs_out) *specs_out = specs;
     if (count_out) *count_out = nspecs;
@@ -2973,6 +3025,34 @@ extern NSData *nvmtl_compile_library_entry(NSData *, NSString *, NSString *, NSS
         spv = es; if (!spv) return nil; }
     NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = spv; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self; return f;
 }
+/* Wave 18A-2 (Item 270): read one MTLIndexedConstantValue entry. The class is SPI (no public header), so prefer
+ * the object's own index/dataType/data accessors when present and fall back to the documented ivar layout.
+ * Returns 0 for any shape this driver cannot read; callers fail closed instead of dropping the constant. */
+static int nvmtl_indexed_constant_read(id v, NSUInteger *index, NSUInteger *dtype, const void **data)
+{
+    if (!v || !index || !dtype || !data) return 0;
+    SEL si = NSSelectorFromString(@"index");
+    SEL st = NSSelectorFromString(@"dataType");
+    SEL sd = NSSelectorFromString(@"data");
+    if ([v respondsToSelector:si] && [v respondsToSelector:st] && [v respondsToSelector:sd]) {
+        *index = ((NSUInteger (*)(id, SEL))objc_msgSend)(v, si);
+        *dtype = ((NSUInteger (*)(id, SEL))objc_msgSend)(v, st);
+        *data = ((const void *(*)(id, SEL))objc_msgSend)(v, sd);
+        return 1;
+    }
+    Ivar ii = class_getInstanceVariable([v class], "_index");
+    Ivar it = class_getInstanceVariable([v class], "_dataType");
+    Ivar id_ = class_getInstanceVariable([v class], "_data");
+    if (!ii || !it || !id_) return 0;
+    ptrdiff_t oi = ivar_getOffset(ii), ot = ivar_getOffset(it), od = ivar_getOffset(id_);
+    if (oi < 0 || ot < 0 || od < 0) return 0;
+    const uint8_t *base = (const uint8_t *)(__bridge void *)v;
+    *index = *(const NSUInteger *)(base + oi);
+    *dtype = *(const NSUInteger *)(base + ot);
+    *data = *(const void *const *)(base + od);
+    return 1;
+}
+
 static size_t nvmtl_fc_width(NSUInteger dataType)
 {
     const struct { NSUInteger base; size_t bytes; } families[] = {
@@ -3004,15 +3084,12 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         const void **fpay = fn ? calloc(fn, sizeof(void *)) : NULL;
         NSUInteger fm = 0;
         for (id v in fvals) {
-            Ivar ii = class_getInstanceVariable([v class], "_index");
-            Ivar it = class_getInstanceVariable([v class], "_dataType");
-            Ivar id_ = class_getInstanceVariable([v class], "_data");
-            if (!ii || !it || !id_ || fm >= fn) continue;
-            const uint8_t *fbase = (const uint8_t *)(__bridge void *)v;
-            fidx[fm] = (uint32_t)*(const NSUInteger *)(fbase + ivar_getOffset(ii));
-            ftyp[fm] = (uint32_t)*(const NSUInteger *)(fbase + ivar_getOffset(it));
-            fpay[fm] = *(const void *const *)(fbase + ivar_getOffset(id_));
-            fsz[fm] = (uint32_t)nvmtl_fc_width(ftyp[fm]);
+            NSUInteger vi = 0, vt = 0; const void *vd = NULL;
+            if (fm >= fn || !nvmtl_indexed_constant_read(v, &vi, &vt, &vd) || vi > UINT32_MAX) continue;
+            fidx[fm] = (uint32_t)vi;
+            ftyp[fm] = (uint32_t)vt;
+            fpay[fm] = vd;
+            fsz[fm] = (uint32_t)nvmtl_fc_width(vt);
             if (fpay[fm] && fsz[fm]) fm++;
         }
         NSString *fstage = name ? _stages[name] : nil;
@@ -3063,10 +3140,11 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
             [merged setConstantValue:data type:type atIndex:index.unsignedIntegerValue];applied++;
         }
         for(id v in vals) {
-            Ivar ii=class_getInstanceVariable([v class],"_index"),ti=class_getInstanceVariable([v class],"_dataType"),di=class_getInstanceVariable([v class],"_data");
-            if(!ii || !ti || !di){if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"unrecognized indexed-constant representation"}];return nil;}
-            const uint8_t *base=(const uint8_t *)(__bridge void *)v;
-            [merged setConstantValue:*(const void *const *)(base+ivar_getOffset(di)) type:*(const NSUInteger *)(base+ivar_getOffset(ti)) atIndex:*(const NSUInteger *)(base+ivar_getOffset(ii))];
+            NSUInteger vi = 0, vt = 0; const void *vd = NULL;
+            if (!nvmtl_indexed_constant_read(v, &vi, &vt, &vd) || !vd || !nvmtl_fc_width(vt)) {
+                if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"unrecognized or unsupported indexed-constant representation"}];return nil;
+            }
+            [merged setConstantValue:vd type:vt atIndex:vi];
         }
         vals=((id(*)(id,SEL))objc_msgSend)(merged,sel);
         nvlog("named constants: %s applied %lu of %lu, merged %lu",name.UTF8String,(unsigned long)applied,(unsigned long)named.count,(unsigned long)vals.count);
@@ -3096,19 +3174,23 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         (void)pay; size_t n = 0;
     if (!packed || (capacity && !dtypes)) { if(error)*error=[NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"function constant storage allocation failed"}]; return nil; }
     for (id v in vals) {
-        Ivar ii = class_getInstanceVariable([v class], "_index");
-        Ivar it = class_getInstanceVariable([v class], "_dataType");
-        Ivar id_ = class_getInstanceVariable([v class], "_data");
-        if (!ii || !it || !id_) { nvlog("function constants: MTLIndexedConstantValue has no _index/_dataType/_data"); vals = nil; break; }
-        const uint8_t *base = (const uint8_t *)(__bridge void *)v;
-        NSUInteger index = *(const NSUInteger *)(base + ivar_getOffset(ii));
-        NSUInteger dtype = *(const NSUInteger *)(base + ivar_getOffset(it));
-        const uint8_t *data = *(const uint8_t *const *)(base + ivar_getOffset(id_));
+        NSUInteger index = 0, dtype = 0; const void *vd = NULL;
+        if (!nvmtl_indexed_constant_read(v, &index, &dtype, &vd) || index > UINT32_MAX) {
+            nvlog("function constants: MTLIndexedConstantValue has an unreadable index/dataType/data shape - fail closed");
+            if (error) *error = [NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"unrecognized indexed-constant representation"}];
+            return nil;
+        }
+        const uint8_t *data = (const uint8_t *)vd;
         size_t w = nvmtl_fc_width(dtype);
         if (!w || !data) { nvlog("function constants: index %lu has data type %lu, which this driver does not encode", (unsigned long)index, (unsigned long)dtype);
             if (error) *error = [NSError errorWithDomain:@"NVMTL" code:2 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"function constant %lu: unsupported data type %lu", (unsigned long)index, (unsigned long)dtype]}];
             return nil; }
         idx[n] = (uint32_t)index; dtypes[n] = (uint32_t)dtype; sz[n] = (uint32_t)w; pay[n] = data; n++;
+    }
+    if (n != vals.count) {
+        nvlog("function constants: read %zu of %lu MTLIndexedConstantValue entries - fail closed", n, (unsigned long)vals.count);
+        if (error) *error = [NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"unrecognized indexed-constant representation"}];
+        return nil;
     }
     /* Stage 3 Phase 15 / Wave 10 (W10-NM3): marshal Metal MTLFunctionConstantValues into the AIR->NIR ABI table
      * (deterministic sorted nullarc_air_nir_fc_spec_t[] + canonical string/SHA-256 key) when the Stage 3 opt-in
@@ -3117,6 +3199,10 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
     NSData *airFcSpecs = nil;
     NSString *airFcSpecStr = nil;
     NSData *airFcHash = nil;
+    /* Wave 18A-2 (Item 270) graduation audit: encode-time FC gating mirrors the loader's exact-"1" opt-in via
+     * nvmtl_air_nir_fc_enabled() (NVMTL_AIR_COMPILER_FC=0 overrides NVMTL_AIR_COMPILER_PHASE15=1). W18A-4
+     * flips the default in nvmtl_air_nir_fc_selected() and here once live 780M proof is recorded; unsupported
+     * constant types still fail closed in the loop above. */
     const int stage3_fc_optin = nvmtl_air_nir_fc_enabled() &&
         (nvmtl_air_nir_enabled() || nvmtl_air_nir_graphics_enabled() ||
          nvmtl_air_nir_g2_air_nir_enabled() || nvmtl_air_nir_phase15_enabled());
@@ -3477,6 +3563,17 @@ static void nvmtl_g1_shadow_fill_surface(NVMTLTexture *t,
             out->slice_stride_bytes = root->_g2NativeSliceStride
                                           ? (uint64_t)root->_g2NativeSliceStride
                                           : (uint64_t)root->_g2NativePitch * (uint64_t)out->height;
+    } else if (root->_g2NativeBuf && root->_g2NativeSize > 0ull && root->_g2NativePitch == 0u) {
+        /* Wave 18A-4 (Item 270): private VMID-B G2 depth plane (D32F / D16; depth/stencil plans have
+         * _g2NativePitch == 0, 64 KiB-aligned SW_64KB_Z_X backing). NVMTL_G1_TILING_TILED_64KB_Z_X carries
+         * sw_mode 24 and row_pitch_bytes stays 0 (tiled planes have no linear pitch). Only the G2
+         * sampled-depth seam consumes this tiling for D32F/D16; the G1 planner/runtime keeps it
+         * fail-closed (NVMTL_G1_FB_TILED_SURFACE), and RADV-only planes below stay OPTIMAL_TILED. */
+        out->tiling = NVMTL_G1_TILING_TILED_64KB_Z_X;
+        out->row_pitch_bytes = 0u;
+        out->alloc_bytes = root->_g2NativeSize;
+        out->vmid_b_va = nvmtl_vk_native_buf_va(root->_g2NativeBuf);
+        out->vmid_a_va = 0ull;
     } else {
         out->tiling = NVMTL_G1_TILING_OPTIMAL_TILED;
         const uint32_t bpp = nvmtl_g1_format_bpp(out->format);

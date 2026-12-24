@@ -190,6 +190,75 @@ typedef struct {
 nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_array_linear(const nvmtl_gfx11_tex2d_array_linear_desc *t,
                                                           uint32_t out[8]);
 
+/* ---- Wave 18A-3 (Item 270): GFX11 sampled tiled-depth (SW_64KB_Z_X, SW_MODE=24) T# ------------------------------
+ *
+ * GFX11 DB depth/stencil planes are tiled: the hardware rejects ADDR_SW_LINEAR (0) for Z/S surfaces
+ * (Mesa gfx11addrlib.h Gfx11ZSwModeMask = (1 << ADDR_SW_64KB_Z_X) | (1 << ADDR_SW_256KB_Z_X);
+ * ac_surface.c:2447-2452). A sampled depth T# describing such a plane must carry the same tiled swizzle mode
+ * instead of SW_LINEAR, and must NOT carry the linear custom pitch fields.
+ *
+ * Verified against Mesa (src/amd/common/ac_descriptors.c ac_build_gfx10_texture_descriptor:506-566 +
+ * ac_set_mutable_tex_desc_fields:625-715; src/amd/addrlib/src/gfx11/gfx11addrlib.cpp; addrtypes.h:251;
+ * src/amd/addrlib/src/core/addrlib2.cpp ComputeThinBlockDimension):
+ *   - ADDR_SW_64KB_Z_X == 24 -> WORD3.SW_MODE = 24.
+ *   - Tile geometry is implicit (not encoded in the T#). A 64 KiB "thin" 2D Z_X block holds 64 KiB / bpp
+ *     elements split by ComputeThinBlockDimension() with width precedent (1xAA, even block-size log2 = 16):
+ *       D32_FLOAT (4 B/elem): 128 x 128 elements  -> pitch = align128(width),  height = align128(height)
+ *       D16_UNORM (2 B/elem): 256 x 128 elements  -> pitch = align256(width),  height = align128(height)
+ *     slice_bytes = pitch_elements * height_elements * bpp; addrlib baseAlign = 64 KiB.
+ *   - GFX11 has NO PITCH/EPITCH/DIM_X/DIM_Y fields in the T# for tiled surfaces. WORD4.DEPTH_GFX10 /
+ *     PITCH_MSB_GFX103 carry the custom linear pitch only when surf->is_linear (ac_descriptors.c:700-712).
+ *     For a tiled 2D SRV: WORD4 = DEPTH(last_layer = 0) | BASE_ARRAY(0) = 0, and WORD5 ARRAY_PITCH(uav3d) = 0.
+ *     (EPITCH only exists in the CB_MRTn / CB_COLOR control registers on GFX9, never in a T#.)
+ *   - The 9-bit WORD1.FORMAT field encodes both element width and numeric type: D32_FLOAT = 22 (32_FLOAT),
+ *     D16_UNORM = 7 (16_UNORM). There are no separate DATA_FORMAT / NUM_FORMAT fields on GFX11.
+ *   - WORD0[7:0] carries the per-image tile_swizzle (ac_set_mutable_tex_desc_fields desc[0] |= swizzle).
+ *     Gfx11Lib::HwlComputePipeBankXor() always returns 0 and DB Z/S base VAs are 64 KiB aligned, so
+ *     tile_swizzle = 0 and WORD0 = va >> 8 with va bits [15:8] == 0.
+ *   - WORD6 / WORD7 = 0: the native DB Z plane runs with HTILE off (no meta_va / DCC), i.e. uncompressed
+ *     tiled reads; COMPRESSION_EN is never set.
+ *   - ITERATE_256 is a DB_Z_INFO producer field (G2 programs ITERATE_256=1); it is not encoded in the T#.
+ *
+ * Fail-closed: only D32_FLOAT / D16_UNORM, SW_64KB_Z_X (24), pipe_bank_xor == 0, 1 mip / 1 layer / 1 sample,
+ * 64 KiB-aligned VA, and size_bytes >= the SW_64KB_Z_X tiled surface bytes are admitted. On refusal `out` is
+ * untouched. `nvmtl_pm4_write_gfx11_tex2d_linear` is unchanged and remains strictly SW_LINEAR. */
+#define NVMTL_GFX11_SW_64KB_Z_X          24u      /* ADDR_SW_64KB_Z_X (addrtypes.h:251) */
+#define NVMTL_GFX11_TEX_TILED_VA_ALIGN   65536u   /* 64 KiB addrlib baseAlign for 64 KiB swizzle blocks */
+
+typedef struct {
+    uint32_t block_width;      /* elements per 64 KiB Z_X tile: 128 (D32F) or 256 (D16) */
+    uint32_t block_height;     /* elements per 64 KiB Z_X tile: 128 for both */
+    uint32_t pitch_elements;   /* align_up(width, block_width) */
+    uint32_t height_elements;  /* align_up(height, block_height) */
+    uint64_t slice_bytes;      /* (uint64_t)pitch_elements * height_elements * bpp */
+} nvmtl_gfx11_tex_tiled64k_z_x_geometry;
+
+/* Compute the GFX11 SW_64KB_Z_X geometry for D32_FLOAT / D16_UNORM. Returns 1 on success, 0 on unsupported
+ * format, out-of-range dimensions, or overflow. Zeroes `out` on refusal. */
+int nvmtl_gfx11_tex_tiled64k_z_x_geometry_get(nvmtl_gfx11_tex_format fmt,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              nvmtl_gfx11_tex_tiled64k_z_x_geometry *out);
+
+/* Minimum backing bytes required by a 1-mip 1-sample 2D SW_64KB_Z_X depth surface (D32_FLOAT / D16_UNORM),
+ * or 0 on invalid input. */
+uint64_t nvmtl_gfx11_tex_tiled64k_z_x_required_bytes(nvmtl_gfx11_tex_format fmt, uint32_t width, uint32_t height);
+
+typedef struct {
+    uint64_t               gpu_va;         /* 64 KiB-aligned VMID B GPU VA */
+    uint64_t               size_bytes;     /* backing buffer length >= required tiled bytes */
+    nvmtl_gfx11_tex_format format;         /* D32_FLOAT or D16_UNORM only */
+    uint32_t               width;          /* 1..16384 */
+    uint32_t               height;         /* 1..16384 */
+    uint32_t               sw_mode;        /* must equal NVMTL_GFX11_SW_64KB_Z_X (24) */
+    uint32_t               pipe_bank_xor;  /* must be 0 (GFX11 HwlComputePipeBankXor == 0; tile_swizzle = 0) */
+} nvmtl_gfx11_tex2d_tiled_depth_desc;
+
+/* Build an 8-dword GFX11 SW_64KB_Z_X sampled-depth T# (`SQ_IMG_RSRC_WORD0..7`) for a 2D, 1-mip, 1-sample,
+ * non-array depth plane. Validates every precondition fail-closed before writing `out[0..7]`. */
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_tex2d_tiled_depth(const nvmtl_gfx11_tex2d_tiled_depth_desc *t,
+                                                         uint32_t out[8]);
+
 /* ---- Native Compute P3: GFX11 2D / 2D-Array Storage Texture (UAV Image Store) SRD builders ---------------------
  *
  * Writable storage textures (MTLTextureUsageShaderWrite / VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) require a strict

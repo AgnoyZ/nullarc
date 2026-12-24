@@ -155,6 +155,11 @@ ty_is_aggregate(const air_type *t)
 
 #define MAX_SYMS 1024
 #define AIR_SYM_HASH_BUCKETS 2048 /* power of 2 >= 2 * MAX_SYMS */
+/* Real Apple AIR binds function constants through an air.static_init constructor that copies each
+ * MTL_FC_INIT global into an internal program global; the shader body loads the internal global.
+ * Bounded alias table: dst internal global -> src MTL_FC_INIT global. */
+#define AIR_FC_ALIAS_MAX 128
+#define AIR_FC_STATIC_SSA_MAX 64
 #define MAX_LINES 16384
 #define MAX_ARGS 64
 #define MAX_SSA 262144
@@ -280,6 +285,15 @@ typedef struct {
    const air_nir_fc_entry *fc_specs;
    size_t fc_spec_count;
    const char *fc_spec_str;
+   /* Real Apple AIR function-constant indirection: air.static_init / llvm.global_ctors copies
+    * the MTL_FC_INIT global into an internal program global that the shader body loads.
+    * Each alias resolves the destination global to the same !air.function_constants metadata entry so the
+    * specialization, optional-zero fold and required-unspecialized fail-closed semantics all still apply. */
+   struct {
+      char dst[128];
+      char src[128];
+   } fc_alias[AIR_FC_ALIAS_MAX];
+   unsigned num_fc_alias;
    /* Open-addressed hash over syms[] (1-based index, 0 = empty) for O(1) global lookups. */
    uint16_t sym_hash[AIR_SYM_HASH_BUCKETS];
 } air_parser;
@@ -2443,10 +2457,20 @@ air_try_fold_const_global_load(air_fn *f, const air_type *t, air_val ptr, nir_de
       return true;
    unsigned bits = ty_bits(t);
    unsigned comps = ty_comps(t);
-   if (bits == 0 || bits == 1 || bits > 64 || (bits & 7u) != 0 || comps < 1 || comps > 4)
+   if (bits == 0 || bits > 64 || (bits != 1 && (bits & 7u) != 0) || comps < 1 || comps > 4)
       return true;
    if (ty_is_bfloat(t))
       return true;
+   /* A scalar i1 load from a function-constant global (real AIR may spell a bool global as `i1`): fold the low
+    * byte to a boolean constant instead of emitting a 1-bit nir_load_scratch, which ac_nir_lower_mem_access
+    * divides by zero on (bit_size / 8 == 0). Vector i1 stays unfolded and is refused fail-closed in emit_load. */
+   if (bits == 1) {
+      if (comps != 1 || (uint64_t)ptr.sym_off + 1u > ptr.sym->const_size)
+         return true;
+      *out = nir_imm_bool(&f->b, ptr.sym->const_bytes[ptr.sym_off] != 0);
+      *folded = true;
+      return true;
+   }
    unsigned esz = bits / 8u;
    if ((uint64_t)ptr.sym_off + (uint64_t)esz * comps > ptr.sym->const_size)
       return true;
@@ -2527,6 +2551,11 @@ emit_load(air_fn *f, const air_type *t, air_val ptr, unsigned align, nir_def **o
       return false;
    if (folded)
       return true;
+   /* A 1-bit memory load is not a valid NIR memory access width: ac_nir_lower_mem_access_bit_sizes computes
+    * bit_size / 8 == 0 and traps. Fail closed on any unfolded i1 load (a function-constant i1 load folded above
+    * never reaches here). */
+   if (bits == 1)
+      return unsupported(f->p, "a 1-bit load from memory is not supported (fail closed)");
    if (t->kind == TY_PTR) {
       /* Loading a pointer value from memory (`load ptr addrspace(1), ptr %p`): the pointer is modelled as the
        * address-width integer of its address space (64-bit for addrspace 1/2, 32-bit for 0/3), and the loaded
@@ -2620,6 +2649,8 @@ emit_store(air_fn *f, air_val val, air_val ptr, unsigned align)
     * value already carries. */
    if (val.is_ptr && val.v->bit_size != 32 && val.v->bit_size != 64)
       return fail(f->p, "storing a %u-bit pointer value is not supported", val.v->bit_size);
+   if (val.v->bit_size == 1)
+      return unsupported(f->p, "a 1-bit store to memory is not supported (fail closed)");
    if (ptr.is_ptr && ptr.as != 0 && ptr.as != 3) {
       nir_store_global(&f->b, val.v, ptr.v, .align_mul = align);
       return true;
@@ -10736,9 +10767,153 @@ read_function_constants(air_parser *p)
    return true;
 }
 
+/* Return the function-constant metadata for a global, following an air.static_init copy alias.
+ * Real Apple AIR declares the MTL_FC_INIT global in !air.function_constants, but the shader body
+ * loads a separate internal program global, which an air.static_init constructor (referenced from
+ * @llvm.global_ctors) fills from the MTL_FC_INIT global before the entry runs. Resolving dst -> src here gives
+ * the destination global the same specialized / optional-zero / required-fail-closed behaviour. */
+static air_fc_meta *
+fc_by_global_or_alias(air_parser *p, const char *name)
+{
+   air_fc_meta *fc = fc_by_global(p, name);
+   if (fc)
+      return fc;
+   for (unsigned i = 0; i < p->num_fc_alias; i++)
+      if (p->fc_alias[i].dst[0] && p->fc_alias[i].src[0] && strcmp(p->fc_alias[i].dst, name) == 0)
+         return fc_by_global(p, p->fc_alias[i].src);
+   return NULL;
+}
+
+static bool
+fc_static_init_define(const char *line, char *fn_name, size_t fn_len)
+{
+   fn_name[0] = 0;
+   if (strncmp(line, "define ", 7) != 0)
+      return false;
+   const char *at = strchr(line, '@');
+   if (!at)
+      return false;
+   const char *pp = at;
+   read_name(&pp, fn_name, fn_len);
+   return fn_name[0] == '@';
+}
+
+/* Record dst <- src aliases from air.static_init constructors that copy a function-constant global into an
+ * internal program global. Only straight-line `%v = load T, ptr addrspace(2) @SRC` / `store T %v, ptr
+ * addrspace(2) @DST` pairs whose source is a declared !air.function_constants global are accepted; anything
+ * else keeps the historical behaviour (the destination global is not treated as a function constant). */
+static void
+collect_fc_static_init_aliases(air_parser *p)
+{
+   p->num_fc_alias = 0;
+   if (p->num_fc_meta == 0)
+      return;
+   for (unsigned i = 0; i < p->num_lines; i++) {
+      const char *def = p->lines[i];
+      char fn_name[128];
+      if (!fc_static_init_define(def, fn_name, sizeof fn_name))
+         continue;
+      bool is_static = strstr(def, "section \"air.static_init\"") != NULL;
+      if (!is_static) {
+         for (unsigned j = 0; j < p->num_lines && !is_static; j++) {
+            const char *cl = p->lines[j];
+            if (!strstr(cl, "llvm.global_ctors"))
+               continue;
+            for (const char *q = cl; (q = strchr(q, '@')) != NULL;) {
+               char nm[128];
+               const char *qp = q;
+               read_name(&qp, nm, sizeof nm);
+               if (strcmp(nm, fn_name) == 0) {
+                  is_static = true;
+                  break;
+               }
+               q = qp;
+            }
+         }
+      }
+      if (!is_static)
+         continue;
+      char ssa[AIR_FC_STATIC_SSA_MAX][64];
+      char srcs[AIR_FC_STATIC_SSA_MAX][128];
+      unsigned nssa = 0;
+      for (unsigned j = i + 1; j < p->num_lines; j++) {
+         const char *s = p->lines[j];
+         if (s[0] == '}' || strncmp(s, "define ", 7) == 0)
+            break;
+         if (s[0] == '%' && strstr(s, " = load ")) {
+            const char *lp = strstr(s, "load ");
+            const char *gp = lp ? strstr(lp, "ptr addrspace(2) @") : NULL;
+            if (!gp || nssa >= AIR_FC_STATIC_SSA_MAX)
+               continue;
+            char vn[64], gn[128];
+            const char *vp = s;
+            read_name(&vp, vn, sizeof vn);
+            const char *gpp = gp + strlen("ptr addrspace(2) ");
+            read_name(&gpp, gn, sizeof gn);
+            if (vn[0] != '%' || gn[0] != '@')
+               continue;
+            snprintf(ssa[nssa], sizeof ssa[nssa], "%s", vn);
+            snprintf(srcs[nssa], sizeof srcs[nssa], "%s", gn);
+            nssa++;
+            continue;
+         }
+         if (strncmp(s, "store ", 6) != 0)
+            continue;
+         const char *dst_tok = strstr(s, "ptr addrspace(2) @");
+         if (!dst_tok)
+            continue;
+         /* The stored value is the SSA name just before the comma that precedes `ptr addrspace(2)`. */
+         const char *ve = dst_tok;
+         while (ve > s && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == ','))
+            ve--;
+         const char *vs = ve;
+         while (vs > s && vs[-1] != ' ' && vs[-1] != '\t' && vs[-1] != ',')
+            vs--;
+         size_t vlen = (size_t)(ve - vs);
+         if (vlen == 0 || vlen >= 64 || vs[0] != '%')
+            continue;
+         char vn[64], dn[128];
+         memcpy(vn, vs, vlen);
+         vn[vlen] = 0;
+         const char *gpp = dst_tok + strlen("ptr addrspace(2) ");
+         read_name(&gpp, dn, sizeof dn);
+         if (dn[0] != '@')
+            continue;
+         const char *src = NULL;
+         for (unsigned k = 0; k < nssa; k++)
+            if (strcmp(ssa[k], vn) == 0) {
+               src = srcs[k];
+               break;
+            }
+         if (!src || !fc_by_global(p, src))
+            continue;
+         bool found = false;
+         for (unsigned k = 0; k < p->num_fc_alias; k++) {
+            if (strcmp(p->fc_alias[k].dst, dn) == 0) {
+               found = true;
+               if (strcmp(p->fc_alias[k].src, src) != 0)
+                  p->fc_alias[k].src[0] = 0; /* conflicting stores: fail closed to no alias */
+               break;
+            }
+         }
+         if (!found && p->num_fc_alias < AIR_FC_ALIAS_MAX) {
+            snprintf(p->fc_alias[p->num_fc_alias].dst, sizeof p->fc_alias[p->num_fc_alias].dst, "%s", dn);
+            snprintf(p->fc_alias[p->num_fc_alias].src, sizeof p->fc_alias[p->num_fc_alias].src, "%s", src);
+            p->num_fc_alias++;
+         }
+      }
+   }
+   unsigned w = 0;
+   for (unsigned k = 0; k < p->num_fc_alias; k++)
+      if (p->fc_alias[k].src[0])
+         p->fc_alias[w++] = p->fc_alias[k];
+   p->num_fc_alias = w;
+}
+
 static void
 register_globals(air_parser *p, air_nir_shader *sh)
 {
+   collect_fc_static_init_aliases(p);
    for (unsigned i = 0; i < p->num_lines; i++) {
       const char *s = p->lines[i];
       if (s[0] != '@')
@@ -10767,7 +10942,7 @@ register_globals(air_parser *p, air_nir_shader *sh)
       if (name[0] != '@' || lookup_sym(p, name))
          continue;
 
-      air_fc_meta *fc = fc_by_global(p, name);
+      air_fc_meta *fc = fc_by_global_or_alias(p, name);
       bool fc_section = strstr(s, "air.fc_initializer") != NULL;
       bool is_fc_like = fc != NULL || fc_section;
 
