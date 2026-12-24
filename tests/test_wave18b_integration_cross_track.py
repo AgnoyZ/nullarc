@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 NullArc Contributors
+"""Wave 18B integration (Item 272) offline cross-track contract tests.
+
+Verifies that the three Wave 18B tracks (Track A multipass clear / per-draw Set-0 table /
+MP fail mask, Track B SceneKit breadth / per-draw texture tables / diagnostics, Track C FC
+hardening / G1-G2 gate parity) are genuinely wired together and that the cross-track seams
+are live (not dead #ifdefs):
+
+  1. Shared contract markers NVMTL_G2_DRAW_HAS_PS_DESC_TABLE and NVMTL_MP_HAS_LAST_FAIL_MASK
+     are defined in the headers that the runtime / NVMTLObjects.m include *before* the #ifdef
+     sites that consume them.
+  2. Runtime expected-value invariant walker matches the emitter's effective per-draw Set-0
+     table VA (d->ps_desc_table_va override) instead of always expecting pass->set0_table_va.
+  3. G2 IB validator keeps zero fail-closed on the trailing PS user-data pair while 64B table
+     alignment stays fail-closed in the metadata-aware classifier + emitter (a non-textured
+     PS's trailing pair is a 4B-aligned buffer BDA).
+  4. Commit-site multipass refusal attribution maps every MP mask bit to a frozen G2 bucket
+     (exactly 13 buckets, no 14th key) and emits nvmtl-g2: mp-refuse with pass attribution.
+  5. G1/G2 FC gate parity (Track C), FC + GFX_TEX_EXT exact-"1" default-OFF, 4x MSAA
+     fail-closed, Wave32 interlock, kKextBuild == 36, and air_nir_frontend.c untouched
+     (single-component userland NVMTLDriver.bundle release).
+  6. Makefile + tools/nullarc_offline_ci.py wiring for the Wave 18B suites, and the
+     check-wave18a prerequisite fix for build/tests/test_wave16_nm2_g2_core.
+
+Strictly offline: no live GPU probes, no Metal device creation, no sudo, no system changes.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
+G2_H = "src/nmplugin/nvmtl_native_render_g2.h"
+G2_C = "src/nmplugin/nvmtl_native_render_g2.c"
+RT_H = "src/nmplugin/nvmtl_native_render_g2_runtime.h"
+RT_C = "src/nmplugin/nvmtl_native_render_g2_runtime.c"
+MP_H = "src/nmplugin/nvmtl_native_render_multipass.h"
+MP_C = "src/nmplugin/nvmtl_native_render_multipass.c"
+G1_RT_C = "src/nmplugin/nvmtl_native_render_g1_runtime.c"
+LOADER_C = "src/nmplugin/nvmtl_air_nir_loader.c"
+LOADER_H = "src/nmplugin/nvmtl_air_nir_loader.h"
+OBJS_M = "src/nmplugin/NVMTLObjects.m"
+FRONTEND_C = "tools/stage3_air_nir_poc/air_nir_frontend.c"
+MAKEFILE = "Makefile"
+CI = "tools/nullarc_offline_ci.py"
+HARNESS_C = "tests/test_wave18b_integration_cross_track.c"
+
+
+class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
+    def test_shared_seam_macros_are_live(self) -> None:
+        g2h = read(G2_H)
+        mph = read(MP_H)
+        rth = read(RT_H)
+        rtc = read(RT_C)
+        objs = read(OBJS_M)
+        self.assertIn("#define NVMTL_G2_DRAW_HAS_PS_DESC_TABLE 1", g2h)
+        self.assertIn("#define NVMTL_MP_HAS_LAST_FAIL_MASK 1", mph)
+        self.assertIn("uint64_t nvmtl_mp_last_fail_mask(void);", mph)
+        # g2_runtime.h must include g2.h so the runtime's #ifdef evaluates TRUE.
+        self.assertIn('#include "nvmtl_native_render_g2.h"', rth)
+        self.assertLess(rth.index('#include "nvmtl_native_render_g2.h"'),
+                        len(rth))
+        self.assertIn('#include "nvmtl_native_render_g2_runtime.h"', rtc)
+        self.assertIn("#ifdef NVMTL_G2_DRAW_HAS_PS_DESC_TABLE", rtc)
+        self.assertLess(rtc.index('#include "nvmtl_native_render_g2_runtime.h"'),
+                        rtc.index("#ifdef NVMTL_G2_DRAW_HAS_PS_DESC_TABLE"))
+        self.assertIn("d->ps_desc_table_va = draw_set0_va ? draw_set0_va[i] : 0ull;", rtc)
+        # NVMTLObjects.m includes multipass.h before the commit-site #ifdef uses.
+        self.assertIn('#include "nvmtl_native_render_multipass.h"', objs)
+        first_ifdef = objs.index("#ifdef NVMTL_MP_HAS_LAST_FAIL_MASK")
+        self.assertLess(objs.index('#include "nvmtl_native_render_multipass.h"'), first_ifdef)
+        self.assertIn("const uint64_t mp_fm = nvmtl_mp_last_fail_mask();", objs)
+        self.assertIn("nvmtl_g2_runtime_log_line(mp_line);", objs)
+        self.assertIn('"nvmtl-g2: mp-refuse mp_mask=0x%llx g2_mask=0x%llx reason=%s"', objs)
+
+    def test_runtime_expected_table_matches_per_draw_override(self) -> None:
+        rtc = read(RT_C)
+        self.assertIn("g2_rt_build_draw_exp", rtc)
+        self.assertIn("uint64_t ps_tbl_va = pass->set0_table_va;", rtc)
+        self.assertIn("if (d->ps_desc_table_va != 0ull) ps_tbl_va = d->ps_desc_table_va;", rtc)
+        self.assertIn("de->ps_ud[off] = (uint32_t)(ps_tbl_va & 0xFFFFFFFFull);", rtc)
+        self.assertIn("de->ps_ud[off + 1u] = (uint32_t)(ps_tbl_va >> 32);", rtc)
+        # The runtime wires per-draw table VAs under the shared Track A contract.
+        self.assertIn("NVMTL_G2_DRAW_HAS_PS_DESC_TABLE", rtc)
+        # 7-draw per-draw table plan is populated for callers/tests.
+        self.assertIn("res_out->draw_ps_desc_table_count = n_built;", rtc)
+        self.assertIn("res_out->draw_ps_desc_table_va[i] = draw_set0_va[i];", rtc)
+
+    def test_validator_zero_only_and_metadata_alignment(self) -> None:
+        g2c = read(G2_C)
+        self.assertIn("PS Set-0 descriptor table VA is zero", g2c)
+        self.assertNotIn("PS Set-0 descriptor table VA not 64-byte aligned", g2c)
+        self.assertIn("nvmtl_g2_classify_pass() and nvmtl_g2_emit_pass_ex()", g2c)
+        # Classifier + emitter still enforce 64B alignment on per-draw table VAs.
+        self.assertIn("!g2_is_valid_va(want_ps_desc_table_va, 64u)", g2c)
+        self.assertIn("const uint64_t ps_tbl_va = (d->ps_desc_table_va != 0ull)", g2c)
+        self.assertIn("NVMTL_G2_REJECT_TEXTURE_DESC", g2c)
+        # The emitter writes the per-draw pair at PS_0 + 2*ps_nb after PS program setup.
+        self.assertIn("g2_emit_sh_reg_seq(ib, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + off * 4u,", g2c)
+        emit_body = g2c[g2c.index("static nvmtl_g2_status_t g2_emit_draw("):]
+        self.assertLess(emit_body.index("ps_prog_changed"), emit_body.index("if (ps_desc_table_dirty)"))
+
+    def test_commit_site_attribution_and_frozen_buckets(self) -> None:
+        objs = read(OBJS_M)
+        rth = read(RT_H)
+        rtc = read(RT_C)
+        self.assertIn("NVMTL_G2_FB_REASON_COUNT = 13", rth)
+        hist = re.search(r"kHistKeys\[NVMTL_G2_FB_REASON_COUNT\] = \{(.*?)\};", rtc, re.S)
+        self.assertIsNotNone(hist)
+        self.assertEqual(len(re.findall(r'"g2_fallback_[a-z0-9_]+"', hist.group(1))), 13)
+        mapping = [
+            ("NVMTL_MP_FB_GATE_OFF", "NVMTL_G2_FB_GATE_OFF"),
+            ("NVMTL_MP_FB_EMPTY_OR_OVERFLOW", "NVMTL_G2_FB_NULL_OR_MALFORMED"),
+            ("NVMTL_MP_FB_FEEDBACK_LOOP", "NVMTL_G2_FB_UNSUPPORTED_STATE"),
+            ("NVMTL_MP_FB_PASS_INELIGIBLE", "NVMTL_G2_FB_UNSUPPORTED_STATE"),
+            ("NVMTL_MP_FB_INVARIANT_REJECT", "NVMTL_G2_FB_INVARIANT_REJECT"),
+            ("NVMTL_MP_FB_MIXED_UNSUPPORTED", "NVMTL_G2_FB_UNSUPPORTED_STATE"),
+            ("NVMTL_MP_FB_IO_OR_SUBMIT", "NVMTL_G2_FB_IO_OR_SUBMIT"),
+            ("NVMTL_MP_FB_NULL_OR_MALFORMED", "NVMTL_G2_FB_NULL_OR_MALFORMED"),
+            ("NVMTL_MP_FB_COMMIT_BRIDGE_OFF", "NVMTL_G2_FB_UNSUPPORTED_STATE"),
+        ]
+        for mp_bit, g2_bit in mapping:
+            self.assertIn(
+                f"if ((mp_mask & {mp_bit}) != 0ull) g2 |= {g2_bit};",
+                objs,
+                f"missing mapping {mp_bit} -> {g2_bit}",
+            )
+        # No 14th G2 bucket introduced anywhere.
+        self.assertNotIn("NVMTL_G2_FB_REASON_COUNT = 14", rth)
+        self.assertNotIn('"g2_fallback_', objs)
+        # mp_fail stores the exact TLS mask + logs with pass index under exact-"1".
+        mpc = read(MP_C)
+        self.assertIn("mp_tls_fail_mask = mask;", mpc)
+        self.assertIn("mp_tls_pass_index = i;", mpc)
+        self.assertIn('strcmp(v, "1") == 0', mpc)
+        self.assertIn('fprintf(stderr, "nvmtl-g2: mp-refuse mp_mask=0x%llx pass=%u reason=%s\\n",', mpc)
+
+    def test_fc_gate_parity_and_frozen_invariants(self) -> None:
+        g1 = read(G1_RT_C)
+        loader = read(LOADER_C)
+        self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", g1)
+        self.assertIn("int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)", loader)
+        self.assertIn("return phase15_opt_selected(phase15_env, fc_env);", loader)
+        self.assertIn("if (granular_env[0] == '1' && granular_env[1] == '\\0')", loader)
+        self.assertIn("if (granular_env[0] == '0' && granular_env[1] == '\\0')", loader)
+        self.assertIn("return (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\\0') ? 1 : 0;",
+                      loader)
+        # Loader refuses unsupported FC types pre-dlopen (Track C hardening) while the
+        # frontend C dylib source stays untouched (bundle-only release).
+        self.assertIn("AIR function constant type '%.*s' is not supported at runtime (fail closed)", loader)
+        frontend = read(FRONTEND_C)
+        self.assertNotIn("AIR function constant type", frontend)
+        self.assertNotIn("is not supported at runtime", frontend)
+
+        tables = read("src/phxbringup/v2/PhxV2Tables.h")
+        m = re.search(r"kKextBuild\s*=\s*(\d+)", tables)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "36", "kKextBuild must remain 36")
+
+        rtc = read(RT_C)
+        self.assertIn("opts.wave_size = 32u;", rtc)
+        self.assertIn("NVMTL_G2_FB_UNSUPPORTED_RESOLVE : NVMTL_G2_FB_UNSUPPORTED_MSAA", rtc)
+        self.assertIn("resolve action requires 4x MSAA source", rtc)
+        self.assertIn("return nvmtl_air_nir_fc_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), getenv(NVMTL_AIR_NIR_ENV_FC));",
+                      loader)
+        self.assertIn("gfx_tex_ext_env[0] == '1' && gfx_tex_ext_env[1] == '\\0'", loader)
+
+    def test_air_nir_frontend_and_phxbringup_untouched(self) -> None:
+        try:
+            git_dir = (ROOT / ".git").exists()
+        except OSError:
+            git_dir = False
+        if not git_dir:
+            self.skipTest("not a git checkout; diff-vs-origin/main invariant skipped")
+        try:
+            subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "origin/main"],
+                           check=True, capture_output=True)
+        except (subprocess.CalledProcessError, OSError):
+            self.skipTest("origin/main ref unavailable; diff-vs-origin/main invariant skipped")
+        r = subprocess.run(
+            ["git", "-C", str(ROOT), "diff", "--name-only", "origin/main", "--",
+             "tools/stage3_air_nir_poc/air_nir_frontend.c", "src/phxbringup/"],
+            capture_output=True, text=True, check=True)
+        changed = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        self.assertEqual(changed, [],
+                         f"bundle-only invariant violated: {changed} changed vs origin/main")
+
+    def test_makefile_and_ci_wiring(self) -> None:
+        mk = read(MAKEFILE)
+        for target in ("test-wave18b-multipass", "test-wave18b-scenekit",
+                       "test-wave18b-fc", "test-wave18b-integration",
+                       "test-wave18b", "check-wave18b"):
+            self.assertRegex(mk, rf"(?m)^{re.escape(target)}:", f"missing Makefile target {target}")
+        # check-wave18a prerequisite gap fix: test_wave16_nm2_g2_core must be a prerequisite.
+        m = re.search(r"(?m)^test-wave18a:(.*?)\n", mk)
+        self.assertIsNotNone(m)
+        self.assertIn("$(TEST_BIN_DIR)/test_wave16_nm2_g2_core", m.group(1),
+                      "test-wave18a missing build/tests/test_wave16_nm2_g2_core prerequisite")
+        ci = read(CI)
+        for name in ("wave18b-nm1-multipass-clear", "wave18b-nm2-scenekit-contract",
+                     "wave18b-nm3-fc-hardening", "wave18b-integration-cross-track"):
+            self.assertIn(f'name="{name}"', ci, f"missing offline CI suite {name}")
+
+    def test_cross_track_harness_tokens(self) -> None:
+        h = read(HARNESS_C)
+        for tok in (
+            "NVMTL_G2_DRAW_HAS_PS_DESC_TABLE == 1",
+            "NVMTL_MP_HAS_LAST_FAIL_MASK == 1",
+            "test_direct_g2_pipeline_switch_and_per_draw_tables",
+            "test_runtime_and_multipass_end_to_end",
+            "test_multipass_refusal_log_and_fail_mask",
+            "test_fc_gate_parity",
+            "ct_make_pass1",
+            "ct_make_pass2",
+            "ct_make_pass3",
+            "CT_FBO_VA + 4ull",
+            "rt_to_texture_transitions == 2u",
+            "draw_ps_desc_table_count == 7u",
+            "nvmtl-g2: mp-refuse mp_mask=0x8 pass=1 reason=G2 pass marked ineligible",
+        ):
+            self.assertIn(tok, h, f"cross-track harness missing token {tok}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

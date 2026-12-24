@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "nvmtl_air_nir_abi.h"
 #include "nvmtl_native_render_multipass.h"
@@ -67,6 +68,10 @@ static int g_fail = 0;
 #define MP_G2_RT0_VA_A      0x000100400000ull
 #define MP_G2_RT1_VA        0xFFFF800000420000ull
 #define MP_G2_RT1_VA_A      0x000100420000ull
+#define MP_G2_RT2_VA        0xFFFF800000440000ull
+#define MP_G2_RT2_VA_A      0x000100440000ull
+#define MP_G2_RT3_VA        0xFFFF800000460000ull
+#define MP_G2_RT3_VA_A      0x000100460000ull
 #define MP_G2_D32F_VA       0xFFFF800000800000ull
 #define MP_G2_D32F_VA_A     0x000100800000ull
 #define MP_G2_D32F_UNALIGN  0xFFFF800000800100ull /* 256B aligned, NOT 64 KiB */
@@ -92,6 +97,8 @@ static int g_fail = 0;
 #define MP_NATIVE_IB        ((void *)(uintptr_t)0x33333333u)
 #define MP_NATIVE_RT0       ((void *)(uintptr_t)0x44444444u)
 #define MP_NATIVE_RT1       ((void *)(uintptr_t)0x46464646u)
+#define MP_NATIVE_RT2       ((void *)(uintptr_t)0x47474747u)
+#define MP_NATIVE_RT3       ((void *)(uintptr_t)0x48484848u)
 #define MP_NATIVE_D32F      ((void *)(uintptr_t)0x55555555u)
 
 /* ---- Mock Graphics ABI v2 Compiler Hook -------------------------------------------------------------------------- */
@@ -172,9 +179,12 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->desc_table_sgpr_offset = 2u;
         out->n_buffers = 1u;
     } else {
-        /* Shared solid PS metadata: G2 2-RT pipeline PS ("ps_air") requires 2-nibble
-         * col_format 0x44 / cb_mask 0xFF; G1 solid-fill PS requires 1-RT 4 / 0xF. */
-        const int is_g2_mrt2 = (air != NULL && strcmp(air, "ps_air") == 0);
+        /* Shared solid PS metadata: G2 2/3/4-RT pipeline PS ("ps_air"/"ps_air3"/"ps_air4")
+         * requires 2/3/4 col_format nibbles + matching cb_mask; G1 solid-fill PS needs 1-RT 4/0xF. */
+        uint32_t mrt_n = 1u;
+        if (air != NULL && strcmp(air, "ps_air") == 0) mrt_n = 2u;
+        else if (air != NULL && strcmp(air, "ps_air3") == 0) mrt_n = 3u;
+        else if (air != NULL && strcmp(air, "ps_air4") == 0) mrt_n = 4u;
         c->solid_calls++;
         out->rsrc1 = 0x002C0001u;
         out->rsrc2 = 0x00000004u;
@@ -185,8 +195,13 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->spi_ps_input_ena = 0x00000002u;
         out->spi_ps_input_addr = 0x00000002u;
         out->spi_ps_in_control = 0x00008000u;
-        out->spi_shader_col_format = is_g2_mrt2 ? 0x44u : 4u;
-        out->cb_shader_mask = is_g2_mrt2 ? 0xFFu : 0xFu;
+        uint32_t col_fmt = 0u, cb_mask = 0u;
+        for (uint32_t m = 0u; m < mrt_n; m++) {
+            col_fmt |= (4u << (m * 4u));
+            cb_mask |= (0xFu << (m * 4u));
+        }
+        out->spi_shader_col_format = col_fmt;
+        out->cb_shader_mask = cb_mask;
         out->spi_baryc_cntl = NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC;
         out->db_shader_control = NVMTL_G1_DB_SHADER_Z_ORDER_EARLY_LATE;
         out->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
@@ -384,6 +399,18 @@ typedef struct {
     uint32_t sample_fmt;    /* 0 => NVMTL_G1_FMT_BGRA8_UNORM */
     uint32_t sample_pitch;  /* 0 => 256 */
     int msaa4;              /* 1 => 4x MSAA color0/pipeline (must fail closed to RADV) */
+    /* Wave 18B W18B-NM1: MRT breadth, MTLLoadActionClear prefixes, and tiled-depth seam. */
+    uint32_t n_color;       /* 0 => use_rt1 ? 2 : 1; explicit 1..4 */
+    uint32_t clear_mask;    /* bit i => color[i].load_action = MTLLoadActionClear */
+    uint64_t rt2_va;
+    uint64_t rt2_va_a;
+    uint64_t rt3_va;
+    uint64_t rt3_va_a;
+    uint32_t sample_tiling; /* 0 => NVMTL_G1_TILING_LINEAR_BUFFER */
+    uint32_t sample_gfx_fmt; /* explicit gfx_tex_format override (tiled-depth T# seam) */
+    uint64_t sample_alloc;  /* explicit sampled texture alloc_bytes */
+    uint64_t depth_alloc;   /* explicit depth native_buf_size */
+    int depth_store;        /* 1 => depth store_action = STORE */
 } mp_g2_opts;
 
 static void mp_g2_opts_defaults(mp_g2_opts *o)
@@ -403,7 +430,7 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
     nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
     if (!cap) return NULL;
 
-    const uint32_t n_color = o->use_rt1 ? 2u : 1u;
+    const uint32_t n_color = o->n_color ? o->n_color : (o->use_rt1 ? 2u : 1u);
     nvmtl_g2_runtime_capture_set_pass_info(cap, n_color, o->use_depth != 0, 0, 0,
                                            64u, 64u, 1u, 0, 0);
 
@@ -414,10 +441,16 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
         const uint32_t pitch0 = o->rt0_pitch ? o->rt0_pitch : 256u;
         const uint32_t fmt = (i == 0u) ? fmt0 : NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
         const uint32_t pitch = (i == 0u) ? pitch0 : 256u;
-        ca.gpu_va = (i == 0u) ? o->rt0_va : o->rt1_va;
-        ca.vmid_a_va = (i == 0u) ? o->rt0_va_a : MP_G2_RT1_VA_A;
+        ca.gpu_va = (i == 0u) ? o->rt0_va
+                  : (i == 1u) ? o->rt1_va
+                  : (i == 2u) ? (o->rt2_va ? o->rt2_va : MP_G2_RT2_VA) : (o->rt3_va ? o->rt3_va : MP_G2_RT3_VA);
+        ca.vmid_a_va = (i == 0u) ? o->rt0_va_a
+                     : (i == 1u) ? MP_G2_RT1_VA_A
+                     : (i == 2u) ? (o->rt2_va_a ? o->rt2_va_a : MP_G2_RT2_VA_A) : (o->rt3_va_a ? o->rt3_va_a : MP_G2_RT3_VA_A);
         ca.vmid_a_bytes = 64ull * pitch;
-        ca.native_buf = (i == 0u) ? MP_NATIVE_RT0 : MP_NATIVE_RT1;
+        ca.native_buf = (i == 0u) ? MP_NATIVE_RT0
+                      : (i == 1u) ? MP_NATIVE_RT1
+                      : (i == 2u) ? MP_NATIVE_RT2 : MP_NATIVE_RT3;
         ca.native_buf_va = ca.gpu_va;
         ca.native_buf_size = 64ull * pitch;
         ca.width = 64u;
@@ -425,7 +458,8 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
         ca.pitch_bytes = pitch;
         ca.format = fmt;
         ca.sample_count = (i == 0u && o->msaa4) ? 4u : 1u;
-        ca.load_action = NVMTL_G2_MTL_LOAD_DONT_CARE;
+        ca.load_action = ((o->clear_mask & (1u << i)) != 0u)
+                             ? NVMTL_G2_MTL_LOAD_CLEAR : NVMTL_G2_MTL_LOAD_DONT_CARE;
         ca.store_action = NVMTL_G2_MTL_STORE_STORE;
         ca.clear_color[3] = 1.0f;
         nvmtl_g2_runtime_capture_set_color_attachment(cap, i, &ca);
@@ -437,16 +471,17 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
         da.present = 1;
         da.z_gpu_va = (o->use_depth == 2) ? MP_G2_D32F_UNALIGN : o->depth_va;
         da.z_vmid_a_va = MP_G2_D32F_VA_A;
-        da.z_vmid_a_bytes = 64ull * 64ull * 4ull;
+        const uint64_t dalloc = o->depth_alloc ? o->depth_alloc : (64ull * 64ull * 4ull);
+        da.z_vmid_a_bytes = dalloc;
         da.z_native_buf = MP_NATIVE_D32F;
         da.z_native_buf_va = da.z_gpu_va;
-        da.z_native_buf_size = 64ull * 64ull * 4ull;
+        da.z_native_buf_size = dalloc;
         da.format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT;
         da.width = 64u;
         da.height = 64u;
         da.sample_count = 1u;
         da.load_action = NVMTL_G2_MTL_LOAD_DONT_CARE;
-        da.store_action = NVMTL_G2_MTL_STORE_DONT_CARE;
+        da.store_action = o->depth_store ? NVMTL_G2_MTL_STORE_STORE : NVMTL_G2_MTL_STORE_DONT_CARE;
         da.stencil_load_action = NVMTL_G2_MTL_LOAD_DONT_CARE;
         da.stencil_store_action = NVMTL_G2_MTL_STORE_DONT_CARE;
         da.clear_depth = 1.0f;
@@ -457,13 +492,19 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
     memset(&pd, 0, sizeof pd);
     pd.color_attachment_count = n_color;
     pd.sample_count = o->msaa4 ? 4u : 1u;
-    pd.color_pixel_format[0] = o->rt0_fmt ? o->rt0_fmt : NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
-    pd.color_pixel_format[1] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
-    pd.color_write_mask[0] = 0xFu;
-    pd.color_write_mask[1] = 0xFu;
-    nvmtl_g2_runtime_capture_set_pipeline(cap, &pd, "vs_air",
-                                          o->textured ? "air:ps-tex"
-                                                      : (n_color == 2u ? "ps_air" : "air:ps-solid"));
+    for (uint32_t i = 0u; i < n_color && i < 4u; i++) {
+        pd.color_pixel_format[i] = (i == 0u)
+            ? (o->rt0_fmt ? o->rt0_fmt : NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM)
+            : NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        pd.color_write_mask[i] = 0xFu;
+    }
+    const char *ps_name;
+    if (o->textured) ps_name = "air:ps-tex";
+    else if (n_color >= 4u) ps_name = "ps_air4";
+    else if (n_color == 3u) ps_name = "ps_air3";
+    else if (n_color == 2u) ps_name = "ps_air";
+    else ps_name = "air:ps-solid";
+    nvmtl_g2_runtime_capture_set_pipeline(cap, &pd, "vs_air", ps_name);
     if (o->textured) {
         nvmtl_g1_surface_desc ts;
         memset(&ts, 0, sizeof ts);
@@ -474,17 +515,17 @@ static nvmtl_g2_runtime_capture *mp_make_g2_pass(const mp_g2_opts *o)
         ts.width = 64u;
         ts.height = 64u;
         ts.row_pitch_bytes = o->sample_pitch ? o->sample_pitch : 256u;
-        ts.alloc_bytes = 64ull * (uint64_t)ts.row_pitch_bytes;
+        ts.alloc_bytes = o->sample_alloc ? o->sample_alloc : (64ull * (uint64_t)ts.row_pitch_bytes);
         ts.mip_count = 1u;
         ts.mip_level = 0u;
         ts.slice = 0u;
         ts.array_length = 1u;
         ts.sample_count = 1u;
         ts.format = o->sample_fmt ? o->sample_fmt : NVMTL_G1_FMT_BGRA8_UNORM;
-        ts.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+        ts.tiling = o->sample_tiling ? o->sample_tiling : NVMTL_G1_TILING_LINEAR_BUFFER;
         ts.tex_type = NVMTL_G1_TEX_2D;
         ts.last_owner = NVMTL_G1_OWNER_NATIVE;
-        nvmtl_g2_runtime_capture_set_frag_texture(cap, 0u, &ts);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(cap, 0u, &ts, o->sample_gfx_fmt);
         nvmtl_g1_sampler_desc ss;
         memset(&ss, 0, sizeof ss);
         ss.min_filter = NVMTL_G1_FILTER_NEAREST;
@@ -941,8 +982,8 @@ static void test_g2_to_g1_rt_to_texture_chain(void)
     CHECK(t.cb_color_control_normal_copy_count >= 1u, "CB_COLOR_CONTROL=CB_NORMAL|ROP3_COPY reset emitted");
     CHECK(t.cb_target_mask_count >= 1u, "CB_TARGET_MASK=0xF reset emitted");
     CHECK(t.scissor_tl_br_pairs >= 1u, "PA_SC_GENERIC_SCISSOR_TL/BR reset pair emitted");
-    CHECK(t.baryc_bad_count == 0u && t.baryc_sample_count >= 2u && t.baryc_zero_count >= 2u,
-          "SPI_BARYC_CNTL=0x00020000 effective at every draw (preamble resets 0, PS pipeline sets 0x20000)");
+    CHECK(t.baryc_bad_count == 0u && t.baryc_sample_count >= 2u,
+          "SPI_BARYC_CNTL=0x00020000 effective at every draw (G2/G0 preamble + PS pipeline set 0x20000)");
     CHECK(t.db_sw_mode24_count >= 1u && t.db_base_unaligned_count == 0u,
           "DB_Z_INFO active with SW_MODE=24 and 64 KiB aligned DB VA");
     CHECK(t.cb_color0_base_count >= 2u && t.cb_color1_base_count >= 1u,
@@ -1335,9 +1376,11 @@ static void test_hazard_and_validator_rejection(void)
     CHECK(nvmtl_mp_validate_ib(tamper, ndw, 1u, 1, &vi) == -1,
           "stripped inter-pass TCP/GL1/GL2 invalidation rejected");
 
-    /* (c4) Tamper: SPI_BARYC_CNTL != 0x00020000 -> rejected. Mutate the PS pipeline write
-     * (the effective 0x00020000 invariant value programmed before the first draw). */
+    /* (c4) Tamper: SPI_BARYC_CNTL != 0x00020000 -> rejected. Mutate the LAST PS pipeline write
+     * (the effective 0x00020000 invariant value programmed before the final draw; Wave 18B also
+     * emits 0x00020000 in the G2/G0 preamble, so the pre-draw pipeline write must be targeted). */
     memcpy(tamper, r.m.last_ib, ndw * sizeof(uint32_t));
+    size_t baryc_tamper_pos = (size_t)-1;
     for (size_t i = 0u; i + 2u < ndw; i++) {
         const uint32_t op = (tamper[i] >> 8) & 0xFFu;
         if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) {
@@ -1345,14 +1388,13 @@ static void test_hazard_and_validator_rejection(void)
             const uint32_t nv = ((tamper[i] >> 16) & 0x3FFFu);
             for (uint32_t k = 0u; k < nv && i + 2u + k < ndw; k++) {
                 if (base + k * 4u == NVMTL_R_0286E0_SPI_BARYC_CNTL &&
-                    tamper[i + 2u + k] == NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC) {
-                    tamper[i + 2u + k] = 0u;
-                    goto done_baryc;
-                }
+                    tamper[i + 2u + k] == NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC)
+                    baryc_tamper_pos = i + 2u + k;
             }
         }
     }
-done_baryc:
+    CHECK(baryc_tamper_pos != (size_t)-1, "found PS SPI_BARYC_CNTL write for tamper");
+    if (baryc_tamper_pos != (size_t)-1) tamper[baryc_tamper_pos] = 0u;
     CHECK(nvmtl_mp_validate_ib(tamper, ndw, 1u, 1, &vi) == -1 &&
           vi.error_reason != NULL && strstr(vi.error_reason, "SPI_BARYC_CNTL") != NULL,
           "tampered SPI_BARYC_CNTL rejected");
@@ -2506,6 +2548,557 @@ static void test_wave15_shadow_diff_multipass_span_safety(void)
     mp_rig_destroy(&r);
 }
 
+/* ---- Wave 18B W18B-NM1 (Item 272): Multipass G0 Clear-Prefix Closure, Per-Draw Set-0 & MP Refusal Log ------- */
+
+/* Collect CONTEXT_CONTROL offsets with strict PM4 packet framing. Returns count (<= max). */
+static uint32_t w18b_collect_cc_offsets(const uint32_t *ib, size_t ndw, size_t *offs, uint32_t max)
+{
+    uint32_t n = 0u;
+    size_t pos = 0u;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t pay = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pay > ndw - pos - 1u) break;
+        if (op == NVMTL_GFX11_PKT3_CONTEXT_CONTROL && n < max) offs[n++] = pos;
+        pos += 1u + pay;
+    }
+    return n;
+}
+
+/* Find the last SPI_BARYC_CNTL value-dword position inside a CONTEXT_CONTROL segment. */
+static int w18b_find_baryc_in_segment(const uint32_t *ib, size_t ndw, uint32_t seg_index,
+                                      size_t *pos_out, uint32_t *val_out)
+{
+    size_t pos = 0u;
+    uint32_t seg = 0xFFFFFFFFu;
+    int found = 0;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t pay = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pay > ndw - pos - 1u) break;
+        if (op == NVMTL_GFX11_PKT3_CONTEXT_CONTROL) {
+            seg++;
+        } else if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && pay >= 2u && seg == seg_index) {
+            const uint32_t base = NVMTL_GFX11_CONTEXT_REG_BASE + ((ib[pos + 1u] & 0xFFFFu) << 2);
+            const uint32_t nv = pay - 1u;
+            for (uint32_t i = 0u; i < nv; i++) {
+                if (base + i * 4u == NVMTL_R_0286E0_SPI_BARYC_CNTL) {
+                    found = 1;
+                    if (pos_out) *pos_out = pos + 2u + i;
+                    if (val_out) *val_out = ib[pos + 2u + i];
+                }
+            }
+        }
+        pos += 1u + pay;
+    }
+    return found;
+}
+
+/* Find the first draw packet offset inside a CONTEXT_CONTROL segment. */
+static int w18b_find_draw_in_segment(const uint32_t *ib, size_t ndw, uint32_t seg_index,
+                                     size_t *pos_out, uint32_t *op_out)
+{
+    size_t pos = 0u;
+    uint32_t seg = 0xFFFFFFFFu;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t pay = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pay > ndw - pos - 1u) break;
+        if (op == NVMTL_GFX11_PKT3_CONTEXT_CONTROL) {
+            seg++;
+        } else if (seg == seg_index &&
+                   (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO || op == NVMTL_G2_PKT3_DRAW_INDEX_2)) {
+            if (pos_out) *pos_out = pos;
+            if (op_out) *op_out = op;
+            return 1;
+        }
+        pos += 1u + pay;
+    }
+    return 0;
+}
+
+static FILE *w18b_stderr_begin(int *saved_fd_out)
+{
+    FILE *tmp = tmpfile();
+    if (!tmp) return NULL;
+    fflush(stderr);
+    const int saved = dup(fileno(stderr));
+    if (saved < 0) { fclose(tmp); return NULL; }
+    if (dup2(fileno(tmp), fileno(stderr)) < 0) { close(saved); fclose(tmp); return NULL; }
+    *saved_fd_out = saved;
+    return tmp;
+}
+
+static size_t w18b_stderr_end(int saved_fd, FILE *tmp, char *buf, size_t cap)
+{
+    fflush(stderr);
+    (void)dup2(saved_fd, fileno(stderr));
+    close(saved_fd);
+    rewind(tmp);
+    size_t n = fread(buf, 1u, cap - 1u, tmp);
+    buf[n] = '\0';
+    fclose(tmp);
+    return n;
+}
+
+/* Build a 2-pass G2 chain where Pass 2 carries one G0 color-clear prefix (MTLLoadActionClear). */
+static nvmtl_mp_cb_capture *w18b_make_two_pass_clear_cb(nvmtl_g2_runtime_capture **p1_out,
+                                                         nvmtl_g2_runtime_capture **p2_out)
+{
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 0;
+    a.indexed = 0;
+    nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&a);
+
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.use_rt1 = 0;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.clear_mask = 1u;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    nvmtl_g2_runtime_capture *p2 = mp_make_g2_pass(&b);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    if (!cb || !p1 || !p2) return NULL;
+    if (nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) != 0) return NULL;
+    if (nvmtl_mp_cb_capture_add_g2_pass(cb, p2, 1) != 0) return NULL;
+    if (p1_out) *p1_out = p1;
+    if (p2_out) *p2_out = p2;
+    return cb;
+}
+
+static void test_wave18b_multipass_clear_prefix_chain(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_g2_runtime_stats_reset();
+
+    /* 3-pass chain mirroring compare_sampler_shadow: Pass 1 depth+color, Pass 2 (clear) samples
+     * Pass 1 color into RGBA16F, Pass 3 (clear) samples Pass 2 RGBA16F into BGRA8. */
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 1;
+    a.indexed = 1;
+    nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&a);
+
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.use_rt1 = 0;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.textured = 1;
+    b.sample_va = a.rt0_va;
+    b.sample_va_a = a.rt0_va_a;
+    b.sample_fmt = NVMTL_G1_FMT_BGRA8_UNORM;
+    b.sample_pitch = 256u;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    b.rt0_fmt = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA16_FLOAT;
+    b.rt0_pitch = 512u;
+    b.clear_mask = 1u; /* MTLLoadActionClear => G0 color-clear prefix */
+    nvmtl_g2_runtime_capture *p2 = mp_make_g2_pass(&b);
+
+    mp_g2_opts c;
+    mp_g2_opts_defaults(&c);
+    c.use_rt1 = 0;
+    c.use_depth = 0;
+    c.indexed = 0;
+    c.textured = 1;
+    c.sample_va = b.rt0_va;
+    c.sample_va_a = b.rt0_va_a;
+    c.sample_fmt = NVMTL_G1_FMT_RGBA16_FLOAT;
+    c.sample_pitch = 512u;
+    c.rt0_va = MP_G2_RT1_VA;
+    c.rt0_va_a = MP_G2_RT1_VA_A;
+    c.clear_mask = 1u; /* MTLLoadActionClear => G0 color-clear prefix */
+    nvmtl_g2_runtime_capture *p3 = mp_make_g2_pass(&c);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(cb && p1 && p2 && p3, "W18B clear-prefix captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p2, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p3, 1) == 0, "W18B 3-pass clear-prefix chain added");
+
+    r.io.fence_va = MP_FENCE_VA;
+    r.io.fence_seq = MP_FENCE_SEQ;
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18B 3-pass clear chain encode failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1, "W18B 3-pass clear-prefix chain encodes & submits in one unified IB");
+    CHECK(r.res.pass_count == 3u && r.res.g2_pass_count == 3u && r.res.g1_pass_count == 0u &&
+          r.res.transitions_emitted == 2u && r.res.rt_to_texture_transitions == 2u &&
+          r.res.total_draws == 3u && r.res.fallback_mask == NVMTL_MP_FB_NONE,
+          "W18B 3-pass result: 3 G2 passes, 2 RT-to-texture barriers, zero fallback");
+    CHECK(nvmtl_mp_last_fail_mask() == 0ull, "W18B success clears nvmtl_mp_last_fail_mask()");
+
+    nvmtl_mp_ib_validate_info vi;
+    CHECK(nvmtl_mp_validate_ib(r.m.last_ib, (size_t)r.m.last_ib_dwords, 2u, 1, &vi) == 0,
+          "W18B clear-prefix chain passes all 7 GFX11 multipass invariants (invariant 5 across clear draws)");
+    CHECK(vi.draw_index2_count == 1u && vi.draw_auto_count == 4u &&
+          vi.interpass_tex_inv_count == 2u && vi.eop_fence_count == 1u &&
+          vi.baryc_invariant_count >= 1u && vi.tail_nop_count == 2u,
+          "W18B validate_info: 1 indexed G2 + 2 auto G2 + 2 G0 clear draws, 2 interpass invs, 1 EOP fence");
+
+    nvmtl_g2_multipass_validate_info g2vi;
+    CHECK(nvmtl_g2_validate_multipass_ib(r.m.last_ib, (size_t)r.m.last_ib_dwords, 3u, 1, &g2vi) ==
+              NVMTL_G2_OK,
+          "W18B G2 multi-pass validator accepts 3-pass chain with 2 G0 clear prefixes");
+    CHECK(g2vi.pass_count == 3u && g2vi.clear_prefix_count == 2u && g2vi.draw_count == 5u &&
+          g2vi.interpass_barrier_count == 2u && g2vi.eop_fence_count == 1u &&
+          g2vi.tail_nop_count == 2u,
+          "W18B G2 multi-pass validate info: 3 G2 passes, 2 clear prefixes, 5 draws, 2 barriers");
+
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+static void test_wave18b_multipass_clear_prefix_negative(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_g2_runtime_stats_reset();
+
+    nvmtl_mp_cb_capture *cb = w18b_make_two_pass_clear_cb(NULL, NULL);
+    CHECK(cb != NULL, "W18B negative 2-pass clear capture created");
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18B negative baseline encode failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.last_ib != NULL, "W18B negative baseline 2-pass clear IB emitted");
+    const size_t ndw = (size_t)r.m.last_ib_dwords;
+
+    /* Segment map: seg0 = Pass 1 G2, seg1 = G0 clear prefix, seg2 = Pass 2 G2 (+ final flush/NOPs). */
+    nvmtl_mp_ib_validate_info vi;
+    nvmtl_g2_multipass_validate_info g2vi;
+    CHECK(nvmtl_mp_validate_ib(r.m.last_ib, ndw, 1u, 0, &vi) == 0 &&
+          nvmtl_g2_validate_multipass_ib(r.m.last_ib, ndw, 2u, 0, &g2vi) == NVMTL_G2_OK &&
+          g2vi.pass_count == 2u && g2vi.clear_prefix_count == 1u,
+          "W18B negative baseline validates with 1 clear prefix");
+
+    /* (1) Bad BARYC in the G0 clear prefix -> both validators fail closed. */
+    {
+        size_t bpos = 0u;
+        uint32_t bval = 0u;
+        CHECK(w18b_find_baryc_in_segment(r.m.last_ib, ndw, 1u, &bpos, &bval) &&
+              bval == NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC,
+              "W18B G0 clear prefix emits SPI_BARYC_CNTL=0x00020000");
+        uint32_t *copy = (uint32_t *)malloc(ndw * sizeof(uint32_t));
+        CHECK(copy != NULL, "W18B BARYC tamper buffer allocated");
+        if (copy) {
+            memcpy(copy, r.m.last_ib, ndw * sizeof(uint32_t));
+            copy[bpos] = 0u;
+            CHECK(nvmtl_mp_validate_ib(copy, ndw, 1u, 0, &vi) == -1 &&
+                  vi.error_reason && strstr(vi.error_reason, "SPI_BARYC_CNTL") != NULL,
+                  "W18B bad BARYC in G0 clear prefix rejected by nvmtl_mp_validate_ib");
+            CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw, 2u, 0, &g2vi) != NVMTL_G2_OK &&
+                  g2vi.error_reason && strstr(g2vi.error_reason, "SPI_BARYC_CNTL") != NULL,
+                  "W18B bad BARYC in G0 clear prefix rejected by nvmtl_g2_validate_multipass_ib");
+            free(copy);
+        }
+    }
+
+    /* (2) Malformed clear prefix (zero draw vertex count) -> G2 multipass validator fails closed. */
+    {
+        size_t dpos = 0u;
+        uint32_t dop = 0u;
+        CHECK(w18b_find_draw_in_segment(r.m.last_ib, ndw, 1u, &dpos, &dop) &&
+              dop == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO,
+              "W18B found G0 clear-prefix draw packet in segment 1");
+        uint32_t *copy = (uint32_t *)malloc(ndw * sizeof(uint32_t));
+        CHECK(copy != NULL, "W18B malformed clear tamper buffer allocated");
+        if (copy) {
+            memcpy(copy, r.m.last_ib, ndw * sizeof(uint32_t));
+            copy[dpos + 1u] = 0u; /* DRAW_INDEX_AUTO vertex_count = 0 */
+            CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw, 2u, 0, &g2vi) != NVMTL_G2_OK &&
+                  g2vi.error_reason != NULL,
+                  "W18B malformed G0 clear prefix rejected by G2 multipass validator");
+            free(copy);
+        }
+    }
+
+    /* (3) Stray uncounted CONTEXT_CONTROL preamble -> fails closed. */
+    {
+        const size_t ins = ndw - 2u; /* before the two verified tail NOPs */
+        uint32_t *copy = (uint32_t *)calloc(ndw + 3u, sizeof(uint32_t));
+        CHECK(copy != NULL, "W18B stray preamble buffer allocated");
+        if (copy) {
+            memcpy(copy, r.m.last_ib, ins * sizeof(uint32_t));
+            copy[ins + 0u] = NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_CONTEXT_CONTROL, 2u);
+            copy[ins + 1u] = NVMTL_GFX11_S_281_UPDATE_LOAD_ENABLES(1u);
+            copy[ins + 2u] = NVMTL_GFX11_S_282_UPDATE_SHADOW_ENABLES(1u);
+            memcpy(copy + ins + 3u, r.m.last_ib + ins, 2u * sizeof(uint32_t));
+            CHECK(nvmtl_g2_validate_multipass_ib(copy, ndw + 3u, 2u, 0, &g2vi) != NVMTL_G2_OK &&
+                  g2vi.error_reason != NULL,
+                  "W18B stray uncounted preamble rejected by G2 multipass validator");
+            free(copy);
+        }
+    }
+
+    /* (4) Wrong expected_passes count -> fails closed. */
+    CHECK(nvmtl_g2_validate_multipass_ib(r.m.last_ib, ndw, 3u, 0, &g2vi) != NVMTL_G2_OK &&
+          g2vi.error_reason != NULL,
+          "W18B wrong expected_passes rejected");
+
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+static void test_wave18b_multipass_multi_rt_clear_prefix(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_g2_runtime_stats_reset();
+
+    /* Pass 1 single RT; Pass 2 4x MRT with MTLLoadActionClear on all four targets (4 clear prefixes). */
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 0;
+    a.indexed = 0;
+    nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&a);
+
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.n_color = 4u;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.clear_mask = 0xFu;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    b.rt1_va = MP_G2_RT1_VA;
+    b.rt2_va = MP_G2_RT2_VA;
+    b.rt2_va_a = MP_G2_RT2_VA_A;
+    b.rt3_va = MP_G2_RT3_VA;
+    b.rt3_va_a = MP_G2_RT3_VA_A;
+    nvmtl_g2_runtime_capture *p2 = mp_make_g2_pass(&b);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(cb && p1 && p2, "W18B multi-RT clear captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p2, 1) == 0, "W18B multi-RT clear chain added");
+
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18B multi-RT clear encode failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1, "W18B 4x MRT clear-prefix pass encodes & submits");
+    CHECK(r.res.g2_draws == 2u && r.res.transitions_emitted == 1u &&
+          r.res.transitions[0].rt_to_texture_edge == 0,
+          "W18B multi-RT clear: 2 G2 draws, 1 non-RTT transition");
+
+    const size_t ndw = (size_t)r.m.last_ib_dwords;
+    nvmtl_mp_ib_validate_info vi;
+    CHECK(nvmtl_mp_validate_ib(r.m.last_ib, ndw, 1u, 0, &vi) == 0,
+          "W18B 4-clear-prefix IB passes multipass invariants");
+    nvmtl_g2_multipass_validate_info g2vi;
+    CHECK(nvmtl_g2_validate_multipass_ib(r.m.last_ib, ndw, 2u, 0, &g2vi) == NVMTL_G2_OK &&
+          g2vi.pass_count == 2u && g2vi.clear_prefix_count == 4u && g2vi.draw_count == 6u,
+          "W18B G2 multipass validator accepts 4 clear prefixes before Pass 2 (6 draws)");
+
+    /* Excess prefix: duplicate one clear-prefix segment to make 5 before Pass 2 -> fail closed. */
+    {
+        size_t cc[16];
+        const uint32_t ncc = w18b_collect_cc_offsets(r.m.last_ib, ndw, cc, 16u);
+        CHECK(ncc == 6u, "W18B 4-clear IB has 6 CONTEXT_CONTROL segments (2 G2 + 4 clear)");
+        if (ncc == 6u) {
+            /* Duplicate seg1 (first clear prefix) at its end -> 5 clear prefixes before seg5 (Pass 2). */
+            const size_t dup_start = cc[1];
+            const size_t dup_len = cc[2] - cc[1];
+            const size_t new_ndw = ndw + dup_len;
+            uint32_t *copy = (uint32_t *)malloc(new_ndw * sizeof(uint32_t));
+            CHECK(copy != NULL, "W18B excess-prefix buffer allocated");
+            if (copy) {
+                memcpy(copy, r.m.last_ib, cc[2] * sizeof(uint32_t));
+                memcpy(copy + cc[2], r.m.last_ib + dup_start, dup_len * sizeof(uint32_t));
+                memcpy(copy + cc[2] + dup_len, r.m.last_ib + cc[2], (ndw - cc[2]) * sizeof(uint32_t));
+                CHECK(nvmtl_g2_validate_multipass_ib(copy, new_ndw, 2u, 0, &g2vi) != NVMTL_G2_OK &&
+                      g2vi.error_reason &&
+                      strstr(g2vi.error_reason, "too many color-clear prefix segments") != NULL,
+                      "W18B 5th clear prefix before a G2 pass rejected (excess prefix)");
+                free(copy);
+            }
+        }
+    }
+
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+static void test_wave18b_multipass_depth_rt_dependency(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_g2_runtime_stats_reset();
+
+    /* Pass 1 writes D32F depth (SW_64KB_Z_X, 64 KiB) + color; Pass 2 (clear) samples ONLY the depth
+     * plane through the tiled-depth T# seam. The prior-depth -> sampled-depth edge must be counted
+     * in written_rts (rt_to_texture_edge == 1) even though Pass 2 never samples Pass 1's color RT. */
+    mp_g2_opts a;
+    mp_g2_opts_defaults(&a);
+    a.use_rt1 = 0;
+    a.use_depth = 1;
+    a.indexed = 0;
+    a.depth_alloc = 65536ull;
+    a.depth_store = 1;
+    nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&a);
+
+    mp_g2_opts b;
+    mp_g2_opts_defaults(&b);
+    b.use_rt1 = 0;
+    b.use_depth = 0;
+    b.indexed = 0;
+    b.textured = 1;
+    b.sample_va = a.depth_va;
+    b.sample_va_a = MP_G2_D32F_VA_A;
+    b.sample_fmt = NVMTL_G1_FMT_OTHER;
+    b.sample_pitch = 0u;
+    b.sample_alloc = 65536ull;
+    b.sample_tiling = NVMTL_G1_TILING_TILED_64KB_Z_X;
+    b.sample_gfx_fmt = (uint32_t)NVMTL_GFX11_TEX_FMT_D32_FLOAT;
+    b.rt0_va = MP_G1_RT_VA;
+    b.rt0_va_a = MP_G1_RT_VA_A;
+    b.clear_mask = 1u;
+    nvmtl_g2_runtime_capture *p2 = mp_make_g2_pass(&b);
+
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(cb && p1 && p2, "W18B depth-RT captures allocated");
+    CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0 &&
+          nvmtl_mp_cb_capture_add_g2_pass(cb, p2, 1) == 0, "W18B depth-RT chain added");
+
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18B depth-RT encode failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.submit_calls == 1, "W18B tiled-depth sampled + clear-prefix chain encodes & submits");
+    CHECK(r.res.transitions_emitted == 1u && r.res.rt_to_texture_transitions == 1u &&
+          r.res.transitions[0].rt_to_texture_edge == 1u,
+          "W18B prior-depth -> sampled-depth edge counted in written_rts (rt_to_texture_edge=1)");
+
+    /* T# word 3 carries SW_MODE=24 (SW_64KB_Z_X) + TYPE=2D (9) and WORD0 binds the depth VA. */
+    const uint32_t t0_base = w15_rd32(r.set0, 0u);
+    const uint32_t t0_w3 = w15_rd32(r.set0, 12u);
+    CHECK(t0_base == w15_va_lo256(MP_G2_D32F_VA) &&
+          ((t0_w3 >> 20) & 0x1Fu) == NVMTL_GFX11_SW_64KB_Z_X &&
+          (t0_w3 >> 28) == NVMTL_GFX11_SQ_RSRC_IMG_2D,
+          "W18B tiled-depth T# SW_MODE=24 (SW_64KB_Z_X) + TYPE=2D binds Pass 1 depth VA");
+
+    const size_t ndw = (size_t)r.m.last_ib_dwords;
+    nvmtl_mp_ib_validate_info vi;
+    CHECK(nvmtl_mp_validate_ib(r.m.last_ib, ndw, 1u, 0, &vi) == 0,
+          "W18B tiled-depth + clear-prefix IB passes multipass invariants");
+    nvmtl_g2_multipass_validate_info g2vi;
+    CHECK(nvmtl_g2_validate_multipass_ib(r.m.last_ib, ndw, 2u, 0, &g2vi) == NVMTL_G2_OK &&
+          g2vi.pass_count == 2u && g2vi.clear_prefix_count == 1u,
+          "W18B G2 multipass validator accepts tiled-depth T# inside a clear-prefixed pass");
+
+    nvmtl_mp_cb_capture_destroy(cb);
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
+static void test_wave18b_multipass_refusal_log(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_mp_stats_reset();
+
+    /* (1) Exact "1" enables the nvmtl-g2: mp-refuse line with exact mask + pass index. */
+    setenv("NVMTL_RENDER_G2_LOG", "1", 1);
+    {
+        int saved = -1;
+        FILE *tmp = w18b_stderr_begin(&saved);
+        CHECK(tmp != NULL, "W18B stderr capture started (log=1)");
+        const int rc = nvmtl_mp_encode_and_submit(NULL, NULL, &r.res);
+        char buf[4096];
+        if (tmp) w18b_stderr_end(saved, tmp, buf, sizeof buf);
+        else buf[0] = '\0';
+        CHECK(rc == -1 && nvmtl_mp_last_fail_mask() == NVMTL_MP_FB_NULL_OR_MALFORMED,
+              "W18B null capture refusal records exact last_fail_mask=0x80");
+        CHECK(strstr(buf, "nvmtl-g2: mp-refuse mp_mask=0x80 pass=0 reason=") != NULL &&
+              strstr(buf, "null capture, io, result, or submit_ib") != NULL,
+              "W18B NVMTL_RENDER_G2_LOG=1 emits nvmtl-g2: mp-refuse with mask/pass/reason");
+    }
+
+    /* (2) Pass-index attribution: Pass 1 (index 1) ineligible -> pass=1, mask=PASS_INELIGIBLE. */
+    {
+        mp_g2_opts a;
+        mp_g2_opts_defaults(&a);
+        a.use_rt1 = 0;
+        a.use_depth = 0;
+        a.indexed = 0;
+        nvmtl_g2_runtime_capture *p0 = mp_make_g2_pass(&a);
+
+        mp_g2_opts b;
+        mp_g2_opts_defaults(&b);
+        b.use_rt1 = 0;
+        b.use_depth = 0;
+        b.indexed = 0;
+        b.msaa4 = 1;
+        b.rt0_va = MP_G1_RT_VA;
+        b.rt0_va_a = MP_G1_RT_VA_A;
+        nvmtl_g2_runtime_capture *p1 = mp_make_g2_pass(&b);
+
+        nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+        CHECK(cb && p0 && p1, "W18B refusal-log captures allocated");
+        CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p0, 1) == 0 &&
+              nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0, "W18B refusal-log chain added");
+        int saved = -1;
+        FILE *tmp = w18b_stderr_begin(&saved);
+        const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+        char buf[4096];
+        if (tmp) w18b_stderr_end(saved, tmp, buf, sizeof buf);
+        else buf[0] = '\0';
+        CHECK(rc == -1 && r.m.submit_calls == 0 &&
+              nvmtl_mp_last_fail_mask() == NVMTL_MP_FB_PASS_INELIGIBLE,
+              "W18B Pass 1 MSAA refusal records exact last_fail_mask=PASS_INELIGIBLE (0x8)");
+        CHECK(strstr(buf, "nvmtl-g2: mp-refuse mp_mask=0x8 pass=1 reason=") != NULL,
+              "W18B mp-refuse reports pass=1 and exact mask=0x8");
+        nvmtl_mp_cb_capture_destroy(cb);
+    }
+
+    /* (3) Env unset / "0" / "true" => silent (exact-"1" gate only). */
+    {
+        static const char *const silent_vals[] = { NULL, "0", "true" };
+        for (uint32_t i = 0u; i < 3u; i++) {
+            if (silent_vals[i]) setenv("NVMTL_RENDER_G2_LOG", silent_vals[i], 1);
+            else unsetenv("NVMTL_RENDER_G2_LOG");
+            int saved = -1;
+            FILE *tmp = w18b_stderr_begin(&saved);
+            const int rc = nvmtl_mp_encode_and_submit(NULL, NULL, &r.res);
+            char buf[1024];
+            if (tmp) w18b_stderr_end(saved, tmp, buf, sizeof buf);
+            else buf[0] = '\0';
+            CHECK(rc == -1 && strstr(buf, "mp-refuse") == NULL,
+                  "W18B NVMTL_RENDER_G2_LOG unset/0/true stays silent");
+        }
+    }
+
+    /* (4) Success clears the TLS mask back to 0. */
+    unsetenv("NVMTL_RENDER_G2_LOG");
+    {
+        nvmtl_mp_cb_capture *cb = w18b_make_two_pass_clear_cb(NULL, NULL);
+        CHECK(cb != NULL && nvmtl_mp_encode_and_submit(cb, &r.io, &r.res) == 0 &&
+              nvmtl_mp_last_fail_mask() == 0ull,
+              "W18B successful multipass clears nvmtl_mp_last_fail_mask()");
+        if (cb) nvmtl_mp_cb_capture_destroy(cb);
+    }
+
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
 /* ---- Main -------------------------------------------------------------------------------------------------------- */
 
 int main(void)
@@ -2523,6 +3116,11 @@ int main(void)
     test_wave15_g2_three_pass_rtt_chain();
     test_wave15_multipass_failclose_pass2_msaa();
     test_wave15_shadow_diff_multipass_span_safety();
+    test_wave18b_multipass_clear_prefix_chain();
+    test_wave18b_multipass_clear_prefix_negative();
+    test_wave18b_multipass_multi_rt_clear_prefix();
+    test_wave18b_multipass_depth_rt_dependency();
+    test_wave18b_multipass_refusal_log();
 
     printf("test_native_render_multipass: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

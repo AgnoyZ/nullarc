@@ -119,6 +119,25 @@ def main() -> int:
     if "nvmtl_mp_cb_capture_has_g2_pass(mpcap))\n                nvmtl_g2_runtime_note_attempt_refusal(NVMTL_G2_FB_UNSUPPORTED_STATE);" in commit:
         failures.append("multipass G2 refusal still collapses to UNSUPPORTED_STATE")
 
+    # Wave 18B (Item 272): commit-site multipass failure attribution maps to the exact frozen 13 G2 buckets.
+    for needle in ("#ifdef NVMTL_MP_HAS_LAST_FAIL_MASK", "nvmtl_mp_last_fail_mask()",
+                   "nvmtl_g2_fb_from_mp_mask(", "nvmtl_g2_runtime_log_line(mp_line);",
+                   "nvmtl-g2: mp-refuse mp_mask=0x%llx g2_mask=0x%llx reason=%s"):
+        if needle not in commit and needle not in objs:
+            failures.append(f"multipass refusal attribution missing: {needle}")
+    for bucket in ("NVMTL_G2_FB_INVARIANT_REJECT", "NVMTL_G2_FB_IO_OR_SUBMIT",
+                   "NVMTL_G2_FB_GATE_OFF", "NVMTL_G2_FB_NULL_OR_MALFORMED"):
+        if bucket not in objs:
+            failures.append(f"multipass failure mapping missing frozen G2 bucket: {bucket}")
+    # The frozen 13-bucket contract must not grow a 14th key.
+    rt_h = _read("src/nmplugin/nvmtl_native_render_g2_runtime.h")
+    if "NVMTL_G2_FB_REASON_COUNT = 13" not in rt_h:
+        failures.append("frozen G2 fallback bucket count changed (must stay 13)")
+    rt_c = _read("src/nmplugin/nvmtl_native_render_g2_runtime.c")
+    hist_block = re.search(r"kHistKeys\[NVMTL_G2_FB_REASON_COUNT\] = \{(.*?)\};", rt_c, re.S)
+    if not hist_block or len(re.findall(r'"g2_fallback_[a-z0-9_]+"', hist_block.group(1))) != 13:
+        failures.append("frozen 13 G2 fallback histogram keys changed")
+
     # --- Multipass exact-mask accessors ---
     for needle in ("nvmtl_mp_cb_capture_g2_pass_count", "nvmtl_mp_cb_capture_g1_pass_count",
                    "nvmtl_mp_cb_capture_g2_ineligible_mask"):

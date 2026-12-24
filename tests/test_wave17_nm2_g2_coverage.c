@@ -876,22 +876,29 @@ static void test_capture_diagnostics(void)
           "non-finite blend color records blend_color_nonfinite");
     nvmtl_g2_runtime_capture_destroy(cap);
 
+    /* Wave 18B (Item 272): capture accepts Metal buffer indices 0..31; only slot >= 32 latches OOB. */
     cap = diag_cap();
-    nvmtl_g2_runtime_capture_set_vertex_buffer(cap, 8u, T_VS_VA, T_VS_VA_A, T_NATIVE_VB, 64ull, 0ull, 16u);
-    CHECK((nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_VBUF_SLOT_OOB) != 0ull,
-          "vertex buffer slot 8 records vbuf_slot_oob");
+    nvmtl_g2_runtime_capture_set_vertex_buffer(cap, 30u, T_VS_VA, T_VS_VA_A, T_NATIVE_VB, 64ull, 0ull, 16u);
+    CHECK((nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_VBUF_SLOT_OOB) == 0ull,
+          "vertex buffer slot 30 is captured without vbuf_slot_oob");
     nvmtl_g2_runtime_capture_destroy(cap);
 
     cap = diag_cap();
-    nvmtl_g2_runtime_capture_set_vertex_stride(cap, 8u, 16u);
+    nvmtl_g2_runtime_capture_set_vertex_buffer(cap, 32u, T_VS_VA, T_VS_VA_A, T_NATIVE_VB, 64ull, 0ull, 16u);
     CHECK((nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_VBUF_SLOT_OOB) != 0ull,
-          "vertex stride slot 8 records vbuf_slot_oob");
+          "vertex buffer slot 32 records vbuf_slot_oob");
     nvmtl_g2_runtime_capture_destroy(cap);
 
     cap = diag_cap();
-    nvmtl_g2_runtime_capture_set_fragment_buffer(cap, 8u, T_PS_VA, T_PS_VA_A, T_NATIVE_FB, 64ull, 0ull);
+    nvmtl_g2_runtime_capture_set_vertex_stride(cap, 32u, 16u);
+    CHECK((nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_VBUF_SLOT_OOB) != 0ull,
+          "vertex stride slot 32 records vbuf_slot_oob");
+    nvmtl_g2_runtime_capture_destroy(cap);
+
+    cap = diag_cap();
+    nvmtl_g2_runtime_capture_set_fragment_buffer(cap, 32u, T_PS_VA, T_PS_VA_A, T_NATIVE_FB, 64ull, 0ull);
     CHECK((nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_FBUF_SLOT_OOB) != 0ull,
-          "fragment buffer slot 8 records fbuf_slot_oob");
+          "fragment buffer slot 32 records fbuf_slot_oob");
     nvmtl_g2_runtime_capture_destroy(cap);
 
     /* Store actions + visibility/counter + note_ineligible mapping. */

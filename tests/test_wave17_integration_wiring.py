@@ -130,6 +130,15 @@ class Wave17IntegrationWiringTests(unittest.TestCase):
         self.assertIn("return nvmtl_air_nir_gfx_tex_ext_selected(getenv(NVMTL_AIR_NIR_ENV_GFX_TEX_EXT)) ||", lc)
         self.assertIn("return nvmtl_air_nir_fc_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), getenv(NVMTL_AIR_NIR_ENV_FC));", lc)
         self.assertIn("phase15_env[0] == '1' && phase15_env[1] == '\\0'", lc)
+        # Wave 18B (Item 272): G1 FC mirror gate delegates to the loader's single FC gate so G1/G2 have
+        # identical PHASE15=1 + FC=0 fail-closed override semantics.
+        g1 = read(SRC / "nvmtl_native_render_g1_runtime.c")
+        start = g1.index("int nvmtl_g1_runtime_fc_optin_enabled(")
+        end = g1.index("\n}", start)
+        g1_gate = g1[start:end]
+        self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", g1_gate)
+        self.assertNotIn("fc_env[0] == '1'", g1_gate)
+        self.assertNotIn("phase15_env[0] == '1'", g1_gate)
         ll = read(SRC / "NVMTLLibraryLoad.m")
         # Library load never force-enables either token.
         self.assertNotIn("setenv(\"NVMTL_AIR_COMPILER_FC\"", ll)

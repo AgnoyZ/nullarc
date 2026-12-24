@@ -1371,7 +1371,9 @@ static void test_phase15_fc_metal_marshaling(void)
     /* Unsupported MTLDataType values (None/Struct/Matrix/Texture/BFloat) fail closed -> NONE (0). */
     CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(0u), NULLARC_AIR_NIR_FC_TYPE_NONE);
     CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(1u), NULLARC_AIR_NIR_FC_TYPE_NONE);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(2u), NULLARC_AIR_NIR_FC_TYPE_NONE);
     CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(7u), NULLARC_AIR_NIR_FC_TYPE_NONE);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(15u), NULLARC_AIR_NIR_FC_TYPE_NONE);
     CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(58u), NULLARC_AIR_NIR_FC_TYPE_NONE);
     CHECK_EQ_U32(nvmtl_air_nir_fc_type_from_mtl_datatype(121u), NULLARC_AIR_NIR_FC_TYPE_NONE);
 
@@ -1419,6 +1421,38 @@ static void test_phase15_fc_metal_marshaling(void)
     const uint8_t *null_pays[2] = { &bval, NULL };
     CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(indices, dtypes, sizes, null_pays, 2u, specs, 4u, &out_n, err, sizeof err),
                  NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+
+    /* Wave 18B: vector/half FC marshaling round-trips exact little-endian payloads. */
+    uint16_t hval = 0x3C00u; /* half 1.0 */
+    float f2val[2] = { 1.5f, -2.25f };
+    float f4val[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+    uint32_t v_idx[3] = { 4u, 5u, 6u };
+    uint32_t v_dt[3] = { 16u, 4u, 6u }; /* Half, Float2, Float4 */
+    uint32_t v_sz[3] = { 2u, 8u, 16u };
+    const uint8_t *v_pays[3] = { (const uint8_t *)&hval, (const uint8_t *)f2val, (const uint8_t *)f4val };
+    CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(v_idx, v_dt, v_sz, v_pays, 3u, specs, 4u, &out_n, err, sizeof err),
+                 NVMTL_AIR_NIR_OK);
+    CHECK_EQ_U32(out_n, 3u);
+    CHECK_EQ_U32(specs[0].data_type, NULLARC_AIR_NIR_FC_TYPE_HALF);
+    CHECK_EQ_U32(specs[1].data_type, NULLARC_AIR_NIR_FC_TYPE_FLOAT2);
+    CHECK_EQ_U32(specs[1].byte_size, 8u);
+    CHECK_EQ_U32(specs[2].data_type, NULLARC_AIR_NIR_FC_TYPE_FLOAT4);
+    CHECK_EQ_U32(specs[2].byte_size, 16u);
+    float f2back[2] = {0};
+    float f4back[4] = {0};
+    memcpy(f2back, specs[1].value, 8u);
+    memcpy(f4back, specs[2].value, 16u);
+    CHECK(f2back[0] == 1.5f && f2back[1] == -2.25f);
+    CHECK(f4back[0] == 0.25f && f4back[3] == 1.0f);
+
+    /* Struct/array/matrix MTLDataType values fail closed at marshaling. */
+    uint32_t unsup_dt[3] = { 1u, 2u, 7u };
+    for (size_t k = 0; k < 3u; k++) {
+        CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(indices, &unsup_dt[k], sizes, pays, 1u, specs, 4u,
+                                                    &out_n, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, "unsupported Metal MTLDataType (fail closed)") != NULL);
+    }
 }
 
 static void test_phase15_opt_in_unblocks_and_unsupported_stays_closed(void)
@@ -2412,6 +2446,275 @@ static void test_wave18a_fc_gate_audit(void)
     clear_env();
 }
 
+static int w18b_fc_cache_key(const nvmtl_air_nir_cache_id_t *base,
+                             const nullarc_air_nir_fc_spec_t *specs, uint32_t count,
+                             nvmtl_isa_cache_key_t *out_key)
+{
+    nvmtl_air_nir_cache_id_t id = *base;
+    id.fc_specs = specs;
+    id.fc_spec_count = count;
+    nvmtl_isa_entry_meta_t meta;
+    if (nvmtl_air_nir_cache_build_meta(&id, &meta) != NVMTL_ISA_OK)
+        return 0;
+    return nvmtl_isa_cache_compute_key(&meta, out_key) == NVMTL_ISA_OK;
+}
+
+static void test_wave18b_fc_gate_and_type_guard(void)
+{
+    /* Wave 18B (Item 272): FC gate matrix (exact "1" opt-in, FC=0 overrides PHASE15=1, default OFF). */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, NULL), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", NULL), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "0"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "true"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("0", "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "true"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("true", "1"), 1);
+
+    /* Unsupported FC types (double/struct/array/matrix/long2) fail closed pre-dlopen with deterministic
+     * diagnostics on both the compute and graphics paths. */
+    static const char fc_double_ll[] =
+        "@fc_d.MTL_FC_INIT_0_d = internal addrspace(2) externally_initialized constant double undef, section \"air.fc_initializer\", align 8\n"
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+        "!3 = !{ptr addrspace(2) @fc_d.MTL_FC_INIT_0_d, !\"double\", !\"d\", i32 0, i1 true}\n"
+        "!air.function_constants = !{!3}\n";
+    static const char fc_struct_ll[] =
+        "%struct.fcparams = type { float, i32 }\n"
+        "@fc_s.MTL_FC_INIT_0_s = internal addrspace(2) externally_initialized constant %struct.fcparams undef, section \"air.fc_initializer\", align 8\n"
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+        "!3 = !{ptr addrspace(2) @fc_s.MTL_FC_INIT_0_s, !\"struct.fcparams\", !\"s\", i32 0, i1 true}\n"
+        "!air.function_constants = !{!3}\n";
+    static const char fc_array_ll[] =
+        "@fc_a.MTL_FC_INIT_0_a = internal addrspace(2) externally_initialized constant [4 x float] undef, section \"air.fc_initializer\", align 16\n"
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+        "!3 = !{ptr addrspace(2) @fc_a.MTL_FC_INIT_0_a, !\"float[4]\", !\"a\", i32 0, i1 true}\n"
+        "!air.function_constants = !{!3}\n";
+    static const char fc_matrix_ll[] =
+        "@fc_m.MTL_FC_INIT_0_m = internal addrspace(2) externally_initialized constant [4 x float] undef, section \"air.fc_initializer\", align 16\n"
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+        "!3 = !{ptr addrspace(2) @fc_m.MTL_FC_INIT_0_m, !\"float2x2\", !\"m\", i32 0, i1 true}\n"
+        "!air.function_constants = !{!3}\n";
+    static const char fc_longvec_ll[] =
+        "@fc_l.MTL_FC_INIT_0_l = internal addrspace(2) externally_initialized constant [2 x i64] undef, section \"air.fc_initializer\", align 16\n"
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+        "!3 = !{ptr addrspace(2) @fc_l.MTL_FC_INIT_0_l, !\"long2\", !\"l\", i32 0, i1 true}\n"
+        "!air.function_constants = !{!3}\n";
+    static const char fc_missing_node_ll[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+        "!air.function_constants = !{!9}\n";
+    /* Every supported scalar/vector FC type name must pass the pre-dlopen type guard. */
+    static const char fc_supported_ll[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+        "!3 = !{ptr addrspace(2) @a, !\"bool\", !\"a\", i32 0, i1 true}\n"
+        "!4 = !{ptr addrspace(2) @b, !\"bool4\", !\"b\", i32 1, i1 true}\n"
+        "!5 = !{ptr addrspace(2) @c, !\"boolean\", !\"c\", i32 2, i1 true}\n"
+        "!6 = !{ptr addrspace(2) @d, !\"char3\", !\"d\", i32 3, i1 true}\n"
+        "!7 = !{ptr addrspace(2) @e, !\"uchar4\", !\"e\", i32 4, i1 true}\n"
+        "!8 = !{ptr addrspace(2) @g, !\"short2\", !\"g\", i32 5, i1 true}\n"
+        "!9 = !{ptr addrspace(2) @h, !\"ushort3\", !\"h\", i32 6, i1 true}\n"
+        "!10 = !{ptr addrspace(2) @i, !\"int4\", !\"i\", i32 7, i1 true}\n"
+        "!11 = !{ptr addrspace(2) @j, !\"uint2\", !\"j\", i32 8, i1 true}\n"
+        "!12 = !{ptr addrspace(2) @k, !\"half4\", !\"k\", i32 9, i1 true}\n"
+        "!13 = !{ptr addrspace(2) @l, !\"float3\", !\"l\", i32 10, i1 true}\n"
+        "!14 = !{ptr addrspace(2) @m, !\"long\", !\"m\", i32 11, i1 true}\n"
+        "!15 = !{ptr addrspace(2) @n, !\"ulong\", !\"n\", i32 12, i1 true}\n"
+        "!air.function_constants = !{!3, !4, !5, !6, !7, !8, !9, !10, !11, !12, !13, !14, !15}\n";
+
+    const struct { const char *ll; const char *type; } bad[] = {
+        { fc_double_ll, "double" },
+        { fc_struct_ll, "struct.fcparams" },
+        { fc_array_ll, "float[4]" },
+        { fc_matrix_ll, "float2x2" },
+        { fc_longvec_ll, "long2" },
+    };
+    nvmtl_air_nir_opts opts = make_opts(16, 16, 1);
+    nvmtl_air_nir_graphics_opts gopts;
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    gopts.wave_size = 32u;
+    nvmtl_air_nir_compiled c;
+    nullarc_air_nir_graphics_result_t gr;
+    nvmtl_air_nir_telemetry t;
+    char err[256];
+
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char want[200];
+        snprintf(want, sizeof want,
+                 "AIR function constant type '%s' is not supported at runtime (fail closed)", bad[i].type);
+
+        clear_env();
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env("native", "nir", "/nonexistent/nullarc-w18b-fc.dylib");
+        setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(bad[i].ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, want) != NULL);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.unsupported_fallbacks, 1u);
+        CHECK_EQ_U64(t.dlopen_failures, 0u);
+        CHECK_EQ_U64(t.compile_failures, 0u);
+
+        clear_env();
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env(NULL, NULL, "/nonexistent/nullarc-w18b-fc.dylib");
+        setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+        setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+        memset(&gr, 0, sizeof gr);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(bad[i].ll, &gopts, &gr, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK_EQ_U32(gr.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+        CHECK(strstr(gr.diagnostic, want) != NULL);
+        nvmtl_air_nir_graphics_result_free(&gr);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 1u);
+        CHECK_EQ_U64(t.dlopen_ok, 0u);
+        CHECK_EQ_U64(t.graphics_compile_failures, 0u);
+    }
+
+    /* PHASE15=1 + FC=0 keeps the default fail-closed FC refusal (type guard is never reached). */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-w18b-fc.dylib");
+    setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_double_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "AIR function constants are not supported at runtime (fail closed)") != NULL);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.dlopen_ok, 0u);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 1u);
+
+    /* Supported scalar/vector FC types pass the pre-dlopen type guard and reach the missing dylib. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-w18b-fc.dylib");
+    setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_supported_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    set_env(NULL, NULL, "/nonexistent/nullarc-w18b-fc.dylib");
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    memset(&gr, 0, sizeof gr);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc_supported_ll, &gopts, &gr, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(gr.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+    nvmtl_air_nir_graphics_result_free(&gr);
+
+    /* Missing metadata node reference fails closed with a deterministic diagnostic. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-w18b-fc.dylib");
+    setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc_missing_node_ll, &opts, &c, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "AIR function constant metadata node !9 is missing (fail closed)") != NULL);
+
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+}
+
+static void test_wave18b_fc_cache_key_distinctness(void)
+{
+    /* Wave 18B (Item 272): airc_spec_digest distinctness across FC values, types, index sets and ordering. */
+    static const char ll[] =
+        "!air.fragment = !{!0}\n!0 = !{ptr @ps, !1, !2}\n!1 = !{}\n!2 = !{}\n";
+    uint8_t fp[32];
+    memset(fp, 0x3C, sizeof fp);
+    nvmtl_air_nir_cache_id_t base;
+    memset(&base, 0, sizeof base);
+    base.ll = ll;
+    base.ll_len = strlen(ll);
+    base.abi_version = NVMTL_ISA_ABI_GRAPHICS_V2;
+    base.stage = NVMTL_ISA_STAGE_PS;
+    base.wave_size = 32u;
+    base.ext_flags = NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC;
+    base.dylib_fingerprint = fp;
+
+    nullarc_air_nir_fc_spec_t a[3], b[3], c[3];
+    memset(a, 0, sizeof a);
+    float fv = 1.0f;
+    a[0].index = 0u;
+    a[0].data_type = NULLARC_AIR_NIR_FC_TYPE_FLOAT;
+    a[0].byte_size = 4u;
+    memcpy(a[0].value, &fv, 4u);
+    a[1].index = 1u;
+    a[1].data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32;
+    a[1].byte_size = 4u;
+    a[1].value[0] = 7u;
+    a[2].index = 2u;
+    a[2].data_type = NULLARC_AIR_NIR_FC_TYPE_BOOL;
+    a[2].byte_size = 1u;
+    a[2].value[0] = 1u;
+
+    nvmtl_isa_cache_key_t k0, k1;
+    CHECK(w18b_fc_cache_key(&base, a, 2u, &k0));
+
+    /* Different FC value -> distinct key. */
+    memcpy(b, a, sizeof a);
+    float fv2 = 2.0f;
+    memcpy(b[0].value, &fv2, 4u);
+    CHECK(w18b_fc_cache_key(&base, b, 2u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) != 0);
+
+    /* Different FC type with identical raw bytes -> distinct key. */
+    memcpy(b, a, sizeof a);
+    b[0].data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32;
+    CHECK(w18b_fc_cache_key(&base, b, 2u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) != 0);
+
+    /* Different byte_size -> distinct key. */
+    memcpy(b, a, sizeof a);
+    b[1].byte_size = 8u;
+    CHECK(w18b_fc_cache_key(&base, b, 2u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) != 0);
+
+    /* Different index set ({0,1} vs {0,2}) -> distinct key. */
+    memcpy(b, a, sizeof a);
+    b[1] = a[2];
+    CHECK(w18b_fc_cache_key(&base, b, 2u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) != 0);
+
+    /* Different FC count ({0,1} vs {0,1,2}) -> distinct key. */
+    CHECK(w18b_fc_cache_key(&base, a, 3u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) != 0);
+
+    /* No FC specs vs FC specs -> distinct key (same ext flags). */
+    CHECK(w18b_fc_cache_key(&base, NULL, 0u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) != 0);
+
+    /* Identical specs in different input orders -> identical key (canonical sorted digest). */
+    c[0] = a[1];
+    c[1] = a[0];
+    CHECK(w18b_fc_cache_key(&base, c, 2u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) == 0);
+    c[0] = a[2];
+    c[1] = a[0];
+    c[2] = a[1];
+    nvmtl_isa_cache_key_t k3a, k3b;
+    CHECK(w18b_fc_cache_key(&base, a, 3u, &k3a));
+    CHECK(w18b_fc_cache_key(&base, c, 3u, &k3b));
+    CHECK(memcmp(k3a.bytes, k3b.bytes, sizeof k3a.bytes) == 0);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -2447,6 +2750,8 @@ static int unit_main(void)
     test_phase18_graphics_texture_guard_relaxation();
     test_phase18_base_instance_layout_contract();
     test_wave18a_fc_gate_audit();
+    test_wave18b_fc_gate_and_type_guard();
+    test_wave18b_fc_cache_key_distinctness();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
@@ -2480,9 +2785,109 @@ static const char *layout_name(uint32_t abi)
     return abi == NULLARC_AIR_NIR_LAYOUT_ARG_TABLE ? "arg-table" : "direct";
 }
 
+/* Convert a float to IEEE binary16 (round-to-nearest, ties up) for --fc-metal Half test encodings. */
+static uint16_t fc_test_f32_to_f16(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4u);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t exp_raw = (u >> 23) & 0xFFu;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp_raw == 0xFFu)
+        return (uint16_t)(sign | (mant ? 0x7E00u : 0x7C00u));
+    const int exp = (int)exp_raw - 127 + 15;
+    if (exp <= 0) {
+        if (exp < -10)
+            return (uint16_t)sign;
+        mant |= 0x800000u;
+        const uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t half = mant >> shift;
+        if ((mant >> (shift - 1u)) & 1u)
+            half++;
+        return (uint16_t)(sign | half);
+    }
+    if (exp >= 31)
+        return (uint16_t)(sign | 0x7C00u);
+    uint32_t half = ((uint32_t)exp << 10) | (mant >> 13);
+    if (mant & 0x1000u)
+        half++;
+    return (uint16_t)(sign | half);
+}
+
+/* Fill a little-endian FC payload for an MTLDataType. Vector components are separated by '/'.
+ * Unknown MTLDataType values keep the legacy 4-byte payload so the marshal layer refuses them fail-closed. */
+static int fc_test_fill_metal_payload(uint32_t dt, const char *vstr, uint8_t *buf, size_t buf_cap,
+                                      uint32_t *out_size, char *err, size_t err_len)
+{
+    enum { K_BOOL, K_S8, K_U8, K_S16, K_U16, K_S32, K_U32, K_F16, K_F32, K_S64, K_U64, K_RAW } kind = K_RAW;
+    uint32_t comps = 1u, elem = 4u;
+    switch (dt) {
+    case 53u: case 54u: case 55u: case 56u: kind = K_BOOL; elem = 1u; comps = dt - 53u + 1u; break;
+    case 45u: case 46u: case 47u: case 48u: kind = K_S8;   elem = 1u; comps = dt - 45u + 1u; break;
+    case 49u: case 50u: case 51u: case 52u: kind = K_U8;   elem = 1u; comps = dt - 49u + 1u; break;
+    case 37u: case 38u: case 39u: case 40u: kind = K_S16;  elem = 2u; comps = dt - 37u + 1u; break;
+    case 41u: case 42u: case 43u: case 44u: kind = K_U16;  elem = 2u; comps = dt - 41u + 1u; break;
+    case 29u: case 30u: case 31u: case 32u: kind = K_S32;  elem = 4u; comps = dt - 29u + 1u; break;
+    case 33u: case 34u: case 35u: case 36u: kind = K_U32;  elem = 4u; comps = dt - 33u + 1u; break;
+    case 16u: case 17u: case 18u: case 19u: kind = K_F16;  elem = 2u; comps = dt - 16u + 1u; break;
+    case 3u:  case 4u:  case 5u:  case 6u:  kind = K_F32;  elem = 4u; comps = dt - 3u + 1u;  break;
+    case 81u: kind = K_S64; elem = 8u; break;
+    case 85u: kind = K_U64; elem = 8u; break;
+    default: {
+        uint32_t u32 = (uint32_t)strtoul(vstr, NULL, 0);
+        if (buf_cap < 4u) {
+            snprintf(err, err_len, "FC payload buffer too small");
+            return -1;
+        }
+        memcpy(buf, &u32, 4u);
+        *out_size = 4u;
+        return 0;
+    }
+    }
+    const uint32_t total = comps * elem;
+    if (total > buf_cap) {
+        snprintf(err, err_len, "FC payload buffer too small");
+        return -1;
+    }
+    memset(buf, 0, total);
+    const char *p = vstr;
+    for (uint32_t c = 0; c < comps; c++) {
+        while (*p == ' ')
+            p++;
+        const char *slash = strchr(p, '/');
+        if ((c + 1u < comps) != (slash != NULL) || (c + 1u == comps && slash && slash[1] != 0)) {
+            snprintf(err, err_len, "expected %u component(s) separated by '/'", comps);
+            return -1;
+        }
+        const size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        char tok[96];
+        if (n == 0 || n >= sizeof tok) {
+            snprintf(err, err_len, "malformed --fc-metal component");
+            return -1;
+        }
+        memcpy(tok, p, n);
+        tok[n] = 0;
+        uint8_t *dst = buf + c * elem;
+        switch (kind) {
+        case K_BOOL: dst[0] = (strcmp(tok, "true") == 0 || strtol(tok, NULL, 0) != 0) ? 1u : 0u; break;
+        case K_S8: case K_U8: dst[0] = (uint8_t)strtol(tok, NULL, 0); break;
+        case K_S16: case K_U16: { uint16_t u16 = (uint16_t)strtol(tok, NULL, 0); memcpy(dst, &u16, 2u); break; }
+        case K_S32: case K_U32: { uint32_t u32 = (uint32_t)strtoul(tok, NULL, 0); memcpy(dst, &u32, 4u); break; }
+        case K_S64: case K_U64: { uint64_t u64 = (uint64_t)strtoull(tok, NULL, 0); memcpy(dst, &u64, 8u); break; }
+        case K_F16: { uint16_t h = fc_test_f32_to_f16(strtof(tok, NULL)); memcpy(dst, &h, 2u); break; }
+        case K_F32: { float fv = strtof(tok, NULL); memcpy(dst, &fv, 4u); break; }
+        default: break;
+        }
+        p = slash ? slash + 1 : p + n;
+    }
+    *out_size = total;
+    return 0;
+}
+
 /* Parse `--fc-metal=<idx>:<mtl_dtype>:<val>[,...]` and marshal through nvmtl_air_nir_fc_marshal_metal().
- * Supported scalar test encodings: 53 (Bool), 3 (Float), 29 (Int), 33 (UInt), 45 (Char), 49 (UChar),
- * 37 (Short), 41 (UShort), 81 (Long), 85 (ULong), or any unknown dtype to test fail-closed refusal. */
+ * Supported encodings: Bool 53 (+2/3/4), Char/UChar 45/49 (+2/3/4), Short/UShort 37/41 (+2/3/4),
+ * Int/UInt 29/33 (+2/3/4), Half 16 (+2/3/4), Float 3 (+2/3/4), Long/ULong 81/85, vector components
+ * separated by '/', or any unknown dtype to test fail-closed refusal. */
 static int parse_fc_metal_arg(const char *arg, nullarc_air_nir_fc_spec_t *out_specs, uint32_t max_specs,
                               uint32_t *out_count, char *err, size_t err_len)
 {
@@ -2503,7 +2908,7 @@ static int parse_fc_metal_arg(const char *arg, nullarc_air_nir_fc_spec_t *out_sp
             return NVMTL_AIR_NIR_ERR_ARG;
         }
         const char *comma = strchr(p, ',');
-        char seg[128];
+        char seg[160];
         size_t slen = comma ? (size_t)(comma - p) : strlen(p);
         if (slen == 0 || slen >= sizeof seg) {
             snprintf(err, err_len, "malformed --fc-metal entry");
@@ -2523,36 +2928,9 @@ static int parse_fc_metal_arg(const char *arg, nullarc_air_nir_fc_spec_t *out_sp
         const uint32_t idx = (uint32_t)strtoul(seg, NULL, 10);
         const uint32_t dt = (uint32_t)strtoul(c1 + 1, NULL, 10);
         const char *vstr = c2 + 1;
-        memset(storage[n], 0, sizeof storage[n]);
         uint32_t sz = 4u;
-        if (dt == 53u) {
-            uint8_t b = (strcmp(vstr, "true") == 0 || strtol(vstr, NULL, 0) != 0) ? 1u : 0u;
-            storage[n][0] = b;
-            sz = 1u;
-        } else if (dt == 45u || dt == 49u) {
-            storage[n][0] = (uint8_t)strtol(vstr, NULL, 0);
-            sz = 1u;
-        } else if (dt == 37u || dt == 41u) {
-            uint16_t u16 = (uint16_t)strtol(vstr, NULL, 0);
-            memcpy(storage[n], &u16, 2u);
-            sz = 2u;
-        } else if (dt == 3u) {
-            float fv = strtof(vstr, NULL);
-            memcpy(storage[n], &fv, 4u);
-            sz = 4u;
-        } else if (dt == 29u || dt == 33u) {
-            uint32_t u32 = (uint32_t)strtoul(vstr, NULL, 0);
-            memcpy(storage[n], &u32, 4u);
-            sz = 4u;
-        } else if (dt == 81u || dt == 85u) {
-            uint64_t u64 = (uint64_t)strtoull(vstr, NULL, 0);
-            memcpy(storage[n], &u64, 8u);
-            sz = 8u;
-        } else {
-            uint32_t u32 = (uint32_t)strtoul(vstr, NULL, 0);
-            memcpy(storage[n], &u32, 4u);
-            sz = 4u;
-        }
+        if (fc_test_fill_metal_payload(dt, vstr, storage[n], sizeof storage[n], &sz, err, err_len) != 0)
+            return NVMTL_AIR_NIR_ERR_ARG;
         indices[n] = idx;
         dtypes[n] = dt;
         sizes[n] = sz;

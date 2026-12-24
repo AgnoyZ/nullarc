@@ -3030,7 +3030,7 @@ test-wave18a-tiled-depth-tex: $(TEST_BIN_DIR)/test_wave18a_tiled_depth_tex
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18a_tiled_depth_tex
 	@echo "test-wave18a-tiled-depth-tex: OK (GFX11 SW_64KB_Z_X tiled-depth T# encoder + G1 fail-closed seam, 0 GPU submissions)"
 
-test-wave18a: test-wave18a-tiled-depth-tex test-native-render-g2 test-native-render-g2-runtime test-native-render-g1-runtime
+test-wave18a: test-wave18a-tiled-depth-tex test-native-render-g2 test-native-render-g2-runtime test-native-render-g1-runtime $(TEST_BIN_DIR)/test_wave16_nm2_g2_core
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave16_nm2_g2_core
 	python3 -B tests/test_wave10_air_nir_multibuf_fc.py
 	python3 -B tests/test_stage3_phase18_graphics.py
@@ -3038,6 +3038,63 @@ test-wave18a: test-wave18a-tiled-depth-tex test-native-render-g2 test-native-ren
 
 check-wave18a: test-wave18a test-native-render-g1-plan
 	@echo "check-wave18a: OK (Wave 18A cross-track integration + full offline suites; strictly offline)"
+
+# ---- Wave 18B integration (Item 272): clear-prefix closure, SceneKit breadth, FC hardening & cross-track seams ----
+# Offline cross-track harness linking the combined Track A/B/C runtime + multipass + G2 emitter path.
+$(TEST_BIN_DIR)/test_wave18b_integration_cross_track: tests/test_wave18b_integration_cross_track.c \
+        src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
+        src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_multipass.c \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c -lm -o $@
+
+.PHONY: test-wave18b-multipass test-wave18b-scenekit test-wave18b-fc test-wave18b-integration test-wave18b check-wave18b
+test-wave18b-multipass:
+	python3 -B tests/test_wave18b_multipass_clear.py
+	@echo "test-wave18b-multipass: OK (W18B-NM1 G0 clear-prefix closure, per-draw Set-0 table VA & MP refusal log contracts; strictly offline)"
+
+test-wave18b-scenekit:
+	python3 -B tests/test_wave18b_scenekit_contract.py
+	@echo "test-wave18b-scenekit: OK (W18B-NM2 sparse buffer remap, per-draw texture tables & refusal diagnostics contracts; strictly offline)"
+
+test-wave18b-fc: $(TEST_BIN_DIR)/test_air_nir_loader
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_air_nir_loader
+	python3 -B tests/test_wave18b_fc_hardening.py
+	@echo "test-wave18b-fc: OK (W18B-NM3 FC graduation hardening, G1/G2 gate parity & offline FC matrix; strictly offline)"
+
+test-wave18b-integration: $(TEST_BIN_DIR)/test_wave18b_integration_cross_track
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18b_integration_cross_track
+	python3 -B tests/test_wave18b_integration_cross_track.py
+	@echo "test-wave18b-integration: OK (combined runtime+multipass+G2 clear-prefix, per-draw Set-0 table VA, pipeline switch, mp-refuse attribution & FC parity; strictly offline)"
+
+test-wave18b: test-wave18b-multipass test-wave18b-scenekit test-wave18b-fc test-wave18b-integration
+	@echo "test-wave18b: OK (all Wave 18B track + cross-track offline suites; strictly offline)"
+
+check-wave18b: test-wave18b-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3
+	@echo "check-wave18b: OK (Wave 18B cross-track integration + full offline suites; strictly offline)"
 
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e

@@ -430,6 +430,45 @@ class Phase18ContractTests(unittest.TestCase):
             self.assertIn(needle, fe, needle)
         self.assertIn("fc_by_global_or_alias(p, name)", fe)
 
+    def test_wave18b_fc_matrix_contract(self):
+        """Wave 18B (Item 272): offline FC matrix fixtures (scalar/vector types across VS+PS, multi-FC,
+        is_function_constant_defined, compute stage, unsupported double/struct/array/matrix) plus loader
+        fail-closed type guard and G1/G2 gate parity."""
+        lc = read(LOADER_C)
+        g1 = read(ROOT / "src" / "nmplugin" / "nvmtl_native_render_g1_runtime.c")
+        ltc = read(LOADER_TEST_C)
+        for needle in (
+            "air_fc_type_name_supported",
+            "air_fc_metadata_types_supported",
+            "AIR function constant type '%.*s' is not supported at runtime (fail closed)",
+            "AIR function constant metadata node %.*s is missing (fail closed)",
+        ):
+            self.assertIn(needle, lc, needle)
+        self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", g1)
+        for needle in ("test_wave18b_fc_gate_and_type_guard", "test_wave18b_fc_cache_key_distinctness"):
+            self.assertIn(needle, ltc, needle)
+        expected = {
+            "phase18_gfx_vs_fc_types.ll": ["bool", "int", "uint", "float", "half", "float2", "float4"],
+            "phase18_gfx_ps_fc_types.ll": ["bool", "int", "uint", "float", "half", "float2", "float4"],
+            "phase18_gfx_ps_fc_multi.ll": ["bool", "float", "int", "float4"],
+            "phase18_gfx_ps_fc_defined.ll": ["air.is_function_constant_defined", "i1 true", "i1 false"],
+            "phase18_compute_fc_types.ll": ["!air.kernel", "bool", "int", "uint", "float", "half", "float2", "float4"],
+            "phase18_fc_unsupported_double.ll": ['!"double"'],
+            "phase18_fc_unsupported_struct.ll": ['!"struct.fcparams"'],
+            "phase18_fc_unsupported_array.ll": ['!"float[4]"'],
+            "phase18_fc_unsupported_matrix.ll": ['!"float2x2"'],
+            "phase18_compute_fc_unsupported_double.ll": ['!"double"', "!air.kernel"],
+        }
+        for name, tokens in expected.items():
+            p = FIXTURES / name
+            self.assertTrue(p.is_file(), f"missing FC matrix fixture {name}")
+            txt = read(p)
+            self.assertIn("SPDX-License-Identifier: MIT", txt, name)
+            self.assertIn('target triple = "air64-apple-macosx15.0.0"', txt, name)
+            self.assertIn("!air.function_constants", txt, name)
+            for tok in tokens:
+                self.assertIn(tok, txt, f"{name} missing {tok!r}")
+
     def test_loader_unit_suite(self):
         lb = ensure_loader_bin()
         r = run([str(lb)], env=clean_env())

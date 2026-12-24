@@ -114,6 +114,17 @@ int nvmtl_air_nir_gfx_layout_validate(const nullarc_air_nir_graphics_result_t *r
                                       nvmtl_air_nir_gfx_layout_info *info,
                                       char *err, size_t err_len);
 
+/* Wave 18B (Item 272): validate a sparse Metal [[buffer(N)]] binding map against the compact G2 BDA slot
+ * contract. `buffer_binding[0..n_buffers-1]` carries the Metal binding index for each dense compiler buffer
+ * slot (0..n_buffers-1). Valid iff n_buffers <= NVMTL_AIR_NIR_GFX_MAX_BUFFERS (8), every Metal index is in
+ * 0..30 (NULLARC_AIR_NIR_MAX_BUFFERS-1) and unique. On success writes compact_slot[b] = b (the compact G2
+ * BDA slot for dense compiler slot b) when compact_slot is non-NULL. Returns 0 valid, -1 fail-closed with a
+ * single-line diagnostic in err. */
+int nvmtl_air_nir_gfx_layout_validate_sparse_buffers(const uint32_t *buffer_binding,
+                                                     uint32_t n_buffers,
+                                                     uint32_t *compact_slot,
+                                                     char *err, size_t err_len);
+
 /* Pure PM4 stream check for invariant 4 (split PWS flush + 64-bit EOP fence): a standalone PWS RELEASE_MEM,
  * followed by a PWS ACQUIRE_MEM, followed by a separate non-PWS DATA_SEL=64BIT fence RELEASE_MEM. Returns 0
  * valid, -1 invalid with a single-line diagnostic. */

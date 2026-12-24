@@ -901,7 +901,19 @@ typedef struct {
 
     /* Wave 10 W10-NM1: per-draw PS texture-table flag (Set-0 BDA placed after PS buffer BDAs). */
     int                     ps_uses_textures;
+
+    /* Wave 18B W18B-NM1 (Item 272): per-draw PS Set-0 descriptor table VA override.
+     * Zero-initialized defaults preserve pass-level behavior for all existing callers:
+     *   ps_desc_table_va == 0    => inherit pass->set0_table_va.
+     *   ps_desc_table_va != 0    => 64B-aligned high-window per-draw PS Set-0 table VA.
+     *   ps_desc_table_dirty == 1 => force a SET_SH_REG re-emit of the PS descriptor-table
+     *                               SGPR pair (SPI_SHADER_USER_DATA_PS_0 + off) before this draw. */
+    uint64_t                ps_desc_table_va;
+    uint32_t                ps_desc_table_dirty;
 } nvmtl_g2_draw_t;
+
+/* Wave 18B W18B-NM1 (Item 272): shared interface contract marker for per-draw PS Set-0 tables. */
+#define NVMTL_G2_DRAW_HAS_PS_DESC_TABLE 1
 
 typedef struct {
     /* Attachments */
@@ -1111,15 +1123,21 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
  * Splits the concatenated G2 pass IB at each PKT3_CONTEXT_CONTROL pass preamble and re-validates
  * every pass segment through nvmtl_g2_validate_ib_ex() (1x-only CB_COLORi_ATTRIB.NUM_FRAGMENTS==0 /
  * PA_SC_AA_CONFIG != 4x invariant on every pass, VRS/sample-loc reset, split PWS/fence RELEASE_MEM).
- * Requires every pass to begin with PKT3_CONTEXT_CONTROL at offset 0 of its own segment (a color-clear
- * prefix before a pass preamble is not a valid multi-pass pass), an inter-pass barrier (PWS ACQUIRE_MEM
- * with GLV/GL1/GL2 invalidation + DB_DEPTH_CONTROL=0 cold reset after the pass's last draw) before each
- * consecutive pass, exactly `expected_passes` passes, and the single separate 64-bit EOP fence (if
- * expect_fence) only at the CB tail after the final draw. Returns NVMTL_G2_OK valid, NVMTL_G2_ERR_VALIDATE
- * invalid with info_out->error_reason populated. */
+ * Wave 18B W18B-NM1 (Item 272): each G2 pass segment may be preceded by 0..NVMTL_G2_MAX_CLEAR_PREFIXES_PER_PASS
+ * G0 color-clear prefix segments (MTLLoadActionClear on MRT0..3); each clear-prefix segment is validated
+ * strictly with nvmtl_pm4_gfx11_render_validate_ib() and only G2 pass segments count against
+ * expected_passes. Every pass segment must begin with PKT3_CONTEXT_CONTROL at offset 0 of its own
+ * segment, an inter-pass barrier (PWS ACQUIRE_MEM with GLV/GL1/GL2 invalidation + DB_DEPTH_CONTROL=0
+ * cold reset after the pass's last draw) must precede each consecutive pass, exactly `expected_passes`
+ * G2 passes must be present, and the single separate 64-bit EOP fence (if expect_fence) only at the CB
+ * tail after the final draw. Returns NVMTL_G2_OK valid, NVMTL_G2_ERR_VALIDATE invalid with
+ * info_out->error_reason populated. */
 #define NVMTL_G2_MAX_MULTIPASS_PASSES 16u
+/* Wave 18B W18B-NM1 (Item 272): maximum G0 color-clear prefix segments preceding one G2 pass (MRT0..3). */
+#define NVMTL_G2_MAX_CLEAR_PREFIXES_PER_PASS 4u
 typedef struct {
     uint32_t    pass_count;
+    uint32_t    clear_prefix_count;    /* G0 color-clear prefix segments validated before G2 passes */
     uint32_t    draw_count;
     uint32_t    interpass_barrier_count;
     uint32_t    eop_fence_count;
