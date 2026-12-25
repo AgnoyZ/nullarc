@@ -1161,7 +1161,14 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_shadow.map) {
         if (r.location >= _b.size) return;
         NSUInteger n = MIN(r.length, _b.size - r.location);
-        if (n) nvmtl_managed_mark(self, r.location, r.location + n);
+        if (n) {
+            nvmtl_managed_mark(self, r.location, r.location + n);
+            /* Item 287: the Managed shadow changed; the VMID-B snapshot mirror is stale and
+             * must be refreshed only by the ordered commit-time exclusive snapshot. No bind-time
+             * or didModifyRange-time copy into B is ever performed here. */
+            if (_nativeBuf && nvmtl_vk_native_buf_is_g2_managed(_nativeBuf))
+                nvmtl_vk_native_buf_g2_managed_shadow_modified(_nativeBuf);
+        }
         return;
     }
     if (_nativeBuf) nvmtl_vk_native_buf_touch(_nativeBuf);
@@ -4213,6 +4220,12 @@ static void nvmtl_g2_capture_bind_buffer(NVMTLCommandBuffer *cb,
      * slot even when the mirror is absent so G2 refuses compute-P3-only private backings. */
     const int is_priv = (nb->_storage == MTLStorageModePrivate) ? 1 : 0;
     void *pm = is_priv ? nvmtl_vk_native_buf_g2_private_mirror(nb->_nativeBuf) : NULL;
+    /* Item 287: a Managed binding is G2-admissible only through the ordered shadow snapshot mirror
+     * (selected by the default-OFF exact-"1" gate). Mark the slot when the gate is active even if
+     * allocation failed so validation refuses with the managed-mirror diagnostic. No copy here. */
+    const int is_managed = (nb->_storage == MTLStorageModeManaged &&
+                            nvmtl_vk_native_render_g2_managed_buf_optin_process()) ? 1 : 0;
+    void *mm = is_managed ? nvmtl_vk_native_buf_g2_managed_mirror(nb->_nativeBuf) : NULL;
     if (is_fragment)
         nvmtl_g2_runtime_capture_set_fragment_buffer(cap, slot, va_b, va_a, nb->_nativeBuf,
                                                      (uint64_t)nb->_b.size, off);
@@ -4220,6 +4233,7 @@ static void nvmtl_g2_capture_bind_buffer(NVMTLCommandBuffer *cb,
         nvmtl_g2_runtime_capture_set_vertex_buffer(cap, slot, va_b, va_a, nb->_nativeBuf,
                                                    (uint64_t)nb->_b.size, off, stride);
     if (is_priv) nvmtl_g2_runtime_capture_mark_private_mirror(cap, is_fragment, slot, pm);
+    if (is_managed) nvmtl_g2_runtime_capture_mark_managed_mirror(cap, is_fragment, slot, mm);
 }
 
 /* Current dynamic vertex stride for a buffer slot (0 = unset/static). */
@@ -5795,6 +5809,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         g2dd.ibo_is_private = (b->_storage == MTLStorageModePrivate) ? 1 : 0;
         g2dd.ibo_private_mirror = g2dd.ibo_is_private
             ? nvmtl_vk_native_buf_g2_private_mirror(b->_nativeBuf) : NULL;
+        g2dd.ibo_is_managed = (b->_storage == MTLStorageModeManaged &&
+                               nvmtl_vk_native_render_g2_managed_buf_optin_process()) ? 1 : 0;
+        g2dd.ibo_managed_mirror = g2dd.ibo_is_managed
+            ? nvmtl_vk_native_buf_g2_managed_mirror(b->_nativeBuf) : NULL;
         nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
     }
 }
