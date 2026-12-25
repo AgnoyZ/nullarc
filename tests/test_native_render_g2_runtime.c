@@ -11067,6 +11067,405 @@ static void test_item293_unused_texture_commit_liveness(void)
     }
 }
 
+/* ---- Wave 19 / Item 294: capture-only bounded NVMTL_RENDER_G2_LOG VS/PS buffer-binding diagnostic ------------ */
+
+typedef struct {
+    int count;
+    char buf[16384];
+    char last[512];
+} item294_log_capture;
+
+static void item294_log_cb(const char *msg, void *ctx)
+{
+    item294_log_capture *lc = (item294_log_capture *)ctx;
+    if (!lc || !msg) return;
+    lc->count++;
+    snprintf(lc->last, sizeof lc->last, "%s", msg);
+    const size_t used = strlen(lc->buf);
+    const size_t room = sizeof lc->buf - used - 1u;
+    if (room > 0u) snprintf(lc->buf + used, room + 1u, "%s\n", msg);
+}
+
+static const char kItem294VsAir[] =
+    "!air.vertex = !{!0}\n"
+    "!0 = !{ptr @vs, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!4, !5}\n"
+    "!3 = !{!\"air.position\"}\n"
+    "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"a\"}\n"
+    "!5 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"b\", !\"air.arg_unused\"}\n";
+
+static const char kItem294PsAir[] =
+    "!air.fragment = !{!0}\n"
+    "!0 = !{ptr @ps, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!4, !5, !6}\n"
+    "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+    "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"p\"}\n"
+    "!5 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 3, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"q\"}\n"
+    "!6 = !{i32 2, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"r\", !\"air.arg_unused\"}\n";
+
+static const char kItem294VsAirNoArgs[] =
+    "!air.vertex = !{!0}\n"
+    "!0 = !{ptr @vs, !1}\n"
+    "!1 = !{!2}\n"
+    "!2 = !{!\"air.position\"}\n";
+
+static const char kItem294PsAirMalformed[] =
+    "!air.fragment = !{!0}\n"
+    "!0 = !{ptr @ps, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!4, !5}\n"
+    "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+    "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\"}\n"
+    "!5 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\"}\n";
+
+static const char kItem294VsAirAmbiguousUnused[] =
+    "!air.vertex = !{!0}\n"
+    "!0 = !{ptr @vs, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!4}\n"
+    "!3 = !{!\"air.position\"}\n"
+    "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.arg_unused\", !\"air.arg_unused\"}\n";
+
+static void test_item294_binding_capture_diag(void)
+{
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    item294_log_capture lc;
+    int ret = 0;
+
+    /* 1. Live, unused, undeclared and missing declared slots with exact bounded fields; default-OFF gate;
+     *    no raw GPU VA/pointer/object identity; read-only (no latch/native acquisition/compile/submit change). */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAir;
+        o.ps_air_text = kItem294PsAir;
+        rig_begin(&r, &o);
+        void *nb_priv = (void *)(uintptr_t)0x77777781u;
+        void *nb_extra = (void *)(uintptr_t)0x77777782u;
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 4096ull, 16ull, 16u);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, T_VBO_VA + 0x1000ull, T_VBO_VA_A + 0x1000ull,
+                                                   nb_priv, 262144ull, 256ull, 16u);
+        nvmtl_g2_runtime_capture_mark_private_mirror(r.cap, 0, 1u, NULL);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 0u, T_FBO_VA, T_FBO_VA_A,
+                                                     T_NATIVE_FB, 512ull, 32ull);
+        nvmtl_g2_runtime_capture_mark_managed_mirror(r.cap, 1, 0u, NULL);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 7u, T_FBO_VA + 0x1000ull, T_FBO_VA_A + 0x1000ull,
+                                                     nb_extra, 4096ull, 0ull);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        const uint64_t mask0 = nvmtl_g2_runtime_capture_ineligible_mask(r.cap);
+        const uint32_t nb0 = nvmtl_g2_runtime_capture_native_buf_count(r.cap);
+        const int has_draws0 = nvmtl_g2_runtime_capture_has_draws(r.cap);
+
+        unsetenv(NVMTL_G2_ENV_LOG);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        CHECK(ret == 0 && lc.count == 0,
+              "Item294: binding diagnostic emits nothing when NVMTL_RENDER_G2_LOG is unset (default OFF)");
+        setenv(NVMTL_G2_ENV_LOG, "true", 1);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        CHECK(ret == 0 && lc.count == 0,
+              "Item294: binding diagnostic requires exact NVMTL_RENDER_G2_LOG=1 (non-1 value fails closed)");
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        CHECK(ret == 6 && lc.count == 6,
+              "Item294: binding diagnostic emits bounded lines for captured VS/PS slots");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=0 metal_index=0 offset=16 size=4096 storage=shared state=live") != NULL,
+              "Item294: live VS binding reports stage/shader_slot/metal_index/offset/size/storage/shared live");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=1 metal_index=1 offset=256 size=262144 storage=private state=unused") != NULL,
+              "Item294: unused declared VS slot (air.arg_unused) reports private storage and state=unused");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=0 metal_index=0 offset=32 size=512 storage=managed state=live") != NULL,
+              "Item294: live PS binding reports managed storage class");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=1 metal_index=3 offset=0 size=0 storage=unbound state=missing") != NULL,
+              "Item294: declared live PS slot without a bound buffer reports state=missing");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=2 metal_index=2 offset=0 size=0 storage=unbound state=unused") != NULL,
+              "Item294: unbound unused declared PS slot reports state=unused");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=none metal_index=7 offset=0 size=4096 storage=shared state=undeclared") != NULL,
+              "Item294: bound-but-undeclared PS slot reports slot=none/state=undeclared");
+        CHECK(strstr(lc.buf, "0x") == NULL && strstr(lc.buf, "va=") == NULL &&
+              strstr(lc.buf, "native_buf") == NULL && strstr(lc.buf, "ptr=") == NULL &&
+              strstr(lc.buf, "@") == NULL,
+              "Item294: binding diagnostic never prints raw GPU VA, pointer or object identity");
+        char raw_va_dec[32];
+        (void)snprintf(raw_va_dec, sizeof raw_va_dec, "%llu", (unsigned long long)T_VBO_VA);
+        CHECK(strstr(lc.buf, raw_va_dec) == NULL &&
+              strstr(lc.buf, "0xFFFF8000") == NULL && strstr(lc.buf, "77777781") == NULL,
+              "Item294: captured VA/native pointer values never appear in the diagnostic");
+        CHECK(nvmtl_g2_runtime_capture_ineligible_mask(r.cap) == mask0 &&
+              nvmtl_g2_runtime_capture_native_buf_count(r.cap) == nb0 &&
+              nvmtl_g2_runtime_capture_has_draws(r.cap) == has_draws0 &&
+              r.mc.calls == 0 && r.m.submit_calls == 0,
+              "Item294: binding diagnostic is read-only (no latch, native acquisition, compile or submit)");
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    CHECK(nvmtl_g2_runtime_capture_log_buffer_bindings(NULL) == 0,
+          "Item294: binding diagnostic fails closed on a NULL capture");
+
+    /* 2. Missing stage metadata fails closed: bound slots report captured facts with state=unknown. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 64ull, 8ull, 16u);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 7u, T_FBO_VA, T_FBO_VA_A,
+                                                     T_NATIVE_FB, 128ull, 4ull);
+        nvmtl_g2_runtime_capture_mark_managed_mirror(r.cap, 1, 7u, NULL);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 2 && lc.count == 2 &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=unknown metal_index=0 offset=8 size=64 storage=shared state=unknown") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=unknown metal_index=7 offset=4 size=128 storage=managed state=unknown") != NULL,
+              "Item294: missing AIR buffer metadata fails closed as state=unknown with captured binding facts");
+        CHECK(strstr(lc.buf, "state=live") == NULL && strstr(lc.buf, "state=unused") == NULL &&
+              strstr(lc.buf, "state=undeclared") == NULL && strstr(lc.buf, "state=missing") == NULL,
+              "Item294: missing metadata never fabricates live/unused/undeclared/missing claims");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 3. Missing argument metadata list (stage node present, no args child) fails closed strictly; an
+     *    unbound stage with unavailable metadata still emits one bounded unknown summary line. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAirNoArgs;
+        o.ps_air_text = "ps_air";
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 256ull, 64ull, 16u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 2 && lc.count == 2 &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=unknown metal_index=0 offset=64 size=256 storage=shared state=unknown") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=unknown metal_index=none offset=0 size=0 storage=none state=unknown") != NULL,
+              "Item294: missing argument metadata list fails closed as unknown with bounded unbound summary");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 4. Malformed metadata (duplicate Metal binding) fails closed as state=unknown, never live/undeclared. */
+    {
+        nvmtl_air_nir_gfx_buffer_usage bu;
+        char perr[128] = {0};
+        CHECK(nvmtl_air_nir_parse_graphics_buffer_usage(kItem294PsAirMalformed, NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                        &bu, perr, sizeof perr) == 0,
+              "Item294: malformed PS buffer metadata is rejected by the loader parser");
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = "vs_air";
+        o.ps_air_text = kItem294PsAirMalformed;
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 0u, T_FBO_VA, T_FBO_VA_A,
+                                                     T_NATIVE_FB, 256ull, 8ull);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 2 && lc.count == 2 &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=unknown metal_index=none offset=0 size=0 storage=none state=unknown") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=unknown metal_index=0 offset=8 size=256 storage=shared state=unknown") != NULL,
+              "Item294: malformed AIR buffer metadata fails closed as state=unknown");
+        CHECK(strstr(lc.buf, "state=live") == NULL && strstr(lc.buf, "state=unused") == NULL &&
+              strstr(lc.buf, "state=undeclared") == NULL,
+              "Item294: malformed metadata never reports live/unused/undeclared slots");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 5. Ambiguous arg_unused metadata stays fail-closed live (never silently downgraded to unused). */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAirAmbiguousUnused;
+        o.ps_air_text = "ps_air";
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 128ull, 0ull, 16u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 2 && lc.count == 2 &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=0 metal_index=0 offset=0 size=128 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "state=unused") == NULL,
+              "Item294: ambiguous arg_unused metadata fails closed as live, never unused");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 6. Bounded cardinality: all 32 slots per stage emit exactly 64 lines; varying bindings truncate at 64. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAir;
+        o.ps_air_text = kItem294PsAir;
+        rig_begin(&r, &o);
+        for (uint32_t s = 0u; s < 32u; s++) {
+            nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, s, 0ull, 0ull, NULL,
+                                                       100ull + (uint64_t)s, (uint64_t)s, 16u);
+            nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, s, 0ull, 0ull, NULL,
+                                                         200ull + (uint64_t)s, (uint64_t)s);
+        }
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 64 && lc.count == 64 && strstr(lc.buf, "bind truncated") == NULL,
+              "Item294: binding diagnostic is bounded to 64 lines for all 32 VS+PS slots");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=none metal_index=31 offset=31 size=131 storage=shared state=undeclared") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=none metal_index=31 offset=31 size=231 storage=shared state=undeclared") != NULL,
+              "Item294: bounded output includes all undeclared Metal slots with exact captured offset/size");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAir;
+        o.ps_air_text = kItem294PsAir;
+        rig_begin(&r, &o);
+        for (uint32_t s = 0u; s < 32u; s++) {
+            nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, s, 0ull, 0ull, NULL,
+                                                       100ull + (uint64_t)s, (uint64_t)s, 16u);
+            nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, s, 0ull, 0ull, NULL,
+                                                         200ull + (uint64_t)s, (uint64_t)s);
+        }
+        rig_add_draws(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, 0ull, 0ull, NULL, 9999ull, 0ull, 16u);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 0u, 0ull, 0ull, NULL, 8888ull, 0ull);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 65 && lc.count == 65 && strstr(lc.buf, "nvmtl-g2: bind truncated max=64") != NULL,
+              "Item294: varying bindings beyond 64 unique lines emit one bounded truncation summary");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 6b. Explicit captured storage class (bind-time ObjC capture) reports the real Metal storage mode
+     *     even when the Private/Managed mirror gate flags are unset; diagnostic metadata only. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAir;
+        o.ps_air_text = kItem294PsAir;
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 4096ull, 16ull, 16u);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 0, 0u, NVMTL_G2_BUF_STORAGE_MANAGED);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 0u, T_FBO_VA, T_FBO_VA_A,
+                                                     T_NATIVE_FB, 512ull, 32ull);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 1, 0u, NVMTL_G2_BUF_STORAGE_PRIVATE);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 0, 5u, NVMTL_G2_BUF_STORAGE_PRIVATE);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 5 && lc.count == 5 &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=0 metal_index=0 offset=16 size=4096 storage=managed state=live") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=0 metal_index=0 offset=32 size=512 storage=private state=live") != NULL,
+              "Item294: captured storage class reports managed/private without mirror gate flags");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 7. No-draw captures use the encoder-level captured bindings and still fail closed on metadata. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAir;
+        o.ps_air_text = "ps_air";
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 1024ull, 48ull, 16u);
+        rig_end(&r);
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        CHECK(ret == 3 && lc.count == 3 &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=0 metal_index=0 offset=48 size=1024 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=1 metal_index=1 offset=0 size=0 storage=unbound state=unused") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=unknown metal_index=none offset=0 size=0 storage=none state=unknown") != NULL,
+              "Item294: no-draw capture reports encoder-level bindings and fails closed on missing PS metadata");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    g2_test_env_restore(&env_log);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -11140,6 +11539,8 @@ int main(void)
     test_item292_deferred_texture_shape_guard();
     /* Wave 19 / Item 293: unused bound sampled textures excluded from commit acquisition and usage. */
     test_item293_unused_texture_commit_liveness();
+    /* Wave 19 / Item 294: capture-only bounded NVMTL_RENDER_G2_LOG VS/PS buffer-binding diagnostic. */
+    test_item294_binding_capture_diag();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

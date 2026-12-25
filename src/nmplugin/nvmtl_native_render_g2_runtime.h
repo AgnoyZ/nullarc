@@ -70,6 +70,12 @@ extern "C" {
  * 0..30). The compact G2 BDA slot cap (NVMTL_G2_MAX_BUFFER_SLOTS = 8) still applies to declared bindings. */
 #define NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS   32u
 #define NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS 32u
+/* Wave 19 / Item 294: captured Metal storage class for a bound VS/PS buffer slot (reported by the capture-only
+ * binding diagnostic; never used for validation/commit decisions). 0 = not captured (fall back to flags). */
+#define NVMTL_G2_BUF_STORAGE_UNKNOWN 0u
+#define NVMTL_G2_BUF_STORAGE_SHARED  1u
+#define NVMTL_G2_BUF_STORAGE_MANAGED 2u
+#define NVMTL_G2_BUF_STORAGE_PRIVATE 3u
 /* Wave 18B (Item 272): MTLVertexDescriptor layout slots (Metal bufferIndex 0..30). Active layouts are
  * remapped to compact G2 slots 0..7 at encode/compile validation time. */
 #define NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS   31u
@@ -653,6 +659,11 @@ void nvmtl_g2_runtime_capture_mark_private_mirror(nvmtl_g2_runtime_capture *cap,
 void nvmtl_g2_runtime_capture_mark_managed_mirror(nvmtl_g2_runtime_capture *cap,
                                                   int is_fragment, uint32_t slot,
                                                   void *managed_mirror);
+/* Wave 19 / Item 294: record the captured Metal storage class of a currently bound VS/PS buffer slot
+ * (NVMTL_G2_BUF_STORAGE_*). Diagnostic metadata only: no gate, validation or commit behavior changes. */
+void nvmtl_g2_runtime_capture_mark_buffer_storage(nvmtl_g2_runtime_capture *cap,
+                                                  int is_fragment, uint32_t slot,
+                                                  uint32_t storage_class);
 /* Wave 7C / P10-3b: bounded fragment texture/sampler bindings. IOSurface surfaces resolve
  * their VMID-B VA through the process-global selector-23 import cache (or per-capture override)
  * and pin a refcounted lease released on capture destroy / fence retirement. */
@@ -833,6 +844,16 @@ const char *nvmtl_g2_runtime_capture_diag_name(uint32_t bit_index);
 /* Format "sub=0x%llx [name,name,...]" into buf (always NUL-terminated). Returns bytes written. */
 size_t nvmtl_g2_runtime_capture_format_diag(const nvmtl_g2_runtime_capture *cap,
                                             char *buf, size_t buf_len);
+/* Wave 19 / Item 294: capture-only bounded VS/PS buffer-binding diagnostic gated by exact
+ * NVMTL_RENDER_G2_LOG=1 (default OFF; returns 0 and emits nothing otherwise). For each captured draw (or the
+ * capture-level slots when no draw exists) it emits bounded lines of already-captured metadata with fields
+ * stage=vs|ps slot=<shader slot|none|unknown> metal_index=<N|none> offset=<byte offset> size=<bound size>
+ * storage=shared|managed|private|unbound|none|unknown state=live|unused|undeclared|missing|unknown
+ * (at most 64 binding lines + one truncation summary). It never prints raw GPU VAs, native buffer pointers,
+ * Metal object identity, shader/argument names or unbounded data; missing/malformed AIR buffer metadata fails
+ * closed as state=unknown. Strictly read-only: never acquires native buffers, never compiles, never validates
+ * or changes commit/encode behavior. */
+int nvmtl_g2_runtime_capture_log_buffer_bindings(const nvmtl_g2_runtime_capture *cap);
 /* Wave 10 W10-NM1: nonzero when the captured pass needs the aux vertex-input/V# staging slot. */
 size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture *cap);
 /* Item 285: commit-acquisition view of captured native buffers. Attachments/IBO/textures/explicit adds are
