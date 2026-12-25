@@ -41,6 +41,9 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
     nvmtl_buf_settle(b);
     if (b->_shadow.map) return b->_shadow.map;
     if (b->_nativeBuf) {
+        /* Item 275: a G2 private mirror's B mapping is internal read-only native state; a
+         * MTLStorageModePrivate buffer never exposes CPU contents. */
+        if (nvmtl_vk_native_buf_is_g2_private(b->_nativeBuf)) return NULL;
         void *h = nvmtl_vk_native_buf_host(b->_nativeBuf);
         if (h) { nvmtl_vk_native_buf_touch(b->_nativeBuf); return h; }
     }

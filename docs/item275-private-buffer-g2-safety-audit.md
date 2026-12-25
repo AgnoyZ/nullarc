@@ -1,10 +1,11 @@
 # Item 275 — SceneKit private fragment-buffer G2 safety audit and fail-closed design (1x)
 
-- **Status:** read-only audit + design proposal (G2-PB1). **No driver source change, no live deployment,
-  no live GPU run, and no completion claim for native SceneKit 1x rendering.**
-- **Scope:** pure userland scope analysis. This document proposes invariants and a probe plan; it does not
-  enable any new path. The default driver behavior is unchanged and remains fail-closed on the SceneKit
-  private fragment buffer (`mask=0x10`).
+- **Status:** read-only audit (Item 275) plus **offline implementation of the approved A-authoritative
+  A->B Private G2 mirror design (G2-PB1A)**. The new path is behind the default-OFF exact-`"1"` gate
+  `NVMTL_RENDER_G2_PRIVATE_BUF`; no live deployment, no live GPU run, no hardware probe, and **no completion claim for native SceneKit 1x rendering**.
+- **Scope:** pure userland offline code/test path. The default driver behavior is unchanged and remains
+  fail-closed on the SceneKit private fragment buffer (`mask=0x10`); `NVMTL_COMPUTE_P3` cannot unlock
+  G2 Private admission.
 - **Frozen policy (checked by `tests/test_item275_private_buffer_g2_contract.py`):**
   `NVMTL_AIR_COMPILER_GFX_TEX_EXT` stays exact-`"1"` default-OFF; 4x MSAA stays fail-closed
   (`0x400`/`0x800`); `kKextBuild` stays `36`; the Wave32 compute interlock
@@ -189,144 +190,187 @@ the exact faulting instruction is not proven. Candidate mechanisms, all consiste
 **Conclusion:** `NVMTL_COMPUTE_P3=1` must never be used as the G2 private-buffer switch. The path is
 unsafe and rejected; P3 is a compute opt-in, and the first P3-enabled SceneKit native submit did not
 retire and coincided with a GPU hang, device loss, WindowServer crash and host reboot. The current
-default-off fail-closed behavior must stay until the design below is implemented and validated.
+default-off fail-closed behavior stays until the offline implementation below is validated on hardware
+by an owner-approved isolated probe.
 
-## 5. Fail-closed design proposal — G2-PB1 (G2 private fragment-buffer support)
+## 5. Fail-closed design and offline implementation — G2-PB1A (A-authoritative Private G2 mirror)
 
-G2-PB1 separates a dedicated G2-private admission/coherency path from compute P3. It is **not
-implemented** here.
+G2-PB1 separates a dedicated G2-private admission/coherency path from compute P3. The owner approved
+the read-only A -> B mirror design; the **offline code/test path** now implements it:
 
-### 5.1 Gate
+- `src/nmplugin/nvmtl_g2_private_mirror.h` — pure-C11 policy/state machine (no allocation, I/O, locks,
+  GPU or Metal calls; shared inline implementation used by the driver and the ASan/UBSan unit suite).
+- `tests/test_g2_private_mirror.c` — focused offline tests for A authority, mirror refresh, the
+  fence/visibility contract, every reject path, and refused native writes.
+- `src/nmplugin/NVMTLDevice.m`, `nvmtl_native_driver.h`, `nvmtl_vk.c`, `NVMTLObjects.h/.m`,
+  `nvmtl_native_render_g2_runtime.c/.h` — default-OFF gated wiring: Private mirror allocation, G2
+  VS/PS/vertex-descriptor/IBO validation, commit acquire/refresh/fence, RADV dirty tracking and
+  owner-release lifetime handling.
+- `tests/test_item275_private_buffer_g2_contract.py` — source/document contract plus the frozen-policy
+  checks.
 
-- Default behavior stays exactly as today: no new gate means `mask=0x10` refusal for a Private PS/VS
-  buffer, zero native submits, RADV fallback.
-- Proposed gate: `NVMTL_RENDER_G2_PRIVATE_BUF` exact `"1"`, default unset/off, in addition to the
-  existing G2 gate (`NVMTL_RENDER_BACKEND=native`, exact process allowlist, `NVMTL_RENDER_G2=1`) and the
-  global kill switch (`NVMTL_NO_NATIVE_RENDER=1`). It never enables `NVMTL_COMPUTE_P3`, compute native
-  dispatch, or compute private textures.
-- `NVMTL_COMPUTE_P3=1` / `NVMTL_COMPUTE_BACKEND=native` must not by themselves make any buffer
-  G2-admissible. Enabling either never grants the G2 capability tag of section 5.2.
-- The gate is process-scoped and exact-token parsed (no `true`/`1x`/whitespace variants).
-- Land order: offline contract tests -> capture-only diagnostic -> synthetic probe -> SceneKit probe,
-  each gated by owner approval for live steps.
+No live GPU, hardware, EFI, NVRAM, kext, AuxKC, driver-swap or reboot work was performed for this
+implementation; the isolated probe plan in section 6 is still required before any SceneKit native
+acceptance claim.
 
-### 5.2 Admission record and capability tag
+### 5.1 Gate and independence from compute/P3
 
-Every VMID-B backing carries immutable metadata, and every G2 buffer binding is captured as an explicit
-record:
+- Default behavior is unchanged: with `NVMTL_RENDER_G2_PRIVATE_BUF` unset, a Private PS/VS/IBO binding
+  refuses `mask=0x10` with zero native submits and RADV fallback intact.
+- Gate: `NVMTL_RENDER_G2_PRIVATE_BUF` **exact `"1"` only** (`nvmtl_g2_pmirror_env_selected()`), default
+  OFF, in addition to the existing G2 gate (`NVMTL_RENDER_BACKEND=native`, exact process allowlist,
+  `NVMTL_RENDER_G2=1`) and the global kill switch (`NVMTL_NO_NATIVE_RENDER=1`). `0`, `true`, `1 `, `10`
+  and other variants stay OFF.
+- The gate and creation helper never consult `NVMTL_COMPUTE_P3`, `NVMTL_COMPUTE_BACKEND`,
+  `nvmtl_vk_native_p3_optin_process()` or the Wave32 compute interlock. The G2 Private path is
+  process-scoped and independent of compute/P3.
+- If compute P3 also opts a buffer into its own private path, P3 keeps ownership of that backing; it has
+  no G2 private mirror, so G2 refuses the Private binding fail-closed (P3 cannot unlock G2).
+- Enabling the G2 private gate never enables compute P3, compute native dispatch, or compute private
+  textures.
+
+### 5.2 Admission record / backing distinction
 
 ```
-backing:  {kind, storage_class, size, base_va, window, align, alias_kind, caps, coh}
-capture:  {stage, slot, metal_index, declared, unused, offset, size, storage,
-           base_va, va_b, va_a, native_buf, caps, coh_state}
+backing:  {is_g2_private, alias_kind=ALIAS_HOST, a_host, b_host, b_va, len, b_capacity,
+           radv_refs, native_read_refs, refresh_count, fence_count, state, sticky_desync}
+capture:  {stage, slot, va_b, va_a, native_buf, size, offset, is_private, private_mirror}
 ```
 
-- `caps` includes `NVMTL_NB_CAP_G2_BUF` only when the backing was allocated by the G2-private admission
-  path for a G2 render binding. Compute P3 backings do not carry it. G2 requires the capability; a pointer
-  alone is not enough.
-- `alias_kind` is one of `ALIAS_HOST`, `ALIAS_SHADOW`, `ALIAS_TRUE`, `ALIAS_NONE` (section 5.5).
-- `unused` comes from the AIR `buffer_unused_mask`; unused declared slots never require a live binding,
-  never require a native backing, and never enter the native-buffer acquire list even if SceneKit binds
-  something there. They receive a valid aligned placeholder BDA from a bound live slot (never zero).
+- A G2 private backing is identified by the G2-owned `nvmtl_native_buf` mirror (`is_g2_private`; opaque
+  mirror pointer returned by `nvmtl_vk_native_buf_g2_private_mirror()`). G2 requires that mirror for
+  every `MTLStorageModePrivate` slot; a non-NULL `native_buf` from compute P3 is **not** sufficient.
+- `is_private` is recorded on the capture slot by `nvmtl_g2_runtime_capture_mark_private_mirror()` even
+  when the mirror is absent, so a compute-P3-only private backing is refused rather than silently
+  accepted. Indexed draws carry the same pair on `nvmtl_g2_runtime_draw_desc`
+  (`ibo_is_private` / `ibo_private_mirror`).
+- `ALIAS_HOST` is the implemented alias: the RADV VMID-A copy is host-visible and authoritative, and a
+  separate VMID-B BO is the read-only mirror. `ALIAS_SHADOW`, `ALIAS_TRUE` and `ALIAS_NONE` remain
+  design-only (section 5.5); `ALIAS_NONE` is refused at admission.
 
-### 5.3 Invariants
+### 5.3 Invariants (implemented unless marked future)
 
 - **I1 Default-off / P3 separation.** With `NVMTL_RENDER_G2_PRIVATE_BUF` unset, G2 refuses Private
   buffer bindings with `mask=0x10` exactly as today. Compute P3 cannot grant G2 admission.
-- **I2 Private stays Private to the app.** `contents` returns NULL for a Private buffer; `didModifyRange`
-  / `replaceRegion` do not apply; no host pointer is exposed. The A/B aliases are internal driver state.
-- **I3 Capability required.** Any G2 buffer slot without `NVMTL_NB_CAP_G2_BUF` on its backing refuses
-  before encode.
-- **I4 Live-slot-only admission.** Only declared, non-unused, bound PS/VS slots are validated and
-  acquired. Bound-but-unused slots are ignored (placeholder BDA).
-- **I5 Shape and bounds.** The buffer must be plain (not heap/sub-heap/imported/aliased/no-copy),
-  `MTLStorageModePrivate`, `0 < length <= NVMTL_NATIVE_BUF_MAX_BYTES` (64 MiB), with
-  `len(_nativeBuf) >= len(_b)` and `len(_b) == declared MTLBuffer length`. Binding requires
-  `offset < size`, `size - offset >= declared argument size` (where AIR reflection gives it) and at
-  least 16 bytes; additions are overflow-checked in 64-bit.
-- **I6 VA and alignment.**
-  - B BO base VA is at least 4096-byte aligned and the whole BO lies inside one reported VMID-B window
-    (low or high). The allocator records the window; no guessing.
-  - `va_b = base_va + offset` must be non-zero and **16-byte aligned** (the AIR graphics ABI promises
-    16-byte alignment for buffer arguments and G2 has no align guard). `offset` must be 16-byte aligned.
-    Anything weaker fails closed with the exact alignment in the diagnostic.
-  - The binding range `[va_b, va_b + (size - offset))` must not intersect any registered VMID-A poison
-    range and must stay within the backing BO.
-  - If a shader requires a stronger alignment than 16 bytes, that requirement must be recorded in the
-    compiled shader metadata and checked; unknown requirements fail closed.
-- **I7 Explicit coherency.** Every admitted backing runs the state machine of section 5.4. `BOTH_CLEAN`
-  means A and B are known identical. `RADV` means A is authoritative and B must be refreshed before
-  native use. `NATIVE` means B is authoritative and A must be refreshed before RADV use. Missing alias
-  or an unproven writer latches `DESYNC`; any native commit referencing a `DESYNC` plane refuses
-  fail-closed (`mask=0x10`) with zero GPU submission. `DESYNC` is sticky until the buffer is recreated or
-  a positively proven full-overwrite recovery completes.
-- **I8 Boundary ordering.** No copy or touch of B while a native reference is in flight; no copy or
-  touch of A while a RADV reference is in flight; acquire waits for the opposite reference count to reach
-  zero. Host copies into a BO are followed by a release/acquire memory barrier before the submission that
-  consumes them. Cacheability of the B BO is the same as the already-proven native BO path; if it cannot
-  be proven, the path fails closed.
-- **I9 Admission before side effects.** All validation and coherency checks run before any BO allocation,
-  poison registration, acquire, overwrite recovery or IB encode. A refusal releases every acquired
-  reference and leaves the RADV fallback intact.
-- **I10 Lifetime.** If the app releases the MTLBuffer while references are outstanding, the VMID-B BO and
-  the A-side alias are pinned (or the alias is cleared and the state latched `DESYNC`) until both
-  reference counts reach zero. A retired/reused `nvk_buffer` map is never read or written.
-- **I11 Diagnostics.** The VMID-B refusal carries:
-  `stage=VS|PS slot=<n> metal_index=<n> offset=<n> size=<n> storage=<n> cap=0x<hex> state=<name> why=<reason>`.
-  No raw GPU VA is logged (consistent with existing bounded diagnostics); details are bounded per pass.
-- **I12 Frozen policy.** 4x MSAA (and any sample count > 1) remains fail-closed `0x400`/`0x800` even
-  with G2-PB1 on; `GFX_TEX_EXT` exact-1 default-off; `kKextBuild=36`; Wave32 interlock; zero-copy and
-  hardware-cursor live config untouched; pure userland bundle only.
+- **I2 Private stays Private to the app.** `-[NVMTLBuffer contents]` and `nvmtl_buf_cpu()` return NULL
+  for a G2 private mirror; `didModifyRange:` is ignored; the B mapping is internal driver state only.
+- **I3 Mirror required.** A Private G2 slot without a G2 private mirror (`private_mirror == NULL`) is
+  refused (including a compute-P3-only `native_buf`). Non-private Shared buffers keep their existing
+  path unchanged.
+- **I4 Unused declared slots** (future, depends on PR #244's AIR `buffer_unused_mask` on this base):
+  unused slots should never require or acquire native backing; on the current base G2 still requires a
+  binding for every declared slot, and a Private binding is validated as above.
+- **I5 Shape and bounds.** Plain Private buffer (not heap/sub-heap/imported/aliased/no-copy),
+  `0 < length <= NVMTL_G2_PMIRROR_MAX_BYTES` (64 MiB), `b_capacity >= len`, `size == len`, `offset <
+  size`, `va_b == b_va + offset`, no 64-bit wrap, and `[va_b, va_b + (size - offset))` lies inside the B
+  BO. Every refusal latches sticky `DESYNC`.
+- **I6 VA and alignment.** The base `b_va` and binding `va_b = b_va + offset` must be non-zero and
+  **4-byte aligned** (the existing G2 BDA requirement); a misaligned base or binding refuses with
+  `va_align4`. The B BO stays inside the reported VMID-B window by allocator construction. Stronger
+  16-byte AIR-promise alignment and declared-argument-span checks remain future hardening and are
+  listed in section 5.7.
+- **I7 A-authoritative coherency.** States are `CLEAN` (A and B identical; A authoritative), `DIRTY`
+  (A changed; B stale; one-way refresh required), `DESYNC` (sticky fail-closed) and `EMPTY`.
+  `B` is never authoritative and there is no B -> A copy. Every A writer must make the mirror DIRTY;
+  an unresolved dirty/coherency state (dirty with in-flight refs, unknown/corrupt state, readiness
+  check on DIRTY, fence failure) latches sticky `DESYNC`. Any native commit referencing a `DESYNC`
+  mirror refuses with zero GPU submission.
+- **I8 Boundary, fence and visibility ordering.** `prepare_native_read()` runs: validate static
+  invariants -> if DIRTY and no refs are in flight, copy A -> B -> full host memory fence
+  (`__atomic_thread_fence(__ATOMIC_SEQ_CST)`, optional test hook) -> mark CLEAN -> increment
+  `native_read_refs`. The native read reference is acquired only **after** the copy and fence succeed;
+  a fence failure latches `DESYNC` and never acquires the reference. No refresh while `radv_refs` or
+  `native_read_refs` is non-zero; RADV begin waits for native reads to drain; native acquire waits for
+  RADV references to drain. `radv_refs` on a CLEAN mirror return transient `BUSY` (no latch), while a
+  DIRTY mirror that cannot be resolved latches `DIRTY_STATE`.
+- **I9 Admission before side effects.** Static validation and sticky checks run before encode/submit;
+  refusal releases references and leaves RADV fallback intact. G2 validation refuses before any
+  acquire/encode; the driver's acquire additionally validates before copying.
+- **I10 Lifetime.** On owner release the driver clears `a_host` (a retired/reused RADV map can never be
+  read by a later refresh) and frees the VMID-B BO only when both `radv_refs` and `native_read_refs`
+  are zero; in-flight native reads keep B pinned. `owner_gone` + idle releases are handled on the
+  release/after-radv/abort paths.
+- **I11 Native writes refused.** `nvmtl_g2_pmirror_native_write()` always refuses and latches sticky
+  `DESYNC`, leaving A and B bytes untouched. The driver routes `nvmtl_vk_native_buf_touch`,
+  `mark_cpu_upload_ex` and `render_io_fill_native` for a G2 private mirror to that refusal; no native
+  pass can write B.
+- **I12 Diagnostics.** A private-mirror refusal reports the status name plus `slot`, `offset` and
+  `size` (for example `PS private buffer mirror refused: va_align4 (slot=0 offset=4 size=262144)`);
+  no raw GPU VA is logged. The existing non-private refusal substrings are preserved.
+- **I13 Frozen policy.** 4x MSAA (any sample count > 1) remains fail-closed `0x400`/`0x800` even with
+  G2-PB1A on; `NVMTL_AIR_COMPILER_GFX_TEX_EXT` exact-1 default-off; `kKextBuild=36`; Wave32 interlock;
+  zero-copy and hardware-cursor live config untouched; pure userland bundle only.
 
-### 5.4 Coherency state machine
+### 5.4 Coherency state machine (implemented)
 
-States: `INIT`, `BOTH_CLEAN`, `NATIVE`, `RADV`, `DESYNC`, `DEAD`. Reference counters:
-`in_flight_native_refs`, `in_flight_radv_refs`.
+States: `EMPTY`, `CLEAN`, `DIRTY`, `DESYNC`. Reference counters: `radv_refs`, `native_read_refs`.
+A is authoritative in every non-EMPTY state; B is read-only for native G2.
 
 | Event | Precondition | Action | Next state |
 |---|---|---|---|
-| create + seed | gate + capability admitted | allocate A and B; zero both; record alias kind | `BOTH_CLEAN` |
-| app CPU touch | ever, for Private | refuse (I2) | unchanged |
-| `RADV_BEFORE` | `in_flight_native_refs == 0` (else wait/refuse) | if `RADV`/`DESYNC` -> refuse; if `NATIVE` require alias and copy B->A; `radv_refs++` | `BOTH_CLEAN` |
-| `RADV_AFTER(ok,wrote)` | RADV ref held | on failure: abort RADV ref; on ok+wrote: state `RADV`; read-only from clean: keep `BOTH_CLEAN`; `radv_refs--` | `RADV` / `BOTH_CLEAN` |
-| `NATIVE_ACQUIRE` | `in_flight_radv_refs == 0` (else wait) | if `DESYNC` -> refuse; if `RADV` require alias and copy A->B; `native_refs++` | `NATIVE` |
-| `NATIVE_RELEASE(ok,wrote)` | native ref held | `native_refs--`; ok && wrote -> `NATIVE`; failure with clean start and no write -> restore `BOTH_CLEAN`; else unchanged | `NATIVE` / `BOTH_CLEAN` |
-| untracked A writer / missing alias at a required copy | any | latch sticky `DESYNC`; refuse future native use | `DESYNC` |
-| full-overwrite / full-plane recovery proven | no refs in flight | clear latch only on positive full-coverage proof | `BOTH_CLEAN` |
-| `OWNER_RELEASE` | any | if refs zero free both; else pin both / clear alias and mark pending; last release frees | `DEAD` when freed |
+| `init(gate, A, B, b_va, len, cap)` | gate exact "1"; host aliases present; 4-byte aligned VA; size/capacity OK | zero state; A/B already seeded by creation | `CLEAN` |
+| app CPU touch | ever, Private | refuse + latch `DESYNC`; never touch B | `DESYNC` |
+| `native_write()` | any | increment refusal; latch `DESYNC`; A/B untouched | `DESYNC` |
+| `validate_binding(va_b, size, offset)` | missing alias / bad 4-byte VA / size / bounds / corrupt state | latch `DESYNC` with the exact status | `DESYNC` |
+| `radv_begin()` | no native read in flight else `BUSY` | `radv_refs++`; no B -> A copy; DESYNC stays | unchanged |
+| `radv_end(ok, wrote)` | `radv_refs > 0` | ok && wrote -> `DIRTY` (unless sticky); read-only/failed keeps state; `radv_refs--` | `DIRTY` / unchanged |
+| `radv_abort()` | `radv_refs > 0` | `radv_refs--`; no dirtying | unchanged |
+| `mark_dirty()` | not DESYNC | A-side writer changed A | `DIRTY` |
+| `prepare_native_read()` | static valid; `radv_refs == 0` | CLEAN: no copy; DIRTY with zero refs: copy A -> B, fence, then `refresh_count++`, `fence_count++`; DIRTY with refs/native reads: latch `DIRTY_STATE`; `native_read_refs++` only on success | `CLEAN` on success; `DESYNC` on latch |
+| `native_read_release()` | `native_read_refs > 0` | `native_read_refs--`; A untouched, B stays read-only | unchanged |
+| `check_ready()` | mirror must be statically valid and `CLEAN` | DIRTY latches `DIRTY_STATE` | `DESYNC` on dirty |
+| `owner_release` (driver) | refs zero -> free; else pin/clear A alias | no stale A alias refresh; last release frees | freed |
 
-The executable model in `tests/test_item275_private_buffer_g2_contract.py` mirrors this table and checks
-the fail-closed transitions.
+The executable policy is `src/nmplugin/nvmtl_g2_private_mirror.h`; `tests/test_g2_private_mirror.c`
+and the Python model in `tests/test_item275_private_buffer_g2_contract.py` both exercise it.
 
 ### 5.5 RADV alias behavior
 
-- `ALIAS_NONE`: no A-side mapping. If a boundary requires a copy, latch `DESYNC`; never skip the copy and
-  continue. A VRAM-only Private RADV backing has `ALIAS_NONE` in this userland model, so it is refused
-  unless a GPU-side copy path or `ALIAS_TRUE` exists.
-- `ALIAS_HOST`: host-visible RADV A + separate VMID-B B mirror, whole-buffer CPU copies only between
-  boundaries, internal mapping only (never exposed via `contents`). This is the same memory-placement
-  change P3 performed, but gated by `NVMTL_RENDER_G2_PRIVATE_BUF`, limited to admitted Private buffers,
-  with the full state machine, capability tag and alignment/VA checks. It is **not** zero-copy and must
-  be documented as host-memory placement for admitted buffers. This is the only userland-only option
-  available today.
-- `ALIAS_SHADOW`: the Managed buffer CPU shadow acts as the A-side alias (existing Manager behavior).
-  Bind-time refresh must obey I8: no memcpy into B while any native reference is in flight; use the
-  state machine/acquire path or a single authoritative shadow. The same rule applies to the existing
-  `nvmtl_g2_sync_managed_native_buf()` call sites before multi-frame native use.
-- `ALIAS_TRUE`: the same physical pages are reachable by VMID-A (RADV) and VMID-B. This removes copies
-  and `DESYNC` on shared writes and is the preferred end state, but it requires Phx/kernel/RADV import
-  work (external memory import or a Phx-VMID-A mapping), out of the userland-only scope and subject to
-  owner approval. It is recorded as the target design, not implemented.
+- `ALIAS_NONE`: no A-side mapping. Refused at admission; an unresolved copy latch is impossible
+  (`DESYNC`). A VRAM-only Private RADV backing has no host alias and is therefore refused unless a
+  GPU-side copy path or `ALIAS_TRUE` exists.
+- `ALIAS_HOST` (**implemented offline**): host-visible RADV A + separate VMID-B B mirror; whole-buffer
+  CPU copy only A -> B between boundaries; internal mapping only, never exposed through `contents`.
+  This is the same memory-placement change P3 performed, but behind the dedicated gate, limited to
+  admitted Private buffers, with A-authority/read-only-B semantics, alignment/bounds/fence checks and
+  sticky failure. It is **not** zero-copy; the creation log says `G2 private A->B mirror` to avoid
+  claiming zero-copy.
+- `ALIAS_SHADOW` (design-only): Managed CPU shadow as a separate A-side alias; PR #244's bind-time
+  copy still needs the I8 ordering fix before multi-frame native use.
+- `ALIAS_TRUE` (design-only, preferred end state): same physical pages reachable by VMID-A (RADV) and
+  VMID-B; requires kernel/Phx/RADV import work, out of scope and owner approval required.
 
-### 5.6 Prerequisites and non-goals
+### 5.6 What the offline implementation changes in the driver
 
-- Do not use `NVMTL_COMPUTE_P3` as a render switch; do not broaden P3.
-- Do not relax 4x MSAA, `GFX_TEX_EXT`, kKextBuild, Wave32, or live zero-copy/hardware-cursor settings.
-- Do not merge PR #244 as "SceneKit native is fixed": PR #244 remains a separate fail-closed diagnostic
-  improvement; its Managed mirror bind-time copy hazard (5.4/5.5) is a prerequisite to fix before
-  multi-frame G2-native use.
-- No claim is made that the GPU hang root cause is fully known; the isolated probe plan below is required
-  to separate the candidates.
+- `nvmtl_g2_private_mirror.h`: pure policy above (`nvmtl_g2_pmirror_*`).
+- `NVMTLDevice.m`: when the G2 gate + G2 opt-in are active and P3 is not taking ownership, a plain
+  Private buffer <= 64 MiB is created host-visible (A alias) and `nvmtl_vk_native_buf_create_g2_private()`
+  allocates the B BO and initializes the mirror. Private buffers stay unchanged when the gate is off.
+- `nvmtl_native_driver.h` / `nvmtl_vk.c`: new exact-one gate, creation/accessor helpers, mirror branch in
+  acquire (validate + one-way refresh + fence + native read ref), release, RADV before/after/abort,
+  owner release, coherence check, CPU touch/upload refusal, and the `render_io_fill_native` native-write
+  refusal. The existing Shared / P3 / G2-surface coherency paths are untouched.
+- `NVMTLObjects.h/.m`: Private G2 mirror buffers never expose `contents`/`nvmtl_buf_cpu`, ignore
+  `didModifyRange:`, mark the G2 capture slot with `is_private`/mirror, and mark indexed draws with
+  `ibo_is_private`/`ibo_private_mirror`.
+- `nvmtl_native_render_g2_runtime.c/.h`: capture slot/draw fields, `mark_private_mirror()` API, and
+  fail-closed validation for VS, PS, vertex-descriptor buffers and IBO. A private slot without a G2
+  mirror is refused (so a P3-only backing cannot pass); a private mirror refusal carries the exact
+  status and latches `DESYNC` in the policy state.
+
+### 5.7 Deliberately not implemented / remaining limits
+
+- No live hardware probe, no SceneKit native run, no driver bundle build/sign/install, no live config
+  change. Live acceptance is still blocked pending the section 6 probe plan.
+- Unused declared buffer slots (`air.arg_unused`) and PR #244's Managed mirror are not on this base;
+  I4 remains future work.
+- 16-byte AIR alignment / declared-argument-span hardening (I6) and `ALIAS_SHADOW`/`ALIAS_TRUE` are not
+  implemented; only 4-byte VA alignment and `ALIAS_HOST` are implemented.
+- The A-side host alias still changes the RADV backing of an admitted Private buffer to host-visible
+  system memory (same placement trade-off as P3, now gated). A true zero-copy physical alias remains
+  future work.
+- The earlier 11:28 WindowServer crash on the Wave 18B image, and the exact SceneKit pass-shape root
+  cause of the P3 GPU hang, remain un-isolated.
 
 ## 6. Isolated probe plan (owner-gated; NOT executed in this audit)
 
@@ -354,8 +398,8 @@ driver log under `NVMTL_RENDER_G2_LOG=1`, no `NVMTL_COMPUTE_P3`, no compute back
 - **1B private offset 0:** PS reads a `MTLStorageModePrivate` 256 KiB buffer at offset 0 (new gate,
   `ALIAS_HOST`), single draw, single submit, readback compare. Expect native draw, exact pixels, no
   fault.
-- **1C offsets:** repeat 1B at offsets 16, 256, 4096 and the last valid 16-aligned offset; misaligned
-  offsets 4 and 8 must refuse `mask=0x10` with zero submissions.
+- **1C offsets:** repeat 1B at 4-byte-aligned offsets 4, 16, 256, 4096 and the last valid 4-aligned
+  offset; misaligned offsets +1/+2/+3 must refuse `mask=0x10` with zero submissions.
 - **1D Managed only:** synthetic G2 pass with a Managed VBO/IBO, no Private buffer, to separate PR #244's
   Managed mirror path.
 - **1E combined:** Managed VBO/IBO + Private PS buffer, one draw.
@@ -380,8 +424,9 @@ WindowServer PID, no reboot, 4x MSAA still fail-closed.
 
 ## 7. Open items / owner decisions
 
-- Choose the alias model: `ALIAS_HOST` (userland only, accepted memory-placement change for admitted
-  Private buffers) or wait for `ALIAS_TRUE` (kernel/Phx/RADV import work, owner-approved).
+- Owner approved the read-only A -> B mirror design and `ALIAS_HOST` (userland only; accepted
+  memory-placement change for admitted Private buffers). `ALIAS_TRUE` remains future work requiring
+  owner approval for kernel/Phx/RADV import work.
 - Approve any live probe window and the exact process allowlist; approve the new gate name/scope.
 - Capture the exact SceneKit PS slot/offset before a live attempt.
 - Decide whether `NVMTL_COMPUTE_P3` should be made unable to create G2-admissible backings (recommended:
@@ -394,9 +439,12 @@ WindowServer PID, no reboot, 4x MSAA still fail-closed.
 - `docs/wave18c-scenekit-followup.md` (PR #244).
 - `docs/NATIVE-RENDER-G2-METAL-OPTIN.md`, `docs/NATIVE-COMPUTE-P3.md`,
   `docs/STAGE3-AIR-NIR-GRAPHICS-ABI-V2.md`.
-- `src/nmplugin/nvmtl_native_render_g2_runtime.c` (PS/VS validation),
-  `src/nmplugin/nvmtl_native_render_g2_runtime.h` (refusal masks),
-  `src/nmplugin/nvmtl_native_buf_coh.h` (coherency), `src/nmplugin/NVMTLDevice.m` (buffer creation),
-  `src/nmplugin/nvmtl_vk.c` (G2 commit, native buf create), `src/nmplugin/nvmtl_native_async.c`
-  (timeout/transport), `src/nmplugin/NVMTLEventSync.m` (RADV boundaries).
-- `tests/test_item275_private_buffer_g2_contract.py` (offline contract + executable model).
+- `src/nmplugin/nvmtl_native_render_g2_runtime.c` (PS/VS/IBO private validation),
+  `src/nmplugin/nvmtl_native_render_g2_runtime.h` (refusal masks and capture fields),
+  `src/nmplugin/nvmtl_g2_private_mirror.h` (Item 275 A-authoritative mirror policy),
+  `src/nmplugin/nvmtl_native_buf_coh.h` (general coherency), `src/nmplugin/NVMTLDevice.m` (buffer
+  creation), `src/nmplugin/nvmtl_vk.c` (G2 commit, mirror creation/coherency wiring),
+  `src/nmplugin/nvmtl_native_async.c` (timeout/transport), `src/nmplugin/NVMTLEventSync.m`
+  (RADV boundaries).
+- `tests/test_g2_private_mirror.c` (Item 275 policy/coherency offline suite) and
+  `tests/test_item275_private_buffer_g2_contract.py` (contract + executable model).

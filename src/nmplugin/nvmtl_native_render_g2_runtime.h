@@ -569,6 +569,10 @@ typedef struct {
     uint64_t ibo_buf_size;
     uint64_t ibo_offset;
     void    *ibo_native_buf;
+    /* Item 275: index buffer storage is MTLStorageModePrivate; G2 requires a G2 private mirror
+     * (never a compute-P3-only backing). ibo_private_mirror is an opaque nvmtl_g2_pmirror *. */
+    int      ibo_is_private;
+    void    *ibo_private_mirror;
 } nvmtl_g2_runtime_draw_desc;
 
 typedef struct nvmtl_g2_runtime_capture nvmtl_g2_runtime_capture;
@@ -632,6 +636,13 @@ void nvmtl_g2_runtime_capture_set_fragment_buffer(nvmtl_g2_runtime_capture *cap,
                                                   uint64_t va_b, uint64_t va_a,
                                                   void *native_buf, uint64_t size,
                                                   uint64_t offset);
+/* Item 275: mark a bound VS/PS slot as MTLStorageModePrivate and attach its G2 private mirror
+ * (opaque nvmtl_g2_pmirror *, NULL when the gate is off or the backing is not a G2 mirror).
+ * A private slot without a G2 mirror is refused fail-closed; compute-P3 backings are not
+ * G2-admissible. No-op if the slot is not currently bound. */
+void nvmtl_g2_runtime_capture_mark_private_mirror(nvmtl_g2_runtime_capture *cap,
+                                                  int is_fragment, uint32_t slot,
+                                                  void *private_mirror);
 /* Wave 7C / P10-3b: bounded fragment texture/sampler bindings. IOSurface surfaces resolve
  * their VMID-B VA through the process-global selector-23 import cache (or per-capture override)
  * and pin a refcounted lease released on capture destroy / fence retirement. */
