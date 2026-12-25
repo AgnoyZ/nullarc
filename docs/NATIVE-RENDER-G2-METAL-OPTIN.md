@@ -275,4 +275,6 @@ former generic `0x10` collapse at the event-overflow, mixed-encoder and multipas
 - `tools/metal_realapp_mtkview_probe.m`: minimal MTKView app (private depth + sRGB drawable + 3
   pipelines / 6 draws per frame).
 - `tools/metal_realapp_scenekit_probe.m`: SceneKit offscreen harness documenting 4x MSAA fail-closed
-  (`0x400` / resolve `0x800`; deferred to Wave 17).
+  (`0x400` / resolve `0x800`; deferred to Wave 17). Item 291 adds live-only `--snapshot-out PATH`
+  frame-0 1x PNG export for CPU-only RADV-control comparison with `tools/pixel_diff.py`
+  (`docs/item291-scenekit-pixel-diff.md`).

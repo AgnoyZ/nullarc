@@ -3172,8 +3172,14 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
+
+# ---- Item 291: SceneKit 1x snapshot PNG export + CPU-only deterministic RADV-control pixel diff (offline only) ----
+.PHONY: test-item291-scenekit-pixel-diff
+test-item291-scenekit-pixel-diff:
+	python3 -B tests/test_item291_scenekit_pixel_diff.py
+	@echo "test-item291-scenekit-pixel-diff: OK (SceneKit 1x PNG export live-only, offline gpu_calls=0; deterministic pixel diff exact/within/over tolerance, dimensions/format/malformed; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
 $(TEST_BIN_DIR)/test_g2_private_mirror: tests/test_g2_private_mirror.c \

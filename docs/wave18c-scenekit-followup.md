@@ -95,6 +95,10 @@ commit-time snapshot is used. Private mirror creation stays behind `NVMTL_RENDER
     ordered Managed snapshot mirror, sticky DESYNC and default-OFF gate.
   - `tests/test_wave18c_followup_contract.py` pins this follow-up contract and the frozen
     `GFX_TEX_EXT` / G2 Private / G2 Managed / 4x MSAA / `kKextBuild=36` invariants.
+  - Item 291 (`docs/item291-scenekit-pixel-diff.md`) adds the live-only `--snapshot-out` 1x PNG
+    export and the CPU-only `tools/pixel_diff.py` RADV-control comparison test
+    (`test-item291-scenekit-pixel-diff`); offline modes remain `gpu_calls=0` and no live run is
+    claimed.
 - No `libnullarc_air_nir.dylib` rebuild: the compiled layout still includes dense unused-buffer
   slots and the runtime supplies safe placeholders; `libnullarc_air_nir.dylib` stays
   `E9C202C9-9852-39FF-A646-BD0B5D3D0E85` / `adc8e082`.
