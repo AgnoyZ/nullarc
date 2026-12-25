@@ -333,6 +333,36 @@ const char *nvmtl_g1_shadow_diff_skip_reason_name(nvmtl_g1_shadow_diff_skip_reas
     }
 }
 
+/* Wave 18C (Item 273): static skip-reason string used for the NVMTL_RENDER_G2_LOG=1 mp-refuse line.
+ * Names the exact skip enum so a shadow-diff refusal that never reached multipass encode still reports a
+ * non-empty, truthful reason (mp_mask=0x0 g2_mask=0x0). Never returns NULL or "". */
+const char *nvmtl_g1_shadow_diff_skip_reason_str(uint32_t skip_code)
+{
+    switch (skip_code) {
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_DISABLED:
+        return "shadow-diff disabled (NVMTL_G1_DIFF_SKIP_DISABLED)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT:
+        return "shadow-diff unsupported color0 format (NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM:
+        return "shadow-diff target geometry unavailable (NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_ALLOC_FAILED:
+        return "shadow-diff shadow BO allocation failed (NVMTL_G1_DIFF_SKIP_ALLOC_FAILED)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL:
+        return "shadow-diff native submit failed (NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL:
+        return "shadow-diff native wait failed (NVMTL_G1_DIFF_SKIP_NATIVE_WAIT_FAIL)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL:
+        return "shadow-diff RADV reference readback failed (NVMTL_G1_DIFF_SKIP_REF_READBACK_FAIL)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_COMPARE_INVALID:
+        return "shadow-diff comparison invalid (NVMTL_G1_DIFF_SKIP_COMPARE_INVALID)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED:
+        return "shadow-diff skips same-CB multi-pass sequences (NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED)";
+    case (uint32_t)NVMTL_G1_DIFF_SKIP_NONE:
+    default:
+        return "shadow-diff skipped (NVMTL_G1_DIFF_SKIP_NONE)";
+    }
+}
+
 void nvmtl_g1_shadow_diff_set_log_sink(nvmtl_g1_shadow_diff_log_sink_fn fn, void *user)
 {
     pthread_mutex_lock(&g_diff_lock);
