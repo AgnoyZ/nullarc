@@ -5226,11 +5226,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
          * NVMTL_AIR_COMPILER_TEX=1) opt-in is active, bounded to 2..NVMTL_G2_SURFACE_MAX_ARRAY_LAYERS layers.
          * Non-2D / mipmapped / arrayed / multisampled textures stay strictly fail-closed without the token. */
         const int gfx_tex_ext = nvmtl_air_nir_gfx_tex_ext_enabled();
-        if (!nvmtl_g2_sampled_texture_supported_ex((uint32_t)[nt textureType],
-                                                   (uint32_t)[nt mipmapLevelCount],
-                                                   (uint32_t)[nt arrayLength],
-                                                   (uint32_t)[nt sampleCount],
-                                                   gfx_tex_ext)) {
+        /* Wave 19 / Item 292: the sampled-texture shape verdict is DEFERRED to encode-time PS liveness.
+         * A bound texture slot the compiled PS never declares (SceneKit binds a 2DArray texture to an AIR
+         * !"air.arg_unused" texture argument) is inert and pruned; a live declared slot still fails closed
+         * with UNSUPPORTED_TEXTURE / non2d_or_mip_tex. */
+        const int tex_shape_ok = nvmtl_g2_sampled_texture_supported_ex((uint32_t)[nt textureType],
+                                                                       (uint32_t)[nt mipmapLevelCount],
+                                                                       (uint32_t)[nt arrayLength],
+                                                                       (uint32_t)[nt sampleCount],
+                                                                       gfx_tex_ext);
+        if (!tex_shape_ok) {
             /* Wave 18B (Item 272): record the exact rejected texture shape for capture diagnostics. */
             nvmtl_g2_runtime_capture_note_texture_shape(_g2Cap, (uint32_t)i,
                                                         (uint32_t)[nt textureType],
@@ -5238,13 +5243,19 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                                         (uint32_t)[nt arrayLength],
                                                         (uint32_t)[nt sampleCount],
                                                         (uint32_t)[nt pixelFormat]);
-            nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);
         }
         /* Wave 17 integration: explicit-format T# forwarding (R16F/RG16F/R32F/R32UInt/R32SInt/BGR10A2/sRGB/
          * RGBA32F and sampleable linear D32F/D16). Unsupported formats map to INVALID (0) and fall back to the
          * legacy surface-format path; non-linear tiling fails closed inside the runtime T# encode. */
         const uint32_t g2_fmt = (uint32_t)nvmtl_g2_runtime_tex_format_from_mtl((uint32_t)[nt pixelFormat]);
         nvmtl_g2_runtime_capture_set_frag_texture_ex(_g2Cap, (uint32_t)i, &gsurf, g2_fmt);
+        if (!tex_shape_ok)
+            nvmtl_g2_runtime_capture_note_texture_shape_deferred(_g2Cap, (uint32_t)i,
+                                                                 (uint32_t)[nt textureType],
+                                                                 (uint32_t)[nt mipmapLevelCount],
+                                                                 (uint32_t)[nt arrayLength],
+                                                                 (uint32_t)[nt sampleCount],
+                                                                 (uint32_t)[nt pixelFormat]);
         if (fRoot && fRoot->_backBuf && fRoot->_backBuf->_nativeBuf) {
             nvmtl_g2_runtime_capture_add_native_buf(_g2Cap,
                                                     fRoot->_backBuf->_nativeBuf,

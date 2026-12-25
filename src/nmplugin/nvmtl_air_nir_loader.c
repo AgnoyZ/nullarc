@@ -2357,6 +2357,88 @@ int nvmtl_air_nir_parse_graphics_buffer_usage(const char *ll, uint32_t stage,
     return 1;
 }
 
+/* Wave 19 / Item 292: strict presence check for the entry-point argument metadata list. The shared binding
+ * parser tolerates a missing argument child as an empty argument list; texture liveness must not treat missing
+ * metadata as "no live textures", so the usage helper requires the child list to exist first. */
+static int air_gfx_args_list_present(const char *ll, const char *stage_key)
+{
+    size_t klen = 0;
+    const char *kl = air_find_meta_line(ll, stage_key, &klen);
+    if (!kl) return 0;
+    size_t kblen = 0;
+    const char *kbody = air_meta_body(kl, klen, &kblen);
+    if (!kbody) return 0;
+    const char *kp = kbody;
+    char entry_id[48];
+    if (!air_next_ref(&kp, kbody + kblen, entry_id, sizeof entry_id)) return 0;
+    size_t elen = 0;
+    const char *el = air_find_meta_line(ll, entry_id, &elen);
+    if (!el) return 0;
+    size_t eblen = 0;
+    const char *ebody = air_meta_body(el, elen, &eblen);
+    if (!ebody) return 0;
+    const char *ep = ebody;
+    const char *eend = ebody + eblen;
+    unsigned child_idx = 0;
+    char ref[48];
+    while (air_next_ref(&ep, eend, ref, sizeof ref)) {
+        const unsigned cur = child_idx++;
+        if (cur == 0u) continue;   /* child 0 is the graphics output descriptor list */
+        size_t nlen = 0;
+        const char *nline = air_find_meta_line(ll, ref, &nlen);
+        if (!nline) continue;
+        size_t nblen = 0;
+        const char *nbody = air_meta_body(nline, nlen, &nblen);
+        if (!nbody || nblen < 3u || nbody[0] != '!' || nbody[1] != '{' || nbody[2] != '!') continue;
+        return 1;
+    }
+    return 0;
+}
+
+int nvmtl_air_nir_parse_graphics_texture_usage(const char *ll, uint32_t stage,
+                                               uint32_t *tex_mask_out,
+                                               uint32_t *samp_mask_out,
+                                               char *err, size_t err_len)
+{
+    if (err && err_len) err[0] = 0;
+    if (tex_mask_out) *tex_mask_out = 0u;
+    if (samp_mask_out) *samp_mask_out = 0u;
+    if (!ll || !tex_mask_out || !samp_mask_out ||
+        (stage != NULLARC_AIR_NIR_STAGE_VERTEX && stage != NULLARC_AIR_NIR_STAGE_FRAGMENT)) {
+        set_err(err, err_len, "invalid graphics texture-usage parse arguments");
+        return 0;
+    }
+    const char *stage_key = (stage == NULLARC_AIR_NIR_STAGE_VERTEX) ? "!air.vertex" : "!air.fragment";
+    if (!air_gfx_args_list_present(ll, stage_key)) {
+        set_err(err, err_len, "graphics texture usage metadata is unavailable");
+        return 0;
+    }
+    nvmtl_air_nir_gfx_binding_map bm;
+    char sub[160];
+    sub[0] = '\0';
+    if (!air_parse_graphics_bindings_impl(ll, stage, 0, 0u, 0u, 0u, 0, &bm, sub, sizeof sub)) {
+        set_err(err, err_len, sub[0] ? sub : "graphics texture usage metadata is unavailable");
+        return 0;
+    }
+    if (!bm.has_tex_slots || bm.n_tex_slots > NVMTL_AIR_NIR_MAX_TEX_SLOTS) {
+        set_err(err, err_len, "graphics texture usage metadata is out of bounds");
+        return 0;
+    }
+    uint32_t tm = 0u, sm = 0u;
+    for (uint32_t k = 0u; k < bm.n_tex_slots; k++) {
+        const uint32_t mi = bm.tex_slots[k].metal_index;
+        if (mi >= 32u) {
+            set_err(err, err_len, "graphics texture/sampler binding index is out of range");
+            return 0;
+        }
+        if (bm.tex_slots[k].kind == NVMTL_AIR_NIR_TEX_KIND_SAMPLER) sm |= (1u << mi);
+        else tm |= (1u << mi);
+    }
+    *tex_mask_out = tm;
+    *samp_mask_out = sm;
+    return 1;
+}
+
 /* ---- Wave 18C (Item 273): metadata-aware live-argument texture scan ------------------------------------------ */
 
 /* Parse `!"key", !"<value>"` within [s, s+n). Returns 1 parsed, 0 key absent, -1 key present but malformed. */

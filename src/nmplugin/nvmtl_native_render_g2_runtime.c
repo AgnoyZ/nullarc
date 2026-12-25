@@ -1090,6 +1090,13 @@ struct nvmtl_g2_runtime_capture {
     uint32_t tex_shape_format;
     /* Wave 18C W18C-NM2 (Item 273): bounded per-slot rejected-texture diagnostic log counter. */
     uint32_t tex_shape_logged;
+    /* Wave 19 / Item 292: sampled-texture shape rejections deferred to encode-time PS liveness resolution. */
+    uint32_t tex_shape_deferred_mask;
+    uint32_t tex_shape_deferred_type[NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES];
+    uint32_t tex_shape_deferred_mips[NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES];
+    uint32_t tex_shape_deferred_array[NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES];
+    uint32_t tex_shape_deferred_samples[NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES];
+    uint32_t tex_shape_deferred_format[NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES];
     int      buf_oob_valid;
     uint32_t buf_oob_slot;
     uint32_t buf_oob_stage;   /* 0 = vertex, 1 = fragment */
@@ -2146,6 +2153,7 @@ void nvmtl_g2_runtime_capture_set_frag_texture_ex(nvmtl_g2_runtime_capture *cap,
         }
         return;
     }
+    cap->tex_shape_deferred_mask &= ~(1u << slot);
     if (surf) {
         nvmtl_g1_surface_desc s = *surf;
         if (s.is_iosurface) g2_rt_capture_resolve_iosurface_vmidb(cap, &s);
@@ -2332,6 +2340,28 @@ void nvmtl_g2_runtime_capture_note_texture_shape(nvmtl_g2_runtime_capture *cap,
     cap->tex_shape_array = array_length;
     cap->tex_shape_samples = sample_count;
     cap->tex_shape_format = mtl_pixel_format;
+}
+
+void nvmtl_g2_runtime_capture_note_texture_shape_deferred(nvmtl_g2_runtime_capture *cap,
+                                                          uint32_t slot,
+                                                          uint32_t mtl_tex_type,
+                                                          uint32_t mip_levels,
+                                                          uint32_t array_length,
+                                                          uint32_t sample_count,
+                                                          uint32_t mtl_pixel_format)
+{
+    if (!cap || cap->finalized || slot >= NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES) return;
+    cap->tex_shape_deferred_mask |= (1u << slot);
+    cap->tex_shape_deferred_type[slot] = mtl_tex_type;
+    cap->tex_shape_deferred_mips[slot] = mip_levels;
+    cap->tex_shape_deferred_array[slot] = array_length;
+    cap->tex_shape_deferred_samples[slot] = sample_count;
+    cap->tex_shape_deferred_format[slot] = mtl_pixel_format;
+}
+
+uint32_t nvmtl_g2_runtime_capture_deferred_texture_mask(const nvmtl_g2_runtime_capture *cap)
+{
+    return cap ? cap->tex_shape_deferred_mask : 0u;
 }
 
 void nvmtl_g2_runtime_capture_note_attachment_subresource(nvmtl_g2_runtime_capture *cap,
@@ -5119,6 +5149,31 @@ static void g2_rt_shadow_compile_diagnose(const nvmtl_g2_runtime_capture *cap)
     }
 }
 
+/* Wave 19 / Item 292: declared [[texture(N)]] / [[sampler(N)]] Metal slot masks for a compiled PS. Unused
+ * !"air.arg_unused" arguments occupy no binding slot, so a bound-but-undeclared texture/sampler is inert
+ * (Metal semantics) and is pruned before Set-0 table construction. */
+static uint32_t g2_rt_compiled_live_slot_mask(const nvmtl_g1_runtime_compiled_shader *psc, int want_sampler)
+{
+    if (!psc || !psc->has_textures) return 0u;
+    const uint32_t cap = want_sampler ? NVMTL_G2_RUNTIME_MAX_FRAG_SAMPLERS
+                                      : NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES;
+    const uint32_t cap_bits = (cap >= 31u) ? 0xFFFFFFFFu : ((1u << cap) - 1u);
+    uint32_t m = 0u;
+    if (psc->has_binding_map) {
+        for (uint32_t k = 0u; k < psc->tex_slot_count && k < NVMTL_G1_MAX_TEX_SLOTS; k++) {
+            const int is_samp = (psc->tex_slots[k].kind == NVMTL_G1_TEX_SLOT_KIND_SAMPLER) ? 1 : 0;
+            if (is_samp != (want_sampler ? 1 : 0)) continue;
+            const uint32_t mi = psc->tex_slots[k].metal_index;
+            if (mi < cap) m |= (1u << mi);
+        }
+    } else if (want_sampler) {
+        for (uint32_t i = 0u; i < psc->n_samplers && i < cap; i++) m |= (1u << i);
+    } else {
+        for (uint32_t i = 0u; i < psc->n_textures && i < cap; i++) m |= (1u << i);
+    }
+    return m & cap_bits;
+}
+
 /* Wave 18B (Item 272): build the Set-0 T#/S# descriptor table bytes for one draw's PS + texture/sampler
  * snapshot. Up to 8 T# + 8 S# in one Set-0 table (16 slots x 32B = 512B). Wave 15B (Item 264): table slot
  * order and the Metal [[texture(N)]] / [[sampler(N)]] indices come from the parsed AIR binding map, so
@@ -5424,6 +5479,58 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     const nvmtl_g2_runtime_pipeline *pd = &pipe->desc;
     if (!pipe->vs_air || !pipe->vs_air[0] || !pipe->ps_air || !pipe->ps_air[0])
         return g2_rt_fail(NVMTL_G2_FB_SHADER_COMPILE_REJECT, "missing shader AIR");
+
+    /* Wave 19 / Item 292: resolve deferred sampled-texture shape rejections against each draw's PS declared
+     * texture slots before compilation. A bound texture the PS never declares (e.g. SceneKit's
+     * !"air.arg_unused" texture2d_array bindings) is inert; a live declared slot keeps the historical
+     * fail-closed UNSUPPORTED_TEXTURE / non2d_or_mip_tex verdict. Unknown AIR metadata stays all-live. */
+    if (cap->tex_shape_deferred_mask != 0u) {
+        const uint32_t frag_bits = (1u << NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES) - 1u;
+        uint32_t live_tex_mask[NVMTL_G2_RUNTIME_MAX_PIPELINES];
+        uint8_t live_tex_known[NVMTL_G2_RUNTIME_MAX_PIPELINES];
+        memset(live_tex_known, 0, sizeof live_tex_known);
+        for (uint32_t pidx = 0u; pidx < cap->n_pipes; pidx++) live_tex_mask[pidx] = frag_bits;
+        for (uint32_t di = 0u; di < cap->draw_count; di++) {
+            const uint32_t pidx = cap->draw_pipe_idx[di];
+            if (pidx >= cap->n_pipes) continue;
+            if (!live_tex_known[pidx]) {
+                live_tex_known[pidx] = 1u;
+                const g2_rt_pipeline *lpl = &cap->pipes[pidx];
+                uint32_t tm = 0u, sm = 0u;
+                char terr[160];
+                terr[0] = '\0';
+                if (lpl->ps_air && lpl->ps_air[0] &&
+                    nvmtl_air_nir_parse_graphics_texture_usage(lpl->ps_air,
+                                                               NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                               &tm, &sm, terr, sizeof terr))
+                    live_tex_mask[pidx] = tm & frag_bits;
+            }
+            const uint32_t bad_live = cap->tex_shape_deferred_mask &
+                                      cap->draw_frag_tex_mask[di] & live_tex_mask[pidx];
+            if (bad_live == 0u) continue;
+            uint32_t sl = 0u;
+            while (sl < NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES && (bad_live & (1u << sl)) == 0u) sl++;
+            nvmtl_g2_runtime_capture *mcap = (nvmtl_g2_runtime_capture *)cap;
+            if (sl < NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES) {
+                mcap->tex_shape_valid = 1;
+                mcap->tex_shape_slot = sl;
+                mcap->tex_shape_type = mcap->tex_shape_deferred_type[sl];
+                mcap->tex_shape_mips = mcap->tex_shape_deferred_mips[sl];
+                mcap->tex_shape_array = mcap->tex_shape_deferred_array[sl];
+                mcap->tex_shape_samples = mcap->tex_shape_deferred_samples[sl];
+                mcap->tex_shape_format = mcap->tex_shape_deferred_format[sl];
+            }
+            g2_rt_capture_latch(mcap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE, NVMTL_G2_CAP_DIAG_NON2D_OR_MIP_TEX);
+            char diag[384];
+            nvmtl_g2_runtime_capture_format_diag(cap, diag, sizeof diag);
+            (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                           "sampled texture shape rejected on live PS slot: %s", diag);
+            g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+            const int r = g2_rt_fail(cap->ineligible_mask, g2_rt_tls_err_buf);
+            if (fail_mask_out) *fail_mask_out = g2_rt_last_fail_mask;
+            return r;
+        }
+    }
 
     uint64_t fail_mask = NVMTL_G2_FB_NONE;
     const char *fail_msg = "G2 encode failure";
@@ -6083,9 +6190,15 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             uint32_t tbytes = 0u;
             uint64_t fmask = NVMTL_G2_FB_NONE;
             const char *fmsg = NULL;
+            /* Wave 19 / Item 292: Metal semantics prune bound-but-undeclared texture/sampler slots
+             * (e.g. SceneKit unused texture args); only slots the compiled PS declares enter Set-0. */
+            const uint32_t eff_tex_mask = cap->draw_frag_tex_mask[i] &
+                                          g2_rt_compiled_live_slot_mask(psc, 0);
+            const uint32_t eff_samp_mask = cap->draw_frag_samp_mask[i] &
+                                           g2_rt_compiled_live_slot_mask(psc, 1);
             if (g2_rt_build_set0_table(psc, cap->draw_frag_tex[i], cap->draw_frag_tex_fmt[i],
-                                       cap->draw_frag_tex_mask[i], cap->draw_frag_samp[i],
-                                       cap->draw_frag_samp_compare[i], cap->draw_frag_samp_mask[i],
+                                       eff_tex_mask, cap->draw_frag_samp[i],
+                                       cap->draw_frag_samp_compare[i], eff_samp_mask,
                                        cand, (uint32_t)sizeof cand, &tbytes, &fmask, &fmsg) != 0) {
                 fail_mask = fmask ? fmask : NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
                 fail_msg = fmsg ? fmsg : "Set-0 table build failed";
