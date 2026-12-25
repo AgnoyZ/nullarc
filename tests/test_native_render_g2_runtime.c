@@ -4182,10 +4182,20 @@ static void test_p10_3b_msaa4x_resolve(void)
         uint64_t span = 0ull;
         CHECK(nvmtl_g2_runtime_capture_color0_shadow_span(cap, &span) == 0 && span == 16384ull,
               "W14C 1x color0 shadow span = pitch * height = 16384");
+        /* Item 277: only a successful color0 redirect marks the capture as an isolated shadow-diff
+         * submission for the G2 commit coherency-ownership bypass. */
+        CHECK(nvmtl_g2_runtime_capture_shadow_diff_active(NULL) == 0,
+              "Item 277 NULL capture is not shadow-diff active");
+        CHECK(nvmtl_g2_runtime_capture_shadow_diff_active(cap) == 0,
+              "Item 277 fresh capture is not shadow-diff active");
         CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap, 0x0000001040000000ull, 16384ull) == 0,
               "W14C 1x shadow override accepts a full-span shadow BO");
+        CHECK(nvmtl_g2_runtime_capture_shadow_diff_active(cap) == 1,
+              "Item 277 successful shadow color0 override marks the capture shadow-diff active");
         CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap, 0x0000001040000000ull, 16383ull) != 0,
               "W14C shadow override refuses an undersized shadow BO");
+        CHECK(nvmtl_g2_runtime_capture_shadow_diff_active(cap) == 1,
+              "Item 277 rejected re-override leaves an already-redirected capture marked");
         nvmtl_g2_runtime_color_attachment ca4 = ca;
         ca4.sample_count = 4u;
         ca4.has_resolve = 1;
@@ -4197,6 +4207,17 @@ static void test_p10_3b_msaa4x_resolve(void)
         CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap, 0x0000001040000000ull, 65536ull) != 0,
               "W14C shadow override refuses 4x MSAA/resolve color0 even with 64 KiB");
         nvmtl_g2_runtime_capture_destroy(cap);
+
+        /* Item 277: a refused override on a fresh capture must NOT mark it shadow-diff active. */
+        nvmtl_g2_runtime_capture *cap2 = nvmtl_g2_runtime_capture_create();
+        CHECK(cap2 != NULL, "Item 277 shadow capture created");
+        nvmtl_g2_runtime_capture_set_pass_info(cap2, 1u, 0, 0, 0, 64u, 64u, 1u, 0, 0);
+        nvmtl_g2_runtime_capture_set_color_attachment(cap2, 0u, &ca);
+        CHECK(nvmtl_g2_runtime_capture_override_color0_va(cap2, 0x0000001040000000ull, 16383ull) != 0,
+              "Item 277 undersized shadow override on fresh capture refused");
+        CHECK(nvmtl_g2_runtime_capture_shadow_diff_active(cap2) == 0,
+              "Item 277 refused shadow override leaves the capture non-shadow-diff");
+        nvmtl_g2_runtime_capture_destroy(cap2);
     }
 }
 

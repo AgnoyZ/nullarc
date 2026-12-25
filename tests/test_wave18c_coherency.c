@@ -248,6 +248,78 @@ static void test_radv_access_classifier(void)
     CHECK(nvmtl_g2_plane_lookup(NULL, 0u, &a, &flags) == 0 && flags == 0u);
 }
 
+/* Wave 18C M2 follow-up (Item 277): offline model of the A4-M2 SceneKit shadow-diff sequence.
+ *
+ * Live evidence (A4-M2: NVMTL_RENDER_SHADOW_DIFF=1 + NVMTL_AIR_COMPILER_GFX_TEX_EXT=1, four snapshot
+ * frames): 3x `coh desync reject site=g2_commit plane=1 role=unknown desync=1 coh=BOTH_CLEAN
+ * in_flight_native=1 in_flight_radv=0 allow_overwrite=0` and g2_coh_desync_rejects=3.
+ *
+ * A G2 surface plane is VMID-B-only (radv_map == NULL). Each frame runs the native shadow-diff commit
+ * first (frame 1 reaches encode and fails closed without submitting -> release(ok=0); frames 2..4 hit
+ * the coherency gate), then the RADV reference submission writes the plane. `isolated` mirrors
+ * nvmtl_g2_runtime_capture_shadow_diff_active(): when set, the commit bridge skips all native-buffer
+ * coherency ownership (n_nb = 0).
+ */
+static uint32_t m2_shadow_diff_model(int isolated, int *out_desync, nvmtl_buf_coh *out_coh)
+{
+    nvmtl_buf_coh c;
+    nvmtl_coh_init(&c);
+    int fail_closed = 0; /* mirrors nvmtl_native_buf.desync */
+    uint32_t rejects = 0u;
+
+    for (int frame = 0; frame < 4; frame++) {
+        /* 1x G2 shadow-diff native commit (production passes planes = NULL -> allow_overwrite = 0). */
+        if (!isolated) {
+            (void)nvmtl_g2_coh_native_acquire(&c, 0 /* has_radv_alias */, &fail_closed);
+            if (fail_closed) {
+                /* Production coherency gate: !is_coherent && !pending_recover -> reject. The acquire
+                 * already moved state to BOTH_CLEAN with in_flight_native = 1 (matches the live log). */
+                CHECK(c.state == NVMTL_COH_BOTH_CLEAN && c.in_flight_native_refs == 1u);
+                rejects++;
+            }
+            /* Encode failure or desync reject: release with gpu_wrote = 0. */
+            (void)nvmtl_coh_native_release(&c, 0);
+        }
+
+        /* RADV reference submission: the user's plane is a write attachment (radv_wrote = 1). */
+        (void)nvmtl_g2_coh_radv_before(&c, 0 /* has_radv_alias */, &fail_closed);
+        (void)nvmtl_g2_coh_radv_after(&c, 1 /* gpu_wrote */, 0, &fail_closed);
+    }
+
+    if (out_desync) *out_desync = fail_closed;
+    if (out_coh) *out_coh = c;
+    return rejects;
+}
+
+static void test_m2_shadow_diff_desync_model(void)
+{
+    int desync = 0;
+    nvmtl_buf_coh c;
+    memset(&c, 0, sizeof c);
+
+    /* Pre-fix model: the shadow-diff commit acquires the original plane; frame 1 starts clean, and
+     * frames 2..4 see the desync latched by the previous RADV reference write -> exactly 3 rejects. */
+    const uint32_t legacy = m2_shadow_diff_model(0, &desync, &c);
+    CHECK(legacy == 3u); /* A4-M2 pre-fix model reproduces g2_coh_desync_rejects=3 */
+    CHECK(desync == 1);  /* sticky desync stays latched after the RADV reference writes the plane */
+    CHECK(c.state == NVMTL_COH_RADV && c.in_flight_native_refs == 0u && c.in_flight_radv_refs == 0u);
+
+    /* Isolated shadow-diff commit (Item 277 fix): no native coherency ownership -> 0 rejects; the RADV
+     * reference still proves the plane desynchronized for future normal reuse. */
+    desync = 0;
+    memset(&c, 0, sizeof c);
+    const uint32_t isolated = m2_shadow_diff_model(1, &desync, &c);
+    CHECK(isolated == 0u); /* Item 277 shadow-diff isolated commit records 0 desync rejects */
+    CHECK(desync == 1);    /* RADV reference write still latches sticky desync under shadow-diff */
+    CHECK(c.state == NVMTL_COH_RADV && c.in_flight_native_refs == 0u && c.in_flight_radv_refs == 0u);
+
+    /* Scoped fix: a later normal (non-shadow-diff) G2 commit on the same plane still refuses fail-closed. */
+    CHECK(nvmtl_g2_coh_native_usable(&c, desync) == 0);
+    CHECK(nvmtl_g2_coh_native_acquire(&c, 0, &desync) == NVMTL_G2_COH_FAIL_CLOSED);
+    CHECK(desync == 1 && c.state == NVMTL_COH_BOTH_CLEAN && c.in_flight_native_refs == 1u);
+    (void)nvmtl_coh_native_release(&c, 0);
+}
+
 int main(void)
 {
     test_clean_native_failure_restores_both_clean();
@@ -255,6 +327,7 @@ int main(void)
     test_radv_read_only_vs_write();
     test_full_plane_cpu_upload();
     test_radv_access_classifier();
+    test_m2_shadow_diff_desync_model();
     printf("test_wave18c_coherency: %d passed, %d failed (assertions=%d)\n",
            g_checks - g_failures, g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;

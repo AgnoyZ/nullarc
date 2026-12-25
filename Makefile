@@ -3157,9 +3157,10 @@ test-wave18c-nm3: $(TEST_BIN_DIR)/test_wave18c_coherency $(TEST_BIN_DIR)/test_na
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_multipass
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18b_integration_cross_track
 	python3 -B tests/test_wave18c_diag_contract.py
+	python3 -B tests/test_wave18c_m2_shadow_diff_desync.py
 	python3 -B tests/test_wave18b_multipass_clear.py
 	python3 -B tests/test_wave18b_integration_cross_track.py
-	@echo "test-wave18c-nm3: OK (W18C-NM3 clean native release, RADV read/write classification, full-plane desync clear & multipass mp-refuse; strictly offline)"
+	@echo "test-wave18c-nm3: OK (W18C-NM3 clean native release, RADV read/write classification, full-plane desync clear, Item 277 M2 shadow-diff desync model & multipass mp-refuse; strictly offline)"
 
 test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
