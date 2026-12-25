@@ -816,9 +816,16 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
     const int p3_priv_optin = !gNoNativeBuf && b->_storage == MTLStorageModePrivate &&
                               nvmtl_vk_native_p3_optin_process() &&
                               nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, (uint64_t)len);
+    /* Item 275 (G2-PB1): a separate, default-OFF Private mirror path for G2 native render. It is
+     * independent of compute/P3; when P3 also opts this buffer into its compute path, P3 keeps
+     * ownership of the backing and G2 refuses the Private binding (no private mirror). */
+    const int g2_priv_optin = !gNoNativeBuf && !p3_priv_optin &&
+                              b->_storage == MTLStorageModePrivate &&
+                              nvmtl_g2_pmirror_eligible(nvmtl_vk_native_render_g2_private_buf_optin_process(),
+                                                        1, 1, (uint64_t)len);
     int hv = (b->_storage == MTLStorageModeShared) ||
              (b->_storage == MTLStorageModeManaged && getenv("NVMTL_MANAGED_SYSMEM")) ||
-             p3_priv_optin;
+             p3_priv_optin || g2_priv_optin;
     if (nvmtl_vk_buffer_create(len, (hv && b->_storage == MTLStorageModeShared) ? 2 : hv, &b->_b)) {
         if (hv) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
         nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
@@ -840,11 +847,17 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
     if (!gNoNativeBuf && !b->_hostPtr && !b->_shadow.map && !b->_heap && !b->_subHeap && !b->_b.imported) {
         if (b->_storage == MTLStorageModeShared && b->_b.map && nvmtl_vk_native_any_optin_process())
             b->_nativeBuf = nvmtl_vk_native_buf_create(NULL, b->_b.map, len);
+        else if (g2_priv_optin && b->_b.map)
+            b->_nativeBuf = nvmtl_vk_native_buf_create_g2_private(NULL, b->_b.map, len);
         else if (p3_priv_optin && b->_b.map)
             b->_nativeBuf = nvmtl_vk_native_buf_create_private(NULL, b->_b.map, len);
     }
     nvlog("newBufferWithLength:%lu storage %d -> %p%s%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b,
-          b->_b.map ? "" : " VRAM", b->_nativeBuf ? " native-backed (VMID B zero-copy)" : ""); return b; }
+          b->_b.map ? "" : " VRAM",
+          b->_nativeBuf ? (nvmtl_vk_native_buf_is_g2_private(b->_nativeBuf)
+                               ? " native-backed (G2 private A->B mirror)"
+                               : " native-backed (VMID B zero-copy)")
+                       : ""); return b; }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt {
     int priv = (((opt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModePrivate);

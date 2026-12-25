@@ -1140,6 +1140,8 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents {
     nvmtl_buf_settle(self);
+    /* Item 275: Private G2 mirror buffers stay GPU-only; never expose the internal B mapping. */
+    if (_nativeBuf && nvmtl_vk_native_buf_is_g2_private(_nativeBuf)) return NULL;
     if (_shadow.map) return _shadow.map;
     if (_hostPtr) return _hostPtr;
     if (_nativeBuf) {
@@ -1153,6 +1155,9 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (NSUInteger)length { return _b.size; }
 - (void)didModifyRange:(NSRange)r {
     nvmtl_buf_settle(self);
+    /* Item 275: A is authoritative for a G2 private mirror; CPU range writes are not a legal
+     * update path for MTLStorageModePrivate and must not touch the mirror. */
+    if (_nativeBuf && nvmtl_vk_native_buf_is_g2_private(_nativeBuf)) return;
     if (_shadow.map) {
         if (r.location >= _b.size) return;
         NSUInteger n = MIN(r.length, _b.size - r.location);
@@ -4204,12 +4209,17 @@ static void nvmtl_g2_capture_bind_buffer(NVMTLCommandBuffer *cb,
     }
     const uint64_t va_b = nb->_nativeBuf ? (nvmtl_vk_native_buf_va(nb->_nativeBuf) + off) : 0ull;
     const uint64_t va_a = nvmtl_vk_buffer_address(&nb->_b) + off;
+    /* Item 275: a Private binding is G2-admissible only through its G2 private mirror; mark the
+     * slot even when the mirror is absent so G2 refuses compute-P3-only private backings. */
+    const int is_priv = (nb->_storage == MTLStorageModePrivate) ? 1 : 0;
+    void *pm = is_priv ? nvmtl_vk_native_buf_g2_private_mirror(nb->_nativeBuf) : NULL;
     if (is_fragment)
         nvmtl_g2_runtime_capture_set_fragment_buffer(cap, slot, va_b, va_a, nb->_nativeBuf,
                                                      (uint64_t)nb->_b.size, off);
     else
         nvmtl_g2_runtime_capture_set_vertex_buffer(cap, slot, va_b, va_a, nb->_nativeBuf,
                                                    (uint64_t)nb->_b.size, off, stride);
+    if (is_priv) nvmtl_g2_runtime_capture_mark_private_mirror(cap, is_fragment, slot, pm);
 }
 
 /* Current dynamic vertex stride for a buffer slot (0 = unset/static). */
@@ -5782,6 +5792,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         g2dd.ibo_va_a = nvmtl_vk_buffer_address(&b->_b) + (uint64_t)off;
         g2dd.ibo_buf_size = (uint64_t)b->_b.size;
         g2dd.ibo_offset = (uint64_t)off;
+        g2dd.ibo_is_private = (b->_storage == MTLStorageModePrivate) ? 1 : 0;
+        g2dd.ibo_private_mirror = g2dd.ibo_is_private
+            ? nvmtl_vk_native_buf_g2_private_mirror(b->_nativeBuf) : NULL;
         nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
     }
 }
