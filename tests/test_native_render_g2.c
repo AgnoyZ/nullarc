@@ -1845,6 +1845,128 @@ static void test_wave18b_per_draw_ps_desc_table(void)
     }
 }
 
+/* Patch every value dword of a register inside an IB; returns the number of writes patched. */
+static int patch_all_reg_values(uint32_t *ib, size_t ndw, uint32_t target_reg, uint32_t new_val)
+{
+    size_t pos = 0u;
+    int n = 0;
+    while (pos < ndw) {
+        const uint32_t hdr = ib[pos];
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = (hdr >> 16) & 0x3FFFu;
+        const uint32_t payload = (op == NVMTL_GFX11_PKT3_NOP && cnt == 0x3FFFu) ? 0u : (cnt + 1u);
+        if (pos + 1u + payload > ndw) break;
+        uint32_t space_base = 0u;
+        if (op == NVMTL_GFX11_PKT3_SET_CONTEXT_REG) space_base = NVMTL_GFX11_CONTEXT_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_SH_REG) space_base = NVMTL_GFX11_SH_REG_BASE;
+        else if (op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG || op == NVMTL_GFX11_PKT3_SET_UCONFIG_REG_INDEX)
+            space_base = NVMTL_GFX11_UCONFIG_REG_BASE;
+        if (space_base != 0u && payload >= 2u) {
+            const uint32_t base_reg = space_base + ((ib[pos + 1u] & 0xFFFFu) << 2);
+            for (uint32_t i = 0u; i < payload - 1u; i++) {
+                if (base_reg + i * 4u == target_reg) { ib[pos + 2u + i] = new_val; n++; }
+            }
+        }
+        pos += 1u + payload;
+    }
+    return n;
+}
+
+/* Wave 18C W18C-NM2 (Item 273): GFX11 1x SPI_BARYC_CNTL whitelist {0x00000000, 0x00020000}. */
+static void test_wave18c_spi_baryc_whitelist(void)
+{
+    uint32_t storage[4096];
+    uint32_t work[4096];
+    nvmtl_gfx11_ib ib;
+    nvmtl_g2_validate_info_t vinfo;
+
+    /* Raw IB validator: both whitelist values accepted and recorded. */
+    static const uint32_t good[] = { 0x00000000u, 0x00020000u };
+    for (size_t i = 0u; i < sizeof good / sizeof good[0]; i++) {
+        nvmtl_g2_draw_t d = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        d.ps.spi_baryc_cntl = good[i];
+        if (good[i] == 0x00000000u) {
+            d.ps.spi_ps_input_ena = 0x00000F02u;
+            d.ps.spi_ps_input_addr = 0x00000F02u;
+        }
+        nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+        CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK &&
+              nvmtl_g2_validate_ib_ex(ib.buf, ib.ndw, 1, 1, &vinfo) == NVMTL_G2_OK &&
+              vinfo.saw_spi_baryc_cntl == 1 && vinfo.spi_baryc_cntl_val == good[i],
+              "W18C raw IB validator accepts whitelist SPI_BARYC_CNTL");
+    }
+
+    /* Invalid bits: CENTROID (0x10000), reserved (0x30000), POS_FLOAT_ULC (bit 20), FRONT_FACE_ALL_BITS (bit 24). */
+    static const uint32_t bad[] = { 0x00010000u, 0x00030000u, 0x00100000u, 0x01000000u, 0x000A0000u };
+    {
+        nvmtl_g2_draw_t d = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        d.ps.spi_baryc_cntl = 0x00020000u;
+        nvmtl_g2_pass_desc_t p = make_base_3d_pass(&d, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+        nvmtl_gfx11_ib_init(&ib, storage, sizeof storage / sizeof storage[0]);
+        CHECK(nvmtl_g2_emit_pass(&ib, &p, NULL) == NVMTL_G2_OK &&
+              nvmtl_g2_validate_ib_ex(ib.buf, ib.ndw, 1, 1, &vinfo) == NVMTL_G2_OK,
+              "W18C baseline pass emits for raw BARYC tamper tests");
+        for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; i++) {
+            memcpy(work, ib.buf, ib.ndw * sizeof(uint32_t));
+            CHECK(patch_all_reg_values(work, ib.ndw, NVMTL_R_0286E0_SPI_BARYC_CNTL, bad[i]) > 0,
+                  "W18C patched SPI_BARYC_CNTL value dword");
+            CHECK(nvmtl_g2_validate_ib_ex(work, ib.ndw, 1, 1, &vinfo) == NVMTL_G2_ERR_VALIDATE &&
+                  vinfo.error_reason &&
+                  strstr(vinfo.error_reason, "SPI_BARYC_CNTL not in {0x00000000, 0x00020000}") != NULL,
+                  "W18C raw IB validator rejects non-whitelist SPI_BARYC_CNTL");
+        }
+    }
+
+    /* Multipass validator: accept SAMPLE (0x00020000) and CENTER (0x00000000); reject invalid bits. */
+    static const uint32_t mp_vals[2] = { 0x00020000u, 0x00000000u };
+    for (size_t i = 0u; i < 2u; i++) {
+        nvmtl_g2_draw_t md = make_base_3d_draw(1u, 0, NVMTL_G2_INDEX_NONE);
+        md.ps.spi_baryc_cntl = mp_vals[i];
+        if (mp_vals[i] == 0x00000000u) {
+            md.ps.spi_ps_input_ena = 0x00000F02u;
+            md.ps.spi_ps_input_addr = 0x00000F02u;
+        }
+        nvmtl_g2_pass_desc_t mp = make_base_3d_pass(&md, 1u, NVMTL_G2_DEPTH_FMT_NONE);
+        mp.fence_va = 0ull;
+        mp.fence_seq = 0ull;
+        uint32_t s1[2048], s2[2048], comb[8192];
+        nvmtl_gfx11_ib b1, b2, mib;
+        nvmtl_gfx11_ib_init(&b1, s1, sizeof s1 / sizeof s1[0]);
+        nvmtl_gfx11_ib_init(&b2, s2, sizeof s2 / sizeof s2[0]);
+        CHECK(nvmtl_g2_emit_pass(&b1, &mp, NULL) == NVMTL_G2_OK &&
+              nvmtl_g2_emit_pass(&b2, &mp, NULL) == NVMTL_G2_OK,
+              "W18C multipass pass emits for BARYC whitelist test");
+        memcpy(comb, b1.buf, b1.ndw * sizeof(uint32_t));
+        nvmtl_gfx11_ib_init(&mib, comb + b1.ndw, sizeof comb / sizeof comb[0] - b1.ndw);
+        const nvmtl_g2_status_t bst = nvmtl_g2_emit_interpass_barrier(&mib, 0, 64u, 64u);
+        size_t total = b1.ndw + mib.ndw;
+        memcpy(comb + total, b2.buf, b2.ndw * sizeof(uint32_t));
+        total += b2.ndw;
+        nvmtl_g2_multipass_validate_info mvi;
+        memset(&mvi, 0, sizeof mvi);
+        const nvmtl_g2_status_t mrc = (bst == NVMTL_G2_OK && total <= sizeof comb / sizeof comb[0])
+            ? nvmtl_g2_validate_multipass_ib(comb, total, 2u, 0, &mvi) : NVMTL_G2_ERR_VALIDATE;
+        if (mrc != NVMTL_G2_OK) fprintf(stderr, "W18C multipass baryc 0x%x failed: %s\n",
+                                        mp_vals[i], mvi.error_reason ? mvi.error_reason : "(null)");
+        CHECK(bst == NVMTL_G2_OK && mrc == NVMTL_G2_OK && mvi.pass_count == 2u && mvi.draw_count == 2u,
+              "W18C multipass validator accepts whitelist SPI_BARYC_CNTL");
+        if (i == 0u) {
+            /* Tamper every BARYC write to an invalid bit pattern -> multipass validator fails closed. */
+            uint32_t tcomb[8192];
+            memcpy(tcomb, comb, total * sizeof(uint32_t));
+            CHECK(patch_all_reg_values(tcomb, total, NVMTL_R_0286E0_SPI_BARYC_CNTL, 0x00010000u) > 0,
+                  "W18C patched multipass SPI_BARYC_CNTL writes");
+            nvmtl_g2_multipass_validate_info badvi;
+            memset(&badvi, 0, sizeof badvi);
+            CHECK(nvmtl_g2_validate_multipass_ib(tcomb, total, 2u, 0, &badvi) != NVMTL_G2_OK &&
+                  badvi.error_reason &&
+                  strstr(badvi.error_reason, "SPI_BARYC_CNTL not in {0x00000000, 0x00020000}") != NULL,
+                  "W18C multipass validator rejects non-whitelist SPI_BARYC_CNTL");
+        }
+    }
+}
+
 int main(void)
 {
     test_sw_depth_occlusion();
@@ -1858,6 +1980,7 @@ int main(void)
     test_wave14_formats_depth16_and_resolve_pm4();
     test_wave18a_pos_format_emit();
     test_wave18b_per_draw_ps_desc_table();
+    test_wave18c_spi_baryc_whitelist();
 
     printf("test_native_render_g2: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

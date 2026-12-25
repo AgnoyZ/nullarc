@@ -11,7 +11,8 @@ Strictly offline / pure userland (zero Metal device, zero GPU submission, zero s
     on both compute and graphics paths (no real dylib needed).
   * Real-dylib FC matrix (when a libnullarc_air_nir.dylib is available): scalar/vector types across VS+PS,
     multi-FC modules, is_function_constant_defined defined/undefined x required/optional, compute-stage FC
-    path, exact-"1" gate + FC=0 override, ISA cache-key distinctness across values/index sets.
+    path, Wave 18C graduated default-ON + exact FC=0 kill-switch override, ISA cache-key distinctness across
+    values/index sets.
   * Probe fc_matrix opt-in scene contract (default 10 scenes unchanged) and readiness doc / privacy audit.
 """
 from __future__ import annotations
@@ -51,15 +52,18 @@ PARITY_HARNESS_C = r"""
 int nvmtl_g1_runtime_fc_optin_enabled(const char *fc_env, const char *phase15_env);
 int main(void) {
     const struct { const char *p15; const char *fc; int want; } cases[] = {
-        { NULL, NULL, 0 },
+        { NULL, NULL, 1 },      /* Wave 18C: FC is default-ON for AIR-NIR opt-in processes */
         { "1", NULL, 1 },
-        { "1", "0", 0 },
+        { "1", "0", 0 },        /* exact FC=0 kill-switch overrides PHASE15=1 */
         { "1", "1", 1 },
         { NULL, "1", 1 },
-        { NULL, "true", 0 },
+        { NULL, "true", 0 },    /* unexpected value falls back to PHASE15 exact "1" */
         { "0", "1", 1 },
+        { "0", NULL, 1 },       /* PHASE15=0 does not disable default-ON FC */
         { "1", "true", 1 },
         { "true", "1", 1 },
+        { NULL, "", 1 },        /* empty == unset -> default-ON */
+        { "1", "1 ", 1 },       /* unexpected value falls back to PHASE15=1 */
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -249,22 +253,27 @@ BAD_FC_FIXTURES = [
 
 
 class Wave18BFCContractTests(unittest.TestCase):
-    def test_gate_default_off_and_g1_parity_source(self) -> None:
+    def test_gate_default_on_killswitch_and_g1_parity_source(self) -> None:
         lc = read(LOADER_C)
         lh = read(LOADER_H)
         g1 = read(G1_RUNTIME_C)
         self.assertIn("int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)", lc)
         self.assertIn("if (granular_env[0] == '0' && granular_env[1] == '\\0')", lc)
+        # Wave 18C graduated default-ON: exact "0" kill-switch checked first, unset/empty -> 1.
+        self.assertIn("if (fc_env[0] == '0' && fc_env[1] == '\\0')", lc)
         self.assertIn("return nvmtl_air_nir_fc_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), "
                       "getenv(NVMTL_AIR_NIR_ENV_FC));", lc)
         self.assertIn("NVMTL_AIR_COMPILER_FC", lh)
+        self.assertIn("DEFAULT-ON", lh)
         start = g1.index("int nvmtl_g1_runtime_fc_optin_enabled(")
         end = g1.index("\n}", start)
         body = g1[start:end]
         self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", body)
         self.assertNotIn("fc_env[0] == '1'", body)
-        # Loader never force-enables FC or flips the default.
+        # Loader never force-enables FC via setenv.
         self.assertNotIn("setenv(\"NVMTL_AIR_COMPILER_FC\"", lc)
+        # GFX_TEX_EXT stays exact-"1" default-OFF in Wave 18C.
+        self.assertIn("int nvmtl_air_nir_gfx_tex_ext_selected(const char *gfx_tex_ext_env)", lc)
         # Unsupported FC type guard exists on both compute and graphics paths.
         self.assertIn("air_fc_metadata_types_supported(ll, fc_type_err, sizeof fc_type_err)", lc)
         self.assertEqual(lc.count("air_fc_metadata_types_supported(ll, fc_type_err, sizeof fc_type_err)"), 2)
@@ -327,7 +336,7 @@ class Wave18BFCContractTests(unittest.TestCase):
             run = subprocess.run(nice_argv([str(exe)]), cwd=str(ROOT), capture_output=True, text=True,
                                  timeout=120, env=clean_env({"ASAN_OPTIONS": "detect_leaks=0"}))
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn("fc_gate_parity: PASS (9 cases)", run.stdout)
+            self.assertIn("fc_gate_parity: PASS (12 cases)", run.stdout)
 
     def test_unsupported_fc_types_fail_closed_pre_dlopen(self) -> None:
         missing = "/nonexistent/nullarc-w18b-fc-hardening.dylib"
@@ -351,18 +360,15 @@ class Wave18BFCContractTests(unittest.TestCase):
                     self.assertEqual(tel["graphics_compile_failures"], "0", tel)
                     self.assertIsNone(isa)
 
-                    # Default OFF (no FC) -> existing pre-dlopen refusal, never the type guard.
-                    r_off = compile_gfx(fx, "fragment", fc_spec="gain=0.5", dylib=Path(missing))
-                    self.assertNotEqual(r_off.returncode, 0)
-                    st_off, tel_off, _ = parse_gfx(r_off.stdout + r_off.stderr)
-                    self.assertEqual(st_off["rc"], "-6", st_off)
-                    self.assertEqual(
-                        st_off.get("diag"),
-                        "AIR function constants graphics modules are not supported at runtime (fail closed)",
-                        st_off)
-                    self.assertEqual(tel_off["dlopen_ok"], "0", tel_off)
+                    # Wave 18C default-ON (FC unset): the type guard still fails closed pre-dlopen.
+                    r_def = compile_gfx(fx, "fragment", fc_spec="gain=0.5", dylib=Path(missing))
+                    self.assertNotEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
+                    st_def, tel_def, _ = parse_gfx(r_def.stdout + r_def.stderr)
+                    self.assertEqual(st_def["rc"], "-6", st_def)
+                    self.assertEqual(st_def.get("diag"), want, st_def)
+                    self.assertEqual(tel_def["dlopen_ok"], "0", tel_def)
 
-                    # PHASE15=1 + FC=0 -> strict override keeps the default refusal.
+                    # PHASE15=1 + FC=0 -> strict kill-switch keeps the pre-dlopen refusal.
                     r_fc0 = compile_gfx(fx, "fragment", fc_spec="gain=0.5",
                                         env_extra={"NVMTL_AIR_COMPILER_PHASE15": "1",
                                                    "NVMTL_AIR_COMPILER_FC": "0"},
@@ -389,14 +395,25 @@ class Wave18BFCContractTests(unittest.TestCase):
                     self.assertEqual(tel["compile_failures"], "0", tel)
                     self.assertIsNone(isa)
 
-                    r_off = compile_cs(fx, fc_spec="gain=0.5", dylib=Path(missing))
-                    self.assertNotEqual(r_off.returncode, 0)
-                    st_off, tel_off, _ = parse_compute(r_off.stdout + r_off.stderr)
-                    self.assertEqual(st_off["rc"], "-6", st_off)
+                    # Wave 18C default-ON (FC unset): the type guard still fails closed pre-dlopen.
+                    r_def = compile_cs(fx, fc_spec="gain=0.5", dylib=Path(missing))
+                    self.assertNotEqual(r_def.returncode, 0)
+                    st_def, tel_def, _ = parse_compute(r_def.stdout + r_def.stderr)
+                    self.assertEqual(st_def["rc"], "-6", st_def)
+                    self.assertEqual(st_def.get("diag"), want, st_def)
+                    self.assertEqual(tel_def["dlopen_ok"], "0", tel_def)
+
+                    # FC=0 kill-switch alone: pre-dlopen refusal (never the type guard).
+                    r_fc0 = compile_cs(fx, fc_spec="gain=0.5",
+                                       env_extra={"NVMTL_AIR_COMPILER_FC": "0"},
+                                       dylib=Path(missing))
+                    self.assertNotEqual(r_fc0.returncode, 0)
+                    st_fc0, tel_fc0, _ = parse_compute(r_fc0.stdout + r_fc0.stderr)
+                    self.assertEqual(st_fc0["rc"], "-6", st_fc0)
                     self.assertEqual(
-                        st_off.get("diag"),
-                        "AIR function constants are not supported at runtime (fail closed)", st_off)
-                    self.assertEqual(tel_off["dlopen_ok"], "0", tel_off)
+                        st_fc0.get("diag"),
+                        "AIR function constants are not supported at runtime (fail closed)", st_fc0)
+                    self.assertEqual(tel_fc0["dlopen_ok"], "0", tel_fc0)
 
     def test_probe_fc_matrix_opt_in_contract_and_compile(self) -> None:
         src = read(PROBE_SRC)
@@ -669,14 +686,23 @@ class Wave18BFCRealDylibTests(unittest.TestCase):
             self.assertEqual(tel_b["dlopen_ok"], "0", tel_b)
             self.assertIsNone(isa_b)
 
-        # Default OFF (no FC/PHASE15) fails closed before dlopen.
-        r_off = compile_cs(fx, fc_spec=TYPES_SPEC, dylib=self.dylib)
-        self.assertNotEqual(r_off.returncode, 0, r_off.stdout + r_off.stderr)
-        st_off, tel_off, _ = parse_compute(r_off.stdout + r_off.stderr)
-        self.assertEqual(st_off["rc"], "-6", st_off)
-        self.assertEqual(st_off.get("diag"),
-                         "AIR function constants are not supported at runtime (fail closed)", st_off)
-        self.assertEqual(tel_off["dlopen_ok"], "0", tel_off)
+        # Wave 18C default-ON (no FC/PHASE15 env): compiles to the same ISA as FC=1.
+        r_on = compile_cs(fx, fc_spec=TYPES_SPEC, dylib=self.dylib)
+        self.assertEqual(r_on.returncode, 0, r_on.stdout + r_on.stderr)
+        st_on, tel_on, isa_on = parse_compute(r_on.stdout + r_on.stderr)
+        self.assertEqual(st_on["rc"], "0", st_on)
+        self.assertEqual(tel_on["hits"], "1", tel_on)
+        self.assertEqual(isa_on, isa)
+
+        # Exact FC=0 kill-switch alone fails closed before dlopen.
+        r_fc0 = compile_cs(fx, fc_spec=TYPES_SPEC, env_extra={"NVMTL_AIR_COMPILER_FC": "0"},
+                           dylib=self.dylib)
+        self.assertNotEqual(r_fc0.returncode, 0, r_fc0.stdout + r_fc0.stderr)
+        st_fc0, tel_fc0, _ = parse_compute(r_fc0.stdout + r_fc0.stderr)
+        self.assertEqual(st_fc0["rc"], "-6", st_fc0)
+        self.assertEqual(st_fc0.get("diag"),
+                         "AIR function constants are not supported at runtime (fail closed)", st_fc0)
+        self.assertEqual(tel_fc0["dlopen_ok"], "0", tel_fc0)
 
         # Distinct FC values produce distinct compute ISA (existing phase14 bool+float fixture).
         fx14 = FIXTURES / "phase14_funcconst_fold.ll"

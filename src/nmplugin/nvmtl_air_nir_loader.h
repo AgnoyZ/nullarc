@@ -79,7 +79,17 @@ extern "C" {
 #define NVMTL_AIR_NIR_ENV_CACHE      "NVMTL_AIR_NIR_CACHE"
 #define NVMTL_AIR_NIR_ENV_CACHE_DIR  "NVMTL_AIR_NIR_CACHE_DIR"
 
-/* Status codes. 0 is success; every failure is negative and means "fall back to the existing path". */
+/* Status codes. 0 is success; every failure is negative and means "fall back to the existing path".
+ *
+ * STATUS-CODE NAMESPACE (Wave 18C, audit §3.2): these NVMTL_AIR_NIR_ERR_* values belong to the plugin loader
+ * and are NOT the dylib ABI enum in nvmtl_air_nir_abi.h (NULLARC_AIR_NIR_ERR_*). The two namespaces overlap
+ * numerically with different meanings:
+ *   loader: ERR_UNSUPPORTED=-6, ERR_COMPILE=-5, ERR_ABI=-4, ERR_DLOPEN=-3, ERR_LAYOUT=-7
+ *   dylib : ERR_UNSUPPORTED=-3, ERR_ACO=-6, ERR_NIR=-5
+ * So `loader rc=-6 reason=3` is loader ERR_UNSUPPORTED + NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE, while
+ * `loader rc=-5 reason=8` is loader ERR_COMPILE + NULLARC_AIR_NIR_GFX_REASON_SANITY_GATE. Never read -6/-5 as
+ * dylib ACO/NIR failures. Use nvmtl_air_nir_status_name() / nvmtl_air_nir_graphics_reason_name() for logging.
+ */
 enum {
     NVMTL_AIR_NIR_OK = 0,
     NVMTL_AIR_NIR_ERR_ARG = -1,
@@ -253,13 +263,15 @@ int nvmtl_air_nir_textures_selected(const char *tex_env);
 /* Evaluate NVMTL_AIR_COMPILER_TEX in the current environment. Default OFF (0). Never calls dlopen. */
 int nvmtl_air_nir_textures_enabled(void);
 
-/* Phase 15 pure selection rules (no getenv, no dlopen; default OFF).
- * Master switch NVMTL_AIR_COMPILER_PHASE15=1 enables FC, ARGBUF and TEX3D unless a granular env explicitly
- * sets "0"; any granular env set to exact "1" enables that capability independently.
- * Wave 18B (Item 272): NVMTL_AIR_COMPILER_FC stays exact-"1" default-OFF; FC=0 strictly overrides
- * PHASE15=1, and nvmtl_g1_runtime_fc_optin_enabled() mirrors nvmtl_air_nir_fc_selected() identically.
- * Function-constant modules declaring unsupported FC types (double/struct/array/matrix) fail closed
- * pre-dlopen with a deterministic diagnostic once FC is opted in. */
+/* Phase 15 pure selection rules (no getenv, no dlopen).
+ * Master switch NVMTL_AIR_COMPILER_PHASE15=1 enables ARGBUF and TEX3D unless a granular env explicitly sets
+ * "0"; any granular env set to exact "1" enables that capability independently.
+ * Wave 18C (Item 273) FC graduation: NVMTL_AIR_COMPILER_FC is DEFAULT-ON for AIR-NIR opt-in processes.
+ * nvmtl_air_nir_fc_selected() returns 1 when fc_env is unset/empty or exact "1", returns 0 for the exact "0"
+ * kill-switch (which still overrides PHASE15=1), and for any other unexpected non-empty value falls back to
+ * PHASE15 exact "1" (so a typo like "true" alone stays OFF). NVMTL_AIR_COMPILER_GFX_TEX_EXT stays exact-"1"
+ * default-OFF. Function-constant modules declaring unsupported FC types (double/struct/array/matrix),
+ * long2..4 vector spellings, or unknown spellings fail closed pre-dlopen with a deterministic diagnostic. */
 int nvmtl_air_nir_phase15_selected(const char *phase15_env);
 int nvmtl_air_nir_phase15_enabled(void);
 int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env);
@@ -269,7 +281,7 @@ int nvmtl_air_nir_argbuf_enabled(void);
 int nvmtl_air_nir_tex3d_selected(const char *phase15_env, const char *tex3d_env);
 int nvmtl_air_nir_tex3d_enabled(void);
 /* Phase 18: pure selection rule for the explicit texture2d_array/depth2d graphics opt-in token
- * (NVMTL_AIR_COMPILER_GFX_TEX_EXT; exact "1" only, no getenv/dlopen). */
+ * (NVMTL_AIR_COMPILER_GFX_TEX_EXT; exact "1" only, no getenv/dlopen; stays default-OFF in Wave 18C). */
 int nvmtl_air_nir_gfx_tex_ext_selected(const char *gfx_tex_ext_env);
 int nvmtl_air_nir_gfx_tex_ext_enabled(void);
 

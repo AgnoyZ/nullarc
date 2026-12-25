@@ -21,6 +21,31 @@
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_pm4_compute.h"
 
+/* Wave 18C W18C-NM2 (Item 273): shared GFX11 SPI_BARYC_CNTL whitelist. Binds to W18C-NM1's authoritative
+ * header when present; the fallback keeps this translation unit standalone on origin/main. */
+#if defined(__has_include)
+#if __has_include("nvmtl_gfx11_spi_baryc.h")
+#include "nvmtl_gfx11_spi_baryc.h"
+#endif
+#endif
+#ifndef NVMTL_GFX11_SPI_BARYC_H
+#define NVMTL_GFX11_SPI_BARYC_SAMPLE          0x00020000u
+#define NVMTL_GFX11_SPI_BARYC_CENTER          0x00000000u
+#define NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK  0x00000F00u
+#define NVMTL_GFX11_SPI_BARYC_VALID_MASK      0x00030000u
+static inline __attribute__((unused)) int nvmtl_gfx11_spi_baryc_valid_1x_raw(uint32_t cntl) {
+    return (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE ||
+            cntl == NVMTL_GFX11_SPI_BARYC_CENTER) ? 1 : 0;
+}
+static inline int nvmtl_gfx11_spi_baryc_valid(uint32_t cntl, uint32_t spi_ps_input_ena) {
+    if ((cntl & ~NVMTL_GFX11_SPI_BARYC_VALID_MASK) != 0u) return 0;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE) return 1;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_CENTER)
+        return (spi_ps_input_ena & NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK) != 0u;
+    return 0;
+}
+#endif
+
 /* Wave 15B (Item 264): keep the compiled-shader binding-map limits in lockstep with the AIR ABI/loader contract. */
 _Static_assert(NVMTL_G1_MAX_TEX_SLOTS == NVMTL_AIR_NIR_MAX_TEX_SLOTS,
                "NVMTL_G1_MAX_TEX_SLOTS must match NVMTL_AIR_NIR_MAX_TEX_SLOTS");
@@ -619,6 +644,24 @@ static void g1_rt_set_compile_err(const char *fmt, ...)
     g1_rt_tls_compile_err[sizeof g1_rt_tls_compile_err - 1u] = '\0';
 }
 
+/* Wave 18C W18C-NM2 (Item 273): thread-local formatted validator error so PS invariant failures can carry
+ * exact SPI_BARYC_CNTL/SPI_PS_INPUT_ENA hex values without clobbering the compile error buffer. */
+static _Thread_local char g1_rt_tls_validate_err[256];
+
+static const char *g1_rt_validate_errf(const char *fmt, ...)
+{
+    if (!fmt) {
+        g1_rt_tls_validate_err[0] = '\0';
+        return g1_rt_tls_validate_err;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g1_rt_tls_validate_err, sizeof g1_rt_tls_validate_err, fmt, ap);
+    va_end(ap);
+    g1_rt_tls_validate_err[sizeof g1_rt_tls_validate_err - 1u] = '\0';
+    return g1_rt_tls_validate_err;
+}
+
 /* Loader-backed Graphics ABI v2 compile (never invokes the injectable test hook). When allow_g2_air_nir is
  * non-zero, uses the Wave 9A G2 bridge entry point, which admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to
  * NVMTL_AIR_GRAPHICS_COMPILER=nir. Both paths fail closed on any refusal.
@@ -926,6 +969,16 @@ int nvmtl_g1_runtime_validate_ps(const nvmtl_g1_runtime_compiled_shader *ps, con
     if (!nvmtl_g1_runtime_spi_ps_input_valid(ps->spi_ps_input_ena) ||
         !nvmtl_g1_runtime_spi_ps_input_valid(ps->spi_ps_input_addr)) {
         if (err) *err = "PS SPI_PS_INPUT_ENA/ADDR violates Mesa GFX11 invariant";
+        return -1;
+    }
+    /* Wave 18C W18C-NM2 (Item 273): GFX11 1x SPI_BARYC_CNTL whitelist (G1 parity: 0x00020000 always valid;
+     * 0x00000000 only with POS_x/y/z/w_FLOAT_ENA; rounded_rect_ps uses 0 with ENA=0x0F02 -> passes). */
+    if (!nvmtl_gfx11_spi_baryc_valid(ps->spi_baryc_cntl, ps->spi_ps_input_ena)) {
+        if (err) *err = g1_rt_validate_errf(
+            "PS SPI_BARYC_CNTL=0x%08x SPI_PS_INPUT_ENA=0x%08x invalid (allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA; "
+            "n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+            ps->spi_baryc_cntl, ps->spi_ps_input_ena, ps->n_textures, ps->n_samplers,
+            ps->n_buffers, ps->num_inputs, ps->user_sgprs);
         return -1;
     }
     if ((ps->spi_ps_in_control & 0x8000u) == 0u) {

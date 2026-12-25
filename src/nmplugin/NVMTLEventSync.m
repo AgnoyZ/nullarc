@@ -29,8 +29,109 @@
     NSArray<NVMTLBuffer *> *copyInputs;
     BOOL copyInputsPrepared, hasHostCopies;
     BOOL nativeRadvSynced;   /* P0 zero-copy: this part entered the native -> RADV coherence boundary */
+    /* Wave 18C (Item 273): G2 surface plane RADV-boundary read/write classification snapshot taken at seal
+     * time from the CB's G2 plane usage table, encoder sequence and optional explicit marks. */
+    nvmtl_g2_plane_usage_rec g2Planes[NVMTL_G2_PLANE_MAX_RECS];
+    uint32_t g2PlaneCount;
+    BOOL g2HadWriteEncoder;
+    NSArray *g2WriteBufs;    /* NSNumber(uintptr_t native_buf) explicitly marked write on the CB */
+    NSArray *g2ReadBufs;     /* NSNumber(uintptr_t native_buf) explicitly marked read on the CB */
 }
 @end
+
+/* Wave 18C (Item 273): optional per-command-buffer G2 plane access classification hooks. Unmarked planes
+ * stay fail-closed (treated as written by RADV). NVMTLObjects.m integration may call these while encoding:
+ * mark_write for render/resolve attachments, storage images and blit/copy destinations; mark_read for
+ * sampled reads. A later mark_write overrides an earlier mark_read (and removes it from the read set). */
+@interface NVMTLG2PlaneMarks : NSObject {
+@public
+    NSMutableSet *writes;
+    NSMutableSet *reads;
+}
+@end
+@implementation NVMTLG2PlaneMarks @end
+static char nvmtl_g2_plane_marks_key;
+static NSNumber *nvmtl_g2_plane_mark_key(void *native_buf)
+{
+    return [NSNumber numberWithUnsignedLongLong:(unsigned long long)(uintptr_t)native_buf];
+}
+static void nvmtl_cb_g2_plane_mark_common(void *cbp, void *native_buf, BOOL write)
+{
+    if (!cbp || !native_buf) return;
+    id obj = (__bridge id)cbp;
+    if (![obj isKindOfClass:[NVMTLCommandBuffer class]]) return;
+    NVMTLCommandBuffer *cb = (NVMTLCommandBuffer *)obj;
+    NVMTLG2PlaneMarks *m = objc_getAssociatedObject(cb, &nvmtl_g2_plane_marks_key);
+    if (!m) {
+        m = [NVMTLG2PlaneMarks new];
+        m->writes = [NSMutableSet new];
+        m->reads = [NSMutableSet new];
+        objc_setAssociatedObject(cb, &nvmtl_g2_plane_marks_key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSNumber *key = nvmtl_g2_plane_mark_key(native_buf);
+    if (write) {
+        [m->writes addObject:key];
+        [m->reads removeObject:key];
+    } else if (![m->writes containsObject:key]) {
+        [m->reads addObject:key];
+    }
+}
+void nvmtl_cb_g2_plane_mark_write(void *cb, void *native_buf)
+{
+    nvmtl_cb_g2_plane_mark_common(cb, native_buf, YES);
+}
+void nvmtl_cb_g2_plane_mark_read(void *cb, void *native_buf)
+{
+    nvmtl_cb_g2_plane_mark_common(cb, native_buf, NO);
+}
+
+/* 1 iff every texture in this part that references `native_buf` declares positive ShaderRead-only usage:
+ * non-zero usage, ShaderRead set, no RenderTarget/ShaderWrite, no storage twin, not framebuffer-only and
+ * not a dirty surface write. Anything unknown fails closed (0). */
+static int nvmtl_part_g2_plane_readonly_usage(NVMTLSubmissionPart *part, void *native_buf)
+{
+    if (!part || !native_buf || !part->resources) return 0;
+    int refs = 0;
+    for (id o in part->resources) {
+        if (![o isKindOfClass:[NVMTLTexture class]]) continue;
+        NVMTLTexture *t = (NVMTLTexture *)o;
+        NVMTLTexture *root = t->_parent ? t->_parent : t;
+        int hit = 0;
+        if (root->_g2NativeBuf == native_buf || root->_g2StencilNativeBuf == native_buf) hit = 1;
+        else if (root->_backBuf && root->_backBuf->_nativeBuf == native_buf) hit = 1;
+        else if (t->_backBuf && t->_backBuf->_nativeBuf == native_buf) hit = 1;
+        if (!hit) continue;
+        refs++;
+        if (part->surfaces && [part->surfaces containsObject:root]) return 0;
+        if (root->_stex || t->_stex) return 0;
+        if (root->_fbo) return 0;
+        const NSUInteger usage = root->_usage;
+        if (usage == 0u) return 0; /* MTLTextureUsageUnknown: fail closed */
+        if ((usage & MTLTextureUsageShaderRead) == 0u) return 0;
+        if ((usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0u) return 0;
+    }
+    return refs > 0 ? 1 : 0;
+}
+
+/* Conservative RADV write classification for one G2 surface plane. Returns 0 ONLY on positive proof that
+ * the RADV submission only read/sampled the plane; everything else returns 1 (fail-closed). */
+static int nvmtl_part_g2_plane_radv_wrote(NVMTLSubmissionPart *part, void *native_buf)
+{
+    if (!part || !native_buf) return 1;
+    uint32_t flags = 0u;
+    const int listed = nvmtl_g2_plane_lookup(part->g2Planes, part->g2PlaneCount, native_buf, &flags);
+    uint32_t explicit_access = NVMTL_G2_RADV_ACCESS_UNKNOWN;
+    NSNumber *key = nvmtl_g2_plane_mark_key(native_buf);
+    if (part->g2WriteBufs && [part->g2WriteBufs containsObject:key])
+        explicit_access = NVMTL_G2_RADV_ACCESS_WRITE;
+    else if (part->g2ReadBufs && [part->g2ReadBufs containsObject:key])
+        explicit_access = NVMTL_G2_RADV_ACCESS_READ;
+    const int ro = nvmtl_part_g2_plane_readonly_usage(part, native_buf);
+    const uint32_t access = nvmtl_g2_radv_plane_access(flags, listed,
+                                                       part->g2HadWriteEncoder ? 1 : 0,
+                                                       ro, explicit_access);
+    return nvmtl_g2_radv_plane_wrote(access);
+}
 /* P0 zero-copy coherence boundaries for a RADV submission part. Inert unless NVMTL_COMPUTE_BACKEND=native has
  * created native-backed buffers; on the default radv path nvmtl_vk_native_optin_process() is 0 and no part sets
  * nativeRadvSynced. Before the RADV submission, any in-flight native submission touching a buffer is drained and
@@ -73,8 +174,14 @@ static void nvmtl_native_radv_after(NVMTLSubmissionPart *part, int ok)
                 NVMTLTexture *root = t->_parent ? t->_parent : t;
                 NVMTLBuffer *bb = root->_backBuf ? root->_backBuf : t->_backBuf;
                 if (bb && bb->_nativeBuf) nvmtl_vk_native_buf_after_radv(bb->_nativeBuf, ok);
-                if (root->_g2NativeBuf) nvmtl_vk_native_buf_after_radv(root->_g2NativeBuf, ok);
-                if (root->_g2StencilNativeBuf) nvmtl_vk_native_buf_after_radv(root->_g2StencilNativeBuf, ok);
+                /* Wave 18C (Item 273): G2 surface planes use the conservative read-only vs write classifier;
+                 * only a positively proven read-only RADV access may release with gpu_wrote = 0. */
+                if (root->_g2NativeBuf)
+                    nvmtl_vk_native_buf_after_radv_ex(root->_g2NativeBuf, ok,
+                                                      nvmtl_part_g2_plane_radv_wrote(part, root->_g2NativeBuf));
+                if (root->_g2StencilNativeBuf)
+                    nvmtl_vk_native_buf_after_radv_ex(root->_g2StencilNativeBuf, ok,
+                                                      nvmtl_part_g2_plane_radv_wrote(part, root->_g2StencilNativeBuf));
             }
         }
     }
@@ -604,6 +711,26 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+    /* Wave 18C (Item 273): snapshot the G2 plane usage table, encoder classification and explicit plane
+     * marks for the RADV-boundary read/write classifier. Unclassified encoders fail closed. */
+    memcpy(part->g2Planes, _g2Planes, sizeof part->g2Planes);
+    part->g2PlaneCount = _g2PlaneCount > NVMTL_G2_PLANE_MAX_RECS ? NVMTL_G2_PLANE_MAX_RECS : _g2PlaneCount;
+    {
+        int write_enc = 1;
+        if (_encSeqN != 0xFFFFFFFFu && (unsigned)_encSeqN == _nEnc) {
+            write_enc = 0;
+            for (unsigned si = 0u; si < _encSeqN; si++)
+                if (_encSeq[si] != NVMTL_MIXED_ENC_KIND_RENDER) { write_enc = 1; break; }
+        }
+        part->g2HadWriteEncoder = write_enc ? YES : NO;
+    }
+    {
+        NVMTLG2PlaneMarks *m = objc_getAssociatedObject(self, &nvmtl_g2_plane_marks_key);
+        if (m) {
+            part->g2WriteBufs = m->writes.count ? [m->writes.allObjects copy] : nil;
+            part->g2ReadBufs = m->reads.count ? [m->reads.allObjects copy] : nil;
+        }
+    }
     // Snapshot the exact backing identity at seal time: the surface's seed/tag can move before this part reaches
     // the GPU, and a later frame must not borrow this part's ticket. No surface target records nothing.
     for (NVMTLTexture *t in part->surfaces) {

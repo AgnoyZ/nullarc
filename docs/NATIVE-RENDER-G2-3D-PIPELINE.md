@@ -65,7 +65,7 @@ Every register offset, bitfield shift, enum value, and PM4 packet layout was cro
 | `GE_INDX_OFFSET` / `VGT_INSTANCE_BASE_ID` | `0x030928` / `0x030968` | `base_vertex` / `first_instance` | `amdgfxregs.h:17705,17817` |
 | `PKT3_DRAW_INDEX_2` | `0x27` (5 payload dw) | `MAX_SIZE`, `INDEX_BASE_LO`, `INDEX_BASE_HI`, `INDEX_COUNT`, `DI_SRC_SEL_DMA(0)` | `amd_cp_packets_gfx11.h:623`, `radv_cmd_buffer.c:11695` |
 | `PKT3_DRAW_INDEX_AUTO` | `0x2D` (2 payload dw) | `VERTEX_COUNT`, `DI_SRC_SEL_AUTO_INDEX(2)` | `amd_cp_packets_gfx11.h:630` |
-| `SPI_BARYC_CNTL` | `0x0286E0` | `POS_FLOAT_LOCATION[15:14]`: `2` = sample when PS does not read frag coord (`0x00020000`); emitted from `ps.spi_baryc_cntl` | `amdgfxregs.h:12430`, `radv_cmd_buffer.c` |
+| `SPI_BARYC_CNTL` | `0x0286E0` | `POS_FLOAT_LOCATION[17:16]`: `0` = CENTER, `1` = CENTROID, `2` = SAMPLE, `3` = reserved; `POS_FLOAT_ULC[20]`, `FRONT_FACE_ALL_BITS[24]`. Emitted from `ps.spi_baryc_cntl`. **Wave 18C 1x whitelist** (`nvmtl_gfx11_spi_baryc.h`): `0x00020000` (SAMPLE) is always valid; `0x00000000` (CENTER) is valid only when the PS enables `POS_x/y/z/w_FLOAT_ENA` (`0x00000F00`) in `SPI_PS_INPUT_ENA`/`ADDR` for interpolated inputs (a PS with no interpolated inputs keeps `{0, 0x00020000}`). CENTROID (`0x00010000`), reserved (`0x00030000`), bit 20, bit 24 and any other bit fail closed. | `amdgfxregs.h:12430`, `radv_cmd_buffer.c` |
 
 ### 2.4 Multiple Render Targets (`MRT`, `CB_COLOR0..3`) & Cold-State Safety Registers
 

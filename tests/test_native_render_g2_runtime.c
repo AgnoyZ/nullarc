@@ -85,6 +85,7 @@ typedef struct {
     int force_arg_table;
     int force_user_sgprs;    /* -1 = default */
     int force_ps_baryc;      /* -1 = default */
+    int force_ps_input_ena;  /* Wave 18C: -1 = default 0x00000002 */
     int force_mrt2;          /* default 0 */
     int force_mrt_n;         /* Wave 16: explicit MRT count 1..4 */
     int force_ps_col_format; /* -1 = default */
@@ -181,8 +182,8 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->scratch_bytes_per_wave = c->force_ps_scratch
         ? (c->force_ps_scratch > 1 ? (uint32_t)c->force_ps_scratch : 1024u) : 0u;
     s->user_sgprs = us;
-    s->spi_ps_input_ena = 0x00000002u;
-    s->spi_ps_input_addr = 0x00000002u;
+    s->spi_ps_input_ena = (c->force_ps_input_ena >= 0) ? (uint32_t)c->force_ps_input_ena : 0x00000002u;
+    s->spi_ps_input_addr = s->spi_ps_input_ena;
     s->spi_ps_in_control = 0x00008000u | interp;
     uint32_t mrt_n = (c->force_mrt_n > 0) ? (uint32_t)c->force_mrt_n : (c->force_mrt2 ? 2u : 1u);
     uint32_t mrt_col = 0u, mrt_mask = 0u;
@@ -285,6 +286,7 @@ static void mock_compile_reset(mock_compile_ctx *c)
     memset(c, 0, sizeof *c);
     c->force_user_sgprs = -1;
     c->force_ps_baryc = -1;
+    c->force_ps_input_ena = -1;
     c->force_ps_col_format = -1;
     c->force_ps_cb_mask = -1;
     c->force_vs_scratch = 1;
@@ -608,6 +610,44 @@ static void test_compiler_hook(void)
     nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc_baryc2);
     CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1,
           "G2 hook rejects PS spi_baryc_cntl 0xA0000");
+
+    /* Wave 18C W18C-NM2 (Item 273): SPI_BARYC_CNTL whitelist {SAMPLE 0x00020000, CENTER 0x00000000
+     * only with POS_FLOAT_ENA 0x00000F00}; every other bit fails closed with exact hex/ENA/count detail. */
+    mock_compile_reset(&mc);
+    mc.force_ps_baryc = 0x00000000;
+    mc.force_ps_input_ena = 0x00000F02;
+    mock_compile_ctx mc_baryc_center = mc;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc_baryc_center);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == 0 &&
+          out.spi_baryc_cntl == 0x00000000u && out.spi_ps_input_ena == 0x00000F02u,
+          "G2 hook accepts PS SPI_BARYC_CNTL=0 with POS_FLOAT_ENA");
+    if (out.isa) nvmtl_g1_runtime_compiled_shader_free(&out);
+    {
+        static const uint32_t bad_baryc[] = { 0x00010000u, 0x00030000u, 0x00100000u, 0x01000000u };
+        for (size_t bi = 0; bi < sizeof bad_baryc / sizeof bad_baryc[0]; bi++) {
+            mock_compile_reset(&mc);
+            mc.force_ps_baryc = (int)bad_baryc[bi];
+            mc.force_ps_input_ena = 0x00000F02;
+            mock_compile_ctx mc_bad = mc;
+            nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc_bad);
+            const int rc_bad = nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out);
+            const char *berr = nvmtl_g2_runtime_last_compile_error();
+            CHECK(rc_bad == -1 && berr && strstr(berr, "PS SPI_BARYC_CNTL=0x") != NULL &&
+                  strstr(berr, "SPI_PS_INPUT_ENA=0x") != NULL && strstr(berr, "n_tex=") != NULL &&
+                  strstr(berr, "n_samp=") != NULL && strstr(berr, "n_buf=") != NULL &&
+                  strstr(berr, "n_inputs=") != NULL && strstr(berr, "user_sgprs=") != NULL,
+                  "G2 hook rejects non-whitelist PS SPI_BARYC_CNTL bits with hex/ENA/count diagnostic");
+        }
+    }
+    /* CENTER without POS_FLOAT_ENA is still rejected (default ENA 0x2 has no POS bits). */
+    mock_compile_reset(&mc);
+    mc.force_ps_baryc = 0x00000000;
+    mock_compile_ctx mc_baryc_center_nopos = mc;
+    nvmtl_g2_runtime_set_graphics_compiler_hook(mock_compile_graphics, &mc_baryc_center_nopos);
+    CHECK(nvmtl_g2_runtime_compile_graphics_air("ps", NULLARC_AIR_NIR_STAGE_FRAGMENT, &out) == -1 &&
+          nvmtl_g2_runtime_last_compile_error() &&
+          strstr(nvmtl_g2_runtime_last_compile_error(), "PS SPI_BARYC_CNTL=0x00000000 SPI_PS_INPUT_ENA=0x00000002") != NULL,
+          "G2 hook rejects PS SPI_BARYC_CNTL=0 without POS_FLOAT_ENA with exact hex values");
 
     /* Textures: VS stays fail-closed; a PS with exactly 1 texture + 1 sampler + 4 user SGPRs is accepted. */
     mock_compile_reset(&mc);
@@ -3633,6 +3673,76 @@ static void test_validate_ib_invariants(void)
     rr.ps.spi_baryc_cntl = 0u;
     check_mut_reject(rr.ib, rr.ndw, &rr.pass, rr.vs_ptrs, rr.ps_ptrs, "PS metadata baryc != 0x20000 rejected");
     rr.ps.spi_baryc_cntl = NVMTL_G2_RUNTIME_SPI_BARYC_CNTL;
+
+    /* Wave 18C W18C-NM2 (Item 273): CENTER 0x00000000 with POS_FLOAT_ENA is accepted; CENTER without
+     * POS_FLOAT_ENA and every non-whitelist bit are rejected with exact hex/ENA/count diagnostics. */
+    rr.ps.spi_baryc_cntl = 0x00000000u;
+    rr.ps.spi_ps_input_ena = 0x00000F02u;
+    rr.ps.spi_ps_input_addr = 0x00000F02u;
+    rr.draw.ps.spi_baryc_cntl = 0x00000000u;
+    rr.draw.ps.spi_ps_input_ena = 0x00000F02u;
+    rr.draw.ps.spi_ps_input_addr = 0x00000F02u;
+    {
+        nvmtl_gfx11_ib rib;
+        nvmtl_g2_eligibility_t relig;
+        memset(&relig, 0, sizeof relig);
+        nvmtl_gfx11_ib_init(&rib, rr.ib_buf, (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u));
+        CHECK(nvmtl_g2_emit_pass(&rib, &rr.pass, &relig) == NVMTL_G2_OK,
+              "W18C CENTER pass re-emits for meta validation");
+        rr.ib = rib.buf;
+        rr.ndw = rib.ndw;
+        rr.gfx_ib = rib;
+        err = NULL;
+        const int rc_center = nvmtl_g2_runtime_validate_ib_invariants(rr.ib, rr.ndw, &rr.pass,
+                                                                       rr.vs_ptrs, rr.ps_ptrs, 1u, &err);
+        if (rc_center != 0) fprintf(stderr, "W18C CENTER+POS validate failed: %s\n", err ? err : "(null)");
+        CHECK(rc_center == 0, "W18C runtime validator accepts PS SPI_BARYC_CNTL=0 with POS_FLOAT_ENA");
+    }
+    /* Same IB, but PS metadata lacks POS_FLOAT_ENA -> meta invariant rejects. */
+    rr.ps.spi_ps_input_ena = 0x00000002u;
+    rr.ps.spi_ps_input_addr = 0x00000002u;
+    {
+        const char *cerr = NULL;
+        const int rc_nopos = nvmtl_g2_runtime_validate_ib_invariants(rr.ib, rr.ndw, &rr.pass,
+                                                                     rr.vs_ptrs, rr.ps_ptrs, 1u, &cerr);
+        CHECK(rc_nopos == -1 && cerr &&
+              strstr(cerr, "PS SPI_BARYC_CNTL=0x00000000 SPI_PS_INPUT_ENA=0x00000002") != NULL &&
+              strstr(cerr, "n_tex=") != NULL,
+              "W18C runtime meta validator rejects CENTER without POS_FLOAT_ENA with exact hex/counts");
+    }
+    /* Non-whitelist bits in shader metadata rejected (IB still carries CENTER 0). */
+    rr.ps.spi_ps_input_ena = 0x00000F02u;
+    rr.ps.spi_ps_input_addr = 0x00000F02u;
+    {
+        static const uint32_t bad_meta[] = { 0x00010000u, 0x00030000u, 0x00100000u, 0x01000000u };
+        for (size_t bi = 0; bi < sizeof bad_meta / sizeof bad_meta[0]; bi++) {
+            rr.ps.spi_baryc_cntl = bad_meta[bi];
+            const char *cerr = NULL;
+            const int rc_bad = nvmtl_g2_runtime_validate_ib_invariants(rr.ib, rr.ndw, &rr.pass,
+                                                                       rr.vs_ptrs, rr.ps_ptrs, 1u, &cerr);
+            CHECK(rc_bad == -1 && cerr && strstr(cerr, "PS SPI_BARYC_CNTL=0x") != NULL &&
+                  strstr(cerr, "SPI_PS_INPUT_ENA=0x00000f02") != NULL,
+                  "W18C runtime meta validator rejects non-whitelist SPI_BARYC_CNTL bits");
+        }
+    }
+    /* Restore the SAMPLE baseline for the remaining mutations. */
+    rr.ps.spi_baryc_cntl = NVMTL_G2_RUNTIME_SPI_BARYC_CNTL;
+    rr.ps.spi_ps_input_ena = 0x00000002u;
+    rr.ps.spi_ps_input_addr = 0x00000002u;
+    rr.draw.ps.spi_baryc_cntl = NVMTL_G2_RUNTIME_SPI_BARYC_CNTL;
+    rr.draw.ps.spi_ps_input_ena = 0x00000002u;
+    rr.draw.ps.spi_ps_input_addr = 0x00000002u;
+    {
+        nvmtl_gfx11_ib rib;
+        nvmtl_g2_eligibility_t relig;
+        memset(&relig, 0, sizeof relig);
+        nvmtl_gfx11_ib_init(&rib, rr.ib_buf, (size_t)(NVMTL_G2_RUNTIME_MAX_IB_DWORDS - 2u));
+        CHECK(nvmtl_g2_emit_pass(&rib, &rr.pass, &relig) == NVMTL_G2_OK,
+              "W18C SAMPLE baseline re-emits after CENTER tests");
+        rr.ib = rib.buf;
+        rr.ndw = rib.ndw;
+        rr.gfx_ib = rib;
+    }
 
     uint32_t *visa = (uint32_t *)(void *)rr.vs.isa;
     uint32_t *pisa = (uint32_t *)(void *)rr.ps.isa;
@@ -7980,6 +8090,7 @@ typedef struct {
     uint64_t fail_mask;
     uint32_t t[8];
     uint32_t s[4];
+    char err[512];
 } w16_tex_res;
 
 static void w16_tex_encode_one(const nvmtl_g1_surface_desc *tex, uint32_t override_fmt,
@@ -8014,6 +8125,8 @@ static void w16_tex_encode_one(const nvmtl_g1_surface_desc *tex, uint32_t overri
     nvmtl_g2_runtime_stats_reset();
     out->rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
     out->fail_mask = (out->rc != 0) ? (uint64_t)nvmtl_g2_runtime_last_fail_mask(r.cap) : 0ull;
+    out->err[0] = '\0';
+    if (out->rc != 0) (void)snprintf(out->err, sizeof out->err, "%s", nvmtl_g2_runtime_last_error());
     memcpy(out->t, set0, 32u);
     memcpy(out->s, set0 + 8u, 16u);
     nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
@@ -8120,6 +8233,78 @@ static void test_wave16_nm2_texture_breadth(void)
     bad = base; bad.tex_type = NVMTL_G1_TEX_3D;
     w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
     CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE, "3D texture type fails closed");
+
+    /* Wave 18C W18C-NM2 (Item 273): expanded T# reject diagnostic carries the exact descriptor fields
+     * (no raw VMID-B VA leak; vmid_b is a boolean). */
+    bad = base; bad.mip_count = 2u;
+    w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE &&
+          strstr(tr.err, "fragment texture T# encode rejected") != NULL &&
+          strstr(tr.err, "slot=0") != NULL && strstr(tr.err, "ov_fmt=0") != NULL &&
+          strstr(tr.err, "tiling=1") != NULL && strstr(tr.err, "16x16") != NULL &&
+          strstr(tr.err, "pitch=256") != NULL && strstr(tr.err, "array=1") != NULL &&
+          strstr(tr.err, "alloc=4096") != NULL && strstr(tr.err, "vmid_b=1") != NULL &&
+          strstr(tr.err, "stride_ok=1") != NULL && strstr(tr.err, "tex_type=0") != NULL &&
+          strstr(tr.err, "slice=0") != NULL && strstr(tr.err, "mip=0") != NULL &&
+          strstr(tr.err, "0xFFFF8000") == NULL,
+          "W18C T# reject diagnostic carries exact format/tiling/size/pitch/array/alloc/vmid_b/stride_ok/slice/mip fields");
+
+    /* Wave 18C: nonzero texture-view slice/mip offsets fail closed at T# encode (defense-in-depth). */
+    bad = base; bad.slice = 1u;
+    w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE &&
+          strstr(tr.err, "slice=1") != NULL,
+          "W18C nonzero view slice rejected fail-closed with slice=1 diagnostic");
+    bad = base; bad.mip_level = 1u;
+    w16_tex_encode_one(&bad, 0u, &samp, 0, 0u, &tr);
+    CHECK(tr.rc != 0 && tr.fail_mask == NVMTL_G2_FB_UNSUPPORTED_TEXTURE &&
+          strstr(tr.err, "mip=1") != NULL,
+          "W18C nonzero view mip level rejected fail-closed with mip=1 diagnostic");
+
+    /* Wave 18C: 2DArray RGBA32Float (MTL 125 -> GFX11 RGBA32_FLOAT, array=3, slice=0, mip=0) reaches
+     * Set-0 with IMG_FMT=63, TYPE=13 (2D_ARRAY), DEPTH=2. */
+    nvmtl_g1_surface_desc rgba32 = base;
+    rgba32.width = 16u; rgba32.height = 16u;
+    rgba32.row_pitch_bytes = 256u; /* align(16 * 16B, 256) */
+    rgba32.alloc_bytes = 256ull * 16ull * 3ull;
+    rgba32.array_length = 3u;
+    rgba32.tex_type = NVMTL_G1_TEX_2D_ARRAY;
+    rgba32.format = NVMTL_G1_FMT_OTHER;
+    rgba32.slice_stride_bytes = 256ull * 16ull;
+    w16_tex_encode_one(&rgba32, (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT, &samp, 0, 0u, &tr);
+    CHECK(tr.rc == 0 && ((tr.t[1] >> 20) & 0x1FFu) == 63u &&
+          ((tr.t[3] >> 28) & 0xFu) == 13u && (tr.t[4] & 0x1FFFu) == 2u,
+          "W18C 2DArray RGBA32Float T# encodes IMG_FMT=63 TYPE=13 DEPTH=2");
+
+    /* Direct nvmtl_g1_exec_encode_tex_desc_ex: 2DArray RGBA32Float succeeds; nonzero slice/mip rejected. */
+    nvmtl_g1_exec_tex_desc_ex ex;
+    uint32_t xt[8];
+    memset(&ex, 0, sizeof ex);
+    ex.vmid_b_va = 0xFFFF800000400000ull;
+    ex.alloc_bytes = 256ull * 16ull * 3ull;
+    ex.width = 16u; ex.height = 16u; ex.row_pitch_bytes = 256u;
+    ex.mip_count = 1u; ex.array_length = 3u; ex.sample_count = 1u;
+    ex.tex_type = NVMTL_G1_TEX_2D_ARRAY;
+    ex.format = NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT;
+    ex.tiling = (uint32_t)NVMTL_G1_TILING_LINEAR_BUFFER;
+    ex.mip_level = 0u; ex.slice = 0u;
+    memset(xt, 0, sizeof xt);
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, xt) == NVMTL_G1_EXEC_OK &&
+          ((xt[1] >> 20) & 0x1FFu) == 63u && ((xt[3] >> 28) & 0xFu) == 13u &&
+          (xt[4] & 0x1FFFu) == 2u,
+          "W18C encode_tex_desc_ex 2DArray RGBA32Float: IMG_FMT=63 TYPE=13 DEPTH=2");
+    ex.slice = 1u;
+    const uint32_t xsent[8] = { 0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au,
+                                0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au, 0x5A5A5A5Au };
+    memset(xt, 0x5A, sizeof xt);
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, xt) == NVMTL_G1_EXEC_ERR_TEX_DESC &&
+          memcmp(xt, xsent, sizeof xt) == 0,
+          "W18C encode_tex_desc_ex rejects nonzero slice fail-closed (out untouched)");
+    ex.slice = 0u; ex.mip_level = 1u;
+    memset(xt, 0x5A, sizeof xt);
+    CHECK(nvmtl_g1_exec_encode_tex_desc_ex(&ex, xt) == NVMTL_G1_EXEC_ERR_TEX_DESC &&
+          memcmp(xt, xsent, sizeof xt) == 0,
+          "W18C encode_tex_desc_ex rejects nonzero mip_level fail-closed (out untouched)");
 }
 
 /* ---- Wave 18A-4 (Item 270): GFX11 SW_64KB_Z_X tiled-depth sampled T# seam ----------------------------- */
@@ -9913,6 +10098,40 @@ static void test_wave18b_layout_sparse_buffers(void)
           "W18B layout validate: sparse arg_slot index 31 FAILS closed");
 }
 
+/* Wave 18C W18C-NM2 (Item 273): bounded per-slot rejected texture shape logging under NVMTL_RENDER_G2_LOG=1. */
+static void test_wave18c_rejected_texture_log(void)
+{
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    setenv(NVMTL_G2_ENV_LOG, "1", 1);
+    w18b_log_capture lc;
+    memset(&lc, 0, sizeof lc);
+    nvmtl_g2_runtime_set_log_hook(w18b_log_cb, &lc);
+
+    nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+    for (uint32_t i = 0u; i < 12u; i++)
+        nvmtl_g2_runtime_capture_note_texture_shape(cap, i, 3u, 1u, 3u, 1u, 125u);
+    CHECK(lc.count == 8,
+          "W18C rejected texture shape log is bounded to 8 lines per capture");
+    CHECK(strstr(lc.buf, "nvmtl-g2: rejected texture slot=0 type=3 mips=1 array=3 samples=1 format=125") != NULL &&
+          strstr(lc.buf, "nvmtl-g2: rejected texture slot=7 type=3 mips=1 array=3 samples=1 format=125") != NULL &&
+          strstr(lc.buf, "rejected texture slot=8") == NULL,
+          "W18C per-slot rejected texture log covers slots 0..7 and stays bounded");
+    char dbuf[384];
+    nvmtl_g2_runtime_capture_format_diag(cap, dbuf, sizeof dbuf);
+    CHECK(strstr(dbuf, "tex={slot=0 type=3 mips=1 array=3 samples=1 format=125}") != NULL,
+          "W18C first-shape structured latch remains intact alongside per-slot logging");
+
+    unsetenv(NVMTL_G2_ENV_LOG);
+    memset(&lc, 0, sizeof lc);
+    nvmtl_g2_runtime_capture_note_texture_shape(cap, 0u, 2u, 1u, 1u, 1u, 70u);
+    CHECK(lc.count == 0, "W18C rejected texture log emits nothing when NVMTL_RENDER_G2_LOG is unset");
+
+    nvmtl_g2_runtime_capture_destroy(cap);
+    nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+    g2_test_env_restore(&env_log);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -9976,6 +10195,8 @@ int main(void)
     test_wave18b_texture_shape_and_shadow_diag();
     test_wave18b_suppressed_refusal_log();
     test_wave18b_layout_sparse_buffers();
+    /* Wave 18C (Item 273) G2 SPI_BARYC_CNTL whitelist, texture-view hardening, diagnostics. */
+    test_wave18c_rejected_texture_log();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
