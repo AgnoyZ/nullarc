@@ -10925,6 +10925,148 @@ static void test_item292_deferred_texture_shape_guard(void)
     g2_test_env_restore(&e_tex);
 }
 
+/* ---- Wave 19 / Item 293: unused bound sampled textures are excluded from commit acquisition & usage ---- */
+
+static void test_item293_unused_texture_commit_liveness(void)
+{
+    /* 1. SceneKit commonprofile_frag-like unused bound texture: native buffer is NOT in the commit
+     *    acquisition view and the sampled-surface usage list is empty. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsUnusedTextures;
+        rig_begin(&r, &o);
+        nvmtl_g1_surface_desc t;
+        item292_fill_2darray(&t);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &t,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        void *nb_tex = (void *)(uintptr_t)0x77777770u;
+        nvmtl_g2_runtime_capture_add_native_buf(r.cap, nb_tex, t.vmid_b_va, t.alloc_bytes);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        CHECK(!test_item285_native_buf_list_has(r.cap, nb_tex),
+              "Item293: unused bound 2DArray texture native buffer is excluded from commit acquisition");
+        CHECK(test_item285_native_buf_list_has(r.cap, T_NATIVE_RT),
+              "Item293: attachment native buffer remains in commit acquisition");
+        nvmtl_g2_runtime_surface_usage su;
+        CHECK(nvmtl_g2_runtime_capture_surface_usage(r.cap, &su) == 0 && su.sampled_count == 0u,
+              "Item293: unused bound texture is excluded from sampled-surface usage");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 2. Live declared texture slot: native buffer stays in commit acquisition and surface usage. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsLive2dArray;
+        rig_begin(&r, &o);
+        nvmtl_g1_surface_desc t;
+        item292_fill_2darray(&t);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &t,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        void *nb_tex = (void *)(uintptr_t)0x77777771u;
+        nvmtl_g2_runtime_capture_add_native_buf(r.cap, nb_tex, t.vmid_b_va, t.alloc_bytes);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        CHECK(test_item285_native_buf_list_has(r.cap, nb_tex),
+              "Item293: live declared texture native buffer remains in commit acquisition");
+        nvmtl_g2_runtime_surface_usage su;
+        CHECK(nvmtl_g2_runtime_capture_surface_usage(r.cap, &su) == 0 && su.sampled_count >= 1u &&
+              su.sampled_va[0] == t.vmid_b_va,
+              "Item293: live declared texture remains in sampled-surface usage");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 3. Unknown / unparseable AIR texture metadata fails closed: texture stays acquired and sampled. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = "ps_air";
+        rig_begin(&r, &o);
+        nvmtl_g1_surface_desc t;
+        item292_fill_2darray(&t);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &t,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        void *nb_tex = (void *)(uintptr_t)0x77777772u;
+        nvmtl_g2_runtime_capture_add_native_buf(r.cap, nb_tex, t.vmid_b_va, t.alloc_bytes);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        CHECK(test_item285_native_buf_list_has(r.cap, nb_tex),
+              "Item293: unknown AIR texture metadata keeps the texture native buffer live (fail closed)");
+        nvmtl_g2_runtime_surface_usage su;
+        CHECK(nvmtl_g2_runtime_capture_surface_usage(r.cap, &su) == 0 && su.sampled_count >= 1u,
+              "Item293: unknown AIR texture metadata keeps the texture in sampled-surface usage");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 4. No-draw capture fails closed (no liveness proof): texture stays acquired. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsUnusedTextures;
+        rig_begin(&r, &o);
+        nvmtl_g1_surface_desc t;
+        item292_fill_2darray(&t);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &t,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        void *nb_tex = (void *)(uintptr_t)0x77777773u;
+        nvmtl_g2_runtime_capture_add_native_buf(r.cap, nb_tex, t.vmid_b_va, t.alloc_bytes);
+        rig_end(&r);
+        CHECK(test_item285_native_buf_list_has(r.cap, nb_tex),
+              "Item293: no-draw capture keeps the texture native buffer live (fail closed)");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 5. Full encode with the unused texture + its native buffer added still encodes natively. */
+    {
+        test_rig r;
+        scene_opts o;
+        uint32_t set0[64];
+        memset(set0, 0, sizeof set0);
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsUnusedTextures;
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 0;
+        r.mc.force_n_tex = 0;
+        r.mc.force_n_samp = 0;
+        nvmtl_g1_surface_desc t;
+        item292_fill_2darray(&t);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &t,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        void *nb_tex = (void *)(uintptr_t)0x77777774u;
+        nvmtl_g2_runtime_capture_add_native_buf(r.cap, nb_tex, t.vmid_b_va, t.alloc_bytes);
+        nvmtl_g2_runtime_capture_note_texture_shape(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        nvmtl_g2_runtime_capture_note_texture_shape_deferred(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "Item293 encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u &&
+              !test_item285_native_buf_list_has(r.cap, nb_tex),
+              "Item293: unused texture native buffer excluded while the G2 pass encodes natively");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -10996,6 +11138,8 @@ int main(void)
     test_item285_unused_buffer_slots();
     /* Wave 19 / Item 292: deferred sampled-texture shape guard for SceneKit unused bound textures. */
     test_item292_deferred_texture_shape_guard();
+    /* Wave 19 / Item 293: unused bound sampled textures excluded from commit acquisition and usage. */
+    test_item293_unused_texture_commit_liveness();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
