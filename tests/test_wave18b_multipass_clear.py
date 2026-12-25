@@ -89,7 +89,8 @@ class Wave18bNm1MultipassClearTests(unittest.TestCase):
             "color-clear prefix segment must contain exactly one clear draw",
             "pass_ctx_idx",
             "clear_run",
-            "SPI_BARYC_CNTL != 0x00020000 (GFX11 sample invariant)",
+            # Wave 18C (Item 273): shared GFX11 1x SPI_BARYC_CNTL whitelist {0x00000000, 0x00020000}.
+            "SPI_BARYC_CNTL not in {0x00000000, 0x00020000} (GFX11 1x invariant)",
         ), 'g2_c')
         # Every G2 pass segment must be bounded by the pass+clear preamble limit.
         self.assertIn("G2_MP_MAX_SEGMENTS", c)

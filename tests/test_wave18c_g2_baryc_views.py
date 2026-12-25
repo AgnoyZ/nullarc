@@ -162,7 +162,9 @@ def main() -> int:
         "if (nz > 1 && per > NSUIntegerMax / nz)",
         "const uint32_t layer = (uint32_t)(vol ? region.origin.z + zi",
         "const uint32_t dst_slice = (uint32_t)((arr2d ? start + zi : slice) + _baseSlice);",
-        "slice_region, (const uint8_t *)bytes + zi * per, row);",
+        # Wave 18C integration: the mirror call threads the full-plane proof (NM3 hook).
+        "slice_region, (const uint8_t *)bytes + zi * per, row,",
+        "slice_full))",
     ):
         if tok not in objs:
             failures.append(f"NVMTLObjects.m missing 2DArray multi-slice upload token: {tok}")

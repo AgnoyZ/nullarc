@@ -769,6 +769,62 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="wave18c-nm1-compile-fc",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-wave18c-nm1"),
+            description=(
+                "Wave 18C W18C-NM1 (Item 273): shared GFX11 1x SPI_BARYC_CNTL whitelist, metadata-aware "
+                "live-argument texture scan (unused cube skipped, live 2d-array/depth2d/cube fail-closed) "
+                "and NVMTL_AIR_COMPILER_FC default-ON graduation with exact FC=0 kill-switch "
+                "(GFX_TEX_EXT stays default-OFF; strictly offline)"
+            ),
+            uses_make=True,
+            timeout_s=900,
+        ),
+        SuiteSpec(
+            name="wave18c-nm2-g2-texture-baryc",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-wave18c-nm2"),
+            description=(
+                "Wave 18C W18C-NM2 (Item 273): G2/G1 runtime + G2 IB/multipass SPI_BARYC_CNTL 1x "
+                "whitelist, texture-view fail-closed guard, 2DArray multi-slice CPU upload and expanded "
+                "T#/binding-count/per-slot diagnostics (strictly offline)"
+            ),
+            uses_make=True,
+            timeout_s=600,
+        ),
+        SuiteSpec(
+            name="wave18c-nm3-coherency-diag",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-wave18c-nm3"),
+            description=(
+                "Wave 18C W18C-NM3 (Item 273): clean native release restores BOTH_CLEAN, conservative "
+                "RADV read-only/write plane classification, full-plane CPU upload desync clear, "
+                "multipass SPI_BARYC_CNTL 1x whitelist, mp-refuse skip reason and bounded diagnostics "
+                "(strictly offline)"
+            ),
+            uses_make=True,
+            timeout_s=600,
+        ),
+        SuiteSpec(
+            name="wave18c-integration-cross-track",
+            group="native-metal",
+            extra_groups=("nmplugin", "render", "stage3-air-nir"),
+            command=("make", "-j1", "check-wave18c"),
+            description=(
+                "Wave 18C integration (Item 273): combined NM1/NM2/NM3 seams (shared BARYC whitelist "
+                "agreement across layout/runtime/G2/multipass validators, NM1 compile -> NM2 runtime/T# "
+                "2DArray RGBA32Float -> NM3 coherency lifecycle, NVMTLObjects.m mark_read/mark_write and "
+                "full-plane upload wiring, FC graduation and 4x MSAA fail-closed invariants; strictly "
+                "offline)"
+            ),
+            uses_make=True,
+            timeout_s=900,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

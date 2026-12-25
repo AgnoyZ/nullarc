@@ -3096,6 +3096,82 @@ test-wave18b: test-wave18b-multipass test-wave18b-scenekit test-wave18b-fc test-
 check-wave18b: test-wave18b-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3
 	@echo "check-wave18b: OK (Wave 18B cross-track integration + full offline suites; strictly offline)"
 
+# ---- Wave 18C integration (Item 273): compile-fc graduation, G2 1x BARYC/views, 1D coherency & cross-track seams ----
+# Offline coherency state-machine suite (pure-C header policy; no extra TUs).
+$(TEST_BIN_DIR)/test_wave18c_coherency: tests/test_wave18c_coherency.c \
+        src/nmplugin/nvmtl_native_driver.h src/nmplugin/nvmtl_native_buf_coh.h \
+        src/nmplugin/nvmtl_gfx11_spi_baryc.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+# Offline Wave 18C cross-track harness (NM1 compiled shader metadata -> NM2 runtime/T# -> NM3 coherency).
+$(TEST_BIN_DIR)/test_wave18c_integration_cross_track: tests/test_wave18c_integration_cross_track.c \
+        src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
+        src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
+        src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+        src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
+        src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+        src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
+        src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
+        src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
+        src/nmplugin/nvmtl_air_nir_loader.h src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_air_nir_gfx_layout.h src/nmplugin/nvmtl_air_nir_gfx_layout.c \
+        src/nmplugin/nvmtl_gfx11_spi_baryc.h \
+        src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+        src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
+	    src/nmplugin/nvmtl_native_render_multipass.c \
+	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    src/nmplugin/nvmtl_native_render_g2.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
+	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
+	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
+	    src/nmplugin/nvmtl_native_render_g1_plan.c \
+	    src/nmplugin/nvmtl_native_render_g1_exec.c \
+	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
+	    src/nmplugin/nvmtl_air_nir_loader.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
+	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
+	    src/nmplugin/nvmtl_pm4_compute.c -lm -o $@
+
+.PHONY: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration test-wave18c check-wave18c
+test-wave18c-nm1: $(TEST_BIN_DIR)/test_air_nir_loader
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_air_nir_loader
+	python3 -B tests/test_wave18c_scenekit_compile.py
+	python3 -B tests/test_wave18c_fc_graduation.py
+	@echo "test-wave18c-nm1: OK (W18C-NM1 shared 1x SPI_BARYC whitelist, live-arg texture scan & FC default-ON graduation; strictly offline)"
+
+test-wave18c-nm2: $(TEST_BIN_DIR)/test_native_render_g2 $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_runtime
+	python3 -B tests/test_wave18c_g2_baryc_views.py
+	python3 -B tests/test_wave18c_g2_tex_diag.py
+	@echo "test-wave18c-nm2: OK (W18C-NM2 G2/G1 1x SPI_BARYC whitelist, texture-view fail-closed guard, 2DArray upload & T# diagnostics; strictly offline)"
+
+test-wave18c-nm3: $(TEST_BIN_DIR)/test_wave18c_coherency $(TEST_BIN_DIR)/test_native_render_multipass \
+		$(TEST_BIN_DIR)/test_wave18b_integration_cross_track
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18c_coherency
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_multipass
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18b_integration_cross_track
+	python3 -B tests/test_wave18c_diag_contract.py
+	python3 -B tests/test_wave18b_multipass_clear.py
+	python3 -B tests/test_wave18b_integration_cross_track.py
+	@echo "test-wave18c-nm3: OK (W18C-NM3 clean native release, RADV read/write classification, full-plane desync clear & multipass mp-refuse; strictly offline)"
+
+test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
+	python3 -B tests/test_wave18c_integration_cross_track.py
+	@echo "test-wave18c-integration: OK (NM1/NM2/NM3 seam wiring, BARYC agreement, T# 2DArray, coherency lifecycle, FC/MSAA invariants; strictly offline)"
+
+test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
+	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
+
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3
+	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
+
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
 $(NATIVE_BLIT_E2E): tools/native_blit_metal_e2e.m \

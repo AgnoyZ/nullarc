@@ -109,7 +109,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # patch still applies cleanly with zero context drift.
 # Wave 17B (Item 269): re-pinned for the read-only native_buf_host callback wiring in nvmtl_vk.c;
 # tools/build34_refresh_descriptor.patch still applies cleanly with zero context drift.
-BASELINE_SHA256 = "c528fe04ebb29fa05897a3beb040ba610695ca66aa8ded0c2d9dc917d4a3ee2b"
+# Re-pinned for Wave 18C / W18C-NM3 (Item 273: clean native release, RADV read/write plane
+# classification, full-plane CPU upload desync clear and bounded G2 diagnostics in nvmtl_vk.c);
+# tools/build34_refresh_descriptor.patch still applies cleanly with zero context drift.
+BASELINE_SHA256 = "0e9fcd6e13923a8f564ad7f3a55711b02a34573a335b95c6def625c1c7643892"
 
 
 def function(text, signature):

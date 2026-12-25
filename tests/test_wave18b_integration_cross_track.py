@@ -188,7 +188,9 @@ class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
         loader = read(LOADER_C)
         self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", g1)
         self.assertIn("int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)", loader)
-        self.assertIn("return phase15_opt_selected(phase15_env, fc_env);", loader)
+        # Wave 18C (Item 273): FC graduated default-ON with the exact FC=0 kill-switch.
+        self.assertIn("if (fc_env[0] == '0' && fc_env[1] == '\\0')", loader)
+        self.assertIn("if (fc_env[0] == '1' && fc_env[1] == '\\0')", loader)
         self.assertIn("if (granular_env[0] == '1' && granular_env[1] == '\\0')", loader)
         self.assertIn("if (granular_env[0] == '0' && granular_env[1] == '\\0')", loader)
         self.assertIn("return (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\\0') ? 1 : 0;",
