@@ -35,6 +35,7 @@
 #include "nvmtl_native_compute.h"
 #include "nvmtl_native_buf_coh.h"
 #include "nvmtl_g2_private_mirror.h"
+#include "nvmtl_g2_managed_mirror.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -221,6 +222,22 @@ void *nvmtl_vk_native_buf_create_g2_private(void *owner, void *radv_map, size_t 
  * backing returns NULL here and is refused by G2. */
 void *nvmtl_vk_native_buf_g2_private_mirror(void *nb);
 int   nvmtl_vk_native_buf_is_g2_private(void *nb);
+
+/* Item 287 (G2-MB1): default-OFF, exact-"1" NVMTL_RENDER_G2_MANAGED_BUF opt-in for the G2 Managed
+ * buffer snapshot mirror. Independent of NVMTL_RENDER_G2_PRIVATE_BUF and the compute P3 opt-in;
+ * requires the existing G2 opt-in contract. The Managed CPU shadow stays the RADV VMID-A upload
+ * source; the VMID-B BO is a read-only snapshot mirror refreshed only under exclusive ownership. */
+int nvmtl_vk_native_render_g2_managed_buf_optin_process(void);
+/* Allocate the bounded VMID-B snapshot mirror for a plain Managed buffer when the G2 managed gate is
+ * on. `shadow_host` is the Managed CPU shadow (also the RADV VMID-A upload source). Returns NULL when
+ * the gate is off, the buffer is ineligible (plain Managed <= 64 MiB), or allocation fails. */
+void *nvmtl_vk_native_buf_create_g2_managed(void *owner, void *shadow_host, size_t size);
+/* Non-NULL only for a G2 managed snapshot mirror; typed opaque as nvmtl_g2_mmirror * inside nvmtl_vk.c. */
+void *nvmtl_vk_native_buf_g2_managed_mirror(void *nb);
+int   nvmtl_vk_native_buf_is_g2_managed(void *nb);
+/* The Managed CPU shadow changed (didModifyRange:). Marks the native snapshot stale; B is never
+ * touched here. A later commit takes the ordered exclusive snapshot before acquiring a native read. */
+void  nvmtl_vk_native_buf_g2_managed_shadow_modified(void *nb);
 
 /* Wave 11 W11-NM3: allocate a persistent 64 KiB-aligned VMID B BO for an opt-in G2 depth/stencil plane
  * (Depth32Float / split Depth32Float_Stencil8, SW_64KB_Z_X) or 4x MSAA color attachment ONLY when
