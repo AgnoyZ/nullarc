@@ -112,7 +112,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 18C / W18C-NM3 (Item 273: clean native release, RADV read/write plane
 # classification, full-plane CPU upload desync clear and bounded G2 diagnostics in nvmtl_vk.c);
 # tools/build34_refresh_descriptor.patch still applies cleanly with zero context drift.
-BASELINE_SHA256 = "0e9fcd6e13923a8f564ad7f3a55711b02a34573a335b95c6def625c1c7643892"
+# Re-pinned for Wave 18C M2 follow-up (Item 277: the isolated shadow-diff G2 native submission no
+# longer acquires/checks the user's original G2 planes for coherency in nvmtl_vk.c); the descriptor
+# refresh patch context is unchanged.
+BASELINE_SHA256 = "453374a60c7b542303ffdb5d79b70e0cee44c98b03d8ccb669af756c4d5200ec"
 
 
 def function(text, signature):

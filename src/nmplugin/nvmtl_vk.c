@@ -13247,8 +13247,14 @@ static int nvmtl_g2_commit_ex_locked(nvmtl_g2_runtime_capture *cap,
         nvmtl_render_io_track_bo(&ioctx, h);
     }
 
-    /* Acquire zero-copy native backing references (attachments, VBO/FBO, IBO) before submission. */
-    const uint32_t n_nb = nvmtl_g2_runtime_capture_native_buf_count(cap);
+    /* Acquire zero-copy native backing references (attachments, VBO/FBO, IBO) before submission.
+     * Wave 18C M2 follow-up (Item 277): a shadow-diff native pass renders color0 into an isolated shadow
+     * BO while RADV stays authoritative for the user's planes. It must not acquire/mark/release those
+     * original G2 planes as natively written, nor refuse later shadow frames on a sticky desync caused
+     * by the RADV reference itself (M2 g2_coh_desync_rejects=3). Normal (non-shadow-diff) commits still
+     * enforce the sticky desync fail-closed gate. */
+    const int g2_shadow_diff = nvmtl_g2_runtime_capture_shadow_diff_active(cap);
+    const uint32_t n_nb = g2_shadow_diff ? 0u : nvmtl_g2_runtime_capture_native_buf_count(cap);
     if (n_nb > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
         nvmtl_render_io_free_bos(&ioctx);
         nvmtl_drv_done_ctx_discard(done);

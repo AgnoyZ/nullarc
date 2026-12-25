@@ -975,6 +975,10 @@ struct nvmtl_g2_runtime_capture {
     nvmtl_g2_runtime_color_attachment color[NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS];
     int      has_depth;
     nvmtl_g2_runtime_depth_attachment depth;
+    /* Wave 18C M2 follow-up (Item 277): color0 VA was redirected onto an isolated shadow-diff BO.
+     * This native shadow submission must not claim coherency ownership of the user's original
+     * RADV-authoritative G2 planes. */
+    int      shadow_diff_override;
 
     int      has_pipeline;
     uint32_t cur_pipe_idx;
@@ -2478,7 +2482,13 @@ int nvmtl_g2_runtime_capture_override_color0_va(nvmtl_g2_runtime_capture *cap,
     if (nvmtl_g2_runtime_capture_color0_shadow_span(cap, &need) != 0) return -1;
     if (shadow_bytes < need) return -1;
     cap->color[0].gpu_va = shadow_gpu_va;
+    cap->shadow_diff_override = 1;
     return 0;
+}
+
+int nvmtl_g2_runtime_capture_shadow_diff_active(const nvmtl_g2_runtime_capture *cap)
+{
+    return (cap && cap->shadow_diff_override) ? 1 : 0;
 }
 
 /* ---- GFX11 G2 Invariant Validator ------------------------------------------------------------------------------- */
