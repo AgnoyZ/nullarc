@@ -864,7 +864,13 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
     MTLResourceOptions o2 = priv ? ((opt & ~(MTLResourceOptions)(0xF << MTLResourceStorageModeShift)) | MTLResourceStorageModeShared) : opt;
     gZeroSkip = bytes != NULL;
     const int prevNoNative = gNoNativeBuf;
-    if (priv && !nvmtl_vk_native_p3_optin_process()) gNoNativeBuf = 1;
+    /* Item 283: Private buffers created from bytes are never native-backed. The upload below runs
+     * through -contents after creation, which cannot seed a G2 A-authoritative A->B mirror (its
+     * contents is NULL) and must not select a Shared/P3 VMID-B backing while the storage is
+     * temporarily Shared. Suppress every native backing unconditionally for Private (independent
+     * of compute P3); the buffer stays staged in RADV memory and G2 refuses the Private binding
+     * fail-closed, with RADV fallback intact. */
+    if (priv) gNoNativeBuf = 1;
     id<MTLBuffer> b = [self newBufferWithLength:len options:o2];
     gNoNativeBuf = prevNoNative;
     gZeroSkip = 0;
