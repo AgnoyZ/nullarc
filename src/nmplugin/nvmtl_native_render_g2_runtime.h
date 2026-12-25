@@ -848,6 +848,10 @@ int nvmtl_g2_runtime_capture_color0_shadow_span(const nvmtl_g2_runtime_capture *
 int nvmtl_g2_runtime_capture_override_color0_va(nvmtl_g2_runtime_capture *cap,
                                                 uint64_t shadow_gpu_va,
                                                 uint64_t shadow_bytes);
+/* Wave 18C M2 follow-up (Item 277): 1 when color0 was redirected onto an isolated shadow-diff BO.
+ * The G2 commit bridge then leaves the user's original RADV-authoritative planes outside native
+ * coherency ownership for that shadow submission only. */
+int nvmtl_g2_runtime_capture_shadow_diff_active(const nvmtl_g2_runtime_capture *cap);
 
 /* ---- GFX11 G2 Invariant Validator ------------------------------------------------------------------------------- */
 
