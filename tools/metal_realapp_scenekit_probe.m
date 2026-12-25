@@ -16,6 +16,12 @@
  *   SCNRenderer, SCNView or any AppKit window (gpu_calls=0).
  *   --live requires --i-understand-live-gpu or exits 3 with gpu_calls=0.
  *
+ * Item 291 (SceneKit 1x live evidence): --live --snapshot-out PATH writes the frame-0
+ * SCNAntialiasingModeNone snapshot as a PNG (8-bit RGB or RGBA, square integer multiple of
+ * 128 points) for CPU-only RADV-control comparison with tools/pixel_diff.py. --snapshot-out is
+ * rejected outside --live, so offline modes never touch the filesystem. 4x MSAA remains
+ * fail-closed (0x400/0x800).
+ *
  * Exit codes: 0 pass/offline, 1 self-test/snapshot failure, 2 usage error, 3 live refused, 4 setup failure.
  *
  * Build:
@@ -36,6 +42,7 @@
 #include <string.h>
 
 #define SCNP_DIM             128u
+#define SCNP_SNAPSHOT_MAX_DIM 4096u
 #define SCNP_DEFAULT_FRAMES  4u
 #define SCNP_G2_FB_UNSUPPORTED_MSAA    (1ull << 10) /* 0x400 */
 #define SCNP_G2_FB_UNSUPPORTED_RESOLVE (1ull << 11) /* 0x800 */
@@ -298,19 +305,60 @@ static SCNScene *scn_build_scene(void)
 }
 
 static int scn_snapshot_ok(SCNRenderer *renderer, SCNScene *scene, SCNAntialiasingMode mode,
-                           double time, CGSize size, int *pixels_non_empty)
+                           double time, CGSize size, int *pixels_non_empty,
+                           NSImage *__strong *snapshot_out)
 {
     if (pixels_non_empty) *pixels_non_empty = 0;
+    if (snapshot_out) *snapshot_out = nil;
     renderer.scene = scene;
     NSImage *img = [renderer snapshotAtTime:time withSize:size antialiasingMode:mode];
     if (!img) return 0;
     NSData *tiff = [img TIFFRepresentation];
     if (!tiff || tiff.length == 0u) return 0;
     if (pixels_non_empty) *pixels_non_empty = 1;
+    if (snapshot_out) *snapshot_out = img;
     return 1;
 }
 
-static int run_live(uint32_t frames)
+/* Item 291: export the exact frame-0 1x snapshot as PNG for external RADV-control comparison.
+ * Accepts only a decoded square 8-bit non-planar RGB/RGBA bitmap (SCNP_DIM points at an integer
+ * backing scale); writes atomically to the explicit owner-supplied path. Never called from an
+ * offline mode. */
+static int scn_snapshot_write_png(NSImage *img, const char *path,
+                                  uint32_t *out_w, uint32_t *out_h, uint32_t *out_samples)
+{
+    if (!img || !path || path[0] == '\0') return 0;
+    @autoreleasepool {
+        NSData *tiff = [img TIFFRepresentation];
+        if (!tiff || tiff.length == 0u) return 0;
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+        if (!rep) return 0;
+        const NSInteger pw = rep.pixelsWide;
+        const NSInteger ph = rep.pixelsHigh;
+        const NSInteger bps = rep.bitsPerSample;
+        const NSInteger spp = rep.samplesPerPixel;
+        const NSBitmapFormat fmt = rep.bitmapFormat;
+        if (pw != ph || pw < (NSInteger)SCNP_DIM || pw > (NSInteger)SCNP_SNAPSHOT_MAX_DIM ||
+            (pw % (NSInteger)SCNP_DIM) != 0) return 0;
+        if (bps != 8 || rep.isPlanar) return 0;
+        if ((fmt & NSBitmapFormatFloatingPointSamples) != 0u) return 0;
+        if (rep.alpha ? (spp != 4) : (spp != 3)) return 0;
+        if (!rep.bitmapData || rep.bytesPerRow < pw * spp) return 0;
+        NSColorSpace *cs = rep.colorSpace;
+        if (!cs || cs.numberOfColorComponents != 3) return 0;
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png || png.length == 0u) return 0;
+        NSString *ns_path = [NSString stringWithUTF8String:path];
+        if (!ns_path || ns_path.length == 0u) return 0;
+        if (![png writeToFile:ns_path atomically:YES]) return 0;
+        if (out_w) *out_w = (uint32_t)pw;
+        if (out_h) *out_h = (uint32_t)ph;
+        if (out_samples) *out_samples = (uint32_t)spp;
+        return 1;
+    }
+}
+
+static int run_live(uint32_t frames, const char *snapshot_out)
 {
     @autoreleasepool {
         g_gpu_calls++;
@@ -328,18 +376,36 @@ static int run_live(uint32_t frames)
         const CGSize sz = CGSizeMake((CGFloat)SCNP_DIM, (CGFloat)SCNP_DIM);
         uint32_t ok_1x = 0u;
         uint32_t ok_4x = 0u;
+        int snapshot_saved = 0;
+        int snapshot_failed = 0;
+        uint32_t snap_w = 0u, snap_h = 0u, snap_samples = 0u;
         const uint32_t runs = frames < 1u ? 1u : frames;
         for (uint32_t f = 0u; f < runs; f++) {
             const double t = (double)f / 60.0;
             int px = 0;
-            if (scn_snapshot_ok(renderer, scene, SCNAntialiasingModeNone, t, sz, &px) && px) ok_1x++;
-            if (scn_snapshot_ok(renderer, scene, SCNAntialiasingModeMultisampling4X, t, sz, &px) && px) ok_4x++;
+            NSImage *snap = nil;
+            if (scn_snapshot_ok(renderer, scene, SCNAntialiasingModeNone, t, sz, &px,
+                                snapshot_out && f == 0u ? &snap : NULL) && px) {
+                ok_1x++;
+                if (snapshot_out && f == 0u) {
+                    if (scn_snapshot_write_png(snap, snapshot_out, &snap_w, &snap_h, &snap_samples)) {
+                        snapshot_saved = 1;
+                    } else {
+                        snapshot_failed = 1;
+                        fprintf(stderr, "scenekit_probe: --snapshot-out export failed\n");
+                    }
+                }
+            }
+            if (scn_snapshot_ok(renderer, scene, SCNAntialiasingModeMultisampling4X, t, sz, &px, NULL) && px) ok_4x++;
         }
-        const int all_ok = (ok_1x == runs) && (ok_4x == runs);
+        const int snapshot_req_ok = (!snapshot_out || (snapshot_saved && !snapshot_failed));
+        const int all_ok = (ok_1x == runs) && (ok_4x == runs) && snapshot_req_ok;
         printf("metal_realapp_scenekit_probe: MODE=live frames=%u snapshot_1x_ok=%u snapshot_4x_ok=%u "
                "aa_1x=SCNAntialiasingModeNone aa_4x=SCNAntialiasingModeMultisampling4X "
-               "msaa4x_policy=fail_closed_0x400 RADV_fallback gpu_calls=%u state=%s\n",
-               runs, ok_1x, ok_4x, g_gpu_calls, all_ok ? "done" : "failed");
+               "msaa4x_policy=fail_closed_0x400 RADV_fallback snapshot_out=%s snapshot_saved_1x=%d "
+               "snapshot_width=%u snapshot_height=%u snapshot_samples=%u gpu_calls=%u state=%s\n",
+               runs, ok_1x, ok_4x, snapshot_out ? snapshot_out : "-", snapshot_saved,
+               snap_w, snap_h, snap_samples, g_gpu_calls, all_ok ? "done" : "failed");
         return all_ok ? 0 : 1;
     }
 }
@@ -349,12 +415,14 @@ static int run_live(uint32_t frames)
 static void usage(const char *argv0)
 {
     fprintf(stderr,
-            "usage: %s --dry-run | --self-test | --validate-source | --live --i-understand-live-gpu [--frames N]\n"
+            "usage: %s --dry-run | --self-test | --validate-source | --live --i-understand-live-gpu "
+            "[--frames N] [--snapshot-out PATH]\n"
             "  --dry-run           print SceneKit AA plan + node matrix (gpu_calls=0)\n"
             "  --self-test         run CPU MSAA/projection checks (gpu_calls=0)\n"
             "  --validate-source   validate shader modifier + plan tables (gpu_calls=0)\n"
             "  --live              run offscreen SCNRenderer snapshots (requires --i-understand-live-gpu)\n"
-            "  --frames N          snapshot loop count (1..16, default %u)\n",
+            "  --frames N          snapshot loop count (1..16, default %u)\n"
+            "  --snapshot-out PATH live only: save frame-0 1x snapshot as square PNG for RADV comparison\n",
             argv0, SCNP_DEFAULT_FRAMES);
 }
 
@@ -362,6 +430,7 @@ int main(int argc, char **argv)
 {
     int dry = 0, self = 0, vind = 0, live = 0, ack = 0;
     uint32_t frames = SCNP_DEFAULT_FRAMES;
+    const char *snapshot_out = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dry-run") == 0) dry = 1;
         else if (strcmp(argv[i], "--self-test") == 0) self = 1;
@@ -369,11 +438,20 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--live") == 0) live = 1;
         else if (strcmp(argv[i], "--i-understand-live-gpu") == 0) ack = 1;
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { usage(argv[0]); return 0; }
+        else if (strcmp(argv[i], "--snapshot-out") == 0 && i + 1 < argc) {
+            snapshot_out = argv[++i];
+            if (snapshot_out[0] == '\0') { usage(argv[0]); return 2; }
+        }
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             const long v = strtol(argv[++i], NULL, 10);
             if (v < 1 || v > 16) { usage(argv[0]); return 2; }
             frames = (uint32_t)v;
         } else { usage(argv[0]); return 2; }
+    }
+    if (snapshot_out && !live) {
+        fprintf(stderr, "metal_realapp_scenekit_probe: --snapshot-out requires --live (gpu_calls=0)\n");
+        usage(argv[0]);
+        return 2;
     }
     if (live) {
         if (!ack) {
@@ -381,7 +459,7 @@ int main(int argc, char **argv)
             printf("metal_realapp_scenekit_probe: MODE=live gpu_calls=0 state=refused\n");
             return 3;
         }
-        return run_live(frames);
+        return run_live(frames, snapshot_out);
     }
     if (self) return run_self_test();
     if (vind) return run_validate_source();
