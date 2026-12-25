@@ -3171,7 +3171,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
@@ -3185,6 +3185,12 @@ test-item275-g2-private-buffer: $(TEST_BIN_DIR)/test_g2_private_mirror
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_g2_private_mirror
 	python3 -B tests/test_item275_private_buffer_g2_contract.py
 	@echo "test-item275-g2-private-buffer: OK (Item 275 A-authoritative Private G2 mirror: one-way A->B refresh, fence visibility, native writes refused, sticky rejects; strictly offline)"
+
+# ---- Item 283: Private newBufferWithBytes fail-closed native-backing guard (offline only) ----
+.PHONY: test-item283-private-bytes-guard
+test-item283-private-bytes-guard:
+	python3 -B tests/test_item283_private_bytes_guard.py
+	@echo "test-item283-private-bytes-guard: OK (Item 283 Private newBufferWithBytes never gains a Shared/P3/G2 native backing; Shared/Managed preserved; strictly offline)"
 
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
