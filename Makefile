@@ -3172,7 +3172,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture test-item296-next-scenekit-blocker
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 291: SceneKit 1x snapshot PNG export + CPU-only deterministic RADV-control pixel diff (offline only) ----
@@ -3204,6 +3204,12 @@ test-item294-binding-capture-diag:
 test-item295-ibo-binding-capture:
 	python3 -B tests/test_item295_ibo_binding_capture_diag.py
 	@echo "test-item295-ibo-binding-capture: OK (additive bounded indexed-draw IBO diagnostic row, exact gate and 64-line bound, unknown/indirect fail-closed, read-only; C model tests run in test-native-render-g2-runtime; strictly offline)"
+
+# ---- Item 296: post-Item-295 SceneKit 1x blocker audit and staged capture-only plan (offline only) ----
+.PHONY: test-item296-next-scenekit-blocker
+test-item296-next-scenekit-blocker:
+	python3 -B tests/test_item296_next_scenekit_blocker_audit.py
+	@echo "test-item296-next-scenekit-blocker: OK (SceneKit-shaped complete VS/PS/IBO rows, synthetic probe 1B-1E gap, frozen gates/4x MSAA/kKextBuild=36; C model tests run in test-native-render-g2-runtime; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
 $(TEST_BIN_DIR)/test_g2_private_mirror: tests/test_g2_private_mirror.c \
