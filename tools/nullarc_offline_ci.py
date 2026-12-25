@@ -863,6 +863,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item294-binding-capture-diag",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item294-binding-capture-diag"),
+            description=(
+                "Item 294: capture-only bounded NVMTL_RENDER_G2_LOG VS/PS buffer-binding diagnostic "
+                "(stage/slot/metal_index/offset/size/storage only; no raw VA/pointer/object identity; "
+                "live/unused/undeclared/missing/malformed fail-closed; default-OFF gate); frozen invariants; "
+                "C model tests in render-native-g2; strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

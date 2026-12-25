@@ -3483,6 +3483,17 @@ static void test_item285_graphics_buffer_unused_metadata(void)
     CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_buffer_usage(ll_missing, NULLARC_AIR_NIR_STAGE_VERTEX,
                                                             &bu, err, sizeof err), 0);
     CHECK(err[0] != 0);
+
+    /* Item 294: strict argument-list presence helper detects missing argument metadata without changing the
+     * existing Item 285 buffer-usage parser contract (which still parses the stage node as zero buffers). */
+    static const char ll_missing_args[] =
+        "!air.vertex = !{!0}\n!0 = !{ptr @vs, !1}\n!1 = !{!2}\n!2 = !{!\"air.position\"}\n";
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_arg_list_present(ll_unused, NULLARC_AIR_NIR_STAGE_VERTEX), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_arg_list_present(ll_missing_args, NULLARC_AIR_NIR_STAGE_VERTEX), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_graphics_arg_list_present(ll_missing_args, NULLARC_AIR_NIR_STAGE_FRAGMENT), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_buffer_usage(ll_missing_args, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                            &bu, err, sizeof err), 1);
+    CHECK_EQ_U32(bu.n_buffers, 0u);
 }
 
 static int unit_main(void)

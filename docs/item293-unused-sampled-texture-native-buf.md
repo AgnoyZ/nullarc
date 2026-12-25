@@ -80,5 +80,7 @@ its native buffer still succeeds natively (mock submit).
 - No SceneKit hardware success claim. The default-off `NVMTL_RENDER_G2_PRIVATE_BUF` and
   `NVMTL_RENDER_G2_MANAGED_BUF` mirrors, 4x MSAA and the live full regression remain offline-only; the
   next step remains an owner-approved candidate build plus the Item 289/291 Phase C runbook and pixel diff.
-- Item 275 §6's capture-only `stage/slot/metal_index/offset/size/storage` binding log is still absent from
-  retained evidence; it remains an explicit evidence gap for any live SceneKit attempt.
+- Item 275 §6's capture-only `stage/slot/metal_index/offset/size/storage` binding log was still absent from
+  retained evidence at Item 293 time. Item 294 now supplies the offline capture-only bounded diagnostic contract
+  (`docs/item294-binding-capture-diagnostics.md`); retained live evidence still lacks those captured values and
+  remains an explicit gap for any live SceneKit attempt.
