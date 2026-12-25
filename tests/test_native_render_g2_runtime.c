@@ -11641,6 +11641,145 @@ static void test_item295_index_buffer_binding_diag(void)
     g2_test_env_restore(&env_log);
 }
 
+/* ---- Wave 19 / Item 296: SceneKit commonprofile-shaped binding diagnostic model (offline) ------------------- */
+
+/* Minimal synthetic AIR whose argument metadata mirrors the retained SceneKit commonprofile shape:
+ * VS declares three dense buffer slots (metal 0/1/2, slot 2 explicit !"air.arg_unused") plus two
+ * air.vertex_input arguments and one unused air.vertex_id; PS declares six dense buffer slots
+ * (metal 0..5, dense slots 1/2/4/5 unused = 0x36, live 0 and 3) plus three unused texture arguments.
+ * This pins the diagnostic rows and parser metadata against the actual SceneKit 1x shape without
+ * copying retained AIR or enabling any native path. */
+static const char kItem296ScnVsAir[] =
+    "!air.vertex = !{!0}\n"
+    "!0 = !{ptr @scn_vert, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!10, !11, !12, !13, !14, !15}\n"
+    "!3 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"fragmentPosition\"}\n"
+    "!10 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"float3\", !\"air.arg_name\", !\"position\"}\n"
+    "!11 = !{i32 1, !\"air.vertex_input\", !\"air.location_index\", i32 1, i32 1, !\"air.arg_type_name\", !\"float3\", !\"air.arg_name\", !\"normal\"}\n"
+    "!12 = !{i32 2, !\"air.vertex_id\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"scn_vertexID\", !\"air.arg_unused\"}\n"
+    "!13 = !{i32 3, !\"air.buffer\", !\"air.buffer_size\", i32 704, !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 704, !\"air.arg_name\", !\"scn_frame\"}\n"
+    "!14 = !{i32 4, !\"air.buffer\", !\"air.buffer_size\", i32 64, !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 64, !\"air.arg_name\", !\"scn_node\"}\n"
+    "!15 = !{i32 5, !\"air.buffer\", !\"air.buffer_size\", i32 256, !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 256, !\"air.arg_name\", !\"scn_commonprofile\", !\"air.arg_unused\"}\n";
+
+static const char kItem296ScnPsAir[] =
+    "!air.fragment = !{!0}\n"
+    "!0 = !{ptr @scn_frag, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!10, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !21}\n"
+    "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"color\"}\n"
+    "!10 = !{i32 0, !\"air.position\", !\"air.center\", !\"air.no_perspective\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"fragmentPosition\"}\n"
+    "!11 = !{i32 1, !\"air.fragment_input\", !\"generated(8positionDv3_f)\", !\"air.center\", !\"air.perspective\", !\"air.arg_type_name\", !\"float3\", !\"air.arg_name\", !\"position\"}\n"
+    "!12 = !{i32 2, !\"air.fragment_input\", !\"generated(6normalDv3_f)\", !\"air.center\", !\"air.perspective\", !\"air.arg_type_name\", !\"float3\", !\"air.arg_name\", !\"normal\"}\n"
+    "!13 = !{i32 3, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 256, !\"air.arg_name\", !\"scn_commonprofile\"}\n"
+    "!14 = !{i32 4, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 704, !\"air.arg_name\", !\"scn_frame\", !\"air.arg_unused\"}\n"
+    "!15 = !{i32 5, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 64, !\"air.arg_name\", !\"scn_node\", !\"air.arg_unused\"}\n"
+    "!16 = !{i32 6, !\"air.buffer\", !\"air.location_index\", i32 3, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 256, !\"air.arg_name\", !\"scn_lights\"}\n"
+    "!17 = !{i32 7, !\"air.buffer\", !\"air.location_index\", i32 4, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"u_shadowKernel\", !\"air.arg_unused\"}\n"
+    "!18 = !{i32 8, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, sample>\", !\"air.arg_name\", !\"u_areaLightBakedDataTexture\", !\"air.arg_unused\"}\n"
+    "!19 = !{i32 9, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<half, sample>\", !\"air.arg_name\", !\"u_reflectionProbeTexture\", !\"air.arg_unused\"}\n"
+    "!20 = !{i32 10, !\"air.texture\", !\"air.location_index\", i32 2, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture3d<ushort, sample>\", !\"air.arg_name\", !\"u_clusterTexture\", !\"air.arg_unused\"}\n"
+    "!21 = !{i32 11, !\"air.buffer\", !\"air.location_index\", i32 5, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 1, !\"air.arg_name\", !\"u_lightIndicesBuffer\", !\"air.arg_unused\"}\n";
+
+static void test_item296_scenekit_binding_diag_model(void)
+{
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    unsetenv(NVMTL_G2_ENV_LOG);
+    item294_log_capture lc;
+    int ret = 0;
+
+    /* SceneKit-shaped 1x pass: 3 indexed draws, VS live 0/1 + bound extra Metal slot 18, PS live 0/3
+     * (slot 3 the 262144 Private binding) and four unbound unused declared PS slots, Managed IBO
+     * (8712 bytes, 16-byte aligned offsets). Rows must be complete, exact and under the 64-line bound. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem296ScnVsAir;
+        o.ps_air_text = kItem296ScnPsAir;
+        o.indexed_mode = 2;
+        o.draw_count = 3;
+        o.index_count = 6u;
+        o.ibo_offset = 16ull;
+        o.ibo_buf_size = 8712ull;
+        o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+        rig_begin(&r, &o);
+        void *nb_v1 = (void *)(uintptr_t)0x77777791u;
+        void *nb_v18 = (void *)(uintptr_t)0x77777792u;
+        void *nb_priv = (void *)(uintptr_t)0x77777793u;
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 39200ull, 0ull, 32u);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 0, 0u, NVMTL_G2_BUF_STORAGE_MANAGED);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, T_VBO_VA + 0x100000ull, T_VBO_VA_A + 0x100000ull,
+                                                   nb_v1, 13824ull, 0ull, 32u);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 0, 1u, NVMTL_G2_BUF_STORAGE_MANAGED);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 18u, T_VBO_VA + 0x200000ull, T_VBO_VA_A + 0x200000ull,
+                                                   nb_v18, 37632ull, 256ull, 32u);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 0, 18u, NVMTL_G2_BUF_STORAGE_MANAGED);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 0u, T_FBO_VA, T_FBO_VA_A,
+                                                     T_NATIVE_FB, 256ull, 0ull);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 1, 0u, NVMTL_G2_BUF_STORAGE_SHARED);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 3u, T_FBO_VA + 0x100000ull, T_FBO_VA_A + 0x100000ull,
+                                                     nb_priv, 262144ull, 0ull);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 1, 3u, NVMTL_G2_BUF_STORAGE_PRIVATE);
+        nvmtl_g2_runtime_capture_mark_private_mirror(r.cap, 1, 3u, NULL);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        const uint64_t mask0 = nvmtl_g2_runtime_capture_ineligible_mask(r.cap);
+        const uint32_t nb0 = nvmtl_g2_runtime_capture_native_buf_count(r.cap);
+
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        CHECK(ret == 0 && lc.count == 0,
+              "Item296: SceneKit-shaped pass emits no binding rows when NVMTL_RENDER_G2_LOG is unset");
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        if (ret != 13 || lc.count != 13)
+            fprintf(stderr, "Item296 SceneKit diag lines (%d ret %d):\n%s\n", lc.count, ret, lc.buf);
+        CHECK(ret == 13 && lc.count == 13,
+              "Item296: SceneKit-shaped pass emits complete VS/PS/IBO rows within the 64-line bound");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=0 metal_index=0 offset=0 size=39200 storage=managed state=live") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=1 metal_index=1 offset=0 size=13824 storage=managed state=live") != NULL,
+              "Item296: SceneKit live VS slots 0/1 report exact captured offset/size/storage");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=2 metal_index=2 offset=0 size=0 storage=unbound state=unused") != NULL,
+              "Item296: SceneKit VS dense slot 2 (!air.arg_unused) is reported as unbound unused");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=none metal_index=18 offset=256 size=37632 storage=managed state=undeclared") != NULL,
+              "Item296: extra bound VS slot 18 is reported as undeclared with exact offset/size/storage");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=0 metal_index=0 offset=0 size=256 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=3 metal_index=3 offset=0 size=262144 storage=private state=live") != NULL,
+              "Item296: SceneKit live PS slots 0/3 report exact facts and identify the private 262144 binding");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=1 metal_index=1 offset=0 size=0 storage=unbound state=unused") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=5 metal_index=5 offset=0 size=0 storage=unbound state=unused") != NULL,
+              "Item296: unbound SceneKit PS unused slots 1/2/4/5 stay distinct as unused");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=16 size=8712 storage=managed state=indexed") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=32 size=8712 storage=managed state=indexed") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=48 size=8712 storage=managed state=indexed") != NULL,
+              "Item296: every indexed SceneKit draw reports its Managed IBO offset/size/storage");
+        CHECK(strstr(lc.buf, "slot=unknown") == NULL &&
+              strstr(lc.buf, "storage=unknown") == NULL &&
+              strstr(lc.buf, "bind truncated") == NULL,
+              "Item296: SceneKit-shaped rows are complete (no unknown slot/storage and no truncation)");
+        CHECK(strstr(lc.buf, "0x") == NULL && strstr(lc.buf, "va=") == NULL &&
+              strstr(lc.buf, "ptr=") == NULL && strstr(lc.buf, "native_buf") == NULL &&
+              strstr(lc.buf, "33333333") == NULL,
+              "Item296: SceneKit-shaped diagnostic rows never print raw GPU VA, native pointer or object identity");
+        CHECK(nvmtl_g2_runtime_capture_ineligible_mask(r.cap) == mask0 &&
+              nvmtl_g2_runtime_capture_native_buf_count(r.cap) == nb0 &&
+              r.mc.calls == 0 && r.m.submit_calls == 0,
+              "Item296: SceneKit-shaped binding diagnostic is read-only (no latch, compile or submit)");
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    g2_test_env_restore(&env_log);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -11718,6 +11857,8 @@ int main(void)
     test_item294_binding_capture_diag();
     /* Wave 19 / Item 295: bounded indexed-draw IBO binding capture rows (additive, same gate/bound). */
     test_item295_index_buffer_binding_diag();
+    /* Wave 19 / Item 296: SceneKit commonprofile-shaped VS/PS/IBO binding diagnostic model. */
+    test_item296_scenekit_binding_diag_model();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
