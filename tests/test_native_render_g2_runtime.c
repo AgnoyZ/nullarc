@@ -785,6 +785,7 @@ typedef struct {
     uint32_t index_count;
     uint64_t ibo_offset;
     uint64_t ibo_buf_size;
+    uint32_t ibo_storage;      /* Item 295: captured NVMTL_G2_BUF_STORAGE_* for offline IBO diagnostic tests */
     int ibo_no_native;
     int ibo_unalign;
     int no_pipeline;
@@ -1155,6 +1156,7 @@ static void rig_add_draws(test_rig *r, const scene_opts *o)
             dd.ibo_va_a = T_IBO_VA_A + offs;
             dd.ibo_buf_size = (o->ibo_buf_size != 0ull) ? o->ibo_buf_size : 1024ull;
             dd.ibo_offset = offs;
+            dd.ibo_storage_class = (uint8_t)o->ibo_storage;
             dd.ibo_native_buf = o->ibo_no_native ? NULL : T_NATIVE_IB;
         }
         nvmtl_g2_runtime_capture_record_draw(r->cap, &dd);
@@ -11466,6 +11468,179 @@ static void test_item294_binding_capture_diag(void)
     g2_test_env_restore(&env_log);
 }
 
+/* ---- Wave 19 / Item 295: bounded indexed-draw IBO binding capture rows (offline) ----------------------------- */
+
+static nvmtl_g2_runtime_capture *item295_make_capture(void)
+{
+    nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+    if (!cap) return NULL;
+    nvmtl_g2_runtime_pipeline pd;
+    memset(&pd, 0, sizeof pd);
+    pd.color_attachment_count = 1u;
+    pd.sample_count = 1u;
+    pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+    pd.color_write_mask[0] = 0xFu;
+    nvmtl_g2_runtime_capture_set_pipeline(cap, &pd, kItem294VsAir, kItem294PsAir);
+    return cap;
+}
+
+static void item295_add_indexed_draw(nvmtl_g2_runtime_capture *cap, uint64_t offset, uint64_t size,
+                                     uint32_t storage_class, int indirect, int flag_managed, int flag_private)
+{
+    nvmtl_g2_runtime_draw_desc dd;
+    memset(&dd, 0, sizeof dd);
+    dd.mtl_prim_type = NVMTL_G2_MTL_PRIM_TRIANGLE;
+    dd.mtl_index_type = NVMTL_G2_MTL_INDEX_UINT32;
+    dd.indexed = 1;
+    dd.indirect = indirect;
+    dd.index_count = 6u;
+    dd.instance_count = 1u;
+    if (!indirect) {
+        dd.ibo_offset = offset;
+        dd.ibo_buf_size = size;
+        dd.ibo_storage_class = (uint8_t)storage_class;
+        dd.ibo_is_managed = flag_managed;
+        dd.ibo_is_private = flag_private;
+    }
+    nvmtl_g2_runtime_capture_record_draw(cap, &dd);
+}
+
+static void test_item295_index_buffer_binding_diag(void)
+{
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    unsetenv(NVMTL_G2_ENV_LOG);
+    item294_log_capture lc;
+    int ret = 0;
+
+    /* 1. Indexed draw from the real capture path: the IBO row reports captured offset/size and the
+     *    unconditional Metal storage class while the VS/PS rows stay unchanged; default-OFF gate and
+     *    read-only behaviour are preserved. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.with_vbo = 0;
+        o.with_fbo = 0;
+        o.vs_air_text = kItem294VsAir;
+        o.ps_air_text = kItem294PsAir;
+        o.indexed_mode = 2;
+        o.index_count = 6u;
+        o.ibo_offset = 4ull;
+        o.ibo_buf_size = 1024ull;
+        o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                                   T_NATIVE_VB, 4096ull, 16ull, 16u);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 0u, T_FBO_VA, T_FBO_VA_A,
+                                                     T_NATIVE_FB, 512ull, 32ull);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        const uint64_t mask0 = nvmtl_g2_runtime_capture_ineligible_mask(r.cap);
+        const uint32_t nb0 = nvmtl_g2_runtime_capture_native_buf_count(r.cap);
+        const int holds0 = nvmtl_g2_runtime_capture_has_draws(r.cap);
+
+        unsetenv(NVMTL_G2_ENV_LOG);
+        memset(&lc, 0, sizeof lc);
+        nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        CHECK(ret == 0 && lc.count == 0,
+              "Item295: indexed IBO binding diagnostic emits nothing when NVMTL_RENDER_G2_LOG is unset");
+        setenv(NVMTL_G2_ENV_LOG, "true", 1);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        CHECK(ret == 0 && lc.count == 0,
+              "Item295: indexed IBO binding diagnostic requires exact NVMTL_RENDER_G2_LOG=1");
+        setenv(NVMTL_G2_ENV_LOG, "1", 1);
+        ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r.cap);
+        if (ret != 6 || lc.count != 6)
+            fprintf(stderr, "Item295 indexed diag lines (%d):\n%s\n", lc.count, lc.buf);
+        CHECK(ret == 6 && lc.count == 6,
+              "Item295: indexed draw emits the existing five VS/PS rows plus one bounded IBO row");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=4 size=1024 storage=managed state=indexed") != NULL,
+              "Item295: IBO row reports captured offset/size and unconditional managed storage class");
+        CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=vs slot=0 metal_index=0 offset=16 size=4096 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "nvmtl-g2: bind stage=ps slot=0 metal_index=0 offset=32 size=512 storage=shared state=live") != NULL,
+              "Item295: VS/PS binding rows are unchanged by the additive IBO row");
+        char raw_va_dec[32];
+        (void)snprintf(raw_va_dec, sizeof raw_va_dec, "%llu", (unsigned long long)T_IBO_VA);
+        CHECK(strstr(lc.buf, "0x") == NULL && strstr(lc.buf, "va=") == NULL &&
+              strstr(lc.buf, "ptr=") == NULL && strstr(lc.buf, "native_buf") == NULL &&
+              strstr(lc.buf, raw_va_dec) == NULL && strstr(lc.buf, "33333333") == NULL,
+              "Item295: IBO row never prints raw GPU VA, native pointer or object identity");
+        CHECK(nvmtl_g2_runtime_capture_ineligible_mask(r.cap) == mask0 &&
+              nvmtl_g2_runtime_capture_native_buf_count(r.cap) == nb0 &&
+              nvmtl_g2_runtime_capture_has_draws(r.cap) == holds0 &&
+              r.mc.calls == 0 && r.m.submit_calls == 0,
+              "Item295: IBO binding diagnostic is read-only (no latch, native acquisition, compile or submit)");
+        nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 2. Explicit storage classes (private/shared/unknown) and flag fallback; indirect/un-captured IBO
+     *    fails closed as state=unknown with storage=none; no fabricated shared class. */
+    {
+        unsetenv(NVMTL_G2_ENV_LOG);
+        nvmtl_g2_runtime_capture *cap = item295_make_capture();
+        CHECK(cap != NULL, "Item295: capture allocation");
+        if (cap) {
+            item295_add_indexed_draw(cap, 16ull, 262144ull, NVMTL_G2_BUF_STORAGE_PRIVATE, 0, 0, 0);
+            item295_add_indexed_draw(cap, 0ull, 256ull, NVMTL_G2_BUF_STORAGE_SHARED, 0, 0, 0);
+            item295_add_indexed_draw(cap, 4ull, 1024ull, NVMTL_G2_BUF_STORAGE_UNKNOWN, 0, 0, 0);
+            item295_add_indexed_draw(cap, 8ull, 2048ull, NVMTL_G2_BUF_STORAGE_UNKNOWN, 0, 1, 0);
+            item295_add_indexed_draw(cap, 0ull, 0ull, NVMTL_G2_BUF_STORAGE_UNKNOWN, 1, 0, 0);
+            nvmtl_g2_runtime_capture_end(cap);
+            setenv(NVMTL_G2_ENV_LOG, "1", 1);
+            memset(&lc, 0, sizeof lc);
+            nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+            ret = nvmtl_g2_runtime_capture_log_buffer_bindings(cap);
+            nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+            if (ret != 10 || lc.count != 10)
+                fprintf(stderr, "Item295 storage diag lines (%d ret %d):\n%s\n", lc.count, ret, lc.buf);
+            CHECK(ret == 10 && lc.count == 10,
+                  "Item295: five indexed draws emit five deduped VS/PS rows plus five IBO rows");
+            CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=16 size=262144 storage=private state=indexed") != NULL &&
+                  strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=0 size=256 storage=shared state=indexed") != NULL,
+                  "Item295: explicit private and shared IBO storage classes are reported exactly");
+            CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=4 size=1024 storage=unknown state=indexed") != NULL,
+                  "Item295: unset/unknown IBO storage class is reported as unknown, never fabricated shared");
+            CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=8 size=2048 storage=managed state=indexed") != NULL,
+                  "Item295: legacy managed flag falls back to storage=managed when no explicit class was captured");
+            CHECK(strstr(lc.buf, "nvmtl-g2: bind stage=ibo offset=0 size=0 storage=none state=unknown") != NULL,
+                  "Item295: indexed draw without captured IBO facts fails closed as state=unknown storage=none");
+            CHECK(strstr(lc.buf, "stage=ibo offset=0 size=0 storage=none state=unknown") != NULL &&
+                  strstr(lc.buf, "storage=none state=indexed") == NULL,
+                  "Item295: un-captured IBO never reports state=indexed");
+            nvmtl_g2_runtime_capture_destroy(cap);
+        }
+    }
+
+    /* 3. IBO rows share the global 64-line bound and emit one truncation summary. */
+    {
+        unsetenv(NVMTL_G2_ENV_LOG);
+        nvmtl_g2_runtime_capture *cap = item295_make_capture();
+        CHECK(cap != NULL, "Item295: bounded capture allocation");
+        if (cap) {
+            for (uint32_t d = 0u; d < 70u; d++)
+                item295_add_indexed_draw(cap, (uint64_t)d * 16ull, 1024ull,
+                                         NVMTL_G2_BUF_STORAGE_SHARED, 0, 0, 0);
+            nvmtl_g2_runtime_capture_end(cap);
+            setenv(NVMTL_G2_ENV_LOG, "1", 1);
+            memset(&lc, 0, sizeof lc);
+            nvmtl_g2_runtime_set_log_hook(item294_log_cb, &lc);
+            ret = nvmtl_g2_runtime_capture_log_buffer_bindings(cap);
+            nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+            CHECK(ret == 65 && lc.count == 65 &&
+                  strstr(lc.buf, "nvmtl-g2: bind truncated max=64") != NULL,
+                  "Item295: IBO rows share the global 64-line bound with one truncation summary");
+            nvmtl_g2_runtime_capture_destroy(cap);
+        }
+    }
+
+    g2_test_env_restore(&env_log);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -11541,6 +11716,8 @@ int main(void)
     test_item293_unused_texture_commit_liveness();
     /* Wave 19 / Item 294: capture-only bounded NVMTL_RENDER_G2_LOG VS/PS buffer-binding diagnostic. */
     test_item294_binding_capture_diag();
+    /* Wave 19 / Item 295: bounded indexed-draw IBO binding capture rows (additive, same gate/bound). */
+    test_item295_index_buffer_binding_diag();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -5835,6 +5835,13 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                nvmtl_vk_native_render_g2_managed_buf_optin_process()) ? 1 : 0;
         g2dd.ibo_managed_mirror = g2dd.ibo_is_managed
             ? nvmtl_vk_native_buf_g2_managed_mirror(b->_nativeBuf) : NULL;
+        /* Item 295: capture the real Metal storage class of the indexed draw's IBO for the read-only
+         * binding diagnostic regardless of whether the Private/Managed mirror gates are off. Diagnostic
+         * metadata only; no IBO validation/commit behavior change. */
+        g2dd.ibo_storage_class = (b->_storage == MTLStorageModePrivate) ? NVMTL_G2_BUF_STORAGE_PRIVATE
+                               : (b->_storage == MTLStorageModeManaged) ? NVMTL_G2_BUF_STORAGE_MANAGED
+                               : (b->_storage == MTLStorageModeShared) ? NVMTL_G2_BUF_STORAGE_SHARED
+                               : NVMTL_G2_BUF_STORAGE_UNKNOWN;
         nvmtl_g2_runtime_capture_record_draw(_g2Cap, &g2dd);
     }
 }

@@ -876,6 +876,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item295-ibo-binding-capture",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item295-ibo-binding-capture"),
+            description=(
+                "Item 295: additive bounded indexed-draw IBO binding rows in the capture-only "
+                "NVMTL_RENDER_G2_LOG diagnostic (offset/size/storage/state=indexed|unknown, same exact gate "
+                "and 64-line bound, unknown/indirect fail-closed, read-only); frozen invariants; C model "
+                "tests in render-native-g2; strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
