@@ -185,8 +185,8 @@ class Wave17NM2ContractTests(unittest.TestCase):
             # Wave 18B (Item 272) opt-in fc_matrix scene: bool+int32+float+float4 FCs with
             # is_function_constant_defined across VS+PS, explicit --scene fc_matrix only.
             "fc_matrix", "w17_vs_fc_matrix", "w17_fs_fc_matrix",
-            "kFcMatrixVsEnable [[function_constant(0)]]", "kFcMatrixVsScale [[function_constant(1)]]",
-            "kFcMatrixPsGain [[function_constant(2)]]", "kFcMatrixPsTint [[function_constant(3)]]",
+            "kFcMatrixVsEnable [[function_constant(4)]]", "kFcMatrixVsScale [[function_constant(5)]]",
+            "kFcMatrixPsGain [[function_constant(6)]]", "kFcMatrixPsTint [[function_constant(7)]]",
             "is_function_constant_defined(kFcMatrixVsEnable)",
             "is_function_constant_defined(kFcMatrixVsScale)",
             "is_function_constant_defined(kFcMatrixPsGain)",
@@ -217,7 +217,8 @@ class Wave17NM2ContractTests(unittest.TestCase):
                         "fc_false/fc_true must each commit their own command buffer")
 
     def test_probe_msl_source_structure(self) -> None:
-        msl = extract_msl(read(PROBE_SRC))
+        src = read(PROBE_SRC)
+        msl = extract_msl(src)
         self.assertIn("#include <metal_stdlib>", msl)
         self.assertIn("using namespace metal;", msl)
         self.assertEqual(msl.count("{"), msl.count("}"), "MSL brace balance")
@@ -235,16 +236,28 @@ class Wave17NM2ContractTests(unittest.TestCase):
         ):
             self.assertIn(fn, msl)
         for tok in (
-            "constant bool kFcMatrixVsEnable [[function_constant(0)]];",
-            "constant int kFcMatrixVsScale [[function_constant(1)]];",
-            "constant float kFcMatrixPsGain [[function_constant(2)]];",
-            "constant float4 kFcMatrixPsTint [[function_constant(3)]];",
+            "constant bool kFcMatrixVsEnable [[function_constant(4)]];",
+            "constant int kFcMatrixVsScale [[function_constant(5)]];",
+            "constant float kFcMatrixPsGain [[function_constant(6)]];",
+            "constant float4 kFcMatrixPsTint [[function_constant(7)]];",
             "is_function_constant_defined(kFcMatrixVsEnable)",
             "is_function_constant_defined(kFcMatrixVsScale)",
             "is_function_constant_defined(kFcMatrixPsGain)",
             "is_function_constant_defined(kFcMatrixPsTint)",
         ):
             self.assertIn(tok, msl)
+        # Regression (Wave 18B live): function_constant indices must be unique across the shared MSL library
+        # source (fc_shader kFcUseAlt=0, fc_matrix bool/int32/float/float4=4..7). Duplicate indices fail Metal
+        # shader compilation at runtime with "function_constant has a duplicate index".
+        msl_code = re.sub(r"/\*.*?\*/", "", msl, flags=re.S)
+        msl_code = re.sub(r"//[^\n]*", "", msl_code)
+        fc_indices = [int(m) for m in re.findall(r"\[\[function_constant\((\d+)\)\]\]", msl_code)]
+        self.assertEqual(sorted(fc_indices), [0, 4, 5, 6, 7],
+                         f"unexpected MSL function_constant index set: {fc_indices}")
+        fcm_idx = src.index("static int run_scene_fc_matrix(")
+        fcm_body = src[fcm_idx:src.index("static int run_scene_tex_ext(", fcm_idx)]
+        for idx_tok in ("atIndex:4", "atIndex:5", "atIndex:6", "atIndex:7"):
+            self.assertIn(idx_tok, fcm_body)
         # Every vertex-format function uses a named [[stage_in]] struct (valid runtime Metal MSL).
         for fn in (
             "w17_vs_h2", "w17_vs_h3", "w17_vs_s2", "w17_vs_s3", "w17_vs_s4",
