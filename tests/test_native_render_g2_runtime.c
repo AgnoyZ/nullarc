@@ -786,6 +786,10 @@ typedef struct {
     uint64_t ibo_offset;
     uint64_t ibo_buf_size;
     uint32_t ibo_storage;      /* Item 295: captured NVMTL_G2_BUF_STORAGE_* for offline IBO diagnostic tests */
+    int ibo_flag_managed;      /* Item 298: model ObjC ibo_is_managed/ibo_managed_mirror capture */
+    int ibo_flag_private;
+    void *ibo_managed_mirror;
+    void *ibo_private_mirror;
     int ibo_no_native;
     int ibo_unalign;
     int no_pipeline;
@@ -1157,6 +1161,10 @@ static void rig_add_draws(test_rig *r, const scene_opts *o)
             dd.ibo_buf_size = (o->ibo_buf_size != 0ull) ? o->ibo_buf_size : 1024ull;
             dd.ibo_offset = offs;
             dd.ibo_storage_class = (uint8_t)o->ibo_storage;
+            dd.ibo_is_managed = o->ibo_flag_managed;
+            dd.ibo_managed_mirror = o->ibo_managed_mirror;
+            dd.ibo_is_private = o->ibo_flag_private;
+            dd.ibo_private_mirror = o->ibo_private_mirror;
             dd.ibo_native_buf = o->ibo_no_native ? NULL : T_NATIVE_IB;
         }
         nvmtl_g2_runtime_capture_record_draw(r->cap, &dd);
@@ -11780,6 +11788,870 @@ static void test_item296_scenekit_binding_diag_model(void)
     g2_test_env_restore(&env_log);
 }
 
+
+/* ---- Wave 19 / Item 298: CPU-only synthetic SceneKit 1x cases 1B-1E (offline, synthetic values) ------------ */
+
+/* Every numeric size/offset/storage value in this block is a synthetic SceneKit-shaped model value and is
+ * not a live-scene measurement: the sizes follow the Item 287/296 commonprofile fixtures and the offsets
+ * follow the Item 275 §6 probe plan. No Metal/GPU call, no live offset/size/storage or pixel claim here. */
+
+#define ITEM298_SCN_VS0_SIZE   39200ull
+#define ITEM298_SCN_VS1_SIZE   13824ull
+#define ITEM298_SCN_VS18_SIZE  37632ull
+#define ITEM298_SCN_PS0_SIZE   256ull
+#define ITEM298_SCN_PS3_SIZE   262144ull
+#define ITEM298_SCN_IBO_SIZE   8712ull
+
+#define ITEM298_VS1_BASE       (T_VBO_VA + 0x100000ull)
+#define ITEM298_VS1_BASE_A     (T_VBO_VA_A + 0x100000ull)
+#define ITEM298_VS18_BASE      (T_VBO_VA + 0x200000ull)
+#define ITEM298_VS18_BASE_A    (T_VBO_VA_A + 0x200000ull)
+#define ITEM298_PS3_BASE       (T_FBO_VA + 0x100000ull)
+#define ITEM298_PS3_BASE_A     (T_FBO_VA_A + 0x100000ull)
+
+#define ITEM298_NB_VS0         ((void *)(uintptr_t)0x77770101u)
+#define ITEM298_NB_VS1         ((void *)(uintptr_t)0x77770102u)
+#define ITEM298_NB_VS18        ((void *)(uintptr_t)0x77770103u)
+#define ITEM298_NB_PS0         ((void *)(uintptr_t)0x77770104u)
+#define ITEM298_NB_PS3         ((void *)(uintptr_t)0x77770105u)
+
+/* Mock compiled shader metadata matching kItem296ScnVsAir/kItem296ScnPsAir: VS 3 buffers metal 0/1/2 with
+ * dense slot 2 unused (0x4); PS 6 buffers metal 0..5 with dense slots 1/2/4/5 unused (0x36). */
+static void item298_mc_scenekit(test_rig *r)
+{
+    r->mc.force_vs_nbuffers = 3;
+    r->mc.force_vs_binding_map = 1;
+    r->mc.force_vs_bindings[0] = 0u;
+    r->mc.force_vs_bindings[1] = 1u;
+    r->mc.force_vs_bindings[2] = 2u;
+    r->mc.force_vs_unused_mask = 0x4u;
+    r->mc.force_ps_nbuffers = 6;
+    r->mc.force_ps_binding_map = 1;
+    for (uint32_t i = 0u; i < 6u; i++) r->mc.force_ps_bindings[i] = i;
+    r->mc.force_ps_unused_mask = 0x36u;
+    r->mc.force_ps_textures = 0;
+}
+
+static void item298_scenekit_begin_msaa(test_rig *r, scene_opts *o, uint32_t samples, int resolve)
+{
+    rig_init(r);
+    scene_opts_defaults(o);
+    o->with_vbo = 0;
+    o->with_fbo = 0;
+    o->vs_air_text = kItem296ScnVsAir;
+    o->ps_air_text = kItem296ScnPsAir;
+    o->indexed_mode = 2;
+    o->draw_count = 1;
+    o->index_count = 6u;
+    o->ibo_offset = 16ull;
+    o->ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+    o->ibo_storage = NVMTL_G2_BUF_STORAGE_SHARED;
+    if (samples != 0u) {
+        o->color_sample_count = samples;
+        o->pipe_sample_count = samples;
+    }
+    o->color_has_resolve = resolve;
+    rig_begin(r, o);
+    item298_mc_scenekit(r);
+}
+
+static void item298_scenekit_begin(test_rig *r, scene_opts *o)
+{
+    item298_scenekit_begin_msaa(r, o, 0u, 0);
+}
+
+static int item298_run_scene(test_rig *r, const scene_opts *o)
+{
+    rig_add_draws(r, o);
+    rig_end(r);
+    rig_install_hook(r);
+    nvmtl_g2_runtime_stats_reset();
+    return nvmtl_g2_runtime_encode_and_submit(r->cap, &r->io, &r->res);
+}
+
+static int item298_log_rows(test_rig *r, item294_log_capture *lc)
+{
+    g2_test_env env_log;
+    g2_test_env_save(&env_log, NVMTL_G2_ENV_LOG);
+    setenv(NVMTL_G2_ENV_LOG, "1", 1);
+    memset(lc, 0, sizeof *lc);
+    nvmtl_g2_runtime_set_log_hook(item294_log_cb, lc);
+    const int ret = nvmtl_g2_runtime_capture_log_buffer_bindings(r->cap);
+    nvmtl_g2_runtime_set_log_hook(NULL, NULL);
+    g2_test_env_restore(&env_log);
+    return ret;
+}
+
+static void item298_bind_shared_vs_pattern(test_rig *r)
+{
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, 0u, T_VBO_VA, T_VBO_VA_A,
+                                               ITEM298_NB_VS0, ITEM298_SCN_VS0_SIZE, 0ull, 32u);
+    nvmtl_g2_runtime_capture_mark_buffer_storage(r->cap, 0, 0u, NVMTL_G2_BUF_STORAGE_SHARED);
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A,
+                                               ITEM298_NB_VS1, ITEM298_SCN_VS1_SIZE, 0ull, 32u);
+    nvmtl_g2_runtime_capture_mark_buffer_storage(r->cap, 0, 1u, NVMTL_G2_BUF_STORAGE_SHARED);
+}
+
+static void item298_bind_shared_ps0(test_rig *r)
+{
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r->cap, 0u, T_FBO_VA, T_FBO_VA_A,
+                                                 ITEM298_NB_PS0, ITEM298_SCN_PS0_SIZE, 0ull);
+    nvmtl_g2_runtime_capture_mark_buffer_storage(r->cap, 1, 0u, NVMTL_G2_BUF_STORAGE_SHARED);
+}
+
+static void item298_bind_shared_ps3(test_rig *r)
+{
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r->cap, 3u, ITEM298_PS3_BASE, ITEM298_PS3_BASE_A,
+                                                 ITEM298_NB_PS3, ITEM298_SCN_PS3_SIZE, 0ull);
+    nvmtl_g2_runtime_capture_mark_buffer_storage(r->cap, 1, 3u, NVMTL_G2_BUF_STORAGE_SHARED);
+}
+
+/* mode 1 = Private mirror gate ON; mode 2 = Private gate OFF model (no native backing, is_private marked);
+ * mode 3 = non-G2 backing present (compute-P3-only shape: native pointer, no G2 private mirror). */
+static void item298_bind_private_ps3(test_rig *r, uint64_t offset, nvmtl_g2_pmirror *m, int mode)
+{
+    const int have_native = (mode == 1 || mode == 3);
+    nvmtl_g2_runtime_capture_set_fragment_buffer(r->cap, 3u,
+        have_native ? (ITEM298_PS3_BASE + offset) : 0ull,
+        ITEM298_PS3_BASE_A + offset,
+        have_native ? ITEM298_NB_PS3 : NULL,
+        ITEM298_SCN_PS3_SIZE, offset);
+    nvmtl_g2_runtime_capture_mark_buffer_storage(r->cap, 1, 3u, NVMTL_G2_BUF_STORAGE_PRIVATE);
+    nvmtl_g2_runtime_capture_mark_private_mirror(r->cap, 1, 3u, (mode == 1) ? (void *)m : NULL);
+}
+
+static void item298_bind_managed_vs(test_rig *r, uint32_t slot, uint64_t base_va, uint64_t base_va_a,
+                                    void *nb, uint64_t size, uint64_t offset, uint32_t stride,
+                                    nvmtl_g2_mmirror *m, int gate_on)
+{
+    nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, slot,
+        gate_on ? (base_va + offset) : 0ull,
+        base_va_a + offset,
+        gate_on ? nb : NULL,
+        size, offset, stride);
+    nvmtl_g2_runtime_capture_mark_buffer_storage(r->cap, 0, slot, NVMTL_G2_BUF_STORAGE_MANAGED);
+    if (gate_on) nvmtl_g2_runtime_capture_mark_managed_mirror(r->cap, 0, slot, (void *)m);
+}
+
+static int item298_init_pmirror(nvmtl_g2_pmirror *m, uint8_t *a, uint8_t *b)
+{
+    memset(m, 0, sizeof *m);
+    return nvmtl_g2_pmirror_init(m, 1, a, b, ITEM298_PS3_BASE,
+                                 ITEM298_SCN_PS3_SIZE, ITEM298_SCN_PS3_SIZE);
+}
+
+static int item298_init_mmirror(nvmtl_g2_mmirror *m, uint8_t *a, uint8_t *b,
+                                uint64_t base_va, uint64_t len)
+{
+    memset(m, 0, sizeof *m);
+    return nvmtl_g2_mmirror_init(m, 1, a, b, base_va, len, len);
+}
+
+static int item298_mirror_clean(const nvmtl_g2_mmirror *m)
+{
+    return m->state == (uint8_t)NVMTL_G2_MMIRROR_STATE_CLEAN && m->sticky_desync == 0u &&
+           m->native_read_refs == 0u && m->snapshot_count == 0u && m->fence_count == 0u;
+}
+
+static void test_item298_scenekit_synthetic_cases_1b_1e(void)
+{
+    g2_test_env env_ext, env_tex;
+    g2_test_env_save(&env_ext, "NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    g2_test_env_save(&env_tex, "NVMTL_AIR_COMPILER_TEX");
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    unsetenv("NVMTL_AIR_COMPILER_TEX");
+
+    uint8_t *host_a = (uint8_t *)calloc(1u, (size_t)ITEM298_SCN_PS3_SIZE);
+    uint8_t *host_b = (uint8_t *)calloc(1u, (size_t)ITEM298_SCN_PS3_SIZE);
+    if (!host_a || !host_b) {
+        CHECK(0, "Item298: synthetic mirror host backing allocation");
+        free(host_a);
+        free(host_b);
+        g2_test_env_restore(&env_ext);
+        g2_test_env_restore(&env_tex);
+        return;
+    }
+
+    /* Frozen default-OFF exact-"1" gate selectors (no environment mutation). */
+    {
+        static const char *const bad[] = { NULL, "", "0", "true", "1 ", "10", "01", "yes", " 1" };
+        int sel_ok = 1;
+        for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; i++) {
+            if (nvmtl_g2_pmirror_env_selected(bad[i]) != 0 ||
+                nvmtl_g2_mmirror_env_selected(bad[i]) != 0) sel_ok = 0;
+        }
+        CHECK(sel_ok && nvmtl_g2_pmirror_env_selected("1") == 1 &&
+              nvmtl_g2_mmirror_env_selected("1") == 1,
+              "Item298: Private/Managed gates remain exact-'1' default-OFF selectors");
+    }
+
+    /* 1A synthetic control: Shared VS/PS/IBO SceneKit-shaped pass; no Private/Managed backing or mirrors. */
+    {
+        test_rig r;
+        scene_opts o;
+        item294_log_capture lc;
+        int ret;
+        item298_scenekit_begin(&r, &o);
+        item298_bind_shared_vs_pattern(&r);
+        item298_bind_shared_ps0(&r);
+        item298_bind_shared_ps3(&r);
+        ret = item298_run_scene(&r, &o);
+        if (ret != 0) fprintf(stderr, "Item298 1A synthetic control failed: %s\n",
+                              nvmtl_g2_runtime_last_error());
+        CHECK(ret == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u && r.res.textured == 0u,
+              "Item298 case 1A synthetic control: Shared VS/PS/IBO SceneKit-shaped pass encodes one draw");
+        ret = item298_log_rows(&r, &lc);
+        CHECK(ret == 10 && lc.count == 10 &&
+              strstr(lc.buf, "stage=vs slot=0 metal_index=0 offset=0 size=39200 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "stage=vs slot=1 metal_index=1 offset=0 size=13824 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "stage=ps slot=0 metal_index=0 offset=0 size=256 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "stage=ps slot=3 metal_index=3 offset=0 size=262144 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "stage=ibo offset=16 size=8712 storage=shared state=indexed") != NULL &&
+              strstr(lc.buf, "slot=unknown") == NULL && strstr(lc.buf, "storage=unknown") == NULL &&
+              strstr(lc.buf, "bind truncated") == NULL,
+              "Item298 case 1A synthetic control: complete VS/PS/IBO rows within the 64-line bound");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 1B synthetic: Private PS slot 3 262144-byte buffer at offset 0 (gate default-OFF, P3-only, gate ON). */
+    {
+        test_rig r;
+        scene_opts o;
+        int ret;
+        item298_scenekit_begin(&r, &o);
+        item298_bind_shared_vs_pattern(&r);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, NULL, 2);
+        ret = item298_run_scene(&r, &o);
+        CHECK(ret == -1 && r.m.submit_calls == 0 &&
+              nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+              strstr(nvmtl_g2_runtime_last_error(),
+                     "PS buffer binding lacks valid aligned native VMID B backing") != NULL,
+              "Item298 case 1B synthetic: default-OFF Private gate fails closed with zero submissions");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                          "Item298 1B synthetic: default-OFF Private gate fail-closed telemetry");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    {
+        test_rig r;
+        scene_opts o;
+        int ret;
+        item298_scenekit_begin(&r, &o);
+        item298_bind_shared_vs_pattern(&r);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, NULL, 3);
+        ret = item298_run_scene(&r, &o);
+        CHECK(ret == -1 && r.m.submit_calls == 0 &&
+              nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+              strstr(nvmtl_g2_runtime_last_error(),
+                     "PS buffer binding lacks valid aligned native VMID B backing "
+                     "(private slot=3; G2 private mirror absent)") != NULL,
+              "Item298 case 1B synthetic: a non-G2 (compute-P3-only shape) backing never admits Private");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                          "Item298 1B synthetic: non-G2 Private backing fail-closed telemetry");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    {
+        nvmtl_g2_pmirror pm;
+        CHECK(item298_init_pmirror(&pm, host_a, host_b) == NVMTL_G2_PMIRROR_OK,
+              "Item298 case 1B synthetic: Private mirror init with the gate selected");
+        test_rig r;
+        scene_opts o;
+        item294_log_capture lc;
+        int ret;
+        item298_scenekit_begin(&r, &o);
+        item298_bind_shared_vs_pattern(&r);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, &pm, 1);
+        ret = item298_run_scene(&r, &o);
+        if (ret != 0) fprintf(stderr, "Item298 1B synthetic gate-on failed: %s\n",
+                              nvmtl_g2_runtime_last_error());
+        CHECK(ret == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u,
+              "Item298 case 1B synthetic: Private PS slot 3 at offset 0 encodes one draw");
+        CHECK(pm.state == NVMTL_G2_PMIRROR_STATE_CLEAN && pm.sticky_desync == 0u &&
+              pm.native_read_refs == 0u && pm.refresh_count == 0u && pm.fence_count == 0u,
+              "Item298 case 1B synthetic: validation leaves the Private mirror CLEAN with no copy/fence/ref");
+        ret = item298_log_rows(&r, &lc);
+        CHECK(ret == 10 && lc.count == 10 &&
+              strstr(lc.buf, "stage=ps slot=3 metal_index=3 offset=0 size=262144 storage=private state=live") != NULL &&
+              strstr(lc.buf, "stage=ps slot=0 metal_index=0 offset=0 size=256 storage=shared state=live") != NULL &&
+              strstr(lc.buf, "stage=ibo offset=16 size=8712 storage=shared state=indexed") != NULL &&
+              strstr(lc.buf, "slot=unknown") == NULL && strstr(lc.buf, "storage=unknown") == NULL,
+              "Item298 case 1B synthetic: Private PS binding shape/offset/storage and indexed IBO row are exact");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 1C synthetic: Private offsets 0/16/256/4096/last valid encode; 4/8/12 and trailing 4 refuse va_align16. */
+    {
+        static const uint64_t valid_offsets[] = {
+            0ull, 16ull, 256ull, 4096ull, ITEM298_SCN_PS3_SIZE - 16ull
+        };
+        static const uint64_t bad_offsets[] = {
+            4ull, 8ull, 12ull, ITEM298_SCN_PS3_SIZE - 4ull
+        };
+        for (size_t k = 0u; k < sizeof valid_offsets / sizeof valid_offsets[0]; k++) {
+            const uint64_t off = valid_offsets[k];
+            nvmtl_g2_pmirror pm;
+            CHECK(item298_init_pmirror(&pm, host_a, host_b) == NVMTL_G2_PMIRROR_OK,
+                  "Item298 case 1C synthetic: clean Private mirror before aligned offset");
+            test_rig r;
+            scene_opts o;
+            item294_log_capture lc;
+            int ret;
+            item298_scenekit_begin(&r, &o);
+            item298_bind_shared_vs_pattern(&r);
+            item298_bind_shared_ps0(&r);
+            item298_bind_private_ps3(&r, off, &pm, 1);
+            ret = item298_run_scene(&r, &o);
+            if (ret != 0) fprintf(stderr, "Item298 1C synthetic aligned offset %llu failed: %s\n",
+                                  (unsigned long long)off, nvmtl_g2_runtime_last_error());
+            CHECK(ret == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u &&
+                  pm.state == NVMTL_G2_PMIRROR_STATE_CLEAN && pm.sticky_desync == 0u &&
+                  pm.native_read_refs == 0u && pm.refresh_count == 0u && pm.fence_count == 0u,
+                  "Item298 case 1C synthetic: 16-byte aligned Private offset encodes one draw and keeps mirror CLEAN");
+            char want[160];
+            (void)snprintf(want, sizeof want,
+                           "stage=ps slot=3 metal_index=3 offset=%llu size=262144 storage=private state=live",
+                           (unsigned long long)off);
+            ret = item298_log_rows(&r, &lc);
+            CHECK(ret == 10 && lc.count == 10 && strstr(lc.buf, want) != NULL &&
+                  strstr(lc.buf, "stage=ibo offset=16 size=8712 storage=shared state=indexed") != NULL &&
+                  strstr(lc.buf, "slot=unknown") == NULL && strstr(lc.buf, "storage=unknown") == NULL &&
+                  strstr(lc.buf, "bind truncated") == NULL,
+                  "Item298 case 1C synthetic: aligned Private row reports exact offset/size/storage and IBO row");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+        for (size_t k = 0u; k < sizeof bad_offsets / sizeof bad_offsets[0]; k++) {
+            const uint64_t off = bad_offsets[k];
+            nvmtl_g2_pmirror pm;
+            CHECK(item298_init_pmirror(&pm, host_a, host_b) == NVMTL_G2_PMIRROR_OK,
+                  "Item298 case 1C synthetic: clean Private mirror before misaligned offset");
+            test_rig r;
+            scene_opts o;
+            int ret;
+            item298_scenekit_begin(&r, &o);
+            item298_bind_shared_vs_pattern(&r);
+            item298_bind_shared_ps0(&r);
+            item298_bind_private_ps3(&r, off, &pm, 1);
+            ret = item298_run_scene(&r, &o);
+            char want[160];
+            (void)snprintf(want, sizeof want,
+                           "PS private buffer mirror refused: va_align16 (slot=3 offset=%llu size=262144)",
+                           (unsigned long long)off);
+            CHECK(ret == -1 && r.m.submit_calls == 0 &&
+                  nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+                  strstr(nvmtl_g2_runtime_last_error(), want) != NULL,
+                  "Item298 case 1C synthetic: non-16-byte Private offset refuses va_align16 with zero submissions");
+            CHECK(pm.state == NVMTL_G2_PMIRROR_STATE_DESYNC && pm.sticky_desync == 1u &&
+                  pm.last_error == (uint8_t)NVMTL_G2_PMIRROR_ERR_VA_ALIGN16 &&
+                  pm.native_read_refs == 0u && pm.refresh_count == 0u && pm.fence_count == 0u,
+                  "Item298 case 1C synthetic: misaligned Private offset latches sticky DESYNC without side effects");
+            expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                              "Item298 1C synthetic: misaligned Private offset fail-closed telemetry");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+    }
+
+    /* 1D synthetic: Managed-only VS/IBO (no Private buffer/mirror); aligned offsets encode, misaligned refuse. */
+    {
+        static const uint64_t ibo_valid[] = { 0ull, 16ull, 256ull, 4096ull };
+        for (size_t k = 0u; k < sizeof ibo_valid / sizeof ibo_valid[0]; k++) {
+            const uint64_t off = ibo_valid[k];
+            nvmtl_g2_mmirror vm0, vm1, vmi;
+            CHECK(item298_init_mmirror(&vm0, host_a, host_b, T_VBO_VA, ITEM298_SCN_VS0_SIZE) ==
+                  NVMTL_G2_MMIRROR_OK &&
+                  item298_init_mmirror(&vm1, host_a, host_b, ITEM298_VS1_BASE, ITEM298_SCN_VS1_SIZE) ==
+                  NVMTL_G2_MMIRROR_OK &&
+                  item298_init_mmirror(&vmi, host_a, host_b, T_IBO_VA, ITEM298_SCN_IBO_SIZE) ==
+                  NVMTL_G2_MMIRROR_OK,
+                  "Item298 case 1D synthetic: Managed mirror init for VBO/IBO with the gate selected");
+            test_rig r;
+            scene_opts o;
+            item294_log_capture lc;
+            item298_scenekit_begin(&r, &o);
+            item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                    ITEM298_SCN_VS0_SIZE, 0ull, 32u, &vm0, 1);
+            item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                    ITEM298_SCN_VS1_SIZE, 0ull, 32u, &vm1, 1);
+            item298_bind_shared_ps0(&r);
+            item298_bind_shared_ps3(&r);
+            o.ibo_offset = off;
+            o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+            o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+            o.ibo_flag_managed = 1;
+            o.ibo_managed_mirror = &vmi;
+            const int ret = item298_run_scene(&r, &o);
+            if (ret != 0) fprintf(stderr, "Item298 1D synthetic offset %llu failed: %s\n",
+                                  (unsigned long long)off, nvmtl_g2_runtime_last_error());
+            CHECK(ret == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u &&
+                  item298_mirror_clean(&vm0) && item298_mirror_clean(&vm1) && item298_mirror_clean(&vmi),
+                  "Item298 case 1D synthetic: Managed VBO/IBO aligned offset encodes one draw with CLEAN mirrors");
+            char want[160];
+            (void)snprintf(want, sizeof want,
+                           "stage=ibo offset=%llu size=8712 storage=managed state=indexed",
+                           (unsigned long long)off);
+            const int lret = item298_log_rows(&r, &lc);
+            CHECK(lret == 10 && lc.count == 10 &&
+                  strstr(lc.buf, "stage=vs slot=0 metal_index=0 offset=0 size=39200 storage=managed state=live") != NULL &&
+                  strstr(lc.buf, "stage=vs slot=1 metal_index=1 offset=0 size=13824 storage=managed state=live") != NULL &&
+                  strstr(lc.buf, "stage=ps slot=0 metal_index=0 offset=0 size=256 storage=shared state=live") != NULL &&
+                  strstr(lc.buf, "stage=ps slot=3 metal_index=3 offset=0 size=262144 storage=shared state=live") != NULL &&
+                  strstr(lc.buf, want) != NULL &&
+                  strstr(lc.buf, "slot=unknown") == NULL && strstr(lc.buf, "storage=unknown") == NULL,
+                  "Item298 case 1D synthetic: Managed VBO/IBO rows report exact shape/offset/storage with Shared PS");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+        /* Default-OFF Managed gate: no native VMID-B backing on VBO/IBO -> fail closed. */
+        {
+            test_rig r;
+            scene_opts o;
+            item298_scenekit_begin(&r, &o);
+            item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                    ITEM298_SCN_VS0_SIZE, 0ull, 32u, NULL, 0);
+            item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                    ITEM298_SCN_VS1_SIZE, 0ull, 32u, NULL, 0);
+            item298_bind_shared_ps0(&r);
+            item298_bind_shared_ps3(&r);
+            o.ibo_offset = 16ull;
+            o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+            o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+            o.ibo_flag_managed = 0;
+            o.ibo_managed_mirror = NULL;
+            o.ibo_no_native = 1;
+            const int ret = item298_run_scene(&r, &o);
+            CHECK(ret == -1 && r.m.submit_calls == 0 &&
+                  nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+                  strstr(nvmtl_g2_runtime_last_error(),
+                         "VS buffer binding lacks valid aligned native VMID B backing") != NULL,
+                  "Item298 case 1D synthetic: default-OFF Managed gate refuses Managed VBO/IBO fail-closed");
+            expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                              "Item298 1D synthetic: default-OFF Managed gate fail-closed telemetry");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+        /* Targeted IBO gate-OFF and gate-ON-mirror-absent fail closed without submitting. */
+        {
+            test_rig r;
+            scene_opts o;
+            item298_scenekit_begin(&r, &o);
+            item298_bind_shared_vs_pattern(&r);
+            item298_bind_shared_ps0(&r);
+            item298_bind_shared_ps3(&r);
+            o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+            o.ibo_flag_managed = 0;
+            o.ibo_no_native = 1;
+            const int ret = item298_run_scene(&r, &o);
+            CHECK(ret == -1 && r.m.submit_calls == 0 &&
+                  nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+                  strstr(nvmtl_g2_runtime_last_error(), "index buffer lacks native VMID B backing") != NULL,
+                  "Item298 case 1D synthetic: Managed IBO without gate backing fails closed");
+            expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                              "Item298 1D synthetic: gate-OFF Managed IBO fail-closed telemetry");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+        {
+            test_rig r;
+            scene_opts o;
+            item298_scenekit_begin(&r, &o);
+            item298_bind_shared_vs_pattern(&r);
+            item298_bind_shared_ps0(&r);
+            item298_bind_shared_ps3(&r);
+            o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+            o.ibo_flag_managed = 1;
+            o.ibo_managed_mirror = NULL;
+            const int ret = item298_run_scene(&r, &o);
+            CHECK(ret == -1 && r.m.submit_calls == 0 &&
+                  nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+                  strstr(nvmtl_g2_runtime_last_error(),
+                         "index buffer managed binding lacks valid aligned native VMID B backing "
+                         "(G2 managed snapshot mirror absent)") != NULL,
+                  "Item298 case 1D synthetic: Managed IBO with gate active but mirror absent fails closed");
+            expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                              "Item298 1D synthetic: mirror-absent Managed IBO fail-closed telemetry");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+        /* Misaligned Managed IBO offsets 4/8/12 refuse va_align16 and latch DESYNC. */
+        {
+            static const uint64_t bad_ibo[] = { 4ull, 8ull, 12ull };
+            for (size_t k = 0u; k < sizeof bad_ibo / sizeof bad_ibo[0]; k++) {
+                const uint64_t off = bad_ibo[k];
+                nvmtl_g2_mmirror vm0, vm1, vmi;
+                CHECK(item298_init_mmirror(&vm0, host_a, host_b, T_VBO_VA, ITEM298_SCN_VS0_SIZE) ==
+                      NVMTL_G2_MMIRROR_OK &&
+                      item298_init_mmirror(&vm1, host_a, host_b, ITEM298_VS1_BASE,
+                                           ITEM298_SCN_VS1_SIZE) == NVMTL_G2_MMIRROR_OK &&
+                      item298_init_mmirror(&vmi, host_a, host_b, T_IBO_VA, ITEM298_SCN_IBO_SIZE) ==
+                      NVMTL_G2_MMIRROR_OK,
+                      "Item298 case 1D synthetic: clean mirrors before misaligned Managed IBO");
+                test_rig r;
+                scene_opts o;
+                item298_scenekit_begin(&r, &o);
+                item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                        ITEM298_SCN_VS0_SIZE, 0ull, 32u, &vm0, 1);
+                item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                        ITEM298_SCN_VS1_SIZE, 0ull, 32u, &vm1, 1);
+                item298_bind_shared_ps0(&r);
+                item298_bind_shared_ps3(&r);
+                o.ibo_offset = off;
+                o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+                o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+                o.ibo_flag_managed = 1;
+                o.ibo_managed_mirror = &vmi;
+                const int ret = item298_run_scene(&r, &o);
+                char want[160];
+                (void)snprintf(want, sizeof want,
+                               "index managed buffer mirror refused: va_align16 (offset=%llu size=8712)",
+                               (unsigned long long)off);
+                CHECK(ret == -1 && r.m.submit_calls == 0 &&
+                      nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+                      strstr(nvmtl_g2_runtime_last_error(), want) != NULL,
+                      "Item298 case 1D synthetic: non-16-byte Managed IBO offset refuses va_align16 fail-closed");
+                CHECK(vmi.state == (uint8_t)NVMTL_G2_MMIRROR_STATE_DESYNC && vmi.sticky_desync == 1u &&
+                      vmi.last_error == (uint8_t)NVMTL_G2_MMIRROR_ERR_VA_ALIGN16 &&
+                      vmi.native_read_refs == 0u && vmi.fence_count == 0u &&
+                      item298_mirror_clean(&vm0) && item298_mirror_clean(&vm1),
+                      "Item298 case 1D synthetic: misaligned Managed IBO latches DESYNC only on the IBO mirror");
+                expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                                  "Item298 1D synthetic: misaligned Managed IBO fail-closed telemetry");
+                nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+                rig_destroy(&r);
+            }
+        }
+        /* Misaligned Managed VS slot 1 offset 4 refuses va_align16 and latches only its mirror. */
+        {
+            nvmtl_g2_mmirror vm0, vm1;
+            CHECK(item298_init_mmirror(&vm0, host_a, host_b, T_VBO_VA, ITEM298_SCN_VS0_SIZE) ==
+                  NVMTL_G2_MMIRROR_OK &&
+                  item298_init_mmirror(&vm1, host_a, host_b, ITEM298_VS1_BASE,
+                                       ITEM298_SCN_VS1_SIZE) == NVMTL_G2_MMIRROR_OK,
+                  "Item298 case 1D synthetic: clean mirrors before misaligned Managed VS offset");
+            test_rig r;
+            scene_opts o;
+            item298_scenekit_begin(&r, &o);
+            item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                    ITEM298_SCN_VS0_SIZE, 0ull, 32u, &vm0, 1);
+            item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                    ITEM298_SCN_VS1_SIZE, 4ull, 32u, &vm1, 1);
+            item298_bind_shared_ps0(&r);
+            item298_bind_shared_ps3(&r);
+            const int ret = item298_run_scene(&r, &o);
+            CHECK(ret == -1 && r.m.submit_calls == 0 &&
+                  nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+                  strstr(nvmtl_g2_runtime_last_error(),
+                         "VS managed buffer mirror refused: va_align16 (slot=1 offset=4 size=13824)") != NULL,
+                  "Item298 case 1D synthetic: non-16-byte Managed VS offset refuses va_align16 fail-closed");
+            CHECK(vm1.state == (uint8_t)NVMTL_G2_MMIRROR_STATE_DESYNC && vm1.sticky_desync == 1u &&
+                  vm1.last_error == (uint8_t)NVMTL_G2_MMIRROR_ERR_VA_ALIGN16 &&
+                  item298_mirror_clean(&vm0),
+                  "Item298 case 1D synthetic: misaligned Managed VS offset latches DESYNC only on slot 1 mirror");
+            expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                              "Item298 1D synthetic: misaligned Managed VS fail-closed telemetry");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+    }
+
+    /* 1E synthetic: Managed VBO/IBO + Private PS buffer combined, both gates required; 4x MSAA fail-closed; and
+     * SceneKit 2DArray/layer behavior (unused bound 2DArray inert; live 2DArray layer gate). */
+    {
+        /* Combined success with both gates/mirrors, extra undeclared VS slot 18 and an unused bound 2DArray. */
+        nvmtl_g2_mmirror vm0, vm1, vm18, vmi;
+        nvmtl_g2_pmirror pm;
+        CHECK(item298_init_mmirror(&vm0, host_a, host_b, T_VBO_VA, ITEM298_SCN_VS0_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vm1, host_a, host_b, ITEM298_VS1_BASE, ITEM298_SCN_VS1_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vm18, host_a, host_b, ITEM298_VS18_BASE, ITEM298_SCN_VS18_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vmi, host_a, host_b, T_IBO_VA, ITEM298_SCN_IBO_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_pmirror(&pm, host_a, host_b) == NVMTL_G2_PMIRROR_OK,
+              "Item298 case 1E synthetic: combined Managed/Private mirrors init with both gates selected");
+        test_rig r;
+        scene_opts o;
+        item294_log_capture lc;
+        item298_scenekit_begin(&r, &o);
+        item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                ITEM298_SCN_VS0_SIZE, 0ull, 32u, &vm0, 1);
+        item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                ITEM298_SCN_VS1_SIZE, 0ull, 32u, &vm1, 1);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 18u, ITEM298_VS18_BASE + 256ull,
+                                                   ITEM298_VS18_BASE_A + 256ull, ITEM298_NB_VS18,
+                                                   ITEM298_SCN_VS18_SIZE, 256ull, 32u);
+        nvmtl_g2_runtime_capture_mark_buffer_storage(r.cap, 0, 18u, NVMTL_G2_BUF_STORAGE_MANAGED);
+        nvmtl_g2_runtime_capture_mark_managed_mirror(r.cap, 0, 18u, &vm18);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, &pm, 1);
+        o.ibo_offset = 16ull;
+        o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+        o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+        o.ibo_flag_managed = 1;
+        o.ibo_managed_mirror = &vmi;
+        nvmtl_g1_surface_desc unused_tex;
+        item292_fill_2darray(&unused_tex);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &unused_tex,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        nvmtl_g2_runtime_capture_note_texture_shape(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        nvmtl_g2_runtime_capture_note_texture_shape_deferred(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        CHECK(nvmtl_g2_runtime_capture_deferred_texture_mask(r.cap) == 1u,
+              "Item298 case 1E synthetic: bound unused 3-layer 2DArray records a deferred shape rejection");
+        const int ret = item298_run_scene(&r, &o);
+        if (ret != 0) fprintf(stderr, "Item298 1E synthetic combined failed: %s\n",
+                              nvmtl_g2_runtime_last_error());
+        CHECK(ret == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u &&
+              r.res.textured == 0u && r.res.set0_bytes_written == 0u,
+              "Item298 case 1E synthetic: combined Managed VBO/IBO + Private PS encodes one draw; unused 2DArray inert");
+        CHECK(item298_mirror_clean(&vm0) && item298_mirror_clean(&vm1) &&
+              item298_mirror_clean(&vm18) && item298_mirror_clean(&vmi) &&
+              pm.state == NVMTL_G2_PMIRROR_STATE_CLEAN && pm.sticky_desync == 0u &&
+              pm.native_read_refs == 0u && pm.refresh_count == 0u && pm.fence_count == 0u,
+              "Item298 case 1E synthetic: combined validation leaves every mirror CLEAN without copy/fence/ref");
+        const int lret = item298_log_rows(&r, &lc);
+        CHECK(lret == 11 && lc.count == 11 &&
+              strstr(lc.buf, "stage=vs slot=0 metal_index=0 offset=0 size=39200 storage=managed state=live") != NULL &&
+              strstr(lc.buf, "stage=vs slot=1 metal_index=1 offset=0 size=13824 storage=managed state=live") != NULL &&
+              strstr(lc.buf, "stage=vs slot=none metal_index=18 offset=256 size=37632 storage=managed state=undeclared") != NULL &&
+              strstr(lc.buf, "stage=ps slot=3 metal_index=3 offset=0 size=262144 storage=private state=live") != NULL &&
+              strstr(lc.buf, "stage=ibo offset=16 size=8712 storage=managed state=indexed") != NULL &&
+              strstr(lc.buf, "slot=unknown") == NULL && strstr(lc.buf, "storage=unknown") == NULL &&
+              strstr(lc.buf, "bind truncated") == NULL,
+              "Item298 case 1E synthetic: combined rows cover Managed VS/IBO, Private PS, undeclared VS 18 and indexed IBO");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    /* 1E gate independence: only one gate on never admits the other storage class. */
+    {
+        nvmtl_g2_mmirror vm0, vm1, vmi;
+        CHECK(item298_init_mmirror(&vm0, host_a, host_b, T_VBO_VA, ITEM298_SCN_VS0_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vm1, host_a, host_b, ITEM298_VS1_BASE, ITEM298_SCN_VS1_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vmi, host_a, host_b, T_IBO_VA, ITEM298_SCN_IBO_SIZE) ==
+              NVMTL_G2_MMIRROR_OK,
+              "Item298 case 1E synthetic: Managed mirrors before Managed-only gate model");
+        test_rig r;
+        scene_opts o;
+        item298_scenekit_begin(&r, &o);
+        item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                ITEM298_SCN_VS0_SIZE, 0ull, 32u, &vm0, 1);
+        item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                ITEM298_SCN_VS1_SIZE, 0ull, 32u, &vm1, 1);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, NULL, 2);
+        o.ibo_offset = 16ull;
+        o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+        o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+        o.ibo_flag_managed = 1;
+        o.ibo_managed_mirror = &vmi;
+        const int ret = item298_run_scene(&r, &o);
+        CHECK(ret == -1 && r.m.submit_calls == 0 &&
+              nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+              strstr(nvmtl_g2_runtime_last_error(),
+                     "PS buffer binding lacks valid aligned native VMID B backing") != NULL,
+              "Item298 case 1E synthetic: Managed gate alone never admits the Private PS binding");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                          "Item298 1E synthetic: Managed-only gate fail-closed telemetry");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    {
+        nvmtl_g2_pmirror pm;
+        CHECK(item298_init_pmirror(&pm, host_a, host_b) == NVMTL_G2_PMIRROR_OK,
+              "Item298 case 1E synthetic: Private mirror before Private-only gate model");
+        test_rig r;
+        scene_opts o;
+        item298_scenekit_begin(&r, &o);
+        item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                ITEM298_SCN_VS0_SIZE, 0ull, 32u, NULL, 0);
+        item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                ITEM298_SCN_VS1_SIZE, 0ull, 32u, NULL, 0);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, &pm, 1);
+        o.ibo_offset = 16ull;
+        o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+        o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+        o.ibo_flag_managed = 0;
+        o.ibo_managed_mirror = NULL;
+        o.ibo_no_native = 1;
+        const int ret = item298_run_scene(&r, &o);
+        CHECK(ret == -1 && r.m.submit_calls == 0 &&
+              nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_STATE &&
+              strstr(nvmtl_g2_runtime_last_error(),
+                     "VS buffer binding lacks valid aligned native VMID B backing") != NULL,
+              "Item298 case 1E synthetic: Private gate alone never admits the Managed VBO/IBO");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_STATE,
+                          "Item298 1E synthetic: Private-only gate fail-closed telemetry");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    /* 1E 4x MSAA guard: the combined mirror-ready pass still fails closed with 0x400 (no resolve) / 0x800
+     * (resolve); mirrors stay CLEAN and zero submissions occur. */
+    {
+        nvmtl_g2_mmirror vm0, vm1, vmi;
+        nvmtl_g2_pmirror pm;
+        CHECK(item298_init_mmirror(&vm0, host_a, host_b, T_VBO_VA, ITEM298_SCN_VS0_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vm1, host_a, host_b, ITEM298_VS1_BASE, ITEM298_SCN_VS1_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vmi, host_a, host_b, T_IBO_VA, ITEM298_SCN_IBO_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_pmirror(&pm, host_a, host_b) == NVMTL_G2_PMIRROR_OK,
+              "Item298 case 1E synthetic: combined mirrors for 4x MSAA fail-closed guard");
+        test_rig r;
+        scene_opts o;
+        item298_scenekit_begin_msaa(&r, &o, 4u, 0);
+        item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                ITEM298_SCN_VS0_SIZE, 0ull, 32u, &vm0, 1);
+        item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                ITEM298_SCN_VS1_SIZE, 0ull, 32u, &vm1, 1);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, &pm, 1);
+        o.ibo_offset = 16ull;
+        o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+        o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+        o.ibo_flag_managed = 1;
+        o.ibo_managed_mirror = &vmi;
+        const int ret = item298_run_scene(&r, &o);
+        CHECK(ret == -1 && r.m.submit_calls == 0 && r.res.resolve_emitted == 0u &&
+              nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_MSAA &&
+              item298_mirror_clean(&vm0) && item298_mirror_clean(&vm1) && item298_mirror_clean(&vmi) &&
+              pm.state == NVMTL_G2_PMIRROR_STATE_CLEAN && pm.sticky_desync == 0u,
+              "Item298 case 1E synthetic: 4x MSAA without resolve stays fail-closed (0x400) with mirrors CLEAN");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                          "Item298 1E synthetic: 4x MSAA fail-closed telemetry");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    {
+        nvmtl_g2_mmirror vm0, vm1, vmi;
+        nvmtl_g2_pmirror pm;
+        CHECK(item298_init_mmirror(&vm0, host_a, host_b, T_VBO_VA, ITEM298_SCN_VS0_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vm1, host_a, host_b, ITEM298_VS1_BASE, ITEM298_SCN_VS1_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_mmirror(&vmi, host_a, host_b, T_IBO_VA, ITEM298_SCN_IBO_SIZE) ==
+              NVMTL_G2_MMIRROR_OK &&
+              item298_init_pmirror(&pm, host_a, host_b) == NVMTL_G2_PMIRROR_OK,
+              "Item298 case 1E synthetic: combined mirrors for 4x MSAA resolve fail-closed guard");
+        test_rig r;
+        scene_opts o;
+        item298_scenekit_begin_msaa(&r, &o, 4u, 1);
+        item298_bind_managed_vs(&r, 0u, T_VBO_VA, T_VBO_VA_A, ITEM298_NB_VS0,
+                                ITEM298_SCN_VS0_SIZE, 0ull, 32u, &vm0, 1);
+        item298_bind_managed_vs(&r, 1u, ITEM298_VS1_BASE, ITEM298_VS1_BASE_A, ITEM298_NB_VS1,
+                                ITEM298_SCN_VS1_SIZE, 0ull, 32u, &vm1, 1);
+        item298_bind_shared_ps0(&r);
+        item298_bind_private_ps3(&r, 0ull, &pm, 1);
+        o.ibo_offset = 16ull;
+        o.ibo_buf_size = ITEM298_SCN_IBO_SIZE;
+        o.ibo_storage = NVMTL_G2_BUF_STORAGE_MANAGED;
+        o.ibo_flag_managed = 1;
+        o.ibo_managed_mirror = &vmi;
+        const int ret = item298_run_scene(&r, &o);
+        CHECK(ret == -1 && r.m.submit_calls == 0 && r.res.resolve_emitted == 0u &&
+              nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_RESOLVE &&
+              item298_mirror_clean(&vm0) && item298_mirror_clean(&vm1) && item298_mirror_clean(&vmi) &&
+              pm.state == NVMTL_G2_PMIRROR_STATE_CLEAN && pm.sticky_desync == 0u,
+              "Item298 case 1E synthetic: 4x MSAA resolve stays fail-closed (0x800) with mirrors CLEAN");
+        expect_stats_fail(NVMTL_G2_FB_UNSUPPORTED_RESOLVE,
+                          "Item298 1E synthetic: 4x MSAA resolve fail-closed telemetry");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    /* SceneKit 2DArray/layer dimension: live 2DArray is default-OFF fail-closed, and with GFX_TEX_EXT=1 the
+     * Set-0 T# encodes TYPE=13 (2D array), IMG_FMT=63 (RGBA32Float) and depth=2 for a 3-layer texture. */
+    {
+        test_rig r;
+        scene_opts o;
+        nvmtl_g1_surface_desc arr;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsLive2dArray;
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 1;
+        r.mc.force_n_tex = 1;
+        r.mc.force_n_samp = 1;
+        r.mc.force_tex_binding_map = 1;
+        r.mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+        r.mc.force_tex_metal_index = 0;
+        item292_fill_2darray(&arr);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &arr,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        nvmtl_g2_runtime_capture_note_texture_shape(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        nvmtl_g2_runtime_capture_note_texture_shape_deferred(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int ret = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        char dbuf[384];
+        nvmtl_g2_runtime_capture_format_diag(r.cap, dbuf, sizeof dbuf);
+        CHECK(ret == -1 && r.mc.calls == 0 && r.m.submit_calls == 0 && r.m.register_calls == 0 &&
+              nvmtl_g2_runtime_last_fail_mask(r.cap) == (uint32_t)NVMTL_G2_FB_UNSUPPORTED_TEXTURE &&
+              (nvmtl_g2_runtime_capture_diag_reasons(r.cap) & NVMTL_G2_CAP_DIAG_NON2D_OR_MIP_TEX) != 0ull &&
+              strstr(dbuf, "non2d_or_mip_tex") != NULL &&
+              strstr(dbuf, "tex={slot=0 type=3 mips=1 array=3 samples=1 format=125}") != NULL,
+              "Item298 2DArray synthetic: default-OFF GFX_TEX_EXT keeps a live 3-layer 2DArray fail-closed");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    {
+        test_rig r;
+        scene_opts o;
+        uint32_t set0[64];
+        nvmtl_g1_surface_desc arr;
+        nvmtl_g1_sampler_desc samp = w16_default_sampler();
+        memset(set0, 0, sizeof set0);
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsLive2dArray;
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 1;
+        r.mc.force_n_tex = 1;
+        r.mc.force_n_samp = 1;
+        r.mc.force_tex_binding_map = 1;
+        r.mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+        r.mc.force_tex_metal_index = 0;
+        item292_fill_2darray(&arr);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &arr,
+                                                     (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        nvmtl_g2_runtime_capture_set_frag_sampler(r.cap, 0u, &samp);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int ret = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (ret != 0) fprintf(stderr, "Item298 2DArray GFX_TEX_EXT=1 failed: %s\n",
+                              nvmtl_g2_runtime_last_error());
+        CHECK(ret == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u &&
+              r.res.textured == 1u && r.res.set0_bytes_written == 64u &&
+              ((set0[3] >> 28) & 0xFu) == 13u && ((set0[1] >> 20) & 0x1FFu) == 63u &&
+              (set0[4] & 0x1FFFu) == 2u,
+              "Item298 2DArray synthetic: GFX_TEX_EXT=1 encodes live 2DArray T# TYPE=13 IMG_FMT=63 depth=2");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+
+    free(host_a);
+    free(host_b);
+    g2_test_env_restore(&env_ext);
+    g2_test_env_restore(&env_tex);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -11859,6 +12731,8 @@ int main(void)
     test_item295_index_buffer_binding_diag();
     /* Wave 19 / Item 296: SceneKit commonprofile-shaped VS/PS/IBO binding diagnostic model. */
     test_item296_scenekit_binding_diag_model();
+    /* Wave 19 / Item 298: CPU-only synthetic SceneKit 1x cases 1B-1E (model, synthetic values only). */
+    test_item298_scenekit_synthetic_cases_1b_1e();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
