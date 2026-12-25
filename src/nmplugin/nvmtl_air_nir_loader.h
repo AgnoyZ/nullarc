@@ -431,11 +431,15 @@ const char *nvmtl_air_nir_graphics_reason_name(uint32_t reason);
  * as air.location_index. nvmtl_air_nir_parse_graphics_bindings() mirrors the front end's !air.vertex /
  * !air.fragment argument walk (ascending argument index order; threadgroup buffers skipped; unused texture and
  * sampler arguments skipped; Set-0 table slots in argument order) and fails closed on malformed or disagreeing
- * metadata. */
+ * metadata. Unused !"air.arg_unused" buffer arguments still occupy a dense compiler slot in the Graphics ABI v2
+ * layout (the compiled layout counts them), but buffer_unused_mask[b] marks such slots so the runtime can skip
+ * Private mirror validation/acquisition and supply a safe placeholder BDA for a buffer the shader explicitly
+ * never reads. Usage metadata that is missing, malformed or ambiguous fails closed as live (bit stays 0). */
 
 typedef struct {
     uint32_t has_buffer_bindings; /* 1 when buffer_binding[] carries parsed Metal buffer indices */
     uint32_t n_buffers;           /* dense compiler buffer slots (0..n_buffers-1) */
+    uint32_t buffer_unused_mask;  /* bit b: dense slot b is explicit !"air.arg_unused" (Metal binding optional) */
     uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS];
     uint32_t has_tex_slots;       /* 1 when tex_slots[] carries the parsed Set-0 T#/S# table order */
     uint32_t n_tex_slots;         /* == expected_n_textures + expected_n_samplers */
@@ -452,6 +456,23 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
                                           uint32_t expected_n_samplers,
                                           nvmtl_air_nir_gfx_binding_map *out,
                                           char *err, size_t err_len);
+
+/* Wave 18C / Item 285: bounded per-stage buffer-slot usage metadata, parsed WITHOUT compiled-layout counts so the
+ * G2 capture can precompute commit liveness before compilation. `out` uses the same dense compiler buffer slot
+ * order and Metal index rules as nvmtl_air_nir_parse_graphics_bindings(); buffer_unused_mask marks only explicit,
+ * unambiguous !"air.arg_unused" buffer arguments. Texture/sampler unused metadata is never reported here. Returns 1
+ * when the metadata parsed cleanly; returns 0 (fail-closed "usage unknown => every bound slot is live") on
+ * missing/malformed/ambiguous metadata or unsupported shapes. */
+typedef struct {
+    uint32_t has_buffer_bindings;
+    uint32_t n_buffers;
+    uint32_t buffer_unused_mask;
+    uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS];
+} nvmtl_air_nir_gfx_buffer_usage;
+
+int nvmtl_air_nir_parse_graphics_buffer_usage(const char *ll, uint32_t stage,
+                                              nvmtl_air_nir_gfx_buffer_usage *out,
+                                              char *err, size_t err_len);
 
 #ifdef __cplusplus
 }

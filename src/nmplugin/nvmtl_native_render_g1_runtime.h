@@ -290,6 +290,7 @@ typedef struct {
     /* Wave 15B (Item 264): binding map parsed from real !air.vertex / !air.fragment metadata. has_binding_map == 0
      * for injectable test-hook synthetic shaders, which keep the legacy dense identity slot mapping. */
     uint32_t has_binding_map;
+    uint32_t buffer_unused_mask; /* Item 285: bit b: dense slot b is explicit !"air.arg_unused" (optional) */
     uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS]; /* dense compiler slot -> Metal [[buffer(N)]] index */
     uint32_t tex_slot_count;                              /* 0..NVMTL_G1_MAX_TEX_SLOTS */
     nvmtl_g1_tex_slot_binding tex_slots[NVMTL_G1_MAX_TEX_SLOTS]; /* Set-0 table order -> Metal binding index */

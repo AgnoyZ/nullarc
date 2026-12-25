@@ -111,6 +111,8 @@ typedef struct {
     int force_ps_binding_map;
     uint32_t force_vs_bindings[NULLARC_AIR_NIR_MAX_BUFFERS];
     uint32_t force_ps_bindings[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t force_vs_unused_mask; /* Item 285: explicit !"air.arg_unused" dense buffer slots */
+    uint32_t force_ps_unused_mask;
     int calls;
     int vs_calls;
     int ps_calls;
@@ -156,6 +158,7 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->n_samplers = (uint32_t)(c->force_textures ? 1 : 0);
     if (c->force_vs_binding_map && nb > 0) {
         s->has_binding_map = 1u;
+        s->buffer_unused_mask = c->force_vs_unused_mask;
         for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
             s->buffer_binding[b] = c->force_vs_bindings[b];
     }
@@ -212,6 +215,7 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->n_scalars = (uint32_t)c->force_scalars;
     if (c->force_ps_binding_map && nb > 0) {
         s->has_binding_map = 1u;
+        s->buffer_unused_mask = c->force_ps_unused_mask;
         for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
             s->buffer_binding[b] = c->force_ps_bindings[b];
     }
@@ -10329,6 +10333,335 @@ static void test_g2_private_va_alignment(void)
     }
 }
 
+/* ---- Item 285: AIR/NIR arg_unused metadata for graphics buffer slots across the Private G2 path ------------ */
+
+static int test_item285_native_buf_list_has(const nvmtl_g2_runtime_capture *cap, void *want)
+{
+    const uint32_t n = nvmtl_g2_runtime_capture_native_buf_count(cap);
+    for (uint32_t i = 0u; i < n; i++) {
+        void *nb = NULL;
+        if (nvmtl_g2_runtime_capture_native_buf_at(cap, i, &nb, NULL, NULL) == 0 && nb == want)
+            return 1;
+    }
+    return 0;
+}
+
+static void test_item285_unused_buffer_slots(void)
+{
+    static const char vs_air_two_bufs[] =
+        "!air.vertex = !{!0}\n"
+        "!0 = !{ptr @vs, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5}\n"
+        "!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_name\", !\"a\"}\n"
+        "!5 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_name\", !\"b\", !\"air.arg_unused\"}\n";
+    static const char ps_air_one_buf[] =
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @ps, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_name\", !\"p\"}\n";
+    static const char vs_air_ambiguous_unused[] =
+        "!air.vertex = !{!0}\n"
+        "!0 = !{ptr @vs, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5}\n"
+        "!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_name\", !\"a\"}\n"
+        "!5 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_name\", !\"b\", !\"air.arg_unused\", !\"air.arg_unused\"}\n";
+    uint32_t v = 0u;
+    uint8_t a_host[16], b_host[16];
+    void *nb_unused = (void *)(uintptr_t)0x66666661u;
+    void *nb_extra_vs = (void *)(uintptr_t)0x66666662u;
+    void *nb_extra_ps = (void *)(uintptr_t)0x66666663u;
+
+    /* 1. Explicit unused declared VS slot (unbound) is accepted with a safe fallback BDA from the live slot. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_vs_nbuffers = 2;
+        r.mc.force_vs_binding_map = 1;
+        r.mc.force_vs_bindings[0] = 0u;
+        r.mc.force_vs_bindings[1] = 1u;
+        r.mc.force_vs_unused_mask = 0x2u;
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "Item285 unused unbound VS slot failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u,
+              "Item285 explicit unused VS declared slot accepts missing Metal binding and commits");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 8u, &v) == 0 &&
+              v == (uint32_t)(T_VBO_VA & 0xFFFFFFFFull),
+              "Item285 unused VS BDA slot gets a safe live-slot placeholder BDA (lo)");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 12u, &v) == 0 &&
+              v == (uint32_t)(T_VBO_VA >> 32),
+              "Item285 unused VS BDA slot gets a safe live-slot placeholder BDA (hi)");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 1b. Explicit unused declared PS slot (unbound) gets the same-stage live PS fallback BDA. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_ps_nbuffers = 2;
+        r.mc.force_ps_binding_map = 1;
+        r.mc.force_ps_bindings[0] = 0u;
+        r.mc.force_ps_bindings[1] = 1u;
+        r.mc.force_ps_unused_mask = 0x2u;
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "Item285 unused unbound PS slot failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u,
+              "Item285 explicit unused PS declared slot accepts missing Metal binding and commits");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0 + 8u, &v) == 0 &&
+              v == (uint32_t)(T_FBO_VA & 0xFFFFFFFFull),
+              "Item285 unused PS BDA slot gets a same-stage live-slot placeholder BDA (lo)");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 2. Explicit unused declared slot bound to an invalid Private mirror: no validation refusal, no DESYNC
+     *    latch, no refresh/fence/native-read ref, and the invalid bound VA is never emitted as a BDA. */
+    {
+        nvmtl_g2_pmirror m;
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_VBO_VA, 4096ull, 4096ull) == NVMTL_G2_PMIRROR_OK,
+              "Item285 clean mirror before unused invalid Private binding");
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_vs_nbuffers = 2;
+        r.mc.force_vs_binding_map = 1;
+        r.mc.force_vs_bindings[0] = 0u;
+        r.mc.force_vs_bindings[1] = 1u;
+        r.mc.force_vs_unused_mask = 0x2u;
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, T_VBO_VA + 4ull, T_VBO_VA_A + 4ull,
+                                                   nb_unused, 4096ull, 0ull, 16u);
+        nvmtl_g2_runtime_capture_mark_private_mirror(r.cap, 0, 1u, &m);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "Item285 unused invalid-private VS slot failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u,
+              "Item285 unused VS slot with invalid Private mirror does not block commit");
+        CHECK(m.state == NVMTL_G2_PMIRROR_STATE_CLEAN && m.sticky_desync == 0u &&
+              m.native_read_refs == 0u && m.refresh_count == 0u && m.fence_count == 0u &&
+              m.last_error == (uint8_t)NVMTL_G2_PMIRROR_OK,
+              "Item285 unused invalid Private mirror gets no validation refusal/refresh/fence/ref side effect");
+        CHECK(test_ib_find_reg(r.m.last_ib, r.m.last_ib_dwords, 1u,
+                               NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 8u, &v) == 0 &&
+              v == (uint32_t)(T_VBO_VA & 0xFFFFFFFFull),
+              "Item285 unused Private slot emits the safe fallback BDA, never the invalid bound VA (lo)");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 3. Live declared slots missing their binding still fail closed with slot/mask diagnostics. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_vs_nbuffers = 2;
+        r.mc.force_vs_binding_map = 1;
+        r.mc.force_vs_bindings[0] = 0u;
+        r.mc.force_vs_bindings[1] = 1u;
+        r.mc.force_vs_unused_mask = 0u;
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        const char *e = nvmtl_g2_runtime_last_error();
+        CHECK(rc == -1 && r.m.submit_calls == 0 && e &&
+              strstr(e, "missing declared VS buffer BDA") != NULL && strstr(e, "slot=1") != NULL &&
+              strstr(e, "unused_mask=0x00000000") != NULL,
+              "Item285 live missing VS buffer BDA still fails closed with slot/mask diagnostic");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_ps_nbuffers = 2;
+        r.mc.force_ps_binding_map = 1;
+        r.mc.force_ps_bindings[0] = 0u;
+        r.mc.force_ps_bindings[1] = 1u;
+        r.mc.force_ps_unused_mask = 0u;
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        const char *e = nvmtl_g2_runtime_last_error();
+        CHECK(rc == -1 && r.m.submit_calls == 0 && e &&
+              strstr(e, "missing declared PS buffer BDA") != NULL && strstr(e, "slot=1") != NULL &&
+              strstr(e, "unused_mask=0x00000000") != NULL,
+              "Item285 live missing PS buffer BDA still fails closed with slot/mask diagnostic");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 4. A live declared slot keeps the full Item 284 16-byte Private validation contract. */
+    {
+        nvmtl_g2_pmirror m;
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_FBO_VA, 256ull, 256ull) == NVMTL_G2_PMIRROR_OK,
+              "Item285 clean mirror before live invalid Private binding");
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        r.mc.force_ps_nbuffers = 2;
+        r.mc.force_ps_binding_map = 1;
+        r.mc.force_ps_bindings[0] = 0u;
+        r.mc.force_ps_bindings[1] = 1u;
+        r.mc.force_ps_unused_mask = 0u;
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 1u, T_FBO_VA + 4ull, T_FBO_VA_A + 4ull,
+                                                     nb_unused, 256ull, 0ull);
+        nvmtl_g2_runtime_capture_mark_private_mirror(r.cap, 1, 1u, &m);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        const char *e = nvmtl_g2_runtime_last_error();
+        CHECK(rc == -1 && r.m.submit_calls == 0 && e &&
+              strstr(e, "private buffer mirror refused: va_align16") != NULL,
+              "Item285 live invalid Private PS slot is still refused under Item 284 alignment contract");
+        CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u &&
+              m.native_read_refs == 0u && m.refresh_count == 0u,
+              "Item285 live invalid Private slot still latches DESYNC with no refresh/ref");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 5. Commit native-buffer liveness (used by nvmtl_vk.c G2 commit acquisition):
+     *    - live declared slots + attachments are included;
+     *    - explicit unused declared slots and undeclared extra bound slots are excluded;
+     *    - absent metadata fails closed as live (all bound slots included). */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.vs_air_text = vs_air_two_bufs;
+        o.ps_air_text = ps_air_one_buf;
+        rig_begin(&r, &o);
+        r.mc.force_vs_nbuffers = 2;
+        r.mc.force_vs_binding_map = 1;
+        r.mc.force_vs_bindings[0] = 0u;
+        r.mc.force_vs_bindings[1] = 1u;
+        r.mc.force_vs_unused_mask = 0x2u;
+        r.mc.force_ps_nbuffers = 1;
+        r.mc.force_ps_binding_map = 1;
+        r.mc.force_ps_bindings[0] = 0u;
+        r.mc.force_ps_unused_mask = 0u;
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, T_VBO_VA + 0x1000ull,
+                                                   T_VBO_VA_A + 0x1000ull, nb_unused, 4096ull, 0ull, 16u);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 2u, T_VBO_VA + 0x2000ull,
+                                                   T_VBO_VA_A + 0x2000ull, nb_extra_vs, 4096ull, 0ull, 16u);
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r.cap, 1u, T_FBO_VA + 0x1000ull,
+                                                     T_FBO_VA_A + 0x1000ull, nb_extra_ps, 256ull, 0ull);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        CHECK(test_item285_native_buf_list_has(r.cap, T_NATIVE_RT),
+              "Item285 commit buf list keeps the color attachment native buffer");
+        CHECK(test_item285_native_buf_list_has(r.cap, T_NATIVE_VB) &&
+              test_item285_native_buf_list_has(r.cap, T_NATIVE_FB),
+              "Item285 commit buf list keeps live declared VS/PS bound buffers");
+        CHECK(!test_item285_native_buf_list_has(r.cap, nb_unused),
+              "Item285 commit buf list excludes an explicitly unused declared bound buffer");
+        CHECK(!test_item285_native_buf_list_has(r.cap, nb_extra_vs) &&
+              !test_item285_native_buf_list_has(r.cap, nb_extra_ps),
+              "Item285 commit buf list excludes undeclared extra bound buffers");
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "Item285 filtered capture encode failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1,
+              "Item285 filtered capture still encodes/submits with unused and extra bound slots pruned");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 6. Absent usage metadata (#vs_air/#ps_air carry no graphics stage metadata) fails closed as live. */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        rig_begin(&r, &o);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, T_VBO_VA + 0x1000ull,
+                                                   T_VBO_VA_A + 0x1000ull, nb_unused, 4096ull, 0ull, 16u);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 2u, T_VBO_VA + 0x2000ull,
+                                                   T_VBO_VA_A + 0x2000ull, nb_extra_vs, 4096ull, 0ull, 16u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        CHECK(test_item285_native_buf_list_has(r.cap, nb_unused) &&
+              test_item285_native_buf_list_has(r.cap, nb_extra_vs),
+              "Item285 absent usage metadata fails closed as live (all bound buffers stay in commit list)");
+        rig_destroy(&r);
+    }
+
+    /* 7. Ambiguous arg_unused metadata fails closed as live for that slot (it stays in the commit list while
+     *    truly undeclared slot 2 is still excluded). */
+    {
+        test_rig r;
+        scene_opts o;
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.vs_air_text = vs_air_ambiguous_unused;
+        o.ps_air_text = ps_air_one_buf;
+        rig_begin(&r, &o);
+        r.mc.force_vs_nbuffers = 2;
+        r.mc.force_vs_binding_map = 1;
+        r.mc.force_vs_bindings[0] = 0u;
+        r.mc.force_vs_bindings[1] = 1u;
+        r.mc.force_vs_unused_mask = 0u;
+        r.mc.force_ps_nbuffers = 1;
+        r.mc.force_ps_binding_map = 1;
+        r.mc.force_ps_bindings[0] = 0u;
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 1u, T_VBO_VA + 0x1000ull,
+                                                   T_VBO_VA_A + 0x1000ull, nb_unused, 4096ull, 0ull, 16u);
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r.cap, 2u, T_VBO_VA + 0x2000ull,
+                                                   T_VBO_VA_A + 0x2000ull, nb_extra_vs, 4096ull, 0ull, 16u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        CHECK(test_item285_native_buf_list_has(r.cap, nb_unused),
+              "Item285 ambiguous arg_unused metadata fails closed as live (slot stays in commit list)");
+        CHECK(!test_item285_native_buf_list_has(r.cap, nb_extra_vs),
+              "Item285 undeclared slot 2 is still excluded with ambiguous usage metadata");
+        rig_destroy(&r);
+    }
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -10396,6 +10729,8 @@ int main(void)
     test_wave18c_rejected_texture_log();
     /* Item 284: Private G2 mirror 16-byte/canonical/non-overflowing PS/VS validation. */
     test_g2_private_va_alignment();
+    /* Item 285: explicit AIR/NIR arg_unused graphics buffer slots across validation + commit acquisition. */
+    test_item285_unused_buffer_slots();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

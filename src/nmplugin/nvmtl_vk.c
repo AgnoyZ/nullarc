@@ -13471,7 +13471,10 @@ static int nvmtl_g2_commit_ex_locked(nvmtl_g2_runtime_capture *cap,
      * BO while RADV stays authoritative for the user's planes. It must not acquire/mark/release those
      * original G2 planes as natively written, nor refuse later shadow frames on a sticky desync caused
      * by the RADV reference itself (M2 g2_coh_desync_rejects=3). Normal (non-shadow-diff) commits still
-     * enforce the sticky desync fail-closed gate. */
+     * enforce the sticky desync fail-closed gate.
+     * Item 285: nvmtl_g2_runtime_capture_native_buf_count() is the filtered commit liveness view, so explicit
+     * !"air.arg_unused" declared buffer slots and undeclared extra bound slots are never acquired here (no
+     * Private mirror refresh/fence/native-read reference acquisition or commit blocking); live slots remain. */
     const int g2_shadow_diff = nvmtl_g2_runtime_capture_shadow_diff_active(cap);
     const uint32_t n_nb = g2_shadow_diff ? 0u : nvmtl_g2_runtime_capture_native_buf_count(cap);
     if (n_nb > NVMTL_NATIVE_ASYNC_MAX_BINDINGS) {
