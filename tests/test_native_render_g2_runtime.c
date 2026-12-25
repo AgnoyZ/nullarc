@@ -10662,6 +10662,269 @@ static void test_item285_unused_buffer_slots(void)
     }
 }
 
+/* ---- Wave 19 / Item 292: SceneKit commonprofile sampled-texture blocker (deferred unused-slot resolution) ---- */
+
+static const char kItem292PsUnusedTextures[] =
+    "!air.fragment = !{!0}\n"
+    "!0 = !{ptr @f, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!7, !4, !5, !6}\n"
+    "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"color\"}\n"
+    "!7 = !{i32 0, !\"air.buffer\", !\"air.buffer_size\", i32 16, !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 16, !\"air.arg_type_align_size\", i32 16, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"buf\"}\n"
+    "!4 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"u_areaLightBakedDataTexture\", !\"air.arg_unused\"}\n"
+    "!5 = !{i32 2, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<half, access::sample>\", !\"air.arg_name\", !\"u_reflectionProbeTexture\", !\"air.arg_unused\"}\n"
+    "!6 = !{i32 3, !\"air.texture\", !\"air.location_index\", i32 2, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture3d<ushort, sample>\", !\"air.arg_name\", !\"u_clusterTexture\", !\"air.arg_unused\"}\n";
+
+static const char kItem292PsLive2dArray[] =
+    "!air.fragment = !{!0}\n"
+    "!0 = !{ptr @f, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!6, !4, !5}\n"
+    "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"color\"}\n"
+    "!6 = !{i32 0, !\"air.buffer\", !\"air.buffer_size\", i32 16, !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 16, !\"air.arg_type_align_size\", i32 16, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"buf\"}\n"
+    "!4 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"layers\"}\n"
+    "!5 = !{i32 2, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"sampler\", !\"air.arg_name\", !\"smp\"}\n";
+
+static const char kItem292PsUnusedCubeLive2dArray[] =
+    "!air.fragment = !{!0}\n"
+    "!0 = !{ptr @f, !1, !2}\n"
+    "!1 = !{!3}\n"
+    "!2 = !{!7, !4, !5, !6}\n"
+    "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"color\"}\n"
+    "!7 = !{i32 0, !\"air.buffer\", !\"air.buffer_size\", i32 16, !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_size\", i32 16, !\"air.arg_type_align_size\", i32 16, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"buf\"}\n"
+    "!4 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texturecube<float, access::sample>\", !\"air.arg_name\", !\"env\", !\"air.arg_unused\"}\n"
+    "!5 = !{i32 2, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"layers\"}\n"
+    "!6 = !{i32 3, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"sampler\", !\"air.arg_name\", !\"smp\"}\n";
+
+static void item292_fill_2darray(nvmtl_g1_surface_desc *t)
+{
+    memset(t, 0, sizeof *t);
+    t->vmid_b_va = 0xFFFF800000400000ull;
+    t->vmid_a_va = 0ull;
+    t->width = 16u;
+    t->height = 16u;
+    t->row_pitch_bytes = 256u;
+    t->slice_stride_bytes = 256ull * 16ull;
+    t->alloc_bytes = 256ull * 16ull * 3ull;
+    t->mip_count = 1u;
+    t->mip_level = 0u;
+    t->slice = 0u;
+    t->array_length = 3u;
+    t->sample_count = 1u;
+    t->format = NVMTL_G1_FMT_OTHER;
+    t->tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+    t->tex_type = NVMTL_G1_TEX_2D_ARRAY;
+    t->last_owner = NVMTL_G1_OWNER_NATIVE;
+}
+
+static void test_item292_deferred_texture_shape_guard(void)
+{
+    g2_test_env e_ext, e_tex;
+    g2_test_env_save(&e_ext, "NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    g2_test_env_save(&e_tex, "NVMTL_AIR_COMPILER_TEX");
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    unsetenv("NVMTL_AIR_COMPILER_TEX");
+
+    /* Loader texture-usage helper: unused AIR texture/sampler args occupy no binding slot; live ones map to
+     * Metal slot bitmasks; missing/malformed metadata fails closed. */
+    {
+        uint32_t tm = 99u, sm = 99u;
+        char err[160];
+        err[0] = 0;
+        CHECK(nvmtl_air_nir_parse_graphics_texture_usage(kItem292PsUnusedTextures,
+                                                         NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                         &tm, &sm, err, sizeof err) == 1 &&
+              tm == 0u && sm == 0u,
+              "Item292 texture usage: SceneKit-style unused texture2d_array/texture3d args yield an empty live mask");
+        err[0] = 0;
+        CHECK(nvmtl_air_nir_parse_graphics_texture_usage(kItem292PsLive2dArray,
+                                                         NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                         &tm, &sm, err, sizeof err) == 1 &&
+              tm == (1u << 0) && sm == (1u << 0),
+              "Item292 texture usage: live texture(0) + sampler(0) map to bits 0/0");
+        err[0] = 0;
+        CHECK(nvmtl_air_nir_parse_graphics_texture_usage(kItem292PsUnusedCubeLive2dArray,
+                                                         NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                         &tm, &sm, err, sizeof err) == 1 &&
+              tm == (1u << 1) && sm == (1u << 0),
+              "Item292 texture usage: unused cube slot 0 skipped; live 2DArray slot 1 + sampler 0 map exactly");
+        err[0] = 0;
+        CHECK(nvmtl_air_nir_parse_graphics_texture_usage("!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n",
+                                                         NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                         &tm, &sm, err, sizeof err) == 0 && err[0] != '\0',
+              "Item292 texture usage: missing argument metadata fails closed");
+        err[0] = 0;
+        CHECK(nvmtl_air_nir_parse_graphics_texture_usage(NULL, NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                                         &tm, &sm, err, sizeof err) == 0 &&
+              nvmtl_air_nir_parse_graphics_texture_usage(kItem292PsLive2dArray, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                         &tm, &sm, err, sizeof err) == 0,
+              "Item292 texture usage: invalid args / wrong stage fail closed");
+    }
+
+    /* 1. SceneKit commonprofile_frag shape: bound 2DArray RGBA32Float 3-layer texture at slot 0 whose AIR
+     *    argument is !"air.arg_unused" and PS declares no live textures. Deferred rejection is inert -> the
+     *    capture is not marked ineligible and the pass encodes natively (mock). */
+    {
+        test_rig r;
+        scene_opts o;
+        uint32_t set0[64];
+        memset(set0, 0, sizeof set0);
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsUnusedTextures;
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 0;
+        r.mc.force_n_tex = 0;
+        r.mc.force_n_samp = 0;
+        nvmtl_g1_surface_desc t;
+        item292_fill_2darray(&t);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(r.cap, 0u, &t, (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        nvmtl_g2_runtime_capture_note_texture_shape(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        nvmtl_g2_runtime_capture_note_texture_shape_deferred(r.cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        CHECK(nvmtl_g2_runtime_capture_deferred_texture_mask(r.cap) == 1u &&
+              nvmtl_g2_runtime_capture_ineligible_mask(r.cap) == 0ull,
+              "Item292: deferred texture shape rejection does not latch capture ineligible");
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(r.cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "Item292 unused-bound texture failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u &&
+              r.res.textured == 0u && nvmtl_g2_runtime_capture_ineligible_mask(r.cap) == 0ull,
+              "Item292: bound unused 2DArray texture is inert; live-texture-free PS encodes natively");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 2. Live declared 2DArray slot 0 with a deferred shape rejection still fails closed before compilation
+     *    with the historical UNSUPPORTED_TEXTURE / non2d_or_mip_tex verdict and exact shape diagnostic. */
+    {
+        test_rig r;
+        scene_opts o;
+        uint32_t set0[64];
+        memset(set0, 0, sizeof set0);
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsLive2dArray;
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 1;
+        r.mc.force_n_tex = 1;
+        r.mc.force_n_samp = 1;
+        r.mc.force_tex_binding_map = 1;
+        r.mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+        r.mc.force_tex_metal_index = 0;
+        nvmtl_g2_runtime_capture *cap = r.cap;
+        nvmtl_g1_surface_desc t;
+        item292_fill_2darray(&t);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(cap, 0u, &t, (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        nvmtl_g2_runtime_capture_note_texture_shape(cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        nvmtl_g2_runtime_capture_note_texture_shape_deferred(cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(cap, &r.io, &r.res);
+        const uint64_t fm = (rc != 0) ? (uint64_t)nvmtl_g2_runtime_last_fail_mask(cap) : 0ull;
+        char dbuf[384];
+        nvmtl_g2_runtime_capture_format_diag(cap, dbuf, sizeof dbuf);
+        CHECK(rc == -1 && fm == NVMTL_G2_FB_UNSUPPORTED_TEXTURE && r.mc.calls == 0 &&
+              r.m.submit_calls == 0 && r.m.register_calls == 0,
+              "Item292: live 2DArray slot 0 deferred rejection fails closed before compile/submit");
+        CHECK((nvmtl_g2_runtime_capture_diag_reasons(cap) & NVMTL_G2_CAP_DIAG_NON2D_OR_MIP_TEX) != 0ull &&
+              strstr(dbuf, "non2d_or_mip_tex") != NULL &&
+              strstr(dbuf, "tex={slot=0 type=3 mips=1 array=3 samples=1 format=125}") != NULL,
+              "Item292: live shape rejection keeps non2d_or_mip_tex and exact texture shape detail");
+        CHECK(strstr(nvmtl_g2_runtime_last_error(), "sampled texture shape rejected on live PS slot") != NULL,
+              "Item292: live shape rejection error names the live PS slot cause");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 3. Bound-but-undeclared unused cube at slot 0 is pruned for a live 2DArray at slot 1 (GFX_TEX_EXT=1):
+     *    the Set-0 table is built from the declared slot only and the unused cube shape is ignored. */
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    {
+        test_rig r;
+        scene_opts o;
+        uint32_t set0[64];
+        memset(set0, 0, sizeof set0);
+        rig_init(&r);
+        scene_opts_defaults(&o);
+        o.ps_air_text = kItem292PsUnusedCubeLive2dArray;
+        rig_begin(&r, &o);
+        r.mc.force_ps_textures = 1;
+        r.mc.force_n_tex = 1;
+        r.mc.force_n_samp = 1;
+        r.mc.force_tex_binding_map = 1;
+        r.mc.force_tex_kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D_ARRAY;
+        r.mc.force_tex_metal_index = 1;
+        nvmtl_g2_runtime_capture *cap = r.cap;
+        nvmtl_g1_surface_desc cube;
+        item292_fill_2darray(&cube);
+        cube.tex_type = NVMTL_G1_TEX_CUBE;
+        cube.array_length = 1u;
+        cube.slice_stride_bytes = 0ull;
+        cube.alloc_bytes = 4096ull;
+        cube.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(cap, 0u, &cube, 0u);
+        nvmtl_g2_runtime_capture_note_texture_shape(cap, 0u, 5u, 1u, 1u, 1u, 70u);
+        nvmtl_g2_runtime_capture_note_texture_shape_deferred(cap, 0u, 5u, 1u, 1u, 1u, 70u);
+        nvmtl_g1_surface_desc arr;
+        item292_fill_2darray(&arr);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(cap, 1u, &arr, (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        const nvmtl_g1_sampler_desc samp = w16_default_sampler();
+        nvmtl_g2_runtime_capture_set_frag_sampler(cap, 0u, &samp);
+        rig_add_draws(&r, &o);
+        rig_end(&r);
+        r.io.set0_va = T_SET0_VA;
+        r.io.set0_cpu_buf = set0;
+        r.io.set0_cap = sizeof set0;
+        rig_install_hook(&r);
+        nvmtl_g2_runtime_stats_reset();
+        const int rc = nvmtl_g2_runtime_encode_and_submit(cap, &r.io, &r.res);
+        if (rc != 0) fprintf(stderr, "Item292 unused-cube prune failed: %s\n", nvmtl_g2_runtime_last_error());
+        CHECK(rc == 0 && r.res.draws_emitted == 1u && r.res.textured == 1u &&
+              r.res.draw_ps_desc_table_count == 1u && r.res.set0_bytes_written == 64u,
+              "Item292: bound unused cube slot 0 pruned; live 2DArray slot 1 builds a 2-slot Set-0 table");
+        /* Set-0 table slot 0 is the declared texture(1) 2DArray (TYPE=13, IMG_FMT=63, DEPTH=2). */
+        CHECK(((set0[3] >> 28) & 0xFu) == 13u && ((set0[1] >> 20) & 0x1FFu) == 63u &&
+              (set0[4] & 0x1FFFu) == 2u,
+              "Item292: pruned Set-0 table slot 0 encodes the live 2DArray RGBA32Float T# exactly");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* 4. Rebinding a deferred slot with a supported texture clears the pending rejection. */
+    {
+        nvmtl_g2_runtime_capture *cap = nvmtl_g2_runtime_capture_create();
+        nvmtl_g1_surface_desc arr;
+        item292_fill_2darray(&arr);
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(cap, 0u, &arr, (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        nvmtl_g2_runtime_capture_note_texture_shape_deferred(cap, 0u, 3u, 1u, 3u, 1u, 125u);
+        CHECK(nvmtl_g2_runtime_capture_deferred_texture_mask(cap) == 1u,
+              "Item292: deferred shape rejection recorded for the bound slot");
+        nvmtl_g1_surface_desc ok = arr;
+        ok.tex_type = NVMTL_G1_TEX_2D;
+        ok.array_length = 1u;
+        ok.slice_stride_bytes = 0ull;
+        ok.alloc_bytes = 4096ull;
+        nvmtl_g2_runtime_capture_set_frag_texture_ex(cap, 0u, &ok, (uint32_t)NVMTL_GFX11_TEX_FMT_RGBA32_FLOAT);
+        CHECK(nvmtl_g2_runtime_capture_deferred_texture_mask(cap) == 0u,
+              "Item292: rebinding the texture slot clears its deferred shape rejection");
+        nvmtl_g2_runtime_capture_destroy(cap);
+    }
+
+    g2_test_env_restore(&e_ext);
+    g2_test_env_restore(&e_tex);
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -10731,6 +10994,8 @@ int main(void)
     test_g2_private_va_alignment();
     /* Item 285: explicit AIR/NIR arg_unused graphics buffer slots across validation + commit acquisition. */
     test_item285_unused_buffer_slots();
+    /* Wave 19 / Item 292: deferred sampled-texture shape guard for SceneKit unused bound textures. */
+    test_item292_deferred_texture_shape_guard();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
