@@ -14,7 +14,7 @@
  *     the rebuilt NVMTLFunction (Wave 18A-2 driver fix);
  *   - nvmtl_g2_pipeline_fc_specs() returns the linked stage's table, falls back to the descriptor's function
  *     when the linked stage lacks it, fails closed on a malformed table or a linked/descriptor mismatch, and
- *     fails closed when NVMTL_AIR_COMPILER_FC is unset;
+ *     is default-ON since Wave 18C (FC=0 remains the strict kill-switch overriding PHASE15=1);
  *   - the non-deferred translation path keeps the same metadata and nvmtl_link_stage() returns the function
  *     unchanged.
  *
@@ -234,16 +234,21 @@ int main(void) {
         specs = NULL; nspecs = 0u; specStr = NULL;
         CHECK(nvmtl_g2_pipeline_fc_specs(psb, 1, &specs, &nspecs, &specStr) == 0);
 
-        /* FC opt-in unset (and no PHASE15): fail closed */
+        /* Wave 18C (Item 273): FC is graduated default-ON; FC=0 is the strict kill-switch (overrides PHASE15=1). */
         unsetenv("NVMTL_AIR_COMPILER_FC");
         unsetenv("NVMTL_AIR_COMPILER_PHASE15");
         specs = NULL; nspecs = 0u; specStr = NULL;
-        CHECK(nvmtl_g2_pipeline_fc_specs(ps, 1, &specs, &nspecs, &specStr) == 0);
+        CHECK(nvmtl_g2_pipeline_fc_specs(ps, 1, &specs, &nspecs, &specStr) == 1);
+        CHECK(specs != NULL && nspecs == 1u);
         setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
         setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+        specs = NULL; nspecs = 0u; specStr = NULL;
         CHECK(nvmtl_g2_pipeline_fc_specs(ps, 1, &specs, &nspecs, &specStr) == 0);
+        CHECK(specs == NULL && nspecs == 0u && specStr == NULL);
         setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
         unsetenv("NVMTL_AIR_COMPILER_PHASE15");
+        specs = NULL; nspecs = 0u; specStr = NULL;
+        CHECK(nvmtl_g2_pipeline_fc_specs(ps, 1, &specs, &nspecs, &specStr) == 1);
 
         /* VS stage has no function constants */
         CHECK(nvmtl_g2_pipeline_fc_specs(ps, 0, &specs, &nspecs, &specStr) == 0);
@@ -267,12 +272,12 @@ int main(void) {
             check_fc_payload((NVMTLFunction *)same, 0u, "plain_after_link_stage");
         }
 
-        /* ---- 5. Wave 18B (Item 272): G1/G2 FC gate parity across all (PHASE15, FC) combinations ---- */
+        /* ---- 5. Wave 18B (Item 272) / Wave 18C (Item 273): G1/G2 FC gate parity across all (PHASE15, FC) ---- */
         {
             const struct { const char *p15; const char *fc; int want; } gate_cases[] = {
-                { NULL, NULL, 0 },
+                { NULL, NULL, 1 },   /* Wave 18C: FC unset is default-ON */
                 { "1", NULL, 1 },
-                { "1", "0", 0 },
+                { "1", "0", 0 },     /* strict kill-switch overrides PHASE15=1 */
                 { "1", "1", 1 },
                 { NULL, "1", 1 },
                 { NULL, "true", 0 },

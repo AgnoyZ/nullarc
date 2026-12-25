@@ -147,14 +147,28 @@ static int gl_check_stage_invariants(const nullarc_air_nir_graphics_result_t *r,
         return gl_fail(err, err_len, "PS CB_SHADER_MASK is zero");
     if (r->spi_ps_input_cntl_count > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL)
         return gl_fail(err, err_len, "PS SPI_PS_INPUT_CNTL count exceeds 32");
-    /* SPI_BARYC_CNTL must be the GFX11 sample-location value whenever the shader interpolates an input. A PS
-     * with no interpolated inputs legitimately leaves it zero. */
+    /* SPI_BARYC_CNTL follows the shared GFX11 1x whitelist (nvmtl_gfx11_spi_baryc.h): SAMPLE (0x00020000) is
+     * always valid; CENTER (0x00000000) is valid only when the PS enables POS_x/y/z/w_FLOAT_ENA (0x00000F00)
+     * for interpolated inputs (a PS with no interpolated inputs keeps the safe {0, 0x00020000} policy).
+     * CENTROID, reserved, POS_FLOAT_ULC (bit 20), FRONT_FACE_ALL_BITS (bit 24) and any other bit fail closed. */
     if (r->num_inputs > 0u) {
-        if (r->spi_baryc_cntl != NVMTL_AIR_NIR_GFX_SPI_BARYC_CNTL_SAMPLE_LOC)
-            return gl_fail(err, err_len, "PS SPI_BARYC_CNTL must be 0x00020000 for interpolated inputs");
-    } else if (r->spi_baryc_cntl != NVMTL_AIR_NIR_GFX_SPI_BARYC_CNTL_SAMPLE_LOC &&
-               r->spi_baryc_cntl != 0u) {
-        return gl_fail(err, err_len, "PS SPI_BARYC_CNTL is neither 0 nor the GFX11 sample-location value");
+        const int addr_ok = (r->spi_baryc_cntl != NVMTL_GFX11_SPI_BARYC_CENTER) ||
+                            ((r->spi_ps_input_addr & NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK) != 0u);
+        if (!nvmtl_gfx11_spi_baryc_valid(r->spi_baryc_cntl, r->spi_ps_input_ena) || !addr_ok) {
+            char buf[192];
+            snprintf(buf, sizeof buf,
+                     "PS SPI_BARYC_CNTL=0x%08x invalid for SPI_PS_INPUT_ENA=0x%08x "
+                     "(allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA)",
+                     r->spi_baryc_cntl, r->spi_ps_input_ena);
+            return gl_fail(err, err_len, buf);
+        }
+    } else if (!nvmtl_gfx11_spi_baryc_valid_1x_raw(r->spi_baryc_cntl)) {
+        char buf[192];
+        snprintf(buf, sizeof buf,
+                 "PS SPI_BARYC_CNTL=0x%08x invalid for SPI_PS_INPUT_ENA=0x%08x "
+                 "(allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA)",
+                 r->spi_baryc_cntl, r->spi_ps_input_ena);
+        return gl_fail(err, err_len, buf);
     }
     if ((r->db_shader_control & NVMTL_AIR_NIR_GFX_DB_SHADER_Z_ORDER_MASK) !=
         NVMTL_AIR_NIR_GFX_DB_SHADER_Z_ORDER_EARLY_LATE)

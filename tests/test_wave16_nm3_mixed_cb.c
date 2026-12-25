@@ -177,7 +177,10 @@ static void test_fc_wrapper_guards(void)
     CHECK(nvmtl_g1_runtime_fc_optin_enabled("1", NULL) == 1);
     CHECK(nvmtl_g1_runtime_fc_optin_enabled(NULL, "1") == 1);
     CHECK(nvmtl_g1_runtime_fc_optin_enabled("0", "0") == 0);
-    CHECK(nvmtl_g1_runtime_fc_optin_enabled("", "yes") == 0);
+    /* Wave 18C (Item 273): empty/unset FC is graduated default-ON; exact FC="0" is the strict kill-switch. */
+    CHECK(nvmtl_g1_runtime_fc_optin_enabled("", "yes") == 1);
+    CHECK(nvmtl_g1_runtime_fc_optin_enabled(NULL, NULL) == 1);
+    CHECK(nvmtl_g1_runtime_fc_optin_enabled("0", "1") == 0);
     CHECK(nvmtl_g1_runtime_fc_optin_enabled("11", "true") == 0);
 
     nvmtl_g1_runtime_compiled_shader out;

@@ -151,7 +151,9 @@ class Wave15Nm1G2MultipassTests(unittest.TestCase):
         self.check_tokens(vk, (
             "exact shadow-diff semantics for same-CB multi-pass captures",
             "if (nvmtl_mp_cb_capture_pass_count(cb) != 1u) {",
-            "nvmtl_g1_shadow_diff_record_skip(NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED);",
+            # Wave 18C (Item 273): skip record goes through the mp-refuse reason helper.
+            "nvmtl_vk_mp_shadow_diff_skip(NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED);",
+            "nvmtl_mp_note_skip_reason(nvmtl_g1_shadow_diff_skip_reason_str((uint32_t)reason));",
             "therefore fails the whole CB closed to RADV",
         ), 'vk')
 

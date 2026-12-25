@@ -1845,7 +1845,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
  * in-bounds linear geometry is handled; anything else returns 0 and leaves the VkImage upload authoritative. */
 static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level, uint32_t slice,
                                              MTLRegion region, const void *bytes,
-                                             size_t bytes_per_row)
+                                             size_t bytes_per_row, int full_plane)
 {
     if (!root || !bytes) return 0;
     if (!root->_g2NativeBuf || root->_g2NativeSize == 0ull || root->_g2NativePitch == 0u) return 0;
@@ -1879,7 +1879,9 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
         memcpy(dst + base + (uint64_t)(y + r) * (uint64_t)pitch + (uint64_t)x * (uint64_t)bpp,
                (const uint8_t *)bytes + (size_t)r * bytes_per_row, (size_t)w * (size_t)bpp);
     }
-    nvmtl_vk_native_buf_mark_cpu_upload(root->_g2NativeBuf);
+    /* Wave 18C W18C-NM3 (Item 273): only a positively proved full-plane upload (level 0, origin (0,0,0),
+     * full width x height, every layer) clears a sticky RADV desync latch; partial uploads stay fail-closed. */
+    nvmtl_vk_native_buf_mark_cpu_upload_ex(root->_g2NativeBuf, full_plane);
     return 1;
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
@@ -1904,7 +1906,20 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
     } else {
         [self nvmtlSurfaceOut]; nvmtl_mip_autofill(self, bytes, row, region, level);
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 1);
-        else if (bytes) (void)nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, _baseSlice, region, bytes, row);
+        else if (bytes) {
+            /* Wave 18C W18C-NM3 (Item 273): only a level-0, origin (0,0,0), full width x height upload covering
+             * every layer may clear a sticky RADV desync latch; partial uploads pass full_plane = 0. */
+            nvk_image *upl_im = [self nvi];
+            const uint32_t upl_layers = (upl_im && upl_im->layers) ? upl_im->layers : 1u;
+            const int upl_full = (upl_im && upl_im->mtl_type != 7u &&
+                                  level == 0 && _baseLevel == 0u && _baseSlice == 0u &&
+                                  region.origin.x == 0 && region.origin.y == 0 && region.origin.z == 0 &&
+                                  (uint32_t)region.size.width == upl_im->w &&
+                                  (uint32_t)region.size.height == upl_im->h &&
+                                  upl_layers <= 1u) ? 1 : 0;
+            (void)nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, _baseSlice,
+                                                    region, bytes, row, upl_full);
+        }
     }
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
@@ -1921,23 +1936,86 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
     void *nb = (nbRoot->_backBuf && nbRoot->_backBuf->_nativeBuf) ? nbRoot->_backBuf->_nativeBuf : NULL;
     if (nb) nvmtl_vk_native_buf_before_radv(nb);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
-    nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
-    if (!vol && (region.size.depth > 1 || region.origin.z)) {
+    nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7;
+    /* Wave 18C W18C-NM2 (Item 273): 2DArray multi-slice CPU upload. A 2DArray (MTLTextureType2DArray,
+     * mtl_type == 3) region with depth > 1 uploads every slice slice..slice+depth-1 (bounded by
+     * arrayLength) using bytesPerImage (defaulting to bytesPerRow * height per Metal spec), mirroring the
+     * exact same slices into the linear _g2NativeBuf plane. Non-3D/non-2DArray depth/z remains refused. */
+    const BOOL arr2d = im->mtl_type == 3;
+    NSUInteger nz = 1;
+    if (vol) nz = region.size.depth ? region.size.depth : 1;
+    else if (arr2d && region.size.depth > 1) nz = region.size.depth;
+    else if (region.size.depth > 1 || region.origin.z) {
         nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z);
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
         return;
     }
-    NSUInteger per = img ? img : row * region.size.height; int rc = 0;
-    for (NSUInteger zi = 0; zi < nz && !rc; zi++)
-        rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
-                                                     (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
+    NSUInteger start = 0;
+    if (vol) start = region.origin.z;
+    else if (arr2d) start = slice + region.origin.z;
+    const NSUInteger arr_len = arr2d ? (NSUInteger)[self arrayLength] : 1u;
+    if (arr2d) {
+        if (nz == 0 || start > arr_len || nz > arr_len - start) {
+            nvlog("replaceRegion:slice: array slice range %lu+%lu exceeds arrayLength %lu — REFUSED",
+                  (unsigned long)start, (unsigned long)nz, (unsigned long)arr_len);
+            if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+            return;
+        }
+    }
+    /* Wave 18C W18C-NM3 (Item 273): full-plane CPU upload proof (level 0, origin (0,0,0), full root
+     * width x height, covering every layer). Single-layer 2D requires slice == 0; a 2DArray requires
+     * depth == arrayLength starting at slice 0. Partial uploads and 3D volumes stay fail-closed. */
+    const uint32_t root_layers = im->layers ? im->layers : 1u;
+    const int full_geom = (!vol && level == 0 && _baseLevel == 0u && _baseSlice == 0u &&
+                           region.origin.x == 0 && region.origin.y == 0 && region.origin.z == 0 &&
+                           (uint32_t)region.size.width == im->w && (uint32_t)region.size.height == im->h);
+    const int covered_all_layers = arr2d
+        ? (slice == 0 && region.origin.z == 0 && start == 0 && arr_len > 0 && nz == arr_len)
+        : (root_layers <= 1u && slice == 0);
+    const int full_plane = (full_geom && covered_all_layers) ? 1 : 0;
+    NSUInteger per = img;
+    if (!per) {
+        if (__builtin_mul_overflow(row, region.size.height, &per)) {
+            nvlog("replaceRegion:slice: bytesPerImage overflow — REFUSED");
+            if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+            return;
+        }
+    }
+    if (nz > 1 && per > NSUIntegerMax / nz) {
+        nvlog("replaceRegion:slice: bytesPerImage * depth overflow — REFUSED");
+        if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+        return;
+    }
+    int rc = 0;
+    for (NSUInteger zi = 0; zi < nz && !rc; zi++) {
+        const uint32_t layer = (uint32_t)(vol ? region.origin.z + zi
+                                              : (arr2d ? start + zi + _baseSlice : slice + _baseSlice));
+        rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row,
+                                                     (uint32_t)region.origin.x, (uint32_t)region.origin.y,
+                                                     (uint32_t)region.size.width, (uint32_t)region.size.height,
+                                                     (uint32_t)level + _baseLevel, layer);
+    }
     if (rc) {
         nvlog("replaceRegion:slice: upload FAILED");
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
     } else {
         [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level);
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 1);
-        else if (bytes && !vol) (void)nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, (uint32_t)slice + _baseSlice, region, bytes, row);
+        else if (bytes && !vol) {
+            int upload_ok = 1;
+            for (NSUInteger zi = 0; zi < nz; zi++) {
+                const MTLRegion slice_region = MTLRegionMake2D(region.origin.x, region.origin.y,
+                                                               region.size.width, region.size.height);
+                const uint32_t dst_slice = (uint32_t)((arr2d ? start + zi : slice) + _baseSlice);
+                /* Claim full_plane only on the final slice of a complete full-plane upload; if any slice
+                 * upload failed, the partial/failed result must not clear a sticky desync latch. */
+                const int slice_full = (full_plane && upload_ok && zi + 1u == nz) ? 1 : 0;
+                if (!nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, dst_slice,
+                                                       slice_region, (const uint8_t *)bytes + zi * per, row,
+                                                       slice_full))
+                    upload_ok = 0;
+            }
+        }
     }
 }
 // A view of a texture buffer is another texel-buffer view of the same bytes. Apple's GL asks for one whenever a buffer
@@ -3229,6 +3307,16 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
                 airFcSpecs = [NSData dataWithBytes:specs length:(size_t)nspecs * sizeof(nullarc_air_nir_fc_spec_t)];
                 airFcSpecStr = [NSString stringWithUTF8String:fcStr];
                 airFcHash = [NSData dataWithBytes:fcDigest length:sizeof fcDigest];
+                /* Wave 18C W18C-NM2 (Item 273): _airFcHash is otherwise unconsumed (the loader recomputes the
+                 * authoritative airc_spec_digest); surface its 8-byte prefix under NVMTL_RENDER_G2_LOG=1. */
+                if (airFcHash && nvmtl_g2_runtime_log_enabled()) {
+                    const uint8_t *hb = (const uint8_t *)airFcHash.bytes;
+                    char fline[160];
+                    (void)snprintf(fline, sizeof fline,
+                                   "nvmtl-g2: FC specs hash=%02x%02x%02x%02x%02x%02x%02x%02x n=%zu",
+                                   hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7], n);
+                    nvmtl_g2_runtime_log_line(fline);
+                }
             } else {
                 nvlog("newFunctionWithName:constantValues: \"%s\" Wave 10 AIR FC encode fallback to SPIR-V: %s",
                       name.UTF8String, fcErr[0] ? fcErr : "unsupported");
@@ -3978,9 +4066,13 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
                 const uint32_t pf = nvmtl_g2_plane_action_is_full_overwrite(g2ca.load_action, g2ca.store_action)
                     ? NVMTL_G2_PLANE_F_OVERWRITE : NVMTL_G2_PLANE_F_UNSAFE;
                 nvmtl_cb_g2_plane_note(e->_cb, g2ca.native_buf, pf);
+                /* Wave 18C W18C-NM3 (Item 273): color render-target attachment write. */
+                nvmtl_cb_g2_plane_mark_write((__bridge void *)e->_cb, g2ca.native_buf);
             }
-            if (g2ca.resolve_native_buf)
+            if (g2ca.resolve_native_buf) {
                 nvmtl_cb_g2_plane_note(e->_cb, g2ca.resolve_native_buf, NVMTL_G2_PLANE_F_UNSAFE);
+                nvmtl_cb_g2_plane_mark_write((__bridge void *)e->_cb, g2ca.resolve_native_buf);
+            }
             /* Wave 16 W16-NM3: fail closed on any non-zero attachment subresource (render-to-mip/slice/plane is
              * not modeled by G2 yet — never silently target mip 0 / slice 0). */
             if (!nvmtl_g2_attachment_subresource_supported((uint32_t)ca.level, (uint32_t)ca.slice,
@@ -4077,6 +4169,7 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
             const uint32_t zf = nvmtl_g2_plane_action_is_full_overwrite(da.load_action, da.store_action)
                 ? NVMTL_G2_PLANE_F_OVERWRITE : NVMTL_G2_PLANE_F_UNSAFE;
             nvmtl_cb_g2_plane_note(e->_cb, da.z_native_buf, zf);
+            nvmtl_cb_g2_plane_mark_write((__bridge void *)e->_cb, da.z_native_buf);
         }
         if (da.stencil_native_buf) {
             uint32_t sf = NVMTL_G2_PLANE_F_UNSAFE;
@@ -4084,6 +4177,7 @@ static void nvmtl_g2_runtime_capture_pass(NVMTLRenderCommandEncoder *e,
                 nvmtl_g2_plane_action_is_full_overwrite(da.stencil_load_action, da.stencil_store_action))
                 sf = NVMTL_G2_PLANE_F_OVERWRITE;
             nvmtl_cb_g2_plane_note(e->_cb, da.stencil_native_buf, sf);
+            nvmtl_cb_g2_plane_mark_write((__bridge void *)e->_cb, da.stencil_native_buf);
         }
         nvmtl_g2_runtime_capture_set_depth_attachment(cap, &da);
     }
@@ -4104,7 +4198,10 @@ static void nvmtl_g2_capture_bind_buffer(NVMTLCommandBuffer *cb,
 {
     if (!cap || !nb) return;
     /* A plane bound as a vertex/fragment buffer is read by the pass: never overwrite-recoverable. */
-    if (nb->_nativeBuf) nvmtl_cb_g2_plane_note(cb, nb->_nativeBuf, NVMTL_G2_PLANE_F_UNSAFE);
+    if (nb->_nativeBuf) {
+        nvmtl_cb_g2_plane_note(cb, nb->_nativeBuf, NVMTL_G2_PLANE_F_UNSAFE);
+        nvmtl_cb_g2_plane_mark_read((__bridge void *)cb, nb->_nativeBuf);
+    }
     const uint64_t va_b = nb->_nativeBuf ? (nvmtl_vk_native_buf_va(nb->_nativeBuf) + off) : 0ull;
     const uint64_t va_a = nvmtl_vk_buffer_address(&nb->_b) + off;
     if (is_fragment)
@@ -4846,6 +4943,9 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
     NVMTLTexture *rt = nt->_parent ? nt->_parent : nt;
+    /* Wave 18C W18C-NM3 (Item 273): a sampled vertex texture is a positive read of the G2 plane. */
+    if (rt->_g2NativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, rt->_g2NativeBuf);
+    if (rt->_backBuf && rt->_backBuf->_nativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, rt->_backBuf->_nativeBuf);
     const BOOL wsTexEligible = (i < NVMTL_WS_ENC_TEX_SLOTS) && !nt->_tbView &&
         !(nt->_stex && !_cb->_c.in_rp) && !rt->_hostCopy && !rt->_vramOn && !rt->_bufCopy &&
         (!rt->_surf || nvmtl_ss_epoch() == rt->_ssBindEpoch);
@@ -4979,6 +5079,18 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
     NVMTLTexture *rt = nt->_parent ? nt->_parent : nt;
+    /* Wave 18C W18C-NM3 (Item 273): classify the fragment texture binding for the RADV boundary.
+     * A storage/write image (ShaderWrite usage or a storage view) is a write; any other sampled
+     * texture is a positive read. mark_write always overrides mark_read in the per-CB classifier,
+     * and an unmarked plane defaults fail-closed to write. */
+    if (rt->_g2NativeBuf) {
+        if (nt->_stex || rt->_stex || (rt->_usage & MTLTextureUsageShaderWrite) != 0u)
+            nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, rt->_g2NativeBuf);
+        else
+            nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, rt->_g2NativeBuf);
+    }
+    if (rt->_backBuf && rt->_backBuf->_nativeBuf)
+        nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, rt->_backBuf->_nativeBuf);
     const BOOL wsTexEligible = (i < NVMTL_WS_ENC_TEX_SLOTS) && !nt->_tbView &&
         !(nt->_stex && !_cb->_c.in_rp) && !rt->_hostCopy && !rt->_vramOn && !rt->_bufCopy &&
         (!rt->_surf || nvmtl_ss_epoch() == rt->_ssBindEpoch);
@@ -5048,6 +5160,35 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     if (_g2Cap) {
         NVMTLTexture *fRoot = (nt && nt->_parent) ? nt->_parent : nt;
+        /* Wave 18C W18C-NM2 (Item 273): texture-view fail-closed guard. The G2 T# encoder can only
+         * describe the root slice 0 / mip 0 / root pixel format / root texture type. A view that selects
+         * a nonzero base slice or mip level, or changes pixel format/texture type, would silently sample
+         * the wrong subresource/format natively, so it is rejected (capture latched UNSUPPORTED_TEXTURE
+         * and the view is NOT admitted into _g2Cap). A same-layout identity view (baseSlice==0,
+         * baseLevel==0, view fmt/type == root fmt/type) remains safe. */
+        const uint32_t view_base_slice = nt ? nt->_baseSlice : 0u;
+        const uint32_t view_base_level = nt ? nt->_baseLevel : 0u;
+        const uint32_t view_fmt = (uint32_t)[nt pixelFormat];
+        const uint32_t root_fmt = (uint32_t)[fRoot pixelFormat];
+        const uint32_t view_type = (uint32_t)[nt textureType];
+        const uint32_t root_type = (uint32_t)[fRoot textureType];
+        const int view_rejected = (view_base_slice != 0u || view_base_level != 0u ||
+                                   view_fmt != root_fmt || view_type != root_type);
+        if (view_rejected) {
+            nvmtl_g2_runtime_capture_note_texture_shape(_g2Cap, (uint32_t)i, view_type,
+                                                        (uint32_t)[nt mipmapLevelCount],
+                                                        (uint32_t)[nt arrayLength],
+                                                        (uint32_t)[nt sampleCount], view_fmt);
+            nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);
+            if (nvmtl_g2_runtime_log_enabled()) {
+                char vline[256];
+                (void)snprintf(vline, sizeof vline,
+                               "nvmtl-g2: texture view rejected slot=%u baseSlice=%u baseLevel=%u viewFmt=%u rootFmt=%u viewType=%u rootType=%u",
+                               (unsigned)i, view_base_slice, view_base_level, view_fmt, root_fmt,
+                               view_type, root_type);
+                nvmtl_g2_runtime_log_line(vline);
+            }
+        } else {
         if (fRoot && fRoot->_surf && fRoot->_hostOn) {
             fRoot->_ssWantShare = YES;
             nvmtl_surface_ensure_shared(fRoot);
@@ -5093,6 +5234,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                                     fRoot->_g2NativeSize);
             /* Wave 17 W17-NM1: a sampled plane is never overwrite-recoverable. */
             nvmtl_cb_g2_plane_note(_cb, fRoot->_g2NativeBuf, NVMTL_G2_PLANE_F_UNSAFE);
+        }
         }
     }
 }
@@ -7137,6 +7279,7 @@ static int nvmtl_zprobe_on(void);
     }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:nb];
+    if (nb->_nativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, nb->_nativeBuf);
     if (!_bufAt) _bufAt = [NSMutableDictionary new];
     _bufAt[@(i)] = @[nb, @(off)];
     if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("compute setBuffer: bind FAILED");
@@ -7280,6 +7423,19 @@ static void nvmtl_zprobe_drain(void) {
         if (nt) _sassTextures[@(i)] = nt; else [_sassTextures removeObjectForKey:@(i)];
     }
     if (!nt) { nvlog("compute setTexture: nil at %lu", (unsigned long)i); return; }
+    {
+        /* Wave 18C W18C-NM3 (Item 273): classify compute texture bindings. A storage/write image
+         * (storage view, ShaderWrite usage or a compute-function write binding) is a write; any other
+         * sampled read is a positive read. */
+        NVMTLTexture *rt = nt->_parent ? nt->_parent : nt;
+        if (rt->_g2NativeBuf) {
+            const int g2_tex_write = (nt->_stex || rt->_stex ||
+                                      (rt->_usage & MTLTextureUsageShaderWrite) != 0u ||
+                                      nvmtl_function_writes_texture(_ps ? _ps->_function : nil, i)) ? 1 : 0;
+            if (g2_tex_write) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, rt->_g2NativeBuf);
+            else nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, rt->_g2NativeBuf);
+        }
+    }
     if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
     nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
     nvmtl_retain_resource(_cb, nt);
@@ -7890,6 +8046,9 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
+    /* Wave 18C W18C-NM3 (Item 273): blit copy reads src and writes dst. */
+    if (s->_nativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, s->_nativeBuf);
+    if (d->_nativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, d->_nativeBuf);
     if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &s->_b, so, &d->_b, dof, size)) nvlog("blit copyFromBuffer: FAILED");
     if (nvmtl_vk_native_blit_optin_process()) {
         nvmtl_drv_blit_rec *rec = nvmtl_blit_cb_rec(_cb);
@@ -7933,6 +8092,8 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     if (!b) { nvlog("blit fillBuffer: nil buffer"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
+    /* Wave 18C W18C-NM3 (Item 273): fillBuffer writes the destination buffer plane. */
+    if (b->_nativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, b->_nativeBuf);
     nvmtl_blit_fill_plan fplan;
     if (nvmtl_blit_plan_unaligned_fill((uint64_t)b->_b.size, (uint64_t)range.location, (uint64_t)range.length, &fplan) != 0) {
         nvlog("blit fillBuffer: out-of-bounds range (%lu, %lu) for size %zu",
@@ -8032,6 +8193,15 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
+    /* Wave 18C W18C-NM3 (Item 273): blit source is read; destination (and resolve) is written. */
+    {
+        NVMTLTexture *sr = s->_parent ? s->_parent : s;
+        NVMTLTexture *dr = d->_parent ? d->_parent : d;
+        if (sr->_g2NativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, sr->_g2NativeBuf);
+        if (sr->_g2StencilNativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, sr->_g2StencilNativeBuf);
+        if (dr->_g2NativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, dr->_g2NativeBuf);
+        if (dr->_g2StencilNativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, dr->_g2StencilNativeBuf);
+    }
     { int was = nvtrace_scope([d nvi]->w, [d nvi]->h);
       nvtrace("BLIT tex %ux%u surf %u (%lu,%lu %lux%lu) -> tex %ux%u surf %u (%lu,%lu)", [s nvi]->w, [s nvi]->h, nvmtl_surf_id(s), (unsigned long)so.x,
           (unsigned long)so.y, (unsigned long)size.width, (unsigned long)size.height, [d nvi]->w, [d nvi]->h, nvmtl_surf_id(d), (unsigned long)dof.x, (unsigned long)dof.y);
@@ -8139,6 +8309,10 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     if (!t) { nvlog("generateMipmapsForTexture: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
+    /* Wave 18C W18C-NM3 (Item 273): mipmap generation writes the destination texture plane. */
+    { NVMTLTexture *tr = t->_parent ? t->_parent : t;
+      if (tr->_g2NativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, tr->_g2NativeBuf);
+      if (tr->_g2StencilNativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, tr->_g2StencilNativeBuf); }
     { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
     (t->_parent ?: t)->_mipsWritten = YES;
     nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty(_cb, t);
@@ -8229,6 +8403,11 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
     [_cb->_resources addObject:t];
+    /* Wave 18C W18C-NM3 (Item 273): buffer->texture upload writes the destination texture plane. */
+    { NVMTLTexture *tr = t->_parent ? t->_parent : t;
+      if (tr->_g2NativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, tr->_g2NativeBuf);
+      if (tr->_g2StencilNativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, tr->_g2StencilNativeBuf); }
+    if (b->_nativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, b->_nativeBuf);
     { nvk_image *ti = [t nvi]; uint32_t tl = (uint32_t)nvmtl_texture_slice_count(t), tm = (uint32_t)t.mipmapLevelCount; BOOL vol = ti->mtl_type == 7;
       if (ds >= tl || dl >= tm || (vol ? (dof.z + size.depth > MAX((NSUInteger)1, t.depth >> dl)) : (size.depth != 1 || dof.z))) {
           nvlog("blit copyFromBuffer:toTexture: slice %lu/%u level %lu/%u depth %lu@z%lu — outside this texture", (unsigned long)ds, tl, (unsigned long)dl, tm, (unsigned long)size.depth, (unsigned long)dof.z); return; } }
@@ -8336,6 +8515,11 @@ destinationBytesPerImage:(NSUInteger)img {
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
     [_cb->_resources addObject:b];
+    /* Wave 18C W18C-NM3 (Item 273): texture->buffer readback reads the source texture plane and writes dst. */
+    { NVMTLTexture *tr = t->_parent ? t->_parent : t;
+      if (tr->_g2NativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, tr->_g2NativeBuf);
+      if (tr->_g2StencilNativeBuf) nvmtl_cb_g2_plane_mark_read((__bridge void *)_cb, tr->_g2StencilNativeBuf); }
+    if (b->_nativeBuf) nvmtl_cb_g2_plane_mark_write((__bridge void *)_cb, b->_nativeBuf);
     { nvk_image *ti = [t nvi]; uint32_t tl = (uint32_t)nvmtl_texture_slice_count(t), tm = (uint32_t)t.mipmapLevelCount; BOOL vol = ti->mtl_type == 7;
       if (ss >= tl || sl >= tm || (vol ? (so.z + size.depth > MAX((NSUInteger)1, t.depth >> sl)) : (size.depth != 1 || so.z))) {
           nvlog("blit copyFromTexture:toBuffer: slice %lu/%u level %lu/%u depth %lu@z%lu — outside this texture", (unsigned long)ss, tl, (unsigned long)sl, tm, (unsigned long)size.depth, (unsigned long)so.z); return; } }

@@ -383,6 +383,38 @@ static void test_auto_demotion_latch(void)
     CHECK(r.native_fallback_forced == true);
 }
 
+/* Wave 18C W18C-NM3 (Item 273): a clean-started native attempt that fails before submitting
+ * (gpu_wrote=0) restores BOTH_CLEAN, and a read-only RADV pass on a clean plane does not latch desync. */
+static void test_wave18c_clean_failure_and_readonly_radv(void)
+{
+    nvmtl_buf_coh c;
+    int fail_closed = 0;
+
+    nvmtl_coh_init(&c);
+    CHECK(nvmtl_g2_coh_native_acquire(&c, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(c.state == NVMTL_COH_NATIVE && c.in_flight_native_refs == 1u);
+    CHECK(nvmtl_coh_native_release(&c, 0) == 0);
+    CHECK(c.state == NVMTL_COH_BOTH_CLEAN && c.in_flight_native_refs == 0u);
+
+    CHECK(nvmtl_g2_coh_radv_before(&c, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(fail_closed == 0 && c.state == NVMTL_COH_BOTH_CLEAN);
+    CHECK(nvmtl_g2_coh_radv_after(&c, 0, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(fail_closed == 0 && c.state == NVMTL_COH_BOTH_CLEAN && c.in_flight_radv_refs == 0u);
+
+    CHECK(nvmtl_g2_coh_native_acquire(&c, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(nvmtl_coh_native_release(&c, 0) == 0);
+    CHECK(c.state == NVMTL_COH_BOTH_CLEAN);
+
+    /* Native write then read-only RADV without an alias still fails closed (A is stale). */
+    CHECK(nvmtl_g2_coh_native_acquire(&c, 0, &fail_closed) == NVMTL_G2_COH_OK);
+    CHECK(nvmtl_coh_native_release(&c, 1) == 0);
+    CHECK(c.state == NVMTL_COH_NATIVE);
+    CHECK(nvmtl_g2_coh_radv_before(&c, 0, &fail_closed) == NVMTL_G2_COH_FAIL_CLOSED);
+    CHECK(fail_closed == 1 && nvmtl_g2_coh_native_usable(&c, fail_closed) == 0);
+    (void)nvmtl_g2_coh_radv_after(&c, 0, 0, &fail_closed);
+    CHECK(fail_closed == 1);
+}
+
 int main(void)
 {
     test_native_to_radv_with_alias();
@@ -395,6 +427,7 @@ int main(void)
     test_realapp_mixed_sequence();
     test_overwrite_aware_recovery();
     test_auto_demotion_latch();
+    test_wave18c_clean_failure_and_readonly_radv();
     printf("test_wave16_nm3_coherency: %d passed, %d failed (assertions=%d)\n",
            g_checks - g_failures, g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;

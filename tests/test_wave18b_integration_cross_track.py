@@ -67,6 +67,8 @@ class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
         self.assertIn("#define NVMTL_G2_DRAW_HAS_PS_DESC_TABLE 1", g2h)
         self.assertIn("#define NVMTL_MP_HAS_LAST_FAIL_MASK 1", mph)
         self.assertIn("uint64_t nvmtl_mp_last_fail_mask(void);", mph)
+        self.assertIn("#define NVMTL_MP_HAS_NOTE_SKIP_REASON 1", mph)
+        self.assertIn("void nvmtl_mp_note_skip_reason(const char *reason);", mph)
         # g2_runtime.h must include g2.h so the runtime's #ifdef evaluates TRUE.
         self.assertIn('#include "nvmtl_native_render_g2.h"', rth)
         self.assertLess(rth.index('#include "nvmtl_native_render_g2.h"'),
@@ -146,12 +148,49 @@ class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
         self.assertIn('strcmp(v, "1") == 0', mpc)
         self.assertIn('fprintf(stderr, "nvmtl-g2: mp-refuse mp_mask=0x%llx pass=%u reason=%s\\n",', mpc)
 
+    def test_wave18c_cross_track_seams(self) -> None:
+        mph = read(MP_H)
+        mpc = read(MP_C)
+        sdh = "src/nmplugin/nvmtl_native_render_shadow_diff.h"
+        sdc = "src/nmplugin/nvmtl_native_render_shadow_diff.c"
+        vkc = "src/nmplugin/nvmtl_vk.c"
+        # Multipass SPI_BARYC_CNTL 1x whitelist + optional NM1 header via __has_include fallback.
+        self.assertIn('#if __has_include("nvmtl_gfx11_spi_baryc.h")', mpc)
+        self.assertIn("nvmtl_gfx11_spi_baryc_valid_1x_raw", mpc)
+        self.assertIn("SPI_BARYC_CNTL=0x%08x not in {0x00000000, 0x00020000} (GFX11 1x invariant)", mpc)
+        # Non-encode skip reason: header marker + implementation leaves mask/histograms untouched.
+        self.assertIn("#define NVMTL_MP_HAS_NOTE_SKIP_REASON 1", mph)
+        note = mpc[mpc.index("void nvmtl_mp_note_skip_reason(const char *reason)"):]
+        note = note[:note.index("\n}\n") + 3]
+        self.assertIn("mp_tls_err =", note)
+        self.assertIn("mp_tls_fail_mask = 0ull;", note)
+        self.assertNotIn("mp_record_fallback_bits", note)
+        # Shadow-diff static skip-reason helper + multipass shadow_diff_start wiring on every skip path.
+        self.assertIn("nvmtl_g1_shadow_diff_skip_reason_str", read(sdh))
+        sdc_txt = read(sdc)
+        self.assertIn("nvmtl_g1_shadow_diff_skip_reason_str", sdc_txt)
+        self.assertIn("NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED", sdc_txt)
+        vk = read(vkc)
+        self.assertIn("nvmtl_vk_mp_shadow_diff_skip", vk)
+        self.assertIn("nvmtl_mp_note_skip_reason(nvmtl_g1_shadow_diff_skip_reason_str(", vk)
+        start = vk[vk.index("nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_multipass_shadow_diff_start("):]
+        start = start[:start.index("\n}\n") + 3]
+        for reason in (
+            "NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED",
+            "NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM",
+            "NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT",
+            "NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL",
+        ):
+            self.assertIn(reason, start, f"multipass shadow-diff start missing skip reason {reason}")
+
     def test_fc_gate_parity_and_frozen_invariants(self) -> None:
         g1 = read(G1_RT_C)
         loader = read(LOADER_C)
         self.assertIn("return nvmtl_air_nir_fc_selected(phase15_env, fc_env);", g1)
         self.assertIn("int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)", loader)
-        self.assertIn("return phase15_opt_selected(phase15_env, fc_env);", loader)
+        # Wave 18C (Item 273): FC graduated default-ON with the exact FC=0 kill-switch.
+        self.assertIn("if (fc_env[0] == '0' && fc_env[1] == '\\0')", loader)
+        self.assertIn("if (fc_env[0] == '1' && fc_env[1] == '\\0')", loader)
         self.assertIn("if (granular_env[0] == '1' && granular_env[1] == '\\0')", loader)
         self.assertIn("if (granular_env[0] == '0' && granular_env[1] == '\\0')", loader)
         self.assertIn("return (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\\0') ? 1 : 0;",
@@ -217,9 +256,11 @@ class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
         for tok in (
             "NVMTL_G2_DRAW_HAS_PS_DESC_TABLE == 1",
             "NVMTL_MP_HAS_LAST_FAIL_MASK == 1",
+            "NVMTL_MP_HAS_NOTE_SKIP_REASON == 1",
             "test_direct_g2_pipeline_switch_and_per_draw_tables",
             "test_runtime_and_multipass_end_to_end",
             "test_multipass_refusal_log_and_fail_mask",
+            "test_wave18c_multipass_center_and_skip_reason",
             "test_fc_gate_parity",
             "ct_make_pass1",
             "ct_make_pass2",

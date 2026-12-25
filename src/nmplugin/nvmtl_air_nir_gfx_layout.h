@@ -33,7 +33,9 @@
  *     0, else OVERSUB_EN | NUM_PC_LINES(255)). A VS with textures carries the Set-0 descriptor table followed
  *     by the attribute ring/vertex-input table/base_instance slots (PS layout unchanged).
  *   - PS invariants: SPI_PS_INPUT_ENA/ADDR must satisfy Mesa's GFX11 validity rule, SPI_PS_IN_CONTROL must set
- *     PS_W32_EN, SPI_SHADER_COL_FORMAT and CB_SHADER_MASK must be non-zero, SPI_BARYC_CNTL must be 0x00020000,
+ *     PS_W32_EN, SPI_SHADER_COL_FORMAT and CB_SHADER_MASK must be non-zero, SPI_BARYC_CNTL must satisfy the
+ *     shared GFX11 1x whitelist in nvmtl_gfx11_spi_baryc.h (0x00020000 SAMPLE always; 0x00000000 CENTER only
+ *     when POS_x/y/z/w_FLOAT_ENA (0x00000F00) is enabled for interpolated inputs; all other bits fail closed),
  *     DB_SHADER_CONTROL must select EARLY_Z_THEN_LATE_Z and set KILL_ENABLE iff has_discard.
  *   - The split PWS + 64-bit EOP fence invariant is a PM4 stream property and is checked by
  *     nvmtl_air_nir_gfx_layout_check_split_pws_fence().
@@ -45,6 +47,7 @@
 #include <stdint.h>
 
 #include "nvmtl_air_nir_abi.h"
+#include "nvmtl_gfx11_spi_baryc.h"
 
 #ifdef __cplusplus
 extern "C" {

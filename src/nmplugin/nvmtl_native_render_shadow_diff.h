@@ -187,6 +187,10 @@ size_t nvmtl_g1_shadow_diff_format_result(const nvmtl_g1_shadow_diff_result *res
 void nvmtl_g1_shadow_diff_record_skip(nvmtl_g1_shadow_diff_skip_reason reason);
 const char *nvmtl_g1_shadow_diff_skip_reason_name(nvmtl_g1_shadow_diff_skip_reason reason);
 
+/* Wave 18C (Item 273): static human-readable skip reason naming the exact skip enum, for the
+ * NVMTL_RENDER_G2_LOG=1 nvmtl-g2: mp-refuse reason= field. Always returns a non-empty static literal. */
+const char *nvmtl_g1_shadow_diff_skip_reason_str(uint32_t skip_code);
+
 /* ---- Live G1/G2 Commit-Path Shadow-Diff Coordinator (Wave 7A / P10-3a) ------------------------------------------ */
 
 typedef void (*nvmtl_g1_shadow_diff_log_sink_fn)(const char *line, void *user);
