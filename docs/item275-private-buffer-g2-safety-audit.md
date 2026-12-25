@@ -9,9 +9,10 @@
 - **Frozen policy (checked by `tests/test_item275_private_buffer_g2_contract.py`):**
   `NVMTL_AIR_COMPILER_GFX_TEX_EXT` stays exact-`"1"` default-OFF; 4x MSAA stays fail-closed
   (`0x400`/`0x800`); `kKextBuild` stays `36`; the Wave32 compute interlock
-  (`NVMTL_COMPUTE_WAVE_SIZE=32`, `RADV_PERFTEST` Wave32 token, exact-process `NVMTL_ALLOW_NN`) is untouched;
-  the zero-copy and hardware-cursor live configuration (`debug.phxfb_zerocopy`, `debug.phxfb_zc_async`,
-  `debug.phxfb_hwcursor`) is untouched.
+  (`NVMTL_COMPUTE_WAVE_SIZE=32`, `RADV_PERFTEST` Wave32 token, exact-process `NVMTL_ALLOW_NN`) is untouched.
+  This offline change adds no live sysctl, kill-switch, driver or GPU-probe writes for the zero-copy and
+  hardware-cursor configuration (`debug.phxfb_zerocopy`, `debug.phxfb_zc_async`, `debug.phxfb_hwcursor`);
+  current live values are outside this offline task and are **not claimed unchanged**.
 
 ## 1. Evidence reviewed
 
@@ -299,7 +300,8 @@ capture:  {stage, slot, va_b, va_a, native_buf, size, offset, is_private, privat
   no raw GPU VA is logged. The existing non-private refusal substrings are preserved.
 - **I13 Frozen policy.** 4x MSAA (any sample count > 1) remains fail-closed `0x400`/`0x800` even with
   G2-PB1A on; `NVMTL_AIR_COMPILER_GFX_TEX_EXT` exact-1 default-off; `kKextBuild=36`; Wave32 interlock;
-  zero-copy and hardware-cursor live config untouched; pure userland bundle only.
+  this offline change performs no live zero-copy/hardware-cursor configuration writes (current live
+  values are not claimed unchanged); pure userland bundle only.
 
 ### 5.4 Coherency state machine (implemented)
 
@@ -360,8 +362,11 @@ and the Python model in `tests/test_item275_private_buffer_g2_contract.py` both 
 
 ### 5.7 Deliberately not implemented / remaining limits
 
-- No live hardware probe, no SceneKit native run, no driver bundle build/sign/install, no live config
-  change. Live acceptance is still blocked pending the section 6 probe plan.
+- No live hardware probe, no SceneKit native run, no driver bundle build/sign/install, no live sysctl,
+  kill-switch, driver or GPU-probe operation. Current live state is outside this offline task and is
+  not claimed unchanged (the coordinator separately reported a 13:07:09 watchdog hang and WindowServer
+  crash with current `phxfb_zc_async=0`). Live acceptance is still blocked pending the section 6 probe
+  plan.
 - Unused declared buffer slots (`air.arg_unused`) and PR #244's Managed mirror are not on this base;
   I4 remains future work.
 - 16-byte AIR alignment / declared-argument-span hardening (I6) and `ALIAS_SHADOW`/`ALIAS_TRUE` are not
