@@ -140,16 +140,18 @@ CLI contract:
 ./metal_native_render_g2_probe --live
 
 # Gated live run (owner-approved hardware only; NEVER run during offline tasks / CI)
+# --timeout-ms bounds each command-buffer completion wait (1..10000, default 2000);
+# a timeout fails closed with exit 5 and skips remaining scenes/readbacks.
 NVMTL_RENDER_BACKEND=native \
 NVMTL_RENDER_ALLOW_PROC=metal_native_render_g2_probe \
 NVMTL_RENDER_G2=1 \
 NVMTL_AIR_GRAPHICS_COMPILER=nir \
-./metal_native_render_g2_probe --live --i-understand-live-gpu
+./metal_native_render_g2_probe --live --i-understand-live-gpu --timeout-ms 2000
 ```
 
 Run the same probe without any `NVMTL_RENDER_*` variables for the RADV control comparison. Under the opt-in set, `vbo_triangle` and `indexed_quad_u16/u32` are expected to hit the native G2 path, while `depth_d32f_overlap`, `stencil_mrt` (combined D32F_S8 + clear load actions), and `failclosed_d16_depth` (unsupported depth format) fail closed to RADV and still verify pixel-exact. `--dry-run` prints `MODE=dry-run gpu_calls=0 state=skipped`, the active `NVMTL_RENDER_BACKEND`, `NVMTL_RENDER_ALLOW_PROC`, `NVMTL_NO_NATIVE_RENDER`, `NVMTL_RENDER_G2`, `NVMTL_RENDER_G2_ENABLE`, `NVMTL_AIR_GRAPHICS_COMPILER`, `render_mode=control|optin`, and the per-scene plan lines.
 
-Exit codes: `0` pass/help/dry-run/self-test/validate-source, `1` pixel mismatch, `2` usage error, `3` `--live` refused without `--i-understand-live-gpu`, `4` Metal setup/runtime failure.
+Exit codes: `0` pass/help/dry-run/self-test/validate-source, `1` pixel mismatch, `2` usage error, `3` `--live` refused without `--i-understand-live-gpu`, `4` Metal setup/runtime failure, `5` `--live` command-buffer completion timeout (fail-closed termination; see `docs/item297-g2-probe-timeout.md`).
 
 ---
 

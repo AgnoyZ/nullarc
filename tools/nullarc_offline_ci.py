@@ -902,6 +902,18 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item297-g2-probe-timeout",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item297-g2-probe-timeout"),
+            description=(
+                "Item 297: native-render G2 Metal probe bounded --timeout-ms command-buffer wait "
+                "(default 2000 ms, range 1..10000, fail-closed exit 5 abort, no waitUntilCompleted), "
+                "CPU-only bounded-wait self-tests, unchanged offline/refusal/gate defaults; strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

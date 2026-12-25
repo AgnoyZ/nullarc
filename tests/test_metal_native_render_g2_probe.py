@@ -235,6 +235,25 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         ):
             self.assertIn(token, src)
 
+        # Item 297: live command-buffer completion waits are bounded and fail-closed.
+        for token in (
+            "#include <dispatch/dispatch.h>",
+            "PROBE_DEFAULT_WAIT_TIMEOUT_MS 2000u",
+            "PROBE_MAX_WAIT_TIMEOUT_MS     10000u",
+            "PROBE_EXIT_TIMEOUT            5",
+            "--timeout-ms",
+            "probe_parse_timeout_ms",
+            "probe_wait_semaphore_bounded",
+            "addCompletedHandler:",
+            "dispatch_semaphore_wait(sem, deadline)",
+            "error=command_buffer_timeout",
+            "state=timeout",
+            "remaining_scenes_skipped=1",
+            "g_probe_timed_out",
+        ):
+            self.assertIn(token, src)
+        self.assertNotIn("waitUntilCompleted", src)
+
         # Live device creation only inside live_main(), reached after the explicit ack gate.
         device_expr = "id<MTLDevice> device = MTLCreateSystemDefaultDevice();"
         self.assertEqual(src.count(device_expr), 1)
@@ -344,6 +363,7 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
             (["--help"], ["--dry-run", "--self-test", "--validate-source", "--live",
                           "--i-understand-live-gpu", "--help"]),
             (["--dry-run"], ["MODE=dry-run", "gpu_calls=0", "state=skipped",
+                             "plan: timeout_ms=2000 timeout_max_ms=10000 timeout_fail_closed=1",
                              "scene=vbo_triangle", "scene=indexed_quad", "variant=u16",
                              "variant=u32", "scene=depth_d32f_overlap", "scene=stencil_mrt",
                              "scene=failclosed_d16_depth", "format=RGBA8Unorm",
@@ -405,6 +425,70 @@ class MetalNativeRenderG2ProbeTests(unittest.TestCase):
         self.assertIsNotNone(self_ok)
         self.assertEqual(self_ok.group(1), self_ok.group(2))
         self.assertGreater(int(self_ok.group(1)), 16)
+
+    def test_timeout_option_bounds_and_fail_closed_usage(self):
+        def run(args):
+            return subprocess.run(
+                [str(self.binary)] + args,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=clean_env(),
+            )
+
+        # Default bound is reported by dry-run (2000 ms; max 10000 ms; fail-closed).
+        r = run(["--dry-run"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertIn("plan: timeout_ms=2000 timeout_max_ms=10000 timeout_fail_closed=1", r.stdout)
+        self.assertNotIn("MODE=live", r.stdout)
+
+        # Valid values accepted in both space and '=' form across offline modes.
+        for args, token in (
+            (["--dry-run", "--timeout-ms", "1"], "plan: timeout_ms=1 "),
+            (["--dry-run", "--timeout-ms", "10000"], "plan: timeout_ms=10000 "),
+            (["--dry-run", "--timeout-ms=500"], "plan: timeout_ms=500 "),
+            (["--self-test", "--timeout-ms", "1500"], "MODE=self-test"),
+            (["--validate-source", "--timeout-ms", "1500"], "MODE=validate-source"),
+        ):
+            r = run(args)
+            self.assertEqual(r.returncode, 0, f"args={args} out={r.stdout} err={r.stderr}")
+            self.assertEqual(r.stderr, "", f"args={args}")
+            self.assertIn(token, r.stdout)
+            self.assertIn("gpu_calls=0", r.stdout)
+            self.assertNotIn("MODE=live", r.stdout)
+
+        # Invalid values fail closed with exit 2 before any Metal entry point.
+        bad_values = ("0", "10001", "-1", "+1", "1x", " 1", "", "1.5",
+                      "999999999999999999999999")
+        for bad in bad_values:
+            for args in (["--dry-run", "--timeout-ms", bad],
+                         [f"--dry-run", f"--timeout-ms={bad}"]):
+                r = run(args)
+                self.assertEqual(r.returncode, 2, f"args={args} out={r.stdout} err={r.stderr}")
+                self.assertIn("--timeout-ms must be an integer in 1..10000", r.stderr)
+                self.assertNotIn("MODE=live", r.stdout)
+                self.assertNotIn("MODE=dry-run", r.stdout)
+
+        for args in (["--dry-run", "--timeout-ms"],
+                     ["--dry-run", "--timeout-ms="],
+                     ["--dry-run", "--timeout-ms", "--self-test"]):
+            r = run(args)
+            self.assertEqual(r.returncode, 2, f"args={args} out={r.stdout} err={r.stderr}")
+            self.assertIn("--timeout-ms", r.stderr)
+            self.assertNotIn("MODE=dry-run", r.stdout)
+
+        # A valid timeout does not weaken the live acknowledgement gate.
+        r = run(["--live", "--timeout-ms", "500"])
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("gpu_calls=0", r.stdout)
+        self.assertIn("state=refused", r.stdout)
+
+        # An invalid timeout with --live is a usage error before Metal (no ack supplied).
+        r = run(["--live", "--timeout-ms", "0"])
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--timeout-ms", r.stderr)
+        self.assertNotIn("MODE=live", r.stdout)
 
     def test_dry_run_env_modes(self):
         dry_control = subprocess.run(
