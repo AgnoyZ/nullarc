@@ -889,6 +889,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item296-next-scenekit-blocker",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item296-next-scenekit-blocker"),
+            description=(
+                "Item 296: post-Item-295 SceneKit 1x blocker audit — SceneKit commonprofile-shaped VS/PS/IBO "
+                "diagnostic rows complete in the CPU model, synthetic probe 1B-1E gap documented, staged "
+                "capture-only plan, frozen gates/4x MSAA/kKextBuild=36; C model tests in render-native-g2; "
+                "strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
