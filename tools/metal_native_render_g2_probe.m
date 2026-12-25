@@ -37,6 +37,9 @@
  *   --live requires --i-understand-live-gpu or exits 3 with gpu_calls=0.
  *   --scene <name[,name...]> / --skip-scene <name[,...]> (repeatable) isolate individual scenes
  *   for --live and --dry-run; unknown or empty scene names exit 2 without touching Metal.
+ *   --timeout-ms <1..10000> bounds every --live command-buffer completion wait (default 2000 ms);
+ *   a wait timeout prints `error=command_buffer_timeout`, skips all remaining scenes/readbacks, and
+ *   terminates the probe fail-closed with exit code 5.
  *
  * Expected native opt-in environment (all required for G2):
  *   NVMTL_RENDER_BACKEND=native
@@ -50,7 +53,8 @@
  * Unset / radv environments behave as the RADV control path.
  *
  * Exit codes: 0 pass (or offline mode); 1 pixel/self-test failure; 2 usage error;
- *             3 --live refused without --i-understand-live-gpu; 4 Metal setup/runtime failure.
+ *             3 --live refused without --i-understand-live-gpu; 4 Metal setup/runtime failure;
+ *             5 --live command-buffer completion timeout (fail-closed termination).
  *
  * Build:
  *   xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework Foundation \
@@ -61,6 +65,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
 
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -73,6 +78,9 @@
 #define PROBE_BPP        4u
 #define PROBE_ROW_PITCH  (PROBE_DIM * PROBE_BPP)          /* 256-byte aligned linear row pitch */
 #define PROBE_BUF_BYTES  (PROBE_ROW_PITCH * PROBE_DIM)    /* 16384 bytes per 64x64 image */
+#define PROBE_DEFAULT_WAIT_TIMEOUT_MS 2000u
+#define PROBE_MAX_WAIT_TIMEOUT_MS     10000u
+#define PROBE_EXIT_TIMEOUT            5
 
 static const char *const kVertexShader  = "g2_vbo_vs";
 static const char *const kSolidShader   = "g2_solid_fs";
@@ -398,6 +406,24 @@ static int probe_air_nir_selected(const char *v)
     return (v && strcmp(v, "1") == 0) ? 1 : 0;
 }
 
+/* Strict decimal parser for --timeout-ms: 1..PROBE_MAX_WAIT_TIMEOUT_MS, no sign/space suffix. */
+static int probe_parse_timeout_ms(const char *s, uint32_t *out)
+{
+    if (!s || !s[0]) return 0;
+    uint32_t v = 0u;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10u + (uint32_t)(*p - '0');
+        if (v > PROBE_MAX_WAIT_TIMEOUT_MS) return 0;
+    }
+    if (v < 1u) return 0;
+    if (out) *out = v;
+    return 1;
+}
+
+static uint32_t g_probe_timeout_ms = PROBE_DEFAULT_WAIT_TIMEOUT_MS;
+static int g_probe_timed_out = 0;
+
 static void print_usage(const char *prog)
 {
     printf("usage: %s --dry-run | --self-test | --validate-source | "
@@ -413,6 +439,8 @@ static void print_usage(const char *prog)
     }
     printf("\n");
     printf("  --skip-scene <name[,...]>  skip the named scene(s); repeatable; applied after --scene\n");
+    printf("  --timeout-ms <ms>          per-command-buffer --live completion bound, 1..%u (default %u)\n",
+           PROBE_MAX_WAIT_TIMEOUT_MS, PROBE_DEFAULT_WAIT_TIMEOUT_MS);
     printf("  --help                     show this help\n");
 }
 
@@ -444,6 +472,8 @@ static void print_dry_run(const probe_scene_filter *filter)
 {
     printf("metal_native_render_g2_probe: MODE=dry-run gpu_calls=0 state=skipped\n");
     print_env_summary();
+    printf("plan: timeout_ms=%u timeout_max_ms=%u timeout_fail_closed=1\n",
+           g_probe_timeout_ms, PROBE_MAX_WAIT_TIMEOUT_MS);
     PROBE_PLAN_IF(kSceneVboTriangle,
         "plan: scene=%s shader_vs=%s shader_fs=%s index=none format=RGBA8Unorm target=%ux%u "
         "pixels=%u depth=none stencil=none mrt=1 expected=rgba_64_128_191_255 exact_required=1\n",
@@ -891,11 +921,44 @@ static int verify_iosurface(IOSurfaceRef surf, int kind, const char *name, doubl
     return pass ? 0 : 1;
 }
 
+/* 1 when the semaphore is signaled before the bound, 0 on timeout/invalid bound (fail-closed). */
+static int probe_wait_semaphore_bounded(dispatch_semaphore_t sem, uint32_t timeout_ms)
+{
+    if (!sem || timeout_ms < 1u || timeout_ms > PROBE_MAX_WAIT_TIMEOUT_MS) return 0;
+    const dispatch_time_t deadline =
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC);
+    return dispatch_semaphore_wait(sem, deadline) == 0 ? 1 : 0;
+}
+
 static int commit_and_wait(id<MTLCommandBuffer> cb, const char *name, double *out_elapsed)
 {
+    if (!cb) {
+        printf("scene %s: FAIL error=no_command_buffer gpu_calls=0\n", name);
+        return 4;
+    }
+    if (g_probe_timed_out) return PROBE_EXIT_TIMEOUT;
     const double t0 = now_ms();
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    if (!sem) {
+        printf("scene %s: FAIL error=no_wait_semaphore elapsed_ms=%.3f gpu_calls=0\n",
+               name, now_ms() - t0);
+        return 4;
+    }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        dispatch_semaphore_signal(sem);
+    }];
     [cb commit];
-    [cb waitUntilCompleted];
+    if (!probe_wait_semaphore_bounded(sem, g_probe_timeout_ms)) {
+        const double elapsed = now_ms() - t0;
+        g_probe_timed_out = 1;
+        if (out_elapsed) *out_elapsed = elapsed;
+        printf("scene %s: FAIL error=command_buffer_timeout timeout_ms=%u elapsed_ms=%.3f "
+               "gpu_calls=1 state=timeout\n",
+               name, g_probe_timeout_ms, elapsed);
+        fflush(stdout);
+        return PROBE_EXIT_TIMEOUT;
+    }
     const double elapsed = now_ms() - t0;
     if (out_elapsed) *out_elapsed = elapsed;
     if (cb.status != MTLCommandBufferStatusCompleted) {
@@ -1802,6 +1865,50 @@ static int run_self_test(void)
         probe_air_nir_selected("10") == 0 && probe_air_nir_selected(NULL) == 0)
         passed++;
 
+    /* Item 297: --timeout-ms strict bounds and bounded semaphore wait (CPU only, no Metal). */
+    {
+        uint32_t v = 0u;
+        const int valid_ok =
+            probe_parse_timeout_ms("1", &v) == 1 && v == 1u &&
+            probe_parse_timeout_ms("2000", &v) == 1 && v == 2000u &&
+            probe_parse_timeout_ms("10000", &v) == 1 && v == 10000u;
+        const int invalid_ok =
+            probe_parse_timeout_ms("0", &v) == 0 &&
+            probe_parse_timeout_ms("10001", &v) == 0 &&
+            probe_parse_timeout_ms("-1", &v) == 0 &&
+            probe_parse_timeout_ms("+1", &v) == 0 &&
+            probe_parse_timeout_ms("1x", &v) == 0 &&
+            probe_parse_timeout_ms(" 1", &v) == 0 &&
+            probe_parse_timeout_ms("", &v) == 0 &&
+            probe_parse_timeout_ms(NULL, &v) == 0 &&
+            probe_parse_timeout_ms("999999999999999999999999", &v) == 0;
+        checks++;
+        if (valid_ok && invalid_ok && PROBE_DEFAULT_WAIT_TIMEOUT_MS == 2000u &&
+            PROBE_MAX_WAIT_TIMEOUT_MS == 10000u && PROBE_EXIT_TIMEOUT == 5)
+            passed++;
+
+        dispatch_semaphore_t sem_to = dispatch_semaphore_create(0);
+        const double t0 = now_ms();
+        const int timed_out = (sem_to != NULL) ? probe_wait_semaphore_bounded(sem_to, 1u) : 1;
+        const double wait_ms = now_ms() - t0;
+        checks++;
+        if (sem_to != NULL && timed_out == 0 && wait_ms >= 0.0 && wait_ms < 5000.0) passed++;
+
+        dispatch_semaphore_t sem_ok = dispatch_semaphore_create(0);
+        const int signaled = (sem_ok != NULL) ? dispatch_semaphore_signal(sem_ok) : -1;
+        checks++;
+        if (sem_ok != NULL && signaled == 0 && probe_wait_semaphore_bounded(sem_ok, 100u) == 1)
+            passed++;
+
+        dispatch_semaphore_t sem_bad = dispatch_semaphore_create(0);
+        checks++;
+        if (sem_bad != NULL &&
+            probe_wait_semaphore_bounded(sem_bad, 0u) == 0 &&
+            probe_wait_semaphore_bounded(sem_bad, PROBE_MAX_WAIT_TIMEOUT_MS + 1u) == 0 &&
+            probe_wait_semaphore_bounded(NULL, 1u) == 0)
+            passed++;
+    }
+
     /* Wave 14C: --scene / --skip-scene filter metadata and selection semantics. */
     {
         uint32_t sum_checks = 0u, sum_gpu = 0u;
@@ -2195,7 +2302,8 @@ static int run_scene_r8_rg8_mask_sample(id<MTLCommandQueue> queue,
     [enc setVertexBuffer:vb offset:0 attributeStride:sizeof(G2Vertex) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     [enc endEncoding];
-    if (commit_and_wait(cb1, kSceneR8Rg8, &elapsed) != 0) return 4;
+    const int crc1 = commit_and_wait(cb1, kSceneR8Rg8, &elapsed);
+    if (crc1 != 0) return crc1;
     /* CB2/CB3: sample R8 then RG8 masks through the G2 SRV path into RGBA8. */
     for (int which = 0; which < 2; which++) {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -2214,7 +2322,8 @@ static int run_scene_r8_rg8_mask_sample(id<MTLCommandQueue> queue,
         [e2 setFragmentSamplerState:sampler atIndex:0];
         [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         [e2 endEncoding];
-        if (commit_and_wait(cb, kSceneR8Rg8, &elapsed) != 0) return 4;
+        const int crc = commit_and_wait(cb, kSceneR8Rg8, &elapsed);
+        if (crc != 0) return crc;
     }
     uint8_t *r8p = (uint8_t *)calloc(1u, PROBE_BUF_BYTES);
     uint8_t *rg8p = (uint8_t *)calloc(1u, PROBE_BUF_BYTES);
@@ -2816,7 +2925,7 @@ static int live_main(const probe_scene_filter *filter)
     int scenes_run = 0, checks_run = 0, gpu_calls_run = 0, passed = 0, setup_failed = 0;
 #define PROBE_RUN_SCENE(scene_name, call_expr)                                     \
     do {                                                                           \
-        if (probe_scene_filter_run(filter, (scene_name))) {                        \
+        if (!g_probe_timed_out && probe_scene_filter_run(filter, (scene_name))) {  \
             const probe_scene_meta *m_ = probe_scene_meta_find(scene_name);        \
             scenes_run++;                                                          \
             checks_run += m_ ? (int)m_->checks : 1;                                \
@@ -2828,15 +2937,17 @@ static int live_main(const probe_scene_filter *filter)
     } while (0)
 
     PROBE_RUN_SCENE(kSceneVboTriangle, run_scene_vbo_triangle(queue, pso_solid_rgba, rt_a));
-    if (probe_scene_filter_run(filter, kSceneIndexedQuad)) {
+    if (!g_probe_timed_out && probe_scene_filter_run(filter, kSceneIndexedQuad)) {
         const probe_scene_meta *m_ = probe_scene_meta_find(kSceneIndexedQuad);
         scenes_run++;
         checks_run += m_ ? (int)m_->checks : 2;
         gpu_calls_run += m_ ? (int)m_->gpu_calls : 2;
         const int rc2a = run_scene_indexed_quad(queue, pso_solid_rgba, rt_b, 0);
         if (rc2a == 0) passed++; else if (rc2a == 4) setup_failed = 1;
-        const int rc2b = run_scene_indexed_quad(queue, pso_solid_rgba, rt_c, 1);
-        if (rc2b == 0) passed++; else if (rc2b == 4) setup_failed = 1;
+        if (!g_probe_timed_out) {
+            const int rc2b = run_scene_indexed_quad(queue, pso_solid_rgba, rt_c, 1);
+            if (rc2b == 0) passed++; else if (rc2b == 4) setup_failed = 1;
+        }
     }
     PROBE_RUN_SCENE(kSceneDepthD32F, run_scene_depth_d32f(queue, pso_solid_depth, rt_d, depth_a, ds_less_write));
     PROBE_RUN_SCENE(kSceneStencilMrt, run_scene_stencil_mrt(queue, pso_mrt_bg, pso_mrt_depth, rt_e, rt_f, combo_a,
@@ -2873,6 +2984,13 @@ static int live_main(const probe_scene_filter *filter)
 
     const double total_ms = now_ms() - total_t0;
     CFRelease(ios_surf);
+    if (g_probe_timed_out) {
+        printf("metal_native_render_g2_probe: FAIL state=timeout timeout_ms=%u elapsed_ms=%.3f "
+               "gpu_calls=%d remaining_scenes_skipped=1\n",
+               g_probe_timeout_ms, total_ms, gpu_calls_run);
+        fflush(stdout);
+        return PROBE_EXIT_TIMEOUT;
+    }
     const int failed_checks = checks_run - passed;
     printf("summary: scenes=%d checks=%d passed=%d failed=%d pixels_each=%u target=%ux%u "
            "elapsed_ms=%.3f gpu_calls=%d\n",
@@ -2888,6 +3006,8 @@ int main(int argc, char **argv)
     int want_live = 0, ack_live = 0;
     probe_scene_filter filter;
     probe_scene_filter_init(&filter);
+    g_probe_timeout_ms = PROBE_DEFAULT_WAIT_TIMEOUT_MS;
+    g_probe_timed_out = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             want_help = 1;
@@ -2920,6 +3040,20 @@ int main(int argc, char **argv)
                 print_usage(argv[0]);
                 return 2;
             }
+        } else if (strcmp(argv[i], "--timeout-ms") == 0 || strncmp(argv[i], "--timeout-ms=", 13) == 0) {
+            const char *val = NULL;
+            if (strncmp(argv[i], "--timeout-ms=", 13) == 0) {
+                val = argv[i] + 13;
+            } else if (i + 1 < argc) {
+                val = argv[++i];
+            }
+            uint32_t tms = 0u;
+            if (!val || !probe_parse_timeout_ms(val, &tms)) {
+                fprintf(stderr, "--timeout-ms must be an integer in 1..%u\n", PROBE_MAX_WAIT_TIMEOUT_MS);
+                print_usage(argv[0]);
+                return 2;
+            }
+            g_probe_timeout_ms = tms;
         } else if (strcmp(argv[i], "--skip-scene") == 0 || strncmp(argv[i], "--skip-scene=", 13) == 0) {
             const char *val = NULL;
             if (strncmp(argv[i], "--skip-scene=", 13) == 0) {
