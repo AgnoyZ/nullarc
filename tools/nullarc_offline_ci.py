@@ -837,6 +837,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item292-scenekit-texture-blockers",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item292-scenekit-texture-blockers"),
+            description=(
+                "Item 292: SceneKit commonprofile sampled-texture blocker — deferred unused-slot shape "
+                "resolution and Set-0 pruning, live-slot UNSUPPORTED_TEXTURE/non2d_or_mip_tex fail-closed, "
+                "GFX_TEX_EXT exact-1 default-OFF, frozen invariants; C model tests in render-native-g2; "
+                "strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

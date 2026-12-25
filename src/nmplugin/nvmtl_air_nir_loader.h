@@ -474,6 +474,17 @@ int nvmtl_air_nir_parse_graphics_buffer_usage(const char *ll, uint32_t stage,
                                               nvmtl_air_nir_gfx_buffer_usage *out,
                                               char *err, size_t err_len);
 
+/* Wave 19 / Item 292: bounded per-stage live texture/sampler usage metadata, parsed WITHOUT compiled-layout
+ * counts so the G2 capture can resolve a deferred sampled-texture shape rejection against the PS's declared
+ * texture slots. Uses the same argument walk and Metal index rules as nvmtl_air_nir_parse_graphics_bindings();
+ * unused !"air.arg_unused" texture/sampler arguments occupy no binding slot. Returns 1 with *tex_mask_out /
+ * *samp_mask_out holding Metal [[texture(N)]] / [[sampler(N)]] bitmasks (bit N = slot N, valid 0..31), or 0
+ * (fail-closed "usage unknown => every bound slot is live") on missing/malformed/unsupported metadata. */
+int nvmtl_air_nir_parse_graphics_texture_usage(const char *ll, uint32_t stage,
+                                               uint32_t *tex_mask_out,
+                                               uint32_t *samp_mask_out,
+                                               char *err, size_t err_len);
+
 #ifdef __cplusplus
 }
 #endif
