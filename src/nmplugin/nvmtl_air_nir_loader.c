@@ -2395,6 +2395,14 @@ static int air_gfx_args_list_present(const char *ll, const char *stage_key)
     return 0;
 }
 
+int nvmtl_air_nir_graphics_arg_list_present(const char *ll, uint32_t stage)
+{
+    if (!ll || (stage != NULLARC_AIR_NIR_STAGE_VERTEX && stage != NULLARC_AIR_NIR_STAGE_FRAGMENT))
+        return 0;
+    const char *stage_key = (stage == NULLARC_AIR_NIR_STAGE_VERTEX) ? "!air.vertex" : "!air.fragment";
+    return air_gfx_args_list_present(ll, stage_key);
+}
+
 int nvmtl_air_nir_parse_graphics_texture_usage(const char *ll, uint32_t stage,
                                                uint32_t *tex_mask_out,
                                                uint32_t *samp_mask_out,

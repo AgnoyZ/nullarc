@@ -474,6 +474,11 @@ int nvmtl_air_nir_parse_graphics_buffer_usage(const char *ll, uint32_t stage,
                                               nvmtl_air_nir_gfx_buffer_usage *out,
                                               char *err, size_t err_len);
 
+/* Wave 19 / Item 294: strict presence check for the graphics entry-point argument metadata list (the shared
+ * binding parser tolerates a missing argument child as an empty list). Used only by the capture-only buffer
+ * binding diagnostic so a missing/malformed argument list fails closed without changing commit liveness. */
+int nvmtl_air_nir_graphics_arg_list_present(const char *ll, uint32_t stage);
+
 /* Wave 19 / Item 292: bounded per-stage live texture/sampler usage metadata, parsed WITHOUT compiled-layout
  * counts so the G2 capture can resolve a deferred sampled-texture shape rejection against the PS's declared
  * texture slots. Uses the same argument walk and Metal index rules as nvmtl_air_nir_parse_graphics_bindings();
