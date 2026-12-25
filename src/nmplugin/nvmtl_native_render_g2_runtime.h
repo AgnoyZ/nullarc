@@ -712,6 +712,20 @@ void nvmtl_g2_runtime_capture_note_texture_shape(nvmtl_g2_runtime_capture *cap,
                                                  uint32_t array_length,
                                                  uint32_t sample_count,
                                                  uint32_t mtl_pixel_format);
+/* Wave 19 / Item 292: record a sampled-texture shape rejection for `slot` as DEFERRED so the encode pass can
+ * resolve it against the PS's declared [[texture(N)]] slots. A bound slot the PS does not declare (e.g. a
+ * SceneKit texture2d_array argument marked !"air.arg_unused") is inert and pruned; a live declared slot still
+ * fails closed with NVMTL_G2_FB_UNSUPPORTED_TEXTURE + non2d_or_mip_tex before compilation. Rebounding or
+ * clearing the slot drops the deferred rejection. Never changes the frozen ineligible_mask at capture time. */
+void nvmtl_g2_runtime_capture_note_texture_shape_deferred(nvmtl_g2_runtime_capture *cap,
+                                                          uint32_t slot,
+                                                          uint32_t mtl_tex_type,
+                                                          uint32_t mip_levels,
+                                                          uint32_t array_length,
+                                                          uint32_t sample_count,
+                                                          uint32_t mtl_pixel_format);
+/* Wave 19 / Item 292: bitmask of fragment texture slots with a pending deferred shape rejection. */
+uint32_t nvmtl_g2_runtime_capture_deferred_texture_mask(const nvmtl_g2_runtime_capture *cap);
 /* Wave 18B (Item 272): record which attachment/plane subresource triggered the attachment-subresource latch
  * (kind: 0=color, 1=depth, 2=stencil). Bounded: the first offending subresource is kept. */
 void nvmtl_g2_runtime_capture_note_attachment_subresource(nvmtl_g2_runtime_capture *cap,

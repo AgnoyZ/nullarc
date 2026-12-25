@@ -117,7 +117,9 @@ def main() -> int:
     ):
         if tok not in objs:
             failures.append(f"NVMTLObjects.m missing texture-view fail-closed guard token: {tok}")
-    if objs.count("nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);") < 2:
+    # Wave 19 / Item 292 moved the sampled-texture shape verdict to a deferred runtime resolution; the
+    # structural texture-view rejection remains an eager capture latch.
+    if objs.count("nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);") < 1:
         failures.append("NVMTLObjects.m view rejection must latch UNSUPPORTED_TEXTURE on _g2Cap")
     # Rejected views must not be admitted into _g2Cap: set_frag_texture_ex lives in the else branch.
     i_rej = objs.find("if (view_rejected) {")
