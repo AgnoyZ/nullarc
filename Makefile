@@ -3172,7 +3172,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture test-item296-next-scenekit-blocker test-item297-g2-probe-timeout test-item298-scenekit-synthetic-cases
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture test-item296-next-scenekit-blocker test-item297-g2-probe-timeout test-item298-scenekit-synthetic-cases test-item302-native-g2-dependency-stage1
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 291: SceneKit 1x snapshot PNG export + CPU-only deterministic RADV-control pixel diff (offline only) ----
@@ -3223,6 +3223,14 @@ test-item297-g2-probe-timeout:
 test-item298-scenekit-synthetic-cases:
 	python3 -B tests/test_item298_scenekit_synthetic_cases.py
 	@echo "test-item298-scenekit-synthetic-cases: OK (CPU-only synthetic SceneKit 1x 1A-1E model coverage, Private/Managed offsets/gates, indexed IBO rows, 2DArray layer, fail-closed 4x MSAA, frozen gates; C model tests run in test-native-render-g2-runtime; strictly offline)"
+
+# ---- Item 302 stage 1 (Item 301 PR1): default-OFF standalone gate contract + dependency audit (offline only, no runtime wiring) ----
+.PHONY: test-item302-native-g2-dependency-stage1
+test-item302-native-g2-dependency-stage1:
+	python3 -B tools/audit_native_g2_dependencies.py --self-test
+	python3 -B tools/audit_native_g2_dependencies.py
+	python3 -B tests/test_item302_native_g2_dependency_stage1.py
+	@echo "test-item302-native-g2-dependency-stage1: OK (NVMTL_RENDER_G2_STANDALONE exact-'1' default-OFF unwired contract, critical-process refusal, known RADV/translator/libLLVM anchors, standalone core source/build audit; C model tests run in test-native-render-g2-runtime; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
 $(TEST_BIN_DIR)/test_g2_private_mirror: tests/test_g2_private_mirror.c \
