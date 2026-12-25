@@ -78,6 +78,13 @@ typedef struct nvmtl_buf_coh {
     uint32_t in_flight_native_refs;
     uint32_t in_flight_radv_refs;
     int      pending_free;
+    /* Wave 18C (Item 273): pre-acquire clean-state tracking for a group of overlapping native/RADV
+     * acquires. A group that started from BOTH_CLEAN and released every member with gpu_wrote == 0
+     * restores BOTH_CLEAN (a failed native attempt or a read-only RADV pass did not dirty either copy). */
+    uint8_t  native_started_clean;
+    uint8_t  native_group_wrote;
+    uint8_t  radv_started_clean;
+    uint8_t  radv_group_wrote;
     uint64_t native_submits;
     uint64_t radv_submits;
     uint64_t sync_in_copies;    /* A -> B copies requested (RADV -> native boundary) */
@@ -154,6 +161,13 @@ static inline void nvmtl_coh_mark_both_clean(nvmtl_buf_coh *c)
 static inline int nvmtl_coh_native_acquire(nvmtl_buf_coh *c)
 {
     if (!c) return 0;
+    /* Wave 18C (Item 273): the first acquire of a group records whether it started from BOTH_CLEAN so a
+     * failed (gpu_wrote == 0) release can restore the pre-acquire clean state instead of leaving the plane
+     * marked NATIVE after a native attempt that never submitted anything. */
+    if (c->in_flight_native_refs == 0u) {
+        c->native_started_clean = (c->state == NVMTL_COH_BOTH_CLEAN) ? 1u : 0u;
+        c->native_group_wrote = 0u;
+    }
     const int need = (c->state == NVMTL_COH_RADV) ? 1 : 0;
     if (need) {
         c->sync_in_copies++;
@@ -178,8 +192,20 @@ static inline void nvmtl_coh_native_synced(nvmtl_buf_coh *c)
 static inline int nvmtl_coh_native_release(nvmtl_buf_coh *c, int gpu_wrote)
 {
     if (!c) return 0;
+    if (gpu_wrote) {
+        c->native_group_wrote = 1u;
+        c->state = NVMTL_COH_NATIVE;
+    }
     if (c->in_flight_native_refs) c->in_flight_native_refs--;
-    if (gpu_wrote) c->state = NVMTL_COH_NATIVE;
+    if (c->in_flight_native_refs == 0u) {
+        /* Wave 18C (Item 273): every release in a clean-started group had gpu_wrote == 0 (failed compile,
+         * validation, or encode: nothing was submitted): restore the pre-acquire clean state. Any write
+         * in the group keeps NATIVE. */
+        if (c->native_started_clean && !c->native_group_wrote && c->state == NVMTL_COH_NATIVE)
+            c->state = NVMTL_COH_BOTH_CLEAN;
+        c->native_started_clean = 0u;
+        c->native_group_wrote = 0u;
+    }
     return (c->pending_free && c->in_flight_native_refs == 0 && c->in_flight_radv_refs == 0) ? 1 : 0;
 }
 
@@ -190,6 +216,12 @@ static inline int nvmtl_coh_radv_acquire(nvmtl_buf_coh *c)
 {
     if (!c) return 0;
     if (c->in_flight_native_refs) return -1;
+    /* Wave 18C (Item 273): record whether the RADV group started from BOTH_CLEAN so a read-only
+     * (gpu_wrote == 0) release can keep BOTH_CLEAN instead of promoting to NATIVE. */
+    if (c->in_flight_radv_refs == 0u) {
+        c->radv_started_clean = (c->state == NVMTL_COH_BOTH_CLEAN) ? 1u : 0u;
+        c->radv_group_wrote = 0u;
+    }
     const int need = (c->state == NVMTL_COH_NATIVE) ? 1 : 0;
     if (need) {
         c->sync_out_copies++;
@@ -213,15 +245,28 @@ static inline void nvmtl_coh_radv_synced(nvmtl_buf_coh *c)
 static inline int nvmtl_coh_radv_release(nvmtl_buf_coh *c, int gpu_wrote)
 {
     if (!c) return 0;
-    if (c->in_flight_radv_refs) c->in_flight_radv_refs--;
     if (gpu_wrote) {
+        c->radv_group_wrote = 1u;
         c->state = NVMTL_COH_RADV;
-        return 1;
     }
-    /* Nothing was written to A. If B was authoritative before the boundary, keep B authoritative so a later
-     * RADV boundary copies any CPU write through a cached contents pointer. */
-    if (c->state == NVMTL_COH_BOTH_CLEAN) c->state = NVMTL_COH_NATIVE;
-    return 0;
+    if (c->in_flight_radv_refs) c->in_flight_radv_refs--;
+    if (c->in_flight_radv_refs == 0u) {
+        /* Wave 18C (Item 273): a clean-started group whose every member only read A (gpu_wrote == 0)
+         * leaves A and B identical: keep BOTH_CLEAN. A group that started from NATIVE (B authoritative,
+         * A synced before the boundary) or any write in the group keeps B authoritative / RADV. */
+        if (gpu_wrote) {
+            /* RADV authoritative. */
+        } else if (c->radv_started_clean && !c->radv_group_wrote) {
+            /* Both copies remain identical. */
+        } else if (c->state == NVMTL_COH_BOTH_CLEAN) {
+            /* B was authoritative before the boundary: keep B authoritative so a later RADV boundary
+             * copies any CPU write through a cached contents pointer. */
+            c->state = NVMTL_COH_NATIVE;
+        }
+        c->radv_started_clean = 0u;
+        c->radv_group_wrote = 0u;
+    }
+    return gpu_wrote ? 1 : 0;
 }
 
 /* The A -> B writeback is done. B is authoritative again: it is the CPU-visible copy and the next RADV boundary
@@ -237,7 +282,27 @@ static inline void nvmtl_coh_radv_abort(nvmtl_buf_coh *c)
 {
     if (!c) return;
     if (c->in_flight_radv_refs) c->in_flight_radv_refs--;
-    if (c->state == NVMTL_COH_BOTH_CLEAN) c->state = NVMTL_COH_NATIVE;
+    if (c->in_flight_radv_refs == 0u) {
+        if (c->state == NVMTL_COH_BOTH_CLEAN) c->state = NVMTL_COH_NATIVE;
+        c->radv_started_clean = 0u;
+        c->radv_group_wrote = 0u;
+    }
+}
+
+/* Wave 18C (Item 273): a full-plane CPU upload wrote identical bytes into both copies (A and B), so the
+ * plane is coherent again. Caller must have positively proven the upload covered the full plane (level 0,
+ * all layers, full width x height) and no native/RADV reference is in flight; otherwise fail closed
+ * (returns 0, state and any sticky desync latch untouched). */
+static inline int nvmtl_coh_mark_full_cpu_upload(nvmtl_buf_coh *c)
+{
+    if (!c) return 0;
+    if (c->in_flight_native_refs != 0u || c->in_flight_radv_refs != 0u) return 0;
+    c->state = NVMTL_COH_BOTH_CLEAN;
+    c->native_started_clean = 0u;
+    c->native_group_wrote = 0u;
+    c->radv_started_clean = 0u;
+    c->radv_group_wrote = 0u;
+    return 1;
 }
 
 /* The app released the MTLBuffer. Returns 1 when the VMID B BO may be freed immediately; 0 when an in-flight

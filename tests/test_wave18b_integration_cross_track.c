@@ -625,6 +625,8 @@ static void test_shared_contract_markers(void)
           "shared contract NVMTL_G2_DRAW_HAS_PS_DESC_TABLE == 1");
     CHECK(NVMTL_MP_HAS_LAST_FAIL_MASK == 1,
           "shared contract NVMTL_MP_HAS_LAST_FAIL_MASK == 1");
+    CHECK(NVMTL_MP_HAS_NOTE_SKIP_REASON == 1,
+          "shared contract NVMTL_MP_HAS_NOTE_SKIP_REASON == 1 (Wave 18C)");
     CHECK(NVMTL_G2_FB_REASON_COUNT == 13 && NVMTL_MP_FB_REASON_COUNT == 9,
           "frozen fallback bucket counts (G2 13, MP 9) preserved");
 }
@@ -1034,6 +1036,114 @@ static void test_multipass_refusal_log_and_fail_mask(void)
     nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
 }
 
+/* ---- Wave 18C (Item 273): multipass CENTER whitelist + non-encode skip reason ------------------------------------ */
+
+static void test_wave18c_multipass_center_and_skip_reason(void)
+{
+    ct_compile_ctx mc;
+    ct_submit_ctx m;
+    uint8_t set0[CT_SET0_CAP];
+    memset(&mc, 0, sizeof mc);
+    memset(&m, 0, sizeof m);
+    memset(set0, 0, sizeof set0);
+    m.next_isa_va = CT_VS_ISA_VA;
+    m.next_seqno = 91ull;
+    nvmtl_g1_runtime_set_graphics_compiler_hook(ct_mock_compile, &mc);
+    nvmtl_g1_runtime_configure(CT_PROG, "native", CT_PROG, NULL, NULL, 1);
+    nvmtl_g2_runtime_configure(CT_PROG, "native", CT_PROG, NULL, "1", NULL, 1);
+    nvmtl_mp_stats_reset();
+
+    /* Two G2 passes (pass 3 shape) -> unified IB with G2 pipeline SPI_BARYC_CNTL writes. */
+    nvmtl_g2_runtime_capture *p0 = ct_make_pass3(0);
+    nvmtl_g2_runtime_capture *p1 = ct_make_pass3(0);
+    nvmtl_mp_cb_capture *cb = nvmtl_mp_cb_capture_create();
+    CHECK(p0 && p1 && cb, "W18C-INT 2-pass captures allocated");
+    if (p0 && p1 && cb) {
+        CHECK(nvmtl_mp_cb_capture_add_g2_pass(cb, p0, 1) == 0 &&
+              nvmtl_mp_cb_capture_add_g2_pass(cb, p1, 1) == 0,
+              "W18C-INT 2-pass capture chain added");
+        p0 = p1 = NULL;
+        nvmtl_mp_submit_io io;
+        memset(&io, 0, sizeof io);
+        io.register_isa = ct_mock_register_isa;
+        io.alloc_scratch = ct_mock_alloc_scratch;
+        io.submit_ib = ct_mock_submit_ib;
+        io.fill_native = ct_mock_fill_native;
+        io.ctx = &m;
+        io.attr_ring_va = CT_ATTR_RING_VA;
+        io.attr_ring_bytes = CT_ATTR_RING_BYTES;
+        io.set0_va = CT_SET0_VA;
+        io.set0_cpu_buf = set0;
+        io.set0_cap = sizeof set0;
+        nvmtl_mp_submit_result res;
+        memset(&res, 0, sizeof res);
+        const int rc = nvmtl_mp_encode_and_submit(cb, &io, &res);
+        if (rc != 0) fprintf(stderr, "W18C-INT 2-pass multipass failed: %s\n", nvmtl_mp_last_error());
+        CHECK(rc == 0 && m.submit_calls == 1 && m.last_ib != NULL,
+              "W18C-INT 2-pass unified IB encoded for SPI_BARYC_CNTL whitelist check");
+        if (m.last_ib) {
+            const size_t ndw = (size_t)m.last_ib_dwords;
+            size_t bpos[32];
+            size_t nb = 0u;
+            for (size_t i = 0u; i + 2u < ndw; i++) {
+                const uint32_t op = (m.last_ib[i] >> 8) & 0xFFu;
+                if (op != NVMTL_GFX11_PKT3_SET_CONTEXT_REG) continue;
+                const uint32_t base = NVMTL_GFX11_CONTEXT_REG_BASE + ((m.last_ib[i + 1u] & 0xFFFFu) << 2);
+                const uint32_t nv = ((m.last_ib[i] >> 16) & 0x3FFFu);
+                for (uint32_t k = 0u; k < nv && i + 2u + k < ndw; k++)
+                    if (base + k * 4u == NVMTL_R_0286E0_SPI_BARYC_CNTL && nb < 32u)
+                        bpos[nb++] = i + 2u + k;
+            }
+            CHECK(nb >= 1u, "W18C-INT unified IB carries SPI_BARYC_CNTL writes");
+            uint32_t *copy = (uint32_t *)malloc(ndw * sizeof(uint32_t));
+            CHECK(copy != NULL, "W18C-INT baryc tamper buffer allocated");
+            if (copy && nb >= 1u) {
+                nvmtl_mp_ib_validate_info vi;
+                memcpy(copy, m.last_ib, ndw * sizeof(uint32_t));
+                for (size_t i = 0u; i < nb; i++) copy[bpos[i]] = 0x00000000u;
+                CHECK(nvmtl_mp_validate_ib(copy, ndw, 1u, 0, &vi) == 0 &&
+                      vi.baryc_invariant_count >= nb,
+                      "W18C-INT CENTER SPI_BARYC_CNTL=0x00000000 accepted by multipass validator");
+
+                memcpy(copy, m.last_ib, ndw * sizeof(uint32_t));
+                copy[bpos[nb - 1u]] = 0x00010000u;
+                CHECK(nvmtl_mp_validate_ib(copy, ndw, 1u, 0, &vi) == -1 &&
+                      vi.error_reason != NULL &&
+                      strstr(vi.error_reason, "SPI_BARYC_CNTL=0x00010000 not in {0x00000000, 0x00020000}") != NULL,
+                      "W18C-INT invalid SPI_BARYC_CNTL rejected with hex value and 1x whitelist message");
+            }
+            free(copy);
+        }
+        nvmtl_mp_cb_capture_destroy(cb);
+    } else {
+        if (p0) nvmtl_g2_runtime_capture_destroy(p0);
+        if (p1) nvmtl_g2_runtime_capture_destroy(p1);
+        if (cb) nvmtl_mp_cb_capture_destroy(cb);
+    }
+
+    /* Non-encode skip reason: non-empty reason, mp_mask stays 0, histograms untouched. */
+    nvmtl_mp_stats_reset();
+    nvmtl_mp_note_skip_reason(nvmtl_g1_shadow_diff_skip_reason_str((uint32_t)NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED));
+    nvmtl_mp_stats st;
+    nvmtl_mp_stats_get(&st);
+    CHECK(nvmtl_mp_last_error()[0] != '\0' &&
+          strstr(nvmtl_mp_last_error(), "NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED") != NULL,
+          "W18C-INT nvmtl_mp_note_skip_reason gives mp-refuse a non-empty reason");
+    CHECK(nvmtl_mp_last_fail_mask() == 0ull,
+          "W18C-INT nvmtl_mp_note_skip_reason keeps nvmtl_mp_last_fail_mask() == 0");
+    CHECK(st.multipass_attempts == 0ull && st.multipass_fallbacks == 0ull,
+          "W18C-INT nvmtl_mp_note_skip_reason leaves multipass fallback histograms untouched");
+    CHECK(strstr(nvmtl_g1_shadow_diff_skip_reason_str((uint32_t)NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM),
+                 "NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM") != NULL &&
+          strstr(nvmtl_g1_shadow_diff_skip_reason_str((uint32_t)NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT),
+                 "NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT") != NULL &&
+          strstr(nvmtl_g1_shadow_diff_skip_reason_str((uint32_t)NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL),
+                 "NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL") != NULL,
+          "W18C-INT shadow-diff skip reason strings name their exact enum");
+
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+}
+
 /* ---- G1/G2 Function-Constant Gate Parity (Track C) --------------------------------------------------------------- */
 
 static void test_fc_gate_parity(void)
@@ -1085,6 +1195,7 @@ int main(void)
     test_direct_g2_pipeline_switch_and_per_draw_tables();
     test_runtime_and_multipass_end_to_end();
     test_multipass_refusal_log_and_fail_mask();
+    test_wave18c_multipass_center_and_skip_reason();
     test_fc_gate_parity();
 
     printf("test_wave18b_integration_cross_track: %d passed, %d failed\n", g_pass, g_fail);
