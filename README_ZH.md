@@ -124,7 +124,7 @@ flowchart TD
 | **`libnullarc_air_nir.dylib`** | `PhxGPU/nvmtl` | [`tools/stage3_air_nir_poc`](tools/stage3_air_nir_poc)、[`src/nmplugin/nvmtl_air_nir_abi.h`](src/nmplugin/nvmtl_air_nir_abi.h) | 独立可选的 Stage 3 AIR → NIR → ACO 编译器（Graphics ABI v2：6 个导出 C 符号、3 个 `/usr/lib` 依赖），支持 GFX11 Wave32 计算与图形 VS/PS 着色器。 |
 | **`libphxvcnvt.dylib`** | `PhxGPU/nvmtl`（内嵌于 bundle） | [`src/vcn`](src/vcn)、[`src/vcn_plugin_bundle`](src/vcn_plugin_bundle) | VCN 4.0.2 VideoToolbox 硬件解码器（H.264 / HEVC / Main10 / AV1）与编码器（H.264 / HEVC / Main10 P010）。 |
 | **`libvulkan_radeon.dylib`** | `PhxGPU/nvmtl` | Mesa + [`mesa-patches-phoenix`](mesa-patches-phoenix) | 面向 `gfx1103` 的 Mesa RADV（Darwin winsys 与完整 `DEVICE_LOCAL` 显存堆）。 |
-| **`tools/nullarc-ctl`** | CLI / LaunchDaemons | [`tools/nullarc-ctl`](tools/nullarc-ctl)、[`tools/nullarc_ctl`](tools/nullarc_ctl) | 纯 Python 3 标准库运维 CLI（`doctor`、`diag`、`ota-check`、`reseal`、`trust-sync`、原子 `swap`/`rollback`、`install`/`unpatch`/`repatch`）。 |
+| **`tools/nullarc-ctl`** | CLI / LaunchDaemons | [`tools/nullarc-ctl`](tools/nullarc-ctl)、[`tools/nullarc_ctl`](tools/nullarc_ctl) | 纯 Python 3 标准库运维 CLI（`preflight`、`setup`、`oc-patch`、`doctor`、`diag`、`ota-check`、`reseal`、`trust-sync`、原子 `swap`/`rollback`、`install`/`unpatch`/`repatch`、`daemon-consolidate`、`menu`）。 |
 
 > `libnvmtl_translate.dylib`（Metal AIR → SPIR-V，LGPL-3.0，基于 `metal2vulkan`）随 NullMoth 插件预编译分发。`NVMTL` 前缀同样沿袭自 NullMoth，本项目并非 NVIDIA 驱动。
 
@@ -145,31 +145,57 @@ flowchart TD
 
 ## 快速开始
 
-### 1. 下载与校验发布包
+### 1. 下载与校验
 
-前往 **[Releases](https://github.com/AgnoyZ/nullarc/releases/latest)** 下载 `nullarc-v0.13.0-macos26-x86_64.tar.gz` 与 `SHA256SUMS.txt`，核验摘要后参考 **[docs/INSTALL.md](docs/INSTALL.md)** 部署：
+前往 **[Releases](https://github.com/AgnoyZ/nullarc/releases/latest)** 下载 `nullarc-v0.13.0-macos26-x86_64.tar.gz` 与 `SHA256SUMS.txt`，校验完整性后解压：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
+tar -xzf nullarc-v0.13.0-macos26-x86_64.tar.gz
 ```
 
-### 2. 体检、预览（`--dry-run`）与安全运维
-
-`nullarc-ctl` 的所有变更命令均默认 `--dry-run`（零磁盘写入）：
+偏好可审计的一键引导（下载、严格校验 `SHA256SUMS.txt`、解压、仅 dry-run）？
 
 ```sh
-# 只读健康检查、OTA 就绪检测与自动脱敏诊断报告
-python3 tools/nullarc_health_check.py --strict
-tools/nullarc-ctl doctor
-tools/nullarc-ctl ota-check
-tools/nullarc-ctl diag --out /tmp/nullarc-diag.md
+curl -fsSL https://raw.githubusercontent.com/AgnoyZ/nullarc/main/scripts/install.sh -o nullarc-install.sh
+less nullarc-install.sh          # 运行前先审阅
+bash nullarc-install.sh          # 校验 SHA256SUMS.txt，然后运行只读 dry-run setup
+bash nullarc-install.sh --menu   # 或启动交互式菜单
+```
 
-# 预览安装、免重启原子切换或 OTA 后重修补
-sudo tools/nullarc-ctl install --release-tarball /path/to/nullarc-v0.13.0-macos26-x86_64.tar.gz --dry-run
-sudo tools/nullarc-ctl repatch --release-dir /path/to/nullarc-release --dry-run
+### 2. 引导式 `setup`（先 `--dry-run`，再 `--apply`）
 
-# 紧急恢复 / 一键回滚
-tools/recovery-rescue.sh --help
+**自包含 `v0.14.0+` 发布包**会在归档根目录自带 `./nullarc-ctl` 与 `./install.sh`（无需克隆仓库）。当前已发布的 **`v0.13.0` 归档**尚未内置 CLI——请从仓库检出并加 `--release-dir` 运行：
+
+```sh
+# v0.14.0+ 自包含归档：
+sudo ./nullarc-ctl setup --dry-run
+sudo ./nullarc-ctl setup --apply
+
+# 当前 v0.13.0 归档（从仓库检出）：
+sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --dry-run
+sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --apply
+
+# 在同一次流程中修补 OpenCore EFI（自包含归档）：
+sudo ./nullarc-ctl setup --efi /Volumes/EFI --dry-run
+sudo ./nullarc-ctl setup --efi /Volumes/EFI --apply
+```
+
+### 3. 修补 OpenCore EFI（`oc-patch`）
+
+```sh
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --dry-run
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
+```
+
+`oc-patch` 会把 `NMTrust.kext` 紧排在 `Lilu.kext` 之后，启用 `PhxBringup.kext`（`MinKernel 25.0.0`）与 `SMCPhxSensor.kext`，禁用 `AMFIPass.kext`，把 `boot-args` 设为 `phx780m=1 phx_uma_vram=2`（严格 AMFI、无 `phxdebug=1`），设置 `csr-active-config = 03080000`（`0x803`），配置 `NVRAM → Delete`，并设置 `SecureBootModel = Disabled`——全部先输出 `--dry-run` 差异，带备份、`plutil -lint` / `ocvalidate` 校验与原子替换。手动速查表见 **[docs/INSTALL.md](docs/INSTALL.md)**。
+
+### 4. 重启与验证（一条命令）
+
+```sh
+sudo reboot
+./nullarc-ctl doctor          # HEALTHY：PASS=… WARN=0 FAIL=0
+./nullarc-ctl menu            # 或交互式引导菜单
 ```
 
 > [!IMPORTANT]
@@ -177,8 +203,11 @@ tools/recovery-rescue.sh --help
 > - **严格原子替换：** 绝不可原地覆盖或对正在运行的 `/System/.../NVMTLDriver.bundle` 执行 `codesign`（会直接导致 WindowServer `SIGBUS`）。务必在暂存区签名后通过 `tools/nullarc-ctl swap`（`renamex_np(RENAME_SWAP)`）原子切换。
 > - **保留 `nvrm610.conf` 硬链 inode：** 修改 `nvrm610.conf` 必须原地写入（`O_WRONLY | O_TRUNC`），维持 `/Library/GPUBundles/nvmtl/` 与 `CoreTypes/.../PhxGPU/nvmtl/` 的同一硬链 inode。
 > - **保持严格 AMFI 与 AuxKC 完整：** **不要**启用 `AMFIPass.kext` 或 `amfi=0x80` / `amfi_get_out_of_my_way=0x1`。每次重签驱动/dylib 后使用 `tools/nullarc-ctl trust-sync` 更新 `NMTrustList.kext` 并重建 AuxKC（保留全部 5 个必需 kext，绝不把 `PhxBringup.kext` 放进 AuxKC）。
-> - **锁定 `kKextBuild=36` 并重封 `boot-args`：** `PhxV2Tables.h` 必须保持 `kKextBuild=36`；修改任何 `boot-args` 后务必执行 `tools/nullarc-ctl reseal` 同步更新 `startup-config.{m2,trial}.json` 的 `boot_args_sha256`。
+> - **锁定 `kKextBuild=36` 并重封 `boot-args`：** `PhxV2Tables.h` 必须保持 `kKextBuild=36`；修改任何 `boot-args` 后务必执行 `tools/nullarc-ctl reseal`（或 `setup --efi`）同步更新 `startup-config.{m2,trial}.json` 的 `boot_args_sha256`。
 > - **保持 Wave32 硬互锁：** 严禁对 Apple NN/MPS 负载关闭 `NVMTL_COMPUTE_WAVE_SIZE=32` 与 `RADV_PERFTEST=cswave32` 互锁（Wave64 simdgroup barrier 会直接锁死 RDNA 3）。
+
+> [!NOTE]
+> **所有变更命令均默认 `--dry-run`**（`setup`、`oc-patch`、`reseal`、`trust-sync`、`swap`、`rollback`、`unpatch`、`repatch`、`install`、`daemon-consolidate`）。完整安装细节、手动 EFI 参考、恢复与 OTA 流程：**[docs/INSTALL.md](docs/INSTALL.md)** / **[docs/INSTALL_ZH.md](docs/INSTALL_ZH.md)** · **[统一 CLI（`nullarc-ctl`）](docs/NULLARC-CTL.md)**。
 
 ---
 
@@ -228,7 +257,7 @@ python3 -B .github/scripts/privacy_audit.py
 
 | 分类 | 核心文档 |
 |---|---|
-| **安装与运维** | [安装指南](docs/INSTALL.md) · [统一 CLI（`nullarc-ctl`）](docs/NULLARC-CTL.md) · [OTA 与无缝升级](docs/SEAMLESS-UPGRADE-AND-OTA.md) · [v2 启动契约](docs/V2-STARTUP.md) · [发版流程](docs/RELEASE-PROCESS.md) |
+| **安装与运维** | [安装指南](docs/INSTALL.md) · [安装指南（中文）](docs/INSTALL_ZH.md) · [可审计引导脚本（`scripts/install.sh`）](scripts/install.sh) · [统一 CLI（`nullarc-ctl`）](docs/NULLARC-CTL.md) · [OTA 与无缝升级](docs/SEAMLESS-UPGRADE-AND-OTA.md) · [v2 启动契约](docs/V2-STARTUP.md) · [发版流程](docs/RELEASE-PROCESS.md) |
 | **硬件与兼容** | [硬件兼容列表（HCL）](docs/HCL.md) · [应用兼容矩阵](docs/APP-COMPAT-MATRIX.md) · [基准看板](docs/BENCHMARK-DASHBOARD.md) · [已知限制](KNOWN_ISSUES.md) · [问题记录](BUGS.md) |
 | **原生 Metal（G2 与计算）** | [原生渲染 G2 3D 管线](docs/NATIVE-RENDER-G2-3D-PIPELINE.md) · [多遍 RTT 管线](docs/NATIVE-RENDER-MULTIPASS-PIPELINE.md) · [Wave 18B 集成报告](docs/wave18b-integration.md) · [原生计算后端](docs/NATIVE-COMPUTE-BACKEND.md) · [P0 零拷贝](docs/NATIVE-COMPUTE-ZEROCOPY.md) · [P3 CP-DMA Blit](docs/NATIVE-COMPUTE-P3-BLIT.md) |
 | **Stage 3 AIR → NIR → ACO** | [Graphics ABI v2](docs/STAGE3-AIR-NIR-GRAPHICS-ABI-V2.md) · [图形 VS/PS 前端](docs/STAGE3-AIR-NIR-GRAPHICS-VS-PS.md) · [Wave 18B FC 毕业评估](docs/wave18b-fc-readiness.md) · [Phase 5C 实机编译器](docs/STAGE3-AIR-NIR-PHASE5C.md) |

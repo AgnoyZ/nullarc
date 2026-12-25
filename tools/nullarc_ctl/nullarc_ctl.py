@@ -4,11 +4,14 @@
 
 Subcommands:
   Read-only:
+    preflight           Guided compatibility / SIP / AMFI / EFI readiness check
     doctor              Full live stack health check (exit 0 healthy, 1 failure)
     ota-check           macOS OTA readiness & post-OTA drift diagnosis
     diag                Privacy-scrubbed diagnostic bundle (Markdown or JSON)
 
   Mutating (strictly --dry-run by default; require explicit --apply):
+    setup               Guided end-to-end install/upgrade workflow (preflight -> install -> EFI)
+    oc-patch            Safe OpenCore config.plist + EFI kext patch (backup + validation)
     reseal              Recompute & atomically seal boot_args_sha256 in startup configs
     trust-sync          Sync NMTrustList.kext CDHashes + AuxKC 5-kext guard
     swap                Atomic renamex_np(RENAME_SWAP) driver bundle / dylib swap
@@ -17,6 +20,9 @@ Subcommands:
     repatch             Post-OTA one-shot restore, trust-sync, AuxKC & verify
     install             Verified release tarball installer (MANIFEST SHA-256 + codesign)
     daemon-consolidate  Consolidate 4 LaunchDaemons into local.nullarc.boot + local.nullarc.conf
+
+  Interactive:
+    menu (tui)          Zero-dependency numbered onboarding menu (dry-run preview + APPLY)
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import sys
 from typing import Sequence
 
@@ -37,6 +44,8 @@ from nullarc_ctl import common
 from nullarc_ctl import inspect_ops
 from nullarc_ctl import lifecycle_ops
 from nullarc_ctl import mutate_ops
+from nullarc_ctl import onboarding_ops
+from nullarc_ctl import tui_ops
 
 
 def _add_common_flags(p: argparse.ArgumentParser, *, mutating: bool = False) -> None:
@@ -60,6 +69,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # Read-only commands
+    p_pre = sub.add_parser("preflight", help="100%% read-only compatibility, SIP, AMFI & EFI readiness check")
+    _add_common_flags(p_pre)
+    p_pre.add_argument("--release-dir", metavar="DIR",
+                       help="extracted release directory to verify (MANIFEST.txt)")
+    p_pre.add_argument("--efi", metavar="DIR",
+                       help="mounted OpenCore EFI root (checks EFI/OC/config.plist readiness)")
+
     p_doc = sub.add_parser("doctor", help="100%% read-only live stack health check")
     _add_common_flags(p_doc)
 
@@ -73,6 +89,41 @@ def build_parser() -> argparse.ArgumentParser:
                         help="bundle format (default: markdown; auto-json if --out ends in .json)")
 
     # Mutating commands (strict --dry-run default)
+    p_setup = sub.add_parser("setup", help="guided end-to-end install/upgrade workflow (--dry-run default)")
+    _add_common_flags(p_setup, mutating=True)
+    rel_grp = p_setup.add_mutually_exclusive_group()
+    rel_grp.add_argument("--release-dir", metavar="DIR",
+                         help="extracted release directory (auto-detected when omitted)")
+    rel_grp.add_argument("--release-tarball", metavar="PATH",
+                         help="release tarball to verify & extract into a temp directory")
+    p_setup.add_argument("--efi", metavar="DIR",
+                         help="mounted OpenCore EFI root (also runs oc-patch + boot_args reseal)")
+    p_setup.add_argument("--backup-dir", metavar="DIR",
+                         help="directory for EFI / daemon-consolidate backups")
+    p_setup.add_argument("--consolidate-daemons", action="store_true",
+                         help="also consolidate the 4 LaunchDaemons into local.nullarc.boot")
+    p_setup.add_argument("--no-auxkc", action="store_true",
+                         help="skip AuxKC rebuild step")
+    p_setup.add_argument("--force-preflight", action="store_true",
+                         help="continue past blocking preflight failures (offline/custom tests)")
+    p_setup.add_argument("--keep-phxdebug", action="store_true",
+                         help="keep legacy phxdebug=1 in patched EFI boot-args")
+    p_setup.add_argument("--ocvalidate-bin", metavar="PATH",
+                         help="explicit ocvalidate binary path")
+
+    p_ocp = sub.add_parser("oc-patch", help="safe OpenCore config.plist + EFI kext patch (--dry-run default)")
+    _add_common_flags(p_ocp, mutating=True)
+    p_ocp.add_argument("--efi", required=True, metavar="DIR",
+                       help="mounted OpenCore EFI root (contains EFI/OC/config.plist)")
+    p_ocp.add_argument("--release-dir", metavar="DIR",
+                       help="extracted release directory (copies staged EFI/OC/Kexts/*.kext)")
+    p_ocp.add_argument("--backup-dir", metavar="DIR",
+                       help="explicit backup directory (default: <efi>/EFI/OC/nullarc-backups/<stamp>)")
+    p_ocp.add_argument("--ocvalidate-bin", metavar="PATH",
+                       help="explicit ocvalidate binary path")
+    p_ocp.add_argument("--keep-phxdebug", action="store_true",
+                       help="keep legacy phxdebug=1 in patched boot-args")
+
     p_reseal = sub.add_parser("reseal", help="recompute & seal boot_args_sha256 in startup configs")
     _add_common_flags(p_reseal, mutating=True)
     p_reseal.add_argument("--boot-args", metavar="STR",
@@ -141,7 +192,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--backup-dir", metavar="DIR",
                       help="directory to back up legacy LaunchDaemon plists for rollback")
 
+    # Interactive menu (thin orchestration over the same functions)
+    for alias in ("menu", "tui"):
+        p_menu = sub.add_parser(alias, help="zero-dependency interactive onboarding menu")
+        _add_common_flags(p_menu)
+        p_menu.add_argument("--release-dir", metavar="DIR",
+                            help="default extracted release directory")
+        p_menu.add_argument("--efi", metavar="DIR",
+                            help="default mounted OpenCore EFI root")
+        p_menu.add_argument("--non-interactive-script", metavar="SPEC",
+                            help="feed scripted answers from a file path or newline/comma list")
+        p_menu.add_argument("--no-color", action="store_true",
+                            help="disable ANSI color escapes")
+        p_menu.add_argument("--force-preflight", action="store_true",
+                            help="continue past blocking preflight failures")
+        p_menu.add_argument("--no-auxkc", action="store_true",
+                            help="skip AuxKC rebuild during setup/repatch")
+        p_menu.add_argument("--diag-dir", metavar="DIR",
+                            help="directory for exported diagnostic reports")
+
     return parser
+
+
+def _scripted_input_fn(spec: str):
+    path = pathlib.Path(spec)
+    if path.is_file():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    elif "\n" in spec:
+        lines = spec.splitlines()
+    else:
+        lines = spec.split(",")
+    return tui_ops.scripted_input_fn(lines)
 
 
 def _print_result(data: dict, as_json: bool, text_renderer=None) -> None:
@@ -160,6 +241,15 @@ def main(argv: Sequence[str] | None = None, *, runner: common.CommandRunner | No
     color = common.use_color()
 
     try:
+        if args.command == "preflight":
+            rep = onboarding_ops.run_preflight(
+                cmd_runner,
+                release_dir=args.release_dir,
+                efi_root=args.efi,
+            )
+            _print_result(rep, args.json, lambda d: onboarding_ops.format_preflight_text(d, color=color))
+            return 0 if rep["ready"] else 1
+
         if args.command == "doctor":
             rep = inspect_ops.run_doctor(cmd_runner)
             _print_result(rep, args.json, lambda d: inspect_ops.format_doctor_text(d, color=color))
@@ -184,6 +274,53 @@ def main(argv: Sequence[str] | None = None, *, runner: common.CommandRunner | No
             return 0
 
         dry_run = not getattr(args, "apply", False)
+
+        if args.command == "setup":
+            rep = onboarding_ops.run_setup(
+                cmd_runner,
+                release_dir=args.release_dir,
+                release_tarball=args.release_tarball,
+                efi_root=args.efi,
+                backup_dir=args.backup_dir,
+                consolidate_daemons=args.consolidate_daemons,
+                rebuild_auxkc=not args.no_auxkc,
+                dry_run=dry_run,
+                force_preflight=args.force_preflight,
+                keep_phxdebug=args.keep_phxdebug,
+                ocvalidate_bin=args.ocvalidate_bin,
+                invoked_from=(sys.argv[0] if sys.argv else None),
+            )
+            _print_result(rep, args.json, lambda d: onboarding_ops.format_setup_text(d, color=color))
+            return 0
+
+        if args.command == "oc-patch":
+            rep = onboarding_ops.run_oc_patch(
+                cmd_runner,
+                efi_root=args.efi,
+                release_dir=args.release_dir,
+                backup_dir=args.backup_dir,
+                ocvalidate_bin=args.ocvalidate_bin,
+                keep_phxdebug=args.keep_phxdebug,
+                dry_run=dry_run,
+            )
+            _print_result(rep, args.json, lambda d: onboarding_ops.format_oc_patch_text(d, color=color))
+            return 0
+
+        if args.command in ("menu", "tui"):
+            input_fn = None
+            if args.non_interactive_script:
+                input_fn = _scripted_input_fn(args.non_interactive_script)
+            menu_color = False if args.no_color else None
+            return tui_ops.run_menu(
+                cmd_runner,
+                input_fn=input_fn,
+                color=menu_color,
+                release_dir=args.release_dir,
+                efi_root=args.efi,
+                diag_dir=args.diag_dir,
+                force_preflight=args.force_preflight,
+                rebuild_auxkc=not args.no_auxkc,
+            )
 
         if args.command == "reseal":
             rep = mutate_ops.run_reseal(

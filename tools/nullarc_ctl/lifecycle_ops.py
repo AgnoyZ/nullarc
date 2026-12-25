@@ -483,7 +483,7 @@ def run_daemon_consolidate(
             pf.write(plist_text)
             tmp_pl = pf.name
         try:
-            pl = runner.run(["/usr/bin/plutil", "-lint", tmp_pl], timeout=10)
+            pl = runner.run([common.tool_bin("PLUTIL", "/usr/bin/plutil"), "-lint", tmp_pl], timeout=10)
             if pl.rc != 0:
                 raise common.OpsError(f"unified plist plutil -lint failed: {pl.stderr or pl.stdout}")
         finally:
@@ -685,8 +685,8 @@ def _find_release_artifact(release_dir: str, rel_candidates: tuple[str, ...]) ->
 
 
 def _verify_release_manifest(release_dir: str) -> dict[str, Any]:
-    """Validate MANIFEST / SHA256SUMS file if present (required for tarball installs)."""
-    manifest_candidates = ("MANIFEST.json", "MANIFEST", "SHA256SUMS")
+    """Validate MANIFEST / MANIFEST.txt / SHA256SUMS file if present (required for tarball installs)."""
+    manifest_candidates = ("MANIFEST.txt", "MANIFEST.json", "MANIFEST", "SHA256SUMS")
     found: str | None = None
     for name in manifest_candidates:
         p = os.path.join(release_dir, name)
@@ -695,6 +695,19 @@ def _verify_release_manifest(release_dir: str) -> dict[str, Any]:
             break
     if found is None:
         return {"present": False, "verified_count": 0, "files": []}
+
+    if found.endswith("MANIFEST.txt"):
+        info = common.verify_manifest_txt(release_dir)
+        return {
+            "present": True,
+            "manifest_path": found,
+            "schema": info.get("schema"),
+            "verified_count": info["verified_count"],
+            "files": [
+                {"path": f["path"], "sha256": f["sha256"]}
+                for f in info["files"]
+            ],
+        }
 
     verified: list[dict[str, str]] = []
     if found.endswith(".json"):
@@ -761,7 +774,7 @@ def run_repatch(
     )
     staged_phxaccel = _find_release_artifact(
         rel_abs,
-        ("Extensions/PhxAccel.kext", "PhxAccel.kext"),
+        ("Library/Extensions/PhxAccel.kext", "Extensions/PhxAccel.kext", "PhxAccel.kext"),
     )
     if not staged_bundle:
         raise common.OpsError(f"release-dir lacks NVMTLDriver.bundle: {rel_abs}")
@@ -776,7 +789,7 @@ def run_repatch(
             codesign_targets.append(fp)
 
     for target in codesign_targets:
-        cs = runner.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", target], timeout=20)
+        cs = runner.run([common.tool_bin("CODESIGN", "/usr/bin/codesign"), "--verify", "--deep", "--strict", target], timeout=20)
         if cs.rc != 0:
             raise common.OpsError(
                 f"release artifact failed codesign --verify --deep --strict ({target}): {cs.stderr or cs.stdout}"
@@ -831,7 +844,10 @@ def run_repatch(
 
         # Ensure /Library/GPUBundles symlinks point to PhxGPU
         os.makedirs(gpubundles_dir, exist_ok=True)
-        for link_p, target_p in ((bundle_link, common.LIVE_BUNDLE_REAL), (nvmtl_link, common.LIVE_NVMTL_REAL)):
+        for link_p, target_p in (
+            (bundle_link, runner.path(common.LIVE_BUNDLE_REAL)),
+            (nvmtl_link, runner.path(common.LIVE_NVMTL_REAL)),
+        ):
             if os.path.lexists(link_p):
                 if os.path.islink(link_p):
                     if os.readlink(link_p) != target_p:
