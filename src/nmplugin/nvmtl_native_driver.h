@@ -34,6 +34,7 @@
 #include "nvmtl_pm4_gfx11_blit.h"
 #include "nvmtl_native_compute.h"
 #include "nvmtl_native_buf_coh.h"
+#include "nvmtl_g2_private_mirror.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -205,6 +206,21 @@ void *nvmtl_vk_native_buf_create(void *owner, void *radv_map, size_t size);
  * (<= NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES) ONLY when nvmtl_vk_native_p3_optin_process() == 1.
  * Returns NULL when P3 is off, ineligible, or allocation fails. */
 void *nvmtl_vk_native_buf_create_private(void *owner, void *radv_map, size_t size);
+
+/* Item 275 (G2-PB1): default-OFF, exact-"1" NVMTL_RENDER_G2_PRIVATE_BUF opt-in for the G2 private
+ * fragment-buffer mirror. Independent of NVMTL_COMPUTE_P3 / compute backend / Wave32; requires the
+ * existing G2 opt-in contract. The RADV host-mapped VMID-A copy is authoritative and the VMID-B
+ * mirror is read-only for native G2 (one-way A->B refresh, native writes refused, sticky fail-closed). */
+int nvmtl_vk_native_render_g2_private_buf_optin_process(void);
+/* Allocate the bounded VMID-B mirror for a host-mapped Private buffer when the G2 private gate is on.
+ * Returns NULL when the gate is off, the buffer is ineligible (plain Private <= 64 MiB), or the host
+ * alias / VMID-B BO is unavailable; G2 then refuses the Private binding fail-closed. */
+void *nvmtl_vk_native_buf_create_g2_private(void *owner, void *radv_map, size_t size);
+/* Non-NULL only for a G2 private mirror backing; typed opaque as nvmtl_g2_pmirror * inside nvmtl_vk.c.
+ * G2 requires this mirror for every MTLStorageModePrivate buffer binding; a compute-P3-only private
+ * backing returns NULL here and is refused by G2. */
+void *nvmtl_vk_native_buf_g2_private_mirror(void *nb);
+int   nvmtl_vk_native_buf_is_g2_private(void *nb);
 
 /* Wave 11 W11-NM3: allocate a persistent 64 KiB-aligned VMID B BO for an opt-in G2 depth/stencil plane
  * (Depth32Float / split Depth32Float_Stencil8, SW_64KB_Z_X) or 4x MSAA color attachment ONLY when

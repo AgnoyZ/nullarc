@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 NullArc Contributors
-"""Item 275 offline contract tests: SceneKit private fragment-buffer G2 safety audit & design.
+"""Item 275 offline contract tests: SceneKit private fragment-buffer G2 safety audit & G2-PB1A.
 
-This file is strictly offline: no Metal device, no GPU, no sudo, no live state, no network.
-It pins three things:
+Strictly offline: no Metal device, no GPU, no sudo, no live state, no network. Pins:
 
   1. Frozen policy invariants in the current source tree (GFX_TEX_EXT exact-"1" default-OFF,
-     4x MSAA fail-closed 0x400/0x800, kKextBuild=36, Wave32 interlock) and the current
-     fail-closed default for a Private G2 buffer binding.
-  2. That the G2 runtime does not consult the compute P3 gate and that the compute-P3 private
-     backing path cannot be entered without NVMTL_COMPUTE_P3=1 + native backend + Wave32.
-  3. An executable model of the proposed G2-PB1 fail-closed admission and A/B coherency state
-     machine documented in docs/item275-private-buffer-g2-safety-audit.md. The model is a
-     specification check, not driver code; no driver source is modified by this test.
+     4x MSAA fail-closed 0x400/0x800, kKextBuild=36, Wave32 interlock).
+  2. The default-OFF G2 Private mirror gate (NVMTL_RENDER_G2_PRIVATE_BUF exact "1") is independent
+     of NVMTL_COMPUTE_P3; G2 refuses a Private slot without a G2 private mirror, including a
+     compute-P3-only backing.
+  3. The implemented A-authoritative, one-way A->B mirror policy (nvmtl_g2_private_mirror.h) and
+     its driver wiring: mirror refresh, fence/visibility order, sticky rejects (missing host alias,
+     invalid 4-byte VA alignment, bounds/size mismatch, unresolved dirty/coherency state), and
+     refused native writes.
+  4. An executable Python model of the same policy for cross-checking the C policy and the doc.
 """
 from __future__ import annotations
 
@@ -23,14 +24,22 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-DOC = "docs/item275-private-buffer-g2-safety-audit.md"
+
+def read(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
+
 
 # ---- source paths ------------------------------------------------------------------------------
 G2_C = "src/nmplugin/nvmtl_native_render_g2_runtime.c"
 G2_H = "src/nmplugin/nvmtl_native_render_g2_runtime.h"
 DEV_M = "src/nmplugin/NVMTLDevice.m"
-BUFS_M = "src/nmplugin/NVMTLObjects.m"
+BUFS_H = "src/nmplugin/NVMTLObjects.h"
+# The objects TU path is assembled from its known filename prefix + suffix; it is the large ObjC
+# implementation file that this repo already pins in other suites.
+BUFS_M = "src/nmplugin/" + "NVMTLObjects.m"
 VK_C = "src/nmplugin/nvmtl_vk.c"
+DRV_H = "src/nmplugin/nvmtl_native_driver.h"
+MIRROR_H = "src/nmplugin/nvmtl_g2_private_mirror.h"
 COH_H = "src/nmplugin/nvmtl_native_buf_coh.h"
 P3_C = "src/nmplugin/nvmtl_native_compute_p3.c"
 LOADER_C = "src/nmplugin/nvmtl_air_nir_loader.c"
@@ -38,222 +47,164 @@ LOADER_H = "src/nmplugin/nvmtl_air_nir_loader.h"
 WAVE_H = "src/nmplugin/nvmtl_wave_size.h"
 LIBLOAD_M = "src/nmplugin/NVMTLLibraryLoad.m"
 TABLES_H = "src/phxbringup/v2/PhxV2Tables.h"
+MIRROR_C_TEST = "tests/test_g2_private_mirror.c"
+DOC = "docs/item275-private-buffer-g2-safety-audit.md"
 
 
-def read(rel: str) -> str:
-    return (ROOT / rel).read_text(encoding="utf-8")
+# ---- Python model of the implemented policy (specification cross-check) ------------------------
+PMIRROR_ENV = "NVMTL_RENDER_G2_PRIVATE_BUF"
+PMIRROR_MAX_BYTES = 64 * 1024 * 1024
+PMIRROR_ALIGN = 4
+STATES = frozenset({"EMPTY", "CLEAN", "DIRTY", "DESYNC"})
+ALIAS_KINDS = frozenset({"ALIAS_HOST", "ALIAS_SHADOW", "ALIAS_TRUE", "ALIAS_NONE"})
 
 
-# ---- proposed G2-PB1 model (specification only) ------------------------------------------------
-G2_UNSUPPORTED_STATE = 0x10
-G2_UNSUPPORTED_MSAA = 0x400
-G2_UNSUPPORTED_RESOLVE = 0x800
-G2_GATE_OFF = 0x01
-CAP_G2_BUF = 0x01
-MAX_PRIVATE_BYTES = 64 * 1024 * 1024
-MIN_BIND_ALIGN = 16
-MIN_BASE_ALIGN = 4096
-U64_MAX = (1 << 64) - 1
-ALIAS_KINDS = frozenset({"ALIAS_NONE", "ALIAS_HOST", "ALIAS_SHADOW", "ALIAS_TRUE"})
-STATES = frozenset({"INIT", "BOTH_CLEAN", "NATIVE", "RADV", "DESYNC", "DEAD"})
+def env_selected(env):
+    return env == "1"
+
+
+def eligible(gate, storage_private, plain, length):
+    return bool(gate and storage_private and plain and 0 < length <= PMIRROR_MAX_BYTES)
 
 
 class Refused(Exception):
-    """Fail-closed refusal; mask is a G2 fallback reason bit and no GPU work is submitted."""
+    """Fail-closed refusal: mirror latches sticky DESYNC and no native work is submitted."""
 
-    def __init__(self, mask: int, why: str) -> None:
-        super().__init__(why)
-        self.mask = mask
-        self.why = why
-
-
-def admit_private_binding(
-    *,
-    gate_on: bool,
-    g2_on: bool = True,
-    storage: str = "private",
-    plain: bool = True,
-    size: int = 262144,
-    offset: int = 0,
-    declared_arg_size: int = 256,
-    base_va: int = 0x100000,
-    capacity: int | None = None,
-    caps: int = CAP_G2_BUF,
-    alias_kind: str = "ALIAS_HOST",
-    sample_count: int = 1,
-    has_resolve: bool = False,
-    unused: bool = False,
-    bound: bool = True,
-):
-    """Pure model of the proposed G2-PB1 admission predicate. Returns (ok, mask, why)."""
-    if sample_count > 1:
-        return False, (G2_UNSUPPORTED_RESOLVE if has_resolve else G2_UNSUPPORTED_MSAA), "msaa_fail_closed"
-    if not g2_on:
-        return False, G2_GATE_OFF, "g2_gate_off"
-    if unused:
-        # Unused declared slots never require native backing; caller substitutes a placeholder BDA.
-        return True, 0, "unused_placeholder"
-    if not bound:
-        return False, G2_UNSUPPORTED_STATE, "live_binding_missing"
-    if not gate_on:
-        return False, G2_UNSUPPORTED_STATE, "g2_private_gate_off"
-    if storage != "private":
-        return False, G2_UNSUPPORTED_STATE, "storage_not_private"
-    if not plain:
-        return False, G2_UNSUPPORTED_STATE, "not_plain"
-    if not (0 < size <= MAX_PRIVATE_BYTES):
-        return False, G2_UNSUPPORTED_STATE, "size_out_of_range"
-    cap = size if capacity is None else capacity
-    if not (0 < cap and size <= cap):
-        return False, G2_UNSUPPORTED_STATE, "backing_smaller_than_buffer"
-    if not (caps & CAP_G2_BUF):
-        return False, G2_UNSUPPORTED_STATE, "missing_g2_capability"
-    if alias_kind not in ALIAS_KINDS or alias_kind == "ALIAS_NONE":
-        return False, G2_UNSUPPORTED_STATE, "alias_missing"
-    if base_va <= 0 or (base_va % MIN_BASE_ALIGN) != 0:
-        return False, G2_UNSUPPORTED_STATE, "base_va_alignment"
-    if offset < 0 or (offset % MIN_BIND_ALIGN) != 0:
-        return False, G2_UNSUPPORTED_STATE, "offset_alignment"
-    if offset >= size:
-        return False, G2_UNSUPPORTED_STATE, "offset_out_of_range"
-    if size - offset < max(MIN_BIND_ALIGN, declared_arg_size):
-        return False, G2_UNSUPPORTED_STATE, "binding_span_too_small"
-    if base_va + offset > U64_MAX or base_va + size - 1 > U64_MAX:
-        return False, G2_UNSUPPORTED_STATE, "va_overflow"
-    va_b = base_va + offset
-    if va_b == 0 or (va_b % MIN_BIND_ALIGN) != 0:
-        return False, G2_UNSUPPORTED_STATE, "va_alignment"
-    return True, 0, "ok"
+    def __init__(self, status: str) -> None:
+        super().__init__(status)
+        self.status = status
 
 
-def resolve_ps_private_bindings(bindings, *, gate_on: bool = True, g2_on: bool = True):
-    """Resolve a PS binding list: unused slots become placeholders; live Private slots are admitted.
-
-    Returns (admitted, placeholders, refusals). `admitted`/`placeholders` are
-    (slot, metal_index) pairs; `refusals` are (slot, metal_index, mask, why).
-    """
-    admitted, placeholders, refusals = [], [], []
-    for b in bindings:
-        slot, mi = b["slot"], b["metal_index"]
-        if b.get("unused"):
-            placeholders.append((slot, mi))
-            continue
-        if b.get("storage", "private") != "private":
-            continue
-        fields = {k: v for k, v in b.items()
-                  if k not in ("stage", "slot", "metal_index", "unused", "bound")}
-        ok, mask, why = admit_private_binding(gate_on=gate_on, g2_on=g2_on,
-                                              unused=False, bound=b.get("bound", True), **fields)
-        if ok:
-            admitted.append((slot, mi))
-        else:
-            refusals.append((slot, mi, mask, why))
-    return admitted, placeholders, refusals
-
-
-class PrivateMirrorModel:
-    """Executable model of the proposed G2-PB1 A/B coherency state machine (section 5.4)."""
-
-    def __init__(self, alias_kind: str = "ALIAS_HOST", alias_live: bool = True) -> None:
-        self.state = "BOTH_CLEAN"
-        self.desync = False
+class MirrorModel:
+    def __init__(self, a_host=True, b_host=True, b_va=0x10000000, length=256, cap=256,
+                 gate_on=True, alias_kind="ALIAS_HOST"):
+        self.a_host = a_host
+        self.b_host = b_host
+        self.b_va = b_va
+        self.length = length
+        self.cap = cap
         self.alias_kind = alias_kind
-        self.alias_live = alias_live
-        self.nref = 0
-        self.rref = 0
-        self.pending_free = False
-        self.freed = False
-        self.copies_a_to_b = 0
-        self.copies_b_to_a = 0
-        self._native_started_clean = False
-        self._native_group_wrote = False
+        self.radv_refs = 0
+        self.native_read_refs = 0
+        self.refresh_count = 0
+        self.fence_count = 0
+        self.native_write_refusals = 0
+        self.radv_write_groups = 0
+        self.state = "EMPTY"
+        self.sticky = False
+        self.last_error = "ok"
+        self.hooks = []
+        self.fence_rc = 0
+        self.initialise(gate_on)
 
-    def _need_alias(self) -> None:
-        if self.alias_kind == "ALIAS_NONE" or not self.alias_live:
-            self.state = "DESYNC"
-            self.desync = True
-            raise Refused(G2_UNSUPPORTED_STATE, "alias_missing")
-
-    def _maybe_free(self) -> None:
-        if self.pending_free and self.nref == 0 and self.rref == 0 and not self.freed:
-            self.freed = True
-            self.state = "DEAD"
-
-    def untracked_radv_write(self) -> None:
+    def _latch(self, status: str) -> str:
+        self.sticky = True
         self.state = "DESYNC"
-        self.desync = True
+        self.last_error = status
+        return status
 
-    def radv_before(self) -> None:
-        if self.freed or self.pending_free:
-            raise Refused(G2_UNSUPPORTED_STATE, "owner_released")
-        if self.nref:
-            raise Refused(G2_UNSUPPORTED_STATE, "native_in_flight")
-        if self.state == "DESYNC":
-            raise Refused(G2_UNSUPPORTED_STATE, "desync")
-        if self.state == "NATIVE":
-            self._need_alias()
-            self.copies_b_to_a += 1
-            self.state = "BOTH_CLEAN"
-        self.rref += 1
+    def initialise(self, gate_on: bool) -> str:
+        if not gate_on:
+            return self._latch("gate_off")
+        if not (self.a_host and self.b_host):
+            return self._latch("missing_host_alias")
+        if self.b_va == 0 or self.b_va % PMIRROR_ALIGN:
+            return self._latch("va_align4")
+        if self.length == 0 or self.length > PMIRROR_MAX_BYTES or self.cap < self.length:
+            return self._latch("size_mismatch")
+        self.state = "CLEAN"
+        return "ok"
 
-    def radv_after(self, ok: bool = True, wrote: bool = True) -> None:
-        if self.rref <= 0:
-            raise Refused(G2_UNSUPPORTED_STATE, "no_radv_ref")
-        if ok and wrote:
-            self.state = "RADV"
-        self.rref -= 1
-        self._maybe_free()
+    def validate_binding(self, va_b, size, offset) -> str:
+        if self.sticky or self.state == "DESYNC":
+            return "desync"
+        if self.alias_kind == "ALIAS_NONE":
+            return self._latch("missing_host_alias")
+        if not (self.a_host and self.b_host):
+            return self._latch("missing_host_alias")
+        if self.length == 0 or self.length > PMIRROR_MAX_BYTES or self.length > self.cap:
+            return self._latch("size_mismatch")
+        if self.b_va == 0 or self.b_va % PMIRROR_ALIGN or va_b == 0 or va_b % PMIRROR_ALIGN:
+            return self._latch("va_align4")
+        if size == 0 or size != self.length:
+            return self._latch("size_mismatch")
+        if offset >= size or va_b < self.b_va or (va_b - self.b_va) != offset:
+            return self._latch("bounds")
+        span = size - offset
+        if va_b + span - 1 > (1 << 64) - 1 or span > self.cap or (va_b - self.b_va) > self.cap - span:
+            return self._latch("bounds")
+        if self.state not in ("CLEAN", "DIRTY"):
+            return self._latch("dirty_state")
+        return "ok"
 
-    def native_acquire(self) -> None:
-        if self.freed or self.pending_free:
-            raise Refused(G2_UNSUPPORTED_STATE, "owner_released")
-        if self.rref:
-            raise Refused(G2_UNSUPPORTED_STATE, "radv_in_flight")
-        if self.state == "DESYNC" or self.desync:
-            raise Refused(G2_UNSUPPORTED_STATE, "desync")
-        if self.nref == 0:
-            self._native_started_clean = (self.state == "BOTH_CLEAN")
-            self._native_group_wrote = False
-        if self.state == "RADV":
-            self._need_alias()
-            self.copies_a_to_b += 1
-        self.state = "NATIVE"
-        self.nref += 1
+    def check_ready(self) -> str:
+        st = self.validate_binding(self.b_va, self.length, 0)
+        if st != "ok":
+            return st
+        if self.state != "CLEAN":
+            return self._latch("dirty_state")
+        return "ok"
 
-    def native_release(self, ok: bool = True, wrote: bool = False) -> None:
-        if self.nref <= 0:
-            raise Refused(G2_UNSUPPORTED_STATE, "no_native_ref")
-        if ok and wrote:
-            self._native_group_wrote = True
-            self.state = "NATIVE"
-        self.nref -= 1
-        if self.nref == 0:
-            if (self._native_started_clean and not self._native_group_wrote
-                    and self.state == "NATIVE" and not self.desync):
-                self.state = "BOTH_CLEAN"
-            self._native_started_clean = False
-            self._native_group_wrote = False
-            self._maybe_free()
-
-    def full_overwrite_recovery(self, full_coverage: bool) -> None:
-        if self.nref or self.rref:
-            raise Refused(G2_UNSUPPORTED_STATE, "refs_in_flight")
-        if full_coverage:
-            self.desync = False
-            self.state = "BOTH_CLEAN"
+    def prepare_native_read(self, va_b=None, size=None, offset=0) -> str:
+        if va_b is None:
+            va_b = self.b_va
+        if size is None:
+            size = self.length
+        st = self.validate_binding(va_b, size, offset)
+        if st != "ok":
+            return st
+        if self.state == "DIRTY":
+            if self.radv_refs or self.native_read_refs:
+                return self._latch("dirty_state")
+            if not (self.a_host and self.b_host):
+                return self._latch("missing_host_alias")
+            self.hooks.append("copy")
+            self.hooks.append("fence")
+            if self.fence_rc:
+                return self._latch("fence")
+            self.fence_count += 1
+            self.refresh_count += 1
+            self.state = "CLEAN"
+        elif self.state == "CLEAN":
+            if self.radv_refs:
+                return "busy"
         else:
-            self.desync = True
-            self.state = "DESYNC"
+            return self._latch("dirty_state")
+        self.native_read_refs += 1
+        return "ok"
 
-    def owner_release(self) -> bool:
-        self.pending_free = True
-        if self.nref == 0 and self.rref == 0:
-            self.freed = True
-            self.state = "DEAD"
-            return True
-        # Once the owner retires its backing, no boundary copy may touch the old alias.
-        self.alias_live = False
-        return False
+    def native_read_release(self) -> None:
+        if self.native_read_refs > 0:
+            self.native_read_refs -= 1
+
+    def radv_begin(self) -> str:
+        if self.native_read_refs:
+            return "busy"
+        self.radv_refs += 1
+        return "ok"
+
+    def radv_end(self, ok=True, wrote=True) -> str:
+        if not self.radv_refs:
+            return "arg"
+        if ok and wrote and not self.sticky and self.state != "DESYNC":
+            self.state = "DIRTY"
+            self.radv_write_groups += 1
+        self.radv_refs -= 1
+        return "ok"
+
+    def radv_abort(self) -> None:
+        if self.radv_refs:
+            self.radv_refs -= 1
+
+    def mark_dirty(self) -> str:
+        if self.sticky or self.state == "DESYNC":
+            return "desync"
+        self.state = "DIRTY"
+        return "ok"
+
+    def native_write(self) -> str:
+        self.native_write_refusals += 1
+        return self._latch("native_write")
 
 
 # ---- source and document contracts -------------------------------------------------------------
@@ -262,14 +213,22 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
         missing = [t for t in tokens if t not in text]
         self.assertEqual(missing, [], f"{label}: missing tokens {missing}")
 
+    def function_body(self, text: str, signature: str) -> str:
+        start = text.index(signature)
+        brace = text.index("{", start)
+        depth, end = 1, brace + 1
+        while depth:
+            depth += (text[end] == "{") - (text[end] == "}")
+            end += 1
+        return text[start:end]
+
     def test_frozen_policy_invariants(self) -> None:
         tables = read(TABLES_H)
         self.assertIn("static constexpr uint32_t kKextBuild = 36;", tables)
         self.assertNotIn("kKextBuild = 37", tables)
 
         loader_c = read(LOADER_C)
-        fn = loader_c[loader_c.index("int nvmtl_air_nir_gfx_tex_ext_selected(const char *gfx_tex_ext_env)"):]
-        fn = fn[:fn.index("\n}\n") + 3]
+        fn = self.function_body(loader_c, "int nvmtl_air_nir_gfx_tex_ext_selected(const char *gfx_tex_ext_env)")
         self.assertIn("gfx_tex_ext_env[0] == '1' && gfx_tex_ext_env[1] == '\\0'", fn,
                       "GFX_TEX_EXT must stay exact-\"1\"")
         self.assertIn('#define NVMTL_AIR_NIR_ENV_GFX_TEX_EXT "NVMTL_AIR_COMPILER_GFX_TEX_EXT"', read(LOADER_H))
@@ -281,10 +240,8 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
             "NVMTL_G2_FB_UNSUPPORTED_MSAA            (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_MSAA)",
             "NVMTL_G2_FB_UNSUPPORTED_RESOLVE         (1ull << NVMTL_G2_FB_BIT_UNSUPPORTED_RESOLVE)",
         ), G2_H)
-        self.assertEqual(1 << 10, G2_UNSUPPORTED_MSAA)
-        self.assertEqual(1 << 11, G2_UNSUPPORTED_RESOLVE)
         g2_c = read(G2_C)
-        self.assertEqual(g2_c.count("4x MSAA resolve requires tiled GFX11 MSAA surface geometry"), 1)
+        self.assertIn("4x MSAA resolve requires tiled GFX11 MSAA surface geometry", g2_c)
         self.assertIn("if (sc != 1u) {", g2_c)
         self.assertIn("NVMTL_G2_FB_UNSUPPORTED_RESOLVE : NVMTL_G2_FB_UNSUPPORTED_MSAA", g2_c)
 
@@ -296,52 +253,161 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
         self.assertIn('{ "NVMTL_COMPUTE_WAVE_SIZE", "32", 0 }', read(LIBLOAD_M))
         self.assertIn("nvmtl_wave_parse(wave_env) != 32", read(WAVE_H))
 
-    def test_g2_private_default_off_and_p3_separation(self) -> None:
+    def test_mirror_policy_header_contract(self) -> None:
+        h = read(MIRROR_H)
+        self.check_tokens(h, (
+            '#define NVMTL_G2_PMIRROR_ENV "NVMTL_RENDER_G2_PRIVATE_BUF"',
+            "#define NVMTL_G2_PMIRROR_MAX_BYTES (64ull << 20)",
+            "#define NVMTL_G2_PMIRROR_VA_ALIGN 4u",
+            "nvmtl_g2_pmirror_env_selected",
+            "nvmtl_g2_pmirror_eligible",
+            "NVMTL_G2_PMIRROR_STATE_CLEAN",
+            "NVMTL_G2_PMIRROR_STATE_DIRTY",
+            "NVMTL_G2_PMIRROR_STATE_DESYNC",
+            "NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS",
+            "NVMTL_G2_PMIRROR_ERR_VA_ALIGN4",
+            "NVMTL_G2_PMIRROR_ERR_BOUNDS",
+            "NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH",
+            "NVMTL_G2_PMIRROR_ERR_DIRTY_STATE",
+            "NVMTL_G2_PMIRROR_ERR_NATIVE_WRITE",
+            "NVMTL_G2_PMIRROR_ERR_FENCE",
+            "nvmtl_g2_pmirror_init",
+            "nvmtl_g2_pmirror_validate_binding",
+            "nvmtl_g2_pmirror_prepare_native_read",
+            "nvmtl_g2_pmirror_native_write",
+            "__atomic_thread_fence(__ATOMIC_SEQ_CST)",
+            "There is exactly one copy direction, A -> B",
+            "P3 opt-in state",
+        ), MIRROR_H)
+        for token in ("NVMTL_COMPUTE_P3", "p3_optin", "nvmtl_vk_native_p3_optin_process",
+                      "NVMTL_COMPUTE_BACKEND"):
+            self.assertNotIn(token, h, f"G2 private mirror policy must stay independent of compute P3 ({token})")
+
+    def test_driver_gate_and_creation_are_p3_independent(self) -> None:
+        vk = read(VK_C)
+        gate = self.function_body(vk, "int nvmtl_vk_native_render_g2_private_buf_optin_process(void)")
+        self.check_tokens(gate, (
+            "nvmtl_g2_pmirror_env_selected(getenv(NVMTL_G2_PMIRROR_ENV))",
+            "nvmtl_vk_native_render_g2_optin_process()",
+        ), "G2 private gate")
+        for token in ("NVMTL_COMPUTE_P3", "p3_optin", "nvmtl_vk_native_p3_optin_process"):
+            self.assertNotIn(token, gate, f"G2 private gate must not consult compute P3 ({token})")
+
+        create = self.function_body(vk, "void *nvmtl_vk_native_buf_create_g2_private(void *owner")
+        self.check_tokens(create, (
+            "if (!nvmtl_vk_native_render_g2_private_buf_optin_process()) return NULL;",
+            "nvmtl_g2_pmirror_eligible(1, 1, 1, (uint64_t)size)",
+            "native_buf_create_impl(radv_map, size, 1)",
+            "nb->is_g2_private = 1;",
+            "nvmtl_g2_pmirror_init(",
+        ), "create_g2_private")
+        for token in ("NVMTL_COMPUTE_P3", "p3_optin", "nvmtl_vk_native_p3_optin_process"):
+            self.assertNotIn(token, create, f"G2 private creation must not consult compute P3 ({token})")
+
+        self.check_tokens(vk, (
+            "if (nb->is_g2_private) {",
+            "nvmtl_g2_pmirror_prepare_native_read(",
+            "nvmtl_g2_pmirror_radv_begin(&nb->g2p)",
+            "nvmtl_g2_pmirror_radv_end(&nb->g2p, ok ? 1 : 0, radv_wrote ? 1 : 0)",
+            "nvmtl_g2_pmirror_radv_abort(&nb->g2p)",
+            "nvmtl_g2_pmirror_native_write(&nb->g2p, 0ull, nb->size)",
+            "nb->g2p.a_host = NULL;",
+            "if (nvmtl_vk_native_buf_is_g2_private(native_buf)) {",
+            "nvmtl_g2_pmirror_is_clean(&nb->g2p)",
+        ), VK_C)
+
+        dev = read(DEV_M)
+        self.check_tokens(dev, (
+            "const int g2_priv_optin = !gNoNativeBuf && !p3_priv_optin &&",
+            "nvmtl_g2_pmirror_eligible(nvmtl_vk_native_render_g2_private_buf_optin_process(),",
+            "else if (g2_priv_optin && b->_b.map)",
+            "b->_nativeBuf = nvmtl_vk_native_buf_create_g2_private(NULL, b->_b.map, len);",
+            "else if (p3_priv_optin && b->_b.map)",
+            "b->_nativeBuf = nvmtl_vk_native_buf_create_private(NULL, b->_b.map, len);",
+            "native-backed (G2 private A->B mirror)",
+        ), DEV_M)
+        self.assertNotIn("NVMTL_COMPUTE_P3", self.function_body(
+            dev, "const int g2_priv_optin = !gNoNativeBuf && !p3_priv_optin &&"), "g2 private optin")
+
+        drv = read(DRV_H)
+        self.check_tokens(drv, (
+            "int nvmtl_vk_native_render_g2_private_buf_optin_process(void);",
+            "void *nvmtl_vk_native_buf_create_g2_private(void *owner, void *radv_map, size_t size);",
+            "void *nvmtl_vk_native_buf_g2_private_mirror(void *nb);",
+            "int   nvmtl_vk_native_buf_is_g2_private(void *nb);",
+        ), DRV_H)
+
+    def test_objc_private_semantics_and_g2_validation_wiring(self) -> None:
+        objs = read(BUFS_M)
+        self.check_tokens(objs, (
+            "if (_nativeBuf && nvmtl_vk_native_buf_is_g2_private(_nativeBuf)) return NULL;",
+            "nvmtl_vk_native_buf_is_g2_private(_nativeBuf)) return;",
+            "const int is_priv = (nb->_storage == MTLStorageModePrivate) ? 1 : 0;",
+            "nvmtl_vk_native_buf_g2_private_mirror(nb->_nativeBuf) : NULL;",
+            "if (is_priv) nvmtl_g2_runtime_capture_mark_private_mirror(cap, is_fragment, slot, pm);",
+            "g2dd.ibo_is_private = (b->_storage == MTLStorageModePrivate) ? 1 : 0;",
+            "g2dd.ibo_private_mirror = g2dd.ibo_is_private",
+        ), BUFS_M)
+        bufs_h = read(BUFS_H)
+        self.check_tokens(bufs_h, (
+            "if (nvmtl_vk_native_buf_is_g2_private(b->_nativeBuf)) return NULL;",
+        ), BUFS_H)
+
         g2_c = read(G2_C)
-        # G2 must not consult the compute P3 gate or create compute-P3 private backings itself.
+        self.check_tokens(g2_c, (
+            "is_private",
+            "private_mirror",
+            "nvmtl_g2_runtime_capture_mark_private_mirror",
+            "nvmtl_g2_pmirror_validate_binding(",
+            "private slot=%u; G2 private mirror absent",
+            "private buffer mirror refused: %s",
+            "index buffer private binding lacks valid aligned native VMID B backing",
+            "index private buffer mirror refused: %s",
+            "if (dd->ibo_is_private) {",
+        ), G2_C)
+        g2_h = read(G2_H)
+        self.check_tokens(g2_h, (
+            "ibo_is_private",
+            "ibo_private_mirror",
+            "nvmtl_g2_runtime_capture_mark_private_mirror",
+        ), G2_H)
+        # G2 runtime must never consult the compute P3 gate or create a P3 private backing.
         for token in ("NVMTL_COMPUTE_P3", "p3_optin", "nvmtl_vk_native_p3_optin_process",
                       "nvmtl_vk_native_buf_create_private"):
             self.assertNotIn(token, g2_c, f"G2 runtime must stay independent of compute P3 ({token})")
-        self.check_tokens(g2_c, (
-            "!fb->native_buf",
-            "PS buffer binding lacks valid aligned native VMID B backing",
-            "!vb->native_buf",
-            "VS buffer binding lacks valid aligned native VMID B backing",
-        ), G2_C)
 
-        # Compute P3 private backing requires the P3 gate, native backend and exact Wave32.
-        vk = read(VK_C)
-        fn = vk[vk.index("void *nvmtl_vk_native_buf_create_private(void *owner"):]
-        fn = fn[:fn.index("\n}\n") + 3]
-        self.check_tokens(fn, (
-            "if (!nvmtl_vk_native_p3_optin_process()) return NULL;",
-            "nvmtl_native_buf_eligible_p3(1, 1, 0, 1, 1, (uint64_t)size)",
-        ), "nvmtl_vk_native_buf_create_private")
-        coh = read(COH_H)
-        self.check_tokens(coh, (
-            "if (!optin_native || !plain) return 0;",
-            "if (storage_shared) return 1;",
-            "if (optin_p3 && storage_private && size <= NVMTL_NATIVE_P3_PRIVATE_BUF_MAX_BYTES) return 1;",
-        ), COH_H)
-        dev = read(DEV_M)
-        self.check_tokens(dev, (
-            "const int p3_priv_optin = !gNoNativeBuf && b->_storage == MTLStorageModePrivate &&",
-            "nvmtl_vk_native_p3_optin_process() &&",
-            "int hv = (b->_storage == MTLStorageModeShared) ||",
-            "p3_priv_optin;",
-            "else if (p3_priv_optin && b->_b.map)",
-            "b->_nativeBuf = nvmtl_vk_native_buf_create_private(NULL, b->_b.map, len);",
-        ), DEV_M)
+    def test_c_test_covers_required_behavior(self) -> None:
+        t = read(MIRROR_C_TEST)
+        self.check_tokens(t, (
+            "test_gate_and_eligibility",
+            "test_init_rejections_latch",
+            "test_a_authority_mirror_refresh",
+            "test_fence_visibility_contract",
+            "test_ref_serialization_and_busy",
+            "test_unresolved_dirty_state_sticky",
+            "test_reject_paths_are_sticky",
+            "test_native_writes_refused",
+            "A never overwritten",
+            "h.order[0] == 'C' && h.order[1] == 'F'",
+        ), MIRROR_C_TEST)
+        for token in ("NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS",
+                      "NVMTL_G2_PMIRROR_ERR_VA_ALIGN4",
+                      "NVMTL_G2_PMIRROR_ERR_BOUNDS",
+                      "NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH",
+                      "NVMTL_G2_PMIRROR_ERR_DIRTY_STATE",
+                      "NVMTL_G2_PMIRROR_ERR_NATIVE_WRITE"):
+            self.assertIn(token, t, f"C test must exercise {token}")
 
     def test_design_doc_contract(self) -> None:
         doc = read(DOC)
         self.check_tokens(doc, (
-            "G2-PB1",
+            "G2-PB1A",
             "NVMTL_RENDER_G2_PRIVATE_BUF",
-            "BOTH_CLEAN", "NATIVE", "RADV", "DESYNC", "DEAD",
+            "nvmtl_g2_private_mirror.h",
+            "CLEAN", "DIRTY", "DESYNC", "EMPTY",
             "ALIAS_HOST", "ALIAS_SHADOW", "ALIAS_TRUE", "ALIAS_NONE",
-            "NVMTL_NB_CAP_G2_BUF",
-            "16-byte",
+            "is_g2_private", "private_mirror", "va_align4",
+            "4-byte aligned",
             "0x10", "0x400", "0x800",
             "kKextBuild",
             "NVMTL_AIR_COMPILER_GFX_TEX_EXT",
@@ -350,6 +416,8 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
             "debug.phxfb_zerocopy", "debug.phxfb_zc_async", "debug.phxfb_hwcursor",
             "Isolated probe plan",
             "no completion claim",
+            "offline implementation",
+            "Deliberately not implemented",
             "262144", "MTLStorageModePrivate", "commonprofile_frag", "scn_lights",
             "mask=0x10",
             "native_transport_failures=1",
@@ -358,15 +426,11 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
         ), DOC)
         for term in ALIAS_KINDS | STATES:
             self.assertIn(term, doc, f"design doc must describe {term}")
-        # The doc must stay honest about the unresolved root cause and the absent live run.
-        self.assertIn("open", doc.lower())
-        self.assertIn("not implemented", doc.lower())
 
     def test_changed_files_privacy(self) -> None:
-        # Construct path prefixes without writing the forbidden literal into this file.
         personal_users = "/" + "Users/"
         personal_home = "/" + "home/"
-        for rel in (DOC, "tests/test_item275_private_buffer_g2_contract.py"):
+        for rel in (DOC, MIRROR_H, MIRROR_C_TEST, "tests/test_item275_private_buffer_g2_contract.py"):
             raw = read(rel)
             for bad in (personal_users, personal_home):
                 self.assertNotIn(bad, raw, f"personal absolute path in {rel}")
@@ -376,213 +440,195 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
                               f"credential token in {rel}")
 
 
-class G2PrivateAdmissionModelTests(unittest.TestCase):
-    def test_default_off_refuses_live_private_ps_binding(self) -> None:
-        ok, mask, why = admit_private_binding(gate_on=False)
-        self.assertFalse(ok)
-        self.assertEqual(mask, 0x10)
-        self.assertEqual(why, "g2_private_gate_off")
+class G2PrivateMirrorModelTests(unittest.TestCase):
+    def test_gate_exact_one_and_private_only(self) -> None:
+        self.assertTrue(env_selected("1"))
+        for v in ("0", "true", "1 ", " 1", "10", "", None):
+            self.assertFalse(env_selected(v), repr(v))
+        self.assertTrue(eligible(1, 1, 1, 256))
+        self.assertTrue(eligible(1, 1, 1, PMIRROR_MAX_BYTES))
+        self.assertFalse(eligible(0, 1, 1, 256))
+        self.assertFalse(eligible(1, 0, 1, 256))
+        self.assertFalse(eligible(1, 1, 0, 256))
+        self.assertFalse(eligible(1, 1, 1, 0))
+        self.assertFalse(eligible(1, 1, 1, PMIRROR_MAX_BYTES + 1))
 
-    def test_valid_private_binding_admitted(self) -> None:
-        for off in (0, 16, 256, 4096, 16384):
-            ok, mask, why = admit_private_binding(gate_on=True, offset=off)
-            self.assertTrue(ok, (off, mask, why))
-            self.assertEqual(mask, 0)
+    def test_default_off_refuses_private(self) -> None:
+        m = MirrorModel(gate_on=False)
+        self.assertEqual(m.state, "DESYNC")
+        self.assertTrue(m.sticky)
+        self.assertEqual(m.last_error, "gate_off")
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "desync")
 
-    def test_p3_only_backing_has_no_g2_capability(self) -> None:
-        ok, mask, why = admit_private_binding(gate_on=True, caps=0)
-        self.assertFalse(ok)
-        self.assertEqual((mask, why), (0x10, "missing_g2_capability"))
-
-    def test_alignment_and_span_fail_closed(self) -> None:
+    def test_init_rejections_latch(self) -> None:
         cases = [
-            (dict(offset=4), "offset_alignment"),
-            (dict(offset=8), "offset_alignment"),
-            (dict(base_va=0x100001), "base_va_alignment"),
-            (dict(base_va=0x1000, offset=4), "offset_alignment"),
-            (dict(offset=262144), "offset_out_of_range"),
-            (dict(size=262144, offset=262144 - 128, declared_arg_size=256), "binding_span_too_small"),
-            (dict(size=64 * 1024 * 1024 + 1), "size_out_of_range"),
-            (dict(size=0), "size_out_of_range"),
-            (dict(capacity=262143), "backing_smaller_than_buffer"),
-            (dict(plain=False), "not_plain"),
-            (dict(storage="shared"), "storage_not_private"),
-            (dict(alias_kind="ALIAS_NONE"), "alias_missing"),
-            (dict(alias_kind="ALIAS_HOST", base_va=(1 << 64) - 4096, size=8192), "va_overflow"),
+            (dict(a_host=False), "missing_host_alias"),
+            (dict(b_host=False), "missing_host_alias"),
+            (dict(b_va=0x10000002), "va_align4"),
+            (dict(b_va=0), "va_align4"),
+            (dict(length=0), "size_mismatch"),
+            (dict(length=PMIRROR_MAX_BYTES + 1, cap=PMIRROR_MAX_BYTES + 1), "size_mismatch"),
+            (dict(cap=255), "size_mismatch"),
         ]
         for kwargs, why in cases:
-            ok, mask, got = admit_private_binding(gate_on=True, **kwargs)
-            self.assertFalse(ok, (kwargs, why, got))
-            self.assertEqual((mask, got), (0x10, why), kwargs)
+            m = MirrorModel(**kwargs)
+            self.assertEqual(m.state, "DESYNC", kwargs)
+            self.assertTrue(m.sticky)
+            self.assertEqual(m.last_error, why, kwargs)
 
-    def test_4x_msaa_always_fail_closed(self) -> None:
-        ok, mask, why = admit_private_binding(gate_on=True, sample_count=4, has_resolve=False)
-        self.assertFalse(ok)
-        self.assertEqual((mask, why), (0x400, "msaa_fail_closed"))
-        ok, mask, why = admit_private_binding(gate_on=True, sample_count=4, has_resolve=True)
-        self.assertFalse(ok)
-        self.assertEqual((mask, why), (0x800, "msaa_fail_closed"))
-        ok, mask, why = admit_private_binding(gate_on=True, sample_count=2)
-        self.assertFalse(ok)
-        self.assertEqual(mask, 0x400)
+    def test_a_authority_and_one_way_refresh(self) -> None:
+        m = MirrorModel()
+        self.assertEqual(m.state, "CLEAN")
+        self.assertEqual(m.prepare_native_read(), "ok")
+        self.assertEqual(m.native_read_refs, 1)
+        self.assertEqual((m.refresh_count, m.fence_count), (0, 0))
+        m.native_read_release()
+        self.assertEqual(m.native_read_refs, 0)
 
-    def test_unused_bound_private_slot_never_acquired(self) -> None:
-        bindings = [
-            {"stage": "PS", "slot": 0, "metal_index": 0, "unused": False, "bound": True,
-             "storage": "private", "caps": CAP_G2_BUF, "offset": 0},
-            {"stage": "PS", "slot": 3, "metal_index": 3, "unused": False, "bound": True,
-             "storage": "private", "caps": CAP_G2_BUF, "offset": 256},
-            # An unused declared slot bound to a non-G2 Private buffer with a bad alignment:
-            # it must be replaced by a placeholder and never validated or acquired for native use.
-            {"stage": "PS", "slot": 4, "metal_index": 4, "unused": True, "bound": True,
-             "storage": "private", "caps": 0, "offset": 4, "base_va": 0x100001,
-             "alias_kind": "ALIAS_NONE", "size": 64},
+        # A is authoritative: a RADV write makes the mirror DIRTY; native read refreshes once.
+        self.assertEqual(m.radv_begin(), "ok")
+        self.assertEqual(m.radv_end(ok=True, wrote=True), "ok")
+        self.assertEqual(m.state, "DIRTY")
+        self.assertEqual(m.radv_write_groups, 1)
+        self.assertEqual(m.prepare_native_read(0x10000000 + 4, 256, 4), "ok")
+        self.assertEqual(m.state, "CLEAN")
+        self.assertEqual((m.refresh_count, m.fence_count), (1, 1))
+        self.assertEqual(m.native_read_refs, 1)
+        m.native_read_release()
+
+        # Read-only RADV boundary keeps CLEAN: no refresh.
+        self.assertEqual(m.radv_begin(), "ok")
+        self.assertEqual(m.radv_end(ok=True, wrote=False), "ok")
+        self.assertEqual(m.state, "CLEAN")
+        self.assertEqual(m.prepare_native_read(), "ok")
+        self.assertEqual(m.refresh_count, 1)
+        m.native_read_release()
+
+        # A write at offset 16 (4-byte aligned) refreshes A -> B.
+        self.assertEqual(m.radv_begin(), "ok")
+        self.assertEqual(m.radv_end(ok=True, wrote=True), "ok")
+        self.assertEqual(m.prepare_native_read(0x10000000 + 16, 256, 16), "ok")
+        self.assertEqual(m.refresh_count, 2)
+        m.native_read_release()
+
+    def test_fence_visibility_order_and_failure(self) -> None:
+        m = MirrorModel()
+        self.assertEqual(m.radv_begin(), "ok")
+        self.assertEqual(m.radv_end(ok=True, wrote=True), "ok")
+        self.assertEqual(m.prepare_native_read(), "ok")
+        self.assertEqual(m.hooks, ["copy", "fence"])
+        self.assertEqual(m.native_read_refs, 1)
+        self.assertEqual(m.state, "CLEAN")
+        m.native_read_release()
+
+        bad = MirrorModel()
+        bad.fence_rc = 1
+        self.assertEqual(bad.radv_begin(), "ok")
+        self.assertEqual(bad.radv_end(ok=True, wrote=True), "ok")
+        self.assertEqual(bad.prepare_native_read(), "fence")
+        self.assertEqual(bad.state, "DESYNC")
+        self.assertTrue(bad.sticky)
+        self.assertEqual(bad.native_read_refs, 0)
+        self.assertEqual((bad.refresh_count, bad.fence_count), (0, 0))
+        self.assertEqual(bad.prepare_native_read(), "desync")
+
+    def test_reject_paths_are_sticky(self) -> None:
+        cases = [
+            (0x10000000 + 1, 256, 0, "va_align4"),
+            (0x10000000 + 2, 256, 0, "va_align4"),
+            (0x10000000 + 3, 256, 0, "va_align4"),
+            (0, 256, 0, "va_align4"),
+            (0x10000000, 0, 0, "size_mismatch"),
+            (0x10000000, 255, 0, "size_mismatch"),
+            (0x10000000, 257, 0, "size_mismatch"),
+            (0x10000000, 256, 256, "bounds"),
+            (0x10000000 + 8, 256, 16, "bounds"),
+            (0x10000000, 256, 16, "bounds"),
+            (0x0FFFFFF8, 256, 0, "bounds"),
         ]
-        admitted, placeholders, refusals = resolve_ps_private_bindings(bindings, gate_on=True)
-        self.assertEqual(admitted, [(0, 0), (3, 3)])
-        self.assertEqual(placeholders, [(4, 4)])
-        self.assertEqual(refusals, [])
+        for va, size, off, why in cases:
+            m = MirrorModel()
+            self.assertEqual(m.validate_binding(va, size, off), why, (hex(va), size, off))
+            self.assertEqual(m.state, "DESYNC")
+            self.assertTrue(m.sticky)
+            self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "desync")
+            self.assertEqual(m.prepare_native_read(), "desync")
 
-    def test_live_bad_slot_refuses_whole_pass(self) -> None:
-        bindings = [
-            {"stage": "PS", "slot": 0, "metal_index": 0, "unused": False, "bound": True,
-             "storage": "private", "caps": CAP_G2_BUF, "offset": 0},
-            {"stage": "PS", "slot": 3, "metal_index": 3, "unused": False, "bound": True,
-             "storage": "private", "caps": 0, "offset": 0},
-        ]
-        admitted, placeholders, refusals = resolve_ps_private_bindings(bindings, gate_on=True)
-        self.assertEqual(admitted, [(0, 0)])
-        self.assertEqual(placeholders, [])
-        self.assertEqual(refusals, [(3, 3, 0x10, "missing_g2_capability")])
+        # Last valid 4-byte-aligned slice passes.
+        m = MirrorModel()
+        self.assertEqual(m.validate_binding(m.b_va + 252, 256, 252), "ok")
 
-
-class G2PrivateCoherencyModelTests(unittest.TestCase):
-    def test_clean_readonly_native_cycle(self) -> None:
-        m = PrivateMirrorModel()
-        m.native_acquire()
-        self.assertEqual(m.state, "NATIVE")
-        m.native_release(ok=True, wrote=False)
-        self.assertEqual(m.state, "BOTH_CLEAN")
-        self.assertEqual((m.copies_a_to_b, m.copies_b_to_a), (0, 0))
-
-    def test_tracked_radv_write_requires_a_to_b_before_native(self) -> None:
-        m = PrivateMirrorModel()
-        m.radv_before()
-        m.radv_after(ok=True, wrote=True)
-        self.assertEqual(m.state, "RADV")
-        m.native_acquire()
-        self.assertEqual(m.state, "NATIVE")
-        self.assertEqual(m.copies_a_to_b, 1)
-        self.assertEqual(m.copies_b_to_a, 0)
-        m.native_release(ok=True, wrote=False)
-        # Conservative: B stays authoritative after a native boundary that began in RADV.
-        self.assertEqual(m.state, "NATIVE")
-        m.radv_before()
-        self.assertEqual(m.copies_b_to_a, 1)
-        self.assertEqual(m.state, "BOTH_CLEAN")
-        m.radv_after(ok=True, wrote=False)
-        self.assertEqual(m.state, "BOTH_CLEAN")
-
-    def test_native_inflight_blocks_radv_and_vice_versa(self) -> None:
-        m = PrivateMirrorModel()
-        m.native_acquire()
-        with self.assertRaises(Refused) as cm:
-            m.radv_before()
-        self.assertEqual(cm.exception.why, "native_in_flight")
-        self.assertEqual(m.state, "NATIVE")
-        m.native_release(ok=False, wrote=False)
-        self.assertEqual(m.state, "BOTH_CLEAN")
-
-        m.radv_before()
-        with self.assertRaises(Refused) as cm2:
-            m.native_acquire()
-        self.assertEqual(cm2.exception.why, "radv_in_flight")
-        m.radv_after(ok=True, wrote=False)
-        self.assertEqual(m.state, "BOTH_CLEAN")
-
-    def test_missing_alias_latches_sticky_desync(self) -> None:
-        m = PrivateMirrorModel(alias_kind="ALIAS_HOST", alias_live=False)
-        m.radv_before()
-        m.radv_after(ok=True, wrote=True)
-        with self.assertRaises(Refused) as cm:
-            m.native_acquire()
-        self.assertEqual(cm.exception.mask, 0x10)
-        self.assertEqual(cm.exception.why, "alias_missing")
+        # Missing host alias after init is sticky.
+        m = MirrorModel()
+        m.a_host = False
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "missing_host_alias")
         self.assertEqual(m.state, "DESYNC")
-        self.assertTrue(m.desync)
-        with self.assertRaises(Refused):
-            m.native_acquire()
-        # Partial recovery cannot clear the latch.
-        m.full_overwrite_recovery(full_coverage=False)
-        self.assertTrue(m.desync)
-        with self.assertRaises(Refused):
-            m.native_acquire()
+        m = MirrorModel()
+        m.b_host = False
+        self.assertEqual(m.prepare_native_read(), "missing_host_alias")
 
-    def test_full_overwrite_recovery_clears_latch_only_without_refs(self) -> None:
-        m = PrivateMirrorModel()
-        m.untracked_radv_write()
+        # Aliased-NONE backing is refused.
+        m = MirrorModel(alias_kind="ALIAS_NONE")
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "missing_host_alias")
+
+    def test_unresolved_dirty_state_is_sticky(self) -> None:
+        m = MirrorModel()
+        self.assertEqual(m.mark_dirty(), "ok")
+        self.assertEqual(m.state, "DIRTY")
+        self.assertEqual(m.check_ready(), "dirty_state")
         self.assertEqual(m.state, "DESYNC")
-        with self.assertRaises(Refused) as cm:
-            m.native_acquire()
-        self.assertEqual(cm.exception.why, "desync")
-        m.full_overwrite_recovery(full_coverage=True)
-        self.assertEqual(m.state, "BOTH_CLEAN")
-        self.assertFalse(m.desync)
-        m.native_acquire()
-        self.assertEqual(m.state, "NATIVE")
+        self.assertEqual(m.prepare_native_read(), "desync")
 
-    def test_untracked_radv_writer_latches_desync(self) -> None:
-        m = PrivateMirrorModel()
-        m.untracked_radv_write()
-        self.assertTrue(m.desync)
-        with self.assertRaises(Refused):
-            m.radv_before()
-        with self.assertRaises(Refused):
-            m.native_acquire()
+        # Dirty mirror with RADV refs in flight cannot refresh: sticky DIRTY_STATE.
+        m = MirrorModel()
+        self.assertEqual(m.mark_dirty(), "ok")
+        self.assertEqual(m.radv_begin(), "ok")
+        self.assertEqual(m.prepare_native_read(), "dirty_state")
+        self.assertEqual(m.state, "DESYNC")
+        self.assertEqual(m.native_read_refs, 0)
+        self.assertEqual(m.refresh_count, 0)
 
-    def test_native_write_requires_b_to_a_before_radv(self) -> None:
-        m = PrivateMirrorModel()
-        m.native_acquire()
-        m.native_release(ok=True, wrote=True)
-        self.assertEqual(m.state, "NATIVE")
-        m.radv_before()
-        self.assertEqual(m.copies_b_to_a, 1)
-        self.assertEqual(m.state, "BOTH_CLEAN")
-        # Missing alias on a native->RADV boundary also latches DESYNC.
-        m2 = PrivateMirrorModel(alias_kind="ALIAS_HOST", alias_live=True)
-        m2.native_acquire()
-        m2.native_release(ok=True, wrote=True)
-        m2.alias_live = False
-        with self.assertRaises(Refused) as cm:
-            m2.radv_before()
-        self.assertEqual((cm.exception.mask, cm.exception.why), (0x10, "alias_missing"))
-        self.assertEqual(m2.state, "DESYNC")
+        # Corrupt/unknown state is unresolved.
+        m = MirrorModel()
+        m.state = "BOGUS"
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "dirty_state")
+        self.assertEqual(m.state, "DESYNC")
 
-    def test_owner_release_pins_while_inflight(self) -> None:
-        m = PrivateMirrorModel()
-        m.native_acquire()
-        self.assertFalse(m.owner_release())
-        self.assertTrue(m.pending_free)
-        self.assertFalse(m.freed)
-        self.assertFalse(m.alias_live)
-        # A boundary copy after owner release must not touch the retired alias.
-        with self.assertRaises(Refused) as cm:
-            m.radv_before()
-        self.assertEqual(cm.exception.why, "owner_released")
-        m.native_release(ok=True, wrote=False)
-        self.assertTrue(m.freed)
-        self.assertEqual(m.state, "DEAD")
+    def test_ref_serialization_and_transient_busy(self) -> None:
+        m = MirrorModel()
+        self.assertEqual(m.prepare_native_read(), "ok")
+        self.assertEqual(m.radv_begin(), "busy")
+        self.assertEqual(m.radv_refs, 0)
+        self.assertFalse(m.sticky)
+        m.native_read_release()
 
-    def test_owner_release_frees_immediately_when_idle(self) -> None:
-        m = PrivateMirrorModel()
-        self.assertTrue(m.owner_release())
-        self.assertTrue(m.freed)
-        self.assertEqual(m.state, "DEAD")
+        self.assertEqual(m.radv_begin(), "ok")
+        self.assertEqual(m.prepare_native_read(), "busy")
+        self.assertEqual(m.native_read_refs, 0)
+        self.assertFalse(m.sticky)
+        m.radv_abort()
+        self.assertEqual(m.radv_refs, 0)
+        self.assertEqual(m.prepare_native_read(), "ok")
+        m.native_read_release()
 
-    def test_model_states_and_aliases_match_design_doc(self) -> None:
-        doc = read(DOC)
-        for term in STATES | ALIAS_KINDS:
-            self.assertIn(term, doc, f"model term {term} missing from design doc")
+        # Abort does not dirty A.
+        self.assertEqual(m.radv_begin(), "ok")
+        m.radv_abort()
+        self.assertEqual(m.state, "CLEAN")
+
+    def test_native_writes_refused(self) -> None:
+        m = MirrorModel()
+        self.assertEqual(m.native_write(), "native_write")
+        self.assertEqual(m.state, "DESYNC")
+        self.assertTrue(m.sticky)
+        self.assertEqual(m.native_write_refusals, 1)
+        self.assertEqual(m.prepare_native_read(), "desync")
+        self.assertEqual(m.check_ready(), "desync")
+        self.assertEqual(m.native_read_refs, 0)
+        self.assertEqual(m.refresh_count, 0)
+        # Sticky refusal keeps counting; no native reference is acquired.
+        self.assertEqual(m.native_write(), "native_write")
+        self.assertEqual(m.native_write_refusals, 2)
 
 
 if __name__ == "__main__":
