@@ -18,6 +18,7 @@
 
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_air_nir_isa_cache.h"
+#include "nvmtl_gfx11_spi_baryc.h"
 #include "nvmtl_native_compute.h"
 #include "nvmtl_pm4_compute.h"
 
@@ -1153,6 +1154,8 @@ static void test_phase14_funcconst_argbuf_gate_before_dlopen(void)
     clear_env();
     set_env("native", "nir", "/nonexistent/nullarc-phase14-compute.dylib");
     setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    /* Wave 18C FC graduation: FC is default-ON, so pin the exact FC=0 kill-switch for the FC refusals. */
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
     opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         memset(&c, 0, sizeof c);
@@ -1171,6 +1174,20 @@ static void test_phase14_funcconst_argbuf_gate_before_dlopen(void)
     CHECK_EQ_U64(t.dlopen_failures, 0);
     CHECK_EQ_U64(t.dlopen_ok, 0);
     CHECK_EQ_U64(t.hits, 0);
+
+    /* Wave 18C: with the default env (FC unset) the FC module is admitted past the pre-dlopen guard and
+     * reaches the missing dylib. */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-phase14-compute-fc-default.dylib");
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(fc1, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 0);
+    CHECK_EQ_U64(t.dlopen_failures, 1);
 
     /* A plain compute module without the new metadata is not over-blocked: it reaches dlopen. */
     nvmtl_air_nir_loader_reset();
@@ -1229,6 +1246,8 @@ static void test_graphics_phase14_gate_before_dlopen(void)
     clear_env();
     setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
     setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase14-gfx.dylib", 1);
+    /* Wave 18C FC graduation: FC is default-ON, so pin the exact FC=0 kill-switch for the FC refusals. */
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
     CHECK_EQ_U32(nvmtl_air_nir_graphics_enabled(), 1u);
 
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
@@ -1250,6 +1269,19 @@ static void test_graphics_phase14_gate_before_dlopen(void)
     CHECK_EQ_U64(t.graphics_abi_unavailable, 0u);
     CHECK_EQ_U64(t.dlopen_failures, 0u);
     CHECK_EQ_U64(t.dlopen_ok, 0u);
+
+    /* Wave 18C: with the default env (FC unset) the FC graphics module reaches the missing dylib. */
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    clear_env();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-phase14-gfx-fc-default.dylib", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc1, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+    nvmtl_air_nir_graphics_result_free(&r);
 
     /* A plain graphics module reaches dlopen and fails only because the dylib is missing. */
     nvmtl_air_nir_loader_reset();
@@ -1334,9 +1366,10 @@ static void test_phase15_selection_rules(void)
     CHECK_EQ_U32(nvmtl_air_nir_phase15_selected("1 "), 0);
     CHECK_EQ_U32(nvmtl_air_nir_phase15_selected("1"), 1);
 
-    /* Granular flags: default OFF, master switch enables all 3, granular "1" enables independently,
-     * granular "0" overrides master switch OFF. */
-    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, NULL), 0);
+    /* Granular flags: Wave 18C FC is default-ON (unset/empty -> 1, exact "0" kill-switch -> 0 overriding
+     * PHASE15=1, exact "1" -> 1, unexpected non-empty -> falls back to PHASE15 exact "1"); ARGBUF and TEX3D
+     * remain default-OFF. */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, NULL), 1);
     CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected(NULL, NULL), 0);
     CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected(NULL, NULL), 0);
 
@@ -1350,10 +1383,14 @@ static void test_phase15_selection_rules(void)
 
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "1"), 1);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected("0", "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("0", NULL), 1);   /* PHASE15=0 does not disable default-ON FC */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, ""), 1);    /* empty == unset -> default-ON */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "0"), 0);   /* kill-switch */
     CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected(NULL, "1"), 1);
     CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected(NULL, "1"), 1);
 
-    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "true"), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "true"), 0); /* unexpected value falls back to PHASE15 */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "true"), 1);
     CHECK_EQ_U32(nvmtl_air_nir_argbuf_selected("0", "1 "), 0);
     CHECK_EQ_U32(nvmtl_air_nir_tex3d_selected("true", "10"), 0);
 }
@@ -1500,22 +1537,26 @@ static void test_phase15_opt_in_unblocks_and_unsupported_stays_closed(void)
     CHECK_EQ_U64(t.unsupported_fallbacks, 2u);
     CHECK_EQ_U64(t.compile_failures, 0u);
 
-    /* Granular ARGBUF=1: unblocks ONLY ArgBuf. */
+    /* Granular ARGBUF=1: unblocks ONLY ArgBuf. Wave 18C: FC is default-ON, so pin FC=0 to verify the
+     * granular flags stay independent of each other. */
     clear_env();
     nvmtl_air_nir_loader_reset();
     nvmtl_air_nir_telemetry_reset();
     set_env("native", "nir", "/nonexistent/nullarc-phase15-ab.dylib");
     setenv("NVMTL_AIR_COMPILER_ARGBUF", "1", 1);
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
     CHECK_EQ_U32(nvmtl_air_nir_compile(ab_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
     CHECK_EQ_U32(nvmtl_air_nir_compile(fc_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
     CHECK_EQ_U32(nvmtl_air_nir_compile(t3d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
 
-    /* Granular TEX3D=1: unblocks 3D, Cube, array_ref<texture2d<...>> (including FLAG_TEXTURE), keeps FC/ArgBuf closed. */
+    /* Granular TEX3D=1: unblocks 3D, Cube, array_ref<texture2d<...>> (including FLAG_TEXTURE), keeps FC/ArgBuf
+     * closed (FC=0 kill-switch pinned for the isolation check). */
     clear_env();
     nvmtl_air_nir_loader_reset();
     nvmtl_air_nir_telemetry_reset();
     set_env("native", "nir", "/nonexistent/nullarc-phase15-tex3d.dylib");
     setenv("NVMTL_AIR_COMPILER_TEX3D", "1", 1);
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
     opts.flags = NVMTL_AIR_NIR_FLAG_TEXTURE;
     CHECK_EQ_U32(nvmtl_air_nir_compile(t3d_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
     CHECK_EQ_U32(nvmtl_air_nir_compile(tcube_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
@@ -2339,12 +2380,12 @@ static void test_phase18_base_instance_layout_contract(void)
 
 static void test_wave18a_fc_gate_audit(void)
 {
-    /* Wave 18A-2 (Item 270): graduation-readiness audit of the FC opt-in gates. NVMTL_AIR_COMPILER_FC stays
-     * exact-"1" opt-in (no default flip in this wave); NVMTL_AIR_COMPILER_FC=0 overrides
-     * NVMTL_AIR_COMPILER_PHASE15=1; FC metadata modules stay fail-closed before dlopen unless FC is active;
-     * malformed/unsupported typed specs fail closed before dlopen. */
+    /* Wave 18A-2 (Item 270) / Wave 18C (Item 273): FC gate matrix. NVMTL_AIR_COMPILER_FC is DEFAULT-ON for
+     * AIR-NIR opt-in processes; the exact "0" kill-switch still overrides NVMTL_AIR_COMPILER_PHASE15=1;
+     * unexpected non-empty values fall back to PHASE15 exact "1"; malformed/unsupported typed specs fail
+     * closed before dlopen. */
     clear_env();
-    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 0);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 1);
     setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
     CHECK_EQ_U32(nvmtl_air_nir_fc_enabled(), 1);
     setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
@@ -2389,12 +2430,12 @@ static void test_wave18a_fc_gate_audit(void)
     setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-wave18a-fc.dylib", 1);
     nullarc_air_nir_graphics_result_t r;
     char err[256];
+    /* Wave 18C: default env (FC unset) is default-ON -> FC module reaches the missing dylib. */
     memset(&r, 0, sizeof r);
     err[0] = 0;
     CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc_ll, &gopts, &r, err, sizeof err),
-                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
-    CHECK(strstr(err, "AIR function constants graphics modules are not supported at runtime (fail closed)") != NULL);
-    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
     nvmtl_air_nir_graphics_result_free(&r);
 
     /* FC=0 overrides PHASE15=1: still refused before dlopen. */
@@ -2405,6 +2446,7 @@ static void test_wave18a_fc_gate_audit(void)
     CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(fc_ll, &gopts, &r, err, sizeof err),
                  NVMTL_AIR_NIR_ERR_UNSUPPORTED);
     CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    CHECK(strstr(err, "AIR function constants graphics modules are not supported at runtime (fail closed)") != NULL);
     nvmtl_air_nir_graphics_result_free(&r);
 
     /* FC=1 admits the module past the pre-dlopen guard (reaches the missing dylib). */
@@ -2459,18 +2501,78 @@ static int w18b_fc_cache_key(const nvmtl_air_nir_cache_id_t *base,
     return nvmtl_isa_cache_compute_key(&meta, out_key) == NVMTL_ISA_OK;
 }
 
+/* Build a synthetic graphics module declaring one FC type name. */
+static void w18c_make_single_fc_ll(char *buf, size_t n, const char *type_name)
+{
+    snprintf(buf, n,
+             "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+             "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n"
+             "!3 = !{ptr addrspace(2) @fc, !\"%s\", !\"v\", i32 0, i1 true}\n"
+             "!air.function_constants = !{!3}\n",
+             type_name);
+}
+
+/* Every FC type spelling accepted by the loader's pre-dlopen type guard (Wave 18C full matrix). */
+static const char *const kW18cSupportedFcTypes[] = {
+    "bool", "bool2", "bool3", "bool4", "boolean",
+    "char", "char2", "char3", "char4",
+    "uchar", "uchar2", "uchar3", "uchar4",
+    "short", "short2", "short3", "short4",
+    "ushort", "ushort2", "ushort3", "ushort4",
+    "int", "int2", "int3", "int4",
+    "uint", "uint2", "uint3", "uint4",
+    "half", "half2", "half3", "half4",
+    "float", "float2", "float3", "float4",
+    "long", "ulong",
+};
+
+/* Build one module declaring every supported FC type (indices 0..N-1). Returns 1 on success. */
+static int w18c_make_fc_matrix_ll(char *buf, size_t cap)
+{
+    size_t off = (size_t)snprintf(buf, cap,
+                                  "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+                                  "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n!1 = !{}\n!2 = !{}\n");
+    const size_t ntypes = sizeof kW18cSupportedFcTypes / sizeof kW18cSupportedFcTypes[0];
+    for (size_t i = 0; i < ntypes; i++) {
+        if (off + 128u >= cap)
+            return 0;
+        off += (size_t)snprintf(buf + off, cap - off,
+                                "!%zu = !{ptr addrspace(2) @fc%zu, !\"%s\", !\"v%zu\", i32 %zu, i1 true}\n",
+                                i + 3u, i, kW18cSupportedFcTypes[i], i, i);
+    }
+    if (off + 64u >= cap)
+        return 0;
+    off += (size_t)snprintf(buf + off, cap - off, "!air.function_constants = !{");
+    for (size_t i = 0; i < ntypes; i++) {
+        if (off + 16u >= cap)
+            return 0;
+        off += (size_t)snprintf(buf + off, cap - off, "%s!%zu", i ? ", " : "", i + 3u);
+    }
+    if (off + 4u >= cap)
+        return 0;
+    snprintf(buf + off, cap - off, "}\n");
+    return 1;
+}
+
 static void test_wave18b_fc_gate_and_type_guard(void)
 {
-    /* Wave 18B (Item 272): FC gate matrix (exact "1" opt-in, FC=0 overrides PHASE15=1, default OFF). */
-    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, NULL), 0);
+    /* Wave 18B (Item 272) / Wave 18C (Item 273): FC gate matrix. Graduated default-ON: unset/empty -> 1;
+     * exact "1" -> 1; exact "0" kill-switch -> 0 (overrides PHASE15=1); unexpected non-empty -> PHASE15 exact
+     * "1". */
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, NULL), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, ""), 1);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", NULL), 1);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "0"), 0);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "1"), 1);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "1"), 1);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "true"), 0);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected("0", "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("0", NULL), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("0", "0"), 0);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "true"), 1);
     CHECK_EQ_U32(nvmtl_air_nir_fc_selected("true", "1"), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected("1", "1 "), 1);
+    CHECK_EQ_U32(nvmtl_air_nir_fc_selected(NULL, "1 "), 0);
 
     /* Unsupported FC types (double/struct/array/matrix/long2) fail closed pre-dlopen with deterministic
      * diagnostics on both the compute and graphics paths. */
@@ -2581,6 +2683,92 @@ static void test_wave18b_fc_gate_and_type_guard(void)
         CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 1u);
         CHECK_EQ_U64(t.dlopen_ok, 0u);
         CHECK_EQ_U64(t.graphics_compile_failures, 0u);
+    }
+
+    /* Wave 18C (Item 273) spelling alignment: the untouched live dylib's fc_type_layout() splits the base
+     * name at the first digit, so int8/uint8/int16/uint16 parse as 8/16-component 32-bit int vectors and
+     * int32/uint32/int64/uint64 exceed its component cap; none are width-matched. bfloat/double/struct/array/
+     * matrix/long2..4 and unknown spellings likewise stay strictly fail-closed pre-dlopen. */
+    static const char *const bad_spellings[] = {
+        "bfloat", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
+        "long3", "long4", "ulong2", "ulong4", "float5", "bool0", "double2", "Bool", "floatx",
+    };
+    for (size_t i = 0; i < sizeof bad_spellings / sizeof bad_spellings[0]; i++) {
+        char ll[512];
+        char want[200];
+        w18c_make_single_fc_ll(ll, sizeof ll, bad_spellings[i]);
+        snprintf(want, sizeof want,
+                 "AIR function constant type '%s' is not supported at runtime (fail closed)",
+                 bad_spellings[i]);
+
+        clear_env();
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env("native", "nir", "/nonexistent/nullarc-w18c-fc-spell.dylib");
+        setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, want) != NULL);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.dlopen_failures, 0u);
+        CHECK_EQ_U64(t.unsupported_fallbacks, 1u);
+
+        clear_env();
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env(NULL, NULL, "/nonexistent/nullarc-w18c-fc-spell.dylib");
+        setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+        setenv("NVMTL_AIR_COMPILER_FC", "1", 1);
+        memset(&gr, 0, sizeof gr);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(ll, &gopts, &gr, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK_EQ_U32(gr.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+        CHECK(strstr(gr.diagnostic, want) != NULL);
+        nvmtl_air_nir_graphics_result_free(&gr);
+    }
+
+    /* Full supported type matrix: every scalar/vector spelling accepted by air_fc_type_name_supported passes
+     * the pre-dlopen guard on both compute and graphics paths under the graduated default env (FC unset). */
+    {
+        static char matrix_ll[8192];
+        CHECK(w18c_make_fc_matrix_ll(matrix_ll, sizeof matrix_ll));
+        clear_env();
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env("native", "nir", "/nonexistent/nullarc-w18c-fc-matrix.dylib");
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(matrix_ll, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+        set_env(NULL, NULL, "/nonexistent/nullarc-w18c-fc-matrix.dylib");
+        setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+        memset(&gr, 0, sizeof gr);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(matrix_ll, &gopts, &gr, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_DLOPEN);
+        CHECK_EQ_U32(gr.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+        nvmtl_air_nir_graphics_result_free(&gr);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.unsupported_fallbacks, 0u);
+        CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 0u);
+        CHECK_EQ_U64(t.dlopen_failures, 2u);
+
+        /* Same matrix under the exact FC=0 kill-switch stays fail-closed pre-dlopen. */
+        clear_env();
+        nvmtl_air_nir_loader_reset();
+        nvmtl_air_nir_telemetry_reset();
+        set_env("native", "nir", "/nonexistent/nullarc-w18c-fc-matrix.dylib");
+        setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+        setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+        memset(&c, 0, sizeof c);
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_compile(matrix_ll, &opts, &c, err, sizeof err),
+                     NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        CHECK(strstr(err, "AIR function constants are not supported at runtime (fail closed)") != NULL);
+        nvmtl_air_nir_telemetry_get(&t);
+        CHECK_EQ_U64(t.dlopen_failures, 0u);
+        CHECK_EQ_U64(t.unsupported_fallbacks, 1u);
     }
 
     /* PHASE15=1 + FC=0 keeps the default fail-closed FC refusal (type guard is never reached). */
@@ -2715,6 +2903,496 @@ static void test_wave18b_fc_cache_key_distinctness(void)
     CHECK(memcmp(k3a.bytes, k3b.bytes, sizeof k3a.bytes) == 0);
 }
 
+/* ---- Wave 18C (Item 273): metadata-aware live-argument scan, SPI_BARYC whitelist, FC type matrix ---- */
+
+static void test_wave18c_live_texture_arg_scan(void)
+{
+    nvmtl_air_nir_telemetry t;
+    nvmtl_air_nir_compiled c;
+    nvmtl_air_nir_opts opts = make_opts(16, 16, 1);
+    nullarc_air_nir_graphics_result_t r;
+    nvmtl_air_nir_graphics_opts gopts;
+    char err[512];
+
+    static const char gfx_unused_cube_live_2darr[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5, !6}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!4 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texturecube<float, access::sample>\", !\"air.arg_name\", !\"env\", !\"air.arg_unused\"}\n"
+        "!5 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"layers\"}\n"
+        "!6 = !{i32 2, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"sampler\", !\"air.arg_name\", !\"smp\"}\n";
+    static const char gfx_unused_cube_only[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!4 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texturecube<float, access::sample>\", !\"air.arg_name\", !\"env\", !\"air.arg_unused\"}\n";
+    static const char gfx_live_cube[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0}\n"
+        "!4 = !{i32 2, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texturecube<float, access::sample>\", !\"air.arg_name\", !\"env\"}\n";
+    static const char gfx_live_2darr[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!4 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"layers\"}\n";
+    static const char gfx_unused_2darr[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!4 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"layers\", !\"air.arg_unused\"}\n";
+    static const char gfx_live_depth2d[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!4 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"depth2d<float, access::sample>\", !\"air.arg_name\", !\"dtex\"}\n";
+    static const char gfx_unused_depth2d[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!4 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"depth2d<float, access::sample>\", !\"air.arg_name\", !\"dtex\", !\"air.arg_unused\"}\n";
+    /* Malformed metadata: the entry references a missing argument node but the raw text mentions texturecube. */
+    static const char gfx_malformed_cube[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "; raw texturecube<float, access::sample> mention without a parseable argument node\n";
+    /* Malformed argument node: no leading i32 index. */
+    static const char gfx_bad_arg_node_cube[] =
+        "define <4 x float> @f() { ret <4 x float> zeroinitializer }\n"
+        "!air.fragment = !{!0}\n"
+        "!0 = !{ptr @f, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4}\n"
+        "!3 = !{!\"air.render_target\", i32 0, i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+        "!4 = !{!\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"texturecube<float, access::sample>\", !\"air.arg_name\", !\"env\"}\n";
+
+    static const char cs_unused_tex3d[] =
+        "define void @k() { ret void }\n"
+        "!air.kernel = !{!0}\n"
+        "!0 = !{ptr @k, !1, !2}\n"
+        "!1 = !{}\n"
+        "!2 = !{!3}\n"
+        "!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture3d<float, access::sample>\", !\"air.arg_name\", !\"vol\", !\"air.arg_unused\"}\n";
+    static const char cs_live_tex3d[] =
+        "define void @k() { ret void }\n"
+        "!air.kernel = !{!0}\n"
+        "!0 = !{ptr @k, !1, !2}\n"
+        "!1 = !{}\n"
+        "!2 = !{!3}\n"
+        "!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture3d<float, access::sample>\", !\"air.arg_name\", !\"vol\"}\n";
+    static const char cs_unused_2darr[] =
+        "define void @k() { ret void }\n"
+        "!air.kernel = !{!0}\n"
+        "!0 = !{ptr @k, !1, !2}\n"
+        "!1 = !{}\n"
+        "!2 = !{!3}\n"
+        "!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"arr\", !\"air.arg_unused\"}\n";
+    static const char cs_live_2darr[] =
+        "define void @k() { ret void }\n"
+        "!air.kernel = !{!0}\n"
+        "!0 = !{ptr @k, !1, !2}\n"
+        "!1 = !{}\n"
+        "!2 = !{!3}\n"
+        "!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d_array<float, access::sample>\", !\"air.arg_name\", !\"arr\"}\n";
+    static const char cs_unused_depth2d[] =
+        "define void @k() { ret void }\n"
+        "!air.kernel = !{!0}\n"
+        "!0 = !{ptr @k, !1, !2}\n"
+        "!1 = !{}\n"
+        "!2 = !{!3}\n"
+        "!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"depth2d<float, access::sample>\", !\"air.arg_name\", !\"dtex\", !\"air.arg_unused\"}\n";
+    static const char cs_live_depth2d[] =
+        "define void @k() { ret void }\n"
+        "!air.kernel = !{!0}\n"
+        "!0 = !{ptr @k, !1, !2}\n"
+        "!1 = !{}\n"
+        "!2 = !{!3}\n"
+        "!3 = !{i32 0, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"depth2d<float, access::sample>\", !\"air.arg_name\", !\"dtex\"}\n";
+
+    memset(&gopts, 0, sizeof gopts);
+    gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+    gopts.wave_size = 32u;
+    gopts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+
+    /* ---- Graphics: unused texturecube is skipped; a live texture2d_array is still GFX_TEX_EXT-gated ---- */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-w18c-live-scan.dylib", 1);
+
+    /* Unused cube only + default env: no TEX3D needed, reaches dlopen. */
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_unused_cube_only, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* Unused cube + live texture2d_array + default env (GFX_TEX_EXT OFF): the unused cube does not trip the
+     * 3D/cube guard; the live 2D-array argument is rejected with its exact index/name/type diagnostic. */
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_unused_cube_live_2darr, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK_EQ_U32(r.reason, NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE);
+    CHECK(strstr(err, "AIR texture2d_array graphics descriptors are not supported at runtime (fail closed)") != NULL);
+    CHECK(strstr(err, "live arg=1 name=layers type=texture2d_array<float, access::sample> (unused=0)") != NULL);
+    CHECK(strstr(err, "texture3d/texturecube") == NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* With GFX_TEX_EXT=1 the same module (unused cube + live 2D-array) passes both guards and reaches dlopen. */
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_unused_cube_live_2darr, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    clear_env();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-w18c-live-scan.dylib", 1);
+
+    /* Live cube: rejected pre-dlopen with exact argument detail. */
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_live_cube, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)") != NULL);
+    CHECK(strstr(err, "live arg=2 name=env type=texturecube<float, access::sample> (unused=0)") != NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* Live 2D-array: rejected when GFX_TEX_EXT is OFF, admitted to dlopen when GFX_TEX_EXT=1. */
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_live_2darr, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "live arg=0 name=layers type=texture2d_array<float, access::sample> (unused=0)") != NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_live_2darr, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    /* Unused 2D-array: skipped even with GFX_TEX_EXT OFF. */
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_unused_2darr, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* G2 depth2d gate: live rejected when OFF (exact detail), admitted when GFX_TEX_EXT=1; unused skipped. */
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(gfx_live_depth2d, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "AIR depth2d graphics descriptors are not supported at runtime (fail closed)") != NULL);
+    CHECK(strstr(err, "live arg=0 name=dtex type=depth2d<float, access::sample> (unused=0)") != NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(gfx_unused_depth2d, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+    setenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT", "1", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics_g2(gfx_live_depth2d, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_DLOPEN);
+    nvmtl_air_nir_graphics_result_free(&r);
+
+    /* Malformed metadata + raw texturecube mention: fail closed with the base diagnostic (never bypass). */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    setenv("NVMTL_AIR_GRAPHICS_COMPILER", "nir", 1);
+    setenv("NVMTL_AIR_NIR_DYLIB", "/nonexistent/nullarc-w18c-live-scan-malformed.dylib", 1);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_malformed_cube, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)") != NULL);
+    nvmtl_air_nir_graphics_result_free(&r);
+    memset(&r, 0, sizeof r);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile_graphics(gfx_bad_arg_node_cube, &gopts, &r, err, sizeof err),
+                 NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    nvmtl_air_nir_graphics_result_free(&r);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.graphics_unsupported_fallbacks, 2u);
+    CHECK_EQ_U64(t.dlopen_ok, 0u);
+
+    /* ---- Compute: unused 3D/2D-array/depth2d skipped; live ones stay strictly gated ---- */
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    set_env("native", "nir", "/nonexistent/nullarc-w18c-live-scan-cs.dylib");
+    opts.flags = 0u;
+
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_unused_tex3d, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_unused_2darr, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_unused_depth2d, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_live_tex3d, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)") != NULL);
+    CHECK(strstr(err, "live arg=0 name=vol type=texture3d<float, access::sample> (unused=0)") != NULL);
+    CHECK(c.isa == NULL);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_live_2darr, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "live arg=0 name=arr type=texture2d_array<float, access::sample> (unused=0)") != NULL);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_live_depth2d, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+    CHECK(strstr(err, "live arg=0 name=dtex type=depth2d<float, access::sample> (unused=0)") != NULL);
+    nvmtl_air_nir_telemetry_get(&t);
+    CHECK_EQ_U64(t.unsupported_fallbacks, 3u);
+    CHECK_EQ_U64(t.compile_failures, 0u);
+
+    /* Compute live 2D-array/depth2d admitted with TEX=1. */
+    setenv("NVMTL_AIR_COMPILER_TEX", "1", 1);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_live_2darr, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    memset(&c, 0, sizeof c);
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_compile(cs_live_depth2d, &opts, &c, err, sizeof err), NVMTL_AIR_NIR_ERR_DLOPEN);
+    clear_env();
+    nvmtl_air_nir_loader_reset();
+}
+
+static void test_wave18c_spi_baryc_whitelist(void)
+{
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(NVMTL_GFX11_SPI_BARYC_SAMPLE), 1);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(NVMTL_GFX11_SPI_BARYC_CENTER), 1);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(0x00010000u), 0); /* CENTROID */
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(0x00030000u), 0); /* reserved */
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(0x00100000u), 0); /* POS_FLOAT_ULC bit 20 */
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(0x01000000u), 0); /* FRONT_FACE_ALL_BITS bit 24 */
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(0x00020001u), 0); /* stray low bit */
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid_1x_raw(0xFFFFFFFFu), 0);
+
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00020000u, 0x00000000u), 1);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00020000u, 0x00000F02u), 1);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00000000u, 0x00000F02u), 1);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00000000u, 0x00000F00u), 1);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00000000u, 0x00000002u), 0);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00000000u, 0x00000000u), 0);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00010000u, 0x00000F02u), 0);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00030000u, 0x00000F02u), 0);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00100000u, 0x00000F02u), 0);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x01000000u, 0x00000F02u), 0);
+    CHECK_EQ_U32(nvmtl_gfx11_spi_baryc_valid(0x00020001u, 0x00000F02u), 0);
+
+    nullarc_air_nir_graphics_result_t r;
+    char err[256];
+
+    /* Frag-coord + interpolated inputs: CENTER (0x00000000) with POS_FLOAT_ENA (0x0F02) passes. */
+    w10_init_fragment(&r);
+    r.num_inputs = 2u;
+    r.spi_ps_input_ena = 0x00000F02u;
+    r.spi_ps_input_addr = 0x00000F02u;
+    r.spi_baryc_cntl = 0x00000000u;
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), 0);
+
+    /* Same but without POS_FLOAT_ENA: fails closed with the hex diagnostic. */
+    w10_init_fragment(&r);
+    r.num_inputs = 2u;
+    r.spi_ps_input_ena = 0x00000002u;
+    r.spi_ps_input_addr = 0x00000002u;
+    r.spi_baryc_cntl = 0x00000000u;
+    err[0] = 0;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+    CHECK(strstr(err, "PS SPI_BARYC_CNTL=0x00000000") != NULL);
+    CHECK(strstr(err, "SPI_PS_INPUT_ENA=0x00000002") != NULL);
+    CHECK(strstr(err, "allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA") != NULL);
+
+    /* SAMPLE is always accepted for interpolated inputs. */
+    w10_init_fragment(&r);
+    r.num_inputs = 2u;
+    r.spi_ps_input_ena = 0x00000002u;
+    r.spi_ps_input_addr = 0x00000002u;
+    r.spi_baryc_cntl = 0x00020000u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), 0);
+
+    /* Invalid values rejected even with POS_FLOAT_ENA set, with hex diagnostics. */
+    static const uint32_t bad_baryc[] = {
+        0x00010000u, 0x00030000u, 0x00100000u, 0x01000000u, 0x00020001u, 0xFFFFFFFFu,
+    };
+    for (size_t i = 0; i < sizeof bad_baryc / sizeof bad_baryc[0]; i++) {
+        char want[64];
+        w10_init_fragment(&r);
+        r.num_inputs = 2u;
+        r.spi_ps_input_ena = 0x00000F02u;
+        r.spi_ps_input_addr = 0x00000F02u;
+        r.spi_baryc_cntl = bad_baryc[i];
+        err[0] = 0;
+        CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+        snprintf(want, sizeof want, "PS SPI_BARYC_CNTL=0x%08x", bad_baryc[i]);
+        CHECK(strstr(err, want) != NULL);
+    }
+
+    /* num_inputs == 0 keeps the {0, 0x00020000} policy; other bits fail closed. */
+    w10_init_fragment(&r);
+    r.num_inputs = 0u;
+    r.spi_baryc_cntl = 0x00000000u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), 0);
+    w10_init_fragment(&r);
+    r.num_inputs = 0u;
+    r.spi_baryc_cntl = 0x00020000u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), 0);
+    w10_init_fragment(&r);
+    r.num_inputs = 0u;
+    r.spi_baryc_cntl = 0x00010000u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+
+    /* CENTER requires POS_FLOAT_ENA in both ENA and ADDR (the frontend mirrors ENA == ADDR). */
+    w10_init_fragment(&r);
+    r.num_inputs = 2u;
+    r.spi_ps_input_ena = 0x00000F02u;
+    r.spi_ps_input_addr = 0x00000002u;
+    r.spi_baryc_cntl = 0x00000000u;
+    CHECK_EQ_U32(nvmtl_air_nir_gfx_layout_validate(&r, NULL, NULL, err, sizeof err), -1);
+}
+
+static void test_wave18c_fc_type_matrix_digest(void)
+{
+    static const uint32_t mtl_dtypes[] = {
+        3u, 4u, 5u, 6u,         /* Float..Float4 */
+        16u, 17u, 18u, 19u,     /* Half..Half4 */
+        29u, 30u, 31u, 32u,     /* Int..Int4 */
+        33u, 34u, 35u, 36u,     /* UInt..UInt4 */
+        37u, 38u, 39u, 40u,     /* Short..Short4 */
+        41u, 42u, 43u, 44u,     /* UShort..UShort4 */
+        45u, 46u, 47u, 48u,     /* Char..Char4 */
+        49u, 50u, 51u, 52u,     /* UChar..UChar4 */
+        53u, 54u, 55u, 56u,     /* Bool..Bool4 */
+        81u, 85u,               /* Long, ULong */
+    };
+    const size_t n = sizeof mtl_dtypes / sizeof mtl_dtypes[0];
+    CHECK_EQ_U32(n, 38u);
+
+    static const char ll[] = "!air.fragment = !{!0}\n!0 = !{ptr @ps, !1, !2}\n!1 = !{}\n!2 = !{}\n";
+    uint8_t fp[32];
+    memset(fp, 0x5A, sizeof fp);
+    nvmtl_air_nir_cache_id_t base;
+    memset(&base, 0, sizeof base);
+    base.ll = ll;
+    base.ll_len = strlen(ll);
+    base.abi_version = NVMTL_ISA_ABI_GRAPHICS_V2;
+    base.stage = NVMTL_ISA_STAGE_PS;
+    base.wave_size = 32u;
+    base.ext_flags = NULLARC_AIR_NIR_EXT_FLAG_ALLOW_FC;
+    base.dylib_fingerprint = fp;
+
+    nvmtl_isa_cache_key_t keys[38];
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t ft = nvmtl_air_nir_fc_type_from_mtl_datatype(mtl_dtypes[i]);
+        CHECK_EQ_U32(ft != NULLARC_AIR_NIR_FC_TYPE_NONE, 1u);
+        const uint32_t bytes = nvmtl_air_nir_fc_type_bytes(ft);
+        CHECK(bytes >= 1u && bytes <= NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES);
+        nullarc_air_nir_fc_spec_t s;
+        memset(&s, 0, sizeof s);
+        s.index = 0u;
+        s.data_type = ft;
+        s.byte_size = bytes;
+        for (uint32_t b = 0; b < bytes; b++)
+            s.value[b] = (uint8_t)(0x11u + (uint8_t)i);
+        CHECK(w18b_fc_cache_key(&base, &s, 1u, &keys[i]));
+
+        /* Every mapped MTLDataType marshals with exact type/byte_size; bools normalize to 0/1. */
+        uint8_t payload[32];
+        memset(payload, 0xFF, sizeof payload);
+        const uint32_t idx[1] = { (uint32_t)i };
+        const uint32_t dt[1] = { mtl_dtypes[i] };
+        uint32_t sz[1] = { bytes };
+        const uint8_t *pays[1] = { payload };
+        nullarc_air_nir_fc_spec_t out[1];
+        uint32_t out_n = 0u;
+        char merr[128] = {0};
+        CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(idx, dt, sz, pays, 1u, out, 1u, &out_n, merr, sizeof merr),
+                     NVMTL_AIR_NIR_OK);
+        CHECK_EQ_U32(out_n, 1u);
+        CHECK_EQ_U32(out[0].data_type, ft);
+        CHECK_EQ_U32(out[0].byte_size, bytes);
+        if (ft >= NULLARC_AIR_NIR_FC_TYPE_BOOL && ft <= NULLARC_AIR_NIR_FC_TYPE_BOOL4) {
+            for (uint32_t b = 0; b < bytes; b++)
+                CHECK_EQ_U32(out[0].value[b], 1u);
+        } else {
+            CHECK_EQ_U32(out[0].value[0], 0xFFu);
+        }
+        if (bytes + 1u <= NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES) {
+            uint32_t bad_sz[1] = { bytes + 1u };
+            CHECK_EQ_U32(nvmtl_air_nir_fc_marshal_metal(idx, dt, bad_sz, pays, 1u, out, 1u, &out_n,
+                                                        merr, sizeof merr),
+                         NVMTL_AIR_NIR_ERR_UNSUPPORTED);
+        }
+    }
+
+    /* Pairwise distinct cache keys across all 38 mapped types (type + size + value are all in the digest). */
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = i + 1u; j < n; j++)
+            CHECK(memcmp(keys[i].bytes, keys[j].bytes, sizeof keys[i].bytes) != 0);
+
+    /* Value distinctness within the same type, and order invariance for a multi-entry table. */
+    nullarc_air_nir_fc_spec_t a[2], b[2], c[2];
+    memset(a, 0, sizeof a);
+    a[0].index = 0u;
+    a[0].data_type = NULLARC_AIR_NIR_FC_TYPE_FLOAT4;
+    a[0].byte_size = 16u;
+    for (uint32_t k = 0; k < 16u; k++)
+        a[0].value[k] = (uint8_t)(k + 1u);
+    a[1].index = 1u;
+    a[1].data_type = NULLARC_AIR_NIR_FC_TYPE_INT8X4;
+    a[1].byte_size = 4u;
+    a[1].value[0] = 1u; a[1].value[1] = 2u; a[1].value[2] = 3u; a[1].value[3] = 4u;
+    nvmtl_isa_cache_key_t k0, k1;
+    CHECK(w18b_fc_cache_key(&base, a, 2u, &k0));
+    memcpy(b, a, sizeof a);
+    b[0].value[15] ^= 0x80u;
+    CHECK(w18b_fc_cache_key(&base, b, 2u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) != 0);
+    c[0] = a[1];
+    c[1] = a[0];
+    CHECK(w18b_fc_cache_key(&base, c, 2u, &k1));
+    CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) == 0);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -2752,6 +3430,9 @@ static int unit_main(void)
     test_wave18a_fc_gate_audit();
     test_wave18b_fc_gate_and_type_guard();
     test_wave18b_fc_cache_key_distinctness();
+    test_wave18c_live_texture_arg_scan();
+    test_wave18c_spi_baryc_whitelist();
+    test_wave18c_fc_type_matrix_digest();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
