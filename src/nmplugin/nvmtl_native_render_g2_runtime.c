@@ -686,6 +686,7 @@ static int g2_rt_compile_graphics_fc_direct(const char *air, uint32_t stage, int
         return -1;
     }
     out->has_binding_map = 1u;
+    out->buffer_unused_mask = bmap.buffer_unused_mask;
     memcpy(out->buffer_binding, bmap.buffer_binding, sizeof out->buffer_binding);
     out->tex_slot_count = bmap.n_tex_slots;
     for (uint32_t i = 0u; i < bmap.n_tex_slots && i < NVMTL_G1_MAX_TEX_SLOTS; i++) {
@@ -792,12 +793,20 @@ static int g2_rt_validate_compiled_air(uint32_t stage, nvmtl_g1_runtime_compiled
     }
     /* Wave 15B (Item 264): validate the parsed AIR binding map against the G2 slot limits and uniqueness contract. */
     if (ok && out->has_binding_map) {
+        /* Item 285: the per-stage buffer_unused_mask must stay within the declared dense buffer slots. */
+        const uint32_t valid_unused_bits = (out->n_buffers >= 32u) ? 0xFFFFFFFFu
+                                                                   : ((1u << out->n_buffers) - 1u);
+        if ((out->buffer_unused_mask & ~valid_unused_bits) != 0u) {
+            g2_rt_set_compile_err("buffer_unused_mask=0x%08x exceeds declared buffer slots (%u)",
+                                  out->buffer_unused_mask, out->n_buffers);
+            ok = 0;
+        }
         /* Wave 18B (Item 272): accept sparse Metal [[buffer(N)]] indices 0..30 with <= 8 declared buffers;
          * dense compiler slot b maps to compact G2 BDA slot b. > 8 declared or index >= 31 fails closed. */
         char berr[160];
         berr[0] = '\0';
-        if (nvmtl_air_nir_gfx_layout_validate_sparse_buffers(out->buffer_binding, out->n_buffers,
-                                                             NULL, berr, sizeof berr) != 0) {
+        if (ok && nvmtl_air_nir_gfx_layout_validate_sparse_buffers(out->buffer_binding, out->n_buffers,
+                                                                   NULL, berr, sizeof berr) != 0) {
             g2_rt_set_compile_err("buffer binding map rejected: %s",
                                   berr[0] ? berr : "sparse Metal buffer binding invalid");
             ok = 0;
@@ -923,6 +932,13 @@ typedef struct {
     /* Wave 17B (Item 269): AIR `air.vertex_input` per-location lane types (parsed from vs_air once). */
     nvmtl_g2_vin_type vin_types[32];
     uint32_t vin_has_inputs;
+    /* Item 285: bounded per-stage buffer-slot usage metadata parsed from the captured AIR before compilation.
+     * *_usage_valid == 1 only when explicit !air.vertex/!air.fragment buffer metadata parsed cleanly; when 0
+     * every bound slot is treated as live (fail closed) for capture/commit native-buffer acquisition. */
+    uint32_t vs_usage_valid;
+    uint32_t vs_live_metal_mask;   /* bit m: declared live VS [[buffer(m)]] slot */
+    uint32_t ps_usage_valid;
+    uint32_t ps_live_metal_mask;   /* bit m: declared live PS [[buffer(m)]] slot */
 } g2_rt_pipeline;
 
 typedef struct {
@@ -938,10 +954,15 @@ typedef struct {
     void    *private_mirror;
 } g2_rt_buf_slot;
 
+#define G2_RT_NB_ORIGIN_OTHER   0x1u  /* attachment, IBO, sampled plane, explicit add: always live */
+#define G2_RT_NB_ORIGIN_VS_BUF  0x2u  /* bound as a Metal vertex buffer slot */
+#define G2_RT_NB_ORIGIN_PS_BUF  0x4u  /* bound as a Metal fragment buffer slot */
+
 typedef struct {
     void    *nb;
     uint64_t va;
     uint64_t size;
+    uint8_t  origin;   /* Item 285: OR of G2_RT_NB_ORIGIN_* */
 } g2_rt_native_buf_ref;
 
 typedef struct {
@@ -1092,6 +1113,94 @@ struct nvmtl_g2_runtime_capture {
     /* Wave 16 W16-NM2 (I-3): exact bitmask of the most recent encode refusal on this capture. */
     uint32_t last_fail_mask;
 };
+
+/* ---- Item 285: bounded per-stage buffer-slot liveness (capture acquisition + encode validation) ----------------- */
+
+/* Live Metal buffer slots produced by the compiled Graphics ABI layout. Synthetic hook shaders without a
+ * binding map keep the dense identity mapping and have no unused bits (all declared slots live). */
+static uint32_t g2_rt_compiled_live_metal_mask(const nvmtl_g1_runtime_compiled_shader *sc)
+{
+    if (!sc) return 0u;
+    uint32_t mask = 0u;
+    const uint32_t nb = (sc->n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS) ? NVMTL_G2_MAX_BUFFER_SLOTS : sc->n_buffers;
+    for (uint32_t b = 0u; b < nb; b++) {
+        if (sc->has_binding_map && (sc->buffer_unused_mask & (1u << b)) != 0u) continue;
+        const uint32_t slot = sc->has_binding_map ? sc->buffer_binding[b] : b;
+        if (slot < 32u) mask |= (1u << slot);
+    }
+    return mask;
+}
+
+/* Cross-check capture-time buffer usage metadata against the strict compiled binding map. When the capture
+ * parser succeeded, every compiled live slot must have been included in the capture liveness mask used for
+ * commit acquisition; any disagreement fails closed before emit (no native read of an unacquired live slot). */
+static int g2_rt_check_capture_usage(const g2_rt_pipeline *pl, int is_ps,
+                                     const nvmtl_g1_runtime_compiled_shader *sc,
+                                     const char **err)
+{
+    if (!pl || !sc) return 1;
+    const int valid = is_ps ? (pl->ps_usage_valid != 0u) : (pl->vs_usage_valid != 0u);
+    if (!valid) return 1;   /* fail-closed capture treated every bound slot as live */
+    const uint32_t pre = is_ps ? pl->ps_live_metal_mask : pl->vs_live_metal_mask;
+    const uint32_t live = g2_rt_compiled_live_metal_mask(sc);
+    if ((live & ~pre) != 0u) {
+        if (err) *err = is_ps ? "PS buffer usage metadata disagrees with the compiled layout"
+                              : "VS buffer usage metadata disagrees with the compiled layout";
+        return 0;
+    }
+    return 1;
+}
+
+/* Live Metal buffer-slot mask for one captured draw/stage. Unknown usage metadata (or an unknown pipeline)
+ * fails closed as LIVE (all bound slots). Vertex-descriptor attribute slots are always added to VS liveness,
+ * so index-buffer / vertex-descriptor liveness is independent of shader arg_unused metadata. */
+static uint32_t g2_rt_draw_stage_live_mask(const nvmtl_g2_runtime_capture *cap, uint32_t draw_idx, int is_ps)
+{
+    if (!cap || draw_idx >= cap->draw_count) return 0u;
+    const uint32_t pidx = cap->draw_pipe_idx[draw_idx];
+    if (pidx >= cap->n_pipes) return 0xFFFFFFFFu;   /* fail closed */
+    const g2_rt_pipeline *pl = &cap->pipes[pidx];
+    if (is_ps)
+        return pl->ps_usage_valid ? pl->ps_live_metal_mask : 0xFFFFFFFFu;
+    uint32_t mask = pl->vs_usage_valid ? pl->vs_live_metal_mask : 0xFFFFFFFFu;
+    const nvmtl_g2_runtime_pipeline *pd = &pl->desc;
+    for (uint32_t a = 0u; a < pd->vertex_attr_count && a < NVMTL_G2_RUNTIME_MAX_VERTEX_ATTRS; a++) {
+        const uint32_t bi = pd->vertex_attrs[a].buffer_index;
+        if (bi < 32u) mask |= (1u << bi);
+    }
+    return mask;
+}
+
+static int g2_rt_native_buf_needed_by_live_slots(const nvmtl_g2_runtime_capture *cap, void *nb)
+{
+    if (!cap || !nb) return 0;
+    const uint32_t nd = (cap->draw_count > NVMTL_G2_MAX_DRAWS) ? NVMTL_G2_MAX_DRAWS : cap->draw_count;
+    for (uint32_t i = 0u; i < nd; i++) {
+        const uint32_t vs_live = g2_rt_draw_stage_live_mask(cap, i, 0) & cap->draw_vs_buf_mask[i];
+        for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS; s++) {
+            if ((vs_live & (1u << s)) != 0u && cap->draw_vs_bufs[i][s].native_buf == nb) return 1;
+        }
+        const uint32_t ps_live = g2_rt_draw_stage_live_mask(cap, i, 1) & cap->draw_ps_buf_mask[i];
+        for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS; s++) {
+            if ((ps_live & (1u << s)) != 0u && cap->draw_ps_bufs[i][s].native_buf == nb) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Item 285: an attachment/IBO/sampled output native buffer is always required; a buffer-slot-only native buffer
+ * is required only when at least one draw binds it to a live shader-referenced slot (or a vertex-descriptor
+ * attribute slot). Explicitly unused declared slots and undeclared extra bound slots are excluded, so commit
+ * acquisition never refreshes/fences/acquires or refuses on them. */
+static int g2_rt_commit_native_buf_needed(const nvmtl_g2_runtime_capture *cap, uint32_t idx)
+{
+    if (!cap || idx >= cap->n_native_bufs) return 0;
+    const g2_rt_native_buf_ref *r = &cap->native_bufs[idx];
+    if (!r->nb) return 0;
+    if ((r->origin & G2_RT_NB_ORIGIN_OTHER) != 0u) return 1;
+    if (r->origin == 0u) return 1;   /* unknown origin fails closed */
+    return g2_rt_native_buf_needed_by_live_slots(cap, r->nb);
+}
 
 /* ---- Wave 17 W17-NM2 (Item 269): Additive Capture Diagnostic Sub-Reasons ---------------------------------------- */
 
@@ -1461,6 +1570,30 @@ static int g2_rt_pipe_matches(const g2_rt_pipeline *e, const nvmtl_g2_runtime_pi
     return g2_rt_fc_equal(e->fc_ps_copy, e->fc_ps_count, ps_specs, ps_count);
 }
 
+/* Item 285: parse bounded per-stage buffer usage metadata from captured AIR. On any missing/malformed/ambiguous
+ * metadata the stage stays usage_valid == 0 so capture/commit acquisition fails closed as live (all bound slots). */
+static void g2_rt_pipeline_parse_buffer_usage(const char *air, uint32_t stage,
+                                              uint32_t *valid_out, uint32_t *live_mask_out)
+{
+    if (valid_out) *valid_out = 0u;
+    if (live_mask_out) *live_mask_out = 0u;
+    if (!air || !air[0] || !valid_out || !live_mask_out) return;
+    nvmtl_air_nir_gfx_buffer_usage u;
+    char err[128];
+    err[0] = '\0';
+    if (!nvmtl_air_nir_parse_graphics_buffer_usage(air, stage, &u, err, sizeof err)) return;
+    if (!u.has_buffer_bindings || u.n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS) return;
+    uint32_t live = 0u;
+    for (uint32_t b = 0u; b < u.n_buffers; b++) {
+        if ((u.buffer_unused_mask & (1u << b)) != 0u) continue;
+        const uint32_t slot = u.buffer_binding[b];
+        if (slot >= 32u) return;   /* malformed slot mapping: usage unknown */
+        live |= (1u << slot);
+    }
+    *valid_out = 1u;
+    *live_mask_out = live;
+}
+
 void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
                                            const nvmtl_g2_runtime_pipeline *pipe,
                                            const char *vs_air,
@@ -1605,6 +1738,10 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
     e->vs_air = vcopy;
     e->ps_air = pcopy;
     e->vin_has_inputs = nvmtl_g2_vin_parse_air_inputs(vcopy, e->vin_types);
+    g2_rt_pipeline_parse_buffer_usage(vcopy, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                      &e->vs_usage_valid, &e->vs_live_metal_mask);
+    g2_rt_pipeline_parse_buffer_usage(pcopy, NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                      &e->ps_usage_valid, &e->ps_live_metal_mask);
     e->fc_specs_copy = fc_copy;
     e->fc_specs_count = fc_copy_n;
     e->fc_vs_copy = vs_copy;
@@ -1773,6 +1910,10 @@ void nvmtl_g2_runtime_capture_set_blend_color(nvmtl_g2_runtime_capture *cap, con
                             rgba[2] != 0.0f || rgba[3] != 0.0f) ? 1 : 0;
 }
 
+static void g2_rt_capture_add_native_buf_origin(nvmtl_g2_runtime_capture *cap,
+                                                void *native_buf, uint64_t va, uint64_t size,
+                                                uint8_t origin);
+
 void nvmtl_g2_runtime_capture_set_vertex_buffer(nvmtl_g2_runtime_capture *cap,
                                                 uint32_t slot,
                                                 uint64_t va_b, uint64_t va_a,
@@ -1811,7 +1952,7 @@ void nvmtl_g2_runtime_capture_set_vertex_buffer(nvmtl_g2_runtime_capture *cap,
     }
     if (native_buf) {
         const uint64_t base_va = (va_b >= offset) ? (va_b - offset) : va_b;
-        nvmtl_g2_runtime_capture_add_native_buf(cap, native_buf, base_va, size);
+        g2_rt_capture_add_native_buf_origin(cap, native_buf, base_va, size, G2_RT_NB_ORIGIN_VS_BUF);
     }
 }
 
@@ -1870,7 +2011,7 @@ void nvmtl_g2_runtime_capture_set_fragment_buffer(nvmtl_g2_runtime_capture *cap,
     }
     if (native_buf) {
         const uint64_t base_va = (va_b >= offset) ? (va_b - offset) : va_b;
-        nvmtl_g2_runtime_capture_add_native_buf(cap, native_buf, base_va, size);
+        g2_rt_capture_add_native_buf_origin(cap, native_buf, base_va, size, G2_RT_NB_ORIGIN_PS_BUF);
     }
 }
 
@@ -2187,12 +2328,16 @@ void nvmtl_g2_runtime_capture_note_attachment_subresource(nvmtl_g2_runtime_captu
     cap->subres_plane = depth_plane;
 }
 
-void nvmtl_g2_runtime_capture_add_native_buf(nvmtl_g2_runtime_capture *cap,
-                                             void *native_buf, uint64_t va, uint64_t size)
+static void g2_rt_capture_add_native_buf_origin(nvmtl_g2_runtime_capture *cap,
+                                                void *native_buf, uint64_t va, uint64_t size,
+                                                uint8_t origin)
 {
     if (!cap || !native_buf || cap->finalized) return;
     for (uint32_t i = 0; i < cap->n_native_bufs; i++) {
-        if (cap->native_bufs[i].nb == native_buf) return;
+        if (cap->native_bufs[i].nb == native_buf) {
+            cap->native_bufs[i].origin |= origin;
+            return;
+        }
     }
     if (cap->n_native_bufs >= NVMTL_G2_RUNTIME_MAX_NATIVE_BUFS) {
         cap->native_buf_overflow = 1;
@@ -2202,7 +2347,14 @@ void nvmtl_g2_runtime_capture_add_native_buf(nvmtl_g2_runtime_capture *cap,
     cap->native_bufs[cap->n_native_bufs].nb = native_buf;
     cap->native_bufs[cap->n_native_bufs].va = va;
     cap->native_bufs[cap->n_native_bufs].size = size;
+    cap->native_bufs[cap->n_native_bufs].origin = origin ? origin : G2_RT_NB_ORIGIN_OTHER;
     cap->n_native_bufs++;
+}
+
+void nvmtl_g2_runtime_capture_add_native_buf(nvmtl_g2_runtime_capture *cap,
+                                             void *native_buf, uint64_t va, uint64_t size)
+{
+    g2_rt_capture_add_native_buf_origin(cap, native_buf, va, size, G2_RT_NB_ORIGIN_OTHER);
 }
 
 void nvmtl_g2_runtime_capture_record_draw(nvmtl_g2_runtime_capture *cap,
@@ -2368,17 +2520,29 @@ uint64_t nvmtl_g2_runtime_capture_ineligible_mask(const nvmtl_g2_runtime_capture
 
 uint32_t nvmtl_g2_runtime_capture_native_buf_count(const nvmtl_g2_runtime_capture *cap)
 {
-    return cap ? cap->n_native_bufs : 0u;
+    if (!cap) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < cap->n_native_bufs; i++)
+        if (g2_rt_commit_native_buf_needed(cap, i)) n++;
+    return n;
 }
 
 int nvmtl_g2_runtime_capture_native_buf_at(const nvmtl_g2_runtime_capture *cap, uint32_t idx,
                                            void **native_buf, uint64_t *va, uint64_t *size)
 {
-    if (!cap || idx >= cap->n_native_bufs) return -1;
-    if (native_buf) *native_buf = cap->native_bufs[idx].nb;
-    if (va) *va = cap->native_bufs[idx].va;
-    if (size) *size = cap->native_bufs[idx].size;
-    return 0;
+    if (!cap) return -1;
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < cap->n_native_bufs; i++) {
+        if (!g2_rt_commit_native_buf_needed(cap, i)) continue;
+        if (seen == idx) {
+            if (native_buf) *native_buf = cap->native_bufs[i].nb;
+            if (va) *va = cap->native_bufs[i].va;
+            if (size) *size = cap->native_bufs[i].size;
+            return 0;
+        }
+        seen++;
+    }
+    return -1;
 }
 
 int nvmtl_g2_runtime_capture_poison(const nvmtl_g2_runtime_capture *cap,
@@ -5996,10 +6160,14 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         }
         prev_state = st;
 
-        /* VS buffer BDAs. Wave 15B (Item 264) + Wave 18B (Item 272): sparse Metal [[buffer(N)]] indices
+        /* VS/PS buffer BDAs. Wave 15B (Item 264) + Wave 18B (Item 272): sparse Metal [[buffer(N)]] indices
          * come from the parsed AIR binding map and map to compact G2 BDA slots 0..n-1 (buffer_vas[b]);
          * legacy synthetic hook shaders keep the dense identity mapping [0..n_buffers-1]. Bound-but-
-         * undeclared Metal slots are pruned (ignored), matching Metal semantics. */
+         * undeclared Metal slots are pruned (ignored), matching Metal semantics.
+         * Item 285: explicit !"air.arg_unused" declared slots stay dense (compiled layout counts them) but are
+         * never required, never validated (no Private mirror refusal/DESYNC latch) and never use a bound slot's
+         * BDA; they receive a safe aligned placeholder BDA from a validated live slot or attachment target.
+         * Missing/malformed/ambiguous usage metadata stays live (mask bit 0). */
         const uint32_t vs_nb = vsc->n_buffers;
         const uint32_t ps_nb = psc->n_buffers;
         if (vs_nb > NVMTL_G2_MAX_BUFFER_SLOTS || ps_nb > NVMTL_G2_MAX_BUFFER_SLOTS) {
@@ -6007,8 +6175,21 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         }
         const uint32_t vs_mask = cap->draw_vs_buf_mask[i];
         const uint32_t ps_mask = cap->draw_ps_buf_mask[i];
+        const uint32_t vs_unused_raw = vsc->has_binding_map ? vsc->buffer_unused_mask : 0u;
+        const uint32_t ps_unused_raw = psc->has_binding_map ? psc->buffer_unused_mask : 0u;
+        const uint32_t vs_unused = (vs_nb >= 32u) ? vs_unused_raw : (vs_unused_raw & ((1u << vs_nb) - 1u));
+        const uint32_t ps_unused = (ps_nb >= 32u) ? ps_unused_raw : (ps_unused_raw & ((1u << ps_nb) - 1u));
+        const char *uerr = NULL;
+        if (!g2_rt_check_capture_usage(pl, 0, vsc, &uerr) ||
+            !g2_rt_check_capture_usage(pl, 1, psc, &uerr)) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+            fail_msg = uerr ? uerr : "buffer usage metadata disagrees with the compiled layout";
+            goto fail;
+        }
         uint32_t vs_decl[NVMTL_G2_MAX_BUFFER_SLOTS];
         uint32_t ps_decl[NVMTL_G2_MAX_BUFFER_SLOTS];
+        uint64_t vs_live_va = 0ull, ps_live_va = 0ull;
+        int vs_have_live = 0, ps_have_live = 0;
         for (uint32_t b = 0u; b < vs_nb; b++) {
             const uint32_t slot = vsc->has_binding_map ? vsc->buffer_binding[b] : b;
             if (slot >= NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) {
@@ -6017,14 +6198,17 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 goto fail;
             }
             vs_decl[b] = slot;
+            if ((vs_unused & (1u << b)) != 0u) continue;   /* explicit unused declared slot: never required/validated */
             if ((vs_mask & (1u << slot)) == 0u) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "missing declared VS buffer BDA"; goto fail;
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                               "missing declared VS buffer BDA (slot=%u metal_index=%u vs_mask=0x%08x "
+                               "unused_mask=0x%08x n_buf=%u)",
+                               b, slot, vs_mask, vs_unused, vs_nb);
+                g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+                fail_msg = g2_rt_tls_err_buf;
+                goto fail;
             }
-        }
-        memset(d->vs.buffer_vas, 0, sizeof d->vs.buffer_vas);
-        d->vs.n_buffers = vs_nb;
-        for (uint32_t b = 0u; b < vs_nb; b++) {
-            const uint32_t slot = vs_decl[b];
             const g2_rt_buf_slot *vb = &cap->draw_vs_bufs[i][slot];
             const char *berr = NULL;
             if (!g2_rt_slot_native_backing_ok(vb, "VS", slot, &berr)) {
@@ -6032,7 +6216,63 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 fail_msg = berr ? berr : "VS buffer binding lacks valid aligned native VMID B backing";
                 goto fail;
             }
-            d->vs.buffer_vas[b] = vb->va_b;
+            if (!vs_have_live) { vs_live_va = vb->va_b; vs_have_live = 1; }
+        }
+        for (uint32_t b = 0u; b < ps_nb; b++) {
+            const uint32_t slot = psc->has_binding_map ? psc->buffer_binding[b] : b;
+            if (slot >= NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = "PS buffer binding index exceeds the Metal buffer range 0..31";
+                goto fail;
+            }
+            ps_decl[b] = slot;
+            if ((ps_unused & (1u << b)) != 0u) continue;   /* explicit unused declared slot: never required/validated */
+            if ((ps_mask & (1u << slot)) == 0u) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                               "missing declared PS buffer BDA (slot=%u metal_index=%u ps_mask=0x%08x "
+                               "unused_mask=0x%08x n_buf=%u)",
+                               b, slot, ps_mask, ps_unused, ps_nb);
+                g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+                fail_msg = g2_rt_tls_err_buf;
+                goto fail;
+            }
+            const g2_rt_buf_slot *fb = &cap->draw_ps_bufs[i][slot];
+            const char *berr = NULL;
+            if (!g2_rt_slot_native_backing_ok(fb, "PS", slot, &berr)) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = berr ? berr : "PS buffer binding lacks valid aligned native VMID B backing";
+                goto fail;
+            }
+            if (!ps_have_live) { ps_live_va = fb->va_b; ps_have_live = 1; }
+        }
+        /* Safe placeholder BDA for explicit unused slots: a validated live buffer VA from the same stage
+         * first, then the other stage's validated live buffer VA, then a validated attachment target VA.
+         * Never a zero/unbacked VA and never an invalid Private binding's VA. */
+        uint64_t safe_attachment_va = 0ull;
+        if (pass.color_target_count > 0u)
+            safe_attachment_va = pass.color_targets[0].gpu_va;
+        if (safe_attachment_va == 0ull && cap->has_depth)
+            safe_attachment_va = cap->depth.z_gpu_va;
+        if (safe_attachment_va == 0ull && cap->has_depth)
+            safe_attachment_va = cap->depth.stencil_gpu_va;
+        const uint64_t vs_safe_va = vs_have_live ? vs_live_va
+                                  : (ps_have_live ? ps_live_va : safe_attachment_va);
+        const uint64_t ps_safe_va = ps_have_live ? ps_live_va
+                                  : (vs_have_live ? vs_live_va : safe_attachment_va);
+        if (vs_safe_va == 0ull || ps_safe_va == 0ull ||
+            !g2_rt_va_aligned(vs_safe_va, 4u) || !g2_rt_va_aligned(ps_safe_va, 4u)) {
+            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+            fail_msg = "no safe placeholder BDA available for unused buffer slot";
+            goto fail;
+        }
+        memset(d->vs.buffer_vas, 0, sizeof d->vs.buffer_vas);
+        d->vs.n_buffers = vs_nb;
+        for (uint32_t b = 0u; b < vs_nb; b++) {
+            if ((vs_unused & (1u << b)) != 0u)
+                d->vs.buffer_vas[b] = vs_safe_va;
+            else
+                d->vs.buffer_vas[b] = cap->draw_vs_bufs[i][vs_decl[b]].va_b;
         }
         d->vs.ubo_va = (vs_nb > 0u) ? d->vs.buffer_vas[0] : 0ull;
         const int has_vdesc = (pdi->vertex_attr_count > 0u || pdi->has_vertex_descriptor) ? 1 : 0;
@@ -6048,6 +6288,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                     vd_compact_of[m] = vd_compact_n++;
             }
             for (uint32_t b = 0u; b < vs_nb; b++) {
+                if ((vs_unused & (1u << b)) != 0u) continue; /* unused arg owns no vertex layout */
                 const uint32_t m = vs_decl[b];
                 if (m < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS && vd_compact_of[m] == UINT32_MAX)
                     vd_compact_of[m] = vd_compact_n++;
@@ -6058,7 +6299,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 goto fail;
             }
         }
-        if (!has_vdesc && vs_nb > 0u) {
+        if (!has_vdesc && vs_nb > 0u && (vs_unused & 1u) == 0u) {
             const uint32_t slot0 = vs_decl[0];
             const g2_rt_buf_slot *vb0 = &cap->draw_vs_bufs[i][slot0];
             if (vb0->stride == 0u || vb0->stride > 16383u) {
@@ -6076,31 +6317,15 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             }
         }
 
-        /* PS buffer BDAs (same sparse [[buffer(N)]] mapping as VS; bound-but-undeclared slots are pruned). */
-        for (uint32_t b = 0u; b < ps_nb; b++) {
-            const uint32_t slot = psc->has_binding_map ? psc->buffer_binding[b] : b;
-            if (slot >= NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "PS buffer binding index exceeds the Metal buffer range 0..31";
-                goto fail;
-            }
-            ps_decl[b] = slot;
-            if ((ps_mask & (1u << slot)) == 0u) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "missing declared PS buffer BDA"; goto fail;
-            }
-        }
+        /* PS buffer BDAs (same sparse [[buffer(N)]] mapping as VS; bound-but-undeclared slots are pruned;
+         * !"air.arg_unused" slots keep a dense compiled slot but require no live Metal binding). */
         memset(d->ps.buffer_vas, 0, sizeof d->ps.buffer_vas);
         d->ps.n_buffers = ps_nb;
         for (uint32_t b = 0u; b < ps_nb; b++) {
-            const uint32_t slot = ps_decl[b];
-            const g2_rt_buf_slot *fb = &cap->draw_ps_bufs[i][slot];
-            const char *berr = NULL;
-            if (!g2_rt_slot_native_backing_ok(fb, "PS", slot, &berr)) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = berr ? berr : "PS buffer binding lacks valid aligned native VMID B backing";
-                goto fail;
-            }
-            d->ps.buffer_vas[b] = fb->va_b;
+            if ((ps_unused & (1u << b)) != 0u)
+                d->ps.buffer_vas[b] = ps_safe_va;
+            else
+                d->ps.buffer_vas[b] = cap->draw_ps_bufs[i][ps_decl[b]].va_b;
         }
         d->ps.ubo_va = (ps_nb > 0u) ? d->ps.buffer_vas[0] : 0ull;
         d->ps_uses_textures = psc->has_textures ? 1 : 0;

@@ -1777,6 +1777,9 @@ static int air_parse_bindings(const char *ll, int allow_tex, int allow_argbuf, i
  *     slot; `air.texture` (non-array_ref) and `air.sampler` occupy a dense texture/sampler table slot in argument
  *     order unless marked `air.arg_unused`; threadgroup buffers and array_ref textures are handled exactly as the
  *     front end does (threadgroup skipped; array_ref lowered as a 64-bit buffer BDA).
+ *   - Unused !"air.arg_unused" buffer arguments keep their dense slot (the compiled layout counts them) and are
+ *     flagged in buffer_unused_mask. Only an explicit, well-formed bare metadata key counts; missing, malformed
+ *     or ambiguous usage metadata stays live (bit 0). Texture/sampler unused metadata never sets a buffer bit.
  * The Metal binding index is the first i32 after air.location_index (falling back to the argument index for
  * texture/sampler, or sequential order for buffers, matching the front end). Any malformed metadata, out-of-range
  * or duplicate Metal binding index, or count disagreement with the compiled result fails closed. */
@@ -1793,7 +1796,157 @@ typedef struct {
     uint32_t kind;
     uint32_t access_write;
     uint32_t tex_kind;   /* Phase 18: NVMTL_AIR_NIR_TEX_KIND_* for texture slots */
+    uint8_t  unused;     /* Item 285: explicit well-formed !"air.arg_unused" buffer argument */
 } air_gfx_elem;
+
+/* Item 285: strict, bounded parse of one AIR argument metadata node for an explicit !"air.arg_unused" bare key.
+ * Returns 1 when the node contains exactly one well-formed bare !"air.arg_unused" metadata key, 0 when absent,
+ * and -1 when the node or the usage metadata is malformed or ambiguous (duplicate keys, key used as a value,
+ * unexpected value after the key, unparseable node). Callers treat every non-1 result as fail-closed live.
+ * This keeps buffer usage metadata distinct from texture/sampler unused metadata and from superficially
+ * identical string values such as an argument literally named "air.arg_unused". */
+#define NVMTL_AIR_ARG_MD_MAX_ELEMS 128u
+
+static int air_md_is_string_literal(const char *s, size_t n, const char **out, size_t *out_len)
+{
+    if (!s || n < 3u || s[0] != '!' || s[1] != '"') return 0;
+    const char *p = s + 2u;
+    const char *end = s + n;
+    while (p < end && *p != '"') {
+        if (*p == '\\' && p + 1 < end) p += 2;
+        else p++;
+    }
+    if (p >= end || p != end - 1) return 0;
+    if (out) *out = s + 2u;
+    if (out_len) *out_len = (size_t)(p - (s + 2u));
+    return 1;
+}
+
+static int air_md_str_eq(const char *s, size_t n, const char *lit)
+{
+    const size_t l = strlen(lit);
+    return n == l && memcmp(s, lit, l) == 0;
+}
+
+static int air_gfx_arg_unused_explicit(const char *body, size_t len)
+{
+    if (!body) return -1;
+    const char *p = body;
+    const char *end = body + len;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) end--;
+    if (end - p < 4 || p[0] != '!' || p[1] != '{') return -1;
+
+    /* Find the closing brace, skipping quoted string literals. Nested metadata nodes are not part of the AIR
+     * graphics argument grammar and make usage ambiguous (fail closed live). */
+    const char *braces = NULL;
+    for (const char *c = p + 2u; c < end; c++) {
+        if (*c == '!' && c + 1 < end && c[1] == '"') {
+            c += 2u;
+            while (c < end && *c != '"') {
+                if (*c == '\\' && c + 1 < end) c += 2u;
+                else c++;
+            }
+            if (c >= end) return -1;
+        } else if (*c == '!' && c + 1 < end && c[1] == '{') {
+            return -1;
+        } else if (*c == '}') {
+            braces = c;
+            break;
+        }
+    }
+    if (!braces) return -1;
+    for (const char *c = braces + 1; c < end; c++)
+        if (*c != ' ' && *c != '\t' && *c != '\r') return -1;
+
+    const char *es = p + 2u;
+    int in_str = 0;
+    unsigned ne = 0u;
+    const char *ev_s[NVMTL_AIR_ARG_MD_MAX_ELEMS];
+    size_t ev_n[NVMTL_AIR_ARG_MD_MAX_ELEMS];
+    for (const char *c = p + 2u; c <= braces; c++) {
+        if (in_str) {
+            if (*c == '\\' && c + 1 < braces) { c++; continue; }
+            if (*c == '"') in_str = 0;
+            if (c == braces) return -1;   /* unterminated string */
+            continue;
+        }
+        if (*c == '!' && c + 1 < braces && c[1] == '"') { in_str = 1; c++; continue; }
+        if (c == braces || *c == ',') {
+            if (ne >= NVMTL_AIR_ARG_MD_MAX_ELEMS) return -1;
+            const char *a = es, *b = c;
+            while (a < b && (*a == ' ' || *a == '\t')) a++;
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r')) b--;
+            if (a == b) return -1;
+            ev_s[ne] = a;
+            ev_n[ne] = (size_t)(b - a);
+            ne++;
+            es = c + 1;
+            if (c == braces) break;
+        }
+    }
+    if (ne == 0u) return -1;
+    if (ev_n[0] < 4u || memcmp(ev_s[0], "i32 ", 4u) != 0) return -1;
+
+    int seen_unused = 0;
+    for (unsigned i = 1u; i < ne; i++) {
+        const char *s = ev_s[i];
+        const size_t n = ev_n[i];
+        const char *str = NULL;
+        size_t sl = 0u;
+        if (!air_md_is_string_literal(s, n, &str, &sl)) {
+            if (n >= 3u && memcmp(s, "i32", 3u) == 0) continue;
+            if (n >= 2u && s[0] == '!' && s[1] >= '0' && s[1] <= '9') continue;   /* metadata reference */
+            if (n == 4u && memcmp(s, "null", 4u) == 0) continue;
+            return -1;
+        }
+        if (air_md_str_eq(str, sl, "air.arg_unused")) {
+            if (seen_unused) return -1;   /* duplicate/ambiguous usage metadata: fail closed live */
+            if (i + 1u < ne) {
+                const char *ns = NULL;
+                size_t nl = 0u;
+                /* A bare flag must be followed by another air.* key or end of node. A scalar value,
+                 * nested node or value-like string makes usage malformed/ambiguous -> fail closed live. */
+                if (!air_md_is_string_literal(ev_s[i + 1u], ev_n[i + 1u], &ns, &nl) ||
+                    nl < 4u || memcmp(ns, "air.", 4u) != 0)
+                    return -1;
+            }
+            seen_unused = 1;
+            continue;
+        }
+        /* Known value-bearing AIR argument keys: skip their value element(s) so a string value equal to
+         * "air.arg_unused" is never mistaken for the usage key. */
+        const int is_str_key = air_md_str_eq(str, sl, "air.arg_type_name") ||
+                               air_md_str_eq(str, sl, "air.arg_name") ||
+                               air_md_str_eq(str, sl, "air.vertex_output");
+        const int is_int_key = air_md_str_eq(str, sl, "air.location_index") ||
+                               air_md_str_eq(str, sl, "air.address_space") ||
+                               air_md_str_eq(str, sl, "air.arg_type_size") ||
+                               air_md_str_eq(str, sl, "air.arg_type_align_size") ||
+                               air_md_str_eq(str, sl, "air.buffer_size") ||
+                               air_md_str_eq(str, sl, "air.patch_control_point") ||
+                               air_md_str_eq(str, sl, "air.render_target");
+        if (is_str_key) {
+            const char *vs = NULL;
+            size_t vl = 0u;
+            if (i + 1u >= ne || !air_md_is_string_literal(ev_s[i + 1u], ev_n[i + 1u], &vs, &vl))
+                return -1;
+            i++;   /* consume the string value */
+        } else if (air_md_str_eq(str, sl, "air.struct_type_info")) {
+            if (i + 1u >= ne || ev_n[i + 1u] < 2u || ev_s[i + 1u][0] != '!')
+                return -1;
+            i++;   /* consume the metadata reference */
+        } else if (is_int_key) {
+            unsigned consumed = 0u;
+            while (i + 1u < ne && ev_n[i + 1u] >= 3u && memcmp(ev_s[i + 1u], "i32", 3u) == 0) {
+                i++;
+                consumed++;
+            }
+            if (consumed == 0u) return -1;
+        }
+    }
+    return seen_unused ? 1 : 0;
+}
 
 /* Return the metadata node text after '=' with leading whitespace skipped. `line` is the full "!N = ..." line. */
 static const char *air_meta_body(const char *line, size_t len, size_t *body_len)
@@ -1839,12 +1992,14 @@ static int air_gfx_elem_cmp(const void *a, const void *b)
     return (x->idx > y->idx) - (x->idx < y->idx);
 }
 
-int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
-                                          uint32_t expected_n_buffers,
-                                          uint32_t expected_n_textures,
-                                          uint32_t expected_n_samplers,
-                                          nvmtl_air_nir_gfx_binding_map *out,
-                                          char *err, size_t err_len)
+static int air_parse_graphics_bindings_impl(const char *ll, uint32_t stage,
+                                            int check_counts,
+                                            uint32_t expected_n_buffers,
+                                            uint32_t expected_n_textures,
+                                            uint32_t expected_n_samplers,
+                                            int enforce_tex_gates,
+                                            nvmtl_air_nir_gfx_binding_map *out,
+                                            char *err, size_t err_len)
 {
     if (err && err_len) err[0] = 0;
     if (out) memset(out, 0, sizeof *out);
@@ -1853,10 +2008,11 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
         set_err(err, err_len, "invalid graphics binding-map parse arguments");
         return 0;
     }
-    if (expected_n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS ||
-        expected_n_textures > NVMTL_AIR_NIR_MAX_TEX_SLOTS ||
-        expected_n_samplers > NVMTL_AIR_NIR_MAX_TEX_SLOTS ||
-        expected_n_textures + expected_n_samplers > NVMTL_AIR_NIR_MAX_TEX_SLOTS) {
+    if (check_counts &&
+        (expected_n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS ||
+         expected_n_textures > NVMTL_AIR_NIR_MAX_TEX_SLOTS ||
+         expected_n_samplers > NVMTL_AIR_NIR_MAX_TEX_SLOTS ||
+         expected_n_textures + expected_n_samplers > NVMTL_AIR_NIR_MAX_TEX_SLOTS)) {
         set_err(err, err_len, "compiled graphics binding counts exceed the AIR ABI limits");
         return 0;
     }
@@ -1990,6 +2146,7 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
                     elems[n_elems].loc = loc;
                     elems[n_elems].has_loc = (lr == 1) ? 1 : 0;
                     elems[n_elems].access_write = 0u;
+                    elems[n_elems].unused = 0u;   /* live array_ref BDA is always shader-referenced */
                     n_elems++;
                     n_buf++;
                     continue;
@@ -2062,6 +2219,9 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
                 elems[n_elems].loc = loc;
                 elems[n_elems].has_loc = (lr == 1) ? 1 : 0;
                 elems[n_elems].access_write = 0u;
+                /* Item 285: only an explicit well-formed !"air.arg_unused" marks the slot optional. Missing,
+                 * malformed or ambiguous usage metadata fails closed as live (unused stays 0). */
+                elems[n_elems].unused = (air_gfx_arg_unused_explicit(abody, ablen) == 1) ? 1u : 0u;
                 n_elems++;
                 n_buf++;
             }
@@ -2069,7 +2229,8 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
         if (n_elems > 1u) qsort(elems, n_elems, sizeof elems[0], air_gfx_elem_cmp);
     }
 
-    if (n_buf != expected_n_buffers || n_tex != expected_n_textures || n_samp != expected_n_samplers) {
+    if (check_counts &&
+        (n_buf != expected_n_buffers || n_tex != expected_n_textures || n_samp != expected_n_samplers)) {
         set_err(err, err_len, "graphics AIR binding metadata disagrees with the compiled layout counts");
         return 0;
     }
@@ -2095,6 +2256,7 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
             set_err(err, err_len, "graphics AIR declares too many buffer bindings");
             return 0;
         }
+        if (elems[i].unused) out->buffer_unused_mask |= (1u << bslot);
         out->buffer_binding[bslot++] = (uint32_t)loc;
     }
 
@@ -2133,7 +2295,7 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
         if (ts->kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY ||
             ts->kind == NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D) {
             /* Phase 18: texture2d_array / depth2d graphics binding admission is explicit opt-in only. */
-            if (!nvmtl_air_nir_gfx_tex_ext_enabled()) {
+            if (enforce_tex_gates && !nvmtl_air_nir_gfx_tex_ext_enabled()) {
                 set_err(err, err_len,
                         "graphics AIR texture2d_array/depth2d bindings require "
                         "NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 or NVMTL_AIR_COMPILER_TEX=1 (fail closed)");
@@ -2150,6 +2312,48 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
     out->n_buffers = n_buf;
     out->has_tex_slots = 1u;
     out->n_tex_slots = tslot;
+    return 1;
+}
+
+int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
+                                          uint32_t expected_n_buffers,
+                                          uint32_t expected_n_textures,
+                                          uint32_t expected_n_samplers,
+                                          nvmtl_air_nir_gfx_binding_map *out,
+                                          char *err, size_t err_len)
+{
+    return air_parse_graphics_bindings_impl(ll, stage, 1, expected_n_buffers, expected_n_textures,
+                                            expected_n_samplers, 1, out, err, err_len);
+}
+
+int nvmtl_air_nir_parse_graphics_buffer_usage(const char *ll, uint32_t stage,
+                                              nvmtl_air_nir_gfx_buffer_usage *out,
+                                              char *err, size_t err_len)
+{
+    if (err && err_len) err[0] = 0;
+    if (out) memset(out, 0, sizeof *out);
+    if (!ll || !out ||
+        (stage != NULLARC_AIR_NIR_STAGE_VERTEX && stage != NULLARC_AIR_NIR_STAGE_FRAGMENT)) {
+        set_err(err, err_len, "invalid graphics buffer-usage parse arguments");
+        return 0;
+    }
+    nvmtl_air_nir_gfx_binding_map bm;
+    char sub[160];
+    sub[0] = '\0';
+    if (!air_parse_graphics_bindings_impl(ll, stage, 0, 0u, 0u, 0u, 0, &bm, sub, sizeof sub)) {
+        set_err(err, err_len, sub[0] ? sub : "graphics buffer usage metadata is unavailable");
+        return 0;
+    }
+    if (!bm.has_buffer_bindings || bm.n_buffers > NULLARC_AIR_NIR_MAX_BUFFERS) {
+        set_err(err, err_len, "graphics buffer usage metadata is out of bounds");
+        return 0;
+    }
+    out->has_buffer_bindings = 1u;
+    out->n_buffers = bm.n_buffers;
+    uint32_t valid_bits = 0u;
+    for (uint32_t b = 0u; b < bm.n_buffers && b < 32u; b++) valid_bits |= (1u << b);
+    out->buffer_unused_mask = bm.buffer_unused_mask & valid_bits;
+    memcpy(out->buffer_binding, bm.buffer_binding, sizeof out->buffer_binding);
     return 1;
 }
 

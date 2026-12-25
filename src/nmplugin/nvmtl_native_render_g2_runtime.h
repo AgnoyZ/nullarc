@@ -811,6 +811,12 @@ size_t nvmtl_g2_runtime_capture_format_diag(const nvmtl_g2_runtime_capture *cap,
                                             char *buf, size_t buf_len);
 /* Wave 10 W10-NM1: nonzero when the captured pass needs the aux vertex-input/V# staging slot. */
 size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture *cap);
+/* Item 285: commit-acquisition view of captured native buffers. Attachments/IBO/textures/explicit adds are
+ * always reported; buffer-slot native buffers are reported only when at least one draw binds them to a live
+ * shader-referenced slot or a vertex-descriptor attribute slot. Explicit !"air.arg_unused" declared slots and
+ * undeclared extra bound slots are excluded so they never cause Private mirror refresh/fence/native-read
+ * reference acquisition or commit blocking. Absent/malformed/ambiguous usage metadata fails closed as live
+ * (every bound slot stays reported). */
 uint32_t nvmtl_g2_runtime_capture_native_buf_count(const nvmtl_g2_runtime_capture *cap);
 int nvmtl_g2_runtime_capture_native_buf_at(const nvmtl_g2_runtime_capture *cap, uint32_t idx,
                                            void **native_buf, uint64_t *va, uint64_t *size);
