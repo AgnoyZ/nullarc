@@ -1376,9 +1376,10 @@ static void test_hazard_and_validator_rejection(void)
     CHECK(nvmtl_mp_validate_ib(tamper, ndw, 1u, 1, &vi) == -1,
           "stripped inter-pass TCP/GL1/GL2 invalidation rejected");
 
-    /* (c4) Tamper: SPI_BARYC_CNTL != 0x00020000 -> rejected. Mutate the LAST PS pipeline write
-     * (the effective 0x00020000 invariant value programmed before the final draw; Wave 18B also
-     * emits 0x00020000 in the G2/G0 preamble, so the pre-draw pipeline write must be targeted). */
+    /* (c4) Tamper: SPI_BARYC_CNTL outside the GFX11 1x whitelist {0x00000000, 0x00020000} -> rejected.
+     * Mutate the LAST PS pipeline write (Wave 18B also emits 0x00020000 in the G2/G0 preamble, so the
+     * pre-draw pipeline write must be targeted). Wave 18C: 0x00000000 (CENTER) is now valid, so the
+     * tamper uses 0x00010000 (CENTROID). */
     memcpy(tamper, r.m.last_ib, ndw * sizeof(uint32_t));
     size_t baryc_tamper_pos = (size_t)-1;
     for (size_t i = 0u; i + 2u < ndw; i++) {
@@ -1394,7 +1395,7 @@ static void test_hazard_and_validator_rejection(void)
         }
     }
     CHECK(baryc_tamper_pos != (size_t)-1, "found PS SPI_BARYC_CNTL write for tamper");
-    if (baryc_tamper_pos != (size_t)-1) tamper[baryc_tamper_pos] = 0u;
+    if (baryc_tamper_pos != (size_t)-1) tamper[baryc_tamper_pos] = 0x00010000u;
     CHECK(nvmtl_mp_validate_ib(tamper, ndw, 1u, 1, &vi) == -1 &&
           vi.error_reason != NULL && strstr(vi.error_reason, "SPI_BARYC_CNTL") != NULL,
           "tampered SPI_BARYC_CNTL rejected");
@@ -2786,7 +2787,9 @@ static void test_wave18b_multipass_clear_prefix_negative(void)
           g2vi.pass_count == 2u && g2vi.clear_prefix_count == 1u,
           "W18B negative baseline validates with 1 clear prefix");
 
-    /* (1) Bad BARYC in the G0 clear prefix -> both validators fail closed. */
+    /* (1) Bad BARYC in the G0 clear prefix -> both validators fail closed.
+     * Wave 18C: 0x00000000 (CENTER) is in the multipass 1x whitelist, so tamper with 0x00010000 (CENTROID);
+     * the G2 multipass validator (NM2-owned) still rejects any non-0x00020000 value. */
     {
         size_t bpos = 0u;
         uint32_t bval = 0u;
@@ -2797,7 +2800,7 @@ static void test_wave18b_multipass_clear_prefix_negative(void)
         CHECK(copy != NULL, "W18B BARYC tamper buffer allocated");
         if (copy) {
             memcpy(copy, r.m.last_ib, ndw * sizeof(uint32_t));
-            copy[bpos] = 0u;
+            copy[bpos] = 0x00010000u;
             CHECK(nvmtl_mp_validate_ib(copy, ndw, 1u, 0, &vi) == -1 &&
                   vi.error_reason && strstr(vi.error_reason, "SPI_BARYC_CNTL") != NULL,
                   "W18B bad BARYC in G0 clear prefix rejected by nvmtl_mp_validate_ib");
@@ -3099,6 +3102,123 @@ static void test_wave18b_multipass_refusal_log(void)
     mp_rig_destroy(&r);
 }
 
+/* ---- Wave 18C (Item 273): SPI_BARYC_CNTL 1x whitelist + non-encode skip reason -------------------------------- */
+
+static size_t w18c_collect_baryc_positions(const uint32_t *ib, size_t ndw, size_t *pos, size_t max)
+{
+    size_t n = 0u;
+    for (size_t i = 0u; i + 2u < ndw; i++) {
+        const uint32_t op = (ib[i] >> 8) & 0xFFu;
+        if (op != NVMTL_GFX11_PKT3_SET_CONTEXT_REG) continue;
+        const uint32_t base = NVMTL_GFX11_CONTEXT_REG_BASE + ((ib[i + 1u] & 0xFFFFu) << 2);
+        const uint32_t nv = ((ib[i] >> 16) & 0x3FFFu);
+        for (uint32_t k = 0u; k < nv && i + 2u + k < ndw; k++) {
+            if (base + k * 4u == NVMTL_R_0286E0_SPI_BARYC_CNTL && n < max)
+                pos[n++] = i + 2u + k;
+        }
+    }
+    return n;
+}
+
+static void test_wave18c_baryc_whitelist_and_skip_reason(void)
+{
+    mp_rig r;
+    mp_rig_init(&r);
+    mp_configure_g1_g2();
+    nvmtl_mp_stats_reset();
+
+    nvmtl_mp_cb_capture *cb = w18b_make_two_pass_clear_cb(NULL, NULL);
+    CHECK(cb != NULL, "W18C whitelist 2-pass clear capture created");
+    const int rc = nvmtl_mp_encode_and_submit(cb, &r.io, &r.res);
+    if (rc != 0) fprintf(stderr, "W18C whitelist baseline encode failed: %s\n", nvmtl_mp_last_error());
+    CHECK(rc == 0 && r.m.last_ib != NULL, "W18C whitelist baseline IB emitted");
+    const size_t ndw = (size_t)r.m.last_ib_dwords;
+    size_t bpos[32];
+    const size_t nb = r.m.last_ib ? w18c_collect_baryc_positions(r.m.last_ib, ndw, bpos, 32u) : 0u;
+    CHECK(nb >= 1u, "W18C baseline IB has at least one SPI_BARYC_CNTL write");
+
+    uint32_t *copy = (uint32_t *)malloc(ndw * sizeof(uint32_t));
+    CHECK(copy != NULL, "W18C whitelist tamper buffer allocated");
+    if (copy && nb >= 1u) {
+        nvmtl_mp_ib_validate_info vi;
+        CHECK(nvmtl_mp_validate_ib(r.m.last_ib, ndw, 1u, 0, &vi) == 0 &&
+              vi.baryc_invariant_count >= nb,
+              "W18C baseline validates and counts every 0x00020000 write");
+
+        /* CENTER (0x00000000) is accepted on the 1x whitelist at every write and counted. */
+        memcpy(copy, r.m.last_ib, ndw * sizeof(uint32_t));
+        for (size_t i = 0u; i < nb; i++) copy[bpos[i]] = 0x00000000u;
+        CHECK(nvmtl_mp_validate_ib(copy, ndw, 1u, 0, &vi) == 0 && vi.baryc_invariant_count >= nb,
+              "W18C SPI_BARYC_CNTL=0x00000000 (CENTER) accepted and counted by nvmtl_mp_validate_ib");
+
+        /* Mixed SAMPLE/CENTER writes are both valid. */
+        memcpy(copy, r.m.last_ib, ndw * sizeof(uint32_t));
+        for (size_t i = 0u; i < nb; i++) copy[bpos[i]] = (i & 1u) ? 0x00000000u : 0x00020000u;
+        CHECK(nvmtl_mp_validate_ib(copy, ndw, 1u, 0, &vi) == 0 && vi.baryc_invariant_count >= nb,
+              "W18C mixed {0x00000000, 0x00020000} writes accepted");
+
+        /* Every other value fails closed with the offending hex value in the error string. */
+        static const uint32_t bad[] = {
+            0x00010000u, /* CENTROID */
+            0x00030000u, /* reserved POS_FLOAT_LOCATION=3 */
+            0x00120000u, /* POS_FLOAT_ULC (bit 20) */
+            0x01020000u, /* FRONT_FACE_ALL_BITS (bit 24) */
+            0x00020001u, /* stray low bit */
+            0xFFFFFFFFu,
+        };
+        for (size_t bi = 0u; bi < sizeof bad / sizeof bad[0]; bi++) {
+            memcpy(copy, r.m.last_ib, ndw * sizeof(uint32_t));
+            copy[bpos[nb - 1u]] = bad[bi]; /* last PS pipeline write before the final draw */
+            char expect[96];
+            (void)snprintf(expect, sizeof expect,
+                           "SPI_BARYC_CNTL=0x%08x not in {0x00000000, 0x00020000} (GFX11 1x invariant)",
+                           (unsigned)bad[bi]);
+            const int vrc = nvmtl_mp_validate_ib(copy, ndw, 1u, 0, &vi);
+            CHECK(vrc == -1 && vi.error_reason != NULL && strstr(vi.error_reason, expect) != NULL,
+                  "W18C invalid SPI_BARYC_CNTL rejected with hex value and 1x whitelist message");
+        }
+    }
+    free(copy);
+    nvmtl_mp_cb_capture_destroy(cb);
+
+    /* Non-encode skip reason: populates nvmtl_mp_last_error() without touching the fail mask or
+     * multipass fallback histograms (mp_mask stays 0x0, g2_mask stays 0x0). */
+    nvmtl_mp_stats_reset();
+    nvmtl_mp_note_skip_reason(nvmtl_g1_shadow_diff_skip_reason_str((uint32_t)NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED));
+    CHECK(nvmtl_mp_last_error()[0] != '\0' &&
+          strstr(nvmtl_mp_last_error(), "NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED") != NULL,
+          "W18C nvmtl_mp_note_skip_reason populates a non-empty structured reason");
+    CHECK(nvmtl_mp_last_fail_mask() == 0ull,
+          "W18C nvmtl_mp_note_skip_reason leaves mp_tls_fail_mask at 0 (truthful mp_mask=0x0)");
+    nvmtl_mp_stats st;
+    nvmtl_mp_stats_get(&st);
+    CHECK(st.multipass_attempts == 0ull && st.multipass_submits == 0ull && st.multipass_fallbacks == 0ull,
+          "W18C nvmtl_mp_note_skip_reason leaves multipass fallback counters untouched");
+    nvmtl_mp_note_skip_reason("");
+    CHECK(nvmtl_mp_last_error()[0] != '\0', "W18C empty skip reason falls back to non-empty string");
+    nvmtl_mp_note_skip_reason(NULL);
+    CHECK(nvmtl_mp_last_error()[0] != '\0', "W18C NULL skip reason falls back to non-empty string");
+
+    /* Every skip enum maps to a non-empty static reason string naming its enum. */
+    static const struct { uint32_t code; const char *tok; } skips[] = {
+        { (uint32_t)NVMTL_G1_DIFF_SKIP_NONE, "NVMTL_G1_DIFF_SKIP_NONE" },
+        { (uint32_t)NVMTL_G1_DIFF_SKIP_DISABLED, "NVMTL_G1_DIFF_SKIP_DISABLED" },
+        { (uint32_t)NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT, "NVMTL_G1_DIFF_SKIP_UNSUPPORTED_FMT" },
+        { (uint32_t)NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM, "NVMTL_G1_DIFF_SKIP_NO_TARGET_GEOM" },
+        { (uint32_t)NVMTL_G1_DIFF_SKIP_ALLOC_FAILED, "NVMTL_G1_DIFF_SKIP_ALLOC_FAILED" },
+        { (uint32_t)NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL, "NVMTL_G1_DIFF_SKIP_NATIVE_SUBMIT_FAIL" },
+        { (uint32_t)NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED, "NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED" },
+    };
+    for (size_t i = 0u; i < sizeof skips / sizeof skips[0]; i++) {
+        const char *s = nvmtl_g1_shadow_diff_skip_reason_str(skips[i].code);
+        CHECK(s != NULL && s[0] != '\0' && strstr(s, skips[i].tok) != NULL,
+              "W18C shadow-diff skip reason string names its skip enum");
+    }
+
+    nvmtl_g1_runtime_set_graphics_compiler_hook(NULL, NULL);
+    mp_rig_destroy(&r);
+}
+
 /* ---- Main -------------------------------------------------------------------------------------------------------- */
 
 int main(void)
@@ -3121,6 +3241,7 @@ int main(void)
     test_wave18b_multipass_multi_rt_clear_prefix();
     test_wave18b_multipass_depth_rt_dependency();
     test_wave18b_multipass_refusal_log();
+    test_wave18c_baryc_whitelist_and_skip_reason();
 
     printf("test_native_render_multipass: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

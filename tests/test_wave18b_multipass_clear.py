@@ -73,6 +73,9 @@ class Wave18bNm1MultipassClearTests(unittest.TestCase):
         self.check_tokens(mph, (
             "#define NVMTL_MP_HAS_LAST_FAIL_MASK 1",
             "uint64_t nvmtl_mp_last_fail_mask(void);",
+            "#define NVMTL_MP_HAS_NOTE_SKIP_REASON 1",
+            "void nvmtl_mp_note_skip_reason(const char *reason);",
+            "SPI_BARYC_CNTL in {0x00000000, 0x00020000}",
         ), 'mp_h')
 
     def test_g2_multipass_clear_prefix_segmentation(self) -> None:
@@ -128,15 +131,28 @@ class Wave18bNm1MultipassClearTests(unittest.TestCase):
             "static _Thread_local uint64_t mp_tls_fail_mask = 0ull;",
             "static _Thread_local uint32_t mp_tls_pass_index = 0u;",
             "uint64_t nvmtl_mp_last_fail_mask(void)",
+            "void nvmtl_mp_note_skip_reason(const char *reason)",
             "static int mp_log_enabled(void)",
             'strcmp(v, "1") == 0',
             'fprintf(stderr, "nvmtl-g2: mp-refuse mp_mask=0x%llx pass=%u reason=%s\\n",',
             "mp_tls_fail_mask = mask;",
             "mp_tls_fail_mask = 0ull;",
             "mp_tls_pass_index = i;",
+            # Wave 18C: GFX11 1x SPI_BARYC_CNTL whitelist {CENTER, SAMPLE}.
+            '__has_include("nvmtl_gfx11_spi_baryc.h")',
+            "nvmtl_gfx11_spi_baryc_valid_1x_raw",
+            "SPI_BARYC_CNTL=0x%08x not in {0x00000000, 0x00020000} (GFX11 1x invariant)",
         ), 'mp_c')
         # mp_fail stores the exact TLS mask before recording telemetry/logging.
         self.assertLess(c.find("mp_tls_fail_mask = mask;"), c.find("mp_record_fallback_bits(mask);"))
+        # Wave 18C: note_skip_reason records a reason without recording fallback bits or a nonzero mask.
+        note = c[c.find("void nvmtl_mp_note_skip_reason(const char *reason)"):]
+        note = note[:note.find("\n}\n") + 3]
+        self.assertIn("mp_tls_err =", note)
+        self.assertIn("mp_tls_fail_mask = 0ull;", note)
+        self.assertNotIn("mp_record_fallback_bits", note)
+        self.assertNotIn("mp_st_fallbacks", note)
+        self.assertNotIn("mp_fail(", note)
 
     def test_c_tests_and_wiring(self) -> None:
         mp = read(MP_TEST)
@@ -146,9 +162,16 @@ class Wave18bNm1MultipassClearTests(unittest.TestCase):
             "test_wave18b_multipass_multi_rt_clear_prefix",
             "test_wave18b_multipass_depth_rt_dependency",
             "test_wave18b_multipass_refusal_log",
+            "test_wave18c_baryc_whitelist_and_skip_reason",
             "w18b_make_two_pass_clear_cb",
             "nvmtl-g2: mp-refuse",
             "nvmtl_mp_last_fail_mask",
+            "nvmtl_mp_note_skip_reason",
+            "nvmtl_g1_shadow_diff_skip_reason_str",
+            "0x00010000u",
+            "0x00030000u",
+            "0x00120000u",
+            "0x01020000u",
         ), 'mp_test')
         g2 = read(G2_TEST)
         self.check_tokens(g2, (

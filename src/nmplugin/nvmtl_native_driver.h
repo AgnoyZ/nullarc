@@ -227,20 +227,37 @@ void nvmtl_vk_native_buf_touch(void *nb);
 
 /* Wave 17 integration (Item 269): a CPU upload (replaceRegion:) wrote identical bytes into BOTH the RADV
  * VkImage and the VMID-B plane, so A and B are coherent again without a RADV boundary. For a G2 surface plane
- * with radv_map == NULL this clears a clean (BOTH_CLEAN) state only; a sticky desync latch is never cleared. */
+ * with radv_map == NULL this clears a clean (BOTH_CLEAN) state only; a sticky desync latch is never cleared.
+ * Wave 18C (Item 273): nvmtl_vk_native_buf_mark_cpu_upload_ex(nb, full_plane) additionally clears a sticky
+ * desync latch and restores BOTH_CLEAN when the caller positively proved the upload covered the FULL plane
+ * (level 0, all layers, full width x height) and no native/RADV reference is in flight. Partial uploads
+ * (full_plane == 0) keep the fail-closed behavior; the 1-argument function forwards full_plane = 0. */
 void nvmtl_vk_native_buf_mark_cpu_upload(void *nb);
+void nvmtl_vk_native_buf_mark_cpu_upload_ex(void *nb, int full_plane);
 
 /* Coherence boundaries driven by the driver:
  *   acquire   wait for any RADV in-flight user, copy A -> B when needed, hold a native reference until release
  *   release   native submission retired (called on the runtime retirement thread before the user callback)
  *   before_radv  drain native references, copy B -> A when needed, hold a RADV reference
  *   after_radv   RADV submission retired, copy A -> B when needed, drop the RADV reference
- *   abort_radv   RADV submission never started: drop the RADV reference without writing back */
+ *   abort_radv   RADV submission never started: drop the RADV reference without writing back
+ * Wave 18C (Item 273): nvmtl_vk_native_buf_after_radv_ex(nb, ok, radv_wrote) lets the caller pass
+ * radv_wrote = 0 only when it positively proved the RADV submission only READ the G2 plane (sampled). The
+ * 2-argument function forwards radv_wrote = 1 (fail-closed: treat as written). */
 void nvmtl_vk_native_buf_acquire(void *nb);
 void nvmtl_vk_native_buf_release(void *nb, int ok);
 void nvmtl_vk_native_buf_before_radv(void *nb);
 void nvmtl_vk_native_buf_after_radv(void *nb, int ok);
+void nvmtl_vk_native_buf_after_radv_ex(void *nb, int ok, int radv_wrote);
 void nvmtl_vk_native_buf_abort_radv(void *nb);
+
+/* Wave 18C (Item 273): optional per-command-buffer G2 plane access classification hooks. NVMTLObjects.m
+ * integration may call these while encoding: mark_write for render/resolve attachments, storage images and
+ * blit/copy destinations; mark_read for sampled reads. When a plane is unmarked, the RADV boundary
+ * classifier stays strictly conservative (unclassified => treated as written). Passing a cb pointer that is
+ * not an NVMTLCommandBuffer is a safe no-op. */
+void nvmtl_cb_g2_plane_mark_write(void *cb, void *native_buf);
+void nvmtl_cb_g2_plane_mark_read(void *cb, void *native_buf);
 
 /* The MTLBuffer is being deallocated. Frees the VMID B BO now or defers it until every in-flight native/RADV
  * reference has retired (never a GPU use-after-free). The opaque pointer is invalid afterwards. */
@@ -601,6 +618,11 @@ static inline int nvmtl_g2_coh_overwrite_recoverable(const nvmtl_buf_coh *c, int
 static inline void nvmtl_g2_coh_overwrite_acquire(nvmtl_buf_coh *c)
 {
     if (!c) return;
+    /* Wave 18C: a recovery group is never "started clean"; the overwrite itself writes B. */
+    if (c->in_flight_native_refs == 0u) {
+        c->native_started_clean = 0u;
+        c->native_group_wrote = 0u;
+    }
     c->state = NVMTL_COH_NATIVE;
     c->in_flight_native_refs++;
     c->native_submits++;
@@ -690,6 +712,64 @@ static inline int nvmtl_g2_plane_overwrite_ok(const nvmtl_g2_plane_usage_rec *re
         }
     }
     return 0;
+}
+
+/* ---- Wave 18C (Item 273): RADV boundary read-only vs write classification for G2 surface planes ----------- */
+
+/* A RADV fallback submission that touches a G2 VMID-B-only plane (radv_map == NULL) may only release the
+ * plane with gpu_wrote = 0 when the caller POSITIVELY proves the plane was only read (sampled) and was NOT
+ * used as a color/depth/stencil/resolve attachment, storage image, or blit/copy destination. Everything
+ * unclassified fails closed to write (sticky desync latch). */
+#define NVMTL_G2_RADV_ACCESS_UNKNOWN 0u /* unclassified: fail closed, treated as write */
+#define NVMTL_G2_RADV_ACCESS_READ    1u /* positively proven read-only (sampled) */
+#define NVMTL_G2_RADV_ACCESS_WRITE   2u /* attachment / storage write / blit destination */
+
+/* Look up `native_buf` in a G2 plane usage table snapshot. Returns 1 when found (and writes *flags_out). */
+static inline int nvmtl_g2_plane_lookup(const nvmtl_g2_plane_usage_rec *recs, uint32_t n,
+                                        const void *native_buf, uint32_t *flags_out)
+{
+    if (flags_out) *flags_out = 0u;
+    if (!recs || !native_buf) return 0;
+    for (uint32_t i = 0u; i < n && i < NVMTL_G2_PLANE_MAX_RECS; i++) {
+        if (recs[i].native_buf == native_buf) {
+            if (flags_out) *flags_out = recs[i].flags;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Conservative per-plane RADV access classification (pure C, unit-testable).
+ *   plane_flags / plane_listed : entry from the CB's G2 plane usage table snapshot
+ *   had_write_encoder          : 1 when the part/CB ran any blit/compute/other encoder, or the encoder
+ *                                sequence could not be classified
+ *   usage_known_read_only      : 1 when every texture referencing the plane declares positive ShaderRead-only
+ *                                usage (non-zero, no RenderTarget/ShaderWrite, no storage twin, not dirty)
+ *   explicit_access            : NVMTL_G2_RADV_ACCESS_* recorded by the optional CB integration hook
+ * Returns READ only on positive proof; UNKNOWN/WRITE both mean radv_wrote = 1 (fail-closed). */
+static inline uint32_t nvmtl_g2_radv_plane_access(uint32_t plane_flags, int plane_listed,
+                                                  int had_write_encoder,
+                                                  int usage_known_read_only,
+                                                  uint32_t explicit_access)
+{
+    if (explicit_access == NVMTL_G2_RADV_ACCESS_WRITE) return NVMTL_G2_RADV_ACCESS_WRITE;
+    if (explicit_access == NVMTL_G2_RADV_ACCESS_READ) {
+        /* A full-overwrite attachment in the same CB always wins over a read mark. */
+        if (plane_listed && (plane_flags & NVMTL_G2_PLANE_F_OVERWRITE) != 0u)
+            return NVMTL_G2_RADV_ACCESS_WRITE;
+        return NVMTL_G2_RADV_ACCESS_READ;
+    }
+    if (!plane_listed) return NVMTL_G2_RADV_ACCESS_UNKNOWN;
+    if ((plane_flags & NVMTL_G2_PLANE_F_OVERWRITE) != 0u) return NVMTL_G2_RADV_ACCESS_WRITE;
+    if (had_write_encoder) return NVMTL_G2_RADV_ACCESS_WRITE;
+    if (!usage_known_read_only) return NVMTL_G2_RADV_ACCESS_UNKNOWN;
+    return NVMTL_G2_RADV_ACCESS_READ;
+}
+
+/* 1 unless the access was positively proven read-only. */
+static inline int nvmtl_g2_radv_plane_wrote(uint32_t access)
+{
+    return (access == NVMTL_G2_RADV_ACCESS_READ) ? 0 : 1;
 }
 
 /* Attachment subresource guard: G2 captures only level 0 / slice 0 / depthPlane 0 until render-to-mip/slice
