@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Executable entrypoint for NullArc unified operations CLI (`tools/nullarc-ctl`)."""
+"""Executable entrypoint for NullArc unified operations CLI (`nullarc-ctl`).
+
+Works both from a repository checkout (``tools/nullarc-ctl`` with the
+``tools/nullarc_ctl`` package beside it) and from an extracted self-contained
+release archive (``./nullarc-ctl`` with ``tools/nullarc_ctl`` beside it).
+"""
 
 import os
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+for _candidate in (os.path.join(_HERE, "tools"), _HERE):
+    if os.path.isdir(os.path.join(_candidate, "nullarc_ctl")):
+        if _candidate not in sys.path:
+            sys.path.insert(0, _candidate)
+        break
 
 from nullarc_ctl.nullarc_ctl import main
 

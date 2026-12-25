@@ -4,6 +4,17 @@
 stdlib-only operations CLI for managing, diagnosing, upgrading, and safely
 rolling back the NullArc macOS RDNA 3 (`gfx1103` / Radeon 780M) driver stack.
 
+**Single entrypoint:** `tools/nullarc-ctl` is the official CLI. `tools/nullarc-ctl.sh`
+is a backwards-compatible shim: it forwards `setup`, `preflight`, `oc-patch`,
+`doctor`, `menu`, `tui`, and the other unified commands to `tools/nullarc-ctl`,
+while keeping the legacy installer subcommands (`audit`, `install`, `upgrade`,
+`rollback`, `uninstall`, `restore-phxgpu`, `ota-*`) working unchanged.
+Self-contained `v0.14.0+` release archives bundle `./nullarc-ctl` and `./install.sh`
+(a thin `setup` wrapper) at the archive root — no repo checkout required.
+The auditable bootstrap **`scripts/install.sh`** downloads a GitHub Release,
+verifies `SHA256SUMS.txt`, extracts it, and launches only read-only
+`preflight` / `setup --dry-run` (or `--menu`).
+
 ## Design Principles & Safety Invariants
 
 - **Zero external dependencies:** Python 3 standard library only (`ctypes`,
@@ -28,9 +39,11 @@ rolling back the NullArc macOS RDNA 3 (`gfx1103` / Radeon 780M) driver stack.
   `0600` (`root:wheel`) mode across `startup-config.{m2,trial}.json`.
 - **Wave32 compute interlock:** `doctor` verifies `NVMTL_COMPUTE_WAVE_SIZE=32`
   and rejects wildcard `NVMTL_ALLOW_NN` values (`1`, `all`, `*`).
-- **Zero live EFI / NVRAM / SIP mutations:** `nullarc-ctl` never writes EFI,
-  NVRAM, or SIP directly; it verifies state and prints exact operator steps
-  whenever an OpenCore change is needed.
+- **Explicit-only OpenCore edits:** `nullarc-ctl` never touches live system
+  NVRAM, SIP, or an unmounted EFI. `oc-patch` edits only the `config.plist`
+  under an explicitly supplied `--efi` mount, behind `--dry-run` diff preview,
+  timestamped backups, `plutil -lint`/`ocvalidate` validation, and atomic
+  replacement; `setup --efi` additionally reseals `boot_args_sha256`.
 
 ---
 
@@ -39,16 +52,20 @@ rolling back the NullArc macOS RDNA 3 (`gfx1103` / Radeon 780M) driver stack.
 ```
 tools/
 ├── nullarc-ctl                       # Executable wrapper entrypoint
+├── nullarc-ctl.sh                    # Compatibility shim -> nullarc-ctl (legacy installer for audit/install/...)
+├── install.sh                       # (bundled in release archives) thin setup wrapper, --dry-run default
 └── nullarc_ctl/
     ├── __init__.py                   # Package version
     ├── common.py                     # Constants, CommandRunner, Mach-O UUID/CDHash parser,
     │                                 # renamex_np(RENAME_SWAP), nvrm610.conf in-place helper,
-    │                                 # app-profiles.conf linter
+    │                                 # app-profiles.conf linter, MANIFEST.txt verifier
     ├── inspect_ops.py                # Read-only: doctor, ota-check, diag + PII scrubber
+    ├── onboarding_ops.py             # Onboarding: preflight, setup, oc-patch
     ├── mutate_ops.py                 # Mutating (--dry-run default): reseal, trust-sync,
     │                                 # swap, rollback
     ├── lifecycle_ops.py              # OCLP-style: install, unpatch, repatch,
     │                                 # daemon-consolidate + local.nullarc.conf schema
+    ├── tui_ops.py                    # Zero-dependency interactive menu (`menu` / `tui`)
     └── nullarc_ctl.py                # CLI parser & dispatcher
 ```
 
@@ -63,9 +80,73 @@ for offline fake-root testing.
 
 | Command | Purpose | Exit Code |
 |---|---|---|
+| `tools/nullarc-ctl preflight [--release-dir <dir>] [--efi <mount>] [--json]` | Onboarding compatibility checklist: macOS version/architecture (`x86_64`), GPU PCI ID (`1002:15bf`, `1002:1900`, `1002:150e`, `1002:1586`), SIP `0x803`, AMFI / legacy `boot-args` hazards (`amfi=0x80`, `amfi_get_out_of_my_way`, `AMFIPass`, stale `phxdebug=1`), disk space, `CoreTypes/PhxGPU` + AuxKC state, `boot_args_sha256` seal drift, OpenCore `config.plist` readiness, and `MANIFEST.txt` integrity. Prints `[PASS]` / `[WARN]` / `[FAIL]` with exact copy-paste remediation commands. | `0` no `FAIL`, `1` any `FAIL` |
 | `tools/nullarc-ctl doctor [--json]` | Full stack health check (`PhxBringup`, loaded kexts, `NMTrustList` CDHash match, AuxKC 5-kext guard, `codesign --verify --deep --strict`, `nvrm610.conf` inode & wave32 interlock, `app-profiles.conf` linter, LaunchDaemons & kill-switches, `boot-args` seal, 7 fault sysctls, `WindowServer` PID, VCN firmware). | `0` healthy, `1` any `FAIL` |
 | `tools/nullarc-ctl ota-check [--json]` | Pre- or post-OTA readiness and drift audit (`sw_vers`/XNU version, `CoreTypes/PhxGPU` symlinks, `nvrm610.conf` inode, AuxKC 5 kexts, `NMTrustList` drift, `boot-args` seal, `-btleadv` note) with exact recovery commands. | `0` OTA-ready, `1` drift detected |
 | `tools/nullarc-ctl diag [--out <path>] [--format markdown\|json]` | Exports a privacy-scrubbed diagnostic bundle for bug reports (UUIDs, CDHashes, SHA-256s, sysctl counters, `PhxBringup`/`NMXAccel` telemetry, LaunchDaemon log counts). Automatically scrubs usernames, hostnames, serial numbers, MAC addresses, private IPs, and email addresses. | `0` |
+
+### Guided Onboarding (`--dry-run` default)
+
+```sh
+# 1. Read-only compatibility / SIP / AMFI / EFI check
+tools/nullarc-ctl preflight --release-dir /path/to/release --efi /Volumes/EFI
+
+# 2. End-to-end guided setup: preflight -> MANIFEST + codesign -> PhxGPU/NMTrustList/AuxKC
+#    -> optional daemon-consolidate -> optional oc-patch -> boot_args_sha256 reseal
+sudo ./nullarc-ctl setup --release-dir . --dry-run
+sudo ./nullarc-ctl setup --release-dir . --apply
+sudo ./nullarc-ctl setup --release-dir . --efi /Volumes/EFI --dry-run
+sudo ./nullarc-ctl setup --release-dir . --efi /Volumes/EFI --apply
+sudo ./nullarc-ctl setup --release-tarball /path/to/nullarc-v0.13.0-macos26-x86_64.tar.gz --dry-run
+
+# 3. Safe OpenCore config.plist + EFI kext patch (backup + plutil -lint/ocvalidate + atomic replace)
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --dry-run
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
+```
+
+- **`setup`** auto-discovers a sibling extracted release (`MANIFEST.txt` + `PhxGPU/`
+  next to a bundled `./nullarc-ctl`), verifies `MANIFEST.txt` SHA-256 and
+  `codesign --verify --deep --strict`, installs `PhxGPU`/`NMTrustList.kext`/5-kext
+  AuxKC, optionally consolidates daemons, optionally patches EFI, and reseals
+  `startup-config.{m2,trial}.json` `boot_args_sha256` to the exact patched
+  `boot-args` (prevents `hidpi-contract-digest-mismatch`). Flags: `--release-dir`,
+  `--release-tarball`, `--efi`, `--backup-dir`, `--consolidate-daemons`,
+  `--no-auxkc`, `--force-preflight`, `--keep-phxdebug`, `--ocvalidate-bin`.
+- **`oc-patch`** fails closed if `Lilu.kext` is absent; positions `NMTrust.kext`
+  immediately after `Lilu.kext`; enables `PhxBringup.kext` (`MinKernel 25.0.0`),
+  `SMCPhxSensor.kext`, and staged `PhxCPPC.kext`; disables `AMFIPass.kext`
+  (never deletes unrelated user kexts); strips `amfi=0x80`,
+  `amfi_get_out_of_my_way=0x1`, `-amfipassbeta`, and legacy `phxdebug=1` from
+  `boot-args` while preserving user args (`alcid=...`, `-btleadv`, …); ensures
+  `phx780m=1 phx_uma_vram=2`; sets `csr-active-config` to `03080000` (`0x803`) and
+  arms `NVRAM -> Delete` for both keys; sets `Misc -> Security -> SecureBootModel
+  = Disabled`; copies staged `EFI/OC/Kexts/*.kext` with timestamped backups;
+  validates with `plutil -lint` and `ocvalidate` (when available/`--ocvalidate-bin`)
+  before atomically replacing `config.plist`, and prints the exact rollback command.
+  Dry-run prints a unified diff plus structured change summary.
+
+### Interactive Menu (`menu` / `tui`) & Bootstrap (`scripts/install.sh`)
+
+```sh
+# Zero-dependency numbered terminal menu (plain text when NO_COLOR is set or stdout is not a TTY)
+./nullarc-ctl menu
+./nullarc-ctl tui --release-dir . --efi /Volumes/EFI
+
+# Scripted/offline testing hook
+./nullarc-ctl menu --non-interactive-script /path/to/answers.txt
+
+# Auditable release bootstrap: download -> shasum -a 256 -c SHA256SUMS.txt -> extract -> dry-run
+curl -fsSL https://raw.githubusercontent.com/AgnoyZ/nullarc/main/scripts/install.sh -o nullarc-install.sh
+less nullarc-install.sh
+bash nullarc-install.sh            # read-only preflight + setup --dry-run (never sudo --apply)
+bash nullarc-install.sh --menu     # launch the interactive menu after verification
+bash nullarc-install.sh --skip-run # download, verify, extract only
+```
+
+Menu entries are thin orchestration over the same functions: `preflight`,
+`doctor`, `setup`, `oc-patch`, `unpatch --park`, `repatch`, `diag`, and Quit.
+Every mutating entry always runs its `--dry-run` preview first and requires the
+exact word `APPLY` before executing `--apply`.
 
 ### Atomic Driver & Trust Operations (`--dry-run` default)
 

@@ -1,122 +1,261 @@
-# Installing nullarc (`v0.4.0`)
+# Installing NullArc (`v0.13.0+`) — 5-Minute Quick Start
 
-**English** · [Русский (upstream Build 34 reference)](INSTALL_RU.md)
+**English** · [简体中文](INSTALL_ZH.md) · [Русский (upstream Build 34 reference)](INSTALL_RU.md)
 
-`nullarc` runs inside the macOS kernel and WindowServer. Always keep a recovery path before changing boot kexts or AuxKC: a backup copy of your working `EFI` folder on a bootable USB drive, plus timestamped backups of `/Library/Extensions` and `/Library/KernelCollections/AuxiliaryKernelExtensions.kc`.
+This is the current install guide for **NullArc `v0.13.0+`**:
 
-## Requirements
+- **Strict macOS AMFI** via `NMTrust.kext` + AuxKC `NMTrustList.kext` (no `AMFIPass.kext`, no `amfi=0x80`).
+- **Minimal runtime SIP `0x803`** (`csr-active-config = 03080000`).
+- **Zero `phxdebug=1` in-kernel M2 bring-up** (`PhxBringup.kext` v2, `kKextBuild=36`).
+- **One CLI entrypoint:** `nullarc-ctl` (`preflight` · `setup` · `oc-patch` · `doctor` · `menu`).
 
-| | |
-|---|---|
-| **GPU** | AMD Radeon 780M (Phoenix / Hawk Point, `gfx1103`, PCI `1002:15bf` / `1002:1900`). Verified live baseline: **ThinkBook 16 G6 AHP** (Ryzen 7 8845H, 2560×1600 120 Hz eDP). |
-| **macOS** | macOS Tahoe 26.7.2 (`25G332`), booting via OpenCore. |
-| **OpenCore** | Working base configuration (Lilu 1.7.3+, VirtualSMC, etc. — see [`hardware/REQUIRED_KEXTS.md`](../hardware/REQUIRED_KEXTS.md)). Live ThinkBook EFI repo: `AgnoyZ/thinkbook-16-g6-ahp-hackintosh`. |
-| **Release** | `nullarc-v0.4.0-macos26-x86_64.tar.gz` and `SHA256SUMS.txt` from **[AgnoyZ/nullarc Releases](https://github.com/AgnoyZ/nullarc/releases)**. Verify with `shasum -a 256 -c SHA256SUMS.txt`. |
+Every mutating command defaults strictly to **`--dry-run`** (zero disk writes). You review the plan first, then pass **`--apply`** explicitly.
 
-## 1. OpenCore & Strict AMFI (`NMTrust.kext`)
+---
 
-As of **`v0.4.0`**, nullarc runs with **strict macOS AMFI and Library Validation enabled** via `NMTrust.kext` (a Lilu plugin) + AuxKC `NMTrustList.kext`. You do **not** need `AMFIPass.kext`, `amfi=0x80`, `amfi_get_out_of_my_way=0x1`, or `-amfipassbeta`.
+## 0. Safety Checklist (30 seconds)
 
-1. Copy these kexts from the `v0.4.0` archive into `EFI/OC/Kexts/`:
-   - `NMTrust.kext` (place **after** `Lilu.kext` in `Kernel → Add`)
-   - `PhxBringup.kext` (v2, `kKextBuild=36`, `MinKernel` `25.0.0`)
-   - `PhxCPPC.kext` (optional Zen 4 CPU power/EPP control)
-2. In `EFI/OC/config.plist`:
-   - **Kernel → Add**: enable `NMTrust.kext` (after `Lilu.kext`) and `PhxBringup.kext`. Disable/remove `AMFIPass.kext`.
-   - **NVRAM → Add → `7C436110-AB2A-4BBB-A880-FE41995C9F82`**:
-     - `boot-args`: remove `amfi=0x80`, `amfi_get_out_of_my_way=0x1`, and `-amfipassbeta`. Keep `phxdebug=1 phx780m=1 phx_uma_vram=2` (plus your platform args such as `alcid=...`).
-     - `csr-active-config`: `7F080000` (required for AuxKC and `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU` deployment).
-     - List both keys under `NVRAM → Delete` so updated values take effect.
-   - **Misc → Security → `SecureBootModel`**: `Disabled`.
-3. Validate with `ocvalidate` (must report 0 issues).
+Before touching boot kexts or AuxKC, make sure you have a recovery path:
 
-> [!NOTE]
-> **Why `phxdebug=1` is still required**: Boot-time GPU queue initialization (`mesboot`) invokes root-only `PhxBringup` debug selectors (`102`, `108–112`) that are gated by both UID 0 and `phxdebug=1`. Removing `phxdebug=1` before MES bring-up moves in-kernel will prevent the 780M from initializing at boot.
+- [ ] **Bootable USB backup of your working EFI folder** (and a timestamped backup of `/Library/Extensions` + `/Library/KernelCollections/AuxiliaryKernelExtensions.kc`).
+- [ ] **Supported GPU** (RDNA 3 / `gfx1103`, one of these PCI IDs):
+
+  | GPU | PCI ID | Notes |
+  |---|---|---|
+  | Radeon 780M (Hawk Point / Phoenix) | `1002:1900`, `1002:15bf` | Tier 1 verified / architecture-matched |
+  | Radeon 890M / Strix Point | `1002:150e` | Tier 1 matched |
+  | Radeon 860M / Krackan Point | `1002:1586` | Tier 1 matched |
+
+  See the full **[Hardware Compatibility List](HCL.md)** for firmware and bring-up boundaries.
+- [ ] **macOS Tahoe 26.x** (`x86_64`), booting via OpenCore with a working base config (`Lilu.kext`, `VirtualSMC.kext`).
+- [ ] **OpenCore EFI mounted** (usually `/Volumes/EFI`) when you want automated `oc-patch`.
 
 > [!IMPORTANT]
-> **v2 `boot_args_sha256` sealing contract**: On hosts running the `phx-v2` startup gate (`/Users/Shared/phx-v2/startup/phx_v2_startup.py`), both `startup-config.m2.json` and `startup-config.trial.json` seal the SHA-256 digest of `boot-args` (`0600 root:wheel`). Whenever you change OpenCore `boot-args`, update `boot_args_sha256` in both files before rebooting, or `phx_v2_startup.py` will fail closed (`hidpi-contract-digest-mismatch`) and fall back to the firmware framebuffer.
+> NullArc never auto-applies changes. Run every command below with `--dry-run` first and read the plan.
 
-## 2. Userspace Drivers (`PhxGPU`), `NMTrustList.kext` & AuxKC
+---
 
-The Metal plugin, Mesa RADV, and VCN VideoToolbox plugin live under a root-owned Data-volume firmlink path (required by macOS sandboxed GPU processes such as Safari/WebKit):
+## 1. Download & Verify Release
 
-| Component | Target Path |
-|---|---|
-| Metal plugin + embedded `libnmxvt.dylib` / `libnvencvt.dylib` | `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle` (symlinked at `/Library/GPUBundles/NVMTLDriver.bundle`) |
-| Mesa RADV, Vulkan loader, `libphxvcnvt.dylib`, `nvrm610.conf` | `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/` (symlinked at `/Library/GPUBundles/nvmtl`) |
-| Display / IOAccelerator kext | `/Library/Extensions/PhxAccel.kext` (in AuxKC) |
-| CDHash allow-list codeless kext | `/Library/Extensions/NMTrustList.kext` (in AuxKC) |
-| Active v2 LaunchDaemons | `/Library/LaunchDaemons/local.phxv2startup.plist`, `local.nullarc.phx-{zerocopy,power-tune,vcn,m2-rearm}.plist` |
-| Upgrade/OTA guards (one-shot) | `/Library/LaunchDaemons/local.nullarc.{bootguard,lastgood}.plist`, `/Library/Application Support/NullArc/phx-{bootguard,lastgood}.sh` |
-| OTA self-heal hook (one-shot) | `/Library/LaunchDaemons/local.nullarc.ota-finish.plist`, `/Library/Application Support/NullArc/phx-ota-finish.sh` |
-| Runtime scripts & VCN firmware | `/Library/Application Support/Nullarc/{phx-zerocopy.sh,phx-power-tune.sh,phx-vcn.sh,phx-m2-rearm.sh,phx-vcnstage,vcn_4_0_2.bin}` |
-
-### Critical Deployment Rules
-
-1. **Atomic `NVMTLDriver.bundle` replacement**: Never overwrite or run `codesign` in place on the active `/System/.../NVMTLDriver.bundle` — doing so causes `WindowServer` to crash with `SIGBUS`. Always stage, sign (`codesign --force --sign -`), verify (`codesign --verify --deep --strict`), and swap with a single `renamex_np(..., RENAME_SWAP)` syscall.
-2. **In-place `nvrm610.conf` edits**: `/Library/GPUBundles/nvmtl/nvrm610.conf` is hardlinked with `PhxGPU/nvmtl/nvrm610.conf`. Always write in place (`cat new.conf > nvrm610.conf`) so the inode stays unchanged. Key `v0.4.0` flags:
-   - `NVMTL_COMPUTE_WAVE_SIZE=32` (mandatory RDNA3 Wave32 safety interlock; auto-injects `RADV_PERFTEST=cswave32`)
-   - `NVMTL_ALLOW_NN=Preview,qlmanage,QuickLookUIService` (scoped neural-network allow-list; never enable unpinned Wave64 NN)
-   - `NVMTL_PHX_SURFSHARE=1` (HiDPI scaled zero-copy surface sharing)
-   - `NVMTL_VCNVT=1` and `NVMTL_VCN_VT=1` (zero-`dlopen` VideoToolbox VCN 4.0.2 registration for GUI apps; `WindowServer` is strictly excluded)
-3. **Regenerate `NMTrustList.kext` and rebuild AuxKC**: After installing or re-signing any driver binary under `PhxGPU`, regenerate `/Library/Extensions/NMTrustList.kext` so every live CDHash is allow-listed, then rebuild AuxKC preserving `PhxAccel.kext`, `NMTrustList.kext`, and (if present) `AppleHDA.kext`:
-   ```sh
-   python3 tools/security/gen-cdhash-manifest.py \
-     --emit-trust-list-kext /path/to/staged/NMTrustList.kext
-   ```
-   Verify `kmutil inspect -a x86_64 -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc` lists `com.luuumi.PhxAccel` and `com.nullarc.NMTrustList` before rebooting.
-
-## 3. Post-Boot Verification
-
-After rebooting into the 780M desktop:
+Grab the latest release archive and `SHA256SUMS.txt` from **[Releases](https://github.com/AgnoyZ/nullarc/releases/latest)**, verify integrity, and extract it:
 
 ```sh
-# 1. Verify strict AMFI + loaded kexts (no AMFIPass, no amfi=0x80)
-nvram boot-args
-kextstat | grep -iE 'Lilu|NMTrust|PhxBringup|PhxAccel|PhxCPPC'
-
-# 2. Verify NMTrust routing & CDHash allow-list
-sysctl debug.nmtrust_routed debug.nmtrust_hashes debug.nmtrust_allowed debug.nmtrust_elsewhere
-# Expect: routed=2, hashes>=7, allowed>0, elsewhere=0
-
-# 3. Verify zero-copy, async flip, hardware cursor, VCN, and 0 faults
-sysctl debug.phxfb_zerocopy debug.phxfb_zc_async debug.phxfb_hwcursor debug.phx_vcn_vt
-sysctl debug.phx_hang_kills debug.phx_soft_resets debug.phx_uma_vram_faults debug.phxfb_zc_faults debug.phx_pm_errors
-# Expect all fault/reset/error counters = 0
-
-# 4. Verify v2 build identity & UMA pool
-ioreg -r -w0 -c PhxBringup | grep -E 'phx-build|phx-stage|phx-uma-full-bytes|phx-vcn-fw-loaded'
+mkdir -p ~/nullarc && cd ~/nullarc
+curl -fLO https://github.com/AgnoyZ/nullarc/releases/latest/download/nullarc-v0.13.0-macos26-x86_64.tar.gz
+curl -fLO https://github.com/AgnoyZ/nullarc/releases/latest/download/SHA256SUMS.txt
+shasum -a 256 -c SHA256SUMS.txt
+tar -xzf nullarc-v0.13.0-macos26-x86_64.tar.gz
+cd nullarc-v0.13.0-macos26-x86_64
 ```
 
-Optional 10-bit SDR (`ARGB2101010`) can be enabled live without rebooting (default is off):
+Prefer to inspect before running? Use the auditable bootstrap **[`scripts/install.sh`](../scripts/install.sh)** — it downloads the latest release, verifies `SHA256SUMS.txt` strictly with `shasum -a 256 -c`, extracts it, and launches only the read-only `preflight` / `setup --dry-run` (never `sudo --apply`):
+
 ```sh
-sudo sysctl -w debug.phxfb_10bit=1
+curl -fsSL https://raw.githubusercontent.com/AgnoyZ/nullarc/main/scripts/install.sh -o nullarc-install.sh
+less nullarc-install.sh          # inspect before running
+bash nullarc-install.sh          # download + verify + extract + dry-run setup
+bash nullarc-install.sh --menu   # ...or launch the interactive menu
 ```
 
-## 4. Kill Switches & Recovery
+---
 
-Every runtime feature daemon checks an independent kill-switch file under `/Users/Shared/gpu/` before activating:
+## 2. Run Guided Setup (Dry-Run First, Then Apply)
 
-| Kill Switch File | Effect |
+### Self-contained release bundle (`v0.14.0+` archives)
+
+Release archives built by the current packager bundle `./nullarc-ctl`, `./install.sh`, `tools/nullarc_ctl/`, and `tools/security/gen-cdhash-manifest.py` at the archive root, so you do **not** need to clone the repository:
+
+```sh
+sudo ./nullarc-ctl setup --dry-run
+sudo ./nullarc-ctl setup --apply
+```
+
+- `./install.sh` is a thin wrapper for `./nullarc-ctl setup "$@"` (it also defaults to `--dry-run`).
+- Prefer a menu? Run `./nullarc-ctl menu` (or `./nullarc-ctl tui`). Every mutating menu action shows the `--dry-run` plan first and requires you to type the exact word `APPLY`.
+- To patch OpenCore in the same pass, add `--efi /Volumes/EFI`:
+  ```sh
+  sudo ./nullarc-ctl setup --efi /Volumes/EFI --dry-run
+  sudo ./nullarc-ctl setup --efi /Volumes/EFI --apply
+  ```
+  `setup` automatically reseals `boot_args_sha256` in `startup-config.{m2,trial}.json` to match the patched EFI `boot-args` so you never hit `hidpi-contract-digest-mismatch`.
+
+### Current `v0.13.0` tarball (from a repo checkout)
+
+The published `v0.13.0` tarball predates the bundled CLI. Until the next release archive ships with `./nullarc-ctl`, run the exact same CLI from a repository checkout:
+
+```sh
+git clone https://github.com/AgnoyZ/nullarc.git
+cd nullarc
+sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --dry-run
+sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --apply
+# optional interactive menu:
+tools/nullarc-ctl menu --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64
+```
+
+`setup` runs, in order:
+
+1. `preflight` (compatibility, SIP, AMFI, disk space, EFI readiness);
+2. release integrity (`MANIFEST.txt` SHA-256 + `codesign --verify --deep --strict`);
+3. system-side install (`PhxGPU` atomic swap/install, `NMTrustList.kext`, 5-kext AuxKC rebuild preserving third-party kexts);
+4. optional `--consolidate-daemons`;
+5. optional `--efi` OpenCore patch + `boot_args_sha256` reseal.
+
+---
+
+## 3. Patch OpenCore EFI (Automated or Manual Cheat Sheet)
+
+### Automated (`oc-patch`)
+
+Mount your EFI partition (for example `sudo diskutil mount disk0s1`), then preview and apply:
+
+```sh
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --dry-run
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
+```
+
+`oc-patch`:
+
+- copies the staged `EFI/OC/Kexts/*.kext` (`PhxBringup.kext`, `NMTrust.kext`, `SMCPhxSensor.kext`, and optional `PhxCPPC.kext`) with timestamped backups of replaced kexts;
+- fails closed if `Lilu.kext` is absent; places `NMTrust.kext` **immediately after `Lilu.kext`**;
+- enables `PhxBringup.kext` (`MinKernel 25.0.0`) and the staged sensor/CPPC kexts; disables `AMFIPass.kext` (never deletes unrelated user kexts);
+- strips `amfi=0x80`, `amfi_get_out_of_my_way=0x1`, `-amfipassbeta`, and legacy `phxdebug=1` from `boot-args` while preserving your other arguments (for example `alcid=11`, `-btleadv`), and ensures `phx780m=1 phx_uma_vram=2`;
+- sets `csr-active-config` to `03080000` (`0x803`) and lists both `boot-args` and `csr-active-config` in `NVRAM → Delete`;
+- sets `Misc → Security → SecureBootModel = Disabled`;
+- backs up `config.plist`, validates with `plutil -lint` (and `ocvalidate` when available), then atomically replaces `config.plist` and prints the exact rollback command.
+
+### Manual cheat sheet (edit `config.plist` by hand)
+
+| Location | Required setting |
 |---|---|
-| `/Users/Shared/gpu/phxzc-off` | Disables DCN zero-copy scan-out |
-| `/Users/Shared/gpu/phxzc-async-off` | Disables Layer-3 async zero-copy worker thread |
-| `/Users/Shared/gpu/phxhwcursor-off` | Disables BAR0 VRAM hardware cursor |
-| `/Users/Shared/gpu/phxpm-off` | Disables GPU PM (`cg=1`, `mode=1`) and `PhxCPPC` tuning |
-| `/Users/Shared/gpu/phxvcn-off` | Disables VCN 4.0.2 firmware staging and VideoToolbox hardware path |
-| `/Users/Shared/gpu/phxvcn-arena-bar0` | Forces the VCN coherent arena back to the legacy 58 MiB BAR0 carve-out instead of the 128 MiB high-UMA slice |
-| `/Users/Shared/gpu/phxvcn-gpuvm-off` | Forces `debug.phx_vcn_gpuvm=0`: disables the Stage 1+ dynamic per-BO VCN GPUVM path and keeps the coherent arena |
-| `/Users/Shared/gpu/phxsdma-off` | Refuses the opt-in boot-time SDMA0 unhalt (`PHX_SDMA_UNHALT=1`) |
-| `/Users/Shared/gpu/phxgfxoff-off` | Refuses the opt-in boot-time GFXOFF gate (`PHX_GFXOFF=1`) |
-| `/Users/Shared/gpu/phx-off` | Emergency GPU-disable switch written by `phx-bootguard.sh` on a crash loop and by `ota-prepare --park`; removed by successful `ota-finish`/`ota-cancel` |
-| `/Users/Shared/gpu/phxboot-off` | Pre-OTA boot guard switch written alongside `phx-off` by `ota-prepare --park`; removed by successful `ota-finish`/`ota-cancel` |
+| `EFI/OC/Kexts/` | Copy `PhxBringup.kext`, `NMTrust.kext`, `SMCPhxSensor.kext` (optional `PhxCPPC.kext`). |
+| `Kernel → Add` | Enable `Lilu.kext`; place **`NMTrust.kext` immediately after `Lilu.kext`**; enable `PhxBringup.kext` with `MinKernel` `25.0.0`; enable `SMCPhxSensor.kext`; **disable** `AMFIPass.kext`. |
+| `NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args` | `phx780m=1 phx_uma_vram=2` plus your platform args (`alcid=...`, `-btleadv`, …). **No** `amfi=0x80`, `amfi_get_out_of_my_way=0x1`, `-amfipassbeta`, or `phxdebug=1`. |
+| `NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82 → csr-active-config` | `03080000` (`0x803`, minimal runtime SIP). |
+| `NVRAM → Delete → 7C436110-AB2A-4BBB-A880-FE41995C9F82` | List both `boot-args` and `csr-active-config`. |
+| `Misc → Security → SecureBootModel` | `Disabled`. |
 
-- **Boot-loop protection**: `phx-vcn.sh` uses `/var/db/phxvcn.pending`, `phx-power-tune.sh` writes `/var/db/phxgfxoff.pending` before any opt-in SDMA0/GFXOFF write and clears it only after a 60 s healthy settle, and `phx-v2` startup tracks pending/fault states to fall back to the firmware framebuffer automatically if bring-up or WindowServer fails repeatedly.  `upgrade` also arms the one-shot `phx-bootguard.sh` + `phx-lastgood.sh` pair: bootguard waits for a stable 45 s WindowServer and healthy `debug.phx*` counters, writes `/private/var/db/nullarc-installer/boot-ok`, and on a crash loop arms `phx-off` plus `lastgood-trigger`; lastgood restores the verified pre-upgrade backup via `nullarc-ctl rollback`, records `lastgood-restored.json`, removes its own plist/script, and reboots once.  See [`SEAMLESS-UPGRADE-AND-OTA.md`](SEAMLESS-UPGRADE-AND-OTA.md) for options (`--no-guards`, `--no-lastgood`, `--sync-kext-policy`).  `upgrade` also preserves marked user settings in `nvrm610.conf`, existing `app-profiles.conf`, safe shader caches, and updates approved `KextPolicy` history rows for the new CDHashes in one reboot.
-- **Minimal-SIP trial and GFXOFF/SDMA0 soak runbook**: see [`docs/SIP-MINIMAL-AND-GFXOFF-SOAK.md`](SIP-MINIMAL-AND-GFXOFF-SOAK.md).
-- **macOS minor OTA updates**: A macOS point update can wipe `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU`. Before updating, run `sudo tools/nullarc-ctl.sh ota-prepare --efi-device disk0s1 [--park]`; it refreshes the verified `PhxGPU` snapshot, records macOS/EFI/boot-args/AuxKC state in `/private/var/db/nullarc-installer/ota-pending.json`, and installs the one-shot `local.nullarc.ota-finish` hook. After the update, `ota-finish` (automatic via the hook, or `sudo tools/nullarc-ctl.sh ota-finish [--dry-run] [--sync-boot-args-digest] [--auto-reboot]`) restores `PhxGPU`, regenerates `NMTrustList.kext`, rebuilds AuxKC preserving existing third-party kexts, checks/resyncs the sealed startup `boot_args_sha256`, and bounds retries to 3.  `ota-status` is read-only and `ota-cancel` disarms/undoes `--park`.  Keep a recovery copy of the `v0.4.0` archive and EFI as well.
-- **Emergency EFI fallback**: Boot from your backup USB EFI (with `PhxBringup.kext` and `NMTrust.kext` disabled) or run the rollback script generated during deployment.
+Validate with `ocvalidate` (must report 0 issues). Strict AMFI does **not** need `AMFIPass.kext` or `amfi=0x80`.
 
-## 5. Not Part of nullarc
+---
 
-- **Audio**: macOS Tahoe requires `AppleHDA.kext` restoration (e.g. via OCLP) alongside `AppleALC`; nullarc does not redistribute Apple binaries.
-- **Wi-Fi / Bluetooth / Battery**: Handled by standard hackintosh kexts (e.g. `ForbiddenItlwm` + `BTLEAdvFixup` on Intel AX210, `VirtualSMC` / `SMCBatteryManager`). See [`hardware/REQUIRED_KEXTS.md`](../hardware/REQUIRED_KEXTS.md).
+## 4. Reboot & Verify (`1 command`)
+
+Reboot, then run the one-command health check:
+
+```sh
+sudo reboot
+# after reboot, from the extracted release folder:
+./nullarc-ctl doctor
+```
+
+A healthy stack looks like:
+
+```text
+nullarc-ctl doctor  (macOS 26.7.2 25G332 / Darwin 25.6.0)
+------------------------------------------------------------------------------
+[PASS]  phxbringup         build=36 boot-state=2 startup=31 vcn-fw=Yes
+[PASS]  kexts              PhxBringup=2B1E2E5B PhxAccel=FCEA4C07 ...
+[PASS]  nmtrust_list       9/9 exact unique CDHashes match live PhxGPU binaries
+[PASS]  auxkc              5 kexts present (all 5 required kexts verified)
+[PASS]  boot_args_seal     boot_args_sha256=... sealed across 2 config(s)
+[PASS]  fault_sysctls      all 7 fault sysctls == 0
+------------------------------------------------------------------------------
+Summary: HEALTHY  (PASS=12 WARN=0 FAIL=0, WindowServer PID=...)
+```
+
+Other useful read-only checks:
+
+```sh
+./nullarc-ctl preflight --efi /Volumes/EFI
+./nullarc-ctl ota-check
+./nullarc-ctl diag --out /tmp/nullarc-diag.md
+```
+
+---
+
+<details>
+<summary><b>Advanced / Recovery</b></summary>
+
+### Kill switches (no reboot, no kext edits)
+
+Create a file under `/Users/Shared/gpu/` to disable a subsystem before the next runtime daemon action:
+
+| Kill switch | Effect |
+|---|---|
+| `/Users/Shared/gpu/phx-off` | Emergency full GPU bring-up disable |
+| `/Users/Shared/gpu/phxboot-off` | Skip `phx-v2` startup bring-up |
+| `/Users/Shared/gpu/phxzc-off` | Disable DCN zero-copy scan-out |
+| `/Users/Shared/gpu/phxzc-async-off` | Disable Layer-3 async zero-copy worker |
+| `/Users/Shared/gpu/phxhwcursor-off` | Disable BAR0 VRAM hardware cursor |
+| `/Users/Shared/gpu/phxpm-off` | Disable GPU power management / `PhxCPPC` tuning |
+| `/Users/Shared/gpu/phxvcn-off` | Disable VCN 4.0.2 firmware staging and VideoToolbox path |
+| `/Users/Shared/gpu/phxsdma-off` | Refuse opt-in SDMA0 unhalt |
+| `/Users/Shared/gpu/phxgfxoff-off` | Refuse opt-in GFXOFF gate |
+
+### Emergency rollback
+
+- **Undo an OpenCore patch:** `oc-patch` prints the exact rollback command (restores the timestamped `config.plist` + replaced kexts from `<backup-dir>`).
+- **Roll back an atomic driver swap:**
+  ```sh
+  sudo ./nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/swap-<stamp> --apply
+  ```
+- **Recovery rescue (macOS Recovery Terminal, zero dependencies):**
+  ```sh
+  tools/recovery-rescue.sh --help
+  tools/recovery-rescue.sh --safe-mode
+  tools/recovery-rescue.sh --restore-backup
+  tools/recovery-rescue.sh --restore-efi
+  ```
+- **USB EFI fallback:** boot your backup USB EFI with `PhxBringup.kext` / `NMTrust.kext` disabled, then restore `/Library/Extensions` and `AuxiliaryKernelExtensions.kc` from your pre-change backups.
+
+### macOS minor OTA updates
+
+A macOS point update can wipe `CoreTypes/.../PhxGPU` and rebuild AuxKC. Use the OCLP-style park/restore flow:
+
+```sh
+# Before the update: snapshot + park kill switches (dry-run first, then --apply)
+sudo ./nullarc-ctl unpatch --backup-dir /private/var/db/nullarc-ctl/pre-ota --park --dry-run
+sudo ./nullarc-ctl unpatch --backup-dir /private/var/db/nullarc-ctl/pre-ota --park --apply
+
+# Run Software Update and reboot into the updated macOS
+
+# After the update: restore PhxGPU, NMTrustList, 5-kext AuxKC, and boot_args seal
+sudo ./nullarc-ctl repatch --release-dir . --dry-run
+sudo ./nullarc-ctl repatch --release-dir . --apply
+./nullarc-ctl doctor
+```
+
+See **[Seamless Upgrade & OTA](SEAMLESS-UPGRADE-AND-OTA.md)** for the full runbook and `scripts/install.sh --menu` for the interactive menu.
+
+### Optional features
+
+- **10-bit SDR (`ARGB2101010`)** — live toggle, default off:
+  ```sh
+  sudo sysctl -w debug.phxfb_10bit=1
+  ```
+- **`DUPF` power profile** — allow-listed OEM DYTC mode on `PhxCPPC.kext` (`DYTC_BOOT_MODE=dupf`, opt-in).
+- **Consolidate the 4 LaunchDaemons** into `local.nullarc.boot` + `/Library/Preferences/local.nullarc.conf` (dry-run first):
+  ```sh
+  sudo ./nullarc-ctl daemon-consolidate --dry-run
+  sudo ./nullarc-ctl daemon-consolidate --apply
+  ```
+
+### What is NOT part of NullArc
+
+- **Audio:** macOS Tahoe requires `AppleHDA.kext` restoration (for example via OCLP) alongside `AppleALC`; NullArc does not redistribute Apple binaries.
+- **Wi-Fi / Bluetooth / Battery:** handled by standard Hackintosh kexts (for example `ForbiddenItlwm` + `BTLEAdvFixup` on Intel AX210, `VirtualSMC` / `SMCBatteryManager`). See [`hardware/REQUIRED_KEXTS.md`](../hardware/REQUIRED_KEXTS.md).
+- **External displays / S0ix sleep:** deferred scope (see the roadmap in the README).
+
+### Non-negotiable safety invariants
+
+- **Atomic swap only:** never overwrite or run `codesign` on a live `NVMTLDriver.bundle` in place; use `nullarc-ctl swap` (`renamex_np(RENAME_SWAP)`).
+- **Preserve `nvrm610.conf` inode:** always write in place (`O_WRONLY | O_TRUNC`).
+- **Keep strict AMFI & AuxKC intact:** no `AMFIPass.kext`, no `amfi=0x80`; `trust-sync` preserves all 5 required AuxKC kexts and never puts `PhxBringup.kext` in AuxKC.
+- **Keep `kKextBuild=36` & Wave32 interlock:** never disable `NVMTL_COMPUTE_WAVE_SIZE=32` / `RADV_PERFTEST=cswave32`.
+- **Reseal after any `boot-args` change:** `nullarc-ctl reseal --apply` (or let `setup --efi` do it).
+
+</details>
+
+---
+
+**Next:** [Unified CLI reference (`nullarc-ctl`)](NULLARC-CTL.md) · [Hardware Compatibility List](HCL.md) · [Seamless Upgrade & OTA](SEAMLESS-UPGRADE-AND-OTA.md) · [In-Kernel Boot (Zero `phxdebug=1`)](INKERNEL-MESBOOT-NO-PHXDEBUG.md)

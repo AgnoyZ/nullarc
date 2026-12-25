@@ -304,6 +304,17 @@ def utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def tool_bin(name: str, default: str) -> str:
+    """Return the executable path for a system tool, with an offline test hook.
+
+    ``NULLARC_<NAME>_BIN`` (for example ``NULLARC_CODESIGN_BIN``) overrides the
+    default system binary for deterministic offline testing. Production runs
+    leave the variable unset and use the exact system path.
+    """
+    override = os.environ.get(f"NULLARC_{name.upper()}_BIN")
+    return override if override else default
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -479,6 +490,139 @@ def render_trust_list_plist(cdhashes: Iterable[str], template_path: str = TRUST_
         "OSBundleRequired": "Root",
     }
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML).decode("utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Release manifest (MANIFEST.txt) verification
+# --------------------------------------------------------------------------- #
+
+MANIFEST_SCHEMA = "nullarc-release-manifest/2"
+_MANIFEST_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def verify_manifest_txt(release_dir: str | os.PathLike[str]) -> dict[str, Any]:
+    """Verify every file entry listed in a release's ``MANIFEST.txt`` (fail-closed).
+
+    Returns structured metadata including the verified file list. Raises
+    :class:`OpsError` if the manifest is missing, malformed, contains unsafe
+    paths, or any file size / SHA-256 / symlink target mismatches.
+    """
+    rel_root = pathlib.Path(release_dir).resolve()
+    manifest_path = rel_root / "MANIFEST.txt"
+    if not manifest_path.is_file():
+        raise OpsError(f"release manifest not found: {manifest_path}")
+
+    try:
+        text = manifest_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OpsError(f"cannot read release manifest {manifest_path}: {exc}") from exc
+
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("# NullArc Release Manifest"):
+        raise OpsError(f"MANIFEST.txt missing title header: {manifest_path}")
+    title = lines[0]
+    schema = None
+    header_files: int | None = None
+    cdhashes: list[str] = []
+    files: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    in_cdhash_section = False
+
+    for lineno, raw in enumerate(lines, start=1):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            if stripped == f"# Schema: {MANIFEST_SCHEMA}":
+                schema = MANIFEST_SCHEMA
+            elif stripped.startswith("# Files: "):
+                try:
+                    header_files = int(stripped.split(":", 1)[1].strip())
+                except ValueError as exc:
+                    raise OpsError(f"MANIFEST.txt line {lineno}: invalid # Files header") from exc
+            elif stripped.startswith("# Verified NMTrustList.kext CDHashes"):
+                in_cdhash_section = True
+            continue
+        if stripped.startswith(("cdhash ", "cdhash\t")):
+            toks = stripped.split()
+            if len(toks) != 2 or not re.fullmatch(r"[0-9a-f]{40}", toks[1]):
+                raise OpsError(f"MANIFEST.txt line {lineno}: malformed cdhash entry")
+            cdhashes.append(toks[1])
+            in_cdhash_section = True
+            continue
+        if in_cdhash_section:
+            raise OpsError(f"MANIFEST.txt line {lineno}: unexpected entry after CDHash section")
+
+        toks = stripped.split()
+        if len(toks) < 3:
+            raise OpsError(f"MANIFEST.txt line {lineno}: malformed file entry")
+        want_sha = toks[0].lower()
+        if not _MANIFEST_HEX64.fullmatch(want_sha):
+            raise OpsError(f"MANIFEST.txt line {lineno}: invalid sha256 {toks[0]!r}")
+        try:
+            want_size = int(toks[1])
+        except ValueError as exc:
+            raise OpsError(f"MANIFEST.txt line {lineno}: invalid size {toks[1]!r}") from exc
+        rel = toks[2]
+        pure = pathlib.PurePosixPath(rel)
+        if pure.is_absolute() or ".." in pure.parts:
+            raise OpsError(f"MANIFEST.txt line {lineno}: unsafe relative path {rel!r}")
+        if rel in seen:
+            raise OpsError(f"MANIFEST.txt line {lineno}: duplicate path {rel!r}")
+        seen.add(rel)
+
+        symlink_target: str | None = None
+        for tok in toks[3:]:
+            if tok.startswith("symlink="):
+                symlink_target = tok[len("symlink="):]
+            elif tok.startswith(("uuid=", "cdhash=")):
+                continue
+            else:
+                raise OpsError(f"MANIFEST.txt line {lineno}: unknown token {tok!r}")
+
+        full = rel_root / rel
+        if symlink_target is not None:
+            if not full.is_symlink():
+                raise OpsError(f"MANIFEST entry expected symlink, not found: {rel}")
+            got_target = os.readlink(full)
+            if got_target != symlink_target:
+                raise OpsError(
+                    f"MANIFEST symlink target mismatch for {rel}: expected {symlink_target!r}, got {got_target!r}"
+                )
+            files.append({"path": rel, "sha256": want_sha, "size": 0, "symlink": got_target})
+            continue
+        if not full.is_file() or full.is_symlink():
+            raise OpsError(f"MANIFEST entry missing from release: {rel}")
+        actual_size = full.stat().st_size
+        if actual_size != want_size:
+            raise OpsError(
+                f"MANIFEST size mismatch for {rel}: expected {want_size}, got {actual_size}"
+            )
+        actual_sha = sha256_file(str(full))
+        if actual_sha != want_sha:
+            raise OpsError(
+                f"MANIFEST SHA-256 mismatch for {rel}: expected {want_sha}, got {actual_sha}"
+            )
+        files.append({"path": rel, "sha256": actual_sha, "size": actual_size, "symlink": None})
+
+    if schema != MANIFEST_SCHEMA:
+        raise OpsError(f"MANIFEST.txt missing required schema header '# Schema: {MANIFEST_SCHEMA}'")
+    if header_files is None:
+        raise OpsError("MANIFEST.txt missing '# Files:' header")
+    if header_files != len(files):
+        raise OpsError(
+            f"MANIFEST.txt file count header mismatch: header={header_files}, entries={len(files)}"
+        )
+    return {
+        "present": True,
+        "manifest_path": str(manifest_path),
+        "version": title,
+        "schema": schema,
+        "file_count": len(files),
+        "verified_count": len(files),
+        "cdhashes": cdhashes,
+        "files": files,
+    }
 
 
 # --------------------------------------------------------------------------- #
