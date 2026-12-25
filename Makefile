@@ -3172,7 +3172,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 291: SceneKit 1x snapshot PNG export + CPU-only deterministic RADV-control pixel diff (offline only) ----
@@ -3198,6 +3198,12 @@ test-item293-unused-texture-liveness:
 test-item294-binding-capture-diag:
 	python3 -B tests/test_item294_binding_capture_diag.py
 	@echo "test-item294-binding-capture-diag: OK (bounded capture-only VS/PS binding diagnostic, live/unused/undeclared/missing/malformed fail-closed, no raw VA/pointer, frozen gates; C model tests run in test-native-render-g2-runtime; strictly offline)"
+
+# ---- Item 295: bounded indexed-draw IBO binding rows in the capture-only binding diagnostic (offline only) ----
+.PHONY: test-item295-ibo-binding-capture
+test-item295-ibo-binding-capture:
+	python3 -B tests/test_item295_ibo_binding_capture_diag.py
+	@echo "test-item295-ibo-binding-capture: OK (additive bounded indexed-draw IBO diagnostic row, exact gate and 64-line bound, unknown/indirect fail-closed, read-only; C model tests run in test-native-render-g2-runtime; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
 $(TEST_BIN_DIR)/test_g2_private_mirror: tests/test_g2_private_mirror.c \

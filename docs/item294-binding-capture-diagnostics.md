@@ -24,6 +24,10 @@ using only already-captured G2 metadata:
   `nvmtl-g2: bind stage=<vs|ps> slot=<shader slot|none|unknown> metal_index=<N|none>
   offset=<byte offset> size=<bound size> storage=<shared|managed|private|unbound|none|unknown>
   state=<live|unused|undeclared|missing|unknown>`.
+  Item 295 additively extends the same bounded diagnostic with indexed-draw IBO rows
+  (`stage=ibo offset=... size=... storage=... state=indexed|unknown`); see
+  `docs/item295-index-buffer-binding-capture.md`. The VS/PS row format, exact gate and 64-line
+  global bound are unchanged.
 
 The diagnostic never emits raw GPU VAs, native buffer pointers, Metal object identity, shader/argument names,
 surface/cache identifiers, or any unbounded data.
@@ -93,3 +97,5 @@ fallback.
   needs an owner-approved candidate build and the Item 289/291 Phase C runbook with the pixel diff. The runtime
   still has no live SceneKit 1x success claim: `NVMTL_RENDER_G2_PRIVATE_BUF=1` and
   `NVMTL_RENDER_G2_MANAGED_BUF=1` remain default-OFF and unverified on hardware.
+- Item 295 extends this same bounded diagnostic to indexed-draw IBO binding rows
+  (`docs/item295-index-buffer-binding-capture.md`); no live evidence for VS/PS/IBO binding rows exists yet.
