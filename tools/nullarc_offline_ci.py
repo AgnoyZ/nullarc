@@ -914,6 +914,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item298-scenekit-synthetic-cases",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item298-scenekit-synthetic-cases"),
+            description=(
+                "Item 298: CPU-only synthetic SceneKit 1x cases 1A-1E — Private/Managed VBO/IBO offsets and "
+                "gate independence, bounded indexed IBO rows, 4x MSAA 0x400/0x800 fail-closed, 2DArray layer "
+                "gate, synthetic dimensions clearly marked, frozen gates/kKextBuild=36; C model tests in "
+                "render-native-g2; strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
