@@ -36,7 +36,9 @@ BASELINES = {
     # in NVMTLObjects.m; the refresh patch context still applies cleanly with zero drift.
         # Re-pinned for Wave 17B (Item 269): render-first event-only blit record drop (Case C regression) in
     # NVMTLObjects.m; the refresh patch context still applies cleanly with zero drift.
-    Path("src/nmplugin/NVMTLObjects.m"): "f128abc60e091f67ead10230ea2894d6514fa87badd6ca17e48fa62ce0cf5492",
+    # Re-pinned for Item 282: early render-encoder refusal for the NULL synthetic error command buffer in
+    # NVMTLObjects.m; the refresh patch context still applies cleanly with zero drift.
+    Path("src/nmplugin/NVMTLObjects.m"): "be0c205b43998f9d889c46e3c9e6356722d4ca0225a942c39dc86227224b0f57",
 }
 
 

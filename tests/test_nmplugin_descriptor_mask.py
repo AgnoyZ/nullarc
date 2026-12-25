@@ -115,7 +115,9 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Wave 18C M2 follow-up (Item 277: the isolated shadow-diff G2 native submission no
 # longer acquires/checks the user's original G2 planes for coherency in nvmtl_vk.c); the descriptor
 # refresh patch context is unchanged.
-BASELINE_SHA256 = "453374a60c7b542303ffdb5d79b70e0cee44c98b03d8ccb669af756c4d5200ec"
+# Re-pinned for Item 282 (NULL synthetic error CB guard on the recording API entry points in
+# nvmtl_vk.c; the descriptor refresh patch context is unchanged).
+BASELINE_SHA256 = "ea504cd4418d6e4ad51e5f928f108e42affdfb305f4fbed848dfc6ed7ed69687"
 
 
 def function(text, signature):

@@ -8896,6 +8896,20 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    /* Item 282: after a fence stall / backend disable, WindowServer receives a synthetic
+     * error-returning command buffer whose nvmtl_vk_cmd_begin() failed and left _c.cb == NULL.
+     * The RADV encoder setup below starts with pvkCmdSetBlendConstants(_c.cb, ...), which crashed
+     * in radv_CmdSetBlendConstants with a NULL VkCommandBuffer. Keep the error CB contract and
+     * its recorded fault, but hand back an inert encoder that records nothing into RADV. */
+    if (!NVMTL_CMD_CB_READY(&_c)) {
+        nvmtl_cb_note_encoder(self, NVMTL_MIXED_ENC_KIND_RENDER);
+        NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
+        _nEnc++;
+        e->_cb = self;
+        e->_refused = YES;
+        nvlog("encoder: synthetic error command buffer has no RADV command buffer - render encoder refused");
+        return e;
+    }
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.render");
     /* Wave 17 W17-NM1: a render encoder first in the CB may be followed by one native MEC blit encoder
