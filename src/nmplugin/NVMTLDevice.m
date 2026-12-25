@@ -852,11 +852,23 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
         else if (p3_priv_optin && b->_b.map)
             b->_nativeBuf = nvmtl_vk_native_buf_create_private(NULL, b->_b.map, len);
     }
+    /* Item 287: a plain Managed buffer gets a read-only VMID-B snapshot mirror only behind the
+     * default-OFF exact-"1" NVMTL_RENDER_G2_MANAGED_BUF gate (plus G2 opt-in). The RADV VMID-A
+     * Managed shadow remains authoritative for RADV and is never replaced or exposed as B. The
+     * settled shadow seeds B once at creation; later refresh is an ordered commit-time snapshot. */
+    if (!gNoNativeBuf && !b->_hostPtr && !b->_heap && !b->_subHeap && !b->_b.imported &&
+        b->_storage == MTLStorageModeManaged && b->_shadow.map && b->_b.buf &&
+        nvmtl_vk_native_render_g2_managed_buf_optin_process()) {
+        nvmtl_buf_settle(b);
+        b->_nativeBuf = nvmtl_vk_native_buf_create_g2_managed(NULL, b->_shadow.map, len);
+    }
     nvlog("newBufferWithLength:%lu storage %d -> %p%s%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b,
           b->_b.map ? "" : " VRAM",
           b->_nativeBuf ? (nvmtl_vk_native_buf_is_g2_private(b->_nativeBuf)
                                ? " native-backed (G2 private A->B mirror)"
-                               : " native-backed (VMID B zero-copy)")
+                               : (nvmtl_vk_native_buf_is_g2_managed(b->_nativeBuf)
+                                      ? " native-backed (G2 managed shadow snapshot mirror)"
+                                      : " native-backed (VMID B zero-copy)"))
                        : ""); return b; }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt {

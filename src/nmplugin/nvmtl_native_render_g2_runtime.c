@@ -12,6 +12,7 @@
  */
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_g2_private_mirror.h"   /* Item 275: fail-closed A-authoritative Private G2 buffer mirror */
+#include "nvmtl_g2_managed_mirror.h"   /* Item 287: ordered Managed G2 VMID-B snapshot mirror */
 
 #include <math.h>
 #include <pthread.h>
@@ -952,6 +953,10 @@ typedef struct {
      * private gate is off or the backing is a compute-P3-only private buffer). */
     uint8_t  is_private;
     void    *private_mirror;
+    /* Item 287: MTLStorageModeManaged binding + opaque nvmtl_g2_mmirror * (NULL when the gate
+     * is off or the ordered snapshot mirror is absent). */
+    uint8_t  is_managed;
+    void    *managed_mirror;
 } g2_rt_buf_slot;
 
 #define G2_RT_NB_ORIGIN_OTHER   0x1u  /* attachment, IBO, sampled plane, explicit add: always live */
@@ -2030,6 +2035,24 @@ void nvmtl_g2_runtime_capture_mark_private_mirror(nvmtl_g2_runtime_capture *cap,
         if ((cap->vbuf_mask & (1u << slot)) == 0u) return;
         cap->vbufs[slot].is_private = 1u;
         cap->vbufs[slot].private_mirror = private_mirror;
+    }
+}
+
+void nvmtl_g2_runtime_capture_mark_managed_mirror(nvmtl_g2_runtime_capture *cap,
+                                                  int is_fragment, uint32_t slot,
+                                                  void *managed_mirror)
+{
+    if (!cap || cap->finalized) return;
+    if (is_fragment) {
+        if (slot >= NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS) return;
+        if ((cap->fbuf_mask & (1u << slot)) == 0u) return;
+        cap->fbufs[slot].is_managed = 1u;
+        cap->fbufs[slot].managed_mirror = managed_mirror;
+    } else {
+        if (slot >= NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) return;
+        if ((cap->vbuf_mask & (1u << slot)) == 0u) return;
+        cap->vbufs[slot].is_managed = 1u;
+        cap->vbufs[slot].managed_mirror = managed_mirror;
     }
 }
 
@@ -3877,6 +3900,37 @@ const char *nvmtl_g2_runtime_last_error(void)
  * mirror policy checks base/len/capacity consistency and coherency. Every refusal latches
  * the mirror's sticky DESYNC via nvmtl_g2_pmirror_latch() and has no copy/fence/ref side
  * effect (nvmtl_g2_pmirror_prepare_native_read() validates before any refresh). */
+/* Item 287: Managed G2 bound-slice validation. Mirrors the Item 284 Private contract: 16-byte
+ * base/bound VA alignment, canonical 48-bit VAs, non-overflowing declared-size/offset arithmetic
+ * and declared span containment inside one canonical range, then managed-mirror consistency. */
+static nvmtl_g2_mmirror_status g2_rt_managed_slice_validate(nvmtl_g2_mmirror *m,
+                                                             uint64_t va_b,
+                                                             uint64_t declared_size,
+                                                             uint64_t offset)
+{
+    if (!m) return NVMTL_G2_MMIRROR_ERR_ARG;
+    if (m->sticky_desync || m->state == (uint8_t)NVMTL_G2_MMIRROR_STATE_DESYNC)
+        return NVMTL_G2_MMIRROR_ERR_DESYNC;
+    const uint64_t align_mask = (uint64_t)NVMTL_G2_MMIRROR_VA_ALIGN - 1ull;
+    if (m->b_va == 0ull || (m->b_va & align_mask) != 0ull ||
+        va_b == 0ull || (va_b & align_mask) != 0ull ||
+        (offset & align_mask) != 0ull)
+        return nvmtl_g2_mmirror_latch(m, NVMTL_G2_MMIRROR_ERR_VA_ALIGN16);
+    if (!g2_rt_canonical_va(m->b_va) || !g2_rt_canonical_va(va_b))
+        return nvmtl_g2_mmirror_latch(m, NVMTL_G2_MMIRROR_ERR_VA_NONCANONICAL);
+    if (declared_size == 0ull)
+        return nvmtl_g2_mmirror_latch(m, NVMTL_G2_MMIRROR_ERR_SIZE_MISMATCH);
+    if (offset >= declared_size)
+        return nvmtl_g2_mmirror_latch(m, NVMTL_G2_MMIRROR_ERR_BOUNDS);
+    const uint64_t span = declared_size - offset;
+    if (va_b > UINT64_MAX - span)
+        return nvmtl_g2_mmirror_latch(m, NVMTL_G2_MMIRROR_ERR_BOUNDS);
+    const uint64_t last = va_b + (span - 1ull);
+    if (!g2_rt_canonical_va(last) || ((last >> 47) != (va_b >> 47)))
+        return nvmtl_g2_mmirror_latch(m, NVMTL_G2_MMIRROR_ERR_BOUNDS);
+    return nvmtl_g2_mmirror_validate_binding(m, va_b, declared_size, offset);
+}
+
 static nvmtl_g2_pmirror_status g2_rt_private_slice_validate(nvmtl_g2_pmirror *m,
                                                              uint64_t va_b,
                                                              uint64_t declared_size,
@@ -3915,6 +3969,35 @@ static int g2_rt_slot_native_backing_ok(const g2_rt_buf_slot *s, const char *sta
                                         uint32_t metal_slot, const char **err)
 {
     if (err) *err = stage;
+    if (s && s->is_managed) {
+        if (!s->managed_mirror) {
+            (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                           "%s buffer binding lacks valid aligned native VMID B backing "
+                           "(managed slot=%u; G2 managed snapshot mirror absent)", stage, metal_slot);
+            g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+            if (err) *err = g2_rt_tls_err_buf;
+            return 0;
+        }
+        if (!s->native_buf) {
+            (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                           "%s buffer binding lacks valid aligned native VMID B backing", stage);
+            g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+            if (err) *err = g2_rt_tls_err_buf;
+            return 0;
+        }
+        const nvmtl_g2_mmirror_status mst = g2_rt_managed_slice_validate(
+            (nvmtl_g2_mmirror *)s->managed_mirror, s->va_b, s->size, s->offset);
+        if (mst != NVMTL_G2_MMIRROR_OK) {
+            (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                           "%s managed buffer mirror refused: %s (slot=%u offset=%llu size=%llu)",
+                           stage, nvmtl_g2_mmirror_status_name(mst), metal_slot,
+                           (unsigned long long)s->offset, (unsigned long long)s->size);
+            g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+            if (err) *err = g2_rt_tls_err_buf;
+            return 0;
+        }
+        return 1;
+    }
     if (!s || !s->native_buf) {
         (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
                        "%s buffer binding lacks valid aligned native VMID B backing", stage);
@@ -6360,7 +6443,33 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             if (dd->base_vertex < 0 || dd->base_vertex > 0x7FFFFFFFll) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "base_vertex out of int32 range"; goto fail;
             }
-            if (!dd->ibo_native_buf) {
+            if (dd->ibo_is_managed) {
+                if (!dd->ibo_managed_mirror) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = "index buffer managed binding lacks valid aligned native VMID B backing "
+                               "(G2 managed snapshot mirror absent)";
+                    goto fail;
+                }
+                if (!dd->ibo_native_buf) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = "index buffer lacks native VMID B backing";
+                    goto fail;
+                }
+                const nvmtl_g2_mmirror_status mst = g2_rt_managed_slice_validate(
+                    (nvmtl_g2_mmirror *)dd->ibo_managed_mirror, dd->ibo_va_b,
+                    dd->ibo_buf_size, dd->ibo_offset);
+                if (mst != NVMTL_G2_MMIRROR_OK) {
+                    (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                                   "index managed buffer mirror refused: %s (offset=%llu size=%llu)",
+                                   nvmtl_g2_mmirror_status_name(mst),
+                                   (unsigned long long)dd->ibo_offset,
+                                   (unsigned long long)dd->ibo_buf_size);
+                    g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = g2_rt_tls_err_buf;
+                    goto fail;
+                }
+            } else if (!dd->ibo_native_buf) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "index buffer lacks native VMID B backing"; goto fail;
             }
             if (dd->ibo_is_private) {

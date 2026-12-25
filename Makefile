@@ -3187,6 +3187,19 @@ test-item275-g2-private-buffer: $(TEST_BIN_DIR)/test_g2_private_mirror
 	@echo "test-item275-g2-private-buffer: OK (Item 275 A-authoritative Private G2 mirror: one-way A->B refresh, fence visibility, native writes refused, sticky rejects; strictly offline)"
 
 # ---- Item 283: Private newBufferWithBytes fail-closed native-backing guard (offline only) ----
+# ---- Item 287: ordered Managed G2 VMID-B snapshot mirror (offline only) ----
+$(TEST_BIN_DIR)/test_g2_managed_mirror: tests/test_g2_managed_mirror.c \
+        src/nmplugin/nvmtl_g2_managed_mirror.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+.PHONY: test-item287-managed-g2
+test-item287-managed-g2: $(TEST_BIN_DIR)/test_g2_managed_mirror
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_g2_managed_mirror
+	python3 -B tests/test_item287_managed_g2_contract.py
+	@echo "test-item287-managed-g2: OK (Item 287 ordered Managed G2 VMID-B snapshot mirror: exclusive shadow->B snapshot, fence ordering, RADV/native ownership, sticky DESYNC, native writes refused; strictly offline)"
+
+# ---- Item 283: Private newBufferWithBytes fail-closed native-backing guard (offline only) ----
 .PHONY: test-item283-private-bytes-guard
 test-item283-private-bytes-guard:
 	python3 -B tests/test_item283_private_bytes_guard.py

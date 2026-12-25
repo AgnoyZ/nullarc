@@ -37,6 +37,7 @@
 #include "nvmtl_accel_wait.h"   /* pure NVAccel/NMXAccel surface-wait match, offline-testable */
 #include "nvmtl_native_buf_coh.h" /* P0 zero-copy: Shared MTLBuffer VMID A/VMID B coherence state machine */
 #include "nvmtl_g2_private_mirror.h" /* Item 275: A-authoritative Private G2 buffer mirror policy */
+#include "nvmtl_g2_managed_mirror.h" /* Item 287: ordered Managed G2 VMID-B snapshot mirror policy */
 #include "nvmtl_res2_guard.h"   /* Item 210: pure budget/eviction/timeout guard policy (offline-testable) */
 #include "nvmtl_air_nir_loader.h" /* Stage 3 Phase 5: strict opt-in libnullarc_air_nir.dylib loader */
 #include "nvmtl_native_render_g1_runtime.h" /* Item 166: opt-in G1a native render runtime + capture bridge */
@@ -5462,6 +5463,7 @@ static int g_native_blit_optin_process = -1;
 static int g_native_render_optin_process = -1;
 static int g_native_render_g2_optin_process = -1;
 static int g_native_render_g2_private_buf_optin_process = -1;
+static int g_native_render_g2_managed_buf_optin_process = -1;
 static int g_native_bus_takeover_optin_process = -1;
 static NVMTLNativeBlitStats g_native_blit_stats;
 static pthread_mutex_t g_native_blit_stats_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5548,6 +5550,19 @@ int nvmtl_vk_native_render_g2_private_buf_optin_process(void)
     g_native_render_g2_private_buf_optin_process = active;
     if (active) nvlog("native render G2 private buf: opt-in process confirmed (%s=1)", NVMTL_G2_PMIRROR_ENV);
     return g_native_render_g2_private_buf_optin_process;
+}
+
+/* Item 287: strict default-OFF G2 Managed buffer snapshot mirror gate. Exact "1" only; requires the
+ * existing G2 render opt-in. It never consults NVMTL_RENDER_G2_PRIVATE_BUF, NVMTL_COMPUTE_P3, the
+ * compute backend or the Wave32 interlock. */
+int nvmtl_vk_native_render_g2_managed_buf_optin_process(void)
+{
+    if (g_native_render_g2_managed_buf_optin_process >= 0) return g_native_render_g2_managed_buf_optin_process;
+    const int selected = nvmtl_g2_mmirror_env_selected(getenv(NVMTL_G2_MMIRROR_ENV));
+    const int active = (selected && nvmtl_vk_native_render_g2_optin_process()) ? 1 : 0;
+    g_native_render_g2_managed_buf_optin_process = active;
+    if (active) nvlog("native render G2 managed buf: opt-in process confirmed (%s=1)", NVMTL_G2_MMIRROR_ENV);
+    return g_native_render_g2_managed_buf_optin_process;
 }
 
 /* Wave 11 / W11-NM2: strict default-OFF unified-bus TAKEOVER opt-in. Active only when
@@ -6456,10 +6471,12 @@ typedef struct nvmtl_native_buf {
     int      owner_gone;
     int      is_private; /* P3 opt-in: 1 when backing a bounded MTLStorageModePrivate buffer */
     int      is_g2_private; /* Item 275: 1 when backing a G2 private mirror (A-authoritative, read-only B) */
+    int      is_g2_managed; /* Item 287: 1 when backing a G2 Managed snapshot mirror (shadow snapshot, read-only B) */
     int      desync;     /* fail-closed: 1 if a RADV boundary needed a copy with no CPU-mappable RADV alias */
     int      is_g2_surface; /* Wave 16 W16-NM3: dedicated VMID-B plane for a G2 depth/stencil/color/sampled surface */
     uint32_t desync_logged; /* Wave 18C (Item 273): bounded per-plane desync diagnostic lines emitted */
     nvmtl_g2_pmirror g2p;   /* Item 275: Private G2 mirror state (unused for Shared/P3/G2-surface backings) */
+    nvmtl_g2_mmirror g2m;   /* Item 287: Managed G2 snapshot mirror state (unused for other backings) */
 } nvmtl_native_buf;
 
 static pthread_mutex_t g_native_buf_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -6627,6 +6644,34 @@ void *nvmtl_vk_native_buf_create_g2_private(void *owner, void *radv_map, size_t 
     return nb;
 }
 
+/* Item 287 (G2-MB1): allocate the bounded, ordered VMID-B snapshot mirror for a Managed buffer.
+ * `shadow_host` is the Managed CPU shadow (also the RADV VMID-A upload source). Creation seeds B
+ * from the already-settled shadow exactly once and starts CLEAN; later refresh is an ordered
+ * exclusive snapshot in nvmtl_g2_mmirror_prepare_native_read(). NEVER copied at bind time. */
+void *nvmtl_vk_native_buf_create_g2_managed(void *owner, void *shadow_host, size_t size)
+{
+    (void)owner;
+    if (!nvmtl_vk_native_render_g2_managed_buf_optin_process()) return NULL;
+    if (!nvmtl_g2_mmirror_eligible(1, 1, 1, (uint64_t)size)) return NULL;
+    if (!shadow_host || !size) return NULL;
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)native_buf_create_impl(shadow_host, size, 0);
+    if (!nb) return NULL;
+    /* RADV VMID-A stays authoritative for RADV; the generic Shared coherency machine and its
+     * radv_map copies are not used for a Managed G2 snapshot mirror. */
+    nb->radv_map = NULL;
+    nb->is_g2_managed = 1;
+    const nvmtl_g2_mmirror_status st = nvmtl_g2_mmirror_init(
+        &nb->g2m, 1, shadow_host, nb->host, nb->va, (uint64_t)size, (uint64_t)size);
+    if (st != NVMTL_G2_MMIRROR_OK) {
+        native_buf_free_resources(nb);
+        return NULL;
+    }
+    static int said;
+    if (!said++) nvlog("native G2 managed: bounded Managed MTLBuffers get a shadow -> VMID B read-only snapshot mirror (<= %llu MiB)",
+                       (unsigned long long)(NVMTL_G2_MMIRROR_MAX_BYTES >> 20));
+    return nb;
+}
+
 void *nvmtl_vk_native_buf_create_g2_surface(size_t size, uint32_t align)
 {
     if (!nvmtl_vk_native_render_g2_optin_process()) return NULL;
@@ -6686,6 +6731,8 @@ int nvmtl_vk_native_buf_is_coherent(void *p)
     /* Item 275: a Private G2 mirror is usable only while CLEAN and not sticky-desynced; a DIRTY
      * mirror must be refreshed by acquire before this check. */
     if (ok && nb->is_g2_private) ok = nvmtl_g2_pmirror_is_clean(&nb->g2p);
+    /* Item 287: a Managed snapshot mirror is usable only while CLEAN and not sticky-desynced. */
+    if (ok && nb->is_g2_managed) ok = nvmtl_g2_mmirror_is_clean(&nb->g2m);
     pthread_mutex_unlock(&g_native_buf_lock);
     return ok;
 }
@@ -6704,6 +6751,29 @@ int nvmtl_vk_native_buf_is_g2_private(void *p)
     nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
     return (nb && nb->is_g2_private) ? 1 : 0;
 }
+void *nvmtl_vk_native_buf_g2_managed_mirror(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    return (nb && nb->is_g2_managed) ? (void *)&nb->g2m : NULL;
+}
+int nvmtl_vk_native_buf_is_g2_managed(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    return (nb && nb->is_g2_managed) ? 1 : 0;
+}
+void nvmtl_vk_native_buf_g2_managed_shadow_modified(void *p)
+{
+    nvmtl_native_buf *nb = (nvmtl_native_buf *)p;
+    if (!nb) return;
+    pthread_mutex_lock(&g_native_buf_lock);
+    if (nb->is_g2_managed) {
+        (void)nvmtl_g2_mmirror_mark_shadow_modified(&nb->g2m);
+        /* A shadow change while the mirror is already DESYNC stays DESYNC. */
+        if (nb->g2m.sticky_desync) nb->desync = 1;
+    }
+    pthread_cond_broadcast(&g_native_buf_cond);
+    pthread_mutex_unlock(&g_native_buf_lock);
+}
 
 void nvmtl_vk_native_buf_touch(void *p)
 {
@@ -6721,6 +6791,19 @@ void nvmtl_vk_native_buf_touch(void *p)
         if (log_at < 2u)
             nvlog("native G2 private: CPU touch refused (%s); native mirror latched DESYNC",
                   nvmtl_g2_pmirror_status_name(st));
+        return;
+    }
+    if (nb->is_g2_managed) {
+        /* Item 287: B is a read-only snapshot; CPU updates go through the Managed shadow. */
+        const nvmtl_g2_mmirror_status st = nvmtl_g2_mmirror_native_write(&nb->g2m, 0ull, nb->size);
+        nb->desync = 1;
+        const uint32_t log_at = nb->desync_logged;
+        if (log_at < 2u) nb->desync_logged++;
+        pthread_cond_broadcast(&g_native_buf_cond);
+        pthread_mutex_unlock(&g_native_buf_lock);
+        if (log_at < 2u)
+            nvlog("native G2 managed: CPU touch of VMID-B refused (%s); snapshot mirror latched DESYNC",
+                  nvmtl_g2_mmirror_status_name(st));
         return;
     }
     nvmtl_coh_mark_native(&nb->coh);
@@ -6750,6 +6833,20 @@ void nvmtl_vk_native_buf_mark_cpu_upload_ex(void *p, int full_plane)
         pthread_cond_broadcast(&g_native_buf_cond);
         pthread_mutex_unlock(&g_native_buf_lock);
         if (log_at < 2u) nvlog("native G2 private: CPU upload refused; native mirror latched DESYNC");
+        return;
+    }
+    if (nb->is_g2_managed) {
+        /* Item 287: no CPU upload exists for a Managed snapshot mirror; the shadow is the only
+         * CPU update source. Refuse and latch sticky DESYNC without touching B. */
+        const nvmtl_g2_mmirror_status st = nvmtl_g2_mmirror_native_write(&nb->g2m, 0ull, nb->size);
+        nb->desync = 1;
+        const uint32_t log_at = nb->desync_logged;
+        if (log_at < 2u) nb->desync_logged++;
+        pthread_cond_broadcast(&g_native_buf_cond);
+        pthread_mutex_unlock(&g_native_buf_lock);
+        if (log_at < 2u)
+            nvlog("native G2 managed: CPU upload refused (%s); snapshot mirror latched DESYNC",
+                  nvmtl_g2_mmirror_status_name(st));
         return;
     }
     if (nb->is_g2_surface) {
@@ -6824,6 +6921,30 @@ void nvmtl_vk_native_buf_acquire_ex(void *p, int allow_overwrite, int *recovered
         pthread_mutex_unlock(&g_native_buf_lock);
         return;
     }
+    if (nb->is_g2_managed) {
+        /* Item 287 ordered snapshot/ownership contract: wait for RADV references to drain, and
+         * when a shadow snapshot is required, wait until every prior native read has retired so
+         * the shadow is never copied into B while an earlier RADV/native reference is live. */
+        while (nb->g2m.radv_refs > 0u ||
+               (nvmtl_g2_mmirror_snapshot_required(&nb->g2m) && nb->g2m.native_read_refs > 0u))
+            pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
+        const nvmtl_g2_mmirror_status mst = nvmtl_g2_mmirror_prepare_native_read(
+            &nb->g2m, nb->g2m.b_va, nb->g2m.len, 0ull);
+        if (mst != NVMTL_G2_MMIRROR_OK) {
+            nb->desync = 1;
+            uint32_t log_at = nb->desync_logged;
+            if (log_at < 2u) nb->desync_logged++;
+            pthread_cond_broadcast(&g_native_buf_cond);
+            pthread_mutex_unlock(&g_native_buf_lock);
+            if (log_at < 2u)
+                nvlog("native G2 managed: snapshot mirror acquire refused (%s); native use fails closed",
+                      nvmtl_g2_mmirror_status_name(mst));
+            return;
+        }
+        pthread_cond_broadcast(&g_native_buf_cond);
+        pthread_mutex_unlock(&g_native_buf_lock);
+        return;
+    }
     while (nb->coh.in_flight_radv_refs > 0)
         pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
     if (nb->is_g2_surface) {
@@ -6888,6 +7009,9 @@ void nvmtl_vk_native_buf_release(void *p, int ok)
     if (nb->is_g2_private) {
         nvmtl_g2_pmirror_native_read_release(&nb->g2p);
         if (nb->owner_gone && nvmtl_g2_pmirror_refs_idle(&nb->g2p)) free_it = 1;
+    } else if (nb->is_g2_managed) {
+        nvmtl_g2_mmirror_native_read_release(&nb->g2m);
+        if (nb->owner_gone && nvmtl_g2_mmirror_refs_idle(&nb->g2m)) free_it = 1;
     } else {
         (void)nvmtl_coh_native_release(&nb->coh, ok ? 1 : 0);
         if (nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
@@ -6933,6 +7057,23 @@ void nvmtl_vk_native_buf_before_radv(void *p)
         if (pst != NVMTL_G2_PMIRROR_OK && pst != NVMTL_G2_PMIRROR_ERR_BUSY)
             nvlog("native G2 private: RADV boundary reference refused (%s)",
                   nvmtl_g2_pmirror_status_name(pst));
+        return;
+    }
+    if (nb->is_g2_managed) {
+        /* Item 287: drain prior native reads, then hold a RADV reference. No copy happens here;
+         * the shadow upload to VMID-A remains the existing Managed presubmit path. */
+        while (nb->g2m.native_read_refs > 0u)
+            pthread_cond_wait(&g_native_buf_cond, &g_native_buf_lock);
+        const nvmtl_g2_mmirror_status mst = nvmtl_g2_mmirror_radv_begin(&nb->g2m);
+        if (mst != NVMTL_G2_MMIRROR_OK && mst != NVMTL_G2_MMIRROR_ERR_BUSY) {
+            nb->desync = 1;
+            (void)nvmtl_g2_mmirror_latch(&nb->g2m, NVMTL_G2_MMIRROR_ERR_RADV_AMBIGUOUS);
+        }
+        pthread_cond_broadcast(&g_native_buf_cond);
+        pthread_mutex_unlock(&g_native_buf_lock);
+        if (mst != NVMTL_G2_MMIRROR_OK && mst != NVMTL_G2_MMIRROR_ERR_BUSY)
+            nvlog("native G2 managed: RADV boundary reference refused (%s)",
+                  nvmtl_g2_mmirror_status_name(mst));
         return;
     }
     while (nb->coh.in_flight_native_refs > 0)
@@ -6992,6 +7133,30 @@ void nvmtl_vk_native_buf_after_radv_ex(void *p, int ok, int radv_wrote)
         if (free_it) native_buf_free_resources(nb);
         return;
     }
+    if (nb->is_g2_managed) {
+        /* Item 287: any potentially writing or failed RADV submission makes the shadow match
+         * ambiguous; radv_end() latches sticky DESYNC. Read-only proven accesses stay usable. */
+        const nvmtl_g2_mmirror_status mst =
+            nvmtl_g2_mmirror_radv_end(&nb->g2m, ok ? 1 : 0, radv_wrote ? 1 : 0);
+        if (nb->g2m.sticky_desync) nb->desync = 1;
+        if (nb->g2m.sticky_desync && nb->desync_logged < 2u && mst != NVMTL_G2_MMIRROR_OK) {
+            nb->desync_logged++;
+            if (nvmtl_g2_runtime_log_enabled()) {
+                char line[256];
+                (void)snprintf(line, sizeof line,
+                               "nvmtl-g2: managed mirror desync site=after_radv coh=%s ok=%d radv_wrote=%d refs=%u/%u",
+                               nvmtl_g2_mmirror_state_name(nb->g2m.state), ok ? 1 : 0,
+                               radv_wrote ? 1 : 0, nb->g2m.radv_refs, nb->g2m.native_read_refs);
+                line[sizeof line - 1u] = '\0';
+                nvmtl_g2_runtime_log_line(line);
+            }
+        }
+        if (nb->owner_gone && nvmtl_g2_mmirror_refs_idle(&nb->g2m)) free_it = 1;
+        pthread_cond_broadcast(&g_native_buf_cond);
+        pthread_mutex_unlock(&g_native_buf_lock);
+        if (free_it) native_buf_free_resources(nb);
+        return;
+    }
     if (nb->is_g2_surface) {
         const int was_desync = nb->desync;
         const nvmtl_g2_surface_coh_action act =
@@ -7038,9 +7203,12 @@ void nvmtl_vk_native_buf_abort_radv(void *p)
     if (nb->is_g2_private) {
         nvmtl_g2_pmirror_radv_abort(&nb->g2p);
         if (nb->owner_gone && nvmtl_g2_pmirror_refs_idle(&nb->g2p)) free_it = 1;
+    } else if (nb->is_g2_managed) {
+        nvmtl_g2_mmirror_radv_abort(&nb->g2m);
+        if (nb->owner_gone && nvmtl_g2_mmirror_refs_idle(&nb->g2m)) free_it = 1;
     } else if (nb->is_g2_surface) nvmtl_g2_coh_radv_abort(&nb->coh, &nb->desync);
     else nvmtl_coh_radv_abort(&nb->coh);
-    if (!nb->is_g2_private && nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
+    if (!nb->is_g2_private && !nb->is_g2_managed && nb->owner_gone && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
     pthread_cond_broadcast(&g_native_buf_cond);
     pthread_mutex_unlock(&g_native_buf_lock);
     if (free_it) native_buf_free_resources(nb);
@@ -7058,6 +7226,11 @@ void nvmtl_vk_native_buf_owner_released(void *p)
          * read a stale A alias; in-flight native reads only touch the pinned B BO. */
         nb->g2p.a_host = NULL;
         if (nvmtl_g2_pmirror_refs_idle(&nb->g2p)) free_it = 1;
+    } else if (nb->is_g2_managed) {
+        /* Item 287: the Managed shadow is about to retire with the owner; a later snapshot must
+         * never read it. In-flight native reads only touch the pinned B BO. */
+        nvmtl_g2_mmirror_owner_released(&nb->g2m);
+        if (nvmtl_g2_mmirror_refs_idle(&nb->g2m)) free_it = 1;
     } else {
         const int can = nvmtl_coh_request_free(&nb->coh);
         if (can && nvmtl_coh_should_free(&nb->coh)) free_it = 1;
@@ -12997,6 +13170,11 @@ static int nvmtl_render_io_fill_native(void *ctx, void *native_buf, uint64_t byt
     if (!c || !native_buf || bytes == 0ull) return -1;
     /* Item 275: native G2 writes to a Private mirror are forbidden (A is authoritative). */
     if (nvmtl_vk_native_buf_is_g2_private(native_buf)) {
+        (void)nvmtl_vk_native_buf_touch(native_buf);
+        return -1;
+    }
+    /* Item 287: native G2 writes to a Managed snapshot mirror are forbidden (B is read-only). */
+    if (nvmtl_vk_native_buf_is_g2_managed(native_buf)) {
         (void)nvmtl_vk_native_buf_touch(native_buf);
         return -1;
     }
