@@ -918,6 +918,16 @@ int nvmtl_g2_runtime_compile_graphics_air(const char *air, uint32_t stage,
 
 /* ---- Per-Encoder Metal 3D Capture State ------------------------------------------------------------------------- */
 
+/* Item 294: bounded captured per-stage AIR buffer-slot metadata for the capture-only binding diagnostic. Filled
+ * once from the captured AIR; `valid` requires strict stage+argument metadata presence. Never affects
+ * validation/commit liveness (Item 285 keeps its own vs/ps_usage_valid + live mask). */
+typedef struct {
+    uint32_t valid;
+    uint32_t n_buffers;   /* dense shader slots 0..n_buffers-1, bounded by NVMTL_G2_MAX_BUFFER_SLOTS */
+    uint32_t unused_mask; /* bit b: dense shader slot b is explicit !"air.arg_unused" */
+    uint32_t metal_index[NVMTL_G2_MAX_BUFFER_SLOTS]; /* dense shader slot -> Metal [[buffer(N)]] */
+} g2_rt_buf_diag_meta;
+
 typedef struct {
     nvmtl_g2_runtime_pipeline desc;
     char *vs_air;
@@ -945,6 +955,9 @@ typedef struct {
      * commit native-buffer acquisition and sampled-surface usage; when 0 every bound texture is live. */
     uint32_t ps_tex_usage_valid;
     uint32_t ps_live_tex_mask;     /* bit m: declared live PS [[texture(m)]] slot */
+    /* Item 294: bounded per-stage captured buffer-slot metadata for the NVMTL_RENDER_G2_LOG diagnostic only. */
+    g2_rt_buf_diag_meta vs_buf_diag;
+    g2_rt_buf_diag_meta ps_buf_diag;
 } g2_rt_pipeline;
 
 typedef struct {
@@ -962,6 +975,8 @@ typedef struct {
      * is off or the ordered snapshot mirror is absent). */
     uint8_t  is_managed;
     void    *managed_mirror;
+    /* Item 294: captured Metal storage class (NVMTL_G2_BUF_STORAGE_*); diagnostic metadata only. */
+    uint8_t  storage_class;
 } g2_rt_buf_slot;
 
 #define G2_RT_NB_ORIGIN_OTHER   0x1u  /* attachment, IBO, sampled plane, explicit add: always live */
@@ -1420,6 +1435,160 @@ static void g2_rt_log_rejected_tex_shape(nvmtl_g2_runtime_capture *cap,
     g2_rt_emit_log_line(line);
 }
 
+/* ---- Item 294: capture-only bounded NVMTL_RENDER_G2_LOG VS/PS buffer-binding diagnostic -------------------------
+ *
+ * Read-only contract over already-captured metadata: per-stage AIR shader-slot/metal-index/unused metadata plus
+ * the per-draw captured binding slots (offset/size/storage class). It never reads or prints raw GPU VAs, native
+ * buffer pointers, Metal object identity, shader/argument names, or any unbounded data; it never acquires native
+ * buffers and never calls validation/commit code. Exactly NVMTL_RENDER_G2_LOG=1 enables output (default OFF);
+ * metadata that is missing/malformed fails closed as state=unknown without fabricating declared shader slots. */
+#define G2_RT_BINDING_LOG_MAX_LINES 64u
+#define G2_RT_BINDING_LOG_LINE_LEN  192u
+
+typedef struct {
+    char     seen[G2_RT_BINDING_LOG_MAX_LINES][G2_RT_BINDING_LOG_LINE_LEN];
+    uint32_t n_seen;
+    int      truncated;
+} g2_rt_binding_log_ctx;
+
+static const char *g2_rt_binding_storage_class(const g2_rt_buf_slot *s)
+{
+    if (!s) return "unknown";
+    if (s->storage_class == NVMTL_G2_BUF_STORAGE_PRIVATE) return "private";
+    if (s->storage_class == NVMTL_G2_BUF_STORAGE_MANAGED) return "managed";
+    if (s->storage_class == NVMTL_G2_BUF_STORAGE_SHARED) return "shared";
+    if (s->storage_class != NVMTL_G2_BUF_STORAGE_UNKNOWN) return "unknown";
+    /* Fall back to the captured Item 275/287 flags when no explicit storage class was recorded. */
+    if (s->is_private && s->is_managed) return "unknown";
+    if (s->is_private) return "private";
+    if (s->is_managed) return "managed";
+    return "shared";
+}
+
+static void g2_rt_binding_log_line(g2_rt_binding_log_ctx *ctx, const char *line)
+{
+    if (!ctx || !line || ctx->truncated) return;
+    for (uint32_t i = 0u; i < ctx->n_seen; i++) {
+        if (strcmp(ctx->seen[i], line) == 0) return;   /* identical binding state already reported */
+    }
+    if (ctx->n_seen >= G2_RT_BINDING_LOG_MAX_LINES) {
+        ctx->truncated = 1;
+        return;
+    }
+    (void)snprintf(ctx->seen[ctx->n_seen], sizeof ctx->seen[ctx->n_seen], "%s", line);
+    ctx->seen[ctx->n_seen][sizeof ctx->seen[ctx->n_seen] - 1u] = '\0';
+    ctx->n_seen++;
+    g2_rt_emit_log_line(ctx->seen[ctx->n_seen - 1u]);
+}
+
+static void g2_rt_binding_emit(g2_rt_binding_log_ctx *ctx, const char *stage, const char *slot_field,
+                               const char *metal_field, uint64_t offset, uint64_t size,
+                               const char *storage, const char *state)
+{
+    if (!ctx || ctx->truncated) return;
+    char line[G2_RT_BINDING_LOG_LINE_LEN];
+    (void)snprintf(line, sizeof line,
+                   "nvmtl-g2: bind stage=%s slot=%s metal_index=%s offset=%llu size=%llu storage=%s state=%s",
+                   stage, slot_field, metal_field, (unsigned long long)offset,
+                   (unsigned long long)size, storage, state);
+    line[sizeof line - 1u] = '\0';
+    g2_rt_binding_log_line(ctx, line);
+}
+
+static void g2_rt_binding_emit_stage(g2_rt_binding_log_ctx *ctx,
+                                     const char *stage,
+                                     const g2_rt_buf_slot *slots,
+                                     uint32_t bound_mask,
+                                     uint32_t slot_cap,
+                                     const g2_rt_buf_diag_meta *meta)
+{
+    if (!ctx || !slots || ctx->truncated) return;
+    if (slot_cap > NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) slot_cap = NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS;
+    int meta_ok = (meta && meta->valid != 0u && meta->n_buffers <= NVMTL_G2_MAX_BUFFER_SLOTS) ? 1 : 0;
+    uint32_t declared_metal = 0u;
+    if (meta_ok) {
+        for (uint32_t b = 0u; b < meta->n_buffers; b++) {
+            const uint32_t mi = meta->metal_index[b];
+            if (mi >= slot_cap) { meta_ok = 0; break; }   /* malformed captured mapping: fail closed */
+            declared_metal |= (1u << mi);
+        }
+    }
+    if (meta_ok) {
+        for (uint32_t b = 0u; b < meta->n_buffers && !ctx->truncated; b++) {
+            const uint32_t mi = meta->metal_index[b];
+            const int bound = (bound_mask & (1u << mi)) != 0 ? 1 : 0;
+            const int unused = (meta->unused_mask & (1u << b)) != 0 ? 1 : 0;
+            const g2_rt_buf_slot *s = &slots[mi];
+            const char *state = unused ? "unused" : (bound ? "live" : "missing");
+            char mibuf[16];
+            (void)snprintf(mibuf, sizeof mibuf, "%u", mi);
+            char slbuf[16];
+            (void)snprintf(slbuf, sizeof slbuf, "%u", b);
+            g2_rt_binding_emit(ctx, stage, slbuf, mibuf,
+                               bound ? s->offset : 0ull, bound ? s->size : 0ull,
+                               bound ? g2_rt_binding_storage_class(s) : "unbound", state);
+        }
+        const uint32_t undeclared = bound_mask & ~declared_metal;
+        for (uint32_t s = 0u; s < slot_cap && !ctx->truncated; s++) {
+            if ((undeclared & (1u << s)) == 0u) continue;
+            char mibuf[16];
+            (void)snprintf(mibuf, sizeof mibuf, "%u", s);
+            g2_rt_binding_emit(ctx, stage, "none", mibuf, slots[s].offset, slots[s].size,
+                               g2_rt_binding_storage_class(&slots[s]), "undeclared");
+        }
+        return;
+    }
+    /* Missing/malformed metadata fails closed: report only captured binding facts as state=unknown. */
+    uint32_t bound_n = 0u;
+    for (uint32_t s = 0u; s < slot_cap; s++) {
+        if ((bound_mask & (1u << s)) != 0u) bound_n++;
+    }
+    if (bound_n == 0u) {
+        g2_rt_binding_emit(ctx, stage, "unknown", "none", 0ull, 0ull, "none", "unknown");
+        return;
+    }
+    for (uint32_t s = 0u; s < slot_cap && !ctx->truncated; s++) {
+        if ((bound_mask & (1u << s)) == 0u) continue;
+        char mibuf[16];
+        (void)snprintf(mibuf, sizeof mibuf, "%u", s);
+        g2_rt_binding_emit(ctx, stage, "unknown", mibuf, slots[s].offset, slots[s].size,
+                           g2_rt_binding_storage_class(&slots[s]), "unknown");
+    }
+}
+
+int nvmtl_g2_runtime_capture_log_buffer_bindings(const nvmtl_g2_runtime_capture *cap)
+{
+    if (!cap || !nvmtl_g2_runtime_log_enabled()) return 0;
+    g2_rt_binding_log_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    const uint32_t nd = (cap->draw_count > NVMTL_G2_MAX_DRAWS) ? NVMTL_G2_MAX_DRAWS : cap->draw_count;
+    for (uint32_t di = 0u; di < nd && !ctx.truncated; di++) {
+        const uint32_t pidx = cap->draw_pipe_idx[di];
+        const g2_rt_pipeline *pl = (pidx < cap->n_pipes) ? &cap->pipes[pidx] : NULL;
+        g2_rt_binding_emit_stage(&ctx, "vs", cap->draw_vs_bufs[di], cap->draw_vs_buf_mask[di],
+                                 NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS, pl ? &pl->vs_buf_diag : NULL);
+        g2_rt_binding_emit_stage(&ctx, "ps", cap->draw_ps_bufs[di], cap->draw_ps_buf_mask[di],
+                                 NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS, pl ? &pl->ps_buf_diag : NULL);
+    }
+    if (nd == 0u) {
+        const g2_rt_pipeline *pl = (cap->has_pipeline && cap->cur_pipe_idx < cap->n_pipes)
+                                       ? &cap->pipes[cap->cur_pipe_idx] : NULL;
+        g2_rt_binding_emit_stage(&ctx, "vs", cap->vbufs, cap->vbuf_mask,
+                                 NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS, pl ? &pl->vs_buf_diag : NULL);
+        g2_rt_binding_emit_stage(&ctx, "ps", cap->fbufs, cap->fbuf_mask,
+                                 NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS, pl ? &pl->ps_buf_diag : NULL);
+    }
+    if (ctx.truncated) {
+        char line[64];
+        (void)snprintf(line, sizeof line, "nvmtl-g2: bind truncated max=%u", G2_RT_BINDING_LOG_MAX_LINES);
+        line[sizeof line - 1u] = '\0';
+        g2_rt_emit_log_line(line);
+    }
+    return (int)ctx.n_seen + (ctx.truncated ? 1 : 0);
+}
+
+/* ---- End Item 294 capture-only buffer-binding diagnostic ------------------------------------------------------ */
+
 static void g2_rt_ds_defaults(nvmtl_g2_runtime_depth_stencil *ds)
 {
     memset(ds, 0, sizeof *ds);
@@ -1654,10 +1823,12 @@ static int g2_rt_pipe_matches(const g2_rt_pipeline *e, const nvmtl_g2_runtime_pi
 /* Item 285: parse bounded per-stage buffer usage metadata from captured AIR. On any missing/malformed/ambiguous
  * metadata the stage stays usage_valid == 0 so capture/commit acquisition fails closed as live (all bound slots). */
 static void g2_rt_pipeline_parse_buffer_usage(const char *air, uint32_t stage,
-                                              uint32_t *valid_out, uint32_t *live_mask_out)
+                                              uint32_t *valid_out, uint32_t *live_mask_out,
+                                              g2_rt_buf_diag_meta *diag_out)
 {
     if (valid_out) *valid_out = 0u;
     if (live_mask_out) *live_mask_out = 0u;
+    if (diag_out) memset(diag_out, 0, sizeof *diag_out);
     if (!air || !air[0] || !valid_out || !live_mask_out) return;
     nvmtl_air_nir_gfx_buffer_usage u;
     char err[128];
@@ -1673,6 +1844,14 @@ static void g2_rt_pipeline_parse_buffer_usage(const char *air, uint32_t stage,
     }
     *valid_out = 1u;
     *live_mask_out = live;
+    /* Item 294: diagnostic metadata is strict about the argument metadata list; missing/malformed stays
+     * valid == 0 so the capture-only diagnostic emits state=unknown instead of fabricating declared slots. */
+    if (!diag_out || !nvmtl_air_nir_graphics_arg_list_present(air, stage)) return;
+    uint32_t bits = (u.n_buffers >= 32u) ? 0xFFFFFFFFu : ((1u << u.n_buffers) - 1u);
+    diag_out->n_buffers = u.n_buffers;
+    diag_out->unused_mask = u.buffer_unused_mask & bits;
+    for (uint32_t b = 0u; b < u.n_buffers; b++) diag_out->metal_index[b] = u.buffer_binding[b];
+    diag_out->valid = 1u;
 }
 
 /* Item 293: parse PS fragment texture liveness from captured AIR (no compiled counts needed). Missing or
@@ -1837,9 +2016,9 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
     e->ps_air = pcopy;
     e->vin_has_inputs = nvmtl_g2_vin_parse_air_inputs(vcopy, e->vin_types);
     g2_rt_pipeline_parse_buffer_usage(vcopy, NULLARC_AIR_NIR_STAGE_VERTEX,
-                                      &e->vs_usage_valid, &e->vs_live_metal_mask);
+                                      &e->vs_usage_valid, &e->vs_live_metal_mask, &e->vs_buf_diag);
     g2_rt_pipeline_parse_buffer_usage(pcopy, NULLARC_AIR_NIR_STAGE_FRAGMENT,
-                                      &e->ps_usage_valid, &e->ps_live_metal_mask);
+                                      &e->ps_usage_valid, &e->ps_live_metal_mask, &e->ps_buf_diag);
     g2_rt_pipeline_parse_texture_usage(pcopy, NULLARC_AIR_NIR_STAGE_FRAGMENT,
                                        &e->ps_tex_usage_valid, &e->ps_live_tex_mask);
     e->fc_specs_copy = fc_copy;
@@ -2045,6 +2224,7 @@ void nvmtl_g2_runtime_capture_set_vertex_buffer(nvmtl_g2_runtime_capture *cap,
     s->size = size;
     s->offset = offset;
     s->stride = stride;
+    s->storage_class = NVMTL_G2_BUF_STORAGE_UNKNOWN;
     cap->vbuf_mask |= (1u << slot);
     if (va_a != 0ull && size != 0ull) {
         const uint64_t psz = (offset < size) ? (size - offset) : size;
@@ -2104,6 +2284,7 @@ void nvmtl_g2_runtime_capture_set_fragment_buffer(nvmtl_g2_runtime_capture *cap,
     s->native_buf = native_buf;
     s->size = size;
     s->offset = offset;
+    s->storage_class = NVMTL_G2_BUF_STORAGE_UNKNOWN;
     cap->fbuf_mask |= (1u << slot);
     if (va_a != 0ull && size != 0ull) {
         const uint64_t psz = (offset < size) ? (size - offset) : size;
@@ -2148,6 +2329,23 @@ void nvmtl_g2_runtime_capture_mark_managed_mirror(nvmtl_g2_runtime_capture *cap,
         if ((cap->vbuf_mask & (1u << slot)) == 0u) return;
         cap->vbufs[slot].is_managed = 1u;
         cap->vbufs[slot].managed_mirror = managed_mirror;
+    }
+}
+
+void nvmtl_g2_runtime_capture_mark_buffer_storage(nvmtl_g2_runtime_capture *cap,
+                                                  int is_fragment, uint32_t slot,
+                                                  uint32_t storage_class)
+{
+    if (!cap || cap->finalized) return;
+    if (storage_class > NVMTL_G2_BUF_STORAGE_PRIVATE) storage_class = NVMTL_G2_BUF_STORAGE_UNKNOWN;
+    if (is_fragment) {
+        if (slot >= NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS) return;
+        if ((cap->fbuf_mask & (1u << slot)) == 0u) return;
+        cap->fbufs[slot].storage_class = (uint8_t)storage_class;
+    } else {
+        if (slot >= NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) return;
+        if ((cap->vbuf_mask & (1u << slot)) == 0u) return;
+        cap->vbufs[slot].storage_class = (uint8_t)storage_class;
     }
 }
 

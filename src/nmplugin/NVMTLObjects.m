@@ -4232,6 +4232,13 @@ static void nvmtl_g2_capture_bind_buffer(NVMTLCommandBuffer *cb,
     else
         nvmtl_g2_runtime_capture_set_vertex_buffer(cap, slot, va_b, va_a, nb->_nativeBuf,
                                                    (uint64_t)nb->_b.size, off, stride);
+    /* Item 294: capture the real Metal storage class for the read-only binding diagnostic regardless of
+     * whether the Private/Managed mirror gates are off (diagnostic metadata only; no behavior change). */
+    const uint32_t storage_class = (nb->_storage == MTLStorageModePrivate) ? NVMTL_G2_BUF_STORAGE_PRIVATE
+                                 : (nb->_storage == MTLStorageModeManaged) ? NVMTL_G2_BUF_STORAGE_MANAGED
+                                 : (nb->_storage == MTLStorageModeShared) ? NVMTL_G2_BUF_STORAGE_SHARED
+                                 : NVMTL_G2_BUF_STORAGE_UNKNOWN;
+    nvmtl_g2_runtime_capture_mark_buffer_storage(cap, is_fragment, slot, storage_class);
     if (is_priv) nvmtl_g2_runtime_capture_mark_private_mirror(cap, is_fragment, slot, pm);
     if (is_managed) nvmtl_g2_runtime_capture_mark_managed_mirror(cap, is_fragment, slot, mm);
 }
@@ -5520,6 +5527,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     if (_g2Cap) {
         nvmtl_g2_runtime_capture_end(_g2Cap);
+        /* Item 294: capture-only bounded VS/PS buffer-binding diagnostic. Exact NVMTL_RENDER_G2_LOG=1 only
+         * (default OFF); reads already-captured metadata, never acquires native buffers or changes
+         * validation/commit behavior. */
+        (void)nvmtl_g2_runtime_capture_log_buffer_bindings(_g2Cap);
         if (_cb) {
             if (!_cb->_nativeRenderMP && !_cb->_nativeRenderG2) {
                 _cb->_nativeRenderG2 = _g2Cap;
