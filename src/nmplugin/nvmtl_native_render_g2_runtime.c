@@ -23,6 +23,49 @@
 #include "nvmtl_pm4_compute.h"
 #include "nvmtl_pm4_gfx11_render_ext.h"
 
+/* Wave 18C W18C-NM2 (Item 273): shared GFX11 SPI_BARYC_CNTL whitelist. Binds to W18C-NM1's authoritative
+ * header when present; the fallback keeps this translation unit standalone on origin/main. */
+#if defined(__has_include)
+#if __has_include("nvmtl_gfx11_spi_baryc.h")
+#include "nvmtl_gfx11_spi_baryc.h"
+#endif
+#endif
+#ifndef NVMTL_GFX11_SPI_BARYC_H
+#define NVMTL_GFX11_SPI_BARYC_SAMPLE          0x00020000u
+#define NVMTL_GFX11_SPI_BARYC_CENTER          0x00000000u
+#define NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK  0x00000F00u
+#define NVMTL_GFX11_SPI_BARYC_VALID_MASK      0x00030000u
+static inline __attribute__((unused)) int nvmtl_gfx11_spi_baryc_valid_1x_raw(uint32_t cntl) {
+    return (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE ||
+            cntl == NVMTL_GFX11_SPI_BARYC_CENTER) ? 1 : 0;
+}
+static inline int nvmtl_gfx11_spi_baryc_valid(uint32_t cntl, uint32_t spi_ps_input_ena) {
+    if ((cntl & ~NVMTL_GFX11_SPI_BARYC_VALID_MASK) != 0u) return 0;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE) return 1;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_CENTER)
+        return (spi_ps_input_ena & NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK) != 0u;
+    return 0;
+}
+#endif
+
+/* Wave 18C W18C-NM2 (Item 273): thread-local formatted invariant error buffer so compile/meta validation
+ * diagnostics carry the exact BARYC/ENA hex values and binding counts without clobbering the compile error. */
+static _Thread_local char g2_rt_tls_inv_err[320];
+
+static const char *g2_rt_inv_errf(const char *fmt, ...)
+{
+    if (!fmt) {
+        g2_rt_tls_inv_err[0] = '\0';
+        return g2_rt_tls_inv_err;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g2_rt_tls_inv_err, sizeof g2_rt_tls_inv_err, fmt, ap);
+    va_end(ap);
+    g2_rt_tls_inv_err[sizeof g2_rt_tls_inv_err - 1u] = '\0';
+    return g2_rt_tls_inv_err;
+}
+
 /* Wave 17 W17-NM2 (Item 269): 8 T# + 8 S# = 16 Set-0 slots x 32B = 512B must fit both the runtime
  * Set-0 staging slot and the GFX11 mixed descriptor-table contract; core and runtime caps stay in lockstep. */
 _Static_assert(NVMTL_G2_MAX_FRAG_TEXTURES == NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES,
@@ -504,8 +547,12 @@ int nvmtl_g2_runtime_validate_shader_invariants(uint32_t stage,
             if (err) *err = verr ? verr : "PS GFX11 invariant failed";
             return -1;
         }
-        if (sh->spi_baryc_cntl != NVMTL_G2_RUNTIME_SPI_BARYC_CNTL) {
-            if (err) *err = "PS SPI_BARYC_CNTL must be 0x00020000";
+        if (!nvmtl_gfx11_spi_baryc_valid(sh->spi_baryc_cntl, sh->spi_ps_input_ena)) {
+            if (err) *err = g2_rt_inv_errf(
+                "PS SPI_BARYC_CNTL=0x%08x SPI_PS_INPUT_ENA=0x%08x invalid (allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA; "
+                "n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+                sh->spi_baryc_cntl, sh->spi_ps_input_ena, sh->n_textures, sh->n_samplers,
+                sh->n_buffers, sh->num_inputs, sh->user_sgprs);
             return -1;
         }
         if ((sh->spi_ps_in_control & 0x8000u) == 0u) {
@@ -676,15 +723,20 @@ static int g2_rt_validate_compiled_air(uint32_t stage, nvmtl_g1_runtime_compiled
     if (ok && stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
         /* VS textures remain unsupported; PS supports up to 8 2D textures + 8 samplers (Wave 17 W17-NM2). */
         if (out->has_textures || out->n_textures != 0u || out->n_samplers != 0u) {
-            g2_rt_set_compile_err("VS textures/samplers unsupported");
+            g2_rt_set_compile_err("VS textures/samplers unsupported (n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+                                  out->n_textures, out->n_samplers, out->n_buffers,
+                                  out->num_inputs, out->user_sgprs);
             ok = 0;
         } else if (out->vs_param_exports > 0u && (out->user_sgprs < 2u * out->n_buffers + 4u ||
                                                   (out->n_buffers == 0u && out->num_inputs == 0u))) {
-            g2_rt_set_compile_err("VS attr-ring SGPR budget invalid (user_sgprs=%u n_buf=%u inputs=%u)",
-                                  out->user_sgprs, out->n_buffers, out->num_inputs);
+            g2_rt_set_compile_err("VS attr-ring SGPR budget invalid (user_sgprs=%u n_buf=%u n_inputs=%u n_tex=%u n_samp=%u)",
+                                  out->user_sgprs, out->n_buffers, out->num_inputs,
+                                  out->n_textures, out->n_samplers);
             ok = 0;
         } else if (out->n_buffers > 0u && out->user_sgprs < 2u * out->n_buffers) {
-            g2_rt_set_compile_err("VS user_sgprs=%u < 2*n_buffers=%u", out->user_sgprs, 2u * out->n_buffers);
+            g2_rt_set_compile_err("VS user_sgprs=%u < 2*n_buffers=%u (n_tex=%u n_samp=%u n_inputs=%u)",
+                                  out->user_sgprs, 2u * out->n_buffers, out->n_textures,
+                                  out->n_samplers, out->num_inputs);
             ok = 0;
         }
     } else if (ok) {
@@ -693,26 +745,35 @@ static int g2_rt_validate_compiled_air(uint32_t stage, nvmtl_g1_runtime_compiled
                 out->n_samplers > NVMTL_G2_MAX_FRAG_SAMPLERS ||
                 out->n_textures + out->n_samplers > NVMTL_G2_RUNTIME_MAX_FRAG_SLOTS ||
                 out->user_sgprs < 2u * out->n_buffers + 2u) {
-                g2_rt_set_compile_err("PS texture binding unsupported (n_tex=%u n_samp=%u n_buf=%u user_sgprs=%u)",
-                                      out->n_textures, out->n_samplers, out->n_buffers, out->user_sgprs);
+                g2_rt_set_compile_err("PS texture binding unsupported (n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+                                      out->n_textures, out->n_samplers, out->n_buffers,
+                                      out->num_inputs, out->user_sgprs);
                 ok = 0;
             }
         } else if (out->n_textures != 0u || out->n_samplers != 0u) {
-            g2_rt_set_compile_err("PS declares textures/samplers without has_textures");
+            g2_rt_set_compile_err("PS declares textures/samplers without has_textures (n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+                                  out->n_textures, out->n_samplers, out->n_buffers,
+                                  out->num_inputs, out->user_sgprs);
             ok = 0;
         }
-        if (ok && out->spi_baryc_cntl != NVMTL_G2_RUNTIME_SPI_BARYC_CNTL) {
-            g2_rt_set_compile_err("PS SPI_BARYC_CNTL=0x%08x != 0x%08x",
-                                  out->spi_baryc_cntl, NVMTL_G2_RUNTIME_SPI_BARYC_CNTL);
+        if (ok && !nvmtl_gfx11_spi_baryc_valid(out->spi_baryc_cntl, out->spi_ps_input_ena)) {
+            g2_rt_set_compile_err("PS SPI_BARYC_CNTL=0x%08x SPI_PS_INPUT_ENA=0x%08x invalid (allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA; "
+                                  "n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+                                  out->spi_baryc_cntl, out->spi_ps_input_ena, out->n_textures,
+                                  out->n_samplers, out->n_buffers, out->num_inputs, out->user_sgprs);
             ok = 0;
         }
         if (ok && out->n_buffers > 0u && out->user_sgprs < 2u * out->n_buffers) {
-            g2_rt_set_compile_err("PS user_sgprs=%u < 2*n_buffers=%u", out->user_sgprs, 2u * out->n_buffers);
+            g2_rt_set_compile_err("PS user_sgprs=%u < 2*n_buffers=%u (n_tex=%u n_samp=%u n_inputs=%u)",
+                                  out->user_sgprs, 2u * out->n_buffers, out->n_textures,
+                                  out->n_samplers, out->num_inputs);
             ok = 0;
         }
         if (ok && out->spi_ps_input_cntl_count > NVMTL_G2_MAX_PS_INPUT_CNTL) {
-            g2_rt_set_compile_err("PS spi_ps_input_cntl_count=%u exceeds %u",
-                                  out->spi_ps_input_cntl_count, NVMTL_G2_MAX_PS_INPUT_CNTL);
+            g2_rt_set_compile_err("PS spi_ps_input_cntl_count=%u exceeds %u (n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+                                  out->spi_ps_input_cntl_count, NVMTL_G2_MAX_PS_INPUT_CNTL,
+                                  out->n_textures, out->n_samplers, out->n_buffers,
+                                  out->num_inputs, out->user_sgprs);
             ok = 0;
         }
     }
@@ -723,7 +784,9 @@ static int g2_rt_validate_compiled_air(uint32_t stage, nvmtl_g1_runtime_compiled
                                ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->num_inputs > 0u) ? 2u : 0u) +
                                ((stage == NULLARC_AIR_NIR_STAGE_VERTEX && out->has_base_instance_slot) ? 2u : 0u);
     if (ok && out->user_sgprs != want_user) {
-        g2_rt_set_compile_err("G2 direct-layout user_sgprs mismatch (got %u want %u)", out->user_sgprs, want_user);
+        g2_rt_set_compile_err("G2 direct-layout user_sgprs mismatch (got %u want %u; n_tex=%u n_samp=%u n_buf=%u n_inputs=%u)",
+                              out->user_sgprs, want_user, out->n_textures, out->n_samplers,
+                              out->n_buffers, out->num_inputs);
         ok = 0;
     }
     /* Wave 15B (Item 264): validate the parsed AIR binding map against the G2 slot limits and uniqueness contract. */
@@ -990,6 +1053,8 @@ struct nvmtl_g2_runtime_capture {
     uint32_t tex_shape_array;
     uint32_t tex_shape_samples;
     uint32_t tex_shape_format;
+    /* Wave 18C W18C-NM2 (Item 273): bounded per-slot rejected-texture diagnostic log counter. */
+    uint32_t tex_shape_logged;
     int      buf_oob_valid;
     uint32_t buf_oob_slot;
     uint32_t buf_oob_stage;   /* 0 = vertex, 1 = fragment */
@@ -1129,6 +1194,29 @@ static void g2_rt_capture_latch(nvmtl_g2_runtime_capture *cap, uint64_t mask, ui
     char line[640];
     (void)snprintf(line, sizeof line, "nvmtl-g2: capture latch mask=0x%llx %s",
                    (unsigned long long)cap->ineligible_mask, sub);
+    line[sizeof line - 1u] = '\0';
+    g2_rt_emit_log_line(line);
+}
+
+/* Wave 18C W18C-NM2 (Item 273): bounded per-slot rejected-texture shape log under NVMTL_RENDER_G2_LOG=1.
+ * The structured first-shape latch in the capture struct stays intact; this only makes sure later rejected
+ * slots in the same capture are not silently swallowed (bounded to 8 lines per capture). */
+#define G2_RT_TEX_SHAPE_LOG_MAX 8u
+static void g2_rt_log_rejected_tex_shape(nvmtl_g2_runtime_capture *cap,
+                                         uint32_t slot,
+                                         uint32_t mtl_tex_type,
+                                         uint32_t mip_levels,
+                                         uint32_t array_length,
+                                         uint32_t sample_count,
+                                         uint32_t mtl_pixel_format)
+{
+    if (!cap || !nvmtl_g2_runtime_log_enabled()) return;
+    if (cap->tex_shape_logged >= G2_RT_TEX_SHAPE_LOG_MAX) return;
+    cap->tex_shape_logged++;
+    char line[320];
+    (void)snprintf(line, sizeof line,
+                   "nvmtl-g2: rejected texture slot=%u type=%u mips=%u array=%u samples=%u format=%u",
+                   slot, mtl_tex_type, mip_levels, array_length, sample_count, mtl_pixel_format);
     line[sizeof line - 1u] = '\0';
     g2_rt_emit_log_line(line);
 }
@@ -1851,6 +1939,8 @@ void nvmtl_g2_runtime_capture_set_frag_texture_ex(nvmtl_g2_runtime_capture *cap,
     if (slot >= NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES) {
         if (surf) {
             cap->frag_tex_oob = 1;
+            g2_rt_log_rejected_tex_shape(cap, slot, (uint32_t)surf->tex_type, surf->mip_count,
+                                         surf->array_length, surf->sample_count, (uint32_t)surf->format);
             if (!cap->tex_shape_valid) {
                 /* Wave 18B (Item 272): best-effort shape detail for an out-of-range texture slot. */
                 cap->tex_shape_valid = 1;
@@ -2041,6 +2131,8 @@ void nvmtl_g2_runtime_capture_note_texture_shape(nvmtl_g2_runtime_capture *cap,
                                                  uint32_t mtl_pixel_format)
 {
     if (!cap || cap->finalized) return;
+    g2_rt_log_rejected_tex_shape(cap, slot, mtl_tex_type, mip_levels, array_length,
+                                 sample_count, mtl_pixel_format);
     if (cap->tex_shape_valid) return; /* bounded: keep the first offending shape */
     cap->tex_shape_valid = 1;
     cap->tex_shape_slot = slot;
@@ -3073,43 +3165,66 @@ static int g2_rt_validate_shader_meta(const nvmtl_g2_pass_desc_t *pass,
             pass->n_frag_textures != ps->n_textures ||
             pass->n_frag_samplers > ps->n_samplers ||
             ps->user_sgprs < 2u * ps->n_buffers + 2u) {
-            if (err) *err = "G2 textured PS requires bound textures == compiled textures, <= samplers, and Set-0 user SGPRs";
+            if (err) *err = g2_rt_inv_errf(
+                "G2 textured PS requires bound textures == compiled textures, <= samplers, and Set-0 user SGPRs "
+                "(n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u bound_tex=%u bound_samp=%u)",
+                ps->n_textures, ps->n_samplers, ps->n_buffers, ps->num_inputs, ps->user_sgprs,
+                pass->n_frag_textures, pass->n_frag_samplers);
             return -1;
         }
         if (!g2_rt_va_aligned(pass->set0_table_va, 64u) ||
             (uint32_t)(pass->set0_table_va >> 32) != NVMTL_PM4_DESC_PTR_HIGH) {
-            if (err) *err = "G2 textured PS requires a valid 64B-aligned Set-0 table BDA";
+            if (err) *err = g2_rt_inv_errf(
+                "G2 textured PS requires a valid 64B-aligned Set-0 table BDA (n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+                ps->n_textures, ps->n_samplers, ps->n_buffers, ps->num_inputs, ps->user_sgprs);
             return -1;
         }
     } else if (ps->n_textures != 0u || ps->n_samplers != 0u) {
-        if (err) *err = "G2 PS binds textures/samplers without has_textures";
+        if (err) *err = g2_rt_inv_errf(
+            "G2 PS binds textures/samplers without has_textures (n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+            ps->n_textures, ps->n_samplers, ps->n_buffers, ps->num_inputs, ps->user_sgprs);
         return -1;
     }
     if ((ps->has_textures != 0u) != (d->ps_uses_textures != 0u)) {
-        if (err) *err = "G2 per-draw PS texture flag disagrees with compiled metadata";
+        if (err) *err = g2_rt_inv_errf(
+            "G2 per-draw PS texture flag disagrees with compiled metadata (n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+            ps->n_textures, ps->n_samplers, ps->n_buffers, ps->num_inputs, ps->user_sgprs);
         return -1;
     }
     if (vs->n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS || ps->n_buffers > NVMTL_G2_MAX_BUFFER_SLOTS ||
         vs->user_sgprs == 1u || ps->user_sgprs == 1u) {
-        if (err) *err = "G2 supports at most 8 buffer BDAs and never exactly 1 user SGPR";
+        if (err) *err = g2_rt_inv_errf(
+            "G2 supports at most 8 buffer BDAs and never exactly 1 user SGPR (ps: n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+            ps->n_textures, ps->n_samplers, ps->n_buffers, ps->num_inputs, ps->user_sgprs);
         return -1;
     }
     if (vs->n_scalars != 0u || ps->n_scalars != 0u ||
         vs->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || ps->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT) {
-        if (err) *err = "G2 requires direct argument layout with zero scalar arguments";
+        if (err) *err = g2_rt_inv_errf(
+            "G2 requires direct argument layout with zero scalar arguments (ps: n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+            ps->n_textures, ps->n_samplers, ps->n_buffers, ps->num_inputs, ps->user_sgprs);
         return -1;
     }
     if (vs->vs_param_exports > 0u && (vs->user_sgprs < 2u * vs->n_buffers + 4u ||
                                       (vs->n_buffers == 0u && vs->num_inputs == 0u))) {
-        if (err) *err = "VS attr-ring export requires buffer BDAs + 4 attr-ring user SGPRs";
+        if (err) *err = g2_rt_inv_errf(
+            "VS attr-ring export requires buffer BDAs + 4 attr-ring user SGPRs (vs: n_buf=%u n_inputs=%u user_sgprs=%u; ps: n_tex=%u n_samp=%u)",
+            vs->n_buffers, vs->num_inputs, vs->user_sgprs, ps->n_textures, ps->n_samplers);
         return -1;
     }
-    if (ps->spi_baryc_cntl != NVMTL_G2_RUNTIME_SPI_BARYC_CNTL) {
-        if (err) *err = "PS SPI_BARYC_CNTL must be 0x00020000";
+    if (!nvmtl_gfx11_spi_baryc_valid(ps->spi_baryc_cntl, ps->spi_ps_input_ena)) {
+        if (err) *err = g2_rt_inv_errf(
+            "PS SPI_BARYC_CNTL=0x%08x SPI_PS_INPUT_ENA=0x%08x invalid (allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA; "
+            "n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+            ps->spi_baryc_cntl, ps->spi_ps_input_ena, ps->n_textures, ps->n_samplers,
+            ps->n_buffers, ps->num_inputs, ps->user_sgprs);
         return -1;
     }
     if (vs->wave_size != 32u || ps->wave_size != 32u) {
-        if (err) *err = "G2 requires Wave32 VS/PS";
+        if (err) *err = g2_rt_inv_errf(
+            "G2 requires Wave32 VS/PS (vs=%u ps=%u; n_tex=%u n_samp=%u n_buf=%u n_inputs=%u user_sgprs=%u)",
+            vs->wave_size, ps->wave_size, ps->n_textures, ps->n_samplers, ps->n_buffers,
+            ps->num_inputs, ps->user_sgprs);
         return -1;
     }
     const uint32_t vs_pos_fmt = vs->spi_shader_pos_format;
@@ -4802,6 +4917,8 @@ static int g2_rt_build_set0_table(const nvmtl_g1_runtime_compiled_shader *psc,
                     td.depth_surface.sw_mode = NVMTL_G1_EXEC_DEPTH_SW_64KB_Z_X; /* 24 */
                     td.depth_surface.pipe_bank_xor = 0u;
                     td.depth_surface.db_iterate_256 = 1u;
+                    td.mip_level = ts->mip_level;
+                    td.slice = ts->slice;
                     tst = nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(&td, t_desc);
                 } else if (!stride_ok ||
                     (ts->tiling != NVMTL_G1_TILING_LINEAR_IOSURFACE &&
@@ -4821,6 +4938,10 @@ static int g2_rt_build_set0_table(const nvmtl_g1_runtime_compiled_shader *psc,
                     ex.tex_type = (uint32_t)ts->tex_type;
                     ex.format = (nvmtl_gfx11_tex_format)ov;
                     ex.tiling = (uint32_t)ts->tiling;
+                    /* Wave 18C W18C-NM2 (Item 273): defense-in-depth — views with a nonzero slice/mip
+                     * level must fail closed inside the T# encoder, never silently sample slice 0/mip 0. */
+                    ex.mip_level = ts->mip_level;
+                    ex.slice = ts->slice;
                     tst = nvmtl_g1_exec_encode_tex_desc_ex(&ex, t_desc);
                 }
             } else {
@@ -4828,8 +4949,18 @@ static int g2_rt_build_set0_table(const nvmtl_g1_runtime_compiled_shader *psc,
                                 : NVMTL_G1_EXEC_ERR_TEX_DESC;
             }
             if (tst != NVMTL_G1_EXEC_OK) {
+                static _Thread_local char g2_rt_tls_t_desc_err[512];
+                (void)snprintf(g2_rt_tls_t_desc_err, sizeof g2_rt_tls_t_desc_err,
+                               "fragment texture T# encode rejected slot=%u ov_fmt=%u tiling=%u %ux%u pitch=%u "
+                               "array=%u alloc=%llu vmid_b=%d stride_ok=%d tex_type=%u slice=%u mip=%u",
+                               mi, ov, (uint32_t)ts->tiling, ts->width, ts->height,
+                               ts->row_pitch_bytes, ts->array_length,
+                               (unsigned long long)ts->alloc_bytes,
+                               ts->vmid_b_va != 0ull ? 1 : 0, stride_ok,
+                               (uint32_t)ts->tex_type, ts->slice, ts->mip_level);
+                g2_rt_tls_t_desc_err[sizeof g2_rt_tls_t_desc_err - 1u] = '\0';
                 *fail_mask_out = NVMTL_G2_FB_UNSUPPORTED_TEXTURE;
-                *fail_msg_out = "fragment texture T# encode rejected (unsupported format/tiling/mip/array/VMID-B VA)";
+                *fail_msg_out = g2_rt_tls_t_desc_err;
                 return -1;
             }
             memcpy(table_cpu + off, t_desc, 32u);

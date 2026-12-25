@@ -16,6 +16,31 @@
 #include <math.h>
 #include <string.h>
 
+/* Wave 18C W18C-NM2 (Item 273): shared GFX11 SPI_BARYC_CNTL whitelist. Binds to W18C-NM1's authoritative
+ * header when present; the fallback keeps this translation unit standalone on origin/main. */
+#if defined(__has_include)
+#if __has_include("nvmtl_gfx11_spi_baryc.h")
+#include "nvmtl_gfx11_spi_baryc.h"
+#endif
+#endif
+#ifndef NVMTL_GFX11_SPI_BARYC_H
+#define NVMTL_GFX11_SPI_BARYC_SAMPLE          0x00020000u
+#define NVMTL_GFX11_SPI_BARYC_CENTER          0x00000000u
+#define NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK  0x00000F00u
+#define NVMTL_GFX11_SPI_BARYC_VALID_MASK      0x00030000u
+static inline int nvmtl_gfx11_spi_baryc_valid_1x_raw(uint32_t cntl) {
+    return (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE ||
+            cntl == NVMTL_GFX11_SPI_BARYC_CENTER) ? 1 : 0;
+}
+static inline __attribute__((unused)) int nvmtl_gfx11_spi_baryc_valid(uint32_t cntl, uint32_t spi_ps_input_ena) {
+    if ((cntl & ~NVMTL_GFX11_SPI_BARYC_VALID_MASK) != 0u) return 0;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE) return 1;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_CENTER)
+        return (spi_ps_input_ena & NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK) != 0u;
+    return 0;
+}
+#endif
+
 /* ---- Internal Low-Level Helpers ---------------------------------------------------------------------------------- */
 
 static uint32_t g2_f32_to_u32(float f)
@@ -2667,6 +2692,12 @@ nvmtl_g2_status_t nvmtl_g2_validate_ib_ex(const uint32_t *ib, size_t ndw,
                     info->saw_spi_ps_input = 1;
                     info->last_ps_input_addr = v;
                 } else if (r == NVMTL_R_0286E0_SPI_BARYC_CNTL) {
+                    /* Wave 18C W18C-NM2 (Item 273): GFX11 1x whitelist {CENTER 0x00000000, SAMPLE 0x00020000}.
+                     * CENTER is hardware-safe on 1x (sample location == pixel centre); every other bit is
+                     * rejected fail-closed. The POS_FLOAT_ENA pairing rule is enforced at AIR compile/meta. */
+                    if (!nvmtl_gfx11_spi_baryc_valid_1x_raw(v))
+                        return g2_fail_val(info, (uint32_t)pos,
+                                           "SPI_BARYC_CNTL not in {0x00000000, 0x00020000} (GFX11 1x invariant)");
                     info->saw_spi_baryc_cntl = 1;
                     info->spi_baryc_cntl_val = v;
                 } else if (r == NVMTL_R_028814_PA_SU_SC_MODE_CNTL) {
@@ -3143,7 +3174,8 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
     uint32_t fence_count = 0u;
     size_t fence_off = 0u;
     /* Wave 18B W18B-NM1 (Item 272): GFX11 sample-location invariant at every draw (including G0
-     * color-clear prefix draws): effective SPI_BARYC_CNTL must be 0x00020000. */
+     * color-clear prefix draws). Wave 18C W18C-NM2 (Item 273): accept the two-value 1x whitelist
+     * {0x00000000 (CENTER), 0x00020000 (SAMPLE)}; the cold-state preamble still resets to 0x00020000. */
     int saw_baryc_write = 0;
     uint32_t cur_baryc_cntl = 0u;
 
@@ -3178,8 +3210,8 @@ nvmtl_g2_status_t nvmtl_g2_validate_multipass_ib(const uint32_t *ib, size_t ndw,
                 return g2_mp_fail_val(info, "draw before first PKT3_CONTEXT_CONTROL pass preamble");
             if (fence_count > 0u)
                 return g2_mp_fail_val(info, "draw emitted after the final 64-bit EOP fence RELEASE_MEM");
-            if (!saw_baryc_write || cur_baryc_cntl != 0x00020000u)
-                return g2_mp_fail_val(info, "SPI_BARYC_CNTL != 0x00020000 (GFX11 sample invariant)");
+            if (!saw_baryc_write || !nvmtl_gfx11_spi_baryc_valid_1x_raw(cur_baryc_cntl))
+                return g2_mp_fail_val(info, "SPI_BARYC_CNTL not in {0x00000000, 0x00020000} (GFX11 1x invariant)");
             saw_draw = 1;
             last_draw_off = pos;
             info->draw_count++;

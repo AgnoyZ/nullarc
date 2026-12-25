@@ -1921,23 +1921,69 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
     void *nb = (nbRoot->_backBuf && nbRoot->_backBuf->_nativeBuf) ? nbRoot->_backBuf->_nativeBuf : NULL;
     if (nb) nvmtl_vk_native_buf_before_radv(nb);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
-    nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
-    if (!vol && (region.size.depth > 1 || region.origin.z)) {
+    nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7;
+    /* Wave 18C W18C-NM2 (Item 273): 2DArray multi-slice CPU upload. A 2DArray (MTLTextureType2DArray,
+     * mtl_type == 3) region with depth > 1 uploads every slice slice..slice+depth-1 (bounded by
+     * arrayLength) using bytesPerImage (defaulting to bytesPerRow * height per Metal spec), mirroring the
+     * exact same slices into the linear _g2NativeBuf plane. Non-3D/non-2DArray depth/z remains refused. */
+    const BOOL arr2d = im->mtl_type == 3;
+    NSUInteger nz = 1;
+    if (vol) nz = region.size.depth ? region.size.depth : 1;
+    else if (arr2d && region.size.depth > 1) nz = region.size.depth;
+    else if (region.size.depth > 1 || region.origin.z) {
         nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z);
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
         return;
     }
-    NSUInteger per = img ? img : row * region.size.height; int rc = 0;
-    for (NSUInteger zi = 0; zi < nz && !rc; zi++)
-        rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
-                                                     (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
+    NSUInteger start = 0;
+    if (vol) start = region.origin.z;
+    else if (arr2d) start = slice + region.origin.z;
+    if (arr2d) {
+        const NSUInteger arr_len = (NSUInteger)[self arrayLength];
+        if (nz == 0 || start > arr_len || nz > arr_len - start) {
+            nvlog("replaceRegion:slice: array slice range %lu+%lu exceeds arrayLength %lu — REFUSED",
+                  (unsigned long)start, (unsigned long)nz, (unsigned long)arr_len);
+            if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+            return;
+        }
+    }
+    NSUInteger per = img;
+    if (!per) {
+        if (__builtin_mul_overflow(row, region.size.height, &per)) {
+            nvlog("replaceRegion:slice: bytesPerImage overflow — REFUSED");
+            if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+            return;
+        }
+    }
+    if (nz > 1 && per > NSUIntegerMax / nz) {
+        nvlog("replaceRegion:slice: bytesPerImage * depth overflow — REFUSED");
+        if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
+        return;
+    }
+    int rc = 0;
+    for (NSUInteger zi = 0; zi < nz && !rc; zi++) {
+        const uint32_t layer = (uint32_t)(vol ? region.origin.z + zi
+                                              : (arr2d ? start + zi + _baseSlice : slice + _baseSlice));
+        rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row,
+                                                     (uint32_t)region.origin.x, (uint32_t)region.origin.y,
+                                                     (uint32_t)region.size.width, (uint32_t)region.size.height,
+                                                     (uint32_t)level + _baseLevel, layer);
+    }
     if (rc) {
         nvlog("replaceRegion:slice: upload FAILED");
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 0);
     } else {
         [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level);
         if (nb) nvmtl_vk_native_buf_after_radv(nb, 1);
-        else if (bytes && !vol) (void)nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, (uint32_t)slice + _baseSlice, region, bytes, row);
+        else if (bytes && !vol) {
+            for (NSUInteger zi = 0; zi < nz; zi++) {
+                const MTLRegion slice_region = MTLRegionMake2D(region.origin.x, region.origin.y,
+                                                               region.size.width, region.size.height);
+                const uint32_t dst_slice = (uint32_t)((arr2d ? start + zi : slice) + _baseSlice);
+                (void)nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, dst_slice,
+                                                        slice_region, (const uint8_t *)bytes + zi * per, row);
+            }
+        }
     }
 }
 // A view of a texture buffer is another texel-buffer view of the same bytes. Apple's GL asks for one whenever a buffer
@@ -3229,6 +3275,16 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
                 airFcSpecs = [NSData dataWithBytes:specs length:(size_t)nspecs * sizeof(nullarc_air_nir_fc_spec_t)];
                 airFcSpecStr = [NSString stringWithUTF8String:fcStr];
                 airFcHash = [NSData dataWithBytes:fcDigest length:sizeof fcDigest];
+                /* Wave 18C W18C-NM2 (Item 273): _airFcHash is otherwise unconsumed (the loader recomputes the
+                 * authoritative airc_spec_digest); surface its 8-byte prefix under NVMTL_RENDER_G2_LOG=1. */
+                if (airFcHash && nvmtl_g2_runtime_log_enabled()) {
+                    const uint8_t *hb = (const uint8_t *)airFcHash.bytes;
+                    char fline[160];
+                    (void)snprintf(fline, sizeof fline,
+                                   "nvmtl-g2: FC specs hash=%02x%02x%02x%02x%02x%02x%02x%02x n=%zu",
+                                   hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7], n);
+                    nvmtl_g2_runtime_log_line(fline);
+                }
             } else {
                 nvlog("newFunctionWithName:constantValues: \"%s\" Wave 10 AIR FC encode fallback to SPIR-V: %s",
                       name.UTF8String, fcErr[0] ? fcErr : "unsupported");
@@ -5048,6 +5104,35 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     if (_g2Cap) {
         NVMTLTexture *fRoot = (nt && nt->_parent) ? nt->_parent : nt;
+        /* Wave 18C W18C-NM2 (Item 273): texture-view fail-closed guard. The G2 T# encoder can only
+         * describe the root slice 0 / mip 0 / root pixel format / root texture type. A view that selects
+         * a nonzero base slice or mip level, or changes pixel format/texture type, would silently sample
+         * the wrong subresource/format natively, so it is rejected (capture latched UNSUPPORTED_TEXTURE
+         * and the view is NOT admitted into _g2Cap). A same-layout identity view (baseSlice==0,
+         * baseLevel==0, view fmt/type == root fmt/type) remains safe. */
+        const uint32_t view_base_slice = nt ? nt->_baseSlice : 0u;
+        const uint32_t view_base_level = nt ? nt->_baseLevel : 0u;
+        const uint32_t view_fmt = (uint32_t)[nt pixelFormat];
+        const uint32_t root_fmt = (uint32_t)[fRoot pixelFormat];
+        const uint32_t view_type = (uint32_t)[nt textureType];
+        const uint32_t root_type = (uint32_t)[fRoot textureType];
+        const int view_rejected = (view_base_slice != 0u || view_base_level != 0u ||
+                                   view_fmt != root_fmt || view_type != root_type);
+        if (view_rejected) {
+            nvmtl_g2_runtime_capture_note_texture_shape(_g2Cap, (uint32_t)i, view_type,
+                                                        (uint32_t)[nt mipmapLevelCount],
+                                                        (uint32_t)[nt arrayLength],
+                                                        (uint32_t)[nt sampleCount], view_fmt);
+            nvmtl_g2_runtime_capture_note_ineligible(_g2Cap, NVMTL_G2_FB_UNSUPPORTED_TEXTURE);
+            if (nvmtl_g2_runtime_log_enabled()) {
+                char vline[256];
+                (void)snprintf(vline, sizeof vline,
+                               "nvmtl-g2: texture view rejected slot=%u baseSlice=%u baseLevel=%u viewFmt=%u rootFmt=%u viewType=%u rootType=%u",
+                               (unsigned)i, view_base_slice, view_base_level, view_fmt, root_fmt,
+                               view_type, root_type);
+                nvmtl_g2_runtime_log_line(vline);
+            }
+        } else {
         if (fRoot && fRoot->_surf && fRoot->_hostOn) {
             fRoot->_ssWantShare = YES;
             nvmtl_surface_ensure_shared(fRoot);
@@ -5093,6 +5178,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                                                     fRoot->_g2NativeSize);
             /* Wave 17 W17-NM1: a sampled plane is never overwrite-recoverable. */
             nvmtl_cb_g2_plane_note(_cb, fRoot->_g2NativeBuf, NVMTL_G2_PLANE_F_UNSAFE);
+        }
         }
     }
 }

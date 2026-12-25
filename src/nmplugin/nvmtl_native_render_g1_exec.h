@@ -433,6 +433,10 @@ typedef struct {
     uint32_t               tex_type;       /* nvmtl_g1_tex_type value */
     nvmtl_gfx11_tex_format format;         /* explicit GFX11 sampled/depth image format */
     uint32_t               tiling;         /* nvmtl_g1_surface_tiling; linear only (0 = LINEAR_IOSURFACE default) */
+    /* Wave 18C W18C-NM2 (Item 273): texture-view base offsets. The T# encoder can only describe the
+     * root slice 0 / mip 0; any nonzero offset fails closed (NVMTL_G1_EXEC_ERR_TEX_DESC). */
+    uint32_t               mip_level;      /* must be 0 */
+    uint32_t               slice;          /* must be 0 */
 } nvmtl_g1_exec_tex_desc_ex;
 
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc_ex(const nvmtl_g1_exec_tex_desc_ex *t, uint32_t out_t[8]);
@@ -470,6 +474,8 @@ typedef struct {
     uint32_t                        tex_type;       /* must be NVMTL_G1_TEX_2D */
     nvmtl_gfx11_tex_format          format;         /* D32_FLOAT or D16_UNORM only */
     nvmtl_g1_exec_depth_surface_meta depth_surface; /* producer DB surface metadata (24 / 0 / 1) */
+    uint32_t                        mip_level;      /* must be 0 (Wave 18C W18C-NM2 view guard) */
+    uint32_t                        slice;          /* must be 0 (Wave 18C W18C-NM2 view guard) */
 } nvmtl_g1_exec_tiled_depth_tex_desc_ex;
 
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(
