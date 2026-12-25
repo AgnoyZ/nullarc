@@ -151,10 +151,15 @@ static int air_ll_mentions_function_constants(const char *ll)
            strstr(ll, "MTL_FC_INIT") != NULL;
 }
 
-/* Wave 18B (Item 272): return 1 only for function-constant type names modeled by the runtime FC ABI:
- * scalar/vector bool/boolean/char/uchar/short/ushort/int/uint/half/float (1..4 components) and scalar
- * long/ulong. double, struct, array and matrix function constants are unsupported and must fail closed
- * before dlopen (never silently mis-encoded or truncated). */
+/* Wave 18B (Item 272) / Wave 18C (Item 273): return 1 only for function-constant type names modeled by the
+ * runtime FC ABI: scalar/vector bool/boolean/char/uchar/short/ushort/int/uint/half/float (1..4 components) and
+ * scalar long/ulong. double, struct, array and matrix function constants are unsupported and must fail closed
+ * before dlopen (never silently mis-encoded or truncated).
+ * Wave 18C spelling audit: the untouched live dylib's fc_type_layout() splits the base name at the first
+ * digit, so `int8`/`uint8`/`int16`/`uint16` parse as `int`/`uint` with 8/16 components (32-bit elements) and
+ * `int32`/`uint32`/`int64`/`uint64` exceed its 16-component cap. None of those spellings are width-matched to
+ * their MTLDataType widths, so they stay strictly fail-closed here (as do long2..4, bfloat, double, struct,
+ * array, matrix and unknown spellings). */
 static int air_fc_type_name_supported(const char *tn, size_t tn_len)
 {
     if (!tn || tn_len == 0u)
@@ -398,6 +403,32 @@ static int air_ll_mentions_unsupported_runtime_feature(const char *ll)
            strstr(ll, "MTL_VISIBLE_FN_REF") != NULL;
 }
 
+/* Wave 18C (Item 273): metadata-aware live-argument texture scan. The raw strstr guards above cannot tell a
+ * live texture argument from an unused one (Apple emits !"air.arg_unused" texture/sampler parameters that have
+ * no binding slot) or from dead helper/type names. This scan mirrors the entry-point argument walk already
+ * parsed by air_parse_bindings()/nvmtl_air_nir_parse_graphics_bindings(): it skips every argument carrying
+ * !"air.arg_unused" and matches only live air.texture arguments by their !"air.arg_type_name". When the
+ * entry-point metadata is missing/malformed/unparseable it returns -1 so the caller fails closed on the raw
+ * strstr result (never silently bypass malformed IR). */
+#define NVMTL_AIR_LIVE_SCAN_3D_CUBE   1
+#define NVMTL_AIR_LIVE_SCAN_2D_ARRAY  2
+#define NVMTL_AIR_LIVE_SCAN_DEPTH2D   3
+
+typedef struct {
+    int  mode;
+    int  arg_index;
+    char arg_name[64];
+    char type_name[128];
+} air_live_arg_match;
+
+/* Returns 1 when metadata parsed and a live matching air.texture argument was found (fills *out), 0 when the
+ * metadata parsed cleanly and no live matching argument exists, -1 when the entry metadata is missing or
+ * malformed (caller must fail closed on the raw strstr pre-filter). */
+static int air_scan_live_texture_args(const char *ll, const char *stage_key, int mode,
+                                      air_live_arg_match *out);
+static void air_format_live_tex_reject(char *buf, size_t buflen, const char *base, int scan,
+                                       const air_live_arg_match *m);
+
 const char *nvmtl_air_nir_status_name(int status)
 {
     switch (status) {
@@ -463,13 +494,23 @@ int nvmtl_air_nir_phase15_enabled(void)
     return nvmtl_air_nir_phase15_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15));
 }
 
-/* Wave 18A-2 (Item 270) graduation audit: FC stays exact-"1" opt-in until W18A-4 proves fc_shader 4096/4096 on
- * the 780M. Flipping default-ON later is localized here (treat unset granular_env as 1) plus
- * NVMTLObjects.m's stage3_fc_optin; granular "0" must keep overriding NVMTL_AIR_COMPILER_PHASE15=1 as it does
- * today (phase15_opt_selected checks granular_env first). */
+/* Wave 18C (Item 273) FC graduation: NVMTL_AIR_COMPILER_FC is DEFAULT-ON for AIR-NIR opt-in processes.
+ *   - exact "0"  -> 0 (strict kill-switch; still overrides NVMTL_AIR_COMPILER_PHASE15=1)
+ *   - exact "1"  -> 1
+ *   - unset/empty -> 1 (graduated default)
+ *   - any other non-empty value -> fall back to PHASE15 exact "1" (so a typo like "true" alone stays OFF).
+ * NVMTL_AIR_COMPILER_GFX_TEX_EXT remains exact-"1" default-OFF. The G1 mirror delegates here. */
 int nvmtl_air_nir_fc_selected(const char *phase15_env, const char *fc_env)
 {
-    return phase15_opt_selected(phase15_env, fc_env);
+    if (fc_env) {
+        if (fc_env[0] == '0' && fc_env[1] == '\0')
+            return 0;
+        if (fc_env[0] == '1' && fc_env[1] == '\0')
+            return 1;
+        if (fc_env[0] != '\0')
+            return (phase15_env && phase15_env[0] == '1' && phase15_env[1] == '\0') ? 1 : 0;
+    }
+    return 1;
 }
 
 int nvmtl_air_nir_fc_enabled(void)
@@ -995,36 +1036,61 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
     /* The front end can lower texture2d_array descriptors for offline/static analysis; at runtime they are
-     * only admitted when NVMTL_AIR_COMPILER_TEX=1 (or Phase 15 TEX3D) is set. Otherwise refuse 2D-array
-     * modules fail-closed before dlopen so the default path only executes pure 2D textures. */
+     * only admitted when NVMTL_AIR_COMPILER_TEX=1 (or Phase 15 TEX3D) is set. Otherwise refuse live 2D-array
+     * arguments fail-closed before dlopen; unused !"air.arg_unused" 2D-array arguments have no binding slot
+     * and are skipped (malformed/missing metadata fails closed on the raw substring). */
     if (strstr(ll, "texture2d_array") != NULL && !allow_tex) {
-        g_loader.tel.unsupported_fallbacks++;
-        g_loader.tel.fallbacks++;
-        pthread_mutex_unlock(&g_loader.lock);
-        set_err(err, err_len, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
-        set_compile_diag(out, "AIR texture2d_array descriptors are not supported at runtime (fail closed)");
-        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        air_live_arg_match m;
+        const int scan = air_scan_live_texture_args(ll, "!air.kernel", NVMTL_AIR_LIVE_SCAN_2D_ARRAY, &m);
+        if (scan != 0) {
+            char msg[320];
+            air_format_live_tex_reject(msg, sizeof msg,
+                                       "AIR texture2d_array descriptors are not supported at runtime (fail closed)",
+                                       scan, &m);
+            g_loader.tel.unsupported_fallbacks++;
+            g_loader.tel.fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            set_err(err, err_len, msg);
+            set_compile_diag(out, msg);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
-    /* Phase 18: depth2d descriptors stay fail-closed without the texture opt-in (NVMTL_AIR_COMPILER_TEX=1
-     * or Phase 15 TEX3D=1). */
+    /* Phase 18: live depth2d descriptors stay fail-closed without the texture opt-in (NVMTL_AIR_COMPILER_TEX=1
+     * or Phase 15 TEX3D=1); unused !"air.arg_unused" depth2d arguments are skipped. */
     if (air_ll_mentions_depth2d_descriptor(ll) && !allow_tex) {
-        g_loader.tel.unsupported_fallbacks++;
-        g_loader.tel.fallbacks++;
-        pthread_mutex_unlock(&g_loader.lock);
-        set_err(err, err_len, "AIR depth2d descriptors are not supported at runtime (fail closed)");
-        set_compile_diag(out, "AIR depth2d descriptors are not supported at runtime (fail closed)");
-        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        air_live_arg_match m;
+        const int scan = air_scan_live_texture_args(ll, "!air.kernel", NVMTL_AIR_LIVE_SCAN_DEPTH2D, &m);
+        if (scan != 0) {
+            char msg[320];
+            air_format_live_tex_reject(msg, sizeof msg,
+                                       "AIR depth2d descriptors are not supported at runtime (fail closed)",
+                                       scan, &m);
+            g_loader.tel.unsupported_fallbacks++;
+            g_loader.tel.fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            set_err(err, err_len, msg);
+            set_compile_diag(out, msg);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
-    /* Phase 13/15: texture3d/texturecube stay strictly fail-closed by default; opt-in via
-     * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    /* Phase 13/15: live texture3d/texturecube arguments stay strictly fail-closed by default; opt-in via
+     * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. Unused !"air.arg_unused" 3D/cube arguments
+     * have no binding slot and are skipped; malformed/missing metadata fails closed on the raw substring. */
     if (air_ll_mentions_3d_or_cube_texture(ll) && !allow_tex3d) {
-        g_loader.tel.unsupported_fallbacks++;
-        g_loader.tel.fallbacks++;
-        pthread_mutex_unlock(&g_loader.lock);
-        set_err(err, err_len, "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)");
-        set_compile_diag(out,
-                         "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)");
-        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        air_live_arg_match m;
+        const int scan = air_scan_live_texture_args(ll, "!air.kernel", NVMTL_AIR_LIVE_SCAN_3D_CUBE, &m);
+        if (scan != 0) {
+            char msg[320];
+            air_format_live_tex_reject(msg, sizeof msg,
+                                       "AIR texture3d/texturecube descriptors are not supported at runtime (fail closed)",
+                                       scan, &m);
+            g_loader.tel.unsupported_fallbacks++;
+            g_loader.tel.fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            set_err(err, err_len, msg);
+            set_compile_diag(out, msg);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
     /* Phase 13/15: array_ref texture handles stay strictly fail-closed by default; opt-in via
      * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
@@ -1036,8 +1102,8 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
         set_compile_diag(out, "AIR array_ref texture descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 14/15: AIR function constants stay strictly fail-closed by default; opt-in via
-     * NVMTL_AIR_COMPILER_FC=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    /* Wave 18C FC graduation: function constants are default-ON for AIR-NIR opt-in processes; the exact
+     * NVMTL_AIR_COMPILER_FC=0 kill-switch (which overrides PHASE15=1) keeps this pre-dlopen refusal. */
     if ((air_ll_mentions_function_constants(ll) || has_fc_input) && !allow_fc) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
@@ -2087,6 +2153,204 @@ int nvmtl_air_nir_parse_graphics_bindings(const char *ll, uint32_t stage,
     return 1;
 }
 
+/* ---- Wave 18C (Item 273): metadata-aware live-argument texture scan ------------------------------------------ */
+
+/* Parse `!"key", !"<value>"` within [s, s+n). Returns 1 parsed, 0 key absent, -1 key present but malformed. */
+static int air_meta_get_str(const char *s, size_t n, const char *key, char *out, size_t outsz)
+{
+    char pat[96];
+    snprintf(pat, sizeof pat, "!\"%s\", !\"", key);
+    const char *p = air_mem_find(s, n, pat);
+    if (!p) {
+        if (air_has_token(s, n, key))
+            return -1;
+        return 0;
+    }
+    p += strlen(pat);
+    const char *end = s + n;
+    const char *close = memchr(p, '"', (size_t)(end - p));
+    if (!close)
+        return -1;
+    size_t len = (size_t)(close - p);
+    if (out && outsz) {
+        if (len >= outsz)
+            len = outsz - 1u;
+        memcpy(out, p, len);
+        out[len] = 0;
+    }
+    return 1;
+}
+
+/* Match an AIR descriptor type name against a live-scan mode. Only direct descriptor spellings match:
+ * array_ref<...> handles and *_wrapper argument-buffer field types have their own gates. */
+static int air_type_matches_mode(const char *tn, size_t tn_len, int mode)
+{
+    if (!tn || tn_len == 0u)
+        return 0;
+    if (mode == NVMTL_AIR_LIVE_SCAN_3D_CUBE) {
+        if (air_mem_find(tn, tn_len, "_wrapper") != NULL)
+            return 0;
+        if (tn_len >= 10u && memcmp(tn, "array_ref<", 10u) == 0)
+            return 0;
+        return air_mem_find(tn, tn_len, "texture3d") != NULL ||
+               air_mem_find(tn, tn_len, "texturecube") != NULL;
+    }
+    if (mode == NVMTL_AIR_LIVE_SCAN_2D_ARRAY) {
+        /* Direct texture2d_array<float, access::sample>; excludes texture2d_array_wrapper and array_ref<...>. */
+        return tn_len >= 15u && memcmp(tn, "texture2d_array", 15u) == 0 &&
+               (tn_len == 15u || tn[15] != '_');
+    }
+    if (mode == NVMTL_AIR_LIVE_SCAN_DEPTH2D) {
+        /* Direct depth2d<float, access::sample>; excludes depth2d_array and depth2d_wrapper. */
+        return tn_len >= 7u && memcmp(tn, "depth2d", 7u) == 0 &&
+               (tn_len == 7u || tn[7] != '_');
+    }
+    return 0;
+}
+
+static int air_scan_live_texture_args(const char *ll, const char *stage_key, int mode,
+                                      air_live_arg_match *out)
+{
+    if (out)
+        memset(out, 0, sizeof *out);
+    if (!ll || !stage_key)
+        return -1;
+
+    size_t klen = 0;
+    const char *kl = air_find_meta_line(ll, stage_key, &klen);
+    if (!kl)
+        return -1;
+    size_t kblen = 0;
+    const char *kbody = air_meta_body(kl, klen, &kblen);
+    if (!kbody)
+        return -1;
+    const char *kp = kbody;
+    char entry_id[48];
+    if (!air_next_ref(&kp, kbody + kblen, entry_id, sizeof entry_id))
+        return -1;
+
+    size_t elen = 0;
+    const char *eline = air_find_meta_line(ll, entry_id, &elen);
+    if (!eline)
+        return -1;
+    size_t eblen = 0;
+    const char *ebody = air_meta_body(eline, elen, &eblen);
+    if (!ebody || eblen < 2u || ebody[0] != '!' || ebody[1] != '{')
+        return -1;
+
+    /* Entry node: `!{ptr @fn, !outputs, !args}`. Compute entry nodes carry an empty `!{}` in child 0 and the
+     * argument list in child 1; graphics entry nodes carry the output descriptor list in child 0 (skipped) and
+     * the argument list in child 1. Mirror both existing binding parsers: the argument list is the first
+     * non-empty `!{!...}` child (compute requires it to be unique). */
+    const int is_compute = (strcmp(stage_key, "!air.kernel") == 0);
+    const char *ep = ebody;
+    const char *eend = ebody + eblen;
+    unsigned child_idx = 0u;
+    const char *args_body = NULL;
+    size_t args_len = 0u;
+    int saw_empty_child = 0;
+    char ref[48];
+    while (air_next_ref(&ep, eend, ref, sizeof ref)) {
+        const unsigned cur = child_idx++;
+        size_t nlen = 0;
+        const char *nline = air_find_meta_line(ll, ref, &nlen);
+        if (!nline)
+            return -1;
+        size_t nblen = 0;
+        const char *nbody = air_meta_body(nline, nlen, &nblen);
+        if (!nbody || nblen < 2u || nbody[0] != '!' || nbody[1] != '{')
+            return -1;
+        if (!is_compute && cur == 0u)
+            continue;   /* graphics output descriptor list */
+        if (nblen >= 3u && nbody[2] == '!') {
+            if (args_body)
+                return -1;   /* two non-empty ref lists: ambiguous/malformed */
+            args_body = nbody;
+            args_len = nblen;
+        } else if (nblen == 3u && nbody[2] == '}') {
+            saw_empty_child = 1;
+        } else {
+            return -1;   /* malformed child metadata list */
+        }
+    }
+    if (!args_body) {
+        /* Zero-argument entry point is valid metadata only when an empty argument list was present. */
+        return (saw_empty_child || child_idx == 0u) ? 0 : -1;
+    }
+
+    const char *ap = args_body;
+    const char *aend = args_body + args_len;
+    char aid[48];
+    int found = 0;
+    while (air_next_ref(&ap, aend, aid, sizeof aid)) {
+        size_t alen = 0;
+        const char *aline = air_find_meta_line(ll, aid, &alen);
+        if (!aline)
+            return -1;
+        size_t ablen = 0;
+        const char *abody = air_meta_body(aline, alen, &ablen);
+        int aidx = -1;
+        if (!abody || !air_gfx_arg_index(abody, ablen, &aidx) || aidx < 0)
+            return -1;
+        if (!air_has_token(abody, ablen, "air.texture"))
+            continue;
+        const int is_unused = air_has_token(abody, ablen, "air.arg_unused");
+        if (is_unused)
+            continue;   /* unused texture/sampler has no binding slot and no live descriptor */
+
+        char tname[128];
+        const int tr = air_meta_get_str(abody, ablen, "air.arg_type_name", tname, sizeof tname);
+        int matched = 0;
+        if (tr < 0)
+            return -1;
+        if (tr == 1) {
+            matched = air_type_matches_mode(tname, strlen(tname), mode);
+        } else {
+            /* No type-name metadata: fail closed on the raw node text (mirrors the binding parsers). */
+            if (mode == NVMTL_AIR_LIVE_SCAN_3D_CUBE)
+                matched = air_mem_find(abody, ablen, "texture3d") != NULL ||
+                          air_mem_find(abody, ablen, "texturecube") != NULL;
+            else if (mode == NVMTL_AIR_LIVE_SCAN_2D_ARRAY)
+                matched = air_mem_find(abody, ablen, "texture2d_array") != NULL;
+            else if (mode == NVMTL_AIR_LIVE_SCAN_DEPTH2D)
+                matched = air_mem_find(abody, ablen, "depth2d") != NULL;
+            if (matched)
+                snprintf(tname, sizeof tname, "(unparsed)");
+        }
+        if (!matched)
+            continue;
+        if (!found) {
+            found = 1;
+            if (out) {
+                char aname[64];
+                out->mode = mode;
+                out->arg_index = aidx;
+                if (air_meta_get_str(abody, ablen, "air.arg_name", aname, sizeof aname) == 1 && aname[0])
+                    snprintf(out->arg_name, sizeof out->arg_name, "%s", aname);
+                else
+                    snprintf(out->arg_name, sizeof out->arg_name, "(unnamed)");
+                snprintf(out->type_name, sizeof out->type_name, "%s", tname);
+            }
+        }
+    }
+    return found ? 1 : 0;
+}
+
+/* Format the fail-closed live-argument diagnostic. `base` is the legacy recognizable message (kept as the
+ * prefix for compatibility with existing diagnostics/tests); a live match appends arg index/name/type. */
+static void air_format_live_tex_reject(char *buf, size_t buflen, const char *base, int scan,
+                                       const air_live_arg_match *m)
+{
+    if (!buf || !buflen)
+        return;
+    if (scan == 1 && m) {
+        snprintf(buf, buflen, "%s: live arg=%d name=%s type=%s (unused=0)", base, m->arg_index,
+                 m->arg_name, m->type_name);
+    } else {
+        snprintf(buf, buflen, "%s", base);
+    }
+}
+
 /* Validate the compiled layout metadata itself: kinds, indices, bounds, coverage, uniqueness. */
 static int validate_layout(const nvmtl_air_nir_compiled *c, char *err, size_t err_len)
 {
@@ -2749,16 +3013,30 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
         return NVMTL_AIR_NIR_ERR_ARG;
     }
 
-    /* Phase 13/15: texture3d/texturecube graphics modules stay strictly fail-closed by default; opt-in via
-     * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    /* Wave 18C (Item 273): metadata-aware live-argument guards. Each raw strstr pre-filter is followed by the
+     * parsed entry-point argument scan so unused !"air.arg_unused" arguments are not over-rejected while live
+     * descriptors stay strictly fail-closed; missing/malformed metadata fails closed on the raw match. */
+    const char *stage_key =
+        (opts->stage == NULLARC_AIR_NIR_STAGE_VERTEX) ? "!air.vertex" : "!air.fragment";
+
+    /* Phase 13/15: live texture3d/texturecube graphics arguments stay strictly fail-closed by default; opt-in
+     * via NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
     if (air_ll_mentions_3d_or_cube_texture(ll) && !allow_tex3d) {
-        g_loader.tel.graphics_unsupported_fallbacks++;
-        pthread_mutex_unlock(&g_loader.lock);
-        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
-        set_err(err, err_len, "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)");
-        set_gfx_diag(out,
-                     "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)");
-        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        air_live_arg_match m;
+        const int scan = air_scan_live_texture_args(ll, stage_key, NVMTL_AIR_LIVE_SCAN_3D_CUBE, &m);
+        if (scan != 0) {
+            char msg[320];
+            air_format_live_tex_reject(
+                msg, sizeof msg,
+                "AIR texture3d/texturecube graphics descriptors are not supported at runtime (fail closed)",
+                scan, &m);
+            g_loader.tel.graphics_unsupported_fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+            set_err(err, err_len, msg);
+            set_gfx_diag(out, msg);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
     /* Phase 13/15: array_ref texture handles stay strictly fail-closed by default; opt-in via
      * NVMTL_AIR_COMPILER_TEX3D=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
@@ -2771,31 +3049,47 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
                      "AIR array_ref graphics texture descriptors are not supported at runtime (fail closed)");
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
-    /* Phase 18 controlled guard relaxations: texture2d_array and depth2d graphics modules are admitted
+    /* Phase 18 controlled guard relaxations: live texture2d_array and depth2d graphics arguments are admitted
      * only under the explicit opt-in token (NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 or NVMTL_AIR_COMPILER_TEX=1);
-     * the default is fail-closed before dlopen. depth2d admission is enforced on the G2 native render compile
-     * entry (where the depth T# encoder lands) while the legacy Graphics ABI v2 compile path keeps the
+     * unused !"air.arg_unused" arguments are skipped. depth2d admission is enforced on the G2 native render
+     * compile entry (where the depth T# encoder lands) while the legacy Graphics ABI v2 compile path keeps the
      * Phase 13 depth2d compare contract intact. */
     if (air_ll_mentions_texture2d_array_descriptor(ll) && !nvmtl_air_nir_gfx_tex_ext_enabled()) {
-        g_loader.tel.graphics_unsupported_fallbacks++;
-        pthread_mutex_unlock(&g_loader.lock);
-        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
-        set_err(err, err_len,
-                "AIR texture2d_array graphics descriptors are not supported at runtime (fail closed)");
-        set_gfx_diag(out,
-                     "AIR texture2d_array graphics descriptors are not supported at runtime (fail closed)");
-        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        air_live_arg_match m;
+        const int scan = air_scan_live_texture_args(ll, stage_key, NVMTL_AIR_LIVE_SCAN_2D_ARRAY, &m);
+        if (scan != 0) {
+            char msg[320];
+            air_format_live_tex_reject(
+                msg, sizeof msg,
+                "AIR texture2d_array graphics descriptors are not supported at runtime (fail closed)",
+                scan, &m);
+            g_loader.tel.graphics_unsupported_fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+            set_err(err, err_len, msg);
+            set_gfx_diag(out, msg);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
     if (g2_selection && air_ll_mentions_depth2d_descriptor(ll) && !nvmtl_air_nir_gfx_tex_ext_enabled()) {
-        g_loader.tel.graphics_unsupported_fallbacks++;
-        pthread_mutex_unlock(&g_loader.lock);
-        out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
-        set_err(err, err_len, "AIR depth2d graphics descriptors are not supported at runtime (fail closed)");
-        set_gfx_diag(out, "AIR depth2d graphics descriptors are not supported at runtime (fail closed)");
-        return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        air_live_arg_match m;
+        const int scan = air_scan_live_texture_args(ll, stage_key, NVMTL_AIR_LIVE_SCAN_DEPTH2D, &m);
+        if (scan != 0) {
+            char msg[320];
+            air_format_live_tex_reject(
+                msg, sizeof msg,
+                "AIR depth2d graphics descriptors are not supported at runtime (fail closed)",
+                scan, &m);
+            g_loader.tel.graphics_unsupported_fallbacks++;
+            pthread_mutex_unlock(&g_loader.lock);
+            out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;
+            set_err(err, err_len, msg);
+            set_gfx_diag(out, msg);
+            return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        }
     }
-    /* Phase 14/15: AIR function constants stay strictly fail-closed for graphics modules by default; opt-in via
-     * NVMTL_AIR_COMPILER_FC=1 or NVMTL_AIR_COMPILER_PHASE15=1. */
+    /* Wave 18C FC graduation: function constants are default-ON for graphics modules on AIR-NIR opt-in
+     * processes; the exact NVMTL_AIR_COMPILER_FC=0 kill-switch keeps this pre-dlopen refusal. */
     if ((air_ll_mentions_function_constants(ll) || has_fc_input) && !allow_fc) {
         g_loader.tel.graphics_unsupported_fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
