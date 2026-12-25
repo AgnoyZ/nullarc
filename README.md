@@ -124,7 +124,7 @@ flowchart TD
 | **`libnullarc_air_nir.dylib`** | `PhxGPU/nvmtl` | [`tools/stage3_air_nir_poc`](tools/stage3_air_nir_poc), [`src/nmplugin/nvmtl_air_nir_abi.h`](src/nmplugin/nvmtl_air_nir_abi.h) | Standalone opt-in Stage 3 AIR → NIR → ACO compiler (Graphics ABI v2: 6 exported C symbols, 3 `/usr/lib` dependencies) supporting GFX11 Wave32 compute and graphics VS/PS shaders. |
 | **`libphxvcnvt.dylib`** | `PhxGPU/nvmtl` (embedded in bundle) | [`src/vcn`](src/vcn), [`src/vcn_plugin_bundle`](src/vcn_plugin_bundle) | VCN 4.0.2 VideoToolbox hardware decoder (H.264 / HEVC / Main10 / AV1) and encoder (H.264 / HEVC / Main10 P010). |
 | **`libvulkan_radeon.dylib`** | `PhxGPU/nvmtl` | Mesa + [`mesa-patches-phoenix`](mesa-patches-phoenix) | Mesa RADV for `gfx1103` with Darwin winsys and full `DEVICE_LOCAL` VRAM heap exposure. |
-| **`tools/nullarc-ctl`** | CLI / LaunchDaemons | [`tools/nullarc-ctl`](tools/nullarc-ctl), [`tools/nullarc_ctl`](tools/nullarc_ctl) | Pure Python 3 stdlib operations CLI (`doctor`, `diag`, `ota-check`, `reseal`, `trust-sync`, atomic `swap`/`rollback`, `install`/`unpatch`/`repatch`). |
+| **`tools/nullarc-ctl`** | CLI / LaunchDaemons | [`tools/nullarc-ctl`](tools/nullarc-ctl), [`tools/nullarc_ctl`](tools/nullarc_ctl) | Pure Python 3 stdlib operations CLI (`preflight`, `setup`, `oc-patch`, `doctor`, `diag`, `ota-check`, `reseal`, `trust-sync`, atomic `swap`/`rollback`, `install`/`unpatch`/`repatch`, `daemon-consolidate`, `menu`). |
 
 > `libnvmtl_translate.dylib` (Metal AIR → SPIR-V, LGPL-3.0, based on `metal2vulkan`) ships prebuilt with NullMoth's plugin. The `NVMTL` prefix comes from NullMoth — none of this is an NVIDIA driver.
 
@@ -145,31 +145,57 @@ See the full **[Hardware Compatibility List (`docs/HCL.md`)](docs/HCL.md)** for 
 
 ## Quick Start
 
-### 1. Download & Verify a Release
+### 1. Download & Verify
 
-Grab `nullarc-v0.13.0-macos26-x86_64.tar.gz` and `SHA256SUMS.txt` from **[Releases](https://github.com/AgnoyZ/nullarc/releases/latest)**, verify integrity, and follow **[docs/INSTALL.md](docs/INSTALL.md)**:
+Grab `nullarc-v0.13.0-macos26-x86_64.tar.gz` and `SHA256SUMS.txt` from **[Releases](https://github.com/AgnoyZ/nullarc/releases/latest)**, verify integrity, and extract:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
+tar -xzf nullarc-v0.13.0-macos26-x86_64.tar.gz
 ```
 
-### 2. Inspect, Preview (`--dry-run`), and Operate
-
-Every mutating `nullarc-ctl` subcommand defaults to `--dry-run` (zero disk writes):
+Prefer an auditable one-shot bootstrap (download, strict `SHA256SUMS.txt` verification, extract, dry-run only)?
 
 ```sh
-# Read-only health checks, OTA readiness, and privacy-scrubbed diagnostics
-python3 tools/nullarc_health_check.py --strict
-tools/nullarc-ctl doctor
-tools/nullarc-ctl ota-check
-tools/nullarc-ctl diag --out /tmp/nullarc-diag.md
+curl -fsSL https://raw.githubusercontent.com/AgnoyZ/nullarc/main/scripts/install.sh -o nullarc-install.sh
+less nullarc-install.sh          # inspect before running
+bash nullarc-install.sh          # verifies SHA256SUMS.txt, then runs read-only dry-run setup
+bash nullarc-install.sh --menu   # ...or launch the interactive menu
+```
 
-# Preview release install, atomic bundle swap, or post-OTA repatch
-sudo tools/nullarc-ctl install --release-tarball /path/to/nullarc-v0.13.0-macos26-x86_64.tar.gz --dry-run
-sudo tools/nullarc-ctl repatch --release-dir /path/to/nullarc-release --dry-run
+### 2. Guided `setup` (`--dry-run` first, then `--apply`)
 
-# Emergency rescue / rollback
-tools/recovery-rescue.sh --help
+**Self-contained `v0.14.0+` release archives** bundle `./nullarc-ctl` + `./install.sh` at the archive root (no repo checkout needed). The published **`v0.13.0` tarball** does not yet bundle the CLI — run it from a repo checkout with `--release-dir`:
+
+```sh
+# v0.14.0+ self-contained archive:
+sudo ./nullarc-ctl setup --dry-run
+sudo ./nullarc-ctl setup --apply
+
+# current v0.13.0 tarball from a repo checkout:
+sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --dry-run
+sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --apply
+
+# patch OpenCore EFI in the same pass (self-contained archive):
+sudo ./nullarc-ctl setup --efi /Volumes/EFI --dry-run
+sudo ./nullarc-ctl setup --efi /Volumes/EFI --apply
+```
+
+### 3. Patch OpenCore EFI (`oc-patch`)
+
+```sh
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --dry-run
+sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
+```
+
+This places `NMTrust.kext` strictly after `Lilu.kext`, enables `PhxBringup.kext` (`MinKernel 25.0.0`) and `SMCPhxSensor.kext`, disables `AMFIPass.kext`, sets `boot-args` to `phx780m=1 phx_uma_vram=2` (strict AMFI, no `phxdebug=1`), sets `csr-active-config = 03080000` (`0x803`), arms `NVRAM → Delete`, and sets `SecureBootModel = Disabled` — all behind a `--dry-run` diff, backups, `plutil -lint`/`ocvalidate` validation, and an atomic replacement. A manual cheat sheet is in **[docs/INSTALL.md](docs/INSTALL.md)**.
+
+### 4. Reboot & Verify (`1 command`)
+
+```sh
+sudo reboot
+./nullarc-ctl doctor          # HEALTHY: PASS=… WARN=0 FAIL=0
+./nullarc-ctl menu            # or the interactive onboarding menu
 ```
 
 > [!IMPORTANT]
@@ -177,8 +203,11 @@ tools/recovery-rescue.sh --help
 > - **Atomic swap only:** Never overwrite or run `codesign` on a live `/System/.../NVMTLDriver.bundle` in place (triggers WindowServer `SIGBUS`). Stage, sign in stage, and swap atomically via `tools/nullarc-ctl swap` (`renamex_np(RENAME_SWAP)`).
 > - **Preserve `nvrm610.conf` inode:** Always edit `nvrm610.conf` in place (`O_WRONLY | O_TRUNC`) to preserve its hardlink between `/Library/GPUBundles/nvmtl/` and `CoreTypes/.../PhxGPU/nvmtl/`.
 > - **Keep strict AMFI & AuxKC intact:** Do **not** enable `AMFIPass.kext` or `amfi=0x80` / `amfi_get_out_of_my_way=0x1`. After any driver/dylib re-sign, update `NMTrustList.kext` and rebuild AuxKC via `tools/nullarc-ctl trust-sync` (preserving all 5 required AuxKC kexts; never add `PhxBringup.kext` to AuxKC).
-> - **Keep `kKextBuild=36` & reseal `boot-args`:** `PhxV2Tables.h` must remain `kKextBuild=36`. Any `boot-args` edit requires `tools/nullarc-ctl reseal` to update `boot_args_sha256` across `startup-config.{m2,trial}.json`.
+> - **Keep `kKextBuild=36` & reseal `boot-args`:** `PhxV2Tables.h` must remain `kKextBuild=36`. Any `boot-args` edit requires `tools/nullarc-ctl reseal` (or `setup --efi`) to update `boot_args_sha256` across `startup-config.{m2,trial}.json`.
 > - **Keep Wave32 interlock:** Never disable `NVMTL_COMPUTE_WAVE_SIZE=32` or the `RADV_PERFTEST=cswave32` interlock for Apple NN/MPS workloads (Wave64 simdgroup barriers hard-lock RDNA 3).
+
+> [!NOTE]
+> **Every mutating command defaults to `--dry-run`** (`setup`, `oc-patch`, `reseal`, `trust-sync`, `swap`, `rollback`, `unpatch`, `repatch`, `install`, `daemon-consolidate`). Full install details, manual EFI reference, recovery, and OTA flows: **[docs/INSTALL.md](docs/INSTALL.md)** / **[docs/INSTALL_ZH.md](docs/INSTALL_ZH.md)** · **[Unified CLI (`nullarc-ctl`)](docs/NULLARC-CTL.md)**.
 
 ---
 
@@ -228,7 +257,7 @@ python3 -B .github/scripts/privacy_audit.py
 
 | Category | Key Guides |
 |---|---|
-| **Setup & Operations** | [Installation Guide](docs/INSTALL.md) · [Unified CLI (`nullarc-ctl`)](docs/NULLARC-CTL.md) · [OTA & Upgrades](docs/SEAMLESS-UPGRADE-AND-OTA.md) · [v2 Startup Contract](docs/V2-STARTUP.md) · [Release Process](docs/RELEASE-PROCESS.md) |
+| **Setup & Operations** | [Installation Guide](docs/INSTALL.md) · [安装指南（中文）](docs/INSTALL_ZH.md) · [Auditable Bootstrap (`scripts/install.sh`)](scripts/install.sh) · [Unified CLI (`nullarc-ctl`)](docs/NULLARC-CTL.md) · [OTA & Upgrades](docs/SEAMLESS-UPGRADE-AND-OTA.md) · [v2 Startup Contract](docs/V2-STARTUP.md) · [Release Process](docs/RELEASE-PROCESS.md) |
 | **Hardware & Compatibility** | [Hardware Compatibility List (HCL)](docs/HCL.md) · [App Compatibility Matrix](docs/APP-COMPAT-MATRIX.md) · [Benchmark Dashboard](docs/BENCHMARK-DASHBOARD.md) · [Known Issues](KNOWN_ISSUES.md) · [Bugs](BUGS.md) |
 | **Native Metal (G2 & Compute)** | [Native Render G2 3D Pipeline](docs/NATIVE-RENDER-G2-3D-PIPELINE.md) · [Multi-Pass RTT Pipeline](docs/NATIVE-RENDER-MULTIPASS-PIPELINE.md) · [Wave 18B Integration](docs/wave18b-integration.md) · [Native Compute Backend](docs/NATIVE-COMPUTE-BACKEND.md) · [P0 Zero-Copy](docs/NATIVE-COMPUTE-ZEROCOPY.md) · [P3 CP-DMA Blit](docs/NATIVE-COMPUTE-P3-BLIT.md) |
 | **Stage 3 AIR → NIR → ACO** | [Graphics ABI v2](docs/STAGE3-AIR-NIR-GRAPHICS-ABI-V2.md) · [Graphics VS/PS Frontend](docs/STAGE3-AIR-NIR-GRAPHICS-VS-PS.md) · [Wave 18B FC Readiness](docs/wave18b-fc-readiness.md) · [Phase 5C Live Compiler](docs/STAGE3-AIR-NIR-PHASE5C.md) |
