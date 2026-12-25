@@ -32,16 +32,19 @@ INPUTS = {
     # Item 265: honest device-lost/resilience latch + first-failure attribution in nvmtl_vk.c / nvmtl_vk.h /
     # NVMTLObjects.m, and surface-upgrade generation publish + churn telemetry in NVMTLDevice.m. Every DCN anchor
     # below is still present exactly once; only these four digests moved.
+    # Item 282: fail-closed NULL synthetic error CB guard across the nvmtl_vk.c/nvmtl_vk.h recording API and the
+    # early render-encoder refusal in NVMTLObjects.m; every DCN anchor below is untouched and still matches
+    # exactly once; only these three digests moved.
     "NVMTLDevice.m": "23cb8bf9977c2f3bdf45f28d239c958b839a7fd1f1b448abb59ba07ce7b0891d",
     # Wave 17B (Item 269): render-first event-only blit record drop in NVMTLObjects.m and the read-only
     # native_buf_host callback wiring for G2 vertex-format conversion staging in nvmtl_vk.c; every DCN anchor
     # below is untouched and still matches exactly once, only these two digests moved.
-    "NVMTLObjects.m": "f128abc60e091f67ead10230ea2894d6514fa87badd6ca17e48fa62ce0cf5492",
+    "NVMTLObjects.m": "be0c205b43998f9d889c46e3c9e6356722d4ca0225a942c39dc86227224b0f57",
     # NVMTLEventSync.m moved with the Wave 14d host-backed present gate after the previous pin; re-pinned so
     # the offline DCN attachment suite tracks main (Item 265 touches none of its anchors).
     "NVMTLEventSync.m": "7688a64d8774a22ab18c2860d765bab4e95363121a2ec64b36540f9a99b1149e",
-    "nvmtl_vk.c": "6bc3d66b6c9f509c5b03c1060c6173d562d0c9ec4c937efcbee16cf6daa1baa9",
-    "nvmtl_vk.h": "67f0cb05bc124b0e31d6d25cb04ce15e23e877b5cea466e7a4b92c61f4a068a0",
+    "nvmtl_vk.c": "ea504cd4418d6e4ad51e5f928f108e42affdfb305f4fbed848dfc6ed7ed69687",
+    "nvmtl_vk.h": "d9de41af605d6bbfe6c1d219dc81f564fd6e9a5a2b6e7c3955012095af4b33dd",
 }
 
 
