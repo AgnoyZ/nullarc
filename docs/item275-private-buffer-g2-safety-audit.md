@@ -2,7 +2,8 @@
 
 - **Status:** read-only audit (Item 275) plus **offline implementation of the approved A-authoritative
   A->B Private G2 mirror design (G2-PB1A)**, with the Item 284 Private G2 VA hardening (16-byte
-  alignment, canonical/non-overflowing VA and declared-size/bounds checks). The new path is behind the default-OFF exact-`"1"` gate
+  alignment, canonical/non-overflowing VA and declared-size/bounds checks) and the Item 285 explicit
+  `air.arg_unused` graphics buffer-slot liveness contract. The new path is behind the default-OFF exact-`"1"` gate
   `NVMTL_RENDER_G2_PRIVATE_BUF`; no live deployment, no live GPU run, no hardware probe, and **no completion claim for native SceneKit 1x rendering**.
 - **Scope:** pure userland offline code/test path. The default driver behavior is unchanged and remains
   fail-closed on the SceneKit private fragment buffer (`mask=0x10`); `NVMTL_COMPUTE_P3` cannot unlock
@@ -259,9 +260,15 @@ capture:  {stage, slot, va_b, va_a, native_buf, size, offset, is_private, privat
 - **I3 Mirror required.** A Private G2 slot without a G2 private mirror (`private_mirror == NULL`) is
   refused (including a compute-P3-only `native_buf`). Non-private Shared buffers keep their existing
   path unchanged.
-- **I4 Unused declared slots** (future, depends on PR #244's AIR `buffer_unused_mask` on this base):
-  unused slots should never require or acquire native backing; on the current base G2 still requires a
-  binding for every declared slot, and a Private binding is validated as above.
+- **I4 Unused declared slots** (implemented, Item 285; see `docs/item285-g2-unused-buffer-slots.md`):
+  explicit AIR/NIR `!"air.arg_unused"` declared buffer slots keep their dense compiled slot but never
+  require a Metal binding, never trigger Private mirror validation/refusal/refresh/fence/native-read
+  reference acquisition, and never receive a bound invalid VA as a BDA (a safe validated fallback BDA is
+  emitted). Commit native-buffer acquisition is filtered by capture-side per-stage liveness so explicit
+  unused declared slots and undeclared extra bound slots are not acquired. Live shader-referenced slots
+  remain fully validated under the Item 284 16-byte/canonical/bounds contract; missing, malformed or
+  ambiguous usage metadata fails closed as live. Vertex-descriptor and index-buffer liveness are
+  unchanged. PR #244's Managed mirror remains outside this base.
 - **I5 Shape and bounds.** Plain Private buffer (not heap/sub-heap/imported/aliased/no-copy),
   `0 < length <= NVMTL_G2_PMIRROR_MAX_BYTES` (64 MiB), `b_capacity >= len`, `size == len`, `offset <
   size`, `offset` 16-byte aligned, `va_b == b_va + offset`, and `[va_b, va_b + (size - offset))` lies
@@ -375,8 +382,8 @@ and the Python model in `tests/test_item275_private_buffer_g2_contract.py` both 
   not claimed unchanged (the coordinator separately reported a 13:07:09 watchdog hang and WindowServer
   crash with current `phxfb_zc_async=0`). Live acceptance is still blocked pending the section 6 probe
   plan.
-- Unused declared buffer slots (`air.arg_unused`) and PR #244's Managed mirror are not on this base;
-  I4 remains future work.
+- PR #244's Managed mirror is not on this base; `air.arg_unused` unused declared buffer slots (I4) are
+  handled by the Item 285 offline contract (see `docs/item285-g2-unused-buffer-slots.md`).
 - `ALIAS_SHADOW`/`ALIAS_TRUE` are not implemented; `ALIAS_HOST` is the implemented alias. The
   16-byte base/bound VA alignment, canonical/non-overflowing VA and declared-size/bounds checks (I5/I6)
   are implemented for Private G2 mirrors by Item 284.

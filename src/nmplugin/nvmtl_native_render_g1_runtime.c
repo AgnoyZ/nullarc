@@ -734,6 +734,7 @@ static int g1_rt_loader_compile(const char *air, uint32_t stage, int allow_textu
         return -1;
     }
     out->has_binding_map = 1u;
+    out->buffer_unused_mask = bmap.buffer_unused_mask;
     memcpy(out->buffer_binding, bmap.buffer_binding, sizeof out->buffer_binding);
     out->tex_slot_count = bmap.n_tex_slots;
     for (uint32_t i = 0u; i < bmap.n_tex_slots && i < NVMTL_G1_MAX_TEX_SLOTS; i++) {

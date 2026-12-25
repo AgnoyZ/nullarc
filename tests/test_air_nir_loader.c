@@ -3393,6 +3393,98 @@ static void test_wave18c_fc_type_matrix_digest(void)
     CHECK(memcmp(k0.bytes, k1.bytes, sizeof k0.bytes) == 0);
 }
 
+/* Item 285: explicit AIR/NIR air.arg_unused metadata for graphics buffer slots. Unused declared buffer
+ * arguments keep their dense compiler slot and are flagged in buffer_unused_mask; texture/sampler unused
+ * metadata does not set buffer bits; missing/malformed/ambiguous usage metadata fails closed as live. */
+static void test_item285_graphics_buffer_unused_metadata(void)
+{
+    nvmtl_air_nir_gfx_binding_map bm;
+    nvmtl_air_nir_gfx_buffer_usage bu;
+    char err[256] = {0};
+
+    static const char ll_unused[] =
+        "!air.vertex = !{!0}\n"
+        "!0 = !{ptr @vs, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5, !6, !7, !8}\n"
+        "!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"a\"}\n"
+        "!5 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 16, !\"air.arg_name\", !\"b\", !\"air.arg_unused\"}\n"
+        "!6 = !{i32 2, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_type_name\", !\"texture2d<float, access::sample>\", !\"air.arg_name\", !\"t0\"}\n"
+        "!7 = !{i32 3, !\"air.sampler\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"sampler\", !\"air.arg_name\", !\"s0\", !\"air.arg_unused\"}\n"
+        "!8 = !{i32 4, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"c\", !\"air.arg_unused\"}\n";
+    clear_env();
+    memset(&bm, 0, sizeof bm);
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(ll_unused, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                       3u, 1u, 0u, &bm, err, sizeof err), 1);
+    CHECK_EQ_U32(bm.n_buffers, 3u);
+    CHECK_EQ_U32(bm.buffer_unused_mask, 0x6u);
+    CHECK_EQ_U32(bm.buffer_binding[0], 0u);
+    CHECK_EQ_U32(bm.buffer_binding[1], 1u);
+    CHECK_EQ_U32(bm.buffer_binding[2], 2u);
+    CHECK_EQ_U32(bm.n_tex_slots, 1u);
+
+    memset(&bu, 0, sizeof bu);
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_buffer_usage(ll_unused, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                            &bu, err, sizeof err), 1);
+    CHECK_EQ_U32(bu.has_buffer_bindings, 1u);
+    CHECK_EQ_U32(bu.n_buffers, 3u);
+    CHECK_EQ_U32(bu.buffer_unused_mask, 0x6u);
+    CHECK_EQ_U32(bu.buffer_binding[2], 2u);
+
+    static const char ll_live[] =
+        "!air.vertex = !{!0}\n"
+        "!0 = !{ptr @vs, !1, !2}\n"
+        "!1 = !{!3}\n"
+        "!2 = !{!4, !5}\n"
+        "!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_name\", !\"a\"}\n"
+        "!5 = !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_name\", !\"b\"}\n";
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(ll_live, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                       2u, 0u, 0u, &bm, err, sizeof err), 1);
+    CHECK_EQ_U32(bm.buffer_unused_mask, 0u);
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_buffer_usage(ll_live, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                            &bu, err, sizeof err), 1);
+    CHECK_EQ_U32(bu.buffer_unused_mask, 0u);
+
+    /* Ambiguous/malformed usage metadata fails closed as live (mask bit stays 0). */
+    static const char ll_dup_unused[] =
+        "!air.vertex = !{!0}\n!0 = !{ptr @vs, !1, !2}\n!1 = !{!3}\n!2 = !{!4}\n!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_unused\", !\"air.arg_unused\"}\n";
+    static const char ll_name_value[] =
+        "!air.vertex = !{!0}\n!0 = !{ptr @vs, !1, !2}\n!1 = !{!3}\n!2 = !{!4}\n!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_name\", !\"air.arg_unused\"}\n";
+    static const char ll_bad_value[] =
+        "!air.vertex = !{!0}\n!0 = !{ptr @vs, !1, !2}\n!1 = !{!3}\n!2 = !{!4}\n!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_unused\", i32 1}\n";
+    static const char ll_no_unused_buf_only[] =
+        "!air.vertex = !{!0}\n!0 = !{ptr @vs, !1, !2}\n!1 = !{!3}\n!2 = !{!4, !5}\n!3 = !{!\"air.position\"}\n"
+        "!4 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\"}\n"
+        "!5 = !{i32 1, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.sample\", !\"air.arg_unused\"}\n";
+    const char *const ambiguous[] = { ll_dup_unused, ll_name_value, ll_bad_value };
+    for (size_t i = 0; i < sizeof ambiguous / sizeof ambiguous[0]; i++) {
+        memset(&bm, 0, sizeof bm);
+        CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(ambiguous[i], NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                           1u, 0u, 0u, &bm, err, sizeof err), 1);
+        CHECK_EQ_U32(bm.buffer_unused_mask, 0u);
+        CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_buffer_usage(ambiguous[i], NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                                &bu, err, sizeof err), 1);
+        CHECK_EQ_U32(bu.buffer_unused_mask, 0u);
+    }
+
+    /* Unused texture/sampler metadata never sets a buffer bit. */
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_bindings(ll_no_unused_buf_only, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                       1u, 0u, 0u, &bm, err, sizeof err), 1);
+    CHECK_EQ_U32(bm.buffer_unused_mask, 0u);
+    CHECK_EQ_U32(bm.buffer_binding[0], 0u);
+
+    /* Missing stage metadata: usage API fails closed (caller treats usage as unknown => all live). */
+    static const char ll_missing[] = "!air.fragment = !{!0}\n!0 = !{ptr @f, !1, !2}\n";
+    CHECK_EQ_U32(nvmtl_air_nir_parse_graphics_buffer_usage(ll_missing, NULLARC_AIR_NIR_STAGE_VERTEX,
+                                                            &bu, err, sizeof err), 0);
+    CHECK(err[0] != 0);
+}
+
 static int unit_main(void)
 {
     clear_env();
@@ -3433,6 +3525,7 @@ static int unit_main(void)
     test_wave18c_live_texture_arg_scan();
     test_wave18c_spi_baryc_whitelist();
     test_wave18c_fc_type_matrix_digest();
+    test_item285_graphics_buffer_unused_metadata();
     clear_env();
     if (g_failures) {
         fprintf(stderr, "test_air_nir_loader: %d/%d checks FAILED\n", g_failures, g_checks);
