@@ -1151,10 +1151,10 @@ static void test_fc_gate_parity(void)
     static const char *const vals[] = { NULL, "0", "1", "true" };
     static const int expect[4][4] = {
         /* PHASE15 \ FC:  unset   "0"     "1"     "true" */
-        /* unset */   {   0,      0,      1,      0 },
-        /* "0"   */   {   0,      0,      1,      0 },
+        /* unset */   {   1,      0,      1,      0 }, /* Wave 18C (Item 273): FC unset is default-ON */
+        /* "0"   */   {   1,      0,      1,      0 }, /* FC=0 is the strict kill-switch for every PHASE15 */
         /* "1"   */   {   1,      0,      1,      1 }, /* FC="true" is not exact "0"/"1" -> falls back to PHASE15 */
-        /* "true"*/   {   0,      0,      1,      0 },
+        /* "true"*/   {   1,      0,      1,      0 },
     };
     uint32_t mismatch = 0u, wrong = 0u;
     for (int pi = 0; pi < 4; pi++) {
@@ -1183,10 +1183,12 @@ static void test_fc_gate_parity(void)
     CHECK(nvmtl_air_nir_fc_enabled() == 1, "W18B-INT env PHASE15=1 FC=1 enables FC");
     unsetenv("NVMTL_AIR_COMPILER_FC");
     unsetenv("NVMTL_AIR_COMPILER_PHASE15");
-    CHECK(nvmtl_air_nir_fc_enabled() == 0, "W18B-INT env FC unset is default-OFF");
+    CHECK(nvmtl_air_nir_fc_enabled() == 1, "W18C-INT env FC unset is default-ON");
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+    CHECK(nvmtl_air_nir_fc_enabled() == 0, "W18C-INT env FC=0 is the strict kill-switch");
 
-    if (old_p15) setenv("NVMTL_AIR_COMPILER_PHASE15", p15_copy, 1);
-    if (old_fc) setenv("NVMTL_AIR_COMPILER_FC", fc_copy, 1);
+    if (old_p15) setenv("NVMTL_AIR_COMPILER_PHASE15", p15_copy, 1); else unsetenv("NVMTL_AIR_COMPILER_PHASE15");
+    if (old_fc) setenv("NVMTL_AIR_COMPILER_FC", fc_copy, 1); else unsetenv("NVMTL_AIR_COMPILER_FC");
 }
 
 int main(void)

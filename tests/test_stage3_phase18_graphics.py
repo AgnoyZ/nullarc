@@ -809,8 +809,10 @@ class Phase18MesaIntegrationTests(unittest.TestCase):
             self.assertEqual(tel["graphics_compile_failures"], "0", tel)
             self.assertIsNone(isa)
 
-        # FC opt-in unset -> fail-closed pre-dlopen even for a module with optional-only metadata.
-        r = gfx_fc(ps, "fragment", "0:3:2.5", {}, g2=False)
+        # Wave 18C (Item 273): FC is graduated default-ON; exact FC=0 overrides PHASE15=1 and fails closed
+        # pre-dlopen even for a module with optional-only metadata.
+        r = gfx_fc(ps, "fragment", "0:3:2.5",
+                   {"NVMTL_AIR_COMPILER_PHASE15": "1", "NVMTL_AIR_COMPILER_FC": "0"}, g2=False)
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         st, tel, isa = parse_gfx_output(r.stdout + r.stderr)
         self.assertEqual(st["rc"], "-6", st)
@@ -819,6 +821,14 @@ class Phase18MesaIntegrationTests(unittest.TestCase):
                       st.get("diag", ""), st)
         self.assertEqual(tel["dlopen_ok"], "0", tel)
         self.assertIsNone(isa)
+
+        # FC unset (no PHASE15) admits the optional-only FC module by default (graduated Wave 18C contract).
+        r = gfx_fc(ps, "fragment", "0:3:2.5", {}, g2=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st, tel, isa = parse_gfx_output(r.stdout + r.stderr)
+        self.assertEqual(st["rc"], "0", st)
+        self.assertEqual(tel["graphics_hits"], "1", tel)
+        self.assertTrue(isa and isa[-1] == 0xBFB00000)
 
         # Optional FC omitted -> deterministic default fold identical to explicit zero, distinct from nonzero.
         for fixture, stage, base_spec, explicit_zero, explicit_one in (

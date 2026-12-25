@@ -220,7 +220,8 @@ class Wave9AG2AirNirContractTests(unittest.TestCase):
             "nvmtl_g1_runtime_compile_graphics_air_direct",
             "attr_ring_sgpr_offset must follow the buffer BDAs",
             "desc_table_sgpr_offset must follow the buffer BDAs",
-            "SPI_BARYC_CNTL must be 0x00020000",
+            # Wave 18C (Item 273): shared GFX11 1x SPI_BARYC_CNTL whitelist diagnostic.
+            "PS SPI_BARYC_CNTL=0x%08x SPI_PS_INPUT_ENA=0x%08x invalid (allowed 0x00020000, or 0x00000000 with POS_FLOAT_ENA; ",
             "SPI_PS_IN_CONTROL missing PS_W32_EN",
             "GE_PC_ALLOC derivation from RSRC4",
             "NULLARC_AIR_NIR_GFX_SGPR_NONE",

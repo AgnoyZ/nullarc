@@ -15,8 +15,9 @@ wiring that both tracks documented as integration gaps:
   * NVMTLDevice.m + nvmtl_g2_runtime_plan_surface_backing(): bounded linear 2D-array VMID-B backing
     (1 mip, 1 sample, 2..8 layers, slice_stride = pitch * height, <= 64 MiB) gated on the same opt-in.
   * NVMTLObjects.m replaceRegion: copies CPU uploads into the linear _g2NativeBuf plane and marks A/B
-    coherent (nvmtl_vk_native_buf_mark_cpu_upload) without latching a spurious RADV desync.
-  * Frozen opt-in gates (FC / GFX_TEX_EXT exact "1", default OFF) and kKextBuild=36 unchanged.
+    coherent (nvmtl_vk_native_buf_mark_cpu_upload_ex) without latching a spurious RADV desync.
+  * Frozen opt-in gates (GFX_TEX_EXT exact "1", default OFF; Wave 18C FC default-ON with FC=0 kill-switch)
+    and kKextBuild=36 unchanged.
 
 Strictly offline: compiles/runs tests/test_wave17_integration_core.c under ASan + UBSan (nice -n 15)
 and performs static source-contract checks. Zero live GPU/Metal probes, zero sudo.
@@ -114,18 +115,23 @@ class Wave17IntegrationWiringTests(unittest.TestCase):
     def test_replace_region_cpu_upload_into_g2_native_buf(self) -> None:
         objs = read(SRC / "NVMTLObjects.m")
         self.assertIn("static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level, uint32_t slice,", objs)
-        self.assertIn("nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, _baseSlice, region, bytes, row)", objs)
-        self.assertIn("nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, (uint32_t)slice + _baseSlice, region, bytes, row)", objs)
-        self.assertIn("nvmtl_vk_native_buf_mark_cpu_upload(root->_g2NativeBuf);", objs)
+        self.assertIn("nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, _baseSlice,", objs)
+        self.assertIn("nvmtl_g2_native_buf_upload_region(nbRoot, (uint32_t)level + _baseLevel, dst_slice,", objs)
+        # Wave 18C W18C-NM3 (Item 273): full-plane proof threaded into mark_cpu_upload_ex; partial uploads
+        # pass full_plane = 0 (fail-closed for the sticky desync latch).
+        self.assertIn("nvmtl_vk_native_buf_mark_cpu_upload_ex(root->_g2NativeBuf, full_plane);", objs)
+        self.assertNotIn("nvmtl_vk_native_buf_mark_cpu_upload(root->_g2NativeBuf);", objs)
         vk = read(SRC / "nvmtl_vk.c")
         self.assertIn("void nvmtl_vk_native_buf_mark_cpu_upload(void *p)", vk)
-        self.assertIn("if (!nb->desync) nvmtl_coh_mark_both_clean(&nb->coh);", vk)
+        self.assertIn("nvmtl_coh_mark_both_clean(&nb->coh);", vk)
+        self.assertIn("if (full_plane && nvmtl_coh_mark_full_cpu_upload(&nb->coh)) {", vk)
         drv_h = read(SRC / "nvmtl_native_driver.h")
         self.assertIn("void nvmtl_vk_native_buf_mark_cpu_upload(void *nb);", drv_h)
+        self.assertIn("void nvmtl_vk_native_buf_mark_cpu_upload_ex(void *nb, int full_plane);", drv_h)
 
     def test_frozen_optin_gates_and_kext_build(self) -> None:
         lc = read(SRC / "nvmtl_air_nir_loader.c")
-        # GFX_TEX_EXT / FC stay exact "1" opt-ins (default OFF).
+        # GFX_TEX_EXT stays an exact "1" opt-in (default OFF); Wave 18C FC is default-ON via its own selector.
         self.assertIn("gfx_tex_ext_env[0] == '1' && gfx_tex_ext_env[1] == '\\0'", lc)
         self.assertIn("return nvmtl_air_nir_gfx_tex_ext_selected(getenv(NVMTL_AIR_NIR_ENV_GFX_TEX_EXT)) ||", lc)
         self.assertIn("return nvmtl_air_nir_fc_selected(getenv(NVMTL_AIR_NIR_ENV_PHASE15), getenv(NVMTL_AIR_NIR_ENV_FC));", lc)

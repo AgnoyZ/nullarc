@@ -1200,8 +1200,8 @@ static int try_compile_g2_ps(const char *ll, const nullarc_air_nir_fc_spec_t *fc
 
 static void test_loader_fc_and_gfx_tex_ext(void)
 {
-    /* Pure selector contracts (opt-in exact "1"; default OFF). */
-    CHECK(nvmtl_air_nir_fc_selected(NULL, NULL) == 0 &&
+    /* Wave 18C (Item 273): FC is default-ON; FC=0 is the strict kill-switch overriding PHASE15=1. */
+    CHECK(nvmtl_air_nir_fc_selected(NULL, NULL) == 1 &&
           nvmtl_air_nir_fc_selected("0", "0") == 0 &&
           nvmtl_air_nir_fc_selected("yes", "no") == 0 &&
           nvmtl_air_nir_fc_selected(NULL, "1") == 1 &&
@@ -1209,7 +1209,7 @@ static void test_loader_fc_and_gfx_tex_ext(void)
           nvmtl_air_nir_fc_selected("1", NULL) == 1 &&
           nvmtl_air_nir_fc_selected("1", "1") == 1 &&
           nvmtl_air_nir_fc_selected("1", "0") == 0,
-          "FC selector stays opt-in and exact (granular FC=0 overrides PHASE15=1)");
+          "FC selector graduated default-ON with exact FC=0 kill-switch (overrides PHASE15=1)");
     CHECK(nvmtl_air_nir_gfx_tex_ext_selected(NULL) == 0 &&
           nvmtl_air_nir_gfx_tex_ext_selected("0") == 0 &&
           nvmtl_air_nir_gfx_tex_ext_selected("yes") == 0 &&
@@ -1231,12 +1231,21 @@ static void test_loader_fc_and_gfx_tex_ext(void)
     nullarc_air_nir_graphics_result_t out;
     char err[512];
 
-    /* FC module: refused by default before dlopen; admitted with FC=1 (fails later on bogus dylib). */
+    /* FC module: Wave 18C FC default-ON admits it; FC=0 (overrides PHASE15=1) is the pre-dlopen kill-switch. */
     clear_loader_env();
+    setenv("NVMTL_AIR_COMPILER_PHASE15", "1", 1);
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
     int rc = try_compile_g2_ps(fc_ll, NULL, 0u, &out, err, sizeof err);
     CHECK(rc == NVMTL_AIR_NIR_ERR_UNSUPPORTED && out.reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE &&
           strstr(err, "function constants") != NULL,
-          "FC AIR module fails closed without NVMTL_AIR_COMPILER_FC=1");
+          "FC AIR module fails closed with FC=0 kill-switch overriding PHASE15=1");
+    nvmtl_air_nir_graphics_result_free(&out);
+
+    clear_loader_env();
+    rc = try_compile_g2_ps(fc_ll, NULL, 0u, &out, err, sizeof err);
+    CHECK(rc != NVMTL_AIR_NIR_OK && out.reason == NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE &&
+          strstr(err, "function constants") == NULL,
+          "FC AIR module is admitted by default (Wave 18C graduated FC default-ON)");
     nvmtl_air_nir_graphics_result_free(&out);
 
     clear_loader_env();
@@ -1247,7 +1256,7 @@ static void test_loader_fc_and_gfx_tex_ext(void)
           "FC AIR module is admitted past the gate with NVMTL_AIR_COMPILER_FC=1");
     nvmtl_air_nir_graphics_result_free(&out);
 
-    /* FC spec input alone (even on a non-FC module) is gated without FC=1. */
+    /* FC spec input alone (even on a non-FC module) is gated by the FC=0 kill-switch. */
     nullarc_air_nir_fc_spec_t spec;
     memset(&spec, 0, sizeof spec);
     spec.index = 0u;
@@ -1255,10 +1264,18 @@ static void test_loader_fc_and_gfx_tex_ext(void)
     spec.byte_size = 1u;
     spec.value[0] = 1u;
     clear_loader_env();
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
     rc = try_compile_g2_ps(plain_ll, &spec, 1u, &out, err, sizeof err);
     CHECK(rc == NVMTL_AIR_NIR_ERR_UNSUPPORTED && out.reason == NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE &&
           strstr(err, "function constants") != NULL,
-          "fc_specs input without FC=1 is gated before dlopen");
+          "fc_specs input with FC=0 kill-switch is gated before dlopen");
+    nvmtl_air_nir_graphics_result_free(&out);
+
+    clear_loader_env();
+    rc = try_compile_g2_ps(plain_ll, &spec, 1u, &out, err, sizeof err);
+    CHECK(rc != NVMTL_AIR_NIR_OK && out.reason == NULLARC_AIR_NIR_GFX_REASON_ABI_UNAVAILABLE &&
+          strstr(err, "function constants") == NULL,
+          "fc_specs input is admitted by default (Wave 18C FC default-ON)");
     nvmtl_air_nir_graphics_result_free(&out);
 
     /* texture2d_array: refused by default, admitted with GFX_TEX_EXT=1 or TEX=1. */
