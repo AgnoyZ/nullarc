@@ -1,7 +1,8 @@
 # Item 275 — SceneKit private fragment-buffer G2 safety audit and fail-closed design (1x)
 
 - **Status:** read-only audit (Item 275) plus **offline implementation of the approved A-authoritative
-  A->B Private G2 mirror design (G2-PB1A)**. The new path is behind the default-OFF exact-`"1"` gate
+  A->B Private G2 mirror design (G2-PB1A)**, with the Item 284 Private G2 VA hardening (16-byte
+  alignment, canonical/non-overflowing VA and declared-size/bounds checks). The new path is behind the default-OFF exact-`"1"` gate
   `NVMTL_RENDER_G2_PRIVATE_BUF`; no live deployment, no live GPU run, no hardware probe, and **no completion claim for native SceneKit 1x rendering**.
 - **Scope:** pure userland offline code/test path. The default driver behavior is unchanged and remains
   fail-closed on the SceneKit private fragment buffer (`mask=0x10`); `NVMTL_COMPUTE_P3` cannot unlock
@@ -263,13 +264,18 @@ capture:  {stage, slot, va_b, va_a, native_buf, size, offset, is_private, privat
   binding for every declared slot, and a Private binding is validated as above.
 - **I5 Shape and bounds.** Plain Private buffer (not heap/sub-heap/imported/aliased/no-copy),
   `0 < length <= NVMTL_G2_PMIRROR_MAX_BYTES` (64 MiB), `b_capacity >= len`, `size == len`, `offset <
-  size`, `va_b == b_va + offset`, no 64-bit wrap, and `[va_b, va_b + (size - offset))` lies inside the B
-  BO. Every refusal latches sticky `DESYNC`.
-- **I6 VA and alignment.** The base `b_va` and binding `va_b = b_va + offset` must be non-zero and
-  **4-byte aligned** (the existing G2 BDA requirement); a misaligned base or binding refuses with
-  `va_align4`. The B BO stays inside the reported VMID-B window by allocator construction. Stronger
-  16-byte AIR-promise alignment and declared-argument-span checks remain future hardening and are
-  listed in section 5.7.
+  size`, `offset` 16-byte aligned, `va_b == b_va + offset`, and `[va_b, va_b + (size - offset))` lies
+  inside the B BO. The declared `b_va + offset`, `va_b + (size - offset)` and `b_va + b_capacity`
+  arithmetic is checked for 64-bit overflow and canonical-range containment before any side effect.
+  Every refusal latches sticky `DESYNC`.
+- **I6 VA and alignment.** The base `b_va` and binding `va_b = b_va + offset` must be non-zero,
+  **16-byte aligned** and canonical 48-bit GPU VAs; `offset` is 16-byte aligned, so valid offsets are
+  `0`, `16`, ... up to the last 16-aligned slice (offset `len - 16`). Offsets `4/8/12` (and any other
+  non-16-byte offset) or a misaligned base/binding refuse with `va_align16`; a non-canonical base or
+  binding refuses with `va_noncanonical`; overflow or out-of-bounds arithmetic refuses with `bounds`.
+  All refusals happen on the Private PS/VS validation path (`g2_rt_private_slice_validate()` in
+  `nvmtl_native_render_g2_runtime.c`) and in the mirror policy before any copy, fence, native-read
+  reference or submit. The B BO stays inside the reported VMID-B window by allocator construction.
 - **I7 A-authoritative coherency.** States are `CLEAN` (A and B identical; A authoritative), `DIRTY`
   (A changed; B stale; one-way refresh required), `DESYNC` (sticky fail-closed) and `EMPTY`.
   `B` is never authoritative and there is no B -> A copy. Every A writer must make the mirror DIRTY;
@@ -296,7 +302,7 @@ capture:  {stage, slot, va_b, va_a, native_buf, size, offset, is_private, privat
   `mark_cpu_upload_ex` and `render_io_fill_native` for a G2 private mirror to that refusal; no native
   pass can write B.
 - **I12 Diagnostics.** A private-mirror refusal reports the status name plus `slot`, `offset` and
-  `size` (for example `PS private buffer mirror refused: va_align4 (slot=0 offset=4 size=262144)`);
+  `size` (for example `PS private buffer mirror refused: va_align16 (slot=0 offset=4 size=262144)`);
   no raw GPU VA is logged. The existing non-private refusal substrings are preserved.
 - **I13 Frozen policy.** 4x MSAA (any sample count > 1) remains fail-closed `0x400`/`0x800` even with
   G2-PB1A on; `NVMTL_AIR_COMPILER_GFX_TEX_EXT` exact-1 default-off; `kKextBuild=36`; Wave32 interlock;
@@ -310,10 +316,10 @@ A is authoritative in every non-EMPTY state; B is read-only for native G2.
 
 | Event | Precondition | Action | Next state |
 |---|---|---|---|
-| `init(gate, A, B, b_va, len, cap)` | gate exact "1"; host aliases present; 4-byte aligned VA; size/capacity OK | zero state; A/B already seeded by creation | `CLEAN` |
+| `init(gate, A, B, b_va, len, cap)` | gate exact "1"; host aliases present; 16-byte aligned canonical VA; non-overflowing range; size/capacity OK | zero state; A/B already seeded by creation | `CLEAN` |
 | app CPU touch | ever, Private | refuse + latch `DESYNC`; never touch B | `DESYNC` |
 | `native_write()` | any | increment refusal; latch `DESYNC`; A/B untouched | `DESYNC` |
-| `validate_binding(va_b, size, offset)` | missing alias / bad 4-byte VA / size / bounds / corrupt state | latch `DESYNC` with the exact status | `DESYNC` |
+| `validate_binding(va_b, size, offset)` | missing alias / bad 16-byte or non-canonical VA / overflow / size / bounds / corrupt state | latch `DESYNC` with the exact status | `DESYNC` |
 | `radv_begin()` | no native read in flight else `BUSY` | `radv_refs++`; no B -> A copy; DESYNC stays | unchanged |
 | `radv_end(ok, wrote)` | `radv_refs > 0` | ok && wrote -> `DIRTY` (unless sticky); read-only/failed keeps state; `radv_refs--` | `DIRTY` / unchanged |
 | `radv_abort()` | `radv_refs > 0` | `radv_refs--`; no dirtying | unchanged |
@@ -357,8 +363,10 @@ and the Python model in `tests/test_item275_private_buffer_g2_contract.py` both 
   `ibo_is_private`/`ibo_private_mirror`.
 - `nvmtl_native_render_g2_runtime.c/.h`: capture slot/draw fields, `mark_private_mirror()` API, and
   fail-closed validation for VS, PS, vertex-descriptor buffers and IBO. A private slot without a G2
-  mirror is refused (so a P3-only backing cannot pass); a private mirror refusal carries the exact
-  status and latches `DESYNC` in the policy state.
+  mirror is refused (so a P3-only backing cannot pass). Item 284 adds the 16-byte base/bound VA
+  alignment, canonical-VA, non-overflowing and declared-size/bounds checks on the Private PS/VS
+  validation path; a private mirror refusal carries the exact status and latches `DESYNC` in the
+  policy state with no copy, fence, native-read reference or submit.
 
 ### 5.7 Deliberately not implemented / remaining limits
 
@@ -369,8 +377,9 @@ and the Python model in `tests/test_item275_private_buffer_g2_contract.py` both 
   plan.
 - Unused declared buffer slots (`air.arg_unused`) and PR #244's Managed mirror are not on this base;
   I4 remains future work.
-- 16-byte AIR alignment / declared-argument-span hardening (I6) and `ALIAS_SHADOW`/`ALIAS_TRUE` are not
-  implemented; only 4-byte VA alignment and `ALIAS_HOST` are implemented.
+- `ALIAS_SHADOW`/`ALIAS_TRUE` are not implemented; `ALIAS_HOST` is the implemented alias. The
+  16-byte base/bound VA alignment, canonical/non-overflowing VA and declared-size/bounds checks (I5/I6)
+  are implemented for Private G2 mirrors by Item 284.
 - The A-side host alias still changes the RADV backing of an admitted Private buffer to host-visible
   system memory (same placement trade-off as P3, now gated). A true zero-copy physical alias remains
   future work.
@@ -403,8 +412,9 @@ driver log under `NVMTL_RENDER_G2_LOG=1`, no `NVMTL_COMPUTE_P3`, no compute back
 - **1B private offset 0:** PS reads a `MTLStorageModePrivate` 256 KiB buffer at offset 0 (new gate,
   `ALIAS_HOST`), single draw, single submit, readback compare. Expect native draw, exact pixels, no
   fault.
-- **1C offsets:** repeat 1B at 4-byte-aligned offsets 4, 16, 256, 4096 and the last valid 4-aligned
-  offset; misaligned offsets +1/+2/+3 must refuse `mask=0x10` with zero submissions.
+- **1C offsets:** repeat 1B at 16-byte-aligned offsets 0, 16, 256, 4096 and the last valid 16-aligned
+  offset; offsets 4/8/12 (and any other non-16-byte offset) must refuse `mask=0x10` with zero
+  submissions.
 - **1D Managed only:** synthetic G2 pass with a Managed VBO/IBO, no Private buffer, to separate PR #244's
   Managed mirror path.
 - **1E combined:** Managed VBO/IBO + Private PS buffer, one draw.

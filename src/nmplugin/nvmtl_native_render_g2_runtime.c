@@ -3706,11 +3706,47 @@ const char *nvmtl_g2_runtime_last_error(void)
     return g2_rt_tls_err ? g2_rt_tls_err : "";
 }
 
+/* Item 284: Private G2 bound-slice validation for VS/PS (and indexed IBO) slots.
+ * Enforces the 16-byte Private G2 mirror alignment contract on the base VA and on every
+ * bound VA (base + offset), canonical 48-bit VAs, non-overflowing declared-size/offset
+ * arithmetic, and the declared span remaining inside one canonical range before the
+ * mirror policy checks base/len/capacity consistency and coherency. Every refusal latches
+ * the mirror's sticky DESYNC via nvmtl_g2_pmirror_latch() and has no copy/fence/ref side
+ * effect (nvmtl_g2_pmirror_prepare_native_read() validates before any refresh). */
+static nvmtl_g2_pmirror_status g2_rt_private_slice_validate(nvmtl_g2_pmirror *m,
+                                                             uint64_t va_b,
+                                                             uint64_t declared_size,
+                                                             uint64_t offset)
+{
+    if (!m) return NVMTL_G2_PMIRROR_ERR_ARG;
+    if (m->sticky_desync || m->state == (uint8_t)NVMTL_G2_PMIRROR_STATE_DESYNC)
+        return NVMTL_G2_PMIRROR_ERR_DESYNC;
+    const uint64_t align_mask = (uint64_t)NVMTL_G2_PMIRROR_VA_ALIGN - 1ull;
+    if (m->b_va == 0ull || (m->b_va & align_mask) != 0ull ||
+        va_b == 0ull || (va_b & align_mask) != 0ull ||
+        (offset & align_mask) != 0ull)
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+    if (!g2_rt_canonical_va(m->b_va) || !g2_rt_canonical_va(va_b))
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL);
+    if (declared_size == 0ull)
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH);
+    if (offset >= declared_size)
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    const uint64_t span = declared_size - offset;
+    if (va_b > UINT64_MAX - span)
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    const uint64_t last = va_b + (span - 1ull);
+    if (!g2_rt_canonical_va(last) || ((last >> 47) != (va_b >> 47)))
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    return nvmtl_g2_pmirror_validate_binding(m, va_b, declared_size, offset);
+}
+
 /* Item 275: validate one bound native buffer slice. Non-private buffers keep the existing
  * fail-closed check. A MTLStorageModePrivate slot is G2-admissible ONLY with a G2 private
- * mirror (A-authoritative, read-only B; never a compute-P3-only backing): static alignment,
- * bounds/size and sticky-coherency validation is delegated to nvmtl_g2_pmirror_validate_binding(),
- * which latches DESYNC on every refusal. */
+ * mirror (A-authoritative, read-only B; never a compute-P3-only backing): 16-byte/canonical/
+ * non-overflowing VA, declared-size/bounds and sticky-coherency validation is enforced by
+ * g2_rt_private_slice_validate(), which delegates mirror consistency to
+ * nvmtl_g2_pmirror_validate_binding() and latches DESYNC on every refusal. */
 static int g2_rt_slot_native_backing_ok(const g2_rt_buf_slot *s, const char *stage,
                                         uint32_t metal_slot, const char **err)
 {
@@ -3731,7 +3767,7 @@ static int g2_rt_slot_native_backing_ok(const g2_rt_buf_slot *s, const char *sta
             if (err) *err = g2_rt_tls_err_buf;
             return 0;
         }
-        const nvmtl_g2_pmirror_status pst = nvmtl_g2_pmirror_validate_binding(
+        const nvmtl_g2_pmirror_status pst = g2_rt_private_slice_validate(
             (nvmtl_g2_pmirror *)s->private_mirror, s->va_b, s->size, s->offset);
         if (pst != NVMTL_G2_PMIRROR_OK) {
             (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
@@ -6109,7 +6145,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                                "(G2 private mirror absent)";
                     goto fail;
                 }
-                const nvmtl_g2_pmirror_status pst = nvmtl_g2_pmirror_validate_binding(
+                const nvmtl_g2_pmirror_status pst = g2_rt_private_slice_validate(
                     (nvmtl_g2_pmirror *)dd->ibo_private_mirror, dd->ibo_va_b,
                     dd->ibo_buf_size, dd->ibo_offset);
                 if (pst != NVMTL_G2_PMIRROR_OK) {
