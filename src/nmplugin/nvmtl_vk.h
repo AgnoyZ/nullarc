@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "nvmtl_capability_contract.h"
+#include "nvmtl_cmd_cb_guard.h"
 #include "nvmtl_surf_share.h"
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int htype; /* its memory type + 1 when known (0 = unknown) */ nvmtl_ss_grant sharedGrant; /* selector-23 grant this buffer actually wrapped (zero = none): retire it, never assume it */ } nvk_buffer;
