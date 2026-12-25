@@ -825,6 +825,18 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
             timeout_s=900,
         ),
+        SuiteSpec(
+            name="item291-scenekit-pixel-diff",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item291-scenekit-pixel-diff"),
+            description=(
+                "Item 291: SceneKit 1x live snapshot PNG export (explicit live-only --snapshot-out, "
+                "offline gpu_calls=0) and deterministic CPU-only RADV-control pixel diff "
+                "(exact/within/over tolerance, dimensions/format mismatch, malformed PNG); strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
