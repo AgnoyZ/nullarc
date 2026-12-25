@@ -145,7 +145,7 @@ def _discover_auxkc_kext_bundle_paths(runner: common.CommandRunner) -> list[str]
     auxkc = runner.path(common.AUXKC_PATH)
     discovered: dict[str, str] = {}
     if os.path.isfile(auxkc):
-        res = runner.run(["/usr/bin/kmutil", "inspect", "--no-header", "-B", auxkc], timeout=20)
+        res = runner.run([common.tool_bin("KMUTIL", "/usr/bin/kmutil"), "inspect", "--no-header", "-B", auxkc], timeout=20)
         if res.rc == 0:
             for row in common.parse_auxkc_inspect(res.stdout):
                 if row["bundle_id"] and row["path"]:
@@ -203,7 +203,7 @@ def run_trust_sync(
     verified_images: list[dict[str, Any]] = []
 
     for img_path in candidates:
-        cs = runner.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", img_path], timeout=20)
+        cs = runner.run([common.tool_bin("CODESIGN", "/usr/bin/codesign"), "--verify", "--deep", "--strict", img_path], timeout=20)
         if cs.rc != 0:
             raise common.OpsError(
                 f"codesign --verify --deep --strict failed for {img_path}: {cs.stderr or cs.stdout}"
@@ -245,7 +245,7 @@ def run_trust_sync(
         if missing_short:
             raise common.OpsError(f"AuxKC 5-kext guard failed: missing {missing_short}")
         auxkc_cmd = [
-            "/usr/bin/kmutil", "create", "--arch", "x86_64",
+            common.tool_bin("KMUTIL", "/usr/bin/kmutil"), "create", "--arch", "x86_64",
             "--new", "aux",
             "--boot-path", runner.path("/System/Library/KernelCollections/BootKernelExtensions.kc"),
             "--system-path", runner.path("/System/Library/KernelCollections/SystemKernelExtensions.kc"),
@@ -265,7 +265,7 @@ def run_trust_sync(
                 fh.write(plist_xml)
                 fh.flush()
                 os.fsync(fh.fileno())
-            lint = runner.run(["/usr/bin/plutil", "-lint", tmp_plist], timeout=10)
+            lint = runner.run([common.tool_bin("PLUTIL", "/usr/bin/plutil"), "-lint", tmp_plist], timeout=10)
             if lint.rc != 0:
                 raise common.OpsError(f"generated NMTrustList Info.plist failed plutil -lint: {lint.stderr or lint.stdout}")
             os.replace(tmp_plist, target_plist)
@@ -275,7 +275,7 @@ def run_trust_sync(
             raise
 
         # Re-sign the generated NMTrustList.kext ad-hoc so kmutil accepts it
-        sign_res = runner.run(["/usr/bin/codesign", "--force", "--sign", "-", target_kext], timeout=20)
+        sign_res = runner.run([common.tool_bin("CODESIGN", "/usr/bin/codesign"), "--force", "--sign", "-", target_kext], timeout=20)
         if sign_res.rc != 0:
             raise common.OpsError(f"codesign NMTrustList.kext failed: {sign_res.stderr or sign_res.stdout}")
 
@@ -451,7 +451,7 @@ def run_swap(
         live_bundle = runner.path(common.LIVE_BUNDLE_REAL)
         if os.path.realpath(b_abs) == os.path.realpath(live_bundle):
             raise common.OpsError("refusing in-place swap: staged bundle resolves to live bundle")
-        cs = runner.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", b_abs], timeout=20)
+        cs = runner.run([common.tool_bin("CODESIGN", "/usr/bin/codesign"), "--verify", "--deep", "--strict", b_abs], timeout=20)
         if cs.rc != 0:
             raise common.OpsError(f"staged bundle failed codesign --verify --deep --strict: {cs.stderr or cs.stdout}")
         exe_path = os.path.join(b_abs, "Contents", "MacOS", "NVMTLDriver")
@@ -480,7 +480,7 @@ def run_swap(
         live_dylib = runner.path(common.LIVE_NVMTL_REAL + "/" + base)
         if os.path.realpath(d_abs) == os.path.realpath(live_dylib):
             raise common.OpsError(f"refusing in-place swap for {base}")
-        cs = runner.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", d_abs], timeout=20)
+        cs = runner.run([common.tool_bin("CODESIGN", "/usr/bin/codesign"), "--verify", "--deep", "--strict", d_abs], timeout=20)
         if cs.rc != 0:
             raise common.OpsError(f"staged dylib {base} failed codesign --verify --deep --strict: {cs.stderr or cs.stdout}")
         macho = common.parse_macho_info(d_abs)

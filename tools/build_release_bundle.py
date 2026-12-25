@@ -378,6 +378,22 @@ REQUIRED_SUPPORT_FILES: tuple[str, ...] = (
     "THIRD_PARTY_NOTICES.md",
 )
 
+# Self-contained release CLI files bundled at the archive root (no repo checkout needed).
+BUNDLED_CLI_WRAPPER_REL = "nullarc-ctl"
+BUNDLED_CLI_INSTALL_SH_REL = "install.sh"
+BUNDLED_CLI_PACKAGE_REL = "tools/nullarc_ctl"
+BUNDLED_CLI_GEN_CDHASH_REL = "tools/security/gen-cdhash-manifest.py"
+BUNDLED_CLI_ROOT_INSTALL_SH = """#!/bin/sh
+# SPDX-License-Identifier: MIT
+# NullArc self-contained release bootstrap wrapper.
+# Thin convenience wrapper for: ./nullarc-ctl setup "$@"
+# Every mutating setup action still defaults strictly to --dry-run; pass
+# --apply explicitly after reviewing the dry-run plan.
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$HERE/nullarc-ctl" setup "$@"
+"""
+
 # Candidate groups: at least one path in each group must exist in the stage.
 REQUIRED_ONE_OF: tuple[tuple[str, ...], ...] = (
     (
@@ -466,6 +482,7 @@ class BuildResult:
     dry_run: bool = False
     kext_build: int = EXPECTED_KEXT_BUILD
     git_commit: str | None = None
+    bundled_cli_files: list[str] = dataclasses.field(default_factory=list)
     verification: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -484,6 +501,7 @@ class BuildResult:
             "trust_cdhash_count": len(self.trust_cdhashes),
             "trust_cdhashes": self.trust_cdhashes,
             "verified_roundtrip": self.verified_roundtrip,
+            "bundled_cli_files": self.bundled_cli_files,
             "verification": self.verification,
         }
 
@@ -2229,6 +2247,13 @@ def render_release_notes(
     lines.extend(
         [
             "",
+            "## Self-Contained CLI",
+            "",
+            "- The archive root bundles `nullarc-ctl` (stdlib-only Python wrapper), `install.sh`",
+            "  (thin wrapper for `./nullarc-ctl setup`, still defaulting to `--dry-run`),",
+            "  `tools/nullarc_ctl/`, and `tools/security/gen-cdhash-manifest.py`.",
+            "- Guided workflow (no repo checkout needed): `sudo ./nullarc-ctl setup --dry-run` then `--apply`.",
+            "",
             "## Verification",
             "",
             "```sh",
@@ -2278,14 +2303,76 @@ def _deterministic_tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo:
     return info
 
 
+def _bundled_cli_records(
+    repo_root: pathlib.Path,
+    temp_dir: pathlib.Path,
+) -> tuple[list[FileRecord], dict[str, pathlib.Path]]:
+    """Stage the self-contained release CLI files and return records + source map.
+
+    Bundles at the archive root: ``nullarc-ctl`` (wrapper), ``install.sh``
+    (thin wrapper defaulting to --dry-run), ``tools/nullarc_ctl/*.py``
+    (stdlib-only Python package, no ``__pycache__``/``.pyc``), and
+    ``tools/security/gen-cdhash-manifest.py``.
+    """
+    sources: dict[str, pathlib.Path] = {}
+
+    wrapper_src = repo_root / "tools" / "nullarc-ctl"
+    if not wrapper_src.is_file():
+        raise ReleaseError(f"bundled CLI wrapper missing: {wrapper_src}")
+    wrapper_dst = temp_dir / BUNDLED_CLI_WRAPPER_REL
+    shutil.copyfile(wrapper_src, wrapper_dst)
+    wrapper_dst.chmod(0o755)
+    sources[BUNDLED_CLI_WRAPPER_REL] = wrapper_dst
+
+    install_sh_dst = temp_dir / BUNDLED_CLI_INSTALL_SH_REL
+    install_sh_dst.write_text(BUNDLED_CLI_ROOT_INSTALL_SH, encoding="utf-8")
+    install_sh_dst.chmod(0o755)
+    sources[BUNDLED_CLI_INSTALL_SH_REL] = install_sh_dst
+
+    pkg_dir = repo_root / "tools" / "nullarc_ctl"
+    if not pkg_dir.is_dir():
+        raise ReleaseError(f"bundled CLI package directory missing: {pkg_dir}")
+    py_files = sorted(
+        p for p in pkg_dir.iterdir()
+        if p.is_file() and p.suffix == ".py" and "__pycache__" not in p.parts
+    )
+    if not py_files:
+        raise ReleaseError(f"bundled CLI package has no Python files: {pkg_dir}")
+    for py in py_files:
+        rel = f"{BUNDLED_CLI_PACKAGE_REL}/{py.name}"
+        sources[rel] = py
+
+    gen_src = repo_root / "tools" / "security" / "gen-cdhash-manifest.py"
+    if not gen_src.is_file():
+        raise ReleaseError(f"bundled security tool missing: {gen_src}")
+    sources[BUNDLED_CLI_GEN_CDHASH_REL] = gen_src
+
+    records: list[FileRecord] = []
+    for rel in sorted(sources):
+        src = sources[rel]
+        records.append(
+            FileRecord(
+                rel_path=rel,
+                size=src.stat().st_size,
+                sha256=sha256_file(src),
+                is_symlink=False,
+                macho=None,
+            )
+        )
+    return records, sources
+
+
 def create_deterministic_tarball(
     stage_dir: pathlib.Path,
     archive_path: pathlib.Path,
     top_prefix: str,
     records: Sequence[FileRecord],
     manifest_text: str,
+    *,
+    extra_sources: dict[str, pathlib.Path] | None = None,
 ) -> str:
     """Create deterministic gzip-compressed tarball and return its SHA-256."""
+    extra_sources = extra_sources or {}
     # Use gzip.GzipFile(..., mtime=0) so archive bytes are 100% reproducible
     with open(archive_path, "wb") as raw_fh:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
@@ -2305,7 +2392,7 @@ def create_deterministic_tarball(
 
                 # Add all stage files in sorted order
                 for rec in records:
-                    full = stage_dir / rec.rel_path
+                    full = extra_sources.get(rec.rel_path) or (stage_dir / rec.rel_path)
                     arcname = f"{top_prefix}/{rec.rel_path}"
                     ti = tf.gettarinfo(str(full), arcname=arcname)
                     ti = _deterministic_tar_filter(ti)
@@ -2326,6 +2413,73 @@ def create_deterministic_tarball(
     return sha256_file(archive_path)
 
 
+def _verify_bundled_cli_roundtrip(extracted_root: pathlib.Path) -> dict[str, Any]:
+    """Run the extracted self-contained CLI in complete isolation (no repo checkout)."""
+    root = extracted_root
+    ctl = root / BUNDLED_CLI_WRAPPER_REL
+    install_sh = root / BUNDLED_CLI_INSTALL_SH_REL
+    for label, path in (("nullarc-ctl", ctl), ("install.sh", install_sh)):
+        if not path.is_file():
+            raise ReleaseError(f"extracted release missing bundled CLI file: {label}")
+        if not (path.stat().st_mode & 0o111):
+            raise ReleaseError(f"extracted bundled CLI file is not executable: {label}")
+
+    mock_codesign = root / ".nullarc-cli-verify-mock-codesign.sh"
+    mock_codesign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    mock_codesign.chmod(0o755)
+    fake_root = root / ".nullarc-cli-verify-fakeroot"
+    fake_root.mkdir(exist_ok=True)
+
+    env = dict(os.environ)
+    env["NULLARC_CODESIGN_BIN"] = str(mock_codesign)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["NO_COLOR"] = "1"
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env.pop("NULLARC_OCVALIDATE_BIN", None)
+    env.pop("NULLARC_KMUTIL_BIN", None)
+    env.pop("NULLARC_PLUTIL_BIN", None)
+
+    checks: list[tuple[str, list[str]]] = [
+        ("nullarc-ctl --help", [str(ctl), "--help"]),
+        ("nullarc-ctl menu --help", [str(ctl), "menu", "--help"]),
+        ("install.sh --help", [str(install_sh), "--help"]),
+        (
+            "nullarc-ctl setup --dry-run (isolated)",
+            [
+                str(ctl),
+                "setup",
+                "--dry-run",
+                "--force-preflight",
+                "--no-auxkc",
+                "--root",
+                str(fake_root),
+            ],
+        ),
+    ]
+    results: dict[str, bool] = {}
+    for label, argv in checks:
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ReleaseError(f"bundled CLI round-trip check failed for {label}: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise ReleaseError(
+                f"bundled CLI round-trip check failed for {label} (rc={proc.returncode}): {detail}"
+            )
+        results[label] = True
+    return results
+
+
 def verify_roundtrip_archive(
     archive_path: pathlib.Path,
     sha256sums_path: pathlib.Path,
@@ -2334,6 +2488,7 @@ def verify_roundtrip_archive(
     *,
     expected_cdhashes: Sequence[str] | set[str] | None = None,
     expected_version: str | None = None,
+    verify_bundled_cli: bool = False,
 ) -> dict[str, Any]:
     """Extract tarball into an isolated temp dir and verify every SHA-256 checksum."""
     # 0. Validate MANIFEST schema and contents before trusting it
@@ -2443,11 +2598,16 @@ def verify_roundtrip_archive(
         if extra:
             raise ReleaseError(f"unexpected unmanifested file(s) in archive: {', '.join(extra)}")
 
+        bundled_cli = None
+        if verify_bundled_cli:
+            bundled_cli = _verify_bundled_cli_roundtrip(extracted_root)
+
     return {
         "verified_sha256sums": verified_sums,
         "verified_files": checked_files,
         "manifest_entries": manifest_data["file_count"],
         "manifest_cdhashes": len(manifest_data["cdhashes"]),
+        "bundled_cli_roundtrip": bundled_cli,
     }
 
 
@@ -3119,54 +3279,74 @@ def build_release_bundle(
         sha256sums_path = work_out / "SHA256SUMS.txt"
         release_notes_path = work_out / "RELEASE_NOTES.md"
 
-        manifest_text = render_manifest(
-            version,
-            records,
-            trust_cdhashes,
-            kext_build=verification["kext_build"],
-            verification=verification,
-            release_profile=profile,
-        )
-        validate_manifest_text(
-            manifest_text,
-            version=version,
-            expected_cdhashes=trust_cdhashes,
-        )
-        manifest_path.write_text(manifest_text, encoding="utf-8")
+        # Bundle the self-contained release CLI (wrapper, install.sh, package, security tool).
+        cli_tmp_ctx = tempfile.TemporaryDirectory(prefix="nullarc-cli-bundle-")
+        try:
+            bundled_records, bundled_sources = _bundled_cli_records(
+                root, pathlib.Path(cli_tmp_ctx.name)
+            )
+            all_records = sorted(
+                [*records, *bundled_records], key=lambda r: r.rel_path
+            )
+            bundled_cli_files = [r.rel_path for r in bundled_records]
+            verification["bundled_cli_files"] = bundled_cli_files
 
-        archive_sha256 = create_deterministic_tarball(
-            stage_path, archive_path, top_prefix, records, manifest_text
-        )
+            manifest_text = render_manifest(
+                version,
+                all_records,
+                trust_cdhashes,
+                kext_build=verification["kext_build"],
+                verification=verification,
+                release_profile=profile,
+            )
+            validate_manifest_text(
+                manifest_text,
+                version=version,
+                expected_cdhashes=trust_cdhashes,
+            )
+            manifest_path.write_text(manifest_text, encoding="utf-8")
 
-        notes_text = render_release_notes(
-            version=version,
-            archive_name=archive_name,
-            archive_sha256=archive_sha256,
-            records=records,
-            trust_cdhashes=trust_cdhashes,
-            git_commit=git_commit,
-            verification=verification,
-        )
-        release_notes_path.write_text(notes_text, encoding="utf-8")
+            archive_sha256 = create_deterministic_tarball(
+                stage_path,
+                archive_path,
+                top_prefix,
+                all_records,
+                manifest_text,
+                extra_sources=bundled_sources,
+            )
 
-        # Deterministic SHA256SUMS.txt covering all emitted release artifacts
-        sums_entries = [
-            (archive_sha256, archive_name),
-            (sha256_file(manifest_path), manifest_path.name),
-            (sha256_file(release_notes_path), release_notes_path.name),
-        ]
-        sha256sums_text = "".join(f"{h}  {name}\n" for h, name in sums_entries)
-        sha256sums_path.write_text(sha256sums_text, encoding="utf-8")
+            notes_text = render_release_notes(
+                version=version,
+                archive_name=archive_name,
+                archive_sha256=archive_sha256,
+                records=all_records,
+                trust_cdhashes=trust_cdhashes,
+                git_commit=git_commit,
+                verification=verification,
+            )
+            release_notes_path.write_text(notes_text, encoding="utf-8")
 
-        # Full round-trip extraction & SHA-256 verification
-        verify_roundtrip_archive(
-            archive_path,
-            sha256sums_path,
-            manifest_path,
-            top_prefix,
-            expected_cdhashes=trust_cdhashes,
-            expected_version=version,
-        )
+            # Deterministic SHA256SUMS.txt covering all emitted release artifacts
+            sums_entries = [
+                (archive_sha256, archive_name),
+                (sha256_file(manifest_path), manifest_path.name),
+                (sha256_file(release_notes_path), release_notes_path.name),
+            ]
+            sha256sums_text = "".join(f"{h}  {name}\n" for h, name in sums_entries)
+            sha256sums_path.write_text(sha256sums_text, encoding="utf-8")
+
+            # Full round-trip extraction, SHA-256 verification, and isolated CLI execution
+            verify_roundtrip_archive(
+                archive_path,
+                sha256sums_path,
+                manifest_path,
+                top_prefix,
+                expected_cdhashes=trust_cdhashes,
+                expected_version=version,
+                verify_bundled_cli=True,
+            )
+        finally:
+            cli_tmp_ctx.cleanup()
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -3190,13 +3370,14 @@ def build_release_bundle(
         manifest_path=manifest_path_str,
         sha256sums_path=sha256sums_path_str,
         release_notes_path=release_notes_path_str,
-        file_count=len(records),
+        file_count=len(records) + len(verification.get("bundled_cli_files", [])),
         trust_cdhashes=trust_cdhashes,
         macho_records=[r for r in records if r.macho is not None],
         verified_roundtrip=True,
         dry_run=dry_run,
         kext_build=verification["kext_build"],
         git_commit=git_commit,
+        bundled_cli_files=list(verification.get("bundled_cli_files", [])),
         verification=verification,
     )
 
