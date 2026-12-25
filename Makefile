@@ -3108,6 +3108,7 @@ $(TEST_BIN_DIR)/test_wave18c_coherency: tests/test_wave18c_coherency.c \
 $(TEST_BIN_DIR)/test_wave18c_integration_cross_track: tests/test_wave18c_integration_cross_track.c \
         src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_g2_private_mirror.h \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
@@ -3170,8 +3171,20 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
+
+# ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
+$(TEST_BIN_DIR)/test_g2_private_mirror: tests/test_g2_private_mirror.c \
+        src/nmplugin/nvmtl_g2_private_mirror.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+.PHONY: test-item275-g2-private-buffer
+test-item275-g2-private-buffer: $(TEST_BIN_DIR)/test_g2_private_mirror
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_g2_private_mirror
+	python3 -B tests/test_item275_private_buffer_g2_contract.py
+	@echo "test-item275-g2-private-buffer: OK (Item 275 A-authoritative Private G2 mirror: one-way A->B refresh, fence visibility, native writes refused, sticky rejects; strictly offline)"
 
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e
@@ -3369,6 +3382,7 @@ test-metal-native-render-g1-compositor-probe:
 # Make ZERO IOKit calls, ZERO GPU submissions, and ZERO WindowServer touches.
 $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        src/nmplugin/nvmtl_g2_private_mirror.h \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \

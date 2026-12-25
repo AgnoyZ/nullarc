@@ -11,6 +11,7 @@
  * Compiles standalone under -std=c11 -Wall -Wextra -Werror with ASan+UBSan.
  */
 #include "nvmtl_native_render_g2_runtime.h"
+#include "nvmtl_g2_private_mirror.h"   /* Item 275: fail-closed A-authoritative Private G2 buffer mirror */
 
 #include <math.h>
 #include <pthread.h>
@@ -931,6 +932,10 @@ typedef struct {
     uint64_t size;
     uint64_t offset;
     uint32_t stride;
+    /* Item 275: MTLStorageModePrivate binding + opaque nvmtl_g2_pmirror * (NULL when the G2
+     * private gate is off or the backing is a compute-P3-only private buffer). */
+    uint8_t  is_private;
+    void    *private_mirror;
 } g2_rt_buf_slot;
 
 typedef struct {
@@ -1866,6 +1871,24 @@ void nvmtl_g2_runtime_capture_set_fragment_buffer(nvmtl_g2_runtime_capture *cap,
     if (native_buf) {
         const uint64_t base_va = (va_b >= offset) ? (va_b - offset) : va_b;
         nvmtl_g2_runtime_capture_add_native_buf(cap, native_buf, base_va, size);
+    }
+}
+
+void nvmtl_g2_runtime_capture_mark_private_mirror(nvmtl_g2_runtime_capture *cap,
+                                                  int is_fragment, uint32_t slot,
+                                                  void *private_mirror)
+{
+    if (!cap || cap->finalized) return;
+    if (is_fragment) {
+        if (slot >= NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS) return;
+        if ((cap->fbuf_mask & (1u << slot)) == 0u) return;
+        cap->fbufs[slot].is_private = 1u;
+        cap->fbufs[slot].private_mirror = private_mirror;
+    } else {
+        if (slot >= NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) return;
+        if ((cap->vbuf_mask & (1u << slot)) == 0u) return;
+        cap->vbufs[slot].is_private = 1u;
+        cap->vbufs[slot].private_mirror = private_mirror;
     }
 }
 
@@ -3681,6 +3704,54 @@ static _Thread_local char g2_rt_tls_err_buf[512];
 const char *nvmtl_g2_runtime_last_error(void)
 {
     return g2_rt_tls_err ? g2_rt_tls_err : "";
+}
+
+/* Item 275: validate one bound native buffer slice. Non-private buffers keep the existing
+ * fail-closed check. A MTLStorageModePrivate slot is G2-admissible ONLY with a G2 private
+ * mirror (A-authoritative, read-only B; never a compute-P3-only backing): static alignment,
+ * bounds/size and sticky-coherency validation is delegated to nvmtl_g2_pmirror_validate_binding(),
+ * which latches DESYNC on every refusal. */
+static int g2_rt_slot_native_backing_ok(const g2_rt_buf_slot *s, const char *stage,
+                                        uint32_t metal_slot, const char **err)
+{
+    if (err) *err = stage;
+    if (!s || !s->native_buf) {
+        (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                       "%s buffer binding lacks valid aligned native VMID B backing", stage);
+        g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+        if (err) *err = g2_rt_tls_err_buf;
+        return 0;
+    }
+    if (s->is_private) {
+        if (!s->private_mirror) {
+            (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                           "%s buffer binding lacks valid aligned native VMID B backing "
+                           "(private slot=%u; G2 private mirror absent)", stage, metal_slot);
+            g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+            if (err) *err = g2_rt_tls_err_buf;
+            return 0;
+        }
+        const nvmtl_g2_pmirror_status pst = nvmtl_g2_pmirror_validate_binding(
+            (nvmtl_g2_pmirror *)s->private_mirror, s->va_b, s->size, s->offset);
+        if (pst != NVMTL_G2_PMIRROR_OK) {
+            (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                           "%s private buffer mirror refused: %s (slot=%u offset=%llu size=%llu)",
+                           stage, nvmtl_g2_pmirror_status_name(pst), metal_slot,
+                           (unsigned long long)s->offset, (unsigned long long)s->size);
+            g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+            if (err) *err = g2_rt_tls_err_buf;
+            return 0;
+        }
+        return 1;
+    }
+    if (!g2_rt_va_aligned(s->va_b, 4u) || s->size == 0ull || s->offset >= s->size) {
+        (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                       "%s buffer binding lacks valid aligned native VMID B backing", stage);
+        g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+        if (err) *err = g2_rt_tls_err_buf;
+        return 0;
+    }
+    return 1;
 }
 
 static _Thread_local int g2_rt_suppress_telemetry = 0;
@@ -5919,9 +5990,10 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         for (uint32_t b = 0u; b < vs_nb; b++) {
             const uint32_t slot = vs_decl[b];
             const g2_rt_buf_slot *vb = &cap->draw_vs_bufs[i][slot];
-            if (!vb->native_buf || !g2_rt_va_aligned(vb->va_b, 4u) || vb->size == 0ull || vb->offset >= vb->size) {
+            const char *berr = NULL;
+            if (!g2_rt_slot_native_backing_ok(vb, "VS", slot, &berr)) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "VS buffer binding lacks valid aligned native VMID B backing";
+                fail_msg = berr ? berr : "VS buffer binding lacks valid aligned native VMID B backing";
                 goto fail;
             }
             d->vs.buffer_vas[b] = vb->va_b;
@@ -5986,9 +6058,10 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         for (uint32_t b = 0u; b < ps_nb; b++) {
             const uint32_t slot = ps_decl[b];
             const g2_rt_buf_slot *fb = &cap->draw_ps_bufs[i][slot];
-            if (!fb->native_buf || !g2_rt_va_aligned(fb->va_b, 4u) || fb->size == 0ull || fb->offset >= fb->size) {
+            const char *berr = NULL;
+            if (!g2_rt_slot_native_backing_ok(fb, "PS", slot, &berr)) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "PS buffer binding lacks valid aligned native VMID B backing";
+                fail_msg = berr ? berr : "PS buffer binding lacks valid aligned native VMID B backing";
                 goto fail;
             }
             d->ps.buffer_vas[b] = fb->va_b;
@@ -6028,6 +6101,28 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             }
             if (!dd->ibo_native_buf) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "index buffer lacks native VMID B backing"; goto fail;
+            }
+            if (dd->ibo_is_private) {
+                if (!dd->ibo_private_mirror) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = "index buffer private binding lacks valid aligned native VMID B backing "
+                               "(G2 private mirror absent)";
+                    goto fail;
+                }
+                const nvmtl_g2_pmirror_status pst = nvmtl_g2_pmirror_validate_binding(
+                    (nvmtl_g2_pmirror *)dd->ibo_private_mirror, dd->ibo_va_b,
+                    dd->ibo_buf_size, dd->ibo_offset);
+                if (pst != NVMTL_G2_PMIRROR_OK) {
+                    (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                                   "index private buffer mirror refused: %s (offset=%llu size=%llu)",
+                                   nvmtl_g2_pmirror_status_name(pst),
+                                   (unsigned long long)dd->ibo_offset,
+                                   (unsigned long long)dd->ibo_buf_size);
+                    g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = g2_rt_tls_err_buf;
+                    goto fail;
+                }
             }
             const uint32_t elem = (dd->mtl_index_type == NVMTL_G2_MTL_INDEX_UINT32) ? 4u : 2u;
             if (!g2_rt_va_aligned(dd->ibo_va_b, elem) || (dd->ibo_offset % elem) != 0u ||
@@ -6070,9 +6165,12 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 const uint32_t metal_bi = at->buffer_index;
                 const nvmtl_g2_runtime_vertex_layout *ly = &pdi->vertex_layouts[metal_bi];
                 const g2_rt_buf_slot *vb = &cap->draw_vs_bufs[i][metal_bi];
-                if ((cap->draw_vs_buf_mask[i] & (1u << metal_bi)) == 0u || !vb->native_buf ||
-                    !g2_rt_va_aligned(vb->va_b, 4u) || vb->size == 0ull || vb->offset >= vb->size) {
-                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex descriptor buffer lacks native backing"; goto fail;
+                const char *berr = NULL;
+                if ((cap->draw_vs_buf_mask[i] & (1u << metal_bi)) == 0u ||
+                    !g2_rt_slot_native_backing_ok(vb, "vertex descriptor", metal_bi, &berr)) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = berr ? berr : "vertex descriptor buffer lacks native backing";
+                    goto fail;
                 }
                 const uint32_t stride = ly->stride_dynamic ? vb->stride : ly->stride_bytes;
                 if (stride == 0u || stride > 0x3FFFu) {
