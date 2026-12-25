@@ -20,8 +20,8 @@
  * STICKY FAIL-CLOSED: every rejection listed below latches sticky_desync = 1 and state =
  * DESYNC; later admission/read attempts keep refusing until the buffer is recreated:
  *   - missing host alias (A or B CPU mapping absent)
- *   - invalid 4-byte binding/base VA alignment
- *   - size / capacity / offset / VA-range mismatch (bounds)
+ *   - zero, non-16-byte-aligned or non-canonical binding/base VA (base plus offset)
+ *   - overflowing VA range, declared-size mismatch or out-of-bounds slot (bounds)
  *   - unresolved dirty or coherency state (dirty with refs in flight, unknown state,
  *     corrupt state, fence failure)
  *   - any native write request (a read-only mirror never accepts a native write)
@@ -51,14 +51,15 @@ extern "C" {
 /* Exact-"1" default-OFF opt-in gate; never enabled by the compute P3 gate. */
 #define NVMTL_G2_PMIRROR_ENV "NVMTL_RENDER_G2_PRIVATE_BUF"
 #define NVMTL_G2_PMIRROR_MAX_BYTES (64ull << 20)
-#define NVMTL_G2_PMIRROR_VA_ALIGN 4u
+#define NVMTL_G2_PMIRROR_VA_ALIGN 16u
 
 typedef enum {
     NVMTL_G2_PMIRROR_OK = 0,
     NVMTL_G2_PMIRROR_ERR_ARG,
     NVMTL_G2_PMIRROR_ERR_GATE_OFF,
     NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS,
-    NVMTL_G2_PMIRROR_ERR_VA_ALIGN4,
+    NVMTL_G2_PMIRROR_ERR_VA_ALIGN16,
+    NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL,
     NVMTL_G2_PMIRROR_ERR_BOUNDS,
     NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH,
     NVMTL_G2_PMIRROR_ERR_DIRTY_STATE,
@@ -78,7 +79,7 @@ typedef enum {
 typedef struct nvmtl_g2_pmirror {
     void    *a_host;          /* VMID-A host alias (RADV-mapped Private buffer); required */
     void    *b_host;          /* VMID-B host map (mirror); required */
-    uint64_t b_va;            /* VMID-B base GPUVA, 4-byte aligned and non-zero */
+    uint64_t b_va;            /* VMID-B base GPUVA, 16-byte aligned, canonical and non-zero */
     uint64_t len;             /* logical MTLBuffer length */
     uint64_t b_capacity;      /* VMID-B BO byte capacity (>= len) */
     uint32_t radv_refs;       /* in-flight RADV submission references (A is authoritative) */
@@ -106,6 +107,31 @@ static inline int nvmtl_g2_pmirror_env_selected(const char *env)
     return (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
 }
 
+/* Canonical 48-bit GPUVA check shared with the G2 runtime (low and high canonical halves). */
+static inline int nvmtl_g2_pmirror_canonical_va(uint64_t va)
+{
+    if (va == 0ull) return 0;
+    const uint64_t upper = va >> 47;
+    return (upper == 0ull || upper == 0x1FFFFull) ? 1 : 0;
+}
+
+static inline int nvmtl_g2_pmirror_va_ok(uint64_t va)
+{
+    if (va == 0ull || (va & (NVMTL_G2_PMIRROR_VA_ALIGN - 1u)) != 0ull) return 0;
+    return nvmtl_g2_pmirror_canonical_va(va);
+}
+
+/* A declared byte range [va, va + span) must be non-empty, must not wrap 64 bits, and its
+ * last byte must remain canonical in the same 48-bit canonical half as va. */
+static inline int nvmtl_g2_pmirror_range_ok(uint64_t va, uint64_t span)
+{
+    if (span == 0ull || !nvmtl_g2_pmirror_canonical_va(va)) return 0;
+    if (span > UINT64_MAX - va) return 0;
+    const uint64_t last = va + (span - 1ull);
+    if (!nvmtl_g2_pmirror_canonical_va(last)) return 0;
+    return ((last >> 47) == (va >> 47)) ? 1 : 0;
+}
+
 static inline int nvmtl_g2_pmirror_eligible(int gate_selected, int storage_private, int plain, uint64_t len)
 {
     if (!gate_selected || !storage_private || !plain) return 0;
@@ -131,7 +157,8 @@ static inline const char *nvmtl_g2_pmirror_status_name(nvmtl_g2_pmirror_status s
     case NVMTL_G2_PMIRROR_ERR_ARG:             return "arg";
     case NVMTL_G2_PMIRROR_ERR_GATE_OFF:        return "gate_off";
     case NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS:   return "missing_host_alias";
-    case NVMTL_G2_PMIRROR_ERR_VA_ALIGN4:       return "va_align4";
+    case NVMTL_G2_PMIRROR_ERR_VA_ALIGN16:      return "va_align16";
+    case NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL: return "va_noncanonical";
     case NVMTL_G2_PMIRROR_ERR_BOUNDS:          return "bounds";
     case NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH:   return "size_mismatch";
     case NVMTL_G2_PMIRROR_ERR_DIRTY_STATE:     return "dirty_state";
@@ -168,9 +195,14 @@ static inline nvmtl_g2_pmirror_status nvmtl_g2_pmirror_init(nvmtl_g2_pmirror *m,
     if (!gate_on) return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_GATE_OFF);
     if (!a_host || !b_host) return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS);
     if (b_va == 0ull || (b_va & (NVMTL_G2_PMIRROR_VA_ALIGN - 1u)) != 0ull)
-        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_ALIGN4);
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+    if (!nvmtl_g2_pmirror_canonical_va(b_va))
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL);
     if (len == 0ull || len > NVMTL_G2_PMIRROR_MAX_BYTES || b_capacity < len)
         return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH);
+    if (b_capacity > UINT64_MAX - b_va || !nvmtl_g2_pmirror_range_ok(b_va, len) ||
+        !nvmtl_g2_pmirror_range_ok(b_va, b_capacity))
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_BOUNDS);
     m->a_host = a_host;
     m->b_host = b_host;
     m->b_va = b_va;
@@ -198,15 +230,22 @@ static inline nvmtl_g2_pmirror_status nvmtl_g2_pmirror_validate_binding(nvmtl_g2
     if (m->len == 0ull || m->len > NVMTL_G2_PMIRROR_MAX_BYTES || m->len > m->b_capacity)
         return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH);
     if (m->b_va == 0ull || (m->b_va & (NVMTL_G2_PMIRROR_VA_ALIGN - 1u)) != 0ull ||
-        va_b == 0ull || (va_b & (NVMTL_G2_PMIRROR_VA_ALIGN - 1u)) != 0ull)
-        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_ALIGN4);
+        va_b == 0ull || (va_b & (NVMTL_G2_PMIRROR_VA_ALIGN - 1u)) != 0ull ||
+        (offset & (NVMTL_G2_PMIRROR_VA_ALIGN - 1u)) != 0ull)
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+    if (!nvmtl_g2_pmirror_canonical_va(m->b_va) || !nvmtl_g2_pmirror_canonical_va(va_b))
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL);
+    if (m->b_capacity > UINT64_MAX - m->b_va || !nvmtl_g2_pmirror_range_ok(m->b_va, m->len) ||
+        !nvmtl_g2_pmirror_range_ok(m->b_va, m->b_capacity))
+        return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_BOUNDS);
     if (size == 0ull || size != m->len)
         return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH);
-    if (offset >= size || va_b < m->b_va || (va_b - m->b_va) != offset)
+    if (offset >= size || offset > UINT64_MAX - m->b_va ||
+        va_b != m->b_va + offset)
         return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_BOUNDS);
     const uint64_t span = size - offset;
-    if (va_b > UINT64_MAX - span || span > m->b_capacity ||
-        (va_b - m->b_va) > m->b_capacity - span)
+    if (!nvmtl_g2_pmirror_range_ok(va_b, span) || span > m->b_capacity ||
+        offset > m->b_capacity - span)
         return nvmtl_g2_pmirror_latch(m, NVMTL_G2_PMIRROR_ERR_BOUNDS);
     if (m->state != (uint8_t)NVMTL_G2_PMIRROR_STATE_CLEAN &&
         m->state != (uint8_t)NVMTL_G2_PMIRROR_STATE_DIRTY)
@@ -330,7 +369,9 @@ static inline int nvmtl_g2_pmirror_is_clean(const nvmtl_g2_pmirror *m)
 {
     return (m && m->inited && m->gate_ok && !m->sticky_desync &&
             m->state == (uint8_t)NVMTL_G2_PMIRROR_STATE_CLEAN &&
-            m->a_host && m->b_host && m->len != 0ull && m->len <= m->b_capacity) ? 1 : 0;
+            m->a_host && m->b_host && m->len != 0ull && m->len <= m->b_capacity &&
+            nvmtl_g2_pmirror_va_ok(m->b_va) &&
+            nvmtl_g2_pmirror_range_ok(m->b_va, m->len)) ? 1 : 0;
 }
 
 static inline int nvmtl_g2_pmirror_refs_idle(const nvmtl_g2_pmirror *m)

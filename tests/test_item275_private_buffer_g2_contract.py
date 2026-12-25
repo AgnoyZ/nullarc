@@ -12,8 +12,9 @@ Strictly offline: no Metal device, no GPU, no sudo, no live state, no network. P
      compute-P3-only backing.
   3. The implemented A-authoritative, one-way A->B mirror policy (nvmtl_g2_private_mirror.h) and
      its driver wiring: mirror refresh, fence/visibility order, sticky rejects (missing host alias,
-     invalid 4-byte VA alignment, bounds/size mismatch, unresolved dirty/coherency state), and
-     refused native writes.
+     invalid 16-byte VA alignment (offsets 0/16 valid; 4/8/12 and misaligned bases refused),
+     non-canonical VAs, overflowing or out-of-bounds ranges, bounds/size mismatch, unresolved
+     dirty/coherency state), and refused native writes.
   4. An executable Python model of the same policy for cross-checking the C policy and the doc.
 """
 from __future__ import annotations
@@ -54,7 +55,7 @@ DOC = "docs/item275-private-buffer-g2-safety-audit.md"
 # ---- Python model of the implemented policy (specification cross-check) ------------------------
 PMIRROR_ENV = "NVMTL_RENDER_G2_PRIVATE_BUF"
 PMIRROR_MAX_BYTES = 64 * 1024 * 1024
-PMIRROR_ALIGN = 4
+PMIRROR_ALIGN = 16
 STATES = frozenset({"EMPTY", "CLEAN", "DIRTY", "DESYNC"})
 ALIAS_KINDS = frozenset({"ALIAS_HOST", "ALIAS_SHADOW", "ALIAS_TRUE", "ALIAS_NONE"})
 
@@ -65,6 +66,24 @@ def env_selected(env):
 
 def eligible(gate, storage_private, plain, length):
     return bool(gate and storage_private and plain and 0 < length <= PMIRROR_MAX_BYTES)
+
+
+U64_MAX = (1 << 64) - 1
+
+
+def canonical_va(va: int) -> bool:
+    if va == 0:
+        return False
+    return (va >> 47) in (0, 0x1FFFF)
+
+
+def range_ok(va: int, span: int) -> bool:
+    if span == 0 or not canonical_va(va):
+        return False
+    if span > U64_MAX - va:
+        return False
+    last = va + span - 1
+    return canonical_va(last) and (last >> 47) == (va >> 47)
 
 
 class Refused(Exception):
@@ -109,9 +128,14 @@ class MirrorModel:
         if not (self.a_host and self.b_host):
             return self._latch("missing_host_alias")
         if self.b_va == 0 or self.b_va % PMIRROR_ALIGN:
-            return self._latch("va_align4")
+            return self._latch("va_align16")
+        if not canonical_va(self.b_va):
+            return self._latch("va_noncanonical")
         if self.length == 0 or self.length > PMIRROR_MAX_BYTES or self.cap < self.length:
             return self._latch("size_mismatch")
+        if self.cap > U64_MAX - self.b_va or not range_ok(self.b_va, self.length) or \
+                not range_ok(self.b_va, self.cap):
+            return self._latch("bounds")
         self.state = "CLEAN"
         return "ok"
 
@@ -124,14 +148,20 @@ class MirrorModel:
             return self._latch("missing_host_alias")
         if self.length == 0 or self.length > PMIRROR_MAX_BYTES or self.length > self.cap:
             return self._latch("size_mismatch")
-        if self.b_va == 0 or self.b_va % PMIRROR_ALIGN or va_b == 0 or va_b % PMIRROR_ALIGN:
-            return self._latch("va_align4")
+        if self.b_va == 0 or self.b_va % PMIRROR_ALIGN or va_b == 0 or \
+                va_b % PMIRROR_ALIGN or offset % PMIRROR_ALIGN:
+            return self._latch("va_align16")
+        if not canonical_va(self.b_va) or not canonical_va(va_b):
+            return self._latch("va_noncanonical")
+        if self.cap > U64_MAX - self.b_va or not range_ok(self.b_va, self.length) or \
+                not range_ok(self.b_va, self.cap):
+            return self._latch("bounds")
         if size == 0 or size != self.length:
             return self._latch("size_mismatch")
-        if offset >= size or va_b < self.b_va or (va_b - self.b_va) != offset:
+        if offset >= size or offset > U64_MAX - self.b_va or va_b != self.b_va + offset:
             return self._latch("bounds")
         span = size - offset
-        if va_b + span - 1 > (1 << 64) - 1 or span > self.cap or (va_b - self.b_va) > self.cap - span:
+        if not range_ok(va_b, span) or span > self.cap or offset > self.cap - span:
             return self._latch("bounds")
         if self.state not in ("CLEAN", "DIRTY"):
             return self._latch("dirty_state")
@@ -258,14 +288,17 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
         self.check_tokens(h, (
             '#define NVMTL_G2_PMIRROR_ENV "NVMTL_RENDER_G2_PRIVATE_BUF"',
             "#define NVMTL_G2_PMIRROR_MAX_BYTES (64ull << 20)",
-            "#define NVMTL_G2_PMIRROR_VA_ALIGN 4u",
+            "#define NVMTL_G2_PMIRROR_VA_ALIGN 16u",
+            "nvmtl_g2_pmirror_canonical_va",
+            "nvmtl_g2_pmirror_range_ok",
             "nvmtl_g2_pmirror_env_selected",
             "nvmtl_g2_pmirror_eligible",
             "NVMTL_G2_PMIRROR_STATE_CLEAN",
             "NVMTL_G2_PMIRROR_STATE_DIRTY",
             "NVMTL_G2_PMIRROR_STATE_DESYNC",
             "NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS",
-            "NVMTL_G2_PMIRROR_ERR_VA_ALIGN4",
+            "NVMTL_G2_PMIRROR_ERR_VA_ALIGN16",
+            "NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL",
             "NVMTL_G2_PMIRROR_ERR_BOUNDS",
             "NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH",
             "NVMTL_G2_PMIRROR_ERR_DIRTY_STATE",
@@ -359,6 +392,11 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
             "private_mirror",
             "nvmtl_g2_runtime_capture_mark_private_mirror",
             "nvmtl_g2_pmirror_validate_binding(",
+            "g2_rt_private_slice_validate(",
+            "NVMTL_G2_PMIRROR_ERR_VA_ALIGN16",
+            "NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL",
+            "g2_rt_canonical_va",
+            "UINT64_MAX - span",
             "private slot=%u; G2 private mirror absent",
             "private buffer mirror refused: %s",
             "index buffer private binding lacks valid aligned native VMID B backing",
@@ -391,7 +429,8 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
             "h.order[0] == 'C' && h.order[1] == 'F'",
         ), MIRROR_C_TEST)
         for token in ("NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS",
-                      "NVMTL_G2_PMIRROR_ERR_VA_ALIGN4",
+                      "NVMTL_G2_PMIRROR_ERR_VA_ALIGN16",
+            "NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL",
                       "NVMTL_G2_PMIRROR_ERR_BOUNDS",
                       "NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH",
                       "NVMTL_G2_PMIRROR_ERR_DIRTY_STATE",
@@ -406,8 +445,9 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
             "nvmtl_g2_private_mirror.h",
             "CLEAN", "DIRTY", "DESYNC", "EMPTY",
             "ALIAS_HOST", "ALIAS_SHADOW", "ALIAS_TRUE", "ALIAS_NONE",
-            "is_g2_private", "private_mirror", "va_align4",
-            "4-byte aligned",
+            "is_g2_private", "private_mirror", "va_align16", "va_noncanonical",
+            "16-byte aligned", "Item 284", "canonical", "non-overflowing",
+            "declared-size/bounds",
             "0x10", "0x400", "0x800",
             "kKextBuild",
             "NVMTL_AIR_COMPILER_GFX_TEX_EXT",
@@ -464,8 +504,15 @@ class G2PrivateMirrorModelTests(unittest.TestCase):
         cases = [
             (dict(a_host=False), "missing_host_alias"),
             (dict(b_host=False), "missing_host_alias"),
-            (dict(b_va=0x10000002), "va_align4"),
-            (dict(b_va=0), "va_align4"),
+            (dict(b_va=0x10000002), "va_align16"),
+            (dict(b_va=0x10000004), "va_align16"),
+            (dict(b_va=0x10000008), "va_align16"),
+            (dict(b_va=0x1000000c), "va_align16"),
+            (dict(b_va=0), "va_align16"),
+            (dict(b_va=0x0000800000000000), "va_noncanonical"),
+            (dict(b_va=0xFFFF000000000000), "va_noncanonical"),
+            (dict(b_va=0xFFFFFFFFFFFFFF00), "bounds"),
+            (dict(b_va=0x00007FFFFFFFFFF0), "bounds"),
             (dict(length=0), "size_mismatch"),
             (dict(length=PMIRROR_MAX_BYTES + 1, cap=PMIRROR_MAX_BYTES + 1), "size_mismatch"),
             (dict(cap=255), "size_mismatch"),
@@ -490,7 +537,7 @@ class G2PrivateMirrorModelTests(unittest.TestCase):
         self.assertEqual(m.radv_end(ok=True, wrote=True), "ok")
         self.assertEqual(m.state, "DIRTY")
         self.assertEqual(m.radv_write_groups, 1)
-        self.assertEqual(m.prepare_native_read(0x10000000 + 4, 256, 4), "ok")
+        self.assertEqual(m.prepare_native_read(0x10000000 + 16, 256, 16), "ok")
         self.assertEqual(m.state, "CLEAN")
         self.assertEqual((m.refresh_count, m.fence_count), (1, 1))
         self.assertEqual(m.native_read_refs, 1)
@@ -504,11 +551,16 @@ class G2PrivateMirrorModelTests(unittest.TestCase):
         self.assertEqual(m.refresh_count, 1)
         m.native_read_release()
 
-        # A write at offset 16 (4-byte aligned) refreshes A -> B.
+        # Writes at 16-byte-aligned offsets 0 and 16 refresh A -> B; offset 0 path is checked too.
+        self.assertEqual(m.radv_begin(), "ok")
+        self.assertEqual(m.radv_end(ok=True, wrote=True), "ok")
+        self.assertEqual(m.prepare_native_read(0x10000000, 256, 0), "ok")
+        self.assertEqual(m.refresh_count, 2)
+        m.native_read_release()
         self.assertEqual(m.radv_begin(), "ok")
         self.assertEqual(m.radv_end(ok=True, wrote=True), "ok")
         self.assertEqual(m.prepare_native_read(0x10000000 + 16, 256, 16), "ok")
-        self.assertEqual(m.refresh_count, 2)
+        self.assertEqual(m.refresh_count, 3)
         m.native_read_release()
 
     def test_fence_visibility_order_and_failure(self) -> None:
@@ -534,29 +586,67 @@ class G2PrivateMirrorModelTests(unittest.TestCase):
 
     def test_reject_paths_are_sticky(self) -> None:
         cases = [
-            (0x10000000 + 1, 256, 0, "va_align4"),
-            (0x10000000 + 2, 256, 0, "va_align4"),
-            (0x10000000 + 3, 256, 0, "va_align4"),
-            (0, 256, 0, "va_align4"),
+            (0x10000000 + 1, 256, 0, "va_align16"),
+            (0x10000000 + 2, 256, 0, "va_align16"),
+            (0x10000000 + 3, 256, 0, "va_align16"),
+            (0x10000000 + 4, 256, 4, "va_align16"),
+            (0x10000000 + 8, 256, 8, "va_align16"),
+            (0x10000000 + 12, 256, 12, "va_align16"),
+            (0x10000000 + 16, 256, 4, "va_align16"),
+            (0, 256, 0, "va_align16"),
             (0x10000000, 0, 0, "size_mismatch"),
             (0x10000000, 255, 0, "size_mismatch"),
             (0x10000000, 257, 0, "size_mismatch"),
             (0x10000000, 256, 256, "bounds"),
-            (0x10000000 + 8, 256, 16, "bounds"),
+            (0x10000000 + 32, 256, 16, "bounds"),
             (0x10000000, 256, 16, "bounds"),
-            (0x0FFFFFF8, 256, 0, "bounds"),
+            (0x0FFFFFF0, 256, 0, "bounds"),
         ]
         for va, size, off, why in cases:
             m = MirrorModel()
             self.assertEqual(m.validate_binding(va, size, off), why, (hex(va), size, off))
             self.assertEqual(m.state, "DESYNC")
             self.assertTrue(m.sticky)
+            self.assertEqual(m.hooks, [])
+            self.assertEqual(m.native_read_refs, 0)
             self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "desync")
             self.assertEqual(m.prepare_native_read(), "desync")
 
-        # Last valid 4-byte-aligned slice passes.
+        # Offsets 0 and 16 pass; the last valid 16-aligned slice (size-16) passes too.
         m = MirrorModel()
-        self.assertEqual(m.validate_binding(m.b_va + 252, 256, 252), "ok")
+        self.assertEqual(m.validate_binding(m.b_va, 256, 0), "ok")
+        self.assertEqual(m.validate_binding(m.b_va + 16, 256, 16), "ok")
+        self.assertEqual(m.validate_binding(m.b_va + 240, 256, 240), "ok")
+        # The next 4-byte slice is refused as misaligned without side effects.
+        m = MirrorModel()
+        self.assertEqual(m.validate_binding(m.b_va + 252, 256, 252), "va_align16")
+        self.assertEqual((m.hooks, m.native_read_refs), ([], 0))
+
+        # Misaligned bases refuse with va_align16; non-canonical bases refuse with va_noncanonical.
+        for base in (0x10000002, 0x10000004, 0x10000008, 0x1000000c):
+            m = MirrorModel(b_va=base)
+            self.assertEqual(m.last_error, "va_align16")
+            self.assertEqual(m.state, "DESYNC")
+
+        # Non-canonical validation failures latch without refresh side effects.
+        m = MirrorModel()
+        m.b_va = 0x0000800000000000
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "va_noncanonical")
+        self.assertEqual(m.state, "DESYNC")
+        m = MirrorModel()
+        self.assertEqual(m.validate_binding(0x0000800000000000, 256, 0), "va_noncanonical")
+        self.assertEqual(m.state, "DESYNC")
+
+        # Overflowing mirror/capacity/span ranges latch as bounds.
+        m = MirrorModel()
+        m.b_va = 0xFFFFFFFFFFFFFF00
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "bounds")
+        self.assertEqual(m.state, "DESYNC")
+        m = MirrorModel()
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "ok")
+        m.cap = U64_MAX - m.b_va + 1
+        self.assertEqual(m.validate_binding(m.b_va, m.length, 0), "bounds")
+        self.assertEqual(m.state, "DESYNC")
 
         # Missing host alias after init is sticky.
         m = MirrorModel()

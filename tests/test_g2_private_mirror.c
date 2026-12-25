@@ -11,8 +11,10 @@
  *   - mirror refresh: dirty -> single copy + fence, clean/read-only RADV -> no copy;
  *   - fence/visibility order: copy hook -> fence hook -> native read ref acquired -> CLEAN;
  *     a fence failure refuses and latches without acquiring the native ref;
- *   - reject paths are sticky fail-closed (DESYNC): missing host alias, invalid 4-byte VA
- *     alignment, bounds/size mismatch, unresolved dirty/coherency state;
+ *   - reject paths are sticky fail-closed (DESYNC): missing host alias, invalid 16-byte VA
+ *     alignment (offsets 4/8/12 and misaligned bases), non-canonical VAs, overflowing or
+ *     out-of-bounds ranges, declared-size mismatch, unresolved dirty/coherency state;
+ *   - no copy, fence or native-read reference occurs on any refused bound;
  *   - native writes are refused and sticky; A and B stay byte-identical.
  *
  * Build: clang -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
@@ -144,10 +146,36 @@ static void test_init_rejections_latch(void)
     CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, NULL, f.b_va, f.len, f.cap) == NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS);
     CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
 
-    /* Invalid 4-byte base VA alignment / zero VA. */
-    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, f.b_va + 2u, f.len, f.cap) == NVMTL_G2_PMIRROR_ERR_VA_ALIGN4);
+    /* Invalid 16-byte base VA alignment / zero VA. */
+    for (uint64_t delta = 1u; delta < NVMTL_G2_PMIRROR_VA_ALIGN; delta++) {
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, f.b_va + delta, f.len, f.cap) ==
+              NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+        CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+    }
+    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, 0ull, f.len, f.cap) == NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
     CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC);
-    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, 0ull, f.len, f.cap) == NVMTL_G2_PMIRROR_ERR_VA_ALIGN4);
+
+    /* Non-canonical base VAs (both non-canonical holes) are refused; both canonical halves pass. */
+    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, 0x0000800000000000ull, f.len, f.cap) ==
+          NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, 0xFFFF000000000000ull, f.len, f.cap) ==
+          NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC);
+    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, 0xFFFF800000000000ull, f.len, f.cap) ==
+          NVMTL_G2_PMIRROR_OK);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_CLEAN && m.sticky_desync == 0u);
+
+    /* Overflowing base+capacity ranges are refused (wrap and canonical-boundary crossing). */
+    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, 0xFFFFFFFFFFFFFF00ull, f.len, f.cap) ==
+          NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, 0x00007FFFFFFFFFF0ull, f.len, f.cap) ==
+          NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC);
+    CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, f.b_va, NVMTL_G2_PMIRROR_MAX_BYTES,
+                               UINT64_MAX - f.b_va + 1ull) == NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC);
 
     /* Size / capacity mismatch. */
     CHECK(nvmtl_g2_pmirror_init(&m, 1, f.a, f.b, f.b_va, 0u, f.cap) == NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH);
@@ -391,18 +419,77 @@ static void test_reject_paths_are_sticky(void)
     fixture f = fixture_make();
     nvmtl_g2_pmirror m;
 
-    /* Invalid 4-byte binding VA alignment (+1/+2/+3 and zero). */
-    for (uint64_t delta = 1u; delta <= 3u; delta++) {
+    /* Invalid 16-byte binding VA alignment (+1..+15, with offsets 4/8/12 explicitly covered)
+     * and zero VA. */
+    for (uint64_t delta = 1u; delta < NVMTL_G2_PMIRROR_VA_ALIGN; delta++) {
         m = make_mirror(&f);
         CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va + delta, f.len, 0u) ==
-              NVMTL_G2_PMIRROR_ERR_VA_ALIGN4);
+              NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
         CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
         CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_DESYNC);
         CHECK(nvmtl_g2_pmirror_prepare_native_read(&m, f.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_DESYNC);
     }
+    for (uint64_t delta = 4u; delta <= 12u; delta += 4u) {
+        m = make_mirror(&f);
+        CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va + delta, f.len, delta) ==
+              NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+        CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+        /* A 16-aligned bound VA paired with a 4-byte offset is still refused. */
+        m = make_mirror(&f);
+        CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va + 16u, f.len, delta) ==
+              NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+        CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC);
+    }
     m = make_mirror(&f);
-    CHECK(nvmtl_g2_pmirror_validate_binding(&m, 0ull, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_VA_ALIGN4);
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, 0ull, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
     CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC);
+
+    /* Valid 16-byte offsets 0 and 16 are accepted for CLEAN and DIRTY (refresh) reads. */
+    m = make_mirror(&f);
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_OK);
+    CHECK(nvmtl_g2_pmirror_prepare_native_read(&m, f.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_OK);
+    CHECK_EQ_U32(m.native_read_refs, 1u);
+    nvmtl_g2_pmirror_native_read_release(&m);
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va + 16u, f.len, 16u) == NVMTL_G2_PMIRROR_OK);
+    CHECK(nvmtl_g2_pmirror_prepare_native_read(&m, f.b_va + 16u, f.len, 16u) == NVMTL_G2_PMIRROR_OK);
+    CHECK_EQ_U32(m.native_read_refs, 1u);
+    nvmtl_g2_pmirror_native_read_release(&m);
+    m = make_mirror(&f);
+    CHECK(nvmtl_g2_pmirror_mark_dirty(&m) == NVMTL_G2_PMIRROR_OK);
+    CHECK(nvmtl_g2_pmirror_prepare_native_read(&m, f.b_va + 16u, f.len, 16u) == NVMTL_G2_PMIRROR_OK);
+    CHECK_EQ_U32(m.refresh_count, 1u);
+    CHECK_EQ_U32(m.fence_count, 1u);
+    CHECK_EQ_U32(m.native_read_refs, 1u);
+    nvmtl_g2_pmirror_native_read_release(&m);
+
+    /* Misaligned base stored in the mirror is refused on validation. */
+    m = make_mirror(&f);
+    m.b_va += 8u;
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, m.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+
+    /* Non-canonical base/bound VAs latch on validation. */
+    m = make_mirror(&f);
+    m.b_va = 0x0000800000000000ull;
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, m.b_va, f.len, 0u) ==
+          NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+    m = make_mirror(&f);
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, 0x0000800000000000ull, f.len, 0u) ==
+          NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC);
+
+    /* Overflowing declared ranges latch as bounds on validation. */
+    m = make_mirror(&f);
+    m.b_va = 0xFFFFFFFFFFFFFF00ull;
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, m.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+    m = make_mirror(&f);
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_OK);
+    /* Corrupt the mirror capacity to a wrapping range after init. */
+    m.b_capacity = UINT64_MAX - m.b_va + 1ull;
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_BOUNDS);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
 
     /* Size mismatch: zero, short, long, capacity shrunk after init. */
     m = make_mirror(&f);
@@ -421,11 +508,11 @@ static void test_reject_paths_are_sticky(void)
 
     /* Bounds: offset >= size, VA != base + offset, VA below base, spill past the backing. */
     static const struct { uint64_t va_off; uint64_t offset; } bad_bounds[] = {
-        { 0u, LEN_256 },              /* offset == size */
-        { 8u, 16u },                  /* VA != base + offset */
-        { 0u, 16u },                  /* VA base but nonzero offset */
-        { (uint64_t)-8, 0u },         /* VA below base (wrap) */
-        { LEN_256 - 4u, LEN_256 - 8u }, /* mismatch near the end */
+        { 0u, LEN_256 },                /* offset == size */
+        { 32u, 16u },                   /* VA != base + offset */
+        { 0u, 16u },                    /* VA base but nonzero offset */
+        { (uint64_t)-16, 0u },          /* VA below base (wrap) */
+        { LEN_256 - 16u, LEN_256 - 32u }, /* mismatch near the end */
     };
     for (size_t i = 0; i < sizeof bad_bounds / sizeof bad_bounds[0]; i++) {
         m = make_mirror(&f);
@@ -434,10 +521,48 @@ static void test_reject_paths_are_sticky(void)
         CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
         CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va, f.len, 0u) == NVMTL_G2_PMIRROR_ERR_DESYNC);
     }
-    /* Last valid 4-byte-aligned slice is accepted. */
+    /* Last valid 16-byte-aligned slice (offset size-16, span 16) is accepted. */
     m = make_mirror(&f);
-    CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va + f.len - 4u, f.len, f.len - 4u) ==
+    CHECK(nvmtl_g2_pmirror_validate_binding(&m, f.b_va + f.len - 16u, f.len, f.len - 16u) ==
           NVMTL_G2_PMIRROR_OK);
+    CHECK(nvmtl_g2_pmirror_prepare_native_read(&m, f.b_va + f.len - 16u, f.len, f.len - 16u) ==
+          NVMTL_G2_PMIRROR_OK);
+    CHECK_EQ_U32(m.native_read_refs, 1u);
+    nvmtl_g2_pmirror_native_read_release(&m);
+
+    /* The next 4-byte-aligned slice is not a 16-byte slice: refused without side effects. */
+    m = make_mirror(&f);
+    hook_log h;
+    memset(&h, 0, sizeof h);
+    h.m = &m;
+    m.copy_hook = test_copy_hook;
+    m.fence_hook = test_fence_hook;
+    m.hook_ctx = &h;
+    CHECK(nvmtl_g2_pmirror_prepare_native_read(&m, f.b_va + f.len - 4u, f.len, f.len - 4u) ==
+          NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+    CHECK_EQ_U32(h.copy_count, 0u);
+    CHECK_EQ_U32(h.fence_count, 0u);
+    CHECK_EQ_U32(m.native_read_refs, 0u);
+    CHECK_EQ_U32(m.refresh_count, 0u);
+    CHECK_EQ_U32(m.fence_count, 0u);
+
+    /* Invalid bound on a DIRTY mirror refuses before any refresh copy/fence/ref. */
+    m = make_mirror(&f);
+    CHECK(nvmtl_g2_pmirror_mark_dirty(&m) == NVMTL_G2_PMIRROR_OK);
+    memset(&h, 0, sizeof h);
+    h.m = &m;
+    m.copy_hook = test_copy_hook;
+    m.fence_hook = test_fence_hook;
+    m.hook_ctx = &h;
+    CHECK(nvmtl_g2_pmirror_prepare_native_read(&m, f.b_va + 4u, f.len, 4u) ==
+          NVMTL_G2_PMIRROR_ERR_VA_ALIGN16);
+    CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u);
+    CHECK_EQ_U32(h.copy_count, 0u);
+    CHECK_EQ_U32(h.fence_count, 0u);
+    CHECK_EQ_U32(m.native_read_refs, 0u);
+    CHECK_EQ_U32(m.refresh_count, 0u);
+    CHECK_EQ_U32(m.fence_count, 0u);
 
     /* Missing host alias after init is sticky. */
     m = make_mirror(&f);
@@ -502,7 +627,8 @@ static void test_names_and_clean_checks(void)
     CHECK(strcmp(nvmtl_g2_pmirror_state_name(NVMTL_G2_PMIRROR_STATE_DIRTY), "dirty") == 0);
     CHECK(strcmp(nvmtl_g2_pmirror_state_name(NVMTL_G2_PMIRROR_STATE_DESYNC), "desync") == 0);
     CHECK(strcmp(nvmtl_g2_pmirror_status_name(NVMTL_G2_PMIRROR_ERR_NO_HOST_ALIAS), "missing_host_alias") == 0);
-    CHECK(strcmp(nvmtl_g2_pmirror_status_name(NVMTL_G2_PMIRROR_ERR_VA_ALIGN4), "va_align4") == 0);
+    CHECK(strcmp(nvmtl_g2_pmirror_status_name(NVMTL_G2_PMIRROR_ERR_VA_ALIGN16), "va_align16") == 0);
+    CHECK(strcmp(nvmtl_g2_pmirror_status_name(NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL), "va_noncanonical") == 0);
     CHECK(strcmp(nvmtl_g2_pmirror_status_name(NVMTL_G2_PMIRROR_ERR_BOUNDS), "bounds") == 0);
     CHECK(strcmp(nvmtl_g2_pmirror_status_name(NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH), "size_mismatch") == 0);
     CHECK(strcmp(nvmtl_g2_pmirror_status_name(NVMTL_G2_PMIRROR_ERR_DIRTY_STATE), "dirty_state") == 0);
