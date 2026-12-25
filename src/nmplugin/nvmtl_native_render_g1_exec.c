@@ -411,6 +411,9 @@ static nvmtl_g1_exec_status g1_encode_tex_common(uint64_t vmid_b_va, uint64_t al
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc_ex(const nvmtl_g1_exec_tex_desc_ex *t, uint32_t out_t[8])
 {
     if (!t || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
+    /* Wave 18C W18C-NM2 (Item 273): a texture view with a nonzero base slice/mip level cannot be
+     * described by the root-slice-0 T#; fail closed instead of silently sampling slice 0 / mip 0. */
+    if (t->mip_level != 0u || t->slice != 0u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
     /* Wave 18A-3: strictly linear-only. Tiled color/depth surfaces are refused here; only the explicit
      * SW_64KB_Z_X depth entry point below may emit a tiled T#. (0 = LINEAR_IOSURFACE default for zero-init.) */
     if (t->tiling != (uint32_t)NVMTL_G1_TILING_LINEAR_IOSURFACE &&
@@ -457,6 +460,9 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(
                    "NVMTL_G1_TILING_TILED_64KB_Z_X must carry GFX11 SW_MODE 24 (SW_64KB_Z_X)");
     if (!t || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
 
+    /* Wave 18C W18C-NM2 (Item 273): view base slice/mip offsets are never representable in the tiled T#. */
+    if (t->mip_level != 0u || t->slice != 0u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
     /* Strict fail-closed metadata contract: 2D, 1 mip, 1 layer, 1 sample, explicit depth format only. */
     const uint32_t mips = t->mip_count ? t->mip_count : 1u;
     const uint32_t samples = t->sample_count ? t->sample_count : 1u;
@@ -492,6 +498,8 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tiled_depth_tex_desc_ex(
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *surf, uint32_t out_t[8])
 {
     if (!surf || !out_t) return NVMTL_G1_EXEC_ERR_ARG;
+    /* Wave 18C W18C-NM2 (Item 273): reject texture-view base slice/mip offsets fail-closed. */
+    if (surf->mip_level != 0u || surf->slice != 0u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
     if (surf->tiling != NVMTL_G1_TILING_LINEAR_IOSURFACE &&
         surf->tiling != NVMTL_G1_TILING_LINEAR_BUFFER)
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
