@@ -3171,7 +3171,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
@@ -3191,6 +3191,18 @@ test-item275-g2-private-buffer: $(TEST_BIN_DIR)/test_g2_private_mirror
 test-item283-private-bytes-guard:
 	python3 -B tests/test_item283_private_bytes_guard.py
 	@echo "test-item283-private-bytes-guard: OK (Item 283 Private newBufferWithBytes never gains a Shared/P3/G2 native backing; Shared/Managed preserved; strictly offline)"
+
+# ---- Item 282: NULL synthetic error command-buffer guard (offline only) ----
+$(TEST_BIN_DIR)/test_item282_nullcb_guard: tests/test_item282_nullcb_guard.c \
+        src/nmplugin/nvmtl_cmd_cb_guard.h src/nmplugin/nvmtl_completion.h Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< -o $@
+
+.PHONY: test-item282-nullcb-guard
+test-item282-nullcb-guard: $(TEST_BIN_DIR)/test_item282_nullcb_guard
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_item282_nullcb_guard
+	python3 -B tests/test_item282_nullcb_guard.py
+	@echo "test-item282-nullcb-guard: OK (Item 282 synthetic error CB NULL guard: render/compute/blit/pass RADV entry points fail closed, healthy recording unchanged, error propagation retained; strictly offline)"
 
 # P3B: standalone Metal E2E blit harness (compile-only; NEVER run against live GPU without owner approval)
 NATIVE_BLIT_E2E := build/tools/native_blit_metal_e2e

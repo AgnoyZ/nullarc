@@ -240,7 +240,7 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *) { retired++; }
 }
 int main(int argc, char **argv) {
     if (argc!=2) return 64;
-    nvk_cmdbuf c{}; nvk_pass ps{}; nvk_pipeline p{};
+    nvk_cmdbuf c{}; c.cb = &c; nvk_pass ps{}; nvk_pipeline p{};
     switch (std::atoi(argv[1])) {
     case 1:
         failure=-1;
