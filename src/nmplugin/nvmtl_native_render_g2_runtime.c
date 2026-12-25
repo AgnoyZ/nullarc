@@ -1495,6 +1495,41 @@ static void g2_rt_binding_emit(g2_rt_binding_log_ctx *ctx, const char *stage, co
     g2_rt_binding_log_line(ctx, line);
 }
 
+/* Item 295: captured Metal storage class of an indexed draw's IBO (diagnostic only). Explicit
+ * ibo_storage_class wins; legacy callers without it fall back to the Item 275/287 flags and never
+ * fabricate a storage class (ambiguous/unset -> unknown). */
+static const char *g2_rt_ibo_storage_class(const nvmtl_g2_runtime_draw_desc *d)
+{
+    if (!d) return "unknown";
+    if (d->ibo_storage_class == NVMTL_G2_BUF_STORAGE_PRIVATE) return "private";
+    if (d->ibo_storage_class == NVMTL_G2_BUF_STORAGE_MANAGED) return "managed";
+    if (d->ibo_storage_class == NVMTL_G2_BUF_STORAGE_SHARED) return "shared";
+    if (d->ibo_storage_class != NVMTL_G2_BUF_STORAGE_UNKNOWN) return "unknown";
+    if (d->ibo_is_private && d->ibo_is_managed) return "unknown";
+    if (d->ibo_is_private) return "private";
+    if (d->ibo_is_managed) return "managed";
+    return "unknown";
+}
+
+/* Item 295: one bounded IBO row per indexed draw (non-indexed draws emit none). Captured facts only;
+ * an indexed draw with no captured IBO size (indirect/tessellation stub) fails closed as state=unknown. */
+static void g2_rt_binding_emit_ibo(g2_rt_binding_log_ctx *ctx, const nvmtl_g2_runtime_draw_desc *d)
+{
+    if (!ctx || !d || ctx->truncated || !d->indexed) return;
+    char line[G2_RT_BINDING_LOG_LINE_LEN];
+    if (d->ibo_buf_size == 0ull) {
+        (void)snprintf(line, sizeof line,
+                       "nvmtl-g2: bind stage=ibo offset=0 size=0 storage=none state=unknown");
+    } else {
+        (void)snprintf(line, sizeof line,
+                       "nvmtl-g2: bind stage=ibo offset=%llu size=%llu storage=%s state=indexed",
+                       (unsigned long long)d->ibo_offset, (unsigned long long)d->ibo_buf_size,
+                       g2_rt_ibo_storage_class(d));
+    }
+    line[sizeof line - 1u] = '\0';
+    g2_rt_binding_log_line(ctx, line);
+}
+
 static void g2_rt_binding_emit_stage(g2_rt_binding_log_ctx *ctx,
                                      const char *stage,
                                      const g2_rt_buf_slot *slots,
@@ -1569,6 +1604,7 @@ int nvmtl_g2_runtime_capture_log_buffer_bindings(const nvmtl_g2_runtime_capture 
                                  NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS, pl ? &pl->vs_buf_diag : NULL);
         g2_rt_binding_emit_stage(&ctx, "ps", cap->draw_ps_bufs[di], cap->draw_ps_buf_mask[di],
                                  NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS, pl ? &pl->ps_buf_diag : NULL);
+        g2_rt_binding_emit_ibo(&ctx, &cap->draws[di]);
     }
     if (nd == 0u) {
         const g2_rt_pipeline *pl = (cap->has_pipeline && cap->cur_pipe_idx < cap->n_pipes)

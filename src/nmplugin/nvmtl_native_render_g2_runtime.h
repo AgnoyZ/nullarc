@@ -583,6 +583,9 @@ typedef struct {
      * the mirror is absent/unavailable). A managed slot requires the snapshot mirror. */
     int      ibo_is_managed;
     void    *ibo_managed_mirror;
+    /* Item 295: captured Metal storage class of the draw's index buffer (NVMTL_G2_BUF_STORAGE_*);
+     * diagnostic metadata only (0 = unknown). Never used for validation/commit decisions. */
+    uint8_t  ibo_storage_class;
 } nvmtl_g2_runtime_draw_desc;
 
 typedef struct nvmtl_g2_runtime_capture nvmtl_g2_runtime_capture;
@@ -852,7 +855,12 @@ size_t nvmtl_g2_runtime_capture_format_diag(const nvmtl_g2_runtime_capture *cap,
  * (at most 64 binding lines + one truncation summary). It never prints raw GPU VAs, native buffer pointers,
  * Metal object identity, shader/argument names or unbounded data; missing/malformed AIR buffer metadata fails
  * closed as state=unknown. Strictly read-only: never acquires native buffers, never compiles, never validates
- * or changes commit/encode behavior. */
+ * or changes commit/encode behavior.
+ * Item 295 additive extension: each indexed draw also emits one bounded IBO binding row with fields
+ * stage=ibo offset=<byte offset> size=<bound size> storage=shared|managed|private|none|unknown
+ * state=indexed|unknown (same exact log gate and global 64-line bound; non-indexed draws emit no IBO row;
+ * indexed draws without captured IBO facts, e.g. indirect/tessellation, fail closed as state=unknown with
+ * storage=none). The IBO row reports captured binding facts only and never changes IBO validation/commit. */
 int nvmtl_g2_runtime_capture_log_buffer_bindings(const nvmtl_g2_runtime_capture *cap);
 /* Wave 10 W10-NM1: nonzero when the captured pass needs the aux vertex-input/V# staging slot. */
 size_t nvmtl_g2_runtime_capture_aux_bytes_needed(const nvmtl_g2_runtime_capture *cap);
