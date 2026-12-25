@@ -10153,6 +10153,182 @@ static void test_wave18c_rejected_texture_log(void)
     g2_test_env_restore(&env_log);
 }
 
+
+/* Item 284: Private G2 mirror VS/PS bound-slice validation path (16-byte alignment,
+ * canonical VAs, non-overflowing declared spans, declared-size/bounds refusal, sticky DESYNC). */
+static int run_private_slot_scene(int is_ps, uint64_t va_b, uint64_t size, uint64_t offset,
+                                  nvmtl_g2_pmirror *mirror, test_rig *r)
+{
+    scene_opts o;
+    rig_init(r);
+    scene_opts_defaults(&o);
+    rig_begin(r, &o);
+    if (is_ps) {
+        nvmtl_g2_runtime_capture_set_fragment_buffer(r->cap, 0u, va_b, T_FBO_VA_A + offset,
+                                                     T_NATIVE_FB, size, offset);
+        nvmtl_g2_runtime_capture_mark_private_mirror(r->cap, 1, 0u, mirror);
+    } else {
+        nvmtl_g2_runtime_capture_set_vertex_buffer(r->cap, 0u, va_b, T_VBO_VA_A + offset,
+                                                   T_NATIVE_VB, size, offset, 16u);
+        nvmtl_g2_runtime_capture_mark_private_mirror(r->cap, 0, 0u, mirror);
+    }
+    rig_add_draws(r, &o);
+    rig_end(r);
+    rig_install_hook(r);
+    nvmtl_g2_runtime_stats_reset();
+    return nvmtl_g2_runtime_encode_and_submit(r->cap, &r->io, &r->res);
+}
+
+static void test_g2_private_va_alignment(void)
+{
+    uint8_t a_host[16], b_host[16];
+    const uint64_t valid_offsets[2] = { 0ull, 16ull };
+    const uint64_t bad_offsets[3] = { 4ull, 8ull, 12ull };
+
+    /* Healthy aligned behavior: offsets 0 and 16 encode and submit for both VS and PS. */
+    for (int is_ps = 0; is_ps <= 1; is_ps++) {
+        const uint64_t base = is_ps ? T_FBO_VA : T_VBO_VA;
+        const uint64_t len = is_ps ? 256ull : 4096ull;
+        const char *stage = is_ps ? "PS" : "VS";
+        for (size_t k = 0; k < sizeof valid_offsets / sizeof valid_offsets[0]; k++) {
+            const uint64_t off = valid_offsets[k];
+            nvmtl_g2_pmirror m;
+            memset(&m, 0, sizeof m);
+            CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, base, len, len) == NVMTL_G2_PMIRROR_OK,
+                  "private mirror init accepts 16-byte aligned base");
+            test_rig r;
+            const int rc = run_private_slot_scene(is_ps, base + off, len, off, &m, &r);
+            if (rc != 0)
+                fprintf(stderr, "private %s offset %llu failed: %s\n", stage,
+                        (unsigned long long)off, nvmtl_g2_runtime_last_error());
+            CHECK(rc == 0 && r.m.submit_calls == 1 && r.res.draws_emitted == 1u,
+                  "private aligned VS/PS offset 0/16 encodes and submits");
+            CHECK(m.state == NVMTL_G2_PMIRROR_STATE_CLEAN && m.sticky_desync == 0u &&
+                  m.native_read_refs == 0u && m.refresh_count == 0u && m.fence_count == 0u,
+                  "accepted private binding leaves the mirror CLEAN with no side effects");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+
+        /* Offsets 4/8/12 refuse and latch stale mirror state before any submit. */
+        for (size_t k = 0; k < sizeof bad_offsets / sizeof bad_offsets[0]; k++) {
+            const uint64_t off = bad_offsets[k];
+            nvmtl_g2_pmirror m;
+            memset(&m, 0, sizeof m);
+            CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, base, len, len) == NVMTL_G2_PMIRROR_OK,
+                  "private mirror init before misaligned binding");
+            test_rig r;
+            const int rc = run_private_slot_scene(is_ps, base + off, len, off, &m, &r);
+            CHECK(rc == -1 && r.m.submit_calls == 0,
+                  "private misaligned VS/PS offset 4/8/12 refused without submit");
+            CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u &&
+                  m.last_error == (uint8_t)NVMTL_G2_PMIRROR_ERR_VA_ALIGN16 &&
+                  m.native_read_refs == 0u && m.refresh_count == 0u && m.fence_count == 0u,
+                  "misaligned private binding latches DESYNC with no copy/fence/native ref");
+            CHECK(strstr(nvmtl_g2_runtime_last_error(), "private buffer mirror refused: va_align16") != NULL,
+                  "misaligned private refusal carries va_align16 diagnostic");
+            nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+            rig_destroy(&r);
+        }
+    }
+
+    /* Misaligned base (init refusal and corrupted mirror base) latches DESYNC. */
+    {
+        nvmtl_g2_pmirror m;
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_VBO_VA + 8u, 4096ull, 4096ull) ==
+              NVMTL_G2_PMIRROR_ERR_VA_ALIGN16,
+              "misaligned Private mirror base is refused at init");
+        CHECK(m.state == NVMTL_G2_PMIRROR_STATE_DESYNC && m.sticky_desync == 1u,
+              "misaligned base init latches DESYNC");
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_VBO_VA, 4096ull, 4096ull) == NVMTL_G2_PMIRROR_OK,
+              "clean mirror before corrupted misaligned base");
+        m.b_va = T_VBO_VA + 8u;
+        test_rig r;
+        const int rc = run_private_slot_scene(0, T_VBO_VA + 8u, 4096ull, 0ull, &m, &r);
+        CHECK(rc == -1 && r.m.submit_calls == 0 && m.state == NVMTL_G2_PMIRROR_STATE_DESYNC &&
+              m.last_error == (uint8_t)NVMTL_G2_PMIRROR_ERR_VA_ALIGN16,
+              "misaligned mirror base refuses VS binding without submit");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* Non-canonical base and bound VAs latch DESYNC (va_noncanonical), no submit. */
+    {
+        nvmtl_g2_pmirror m;
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, 0x0000800000000000ull, 256ull, 256ull) ==
+              NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL,
+              "non-canonical Private mirror base is refused at init");
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_VBO_VA, 4096ull, 4096ull) == NVMTL_G2_PMIRROR_OK,
+              "clean mirror before non-canonical bound");
+        test_rig r;
+        const int rc = run_private_slot_scene(0, 0x0000800000000000ull, 4096ull, 0ull, &m, &r);
+        CHECK(rc == -1 && r.m.submit_calls == 0 && m.state == NVMTL_G2_PMIRROR_STATE_DESYNC &&
+              m.last_error == (uint8_t)NVMTL_G2_PMIRROR_ERR_VA_NONCANONICAL &&
+              m.native_read_refs == 0u,
+              "non-canonical VS bound refuses and latches DESYNC without submit");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* Overflowing declared range and declared-size mismatch refuse and latch DESYNC. */
+    {
+        nvmtl_g2_pmirror m;
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_FBO_VA, 256ull, 256ull) == NVMTL_G2_PMIRROR_OK,
+              "clean mirror before overflowing bound");
+        m.b_va = 0xFFFFFFFFFFFFFF00ull;
+        m.len = 256ull;
+        m.b_capacity = 256ull;
+        test_rig r;
+        const int rc = run_private_slot_scene(1, 0xFFFFFFFFFFFFFF00ull, 256ull, 0ull, &m, &r);
+        CHECK(rc == -1 && r.m.submit_calls == 0 && m.state == NVMTL_G2_PMIRROR_STATE_DESYNC &&
+              m.last_error == (uint8_t)NVMTL_G2_PMIRROR_ERR_BOUNDS &&
+              m.native_read_refs == 0u && m.refresh_count == 0u,
+              "overflowing declared Private VA span refuses PS binding without submit");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_FBO_VA, 256ull, 256ull) == NVMTL_G2_PMIRROR_OK,
+              "clean mirror before declared-size mismatch");
+        const int rc2 = run_private_slot_scene(1, T_FBO_VA, 128ull, 0ull, &m, &r);
+        CHECK(rc2 == -1 && r.m.submit_calls == 0 && m.state == NVMTL_G2_PMIRROR_STATE_DESYNC &&
+              m.last_error == (uint8_t)NVMTL_G2_PMIRROR_ERR_SIZE_MISMATCH,
+              "declared size mismatch refuses PS binding and latches DESYNC");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+
+    /* Last valid 16-aligned slice (offset len-16) is accepted; offset len-4 is refused. */
+    {
+        nvmtl_g2_pmirror m;
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_FBO_VA, 256ull, 256ull) == NVMTL_G2_PMIRROR_OK,
+              "clean mirror before last valid 16-aligned PS slice");
+        test_rig r;
+        const int rc = run_private_slot_scene(1, T_FBO_VA + 240ull, 256ull, 240ull, &m, &r);
+        CHECK(rc == 0 && r.m.submit_calls == 1 && m.state == NVMTL_G2_PMIRROR_STATE_CLEAN &&
+              m.sticky_desync == 0u,
+              "last valid 16-aligned PS slice (offset 240 of 256) encodes and submits");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+
+        memset(&m, 0, sizeof m);
+        CHECK(nvmtl_g2_pmirror_init(&m, 1, a_host, b_host, T_FBO_VA, 256ull, 256ull) == NVMTL_G2_PMIRROR_OK,
+              "clean mirror before misaligned last slice");
+        const int rc2 = run_private_slot_scene(1, T_FBO_VA + 252ull, 256ull, 252ull, &m, &r);
+        CHECK(rc2 == -1 && r.m.submit_calls == 0 && m.state == NVMTL_G2_PMIRROR_STATE_DESYNC &&
+              m.last_error == (uint8_t)NVMTL_G2_PMIRROR_ERR_VA_ALIGN16,
+              "misaligned final PS slice (offset 252) refuses without submit");
+        nvmtl_g2_runtime_set_graphics_compiler_hook(NULL, NULL);
+        rig_destroy(&r);
+    }
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -10218,6 +10394,8 @@ int main(void)
     test_wave18b_layout_sparse_buffers();
     /* Wave 18C (Item 273) G2 SPI_BARYC_CNTL whitelist, texture-view hardening, diagnostics. */
     test_wave18c_rejected_texture_log();
+    /* Item 284: Private G2 mirror 16-byte/canonical/non-overflowing PS/VS validation. */
+    test_g2_private_va_alignment();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
