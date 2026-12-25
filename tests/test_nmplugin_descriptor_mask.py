@@ -117,7 +117,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # refresh patch context is unchanged.
 # Re-pinned for Item 282 (NULL synthetic error CB guard on the recording API entry points in
 # nvmtl_vk.c; the descriptor refresh patch context is unchanged).
-BASELINE_SHA256 = "ea504cd4418d6e4ad51e5f928f108e42affdfb305f4fbed848dfc6ed7ed69687"
+# Re-pinned for Item 285 (filtered G2 commit native-buffer liveness view) and Item 287 (ordered
+# Managed G2 VMID-B snapshot mirror wiring in nvmtl_vk.c); the descriptor refresh patch still
+# applies cleanly with zero context drift.
+BASELINE_SHA256 = "41b85a0af9423977b665509ad051340fdba509ffab6d40c96d7a04c548395ec6"
 
 
 def function(text, signature):

@@ -3166,7 +3166,8 @@ test-wave18c-nm3: $(TEST_BIN_DIR)/test_wave18c_coherency $(TEST_BIN_DIR)/test_na
 test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 	python3 -B tests/test_wave18c_integration_cross_track.py
-	@echo "test-wave18c-integration: OK (NM1/NM2/NM3 seam wiring, BARYC agreement, T# 2DArray, coherency lifecycle, FC/MSAA invariants; strictly offline)"
+	python3 -B tests/test_wave18c_followup_contract.py
+	@echo "test-wave18c-integration: OK (NM1/NM2/NM3 seam wiring, BARYC agreement, T# 2DArray, coherency lifecycle, unused-buffer BDA/shadow-diff follow-up, FC/MSAA invariants; strictly offline)"
 
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
