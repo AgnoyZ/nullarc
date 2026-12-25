@@ -850,6 +850,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item293-unused-texture-liveness",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item293-unused-texture-liveness"),
+            description=(
+                "Item 293: unused bound sampled-texture native buffers excluded from G2 commit acquisition "
+                "and sampled-surface usage (live declared textures/attachments remain live; unknown AIR "
+                "texture metadata and no-draw captures fail closed); frozen invariants; C model tests in "
+                "render-native-g2; strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

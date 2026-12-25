@@ -3172,7 +3172,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 291: SceneKit 1x snapshot PNG export + CPU-only deterministic RADV-control pixel diff (offline only) ----
@@ -3186,6 +3186,12 @@ test-item291-scenekit-pixel-diff:
 test-item292-scenekit-texture-blockers:
 	python3 -B tests/test_item292_scenekit_texture_blockers.py
 	@echo "test-item292-scenekit-texture-blockers: OK (deferred unused sampled-texture pruning, live-slot fail-closed shape gate, frozen gates/invariants; C model tests run in test-native-render-g2-runtime; strictly offline)"
+
+# ---- Item 293: unused sampled-texture native-buffer commit & surface liveness (offline only) ----
+.PHONY: test-item293-unused-texture-liveness
+test-item293-unused-texture-liveness:
+	python3 -B tests/test_item293_unused_texture_commit_liveness.py
+	@echo "test-item293-unused-texture-liveness: OK (unused sampled-texture commit/surface liveness exclusion, live/unknown fail-closed; C model tests run in test-native-render-g2-runtime; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
 $(TEST_BIN_DIR)/test_g2_private_mirror: tests/test_g2_private_mirror.c \

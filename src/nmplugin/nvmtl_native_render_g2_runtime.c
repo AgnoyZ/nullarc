@@ -940,6 +940,11 @@ typedef struct {
     uint32_t vs_live_metal_mask;   /* bit m: declared live VS [[buffer(m)]] slot */
     uint32_t ps_usage_valid;
     uint32_t ps_live_metal_mask;   /* bit m: declared live PS [[buffer(m)]] slot */
+    /* Item 293: bounded PS fragment-texture liveness parsed from the captured AIR. When valid, a bound
+     * fragment texture slot the PS never declares (AIR !"air.arg_unused" texture argument) is inert for
+     * commit native-buffer acquisition and sampled-surface usage; when 0 every bound texture is live. */
+    uint32_t ps_tex_usage_valid;
+    uint32_t ps_live_tex_mask;     /* bit m: declared live PS [[texture(m)]] slot */
 } g2_rt_pipeline;
 
 typedef struct {
@@ -1200,16 +1205,80 @@ static int g2_rt_native_buf_needed_by_live_slots(const nvmtl_g2_runtime_capture 
     return 0;
 }
 
-/* Item 285: an attachment/IBO/sampled output native buffer is always required; a buffer-slot-only native buffer
+/* Live fragment-texture Metal slot mask for one captured draw (Item 293). Unknown AIR texture-usage
+ * metadata or an unknown pipeline fails closed as LIVE (all bound texture slots). */
+static uint32_t g2_rt_draw_live_texture_mask(const nvmtl_g2_runtime_capture *cap, uint32_t draw_idx)
+{
+    if (!cap || draw_idx >= cap->draw_count) return 0xFFFFFFFFu;
+    const uint32_t pidx = cap->draw_pipe_idx[draw_idx];
+    if (pidx >= cap->n_pipes) return 0xFFFFFFFFu;
+    const g2_rt_pipeline *pl = &cap->pipes[pidx];
+    return pl->ps_tex_usage_valid ? pl->ps_live_tex_mask : 0xFFFFFFFFu;
+}
+
+/* True when a capture native buffer belongs to an attachment, resolve target or indexed index buffer. These
+ * origins are always live even if the same backing is also bound as an (unused) sampled texture. */
+static int g2_rt_native_buf_is_attachment_or_ibo(const nvmtl_g2_runtime_capture *cap, void *nb)
+{
+    if (!cap || !nb) return 0;
+    for (uint32_t i = 0u; i < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS; i++) {
+        if (!cap->has_color[i]) continue;
+        if (cap->color[i].native_buf == nb || cap->color[i].resolve_native_buf == nb) return 1;
+    }
+    if (cap->has_depth && cap->depth.present) {
+        if (cap->depth.z_native_buf == nb || cap->depth.stencil_native_buf == nb) return 1;
+    }
+    const uint32_t nd = (cap->draw_count > NVMTL_G2_MAX_DRAWS) ? NVMTL_G2_MAX_DRAWS : cap->draw_count;
+    for (uint32_t i = 0u; i < nd; i++) {
+        if (cap->draws[i].indexed && cap->draws[i].ibo_native_buf == nb) return 1;
+    }
+    return 0;
+}
+
+/* True when `nb` is referenced by a bound fragment texture slot of at least one draw that the compiled PS
+ * actually declares live. Returns 1 also when a referenced slot has unknown liveness (fail closed). */
+static int g2_rt_native_buf_needed_by_live_texture_slots(const nvmtl_g2_runtime_capture *cap, void *nb,
+                                                         uint64_t va, uint64_t size)
+{
+    if (!cap || !nb) return 0;
+    const uint32_t nd = (cap->draw_count > NVMTL_G2_MAX_DRAWS) ? NVMTL_G2_MAX_DRAWS : cap->draw_count;
+    if (nd == 0u) return 1;   /* no draw liveness evidence: fail closed */
+    int referenced = 0;
+    int live = 0;
+    for (uint32_t i = 0u; i < nd; i++) {
+        const uint32_t live_tex = g2_rt_draw_live_texture_mask(cap, i);
+        const uint32_t bound = cap->draw_frag_tex_mask[i];
+        for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES; s++) {
+            if ((bound & (1u << s)) == 0u) continue;
+            const nvmtl_g1_surface_desc *ts = &cap->draw_frag_tex[i][s];
+            if (ts->vmid_b_va == 0ull || size == 0ull) continue;
+            /* The sampled plane base VA is the native-buffer base (or base + texture back-buffer offset). */
+            if (ts->vmid_b_va < va || (ts->vmid_b_va - va) >= size) continue;
+            referenced = 1;
+            if ((live_tex & (1u << s)) != 0u) live = 1;
+        }
+    }
+    if (!referenced) return 1;   /* not a bound sampled texture: keep normal always-live behavior */
+    return live;
+}
+
+/* Item 285 + Item 293: an attachment/IBO native buffer is always required; a buffer-slot-only native buffer
  * is required only when at least one draw binds it to a live shader-referenced slot (or a vertex-descriptor
- * attribute slot). Explicitly unused declared slots and undeclared extra bound slots are excluded, so commit
+ * attribute slot); a sampled-texture-only native buffer (e.g. SceneKit's bound 3-layer 2DArray argument the
+ * PS marks !"air.arg_unused") is required only when a draw binds it to a live PS [[texture(N)]] slot.
+ * Explicitly unused declared buffer/texture slots and undeclared extra bound slots are excluded, so commit
  * acquisition never refreshes/fences/acquires or refuses on them. */
 static int g2_rt_commit_native_buf_needed(const nvmtl_g2_runtime_capture *cap, uint32_t idx)
 {
     if (!cap || idx >= cap->n_native_bufs) return 0;
     const g2_rt_native_buf_ref *r = &cap->native_bufs[idx];
     if (!r->nb) return 0;
-    if ((r->origin & G2_RT_NB_ORIGIN_OTHER) != 0u) return 1;
+    if ((r->origin & G2_RT_NB_ORIGIN_OTHER) != 0u) {
+        if (g2_rt_native_buf_is_attachment_or_ibo(cap, r->nb)) return 1;
+        if ((r->origin & (G2_RT_NB_ORIGIN_VS_BUF | G2_RT_NB_ORIGIN_PS_BUF)) != 0u &&
+            g2_rt_native_buf_needed_by_live_slots(cap, r->nb)) return 1;
+        return g2_rt_native_buf_needed_by_live_texture_slots(cap, r->nb, r->va, r->size);
+    }
     if (r->origin == 0u) return 1;   /* unknown origin fails closed */
     return g2_rt_native_buf_needed_by_live_slots(cap, r->nb);
 }
@@ -1606,6 +1675,23 @@ static void g2_rt_pipeline_parse_buffer_usage(const char *air, uint32_t stage,
     *live_mask_out = live;
 }
 
+/* Item 293: parse PS fragment texture liveness from captured AIR (no compiled counts needed). Missing or
+ * malformed metadata leaves valid == 0 so every bound texture stays live (fail-closed capture/commit). */
+static void g2_rt_pipeline_parse_texture_usage(const char *air, uint32_t stage,
+                                               uint32_t *valid_out, uint32_t *live_mask_out)
+{
+    if (valid_out) *valid_out = 0u;
+    if (live_mask_out) *live_mask_out = 0u;
+    if (!air || !air[0] || !valid_out || !live_mask_out) return;
+    uint32_t tm = 0u, sm = 0u;
+    char err[128];
+    err[0] = '\0';
+    if (!nvmtl_air_nir_parse_graphics_texture_usage(air, stage, &tm, &sm, err, sizeof err)) return;
+    const uint32_t bits = (1u << NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES) - 1u;
+    *valid_out = 1u;
+    *live_mask_out = tm & bits;
+}
+
 void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
                                            const nvmtl_g2_runtime_pipeline *pipe,
                                            const char *vs_air,
@@ -1754,6 +1840,8 @@ void nvmtl_g2_runtime_capture_set_pipeline(nvmtl_g2_runtime_capture *cap,
                                       &e->vs_usage_valid, &e->vs_live_metal_mask);
     g2_rt_pipeline_parse_buffer_usage(pcopy, NULLARC_AIR_NIR_STAGE_FRAGMENT,
                                       &e->ps_usage_valid, &e->ps_live_metal_mask);
+    g2_rt_pipeline_parse_texture_usage(pcopy, NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                       &e->ps_tex_usage_valid, &e->ps_live_tex_mask);
     e->fc_specs_copy = fc_copy;
     e->fc_specs_count = fc_copy_n;
     e->fc_vs_copy = vs_copy;
@@ -2639,10 +2727,14 @@ int nvmtl_g2_runtime_capture_surface_usage(const nvmtl_g2_runtime_capture *cap,
         out->stencil_va = cap->depth.stencil_gpu_va;
         out->stencil_bytes = cap->depth.stencil_native_buf_size;
     }
-    /* Wave 18B (Item 272): include every per-draw snapshot texture (not only the last-bound encoder state). */
+    /* Wave 18B (Item 272): include every per-draw snapshot texture (not only the last-bound encoder state).
+     * Item 293: bound-but-undeclared texture slots (PS AIR !"air.arg_unused" arguments) are inert and are
+     * excluded from sampled-surface usage / feedback-loop hazards. Unknown metadata keeps every slot live. */
     const uint32_t n_tex_src = (cap->draw_count > 0u) ? cap->draw_count : 1u;
     for (uint32_t di = 0u; di < n_tex_src; di++) {
-        const uint32_t tmask = (cap->draw_count > 0u) ? cap->draw_frag_tex_mask[di] : cap->frag_tex_mask;
+        uint32_t tmask = (cap->draw_count > 0u) ? cap->draw_frag_tex_mask[di] : cap->frag_tex_mask;
+        if (cap->draw_count > 0u)
+            tmask &= g2_rt_draw_live_texture_mask(cap, di);
         for (uint32_t s = 0u; s < NVMTL_G2_RUNTIME_MAX_FRAG_TEXTURES; s++) {
             if ((tmask & (1u << s)) == 0u) continue;
             const nvmtl_g1_surface_desc *ts = (cap->draw_count > 0u) ? &cap->draw_frag_tex[di][s]
