@@ -573,6 +573,10 @@ typedef struct {
      * (never a compute-P3-only backing). ibo_private_mirror is an opaque nvmtl_g2_pmirror *. */
     int      ibo_is_private;
     void    *ibo_private_mirror;
+    /* Item 287: Managed index buffer + opaque nvmtl_g2_mmirror * (NULL when the gate is off or
+     * the mirror is absent/unavailable). A managed slot requires the snapshot mirror. */
+    int      ibo_is_managed;
+    void    *ibo_managed_mirror;
 } nvmtl_g2_runtime_draw_desc;
 
 typedef struct nvmtl_g2_runtime_capture nvmtl_g2_runtime_capture;
@@ -643,6 +647,12 @@ void nvmtl_g2_runtime_capture_set_fragment_buffer(nvmtl_g2_runtime_capture *cap,
 void nvmtl_g2_runtime_capture_mark_private_mirror(nvmtl_g2_runtime_capture *cap,
                                                   int is_fragment, uint32_t slot,
                                                   void *private_mirror);
+/* Item 287: mark a bound VS/PS slot as MTLStorageModeManaged and attach its ordered G2 Managed
+ * snapshot mirror (opaque nvmtl_g2_mmirror *, NULL when unavailable). A managed slot without the
+ * mirror is refused fail-closed; no bind-time shadow copy exists. No-op if the slot is not bound. */
+void nvmtl_g2_runtime_capture_mark_managed_mirror(nvmtl_g2_runtime_capture *cap,
+                                                  int is_fragment, uint32_t slot,
+                                                  void *managed_mirror);
 /* Wave 7C / P10-3b: bounded fragment texture/sampler bindings. IOSurface surfaces resolve
  * their VMID-B VA through the process-global selector-23 import cache (or per-capture override)
  * and pin a refcounted lease released on capture destroy / fence retirement. */
