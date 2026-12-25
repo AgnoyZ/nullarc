@@ -220,7 +220,8 @@ int nvmtl_mp_cb_capture_poison(const nvmtl_mp_cb_capture *cb,
  *      - CB_BLEND0_CONTROL (0x28780) = 0, CB_BLEND1_CONTROL (0x28784) = 0,
  *        CB_COLOR_CONTROL (0x28808) = CB_NORMAL | ROP3_COPY, CB_TARGET_MASK (0x28238) = 0xF,
  *      - PA_SC_GENERIC_SCISSOR_TL/BR (0x28240/0x28244) reset to next pass RT bounds (or 16384x16384),
- *      - SPI_BARYC_CNTL (0x286E0) = 0x00020000 (POS_FLOAT_LOCATION=SAMPLE GFX11 invariant).
+ *      - SPI_BARYC_CNTL (0x286E0) = 0x00020000 (POS_FLOAT_LOCATION=SAMPLE; safe 1x default written before
+ *        each PS pipeline then programs either 0x00020000 or CENTER 0x00000000 with POS_FLOAT_ENA).
  * Returns 0 on success, -1 on overflow or invalid args (atomic: ib->ndw unchanged on error). */
 int nvmtl_mp_emit_interpass_barrier(nvmtl_gfx11_ib *ib, const nvmtl_mp_transition_desc *tr);
 
@@ -247,7 +248,7 @@ typedef struct {
     uint32_t db_reset_count;             /* DB_DEPTH_CONTROL=0 writes */
     uint32_t blend_reset_count;          /* CB_BLEND0_CONTROL=0 writes */
     uint32_t scissor_reset_count;        /* PA_SC_GENERIC_SCISSOR_TL/BR writes */
-    uint32_t baryc_invariant_count;      /* SPI_BARYC_CNTL == 0x00020000 writes */
+    uint32_t baryc_invariant_count;      /* SPI_BARYC_CNTL in {0x00000000, 0x00020000} writes (Wave 18C 1x whitelist) */
     uint32_t db_sw_mode24_count;         /* DB_Z_INFO with FORMAT!=0 and SW_MODE==24 */
     uint32_t tail_nop_count;
     const char *error_reason;
@@ -260,9 +261,10 @@ typedef struct {
  *      (nvmtl_g1_runtime_check_release_mem_split).
  *   3. Every inter-pass transition includes PWS CB/DB flush + ACQUIRE_MEM TCP/GL1/GL2 invalidate
  *      and cold-state reset (VRS 1x1, DB_DEPTH_CONTROL=0, CB_BLEND0_CONTROL=0, scissor,
- *      SPI_BARYC_CNTL == 0x00020000).
+ *      SPI_BARYC_CNTL in {0x00000000, 0x00020000}).
  *   4. SPI_PS_INPUT_ENA/ADDR Mesa dual invariants on every write.
- *   5. SPI_BARYC_CNTL == 0x00020000 on every write.
+ *   5. SPI_BARYC_CNTL in {0x00000000 (CENTER), 0x00020000 (SAMPLE)} on every write (GFX11 1x whitelist;
+ *      every other bit/value fails closed with the offending hex value in error_reason).
  *   6. DB_Z_INFO / DB_STENCIL_INFO SW_MODE == 24 (SW_64KB_Z_X) & 64 KiB aligned DB VAs whenever active.
  *   7. Final post-pass PWS flush + ACQUIRE_MEM + optional separate 64-bit EOP fence (at most 1 at end).
  * Returns 0 valid, -1 invalid with info->error_reason populated. */
@@ -337,6 +339,12 @@ const char *nvmtl_mp_last_error(void);
  * the commit-site attribution path can map multipass failures to the closest G2 refusal bucket. */
 #define NVMTL_MP_HAS_LAST_FAIL_MASK 1
 uint64_t nvmtl_mp_last_fail_mask(void);
+
+/* Wave 18C (Item 273): record a non-encode skip reason (e.g. shadow-diff multipass skip) for the
+ * NVMTL_RENDER_G2_LOG=1 mp-refuse reason= field without altering multipass fallback histograms or
+ * fail-mask bits. reason must be a static literal string. */
+#define NVMTL_MP_HAS_NOTE_SKIP_REASON 1
+void nvmtl_mp_note_skip_reason(const char *reason);
 
 /* ---- Wave 7C / P10-3b (Item 206): Live Multi-Pass Commit Bridge Gate ------------------------------------------- */
 

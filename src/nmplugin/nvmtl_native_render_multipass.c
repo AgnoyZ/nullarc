@@ -18,6 +18,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Wave 18C (Item 273): GFX11 1x SPI_BARYC_CNTL whitelist shared with W18C-NM1 (nvmtl_gfx11_spi_baryc.h).
+ * When that header is not present yet (parallel-track branch), the identical contract is inlined here:
+ *   {0x00000000 CENTER, 0x00020000 SAMPLE} are the only safe 1x values; every other bit fails closed. */
+#if defined(__has_include)
+#if __has_include("nvmtl_gfx11_spi_baryc.h")
+#include "nvmtl_gfx11_spi_baryc.h"
+#endif
+#endif
+#ifndef NVMTL_GFX11_SPI_BARYC_H
+#define NVMTL_GFX11_SPI_BARYC_H
+#define NVMTL_GFX11_SPI_BARYC_SAMPLE          0x00020000u
+#define NVMTL_GFX11_SPI_BARYC_CENTER          0x00000000u
+#define NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK  0x00000F00u
+#define NVMTL_GFX11_SPI_BARYC_VALID_MASK      0x00030000u
+static inline __attribute__((unused)) int nvmtl_gfx11_spi_baryc_valid_1x_raw(uint32_t cntl) {
+    return (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE ||
+            cntl == NVMTL_GFX11_SPI_BARYC_CENTER) ? 1 : 0;
+}
+static inline __attribute__((unused)) int nvmtl_gfx11_spi_baryc_valid(uint32_t cntl, uint32_t spi_ps_input_ena) {
+    if ((cntl & ~NVMTL_GFX11_SPI_BARYC_VALID_MASK) != 0u) return 0;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_SAMPLE) return 1;
+    if (cntl == NVMTL_GFX11_SPI_BARYC_CENTER)
+        return (spi_ps_input_ena & NVMTL_GFX11_SPI_BARYC_POS_FLOAT_MASK) != 0u;
+    return 0;
+}
+#endif
+
 /* ---- Thread-Local Diagnostic & Atomic Telemetry ----------------------------------------------------------------- */
 
 static _Thread_local const char *mp_tls_err = NULL;
@@ -25,6 +52,8 @@ static _Thread_local const char *mp_tls_err = NULL;
  * (cleared at multipass entry/success) + current pass index for the NVMTL_RENDER_G2_LOG=1 line. */
 static _Thread_local uint64_t mp_tls_fail_mask = 0ull;
 static _Thread_local uint32_t mp_tls_pass_index = 0u;
+/* Wave 18C (Item 273): formatted SPI_BARYC_CNTL rejection message (stable for the caller's info pointer). */
+static _Thread_local char mp_tls_baryc_err[96];
 
 static uint64_t mp_st_attempts = 0ull;
 static uint64_t mp_st_submits = 0ull;
@@ -42,6 +71,16 @@ const char *nvmtl_mp_last_error(void)
 uint64_t nvmtl_mp_last_fail_mask(void)
 {
     return mp_tls_fail_mask;
+}
+
+void nvmtl_mp_note_skip_reason(const char *reason)
+{
+    /* Wave 18C (Item 273): a non-encode skip (e.g. shadow-diff skips a same-CB multi-pass sequence) records
+     * a truthful reason for the NVMTL_RENDER_G2_LOG=1 mp-refuse line. mp_mask stays 0x0 and multipass
+     * fallback histograms/counters are untouched. reason must be a static literal string. */
+    mp_tls_err = (reason && reason[0] != '\0') ? reason : "multipass skipped";
+    mp_tls_fail_mask = 0ull;
+    mp_tls_pass_index = 0u;
 }
 
 /* Wave 18B W18B-NM1 (Item 272): self-contained exact-"1" gate for multipass refusal logging.
@@ -1079,11 +1118,14 @@ int nvmtl_mp_validate_ib(const uint32_t *ib, size_t ndw,
                 if (info_out) *info_out = info;
                 return -1;
             }
-            /* Invariant 5: effective SPI_BARYC_CNTL at every draw must be 0x00020000.
-             * (G1/G2 cold-state preambles reset SPI_BARYC_CNTL to 0 before the PS pipeline
-             * programs the invariant 0x00020000 value; every draw must observe 0x00020000.) */
-            if (!saw_baryc_write || cur_baryc_cntl != NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC) {
-                info.error_reason = "SPI_BARYC_CNTL != 0x00020000 (GFX11 sample invariant)";
+            /* Invariant 5: effective SPI_BARYC_CNTL at every draw must be in the GFX11 1x whitelist
+             * {0x00000000 CENTER, 0x00020000 SAMPLE}. (G1/G2 cold-state preambles reset SPI_BARYC_CNTL
+             * to 0x00020000; the PS pipeline programs either value before each draw.) */
+            if (!saw_baryc_write || !nvmtl_gfx11_spi_baryc_valid_1x_raw(cur_baryc_cntl)) {
+                (void)snprintf(mp_tls_baryc_err, sizeof mp_tls_baryc_err,
+                               "SPI_BARYC_CNTL=0x%08x not in {0x00000000, 0x00020000} (GFX11 1x invariant)",
+                               (unsigned)cur_baryc_cntl);
+                info.error_reason = mp_tls_baryc_err;
                 if (info_out) *info_out = info;
                 return -1;
             }
@@ -1195,12 +1237,12 @@ int nvmtl_mp_validate_ib(const uint32_t *ib, size_t ndw,
                     }
                 }
 
-                /* Invariant 5: track SPI_BARYC_CNTL writes; the effective value at every draw
-                 * must equal 0x00020000 (POS_FLOAT_LOCATION=SAMPLE GFX11 invariant). */
+                /* Invariant 5: track SPI_BARYC_CNTL writes; the effective value at every draw must be in
+                 * the GFX11 1x whitelist {0x00000000 CENTER, 0x00020000 SAMPLE}. */
                 if (r == NVMTL_R_0286E0_SPI_BARYC_CNTL) {
                     saw_baryc_write = 1;
                     cur_baryc_cntl = v;
-                    if (v == NVMTL_G1_SPI_BARYC_CNTL_SAMPLE_LOC) {
+                    if (nvmtl_gfx11_spi_baryc_valid_1x_raw(v)) {
                         info.baryc_invariant_count++;
                         if (trk.armed) trk.saw_baryc = 1;
                     }
