@@ -107,16 +107,18 @@ nice -n 15 python3 -B tools/nullarc_offline_ci.py --jobs 2
 
 Expected C summaries (CPU fixtures/mocks only): `Item309 stage 3B adapter: 1561 checks, 0
 failures`, `Item309 stage 3B differential: 314 checks, 0 failures`, `Item309 stage 3B runtime
-differential: 156 checks, 0 failures`.
+differential: 277 checks, 0 failures`, `Item309 G2 shape->FB map: 1367 checks, 0 failures`
+(follow-up mapper, see `docs/item309-g2-shape-fb-map.md`).
 
 ## 6. Gaps / not claimed
 
 - The adapter is **not yet wired** into `nvmtl_native_render_g2_runtime.c` preflight or per-draw
   encoding. Full replacement of the runtime's duplicate mapping/validation helpers (§3.1 of the
-  Item 304 record), exact `shape.reject_mask -> NVMTL_G2_FB_*` telemetry bucket mapping (including
-  the extra stage 3A bits), and runtime resolve/MSAA bucket preservation remain for a later
-  runtime-wiring change; doing them here would risk altering the default compatibility/fallback
-  path, which this PR preserves unchanged. Source-backed reasons: the runtime classifies
+  Item 304 record) and runtime wiring remain for a later change; doing them here would risk altering
+  the default compatibility/fallback path, which this PR preserves unchanged. The exact pure-C
+  `shape.reject_mask -> NVMTL_G2_FB_*` mapper (including extra stage 3A bits and resolve/MSAA
+  0x400/0x800 context distinctions) is provided unwired by the follow-up
+  `nvmtl_g2_shape_fb_map.{h,c}` (`docs/item309-g2-shape-fb-map.md`). Source-backed reasons: the runtime classifies
   `sample_count != 1` as `NVMTL_G2_FB_UNSUPPORTED_RESOLVE` when any color target wants resolve and
   `NVMTL_G2_FB_UNSUPPORTED_MSAA` otherwise (`nvmtl_native_render_g2_runtime.c:5908-5920`), while
   the shape builder has one `MSAA_UNSUPPORTED` bit and does not carry resolve/store-action flags
