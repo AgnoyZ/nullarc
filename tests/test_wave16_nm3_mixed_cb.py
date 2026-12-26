@@ -42,6 +42,10 @@ MIXED_CB_DEPS = [
     "src/nmplugin/nvmtl_pm4_compute.c",
     "src/nmplugin/nvmtl_native_async.c",
     "src/nmplugin/nvmtl_native_runtime.c",
+    "src/nmplugin/nvmtl_g2_pipeline_shape.c",
+    "src/nmplugin/nvmtl_g2_backend_ops.c",
+    "src/nmplugin/nvmtl_g2_runtime_adapter.c",
+    "src/nmplugin/nvmtl_g2_shape_fb_map.c",
 ]
 
 

@@ -70,6 +70,10 @@ INT_SOURCES = [
     "nvmtl_pm4_gfx11_render.c",
     "nvmtl_pm4_gfx11_tex.c",
     "nvmtl_pm4_compute.c",
+    "nvmtl_g2_pipeline_shape.c",
+    "nvmtl_g2_backend_ops.c",
+    "nvmtl_g2_runtime_adapter.c",
+    "nvmtl_g2_shape_fb_map.c",
 ]
 
 

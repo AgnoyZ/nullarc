@@ -157,12 +157,13 @@ static void mock_fill_vs_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->has_textures = (uint32_t)(c->force_textures ? 1 : 0);
     s->n_textures = (uint32_t)(c->force_textures ? 1 : 0);
     s->n_samplers = (uint32_t)(c->force_textures ? 1 : 0);
-    if (c->force_vs_binding_map && nb > 0) {
-        s->has_binding_map = 1u;
-        s->buffer_unused_mask = c->force_vs_unused_mask;
-        for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
-            s->buffer_binding[b] = c->force_vs_bindings[b];
-    }
+    /* Item 315 stage 3C: real Graphics ABI v2 output always carries the parsed binding map. Synthetic
+     * fixtures default to the dense identity buffer map; sparse/unused overrides stay honoured. */
+    s->has_binding_map = 1u;
+    s->buffer_unused_mask = c->force_vs_unused_mask;
+    for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
+        s->buffer_binding[b] = (c->force_vs_binding_map && b < (int)(sizeof c->force_vs_bindings / sizeof c->force_vs_bindings[0]))
+                                   ? c->force_vs_bindings[b] : (uint32_t)b;
 }
 
 static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_compile_ctx *c)
@@ -214,22 +215,22 @@ static void mock_fill_ps_meta(nvmtl_g1_runtime_compiled_shader *s, const mock_co
     s->arg_abi = c->force_arg_table ? NULLARC_AIR_NIR_LAYOUT_ARG_TABLE : NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)(nb > 0 ? nb : 0);
     s->n_scalars = (uint32_t)c->force_scalars;
-    if (c->force_ps_binding_map && nb > 0) {
-        s->has_binding_map = 1u;
-        s->buffer_unused_mask = c->force_ps_unused_mask;
-        for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
-            s->buffer_binding[b] = c->force_ps_bindings[b];
-    }
-    if (c->force_tex_binding_map && ps_tex) {
+    s->has_binding_map = 1u;
+    s->buffer_unused_mask = c->force_ps_unused_mask;
+    for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
+        s->buffer_binding[b] = (c->force_ps_binding_map && b < (int)(sizeof c->force_ps_bindings / sizeof c->force_ps_bindings[0]))
+                                   ? c->force_ps_bindings[b] : (uint32_t)b;
+    if (ps_tex) {
         const uint32_t nt = s->n_textures, ns = s->n_samplers;
         if (nt + ns <= NVMTL_G1_MAX_TEX_SLOTS) {
-            s->has_binding_map = 1u;
             s->tex_slot_count = nt + ns;
             uint32_t k = 0u;
             for (uint32_t t = 0u; t < nt; t++, k++) {
-                s->tex_slots[k].kind = (c->force_tex_kind >= 0) ? (uint32_t)c->force_tex_kind
-                                                                : NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D;
-                s->tex_slots[k].metal_index = (c->force_tex_metal_index >= 0) ? (uint32_t)c->force_tex_metal_index : t;
+                s->tex_slots[k].kind = (c->force_tex_binding_map && c->force_tex_kind >= 0)
+                                           ? (uint32_t)c->force_tex_kind
+                                           : NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D;
+                s->tex_slots[k].metal_index = (c->force_tex_binding_map && c->force_tex_metal_index >= 0)
+                                                  ? (uint32_t)c->force_tex_metal_index : t;
             }
             for (uint32_t j = 0u; j < ns; j++, k++) {
                 s->tex_slots[k].kind = NVMTL_G1_TEX_SLOT_KIND_SAMPLER;
