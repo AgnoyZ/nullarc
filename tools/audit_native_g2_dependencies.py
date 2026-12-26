@@ -66,6 +66,11 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     # Item 309 follow-up pure-C shape reject -> legacy NVMTL_G2_FB_* mapper.
     ("src/nmplugin/nvmtl_g2_shape_fb_map.c", True),
     ("src/nmplugin/nvmtl_g2_shape_fb_map.h", True),
+    # Item 304 stage 3A pure-C pipeline-shape contracts + checked backend ops.
+    ("src/nmplugin/nvmtl_g2_pipeline_shape.c", True),
+    ("src/nmplugin/nvmtl_g2_pipeline_shape.h", True),
+    ("src/nmplugin/nvmtl_g2_backend_ops.c", True),
+    ("src/nmplugin/nvmtl_g2_backend_ops.h", True),
 )
 
 # Known allowed dependencies of the current default path. Each anchor must exist.

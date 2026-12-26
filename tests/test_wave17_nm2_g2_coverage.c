@@ -117,6 +117,9 @@ static void mock_fill_vs(nvmtl_g1_runtime_compiled_shader *s, const mock_cc *c)
     s->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)nb;
+    s->has_binding_map = 1u;
+    for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
+        s->buffer_binding[b] = (uint32_t)b;
     s->has_textures = 0u;
 }
 
@@ -145,8 +148,10 @@ static void mock_fill_ps(nvmtl_g1_runtime_compiled_shader *s, const mock_cc *c)
     s->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     s->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
     s->n_buffers = (uint32_t)nb;
-    if (has_tex && c->binding_map != 0) {
-        s->has_binding_map = 1u;
+    s->has_binding_map = 1u;
+    for (int b = 0; b < nb && b < (int)NULLARC_AIR_NIR_MAX_BUFFERS; b++)
+        s->buffer_binding[b] = (uint32_t)b;
+    if (has_tex) {
         s->tex_slot_count = (uint32_t)(c->n_tex + c->n_samp);
         uint32_t k = 0u;
         if (c->binding_map == 1) {

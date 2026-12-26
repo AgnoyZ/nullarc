@@ -151,6 +151,10 @@ def ensure_g2_binary():
         # (VMID-B shader pool) for the MTLLoadActionClear color-clear prefix, so link the async runtime too.
         SRC / "nvmtl_native_async.c",
         SRC / "nvmtl_native_runtime.c",
+        SRC / "nvmtl_g2_pipeline_shape.c",
+        SRC / "nvmtl_g2_backend_ops.c",
+        SRC / "nvmtl_g2_runtime_adapter.c",
+        SRC / "nvmtl_g2_shape_fb_map.c",
     ]
     if _needs_build(G2_RUNTIME_BIN, sources):
         _compile(G2_RUNTIME_BIN, sources, extra=["-lm"])

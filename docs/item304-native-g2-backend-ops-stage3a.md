@@ -1,8 +1,11 @@
 # Item 304 — Native render G2 backend-ops + pipeline-shape contracts, stage 3A
 
-- **Status:** CPU-only source + test + documentation change; **unwired** stage 3A contract. No runtime,
-  AIR, RADV/Vulkan, translator or LLVM change; no GPU/Metal/IOKit probe; no live-state read/write;
-  no build/sign/install; no deployment/reboot; no hardware acceptance claim.
+- **Status:** CPU-only source + test + documentation change; stage 3A was originally an **unwired**
+  contract. Stage 3B added the production adapter and Item 315 stage 3C
+  (`docs/item315-g2-runtime-draw-stage3c.md`) now wires that adapter into the production G2 runtime
+  preflight/draw path with committed-shape construction; default-OFF gates and standalone remain
+  unchanged. No AIR, RADV/Vulkan, translator or LLVM change; no GPU/Metal/IOKit probe; no live-state
+  read/write; no build/sign/install; no deployment/reboot; no hardware acceptance claim.
 - **Base:** `origin/main` = `3a7cdda845e429e7e3ce4d15bb7c84697c0d566f` (Item 302 PR #260 merge).
 - **Scope:** Item 301 PR 3 first half (contracts + checked pipeline-shape builder), including the
   review follow-up on commit `b75597c` that removed the public prebuilt-shape submit API. Stage 3A
@@ -202,7 +205,9 @@ behind a separate backend adapter module (suggested `nvmtl_g2_radv_adapter.c` pl
 4. **No runtime behavior change in 3A** — because this PR adds no include/caller to existing files,
    default-OFF gates, kill switch, exact `NVMTL_RENDER_ALLOW_PROC`, critical-process refusal, Wave32
    interlock and 4x MSAA/resolve refusals are byte-for-byte unchanged; stage 3A source is audited
-   unwired.
+   unwired at that stage. Item 315 stage 3C later scopes the single production consumer
+   (`nvmtl_native_render_g2_runtime.c`, via the Item 309 adapter) while preserving all of those
+   default gates and legacy fallback precedence.
 
 ### 3.3 Stage 3B integration steps (separate PR)
 
@@ -268,7 +273,8 @@ dependencies.
   adaptation, no resource/VA/fence/surface validation, no ISA byte/endpgm/unconditional-discard
   validation (still enforced by existing runtime/G1 validators), no compiler service extraction, no
   runtime wiring, and no RADV/Vulkan/libLLVM dependency removal. There is no public prebuilt-shape
-  submit API; only the fresh-local `build_and_commit()` handoff exists.
+  submit API; only the fresh-local `build_and_commit()` handoff exists. Item 315 stage 3C now wires
+  the adapter per draw into the production runtime while retaining those legacy nonshape validations.
 - No live GPU/Metal/IOKit read/write, no hardware probe, no deployment, no full CI run (full CI is at
   integration); all evidence above is CPU/offline only.
 - Full CI integration, runtime wiring, and RADV adapter extraction remain for stage 3B and later

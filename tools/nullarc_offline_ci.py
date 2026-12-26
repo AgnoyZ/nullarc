@@ -995,6 +995,21 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item315-g2-stage3c",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item315-g2-stage3c"),
+            description=(
+                "Item 315 stage 3C: wired production G2 runtime preflight + draw/pass integration of the "
+                "stage 3A/3B shape contracts and contextual shape->FB mapper; fresh per-draw adapter commit "
+                "from real captured producers -> committed shape-driven construction; CPU-only packet parity "
+                "vs committed-shape reference, state/pipeline switches, indexed/multiple draws and passes, "
+                "MSAA/resolve gates, nulls/later-draw failure before submit, plugin/test build wiring, "
+                "scoped audit checks; strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------
