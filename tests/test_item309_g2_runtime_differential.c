@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include "nvmtl_g2_runtime_adapter.h"
+#include "nvmtl_g2_shape_fb_map.h"
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_pm4_gfx11_render_ext.h"
 
@@ -238,10 +239,21 @@ static uint32_t bpp_for_mtl(uint32_t fmt)
     }
 }
 
+typedef struct {
+    /* Bits i (0..3): active color target i requests resolve via has_resolve
+     * texture or MULTISAMPLE_RESOLVE store action (color_store_only selects the
+     * store-action form without a resolve texture). */
+    uint32_t color_resolve_mask;
+    int      color_store_only;
+    uint32_t color_sample_count; /* 0 => 1 */
+    int      depth_resolve;      /* depth target has_resolve = 1 */
+} runtime_opts;
+
 /* Build a real capture from the same producer structs and run the existing
  * runtime capture -> compile-hook -> encode_pass_ib CPU path. */
-static int runtime_encode_fixture(const fixture *f, uint32_t *ib, size_t ib_cap_dw,
-                                  size_t *out_ndw, uint64_t *out_fail)
+static int runtime_encode_fixture_ex(const fixture *f, const runtime_opts *opts,
+                                     uint32_t *ib, size_t ib_cap_dw,
+                                     size_t *out_ndw, uint64_t *out_fail)
 {
     if (out_ndw) *out_ndw = 0u;
     if (out_fail) *out_fail = 0u;
@@ -271,9 +283,17 @@ static int runtime_encode_fixture(const fixture *f, uint32_t *ib, size_t ib_cap_
         ca.height = 64u;
         ca.pitch_bytes = (64u * bpp + 255u) & ~255u;
         ca.format = fmt;
-        ca.sample_count = 1u;
+        ca.sample_count = (opts && opts->color_sample_count) ? opts->color_sample_count : 1u;
         ca.load_action = NVMTL_G2_MTL_LOAD_DONT_CARE;
         ca.store_action = NVMTL_G2_MTL_STORE_STORE;
+        if (opts && (opts->color_resolve_mask & (1u << i)) != 0u) {
+            if (opts->color_store_only) {
+                ca.store_action = NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE;
+                ca.has_resolve = 0;
+            } else {
+                ca.has_resolve = 1;
+            }
+        }
         nvmtl_g2_runtime_capture_set_color_attachment(cap, i, &ca);
     }
     if (f->da.present) {
@@ -306,6 +326,7 @@ static int runtime_encode_fixture(const fixture *f, uint32_t *ib, size_t ib_cap_
         da.stencil_load_action = NVMTL_G2_MTL_LOAD_DONT_CARE;
         da.stencil_store_action = NVMTL_G2_MTL_STORE_DONT_CARE;
         da.clear_depth = 1.0f;
+        if (opts && opts->depth_resolve) da.has_resolve = 1;
         nvmtl_g2_runtime_capture_set_depth_attachment(cap, &da);
     }
     nvmtl_g2_runtime_pipeline pd = f->pd;
@@ -414,6 +435,12 @@ static int runtime_encode_fixture(const fixture *f, uint32_t *ib, size_t ib_cap_
     return rc;
 }
 
+static int runtime_encode_fixture(const fixture *f, uint32_t *ib, size_t ib_cap_dw,
+                                  size_t *out_ndw, uint64_t *out_fail)
+{
+    return runtime_encode_fixture_ex(f, NULL, ib, ib_cap_dw, out_ndw, out_fail);
+}
+
 static int find_reg(const uint32_t *ib, size_t ndw, uint8_t kind, uint32_t reg, uint32_t *out)
 {
     uint32_t val = 0u;
@@ -467,6 +494,19 @@ static void accepted_case(fixture *f, const char *label)
     const int arc = nvmtl_g2_runtime_adapter_build_and_commit(&f->in, &committed, &shape,
                                                                err, sizeof err);
     CHECK(arc == NVMTL_G2_BACKEND_OK, "%s: adapter rejected (%s)", label, err);
+    {
+        nvmtl_g2_shape_fb_context c;
+        memset(&c, 0, sizeof c);
+        c.known = NVMTL_G2_SHAPE_FB_CTX_REQUIRED;
+        c.sample_count = f->pd.sample_count;
+        uint64_t mapped = 0xDEADBEEFull;
+        char merr[160];
+        const int mst = nvmtl_g2_shape_reject_to_fb(shape.reject_mask, &c, &mapped,
+                                                    merr, sizeof merr);
+        CHECK(mst == NVMTL_G2_SHAPE_FB_MAP_OK && mapped == NVMTL_G2_FB_NONE,
+              "%s: accepted shape maps to FB none (st=%d fb=0x%llx %s)", label, mst,
+              (unsigned long long)mapped, merr);
+    }
 
     uint32_t *ib = (uint32_t *)calloc(NVMTL_G2_RUNTIME_MAX_IB_DWORDS, sizeof(uint32_t));
     CHECK(ib != NULL, "%s: ib alloc", label);
@@ -574,26 +614,73 @@ static void accepted_case(fixture *f, const char *label)
     free(ib);
 }
 
-static void rejected_case(fixture *f, const char *label)
+static nvmtl_g2_shape_fb_context context_for(const fixture *f, const runtime_opts *opts)
+{
+    nvmtl_g2_shape_fb_context c;
+    memset(&c, 0, sizeof c);
+    c.known = NVMTL_G2_SHAPE_FB_CTX_REQUIRED;
+    c.sample_count = f->pd.sample_count;
+    c.color_resolve_mask = opts ? opts->color_resolve_mask : 0u;
+    c.depth_resolve_requested = (opts && opts->depth_resolve) ? 1u : 0u;
+    return c;
+}
+
+/* Differential legacy-decision check: adapter shape reject mask (or eligible
+ * mask 0 for context-only resolve rejections) mapped through the pure-C mapper
+ * must equal the real legacy runtime preflight failure bucket. */
+static void legacy_case(fixture *f, const runtime_opts *opts, int expect_shape_reject,
+                        uint64_t expect_fail, const char *label)
 {
     nvmtl_g2_committed_shape committed;
     nvmtl_g2_pipeline_shape shape;
     char err[160];
     const int arc = nvmtl_g2_runtime_adapter_build_and_commit(&f->in, &committed, &shape,
                                                                err, sizeof err);
-    CHECK(arc == NVMTL_G2_BACKEND_ERR_REJECTED, "%s: adapter should reject (rc=%d)", label, arc);
-    CHECK(committed.valid == 0u && committed.callback_calls == 0u &&
-          committed.commit_count == 0u, "%s: adapter zero callbacks", label);
-    CHECK(shape.eligible == 0u && shape.reject_mask != 0u, "%s: adapter diagnostics", label);
+    if (expect_shape_reject) {
+        CHECK(arc == NVMTL_G2_BACKEND_ERR_REJECTED, "%s: adapter should reject (rc=%d %s)",
+              label, arc, err);
+        CHECK(committed.valid == 0u && committed.callback_calls == 0u &&
+              committed.commit_count == 0u, "%s: adapter zero callbacks", label);
+        CHECK(shape.eligible == 0u && shape.reject_mask != 0u, "%s: adapter diagnostics", label);
+    } else {
+        CHECK(arc == NVMTL_G2_BACKEND_OK && shape.reject_mask == 0u,
+              "%s: adapter should accept eligible shape (rc=%d %s)", label, arc, err);
+    }
+
+    const nvmtl_g2_shape_fb_context ctx = context_for(f, opts);
+    uint64_t mapped = 0xDEADBEEFull;
+    char merr[160];
+    merr[0] = 'x';
+    const uint32_t reject_mask = expect_shape_reject ? shape.reject_mask : 0u;
+    const int mst = nvmtl_g2_shape_reject_to_fb(reject_mask, &ctx, &mapped,
+                                                merr, sizeof merr);
+    CHECK(mst == NVMTL_G2_SHAPE_FB_MAP_OK, "%s: mapper status=%d (%s)",
+          label, mst, merr);
+    CHECK(mapped == expect_fail, "%s: mapped fb=0x%llx expected legacy=0x%llx",
+          label, (unsigned long long)mapped, (unsigned long long)expect_fail);
 
     uint32_t *ib = (uint32_t *)calloc(NVMTL_G2_RUNTIME_MAX_IB_DWORDS, sizeof(uint32_t));
     if (!ib) return;
     size_t ndw = 0u;
     uint64_t fail = 0ull;
-    const int rrc = runtime_encode_fixture(f, ib, NVMTL_G2_RUNTIME_MAX_IB_DWORDS, &ndw, &fail);
-    CHECK(rrc != 0 && fail != 0ull, "%s: runtime also fails closed (rc=%d fail=0x%llx)",
-          label, rrc, (unsigned long long)fail);
+    const int rrc = runtime_encode_fixture_ex(f, opts, ib, NVMTL_G2_RUNTIME_MAX_IB_DWORDS,
+                                              &ndw, &fail);
+    if (expect_fail == 0ull) {
+        CHECK(rrc == 0 && ndw > 0u && fail == 0ull,
+              "%s: parity case runtime accepted (rc=%d fail=0x%llx %s)", label, rrc,
+              (unsigned long long)fail, nvmtl_g2_runtime_last_error());
+    } else {
+        CHECK(rrc != 0 && fail == expect_fail,
+              "%s: runtime legacy fail=0x%llx expected=0x%llx (rc=%d %s)", label,
+              (unsigned long long)fail, (unsigned long long)expect_fail, rrc,
+              nvmtl_g2_runtime_last_error());
+    }
     free(ib);
+}
+
+static void rejected_case(fixture *f, uint64_t expect_fail, const char *label)
+{
+    legacy_case(f, NULL, 1, expect_fail, label);
 }
 
 static void test_runtime_differential(void)
@@ -714,7 +801,7 @@ static void test_runtime_differential(void)
     /* Invalid/unsupported parity. */
     fixture_default(&f);
     f.pd.sample_count = 4u;
-    rejected_case(&f, "runtime 4x MSAA");
+    rejected_case(&f, NVMTL_G2_FB_UNSUPPORTED_MSAA, "runtime 4x MSAA");
 
     fixture_default(&f);
     f.pd.color_blending_enabled[0] = 1u;
@@ -724,7 +811,7 @@ static void test_runtime_differential(void)
     f.pd.color_dst_rgb[0] = NVMTL_G2_MTL_BLEND_ONE;
     f.pd.color_src_alpha[0] = NVMTL_G2_MTL_BLEND_ONE;
     f.pd.color_dst_alpha[0] = NVMTL_G2_MTL_BLEND_ONE;
-    rejected_case(&f, "runtime dual-source blend");
+    rejected_case(&f, NVMTL_G2_FB_UNSUPPORTED_STATE, "runtime dual-source blend");
 
     fixture_default(&f);
     f.da.present = 1;
@@ -733,11 +820,199 @@ static void test_runtime_differential(void)
     f.da.stencil_separate = 0;
     f.in.declares_depth_attachment = 1u;
     fixture_refresh(&f);
-    rejected_case(&f, "runtime unsplit combined depth/stencil");
+    rejected_case(&f, NVMTL_G2_FB_DEPTH_UNALIGNED_OR_LINEAR, "runtime unsplit combined depth/stencil");
 
     fixture_default(&f);
     f.in.depth_bias = 1;
-    rejected_case(&f, "runtime depth bias");
+    rejected_case(&f, NVMTL_G2_FB_UNSUPPORTED_STATE, "runtime depth bias");
+
+    /* ---- Legacy resolve/MSAA and 4x decision differential matrix ---- */
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        opts.color_sample_count = 4u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy valid 4x MSAA no resolve");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        opts.color_sample_count = 4u;
+        opts.color_resolve_mask = 1u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_RESOLVE,
+                    "legacy valid 4x MSAA resolve texture");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        opts.color_sample_count = 4u;
+        opts.color_resolve_mask = 1u;
+        opts.color_store_only = 1;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_RESOLVE,
+                    "legacy valid 4x MSAA resolve store action");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        opts.color_sample_count = 1u; /* mismatched attachment sample count */
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy invalid 4x color sample mismatch");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        f.da.present = 1;
+        f.da.format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH16_UNORM;
+        f.in.declares_depth_attachment = 1u;
+        fixture_refresh(&f);
+        opts.color_sample_count = 4u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy invalid 4x unsupported depth format");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        f.pd.has_fbfetch = 1;
+        opts.color_sample_count = 4u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_STATE,
+                    "legacy invalid 4x fbfetch capture latch");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        f.pd.has_fbfetch = 1;
+        opts.color_sample_count = 4u;
+        opts.color_resolve_mask = 1u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_STATE,
+                    "legacy invalid 4x fbfetch+resolve capture latch");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 8u;
+        opts.color_sample_count = 8u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy 8x MSAA no resolve");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 8u;
+        opts.color_sample_count = 8u;
+        opts.color_resolve_mask = 1u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy 8x MSAA resolve capture latch 0x400");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 2u;
+        opts.color_sample_count = 2u;
+        opts.color_resolve_mask = 1u;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy 2x MSAA resolve capture latch 0x400");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        opts.color_resolve_mask = 1u; /* 1x source with resolve texture */
+        legacy_case(&f, &opts, 0, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy invalid 4x: 1x resolve texture -> 0x400");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        opts.color_resolve_mask = 1u;
+        opts.color_store_only = 1;
+        legacy_case(&f, &opts, 0, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy invalid 4x: 1x resolve store action -> 0x400");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.color_attachment_count = 2u;
+        f.pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGRA8_UNORM;
+        f.pd.color_pixel_format[1] = NVMTL_G2_MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        f.pd.color_write_mask[0] = 0xFu;
+        f.pd.color_write_mask[1] = 0xFu;
+        shader_ps_stage3_mrt2(&f.ps);
+        opts.color_resolve_mask = 2u; /* resolve on RT1 only */
+        legacy_case(&f, &opts, 0, NVMTL_G2_FB_UNSUPPORTED_RESOLVE,
+                    "legacy 1x MRT1 resolve -> 0x800");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.da.present = 1;
+        f.da.format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT;
+        f.in.declares_depth_attachment = 1u;
+        fixture_refresh(&f);
+        opts.depth_resolve = 1;
+        legacy_case(&f, &opts, 0, NVMTL_G2_FB_UNSUPPORTED_RESOLVE,
+                    "legacy 1x depth resolve -> 0x800");
+    }
+    {
+        runtime_opts opts;
+        memset(&opts, 0, sizeof opts);
+        fixture_default(&f);
+        f.pd.sample_count = 4u;
+        f.da.present = 1;
+        f.da.format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH32_FLOAT;
+        f.in.declares_depth_attachment = 1u;
+        fixture_refresh(&f);
+        opts.color_sample_count = 4u;
+        opts.depth_resolve = 1;
+        legacy_case(&f, &opts, 1, NVMTL_G2_FB_UNSUPPORTED_MSAA,
+                    "legacy 4x depth-only resolve still 0x400");
+    }
+    {
+        fixture_default(&f);
+        f.pd.color_pixel_format[0] = NVMTL_G2_MTL_PIXEL_FORMAT_BGR10A2_UNORM;
+        legacy_case(&f, NULL, 1, NVMTL_G2_FB_UNSUPPORTED_FORMAT,
+                    "legacy unsupported color format -> 0x8");
+    }
+    {
+        fixture_default(&f);
+        f.pd.color_write_mask[0] = 0u;
+        legacy_case(&f, NULL, 1, NVMTL_G2_FB_UNSUPPORTED_STATE,
+                    "legacy zero write mask -> 0x10");
+    }
+    {
+        fixture_default(&f);
+        f.pd.has_tessellation = 1;
+        legacy_case(&f, NULL, 1, NVMTL_G2_FB_UNSUPPORTED_STATE,
+                    "legacy tessellation -> 0x10");
+    }
+    {
+        fixture_default(&f);
+        f.da.present = 1;
+        f.da.format = NVMTL_G2_MTL_PIXEL_FORMAT_DEPTH24_UNORM_STENCIL8;
+        f.in.declares_depth_attachment = 1u;
+        fixture_refresh(&f);
+        legacy_case(&f, NULL, 1, NVMTL_G2_FB_DEPTH_UNALIGNED_OR_LINEAR,
+                    "legacy combined D24S8 -> depth bucket 0x2");
+    }
 }
 
 int main(void)
