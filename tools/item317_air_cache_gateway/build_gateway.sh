@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 NullArc Contributors
 #
-# Item 317 standalone AIR cold/warm byte-to-text gateway build/link target.
+# Item 317/318 standalone AIR cold/warm byte-to-text gateway build/link target.
 # Compiles the gateway and the original pure-C semantic decoder into an
 # isolated versioned dylib exporting only the nullarc_air_gateway_* C ABI.
 # No runtime/device/LLVM/Vulkan/IOKit dependency and no external tool fallback.
@@ -30,8 +30,10 @@ _nullarc_air_gateway_cache_lookup_str
 _nullarc_air_gateway_cache_store_str
 _nullarc_air_gateway_cache_reason_str
 _nullarc_air_gateway_bytes_to_text
+_nullarc_air_gateway_bytes_to_text_auto
 _nullarc_air_gateway_free
 _nullarc_air_gateway_cache_key
+_nullarc_air_gateway_cache_key_auto
 EOF
 
 CFLAGS_COMMON="-std=c11 -Wall -Wextra -Werror -O2 -fvisibility=hidden -I$root/src/nmplugin"

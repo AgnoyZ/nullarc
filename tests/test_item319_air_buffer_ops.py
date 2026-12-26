@@ -47,16 +47,28 @@ GATEWAY_SOURCE_PATHS = frozenset({
     "src/nmplugin/nvmtl_air_gateway.c",
     "src/nmplugin/nvmtl_air_gateway.h",
 })
+STRICT_LOADER_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_loader_strict.c",
+    "src/nmplugin/nvmtl_air_loader_strict.h",
+    "src/nmplugin/nvmtl_air_strict_compile.c",
+    "src/nmplugin/nvmtl_air_strict_compile.h",
+})
 
-# Same exact default 2C interface allowlist as the Item 316 audit: the
-# standalone gateway may not reference the new Item 319 opt-in interfaces.
+# Scoped Item 318 consumer allowlist: the standalone gateway v2 may use the
+# existing default + FLOAT_VECTOR decoder interfaces only; the strict loader/
+# compile adapter routes through the gateway and never calls the decoder.
+# Item 319 opt-in interfaces (BUFFER_OPS/instruction structs) stay excluded.
 GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
     "NVMTL_AIR_DECODE_CONTRACT_VERSION",
     "NVMTL_AIR_DECODE_MAX_INPUT_BYTES",
     "NVMTL_AIR_DECODE_OK",
     "NVMTL_AIR_DECODE_RAW_MAGIC",
     "NVMTL_AIR_DECODE_WRAPPER_MAGIC",
+    "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR",
+    "NVMTL_AIR_SEM_CONST_FLOAT",
     "NVMTL_AIR_SEM_CONST_INTEGER",
+    "NVMTL_AIR_SEM_CONST_NULL",
+    "NVMTL_AIR_SEM_CONST_VECTOR",
     "NVMTL_AIR_SEM_LINK_EXTERNAL",
     "NVMTL_AIR_SEM_LINK_INTERNAL",
     "NVMTL_AIR_SEM_MAX_DATALAYOUT",
@@ -72,9 +84,12 @@ GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
     "NVMTL_AIR_SEM_NO_INDEX",
     "NVMTL_AIR_SEM_STAGE_FRAGMENT",
     "NVMTL_AIR_SEM_STAGE_KERNEL",
+    "NVMTL_AIR_SEM_STAGE_VERTEX",
+    "NVMTL_AIR_SEM_TYPE_FLOAT",
     "NVMTL_AIR_SEM_TYPE_FUNCTION",
     "NVMTL_AIR_SEM_TYPE_INTEGER",
     "NVMTL_AIR_SEM_TYPE_POINTER",
+    "NVMTL_AIR_SEM_TYPE_VECTOR",
     "NVMTL_AIR_SEM_TYPE_VOID",
     "NVMTL_AIR_SEM_VALUE_CONSTANT",
     "NVMTL_AIR_SEM_VALUE_FUNCTION",
@@ -82,6 +97,7 @@ GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
     "nvmtl_air_decode_error_t",
     "nvmtl_air_decode_info_t",
     "nvmtl_air_decode_semantic",
+    "nvmtl_air_decode_semantic_ex",
     "nvmtl_air_decode_status_t",
     "nvmtl_air_decode_to_text",
     "nvmtl_air_sem_const_t",
@@ -175,11 +191,37 @@ def scan_production_sources(root: pathlib.Path) -> list[str]:
                         f"gateway file {rel} references unsupported decoder interface: {token}"
                     )
             continue
+        if rel in STRICT_LOADER_SOURCE_PATHS:
+            for token in sorted(set(DECODER_INTERFACE_RE.findall(text))):
+                failures.append(
+                    f"strict loader/compile file {rel} must not call the decoder directly: {token}"
+                )
+            for token in ("NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS",
+                          "NVMTL_AIR_SEM_INST_GEP", "NVMTL_AIR_SEM_INST_STORE",
+                          "NVMTL_AIR_SEM_ARG_KIND_BUFFER"):
+                if token in text:
+                    failures.append(
+                        f"Item 319 opt-in interface must stay unused in production file {p.name}: {token}"
+                    )
+            continue
+        if rel == "src/nmplugin/NVMTLLibraryLoad.m":
+            if "nvmtl_air_decode" in text:
+                failures.append("decoder must stay unwired; production file references it: NVMTLLibraryLoad.m")
+            if "nvmtl_air_gateway" in text or "nullarc_air_gateway" in text:
+                failures.append("NVMTLLibraryLoad.m must call the strict loader wrapper, not the gateway directly")
+            for token in ("NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS",
+                          "NVMTL_AIR_SEM_INST_GEP", "NVMTL_AIR_SEM_INST_STORE",
+                          "NVMTL_AIR_SEM_ARG_KIND_BUFFER"):
+                if token in text:
+                    failures.append(
+                        f"Item 319 opt-in interface must stay unused in production file {p.name}: {token}"
+                    )
+            continue
         if "nvmtl_air_decode" in text:
             failures.append(f"decoder must stay unwired; production file references it: {p.name}")
         if ("nvmtl_air_gateway" in text or "nullarc_air_gateway" in text or
                 "NVMTL_AIR_GATEWAY" in text):
-            failures.append(f"gateway must stay unwired; production file references it: {p.name}")
+            failures.append(f"gateway must stay scoped to the strict loader/compile; production file references it: {p.name}")
         for token in ("NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS",
                       "NVMTL_AIR_SEM_INST_GEP", "NVMTL_AIR_SEM_INST_STORE",
                       "NVMTL_AIR_SEM_ARG_KIND_BUFFER"):

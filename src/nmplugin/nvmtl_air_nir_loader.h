@@ -323,6 +323,15 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
                              const char *fc_spec_str, nvmtl_air_nir_compiled *out,
                              char *err, size_t err_len);
 
+/* Item 318 strict AIR compile scope: while pushed on the calling thread,
+ * nvmtl_air_nir_compile_ex()/nvmtl_air_nir_compile_graphics_ex() may run the
+ * same native NIR/ACO compiler even when the legacy NVMTL_COMPUTE_BACKEND /
+ * NVMTL_AIR_COMPILER / NVMTL_AIR_GRAPHICS_COMPILER opt-in is unset. All
+ * dylib/ABI/feature/excluded-process/binding guards remain active, and the
+ * default selection gates are unchanged whenever no strict scope is pushed. */
+void nvmtl_air_nir_strict_selection_push(void);
+void nvmtl_air_nir_strict_selection_pop(void);
+
 void nvmtl_air_nir_compiled_free(nvmtl_air_nir_compiled *c);
 
 /* Extract the validated dispatch layout and AIR binding map from a compiled shader. Fails closed
