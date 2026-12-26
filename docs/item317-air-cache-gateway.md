@@ -2,14 +2,19 @@
 
 - **Status:** isolated, CPU-only standalone gateway and dedicated build/test/docs; no production wiring, no
   driver/plugin/runtime caller, no decoder edits, no gate change, no legacy `a1`/AIR-text cache change, no GPU,
-  IOKit, Vulkan, RADV, LLVM, live-state or hardware claim. No pending Item 316 code is used or required.
-- **Base:** `origin/main` = `12c42a1` (PR #272 merge, Item 315 stage 3C), including Item 302/303/312.
+  IOKit, Vulkan, RADV, LLVM, live-state or hardware claim. Current branch merges `origin/main` = `fd490eb`
+  (PR #273 / Item 316) and includes only the narrow combined Item 316 audit consumer allowlist plus negative
+  regression fixtures (no production/decoder behavior change).
+- **Base:** initial gateway base `origin/main` = `12c42a1` (PR #272 merge, Item 315 stage 3C); current PR head
+  integrates `origin/main` = `fd490eb16fc3509c139098c78c8ef4e3b505b284` (PR #273 / Item 316) via a normal
+  merge commit (first parent `586465c...`, second parent `fd490eb...`, tree `0642231d906b46e63419b275509c208b74870607`).
 - **Added:** `src/nmplugin/nvmtl_air_gateway.{h,c}` (original C11 gateway), `tools/item317_air_cache_gateway/
   build_gateway.sh` (standalone build/link target), `tests/test_item317_air_cache_gateway.{c,py}`,
   `tests/test_item317_air_gateway_link.c`, `tests/run_item317_air_cache_gateway.sh`,
   `docs/item317-air-cache-gateway.md`. Narrow consumer-allowlist additions were made to the Item 303 audits
-  (`nvmtl_air_gateway.{c,h}` is the only allowed decoder consumer) and the dependency audit's standalone core
-  file list; no audit rule was weakened. Makefile/CI entries are self-contained and added without editing shared
+  (`nvmtl_air_gateway.{c,h}` is the only allowed decoder consumer), the Item 316 audit (exact paths plus
+  default decoder interface allowlist and negative fixtures), and the dependency audit's standalone core file
+  list; no audit rule was weakened. Makefile/CI entries are self-contained and added without editing shared
   prerequisite lines.
 
 ## 1. ABI and behavior
@@ -165,8 +170,33 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
   (331 checks with the release Mesa frontend; metadata-only run 139 checks).
 - Privacy audit: **PASS** (`--diff origin/main` 13 files/0 violations; full tracked repo 2130 files/0
   violations, including all new gateway/test/doc files).
-- Fresh unfiltered offline CI JSON (`--jobs 1`, no Mesa): **PASS** — 98/98 suites passed, 0 failed,
-  0 timed out, 0 skipped, duration 1062.477 s; `item317-air-cache-gateway` PASS in 10.024 s.
+
+### 4.1 Merged-main integration verification (after merging origin/main fd490eb)
+
+- **Combined consumer allowlist fix:** `tests/test_item316_air_real_decode.py` now permits only the exact
+  repository-relative gateway files `src/nmplugin/nvmtl_air_gateway.c` and `src/nmplugin/nvmtl_air_gateway.h`
+  to reference decoder interfaces, and only the explicit existing default decoder interface allowlist used by
+  the gateway (`nvmtl_air_decode_semantic`, `nvmtl_air_decode_to_text`, default 2C types/constants/status
+  values). Extended Item 316 opt-ins (`nvmtl_air_decode_semantic_ex`, `NVMTL_AIR_SEMANTIC_FLAG_*`, float/vector
+  extended types/constants) and all other decoder symbols fail the audit from gateway files. Every other
+  production file fails on direct decoder references, gateway references/activation tokens, and lookalike
+  filenames. Negative regression fixtures cover unexpected decoder callers, lookalike gateway/decoder filenames,
+  production gateway activation, gateway extended opt-in/type, and an unneeded decoder interface; a positive
+  fixture covers the exact gateway paths with default interfaces only. No production/decoder behavior, gate or
+  legacy cache is changed.
+- **Real unmodified runners (integrated branch, ASan/UBSan):** Item 316 release and debug Mesa runs **PASS**
+  667 checks each with byte-identical release/debug `EVIDENCE` lines (ISA digests/ABI/golden text/binding
+  fixture); Item 317 release and debug Mesa runs **PASS** 1157 checks each with identical ISA/binding evidence
+  and the standalone gateway dylib at 65,448 bytes (item316-expanded decoder in the same dylib), 9 gateway ABI
+  exports, 31 system imports, and only `@rpath/libnullarc_air_gateway.dylib` + `/usr/lib/libSystem.B.dylib`.
+- **Focused audits/privacy:** Item 302 dependency audit **PASS**; Item 303 bitstream/semantic suites and both
+  audits **PASS**; dependency source audit **PASS** 0 violations; privacy `--diff fd490eb` **PASS** 14 files/0
+  violations and full tracked repo **PASS** 2134 files/0 violations.
+- **Fresh full unfiltered offline CI JSON (`--jobs 2`, no Mesa):** result recorded in the final report.
+- **Evidence paths:** local evidence logs are under `build/item317-pr274-evidence/` (ignored build output) in
+  the PR worktree: `item316-{release,debug}.log`, `item317-{release,debug}.log`, `audit-item302.log`,
+  `audit-item303.log`, `dependency-audit-source.json`, `privacy-diff-main.log`, `privacy-full.log`, plus the
+  full CI JSON path reported with the PR head.
 
 ## 5. Skips and remaining gaps
 
@@ -183,8 +213,8 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
 - The cache is a trusted local boundary, not an authenticated anti-tamper store: a writer with access to the
   cache root can forge a fully matching record. Checksum/text/structural/identity validation detects accidental
   corruption and stale/foreign records while preserving the decoder bypass for valid warm records.
-- Item 316 (pending real AIR decode) is not used, assumed, or accessed; the gateway consumes only the merged
-  Item 303 decoder. Item 303 consumer allowlist updates remain narrow (`nvmtl_air_gateway.{c,h}` added next to
-  the decoder files), and Makefile/CI additions are self-contained (append-only target/suite entries plus a
-  separate `check-wave18c` prerequisite line) so an independent Item 316 change does not depend on or share
-  their placement.
+- Item 316 real f32/vector constant decode is now merged from `main` (`fd490eb`) and remains a separate
+  extended decoder opt-in path (`nvmtl_air_decode_semantic_ex` with `FLOAT_VECTOR`); the gateway uses only the
+  existing default 2C decoder interfaces and has no extended opt-in. Combined consumer allowlists remain
+  narrow (`nvmtl_air_gateway.{c,h}` in Item 303 audits plus exact gateway paths/default interface allowlist in
+  the Item 316 audit with negative fixtures), and Makefile/CI additions remain self-contained.

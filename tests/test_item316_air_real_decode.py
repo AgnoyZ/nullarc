@@ -48,6 +48,210 @@ C_SOURCES = (
     "src/nmplugin/nvmtl_g2_shape_fb_map.c",
 )
 
+# Exact repository-relative production paths: decoder implementation plus the
+# one standalone Item 317 gateway consumer. Lookalike names and any other
+# production file must fail the unwired audit.
+DECODER_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_decode.c",
+    "src/nmplugin/nvmtl_air_decode.h",
+})
+GATEWAY_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_gateway.c",
+    "src/nmplugin/nvmtl_air_gateway.h",
+})
+
+# The standalone gateway may use only these existing default 2C decoder
+# interfaces. Extended Item 316 opt-ins (semantic_ex / FLOAT_VECTOR types,
+# constants and flags) and every other decoder symbol are not allowed.
+GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
+    "NVMTL_AIR_DECODE_CONTRACT_VERSION",
+    "NVMTL_AIR_DECODE_MAX_INPUT_BYTES",
+    "NVMTL_AIR_DECODE_OK",
+    "NVMTL_AIR_DECODE_RAW_MAGIC",
+    "NVMTL_AIR_DECODE_WRAPPER_MAGIC",
+    "NVMTL_AIR_SEM_CONST_INTEGER",
+    "NVMTL_AIR_SEM_LINK_EXTERNAL",
+    "NVMTL_AIR_SEM_LINK_INTERNAL",
+    "NVMTL_AIR_SEM_MAX_DATALAYOUT",
+    "NVMTL_AIR_SEM_MAX_FUNCTIONS",
+    "NVMTL_AIR_SEM_MAX_METADATA",
+    "NVMTL_AIR_SEM_MAX_NAME",
+    "NVMTL_AIR_SEM_MAX_PARAMS",
+    "NVMTL_AIR_SEM_MAX_TEXT",
+    "NVMTL_AIR_SEM_MAX_TRIPLE",
+    "NVMTL_AIR_SEM_MD_NODE",
+    "NVMTL_AIR_SEM_MD_STRING",
+    "NVMTL_AIR_SEM_MD_VALUE",
+    "NVMTL_AIR_SEM_NO_INDEX",
+    "NVMTL_AIR_SEM_STAGE_FRAGMENT",
+    "NVMTL_AIR_SEM_STAGE_KERNEL",
+    "NVMTL_AIR_SEM_TYPE_FUNCTION",
+    "NVMTL_AIR_SEM_TYPE_INTEGER",
+    "NVMTL_AIR_SEM_TYPE_POINTER",
+    "NVMTL_AIR_SEM_TYPE_VOID",
+    "NVMTL_AIR_SEM_VALUE_CONSTANT",
+    "NVMTL_AIR_SEM_VALUE_FUNCTION",
+    "nvmtl_air_decode",
+    "nvmtl_air_decode_error_t",
+    "nvmtl_air_decode_info_t",
+    "nvmtl_air_decode_semantic",
+    "nvmtl_air_decode_status_t",
+    "nvmtl_air_decode_to_text",
+    "nvmtl_air_sem_const_t",
+    "nvmtl_air_sem_function_t",
+    "nvmtl_air_sem_md_t",
+    "nvmtl_air_sem_module_t",
+    "nvmtl_air_sem_type_t",
+    "nvmtl_air_sem_value_t",
+})
+
+DECODER_INTERFACE_RE = re.compile(
+    r"\b(?:nvmtl_air_decode[A-Za-z0-9_]*|nvmtl_air_sem[A-Za-z0-9_]*|"
+    r"NVMTL_AIR_DECODE[A-Za-z0-9_]*|NVMTL_AIR_SEM[A-Za-z0-9_]*)\b"
+)
+
+
+def scan_production_sources(root: pathlib.Path) -> list[str]:
+    """Check production sources for direct decoder or indirect gateway wiring.
+
+    Only the exact decoder implementation paths and exact standalone gateway
+    paths may mention decoder interfaces. Gateway files are limited to the
+    explicit default decoder interface allowlist; every other production file
+    must mention neither the decoder nor the gateway.
+    """
+    failures: list[str] = []
+    plugin_dir = root / "src" / "nmplugin"
+    if not plugin_dir.is_dir():
+        return ["missing src/nmplugin directory"]
+    for p in sorted(plugin_dir.iterdir()):
+        if not p.is_file() or p.suffix not in (".c", ".h", ".m", ".mm"):
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel in DECODER_SOURCE_PATHS:
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if rel in GATEWAY_SOURCE_PATHS:
+            for token in sorted(set(DECODER_INTERFACE_RE.findall(text))):
+                if token not in GATEWAY_ALLOWED_DECODER_INTERFACES:
+                    failures.append(
+                        f"gateway file {rel} references unsupported decoder interface: {token}"
+                    )
+            continue
+        if "nvmtl_air_decode" in text:
+            failures.append(f"decoder must stay unwired; production file references it: {p.name}")
+        if ("nvmtl_air_gateway" in text or "nullarc_air_gateway" in text or
+                "NVMTL_AIR_GATEWAY" in text):
+            failures.append(f"gateway must stay unwired; production file references it: {p.name}")
+    return failures
+
+
+def _scan_source_fixture(files: dict[str, str]) -> list[str]:
+    with tempfile.TemporaryDirectory(prefix="item316-audit-fixture-") as td:
+        root = pathlib.Path(td)
+        plugin = root / "src" / "nmplugin"
+        plugin.mkdir(parents=True)
+        for rel, content in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        return scan_production_sources(root)
+
+
+def audit_consumer_allowlist_fixtures(failures: list[str]) -> None:
+    """Negative (and positive) regression fixtures for the narrow allowlist."""
+    valid_gateway_c = (
+        '#include "nvmtl_air_decode.h"\n'
+        "int gw_probe(nvmtl_air_decode_info_t *i, nvmtl_air_sem_module_t *m,\n"
+        "             nvmtl_air_decode_error_t *e)\n"
+        "{ return nvmtl_air_decode_semantic(0, 0, i, m, e) == NVMTL_AIR_DECODE_OK ?\n"
+        "         NVMTL_AIR_DECODE_CONTRACT_VERSION : 0; }\n"
+        "int gw_text(const nvmtl_air_sem_module_t *m, char *o, size_t c, size_t *n,\n"
+        "            nvmtl_air_decode_error_t *e)\n"
+        "{ return nvmtl_air_decode_to_text(m, o, c, n, e); }\n"
+    )
+    valid_gateway_h = (
+        "/* nvmtl_air_decode_to_text() wrapper; nvmtl_air_decode_status_t */\n"
+        "typedef struct { int32_t decode_status; } gw_diag;\n"
+    )
+    fixtures = (
+        (
+            "exact gateway default interfaces only",
+            {
+                "src/nmplugin/nvmtl_air_gateway.c": valid_gateway_c,
+                "src/nmplugin/nvmtl_air_gateway.h": valid_gateway_h,
+            },
+            (),
+        ),
+        (
+            "unexpected decoder caller in production",
+            {"src/nmplugin/NVMTLLibraryLoad.m":
+                '#include "nvmtl_air_decode.h"\n'
+                "int f(void) { return nvmtl_air_decode_semantic(0, 0, 0, 0, 0); }\n"},
+            ("decoder must stay unwired; production file references it: NVMTLLibraryLoad.m",),
+        ),
+        (
+            "lookalike gateway filename references gateway",
+            {"src/nmplugin/nvmtl_air_gateway_extra.c":
+                '#include "nvmtl_air_gateway.h"\n'
+                "int f(void) { return nullarc_air_gateway_abi_version(); }\n"},
+            ("gateway must stay unwired; production file references it: nvmtl_air_gateway_extra.c",),
+        ),
+        (
+            "lookalike gateway filename references decoder",
+            {"src/nmplugin/nvmtl_air_gateway_copy.c": valid_gateway_c},
+            ("decoder must stay unwired; production file references it: nvmtl_air_gateway_copy.c",),
+        ),
+        (
+            "lookalike decoder filename references decoder",
+            {"src/nmplugin/nvmtl_air_decode_extra.h": valid_gateway_h},
+            ("decoder must stay unwired; production file references it: nvmtl_air_decode_extra.h",),
+        ),
+        (
+            "production gateway activation",
+            {"src/nmplugin/NVMTLLibraryLoad.m":
+                "int f(void) { return nullarc_air_gateway_bytes_to_text(0, 0, 1, \"x\", 0, 0, 0, 0); }\n"},
+            ("gateway must stay unwired; production file references it: NVMTLLibraryLoad.m",),
+        ),
+        (
+            "gateway extended semantic opt-in",
+            {"src/nmplugin/nvmtl_air_gateway.c":
+                valid_gateway_c +
+                "int ext(void) { return nvmtl_air_decode_semantic_ex(0, 0, "
+                "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, 0, 0, 0); }\n"},
+            ("gateway file src/nmplugin/nvmtl_air_gateway.c references unsupported decoder interface: "
+             "nvmtl_air_decode_semantic_ex",
+             "gateway file src/nmplugin/nvmtl_air_gateway.c references unsupported decoder interface: "
+             "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR"),
+        ),
+        (
+            "gateway extended type in header",
+            {"src/nmplugin/nvmtl_air_gateway.h":
+                valid_gateway_h +
+                "#define GW_BAD_TYPE NVMTL_AIR_SEM_TYPE_FLOAT\n"},
+            ("gateway file src/nmplugin/nvmtl_air_gateway.h references unsupported decoder interface: "
+             "NVMTL_AIR_SEM_TYPE_FLOAT",),
+        ),
+        (
+            "gateway unneeded default decoder interface",
+            {"src/nmplugin/nvmtl_air_gateway.c":
+                valid_gateway_c +
+                "int scan(void) { return nvmtl_air_decode_scan(0, 0, 0, 0); }\n"},
+            ("gateway file src/nmplugin/nvmtl_air_gateway.c references unsupported decoder interface: "
+             "nvmtl_air_decode_scan",),
+        ),
+    )
+    for label, files, expected in fixtures:
+        found = _scan_source_fixture(files)
+        if not expected:
+            if found:
+                failures.append(f"audit fixture {label!r} unexpectedly failed: {found}")
+            continue
+        for needle in expected:
+            if not any(needle in msg for msg in found):
+                failures.append(
+                    f"audit fixture {label!r} missing expected failure {needle!r}; got {found!r}"
+                )
+
 
 def read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
@@ -114,15 +318,11 @@ def audit(failures: list[str]) -> None:
         if needle in dec_c:
             failures.append(f"decoder must not reference {needle!r}")
 
-    # No production wiring: decoder stays unwired, legacy gates/cache unchanged.
-    for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
-        if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h"):
-            continue
-        if p.suffix not in (".c", ".h", ".m", ".mm"):
-            continue
-        text = p.read_text(encoding="utf-8", errors="replace")
-        if "nvmtl_air_decode" in text:
-            failures.append(f"decoder must stay unwired; production file references it: {p.name}")
+    # No production wiring: decoder stays unwired except the exact standalone
+    # gateway consumer paths restricted to the default decoder interface set;
+    # production direct decoder or indirect gateway wiring stays forbidden.
+    failures.extend(scan_production_sources(ROOT))
+    audit_consumer_allowlist_fixtures(failures)
     for anchor in ("air-runtime/libLLVM.dylib", "LLVMParseBitcodeInContext2", "NVMTL_AIR_OPT"):
         if anchor not in library_load:
             failures.append(f"legacy cold-decode anchor missing: {anchor!r}")
