@@ -1,14 +1,16 @@
 # Item 318 — production opt-in strict LLVM-free AIR loader + gateway v2 + strict native compile adapter
 
 - **Status:** CPU-only original C production wiring + gateway v2 extension + strict native compile adapter +
-  offline tests/docs. `NVMTL_AIR_STRICT=1` is a new exact-`"1"`, default-OFF opt-in. No default behavior
-  change, no standalone device gate change (`NVMTL_RENDER_G2_STANDALONE` remains unwired/default OFF), no
-  decoder edits (`nvmtl_air_decode.{h,c}` unchanged), no legacy cache change
+  fail-closed Objective-C function/pipeline edges + offline tests/docs. `NVMTL_AIR_STRICT=1` is a new exact-`"1"`,
+  default-OFF opt-in. No default behavior change, no standalone device gate change (`NVMTL_RENDER_G2_STANDALONE`
+  remains unwired/default OFF), no decoder edits by this PR (`nvmtl_air_decode.{h,c}` are unchanged relative to
+  the merged main baseline and only inherit the merged Item 319 decoder additions), no legacy cache change
   (`NVMTL_CACHE_CONTRACT_VERSION` stays `a1`, `NVMTL_CACHE_KIND_AIR_TEXT` stays 3, `.cll`/index records
   untouched by strict mode), no GPU/Metal/IOKit/live-state access, no install/deploy/reboot, no hardware
   claim.
-- **Base:** `origin/main` = `144a555` (merge of PR #274 Item 317). Branch
-  `AgnoyZ/item318-air-independent`; previous branches preserved.
+- **Base:** `origin/main` = `3b4a43c` (merge of PR #275 Item 319 on top of PR #274 Item 317); merged into this
+  branch to verify the latest main including #275. Branch `AgnoyZ/item318-air-independent` (PR #276); previous
+  branches preserved.
 
 ## 1. Production library loader path (trace + ordering)
 
@@ -25,10 +27,12 @@ unset/invalid:
 | Legacy translator load | `nvmtl_xlate_ready()` | `dlopen(libnvmtl_translate.dylib)` | strict guard at function top returns 0 without `dlopen`/`dlsym` |
 | Legacy `air-opt` spawn | `nvmtl_run_air_opt()` | `posix_spawn(air-opt, ...)` | strict guard returns NO without spawn |
 | Legacy `libLLVM` reader | `nvmtl_bitcode_reader_ready()` | `dlopen(air-runtime/libLLVM.dylib)` | strict guard returns NO without `dlopen` |
-| Visible-link/FC fallback | `nvmtl_needs_visible_link()`, `nvmtl_translate_with_fc_cached()` | translator vrefs / FC specialization | strict guards return NO/nil without translator; function constants fail closed |
+| Visible-link/FC fallback | `nvmtl_needs_visible_link()`, `nvmtl_translate_with_fc_cached()`, `nvmtl_translate_with_fc()`, `nvmtl_translate_link_cached()`, `nvmtl_link_stage()`, `nvmtl_link_dylibs()` | translator vrefs / FC specialization / visible/dylib linking | strict guards return NO/nil with the strict refusal error before any `nvmtl_xlate_ready()`/xlate call; function constants, visible functions, dynamic-library/intersection linkage fail closed |
+| Variant/sampler specialization | `nvmtl_translate_variant_uncached()`, `nvmtl_translate_variant()`, `nvmtl_translate_samplers()` | translator sampler/threadgroup/fc/A8 variants | strict guards return nil before any xlate/AIR specialization; no NVSC result is re-fed to SPIR-V specialization |
+| Function creation | `newFunctionWithName:`, `newFunctionWithName:constantValues:` (library implementation in `src/nmplugin/NVMTLObjects.m`) | legacy translator / deferred mesh/object/dyld/visible/`__entry_` paths | strict branch compiles only through `nvmtlEntrySpirv:` -> strict compile adapter; refusal or absent compiler returns nil, never defers to a legacy path; any non-empty function-constant values are refused before specialization/translator |
 | GL bridge lowering | `NVMTLGL.m` `nvmtl_gl_ready()` | Apple GPUCompiler `libLLVM` + GL plugin `dlopen` | strict guard refuses GL lowering before any indirect libLLVM load |
 | Decode/text fallback | `nvmtl_air_to_text()` | `.cll`/LLVM/`air-opt` | structured refusal only; no fallback to any of those edges |
-| NVSC pipeline bootstrap | `NVMTLDevice.m` compute/render pipeline creation | SPIR-V -> Vulkan | explicit fail-closed refusal of NVSC native-only result (see limitations) |
+| NVSC pipeline bootstrap | `NVMTLDevice.m` compute/render pipeline function/descriptor/options/reflection entries and mesh pipeline entry | SPIR-V -> Vulkan | strict guard runs before GL descriptor rewrite, linker, mesh lowering, archive handling or `nvmtl_vk_init()`; a supported NVSC result and any nil/non-NVSC/absent-compiler function both fail closed, with no legacy SPIR-V/translator execution |
 
 The strict loader production modules are pure C11:
 - `src/nmplugin/nvmtl_air_loader_strict.{h,c}` is the single gateway v2 caller from the production
@@ -96,8 +100,19 @@ The strict loader production modules are pure C11:
   consumer and the explicit FLOAT_VECTOR interfaces in gateway files, plus negative fixtures for
   direct decoder use, lookalike filenames and unexpected production consumers; Item 317 audit pins
   production wiring/build/order, strict legacy-load guards, NVSC/compile tokens and new gateway v2
-  tokens; Item 302 dependency audit includes strict loader/compile files and GL guard is pinned by
-  the Item 318 runner. No broad audit exceptions.
+  tokens; Item 319 audit allows exactly the merged default+FLOAT_VECTOR decoder interfaces in the
+  gateway, the strict loader/compile consumer and `NVMTLLibraryLoad.m` gateway result/status macros
+  while still forbidding Item 319 opt-in buffer/instruction interfaces and direct decoder calls;
+  Item 302 dependency audit includes strict loader/compile files and GL guard is pinned by the Item 318
+  runner. No broad audit exceptions. The library implementation and `NVMTLDevice.m` use the scoped
+  `nvmtl_air_native_only()` guard helper defined in `NVMTLLibraryLoad.m` so the lower-case
+  `nvmtl_air_strict_` consumer audit remains scoped to the loader/compile files.
+- Full-plugin and frontend dependency audits are separate: the source audit (`tools/audit_native_g2_dependencies.py`)
+  covers the full production tree/anchors/core; a built Metal plugin bundle is audited as `--artifact bundle=...`
+  (optional `ITEM318_PLUGIN_BUNDLE` in the Item 318 runner), and the real native frontend dylib is audited
+  independently as `--artifact dylib=...`. The locally built plugin (`src/nmplugin/NVMTLDriver.new`, 2.9 MiB Mach-O
+  bundle) has system-framework-only `otool -L` dependencies and no forbidden LLVM/Vulkan/translator imports; its
+  legacy default edges remain present (gate OFF) and are guarded off only in strict mode.
 
 ## 4. Verification (CPU-only; measured)
 
@@ -121,9 +136,9 @@ MESA_DIR=<external Mesa checkout> MESA_BUILD=<external Mesa build> \
   NIR/ACO ISAs.
 - Dependency audit split:
   - minimal strict executable (`strict loader` + `gateway` + `decoder`, no frontend/translator):
-    142,896 B, `otool -L` only `/usr/lib/libSystem.B.dylib`, `nm -u` gateway 32 system/decoder
+    155,808 B, `otool -L` only `/usr/lib/libSystem.B.dylib`, `nm -u` gateway 32 system/decoder
     imports (only its 3 decoder functions), strict loader 6 imports (gateway/system only, no decoder),
-    decoder 8 libc imports, zero forbidden imports.
+    decoder 10 libc imports, zero forbidden imports.
   - strict compile adapter object: 12 imports, only native NIR/ACO + strict text boundaries, no
     `dlopen`/`dlsym`/LLVM/translator/decoder direct.
   - native compiler loader (plugin/frontend boundary): 55 imports including `dlopen`/`dlsym` for its
@@ -134,8 +149,12 @@ MESA_DIR=<external Mesa checkout> MESA_BUILD=<external Mesa build> \
     standalone-core files including gateway/strict loader/strict compile; known default translator/
     LLVM/air-opt anchors remain documented as default-path-only edges guarded in strict mode.
 - `test_item318_air_strict_loader.py` without Mesa: **PASS** (831 checks); with external Mesa release:
-  **PASS** (1409 checks); with external Mesa debug: **PASS** (1409 checks). Real Mesa release/debug
-  CPU NIR/ACO evidence lines were byte-identical across builds:
+  **PASS** (1409 checks); with external Mesa debug: **PASS** (1409 checks). The runner audits the
+  Objective-C strict guards/ordering in `NVMTLLibraryLoad.m`, the library implementation and
+  `NVMTLDevice.m`/`NVMTLGL.m`, the minimal strict production binary link/dependency, strict compile and
+  native-loader objects, and (when `ITEM318_PLUGIN_BUNDLE` is set) the full built plugin bundle plus the
+  frontend dylib via the shared artifact audit. Real Mesa release/debug CPU NIR/ACO evidence lines were
+  byte-identical across builds:
   - `item318_cs` compute: ISA 4 B / 1 inst, FNV `2efe83a084a6a30a`, rsrc1 `0x202C0001`, rsrc2
     `0x00000002`, 1 scalar/0 buffers, direct ABI; `item318_cb` compute buffer: 1 buffer uint 4/4,
     user SGPRs 2, slot 0 offset 0 size 2.
@@ -147,43 +166,70 @@ MESA_DIR=<external Mesa checkout> MESA_BUILD=<external Mesa build> \
     `0705af182fa20a24`, user SGPRs 2, slot 0 buffer offset 0 size 2.
 - Focused regressions: Item 302 **PASS**; Item 303 **PASS** (bitstream 106 checks, semantic 177
   checks, both scoped audits clean); Item 312 **PASS** 331 checks with Mesa release/debug; Item 316
-  **PASS** 667 checks each with release/debug (identical evidence); Item 317 **PASS** 984 checks
-  without Mesa and 1205 checks each with release/debug Mesa (restored/exceeded prior 895/1157 counts
-  with auto-mode cold/warm/expected-mismatch/corruption/legacy-isolation/guard-negative coverage
-  replacing removed synthetic void-fragment tests; standalone dylib 70,232 B, 11 exports, 32 imports,
-  system-only deps, link consumer OK). Privacy and fresh full offline CI evidence refreshed after
-  changes (see PR log).
-- Fresh unfiltered offline CI JSON (`--jobs 1`, no Mesa, all suites) recorded after final changes in
-  `build/item318-pr275-evidence/full-offline-ci.json`.
+  **PASS** 667 checks each with Mesa release/debug (identical evidence); Item 317 **PASS** 984 checks
+  without Mesa and 1205 checks each with Mesa release/debug (see below); Item 318 **PASS** 831
+  without Mesa and 1409 each with release/debug (identical evidence); Item 319 **PASS** 301 hermetic
+  checks and 518 checks each with Mesa release/debug (identical evidence; decoder buffer subset
+  merged from main #275, audited via the narrow Item 318 consumer allowlist).
+- **Item 317 check-count explanation and restoration:** Item 317's standalone suite had 895 checks
+  (no Mesa) / 1157 checks (Mesa) before Item 318. Item 318 narrowed the gateway to the proven Item
+  316 `FLOAT_VECTOR` constant VS/PS shapes and stopped admitting the old synthetic void-return
+  fragment/vertex gateway shapes, so those old synthetic-shape check assertions were removed; that
+  briefly lowered the raw count. Coverage was restored and expanded with production auto-mode
+  cold/warm/expected-mismatch/corruption/legacy-isolation/guard-negative cases (including
+  `nullarc_air_gateway_bytes_to_text_auto` / `cache_key_auto`), raising the suite to **984** checks
+  without Mesa and **1205** checks with Mesa release/debug (both ahead of the pre-Item-318 895/1157
+  counts). Standalone dylib link/import/dependency audit stays clean.
+- Plugin build and separate artifact audits: `sh src/nmplugin/build.sh "$HOME/gpu/Vulkan-Headers/include"`
+  (local build output `src/nmplugin/NVMTLDriver.new`, ignored) completed successfully; `otool -L` lists
+  only system frameworks/libraries and `audit_native_g2_dependencies.py --artifact
+  bundle=src/nmplugin/NVMTLDriver.new` is **PASS**; the separately built frontend
+  `libnullarc_air_nir.dylib` artifact audit is **PASS** (deps only libc++/libSystem/libz). Privacy
+  audits full tracked repo and diff vs `origin/main` are run on the final tree; fresh unfiltered
+  offline CI JSON (`--jobs 1`, no Mesa, all suites) is recorded after final changes in
+  `build/item318-pr276-evidence/full-offline-ci.json`.
 
 ## 5. Exact limitations / not claimed
 
 - **AIR provenance:** all fixtures are original hand-authored LLVM bitcode built by the test-local
-  writer; **no Apple-generated AIR binary is committed or decoded**, and `xcrun metal` is unavailable
-  on this host (no installation attempted). Item 316/318 fixtures are not genuine Apple Metal
-  compiler output.
+  writer; **no Apple-generated AIR binary is committed or decoded**, and the Apple Metal compiler /
+  `xcrun metal` is unavailable on this host (no installation attempted). Item 316/318/319 fixtures
+  are not genuine Apple Metal compiler output. `newLibraryWithSource:`/Apple compiler bridges remain
+  outside this AIR-loading change and are not claimed tested under strict mode.
 - **Subset:** only the narrow guarded compute + constant VS/PS shapes above are admitted; real Apple
   AIR bodies (loads/stores/GEP/calls/control flow, varying loads, arithmetic, textures/samplers,
   function constants, dynamic libraries, simdgroup unroll, multi-block/multi-function, i24/other
   widths, nonzero MRTs) remain unsupported and fail closed. Old Item 317 synthetic void-return
-  fragment/vertex gateway shapes are no longer admitted.
+  fragment/vertex gateway shapes are no longer admitted. Item 319's opt-in compute buffer read/add/
+  write decoder subset is merged from main but is not added to the strict gateway subset here.
 - **Dynamic-load boundary (separated):** the strict decode/text path (`nvmtl_air_loader_strict.c` ->
   gateway v2 -> decoder) contains no LLVM imports, no `dlopen`/`dlsym`, no `posix_spawn`/`air-opt`
   and no environment access, including indirect dependencies of the minimal strict binary. The
   strict compile adapter additionally reaches the existing native AIR->NIR->ACO compiler loader,
   which deliberately `dlopen`s `libnullarc_air_nir.dylib` (the native frontend; audited deps only
   libc++/libSystem/libz) and nothing else; no translator/LLVM/air-opt load executes in strict mode.
-  The plugin binary still contains the default gate-OFF translator/`air-opt`/GL paths, and the GL
-  lowering guard refuses its indirect libLLVM load in strict mode.
-- **ObjC harness boundary:** the plugin umbrella (`NVMTLDevice.m` umbrella includes) is syntax-checked with `make -j1 check-nmplugin-compile` and source-audited for every strict guard; it is not executed in the hermetic CPU harness because it requires macOS Objective-C/Metal/IOKit/XPC runtime state. The production C compile adapter (`nvmtl_air_strict_compile.c`) and native compiler loader it calls are executed under ASan/UBSan and instrumented at the real call/`dlopen` boundaries.
+  The plugin binary still contains the default gate-OFF translator/`air-opt`/GL paths (system-only
+  direct deps, audited separately), and the GL lowering guard refuses its indirect libLLVM load in
+  strict mode. All strict function-creation and pipeline entry points now fail closed before GL
+  rewrite, linker, mesh lowering or Vulkan/RADV bootstrap on refusal, corrupt cache, unsupported
+  input or absent compiler; this also covers non-NVSC/nil functions in strict mode.
+- **ObjC harness boundary:** the plugin umbrella (`NVMTLDevice.m` umbrella includes) is
+  syntax-checked with `make -j1 check-nmplugin-compile` and built as `NVMTLDriver.new`; every strict
+  guard and ordering edge is source-audited by `tests/test_item318_air_strict_loader.py`, including
+  the Objective-C `newFunctionWithName:`/`constantValues:`, legacy specialization/linking and
+  compute/render/mesh pipeline entries. It is not executed in the hermetic CPU harness because it
+  requires macOS Objective-C/Metal/IOKit/XPC runtime state. The production C compile adapter
+  (`nvmtl_air_strict_compile.c`) and native compiler loader it calls are executed under ASan/UBSan
+  and instrumented at the real call/`dlopen` boundaries.
 - **Exact remaining blocker — Metal pipeline-state bootstrap:** the strict compile entry succeeds
   through real native NIR/ACO and returns an NVSC native result, and the Objective-C production
   loader/function path creates the function from it without translator/LLVM. However the existing
   `NVMTLDevice` compute/render pipeline-state and encoder bootstrap consumes SPIR-V/Vulkan state and
   is not yet wired to drive the native NIR/ACO result end-to-end without Vulkan/RADV; strict paths in
-  `newComputePipelineStateWithFunction:`/`newRenderPipelineStateWithDescriptor:error:` explicitly
-  fail closed on NVSC results (`nvmtl_air_is_nvsc_blob`) instead of passing them to the legacy SPIR-V
-  path. Wiring full native pipeline-state/encoder execution for the supported subset remains the
-  blocker; no hardware execution is claimed.
+  every function/descriptor/options/reflection compute/render entry (before GL rewrite, linking or
+  `nvmtl_vk_init()`) and in the mesh entry explicitly fail closed on NVSC results and on any
+  non-NVSC/nil function instead of passing them to the legacy SPIR-V/translator path. Wiring full
+  native pipeline-state/encoder execution for the supported subset remains the blocker; no hardware
+  execution is claimed.
 - No GPU, Metal device, IOKit, RADV/Vulkan live path, hardware acceptance or default-off gate change
   is claimed.
