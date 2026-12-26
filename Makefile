@@ -4408,6 +4408,6 @@ build-item317-air-cache-gateway:
 .PHONY: test-item317-air-cache-gateway
 test-item317-air-cache-gateway:
 	python3 -B tests/test_item317_air_cache_gateway.py
-	@echo "test-item317-air-cache-gateway: OK (cold/warm gateway ABI, distinct versioned cache namespace + identity binding, tamper/swap/truncation/oversize/concurrency/unwritable/legacy isolation, decoder bypass proof, nm/otool/link audit; frontend compile when MESA_DIR/MESA_BUILD set; strictly offline)"
+	@echo "test-item317-air-cache-gateway: OK (cold/warm gateway ABI, distinct versioned cache namespace + identity binding, corruption/swap/truncation/oversize/concurrency/unwritable/legacy isolation, decoder bypass proof, nm/otool/link audit; frontend compile when MESA_DIR/MESA_BUILD set; strictly offline)"
 
 check-wave18c: test-item317-air-cache-gateway

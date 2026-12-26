@@ -253,9 +253,12 @@ static int gw_guard_scalar_desc(gw_guard_t *g, int32_t idx, uint32_t param_index
 
 /* Compute buffer descriptor (the sixteen-operand shape from Item 312):
  * index, air.buffer, air.location_index loc/count, air.read,
- * air.address_space 1, air.arg_type_size, air.arg_type_align_size,
- * air.arg_type_name/"uint", air.arg_name/<safe name>. Buffer locations must
- * be contiguous from zero (buffer ordinal) and sizes/alignments sane. */
+ * air.address_space 1, air.arg_type_size/air.arg_type_align_size = 4/4,
+ * air.arg_type_name/"uint", air.arg_name/<safe name>. Only the demonstrated
+ * uint 4/4 descriptor is admitted; other sizes/alignments (up to 1 MiB in
+ * earlier revisions) stay fail-closed until independently proven through the
+ * real frontend. Buffer locations must be contiguous from zero (buffer
+ * ordinal). */
 static int gw_guard_buffer_desc(gw_guard_t *g, int32_t idx, uint32_t param_index,
                                 uint32_t buffer_ordinal)
 {
@@ -275,14 +278,10 @@ static int gw_guard_buffer_desc(gw_guard_t *g, int32_t idx, uint32_t param_index
     if (!gw_md_i32_value(g, m->operands[7], &as) || as != 1) return 0;
     if (!gw_md_expect_string(g, m->operands[8], "air.arg_type_size")) return 0;
     int32_t size = 0;
-    if (!gw_md_i32_value(g, m->operands[9], &size) ||
-        size <= 0 || size > (1 << 20)) return 0;
+    if (!gw_md_i32_value(g, m->operands[9], &size) || size != 4) return 0;
     if (!gw_md_expect_string(g, m->operands[10], "air.arg_type_align_size")) return 0;
     int32_t align = 0;
-    if (!gw_md_i32_value(g, m->operands[11], &align) ||
-        align <= 0 || align > size || (size % align) != 0 ||
-        (align & (align - 1)) != 0)
-        return 0;
+    if (!gw_md_i32_value(g, m->operands[11], &align) || align != 4) return 0;
     if (!gw_md_expect_string(g, m->operands[12], "air.arg_type_name")) return 0;
     if (!gw_md_expect_string(g, m->operands[13], "uint")) return 0;
     if (!gw_md_expect_string(g, m->operands[14], "air.arg_name")) return 0;
@@ -291,14 +290,17 @@ static int gw_guard_buffer_desc(gw_guard_t *g, int32_t idx, uint32_t param_index
 }
 
 /* Fragment output descriptor (the four-operand shape from Item 312):
- * air.render_target <0..7>, air.arg_type_name/"float4". */
+ * air.render_target 0, air.arg_type_name/"float4". Item 312 demonstrated
+ * RT0 only; the existing GFX11 layout sanity gate rejects a single nonzero
+ * render target ("PS SPI_SHADER_COL_FORMAT is zero"), so nonzero/multiple
+ * outputs and other output types stay fail-closed here. */
 static int gw_guard_fragment_output(gw_guard_t *g, int32_t idx)
 {
     const nvmtl_air_sem_md_t *m = gw_md_at(g, idx);
     if (!m || m->kind != NVMTL_AIR_SEM_MD_NODE || m->operand_count != 4u) return 0;
     if (!gw_md_expect_string(g, m->operands[0], "air.render_target")) return 0;
     int32_t rt = 0;
-    if (!gw_md_i32_value(g, m->operands[1], &rt) || rt < 0 || rt > 7) return 0;
+    if (!gw_md_i32_value(g, m->operands[1], &rt) || rt != 0) return 0;
     if (!gw_md_expect_string(g, m->operands[2], "air.arg_type_name")) return 0;
     if (!gw_md_expect_string(g, m->operands[3], "float4")) return 0;
     return 1;

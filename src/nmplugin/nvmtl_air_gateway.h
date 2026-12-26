@@ -26,10 +26,13 @@
  *     accepted: i32/void/opaque-pointer(addrspace 0 or 1) types, exactly one
  *     defined function with a void return, no non-void return operand, and
  *     one reachable metadata graph of the demonstrated scalar/buffer compute
- *     argument descriptor shapes or the single-render-target empty-arg
- *     fragment shape. Unsupported metadata keys, stages, widths, names and
- *     return operands fail closed with a guard reason. The text emitter is
- *     the existing nvmtl_air_decode_to_text() canonical subset printer.
+ *     argument descriptor shapes (buffers are `uint` with exact
+ *     air.arg_type_size == 4 and air.arg_type_align_size == 4) or the
+ *     demonstrated RT0-only single-render-target empty-arg fragment shape.
+ *     Unsupported metadata keys/sizes/alignments/render targets, stages,
+ *     widths, names and return operands fail closed with a guard reason. The
+ *     text emitter is the existing nvmtl_air_decode_to_text() canonical
+ *     subset printer.
  *
  * Cache behavior:
  *   - Distinct namespace: <cache_dir>/air-cache-gateway-v1/<key>.airgw.
@@ -38,7 +41,9 @@
  *   - Key identity (SHA-256) binds the gateway format/ABI version, decoder
  *     identity (decoder contract version + gateway decoder revision),
  *     options, stage, entry name, exact source length and SHA-256 of the
- *     source bytes.
+ *     source bytes. Decoder revision 2 narrows the accepted buffer metadata
+ *     to the demonstrated uint 4/4 shape, so revision-1 gateway entries are
+ *     unreachable and stale.
  *   - On-disk record reuses the established NVC1 header/checksum encoder and
  *     the same-directory atomic temp-file + rename writer, with a gateway-
  *     private payload kind (NVMTL_AIR_GATEWAY_RECORD_KIND) and a versioned
@@ -47,10 +52,17 @@
  *     validated and its cached text is structurally checked before use.
  *   - A corrupt, truncated, oversized, foreign or stale record is rejected
  *     as a miss (reason reported in diagnostics), removed best-effort, and
- *     regenerated from the source bytes; it can never change the returned
- *     text. A valid warm record is returned without invoking the decoder.
+ *     regenerated from the source bytes, so accidental corruption or
+ *     stale/foreign swaps do not change the returned text. A valid warm
+ *     record is returned without invoking the decoder.
+ *   - Trusted local cache boundary: records are not authenticated against an
+ *     adversarial local writer. Anyone able to write the cache root and
+ *     compute a matching key identity, NVC1 checksum, text digest and
+ *     canonical-looking text can change a warm result; the gateway's checks
+ *     target corruption, torn/truncated/oversized files, foreign/stale
+ *     records and malformed cached text, not local cache poisoning.
  *   - Cache I/O failures (missing/unwritable root or namespace, store error)
- *     degrade to a correct cold decode; they never change the output text.
+ *     degrade to a correct cold decode; they do not change the output text.
  *     Write failure cleans up its temporary file through the established
  *     atomic writer.
  *
@@ -79,9 +91,10 @@ extern "C" {
 #endif
 
 #define NVMTL_AIR_GATEWAY_ABI_VERSION      1u
-#define NVMTL_AIR_GATEWAY_DECODER_REVISION 1u
-/* Composition of decoder contract version 1 with gateway decoder revision 1. */
-#define NVMTL_AIR_GATEWAY_DECODER_ID_V1    0x00010001u
+#define NVMTL_AIR_GATEWAY_DECODER_REVISION 2u
+/* Composition of decoder contract version 1 with gateway decoder revision 2
+ * (revision 2 narrows accepted buffer descriptors to demonstrated uint 4/4). */
+#define NVMTL_AIR_GATEWAY_DECODER_ID_V1    0x00010002u
 
 #define NVMTL_AIR_GATEWAY_MAX_INPUT_BYTES  (64u * 1024u * 1024u)
 #define NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES   4095u

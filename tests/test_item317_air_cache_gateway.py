@@ -107,7 +107,8 @@ def audit_sources(failures: list[str]) -> None:
 
     for tok in (
         "#define NVMTL_AIR_GATEWAY_ABI_VERSION      1u",
-        "#define NVMTL_AIR_GATEWAY_DECODER_ID_V1    0x00010001u",
+        "#define NVMTL_AIR_GATEWAY_DECODER_REVISION 2u",
+        "#define NVMTL_AIR_GATEWAY_DECODER_ID_V1    0x00010002u",
         "#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  \"air-cache-gateway-v1\"",
         "#define NVMTL_AIR_GATEWAY_CACHE_EXT        \".airgw\"",
         "#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4757u",
@@ -135,6 +136,9 @@ def audit_sources(failures: list[str]) -> None:
         "NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY",
         "NVMTL_AIR_GATEWAY_GUARD_RETURN",
         "NVMTL_AIR_GATEWAY_GUARD_METADATA",
+        "size != 4",
+        "align != 4",
+        "rt != 0",
         "nullarc_air_gateway_free",
     ):
         if tok not in gate_c:
@@ -238,6 +242,9 @@ def audit_sources(failures: list[str]) -> None:
         "Mesa",
         "unwired",
         "no production",
+        "trusted local cache boundary",
+        "0x00010002",
+        "size/alignment",
     ):
         if tok.lower() not in doc.lower():
             failures.append(f"Item 317 doc missing token: {tok!r}")
@@ -464,11 +471,11 @@ def main() -> int:
             return 1
 
         if frontend_dylib is not None:
-            print("test_item317_air_cache_gateway: OK (cold/warm cache, tamper/swap, concurrency, "
+            print("test_item317_air_cache_gateway: OK (cold/warm cache, corruption/swap, concurrency, "
                   "bypass proof, standalone nm/otool/link audit + real AIR text frontend parity; "
                   "strictly CPU-only)")
         else:
-            print("test_item317_air_cache_gateway: OK (cold/warm cache, tamper/swap, concurrency, "
+            print("test_item317_air_cache_gateway: OK (cold/warm cache, corruption/swap, concurrency, "
                   "bypass proof, standalone nm/otool/link audit; frontend compile skipped: set "
                   "MESA_DIR/MESA_BUILD to the external Mesa build tree to enable it)")
         return 0
