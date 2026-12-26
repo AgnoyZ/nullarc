@@ -106,7 +106,8 @@ def main() -> int:
     # --- No runtime wiring; gate remains unwired; legacy path untouched ---
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
         if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h",
-                      "nvmtl_air_gateway.c", "nvmtl_air_gateway.h"):
+                      "nvmtl_air_gateway.c", "nvmtl_air_gateway.h",
+                      "nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h"):
             continue
         if p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
@@ -118,6 +119,12 @@ def main() -> int:
                 fail(f"standalone gate must remain unwired; production file references it: {p.name}")
     if "nvmtl_air_decode" in library_load:
         fail("NVMTLLibraryLoad.m must not call the new decoder")
+    strict_c = read("src/nmplugin/nvmtl_air_loader_strict.c")
+    strict_h = read("src/nmplugin/nvmtl_air_loader_strict.h")
+    if "nvmtl_air_decode" in strict_c or "nvmtl_air_decode" in strict_h:
+        fail("strict loader must not call the new decoder directly")
+    if "nullarc_air_gateway_bytes_to_text_auto(" not in strict_c:
+        fail("strict loader must route through the gateway auto entry")
     for anchor in ("air-runtime/libLLVM.dylib", "LLVMParseBitcodeInContext2", "NVMTL_AIR_OPT"):
         if anchor not in library_load:
             fail(f"legacy cold-decode anchor missing from NVMTLLibraryLoad.m: {anchor!r}")

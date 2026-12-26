@@ -33,5 +33,14 @@ int main(void)
         return 5;
     if (key[0] == 0 || key[64] != 0)
         return 6;
+    if (nullarc_air_gateway_cache_key_auto(bad, sizeof bad, 0u, key) !=
+        NVMTL_AIR_GATEWAY_OK || key[0] == 0 || key[64] != 0)
+        return 7;
+    rc = nullarc_air_gateway_bytes_to_text_auto(bad, sizeof bad, 0u, NULL,
+                                                NULL, 0u, &res, &diag);
+    if (rc != NVMTL_AIR_GATEWAY_ERR_CONTAINER || res.text != NULL ||
+        diag.status != rc || res.entry_name[0] != 0)
+        return 8;
+    nullarc_air_gateway_free(&res);
     return 0;
 }
