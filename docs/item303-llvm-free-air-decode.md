@@ -107,8 +107,72 @@ No cache behavior changed and no cache API is called by this module:
 
 ## 6. Remaining blockers / not claimed
 
-No AIR semantic decode, no LLVM IR text printer, no AIR metadata/intrinsic lowering, no opaque
-pointer/address-space/constant/GEP reconstruction, no unroll/byte-GEP implementation, no dylib ABI or
-loader, no standalone gate wiring, no cache namespace switch, and no hardware/runtime evidence. The
-semantic subset remains empty until the next boundary is implemented and tested against genuine AIR
-fixtures (not present in this repository; only synthetic hand-authored fixtures were used).
+PR #263 recorded the structural boundary only: no AIR semantic decode, no LLVM IR text printer,
+no AIR metadata/intrinsic lowering, no opaque pointer/address-space/constant/GEP reconstruction, no
+unroll/byte-GEP implementation, no dylib ABI or loader, no standalone gate wiring, no cache namespace
+switch, and no hardware/runtime evidence. The follow-on 2C increment below adds only the explicitly
+bounded minimal semantic subset and hand-authored fixtures; genuine AIR fixtures and hardware evidence
+remain absent.
+
+## 7. Follow-on 2C — minimal version-2 semantic subset (original C)
+
+This follow-on PR (from merged main after PR #263) extends the same pure-C module with a separate,
+checked semantic decoder. It is not a general LLVM BitcodeReader and does not use LLVM code,
+external tools or imports.
+
+### 7.1 Exact supported semantic subset
+
+`nvmtl_air_decode_semantic()` accepts only:
+
+- **Module:** module version record `[2]`, optional `TRIPLE`/`DATALAYOUT` strings, exactly one
+  defined function, and a top-level `STRTAB_BLOCK` (`STRTAB_BLOB`) for version-2 function names.
+- **Types (`TYPE_BLOCK`):** `VOID`, `INTEGER` width 1..64, `OPAQUE_POINTER [addrspace]`, and
+  `FUNCTION [vararg=0, retty, paramty...]` with at most 8 parameters. Legacy typed `POINTER`,
+  floats, arrays/vectors/structs, metadata/token/AMX types and >64-bit integers are refused.
+- **Constants (`CONSTANTS_BLOCK`):** `SETTYPE` followed by `INTEGER` (signed-rotated bitcode
+  encoding) or `NULL` (integer/pointer), at module or function scope.
+- **Function body (`FUNCTION_BLOCK`):** `DECLAREBLOCKS [1]` (single basic block) and exactly one
+  `INST_RET` with either no operand (void return) or one relative value operand naming a decoded
+  constant or parameter with the function return type. All other instructions — including calls,
+  branches, loads/stores, GEPs and any matrix/intrinsic operations — fail closed as unsupported
+  semantics; an `air.simdgroup_matrix_8x8` metadata marker is explicitly refused. Multiple basic
+  blocks and multiple functions are refused.
+- **Metadata (`METADATA_BLOCK`):** `METADATA_STRING_OLD`, `METADATA_VALUE`, `METADATA_NODE`,
+  `METADATA_NAME`/`METADATA_NAMED_NODE` for exactly one AIR entry named metadata
+  (`!air.kernel`, `!air.vertex` or `!air.fragment`) naming the single function. The entry node must
+  be `{ptr @function, outputs, inputs}`; for compute the inputs list must contain one argument
+  descriptor node per function parameter, each starting with the matching integer index constant.
+  Metadata records outside this set (for example `METADATA_STRINGS`) and unknown records are
+  refused. Forward/out-of-range type, value, node and named-metadata references fail closed.
+
+`nvmtl_air_decode_to_text()` emits only the canonical textual subset for a module decoded by this
+API (type names, `target triple`/`target datalayout`, one `define`, `entry:` + `ret`, named AIR
+metadata and the reachable/metadata node list with node ids assigned in bitcode order). It is not
+a general LLVM AsmWriter; unsupported text syntax is never invented. The AIR text frontend remains
+text-only and is not wired to this API.
+
+### 7.2 Verification and nonactivation
+
+- `nice -n 15 make -j2 test-item303-air-decode-semantic` builds/runs
+  `tests/test_air_decode_semantic.c` with hand-authored binary fixtures and independent expected
+  semantic values (typed signature, module/function constants, void/i32/negative/parameter return,
+  internal linkage, metadata graph, exact expected text) plus invalid-reference, unknown-record,
+  unsupported-version/type/function/metadata, limit, malformed, truncated, oversize and matrix-unroll
+  rejection cases. `tests/test_item303_semantic_audit.py` checks source/wiring, gate unwired, cache
+  `a1` frozen, legacy anchors and the compiled object symbol table.
+- `test_item303_air_decode_boundary.py` and the Item 302 dependency audit continue to cover the
+  structural 1C boundary and standalone core source/build recipes.
+- **No activation:** no production file calls the semantic API or text emitter; the standalone
+  gate remains unwired/default-OFF; `NVMTL_CACHE_CONTRACT_VERSION` stays `a1` and the AIR text cache
+  key/kind are unchanged; `NVMTLLibraryLoad.m` and the legacy LLVM/air-opt fallback are unchanged.
+  The semantic API does not read or write cache records; a future standalone decoder still needs
+  its own gateway, distinct cache namespace and real AIR fixture coverage.
+
+### 7.3 Precise remaining gaps
+
+Version 0/1 modules, value-symbol-table names, multiple functions/blocks, aggregate/float/wide
+constants, legacy typed pointers, metadata strings blobs/debug metadata, control flow, calls,
+intrinsics, AIR argument kinds beyond a minimal scalar descriptor check, other instructions, the
+simdgroup unroll/byte-GEP pass, the versioned `libnullarc_air_decode.dylib` ABI/loader, distinct
+cache namespace, real AIR bitcode fixtures and any GPU/runtime/hardware evidence remain out of
+scope and unclaimed.
