@@ -189,13 +189,15 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_PARAMS         8u
 #define NVMTL_AIR_SEM_MAX_VALUES         32u
 #define NVMTL_AIR_SEM_MAX_CONSTANTS      16u
-#define NVMTL_AIR_SEM_MAX_METADATA       32u
+#define NVMTL_AIR_SEM_MAX_METADATA       64u
 #define NVMTL_AIR_SEM_MAX_MD_OPERANDS    16u
 #define NVMTL_AIR_SEM_MAX_NAME           64u
 #define NVMTL_AIR_SEM_MAX_STRING         64u
 #define NVMTL_AIR_SEM_MAX_TRIPLE         64u
 #define NVMTL_AIR_SEM_MAX_DATALAYOUT     128u
 #define NVMTL_AIR_SEM_MAX_TEXT           4096u
+#define NVMTL_AIR_SEM_MAX_INSTRS         16u
+#define NVMTL_AIR_SEM_MAX_INST_OPERANDS  4u
 #define NVMTL_AIR_SEM_NO_INDEX           UINT32_MAX
 
 #define NVMTL_AIR_SEM_TYPE_VOID      0u
@@ -236,19 +238,83 @@ typedef struct {
     uint64_t elem_bits[NVMTL_AIR_SEM_MAX_VEC_LANES];
 } nvmtl_air_sem_const_t;
 
-#define NVMTL_AIR_SEM_VALUE_NONE     0u
-#define NVMTL_AIR_SEM_VALUE_FUNCTION 1u
-#define NVMTL_AIR_SEM_VALUE_CONSTANT 2u
-#define NVMTL_AIR_SEM_VALUE_ARGUMENT 3u
+#define NVMTL_AIR_SEM_VALUE_NONE        0u
+#define NVMTL_AIR_SEM_VALUE_FUNCTION    1u
+#define NVMTL_AIR_SEM_VALUE_CONSTANT    2u
+#define NVMTL_AIR_SEM_VALUE_ARGUMENT    3u
+#define NVMTL_AIR_SEM_VALUE_INSTRUCTION 4u /* Item 319 instruction result */
 
 typedef struct {
     uint32_t kind;
     uint32_t type_id;
-    uint32_t index;       /* function index, constant index, or argument index */
+    uint32_t index;       /* function index, constant index, argument index, or instruction index */
 } nvmtl_air_sem_value_t;
 
 #define NVMTL_AIR_SEM_LINK_EXTERNAL  0u
 #define NVMTL_AIR_SEM_LINK_INTERNAL  3u
+
+/* ---- Item 319: opt-in single-block compute buffer memory subset ----
+ *
+ * Flags stored on instructions are canonical semantic flags decoded from the
+ * bitcode record flag bits; the raw wire bit positions are not exposed:
+ *   - GEP: INBOUNDS and/or NUW (raw wire 0 or 3/4/7; wire 3 is inbounds);
+ *   - ADD: NUW and/or NSW;
+ *   - LOAD/STORE: VOLATILE.
+ * Only these supported semantic combinations are representable. Operand order:
+ * GEP [base, index]; CAST [source]; LOAD [pointer]; ADD [lhs, rhs];
+ * STORE [value, pointer]. */
+#define NVMTL_AIR_SEM_INST_UNKNOWN 0u
+#define NVMTL_AIR_SEM_INST_GEP     1u
+#define NVMTL_AIR_SEM_INST_CAST    2u
+#define NVMTL_AIR_SEM_INST_LOAD    3u
+#define NVMTL_AIR_SEM_INST_ADD     4u
+#define NVMTL_AIR_SEM_INST_STORE   5u
+
+#define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
+#define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
+#define NVMTL_AIR_SEM_INST_FLAG_NSW      0x4u
+#define NVMTL_AIR_SEM_INST_FLAG_VOLATILE 0x8u
+
+#define NVMTL_AIR_SEM_CAST_ZEXT 1u
+#define NVMTL_AIR_SEM_CAST_SEXT 2u
+
+typedef struct {
+    uint32_t kind;                       /* NVMTL_AIR_SEM_INST_* */
+    uint32_t type_id;                    /* GEP: result pointer; LOAD/ADD: result i32;
+                                            CAST: destination type; STORE: stored value type */
+    uint32_t value_id;                   /* absolute function-local result value id, or NO_INDEX (STORE) */
+    uint32_t operand_count;
+    nvmtl_air_sem_value_t operands[NVMTL_AIR_SEM_MAX_INST_OPERANDS];
+    uint32_t flags;                      /* NVMTL_AIR_SEM_INST_FLAG_* */
+    uint32_t align;                      /* bytes, 0 when no explicit alignment was encoded */
+    uint32_t addrspace;                  /* pointer address space for GEP/LOAD/STORE; 0 otherwise */
+    uint32_t elem_type_id;               /* GEP pointee element type id; NO_INDEX otherwise */
+    uint32_t opcode;                     /* CAST: NVMTL_AIR_SEM_CAST_*; 0 otherwise */
+} nvmtl_air_sem_inst_t;
+
+#define NVMTL_AIR_SEM_ARG_KIND_NONE           0u
+#define NVMTL_AIR_SEM_ARG_KIND_BUFFER         1u
+#define NVMTL_AIR_SEM_ARG_KIND_THREAD_POS_GRID 2u
+
+#define NVMTL_AIR_SEM_ACCESS_NONE       0u
+#define NVMTL_AIR_SEM_ACCESS_READ       1u
+#define NVMTL_AIR_SEM_ACCESS_WRITE      2u
+#define NVMTL_AIR_SEM_ACCESS_READ_WRITE 3u
+
+typedef struct {
+    uint32_t kind;                       /* NVMTL_AIR_SEM_ARG_KIND_* */
+    uint32_t param_index;
+    uint32_t type_id;
+    uint32_t access;                     /* buffer access from AIR metadata */
+    uint32_t address_space;              /* buffer: 1; thread_position: 0 */
+    uint32_t location_index;             /* buffer binding, contiguous from 0 */
+    uint32_t location_count;             /* always 1 in this subset */
+    uint32_t type_size;                  /* uint: 4 */
+    uint32_t type_align;                 /* uint: 4 */
+    char     type_name[16];              /* "uint" */
+    char     arg_name[NVMTL_AIR_SEM_MAX_NAME];
+    uint32_t metadata_node;              /* metadata[] index of the descriptor node */
+} nvmtl_air_sem_arg_t;
 
 typedef struct {
     char     name[NVMTL_AIR_SEM_MAX_NAME];
@@ -266,6 +332,11 @@ typedef struct {
     uint32_t return_const_index;   /* constants[] index or NVMTL_AIR_SEM_NO_INDEX */
     uint64_t return_bits;
     int64_t  return_signed;
+    /* Item 319 (only populated when NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS is set). */
+    uint32_t inst_count;
+    nvmtl_air_sem_inst_t insts[NVMTL_AIR_SEM_MAX_INSTRS];
+    uint32_t arg_info_count;
+    nvmtl_air_sem_arg_t arg_info[NVMTL_AIR_SEM_MAX_PARAMS];
 } nvmtl_air_sem_function_t;
 
 #define NVMTL_AIR_SEM_MD_STRING      1u
@@ -344,10 +415,44 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
  *
  * Unknown flags fail with NVMTL_AIR_DECODE_ERR_ARG. No cache, gateway, runtime
  * gate or production file is touched; this API has no runtime caller.
+ *
+ * ---- Item 319: opt-in compute buffer memory subset ----
+ *
+ * NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS is independent of FLOAT_VECTOR and may be
+ * combined with it. With BUFFER_OPS the checked subset additionally accepts:
+ *   - types: i32/i64 integers only, opaque pointer addrspace(1) only, the
+ *     existing VOID/FUNCTION types; the module must be an !air.kernel with a
+ *     single basic block and at most 8 parameters, where each parameter is
+ *     either a ptr addrspace(1) buffer or an i32 thread_position_in_grid;
+ *   - checked metadata descriptors: a buffer descriptor with the exact canonical
+ *     16-operand shape (index, air.buffer, air.location_index loc/count=1,
+ *     air.read|air.write|air.read_write, air.address_space 1, uint 4/4 size and
+ *     alignment, air.arg_type_name/uint, air.arg_name/bare name; contiguous
+ *     locations from 0), and an i32 thread_position_in_grid descriptor
+ *     (index, air.thread_position_in_grid, air.arg_type_name/uint,
+ *     air.arg_name/bare name); empty compute outputs; every metadata record
+ *     must be reachable from the !air.kernel entry;
+ *   - function instructions (modern version-2 bitcode records, relative value
+ *     IDs): CAST (zext/sext i32->i64), GEP (one i64 index, i32 element, flags
+ *     none/inbounds/nuw/inbounds+nuw), LOAD i32 (align/volatile), ADD i32
+ *     (nuw/nsw), STORE i32 (align/volatile) and the existing void RET. Memory
+ *     access must agree with the buffer descriptor access: loads require
+ *     read or read_write, stores require write or read_write. Values must have
+ *     matching types; pointer operands are either pointer parameters or prior
+ *     GEPs in addrspace(1). Every other instruction, flag, type, metadata key,
+ *     non-void instruction return and malformed/relative-ID reference fails
+ *     closed with the structured error codes.
+ *   - the canonical text emitter prints that subset only; it adds no new
+ *     dialect. Widths for integer types under BUFFER_OPS are narrowed to 32/64
+ *     and pointer address spaces to 1 because that is all the real front end
+ *     was verified with. No cache/gateway/runtime caller is added.
  */
 #define NVMTL_AIR_SEMANTIC_FLAG_NONE         0u
 #define NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR 1u
-#define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR
+/* Bit 1 (2u) stays reserved/unknown: the pinned Item 316 regression asserts it is rejected. */
+#define NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS   4u
+#define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS)
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
                                  uint32_t flags,
