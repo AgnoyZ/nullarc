@@ -9,12 +9,16 @@ VTRegisterVideoEncoderWithInfo is requested by explicit EncoderID; its factory i
 VideoToolbox inside the real create call and runs the production one-shot NMXVT_Register entry
 once on that call chain. No synthetic function name is used.
 
-Allowed exact host process names (UURemoteServer, VTEncoderXPCService) must register late and then
-select/encode through VCN for automatic and explicit H.264/HEVC sessions at 1728x1080 and
-1920x1080, including the -12902 LTRC rejection followed by normal fallback. Generic/wildcard
-process names must keep the upstream nvencvt.c guard (no Apple -> VCN selection switch). The live
-NVMTLDriver bundle load is intentionally not exercised here (no live GPU/driver); this is the
-offline boundary substitute documented in docs/ITEM320-UU-HOST-ENCODER.md.
+Only the exact UURemoteServer host process name may register late; it must then select/encode
+through VCN for automatic and explicit H.264/HEVC sessions at 1728x1080 and 1920x1080, including
+the -12902 LTRC rejection followed by normal automatic fallback, with the first successful
+session and later sessions producing identical parameter sets. Generic/wildcard process names and
+the generic VTEncoderXPCService system-service name must keep the upstream nvencvt.c guard (no
+Apple -> VCN switch); VTEncoderXPCService is shared by arbitrary clients, so process name alone
+does not identify a UU client. These children set argv0/getprogname with setprogname() to exercise
+the allowlist; this is a name-level simulation, not proof of real XPC service/client identity.
+The live NVMTLDriver bundle load is intentionally not exercised here (no live GPU/driver); this
+is the offline boundary substitute documented in docs/ITEM320-UU-HOST-ENCODER.md.
 """
 
 from __future__ import annotations
@@ -82,13 +86,18 @@ class VtLateRegistrationProductionTest(unittest.TestCase):
                               "production-late-allowed: OK process=UURemoteServer")
         self.assertIn("actual_register_calls=1", out)
         self.assertIn("production_late_process=UURemoteServer", out)
+        self.assertIn("production_late_parameter_sets=consistent", out)
 
-    def test_allowed_vtencoder_xpc_service_late_registration(self) -> None:
+    def test_xpc_service_process_name_is_not_uu_authorization(self) -> None:
+        # Simulated process name only (setprogname); VTEncoderXPCService is a shared system
+        # service, not evidence of a UU client, so it must retain the generic late guard.
         out = self._assert_ok(
-            ["--production-late-allowed", "VTEncoderXPCService"],
-            "production-late-allowed: OK process=VTEncoderXPCService",
+            ["--production-late-blocked", "VTEncoderXPCService"],
+            "production-late-blocked: OK process=VTEncoderXPCService",
         )
         self.assertIn("actual_register_calls=1", out)
+        self.assertIn("create_status=-12908", out)
+        self.assertIn("production_late_process=VTEncoderXPCService", out)
 
     def test_generic_process_guard_preserved(self) -> None:
         out = self._assert_ok(
