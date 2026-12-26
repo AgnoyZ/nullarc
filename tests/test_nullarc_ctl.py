@@ -275,10 +275,70 @@ def make_mock_runner(
             ]
             return common.CmdResult(0, "\n".join(rows), "")
         if prog == "kmutil":
+            if "--help" in cmd:
+                return common.CmdResult(
+                    0,
+                    "Usage: kmutil create [options]\n"
+                    "  -a, --arch <arch>\n"
+                    "  -n, --new <variant>\n"
+                    "  --volume-root <path>\n"
+                    "  --allow-missing-kdk\n"
+                    "  --kernel <path>\n"
+                    "  -B, --boot-path <path>\n"
+                    "  -S, --system-path <path>\n"
+                    "  --repository <path>\n"
+                    "  --bundle-path <path>\n"
+                    "  -A, --auxiliary-path <path>\n"
+                    "  -z\n",
+                    "",
+                )
             if "inspect" in cmd:
+                inspect_path = cmd[-1] if cmd else ""
+                if inspect_path and os.path.isfile(inspect_path):
+                    try:
+                        content = pathlib.Path(inspect_path).read_text(encoding="utf-8")
+                    except Exception:
+                        content = ""
+                    if content.startswith("#NULLARC-CANDIDATE"):
+                        return common.CmdResult(0, content, "")
                 lines = ["Extension Information:"] + [f"{b}\t{v}\t{p}" for b, v, p in auxkc_rows]
                 return common.CmdResult(0, "\n".join(lines), "")
             if "create" in cmd:
+                if "--help" in cmd:
+                    return common.CmdResult(0, "kmutil create help", "")
+                try:
+                    cand = cmd[cmd.index("-A") + 1]
+                except (ValueError, IndexError):
+                    return common.CmdResult(2, "", "kmutil: missing -A")
+                bundle_paths = [
+                    cmd[i + 1] for i, tok in enumerate(cmd)
+                    if tok == "--bundle-path" and i + 1 < len(cmd)
+                ]
+                id_by_name = {
+                    "AppleMobileDevice.kext": "com.apple.driver.AppleMobileDevice",
+                    "HighPointIOP.kext": "com.highpoint-tech.kext.HighPointIOP",
+                    "HighPointRR.kext": "com.highpoint-tech.kext.HighPointRR",
+                    "PhxAccel.kext": "com.luuumi.PhxAccel",
+                    "NMTrustList.kext": "com.nullarc.NMTrustList",
+                }
+                rows_out = []
+                for bp in bundle_paths:
+                    bid = None
+                    info = os.path.join(bp, "Contents", "Info.plist")
+                    if os.path.isfile(info):
+                        try:
+                            with open(info, "rb") as fh:
+                                bid = plistlib.load(fh).get("CFBundleIdentifier")
+                        except Exception:
+                            bid = None
+                    if not bid:
+                        bid = id_by_name.get(os.path.basename(bp), os.path.basename(bp))
+                    base = os.path.basename(bp)
+                    # kmutil records the path as given at build time (final bundle path).
+                    rows_out.append(f"{bid}\t1.0.0\t{bp}")
+                os.makedirs(os.path.dirname(cand) or ".", exist_ok=True)
+                with open(cand, "w", encoding="utf-8") as fh:
+                    fh.write("#NULLARC-CANDIDATE\n" + "\n".join(rows_out) + "\n")
                 return common.CmdResult(0, "kmutil create ok", "")
         if prog == "codesign":
             if codesign_fail_substr and any(codesign_fail_substr in a for a in cmd):
@@ -560,7 +620,7 @@ class TestNullArcCtl(unittest.TestCase):
         new_hashes = common.read_trust_list_cdhashes(str(trust_plist))
         self.assertNotIn("11223344" * 5, new_hashes)
         self.assertEqual(set(new_hashes), set(self.fixture["hashes"].values()))
-        km_creates = [c for c in cmds if os.path.basename(c[0]) == "kmutil" and "create" in c]
+        km_creates = [c for c in cmds if os.path.basename(c[0]) == "kmutil" and "create" in c and "--help" not in c]
         self.assertEqual(len(km_creates), 1)
         for short_name in common.REQUIRED_AUXKC_SHORT_NAMES:
             self.assertTrue(any(short_name in tok for tok in km_creates[0]), f"missing {short_name} in kmutil create")

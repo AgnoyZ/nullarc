@@ -71,7 +71,12 @@ sudo ./nullarc-ctl setup --apply
 ```
 
 - `./install.sh` is a thin wrapper for `./nullarc-ctl setup "$@"` (it also defaults to `--dry-run`).
+- **One documented setup entry:** `nullarc-ctl setup` is the single install/upgrade entry point; the CLI and the interactive TUI menu item **Guided Install / Upgrade (setup)** call the same transactional `run_setup` implementation (no separate install script or hidden code path).
 - Prefer a menu? Run `./nullarc-ctl menu` (or `./nullarc-ctl tui`). Every mutating menu action shows the `--dry-run` plan first and requires you to type the exact word `APPLY`.
+- **Transactional by design:** `setup --apply` preflights every phase (including optional `--efi` and `--consolidate-daemons`), validates the complete `kmutil` argv against documented syntax (using `-A`/`--auxiliary-path`, never `--aux-path`) and probes tool capability before any mutation. On first install it stages, lints, signs and verifies `NMTrustList.kext` in staging before the required-bundle/signature guard is finalised; it builds and inspects a candidate `AuxiliaryKernelExtensions.kc` in staging using final bundle paths before atomically publishing it. Existing same-type file/directory replacements (driver bundle, nvmtl dylibs, trust list, AuxKC, configs, EFI kexts) use atomic `renamex_np(RENAME_SWAP)` swaps where supported; newly created/type-changed paths use staged sibling renames, symlinks use atomic replacement, the live driver is never overwritten or signed in place, and `nvrm610.conf` keeps its inode via in-place writes.
+- **Durable backups and automatic rollback:** before the first live change, `setup` creates a verified backup directory (default under `/private/var/db/nullarc-ctl/setup-backups/`, unique per transaction; with `--backup-dir DIR`, an explicitly supplied existing empty directory is reused with its existing mode preserved, while a non-empty path gets a unique sibling and is never overwritten) containing `manifest.json`, `manifest.tsv`, verified `files/` copies, displaced original inodes, and staging artifacts. The manifest records the snapshotted replacement/absent-original entries, symlinks, modes/uid/gid/inodes metadata, startup configs, trust list, AuxKC, caches, and optional daemon/EFI files. Backup files and the manifest JSON/TSV are fsynced fail-closed: any open/fsync failure (including `EIO`/`ENOSPC`) aborts before live changes. Regular-file fsync never ignores errors; only documented platform/filesystem unsupported directory-fsync results (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`) are tolerated for directory descriptors, and that narrow exception is recorded here (other directory sync errors fail closed). Failures before the first live change abort and clean only transaction-created paths (preexisting parents, explicit empty backup directories, and prior evidence are preserved); failures after a live change trigger an automatic reverse rollback when possible, restore/verify the snapshotted entries, and print a real recovery command with the actual backup path. If rollback or marker cleanup cannot complete, the backup, manifest, evidence and active marker are preserved for recovery; never delete that evidence before recovery.
+- **Interrupted setups:** if a previous `setup --apply` was interrupted, the next `setup --apply` verifies the recorded backup and rolls the interrupted transaction back before starting (a leftover committed/rolled-back marker is cleared safely; marker cleanup failures preserve evidence and fail closed); `setup --dry-run` is strictly read-only and fails closed with the recovery command. A concurrent setup is refused.
+- **Recovery limits (older failed installs without backups):** already-failed installs created by older installer versions (for example the `--aux-path` failure that changed the driver/trust list before AuxKC rebuild, or the old driver deletion with no backup) have no durable manifest or preserved originals. They **cannot** be rolled back automatically. Do not blindly retry `setup` or assume a reboot repairs a half-applied state. Inspect the live state with `nullarc-ctl preflight` and `doctor`, restore from a known-good release/Time Machine/bootable EFI backup, or complete a clean install from a verified release after `setup --dry-run`. A reboot is not a recovery action; reboot only after a verified successful `setup --apply`.
 - To patch OpenCore in the same pass, add `--efi /Volumes/EFI`:
   ```sh
   sudo ./nullarc-ctl setup --efi /Volumes/EFI --dry-run
@@ -94,11 +99,13 @@ tools/nullarc-ctl menu --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64
 
 `setup` runs, in order:
 
-1. `preflight` (compatibility, SIP, AMFI, disk space, EFI readiness);
+1. read-only `preflight` for all phases (compatibility, SIP, AMFI, disk space, EFI readiness, optional daemon/EFI prerequisites, required kext bundles, signatures, trust-list/AuxKC plan and `kmutil` capability/argv validation);
 2. release integrity (`MANIFEST.txt` SHA-256 + `codesign --verify --deep --strict`);
-3. system-side install (`PhxGPU` atomic swap/install, `NMTrustList.kext`, 5-kext AuxKC rebuild preserving third-party kexts);
-4. optional `--consolidate-daemons`;
-5. optional `--efi` OpenCore patch + `boot_args_sha256` reseal.
+3. durable backup snapshot + fsynced verified manifest written before the first live change (backup directory unique unless an explicit empty `--backup-dir` is reused; I/O sync failures fail closed; narrow unsupported dir-sync exception as documented above);
+4. system-side install (`PhxGPU` atomic swap, staged/verified `NMTrustList.kext` before the first-install bundle guard, candidate AuxKC built and inspected in staging with final bundle paths, atomic publication, 5-kext guard preserving third-party kexts);
+5. optional `--consolidate-daemons`;
+6. optional `--efi` OpenCore patch + `boot_args_sha256` reseal;
+7. verification; failures before the first live change abort and clean transaction-created paths, while later failures trigger automatic reverse rollback when possible (or preserve evidence and print a real recovery command if rollback cannot complete).
 
 ---
 
@@ -194,11 +201,19 @@ Create a file under `/Users/Shared/gpu/` to disable a subsystem before the next 
 
 ### Emergency rollback
 
+- **Roll back a setup/setup-failure transaction (real backup path printed by the command):**
+  ```sh
+  # Use the exact backup directory printed by setup; it contains manifest.json
+  sudo ./nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/setup-backups/setup-<stamp>-<pid> --apply
+  ```
+  When the verified backups are intact, this restores the snapshotted changed entries (replaced artifacts, originally-absent paths, symlinks, configs, trust list, AuxKC, caches and optional changes) in reverse order with verification; repeated runs verify already-restored entries as no-ops. If the backup is missing/corrupt or finalization sync fails, rollback reports failure and preserves evidence instead of claiming success. For offline fake-root testing add `--root <fake-root>` (the printed command includes it automatically).
 - **Undo an OpenCore patch:** `oc-patch` prints the exact rollback command (restores the timestamped `config.plist` + replaced kexts from `<backup-dir>`).
 - **Roll back an atomic driver swap:**
   ```sh
   sudo ./nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/swap-<stamp> --apply
   ```
+- **Recovery limits for already failed older installs (no backups):** older failed installs without a durable manifest/originals (including the historic `--aux-path` partial failure and old driver deletion) cannot be reconstructed automatically. Do **not** blindly retry setup or reboot expecting repair. Inspect with `preflight`/`doctor`, restore your pre-change backups (bootable USB EFI, `/Library/Extensions`, `/Library/KernelCollections/AuxiliaryKernelExtensions.kc`, Time Machine), or reinstall cleanly from a verified release using `setup --dry-run` then `setup --apply`. Reboot only after a verified successful `--apply`.
+- **If automatic rollback fails:** the backup directory, `manifest.json`, `rollback-failed.json`, and active marker are preserved as evidence; fix the underlying cause, then run the printed `rollback --backup-dir <real-backup-path> --apply` command. Do not delete evidence or start a new transaction before recovery.
 - **Recovery rescue (macOS Recovery Terminal, zero dependencies):**
   ```sh
   tools/recovery-rescue.sh --help

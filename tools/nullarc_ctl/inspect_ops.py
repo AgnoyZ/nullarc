@@ -311,7 +311,10 @@ def check_auxkc(runner: common.CommandRunner) -> common.CheckResult:
             f"AuxiliaryKernelExtensions.kc missing at {auxkc}",
             {"path": auxkc},
         )
-    res = runner.run(["/usr/bin/kmutil", "inspect", "--no-header", "-B", auxkc], timeout=20)
+    res = runner.run(
+        [common.tool_bin("KMUTIL", "/usr/bin/kmutil"), "inspect", "-a", "x86_64", "-A", auxkc],
+        timeout=20,
+    )
     if res.rc != 0:
         return common.CheckResult(
             "auxkc",
