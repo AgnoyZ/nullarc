@@ -202,6 +202,10 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_TYPE_INTEGER   1u
 #define NVMTL_AIR_SEM_TYPE_POINTER   2u
 #define NVMTL_AIR_SEM_TYPE_FUNCTION  3u
+/* Item 316 extended subset (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR only). */
+#define NVMTL_AIR_SEM_TYPE_FLOAT     4u
+#define NVMTL_AIR_SEM_TYPE_VECTOR    5u
+#define NVMTL_AIR_SEM_MAX_VEC_LANES  4u
 
 typedef struct {
     uint32_t kind;
@@ -210,10 +214,15 @@ typedef struct {
     uint32_t ret_type;
     uint32_t param_count;
     uint32_t param_types[NVMTL_AIR_SEM_MAX_PARAMS];
+    uint32_t float_bits;           /* FLOAT: 32 (f32 only) */
+    uint32_t elem_type;            /* VECTOR: element type id (INTEGER or FLOAT) */
+    uint32_t elem_count;           /* VECTOR: lane count 1..NVMTL_AIR_SEM_MAX_VEC_LANES */
 } nvmtl_air_sem_type_t;
 
 #define NVMTL_AIR_SEM_CONST_INTEGER  1u
 #define NVMTL_AIR_SEM_CONST_NULL     2u
+#define NVMTL_AIR_SEM_CONST_FLOAT    3u
+#define NVMTL_AIR_SEM_CONST_VECTOR   4u
 
 typedef struct {
     uint32_t kind;
@@ -222,6 +231,9 @@ typedef struct {
     uint32_t value_id;
     uint64_t bits;
     int64_t  signed_value;
+    uint32_t elem_type;            /* VECTOR: scalar element type id */
+    uint32_t elem_count;           /* VECTOR: lane count */
+    uint64_t elem_bits[NVMTL_AIR_SEM_MAX_VEC_LANES];
 } nvmtl_air_sem_const_t;
 
 #define NVMTL_AIR_SEM_VALUE_NONE     0u
@@ -310,11 +322,45 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
                               nvmtl_air_sem_module_t *mod,
                               nvmtl_air_decode_error_t *err);
 
+/* ---- Item 316: explicit opt-in extended semantic subset (f32/vector constants) ----
+ *
+ * nvmtl_air_decode_semantic_ex() keeps the original 2C contract for flags == 0
+ * (byte-for-byte the same accepted subset and status codes as
+ * nvmtl_air_decode_semantic()). With NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR it
+ * additionally accepts:
+ *   - TYPE_CODE_FLOAT (f32 only) and TYPE_CODE_VECTOR with 1..4 lanes of f32 or
+ *     integer (integer widths restricted to the frontend set 1/8/16/32/64 so no
+ *     type is silently dropped by LLVM IR text consumers);
+ *   - CONSTANTS_BLOCK CST_CODE_FLOAT (exact 32-bit IEEE-754 pattern),
+ *     CST_CODE_AGGREGATE (vector literal built from earlier scalar constants via
+ *     absolute value-list IDs), CST_CODE_DATA (record 22: vector constant with
+ *     raw per-element operands) and CST_CODE_NULL for a vector zeroinitializer;
+ *   - function return of a float/vector constant or argument, and the same AIR
+ *     entry metadata graph, so a graphics stage can return a constant float4.
+ * Everything else still fails closed with NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC
+ * or the corresponding structured error. The extended path also refuses
+ * function names outside the bare LLVM identifier subset [A-Za-z_.$][A-Za-z0-9_.$]*
+ * because the canonical text emitter does not quote names.
+ *
+ * Unknown flags fail with NVMTL_AIR_DECODE_ERR_ARG. No cache, gateway, runtime
+ * gate or production file is touched; this API has no runtime caller.
+ */
+#define NVMTL_AIR_SEMANTIC_FLAG_NONE         0u
+#define NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR 1u
+#define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR
+
+int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
+                                 uint32_t flags,
+                                 nvmtl_air_decode_info_t *info,
+                                 nvmtl_air_sem_module_t *mod,
+                                 nvmtl_air_decode_error_t *err);
+
 /*
  * Emit the canonical LLVM-IR-text subset for a module produced by
- * nvmtl_air_decode_semantic(). This is not a general LLVM AsmWriter: only the
- * documented subset is printed, with metadata-node ids assigned in bitcode
- * order. Returns NVMTL_AIR_DECODE_ERR_OVERSIZE when out_cap is too small.
+ * nvmtl_air_decode_semantic() or nvmtl_air_decode_semantic_ex(). This is not a
+ * general LLVM AsmWriter: only the documented subset is printed, with
+ * metadata-node ids assigned in bitcode order. Returns
+ * NVMTL_AIR_DECODE_ERR_OVERSIZE when out_cap is too small.
  */
 int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
                              char *out, size_t out_cap, size_t *out_len,
