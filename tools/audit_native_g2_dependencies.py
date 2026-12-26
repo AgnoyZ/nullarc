@@ -59,6 +59,10 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     ("src/nmplugin/nvmtl_g2_standalone_gate.h", True),
     ("src/nmplugin/nvmtl_air_decode.c", True),
     ("src/nmplugin/nvmtl_air_decode.h", True),
+    # Item 309 stage 3B pure-C producer adapter: consumes captured runtime/AIR
+    # producer structs only; no Vulkan/LLVM/translator/IOKit/loader calls.
+    ("src/nmplugin/nvmtl_g2_runtime_adapter.c", True),
+    ("src/nmplugin/nvmtl_g2_runtime_adapter.h", True),
 )
 
 # Known allowed dependencies of the current default path. Each anchor must exist.
