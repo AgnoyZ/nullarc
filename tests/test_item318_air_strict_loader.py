@@ -106,6 +106,7 @@ def audit_sources(failures: list[str]) -> None:
     main_m = read("src/nmplugin/NVMTLObjects.m")
     device_m = read("src/nmplugin/NVMTLDevice.m")
     gl_m = read("src/nmplugin/NVMTLGL.m")
+    vendor_m = read("src/nmplugin/NVMTLVendorCompiler.m")
     objects_h = read("src/nmplugin/NVMTLObjects.h")
     build_sh = read("src/nmplugin/build.sh")
     makefile = read("Makefile")
@@ -384,6 +385,17 @@ def audit_sources(failures: list[str]) -> None:
         failures.append("NVMTLDevice.m must use the scoped nvmtl_air_native_only guard helper")
     if "if (nvmtl_air_strict_enabled())" not in gl_m or "GL lowering disabled in strict AIR mode" not in gl_m:
         failures.append("NVMTLGL.m must guard indirect GPUCompiler libLLVM lowering in strict mode")
+    vendor_enabled_fn = vendor_m.find("static bool nvmtl_vendor_enabled(void) {")
+    vendor_guard = vendor_m.find("if (nvmtl_air_native_only()) return false;", vendor_enabled_fn)
+    vendor_getenv = vendor_m.find('getenv("NVMTL_VENDOR_COMPILER")', vendor_enabled_fn)
+    vendor_dlopen = vendor_m.find("dlopen(", vendor_enabled_fn)
+    if not (vendor_enabled_fn >= 0 and vendor_guard > vendor_enabled_fn and
+            vendor_getenv > vendor_guard and vendor_dlopen > vendor_guard):
+        failures.append("NVMTLVendorCompiler.m must disable its optional compiler path in strict mode before getenv/dlopen")
+    include_load = device_m.find('#import "NVMTLLibraryLoad.m"')
+    include_vendor = device_m.find('#import "NVMTLVendorCompiler.m"')
+    if not (include_load >= 0 and include_vendor > include_load):
+        failures.append("NVMTLLibraryLoad.m must be included before NVMTLVendorCompiler.m for the scoped guard helper")
     if "nvmtl_air_decode" in library_load:
         failures.append("NVMTLLibraryLoad.m must not call the decoder directly")
     # Strict mode must not touch legacy AIR text cache or index cache.
