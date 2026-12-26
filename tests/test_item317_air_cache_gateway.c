@@ -469,14 +469,15 @@ static int add_scalar_arg_meta(spec_t *s, int t_int, uint32_t index_vid, const c
     return md_node(s, refs, 5);
 }
 
-static int add_buffer_arg_meta(spec_t *s, int t_int, uint32_t size_vid, uint32_t align_vid,
-                               uint32_t loc_vid, uint32_t as_vid, const char *arg_name)
+static int add_buffer_arg_meta_full(spec_t *s, int t_int, uint32_t idx_vid,
+                                    uint32_t loc_vid, uint32_t count_vid, uint32_t as_vid,
+                                    uint32_t size_vid, uint32_t align_vid, const char *arg_name)
 {
-    int m_idx  = md_val(s, (uint32_t)t_int, 1u);
+    int m_idx  = md_val(s, (uint32_t)t_int, idx_vid);
     int m_buf  = md_str(s, "air.buffer");
     int m_lk   = md_str(s, "air.location_index");
     int v_loc  = md_val(s, (uint32_t)t_int, loc_vid);
-    int v_one  = md_val(s, (uint32_t)t_int, 2u);
+    int v_cnt  = md_val(s, (uint32_t)t_int, count_vid);
     int m_rd   = md_str(s, "air.read");
     int m_ask  = md_str(s, "air.address_space");
     int v_as   = md_val(s, (uint32_t)t_int, as_vid);
@@ -488,9 +489,16 @@ static int add_buffer_arg_meta(spec_t *s, int t_int, uint32_t size_vid, uint32_t
     int m_u    = md_str(s, "uint");
     int m_ak   = md_str(s, "air.arg_name");
     int m_an   = md_str(s, arg_name);
-    int refs[16] = {m_idx, m_buf, m_lk, v_loc, v_one, m_rd, m_ask, v_as,
+    int refs[16] = {m_idx, m_buf, m_lk, v_loc, v_cnt, m_rd, m_ask, v_as,
                     m_szk, md_sz, m_alk, md_al, m_tk, m_u, m_ak, m_an};
     return md_node(s, refs, 16);
+}
+
+static int add_buffer_arg_meta(spec_t *s, int t_int, uint32_t size_vid, uint32_t align_vid,
+                               uint32_t loc_vid, uint32_t as_vid, const char *arg_name)
+{
+    return add_buffer_arg_meta_full(s, t_int, 1u, loc_vid, 2u, as_vid,
+                                    size_vid, align_vid, arg_name);
 }
 
 static void finish_kernel_meta(spec_t *s, const int *arg_nodes, int nargs)
@@ -597,7 +605,57 @@ static void make_compute_buf(fixture_t *fx, const char *name, int with_scalar)
     emit_spec(&s, fx);
 }
 
-static void make_fragment0(fixture_t *fx, const char *name)
+/* Scalar parameter first, buffer parameter second: metadata order matches
+ * function parameter order and exercises binding positions for a mixed
+ * scalar/buffer signature (scalar slot 0 then buffer slot 0). */
+static void make_compute_scalar_then_buf(fixture_t *fx, const char *name)
+{
+    spec_t s; memset(&s, 0, sizeof s);
+    s.name = name; s.air_name = "air.kernel"; s.triple = "air64_v28-apple-macosx26.7.0";
+    s.linkage = NVMTL_AIR_SEM_LINK_EXTERNAL; s.version = 2; s.declare_blocks = 1;
+    int t_void = ty_add_void(&s);
+    int t_ptr = ty_add_ptr(&s, 1);
+    int t_int = ty_add_int(&s, 32);
+    uint32_t pty[2] = {(uint32_t)t_int, (uint32_t)t_ptr};
+    s.fn_ty = ty_add_func(&s, (uint32_t)t_void, 2, pty);
+    int vid0 = add_const_int(&s, (uint32_t)t_int, 32, 0);
+    int vid1 = add_const_int(&s, (uint32_t)t_int, 32, 1);
+    int vid4 = add_const_int(&s, (uint32_t)t_int, 32, 4);
+    int snode = add_scalar_arg_meta(&s, t_int, (uint32_t)vid0, "count");
+    int bnode = add_buffer_arg_meta_full(&s, t_int, (uint32_t)vid1,
+                                         (uint32_t)vid0, (uint32_t)vid1, (uint32_t)vid1,
+                                         (uint32_t)vid4, (uint32_t)vid4, "a");
+    int args[2] = {snode, bnode};
+    finish_kernel_meta(&s, args, 2);
+    s.ret_kind = 0;
+    emit_spec(&s, fx);
+}
+
+/* Buffer descriptor with explicit size/alignment constants for negative
+ * guard tests (e.g. uint 8/8, 4/2, 4/8). */
+static void make_compute_buf_sized(fixture_t *fx, const char *name,
+                                   int64_t size, int64_t align)
+{
+    spec_t s; memset(&s, 0, sizeof s);
+    s.name = name; s.air_name = "air.kernel"; s.triple = "air64_v28-apple-macosx26.7.0";
+    s.linkage = NVMTL_AIR_SEM_LINK_EXTERNAL; s.version = 2; s.declare_blocks = 1;
+    int t_void = ty_add_void(&s);
+    int t_ptr = ty_add_ptr(&s, 1);
+    int t_int = ty_add_int(&s, 32);
+    uint32_t pty[1] = {(uint32_t)t_ptr};
+    s.fn_ty = ty_add_func(&s, (uint32_t)t_void, 1, pty);
+    int vid0 = add_const_int(&s, (uint32_t)t_int, 32, 0);
+    int vid1 = add_const_int(&s, (uint32_t)t_int, 32, 1);
+    int vid_sz = add_const_int(&s, (uint32_t)t_int, 32, size);
+    int vid_al = add_const_int(&s, (uint32_t)t_int, 32, align);
+    int bnode = add_buffer_arg_meta(&s, t_int, (uint32_t)vid_sz, (uint32_t)vid_al,
+                                    (uint32_t)vid0, (uint32_t)vid1, "a");
+    finish_kernel_meta(&s, &bnode, 1);
+    s.ret_kind = 0;
+    emit_spec(&s, fx);
+}
+
+static void make_fragment_rt(fixture_t *fx, const char *name, int64_t rt)
 {
     spec_t s; memset(&s, 0, sizeof s);
     s.name = name; s.air_name = "air.fragment"; s.triple = "air64_v28-apple-macosx26.7.0";
@@ -606,10 +664,10 @@ static void make_fragment0(fixture_t *fx, const char *name)
     int t_ptr = ty_add_ptr(&s, 0); (void)t_ptr;
     int t_int = ty_add_int(&s, 32);
     s.fn_ty = ty_add_func(&s, (uint32_t)t_void, 0, NULL);
-    int vid0 = add_const_int(&s, (uint32_t)t_int, 32, 0);
+    int vid_rt = add_const_int(&s, (uint32_t)t_int, 32, rt);
     int inputs = md_node(&s, NULL, 0);
     int m_rt = md_str(&s, "air.render_target");
-    int m_v0 = md_val(&s, (uint32_t)t_int, (uint32_t)vid0);
+    int m_v0 = md_val(&s, (uint32_t)t_int, (uint32_t)vid_rt);
     int m_tk = md_str(&s, "air.arg_type_name");
     int m_ft = md_str(&s, "float4");
     int leaf_refs[4] = {m_rt, m_v0, m_tk, m_ft};
@@ -622,6 +680,11 @@ static void make_fragment0(fixture_t *fx, const char *name)
     md_named(&s, entry);
     s.ret_kind = 0;
     emit_spec(&s, fx);
+}
+
+static void make_fragment0(fixture_t *fx, const char *name)
+{
+    make_fragment_rt(fx, name, 0);
 }
 
 static void make_vertex(fixture_t *fx, const char *name)
@@ -761,6 +824,65 @@ static void make_fragment_bad_output(fixture_t *fx, const char *name)
     emit_spec(&s, fx);
 }
 
+static void make_fragment_bad_type_output(fixture_t *fx, const char *name)
+{
+    spec_t s; memset(&s, 0, sizeof s);
+    s.name = name; s.air_name = "air.fragment"; s.triple = "air64_v28-apple-macosx26.7.0";
+    s.linkage = NVMTL_AIR_SEM_LINK_EXTERNAL; s.version = 2; s.declare_blocks = 1;
+    int t_void = ty_add_void(&s);
+    int t_ptr = ty_add_ptr(&s, 0); (void)t_ptr;
+    int t_int = ty_add_int(&s, 32);
+    s.fn_ty = ty_add_func(&s, (uint32_t)t_void, 0, NULL);
+    int vid0 = add_const_int(&s, (uint32_t)t_int, 32, 0);
+    int inputs = md_node(&s, NULL, 0);
+    int m_rt = md_str(&s, "air.render_target");
+    int m_v0 = md_val(&s, (uint32_t)t_int, (uint32_t)vid0);
+    int m_tk = md_str(&s, "air.arg_type_name");
+    int m_ty = md_str(&s, "uint");
+    int leaf_refs[4] = {m_rt, m_v0, m_tk, m_ty};
+    int leaf = md_node(&s, leaf_refs, 4);
+    int outputs = md_node(&s, &leaf, 1);
+    int fn_md = md_val(&s, 1u, 0u);
+    int entry_refs[3] = {fn_md, outputs, inputs};
+    int entry = md_node(&s, entry_refs, 3);
+    md_name(&s, s.air_name);
+    md_named(&s, entry);
+    s.ret_kind = 0;
+    emit_spec(&s, fx);
+}
+
+static void make_fragment_multi_output(fixture_t *fx, const char *name)
+{
+    spec_t s; memset(&s, 0, sizeof s);
+    s.name = name; s.air_name = "air.fragment"; s.triple = "air64_v28-apple-macosx26.7.0";
+    s.linkage = NVMTL_AIR_SEM_LINK_EXTERNAL; s.version = 2; s.declare_blocks = 1;
+    int t_void = ty_add_void(&s);
+    int t_ptr = ty_add_ptr(&s, 0); (void)t_ptr;
+    int t_int = ty_add_int(&s, 32);
+    s.fn_ty = ty_add_func(&s, (uint32_t)t_void, 0, NULL);
+    int vid0 = add_const_int(&s, (uint32_t)t_int, 32, 0);
+    int vid1 = add_const_int(&s, (uint32_t)t_int, 32, 1);
+    int inputs = md_node(&s, NULL, 0);
+    int m_rt = md_str(&s, "air.render_target");
+    int m_v0 = md_val(&s, (uint32_t)t_int, (uint32_t)vid0);
+    int m_v1 = md_val(&s, (uint32_t)t_int, (uint32_t)vid1);
+    int m_tk = md_str(&s, "air.arg_type_name");
+    int m_ft = md_str(&s, "float4");
+    int leaf0_refs[4] = {m_rt, m_v0, m_tk, m_ft};
+    int leaf1_refs[4] = {m_rt, m_v1, m_tk, m_ft};
+    int leaf0 = md_node(&s, leaf0_refs, 4);
+    int leaf1 = md_node(&s, leaf1_refs, 4);
+    int out_refs[2] = {leaf0, leaf1};
+    int outputs = md_node(&s, out_refs, 2);
+    int fn_md = md_val(&s, 1u, 0u);
+    int entry_refs[3] = {fn_md, outputs, inputs};
+    int entry = md_node(&s, entry_refs, 3);
+    md_name(&s, s.air_name);
+    md_named(&s, entry);
+    s.ret_kind = 0;
+    emit_spec(&s, fx);
+}
+
 static void make_call_instruction(fixture_t *fx, const char *name)
 {
     spec_t s; memset(&s, 0, sizeof s);
@@ -864,6 +986,39 @@ static int path_for(const char *cache_dir, const fixture_t *fx, uint32_t stage,
         return 0;
     const int n = snprintf(path, cap, "%s/%s/%s%s", cache_dir,
                            NVMTL_AIR_GATEWAY_CACHE_NAMESPACE, key,
+                           NVMTL_AIR_GATEWAY_CACHE_EXT);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Independent computation of the revision-1 key path (decoder id 0x00010001)
+ * to prove stale gateway entries from the previous guarded acceptance are no
+ * longer reachable after the decoder revision bump. */
+static int legacy_gateway_path_for(const char *cache_dir, const fixture_t *fx,
+                                   uint32_t stage, const char *entry, uint32_t options,
+                                   uint32_t decoder_id, char *path, size_t cap)
+{
+    uint8_t src_sha[32], key[32];
+    CC_SHA256(fx->data, (CC_LONG)fx->size, src_sha);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    nvmtl_cache_hash_str(&ctx, "nullarc-air-cache-gateway-key-v1");
+    nvmtl_cache_hash_u32(&ctx, NVMTL_AIR_GATEWAY_ABI_VERSION);
+    nvmtl_cache_hash_u32(&ctx, decoder_id);
+    nvmtl_cache_hash_u32(&ctx, options);
+    nvmtl_cache_hash_u32(&ctx, stage);
+    nvmtl_cache_hash_str(&ctx, entry);
+    nvmtl_cache_hash_u64(&ctx, (uint64_t)fx->size);
+    CC_SHA256_Update(&ctx, src_sha, 32u);
+    CC_SHA256_Final(key, &ctx);
+    static const char hx[] = "0123456789abcdef";
+    char hex[65];
+    for (size_t i = 0; i < 32u; i++) {
+        hex[2u * i] = hx[key[i] >> 4];
+        hex[2u * i + 1u] = hx[key[i] & 0x0fu];
+    }
+    hex[64] = 0;
+    const int n = snprintf(path, cap, "%s/%s/%s%s", cache_dir,
+                           NVMTL_AIR_GATEWAY_CACHE_NAMESPACE, hex,
                            NVMTL_AIR_GATEWAY_CACHE_EXT);
     return n > 0 && (size_t)n < cap;
 }
@@ -1068,6 +1223,14 @@ static void test_supported_and_guard(const char *root)
     CHECK_HAS(res.text, "define void @gw_buf_scalar(ptr addrspace(1) %0, i32 %1)");
     nullarc_air_gateway_free(&res);
 
+    make_compute_scalar_then_buf(&f, "gw_scalar_buf");
+    CHECK_EQ(gw_call(&f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar_buf", NULL, 0u, &res, &diag),
+             NVMTL_AIR_GATEWAY_OK);
+    CHECK_HAS(res.text, "define void @gw_scalar_buf(i32 %0, ptr addrspace(1) %1)");
+    CHECK_HAS(res.text, "!{i32 0, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"count\"}");
+    CHECK_HAS(res.text, "!{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1");
+    nullarc_air_gateway_free(&res);
+
     make_compute_scalar_ex(&f, "gw_internal", NVMTL_AIR_SEM_LINK_INTERNAL,
                            "air64_v28-apple-macosx26.7.0");
     CHECK_EQ(gw_call(&f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_internal", NULL, 0u, &res, &diag),
@@ -1111,7 +1274,7 @@ static void test_supported_and_guard(const char *root)
 
     /* Guard refusals: each leaves no cache record and no output text. */
     case_dir(root, "guards", cdir, sizeof cdir);
-    struct { fixture_t fx; uint32_t stage; const char *entry; int status; uint32_t reason; const char *label; } bad[12];
+    struct { fixture_t fx; uint32_t stage; const char *entry; int status; uint32_t reason; const char *label; } bad[20];
     memset(bad, 0, sizeof bad);
     int nbad = 0;
     make_vertex(&bad[nbad].fx, "gw_vertex");
@@ -1138,10 +1301,38 @@ static void test_supported_and_guard(const char *root)
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
     bad[nbad].entry = "gw_extra_md"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
     bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "unsupported metadata"; nbad++;
+    make_compute_buf_sized(&bad[nbad].fx, "gw_buf_size8", 8, 8);
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
+    bad[nbad].entry = "gw_buf_size8"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "buffer size8 align8"; nbad++;
+    make_compute_buf_sized(&bad[nbad].fx, "gw_buf_align2", 4, 2);
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
+    bad[nbad].entry = "gw_buf_align2"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "buffer size4 align2"; nbad++;
+    make_compute_buf_sized(&bad[nbad].fx, "gw_buf_align8", 4, 8);
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
+    bad[nbad].entry = "gw_buf_align8"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "buffer size4 align8"; nbad++;
     make_fragment_bad_output(&bad[nbad].fx, "gw_frag_depth");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     bad[nbad].entry = "gw_frag_depth"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
     bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment depth output"; nbad++;
+    make_fragment_bad_type_output(&bad[nbad].fx, "gw_frag_uint");
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
+    bad[nbad].entry = "gw_frag_uint"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment uint output type"; nbad++;
+    make_fragment_multi_output(&bad[nbad].fx, "gw_frag_multi");
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
+    bad[nbad].entry = "gw_frag_multi"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment multiple outputs"; nbad++;
+    make_fragment_rt(&bad[nbad].fx, "gw_frag_rt1", 1);
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
+    bad[nbad].entry = "gw_frag_rt1"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment nonzero RT1"; nbad++;
+    make_fragment_rt(&bad[nbad].fx, "gw_frag_rt7", 7);
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
+    bad[nbad].entry = "gw_frag_rt7"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment nonzero RT7"; nbad++;
     make_compute_scalar_ex(&bad[nbad].fx, "gw,bad", NVMTL_AIR_SEM_LINK_EXTERNAL,
                            "air64_v28-apple-macosx26.7.0");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
@@ -1276,6 +1467,10 @@ static void test_cache_cold_warm(const char *root)
         CHECK_EQ(nvmtl_cache_decode(fbuf, flen, NVMTL_AIR_GATEWAY_MAX_PAYLOAD_BYTES,
                                     NVMTL_AIR_GATEWAY_RECORD_KIND, &pl, &plen), NVMTL_CACHE_OK);
         CHECK(pl != NULL && plen > NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES);
+        if (pl && plen >= NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES) {
+            CHECK_EQ(nvmtl_cache_get32(pl + 12u), NVMTL_AIR_GATEWAY_DECODER_ID_V1);
+            CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010002u);
+        }
         CHECK_EQ(nvmtl_cache_decode(fbuf, flen, NVMTL_AIR_GATEWAY_MAX_PAYLOAD_BYTES,
                                     NVMTL_CACHE_KIND_AIR_TEXT, &pl, &plen), NVMTL_CACHE_ERR_KIND);
         CHECK_EQ(nvmtl_cache_get16(fbuf + 6u), NVMTL_AIR_GATEWAY_RECORD_KIND);
@@ -1298,12 +1493,27 @@ static void test_cache_cold_warm(const char *root)
     check_cache_clean(cdir, 2);
     nullarc_air_gateway_free(&cold);
     nullarc_air_gateway_free(&warm);
+
+    /* Mixed scalar-then-buffer cold/warm parity. */
+    make_compute_scalar_then_buf(&ff, "gw_scalar_buf");
+    CHECK_EQ(gw_call(&ff, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar_buf", cdir, 0u, &cold, &dc),
+             NVMTL_AIR_GATEWAY_OK);
+    CHECK_HAS(cold.text, "define void @gw_scalar_buf(i32 %0, ptr addrspace(1) %1)");
+    CHECK_EQ(gw_call(&ff, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar_buf", cdir, 0u, &warm, &dw),
+             NVMTL_AIR_GATEWAY_OK);
+    CHECK_EQ(warm.source, NVMTL_AIR_GATEWAY_SOURCE_WARM);
+    CHECK_EQ(dw.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT);
+    CHECK_EQ(warm.text_len, cold.text_len);
+    if (cold.text && warm.text) CHECK(memcmp(cold.text, warm.text, cold.text_len) == 0);
+    nullarc_air_gateway_free(&cold);
+    nullarc_air_gateway_free(&warm);
+    check_cache_clean(cdir, 3);
 }
 
-/* ---- record/payload tampering helpers ---- */
+/* ---- record/payload corruption and identity-mutation helpers ---- */
 enum {
     MUT_NONE = 0,
-    MUT_MAGIC, MUT_VERSION, MUT_ABI, MUT_DECODER, MUT_STAGE, MUT_OPTIONS,
+    MUT_MAGIC, MUT_VERSION, MUT_ABI, MUT_DECODER, MUT_DECODER_OLD, MUT_STAGE, MUT_OPTIONS,
     MUT_SRC_SIZE, MUT_TEXT_LEN, MUT_RESERVED, MUT_SRC_SHA, MUT_TEXT_SHA,
     MUT_ENTRY, MUT_TEXT_BYTE, MUT_TEXT_NONCANON
 };
@@ -1315,6 +1525,7 @@ static void mutate_payload(uint8_t *pl, size_t plen, int mut)
     case MUT_VERSION: nvmtl_cache_put32(pl + 4u, 2u); break;
     case MUT_ABI: nvmtl_cache_put32(pl + 8u, 2u); break;
     case MUT_DECODER: pl[12] ^= 1u; break;
+    case MUT_DECODER_OLD: nvmtl_cache_put32(pl + 12u, 0x00010001u); break;
     case MUT_STAGE: pl[16] = (uint8_t)(pl[16] == 1u ? 3u : 1u); break;
     case MUT_OPTIONS: pl[20] = 1u; break;
     case MUT_SRC_SIZE: pl[24] ^= 1u; break;
@@ -1377,10 +1588,74 @@ static int store_payload(const char *path, const uint8_t *pl, size_t plen, uint1
     return ok;
 }
 
-static void test_cache_tamper(const char *root)
+static void test_decoder_revision_isolation(const char *root)
+{
+    char cdir[PATH_MAX], newpath[PATH_MAX], oldpath[PATH_MAX];
+    case_dir(root, "rev1", cdir, sizeof cdir);
+    fixture_t fx; make_compute_scalar(&fx, "gw_scalar");
+    nvmtl_air_gateway_result_t res; nvmtl_air_gateway_diag_t diag;
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_REVISION, 2u);
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V1, 0x00010002u);
+
+    /* Seed a revision-1 entry under its old key path with old decoder id and
+     * remove the current path; the new gateway must never read/return it. */
+    CHECK_EQ(gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
+             NVMTL_AIR_GATEWAY_OK);
+    CHECK_EQ(diag.decoder_id, 0x00010002u);
+    nullarc_air_gateway_free(&res);
+    CHECK(path_for(cdir, &fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", 0u,
+                   newpath, sizeof newpath));
+    uint8_t *pl = NULL; size_t plen = 0;
+    CHECK(load_payload(newpath, &pl, &plen));
+    if (pl) {
+        CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010002u);
+        nvmtl_cache_put32(pl + 12u, 0x00010001u);
+        CHECK(legacy_gateway_path_for(cdir, &fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
+                                      "gw_scalar", 0u, 0x00010001u,
+                                      oldpath, sizeof oldpath));
+        CHECK(strcmp(oldpath, newpath) != 0);
+        CHECK(store_payload(oldpath, pl, plen, NVMTL_AIR_GATEWAY_RECORD_KIND));
+        free(pl);
+        CHECK_EQ(unlink(newpath), 0);
+        size_t old_len = 0;
+        uint8_t *old_before = read_file_mem(oldpath, &old_len);
+        CHECK(old_before != NULL);
+        reset_decoder_counts();
+        CHECK_EQ(gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
+                 NVMTL_AIR_GATEWAY_OK);
+        expect_text(&res, expected_scalar_text);
+        CHECK_EQ(res.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+        CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
+        CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
+        CHECK_EQ(diag.decoder_id, 0x00010002u);
+        CHECK_EQ(g_decode_calls, 1);
+        nullarc_air_gateway_free(&res);
+        CHECK(file_exists(newpath));
+        CHECK(file_exists(oldpath));
+        size_t old_len_after = 0;
+        uint8_t *old_after = read_file_mem(oldpath, &old_len_after);
+        CHECK(old_after != NULL);
+        if (old_before && old_after)
+            CHECK(old_len == old_len_after && memcmp(old_before, old_after, old_len) == 0);
+        free(old_before);
+        free(old_after);
+        /* Current revision entry is now a warm hit; old entry remains inert. */
+        reset_decoder_counts();
+        CHECK_EQ(gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
+                 NVMTL_AIR_GATEWAY_OK);
+        expect_text(&res, expected_scalar_text);
+        CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT);
+        CHECK_EQ(diag.decoder_id, 0x00010002u);
+        CHECK_EQ(g_decode_calls, 0);
+        nullarc_air_gateway_free(&res);
+        check_cache_clean(cdir, 2);
+    }
+}
+
+static void test_cache_record_validation(const char *root)
 {
     char cdir[PATH_MAX], path[PATH_MAX];
-    case_dir(root, "tamper", cdir, sizeof cdir);
+    case_dir(root, "record_validation", cdir, sizeof cdir);
     fixture_t fx; make_compute_scalar(&fx, "gw_scalar");
     nvmtl_air_gateway_result_t res; nvmtl_air_gateway_diag_t diag;
     CHECK_EQ(gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
@@ -1396,6 +1671,7 @@ static void test_cache_tamper(const char *root)
         {MUT_RESERVED, NVMTL_AIR_GATEWAY_CACHE_REASON_PAYLOAD_FORMAT, "payload reserved"},
         {MUT_TEXT_LEN, NVMTL_AIR_GATEWAY_CACHE_REASON_PAYLOAD_FORMAT, "payload text len"},
         {MUT_DECODER, NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY, "decoder identity"},
+        {MUT_DECODER_OLD, NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY, "old decoder identity"},
         {MUT_STAGE, NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY, "stage identity"},
         {MUT_OPTIONS, NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY, "options identity"},
         {MUT_SRC_SIZE, NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY, "source size identity"},
@@ -1416,7 +1692,7 @@ static void test_cache_tamper(const char *root)
         int rc = gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag);
         g_checks++;
         if (rc != NVMTL_AIR_GATEWAY_OK) {
-            fprintf(stderr, "FAIL tamper %s: rc=%d\n", cases[i].label, rc);
+            fprintf(stderr, "FAIL record mutation %s: rc=%d\n", cases[i].label, rc);
             g_failures++;
         }
         expect_text(&res, expected_scalar_text);
@@ -1898,11 +2174,15 @@ static void check_graphics_parity(const nullarc_air_nir_graphics_result_t *a,
     CHECK_EQ(a->user_sgprs, b->user_sgprs);
     CHECK_EQ(a->num_outputs, b->num_outputs);
     CHECK_EQ(a->arg_abi, b->arg_abi);
+    CHECK_EQ(a->spi_shader_col_format, b->spi_shader_col_format);
+    CHECK_EQ(a->cb_shader_mask, b->cb_shader_mask);
+    CHECK_EQ(a->spi_ps_input_ena, b->spi_ps_input_ena);
+    CHECK_EQ(a->db_shader_control, b->db_shader_control);
 }
 
 static void run_frontend_case(const char *root, const char *label,
                               const fixture_t *fx, uint32_t stage, const char *entry,
-                              int expected_kind, const char *expected_text)
+                              int expected_kind, int expected_rt, const char *expected_text)
 {
     char cdir[PATH_MAX];
     case_dir(root, label, cdir, sizeof cdir);
@@ -1930,6 +2210,17 @@ static void run_frontend_case(const char *root, const char *label,
         CHECK_EQ(g1.user_sgprs, 0u);
         CHECK_EQ(g1.num_outputs, 1u);
         CHECK_EQ(g1.arg_abi, NULLARC_AIR_NIR_LAYOUT_DIRECT);
+        if (expected_rt >= 0) {
+            /* Independent real-frontend assertion: the declared render-target
+             * index reaches the compiled GFX11 color export/mask registers. */
+            const uint32_t want_col = 4u << ((uint32_t)expected_rt * 4u);
+            const uint32_t want_mask = 0xFu << ((uint32_t)expected_rt * 4u);
+            CHECK_EQ(g1.spi_shader_col_format, want_col);
+            CHECK_EQ(g2.spi_shader_col_format, want_col);
+            CHECK_EQ(g1.cb_shader_mask, want_mask);
+            CHECK_EQ(g2.cb_shader_mask, want_mask);
+            CHECK(g1.spi_shader_col_format != 0u);
+        }
         nvmtl_air_nir_graphics_result_free(&g1);
         nvmtl_air_nir_graphics_result_free(&g2);
     } else {
@@ -1944,6 +2235,10 @@ static void run_frontend_case(const char *root, const char *label,
             CHECK_EQ(c1.n_buffers, 0u); CHECK_EQ(c1.n_scalars, 1u);
             CHECK_EQ(c1.user_sgpr_count, 1u);
             CHECK_EQ(c1.scalar_binding[0], 0u); CHECK_EQ(c1.scalar_bytes[0], 4u);
+            CHECK_EQ(c1.arg_slots[0].kind, NULLARC_AIR_NIR_SLOT_SCALAR);
+            CHECK_EQ(c1.arg_slots[0].index, 0u);
+            CHECK_EQ(c1.arg_slots[0].offset, 0u);
+            CHECK_EQ(c1.arg_slots[0].size, 1u);
         } else if (expected_kind == 2) { /* scalar2 */
             CHECK_EQ(c1.n_buffers, 0u); CHECK_EQ(c1.n_scalars, 2u);
             CHECK_EQ(c1.user_sgpr_count, 2u);
@@ -1954,12 +2249,41 @@ static void run_frontend_case(const char *root, const char *label,
             CHECK_EQ(c1.user_sgpr_count, 2u);
             CHECK_EQ(c1.buffer_binding[0], 0u);
             CHECK_EQ(c1.buffer_type_size[0], 4u); CHECK_EQ(c1.buffer_type_align[0], 4u);
-        } else if (expected_kind == 4) { /* buf + scalar */
+            CHECK_EQ(c1.arg_slots[0].kind, NULLARC_AIR_NIR_SLOT_BUFFER);
+            CHECK_EQ(c1.arg_slots[0].index, 0u);
+            CHECK_EQ(c1.arg_slots[0].offset, 0u);
+            CHECK_EQ(c1.arg_slots[0].size, 2u);
+        } else if (expected_kind == 4) { /* buffer then scalar */
             CHECK_EQ(c1.n_buffers, 1u); CHECK_EQ(c1.n_scalars, 1u);
             CHECK_EQ(c1.user_sgpr_count, 3u);
             CHECK_EQ(c1.buffer_binding[0], 0u);
             CHECK_EQ(c1.buffer_type_size[0], 4u); CHECK_EQ(c1.buffer_type_align[0], 4u);
             CHECK_EQ(c1.scalar_binding[0], 1u); CHECK_EQ(c1.scalar_bytes[0], 4u);
+            CHECK_EQ(c1.arg_slots[0].kind, NULLARC_AIR_NIR_SLOT_BUFFER);
+            CHECK_EQ(c1.arg_slots[0].index, 0u);
+            CHECK_EQ(c1.arg_slots[0].offset, 0u);
+            CHECK_EQ(c1.arg_slots[0].size, 2u);
+            CHECK_EQ(c1.arg_slots[1].kind, NULLARC_AIR_NIR_SLOT_SCALAR);
+            CHECK_EQ(c1.arg_slots[1].index, 0u);
+            CHECK_EQ(c1.arg_slots[1].offset, 2u);
+            CHECK_EQ(c1.arg_slots[1].size, 1u);
+        } else if (expected_kind == 5) { /* scalar then buffer */
+            CHECK_EQ(c1.n_buffers, 1u); CHECK_EQ(c1.n_scalars, 1u);
+            CHECK_EQ(c1.user_sgpr_count, 3u);
+            CHECK_EQ(c1.buffer_binding[0], 0u);
+            CHECK_EQ(c1.buffer_type_size[0], 4u); CHECK_EQ(c1.buffer_type_align[0], 4u);
+            CHECK_EQ(c1.scalar_binding[0], 0u); CHECK_EQ(c1.scalar_bytes[0], 4u);
+            /* Metadata order drives arg_slots sequence, while the direct
+             * USER_DATA layout still places buffers first (offset 0..1) and
+             * scalars after (offset 2). */
+            CHECK_EQ(c1.arg_slots[0].kind, NULLARC_AIR_NIR_SLOT_SCALAR);
+            CHECK_EQ(c1.arg_slots[0].index, 0u);
+            CHECK_EQ(c1.arg_slots[0].offset, 2u);
+            CHECK_EQ(c1.arg_slots[0].size, 1u);
+            CHECK_EQ(c1.arg_slots[1].kind, NULLARC_AIR_NIR_SLOT_BUFFER);
+            CHECK_EQ(c1.arg_slots[1].index, 0u);
+            CHECK_EQ(c1.arg_slots[1].offset, 0u);
+            CHECK_EQ(c1.arg_slots[1].size, 2u);
         }
         nvmtl_air_nir_compiled_free(&c1);
         nvmtl_air_nir_compiled_free(&c2);
@@ -1982,23 +2306,26 @@ static void test_frontend_compile(const char *root, const char *dylib_path)
     fixture_t f;
     make_compute_scalar(&f, "gw_scalar");
     run_frontend_case(froot, "fe_scalar", &f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
-                      "gw_scalar", 1, expected_scalar_text);
+                      "gw_scalar", 1, -1, expected_scalar_text);
     make_compute_scalar2(&f, "gw_scalar2");
     run_frontend_case(froot, "fe_scalar2", &f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
-                      "gw_scalar2", 2, NULL);
+                      "gw_scalar2", 2, -1, NULL);
     make_compute_buf(&f, "gw_buf1", 0);
     run_frontend_case(froot, "fe_buf1", &f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
-                      "gw_buf1", 3, NULL);
+                      "gw_buf1", 3, -1, NULL);
     make_compute_buf(&f, "gw_buf_scalar", 1);
     run_frontend_case(froot, "fe_buf_scalar", &f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
-                      "gw_buf_scalar", 4, NULL);
+                      "gw_buf_scalar", 4, -1, NULL);
+    make_compute_scalar_then_buf(&f, "gw_scalar_buf");
+    run_frontend_case(froot, "fe_scalar_buf", &f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
+                      "gw_scalar_buf", 5, -1, NULL);
     make_compute_scalar_ex(&f, "gw_internal", NVMTL_AIR_SEM_LINK_INTERNAL,
                            "air64_v28-apple-macosx26.7.0");
     run_frontend_case(froot, "fe_internal", &f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
-                      "gw_internal", 1, NULL);
+                      "gw_internal", 1, -1, NULL);
     make_fragment0(&f, "gw_fragment0");
     run_frontend_case(froot, "fe_fragment0", &f, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
-                      "gw_fragment0", 0, expected_fragment0_text);
+                      "gw_fragment0", 0, 0, expected_fragment0_text);
     nvmtl_air_nir_loader_reset();
 }
 
@@ -2013,7 +2340,8 @@ int main(int argc, char **argv)
     test_api_edges();
     test_supported_and_guard(root);
     test_cache_cold_warm(root);
-    test_cache_tamper(root);
+    test_decoder_revision_isolation(root);
+    test_cache_record_validation(root);
     test_cache_swaps_and_legacy(root);
     test_concurrent_writers(root);
     test_unwritable_cache(root);

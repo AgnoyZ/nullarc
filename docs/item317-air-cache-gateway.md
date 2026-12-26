@@ -50,13 +50,24 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
 - **Metadata:** one reachable metadata graph of the demonstrated shapes only:
   - compute scalar descriptor (5 operands): i32 index, `air.arg_type_name`/`uint`, `air.arg_name`/safe name;
   - compute buffer descriptor (16 operands): i32 index, `air.buffer`, `air.location_index` (contiguous buffer
-    ordinal, count 1), `air.read`, `air.address_space` 1, `air.arg_type_size`, `air.arg_type_align_size`
-    (positive, align divides size), `air.arg_type_name`/`uint`, `air.arg_name`/safe name;
-  - empty fragment inputs and exactly one `air.render_target` (0..7) `air.arg_type_name`/`float4` output leaf;
+    ordinal, count 1), `air.read`, `air.address_space` 1, **exact `air.arg_type_size` 4 and
+    `air.arg_type_align_size` 4**, `air.arg_type_name`/`uint`, `air.arg_name`/safe name. Only the demonstrated
+    `uint` 4/4 size/alignment is admitted; 8/8, 4/2, 4/8 and other values fail closed with `METADATA` until
+    independently proven through the real frontend;
+  - empty fragment inputs and exactly one `air.render_target` **0** `air.arg_type_name`/`float4` output leaf.
+    Nonzero render targets (RT1..7), multiple outputs, other output keys (`air.depth`, etc.) and non-`float4`
+    output types fail closed with `METADATA`. Independent real Mesa release/debug probing showed the existing
+    GFX11 graphics layout sanity gate rejects a single nonzero render target (`PS SPI_SHADER_COL_FORMAT is
+    zero`), so only the demonstrated RT0 is lossless and admitted;
   - empty compute outputs; all metadata records must be reachable from the entry node.
   Unsupported keys/kinds (texture/sampler/sysval keys, depth output, extra unreachable metadata, etc.) fail
   closed with reason `METADATA`. Module triple/datalayout strings must be printable ASCII without quotes,
   backslashes or control characters.
+- **Mixed scalar/buffer binding positions:** both demonstrated orderings are accepted and checked through the
+  real compute frontend: buffer-then-scalar (arg slots buffer offset 0 size 2, scalar offset 2 size 1;
+  buffer binding 0, scalar binding 1) and scalar-then-buffer (metadata order scalar then buffer while direct
+  USER_DATA still places buffer at offset 0 size 2 and scalar at offset 2 size 1; scalar binding 0, buffer
+  binding 0).
 - The emitted text is still produced by the existing canonical text emitter; the gateway additionally validates
   the canonical text shape before returning or caching it.
 
@@ -67,8 +78,11 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
   written or removed by the gateway. The shared `NVMTL_CACHE_CONTRACT_VERSION` stays `a1` and
   `NVMTL_CACHE_KIND_AIR_TEXT` stays 3.
 - **Key identity (SHA-256):** domain `nullarc-air-cache-gateway-key-v1`, gateway ABI version, decoder identity
-  (`decoder contract version << 16 | gateway decoder revision`, currently `0x00010001`), options, stage, entry
-  name, exact source length and source-bytes SHA-256.
+  (`decoder contract version << 16 | gateway decoder revision`), options, stage, entry name, exact source
+  length and source-bytes SHA-256. The decoder revision is **2** (`0x00010002`): revision 1 accepted wider
+  buffer size/alignment metadata, so revision-2 narrowing invalidates those entries by key and payload decoder
+  id. Revision-1 gateway files become unreachable stale entries and are left untouched; no legacy cache
+  namespace or contract is changed.
 - **Record:** existing NVC1 header/checksum with gateway-private `NVMTL_AIR_GATEWAY_RECORD_KIND` (`0x4757`,
   not kind 1..9), payload magic `"AGW1"`, payload version 1, fixed 168-byte header carrying ABI/decoder/stage/
   options/source length/source SHA-256/text length/text SHA-256/NUL-padded entry, followed by canonical text.
@@ -78,7 +92,14 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
   identity field, text SHA-256, and cached-text structural format (single canonical `define`, `entry:`,
   `ret void`, stage named metadata, node lines) before returning a warm result. Corrupt, truncated, oversized,
   stale, foreign, wrong-kind or identity-mismatched records are rejected with a reason, discarded best-effort,
-  and regenerated from the source bytes; they cannot change the output.
+  and regenerated from the source bytes, so accidental corruption or stale/foreign swaps do not change the
+  returned text.
+- **Trusted local cache boundary:** the record checksum, text digest and structural checks are integrity
+  checks, not authentication. A local writer who can write the cache root and compute a matching request key,
+  NVC1 checksum, payload identity, text digest and canonical-looking text can change a warm result; the
+  gateway protects against corruption, torn/truncated/oversized files, foreign/stale records and malformed
+  cached text, not an adversarial local cache-poisoning boundary. The cache root is treated as a trusted local
+  directory. Valid warm records are still returned without invoking the decoder.
 - **Cold/warm:** a valid warm record returns the cached text without invoking the decoder (proven with a
   counting decoder wrapper); a cold decode writes atomically via the established same-directory temp-file +
   rename writer. Store failures (unwritable/missing cache root or namespace) are non-fatal and still return the
@@ -98,11 +119,14 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
   * cold then warm hits, exact text/identity parity, warm-hit decoder bypass and injected decoder-failure
     no-fallback behavior;
   * corruption (payload magic/version/ABI/reserved/length/decoder/stage/options/source size/source SHA/entry/
-    text SHA/text bytes/non-canonical text, record truncation/oversize/append/checksum/magic/wrong kind);
+    text SHA/text bytes/non-canonical text, record truncation/oversize/append/checksum/magic/wrong kind) and
+    revision-1 (old decoder id/key) stale-entry isolation;
   * stale/foreign valid-record swaps across source/entry/stage and legacy isolation;
   * wrong stage/name, unsafe decoded/caller names, i24/i128-width guard, dropped return operands, unsupported
-    metadata (texture/depth/unreachable), unsupported stage, malformed/truncated/oversize containers/decoder
-    inputs;
+    buffer size/alignment (8/8, 4/2, 4/8), unsupported fragment outputs (depth, uint type, multiple outputs,
+    nonzero RT1/RT7), unsupported stage, malformed/truncated/oversize containers/decoder inputs; every guard
+    refusal asserts no output and no cache namespace/record;
+  * mixed scalar/buffer binding positions in both buffer-then-scalar and scalar-then-buffer orders;
   * concurrent writers (forked processes writing the same key atomically), unwritable/missing/file cache roots
     and unwritable namespace store failure without temp leftovers;
   * pure-C metadata consumers (`nvmtl_air_nir_cache_entry_name`, graphics bindings parser) on gateway output;
@@ -117,26 +141,32 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
 
 ## 4. Measured results (this change, CPU-only)
 
-- `nice -n 15 make -j2 test-item317-air-cache-gateway` (no Mesa): **PASS**; 784 checks passed, frontend
+- `nice -n 15 make -j2 test-item317-air-cache-gateway` (no Mesa): **PASS**; 895 checks passed, frontend
   compile skipped cleanly (`SKIP frontend`). `build-item317-air-cache-gateway` built the standalone dylib
   (57,120 bytes); `otool -L` showed only `@rpath/libnullarc_air_gateway.dylib` + `/usr/lib/libSystem.B.dylib`;
   `nm -gU` exported exactly the 9 gateway ABI symbols; `nm -u` showed 31 system imports with no forbidden
   loader/subprocess/LLVM/Vulkan/RADV/IOKit symbol; the separate C link consumer passed.
 - `MESA_DIR=<mesa-min checkout> MESA_BUILD=<release build> nice -n 15 python3 -B
-  tests/test_item317_air_cache_gateway.py`: **PASS**; 976 checks passed; real CPU frontend compiled all
-  supported cold/warm gateway outputs (scalar, scalar2, buffer, buffer+scalar, internal, fragment0) with
-  identical ISA/layout parity.
+  tests/test_item317_air_cache_gateway.py`: **PASS**; 1157 checks passed; real CPU frontend compiled all
+  supported cold/warm gateway outputs (scalar, scalar2, buffer, buffer+scalar, scalar+buffer, internal,
+  fragment0) with identical ISA/layout parity, including independent assertions on compiled arg-slot
+  offsets/bindings for both mixed scalar/buffer orders and RT0 registers (`spi_shader_col_format == 4`,
+  `cb_shader_mask == 0xF`).
 - `MESA_DIR=<mesa-min checkout> MESA_BUILD=<debug build> nice -n 15 python3 -B
-  tests/test_item317_air_cache_gateway.py`: **PASS**; 976 checks passed; same cold/warm parity under the
-  debug Mesa build.
+  tests/test_item317_air_cache_gateway.py`: **PASS**; 1157 checks passed; same cold/warm parity and assertions
+  under the debug Mesa build.
+- Independent nonzero-RT probe with both real Mesa builds: a single `air.render_target` RT1..7 fragment is
+  rejected by the existing GFX11 layout sanity gate with `PS SPI_SHADER_COL_FORMAT is zero`; therefore the
+  gateway restricts fragment output to the demonstrated RT0 and tests RT1/RT7 as fail-closed cold refusals with
+  no cache record.
 - Focused Item 302 dependency audit suite: **PASS** (self-test, source audit 0 violations including clean
   gateway core files, contract test). Focused Item 303 suites: **PASS** (bitstream 106 checks, semantic
   177 checks, both audits clean with the narrow gateway consumer allowlist). Focused Item 312: **PASS**
-  (139 metadata checks without Mesa; 331 checks with the release Mesa frontend).
+  (331 checks with the release Mesa frontend; metadata-only run 139 checks).
 - Privacy audit: **PASS** (`--diff origin/main` 13 files/0 violations; full tracked repo 2130 files/0
   violations, including all new gateway/test/doc files).
 - Fresh unfiltered offline CI JSON (`--jobs 1`, no Mesa): **PASS** — 98/98 suites passed, 0 failed,
-  0 timed out, 0 skipped, duration 1438.142 s; `item317-air-cache-gateway` PASS in 9.97 s.
+  0 timed out, 0 skipped, duration 1062.477 s; `item317-air-cache-gateway` PASS in 10.024 s.
 
 ## 5. Skips and remaining gaps
 
@@ -147,5 +177,14 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
   flow remain unsupported and fail closed. No genuine AIR fixtures or hardware/GPU/runtime claims are made.
 - Frontend compile was measured only when an external Mesa tree is provided; the repository contains no Mesa
   headers/libraries and the runner performs a clean SKIP without `MESA_DIR`/`MESA_BUILD`.
-- Item 316 (pending real AIR decode) is not used or assumed; the gateway consumes only the merged Item 303
-  decoder.
+- Nonzero fragment render targets (RT1..7), multiple outputs and buffer sizes/alignments other than the
+  demonstrated `uint` 4/4 remain unsupported because real release/debug Mesa probing rejected them or they lack
+  independent proof; they fail closed rather than being silently accepted.
+- The cache is a trusted local boundary, not an authenticated anti-tamper store: a writer with access to the
+  cache root can forge a fully matching record. Checksum/text/structural/identity validation detects accidental
+  corruption and stale/foreign records while preserving the decoder bypass for valid warm records.
+- Item 316 (pending real AIR decode) is not used, assumed, or accessed; the gateway consumes only the merged
+  Item 303 decoder. Item 303 consumer allowlist updates remain narrow (`nvmtl_air_gateway.{c,h}` added next to
+  the decoder files), and Makefile/CI additions are self-contained (append-only target/suite entries plus a
+  separate `check-wave18c` prerequisite line) so an independent Item 316 change does not depend on or share
+  their placement.
