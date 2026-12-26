@@ -47,6 +47,8 @@ NEW_FILES = PROD_FILES + (TEST_C, RUNNER, DOC)
 STAGE3B_ADAPTER_FILES = (
     "nvmtl_g2_runtime_adapter.h",
     "nvmtl_g2_runtime_adapter.c",
+    "nvmtl_g2_shape_fb_map.h",
+    "nvmtl_g2_shape_fb_map.c",
 )
 
 ALLOWED_INCLUDES = {

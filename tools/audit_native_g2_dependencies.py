@@ -63,6 +63,9 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     # producer structs only; no Vulkan/LLVM/translator/IOKit/loader calls.
     ("src/nmplugin/nvmtl_g2_runtime_adapter.c", True),
     ("src/nmplugin/nvmtl_g2_runtime_adapter.h", True),
+    # Item 309 follow-up pure-C shape reject -> legacy NVMTL_G2_FB_* mapper.
+    ("src/nmplugin/nvmtl_g2_shape_fb_map.c", True),
+    ("src/nmplugin/nvmtl_g2_shape_fb_map.h", True),
 )
 
 # Known allowed dependencies of the current default path. Each anchor must exist.

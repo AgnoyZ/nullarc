@@ -48,13 +48,19 @@ ADAPTER_FILES = (
     "src/nmplugin/nvmtl_g2_runtime_adapter.h",
     "src/nmplugin/nvmtl_g2_runtime_adapter.c",
 )
-PROD_FILES = STAGE3A_FILES + ADAPTER_FILES
+FB_MAP_FILES = (
+    "src/nmplugin/nvmtl_g2_shape_fb_map.h",
+    "src/nmplugin/nvmtl_g2_shape_fb_map.c",
+)
+PROD_FILES = STAGE3A_FILES + ADAPTER_FILES + FB_MAP_FILES
 
 TEST_ADAPTER = "tests/test_item309_g2_runtime_adapter.c"
 TEST_DIFF = "tests/test_item309_g2_differential.c"
 TEST_RTDIFF = "tests/test_item309_g2_runtime_differential.c"
+TEST_FB = "tests/test_item309_g2_fb_map.c"
 RUNNER = "tests/run_item309_g2_stage3b.sh"
 DOC = "docs/item309-g2-stage3b-runtime-adapter.md"
+DOC_FB = "docs/item309-g2-shape-fb-map.md"
 
 ALLOWED_INCLUDES = {
     "nvmtl_g2_pipeline_shape.h": {"<stddef.h>", "<stdint.h>"},
@@ -75,6 +81,13 @@ ALLOWED_INCLUDES = {
     },
     "nvmtl_g2_runtime_adapter.c": {
         '"nvmtl_g2_runtime_adapter.h"', "<stdarg.h>", "<stdio.h>", "<string.h>",
+    },
+    "nvmtl_g2_shape_fb_map.h": {
+        "<stddef.h>", "<stdint.h>",
+        '"nvmtl_g2_pipeline_shape.h"', '"nvmtl_native_render_g2_runtime.h"',
+    },
+    "nvmtl_g2_shape_fb_map.c": {
+        '"nvmtl_g2_shape_fb_map.h"', "<stdarg.h>", "<stdio.h>", "<string.h>",
     },
 }
 
@@ -125,6 +138,15 @@ ADAPTER_EXPECTED_DEFINED = {
     "_nvmtl_g2_committed_shape_init",
     "_nvmtl_g2_runtime_adapter_build_and_commit",
     "_nvmtl_g2_runtime_adapter_normalize",
+}
+FB_MAP_ALLOWED_UNDEFINED = {
+    "___stack_chk_fail", "___stack_chk_guard", "_memcpy", "_memset",
+    "_memmove", "_strlen", "_strcmp", "_memcmp", "_snprintf", "_vsnprintf",
+}
+FB_MAP_EXPECTED_DEFINED = {
+    "_nvmtl_g2_shape_fb_map_status_name",
+    "_nvmtl_g2_shape_fb_known_reject_mask",
+    "_nvmtl_g2_shape_reject_to_fb",
 }
 FORBIDDEN_DEFINED = {
     "_nvmtl_g2_backend_submit_shape", "nvmtl_g2_backend_submit_shape",
@@ -283,10 +305,13 @@ def audit_sources(failures: list[str]) -> None:
     # New adapter must stay isolated from the 303 decoder, 308 buffer lifetime,
     # and 305 probe files (only include its declared narrow set).
     adapter_text = read("src/nmplugin/nvmtl_g2_runtime_adapter.c") + read("src/nmplugin/nvmtl_g2_runtime_adapter.h")
+    map_text = read("src/nmplugin/nvmtl_g2_shape_fb_map.c") + read("src/nmplugin/nvmtl_g2_shape_fb_map.h")
     for isolated in ("nvmtl_air_decode", "NVMTLObjects.h", "NVMTLDevice_contract.m",
                      "metal_realapp_scenekit_probe.m", "nvmtl_g2_standalone_gate"):
         if isolated in adapter_text:
             failures.append(f"adapter must stay isolated from {isolated!r}")
+        if isolated in map_text:
+            failures.append(f"shape->FB map must stay isolated from {isolated!r}")
 
     # Existing runtime/AIR/gate files must remain unwired from stage 3A/3B contracts.
     allowed_consumers = {pathlib.Path(p).name for p in PROD_FILES}
@@ -299,6 +324,8 @@ def audit_sources(failures: list[str]) -> None:
             "nvmtl_g2_backend_build_and_commit", "nvmtl_g2_metal_pipeline_desc",
             "nvmtl_g2_air_metadata", "nvmtl_g2_runtime_adapter",
             "nvmtl_g2_commit_shape_copy", "nvmtl_g2_backend_ops_init_store",
+            "nvmtl_g2_shape_fb_map", "nvmtl_g2_shape_reject_to_fb",
+            "nvmtl_g2_shape_fb_known_reject_mask", "NVMTL_G2_SHAPE_FB_CTX_",
             "NVMTL_G2_PIPELINE_SHAPE_ABI_VERSION", "NVMTL_G2_BACKEND_OPS_ABI_VERSION",
         ):
             if tok in text:
@@ -344,14 +371,18 @@ def audit_sources(failures: list[str]) -> None:
         failures.append("offline CI catalog missing item309-g2-stage3b suite")
     audit_tool = read("tools/audit_native_g2_dependencies.py")
     for tok in ("src/nmplugin/nvmtl_g2_runtime_adapter.c",
-                "src/nmplugin/nvmtl_g2_runtime_adapter.h"):
+                "src/nmplugin/nvmtl_g2_runtime_adapter.h",
+                "src/nmplugin/nvmtl_g2_shape_fb_map.c",
+                "src/nmplugin/nvmtl_g2_shape_fb_map.h"):
         if tok not in audit_tool:
-            failures.append(f"dependency audit tool missing adapter source {tok!r}")
+            failures.append(f"dependency audit tool missing source {tok!r}")
     for rel, lic in ((TEST_ADAPTER, "SPDX-License-Identifier: MIT"),
                      (TEST_DIFF, "SPDX-License-Identifier: MIT"),
                      (TEST_RTDIFF, "SPDX-License-Identifier: MIT"),
+                     (TEST_FB, "SPDX-License-Identifier: MIT"),
                      (RUNNER, "SPDX-License-Identifier: MIT"),
-                     (DOC, "Item 309")):
+                     (DOC, "Item 309"),
+                     (DOC_FB, "Item 309")):
         path = ROOT / rel
         if not path.is_file():
             failures.append(f"missing item file: {rel}")
@@ -373,6 +404,22 @@ def audit_sources(failures: list[str]) -> None:
         for forbidden in ("runtime independence achieved", "GPU-verified", "hardware-verified"):
             if forbidden in doc:
                 failures.append(f"{DOC} must not claim: {forbidden!r}")
+
+    if (ROOT / DOC_FB).is_file():
+        docfb = read(DOC_FB)
+        for tok in (
+            "Item 309", "shape.reject_mask", "NVMTL_G2_FB_", "0x400", "0x800",
+            "NVMTL_G2_SHAPE_REJECT_MSAA_UNSUPPORTED", "NVMTL_G2_SHAPE_REJECT_RESOLVE",
+            "sample_count", "color_resolve_mask", "missing context",
+            "unknown", "fail closed", "unwired", "default-OFF",
+            "differential", "Files changed", "Verification", "Gaps",
+        ):
+            if tok not in docfb:
+                failures.append(f"{DOC_FB} missing required token: {tok!r}")
+        for forbidden in ("runtime independence achieved", "GPU-verified",
+                          "hardware-verified", "draw activation enabled"):
+            if forbidden in docfb:
+                failures.append(f"{DOC_FB} must not claim: {forbidden!r}")
 
 
 def audit_adapter_symbols(compiler: str, tmp: pathlib.Path, failures: list[str]) -> None:
@@ -418,6 +465,46 @@ def audit_adapter_symbols(compiler: str, tmp: pathlib.Path, failures: list[str])
                     failures.append(f"adapter object forbidden dependency {line.strip()!r}")
 
 
+def audit_fb_map_symbols(compiler: str, tmp: pathlib.Path, failures: list[str]) -> None:
+    obj = tmp / "nvmtl_g2_shape_fb_map.o"
+    r = run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+             "-Isrc/nmplugin", "-c", "src/nmplugin/nvmtl_g2_shape_fb_map.c",
+             "-o", str(obj)])
+    if r.returncode != 0:
+        failures.append(f"shape->FB map object compile failed: {r.stderr.strip()}")
+        return
+    r = run(["nm", "-u", str(obj)])
+    if r.returncode != 0:
+        failures.append(f"nm -u failed for shape->FB map: {r.stderr.strip()}")
+        return
+    undef = {tok for line in r.stdout.splitlines() for tok in line.split() if tok.startswith("_")}
+    if not undef:
+        failures.append("shape->FB map object nm -u returned no symbols")
+    for sym in sorted(undef):
+        if FORBIDDEN_SYMBOL_RE.search(sym):
+            failures.append(f"shape->FB map object forbidden undefined symbol {sym}")
+        if sym not in FB_MAP_ALLOWED_UNDEFINED:
+            failures.append(f"shape->FB map object unexpected undefined symbol {sym}")
+    r = run(["nm", "-g", str(obj)])
+    if r.returncode != 0:
+        failures.append(f"nm -g failed for shape->FB map: {r.stderr.strip()}")
+    else:
+        defined = {tok for line in r.stdout.splitlines() for tok in line.split()
+                   if tok.startswith("_") and not line.strip().startswith("U ")}
+        missing = FB_MAP_EXPECTED_DEFINED - defined
+        if missing:
+            failures.append(f"shape->FB map missing expected defined symbols: {sorted(missing)}")
+        extra = defined - FB_MAP_EXPECTED_DEFINED
+        if extra:
+            failures.append(f"shape->FB map unexpected global symbols: {sorted(extra)}")
+    r = run(["otool", "-L", str(obj)])
+    if r.returncode == 0:
+        for line in r.stdout.splitlines()[1:]:
+            for sub in FORBIDDEN_DEP_SUBSTRINGS:
+                if sub in line:
+                    failures.append(f"shape->FB map object forbidden dependency {line.strip()!r}")
+
+
 def check_binary_deps(binary: pathlib.Path, failures: list[str], label: str) -> None:
     r = run(["otool", "-L", str(binary)])
     if r.returncode != 0:
@@ -443,6 +530,7 @@ def compile_and_run(compiler: str, tmp: pathlib.Path, failures: list[str]) -> li
     ]
     stage3a = ["src/nmplugin/nvmtl_g2_pipeline_shape.c", "src/nmplugin/nvmtl_g2_backend_ops.c"]
     adapter = ["src/nmplugin/nvmtl_g2_runtime_adapter.c"]
+    fbmap = ["src/nmplugin/nvmtl_g2_shape_fb_map.c"]
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/tmp",
            "ASAN_OPTIONS": "detect_leaks=0"}
 
@@ -453,8 +541,11 @@ def compile_and_run(compiler: str, tmp: pathlib.Path, failures: list[str]) -> li
          [TEST_DIFF] + stage3a + adapter + list(DIFF_SOURCES), ["-lm"],
          r"Item309 stage 3B differential: (\d+) checks, 0 failures", 250),
         ("runtime-differential", tmp / "test_item309_rtdiff",
-         [TEST_RTDIFF] + stage3a + adapter + list(RUNTIME_DIFF_SOURCES), ["-lm"],
+         [TEST_RTDIFF] + stage3a + adapter + fbmap + list(RUNTIME_DIFF_SOURCES), ["-lm"],
          r"Item309 stage 3B runtime differential: (\d+) checks, 0 failures", 120),
+        ("shape-fb-map", tmp / "test_item309_fb_map",
+         [TEST_FB] + fbmap, [],
+         r"Item309 G2 shape->FB map: (\d+) checks, 0 failures", 1000),
     )
     for label, binary, sources, extra, pattern, min_checks in cases:
         cmd = base + sources + extra + ["-o", str(binary)]
@@ -505,7 +596,7 @@ def main() -> int:
         print("FAIL: no clang/cc compiler found", file=sys.stderr)
         return 1
 
-    for rel in PROD_FILES + (TEST_ADAPTER, TEST_DIFF, TEST_RTDIFF, RUNNER, DOC):
+    for rel in PROD_FILES + (TEST_ADAPTER, TEST_DIFF, TEST_RTDIFF, TEST_FB, RUNNER, DOC, DOC_FB):
         if not (ROOT / rel).is_file():
             failures.append(f"missing file: {rel}")
     if not failures:
@@ -515,6 +606,7 @@ def main() -> int:
     summaries: list[str] = []
     try:
         audit_adapter_symbols(compiler, tmp, failures)
+        audit_fb_map_symbols(compiler, tmp, failures)
         summaries = compile_and_run(compiler, tmp, failures)
     finally:
         if args.keep_temp:
