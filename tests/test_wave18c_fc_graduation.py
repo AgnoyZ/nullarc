@@ -20,10 +20,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from nullarc_test_build import ensure_air_nir_loader_bin
 SRC = ROOT / "src" / "nmplugin"
 FIXTURES = ROOT / "tests" / "fixtures" / "stage3_air_nir"
 LEGACY_FIXTURES = ROOT / "tests" / "fixtures" / "stage3_air"
@@ -148,23 +151,7 @@ def available_dylib() -> Path | None:
 
 
 def ensure_loader_bin() -> Path:
-    sources = [LOADER_TEST_C, LOADER_C, LOADER_H, SRC / "nvmtl_air_nir_abi.h",
-               SRC / "nvmtl_pm4_compute.c", SRC / "nvmtl_native_compute.c",
-               GFX_LAYOUT_H, GFX_LAYOUT_C, BARYC_H]
-    if LOADER_BIN.is_file():
-        bm = LOADER_BIN.stat().st_mtime
-        if all(not p.exists() or p.stat().st_mtime <= bm for p in sources):
-            return LOADER_BIN
-    LOADER_BIN.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-           "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Isrc/nmplugin",
-           str(LOADER_TEST_C), str(LOADER_C), str(SRC / "nvmtl_pm4_compute.c"),
-           str(SRC / "nvmtl_native_compute.c"), "-o", str(LOADER_BIN)]
-    r = subprocess.run(nice_argv(cmd), cwd=str(ROOT), capture_output=True, text=True, timeout=900,
-                       env=clean_env())
-    if r.returncode != 0:
-        raise AssertionError(f"compile test_air_nir_loader failed:\n{r.stdout}\n{r.stderr}")
-    return LOADER_BIN
+    return ensure_air_nir_loader_bin(ROOT, env=clean_env(), timeout=900, nice=True)
 
 
 def run_loader(args, env_extra=None):
