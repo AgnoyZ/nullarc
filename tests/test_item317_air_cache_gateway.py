@@ -219,15 +219,22 @@ def audit_sources(failures: list[str]) -> None:
             continue
         if p.name == "nvmtl_air_gateway.c" or p.name == "nvmtl_air_gateway.h":
             continue
-        if p.name in ("nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h"):
+        if p.name in ("nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h",
+                      "nvmtl_air_strict_compile.c", "nvmtl_air_strict_compile.h"):
             if "nvmtl_air_decode" in text:
-                failures.append(f"strict loader must not call the decoder directly: {p.name}")
+                failures.append(f"strict loader/compile must not call the decoder directly: {p.name}")
             continue
         if p.name == "NVMTLLibraryLoad.m":
             if "nvmtl_air_decode_semantic" in text or "nvmtl_air_decode_to_text" in text:
                 failures.append("NVMTLLibraryLoad.m must not call the semantic decoder directly")
             if "nvmtl_air_gateway" in text or "nullarc_air_gateway" in text:
                 failures.append("NVMTLLibraryLoad.m must call the strict loader wrapper, not the gateway directly")
+            continue
+        if p.name == "NVMTLGL.m":
+            if "nvmtl_gl_ready" not in text or "if (nvmtl_air_strict_enabled())" not in text:
+                failures.append("NVMTLGL.m must disable its indirect libLLVM GL lowering in strict mode")
+            if "nvmtl_air_decode_semantic" in text or "nvmtl_air_decode_to_text" in text:
+                failures.append("NVMTLGL.m must not call the semantic decoder directly")
             continue
         if any(tok in text for tok in gateway_tokens):
             failures.append(f"gateway must stay behind the scoped loader; production file references it: {p.name}")
@@ -238,8 +245,9 @@ def audit_sources(failures: list[str]) -> None:
 
     if '"-DNVMTL_AIR_STRICT"' in build_sh or "nvmtl_air_gateway" not in build_sh:
         failures.append("build.sh must compile/link the gateway and strict loader sources")
-    for tok in ("nvmtl_air_gateway", "nvmtl_air_loader_strict",
-                '"$OUT/nvmtl_air_gateway.o"', '"$OUT/nvmtl_air_loader_strict.o"'):
+    for tok in ("nvmtl_air_gateway", "nvmtl_air_loader_strict", "nvmtl_air_strict_compile",
+                '"$OUT/nvmtl_air_gateway.o"', '"$OUT/nvmtl_air_loader_strict.o"',
+                '"$OUT/nvmtl_air_strict_compile.o"'):
         if tok not in build_sh:
             failures.append(f"build.sh missing Item 318 build token: {tok!r}")
 
@@ -252,9 +260,15 @@ def audit_sources(failures: list[str]) -> None:
         "nvmtl_air_strict_air_to_text_expected(",
         "nvmtl_air_strict_result_free(",
         "nvmtl_air_strict_stage_from_name(",
-        "strictLL",
-        "effectiveLL.UTF8String",
+        '#include "nvmtl_air_strict_compile.h"',
+        "nvmtl_air_strict_compile_expected(",
+        "nvmtl_air_strict_compile_serialize(",
+        "nvmtl_air_strict_compile_result_free(",
+        "strict AIR: function constant specialization is not supported",
+        "legacy translator dlopen refused",
         "if (!nvmtl_air_strict_enabled() && !nvmtl_xlate_ready()) return nil;",
+        "if (nvmtl_air_strict_enabled()) {\n        static _Atomic int said;",
+        "if (nvmtl_air_strict_enabled()) return NO;",
         "if (nvmtl_air_strict_enabled()) {\n        NSMutableArray *rec = [NSMutableArray new]",
     ):
         if tok not in library_load:
@@ -268,12 +282,27 @@ def audit_sources(failures: list[str]) -> None:
             legacy_cache_pos > strict_pos and llvm_pos > strict_pos and airopt_pos > strict_pos):
         failures.append("NVMTLLibraryLoad.m strict branch must run before legacy cache/LLVM/air-opt edges")
     compile_pos = library_load.find("NSData *nvmtl_compile_library_entry(")
-    compile_strict = library_load.find("nvmtl_air_strict_air_to_text_expected(", compile_pos)
-    compile_xlate = library_load.find("xlate(effectiveLL.UTF8String", compile_pos)
+    compile_strict = library_load.find("nvmtl_air_strict_compile_expected(", compile_pos)
+    compile_xlate = library_load.find("xlate(ll.UTF8String", compile_pos)
     compile_ready = library_load.find("nvmtl_xlate_ready()", compile_pos)
     if not (compile_pos >= 0 and compile_strict > compile_pos and
             compile_xlate > compile_strict and compile_ready > compile_strict):
-        failures.append("compile entry must call the strict gateway before xlate_ready/translation")
+        failures.append("compile entry must call the strict compile adapter before xlate_ready/translation")
+    xlate_fn = library_load.find("static int nvmtl_xlate_ready(void) {")
+    xlate_guard = library_load.find("if (nvmtl_air_strict_enabled())", xlate_fn)
+    xlate_dlopen = library_load.find("dlopen(xpath", xlate_fn)
+    if not (xlate_fn >= 0 and xlate_guard > xlate_fn and xlate_dlopen > xlate_guard):
+        failures.append("nvmtl_xlate_ready must refuse legacy translator dlopen in strict mode")
+    airopt_fn = library_load.find("static BOOL nvmtl_run_air_opt(")
+    airopt_guard = library_load.find("if (nvmtl_air_strict_enabled()) return NO;", airopt_fn)
+    airopt_spawn = library_load.find("posix_spawn(&child", airopt_fn)
+    if not (airopt_fn >= 0 and airopt_guard > airopt_fn and airopt_spawn > airopt_guard):
+        failures.append("nvmtl_run_air_opt must refuse air-opt spawn in strict mode")
+    llvm_fn = library_load.find("static BOOL nvmtl_bitcode_reader_ready(void) {")
+    llvm_guard = library_load.find("if (nvmtl_air_strict_enabled()) return NO;", llvm_fn)
+    llvm_dlopen = library_load.find("dlopen(path.fileSystemRepresentation", llvm_fn)
+    if not (llvm_fn >= 0 and llvm_guard > llvm_fn and llvm_dlopen > llvm_guard):
+        failures.append("nvmtl_bitcode_reader_ready must refuse libLLVM dlopen in strict mode")
     if "nvmtl_native_optin_apply" in library_load and "NVMTL_AIR_STRICT" in library_load.split("static const struct { const char *key; const char *val; int use_progname; } defaults[] = {", 1)[1].split("};", 1)[0]:
         failures.append("NVMTL_AIR_STRICT must not be auto-enabled by the native opt-in defaults table")
 
@@ -303,7 +332,8 @@ def audit_sources(failures: list[str]) -> None:
 
     # Gateway/decoder/strict loader included in the dependency audit core set.
     for rel in ("src/nmplugin/nvmtl_air_gateway.c", "src/nmplugin/nvmtl_air_gateway.h",
-                "src/nmplugin/nvmtl_air_loader_strict.c", "src/nmplugin/nvmtl_air_loader_strict.h"):
+                "src/nmplugin/nvmtl_air_loader_strict.c", "src/nmplugin/nvmtl_air_loader_strict.h",
+                "src/nmplugin/nvmtl_air_strict_compile.c", "src/nmplugin/nvmtl_air_strict_compile.h"):
         if f'"{rel}"' not in audit_tool:
             failures.append(f"dependency audit missing core file {rel}")
 

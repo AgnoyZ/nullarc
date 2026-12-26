@@ -446,6 +446,24 @@ const char *nvmtl_air_nir_status_name(int status)
     }
 }
 
+static _Thread_local int g_strict_selection;
+
+void nvmtl_air_nir_strict_selection_push(void)
+{
+    g_strict_selection++;
+}
+
+void nvmtl_air_nir_strict_selection_pop(void)
+{
+    if (g_strict_selection > 0) g_strict_selection--;
+}
+
+static int nvmtl_air_nir_strict_selected(void)
+{
+    return g_strict_selection > 0 &&
+           !nvmtl_compute_backend_excluded_process(nvmtl_air_nir_progname());
+}
+
 int nvmtl_air_nir_selected(const char *compute_backend_env, const char *air_compiler_env, const char *progname)
 {
     if (nvmtl_compute_backend_parse(compute_backend_env) != NVMTL_BACKEND_NATIVE)
@@ -993,11 +1011,14 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
         memcpy(out->tg, opts->tg, sizeof out->tg);
 
     /* DEFAULT PATH: no opt-in, no dlopen, no telemetry, zero behaviour change. This check must precede every
-     * side effect in this function. */
+     * side effect in this function. The explicit Item 318 strict scope selects the same
+     * native compiler without changing the default gates. */
     if (!nvmtl_air_nir_enabled()) {
-        set_err(err, err_len, "AIR compiler not selected (default SPIR-V/RADV path)");
-        set_compile_diag(out, "AIR compiler not selected (default SPIR-V/RADV path)");
-        return NVMTL_AIR_NIR_ERR_NOT_SELECTED;
+        if (!nvmtl_air_nir_strict_selected()) {
+            set_err(err, err_len, "AIR compiler not selected (default SPIR-V/RADV path)");
+            set_compile_diag(out, "AIR compiler not selected (default SPIR-V/RADV path)");
+            return NVMTL_AIR_NIR_ERR_NOT_SELECTED;
+        }
     }
 
     if (!ll || !opts) {
@@ -3243,7 +3264,8 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
     /* DEFAULT PATH: opt-in OFF -> zero dlopen, zero telemetry, immediate fail-closed return.
      * The G2 bridge selection admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to NVMTL_AIR_GRAPHICS_COMPILER=nir. */
     const int selected = nvmtl_air_nir_graphics_enabled() ||
-                         (g2_selection && nvmtl_air_nir_g2_air_nir_enabled());
+                         (g2_selection && nvmtl_air_nir_g2_air_nir_enabled()) ||
+                         nvmtl_air_nir_strict_selected();
     if (!selected) {
         out->reason = NULLARC_AIR_NIR_GFX_REASON_NOT_SELECTED;
         set_err(err, err_len, g2_selection

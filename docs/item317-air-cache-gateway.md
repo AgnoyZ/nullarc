@@ -113,8 +113,9 @@ LLVM, Vulkan, RADV, Metal or IOKit dependency and no external tool/runtime fallb
   function constants, dynamic libraries, matrix unroll, multi-block/functions, wider integers,
   nonzero MRTs) remain unsupported/fail closed.
 - The strict AIR decode path has no LLVM imports or dynamic loads (verified on the minimal production
-  binary including its indirect dependencies), but the existing translation stage still uses
-  `libnvmtl_translate.dylib` (LLVM-free Rust) loaded after gateway text, and the default gate-OFF
-  plugin keeps its legacy LLVM/`air-opt` edges. This is not a claim that the plugin binary or default
-  path is LLVM-free.
+  binary including its indirect dependencies). Item 318 routes the production strict compile entry to
+  the existing native AIR -> NIR -> ACO compiler loader (`libnullarc_air_nir.dylib`, audited separately)
+  and never calls the legacy `libnvmtl_translate.dylib`; the default gate-OFF plugin still keeps its
+  legacy translator/LLVM/`air-opt` edges, guarded off in strict mode. This is not a claim that the
+  plugin binary or default path is LLVM-free.
 - The cache remains a trusted local boundary, not an authenticated anti-tamper store.
