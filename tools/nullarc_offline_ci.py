@@ -1353,6 +1353,24 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 323: strict native Metal AIR compute pipeline + offline capture
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item323-air-compute-capture",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-item323-air-compute-capture"),
+            description=(
+                "Item 323: gateway v3 BUFFER_OPS uint buffer read/add/write subset + isolated "
+                "air-cache-gateway-v3 cache, strict compile NVSC v2, pure-C strict compute "
+                "pipeline/capture ABI/ISA/bindings/resource-lifetime/bounds validation through real "
+                "native dispatch preparation and PM4 packet-walk gate (offline capture only, no GPU "
+                "submission), Objective-C strict pipeline/encoder/commit wiring audit, forbidden-call "
+                "probes, optional real Mesa CPU NIR/ACO release/debug parity; strictly offline"
+            ),
+            uses_make=True,
+        ),
     ]
 
 
