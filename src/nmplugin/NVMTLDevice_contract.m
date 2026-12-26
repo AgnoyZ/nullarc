@@ -31,6 +31,7 @@ static void nvbt(const char *tag, int *count, int max);
         void *zc = [z contents];
         if (zc) { memset(zc, 0, a1); if (z->_shadow.map) [z didModifyRange:NSMakeRange(0, a1)]; }
         if (a3) { void (^user)(void *, NSUInteger) = [a3 copy]; const NSUInteger n = a1;
+                  z->_hostBytes = NULL; z->_hostBytesLen = (size_t)n;
                   z->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; user(NULL, n); }; }
         { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: NULL pointer, %lu bytes -> a zero-filled buffer of our own; its deallocator gets (NULL, %lu)", (unsigned long)a1, (unsigned long)a1); }
         return z;
@@ -39,6 +40,7 @@ static void nvbt(const char *tag, int *count, int max);
     b->_storage = sm;
     b->_ropt = a2 & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
     b->_hostDealloc = a3 ? [a3 copy] : nil;
+    b->_hostBytes = a0; b->_hostBytesLen = (size_t)a1;
     // Managed on a discrete GPU means the GPU works on its own copy, synchronized by didModifyRange (CPU -> GPU) and
     // synchronizeResource (GPU -> CPU). Apple's OpenCL wraps every cl_mem this way; importing the pages zero-copy put
     // every kernel access across PCIe instead (a 5600x4200 byte-image rotate: 6.6 s per dispatch, Geekbench 6 OpenCL
@@ -61,7 +63,12 @@ static void nvbt(const char *tag, int *count, int max);
     }
     if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map) {
         nvmtl_alloc_failed("newBufferWithBytesNoCopy");
-        nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
+        nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil (the deallocator is not called)", (unsigned long)a1);
+        // Returning nil: no wrapper is returned, so clear the caller callback. Apple's makeBuffer(bytesNoCopy:...)
+        // documentation covers deallocation of an existing buffer and nil on failure without an explicit
+        // nil-callback guarantee; clearing here is NullArc's ownership policy/inference (from its observed
+        // zero-length nil branch above), not a documented Metal nil guarantee.
+        b->_hostDealloc = nil;
         return nil;
     }
     memcpy(b->_b.map, a0, a1);
