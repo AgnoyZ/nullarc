@@ -159,84 +159,89 @@ flowchart TD
 
 - **受支持主机：** Radeon 780M（`gfx1103`；`0x1002:0x1900` 已实机验证，`0x1002:0x15bf` 架构匹配）、macOS Tahoe 26（`x86_64`），通过 OpenCore 引导且已可用的 `Lilu.kext` 与 `VirtualSMC.kext`。
 - **备份：** 保留可启动 USB 版当前 EFI 备份，以及 `/Library/Extensions` 与 `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` 的时间戳副本。
-- **可选 EFI 挂载：** 仅在需要使用 `setup --efi` 时挂载 OpenCore EFI（例如 `sudo diskutil mount disk0s1`）。
+- **可选 EFI 挂载：** 仅在使用 `setup --efi` 或 `oc-patch` 时，将 OpenCore EFI 挂载到显式挂载路径（例如 `/Volumes/EFI`）。
 - **恢复警告：** `setup --apply` 是事务化的，在首次实际变更前会创建持久备份快照（默认位于 `/private/var/db/nullarc-ctl/setup-backups/setup-<timestamp>-<pid>/`）。旧版已失败且无持久备份的安装（例如历史 `--aux-path` 半失败，或旧驱动已删除且无备份）**无法**自动回滚；不要盲目重试 `setup`，也不要指望重启能修复半应用状态。
 
 ### 2. 下载与校验（`v0.14.0`）
 
-下载最新发布（`v0.14.0`）以及 `SHA256SUMS.txt` 中列出的全部文件，逐一校验后解压并进入归档根目录：
+在全新的私有目录中下载、逐一校验 `SHA256SUMS.txt` 中列出的全部文件、解压并进入归档根目录。**任何命令失败请立即停止**——`&&` 链会在解压前中止；不要继续后续安装步骤。
 
 ```sh
-mkdir -p ~/nullarc && cd ~/nullarc
-release=https://github.com/AgnoyZ/nullarc/releases/download/v0.14.0
-for f in nullarc-v0.14.0-macos26-x86_64.tar.gz MANIFEST.txt RELEASE_NOTES.md SHA256SUMS.txt; do
-  curl -fsSLO "$release/$f"
-done
-shasum -a 256 -c SHA256SUMS.txt
-tar -xzf nullarc-v0.14.0-macos26-x86_64.tar.gz
+work=$(mktemp -d) && cd "$work" &&
+base=https://github.com/AgnoyZ/nullarc/releases/download/v0.14.0 &&
+curl -fsSLO "$base/SHA256SUMS.txt" &&
+curl -fsSLO "$base/nullarc-v0.14.0-macos26-x86_64.tar.gz" &&
+curl -fsSLO "$base/MANIFEST.txt" &&
+curl -fsSLO "$base/RELEASE_NOTES.md" &&
+shasum -a 256 -c SHA256SUMS.txt &&
+tar -xzf nullarc-v0.14.0-macos26-x86_64.tar.gz &&
 cd nullarc-v0.14.0-macos26-x86_64
 ```
 
-`SHA256SUMS.txt` 列出压缩包、`MANIFEST.txt` 与 `RELEASE_NOTES.md`；在解压前下载全部三项可校验所有官方产物，并在缺失或损坏时 fail-closed（后续版本请更新版本标签与文件名）。归档根目录包含 `./nullarc-ctl`、`./install.sh`、`tools/nullarc_ctl/`（含 `transaction.py`）以及保留的 `v0.13.0` 载荷目录；`install/install.sh` 与 `install/uninstall.sh` 为保留的旧版文件。
-
-希望使用可审计的一键引导？**[scripts/install.sh](scripts/install.sh)** 会下载最新发布、严格校验 `SHA256SUMS.txt` 的每个条目、解压，并且只启动只读 `preflight` + `setup --dry-run`（绝不执行 `--apply`）：
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/AgnoyZ/nullarc/main/scripts/install.sh -o nullarc-install.sh
-less nullarc-install.sh          # 运行前先审阅
-bash nullarc-install.sh          # 下载 + 校验 + 解压 + 只读 dry-run
-bash nullarc-install.sh --menu   # 或启动交互式菜单
-```
+`SHA256SUMS.txt` 覆盖压缩包、`MANIFEST.txt` 与 `RELEASE_NOTES.md`；三个文件都会在验证前下载，且 `&&` 确保任意下载或校验失败后都不会解压（后续版本请更新版本标签与文件名）。归档根目录包含 `./nullarc-ctl`、`./install.sh`、`tools/nullarc_ctl/`（含 `transaction.py`）以及保留的 `v0.13.0` 载荷目录；`install/install.sh` 与 `install/uninstall.sh` 为保留的旧版文件。仓库中的可审计 [scripts/install.sh](scripts/install.sh) 是可选替代方案，用于下载、校验、解压并运行 `preflight` + `setup --dry-run`；使用前请先在仓库中审阅。
 
 ### 3. 先审阅 Dry-Run，再显式 Apply
 
-在解压后的归档目录中，根目录 `./install.sh` 是 `./nullarc-ctl setup "$@"` 的薄封装。两者都严格默认 **`--dry-run`**（零磁盘写入）；只有显式 `--apply` 才会修改系统。请先审阅变更计划与回滚命令：
+在解压后的归档目录中，根目录 `./install.sh` 是 `./nullarc-ctl setup "$@"` 的薄封装；两者默认均为 **`--dry-run`**，只有显式传入 `--apply` 才会修改系统。请**二选一**——普通 setup 或带 EFI 的 setup（`--efi /Volumes/EFI`）——不要两条路径都运行。
+
+**普通路径（本次不修补 EFI）。** 先预览计划：
 
 ```sh
 sudo ./install.sh                        # 默认 --dry-run；等价于 sudo ./nullarc-ctl setup --dry-run
-# 审阅计划后：
+```
+
+审阅计划中的变更与回滚/恢复命令。仅在批准计划后，再显式 apply：
+
+```sh
 sudo ./install.sh --apply                # 显式 apply；等价于 sudo ./nullarc-ctl setup --apply
 ```
 
-可选：在同一次 setup 事务中修补 OpenCore EFI 并重封 `boot_args_sha256`（推荐，避免之后再单独运行 `oc-patch`）：
+**EFI 路径（互斥替代方案）。** 先将 OpenCore EFI 挂载到显式路径，预览 setup + EFI 合并计划：
 
 ```sh
-sudo ./install.sh --efi /Volumes/EFI            # 带 EFI 计划的 dry-run
-# 审阅两份计划后：
-sudo ./install.sh --efi /Volumes/EFI --apply
+sudo ./install.sh --efi /Volumes/EFI     # 默认 --dry-run 且包含 EFI 计划；等价于 sudo ./nullarc-ctl setup --efi /Volumes/EFI --dry-run
 ```
 
-- 直接向 `./install.sh` 传递 setup 选项（`--efi`、`--backup-dir`、`--apply`）；不要向封装脚本再传 `setup` 子命令，也不要在同一次操作中再运行 `./nullarc-ctl setup` 或 `oc-patch`——封装脚本已调用 `setup`，而 `setup --efi` 已包含 `oc-patch` + 重封。避免重复应用。
+同时审阅系统与 EFI 计划。仅在批准两份计划后，再显式 apply：
+
+```sh
+sudo ./install.sh --efi /Volumes/EFI --apply   # 显式 apply；等价于 sudo ./nullarc-ctl setup --efi /Volumes/EFI --apply
+```
+
+- 直接向 `./install.sh` 传递 setup 选项（`--efi`、`--backup-dir`、`--apply`）；不要向封装脚本再传 `setup` 子命令。不要在同一个流程中再运行 `./nullarc-ctl setup` 或 `oc-patch`：封装脚本已调用 `setup`，而 `setup --efi` 已包含 `oc-patch` + 重封。避免重复应用。
 - **CLI 与旧版脚本：** `./nullarc-ctl` 是完整 CLI（`preflight`、`setup`、`oc-patch`、`doctor`、`menu`、`rollback` 等）。归档中的 `install/install.sh`（`--windowserver`、`--check`）仅为兼容而逐字节保留自 `v0.13.0`，它不是事务化路径，不得用于新安装。从仓库检出运行时请使用 `tools/nullarc-ctl`（`tools/nullarc-ctl.sh` 为旧版兼容垫片）。
-- **旧版本：** `v0.13.0` 归档未内置 CLI；请在仓库检出中运行 `sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --dry-run`，审阅计划后再运行 `sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --apply`，并遵守相同的前置条件与恢复警告。
-- **事务化行为：** `setup --apply` 在首次实际变更前预检兼容性、完整性、签名、信任镜像、必需 bundle、完整 `kmutil` 参数（使用 `-A`/`--auxiliary-path`，绝不使用 `--aux-path`）以及可选 `--efi` / `--consolidate-daemons`；先在 staging 中生成、lint、签名并校验 `NMTrustList.kext`，并构建+检查候选 AuxKC 后再原子发布；备份与 manifest JSON/TSV 均 fail-closed fsync；既有同类型替换使用 `renamex_np(RENAME_SWAP)`，绝不原地覆盖或签名运行中的驱动，`nvrm610.conf` 保持 inode。首次实际变更前失败会干净中止；之后失败会触发经校验的自动逆序回滚。上次被中断的 setup 会在下一次 `--apply` 中先校验并回滚；`--dry-run` 严格只读并 fail-closed 给出恢复命令。
+- **旧版本：** `v0.13.0` 归档未内置 CLI；请在仓库检出中运行 `sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --dry-run`，审阅计划后仅在批准时以 `--apply` 运行同一命令，并遵守相同的前置条件与恢复警告。
+- **事务化行为：** `setup --apply` 在首次实际变更前预检兼容性、完整性、签名、信任镜像、必需 bundle、完整 `kmutil` 参数（使用 `-A`/`--auxiliary-path`，绝不使用 `--aux-path`）以及可选 `--efi` / `--consolidate-daemons`；先在 staging 中生成、lint、签名并校验 `NMTrustList.kext`，并构建+检查候选 AuxKC 后再原子发布；备份与 manifest JSON/TSV 均 fail-closed fsync；既有同类型替换使用 `renamex_np(RENAME_SWAP)`，绝不原地覆盖或签名运行中的驱动，`nvrm610.conf` 保持 inode。首次实际变更前失败会干净中止；之后失败会触发经校验的自动逆序回滚。上次被中断的 setup 会在下一次 `--apply` 中先校验并回滚；dry-run 仅预览并在无法继续时 fail-closed 给出恢复命令。
 - **回滚与恢复边界：** `setup` 会打印精确恢复命令与它创建的**实际备份目录**（默认 `/private/var/db/nullarc-ctl/setup-backups/setup-<timestamp>-<pid>/`，内含 `manifest.json`、`manifest.tsv`、已校验 `files/` 与暂存产物）。请使用该精确路径：
 
 ```sh
 sudo ./nullarc-ctl rollback --backup-dir "<actual-backup-dir-printed-by-setup>" --apply
 ```
 
-  若自动回滚失败，请保留备份目录、`manifest.json`、`rollback-failed.json` 与活动标记作为证据，并运行打印出的恢复命令（不要删除证据或开始新事务）。对于没有持久备份的旧版半安装，自动回滚不可行：请用 `./nullarc-ctl preflight` 与 `./nullarc-ctl doctor` 只读检查，从已知良好发布包、Time Machine 或可启动 EFI 备份恢复，或在审阅 `setup --dry-run` 后重新干净安装；只有 `--apply` 验证成功后才重启。
+  若自动回滚失败，请保留备份目录、`manifest.json`、`rollback-failed.json` 与活动标记作为证据，并运行打印出的恢复命令（不要删除证据或开始新事务）。对于没有持久备份的旧版半安装，自动回滚不可行：请用 `./nullarc-ctl preflight` 与 `./nullarc-ctl doctor` 检查，从已知良好发布包、Time Machine 或可启动 EFI 备份恢复，或在审阅 `setup --dry-run` 后重新干净安装；只有 `--apply` 验证成功后才重启。
 
 ### 4. 重启与验证
 
-仅在 `--apply` 验证成功后重启，然后在解压后的发布目录运行只读检查：
+在 `--apply` 验证成功后，请自行在合适时机手动重启，然后回到解压后的发布目录（`mktemp -d` 打印的路径下的 `nullarc-v0.14.0-macos26-x86_64`）运行检查：
 
 ```sh
-sudo reboot
-# 重启后回到 ~/nullarc/nullarc-v0.14.0-macos26-x86_64：
 ./nullarc-ctl doctor          # HEALTHY：PASS=… WARN=0 FAIL=0
 ./nullarc-ctl menu            # 或交互式引导菜单
-./nullarc-ctl ota-check       # 可选只读 OTA 就绪审计
+./nullarc-ctl ota-check       # 可选 OTA 就绪审计
 ```
 
 ### 5. 可选：单独修补 OpenCore EFI（`oc-patch`）
 
-如果未使用 `setup --efi`，请在解压后的发布目录修补已挂载的 EFI（先 dry-run，审阅后再 apply）：
+仅在**未**使用 `setup --efi` 时使用；否则请跳过（不要重复修补）。在解压后的发布目录先预览：
 
 ```sh
 sudo ./nullarc-ctl preflight --efi /Volumes/EFI
 sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --dry-run
+```
+
+审阅差异与打印出的回滚命令。仅在审阅后，再显式 apply：
+
+```sh
 sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
 ```
 
