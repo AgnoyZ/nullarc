@@ -192,11 +192,16 @@ text. Only the subset demonstrated lossless by Item 312 is admitted:
 - **Focused audits/privacy:** Item 302 dependency audit **PASS**; Item 303 bitstream/semantic suites and both
   audits **PASS**; dependency source audit **PASS** 0 violations; privacy `--diff fd490eb` **PASS** 14 files/0
   violations and full tracked repo **PASS** 2134 files/0 violations.
-- **Fresh full unfiltered offline CI JSON (`--jobs 2`, no Mesa):** result recorded in the final report.
+- **Fresh full unfiltered offline CI JSON (`--jobs 2`, no Mesa):** **PASS** — 99/99 suites passed, 0 failed,
+  0 timed out, 0 skipped, duration 776.313 s; `item316-air-real-decode` **PASS** in 9.224 s and
+  `item317-air-cache-gateway` **PASS** in 11.644 s, both confirmed present and executed. Evidence:
+  `build/item317-pr274-evidence/full-offline-ci.json` (a prior run failed only on an Item 316 doc-token audit
+  because the combined-allowlist doc edit briefly removed the required `unwired` token; restored and rerun to
+  PASS 99/99).
 - **Evidence paths:** local evidence logs are under `build/item317-pr274-evidence/` (ignored build output) in
   the PR worktree: `item316-{release,debug}.log`, `item317-{release,debug}.log`, `audit-item302.log`,
-  `audit-item303.log`, `dependency-audit-source.json`, `privacy-diff-main.log`, `privacy-full.log`, plus the
-  full CI JSON path reported with the PR head.
+  `audit-item303.log`, `dependency-audit-source.json`, `privacy-diff-main.log`, `privacy-full.log`, and
+  `full-offline-ci.json` (plus the earlier failed-run JSON retained as `full-offline-ci-failed-doc-token.json`).
 
 ## 5. Skips and remaining gaps
 
