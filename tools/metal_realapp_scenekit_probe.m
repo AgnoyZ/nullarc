@@ -22,7 +22,18 @@
  * rejected outside --live, so offline modes never touch the filesystem. 4x MSAA remains
  * fail-closed (0x400/0x800).
  *
- * Exit codes: 0 pass/offline, 1 self-test/snapshot failure, 2 usage error, 3 live refused, 4 setup failure.
+ * Item 305 (SceneKit 1x bounded wait): --live snapshot waits are bounded by --timeout-ms
+ * <1..10000> (default 2000 ms, strict decimal, space or '=' form). One absolute monotonic
+ * deadline is computed before worker enqueue and shared by the waiter and every worker stage
+ * admission. Each snapshot runs on a background worker with a retained job context. Synchronized
+ * cancellation checks gate scene assignment, snapshot submission, TIFF readback and result
+ * publication without holding locks across blocking calls. Already admitted in-flight calls are
+ * reported as uncancellable and their late results are dropped. On timeout the probe aborts
+ * immediately before any further snapshot submission, PNG readback/write or next frame, exiting 5
+ * fail-closed.
+ *
+ * Exit codes: 0 pass/offline, 1 self-test/snapshot failure, 2 usage error, 3 live refused,
+ *             4 setup failure, 5 live snapshot wait timeout (fail-closed termination).
  *
  * Build:
  *   xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Metal -framework SceneKit \
@@ -35,11 +46,13 @@
 #import <SceneKit/SceneKit.h>
 #import <AppKit/AppKit.h>
 
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define SCNP_DIM             128u
 #define SCNP_SNAPSHOT_MAX_DIM 4096u
@@ -47,7 +60,16 @@
 #define SCNP_G2_FB_UNSUPPORTED_MSAA    (1ull << 10) /* 0x400 */
 #define SCNP_G2_FB_UNSUPPORTED_RESOLVE (1ull << 11) /* 0x800 */
 
+/* Item 305: bounded --live snapshot wait (fail-closed termination). */
+#define SCNP_DEFAULT_WAIT_TIMEOUT_MS 2000u
+#define SCNP_MAX_WAIT_TIMEOUT_MS     10000u
+#define SCNP_EXIT_TIMEOUT            5
+#define SCNP_SNAPSHOT_OK             1
+#define SCNP_SNAPSHOT_FAIL           0
+#define SCNP_SNAPSHOT_TIMEOUT      (-1)
+
 static uint32_t g_gpu_calls = 0u;
+static uint32_t g_scn_timeout_ms = SCNP_DEFAULT_WAIT_TIMEOUT_MS;
 
 /* Optional SceneKit fragment shader modifier (pure text; validated offline). */
 static NSString *const kScnShaderModifier = @""
@@ -161,6 +183,62 @@ static const char *scn_g2_texture_shape_name(uint32_t mtl_type, uint32_t mips, u
     return "unknown";
 }
 
+/* ---- Item 305: strict timeout option + bounded semaphore wait (CPU-only) ----------------------------------------- */
+
+/* Strict decimal parser for --timeout-ms: 1..SCNP_MAX_WAIT_TIMEOUT_MS, no sign/space/suffix. */
+static int scn_parse_timeout_ms(const char *s, uint32_t *out)
+{
+    if (!s || !s[0]) return 0;
+    uint32_t v = 0u;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10u + (uint32_t)(*p - '0');
+        if (v > SCNP_MAX_WAIT_TIMEOUT_MS) return 0;
+    }
+    if (v < 1u) return 0;
+    if (out) *out = v;
+    return 1;
+}
+
+/* Absolute monotonic time in nanoseconds, shared by the pre-enqueue deadline, stage admission
+ * checks and the waiter. All timeout arithmetic is unsigned and bounded by SCNP_MAX_WAIT_TIMEOUT_MS. */
+static uint64_t scn_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static double scn_now_ms(void)
+{
+    return (double)scn_now_ns() / 1000000.0;
+}
+
+static uint64_t scn_deadline_ns_after_ms(uint64_t now_ns, uint32_t timeout_ms)
+{
+    return now_ns + (uint64_t)timeout_ms * 1000000ull;
+}
+
+/* 1 when the semaphore is signaled before the absolute monotonic deadline, 0 at/after it
+ * (fail-closed). The deadline is computed once before worker enqueue and shared with admission. */
+static int scn_wait_semaphore_until(dispatch_semaphore_t sem, uint64_t deadline_ns)
+{
+    if (!sem) return 0;
+    const uint64_t now_ns = scn_now_ns();
+    if (now_ns >= deadline_ns) return 0;
+    const uint64_t remaining_ns = deadline_ns - now_ns;
+    const dispatch_time_t deadline =
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)remaining_ns);
+    return dispatch_semaphore_wait(sem, deadline) == 0 ? 1 : 0;
+}
+
+/* 1 when the semaphore is signaled before the bound, 0 on timeout/invalid bound (fail-closed). */
+static int scn_wait_semaphore_bounded(dispatch_semaphore_t sem, uint32_t timeout_ms)
+{
+    if (!sem || timeout_ms < 1u || timeout_ms > SCNP_MAX_WAIT_TIMEOUT_MS) return 0;
+    return scn_wait_semaphore_until(sem, scn_deadline_ns_after_ms(scn_now_ns(), timeout_ms));
+}
+
 /* ---- Offline modes (gpu_calls = 0) ------------------------------------------------------------------------------ */
 
 static int run_self_test(void)
@@ -214,6 +292,46 @@ static int run_self_test(void)
                   strcmp(scn_g2_texture_shape_name(4u, 1u, 1u, 4u), "multisample") == 0,
                   "G2 texture shape diagnostics classify exact rejected shapes");
     }
+    /* Item 305: --timeout-ms strict bounds and bounded semaphore wait (CPU only, no Metal/SceneKit). */
+    {
+        uint32_t v = 0u;
+        const int valid_ok =
+            scn_parse_timeout_ms("1", &v) == 1 && v == 1u &&
+            scn_parse_timeout_ms("2000", &v) == 1 && v == 2000u &&
+            scn_parse_timeout_ms("10000", &v) == 1 && v == 10000u;
+        const int invalid_ok =
+            scn_parse_timeout_ms("0", &v) == 0 &&
+            scn_parse_timeout_ms("10001", &v) == 0 &&
+            scn_parse_timeout_ms("-1", &v) == 0 &&
+            scn_parse_timeout_ms("+1", &v) == 0 &&
+            scn_parse_timeout_ms("1x", &v) == 0 &&
+            scn_parse_timeout_ms(" 1", &v) == 0 &&
+            scn_parse_timeout_ms("", &v) == 0 &&
+            scn_parse_timeout_ms(NULL, &v) == 0 &&
+            scn_parse_timeout_ms("999999999999999999999999", &v) == 0;
+        SCN_CHECK(valid_ok && invalid_ok && SCNP_DEFAULT_WAIT_TIMEOUT_MS == 2000u &&
+                  SCNP_MAX_WAIT_TIMEOUT_MS == 10000u && SCNP_EXIT_TIMEOUT == 5,
+                  "timeout parser bounds and defaults");
+
+        dispatch_semaphore_t sem_to = dispatch_semaphore_create(0);
+        const double t0 = scn_now_ms();
+        const int timed_out = (sem_to != NULL) ? scn_wait_semaphore_bounded(sem_to, 1u) : 1;
+        const double wait_ms = scn_now_ms() - t0;
+        SCN_CHECK(sem_to != NULL && timed_out == 0 && wait_ms >= 0.0 && wait_ms < 5000.0,
+                  "bounded semaphore wait returns timeout without blocking");
+
+        dispatch_semaphore_t sem_ok = dispatch_semaphore_create(0);
+        const int signaled = (sem_ok != NULL) ? dispatch_semaphore_signal(sem_ok) : -1;
+        SCN_CHECK(sem_ok != NULL && signaled == 0 && scn_wait_semaphore_bounded(sem_ok, 100u) == 1,
+                  "bounded semaphore wait accepts signaled completion");
+
+        dispatch_semaphore_t sem_bad = dispatch_semaphore_create(0);
+        SCN_CHECK(sem_bad != NULL &&
+                  scn_wait_semaphore_bounded(sem_bad, 0u) == 0 &&
+                  scn_wait_semaphore_bounded(sem_bad, SCNP_MAX_WAIT_TIMEOUT_MS + 1u) == 0 &&
+                  scn_wait_semaphore_bounded(NULL, 1u) == 0,
+                  "bounded semaphore wait fails closed on invalid bounds");
+    }
     printf("metal_realapp_scenekit_probe: MODE=self-test checks=%d failed=%d gpu_calls=%u\n",
            pass, fail, g_gpu_calls);
     return fail == 0 ? 0 : 1;
@@ -244,6 +362,8 @@ static int run_dry_run(uint32_t frames)
 {
     printf("metal_realapp_scenekit_probe: MODE=dry-run gpu_calls=0 frames=%u dim=%u renderer=SCNRenderer "
            "view=SCNView scene_nodes=%zu\n", frames, SCNP_DIM, SCNP_NODE_COUNT);
+    printf("plan: timeout_ms=%u timeout_max_ms=%u timeout_fail_closed=1\n",
+           g_scn_timeout_ms, SCNP_MAX_WAIT_TIMEOUT_MS);
     for (size_t i = 0u; i < SCNP_AA_PLAN_COUNT; i++) {
         const scn_aa_plan *p = &kScnAaPlans[i];
         printf("aa_plan %s mode=%lu sample_count=%u expected_g2_mask=0x%llx native_eligible=%d desc=\"%s\"\n",
@@ -304,20 +424,297 @@ static SCNScene *scn_build_scene(void)
     return scene;
 }
 
-static int scn_snapshot_ok(SCNRenderer *renderer, SCNScene *scene, SCNAntialiasingMode mode,
-                           double time, CGSize size, int *pixels_non_empty,
-                           NSImage *__strong *snapshot_out)
+/* Item 305: retained per-snapshot job context and synchronized stage state. The worker block
+ * strongly captures `job`, so renderer/scene/image stay alive for the whole callback lifetime.
+ * Admission checks are synchronized and only guard state transitions; no lock is held across a
+ * blocking SceneKit snapshot or TIFF readback call. A timed-out waiter cancels the job under the
+ * same synchronization; any late callback then fails later stage admission and drops its result.
+ * If cancellation finds a blocking stage already admitted (in_flight_stage != NONE), that call is
+ * explicitly classified as an in-flight uncancellable call and its result is never published. */
+typedef enum {
+    SCNP_STAGE_NONE = 0,
+    SCNP_STAGE_SCENE_ASSIGN = 1,
+    SCNP_STAGE_SNAPSHOT = 2,
+    SCNP_STAGE_TIFF_READBACK = 3,
+    SCNP_STAGE_PUBLISH = 4
+} scn_snapshot_stage;
+
+typedef uint64_t (*scn_snapshot_clock_fn)(void);
+
+static const char *scn_snapshot_stage_name(int stage)
+{
+    switch ((scn_snapshot_stage)stage) {
+        case SCNP_STAGE_SCENE_ASSIGN: return "scene_assign";
+        case SCNP_STAGE_SNAPSHOT: return "snapshot";
+        case SCNP_STAGE_TIFF_READBACK: return "tiff_readback";
+        case SCNP_STAGE_PUBLISH: return "publish";
+        default: return "none";
+    }
+}
+
+static const char *scn_snapshot_cancel_scope_name(int in_flight_stage)
+{
+    return in_flight_stage == (int)SCNP_STAGE_NONE ? "none_in_flight" : "in_flight_uncancellable";
+}
+
+@interface SCNPSnapshotJob : NSObject {
+@public
+    SCNRenderer *renderer;
+    SCNScene *scene;
+    SCNAntialiasingMode mode;
+    double time;
+    CGSize size;
+    uint64_t deadline_ns;
+    NSImage *image;
+    int ok;
+    int pixels_non_empty;
+    int published;
+    int canceled;
+    int in_flight_stage;
+    int canceled_in_flight_stage;
+    unsigned admitted_mask;
+    int denied_stage;
+    int callback_runs;
+}
+@end
+
+@implementation SCNPSnapshotJob
+@end
+
+/* Caller must hold the synchronized job state. Checks cancellation and the absolute monotonic
+ * deadline before admitting a stage; marks the stage in-flight on admission. */
+static int scn_snapshot_job_admit_locked(SCNPSnapshotJob *job, scn_snapshot_stage stage,
+                                         uint64_t now_ns)
+{
+    if (!job || stage <= SCNP_STAGE_NONE) return 0;
+    if (now_ns >= job->deadline_ns) {
+        job->canceled = 1;
+        if (job->denied_stage == SCNP_STAGE_NONE) job->denied_stage = (int)stage;
+    }
+    if (job->canceled) {
+        if (job->denied_stage == SCNP_STAGE_NONE) job->denied_stage = (int)stage;
+        return 0;
+    }
+    job->in_flight_stage = (int)stage;
+    job->admitted_mask |= (1u << (unsigned)stage);
+    return 1;
+}
+
+/* Synchronized stage admission (state lock only; caller performs blocking work after return). */
+static int scn_snapshot_job_admit(SCNPSnapshotJob *job, scn_snapshot_stage stage, uint64_t now_ns)
+{
+    int admitted = 0;
+    if (!job) return 0;
+    @synchronized (job) {
+        admitted = scn_snapshot_job_admit_locked(job, stage, now_ns);
+    }
+    return admitted;
+}
+
+/* Clear an in-flight non-blocking state transition after its synchronized admission. */
+static void scn_snapshot_job_complete_stage(SCNPSnapshotJob *job, scn_snapshot_stage stage)
+{
+    if (!job) return;
+    @synchronized (job) {
+        if (job->in_flight_stage == (int)stage) {
+            job->in_flight_stage = (int)SCNP_STAGE_NONE;
+        }
+    }
+}
+
+/* Synchronized cancellation. Returns the stage that was already admitted/in flight when
+ * cancellation occurred (SCNP_STAGE_NONE when between stages or before worker start), preserving
+ * the first observed in-flight stage. Never called with a lock held. */
+static int scn_snapshot_job_cancel(SCNPSnapshotJob *job)
+{
+    int in_flight = (int)SCNP_STAGE_NONE;
+    if (!job) return in_flight;
+    @synchronized (job) {
+        if (job->canceled_in_flight_stage == (int)SCNP_STAGE_NONE) {
+            job->canceled_in_flight_stage = job->in_flight_stage;
+        }
+        job->canceled = 1;
+        in_flight = job->canceled_in_flight_stage;
+    }
+    return in_flight;
+}
+
+/* Admit PUBLISH and publish success/failure under one synchronized state transition. */
+static int scn_snapshot_job_publish(SCNPSnapshotJob *job, NSImage *img, int ok, int nonempty,
+                                    uint64_t now_ns)
+{
+    int published = 0;
+    if (!job) return 0;
+    @synchronized (job) {
+        if (scn_snapshot_job_admit_locked(job, SCNP_STAGE_PUBLISH, now_ns)) {
+            if (ok && nonempty) {
+                job->image = img;
+                job->ok = 1;
+                job->pixels_non_empty = 1;
+            } else {
+                job->image = nil;
+                job->ok = 0;
+                job->pixels_non_empty = 0;
+            }
+            job->published = 1;
+            published = 1;
+        }
+        job->in_flight_stage = (int)SCNP_STAGE_NONE;
+        job->callback_runs++;
+    }
+    return published;
+}
+
+/* Consume the published result (or report a canceled/timeout outcome) under synchronized state. */
+static int scn_snapshot_job_take_result(SCNPSnapshotJob *job, int *pixels_non_empty,
+                                        NSImage *__strong *snapshot_out)
+{
+    int rc = SCNP_SNAPSHOT_FAIL;
+    if (pixels_non_empty) *pixels_non_empty = 0;
+    if (snapshot_out) *snapshot_out = nil;
+    if (!job) return rc;
+    @synchronized (job) {
+        if (job->canceled) {
+            rc = SCNP_SNAPSHOT_TIMEOUT;
+        } else if (job->published && job->ok && job->pixels_non_empty) {
+            if (pixels_non_empty) *pixels_non_empty = 1;
+            if (snapshot_out) *snapshot_out = job->image;
+            rc = SCNP_SNAPSHOT_OK;
+        } else {
+            rc = SCNP_SNAPSHOT_FAIL;
+        }
+    }
+    return rc;
+}
+
+/* Production worker stages. Each blocking stage is admitted before use, executed outside the
+ * synchronized state lock, marked complete, and followed by another admission check: no scene
+ * assignment, snapshot, TIFF readback or result publication can start after cancellation/deadline.
+ * `clock_fn` is scn_now_ns() in production and a deterministic fake clock in CPU-only mock tests. */
+static void scn_snapshot_worker_run(SCNPSnapshotJob *job, dispatch_semaphore_t sem,
+                                    scn_snapshot_clock_fn clock_fn)
+{
+    if (!job) {
+        if (sem) dispatch_semaphore_signal(sem);
+        return;
+    }
+    if (!clock_fn) clock_fn = scn_now_ns;
+    NSImage *img = nil;
+    int ok = 0;
+    int nonempty = 0;
+    int stage_ok = 1;
+
+    @autoreleasepool {
+        if (stage_ok && scn_snapshot_job_admit(job, SCNP_STAGE_SCENE_ASSIGN, clock_fn())) {
+            @try {
+                job->renderer.scene = job->scene;
+            } @catch (NSException *ex) {
+                (void)ex;
+                stage_ok = 0;
+            }
+            scn_snapshot_job_complete_stage(job, SCNP_STAGE_SCENE_ASSIGN);
+        } else {
+            stage_ok = 0;
+        }
+        if (stage_ok && scn_snapshot_job_admit(job, SCNP_STAGE_SNAPSHOT, clock_fn())) {
+            @try {
+                img = [job->renderer snapshotAtTime:job->time withSize:job->size
+                                   antialiasingMode:job->mode];
+            } @catch (NSException *ex) {
+                (void)ex;
+                img = nil;
+            }
+            scn_snapshot_job_complete_stage(job, SCNP_STAGE_SNAPSHOT);
+            if (!img) stage_ok = 0;
+        } else {
+            stage_ok = 0;
+        }
+        if (stage_ok &&
+            scn_snapshot_job_admit(job, SCNP_STAGE_TIFF_READBACK, clock_fn())) {
+            @try {
+                NSData *tiff = [img TIFFRepresentation];
+                if (tiff && tiff.length > 0u) {
+                    ok = 1;
+                    nonempty = 1;
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+                ok = 0;
+                nonempty = 0;
+            }
+            scn_snapshot_job_complete_stage(job, SCNP_STAGE_TIFF_READBACK);
+        }
+        scn_snapshot_job_publish(job, img, ok, nonempty, clock_fn());
+    }
+    if (sem) dispatch_semaphore_signal(sem);
+}
+
+/* Core bounded submission on an explicit worker queue. Production uses the global queue; the
+ * CPU-only mock test injects a suspended serial queue to gate delayed worker start. The absolute
+ * monotonic deadline is computed once before enqueue and shared with the waiter and every stage. */
+static int scn_snapshot_bounded_on_queue(SCNRenderer *renderer, SCNScene *scene,
+                                         SCNAntialiasingMode mode, double time, CGSize size,
+                                         uint32_t timeout_ms, dispatch_queue_t worker_queue,
+                                         int *pixels_non_empty, NSImage *__strong *snapshot_out,
+                                         double *out_elapsed_ms, int *out_in_flight_stage)
 {
     if (pixels_non_empty) *pixels_non_empty = 0;
     if (snapshot_out) *snapshot_out = nil;
-    renderer.scene = scene;
-    NSImage *img = [renderer snapshotAtTime:time withSize:size antialiasingMode:mode];
-    if (!img) return 0;
-    NSData *tiff = [img TIFFRepresentation];
-    if (!tiff || tiff.length == 0u) return 0;
-    if (pixels_non_empty) *pixels_non_empty = 1;
-    if (snapshot_out) *snapshot_out = img;
-    return 1;
+    if (out_elapsed_ms) *out_elapsed_ms = 0.0;
+    if (out_in_flight_stage) *out_in_flight_stage = (int)SCNP_STAGE_NONE;
+    if (!renderer || !scene) return SCNP_SNAPSHOT_FAIL;
+    if (timeout_ms < 1u || timeout_ms > SCNP_MAX_WAIT_TIMEOUT_MS) return SCNP_SNAPSHOT_TIMEOUT;
+    if (!worker_queue) worker_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+    const uint64_t start_ns = scn_now_ns();
+    if (start_ns == 0u) return SCNP_SNAPSHOT_TIMEOUT;
+    const uint64_t deadline_ns = scn_deadline_ns_after_ms(start_ns, timeout_ms);
+    const double t0_ms = (double)start_ns / 1000000.0;
+    SCNPSnapshotJob *job = [[SCNPSnapshotJob alloc] init];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    if (!job || !sem) {
+        if (out_elapsed_ms) *out_elapsed_ms = scn_now_ms() - t0_ms;
+        return SCNP_SNAPSHOT_FAIL;
+    }
+    job->renderer = renderer;
+    job->scene = scene;
+    job->mode = mode;
+    job->time = time;
+    job->size = size;
+    job->deadline_ns = deadline_ns;
+
+    dispatch_async(worker_queue, ^{
+        scn_snapshot_worker_run(job, sem, scn_now_ns);
+    });
+
+    const int signaled = scn_wait_semaphore_until(sem, deadline_ns);
+    const double elapsed = scn_now_ms() - t0_ms;
+    if (out_elapsed_ms) *out_elapsed_ms = elapsed;
+    if (!signaled) {
+        const int in_flight = scn_snapshot_job_cancel(job);
+        if (out_in_flight_stage) *out_in_flight_stage = in_flight;
+        return SCNP_SNAPSHOT_TIMEOUT;
+    }
+    int result_in_flight = (int)SCNP_STAGE_NONE;
+    @synchronized (job) {
+        result_in_flight = job->canceled_in_flight_stage;
+    }
+    if (out_in_flight_stage) *out_in_flight_stage = result_in_flight;
+    return scn_snapshot_job_take_result(job, pixels_non_empty, snapshot_out);
+}
+
+/* Bounded snapshot submission: returns SCNP_SNAPSHOT_OK, SCNP_SNAPSHOT_FAIL or SCNP_SNAPSHOT_TIMEOUT.
+ * On timeout the job is canceled under synchronization, in-flight uncancellable calls are reported
+ * via out_in_flight_stage, any late result is dropped, and no output is exposed. */
+static int scn_snapshot_bounded(SCNRenderer *renderer, SCNScene *scene, SCNAntialiasingMode mode,
+                                double time, CGSize size, uint32_t timeout_ms,
+                                int *pixels_non_empty, NSImage *__strong *snapshot_out,
+                                double *out_elapsed_ms, int *out_in_flight_stage)
+{
+    return scn_snapshot_bounded_on_queue(
+        renderer, scene, mode, time, size, timeout_ms,
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+        pixels_non_empty, snapshot_out, out_elapsed_ms, out_in_flight_stage);
 }
 
 /* Item 291: export the exact frame-0 1x snapshot as PNG for external RADV-control comparison.
@@ -380,12 +777,27 @@ static int run_live(uint32_t frames, const char *snapshot_out)
         int snapshot_failed = 0;
         uint32_t snap_w = 0u, snap_h = 0u, snap_samples = 0u;
         const uint32_t runs = frames < 1u ? 1u : frames;
-        for (uint32_t f = 0u; f < runs; f++) {
+        const uint32_t timeout_ms = g_scn_timeout_ms;
+        int timed_out = 0;
+        for (uint32_t f = 0u; f < runs && !timed_out; f++) {
             const double t = (double)f / 60.0;
             int px = 0;
             NSImage *snap = nil;
-            if (scn_snapshot_ok(renderer, scene, SCNAntialiasingModeNone, t, sz, &px,
-                                snapshot_out && f == 0u ? &snap : NULL) && px) {
+            double elapsed_ms = 0.0;
+            int in_flight_1x = (int)SCNP_STAGE_NONE;
+            const int rc_1x = scn_snapshot_bounded(renderer, scene, SCNAntialiasingModeNone, t, sz,
+                                                   timeout_ms, &px,
+                                                   (snapshot_out && f == 0u) ? &snap : NULL,
+                                                   &elapsed_ms, &in_flight_1x);
+            if (rc_1x == SCNP_SNAPSHOT_TIMEOUT) {
+                timed_out = 1;
+                printf("snapshot 1x: FAIL error=snapshot_timeout frame=%u timeout_ms=%u "
+                       "elapsed_ms=%.3f in_flight=%s cancel_scope=%s gpu_calls=%u state=timeout\n",
+                       f, timeout_ms, elapsed_ms, scn_snapshot_stage_name(in_flight_1x),
+                       scn_snapshot_cancel_scope_name(in_flight_1x), g_gpu_calls);
+                break;
+            }
+            if (rc_1x == SCNP_SNAPSHOT_OK && px) {
                 ok_1x++;
                 if (snapshot_out && f == 0u) {
                     if (scn_snapshot_write_png(snap, snapshot_out, &snap_w, &snap_h, &snap_samples)) {
@@ -396,7 +808,26 @@ static int run_live(uint32_t frames, const char *snapshot_out)
                     }
                 }
             }
-            if (scn_snapshot_ok(renderer, scene, SCNAntialiasingModeMultisampling4X, t, sz, &px, NULL) && px) ok_4x++;
+            int in_flight_4x = (int)SCNP_STAGE_NONE;
+            const int rc_4x = scn_snapshot_bounded(renderer, scene,
+                                                   SCNAntialiasingModeMultisampling4X, t, sz,
+                                                   timeout_ms, &px, NULL, &elapsed_ms,
+                                                   &in_flight_4x);
+            if (rc_4x == SCNP_SNAPSHOT_TIMEOUT) {
+                timed_out = 1;
+                printf("snapshot 4x: FAIL error=snapshot_timeout frame=%u timeout_ms=%u "
+                       "elapsed_ms=%.3f in_flight=%s cancel_scope=%s gpu_calls=%u state=timeout\n",
+                       f, timeout_ms, elapsed_ms, scn_snapshot_stage_name(in_flight_4x),
+                       scn_snapshot_cancel_scope_name(in_flight_4x), g_gpu_calls);
+                break;
+            }
+            if (rc_4x == SCNP_SNAPSHOT_OK && px) ok_4x++;
+        }
+        if (timed_out) {
+            printf("metal_realapp_scenekit_probe: MODE=live FAIL state=timeout timeout_ms=%u "
+                   "gpu_calls=%u remaining_snapshots_skipped=1\n", timeout_ms, g_gpu_calls);
+            fflush(stdout);
+            return SCNP_EXIT_TIMEOUT;
         }
         const int snapshot_req_ok = (!snapshot_out || (snapshot_saved && !snapshot_failed));
         const int all_ok = (ok_1x == runs) && (ok_4x == runs) && snapshot_req_ok;
@@ -422,8 +853,9 @@ static void usage(const char *argv0)
             "  --validate-source   validate shader modifier + plan tables (gpu_calls=0)\n"
             "  --live              run offscreen SCNRenderer snapshots (requires --i-understand-live-gpu)\n"
             "  --frames N          snapshot loop count (1..16, default %u)\n"
+            "  --timeout-ms N      per-snapshot --live wait bound, 1..%u (default %u)\n"
             "  --snapshot-out PATH live only: save frame-0 1x snapshot as square PNG for RADV comparison\n",
-            argv0, SCNP_DEFAULT_FRAMES);
+            argv0, SCNP_DEFAULT_FRAMES, SCNP_MAX_WAIT_TIMEOUT_MS, SCNP_DEFAULT_WAIT_TIMEOUT_MS);
 }
 
 int main(int argc, char **argv)
@@ -431,6 +863,7 @@ int main(int argc, char **argv)
     int dry = 0, self = 0, vind = 0, live = 0, ack = 0;
     uint32_t frames = SCNP_DEFAULT_FRAMES;
     const char *snapshot_out = NULL;
+    g_scn_timeout_ms = SCNP_DEFAULT_WAIT_TIMEOUT_MS;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dry-run") == 0) dry = 1;
         else if (strcmp(argv[i], "--self-test") == 0) self = 1;
@@ -446,6 +879,21 @@ int main(int argc, char **argv)
             const long v = strtol(argv[++i], NULL, 10);
             if (v < 1 || v > 16) { usage(argv[0]); return 2; }
             frames = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--timeout-ms") == 0 || strncmp(argv[i], "--timeout-ms=", 13) == 0) {
+            const char *val = NULL;
+            if (strncmp(argv[i], "--timeout-ms=", 13) == 0) {
+                val = argv[i] + 13;
+            } else if (i + 1 < argc) {
+                val = argv[++i];
+            }
+            uint32_t tms = 0u;
+            if (!val || !scn_parse_timeout_ms(val, &tms)) {
+                fprintf(stderr, "--timeout-ms must be an integer in 1..%u\n", SCNP_MAX_WAIT_TIMEOUT_MS);
+                usage(argv[0]);
+                return 2;
+            }
+            g_scn_timeout_ms = tms;
         } else { usage(argv[0]); return 2; }
     }
     if (snapshot_out && !live) {

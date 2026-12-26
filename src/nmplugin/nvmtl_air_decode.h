@@ -31,12 +31,15 @@
  *   - local abbreviations and BLOCKINFO-registered abbreviations;
  *   - operand encodings: literal, fixed, VBR, char6, array, blob.
  *
+ * For nvmtl_air_decode_scan() only:
  * Supported AIR semantic records: none yet. Only BLOCKINFO structural records
  * (SETBID=1, BLOCKNAME=2, SETRECORDNAME=3) are accepted. Any record in any
  * other block (including MODULE_BLOCK/TYPE/CONSTANTS/FUNCTION/METADATA) and
  * any unknown BLOCKINFO record returns NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD
  * with the exact block id and record code. This is intentional fail-closed
- * rejection, not a semantic decoder.
+ * rejection, not a semantic decoder. The separate 2C semantic API below
+ * decodes a minimal checked version-2 subset into IR and never widens this
+ * structural scan.
  *
  * This header has no runtime caller. It performs no I/O, reads no environment,
  * allocates only bounded scratch state, and has no LLVM/Vulkan/IOKit/dlopen
@@ -96,7 +99,12 @@ typedef enum {
     NVMTL_AIR_DECODE_ERR_ARRAY_LIMIT        = -14,
     NVMTL_AIR_DECODE_ERR_BLOCK_DEPTH        = -15,
     NVMTL_AIR_DECODE_ERR_BLOCK_LENGTH       = -16,
-    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD = -17
+    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD = -17,
+    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_BLOCK  = -18,
+    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_VERSION = -19,
+    NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE  = -20,
+    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC = -21,
+    NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT     = -22
 } nvmtl_air_decode_status_t;
 
 typedef struct {
@@ -147,6 +155,170 @@ int nvmtl_air_decode_scan(const uint8_t *air, size_t air_size,
 
 /* Stable human-readable status text; never returns NULL. */
 const char *nvmtl_air_decode_status_str(int status);
+
+/* ---- 2C: minimal checked semantic IR (original C, version-2 bitcode only) ----
+ *
+ * Supported semantic subset (deliberately small, fail-closed):
+ *   - module version record [2] and exactly one defined function;
+ *   - TYPE_BLOCK: VOID, INTEGER (width 1..64), OPAQUE_POINTER [addrspace],
+ *     FUNCTION [vararg=0, retty, paramty...] (<= 8 params);
+ *   - CONSTANTS_BLOCK: SETTYPE + INTEGER (sign-rotated) or NULL;
+ *   - FUNCTION_BLOCK: one basic block (DECLAREBLOCKS [1]) and one RET with
+ *     either no operand (void return) or one relative value operand
+ *     referencing a decoded constant or parameter;
+ *   - METADATA_BLOCK: METADATA_STRING_OLD, METADATA_VALUE, METADATA_NODE,
+ *     METADATA_NAME/METADATA_NAMED_NODE for one AIR entry named metadata
+ *     (!air.kernel, !air.vertex or !air.fragment) naming the function;
+ *   - top-level STRTAB_BLOCK [STRTAB_BLOB] for the version-2 function name;
+ *   - MODULE_CODE_TRIPLE / DATALAYOUT strings.
+ *
+ * Unsupported semantic constructs fail closed with
+ * NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC: all other instructions
+ * (including calls and matrix/intrinsic operations, so air.simdgroup_matrix_8x8
+ * is explicitly refused), multiple basic blocks, multiple functions, legacy
+ * pointer/aggregate/float types, wide/float/aggregate constants, metadata
+ * records other than the minimal set, and unknown module/type/function records.
+ * No full LLVM IR text/dialect is claimed; the text emitter emits only this
+ * canonical subset (documented in docs/item303-llvm-free-air-decode.md).
+ *
+ * Gate/default/cache/legacy behavior is unchanged: this API has no runtime
+ * caller and does not touch cache records.
+ */
+#define NVMTL_AIR_SEM_MAX_TYPES          16u
+#define NVMTL_AIR_SEM_MAX_FUNCTIONS      1u
+#define NVMTL_AIR_SEM_MAX_PARAMS         8u
+#define NVMTL_AIR_SEM_MAX_VALUES         32u
+#define NVMTL_AIR_SEM_MAX_CONSTANTS      16u
+#define NVMTL_AIR_SEM_MAX_METADATA       32u
+#define NVMTL_AIR_SEM_MAX_MD_OPERANDS    16u
+#define NVMTL_AIR_SEM_MAX_NAME           64u
+#define NVMTL_AIR_SEM_MAX_STRING         64u
+#define NVMTL_AIR_SEM_MAX_TRIPLE         64u
+#define NVMTL_AIR_SEM_MAX_DATALAYOUT     128u
+#define NVMTL_AIR_SEM_MAX_TEXT           4096u
+#define NVMTL_AIR_SEM_NO_INDEX           UINT32_MAX
+
+#define NVMTL_AIR_SEM_TYPE_VOID      0u
+#define NVMTL_AIR_SEM_TYPE_INTEGER   1u
+#define NVMTL_AIR_SEM_TYPE_POINTER   2u
+#define NVMTL_AIR_SEM_TYPE_FUNCTION  3u
+
+typedef struct {
+    uint32_t kind;
+    uint32_t int_bits;
+    uint32_t addrspace;
+    uint32_t ret_type;
+    uint32_t param_count;
+    uint32_t param_types[NVMTL_AIR_SEM_MAX_PARAMS];
+} nvmtl_air_sem_type_t;
+
+#define NVMTL_AIR_SEM_CONST_INTEGER  1u
+#define NVMTL_AIR_SEM_CONST_NULL     2u
+
+typedef struct {
+    uint32_t kind;
+    uint32_t type_id;
+    uint32_t bit_width;
+    uint32_t value_id;
+    uint64_t bits;
+    int64_t  signed_value;
+} nvmtl_air_sem_const_t;
+
+#define NVMTL_AIR_SEM_VALUE_NONE     0u
+#define NVMTL_AIR_SEM_VALUE_FUNCTION 1u
+#define NVMTL_AIR_SEM_VALUE_CONSTANT 2u
+#define NVMTL_AIR_SEM_VALUE_ARGUMENT 3u
+
+typedef struct {
+    uint32_t kind;
+    uint32_t type_id;
+    uint32_t index;       /* function index, constant index, or argument index */
+} nvmtl_air_sem_value_t;
+
+#define NVMTL_AIR_SEM_LINK_EXTERNAL  0u
+#define NVMTL_AIR_SEM_LINK_INTERNAL  3u
+
+typedef struct {
+    char     name[NVMTL_AIR_SEM_MAX_NAME];
+    uint32_t value_id;
+    uint32_t type_id;
+    uint32_t linkage;
+    uint32_t ret_type;
+    uint32_t param_count;
+    uint32_t param_types[NVMTL_AIR_SEM_MAX_PARAMS];
+    uint32_t block_count;
+    int      has_return;
+    int      return_void;
+    uint32_t return_type_id;
+    uint32_t return_value_id;      /* value id of returned constant/argument */
+    uint32_t return_const_index;   /* constants[] index or NVMTL_AIR_SEM_NO_INDEX */
+    uint64_t return_bits;
+    int64_t  return_signed;
+} nvmtl_air_sem_function_t;
+
+#define NVMTL_AIR_SEM_MD_STRING      1u
+#define NVMTL_AIR_SEM_MD_VALUE       2u
+#define NVMTL_AIR_SEM_MD_NODE        3u
+
+typedef struct {
+    uint32_t kind;
+    char     string[NVMTL_AIR_SEM_MAX_STRING];
+    uint32_t value_type_id;
+    uint32_t value_id;
+    uint32_t operand_count;
+    int32_t  operands[NVMTL_AIR_SEM_MAX_MD_OPERANDS]; /* -1 null, else metadata index */
+} nvmtl_air_sem_md_t;
+
+#define NVMTL_AIR_SEM_STAGE_NONE     0u
+#define NVMTL_AIR_SEM_STAGE_KERNEL   1u
+#define NVMTL_AIR_SEM_STAGE_VERTEX   2u
+#define NVMTL_AIR_SEM_STAGE_FRAGMENT 3u
+
+typedef struct {
+    uint32_t version;
+    int      has_version;
+    char     triple[NVMTL_AIR_SEM_MAX_TRIPLE];
+    int      has_triple;
+    char     datalayout[NVMTL_AIR_SEM_MAX_DATALAYOUT];
+    int      has_datalayout;
+    uint32_t type_count;
+    nvmtl_air_sem_type_t types[NVMTL_AIR_SEM_MAX_TYPES];
+    uint32_t value_count;          /* module-level value ids (0..value_count-1) */
+    nvmtl_air_sem_value_t values[NVMTL_AIR_SEM_MAX_VALUES];
+    uint32_t const_count;
+    nvmtl_air_sem_const_t constants[NVMTL_AIR_SEM_MAX_CONSTANTS];
+    uint32_t func_count;
+    nvmtl_air_sem_function_t functions[NVMTL_AIR_SEM_MAX_FUNCTIONS];
+    uint32_t md_count;
+    nvmtl_air_sem_md_t metadata[NVMTL_AIR_SEM_MAX_METADATA];
+    uint32_t air_stage;
+    char     air_entry_name[16];
+    uint32_t air_entry_node;
+    uint32_t air_entry_function;
+    uint32_t air_outputs_node;
+    uint32_t air_inputs_node;
+} nvmtl_air_sem_module_t;
+
+/*
+ * Decode the minimal checked semantic subset from container bytes. Returns
+ * NVMTL_AIR_DECODE_OK only for the documented subset; every unsupported
+ * semantic construct fails closed with structured diagnostics. `info` is
+ * required; `err` is optional. `mod` is zeroed and filled only on success.
+ */
+int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
+                              nvmtl_air_decode_info_t *info,
+                              nvmtl_air_sem_module_t *mod,
+                              nvmtl_air_decode_error_t *err);
+
+/*
+ * Emit the canonical LLVM-IR-text subset for a module produced by
+ * nvmtl_air_decode_semantic(). This is not a general LLVM AsmWriter: only the
+ * documented subset is printed, with metadata-node ids assigned in bitcode
+ * order. Returns NVMTL_AIR_DECODE_ERR_OVERSIZE when out_cap is too small.
+ */
+int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
+                             char *out, size_t out_cap, size_t *out_len,
+                             nvmtl_air_decode_error_t *err);
 
 #ifdef __cplusplus
 }
