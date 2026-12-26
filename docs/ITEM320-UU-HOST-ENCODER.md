@@ -1,8 +1,9 @@
 # Item 320 — UU Remote host VCN encoder selection (offline status)
 
-Status: **offline implementation and CPU-only validation complete; live session acceptance
-not performed.** No live files, trust manifests, kexts, settings, apps, or GPU workloads
-were touched.
+Status: **offline implementation, owner-approved staged deployment, live diagnosis, and
+late-registration fix complete; live re-acceptance is still pending a rebuilt deployment.**
+The original static encoder-plugin entries did not register on macOS 26 x86_64; see the
+follow-up section for the isolated evidence and the fix in `NVEncVT_Register`.
 
 ## Evidence
 
@@ -104,3 +105,67 @@ were touched.
 4. Rollback: restore the prior library and bundle from staged backups, regenerate
    `NMTrustList.kext` with default flags (no video plugin opt-in), rebuild AuxKC preserving
    all existing kexts, and confirm VCN counters return to baseline with no new faults.
+
+
+## Follow-up: live deployment result, root cause isolation, and late-registration fix
+
+After the owner-approved staged deployment and reboot, the live host had the 20-entry
+`NMTrustList` active (`debug.nmtrust_hashes=20`), all five AuxKC members intact, health PASS
+8/8, and zero VCN error/reset/fault counters. During an active UU host session (ScreenCaptureKit
+1280x800 at scale 2 -> 1728x1080, 03:10:23 through 03:12:41), 13 five-second samples kept
+`debug.phx_vcn_encodes=0` (delta 0 at every point), `decodes=2`, errors/resets 0; `VTEncoderXPCService`
+CPU was 63-78% and it loaded AppleH264SW, while the VCN library was not mapped. Logs showed the
+expected LTRC rejection `-12902` (`Hardware support is not available` / `Low latency RC mode
+requires hardware encoder`) followed by software fallback, plus three startup
+`VTVideoEncoderSelection` / `VT-CS` `-12908` errors in `UURemoteServer`.
+
+Isolated fresh-process checks separated the failure modes:
+
+- `VTCopyVideoEncoderList` first call returns 15 stock software encoders and no NullArc entries;
+  a second call returns 18 with the three dynamically registered NullArc encoders
+  (`org.nullarc.phxvcnvt.encoder.avc`, `...hevc`, plus the HEVC-with-alpha alias).
+  `NVMTL_VCNVT=0` keeps all passes at 15. `VTCopyVideoDecoderList` similarly shows only dynamic
+  NullArc decoders (5 on pass 0, 11 after warm-up); none of the static
+  `org.nullarc.phxvcnvt.plugin.*` IDs from `PhxVcnVideoDecoder.bundle` appear for either decoder or
+  encoder entries, even with `PHXVCNVT_NO_ENCODER=1` disabling dynamic encoder registration.
+- When NVMTLDriver maps before `VTCompressionSessionCreate` (for example an explicit
+  `MTLCreateSystemDefaultDevice()` first), default and `RequireHardwareAcceleratedVideoEncoder`
+  H.264/HEVC sessions select `org.nullarc.phxvcnvt.encoder.*` with hardware=true in-process and
+  call the VCN factory once; no new VTEncoderXPCService is spawned.
+- In a fresh process with no prewarm, default/EnableHW sessions select Apple software encoders
+  and `RequireHardware` or an explicit NullArc `EncoderID` returns `-12908`;
+  LTRC+RequireHardware returns `-12902` before selection. The first VideoToolbox call can map
+  NVMTLDriver inside `VTCompressionSessionCreate`; the former `insideCompressionSessionCreate()`
+  guard made `NVEncVT_Register` return `-12908` without registering, and `NVMTLDriver`'s one-shot
+  `NMXVT_Register` never retried, so later UU sessions had no VCN encoder. Passing
+  `PHXVCNT_LATE=1` (the existing opt-in) makes registration survive and the next session select
+  the VCN encoder while the first in-create attempt still fails; this was the basis for the fix.
+
+Static bundle control and signing note: `fs_usage` shows VideoToolbox traverses
+`/Library/Video/Plug-Ins/PhxVcnVideoDecoder.bundle` (a symlink into PhxGPU), reads its
+`Info.plist`, executable, and code-signature files, but never maps or registers its static entries.
+The same bundle's decoder entries are also absent, so this is a bundle-level registration omission,
+not an encoder-only rejection. The plugin is ad-hoc signed (Security flags=2, no platform
+identifier), while stock plugins are Apple-platform signed (flags=0, platform identifier 26) and
+pass an `anchor apple` requirement; the plugin fails that requirement (`-67050`). Basic
+`SecStaticCodeCheckValidity` returns 0 for both, and the AMFI `-423` message alone is not proof of
+the registry omission. Public VideoToolbox headers expose no third-party encoder plug-in
+registration API; MediaExtension covers third-party video decoders, not encoders. Removing the
+static-path dependency from the live encoder path is therefore the project-side fix; future
+static plug-in support would require an Apple-supported signed mechanism.
+
+Fix and regression:
+
+- `src/nmplugin/phxvcnvt_encoder.mm`: removed the `insideCompressionSessionCreate()` early return
+  in `NVEncVT_Register`; registration during `VTCompressionSessionCreate` now proceeds and is
+  visible to subsequent sessions (the first session that triggered driver mapping may still fall
+  back once).
+- `tests/test_phx_vcn_vt_late_register.cpp` + `tests/late_register_hook.cpp`: isolated regression
+  calls `NVEncVT_Register` from a synthetic stack frame whose symbol contains
+  `VTCompressionSessionCreate`. Before the fix it fails with `late_register_rc=-12908,
+  is_registered=0`; after the fix `late_register_rc=0, is_registered=1` and both encoder IDs are
+  present in `VTCopyVideoEncoderList`, with zero factory/live-object calls and no forced transport.
+- Live re-acceptance still requires deploying rebuilt byte-identical `libphxvcnvt.dylib`,
+  `libnmxvt.dylib`, and `libnvencvt.dylib` copies through the standard staged trust/AuxKC path
+  and running a fresh active UU session; the static bundle path did not register on the
+  observed macOS 26 x86_64 host.

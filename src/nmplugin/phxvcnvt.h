@@ -75,8 +75,9 @@ PHXVCNVT_EXPORT int PhxVcnVtLiveDecoderObjects(void);
 
 // Registers VCN 4.0.2 H.264 ('avc1') and HEVC ('hvc1') hardware encoders via
 // VTRegisterVideoEncoderWithInfo. Also exported under NVEncVT_Register for NVMTLDriver's existing
-// encoder hook. Skips registration inside VTDecoderXPCService or mid-VTCompressionSessionCreate
-// (unless PHXVCNVT_LATE=1). Returns 0 on success.
+// encoder hook. Skips registration inside VTDecoderXPCService; registration during
+// VTCompressionSessionCreate is allowed (NVMTLDriver may map under the first VideoToolbox call)
+// and remains effective for subsequent sessions. Returns 0 on success.
 PHXVCNVT_EXPORT int NVEncVT_Register(int rating);
 
 // 1 when an encode transport is available (test-injected phx_vcn::Transport or live kernel

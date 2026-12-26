@@ -5,8 +5,11 @@
 //  AMD Radeon 780M VCN 4.0.2 via phx_vcn::EncodeSession over PhxBringupVcnTransport
 //  (PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE).
 //
-//  Registration, vtable packing, backtrace guard, and keyframe sync-flag semantics follow
+//  Registration, vtable packing, and keyframe sync-flag semantics follow
 //  nullmoth/nvidia-macos-driver vendor/nvenc/vt/nvencvt.c (MIT, Copyright (c) 2026 mickys).
+//  Unlike upstream nvencvt.c, late registration during VTCompressionSessionCreate is allowed:
+//  NVMTLDriver can map while the first VideoToolbox call is in flight, and its one-shot
+//  NMXVT_Register must persist the encoder registration for subsequent session selection.
 //
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -15,7 +18,6 @@
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <execinfo.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -937,18 +939,6 @@ OSStatus createEncoderInstance(FourCharCode codec, CFAllocatorRef alloc, VTVideo
     return noErr;
 }
 
-bool insideCompressionSessionCreate() {
-    void *bt[48];
-    const int n = backtrace(bt, 48);
-    for (int i = 0; i < n; ++i) {
-        Dl_info di{};
-        if (dladdr(bt[i], &di) && di.dli_sname &&
-            strstr(di.dli_sname, "VTCompressionSessionCreate") != nullptr)
-            return true;
-    }
-    return false;
-}
-
 typedef OSStatus (*RegisterEncFn)(FourCharCode, CFDictionaryRef, void *);
 
 OSStatus registerOneEncoder(RegisterEncFn regFn, FourCharCode codec, CFStringRef implId,
@@ -1052,9 +1042,10 @@ int NVEncVT_Register(int rating) {
     if (proc && strcmp(proc, "VTDecoderXPCService") == 0)
         return 0;
 
-    // Guard against late plugin load mid-VTCompressionSessionCreate (mirrors nvencvt.c).
-    if (!getenv("PHXVCNVT_LATE") && insideCompressionSessionCreate())
-        return kVTCouldNotFindVideoEncoderErr;
+    // Allow registration while VTCompressionSessionCreate is on the stack. NVMTLDriver may map
+    // during the first VideoToolbox call (its +load / initWithAcceleratorPort path runs under
+    // VTCompressionSessionCreate); registering here returns success and becomes visible to later
+    // session creation instead of leaving the one-shot NMXVT_Register with no encoders registered.
 
     auto regFn =
         reinterpret_cast<RegisterEncFn>(dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo"));
