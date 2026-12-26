@@ -418,7 +418,7 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
 	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c \
 	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c \
-	    src/nmplugin/nvmtl_air_nir_loader.c -o "$$tmp"; \
+	    src/nmplugin/nvmtl_air_nir_loader.c -o "$$tmp" && \
 	mv -f "$$tmp" "$@" && rm -rf "$$tmp.dSYM" && trap - EXIT HUP INT TERM
 
 # Stage 3 Phase 5 offline loader suite: strict opt-in selection, no-dlopen default invariant, missing-dylib /
@@ -439,7 +439,7 @@ $(TEST_BIN_DIR)/test_air_nir_loader: tests/test_air_nir_loader.c \
 	trap 'rm -rf "$$tmp" "$$tmp.dSYM"' EXIT HUP INT TERM; \
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_air_nir_loader.c \
-	    src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_compute.c -o "$$tmp"; \
+	    src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_compute.c -o "$$tmp" && \
 	mv -f "$$tmp" "$@" && rm -rf "$$tmp.dSYM" && trap - EXIT HUP INT TERM
 
 # Stage 3 Phase 16 offline disk ISA cache glue suite: key identity, cold miss -> store -> warm hit byte-for-byte
@@ -3153,7 +3153,7 @@ $(TEST_BIN_DIR)/test_wave18c_integration_cross_track: tests/test_wave18c_integra
 	    src/nmplugin/nvmtl_air_nir_loader.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
-	    src/nmplugin/nvmtl_pm4_compute.c -lm -o "$$tmp"; \
+	    src/nmplugin/nvmtl_pm4_compute.c -lm -o "$$tmp" && \
 	mv -f "$$tmp" "$@" && rm -rf "$$tmp.dSYM" && trap - EXIT HUP INT TERM
 
 .PHONY: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration test-wave18c check-wave18c
