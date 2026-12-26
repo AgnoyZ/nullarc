@@ -391,7 +391,7 @@ $(TEST_BIN_DIR)/test_nmplugin_app_profile: tests/test_nmplugin_app_profile.c \
 $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c \
         src/nmplugin/nvmtl_compute_backend.h src/nmplugin/nvmtl_pm4_compute.h \
         src/nmplugin/nvmtl_gfx1103_vecadd_u32.h src/nmplugin/nvmtl_gfx1103_reduce_u32.h \
-        src/nmplugin/nvmtl_gfx1103_vecadd_spv.h \
+        src/nmplugin/nvmtl_gfx1103_vecadd_spv.h src/nmplugin/nvmtl_app_profile.h \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h \
         src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
         src/nmplugin/nvmtl_radv_binary.h src/nmplugin/nvmtl_radv_binary.c \
@@ -401,16 +401,24 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
         src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
         src/nmplugin/nvmtl_air_nir_abi.h src/nmplugin/nvmtl_air_nir_loader.h \
         src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_air_nir_isa_cache.h src/nmplugin/nvmtl_air_nir_isa_cache.c \
+        src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
+        src/nmplugin/nvmtl_air_nir_gfx_layout.h src/nmplugin/nvmtl_air_nir_gfx_layout.c \
+        src/nmplugin/nvmtl_air_nir_fc_encode.h src/nmplugin/nvmtl_air_nir_fc_encode.c \
+        src/nmplugin/nvmtl_gfx11_spi_baryc.h src/nmplugin/nvmtl_file_safety.h \
         src/nmplugin/nvmtl_gfx1103_vecadd_set0_u32.h \
         src/nmplugin/nvmtl_gfx1103_matmul_f32.h src/nmplugin/nvmtl_gfx1103_matmul_f32_spv.h \
         src/nmplugin/nvmtl_gfx1103_conv2d_f32.h src/nmplugin/nvmtl_gfx1103_conv2d_f32_spv.h \
         src/nmplugin/nvmtl_gfx1103_reduce_f32.h src/nmplugin/nvmtl_gfx1103_reduce_f32_spv.h Makefile | $(TEST_BIN_DIR)
+	tmp="$@.tmp.$$$$"; \
+	trap 'rm -rf "$$tmp" "$$tmp.dSYM"' EXIT HUP INT TERM; \
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_pm4_compute.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
 	    src/nmplugin/nvmtl_radv_binary.c src/nmplugin/nvmtl_native_compute.c \
 	    src/nmplugin/nvmtl_native_runtime.c src/nmplugin/nvmtl_native_async.c \
-	    src/nmplugin/nvmtl_air_nir_loader.c -o $@
+	    src/nmplugin/nvmtl_air_nir_loader.c -o "$$tmp"; \
+	mv -f "$$tmp" "$@" && rm -rf "$$tmp.dSYM" && trap - EXIT HUP INT TERM
 
 # Stage 3 Phase 5 offline loader suite: strict opt-in selection, no-dlopen default invariant, missing-dylib /
 # unsupported-request fail-closed refusals, and synthetic direct / overflow-argument-table / GFX11-scratch PM4
@@ -421,12 +429,17 @@ $(TEST_BIN_DIR)/test_air_nir_loader: tests/test_air_nir_loader.c \
         src/nmplugin/nvmtl_air_nir_isa_cache.c src/nmplugin/nvmtl_native_isa_cache.h \
         src/nmplugin/nvmtl_native_isa_cache.c src/nmplugin/nvmtl_native_compute.h \
         src/nmplugin/nvmtl_native_compute.c src/nmplugin/nvmtl_pm4_compute.h \
+        src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_compute_backend.h \
+        src/nmplugin/nvmtl_file_safety.h src/nmplugin/nvmtl_gfx11_spi_baryc.h \
         src/nmplugin/nvmtl_air_nir_gfx_layout.h src/nmplugin/nvmtl_air_nir_gfx_layout.c \
         src/nmplugin/nvmtl_air_nir_fc_encode.h src/nmplugin/nvmtl_air_nir_fc_encode.c \
         src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_wave_size.h Makefile | $(TEST_BIN_DIR)
+	tmp="$@.tmp.$$$$"; \
+	trap 'rm -rf "$$tmp" "$$tmp.dSYM"' EXIT HUP INT TERM; \
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_air_nir_loader.c \
-	    src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_compute.c -o $@
+	    src/nmplugin/nvmtl_pm4_compute.c src/nmplugin/nvmtl_native_compute.c -o "$$tmp"; \
+	mv -f "$$tmp" "$@" && rm -rf "$$tmp.dSYM" && trap - EXIT HUP INT TERM
 
 # Stage 3 Phase 16 offline disk ISA cache glue suite: key identity, cold miss -> store -> warm hit byte-for-byte
 # parity (compute VS/PS/FC distinct keys), corrupt/truncated/stale-ABI rejection, kill-switch, concurrent
@@ -3123,6 +3136,8 @@ $(TEST_BIN_DIR)/test_wave18c_integration_cross_track: tests/test_wave18c_integra
         src/nmplugin/nvmtl_pm4_gfx11_render.h src/nmplugin/nvmtl_pm4_gfx11_render.c \
         src/nmplugin/nvmtl_pm4_gfx11_tex.h src/nmplugin/nvmtl_pm4_gfx11_tex.c \
         src/nmplugin/nvmtl_pm4_compute.h src/nmplugin/nvmtl_pm4_compute.c Makefile | $(TEST_BIN_DIR)
+	tmp="$@.tmp.$$$$"; \
+	trap 'rm -rf "$$tmp" "$$tmp.dSYM"' EXIT HUP INT TERM; \
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_multipass.c \
@@ -3137,7 +3152,8 @@ $(TEST_BIN_DIR)/test_wave18c_integration_cross_track: tests/test_wave18c_integra
 	    src/nmplugin/nvmtl_air_nir_loader.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_tex.c \
-	    src/nmplugin/nvmtl_pm4_compute.c -lm -o $@
+	    src/nmplugin/nvmtl_pm4_compute.c -lm -o "$$tmp"; \
+	mv -f "$$tmp" "$@" && rm -rf "$$tmp.dSYM" && trap - EXIT HUP INT TERM
 
 .PHONY: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration test-wave18c check-wave18c
 test-wave18c-nm1: $(TEST_BIN_DIR)/test_air_nir_loader

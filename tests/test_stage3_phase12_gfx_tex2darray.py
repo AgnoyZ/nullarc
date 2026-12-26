@@ -38,10 +38,13 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from nullarc_test_build import ensure_air_nir_loader_bin, ensure_native_compute_backend_bin
 POC_DIR = ROOT / "tools/stage3_air_nir_poc"
 FIXTURES = ROOT / "tests/fixtures/stage3_air"
 ABI_H = ROOT / "src/nmplugin/nvmtl_air_nir_abi.h"
@@ -113,38 +116,12 @@ def clean_env(extra=None):
     return env
 
 
-def _ensure_bin(bin_path: Path, srcs, cmd) -> Path:
-    if bin_path.is_file():
-        bm = bin_path.stat().st_mtime
-        if all(not p.exists() or p.stat().st_mtime <= bm for p in srcs):
-            return bin_path
-    bin_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(cmd, check=True, cwd=str(ROOT))
-    return bin_path
-
-
 def ensure_loader_bin() -> Path:
-    srcs = [LOADER_TEST_C, LOADER_C, LOADER_H, ABI_H, PM4_C, NATIVE_C]
-    cmd = [
-        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Isrc/nmplugin",
-        str(LOADER_TEST_C), str(LOADER_C), str(PM4_C), str(NATIVE_C), "-o", str(LOADER_BIN),
-    ]
-    return _ensure_bin(LOADER_BIN, srcs, cmd)
+    return ensure_air_nir_loader_bin(ROOT)
 
 
 def ensure_native_bin() -> Path:
-    srcs = [NATIVE_TEST_C, PM4_C, PM4_TEX_C, PM4_TEX_H, RADV_BINARY_C, NATIVE_C,
-            NATIVE_RUNTIME_C, ASYNC_C, ASYNC_H, LOADER_C, LOADER_H, ABI_H,
-            NATIVE_ABI_H, NATIVE_DRIVER_H]
-    cmd = [
-        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Isrc/nmplugin",
-        str(NATIVE_TEST_C), str(PM4_C), str(PM4_TEX_C), str(RADV_BINARY_C),
-        str(NATIVE_C), str(NATIVE_RUNTIME_C), str(ASYNC_C), str(LOADER_C),
-        "-o", str(NATIVE_TEST_BIN),
-    ]
-    return _ensure_bin(NATIVE_TEST_BIN, srcs, cmd)
+    return ensure_native_compute_backend_bin(ROOT)
 
 
 def run_loader(args, env_extra=None):

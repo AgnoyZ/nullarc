@@ -28,6 +28,8 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from nullarc_test_build import ensure_air_nir_loader_bin
 POC_DIR = ROOT / "tools/stage3_air_nir_poc"
 FIXTURES = ROOT / "tests/fixtures/stage3_air"
 FRONTEND_C = POC_DIR / "air_nir_frontend.c"
@@ -98,25 +100,7 @@ def clean_env(extra=None):
 
 
 def ensure_loader_bin() -> Path:
-    srcs = [LOADER_TEST_C, ROOT / "src/nmplugin/nvmtl_air_nir_loader.c",
-            ROOT / "src/nmplugin/nvmtl_air_nir_loader.h",
-            ROOT / "src/nmplugin/nvmtl_air_nir_abi.h",
-            ROOT / "src/nmplugin/nvmtl_native_compute.c",
-            ROOT / "src/nmplugin/nvmtl_pm4_compute.c"]
-    if LOADER_BIN.is_file():
-        bm = LOADER_BIN.stat().st_mtime
-        if all(not p.exists() or p.stat().st_mtime <= bm for p in srcs):
-            return LOADER_BIN
-    LOADER_BIN.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Isrc/nmplugin",
-        str(LOADER_TEST_C), str(ROOT / "src/nmplugin/nvmtl_air_nir_loader.c"),
-        str(ROOT / "src/nmplugin/nvmtl_pm4_compute.c"),
-        str(ROOT / "src/nmplugin/nvmtl_native_compute.c"), "-o", str(LOADER_BIN),
-    ]
-    subprocess.run(cmd, check=True, cwd=str(ROOT))
-    return LOADER_BIN
+    return ensure_air_nir_loader_bin(ROOT)
 
 
 def parse_kv(line: str):

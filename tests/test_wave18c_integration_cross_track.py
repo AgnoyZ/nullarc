@@ -32,9 +32,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from nullarc_test_build import ensure_air_nir_loader_bin, ensure_binary
 SRC = ROOT / "src" / "nmplugin"
 FIXTURES = ROOT / "tests" / "fixtures" / "stage3_air_nir"
 LOADER_TEST_C = ROOT / "tests" / "test_air_nir_loader.c"
@@ -103,40 +106,16 @@ def available_dylib() -> Path | None:
 
 
 def ensure_loader_bin() -> Path:
-    sources = [LOADER_TEST_C, LOADER_C, SRC / "nvmtl_air_nir_abi.h",
-               SRC / "nvmtl_pm4_compute.c", SRC / "nvmtl_native_compute.c",
-               GFX_LAYOUT_H, GFX_LAYOUT_C, BARYC_H]
-    if LOADER_BIN.is_file():
-        bm = LOADER_BIN.stat().st_mtime
-        if all(not p.exists() or p.stat().st_mtime <= bm for p in sources):
-            return LOADER_BIN
-    LOADER_BIN.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-           "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Isrc/nmplugin",
-           str(LOADER_TEST_C), str(LOADER_C), str(SRC / "nvmtl_pm4_compute.c"),
-           str(SRC / "nvmtl_native_compute.c"), "-o", str(LOADER_BIN)]
-    r = subprocess.run(nice_argv(cmd), cwd=str(ROOT), capture_output=True, text=True,
-                       timeout=900, env=clean_env())
-    if r.returncode != 0:
-        raise AssertionError(f"compile test_air_nir_loader failed:\n{r.stdout}\n{r.stderr}")
-    return LOADER_BIN
+    return ensure_air_nir_loader_bin(ROOT, env=clean_env(), timeout=900, nice=True)
 
 
 def ensure_harness_bin() -> Path:
     sources = [INT_C, ROOT / "Makefile"] + [SRC / s for s in INT_SOURCES]
-    if INT_BIN.is_file():
-        bm = INT_BIN.stat().st_mtime
-        if all(not p.exists() or p.stat().st_mtime <= bm for p in sources):
-            return INT_BIN
-    INT_BIN.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Isrc/nmplugin",
            str(INT_C), *[str(SRC / s) for s in INT_SOURCES], "-lm", "-o", str(INT_BIN)]
-    r = subprocess.run(nice_argv(cmd), cwd=str(ROOT), capture_output=True, text=True,
-                       timeout=900, env=clean_env())
-    if r.returncode != 0:
-        raise AssertionError(f"compile wave18c integration harness failed:\n{r.stdout}\n{r.stderr}")
-    return INT_BIN
+    return ensure_binary(INT_BIN, sources, cmd, cwd=ROOT, env=clean_env(),
+                         timeout=900, nice=True)
 
 
 def run_loader(args, env_extra=None):

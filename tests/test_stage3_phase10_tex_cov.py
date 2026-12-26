@@ -30,9 +30,12 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from nullarc_test_build import ensure_air_nir_loader_bin
 POC_DIR = ROOT / "tools/stage3_air_nir_poc"
 FIXTURES = ROOT / "tests/fixtures/stage3_air"
 ABI_H = ROOT / "src/nmplugin/nvmtl_air_nir_abi.h"
@@ -84,19 +87,7 @@ def clean_env(extra=None):
 
 
 def ensure_loader_bin() -> Path:
-    srcs = [LOADER_TEST_C, LOADER_C, LOADER_H, ABI_H, PM4_C, NATIVE_C]
-    if LOADER_BIN.is_file():
-        bm = LOADER_BIN.stat().st_mtime
-        if all(not p.exists() or p.stat().st_mtime <= bm for p in srcs):
-            return LOADER_BIN
-    LOADER_BIN.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
-        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Isrc/nmplugin",
-        str(LOADER_TEST_C), str(LOADER_C), str(PM4_C), str(NATIVE_C), "-o", str(LOADER_BIN),
-    ]
-    subprocess.run(cmd, check=True, cwd=str(ROOT))
-    return LOADER_BIN
+    return ensure_air_nir_loader_bin(ROOT)
 
 
 def run_loader(args, env_extra=None):
