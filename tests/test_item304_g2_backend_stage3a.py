@@ -234,10 +234,12 @@ def audit_sources(failures: list[str]) -> None:
             if bad in code:
                 failures.append(f"{rel}: isolated header references {bad!r}")
 
-    # Unwired in existing runtime/AIR/gate files: no existing production source may reference
-    # the stage 3A contracts. The isolated Item 309 stage 3B adapter files are the only
-    # permitted consumers; they do not wire the runtime/default path.
-    new_names = {pathlib.Path(p).name for p in PROD_FILES} | set(STAGE3B_ADAPTER_FILES)
+    # Scoped stage 3C wiring: only the single production runtime consumer reaches the stage 3A
+    # contracts, and only through the checked Item 309 adapter. All other existing runtime/AIR/gate
+    # files remain unwired.
+    new_names = {pathlib.Path(p).name for p in PROD_FILES} | set(STAGE3B_ADAPTER_FILES) | {
+        "nvmtl_native_render_g2_runtime.c",
+    }
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
         if p.name in new_names or p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
@@ -252,7 +254,13 @@ def audit_sources(failures: list[str]) -> None:
             "NVMTL_G2_BACKEND_OPS_ABI_VERSION",
         ):
             if tok in text:
-                failures.append(f"stage 3A must stay unwired; {p.name} references {tok}")
+                failures.append(f"stage 3A contract consumer outside scoped runtime wiring; {p.name} references {tok}")
+    rt_c_wired = read("src/nmplugin/nvmtl_native_render_g2_runtime.c")
+    if "nvmtl_g2_runtime_adapter_build_and_commit(" not in rt_c_wired:
+        failures.append("stage 3C runtime does not consume the checked adapter boundary")
+    for direct in ("nvmtl_g2_backend_build_and_commit(", "nvmtl_g2_pipeline_shape_build("):
+        if direct in rt_c_wired:
+            failures.append(f"stage 3C runtime bypasses the checked adapter via {direct!r}")
 
     # No public unchecked handoff: the former caller-supplied/prebuilt-shape submit entry point
     # must not reappear in any production/test source or documentation.

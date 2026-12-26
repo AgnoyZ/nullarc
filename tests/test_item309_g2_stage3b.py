@@ -18,8 +18,8 @@ Audits the isolated production adapter plus stage 3A contracts:
     framework/dlopen/env/subprocess code or strings;
   - adapter object imports only libc stack/memory and the checked backend-ops
     entry point (no runtime/loader/translator symbols);
-  - existing runtime/AIR/ObjC/gate files stay unwired from the adapter and
-    default-OFF standalone gate; frozen G2 invariants unchanged;
+  - runtime wiring is scoped to nvmtl_native_render_g2_runtime.c (stage 3C); every other
+    runtime/AIR/ObjC/gate file stays unwired; default-OFF standalone gate & frozen invariants unchanged;
   - test binary linked dependencies contain only system/sanitizer runtimes.
 
 Strictly offline. No GPU/Metal/IOKit calls, no live-state reads/writes, no
@@ -313,8 +313,11 @@ def audit_sources(failures: list[str]) -> None:
         if isolated in map_text:
             failures.append(f"shape->FB map must stay isolated from {isolated!r}")
 
-    # Existing runtime/AIR/gate files must remain unwired from stage 3A/3B contracts.
-    allowed_consumers = {pathlib.Path(p).name for p in PROD_FILES}
+    # Existing runtime/AIR/gate files must remain unwired from stage 3A/3B contracts, except the
+    # single Item 315 stage 3C production consumer: nvmtl_native_render_g2_runtime.c. That wiring is
+    # asserted positively below; every other production file stays unwired.
+    runtime_wired = "nvmtl_native_render_g2_runtime.c"
+    allowed_consumers = {pathlib.Path(p).name for p in PROD_FILES} | {runtime_wired}
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
         if p.name in allowed_consumers or p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
@@ -329,10 +332,39 @@ def audit_sources(failures: list[str]) -> None:
             "NVMTL_G2_PIPELINE_SHAPE_ABI_VERSION", "NVMTL_G2_BACKEND_OPS_ABI_VERSION",
         ):
             if tok in text:
-                failures.append(f"existing production file {p.name} references {tok} (default path must stay unwired)")
+                failures.append(f"existing production file {p.name} references {tok} (outside the scoped stage 3C runtime consumer)")
         if p.name != "nvmtl_g2_standalone_gate.h":
             if "NVMTL_RENDER_G2_STANDALONE" in text or "nvmtl_g2_standalone_parse_gate" in text:
                 failures.append(f"standalone gate unwired invariant violated by {p.name}")
+
+    # Stage 3C production wiring: the runtime alone consumes the adapter and contextual shape->FB map
+    # with fresh committed shape construction and the emitter-domain reject mapper kept separate.
+    rt_c_wired = read("src/nmplugin/nvmtl_native_render_g2_runtime.c")
+    for tok in (
+        '#include "nvmtl_g2_runtime_adapter.h"',
+        '#include "nvmtl_g2_shape_fb_map.h"',
+        "nvmtl_g2_committed_shape_init(",
+        "g2_rt_commit_shape_for_draw(",
+        "nvmtl_g2_runtime_adapter_build_and_commit(",
+        "nvmtl_g2_shape_reject_to_fb(",
+        "g2_rt_committed_shape_usable(",
+        "g2_rt_shape_depth_state(",
+        "g2_rt_shape_raster_state(",
+        "g2_rt_shape_blend_state(",
+        "g2_rt_emitter_reject_bits_to_fb(",
+    ):
+        if tok not in rt_c_wired:
+            failures.append(f"stage 3C runtime wiring missing token: {tok!r}")
+    for forbidden_direct in ("nvmtl_g2_pipeline_shape_build(", "nvmtl_g2_backend_build_and_commit(",
+                             "g2_rt_reject_bits_to_fb("):
+        if forbidden_direct in rt_c_wired:
+            failures.append(f"stage 3C runtime must not call {forbidden_direct!r} directly")
+    build_sh = read("src/nmplugin/build.sh")
+    makefile_wired = read("Makefile")
+    for unit in ("nvmtl_g2_pipeline_shape", "nvmtl_g2_backend_ops",
+                 "nvmtl_g2_runtime_adapter", "nvmtl_g2_shape_fb_map"):
+        if f"{unit}.c" not in makefile_wired or f"{unit}.o" not in build_sh:
+            failures.append(f"stage 3C plugin/test build wiring missing {unit}")
 
     # Default compatibility path anchors and frozen invariants remain intact.
     tables = read("src/phxbringup/v2/PhxV2Tables.h")
@@ -620,7 +652,7 @@ def main() -> int:
         print(f"Item 309 stage 3B: {len(failures)} failure(s)", file=sys.stderr)
         return 1
     print(f"Item 309 stage 3B: OK ({'; '.join(summaries)}); "
-          "source/symbol/dependency audit clean, adapter isolated/unwired default-OFF")
+          "source/symbol/dependency audit clean, adapter isolated; stage 3C runtime-wired, default-OFF/standalone unchanged")
     return 0
 
 
