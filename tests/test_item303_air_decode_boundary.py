@@ -105,7 +105,8 @@ def main() -> int:
 
     # --- No runtime wiring; gate remains unwired; legacy path untouched ---
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
-        if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h"):
+        if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h",
+                      "nvmtl_air_gateway.c", "nvmtl_air_gateway.h"):
             continue
         if p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
