@@ -1,0 +1,151 @@
+# Item 317 — standalone AIR cold/warm byte-to-text gateway (isolated versioned C ABI)
+
+- **Status:** isolated, CPU-only standalone gateway and dedicated build/test/docs; no production wiring, no
+  driver/plugin/runtime caller, no decoder edits, no gate change, no legacy `a1`/AIR-text cache change, no GPU,
+  IOKit, Vulkan, RADV, LLVM, live-state or hardware claim. No pending Item 316 code is used or required.
+- **Base:** `origin/main` = `12c42a1` (PR #272 merge, Item 315 stage 3C), including Item 302/303/312.
+- **Added:** `src/nmplugin/nvmtl_air_gateway.{h,c}` (original C11 gateway), `tools/item317_air_cache_gateway/
+  build_gateway.sh` (standalone build/link target), `tests/test_item317_air_cache_gateway.{c,py}`,
+  `tests/test_item317_air_gateway_link.c`, `tests/run_item317_air_cache_gateway.sh`,
+  `docs/item317-air-cache-gateway.md`. Narrow consumer-allowlist additions were made to the Item 303 audits
+  (`nvmtl_air_gateway.{c,h}` is the only allowed decoder consumer) and the dependency audit's standalone core
+  file list; no audit rule was weakened. Makefile/CI entries are self-contained and added without editing shared
+  prerequisite lines.
+
+## 1. ABI and behavior
+
+`nvmtl_air_gateway.h` declares the versioned `nullarc_air_gateway_*` C ABI
+(`NVMTL_AIR_GATEWAY_ABI_VERSION == 1`):
+
+- `nullarc_air_gateway_abi_version()` — reports the ABI version.
+- `nullarc_air_gateway_bytes_to_text(air, air_size, stage, entry_name, cache_dir, options, result, diag)` —
+  cold/warm conversion to canonical AIR LLVM IR text. `cache_dir` `NULL`/empty disables caching (cold only).
+  `options` accepts only `NVMTL_AIR_GATEWAY_OPTIONS_V1 == 0`; non-zero options fail closed.
+- `nullarc_air_gateway_free()` — releases caller-owned result text.
+- `nullarc_air_gateway_cache_key()` — pure lowercase-64-hex request identity helper (no I/O).
+- Stable status/guard-reason/cache-lookup/cache-store/cache-reason strings.
+
+The gateway calls only `nvmtl_air_decode_semantic()` and `nvmtl_air_decode_to_text()` from the existing decoder
+plus the established NVC1 record/atomic helpers (`nvmtl_cache_encode`, `nvmtl_cache_decode`,
+`nvmtl_cache_read_file`, `nvmtl_cache_write_atomic`) in `nvmtl_cache_rec.h`. It contains no dynamic loader,
+subprocess, environment-variable, device, LLVM, Vulkan, RADV, Metal or IOKit dependency and no external
+tool/runtime fallback.
+
+### 1.1 Guarded lossless subset (Item 312 frontend traps)
+
+The gateway decodes with the original semantic decoder and then enforces a narrow guard before emitting/storing
+text. Only the subset demonstrated lossless by Item 312 is admitted:
+
+- **Stages:** compute (`stage == 1`, `!air.kernel`) and empty-argument fragment (`stage == 3`,
+  `!air.fragment`). Vertex is refused before any cache hit with `ERR_UNSUPPORTED_STAGE` (the current frontend
+  cannot compile the emitted void-return vertex text).
+- **Names:** the function name/requested entry must be a bare identifier `[A-Za-z_][A-Za-z0-9_]*` (1..63
+  bytes) and match exactly; punctuation/commas/parentheses and other unsafe names fail closed (Item 312 showed
+  unquoted punctuation truncates or breaks frontend parsing).
+- **Returns:** only `ret void` is accepted (`ERR_GUARD`, reason `RETURN` otherwise). Non-void return operands
+  are refused because the compute frontend drops them (Item 312 incompatibility).
+- **Types:** only i32 integer types (including all constants and metadata index values), void, and opaque
+  pointers in address space 0 or 1. `i24` (and any other integer width/address space) fails closed with reason
+  `TYPE`; this also refuses non-i32 metadata index descriptors that the frontend skips.
+- **Metadata:** one reachable metadata graph of the demonstrated shapes only:
+  - compute scalar descriptor (5 operands): i32 index, `air.arg_type_name`/`uint`, `air.arg_name`/safe name;
+  - compute buffer descriptor (16 operands): i32 index, `air.buffer`, `air.location_index` (contiguous buffer
+    ordinal, count 1), `air.read`, `air.address_space` 1, `air.arg_type_size`, `air.arg_type_align_size`
+    (positive, align divides size), `air.arg_type_name`/`uint`, `air.arg_name`/safe name;
+  - empty fragment inputs and exactly one `air.render_target` (0..7) `air.arg_type_name`/`float4` output leaf;
+  - empty compute outputs; all metadata records must be reachable from the entry node.
+  Unsupported keys/kinds (texture/sampler/sysval keys, depth output, extra unreachable metadata, etc.) fail
+  closed with reason `METADATA`. Module triple/datalayout strings must be printable ASCII without quotes,
+  backslashes or control characters.
+- The emitted text is still produced by the existing canonical text emitter; the gateway additionally validates
+  the canonical text shape before returning or caching it.
+
+## 2. Distinct versioned cache namespace and identity
+
+- **Namespace:** `<cache_dir>/air-cache-gateway-v1/<cache-key-hex>.airgw`. Legacy AIR text leaves
+  (`<sha>.u2.a1.cll`, contract `a1`, NVC1 kind 3) and the ISA cache (`air-nir-isa-v1`, `.nmisa`) are never read,
+  written or removed by the gateway. The shared `NVMTL_CACHE_CONTRACT_VERSION` stays `a1` and
+  `NVMTL_CACHE_KIND_AIR_TEXT` stays 3.
+- **Key identity (SHA-256):** domain `nullarc-air-cache-gateway-key-v1`, gateway ABI version, decoder identity
+  (`decoder contract version << 16 | gateway decoder revision`, currently `0x00010001`), options, stage, entry
+  name, exact source length and source-bytes SHA-256.
+- **Record:** existing NVC1 header/checksum with gateway-private `NVMTL_AIR_GATEWAY_RECORD_KIND` (`0x4757`,
+  not kind 1..9), payload magic `"AGW1"`, payload version 1, fixed 168-byte header carrying ABI/decoder/stage/
+  options/source length/source SHA-256/text length/text SHA-256/NUL-padded entry, followed by canonical text.
+  Maximum payload/record sizes are bounded (`4095` text bytes, `4311` record bytes).
+- **Validation before hit:** every cache read is bounded (`nvmtl_cache_read_file` with the record cap), checks
+  regular-file/symlink state, NVC1 magic/format/kind/payload-length/checksum, payload header format, every
+  identity field, text SHA-256, and cached-text structural format (single canonical `define`, `entry:`,
+  `ret void`, stage named metadata, node lines) before returning a warm result. Corrupt, truncated, oversized,
+  stale, foreign, wrong-kind or identity-mismatched records are rejected with a reason, discarded best-effort,
+  and regenerated from the source bytes; they cannot change the output.
+- **Cold/warm:** a valid warm record returns the cached text without invoking the decoder (proven with a
+  counting decoder wrapper); a cold decode writes atomically via the established same-directory temp-file +
+  rename writer. Store failures (unwritable/missing cache root or namespace) are non-fatal and still return the
+  correct cold text; failed atomic writes clean up their temporary file; rejected input never writes a record
+  and does not even create the namespace directory.
+
+## 3. Standalone build/link and verification
+
+- `sh tools/item317_air_cache_gateway/build_gateway.sh [out.dylib]` (also `make build-item317-air-cache-gateway`)
+  builds `libnullarc_air_gateway.dylib` from the gateway and original decoder with `-fvisibility=hidden` and an
+  explicit export list containing only the nine `nullarc_air_gateway_*` symbols. `otool -L` shows only system
+  libraries; `nm -u` shows no dynamic-loader/subprocess/LLVM/Vulkan/RADV/IOKit imports; `nm -gU` exports no
+  decoder/internal symbols. A separate C consumer (`tests/test_item317_air_gateway_link.c`) links the dylib and
+  exercises the ABI.
+- `tests/run_item317_air_cache_gateway.sh` / `make test-item317-air-cache-gateway` runs the Python runner,
+  which compiles the C gateway tests under ASan/UBSan into a hermetic temp directory and exercises:
+  * cold then warm hits, exact text/identity parity, warm-hit decoder bypass and injected decoder-failure
+    no-fallback behavior;
+  * corruption (payload magic/version/ABI/reserved/length/decoder/stage/options/source size/source SHA/entry/
+    text SHA/text bytes/non-canonical text, record truncation/oversize/append/checksum/magic/wrong kind);
+  * stale/foreign valid-record swaps across source/entry/stage and legacy isolation;
+  * wrong stage/name, unsafe decoded/caller names, i24/i128-width guard, dropped return operands, unsupported
+    metadata (texture/depth/unreachable), unsupported stage, malformed/truncated/oversize containers/decoder
+    inputs;
+  * concurrent writers (forked processes writing the same key atomically), unwritable/missing/file cache roots
+    and unwritable namespace store failure without temp leftovers;
+  * pure-C metadata consumers (`nvmtl_air_nir_cache_entry_name`, graphics bindings parser) on gateway output;
+  * optional real CPU frontend compile of cold and warm gateway output through `libnullarc_air_nir.dylib`
+    (built from an external Mesa tree with `tools/stage3_air_nir_poc/build_dylib.sh`) with ISA/layout parity.
+- Frontend compile requires `MESA_DIR`/`MESA_BUILD` pointing at the external built Mesa release/debug trees
+  (same requirement and no-Mesa exit-0 skip as Item 312); without them the runner still runs all gateway/cache/
+  metadata/standalone checks and prints a clean frontend-compile SKIP. No fake frontend or Mesa substitute is
+  used.
+- Focused regression checks for Item 302/303/312 and the privacy/dependency/full offline CI runs are recorded
+  below once executed; offline tests never authorize a hardware/runtime claim.
+
+## 4. Measured results (this change, CPU-only)
+
+- `nice -n 15 make -j2 test-item317-air-cache-gateway` (no Mesa): **PASS**; 784 checks passed, frontend
+  compile skipped cleanly (`SKIP frontend`). `build-item317-air-cache-gateway` built the standalone dylib
+  (57,120 bytes); `otool -L` showed only `@rpath/libnullarc_air_gateway.dylib` + `/usr/lib/libSystem.B.dylib`;
+  `nm -gU` exported exactly the 9 gateway ABI symbols; `nm -u` showed 31 system imports with no forbidden
+  loader/subprocess/LLVM/Vulkan/RADV/IOKit symbol; the separate C link consumer passed.
+- `MESA_DIR=<mesa-min checkout> MESA_BUILD=<release build> nice -n 15 python3 -B
+  tests/test_item317_air_cache_gateway.py`: **PASS**; 976 checks passed; real CPU frontend compiled all
+  supported cold/warm gateway outputs (scalar, scalar2, buffer, buffer+scalar, internal, fragment0) with
+  identical ISA/layout parity.
+- `MESA_DIR=<mesa-min checkout> MESA_BUILD=<debug build> nice -n 15 python3 -B
+  tests/test_item317_air_cache_gateway.py`: **PASS**; 976 checks passed; same cold/warm parity under the
+  debug Mesa build.
+- Focused Item 302 dependency audit suite: **PASS** (self-test, source audit 0 violations including clean
+  gateway core files, contract test). Focused Item 303 suites: **PASS** (bitstream 106 checks, semantic
+  177 checks, both audits clean with the narrow gateway consumer allowlist). Focused Item 312: **PASS**
+  (139 metadata checks without Mesa; 331 checks with the release Mesa frontend).
+- Privacy audit: **PASS** (`--diff origin/main` 13 files/0 violations; full tracked repo 2130 files/0
+  violations, including all new gateway/test/doc files).
+- Fresh unfiltered offline CI JSON (`--jobs 1`, no Mesa): **PASS** — 98/98 suites passed, 0 failed,
+  0 timed out, 0 skipped, duration 1438.142 s; `item317-air-cache-gateway` PASS in 9.97 s.
+
+## 5. Skips and remaining gaps
+
+- No production wiring/activation: no driver file calls the gateway, the standalone gate stays default-OFF and
+  unwired, and the legacy LLVM/air-opt cold path and `a1` AIR text cache are unchanged.
+- The gateway supports only the narrow guarded lossless subset above; real Apple AIR bitcode bodies, other
+  stages/metadata/types, non-void returns, aggregate/float/vector types, multiple blocks/functions and control
+  flow remain unsupported and fail closed. No genuine AIR fixtures or hardware/GPU/runtime claims are made.
+- Frontend compile was measured only when an external Mesa tree is provided; the repository contains no Mesa
+  headers/libraries and the runner performs a clean SKIP without `MESA_DIR`/`MESA_BUILD`.
+- Item 316 (pending real AIR decode) is not used or assumed; the gateway consumes only the merged Item 303
+  decoder.

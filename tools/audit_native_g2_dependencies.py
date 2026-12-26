@@ -59,6 +59,10 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     ("src/nmplugin/nvmtl_g2_standalone_gate.h", True),
     ("src/nmplugin/nvmtl_air_decode.c", True),
     ("src/nmplugin/nvmtl_air_decode.h", True),
+    # Item 317 standalone cold/warm AIR byte-to-text gateway (isolated ABI;
+    # consumes the decoder and established NVC1/atomic cache helpers only).
+    ("src/nmplugin/nvmtl_air_gateway.c", True),
+    ("src/nmplugin/nvmtl_air_gateway.h", True),
     # Item 309 stage 3B pure-C producer adapter: consumes captured runtime/AIR
     # producer structs only; no Vulkan/LLVM/translator/IOKit/loader calls.
     ("src/nmplugin/nvmtl_g2_runtime_adapter.c", True),
