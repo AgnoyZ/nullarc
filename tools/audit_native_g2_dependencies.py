@@ -57,6 +57,8 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     # The pure-C Phx transport deliberately owns the system IOKit connection path.
     ("src/nmplugin/nvmtl_native_phx_transport.c", False),
     ("src/nmplugin/nvmtl_g2_standalone_gate.h", True),
+    ("src/nmplugin/nvmtl_air_decode.c", True),
+    ("src/nmplugin/nvmtl_air_decode.h", True),
 )
 
 # Known allowed dependencies of the current default path. Each anchor must exist.
