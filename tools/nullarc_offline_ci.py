@@ -980,6 +980,21 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        SuiteSpec(
+            name="item309-g2-stage3b",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item309-g2-stage3b"),
+            description=(
+                "Item 309 stage 3B: production G2 runtime adapter from actual captured descriptor + "
+                "Graphics ABI v2 AIR metadata producer structs into the checked pipeline-shape/backend-ops "
+                "boundary with in-tree value-copy store adapter; CPU fixtures, differential parity vs "
+                "existing G2 classifier/emitter/runtime CPU path, missing-metadata/4x MSAA zero-callback "
+                "rejects, isolated source/symbol/dependency audit; unwired default-OFF/standalone gates "
+                "unchanged; strictly offline"
+            ),
+            uses_make=True,
+        ),
         # -------------------------------------------------------------------
         # Group: render (Native Render G0/G0.5/G1/G2 & Display offline suites)
         # -------------------------------------------------------------------

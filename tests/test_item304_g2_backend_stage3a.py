@@ -42,6 +42,12 @@ TEST_C = "tests/test_item304_g2_pipeline_shape.c"
 RUNNER = "tests/run_item304_g2_backend_stage3a.sh"
 DOC = "docs/item304-native-g2-backend-ops-stage3a.md"
 NEW_FILES = PROD_FILES + (TEST_C, RUNNER, DOC)
+# Item 309 stage 3B adds the isolated production adapter that consumes the
+# stage 3A contract; existing runtime/AIR/gate files must still stay unwired.
+STAGE3B_ADAPTER_FILES = (
+    "nvmtl_g2_runtime_adapter.h",
+    "nvmtl_g2_runtime_adapter.c",
+)
 
 ALLOWED_INCLUDES = {
     "nvmtl_g2_pipeline_shape.h": {"<stddef.h>", "<stdint.h>"},
@@ -226,8 +232,10 @@ def audit_sources(failures: list[str]) -> None:
             if bad in code:
                 failures.append(f"{rel}: isolated header references {bad!r}")
 
-    # Unwired: no existing production source may reference the stage 3A contracts yet.
-    new_names = {pathlib.Path(p).name for p in PROD_FILES}
+    # Unwired in existing runtime/AIR/gate files: no existing production source may reference
+    # the stage 3A contracts. The isolated Item 309 stage 3B adapter files are the only
+    # permitted consumers; they do not wire the runtime/default path.
+    new_names = {pathlib.Path(p).name for p in PROD_FILES} | set(STAGE3B_ADAPTER_FILES)
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
         if p.name in new_names or p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
