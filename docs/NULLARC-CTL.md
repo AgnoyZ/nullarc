@@ -61,8 +61,8 @@ tools/
     │                                 # app-profiles.conf linter, MANIFEST.txt verifier
     ├── inspect_ops.py                # Read-only: doctor, ota-check, diag + PII scrubber
     ├── onboarding_ops.py             # Onboarding: preflight, setup, oc-patch
-    ├── transaction.py                # Durable unique backups, manifest, atomic swap-in,
-    │                                 # reverse rollback, explicit recovery, interrupted-setup lock
+    ├── transaction.py                # Durable fail-closed backups/manifest, atomic swap-in,
+    │                                 # ownership-safe cleanup, reverse rollback, recovery, lock
     ├── mutate_ops.py                 # Mutating (--dry-run default): reseal, trust-sync
     │                                 # (kmutil -A argv validation + staged candidate AuxKC),
     │                                 # swap, rollback (swap + setup manifests)
@@ -337,8 +337,10 @@ sudo tools/nullarc-ctl daemon-consolidate --apply
   sudo tools/nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/setup-backups/setup-<stamp>-<pid> --apply
   ```
   Use the exact real backup path printed by `setup` (its `manifest.json` records
-  every replaced artifact, absent original, symlink, config, trust list, AuxKC
-  and optional change). Rollback failure leaves evidence in place.
+  the snapshotted replacement/absent-original entries, symlinks, configs, trust
+  list, AuxKC and optional daemon/EFI files). Rollback restores and verifies
+  those entries when verified backups are intact; a failed or incomplete
+  rollback reports failure and preserves evidence in place.
 - **Older failed installs without backups cannot be auto-recovered:** do not
   retry blindly or treat reboot as recovery; inspect state and restore from a
   known-good release/backup or reinstall cleanly after `setup --dry-run`.
