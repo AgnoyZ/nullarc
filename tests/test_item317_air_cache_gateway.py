@@ -59,8 +59,10 @@ EXPECTED_EXPORTS = {
     "_nullarc_air_gateway_cache_store_str",
     "_nullarc_air_gateway_cache_reason_str",
     "_nullarc_air_gateway_bytes_to_text",
+    "_nullarc_air_gateway_bytes_to_text_auto",
     "_nullarc_air_gateway_free",
     "_nullarc_air_gateway_cache_key",
+    "_nullarc_air_gateway_cache_key_auto",
 }
 
 FORBIDDEN_IMPORT_RE = re.compile(
@@ -97,6 +99,8 @@ def fail(msg: str) -> None:
 def audit_sources(failures: list[str]) -> None:
     gate_h = GATEWAY_H.read_text(encoding="utf-8")
     gate_c = GATEWAY_C.read_text(encoding="utf-8")
+    strict_c = read("src/nmplugin/nvmtl_air_loader_strict.c")
+    strict_h = read("src/nmplugin/nvmtl_air_loader_strict.h")
     makefile = read("Makefile")
     ci = read("tools/nullarc_offline_ci.py")
     audit_tool = read("tools/audit_native_g2_dependencies.py")
@@ -106,31 +110,40 @@ def audit_sources(failures: list[str]) -> None:
     build_sh = read("src/nmplugin/build.sh")
 
     for tok in (
-        "#define NVMTL_AIR_GATEWAY_ABI_VERSION      1u",
-        "#define NVMTL_AIR_GATEWAY_DECODER_REVISION 2u",
-        "#define NVMTL_AIR_GATEWAY_DECODER_ID_V1    0x00010002u",
-        "#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  \"air-cache-gateway-v1\"",
+        "#define NVMTL_AIR_GATEWAY_ABI_VERSION      2u",
+        "#define NVMTL_AIR_GATEWAY_DECODER_REVISION 3u",
+        "#define NVMTL_AIR_GATEWAY_DECODER_ID_V2    0x00010003u",
+        "#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  \"air-cache-gateway-v2\"",
         "#define NVMTL_AIR_GATEWAY_CACHE_EXT        \".airgw\"",
-        "#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4757u",
-        "#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    \"AGW1\"",
+        "#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4758u",
+        "#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    \"AGW2\"",
+        "#define NVMTL_AIR_GATEWAY_PAYLOAD_VERSION  2u",
         "#define NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES 168u",
         "nullarc_air_gateway_abi_version(void)",
         "nullarc_air_gateway_bytes_to_text(",
+        "nullarc_air_gateway_bytes_to_text_auto(",
         "nullarc_air_gateway_cache_key(",
+        "nullarc_air_gateway_cache_key_auto(",
         "NVMTL_AIR_GATEWAY_GUARD_NAME",
         "NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY",
         "isolated versioned C ABI",
+        "constant VS/PS",
+        "expected_stage",
     ):
         if tok not in gate_h:
             failures.append(f"gateway header missing token: {tok!r}")
     for tok in (
         "nvmtl_air_decode_semantic(air, air_size",
-        "nvmtl_air_decode_to_text(&mod, text",
+        "nvmtl_air_decode_semantic_ex(air, air_size",
+        "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR",
+        "nvmtl_air_decode_to_text(mod, text",
         "nvmtl_cache_encode(",
         "nvmtl_cache_decode(",
         "nvmtl_cache_read_file(",
         "nvmtl_cache_write_atomic(",
         "gw_guard_module(",
+        "gw_guard_vertex_output(",
+        "gw_guard_fragment_buffer_desc(",
         "gw_validate_cached_text(",
         "gw_payload_validate(",
         "NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY",
@@ -138,13 +151,18 @@ def audit_sources(failures: list[str]) -> None:
         "NVMTL_AIR_GATEWAY_GUARD_METADATA",
         "size != 4",
         "align != 4",
+        "size != 16",
+        "align != 16",
         "rt != 0",
+        "nullarc_air_gateway_bytes_to_text_auto",
         "nullarc_air_gateway_free",
     ):
         if tok not in gate_c:
             failures.append(f"gateway source missing token: {tok!r}")
 
-    for name, text in (("nvmtl_air_gateway.h", gate_h), ("nvmtl_air_gateway.c", gate_c)):
+    for name, text in (("nvmtl_air_gateway.h", gate_h), ("nvmtl_air_gateway.c", gate_c),
+                       ("nvmtl_air_loader_strict.h", strict_h),
+                       ("nvmtl_air_loader_strict.c", strict_c)):
         for bad, pat in (
             ("dlopen call", r"\bdlopen\s*\("),
             ("dlsym call", r"\bdlsym\s*\("),
@@ -165,29 +183,100 @@ def audit_sources(failures: list[str]) -> None:
             if re.search(pat, text):
                 failures.append(f"{name} must not contain {bad}")
         for needle in ("libLLVM", "air-opt", "libvulkan", "libnvmtl_translate",
-                       "NVMTL_CACHE_KIND_AIR_TEXT"):
+                       "NVMTL_CACHE_KIND_AIR_TEXT", "nvmtl_xlate_ready"):
             if needle in text:
                 failures.append(f"{name} must not reference {needle!r}")
+    for tok in (
+        "NVMTL_AIR_STRICT_ENV \"NVMTL_AIR_STRICT\"",
+        "nvmtl_air_strict_gate_selected(const char *value)",
+        "nvmtl_air_strict_air_to_text(",
+        "nvmtl_air_strict_air_to_text_expected(",
+        "nvmtl_air_strict_result_free(",
+        "nvmtl_air_strict_stage_from_name(const char *stage_name)",
+    ):
+        if tok not in strict_h:
+            failures.append(f"strict loader header missing token: {tok!r}")
+    for tok in (
+        "nullarc_air_gateway_bytes_to_text_auto(",
+        "nullarc_air_gateway_free(&result->gw)",
+        "strcmp(result->gw.entry_name, entry_name)",
+        "NVMTL_AIR_GATEWAY_GUARD_STAGE",
+    ):
+        if tok not in strict_c:
+            failures.append(f"strict loader source missing token: {tok!r}")
 
-    # No production wiring: only the gateway files may reference the gateway;
-    # only the gateway may consume the decoder beyond the decoder itself.
+    # Scoped production wiring: only NVMTLLibraryLoad.m may call the strict
+    # loader entry; only the strict loader may call the gateway; only the
+    # gateway may call the decoder. No other production file may reference any
+    # of them. No broad exceptions.
+    strict_tokens = ("nvmtl_air_loader_strict", "nvmtl_air_strict_")
+    gateway_tokens = ("nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY")
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
         if p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
-        if p.name not in ("nvmtl_air_gateway.c", "nvmtl_air_gateway.h"):
-            if "nvmtl_air_gateway" in text or "nullarc_air_gateway" in text:
-                failures.append(f"gateway must stay unwired; production file references it: {p.name}")
-        if p.name not in ("nvmtl_air_decode.c", "nvmtl_air_decode.h",
-                          "nvmtl_air_gateway.c", "nvmtl_air_gateway.h"):
+        if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h"):
+            continue
+        if p.name == "nvmtl_air_gateway.c" or p.name == "nvmtl_air_gateway.h":
+            continue
+        if p.name in ("nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h"):
+            if "nvmtl_air_decode" in text:
+                failures.append(f"strict loader must not call the decoder directly: {p.name}")
+            continue
+        if p.name == "NVMTLLibraryLoad.m":
             if "nvmtl_air_decode_semantic" in text or "nvmtl_air_decode_to_text" in text:
-                failures.append(f"unexpected decoder consumer in production file: {p.name}")
-    if "nvmtl_air_gateway" in build_sh or "nullarc_air_gateway" in build_sh:
-        failures.append("gateway must not be wired into the plugin build.sh")
-    if "nvmtl_air_gateway" in library_load or "nullarc_air_gateway" in library_load:
-        failures.append("NVMTLLibraryLoad.m must not reference the gateway")
-    if "nvmtl_air_decode_semantic" in library_load:
-        failures.append("NVMTLLibraryLoad.m must not call the semantic decoder")
+                failures.append("NVMTLLibraryLoad.m must not call the semantic decoder directly")
+            if "nvmtl_air_gateway" in text or "nullarc_air_gateway" in text:
+                failures.append("NVMTLLibraryLoad.m must call the strict loader wrapper, not the gateway directly")
+            continue
+        if any(tok in text for tok in gateway_tokens):
+            failures.append(f"gateway must stay behind the scoped loader; production file references it: {p.name}")
+        if any(tok in text for tok in strict_tokens):
+            failures.append(f"strict loader must stay scoped to NVMTLLibraryLoad.m; production file references it: {p.name}")
+        if "nvmtl_air_decode_semantic" in text or "nvmtl_air_decode_to_text" in text:
+            failures.append(f"unexpected decoder consumer in production file: {p.name}")
+
+    if '"-DNVMTL_AIR_STRICT"' in build_sh or "nvmtl_air_gateway" not in build_sh:
+        failures.append("build.sh must compile/link the gateway and strict loader sources")
+    for tok in ("nvmtl_air_gateway", "nvmtl_air_loader_strict",
+                '"$OUT/nvmtl_air_gateway.o"', '"$OUT/nvmtl_air_loader_strict.o"'):
+        if tok not in build_sh:
+            failures.append(f"build.sh missing Item 318 build token: {tok!r}")
+
+    # Loader wiring and ordering: gateway/strict loader before legacy cache,
+    # LLVM and air-opt; compile entry calls gateway before translation.
+    for tok in (
+        '#include "nvmtl_air_loader_strict.h"',
+        "nvmtl_air_strict_gate_selected(getenv(NVMTL_AIR_STRICT_ENV))",
+        "nvmtl_air_strict_air_to_text(",
+        "nvmtl_air_strict_air_to_text_expected(",
+        "nvmtl_air_strict_result_free(",
+        "nvmtl_air_strict_stage_from_name(",
+        "strictLL",
+        "effectiveLL.UTF8String",
+        "if (!nvmtl_air_strict_enabled() && !nvmtl_xlate_ready()) return nil;",
+        "if (nvmtl_air_strict_enabled()) {\n        NSMutableArray *rec = [NSMutableArray new]",
+    ):
+        if tok not in library_load:
+            failures.append(f"NVMTLLibraryLoad.m missing Item 318 strict wiring token: {tok!r}")
+    totext_pos = library_load.find("static NSString *nvmtl_air_to_text(NSData *air) {")
+    strict_pos = library_load.find("nvmtl_air_strict_to_text(air, nil, nil)", totext_pos)
+    legacy_cache_pos = library_load.find("nvmtl_aircache_path(air)", totext_pos)
+    llvm_pos = library_load.find("nvmtl_air_in_memory(air)", totext_pos)
+    airopt_pos = library_load.find("nvmtl_run_air_opt(", totext_pos)
+    if not (totext_pos >= 0 and strict_pos > totext_pos and
+            legacy_cache_pos > strict_pos and llvm_pos > strict_pos and airopt_pos > strict_pos):
+        failures.append("NVMTLLibraryLoad.m strict branch must run before legacy cache/LLVM/air-opt edges")
+    compile_pos = library_load.find("NSData *nvmtl_compile_library_entry(")
+    compile_strict = library_load.find("nvmtl_air_strict_air_to_text_expected(", compile_pos)
+    compile_xlate = library_load.find("xlate(effectiveLL.UTF8String", compile_pos)
+    compile_ready = library_load.find("nvmtl_xlate_ready()", compile_pos)
+    if not (compile_pos >= 0 and compile_strict > compile_pos and
+            compile_xlate > compile_strict and compile_ready > compile_strict):
+        failures.append("compile entry must call the strict gateway before xlate_ready/translation")
+    if "nvmtl_native_optin_apply" in library_load and "NVMTL_AIR_STRICT" in library_load.split("static const struct { const char *key; const char *val; int use_progname; } defaults[] = {", 1)[1].split("};", 1)[0]:
+        failures.append("NVMTL_AIR_STRICT must not be auto-enabled by the native opt-in defaults table")
+
     for anchor in ("air-runtime/libLLVM.dylib", "LLVMParseBitcodeInContext2", "NVMTL_AIR_OPT"):
         if anchor not in library_load:
             failures.append(f"legacy cold-decode anchor missing from NVMTLLibraryLoad.m: {anchor!r}")
@@ -198,18 +287,25 @@ def audit_sources(failures: list[str]) -> None:
     if "nvmtl_cache_load_record(cache, NVMTL_CACHE_KIND_AIR_TEXT, NVMTL_AIR_TEXT_MAX_BYTES, NO)" not in library_load:
         failures.append("legacy AIR text cache lookup changed")
 
-    # Narrow consumer allowlist updates in the Item 303 audits (gateway is the
-    # only allowed decoder consumer); the rest of those audits must stay intact.
+    # Narrow consumer allowlist updates in the Item 303/316 audits; other rules stay intact.
     sem_audit = read("tests/test_item303_semantic_audit.py")
     bound_audit = read("tests/test_item303_air_decode_boundary.py")
     for label, txt in (("semantic audit", sem_audit), ("boundary audit", bound_audit)):
         if '"nvmtl_air_gateway.c", "nvmtl_air_gateway.h"' not in txt:
             failures.append(f"Item 303 {label} missing narrow gateway consumer allowlist")
+        if "nvmtl_air_loader_strict.c" not in txt or "nvmtl_air_loader_strict.h" not in txt:
+            failures.append(f"Item 303 {label} missing narrow strict loader allowlist")
+    item316_audit = read("tests/test_item316_air_real_decode.py")
+    for tok in ("nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h",
+                "nvmtl_air_decode_semantic_ex", "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR"):
+        if tok not in item316_audit:
+            failures.append(f"Item 316 consumer audit missing Item 318 allowlist token: {tok!r}")
 
-    # Gateway included in the dependency audit's standalone core set.
-    for rel in ("src/nmplugin/nvmtl_air_gateway.c", "src/nmplugin/nvmtl_air_gateway.h"):
+    # Gateway/decoder/strict loader included in the dependency audit core set.
+    for rel in ("src/nmplugin/nvmtl_air_gateway.c", "src/nmplugin/nvmtl_air_gateway.h",
+                "src/nmplugin/nvmtl_air_loader_strict.c", "src/nmplugin/nvmtl_air_loader_strict.h"):
         if f'"{rel}"' not in audit_tool:
-            failures.append(f"dependency audit missing gateway core file {rel}")
+            failures.append(f"dependency audit missing core file {rel}")
 
     # Dedicated build/link target, test runner and CI catalog wiring.
     for tok in (
@@ -217,19 +313,25 @@ def audit_sources(failures: list[str]) -> None:
         "test-item317-air-cache-gateway",
         "tools/item317_air_cache_gateway/build_gateway.sh",
         "tests/test_item317_air_cache_gateway.py",
+        "test-item318-air-strict-loader",
+        "tests/test_item318_air_strict_loader.py",
     ):
         if tok not in makefile:
-            failures.append(f"Makefile missing Item 317 token: {tok!r}")
+            failures.append(f"Makefile missing Item 317/318 token: {tok!r}")
     if not re.search(r"(?m)^check-wave18c:\s*test-item317-air-cache-gateway\s*$", makefile):
-        # Item 317 adds a separate prerequisite line so the shared
-        # check-wave18c line stays untouched (item316 conflict avoidance).
         failures.append("check-wave18c missing separate Item 317 prerequisite line")
+    if not re.search(r"(?m)^check-wave18c:\s*test-item318-air-strict-loader\s*$", makefile):
+        failures.append("check-wave18c missing separate Item 318 prerequisite line")
     if "item317-air-cache-gateway" not in ci:
         failures.append("offline CI catalog missing item317-air-cache-gateway")
+    if "item318-air-strict-loader" not in ci:
+        failures.append("offline CI catalog missing item318-air-strict-loader")
+    if "NVMTL_AIR_STRICT" not in ci:
+        failures.append("offline CI STRIPPED_ENV_VARS must include NVMTL_AIR_STRICT")
     doc = read("docs/item317-air-cache-gateway.md")
     for tok in (
         "Item 317",
-        "air-cache-gateway-v1",
+        "air-cache-gateway-v2",
         "NVMTL_AIR_GATEWAY_RECORD_KIND",
         "cold",
         "warm",
@@ -240,10 +342,9 @@ def audit_sources(failures: list[str]) -> None:
         "legacy",
         "ASan/UBSan",
         "Mesa",
-        "unwired",
-        "no production",
+        "Item 318",
         "trusted local cache boundary",
-        "0x00010002",
+        "0x00010003",
         "size/alignment",
     ):
         if tok.lower() not in doc.lower():
@@ -389,6 +490,7 @@ def main() -> int:
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
             "-Isrc/nmplugin",
             "-Dnvmtl_air_decode_semantic=gw_test_decode_semantic",
+            "-Dnvmtl_air_decode_semantic_ex=gw_test_decode_semantic_ex",
             "-Dnvmtl_air_decode_to_text=gw_test_decode_to_text",
             "-c", "src/nmplugin/nvmtl_air_gateway.c", "-o", str(gateway_obj),
         ]

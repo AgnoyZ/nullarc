@@ -59,6 +59,10 @@ GATEWAY_SOURCE_PATHS = frozenset({
     "src/nmplugin/nvmtl_air_gateway.c",
     "src/nmplugin/nvmtl_air_gateway.h",
 })
+STRICT_LOADER_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_loader_strict.c",
+    "src/nmplugin/nvmtl_air_loader_strict.h",
+})
 
 # The standalone gateway may use only these existing default 2C decoder
 # interfaces. Extended Item 316 opt-ins (semantic_ex / FLOAT_VECTOR types,
@@ -89,12 +93,21 @@ GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
     "NVMTL_AIR_SEM_TYPE_INTEGER",
     "NVMTL_AIR_SEM_TYPE_POINTER",
     "NVMTL_AIR_SEM_TYPE_VOID",
+    "NVMTL_AIR_SEM_TYPE_FLOAT",
+    "NVMTL_AIR_SEM_TYPE_VECTOR",
+    "NVMTL_AIR_SEM_CONST_FLOAT",
+    "NVMTL_AIR_SEM_CONST_NULL",
+    "NVMTL_AIR_SEM_CONST_VECTOR",
+    "NVMTL_AIR_SEM_STAGE_VERTEX",
+    "NVMTL_AIR_SEM_MAX_VEC_LANES",
+    "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR",
     "NVMTL_AIR_SEM_VALUE_CONSTANT",
     "NVMTL_AIR_SEM_VALUE_FUNCTION",
     "nvmtl_air_decode",
     "nvmtl_air_decode_error_t",
     "nvmtl_air_decode_info_t",
     "nvmtl_air_decode_semantic",
+    "nvmtl_air_decode_semantic_ex",
     "nvmtl_air_decode_status_t",
     "nvmtl_air_decode_to_text",
     "nvmtl_air_sem_const_t",
@@ -137,11 +150,19 @@ def scan_production_sources(root: pathlib.Path) -> list[str]:
                         f"gateway file {rel} references unsupported decoder interface: {token}"
                     )
             continue
+        if rel in STRICT_LOADER_SOURCE_PATHS:
+            if "nvmtl_air_decode" in text:
+                failures.append(f"strict loader must not call decoder directly: {p.name}")
+            continue
         if "nvmtl_air_decode" in text:
             failures.append(f"decoder must stay unwired; production file references it: {p.name}")
-        if ("nvmtl_air_gateway" in text or "nullarc_air_gateway" in text or
-                "NVMTL_AIR_GATEWAY" in text):
+        if "nvmtl_air_gateway" in text or "nullarc_air_gateway" in text:
             failures.append(f"gateway must stay unwired; production file references it: {p.name}")
+        if "nvmtl_air_loader_strict" in text or "nvmtl_air_strict_" in text:
+            if rel != "src/nmplugin/NVMTLLibraryLoad.m":
+                failures.append(
+                    f"strict loader must stay scoped to NVMTLLibraryLoad.m; production file references it: {p.name}"
+                )
     return failures
 
 
@@ -213,23 +234,49 @@ def audit_consumer_allowlist_fixtures(failures: list[str]) -> None:
             ("gateway must stay unwired; production file references it: NVMTLLibraryLoad.m",),
         ),
         (
-            "gateway extended semantic opt-in",
+            "gateway extended semantic interfaces allowed",
             {"src/nmplugin/nvmtl_air_gateway.c":
                 valid_gateway_c +
                 "int ext(void) { return nvmtl_air_decode_semantic_ex(0, 0, "
                 "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, 0, 0, 0); }\n"},
-            ("gateway file src/nmplugin/nvmtl_air_gateway.c references unsupported decoder interface: "
-             "nvmtl_air_decode_semantic_ex",
-             "gateway file src/nmplugin/nvmtl_air_gateway.c references unsupported decoder interface: "
-             "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR"),
+            (),
         ),
         (
-            "gateway extended type in header",
+            "gateway extended type in header allowed",
             {"src/nmplugin/nvmtl_air_gateway.h":
                 valid_gateway_h +
-                "#define GW_BAD_TYPE NVMTL_AIR_SEM_TYPE_FLOAT\n"},
-            ("gateway file src/nmplugin/nvmtl_air_gateway.h references unsupported decoder interface: "
-             "NVMTL_AIR_SEM_TYPE_FLOAT",),
+                "#define GW_TYPE NVMTL_AIR_SEM_TYPE_FLOAT\n"},
+            (),
+        ),
+        (
+            "scoped strict loader uses gateway only",
+            {"src/nmplugin/nvmtl_air_loader_strict.c":
+                '#include "nvmtl_air_gateway.h"\n'
+                "int f(void) { return nullarc_air_gateway_bytes_to_text_auto(0,0,0,0,0,0,0,0); }\n",
+             "src/nmplugin/nvmtl_air_loader_strict.h":
+                "/* strict loader; no decoder calls */\n"},
+            (),
+        ),
+        (
+            "strict loader direct decoder call forbidden",
+            {"src/nmplugin/nvmtl_air_loader_strict.c":
+                '#include "nvmtl_air_decode.h"\n'
+                "int f(void) { return nvmtl_air_decode_semantic(0, 0, 0, 0, 0); }\n"},
+            ("strict loader must not call decoder directly: nvmtl_air_loader_strict.c",),
+        ),
+        (
+            "lookalike strict loader filename references gateway",
+            {"src/nmplugin/nvmtl_air_loader_strict_extra.c":
+                '#include "nvmtl_air_gateway.h"\n'
+                "int f(void) { return nullarc_air_gateway_abi_version(); }\n"},
+            ("gateway must stay unwired; production file references it: nvmtl_air_loader_strict_extra.c",),
+        ),
+        (
+            "unexpected strict loader consumer in production",
+            {"src/nmplugin/NVMTLDevice.m":
+                '#include "nvmtl_air_loader_strict.h"\n'
+                "int f(void) { return nvmtl_air_strict_gate_selected(\"1\"); }\n"},
+            ("strict loader must stay scoped to NVMTLLibraryLoad.m; production file references it: NVMTLDevice.m",),
         ),
         (
             "gateway unneeded default decoder interface",

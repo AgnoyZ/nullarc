@@ -4418,3 +4418,11 @@ test-item317-air-cache-gateway:
 	@echo "test-item317-air-cache-gateway: OK (cold/warm gateway ABI, distinct versioned cache namespace + identity binding, corruption/swap/truncation/oversize/concurrency/unwritable/legacy isolation, decoder bypass proof, nm/otool/link audit; frontend compile when MESA_DIR/MESA_BUILD set; strictly offline)"
 
 check-wave18c: test-item317-air-cache-gateway
+
+# ---- Item 318: production opt-in strict LLVM-free AIR loader + gateway v2 ----
+.PHONY: test-item318-air-strict-loader
+test-item318-air-strict-loader:
+	python3 -B tests/test_item318_air_strict_loader.py
+	@echo "test-item318-air-strict-loader: OK (production strict loader wiring + gateway v2 cold/warm/corrupt/missing-dependency/unsupported forbidden-call counters, minimal nm/otool dependency audit, legacy cache untouched; frontend compile when MESA_DIR/MESA_BUILD set; strictly offline)"
+
+check-wave18c: test-item318-air-strict-loader
