@@ -61,8 +61,11 @@ tools/
     │                                 # app-profiles.conf linter, MANIFEST.txt verifier
     ├── inspect_ops.py                # Read-only: doctor, ota-check, diag + PII scrubber
     ├── onboarding_ops.py             # Onboarding: preflight, setup, oc-patch
-    ├── mutate_ops.py                 # Mutating (--dry-run default): reseal, trust-sync,
-    │                                 # swap, rollback
+    ├── transaction.py                # Durable unique backups, manifest, atomic swap-in,
+    │                                 # reverse rollback, explicit recovery, interrupted-setup lock
+    ├── mutate_ops.py                 # Mutating (--dry-run default): reseal, trust-sync
+    │                                 # (kmutil -A argv validation + staged candidate AuxKC),
+    │                                 # swap, rollback (swap + setup manifests)
     ├── lifecycle_ops.py              # OCLP-style: install, unpatch, repatch,
     │                                 # daemon-consolidate + local.nullarc.conf schema
     ├── tui_ops.py                    # Zero-dependency interactive menu (`menu` / `tui`)
@@ -104,14 +107,40 @@ sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --dry-run
 sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
 ```
 
-- **`setup`** auto-discovers a sibling extracted release (`MANIFEST.txt` + `PhxGPU/`
-  next to a bundled `./nullarc-ctl`), verifies `MANIFEST.txt` SHA-256 and
-  `codesign --verify --deep --strict`, installs `PhxGPU`/`NMTrustList.kext`/5-kext
-  AuxKC, optionally consolidates daemons, optionally patches EFI, and reseals
-  `startup-config.{m2,trial}.json` `boot_args_sha256` to the exact patched
-  `boot-args` (prevents `hidpi-contract-digest-mismatch`). Flags: `--release-dir`,
+- **`setup`** is the single documented install/upgrade entry shared by the CLI
+  and the TUI menu (`Guided Install / Upgrade (setup)` calls the same
+  `onboarding_ops.run_setup`). It auto-discovers a sibling extracted release
+  (`MANIFEST.txt` + `PhxGPU/` next to a bundled `./nullarc-ctl`), verifies
+  `MANIFEST.txt` SHA-256 and `codesign --verify --deep --strict`, then runs a
+  transactional install: read-only preflight of every phase (including optional
+  `--efi` and `--consolidate-daemons`), complete `kmutil` argv validation
+  against documented syntax (uses `-A` / `--auxiliary-path`, never
+  `--aux-path`) plus capability probe before any mutation, staged/linted/signed
+  verified `NMTrustList.kext` before the first-install required-bundle guard,
+  candidate AuxKC build+inspect in staging with final bundle paths, atomic
+  driver/nvmtl swaps, atomic AuxKC publication, deterministic daemon
+  consolidation, optional EFI patch and `boot_args_sha256` reseal. A unique
+  durable backup directory (`manifest.json`, `manifest.tsv`, verified
+  `files/`, displaced original inodes, `staging/`) is written and verified
+  before the first live change and covers replaced artifacts, absent originals,
+  symlinks, metadata/inodes, configs, trust list, caches and optional changes.
+  Any failure runs an automatic, verified reverse rollback. Flags: `--release-dir`,
   `--release-tarball`, `--efi`, `--backup-dir`, `--consolidate-daemons`,
   `--no-auxkc`, `--force-preflight`, `--keep-phxdebug`, `--ocvalidate-bin`.
+- **Setup transaction recovery:** a successful or rolled-back backup stays
+  usable with `sudo ./nullarc-ctl rollback --backup-dir <real-backup-path> --apply`
+  (the exact command is printed by `setup`; `--root <fake-root>` is included
+  automatically for offline testing). Rollback is idempotent and verified. If a
+  previous `setup --apply` was interrupted, the next `--apply` verifies and
+  rolls the interrupted transaction back before starting; `--dry-run` is
+  read-only and fails closed. A rollback failure preserves the backup,
+  `rollback-failed.json`, manifest and active marker as evidence and prints the
+  real recovery command. **Recovery limit:** older failed installs without a
+  durable backup/manifest (e.g. the historic `--aux-path` partial failure or
+  deleted old driver) cannot be rolled back automatically; do not blindly retry
+  or reboot expecting repair — inspect with `preflight`/`doctor`, restore from a
+  known-good release/Time Machine/bootable EFI backup, or reinstall cleanly
+  after `setup --dry-run`.
 - **`oc-patch`** fails closed if `Lilu.kext` is absent; positions `NMTrust.kext`
   immediately after `Lilu.kext`; enables `PhxBringup.kext` (`MinKernel 25.0.0`),
   `SMCPhxSensor.kext`, and staged `PhxCPPC.kext`; disables `AMFIPass.kext`
@@ -145,6 +174,8 @@ bash nullarc-install.sh --skip-run # download, verify, extract only
 
 Menu entries are thin orchestration over the same functions: `preflight`,
 `doctor`, `setup`, `oc-patch`, `unpatch --park`, `repatch`, `diag`, and Quit.
+The **Guided Install / Upgrade (setup)** menu entry calls the exact same
+transactional `setup` implementation as the CLI (single documented entry).
 Every mutating entry always runs its `--dry-run` preview first and requires the
 exact word `APPLY` before executing `--apply`.
 
@@ -156,7 +187,9 @@ sudo tools/nullarc-ctl reseal --dry-run
 sudo tools/nullarc-ctl reseal --boot-args '<new boot-args>' --apply
 
 # 2. Compute exact unique CDHashes (zero stale entries), verify codesign --deep --strict,
-#    emit NMTrustList.kext, and rebuild AuxKC preserving all 5 required kexts
+#    stage/lint/sign/verify NMTrustList.kext, build+inspect a candidate AuxKC in staging
+#    with validated `kmutil create ... -A <staging>` argv (never `--aux-path`), then
+#    atomically publish preserving all 5 required kexts
 sudo tools/nullarc-ctl trust-sync --dry-run
 sudo tools/nullarc-ctl trust-sync --apply
 
@@ -178,11 +211,16 @@ sudo tools/nullarc-ctl rollback \
     --apply
 ```
 
-Every `swap` and `rollback` enforces:
+Every `swap` (and swap-manifest `rollback`) enforces:
 - **Pre-flight:** live `WindowServer` PID present, 0 core GPU/PM/ZC faults,
   `codesign --verify --deep --strict`, and `NMTrustList.kext` CDHash check.
 - **Post-flight:** `WindowServer` PID unchanged, 0 core faults, and
   `nvrm610.conf` inode unchanged.
+
+A setup transaction backup (`manifest.json` with schema
+`nullarc-ctl-setup/1`) is restored by the same `rollback --backup-dir ... --apply`
+command without live WindowServer checks; it restores and verifies every
+snapshotted artifact in reverse order and is idempotent on re-run.
 
 ### OCLP-Style Lifecycle Commands (`--dry-run` default)
 
@@ -276,6 +314,16 @@ sudo tools/nullarc-ctl daemon-consolidate --apply
 
 ### Emergency Rollback
 
+- **After a failed or unwanted setup transaction:**
+  ```sh
+  sudo tools/nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/setup-backups/setup-<stamp>-<pid> --apply
+  ```
+  Use the exact real backup path printed by `setup` (its `manifest.json` records
+  every replaced artifact, absent original, symlink, config, trust list, AuxKC
+  and optional change). Rollback failure leaves evidence in place.
+- **Older failed installs without backups cannot be auto-recovered:** do not
+  retry blindly or treat reboot as recovery; inspect state and restore from a
+  known-good release/backup or reinstall cleanly after `setup --dry-run`.
 - **After a bad driver swap:**
   ```sh
   sudo tools/nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/swap-<stamp> --apply
