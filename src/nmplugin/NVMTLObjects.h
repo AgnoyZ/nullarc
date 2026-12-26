@@ -383,7 +383,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
 @interface NVMTLRenderCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLRenderCommandEncoder () { @public uint32_t _vstride[NVMTL_NVIN]; uint32_t _vstrideSet; } @end
-@interface NVMTLComputeCommandEncoder () { @public NSString *_label; } @end
+@interface NVMTLComputeCommandEncoder () { @public NSString *_label; BOOL _strictEnded; } @end
 @interface NVMTLBlitCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLAccelerationStructureCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLHeap () { @public MTLHazardTrackingMode _hazard; } @end

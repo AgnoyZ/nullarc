@@ -4437,3 +4437,10 @@ test-item323-air-compute-capture:
 	@echo "test-item323-air-compute-capture: OK (gateway v3 BUFFER_OPS uint buffer read/add/write subset + isolated air-cache-gateway-v3, strict compile NVSC v2, pure-C strict compute pipeline/capture ABI/ISA/binding/lifetime/bounds validation with native dispatch preparation and PM4 packet-walk gate, Objective-C strict wiring/order audit, Mesa release/debug parity when MESA_DIR/MESA_BUILD set; strictly offline, no GPU submission)"
 
 check-wave18c: test-item323-air-compute-capture
+
+.PHONY: test-item323-objc-integration
+test-item323-objc-integration:
+	python3 -B tests/test_item323_objc_integration.py
+	@echo "test-item323-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, function, compute PSO, buffer, encoder binding/dispatch, endEncoding, commit refusal/status/errors/callbacks, binding/lifetime/order negatives, no LLVM/air-opt/translator/Vulkan/RADV fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
+
+check-wave18c: test-item323-objc-integration
