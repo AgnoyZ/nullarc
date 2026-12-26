@@ -23,8 +23,12 @@ void nvlog(const char *fmt, ...);
 #define NVMTL_STAGE_COMPUTE  0x1012u
 
 static bool nvmtl_vendor_chip_supported(void);
+/* Item 318: defined in NVMTLLibraryLoad.m earlier in the umbrella TU. Strict
+ * mode never invokes the optional vendor compiler/Apple MTLCompiler path. */
+static int nvmtl_air_native_only(void);
 
 static bool nvmtl_vendor_enabled(void) {
+    if (nvmtl_air_native_only()) return false;
     static int on = -1;
     if (on < 0) on = getenv("NVMTL_VENDOR_COMPILER") ? 1 : 0;
     return on == 1 && nvmtl_vendor_chip_supported();

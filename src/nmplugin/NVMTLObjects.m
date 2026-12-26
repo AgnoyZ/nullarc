@@ -3089,6 +3089,25 @@ extern NSData *nvmtl_compile_library_entry(NSData *, NSString *, NSString *, NSS
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name {
     NSData *spv = [_fns objectForKey:name];
     if (!spv && !_airs[name]) { nvlog("library: no function \"%s\" (this library holds %lu, externs %lu)", name.UTF8String, (unsigned long)(_fns.count + _airs.count), (unsigned long)_externs.count); return nil; }
+    if (nvmtl_air_native_only()) {
+        /* Item 318: strict mode compiles only the guarded gateway subset into
+         * the native NIR/ACO NVSC result. Never defer, never fall back to the
+         * legacy translator/SPIR-V path on refusal or missing compiler. */
+        if (!spv) {
+            nvlog("library: strict AIR mode refused function \"%s\": no compiled entry (no legacy translator fallback)", name.UTF8String);
+            return nil;
+        }
+        NSError *te = nil;
+        NSData *es = [self nvmtlEntrySpirv:name error:&te];
+        if (!es) {
+            nvlog("library: strict AIR mode refused function \"%s\": %s (no legacy translator fallback)",
+                  name.UTF8String, te.localizedDescription.UTF8String ?: "entry compile failed");
+            return nil;
+        }
+        NVMTLFunction *f = [NVMTLFunction new];
+        f->_spirv = es; f->_fname = name; f->_stage = (_stages[name] ?: @""); f->_air = _airs[name]; f->_lib = self;
+        return f;
+    }
     if (spv && ([_stages[name] isEqualToString:@"mesh"] || [_stages[name] isEqualToString:@"object"])) {
         NVMTLFunction *f = [NVMTLFunction new]; f->_spirv = nil; f->_fname = name; f->_stage = _stages[name];
         f->_air = _airs[name]; f->_lib = self; return f;
@@ -3195,6 +3214,32 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         }
     }
     NSData *spv = [_fns objectForKey:name];
+    if (nvmtl_air_native_only()) {
+        if (!spv) {
+            if (error) *error = [NSError errorWithDomain:@"NVMTL" code:1
+                                        userInfo:@{NSLocalizedDescriptionKey: @"strict AIR mode: function has no compiled entry (no legacy translator fallback)"}];
+            return nil;
+        }
+        NSArray *svals = nil, *snamed = nil;
+        SEL nidx = NSSelectorFromString(@"newIndexedConstantArray");
+        if (cv && [cv respondsToSelector:nidx]) svals = ((id (*)(id, SEL))objc_msgSend)(cv, nidx);
+        SEL nnamed = NSSelectorFromString(@"newNamedConstantArray");
+        if (cv && [cv respondsToSelector:nnamed]) snamed = ((id (*)(id, SEL))objc_msgSend)(cv, nnamed);
+        if (svals.count || snamed.count) {
+            nvlog("library: strict AIR mode refused constant specialization of \"%s\" (no legacy translator fallback)", name.UTF8String);
+            if (error) *error = [NSError errorWithDomain:@"NVMTL" code:3
+                                        userInfo:@{NSLocalizedDescriptionKey: @"strict AIR: function constant specialization is not supported (no legacy translator fallback)"}];
+            return nil;
+        }
+        id<MTLFunction> vf = [self newFunctionWithName:name];
+        if (!vf) {
+            if (error) *error = [NSError errorWithDomain:@"NVMTL" code:3
+                                        userInfo:@{NSLocalizedDescriptionKey: @"strict AIR: entry compile failed (no legacy translator fallback)"}];
+            return nil;
+        }
+        if (cv && [(id)vf isKindOfClass:[NVMTLFunction class]]) ((NVMTLFunction *)vf)->_fcv = cv;
+        return vf;
+    }
     if (!spv && _airs[name]) {
         if (cv) nvlog("library: visible function \"%s\" asked with constant values — carried on the function",
                       name.UTF8String);

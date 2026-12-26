@@ -318,6 +318,8 @@ static void (*xlate_free)(uint8_t *, size_t);
 static int g_ready = 1;
 static int g_vrefs_calls, g_free_calls, g_vrefs_result = 0;
 static const char *g_vrefs_json = "[\"fn\"]";
+static int g_air_strict;
+static int nvmtl_air_strict_enabled(void) { return g_air_strict; }
 static int nvmtl_xlate_ready(void) { return g_ready; }
 static int fake_vrefs(const char *air, uint8_t **out, size_t *len, char *err, size_t errlen) {
     (void)air;

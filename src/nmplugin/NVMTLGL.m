@@ -19,6 +19,10 @@ static NSString *gGLWhy;
 static char gGLRetKey, gGLReflV, gGLReflF;
 
 static BOOL nvmtl_gl_ready(void) {
+    if (nvmtl_air_strict_enabled()) {
+        gGLWhy = @"GL lowering disabled in strict AIR mode (no indirect GPUCompiler libLLVM load)";
+        return NO;
+    }
     static dispatch_once_t once; static BOOL ready;
     dispatch_once(&once, ^{
         void *llvm = dlopen(NVGL_LLVM, RTLD_NOW | RTLD_LOCAL), *plug = llvm ? dlopen(NVGL_PLUGIN, RTLD_NOW | RTLD_LOCAL) : NULL;

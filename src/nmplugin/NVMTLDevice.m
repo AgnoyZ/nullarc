@@ -163,6 +163,10 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+/* Item 318: defined in NVMTLLibraryLoad.m (same umbrella translation unit);
+ * declared here so the pipeline-state entries below can fail closed on the
+ * strict opt-in before GL rewrite, linker or Vulkan bootstrap. */
+static int nvmtl_air_native_only(void);
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
                                NSDictionary<NSString *, NSString *> *stages);
 void nvmtl_vendor_attach_sass(id device, id pipelineState, id function);
@@ -2702,8 +2706,27 @@ static NVMTLFunction *nvmtl_empty_fragment(void) {
 MTLRenderPipelineDescriptor *nvmtl_gl_rewrite_descriptor(MTLRenderPipelineDescriptor *d, NSError **err);
 NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32_t a8, NSString **err);
 void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+static NSString *nvmtl_strict_render_pipeline_why(MTLRenderPipelineDescriptor *d) {
+    if (!d)
+        return @"strict AIR mode: render pipeline refused - nil descriptor (no legacy SPIR-V/translator fallback)";
+    id<MTLFunction> sv = d.vertexFunction, sf = d.fragmentFunction;
+    if ((sv && [sv isKindOfClass:[NVMTLFunction class]] &&
+         nvmtl_air_is_nvsc_blob(((NVMTLFunction *)sv)->_spirv)) ||
+        (sf && [sf isKindOfClass:[NVMTLFunction class]] &&
+         nvmtl_air_is_nvsc_blob(((NVMTLFunction *)sf)->_spirv)))
+        return @"strict AIR compiled to native NIR/ACO (NVSC); render pipeline state bootstrap is not wired to consume a native-only result (no legacy SPIR-V/translator fallback)";
+    return @"strict AIR mode: render pipeline refused - functions have no native NIR/ACO result (no legacy SPIR-V/translator fallback)";
+}
+static NSString *nvmtl_strict_compute_pipeline_why(id<MTLFunction> fn) {
+    if (fn && [(id)fn isKindOfClass:[NVMTLFunction class]] &&
+        nvmtl_air_is_nvsc_blob(((NVMTLFunction *)fn)->_spirv))
+        return @"strict AIR compiled to native NIR/ACO (NVSC); compute pipeline state bootstrap is not wired to consume a native-only result (no legacy SPIR-V/translator fallback)";
+    return @"strict AIR mode: compute pipeline refused - function has no native NIR/ACO result (no legacy SPIR-V/translator fallback)";
+}
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
     if (err) *err = nil;
+    if (nvmtl_air_native_only())
+        return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d));
     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
     // caller's descriptor then no longer equals a fresh one. Apple's GL keys its built-in (blit) pipelines by the
     // descriptor it passed here, so every blit missed and built a new pipeline.
@@ -2855,6 +2878,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
+    if (nvmtl_air_native_only()) { if (r) *r = nil; return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d)); }
     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) { if (r) *r = nil; return nil; }
     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_render(d));
@@ -2959,6 +2983,10 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
+    if (nvmtl_air_native_only()) {
+        if (r) *r = nil;
+        return nvmtl_fail(err, nvmtl_strict_compute_pipeline_why(d ? d.computeFunction : nil));
+    }
     nvmtl_log_compute_descriptor(d);
     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_compute(d.computeFunction));
@@ -3179,6 +3207,8 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     if (err) *err = nil;
+    if (nvmtl_air_native_only())
+        return nvmtl_fail(err, nvmtl_strict_compute_pipeline_why(fn));
     if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
     if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
         return nvmtl_fail(err, [NSString stringWithFormat:

@@ -28,6 +28,8 @@ void nvlog(const char *fmt, ...);
 #include "nvmtl_app_profile.h"
 #include "nvmtl_native_optin.h"
 #include "nvmtl_spv_prewarm.h"
+#include "nvmtl_air_loader_strict.h"
+#include "nvmtl_air_strict_compile.h"
 #ifndef NVMTL_SPV_PREWARM_EXTERNAL
 #include "nvmtl_spv_prewarm.c"
 #endif
@@ -294,7 +296,24 @@ static char kNVMTLTableFns;
 static _Atomic int gSpvPrewarmBindlessDisabled = 0;
 static void nvmtl_spv_prewarm_schedule_startup_pass(void);
 
+static int nvmtl_air_strict_enabled(void) {
+    return nvmtl_air_strict_gate_selected(getenv(NVMTL_AIR_STRICT_ENV));
+}
+
+/* Same exact-"1" strict opt-in test for the early NVMTLDevice.m / library
+ * implementation guards in this umbrella translation unit. Kept separate so
+ * the strict-loader consumer audit stays scoped to this file. */
+static int nvmtl_air_native_only(void) {
+    return nvmtl_air_strict_enabled();
+}
+
 static int nvmtl_xlate_ready(void) {
+    if (nvmtl_air_strict_enabled()) {
+        static _Atomic int said;
+        if (atomic_fetch_add(&said, 1) == 0)
+            nvlog("translate: strict AIR mode active - legacy translator dlopen refused");
+        return 0;
+    }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         /* The profile must be applied before the translator tag is built: an
@@ -1003,6 +1022,7 @@ static NSString *nvmtl_aircache_path(NSData *air) {
 }
 
 static BOOL nvmtl_run_air_opt(const char *input, const char *output) {
+    if (nvmtl_air_strict_enabled()) return NO;
     posix_spawn_file_actions_t actions;
     int rc = posix_spawn_file_actions_init(&actions);
     if (rc) return NO;
@@ -1116,6 +1136,7 @@ static void nvmtl_llvm_diagnostic(void *diagnostic, void *context) {
     if (message) { nvlog("library: bitcode reader: %s", message); nvLLVMDisposeMessage(message); }
 }
 static BOOL nvmtl_bitcode_reader_ready(void) {
+    if (nvmtl_air_strict_enabled()) return NO;
     static dispatch_once_t once; static BOOL ready;
     dispatch_once(&once, ^{
         Dl_info info;
@@ -1194,7 +1215,61 @@ static NSString *nvmtl_air_in_memory(NSData *air) {
     return result;
 }
 
+/* Item 318: opt-in strict LLVM-free AIR cold/warm path. The gate is exact "1"
+ * and default-OFF; when inactive every legacy path below is byte-for-byte
+ * unchanged. When active the gateway is called before the legacy AIR text
+ * cache, any LLVM load, air-opt, or translation edge, and a refusal never
+ * falls back. */
+static _Atomic unsigned long gStrictCold, gStrictWarm, gStrictFail;
+
+static NSString *nvmtl_air_strict_to_text(NSData *air, NSString *knownStage, NSString *knownName) {
+    if (!air || !air.length) return nil;
+    const char *cacheDir = nvmtl_aircache_dir().fileSystemRepresentation;
+    nvmtl_air_strict_result_t res;
+    int rc = NVMTL_AIR_GATEWAY_ERR_ARG;
+    if (knownStage && knownName) {
+        const uint32_t stage = nvmtl_air_strict_stage_from_name(knownStage.UTF8String);
+        if (stage == 0u) {
+            atomic_fetch_add(&gStrictFail, 1);
+            nvlog("library: strict AIR decode refused unsupported stage \"%s\" for \"%s\"",
+                  knownStage.UTF8String, knownName.UTF8String);
+            return nil;
+        }
+        rc = nvmtl_air_strict_air_to_text_expected(
+            air.bytes, air.length, stage, knownName.UTF8String, cacheDir,
+            NVMTL_AIR_GATEWAY_OPTIONS_V1, &res);
+    } else {
+        rc = nvmtl_air_strict_air_to_text(
+            air.bytes, air.length, cacheDir, NVMTL_AIR_GATEWAY_OPTIONS_V1, &res);
+    }
+    if (rc != NVMTL_AIR_GATEWAY_OK) {
+        atomic_fetch_add(&gStrictFail, 1);
+        nvlog("library: strict AIR decode refused status=%d (%s) guard=%s decode=%d (%s) entry=%s",
+              rc, nvmtl_air_strict_status_str(rc),
+              nvmtl_air_strict_guard_reason_str((int)res.diag.guard_reason),
+              res.diag.decode_status, nvmtl_air_strict_stage_name(res.diag.stage),
+              knownName ? knownName.UTF8String : "(unknown)");
+        nvmtl_air_strict_result_free(&res);
+        return nil;
+    }
+    if (res.gw.source == NVMTL_AIR_GATEWAY_SOURCE_WARM) atomic_fetch_add(&gStrictWarm, 1);
+    else atomic_fetch_add(&gStrictCold, 1);
+    NSString *ll = [[NSString alloc] initWithBytes:res.gw.text length:res.gw.text_len encoding:NSUTF8StringEncoding];
+    nvlog("library: strict AIR decode %s %s (%s, %zu B text) [%lu cold, %lu warm, %lu failed]",
+          res.gw.entry_name, nvmtl_air_strict_stage_name(res.gw.stage),
+          res.gw.source == NVMTL_AIR_GATEWAY_SOURCE_WARM ? "cache hit" : "decoded",
+          res.gw.text_len, atomic_load(&gStrictCold), atomic_load(&gStrictWarm),
+          atomic_load(&gStrictFail));
+    nvmtl_air_strict_result_free(&res);
+    if (!ll.length) {
+        atomic_fetch_add(&gStrictFail, 1);
+        return nil;
+    }
+    return ll;
+}
+
 static NSString *nvmtl_air_to_text(NSData *air) {
+    if (nvmtl_air_strict_enabled()) return nvmtl_air_strict_to_text(air, nil, nil);
     NSString *cache = nvmtl_aircache_path(air);
     NSData *cached = nvmtl_cache_load_record(cache, NVMTL_CACHE_KIND_AIR_TEXT, NVMTL_AIR_TEXT_MAX_BYTES, NO);
     NSString *hit = cached ? [[NSString alloc] initWithData:cached encoding:NSUTF8StringEncoding] : nil;
@@ -1415,51 +1490,106 @@ NSArray<NSString *> *nvmtl_externs_of_airs(NSDictionary<NSString *, NSString *> 
 }
 
 NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, NSString *name, NSString **error) {
+    if (nvmtl_air_strict_enabled()) {
+        if (!air || !stage || !name) {
+            if (error) *error = @"missing AIR input, stage or entry name";
+            return nil;
+        }
+        const uint32_t gstage = nvmtl_air_strict_stage_from_name(stage.UTF8String);
+        if (gstage == 0u || !name.length) {
+            nvlog("library: strict AIR compile refused unsupported stage \"%s\" for \"%s\"",
+                  stage.UTF8String, name.UTF8String);
+            if (error) *error = [NSString stringWithFormat:@"strict AIR compile refused unsupported stage \"%@\"", stage];
+            return nil;
+        }
+        nvmtl_air_strict_compile_result_t cres;
+        const int crc = nvmtl_air_strict_compile_expected(
+            air.bytes, air.length, gstage, name.UTF8String,
+            nvmtl_aircache_dir().fileSystemRepresentation,
+            NVMTL_AIR_GATEWAY_OPTIONS_V1, &cres);
+        if (crc != NVMTL_AIR_GATEWAY_OK) {
+            atomic_fetch_add(&gStrictFail, 1);
+            const char *nerr = cres.native_error[0] ? cres.native_error : "-";
+            nvlog("library: strict AIR compile refused %s (%s): status=%d native=%d (%s) text=%d guard=%s",
+                  name.UTF8String, stage.UTF8String, crc, cres.native_status,
+                  (cres.native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS && cres.graphics.diagnostic[0])
+                      ? cres.graphics.diagnostic : nerr,
+                  cres.text.status,
+                  nvmtl_air_strict_guard_reason_str((int)cres.text.diag.guard_reason));
+            if (error) {
+                if (cres.native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS && cres.graphics.diagnostic[0])
+                    *error = [NSString stringWithUTF8String:cres.graphics.diagnostic];
+                else if (cres.native_error[0])
+                    *error = [NSString stringWithUTF8String:cres.native_error];
+                else
+                    *error = [NSString stringWithFormat:@"strict AIR compile refused (%s)",
+                              nvmtl_air_strict_status_str(crc)];
+            }
+            nvmtl_air_strict_compile_result_free(&cres);
+            return nil;
+        }
+        uint8_t *blob = NULL;
+        size_t blob_len = 0u;
+        if (nvmtl_air_strict_compile_serialize(&cres, &blob, &blob_len) != 0 ||
+            !blob || blob_len == 0u) {
+            free(blob);
+            nvmtl_air_strict_compile_result_free(&cres);
+            if (error) *error = @"strict AIR compile result serialization failed";
+            return nil;
+        }
+        const size_t isa_len = (cres.native_kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE)
+            ? cres.compute.isa_bytes : cres.graphics.isa_bytes;
+        NSData *strictData = [NSData dataWithBytesNoCopy:blob length:blob_len freeWhenDone:YES];
+        nvlog("library: strict AIR %s %s -> native NIR/ACO %zu B ISA (%zu B text, %zu B NVSC blob)",
+              cres.text.entry_name, nvmtl_air_strict_stage_name(cres.text.stage),
+              isa_len, cres.text.gw.text_len, blob_len);
+        nvmtl_air_strict_compile_result_free(&cres);
+        return strictData;
+    }
     if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
     if (nvmtl_spirv_is_whole(air.bytes, air.length)) return air;
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        unsigned char airSha[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256(air.bytes, (CC_LONG)air.length, airSha);
-        NSString *spvp = nvmtl_spvcache_path_digest(airSha, stage);
-        NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil :
-            nvmtl_cache_load_record(spvp, NVMTL_CACHE_KIND_SPIRV, NVMTL_SPV_CACHE_MAX_BYTES, YES);
-        int hit = spvData.length > 0;
-        uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
-        if (hit) {
-            gSpvHit++;
-            nvmtl_cache_touch(spvp.fileSystemRepresentation);
-            nvmtl_spv_prewarm_note_async(airSha, stage, spvData, YES);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    unsigned char airSha[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(air.bytes, (CC_LONG)air.length, airSha);
+    NSString *spvp = nvmtl_spvcache_path_digest(airSha, stage);
+    NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil :
+        nvmtl_cache_load_record(spvp, NVMTL_CACHE_KIND_SPIRV, NVMTL_SPV_CACHE_MAX_BYTES, YES);
+    int hit = spvData.length > 0;
+    uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
+    if (hit) {
+        gSpvHit++;
+        nvmtl_cache_touch(spvp.fileSystemRepresentation);
+        nvmtl_spv_prewarm_note_async(airSha, stage, spvData, YES);
+    } else {
+        gSpvMiss++;
+        if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
+            nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
         }
-        else {
-            gSpvMiss++;
-            if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
-                nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
-            }
-            spvData = [NSData dataWithBytes:spv length:spvn];
-            { if (spvp && nvmtl_cache_store_record(spvData, spvp, NVMTL_CACHE_KIND_SPIRV)) {
-                  gSpvStored++;
-                  atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spvData.length, memory_order_relaxed);
-                  nvmtl_spv_prewarm_note_async(airSha, stage, spvData, NO);
-              } else if (spvp) {
-                  nvlog("spvcache: STORE FAILED %s (%zu bytes)", spvp.lastPathComponent.UTF8String, (size_t)spvData.length);
-              } }
-        }
-        if (spv && xlate_free) xlate_free(spv, spvn);
-        { double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6;
-          nvtrace("XLATE %s %s %zu B %.1f ms %s", name.UTF8String, stage.UTF8String, (size_t)spvData.length, ms, hit ? "hit" : "miss"); }
-        nvlog("library: %s (%s) -> %zu bytes of SPIR-V (%s)", name.UTF8String, stage.UTF8String, (size_t)spvData.length, hit ? "cache hit" : "translated");
-        if (getenv("NVMTL_REFLECT") && xlate_refl) {
-            uint8_t *j = NULL; size_t jn = 0; char je[512] = { 0 };
-            if (xlate_refl(ll.UTF8String, stage.UTF8String, &j, &jn, je, sizeof je) == 0) {
-                NSString *js = [[NSString alloc] initWithBytes:j length:jn encoding:NSUTF8StringEncoding];
-                NSRange ab = [js rangeOfString:@"argument_buffer_fields"];
-                if (ab.location != NSNotFound) {
-                    NSUInteger end = MIN(js.length, ab.location + 400);
-                    nvlog("reflect %s: %s", name.UTF8String, [[js substringWithRange:NSMakeRange(ab.location, end - ab.location)] UTF8String]);
-                } else nvlog("reflect %s: no argument_buffer_fields in %zu bytes of reflection", name.UTF8String, jn);
-                if (xlate_free) xlate_free(j, jn);
-            } else nvlog("reflect %s FAILED: %s", name.UTF8String, je);
-        }
+        spvData = [NSData dataWithBytes:spv length:spvn];
+        { if (spvp && nvmtl_cache_store_record(spvData, spvp, NVMTL_CACHE_KIND_SPIRV)) {
+              gSpvStored++;
+              atomic_fetch_add_explicit(&gSpvAdded, (unsigned long long)spvData.length, memory_order_relaxed);
+              nvmtl_spv_prewarm_note_async(airSha, stage, spvData, NO);
+          } else if (spvp) {
+              nvlog("spvcache: STORE FAILED %s (%zu bytes)", spvp.lastPathComponent.UTF8String, (size_t)spvData.length);
+          } }
+    }
+    if (spv && xlate_free) xlate_free(spv, spvn);
+    { double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6;
+      nvtrace("XLATE %s %s %zu B %.1f ms %s", name.UTF8String, stage.UTF8String, (size_t)spvData.length, ms, hit ? "hit" : "miss"); }
+    nvlog("library: %s (%s) -> %zu bytes of SPIR-V (%s)", name.UTF8String, stage.UTF8String, (size_t)spvData.length, hit ? "cache hit" : "translated");
+    if (getenv("NVMTL_REFLECT") && xlate_refl) {
+        uint8_t *j = NULL; size_t jn = 0; char je[512] = { 0 };
+        if (xlate_refl(ll.UTF8String, stage.UTF8String, &j, &jn, je, sizeof je) == 0) {
+            NSString *js = [[NSString alloc] initWithBytes:j length:jn encoding:NSUTF8StringEncoding];
+            NSRange ab = [js rangeOfString:@"argument_buffer_fields"];
+            if (ab.location != NSNotFound) {
+                NSUInteger end = MIN(js.length, ab.location + 400);
+                nvlog("reflect %s: %s", name.UTF8String, [[js substringWithRange:NSMakeRange(ab.location, end - ab.location)] UTF8String]);
+            } else nvlog("reflect %s: no argument_buffer_fields in %zu bytes of reflection", name.UTF8String, jn);
+            if (xlate_free) xlate_free(j, jn);
+        } else nvlog("reflect %s FAILED: %s", name.UTF8String, je);
+    }
     nvlog("library entry: spvcache %lu hit, %lu miss, %lu stored", gSpvHit, gSpvMiss, gSpvStored);
     return spvData;
 }
@@ -1468,7 +1598,9 @@ NSDictionary<NSString *, NSData *> *nvmtl_index_metallib_uncached(NSData *lib, N
 {
     if (stageOut) *stageOut = nil;
     if (airOut) *airOut = nil;
-    if (!nvmtl_xlate_ready()) return nil;
+    /* Strict AIR extraction (Item 318) must reach the gateway before any
+     * translator dlopen/Load; translation happens later with gateway text. */
+    if (!nvmtl_air_strict_enabled() && !nvmtl_xlate_ready()) return nil;
     NSMutableDictionary<NSString *, NSData *> *out = [NSMutableDictionary dictionary];
     NSMutableDictionary *stages = [NSMutableDictionary new], *airs = [NSMutableDictionary new];
     const uint8_t *b = lib.bytes; NSUInteger n = lib.length, found = 0, visible = 0;
@@ -1596,6 +1728,15 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
     return [out copy];
 }
 static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
+    /* Strict mode keeps the legacy AIR/index caches untouched: index directly
+     * from the library bytes and let the isolated gateway namespace own the
+     * warm AIR text cache. */
+    if (nvmtl_air_strict_enabled()) {
+        NSMutableArray *rec = [NSMutableArray new]; NSDictionary *st = nil, *ai = nil;
+        NSDictionary *fns = nvmtl_index_metallib_uncached(lib, &st, &ai, rec);
+        if (stageOut) *stageOut = st; if (airOut) *airOut = ai;
+        return fns;
+    }
     NSString *p = getenv("NVMTL_IDXCACHE_OFF") ? nil : nvmtl_idx_path(key);
     NSData *d = p ? nvmtl_cache_load_record(p, NVMTL_CACHE_KIND_INDEX, NVMTL_INDEX_CACHE_MAX_BYTES, YES) : nil;
     if (d) {
@@ -1650,7 +1791,7 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
            a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
 }
 NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *before) {
-    if (!path.length || !lib.length || getenv("NVMTL_NO_LIBMEMO")) return nil;
+    if (!path.length || !lib.length || getenv("NVMTL_NO_LIBMEMO") || nvmtl_air_strict_enabled()) return nil;
     const int weak = getenv("NVMTL_LIBMEMO_WEAK_TEST") != NULL, noct = weak || getenv("NVMTL_LIBMEMO_NOCTIME_TEST") != NULL;
     struct stat now;
     if (stat(path.fileSystemRepresentation, &now) != 0 || !nvmtl_stat_same(before, &now) || (uint64_t)now.st_size != lib.length) {
@@ -1771,6 +1912,10 @@ BOOL nvmtl_needs_visible_link(NSString *air, NSString *why);
 NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
                                 const uint8_t *const *payloads, size_t n, NSString **err)
 {
+    if (nvmtl_air_strict_enabled()) {
+        if (err) *err = @"strict AIR: function constant specialization is not supported (no legacy translator fallback)";
+        return nil;
+    }
     if (!nvmtl_xlate_ready()) { if (err) *err = @"the AIR->SPIR-V translator is not loaded"; return nil; }
     if (!xlate_fc) { if (err) *err = @"this translator has no nvmtl_translate_fc — rebuild nvmtl_translate"; return nil; }
     if (!ll || !stage.length) { if (err) *err = @"no AIR kept for this function"; return nil; }
@@ -1807,6 +1952,10 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
                                        const uint32_t *idx, const uint32_t *sizes,
                                        const uint8_t *const *payloads, size_t n, NSString **err)
 {
+    if (nvmtl_air_strict_enabled()) {
+        if (err) *err = @"strict AIR: function constant specialization is not supported (no legacy translator fallback)";
+        return nil;
+    }
     if (!ll || !constants.count || !nvmtl_xlate_ready())
         return nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
     NSDictionary *config = @{ @"stage": stage ?: @"", @"entry": name ?: @"", @"constants": constants };
@@ -1915,6 +2064,10 @@ static _Atomic unsigned long gLkHit, gLkMiss, gLkStored;
 static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
                                            const uint8_t *const *payloads, size_t n, NSString **err)
 {
+    if (nvmtl_air_strict_enabled()) {
+        if (err) *err = @"strict AIR: visible-function linking is not supported (no legacy translator fallback)";
+        return nil;
+    }
     NSData *air = [ll dataUsingEncoding:NSUTF8StringEncoding];
     NSData *st = [(stage ?: @"") dataUsingEncoding:NSUTF8StringEncoding];
     size_t *ord = calloc(n ? n : 1, sizeof *ord);
@@ -2277,6 +2430,10 @@ NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function)
 }
 
 NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states, NSDictionary *tgLen, NSString **err) {
+    if (nvmtl_air_strict_enabled()) {
+        if (err) *err = @"strict AIR: sampler/threadgroup specialization is not supported (no legacy translator fallback)";
+        return nil;
+    }
     if (!states.count && !tgLen.count) return fn->_spirv;
     if (!fn->_air || !nvmtl_xlate_ready()) { if(err)*err=@"specialization has no AIR or translator";return nil; }
     if (states.count && !xlate_sampler) { if(err)*err=@"sampler specialization has no translator";return nil; }
@@ -2335,6 +2492,10 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
 }
 
 NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDictionary *tgLen, NSString **err) {
+    if (nvmtl_air_strict_enabled()) {
+        if (err) *err = @"strict AIR: sampler/threadgroup specialization is not supported (no legacy translator fallback)";
+        return nil;
+    }
     if (!states.count && !tgLen.count) return fn->_spirv;
     if (!fn->_air || !nvmtl_xlate_ready()) return nvmtl_translate_variant_uncached(fn,states,tgLen,err);
     NSDictionary *config=@{@"stage":fn->_stage ?: @"",@"entry":fn->_fname ?: @"",
@@ -2355,6 +2516,10 @@ NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDicti
 
 // a8: Metal A8Unorm colour attachments (bit per location); the variant writes the output's alpha into the R8 lane.
 NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32_t a8, NSString **err) {
+    if (nvmtl_air_strict_enabled()) {
+        if (err) *err = @"strict AIR: sampler/A8 specialization is not supported (no legacy translator fallback)";
+        return nil;
+    }
     if (!states.count && !a8) return fn->_spirv;
     if (!fn->_air && !states.count) return fn->_spirv;   // already a specialised variant (no AIR kept): nothing more to apply
     if (!fn->_air || !nvmtl_xlate_ready() || !xlate_sampler) { if(err)*err=@"sampler specialization has no AIR or translator";return nil; }
@@ -2502,6 +2667,10 @@ static NSError *nvmtl_b41_err(NSString *m) {
 
 static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSError **err)
 {
+    if (nvmtl_air_strict_enabled()) {
+        if (err) *err = nvmtl_b41_err(@"strict AIR: dynamic-library linking is not supported (no legacy translator fallback)");
+        return nil;
+    }
     NSMutableSet<NSString *> *decl = [NSMutableSet new], *def = [NSMutableSet new];
     [fn->_air enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
         BOOL isDecl = [line hasPrefix:@"declare"];
@@ -2582,6 +2751,7 @@ static os_unfair_lock g_vlink_memo_lock = OS_UNFAIR_LOCK_INIT;
 static NSMapTable<NSString *, NSNumber *> *g_vlink_memo;
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why)
 {
+    if (nvmtl_air_strict_enabled()) return NO;
     if (air.length) {
         NSNumber *memo = nil;
         os_unfair_lock_lock(&g_vlink_memo_lock);
@@ -2617,6 +2787,17 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
+    if (nvmtl_air_strict_enabled()) {
+        if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+            if (err) *err = nvmtl_link_err(@"strict AIR: dynamic-library linking is not supported (no legacy translator fallback)");
+            return nil;
+        }
+        if (fn->_needsLink) {
+            if (err) *err = nvmtl_link_err(@"strict AIR: visible-function linking is not supported (no legacy translator fallback)");
+            return nil;
+        }
+        return k;
+    }
     if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
@@ -3278,6 +3459,8 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
     reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
     if (err) *err = nil;
     if (r) *r = nil;
+    if (nvmtl_air_strict_enabled())
+        return nvmtl_mesh_fail(err, @"strict AIR mode: mesh pipeline state bootstrap is not supported (no legacy SPIR-V/translator fallback)");
     id ofn = md.objectFunction, mfn = md.meshFunction, ffn = md.fragmentFunction;
     if (![mfn isKindOfClass:[NVMTLFunction class]] || ![ffn isKindOfClass:[NVMTLFunction class]] || (ofn && ![ofn isKindOfClass:[NVMTLFunction class]]))
         return nvmtl_mesh_fail(err, [NSString stringWithFormat:@"REFUSED - these functions are not ours: object %s, mesh %s, fragment %s",
