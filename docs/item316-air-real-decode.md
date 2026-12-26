@@ -93,9 +93,13 @@ unchanged (item303/item312 tests still pass unedited). With
   round-trip), vector literals `<float 0x..., ...>` / `<i32 ..., ...>` and `zeroinitializer`. The 2C text
   output for old fixtures is byte-identical.
 
-The extended API has no runtime caller; no production file references `nvmtl_air_decode*`, no gate or
-`a1` cache record/key changed, and the decoder remains free of LLVM/Vulkan/RADV/dlopen/env/I/O/cache
-calls (audited by the test runner).
+The extended API has no runtime caller; no production file references `nvmtl_air_decode*` except the exact
+standalone Item 317 gateway files (`src/nmplugin/nvmtl_air_gateway.{c,h}`), which are limited by the audit to
+the existing default 2C decoder interfaces and have no extended opt-in (`nvmtl_air_decode_semantic_ex` /
+`FLOAT_VECTOR` flags, types or constants are rejected in gateway files). No gate or `a1` cache record/key
+changed, and the decoder remains free of LLVM/Vulkan/RADV/dlopen/env/I/O/cache calls (audited by the test
+runner; combined allowlist negative fixtures cover unexpected callers, lookalike filenames, production
+gateway activation, extended opt-in and unneeded interfaces).
 
 ## 4. Verification
 
@@ -150,5 +154,6 @@ Decoded fixtures and measured independent evidence:
 - **Compatibility:** the old `nvmtl_air_decode_semantic()` keeps its pinned 2C acceptances (including
   integer widths outside the frontend set and unquoted punctuation) because item312 pins those as old
   behavior; callers choosing the type-faithful extended path use `nvmtl_air_decode_semantic_ex()` with
-  the flag. Standalone dylib ABI/loader/cache namespace activation and item317 gateway work remain
-  separate and unwired.
+  the flag. Standalone dylib ABI/loader/cache namespace activation remain separate and unwired; the merged
+  Item 317 standalone gateway is the only other decoder consumer and uses only default 2C interfaces, with no
+  extended opt-in or production activation.

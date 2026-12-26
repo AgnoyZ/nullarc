@@ -4403,3 +4403,18 @@ test-metal-native-bus-takeover-probe:
 	python3 -B tests/test_metal_native_bus_takeover_probe.py
 	@echo "test-metal-native-bus-takeover-probe: OK (offline W10-NM2 Blit/Sync TAKEOVER probe source/compile/CLI suite, 0 GPU submissions)"
 # ---- End Wave 8A / W8-N1 + W8-N2 (Item 218) ----
+
+# ---- Item 317: standalone AIR cold/warm byte-to-text gateway (isolated versioned C ABI, offline only) ----
+ITEM317_GATEWAY_DYLIB = build/item317/libnullarc_air_gateway.dylib
+
+.PHONY: build-item317-air-cache-gateway
+build-item317-air-cache-gateway:
+	sh tools/item317_air_cache_gateway/build_gateway.sh $(ITEM317_GATEWAY_DYLIB)
+	@echo "build-item317-air-cache-gateway: OK (standalone libnullarc_air_gateway.dylib: gateway + original pure-C decoder, exported gateway ABI only; strictly offline)"
+
+.PHONY: test-item317-air-cache-gateway
+test-item317-air-cache-gateway:
+	python3 -B tests/test_item317_air_cache_gateway.py
+	@echo "test-item317-air-cache-gateway: OK (cold/warm gateway ABI, distinct versioned cache namespace + identity binding, corruption/swap/truncation/oversize/concurrency/unwritable/legacy isolation, decoder bypass proof, nm/otool/link audit; frontend compile when MESA_DIR/MESA_BUILD set; strictly offline)"
+
+check-wave18c: test-item317-air-cache-gateway
