@@ -1390,6 +1390,43 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 325: strict native Metal AIR constant VS/PS render capture
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item325-air-render-capture",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir", "render"),
+            command=("make", "-j1", "test-item325-air-render-capture"),
+            description=(
+                "Item 325: strict NVSC v2 constant VS/PS graphics metadata, pure-C strict render "
+                "pipeline/capture validation over the GFX11 graphics layout contract and real G1 "
+                "native render package preparation/CP packet-walk gate (single color attachment, "
+                "single-sample, non-indexed triangle, pipeline preparation only, no valid pixels, "
+                "no GPU submission), Objective-C strict render wiring/order audit, forbidden-call "
+                "probes, optional real Mesa CPU NIR/ACO release/debug parity; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        # -------------------------------------------------------------------
+        # Item 325: macOS CPU-only production Objective-C render integration
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item325-air-objc-integration",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir", "render"),
+            command=("make", "-j1", "test-item325-objc-integration"),
+            description=(
+                "Item 325: macOS CPU-only production NVMTLDevice.m Objective-C render integration "
+                "in strict NVMTL_AIR_STRICT=1 mode (library load, constant VS/PS functions, render "
+                "PSO, strict host render texture, render pass encoder/bindings/draw/endEncoding, "
+                "commit refusal/status/errors/callbacks, invalid pass/binding/lifetime/order "
+                "negatives; instrumented dlopen/dlsym/spawn boundary proves no LLVM/air-opt/legacy "
+                "translator/Vulkan/RADV fallback and no GPU submission); real Mesa frontend when "
+                "MESA_DIR is set, deterministic Graphics ABI v2 test double otherwise; strictly offline"
+            ),
+            uses_make=True,
+        ),
     ]
 
 
