@@ -826,7 +826,7 @@ class TestSetup(OnboardingReleaseCase):
             expected_hashes.add(cd)
         self.assertEqual(installed_hashes, expected_hashes)
         # 3. AuxKC rebuilt via kmutil create preserving all 5 required bundle paths.
-        km_creates = [c for c in cmds if os.path.basename(c[0]) == "kmutil" and "create" in c]
+        km_creates = [c for c in cmds if os.path.basename(c[0]) == "kmutil" and "create" in c and "--help" not in c]
         self.assertEqual(len(km_creates), 1)
         for short in common.REQUIRED_AUXKC_SHORT_NAMES:
             self.assertTrue(any(short in tok for tok in km_creates[0]), short)

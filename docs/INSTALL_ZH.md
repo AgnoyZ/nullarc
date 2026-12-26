@@ -71,7 +71,12 @@ sudo ./nullarc-ctl setup --apply
 ```
 
 - `./install.sh` 是 `./nullarc-ctl setup "$@"` 的薄封装（同样默认 `--dry-run`）。
+- **唯一文档化安装入口：** `nullarc-ctl setup` 是安装/升级的唯一入口；CLI 与交互式菜单项 **Guided Install / Upgrade (setup)** 调用同一套事务化 `run_setup` 实现。
 - 偏好菜单？运行 `./nullarc-ctl menu`（或 `./nullarc-ctl tui`）。每个变更类菜单项都会先显示 `--dry-run` 计划，并要求输入完整单词 `APPLY` 才会执行。
+- **事务化保证：** `setup --apply` 在首次变更前预检所有阶段（含可选 `--efi` 与 `--consolidate-daemons`），校验完整 `kmutil` 参数符合文档语法（使用 `-A`/`--auxiliary-path`，绝不使用 `--aux-path`）并探测工具能力。首次安装时先在 staging 中生成、lint、签名并校验 `NMTrustList.kext`，再完成必需 kext 与签名检查；候选 `AuxiliaryKernelExtensions.kc` 在 staging 中使用最终 bundle 路径构建并检查后，才原子发布。所有替换均通过 `renamex_np(RENAME_SWAP)` 原子交换（绝不原地覆盖或签名运行中的驱动），`nvrm610.conf` 通过原地写入保留 inode。
+- **持久备份与自动回滚：** 首次变更前创建唯一且已校验的备份目录（默认位于 `/private/var/db/nullarc-ctl/setup-backups/`，或用 `--backup-dir DIR`），包含 `manifest.json`、`manifest.tsv`、校验过的 `files/` 副本、原始 inode 与被替换前的 absent 记录、符号链接、元数据、配置文件、信任列表、缓存及可选 daemon/EFI 变更。任何失败都会自动逆序回滚并校验原状态，同时打印带真实备份路径的恢复命令。回滚失败会保留备份目录、manifest 与活动标记作为证据，并打印精确恢复命令；恢复前请勿删除证据。
+- **中断恢复：** 若上次 `setup --apply` 被中断，下一次 `setup --apply` 会先校验并自动回滚上次事务再开始；`setup --dry-run` 严格只读并 fail-closed 给出恢复命令。并发 setup 会被拒绝。
+- **恢复边界（旧版失败且无备份的安装）：** 旧版安装器产生的已失败状态（例如 `--aux-path` 导致驱动/信任列表已改但 AuxKC 未重建，或旧驱动被删除且无备份）没有持久 manifest 与原始副本，**无法**自动回滚。不要盲目重试 setup，也不要指望重启可修复半应用状态。请先用 `preflight`/`doctor` 检查，从已知良好发布包、Time Machine 或可启动 EFI 备份恢复，或从已校验发布包重新执行 `setup --dry-run` 后再 `setup --apply`。重启不是恢复手段；仅在 `setup --apply` 验证成功后再重启。
 - 若要在同一次流程中修补 OpenCore，请加 `--efi /Volumes/EFI`：
   ```sh
   sudo ./nullarc-ctl setup --efi /Volumes/EFI --dry-run
@@ -94,11 +99,13 @@ tools/nullarc-ctl menu --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64
 
 `setup` 依次执行：
 
-1. `preflight`（兼容性、SIP、AMFI、磁盘空间、EFI 就绪度）；
+1. 所有阶段的只读 `preflight`（兼容性、SIP、AMFI、磁盘空间、EFI 就绪度、可选 daemon/EFI 前置条件、必需 kext bundle、签名、信任列表/AuxKC 计划及 `kmutil` 能力/参数校验）；
 2. 发布包完整性（`MANIFEST.txt` SHA-256 + `codesign --verify --deep --strict`）；
-3. 系统侧安装（`PhxGPU` 原子切换/安装、`NMTrustList.kext`、保留第三方 kext 的 5-kext AuxKC 重建）；
-4. 可选的 `--consolidate-daemons`；
-5. 可选的 `--efi` OpenCore 修补 + `boot_args_sha256` 重封。
+3. 在首次实际变更前写入唯一持久备份快照与已校验 manifest；
+4. 系统侧安装（`PhxGPU` 原子交换、首次安装先 staging/校验 `NMTrustList.kext` 再执行 bundle 守卫、在 staging 中以最终 bundle 路径构建并检查候选 AuxKC、原子发布、保留第三方 kext 的 5-kext 守卫）；
+5. 可选的 `--consolidate-daemons`；
+6. 可选的 `--efi` OpenCore 修补 + `boot_args_sha256` 重封；
+7. 最终校验；任何失败自动逆序回滚（或给出已校验的显式恢复命令）。
 
 ---
 
@@ -194,11 +201,19 @@ Summary: HEALTHY  (PASS=12 WARN=0 FAIL=0, WindowServer PID=...)
 
 ### 紧急回滚
 
+- **回滚 setup / setup 失败事务（使用命令打印的真实备份路径）：**
+  ```sh
+  # 使用 setup 打印的实际备份目录，其中包含 manifest.json
+  sudo ./nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/setup-backups/setup-<stamp>-<pid> --apply
+  ```
+  该命令从已校验 manifest 恢复所有被替换文件、原先不存在的路径、符号链接、配置、信任列表、AuxKC、缓存与可选变更，并做校验；可重复执行（已恢复项为校验过的 no-op）。离线 fake-root 测试时加 `--root <fake-root>`（打印的命令会自动包含）。
 - **撤销 OpenCore 修补：** `oc-patch` 会打印精确回滚命令（从 `<backup-dir>` 恢复带时间戳的 `config.plist` 与被替换的 kext）。
 - **回滚原子驱动切换：**
   ```sh
   sudo ./nullarc-ctl rollback --backup-dir /private/var/db/nullarc-ctl/swap-<stamp> --apply
   ```
+- **旧版失败且无备份安装的恢复边界：** 没有持久 manifest/原始备份的旧版失败状态（含历史上 `--aux-path` 部分失败与旧驱动删除）无法自动重建。**不要**盲目重试 setup 或指望重启修复；请用 `preflight`/`doctor` 检查，使用变更前备份恢复（可启动 USB EFI、`/Library/Extensions`、`/Library/KernelCollections/AuxiliaryKernelExtensions.kc`、Time Machine），或从已校验发布包按 `setup --dry-run` → `setup --apply` 干净重装。仅在 `--apply` 验证成功后重启。
+- **若自动回滚失败：** 备份目录、`manifest.json`、`rollback-failed.json` 与活动标记会保留为证据；修复根因后执行打印的 `rollback --backup-dir <real-backup-path> --apply`。恢复前请勿删除证据或启动新事务。
 - **恢复救援（macOS 恢复终端，零依赖）：**
   ```sh
   tools/recovery-rescue.sh --help
