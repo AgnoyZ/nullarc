@@ -296,6 +296,7 @@ def verify_staged_components(
         try:
             pl = plistlib.loads(vdec_plist.read_bytes())
             codec_list: list[str] = []
+            encoder_codecs: list[str] = []
             impls = pl.get("CMClassImplementations")
             if isinstance(impls, list) and impls:
                 for idx, impl in enumerate(impls):
@@ -308,11 +309,29 @@ def verify_staged_components(
                         continue
                     ct = matching.get("VTCodecType")
                     if isinstance(ct, str) and ct:
+                        if impl.get("CMClassID") == "com.apple.videotoolbox.videoencoder":
+                            encoder_codecs.append(ct.lower())
+                            if impl.get("CMFactoryFunction") != "PhxVcnVideoEncoder_CreateInstance":
+                                errors.append(
+                                    f"PhxVcnVideoDecoder.bundle: encoder codec {ct!r} must use "
+                                    "PhxVcnVideoEncoder_CreateInstance"
+                                )
+                            if matching.get("VTIsHardwareAccelerated") is not True:
+                                errors.append(
+                                    f"PhxVcnVideoDecoder.bundle: encoder codec {ct!r} must set "
+                                    "VTIsHardwareAccelerated=true"
+                                )
+                            continue
                         codec_list.append(ct.lower())
                         if matching.get("VTIsHardwareAccelerated") is not True:
                             errors.append(
                                 f"PhxVcnVideoDecoder.bundle: codec {ct!r} must set VTIsHardwareAccelerated=true"
                             )
+            if encoder_codecs and sorted(encoder_codecs) != ["avc1", "hvc1"]:
+                errors.append(
+                    "PhxVcnVideoDecoder.bundle: hardware encoder set must be exactly avc1, hvc1; "
+                    f"got {sorted(encoder_codecs)}"
+                )
             if not codec_list:
                 codecs = pl.get("VideoDecoderSpecification") or pl.get("CodecTypes") or []
                 if isinstance(codecs, dict):
@@ -335,8 +354,11 @@ def verify_staged_components(
             vdec_info = brb.parse_macho_info(vdec_bin)
             if "_PhxVcnVideoDecoder_CreateInstance" not in set(vdec_info.exported_symbols):
                 errors.append("PhxVcnVideoDecoder missing _PhxVcnVideoDecoder_CreateInstance export")
+            if encoder_codecs and "_PhxVcnVideoEncoder_CreateInstance" not in set(vdec_info.exported_symbols):
+                errors.append("PhxVcnVideoDecoder missing _PhxVcnVideoEncoder_CreateInstance export")
             summary["video_decoder"] = {
                 "codecs": codec_list,
+                "encoder_codecs": sorted(encoder_codecs),
                 "drm_count": len(drm_hits),
                 "cdhash": vdec_info.cdhash20,
             }

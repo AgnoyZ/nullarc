@@ -24,8 +24,9 @@ Offline, stdlib-only Python 3 release bundler that:
      in pure Python (no external deps).
   5. Enforces the exact v0.8.0 ABI gates: ``libnullarc_air_nir.dylib`` exports
      exactly 6 symbols and links exactly 3 ``/usr/lib`` system dylibs;
-     ``libphxvcnvt.dylib`` exports the exact 18-symbol VCN factory surface
-     including ``_PhxVcnVtCreateInstance``; ``PhxVcnVideoDecoder.bundle``
+     ``libphxvcnvt.dylib`` exports the exact 19-symbol VCN factory surface
+     including ``_PhxVcnVtCreateInstance`` and ``_PhxVcnVtCreateEncoderInstance``;
+     ``PhxVcnVideoDecoder.bundle``
      declares the 5 clear default codecs and zero DRM/FairPlay fourccs.
   6. Runs ``codesign --verify --deep --strict`` on every Mach-O binary and bundle
      (configurable via ``--codesign-bin`` or ``NULLARC_CODESIGN_BIN`` for offline
@@ -139,6 +140,7 @@ EXPECTED_VCNVT_EXPORTS: frozenset[str] = frozenset(
     {
         "_NMXVT_Register",
         "_NVEncVT_Register",
+        "_PhxVcnVtCreateEncoderInstance",
         "_PhxVcnVtCreateInstance",
         "_PhxVcnVtDecoderAbiAvailable",
         "_PhxVcnVtEncoderAbiAvailable",
@@ -325,6 +327,7 @@ EXPECTED_SMC_LIBRARIES: tuple[str, ...] = (
 )
 
 EXPECTED_DEFAULT_CODECS: tuple[str, ...] = ("avc1", "avc3", "hvc1", "hev1", "av01")
+EXPECTED_DEFAULT_ENCODER_CODECS: tuple[str, ...] = ("avc1", "hvc1")
 ALLOWED_EXTRA_CODECS: frozenset[str] = frozenset({"vp09"})
 FORBIDDEN_DRM_FOURCCS: frozenset[str] = frozenset(
     {"drmi", "zavc", "cavc", "qavc", "qhvc", "chvc", "ohvc", "qvp9", "qav1"}
@@ -1342,11 +1345,12 @@ def verify_video_bundle(
     *,
     strict_default_codecs: bool = False,
 ) -> dict[str, Any]:
-    """Validate PhxVcnVideoDecoder.bundle plist: clear 5 codecs, zero DRM fourccs.
+    """Validate PhxVcnVideoDecoder.bundle plist: clear decoder codecs, hardware encoders, no DRM.
 
-    When ``strict_default_codecs`` is true (v0.9.0 profile), the default bundle
-    must declare exactly the 5 clear default codecs; experimental ``vp09`` is
-    rejected from the default bundle (it remains opt-in only).
+    The default bundle declares 5 clear video decoders and 2 hardware video encoders
+    (H.264 avc1, HEVC hvc1). When ``strict_default_codecs`` is true (v0.9.0 profile), the
+    default bundle must declare exactly the 5 clear default decoder codecs; experimental
+    ``vp09`` is rejected from the default bundle (it remains opt-in only).
     """
     plist = _load_plist(stage_dir / VIDEO_PLUGIN_INFO_PLIST, "PhxVcnVideoDecoder.bundle")
     if plist.get("CFBundleIdentifier") != "org.nullarc.PhxVcnVideoDecoder":
@@ -1367,21 +1371,29 @@ def verify_video_bundle(
         )
 
     codecs: list[str] = []
+    encoder_codecs: list[str] = []
     seen: set[str] = set()
+    seen_encoders: set[str] = set()
     for idx, impl in enumerate(implementations):
         if not isinstance(impl, dict):
             raise ReleaseError(
                 f"PhxVcnVideoDecoder.bundle: CMClassImplementations[{idx}] is not a dictionary"
             )
-        if impl.get("CMClassID") != "com.apple.videotoolbox.videodecoder":
+        class_id = impl.get("CMClassID")
+        if class_id == "com.apple.videotoolbox.videodecoder":
+            expected_factory = "PhxVcnVideoDecoder_CreateInstance"
+        elif class_id == "com.apple.videotoolbox.videoencoder":
+            expected_factory = "PhxVcnVideoEncoder_CreateInstance"
+        else:
             raise ReleaseError(
                 f"PhxVcnVideoDecoder.bundle: CMClassImplementations[{idx}].CMClassID "
-                "must be com.apple.videotoolbox.videodecoder"
+                "must be com.apple.videotoolbox.videodecoder or "
+                "com.apple.videotoolbox.videoencoder"
             )
-        if impl.get("CMFactoryFunction") != "PhxVcnVideoDecoder_CreateInstance":
+        if impl.get("CMFactoryFunction") != expected_factory:
             raise ReleaseError(
                 f"PhxVcnVideoDecoder.bundle: CMClassImplementations[{idx}].CMFactoryFunction "
-                "must be PhxVcnVideoDecoder_CreateInstance"
+                f"must be {expected_factory}"
             )
         matching = impl.get("CMMatchingInfo")
         if not isinstance(matching, dict):
@@ -1408,12 +1420,20 @@ def verify_video_bundle(
             raise ReleaseError(
                 f"PhxVcnVideoDecoder.bundle: codec {codec!r} must set integer VTRating"
             )
-        if codec_l in seen:
-            raise ReleaseError(
-                f"PhxVcnVideoDecoder.bundle: duplicate codec declaration: {codec!r}"
-            )
-        seen.add(codec_l)
-        codecs.append(codec_l)
+        if class_id == "com.apple.videotoolbox.videodecoder":
+            if codec_l in seen:
+                raise ReleaseError(
+                    f"PhxVcnVideoDecoder.bundle: duplicate codec declaration: {codec!r}"
+                )
+            seen.add(codec_l)
+            codecs.append(codec_l)
+        else:
+            if codec_l in seen_encoders:
+                raise ReleaseError(
+                    f"PhxVcnVideoDecoder.bundle: duplicate encoder codec declaration: {codec!r}"
+                )
+            seen_encoders.add(codec_l)
+            encoder_codecs.append(codec_l)
 
     missing = [c for c in EXPECTED_DEFAULT_CODECS if c not in seen]
     if missing:
@@ -1426,6 +1446,18 @@ def verify_video_bundle(
         raise ReleaseError(
             "PhxVcnVideoDecoder.bundle: unexpected codec(s): " + ", ".join(unexpected)
         )
+    missing_enc = [c for c in EXPECTED_DEFAULT_ENCODER_CODECS if c not in seen_encoders]
+    if missing_enc:
+        raise ReleaseError(
+            "PhxVcnVideoDecoder.bundle: missing hardware encoder codec(s): "
+            + ", ".join(missing_enc)
+        )
+    unexpected_enc = sorted(seen_encoders - set(EXPECTED_DEFAULT_ENCODER_CODECS))
+    if unexpected_enc:
+        raise ReleaseError(
+            "PhxVcnVideoDecoder.bundle: unexpected encoder codec(s): "
+            + ", ".join(unexpected_enc)
+        )
     if strict_default_codecs:
         extra_default = sorted(seen - set(EXPECTED_DEFAULT_CODECS))
         if extra_default:
@@ -1434,7 +1466,7 @@ def verify_video_bundle(
                 "experimental codec(s) must not ship in the default bundle: "
                 + ", ".join(extra_default)
             )
-    return {"codecs": codecs}
+    return {"codecs": codecs, "encoder_codecs": encoder_codecs}
 
 
 def verify_air_nir_dylib_abi(records_by_rel: dict[str, FileRecord]) -> dict[str, Any]:
@@ -1531,12 +1563,17 @@ def verify_phxvcnvt_contract(records_by_rel: dict[str, FileRecord]) -> dict[str,
         missing = sorted(EXPECTED_VCNVT_EXPORTS - exported)
         extra = sorted(exported - EXPECTED_VCNVT_EXPORTS)
         raise ReleaseError(
-            f"{PHXVCNVT_DYLIB_REL} exported-symbol gate FAILED (expected exact 18 symbols): "
+            f"{PHXVCNVT_DYLIB_REL} exported-symbol gate FAILED "
+            f"(expected exact {len(EXPECTED_VCNVT_EXPORTS)} symbols): "
             f"missing={missing} extra={extra}"
         )
     if "_PhxVcnVtCreateInstance" not in exported:
         raise ReleaseError(
             f"{PHXVCNVT_DYLIB_REL} missing required export _PhxVcnVtCreateInstance"
+        )
+    if "_PhxVcnVtCreateEncoderInstance" not in exported:
+        raise ReleaseError(
+            f"{PHXVCNVT_DYLIB_REL} missing required export _PhxVcnVtCreateEncoderInstance"
         )
 
     plugin_rec = records_by_rel.get(VIDEO_PLUGIN_BINARY)
@@ -1546,9 +1583,14 @@ def verify_phxvcnvt_contract(records_by_rel: dict[str, FileRecord]) -> dict[str,
         raise ReleaseError(
             f"Mach-O binary lacks valid embedded LC_CODE_SIGNATURE / CDHash: {VIDEO_PLUGIN_BINARY}"
         )
-    if "_PhxVcnVideoDecoder_CreateInstance" not in set(plugin_rec.macho.exported_symbols):
+    plugin_exports = set(plugin_rec.macho.exported_symbols)
+    if "_PhxVcnVideoDecoder_CreateInstance" not in plugin_exports:
         raise ReleaseError(
             f"{VIDEO_PLUGIN_BINARY} missing required export _PhxVcnVideoDecoder_CreateInstance"
+        )
+    if "_PhxVcnVideoEncoder_CreateInstance" not in plugin_exports:
+        raise ReleaseError(
+            f"{VIDEO_PLUGIN_BINARY} missing required export _PhxVcnVideoEncoder_CreateInstance"
         )
     return {
         "exported_symbols": sorted(exported),
@@ -2141,7 +2183,7 @@ def render_release_notes(
             "exact 6 exports / 3 `/usr/lib` deps, opt-in 2D texture gate.",
             "- `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle`: VCN 4.0.2 cold-start CoreMedia plugin (5 "
             "clear codecs incl. `avc3`/`hev1` routing + NMXAccel-first sandbox hardening, AV1 8/10-bit "
-            "fail-closed pre-submission validation, 0 DRM fourccs, exact 18 exports).",
+            "fail-closed pre-submission validation, 0 DRM fourccs, exact 19 exports).",
             "- `phx_boot_bringup`, `SSDT-DYTC-50W.aml`, `tools/recovery-rescue.sh`, `install/` scripts.",
         ]
     )
@@ -2161,7 +2203,7 @@ def render_release_notes(
                 "with unchanged exact 6 exports / 3 `/usr/lib` system deps (Graphics ABI v2).",
                 "- `libphxvcnvt.dylib` + `PhxVcnVideoDecoder.bundle`: VCN 4.0.2 IOSurface zero-copy "
                 "direct decode output (`PHX_VCN_ZEROCOPY_OUT`, PR #159) and 4K AV1 fixture suite; "
-                "exact 18 exports; default bundle keeps exactly 5 clear codecs (`avc1`, `avc3`, "
+                "exact 19 exports; default bundle keeps exactly 5 clear decoder codecs (`avc1`, `avc3`, "
                 "`hvc1`, `hev1`, `av01`), 0 DRM fourccs, `vp09` excluded from the default bundle.",
                 "- `PhxBringup.kext` (`kKextBuild=36`): SDMA6 full stop/resume/recovery and "
                 "`CPPC_EPP=160` soak compatibility (PR #160).",
@@ -2695,6 +2737,26 @@ def _build_video_bundle_plist(
                 },
             }
         )
+    for codec in EXPECTED_DEFAULT_ENCODER_CODECS:
+        implementations.append(
+            {
+                "CMClassID": "com.apple.videotoolbox.videoencoder",
+                "CMClassImplementationID": f"org.nullarc.phxvcnvt.plugin.encoder.{codec}",
+                "CMClassImplementationName": f"NullArc VCN 4.0.2 {codec} Encoder",
+                "CMClassImplementationVersion": 1,
+                "CMCopyright": "Copyright (c) 2026 NullArc Contributors",
+                "CMExecutableArchitectures": ["x86_64"],
+                "CMFactoryFunction": "PhxVcnVideoEncoder_CreateInstance",
+                "CMManufacturer": "NullArc",
+                "CMMatchingInfo": {
+                    "VTCodecType": codec,
+                    "VTIsHardwareAccelerated": True,
+                    "VTRating": 1100,
+                },
+                "VTCodecName": codec.upper(),
+                "VTEncoderName": f"NullArc VCN 4.0.2 {codec.upper()} (HW)",
+            }
+        )
     return {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleExecutable": "PhxVcnVideoDecoder",
@@ -2959,6 +3021,7 @@ def build_synthetic_v080_stage(
             (
                 "_PhxVcnVideoDecoder_CreateInstance",
                 "_PhxVcnVideoDecoder_EnsureRegistered",
+                "_PhxVcnVideoEncoder_CreateInstance",
                 "_PhxVcnPluginProcessAllowed",
                 "_PhxVcnPluginPathIsRootOwnedSafe",
                 "_PhxVcnPluginEvaluateGateWithConf",
@@ -3236,6 +3299,7 @@ def build_release_bundle(
         "air_nir_phase15_env": source_invariants.get("air_nir_phase15_env", False),
         "phxvcnvt_exports": vcn_info["exported_symbols"],
         "video_bundle_codecs": video_info["codecs"],
+        "video_bundle_encoder_codecs": video_info.get("encoder_codecs", []),
         "translator_abi": translator_info,
         "wave7_docs": wave7_docs,
         "acpi_ssdt": acpi_info["path"],

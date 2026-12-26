@@ -152,10 +152,12 @@ class SyntheticV090CLITests(unittest.TestCase):
         self.assertEqual(len(v["air_nir_exports"]), 6)
         self.assertEqual(len(v["air_nir_system_libs"]), 3)
         self.assertTrue(v["air_nir_phase15_env"])
-        self.assertEqual(len(v["phxvcnvt_exports"]), 18)
+        self.assertEqual(len(v["phxvcnvt_exports"]), 19)
+        self.assertIn("_PhxVcnVtCreateEncoderInstance", v["phxvcnvt_exports"])
         self.assertEqual(
             v["video_bundle_codecs"], ["avc1", "avc3", "hvc1", "hev1", "av01"]
         )
+        self.assertEqual(v["video_bundle_encoder_codecs"], ["avc1", "hvc1"])
         self.assertTrue(v["translator_abi"]["staged"])
         self.assertTrue(v["translator_abi"]["validated"])
         self.assertEqual(v["translator_abi"]["export_count"], 19)
