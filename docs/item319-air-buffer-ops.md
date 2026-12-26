@@ -161,9 +161,12 @@ Measured on this host (release and debug builds produced byte-identical evidence
 
 For every fixture decoded text and golden text produce byte-identical ISA and identical ABI (`arg_abi` DIRECT,
 slots buffer index/offset/size 0/0/2 and 1/2/2), all five digests are distinct, and release vs debug evidence
-is identical. Focused regressions run separately: Item 302 dependency audit, Item 303 boundary/semantic,
-Item 312 frontend integration, Item 316 real decode, Item 317 gateway; plus privacy audit diff/full, dependency/
-link checks and fresh unfiltered offline CI JSON with `--jobs 1` are recorded in the PR evidence.
+is identical. Focused regressions run separately: Item 302 dependency audit PASS, Item 303 boundary/semantic
+PASS, Item 312 frontend integration PASS (hermetic 139 checks / Mesa 331 checks), Item 316 real decode PASS
+(hermetic 184 / Mesa 667 checks), Item 317 gateway PASS (hermetic 895 / Mesa 1157 checks); privacy audit diff
+vs `origin/main`, full and explicit 5-file scans report 0 violations; fresh unfiltered offline CI JSON with
+`--jobs 1` (`nice -n 15 python3 -B tools/nullarc_offline_ci.py --jobs 1 --json`) reported `overall PASS`,
+99/99 suites passed, 0 failed/timed_out/skipped (duration 1627.489 s, generated `2026-12-26T12:01:05Z`).
 
 ## 6. Remaining gaps / not claimed
 
