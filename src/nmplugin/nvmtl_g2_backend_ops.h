@@ -11,12 +11,16 @@
  *     callback (commit_pipeline_shape) that a future standalone or RADV
  *     adapter implements. No production adapter is provided or wired here.
  *   - nvmtl_g2_backend_ops_check() validates the table without invoking it.
- *   - nvmtl_g2_backend_submit_shape() refuses malformed/ineligible shapes
- *     before invoking any callback.
- *   - nvmtl_g2_backend_build_and_commit() runs the checked pipeline-shape
- *     builder and only calls commit_pipeline_shape after the shape is eligible.
- *     Unsupported or malformed normalized Metal/AIR input is rejected before
- *     any backend call.
+ *   - There is NO public entry point that accepts a caller-supplied/prebuilt
+ *     nvmtl_g2_pipeline_shape: a mutable caller-owned shape is never trusted
+ *     as commit input. The only handoff, nvmtl_g2_backend_build_and_commit(),
+ *     builds a fresh checked stack-local shape from normalized Metal/AIR input
+ *     and invokes commit_pipeline_shape only with that fresh local shape.
+ *   - Unsupported or malformed input is rejected before any backend call.
+ *     The caller-owned output remains a diagnostic snapshot only; if the ops
+ *     table is invalid the stale output is invalidated first (BACKEND_OPS
+ *     reject bit/reason), so an old successful snapshot cannot be mistaken
+ *     for a current result.
  *
  * Pure C11, standard headers only. No Vulkan, SPIR-V, LLVM, RADV, translator,
  * IOKit or Metal includes/calls and no runtime caller yet. Stage 3B will extend
@@ -41,7 +45,7 @@ typedef enum {
     NVMTL_G2_BACKEND_ERR_ARG = -1,      /* null required argument */
     NVMTL_G2_BACKEND_ERR_OPS = -2,      /* malformed/unsupported ops table */
     NVMTL_G2_BACKEND_ERR_REJECTED = -3, /* shape rejected fail-closed; no backend call */
-    NVMTL_G2_BACKEND_ERR_SHAPE = -4,    /* malformed shape struct; no backend call */
+    NVMTL_G2_BACKEND_ERR_SHAPE = -4,    /* internal fresh-shape check failed; no backend call */
     NVMTL_G2_BACKEND_ERR_BACKEND = -5,  /* backend callback returned non-zero */
 } nvmtl_g2_backend_status;
 
@@ -50,7 +54,9 @@ typedef struct nvmtl_g2_backend_ops {
     uint32_t struct_size;   /* caller sets sizeof(nvmtl_g2_backend_ops) */
     const char *name;       /* optional static diagnostic label */
     void *ctx;              /* opaque backend context */
-    /* Stage 3A pipeline-shape handoff. Invoked only with an eligible shape. Returns 0 to accept. */
+    /* Stage 3A pipeline-shape handoff. Invoked only with a fresh checked stack-local shape
+     * produced inside nvmtl_g2_backend_build_and_commit(); never with caller memory.
+     * Returns 0 to accept. */
     int (*commit_pipeline_shape)(void *ctx, const nvmtl_g2_pipeline_shape *shape);
     uint32_t reserved[4];   /* must be zero for ABI v1 */
 } nvmtl_g2_backend_ops;
@@ -62,16 +68,17 @@ const char *nvmtl_g2_backend_status_name(int status);
  * Never invokes the callback. Returns NVMTL_G2_BACKEND_OK or an error status. */
 int nvmtl_g2_backend_ops_check(const nvmtl_g2_backend_ops *ops, char *err, size_t err_len);
 
-/* Submit a previously built shape to the backend. Validates ops first, then shape ABI/eligibility,
- * and only then invokes commit_pipeline_shape. Malformed or ineligible shapes never reach the
- * callback. Returns NVMTL_G2_BACKEND_OK, NVMTL_G2_BACKEND_ERR_REJECTED or an error status. */
-int nvmtl_g2_backend_submit_shape(const nvmtl_g2_backend_ops *ops,
-                                  const nvmtl_g2_pipeline_shape *shape,
-                                  char *err, size_t err_len);
-
-/* Checked build + commit: validate ops, build the shape with nvmtl_g2_pipeline_shape_build(),
- * and invoke commit_pipeline_shape only when the builder returns success. On rejection out_shape
- * records the reject mask/reason/error and no backend callback is invoked. */
+/* Checked build + commit: validate ops, invalidate any stale output when ops are invalid,
+ * build a fresh stack-local shape with nvmtl_g2_pipeline_shape_build(), copy the local
+ * diagnostic snapshot to out_shape, revalidate the fresh local shape, and invoke
+ * commit_pipeline_shape only when the fresh shape is eligible. Caller mutations to out_shape
+ * can never reach the callback. Returns:
+ *   NVMTL_G2_BACKEND_OK           fresh shape built and callback accepted;
+ *   NVMTL_G2_BACKEND_ERR_OPS      invalid ops (out_shape invalidated with BACKEND_OPS);
+ *   NVMTL_G2_BACKEND_ERR_REJECTED builder rejected normalized Metal/AIR input (no callback);
+ *   NVMTL_G2_BACKEND_ERR_SHAPE    internal fresh-shape validation failed (no callback);
+ *   NVMTL_G2_BACKEND_ERR_BACKEND  callback refused the fresh shape;
+ *   NVMTL_G2_BACKEND_ERR_ARG      null required pointer. */
 int nvmtl_g2_backend_build_and_commit(const nvmtl_g2_backend_ops *ops,
                                       const nvmtl_g2_metal_pipeline_desc *metal,
                                       const nvmtl_g2_air_metadata *air,

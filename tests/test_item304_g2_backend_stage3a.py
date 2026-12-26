@@ -244,6 +244,12 @@ def audit_sources(failures: list[str]) -> None:
             if tok in text:
                 failures.append(f"stage 3A must stay unwired; {p.name} references {tok}")
 
+    # No public unchecked handoff: the former caller-supplied/prebuilt-shape submit entry point
+    # must not reappear in any production/test source or documentation.
+    for rel in NEW_FILES:
+        if "nvmtl_g2_backend_submit_shape" in read(rel):
+            failures.append(f"{rel}: public prebuilt-shape submit handoff symbol must remain absent")
+
     # Stage 3A contract tokens and frozen invariant checks.
     shape_h = read("src/nmplugin/nvmtl_g2_pipeline_shape.h")
     ops_h = read("src/nmplugin/nvmtl_g2_backend_ops.h")
@@ -255,6 +261,8 @@ def audit_sources(failures: list[str]) -> None:
         "NVMTL_G2_SHAPE_REJECT_MSAA_UNSUPPORTED",
         "NVMTL_G2_SHAPE_REJECT_PIPELINE_FEATURE",
         "NVMTL_G2_SHAPE_REJECT_BUFFER_BINDING",
+        "NVMTL_G2_SHAPE_REJECT_BACKEND_OPS",
+        "NVMTL_G2_SHAPE_REASON_BACKEND_OPS",
         "nvmtl_g2_shape_reason_name",
     ):
         if tok not in shape_h:
@@ -266,9 +274,11 @@ def audit_sources(failures: list[str]) -> None:
         "#define NVMTL_G2_BACKEND_OPS_ABI_VERSION 1u",
         "nvmtl_g2_backend_ops",
         "nvmtl_g2_backend_ops_check",
-        "nvmtl_g2_backend_submit_shape",
         "nvmtl_g2_backend_build_and_commit",
         "commit_pipeline_shape",
+        "There is NO public entry point",
+        "fresh checked stack-local shape",
+        "BACKEND_OPS",
     ):
         if tok not in ops_h:
             failures.append(f"backend ops header missing token: {tok!r}")
@@ -307,6 +317,11 @@ def audit_sources(failures: list[str]) -> None:
             "4x MSAA",
             "default-OFF",
             "unwired",
+            "no public prebuilt-shape submit API",
+            "fresh checked stack-local shape",
+            "invalid ops",
+            "BACKEND_OPS",
+            "reused output",
             "Files changed",
             "Verification",
         ):
@@ -353,6 +368,26 @@ def audit_symbols(compiler: str, tmp: pathlib.Path, failures: list[str]) -> None
                 failures.append(f"{rel}: unexpected undefined symbol {sym} (not in stdlib allowlist)")
         if not undef:
             failures.append(f"{rel}: expected at least libc/stack symbols, nm -u returned none")
+        r = run(["nm", "-g", str(obj)])
+        if r.returncode != 0:
+            failures.append(f"nm -g failed for {rel}: {r.stderr.strip()}")
+        else:
+            defined = {tok for line in r.stdout.splitlines() for tok in line.split()
+                       if tok.startswith("_") and not line.strip().startswith("U ")}
+            for obsolete in ("_nvmtl_g2_backend_submit_shape", "nvmtl_g2_backend_submit_shape"):
+                if obsolete in defined:
+                    failures.append(f"{rel}: obsolete public unchecked handoff symbol exported: {obsolete}")
+            if rel.endswith("nvmtl_g2_backend_ops.c"):
+                expected_defs = {
+                    "_nvmtl_g2_backend_status_name",
+                    "_nvmtl_g2_backend_ops_check",
+                    "_nvmtl_g2_backend_build_and_commit",
+                }
+                missing = expected_defs - defined
+                if missing:
+                    failures.append(f"{rel}: expected public symbols missing: {sorted(missing)}")
+                if "_nvmtl_g2_backend_submit_shape" in defined:
+                    failures.append(f"{rel}: public prebuilt-shape submit symbol present")
         r = run(["otool", "-L", str(obj)])
         if r.returncode == 0:
             for line in r.stdout.splitlines()[1:]:
