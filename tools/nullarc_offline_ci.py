@@ -929,6 +929,20 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="item303-air-decode-bitstream",
+            group="native-metal",
+            extra_groups=("nmplugin", "render", "stage3-air-nir"),
+            command=("make", "-j1", "test-item303-air-decode-bitstream"),
+            description=(
+                "Item 303: original pure-C LLVM-free AIR bitcode container/wrapper + bitstream "
+                "record traversal boundary with hand-authored CPU fixtures (no semantic AIR decode, "
+                "no text output, no runtime wiring), structured fail-closed unsupported-record rejection, "
+                "bounded malformed/truncated/oversize/limit tests, static symbol audit, unchanged "
+                "gate/defaults/cache namespace; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="item302-native-g2-dependency-stage1",
             group="native-metal",
             extra_groups=("nmplugin", "render"),

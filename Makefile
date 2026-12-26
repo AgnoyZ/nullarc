@@ -59,6 +59,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_native_compute_zerocopy \
         $(TEST_BIN_DIR)/test_air_nir_loader \
         $(TEST_BIN_DIR)/test_air_nir_isa_cache \
+        $(TEST_BIN_DIR)/test_air_decode_bitstream \
         $(TEST_BIN_DIR)/test_phx_smu_pm \
         $(TEST_BIN_DIR)/test_build34_bo_handle_dup \
         $(TEST_BIN_DIR)/test_security_hardening \
@@ -3172,7 +3173,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture test-item296-next-scenekit-blocker test-item297-g2-probe-timeout test-item298-scenekit-synthetic-cases test-item302-native-g2-dependency-stage1
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture test-item296-next-scenekit-blocker test-item297-g2-probe-timeout test-item298-scenekit-synthetic-cases test-item302-native-g2-dependency-stage1 test-item303-air-decode-bitstream
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 291: SceneKit 1x snapshot PNG export + CPU-only deterministic RADV-control pixel diff (offline only) ----
@@ -3223,6 +3224,22 @@ test-item297-g2-probe-timeout:
 test-item298-scenekit-synthetic-cases:
 	python3 -B tests/test_item298_scenekit_synthetic_cases.py
 	@echo "test-item298-scenekit-synthetic-cases: OK (CPU-only synthetic SceneKit 1x 1A-1E model coverage, Private/Managed offsets/gates, indexed IBO rows, 2DArray layer, fail-closed 4x MSAA, frozen gates; C model tests run in test-native-render-g2-runtime; strictly offline)"
+
+# Item 303: original pure-C LLVM-free AIR bitcode container/wrapper + record traversal
+# boundary (no semantic AIR decode, no text output, no runtime wiring).
+$(TEST_BIN_DIR)/nvmtl_air_decode.o: src/nmplugin/nvmtl_air_decode.c src/nmplugin/nvmtl_air_decode.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -Isrc/nmplugin -c $< -o $@
+
+$(TEST_BIN_DIR)/test_air_decode_bitstream: tests/test_air_decode_bitstream.c \
+        src/nmplugin/nvmtl_air_decode.c src/nmplugin/nvmtl_air_decode.h | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc/nmplugin $< src/nmplugin/nvmtl_air_decode.c -o $@
+
+.PHONY: test-item303-air-decode-bitstream
+test-item303-air-decode-bitstream: $(TEST_BIN_DIR)/test_air_decode_bitstream $(TEST_BIN_DIR)/nvmtl_air_decode.o
+	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN_DIR)/test_air_decode_bitstream
+	python3 -B tests/test_item303_air_decode_boundary.py
+	@echo "test-item303-air-decode-bitstream: OK (original pure-C AIR container/wrapper + bitstream record traversal, structured fail-closed unsupported-record rejection, bounded malformed/truncated/oversize fixtures, static symbol audit, gate unwired/defaults unchanged; strictly offline)"
 
 # ---- Item 302 stage 1 (Item 301 PR1): default-OFF standalone gate contract + dependency audit (offline only, no runtime wiring) ----
 .PHONY: test-item302-native-g2-dependency-stage1
