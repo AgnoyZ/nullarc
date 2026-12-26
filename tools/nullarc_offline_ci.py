@@ -86,6 +86,7 @@ STRIPPED_ENV_VARS: Tuple[str, ...] = (
     "NVMTL_AIR_NIR_CACHE",
     "NVMTL_AIR_NIR_CACHE_DIR",
     "NVMTL_RENDER_G2_AIR_NIR",
+    "NVMTL_RENDER_G2_STANDALONE",
     "NVMTL_G2_TEST_DYLIB",
     "NVMTL_RENDER_SHADOW_DIFF",
     "NVMTL_RENDER_SHADOW_DIFF_TOL",
@@ -924,6 +925,19 @@ def build_suite_catalog() -> List[SuiteSpec]:
                 "gate independence, bounded indexed IBO rows, 4x MSAA 0x400/0x800 fail-closed, 2DArray layer "
                 "gate, synthetic dimensions clearly marked, frozen gates/kKextBuild=36; C model tests in "
                 "render-native-g2; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="item302-native-g2-dependency-stage1",
+            group="native-metal",
+            extra_groups=("nmplugin", "render"),
+            command=("make", "-j1", "test-item302-native-g2-dependency-stage1"),
+            description=(
+                "Item 302 / Item 301 PR1: default-OFF exact-'1' NVMTL_RENDER_G2_STANDALONE pure-C gate "
+                "contract (unwired; existing G2/RADV snapshots unchanged, critical processes refused, not "
+                "auto-enabled), CPU-only known RADV/translator/libLLVM source anchor audit + standalone core "
+                "TUs/build recipe audit; C model tests in render-native-g2; strictly offline"
             ),
             uses_make=True,
         ),

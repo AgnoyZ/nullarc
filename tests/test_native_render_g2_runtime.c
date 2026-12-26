@@ -20,6 +20,7 @@
 
 #include "nvmtl_air_nir_abi.h"
 #include "nvmtl_air_nir_loader.h"
+#include "nvmtl_g2_standalone_gate.h"
 #include "nvmtl_native_async.h"
 #include "nvmtl_native_driver.h"
 #include "nvmtl_native_render_g2_runtime.h"
@@ -12652,6 +12653,125 @@ static void test_item298_scenekit_synthetic_cases_1b_1e(void)
     g2_test_env_restore(&env_tex);
 }
 
+/* ---- Item 302 stage 1: NVMTL_RENDER_G2_STANDALONE pure gate contract (no runtime wiring) ---- */
+
+static void test_item302_standalone_gate_contract(void)
+{
+    nvmtl_g2_standalone_gate g;
+    static const char *const kCriticalProcs[] = {
+        "WindowServer", "loginwindow", "CoreDisplay", "Dock", "WindowManager", "SystemUIServer"
+    };
+    static const char *const kNonOneValues[] = {
+        "", "0", "yes", "true", "on", "ALL", "all", "*", " 1", "1 ", "11", "0x1", "01", "1\n"
+    };
+
+    CHECK(strcmp(NVMTL_G2_ENV_STANDALONE, "NVMTL_RENDER_G2_STANDALONE") == 0,
+          "Item302 standalone gate env name is NVMTL_RENDER_G2_STANDALONE");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, NULL, NULL, NULL, NULL, NULL, "1", NULL) == 0,
+          "Item302 NULL out fails closed without dereference");
+
+    /* Default OFF: standalone unset leaves existing G2 gate snapshot untouched. */
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, NULL, NULL, NULL, NULL, NULL, NULL, &g) == 0 &&
+          g.active == 0 && g.standalone_requested == 0 && g.critical_process == 0 &&
+          g.g2.active == 0 && g.g2.g1.gate.effective_mode == NVMTL_G1_BACKEND_RADV &&
+          (g.g2.g1.gate.gate_refusal_mask & NVMTL_G1_FB_GATE_DISABLED) != 0ull,
+          "Item302 default-OFF: unset env inactive with existing RADV/disabled G2 snapshot");
+
+    /* Existing G2 opt-in without standalone remains byte-for-byte unchanged (G2 active, standalone inactive). */
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", T_PROG, NULL, "1", NULL, NULL, &g) == 0 &&
+          g.standalone_requested == 0 && g.active == 0 && g.g2.active == 1 &&
+          g.g2.g1.gate.effective_mode == NVMTL_G1_BACKEND_NATIVE &&
+          g.g2.g1.gate.gate_refusal_mask == NVMTL_G1_FB_NONE,
+          "Item302 standalone unset preserves existing G2 opt-in snapshot unchanged");
+
+    /* Exact "1" only: every other value fails closed even with a fully valid G2 opt-in. */
+    int all_non_one_rejected = 1;
+    for (size_t i = 0; i < sizeof kNonOneValues / sizeof kNonOneValues[0]; i++) {
+        const int rc = nvmtl_g2_standalone_parse_gate(T_PROG, "native", T_PROG, NULL, "1", NULL,
+                                                      kNonOneValues[i], &g);
+        if (rc != 0 || g.active != 0 || g.standalone_requested != 0 || g.g2.active != 1) {
+            fprintf(stderr, "Item302 non-exact standalone value accepted: %s\n", kNonOneValues[i]);
+            all_non_one_rejected = 0;
+            break;
+        }
+    }
+    CHECK(all_non_one_rejected, "Item302 standalone requires exact '1'");
+
+    /* Full contract: existing G2 opt-in and exact standalone "1". */
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", T_PROG, NULL, "1", NULL, "1", &g) == 1 &&
+          g.active == 1 && g.standalone_requested == 1 && g.critical_process == 0 &&
+          strcmp(g.process, T_PROG) == 0 && g.g2.active == 1 &&
+          g.g2.g1.gate.effective_mode == NVMTL_G1_BACKEND_NATIVE &&
+          g.g2.g1.gate.gate_refusal_mask == NVMTL_G1_FB_NONE,
+          "Item302 full G2 opt-in + standalone=1 active");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", "nvmtl_g2_test,other", NULL, NULL, "1",
+                                         "1", &g) == 1 &&
+          g.active == 1 && g.g2.active == 1,
+          "Item302 comma allowlist + G2_ENABLE alias + standalone=1 active");
+
+    /* Standalone cannot rescue an incomplete/invalid existing G2 opt-in contract. */
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", T_PROG, NULL, NULL, NULL, "1", &g) == 0 &&
+          g.active == 0 && g.g2.active == 0,
+          "Item302 standalone=1 without NVMTL_RENDER_G2 inactive");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", T_PROG, NULL, "yes", NULL, "1", &g) == 0 &&
+          g.active == 0,
+          "Item302 standalone=1 with non-exact NVMTL_RENDER_G2 inactive");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "radv", T_PROG, NULL, "1", NULL, "1", &g) == 0 &&
+          g.active == 0 && g.g2.g1.gate.effective_mode == NVMTL_G1_BACKEND_RADV,
+          "Item302 standalone=1 with backend=radv inactive");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "shadow", T_PROG, NULL, "1", NULL, "1", &g) == 0 &&
+          g.active == 0,
+          "Item302 standalone=1 with backend=shadow inactive");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", "*", NULL, "1", NULL, "1", &g) == 0 &&
+          g.active == 0,
+          "Item302 standalone=1 rejects wildcard allow proc");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", "all", NULL, "1", NULL, "1", &g) == 0 &&
+          g.active == 0,
+          "Item302 standalone=1 rejects blanket 'all' allow proc");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", "other_proc", NULL, "1", NULL, "1", &g) == 0 &&
+          g.active == 0,
+          "Item302 standalone=1 rejects mismatched allow proc");
+    CHECK(nvmtl_g2_standalone_parse_gate("nvmtl_g2_test_extra", "native", T_PROG, NULL, "1", NULL,
+                                         "1", &g) == 0 && g.active == 0,
+          "Item302 standalone=1 rejects prefix/suffix process match");
+    CHECK(nvmtl_g2_standalone_parse_gate(T_PROG, "native", T_PROG, "1", "1", NULL, "1", &g) == 0 &&
+          g.active == 0 && g.g2.g1.gate.effective_mode == NVMTL_G1_BACKEND_RADV,
+          "Item302 standalone=1 respects NVMTL_NO_NATIVE_RENDER=1 kill switch");
+
+    /* Critical display/compositor processes are refused fail-closed, including path-prefixed identity. */
+    int all_critical_refused = 1;
+    for (size_t i = 0; i < sizeof kCriticalProcs / sizeof kCriticalProcs[0]; i++) {
+        char pathbuf[128];
+        snprintf(pathbuf, sizeof pathbuf, "/usr/libexec/%s", kCriticalProcs[i]);
+        const int rc1 = nvmtl_g2_standalone_parse_gate(kCriticalProcs[i], "native", kCriticalProcs[i],
+                                                       NULL, "1", NULL, "1", &g);
+        if (rc1 != 0 || g.active != 0 || g.standalone_requested != 1 || g.critical_process != 1) {
+            fprintf(stderr, "Item302 critical process accepted: %s\n", kCriticalProcs[i]);
+            all_critical_refused = 0;
+            break;
+        }
+        const int rc2 = nvmtl_g2_standalone_parse_gate(pathbuf, "native", kCriticalProcs[i], NULL,
+                                                       "1", NULL, "1", &g);
+        if (rc2 != 0 || g.active != 0 || g.critical_process != 1) {
+            fprintf(stderr, "Item302 path-prefixed critical process accepted: %s\n", pathbuf);
+            all_critical_refused = 0;
+            break;
+        }
+    }
+    CHECK(all_critical_refused, "Item302 critical processes must fail closed");
+
+    /* No identity at all fails closed even if an "unknown" allow token is supplied. */
+    CHECK(nvmtl_g2_standalone_parse_gate(NULL, "native", "unknown", NULL, "1", NULL, "1", &g) == 0 &&
+          g.active == 0 && g.critical_process == 1,
+          "Item302 NULL progname fails closed with critical_process=1");
+
+    /* Existing G2 snapshot is not mutated for a critical process when standalone is off. */
+    CHECK(nvmtl_g2_standalone_parse_gate("WindowServer", "native", "WindowServer", NULL, "1", NULL,
+                                         NULL, &g) == 0 && g.active == 0 && g.critical_process == 1 &&
+          g.g2.active == 1,
+          "Item302 standalone off preserves existing G2 snapshot even for critical identity");
+}
+
 int main(void)
 {
     test_gate_contract();
@@ -12733,6 +12853,8 @@ int main(void)
     test_item296_scenekit_binding_diag_model();
     /* Wave 19 / Item 298: CPU-only synthetic SceneKit 1x cases 1B-1E (model, synthetic values only). */
     test_item298_scenekit_synthetic_cases_1b_1e();
+    /* Item 302 stage 1 / Item 301 PR1: default-OFF NVMTL_RENDER_G2_STANDALONE gate contract (unwired). */
+    test_item302_standalone_gate_contract();
 
     printf("test_native_render_g2_runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
