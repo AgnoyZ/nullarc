@@ -3261,6 +3261,12 @@ test-item302-native-g2-dependency-stage1:
 	python3 -B tests/test_item302_native_g2_dependency_stage1.py
 	@echo "test-item302-native-g2-dependency-stage1: OK (NVMTL_RENDER_G2_STANDALONE exact-'1' default-OFF unwired contract, critical-process refusal, known RADV/translator/libLLVM anchors, standalone core source/build audit; C model tests run in test-native-render-g2-runtime; strictly offline)"
 
+# ---- Item 308: no-copy fallback ownership/lifetime review + deterministic CPU mock deallocator/sync tests (offline only) ----
+.PHONY: test-item308-buffer-lifetime
+test-item308-buffer-lifetime:
+	python3 -B tests/test_item308_buffer_lifetime.py
+	@echo "test-item308-buffer-lifetime: OK (no-copy fallback deallocator ownership capture/retire order, CPU mock lifetime/sync cases; strictly offline)"
+
 # ---- Item 309 stage 3B: production G2 runtime adapter into shape/backend-ops boundary (offline only, unwired) ----
 .PHONY: test-item309-g2-stage3b
 test-item309-g2-stage3b:
