@@ -10,8 +10,10 @@
 //  Late registration during VTCompressionSessionCreate follows upstream nvencvt.c's guard by
 //  default: a process whose first session already selected Apple's encoder must not switch to a
 //  different encoder for a later session (ffmpeg's parameter-set/frame two-session pattern).
-//  Only the exact host encoder processes below are allowed to register late, because NVMTLDriver
-//  maps during their first VideoToolbox call and there is no earlier injection point.
+//  Only the exact UURemoteServer host process is allowed to register late, because NVMTLDriver
+//  maps during its first VideoToolbox call and there is no earlier injection point. The generic
+//  VTEncoderXPCService is intentionally not allow-listed: it is a shared system service whose
+//  process name does not identify the client application.
 //
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -954,16 +956,10 @@ bool insideCompressionSessionCreate() {
     return false;
 }
 
-// Exact bounded process names only; never match wildcards/"all"/"1".
+// Exact bounded process name only; never match wildcards/"all"/"1". VTEncoderXPCService is
+// shared by arbitrary clients, so its name alone cannot authorize this late exception.
 bool late_encoder_registration_allowed(const char *proc) {
-    if (!proc || !proc[0])
-        return false;
-    static const char *const kLateHostProcesses[] = {"UURemoteServer", "VTEncoderXPCService"};
-    for (const char *name : kLateHostProcesses) {
-        if (strcmp(proc, name) == 0)
-            return true;
-    }
-    return false;
+    return proc && strcmp(proc, "UURemoteServer") == 0;
 }
 
 typedef OSStatus (*RegisterEncFn)(FourCharCode, CFDictionaryRef, void *);

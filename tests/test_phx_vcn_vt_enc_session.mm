@@ -173,7 +173,41 @@ struct CaptureCtx {
     std::vector<OSStatus> statuses;
     OSStatus lastStatus = noErr;
     std::vector<uint8_t> hevcSps;
+    std::vector<std::vector<uint8_t>> parameterSets;
 };
+
+static std::vector<std::vector<uint8_t>> parameterSetsFromFormat(CMFormatDescriptionRef fmt) {
+    std::vector<std::vector<uint8_t>> out;
+    if (!fmt)
+        return out;
+    const FourCharCode subType = CMFormatDescriptionGetMediaSubType(fmt);
+    if (subType == kCMVideoCodecType_H264) {
+        for (size_t i = 0;; ++i) {
+            const uint8_t *ptr = nullptr;
+            size_t size = 0;
+            size_t count = 0;
+            int32_t nalHeaderLen = 0;
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    fmt, i, &ptr, &size, &count, &nalHeaderLen) != noErr)
+                break;
+            if (ptr && size)
+                out.emplace_back(ptr, ptr + size);
+        }
+    } else if (subType == kCMVideoCodecType_HEVC) {
+        for (size_t i = 0;; ++i) {
+            const uint8_t *ptr = nullptr;
+            size_t size = 0;
+            size_t count = 0;
+            int32_t nalHeaderLen = 0;
+            if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                    fmt, i, &ptr, &size, &count, &nalHeaderLen) != noErr)
+                break;
+            if (ptr && size)
+                out.emplace_back(ptr, ptr + size);
+        }
+    }
+    return out;
+}
 
 void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
                     CMSampleBufferRef sb) {
@@ -187,6 +221,7 @@ void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
     assert(fmt != nullptr);
     es.subType = CMFormatDescriptionGetMediaSubType(fmt);
+    ctx->parameterSets = parameterSetsFromFormat(fmt);
     if (es.subType == kCMVideoCodecType_HEVC) {
         const uint8_t *sps = nullptr;
         size_t spsSize = 0;
@@ -900,10 +935,10 @@ static void assertSelectedEncoder(VTCompressionSessionRef session, const char *e
     CFRelease(hw);
 }
 
-static void runSelectionAndMockEncode(FourCharCode codec, uint32_t width, uint32_t height,
-                                      EncoderSpecMode mode, VtMockEncodeTransport &transport,
-                                      uint32_t (*factoryCalls)(uint32_t),
-                                      int (*liveObjects)(void)) {
+static std::vector<std::vector<uint8_t>> runSelectionAndMockEncode(
+    FourCharCode codec, uint32_t width, uint32_t height, EncoderSpecMode mode,
+    VtMockEncodeTransport &transport, uint32_t (*factoryCalls)(uint32_t),
+    int (*liveObjects)(void)) {
     CFDictionaryRef spec = makeEncoderSpec(mode, codec);
     CaptureCtx cap;
     const uint32_t callsBefore = factoryCalls(static_cast<uint32_t>(codec));
@@ -942,6 +977,46 @@ static void runSelectionAndMockEncode(FourCharCode codec, uint32_t width, uint32
     assert(liveObjects() == 0);
     assert(cap.statuses.size() == 1u && cap.statuses[0] == noErr);
     assert(cap.samples.size() == 1u && cap.samples[0].subType == codec);
+    assert(!cap.parameterSets.empty());
+    return cap.parameterSets;
+}
+
+static void runLtrcRejectThenAutoFallback(FourCharCode codec, uint32_t width, uint32_t height,
+                                          VtMockEncodeTransport &transport,
+                                          uint32_t (*factoryCalls)(uint32_t),
+                                          int (*liveObjects)(void)) {
+    // UU's low-latency request is rejected -12902 before encoder selection; both the LTRC-only
+    // and LTRC+RequireHardware forms must leave state untouched, then a normal nil-spec session
+    // must auto-select VCN and encode through the mock transport.
+    for (int includeRequireHW = 0; includeRequireHW <= 1; ++includeRequireHW) {
+        const void *keys[2] = {
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+        };
+        const void *vals[2] = {kCFBooleanTrue, kCFBooleanTrue};
+        CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, keys, vals,
+                                                  includeRequireHW ? 2 : 1,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        assert(spec != nullptr);
+        CaptureCtx cap;
+        VTCompressionSessionRef session = nullptr;
+        const uint32_t callsBefore = factoryCalls(static_cast<uint32_t>(codec));
+        const uint32_t encBefore = transport.encodeCount;
+        const OSStatus st = VTCompressionSessionCreate(
+            kCFAllocatorDefault, static_cast<int32_t>(width), static_cast<int32_t>(height), codec,
+            spec, nullptr, kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+        CFRelease(spec);
+        assert(st == kVTParameterErr && session == nullptr);
+        assert(factoryCalls(static_cast<uint32_t>(codec)) == callsBefore);
+        assert(transport.encodeCount == encBefore);
+        assert(liveObjects() == 0);
+        assert(cap.samples.empty() && cap.statuses.empty());
+    }
+    const auto sets =
+        runSelectionAndMockEncode(codec, width, height, EncoderSpecMode::Default, transport,
+                                  factoryCalls, liveObjects);
+    assert(!sets.empty());
 }
 
 static void assertDefaultAppleSelection(FourCharCode codec, uint32_t width, uint32_t height,
@@ -1001,16 +1076,20 @@ static void runProductionLateAllowed(const char *processName, LateRegisterFn nmx
 
     // First and subsequent real sessions after late one-shot registration: auto/default and
     // explicit EncoderID, plus EnableHW/RequireHW, for both H.264 and HEVC at both UU geometries.
+    // The first successful session per codec/geometry defines the parameter-set baseline for all
+    // later sessions at that geometry (same encoder and identical SPS/PPS/VPS).
     for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
         for (uint32_t widthHeight : {1728u, 1920u}) {
-            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::Default, transport,
-                                      factoryCalls, liveObjects);
-            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::Explicit, transport,
-                                      factoryCalls, liveObjects);
-            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::EnableHW,
-                                      transport, factoryCalls, liveObjects);
-            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::RequireHW,
-                                      transport, factoryCalls, liveObjects);
+            const auto firstSets = runSelectionAndMockEncode(
+                codec, widthHeight, 1080, EncoderSpecMode::Default, transport, factoryCalls,
+                liveObjects);
+            assert(!firstSets.empty());
+            for (EncoderSpecMode mode : {EncoderSpecMode::Default, EncoderSpecMode::Explicit,
+                                         EncoderSpecMode::EnableHW, EncoderSpecMode::RequireHW}) {
+                const auto sets = runSelectionAndMockEncode(codec, widthHeight, 1080, mode,
+                                                            transport, factoryCalls, liveObjects);
+                assert(sets == firstSets);
+            }
         }
     }
 
@@ -1021,8 +1100,15 @@ static void runProductionLateAllowed(const char *processName, LateRegisterFn nmx
     runResolutionMatrix(transport);
 
     // LTRC + RequireHardware still fails -12902 before selection; the normal non-LTRC fallback
-    // then selects VCN and encodes through the mock transport for all four geometries.
+    // then selects VCN and encodes through the mock transport for all four geometries. Also check
+    // LTRC-only rejection followed by automatic nil-spec selection at both UU geometries.
     runForcedFallbackAfterLtrc(transport, factoryCalls);
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        for (uint32_t widthHeight : {1728u, 1920u}) {
+            runLtrcRejectThenAutoFallback(codec, widthHeight, 1080, transport, factoryCalls,
+                                         liveObjects);
+        }
+    }
     assert(liveObjects() == 0);
 
     // Duplicate registration is safe and does not touch factory/transport/live state.
@@ -1041,6 +1127,7 @@ static void runProductionLateAllowed(const char *processName, LateRegisterFn nmx
     for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
         assertDefaultAppleSelection(codec, 1728, 1080, transport, factoryCalls, liveObjects);
     }
+    printf("production_late_parameter_sets=consistent\n");
     printf("production-late-allowed: OK process=%s\n", getprogname());
 }
 

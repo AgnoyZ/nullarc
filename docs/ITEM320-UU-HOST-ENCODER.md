@@ -165,9 +165,11 @@ static plug-in support would require an Apple-supported signed mechanism.
 Fix and regression:
 
 - `src/nmplugin/phxvcnvt_encoder.mm`: restored `insideCompressionSessionCreate()` and added an
-  exact bounded allowlist containing only `UURemoteServer` and `VTEncoderXPCService` (no
-  wildcards, `all`, or `1`). Those two host processes may register late; every generic process
-  keeps the upstream `-12908` refusal so the first/next-session encoder switch cannot happen.
+  exact single-name exception for `UURemoteServer` only (no wildcards, `all`, or `1`). The
+  generic `VTEncoderXPCService` is intentionally not allow-listed: it is a shared system service
+  whose process name does not identify its client application, and the UU host path with
+  `UURemoteServer` registration needs no new encoder XPC process. Every generic/XPC process keeps
+  the upstream `-12908` refusal so the first/next-session encoder switch cannot happen.
 - `tests/test_phx_vcn_vt_enc_session.mm` production-late modes +
   `tests/test_vcn_vt_late_registration.py` (removed the earlier synthetic same-name-stack hook
   test): each independent child process loads `libphxvcnvt.dylib`, injects the CPU mock transport,
@@ -176,24 +178,30 @@ Fix and regression:
   factory inside the real create call, which runs the production one-shot `NMXVT_Register(1500)`
   from that real call chain (no synthetic function name). Subprocesses run with 45-second
   timeouts in the Python driver:
-  - Allowed processes `UURemoteServer` and `VTEncoderXPCService`: late registration succeeds
-    (`actual_register_calls=1`), then first/subsequent automatic (nil spec), explicit `EncoderID`,
-    EnableHardware, and RequireHardware sessions select `org.nullarc.phxvcnvt.encoder.avc|hevc`
-    at 1728x1080 and 1920x1080, encode through the CPU mock transport, and pass the existing
-    multi-frame/P010/sync/error matrices. LTRC+RequireHardware still returns `-12902` before
-    selection and the normal fallback then selects VCN and encodes. Duplicate `NMXVT_Register`
-    calls, 8-thread concurrent registration, 4-thread concurrent in-create registration, and
-    transport-removal fallback (factory declines, Apple encoder selected, mock untouched) all
-    complete with `PhxVcnVtLiveEncoderObjects()==0` and no unexpected factory calls.
-  - Generic processes `ffmpeg`, `all`, `1`, `*`: late one-shot registration is refused
-    (`is_registered=0`, no factory/mock calls); repeated default sessions keep Apple's encoder,
-    RequireHW/explicit NullArc fail `-12908`, and LTRC returns `-12902` with an unchanged Apple
-    fallback.
+  - Allowed process name `UURemoteServer`: late registration succeeds (`actual_register_calls=1`),
+    then first/subsequent automatic (nil spec), explicit `EncoderID`, EnableHardware, and
+    RequireHardware sessions select `org.nullarc.phxvcnvt.encoder.avc|hevc` at 1728x1080 and
+    1920x1080, encode through the CPU mock transport, and pass the existing multi-frame/P010/
+    sync/error matrices. Both LTRC-only and LTRC+RequireHardware return `-12902` before
+    selection, and the following normal nil-spec automatic session selects VCN and encodes.
+    Encoding uses VCN only here; no VTEncoderXPCService is spawned. The first successful session
+    per codec/geometry defines the parameter-set baseline and all later sessions at that geometry
+    produce identical SPS/PPS/VPS bytes. Duplicate `NMXVT_Register` calls, 8-thread concurrent
+    registration, 4-thread concurrent in-create registration, and transport-removal fallback
+    (factory declines, Apple encoder selected, mock untouched) all complete with
+    `PhxVcnVtLiveEncoderObjects()==0` and no unexpected factory calls.
+  - Generic processes `ffmpeg`, `all`, `1`, `*`, and `VTEncoderXPCService`: late one-shot
+    registration is refused (`is_registered=0`, no factory/mock calls). In the XPC-name negative
+    case, pre-registration default sessions use Apple's encoder and the post-trigger default
+    sessions remain on Apple (no Apple -> VCN switch); RequireHW/explicit NullArc fail `-12908`,
+    and LTRC returns `-12902` with an unchanged Apple fallback.
 - Evidence boundary: the offline harness deliberately does not load the live `NVMTLDriver`/
   Metal device or run live GPU work; it reproduces the production one-shot registration entry on
   the real VideoToolbox create call chain with a probe encoder factory and CPU mock transport.
-  Actual `UURemoteServer` first-session ordering after the next staged deployment still needs the
-  owner-approved live acceptance run.
+  Process names are set with `setprogname()` in the children to exercise the name allowlist; that
+  is a name-level simulation, not proof of the real XPC service identity or client application.
+  Actual `UURemoteServer` first-session ordering and real UU/XPC behavior after the next staged
+  deployment still need the owner-approved live acceptance run.
 - Live re-acceptance still requires deploying rebuilt byte-identical `libphxvcnvt.dylib`,
   `libnmxvt.dylib`, and `libnvencvt.dylib` copies through the standard staged trust/AuxKC path
   and running a fresh active UU session; the static bundle path did not register on the
