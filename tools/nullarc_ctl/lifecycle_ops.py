@@ -411,6 +411,7 @@ def run_daemon_consolidate(
     *,
     backup_dir: str | None = None,
     dry_run: bool = True,
+    transaction: Any | None = None,
 ) -> dict[str, Any]:
     """Consolidate the 4 legacy LaunchDaemons into `local.nullarc.boot.plist` +
     `nullarc-boot-orchestrator.sh` + `/Library/Preferences/local.nullarc.conf`,
@@ -510,18 +511,32 @@ def run_daemon_consolidate(
             encoding="utf-8",
         )
 
-        # Write unified conf, orchestrator script, and plist
-        os.makedirs(os.path.dirname(conf_dst), exist_ok=True)
-        pathlib.Path(conf_dst).write_text(conf_text, encoding="utf-8")
-        os.chmod(conf_dst, 0o644)
+        # Write unified conf, orchestrator script, and plist.
+        if transaction is not None:
+            transaction.install_file(
+                conf_dst, data=conf_text.encode("utf-8"), mode=0o644,
+                step="daemon_consolidate",
+            )
+            transaction.install_file(
+                script_dst, data=script_text.encode("utf-8"), mode=0o755,
+                step="daemon_consolidate",
+            )
+            transaction.install_file(
+                plist_dst, data=plist_text.encode("utf-8"), mode=0o644,
+                step="daemon_consolidate",
+            )
+        else:
+            os.makedirs(os.path.dirname(conf_dst), exist_ok=True)
+            pathlib.Path(conf_dst).write_text(conf_text, encoding="utf-8")
+            os.chmod(conf_dst, 0o644)
 
-        os.makedirs(os.path.dirname(script_dst), exist_ok=True)
-        pathlib.Path(script_dst).write_text(script_text, encoding="utf-8")
-        os.chmod(script_dst, 0o755)
+            os.makedirs(os.path.dirname(script_dst), exist_ok=True)
+            pathlib.Path(script_dst).write_text(script_text, encoding="utf-8")
+            os.chmod(script_dst, 0o755)
 
-        os.makedirs(os.path.dirname(plist_dst), exist_ok=True)
-        pathlib.Path(plist_dst).write_text(plist_text, encoding="utf-8")
-        os.chmod(plist_dst, 0o644)
+            os.makedirs(os.path.dirname(plist_dst), exist_ok=True)
+            pathlib.Path(plist_dst).write_text(plist_text, encoding="utf-8")
+            os.chmod(plist_dst, 0o644)
 
         # Persist launchd disable/enable overrides when targeting real root (or mocked runner)
         for cmd in launchctl_actions:
@@ -747,6 +762,632 @@ def _verify_release_manifest(release_dir: str) -> dict[str, Any]:
     return {"present": True, "manifest_path": found, "verified_count": len(verified), "files": verified}
 
 
+def _plan_nvmtl_ops(staged_nvmtl: str, nvmtl_dst: str) -> list[dict[str, Any]]:
+    ops: list[dict[str, Any]] = []
+    for fn in sorted(os.listdir(staged_nvmtl)):
+        src_f = os.path.join(staged_nvmtl, fn)
+        dst_f = os.path.join(nvmtl_dst, fn)
+        if fn == "nvrm610.conf":
+            if os.path.exists(dst_f):
+                ops.append({
+                    "kind": "preserve",
+                    "name": fn,
+                    "src": src_f,
+                    "dst": dst_f,
+                    "reason": "existing nvrm610.conf is preserved in place",
+                })
+            else:
+                ops.append({
+                    "kind": "nvrm_inplace_create",
+                    "name": fn,
+                    "src": src_f,
+                    "dst": dst_f,
+                })
+            continue
+        if fn == "app-profiles.conf" and os.path.exists(dst_f):
+            ops.append({
+                "kind": "preserve",
+                "name": fn,
+                "src": src_f,
+                "dst": dst_f,
+                "reason": "existing app-profiles.conf is preserved",
+            })
+            continue
+        if os.path.islink(src_f):
+            ops.append({
+                "kind": "symlink",
+                "name": fn,
+                "src": src_f,
+                "dst": dst_f,
+                "target": os.readlink(src_f),
+            })
+        elif os.path.isfile(src_f):
+            ops.append({
+                "kind": "file",
+                "name": fn,
+                "src": src_f,
+                "dst": dst_f,
+                "dylib": fn.endswith(".dylib"),
+            })
+        elif os.path.isdir(src_f):
+            ops.append({
+                "kind": "preserve",
+                "name": fn,
+                "src": src_f,
+                "dst": dst_f,
+                "reason": "staged directory not copied over existing nvmtl state",
+            })
+    return ops
+
+
+def plan_repatch(
+    runner: common.CommandRunner,
+    *,
+    release_dir: str,
+    reseal_boot_args: str | None = None,
+    rebuild_auxkc: bool = True,
+    staged_phxaccel_kext: str | None = None,
+) -> dict[str, Any]:
+    """Read-only full preflight plan for a repatch/setup system install.
+
+    All release integrity, signature, trust-list, 5-kext guard, kmutil argv,
+    symlink, config and reseal prerequisites are validated here before the
+    transaction is allowed to make its first live change.
+    """
+    rel_abs = os.path.abspath(release_dir)
+    if not os.path.isdir(rel_abs):
+        raise common.OpsError(f"release-dir not found: {rel_abs}")
+
+    manifest_check = _verify_release_manifest(rel_abs)
+    staged_bundle = _find_release_artifact(
+        rel_abs, ("PhxGPU/NVMTLDriver.bundle", "NVMTLDriver.bundle")
+    )
+    staged_nvmtl = _find_release_artifact(rel_abs, ("PhxGPU/nvmtl", "nvmtl"))
+    if staged_phxaccel_kext is None:
+        staged_phxaccel = _find_release_artifact(
+            rel_abs,
+            ("Library/Extensions/PhxAccel.kext", "Extensions/PhxAccel.kext", "PhxAccel.kext"),
+        )
+    else:
+        staged_phxaccel = staged_phxaccel_kext
+    if not staged_bundle:
+        raise common.OpsError(f"release-dir lacks NVMTLDriver.bundle: {rel_abs}")
+    if not staged_nvmtl:
+        raise common.OpsError(f"release-dir lacks nvmtl/ directory: {rel_abs}")
+
+    codesign = common.tool_bin("CODESIGN", "/usr/bin/codesign")
+    codesign_targets = [staged_bundle]
+    for fn in sorted(os.listdir(staged_nvmtl)):
+        fp = os.path.join(staged_nvmtl, fn)
+        if os.path.isfile(fp) and not os.path.islink(fp) and fn.endswith(".dylib"):
+            codesign_targets.append(fp)
+    if staged_phxaccel:
+        codesign_targets.append(staged_phxaccel)
+    for target in codesign_targets:
+        cs = runner.run(
+            [codesign, "--verify", "--deep", "--strict", target], timeout=20
+        )
+        if cs.rc != 0:
+            raise common.OpsError(
+                f"release artifact failed codesign --verify --deep --strict "
+                f"({target}): {cs.stderr or cs.stdout}"
+            )
+
+    # Tool capability preflight (read-only) before any backup or mutation.
+    plist_probe = os.path.join(staged_bundle, "Contents", "Info.plist")
+    if os.path.isfile(plist_probe):
+        pl = runner.run(
+            [common.tool_bin("PLUTIL", "/usr/bin/plutil"), "-lint", plist_probe],
+            timeout=10,
+        )
+        if pl.rc != 0:
+            raise common.OpsError(
+                f"plutil capability preflight failed for {plist_probe}: "
+                f"{pl.stderr or pl.stdout}"
+            )
+
+    phxgpu_dst = runner.path(common.PHXGPU_ROOT)
+    bundle_dst = runner.path(common.LIVE_BUNDLE_REAL)
+    nvmtl_dst = runner.path(common.LIVE_NVMTL_REAL)
+    gpubundles_dir = runner.path(common.GPUBUNDLES_DIR)
+    bundle_link = runner.path(common.LIVE_BUNDLE_SYMLINK)
+    nvmtl_link = runner.path(common.LIVE_NVMTL_SYMLINK)
+    kext_dst = runner.path(common.PHXACCEL_KEXT)
+
+    nvmtl_ops = _plan_nvmtl_ops(staged_nvmtl, nvmtl_dst)
+
+    symlink_ops: list[dict[str, Any]] = []
+    for link_p, target_p in (
+        (bundle_link, bundle_dst),
+        (nvmtl_link, nvmtl_dst),
+    ):
+        if os.path.lexists(link_p):
+            if os.path.islink(link_p):
+                if os.readlink(link_p) == target_p:
+                    symlink_ops.append({
+                        "path": link_p, "target": target_p, "action": "preserve",
+                    })
+                else:
+                    symlink_ops.append({
+                        "path": link_p, "target": target_p, "action": "replace",
+                    })
+            else:
+                symlink_ops.append({
+                    "path": link_p, "target": target_p, "action": "preserve",
+                    "reason": "existing non-symlink path left untouched",
+                })
+        else:
+            symlink_ops.append({
+                "path": link_p, "target": target_p, "action": "create",
+            })
+
+    trust_stage = os.path.dirname(os.path.abspath(staged_bundle))
+    trust_plan = mutate_ops.plan_trust_sync(
+        runner,
+        stage_dir=trust_stage,
+        rebuild_auxkc=rebuild_auxkc,
+        staged_phxaccel_kext=staged_phxaccel,
+        trust_list_plan_verified=True,
+        verify_signatures=True,
+    )
+    auxkc_plan = trust_plan.get("auxkc_plan")
+
+    existing_cfgs = [
+        runner.path(c) for c in common.STARTUP_CONFIGS if os.path.isfile(runner.path(c))
+    ]
+    effective_boot_args: str | None = reseal_boot_args
+    reseal_plan: dict[str, Any] | None = None
+    if existing_cfgs:
+        if effective_boot_args is None:
+            raw_args, _source = inspect_ops.read_boot_args(runner)
+            effective_boot_args = raw_args
+        reseal_plan = mutate_ops.run_reseal(
+            runner,
+            boot_args=effective_boot_args,
+            configs=existing_cfgs,
+            dry_run=True,
+        )
+        if not reseal_plan.get("boot_args"):
+            raise common.OpsError(
+                "startup configs exist but boot-args are unavailable for reseal; "
+                "pass --boot-args or run with a readable boot-args source"
+            )
+
+    capability_preflight = None
+    if rebuild_auxkc:
+        capability_preflight = mutate_ops.preflight_kmutil_capability(runner)
+
+    # Transaction targets -- every path that may be replaced or created,
+    # including configs, caches, trust list, AuxKC and optional artifacts.
+    targets: list[dict[str, Any]] = []
+
+    def add(
+        live: str, system: str, restore: str, label: str,
+        preserve: bool = False, hardlink_backup: bool = False,
+    ) -> None:
+        targets.append({
+            "live_path": live,
+            "system_path": system,
+            "restore": restore,
+            "label": label,
+            "preserve": preserve,
+            "hardlink_backup": hardlink_backup,
+        })
+
+    add(bundle_dst, common.LIVE_BUNDLE_REAL, "atomic", "NVMTLDriver.bundle")
+    if not os.path.lexists(nvmtl_dst):
+        add(nvmtl_dst, common.LIVE_NVMTL_REAL, "atomic", "nvmtl directory")
+    # Always cover the live configs and caches in the manifest (preserve-on-rollback
+    # if untouched, restore-if-changed).
+    for name in ("nvrm610.conf", "app-profiles.conf"):
+        live_cfg = os.path.join(nvmtl_dst, name)
+        add(
+            live_cfg,
+            common.LIVE_NVMTL_REAL + "/" + name,
+            "inplace" if name == "nvrm610.conf" else "atomic",
+            name,
+            preserve=not any(
+                op["dst"] == live_cfg and op["kind"] != "preserve" for op in nvmtl_ops
+            ),
+        )
+    for cache_name in ("aircache", "spvcache"):
+        live_cache = os.path.join(nvmtl_dst, cache_name)
+        if os.path.lexists(live_cache):
+            add(
+                live_cache,
+                common.LIVE_NVMTL_REAL + "/" + cache_name,
+                "atomic",
+                cache_name,
+                preserve=True,
+            )
+    for op in nvmtl_ops:
+        if op["kind"] == "preserve":
+            continue
+        live = op["dst"]
+        if any(t["live_path"] == live for t in targets):
+            continue
+        restore = "inplace" if op["kind"] == "nvrm_inplace_create" else "atomic"
+        add(
+            live,
+            common.LIVE_NVMTL_REAL + "/" + op["name"],
+            restore,
+            op["name"],
+        )
+    for op in symlink_ops:
+        add(
+            op["path"],
+            common.LIVE_BUNDLE_SYMLINK if op["path"] == bundle_link else common.LIVE_NVMTL_SYMLINK,
+            "atomic",
+            os.path.basename(op["path"]) + " symlink",
+            preserve=op["action"] == "preserve",
+        )
+    if staged_phxaccel:
+        add(kext_dst, common.PHXACCEL_KEXT, "atomic", "PhxAccel.kext")
+    add(
+        runner.path(common.NMTRUST_LIST_KEXT),
+        common.NMTRUST_LIST_KEXT,
+        "atomic",
+        "NMTrustList.kext",
+    )
+    if rebuild_auxkc:
+        add(
+            runner.path(common.AUXKC_PATH),
+            common.AUXKC_PATH,
+            "atomic",
+            "AuxiliaryKernelExtensions.kc",
+        )
+    for cfg_path in existing_cfgs:
+        cfg_sys = next(
+            (c for c in common.STARTUP_CONFIGS if runner.path(c) == cfg_path),
+            cfg_path,
+        )
+        add(cfg_path, cfg_sys, "atomic", os.path.basename(cfg_path), hardlink_backup=True)
+        add(cfg_path + ".bak-reseal", cfg_sys + ".bak-reseal", "atomic", os.path.basename(cfg_path) + ".bak-reseal")
+
+    return {
+        "release_dir": rel_abs,
+        "manifest_check": manifest_check,
+        "staged_bundle": staged_bundle,
+        "staged_nvmtl": staged_nvmtl,
+        "staged_phxaccel": staged_phxaccel,
+        "codesign_targets": codesign_targets,
+        "codesign_verified_count": len(codesign_targets),
+        "trust_stage": trust_stage,
+        "trust_plan": trust_plan,
+        "auxkc_plan": auxkc_plan,
+        "nvmtl_ops": nvmtl_ops,
+        "symlink_ops": symlink_ops,
+        "bundle_dst": bundle_dst,
+        "nvmtl_dst": nvmtl_dst,
+        "bundle_link": bundle_link,
+        "nvmtl_link": nvmtl_link,
+        "phxaccel_dst": kext_dst,
+        "existing_cfgs": existing_cfgs,
+        "effective_boot_args": effective_boot_args,
+        "reseal_plan": reseal_plan,
+        "rebuild_auxkc": rebuild_auxkc,
+        "capability_preflight": capability_preflight,
+        "targets": targets,
+    }
+
+
+def _repatch_trust_result(
+    plan: dict[str, Any],
+    *,
+    staged: dict[str, Any] | None = None,
+    candidate: dict[str, Any] | None = None,
+    applied: bool = False,
+) -> dict[str, Any]:
+    trust_plan = plan["trust_plan"]
+    auxkc_plan = plan.get("auxkc_plan")
+    if applied and candidate and candidate.get("create_argv"):
+        auxkc_cmd = candidate["create_argv"]
+    else:
+        auxkc_cmd = trust_plan.get("auxkc_command") or []
+    res = {
+        "command": "trust-sync",
+        "dry_run": not applied,
+        "applied": applied,
+        "gpu_root": trust_plan["gpu_root"],
+        "target_kext": trust_plan["target_kext"],
+        "unique_cdhash_count": trust_plan["unique_cdhash_count"],
+        "cdhashes": trust_plan["cdhashes"],
+        "added": trust_plan["added"],
+        "stale_removed": trust_plan["stale_removed"],
+        "verified_images": trust_plan["verified_images"],
+        "auxkc_rebuild_planned": trust_plan["auxkc_rebuild_planned"],
+        "auxkc_command": auxkc_cmd,
+        "auxkc_candidate": candidate,
+        "trust_list_staged_verified": bool(staged and staged.get("codesign_verified")),
+    }
+    if staged:
+        res["staged_trust_kext"] = staged["kext_path"]
+    return res
+
+
+def execute_repatch_plan(
+    runner: common.CommandRunner,
+    plan: dict[str, Any],
+    txn: Any | None,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Execute (or plan) the system installation against a prepared transaction."""
+    from . import transaction as tx
+
+    steps: list[dict[str, Any]] = []
+    if dry_run:
+        if plan["staged_phxaccel"]:
+            steps.append({"step": "install_phxaccel", "status": "planned", "source": plan["staged_phxaccel"]})
+        steps.append({"step": "install_trust_list", "status": "planned", "target": common.NMTRUST_LIST_KEXT})
+        steps.append({
+            "step": "install_bundle",
+            "status": "planned",
+            "source": plan["staged_bundle"],
+            "target": plan["bundle_dst"],
+        })
+        steps.append({
+            "step": "install_nvmtl",
+            "status": "planned",
+            "source": plan["staged_nvmtl"],
+            "target": plan["nvmtl_dst"],
+        })
+        steps.append({"step": "ensure_symlinks", "status": "planned"})
+        if plan["rebuild_auxkc"] and plan.get("auxkc_plan"):
+            steps.append({"step": "build_auxkc_candidate", "status": "planned"})
+            steps.append({"step": "inspect_auxkc_candidate", "status": "planned"})
+            steps.append({"step": "publish_auxkc", "status": "planned"})
+        steps.append({"step": "trust_sync", "status": "planned", "cdhashes": plan["trust_plan"]["unique_cdhash_count"]})
+        if plan.get("reseal_plan"):
+            steps.append({"step": "reseal", "status": "planned", "configs": len(plan["existing_cfgs"])})
+        return {
+            "command": "repatch",
+            "dry_run": True,
+            "applied": False,
+            "release_dir": plan["release_dir"],
+            "manifest_check": plan["manifest_check"],
+            "codesign_verified_count": plan["codesign_verified_count"],
+            "steps": steps,
+            "trust_sync": _repatch_trust_result(plan, applied=False),
+            "reseal": plan.get("reseal_plan"),
+            "post_ota_check": None,
+            "backup_targets": [
+                {"system_path": t["system_path"], "restore": t["restore"], "preserve": t["preserve"]}
+                for t in plan["targets"]
+            ],
+        }
+
+    if txn is None:
+        raise common.OpsError("internal error: apply requires a prepared transaction")
+
+    # 1. Materialise and verify the generated trust list in staging before
+    #    finalising the required-bundle validation (first install has no live
+    #    NMTrustList.kext yet).
+    staged = mutate_ops.stage_trust_kext(
+        runner,
+        plist_xml=plan["trust_plan"]["trust_list_plist_xml"],
+        staging_dir=os.path.join(txn.staging_dir, "trust"),
+        expected_hashes=plan["trust_plan"]["cdhashes"],
+    )
+    steps.append({"step": "stage_trust_list", "status": "done", "staged_path": staged["kext_path"]})
+    txn.mark_step("stage_trust_list", status="done")
+
+    auxkc_plan = None
+    if plan["rebuild_auxkc"]:
+        cand_path = os.path.join(txn.staging_dir, "AuxiliaryKernelExtensions.kc")
+        auxkc_plan = mutate_ops.plan_auxkc_build(
+            runner,
+            staged_phxaccel_kext=plan["staged_phxaccel"],
+            staged_trust_kext=staged["kext_path"],
+            trust_list_plan_verified=True,
+            verify_signatures=True,
+            candidate_path=cand_path,
+        )
+        # Candidate must use a staging path, never the live AuxKC destination.
+        if not auxkc_plan.get("candidate_is_staging"):
+            raise common.OpsError("candidate AuxKC path must differ from live AuxKC path")
+
+    # 2. Install PhxAccel kext (if staged) so the final bundle path exists for
+    #    the AuxKC build.
+    if plan["staged_phxaccel"]:
+        txn.install_tree(
+            plan["phxaccel_dst"], plan["staged_phxaccel"], step="install_phxaccel"
+        )
+        steps.append({"step": "install_phxaccel", "status": "done", "target": plan["phxaccel_dst"]})
+        txn.mark_step("install_phxaccel", status="done")
+
+    # 3. Install the verified NMTrustList.kext atomically at its final path.
+    txn.install_tree(
+        runner.path(common.NMTRUST_LIST_KEXT), staged["kext_path"], step="install_trust_list"
+    )
+    mutate_ops.verify_installed_trust_kext(
+        runner,
+        kext_path=runner.path(common.NMTRUST_LIST_KEXT),
+        expected_hashes=plan["trust_plan"]["cdhashes"],
+    )
+    steps.append({"step": "install_trust_list", "status": "done", "target": common.NMTRUST_LIST_KEXT})
+    txn.mark_step("install_trust_list", status="done")
+
+    # 4. Build and inspect the candidate AuxKC in staging with final bundle paths
+    #    BEFORE touching the running driver or publishing the kernel cache.
+    candidate: dict[str, Any] | None = None
+    if auxkc_plan is not None:
+        candidate = mutate_ops.build_auxkc_candidate(
+            runner,
+            auxkc_plan=auxkc_plan,
+            candidate_path=auxkc_plan["candidate_path"],
+        )
+        steps.append({
+            "step": "build_auxkc_candidate",
+            "status": "done",
+            "candidate_path": candidate["candidate_path"],
+            "sha256": candidate["sha256"],
+        })
+        steps.append({
+            "step": "inspect_auxkc_candidate",
+            "status": "done",
+            "bundle_ids": candidate["validation"]["required_present"],
+            "preserved": candidate["validation"]["preserved_present"],
+        })
+        txn.mark_step("build_auxkc_candidate", status="done")
+
+    # 5. Install driver bundle and nvmtl tree via atomic swaps (never sign or
+    #    overwrite the live driver in place).
+    txn.install_tree(
+        plan["bundle_dst"], plan["staged_bundle"], step="install_bundle"
+    )
+    steps.append({"step": "install_bundle", "status": "done", "target": plan["bundle_dst"]})
+    txn.mark_step("install_bundle", status="done")
+
+    if not os.path.isdir(plan["nvmtl_dst"]) or os.path.islink(plan["nvmtl_dst"]):
+        txn.ensure_dir(plan["nvmtl_dst"])
+    for op in plan["nvmtl_ops"]:
+        if op["kind"] == "preserve":
+            continue
+        if op["kind"] == "nvrm_inplace_create":
+            with open(op["src"], "rb") as fh:
+                data = fh.read()
+            txn.write_inplace(op["dst"], data, step="install_nvmtl")
+        elif op["kind"] == "symlink":
+            txn.ensure_symlink(op["dst"], op["target"], step="install_nvmtl")
+        elif op["kind"] == "file":
+            txn.install_file(op["dst"], src_file=op["src"], step="install_nvmtl")
+    steps.append({"step": "install_nvmtl", "status": "done", "target": plan["nvmtl_dst"]})
+    txn.mark_step("install_nvmtl", status="done")
+
+    for op in plan["symlink_ops"]:
+        if op["action"] == "preserve":
+            continue
+        txn.ensure_symlink(op["path"], op["target"], step="ensure_symlinks")
+    steps.append({"step": "ensure_symlinks", "status": "done"})
+    txn.mark_step("ensure_symlinks", status="done")
+
+    # 6. Publish the already-inspected candidate AuxKC atomically.
+    if candidate is not None:
+        txn.install_file(
+            runner.path(common.AUXKC_PATH),
+            src_file=candidate["candidate_path"],
+            step="publish_auxkc",
+        )
+        published = runner.path(common.AUXKC_PATH)
+        if common.sha256_file(published) != candidate["sha256"]:
+            raise common.OpsError("published AuxKC does not match verified candidate")
+        steps.append({"step": "publish_auxkc", "status": "done", "target": common.AUXKC_PATH})
+        txn.mark_step("publish_auxkc", status="done")
+
+    mutate_ops.verify_installed_trust_kext(
+        runner,
+        kext_path=runner.path(common.NMTRUST_LIST_KEXT),
+        expected_hashes=plan["trust_plan"]["cdhashes"],
+    )
+    steps.append({
+        "step": "trust_sync",
+        "status": "done",
+        "cdhashes": plan["trust_plan"]["unique_cdhash_count"],
+    })
+    txn.mark_step("trust_sync", status="done")
+
+    # 7. Reseal startup configs (transaction snapshotted them before any change).
+    reseal_res: dict[str, Any] | None = None
+    if plan.get("reseal_plan") and plan["existing_cfgs"]:
+        needs_reseal = any(
+            bool(c.get("needs_write"))
+            for c in (plan["reseal_plan"].get("configs") or [])
+        )
+        if needs_reseal:
+            dirty_targets = []
+            for cfg_path in plan["existing_cfgs"]:
+                dirty_targets.append(cfg_path)
+                dirty_targets.append(cfg_path + ".bak-reseal")
+            txn.mark_dirty(dirty_targets)
+        reseal_res = mutate_ops.run_reseal(
+            runner,
+            boot_args=plan["effective_boot_args"],
+            configs=plan["existing_cfgs"],
+            dry_run=False,
+        )
+        steps.append({
+            "step": "reseal",
+            "status": "done" if needs_reseal else "unchanged",
+            "configs": len(plan["existing_cfgs"]),
+        })
+        txn.mark_step("reseal", status="done")
+    else:
+        steps.append({"step": "reseal", "status": "skipped"})
+
+    verify_res = inspect_ops.run_ota_check(runner)
+
+    return {
+        "command": "repatch",
+        "dry_run": False,
+        "applied": True,
+        "release_dir": plan["release_dir"],
+        "manifest_check": plan["manifest_check"],
+        "codesign_verified_count": plan["codesign_verified_count"],
+        "steps": steps,
+        "trust_sync": _repatch_trust_result(
+            plan, staged=staged, candidate=candidate, applied=True
+        ),
+        "reseal": reseal_res,
+        "post_ota_check": verify_res,
+    }
+
+
+def _run_owned_transaction(
+    runner: common.CommandRunner,
+    *,
+    plan: dict[str, Any],
+    backup_dir: str | None,
+    purpose: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Execute a plan in an owned transaction with automatic rollback."""
+    from . import transaction as tx
+
+    if dry_run:
+        return execute_repatch_plan(runner, plan, None, dry_run=True)
+
+    txn = tx.SetupTransaction(runner, backup_dir=backup_dir, purpose=purpose)
+    txn.acquire()
+    try:
+        txn.prepare(plan["targets"])
+        txn.begin()
+    except BaseException as exc:
+        txn.abort_before_change()
+        raise common.OpsError(f"failed to prepare durable backup transaction: {exc}") from exc
+
+    try:
+        res = execute_repatch_plan(runner, plan, txn, dry_run=False)
+        txn.commit()
+    except tx.RollbackError:
+        raise
+    except BaseException as exc:
+        if not any(e.get("dirty") for e in txn.entries):
+            txn.abort_before_change()
+            raise common.OpsError(str(exc)) from exc
+        try:
+            rb = txn.rollback(reason=f"{purpose} failed: {exc}")
+        except tx.RollbackError as rb_exc:
+            raise common.OpsError(
+                f"{exc}; automatic rollback FAILED: {rb_exc}; "
+                f"evidence preserved at {txn.backup_dir}; "
+                f"recovery: {tx.recovery_command(runner, txn.backup_dir)}"
+            ) from exc
+        raise common.OpsError(
+            f"{exc}; automatic rollback restored {len(rb.get('entries', []))} artifact(s) "
+            f"from {txn.backup_dir}; "
+            f"recovery: {tx.recovery_command(runner, txn.backup_dir)}"
+        ) from exc
+
+    res.update({
+        "backup_dir": txn.backup_dir,
+        "manifest_path": txn.manifest_path,
+        "rollback_command": tx.recovery_command(runner, txn.backup_dir),
+        "rollback_command_verified": True,
+    })
+    return res
+
+
 def run_repatch(
     runner: common.CommandRunner,
     *,
@@ -754,166 +1395,46 @@ def run_repatch(
     reseal_boot_args: str | None = None,
     rebuild_auxkc: bool = True,
     dry_run: bool = True,
+    backup_dir: str | None = None,
+    transaction: Any | None = None,
+    plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Post-OTA one-shot workflow: validate release dir -> install/restore PhxGPU tree &
     symlinks -> re-sign/verify -> trust-sync (exact CDHashes + AuxKC 5-kext guard) ->
-    reseal startup configs -> verify."""
-    rel_abs = os.path.abspath(release_dir)
-    if not os.path.isdir(rel_abs):
-        raise common.OpsError(f"release-dir not found: {rel_abs}")
+    reseal startup configs -> verify.  Uses the shared durable setup transaction."""
+    from . import transaction as tx
 
-    manifest_check = _verify_release_manifest(rel_abs)
-
-    staged_bundle = _find_release_artifact(
-        rel_abs,
-        ("PhxGPU/NVMTLDriver.bundle", "NVMTLDriver.bundle"),
-    )
-    staged_nvmtl = _find_release_artifact(
-        rel_abs,
-        ("PhxGPU/nvmtl", "nvmtl"),
-    )
-    staged_phxaccel = _find_release_artifact(
-        rel_abs,
-        ("Library/Extensions/PhxAccel.kext", "Extensions/PhxAccel.kext", "PhxAccel.kext"),
-    )
-    if not staged_bundle:
-        raise common.OpsError(f"release-dir lacks NVMTLDriver.bundle: {rel_abs}")
-    if not staged_nvmtl:
-        raise common.OpsError(f"release-dir lacks nvmtl/ directory: {rel_abs}")
-
-    # Verify codesign --deep --strict on staged bundle and dylibs BEFORE any mutation
-    codesign_targets = [staged_bundle]
-    for fn in sorted(os.listdir(staged_nvmtl)):
-        fp = os.path.join(staged_nvmtl, fn)
-        if os.path.isfile(fp) and not os.path.islink(fp) and fn.endswith(".dylib"):
-            codesign_targets.append(fp)
-
-    for target in codesign_targets:
-        cs = runner.run([common.tool_bin("CODESIGN", "/usr/bin/codesign"), "--verify", "--deep", "--strict", target], timeout=20)
-        if cs.rc != 0:
-            raise common.OpsError(
-                f"release artifact failed codesign --verify --deep --strict ({target}): {cs.stderr or cs.stdout}"
-            )
-
-    steps: list[dict[str, Any]] = []
-    phxgpu_dst = runner.path(common.PHXGPU_ROOT)
-    bundle_dst = runner.path(common.LIVE_BUNDLE_REAL)
-    nvmtl_dst = runner.path(common.LIVE_NVMTL_REAL)
-    gpubundles_dir = runner.path(common.GPUBUNDLES_DIR)
-    bundle_link = runner.path(common.LIVE_BUNDLE_SYMLINK)
-    nvmtl_link = runner.path(common.LIVE_NVMTL_SYMLINK)
-
-    if not dry_run:
-        os.makedirs(phxgpu_dst, exist_ok=True)
-        # Install/swap bundle safely (atomic renamex_np if live exists, else fresh copy)
-        if os.path.isdir(bundle_dst):
-            sibling = os.path.join(phxgpu_dst, f".repatch-bundle.{os.getpid()}")
-            if os.path.exists(sibling):
-                shutil.rmtree(sibling)
-            shutil.copytree(staged_bundle, sibling, symlinks=True)
-            common.renamex_swap(sibling, bundle_dst)
-            shutil.rmtree(sibling)
-        else:
-            shutil.copytree(staged_bundle, bundle_dst, symlinks=True)
-        steps.append({"step": "install_bundle", "status": "done", "target": bundle_dst})
-
-        # Install nvmtl dylibs while preserving existing nvrm610.conf inode & app-profiles.conf
-        os.makedirs(nvmtl_dst, exist_ok=True)
-        for fn in sorted(os.listdir(staged_nvmtl)):
-            src_f = os.path.join(staged_nvmtl, fn)
-            dst_f = os.path.join(nvmtl_dst, fn)
-            if fn == "nvrm610.conf":
-                if not os.path.exists(dst_f):
-                    common.write_nvrm610_inplace(dst_f, pathlib.Path(src_f).read_text(encoding="utf-8"), dry_run=False)
-                continue
-            if fn == "app-profiles.conf" and os.path.exists(dst_f):
-                continue
-            if os.path.islink(src_f):
-                if os.path.lexists(dst_f):
-                    os.unlink(dst_f)
-                os.symlink(os.readlink(src_f), dst_f)
-            elif os.path.isfile(src_f):
-                if os.path.exists(dst_f) and fn.endswith(".dylib"):
-                    tmp_d = os.path.join(nvmtl_dst, f".repatch.{os.getpid()}.{fn}")
-                    shutil.copy2(src_f, tmp_d)
-                    common.renamex_swap(tmp_d, dst_f)
-                    os.unlink(tmp_d)
-                else:
-                    shutil.copy2(src_f, dst_f)
-        steps.append({"step": "install_nvmtl", "status": "done", "target": nvmtl_dst})
-
-        # Ensure /Library/GPUBundles symlinks point to PhxGPU
-        os.makedirs(gpubundles_dir, exist_ok=True)
-        for link_p, target_p in (
-            (bundle_link, runner.path(common.LIVE_BUNDLE_REAL)),
-            (nvmtl_link, runner.path(common.LIVE_NVMTL_REAL)),
-        ):
-            if os.path.lexists(link_p):
-                if os.path.islink(link_p):
-                    if os.readlink(link_p) != target_p:
-                        os.unlink(link_p)
-                        os.symlink(target_p, link_p)
-            else:
-                os.symlink(target_p, link_p)
-        steps.append({"step": "ensure_symlinks", "status": "done"})
-
-        if staged_phxaccel:
-            kext_dst = runner.path(common.PHXACCEL_KEXT)
-            os.makedirs(os.path.dirname(kext_dst), exist_ok=True)
-            if os.path.isdir(kext_dst):
-                sib_k = os.path.join(os.path.dirname(kext_dst), f".repatch-phxaccel.{os.getpid()}")
-                if os.path.exists(sib_k):
-                    shutil.rmtree(sib_k)
-                shutil.copytree(staged_phxaccel, sib_k, symlinks=True)
-                common.renamex_swap(sib_k, kext_dst)
-                shutil.rmtree(sib_k)
-            else:
-                shutil.copytree(staged_phxaccel, kext_dst, symlinks=True)
-            steps.append({"step": "install_phxaccel", "status": "done", "target": kext_dst})
+    if transaction is None:
+        recovered = tx.recover_interrupted_setup(runner, dry_run=dry_run)
     else:
-        steps.append({"step": "install_bundle", "status": "planned", "source": staged_bundle, "target": bundle_dst})
-        steps.append({"step": "install_nvmtl", "status": "planned", "source": staged_nvmtl, "target": nvmtl_dst})
-        steps.append({"step": "ensure_symlinks", "status": "planned"})
-        if staged_phxaccel:
-            steps.append({"step": "install_phxaccel", "status": "planned", "source": staged_phxaccel})
+        recovered = None
 
-    # Trust-sync (computes exact unique CDHashes from staged/installed tree + AuxKC 5-kext guard)
-    trust_stage = os.path.join(rel_abs, "PhxGPU") if (dry_run and os.path.isdir(os.path.join(rel_abs, "PhxGPU"))) else (rel_abs if dry_run else None)
-    trust_res = mutate_ops.run_trust_sync(
-        runner,
-        stage_dir=trust_stage,
-        rebuild_auxkc=rebuild_auxkc,
-        dry_run=dry_run,
-    )
-    steps.append({"step": "trust_sync", "status": "done" if not dry_run else "planned", "cdhashes": trust_res["unique_cdhash_count"]})
-
-    # Optional reseal if startup configs exist (or explicit --boot-args given)
-    reseal_res: dict[str, Any] | None = None
-    existing_cfgs = [runner.path(c) for c in common.STARTUP_CONFIGS if os.path.isfile(runner.path(c))]
-    if existing_cfgs:
-        reseal_res = mutate_ops.run_reseal(
+    if plan is None:
+        plan = plan_repatch(
             runner,
-            boot_args=reseal_boot_args,
-            configs=existing_cfgs,
-            dry_run=dry_run,
+            release_dir=release_dir,
+            reseal_boot_args=reseal_boot_args,
+            rebuild_auxkc=rebuild_auxkc,
         )
-        steps.append({"step": "reseal", "status": "done" if not dry_run else "planned", "configs": len(existing_cfgs)})
+    if dry_run:
+        res = execute_repatch_plan(runner, plan, None, dry_run=True)
+        if recovered is not None:
+            res["recovered_interrupted"] = recovered
+        return res
 
-    # Remove parked kill-switches only if unpatch created them (never touch operator switches)
-    verify_res = inspect_ops.run_ota_check(runner) if not dry_run else None
-
-    return {
-        "command": "repatch",
-        "dry_run": dry_run,
-        "applied": not dry_run,
-        "release_dir": rel_abs,
-        "manifest_check": manifest_check,
-        "codesign_verified_count": len(codesign_targets),
-        "steps": steps,
-        "trust_sync": trust_res,
-        "reseal": reseal_res,
-        "post_ota_check": verify_res,
-    }
+    if transaction is not None:
+        res = execute_repatch_plan(runner, plan, transaction, dry_run=False)
+    else:
+        res = _run_owned_transaction(
+            runner,
+            plan=plan,
+            backup_dir=backup_dir,
+            purpose="repatch",
+            dry_run=False,
+        )
+    if recovered is not None:
+        res["recovered_interrupted"] = recovered
+    return res
 
 
 # --------------------------------------------------------------------------- #
@@ -981,4 +1502,8 @@ def run_install(
         "tarball_sha256": tar_sha256,
         "manifest_check": manifest_check,
         "repatch": repatch_res,
+        "backup_dir": repatch_res.get("backup_dir"),
+        "manifest_path": repatch_res.get("manifest_path"),
+        "rollback_command": repatch_res.get("rollback_command"),
+        "recovered_interrupted": repatch_res.get("recovered_interrupted"),
     }

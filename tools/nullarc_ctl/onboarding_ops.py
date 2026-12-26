@@ -22,6 +22,7 @@ import pathlib
 import plistlib
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from typing import Any, Sequence
@@ -196,7 +197,7 @@ def _resolve_probes(
         auxkc_path = runner.path(common.AUXKC_PATH)
         if os.path.isfile(auxkc_path):
             res = runner.run(
-                [common.tool_bin("KMUTIL", "/usr/bin/kmutil"), "inspect", "--no-header", "-B", auxkc_path],
+                [common.tool_bin("KMUTIL", "/usr/bin/kmutil"), "inspect", "-a", "x86_64", "-A", auxkc_path],
                 timeout=20,
             )
             out["auxkc_bundle_ids"] = (
@@ -1184,6 +1185,7 @@ def run_oc_patch(
     ocvalidate_bin: str | None = None,
     keep_phxdebug: bool = False,
     dry_run: bool = True,
+    transaction: Any | None = None,
 ) -> dict[str, Any]:
     """Plan (and with ``dry_run=False`` apply) the OpenCore config.plist patch."""
     plan = _plan_oc_patch(
@@ -1244,6 +1246,14 @@ def run_oc_patch(
             dest = kc["dest"]
             dest_parent = os.path.dirname(dest)
             os.makedirs(dest_parent, exist_ok=True)
+            if transaction is not None:
+                if kc["dest_existed"] and os.path.exists(dest):
+                    bak_dst = os.path.join(backup_abs, "Kexts", kc["name"])
+                    os.makedirs(os.path.dirname(bak_dst), exist_ok=True)
+                    shutil.copytree(dest, bak_dst, symlinks=True)
+                    kext_backups.append({"name": kc["name"], "original": dest, "backup": bak_dst})
+                transaction.install_tree(dest, kc["source"], step="oc_patch")
+                continue
             tmp_dir = os.path.join(dest_parent, f".nullarc-kext.{os.getpid()}.{kc['name']}")
             if os.path.exists(tmp_dir):
                 shutil.rmtree(tmp_dir)
@@ -1263,8 +1273,19 @@ def run_oc_patch(
             os.rename(tmp_dir, dest)
 
         # 6. Atomically replace config.plist (last step).
-        os.replace(tmp_plist, config_path)
-        tmp_plist = ""
+        if transaction is not None:
+            try:
+                cfg_mode = stat.S_IMODE(os.stat(config_path).st_mode)
+            except OSError:
+                cfg_mode = 0o644
+            os.unlink(tmp_plist)
+            tmp_plist = ""
+            transaction.install_file(
+                config_path, data=plan["_new_bytes"], mode=cfg_mode, step="oc_patch"
+            )
+        else:
+            os.replace(tmp_plist, config_path)
+            tmp_plist = ""
     finally:
         if tmp_plist and os.path.exists(tmp_plist):
             os.unlink(tmp_plist)
@@ -1467,6 +1488,49 @@ def _extract_release_tarball(runner: common.CommandRunner, tarball: str, dest_di
     return lifecycle_ops._safe_extract_tar(tar_abs, dest_dir)
 
 
+def _merge_targets(groups: Sequence[Sequence[dict[str, Any]]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for group in groups:
+        for t in group:
+            live = os.path.abspath(t["live_path"])
+            if live in seen:
+                continue
+            seen.add(live)
+            item = dict(t)
+            item["live_path"] = live
+            merged.append(item)
+    return merged
+
+
+def _target_plan_summary(targets: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for t in targets:
+        live = t["live_path"]
+        present = os.path.lexists(live)
+        if present:
+            try:
+                st = os.lstat(live)
+                if stat.S_ISLNK(st.st_mode):
+                    kind = "symlink"
+                elif stat.S_ISDIR(st.st_mode):
+                    kind = "dir"
+                else:
+                    kind = "file"
+            except OSError:
+                kind = "unknown"
+        else:
+            kind = "missing"
+        out.append({
+            "system_path": t.get("system_path"),
+            "restore": t.get("restore"),
+            "present": present,
+            "kind": kind,
+            "preserve": bool(t.get("preserve", False)),
+        })
+    return out
+
+
 def run_setup(
     runner: common.CommandRunner,
     *,
@@ -1483,7 +1547,16 @@ def run_setup(
     ocvalidate_bin: str | None = None,
     invoked_from: str | None = None,
 ) -> dict[str, Any]:
-    """Guided end-to-end onboarding workflow (strict --dry-run default)."""
+    """Guided end-to-end onboarding workflow (strict --dry-run default).
+
+    ``setup`` is the single shared install/upgrade entry (the CLI and the TUI
+    menu call this exact function): read-only preflight for every phase
+    (including optional EFI/daemon changes), durable unique backups and a
+    verified manifest before the first live change, atomic swaps, automatic
+    reverse rollback on any failure, and a usable explicit recovery command.
+    """
+    from . import transaction as tx
+
     if release_dir and release_tarball:
         raise common.OpsError("pass only one of --release-dir or --release-tarball")
 
@@ -1505,6 +1578,11 @@ def run_setup(
                 )
             rel_abs = discovered
 
+        # 0. Handle an interrupted previous setup safely before any planning or
+        #    mutation. Dry-run is read-only and fails closed; apply verifies and
+        #    rolls back the recorded backup automatically.
+        recovered = tx.recover_interrupted_setup(runner, dry_run=dry_run)
+
         # 1. Preflight (read-only; stops early on blocking failures unless forced).
         pre = run_preflight(
             runner,
@@ -1522,55 +1600,205 @@ def run_setup(
         # 2. Release integrity: MANIFEST.txt SHA-256 + codesign --deep --strict.
         rel_verify = verify_release_integrity(runner, rel_abs)
 
-        # 3. Compute OpenCore patch plan first so the target boot-args are known
-        #    for boot_args_sha256 sealing (prevents hidpi-contract-digest-mismatch).
-        oc_plan: dict[str, Any] | None = None
+        # Planned durable backup directory (read-only selection; never written in dry-run).
+        planned_backup = tx.choose_backup_dir(runner, backup_dir, purpose="setup")
+        oc_backup_dir = os.path.join(planned_backup, "oc-patch") if efi_root else None
+        dc_backup_dir = os.path.join(planned_backup, "daemon-consolidate") if consolidate_daemons else None
+
+        # 3. Optional OpenCore phase preflight: plan config/kext patch and
+        #    validate all structural prerequisites BEFORE any mutation.
+        oc_plan_internal: dict[str, Any] | None = None
         target_boot_args: str | None = None
-        oc_backup_dir: str | None = None
         if efi_root:
-            oc_backup_dir = (
-                os.path.join(os.path.abspath(backup_dir), "oc-patch") if backup_dir else None
-            )
-            oc_plan = run_oc_patch(
-                runner,
-                efi_root=efi_root,
+            oc_plan_internal = _plan_oc_patch(
+                efi_root,
                 release_dir=rel_abs,
                 backup_dir=oc_backup_dir,
-                ocvalidate_bin=ocvalidate_bin,
                 keep_phxdebug=keep_phxdebug,
-                dry_run=True,
             )
-            target_boot_args = oc_plan["boot_args_after"]
+            target_boot_args = oc_plan_internal["boot_args_after"]
+            ocv_candidate = (
+                ocvalidate_bin
+                or os.environ.get("NULLARC_OCVALIDATE_BIN")
+                or shutil.which("ocvalidate")
+            )
+            if ocv_candidate and os.path.sep in ocv_candidate and not os.path.isfile(ocv_candidate):
+                raise common.OpsError(f"ocvalidate binary not found: {ocv_candidate}")
+            # Ensure the OpenCore config backup target is writable in principle
+            # (parent validation only; no writes happen here).
+            if os.path.lexists(oc_backup_dir) and not os.path.isdir(oc_backup_dir):
+                raise common.OpsError(f"oc-patch backup path is not a directory: {oc_backup_dir}")
 
-        # 4. System-side installation (PhxGPU atomic swap/install, NMTrustList,
-        #    5-kext AuxKC rebuild, boot_args_sha256 reseal).
-        repatch_res = lifecycle_ops.run_repatch(
+        # 4. Full system-side preflight plan: release signatures, trust-list
+        #    generation, required 5-kext guard, kmutil argv validation, nvmtl
+        #    ops, symlinks and startup-config reseal.
+        system_plan = lifecycle_ops.plan_repatch(
             runner,
             release_dir=rel_abs,
             reseal_boot_args=target_boot_args,
             rebuild_auxkc=rebuild_auxkc,
-            dry_run=dry_run,
         )
 
-        # 5. Optional 4-LaunchDaemon consolidation.
-        daemon_res: dict[str, Any] | None = None
+        # 5. Optional daemon-consolidate preflight (conf schema + rendered assets).
+        daemon_plan: dict[str, Any] | None = None
+        daemon_targets: list[dict[str, Any]] = []
         if consolidate_daemons:
-            dc_backup = (
-                os.path.join(os.path.abspath(backup_dir), "daemon-consolidate")
-                if backup_dir
-                else None
+            daemon_plan = lifecycle_ops.run_daemon_consolidate(
+                runner, backup_dir=dc_backup_dir, dry_run=True
             )
-            daemon_res = lifecycle_ops.run_daemon_consolidate(
-                runner, backup_dir=dc_backup, dry_run=dry_run
+            for sys_path, label in (
+                (common.UNIFIED_CONF_PATH, "local.nullarc.conf"),
+                (common.UNIFIED_DAEMON_PLIST, "local.nullarc.boot.plist"),
+                (common.UNIFIED_DAEMON_SCRIPT, "nullarc-boot-orchestrator.sh"),
+            ):
+                daemon_targets.append({
+                    "live_path": runner.path(sys_path),
+                    "system_path": sys_path,
+                    "restore": "atomic",
+                    "label": label,
+                })
+
+        # 6. Optional OpenCore patch transaction targets (config + replaced kexts).
+        oc_targets: list[dict[str, Any]] = []
+        if oc_plan_internal is not None:
+            cfg_path = oc_plan_internal["config_path"]
+            oc_targets.append({
+                "live_path": cfg_path,
+                "system_path": _strip_root_path(runner, cfg_path),
+                "restore": "atomic",
+                "label": "OpenCore config.plist",
+                "hardlink_backup": True,
+            })
+            for kc in oc_plan_internal["kext_copies"]:
+                oc_targets.append({
+                    "live_path": kc["dest"],
+                    "system_path": _strip_root_path(runner, kc["dest"]),
+                    "restore": "atomic",
+                    "label": kc["name"],
+                })
+
+        all_targets = _merge_targets([
+            system_plan["targets"], daemon_targets, oc_targets,
+        ])
+
+        # 7. Dry-run: zero writes anywhere in the target root/system.
+        if dry_run:
+            repatch_plan = lifecycle_ops.run_repatch(
+                runner,
+                release_dir=rel_abs,
+                reseal_boot_args=target_boot_args,
+                rebuild_auxkc=rebuild_auxkc,
+                dry_run=True,
+                plan=system_plan,
+            )
+            oc_public = _public_plan(oc_plan_internal) if oc_plan_internal is not None else None
+            rollback_cmd = tx.recovery_command(runner, planned_backup)
+            next_steps = [
+                "Reboot into macOS after a successful --apply: sudo reboot",
+                "Verify the stack after reboot: ./nullarc-ctl doctor",
+                f"Rollback setup transaction if needed: {rollback_cmd}",
+            ]
+            return {
+                "command": "setup",
+                "dry_run": True,
+                "applied": False,
+                "release_dir": rel_abs,
+                "release_verification": rel_verify,
+                "preflight": pre,
+                "oc_patch": oc_public,
+                "repatch": repatch_plan,
+                "daemon_consolidate": daemon_plan,
+                "reseal": (repatch_plan.get("reseal") if oc_public is None else None),
+                "target_boot_args": target_boot_args,
+                "backup_dir": planned_backup,
+                "backup_planned": True,
+                "manifest_path": os.path.join(planned_backup, "manifest.json"),
+                "transaction_plan": {
+                    "backup_dir": planned_backup,
+                    "targets": _target_plan_summary(all_targets),
+                    "absent_originals": [
+                        t["system_path"] for t in _target_plan_summary(all_targets)
+                        if not t["present"]
+                    ],
+                    "rollback_command": rollback_cmd,
+                    "steps": [
+                        "preflight-all-phases",
+                        "stage-verify-trust-list",
+                        "snapshot-durable-backups",
+                        "install-phxaccel",
+                        "install-trust-list",
+                        "build-inspect-candidate-auxkc",
+                        "atomic-driver-and-nvmtl-swaps",
+                        "publish-auxkc",
+                        "reseal-configs",
+                    ] + (["consolidate-daemons"] if consolidate_daemons else [])
+                      + (["oc-patch", "reseal-after-oc-patch"] if efi_root else []),
+                    "capability_preflight": system_plan.get("capability_preflight"),
+                },
+                "next_steps": next_steps,
+                "rollback_command": rollback_cmd,
+                "recovery_command": rollback_cmd,
+                "rollback_command_verified": False,
+                "recovered_interrupted": recovered,
+            }
+
+        # 8. Capability/argv preflight already ran inside plan_repatch() before
+        #    any backup or mutation.
+        capability = system_plan.get("capability_preflight")
+
+        # 9. Create the durable transaction: snapshot every target (including
+        #    absent originals, symlinks, configs, caches and optional changes)
+        #    and write+verify the manifest before the first live change.
+        txn = tx.SetupTransaction(
+            runner, backup_dir=planned_backup, purpose="setup"
+        )
+        txn.acquire()
+        try:
+            txn.prepare(all_targets)
+            txn.begin()
+        except BaseException as exc:
+            txn.abort_before_change()
+            raise common.OpsError(
+                f"failed to prepare durable backup transaction: {exc}"
+            ) from exc
+
+        try:
+            # 10. System install (atomic swaps, staged trust list, staged
+            #     candidate AuxKC build/inspect, atomic publication, reseal).
+            repatch_res = lifecycle_ops.run_repatch(
+                runner,
+                release_dir=rel_abs,
+                reseal_boot_args=target_boot_args,
+                rebuild_auxkc=rebuild_auxkc,
+                dry_run=False,
+                transaction=txn,
+                plan=system_plan,
             )
 
-        # 6. Optional OpenCore EFI patch + guaranteed reseal of the resulting boot-args.
-        oc_applied: dict[str, Any] | None = None
-        reseal_res: dict[str, Any] | None = None
-        if efi_root and oc_plan is not None:
-            if dry_run:
-                oc_applied = oc_plan
-            else:
+            # 11. Optional daemon consolidation (snapshotted before first change).
+            daemon_res: dict[str, Any] | None = None
+            if consolidate_daemons and daemon_plan is not None:
+                txn.mark_step("daemon_consolidate", status="running")
+                txn.mark_dirty([
+                    runner.path(common.UNIFIED_CONF_PATH),
+                    runner.path(common.UNIFIED_DAEMON_PLIST),
+                    runner.path(common.UNIFIED_DAEMON_SCRIPT),
+                ])
+                daemon_res = lifecycle_ops.run_daemon_consolidate(
+                    runner, backup_dir=dc_backup_dir, dry_run=False,
+                    transaction=txn,
+                )
+                txn.mark_step("daemon_consolidate", status="done")
+
+            # 12. Optional OpenCore EFI patch + guaranteed reseal of resulting boot-args.
+            oc_applied: dict[str, Any] | None = None
+            reseal_res: dict[str, Any] | None = repatch_res.get("reseal")
+            if efi_root and oc_plan_internal is not None:
+                txn.mark_step("oc_patch", status="running")
+                txn.mark_dirty(
+                    [oc_plan_internal["config_path"]]
+                    + [kc["dest"] for kc in oc_plan_internal["kext_copies"]]
+                )
                 oc_applied = run_oc_patch(
                     runner,
                     efi_root=efi_root,
@@ -1579,53 +1807,118 @@ def run_setup(
                     ocvalidate_bin=ocvalidate_bin,
                     keep_phxdebug=keep_phxdebug,
                     dry_run=False,
+                    transaction=txn,
                 )
                 target_boot_args = oc_applied["boot_args_after"]
-                # Guarantee startup-config.{m2,trial}.json matches the patched EFI boot-args.
+                txn.mark_step("oc_patch", status="done")
+
                 existing_cfgs = [
                     runner.path(c)
                     for c in common.STARTUP_CONFIGS
                     if os.path.isfile(runner.path(c))
                 ]
                 if existing_cfgs and target_boot_args is not None:
+                    txn.mark_step("reseal_after_oc_patch", status="running")
+                    probe = mutate_ops.run_reseal(
+                        runner,
+                        boot_args=target_boot_args,
+                        configs=existing_cfgs,
+                        dry_run=True,
+                    )
+                    if any(
+                        bool(c.get("needs_write"))
+                        for c in (probe.get("configs") or [])
+                    ):
+                        dirty_cfgs: list[str] = []
+                        for cfg in existing_cfgs:
+                            dirty_cfgs.append(cfg)
+                            dirty_cfgs.append(cfg + ".bak-reseal")
+                        txn.mark_dirty(dirty_cfgs)
                     reseal_res = mutate_ops.run_reseal(
                         runner,
                         boot_args=target_boot_args,
                         configs=existing_cfgs,
                         dry_run=False,
                     )
+                    txn.mark_step("reseal_after_oc_patch", status="done")
 
-        # 7. Next steps + rollback.
-        rollback_cmd = (
-            oc_applied["rollback_command"]
-            if oc_applied is not None
-            else "sudo ./nullarc-ctl rollback --backup-dir <swap-backup-dir> --apply"
-        )
+            txn.mark_step("verify", status="done")
+            txn.commit()
+        except tx.RollbackError:
+            raise
+        except BaseException as exc:
+            if not any(e.get("dirty") for e in txn.entries):
+                txn.abort_before_change()
+                raise common.OpsError(str(exc)) from exc
+            try:
+                rb = txn.rollback(reason=f"setup failed: {exc}")
+            except tx.RollbackError as rb_exc:
+                raise common.OpsError(
+                    f"{exc}; automatic reverse rollback FAILED: {rb_exc}; "
+                    f"evidence preserved at {txn.backup_dir}; "
+                    f"recovery: {tx.recovery_command(runner, txn.backup_dir)}"
+                ) from exc
+            raise common.OpsError(
+                f"{exc}; automatic reverse rollback restored "
+                f"{len(rb.get('entries', []))} artifact(s) from {txn.backup_dir}; "
+                f"recovery: {tx.recovery_command(runner, txn.backup_dir)}"
+            ) from exc
+
+        rollback_cmd = tx.recovery_command(runner, txn.backup_dir)
         next_steps = [
-            "Reboot into macOS: sudo reboot",
+            "Reboot into macOS after a successful install: sudo reboot",
             "Verify the stack after reboot: ./nullarc-ctl doctor",
-            f"Rollback OpenCore EFI if needed: {rollback_cmd}" if oc_applied is not None
-            else f"Rollback driver swap if needed: {rollback_cmd}",
+            f"Rollback setup transaction if needed: {rollback_cmd}",
         ]
-
         return {
             "command": "setup",
-            "dry_run": dry_run,
-            "applied": not dry_run,
+            "dry_run": False,
+            "applied": True,
             "release_dir": rel_abs,
             "release_verification": rel_verify,
             "preflight": pre,
             "oc_patch": oc_applied,
             "repatch": repatch_res,
             "daemon_consolidate": daemon_res,
-            "reseal": reseal_res or repatch_res.get("reseal"),
+            "reseal": reseal_res,
             "target_boot_args": target_boot_args,
+            "backup_dir": txn.backup_dir,
+            "backup_planned": False,
+            "manifest_path": txn.manifest_path,
+            "transaction": {
+                "schema": txn.data.get("schema"),
+                "status": txn.data.get("status"),
+                "backup_dir": txn.backup_dir,
+                "manifest_path": txn.manifest_path,
+                "entry_count": len(txn.entries),
+                "dirty_entries": sum(1 for e in txn.entries if e.get("dirty")),
+                "absent_originals": [
+                    e["system_path"] for e in txn.entries
+                    if e.get("kind") == "missing" and not e.get("auto_parent")
+                ],
+                "steps": [s.get("step") for s in txn.data.get("steps", [])],
+                "capability_preflight": capability,
+            },
             "next_steps": next_steps,
             "rollback_command": rollback_cmd,
+            "recovery_command": rollback_cmd,
+            "rollback_command_verified": True,
+            "recovered_interrupted": recovered,
         }
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
+
+
+def _strip_root_path(runner: common.CommandRunner, path: str) -> str:
+    root = runner.root
+    if root:
+        root_abs = os.path.abspath(root).rstrip("/")
+        path_abs = os.path.abspath(path)
+        if path_abs == root_abs or path_abs.startswith(root_abs + "/"):
+            rel = path_abs[len(root_abs):]
+            return rel if rel.startswith("/") else "/" + rel
+    return path
 
 
 def format_setup_text(report: dict[str, Any], *, color: bool = False) -> str:
@@ -1660,6 +1953,15 @@ def format_setup_text(report: dict[str, Any], *, color: bool = False) -> str:
         lines.append(
             f"  6. boot_args_sha256 reseal target: {report.get('target_boot_args')!r}"
         )
+    if report.get("backup_dir"):
+        lines.append(
+            f"  Backup: {report.get('backup_dir')} "
+            f"({'planned' if report.get('dry_run') else 'durable manifest written before first change'})"
+        )
+    if report.get("rollback_command"):
+        lines.append(f"  Rollback: {report.get('rollback_command')}")
+    if report.get("recovered_interrupted"):
+        lines.append(f"  Recovered interrupted setup: {report['recovered_interrupted'].get('action')}")
 
     if report.get("oc_patch") is not None:
         lines.append("")

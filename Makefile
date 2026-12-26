@@ -1693,6 +1693,8 @@ test-installer:
 	python3 -B tests/test_installer_v040.py -v
 	python3 -B tests/test_seamless_upgrade.py -v
 	python3 -B tests/test_sip_and_gfxoff_soak.py -v
+	python3 -B tests/test_onboarding_setup_oc_patch.py -v
+	python3 -B tests/test_installer_transaction.py -v
 
 R3_PREBOOT_PCI_OUT ?= $(TEST_BIN_DIR)/r3-preboot-pci
 
@@ -3361,10 +3363,17 @@ test-native-render-g0: $(TEST_BIN_DIR)/test_native_render_g0 build/native_render
 # ---- End Native Render G0 Prototype ----
 
 # ---- Unified Ops CLI `nullarc-ctl` (Item 124, offline tests only, zero live mutations) ----
-.PHONY: test-nullarc-ctl
+.PHONY: test-nullarc-ctl test-installer-transaction
 test-nullarc-ctl:
 	python3 -B -m unittest -v tests/test_nullarc_ctl.py
-	@echo "test-nullarc-ctl: OK (offline unit tests + real temp renamex_np + bash -n, zero live mutations)"
+	python3 -B tests/test_onboarding_setup_oc_patch.py -v
+	python3 -B tests/test_installer_transaction.py -v
+	@echo "test-nullarc-ctl: OK (offline unit tests + onboarding + installer transaction + real temp renamex_np + bash -n, zero live mutations)"
+
+# Item 310: transactional installer (hermetic fake root + strict mock tools only).
+test-installer-transaction:
+	python3 -B tests/test_installer_transaction.py -v
+	@echo "test-installer-transaction: OK (fresh/upgrade/fault injection/rollback/recovery, zero live mutations)"
 # ---- End Unified Ops CLI `nullarc-ctl` ----
 
 # ---- Native Render G0.5 (Item 120): GFX11 IP_GFX Textured Quad Compositor Prototype ----

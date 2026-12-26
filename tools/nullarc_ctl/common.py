@@ -912,7 +912,7 @@ def parse_kextstat(text: str) -> dict[str, dict[str, str]]:
 
 
 def parse_auxkc_inspect(text: str) -> list[dict[str, str]]:
-    """Parse `kmutil inspect --no-header -B <AuxKC>` rows."""
+    """Parse `kmutil inspect -a x86_64 -A <AuxKC>` rows."""
     kexts: list[dict[str, str]] = []
     for line in text.splitlines():
         stripped = line.strip()
