@@ -6,8 +6,9 @@
 Scope (strictly CPU-only; no Metal device, Vulkan object, GPU probe, live state read/write or network):
   1. Static source contract for the no-copy fallback wrapper/storage lifetime review:
        - newBufferWithBytesNoCopy captures the caller's original bytes/length for the deallocator,
-         does not invoke the deallocator when creation returns nil, and keeps the copied-fallback
-         `_hostPtr`/`_hostLen` sync contract unchanged;
+         clears `_hostDealloc` before a nil return (NullArc nil-return ownership policy/inference; Apple's
+         makeBuffer(bytesNoCopy:...) page documents nil on failure without an explicit nil-callback
+         guarantee), and keeps the copied-fallback `_hostPtr`/`_hostLen` sync contract unchanged;
        - -[NVMTLBuffer dealloc] captures those deallocator arguments before nvmtl_vk_buffer_retire
          zeroes _b/_shadow, retires GPU backings first, then calls the caller deallocator once with
          the original pointer and length;
@@ -91,7 +92,7 @@ def static_contract() -> None:
         "NULL-pointer stand-in must capture its (NULL,length) deallocator arguments"
     fail_at = method.index("if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map)")
     assert "b->_hostDealloc = nil;" in method[fail_at:], \
-        "failed no-copy creation must not leave a deallocator to run on the nil return"
+        "failed no-copy creation must clear the deallocator under NullArc's nil-return ownership policy/inference"
     assert method.index("b->_hostDealloc = nil;", fail_at) < method.index("return nil;", fail_at), \
         "deallocator must be cleared before returning nil"
     assert "b->_hostPtr = a0; b->_hostLen = (size_t)a1;" in method, \

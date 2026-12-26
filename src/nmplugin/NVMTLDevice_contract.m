@@ -64,7 +64,11 @@ static void nvbt(const char *tag, int *count, int max);
     if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map) {
         nvmtl_alloc_failed("newBufferWithBytesNoCopy");
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil (the deallocator is not called)", (unsigned long)a1);
-        b->_hostDealloc = nil;   // returning nil: Metal does not call the caller's deallocator
+        // Returning nil: no wrapper is returned, so clear the caller callback. Apple's makeBuffer(bytesNoCopy:...)
+        // documentation covers deallocation of an existing buffer and nil on failure without an explicit
+        // nil-callback guarantee; clearing here is NullArc's ownership policy/inference (from its observed
+        // zero-length nil branch above), not a documented Metal nil guarantee.
+        b->_hostDealloc = nil;
         return nil;
     }
     memcpy(b->_b.map, a0, a1);

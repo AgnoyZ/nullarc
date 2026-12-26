@@ -77,7 +77,10 @@ static void test_create_failure_never_calls_deallocator(NVMTLDevice *dev) {
         id r = [dev newBufferWithBytesNoCopy:host length:64 options:kSharedOpt deallocator:dealloc];
         CHECK(r == nil);
         CHECK(g_import_calls == 1 && g_create_calls == 1);
-        /* Metal: a nil result does not call the deallocator. Pre-fix NVMTLBuffer -dealloc ran it with (NULL,0). */
+        /* NullArc ownership policy/inference (not a documented Metal nil-callback guarantee): Apple's
+         * makeBuffer(bytesNoCopy:...) page documents deallocation of an existing buffer and nil on failure
+         * without explicitly promising nil-callback behavior; NullArc's zero-length branch observes no
+         * callback on nil. Pre-fix NVMTLBuffer -dealloc ran it with (NULL,0). */
         CHECK(g_dealloc_calls == 0);
         CHECK(g_host_freed == 0);
         CHECK(host[0] == 0x5A && host[63] == 0x5A);
