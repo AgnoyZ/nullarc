@@ -1268,6 +1268,7 @@ class TestReleaseBundleSelfContained(unittest.TestCase):
                 "install.sh",
                 "tools/nullarc_ctl/nullarc_ctl.py",
                 "tools/nullarc_ctl/onboarding_ops.py",
+                "tools/nullarc_ctl/transaction.py",
                 "tools/nullarc_ctl/tui_ops.py",
                 "tools/security/gen-cdhash-manifest.py",
             ):

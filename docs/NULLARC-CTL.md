@@ -119,28 +119,44 @@ sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
   verified `NMTrustList.kext` before the first-install required-bundle guard,
   candidate AuxKC build+inspect in staging with final bundle paths, atomic
   driver/nvmtl swaps, atomic AuxKC publication, deterministic daemon
-  consolidation, optional EFI patch and `boot_args_sha256` reseal. A unique
-  durable backup directory (`manifest.json`, `manifest.tsv`, verified
-  `files/`, displaced original inodes, `staging/`) is written and verified
-  before the first live change and covers replaced artifacts, absent originals,
-  symlinks, metadata/inodes, configs, trust list, caches and optional changes.
-  Any failure runs an automatic, verified reverse rollback. Flags: `--release-dir`,
+  consolidation, optional EFI patch and `boot_args_sha256` reseal. A durable
+  backup directory (`manifest.json`, `manifest.tsv`, verified `files/`,
+  displaced original inodes, `staging/`; unique per transaction except an
+  explicit existing empty `--backup-dir` reused as-is) is written, fsynced
+  and verified before the first live change and records replaced
+  artifacts, absent originals, symlinks, metadata/inodes, configs, trust list,
+  caches and optional daemon/EFI files. Backup files and manifest JSON/TSV
+  fsync failures (including `EIO`/`ENOSPC`) fail closed before live changes;
+  regular-file fsync never ignores errors, and only documented
+  platform/filesystem unsupported directory-fsync results (`EINVAL`,
+  `ENOTSUP`, `EOPNOTSUPP`) are tolerated for directory descriptors (other
+  directory sync errors fail closed). An explicitly supplied existing empty
+  `--backup-dir` keeps its mode and is reused; non-empty backup paths get a
+  unique sibling and cleanup touches only transaction-created paths
+  (preexisting parents and prior evidence are never deleted). Failures before the first live change abort and clean only
+  transaction-created paths; later failures run automatic reverse rollback
+  when possible and print a real recovery command, preserving evidence if
+  rollback/finalization cannot complete. Flags: `--release-dir`,
   `--release-tarball`, `--efi`, `--backup-dir`, `--consolidate-daemons`,
   `--no-auxkc`, `--force-preflight`, `--keep-phxdebug`, `--ocvalidate-bin`.
 - **Setup transaction recovery:** a successful or rolled-back backup stays
   usable with `sudo ./nullarc-ctl rollback --backup-dir <real-backup-path> --apply`
   (the exact command is printed by `setup`; `--root <fake-root>` is included
-  automatically for offline testing). Rollback is idempotent and verified. If a
-  previous `setup --apply` was interrupted, the next `--apply` verifies and
-  rolls the interrupted transaction back before starting; `--dry-run` is
-  read-only and fails closed. A rollback failure preserves the backup,
-  `rollback-failed.json`, manifest and active marker as evidence and prints the
-  real recovery command. **Recovery limit:** older failed installs without a
-  durable backup/manifest (e.g. the historic `--aux-path` partial failure or
-  deleted old driver) cannot be rolled back automatically; do not blindly retry
-  or reboot expecting repair — inspect with `preflight`/`doctor`, restore from a
-  known-good release/Time Machine/bootable EFI backup, or reinstall cleanly
-  after `setup --dry-run`.
+  automatically for offline testing). Rollback restores and verifies
+  snapshotted changed entries when verified backups are intact and is
+  idempotent; if the backup is missing/corrupt or finalization sync fails it
+  reports failure and preserves evidence. If a previous `setup --apply` was
+  interrupted, the next `--apply` verifies and rolls the interrupted
+  transaction back before starting (stale committed/rolled-back markers are
+  cleared safely; cleanup failures preserve evidence and fail closed);
+  `--dry-run` is read-only and fails closed. A rollback failure preserves the
+  backup, `rollback-failed.json`, manifest and active marker as evidence and
+  prints the real recovery command. **Recovery limit:** older failed installs
+  without a durable backup/manifest (e.g. the historic `--aux-path` partial
+  failure or deleted old driver) cannot be rolled back automatically; do not
+  blindly retry or reboot expecting repair — inspect with `preflight`/`doctor`,
+  restore from a known-good release/Time Machine/bootable EFI backup, or
+  reinstall cleanly after `setup --dry-run`.
 - **`oc-patch`** fails closed if `Lilu.kext` is absent; positions `NMTrust.kext`
   immediately after `Lilu.kext`; enables `PhxBringup.kext` (`MinKernel 25.0.0`),
   `SMCPhxSensor.kext`, and staged `PhxCPPC.kext`; disables `AMFIPass.kext`
@@ -219,8 +235,10 @@ Every `swap` (and swap-manifest `rollback`) enforces:
 
 A setup transaction backup (`manifest.json` with schema
 `nullarc-ctl-setup/1`) is restored by the same `rollback --backup-dir ... --apply`
-command without live WindowServer checks; it restores and verifies every
-snapshotted artifact in reverse order and is idempotent on re-run.
+command without live WindowServer checks; when verified backups are intact it
+restores and verifies the snapshotted changed entries in reverse order, is
+idempotent on re-run, and fails closed with evidence preserved if backups or
+finalization sync fail.
 
 ### OCLP-Style Lifecycle Commands (`--dry-run` default)
 

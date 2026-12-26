@@ -962,9 +962,11 @@ def run_trust_sync(
                 })
             txn.prepare(targets)
             txn.begin()
-        except BaseException:
+        except BaseException as exc:
             txn.abort_before_change()
-            raise
+            raise common.OpsError(
+                f"failed to prepare durable trust-sync backup transaction: {exc}"
+            ) from exc
 
     staging_base = staging_dir or getattr(txn, "staging_dir", None) or os.path.join(
         runner.path("/private/var/db/nullarc-ctl/staging")
