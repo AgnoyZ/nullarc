@@ -2707,7 +2707,10 @@ test-vt: $(DARWIN_TESTS) build/libphxvcnvt.dylib build/libphxvcnvt-san.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session build/libphxvcnvt-san.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL NVMTL_VCNVT=0 ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib --no-register-discovery
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL NVMTL_VCNVT=0 ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib --forced-fallback
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt-san.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL NVMTL_VCNVT=0 ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt-san.dylib --forced-fallback
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL -u PHX_VCN_ZEROCOPY_OUT ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 
 # ---- Native Compute P3 + P8-2: Standalone GFX11 MEC Native Blit Engine (offline only) ----

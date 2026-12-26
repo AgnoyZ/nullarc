@@ -3,22 +3,26 @@
 // phx_vcn_cm_plugin.c — Thin CoreMedia CMClassImplementations VideoToolbox plug-in shim for
 // PhxVcnVideoDecoder.bundle (/Library/Video/Plug-Ins/PhxVcnVideoDecoder.bundle).
 //
-// Purpose (Item 153):
+// Purpose (Item 153 + UU host encoder path):
 //   Solves the cold-process Pass-1 VTIsHardwareDecodeSupported('avc1') == False race by providing
 //   a standard CoreMedia static plug-in bundle discovered by VideoToolbox/CoreMedia BEFORE the
 //   first VT query (without waiting for NVMTLDriver.bundle to map or create an MTLDevice).
+//   The same bundle carries static videoencoder entries for H.264 ('avc1') and HEVC ('hvc1') so
+//   VTCompressionSession clients (for example UURemoteServer and VTEncoderXPCService) can select
+//   the VCN hardware encoder even when NVMTLDriver/libnmxvt never load in that process.
 //
 // Delegation & Zero Code Duplication:
-//   - Never duplicates VCN decode logic or IOKit transport code.
+//   - Never duplicates VCN decode/encode logic or IOKit transport code.
 //   - Strictly excludes WindowServer and honors the canonical NVMTL_VCNVT=0 kill switch (and
 //     legacy NVMTL_VCN_VT / NMXVT / PHXVCNVT_REAL spellings, reading /Library/GPUBundles/nvmtl/
 //     nvrm610.conf when env vars are unset).
 //   - Verifies the target dylib is root-owned (uid 0, non-group/world-writable regular file inside
 //     a root-owned non-group/world-writable directory) before calling dlopen().
-//   - Resolves PhxVcnVtCreateInstance() when exported by the target dylib, and additionally ensures
-//     NMXVT_Register() has run so VideoToolbox's dynamic table and encoder registrations stay in
-//     sync. Fails closed (kVTCouldNotFindVideoDecoderErr = -12906) whenever disabled, excluded,
-//     unsafe, or unavailable so VideoToolbox cleanly falls back to Apple's software decoders.
+//   - Resolves PhxVcnVtCreateInstance()/PhxVcnVtCreateEncoderInstance() when exported by the
+//     target dylib, and additionally ensures NMXVT_Register() has run so VideoToolbox's dynamic
+//     table and encoder registrations stay in sync. Fails closed (kVTCouldNotFindVideoDecoderErr =
+//     -12906 / kVTCouldNotFindVideoEncoderErr = -12908) whenever disabled, excluded, unsafe, or
+//     unavailable so VideoToolbox cleanly falls back to Apple's software codecs.
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <VideoToolbox/VideoToolbox.h>
@@ -57,6 +61,7 @@
 // Match VideoToolbox's kVTCouldNotFindVideoDecoderErr (-12906) even if compiled standalone.
 enum {
     kPhxVtCouldNotFindDecoderErr = -12906,
+    kPhxVtCouldNotFindEncoderErr = -12908,
     kPhxVtBadDataErr = -12909,
 };
 
@@ -245,6 +250,7 @@ typedef int (*PhxRegisterFn)(int rating);
 static pthread_mutex_t g_delegate_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_delegate_handle = NULL;
 static PhxCreateInstanceFn g_delegate_create = NULL;
+static PhxCreateInstanceFn g_delegate_create_encoder = NULL;
 static PhxRegisterFn g_delegate_register = NULL;
 static bool g_delegate_attempted = false;
 static bool g_delegate_registered = false;
@@ -263,8 +269,9 @@ static void phx_load_delegate_locked(void) {
         return;
 
     g_delegate_handle = h;
-    // Direct factory symbol (available when libphxvcnvt exports PhxVcnVtCreateInstance).
+    // Direct factory symbols (available when libphxvcnvt exports them).
     g_delegate_create = (PhxCreateInstanceFn)dlsym(h, "PhxVcnVtCreateInstance");
+    g_delegate_create_encoder = (PhxCreateInstanceFn)dlsym(h, "PhxVcnVtCreateEncoderInstance");
     // Always resolve NMXVT_Register so dynamic VT registration + encoder hooks stay synchronized.
     g_delegate_register = (PhxRegisterFn)dlsym(h, "NMXVT_Register");
 }
@@ -327,5 +334,33 @@ PHX_VCN_PLUGIN_EXPORT OSStatus PhxVcnVideoDecoder_CreateInstance(FourCharCode co
         return kPhxVtCouldNotFindDecoderErr;
     }
 
+    return (OSStatus)create_fn((uint32_t)codecType, allocator, instanceOut);
+}
+
+// CoreMedia CMClassImplementations videoencoder entry point referenced by Info.plist
+// CMFactoryFunction for H.264 ('avc1') and HEVC ('hvc1'). Mirrors the decoder gate and
+// root-owned delegate checks; unsupported codecs, WindowServer, disabled gates and a missing
+// libphxvcnvt encoder export all fail closed so VideoToolbox falls back to software encode.
+PHX_VCN_PLUGIN_EXPORT OSStatus PhxVcnVideoEncoder_CreateInstance(FourCharCode codecType,
+                                                                 CFAllocatorRef allocator,
+                                                                 void **instanceOut) {
+    if (!instanceOut)
+        return kPhxVtBadDataErr;
+    *instanceOut = NULL;
+
+    const char *me = getprogname();
+    if (!PhxVcnPluginEvaluateGateWithConf(me, PHX_VCN_PLUGIN_DEFAULT_CONF, 1))
+        return kPhxVtCouldNotFindEncoderErr;
+
+    if ((uint32_t)codecType != 0x61766331u && (uint32_t)codecType != 0x68766331u)
+        return kPhxVtCouldNotFindEncoderErr;
+
+    pthread_mutex_lock(&g_delegate_lock);
+    phx_load_delegate_locked();
+    PhxCreateInstanceFn create_fn = g_delegate_create_encoder;
+    pthread_mutex_unlock(&g_delegate_lock);
+
+    if (!create_fn)
+        return kPhxVtCouldNotFindEncoderErr;
     return (OSStatus)create_fn((uint32_t)codecType, allocator, instanceOut);
 }

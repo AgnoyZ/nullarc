@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Offline unit tests for src/vcn_plugin_bundle/ (Item 153).
+"""Offline unit tests for src/vcn_plugin_bundle/ (Item 153 + UU host encoder path).
 
 Validates:
   1. PhxVcnVideoDecoder.bundle Info.plist schema parity against macOS stock
      /System/Library/Video/Plug-Ins/AV1DecoderSW.bundle/Contents/Info.plist
      (plus hardware-accelerated keys used by Apple's HW VideoToolbox plug-ins).
-  2. Default 5 clear FourCC entries (avc1, avc3, hvc1, hev1, av01), no FairPlay
-     protected FourCCs, and optional opt-in --enable-vp09 diagnostic entry.
+  2. Default 5 clear decoder FourCC entries (avc1, avc3, hvc1, hev1, av01), no FairPlay
+     protected FourCCs, optional opt-in --enable-vp09 diagnostic decoder entry, and two
+     static hardware videoencoder entries (avc1, hvc1) for UURemoteServer/VTEncoderXPCService.
   3. Built Mach-O MH_BUNDLE symbols (`nm -gU`), minimal framework links (`otool -L`),
      and `codesign --verify --deep --strict`.
   4. Runtime C policy & shim invariants via a tiny offline host harness (no GPU/VCN
@@ -15,15 +16,16 @@ Validates:
        - NVMTL_VCNVT=0 kill switch overrides conf / legacy spellings
        - nvrm610.conf fallback for cold processes before NVMTLDriver maps
        - Root-owned safety check rejects user-owned files, symlinks, and ".." paths
-       - Fail-closed (-12906) CreateInstance when disabled, excluded, or unsupported codec
+       - Fail-closed (-12906 decoder / -12908 encoder) CreateInstance when disabled,
+         excluded, or unsupported codec
   5. Opt-in gen-cdhash-manifest.py `--video-plugin-bundle` integration while
      keeping default TRUST_IMAGES / live 8-CDHash behavior 100% unchanged.
   6. Guardrail checks: build script refuses live /Library/Video/Plug-Ins output
      and zero live mutations occur.
   7. Offline build of libphxvcnvt.dylib + exact nm -gU export-surface check
-     (confirming _PhxVcnVtCreateInstance is exported alongside existing exports
-     with zero unexpected symbols) and offline dlopen/dlsym resolution without
-     invoking live IOKit/VCN hardware.
+     (confirming _PhxVcnVtCreateInstance and _PhxVcnVtCreateEncoderInstance are exported
+     alongside existing exports with zero unexpected symbols) and offline dlopen/dlsym
+     resolution without invoking live IOKit/VCN hardware.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import ctypes
 import importlib.util
 import os
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -47,11 +50,13 @@ GEN_CDHASH_SCRIPT = REPO_ROOT / "tools" / "security" / "gen-cdhash-manifest.py"
 BUILD_PHXVCNVT_SCRIPT = REPO_ROOT / "src" / "nmplugin" / "build-phxvcnvt.sh"
 
 EXPECTED_DEFAULT_FOURCCS = ("avc1", "avc3", "hvc1", "hev1", "av01")
+EXPECTED_DEFAULT_ENCODER_FOURCCS = ("avc1", "hvc1")
 FORBIDDEN_DRM_FOURCCS = {"drmi", "zavc", "cavc", "qavc", "qhvc", "chvc", "ohvc", "qvp9", "qav1"}
 EXPECTED_LIBPHXVCNVT_EXPORTS = frozenset(
     {
         "_NMXVT_Register",
         "_NVEncVT_Register",
+        "_PhxVcnVtCreateEncoderInstance",
         "_PhxVcnVtCreateInstance",
         "_PhxVcnVtDecoderAbiAvailable",
         "_PhxVcnVtEncoderAbiAvailable",
@@ -95,7 +100,7 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
             else None
         )
 
-        # Build default bundle (5 clear codecs: avc1, avc3, hvc1, hev1, av01).
+        # Build default bundle (5 clear decoder codecs + 2 hardware encoder entries).
         cls.default_out = cls.tmpdir / "default"
         res = _run([str(BUILD_SCRIPT), "--out-dir", str(cls.default_out)])
         if res.returncode != 0:
@@ -152,6 +157,39 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
                 f"compiling offline test dylib failed:\n{cc_res.stdout}\n{cc_res.stderr}"
             )
 
+        # A second shim points at a root-owned regular file that exists but is not a provider
+        # with PhxVcnVtCreateEncoderInstance (/bin/sh). This lets the gate + root-owned path
+        # check succeed and exercises the missing-provider/missing-symbol fail-closed path.
+        cls.missing_provider_dylib = cls.tmpdir / "libphx_vcn_cm_plugin_missing_provider.dylib"
+        cc_mp = _run(
+            [
+                "xcrun",
+                "clang",
+                "-arch",
+                "x86_64",
+                "-dynamiclib",
+                "-O1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fvisibility=hidden",
+                f"-I{REPO_ROOT / 'src'}",
+                '-DPHX_VCN_PLUGIN_DEFAULT_DYLIB="/bin/sh"',
+                f'-DPHX_VCN_PLUGIN_DEFAULT_CONF="{cls.tmpdir / "missing_nvrm610.conf"}"',
+                "-o",
+                str(cls.missing_provider_dylib),
+                str(SHIM_C),
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "VideoToolbox",
+            ]
+        )
+        if cc_mp.returncode != 0:
+            raise RuntimeError(
+                f"compiling missing-provider test dylib failed:\n{cc_mp.stdout}\n{cc_mp.stderr}"
+            )
+
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmpdir_obj.cleanup()
@@ -197,7 +235,13 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
                     f"missing CMClassImplementations keys vs AV1DecoderSW: "
                     f"{stock_impl_keys - set(impl.keys())}",
                 )
-                self.assertEqual(impl["CMClassID"], stock_impl["CMClassID"])
+                self.assertIn(
+                    impl["CMClassID"],
+                    (
+                        "com.apple.videotoolbox.videodecoder",
+                        "com.apple.videotoolbox.videoencoder",
+                    ),
+                )
                 self.assertIsInstance(impl["CMClassImplementationVersion"], int)
                 self.assertIsInstance(impl["CMExecutableArchitectures"], list)
                 self.assertIn("x86_64", impl["CMExecutableArchitectures"])
@@ -205,11 +249,31 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
     def test_02_default_codecs_hw_flags_and_no_fairplay_fourccs(self) -> None:
         data = plistlib.loads(self.default_plist.read_bytes())
         impls = data["CMClassImplementations"]
+        decoder_impls = [
+            im for im in impls if im["CMClassID"] == "com.apple.videotoolbox.videodecoder"
+        ]
+        encoder_impls = [
+            im for im in impls if im["CMClassID"] == "com.apple.videotoolbox.videoencoder"
+        ]
+        self.assertEqual(len(decoder_impls), 5)
+        self.assertEqual(len(encoder_impls), 2)
+        self.assertEqual(len(impls), 7)
         codecs = []
         ids = set()
         for impl in impls:
-            self.assertEqual(impl["CMClassID"], "com.apple.videotoolbox.videodecoder")
-            self.assertEqual(impl["CMFactoryFunction"], "PhxVcnVideoDecoder_CreateInstance")
+            self.assertIn(
+                impl["CMClassID"],
+                (
+                    "com.apple.videotoolbox.videodecoder",
+                    "com.apple.videotoolbox.videoencoder",
+                ),
+            )
+            expected_factory = (
+                "PhxVcnVideoDecoder_CreateInstance"
+                if impl["CMClassID"] == "com.apple.videotoolbox.videodecoder"
+                else "PhxVcnVideoEncoder_CreateInstance"
+            )
+            self.assertEqual(impl["CMFactoryFunction"], expected_factory)
             # Must NOT depend on Apple GVA / Apple AVD IORegistry keys.
             self.assertNotIn("CMDependencies", impl)
             impl_id = impl["CMClassImplementationID"]
@@ -221,20 +285,22 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
             self.assertNotIn(codec, FORBIDDEN_DRM_FOURCCS)
             self.assertIs(match["VTIsHardwareAccelerated"], True)
             self.assertEqual(match["VTRating"], 1100)
-            codecs.append(codec)
+            if impl["CMClassID"] == "com.apple.videotoolbox.videodecoder":
+                codecs.append(codec)
 
         self.assertEqual(tuple(codecs), EXPECTED_DEFAULT_FOURCCS)
         self.assertNotIn("vp09", codecs)
-        # Release-gate parity: the default bundle advertises exactly 5 clear codecs (no vp09
-        # diagnostic entry, no protected DRM entries) and the Info.plist template itself carries
-        # no literal vp09 entry (only the @OPTIONAL_VP09_ENTRY@ placeholder).
-        self.assertEqual(len(impls), 5)
+        encoder_codecs = [im["CMMatchingInfo"]["VTCodecType"] for im in encoder_impls]
+        self.assertEqual(tuple(encoder_codecs), EXPECTED_DEFAULT_ENCODER_FOURCCS)
+        # Release-gate parity: the default bundle advertises exactly 5 clear decoder codecs (no
+        # vp09 diagnostic entry, no protected DRM entries) plus the 2 hardware encoder entries,
+        # and the Info.plist template itself carries no literal vp09 entry (only the placeholder).
         template = (BUNDLE_SRC_DIR / "Info.plist.in").read_text(encoding="utf-8")
         self.assertIn("@OPTIONAL_VP09_ENTRY@", template)
         self.assertNotIn("phxvcnvt.plugin.vp09", template)
         self.assertNotIn("VP9 (vp09)", template)
         self.assertEqual(
-            [im["CMClassImplementationID"] for im in impls],
+            [im["CMClassImplementationID"] for im in decoder_impls],
             [
                 "org.nullarc.phxvcnvt.plugin.avc1",
                 "org.nullarc.phxvcnvt.plugin.avc3",
@@ -243,16 +309,35 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
                 "org.nullarc.phxvcnvt.plugin.av01",
             ],
         )
+        self.assertEqual(
+            [im["CMClassImplementationID"] for im in encoder_impls],
+            [
+                "org.nullarc.phxvcnvt.plugin.encoder.avc",
+                "org.nullarc.phxvcnvt.plugin.encoder.hevc",
+            ],
+        )
+        for impl in encoder_impls:
+            self.assertIn("VTEncoderName", impl)
+            self.assertIn("VTCodecName", impl)
 
     def test_03_optional_vp09_flag_and_custom_rating(self) -> None:
         lint = _run(["plutil", "-lint", str(self.vp09_plist)])
         self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
 
         data = plistlib.loads(self.vp09_plist.read_bytes())
-        codecs = [im["CMMatchingInfo"]["VTCodecType"] for im in data["CMClassImplementations"]]
+        impls = data["CMClassImplementations"]
+        decoder_impls = [
+            im for im in impls if im["CMClassID"] == "com.apple.videotoolbox.videodecoder"
+        ]
+        encoder_impls = [
+            im for im in impls if im["CMClassID"] == "com.apple.videotoolbox.videoencoder"
+        ]
+        codecs = [im["CMMatchingInfo"]["VTCodecType"] for im in decoder_impls]
         self.assertEqual(tuple(codecs), EXPECTED_DEFAULT_FOURCCS + ("vp09",))
-        self.assertEqual(len(data["CMClassImplementations"]), 6)
-        for im in data["CMClassImplementations"]:
+        self.assertEqual(len(decoder_impls), 6)
+        self.assertEqual(len(encoder_impls), 2)
+        self.assertEqual(len(impls), 8)
+        for im in impls:
             self.assertEqual(im["CMMatchingInfo"]["VTRating"], 1200)
             self.assertIs(im["CMMatchingInfo"]["VTIsHardwareAccelerated"], True)
         # The single experimental vp09 entry carries stable metadata and no Apple GVA keys.
@@ -262,7 +347,7 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         self.assertEqual(vp09["CMFactoryFunction"], "PhxVcnVideoDecoder_CreateInstance")
         self.assertEqual(vp09["CMExecutableArchitectures"], ["x86_64"])
         self.assertNotIn("CMDependencies", vp09)
-        ids = [im["CMClassImplementationID"] for im in data["CMClassImplementations"]]
+        ids = [im["CMClassImplementationID"] for im in impls]
         self.assertEqual(len(ids), len(set(ids)))
         # Cross-check the exact schema against the stock AV1DecoderSW bundle when present.
         if STOCK_AV1_PLIST.is_file():
@@ -282,6 +367,7 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         exported = {line.split()[-1] for line in nm.stdout.splitlines() if line.strip()}
         self.assertIn("_PhxVcnVideoDecoder_CreateInstance", exported)
         self.assertIn("_PhxVcnVideoDecoder_EnsureRegistered", exported)
+        self.assertIn("_PhxVcnVideoEncoder_CreateInstance", exported)
         self.assertIn("_PhxVcnPluginProcessAllowed", exported)
         self.assertIn("_PhxVcnPluginPathIsRootOwnedSafe", exported)
         self.assertIn("_PhxVcnPluginEvaluateGateWithConf", exported)
@@ -314,6 +400,7 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         for sym in (
             "_PhxVcnVideoDecoder_CreateInstance",
             "_PhxVcnVideoDecoder_EnsureRegistered",
+            "_PhxVcnVideoEncoder_CreateInstance",
             "_PhxVcnPluginProcessAllowed",
             "_PhxVcnPluginEvaluateGateWithConf",
         ):
@@ -356,6 +443,13 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
             ctypes.POINTER(ctypes.c_void_p),
         ]
         lib.PhxVcnVideoDecoder_CreateInstance.restype = ctypes.c_int32
+
+        lib.PhxVcnVideoEncoder_CreateInstance.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.PhxVcnVideoEncoder_CreateInstance.restype = ctypes.c_int32
 
         # WindowServer is strictly excluded; browser/player/XPC processes are allowed.
         self.assertEqual(lib.PhxVcnPluginProcessAllowed(b"WindowServer"), 0)
@@ -430,7 +524,20 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
             self.assertEqual(rc, -12906)
             self.assertIsNone(out_ptr.value)
 
-            # Protected DRM FourCC fails closed even when NVMTL_VCNVT=1.
+            # Encoder CreateInstance mirrors the decoder's fail-closed contract with -12908.
+            self.assertEqual(
+                lib.PhxVcnVideoEncoder_CreateInstance(_fourcc("avc1"), None, None),
+                -12909,
+            )
+            out_enc = ctypes.c_void_p(0x2468)
+            rc_enc_disabled = lib.PhxVcnVideoEncoder_CreateInstance(
+                _fourcc("avc1"), None, ctypes.byref(out_enc)
+            )
+            self.assertEqual(rc_enc_disabled, -12908)
+            self.assertIsNone(out_enc.value)
+
+            # Protected DRM FourCC fails closed even when NVMTL_VCNVT=1, and unsupported codecs
+            # (no VP9/AV1 encoder in VCN) fail closed before any delegate load.
             os.environ["NVMTL_VCNVT"] = "1"
             out_ptr = ctypes.c_void_p(0x5678)
             rc_drm = lib.PhxVcnVideoDecoder_CreateInstance(
@@ -438,6 +545,36 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
             )
             self.assertEqual(rc_drm, -12906)
             self.assertIsNone(out_ptr.value)
+            for bad_codec in ("drmi", "vp09", "av01", "avc3", "hev1"):
+                out_enc = ctypes.c_void_p(0x9abc)
+                rc_bad = lib.PhxVcnVideoEncoder_CreateInstance(
+                    _fourcc(bad_codec), None, ctypes.byref(out_enc)
+                )
+                self.assertEqual(rc_bad, -12908, bad_codec)
+                self.assertIsNone(out_enc.value)
+            out_enc = ctypes.c_void_p(0xdef0)
+            rc_enc_missing = lib.PhxVcnVideoEncoder_CreateInstance(
+                _fourcc("avc1"), None, ctypes.byref(out_enc)
+            )
+            self.assertEqual(rc_enc_missing, -12908)
+            self.assertIsNone(out_enc.value)
+
+            # Gate enabled + root-owned path accepted, but the provider has no VCN factory
+            # symbol (or dlopen fails): encoder factory must fail closed with -12908.
+            mp = ctypes.CDLL(str(self.missing_provider_dylib))
+            mp.PhxVcnVideoEncoder_CreateInstance.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            mp.PhxVcnVideoEncoder_CreateInstance.restype = ctypes.c_int32
+            os.environ["NVMTL_VCNVT"] = "1"
+            out_enc = ctypes.c_void_p(0x1357)
+            rc_mp = mp.PhxVcnVideoEncoder_CreateInstance(
+                _fourcc("avc1"), None, ctypes.byref(out_enc)
+            )
+            self.assertEqual(rc_mp, -12908)
+            self.assertIsNone(out_enc.value)
         finally:
             for k, v in saved.items():
                 if v is None:
@@ -510,8 +647,9 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         self.assertEqual(res.stderr.strip(), "", f"unexpected compiler output:\n{res.stderr}")
         self.assertTrue(dylib_path.is_file())
 
-        # Verify exact exported symbol surface: _PhxVcnVtCreateInstance exported cleanly alongside
-        # the 17 existing exports, with zero unexpected symbols (internal helpers remain hidden).
+        # Verify exact exported symbol surface: _PhxVcnVtCreateInstance and
+        # _PhxVcnVtCreateEncoderInstance exported cleanly alongside the existing exports, with
+        # zero unexpected symbols (internal helpers remain hidden).
         nm = _run(["nm", "-gU", str(dylib_path)])
         self.assertEqual(nm.returncode, 0, nm.stderr)
         exported_entries = []
@@ -521,6 +659,7 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
                 exported_entries.append((parts[1], parts[2]))
         exported_syms = {sym for _, sym in exported_entries}
         self.assertIn(("T", "_PhxVcnVtCreateInstance"), exported_entries)
+        self.assertIn(("T", "_PhxVcnVtCreateEncoderInstance"), exported_entries)
         self.assertEqual(
             exported_syms,
             EXPECTED_LIBPHXVCNVT_EXPORTS,
@@ -557,11 +696,18 @@ int main(int argc, char **argv) {
         return 3;
     }
     CreateInstanceFn create_fn = (CreateInstanceFn)dlsym(h, "PhxVcnVtCreateInstance");
+    CreateInstanceFn create_encoder_fn =
+        (CreateInstanceFn)dlsym(h, "PhxVcnVtCreateEncoderInstance");
     RegisterFn reg_fn = (RegisterFn)dlsym(h, "NMXVT_Register");
     if (!create_fn) {
         fprintf(stderr, "dlsym(PhxVcnVtCreateInstance) returned NULL\\n");
         dlclose(h);
         return 4;
+    }
+    if (!create_encoder_fn) {
+        fprintf(stderr, "dlsym(PhxVcnVtCreateEncoderInstance) returned NULL\\n");
+        dlclose(h);
+        return 5;
     }
     if (!reg_fn) {
         fprintf(stderr, "dlsym(NMXVT_Register) returned NULL\\n");
@@ -572,6 +718,8 @@ int main(int argc, char **argv) {
      *   1. NULL instanceOut returns kVTVideoDecoderBadDataErr (-12909) before codec/transport checks.
      *   2. Unsupported FourCC ('drmi') returns kVTCouldNotFindVideoDecoderErr (-12906) before
      *      transport checks.
+     *   3. Encoder NULL instanceOut returns kVTParameterErr (-12902); unsupported codec and a
+     *      disabled VCN gate (NVMTL_VCNVT=0) fail closed with kVTCouldNotFindVideoEncoderErr (-12908).
      */
     int32_t rc_null = create_fn(0x61766331u, NULL, NULL);
     if (rc_null != -12909) {
@@ -585,6 +733,28 @@ int main(int argc, char **argv) {
         fprintf(stderr, "unexpected rc/out for 'drmi': rc=%d out=%p\\n", rc_drm, out_obj);
         dlclose(h);
         return 7;
+    }
+    int32_t rc_enc_null = create_encoder_fn(0x61766331u, NULL, NULL);
+    if (rc_enc_null != -12902) {
+        fprintf(stderr, "unexpected encoder rc for NULL instanceOut: %d\\n", rc_enc_null);
+        dlclose(h);
+        return 8;
+    }
+    void *out_enc = (void *)0x1234;
+    int32_t rc_enc_bad = create_encoder_fn(0x76703039u, NULL, &out_enc);
+    if (rc_enc_bad != -12908 || out_enc != NULL) {
+        fprintf(stderr, "unexpected encoder rc/out for 'vp09': rc=%d out=%p\\n", rc_enc_bad,
+                out_enc);
+        dlclose(h);
+        return 9;
+    }
+    out_enc = (void *)0x1234;
+    int32_t rc_enc_disabled = create_encoder_fn(0x61766331u, NULL, &out_enc);
+    if (rc_enc_disabled != -12908 || out_enc != NULL) {
+        fprintf(stderr, "unexpected disabled encoder rc/out for 'avc1': rc=%d out=%p\\n",
+                rc_enc_disabled, out_enc);
+        dlclose(h);
+        return 10;
     }
     dlclose(h);
     return 0;
@@ -625,6 +795,154 @@ int main(int argc, char **argv) {
         create_sym = getattr(vcn_lib, "PhxVcnVtCreateInstance", None)
         self.assertIsNotNone(create_sym)
         self.assertNotEqual(ctypes.cast(create_sym, ctypes.c_void_p).value, 0)
+        create_encoder_sym = getattr(vcn_lib, "PhxVcnVtCreateEncoderInstance", None)
+        self.assertIsNotNone(create_encoder_sym)
+        self.assertNotEqual(ctypes.cast(create_encoder_sym, ctypes.c_void_p).value, 0)
+
+    def test_09_staged_plugin_discovery_boundary_offline(self) -> None:
+        """Document the stock VideoToolbox discovery boundary without live installation.
+
+        CoreMedia's static plug-in scan is expected to use system plugin directories
+        (/System/Library/Video/Plug-Ins and /Library/Video/Plug-Ins). A staged bundle placed
+        under a temporary HOME/Library/Video/Plug-Ins or an app bundle's PlugIns /
+        Library/Video/Plug-Ins / Resources directories is not discovered by a fresh
+        VTCopyVideoEncoderList process on this macOS build. We give the staged copy unique
+        CMClassImplementationIDs so a live installed bundle cannot satisfy the probe by
+        accident, and keep NVMTL_VCNVT=0 so no dynamic NVMTLDriver registration can mask the
+        result. Therefore ordinary selection/factory reach of the new static encoder entries
+        cannot be exercised offline without an owner-approved installation; this regression
+        only pins the current no-live-install boundary and fails loudly if macOS adds one of
+        these staged scan locations.
+        """
+        staged_root = self.tmpdir / "staged_discovery"
+        staged_root.mkdir()
+        probe_bundle = staged_root / "PhxVcnStagedProbe.bundle"
+        shutil.copytree(self.default_bundle, probe_bundle)
+        plist_path = probe_bundle / "Contents" / "Info.plist"
+        plist_data = plistlib.loads(plist_path.read_bytes())
+        plist_data["CFBundleIdentifier"] = "org.nullarc.PhxVcnStagedProbe"
+        for impl in plist_data["CMClassImplementations"]:
+            if impl.get("CMClassID") == "com.apple.videotoolbox.videoencoder":
+                impl["CMClassImplementationID"] = impl["CMClassImplementationID"].replace(
+                    "org.nullarc.phxvcnvt.plugin.encoder.",
+                    "org.nullarc.stagedprobe.plugin.encoder.",
+                )
+        plist_path.write_bytes(plistlib.dumps(plist_data, fmt=plistlib.FMT_XML))
+        resign = _run(
+            [
+                "codesign",
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "org.nullarc.PhxVcnStagedProbe",
+                str(probe_bundle),
+            ]
+        )
+        self.assertEqual(resign.returncode, 0, resign.stdout + resign.stderr)
+
+        home_dir = staged_root / "home"
+        user_plugin_parent = home_dir / "Library" / "Video" / "Plug-Ins"
+        user_plugin_parent.mkdir(parents=True)
+        shutil.copytree(probe_bundle, user_plugin_parent / probe_bundle.name)
+
+        app_contents = staged_root / "Probe.app" / "Contents"
+        (app_contents / "MacOS").mkdir(parents=True)
+        for rel in (
+            ("PlugIns",),
+            ("Library", "Video", "Plug-Ins"),
+            ("Resources",),
+        ):
+            parent = app_contents.joinpath(*rel)
+            parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(probe_bundle, parent / probe_bundle.name)
+
+        probe_c = staged_root / "probe_discovery.c"
+        probe_bin = staged_root / "probe_discovery"
+        probe_c.write_text(
+            """
+#include <CoreFoundation/CoreFoundation.h>
+#include <VideoToolbox/VideoToolbox.h>
+#include <stdio.h>
+
+int main(void) {
+    for (int pass = 0; pass < 2; ++pass) {
+        CFArrayRef list = NULL;
+        OSStatus st = VTCopyVideoEncoderList(NULL, &list);
+        printf("pass=%d status=%d count=%ld\\n", pass, (int)st,
+               list ? (long)CFArrayGetCount(list) : -1L);
+        if (!list)
+            continue;
+        for (CFIndex i = 0; i < CFArrayGetCount(list); ++i) {
+            CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+            CFStringRef eid = (CFStringRef)CFDictionaryGetValue(d, kVTVideoEncoderList_EncoderID);
+            if (!eid)
+                continue;
+            char id[256] = {0};
+            if (CFStringGetCString(eid, id, sizeof(id), kCFStringEncodingUTF8))
+                printf("id=%s\\n", id);
+        }
+        CFRelease(list);
+    }
+    return 0;
+}
+""".lstrip(),
+            encoding="utf-8",
+        )
+        cc = _run(
+            [
+                "xcrun",
+                "clang",
+                "-arch",
+                "x86_64",
+                "-O1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                str(probe_c),
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "VideoToolbox",
+                "-o",
+                str(probe_bin),
+            ]
+        )
+        self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
+        shutil.copy2(probe_bin, app_contents / "MacOS" / "probe_discovery")
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("NVMTL_VCNVT", "NVMTL_VCN_VT", "NMXVT", "PHXVCNVT_REAL")
+        }
+        clean_env["NVMTL_VCNVT"] = "0"
+        clean_env["HOME"] = str(home_dir)
+        clean_env["CFFIXED_USER_HOME"] = str(home_dir)
+
+        for label, exe in (
+            ("user_plugin_path", probe_bin),
+            ("app_bundle_path", app_contents / "MacOS" / "probe_discovery"),
+        ):
+            res = _run([str(exe)], env=clean_env)
+            self.assertEqual(res.returncode, 0, f"{label}: {res.stdout}{res.stderr}")
+            self.assertIn(
+                "id=com.apple.videotoolbox.videoencoder.h264",
+                res.stdout,
+                f"{label}: encoder list probe did not reach stock registry",
+            )
+            self.assertIn(
+                "id=com.apple.videotoolbox.videoencoder.hevc.vcp",
+                res.stdout,
+                f"{label}: HEVC stock encoder missing",
+            )
+            self.assertNotIn(
+                "stagedprobe",
+                res.stdout,
+                f"{label}: macOS unexpectedly discovered a staged VideoToolbox plug-in "
+                "outside the system plugin directories; live-install discovery may now be "
+                "testable and the unproven boundary should be revisited",
+            )
 
 
 if __name__ == "__main__":
