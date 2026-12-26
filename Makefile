@@ -2629,6 +2629,7 @@ DARWIN_TESTS = $(TEST_BIN_DIR)/test_phx_vcn_vt_backend \
         $(TEST_BIN_DIR)/test_phx_vcn_vt_session \
         $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline \
         $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session \
+        $(TEST_BIN_DIR)/test_phx_vcn_vt_late_register \
         $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 
 build:
@@ -2682,6 +2683,12 @@ $(TEST_BIN_DIR)/test_phx_vcn_vt_session: tests/test_phx_vcn_vt_session.mm src/vc
 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session: tests/test_phx_vcn_vt_enc_session.mm src/amd/phx_vcn_enc_msg.h src/vcn/phx_hevc_parser.cpp src/vcn/phx_hevc_parser.h build/libphxvcnvt.dylib | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_enc_session.mm src/vcn/phx_hevc_parser.cpp -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -o $@
 
+$(TEST_BIN_DIR)/late_register_hook.dylib: tests/late_register_hook.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -dynamiclib tests/late_register_hook.cpp -o $@
+
+$(TEST_BIN_DIR)/test_phx_vcn_vt_late_register: tests/test_phx_vcn_vt_late_register.cpp tests/late_register_hook.cpp build/libphxvcnvt.dylib $(TEST_BIN_DIR)/late_register_hook.dylib | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_late_register.cpp -framework CoreFoundation -framework VideoToolbox -o $@
+
 $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline: tests/test_phx_vcn_vt_real_pipeline.mm tests/fixtures/av1/av1_keyframes_1080p.inc tests/phx_vcn_fake_kernel.h src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt.h src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/nmplugin/phxvcnvt_spi.h src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_zerocopy.h src/vcn/phx_vcn_gpuvm_budget.h src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_h264_parser.cpp src/vcn/phx_hevc_parser.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -ObjC++ $(VCN_SAN) $(INCLUDES) tests/test_phx_vcn_vt_real_pipeline.mm src/nmplugin/phxvcnvt.m src/nmplugin/phxvcnvt_decoder.mm src/nmplugin/phxvcnvt_encoder.mm src/vcn/phx_vcn_vt_backend.mm src/vcn/phx_vcn_transport.cpp src/vcn/phx_vt_routing.cpp src/vcn/phx_vcn_enc_session.cpp $(VT_REAL_SRCS) -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework Foundation -framework IOSurface -framework IOKit -o $@
 
@@ -2707,6 +2714,7 @@ test-vt: $(DARWIN_TESTS) build/libphxvcnvt.dylib build/libphxvcnvt-san.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_session build/libphxvcnvt-san.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_real_pipeline
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib
+	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL -u PHXVCNVT_LATE ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_late_register build/libphxvcnvt.dylib $(TEST_BIN_DIR)/late_register_hook.dylib
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL NVMTL_VCNVT=0 ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib --no-register-discovery
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL NVMTL_VCNVT=0 ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt.dylib --forced-fallback
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_vt_enc_session build/libphxvcnvt-san.dylib
