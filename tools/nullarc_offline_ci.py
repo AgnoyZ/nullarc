@@ -76,6 +76,7 @@ STRIPPED_ENV_VARS: Tuple[str, ...] = (
     "NVMTL_NATIVE_RENDER_G1",
     "NVMTL_NATIVE_RENDER_G2",
     "NVMTL_AIR_COMPILER",
+    "NVMTL_AIR_STRICT",
     "NVMTL_AIR_COMPILER_TEX",
     "NVMTL_AIR_COMPILER_PHASE15",
     "NVMTL_AIR_COMPILER_FC",
@@ -1325,12 +1326,30 @@ def build_suite_catalog() -> List[SuiteSpec]:
             extra_groups=("nmplugin", "stage3-air-nir"),
             command=("make", "-j1", "test-item317-air-cache-gateway"),
             description=(
-                "Item 317: isolated versioned standalone AIR cold/warm byte-to-text gateway over the "
-                "original semantic decoder; distinct air-cache-gateway-v1 namespace with source/stage/entry/"
-                "decoder/options identity binding, bounded NVC1 records + atomic writes, tamper/swap/truncation/"
-                "oversize/concurrent/unwritable/legacy-isolation tests, warm-hit decoder bypass proof, "
-                "nm/otool/import/link audit, optional real Mesa CPU frontend parity; no production wiring; "
-                "strictly offline"
+                "Item 317/318: versioned AIR cold/warm byte-to-text gateway over the original semantic "
+                "decoder; isolated air-cache-gateway-v2 namespace with source/stage/entry/decoder/options "
+                "identity binding, bounded NVC1 records + atomic writes, tamper/swap/truncation/oversize/"
+                "concurrent/unwritable/legacy-isolation tests, warm-hit decoder bypass proof, nm/otool/import/"
+                "link audit, optional real Mesa CPU frontend parity; production wiring is scoped through "
+                "NVMTL_AIR_STRICT in item318; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        # -------------------------------------------------------------------
+        # Item 318: production opt-in strict LLVM-free AIR loader + gateway v2
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item318-air-strict-loader",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-item318-air-strict-loader"),
+            description=(
+                "Item 318: opt-in NVMTL_AIR_STRICT production AIR loader path through the pure-C strict "
+                "loader and gateway v2 (FLOAT_VECTOR constant VS/PS + existing compute, strict metadata "
+                "guards, isolated air-cache-gateway-v2, revision bump), legacy cache/default/standalone "
+                "gates unchanged; forbidden-call counters on cold/warm/corrupt/missing-dependency/"
+                "unsupported inputs, minimal nm/otool dependency audit, optional real Mesa CPU NIR/ACO "
+                "text/ISA/ABI parity; strictly offline"
             ),
             uses_make=True,
         ),

@@ -78,9 +78,29 @@ int gw_test_decode_semantic(const uint8_t *air, size_t air_size,
                             nvmtl_air_decode_info_t *info,
                             nvmtl_air_sem_module_t *mod,
                             nvmtl_air_decode_error_t *err);
+int gw_test_decode_semantic_ex(const uint8_t *air, size_t air_size, uint32_t flags,
+                               nvmtl_air_decode_info_t *info,
+                               nvmtl_air_sem_module_t *mod,
+                               nvmtl_air_decode_error_t *err);
 int gw_test_decode_to_text(const nvmtl_air_sem_module_t *mod,
                            char *out, size_t out_cap, size_t *out_len,
                            nvmtl_air_decode_error_t *err);
+
+static int gw_test_decode_error(nvmtl_air_decode_info_t *info,
+                                nvmtl_air_sem_module_t *mod,
+                                nvmtl_air_decode_error_t *err)
+{
+    if (info) memset(info, 0, sizeof *info);
+    if (mod) memset(mod, 0, sizeof *mod);
+    if (err) {
+        memset(err, 0, sizeof *err);
+        err->status = NVMTL_AIR_DECODE_ERR_MALFORMED;
+        err->block_id = NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID;
+        err->record_code = UINT32_MAX;
+        err->abbrev_id = UINT32_MAX;
+    }
+    return NVMTL_AIR_DECODE_ERR_MALFORMED;
+}
 
 int gw_test_decode_semantic(const uint8_t *air, size_t air_size,
                             nvmtl_air_decode_info_t *info,
@@ -88,19 +108,18 @@ int gw_test_decode_semantic(const uint8_t *air, size_t air_size,
                             nvmtl_air_decode_error_t *err)
 {
     g_decode_calls++;
-    if (g_decode_fail) {
-        if (info) memset(info, 0, sizeof *info);
-        if (mod) memset(mod, 0, sizeof *mod);
-        if (err) {
-            memset(err, 0, sizeof *err);
-            err->status = NVMTL_AIR_DECODE_ERR_MALFORMED;
-            err->block_id = NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID;
-            err->record_code = UINT32_MAX;
-            err->abbrev_id = UINT32_MAX;
-        }
-        return NVMTL_AIR_DECODE_ERR_MALFORMED;
-    }
+    if (g_decode_fail) return gw_test_decode_error(info, mod, err);
     return nvmtl_air_decode_semantic(air, air_size, info, mod, err);
+}
+
+int gw_test_decode_semantic_ex(const uint8_t *air, size_t air_size, uint32_t flags,
+                               nvmtl_air_decode_info_t *info,
+                               nvmtl_air_sem_module_t *mod,
+                               nvmtl_air_decode_error_t *err)
+{
+    g_decode_calls++;
+    if (g_decode_fail) return gw_test_decode_error(info, mod, err);
+    return nvmtl_air_decode_semantic_ex(air, air_size, flags, info, mod, err);
 }
 
 int gw_test_decode_to_text(const nvmtl_air_sem_module_t *mod,
@@ -946,20 +965,6 @@ static const char *expected_scalar_text =
     "!2 = !{}\n"
     "!3 = !{ptr @gw_scalar, !2, !1}\n";
 
-static const char *expected_fragment0_text =
-    "target triple = \"air64_v28-apple-macosx26.7.0\"\n"
-    "\n"
-    "define void @gw_fragment0() {\n"
-    "entry:\n"
-    "  ret void\n"
-    "}\n"
-    "\n"
-    "!air.fragment = !{!3}\n"
-    "!0 = !{}\n"
-    "!1 = !{!\"air.render_target\", i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
-    "!2 = !{!1}\n"
-    "!3 = !{ptr @gw_fragment0, !2, !0}\n";
-
 static int ensure_dir(const char *path)
 {
     if (mkdir(path, 0700) == 0) return 1;
@@ -1002,7 +1007,7 @@ static int legacy_gateway_path_for(const char *cache_dir, const fixture_t *fx,
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     nvmtl_cache_hash_str(&ctx, "nullarc-air-cache-gateway-key-v1");
-    nvmtl_cache_hash_u32(&ctx, NVMTL_AIR_GATEWAY_ABI_VERSION);
+    nvmtl_cache_hash_u32(&ctx, 1u); /* historical ABI version 1 */
     nvmtl_cache_hash_u32(&ctx, decoder_id);
     nvmtl_cache_hash_u32(&ctx, options);
     nvmtl_cache_hash_u32(&ctx, stage);
@@ -1018,7 +1023,7 @@ static int legacy_gateway_path_for(const char *cache_dir, const fixture_t *fx,
     }
     hex[64] = 0;
     const int n = snprintf(path, cap, "%s/%s/%s%s", cache_dir,
-                           NVMTL_AIR_GATEWAY_CACHE_NAMESPACE, hex,
+                           "air-cache-gateway-v1", hex,
                            NVMTL_AIR_GATEWAY_CACHE_EXT);
     return n > 0 && (size_t)n < cap;
 }
@@ -1155,7 +1160,8 @@ static void test_api_edges(void)
     CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_NAME);
     CHECK_EQ(nullarc_air_gateway_bytes_to_text(fx.data, fx.size, NVMTL_AIR_GATEWAY_STAGE_VERTEX,
                                                "gw_scalar", NULL, 0u, &res, &diag),
-             NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE);
+             NVMTL_AIR_GATEWAY_ERR_GUARD);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_STAGE);
     CHECK_EQ(nullarc_air_gateway_bytes_to_text(fx.data, fx.size, 99u,
                                                "gw_scalar", NULL, 0u, &res, &diag),
              NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE);
@@ -1189,7 +1195,7 @@ static void test_supported_and_guard(const char *root)
     CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_SKIPPED);
     CHECK_EQ(g_decode_calls, 1);
     CHECK_EQ(g_text_calls, 1);
-    CHECK_EQ(diag.decoder_id, NVMTL_AIR_GATEWAY_DECODER_ID_V1);
+    CHECK_EQ(diag.decoder_id, NVMTL_AIR_GATEWAY_DECODER_ID_V2);
     CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_OK);
     nullarc_air_gateway_free(&res);
     CHECK(res.text == NULL);
@@ -1238,32 +1244,10 @@ static void test_supported_and_guard(const char *root)
     CHECK_HAS(res.text, "define internal void @gw_internal(i32 %0)");
     nullarc_air_gateway_free(&res);
 
-    make_fragment0(&f, "gw_fragment0");
-    CHECK_EQ(gw_call(&f, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0", NULL, 0u, &res, &diag),
-             NVMTL_AIR_GATEWAY_OK);
-    expect_text(&res, expected_fragment0_text);
-    nullarc_air_gateway_free(&res);
-
-    /* Metadata consumers accept the gateway output (no Mesa required). */
-    make_fragment0(&f, "gw_fragment0");
-    CHECK_EQ(gw_call(&f, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0", NULL, 0u, &res, &diag),
-             NVMTL_AIR_GATEWAY_OK);
-    char name[NVMTL_ISA_ENTRY_NAME_MAX];
-    name[0] = 0;
-    CHECK_EQ(nvmtl_air_nir_cache_entry_name(res.text, res.text_len, NVMTL_ISA_STAGE_PS, name), 1);
-    CHECK_STR(name, "gw_fragment0");
-    name[0] = 0;
-    CHECK_EQ(nvmtl_air_nir_cache_entry_name(res.text, res.text_len, NVMTL_ISA_STAGE_CS, name), 0);
-    CHECK_STR(name, "air.nir.entry");
-    nvmtl_air_nir_gfx_binding_map bm;
-    char berr[160]; berr[0] = 0;
-    CHECK_EQ(nvmtl_air_nir_parse_graphics_bindings(res.text, NULLARC_AIR_NIR_STAGE_FRAGMENT,
-                                                   0u, 0u, 0u, &bm, berr, sizeof berr), 1);
-    CHECK_STR(berr, "");
-    nullarc_air_gateway_free(&res);
     make_compute_scalar(&f, "gw_scalar");
     CHECK_EQ(gw_call(&f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", NULL, 0u, &res, &diag),
              NVMTL_AIR_GATEWAY_OK);
+    char name[NVMTL_ISA_ENTRY_NAME_MAX];
     name[0] = 0;
     CHECK_EQ(nvmtl_air_nir_cache_entry_name(res.text, res.text_len, NVMTL_ISA_STAGE_CS, name), 1);
     CHECK_STR(name, "gw_scalar");
@@ -1284,7 +1268,7 @@ static void test_supported_and_guard(const char *root)
     make_fragment_scalar(&bad[nbad].fx, "gw_frag_scalar");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     bad[nbad].entry = "gw_frag_scalar"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
-    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment scalar"; nbad++;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_RETURN; bad[nbad].label = "fragment scalar"; nbad++;
     make_i24(&bad[nbad].fx, "gw_i24");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
     bad[nbad].entry = "gw_i24"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
@@ -1316,23 +1300,27 @@ static void test_supported_and_guard(const char *root)
     make_fragment_bad_output(&bad[nbad].fx, "gw_frag_depth");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     bad[nbad].entry = "gw_frag_depth"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
-    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment depth output"; nbad++;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_RETURN; bad[nbad].label = "fragment depth output"; nbad++;
     make_fragment_bad_type_output(&bad[nbad].fx, "gw_frag_uint");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     bad[nbad].entry = "gw_frag_uint"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
-    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment uint output type"; nbad++;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_RETURN; bad[nbad].label = "fragment uint output type"; nbad++;
     make_fragment_multi_output(&bad[nbad].fx, "gw_frag_multi");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     bad[nbad].entry = "gw_frag_multi"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
-    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment multiple outputs"; nbad++;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_RETURN; bad[nbad].label = "fragment multiple outputs"; nbad++;
     make_fragment_rt(&bad[nbad].fx, "gw_frag_rt1", 1);
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     bad[nbad].entry = "gw_frag_rt1"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
-    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment nonzero RT1"; nbad++;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_RETURN; bad[nbad].label = "fragment nonzero RT1"; nbad++;
     make_fragment_rt(&bad[nbad].fx, "gw_frag_rt7", 7);
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     bad[nbad].entry = "gw_frag_rt7"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
-    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_METADATA; bad[nbad].label = "fragment nonzero RT7"; nbad++;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_RETURN; bad[nbad].label = "fragment nonzero RT7"; nbad++;
+    make_fragment0(&bad[nbad].fx, "gw_fragment0");
+    bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
+    bad[nbad].entry = "gw_fragment0"; bad[nbad].status = NVMTL_AIR_GATEWAY_ERR_GUARD;
+    bad[nbad].reason = NVMTL_AIR_GATEWAY_GUARD_RETURN; bad[nbad].label = "fragment void return"; nbad++;
     make_compute_scalar_ex(&bad[nbad].fx, "gw,bad", NVMTL_AIR_SEM_LINK_EXTERNAL,
                            "air64_v28-apple-macosx26.7.0");
     bad[nbad].stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
@@ -1468,8 +1456,8 @@ static void test_cache_cold_warm(const char *root)
                                     NVMTL_AIR_GATEWAY_RECORD_KIND, &pl, &plen), NVMTL_CACHE_OK);
         CHECK(pl != NULL && plen > NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES);
         if (pl && plen >= NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES) {
-            CHECK_EQ(nvmtl_cache_get32(pl + 12u), NVMTL_AIR_GATEWAY_DECODER_ID_V1);
-            CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010002u);
+            CHECK_EQ(nvmtl_cache_get32(pl + 12u), NVMTL_AIR_GATEWAY_DECODER_ID_V2);
+            CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010003u);
         }
         CHECK_EQ(nvmtl_cache_decode(fbuf, flen, NVMTL_AIR_GATEWAY_MAX_PAYLOAD_BYTES,
                                     NVMTL_CACHE_KIND_AIR_TEXT, &pl, &plen), NVMTL_CACHE_ERR_KIND);
@@ -1479,22 +1467,8 @@ static void test_cache_cold_warm(const char *root)
     nullarc_air_gateway_free(&cold);
     nullarc_air_gateway_free(&warm);
 
-    /* Fragment cold/warm parity and independent namespace entry. */
-    fixture_t ff; make_fragment0(&ff, "gw_fragment0");
-    CHECK_EQ(gw_call(&ff, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0", cdir, 0u, &cold, &dc),
-             NVMTL_AIR_GATEWAY_OK);
-    expect_text(&cold, expected_fragment0_text);
-    CHECK_EQ(dc.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
-    CHECK_EQ(gw_call(&ff, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0", cdir, 0u, &warm, &dw),
-             NVMTL_AIR_GATEWAY_OK);
-    expect_text(&warm, expected_fragment0_text);
-    CHECK_EQ(warm.source, NVMTL_AIR_GATEWAY_SOURCE_WARM);
-    CHECK_EQ(dw.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT);
-    check_cache_clean(cdir, 2);
-    nullarc_air_gateway_free(&cold);
-    nullarc_air_gateway_free(&warm);
-
     /* Mixed scalar-then-buffer cold/warm parity. */
+    fixture_t ff;
     make_compute_scalar_then_buf(&ff, "gw_scalar_buf");
     CHECK_EQ(gw_call(&ff, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar_buf", cdir, 0u, &cold, &dc),
              NVMTL_AIR_GATEWAY_OK);
@@ -1507,7 +1481,7 @@ static void test_cache_cold_warm(const char *root)
     if (cold.text && warm.text) CHECK(memcmp(cold.text, warm.text, cold.text_len) == 0);
     nullarc_air_gateway_free(&cold);
     nullarc_air_gateway_free(&warm);
-    check_cache_clean(cdir, 3);
+    check_cache_clean(cdir, 2);
 }
 
 /* ---- record/payload corruption and identity-mutation helpers ---- */
@@ -1522,10 +1496,10 @@ static void mutate_payload(uint8_t *pl, size_t plen, int mut)
 {
     switch (mut) {
     case MUT_MAGIC: pl[0] ^= 1u; break;
-    case MUT_VERSION: nvmtl_cache_put32(pl + 4u, 2u); break;
-    case MUT_ABI: nvmtl_cache_put32(pl + 8u, 2u); break;
+    case MUT_VERSION: nvmtl_cache_put32(pl + 4u, 3u); break;
+    case MUT_ABI: nvmtl_cache_put32(pl + 8u, 1u); break;
     case MUT_DECODER: pl[12] ^= 1u; break;
-    case MUT_DECODER_OLD: nvmtl_cache_put32(pl + 12u, 0x00010001u); break;
+    case MUT_DECODER_OLD: nvmtl_cache_put32(pl + 12u, 0x00010002u); break;
     case MUT_STAGE: pl[16] = (uint8_t)(pl[16] == 1u ? 3u : 1u); break;
     case MUT_OPTIONS: pl[20] = 1u; break;
     case MUT_SRC_SIZE: pl[24] ^= 1u; break;
@@ -1590,29 +1564,32 @@ static int store_payload(const char *path, const uint8_t *pl, size_t plen, uint1
 
 static void test_decoder_revision_isolation(const char *root)
 {
-    char cdir[PATH_MAX], newpath[PATH_MAX], oldpath[PATH_MAX];
+    char cdir[PATH_MAX], newpath[PATH_MAX], oldpath[PATH_MAX], oldns[PATH_MAX];
     case_dir(root, "rev1", cdir, sizeof cdir);
     fixture_t fx; make_compute_scalar(&fx, "gw_scalar");
     nvmtl_air_gateway_result_t res; nvmtl_air_gateway_diag_t diag;
-    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_REVISION, 2u);
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_REVISION, 3u);
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V2, 0x00010003u);
     CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V1, 0x00010002u);
 
-    /* Seed a revision-1 entry under its old key path with old decoder id and
-     * remove the current path; the new gateway must never read/return it. */
+    /* Seed a stale Item 317 v1 namespace entry with the old ABI/decoder id;
+     * the v2 gateway must never read/return it and must leave it untouched. */
     CHECK_EQ(gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
              NVMTL_AIR_GATEWAY_OK);
-    CHECK_EQ(diag.decoder_id, 0x00010002u);
+    CHECK_EQ(diag.decoder_id, 0x00010003u);
     nullarc_air_gateway_free(&res);
     CHECK(path_for(cdir, &fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", 0u,
                    newpath, sizeof newpath));
     uint8_t *pl = NULL; size_t plen = 0;
     CHECK(load_payload(newpath, &pl, &plen));
     if (pl) {
-        CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010002u);
-        nvmtl_cache_put32(pl + 12u, 0x00010001u);
+        CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010003u);
+        nvmtl_cache_put32(pl + 12u, 0x00010002u);
         CHECK(legacy_gateway_path_for(cdir, &fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
-                                      "gw_scalar", 0u, 0x00010001u,
+                                      "gw_scalar", 0u, 0x00010002u,
                                       oldpath, sizeof oldpath));
+        snprintf(oldns, sizeof oldns, "%s/air-cache-gateway-v1", cdir);
+        CHECK(ensure_dir(oldns));
         CHECK(strcmp(oldpath, newpath) != 0);
         CHECK(store_payload(oldpath, pl, plen, NVMTL_AIR_GATEWAY_RECORD_KIND));
         free(pl);
@@ -1627,7 +1604,7 @@ static void test_decoder_revision_isolation(const char *root)
         CHECK_EQ(res.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
         CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
         CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
-        CHECK_EQ(diag.decoder_id, 0x00010002u);
+        CHECK_EQ(diag.decoder_id, 0x00010003u);
         CHECK_EQ(g_decode_calls, 1);
         nullarc_air_gateway_free(&res);
         CHECK(file_exists(newpath));
@@ -1639,16 +1616,15 @@ static void test_decoder_revision_isolation(const char *root)
             CHECK(old_len == old_len_after && memcmp(old_before, old_after, old_len) == 0);
         free(old_before);
         free(old_after);
-        /* Current revision entry is now a warm hit; old entry remains inert. */
         reset_decoder_counts();
         CHECK_EQ(gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
                  NVMTL_AIR_GATEWAY_OK);
         expect_text(&res, expected_scalar_text);
         CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT);
-        CHECK_EQ(diag.decoder_id, 0x00010002u);
+        CHECK_EQ(diag.decoder_id, 0x00010003u);
         CHECK_EQ(g_decode_calls, 0);
         nullarc_air_gateway_free(&res);
-        check_cache_clean(cdir, 2);
+        check_cache_clean(cdir, 1);
     }
 }
 
@@ -1771,19 +1747,16 @@ static void test_cache_swaps_and_legacy(const char *root)
 {
     char cdir[PATH_MAX], pa[PATH_MAX], pb[PATH_MAX];
     case_dir(root, "swaps", cdir, sizeof cdir);
-    fixture_t a, b, frag;
+    fixture_t a, b;
     make_compute_scalar(&a, "gw_scalar");
     make_compute_scalar2(&b, "gw_scalar2");
-    make_fragment0(&frag, "gw_fragment0");
     nvmtl_air_gateway_result_t res; nvmtl_air_gateway_diag_t diag;
 
     CHECK_EQ(gw_call(&a, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
              NVMTL_AIR_GATEWAY_OK); nullarc_air_gateway_free(&res);
     CHECK_EQ(gw_call(&b, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar2", cdir, 0u, &res, &diag),
              NVMTL_AIR_GATEWAY_OK); nullarc_air_gateway_free(&res);
-    CHECK_EQ(gw_call(&frag, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0", cdir, 0u, &res, &diag),
-             NVMTL_AIR_GATEWAY_OK); nullarc_air_gateway_free(&res);
-    check_cache_clean(cdir, 3);
+    check_cache_clean(cdir, 2);
     CHECK(path_for(cdir, &a, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", 0u, pa, sizeof pa));
     CHECK(path_for(cdir, &b, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar2", 0u, pb, sizeof pb));
 
@@ -1809,39 +1782,7 @@ static void test_cache_swaps_and_legacy(const char *root)
         CHECK_EQ(g_decode_calls, 0);
         nullarc_air_gateway_free(&res);
     }
-    check_cache_clean(cdir, 3);
-
-    /* Foreign valid fragment record swapped into compute A's path and vice versa. */
-    CHECK(path_for(cdir, &frag, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0", 0u,
-                   pb, sizeof pb));
-    size_t flen = 0; uint8_t *fbuf = read_file_mem(pb, &flen);
-    CHECK(fbuf != NULL);
-    if (fbuf) {
-        CHECK(write_file_mem(pa, fbuf, flen));
-        free(fbuf);
-        CHECK_EQ(gw_call(&a, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
-                 NVMTL_AIR_GATEWAY_OK);
-        expect_text(&res, expected_scalar_text);
-        CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_REJECTED);
-        CHECK_EQ(diag.cache_reason, NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY);
-        nullarc_air_gateway_free(&res);
-    }
-    CHECK(path_for(cdir, &a, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", 0u, pa, sizeof pa));
-    size_t alen = 0; uint8_t *abuf = read_file_mem(pa, &alen);
-    CHECK(abuf != NULL);
-    CHECK(path_for(cdir, &frag, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0", 0u,
-                   pb, sizeof pb));
-    if (abuf) {
-        CHECK(write_file_mem(pb, abuf, alen));
-        free(abuf);
-        CHECK_EQ(gw_call(&frag, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "gw_fragment0",
-                         cdir, 0u, &res, &diag), NVMTL_AIR_GATEWAY_OK);
-        expect_text(&res, expected_fragment0_text);
-        CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_REJECTED);
-        CHECK_EQ(diag.cache_reason, NVMTL_AIR_GATEWAY_CACHE_REASON_IDENTITY);
-        nullarc_air_gateway_free(&res);
-    }
-    check_cache_clean(cdir, 3);
+    check_cache_clean(cdir, 2);
 
     /* Legacy cache isolation: a legacy a1 AIR text leaf (naming the same source
      * sha256) and a legacy kind-3 NVC1 record are never read, changed or removed. */
@@ -2323,9 +2264,6 @@ static void test_frontend_compile(const char *root, const char *dylib_path)
                            "air64_v28-apple-macosx26.7.0");
     run_frontend_case(froot, "fe_internal", &f, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
                       "gw_internal", 1, -1, NULL);
-    make_fragment0(&f, "gw_fragment0");
-    run_frontend_case(froot, "fe_fragment0", &f, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
-                      "gw_fragment0", 0, 0, expected_fragment0_text);
     nvmtl_air_nir_loader_reset();
 }
 

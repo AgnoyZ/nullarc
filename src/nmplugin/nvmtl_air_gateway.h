@@ -3,76 +3,91 @@
  * Copyright (c) 2026 NullMoth Systems.
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
- * nvmtl_air_gateway.h - Item 317: standalone AIR cold/warm byte-to-text
- * gateway (isolated versioned C ABI).
+ * nvmtl_air_gateway.h - Item 317/318: standalone and production-wired AIR
+ * cold/warm byte-to-text gateway (isolated versioned C ABI).
  *
  * This module is a standalone, pure-C byte-to-text boundary over the original
- * LLVM-free semantic decoder in nvmtl_air_decode.{h,c}. It has no runtime
- * caller in the driver, no device/IOKit/Vulkan/LLVM dependency, no subprocess
- * or dynamic-loader fallback, and no environment-variable or system-state
- * access. Callers hand it raw or wrapped AIR bitcode bytes, an expected stage
- * and entry name, and a cache root directory.
+ * LLVM-free semantic decoder in nvmtl_air_decode.{h,c}. It has no LLVM,
+ * Vulkan, IOKit, Metal, device, environment-variable, subprocess or dynamic
+ * loader dependency. Callers hand it raw or wrapped AIR bitcode bytes, an
+ * expected stage and entry name, and a cache root directory.
  *
  * Supported request subset (deliberately narrow, fail-closed):
  *   - container: raw LLVM bitcode or version-0 wrapper, as accepted by the
  *     existing semantic decoder; input is bounded to 64 MiB;
- *   - stage: compute (NVMTL_AIR_GATEWAY_STAGE_COMPUTE) or fragment
- *     (NVMTL_AIR_GATEWAY_STAGE_FRAGMENT). Vertex input is refused before any
- *     cache hit because the current text frontend cannot compile the emitted
- *     void-return vertex subset (Item 312);
- *   - entry name: bare identifier [A-Za-z_][A-Za-z0-9_]{0,62}; it must match
- *     the decoded function name and the AIR stage metadata;
- *   - module guard: only the lossless text subset demonstrated by Item 312 is
- *     accepted: i32/void/opaque-pointer(addrspace 0 or 1) types, exactly one
- *     defined function with a void return, no non-void return operand, and
- *     one reachable metadata graph of the demonstrated scalar/buffer compute
- *     argument descriptor shapes (buffers are `uint` with exact
- *     air.arg_type_size == 4 and air.arg_type_align_size == 4) or the
- *     demonstrated RT0-only single-render-target empty-arg fragment shape.
- *     Unsupported metadata keys/sizes/alignments/render targets, stages,
- *     widths, names and return operands fail closed with a guard reason. The
- *     text emitter is the existing nvmtl_air_decode_to_text() canonical
- *     subset printer.
+ *   - compute (NVMTL_AIR_GATEWAY_STAGE_COMPUTE): the existing Item 312 2C
+ *     guarded subset, decoded through nvmtl_air_decode_semantic() (unchanged
+ *     default decoder interface): i32/void/opaque-pointer(addrspace 0 or 1)
+ *     types, one defined void-return function, one reachable metadata graph of
+ *     demonstrated scalar/buffer compute descriptors with uint 4/4 buffers;
+ *   - vertex (NVMTL_AIR_GATEWAY_STAGE_VERTEX) and fragment
+ *     (NVMTL_AIR_GATEWAY_STAGE_FRAGMENT): only the constant VS/PS shapes proven
+ *     through the Item 316 real Mesa frontend, decoded through
+ *     nvmtl_air_decode_semantic_ex(NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR):
+ *       * one defined function returning a `<4 x float>` constant vector
+ *         (aggregate/data/zeroinitializer) from a single basic block;
+ *       * vertex: no arguments, exactly one output leaf
+ *         `{!"air.arg_type_name", !"float4", !"air.position"}`;
+ *       * fragment: either no arguments or exactly one `ptr addrspace(1)`
+ *         buffer argument with the demonstrated `air.buffer` descriptor
+ *         (location_index count 1, address_space 1, size/align 16/16,
+ *         type_name `"float4"`, safe `air.arg_name`), and exactly one RT0
+ *         output leaf `{!"air.render_target", i32 0, !"air.arg_type_name",
+ *         !"float4"}`;
+ *       * types restricted to void, i32, f32, `<4 x float>`, opaque
+ *         pointer(addrspace 0/1) and function; constants restricted to i32,
+ *         f32 and `<4 x float>` vector/zeroinitializer; all metadata records
+ *         must belong to the reachable graph.
+ *     Other stages, return types (including the old synthetic void-return
+ *     fragment), widths, vectors, constants, descriptors, render targets,
+ *     names and metadata keys fail closed with a guard reason. The text emitter
+ *     is the existing nvmtl_air_decode_to_text() canonical subset printer.
+ *
+ * Auto (source-identity) mode:
+ *   nullarc_air_gateway_bytes_to_text_auto() discovers the stage and entry from
+ *   the decoded module (or validates caller-supplied expected values) without
+ *   requiring the caller to know them in advance, which is what the production
+ *   NVMTLLibraryLoad.m extraction/lazy paths need. Its cache key is bound to
+ *   the gateway ABI/decoder identity, options, exact source length and source
+ *   SHA-256; the payload still stores and validates the concrete stage and
+ *   entry name plus the full text digest/format. A valid warm record is
+ *   returned without invoking the decoder (full cold/warm decode bypass).
  *
  * Cache behavior:
- *   - Distinct namespace: <cache_dir>/air-cache-gateway-v1/<key>.airgw.
- *     Legacy AIR text (.cll, contract a1, cache kind 3) and ISA cache entries
- *     are never read, written or removed.
- *   - Key identity (SHA-256) binds the gateway format/ABI version, decoder
- *     identity (decoder contract version + gateway decoder revision),
- *     options, stage, entry name, exact source length and SHA-256 of the
- *     source bytes. Decoder revision 2 narrows the accepted buffer metadata
- *     to the demonstrated uint 4/4 shape, so revision-1 gateway entries are
- *     unreachable and stale.
+ *   - Distinct namespace: <cache_dir>/air-cache-gateway-v2/<key>.airgw.
+ *     Legacy AIR text (.cll, contract a1, cache kind 3), the Item 317 v1
+ *     gateway namespace and ISA cache entries are never read, written or
+ *     removed.
+ *   - Key identity (SHA-256): gateway ABI version 2, decoder identity (decoder
+ *     contract version 1 + gateway decoder revision 3, 0x00010003), options,
+ *     stage, entry name (keyed mode), exact source length and source bytes
+ *     SHA-256 (and no stage/entry in auto mode; stored in the payload). The
+ *     decoder revision bump makes v1/revision-2 entries unreachable and stale
+ *     without touching them.
  *   - On-disk record reuses the established NVC1 header/checksum encoder and
  *     the same-directory atomic temp-file + rename writer, with a gateway-
- *     private payload kind (NVMTL_AIR_GATEWAY_RECORD_KIND) and a versioned
- *     payload header carrying the same identity plus text length and text
- *     SHA-256. Reads are bounded; every record is checksum- and identity-
- *     validated and its cached text is structurally checked before use.
- *   - A corrupt, truncated, oversized, foreign or stale record is rejected
- *     as a miss (reason reported in diagnostics), removed best-effort, and
- *     regenerated from the source bytes, so accidental corruption or
- *     stale/foreign swaps do not change the returned text. A valid warm
- *     record is returned without invoking the decoder.
- *   - Trusted local cache boundary: records are not authenticated against an
- *     adversarial local writer. Anyone able to write the cache root and
- *     compute a matching key identity, NVC1 checksum, text digest and
- *     canonical-looking text can change a warm result; the gateway's checks
- *     target corruption, torn/truncated/oversized files, foreign/stale
- *     records and malformed cached text, not local cache poisoning.
- *   - Cache I/O failures (missing/unwritable root or namespace, store error)
- *     degrade to a correct cold decode; they do not change the output text.
- *     Write failure cleans up its temporary file through the established
- *     atomic writer.
+ *     private payload kind (NVMTL_AIR_GATEWAY_RECORD_KIND 0x4758), payload
+ *     magic "AGW2", version 2 and the 168-byte header carrying ABI/decoder/
+ *     stage/options/source length/source SHA-256/text length/text SHA-256/
+ *     NUL-padded entry plus canonical text. Reads are bounded; every record is
+ *     checksum- and identity-validated and its cached text is structurally
+ *     checked before use.
+ *   - A corrupt, truncated, oversized, foreign or stale record is rejected as
+ *     a miss (reason reported in diagnostics), removed best-effort, and
+ *     regenerated from the source bytes. Trusted local cache boundary: records
+ *     are integrity checks, not authentication; a writer able to write the
+ *     cache root can forge a matching record.
+ *   - Cache I/O failures degrade to a correct cold decode; they do not change
+ *     the output text and rejected input never creates the namespace.
  *
- * Options: v1 accepts only NVMTL_AIR_GATEWAY_OPTIONS_V1 (0). Options are
- * part of the cache identity; any non-zero value fails closed.
+ * Options: only NVMTL_AIR_GATEWAY_OPTIONS_V1 (0) is accepted; options are part
+ * of the cache identity; non-zero values fail closed.
  *
  * ABI versioning: nullarc_air_gateway_abi_version() reports
- * NVMTL_AIR_GATEWAY_ABI_VERSION. Bump the ABI version for any incompatible
- * struct, enum or function change; bump NVMTL_AIR_GATEWAY_DECODER_REVISION
- * when guarded decoder semantics change without a decoder contract bump.
+ * NVMTL_AIR_GATEWAY_ABI_VERSION (2). Version 2 adds constant VS/PS via the
+ * Item 316 FLOAT_VECTOR decoder opt-in, the auto source-identity entry point,
+ * the entry_name result field and the isolated v2 cache namespace/identity.
+ * Result text is caller-owned and released with nullarc_air_gateway_free().
  */
 #ifndef NVMTL_AIR_GATEWAY_H
 #define NVMTL_AIR_GATEWAY_H
@@ -90,11 +105,13 @@ extern "C" {
 #define NVMTL_AIR_GATEWAY_API
 #endif
 
-#define NVMTL_AIR_GATEWAY_ABI_VERSION      1u
-#define NVMTL_AIR_GATEWAY_DECODER_REVISION 2u
-/* Composition of decoder contract version 1 with gateway decoder revision 2
- * (revision 2 narrows accepted buffer descriptors to demonstrated uint 4/4). */
+#define NVMTL_AIR_GATEWAY_ABI_VERSION      2u
+#define NVMTL_AIR_GATEWAY_DECODER_REVISION 3u
+/* Historical Item 317 identity (ABI 1, decoder revision 2). Retained only so
+ * audits and migration tests can prove v1 entries are stale/unreachable. */
 #define NVMTL_AIR_GATEWAY_DECODER_ID_V1    0x00010002u
+/* Composition of decoder contract version 1 with gateway decoder revision 3. */
+#define NVMTL_AIR_GATEWAY_DECODER_ID_V2    0x00010003u
 
 #define NVMTL_AIR_GATEWAY_MAX_INPUT_BYTES  (64u * 1024u * 1024u)
 #define NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES   4095u
@@ -107,11 +124,11 @@ extern "C" {
 #define NVMTL_AIR_GATEWAY_STAGE_FRAGMENT   3u
 
 /* Distinct versioned cache namespace and record identity. */
-#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  "air-cache-gateway-v1"
+#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  "air-cache-gateway-v2"
 #define NVMTL_AIR_GATEWAY_CACHE_EXT        ".airgw"
-#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4757u /* "GW", distinct from cache kinds 1..9 */
-#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    "AGW1"
-#define NVMTL_AIR_GATEWAY_PAYLOAD_VERSION  1u
+#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4758u /* private, not cache kinds 1..9 */
+#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    "AGW2"
+#define NVMTL_AIR_GATEWAY_PAYLOAD_VERSION  2u
 #define NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES 168u
 #define NVMTL_AIR_GATEWAY_MAX_PAYLOAD_BYTES \
     (NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES + NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES)
@@ -185,6 +202,7 @@ typedef struct {
     uint32_t decoder_id;
     uint8_t  source_sha256[32];
     uint8_t  text_sha256[32];
+    char     entry_name[NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME + 1u];
 } nvmtl_air_gateway_result_t;
 
 /* Optional structured diagnostics; zeroed on entry and filled on every call. */
@@ -227,18 +245,36 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
     nvmtl_air_gateway_result_t *result,
     nvmtl_air_gateway_diag_t *diag);
 
+/*
+ * Source-identity auto mode. When expected_entry == NULL and expected_stage
+ * == 0, the stage and entry are discovered from the guarded decoded module.
+ * When expected_entry != NULL, expected_stage must be compute/vertex/fragment
+ * and both must match the guarded module (and any cached record). On mismatch
+ * the call fails closed with ERR_GUARD and does not write a cache record.
+ * A valid warm record returns without invoking the decoder.
+ */
+NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
+    const uint8_t *air, size_t air_size,
+    uint32_t expected_stage, const char *expected_entry,
+    const char *cache_dir, uint32_t options,
+    nvmtl_air_gateway_result_t *result,
+    nvmtl_air_gateway_diag_t *diag);
+
 NVMTL_AIR_GATEWAY_API void nullarc_air_gateway_free(nvmtl_air_gateway_result_t *result);
 
 /*
- * Pure cache-key helper: lowercase 64-hex + NUL into out_hex[65]. This hashes
- * the exact request identity (ABI, decoder revision, options, stage, entry,
- * source length and source SHA-256) without validating stage/options support
- * and without performing any I/O. Used by callers/tests to locate or audit a
+ * Pure cache-key helpers: lowercase 64-hex + NUL into out_hex[65]. They hash
+ * the exact request identity without validating stage/options support and
+ * without performing any I/O. Used by callers/tests to locate or audit a
  * namespace entry. Returns OK or ERR_ARG/ERR_OVERSIZE.
  */
 NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_cache_key(
     const uint8_t *air, size_t air_size,
     uint32_t stage, const char *entry_name,
+    uint32_t options, char out_hex[65]);
+
+NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_cache_key_auto(
+    const uint8_t *air, size_t air_size,
     uint32_t options, char out_hex[65]);
 
 #ifdef __cplusplus

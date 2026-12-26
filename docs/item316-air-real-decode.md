@@ -93,13 +93,15 @@ unchanged (item303/item312 tests still pass unedited). With
   round-trip), vector literals `<float 0x..., ...>` / `<i32 ..., ...>` and `zeroinitializer`. The 2C text
   output for old fixtures is byte-identical.
 
-The extended API has no runtime caller; no production file references `nvmtl_air_decode*` except the exact
-standalone Item 317 gateway files (`src/nmplugin/nvmtl_air_gateway.{c,h}`), which are limited by the audit to
-the existing default 2C decoder interfaces and have no extended opt-in (`nvmtl_air_decode_semantic_ex` /
-`FLOAT_VECTOR` flags, types or constants are rejected in gateway files). No gate or `a1` cache record/key
-changed, and the decoder remains free of LLVM/Vulkan/RADV/dlopen/env/I/O/cache calls (audited by the test
-runner; combined allowlist negative fixtures cover unexpected callers, lookalike filenames, production
-gateway activation, extended opt-in and unneeded interfaces).
+The extended API had no runtime caller in Item 316 itself; Item 316 remains unwired as a standalone
+decoder change. Item 318 later narrows the production consumer edge to the exact gateway v2
+(`src/nmplugin/nvmtl_air_gateway.{c,h}`, which now uses `nvmtl_air_decode_semantic_ex` /
+`NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR` for proven constant VS/PS) plus the pure-C strict loader
+(`src/nmplugin/nvmtl_air_loader_strict.{c,h}`) called only by `NVMTLLibraryLoad.m` under
+`NVMTL_AIR_STRICT=1`; decoder source is unchanged. No default gate or `a1` cache record/key changed,
+and the decoder remains free of LLVM/Vulkan/RADV/dlopen/env/I/O/cache calls (audited by the test runner;
+combined allowlist negative fixtures cover unexpected callers, lookalike filenames, production direct
+gateway activation and unneeded interfaces).
 
 ## 4. Verification
 
@@ -154,6 +156,6 @@ Decoded fixtures and measured independent evidence:
 - **Compatibility:** the old `nvmtl_air_decode_semantic()` keeps its pinned 2C acceptances (including
   integer widths outside the frontend set and unquoted punctuation) because item312 pins those as old
   behavior; callers choosing the type-faithful extended path use `nvmtl_air_decode_semantic_ex()` with
-  the flag. Standalone dylib ABI/loader/cache namespace activation remain separate and unwired; the merged
-  Item 317 standalone gateway is the only other decoder consumer and uses only default 2C interfaces, with no
-  extended opt-in or production activation.
+  the flag. Standalone dylib ABI/loader/cache namespace activation remain separate from this decoder change;
+  Item 318 wires the scoped gateway v2 + strict loader path behind `NVMTL_AIR_STRICT=1` and keeps the
+  default path unchanged.
