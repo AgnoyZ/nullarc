@@ -1371,6 +1371,25 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 323: macOS CPU-only production Objective-C integration
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item323-air-objc-integration",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-item323-objc-integration"),
+            description=(
+                "Item 323: macOS CPU-only production NVMTLDevice.m Objective-C integration in strict "
+                "NVMTL_AIR_STRICT=1 mode (library load, function, compute PSO, host buffer, encoder "
+                "binding/dispatch, endEncoding, commit refusal/status/errors/callbacks, missing/OOB/"
+                "lifetime/order negatives; instrumented dlopen/dlsym/spawn boundary proves no LLVM/"
+                "air-opt/legacy translator/Vulkan/RADV fallback and no GPU submission); real Mesa "
+                "frontend when MESA_DIR is set, deterministic external-frontend test double otherwise; "
+                "strictly offline"
+            ),
+            uses_make=True,
+        ),
     ]
 
 

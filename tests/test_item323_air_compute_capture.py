@@ -283,9 +283,13 @@ def audit_sources(failures: list[str]) -> None:
     commit_submit = main_m.find("nvmtlSubmitWithEvents", commit_fn)
     if not (commit_fn >= 0 and commit_strict > commit_fn and commit_submit > commit_strict):
         failures.append("strict command buffer commit branch must run before nvmtlSubmitWithEvents")
-    commit_body = main_m[commit_strict:commit_strict + 2600]
+    commit_end = main_m.find("if (__builtin_expect(nvmtl_native_bus_objc_is_enabled", commit_strict)
+    if commit_end < 0:
+        commit_end = commit_strict + 5000
+    commit_body = main_m[commit_strict:commit_end]
     for tok in ("nvmtl_air_compute_capture_validate(_strictCapture",
                 "strict AIR offline capture validated",
+                "endEncoding is required before commit",
                 "GPU submission disabled in strict mode",
                 "nvmtlRecordEncodingError", "nvmtlFinishCallbacks"):
         if tok not in commit_body:
@@ -335,6 +339,8 @@ def audit_sources(failures: list[str]) -> None:
                 "nvmtl_air_compute_pipeline_destroy(_strictPipeline)",
                 "strict AIR mode: blit encoder is not supported",
                 "strict compute setBuffer refused",
+                "_strictEnded = YES;",
+                "operation after endEncoding is refused",
                 "strict AIR compute: dynamic threadgroup memory is not supported",
                 "strict AIR compute: texture bindings are not supported",
                 "strict AIR compute: sampler bindings are not supported"):

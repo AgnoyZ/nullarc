@@ -120,7 +120,69 @@ them and strict commit refuses submission.
   pipeline/capture/host backing. Default (non-strict) branches and legacy
   translator/LLVM/`air-opt` anchors are byte-for-byte untouched.
 
-## 4. Verification (CPU-only; evidence)
+## 4. macOS CPU-only production Objective-C integration
+
+`tests/test_item323_objc_strict_compute.m` + `tests/test_item323_objc_integration.py`
+build and execute the real `NVMTLDevice.m` umbrella production Objective-C
+methods in strict `NVMTL_AIR_STRICT=1` mode (no device `init`, no Metal GPU, no
+IOKit device, no Vulkan/RADV, no real GPU submission):
+
+- **Library loading and function:** production `-[NVMTLDevice newLibraryWithData:error:]`
+  loads a minimal metallib wrapper carrying the hand-authored 2I BUFFER_OPS
+  uint in-place read/add/write AIR fixture; malformed input fails closed; then
+  `-[NVMTLLibrary newFunctionWithName:]` produces the `NVMTLFunction` carrying
+  the NVSC v2 blob; missing entries and non-empty `constantValues:` fail closed.
+- **Compute PSO:** production `newComputePipelineStateWithFunction:error:` and
+  `newComputePipelineStateWithDescriptor:options:reflection:error:` create
+  strict-only `NVMTLComputePipelineState` objects; nil/non-NVSC/non-kernel,
+  binary archive, linked functions and indirect command buffers fail closed.
+- **Buffers, encoder, dispatch, endEncoding:** production strict host-backed
+  `newBufferWithBytes`/`newBufferWithLength`, queue/command buffer/capture
+  creation, `setComputePipelineState:`, `setBuffer:offset:atIndex:`,
+  `dispatchThreadgroups:threadsPerThreadgroup:` and `dispatchThreads:` record a
+  matching capture (bound base pointer in USER_DATA, required bytes
+  `grid.x*tg.x*4`, access read/write, PM4 packet-walk dwords, ISA digest);
+  `endEncoding` marks the encoder ended and further operation after endEncoding
+  (operations after `endEncoding`) is refused without changing the capture. Two-buffer ABI
+  (out write binding 0 / in read binding 1, 4 USER_DATA words) is covered too.
+- **Commit and callbacks:** production `commit` validates the capture, marks the
+  buffer `MTLCommandBufferStatusError`, sets an explicit error containing
+  `strict AIR offline capture validated` (or the refusal reason) and
+  `GPU submission disabled in strict mode`, invokes both `addScheduledHandler:`
+  and `addCompletedHandler:` exactly once, returns and `waitUntilCompleted`
+  promptly (bounded timing assertion), never hangs and never submits.
+- **Negative binding/lifetime/order coverage:** missing/unbound buffer,
+  out-of-bounds grid and offset against a 256-byte bound buffer, misaligned
+  offset, foreign/non-strict buffer object, non-strict/fake pipeline, missing
+  pipeline, malformed library, empty-capture commit and operations after
+  `endEncoding` all refuse with structured errors and still complete callbacks;
+  dropping local strong buffer/pipeline references before dispatch proves the
+  command buffer/capture retention keeps them alive through commit; buffer
+  contents remain unchanged (no GPU dispatch).
+- **Boundary isolation and forbidden fallback proof:** the production umbrella
+  and native loader are compiled with `-include tests/test_item323_objc_forbidden.h`
+  so every `dlopen`/`dlsym`/`posix_spawn` edge is routed through test counters;
+  `NVMTLDevice.o` and the instrumented loader object import only
+  `_item323_dlopen/_dlsym/_posix_spawn` (no direct libc loader/subprocess
+  symbols) and no LLVM/Vulkan/translator imports. At runtime only the native
+  `libnullarc_air_nir.dylib` is opened (exact filename), `posix_spawn` is never
+  called, `dlsym(RTLD_DEFAULT, "vkCreateInstance") == NULL`, no forbidden image
+  is mapped, and production logs show the strict gateway/frontend path with no
+  legacy translator/LLVM/air-opt/Vulkan fallback.
+- **External frontend boundary:** when `MESA_DIR`/`MESA_BUILD` (or
+  `ITEM323_NIR_DYLIB`) is provided the real Mesa-built
+  `libnullarc_air_nir.dylib` is used (real 72-byte ISA/18-instruction add_one
+  evidence); otherwise a clearly labelled deterministic test double
+  (`tests/item323_air_nir_frontend_stub.c`) implements only the narrow Compute
+  ABI v1 boundary (validated request shape, 4-byte `s_endpgm` ISA and the same
+  direct-ABI one/two-buffer layout) so CI without external Mesa still runs the
+  full production Objective-C path; the double is never part of the plugin or
+  release. Both modes are exercised when a real dylib is available.
+- **Not covered by this integration test:** render/mesh/blit pipelines, GPU
+  execution/output verification, and real Apple AIR input remain outside the
+  supported strict compute subset and are still fail-closed/not claimed.
+
+## 5. Verification (CPU-only; evidence)
 
 Run (all offline, `nice -n 15`, CI `--jobs 1`):
 
@@ -138,6 +200,11 @@ MESA_DIR=<external Mesa checkout> MESA_BUILD=<external Mesa build> \
 
 # Objective-C syntax check (no bundle written):
 nice -n 15 make -j1 check-nmplugin-compile VULKAN_HEADERS=<Vulkan-Headers include>
+
+# macOS CPU-only production Objective-C integration (real Mesa when available,
+# otherwise clearly labelled external-frontend test double):
+MESA_DIR=<external Mesa checkout> nice -n 15 python3 -B tests/test_item323_objc_integration.py
+nice -n 15 python3 -B tests/test_item323_objc_integration.py
 ```
 
 The runner always builds the ASan/UBSan C harness with forbidden-call probes,
@@ -182,10 +249,31 @@ Measured on this host (Release and debug Mesa `build` / `build-dbg`, CPU-only):
   --json`: **OVERALL PASS**, 101/101 suites PASS, 0 FAIL/TIMEOUT/SKIPPED
   (duration 965.551 s, generated `2026-12-26T20:22:02Z`), including
   `item323-air-compute-capture` PASS (12.247 s).
+- macOS CPU-only production Objective-C integration
+  (`tests/test_item323_objc_integration.py`, `make -j1
+  test-item323-objc-integration`): **PASS** 14076 checks per mode, executing
+  the real `NVMTLDevice.m` Objective-C methods with only hardware/external
+  boundary isolation:
+  - `mode=real` (real Mesa-built `libnullarc_air_nir.dylib`):
+    `EVIDENCE_OBJC valid mode=real isa_bytes=72 fnv1a=09fe5c1dc4855809
+    pm4_dwords=74 user_sgprs=2 binding=0 access=3 flags=3 tg=64x1x1
+    required=256`;
+  - `mode=double` (clearly labelled deterministic external-frontend Compute
+    ABI test double): `EVIDENCE_OBJC valid mode=double isa_bytes=4
+    fnv1a=4b3cc77f9c2f79a8 pm4_dwords=74 user_sgprs=2 binding=0 access=3
+    flags=3 tg=64x1x1 required=256`;
+  - production object link audit: `nm -u` `NVMTLDevice.m` object 760 symbols,
+    instrumented native loader 39 symbols, only `_item323_dlopen/_dlsym/
+    _posix_spawn` instrumentation imports (no direct `_dlopen/_dlsym/
+    _posix_spawn` and no LLVM/Vulkan/translator symbols); binary `otool -L`
+    lists only system frameworks/libs; runtime checks assert only the exact
+    native frontend filename is dlopen'ed, `posix_spawn` is never called,
+    `vkCreateInstance` is absent, no forbidden image is mapped, and logs show
+    strict gateway decode plus strict encoder refusals (no legacy fallback).
 - `nice -n 15 make -j1 check-nmplugin-compile VULKAN_HEADERS=...`: **OK**
   (syntax only, `NVMTLDriver.new` not written, no codesign/deployment).
 
-## 5. Remaining gaps / limitations (not claimed)
+## 6. Remaining gaps / limitations (not claimed)
 
 - **Hand-authored bitcode vs Apple AIR:** `xcrun metal` / the Apple Metal
   compiler is absent on this host; no installation was attempted and no genuine
@@ -202,14 +290,16 @@ Measured on this host (Release and debug Mesa `build` / `build-dbg`, CPU-only):
   shader output verification, deployment or live hardware acceptance is
   claimed. The independent evaluator is a test-side semantic reference, not a
   GPU run.
-- **Strict runtime boundary:** Objective-C production wiring is source-audited
-  and syntax-checked in this CPU harness; it is not executed here because the
-  plugin requires macOS Objective-C/Metal/IOKit runtime state. The pure-C
-  gateway/strict compile/capture and native dispatch preparation are executed
-  under ASan/UBSan. Only the proven single-block uint buffer read/add/write
-  compute subset plus existing strict compute scalar/buffer shapes are handled;
-  textures, samplers, indirect dispatch, LDS, scratch, arg-table ABI, ICB/blit,
-  other threadgroups and other stages fail closed.
+- **Strict runtime boundary:** the supported strict compute production
+  Objective-C methods are executed CPU-only by the macOS integration test above
+  (library load, function, PSO, buffer, encoder binding/dispatch, endEncoding,
+  callbacks and commit); render/mesh/blit pipelines and any real Metal runtime
+  device path are not executed. The pure-C gateway/strict compile/capture and
+  native dispatch preparation are also executed under ASan/UBSan. Only the
+  proven single-block uint buffer read/add/write compute subset plus existing
+  strict compute scalar/buffer shapes are handled; textures, samplers, indirect
+  dispatch, LDS, scratch, arg-table ABI, ICB/blit, other threadgroups and other
+  stages fail closed.
 - **Cache trust boundary:** the isolated `air-cache-gateway-v3` cache uses the
   existing NVC1 integrity/identity checks and atomic writes; it is a trusted
   local cache, not an authenticated anti-tamper store.

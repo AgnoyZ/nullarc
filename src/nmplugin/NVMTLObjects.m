@@ -7378,6 +7378,7 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
 static int nvmtl_zprobe_on(void);
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)ps {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         NVMTLComputePipelineState *sps = (NVMTLComputePipelineState *)ps;
         if (!ps || ![ps isKindOfClass:[NVMTLComputePipelineState class]] ||
             !sps->_strictOnly || !sps->_strictPipeline) {
@@ -7405,6 +7406,7 @@ static int nvmtl_zprobe_on(void);
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (!b) {
             (void)nvmtl_air_compute_capture_unbind_buffer(_cb->_strictCapture, (uint32_t)i);
             return;
@@ -7477,6 +7479,7 @@ static int nvmtl_zprobe_on(void);
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (as) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: acceleration structures are not supported by the guarded subset");
         return;
     }
@@ -7497,6 +7500,7 @@ static int nvmtl_zprobe_on(void);
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (!bytes || !len) {
             (void)nvmtl_air_compute_capture_unset_bytes(_cb->_strictCapture, (uint32_t)i);
             return;
@@ -7614,6 +7618,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (t) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: texture bindings are not supported by the guarded subset");
         return;
     }
@@ -7672,6 +7677,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (!_ps || !_ps->_strictOnly || !_ps->_strictPipeline) {
             nvmtl_strict_enc_fail(_cb, @"strict compute dispatch refused: no strict NVSC compute pipeline set");
             return;
@@ -7718,6 +7724,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (!_ps || !_ps->_strictOnly || !_ps->_strictPipeline) {
             nvmtl_strict_enc_fail(_cb, @"strict compute dispatchThreads refused: no strict NVSC compute pipeline set");
             return;
@@ -7766,6 +7773,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         nvmtl_strict_enc_fail(_cb, @"strict AIR compute: setBufferOffset is not supported; call setBuffer:offset:atIndex:");
         return;
     }
@@ -7777,6 +7785,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (len) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: dynamic threadgroup memory is not supported");
         return;
     }
@@ -7797,6 +7806,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         nvmtl_strict_enc_fail(_cb, @"strict AIR compute: indirect command buffers are not supported");
         return;
     }
@@ -7816,6 +7826,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (ss) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: sampler bindings are not supported by the guarded subset");
         return;
     }
@@ -7836,6 +7847,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         if (ss) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: sampler bindings are not supported by the guarded subset");
         return;
     }
@@ -7856,6 +7868,7 @@ static void nvmtl_zprobe_drain(void) {
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off
                          threadsPerThreadgroup:(MTLSize)tg {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
         nvmtl_strict_enc_fail(_cb, @"strict AIR compute: indirect dispatch is not supported");
         return;
     }
@@ -7954,6 +7967,8 @@ static void nvmtl_zprobe_drain(void) {
 - (void)insertDebugSignpost:(NSString *)sp {}
 - (void)endEncoding {
     if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) return;
+        _strictEnded = YES;
         _cb->_nEnd++;
         _bufAt = nil; _samplers = nil; _tgLen = nil; _e78Key = nil;
         return;
@@ -9544,18 +9559,33 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
         verr[0] = 0;
         const int vrc = nvmtl_air_compute_capture_validate(_strictCapture, verr, sizeof verr);
         const uint32_t nd = nvmtl_air_compute_capture_dispatch_count(_strictCapture);
-        NSString *msg = (vrc == NVMTL_AIR_COMPUTE_OK)
-            ? [NSString stringWithFormat:@"strict AIR offline capture validated (%u dispatch(es): ABI/ISA/bindings/lifetime/bounds OK); GPU submission disabled in strict mode", nd]
-            : [NSString stringWithFormat:@"strict AIR offline capture refused (%s): %s; GPU submission disabled in strict mode",
-               nvmtl_air_compute_status_str(vrc), verr[0] ? verr : "invalid capture"];
+        NSString *msg;
+        if (_nEnc > _nEnd) {
+            msg = @"strict AIR offline capture refused (compute encoder still open): endEncoding is required before commit; GPU submission disabled in strict mode";
+        } else if (vrc == NVMTL_AIR_COMPUTE_OK) {
+            msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u dispatch(es): ABI/ISA/bindings/lifetime/bounds OK); GPU submission disabled in strict mode", nd];
+        } else {
+            msg = [NSString stringWithFormat:@"strict AIR offline capture refused (%s): %s; GPU submission disabled in strict mode",
+                   nvmtl_air_compute_status_str(vrc), verr[0] ? verr : "invalid capture"];
+        }
         NSError *serr = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                             code:MTLCommandBufferErrorInternal
                                         userInfo:@{ NSLocalizedDescriptionKey: msg }];
+        /* Honor scheduled-handler contracts before the terminal error state. */
+        [self nvmtlMarkScheduled];
         [self nvmtlRecordEncodingError:serr];
         (void)nvmtl_cb_finalize(&_fault, NVMTL_CB_OUTCOME_ERROR);
         _committed = YES;
         [_completionCondition lock];
-        if (!_cbError) _cbError = serr;
+        if (!_cbError) {
+            _cbError = serr;
+        } else if (![_cbError.localizedDescription containsString:@"GPU submission disabled in strict mode"]) {
+            NSString *combined = [NSString stringWithFormat:@"%@; %@",
+                                  _cbError.localizedDescription ?: @"strict AIR capture error", msg];
+            _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                           code:MTLCommandBufferErrorInternal
+                                       userInfo:@{ NSLocalizedDescriptionKey: combined }];
+        }
         _cbstatus = MTLCommandBufferStatusError;
         _executionDone = YES;
         [_completionCondition broadcast];
