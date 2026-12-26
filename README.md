@@ -159,84 +159,89 @@ Before any live change, prepare a rollback path and confirm compatibility:
 
 - **Supported host:** Radeon 780M (`gfx1103`; `0x1002:0x1900` verified, `0x1002:0x15bf` architecture-matched), macOS Tahoe 26 (`x86_64`), booting via OpenCore with `Lilu.kext` and `VirtualSMC.kext`.
 - **Backups:** keep a bootable USB copy of your working EFI, plus timestamped copies of `/Library/Extensions` and `/Library/KernelCollections/AuxiliaryKernelExtensions.kc`.
-- **Optional EFI mount:** mount OpenCore EFI (for example `sudo diskutil mount disk0s1`) only when using `setup --efi`.
+- **Optional EFI mount:** mount your OpenCore EFI at an explicit mount path (for example `/Volumes/EFI`) only when using `setup --efi` or `oc-patch`.
 - **Recovery warning:** `setup --apply` is transactional and snapshots a durable backup (default `/private/var/db/nullarc-ctl/setup-backups/setup-<timestamp>-<pid>/`) before its first live change. Older failed installs without durable backups (for example a historic `--aux-path` partial failure or a deleted driver with no backup) **cannot** be rolled back automatically; do not blindly retry `setup` or assume a reboot repairs a half-applied state.
 
 ### 2. Download & Verify (`v0.14.0`)
 
-Download the latest release (`v0.14.0`) and every file listed in `SHA256SUMS.txt`, verify all of them, extract, and enter the archive root:
+Download into a fresh private directory, verify every file listed in `SHA256SUMS.txt`, extract, and enter the archive root. **If any command fails, stop** — the `&&` chain aborts before extraction; do not continue to the setup steps.
 
 ```sh
-mkdir -p ~/nullarc && cd ~/nullarc
-release=https://github.com/AgnoyZ/nullarc/releases/download/v0.14.0
-for f in nullarc-v0.14.0-macos26-x86_64.tar.gz MANIFEST.txt RELEASE_NOTES.md SHA256SUMS.txt; do
-  curl -fsSLO "$release/$f"
-done
-shasum -a 256 -c SHA256SUMS.txt
-tar -xzf nullarc-v0.14.0-macos26-x86_64.tar.gz
+work=$(mktemp -d) && cd "$work" &&
+base=https://github.com/AgnoyZ/nullarc/releases/download/v0.14.0 &&
+curl -fsSLO "$base/SHA256SUMS.txt" &&
+curl -fsSLO "$base/nullarc-v0.14.0-macos26-x86_64.tar.gz" &&
+curl -fsSLO "$base/MANIFEST.txt" &&
+curl -fsSLO "$base/RELEASE_NOTES.md" &&
+shasum -a 256 -c SHA256SUMS.txt &&
+tar -xzf nullarc-v0.14.0-macos26-x86_64.tar.gz &&
 cd nullarc-v0.14.0-macos26-x86_64
 ```
 
-`SHA256SUMS.txt` lists the tarball, `MANIFEST.txt`, and `RELEASE_NOTES.md`; downloading all three before `shasum -a 256 -c SHA256SUMS.txt` verifies every official artifact and fails closed on a missing or corrupt file (update the version tag and filename for later releases). The archive root contains `./nullarc-ctl`, `./install.sh`, `tools/nullarc_ctl/` (including `transaction.py`), and the retained `v0.13.0` payload directories; `install/install.sh` and `install/uninstall.sh` are retained legacy files.
-
-Prefer an auditable one-shot bootstrap? **[scripts/install.sh](scripts/install.sh)** downloads the latest release, verifies every `SHA256SUMS.txt` entry strictly, extracts it, and launches only read-only `preflight` + `setup --dry-run` (never `--apply`):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/AgnoyZ/nullarc/main/scripts/install.sh -o nullarc-install.sh
-less nullarc-install.sh          # inspect before running
-bash nullarc-install.sh          # download + verify + extract + read-only dry-run
-bash nullarc-install.sh --menu   # ...or launch the interactive menu
-```
+`SHA256SUMS.txt` covers the tarball, `MANIFEST.txt`, and `RELEASE_NOTES.md`; all three are downloaded before verification, and `&&` prevents extraction after any download or checksum failure (update the version tag and filename for later releases). The archive root contains `./nullarc-ctl`, `./install.sh`, `tools/nullarc_ctl/` (including `transaction.py`), and the retained `v0.13.0` payload directories; `install/install.sh` and `install/uninstall.sh` are retained legacy files. The repository's auditable [scripts/install.sh](scripts/install.sh) is an optional alternative for downloading, verifying, and extracting the release and running `preflight` + `setup --dry-run`; inspect it in the repository before use.
 
 ### 3. Review Dry-Run, Then Apply Explicitly
 
-In the extracted archive directory, root `./install.sh` is a thin wrapper for `./nullarc-ctl setup "$@"`. Both default strictly to **`--dry-run`** (zero disk writes); only explicit `--apply` mutates the system. Review the planned changes and rollback command first:
+In the extracted archive directory, root `./install.sh` is a thin wrapper for `./nullarc-ctl setup "$@"`; both default to **`--dry-run`** and only change the system when you pass `--apply`. Choose **one** path — normal setup or EFI+setup (`--efi /Volumes/EFI`) — and do not run both.
+
+**Normal path (no EFI patch in this pass).** Preview the plan:
 
 ```sh
 sudo ./install.sh                        # default --dry-run; equivalent: sudo ./nullarc-ctl setup --dry-run
-# After reviewing the plan:
+```
+
+Review the planned changes and rollback/recovery command. Only if you approve the plan, apply explicitly:
+
+```sh
 sudo ./install.sh --apply                # explicit apply; equivalent: sudo ./nullarc-ctl setup --apply
 ```
 
-Optional: patch OpenCore EFI and reseal `boot_args_sha256` in the same setup transaction (recommended instead of running `oc-patch` afterwards):
+**EFI path (mutually exclusive alternative).** With OpenCore EFI mounted at an explicit path, preview the combined setup + EFI plan:
 
 ```sh
-sudo ./install.sh --efi /Volumes/EFI            # dry-run with EFI plan
-# After reviewing both plans:
-sudo ./install.sh --efi /Volumes/EFI --apply
+sudo ./install.sh --efi /Volumes/EFI     # default --dry-run with EFI plan; equivalent: sudo ./nullarc-ctl setup --efi /Volumes/EFI --dry-run
 ```
 
-- Pass setup flags directly to `./install.sh` (`--efi`, `--backup-dir`, `--apply`); do not pass the `setup` subcommand to the wrapper, and do not also run `./nullarc-ctl setup` or `oc-patch` for the same pass — the wrapper already invokes `setup`, and `setup --efi` already runs `oc-patch` + reseal. Avoid double application.
+Review both the system and EFI plans. Only if you approve them, apply explicitly:
+
+```sh
+sudo ./install.sh --efi /Volumes/EFI --apply   # explicit apply; equivalent: sudo ./nullarc-ctl setup --efi /Volumes/EFI --apply
+```
+
+- Pass setup flags directly to `./install.sh` (`--efi`, `--backup-dir`, `--apply`); do not pass the `setup` subcommand to the wrapper. Do not also run `./nullarc-ctl setup` or `oc-patch` for the same pass: the wrapper already invokes `setup`, and `setup --efi` already runs `oc-patch` + reseal. Avoid double application.
 - **CLI vs legacy:** `./nullarc-ctl` is the full CLI (`preflight`, `setup`, `oc-patch`, `doctor`, `menu`, `rollback`, …). The archive's `install/install.sh` (`--windowserver`, `--check`) is retained byte-identical from `v0.13.0` for compatibility only; it is not the transactional path and must not be used for new installs. From a repository checkout, use `tools/nullarc-ctl` (`tools/nullarc-ctl.sh` is the legacy compatibility shim).
-- **Older releases:** `v0.13.0` archives do not bundle the CLI; from a repository checkout run `sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --dry-run`, then `sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --apply` only after reviewing the plan, with the same prerequisites and recovery warning.
-- **Transactional behavior:** `setup --apply` preflights compatibility, integrity, signatures, trust images, required bundles, complete `kmutil` argv (`-A`/`--auxiliary-path`, never `--aux-path`) and optional `--efi` / `--consolidate-daemons` before the first live change. It stages/lints/signs/verifies `NMTrustList.kext` and builds+inspects a candidate AuxKC in staging before atomic publication; backups and manifest JSON/TSV are fsynced fail-closed; existing same-type replacements use `renamex_np(RENAME_SWAP)`, the live driver is never overwritten or signed in place, and `nvrm610.conf` keeps its inode. Failures before the first live change abort cleanly; later failures trigger automatic verified reverse rollback when possible. Interrupted earlier setups are verified and rolled back on the next `--apply`; `--dry-run` is read-only and fails closed with the recovery command.
+- **Older releases:** `v0.13.0` archives do not bundle the CLI; from a repository checkout run `sudo tools/nullarc-ctl setup --release-dir /path/to/nullarc-v0.13.0-macos26-x86_64 --dry-run`, review the plan, then run the same command with `--apply` only if approved, under the same prerequisites and recovery warning.
+- **Transactional behavior:** `setup --apply` preflights compatibility, integrity, signatures, trust images, required bundles, complete `kmutil` argv (`-A`/`--auxiliary-path`, never `--aux-path`) and optional `--efi` / `--consolidate-daemons` before the first live change. It stages/lints/signs/verifies `NMTrustList.kext` and builds+inspects a candidate AuxKC in staging before atomic publication; backups and manifest JSON/TSV are fsynced fail-closed; existing same-type replacements use `renamex_np(RENAME_SWAP)`, the live driver is never overwritten or signed in place, and `nvrm610.conf` keeps its inode. Failures before the first live change abort cleanly; later failures trigger automatic verified reverse rollback when possible. Interrupted earlier setups are verified and rolled back on the next `--apply`; a dry-run previews and fails closed with the recovery command.
 - **Rollback & recovery limit:** `setup` prints the exact recovery command with the **actual backup directory** it created (default `/private/var/db/nullarc-ctl/setup-backups/setup-<timestamp>-<pid>/`, containing `manifest.json`, `manifest.tsv`, verified `files/`, and staging artifacts). Use that exact printed path:
 
 ```sh
 sudo ./nullarc-ctl rollback --backup-dir "<actual-backup-dir-printed-by-setup>" --apply
 ```
 
-  If automatic rollback fails, preserve the backup directory, `manifest.json`, `rollback-failed.json`, and active marker as evidence and run the printed command (do not delete evidence or start another transaction). For older partial installs without durable backups, automatic rollback is impossible: inspect read-only with `./nullarc-ctl preflight` and `./nullarc-ctl doctor`, restore from a known-good release, Time Machine, or bootable EFI backup, or reinstall cleanly after `setup --dry-run`; reboot only after a verified successful `--apply`.
+  If automatic rollback fails, preserve the backup directory, `manifest.json`, `rollback-failed.json`, and active marker as evidence and run the printed command (do not delete evidence or start another transaction). For older partial installs without durable backups, automatic rollback is impossible: inspect with `./nullarc-ctl preflight` and `./nullarc-ctl doctor`, restore from a known-good release, Time Machine, or bootable EFI backup, or reinstall cleanly after reviewing `setup --dry-run`; reboot only after a verified successful `--apply`.
 
 ### 4. Reboot & Verify
 
-Reboot only after a verified successful `--apply`, then run the read-only post-checks from the extracted release directory:
+After a verified successful `--apply`, reboot manually when ready, then return to the extracted release directory (the path printed by `mktemp -d`, then `nullarc-v0.14.0-macos26-x86_64`) and run the post-checks:
 
 ```sh
-sudo reboot
-# after reboot, back in ~/nullarc/nullarc-v0.14.0-macos26-x86_64:
 ./nullarc-ctl doctor          # HEALTHY: PASS=… WARN=0 FAIL=0
 ./nullarc-ctl menu            # or the interactive onboarding menu
-./nullarc-ctl ota-check       # optional read-only OTA readiness audit
+./nullarc-ctl ota-check       # optional OTA readiness audit
 ```
 
 ### 5. Optional: Patch OpenCore EFI Separately (`oc-patch`)
 
-If you did not use `setup --efi`, patch the mounted EFI from the extracted release directory (dry-run first, then apply after review):
+Use this only if you did **not** use `setup --efi`; otherwise skip it (do not patch twice). From the extracted release directory, preview first:
 
 ```sh
 sudo ./nullarc-ctl preflight --efi /Volumes/EFI
 sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --dry-run
+```
+
+Review the diff and printed rollback command. Only after review, apply explicitly:
+
+```sh
 sudo ./nullarc-ctl oc-patch --efi /Volumes/EFI --release-dir . --apply
 ```
 
