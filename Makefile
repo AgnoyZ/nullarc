@@ -4444,3 +4444,18 @@ test-item323-objc-integration:
 	@echo "test-item323-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, function, compute PSO, buffer, encoder binding/dispatch, endEncoding, commit refusal/status/errors/callbacks, binding/lifetime/order negatives, no LLVM/air-opt/translator/Vulkan/RADV fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
 
 check-wave18c: test-item323-objc-integration
+
+# ---- Item 325: strict native Metal AIR constant VS/PS render pipeline + offline capture ----
+.PHONY: test-item325-air-render-capture
+test-item325-air-render-capture:
+	python3 -B tests/test_item325_air_render_capture.py
+	@echo "test-item325-air-render-capture: OK (strict NVSC v2 graphics metadata, pure-C constant VS/PS render pipeline/stage-interface/bindings/lifetime/bounds/order validation with G1 native render package preparation and CP packet-walk gate, Objective-C strict render wiring/order audit, Mesa release/debug parity when MESA_DIR/MESA_BUILD set; strictly offline, pipeline preparation only, no GPU submission)"
+
+check-wave18c: test-item325-air-render-capture
+
+.PHONY: test-item325-objc-integration
+test-item325-objc-integration:
+	python3 -B tests/test_item325_objc_integration.py
+	@echo "test-item325-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, VS/PS functions, render PSO, strict host texture, render encoder/bindings/draw/endEncoding, commit refusal/status/errors/callbacks, invalid pass/binding/lifetime/order negatives, no LLVM/air-opt/translator/Vulkan/RADV fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
+
+check-wave18c: test-item325-objc-integration

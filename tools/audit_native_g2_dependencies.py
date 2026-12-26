@@ -75,6 +75,10 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     # over the existing pure-C native dispatch preparation interfaces.
     ("src/nmplugin/nvmtl_air_compute_capture.c", True),
     ("src/nmplugin/nvmtl_air_compute_capture.h", True),
+    # Item 325 strict native NVSC constant VS/PS render pipeline validation +
+    # offline pre-submission capture through the pure-C G1 render package gate.
+    ("src/nmplugin/nvmtl_air_render_capture.c", True),
+    ("src/nmplugin/nvmtl_air_render_capture.h", True),
     ("src/nmplugin/nvmtl_air_nvsc.h", True),
     # Item 309 stage 3B pure-C producer adapter: consumes captured runtime/AIR
     # producer structs only; no Vulkan/LLVM/translator/IOKit/loader calls.

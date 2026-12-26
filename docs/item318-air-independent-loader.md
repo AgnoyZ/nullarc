@@ -21,6 +21,13 @@
 > compute pipeline/capture path. The Item 318 production loader wiring, strict
 > guards and default compatibility path described below are unchanged; details
 > live in `docs/item323-air-compute-capture.md`.
+>
+> **Item 325 history:** the strict compile adapter also validates and
+> serializes the guarded constant VS/PS graphics metadata into NVSC v2
+> (graphics field region) and feeds the Item 325 strict render
+> pipeline/capture and Objective-C render PSO/texture/encoder wiring. The
+> Item 318 loader/gateway wiring described below is unchanged; details live
+> in `docs/item325-air-render-capture.md`.
 
 
 `src/nmplugin/NVMTLLibraryLoad.m` keeps the default path byte-for-byte when `NVMTL_AIR_STRICT` is
