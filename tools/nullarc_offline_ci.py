@@ -449,6 +449,17 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="offline-test-build-safety",
+            group="stage3-air-nir",
+            extra_groups=("compute",),
+            command=(py, "-B", "tests/test_offline_test_build.py"),
+            description=(
+                "Item 311: safe atomic publication, per-target locking, complete dependency rebuilds "
+                "and preserved flags for shared offline C test binaries (loader/native backend)"
+            ),
+            uses_make=False,
+        ),
+        SuiteSpec(
             name="wave16-nm1-air-nir-phase18",
             group="stage3-air-nir",
             extra_groups=("compute",),
