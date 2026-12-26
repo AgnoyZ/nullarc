@@ -135,11 +135,19 @@ Isolated fresh-process checks separated the failure modes:
 - In a fresh process with no prewarm, default/EnableHW sessions select Apple software encoders
   and `RequireHardware` or an explicit NullArc `EncoderID` returns `-12908`;
   LTRC+RequireHardware returns `-12902` before selection. The first VideoToolbox call can map
-  NVMTLDriver inside `VTCompressionSessionCreate`; the former `insideCompressionSessionCreate()`
-  guard made `NVEncVT_Register` return `-12908` without registering, and `NVMTLDriver`'s one-shot
+  NVMTLDriver inside `VTCompressionSessionCreate`; the `insideCompressionSessionCreate()` guard
+  made `NVEncVT_Register` return `-12908` without registering, and `NVMTLDriver`'s one-shot
   `NMXVT_Register` never retried, so later UU sessions had no VCN encoder. Passing
-  `PHXVCNT_LATE=1` (the existing opt-in) makes registration survive and the next session select
-  the VCN encoder while the first in-create attempt still fails; this was the basis for the fix.
+  `PHXVCNT_LATE=1` (the existing opt-in) made registration survive and the next session select
+  the VCN encoder while the first in-create attempt still failed.
+- Original guard rationale (upstream `nullmoth/nvidia-macos-driver` `vendor/nvenc/vt/nvencvt.c`,
+  T7.06): VideoToolbox enumerates Metal devices while creating a session, loading the driver
+  plugin inside the first `VTCompressionSessionCreate`. That first session already selected
+  Apple's encoder; registering our encoders for the next session can mix Apple's parameter sets
+  from a first parameter-set session with our slices from a second frame-encoding session
+  (ffmpeg's two-session pattern produced undecodable files). The guard therefore protects generic
+  processes from an Apple -> VCN encoder switch. Simply removing it was rejected after this
+  review; the fix below restores the guard and scopes only the exact UU host processes.
 
 Static bundle control and signing note: `fs_usage` shows VideoToolbox traverses
 `/Library/Video/Plug-Ins/PhxVcnVideoDecoder.bundle` (a symlink into PhxGPU), reads its
@@ -156,15 +164,36 @@ static plug-in support would require an Apple-supported signed mechanism.
 
 Fix and regression:
 
-- `src/nmplugin/phxvcnvt_encoder.mm`: removed the `insideCompressionSessionCreate()` early return
-  in `NVEncVT_Register`; registration during `VTCompressionSessionCreate` now proceeds and is
-  visible to subsequent sessions (the first session that triggered driver mapping may still fall
-  back once).
-- `tests/test_phx_vcn_vt_late_register.cpp` + `tests/late_register_hook.cpp`: isolated regression
-  calls `NVEncVT_Register` from a synthetic stack frame whose symbol contains
-  `VTCompressionSessionCreate`. Before the fix it fails with `late_register_rc=-12908,
-  is_registered=0`; after the fix `late_register_rc=0, is_registered=1` and both encoder IDs are
-  present in `VTCopyVideoEncoderList`, with zero factory/live-object calls and no forced transport.
+- `src/nmplugin/phxvcnvt_encoder.mm`: restored `insideCompressionSessionCreate()` and added an
+  exact bounded allowlist containing only `UURemoteServer` and `VTEncoderXPCService` (no
+  wildcards, `all`, or `1`). Those two host processes may register late; every generic process
+  keeps the upstream `-12908` refusal so the first/next-session encoder switch cannot happen.
+- `tests/test_phx_vcn_vt_enc_session.mm` production-late modes +
+  `tests/test_vcn_vt_late_registration.py` (removed the earlier synthetic same-name-stack hook
+  test): each independent child process loads `libphxvcnvt.dylib`, injects the CPU mock transport,
+  and uses real `VTCompressionSessionCreate` calls. A probe `VTVideoEncoder` registered through
+  `VTRegisterVideoEncoderWithInfo` is requested by explicit `EncoderID`; VideoToolbox invokes its
+  factory inside the real create call, which runs the production one-shot `NMXVT_Register(1500)`
+  from that real call chain (no synthetic function name). Subprocesses run with 45-second
+  timeouts in the Python driver:
+  - Allowed processes `UURemoteServer` and `VTEncoderXPCService`: late registration succeeds
+    (`actual_register_calls=1`), then first/subsequent automatic (nil spec), explicit `EncoderID`,
+    EnableHardware, and RequireHardware sessions select `org.nullarc.phxvcnvt.encoder.avc|hevc`
+    at 1728x1080 and 1920x1080, encode through the CPU mock transport, and pass the existing
+    multi-frame/P010/sync/error matrices. LTRC+RequireHardware still returns `-12902` before
+    selection and the normal fallback then selects VCN and encodes. Duplicate `NMXVT_Register`
+    calls, 8-thread concurrent registration, 4-thread concurrent in-create registration, and
+    transport-removal fallback (factory declines, Apple encoder selected, mock untouched) all
+    complete with `PhxVcnVtLiveEncoderObjects()==0` and no unexpected factory calls.
+  - Generic processes `ffmpeg`, `all`, `1`, `*`: late one-shot registration is refused
+    (`is_registered=0`, no factory/mock calls); repeated default sessions keep Apple's encoder,
+    RequireHW/explicit NullArc fail `-12908`, and LTRC returns `-12902` with an unchanged Apple
+    fallback.
+- Evidence boundary: the offline harness deliberately does not load the live `NVMTLDriver`/
+  Metal device or run live GPU work; it reproduces the production one-shot registration entry on
+  the real VideoToolbox create call chain with a probe encoder factory and CPU mock transport.
+  Actual `UURemoteServer` first-session ordering after the next staged deployment still needs the
+  owner-approved live acceptance run.
 - Live re-acceptance still requires deploying rebuilt byte-identical `libphxvcnvt.dylib`,
   `libnmxvt.dylib`, and `libnvencvt.dylib` copies through the standard staged trust/AuxKC path
   and running a fresh active UU session; the static bundle path did not register on the

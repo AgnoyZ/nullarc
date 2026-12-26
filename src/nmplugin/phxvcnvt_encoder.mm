@@ -7,9 +7,11 @@
 //
 //  Registration, vtable packing, and keyframe sync-flag semantics follow
 //  nullmoth/nvidia-macos-driver vendor/nvenc/vt/nvencvt.c (MIT, Copyright (c) 2026 mickys).
-//  Unlike upstream nvencvt.c, late registration during VTCompressionSessionCreate is allowed:
-//  NVMTLDriver can map while the first VideoToolbox call is in flight, and its one-shot
-//  NMXVT_Register must persist the encoder registration for subsequent session selection.
+//  Late registration during VTCompressionSessionCreate follows upstream nvencvt.c's guard by
+//  default: a process whose first session already selected Apple's encoder must not switch to a
+//  different encoder for a later session (ffmpeg's parameter-set/frame two-session pattern).
+//  Only the exact host encoder processes below are allowed to register late, because NVMTLDriver
+//  maps during their first VideoToolbox call and there is no earlier injection point.
 //
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -18,6 +20,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -939,6 +942,30 @@ OSStatus createEncoderInstance(FourCharCode codec, CFAllocatorRef alloc, VTVideo
     return noErr;
 }
 
+bool insideCompressionSessionCreate() {
+    void *bt[48];
+    const int n = backtrace(bt, 48);
+    for (int i = 0; i < n; ++i) {
+        Dl_info di{};
+        if (dladdr(bt[i], &di) && di.dli_sname &&
+            strstr(di.dli_sname, "VTCompressionSessionCreate") != nullptr)
+            return true;
+    }
+    return false;
+}
+
+// Exact bounded process names only; never match wildcards/"all"/"1".
+bool late_encoder_registration_allowed(const char *proc) {
+    if (!proc || !proc[0])
+        return false;
+    static const char *const kLateHostProcesses[] = {"UURemoteServer", "VTEncoderXPCService"};
+    for (const char *name : kLateHostProcesses) {
+        if (strcmp(proc, name) == 0)
+            return true;
+    }
+    return false;
+}
+
 typedef OSStatus (*RegisterEncFn)(FourCharCode, CFDictionaryRef, void *);
 
 OSStatus registerOneEncoder(RegisterEncFn regFn, FourCharCode codec, CFStringRef implId,
@@ -1042,10 +1069,14 @@ int NVEncVT_Register(int rating) {
     if (proc && strcmp(proc, "VTDecoderXPCService") == 0)
         return 0;
 
-    // Allow registration while VTCompressionSessionCreate is on the stack. NVMTLDriver may map
-    // during the first VideoToolbox call (its +load / initWithAcceleratorPort path runs under
-    // VTCompressionSessionCreate); registering here returns success and becomes visible to later
-    // session creation instead of leaving the one-shot NMXVT_Register with no encoders registered.
+    // Preserve upstream nvencvt.c's late-registration guard for generic processes: VideoToolbox
+    // enumerates Metal while creating a session, which can load NVMTLDriver (and run its one-shot
+    // NMXVT_Register) after the first session already selected Apple's encoder. Switching a later
+    // session to our encoder then mixes Apple parameter sets with our slices (T7.06). The exact
+    // UU host processes are the only late-registration exception, because they need the one-shot
+    // registration for subsequent real sessions and expose no earlier injection point.
+    if (insideCompressionSessionCreate() && !late_encoder_registration_allowed(proc))
+        return kVTCouldNotFindVideoEncoderErr;
 
     auto regFn =
         reinterpret_cast<RegisterEncFn>(dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo"));

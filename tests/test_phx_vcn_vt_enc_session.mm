@@ -20,9 +20,12 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "amd/phx_vcn_enc_msg.h"
@@ -33,6 +36,10 @@ namespace {
 
 using namespace phx_vcn;
 using namespace phx_vcn_enc;
+
+extern "C" OSStatus VTRegisterVideoEncoderWithInfo(FourCharCode codecType,
+                                                    CFDictionaryRef info,
+                                                    void *createInstance);
 
 class VtMockEncodeTransport final : public Transport {
 public:
@@ -755,6 +762,446 @@ void runNoRegistrationFallbackMatrix(VtMockEncodeTransport &transport,
     }
 }
 
+
+// ---- Independent-process production late-registration verification ----------------------------
+// These helpers use the real VTCompressionSessionCreate call chain. A tiny probe VTVideoEncoder
+// registered through VTRegisterVideoEncoderWithInfo is requested by explicit EncoderID; its
+// factory runs inside VideoToolbox's session-creation call and invokes the production one-shot
+// NMXVT_Register entry once. No synthetic function/stack name is used. All actual VCN sessions
+// below use the CPU mock transport; the probe factory always returns -12908 and never encodes.
+
+using LateRegisterFn = int (*)(int);
+static LateRegisterFn g_prodLateRegister = nullptr;
+static std::atomic<int> g_prodLateRegisterCalls{0};
+static std::atomic<int> g_prodLateRegisterRc{-9999};
+static std::atomic<int> g_prodActualRegisterCalls{0};
+static std::atomic<int> g_prodProbeFactoryCalls{0};
+
+static OSStatus productionLateProbeFactory(FourCharCode codec, CFAllocatorRef allocator,
+                                           void **instanceOut) {
+    (void)codec;
+    (void)allocator;
+    if (instanceOut)
+        *instanceOut = nullptr;
+    g_prodProbeFactoryCalls.fetch_add(1, std::memory_order_acq_rel);
+    if (g_prodLateRegister && g_prodLateRegisterCalls.fetch_add(1, std::memory_order_acq_rel) == 0) {
+        g_prodActualRegisterCalls.fetch_add(1, std::memory_order_acq_rel);
+        g_prodLateRegisterRc.store(g_prodLateRegister(1500), std::memory_order_release);
+    }
+    return kVTCouldNotFindVideoEncoderErr;
+}
+
+static constexpr const char *kProductionLateProbeID = "org.nullarc.item320.late-probe.avc";
+
+static void installProductionLateProbe(void) {
+    CFMutableDictionaryRef info = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    assert(info != nullptr);
+    CFDictionarySetValue(info, CFSTR("CMClassImplementationID"),
+                         CFSTR("org.nullarc.item320.late-probe.avc"));
+    int rating = 1;
+    CFNumberRef ratingNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &rating);
+    assert(ratingNum != nullptr);
+    CFDictionarySetValue(info, CFSTR("VTRating"), ratingNum);
+    CFRelease(ratingNum);
+    CFDictionarySetValue(info, CFSTR("VTIsHardwareAccelerated"), kCFBooleanFalse);
+    const OSStatus st = VTRegisterVideoEncoderWithInfo(
+        kCMVideoCodecType_H264, info, reinterpret_cast<void *>(&productionLateProbeFactory));
+    CFRelease(info);
+    assert(st == noErr);
+}
+
+static void resetProductionLateProbeState(LateRegisterFn registerFn) {
+    g_prodLateRegister = registerFn;
+    g_prodLateRegisterCalls.store(0);
+    g_prodLateRegisterRc.store(-9999);
+    g_prodActualRegisterCalls.store(0);
+    g_prodProbeFactoryCalls.store(0);
+}
+
+// First real VTCompressionSessionCreate in this process requests the probe encoder by explicit ID;
+// VideoToolbox invokes productionLateProbeFactory inside the create call, which runs the production
+// one-shot NMXVT_Register path on the real call stack.
+static void triggerProductionOneShotRegistration(LateRegisterFn registerFn) {
+    resetProductionLateProbeState(registerFn);
+    installProductionLateProbe();
+
+    CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    assert(spec != nullptr);
+    CFStringRef probeId = CFStringCreateWithCString(kCFAllocatorDefault, kProductionLateProbeID,
+                                                    kCFStringEncodingUTF8);
+    assert(probeId != nullptr);
+    CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EncoderID, probeId);
+    CFRelease(probeId);
+
+    CaptureCtx cap;
+    VTCompressionSessionRef session = nullptr;
+    const OSStatus st = VTCompressionSessionCreate(
+        kCFAllocatorDefault, 1728, 1080, kCMVideoCodecType_H264, spec, nullptr,
+        kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+    CFRelease(spec);
+    if (session) {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    assert(g_prodProbeFactoryCalls.load() >= 1);
+    assert(g_prodActualRegisterCalls.load() == 1);
+    assert(g_prodLateRegisterRc.load() == 0);
+    assert(cap.samples.empty());
+    printf("production_late_trigger create_status=%d probe_calls=%d nmxvt_calls=%d actual_register_calls=%d nmxvt_rc=%d\n",
+           (int)st, g_prodProbeFactoryCalls.load(), g_prodLateRegisterCalls.load(),
+           g_prodActualRegisterCalls.load(), g_prodLateRegisterRc.load());
+}
+
+enum class EncoderSpecMode { Default, Explicit, EnableHW, RequireHW };
+
+static CFDictionaryRef makeEncoderSpec(EncoderSpecMode mode, FourCharCode codec) {
+    if (mode == EncoderSpecMode::Default)
+        return nullptr;
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    assert(d != nullptr);
+    if (mode == EncoderSpecMode::Explicit) {
+        const char *id = codec == kCMVideoCodecType_H264
+                             ? "org.nullarc.phxvcnvt.encoder.avc"
+                             : "org.nullarc.phxvcnvt.encoder.hevc";
+        CFStringRef sid = CFStringCreateWithCString(kCFAllocatorDefault, id, kCFStringEncodingUTF8);
+        assert(sid != nullptr);
+        CFDictionarySetValue(d, kVTVideoEncoderSpecification_EncoderID, sid);
+        CFRelease(sid);
+    } else if (mode == EncoderSpecMode::EnableHW) {
+        CFDictionarySetValue(d, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+                             kCFBooleanTrue);
+    } else {
+        CFDictionarySetValue(d, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+                             kCFBooleanTrue);
+    }
+    return d;
+}
+
+static void assertSelectedEncoder(VTCompressionSessionRef session, const char *expectedId,
+                                  bool expectHardware) {
+    CFTypeRef idVal = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_EncoderID, kCFAllocatorDefault,
+                                 &idVal) == noErr &&
+           idVal && CFGetTypeID(idVal) == CFStringGetTypeID());
+    char idBuf[256] = {0};
+    assert(CFStringGetCString(static_cast<CFStringRef>(idVal), idBuf, sizeof(idBuf),
+                              kCFStringEncodingUTF8));
+    CFRelease(idVal);
+    assert(strcmp(idBuf, expectedId) == 0);
+    CFBooleanRef hw = nullptr;
+    assert(VTSessionCopyProperty(session,
+                                 kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                 kCFAllocatorDefault, &hw) == noErr &&
+           hw != nullptr);
+    assert((hw == kCFBooleanTrue) == expectHardware);
+    CFRelease(hw);
+}
+
+static void runSelectionAndMockEncode(FourCharCode codec, uint32_t width, uint32_t height,
+                                      EncoderSpecMode mode, VtMockEncodeTransport &transport,
+                                      uint32_t (*factoryCalls)(uint32_t),
+                                      int (*liveObjects)(void)) {
+    CFDictionaryRef spec = makeEncoderSpec(mode, codec);
+    CaptureCtx cap;
+    const uint32_t callsBefore = factoryCalls(static_cast<uint32_t>(codec));
+    const uint32_t encBefore = transport.encodeCount;
+    VTCompressionSessionRef session = nullptr;
+    const OSStatus st = VTCompressionSessionCreate(
+        kCFAllocatorDefault, static_cast<int32_t>(width), static_cast<int32_t>(height), codec,
+        spec, nullptr, kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+    if (spec)
+        CFRelease(spec);
+    assert(st == noErr && session != nullptr);
+    const char *want = codec == kCMVideoCodecType_H264 ? "org.nullarc.phxvcnvt.encoder.avc"
+                                                       : "org.nullarc.phxvcnvt.encoder.hevc";
+    assertSelectedEncoder(session, want, true);
+
+    int32_t bitrate = 4000000;
+    CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+    assert(br != nullptr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br) == noErr);
+    CFRelease(br);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) ==
+           noErr);
+    assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+
+    CVPixelBufferRef pb =
+        makeTestPixelBuffer(width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 60), CMTimeMake(1, 60),
+                                           nullptr, nullptr, nullptr) == noErr);
+    CVPixelBufferRelease(pb);
+    assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+
+    assert(transport.encodeCount - encBefore == 1u);
+    assert(factoryCalls(static_cast<uint32_t>(codec)) == callsBefore + 1u);
+    assert(liveObjects() == 0);
+    assert(cap.statuses.size() == 1u && cap.statuses[0] == noErr);
+    assert(cap.samples.size() == 1u && cap.samples[0].subType == codec);
+}
+
+static void assertDefaultAppleSelection(FourCharCode codec, uint32_t width, uint32_t height,
+                                        VtMockEncodeTransport &transport,
+                                        uint32_t (*factoryCalls)(uint32_t),
+                                        int (*liveObjects)(void)) {
+    const uint32_t callsBefore = factoryCalls(static_cast<uint32_t>(codec));
+    const uint32_t encBefore = transport.encodeCount;
+    CaptureCtx cap;
+    VTCompressionSessionRef session = nullptr;
+    const OSStatus st = VTCompressionSessionCreate(
+        kCFAllocatorDefault, static_cast<int32_t>(width), static_cast<int32_t>(height), codec,
+        nullptr, nullptr, kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+    assert(st == noErr && session != nullptr);
+    CFTypeRef idVal = nullptr;
+    if (VTSessionCopyProperty(session, kVTCompressionPropertyKey_EncoderID, kCFAllocatorDefault,
+                              &idVal) == noErr &&
+        idVal && CFGetTypeID(idVal) == CFStringGetTypeID()) {
+        char idBuf[256] = {0};
+        assert(CFStringGetCString(static_cast<CFStringRef>(idVal), idBuf, sizeof(idBuf),
+                                  kCFStringEncodingUTF8));
+        assert(strncmp(idBuf, "org.nullarc", 11) != 0);
+        CFRelease(idVal);
+    } else {
+        assert(idVal == nullptr);
+    }
+    CFBooleanRef hw = nullptr;
+    if (VTSessionCopyProperty(session,
+                              kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                              kCFAllocatorDefault, &hw) == noErr &&
+        hw) {
+        assert(hw != kCFBooleanTrue);
+        CFRelease(hw);
+    }
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+    assert(factoryCalls(static_cast<uint32_t>(codec)) <= callsBefore + 1u);
+    assert(transport.encodeCount == encBefore);
+    assert(liveObjects() == 0);
+    assert(cap.samples.empty() && cap.statuses.empty());
+}
+
+static void runProductionLateAllowed(const char *processName, LateRegisterFn nmxvtRegister,
+                                     void (*setTransport)(void *), int (*isRegistered)(void),
+                                     uint32_t (*factoryCalls)(uint32_t),
+                                     int (*liveObjects)(void)) {
+    setprogname(processName);
+    printf("production_late_process=%s\n", getprogname());
+    assert(isRegistered() == 0);
+    triggerProductionOneShotRegistration(nmxvtRegister);
+    assert(isRegistered() == 1);
+    assert(factoryCalls(0) == 0);
+    assert(liveObjects() == 0);
+
+    VtMockEncodeTransport transport;
+    setTransport(&transport);
+
+    // First and subsequent real sessions after late one-shot registration: auto/default and
+    // explicit EncoderID, plus EnableHW/RequireHW, for both H.264 and HEVC at both UU geometries.
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        for (uint32_t widthHeight : {1728u, 1920u}) {
+            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::Default, transport,
+                                      factoryCalls, liveObjects);
+            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::Explicit, transport,
+                                      factoryCalls, liveObjects);
+            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::EnableHW,
+                                      transport, factoryCalls, liveObjects);
+            runSelectionAndMockEncode(codec, widthHeight, 1080, EncoderSpecMode::RequireHW,
+                                      transport, factoryCalls, liveObjects);
+        }
+    }
+
+    // Existing end-to-end CPU-mock encode paths (multi-frame, P010, sync flags, error paths).
+    runCodecSession(kCMVideoCodecType_H264, transport);
+    runCodecSession(kCMVideoCodecType_HEVC, transport);
+    runHevcMain10Session(transport);
+    runResolutionMatrix(transport);
+
+    // LTRC + RequireHardware still fails -12902 before selection; the normal non-LTRC fallback
+    // then selects VCN and encodes through the mock transport for all four geometries.
+    runForcedFallbackAfterLtrc(transport, factoryCalls);
+    assert(liveObjects() == 0);
+
+    // Duplicate registration is safe and does not touch factory/transport/live state.
+    const uint32_t callsBeforeDup = factoryCalls(0);
+    assert(nmxvtRegister(1500) == 0);
+    assert(nmxvtRegister(1500) == 0);
+    assert(isRegistered() == 1);
+    assert(factoryCalls(0) == callsBeforeDup);
+    assert(liveObjects() == 0);
+    runSelectionAndMockEncode(kCMVideoCodecType_H264, 1728, 1080, EncoderSpecMode::Default,
+                              transport, factoryCalls, liveObjects);
+
+    // Failure fallback: with the transport removed, the registered VCN factory declines
+    // (PhxVcnVtEncoderAbiAvailable false) and VideoToolbox continues with Apple's encoder.
+    setTransport(nullptr);
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        assertDefaultAppleSelection(codec, 1728, 1080, transport, factoryCalls, liveObjects);
+    }
+    printf("production-late-allowed: OK process=%s\n", getprogname());
+}
+
+static void runProductionLateBlocked(const char *processName, LateRegisterFn nmxvtRegister,
+                                     void (*setTransport)(void *), int (*isRegistered)(void),
+                                     uint32_t (*factoryCalls)(uint32_t),
+                                     int (*liveObjects)(void)) {
+    setprogname(processName);
+    printf("production_late_process=%s\n", getprogname());
+    assert(isRegistered() == 0);
+
+    VtMockEncodeTransport transport;
+    setTransport(&transport);
+    // Baseline first auto-selected H.264/HEVC sessions select Apple's encoder before any late
+    // registration (the ffmpeg parameter-set session in upstream T7.06).
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        assertDefaultAppleSelection(codec, 1728, 1080, transport, factoryCalls, liveObjects);
+    }
+
+    triggerProductionOneShotRegistration(nmxvtRegister);
+    // Upstream nvencvt.c guard preserved for generic processes: late registration is refused
+    // (NMXVT_Register still returns 0 for decoder registration, encoder registration stays off).
+    assert(isRegistered() == 0);
+    assert(factoryCalls(0) == 0);
+    assert(liveObjects() == 0);
+
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        // Subsequent default sessions stay on Apple's encoder (no Apple -> VCN switch).
+        assertDefaultAppleSelection(codec, 1728, 1080, transport, factoryCalls, liveObjects);
+        assertDefaultAppleSelection(codec, 1920, 1080, transport, factoryCalls, liveObjects);
+
+        // LTRC + RequireHardware is rejected -12902 before selection and unchanged by this guard.
+        const void *llKeys[2] = {
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+        };
+        const void *llVals[2] = {kCFBooleanTrue, kCFBooleanTrue};
+        CFDictionaryRef llSpec = CFDictionaryCreate(kCFAllocatorDefault, llKeys, llVals, 2,
+                                                    &kCFTypeDictionaryKeyCallBacks,
+                                                    &kCFTypeDictionaryValueCallBacks);
+        VTCompressionSessionRef llSession = nullptr;
+        const OSStatus llSt = VTCompressionSessionCreate(
+            kCFAllocatorDefault, 1728, 1080, codec, llSpec, nullptr, kCFAllocatorDefault,
+            nullptr, nullptr, &llSession);
+        CFRelease(llSpec);
+        assert(llSt == kVTParameterErr && llSession == nullptr);
+
+        // RequireHW and an explicit NullArc ID fail closed because no late encoder registered.
+        CFDictionaryRef reqSpec = makeEncoderSpec(EncoderSpecMode::RequireHW, codec);
+        VTCompressionSessionRef reqSession = nullptr;
+        const OSStatus reqSt = VTCompressionSessionCreate(
+            kCFAllocatorDefault, 1728, 1080, codec, reqSpec, nullptr, kCFAllocatorDefault,
+            nullptr, nullptr, &reqSession);
+        CFRelease(reqSpec);
+        assert(reqSt == kVTCouldNotFindVideoEncoderErr && reqSession == nullptr);
+
+        CFDictionaryRef idSpec = makeEncoderSpec(EncoderSpecMode::Explicit, codec);
+        VTCompressionSessionRef idSession = nullptr;
+        const OSStatus idSt = VTCompressionSessionCreate(
+            kCFAllocatorDefault, 1728, 1080, codec, idSpec, nullptr, kCFAllocatorDefault,
+            nullptr, nullptr, &idSession);
+        CFRelease(idSpec);
+        assert(idSt == kVTCouldNotFindVideoEncoderErr && idSession == nullptr);
+        assert(factoryCalls(static_cast<uint32_t>(codec)) == 0);
+        assert(transport.encodeCount == 0);
+        assert(liveObjects() == 0);
+    }
+    setTransport(nullptr);
+    printf("production-late-blocked: OK process=%s\n", getprogname());
+}
+
+static void runProductionLateConcurrent(LateRegisterFn nmxvtRegister, void (*setTransport)(void *),
+                                        int (*isRegistered)(void),
+                                        uint32_t (*factoryCalls)(uint32_t),
+                                        int (*liveObjects)(void)) {
+    setprogname("UURemoteServer");
+    constexpr int kThreads = 8;
+    std::atomic<int> ok{0};
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&]() {
+            const int rc = nmxvtRegister(1500);
+            if (rc == 0)
+                ok.fetch_add(1, std::memory_order_relaxed);
+            else
+                bad.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    for (auto &t : threads)
+        t.join();
+    assert(ok.load() == kThreads && bad.load() == 0);
+    assert(isRegistered() == 1);
+    assert(factoryCalls(0) == 0);
+    assert(liveObjects() == 0);
+
+    VtMockEncodeTransport transport;
+    setTransport(&transport);
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        runSelectionAndMockEncode(codec, 1728, 1080, EncoderSpecMode::Default, transport,
+                                  factoryCalls, liveObjects);
+    }
+    setTransport(nullptr);
+    printf("production-late-concurrent: OK threads=%d\n", kThreads);
+}
+
+// Concurrent real create calls each request the probe encoder; exactly one runs the production
+// one-shot NMXVT_Register from inside VideoToolbox, while other threads remain safe (no deadlock).
+static void runProductionLateConcurrentCreate(LateRegisterFn nmxvtRegister,
+                                              void (*setTransport)(void *),
+                                              int (*isRegistered)(void),
+                                              uint32_t (*factoryCalls)(uint32_t),
+                                              int (*liveObjects)(void)) {
+    setprogname("UURemoteServer");
+    resetProductionLateProbeState(nmxvtRegister);
+    installProductionLateProbe();
+    constexpr int kThreads = 4;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&]() {
+            CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
+                kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks);
+            CFStringRef probeId = CFStringCreateWithCString(
+                kCFAllocatorDefault, kProductionLateProbeID, kCFStringEncodingUTF8);
+            CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EncoderID, probeId);
+            CFRelease(probeId);
+            CaptureCtx cap;
+            VTCompressionSessionRef session = nullptr;
+            VTCompressionSessionCreate(kCFAllocatorDefault, 1728, 1080, kCMVideoCodecType_H264,
+                                       spec, nullptr, kCFAllocatorDefault, &onEncodedFrame, &cap,
+                                       &session);
+            CFRelease(spec);
+            if (!g_prodProbeFactoryCalls.load())
+                failures.fetch_add(1, std::memory_order_relaxed);
+            if (session) {
+                VTCompressionSessionInvalidate(session);
+                CFRelease(session);
+            }
+        });
+    }
+    for (auto &t : threads)
+        t.join();
+    assert(g_prodProbeFactoryCalls.load() >= 1);
+    assert(g_prodActualRegisterCalls.load() == 1);
+    assert(g_prodLateRegisterRc.load() == 0);
+    assert(isRegistered() == 1);
+    assert(factoryCalls(0) == 0);
+    assert(liveObjects() == 0);
+
+    VtMockEncodeTransport transport;
+    setTransport(&transport);
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        runSelectionAndMockEncode(codec, 1728, 1080, EncoderSpecMode::Default, transport,
+                                  factoryCalls, liveObjects);
+    }
+    setTransport(nullptr);
+    printf("production-late-concurrent-create: OK threads=%d\n", kThreads);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -778,14 +1225,33 @@ int main(int argc, char **argv) {
     using EncCreateFn = OSStatus (*)(FourCharCode, CFAllocatorRef, void **);
 
     auto reg = reinterpret_cast<RegFn>(dlsym(h, "NVEncVT_Register"));
+    auto nmReg = reinterpret_cast<RegFn>(dlsym(h, "NMXVT_Register"));
     auto setTr = reinterpret_cast<SetFn>(dlsym(h, "PhxVcnVtSetTestEncodeTransport"));
     auto abiAvail = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtEncoderAbiAvailable"));
     auto isReg = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtIsEncoderRegistered"));
     auto liveObj = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtLiveEncoderObjects"));
     auto calls = reinterpret_cast<CallsFn>(dlsym(h, "PhxVcnVtEncoderFactoryCalls"));
     auto createEnc = reinterpret_cast<EncCreateFn>(dlsym(h, "PhxVcnVtCreateEncoderInstance"));
-    assert(reg && setTr && abiAvail && isReg && liveObj && calls && createEnc);
+    assert(reg && nmReg && setTr && abiAvail && isReg && liveObj && calls && createEnc);
 
+    if (strcmp(mode, "--production-late-allowed") == 0) {
+        assert(argc >= 4);
+        runProductionLateAllowed(argv[3], nmReg, setTr, isReg, calls, liveObj);
+        return 0;
+    }
+    if (strcmp(mode, "--production-late-blocked") == 0) {
+        assert(argc >= 4);
+        runProductionLateBlocked(argv[3], nmReg, setTr, isReg, calls, liveObj);
+        return 0;
+    }
+    if (strcmp(mode, "--production-late-concurrent") == 0) {
+        runProductionLateConcurrent(nmReg, setTr, isReg, calls, liveObj);
+        return 0;
+    }
+    if (strcmp(mode, "--production-late-concurrent-create") == 0) {
+        runProductionLateConcurrentCreate(nmReg, setTr, isReg, calls, liveObj);
+        return 0;
+    }
     if (strcmp(mode, "--no-register-discovery") == 0) {
         // Ordinary selection boundary: no NVEncVT_Register, no direct factory call, no live
         // installation; mock transport is injected only to detect accidental factory reach.
