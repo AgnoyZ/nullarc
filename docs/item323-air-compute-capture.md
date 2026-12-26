@@ -246,9 +246,10 @@ Measured on this host (Release and debug Mesa `build` / `build-dbg`, CPU-only):
   checks), Item 317 gateway (985 hermetic / 1206 Mesa checks), Item 318 strict
   loader (831 hermetic / 1409 Mesa checks).
 - Full offline CI `nice -n 15 python3 -B tools/nullarc_offline_ci.py --jobs 1
-  --json`: **OVERALL PASS**, 101/101 suites PASS, 0 FAIL/TIMEOUT/SKIPPED
-  (duration 965.551 s, generated `2026-12-26T20:22:02Z`), including
-  `item323-air-compute-capture` PASS (12.247 s).
+  --json`: **OVERALL PASS**, 102/102 suites PASS, 0 FAIL/TIMEOUT/SKIPPED
+  (duration 1307.706 s, generated `2026-12-26T21:08:50Z`), including
+  `item323-air-compute-capture` PASS (12.32 s) and
+  `item323-air-objc-integration` PASS (34.578 s).
 - macOS CPU-only production Objective-C integration
   (`tests/test_item323_objc_integration.py`, `make -j1
   test-item323-objc-integration`): **PASS** 14076 checks per mode, executing
