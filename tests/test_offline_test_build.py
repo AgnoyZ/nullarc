@@ -57,6 +57,14 @@ if gate:
     s.sendall(b"ready\n")
     s.recv(1)
     s.close()
+fail_exit = os.environ.get("FAKE_CC_FAIL_EXIT")
+if fail_exit:
+    out.write_bytes(os.environ.get("FAKE_CC_PARTIAL", "PARTIAL").encode("utf-8"))
+    out.chmod(0o755)
+    dsym = Path(str(out) + ".dSYM")
+    dsym.mkdir(parents=True, exist_ok=True)
+    (dsym / "partial").write_text("partial", encoding="utf-8")
+    sys.exit(int(fail_exit))
 payload = os.environ.get("FAKE_CC_PAYLOAD", "#!/bin/sh\necho NEW\n").encode("utf-8")
 out.write_bytes(payload)
 os.chmod(out, 0o755)
@@ -199,8 +207,110 @@ class OfflineTestBuildSafetyTests(unittest.TestCase):
                     self.assertIn(flag, recipe)
                 self.assertNotIn("-o $@", recipe, "recipe must not link directly into shared output path")
                 self.assertIn('tmp="$@.tmp.$$$$"', recipe)
-                self.assertIn('-o "$$tmp"', recipe)
-                self.assertIn('mv -f "$$tmp" "$@"', recipe)
+                self.assertIn('-o "$$tmp" && \\\n\tmv -f "$$tmp" "$@"', recipe)
+                self.assertIn("trap 'rm -rf \"$$tmp\" \"$$tmp.dSYM\"' EXIT HUP INT TERM", recipe)
+
+    def test_make_compiler_failure_does_not_publish_partial_output(self):
+        for target_name in (
+            "test_air_nir_loader",
+            "test_native_compute_backend",
+            "test_wave18c_integration_cross_track",
+        ):
+            for existing in (False, True):
+                with self.subTest(target=target_name, existing=existing):
+                    bin_dir = self.tmp_path / "make" / target_name / ("existing" if existing else "absent")
+                    bin_dir.mkdir(parents=True, exist_ok=True)
+                    bin_path = bin_dir / target_name
+                    if existing:
+                        _write_exec(bin_path, "#!/bin/sh\necho GOOD\n")
+                        os.utime(bin_path, (1000, 1000))
+                        before_stat = bin_path.stat()
+                        before_bytes = bin_path.read_bytes()
+                    else:
+                        self.assertFalse(bin_path.exists())
+                    rel_dir = bin_dir.relative_to(ROOT).as_posix()
+                    target = f"{rel_dir}/{target_name}"
+                    log = self.tmp_path / f"make-{target_name}-{existing}.log"
+                    env = dict(
+                        os.environ,
+                        FAKE_CC_LOG=str(log),
+                        FAKE_CC_FAIL_EXIT="1",
+                        FAKE_CC_PARTIAL="#!/bin/sh\necho PARTIAL\n",
+                    )
+                    r = subprocess.run(
+                        ["make", "-j1", f"TEST_BIN_DIR={rel_dir}", f"CC={self.fake_cc}", target],
+                        cwd=str(ROOT),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    self.assertTrue(log.is_file(), f"fake compiler was not invoked:\n{r.stdout}\n{r.stderr}")
+                    self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+                    self.assertNotEqual(
+                        r.returncode, 0,
+                        f"make must propagate compiler failure:\n{r.stdout}\n{r.stderr}",
+                    )
+                    if existing:
+                        self.assertTrue(bin_path.is_file(), "previously good target must be preserved")
+                        after = bin_path.stat()
+                        self.assertEqual(after.st_ino, before_stat.st_ino,
+                                         "previously good target inode must be preserved")
+                        self.assertEqual(bin_path.read_bytes(), before_bytes)
+                        run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
+                        self.assertEqual(run.stdout, "GOOD\n")
+                    else:
+                        self.assertFalse(bin_path.exists(), "absent target must stay absent")
+                    entries = {p.name for p in bin_dir.iterdir()}
+                    allowed = {target_name} if existing else set()
+                    self.assertLessEqual(entries, allowed, f"temp/dSYM leftovers: {sorted(entries)}")
+                    self.assertFalse(any(".tmp." in n or n.endswith(".dSYM") for n in entries))
+
+    def test_python_builder_failure_preserves_target_and_cleans_temp(self):
+        src = self.tmp_path / "prog.c"
+        src.write_text("x\n", encoding="utf-8")
+        os.utime(src, (2000, 2000))
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                bin_dir = self.tmp_path / "py" / ("existing" if existing else "absent")
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                bin_path = bin_dir / "prog"
+                if existing:
+                    _write_exec(bin_path, "#!/bin/sh\necho GOOD\n")
+                    os.utime(bin_path, (1000, 1000))
+                    before_stat = bin_path.stat()
+                    before_bytes = bin_path.read_bytes()
+                else:
+                    self.assertFalse(bin_path.exists())
+                env = dict(
+                    os.environ,
+                    FAKE_CC_FAIL_EXIT="1",
+                    FAKE_CC_PARTIAL="#!/bin/sh\necho PARTIAL\n",
+                )
+                with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                    build_helper.ensure_binary(
+                        bin_path,
+                        [src],
+                        self._fake_command(bin_path),
+                        cwd=ROOT,
+                        env=env,
+                        timeout=60,
+                    )
+                self.assertEqual(ctx.exception.returncode, 1)
+                if existing:
+                    self.assertTrue(bin_path.is_file(), "previously good target must be preserved")
+                    after = bin_path.stat()
+                    self.assertEqual(after.st_ino, before_stat.st_ino,
+                                     "previously good target inode must be preserved")
+                    self.assertEqual(bin_path.read_bytes(), before_bytes)
+                    run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=True)
+                    self.assertEqual(run.stdout, "GOOD\n")
+                else:
+                    self.assertFalse(bin_path.exists(), "absent target must stay absent")
+                entries = {p.name for p in bin_dir.iterdir()}
+                allowed = {"prog", ".locks"} if existing else {".locks"}
+                self.assertLessEqual(entries, allowed, f"temp/dSYM leftovers: {sorted(entries)}")
+                self.assertFalse(any(".tmp." in n or n.endswith(".dSYM") for n in entries))
 
     def test_rebuilds_on_transitive_dependency_change_and_reuses_fresh_binary(self):
         src = self.tmp_path / "prog.c"
