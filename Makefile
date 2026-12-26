@@ -4444,3 +4444,11 @@ test-item323-objc-integration:
 	@echo "test-item323-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, function, compute PSO, buffer, encoder binding/dispatch, endEncoding, commit refusal/status/errors/callbacks, binding/lifetime/order negatives, no LLVM/air-opt/translator/Vulkan/RADV fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
 
 check-wave18c: test-item323-objc-integration
+
+# ---- Item 324: AIR 2J explicit real Apple AIR acceptance entry + provenance ----
+.PHONY: test-item324-air-real-acceptance
+test-item324-air-real-acceptance:
+	python3 -B tests/test_item324_air_real_acceptance.py
+	@echo "test-item324-air-real-acceptance: OK (explicit local real Apple AIR add_one acceptance entry + provenance manifest/container-vs-AIR-bitcode split + negative tests; Apple Metal compiler availability reported honestly as UNAVAILABLE when absent; no hand-authored fixture acceptance, no LLVM/legacy backend, no install, no GPU submission; strictly offline)"
+
+check-wave18c: test-item324-air-real-acceptance
