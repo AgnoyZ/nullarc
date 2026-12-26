@@ -154,6 +154,6 @@ Decoded fixtures and measured independent evidence:
 - **Compatibility:** the old `nvmtl_air_decode_semantic()` keeps its pinned 2C acceptances (including
   integer widths outside the frontend set and unquoted punctuation) because item312 pins those as old
   behavior; callers choosing the type-faithful extended path use `nvmtl_air_decode_semantic_ex()` with
-  the flag. Standalone dylib ABI/loader/cache namespace activation remain separate; the merged Item 317
-  standalone gateway is the only other decoder consumer and uses only default 2C interfaces, with no
+  the flag. Standalone dylib ABI/loader/cache namespace activation remain separate and unwired; the merged
+  Item 317 standalone gateway is the only other decoder consumer and uses only default 2C interfaces, with no
   extended opt-in or production activation.
