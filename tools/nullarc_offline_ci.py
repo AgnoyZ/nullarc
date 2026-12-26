@@ -1316,6 +1316,24 @@ def build_suite_catalog() -> List[SuiteSpec]:
             description="Item 210 res2 budget/eviction/drain guard ASan suite, nvlog 64 KiB stack test & offline surface-visibility probe",
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 317: standalone AIR cold/warm byte-to-text gateway (offline only)
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item317-air-cache-gateway",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-item317-air-cache-gateway"),
+            description=(
+                "Item 317: isolated versioned standalone AIR cold/warm byte-to-text gateway over the "
+                "original semantic decoder; distinct air-cache-gateway-v1 namespace with source/stage/entry/"
+                "decoder/options identity binding, bounded NVC1 records + atomic writes, tamper/swap/truncation/"
+                "oversize/concurrent/unwritable/legacy-isolation tests, warm-hit decoder bypass proof, "
+                "nm/otool/import/link audit, optional real Mesa CPU frontend parity; no production wiring; "
+                "strictly offline"
+            ),
+            uses_make=True,
+        ),
     ]
 
 
