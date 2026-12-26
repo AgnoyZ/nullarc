@@ -1,15 +1,20 @@
 # Item 317/318 — AIR cold/warm byte-to-text gateway (versioned C ABI v2)
 
 - **Status:** CPU-only original C gateway + isolated cache and, from Item 318, production opt-in wiring
-  in `NVMTLLibraryLoad.m` behind `NVMTL_AIR_STRICT=1` (exact `"1"`, default OFF). No decoder edits,
-  no legacy `a1`/AIR-text cache change, no default gate change, no standalone device gate change, no
-  GPU/Metal/IOKit/Vulkan/RADV/live-state or hardware claim.
+  in `NVMTLLibraryLoad.m` behind `NVMTL_AIR_STRICT=1` (exact `"1"`, default OFF), including fail-closed
+  Objective-C function-creation/specialization/linking and pipeline-entry guards before GL rewrite,
+  linker or Vulkan bootstrap. No decoder edits by Item 318 (merged Item 319 decoder additions are
+  preserved), no legacy `a1`/AIR-text cache change, no default gate change, no standalone device gate
+  change, no GPU/Metal/IOKit/Vulkan/RADV/live-state or hardware claim.
 - **History:** Item 317 (PR #274) introduced the standalone ABI v1 gateway (compute + synthetic
-  void-return fragment) and its isolated `air-cache-gateway-v1` cache. Item 318 (a separate scoped PR) wires the
+  void-return fragment) and its isolated `air-cache-gateway-v1` cache. Item 318 (PR #276) wires the
   production extraction/compile path through a pure-C strict loader and extends the gateway ABI to v2
   using the Item 316 `FLOAT_VECTOR` decoder opt-in for proven constant VS/PS plus existing compute,
-  with a decoder revision bump and a new isolated `air-cache-gateway-v2` namespace. Details of the
-  production wiring, loader trace and verification live in
+  with a decoder revision bump and a new isolated `air-cache-gateway-v2` namespace. Removing the old
+  synthetic void-return fragment/vertex gateway shapes lowered the raw Item 317 suite count briefly;
+  coverage was restored/expanded with auto-mode cold/warm/expected-mismatch/corruption/legacy-
+  isolation/guard-negative tests (now 984 checks without Mesa / 1205 with Mesa, above the original
+  895/1157). Details of the production wiring, loader trace and verification live in
   `docs/item318-air-independent-loader.md`.
 
 ## 1. ABI and behavior
@@ -115,7 +120,8 @@ LLVM, Vulkan, RADV, Metal or IOKit dependency and no external tool/runtime fallb
 - The strict AIR decode path has no LLVM imports or dynamic loads (verified on the minimal production
   binary including its indirect dependencies). Item 318 routes the production strict compile entry to
   the existing native AIR -> NIR -> ACO compiler loader (`libnullarc_air_nir.dylib`, audited separately)
-  and never calls the legacy `libnvmtl_translate.dylib`; the default gate-OFF plugin still keeps its
-  legacy translator/LLVM/`air-opt` edges, guarded off in strict mode. This is not a claim that the
-  plugin binary or default path is LLVM-free.
+  and never calls the legacy `libnvmtl_translate.dylib`; strict function-creation and pipeline state
+  entries fail closed before legacy specialization/linking, GL rewrite or Vulkan/RADV bootstrap. The
+  default gate-OFF plugin still keeps its legacy translator/LLVM/`air-opt` edges, guarded off in strict
+  mode. This is not a claim that the plugin binary or default path is LLVM-free.
 - The cache remains a trusted local boundary, not an authenticated anti-tamper store.
