@@ -169,6 +169,72 @@
 				<integer>@VT_RATING@</integer>
 			</dict>
 		</dict>
+		<dict>
+			<key>CMClassID</key>
+			<string>com.apple.videotoolbox.videoencoder</string>
+			<key>CMClassImplementationID</key>
+			<string>org.nullarc.phxvcnvt.plugin.encoder.avc</string>
+			<key>CMClassImplementationName</key>
+			<string>NullArc VCN 4.0.2 H.264 (avc1) Encoder</string>
+			<key>CMClassImplementationVersion</key>
+			<integer>1</integer>
+			<key>CMCopyright</key>
+			<string>Copyright (c) 2026 NullArc Contributors</string>
+			<key>CMExecutableArchitectures</key>
+			<array>
+				<string>x86_64</string>
+			</array>
+			<key>CMFactoryFunction</key>
+			<string>PhxVcnVideoEncoder_CreateInstance</string>
+			<key>CMManufacturer</key>
+			<string>NullArc</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key>
+				<string>avc1</string>
+				<key>VTIsHardwareAccelerated</key>
+				<true/>
+				<key>VTRating</key>
+				<integer>@VT_RATING@</integer>
+			</dict>
+			<key>VTCodecName</key>
+			<string>H.264</string>
+			<key>VTEncoderName</key>
+			<string>NullArc VCN 4.0.2 H.264 (HW)</string>
+		</dict>
+		<dict>
+			<key>CMClassID</key>
+			<string>com.apple.videotoolbox.videoencoder</string>
+			<key>CMClassImplementationID</key>
+			<string>org.nullarc.phxvcnvt.plugin.encoder.hevc</string>
+			<key>CMClassImplementationName</key>
+			<string>NullArc VCN 4.0.2 HEVC (hvc1) Encoder</string>
+			<key>CMClassImplementationVersion</key>
+			<integer>1</integer>
+			<key>CMCopyright</key>
+			<string>Copyright (c) 2026 NullArc Contributors</string>
+			<key>CMExecutableArchitectures</key>
+			<array>
+				<string>x86_64</string>
+			</array>
+			<key>CMFactoryFunction</key>
+			<string>PhxVcnVideoEncoder_CreateInstance</string>
+			<key>CMManufacturer</key>
+			<string>NullArc</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key>
+				<string>hvc1</string>
+				<key>VTIsHardwareAccelerated</key>
+				<true/>
+				<key>VTRating</key>
+				<integer>@VT_RATING@</integer>
+			</dict>
+			<key>VTCodecName</key>
+			<string>HEVC</string>
+			<key>VTEncoderName</key>
+			<string>NullArc VCN 4.0.2 HEVC (HW)</string>
+		</dict>
 @OPTIONAL_VP09_ENTRY@
 	</array>
 	<key>LSMinimumSystemVersion</key>

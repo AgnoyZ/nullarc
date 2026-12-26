@@ -84,7 +84,7 @@ class TestWave7StagingChecker(unittest.TestCase):
         self.assertEqual(comp["air_nir"]["syslib_count"], 3)
         self.assertEqual(comp["vcn"]["copies"], 3)
         self.assertTrue(comp["vcn"]["byte_identical"])
-        self.assertEqual(comp["vcn"]["expected_exports"], 18)
+        self.assertEqual(comp["vcn"]["expected_exports"], 19)
         self.assertEqual(
             comp["video_decoder"]["codecs"],
             ["avc1", "avc3", "hvc1", "hev1", "av01"],

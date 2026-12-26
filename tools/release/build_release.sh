@@ -18,8 +18,9 @@
 #   - PhxBringup, NMTrust, SMCPhxSensor, PhxAccel, NMTrustList kext contracts
 #   - exact 9-CDHash NMTrustList.kext parity (0 missing, 0 stale, 0 duplicates)
 #   - libnullarc_air_nir.dylib exact 6 exports / 3 /usr/lib system dylibs
-#   - libphxvcnvt.dylib exact 18-symbol export surface (incl. PhxVcnVtCreateInstance)
-#   - PhxVcnVideoDecoder.bundle 5 clear codecs, 0 DRM/FairPlay fourccs
+#   - libphxvcnvt.dylib exact 19-symbol export surface (incl. PhxVcnVtCreateInstance /
+#     PhxVcnVtCreateEncoderInstance)
+#   - PhxVcnVideoDecoder.bundle 5 clear decoders + 2 hardware encoders, 0 DRM/FairPlay fourccs
 #   - SSDT-DYTC-50W.aml signature/length/checksum + recovery-rescue.sh zero-dep checks
 #
 # Usage: tools/release/build_release.sh <version> <repo checkout> [out dir]
