@@ -3292,6 +3292,13 @@ test-item303-air-decode-semantic: $(TEST_BIN_DIR)/test_air_decode_semantic $(TES
 	python3 -B tests/test_item303_semantic_audit.py
 	@echo "test-item303-air-decode-semantic: OK (2C minimal version-2 checked semantic IR subset, hand-authored binary fixtures, invalid-reference/unknown-record/limit/malformed/matrix-unroll refusal, static symbol audit; gate unwired/defaults/cache unchanged; strictly offline)"
 
+# Item 316: opt-in real f32/vector constant-return graphics semantic decode in the
+# original C AIR decoder (flags=FLOAT_VECTOR), text -> real AIR frontend when Mesa is provided.
+.PHONY: test-item316-air-real-decode
+test-item316-air-real-decode:
+	nice -n 15 python3 -B tests/test_item316_air_real_decode.py
+	@echo "test-item316-air-real-decode: OK (Item 316 real f32/vector VS/PS constant semantic decode, hand-authored bitcode fixtures, canonical text, metadata/bindings/ABI/ISA checks, optional real libnullarc_air_nir CPU frontend; decoder unwired, activation/gate/cache unchanged; strictly offline)"
+
 .PHONY: test-item302-native-g2-dependency-stage1
 test-item302-native-g2-dependency-stage1:
 	python3 -B tools/audit_native_g2_dependencies.py --self-test
