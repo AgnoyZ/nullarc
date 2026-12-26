@@ -943,6 +943,20 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="item303-air-decode-semantic",
+            group="native-metal",
+            extra_groups=("nmplugin", "render", "stage3-air-nir"),
+            command=("make", "-j1", "test-item303-air-decode-semantic"),
+            description=(
+                "Item 303 2C: minimal version-2 original C semantic subset (typed function signature, "
+                "constants, single-block return, AIR entry metadata) with hand-authored binary fixtures, "
+                "structured invalid-reference/unknown-record/limit/malformed refusals including explicit "
+                "matrix-unroll rejection, canonical subset text, static symbol audit; gate unwired, "
+                "cache/defaults/legacy unchanged; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="item302-native-g2-dependency-stage1",
             group="native-metal",
             extra_groups=("nmplugin", "render"),
