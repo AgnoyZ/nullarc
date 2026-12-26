@@ -968,6 +968,23 @@ def build_suite_catalog() -> List[SuiteSpec]:
             uses_make=True,
         ),
         SuiteSpec(
+            name="item316-air-real-decode",
+            group="native-metal",
+            extra_groups=("nmplugin", "render", "stage3-air-nir"),
+            command=("make", "-j1", "test-item316-air-real-decode"),
+            description=(
+                "Item 316: opt-in real f32/vector constant-return VS/PS semantic decode in the original "
+                "pure-C AIR decoder (nvmtl_air_decode_semantic_ex FLOAT_VECTOR flag; old 2C API unchanged), "
+                "hand-authored bitcode fixtures -> exact float/vector canonical text (absolute aggregate IDs, "
+                "CST_CODE_DATA vectors) -> metadata consumers, and real libnullarc_air_nir CPU frontend/loader "
+                "NIR/ACO compile compared against independently written golden text/ISA/ABI (constant color PS, "
+                "position VS, fixed-ID VS, buffer binding, zeroinitializer) when MESA_DIR/MESA_BUILD are set; "
+                "Metal compiler absent so no genuine AIR binary is committed; "
+                "no LLVM/Vulkan/RADV, decoder unwired, gate/cache a1 unchanged; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
             name="item302-native-g2-dependency-stage1",
             group="native-metal",
             extra_groups=("nmplugin", "render"),
