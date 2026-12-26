@@ -15,6 +15,7 @@
 #include "nvmtl_native_driver.h"   /* P0 zero-copy: nvmtl_vk_native_buf_* helpers and the native record surface */
 #include "nvmtl_native_metal_bus_objc.h" /* Item 191 (P9-1): opt-in unified Native Metal execution bus bridge */
 #include "nvmtl_native_present_iosurface.h" /* Wave 7C / P10-3b: opt-in native present fence-sync glue */
+#include "nvmtl_air_compute_capture.h" /* Item 323: strict NVSC compute pipeline + offline capture */
 
 /* True only for the Item 318 strict native-result container (NVSC). The
  * Objective-C strict compile entry returns this non-SPIR-V blob after real
@@ -36,7 +37,9 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
     NSUInteger _dirtyLo, _dirtyHi;
-    void *_nativeBuf;   /* P0 zero-copy: opaque nvmtl_native_buf * (persistent VMID B BO), NULL on the radv/staged path */ } @end
+    void *_nativeBuf;   /* P0 zero-copy: opaque nvmtl_native_buf * (persistent VMID B BO), NULL on the radv/staged path */
+    void *_strictMem;   /* Item 323: strict-mode host backing without Vulkan */
+    size_t _strictMemLen; } @end
 #include <sched.h>
 static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
@@ -180,6 +183,7 @@ extern id gNVMTLMainDevice;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
+  BOOL _strict;
 } @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
@@ -252,6 +256,7 @@ extern id gNVMTLMainDevice;
 @end
 @interface NVMTLComputePipelineState : NSObject <MTLComputePipelineState> { @public nvk_pipeline _p; NVMTLFunction *_function; NSMutableDictionary *_samplerVariants;
     BOOL _icb;
+    nvmtl_air_compute_pipeline_t *_strictPipeline; BOOL _strictOnly;
 } @end
 @interface NVMTLIndirectCommand : NSObject <MTLIndirectRenderCommand, MTLIndirectComputeCommand> {
   @public id _ps; NSMutableArray *_vbufs; NSMutableArray *_fbufs;
@@ -363,6 +368,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLCommandBuffer () { @public nvmtl_g1_runtime_capture *_nativeRender; BOOL _nativeRenderUsed; } @end
 /* Item 171: per-command-buffer native G2 3D render capture (NULL unless NVMTL_RENDER_G2=1 opt-in). */
 @interface NVMTLCommandBuffer () { @public nvmtl_g2_runtime_capture *_nativeRenderG2; BOOL _nativeRenderG2Used; } @end
+/* Item 323: per-command-buffer strict AIR offline compute capture (NULL outside strict mode). */
+@interface NVMTLCommandBuffer () { @public nvmtl_air_compute_capture_t *_strictCapture; } @end
 @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } - (const nvk_sampler *)nvmtlClampedLo:(float)lo hi:(float)hi; @end

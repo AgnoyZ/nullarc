@@ -71,6 +71,11 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     # native AIR->NIR->ACO compiler interface; no translator/LLVM fallback).
     ("src/nmplugin/nvmtl_air_strict_compile.c", True),
     ("src/nmplugin/nvmtl_air_strict_compile.h", True),
+    # Item 323 strict native NVSC compute pipeline validation + offline capture
+    # over the existing pure-C native dispatch preparation interfaces.
+    ("src/nmplugin/nvmtl_air_compute_capture.c", True),
+    ("src/nmplugin/nvmtl_air_compute_capture.h", True),
+    ("src/nmplugin/nvmtl_air_nvsc.h", True),
     # Item 309 stage 3B pure-C producer adapter: consumes captured runtime/AIR
     # producer structs only; no Vulkan/LLVM/translator/IOKit/loader calls.
     ("src/nmplugin/nvmtl_g2_runtime_adapter.c", True),

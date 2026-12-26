@@ -14,6 +14,15 @@
 
 ## 1. Production library loader path (trace + ordering)
 
+> **Item 323 history:** the strict gateway was extended to ABI version 3 /
+> decoder revision 4 (`0x00010004`) with an isolated `air-cache-gateway-v3`
+> namespace for the guarded BUFFER_OPS compute subset, and NVSC was extended to
+> version 2 with structured compute layout/summary fields consumed by the strict
+> compute pipeline/capture path. The Item 318 production loader wiring, strict
+> guards and default compatibility path described below are unchanged; details
+> live in `docs/item323-air-compute-capture.md`.
+
+
 `src/nmplugin/NVMTLLibraryLoad.m` keeps the default path byte-for-byte when `NVMTL_AIR_STRICT` is
 unset/invalid:
 

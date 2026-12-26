@@ -801,6 +801,17 @@ static void nvmtl_install_hw_resource_pools(id dev)
 }
 - (id<MTLCommandQueue>)newCommandQueue { return [self newCommandQueueWithMaxCommandBufferCount:64]; }
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n {
+    if (nvmtl_air_native_only()) {
+        /* Item 323: strict AIR compute captures offline; no Vulkan/NVK queue
+         * is created or touched. Command buffers in this queue carry the
+         * pure-C strict capture and commit never submits to a device. */
+        NVMTLCommandQueue *q = [NVMTLCommandQueue new];
+        q->_capacityCount = n ? n : 64;
+        q->_dev = self;
+        q->_strict = YES;
+        nvlog("newCommandQueue -> %p (strict AIR offline capture queue, no Vulkan)", (__bridge void *)q);
+        return q;
+    }
     if (nvmtl_vk_init()) { nvlog("newCommandQueue: Vulkan/NVK is down — no queue"); return nil; }
     NVMTLCommandQueue *q = [NVMTLCommandQueue new];
     q->_capacityCount = n ? n : 64;
@@ -812,6 +823,22 @@ static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len);
 static __thread int gZeroSkip;
 static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesNoCopy paths that must stay staged */
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
+    if (nvmtl_air_native_only()) {
+        /* Item 323: strict mode host-backed buffer; no Vulkan allocation or
+         * device path is entered. Any zero length is refused fail-closed. */
+        if (len == 0u || nvmtl_alloc_blocked()) return nil;
+        void *mem = calloc(1u, len);
+        if (!mem) { nvmtl_alloc_failed("newBufferWithLength(strict)"); return nil; }
+        NVMTLBuffer *b = [NVMTLBuffer new];
+        b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
+        b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
+        b->_strictMem = mem;
+        b->_strictMemLen = (size_t)len;
+        b->_b.size = (size_t)len;
+        nvmtl_alloc_ok();
+        nvlog("newBufferWithLength:%lu strict host buffer -> %p (no Vulkan)", (unsigned long)len, (__bridge void *)b);
+        return b;
+    }
     if (nvmtl_vk_init()) return nil;
     if (nvmtl_alloc_blocked()) return nil;
     NVMTLBuffer *b = [NVMTLBuffer new];
@@ -2984,8 +3011,34 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
     if (nvmtl_air_native_only()) {
+        /* Item 323: supported strict compute descriptors create a native NVSC
+         * pipeline state that the encoder captures offline; linked functions,
+         * binary archives and indirect command buffers stay fail-closed before
+         * any legacy linker/Vulkan bootstrap. */
         if (r) *r = nil;
-        return nvmtl_fail(err, nvmtl_strict_compute_pipeline_why(d ? d.computeFunction : nil));
+        if (!d) return nvmtl_fail(err, nvmtl_strict_compute_pipeline_why(nil));
+        if (d.binaryArchives.count > 0)
+            return nvmtl_fail(err, @"strict AIR mode: compute pipeline refused - binary archives are not supported (no legacy SPIR-V/translator fallback)");
+        MTLLinkedFunctions *lf = d.linkedFunctions;
+        if (lf) {
+            NSUInteger lfCount = lf.functions.count + lf.binaryFunctions.count + lf.groups.count;
+            if ([lf respondsToSelector:@selector(privateFunctions)]) {
+                id pfo = [lf valueForKey:@"privateFunctions"];
+                if ([pfo isKindOfClass:[NSArray class]]) lfCount += ((NSArray *)pfo).count;
+            }
+            if (lfCount) return nvmtl_fail(err, @"strict AIR mode: compute pipeline refused - linked/private/binary functions are not supported (no legacy translator fallback)");
+        }
+        if (d.supportIndirectCommandBuffers)
+            return nvmtl_fail(err, @"strict AIR mode: compute pipeline refused - indirect command buffers are not supported (no legacy fallback)");
+        id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:d.computeFunction error:err];
+        if (!ps) return nil;
+        if ([(id)ps isKindOfClass:[NVMTLComputePipelineState class]]) {
+            ((NVMTLComputePipelineState *)ps)->_icb = NO;
+            ((NVMTLComputePipelineState *)ps)->_askT = d.maxTotalThreadsPerThreadgroup;
+            ((NVMTLComputePipelineState *)ps)->_label = [d.label copy];
+        }
+        if (r) *r = (MTLComputePipelineReflection *)nvmtl_compute_reflection(d.computeFunction);
+        return ps;
     }
     nvmtl_log_compute_descriptor(d);
     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
@@ -3207,8 +3260,36 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     if (err) *err = nil;
-    if (nvmtl_air_native_only())
-        return nvmtl_fail(err, nvmtl_strict_compute_pipeline_why(fn));
+    if (nvmtl_air_native_only()) {
+        /* Item 323: only a strict NVSC compute result creates a native
+         * pipeline state; this path never calls nvmtl_vk_init or the legacy
+         * SPIR-V/Vulkan pipeline bootstrap. */
+        if (!fn || ![(id)fn isKindOfClass:[NVMTLFunction class]])
+            return nvmtl_fail(err, nvmtl_strict_compute_pipeline_why(fn));
+        NVMTLFunction *sf = (NVMTLFunction *)fn;
+        if (sf.functionType != MTLFunctionTypeKernel)
+            return nvmtl_fail(err, @"strict AIR mode: compute pipeline refused - function is not a kernel");
+        if (!sf->_spirv || !nvmtl_air_is_nvsc_blob(sf->_spirv))
+            return nvmtl_fail(err, nvmtl_strict_compute_pipeline_why(fn));
+        nvmtl_air_compute_pipeline_t *strictPipe = NULL;
+        char perr[256];
+        perr[0] = 0;
+        const int prc = nvmtl_air_compute_pipeline_create(
+            (const uint8_t *)sf->_spirv.bytes, sf->_spirv.length, &strictPipe,
+            perr, sizeof perr);
+        if (prc != NVMTL_AIR_COMPUTE_OK)
+            return nvmtl_fail(err, [NSString stringWithFormat:
+                @"strict AIR compute pipeline refused: %s (no legacy SPIR-V/translator fallback)",
+                perr[0] ? perr : nvmtl_air_compute_status_str(prc)]);
+        NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
+        ps->_function = sf;
+        ps->_attrT = nvmtl_air_max_tg(sf);
+        ps->_strictPipeline = strictPipe;
+        ps->_strictOnly = YES;
+        nvlog("newComputePipelineStateWithFunction: %s -> %p (strict native NVSC, offline capture only)",
+              sf->_fname.UTF8String, (__bridge void *)ps);
+        return ps;
+    }
     if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
     if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
         return nvmtl_fail(err, [NSString stringWithFormat:
