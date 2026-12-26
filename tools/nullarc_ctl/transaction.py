@@ -9,13 +9,21 @@ and files are exchanged with ``renamex_np(RENAME_SWAP)``); the displaced
 original inode is kept alongside the verified backup copy so rollback can
 restore both bytes and inodes when the filesystem allows it.
 
+Backup file data and manifest JSON/TSV are fsynced fail-closed before the first
+live change; regular-file fsync never ignores errors.  Only the narrow
+platform/filesystem-unsupported directory-fsync errno values (``EINVAL``,
+``ENOTSUP``, ``EOPNOTSUPP``) are tolerated for directory descriptors.
+
 If a later step fails, all touched artifacts are restored in reverse order and
 verified.  A rollback failure is never masked: evidence and the active marker
-stay in place and the error carries a real, usable recovery command.
+stay in place and the error carries a real, usable recovery command.  Cleanup
+only removes transaction-created paths and preserves preexisting parents
+(including an explicitly supplied empty backup directory and its mode).
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -54,34 +62,78 @@ def _safe_name(name: str) -> str:
     return cleaned or "entry"
 
 
-def _fsync_file(path: str) -> None:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
+# Directory fsync is not supported on every platform/filesystem.  Only these
+# narrow, explicitly documented "unsupported operation" errno values are
+# tolerated for directory descriptors; regular-file fsync and every other
+# directory fsync error (EIO, ENOSPC, EACCES, ...) fail closed.
+_DIR_SYNC_UNSUPPORTED_ERRNOS = frozenset({
+    errno.EINVAL,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+})
+
+
+def _wrap_io_error(path: str, operation: str, exc: OSError) -> OSError:
+    err = exc.errno if exc.errno is not None else errno.EIO
+    detail = exc.strerror or str(exc)
+    return OSError(err, f"{operation} failed for {path}: {detail}", path)
+
+
+def _fsync_fd(
+    fd: int,
+    path: str,
+    *,
+    kind: str = "file",
+    allow_unsupported_dir: bool = False,
+) -> bool:
+    """fsync ``fd`` fail-closed; optionally tolerate unsupported dir sync only."""
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if allow_unsupported_dir and exc.errno in _DIR_SYNC_UNSUPPORTED_ERRNOS:
+            return False
+        raise _wrap_io_error(path, f"fsync({kind})", exc) from exc
+    return True
+
+
+def _fsync_file(path: str) -> None:
+    """fsync a regular file; every open/fsync error fails closed."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        raise _wrap_io_error(path, "open for fsync(file)", exc) from exc
+    try:
+        _fsync_fd(fd, path, kind="file")
     finally:
         os.close(fd)
 
 
-def _fsync_dir(path: str) -> None:
+def _fsync_dir(path: str) -> bool:
+    """fsync a directory fd fail-closed, except documented unsupported dir sync.
+
+    Only ``EINVAL`` / ``ENOTSUP`` / ``EOPNOTSUPP`` returned by ``fsync(2)`` on a
+    directory descriptor are tolerated (platform/filesystem does not support
+    directory fsync); in that narrow case ``False`` is returned.  Open errors
+    and all other fsync errors (EIO/ENOSPC/...) propagate.  ``_fsync_file``
+    never ignores any error.
+    """
     try:
         fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
+    except OSError as exc:
+        raise _wrap_io_error(path, "open for fsync(directory)", exc) from exc
     try:
-        os.fsync(fd)
-    except OSError:
-        pass
+        return _fsync_fd(fd, path, kind="directory", allow_unsupported_dir=True)
     finally:
         os.close(fd)
 
 
 def _fsync_tree(root: str) -> None:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def _raise_walk_error(exc: OSError) -> None:
+        raise _wrap_io_error(root, "walk for fsync", exc) from exc
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, followlinks=False, onerror=_raise_walk_error
+    ):
         dirnames.sort()
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
@@ -155,7 +207,7 @@ def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
             fh.flush()
-            os.fsync(fh.fileno())
+            _fsync_fd(fh.fileno(), path, kind="json")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         _fsync_dir(parent)
@@ -168,6 +220,7 @@ def _copy_file_verified(src: str, dst: str) -> str:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy2(src, dst)
     _fsync_file(dst)
+    _fsync_dir(os.path.dirname(dst))
     return _sha256_file(dst)
 
 
@@ -176,6 +229,7 @@ def _copy_tree_verified(src: str, dst: str) -> str:
         _remove_any(dst)
     shutil.copytree(src, dst, symlinks=True)
     _fsync_tree(dst)
+    _fsync_dir(os.path.dirname(dst))
     return _tree_digest(dst)
 
 
@@ -222,37 +276,96 @@ def read_active_marker(runner: common.CommandRunner) -> dict[str, Any] | None:
         return {"_path": path, "corrupt": True, "error": str(exc)}
 
 
+def _ensure_dirs_tracked(path: str, mode: int, created: list[str]) -> None:
+    """Create missing directories and record only the directories we created.
+
+    Existing parents are never chmod'ed or recorded, so cleanup can only touch
+    paths that did not exist before this transaction.
+    """
+    target = os.path.abspath(path)
+    missing: list[str] = []
+    cur = target
+    while cur and cur != "/" and not os.path.lexists(cur):
+        missing.append(cur)
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    if cur and os.path.lexists(cur) and not os.path.isdir(cur):
+        raise OSError(errno.ENOTDIR, f"path exists and is not a directory: {cur}", cur)
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, mode)
+        except FileExistsError:
+            if os.path.islink(directory) or not os.path.isdir(directory):
+                raise OSError(
+                    errno.ENOTDIR,
+                    f"path exists and is not a directory: {directory}",
+                    directory,
+                )
+            continue
+        created.append(directory)
+        os.chmod(directory, mode)
+
+
 def try_acquire_active_marker(
     runner: common.CommandRunner,
     *,
     backup_dir: str,
     purpose: str,
 ) -> dict[str, Any] | None:
-    """Atomically create the active marker; return None if one already exists."""
+    """Atomically create the active marker; return None if one already exists.
+
+    Only directories created for this marker are recorded in the marker's
+    ``created_dirs`` list for later targeted cleanup.  If marker write/fsync
+    fails, the newly created marker (and empty created parents) are removed on
+    a best-effort basis; prior directories are never touched.
+    """
     path = active_marker_path(runner)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    payload = {
-        "schema": ACTIVE_MARKER_SCHEMA,
-        "backup_dir": os.path.abspath(backup_dir),
-        "manifest_path": os.path.join(os.path.abspath(backup_dir), "manifest.json"),
-        "pid": os.getpid(),
-        "root": runner.root or "/",
-        "purpose": purpose,
-        "started_utc": common.utc_now_iso(),
-        "status": "starting",
-    }
+    parent = os.path.dirname(path)
+    created_dirs: list[str] = []
+    marker_created = False
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return None
-    try:
-        data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    _fsync_dir(os.path.dirname(path))
-    return payload
+        _ensure_dirs_tracked(parent, 0o700, created_dirs)
+        for created_parent in sorted({os.path.dirname(d) for d in created_dirs}):
+            _fsync_dir(created_parent)
+        payload = {
+            "schema": ACTIVE_MARKER_SCHEMA,
+            "backup_dir": os.path.abspath(backup_dir),
+            "manifest_path": os.path.join(os.path.abspath(backup_dir), "manifest.json"),
+            "pid": os.getpid(),
+            "root": runner.root or "/",
+            "purpose": purpose,
+            "started_utc": common.utc_now_iso(),
+            "status": "starting",
+            "created_dirs": list(created_dirs),
+        }
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return None
+        marker_created = True
+        try:
+            data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            os.write(fd, data)
+            _fsync_fd(fd, path, kind="active-marker")
+        finally:
+            os.close(fd)
+        _fsync_dir(parent)
+        return payload
+    except BaseException:
+        if marker_created:
+            try:
+                if os.path.lexists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+            try:
+                _fsync_dir(parent)
+            except OSError:
+                pass
+        _prune_created_dirs(created_dirs)
+        raise
 
 
 def update_active_marker(runner: common.CommandRunner, payload: dict[str, Any]) -> None:
@@ -265,19 +378,29 @@ def update_active_marker(runner: common.CommandRunner, payload: dict[str, Any]) 
     _atomic_write_json(active_marker_path(runner), clean)
 
 
-def _prune_empty_dirs(start: str) -> None:
-    cur = start
-    while cur and cur != "/":
+def _prune_created_dirs(created: Iterable[str]) -> list[str]:
+    """Remove only listed directories that are empty and still directories.
+
+    Never climbs to parents and never removes preexisting paths or non-empty
+    evidence directories.  Returns the directories actually removed.
+    """
+    removed: list[str] = []
+    unique = sorted(
+        {os.path.abspath(p) for p in created if p},
+        key=lambda p: (p.count(os.sep), len(p)),
+        reverse=True,
+    )
+    for directory in unique:
         try:
-            if not os.path.isdir(cur) or os.listdir(cur):
-                break
-            os.rmdir(cur)
+            if os.path.islink(directory) or not os.path.isdir(directory):
+                continue
+            if os.listdir(directory):
+                continue
+            os.rmdir(directory)
+            removed.append(directory)
         except OSError:
-            break
-        nxt = os.path.dirname(cur)
-        if nxt == cur:
-            break
-        cur = nxt
+            continue
+    return removed
 
 
 def clear_active_marker(
@@ -288,17 +411,37 @@ def clear_active_marker(
     path = active_marker_path(runner)
     if not os.path.lexists(path):
         return
+    marker = read_active_marker(runner) or {}
     if backup_dir is not None:
-        marker = read_active_marker(runner) or {}
         if marker.get("backup_dir") not in (None, os.path.abspath(backup_dir)):
             return
+    created_dirs = marker.get("created_dirs") or []
+    if not isinstance(created_dirs, list):
+        created_dirs = []
     parent = os.path.dirname(path)
+    parent_abs = os.path.abspath(parent)
+    safe_created: list[str] = []
+    for item in created_dirs:
+        if not isinstance(item, str) or not os.path.isabs(item):
+            continue
+        candidate = os.path.abspath(item)
+        # Marker-created state directories must be ancestors of the marker
+        # directory itself (never arbitrary paths from a tampered marker).
+        if candidate == parent_abs or parent_abs.startswith(candidate.rstrip("/") + "/"):
+            safe_created.append(candidate)
+    created_dirs = safe_created
     try:
         os.unlink(path)
-        _fsync_dir(parent)
     except FileNotFoundError:
         pass
-    _prune_empty_dirs(parent)
+    fsync_error: OSError | None = None
+    try:
+        _fsync_dir(parent)
+    except OSError as exc:
+        fsync_error = exc
+    _prune_created_dirs([str(d) for d in created_dirs])
+    if fsync_error is not None:
+        raise fsync_error
 
 
 # --------------------------------------------------------------------------- #
@@ -378,14 +521,24 @@ class SetupTransaction:
         self.data: dict[str, Any] = {}
         self._marker_payload: dict[str, Any] | None = None
         self._prepared = False
+        self._backup_dir_preexisting = (
+            os.path.isdir(self.backup_dir) and not os.path.islink(self.backup_dir)
+        )
+        self._created_dirs: list[str] = []
+        self.cleanup_report: dict[str, Any] = {}
 
     # -- lifecycle ---------------------------------------------------------
     def acquire(self) -> None:
-        marker = try_acquire_active_marker(
-            self.runner,
-            backup_dir=self.backup_dir,
-            purpose=self.purpose,
-        )
+        try:
+            marker = try_acquire_active_marker(
+                self.runner,
+                backup_dir=self.backup_dir,
+                purpose=self.purpose,
+            )
+        except OSError as exc:
+            raise common.OpsError(
+                f"failed to create durable setup transaction marker: {exc}"
+            ) from exc
         if marker is None:
             raise common.OpsError(
                 "another setup transaction is already active "
@@ -399,11 +552,32 @@ class SetupTransaction:
             raise common.OpsError("internal: dry-run transaction cannot write backups")
         if not self._marker_payload:
             self.acquire()
-        os.makedirs(self.files_dir, mode=0o700, exist_ok=True)
-        os.makedirs(self.displaced_dir, mode=0o700, exist_ok=True)
-        os.makedirs(self.staging_dir, mode=0o700, exist_ok=True)
-        os.makedirs(self.rolled_back_dir, mode=0o700, exist_ok=True)
-        os.chmod(self.backup_dir, 0o700)
+        if self._backup_dir_preexisting:
+            if os.path.islink(self.backup_dir) or not os.path.isdir(self.backup_dir):
+                raise common.OpsError(
+                    f"backup path changed while preparing transaction: {self.backup_dir}"
+                )
+            if os.listdir(self.backup_dir):
+                raise common.OpsError(
+                    f"previously empty backup directory became non-empty; refusing to mix evidence: "
+                    f"{self.backup_dir}"
+                )
+        else:
+            if os.path.lexists(self.backup_dir):
+                raise common.OpsError(
+                    f"backup path appeared concurrently; refusing to touch it: {self.backup_dir}"
+                )
+            _ensure_dirs_tracked(self.backup_dir, 0o700, self._created_dirs)
+        for directory in (
+            self.files_dir,
+            self.displaced_dir,
+            self.staging_dir,
+            self.rolled_back_dir,
+        ):
+            _ensure_dirs_tracked(directory, 0o700, self._created_dirs)
+        # Make created directory entries durable before any backup or manifest.
+        for parent in sorted({os.path.dirname(d) for d in self._created_dirs}):
+            _fsync_dir(parent)
 
         normalized: list[dict[str, Any]] = []
         seen_live: set[str] = set()
@@ -478,19 +652,93 @@ class SetupTransaction:
         self.data["phase"] = "done"
         self.data["completed_utc"] = common.utc_now_iso()
         self._write_manifest()
-        clear_active_marker(self.runner, backup_dir=self.backup_dir)
-
-    def abort_before_change(self) -> None:
-        """Clean up a transaction that failed before any live mutation."""
-        if any(e.get("dirty") for e in self.entries):
-            return
-        clear_active_marker(self.runner, backup_dir=self.backup_dir)
         try:
-            if os.path.isdir(self.backup_dir):
+            clear_active_marker(self.runner, backup_dir=self.backup_dir)
+        except OSError as exc:
+            # The committed manifest is durable; a marker cleanup failure must
+            # not roll back a completed transaction.  The stale marker is
+            # safely recognised/cleared by the next setup recovery.
+            self.cleanup_report = {
+                "commit_marker_cleanup_warning": str(exc),
+                "backup_dir": self.backup_dir,
+            }
+
+    def abort_before_change(self) -> dict[str, Any]:
+        """Clean up only transaction-created paths after a pre-live failure.
+
+        Preexisting parents (including an explicitly supplied empty backup
+        directory) keep their modes and are never deleted; prior evidence is
+        never touched.  If cleanup fails, the active marker and remaining
+        evidence are preserved for interrupted-setup recovery and no exception
+        masks the original failure.
+        """
+        report: dict[str, Any] = {
+            "skipped": False,
+            "removed": [],
+            "errors": [],
+            "marker_cleared": False,
+        }
+        if any(e.get("dirty") for e in self.entries):
+            report["skipped"] = True
+            self.cleanup_report = report
+            return report
+        marker = read_active_marker(self.runner)
+        # Detach hardlink backup snapshots first so a cleanup failure cannot
+        # leave extra links (nlink/metadata drift) on live originals while
+        # still preserving independent backup evidence.
+        try:
+            _detach_hardlink_backups(self.backup_dir, self.entries)
+        except OSError as exc:
+            report["errors"].append(f"backup hardlink detach failed: {exc}")
+        backup_cleanup_error: BaseException | None = None
+        created_abs = {os.path.abspath(d) for d in self._created_dirs}
+        backup_owned = os.path.abspath(self.backup_dir) in created_abs
+        try:
+            if self._backup_dir_preexisting:
+                # The directory existed empty before this transaction: remove
+                # only entries this transaction creates, keep the directory
+                # itself and its mode untouched.  Unknown files are preserved.
+                for name in (
+                    "files",
+                    "displaced",
+                    "staging",
+                    "rolled-back",
+                    "manifest.json",
+                    "manifest.tsv",
+                ):
+                    target = os.path.join(self.backup_dir, name)
+                    if os.path.lexists(target):
+                        _remove_any(target)
+                        report["removed"].append(target)
+            elif backup_owned and os.path.lexists(self.backup_dir):
+                if os.path.islink(self.backup_dir) or not os.path.isdir(self.backup_dir):
+                    raise OSError(
+                        errno.ENOTDIR,
+                        f"transaction backup path is not a directory: {self.backup_dir}",
+                        self.backup_dir,
+                    )
                 shutil.rmtree(self.backup_dir)
-        except OSError:
-            pass
-        _prune_empty_dirs(os.path.dirname(self.backup_dir))
+                report["removed"].append(self.backup_dir)
+            elif not backup_owned and os.path.lexists(self.backup_dir):
+                raise OSError(
+                    errno.EEXIST,
+                    f"backup path was not created by this transaction; preserved: {self.backup_dir}",
+                    self.backup_dir,
+                )
+        except BaseException as exc:
+            backup_cleanup_error = exc
+            report["errors"].append(f"backup cleanup failed: {exc}")
+        _prune_created_dirs(self._created_dirs)
+        if backup_cleanup_error is None:
+            try:
+                clear_active_marker(self.runner, backup_dir=self.backup_dir)
+                report["marker_cleared"] = True
+            except BaseException as exc:
+                report["errors"].append(f"active marker cleanup failed: {exc}")
+        else:
+            report["marker_preserved"] = marker is not None
+        self.cleanup_report = report
+        return report
 
     def _write_manifest(self) -> None:
         self.data["entries"] = self.entries
@@ -518,7 +766,7 @@ class SetupTransaction:
                         str(e.get("symlink_target") or ""),
                     ]) + "\n")
                 fh.flush()
-                os.fsync(fh.fileno())
+                _fsync_fd(fh.fileno(), tsv, kind="manifest-tsv")
             os.chmod(tmp, 0o600)
             os.replace(tmp, tsv)
             _fsync_dir(self.backup_dir)
@@ -619,14 +867,17 @@ class SetupTransaction:
                     # For artifacts replaced atomically (configs, startup JSON)
                     # a hardlink snapshot keeps the original inode reachable
                     # for exact rollback while the live path is replaced.
+                    # Only unsupported hardlink creation falls back; fsync
+                    # failures must fail closed.
                     try:
                         os.link(live, backup_abs)
-                        _fsync_file(backup_abs)
-                        copied = _sha256_file(backup_abs)
-                        entry["backup_hardlinked"] = True
                     except OSError:
                         if os.path.lexists(backup_abs):
                             os.unlink(backup_abs)
+                    else:
+                        _fsync_file(backup_abs)
+                        copied = _sha256_file(backup_abs)
+                        entry["backup_hardlinked"] = True
                 if copied is None:
                     copied = _copy_file_verified(live, backup_abs)
                 if copied != digest:
@@ -838,7 +1089,7 @@ class SetupTransaction:
                 else:
                     fh.write(data)
                 fh.flush()
-                os.fsync(fh.fileno())
+                _fsync_fd(fh.fileno(), tmp, kind="staged-file")
             os.chmod(tmp, desired_mode)
             self._swap_in(tmp, live, entry)
         except BaseException:
@@ -865,7 +1116,7 @@ class SetupTransaction:
             fd = os.open(live, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             os.write(fd, data)
-            os.fsync(fd)
+            _fsync_fd(fd, live, kind="in-place-file")
         finally:
             os.close(fd)
         st_after = os.lstat(live)
@@ -1158,7 +1409,7 @@ def _restore_entry(
             fd = os.open(live, os.O_WRONLY | os.O_TRUNC)
             try:
                 os.write(fd, payload)
-                os.fsync(fd)
+                _fsync_fd(fd, live, kind="restored-in-place-file")
             finally:
                 os.close(fd)
             _apply_metadata(live, entry)
@@ -1358,15 +1609,34 @@ def restore_manifest(
         return report
 
     if report["verified"]:
-        _detach_hardlink_backups(backup_abs, entries)
-        manifest["status"] = "rolled_back"
-        manifest["phase"] = "rolled_back"
-        manifest["rollback"] = report
-        manifest["rolled_back_utc"] = report["completed_utc"]
-        if write_manifest:
-            _atomic_write_json(os.path.join(backup_abs, "manifest.json"), manifest)
-        clear_active_marker(runner, backup_dir=backup_abs)
-        return report
+        try:
+            _detach_hardlink_backups(backup_abs, entries)
+            manifest["status"] = "rolled_back"
+            manifest["phase"] = "rolled_back"
+            manifest["rollback"] = report
+            manifest["rolled_back_utc"] = report["completed_utc"]
+            if write_manifest:
+                _atomic_write_json(os.path.join(backup_abs, "manifest.json"), manifest)
+        except BaseException as exc:
+            report["errors"].append(f"rollback finalization durability failed: {exc}")
+            report["verified"] = False
+        else:
+            try:
+                clear_active_marker(runner, backup_dir=backup_abs)
+            except OSError as exc:
+                # Restore itself is verified; leave any remaining marker for
+                # the next interrupted-setup recovery instead of masking it.
+                report.setdefault("warnings", []).append(
+                    f"active marker cleanup failed: {exc}"
+                )
+                if write_manifest:
+                    try:
+                        _atomic_write_json(
+                            os.path.join(backup_abs, "manifest.json"), manifest
+                        )
+                    except OSError:
+                        pass
+            return report
 
     manifest["status"] = "rollback_failed"
     manifest["phase"] = "rollback_failed"
@@ -1376,20 +1646,23 @@ def restore_manifest(
         try:
             _atomic_write_json(os.path.join(backup_abs, "manifest.json"), manifest)
             _atomic_write_json(os.path.join(backup_abs, "rollback-failed.json"), report)
-        except OSError:
-            pass
+        except OSError as exc:
+            report["errors"].append(f"rollback failure evidence write failed: {exc}")
         # Make a failed explicit rollback visible to the next setup so it
         # cannot silently stack changes on top of unresolved evidence.
-        marker = read_active_marker(runner)
-        if marker is None:
-            marker = try_acquire_active_marker(
-                runner, backup_dir=backup_abs, purpose=manifest.get("purpose", "setup")
-            )
-        if marker is not None and marker.get("backup_dir") in (None, backup_abs):
-            marker = dict(marker)
-            marker["manifest_path"] = os.path.join(backup_abs, "manifest.json")
-            marker["status"] = "rollback_failed"
-            update_active_marker(runner, marker)
+        try:
+            marker = read_active_marker(runner)
+            if marker is None:
+                marker = try_acquire_active_marker(
+                    runner, backup_dir=backup_abs, purpose=manifest.get("purpose", "setup")
+                )
+            if marker is not None and marker.get("backup_dir") in (None, backup_abs):
+                marker = dict(marker)
+                marker["manifest_path"] = os.path.join(backup_abs, "manifest.json")
+                marker["status"] = "rollback_failed"
+                update_active_marker(runner, marker)
+        except OSError as exc:
+            report["errors"].append(f"active marker update failed: {exc}")
     # Never delete the backup directory or active marker on failure: the
     # evidence and recovery path must survive for the operator.
     raise RollbackError(
@@ -1548,6 +1821,15 @@ def recover_interrupted_setup(
             f"another setup appears to be running (pid {pid}, backup {backup_dir}); "
             "refusing to start a concurrent transaction"
         )
+    def _clear_marker() -> None:
+        try:
+            clear_active_marker(runner, backup_dir=backup_dir)
+        except OSError as exc:
+            raise common.OpsError(
+                f"failed to clear interrupted setup marker for {backup_dir}: {exc}; "
+                f"evidence preserved at {backup_dir}; recovery: {cmd}"
+            ) from exc
+
     manifest = info.get("manifest")
     if manifest is None:
         # The manifest is written before the first live change.  If it is
@@ -1563,7 +1845,7 @@ def recover_interrupted_setup(
                     "interrupted setup marker found with no completed backup manifest; "
                     f"dry-run made no changes. Re-run with --apply to clear stale state ({backup_dir})"
                 )
-            clear_active_marker(runner, backup_dir=backup_dir)
+            _clear_marker()
             return {
                 "action": "cleared_stale_marker",
                 "backup_dir": backup_dir,
@@ -1584,7 +1866,7 @@ def recover_interrupted_setup(
                 "dry_run": True,
                 "recovery_command": cmd,
             }
-        clear_active_marker(runner, backup_dir=backup_dir)
+        _clear_marker()
         return {
             "action": f"cleared_{status}_marker",
             "backup_dir": backup_dir,
@@ -1609,6 +1891,12 @@ def recover_interrupted_setup(
             f"failed to recover interrupted previous setup at {backup_dir}: {exc}; "
             f"evidence preserved at {backup_dir}; recovery: {cmd}"
         ) from exc
+    if read_active_marker(runner) is not None:
+        raise common.OpsError(
+            f"interrupted previous setup at {backup_dir} was rolled back but the "
+            f"active marker could not be cleared; evidence preserved at {backup_dir}; "
+            f"recovery: {cmd}"
+        )
     return {
         "action": "rolled_back_interrupted_setup",
         "backup_dir": backup_dir,

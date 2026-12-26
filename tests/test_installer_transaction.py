@@ -19,13 +19,16 @@ sudo, mounts, EFI, NVRAM, trust or system mutations.
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
 import pathlib
 import plistlib
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -120,6 +123,18 @@ def strip_root_to_fresh(root: pathlib.Path) -> None:
             os.unlink(link)
 
 
+def release_expected_trust_hashes(release_dir: pathlib.Path) -> list[str]:
+    hashes: set[str] = set()
+    gpu_root = release_dir / "PhxGPU"
+    for rel in list(common.CORE_TRUST_IMAGES) + list(common.OPTIONAL_TRUST_IMAGES):
+        candidate = gpu_root / rel
+        if candidate.is_file():
+            info = common.parse_macho_info(str(candidate))
+            if info.get("cdhash20"):
+                hashes.add(info["cdhash20"])
+    return sorted(hashes)
+
+
 def make_strict_runner(
     root: pathlib.Path,
     *,
@@ -131,6 +146,8 @@ def make_strict_runner(
     fail_tokens: list[str] | None = None,
     fail_predicate=None,
     auxkc_rows_override: list[tuple[str, str, str]] | None = None,
+    events: list[dict] | None = None,
+    on_create=None,
 ) -> tuple[common.CommandRunner, dict]:
     """Strict mock toolchain that rejects undocumented kmutil/codesign syntax."""
     inner = onb_test.make_runner(root, boot_args=boot_args)
@@ -144,6 +161,7 @@ def make_strict_runner(
         "verify_targets": [],
         "plutil_targets": [],
         "launchctl_cmds": [],
+        "events": events if events is not None else [],
     }
     auxkc_rows = auxkc_rows_override or [
         ("com.luuumi.PhxAccel", "0.3", "/Library/Extensions/PhxAccel.kext"),
@@ -196,6 +214,7 @@ def make_strict_runner(
                         and cmd[3] == "x86_64" and cmd[4] == "-A"):
                     return common.CmdResult(2, "", "kmutil: invalid inspect syntax")
                 path = cmd[5]
+                state["events"].append({"kind": "inspect", "path": path})
                 if kmutil_inspect_mode == "fail":
                     return common.CmdResult(1, "", "kmutil inspect failed")
                 if os.path.isfile(path):
@@ -252,6 +271,15 @@ def make_strict_runner(
                     return common.CmdResult(2, "", "kmutil: missing -A or --bundle-path")
                 if os.path.abspath(cand) == os.path.abspath(root / common.AUXKC_PATH.lstrip("/")):
                     return common.CmdResult(2, "", "kmutil: refusing to write live AuxKC path")
+                state["events"].append({
+                    "kind": "create",
+                    "candidate": cand,
+                    "bundle_paths": list(bundle_paths),
+                })
+                if on_create is not None:
+                    probe = on_create(cmd, cand, list(bundle_paths))
+                    if isinstance(probe, common.CmdResult):
+                        return probe
                 if kmutil_create_mode == "fail":
                     return common.CmdResult(1, "", "kmutil: simulated create failure")
                 rows_out = []
@@ -508,6 +536,212 @@ class TestFreshAndUpgrade(InstallerTransactionCase):
         self.assertEqual(tree_snapshot(self.root, include_inode=True), snap1)
         self.assertEqual(rep2["transaction"]["dirty_entries"], 0)
 
+    def test_kmutil_create_reads_final_kext_contents_fresh_and_candidate_checked_before_publish(self):
+        self.make_prepared_root(fresh=True)
+        expected_hashes = release_expected_trust_hashes(self.release_dir)
+        release_phxaccel = self.release_dir / common.PHXACCEL_KEXT.lstrip("/")
+        self.assertTrue(release_phxaccel.is_dir())
+        required_live = {
+            bid: self.root / sys_path.lstrip("/")
+            for bid, sys_path in common.AUXKC_KEXT_PATHS.items()
+        }
+        preserved_ids = (
+            "com.apple.driver.AppleMobileDevice",
+            "com.highpoint-tech.kext.HighPointIOP",
+            "com.highpoint-tech.kext.HighPointRR",
+        )
+        preserved_before = {
+            bid: tree_snapshot(required_live[bid], include_inode=False)
+            for bid in preserved_ids
+        }
+        auxkc_path = self.root / common.AUXKC_PATH.lstrip("/")
+        observed: dict = {}
+        events: list[dict] = []
+
+        def on_create(cmd, candidate, bundle_paths):
+            self.assertFalse(
+                os.path.lexists(candidate),
+                "candidate staging file must not exist before kmutil create",
+            )
+            self.assertEqual(
+                {os.path.abspath(bp) for bp in bundle_paths},
+                {os.path.abspath(str(p)) for p in required_live.values()},
+            )
+            trust_plist = required_live["com.nullarc.NMTrustList"] / "Contents" / "Info.plist"
+            observed["trust_hashes"] = sorted(
+                common.read_trust_list_cdhashes(str(trust_plist))
+            )
+            observed["trust_info_sha"] = common.sha256_file(str(trust_plist))
+            observed["phxaccel_tree"] = tree_snapshot(
+                required_live["com.luuumi.PhxAccel"], include_inode=False
+            )
+            observed["preserved"] = {
+                bid: tree_snapshot(required_live[bid], include_inode=False)
+                for bid in preserved_ids
+            }
+            observed["auxkc_at_create"] = (
+                auxkc_path.read_bytes() if auxkc_path.exists() else None
+            )
+
+        runner, state = make_strict_runner(
+            self.root, events=events, on_create=on_create
+        )
+        orig_install_file = tx.SetupTransaction.install_file
+
+        def recording_install_file(txn_self, live_path, **kwargs):
+            if os.path.abspath(live_path) == os.path.abspath(str(auxkc_path)):
+                candidate = next(
+                    e["candidate"] for e in state["events"] if e["kind"] == "create"
+                )
+                self.assertTrue(os.path.isfile(candidate))
+                observed["auxkc_before_publish"] = (
+                    auxkc_path.read_bytes() if auxkc_path.exists() else None
+                )
+                observed["candidate_at_publish"] = pathlib.Path(candidate).read_bytes()
+                state["events"].append({
+                    "kind": "publish_auxkc",
+                    "candidate": candidate,
+                    "final_existed": os.path.lexists(str(auxkc_path)),
+                })
+            return orig_install_file(txn_self, live_path, **kwargs)
+
+        with mock.patch.object(
+            tx.SetupTransaction, "install_file", new=recording_install_file
+        ):
+            rep = self.run_setup_apply(
+                runner, backup_dir=str(self.tmp / "content-fresh-backup")
+            )
+        self.assertTrue(rep["applied"])
+        create_event = next(e for e in state["events"] if e["kind"] == "create")
+        candidate = create_event["candidate"]
+        inspect_index = next(
+            i for i, e in enumerate(state["events"])
+            if e["kind"] == "inspect"
+            and os.path.abspath(e["path"]) == os.path.abspath(candidate)
+        )
+        create_index = state["events"].index(create_event)
+        publish_index = next(
+            i for i, e in enumerate(state["events"]) if e["kind"] == "publish_auxkc"
+        )
+        self.assertLess(create_index, inspect_index)
+        self.assertLess(inspect_index, publish_index)
+
+        self.assertEqual(observed["trust_hashes"], expected_hashes)
+        self.assertEqual(
+            observed["phxaccel_tree"],
+            tree_snapshot(release_phxaccel, include_inode=False),
+        )
+        self.assertEqual(observed["preserved"], preserved_before)
+        self.assertIsNone(observed["auxkc_at_create"])
+        self.assertIsNone(observed["auxkc_before_publish"])
+        self.assertEqual(observed["candidate_at_publish"], pathlib.Path(candidate).read_bytes())
+        self.assertEqual(auxkc_path.read_bytes(), pathlib.Path(candidate).read_bytes())
+        self.assertEqual(
+            common.sha256_file(str(auxkc_path)), common.sha256_file(candidate)
+        )
+
+    def test_kmutil_create_reads_final_kext_contents_upgrade_and_candidate_checked_before_publish(self):
+        self.make_prepared_root(fresh=False, caches=True)
+        expected_hashes = release_expected_trust_hashes(self.release_dir)
+        release_phxaccel = self.release_dir / common.PHXACCEL_KEXT.lstrip("/")
+        required_live = {
+            bid: self.root / sys_path.lstrip("/")
+            for bid, sys_path in common.AUXKC_KEXT_PATHS.items()
+        }
+        preserved_ids = (
+            "com.apple.driver.AppleMobileDevice",
+            "com.highpoint-tech.kext.HighPointIOP",
+            "com.highpoint-tech.kext.HighPointRR",
+        )
+        # Make upgrade state clearly stale so create must read the newly
+        # installed final contents, not pre-existing root contents.
+        (required_live["com.luuumi.PhxAccel"] / "STALE_MARKER").write_text(
+            "stale-phxaccel\n", encoding="utf-8"
+        )
+        trust_plist = required_live["com.nullarc.NMTrustList"] / "Contents" / "Info.plist"
+        trust_plist.write_text(
+            common.render_trust_list_plist(["22" * 20]), encoding="utf-8"
+        )
+        preserved_before = {
+            bid: tree_snapshot(required_live[bid], include_inode=False)
+            for bid in preserved_ids
+        }
+        auxkc_path = self.root / common.AUXKC_PATH.lstrip("/")
+        auxkc_before = auxkc_path.read_bytes()
+        observed: dict = {}
+        events: list[dict] = []
+
+        def on_create(cmd, candidate, bundle_paths):
+            self.assertFalse(os.path.lexists(candidate))
+            self.assertEqual(
+                {os.path.abspath(bp) for bp in bundle_paths},
+                {os.path.abspath(str(p)) for p in required_live.values()},
+            )
+            observed["trust_hashes"] = sorted(
+                common.read_trust_list_cdhashes(str(trust_plist))
+            )
+            observed["phxaccel_tree"] = tree_snapshot(
+                required_live["com.luuumi.PhxAccel"], include_inode=False
+            )
+            observed["preserved"] = {
+                bid: tree_snapshot(required_live[bid], include_inode=False)
+                for bid in preserved_ids
+            }
+            observed["auxkc_at_create"] = auxkc_path.read_bytes()
+
+        runner, state = make_strict_runner(
+            self.root, events=events, on_create=on_create
+        )
+        orig_install_file = tx.SetupTransaction.install_file
+
+        def recording_install_file(txn_self, live_path, **kwargs):
+            if os.path.abspath(live_path) == os.path.abspath(str(auxkc_path)):
+                candidate = next(
+                    e["candidate"] for e in state["events"] if e["kind"] == "create"
+                )
+                self.assertTrue(os.path.isfile(candidate))
+                observed["auxkc_before_publish"] = auxkc_path.read_bytes()
+                observed["candidate_at_publish"] = pathlib.Path(candidate).read_bytes()
+                state["events"].append({
+                    "kind": "publish_auxkc",
+                    "candidate": candidate,
+                    "final_existed": True,
+                })
+            return orig_install_file(txn_self, live_path, **kwargs)
+
+        with mock.patch.object(
+            tx.SetupTransaction, "install_file", new=recording_install_file
+        ):
+            rep = self.run_setup_apply(
+                runner, backup_dir=str(self.tmp / "content-upgrade-backup")
+            )
+        self.assertTrue(rep["applied"])
+        create_event = next(e for e in state["events"] if e["kind"] == "create")
+        candidate = create_event["candidate"]
+        inspect_index = next(
+            i for i, e in enumerate(state["events"])
+            if e["kind"] == "inspect"
+            and os.path.abspath(e["path"]) == os.path.abspath(candidate)
+        )
+        create_index = state["events"].index(create_event)
+        publish_index = next(
+            i for i, e in enumerate(state["events"]) if e["kind"] == "publish_auxkc"
+        )
+        self.assertLess(create_index, inspect_index)
+        self.assertLess(inspect_index, publish_index)
+
+        self.assertEqual(observed["trust_hashes"], expected_hashes)
+        self.assertEqual(
+            observed["phxaccel_tree"],
+            tree_snapshot(release_phxaccel, include_inode=False),
+        )
+        self.assertFalse((required_live["com.luuumi.PhxAccel"] / "STALE_MARKER").exists())
+        self.assertEqual(observed["preserved"], preserved_before)
+        self.assertEqual(observed["auxkc_at_create"], auxkc_before)
+        self.assertEqual(observed["auxkc_before_publish"], auxkc_before)
+        self.assertEqual(observed["candidate_at_publish"], pathlib.Path(candidate).read_bytes())
+        self.assertEqual(auxkc_path.read_bytes(), pathlib.Path(candidate).read_bytes())
+
     def test_dry_run_zero_writes_and_plans_full_backup_rollback(self):
         self.make_prepared_root(fresh=True, efi=True)
         efi = str(self.tmp / "efi" / "EFI_MOUNT")
@@ -744,6 +978,393 @@ class TestFaultInjectionAndRollback(InstallerTransactionCase):
         )
 
 
+class TestDurabilityAndCleanup(InstallerTransactionCase):
+    def test_fsync_helpers_fail_closed_and_only_unsupported_dir_sync_ignored(self):
+        with tempfile.TemporaryDirectory(prefix="tx-fsync-") as td:
+            base = pathlib.Path(td)
+            target_file = base / "file.bin"
+            target_file.write_bytes(b"payload")
+            target_dir = base / "dir"
+            target_dir.mkdir()
+            for err in (errno.EIO, errno.ENOSPC):
+                with mock.patch.object(
+                    tx.os, "fsync", side_effect=OSError(err, f"injected {errno.errorcode[err]}")
+                ):
+                    with self.assertRaises(OSError) as file_ctx:
+                        tx._fsync_file(str(target_file))
+                    self.assertEqual(file_ctx.exception.errno, err)
+                    self.assertIn(str(target_file), str(file_ctx.exception))
+                    with self.assertRaises(OSError) as dir_ctx:
+                        tx._fsync_dir(str(target_dir))
+                    self.assertEqual(dir_ctx.exception.errno, err)
+            for err in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                with mock.patch.object(tx.os, "fsync", side_effect=OSError(err, "unsupported")):
+                    with self.assertRaises(OSError) as file_ctx:
+                        tx._fsync_file(str(target_file))
+                    self.assertEqual(file_ctx.exception.errno, err)
+                    self.assertFalse(tx._fsync_dir(str(target_dir)))
+            with mock.patch.object(
+                tx.os, "open", side_effect=OSError(errno.EACCES, "denied")
+            ):
+                with self.assertRaises(OSError):
+                    tx._fsync_file(str(target_file))
+                with self.assertRaises(OSError):
+                    tx._fsync_dir(str(target_dir))
+        self.assertEqual(
+            tx._DIR_SYNC_UNSUPPORTED_ERRNOS,
+            frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}),
+        )
+
+    def test_backup_and_manifest_fsync_eio_enospc_fail_before_live_changes(self):
+        cases = [
+            ("backup-file-eio-explicit", errno.EIO, "backup_file", True),
+            ("backup-file-enospc-default", errno.ENOSPC, "backup_file", False),
+            ("manifest-eio-default", errno.EIO, "manifest_json", False),
+            ("manifest-enospc-explicit", errno.ENOSPC, "manifest_json", True),
+        ]
+        for label, err, target, explicit in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self.make_prepared_root(fresh=True)
+                before = tree_snapshot(self.root)
+                backup = self.tmp / "sync-backup" if explicit else None
+                runner, state = make_strict_runner(self.root)
+                real_file = tx._fsync_file
+                real_fd = tx._fsync_fd
+
+                def fail_file(path):
+                    if target == "backup_file" and f"{os.sep}files{os.sep}" in path:
+                        raise OSError(err, os.strerror(err), path)
+                    return real_file(path)
+
+                def fail_fd(fd, path, **kwargs):
+                    if (
+                        target == "manifest_json"
+                        and kwargs.get("kind") == "json"
+                        and path.endswith("manifest.json")
+                    ):
+                        raise OSError(err, os.strerror(err), path)
+                    return real_fd(fd, path, **kwargs)
+
+                ctx = (
+                    mock.patch.object(tx, "_fsync_file", side_effect=fail_file)
+                    if target == "backup_file"
+                    else mock.patch.object(tx, "_fsync_fd", side_effect=fail_fd)
+                )
+                kwargs = {
+                    "release_dir": str(self.release_dir),
+                    "dry_run": False,
+                    "rebuild_auxkc": True,
+                }
+                if explicit:
+                    kwargs["backup_dir"] = str(backup)
+                with ctx:
+                    with self.assertRaises(common.OpsError) as exc_ctx:
+                        onboarding_ops.run_setup(runner, **kwargs)
+                msg = str(exc_ctx.exception)
+                self.assertIn("failed to prepare durable backup transaction", msg)
+                self.assertTrue(errno.errorcode[err] in msg or os.strerror(err) in msg, msg)
+                self.assertEqual(tree_snapshot(self.root), before)
+                self.assertFalse((self.root / "private").exists())
+                if explicit:
+                    self.assertFalse(backup.exists())
+                self.assertEqual(state["signed_paths"], [])
+                self.assertEqual(state["create_cmds"], [])
+                self.assertIsNone(tx.detect_interrupted_setup(runner))
+                # Once I/O works again, a fresh transaction succeeds cleanly.
+                runner2, _ = make_strict_runner(self.root)
+                rep = self.run_setup_apply(
+                    runner2, backup_dir=str(self.tmp / "after-sync-failure")
+                )
+                self.assertTrue(rep["applied"])
+
+    def test_explicit_preexisting_empty_backup_dir_keeps_mode_and_is_reused(self):
+        self.make_prepared_root(fresh=True)
+        backup = self.tmp / "explicit-empty-backup"
+        backup.mkdir(mode=0o750)
+        backup.chmod(0o750)
+        before = tree_snapshot(self.root)
+        runner, state = make_strict_runner(self.root, fail_tokens=["--force --sign"])
+        with self.assertRaises(common.OpsError):
+            onboarding_ops.run_setup(
+                runner,
+                release_dir=str(self.release_dir),
+                dry_run=False,
+                rebuild_auxkc=True,
+                backup_dir=str(backup),
+            )
+        self.assertEqual(tree_snapshot(self.root), before)
+        self.assertTrue(backup.is_dir())
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o750)
+        self.assertEqual(list(backup.iterdir()), [])
+        self.assertIsNone(tx.detect_interrupted_setup(runner))
+        self.assertEqual(state["create_cmds"], [])
+
+        # A successful setup reuses the same explicit empty directory and
+        # still preserves its original mode.
+        runner2, _ = make_strict_runner(self.root)
+        rep = self.run_setup_apply(runner2, backup_dir=str(backup))
+        self.assertTrue(rep["applied"])
+        self.assertEqual(os.path.abspath(rep["backup_dir"]), os.path.abspath(str(backup)))
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o750)
+        self.assertTrue((backup / "manifest.json").is_file())
+
+    def test_default_backup_preserves_preexisting_parent_modes_and_prior_evidence(self):
+        self.make_prepared_root(fresh=True)
+        private = self.root / "private"
+        private.mkdir()
+        private.chmod(0o711)
+        var = private / "var"
+        var.mkdir()
+        var.chmod(0o751)
+        db = var / "db"
+        db.mkdir()
+        db.chmod(0o755)
+        state_root = db / "nullarc-ctl"
+        state_root.mkdir()
+        state_root.chmod(0o753)
+        prior_backups = state_root / "setup-backups"
+        prior_backups.mkdir()
+        prior_backups.chmod(0o750)
+        prior_backup = prior_backups / "prior-backup"
+        prior_backup.mkdir()
+        prior_backup.chmod(0o700)
+        (prior_backup / "manifest.json").write_text("{}\n", encoding="utf-8")
+        prior_evidence = state_root / "prior-evidence.txt"
+        prior_evidence.write_text("prior evidence\n", encoding="utf-8")
+        before = tree_snapshot(self.root)
+
+        runner, state = make_strict_runner(self.root, fail_tokens=["--force --sign"])
+        with self.assertRaises(common.OpsError):
+            onboarding_ops.run_setup(
+                runner,
+                release_dir=str(self.release_dir),
+                dry_run=False,
+                rebuild_auxkc=True,
+            )
+        self.assertEqual(tree_snapshot(self.root), before)
+        self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o711)
+        self.assertEqual(stat.S_IMODE(var.stat().st_mode), 0o751)
+        self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(state_root.stat().st_mode), 0o753)
+        self.assertEqual(stat.S_IMODE(prior_backups.stat().st_mode), 0o750)
+        self.assertEqual(prior_evidence.read_text(encoding="utf-8"), "prior evidence\n")
+        self.assertTrue((prior_backup / "manifest.json").is_file())
+        self.assertIsNone(tx.detect_interrupted_setup(runner))
+        self.assertEqual(state["create_cmds"], [])
+
+    def test_explicit_nonempty_backup_dir_preserves_prior_evidence(self):
+        self.make_prepared_root(fresh=True)
+        existing = self.tmp / "existing-backup"
+        existing.mkdir(mode=0o750)
+        existing.chmod(0o750)
+        (existing / "prior-evidence.txt").write_text("keep me\n", encoding="utf-8")
+        existing_before = tree_snapshot(existing)
+
+        runner, _ = make_strict_runner(self.root, fail_tokens=["--force --sign"])
+        with self.assertRaises(common.OpsError):
+            onboarding_ops.run_setup(
+                runner,
+                release_dir=str(self.release_dir),
+                dry_run=False,
+                backup_dir=str(existing),
+            )
+        self.assertEqual(tree_snapshot(existing), existing_before)
+        siblings = [
+            p for p in self.tmp.iterdir()
+            if p.name.startswith("existing-backup-")
+        ]
+        self.assertEqual(siblings, [])
+
+        # Successful apply uses a unique sibling and leaves prior evidence intact.
+        runner2, _ = make_strict_runner(self.root)
+        rep = self.run_setup_apply(runner2, backup_dir=str(existing))
+        self.assertTrue(rep["applied"])
+        self.assertNotEqual(os.path.abspath(rep["backup_dir"]), os.path.abspath(str(existing)))
+        self.assertEqual(tree_snapshot(existing), existing_before)
+        self.assertTrue(pathlib.Path(rep["backup_dir"]).is_dir())
+
+    def test_prune_created_dirs_never_climbs_or_removes_parents(self):
+        parent = self.tmp / "preexisting-parent"
+        parent.mkdir(mode=0o751)
+        parent.chmod(0o751)
+        child = parent / "created-child"
+        child.mkdir()
+        removed = tx._prune_created_dirs([str(child)])
+        self.assertEqual(removed, [str(child)])
+        self.assertFalse(child.exists())
+        self.assertTrue(parent.is_dir())
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o751)
+
+    def test_cleanup_failure_preserves_marker_evidence_and_next_setup_recovers(self):
+        self.make_prepared_root(fresh=True)
+        before = tree_snapshot(self.root)
+        backup = self.tmp / "cleanup-failure-backup"
+        runner, _ = make_strict_runner(self.root, fail_tokens=["--force --sign"])
+        real_rmtree = shutil.rmtree
+
+        def fail_rmtree(path, *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(str(backup)):
+                raise OSError(errno.EIO, "injected cleanup EIO", str(path))
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(tx.shutil, "rmtree", side_effect=fail_rmtree):
+            with self.assertRaises(common.OpsError) as exc_ctx:
+                onboarding_ops.run_setup(
+                    runner,
+                    release_dir=str(self.release_dir),
+                    dry_run=False,
+                    backup_dir=str(backup),
+                )
+        self.assertIn("codesign staged NMTrustList.kext failed", str(exc_ctx.exception))
+        # Live artifacts/metadata are unchanged; only the preserved active
+        # marker under the private state directory remains as evidence.
+        after = tree_snapshot(self.root)
+        live_after = {
+            k: v for k, v in after.items() if not k.startswith("./private")
+        }
+        live_before = {
+            k: v for k, v in before.items() if not k.startswith("./private")
+        }
+        self.assertEqual(live_after, live_before)
+        self.assertTrue((backup / "manifest.json").is_file())
+        interrupted = tx.detect_interrupted_setup(runner)
+        self.assertIsNotNone(interrupted)
+        self.assertEqual(os.path.abspath(interrupted["backup_dir"]), os.path.abspath(str(backup)))
+        self.assertEqual(interrupted["manifest"]["status"], "in_progress")
+
+        # Once cleanup works, the next apply recovers the interrupted
+        # transaction, keeps old evidence, and completes a new transaction.
+        runner2, _ = make_strict_runner(self.root)
+        rep = onboarding_ops.run_setup(
+            runner2,
+            release_dir=str(self.release_dir),
+            dry_run=False,
+            backup_dir=str(backup),
+        )
+        self.assertTrue(rep["applied"])
+        self.assertIsNotNone(rep["recovered_interrupted"])
+        self.assertEqual(
+            rep["recovered_interrupted"]["action"], "rolled_back_interrupted_setup"
+        )
+        old_manifest = json.loads((backup / "manifest.json").read_text())
+        self.assertEqual(old_manifest["status"], "rolled_back")
+        self.assertNotEqual(os.path.abspath(rep["backup_dir"]), os.path.abspath(str(backup)))
+        self.assertTrue(backup.is_dir())
+
+    def test_marker_fsync_failure_fails_closed_and_cleans_partial_marker(self):
+        self.make_prepared_root(fresh=True)
+        before = tree_snapshot(self.root)
+        backup = self.tmp / "marker-sync-failure-backup"
+        runner, state = make_strict_runner(self.root)
+        real_fd = tx._fsync_fd
+
+        def fail_marker_fd(fd, path, **kwargs):
+            if kwargs.get("kind") == "active-marker":
+                raise OSError(errno.EIO, "injected marker fsync EIO", path)
+            return real_fd(fd, path, **kwargs)
+
+        with mock.patch.object(tx, "_fsync_fd", side_effect=fail_marker_fd):
+            with self.assertRaises(common.OpsError) as exc_ctx:
+                onboarding_ops.run_setup(
+                    runner,
+                    release_dir=str(self.release_dir),
+                    dry_run=False,
+                    backup_dir=str(backup),
+                )
+        msg = str(exc_ctx.exception)
+        self.assertIn("marker", msg.lower())
+        self.assertIn("EIO", msg)
+        self.assertEqual(tree_snapshot(self.root), before)
+        self.assertFalse(backup.exists())
+        self.assertFalse((self.root / "private").exists())
+        self.assertIsNone(tx.detect_interrupted_setup(runner))
+        self.assertEqual(state["signed_paths"], [])
+        self.assertEqual(state["create_cmds"], [])
+
+        runner2, _ = make_strict_runner(self.root)
+        rep = self.run_setup_apply(
+            runner2, backup_dir=str(self.tmp / "after-marker-fsync-failure")
+        )
+        self.assertTrue(rep["applied"])
+
+    def test_rollback_marker_cleanup_failure_leaves_evidence_for_next_recovery(self):
+        self.make_prepared_root(fresh=False)
+        backup = self.tmp / "rollback-marker-cleanup-backup"
+        runner, _ = make_strict_runner(self.root)
+        real_swap = common.renamex_swap
+
+        def fail_bundle_swap(path_a, path_b):
+            if os.path.abspath(path_b) == os.path.abspath(
+                str(self.root / common.LIVE_BUNDLE_REAL.lstrip("/"))
+            ):
+                raise common.OpsError(f"injected swap failure for {path_b}")
+            return real_swap(path_a, path_b)
+
+        with mock.patch.object(common, "renamex_swap", side_effect=fail_bundle_swap):
+            with mock.patch.object(
+                tx, "clear_active_marker",
+                side_effect=OSError(errno.EIO, "injected marker cleanup EIO"),
+            ):
+                with self.assertRaises(common.OpsError) as exc_ctx:
+                    onboarding_ops.run_setup(
+                        runner,
+                        release_dir=str(self.release_dir),
+                        dry_run=False,
+                        backup_dir=str(backup),
+                    )
+        self.assertIn("automatic reverse rollback restored", str(exc_ctx.exception))
+        manifest = json.loads((backup / "manifest.json").read_text())
+        self.assertEqual(manifest["status"], "rolled_back")
+        self.assertTrue(manifest["rollback"]["verified"])
+        self.assertTrue(manifest["rollback"].get("warnings"))
+        interrupted = tx.detect_interrupted_setup(runner)
+        self.assertIsNotNone(interrupted)
+        self.assertEqual(interrupted["manifest"]["status"], "rolled_back")
+
+        runner2, _ = make_strict_runner(self.root)
+        rep = onboarding_ops.run_setup(
+            runner2,
+            release_dir=str(self.release_dir),
+            dry_run=False,
+            backup_dir=str(self.tmp / "after-rollback-marker-failure"),
+        )
+        self.assertTrue(rep["applied"])
+        self.assertIsNotNone(rep["recovered_interrupted"])
+        self.assertEqual(
+            rep["recovered_interrupted"]["action"], "cleared_rolled_back_marker"
+        )
+        self.assertIsNone(tx.detect_interrupted_setup(runner2))
+
+    def test_marker_cleanup_failure_after_commit_is_recovered_by_next_setup(self):
+        self.make_prepared_root(fresh=True)
+        backup = self.tmp / "commit-marker-cleanup-backup"
+        runner, _ = make_strict_runner(self.root)
+        with mock.patch.object(
+            tx, "clear_active_marker",
+            side_effect=OSError(errno.EIO, "injected marker cleanup EIO"),
+        ):
+            rep = self.run_setup_apply(runner, backup_dir=str(backup))
+        self.assertTrue(rep["applied"])
+        interrupted = tx.detect_interrupted_setup(runner)
+        self.assertIsNotNone(interrupted)
+        self.assertEqual(interrupted["manifest"]["status"], "committed")
+        self.assertEqual(
+            os.path.abspath(interrupted["backup_dir"]),
+            os.path.abspath(rep["backup_dir"]),
+        )
+
+        runner2, _ = make_strict_runner(self.root)
+        rep2 = self.run_setup_apply(
+            runner2, backup_dir=str(self.tmp / "after-commit-marker-failure")
+        )
+        self.assertTrue(rep2["applied"])
+        self.assertIsNotNone(rep2["recovered_interrupted"])
+        self.assertEqual(rep2["recovered_interrupted"]["action"], "cleared_committed_marker")
+        self.assertIsNone(tx.detect_interrupted_setup(runner2))
+
+
 class TestRollbackRecoveryLimits(InstallerTransactionCase):
     def test_explicit_recovery_command_restores_everything_and_is_idempotent(self):
         self.make_prepared_root(fresh=True, efi=True, caches=True)
@@ -933,6 +1554,70 @@ class TestRollbackRecoveryLimits(InstallerTransactionCase):
             runner_kwargs={"fail_tokens": [".config.plist.nullarc."]},
             setup_kwargs={"consolidate_daemons": True},
         )
+
+    def test_packaged_release_includes_transaction_and_emitted_rollback_command_works(self):
+        packaged_tx = self.release_dir / "tools" / "nullarc_ctl" / "transaction.py"
+        self.assertTrue(packaged_tx.is_file(), "release archive must bundle transaction.py")
+        self.assertEqual(
+            packaged_tx.read_bytes(),
+            (REPO_ROOT / "tools" / "nullarc_ctl" / "transaction.py").read_bytes(),
+        )
+        self.make_prepared_root(fresh=True)
+        root_before = tree_snapshot(self.root)
+        backup = self.tmp / "packaged-backup"
+        runner, _ = make_strict_runner(self.root)
+        rep = self.run_setup_apply(runner, backup_dir=str(backup))
+        self.assertTrue(rep["applied"])
+
+        command = shlex.split(rep["rollback_command"])
+        self.assertEqual(command[:2], ["sudo", "./nullarc-ctl"])
+        rollback_args = command[2:]
+        self.assertIn("--backup-dir", rollback_args)
+        self.assertIn("--apply", rollback_args)
+
+        packaged_cli = self.release_dir / "nullarc-ctl"
+        self.assertTrue(packaged_cli.is_file())
+        mock_dir = self.tmp / "isolated-mocks"
+        mock_dir.mkdir()
+        tool_log = mock_dir / "tool-invocations.log"
+        sentinel = mock_dir / "sentinel"
+        sentinel.write_text(
+            "#!/bin/sh\n"
+            "printf '%s %s\\n' \"$0\" \"$*\" >> \"$NULLARC_TEST_TOOL_LOG\"\n"
+            "exit 99\n",
+            encoding="utf-8",
+        )
+        sentinel.chmod(0o755)
+        env = dict(os.environ)
+        env["NULLARC_TEST_TOOL_LOG"] = str(tool_log)
+        env.pop("PYTHONPATH", None)
+        for name in (
+            "KMUTIL", "CODESIGN", "PLUTIL", "OCVALIDATE", "LAUNCHCTL", "BASH",
+            "CSRUTIL", "DISKUTIL", "SHASUM", "NVRAM", "SYSCTL", "PGREP",
+            "SW_VERS", "UNZIP",
+        ):
+            env[f"NULLARC_{name}_BIN"] = str(sentinel)
+        cwd = self.tmp / "isolated-cwd"
+        cwd.mkdir()
+        proc = subprocess.run(
+            [sys.executable, "-B", str(packaged_cli), *rollback_args],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        header, _, payload = proc.stdout.partition("\n")
+        self.assertIn("nullarc-ctl rollback [APPLIED]", header)
+        parsed = json.loads(payload)
+        self.assertEqual(parsed["status"], "rolled_back")
+        self.assertTrue(parsed["verified"])
+        self.assertFalse(
+            tool_log.exists(),
+            f"rollback unexpectedly invoked system tools: {tool_log.read_text() if tool_log.exists() else ''}",
+        )
+        self.assertEqual(tree_snapshot(self.root), root_before)
 
     def test_rollback_dry_run_is_read_only(self):
         self.make_prepared_root(fresh=True)
