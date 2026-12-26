@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 NullArc Contributors
-"""Item 305 offline contract: bounded SceneKit 1x snapshot wait, callback lifetime and timeout abort.
+"""Item 305 offline contract: bounded SceneKit 1x snapshot wait, stage admission and timeout abort.
 
 Verifies tools/metal_realapp_scenekit_probe.m without ever executing the probe binary:
-  * --live snapshots run on a background worker with a retained SCNPSnapshotJob, a bounded
-    dispatch_semaphore wait, timeout abandonment (late callback result dropped), and fail-closed
-    exit 5 before any further submission, PNG readback/write or next frame;
+  * one absolute monotonic deadline is computed before worker enqueue and shared with the waiter;
+  * --live snapshots run on a background worker with a retained SCNPSnapshotJob and synchronized
+    stage admission/cancellation before scene assignment, snapshot, TIFF readback and success
+    publication, without holding locks across blocking calls;
+  * timeout cancellation distinguishes already in-flight uncancellable calls (`in_flight_uncancellable`)
+    from queued/between-stage cancellation (`none_in_flight`), drops late results (zero TIFF/publish)
+    and aborts fail-closed with exit 5 before further submissions, PNG readback/write or next frame;
   * --timeout-ms strict 1..10000 parser (default 2000 ms), offline dry-run plan and CPU-only
     self-test coverage;
   * offline modes, --live refusal (exit 3, gpu_calls=0), --snapshot-out live-only gate, 4x MSAA
     fail-closed (0x400/0x800) and frozen gate defaults are unchanged;
-  * a dedicated isolated CPU-only mock test (tests/test_item305_scenekit_wait_mock.m) compiles the
-    probe helpers with its program main renamed and exercises success/nil/empty-TIFF/exception,
-    hangs, late-callback lifetime (ASan/UBSan) and timeout bounds with no GPU/Metal call.
+  * a dedicated isolated CPU-only gated mock test (tests/test_item305_scenekit_wait_mock.m) shares
+    production stage/deadline logic with a mock renderer/image and injectable fake clock to cover
+    delayed start (zero snapshot), late return (zero TIFF), deadline boundaries and normal success,
+    plus hung in-flight callback lifetime (ASan/UBSan) with no GPU/Metal call.
 
 The probe is compiled only (never run) here; only the dedicated mock test binary is executed, and it
 never calls MTLCreateSystemDefaultDevice() or run_live(). Strictly offline CPU-only checks.
@@ -81,7 +86,7 @@ def main() -> int:
     doc = read("docs/item305-scenekit-bounded-wait.md")
     mock = read("tests/test_item305_scenekit_wait_mock.m")
 
-    # --- Bounded timeout / worker / callback-lifetime contract in the probe ---
+    # --- Bounded timeout / stage admission / callback-lifetime contract in the probe ---
     for tok in (
         "#include <dispatch/dispatch.h>",
         "#define SCNP_DEFAULT_WAIT_TIMEOUT_MS 2000u",
@@ -94,26 +99,65 @@ def main() -> int:
         "scn_parse_timeout_ms",
         "if (!s || !s[0]) return 0;",
         "if (v > SCNP_MAX_WAIT_TIMEOUT_MS) return 0;",
+        "scn_now_ns",
+        "scn_deadline_ns_after_ms",
+        "scn_wait_semaphore_until",
         "scn_wait_semaphore_bounded",
         "if (!sem || timeout_ms < 1u || timeout_ms > SCNP_MAX_WAIT_TIMEOUT_MS) return 0;",
-        "dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * (int64_t)NSEC_PER_MSEC)",
+        "if (now_ns >= deadline_ns) return 0;",
         "dispatch_semaphore_wait(sem, deadline)",
         "@interface SCNPSnapshotJob : NSObject",
-        "job->renderer = renderer;",
-        "job->scene = scene;",
-        "dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{",
+        "uint64_t deadline_ns;",
+        "int published;",
+        "int canceled;",
+        "int in_flight_stage;",
+        "int canceled_in_flight_stage;",
+        "unsigned admitted_mask;",
+        "int denied_stage;",
+        "SCNP_STAGE_SCENE_ASSIGN",
+        "SCNP_STAGE_SNAPSHOT",
+        "SCNP_STAGE_TIFF_READBACK",
+        "SCNP_STAGE_PUBLISH",
+        "scn_snapshot_job_admit_locked",
+        "scn_snapshot_job_admit",
+        "scn_snapshot_job_complete_stage",
+        "scn_snapshot_job_cancel",
+        "scn_snapshot_job_publish",
+        "scn_snapshot_job_take_result",
+        "scn_snapshot_worker_run",
+        "scn_snapshot_bounded_on_queue",
+        "in_flight_uncancellable",
+        "none_in_flight",
+    ):
+        if tok not in probe:
+            failures.append(f"probe missing Item 305 bounded-wait token: {tok!r}")
+    for tok in (
+        "scn_snapshot_job_admit(job, SCNP_STAGE_SCENE_ASSIGN, clock_fn())",
+        "scn_snapshot_job_admit(job, SCNP_STAGE_SNAPSHOT, clock_fn())",
+        "scn_snapshot_job_admit(job, SCNP_STAGE_TIFF_READBACK, clock_fn())",
+        "scn_snapshot_job_admit_locked(job, SCNP_STAGE_PUBLISH, now_ns)",
+        "job->renderer.scene = job->scene;",
+        "snapshotAtTime:job->time withSize:job->size",
+        "[img TIFFRepresentation]",
+        "job->deadline_ns = deadline_ns;",
+        "const uint64_t deadline_ns = scn_deadline_ns_after_ms(start_ns, timeout_ms);",
+        "dispatch_async(worker_queue, ^{",
+        "scn_snapshot_worker_run(job, sem, scn_now_ns);",
+        "const int signaled = scn_wait_semaphore_until(sem, deadline_ns);",
+        "const int in_flight = scn_snapshot_job_cancel(job);",
+        "job->canceled_in_flight_stage = job->in_flight_stage;",
+        "job->canceled = 1;",
         "@autoreleasepool {",
         "@try {",
         "@catch (NSException *ex)",
         "@synchronized (job) {",
-        "if (!job->abandoned) {",
-        "job->abandoned = 1;",
         "dispatch_semaphore_signal(sem);",
         "if (!signaled) {",
         "const int rc_1x = scn_snapshot_bounded(",
         "const int rc_4x = scn_snapshot_bounded(",
         "snapshot 1x: FAIL error=snapshot_timeout",
         "snapshot 4x: FAIL error=snapshot_timeout",
+        "in_flight=%s cancel_scope=%s",
         "state=timeout",
         "remaining_snapshots_skipped=1",
         "return SCNP_EXIT_TIMEOUT;",
@@ -122,15 +166,77 @@ def main() -> int:
         "5 live snapshot wait timeout (fail-closed termination).",
     ):
         if tok not in probe:
-            failures.append(f"probe missing Item 305 bounded-wait token: {tok!r}")
+            failures.append(f"probe missing Item 305 stage-admission token: {tok!r}")
     if "scn_snapshot_ok" in probe:
         failures.append("probe still contains the unbounded scn_snapshot_ok helper")
     if "waitUntilCompleted" in probe:
         failures.append("probe unexpectedly contains waitUntilCompleted")
+    if "job->abandoned" in probe:
+        failures.append("probe still uses publication-only abandoned flag")
     if probe.count("snapshotAtTime:") != 1:
         failures.append("probe must submit snapshotAtTime: from exactly one bounded worker call")
-    if probe.count("@synchronized (job)") < 2:
-        failures.append("probe job state is not protected on both waiter and callback paths")
+    if probe.count("@synchronized (job)") < 4:
+        failures.append("probe job state lacks synchronized admission/cancellation/publish paths")
+
+    # The one absolute deadline must be computed before enqueue and shared with the waiter.
+    core = probe[probe.index("static int scn_snapshot_bounded_on_queue("):
+                 probe.index("/* Bounded snapshot submission:")]
+    i_deadline = core.index("const uint64_t deadline_ns = scn_deadline_ns_after_ms(start_ns, timeout_ms);")
+    i_job_deadline = core.index("job->deadline_ns = deadline_ns;")
+    i_enqueue = core.index("dispatch_async(worker_queue, ^{")
+    i_wait = core.index("const int signaled = scn_wait_semaphore_until(sem, deadline_ns);")
+    i_cancel = core.index("const int in_flight = scn_snapshot_job_cancel(job);")
+    if not (i_deadline < i_job_deadline < i_enqueue < i_wait < i_cancel):
+        failures.append("absolute deadline is not computed before enqueue and shared with waiter")
+
+    # Worker stage order: admission before scene assignment, snapshot, TIFF readback and publish.
+    worker = probe[probe.index("static void scn_snapshot_worker_run("):
+                   probe.index("/* Core bounded submission on an explicit worker queue")]
+    order_tokens = (
+        "scn_snapshot_job_admit(job, SCNP_STAGE_SCENE_ASSIGN, clock_fn())",
+        "job->renderer.scene = job->scene;",
+        "scn_snapshot_job_complete_stage(job, SCNP_STAGE_SCENE_ASSIGN);",
+        "scn_snapshot_job_admit(job, SCNP_STAGE_SNAPSHOT, clock_fn())",
+        "snapshotAtTime:job->time withSize:job->size",
+        "scn_snapshot_job_complete_stage(job, SCNP_STAGE_SNAPSHOT);",
+        "scn_snapshot_job_admit(job, SCNP_STAGE_TIFF_READBACK, clock_fn())",
+        "[img TIFFRepresentation]",
+        "scn_snapshot_job_complete_stage(job, SCNP_STAGE_TIFF_READBACK);",
+        "scn_snapshot_job_publish(job, img, ok, nonempty, clock_fn());",
+    )
+    positions = [worker.index(t) for t in order_tokens]
+    if positions != sorted(positions):
+        failures.append("worker stage admission/blocking order is not scene -> snapshot -> TIFF -> publish")
+
+    # No lock may be held across blocking snapshot/TIFF/thread waits.
+    def synchronized_job_bodies(src: str) -> list[str]:
+        bodies: list[str] = []
+        pos = 0
+        marker = "@synchronized (job) {"
+        while True:
+            start = src.find(marker, pos)
+            if start < 0:
+                break
+            idx = start + len(marker)
+            depth = 1
+            while idx < len(src) and depth > 0:
+                if src[idx] == "{":
+                    depth += 1
+                elif src[idx] == "}":
+                    depth -= 1
+                idx += 1
+            bodies.append(src[start + len(marker):idx - 1])
+            pos = idx
+        return bodies
+
+    lock_bodies = synchronized_job_bodies(probe)
+    if not lock_bodies:
+        failures.append("no synchronized job state blocks found")
+    for body in lock_bodies:
+        for blocking in ("snapshotAtTime:", "TIFFRepresentation", "renderer.scene",
+                         "dispatch_semaphore_wait", "dispatch_semaphore_signal"):
+            if blocking in body:
+                failures.append(f"synchronized job block holds lock across blocking token: {blocking}")
 
     # Timeout must abort before the 4x submission / PNG readback and before the normal summary.
     live = probe[probe.index("static int run_live("):probe.index("/* ---- CLI")]
@@ -225,18 +331,34 @@ def main() -> int:
         if tok not in rt_c:
             failures.append(f"runtime invariant missing: {tok!r}")
 
-    # --- Dedicated CPU-only mock test source contract ---
+    # --- Dedicated CPU-only gated mock test source contract ---
     for tok in (
         "#define main scnp_probe_program_main_disabled",
         '#include "../tools/metal_realapp_scenekit_probe.m"',
         '@interface SCNOSMockRenderer : NSObject',
         "- (NSImage *)snapshotAtTime:(NSTimeInterval)time withSize:(CGSize)size",
         "@interface SCNOSMockImage : NSImage",
+        "reset_mock_counters",
+        "mock_clock_ns",
+        "run_worker_with_fake_clock",
+        "scn_snapshot_worker_run(job, sem, mock_clock_ns);",
+        "scn_snapshot_bounded_on_queue",
+        "advance_clock_on_snapshot_ns",
+        "dispatch_suspend(gate_q);",
+        "delayed worker past deadline does zero scene assignment, snapshot and TIFF",
+        "late snapshot return performs zero TIFF readback after deadline",
+        "stage admission at exact absolute deadline fails closed",
+        "normal gated mock admits all stages and publishes success",
+        "delayed queued worker does zero scene/snapshot/TIFF after timeout",
+        "timeout distinguishes the already in-flight uncancellable snapshot call",
+        "in_flight_uncancellable",
+        "none_in_flight",
         "mock.behavior = 2;",
         "run_hanging_call",
         "SCNP_SNAPSHOT_TIMEOUT",
         "job retains renderer after caller scope exit while worker is hung",
-        "late callback cannot write caller outputs after timeout",
+        "late in-flight snapshot result performs zero TIFF readback or output publication",
+        "scn_snapshot_job_admit(djob, SCNP_STAGE_TIFF_READBACK, 1000ull) == 0",
         "gpu_calls=0",
         "-fsanitize=address,undefined",
         "mode=cpu-only",
@@ -259,7 +381,18 @@ def main() -> int:
         "exit code 5",
         "snapshot_timeout",
         "remaining_snapshots_skipped=1",
-        "abandoned",
+        "absolute monotonic deadline",
+        "before enqueue",
+        "stage admission",
+        "synchronized cancellation",
+        "in-flight uncancellable",
+        "in_flight_uncancellable",
+        "none_in_flight",
+        "zero snapshot",
+        "zero TIFF",
+        "delayed start",
+        "late return",
+        "Never hold locks",
         "4x MSAA",
         "0x400",
         "0x800",
@@ -281,9 +414,10 @@ def main() -> int:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)
         return 1
-    print("test_item305_scenekit_bounded_wait: OK (bounded SceneKit snapshot wait, retained job / "
-          "late-callback abandonment, timeout exit 5 before further submissions/readbacks, offline/"
-          "refusal/MSAA/gates preserved, CPU-only mock test passed; probe compiled only, never run)")
+    print("test_item305_scenekit_bounded_wait: OK (pre-enqueue absolute deadline, synchronized stage "
+          "admission/cancellation, zero snapshot/TIFF on delayed start and late return, in-flight "
+          "uncancellable distinction, timeout exit 5 before further submissions/readbacks, offline/"
+          "refusal/MSAA/gates preserved, CPU-only gated mock test passed; probe compiled only, never run)")
     return 0
 
 
