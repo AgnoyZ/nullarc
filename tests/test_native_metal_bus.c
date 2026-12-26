@@ -1594,6 +1594,8 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
     out->stage = stage;
     out->wave_size = 32u;
     out->arg_abi = NULLARC_AIR_NIR_LAYOUT_DIRECT;
+    out->has_binding_map = 1u;
+    out->buffer_binding[0] = 0u;
 
     if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
         c->vs_calls++;
@@ -1631,6 +1633,11 @@ static int mp_mock_compile(const char *air, uint32_t stage, int allow_textures,
         out->has_textures = 1u;
         out->n_textures = 1u;
         out->n_samplers = 1u;
+        out->tex_slot_count = 2u;
+        out->tex_slots[0].kind = NVMTL_G1_TEX_SLOT_KIND_TEXTURE_2D;
+        out->tex_slots[0].metal_index = 0u;
+        out->tex_slots[1].kind = NVMTL_G1_TEX_SLOT_KIND_SAMPLER;
+        out->tex_slots[1].metal_index = 0u;
         out->desc_table_sgpr_offset = 2u;
         out->n_buffers = 1u;
     } else {

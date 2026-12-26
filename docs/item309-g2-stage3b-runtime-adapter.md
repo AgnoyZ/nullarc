@@ -1,9 +1,10 @@
 # Item 309 — Native render G2 production runtime adapter, stage 3B (offline)
 
-- **Status:** CPU-only source + adapter + focused tests + documentation; **unwired** stage 3B
-  integration boundary. No runtime/default-path wiring, no RADV/Vulkan/translator/LLVM/SPIR-V
-  change, no GPU/Metal/IOKit probe, no live-state read/write, no build/sign/install, no
-  deployment/reboot, no hardware acceptance claim.
+- **Status:** CPU-only source + adapter + focused tests + documentation. The stage 3B adapter was
+  originally delivered as an **unwired** integration boundary; **stage 3C (Item 315,
+  `docs/item315-g2-runtime-draw-stage3c.md`) now wires it into the production G2 runtime preflight and
+  draw/pass construction**. No RADV/Vulkan/translator/LLVM/SPIR-V change, no GPU/Metal/IOKit probe, no
+  live-state read/write, no build/sign/install, no deployment/reboot, no hardware acceptance claim.
 - **Base:** `origin/main` = `aa31059` (Item 304 PR #262 merge, includes Item 303 PR #263).
 - **Scope:** Item 301 PR 3 second half (production adapter from the actual captured descriptor and
   Graphics ABI v2 AIR metadata producers into the stage 3A `nvmtl_g2_pipeline_shape` /
@@ -66,11 +67,17 @@ Two producer details are deliberately explicit:
 
 ## 3. Unwired / default compatibility / standalone gate
 
-- No existing `.c`/`.h`/`.m`/`.mm` production file references the adapter or the stage 3A contracts;
-  default RADV/compat behavior, fallback masks/buckets, telemetry and gates are unchanged.
+- **Stage 3C wiring update:** `nvmtl_native_render_g2_runtime.c` now calls the adapter per captured draw
+  after compiling the matching VS/PS and consumes the committed shape for pass/draw construction and
+  eligibility; it maps shape rejections with `nvmtl_g2_shape_reject_to_fb()`. The original stage 3B rule
+  below applied at the time of this PR and remains true for every other production file and for the
+  default-OFF gates:
+- No other existing `.c`/`.h`/`.m`/`.mm` production file references the adapter or the stage 3A
+  contracts; default RADV/compat behavior, fallback masks/buckets, telemetry and gates are unchanged.
 - `NVMTL_RENDER_G2_STANDALONE` remains unwired/default-OFF pending the Item 303 semantic cold AIR
-  decoder and the standalone device/queue bootstrap. The adapter is not called by
-  `nvmtl_native_render_g2_runtime.c` and makes no runtime independence claim.
+  decoder and the standalone device/queue bootstrap. The original stage 3B adapter PR was not called by
+  `nvmtl_native_render_g2_runtime.c` and made no runtime independence claim; stage 3C wires the
+  production runtime path without activating standalone execution.
 - 4x MSAA and any non-1 sample count are refused before any backend callback
   (`NVMTL_G2_SHAPE_REJECT_MSAA_UNSUPPORTED`); combined depth/stencil, dual-source blend, depth
   bias, unsupported formats/features and missing metadata are likewise fail-closed.
@@ -89,7 +96,8 @@ Two producer details are deliberately explicit:
 - `tests/run_item309_g2_stage3b.sh` — standalone offline runner.
 - `docs/item309-g2-stage3b-runtime-adapter.md` — this record.
 - `tests/test_item304_g2_backend_stage3a.py` — allow the isolated stage 3B adapter files as the
-  only new stage 3A consumers (existing runtime/AIR/gate files remain audited unwired).
+  only new stage 3A consumers at stage 3B (all runtime/AIR/gate files were audited unwired then; stage 3C
+  narrows that audit to name the single runtime consumer explicitly).
 - `tools/audit_native_g2_dependencies.py` — add the adapter sources to the standalone-core scan.
 - `Makefile`, `tools/nullarc_offline_ci.py` — wire the focused Item 309 suite into offline CI.
 
@@ -112,19 +120,15 @@ differential: 277 checks, 0 failures`, `Item309 G2 shape->FB map: 1367 checks, 0
 
 ## 6. Gaps / not claimed
 
-- The adapter is **not yet wired** into `nvmtl_native_render_g2_runtime.c` preflight or per-draw
-  encoding. Full replacement of the runtime's duplicate mapping/validation helpers (§3.1 of the
-  Item 304 record) and runtime wiring remain for a later change; doing them here would risk altering
-  the default compatibility/fallback path, which this PR preserves unchanged. The exact pure-C
-  `shape.reject_mask -> NVMTL_G2_FB_*` mapper (including extra stage 3A bits and resolve/MSAA
-  0x400/0x800 context distinctions) is provided unwired by the follow-up
-  `nvmtl_g2_shape_fb_map.{h,c}` (`docs/item309-g2-shape-fb-map.md`). Source-backed reasons: the runtime classifies
-  `sample_count != 1` as `NVMTL_G2_FB_UNSUPPORTED_RESOLVE` when any color target wants resolve and
-  `NVMTL_G2_FB_UNSUPPORTED_MSAA` otherwise (`nvmtl_native_render_g2_runtime.c:5908-5920`), while
-  the shape builder has one `MSAA_UNSUPPORTED` bit and does not carry resolve/store-action flags
-  (`nvmtl_g2_pipeline_shape.h`); the runtime also validates attachment VAs, native backing,
-  resolve/pass geometry and per-draw descriptor-vs-compiled equality that are outside the shape
-  contract.
+- **Stage 3C follow-up update:** the adapter was originally **not yet wired** into
+  `nvmtl_native_render_g2_runtime.c` preflight or per-draw encoding in stage 3B; Item 315 stage 3C now
+  wires it per draw and consumes committed shapes for pass/draw construction while retaining the legacy
+  nonshape checks (attachment VAs, backing, load/store/resolve geometry, per-draw descriptor-vs-compiled
+  and ISA checks). The shape builder has one `MSAA_UNSUPPORTED` bit and carries no resolve/store-action
+  flags, so the legacy preflight keeps its `wants_resolve ? 0x800 : 0x400` gates and shape rejections use
+  `nvmtl_g2_shape_fb_map.{h,c}` with explicit legacy resolve/MSAA context (`docs/item309-g2-shape-fb-map.md`).
+  The original stage 3B unwired mapper note is retired by stage 3C; default-OFF gates and standalone
+  remain unwired/default-OFF.
 - True standalone independent execution remains blocked by the Item 303 semantic AIR decoder
   (currently container/record traversal only; `docs/item303-llvm-free-air-decode.md` §2 states
   "Supported AIR semantic records: none yet" and rejects `MODULE`/`TYPE`/`FUNCTION`/`METADATA`

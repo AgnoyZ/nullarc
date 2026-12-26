@@ -13,6 +13,9 @@
 #include "nvmtl_native_render_g2_runtime.h"
 #include "nvmtl_g2_private_mirror.h"   /* Item 275: fail-closed A-authoritative Private G2 buffer mirror */
 #include "nvmtl_g2_managed_mirror.h"   /* Item 287: ordered Managed G2 VMID-B snapshot mirror */
+/* Item 315 stage 3C: checked pipeline-shape adapter and contextual shape->legacy FB mapper. */
+#include "nvmtl_g2_runtime_adapter.h"
+#include "nvmtl_g2_shape_fb_map.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -4682,8 +4685,21 @@ static int g2_rt_map_blend(const nvmtl_g2_runtime_pipeline *pd, uint32_t idx,
     return 0;
 }
 
-static uint64_t g2_rt_reject_bits_to_fb(uint32_t reject_mask)
+/* Item 315 stage 3C: emitter/classifier reject-mask domain. nvmtl_g2_classify_pass() and the G2 emitter
+ * return nvmtl_g2_reject_bit_t bits 0..20. The stage 3A pipeline shape has a distinct domain (bits 0..24,
+ * with context-resolved MSAA and extra stage 3A bits) and MUST be mapped through
+ * nvmtl_g2_shape_reject_to_fb() with explicit legacy resolve/MSAA context. Bits 0..20 are the only domain
+ * shared between the two; the legacy emitter mapping is kept for the classifier/emitter only and never
+ * receives a shape reject mask. */
+#define G2_RT_EMITTER_REJECT_MASK \
+    ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | \
+     (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13) | \
+     (1u << 14) | (1u << 15) | (1u << 16) | (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20))
+
+static uint64_t g2_rt_emitter_reject_bits_to_fb(uint32_t reject_mask)
 {
+    if ((reject_mask & ~G2_RT_EMITTER_REJECT_MASK) != 0u)
+        return NVMTL_G2_FB_INVARIANT_REJECT; /* out-of-domain emitter bits fail closed */
     uint64_t fb = NVMTL_G2_FB_NONE;
     if ((reject_mask & NVMTL_G2_REJECT_NULL_PASS) != 0u) fb |= NVMTL_G2_FB_NULL_OR_MALFORMED;
     if ((reject_mask & NVMTL_G2_REJECT_MSAA_UNSUPPORTED) != 0u) fb |= NVMTL_G2_FB_UNSUPPORTED_STATE;
@@ -4707,6 +4723,175 @@ static uint64_t g2_rt_reject_bits_to_fb(uint32_t reject_mask)
     if ((reject_mask & NVMTL_G2_REJECT_RESOLVE) != 0u) fb |= NVMTL_G2_FB_UNSUPPORTED_RESOLVE;
     if ((reject_mask & NVMTL_G2_REJECT_CLEAR) != 0u) fb |= NVMTL_G2_FB_UNSUPPORTED_CLEAR;
     return fb;
+}
+
+/* Fill the explicit legacy resolve/MSAA context from the actual captured pass/pipeline state. */
+static void g2_rt_fill_shape_fb_context(const nvmtl_g2_runtime_capture *cap,
+                                        const nvmtl_g2_runtime_pipeline *pd,
+                                        nvmtl_g2_shape_fb_context *ctx)
+{
+    if (!ctx) return;
+    memset(ctx, 0, sizeof *ctx);
+    ctx->known = NVMTL_G2_SHAPE_FB_CTX_REQUIRED;
+    ctx->sample_count = pd ? pd->sample_count : 1u;
+    uint32_t cres = 0u;
+    if (cap) {
+        for (uint32_t i = 0u; i < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS; i++) {
+            if (!cap->has_color[i]) continue;
+            const nvmtl_g2_runtime_color_attachment *ca = &cap->color[i];
+            if (ca->has_resolve ||
+                ca->store_action == NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE ||
+                ca->store_action == NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE)
+                cres |= (1u << i);
+        }
+        if (cap->has_depth && cap->depth.present) {
+            const nvmtl_g2_runtime_depth_attachment *da = &cap->depth;
+            if (da->has_resolve ||
+                da->store_action == NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE ||
+                da->store_action == NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE ||
+                da->stencil_store_action == NVMTL_G2_MTL_STORE_MULTISAMPLE_RESOLVE ||
+                da->stencil_store_action == NVMTL_G2_MTL_STORE_STORE_AND_MULTISAMPLE_RESOLVE)
+                ctx->depth_resolve_requested = 1u;
+        }
+    }
+    ctx->color_resolve_mask = cres;
+}
+
+/* Fresh committed shape sanity check before construction/emission. */
+static int g2_rt_committed_shape_usable(const nvmtl_g2_pipeline_shape *s, uint32_t n_att)
+{
+    if (!s) return 0;
+    if (s->abi_version != NVMTL_G2_PIPELINE_SHAPE_ABI_VERSION ||
+        s->struct_size != (uint32_t)sizeof *s)
+        return 0;
+    if (!s->eligible || s->reject_mask != NVMTL_G2_SHAPE_REJECT_NONE ||
+        s->reason != NVMTL_G2_SHAPE_REASON_OK)
+        return 0;
+    if (s->sample_count != 1u || s->color_target_count != n_att ||
+        s->color_target_count == 0u || s->color_target_count > NVMTL_G2_SHAPE_MAX_COLOR_TARGETS)
+        return 0;
+    if (s->active_mrt_mask != ((1u << s->color_target_count) - 1u))
+        return 0;
+    return 1;
+}
+
+/* Shape -> G2 state helpers. Actual pass/draw construction consumes these committed values. */
+static void g2_rt_shape_blend_state(const nvmtl_g2_pipeline_shape_color *c,
+                                    nvmtl_g2_blend_state_t *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!c) return;
+    out->enabled = c->blend_enabled ? 1 : 0;
+    if (!out->enabled) return;
+    out->src_rgb = c->src_rgb;
+    out->dst_rgb = c->dst_rgb;
+    out->rgb_op = c->rgb_op;
+    out->src_alpha = c->src_alpha;
+    out->dst_alpha = c->dst_alpha;
+    out->alpha_op = c->alpha_op;
+}
+
+static void g2_rt_shape_stencil_face(const nvmtl_g2_pipeline_shape_stencil_face *in,
+                                     nvmtl_g2_stencil_face_t *out)
+{
+    out->compare_op = (nvmtl_g2_compare_op_t)in->compare_op;
+    out->fail_op = (nvmtl_g2_stencil_op_t)in->fail_op;
+    out->depth_fail_op = (nvmtl_g2_stencil_op_t)in->depth_fail_op;
+    out->pass_op = (nvmtl_g2_stencil_op_t)in->pass_op;
+    out->reference = (uint8_t)in->reference;
+    out->read_mask = (uint8_t)in->read_mask;
+    out->write_mask = (uint8_t)in->write_mask;
+}
+
+static void g2_rt_shape_depth_state(const nvmtl_g2_pipeline_shape_depth *sd,
+                                    nvmtl_g2_depth_stencil_state_t *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!sd) return;
+    out->depth_test_enable = (int)sd->depth_test_enable;
+    out->depth_write_enable = (int)sd->depth_write_enable;
+    out->depth_compare_op = (nvmtl_g2_compare_op_t)sd->depth_compare_op;
+    out->stencil_test_enable = (int)sd->stencil_test_enable;
+    out->backface_stencil_enable = (int)sd->backface_stencil_enable;
+    out->depth_clamp_enable = (int)sd->depth_clamp_enable;
+    g2_rt_shape_stencil_face(&sd->front, &out->front_stencil);
+    g2_rt_shape_stencil_face(&sd->back, &out->back_stencil);
+}
+
+static void g2_rt_shape_raster_state(const nvmtl_g2_pipeline_shape *s, nvmtl_g2_raster_state_t *out)
+{
+    out->cull_mode = (nvmtl_g2_cull_mode_t)s->cull_mode;
+    out->front_face = (nvmtl_g2_front_face_t)s->front_face;
+    out->provoking_vtx_last = 0;
+    out->line_fill = (int)s->line_fill;
+}
+
+/* Build + commit a fresh checked pipeline shape for one captured draw from the real producer structs.
+ * Returns 0 with a usable committed snapshot in `committed`; on rejection returns -1, writes the
+ * contextual legacy NVMTL_G2_FB_* mask to *fail_mask and a bounded diagnostic to g2_rt_tls_err_buf. */
+static int g2_rt_commit_shape_for_draw(const nvmtl_g2_runtime_capture *cap, uint32_t draw_idx,
+                                       const nvmtl_g1_runtime_compiled_shader *vs,
+                                       const nvmtl_g1_runtime_compiled_shader *ps,
+                                       nvmtl_g2_committed_shape *committed,
+                                       uint64_t *fail_mask)
+{
+    if (!cap || !committed || !fail_mask || draw_idx >= cap->draw_count) return -1;
+    *fail_mask = NVMTL_G2_FB_NONE;
+    const uint32_t pidx = cap->draw_pipe_idx[draw_idx];
+    if (pidx >= cap->n_pipes) return -1;
+    const g2_rt_pipeline *pl = &cap->pipes[pidx];
+    const nvmtl_g2_runtime_pipeline *pd = &pl->desc;
+    const g2_rt_fixed_snapshot *fx = &cap->draw_fixed[draw_idx];
+
+    nvmtl_g2_runtime_adapter_input in;
+    memset(&in, 0, sizeof in);
+    in.pipeline = pd;
+    in.depth_stencil = &fx->ds;
+    in.depth_clip_mode = fx->depth_clip_mode;
+    in.cull_mode = fx->cull_mode;
+    in.front_face_winding = fx->front_face_winding;
+    in.line_fill = fx->line_fill ? 1 : 0;
+    in.depth_bias = fx->depth_bias ? 1 : 0;
+    in.declares_depth_attachment = cap->has_depth_attachment ? 1u : 0u;
+    in.declares_stencil_attachment = cap->has_stencil_attachment ? 1u : 0u;
+    in.depth_attachment = (cap->has_depth && cap->depth.present) ? &cap->depth : NULL;
+    in.vs = vs;
+    in.ps = ps;
+
+    nvmtl_g2_pipeline_shape diag_shape;
+    memset(&diag_shape, 0, sizeof diag_shape);
+    char aerr[256];
+    aerr[0] = '\0';
+    const int rc = nvmtl_g2_runtime_adapter_build_and_commit(&in, committed, &diag_shape,
+                                                             aerr, sizeof aerr);
+    if (rc == NVMTL_G2_BACKEND_OK && committed->valid &&
+        diag_shape.eligible && diag_shape.reject_mask == NVMTL_G2_SHAPE_REJECT_NONE &&
+        committed->shape.eligible && committed->shape.reject_mask == NVMTL_G2_SHAPE_REJECT_NONE &&
+        diag_shape.abi_version == committed->shape.abi_version &&
+        diag_shape.struct_size == committed->shape.struct_size &&
+        diag_shape.color_target_count == committed->shape.color_target_count &&
+        diag_shape.sample_count == committed->shape.sample_count)
+        return 0;
+
+    uint32_t reject_mask = diag_shape.reject_mask;
+    if (reject_mask == 0u) reject_mask = NVMTL_G2_SHAPE_REJECT_BACKEND_OPS;
+    nvmtl_g2_shape_fb_context fb_ctx;
+    g2_rt_fill_shape_fb_context(cap, pd, &fb_ctx);
+    uint64_t fb = NVMTL_G2_FB_NONE;
+    char merr[160];
+    merr[0] = '\0';
+    const int mrc = nvmtl_g2_shape_reject_to_fb(reject_mask, &fb_ctx, &fb, merr, sizeof merr);
+    if (mrc != NVMTL_G2_SHAPE_FB_MAP_OK) fb |= NVMTL_G2_FB_INVARIANT_REJECT;
+    if (fb == NVMTL_G2_FB_NONE) fb = NVMTL_G2_FB_INVARIANT_REJECT;
+    *fail_mask = fb;
+    const char *smsg = diag_shape.error[0] ? diag_shape.error : (aerr[0] ? aerr : "pipeline shape rejected");
+    (void)snprintf(g2_rt_tls_err_buf, sizeof g2_rt_tls_err_buf,
+                   "G2 pipeline shape rejected (draw=%u shape=0x%08x fb=0x%llx map=%s): %s%s%s",
+                   draw_idx, reject_mask, (unsigned long long)fb,
+                   nvmtl_g2_shape_fb_map_status_name(mrc), smsg,
+                   merr[0] ? " | " : "", merr);
+    g2_rt_tls_err_buf[sizeof g2_rt_tls_err_buf - 1u] = '\0';
+    return -1;
 }
 
 static int g2_rt_register_isa(const nvmtl_g2_runtime_submit_io *io,
@@ -5867,6 +6052,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     const nvmtl_g1_runtime_compiled_shader **vs_ptrs = NULL;
     const nvmtl_g1_runtime_compiled_shader **ps_ptrs = NULL;
     uint64_t *draw_set0_va = NULL; /* Wave 18B: per-draw PS Set-0 table VA plan */
+    /* Item 315 stage 3C: fresh committed pipeline shape per draw from the checked adapter. */
+    nvmtl_g2_committed_shape *committed_shapes = NULL;
 
     /* ---- Attachments & fixed-function pass state ------------------------------------------------------------ */
     /* Wave 16 W16-NM2: MRT0..MRT3 with contiguous active attachments starting at RT0. */
@@ -6423,10 +6610,6 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             goto fail;
         }
         if (!ps_texc && ps_cs[pidx].has_textures) ps_texc = &ps_cs[pidx];
-        if ((vs_cs[pidx].rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && vs_cs[pidx].scratch_bytes_per_wave > max_scratch)
-            max_scratch = vs_cs[pidx].scratch_bytes_per_wave;
-        if ((ps_cs[pidx].rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u && ps_cs[pidx].scratch_bytes_per_wave > max_scratch)
-            max_scratch = ps_cs[pidx].scratch_bytes_per_wave;
         /* Pipeline attachment compatibility (format / count / sample / write-mask / blend). */
         if (pdi->color_attachment_count != n_att) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
@@ -6466,6 +6649,100 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             }
         }
         pipe_compiled[pidx] = 1;
+    }
+
+    /* ---- Item 315 stage 3C: fresh checked pipeline shape commit from real captured producers ----------------
+     * Early preflight above already retained every legacy early check (attachments, load/store, 4x MSAA gates,
+     * VA/backing/geometry, compile and descriptor invariants). Now that the matching compiled Graphics ABI v2
+     * VS/PS metadata exists, build+commit one fresh shape per draw through the production adapter and consume
+     * the committed values for pass/draw construction and eligibility before any ISA registration or emission.
+     * Any rejection (including a malformed/unknown context) fails closed with zero submissions. */
+    committed_shapes = (nvmtl_g2_committed_shape *)calloc(cap->draw_count, sizeof *committed_shapes);
+    if (!committed_shapes) {
+        fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
+        fail_msg = "committed shape array allocation failed";
+        goto fail;
+    }
+    max_scratch = 0u;
+    for (uint32_t i = 0u; i < cap->draw_count; i++) {
+        const uint32_t pidx = cap->draw_pipe_idx[i];
+        if (pidx >= cap->n_pipes || !pipe_compiled[pidx]) {
+            fail_mask = NVMTL_G2_FB_SHADER_COMPILE_REJECT;
+            fail_msg = "draw references an uncompiled pipeline";
+            goto fail;
+        }
+        /* Preserve the legacy per-draw fixed-state checks and their fallback mask/error precedence
+         * before the definitive committed-shape gate. */
+        {
+            const g2_rt_fixed_snapshot *fx = &cap->draw_fixed[i];
+            nvmtl_g2_draw_state_t legacy_st;
+            memset(&legacy_st, 0, sizeof legacy_st);
+            const char *smsg = NULL;
+            if (g2_rt_cull_from_raw(fx->cull_mode, &legacy_st.raster, &smsg) != 0 ||
+                g2_rt_winding_from_raw(fx->front_face_winding, &legacy_st.raster, &smsg) != 0 ||
+                g2_rt_convert_ds(&fx->ds, fx->depth_clip_mode, g2df, has_depth_att,
+                                 &legacy_st.depth_stencil, &smsg) != 0) {
+                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                fail_msg = smsg ? smsg : "unsupported per-draw state";
+                goto fail;
+            }
+        }
+        uint64_t shape_fb = NVMTL_G2_FB_NONE;
+        nvmtl_g2_committed_shape_init(&committed_shapes[i]);
+        if (g2_rt_commit_shape_for_draw(cap, i, &vs_cs[pidx], &ps_cs[pidx],
+                                        &committed_shapes[i], &shape_fb) != 0) {
+            fail_mask = shape_fb ? shape_fb : NVMTL_G2_FB_INVARIANT_REJECT;
+            fail_msg = g2_rt_tls_err_buf;
+            goto fail;
+        }
+        if (!g2_rt_committed_shape_usable(&committed_shapes[i].shape, n_att)) {
+            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+            fail_msg = "committed G2 pipeline shape failed pre-construction validation";
+            goto fail;
+        }
+        if (committed_shapes[i].shape.scratch_bytes_per_wave > max_scratch)
+            max_scratch = committed_shapes[i].shape.scratch_bytes_per_wave;
+    }
+
+    /* Apply committed shape pass state before encoding. Attachment geometry/VA/backing fields stay from the
+     * legacy preflight above; all shape-owned pass state (formats, blend, write mask, depth/stencil, raster) is
+     * overwritten from the freshly committed draw-0 shape. */
+    {
+        const nvmtl_g2_pipeline_shape *s0 = &committed_shapes[0].shape;
+        if ((has_depth_att != 0) != (s0->depth.depth_format != NVMTL_G2_SHAPE_DEPTH_FMT_NONE) ||
+            (has_depth_att && s0->depth.depth_format != (uint32_t)g2df)) {
+            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+            fail_msg = "committed G2 shape depth format disagrees with captured attachment";
+            goto fail;
+        }
+        for (uint32_t ci = 0u; ci < n_att; ci++) {
+            if (s0->color[ci].format != (uint32_t)g2_rt_map_color_format(cap->color[ci].format)) {
+                fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+                fail_msg = "committed G2 shape color format disagrees with captured attachment";
+                goto fail;
+            }
+        }
+        pass.sample_count = s0->sample_count;
+        for (uint32_t ci = 0u; ci < n_att; ci++) {
+            const nvmtl_g2_pipeline_shape_color *sc0 = &s0->color[ci];
+            pass.color_targets[ci].format = (nvmtl_g2_color_format_t)sc0->format;
+            pass.color_targets[ci].blend = (nvmtl_g2_blend_mode_t)sc0->blend_mode;
+            g2_rt_shape_blend_state(sc0, &pass.color_targets[ci].blend_state);
+            pass.color_targets[ci].has_blend_state = 1;
+            pass.color_targets[ci].write_mask = (uint8_t)sc0->write_mask;
+            pass.color_targets[ci].sample_count = s0->sample_count;
+        }
+        if (has_depth_att) {
+            const uint32_t sformat = s0->depth.depth_format;
+            pass.depth_target.format = (nvmtl_g2_depth_format_t)sformat;
+            pass.depth_target.stencil_gpu_va = (sformat == NVMTL_G2_SHAPE_DEPTH_FMT_D32F_S8)
+                                                   ? cap->depth.stencil_gpu_va : 0ull;
+            pass.depth_target.s_sw_mode = (sformat == NVMTL_G2_SHAPE_DEPTH_FMT_D32F_S8)
+                                              ? NVMTL_G2_ADDR_SW_64KB_Z_X : 0u;
+            pass.depth_target.sample_count = s0->sample_count;
+        }
+        g2_rt_shape_depth_state(&s0->depth, &pass.depth_stencil);
+        g2_rt_shape_raster_state(s0, &pass.raster);
     }
 
     if (max_scratch > 0u && (max_scratch & 255u) != 0u) {
@@ -6608,6 +6885,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         const nvmtl_g1_runtime_compiled_shader *psc = &ps_cs[pidx];
         const nvmtl_g2_runtime_pipeline *pdi = &cap->pipes[pidx].desc;
         const g2_rt_pipeline *pl = &cap->pipes[pidx];
+        /* Item 315 stage 3C: this draw's freshly committed checked shape drives construction. */
+        const nvmtl_g2_pipeline_shape *shape = &committed_shapes[i].shape;
         vs_ptrs[i] = vsc;
         ps_ptrs[i] = psc;
 
@@ -6633,34 +6912,25 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             goto fail;
         }
 
-        /* Per-draw dynamic state. */
+        /* Per-draw dynamic state. Shape-covered raster/depth-stencil/blend/write-mask values come from the
+         * freshly committed shape; viewport/scissor and dynamic blend constants remain capture snapshot state. */
         nvmtl_g2_draw_state_t st;
         memset(&st, 0, sizeof st);
         const char *smsg = NULL;
-        if (g2_rt_viewport_scissor_from_fixed(cap, rt_w, rt_h, i, &st, &smsg) != 0 ||
-            g2_rt_cull_from_raw(cap->draw_fixed[i].cull_mode, &st.raster, &smsg) != 0 ||
-            g2_rt_winding_from_raw(cap->draw_fixed[i].front_face_winding, &st.raster, &smsg) != 0 ||
-            g2_rt_convert_ds(&cap->draw_fixed[i].ds, cap->draw_fixed[i].depth_clip_mode, g2df, has_depth_att,
-                             &st.depth_stencil, &smsg) != 0) {
+        if (g2_rt_viewport_scissor_from_fixed(cap, rt_w, rt_h, i, &st, &smsg) != 0) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
             fail_msg = smsg ? smsg : "unsupported per-draw state";
             goto fail;
         }
-        st.raster.line_fill = cap->draw_fixed[i].line_fill ? 1 : 0;
+        g2_rt_shape_raster_state(shape, &st.raster);
+        g2_rt_shape_depth_state(&shape->depth, &st.depth_stencil);
         st.has_blend_color = cap->draw_fixed[i].has_blend_color ? 1 : 0;
         memcpy(st.blend_color, cap->draw_fixed[i].blend_color, sizeof st.blend_color);
         for (uint32_t m = 0u; m < NVMTL_G2_RUNTIME_MAX_COLOR_TARGETS; m++) {
-            const uint32_t raw_mask = pdi->color_write_mask[m];
-            if ((raw_mask & ~0xFu) != 0u) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "invalid color write mask"; goto fail;
-            }
-            const uint32_t g2_mask = ((raw_mask & 8u) >> 3) | ((raw_mask & 4u) >> 1) |
-                                     ((raw_mask & 2u) << 1) | ((raw_mask & 1u) << 3);
-            st.write_mask[m] = (uint8_t)g2_mask;
-            if (g2_rt_map_blend(pdi, m, &st.blend[m]) != 0 ||
-                g2_rt_map_blend_state(pdi, m, &st.blend_state[m]) != 0) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "unsupported color blend state"; goto fail;
-            }
+            const nvmtl_g2_pipeline_shape_color *sc = &shape->color[m];
+            st.write_mask[m] = (uint8_t)sc->write_mask;
+            st.blend[m] = (nvmtl_g2_blend_mode_t)sc->blend_mode;
+            g2_rt_shape_blend_state(sc, &st.blend_state[m]);
             st.has_blend_state[m] = 1;
         }
         d->has_draw_state = 1;
@@ -6690,17 +6960,30 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
          * never required, never validated (no Private mirror refusal/DESYNC latch) and never use a bound slot's
          * BDA; they receive a safe aligned placeholder BDA from a validated live slot or attachment target.
          * Missing/malformed/ambiguous usage metadata stays live (mask bit 0). */
-        const uint32_t vs_nb = vsc->n_buffers;
-        const uint32_t ps_nb = psc->n_buffers;
+        const uint32_t vs_nb = shape->vs.n_buffers;
+        const uint32_t ps_nb = shape->ps.n_buffers;
         if (vs_nb > NVMTL_G2_MAX_BUFFER_SLOTS || ps_nb > NVMTL_G2_MAX_BUFFER_SLOTS) {
-            fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "shader declares too many buffer BDAs"; goto fail;
+            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+            fail_msg = "committed shape buffer BDAs exceed the G2 slot limit";
+            goto fail;
         }
         const uint32_t vs_mask = cap->draw_vs_buf_mask[i];
         const uint32_t ps_mask = cap->draw_ps_buf_mask[i];
+        /* Preserve the legacy compiled unused-mask mirror as a consistency check; construction consumes
+         * the freshly committed shape mask (equal to the compiled map for real producer metadata). */
         const uint32_t vs_unused_raw = vsc->has_binding_map ? vsc->buffer_unused_mask : 0u;
         const uint32_t ps_unused_raw = psc->has_binding_map ? psc->buffer_unused_mask : 0u;
-        const uint32_t vs_unused = (vs_nb >= 32u) ? vs_unused_raw : (vs_unused_raw & ((1u << vs_nb) - 1u));
-        const uint32_t ps_unused = (ps_nb >= 32u) ? ps_unused_raw : (ps_unused_raw & ((1u << ps_nb) - 1u));
+        const uint32_t vs_unused = shape->vs.buffer_unused_mask;
+        const uint32_t ps_unused = shape->ps.buffer_unused_mask;
+        const uint32_t vs_unused_legacy = (vs_nb >= 32u) ? vs_unused_raw
+                                                         : (vs_unused_raw & ((1u << vs_nb) - 1u));
+        const uint32_t ps_unused_legacy = (ps_nb >= 32u) ? ps_unused_raw
+                                                         : (ps_unused_raw & ((1u << ps_nb) - 1u));
+        if (vs_unused != vs_unused_legacy || ps_unused != ps_unused_legacy) {
+            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+            fail_msg = "committed shape buffer unused mask disagrees with compiled metadata";
+            goto fail;
+        }
         const char *uerr = NULL;
         if (!g2_rt_check_capture_usage(pl, 0, vsc, &uerr) ||
             !g2_rt_check_capture_usage(pl, 1, psc, &uerr)) {
@@ -6713,7 +6996,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         uint64_t vs_live_va = 0ull, ps_live_va = 0ull;
         int vs_have_live = 0, ps_have_live = 0;
         for (uint32_t b = 0u; b < vs_nb; b++) {
-            const uint32_t slot = vsc->has_binding_map ? vsc->buffer_binding[b] : b;
+            const uint32_t slot = shape->vs.buffer_binding[b];
             if (slot >= NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
                 fail_msg = "VS buffer binding index exceeds the Metal buffer range 0..31";
@@ -6741,7 +7024,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             if (!vs_have_live) { vs_live_va = vb->va_b; vs_have_live = 1; }
         }
         for (uint32_t b = 0u; b < ps_nb; b++) {
-            const uint32_t slot = psc->has_binding_map ? psc->buffer_binding[b] : b;
+            const uint32_t slot = shape->ps.buffer_binding[b];
             if (slot >= NVMTL_G2_RUNTIME_MAX_FRAGMENT_BUFFERS) {
                 fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
                 fail_msg = "PS buffer binding index exceeds the Metal buffer range 0..31";
@@ -6797,28 +7080,27 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 d->vs.buffer_vas[b] = cap->draw_vs_bufs[i][vs_decl[b]].va_b;
         }
         d->vs.ubo_va = (vs_nb > 0u) ? d->vs.buffer_vas[0] : 0ull;
-        const int has_vdesc = (pdi->vertex_attr_count > 0u || pdi->has_vertex_descriptor) ? 1 : 0;
-        /* Compact slot remap for vertex-descriptor layouts: the union of Metal buffer indices referenced by
-         * vertex attributes and the VS shader's declared buffer bindings must fit in 8 compact G2 slots. */
-        uint32_t vd_compact_of[NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS];
-        uint32_t vd_compact_n = 0u;
-        for (uint32_t m = 0u; m < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS; m++) vd_compact_of[m] = UINT32_MAX;
+        const int has_vdesc = shape->has_vertex_descriptor ? 1 : 0;
+        /* Compact slot remap for vertex-descriptor layouts is precomputed and validated by the committed
+         * shape (`metal_slot[0..30]` / `vertex_layouts[]`): attributes first, then VS declared non-unused
+         * buffers in dense order. Verify the committed mapping is usable before consuming it. */
         if (has_vdesc) {
-            for (uint32_t a = 0u; a < pdi->vertex_attr_count; a++) {
-                const uint32_t m = pdi->vertex_attrs[a].buffer_index;
-                if (m < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS && vd_compact_of[m] == UINT32_MAX)
-                    vd_compact_of[m] = vd_compact_n++;
+            for (uint32_t a = 0u; a < shape->vertex_attr_count; a++) {
+                if (shape->vertex_attrs[a].slot >= NVMTL_G2_MAX_BUFFER_SLOTS) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = "vertex descriptor + VS buffer bindings exceed 8 distinct Metal buffer slots";
+                    goto fail;
+                }
             }
             for (uint32_t b = 0u; b < vs_nb; b++) {
                 if ((vs_unused & (1u << b)) != 0u) continue; /* unused arg owns no vertex layout */
-                const uint32_t m = vs_decl[b];
-                if (m < NVMTL_G2_RUNTIME_MAX_VERTEX_BUFFERS && vd_compact_of[m] == UINT32_MAX)
-                    vd_compact_of[m] = vd_compact_n++;
-            }
-            if (vd_compact_n > NVMTL_G2_MAX_BUFFER_SLOTS) {
-                fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
-                fail_msg = "vertex descriptor + VS buffer bindings exceed 8 distinct Metal buffer slots";
-                goto fail;
+                const uint32_t m = shape->vs.buffer_binding[b];
+                if (m >= NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS ||
+                    shape->metal_slot[m] >= NVMTL_G2_MAX_BUFFER_SLOTS) {
+                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
+                    fail_msg = "vertex descriptor + VS buffer bindings exceed 8 distinct Metal buffer slots";
+                    goto fail;
+                }
             }
         }
         if (!has_vdesc && vs_nb > 0u && (vs_unused & 1u) == 0u) {
@@ -6850,7 +7132,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 d->ps.buffer_vas[b] = cap->draw_ps_bufs[i][ps_decl[b]].va_b;
         }
         d->ps.ubo_va = (ps_nb > 0u) ? d->ps.buffer_vas[0] : 0ull;
-        d->ps_uses_textures = psc->has_textures ? 1 : 0;
+        d->ps_uses_textures = shape->ps.has_textures ? 1 : 0;
 #ifdef NVMTL_G2_DRAW_HAS_PS_DESC_TABLE
         /* Track A per-draw Set-0 table override: 0/0 keeps the pass-level pass->set0_table_va. */
         d->ps_desc_table_va = draw_set0_va ? draw_set0_va[i] : 0ull;
@@ -6963,16 +7245,39 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         d->vbo_table_va = 0ull;
         d->vs.vin_table_va = 0ull;
         if (has_vdesc) {
-            for (uint32_t a = 0u; a < pdi->vertex_attr_count; a++) {
-                const nvmtl_g2_runtime_vertex_attr *at = &pdi->vertex_attrs[a];
-                nvmtl_g2_vbo_format_t vf; uint32_t eb;
-                if (g2_rt_map_vfmt(at->format, &vf, &eb) != 0 || at->attribute_index >= 32u ||
-                    at->buffer_index >= NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS ||
-                    !pdi->vertex_layouts[at->buffer_index].present) {
-                    fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "unsupported vertex attribute/formats"; goto fail;
+            if (shape->vertex_attr_count != pdi->vertex_attr_count ||
+                shape->vertex_attr_count > NVMTL_G2_MAX_VBOS ||
+                shape->vertex_layout_count > NVMTL_G2_MAX_BUFFER_SLOTS) {
+                fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+                fail_msg = "committed shape vertex descriptor disagrees with the captured descriptor";
+                goto fail;
+            }
+            uint32_t shape_layout_of[NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS];
+            for (uint32_t m = 0u; m < NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS; m++)
+                shape_layout_of[m] = UINT32_MAX;
+            for (uint32_t l = 0u; l < shape->vertex_layout_count; l++) {
+                const uint32_t m = shape->vertex_layouts[l].metal_buffer_index;
+                if (m >= NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS) {
+                    fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+                    fail_msg = "committed shape vertex layout buffer index out of range";
+                    goto fail;
                 }
-                const uint32_t metal_bi = at->buffer_index;
-                const nvmtl_g2_runtime_vertex_layout *ly = &pdi->vertex_layouts[metal_bi];
+                shape_layout_of[m] = l;
+            }
+            for (uint32_t a = 0u; a < shape->vertex_attr_count; a++) {
+                const nvmtl_g2_pipeline_shape_vertex_attr *sa = &shape->vertex_attrs[a];
+                const uint32_t metal_bi = sa->metal_buffer_index;
+                if (sa->location >= 32u || metal_bi >= NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS ||
+                    shape_layout_of[metal_bi] == UINT32_MAX ||
+                    sa->slot != shape->metal_slot[metal_bi] ||
+                    sa->slot >= NVMTL_G2_MAX_BUFFER_SLOTS) {
+                    fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+                    fail_msg = "committed shape vertex attribute mapping invalid";
+                    goto fail;
+                }
+                const nvmtl_g2_pipeline_shape_vertex_layout *ly = &shape->vertex_layouts[shape_layout_of[metal_bi]];
+                const nvmtl_g2_vbo_format_t vf = (nvmtl_g2_vbo_format_t)sa->vbo_format;
+                const uint32_t eb = sa->elem_bytes;
                 const g2_rt_buf_slot *vb = &cap->draw_vs_bufs[i][metal_bi];
                 const char *berr = NULL;
                 if ((cap->draw_vs_buf_mask[i] & (1u << metal_bi)) == 0u ||
@@ -6985,8 +7290,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 if (stride == 0u || stride > 0x3FFFu) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex descriptor stride invalid"; goto fail;
                 }
-                if ((uint64_t)at->offset >= (uint64_t)stride ||
-                    (uint64_t)at->offset + (uint64_t)eb > (uint64_t)stride) {
+                if ((uint64_t)sa->offset_bytes >= (uint64_t)stride ||
+                    (uint64_t)sa->offset_bytes + (uint64_t)eb > (uint64_t)stride) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex attribute offset/stride out of bounds"; goto fail;
                 }
                 const uint64_t avail = vb->size - vb->offset;
@@ -6997,10 +7302,10 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 if (num_rec == 0ull || num_rec > 0xFFFFFFFFull) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex record bounds invalid"; goto fail;
                 }
-                if (ly->step_function == NVMTL_G2_MTL_VSTEP_PER_INSTANCE && (uint64_t)dd->instance_count > num_rec) {
+                if (ly->step_function == NVMTL_G2_SHAPE_MTL_VSTEP_PER_INSTANCE && (uint64_t)dd->instance_count > num_rec) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "per-instance vertex range exceeds VBO bounds"; goto fail;
                 }
-                const uint64_t gpu = vb->va_b + (uint64_t)at->offset;
+                const uint64_t gpu = vb->va_b + (uint64_t)sa->offset_bytes;
                 if (!g2_rt_va_aligned(gpu, 4u)) {
                     fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE; fail_msg = "vertex attribute VA unaligned"; goto fail;
                 }
@@ -7012,26 +7317,33 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 bind.format = vf;
                 bind.num_records = (uint32_t)num_rec;
                 d->vbos[d->vbo_count++] = bind;
-                d->vertex_attrs[d->vertex_attr_count].location = at->attribute_index;
-                d->vertex_attrs[d->vertex_attr_count].buffer_index = vd_compact_of[metal_bi];
-                d->vertex_attrs[d->vertex_attr_count].offset_bytes = at->offset;
+                d->vertex_attrs[d->vertex_attr_count].location = sa->location;
+                d->vertex_attrs[d->vertex_attr_count].buffer_index = sa->slot;
+                d->vertex_attrs[d->vertex_attr_count].offset_bytes = sa->offset_bytes;
                 d->vertex_attrs[d->vertex_attr_count].format = vf;
-                d->vertex_attrs[d->vertex_attr_count].step_function = (nvmtl_g2_vertex_step_t)ly->step_function;
-                d->vertex_attrs[d->vertex_attr_count].step_rate = ly->step_rate;
+                d->vertex_attrs[d->vertex_attr_count].step_function = (nvmtl_g2_vertex_step_t)sa->step_function;
+                d->vertex_attrs[d->vertex_attr_count].step_rate = sa->step_rate;
                 d->vertex_attr_count++;
             }
-            /* Remap active (attribute/shader-referenced) layouts to compact G2 slots 0..7. */
-            for (uint32_t m = 0u; m < NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS; m++) {
-                if (vd_compact_of[m] == UINT32_MAX || !pdi->vertex_layouts[m].present) continue;
+            /* Active layouts were already emitted in ascending Metal index order with compact G2 slots. */
+            for (uint32_t l = 0u; l < shape->vertex_layout_count; l++) {
+                const nvmtl_g2_pipeline_shape_vertex_layout *sl = &shape->vertex_layouts[l];
+                if (sl->slot >= NVMTL_G2_MAX_BUFFER_SLOTS ||
+                    sl->metal_buffer_index >= NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS ||
+                    shape_layout_of[sl->metal_buffer_index] == UINT32_MAX) {
+                    fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+                    fail_msg = "committed shape vertex layout slot invalid";
+                    goto fail;
+                }
                 d->vertex_layouts[d->vertex_layout_count++] = (nvmtl_g2_vertex_layout_t){
-                    .buffer_index = vd_compact_of[m],
-                    .stride_bytes = pdi->vertex_layouts[m].stride_dynamic ? cap->draw_vs_bufs[i][m].stride
-                                                                         : pdi->vertex_layouts[m].stride_bytes,
-                    .step_function = (nvmtl_g2_vertex_step_t)pdi->vertex_layouts[m].step_function,
-                    .step_rate = pdi->vertex_layouts[m].step_rate };
+                    .buffer_index = sl->slot,
+                    .stride_bytes = sl->stride_dynamic ? cap->draw_vs_bufs[i][sl->metal_buffer_index].stride
+                                                       : sl->stride_bytes,
+                    .step_function = (nvmtl_g2_vertex_step_t)sl->step_function,
+                    .step_rate = sl->step_rate };
             }
-            const uint32_t vs_base = 2u * vs_nb + ((vsc->vs_param_exports > 0u) ? 4u : 0u);
-            const int need_vin = (vsc->num_inputs > 0u) ? 1 : 0;
+            const uint32_t vs_base = 2u * vs_nb + ((shape->vs.vs_param_exports > 0u) ? 4u : 0u);
+            const int need_vin = (shape->vs.num_inputs > 0u) ? 1 : 0;
             if (need_vin) {
                 /* Wave 18A (Item 270): each aux allocation (VIN table, staged conversion records, VBO
                  * V# table) is 16-byte aligned; the previous draw's staged records can end at 8 mod 16. */
@@ -7050,10 +7362,11 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                     const nvmtl_g2_vertex_attr_t *at = &d->vertex_attrs[a];
                     if (at->location >= 32u) continue;
                     uint8_t *e = tab + (size_t)at->location * 16u;
-                    /* Wave 18B (Item 272): d->vertex_attrs[].buffer_index is the compact G2 slot; the bound
-                     * buffer and raw layout live at the sparse Metal buffer index. */
-                    const uint32_t metal_bi = (a < pdi->vertex_attr_count) ? pdi->vertex_attrs[a].buffer_index
-                                                                           : at->buffer_index;
+                    /* Wave 18B (Item 272): d->vertex_attrs[].buffer_index is the compact G2 slot; the committed
+                     * shape carries the sparse Metal buffer index for the same attribute entry. */
+                    const uint32_t metal_bi = (a < shape->vertex_attr_count)
+                                                  ? shape->vertex_attrs[a].metal_buffer_index
+                                                  : at->buffer_index;
                     if (metal_bi >= NVMTL_G2_RUNTIME_MAX_VERTEX_LAYOUTS) {
                         fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
                         fail_msg = "vertex input table buffer index out of range";
@@ -7074,6 +7387,15 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                         /* d->vertex_attrs stores the VBO format enum; the raw MTLVertexFormat lives in the
                          * pipeline descriptor's parallel attribute entry. */
                         const uint32_t raw_fmt = (a < pdi->vertex_attr_count) ? pdi->vertex_attrs[a].format : 0u;
+                        if (a >= shape->vertex_attr_count ||
+                            shape->vertex_attrs[a].location != at->location ||
+                            shape->vertex_attrs[a].metal_buffer_index != metal_bi ||
+                            pdi->vertex_attrs[a].attribute_index != at->location ||
+                            pdi->vertex_attrs[a].buffer_index != metal_bi) {
+                            fail_mask = NVMTL_G2_FB_INVARIANT_REJECT;
+                            fail_msg = "committed shape vertex attribute ordering disagrees with the capture";
+                            goto fail;
+                        }
                         const nvmtl_g2_vin_type *vt = &pl->vin_types[at->location];
                         if (vt->present && !vt->valid) {
                             fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
@@ -7089,8 +7411,8 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                                 fail_msg = "vertex format conversion metadata invalid";
                                 goto fail;
                             }
-                            const int per_vertex = pdi->vertex_layouts[metal_bi].step_function ==
-                                                   NVMTL_G2_MTL_VSTEP_PER_VERTEX;
+                            const int per_vertex = shape->vertex_attrs[a].step_function ==
+                                                   NVMTL_G2_SHAPE_MTL_VSTEP_PER_VERTEX;
                             void *host = io->native_buf_host ? io->native_buf_host(io->ctx, vb->native_buf) : NULL;
                             if (dd->indexed || dd->vertex_start != 0ull || !per_vertex || stride == 0u ||
                                 dd->vertex_count == 0u || dd->vertex_count > G2_VIN_CONVERT_MAX_VERTS || !host) {
@@ -7159,7 +7481,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
                 d->vbo_table_va = io->aux_va + aux_used;
                 aux_used += NVMTL_G2_RUNTIME_VBO_TABLE_BYTES;
             }
-        } else if (vsc->num_inputs > 0u) {
+        } else if (shape->vs.num_inputs > 0u) {
             fail_mask = NVMTL_G2_FB_UNSUPPORTED_STATE;
             fail_msg = "VS declares stage_in inputs without a vertex descriptor";
             goto fail;
@@ -7170,35 +7492,35 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
         d->first_instance = (uint32_t)dd->base_instance;
 
         d->vs.isa_va = 0ull;
-        d->vs.wave_size = vsc->wave_size;
-        d->vs.rsrc1 = vsc->rsrc1;
-        d->vs.rsrc2 = vsc->rsrc2;
-        d->vs.rsrc3 = vsc->rsrc3;
-        d->vs.rsrc4 = vsc->rsrc4;
-        d->vs.vs_param_exports = vsc->vs_param_exports;
-        d->vs.pa_cl_vs_out_cntl = vsc->pa_cl_vs_out_cntl;
-        d->vs.spi_shader_pos_format = vsc->spi_shader_pos_format
-            ? vsc->spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT;
-        d->vs.user_sgpr_count = vsc->user_sgprs;
+        d->vs.wave_size = shape->vs.wave_size;
+        d->vs.rsrc1 = shape->vs.rsrc1;
+        d->vs.rsrc2 = shape->vs.rsrc2;
+        d->vs.rsrc3 = shape->vs.rsrc3;
+        d->vs.rsrc4 = shape->vs.rsrc4;
+        d->vs.vs_param_exports = shape->vs.vs_param_exports;
+        d->vs.pa_cl_vs_out_cntl = shape->vs.pa_cl_vs_out_cntl;
+        d->vs.spi_shader_pos_format = shape->vs.spi_shader_pos_format
+            ? shape->vs.spi_shader_pos_format : NVMTL_G2_SPI_SHADER_POS_FORMAT_DEFAULT;
+        d->vs.user_sgpr_count = shape->vs.user_sgprs;
 
         d->ps.isa_va = 0ull;
-        d->ps.wave_size = psc->wave_size;
-        d->ps.rsrc1 = psc->rsrc1;
-        d->ps.rsrc2 = psc->rsrc2;
-        d->ps.rsrc3 = psc->rsrc3;
-        d->ps.rsrc4 = psc->rsrc4;
-        d->ps.spi_ps_input_ena = psc->spi_ps_input_ena;
-        d->ps.spi_ps_input_addr = psc->spi_ps_input_addr;
-        d->ps.num_interp = psc->spi_ps_in_control & 0x3Fu;
-        d->ps.spi_shader_col_format = psc->spi_shader_col_format;
-        d->ps.cb_shader_mask = psc->cb_shader_mask;
-        d->ps.db_shader_control = psc->db_shader_control;
-        d->ps.spi_baryc_cntl = psc->spi_baryc_cntl;
-        d->ps.n_ps_input_cntl = psc->spi_ps_input_cntl_count;
-        for (uint32_t k = 0u; k < psc->spi_ps_input_cntl_count && k < NVMTL_G2_MAX_PS_INPUT_CNTL; k++)
-            d->ps.ps_input_cntl[k] = psc->spi_ps_input_cntl[k];
-        d->ps.user_sgpr_count = psc->user_sgprs;
-        d->ps.has_discard = psc->has_discard ? 1 : 0;
+        d->ps.wave_size = shape->ps.wave_size;
+        d->ps.rsrc1 = shape->ps.rsrc1;
+        d->ps.rsrc2 = shape->ps.rsrc2;
+        d->ps.rsrc3 = shape->ps.rsrc3;
+        d->ps.rsrc4 = shape->ps.rsrc4;
+        d->ps.spi_ps_input_ena = shape->ps.spi_ps_input_ena;
+        d->ps.spi_ps_input_addr = shape->ps.spi_ps_input_addr;
+        d->ps.num_interp = shape->ps.num_interp;
+        d->ps.spi_shader_col_format = shape->ps.spi_shader_col_format;
+        d->ps.cb_shader_mask = shape->ps.cb_shader_mask;
+        d->ps.db_shader_control = shape->ps.db_shader_control;
+        d->ps.spi_baryc_cntl = shape->ps.spi_baryc_cntl;
+        d->ps.n_ps_input_cntl = shape->ps.spi_ps_input_cntl_count;
+        for (uint32_t k = 0u; k < shape->ps.spi_ps_input_cntl_count && k < NVMTL_G2_MAX_PS_INPUT_CNTL; k++)
+            d->ps.ps_input_cntl[k] = shape->ps.spi_ps_input_cntl[k];
+        d->ps.user_sgpr_count = shape->ps.user_sgprs;
+        d->ps.has_discard = shape->ps.has_discard ? 1 : 0;
         d->ps.exports_depth = 0;
 
         const char *verr = NULL;
@@ -7249,7 +7571,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     /* ---- Classify, emit, re-validate every GFX11 invariant --------------------------------------------------- */
     nvmtl_g2_eligibility_t elig = nvmtl_g2_classify_pass(&pass);
     if (!elig.eligible || elig.reject_mask != 0u) {
-        const uint64_t fb = g2_rt_reject_bits_to_fb(elig.reject_mask);
+        const uint64_t fb = g2_rt_emitter_reject_bits_to_fb(elig.reject_mask);
         fail_mask = fb ? fb : NVMTL_G2_FB_UNSUPPORTED_STATE;
         fail_msg = "G2 pass classification rejected";
         goto fail;
@@ -7287,7 +7609,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
             fail_mask = NVMTL_G2_FB_NULL_OR_MALFORMED;
             fail_msg = "G2 IB capacity overflow";
         } else if (est == NVMTL_G2_ERR_INELIGIBLE || !elig2.eligible) {
-            const uint64_t fb = g2_rt_reject_bits_to_fb(elig2.reject_mask);
+            const uint64_t fb = g2_rt_emitter_reject_bits_to_fb(elig2.reject_mask);
             fail_mask = fb ? fb : NVMTL_G2_FB_UNSUPPORTED_STATE;
             fail_msg = "G2 emitter classified pass ineligible";
         } else {
@@ -7343,6 +7665,7 @@ static int g2_rt_encode_pass_internal(const nvmtl_g2_runtime_capture *cap,
     free(vs_cs); free(ps_cs); free(vs_isa_va); free(ps_isa_va); free(pipe_used); free(pipe_compiled);
     free(draws); free(vs_ptrs); free(ps_ptrs);
     free(draw_set0_va);
+    free(committed_shapes);
     return 0;
 
 fail:
@@ -7361,6 +7684,7 @@ fail:
     free(vs_cs); free(ps_cs); free(vs_isa_va); free(ps_isa_va); free(pipe_used); free(pipe_compiled);
     free(draws); free(vs_ptrs); free(ps_ptrs);
     free(draw_set0_va);
+    free(committed_shapes);
     return -1;
 }
 

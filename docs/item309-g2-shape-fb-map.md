@@ -1,19 +1,21 @@
 # Item 309 follow-up — pure-C `shape.reject_mask` → `NVMTL_G2_FB_*` mapping (offline)
 
 - **Status:** CPU-only pure-C mapping module + exhaustive mapping tests + differential runtime-preflight
-  parity tests + documentation. **Unwired**; separate unmerged follow-up PR from merged main
-  `6ebda9b` (PR #266 merge). No runtime/default-path wiring, no gate activation, no draw activation,
-  no Vulkan/SPIR-V/LLVM/RADV/translator/IOKit dependency, no GPU/Metal/live probe, no
-  live-state read/write, no build/sign/install/deploy/reboot, no hardware claim.
+  parity tests + documentation. Originally **unwired** in its follow-up PR from merged main `6ebda9b`
+  (PR #266 merge); **Item 315 stage 3C (`docs/item315-g2-runtime-draw-stage3c.md`) now calls this mapper
+  from the production G2 runtime for shape rejections with explicit actual context**. No gate activation,
+  no default-gate change, no Vulkan/SPIR-V/LLVM/RADV/translator/IOKit dependency, no GPU/Metal/live probe,
+  no live-state read/write, no build/sign/install/deploy/reboot, no hardware claim.
 - **Scope:** Exact pure-C translation from `nvmtl_g2_pipeline_shape.reject_mask` (stage 3A bits 0..24)
   to the existing 13 legacy `NVMTL_G2_FB_*` fallback telemetry buckets, with explicit legacy context
   for the resolve/MSAA distinctions that `shape.reject_mask` alone cannot encode, fail-closed unknown
   bits, and missing/malformed context handling.
-- **Not changed:** `nvmtl_native_render_g2_runtime.c` legacy preflight/mapping behavior, fallback masks
-  and bucket count (13), capture diagnostics (37), `NVMTL_RENDER_G2*` gates, `NVMTL_RENDER_G2_STANDALONE`
-  default-OFF/unwired state, `kKextBuild=36`, Wave32 compute interlock, draw/commit paths and every
-  existing runtime/AIR/ObjC/build recipe. Existing files only gained the isolated mapper in the
-  dependency audit allowlist and stage 3A consumer allowlist.
+- **Not changed at mapper PR time:** `nvmtl_native_render_g2_runtime.c` legacy preflight/mapping
+  behavior, fallback masks and bucket count (13), capture diagnostics (37), `NVMTL_RENDER_G2*` gates,
+  `NVMTL_RENDER_G2_STANDALONE` default-OFF/unwired state, `kKextBuild=36`, Wave32 compute interlock,
+  draw/commit paths and every existing runtime/AIR/ObjC/build recipe. Stage 3C later wires the mapper
+  narrowly in the runtime while preserving those legacy preflight/gate/fallback behaviors; standalone
+  remains unwired/default-OFF.
 
 ## 1. Mapping module
 
@@ -114,8 +116,9 @@ depth resolve requests. Missing context must never invent `0x400` vs `0x800`:
   tessellation (`0x10`), combined D24S8 (`0x2`), plus existing accepted and rejected scenes — each
   mapped mask must equal the runtime legacy fail mask and shape rejections keep zero callbacks.
 - Existing 3A/3B suites and audits remain green; source audit verifies no runtime/backend/loader/
-  Vulkan/translator/LLVM/IOKit calls in the mapper object (`nm -u` libc-only) and no existing
-  production file references the mapping symbols (unwired).
+  Vulkan/translator/LLVM/IOKit calls in the mapper object (`nm -u` libc-only); at mapper PR time no
+  existing production file referenced the mapping symbols (unwired), and stage 3C now scopes the sole
+  production caller to `nvmtl_native_render_g2_runtime.c` (standalone gate remains unwired).
 
 ## 5. Files changed
 
@@ -148,10 +151,11 @@ differential (314) suites.
 
 ## 7. Gaps / not claimed
 
-- Mapper is **unwired**; no runtime preflight or commit path calls it, default-OFF gates and draw
-  activation are unchanged, and no runtime independence claim is made.
+- In its original follow-up PR the mapper was **unwired**; Item 315 stage 3C now calls it from the
+  production runtime with explicit actual context while default-OFF gates and standalone activation
+  remain unchanged. No runtime independence claim is made.
 - Legacy preflight still owns the context not represented in `shape.reject_mask` (attachment sample
   counts, load/store actions, resolve target geometry/VAs/native backing, depth/stencil store
-  actions, descriptor-vs-compiled checks, ISA validators). A future runtime-wiring PR must call the
-  mapper only together with complete context and keep those legacy checks intact.
+  actions, descriptor-vs-compiled checks, ISA validators). Stage 3C retains those checks and calls
+  the mapper only together with complete actual context.
 - No GPU/live verification, no hardware acceptance claim and no merge of this follow-up PR.

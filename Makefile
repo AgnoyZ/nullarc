@@ -5,6 +5,18 @@ CXXFLAGS ?= -std=c++17 -Wall -Wextra -Werror -O2
 INCLUDES = -Isrc -Isrc/amd -Isrc/uapi -Isrc/winsys
 
 TEST_BIN_DIR = build/tests
+# Item 315 stage 3C: pure-C pipeline-shape contracts, production runtime adapter and
+# shape-reject -> legacy NVMTL_G2_FB_* mapper linked with the Native Render G2 runtime.
+G2_SHAPE_SRCS = \
+        src/nmplugin/nvmtl_g2_pipeline_shape.c \
+        src/nmplugin/nvmtl_g2_backend_ops.c \
+        src/nmplugin/nvmtl_g2_runtime_adapter.c \
+        src/nmplugin/nvmtl_g2_shape_fb_map.c
+G2_SHAPE_HDRS = \
+        src/nmplugin/nvmtl_g2_pipeline_shape.h \
+        src/nmplugin/nvmtl_g2_backend_ops.h \
+        src/nmplugin/nvmtl_g2_runtime_adapter.h \
+        src/nmplugin/nvmtl_g2_shape_fb_map.h
 TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_rdna3_vcn_firmware \
         $(TEST_BIN_DIR)/test_phx_vcn_queue \
@@ -2789,6 +2801,7 @@ $(TEST_BIN_DIR)/test_wave14_nm2_bus_e2e: tests/test_wave14_nm2_bus_e2e.c \
         src/nmplugin/nvmtl_native_sync.c src/nmplugin/nvmtl_native_blit.c \
         src/nmplugin/nvmtl_native_argbuf.c src/nmplugin/nvmtl_native_funcconst.c \
         src/nmplugin/nvmtl_native_render_multipass.c src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_native_render_g2.c src/nmplugin/nvmtl_native_render_g1_runtime.c \
         src/nmplugin/nvmtl_native_iosurface_vmidb.c src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.c src/nmplugin/nvmtl_native_render_shadow_diff.c \
@@ -2815,6 +2828,7 @@ $(TEST_BIN_DIR)/test_wave14_nm2_bus_e2e: tests/test_wave14_nm2_bus_e2e.c \
 	    src/nmplugin/nvmtl_native_funcconst.c \
 	    src/nmplugin/nvmtl_native_render_multipass.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
 	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
@@ -2996,6 +3010,7 @@ test-wave17-nm1: $(TEST_BIN_DIR)/test_wave17_nm1_core $(TEST_BIN_DIR)/test_wave1
 # ---- Wave 17 W17-NM2 (Item 269): 8 fragment T#/S# coverage, additive capture diagnostics & 10-scene probe ----
 $(TEST_BIN_DIR)/test_wave17_nm2_g2_coverage: tests/test_wave17_nm2_g2_coverage.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.c src/nmplugin/nvmtl_native_render_g2.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.c src/nmplugin/nvmtl_native_render_g1_runtime.c \
         src/nmplugin/nvmtl_native_iosurface_vmidb.c src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.c src/nmplugin/nvmtl_air_nir_loader.c \
@@ -3005,6 +3020,7 @@ $(TEST_BIN_DIR)/test_wave17_nm2_g2_coverage: tests/test_wave17_nm2_g2_coverage.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c src/nmplugin/nvmtl_native_render_g2.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c src/nmplugin/nvmtl_native_render_g1_runtime.c \
 	    src/nmplugin/nvmtl_native_iosurface_vmidb.c src/nmplugin/nvmtl_native_render_g1_plan.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c src/nmplugin/nvmtl_air_nir_loader.c \
@@ -3061,6 +3077,7 @@ check-wave18a: test-wave18a test-native-render-g1-plan
 $(TEST_BIN_DIR)/test_wave18b_integration_cross_track: tests/test_wave18b_integration_cross_track.c \
         src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
@@ -3076,6 +3093,7 @@ $(TEST_BIN_DIR)/test_wave18b_integration_cross_track: tests/test_wave18b_integra
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_multipass.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
@@ -3125,6 +3143,7 @@ $(TEST_BIN_DIR)/test_wave18c_coherency: tests/test_wave18c_coherency.c \
 $(TEST_BIN_DIR)/test_wave18c_integration_cross_track: tests/test_wave18c_integration_cross_track.c \
         src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_g2_private_mirror.h \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
@@ -3145,6 +3164,7 @@ $(TEST_BIN_DIR)/test_wave18c_integration_cross_track: tests/test_wave18c_integra
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_multipass.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
@@ -3192,7 +3212,7 @@ test-wave18c-integration: $(TEST_BIN_DIR)/test_wave18c_integration_cross_track
 test-wave18c: test-wave18c-nm1 test-wave18c-nm2 test-wave18c-nm3 test-wave18c-integration
 	@echo "test-wave18c: OK (all Wave 18C track + cross-track offline suites; strictly offline)"
 
-check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture test-item296-next-scenekit-blocker test-item297-g2-probe-timeout test-item298-scenekit-synthetic-cases test-item302-native-g2-dependency-stage1 test-item303-air-decode-bitstream test-item303-air-decode-semantic test-item309-g2-stage3b
+check-wave18c: test-wave18c-integration test-native-render-g2 test-native-render-g2-runtime test-native-render-multipass test-wave17-nm2 test-wave16-nm3 test-item275-g2-private-buffer test-item283-private-bytes-guard test-item282-nullcb-guard test-item291-scenekit-pixel-diff test-item292-scenekit-texture-blockers test-item293-unused-texture-liveness test-item294-binding-capture-diag test-item295-ibo-binding-capture test-item296-next-scenekit-blocker test-item297-g2-probe-timeout test-item298-scenekit-synthetic-cases test-item302-native-g2-dependency-stage1 test-item303-air-decode-bitstream test-item303-air-decode-semantic test-item309-g2-stage3b test-item315-g2-stage3c
 	@echo "check-wave18c: OK (Wave 18C cross-track integration + full offline suites; strictly offline)"
 
 # ---- Item 291: SceneKit 1x snapshot PNG export + CPU-only deterministic RADV-control pixel diff (offline only) ----
@@ -3290,6 +3310,12 @@ test-item308-buffer-lifetime:
 test-item309-g2-stage3b:
 	python3 -B tests/test_item309_g2_stage3b.py
 	@echo "test-item309-g2-stage3b: OK (production adapter from real captured descriptor/AIR producer structs, differential parity vs G2 classifier/emitter/runtime CPU path, missing-metadata/4x zero-callback rejects, isolated symbols, default/standalone gates unchanged; strictly offline)"
+
+# ---- Item 315 stage 3C: production G2 runtime preflight + draw/pass shape integration (offline only) ----
+.PHONY: test-item315-g2-stage3c
+test-item315-g2-stage3c:
+	python3 -B tests/test_item315_g2_stage3c.py
+	@echo "test-item315-g2-stage3c: OK (production capture -> adapter commit per draw -> shape-driven pass/draw construction/eligibility, contextual shape->FB rejection masks, packet parity vs committed-shape reference, plugin/test build wiring, scoped audits; strictly offline)"
 
 # ---- Item 275: G2 Private buffer mirror policy (A-authoritative, one-way A->B, offline only) ----
 $(TEST_BIN_DIR)/test_g2_private_mirror: tests/test_g2_private_mirror.c \
@@ -3537,6 +3563,7 @@ test-metal-native-render-g1-compositor-probe:
 # Make ZERO IOKit calls, ZERO GPU submissions, and ZERO WindowServer touches.
 $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runtime.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_g2_private_mirror.h \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
@@ -3553,6 +3580,7 @@ $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runti
 	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
@@ -3568,9 +3596,10 @@ $(TEST_BIN_DIR)/test_native_render_g2_runtime: tests/test_native_render_g2_runti
 
 .PHONY: check-native-render-g2-runtime-compile test-native-render-g2-runtime test-metal-native-render-g2-probe
 check-native-render-g2-runtime-compile:
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only $(G2_SHAPE_SRCS)
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only src/nmplugin/nvmtl_native_render_g2_runtime.c
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/nmplugin -fsyntax-only tests/test_native_render_g2_runtime.c
-	@echo "check-native-render-g2-runtime-compile: OK (2 pure-C11 TUs, -Wall -Wextra -Werror, 0 warnings)"
+	@echo "check-native-render-g2-runtime-compile: OK (2 runtime C TUs + 4 pure-C shape/adapter/mapper TUs, -Wall -Wextra -Werror, 0 warnings)"
 
 test-native-render-g2-runtime: $(TEST_BIN_DIR)/test_native_render_g2_runtime
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_native_render_g2_runtime
@@ -3668,6 +3697,7 @@ test-native-render-g2-probe: $(TEST_BIN_DIR)/test_native_render_g2_probe build/n
 $(TEST_BIN_DIR)/test_native_render_multipass: tests/test_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
@@ -3683,6 +3713,7 @@ $(TEST_BIN_DIR)/test_native_render_multipass: tests/test_native_render_multipass
 	    -fno-sanitize-recover=all -Isrc/nmplugin $< \
 	    src/nmplugin/nvmtl_native_render_multipass.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
@@ -3973,6 +4004,7 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
         src/nmplugin/nvmtl_native_funcconst.h src/nmplugin/nvmtl_native_funcconst.c \
         src/nmplugin/nvmtl_native_render_multipass.h src/nmplugin/nvmtl_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.h src/nmplugin/nvmtl_native_render_g1_runtime.c \
         src/nmplugin/nvmtl_native_iosurface_vmidb.h src/nmplugin/nvmtl_native_iosurface_vmidb.c \
@@ -4005,6 +4037,7 @@ $(TEST_BIN_DIR)/test_native_metal_bus: tests/test_native_metal_bus.c \
 	    src/nmplugin/nvmtl_native_funcconst.c \
 	    src/nmplugin/nvmtl_native_render_multipass.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
 	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
@@ -4037,6 +4070,7 @@ $(TEST_BIN_DIR)/test_native_bus_phx_bridge: tests/test_native_bus_phx_bridge.c \
         src/nmplugin/nvmtl_native_funcconst.c \
         src/nmplugin/nvmtl_native_render_multipass.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_native_render_g1_runtime.c \
         src/nmplugin/nvmtl_native_iosurface_vmidb.c \
@@ -4069,6 +4103,7 @@ $(TEST_BIN_DIR)/test_native_bus_phx_bridge: tests/test_native_bus_phx_bridge.c \
 	    src/nmplugin/nvmtl_native_funcconst.c \
 	    src/nmplugin/nvmtl_native_render_multipass.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_native_render_g1_runtime.c \
 	    src/nmplugin/nvmtl_native_iosurface_vmidb.c \
@@ -4259,6 +4294,7 @@ $(TEST_BIN_DIR)/test_native_iosurface_vmidb_shadowdiff: tests/test_native_iosurf
         src/nmplugin/nvmtl_native_render_g1_plan.h src/nmplugin/nvmtl_native_render_g1_plan.c \
         src/nmplugin/nvmtl_native_render_g1_exec.h src/nmplugin/nvmtl_native_render_g1_exec.c \
         src/nmplugin/nvmtl_native_render_g2_runtime.h src/nmplugin/nvmtl_native_render_g2_runtime.c \
+        $(G2_SHAPE_SRCS) $(G2_SHAPE_HDRS) \
         src/nmplugin/nvmtl_native_render_g2.h src/nmplugin/nvmtl_native_render_g2.c \
         src/nmplugin/nvmtl_pm4_gfx11_render_ext.h src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
         src/nmplugin/nvmtl_native_render_shadow_diff.h src/nmplugin/nvmtl_native_render_shadow_diff.c \
@@ -4275,6 +4311,7 @@ $(TEST_BIN_DIR)/test_native_iosurface_vmidb_shadowdiff: tests/test_native_iosurf
 	    src/nmplugin/nvmtl_native_render_g1_plan.c \
 	    src/nmplugin/nvmtl_native_render_g1_exec.c \
 	    src/nmplugin/nvmtl_native_render_g2_runtime.c \
+	    $(G2_SHAPE_SRCS) \
 	    src/nmplugin/nvmtl_native_render_g2.c \
 	    src/nmplugin/nvmtl_pm4_gfx11_render_ext.c \
 	    src/nmplugin/nvmtl_native_render_shadow_diff.c \
