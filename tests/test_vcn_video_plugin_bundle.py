@@ -34,6 +34,7 @@ import ctypes
 import importlib.util
 import os
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -154,6 +155,39 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         if cc_res.returncode != 0:
             raise RuntimeError(
                 f"compiling offline test dylib failed:\n{cc_res.stdout}\n{cc_res.stderr}"
+            )
+
+        # A second shim points at a root-owned regular file that exists but is not a provider
+        # with PhxVcnVtCreateEncoderInstance (/bin/sh). This lets the gate + root-owned path
+        # check succeed and exercises the missing-provider/missing-symbol fail-closed path.
+        cls.missing_provider_dylib = cls.tmpdir / "libphx_vcn_cm_plugin_missing_provider.dylib"
+        cc_mp = _run(
+            [
+                "xcrun",
+                "clang",
+                "-arch",
+                "x86_64",
+                "-dynamiclib",
+                "-O1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fvisibility=hidden",
+                f"-I{REPO_ROOT / 'src'}",
+                '-DPHX_VCN_PLUGIN_DEFAULT_DYLIB="/bin/sh"',
+                f'-DPHX_VCN_PLUGIN_DEFAULT_CONF="{cls.tmpdir / "missing_nvrm610.conf"}"',
+                "-o",
+                str(cls.missing_provider_dylib),
+                str(SHIM_C),
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "VideoToolbox",
+            ]
+        )
+        if cc_mp.returncode != 0:
+            raise RuntimeError(
+                f"compiling missing-provider test dylib failed:\n{cc_mp.stdout}\n{cc_mp.stderr}"
             )
 
     @classmethod
@@ -524,6 +558,23 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
             )
             self.assertEqual(rc_enc_missing, -12908)
             self.assertIsNone(out_enc.value)
+
+            # Gate enabled + root-owned path accepted, but the provider has no VCN factory
+            # symbol (or dlopen fails): encoder factory must fail closed with -12908.
+            mp = ctypes.CDLL(str(self.missing_provider_dylib))
+            mp.PhxVcnVideoEncoder_CreateInstance.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            mp.PhxVcnVideoEncoder_CreateInstance.restype = ctypes.c_int32
+            os.environ["NVMTL_VCNVT"] = "1"
+            out_enc = ctypes.c_void_p(0x1357)
+            rc_mp = mp.PhxVcnVideoEncoder_CreateInstance(
+                _fourcc("avc1"), None, ctypes.byref(out_enc)
+            )
+            self.assertEqual(rc_mp, -12908)
+            self.assertIsNone(out_enc.value)
         finally:
             for k, v in saved.items():
                 if v is None:
@@ -747,6 +798,151 @@ int main(int argc, char **argv) {
         create_encoder_sym = getattr(vcn_lib, "PhxVcnVtCreateEncoderInstance", None)
         self.assertIsNotNone(create_encoder_sym)
         self.assertNotEqual(ctypes.cast(create_encoder_sym, ctypes.c_void_p).value, 0)
+
+    def test_09_staged_plugin_discovery_boundary_offline(self) -> None:
+        """Document the stock VideoToolbox discovery boundary without live installation.
+
+        CoreMedia's static plug-in scan is expected to use system plugin directories
+        (/System/Library/Video/Plug-Ins and /Library/Video/Plug-Ins). A staged bundle placed
+        under a temporary HOME/Library/Video/Plug-Ins or an app bundle's PlugIns /
+        Library/Video/Plug-Ins / Resources directories is not discovered by a fresh
+        VTCopyVideoEncoderList process on this macOS build. We give the staged copy unique
+        CMClassImplementationIDs so a live installed bundle cannot satisfy the probe by
+        accident, and keep NVMTL_VCNVT=0 so no dynamic NVMTLDriver registration can mask the
+        result. Therefore ordinary selection/factory reach of the new static encoder entries
+        cannot be exercised offline without an owner-approved installation; this regression
+        only pins the current no-live-install boundary and fails loudly if macOS adds one of
+        these staged scan locations.
+        """
+        staged_root = self.tmpdir / "staged_discovery"
+        staged_root.mkdir()
+        probe_bundle = staged_root / "PhxVcnStagedProbe.bundle"
+        shutil.copytree(self.default_bundle, probe_bundle)
+        plist_path = probe_bundle / "Contents" / "Info.plist"
+        plist_data = plistlib.loads(plist_path.read_bytes())
+        plist_data["CFBundleIdentifier"] = "org.nullarc.PhxVcnStagedProbe"
+        for impl in plist_data["CMClassImplementations"]:
+            if impl.get("CMClassID") == "com.apple.videotoolbox.videoencoder":
+                impl["CMClassImplementationID"] = impl["CMClassImplementationID"].replace(
+                    "org.nullarc.phxvcnvt.plugin.encoder.",
+                    "org.nullarc.stagedprobe.plugin.encoder.",
+                )
+        plist_path.write_bytes(plistlib.dumps(plist_data, fmt=plistlib.FMT_XML))
+        resign = _run(
+            [
+                "codesign",
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "org.nullarc.PhxVcnStagedProbe",
+                str(probe_bundle),
+            ]
+        )
+        self.assertEqual(resign.returncode, 0, resign.stdout + resign.stderr)
+
+        home_dir = staged_root / "home"
+        user_plugin_parent = home_dir / "Library" / "Video" / "Plug-Ins"
+        user_plugin_parent.mkdir(parents=True)
+        shutil.copytree(probe_bundle, user_plugin_parent / probe_bundle.name)
+
+        app_contents = staged_root / "Probe.app" / "Contents"
+        (app_contents / "MacOS").mkdir(parents=True)
+        for rel in (
+            ("PlugIns",),
+            ("Library", "Video", "Plug-Ins"),
+            ("Resources",),
+        ):
+            parent = app_contents.joinpath(*rel)
+            parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(probe_bundle, parent / probe_bundle.name)
+
+        probe_c = staged_root / "probe_discovery.c"
+        probe_bin = staged_root / "probe_discovery"
+        probe_c.write_text(
+            """
+#include <CoreFoundation/CoreFoundation.h>
+#include <VideoToolbox/VideoToolbox.h>
+#include <stdio.h>
+
+int main(void) {
+    for (int pass = 0; pass < 2; ++pass) {
+        CFArrayRef list = NULL;
+        OSStatus st = VTCopyVideoEncoderList(NULL, &list);
+        printf("pass=%d status=%d count=%ld\\n", pass, (int)st,
+               list ? (long)CFArrayGetCount(list) : -1L);
+        if (!list)
+            continue;
+        for (CFIndex i = 0; i < CFArrayGetCount(list); ++i) {
+            CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+            CFStringRef eid = (CFStringRef)CFDictionaryGetValue(d, kVTVideoEncoderList_EncoderID);
+            if (!eid)
+                continue;
+            char id[256] = {0};
+            if (CFStringGetCString(eid, id, sizeof(id), kCFStringEncodingUTF8))
+                printf("id=%s\\n", id);
+        }
+        CFRelease(list);
+    }
+    return 0;
+}
+""".lstrip(),
+            encoding="utf-8",
+        )
+        cc = _run(
+            [
+                "xcrun",
+                "clang",
+                "-arch",
+                "x86_64",
+                "-O1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                str(probe_c),
+                "-framework",
+                "CoreFoundation",
+                "-framework",
+                "VideoToolbox",
+                "-o",
+                str(probe_bin),
+            ]
+        )
+        self.assertEqual(cc.returncode, 0, cc.stdout + cc.stderr)
+        shutil.copy2(probe_bin, app_contents / "MacOS" / "probe_discovery")
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("NVMTL_VCNVT", "NVMTL_VCN_VT", "NMXVT", "PHXVCNVT_REAL")
+        }
+        clean_env["NVMTL_VCNVT"] = "0"
+        clean_env["HOME"] = str(home_dir)
+        clean_env["CFFIXED_USER_HOME"] = str(home_dir)
+
+        for label, exe in (
+            ("user_plugin_path", probe_bin),
+            ("app_bundle_path", app_contents / "MacOS" / "probe_discovery"),
+        ):
+            res = _run([str(exe)], env=clean_env)
+            self.assertEqual(res.returncode, 0, f"{label}: {res.stdout}{res.stderr}")
+            self.assertIn(
+                "id=com.apple.videotoolbox.videoencoder.h264",
+                res.stdout,
+                f"{label}: encoder list probe did not reach stock registry",
+            )
+            self.assertIn(
+                "id=com.apple.videotoolbox.videoencoder.hevc.vcp",
+                res.stdout,
+                f"{label}: HEVC stock encoder missing",
+            )
+            self.assertNotIn(
+                "stagedprobe",
+                res.stdout,
+                f"{label}: macOS unexpectedly discovered a staged VideoToolbox plug-in "
+                "outside the system plugin directories; live-install discovery may now be "
+                "testable and the unproven boundary should be revisited",
+            )
 
 
 if __name__ == "__main__":
