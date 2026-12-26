@@ -232,7 +232,7 @@ static __thread int gNoNativeBuf;
 @end
 
 /* Caller deallocator block used by the cases: records the exact pointer/length and destroys the caller's pages,
- * modeling CoreAnimation/CA::Shmem storage ownership release tied to the Metal no-copy deallocator. */
+ * modeling CoreAnimation/CA::Shmem storage ownership release tied to the no-copy deallocator block. */
 static id make_host_deallocator(void) {
     return [^(void *p, NSUInteger l) {
         g_dealloc_calls++;
