@@ -83,6 +83,14 @@ PHXVCNVT_EXPORT int NVEncVT_Register(int rating);
 // PhxBringup with PHXN_INFO_VCN and debug.phx_vcn_vt == 1). Fail-closed otherwise.
 PHXVCNVT_EXPORT int PhxVcnVtEncoderAbiAvailable(void);
 
+// The VTVideoEncoder create-instance function for the static CoreMedia encoder entries in
+// PhxVcnVideoDecoder.bundle (CMClassID com.apple.videotoolbox.videoencoder). It creates the same
+// H.264/HEVC VCN encoder object as NVEncVT_Register's dynamic factory, without requiring
+// NVMTLDriver/libnmxvt to have loaded in the process first. Unknown codecs and an unavailable VCN
+// transport fail closed with kVTCouldNotFindVideoEncoderErr so VideoToolbox can fall back safely.
+PHXVCNVT_EXPORT int32_t PhxVcnVtCreateEncoderInstance(uint32_t codec, CFAllocatorRef allocator,
+                                                      void **instanceOut);
+
 // Tests only: inject a phx_vcn::Transport* for EncodeSession (null clears it).
 PHXVCNVT_EXPORT void PhxVcnVtSetTestEncodeTransport(void *transport);
 

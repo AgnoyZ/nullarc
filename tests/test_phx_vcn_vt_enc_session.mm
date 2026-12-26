@@ -504,10 +504,154 @@ void runEncoderErrorPathTokenContract(VtMockEncodeTransport &transport) {
     }
 }
 
+// UU Remote host geometry matrix: the server requests 1728x1080 (ScreenCaptureKit 1280x800
+// @2x cropped/scaled rate-control geometry) and ordinary 1080p. Both must select the VCN hardware
+// encoder and encode a frame at H.264 and HEVC separately through the public VTCompressionSession
+// property/selection path, with all standard low-latency-without-LTRC properties accepted.
+void runResolutionMatrix(VtMockEncodeTransport &transport) {
+    const struct {
+        FourCharCode codec;
+        uint32_t width;
+        uint32_t height;
+        CFStringRef profile;
+    } cases[] = {
+        {kCMVideoCodecType_H264, 1728, 1080, kVTProfileLevel_H264_High_AutoLevel},
+        {kCMVideoCodecType_H264, 1920, 1080, kVTProfileLevel_H264_High_AutoLevel},
+        {kCMVideoCodecType_HEVC, 1728, 1080, kVTProfileLevel_HEVC_Main_AutoLevel},
+        {kCMVideoCodecType_HEVC, 1920, 1080, kVTProfileLevel_HEVC_Main_AutoLevel},
+    };
+    for (const auto &c : cases) {
+        CaptureCtx cap;
+        const void *specKeys[1] = {
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+        };
+        const void *specVals[1] = {kCFBooleanTrue};
+        CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 1,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        VTCompressionSessionRef session = nullptr;
+        OSStatus st = VTCompressionSessionCreate(
+            kCFAllocatorDefault, static_cast<int32_t>(c.width), static_cast<int32_t>(c.height),
+            c.codec, spec, nullptr, kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+        CFRelease(spec);
+        assert(st == noErr && session != nullptr);
+
+        CFBooleanRef hw = nullptr;
+        assert(VTSessionCopyProperty(session,
+                                     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                     kCFAllocatorDefault, &hw) == noErr);
+        assert(hw == kCFBooleanTrue);
+        CFRelease(hw);
+
+        int32_t bitrate = 4000000;
+        CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br) ==
+               noErr);
+        CFRelease(br);
+        int32_t fps = 60;
+        CFNumberRef fnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, fnum) ==
+               noErr);
+        CFRelease(fnum);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) ==
+               noErr);
+        assert(VTSessionSetProperty(
+                   session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                   kCFBooleanTrue) == noErr);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering,
+                                    kCFBooleanFalse) == noErr);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, c.profile) ==
+               noErr);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+
+        const uint32_t beforeEnc = transport.encodeCount;
+        CVPixelBufferRef pb = makeTestPixelBuffer(c.width, c.height,
+                                                  kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 60), CMTimeMake(1, 60),
+                                               nullptr, nullptr, nullptr) == noErr);
+        CVPixelBufferRelease(pb);
+        assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+
+        assert(transport.encodeCount - beforeEnc == 1u);
+        assert(cap.statuses.size() == 1u && cap.statuses[0] == noErr);
+        assert(cap.samples.size() == 1u && cap.samples[0].subType == c.codec);
+    }
+}
+
+// Platform boundary regression (verified against the macOS 26 SDK): -12902 is kVTParameterErr.
+// VideoProcessing's VCPRateControlSession runs before encoder factory selection and rejects
+// EnableLowLatencyRateControl on this x86 host ("Hardware support is not available" for H.264,
+// "hvc1 is not supported on x86" for HEVC). The call must fail closed without invoking the VCN
+// factory or crashing; a non-LTRC hardware session at the same geometry must still succeed.
+// If a future OS makes LTRC selectable, accept the successful hardware path too.
+void runLowLatencyBoundary(VtMockEncodeTransport &transport, uint32_t (*factoryCalls)(uint32_t)) {
+    const struct {
+        FourCharCode codec;
+        uint32_t width;
+        uint32_t height;
+    } cases[] = {
+        {kCMVideoCodecType_H264, 1728, 1080},
+        {kCMVideoCodecType_HEVC, 1920, 1080},
+    };
+    for (const auto &c : cases) {
+        CaptureCtx cap;
+        const void *specKeys[2] = {
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+        };
+        const void *specVals[2] = {kCFBooleanTrue, kCFBooleanTrue};
+        CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 2,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        VTCompressionSessionRef session = nullptr;
+        const uint32_t callsBefore = factoryCalls(static_cast<uint32_t>(c.codec));
+        const uint32_t encBefore = transport.encodeCount;
+        OSStatus st = VTCompressionSessionCreate(
+            kCFAllocatorDefault, static_cast<int32_t>(c.width), static_cast<int32_t>(c.height),
+            c.codec, spec, nullptr, kCFAllocatorDefault, &onEncodedFrame, &cap, &session);
+        CFRelease(spec);
+        if (st == noErr && session != nullptr) {
+            CFBooleanRef hw = nullptr;
+            assert(VTSessionCopyProperty(
+                       session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                       kCFAllocatorDefault, &hw) == noErr);
+            assert(hw == kCFBooleanTrue);
+            if (hw)
+                CFRelease(hw);
+            assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+            CVPixelBufferRef pb =
+                makeTestPixelBuffer(c.width, c.height,
+                                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 60),
+                                                   CMTimeMake(1, 60), nullptr, nullptr,
+                                                   nullptr) == noErr);
+            CVPixelBufferRelease(pb);
+            assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+            assert(transport.encodeCount - encBefore == 1u);
+            assert(factoryCalls(static_cast<uint32_t>(c.codec)) > callsBefore);
+        } else {
+            assert(st == kVTParameterErr);
+            assert(session == nullptr);
+            assert(transport.encodeCount == encBefore);
+            assert(factoryCalls(static_cast<uint32_t>(c.codec)) == callsBefore);
+            assert(cap.samples.empty() && cap.statuses.empty());
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     assert(argc >= 2);
+    // Keep this offline test hermetic even if the invoking shell exported VCN gates.
+    unsetenv("NVMTL_VCNVT");
+    unsetenv("NVMTL_VCN_VT");
+    unsetenv("NMXVT");
+    unsetenv("PHXVCNVT_REAL");
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(h != nullptr);
 
@@ -515,6 +659,7 @@ int main(int argc, char **argv) {
     using SetFn = void (*)(void *);
     using IntFn = int (*)(void);
     using CallsFn = uint32_t (*)(uint32_t);
+    using EncCreateFn = OSStatus (*)(FourCharCode, CFAllocatorRef, void **);
 
     auto reg = reinterpret_cast<RegFn>(dlsym(h, "NVEncVT_Register"));
     auto setTr = reinterpret_cast<SetFn>(dlsym(h, "PhxVcnVtSetTestEncodeTransport"));
@@ -522,7 +667,12 @@ int main(int argc, char **argv) {
     auto isReg = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtIsEncoderRegistered"));
     auto liveObj = reinterpret_cast<IntFn>(dlsym(h, "PhxVcnVtLiveEncoderObjects"));
     auto calls = reinterpret_cast<CallsFn>(dlsym(h, "PhxVcnVtEncoderFactoryCalls"));
-    assert(reg && setTr && abiAvail && isReg && liveObj && calls);
+    auto createEnc = reinterpret_cast<EncCreateFn>(dlsym(h, "PhxVcnVtCreateEncoderInstance"));
+    assert(reg && setTr && abiAvail && isReg && liveObj && calls && createEnc);
+    // Initialize the process's one-time real-mode gate while the VCN env is clean; this keeps
+    // the no-transport fail-closed check below offline even if VideoToolbox later maps
+    // NVMTLDriver/nvrm610.conf into the process.
+    assert(abiAvail() == 0);
 
     // Register with high rating above Apple's encoders.
     assert(reg(1500) == 0);
@@ -537,12 +687,46 @@ int main(int argc, char **argv) {
     runCodecSession(kCMVideoCodecType_HEVC, transport);
     runHevcMain10Session(transport);
     runEncoderErrorPathTokenContract(transport);
+    runResolutionMatrix(transport);
+    runLowLatencyBoundary(transport, calls);
+
+    // Static CoreMedia encoder factory contract (used by PhxVcnVideoEncoder_CreateInstance in the
+    // plug-in shim). Unsupported/null calls fail closed; H.264 and HEVC return a real object and
+    // release it cleanly through the shared CMBaseObject finalizer.
+    assert(createEnc(kCMVideoCodecType_H264, nullptr, nullptr) == kVTParameterErr);
+    {
+        void *out = reinterpret_cast<void *>(0x1234);
+        assert(createEnc(0x76703039u, kCFAllocatorDefault, &out) ==
+               kVTCouldNotFindVideoEncoderErr);
+        assert(out == nullptr);
+    }
+    const uint32_t avcBefore = calls(kCMVideoCodecType_H264);
+    const uint32_t hevcBefore = calls(kCMVideoCodecType_HEVC);
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        void *out = nullptr;
+        assert(createEnc(codec, kCFAllocatorDefault, &out) == noErr);
+        assert(out != nullptr);
+        CFRelease(reinterpret_cast<CFTypeRef>(out));
+    }
+    assert(calls(kCMVideoCodecType_H264) == avcBefore + 1u);
+    assert(calls(kCMVideoCodecType_HEVC) == hevcBefore + 1u);
+    assert(liveObj() == 0);
 
     assert(calls(kCMVideoCodecType_H264) >= 1u);
     assert(calls(kCMVideoCodecType_HEVC) >= 1u);
-    assert(liveObj() == 0);
 
     setTr(nullptr);
-    printf("test_phx_vcn_vt_enc_session: OK (H.264 + HEVC 8-bit + HEVC Main10 P010 VTCompressionSession, keyframe NotSync-absent contract, 0 leaked objects)\n");
+    {
+        // No injected transport and no VCN gate: the static factory must fail closed so VT can
+        // fall back to software encode rather than returning a broken object.
+        void *out = reinterpret_cast<void *>(0x1234);
+        assert(createEnc(kCMVideoCodecType_H264, kCFAllocatorDefault, &out) ==
+               kVTCouldNotFindVideoEncoderErr);
+        assert(out == nullptr);
+        assert(liveObj() == 0);
+    }
+    printf("test_phx_vcn_vt_enc_session: OK (H.264 + HEVC 8-bit + HEVC Main10 P010 VTCompressionSession, "
+           "1728x1080 + 1920x1080 selection, LTRC failure boundary, static encoder factory, "
+           "keyframe NotSync-absent contract, 0 leaked objects)\n");
     return 0;
 }

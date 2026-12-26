@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Builds the standalone CoreMedia VideoToolbox plug-in bundle:
-#   PhxVcnVideoDecoder.bundle
+#   PhxVcnVideoDecoder.bundle  (5 clear decoders + H.264/HEVC hardware encoders)
 #
 # 100% offline staging build — writes ONLY into the requested output directory (never touches
 # /Library/Video/Plug-Ins, NMTrustList, AuxKC, or any live system location).

@@ -999,6 +999,18 @@ int PhxVcnVtEncoderAbiAvailable(void) {
     return phx_vcn::probeUserClientAbi() ? 1 : 0;
 }
 
+OSStatus PhxVcnVtCreateEncoderInstance(FourCharCode codecType, CFAllocatorRef allocator,
+                                       void **instanceOut) {
+    if (!instanceOut)
+        return kVTParameterErr;
+    *instanceOut = nullptr;
+    VTVideoEncoderRef obj = nullptr;
+    const OSStatus st = createEncoderInstance(codecType, allocator, &obj);
+    if (st == noErr && obj)
+        *instanceOut = reinterpret_cast<void *>(obj);
+    return st;
+}
+
 void PhxVcnVtSetTestEncodeTransport(void *transport) {
     gInjectedEncodeTransport.store(static_cast<phx_vcn::Transport *>(transport),
                                    std::memory_order_release);

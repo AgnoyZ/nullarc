@@ -7,7 +7,7 @@ Covers:
   - exact 9-CDHash NMTrustList.kext parity gate (missing / stale / duplicate / count override)
   - trust image coverage (unlisted Mach-O under PhxGPU/)
   - libnullarc_air_nir.dylib exact 6-symbol / 3-syslib ABI gate
-  - libphxvcnvt.dylib exact 18-export gate + PhxVcnVideoDecoder.bundle 5-codec / zero-DRM gate
+  - libphxvcnvt.dylib exact 19-export gate + PhxVcnVideoDecoder.bundle decoder/encoder / zero-DRM gate
   - source invariants (kKextBuild=36, 11 SMC keys, phxfb_bl_gamma, Graphics ABI v2, TEX gate)
   - PCI ID match gate for staged PhxBringup.kext and PhxAccel.kext
   - SSDT-DYTC-50W.aml header/checksum gate and recovery/install static checks
@@ -123,11 +123,13 @@ class TestSyntheticFixtureCLI(unittest.TestCase):
         self.assertEqual(verification["trust_image_count"], 11)
         self.assertEqual(len(verification["air_nir_exports"]), 6)
         self.assertEqual(len(verification["air_nir_system_libs"]), 3)
-        self.assertEqual(len(verification["phxvcnvt_exports"]), 18)
+        self.assertEqual(len(verification["phxvcnvt_exports"]), 19)
         self.assertIn("_PhxVcnVtCreateInstance", verification["phxvcnvt_exports"])
+        self.assertIn("_PhxVcnVtCreateEncoderInstance", verification["phxvcnvt_exports"])
         self.assertEqual(
             verification["video_bundle_codecs"], ["avc1", "avc3", "hvc1", "hev1", "av01"]
         )
+        self.assertEqual(verification["video_bundle_encoder_codecs"], ["avc1", "hvc1"])
         self.assertEqual(verification["acpi_ssdt"], "extras/firebat-u6c/SSDT-DYTC-50W.aml")
         self.assertEqual(verification["recovery_script"], "tools/recovery-rescue.sh")
         self.assertEqual(verification["smc_key_count"], 11)
@@ -339,6 +341,7 @@ class TestAirNirAndVcnGates(SyntheticStageTestCase):
         default_exports = [
             "_PhxVcnVideoDecoder_CreateInstance",
             "_PhxVcnVideoDecoder_EnsureRegistered",
+            "_PhxVcnVideoEncoder_CreateInstance",
             "_PhxVcnPluginProcessAllowed",
             "_PhxVcnPluginPathIsRootOwnedSafe",
             "_PhxVcnPluginEvaluateGateWithConf",
@@ -474,6 +477,21 @@ class TestAirNirAndVcnGates(SyntheticStageTestCase):
             ["avc1", "avc3", "hvc1", "hev1", "av01", "vp09"],
         )
 
+    def test_video_bundle_missing_hardware_encoder_fails(self) -> None:
+        data = self._load_video_plist()
+        data["CMClassImplementations"] = [
+            im
+            for im in data["CMClassImplementations"]
+            if not (
+                im.get("CMClassID") == "com.apple.videotoolbox.videoencoder"
+                and im.get("CMMatchingInfo", {}).get("VTCodecType") == "hvc1"
+            )
+        ]
+        self._save_video_plist(data)
+        with self.assertRaises(brb.ReleaseError) as ctx:
+            self._build()
+        self.assertIn("missing hardware encoder codec(s): hvc1", str(ctx.exception))
+
     def test_video_bundle_requires_hardware_acceleration(self) -> None:
         data = self._load_video_plist()
         data["CMClassImplementations"][0]["CMMatchingInfo"]["VTIsHardwareAccelerated"] = False
@@ -493,6 +511,23 @@ class TestAirNirAndVcnGates(SyntheticStageTestCase):
             self._build()
         self.assertIn(
             "missing required export _PhxVcnVideoDecoder_CreateInstance",
+            str(ctx.exception),
+        )
+
+    def test_video_plugin_missing_encoder_create_instance_export_fails(self) -> None:
+        self._rewrite_plugin_binary(
+            exports=[
+                "_PhxVcnVideoDecoder_CreateInstance",
+                "_PhxVcnVideoDecoder_EnsureRegistered",
+                "_PhxVcnPluginProcessAllowed",
+                "_PhxVcnPluginPathIsRootOwnedSafe",
+                "_PhxVcnPluginEvaluateGateWithConf",
+            ]
+        )
+        with self.assertRaises(brb.ReleaseError) as ctx:
+            self._build()
+        self.assertIn(
+            "missing required export _PhxVcnVideoEncoder_CreateInstance",
             str(ctx.exception),
         )
 
