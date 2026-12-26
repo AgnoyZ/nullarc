@@ -288,6 +288,7 @@ static int g_failures;
 typedef struct {
     int calls;
     int rc;
+    const void *last_ptr;
     nvmtl_g2_pipeline_shape last;
 } mock_backend;
 
@@ -295,6 +296,7 @@ static int mock_commit(void *ctx, const nvmtl_g2_pipeline_shape *shape)
 {
     mock_backend *m = (mock_backend *)ctx;
     m->calls++;
+    m->last_ptr = (const void *)shape;
     if (shape) m->last = *shape;
     return m->rc;
 }
@@ -464,6 +466,8 @@ static void expect_ok(const nvmtl_g2_metal_pipeline_desc *m, const nvmtl_g2_air_
     CHECK(err[0] == '\0', "%s: error buffer not cleared on success", label);
     CHECK(memcmp(&mock.last, &shape, sizeof shape) == 0,
           "%s: backend did not receive the exact built shape", label);
+    CHECK(mock.last_ptr != (const void *)&shape,
+          "%s: backend received the caller-owned output address instead of fresh local shape", label);
     CHECK(strcmp(nvmtl_g2_shape_reason_name(NVMTL_G2_SHAPE_REASON_OK), "ok") == 0,
           "%s: reason name mismatch", label);
     if (out) *out = shape;
@@ -1510,36 +1514,112 @@ static void test_backend_boundary(void)
           "null ops rejected");
     CHECK(mock.calls == 0, "ops checks never invoke callback");
 
-    /* Invalid ops must reject before builder/callback. */
+    /* Invalid ops: no callback, and stale output is invalidated with a BACKEND_OPS diagnostic. */
+    memset(&shape, 0xA5, sizeof shape);
     bad = ops; bad.abi_version = 99u;
     CHECK(nvmtl_g2_backend_build_and_commit(&bad, &m, &a, &shape, err, sizeof err) ==
           NVMTL_G2_BACKEND_ERR_OPS, "build_and_commit rejects bad ops");
     CHECK(mock.calls == 0, "bad ops callback count remains zero");
+    CHECK(shape.eligible == 0u &&
+          shape.reject_mask == NVMTL_G2_SHAPE_REJECT_BACKEND_OPS &&
+          shape.reason == NVMTL_G2_SHAPE_REASON_BACKEND_OPS &&
+          shape.abi_version == NVMTL_G2_PIPELINE_SHAPE_ABI_VERSION &&
+          shape.struct_size == (uint32_t)sizeof shape &&
+          shape.error[0] != '\0' && strcmp(err, shape.error) == 0,
+          "invalid ops invalidates stale output with BACKEND_OPS diagnostics");
+    CHECK(shape.metal_slot[0] == NVMTL_G2_SHAPE_INVALID_SLOT &&
+          shape.sample_count == 0u && shape.color_target_count == 0u,
+          "invalidated output is cleared (not a stale eligible snapshot)");
+
+    /* Invalid ops with null output still reports the ops status with a diagnostic. */
+    CHECK(nvmtl_g2_backend_build_and_commit(&bad, &m, &a, NULL, err, sizeof err) ==
+          NVMTL_G2_BACKEND_ERR_OPS && err[0] != '\0',
+          "invalid ops with null output reports ERR_OPS");
 
     /* Direct builder null output fails with diagnostic and no callback. */
     CHECK(nvmtl_g2_pipeline_shape_build(&m, &a, NULL, err, sizeof err) == -1 &&
           err[0] != '\0', "builder rejects null output with diagnostic");
 
-    /* Submit rejects zeroed / stale / rejected shapes before calling callback. */
-    memset(&shape, 0, sizeof shape);
-    CHECK(nvmtl_g2_backend_submit_shape(&ops, &shape, err, sizeof err) ==
-          NVMTL_G2_BACKEND_ERR_SHAPE, "zeroed shape rejected as ERR_SHAPE");
-    CHECK(mock.calls == 0, "zeroed shape never reaches callback");
-
     m.sample_count = 4u;
-    CHECK(nvmtl_g2_pipeline_shape_build(&m, &a, &shape, err, sizeof err) == -1,
+    CHECK(nvmtl_g2_pipeline_shape_build(&m, &a, &shape, err, sizeof err) == -1 &&
+          shape.eligible == 0u &&
+          (shape.reject_mask & NVMTL_G2_SHAPE_REJECT_MSAA_UNSUPPORTED) != 0u,
           "direct builder rejects 4x MSAA");
-    CHECK(nvmtl_g2_backend_submit_shape(&ops, &shape, err, sizeof err) ==
-          NVMTL_G2_BACKEND_ERR_REJECTED, "rejected shape submit returns ERR_REJECTED");
-    CHECK(mock.calls == 0, "rejected shape never reaches callback");
     metal_default(&m);
 
-    /* Valid shape handed to callback exactly once. */
+    /* Valid commit: callback receives a fresh stack-local shape, never caller output memory. */
     CHECK(nvmtl_g2_backend_build_and_commit(&ops, &m, &a, &shape, err, sizeof err) ==
           NVMTL_G2_BACKEND_OK && mock.calls == 1,
           "valid commit invoked callback once");
+    CHECK(mock.last_ptr != (const void *)&shape &&
+          mock.last.eligible == 1u && mock.last.sample_count == 1u &&
+          shape.eligible == 1u && shape.sample_count == 1u && err[0] == '\0',
+          "valid commit fresh local shape parity and diagnostic snapshot");
 
-    /* Callback refusal propagated. */
+    /* Mutating the caller-owned output cannot be handed to the backend: a fresh commit rebuilds. */
+    shape.sample_count = 4u;
+    shape.eligible = 2u;
+    shape.vs.wave_size = 16u;
+    mock_backend fresh_mock;
+    memset(&fresh_mock, 0, sizeof fresh_mock);
+    nvmtl_g2_backend_ops fresh_ops;
+    mock_ops_init(&fresh_ops, &fresh_mock, "fresh-mock");
+    CHECK(nvmtl_g2_backend_build_and_commit(&fresh_ops, &m, &a, &shape, err, sizeof err) ==
+          NVMTL_G2_BACKEND_OK && fresh_mock.calls == 1,
+          "fresh checked local shape rebuilt despite mutated caller output");
+    CHECK(fresh_mock.last_ptr != (const void *)&shape &&
+          fresh_mock.last.eligible == 1u && fresh_mock.last.sample_count == 1u &&
+          fresh_mock.last.vs.wave_size == 32u &&
+          shape.eligible == 1u && shape.sample_count == 1u && shape.vs.wave_size == 32u,
+          "callback and output both contain fresh shape, not mutated stale fields");
+
+    /* Reused successful output + invalid 4x MSAA input: zero callbacks and rejected output. */
+    CHECK(shape.eligible == 1u, "precondition reused output previously eligible");
+    m.sample_count = 4u;
+    mock_backend msaa_mock;
+    memset(&msaa_mock, 0, sizeof msaa_mock);
+    nvmtl_g2_backend_ops msaa_ops;
+    mock_ops_init(&msaa_ops, &msaa_mock, "msaa-reuse-mock");
+    CHECK(nvmtl_g2_backend_build_and_commit(&msaa_ops, &m, &a, &shape, err, sizeof err) ==
+          NVMTL_G2_BACKEND_ERR_REJECTED, "reused output + 4x MSAA input rejected");
+    CHECK(msaa_mock.calls == 0, "4x MSAA input never invokes callback");
+    CHECK(shape.eligible == 0u &&
+          (shape.reject_mask & NVMTL_G2_SHAPE_REJECT_MSAA_UNSUPPORTED) != 0u &&
+          shape.reason == NVMTL_G2_SHAPE_REASON_MSAA_UNSUPPORTED &&
+          err[0] != '\0' && strcmp(err, shape.error) == 0,
+          "reused output replaced with 4x rejection diagnostics");
+    metal_default(&m);
+
+    /* Reused successful output + invalid ops: zero callbacks and stale success invalidated. */
+    expect_ok(&m, &a, "pre-invalidation valid build", &shape);
+    CHECK(shape.eligible == 1u && shape.sample_count == 1u,
+          "pre-invalidation output eligible");
+    mock_backend badops_mock;
+    memset(&badops_mock, 0, sizeof badops_mock);
+    nvmtl_g2_backend_ops badops_ops;
+    mock_ops_init(&badops_ops, &badops_mock, "badops-reuse-mock");
+    badops_ops.abi_version = 98u;
+    CHECK(nvmtl_g2_backend_build_and_commit(&badops_ops, &m, &a, &shape, err, sizeof err) ==
+          NVMTL_G2_BACKEND_ERR_OPS, "reused output + invalid ops rejected");
+    CHECK(badops_mock.calls == 0, "invalid ops never invoke callback on reused output");
+    CHECK(shape.eligible == 0u &&
+          shape.reject_mask == NVMTL_G2_SHAPE_REJECT_BACKEND_OPS &&
+          shape.reason == NVMTL_G2_SHAPE_REASON_BACKEND_OPS &&
+          shape.sample_count == 0u && shape.color_target_count == 0u &&
+          err[0] != '\0' && strcmp(err, shape.error) == 0,
+          "stale successful output invalidated on invalid ops");
+
+    /* Output remains usable for diagnostics on a subsequent valid commit. */
+    mock_backend after_mock;
+    memset(&after_mock, 0, sizeof after_mock);
+    nvmtl_g2_backend_ops after_ops;
+    mock_ops_init(&after_ops, &after_mock, "after-invalidation-mock");
+    CHECK(nvmtl_g2_backend_build_and_commit(&after_ops, &m, &a, &shape, err, sizeof err) ==
+          NVMTL_G2_BACKEND_OK && after_mock.calls == 1 &&
+          shape.eligible == 1u && shape.sample_count == 1u && err[0] == '\0',
+          "output usable after invalidation and callback fresh");
+
+    /* Callback refusal propagated; fresh output remains a useful diagnostic snapshot. */
     mock_backend denial;
     memset(&denial, 0, sizeof denial);
     denial.rc = 7;
@@ -1547,11 +1627,18 @@ static void test_backend_boundary(void)
     mock_ops_init(&deny_ops, &denial, "deny-mock");
     CHECK(nvmtl_g2_backend_build_and_commit(&deny_ops, &m, &a, &shape, err, sizeof err) ==
           NVMTL_G2_BACKEND_ERR_BACKEND, "backend refusal propagated");
-    CHECK(denial.calls == 1 && err[0] != '\0', "backend refusal called once with diagnostic");
+    CHECK(denial.calls == 1 && denial.last_ptr != (const void *)&shape &&
+          shape.eligible == 1u && shape.sample_count == 1u && err[0] != '\0',
+          "backend refusal called once on fresh shape with diagnostic snapshot");
 
-    /* Null out_shape rejected before builder/callback. */
-    CHECK(nvmtl_g2_backend_build_and_commit(&ops, &m, &a, NULL, err, sizeof err) ==
-          NVMTL_G2_BACKEND_ERR_ARG, "null shape output rejected");
+    /* Null out_shape rejected before builder/callback for valid ops. */
+    mock_backend null_mock;
+    memset(&null_mock, 0, sizeof null_mock);
+    nvmtl_g2_backend_ops null_ops;
+    mock_ops_init(&null_ops, &null_mock, "null-out-mock");
+    CHECK(nvmtl_g2_backend_build_and_commit(&null_ops, &m, &a, NULL, err, sizeof err) ==
+          NVMTL_G2_BACKEND_ERR_ARG && null_mock.calls == 0 && err[0] != '\0',
+          "null shape output rejected before callback");
     CHECK(strcmp(nvmtl_g2_backend_status_name(NVMTL_G2_BACKEND_ERR_REJECTED),
                  "pipeline shape rejected") == 0, "backend status name parity");
 }

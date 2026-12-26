@@ -59,6 +59,7 @@ static const char *shape_reason_name(uint32_t reason)
     case NVMTL_G2_SHAPE_REASON_SHADER_META:         return "invalid shader metadata";
     case NVMTL_G2_SHAPE_REASON_BUFFER_BINDING:      return "invalid buffer binding map";
     case NVMTL_G2_SHAPE_REASON_TEXTURE_DESC:        return "invalid texture metadata";
+    case NVMTL_G2_SHAPE_REASON_BACKEND_OPS:         return "invalid backend ops";
     default:                                        return "unknown";
     }
 }

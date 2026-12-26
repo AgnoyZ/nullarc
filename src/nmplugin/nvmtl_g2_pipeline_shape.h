@@ -299,7 +299,7 @@ typedef enum {
 } nvmtl_g2_shape_vbo_format;
 
 /* Reject bits 0..20 preserve the exact numeric values of nvmtl_g2_reject_bit_t.
- * Bits 21..23 are stage 3A pipeline-shape extensions (documented in the stage 3A doc). */
+ * Bits 21..24 are stage 3A pipeline-shape extensions (documented in the stage 3A doc). */
 typedef enum {
     NVMTL_G2_SHAPE_REJECT_NONE                 = 0u,
     NVMTL_G2_SHAPE_REJECT_NULL_PASS            = (1u << 0),
@@ -326,6 +326,7 @@ typedef enum {
     NVMTL_G2_SHAPE_REJECT_PIPELINE_FEATURE     = (1u << 21), /* tess/fbfetch/storage/depth-bias */
     NVMTL_G2_SHAPE_REJECT_MALFORMED            = (1u << 22), /* invalid normalized descriptor values */
     NVMTL_G2_SHAPE_REJECT_BUFFER_BINDING       = (1u << 23), /* invalid sparse AIR buffer binding map */
+    NVMTL_G2_SHAPE_REJECT_BACKEND_OPS          = (1u << 24), /* invalid ops table invalidated stale output */
 } nvmtl_g2_shape_reject_bit;
 
 typedef enum {
@@ -347,6 +348,7 @@ typedef enum {
     NVMTL_G2_SHAPE_REASON_SHADER_META,
     NVMTL_G2_SHAPE_REASON_BUFFER_BINDING,
     NVMTL_G2_SHAPE_REASON_TEXTURE_DESC,
+    NVMTL_G2_SHAPE_REASON_BACKEND_OPS,
 } nvmtl_g2_shape_reason;
 
 /* ---- Normalized Metal descriptor input ------------------------------------------------------------------------ */

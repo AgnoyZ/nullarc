@@ -4,9 +4,10 @@
   AIR, RADV/Vulkan, translator or LLVM change; no GPU/Metal/IOKit probe; no live-state read/write;
   no build/sign/install; no deployment/reboot; no hardware acceptance claim.
 - **Base:** `origin/main` = `3a7cdda845e429e7e3ce4d15bb7c84697c0d566f` (Item 302 PR #260 merge).
-- **Scope:** Item 301 PR 3 first half (contracts + checked pipeline-shape builder). Stage 3A introduces
-  two new isolated pure-C contracts and their tested builder without touching any existing production
-  translation unit, gate, build recipe or CI runner:
+- **Scope:** Item 301 PR 3 first half (contracts + checked pipeline-shape builder), including the
+  review follow-up on commit `b75597c` that removed the public prebuilt-shape submit API. Stage 3A
+  introduces two new isolated pure-C contracts and their tested builder without touching any existing
+  production translation unit, gate, build recipe or CI runner:
   - `nvmtl_g2_pipeline_shape` — normalized Metal descriptor + AIR metadata -> backend-neutral G2
     pipeline shape, with fail-closed rejection bits/reasons;
   - `nvmtl_g2_backend_ops` — checked ABI-v1 backend handoff table (`commit_pipeline_shape`) plus
@@ -41,7 +42,8 @@ Self-contained C11 header (only `<stddef.h>`, `<stdint.h>`), numeric parity with
   attr-ring/scratch needs, compact vertex layout/attribute mapping (`metal_slot[31]`), effective
   VS/PS metadata (`num_interp`, default POS0=4COMP `SPI_SHADER_POS_FORMAT`), and a diagnostic string.
 - **Reject bits**: bits 0..20 preserve the exact numeric values of `nvmtl_g2_reject_bit_t`; stage 3A
-  adds `PIPELINE_FEATURE` (bit 21), `MALFORMED` (bit 22) and `BUFFER_BINDING` (bit 23). The existing
+  adds `PIPELINE_FEATURE` (bit 21), `MALFORMED` (bit 22), `BUFFER_BINDING` (bit 23) and
+  `BACKEND_OPS` (bit 24, stale diagnostic output invalidation on an invalid ops table). The existing
   `REJECT_MSAA_UNSUPPORTED` bit is reused for every `sample_count != 1`, including explicit 4x MSAA
   refusals.
 
@@ -82,13 +84,35 @@ into `out->error` and the caller `err` buffer. Rejection occurs before any backe
 `ctx`, `commit_pipeline_shape`, zero `reserved[4]`):
 
 - `nvmtl_g2_backend_ops_check()` validates the table only; it never invokes a callback.
-- `nvmtl_g2_backend_submit_shape()` validates ops, then shape ABI/size/eligible/reject mask before
-  invoking `commit_pipeline_shape`; malformed or rejected shapes never reach the callback.
-- `nvmtl_g2_backend_build_and_commit()` validates ops, runs the checked builder, and invokes
-  `commit_pipeline_shape` only after the builder returns success. Rejected input returns
-  `NVMTL_G2_BACKEND_ERR_REJECTED` with zero callback calls.
+- There is **no public prebuilt-shape submit API**: the contract exposes no function accepting a
+  caller-supplied `nvmtl_g2_pipeline_shape`. A mutable caller-owned shape is diagnostic output only
+  and can never be handed to the backend.
+- `nvmtl_g2_backend_build_and_commit()` is the only handoff. It validates ops, builds a **fresh checked stack-local shape** with `nvmtl_g2_pipeline_shape_build()`, copies that local snapshot to
+  `out_shape` for diagnostics, revalidates the fresh local shape (ABI/size, eligible, reject mask,
+  reason, 1x sample count, MRT mask parity), and invokes `commit_pipeline_shape(ctx, &local)` only
+  with the fresh local shape. Rejected input returns `NVMTL_G2_BACKEND_ERR_REJECTED` with zero
+  callback calls and rejected diagnostics in `out_shape`.
+- **Invalid ops invalidate stale output**: when `nvmtl_g2_backend_ops_check()` fails, `out_shape`
+  (if non-NULL) is cleared and marked `eligible=0`, `reject_mask=NVMTL_G2_SHAPE_REJECT_BACKEND_OPS`,
+  `reason=NVMTL_G2_SHAPE_REASON_BACKEND_OPS` with the error copied into `out_shape->error` and the
+  caller `err` buffer, so a previously successful snapshot cannot be mistaken for a current result.
+- **Reused output**: mutating `out_shape` fields (for example setting `sample_count=4` or
+  `eligible=2` on a stale successful snapshot) cannot affect a later `build_and_commit()` call: a
+  fresh local shape is rebuilt from the normalized Metal/AIR input each time. Reusing the same
+  output variable with an invalid 4x MSAA descriptor returns `NVMTL_G2_BACKEND_ERR_REJECTED` with
+  zero callback calls and replaces the output with fail-closed rejection diagnostics.
 - Stage 3A provides no production adapter and no runtime caller. CPU mocks in the test suite stand in
-  for both future in-tree G2 emitter and RADV adapters.
+  for both future in-tree G2 emitter and RADV adapters. The callback receives a stack-local shape
+  valid only for the duration of the call; a future adapter that retains state must copy it.
+
+### 1.4 Review follow-up on b75597c (unchecked public handoff)
+
+The initial stage 3A commit exposed a public prebuilt-shape submit helper that trusted mutable status
+fields (`eligible`, reject mask, and shaped fields such as `sample_count`) from caller memory. The
+follow-up removes that public entry point entirely. The callback is reachable only through
+`nvmtl_g2_backend_build_and_commit()` with a fresh checked stack-local shape; the test suite proves reused
+output, mutated stale output, invalid 4x MSAA input and invalid ops never reach the callback, and the
+source/symbol audit rejects both the obsolete symbol name and any exported object symbol for it.
 
 ## 2. Grounding in real current G2 shapes
 
@@ -113,6 +137,13 @@ The C test suite uses the exact Stage 3 fixture metadata (`tests/fixtures/stage3
   unsupported formats, dual-source blend, MRT shader mismatch, pipeline feature flags, vertex
   descriptor bounds, AIR metadata invariants, sparse buffer binding errors and ops/shape malformed
   states; every rejection asserts the CPU mock backend callback count is zero.
+- Review follow-up tests prove no public unchecked handoff is reachable: a valid build followed by
+  caller-side mutation of `out_shape` (`sample_count=4`, `eligible=2`, `wave_size=16`) still gives
+  the callback a fresh valid local shape; reused output with invalid 4x MSAA input or an invalid ops
+  table keeps callback count zero and replaces/invalidates the stale output (`BACKEND_OPS`); the mock
+  records that the callback pointer is never the caller-owned output address; valid Stage 3/MRT
+  parity remains unchanged (1,635 checks, 0 failures). The Python source/symbol audit rejects the
+  obsolete public handoff symbol in every new file and checks `nm -g` on the production objects.
 
 The source/symbol/dependency audit in `tests/test_item304_g2_backend_stage3a.py` also strips C
 comments/strings from the four new production files, rejects Vulkan/SPIR-V/LLVM/RADV/translator/
@@ -160,11 +191,14 @@ behind a separate backend adapter module (suggested `nvmtl_g2_radv_adapter.c` pl
 3. **Commit/encode edge** — the backend-specific parts of
    `nvmtl_g2_runtime_encode_and_submit` (compile hook invocation, `g2_rt_register_isa`, native
    scratch/BO preparation, `nvmtl_native_*` submit/fence paths) are wrapped by the future
-   `nvmtl_g2_backend_ops.commit_pipeline_shape` / later pass-draw callbacks. The first adapter should
-   wrap the existing G2 emitter (`nvmtl_g2_emit_pass`) for parity; the RADV fallback adapter remains
-   behind the existing default-OFF gates and must preserve exact current fallback decisions,
-   telemetry and `NVMTL_G2_FB_*` bucket mapping (add a `shape.reject_mask -> NVMTL_G2_FB_*` mapping
-   table in 3B instead of reusing the runtime's `g2_rt_reject_bits_to_fb` blindly for new bits).
+   `nvmtl_g2_backend_ops.commit_pipeline_shape` / later pass-draw callbacks. That callback receives
+   only the fresh stack-local shape from `nvmtl_g2_backend_build_and_commit()`; a future adapter that
+   retains shape state must copy it before returning (the pointer is not caller memory and does not
+   outlive the call). The first adapter should wrap the existing G2 emitter (`nvmtl_g2_emit_pass`)
+   for parity; the RADV fallback adapter remains behind the existing default-OFF gates and must
+   preserve exact current fallback decisions, telemetry and `NVMTL_G2_FB_*` bucket mapping (add a
+   `shape.reject_mask -> NVMTL_G2_FB_*` mapping table in 3B instead of reusing the runtime's
+   `g2_rt_reject_bits_to_fb` blindly for new bits, including `BACKEND_OPS`).
 4. **No runtime behavior change in 3A** — because this PR adds no include/caller to existing files,
    default-OFF gates, kill switch, exact `NVMTL_RENDER_ALLOW_PROC`, critical-process refusal, Wave32
    interlock and 4x MSAA/resolve refusals are byte-for-byte unchanged; stage 3A source is audited
@@ -193,7 +227,8 @@ behind a separate backend adapter module (suggested `nvmtl_g2_radv_adapter.c` pl
   contract and reject/reason enum (ABI v1).
 - `src/nmplugin/nvmtl_g2_pipeline_shape.c` — new checked builder (pure C11, standard headers only).
 - `src/nmplugin/nvmtl_g2_backend_ops.h` — new backend-ops ABI-v1 contract.
-- `src/nmplugin/nvmtl_g2_backend_ops.c` — new checked ops/submit/build-and-commit boundary.
+- `src/nmplugin/nvmtl_g2_backend_ops.c` — new checked ops table + fresh-local
+  build-and-commit boundary (no public prebuilt-shape submit API).
 - `tests/test_item304_g2_pipeline_shape.c` — CPU-only parity/rejection/mock-backend test suite.
 - `tests/test_item304_g2_backend_stage3a.py` — source/symbol/dependency/documentation audit +
   compiler/test driver.
@@ -220,17 +255,20 @@ nice -n 15 clang -std=c11 -Wall -Wextra -Werror -O1 -g \
 nice -n 15 python3 -B .github/scripts/privacy_audit.py --diff origin/main
 ```
 
-Expected C summary: `Item304 stage 3A: 1542 checks, 0 failures` (C suite, CPU mocks only). The Python
-runner also audits the four new production files for forbidden includes/tokens, confirms stage 3A is
-unwired and frozen invariants (`kKextBuild=36`, G2 fallback bucket count 13, capture diag count 37,
-4x MSAA/refuse invariants) are unchanged, and checks object symbols/dylib dependencies.
+Expected C summary: `Item304 stage 3A: 1635 checks, 0 failures` (C suite, CPU mocks only). The Python
+runner also audits the four new production files for forbidden includes/tokens, rejects the obsolete
+public prebuilt-shape submit symbol in every new file and in production-object `nm -g` output,
+confirms stage 3A is unwired and frozen invariants (`kKextBuild=36`, G2 fallback bucket count 13,
+capture diag count 37, 4x MSAA/refuse invariants) are unchanged, and checks object symbols/dylib
+dependencies.
 
 ## 6. Limitations / remaining
 
 - Stage 3A covers the pipeline shape contract and checked builder only: no pass/draw/command-buffer
   adaptation, no resource/VA/fence/surface validation, no ISA byte/endpgm/unconditional-discard
   validation (still enforced by existing runtime/G1 validators), no compiler service extraction, no
-  runtime wiring, and no RADV/Vulkan/libLLVM dependency removal.
+  runtime wiring, and no RADV/Vulkan/libLLVM dependency removal. There is no public prebuilt-shape
+  submit API; only the fresh-local `build_and_commit()` handoff exists.
 - No live GPU/Metal/IOKit read/write, no hardware probe, no deployment, no full CI run (full CI is at
   integration); all evidence above is CPU/offline only.
 - Full CI integration, runtime wiring, and RADV adapter extraction remain for stage 3B and later
