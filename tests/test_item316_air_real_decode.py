@@ -62,6 +62,8 @@ GATEWAY_SOURCE_PATHS = frozenset({
 STRICT_LOADER_SOURCE_PATHS = frozenset({
     "src/nmplugin/nvmtl_air_loader_strict.c",
     "src/nmplugin/nvmtl_air_loader_strict.h",
+    "src/nmplugin/nvmtl_air_strict_compile.c",
+    "src/nmplugin/nvmtl_air_strict_compile.h",
 })
 
 # The standalone gateway may use only these existing default 2C decoder
@@ -159,7 +161,7 @@ def scan_production_sources(root: pathlib.Path) -> list[str]:
         if "nvmtl_air_gateway" in text or "nullarc_air_gateway" in text:
             failures.append(f"gateway must stay unwired; production file references it: {p.name}")
         if "nvmtl_air_loader_strict" in text or "nvmtl_air_strict_" in text:
-            if rel != "src/nmplugin/NVMTLLibraryLoad.m":
+            if rel not in ("src/nmplugin/NVMTLLibraryLoad.m", "src/nmplugin/NVMTLGL.m"):
                 failures.append(
                     f"strict loader must stay scoped to NVMTLLibraryLoad.m; production file references it: {p.name}"
                 )

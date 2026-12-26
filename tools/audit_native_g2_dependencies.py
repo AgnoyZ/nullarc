@@ -67,6 +67,10 @@ STANDALONE_CORE_FILES: Tuple[Tuple[str, bool], ...] = (
     # (pure-C gateway consumer; no LLVM/dlopen/subprocess/IOKit/env calls).
     ("src/nmplugin/nvmtl_air_loader_strict.c", True),
     ("src/nmplugin/nvmtl_air_loader_strict.h", True),
+    # Item 318 strict production compile adapter (gateway text -> existing
+    # native AIR->NIR->ACO compiler interface; no translator/LLVM fallback).
+    ("src/nmplugin/nvmtl_air_strict_compile.c", True),
+    ("src/nmplugin/nvmtl_air_strict_compile.h", True),
     # Item 309 stage 3B pure-C producer adapter: consumes captured runtime/AIR
     # producer structs only; no Vulkan/LLVM/translator/IOKit/loader calls.
     ("src/nmplugin/nvmtl_g2_runtime_adapter.c", True),

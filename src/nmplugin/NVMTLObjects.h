@@ -16,6 +16,14 @@
 #include "nvmtl_native_metal_bus_objc.h" /* Item 191 (P9-1): opt-in unified Native Metal execution bus bridge */
 #include "nvmtl_native_present_iosurface.h" /* Wave 7C / P10-3b: opt-in native present fence-sync glue */
 
+/* True only for the Item 318 strict native-result container (NVSC). The
+ * Objective-C strict compile entry returns this non-SPIR-V blob after real
+ * NIR/ACO compilation; pipeline-state bootstrap refuses it explicitly rather
+ * than feeding it to the legacy SPIR-V/Vulkan path. */
+static inline BOOL nvmtl_air_is_nvsc_blob(NSData *d) {
+    return d && d.length >= 4u && d.bytes && memcmp(d.bytes, "NVSC", 4u) == 0;
+}
+
 static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     const NSUInteger stride = 2 * sizeof(uint32_t) + sizeof(void *) + 16;
     if (!count || count > NSUIntegerMax / stride) return nil;

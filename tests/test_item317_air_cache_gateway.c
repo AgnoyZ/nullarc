@@ -1028,6 +1028,29 @@ static int legacy_gateway_path_for(const char *cache_dir, const fixture_t *fx,
     return n > 0 && (size_t)n < cap;
 }
 
+static int auto_path_for(const char *cache_dir, const fixture_t *fx,
+                         uint32_t options, char *path, size_t cap)
+{
+    char key[65];
+    if (nullarc_air_gateway_cache_key_auto(fx->data, fx->size, options, key) !=
+        NVMTL_AIR_GATEWAY_OK)
+        return 0;
+    const int n = snprintf(path, cap, "%s/%s/%s%s", cache_dir,
+                           NVMTL_AIR_GATEWAY_CACHE_NAMESPACE, key,
+                           NVMTL_AIR_GATEWAY_CACHE_EXT);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int gw_call_auto(const fixture_t *fx, uint32_t expected_stage, const char *expected_entry,
+                        const char *dir, uint32_t options,
+                        nvmtl_air_gateway_result_t *res, nvmtl_air_gateway_diag_t *diag)
+{
+    memset(res, 0, sizeof *res);
+    memset(diag, 0, sizeof *diag);
+    return nullarc_air_gateway_bytes_to_text_auto(fx->data, fx->size, expected_stage,
+                                                  expected_entry, dir, options, res, diag);
+}
+
 static int file_exists(const char *path)
 {
     struct stat st;
@@ -2026,6 +2049,201 @@ static void test_bypass_and_fail_closed(const char *root)
     check_cache_clean(cdir, 1);
 }
 
+static void test_auto_mode(const char *root)
+{
+    char cdir[PATH_MAX], path[PATH_MAX], k0[65], k1[65];
+    case_dir(root, "auto", cdir, sizeof cdir);
+    fixture_t a, b, bad;
+    make_compute_scalar(&a, "gw_scalar");
+    make_compute_scalar2(&b, "gw_scalar2");
+    make_compute_scalar_ret(&bad, "gw_auto_ret", 1, 7);
+    nvmtl_air_gateway_result_t res, warm;
+    nvmtl_air_gateway_diag_t diag, dw;
+
+    /* Pure auto cache-key helper: deterministic, source/options bound, arg-checked. */
+    CHECK_EQ(nullarc_air_gateway_cache_key_auto(a.data, a.size, 0u, k0), NVMTL_AIR_GATEWAY_OK);
+    CHECK_EQ(strlen(k0), 64u);
+    CHECK_EQ(nullarc_air_gateway_cache_key_auto(a.data, a.size, 0u, k1), NVMTL_AIR_GATEWAY_OK);
+    CHECK_STR(k0, k1);
+    CHECK_EQ(nullarc_air_gateway_cache_key_auto(a.data, a.size, 1u, k1), NVMTL_AIR_GATEWAY_OK);
+    CHECK(strcmp(k0, k1) != 0);
+    CHECK_EQ(nullarc_air_gateway_cache_key_auto(b.data, b.size, 0u, k1), NVMTL_AIR_GATEWAY_OK);
+    CHECK(strcmp(k0, k1) != 0);
+    CHECK_EQ(nullarc_air_gateway_cache_key_auto(NULL, 4u, 0u, k1), NVMTL_AIR_GATEWAY_ERR_ARG);
+    CHECK_EQ(nullarc_air_gateway_cache_key_auto(a.data, a.size, 0u, NULL), NVMTL_AIR_GATEWAY_ERR_ARG);
+
+    /* Auto cold discovery: stage/entry derived from decoded module, isolated cache. */
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&a, 0u, NULL, cdir, 0u, &res, &diag), NVMTL_AIR_GATEWAY_OK);
+    expect_text(&res, expected_scalar_text);
+    CHECK_EQ(res.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+    CHECK_EQ(res.stage, NVMTL_AIR_GATEWAY_STAGE_COMPUTE);
+    CHECK_STR(res.entry_name, "gw_scalar");
+    CHECK_EQ(diag.status, NVMTL_AIR_GATEWAY_OK);
+    CHECK_EQ(diag.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+    CHECK_EQ(diag.stage, NVMTL_AIR_GATEWAY_STAGE_COMPUTE);
+    CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
+    CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_OK);
+    CHECK_EQ(diag.decoder_id, NVMTL_AIR_GATEWAY_DECODER_ID_V2);
+    CHECK_EQ(g_decode_calls, 1);
+    CHECK_EQ(g_text_calls, 1);
+    CHECK(auto_path_for(cdir, &a, 0u, path, sizeof path));
+    CHECK(file_exists(path));
+    check_cache_clean(cdir, 1);
+
+    /* Auto warm: zero decoder/text calls, same text/entry/stage. */
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&a, 0u, NULL, cdir, 0u, &warm, &dw), NVMTL_AIR_GATEWAY_OK);
+    expect_text(&warm, expected_scalar_text);
+    CHECK_EQ(warm.source, NVMTL_AIR_GATEWAY_SOURCE_WARM);
+    CHECK_EQ(warm.stage, NVMTL_AIR_GATEWAY_STAGE_COMPUTE);
+    CHECK_STR(warm.entry_name, "gw_scalar");
+    CHECK_EQ(dw.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT);
+    CHECK_EQ(dw.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_SKIPPED);
+    CHECK_EQ(dw.guard_reason, NVMTL_AIR_GATEWAY_GUARD_OK);
+    CHECK_EQ(g_decode_calls, 0);
+    CHECK_EQ(g_text_calls, 0);
+    CHECK_EQ(warm.text_len, res.text_len);
+    CHECK(memcmp(warm.source_sha256, res.source_sha256, 32u) == 0);
+    CHECK(memcmp(warm.text_sha256, res.text_sha256, 32u) == 0);
+    nullarc_air_gateway_free(&warm);
+    nullarc_air_gateway_free(&res);
+
+    /* Auto expected stage/name: cold success, then warm; mismatch refuses without record. */
+    char cdir2[PATH_MAX];
+    case_dir(root, "auto_expected", cdir2, sizeof cdir2);
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&b, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar2", cdir2, 0u, &res, &diag),
+             NVMTL_AIR_GATEWAY_OK);
+    CHECK_HAS(res.text, "define void @gw_scalar2(i32 %0, i32 %1)");
+    CHECK_HAS(res.text, "@gw_scalar2");
+    CHECK_EQ(res.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+    CHECK_STR(res.entry_name, "gw_scalar2");
+    CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
+    nullarc_air_gateway_free(&res);
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&b, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar2", cdir2, 0u, &res, &diag),
+             NVMTL_AIR_GATEWAY_OK);
+    CHECK_HAS(res.text, "define void @gw_scalar2(i32 %0, i32 %1)");
+    CHECK_HAS(res.text, "@gw_scalar2");
+    CHECK_EQ(res.source, NVMTL_AIR_GATEWAY_SOURCE_WARM);
+    CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT);
+    CHECK_EQ(g_decode_calls, 0);
+    nullarc_air_gateway_free(&res);
+    check_cache_clean(cdir2, 1);
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&b, NVMTL_AIR_GATEWAY_STAGE_VERTEX, "gw_scalar2", cdir2, 0u, &res, &diag),
+             NVMTL_AIR_GATEWAY_ERR_GUARD);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_STAGE);
+    CHECK(res.text == NULL);
+    CHECK_EQ(g_decode_calls, 0);
+    CHECK_EQ(g_text_calls, 0);
+    nullarc_air_gateway_free(&res);
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&b, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "wrong_name", cdir2, 0u, &res, &diag),
+             NVMTL_AIR_GATEWAY_ERR_GUARD);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_ENTRY_MISMATCH);
+    CHECK(res.text == NULL);
+    CHECK_EQ(g_decode_calls, 0);
+    nullarc_air_gateway_free(&res);
+
+    /* Fresh cache: expected mismatch refuses before writing a record. */
+    char cdir3[PATH_MAX];
+    case_dir(root, "auto_mismatch_fresh", cdir3, sizeof cdir3);
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&a, NVMTL_AIR_GATEWAY_STAGE_VERTEX, "gw_scalar", cdir3, 0u, &res, &diag),
+             NVMTL_AIR_GATEWAY_ERR_GUARD);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_STAGE);
+    CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
+    CHECK(res.text == NULL);
+    CHECK_EQ(g_decode_calls, 1);
+    CHECK_EQ(g_text_calls, 0);
+    nullarc_air_gateway_free(&res);
+    {
+        char ns[PATH_MAX];
+        snprintf(ns, sizeof ns, "%s/%s", cdir3, NVMTL_AIR_GATEWAY_CACHE_NAMESPACE);
+        struct stat st;
+        CHECK(lstat(ns, &st) != 0);
+    }
+
+    /* Auto corrupt record: rejected/discarded/regenerated from source bytes. */
+    CHECK(auto_path_for(cdir, &a, 0u, path, sizeof path));
+    CHECK(write_file_mem(path, "corrupt", 7u));
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&a, 0u, NULL, cdir, 0u, &res, &diag), NVMTL_AIR_GATEWAY_OK);
+    expect_text(&res, expected_scalar_text);
+    CHECK_EQ(res.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+    CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_REJECTED);
+    CHECK_EQ(diag.cache_reason, NVMTL_AIR_GATEWAY_CACHE_REASON_RECORD_FORMAT);
+    CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
+    CHECK_EQ(g_decode_calls, 1);
+    nullarc_air_gateway_free(&res);
+    check_cache_clean(cdir, 1);
+
+    /* Auto argument/container/guard failures: no record, no fallback. */
+    nvmtl_air_gateway_result_t r2; nvmtl_air_gateway_diag_t d2;
+    CHECK_EQ(nullarc_air_gateway_bytes_to_text_auto(a.data, a.size, 0u, NULL, cdir, 1u, &r2, &d2),
+             NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_OPTIONS);
+    CHECK(r2.text == NULL);
+    CHECK_EQ(nullarc_air_gateway_bytes_to_text_auto(a.data, a.size, NVMTL_AIR_GATEWAY_STAGE_VERTEX,
+                                                    NULL, cdir, 0u, &r2, &d2),
+             NVMTL_AIR_GATEWAY_ERR_ARG);
+    CHECK_EQ(nullarc_air_gateway_bytes_to_text_auto(a.data, a.size, 0u, "bad,name",
+                                                    cdir, 0u, &r2, &d2),
+             NVMTL_AIR_GATEWAY_ERR_ARG);
+    CHECK_EQ(nullarc_air_gateway_bytes_to_text_auto(NULL, 4u, 0u, NULL, cdir, 0u, &r2, &d2),
+             NVMTL_AIR_GATEWAY_ERR_ARG);
+    CHECK_EQ(nullarc_air_gateway_bytes_to_text_auto(a.data, 0u, 0u, NULL, cdir, 0u, &r2, &d2),
+             NVMTL_AIR_GATEWAY_ERR_CONTAINER);
+    CHECK_EQ(nullarc_air_gateway_bytes_to_text_auto(a.data,
+                                                    (size_t)NVMTL_AIR_GATEWAY_MAX_INPUT_BYTES + 1u,
+                                                    0u, NULL, cdir, 0u, &r2, &d2),
+             NVMTL_AIR_GATEWAY_ERR_OVERSIZE);
+    CHECK(r2.text == NULL);
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&bad, 0u, NULL, cdir, 0u, &r2, &d2), NVMTL_AIR_GATEWAY_ERR_GUARD);
+    CHECK_EQ(d2.guard_reason, NVMTL_AIR_GATEWAY_GUARD_RETURN);
+    CHECK_EQ(g_decode_calls, 1);
+    CHECK_EQ(g_text_calls, 0);
+    CHECK(r2.text == NULL);
+    nullarc_air_gateway_free(&r2);
+    check_cache_clean(cdir, 1);
+
+    /* Auto cache stays isolated from legacy .cll/kind-3 leaves and the v1 gateway namespace. */
+    char ldir[PATH_MAX];
+    case_dir(root, "auto_legacy", ldir, sizeof ldir);
+    uint8_t src_sha[32];
+    CC_SHA256(a.data, (CC_LONG)a.size, src_sha);
+    char hex[65];
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32u; i++) {
+        hex[2u * i] = hx[src_sha[i] >> 4];
+        hex[2u * i + 1u] = hx[src_sha[i] & 0x0fu];
+    }
+    hex[64] = 0;
+    char legacy_cll[PATH_MAX];
+    snprintf(legacy_cll, sizeof legacy_cll, "%s/%s.u2.a1.cll", ldir, hex);
+    const char *legacy_text = "auto legacy sentinel\n";
+    CHECK(write_file_mem(legacy_cll, legacy_text, strlen(legacy_text)));
+    size_t before_len = 0;
+    uint8_t *before = read_file_mem(legacy_cll, &before_len);
+    CHECK(before != NULL);
+    reset_decoder_counts();
+    CHECK_EQ(gw_call_auto(&a, 0u, NULL, ldir, 0u, &res, &diag), NVMTL_AIR_GATEWAY_OK);
+    expect_text(&res, expected_scalar_text);
+    CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
+    CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
+    nullarc_air_gateway_free(&res);
+    size_t after_len = 0;
+    uint8_t *after = read_file_mem(legacy_cll, &after_len);
+    CHECK(after != NULL);
+    if (before && after) CHECK(before_len == after_len && memcmp(before, after, before_len) == 0);
+    free(before); free(after);
+    CHECK(file_exists(legacy_cll));
+    check_cache_clean(ldir, 1);
+}
+
 /* ---- optional real CPU frontend compilation and cold/warm parity ---- */
 static void set_frontend_env(const char *dylib_path)
 {
@@ -2278,6 +2496,7 @@ int main(int argc, char **argv)
     test_api_edges();
     test_supported_and_guard(root);
     test_cache_cold_warm(root);
+    test_auto_mode(root);
     test_decoder_revision_isolation(root);
     test_cache_record_validation(root);
     test_cache_swaps_and_legacy(root);

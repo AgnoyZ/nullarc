@@ -107,7 +107,8 @@ def main() -> int:
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
         if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h",
                       "nvmtl_air_gateway.c", "nvmtl_air_gateway.h",
-                      "nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h"):
+                      "nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h",
+                      "nvmtl_air_strict_compile.c", "nvmtl_air_strict_compile.h"):
             continue
         if p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
@@ -123,6 +124,9 @@ def main() -> int:
     strict_h = read("src/nmplugin/nvmtl_air_loader_strict.h")
     if "nvmtl_air_decode" in strict_c or "nvmtl_air_decode" in strict_h:
         fail("strict loader must not call the new decoder directly")
+    if ("nvmtl_air_decode" in read("src/nmplugin/nvmtl_air_strict_compile.c") or
+            "nvmtl_air_decode" in read("src/nmplugin/nvmtl_air_strict_compile.h")):
+        fail("strict compile adapter must not call the new decoder directly")
     if "nullarc_air_gateway_bytes_to_text_auto(" not in strict_c:
         fail("strict loader must route through the gateway auto entry")
     for anchor in ("air-runtime/libLLVM.dylib", "LLVMParseBitcodeInContext2", "NVMTL_AIR_OPT"):

@@ -19,6 +19,8 @@
 #ifndef ITEM318_NO_FRONTEND
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_air_nir_isa_cache.h"
+#include "nvmtl_air_strict_compile.h"
+#include <dlfcn.h>
 #endif
 
 #include <dirent.h>
@@ -678,6 +680,23 @@ static const char kGoldenCompute[] =
     "!2 = !{}\n"
     "!3 = !{ptr @item318_cs, !2, !1}\n";
 
+static const char kGoldenComputeBuf[] =
+    "target triple = \"air64_v28-apple-macosx26.7.0\"\n"
+    "\n"
+    "define void @item318_cb(ptr addrspace(1) %0) {\n"
+    "entry:\n"
+    "  ret void\n"
+    "}\n"
+    "\n"
+    "!air.kernel = !{!3}\n"
+    "!0 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", "
+         "!\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, "
+         "!\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", "
+         "!\"air.arg_name\", !\"buf\"}\n"
+    "!1 = !{!0}\n"
+    "!2 = !{}\n"
+    "!3 = !{ptr @item318_cb, !2, !1}\n";
+
 static const char kGoldenVsPos[] =
     "target triple = \"air64_v28-apple-macosx26.7.0\"\n"
     "\n"
@@ -769,6 +788,49 @@ static void make_compute_scalar(fixture_t *fx, const char *name)
     int m_an = md_str(&s, "count");
     int arg_ops[5] = { m_idx, m_tk, m_tv, m_ak, m_an };
     int m_arg = md_node(&s, arg_ops, 5u);
+    int m_inputs = md_node(&s, &m_arg, 1u);
+    int m_outputs = md_node(&s, NULL, 0u);
+    int m_fn = md_val(&s, (uint32_t)s.fn_ty, 0u);
+    int entry_ops[3] = { m_fn, m_outputs, m_inputs };
+    int m_entry = md_node(&s, entry_ops, 3u);
+    md_name(&s, "air.kernel");
+    md_named(&s, (uint32_t)m_entry);
+    s.ret_kind = 0;
+    build_fixture(&s, fx);
+}
+
+static void make_compute_buf(fixture_t *fx, const char *name)
+{
+    spec_t s; memset(&s, 0, sizeof s);
+    s.name = name; s.triple = kTriple; s.linkage = NVMTL_AIR_SEM_LINK_EXTERNAL;
+    s.emit_metadata = 1; s.emit_function = 1;
+    int t_void = ty_void(&s);
+    int t_i32 = ty_i32(&s);
+    int t_ptr = ty_ptr(&s, 1u);
+    uint32_t params[1] = { (uint32_t)t_ptr };
+    s.fn_ty = ty_func(&s, (uint32_t)t_void, params, 1u);
+    mconst_int(&s, (uint32_t)t_i32, 0);
+    mconst_int(&s, (uint32_t)t_i32, 1);
+    mconst_int(&s, (uint32_t)t_i32, 4);
+    int m_idx = md_val(&s, (uint32_t)t_i32, 1u);
+    int m_buf = md_str(&s, "air.buffer");
+    int m_lk = md_str(&s, "air.location_index");
+    int m_v0 = md_val(&s, (uint32_t)t_i32, 1u);
+    int m_v1 = md_val(&s, (uint32_t)t_i32, 2u);
+    int m_read = md_str(&s, "air.read");
+    int m_as = md_str(&s, "air.address_space");
+    int m_sz = md_str(&s, "air.arg_type_size");
+    int m_v4 = md_val(&s, (uint32_t)t_i32, 3u);
+    int m_al = md_str(&s, "air.arg_type_align_size");
+    int m_tk = md_str(&s, "air.arg_type_name");
+    int m_u = md_str(&s, "uint");
+    int m_an = md_str(&s, "air.arg_name");
+    int m_bn = md_str(&s, "buf");
+    int arg_ops[16] = {
+        m_idx, m_buf, m_lk, m_v0, m_v1, m_read, m_as, m_v1,
+        m_sz, m_v4, m_al, m_v4, m_tk, m_u, m_an, m_bn
+    };
+    int m_arg = md_node(&s, arg_ops, 16u);
     int m_inputs = md_node(&s, &m_arg, 1u);
     int m_outputs = md_node(&s, NULL, 0u);
     int m_fn = md_val(&s, (uint32_t)s.fn_ty, 0u);
@@ -1371,8 +1433,10 @@ static void test_cold_warm_and_cache(const char *root)
     make_frag_data(&psd, "item318_psd");
     make_frag_buf(&psb, "item318_psb");
 
+    fixture_t cbuf; make_compute_buf(&cbuf, "item318_cb");
     const struct { fixture_t *fx; uint32_t stage; const char *name; const char *golden; } cases[] = {
         { &compute, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "item318_cs", kGoldenCompute },
+        { &cbuf, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "item318_cb", kGoldenComputeBuf },
         { &vs, NVMTL_AIR_GATEWAY_STAGE_VERTEX, "item318_vs", kGoldenVsPos },
         { &ps, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "item318_ps", kGoldenPsConst },
         { &psz, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "item318_psz", kGoldenPsZero },
@@ -1929,6 +1993,334 @@ static void test_bypass_fail_closed(const char *root)
 
 #ifndef ITEM318_NO_FRONTEND
 /* ---- optional real Mesa frontend compile / ISA / ABI parity ---- */
+
+/* Counting wrappers around the real production native compiler boundary.
+ * nvmtl_air_strict_compile.c is compiled with these two names renamed. */
+static int g_dlopen_calls;
+static int g_dlopen_forbidden;
+static char g_last_dlopen[PATH_MAX];
+
+void *test_dlopen(const char *path, int flags);
+void *test_dlsym(void *handle, const char *sym);
+
+void *test_dlopen(const char *path, int flags)
+{
+    g_dlopen_calls++;
+    if (path) {
+        size_t n = strlen(path);
+        if (n >= sizeof g_last_dlopen) n = sizeof g_last_dlopen - 1u;
+        memcpy(g_last_dlopen, path, n);
+        g_last_dlopen[n] = 0;
+        static const char *const bad[] = {
+            "libLLVM", "air-runtime", "air-opt", "libnvmtl_translate", "translate",
+            "libvulkan", "vulkan", "libvk_swiftshader", "libvkd3d", "libnvk"
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+            if (strstr(path, bad[i]) != NULL) { g_dlopen_forbidden++; g_forbidden_calls++; }
+    }
+    return dlopen(path, flags);
+}
+
+void *test_dlsym(void *handle, const char *sym)
+{
+    return dlsym(handle, sym);
+}
+
+static int g_nc_compute_calls;
+static int g_nc_graphics_calls;
+int test_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
+                        const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                        const char *fc_spec_str, nvmtl_air_nir_compiled *out,
+                        char *err, size_t err_len);
+int test_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                 const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                 const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                 char *err, size_t err_len);
+
+int test_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
+                        const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                        const char *fc_spec_str, nvmtl_air_nir_compiled *out,
+                        char *err, size_t err_len)
+{
+    g_nc_compute_calls++;
+    return nvmtl_air_nir_compile_ex(ll, opts, fc_specs, fc_spec_count, fc_spec_str,
+                                    out, err, err_len);
+}
+
+int test_nir_compile_graphics_ex(const char *ll, const nvmtl_air_nir_graphics_opts *opts,
+                                 const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t fc_spec_count,
+                                 const char *fc_spec_str, nullarc_air_nir_graphics_result_t *out,
+                                 char *err, size_t err_len)
+{
+    g_nc_graphics_calls++;
+    return nvmtl_air_nir_compile_graphics_ex(ll, opts, fc_specs, fc_spec_count,
+                                             fc_spec_str, out, err, err_len);
+}
+
+static void set_native_compile_env(const char *dylib_path)
+{
+    unsetenv("NVMTL_AIR_COMPILER_TEX");
+    unsetenv("NVMTL_AIR_COMPILER_PHASE15");
+    unsetenv("NVMTL_AIR_COMPILER_ARGBUF");
+    unsetenv("NVMTL_AIR_COMPILER_TEX3D");
+    unsetenv("NVMTL_AIR_COMPILER_GFX_TEX_EXT");
+    unsetenv("NVMTL_RENDER_G2_AIR_NIR");
+    unsetenv("NULLARC_AIR_FC_SPEC");
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+    setenv("NVMTL_AIR_NIR_CACHE", "0", 1);
+    unsetenv("NVMTL_COMPUTE_BACKEND");
+    unsetenv("NVMTL_AIR_COMPILER");
+    unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+    if (dylib_path) setenv("NVMTL_AIR_NIR_DYLIB", dylib_path, 1);
+    else unsetenv("NVMTL_AIR_NIR_DYLIB");
+    nvmtl_air_nir_loader_reset();
+    nvmtl_air_nir_telemetry_reset();
+    g_nc_compute_calls = 0;
+    g_nc_graphics_calls = 0;
+    g_dlopen_calls = 0;
+    g_dlopen_forbidden = 0;
+    g_last_dlopen[0] = 0;
+}
+
+static void test_strict_compile(const char *root, const char *dylib_path)
+{
+    char cdir[PATH_MAX], path[PATH_MAX], missing[PATH_MAX];
+    case_dir(root, "strict_compile", cdir, sizeof cdir);
+    snprintf(missing, sizeof missing, "%s/no-such-native-frontend.dylib", root);
+    nvmtl_air_strict_compile_result_t cr;
+    fixture_t compute, cbuf, vs, ps, psz, psd, psb, bad;
+    make_compute_scalar(&compute, "item318_cs");
+    make_compute_buf(&cbuf, "item318_cb");
+    make_vertex_pos(&vs, "item318_vs");
+    make_frag_const(&ps, "item318_ps");
+    make_frag_zero(&psz, "item318_psz");
+    make_frag_data(&psd, "item318_psd");
+    make_frag_buf(&psb, "item318_psb");
+    make_frag_void(&bad, "item318_fvoid");
+
+    /* Missing native compiler (missing dylib): refuse without translator/LLVM fallback. */
+    {
+        char mdir[PATH_MAX];
+        case_dir(root, "strict_compile_missing", mdir, sizeof mdir);
+        set_native_compile_env(missing);
+        reset_decoder_counts();
+        g_forbidden_calls = 0;
+        int rc = nvmtl_air_strict_compile_expected(compute.data, compute.size,
+                                                   NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
+                                                   "item318_cs", mdir, 0u, &cr);
+        CHECK(rc != NVMTL_AIR_GATEWAY_OK);
+        CHECK_EQ(cr.text.status, NVMTL_AIR_GATEWAY_OK);
+        CHECK(cr.native_status != NVMTL_AIR_NIR_OK);
+        CHECK(cr.native_error[0] != 0);
+        CHECK(cr.compute.isa == NULL && cr.graphics.isa == NULL);
+        CHECK_EQ(g_forbidden_calls, 0);
+        CHECK_EQ(g_dlopen_forbidden, 0);
+        CHECK(g_dlopen_calls >= 1);
+        CHECK_EQ(g_nc_compute_calls, 1);
+        nvmtl_air_strict_compile_result_free(&cr);
+        CHECK_EQ(cr.status, 0);
+        CHECK_EQ(cr.text.status, 0);
+    }
+
+    /* Default compatibility: without the strict scope the existing native
+     * opt-in gates still return NOT_SELECTED and never dlopen. */
+    {
+        set_native_compile_env(dylib_path);
+        nvmtl_air_nir_graphics_opts gopts;
+        memset(&gopts, 0, sizeof gopts);
+        gopts.stage = NULLARC_AIR_NIR_STAGE_FRAGMENT;
+        gopts.wave_size = 32u;
+        nullarc_air_nir_graphics_result_t gres;
+        char gerr[NULLARC_AIR_NIR_DIAG_MAX];
+        gerr[0] = 0;
+        memset(&gres, 0, sizeof gres);
+        reset_decoder_counts();
+        g_forbidden_calls = 0;
+        int nrc = nvmtl_air_nir_compile_graphics_ex("define void @x() { ret void }",
+                                                    &gopts, NULL, 0u, NULL,
+                                                    &gres, gerr, sizeof gerr);
+        CHECK_EQ(nrc, NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+        CHECK(gres.isa == NULL);
+        CHECK_EQ(g_forbidden_calls, 0);
+        CHECK_EQ(g_dlopen_calls, 0);
+    }
+
+    if (!dylib_path || !dylib_path[0]) {
+        printf("test_item318_air_strict_loader: SKIP strict native compile success checks "
+               "(no built libnullarc_air_nir.dylib passed; missing/refused compiler checks ran)\n");
+        return;
+    }
+
+    /* Real native compiler success paths: compute + constant VS/PS, cold then warm. */
+    set_native_compile_env(dylib_path);
+    struct { fixture_t *fx; uint32_t stage; const char *name; int kind; } cases[] = {
+        { &compute, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "item318_cs", NVMTL_AIR_STRICT_NATIVE_COMPUTE },
+        { &cbuf, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "item318_cb", NVMTL_AIR_STRICT_NATIVE_COMPUTE },
+        { &vs, NVMTL_AIR_GATEWAY_STAGE_VERTEX, "item318_vs", NVMTL_AIR_STRICT_NATIVE_GRAPHICS },
+        { &ps, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "item318_ps", NVMTL_AIR_STRICT_NATIVE_GRAPHICS },
+        { &psz, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "item318_psz", NVMTL_AIR_STRICT_NATIVE_GRAPHICS },
+        { &psd, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "item318_psd", NVMTL_AIR_STRICT_NATIVE_GRAPHICS },
+        { &psb, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "item318_psb", NVMTL_AIR_STRICT_NATIVE_GRAPHICS },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char d[PATH_MAX];
+        char tag[64];
+        snprintf(tag, sizeof tag, "compile_%s", cases[i].name);
+        case_dir(root, tag, d, sizeof d);
+        set_native_compile_env(dylib_path);
+        reset_decoder_counts();
+        g_forbidden_calls = 0;
+        int rc = nvmtl_air_strict_compile_expected(
+            cases[i].fx->data, cases[i].fx->size, cases[i].stage, cases[i].name,
+            d, 0u, &cr);
+        CHECK_EQ(rc, NVMTL_AIR_GATEWAY_OK);
+        CHECK_EQ(cr.status, NVMTL_AIR_GATEWAY_OK);
+        CHECK_EQ(cr.text.status, NVMTL_AIR_GATEWAY_OK);
+        CHECK_EQ(cr.text.gw.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+        CHECK_EQ(cr.native_kind, (uint32_t)cases[i].kind);
+        CHECK_EQ(cr.native_status, NVMTL_AIR_NIR_OK);
+        CHECK_STR(cr.native_error, "");
+        CHECK_EQ(g_forbidden_calls, 0);
+        CHECK_EQ(g_dlopen_forbidden, 0);
+        CHECK_EQ(g_dlopen_calls, 1);
+        CHECK_HAS(g_last_dlopen, "libnullarc_air_nir.dylib");
+        if (cases[i].kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE) {
+            CHECK_EQ(g_nc_compute_calls, 1);
+            CHECK_EQ(g_nc_graphics_calls, 0);
+            CHECK(cr.compute.isa != NULL && cr.compute.isa_bytes >= 4u);
+            CHECK_EQ(cr.compute.wave_size, 32u);
+            CHECK_EQ(cr.compute.layout_valid, 1u);
+            if (cases[i].fx == &compute) {
+                CHECK_EQ(cr.compute.n_scalars, 1u);
+                CHECK_EQ(cr.compute.n_buffers, 0u);
+                CHECK_EQ(cr.compute.scalar_binding[0], 0u);
+                CHECK_EQ(cr.compute.scalar_bytes[0], 4u);
+            } else {
+                CHECK_EQ(cr.compute.n_buffers, 1u);
+                CHECK_EQ(cr.compute.n_scalars, 0u);
+                CHECK_EQ(cr.compute.user_sgpr_count, 2u);
+                CHECK_EQ(cr.compute.buffer_binding[0], 0u);
+                CHECK_EQ(cr.compute.buffer_type_size[0], 4u);
+                CHECK_EQ(cr.compute.buffer_type_align[0], 4u);
+                CHECK_EQ(cr.compute.arg_slots[0].kind, NULLARC_AIR_NIR_SLOT_BUFFER);
+                CHECK_EQ(cr.compute.arg_slots[0].offset, 0u);
+                CHECK_EQ(cr.compute.arg_slots[0].size, 2u);
+            }
+        } else {
+            CHECK_EQ(g_nc_graphics_calls, 1);
+            CHECK_EQ(g_nc_compute_calls, 0);
+            CHECK(cr.graphics.isa != NULL && cr.graphics.isa_bytes >= 4u);
+            CHECK_EQ(cr.graphics.wave_size, 32u);
+            CHECK_EQ(cr.graphics.reason, NULLARC_AIR_NIR_GFX_REASON_OK);
+            CHECK_EQ(cr.graphics.num_outputs, 1u);
+            CHECK_EQ(cr.graphics.arg_abi, NULLARC_AIR_NIR_LAYOUT_DIRECT);
+            if (cases[i].stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX) {
+                CHECK_EQ(cr.graphics.n_buffers, 0u);
+                CHECK_EQ(cr.graphics.user_sgprs, 0u);
+                CHECK(cr.graphics.spi_shader_pos_format != 0u);
+            } else {
+                CHECK_EQ(cr.graphics.spi_shader_col_format, 4u);
+                CHECK_EQ(cr.graphics.cb_shader_mask, 0xFu);
+            }
+        }
+        uint8_t *blob = NULL; size_t blob_len = 0u;
+        CHECK_EQ(nvmtl_air_strict_compile_serialize(&cr, &blob, &blob_len), 0);
+        CHECK(blob != NULL && blob_len > 64u);
+        if (blob && blob_len >= 64u) {
+            CHECK_EQ(memcmp(blob, "NVSC", 4), 0);
+            CHECK_EQ(blob[4], 1u);
+            CHECK_EQ(nvmtl_cache_get32(blob + 8u), cases[i].stage);
+            CHECK_EQ(nvmtl_cache_get32(blob + 12u), (uint32_t)cases[i].kind);
+            size_t isa_len = (cases[i].kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE)
+                                 ? cr.compute.isa_bytes : cr.graphics.isa_bytes;
+            CHECK_EQ(nvmtl_cache_get64(blob + 24u), (uint64_t)isa_len);
+            const uint8_t *isa = (cases[i].kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE)
+                                     ? cr.compute.isa : cr.graphics.isa;
+            CHECK(isa != NULL && blob_len > 64u + isa_len);
+            if (isa && blob_len >= 64u + isa_len)
+                CHECK(memcmp(blob + blob_len - isa_len, isa, isa_len) == 0);
+        }
+        free(blob);
+
+        reset_decoder_counts();
+        g_nc_compute_calls = 0; g_nc_graphics_calls = 0;
+        nvmtl_air_strict_compile_result_t warm;
+        rc = nvmtl_air_strict_compile_expected(
+            cases[i].fx->data, cases[i].fx->size, cases[i].stage, cases[i].name,
+            d, 0u, &warm);
+        CHECK_EQ(rc, NVMTL_AIR_GATEWAY_OK);
+        CHECK_EQ(warm.text.gw.source, NVMTL_AIR_GATEWAY_SOURCE_WARM);
+        CHECK_EQ(g_decode_calls, 0);
+        CHECK_EQ(g_decode_ex_calls, 0);
+        CHECK_EQ(g_text_calls, 0);
+        CHECK_EQ(g_forbidden_calls, 0);
+        CHECK_EQ(g_dlopen_forbidden, 0);
+        if (cases[i].kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE) {
+            CHECK_EQ(g_nc_compute_calls, 1);
+            CHECK_EQ(warm.compute.isa_bytes, cr.compute.isa_bytes);
+            if (warm.compute.isa && cr.compute.isa && warm.compute.isa_bytes == cr.compute.isa_bytes)
+                CHECK(memcmp(warm.compute.isa, cr.compute.isa, cr.compute.isa_bytes) == 0);
+            CHECK_EQ(warm.compute.rsrc1, cr.compute.rsrc1);
+        } else {
+            CHECK_EQ(g_nc_graphics_calls, 1);
+            CHECK_EQ(warm.graphics.isa_bytes, cr.graphics.isa_bytes);
+            if (warm.graphics.isa && cr.graphics.isa && warm.graphics.isa_bytes == cr.graphics.isa_bytes)
+                CHECK(memcmp(warm.graphics.isa, cr.graphics.isa, cr.graphics.isa_bytes) == 0);
+            CHECK_EQ(warm.graphics.rsrc1, cr.graphics.rsrc1);
+        }
+        nvmtl_air_strict_compile_result_free(&warm);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+
+    /* Corrupt auto gateway record: rejected/regenerated and native compile still succeeds. */
+    {
+        char d[PATH_MAX];
+        case_dir(root, "compile_corrupt", d, sizeof d);
+        set_native_compile_env(dylib_path);
+        reset_decoder_counts();
+        CHECK_EQ(nvmtl_air_strict_compile_expected(ps.data, ps.size,
+                                                   NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+                                                   "item318_ps", d, 0u, &cr),
+                 NVMTL_AIR_GATEWAY_OK);
+        nvmtl_air_strict_compile_result_free(&cr);
+        auto_path_for(d, &ps, path, sizeof path);
+        CHECK(write_file_mem(path, "junk", 4u));
+        reset_decoder_counts();
+        g_nc_graphics_calls = 0;
+        g_forbidden_calls = 0;
+        int rc = nvmtl_air_strict_compile_expected(ps.data, ps.size,
+                                                   NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+                                                   "item318_ps", d, 0u, &cr);
+        CHECK_EQ(rc, NVMTL_AIR_GATEWAY_OK);
+        CHECK_EQ(cr.text.diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_REJECTED);
+        CHECK_EQ(cr.text.gw.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+        CHECK_EQ(g_nc_graphics_calls, 1);
+        CHECK_EQ(g_forbidden_calls, 0);
+        CHECK_EQ(g_dlopen_forbidden, 0);
+        CHECK(cr.graphics.isa != NULL && cr.graphics.isa_bytes >= 4u);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+
+    /* Unsupported guarded input refuses before native compile (no fallback). */
+    {
+        char d[PATH_MAX];
+        case_dir(root, "compile_unsupported", d, sizeof d);
+        set_native_compile_env(dylib_path);
+        reset_decoder_counts();
+        g_nc_compute_calls = 0; g_nc_graphics_calls = 0;
+        g_forbidden_calls = 0;
+        int rc = nvmtl_air_strict_compile_expected(bad.data, bad.size,
+                                                   NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+                                                   "item318_fvoid", d, 0u, &cr);
+        CHECK_EQ(rc, NVMTL_AIR_GATEWAY_ERR_GUARD);
+        CHECK_EQ(cr.text.diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_RETURN);
+        CHECK_EQ(g_nc_graphics_calls, 0);
+        CHECK_EQ(g_nc_compute_calls, 0);
+        CHECK_EQ(g_forbidden_calls, 0);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+    set_native_compile_env(dylib_path);
+}
 static void set_frontend_env(const char *dylib_path)
 {
     unsetenv("NVMTL_AIR_COMPILER_TEX");
@@ -2045,6 +2437,51 @@ static void test_frontend_compile(const char *root, const char *dylib_path)
                    fnv1a(g.isa, g.isa_bytes), c1.instructions, c1.rsrc1, c1.rsrc2,
                    c1.user_sgpr_count, c1.n_buffers, c1.n_scalars, c1.arg_abi);
         }
+        nvmtl_air_nir_compiled_free(&c1);
+        nvmtl_air_nir_compiled_free(&c2);
+        nvmtl_air_nir_compiled_free(&g);
+        nvmtl_air_strict_result_free(&cold);
+        nvmtl_air_strict_result_free(&warm);
+    }
+
+    /* Compute buffer fixture: existing compute path with one uint 4/4 buffer. */
+    {
+        fixture_t fx; make_compute_buf(&fx, "item318_cb");
+        nvmtl_air_strict_result_t cold, warm;
+        CHECK_EQ(nvmtl_air_strict_air_to_text_expected(fx.data, fx.size,
+                                                       NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
+                                                       "item318_cb", cdir, 0u, &cold),
+                 NVMTL_AIR_GATEWAY_OK);
+        CHECK_EQ(nvmtl_air_strict_air_to_text(fx.data, fx.size, cdir, 0u, &warm),
+                 NVMTL_AIR_GATEWAY_OK);
+        expect_strict_text(&cold, kGoldenComputeBuf);
+        expect_strict_text(&warm, kGoldenComputeBuf);
+        nvmtl_air_nir_compiled c1, c2, g;
+        char cerr[512];
+        CHECK_EQ(compile_compute_text(cold.gw.text, &c1, cerr, sizeof cerr), NVMTL_AIR_NIR_OK);
+        CHECK_STR(cerr, "");
+        CHECK_EQ(compile_compute_text(warm.gw.text, &c2, cerr, sizeof cerr), NVMTL_AIR_NIR_OK);
+        CHECK_STR(cerr, "");
+        CHECK_EQ(compile_compute_text(kGoldenComputeBuf, &g, cerr, sizeof cerr), NVMTL_AIR_NIR_OK);
+        CHECK_STR(cerr, "");
+        CHECK(isa_trivial(c1.isa, c1.isa_bytes));
+        CHECK_EQ(c1.isa_bytes, g.isa_bytes);
+        CHECK_EQ(c1.instructions, g.instructions);
+        CHECK_EQ(c1.wave_size, 32u);
+        CHECK_EQ(c1.arg_abi, NULLARC_AIR_NIR_LAYOUT_DIRECT);
+        CHECK_EQ(c1.n_buffers, 1u);
+        CHECK_EQ(c1.n_scalars, 0u);
+        CHECK_EQ(c1.user_sgpr_count, 2u);
+        CHECK_EQ(c1.buffer_binding[0], 0u);
+        CHECK_EQ(c1.buffer_type_size[0], 4u);
+        CHECK_EQ(c1.buffer_type_align[0], 4u);
+        CHECK_EQ(c1.arg_slots[0].kind, NULLARC_AIR_NIR_SLOT_BUFFER);
+        CHECK_EQ(c1.arg_slots[0].offset, 0u);
+        CHECK_EQ(c1.arg_slots[0].size, 2u);
+        CHECK_EQ(c1.layout_valid, 1u);
+        CHECK_EQ(c1.rsrc1, g.rsrc1);
+        if (c1.isa && c2.isa && c1.isa_bytes == c2.isa_bytes)
+            CHECK(memcmp(c1.isa, c2.isa, c1.isa_bytes) == 0);
         nvmtl_air_nir_compiled_free(&c1);
         nvmtl_air_nir_compiled_free(&c2);
         nvmtl_air_nir_compiled_free(&g);
@@ -2174,6 +2611,7 @@ int main(int argc, char **argv)
     test_bypass_fail_closed(root);
 #ifndef ITEM318_NO_FRONTEND
     test_frontend_compile(root, dylib);
+    test_strict_compile(root, dylib);
 #else
     (void)dylib;
 #endif
