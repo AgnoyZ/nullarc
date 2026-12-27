@@ -38,6 +38,14 @@
  *         pointer(addrspace 0/1) and function; constants restricted to i32,
  *         f32 and `<4 x float>` vector/zeroinitializer; all metadata records
  *         must belong to the reachable graph.
+ *   - compute BUFFER_OPS (Item 323): !air.kernel single-block void kernel with
+ *     exact uint 4/4 buffer descriptors (read/write/read_write), at most one
+ *     thread_position_in_grid descriptor, CAST/GEP/LOAD/ADD/STORE instructions
+ *     with load+store, every declared buffer accessed and GEP indices proven to
+ *     come from a 32->64 cast of thread_position_in_grid; decoded via the Item
+ *     319 NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS opt-in. The guarded summary
+ *     records buffer/scalar bindings, access and thread-extent flags for the
+ *     strict compile/NVSC capture path.
  *     Other stages, return types (including the old synthetic void-return
  *     fragment), widths, vectors, constants, descriptors, render targets,
  *     names and metadata keys fail closed with a guard reason. The text emitter
@@ -54,23 +62,24 @@
  *   returned without invoking the decoder (full cold/warm decode bypass).
  *
  * Cache behavior:
- *   - Distinct namespace: <cache_dir>/air-cache-gateway-v2/<key>.airgw.
- *     Legacy AIR text (.cll, contract a1, cache kind 3), the Item 317 v1
- *     gateway namespace and ISA cache entries are never read, written or
- *     removed.
- *   - Key identity (SHA-256): gateway ABI version 2, decoder identity (decoder
- *     contract version 1 + gateway decoder revision 3, 0x00010003), options,
+ *   - Distinct namespace: <cache_dir>/air-cache-gateway-v3/<key>.airgw.
+ *     Legacy AIR text (.cll, contract a1, cache kind 3), the Item 317 v1 and
+ *     Item 318 v2 gateway namespaces and ISA cache entries are never read,
+ *     written or removed.
+ *   - Key identity (SHA-256): gateway ABI version 3, decoder identity (decoder
+ *     contract version 1 + gateway decoder revision 4, 0x00010004), options,
  *     stage, entry name (keyed mode), exact source length and source bytes
  *     SHA-256 (and no stage/entry in auto mode; stored in the payload). The
- *     decoder revision bump makes v1/revision-2 entries unreachable and stale
+ *     decoder revision bump makes v1/v2 revision entries unreachable and stale
  *     without touching them.
  *   - On-disk record reuses the established NVC1 header/checksum encoder and
  *     the same-directory atomic temp-file + rename writer, with a gateway-
- *     private payload kind (NVMTL_AIR_GATEWAY_RECORD_KIND 0x4758), payload
- *     magic "AGW2", version 2 and the 168-byte header carrying ABI/decoder/
+ *     private payload kind (NVMTL_AIR_GATEWAY_RECORD_KIND 0x4759), payload
+ *     magic "AGW3", version 3, the fixed 512-byte header carrying ABI/decoder/
  *     stage/options/source length/source SHA-256/text length/text SHA-256/
- *     NUL-padded entry plus canonical text. Reads are bounded; every record is
- *     checksum- and identity-validated and its cached text is structurally
+ *     NUL-padded entry plus the guarded compute summary (offset 168, 320 B)
+ *     and canonical text. Reads are bounded; every record is checksum- and
+ *     identity-validated, summary-validated and its cached text is structurally
  *     checked before use.
  *   - A corrupt, truncated, oversized, foreign or stale record is rejected as
  *     a miss (reason reported in diagnostics), removed best-effort, and
@@ -84,9 +93,13 @@
  * of the cache identity; non-zero values fail closed.
  *
  * ABI versioning: nullarc_air_gateway_abi_version() reports
- * NVMTL_AIR_GATEWAY_ABI_VERSION (2). Version 2 adds constant VS/PS via the
+ * NVMTL_AIR_GATEWAY_ABI_VERSION (3). Version 2 added constant VS/PS via the
  * Item 316 FLOAT_VECTOR decoder opt-in, the auto source-identity entry point,
  * the entry_name result field and the isolated v2 cache namespace/identity.
+ * Version 3 (Item 323) adds the guarded compute BUFFER_OPS uint buffer
+ * read/add/write subset (Item 319 decoder opt-in), the structured compute
+ * summary carried in the result/payload (vertex/fragment/classic unchanged as
+ * before) and the isolated v3 cache namespace/identity.
  * Result text is caller-owned and released with nullarc_air_gateway_free().
  */
 #ifndef NVMTL_AIR_GATEWAY_H
@@ -105,13 +118,14 @@ extern "C" {
 #define NVMTL_AIR_GATEWAY_API
 #endif
 
-#define NVMTL_AIR_GATEWAY_ABI_VERSION      2u
-#define NVMTL_AIR_GATEWAY_DECODER_REVISION 3u
-/* Historical Item 317 identity (ABI 1, decoder revision 2). Retained only so
- * audits and migration tests can prove v1 entries are stale/unreachable. */
+#define NVMTL_AIR_GATEWAY_ABI_VERSION      3u
+#define NVMTL_AIR_GATEWAY_DECODER_REVISION 4u
+/* Historical identities retained so audits and migration tests can prove old
+ * namespaces/entries are stale and unreachable. */
 #define NVMTL_AIR_GATEWAY_DECODER_ID_V1    0x00010002u
-/* Composition of decoder contract version 1 with gateway decoder revision 3. */
 #define NVMTL_AIR_GATEWAY_DECODER_ID_V2    0x00010003u
+/* Composition of decoder contract version 1 with gateway decoder revision 4. */
+#define NVMTL_AIR_GATEWAY_DECODER_ID_V3    0x00010004u
 
 #define NVMTL_AIR_GATEWAY_MAX_INPUT_BYTES  (64u * 1024u * 1024u)
 #define NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES   4095u
@@ -124,15 +138,48 @@ extern "C" {
 #define NVMTL_AIR_GATEWAY_STAGE_FRAGMENT   3u
 
 /* Distinct versioned cache namespace and record identity. */
-#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  "air-cache-gateway-v2"
+#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  "air-cache-gateway-v3"
 #define NVMTL_AIR_GATEWAY_CACHE_EXT        ".airgw"
-#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4758u /* private, not cache kinds 1..9 */
-#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    "AGW2"
-#define NVMTL_AIR_GATEWAY_PAYLOAD_VERSION  2u
-#define NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES 168u
+#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4759u /* private, not cache kinds 1..9 */
+#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    "AGW3"
+#define NVMTL_AIR_GATEWAY_PAYLOAD_VERSION  3u
+#define NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES 512u
+#define NVMTL_AIR_GATEWAY_COMPUTE_SUMMARY_OFFSET 168u
+#define NVMTL_AIR_GATEWAY_COMPUTE_SUMMARY_BYTES 320u
 #define NVMTL_AIR_GATEWAY_MAX_PAYLOAD_BYTES \
     (NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES + NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES)
 #define NVMTL_AIR_GATEWAY_MAX_RECORD_BYTES (48u + NVMTL_AIR_GATEWAY_MAX_PAYLOAD_BYTES)
+
+/* Guarded compute summary (Item 323 BUFFER_OPS + classic compute). It is
+ * produced on cold decode and persisted/validated in the isolated v3 payload
+ * so warm cache hits need no decoder call yet still expose the exact binding,
+ * access and bounds contract to the strict compile/NVSC capture path. */
+#define NVMTL_AIR_GATEWAY_MAX_BUFFERS 8u
+#define NVMTL_AIR_GATEWAY_MAX_SCALARS 8u
+#define NVMTL_AIR_GATEWAY_COMPUTE_MODE_CLASSIC    0u
+#define NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS 1u
+#define NVMTL_AIR_GATEWAY_BUFFER_FLAG_ACCESSED      1u
+#define NVMTL_AIR_GATEWAY_BUFFER_FLAG_THREAD_EXTENT 2u
+
+typedef struct {
+    uint32_t present;                    /* 1 for compute, 0 for graphics */
+    uint32_t mode;                       /* CLASSIC or BUFFER_OPS */
+    uint32_t param_count;
+    uint32_t n_buffers;
+    uint32_t n_scalars;
+    uint32_t has_thread_position;
+    uint32_t thread_position_param_index;
+    uint32_t reserved0;
+    uint32_t buffer_param_index[NVMTL_AIR_GATEWAY_MAX_BUFFERS];
+    uint32_t buffer_binding[NVMTL_AIR_GATEWAY_MAX_BUFFERS];
+    uint32_t buffer_access[NVMTL_AIR_GATEWAY_MAX_BUFFERS];
+    uint32_t buffer_type_size[NVMTL_AIR_GATEWAY_MAX_BUFFERS];
+    uint32_t buffer_type_align[NVMTL_AIR_GATEWAY_MAX_BUFFERS];
+    uint32_t buffer_flags[NVMTL_AIR_GATEWAY_MAX_BUFFERS];
+    uint32_t scalar_param_index[NVMTL_AIR_GATEWAY_MAX_SCALARS];
+    uint32_t scalar_binding[NVMTL_AIR_GATEWAY_MAX_SCALARS];
+    uint32_t scalar_bytes[NVMTL_AIR_GATEWAY_MAX_SCALARS];
+} nvmtl_air_gateway_compute_t;
 
 typedef enum {
     NVMTL_AIR_GATEWAY_OK                   =  0,
@@ -162,7 +209,8 @@ typedef enum {
     NVMTL_AIR_GATEWAY_GUARD_TYPE,
     NVMTL_AIR_GATEWAY_GUARD_FUNCTION,
     NVMTL_AIR_GATEWAY_GUARD_METADATA,
-    NVMTL_AIR_GATEWAY_GUARD_STRING
+    NVMTL_AIR_GATEWAY_GUARD_STRING,
+    NVMTL_AIR_GATEWAY_GUARD_INSTRUCTION
 } nvmtl_air_gateway_guard_reason_t;
 
 typedef enum {
@@ -203,6 +251,7 @@ typedef struct {
     uint8_t  source_sha256[32];
     uint8_t  text_sha256[32];
     char     entry_name[NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME + 1u];
+    nvmtl_air_gateway_compute_t compute; /* guarded compute summary (0 for graphics) */
 } nvmtl_air_gateway_result_t;
 
 /* Optional structured diagnostics; zeroed on entry and filled on every call. */

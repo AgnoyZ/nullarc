@@ -17,15 +17,17 @@
 
 #include "nvmtl_air_loader_strict.h"
 #include "nvmtl_air_nir_loader.h"
+#include "nvmtl_air_nvsc.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define NVMTL_AIR_STRICT_COMPILE_MAGIC   "NVSC"
-#define NVMTL_AIR_STRICT_COMPILE_VERSION 1u
-#define NVMTL_AIR_STRICT_NATIVE_COMPUTE  1u
-#define NVMTL_AIR_STRICT_NATIVE_GRAPHICS 2u
+#define NVMTL_AIR_STRICT_COMPILE_MAGIC   NVMTL_AIR_NVSC_MAGIC
+#define NVMTL_AIR_STRICT_COMPILE_VERSION NVMTL_AIR_NVSC_VERSION
+#define NVMTL_AIR_STRICT_COMPILE_HEADER_BYTES NVMTL_AIR_NVSC_HEADER_BYTES
+#define NVMTL_AIR_STRICT_NATIVE_COMPUTE  NVMTL_AIR_NVSC_NATIVE_COMPUTE
+#define NVMTL_AIR_STRICT_NATIVE_GRAPHICS NVMTL_AIR_NVSC_NATIVE_GRAPHICS
 
 typedef struct {
     int32_t                   status;        /* 0 or negative gateway/native status */
@@ -49,10 +51,11 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
                                       nvmtl_air_strict_compile_result_t *result);
 
 /*
- * Serialize the successful native compile result into a small versioned
- * non-SPIR-V blob (NVSC header + entry + gateway text + native ISA) for the
- * Objective-C library/function wrapper. Returns 0 on success and hands the
- * caller a malloc'd buffer.
+ * Serialize the successful native compile result into the versioned NVSC v2
+ * non-SPIR-V blob (640-byte fixed header with layout + guarded compute summary
+ * + entry + gateway text + native ISA) for the Objective-C library/function
+ * wrapper and strict compute pipeline/capture consumer. Returns 0 on success
+ * and hands the caller a malloc'd buffer.
  */
 int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *result,
                                        uint8_t **out_bytes, size_t *out_len);

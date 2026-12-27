@@ -1360,10 +1360,10 @@ static void expect_strict_text(const nvmtl_air_strict_result_t *res, const char 
 static void test_gate_and_abi(void)
 {
     CHECK_EQ(nullarc_air_gateway_abi_version(), NVMTL_AIR_GATEWAY_ABI_VERSION);
-    CHECK_EQ(NVMTL_AIR_GATEWAY_ABI_VERSION, 2u);
-    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_REVISION, 3u);
-    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V2, 0x00010003u);
-    CHECK_STR(NVMTL_AIR_GATEWAY_CACHE_NAMESPACE, "air-cache-gateway-v2");
+    CHECK_EQ(NVMTL_AIR_GATEWAY_ABI_VERSION, 3u);
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_REVISION, 4u);
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V3, 0x00010004u);
+    CHECK_STR(NVMTL_AIR_GATEWAY_CACHE_NAMESPACE, "air-cache-gateway-v3");
     CHECK_EQ(nvmtl_air_strict_gate_selected("1"), 1);
     CHECK_EQ(nvmtl_air_strict_gate_selected(NULL), 0);
     CHECK_EQ(nvmtl_air_strict_gate_selected(""), 0);
@@ -2225,10 +2225,10 @@ static void test_strict_compile(const char *root, const char *dylib_path)
         }
         uint8_t *blob = NULL; size_t blob_len = 0u;
         CHECK_EQ(nvmtl_air_strict_compile_serialize(&cr, &blob, &blob_len), 0);
-        CHECK(blob != NULL && blob_len > 64u);
-        if (blob && blob_len >= 64u) {
+        CHECK(blob != NULL && blob_len > NVMTL_AIR_STRICT_COMPILE_HEADER_BYTES);
+        if (blob && blob_len >= NVMTL_AIR_STRICT_COMPILE_HEADER_BYTES) {
             CHECK_EQ(memcmp(blob, "NVSC", 4), 0);
-            CHECK_EQ(blob[4], 1u);
+            CHECK_EQ(blob[4], NVMTL_AIR_STRICT_COMPILE_VERSION);
             CHECK_EQ(nvmtl_cache_get32(blob + 8u), cases[i].stage);
             CHECK_EQ(nvmtl_cache_get32(blob + 12u), (uint32_t)cases[i].kind);
             size_t isa_len = (cases[i].kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE)
@@ -2236,8 +2236,8 @@ static void test_strict_compile(const char *root, const char *dylib_path)
             CHECK_EQ(nvmtl_cache_get64(blob + 24u), (uint64_t)isa_len);
             const uint8_t *isa = (cases[i].kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE)
                                      ? cr.compute.isa : cr.graphics.isa;
-            CHECK(isa != NULL && blob_len > 64u + isa_len);
-            if (isa && blob_len >= 64u + isa_len)
+            CHECK(isa != NULL && blob_len > NVMTL_AIR_STRICT_COMPILE_HEADER_BYTES + isa_len);
+            if (isa && blob_len >= NVMTL_AIR_STRICT_COMPILE_HEADER_BYTES + isa_len)
                 CHECK(memcmp(blob + blob_len - isa_len, isa, isa_len) == 0);
         }
         free(blob);

@@ -1218,7 +1218,7 @@ static void test_supported_and_guard(const char *root)
     CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_SKIPPED);
     CHECK_EQ(g_decode_calls, 1);
     CHECK_EQ(g_text_calls, 1);
-    CHECK_EQ(diag.decoder_id, NVMTL_AIR_GATEWAY_DECODER_ID_V2);
+    CHECK_EQ(diag.decoder_id, NVMTL_AIR_GATEWAY_DECODER_ID_V3);
     CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_OK);
     nullarc_air_gateway_free(&res);
     CHECK(res.text == NULL);
@@ -1479,8 +1479,8 @@ static void test_cache_cold_warm(const char *root)
                                     NVMTL_AIR_GATEWAY_RECORD_KIND, &pl, &plen), NVMTL_CACHE_OK);
         CHECK(pl != NULL && plen > NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES);
         if (pl && plen >= NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES) {
-            CHECK_EQ(nvmtl_cache_get32(pl + 12u), NVMTL_AIR_GATEWAY_DECODER_ID_V2);
-            CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010003u);
+            CHECK_EQ(nvmtl_cache_get32(pl + 12u), NVMTL_AIR_GATEWAY_DECODER_ID_V3);
+            CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010004u);
         }
         CHECK_EQ(nvmtl_cache_decode(fbuf, flen, NVMTL_AIR_GATEWAY_MAX_PAYLOAD_BYTES,
                                     NVMTL_CACHE_KIND_AIR_TEXT, &pl, &plen), NVMTL_CACHE_ERR_KIND);
@@ -1519,7 +1519,7 @@ static void mutate_payload(uint8_t *pl, size_t plen, int mut)
 {
     switch (mut) {
     case MUT_MAGIC: pl[0] ^= 1u; break;
-    case MUT_VERSION: nvmtl_cache_put32(pl + 4u, 3u); break;
+    case MUT_VERSION: nvmtl_cache_put32(pl + 4u, 2u); break;
     case MUT_ABI: nvmtl_cache_put32(pl + 8u, 1u); break;
     case MUT_DECODER: pl[12] ^= 1u; break;
     case MUT_DECODER_OLD: nvmtl_cache_put32(pl + 12u, 0x00010002u); break;
@@ -1591,7 +1591,8 @@ static void test_decoder_revision_isolation(const char *root)
     case_dir(root, "rev1", cdir, sizeof cdir);
     fixture_t fx; make_compute_scalar(&fx, "gw_scalar");
     nvmtl_air_gateway_result_t res; nvmtl_air_gateway_diag_t diag;
-    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_REVISION, 3u);
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_REVISION, 4u);
+    CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V3, 0x00010004u);
     CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V2, 0x00010003u);
     CHECK_EQ(NVMTL_AIR_GATEWAY_DECODER_ID_V1, 0x00010002u);
 
@@ -1599,14 +1600,14 @@ static void test_decoder_revision_isolation(const char *root)
      * the v2 gateway must never read/return it and must leave it untouched. */
     CHECK_EQ(gw_call(&fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", cdir, 0u, &res, &diag),
              NVMTL_AIR_GATEWAY_OK);
-    CHECK_EQ(diag.decoder_id, 0x00010003u);
+    CHECK_EQ(diag.decoder_id, 0x00010004u);
     nullarc_air_gateway_free(&res);
     CHECK(path_for(cdir, &fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE, "gw_scalar", 0u,
                    newpath, sizeof newpath));
     uint8_t *pl = NULL; size_t plen = 0;
     CHECK(load_payload(newpath, &pl, &plen));
     if (pl) {
-        CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010003u);
+        CHECK_EQ(nvmtl_cache_get32(pl + 12u), 0x00010004u);
         nvmtl_cache_put32(pl + 12u, 0x00010002u);
         CHECK(legacy_gateway_path_for(cdir, &fx, NVMTL_AIR_GATEWAY_STAGE_COMPUTE,
                                       "gw_scalar", 0u, 0x00010002u,
@@ -1627,7 +1628,7 @@ static void test_decoder_revision_isolation(const char *root)
         CHECK_EQ(res.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
         CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
         CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
-        CHECK_EQ(diag.decoder_id, 0x00010003u);
+        CHECK_EQ(diag.decoder_id, 0x00010004u);
         CHECK_EQ(g_decode_calls, 1);
         nullarc_air_gateway_free(&res);
         CHECK(file_exists(newpath));
@@ -1644,7 +1645,7 @@ static void test_decoder_revision_isolation(const char *root)
                  NVMTL_AIR_GATEWAY_OK);
         expect_text(&res, expected_scalar_text);
         CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT);
-        CHECK_EQ(diag.decoder_id, 0x00010003u);
+        CHECK_EQ(diag.decoder_id, 0x00010004u);
         CHECK_EQ(g_decode_calls, 0);
         nullarc_air_gateway_free(&res);
         check_cache_clean(cdir, 1);
@@ -2085,7 +2086,7 @@ static void test_auto_mode(const char *root)
     CHECK_EQ(diag.cache_lookup, NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
     CHECK_EQ(diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_STORED);
     CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_OK);
-    CHECK_EQ(diag.decoder_id, NVMTL_AIR_GATEWAY_DECODER_ID_V2);
+    CHECK_EQ(diag.decoder_id, NVMTL_AIR_GATEWAY_DECODER_ID_V3);
     CHECK_EQ(g_decode_calls, 1);
     CHECK_EQ(g_text_calls, 1);
     CHECK(auto_path_for(cdir, &a, 0u, path, sizeof path));

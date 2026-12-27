@@ -15,7 +15,7 @@
 #include <string.h>
 
 #define NV_ISAC_SC_ENDPGM 0xBFB00000u
-#define NV_ISAC_SC_HEADER_BYTES 64u
+#define NV_ISAC_SC_HEADER_BYTES NVMTL_AIR_NVSC_HEADER_BYTES
 
 static void sc_put32(uint8_t *p, uint32_t v)
 {
@@ -48,6 +48,114 @@ static int sc_compute_isa_ok(const nvmtl_air_nir_compiled *c)
 {
     return c && c->wave_size == 32u && c->layout_valid == 1u &&
            sc_isa_ok(c->isa, c->isa_bytes);
+}
+
+static int sc_fail_native(nvmtl_air_strict_compile_result_t *result,
+                          int status, const char *message)
+{
+    snprintf(result->native_error, sizeof result->native_error, "%s", message);
+    result->native_status = status;
+    nvmtl_air_nir_compiled_free(&result->compute);
+    result->status = status;
+    return status;
+}
+
+/* Cross-check the gateway's guarded compute summary against the real native
+ * compiled ABI layout before any NVSC blob is emitted. A disagreement fails
+ * closed so the capture path can never validate against stale metadata. */
+static int sc_validate_compute_layout(const nvmtl_air_gateway_compute_t *sum,
+                                      const nvmtl_air_nir_compiled *c,
+                                      char *err, size_t err_len)
+{
+    if (!sum || sum->present != 1u) {
+        snprintf(err, err_len, "strict compute result has no guarded compute summary");
+        return 0;
+    }
+    if (!c || c->layout_valid != 1u || c->wave_size != 32u ||
+        c->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || c->has_textures != 0u ||
+        c->has_argbuf != 0u || c->has_tex3d_or_cube != 0u ||
+        c->lds_bytes != 0u || c->scratch_bytes_per_wave != 0u) {
+        snprintf(err, err_len,
+                 "strict compute requires a direct-ABI, texture-free, LDS-free, scratch-free native layout");
+        return 0;
+    }
+    if (sum->n_buffers != c->n_buffers || sum->n_scalars != c->n_scalars ||
+        c->n_arg_slots != c->n_buffers + c->n_scalars ||
+        c->n_buffers > NVMTL_AIR_GATEWAY_MAX_BUFFERS ||
+        c->n_scalars > NVMTL_AIR_GATEWAY_MAX_SCALARS ||
+        c->n_arg_slots > NVMTL_AIR_NVSC_MAX_SLOTS) {
+        snprintf(err, err_len,
+                 "strict compute guarded summary disagrees with compiled buffer/scalar counts");
+        return 0;
+    }
+    if (c->user_sgpr_count == 0u ||
+        c->user_sgpr_count != c->n_buffers * 2u + c->n_scalars) {
+        snprintf(err, err_len, "strict compute direct USER_DATA layout disagrees with compiled counts");
+        return 0;
+    }
+    for (uint32_t i = 0; i < sum->n_buffers; i++) {
+        if (sum->buffer_binding[i] != c->buffer_binding[i] ||
+            sum->buffer_type_size[i] != c->buffer_type_size[i] ||
+            sum->buffer_type_align[i] != c->buffer_type_align[i] ||
+            sum->buffer_type_size[i] != 4u || sum->buffer_type_align[i] != 4u) {
+            snprintf(err, err_len,
+                     "strict compute guarded buffer %u metadata disagrees with compiled binding map", i);
+            return 0;
+        }
+    }
+    for (uint32_t i = 0; i < sum->n_scalars; i++) {
+        if (sum->scalar_binding[i] != c->scalar_binding[i] ||
+            sum->scalar_bytes[i] != c->scalar_bytes[i] ||
+            sum->scalar_bytes[i] != 4u) {
+            snprintf(err, err_len,
+                     "strict compute guarded scalar %u metadata disagrees with compiled binding map", i);
+            return 0;
+        }
+    }
+    uint32_t seen_b = 0u, seen_s = 0u, used_words = 0u;
+    for (uint32_t k = 0; k < c->n_arg_slots; k++) {
+        const nullarc_air_nir_arg_slot *s = &c->arg_slots[k];
+        const uint32_t want = s->kind == NULLARC_AIR_NIR_SLOT_BUFFER ? 2u : 1u;
+        if (s->kind == NULLARC_AIR_NIR_SLOT_BUFFER) {
+            if (s->index >= c->n_buffers || (seen_b & (1u << s->index))) {
+                snprintf(err, err_len, "strict compute compiled buffer slot map is invalid");
+                return 0;
+            }
+            seen_b |= 1u << s->index;
+        } else if (s->kind == NULLARC_AIR_NIR_SLOT_SCALAR) {
+            if (s->index >= c->n_scalars || (seen_s & (1u << s->index))) {
+                snprintf(err, err_len, "strict compute compiled scalar slot map is invalid");
+                return 0;
+            }
+            seen_s |= 1u << s->index;
+        } else {
+            snprintf(err, err_len, "strict compute compiled slot kind is unsupported");
+            return 0;
+        }
+        if (s->size != want || s->offset + s->size > c->user_sgpr_count ||
+            (used_words & (((1u << s->size) - 1u) << s->offset))) {
+            snprintf(err, err_len, "strict compute compiled USER_DATA slots are invalid or overlap");
+            return 0;
+        }
+        used_words |= ((1u << s->size) - 1u) << s->offset;
+    }
+    const uint32_t all_b = c->n_buffers ? ((1u << c->n_buffers) - 1u) : 0u;
+    const uint32_t all_s = c->n_scalars ? ((1u << c->n_scalars) - 1u) : 0u;
+    if (seen_b != all_b || seen_s != all_s ||
+        used_words != ((1u << c->user_sgpr_count) - 1u)) {
+        snprintf(err, err_len, "strict compute compiled USER_DATA layout has holes or missing arguments");
+        return 0;
+    }
+    if (sum->mode == NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS) {
+        if (sum->n_scalars != 0u || sum->has_thread_position > 1u) {
+            snprintf(err, err_len, "strict compute BUFFER_OPS summary is inconsistent");
+            return 0;
+        }
+    } else if (sum->has_thread_position != 0u) {
+        snprintf(err, err_len, "strict compute classic summary unexpectedly declares thread_position_in_grid");
+        return 0;
+    }
+    return 1;
 }
 
 int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
@@ -93,14 +201,22 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
         result->native_status = nrc;
         if (nrc != NVMTL_AIR_NIR_OK || !sc_compute_isa_ok(&result->compute)) {
             if (nrc == NVMTL_AIR_NIR_OK) {
-                result->native_error[0] = 0;
-                snprintf(result->native_error, sizeof result->native_error,
-                         "native compute result failed ISA/layout sanity gate");
-                result->native_status = NVMTL_AIR_NIR_ERR_COMPILE;
+                result->status = sc_fail_native(result, NVMTL_AIR_NIR_ERR_COMPILE,
+                    "native compute result failed ISA/layout sanity gate");
+                return result->status;
             }
             nvmtl_air_nir_compiled_free(&result->compute);
             result->status = result->native_status != 0 ? result->native_status
                                                         : NVMTL_AIR_NIR_ERR_COMPILE;
+            return result->status;
+        }
+        char layout_err[NULLARC_AIR_NIR_DIAG_MAX];
+        layout_err[0] = 0;
+        if (!sc_validate_compute_layout(&result->text.gw.compute, &result->compute,
+                                        layout_err, sizeof layout_err)) {
+            (void)sc_fail_native(result, NVMTL_AIR_NIR_ERR_LAYOUT,
+                                 layout_err[0] ? layout_err
+                                               : "strict compute layout disagrees with guarded summary");
             return result->status;
         }
         result->status = NVMTL_AIR_GATEWAY_OK;
@@ -143,6 +259,12 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
     return result->status;
 }
 
+static void sc_put_arr32(uint8_t *base, size_t offset, const uint32_t *vals,
+                         uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) sc_put32(base + offset + i * 4u, vals[i]);
+}
+
 int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *result,
                                        uint8_t **out_bytes, size_t *out_len)
 {
@@ -156,7 +278,17 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
     size_t isa_len = 0u;
     uint32_t rsrc1 = 0u, rsrc2 = 0u, rsrc3 = 0u, rsrc4 = 0u, instructions = 0u;
     uint32_t arg_abi = 0u, user_sgprs = 0u, outputs = 0u;
+    uint32_t wave_size = 0u, exec_size = 0u, vgprs = 0u, sgprs = 0u;
+    uint32_t lds_bytes = 0u, scratch = 0u, arg_buffer_bytes = 0u;
+    uint32_t n_buffers = 0u, n_scalars = 0u, n_arg_slots = 0u, layout_valid = 0u;
+    uint32_t tg[3] = { 0u, 0u, 0u };
     if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE) {
+        const nvmtl_air_gateway_compute_t *sum = &result->text.gw.compute;
+        if (sum->present != 1u ||
+            result->compute.n_buffers > NVMTL_AIR_NVSC_MAX_BUFFERS ||
+            result->compute.n_scalars > NVMTL_AIR_NVSC_MAX_SCALARS ||
+            result->compute.n_arg_slots > NVMTL_AIR_NVSC_MAX_SLOTS)
+            return -1;
         isa = result->compute.isa;
         isa_len = result->compute.isa_bytes;
         rsrc1 = result->compute.rsrc1;
@@ -167,6 +299,20 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
         arg_abi = result->compute.arg_abi;
         user_sgprs = result->compute.user_sgpr_count;
         outputs = 0u;
+        wave_size = result->compute.wave_size;
+        exec_size = result->compute.exec_size;
+        vgprs = result->compute.vgprs;
+        sgprs = result->compute.sgprs;
+        lds_bytes = result->compute.lds_bytes;
+        scratch = result->compute.scratch_bytes_per_wave;
+        arg_buffer_bytes = result->compute.arg_buffer_bytes;
+        n_buffers = result->compute.n_buffers;
+        n_scalars = result->compute.n_scalars;
+        n_arg_slots = result->compute.n_arg_slots;
+        layout_valid = result->compute.layout_valid;
+        tg[0] = result->compute.tg[0];
+        tg[1] = result->compute.tg[1];
+        tg[2] = result->compute.tg[2];
     } else if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS) {
         isa = result->graphics.isa;
         isa_len = result->graphics.isa_bytes;
@@ -178,6 +324,17 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
         arg_abi = result->graphics.arg_abi;
         user_sgprs = result->graphics.user_sgprs;
         outputs = result->graphics.num_outputs;
+        wave_size = result->graphics.wave_size;
+        exec_size = result->graphics.exec_size;
+        vgprs = result->graphics.vgprs;
+        sgprs = result->graphics.sgprs;
+        lds_bytes = 0u;
+        scratch = 0u;
+        arg_buffer_bytes = 0u;
+        n_buffers = result->graphics.n_buffers;
+        n_scalars = result->graphics.n_scalars;
+        n_arg_slots = result->graphics.n_arg_slots;
+        layout_valid = 0u;
     } else {
         return -1;
     }
@@ -195,20 +352,71 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
     uint8_t *buf = (uint8_t *)malloc(total);
     if (!buf) return -1;
     memset(buf, 0, NV_ISAC_SC_HEADER_BYTES);
-    memcpy(buf, NVMTL_AIR_STRICT_COMPILE_MAGIC, 4u);
-    sc_put32(buf + 4u, NVMTL_AIR_STRICT_COMPILE_VERSION);
-    sc_put32(buf + 8u, result->text.stage);
-    sc_put32(buf + 12u, result->native_kind);
-    sc_put32(buf + 16u, (uint32_t)result->native_status);
-    sc_put32(buf + 20u, (uint32_t)entry_len);
-    sc_put64(buf + 24u, (uint64_t)isa_len);
-    sc_put64(buf + 32u, (uint64_t)text_len);
-    sc_put32(buf + 40u, rsrc1);
-    sc_put32(buf + 44u, rsrc2);
-    sc_put32(buf + 48u, rsrc3);
-    sc_put32(buf + 52u, rsrc4);
-    sc_put32(buf + 56u, instructions);
-    sc_put32(buf + 60u, arg_abi);
+    memcpy(buf + NVMTL_AIR_NVSC_OFF_MAGIC, NVMTL_AIR_NVSC_MAGIC, 4u);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_VERSION, NVMTL_AIR_NVSC_VERSION);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_STAGE, result->text.stage);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_NATIVE_KIND, result->native_kind);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_NATIVE_STATUS, (uint32_t)result->native_status);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_ENTRY_LEN, (uint32_t)entry_len);
+    sc_put64(buf + NVMTL_AIR_NVSC_OFF_ISA_LEN, (uint64_t)isa_len);
+    sc_put64(buf + NVMTL_AIR_NVSC_OFF_TEXT_LEN, (uint64_t)text_len);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_RSRC1, rsrc1);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_RSRC2, rsrc2);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_RSRC3, rsrc3);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_RSRC4, rsrc4);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_INSTRUCTIONS, instructions);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_ARG_ABI, arg_abi);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_WAVE_SIZE, wave_size);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_EXEC_SIZE, exec_size);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_VGPRS, vgprs);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_SGPRS, sgprs);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_LDS_BYTES, lds_bytes);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_SCRATCH_PER_WAVE, scratch);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_USER_SGPR_COUNT, user_sgprs);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_ARG_BUFFER_BYTES, arg_buffer_bytes);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_N_BUFFERS, n_buffers);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_N_SCALARS, n_scalars);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_N_ARG_SLOTS, n_arg_slots);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_LAYOUT_VALID, layout_valid);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_FEATURE_FLAGS, 0u);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_RESERVED0, 0u);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_TG0, tg[0]);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_TG1, tg[1]);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_TG2, tg[2]);
+    if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE) {
+        const nvmtl_air_gateway_compute_t *sum = &result->text.gw.compute;
+        sc_put32(buf + NVMTL_AIR_NVSC_OFF_PARAM_COUNT, sum->param_count);
+        sc_put32(buf + NVMTL_AIR_NVSC_OFF_HAS_THREAD_POS, sum->has_thread_position);
+        sc_put32(buf + NVMTL_AIR_NVSC_OFF_THREAD_POS_PARAM, sum->thread_position_param_index);
+        sc_put32(buf + NVMTL_AIR_NVSC_OFF_COMPUTE_MODE, sum->mode);
+        sc_put32(buf + NVMTL_AIR_NVSC_OFF_SUMMARY_PRESENT, 1u);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_BUFFER_PARAM, sum->buffer_param_index,
+                     NVMTL_AIR_NVSC_MAX_BUFFERS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_BUFFER_BINDING, sum->buffer_binding,
+                     NVMTL_AIR_NVSC_MAX_BUFFERS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_BUFFER_ACCESS, sum->buffer_access,
+                     NVMTL_AIR_NVSC_MAX_BUFFERS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_SIZE, sum->buffer_type_size,
+                     NVMTL_AIR_NVSC_MAX_BUFFERS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_ALIGN, sum->buffer_type_align,
+                     NVMTL_AIR_NVSC_MAX_BUFFERS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_BUFFER_FLAGS, sum->buffer_flags,
+                     NVMTL_AIR_NVSC_MAX_BUFFERS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_SCALAR_PARAM, sum->scalar_param_index,
+                     NVMTL_AIR_NVSC_MAX_SCALARS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_SCALAR_BINDING, sum->scalar_binding,
+                     NVMTL_AIR_NVSC_MAX_SCALARS);
+        sc_put_arr32(buf, NVMTL_AIR_NVSC_OFF_SCALAR_BYTES, sum->scalar_bytes,
+                     NVMTL_AIR_NVSC_MAX_SCALARS);
+        for (uint32_t k = 0; k < n_arg_slots && k < NVMTL_AIR_NVSC_MAX_SLOTS; k++) {
+            const size_t off = NVMTL_AIR_NVSC_OFF_ARG_SLOTS +
+                               (size_t)k * NVMTL_AIR_NVSC_ARG_SLOT_BYTES;
+            sc_put32(buf + off + 0u, result->compute.arg_slots[k].kind);
+            sc_put32(buf + off + 4u, result->compute.arg_slots[k].index);
+            sc_put32(buf + off + 8u, result->compute.arg_slots[k].offset);
+            sc_put32(buf + off + 12u, result->compute.arg_slots[k].size);
+        }
+    }
     size_t off = NV_ISAC_SC_HEADER_BYTES;
     memcpy(buf + off, result->text.entry_name, entry_len);
     off += entry_len;
