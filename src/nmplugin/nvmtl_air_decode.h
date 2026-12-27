@@ -170,6 +170,13 @@ const char *nvmtl_air_decode_status_str(int status);
  *     METADATA_NAME/METADATA_NAMED_NODE for one AIR entry named metadata
  *     (!air.kernel, !air.vertex or !air.fragment) naming the function;
  *   - top-level STRTAB_BLOCK [STRTAB_BLOB] for the version-2 function name;
+ *   - optional top-level IDENTIFICATION_BLOCK (id 13): at most one, before the
+ *     module, with one STRING record (bounded ASCII producer chars) and one
+ *     EPOCH [0] record; parsed and validated but not emitted into IR text;
+ *   - optional top-level SYMTAB_BLOCK (id 25): one bounded SYMTAB_BLOB record,
+ *     structurally validated only (its symbol layout is not interpreted);
+ *   - optional MODULE-level SYNC_SCOPE_NAMES_BLOCK (id 26): unique, non-empty,
+ *     ordered SYNC_SCOPE_NAME ASCII strings (empty system-scope name allowed);
  *   - MODULE_CODE_TRIPLE / DATALAYOUT strings.
  *
  * Unsupported semantic constructs fail closed with
