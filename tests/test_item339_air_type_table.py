@@ -232,8 +232,14 @@ def main() -> int:
     }:
         fail("summary before first-error distribution mismatch")
     if after.get("success") != 0 or after.get("failure") != 187 or \
-       after.get("failure_reasons") != {"decode_unsupported_block:block=10": 187}:
+       after.get("failure_reasons") != {
+           "decode_unsupported_semantic:block=17:record=6": 81,
+           "decode_unsupported_semantic:block=17:record=10": 72,
+           "decode_unsupported_semantic:block=17:record=16": 34,
+       }:
         fail("summary after first-error distribution mismatch")
+    if after.get("failure_reasons") == {"decode_unsupported_block:block=10": 187}:
+        fail("summary old block=10 distribution must be rejected")
     for stage in ("nir", "aco_isa"):
         for when in ("before", "after"):
             x = st[when][stage]
