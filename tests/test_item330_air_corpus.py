@@ -955,11 +955,11 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
     if report["stages"]["air_decode"]["attempted"] > 0:
         eq(report["stages"]["air_decode"]["success"] + report["stages"]["air_decode"]["failure"],
            report["stages"]["air_decode"]["attempted"], "real decode outcomes sum")
-    # Measured Apple AIR baseline after Item 339 type-table support: every
-    # attempted real entry fails closed at the later module container block 10;
-    # blocks 13 and 17 are no longer the first error and no entry is reported as
-    # a decode success. The old block-17 distribution remains an explicit
-    # rejected negative expectation.
+    # Measured Apple AIR baseline after PR #301 PARAMATTR support: every
+    # attempted real entry fails closed at the deferred TYPE_BLOCK semantic
+    # consumer (block 17 records 6/10/16); block 13 and block 10 are no longer
+    # the first error and no entry is reported as a decode success. The old
+    # block-10 and pre-Item-339 block-17 distributions remain rejected negatives.
     air = report["stages"]["air_decode"]
     reasons = air["failure_reasons"]
     if air["attempted"] > 0:
@@ -967,12 +967,15 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
         eq(air["failure"], air["attempted"], "real decode failures equal attempts")
         check(not any("block=13" in r for r in reasons),
               "real decode block 13 is no longer the first error")
-        check(not any("block=17" in r for r in reasons),
-              "real decode block 17 is no longer the first error")
+        check(not any("block=10" in r for r in reasons),
+              "real decode block 10 is no longer the first error")
+        check(reasons != {"decode_unsupported_block:block=10": air["attempted"]},
+              "real decode old block 10 distribution rejected")
         check(reasons != {"decode_semantic_limit:block=17:record=1": air["attempted"]},
               "real decode old block 17 distribution rejected")
-        eq(reasons, {"decode_unsupported_block:block=10": air["attempted"]},
-           "real decode measured block 10 first-error distribution")
+        eq(reasons, {"decode_unsupported_semantic:block=17:record=6": 1,
+                     "decode_unsupported_semantic:block=17:record=10": 1},
+           "real decode measured block 17 deferred-type first-error distribution")
     # Full 19-file/187-entry baseline recorded by Item 336 for the same manifest:
     # AIR decode 0/187 success with the measured block-17 first-error distribution;
     # NIR and real ACO ISA remain not attempted with null rates.
@@ -993,22 +996,27 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
         eq(after[stage]["attempted"], 0, f"full corpus {stage} attempted 0")
         eq(after[stage]["success"], 0, f"full corpus {stage} success 0")
         check(after[stage]["success_rate"] is None, f"full corpus {stage} null success_rate")
-    # Item 339 measured transition on the same 187 SHA sample: old block-17
-    # distribution is rejected as current, new block-10 distribution is strict,
-    # AIR remains 0/187 and NIR/ACO remain not_attempted/null.
+    # Item 339 + PR #301 measured transition on the same 187 SHA sample: old
+    # block-10 and pre-Item-339 block-17 distributions are rejected as current,
+    # the measured block-17 deferred-type distribution is strict, AIR remains
+    # 0/187 and NIR/ACO remain not_attempted/null.
     current = json.loads((ROOT / "docs" / "item339-air-type-table-summary.json").read_text(encoding="utf-8"))
     cur_after = current["stage_comparison"]["after"]
     eq(cur_after["air_decode"]["attempted"], 187, "item339 full corpus AIR attempted 187")
     eq(cur_after["air_decode"]["success"], 0, "item339 full corpus AIR success 0/187")
     eq(cur_after["air_decode"]["failure"], 187, "item339 full corpus AIR failure 187/187")
     eq(cur_after["air_decode"]["failure_reasons"],
-       {"decode_unsupported_block:block=10": 187},
-       "item339 full corpus measured block 10 first-error distribution")
+       {"decode_unsupported_semantic:block=17:record=6": 81,
+        "decode_unsupported_semantic:block=17:record=10": 72,
+        "decode_unsupported_semantic:block=17:record=16": 34},
+       "item339 full corpus measured block 17 deferred-type first-error distribution")
+    check(cur_after["air_decode"]["failure_reasons"] != {"decode_unsupported_block:block=10": 187},
+          "item339 old block 10 distribution rejected")
     check(cur_after["air_decode"]["failure_reasons"] != {
         "decode_semantic_limit:block=17:record=1": 181,
         "decode_unsupported_semantic:block=17:record=18": 3,
         "decode_unsupported_semantic:block=17:record=8": 3,
-    }, "item339 old block 17 distribution rejected")
+    }, "item339 old pre-339 block 17 distribution rejected")
     for stage in ("nir", "aco_isa"):
         st = cur_after[stage]
         eq(st["status"], "not_attempted", f"item339 full corpus {stage} not attempted")

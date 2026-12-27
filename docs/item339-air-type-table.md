@@ -48,16 +48,20 @@ SHA-256 values (sorted-list digest
 | --- | --- | --- |
 | MTLB (denominator 3,523) | 3,523 attempted / 3,523 success / 0 failure | identical |
 | AIR decode | 187 attempted / 0 success / 187 failure | 187 attempted / 0 success / 187 failure |
-| AIR first errors | `decode_semantic_limit:block=17:record=1` 181; `decode_unsupported_semantic:block=17:record=18` 3; `decode_unsupported_semantic:block=17:record=8` 3 | `decode_unsupported_block:block=10` 187 |
+| AIR first errors | `decode_semantic_limit:block=17:record=1` 181; `decode_unsupported_semantic:block=17:record=18` 3; `decode_unsupported_semantic:block=17:record=8` 3 | `decode_unsupported_semantic:block=17:record=6` 81; `decode_unsupported_semantic:block=17:record=10` 72; `decode_unsupported_semantic:block=17:record=16` 34 |
 | AIR unattempted (3,336) | unsupported function type 2,874; not sampled 456; name over 63-byte limit 6 | identical |
 | NIR | `not_attempted`, attempted 0, success 0, `success_rate: null` | identical |
 | Real ACO ISA | `not_attempted`, attempted 0, success 0, `success_rate: null` | identical |
 
 `bytes_read_from_inputs` is 932,936,256 in both runs; timeouts and abnormal
-exits are 0; forbidden calls and bad dlopen counters are 0. Crossing TYPE_BLOCK
-17 is **not** counted as AIR decode success: all 187 entries now stop at the
-next unsupported module container block (`10`), and NIR/ACO remain explicitly
-`not_attempted` with null success rate.
+exits are 0; forbidden calls and bad dlopen counters are 0. With PR #301
+PARAMATTR block 9/10 support merged onto main, block 10 is no longer the first
+error; all 187 entries stop at the deferred TYPE_BLOCK semantic consumer
+(`block=17:record=6` OPAQUE 81, `record=10` HALF 72, `record=16` METADATA 34).
+Crossing block 17 is **not** counted as AIR decode success, and NIR/ACO remain
+explicitly `not_attempted` with null success rate. The old `decode_unsupported_block:block=10`
+187 distribution is retained only as a rejected negative expectation in the
+item330/item339 tests.
 
 Measured real type-table scale across the 187 entries: `NUM_ENTRY` 10..286
 (actual non-`STRUCT_NAME` type count matches `NUM_ENTRY` in all 187), 3,703
@@ -130,9 +134,11 @@ external build):
 - item316: 667 checks OK before/after; item317: 1,206 checks OK with real
   Mesa frontend before/after; item318: 1,409 checks OK with real Mesa frontend
   before/after.
-- item319: Python audit reports the same 24 pre-existing mainline violations
-  before and after; its hermetic C harness reports 301 checks / 1 pre-existing
-  mainline failure (`unknown flag bit 3`) identically before and after.
+- item319: main now includes PR #299 interface-contract validation; its
+  interface self-tests pass (6 checks), hermetic harness passes 302 checks / 0
+  failures, and Mesa release/debug frontend runs pass 519 checks / 0 failures
+  each with identical evidence. The older pre-#299 24 audit violations / 301
+  checks / 1 `unknown flag bit 3` failure remain the historical baseline.
 - item327 combination (#294): render capture 992 checks OK hermetically and
   real Mesa release/debug parity evidence OK; ObjC integration OK; combined
   tree uses the item327 guarded 2-field struct wire shape only under its exact

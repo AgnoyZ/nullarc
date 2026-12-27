@@ -209,7 +209,9 @@
         "unattempted": 3336,
         "success_rate": 0.0,
         "failure_reasons": {
-          "decode_unsupported_block:block=10": 187
+          "decode_unsupported_semantic:block=17:record=6": 81,
+          "decode_unsupported_semantic:block=17:record=10": 72,
+          "decode_unsupported_semantic:block=17:record=16": 34
         },
         "unattempted_reasons": {
           "unsupported_function_type": 2874,
@@ -249,7 +251,7 @@
       },
       "bytes_read_from_inputs": 932936256
     },
-    "note": "Crossing block 17 is not counted as AIR decode success; all 187 remain explicit failures at the next module container block 10. NIR/ACO stay not_attempted with null success rate."
+    "note": "Crossing block 17 is not counted as AIR decode success; all 187 remain explicit failures at the deferred TYPE_BLOCK semantic consumer (block-17 records 6/10/16: OPAQUE 81, HALF 72, METADATA 34) after PR #301 block-9/10 support. The old block-10 187 distribution is retained only as a rejected negative; NIR/ACO stay not_attempted with null success rate."
   },
   "dependency_evidence": {
     "metal2vulkan": {
@@ -312,7 +314,7 @@
     "item316": "667 checks OK",
     "item317": "1206 checks OK with external Mesa frontend",
     "item318": "1409 checks OK with external Mesa frontend",
-    "item319_audit": "24 pre-existing mainline audit violations identical before/after; C harness 301 checks with 1 identical pre-existing unknown-flag-bit failure before/after",
+    "item319_audit": "main now includes #299 item319 interface contract: interface self-tests 6 checks OK; hermetic 302 checks/0 failures; Mesa release/debug 519 checks/0 failures each with identical evidence (old pre-#299 24 audit violations / 301 checks / 1 old unknown-flag failure retained as historical record)",
     "item327_combined_with_item339": "992 checks OK hermetic and 2 real Mesa release/debug evidence lines OK; ObjC integration OK"
   }
 }
