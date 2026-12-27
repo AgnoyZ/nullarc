@@ -130,6 +130,7 @@ typedef struct {
     uint32_t rsrc1, rsrc2, rsrc3, rsrc4;
     uint32_t wave_size;
     uint32_t exec_size;
+    uint32_t scratch_bytes_per_wave;
     uint32_t user_sgprs;
     uint32_t arg_abi;
     uint32_t arg_buffer_bytes;
