@@ -51,6 +51,7 @@ public:
 
     bool failNextSubmit = false;
     bool injectZeroFeedback = false;
+    uint8_t allocFill = 0u;
     uint32_t syntheticPadBytes = 8u;
     std::vector<SubmittedIb> submissions;
     std::vector<std::unique_ptr<Alloc>> allocs;
@@ -63,7 +64,7 @@ public:
         nextVa = (nextVa + align - 1ull) & ~(align - 1ull);
         auto a = std::make_unique<Alloc>();
         a->va = nextVa;
-        a->mem.assign(static_cast<size_t>(size), 0u);
+        a->mem.assign(static_cast<size_t>(size), allocFill);
         nextVa += size;
 
         Buffer b{};
@@ -666,6 +667,238 @@ void testHevcMain10P010Flow() {
     assert(transport.liveAllocs() == 0u);
 }
 
+// ---- Offline reference-frame geometry / padding regression (no VCN hardware, no real stream) ----
+// Synthetic self-made patterns exercise 1728x1080 and 1920x1080 UU geometries:
+// frame 0 = 8 vertical colour bars; frame 1 = bars + moving 96x96 block; frame 2 = moved block +
+// a localized central patch; frame 3 = frame 2 + one small bottom-left localized update.
+// The exact NV12 surface handed to the VCN transport is compared frame-by-frame against an
+// independent reference reader. This is a CPU simulation of the transport input boundary, not
+// a decoded VCN bitstream and not real UU capture.
+struct RefRgb {
+    uint8_t r, g, b;
+};
+
+struct RefYuv {
+    int y, u, v;
+};
+
+static const RefRgb kPatternPalette[12] = {
+    {255, 255, 255}, {255, 255, 0},   {0, 255, 255},   {0, 255, 0},
+    {255, 0, 255},   {255, 0, 0},     {0, 0, 255},     {0, 0, 0},
+    {255, 128, 0},   {128, 0, 255},   {128, 128, 128}, {0, 128, 128},
+};
+
+static uint8_t patternIndex(uint32_t frame, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    uint8_t idx = static_cast<uint8_t>((x * 8u) / w);
+    if (frame == 1u) {
+        if (x >= 48u && x < 144u && y >= 48u && y < 144u)
+            idx = 8u;
+    } else if (frame >= 2u) {
+        const uint32_t mx = w - 144u;
+        if (x >= mx && x < mx + 96u && y >= 48u && y < 144u)
+            idx = 8u;
+        const uint32_t px = w / 4u, py = h / 3u, pw = w / 4u, ph = h / 6u;
+        if (x >= px && x < px + pw && y >= py && y < py + ph)
+            idx = (frame == 2u) ? 9u : 10u;
+        if (frame == 3u && x >= 32u && x < 160u && y >= h - 160u && y < h - 32u)
+            idx = 11u;
+    }
+    return idx;
+}
+
+static int refClamp(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+static RefYuv refBt709(const RefRgb &c, bool fullRange) {
+    const double r = c.r, g = c.g, b = c.b;
+    const double yn = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const double cb = -0.114572 * r - 0.385428 * g + 0.5 * b;
+    const double cr = 0.5 * r - 0.454153 * g - 0.045847 * b;
+    const double y = fullRange ? yn : (16.0 + 219.0 * yn / 255.0);
+    const double u = fullRange ? (128.0 + cb) : (128.0 + 224.0 * cb / 255.0);
+    const double v = fullRange ? (128.0 + cr) : (128.0 + 224.0 * cr / 255.0);
+    return {refClamp(static_cast<int>(y + 0.5)), refClamp(static_cast<int>(u + 0.5)),
+            refClamp(static_cast<int>(v + 0.5))};
+}
+
+static int iabs(int v) { return v < 0 ? -v : v; }
+
+static void runInputPatternCase(Codec codec, uint32_t width, EncodePixelFormat fmt,
+                                bool fullRange) {
+    constexpr uint32_t kHeight = 1080u;
+    constexpr uint32_t kFrames = 4u;
+    MockEncodeTransport transport;
+    transport.allocFill = 0xA5u;  // poison input allocation so unfilled padding cannot hide
+
+    EncodeConfig cfg{};
+    cfg.codec = codec;
+    cfg.width = width;
+    cfg.height = kHeight;
+    cfg.fpsNum = 60u;
+    cfg.fpsDen = 1u;
+    cfg.bitrateBps = 4000000u;
+    cfg.maxBitrateBps = 6000000u;
+    cfg.gopLength = 10u;
+    cfg.fullRange = fullRange;
+
+    EncodeSession session;
+    assert(session.open(transport, cfg) == 0);
+    const EncodeMemoryPlan &plan = session.memoryPlan();
+    assert(plan.alignedWidth == width);  // both UU widths are 64-aligned
+    assert(plan.alignedHeight == 1088u);
+    assert(plan.inputPitch > plan.alignedWidth);  // 1728->1792, 1920->2048: stride padding exists
+    assert(plan.inputRowBytes == plan.inputPitch);
+    assert(transport.allocs.size() == 5u);
+    auto &inputAlloc = *transport.allocs[2];
+    assert(inputAlloc.mem.size() == plan.inputLumaSize + plan.inputChromaSize);
+
+    const uint32_t srcStrideY = width + 96u;
+    const uint32_t srcStrideUV = width + 32u;
+    const uint32_t srcStrideBgra = width * 4u + 64u;
+    std::vector<uint8_t> srcY(static_cast<size_t>(srcStrideY) * kHeight);
+    std::vector<uint8_t> srcUV(static_cast<size_t>(srcStrideUV) * (kHeight / 2u));
+    std::vector<uint8_t> srcBgra(static_cast<size_t>(srcStrideBgra) * kHeight);
+
+    RefYuv paletteYuv[12];
+    for (int i = 0; i < 12; ++i)
+        paletteYuv[i] = refBt709(kPatternPalette[i], fullRange);
+
+    uint64_t frameHashes[kFrames] = {};
+    for (uint32_t f = 0; f < kFrames; ++f) {
+        uint64_t h = 1469598103934665603ull;
+        EncodeFrameInput in{};
+        if (fmt == EncodePixelFormat::Nv12) {
+            std::fill(srcY.begin(), srcY.end(), static_cast<uint8_t>(0xEE));
+            std::fill(srcUV.begin(), srcUV.end(), static_cast<uint8_t>(0xDD));
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    const RefYuv v = paletteYuv[patternIndex(f, x, y, width, kHeight)];
+                    srcY[static_cast<size_t>(y) * srcStrideY + x] = static_cast<uint8_t>(v.y);
+                    h ^= static_cast<uint8_t>(v.y);
+                    h *= 1099511628211ull;
+                    if ((y & 1u) == 0u && (x & 1u) == 0u) {
+                        srcUV[static_cast<size_t>(y / 2u) * srcStrideUV + x] =
+                            static_cast<uint8_t>(v.u);
+                        srcUV[static_cast<size_t>(y / 2u) * srcStrideUV + x + 1u] =
+                            static_cast<uint8_t>(v.v);
+                    }
+                }
+            }
+            in.format = EncodePixelFormat::Nv12;
+            in.plane0 = srcY.data();
+            in.stride0 = srcStrideY;
+            in.plane1 = srcUV.data();
+            in.stride1 = srcStrideUV;
+        } else {
+            std::fill(srcBgra.begin(), srcBgra.end(), static_cast<uint8_t>(0xC3));
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    const RefRgb c = kPatternPalette[patternIndex(f, x, y, width, kHeight)];
+                    uint8_t *p = srcBgra.data() + static_cast<size_t>(y) * srcStrideBgra + x * 4u;
+                    p[0] = c.b;
+                    p[1] = c.g;
+                    p[2] = c.r;
+                    p[3] = 255u;
+                    h ^= c.r;
+                    h *= 1099511628211ull;
+                    h ^= c.g;
+                    h *= 1099511628211ull;
+                    h ^= c.b;
+                    h *= 1099511628211ull;
+                }
+            }
+            in.format = EncodePixelFormat::Bgra32;
+            in.plane0 = srcBgra.data();
+            in.stride0 = srcStrideBgra;
+        }
+        in.forceKeyFrame = false;
+        frameHashes[f] = h;
+
+        EncodeFrameOutput out{};
+        assert(session.encodeFrame(in, out) == 0);
+        assert(out.isIdr == (f == 0u));  // frames 1..3 are P frames referencing prior output
+        assert(out.frameIndex == f);
+
+        const uint8_t *dstY = inputAlloc.mem.data();
+        const uint8_t *dstUV = dstY + plan.inputLumaSize;
+        const uint32_t rowBytes = plan.inputRowBytes;
+        for (uint32_t y = 0; y < plan.alignedHeight; ++y) {
+            const uint8_t *row = dstY + static_cast<size_t>(y) * rowBytes;
+            if (y >= kHeight) {
+                assert(memcmp(row, dstY + static_cast<size_t>(kHeight - 1u) * rowBytes,
+                              rowBytes) == 0);
+                continue;
+            }
+            if (fmt == EncodePixelFormat::Nv12) {
+                assert(memcmp(row, srcY.data() + static_cast<size_t>(y) * srcStrideY, width) == 0);
+            } else {
+                for (uint32_t x = 0; x < width; ++x) {
+                    const RefYuv v = paletteYuv[patternIndex(f, x, y, width, kHeight)];
+                    assert(iabs(static_cast<int>(row[x]) - v.y) <= 3);
+                }
+            }
+            for (uint32_t x = width; x < rowBytes; ++x)
+                assert(row[x] == row[width - 1u]);
+        }
+        const uint32_t uvH = kHeight / 2u;
+        const uint32_t alignedUvH = plan.alignedHeight / 2u;
+        for (uint32_t cy = 0; cy < alignedUvH; ++cy) {
+            const uint8_t *row = dstUV + static_cast<size_t>(cy) * rowBytes;
+            if (cy >= uvH) {
+                assert(memcmp(row, dstUV + static_cast<size_t>(uvH - 1u) * rowBytes,
+                              rowBytes) == 0);
+                continue;
+            }
+            if (fmt == EncodePixelFormat::Nv12) {
+                assert(memcmp(row, srcUV.data() + static_cast<size_t>(cy) * srcStrideUV, width) ==
+                       0);
+            } else {
+                for (uint32_t x = 0; x < width; x += 2u) {
+                    const RefRgb &c0 = kPatternPalette[patternIndex(f, x, cy * 2u, width, kHeight)];
+                    const RefRgb &c1 =
+                        kPatternPalette[patternIndex(f, x + 1u, cy * 2u, width, kHeight)];
+                    const RefRgb &c2 =
+                        kPatternPalette[patternIndex(f, x, cy * 2u + 1u, width, kHeight)];
+                    const RefRgb &c3 =
+                        kPatternPalette[patternIndex(f, x + 1u, cy * 2u + 1u, width, kHeight)];
+                    const RefRgb avg{static_cast<uint8_t>((c0.r + c1.r + c2.r + c3.r + 2) >> 2),
+                                     static_cast<uint8_t>((c0.g + c1.g + c2.g + c3.g + 2) >> 2),
+                                     static_cast<uint8_t>((c0.b + c1.b + c2.b + c3.b + 2) >> 2)};
+                    const RefYuv v = refBt709(avg, fullRange);
+                    assert(iabs(static_cast<int>(row[x]) - v.u) <= 4);
+                    assert(iabs(static_cast<int>(row[x + 1u]) - v.v) <= 4);
+                }
+            }
+            for (uint32_t x = width; x < rowBytes; x += 2u) {
+                assert(row[x] == row[width - 2u]);
+                assert(row[x + 1u] == row[width - 1u]);
+            }
+        }
+    }
+    for (uint32_t i = 1; i < kFrames; ++i)
+        assert(frameHashes[i] != frameHashes[i - 1u]);
+
+    session.close();
+    assert(!session.isOpen());
+    assert(transport.liveAllocs() == 0u);
+    printf("input-pattern: OK codec=%s %ux%u fmt=%s range=%s frames=%u\n",
+           codec == Codec::Hevc ? "HEVC" : "H264", width, kHeight,
+           fmt == EncodePixelFormat::Nv12 ? "NV12" : "BGRA32",
+           fullRange ? "full" : "video", kFrames);
+}
+
+static void testInputSurfacePatterns() {
+    runInputPatternCase(Codec::H264, 1728u, EncodePixelFormat::Nv12, false);
+    runInputPatternCase(Codec::H264, 1728u, EncodePixelFormat::Nv12, true);
+    runInputPatternCase(Codec::H264, 1920u, EncodePixelFormat::Nv12, false);
+    runInputPatternCase(Codec::Hevc, 1728u, EncodePixelFormat::Nv12, false);
+    runInputPatternCase(Codec::Hevc, 1920u, EncodePixelFormat::Nv12, false);
+    runInputPatternCase(Codec::H264, 1728u, EncodePixelFormat::Bgra32, false);
+    runInputPatternCase(Codec::H264, 1728u, EncodePixelFormat::Bgra32, true);
+    runInputPatternCase(Codec::H264, 1920u, EncodePixelFormat::Bgra32, false);
+    runInputPatternCase(Codec::Hevc, 1728u, EncodePixelFormat::Bgra32, false);
+    runInputPatternCase(Codec::Hevc, 1920u, EncodePixelFormat::Bgra32, false);
+}
+
 void testFaultPaths() {
     MockEncodeTransport transport;
     EncodeSession session;
@@ -698,8 +931,9 @@ int main() {
     testAnnexBAndBgraConversion();
     testEncodeSessionFlow(Codec::H264);
     testEncodeSessionFlow(Codec::Hevc);
+    testInputSurfacePatterns();
     testHevcMain10P010Flow();
     testFaultPaths();
-    printf("test_phx_vcn_enc_session: OK (H.264 + HEVC + HEVC Main10 P010 + parser cross-check + DPB ping-pong + RC reconfig + faults)\n");
+    printf("test_phx_vcn_enc_session: OK (H.264 + HEVC + HEVC Main10 P010 + parser cross-check + input-pattern stride/padding reference + DPB ping-pong + RC reconfig + faults)\n");
     return 0;
 }
