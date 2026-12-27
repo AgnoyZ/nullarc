@@ -769,7 +769,8 @@ static void test_unsupported_semantics(void)
     expect_gateway_reject(&s, NVMTL_AIR_GATEWAY_STAGE_VERTEX, "item327_vs_interp", "VS struct wrong field type");
     FRESH_VS(); s.types[h.t_struct].fields[0] = (uint32_t)h.t_vec;
     s.types[h.t_struct].fields[1] = (uint32_t)h.t_vec;
-    s.types[h.t_struct].count = 3u; /* writer emits 3 fields, decoder rejects */
+    s.types[h.t_struct].fields[2] = (uint32_t)h.t_vec;
+    s.types[h.t_struct].count = 3u; /* canonical 3-field struct; guard rejects */
     expect_gateway_reject(&s, NVMTL_AIR_GATEWAY_STAGE_VERTEX, "item327_vs_interp", "VS struct 3 fields");
     FRESH_VS(); (void)md_str(&s, "stray.annotation");
     expect_gateway_reject(&s, NVMTL_AIR_GATEWAY_STAGE_VERTEX, "item327_vs_interp", "VS unreachable metadata");
