@@ -45,7 +45,7 @@
 ## Highlights
 
 - **120 Hz Metal Desktop & Zero-Copy Scan-Out** — WindowServer composites on the Radeon 780M over DCN 3.1.4 with Layer-3 asynchronous zero-copy flipping, HiDPI `SurfaceShare`, BAR0 128 KiB physical VRAM double-buffered hardware cursor, opt-in 10-bit SDR (`ARGB2101010`), and exact eDP backlight state recovery.
-- **Dual-Path Metal Execution: Mesa RADV + Native GFX11** — The retained `v0.13.0` payload ships a production Metal-over-Vulkan (Mesa RADV) path with hardware ray tracing (`512/512` hits), persistent verified shader caches, and per-app sync profiles alongside an opt-in **Native GFX11 PM4 + AIR → NIR → ACO** backend (`libnullarc_air_nir.dylib`) live-verified for compute, mixed Render+Blit CBs, same-CB multi-pass RTT, windowed present, and **10/10 native (0 RADV fallbacks)** on the Wave 17/18B graphics coverage matrix. Production cold AIR decode still uses the bundled `air-runtime/libLLVM.dylib`; post-`v0.13.0` LLVM-free decode and Native G2 decoupling work on `main` is offline-only and unwired.
+- **Dual-Path Metal Execution: Mesa RADV + Native GFX11** — The retained `v0.13.0` payload ships a production Metal-over-Vulkan (Mesa RADV) path with hardware ray tracing (`512/512` hits), persistent verified shader caches, and per-app sync profiles alongside an opt-in **Native GFX11 PM4 + AIR → NIR → ACO** backend (`libnullarc_air_nir.dylib`) live-verified for compute, mixed Render+Blit CBs, same-CB multi-pass RTT, windowed present, and **10/10 native (0 RADV fallbacks)** on the Wave 17/18B graphics coverage matrix. Production cold AIR decode still uses the bundled `air-runtime/libLLVM.dylib`.
 - **VCN 4.0.2 VideoToolbox Hardware Media** — Hardware decode (H.264, HEVC 8-bit & Main10 P010, 1080p AV1) and hardware encode (H.264, HEVC 8-bit & Main10 P010) on a 128 MiB high-UMA coherent arena (with opt-in dynamic GPUVM BO support) and zero-`dlopen` GUI auto-injection (WindowServer excluded).
 - **Zero-`phxdebug=1` In-Kernel Boot & Strict macOS AMFI** — PSP firmware staging and MES/KIQ bring-up run inside `PhxBringup.kext` (`kKextBuild=36`, selectors 128/129) under minimal runtime SIP (`0x803`), while `NMTrust.kext` + AuxKC `NMTrustList.kext` enforce CDHash + root-owned path allow-listing with **no `AMFIPass.kext` and no `amfi=0x80`**.
 - **Zen 4 Thermals, Power & Kernel Observability** — `SMCPhxSensor.kext` exposes 26 read-only AppleSMC keys with zero `wrmsr`; `PhxBringup` provides a 12 KiB root-only in-kernel log ring (`phx_log_dump`) and SMU 13.0.4 STAPM/STT telemetry; `PhxCPPC.kext` adds OEM DYTC performance tuning.
@@ -56,7 +56,7 @@
 
 ## Feature Status
 
-> **Status scope:** **Live-Verified** rows describe the retained `v0.13.0` payload shipped in `v0.14.0` and its historical Radeon 780M evidence. The new `v0.14.0` installer code is offline-only validated; post-`v0.13.0` `main` Native G2 decoupling and LLVM-free AIR work is offline-only, unwired, and not shipped in the `v0.14.0` archive. Offline tests never authorize a hardware acceptance claim.
+> **Scope.** Hardware results below cover the `v0.13.0` payload retained in `v0.14.0`. The new installer and the independent Native Metal path on `main` have separate offline tests. The release does not include that independent path.
 
 | Subsystem | Status | Verified Capabilities & Boundaries |
 |---|---|---|
@@ -64,8 +64,8 @@
 | **DCN 3.1.4 120 Hz Display** | ✅ Live-Verified | Layer-3 async zero-copy scan-out, scaled HiDPI `SurfaceShare`, BAR0 128 KiB VRAM HW cursor, backlight recovery, opt-in 10-bit SDR (`debug.phxfb_10bit`). |
 | **Metal over Mesa RADV** | ✅ Live-Verified | Daily desktop & 3D apps, verified `NVC1`/`ag1`/`vkpipe1` caches, HWRT (`VK_DESCRIPTOR_TYPE_MUTABLE_EXT`), full `4800 MiB` VRAM heap, Wave32 compute interlock, `app-profiles.conf`. |
 | **Native GFX11 Compute & Blit** | 🧪 Opt-In · Live-Verified | `NVMTL_COMPUTE_BACKEND=native`: VMID-B depth-16 async pipeline, P0 zero-copy (`1.50–1.63×` vs RADV), P1 MEC indirect dispatch, P2 2D textures, P3 MEC CP-DMA blit & mixed CBs. |
-| **Native GFX11 Render G2** | 🧪 Opt-In · Live-Verified | `NVMTL_RENDER_G2=1`: same-CB multi-pass RTT (default-ON under G2), real-app `135/135` native draws, MTKView `8/8` native, windowed present (`surfshare_live_end=0`), Wave 17/18B **10/10 native / 0 fallback** matrix under `FC=1 GFX_TEX_EXT=1`. Post-`v0.13.0` decoupling contracts/adapter on `main` are offline-only and unwired (next row). |
-| **Native G2 Decoupling (`main`, offline)** | 🧪 Offline Only · Unwired | Default-OFF `NVMTL_RENDER_G2_STANDALONE` gate/audit (`#260`), Stage 3A pipeline-shape/backend-ops contracts (`#262`), Stage 3B runtime adapter (`#266`), original pure-C LLVM-free AIR decode container/2C subset (`#263`/`#265`), and restricted AIR frontend integration tests (`#269`). No production activation or runtime-independence claim; production cold AIR decode still uses the bundled `air-runtime/libLLVM.dylib` / `air-opt`. |
+| **Native GFX11 Render G2** | 🧪 Opt-In · Live-Verified | `NVMTL_RENDER_G2=1`: same-CB multi-pass RTT (default-ON under G2), real-app `135/135` native draws, MTKView `8/8` native, windowed present (`surfshare_live_end=0`), Wave 17/18B **10/10 native / 0 fallback** matrix under `FC=1 GFX_TEX_EXT=1`. |
+| **Native Metal (`main`)** | 🧪 Offline only | Strict AIR decoding, pipeline creation and command preparation for a limited compute and graphics subset. Disabled by default. |
 | **Stage 3 AIR → NIR → ACO** | 🧪 Opt-In · Live-Verified | Opt-in `libnullarc_air_nir.dylib` (Graphics ABI v2: 6 exports, 3 `/usr/lib` deps): compute + graphics VS/PS, tiled depth (`SW_64KB_Z_X`), multi-type `fc_matrix` bit-exact; in the retained `v0.13.0` payload `FC` / `GFX_TEX_EXT` remain exact-`"1"` opt-in. Rebuilding requires an external Mesa build tree; production cold AIR decode keeps the bundled LLVM runtime (no standalone claim). Restricted `#269` tests are offline-only with hand-authored fixtures (metadata checks without Mesa; frontend compile only with `MESA_DIR`/`MESA_BUILD`). |
 | **VCN 4.0.2 VideoToolbox** | ✅ Live-Verified | H.264 / HEVC / Main10 P010 / 1080p AV1 decode; H.264 / HEVC encode; automatic GUI injection (`NVMTL_VCNVT=1`). VP9 hits macOS x86_64 VT broker `-12906` OS boundary; B-frame encode deferred. |
 | **Power, Sensors & Log Ring** | ✅ Live-Verified | `SMCPhxSensor` 1.2.1 (26 read-only SMC keys, 0 `wrmsr`), `PhxBringup` 12 KiB log ring + `phx_log_dump`, SMU 13.0.4 STAPM/STT sysctls, `PhxCPPC` 1.0.4 OEM DYTC (`DUPF`). Idle GFXOFF remains opt-in (`debug.phx_gfxoff=0`). |
@@ -85,13 +85,15 @@
   - `NVMTLDriver.bundle` (`4220FE42`), `libnullarc_air_nir.dylib` (`E9C202C9`, 6 exports / 3 `/usr/lib` deps)
   - `PhxBringup.kext` v2 (`2B1E2E5B`, `kKextBuild=36`, 181/256 sysctl OIDs, `phx-debug=No`), `PhxAccel.kext` 0.3 (`FCEA4C07`), `NMTrust.kext` 1.0.0 (`E5E800F4`), `SMCPhxSensor.kext` 1.2.1 (`C2B91AF3`), `PhxCPPC.kext` 1.0.4 (`48ED9675`)
   - **82/82 `GATE_OK`** across 41 fault-gated live runs, **0** GPU faults / **0** `device_lost` / **0** `mem_ref_pt`, `phx_log_dump` 0 kernel errors, `nullarc_health_check.py --strict` **8/8 PASS**; offline CI was green at the time of that run (list the current dynamic catalog with `python3 -B tools/nullarc_offline_ci.py --list`).
-- **Post-`v0.13.0` `main` (offline-only, no live hardware claim):** #264 no-copy buffer deallocator ownership, #265 LLVM-free AIR 2C subset, #260/#262/#266 G2 dependency gate/contracts/unwired Stage 3B adapter, #268 offline test-build atomic publication, and #269 restricted AIR frontend integration tests. None is shipped as new binaries in `v0.14.0`; production cold AIR decode keeps the bundled `air-runtime/libLLVM.dylib` / `air-opt`, and `NVMTL_RENDER_G2_STANDALONE` stays unwired/default-OFF.
+- **Independent Native Metal on `main`.** At [#282](https://github.com/AgnoyZ/nullarc/pull/282), all **107/107 offline suites** passed. This count measures regression suites. Real Apple AIR coverage and GPU pixel readback remain open.
 
 </details>
 
 ---
 
 ## Architecture
+
+### Released driver (`v0.14.0`)
 
 ```mermaid
 flowchart TD
@@ -134,7 +136,31 @@ flowchart TD
 
 > `libnvmtl_translate.dylib` (Metal AIR → SPIR-V, LGPL-3.0, based on `metal2vulkan`) ships prebuilt with NullMoth's plugin. The `NVMTL` prefix comes from NullMoth — none of this is an NVIDIA driver.
 
-> Production cold AIR bitcode decode inside `NVMTLDriver.bundle` still uses the shipped `air-runtime/libLLVM.dylib` (with the `air-opt` fallback). The LLVM-free AIR decoder on `main` is an offline, unwired partial pilot; no standalone no-LLVM runtime is claimed.
+### Independent Native Metal target
+
+`NVMTLDriver.bundle` implements the Metal API in user space. In the release, the default path uses RADV and cold AIR decoding uses `air-runtime/libLLVM.dylib` or `air-opt`. The diagram below shows the target architecture for the independent path.
+
+```mermaid
+flowchart TD
+  api["Metal.framework"] --> front["NVMTLDriver.bundle"]
+  front --> compiler["AIR → NIR → ACO"]
+  compiler -->|AMD ISA| pipeline["Pipeline state"]
+  front --> runtime["Device · Queue · CommandBuffer"]
+  runtime --> resources["Buffer · Texture · Heap"]
+  resources --> plan["Command plan"]
+  runtime --> plan
+  pipeline --> plan
+  plan --> pm4["GFX11 PM4"]
+  pm4 --> submit["XNU · PhxBringup"]
+  submit --> gpu["Radeon 780M"]
+  gpu -.->|Fence| runtime
+```
+
+**Verified offline through 2L.** Hand-authored bitcode exercises a buffer read/add/write kernel and a triangle with vertex positions read from a buffer. Tests cover Mesa NIR/ACO output, Objective-C pipeline creation and PM4 preparation. A CPU reference checks triangle coverage. Real Apple-generated AIR and end-to-end GPU execution still need validation.
+
+[2I Compute](docs/item323-air-compute-capture.md) · [2J Apple AIR checks](docs/item324-air-real-compute-acceptance.md) · [2K Render](docs/item325-air-render-capture.md) · [2L Triangle](docs/item326-air-triangle.md)
+
+**Acceptance criteria.** The full driver must build and run without `metal2vulkan`, any Vulkan runtime (including RADV and Turnip) or `libLLVM`. Check static inputs, direct and transitive links, dynamic loading and fallback paths. Verify compute results and rendered pixels on hardware with these dependencies absent.
 
 ---
 
@@ -297,7 +323,7 @@ make test                 # Core driver, PMF, sysctl OID capacity & surface suit
 make test-security        # NMTrust policy, CSPRNG, safe_fopen, Wave32 & descriptor guards
 make check-wave18b        # Wave 18B multipass clear, SceneKit diagnostics & FC hardening
 make test-nullarc-ctl     # Unified operations CLI isolated fake-root tests
-make test-item309-g2-stage3b  # Stage 3B G2 runtime adapter (CPU-only, unwired)
+make test-item309-g2-stage3b  # Stage 3B runtime adapter (CPU only)
 
 # Restricted AIR frontend integration test (#269; hand-authored fixtures; metadata-only without Mesa;
 # full frontend compile only when MESA_DIR/MESA_BUILD point at an external Mesa build tree)
@@ -329,7 +355,8 @@ See [docs/roadmap.md](docs/roadmap.md) for detailed milestone tracking.
 
 | Horizon | Focus | Status |
 |---|---|---|
-| **Post-`v0.13.0` `main` (offline)** | Native G2 decoupling stages 1/3A/3B, restricted LLVM-free AIR decode and frontend integration tests (`#269`), remaining SceneKit 1x blocker audits; `NVMTL_RENDER_G2_STANDALONE` unwired/default-OFF, production cold AIR decode still needs `air-runtime/libLLVM.dylib`. | 🧪 Offline Only |
+| **Native Metal 2M–2P** | Vertex color interpolation (2M), standalone build (2N), Apple AIR render fixtures (2O) and system `metallib` coverage (2P). | In development |
+| **Native Metal 3D–3G** | Device and queue lifecycle (3D), resource ownership (3E), command planning (3F), synchronization and submission (3G). | In development |
 | **Wave 19** | GFX11 tiled 4x MSAA native render & resolve (`SW_64KB_R_X/S_X/D_X`, `SQ_RSRC_IMG_2D_MSAA`). | 📋 Planned |
 | **Power & Resilience** | Default-safe GFXOFF / SDMA0 idle residency policy and continued GPU hang-isolation hardening. | 📋 Planned |
 | **Hardware Generalization** | Live bring-up on additional RDNA 3 / RDNA 3.5 SKUs (`760M`, `740M`, `890M`, `RX 7000`). | 📋 Planned |
@@ -339,7 +366,8 @@ See [docs/roadmap.md](docs/roadmap.md) for detailed milestone tracking.
 <summary><b>Release Timeline (<code>v0.4.0</code> → <code>v0.14.0</code> + <code>main</code>)</b></summary>
 
 - **[`v0.14.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.14.0) (2026-12-26, tag `7de0bfa`, PR #267):** Self-contained installer release on retained `v0.13.0` payload — archive root adds `./nullarc-ctl`, thin root `./install.sh` (`setup "$@"`, `--dry-run` default), `tools/nullarc_ctl/*.py` incl. `transaction.py`, and `tools/security/gen-cdhash-manifest.py`; shared transactional `setup` with all-phase preflight, staged trust/AuxKC verification, fsynced durable backups, automatic reverse rollback, and recovery commands; legacy `install/` scripts retained byte-identical. 68 manifest records (66 regular + 2 symlinks); 56/56 `v0.13.0` payload records byte-identical; archive SHA-256 `0c3578ad869c838ffc6f49b6e77824550783b955d7a770e2763cf6a1ba42c012`; offline-only validation (144 tests incl. 32 transaction tests, reproducibility, privacy, safe extraction) — no live validation and no new driver features claimed.
-- **Post-`v0.14.0` `main` (offline-only, PR #268/#269/#266):** #268 offline test-build loader (compiler-success gating + atomic publication of shared test binaries); #269 restricted AIR text-frontend integration tests (hand-authored fixtures; metadata/negative checks without Mesa; full frontend compile only with external `MESA_DIR`/`MESA_BUILD`; no production changes); #266 Stage 3B G2 runtime adapter (unwired, default-OFF). Earlier `main` work in the tag source (`#260`/`#262`/`#263`/`#265`, `#264` buffer lifetime, Wave 18B) is source/offline or historical evidence only and is **not** in the retained `v0.14.0` binary payload; production cold AIR decode still uses shipped `air-runtime/libLLVM.dylib` / `air-opt`; no standalone or LLVM-free runtime claim.
+- Earlier work covered G2 contracts (#260, #262, #266), buffer ownership (#264), the AIR reader and frontend (#263, #265, #269) and atomic test builds (#268).
+- **`main` · Native Metal** — G2 draw validation (3C), strict AIR loading and caching, compute and render pipeline tests and a CPU triangle reference. The standalone path remains disabled by default. [#272](https://github.com/AgnoyZ/nullarc/pull/272) · [#276](https://github.com/AgnoyZ/nullarc/pull/276) · [#279](https://github.com/AgnoyZ/nullarc/pull/279) · [#280](https://github.com/AgnoyZ/nullarc/pull/280) · [#281](https://github.com/AgnoyZ/nullarc/pull/281) · [#282](https://github.com/AgnoyZ/nullarc/pull/282)
 - **Post-`v0.13.0` (`main` Wave 18B, PR #233–#237, historical live acceptance `0bde7dfc`):** Multipass G0 clear-prefix closure, per-draw Set-0 texture/sampler tables, SceneKit 32-slot sparse buffer remap (`vbuf_slot_oob` eliminated), multi-type `fc_matrix` bit-exact, **10/10 Wave 17 coverage matrix native with 0 RADV fallbacks**; historical hardware evidence only (not re-run for `v0.14.0`).
 - **[`v0.13.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.13.0) (Waves 15–18A, PR #205–#232):** Default-ON same-CB multi-pass RTT under G2, real-app `135/135` native draws, mixed Render+Blit CBs, MTKView `8/8` native, Wave 18A exactness (`point_sprite_coord`, `vfmt_matrix`, `fc_true`), `PhxBringup 2B1E2E5B` 12 KiB log ring + 9 SMU13 STT sysctls, `PhxCPPC 1.0.4` OEM DYTC, RADV full `4800 MiB` VRAM heap.
 - **[`v0.12.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.12.0) (Waves 10–14E, PR #182–#204):** 60-frame native render + windowed present, 4-phase `VMIDB_SHARED` E2E, G2 20-scene coverage, `SurfaceShare` leak-free lifecycle, Graphics ABI v2 (`libnullarc_air_nir.dylib` 6 exports), `SMCPhxSensor 1.2.1` (26 keys).
