@@ -16,6 +16,7 @@
 #include "nvmtl_native_metal_bus_objc.h" /* Item 191 (P9-1): opt-in unified Native Metal execution bus bridge */
 #include "nvmtl_native_present_iosurface.h" /* Wave 7C / P10-3b: opt-in native present fence-sync glue */
 #include "nvmtl_air_compute_capture.h" /* Item 323: strict NVSC compute pipeline + offline capture */
+#include "nvmtl_air_render_capture.h" /* Item 325: strict NVSC render pipeline + offline capture */
 
 /* True only for the Item 318 strict native-result container (NVSC). The
  * Objective-C strict compile entry returns this non-SPIR-V blob after real
@@ -104,6 +105,8 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
    * and 4x MSAA color textures. Allocated ONLY when NVMTL_RENDER_G2=1 (default NULL; zero RADV impact). */
   void *_g2NativeBuf; uint64_t _g2NativeSize; uint32_t _g2NativePitch; uint32_t _g2NativeSliceStride;
   void *_g2StencilNativeBuf; uint64_t _g2StencilNativeSize;
+  /* Item 325: strict-mode host-backed single-sample 2D color target (no Vulkan image). */
+  void *_strictMem; size_t _strictMemLen; uint32_t _strictPitch;
 }
 - (nvk_image *)nvi;
 - (void *)nvview;
@@ -180,7 +183,8 @@ extern id gNVMTLMainDevice;
   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
-  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; } @end
+  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
+  nvmtl_air_render_pipeline_t *_strictPipeline; BOOL _strictOnly; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
   BOOL _strict;
@@ -305,6 +309,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   BOOL _visActive, _visPending;
   NSMutableArray *_visRecords;
   nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
+  BOOL _strictEnded;
 } @end
 @interface NVMTLRenderCommandEncoder ()
 - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d;
@@ -370,6 +375,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLCommandBuffer () { @public nvmtl_g2_runtime_capture *_nativeRenderG2; BOOL _nativeRenderG2Used; } @end
 /* Item 323: per-command-buffer strict AIR offline compute capture (NULL outside strict mode). */
 @interface NVMTLCommandBuffer () { @public nvmtl_air_compute_capture_t *_strictCapture; } @end
+/* Item 325: per-command-buffer strict AIR offline render capture (NULL until a strict render encoder). */
+@interface NVMTLCommandBuffer () { @public nvmtl_air_render_capture_t *_strictRenderCapture; } @end
 @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } - (const nvk_sampler *)nvmtlClampedLo:(float)lo hi:(float)hi; @end
