@@ -259,6 +259,17 @@ Audits performed by the runner:
 
 ## 6. Pull request record
 
-- **PR:** see `AgnoyZ/item338-native-frontend` against `main`; mergeable status
-  and dependency state are recorded on the PR. No merge, force push, branch
-  deletion or deployment is performed.
+- **PR:** #296 `item338: strict ObjC native frontend adapter to 3H integration ABI`
+  <https://github.com/AgnoyZ/nullarc/pull/296> (base `main`, head
+  `AgnoyZ/item338-native-frontend`, baseline `9e756b043781db7468b5de41de48da58b41ca3a8`).
+- **Dependency state at submission:** #285 and #286 are merged; #288, #289,
+  #291 and #292 remain open at the pinned SHAs above. The PR contains only
+  Item 338 files plus the six macro-guarded ObjC commit-hook lines.
+- **Verified locally (offline CPU only, `nice -n 15`, single job):** release and
+  sanitizer tests across double/real-release/real-debug AIR dylibs produced
+  identical `checks=762 failures=0` evidence; independent image (69 objects,
+  2807 symbols, 67/67 required symbols, 8 system deps, zero forbidden
+  deps/symbols/strings), default build (2582 symbols, no frontend entry),
+  path/guard/privacy audits and focused regressions passed.
+- **Hardware / deployment:** none performed or claimed; no merge, force push,
+  branch deletion or deployment. No external co-author attribution is added.
