@@ -101,6 +101,43 @@ extern "C" {
 #define NVMTL_AIR_NVSC_ARG_SLOT_BYTES         16u
 #define NVMTL_AIR_NVSC_OFF_RESERVED_END       568u
 
+/* Item 325: graphics (constant VS/PS) stage metadata lives in the fixed
+ * 72-byte region after the compute arg-slot table. Compute entries leave every
+ * word in this region zero; graphics entries fill the exact stage/interface
+ * fields below and must leave the trailing reserved words zero. */
+#define NVMTL_AIR_NVSC_OFF_GRAPHICS_FIELDS     NVMTL_AIR_NVSC_OFF_RESERVED_END
+#define NVMTL_AIR_NVSC_GRAPHICS_FIELDS_BYTES   72u
+#define NVMTL_AIR_NVSC_OFF_GFX_SPI_VS_OUT_CONFIG      568u
+#define NVMTL_AIR_NVSC_OFF_GFX_SPI_SHADER_POS_FORMAT  572u
+#define NVMTL_AIR_NVSC_OFF_GFX_PA_CL_VS_OUT_CNTL      576u
+#define NVMTL_AIR_NVSC_OFF_GFX_VS_PARAM_EXPORTS       580u
+#define NVMTL_AIR_NVSC_OFF_GFX_SPI_PS_INPUT_ENA       584u
+#define NVMTL_AIR_NVSC_OFF_GFX_SPI_PS_INPUT_ADDR      588u
+#define NVMTL_AIR_NVSC_OFF_GFX_SPI_PS_IN_CONTROL      592u
+#define NVMTL_AIR_NVSC_OFF_GFX_SPI_SHADER_COL_FORMAT  596u
+#define NVMTL_AIR_NVSC_OFF_GFX_CB_SHADER_MASK         600u
+#define NVMTL_AIR_NVSC_OFF_GFX_SPI_BARYC_CNTL         604u
+#define NVMTL_AIR_NVSC_OFF_GFX_DB_SHADER_CONTROL      608u
+#define NVMTL_AIR_NVSC_OFF_GFX_PS_INPUT_CNTL_COUNT    612u
+#define NVMTL_AIR_NVSC_OFF_GFX_DESC_TABLE_SGPR        616u
+#define NVMTL_AIR_NVSC_OFF_GFX_ATTR_RING_SGPR         620u
+#define NVMTL_AIR_NVSC_OFF_GFX_NUM_OUTPUTS            624u
+#define NVMTL_AIR_NVSC_OFF_GFX_RESERVED1              628u
+#define NVMTL_AIR_NVSC_OFF_GFX_RESERVED2              632u
+#define NVMTL_AIR_NVSC_OFF_GFX_RESERVED3              636u
+#define NVMTL_AIR_NVSC_OFF_GFX_RESERVED_END           640u
+
+/* Feature-flag bit packing for graphics entries (compute keeps zero). */
+#define NVMTL_AIR_NVSC_GFX_FEATURE_HAS_DISCARD     (1u << 0)
+#define NVMTL_AIR_NVSC_GFX_FEATURE_HAS_TEXTURES    (1u << 1)
+#define NVMTL_AIR_NVSC_GFX_FEATURE_VS_HAS_ATTR_RING (1u << 2)
+#define NVMTL_AIR_NVSC_GFX_NUM_INPUTS_SHIFT        8u
+#define NVMTL_AIR_NVSC_GFX_NUM_INPUTS_MASK         0xFFu
+#define NVMTL_AIR_NVSC_GFX_N_TEXTURES_SHIFT        16u
+#define NVMTL_AIR_NVSC_GFX_N_TEXTURES_MASK         0xFFu
+#define NVMTL_AIR_NVSC_GFX_N_SAMPLERS_SHIFT        24u
+#define NVMTL_AIR_NVSC_GFX_N_SAMPLERS_MASK         0xFFu
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(NVMTL_AIR_NVSC_OFF_ARG_SLOTS +
                    NVMTL_AIR_NVSC_MAX_SLOTS * NVMTL_AIR_NVSC_ARG_SLOT_BYTES ==
@@ -108,6 +145,12 @@ _Static_assert(NVMTL_AIR_NVSC_OFF_ARG_SLOTS +
                "NVSC arg slot table must end at the reserved region");
 _Static_assert(NVMTL_AIR_NVSC_OFF_RESERVED_END <= NVMTL_AIR_NVSC_HEADER_BYTES,
                "NVSC fixed field region exceeds the header");
+_Static_assert(NVMTL_AIR_NVSC_OFF_GRAPHICS_FIELDS +
+                   NVMTL_AIR_NVSC_GRAPHICS_FIELDS_BYTES ==
+                   NVMTL_AIR_NVSC_HEADER_BYTES,
+               "NVSC graphics fields must fill the remaining header bytes");
+_Static_assert(NVMTL_AIR_NVSC_OFF_GFX_RESERVED_END == NVMTL_AIR_NVSC_HEADER_BYTES,
+               "NVSC graphics reserved end mismatch");
 #endif
 
 #ifdef __cplusplus

@@ -1129,7 +1129,67 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
     t->_g2NativeSliceStride = (layers > 1u) ? plan.slice_stride_bytes : 0u;
 }
 
+static id<MTLTexture> nvmtl_strict_new_texture(MTLTextureDescriptor *d) {
+    if (!d) { nvlog("newTextureWithDescriptor(strict): nil descriptor"); return nil; }
+    if (d.textureType != MTLTextureType2D) {
+        nvlog("newTextureWithDescriptor(strict): textureType %lu is outside the 2D single-color-target subset", (unsigned long)d.textureType);
+        return nil;
+    }
+    if (d.width == 0u || d.height == 0u || d.width > 16384u || d.height > 16384u) {
+        nvlog("newTextureWithDescriptor(strict): invalid dimensions %lux%lu", (unsigned long)d.width, (unsigned long)d.height);
+        return nil;
+    }
+    if (d.sampleCount != 1u || d.mipmapLevelCount != 1u || d.arrayLength != 1u || d.depth != 1u) {
+        nvlog("newTextureWithDescriptor(strict): only single-sample 1-mip 2D targets are supported");
+        return nil;
+    }
+    if (!nvmtl_strict_color_fmt_ok(d.pixelFormat)) {
+        nvlog("newTextureWithDescriptor(strict): pixel format %lu is outside the guarded 8-bit UNORM/sRGB subset", (unsigned long)d.pixelFormat);
+        return nil;
+    }
+    if (d.storageMode != MTLStorageModeShared) {
+        nvlog("newTextureWithDescriptor(strict): only MTLStorageModeShared host targets are supported");
+        return nil;
+    }
+    if (!(d.usage & MTLTextureUsageRenderTarget) ||
+        (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) != 0u) {
+        nvlog("newTextureWithDescriptor(strict): usage 0x%lx is outside the render-target-only subset", (unsigned long)d.usage);
+        return nil;
+    }
+    const uint32_t pitch = (((uint32_t)d.width * 4u) + 255u) & ~255u;
+    const size_t len = (size_t)pitch * (size_t)d.height;
+    void *mem = NULL;
+    if (len == 0u || posix_memalign(&mem, 256u, len) != 0 || !mem) {
+        nvlog("newTextureWithDescriptor(strict): host backing allocation failed");
+        return nil;
+    }
+    memset(mem, 0, len);
+    NVMTLTexture *t = [NVMTLTexture new];
+    t->_strictMem = mem;
+    t->_strictMemLen = len;
+    t->_strictPitch = pitch;
+    t->_i.w = (uint32_t)d.width;
+    t->_i.h = (uint32_t)d.height;
+    t->_i.bpp = 4u;
+    t->_i.mtl_type = (uint32_t)MTLTextureType2D;
+    t->_i.mips = 1u;
+    t->_i.layers = 1u;
+    t->_i.samples = 1u;
+    t->_fmt = d.pixelFormat;
+    t->_ropt = (MTLResourceOptions)d.cpuCacheMode |
+               ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift) |
+               ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
+    t->_fbo = nvmtl_desc_fbo(d);
+    t->_drawable = nvmtl_desc_drawable(d);
+    t->_usage = d.usage;
+    nvlog("newTextureWithDescriptor:%lux%lu fmt %lu strict host render target pitch %u -> %p (no Vulkan)",
+          (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat,
+          pitch, (__bridge void *)t);
+    return t;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+    if (nvmtl_air_native_only()) return nvmtl_strict_new_texture(d);
     if (nvmtl_vk_init()) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
         extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
@@ -2750,10 +2810,100 @@ static NSString *nvmtl_strict_compute_pipeline_why(id<MTLFunction> fn) {
         return @"strict AIR compiled to native NIR/ACO (NVSC); compute pipeline state bootstrap is not wired to consume a native-only result (no legacy SPIR-V/translator fallback)";
     return @"strict AIR mode: compute pipeline refused - function has no native NIR/ACO result (no legacy SPIR-V/translator fallback)";
 }
+static int nvmtl_strict_linked_nonempty(MTLLinkedFunctions *lf) {
+    if (!lf) return 0;
+    NSUInteger n = lf.functions.count + lf.binaryFunctions.count + lf.groups.count;
+    if ([lf respondsToSelector:@selector(privateFunctions)]) {
+        id pfo = [lf valueForKey:@"privateFunctions"];
+        if ([pfo isKindOfClass:[NSArray class]]) n += ((NSArray *)pfo).count;
+    }
+    return n != 0u;
+}
+static int nvmtl_strict_color_fmt_ok(MTLPixelFormat f) {
+    return f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA8Unorm ||
+           f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB;
+}
+static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipelineDescriptor *d, NSError **err) {
+    if (!d) return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d));
+    if (d.binaryArchives.count > 0)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - binary archives are not supported (no legacy SPIR-V/translator fallback)");
+    if (nvmtl_strict_linked_nonempty(d.vertexLinkedFunctions) ||
+        nvmtl_strict_linked_nonempty(d.fragmentLinkedFunctions))
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - linked/private/binary functions are not supported (no legacy translator fallback)");
+    if ([d respondsToSelector:@selector(supportIndirectCommandBuffers)] && d.supportIndirectCommandBuffers)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - indirect command buffers are not supported (no legacy fallback)");
+    NSUInteger vac = [d respondsToSelector:@selector(maxVertexAmplificationCount)] ? d.maxVertexAmplificationCount : 1u;
+    if (vac > 1u)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex amplification is not supported");
+    id<MTLFunction> vfn = d.vertexFunction, ffn = d.fragmentFunction;
+    if (!vfn || !ffn)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex and fragment functions are required (no legacy SPIR-V/translator fallback)");
+    if (![(id)vfn isKindOfClass:[NVMTLFunction class]] || ![(id)ffn isKindOfClass:[NVMTLFunction class]])
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - functions are not native NVMTL functions");
+    NVMTLFunction *vf = (NVMTLFunction *)vfn, *ff = (NVMTLFunction *)ffn;
+    if (vf.functionType != MTLFunctionTypeVertex || ff.functionType != MTLFunctionTypeFragment)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex/fragment function stages disagree with the descriptor");
+    if (!vf->_spirv || !nvmtl_air_is_nvsc_blob(vf->_spirv) ||
+        !ff->_spirv || !nvmtl_air_is_nvsc_blob(ff->_spirv))
+        return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d));
+    uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount);
+    if (rsc != 1u)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - only single-sample pipelines are supported");
+    if (d.depthAttachmentPixelFormat != MTLPixelFormatInvalid || d.stencilAttachmentPixelFormat != MTLPixelFormatInvalid)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - depth/stencil attachments are not supported");
+    if (d.alphaToCoverageEnabled || d.alphaToOneEnabled || !d.rasterizationEnabled)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - alpha-to-coverage/alpha-to-one/disabled rasterization are not supported");
+    MTLRenderPipelineColorAttachmentDescriptor *ca0 = d.colorAttachments[0];
+    uint32_t nvalid = 0u;
+    for (uint32_t i = 0u; i < NVMTL_NCOL; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
+        if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+        nvalid++;
+        if (i != 0u)
+            return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - only a single color attachment at index 0 is supported");
+    }
+    if (!ca0 || ca0.pixelFormat == MTLPixelFormatInvalid || nvalid != 1u)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - exactly one valid color attachment at index 0 is required");
+    if (!nvmtl_strict_color_fmt_ok(ca0.pixelFormat))
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - color attachment pixel format is outside the guarded 8-bit UNORM/sRGB subset");
+    if (ca0.writeMask != MTLColorWriteMaskAll)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - partial color write masks are not supported");
+    if (ca0.blendingEnabled)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - blending is not supported by the opaque guarded subset");
+    MTLVertexDescriptor *vd = d.vertexDescriptor;
+    if (vd) {
+        for (NSUInteger a = 0u; a < NVMTL_NVIN; a++) {
+            MTLVertexAttributeDescriptor *ad = vd.attributes[a];
+            if (ad && ad.format != MTLVertexFormatInvalid)
+                return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex input attributes are not supported by the constant VS subset");
+        }
+    }
+    nvmtl_air_render_pipeline_t *sp = NULL;
+    char perr[256];
+    perr[0] = 0;
+    const int prc = nvmtl_air_render_pipeline_create(
+        (const uint8_t *)vf->_spirv.bytes, vf->_spirv.length,
+        (const uint8_t *)ff->_spirv.bytes, ff->_spirv.length, &sp, perr, sizeof perr);
+    if (prc != NVMTL_AIR_RENDER_OK)
+        return nvmtl_fail(err, [NSString stringWithFormat:
+            @"strict AIR render pipeline refused: %s (no legacy SPIR-V/translator fallback)",
+            perr[0] ? perr : nvmtl_air_render_status_str(prc)]);
+    NVMTLRenderPipelineState *ps = [NVMTLRenderPipelineState new];
+    ps->_strictPipeline = sp;
+    ps->_strictOnly = YES;
+    ps->_descriptor = [d copy];
+    ps->_vname = vf->_fname;
+    ps->_fname = ff->_fname;
+    ps->_blend = [NSString stringWithFormat:@"strict opaque color mask 0x%x fmt %lu", 0xFu, (unsigned long)ca0.pixelFormat];
+    nvlog("newRenderPipelineStateWithDescriptor: %s / %s -> %p (strict native NVSC graphics pipeline, offline capture only)",
+          vf->_fname.UTF8String, ff->_fname.UTF8String, (__bridge void *)ps);
+    return ps;
+}
+
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
     if (err) *err = nil;
     if (nvmtl_air_native_only())
-        return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d));
+        return nvmtl_strict_new_render_pipeline(d, err);
     // Work on a copy: some descriptor getters (vertexLinkedFunctions, ...) create their object on first read, and the
     // caller's descriptor then no longer equals a fresh one. Apple's GL keys its built-in (blit) pipelines by the
     // descriptor it passed here, so every blit missed and built a new pipeline.
@@ -2905,7 +3055,12 @@ static NSString *nvmtl_strict_compute_pipeline_why(id<MTLFunction> fn) {
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
-    if (nvmtl_air_native_only()) { if (r) *r = nil; return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d)); }
+    if (nvmtl_air_native_only()) {
+        if (r) *r = nil;
+        if (o != MTLPipelineOptionNone)
+            return nvmtl_fail(err, @"strict AIR mode: render pipeline options are not supported (no legacy SPIR-V/translator fallback)");
+        return nvmtl_strict_new_render_pipeline(d, err);
+    }
     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) { if (r) *r = nil; return nil; }
     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_render(d));
