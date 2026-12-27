@@ -268,3 +268,22 @@ remaining live object.
   or force push.
 - **Rollback:** delete the seven Item 337 files or revert this commit; no
   existing public file, gate, kernel/kext or default path is modified.
+
+
+## 7. Pull request record
+
+- **PR:** #292 `item337: integrate native 3D/3E/3F/3G C ABI with real 2I/2L captures`
+  <https://github.com/AgnoyZ/nullarc/pull/292> (base `main`, head
+  `AgnoyZ/item337-native-integration`, baseline `550c62a7`).
+- **Dependency state at submission:** prerequisite PRs #288 (3D), #289 (3E),
+  #291 (3F), #285 (3G) are not merged into `main`; the PR contains only its
+  seven Item 337 files and the runner explicitly reports missing prerequisites
+  on bare `main` instead of passing.
+- **Verified locally (offline CPU only, `nice -n 15`, single-threaded):**
+  release + ASan/UBSan `1074 checks / 0 failures` with byte-identical evidence
+  lines; `integration.o` 40/40 declared API functions, 80 allowlisted imports,
+  zero forbidden symbols/strings; 31/31 required real-module symbols linked;
+  release `otool -L` only `/usr/lib/libSystem.B.dylib`; zero dlopen/dlsym/
+  weak/reexport imports; source/fallback, privacy and path audits OK; focused
+  regressions Item 323/325/326/333 passed.
+- **Hardware / frontend / deployment:** none performed or claimed.
