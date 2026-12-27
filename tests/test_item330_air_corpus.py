@@ -955,11 +955,38 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
     if report["stages"]["air_decode"]["attempted"] > 0:
         eq(report["stages"]["air_decode"]["success"] + report["stages"]["air_decode"]["failure"],
            report["stages"]["air_decode"]["attempted"], "real decode outcomes sum")
-    # Baseline expectation from the measured Apple AIR: strict decoder refuses block 13.
-    reasons = report["stages"]["air_decode"]["failure_reasons"]
-    if report["stages"]["air_decode"]["failure"] > 0:
-        check(any(r.startswith("decode_unsupported_block:block=13") for r in reasons),
-              "real decode first failure reason is unsupported block 13")
+    # Measured Apple AIR baseline after Item 336 block-13 support: every attempted
+    # real entry fails closed at the later block-17 semantic gate, block 13 is no
+    # longer the first error and no entry is reported as a decode success.
+    air = report["stages"]["air_decode"]
+    reasons = air["failure_reasons"]
+    if air["attempted"] > 0:
+        eq(air["success"], 0, "real decode success remains 0 (fail-closed)")
+        eq(air["failure"], air["attempted"], "real decode failures equal attempts")
+        check(not any("block=13" in r for r in reasons),
+              "real decode block 13 is no longer the first error")
+        eq(reasons, {"decode_semantic_limit:block=17:record=1": air["attempted"]},
+           "real decode measured block 17 first-error distribution")
+    # Full 19-file/187-entry baseline recorded by Item 336 for the same manifest:
+    # AIR decode 0/187 success with the measured block-17 first-error distribution;
+    # NIR and real ACO ISA remain not attempted with null rates.
+    corpus = json.loads((ROOT / "docs" / "item336-air-block13-summary.json").read_text(encoding="utf-8"))
+    after = corpus["stage_comparison"]["after"]
+    eq(after["air_decode"]["attempted"], 187, "full corpus AIR attempted 187")
+    eq(after["air_decode"]["success"], 0, "full corpus AIR success 0/187")
+    eq(after["air_decode"]["failure"], 187, "full corpus AIR failure 187/187")
+    eq(after["air_decode"]["failure_reasons"],
+       {"decode_semantic_limit:block=17:record=1": 181,
+        "decode_unsupported_semantic:block=17:record=18": 3,
+        "decode_unsupported_semantic:block=17:record=8": 3},
+       "full corpus measured block 17 first-error distribution")
+    check(not any("block=13" in r for r in after["air_decode"]["failure_reasons"]),
+          "full corpus block 13 is no longer the first error")
+    for stage in ("nir", "aco_isa"):
+        eq(after[stage]["status"], "not_attempted", f"full corpus {stage} not attempted")
+        eq(after[stage]["attempted"], 0, f"full corpus {stage} attempted 0")
+        eq(after[stage]["success"], 0, f"full corpus {stage} success 0")
+        check(after[stage]["success_rate"] is None, f"full corpus {stage} null success_rate")
     mesa_ok, _ = T._mesa_libs_present(env.get("MESA_DIR") or "", env.get("MESA_BUILD") or "")
     if mesa_ok and T.NIR_DYLIB.is_file():
         eq(report["status"], "OK", "real corpus status OK with Mesa available")
@@ -974,6 +1001,11 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
         eq(code, 2, "real corpus exit 2 without Mesa")
         eq(report["stages"]["nir"]["status"], "unavailable", "real nir unavailable without Mesa")
         check(report["stages"]["nir"]["success_rate"] is None, "real nir null rate without Mesa")
+    for stage in ("nir", "aco_isa"):
+        stage_report = report["stages"][stage]
+        eq(stage_report["attempted"], 0, f"real {stage} attempted 0 while AIR decode fails")
+        eq(stage_report["success"], 0, f"real {stage} success 0")
+        check(stage_report["success_rate"] is None, f"real {stage} null success_rate")
     ev = report["dependency_evidence"]
     eq(ev["forbidden_dependency_matches_total"], 0, "real deps no forbidden")
     eq(ev["forbidden_undefined_matches_total"], 0, "real undefined no forbidden")
