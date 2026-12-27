@@ -5,8 +5,15 @@
 //  AMD Radeon 780M VCN 4.0.2 via phx_vcn::EncodeSession over PhxBringupVcnTransport
 //  (PHXN_VCN_F_COHERENT_MC | PHXN_VCN_F_ENCODE).
 //
-//  Registration, vtable packing, backtrace guard, and keyframe sync-flag semantics follow
+//  Registration, vtable packing, and keyframe sync-flag semantics follow
 //  nullmoth/nvidia-macos-driver vendor/nvenc/vt/nvencvt.c (MIT, Copyright (c) 2026 mickys).
+//  Late registration during VTCompressionSessionCreate follows upstream nvencvt.c's guard by
+//  default: a process whose first session already selected Apple's encoder must not switch to a
+//  different encoder for a later session (ffmpeg's parameter-set/frame two-session pattern).
+//  Only the exact UURemoteServer host process is allowed to register late, because NVMTLDriver
+//  maps during its first VideoToolbox call and there is no earlier injection point. The generic
+//  VTEncoderXPCService is intentionally not allow-listed: it is a shared system service whose
+//  process name does not identify the client application.
 //
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -949,6 +956,12 @@ bool insideCompressionSessionCreate() {
     return false;
 }
 
+// Exact bounded process name only; never match wildcards/"all"/"1". VTEncoderXPCService is
+// shared by arbitrary clients, so its name alone cannot authorize this late exception.
+bool late_encoder_registration_allowed(const char *proc) {
+    return proc && strcmp(proc, "UURemoteServer") == 0;
+}
+
 typedef OSStatus (*RegisterEncFn)(FourCharCode, CFDictionaryRef, void *);
 
 OSStatus registerOneEncoder(RegisterEncFn regFn, FourCharCode codec, CFStringRef implId,
@@ -1052,8 +1065,13 @@ int NVEncVT_Register(int rating) {
     if (proc && strcmp(proc, "VTDecoderXPCService") == 0)
         return 0;
 
-    // Guard against late plugin load mid-VTCompressionSessionCreate (mirrors nvencvt.c).
-    if (!getenv("PHXVCNVT_LATE") && insideCompressionSessionCreate())
+    // Preserve upstream nvencvt.c's late-registration guard for generic processes: VideoToolbox
+    // enumerates Metal while creating a session, which can load NVMTLDriver (and run its one-shot
+    // NMXVT_Register) after the first session already selected Apple's encoder. Switching a later
+    // session to our encoder then mixes Apple parameter sets with our slices (T7.06). The exact
+    // UU host processes are the only late-registration exception, because they need the one-shot
+    // registration for subsequent real sessions and expose no earlier injection point.
+    if (insideCompressionSessionCreate() && !late_encoder_registration_allowed(proc))
         return kVTCouldNotFindVideoEncoderErr;
 
     auto regFn =
