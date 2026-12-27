@@ -45,7 +45,7 @@
 ## 核心亮点
 
 - **120 Hz Metal 桌面与零拷贝显示管线** — WindowServer 在 Radeon 780M 上通过 DCN 3.1.4 实现第 3 层异步零拷贝扫描输出、HiDPI 缩放 `SurfaceShare`、BAR0 128 KiB 物理 VRAM 双缓冲硬件光标、可选 10-bit SDR（`ARGB2101010`）以及熄屏/切换模式后的 eDP 亮度精确恢复。
-- **双路径 Metal 执行：Mesa RADV + 原生 GFX11** — `v0.14.0` 保留的 `v0.13.0` 载荷提供生产级 Metal-over-Vulkan（Mesa RADV）路径（硬件光追 `512/512` 命中、持久校验着色器缓存、按应用同步策略），并包含可选 **原生 GFX11 PM4 + AIR → NIR → ACO** 后端（`libnullarc_air_nir.dylib`），已在实机验证原生计算、混合 Render+Blit CB、同 CB 多遍 RTT、窗口呈现，以及 Wave 17/18B 覆盖率矩阵 **10/10 全量原生（0 次 RADV 回退）**。生产环境的冷 AIR 解码仍使用随包 `air-runtime/libLLVM.dylib`；`main` 上 `v0.13.0` 之后的免 LLVM 解码与原生 G2 解耦工作仅离线、尚未接线。
+- **双路径 Metal 执行：Mesa RADV + 原生 GFX11** — `v0.14.0` 保留的 `v0.13.0` 载荷提供生产级 Metal-over-Vulkan（Mesa RADV）路径（硬件光追 `512/512` 命中、持久校验着色器缓存、按应用同步策略），并包含可选 **原生 GFX11 PM4 + AIR → NIR → ACO** 后端（`libnullarc_air_nir.dylib`），已在实机验证原生计算、混合 Render+Blit CB、同 CB 多遍 RTT、窗口呈现，以及 Wave 17/18B 覆盖率矩阵 **10/10 全量原生（0 次 RADV 回退）**。生产环境的冷 AIR 解码仍使用随包 `air-runtime/libLLVM.dylib`。
 - **VCN 4.0.2 VideoToolbox 硬件编解码** — 支持 H.264、HEVC 8-bit / Main10 P010 与 1080p AV1 硬件解码，以及 H.264 / HEVC 8-bit & Main10 P010 硬件编码，运行在 128 MiB 高 UMA 相干 arena（并支持可选动态 GPUVM BO）上，系统 GUI 无感自动注入（自动排除 WindowServer）。
 - **免 `phxdebug=1` 全内核态自举与严格 AMFI** — PSP 固件暂存与 MES/KIQ 启动由 `PhxBringup.kext`（`kKextBuild=36`，selector 128/129）在内核态直接完成，配合最小运行时 SIP（`0x803`）与 `NMTrust.kext` + AuxKC `NMTrustList.kext` 的 CDHash + 根属路径白名单，**无需 `AMFIPass.kext` 与 `amfi=0x80`**。
 - **Zen 4 温控、功耗与内核可观测性** — `SMCPhxSensor.kext` 只读发布 26 个 AppleSMC 键（零 `wrmsr`）；`PhxBringup` 内置 12 KiB root 只读内核日志环（`phx_log_dump`）与 SMU 13.0.4 STAPM/STT 遥测；`PhxCPPC.kext` 提供白名单 OEM DYTC 性能模式切换。
@@ -56,7 +56,7 @@
 
 ## 功能状态矩阵
 
-> **状态范围说明：** 标注 **实机验收** 的行描述 `v0.14.0` 中保留的 `v0.13.0` 载荷及其历史 Radeon 780M 证据。`v0.14.0` 新增安装器代码仅做离线验证；`v0.13.0` 之后 `main` 上的原生 G2 解耦与免 LLVM AIR 工作仅离线、尚未接线，且未随 `v0.14.0` 归档发布。离线测试绝不构成实机验收声明。
+> **验证范围**　下表的实机结果来自 `v0.14.0` 沿用的 `v0.13.0` 驱动。新版安装器和 `main` 的独立 Native Metal 路径分别做了离线测试。发布包尚未包含这条独立路径。
 
 | 子系统 | 状态 | 实机已验证能力与诚实边界 |
 |---|---|---|
@@ -64,8 +64,8 @@
 | **DCN 3.1.4 120 Hz 显示** | ✅ 实机验收 | 第 3 层异步零拷贝翻转、HiDPI `SurfaceShare`、BAR0 128 KiB VRAM 硬件光标、亮度状态机恢复、可选 10-bit SDR（`debug.phxfb_10bit`）。 |
 | **Metal over Mesa RADV** | ✅ 实机验收 | 日常桌面与 3D 应用、`NVC1`/`ag1`/`vkpipe1` 校验缓存、硬件光追（`VK_DESCRIPTOR_TYPE_MUTABLE_EXT`）、完整 `4800 MiB` 显存堆、Wave32 计算硬互锁、`app-profiles.conf`。 |
 | **原生 GFX11 计算与 Blit** | 🧪 Opt-In · 实机验收 | `NVMTL_COMPUTE_BACKEND=native`：VMID-B 深度 16 异步管线、P0 零拷贝（对比 RADV 提速 `1.50–1.63×`）、P1 MEC 间接派发、P2 2D 纹理、P3 MEC CP-DMA Blit 与混合 CB。 |
-| **原生 GFX11 渲染 G2** | 🧪 Opt-In · 实机验收 | `NVMTL_RENDER_G2=1`：同 CB 多遍 RTT 默认开启、真实应用 `135/135` 原生 draw、MTKView `8/8` 原生、窗口呈现（`surfshare_live_end=0`），`FC=1 GFX_TEX_EXT=1` 下 Wave 17/18B 达成 **10/10 原生 / 0 回退**。`v0.13.0` 之后 `main` 上的解耦契约/适配器仅离线、尚未接线（见下一行）。 |
-| **原生 G2 解耦（`main`，离线）** | 🧪 仅离线 · 未接线 | 默认关闭的 `NVMTL_RENDER_G2_STANDALONE` 门禁与审计（`#260`）、Stage 3A 管线形状/后端操作契约（`#262`）、Stage 3B 运行时适配器（`#266`）、原创纯 C 免 LLVM AIR 解码容器/2C 子集（`#263`/`#265`）以及受限 AIR 前端集成测试（`#269`）。无生产激活、不声明运行时独立性；生产冷 AIR 解码仍使用随包 `air-runtime/libLLVM.dylib` / `air-opt`。 |
+| **原生 GFX11 渲染 G2** | 🧪 Opt-In · 实机验收 | `NVMTL_RENDER_G2=1`：同 CB 多遍 RTT 默认开启、真实应用 `135/135` 原生 draw、MTKView `8/8` 原生、窗口呈现（`surfshare_live_end=0`），`FC=1 GFX_TEX_EXT=1` 下 Wave 17/18B 达成 **10/10 原生 / 0 回退**。 |
+| **Native Metal (`main`)** | 🧪 仅离线验证 | 严格 AIR 路径已接入有限的计算和渲染子集，覆盖解码、管线创建和命令准备。默认关闭。 |
 | **Stage 3 AIR → NIR → ACO** | 🧪 Opt-In · 实机验收 | 可选 `libnullarc_air_nir.dylib`（Graphics ABI v2：6 导出符号 / 3 个 `/usr/lib` 依赖）：覆盖计算与图形 VS/PS、tiled depth（`SW_64KB_Z_X`）与多类型 `fc_matrix` 位精确；在保留的 `v0.13.0` 载荷中 `FC` / `GFX_TEX_EXT` 保持 exact-`"1"` 可选启用。重新构建需要外部 Mesa 构建目录；生产冷 AIR 解码仍使用随包 LLVM 运行时（不声明独立运行）。受限 `#269` 测试仅离线、使用手写测试夹具（无 Mesa 时只跑元数据检查；仅当设置 `MESA_DIR`/`MESA_BUILD` 时编译前端）。 |
 | **VCN 4.0.2 VideoToolbox** | ✅ 实机验收 | H.264 / HEVC / Main10 P010 / 1080p AV1 硬解；H.264 / HEVC 硬编；系统 GUI 自动注入（`NVMTL_VCNVT=1`）。VP9 受 macOS x86_64 VT broker `-12906` 系统边界限制；B 帧编码暂缓。 |
 | **功耗、传感器与日志环** | ✅ 实机验收 | `SMCPhxSensor` 1.2.1（26 个只读 SMC 键，0 `wrmsr`）、`PhxBringup` 12 KiB 日志环 + `phx_log_dump`、SMU 13.0.4 STAPM/STT sysctl、`PhxCPPC` 1.0.4 OEM DYTC（`DUPF`）。空闲 GFXOFF 保持可选关闭（`debug.phx_gfxoff=0`）。 |
@@ -85,13 +85,15 @@
   - `NVMTLDriver.bundle`（`4220FE42`）、`libnullarc_air_nir.dylib`（`E9C202C9`，6 导出 / 3 个 `/usr/lib` 依赖）
   - `PhxBringup.kext` v2（`2B1E2E5B`，`kKextBuild=36`，181/256 sysctl OID，`phx-debug=No`）、`PhxAccel.kext` 0.3（`FCEA4C07`）、`NMTrust.kext` 1.0.0（`E5E800F4`）、`SMCPhxSensor.kext` 1.2.1（`C2B91AF3`）、`PhxCPPC.kext` 1.0.4（`48ED9675`）
   - 41 轮带安全门禁实机测试 **82/82 `GATE_OK`**、**0** GPU 故障 / **0** `device_lost` / **0** `mem_ref_pt`、`phx_log_dump` 0 内核错误、`nullarc_health_check.py --strict` **8/8 PASS**；该轮运行时离线 CI 为全绿（当前动态套件目录可通过 `python3 -B tools/nullarc_offline_ci.py --list` 查询）。
-- **`v0.13.0` 之后 `main`（仅离线，不作实机硬件声明）：** #264 no-copy 缓冲析构所有权、#265 免 LLVM AIR 2C 子集、#260/#262/#266 G2 依赖门禁/契约/未接线 Stage 3B 适配器、#268 离线测试构建原子发布、#269 受限 AIR 前端集成测试。上述均未作为新二进制随 `v0.14.0` 发布；生产冷 AIR 解码仍使用随包 `air-runtime/libLLVM.dylib` / `air-opt`，`NVMTL_RENDER_G2_STANDALONE` 保持未接线/默认关闭。
+- **主线独立 Native Metal**　在 [#282](https://github.com/AgnoyZ/nullarc/pull/282) 合入时，**107/107 套离线回归测试通过**。该数字统计测试套件。真实 Apple AIR 覆盖率与 GPU 像素回读仍待验证。
 
 </details>
 
 ---
 
 ## 系统架构
+
+### 已发布驱动（`v0.14.0`）
 
 ```mermaid
 flowchart TD
@@ -134,7 +136,31 @@ flowchart TD
 
 > `libnvmtl_translate.dylib`（Metal AIR → SPIR-V，LGPL-3.0，基于 `metal2vulkan`）随 NullMoth 插件预编译分发。`NVMTL` 前缀同样沿袭自 NullMoth，本项目并非 NVIDIA 驱动。
 
-> `NVMTLDriver.bundle` 内的生产冷 AIR 位码解码仍使用随包 `air-runtime/libLLVM.dylib`（以及 `air-opt` 回退）。`main` 上的免 LLVM AIR 解码器是离线、未接线的部分试点；不声明任何独立免 LLVM 运行时。
+### 独立 Native Metal 目标架构
+
+`NVMTLDriver.bundle` 是实现 Metal API 的用户态驱动。发布版默认走 RADV，冷启动解码 AIR 仍使用 `air-runtime/libLLVM.dylib` 或 `air-opt`。下图展示独立路径的目标架构。
+
+```mermaid
+flowchart TD
+  api["Metal.framework"] --> front["NVMTLDriver.bundle"]
+  front --> compiler["AIR → NIR → ACO"]
+  compiler -->|AMD ISA| pipeline["Pipeline state"]
+  front --> runtime["Device · Queue · CommandBuffer"]
+  runtime --> resources["Buffer · Texture · Heap"]
+  resources --> plan["Command plan"]
+  runtime --> plan
+  pipeline --> plan
+  plan --> pm4["GFX11 PM4"]
+  pm4 --> submit["XNU · PhxBringup"]
+  submit --> gpu["Radeon 780M"]
+  gpu -.->|Fence| runtime
+```
+
+**截至 2L 的离线验证**　手写位码样例覆盖缓冲区读取、加法和写回，以及从顶点缓冲区读取位置的三角形。测试检查 Mesa NIR/ACO 产物、Objective-C 管线创建和 PM4 命令准备。三角形覆盖范围由 CPU 参考实现核对。真实 Apple 编译器生成的 AIR 和端到端 GPU 执行仍待验证。
+
+[2I 计算管线](docs/item323-air-compute-capture.md) · [2J Apple AIR 验证](docs/item324-air-real-compute-acceptance.md) · [2K 渲染管线](docs/item325-air-render-capture.md) · [2L 三角形](docs/item326-air-triangle.md)
+
+**验收标准**　完整驱动的构建和运行必须零依赖 `metal2vulkan`、Vulkan 运行时（包括 RADV 和 Turnip）及 `libLLVM`。检查静态构建输入、直接和传递链接、动态加载及回退路径。在这些依赖均不存在的环境下，实机核对计算结果和渲染像素。
 
 ---
 
@@ -297,7 +323,7 @@ make test                 # 核心驱动、PMF、sysctl OID 容量与 surface �
 make test-security        # NMTrust 策略、CSPRNG、safe_fopen、Wave32 与描述符守卫
 make check-wave18b        # Wave 18B 多遍清屏、SceneKit 诊断与 FC 加固套件
 make test-nullarc-ctl     # 统一运维 CLI 隔离沙箱单测
-make test-item309-g2-stage3b  # Stage 3B G2 运行时适配器（纯 CPU，未接线）
+make test-item309-g2-stage3b  # 阶段 3B 运行时适配器（仅 CPU）
 
 # 受限 AIR 前端集成测试（#269；手写测试夹具；无 Mesa 时仅元数据检查；
 # 仅当 MESA_DIR/MESA_BUILD 指向外部 Mesa 构建树时编译前端）
@@ -329,7 +355,8 @@ python3 -B .github/scripts/privacy_audit.py
 
 | 阶段 | 重点目标 | 状态 |
 |---|---|---|
-| **`v0.13.0` 之后 `main`（离线）** | 原生 G2 解耦阶段 1/3A/3B、受限免 LLVM AIR 解码与前端集成测试（`#269`）、剩余 SceneKit 1x 阻塞审计；`NVMTL_RENDER_G2_STANDALONE` 未接线/默认关闭，生产冷 AIR 解码仍需 `air-runtime/libLLVM.dylib`。 | 🧪 仅离线 |
+| **Native Metal 2M–2P** | 顶点颜色插值（2M）、独立构建（2N）、Apple AIR 渲染样例（2O）和系统 `metallib` 覆盖率统计（2P）。 | 开发中 |
+| **Native Metal 3D–3G** | 设备与队列生命周期（3D）、资源所有权（3E）、统一命令规划（3F）、同步与提交（3G）。 | 开发中 |
 | **Wave 19** | GFX11 tiled 4x MSAA 原生渲染与 Resolve（`SW_64KB_R_X/S_X/D_X`、`SQ_RSRC_IMG_2D_MSAA`）。 | 📋 规划中 |
 | **功耗与韧性** | 默认安全的 GFXOFF / SDMA0 空闲驻留策略与 GPU 挂起隔离韧性加固。 | 📋 规划中 |
 | **硬件泛化** | 推进更多 RDNA 3 / RDNA 3.5 型号实机点亮（`760M`、`740M`、`890M`、`RX 7000`）。 | 📋 规划中 |
@@ -339,7 +366,8 @@ python3 -B .github/scripts/privacy_audit.py
 <summary><b>版本演进时间线（<code>v0.4.0</code> → <code>v0.14.0</code> + <code>main</code>）</b></summary>
 
 - **[`v0.14.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.14.0)（2026-12-26，标记 `7de0bfa`，PR #267）：** 基于保留 `v0.13.0` 载荷的自包含安装器发布——归档根目录新增 `./nullarc-ctl`、根目录 `./install.sh`（`setup "$@"` 薄封装，默认 `--dry-run`）、`tools/nullarc_ctl/*.py`（含 `transaction.py`）与 `tools/security/gen-cdhash-manifest.py`；统一事务化 `setup` 包含全阶段预检、staging 信任列表/AuxKC 校验、fsync 持久备份、自动逆序回滚与恢复命令；`install/` 旧脚本逐字节保留。68 条 manifest 记录（66 个普通文件 + 2 个符号链接）；56/56 项 `v0.13.0` 载荷记录逐字节一致；归档 SHA-256 `0c3578ad869c838ffc6f49b6e77824550783b955d7a770e2763cf6a1ba42c012`；仅离线验证（144 项测试，含 32 项事务测试，以及可复现性、隐私、安全解压）——不作实机验证声明，不声明新驱动特性。
-- **`v0.14.0` 之后的 `main`（仅离线，PR #268/#269/#266）：** #268 离线测试构建加载器（编译器成功门禁 + 共享测试二进制原子发布）；#269 受限 AIR 文本前端集成测试（手写夹具；无 Mesa 时只做元数据/负向检查；完整前端编译仅在外部 `MESA_DIR`/`MESA_BUILD` 可用时运行；无生产改动）；#266 Stage 3B G2 运行时适配器（未接线、默认关闭）。标记源码中更早的 `main` 工作（`#260`/`#262`/`#263`/`#265`、`#264` 缓冲生命周期、Wave 18B）仅为源码/离线或历史证据，**不**在保留的 `v0.14.0` 二进制载荷中；生产冷 AIR 解码仍使用随包 `air-runtime/libLLVM.dylib` / `air-opt`；不声明独立或免 LLVM 运行时。
+- 此前的工作包括 G2 契约（#260、#262、#266）、缓冲区所有权（#264）、AIR 解析及前端（#263、#265、#269）和测试构建产物的原子发布（#268）。
+- **`main` · Native Metal** — G2 绘制校验（3C）、严格 AIR 加载与缓存、计算和渲染管线测试、三角形 CPU 参考验证。独立路径默认关闭。 [#272](https://github.com/AgnoyZ/nullarc/pull/272) · [#276](https://github.com/AgnoyZ/nullarc/pull/276) · [#279](https://github.com/AgnoyZ/nullarc/pull/279) · [#280](https://github.com/AgnoyZ/nullarc/pull/280) · [#281](https://github.com/AgnoyZ/nullarc/pull/281) · [#282](https://github.com/AgnoyZ/nullarc/pull/282)
 - **`v0.13.0` 之后（`main` Wave 18B，PR #233–#237，历史实机验收 `0bde7dfc`）：** Multipass G0 清屏前缀闭环、per-draw Set-0 纹理/采样器表、SceneKit 32 槽位稀疏缓冲重映射（`vbuf_slot_oob` 清零）、多类型 `fc_matrix` 实机位精确、**Wave 17 10 场景覆盖矩阵 10/10 全量原生零回退**；仅为历史硬件证据（未针对 `v0.14.0` 重跑）。
 - **[`v0.13.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.13.0)（Waves 15–18A，PR #205–#232）：** G2 同 CB 多遍 RTT 默认开启、真实应用 `135/135` 原生 draw、混合 Render+Blit CB、MTKView `8/8` 原生、Wave 18A 精确性修复（`point_sprite_coord` / `vfmt_matrix` / `fc_true`）、`PhxBringup 2B1E2E5B` 12 KiB 日志环 + 9 项 SMU13 STT sysctl、`PhxCPPC 1.0.4` OEM DYTC、RADV 恢复完整 `4800 MiB` 显存堆。
 - **[`v0.12.0`](https://github.com/AgnoyZ/nullarc/releases/tag/v0.12.0)（Waves 10–14E，PR #182–#204）：** 60 帧原生渲染与窗口呈现、4 阶段 `VMIDB_SHARED` E2E、G2 20 场景覆盖、`SurfaceShare` 零泄漏闭环、Graphics ABI v2（`libnullarc_air_nir.dylib` 6 导出）、`SMCPhxSensor 1.2.1`（26 键）。
