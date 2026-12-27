@@ -33,6 +33,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build" / "air_metadata"
@@ -40,45 +41,94 @@ AUDIT = BUILD / "audit"
 PREREQ = BUILD / "prereq"
 CC = os.environ.get("CC", "cc")
 
-ORIGIN_MAIN = "9e756b043781db7468b5de41de48da58b41ca3a8"
-LATEST_MAIN_BASE = "35fce1728b32faee15c698c04822d15be77a1866"
-PR293 = "576a72e48f2e2d2487ac34d4eb9f83ec3c1013a1"
-PR295 = "07b204107398ed1611794a928f5798a8b1826fc4"
-PR290 = "97ffc64f3c03ccdbbf5fc467625961ade77c1284"
+BASELINE = {
+    "origin_main": "9e756b043781db7468b5de41de48da58b41ca3a8",
+    "integration_main": "cc18f26828f96e2cd88f5ad8cad590797c1ce720",
+    "item336_pr": 293,
+    "item336_commit": "576a72e48f2e2d2487ac34d4eb9f83ec3c1013a1",
+    "item339_pr": 295,
+    "item339_commit": "07b204107398ed1611794a928f5798a8b1826fc4",
+    "item330_pr": 290,
+    "item330_commit": "97ffc64f3c03ccdbbf5fc467625961ade77c1284",
+}
+ORIGIN_MAIN = BASELINE["origin_main"]
+INTEGRATION_MAIN = BASELINE["integration_main"]
+PR293 = BASELINE["item336_commit"]
+PR295 = BASELINE["item339_commit"]
+PR290 = BASELINE["item330_commit"]
 ITEM339_DIGEST = "323640d96cc64fe1b2d9dc8239e3217ce1bbe91b1fc330066354112ac4f21c5b"
 
-PREREQ_FILES = {
-    "item290": (PR290, {
-        "tools/item330_air_corpus/air_corpus.py":
-            "c5d1a7a5320a9789d53caf8822a760aa807cd8c03aa6404cb5d4cea23d2b2782",
-        "tools/item330_air_corpus/air_corpus_probe.c":
-            "8faebbc27c5e9eb3411957e1d8cc26439e6540843e6b741cf0329b92c9590caf",
-        "tools/item330_air_corpus/build_probe.sh":
-            "9d01110626e66605ac8bf2d301af08167f8dcb4a4686dc0c32dea5efbf9f1beb",
-        "tools/item330_air_corpus/manifest.json":
-            "385076643971ebafdece76b7f41d8dcc2c2403e8466086899b90e4ee399ba64d",
-    }),
-    "item293": (PR293, {
-        "src/nmplugin/nvmtl_air_decode.c":
-            "0c5cc77703c64f1a05b53429201b63edff59bf175ed2c7005957c3904da4ca1a",
-        "src/nmplugin/nvmtl_air_decode.h":
-            "b0192f3829190bee73bd0eb23994e408990421eefd31edb42c61ea821e007902",
-        "tests/test_item336_air_block13.c":
-            "391fd3cd03f6512e410b9d8ca4c59f544a68dae089a3bcbbe415437743d2c645",
-        "tests/test_item336_air_block13.py":
-            "d7b35cc5f845d5cf37ed8053638514d6f245a944b1d698658cc2a6eb76e50ccd",
-    }),
-    "item295": (PR295, {
-        "src/nmplugin/nvmtl_air_decode.c":
-            "59fbcdeb7bad1f70ed516aa1f246424416b92ef1fab7d0424f08f66a3b5eb469",
-        "src/nmplugin/nvmtl_air_decode.h":
-            "99709e63f1153d7ef735077766dc65aafd3bb05a2556abbdcabb04e3d7130e6a",
-        "tests/test_item339_air_type_table.c":
-            "022f99875aa22cdfd14bb81ea7c6bd4a1fe1c97db5f24456b2bd2c6f2c1b1ab0",
-        "tests/test_item339_air_type_table.py":
-            "359a07b9b039e7e600a577c81f7145c1596ea803d46b94bbb0d3e797550495cf",
-    }),
+# Fixed hashes of the real integrated main source files used by this test.
+# Old prerequisite commits are never overlaid onto production source.
+EXPECTED_DEP_SHA256 = {
+    "src/nmplugin/nvmtl_air_decode.c":
+        "ee55e7c095ff4f635d7bfd02e2bf35ab1bda3aa825c3d91a33a6c795010b53bf",
+    "src/nmplugin/nvmtl_air_decode.h":
+        "bf5102a8a5c72f459281ae597b867f20e3127e9f63ffd2d3aea0d5a4a260ee03",
+    "tests/test_air_decode_bitstream.c":
+        "0af489d9cdc896d06d7c6c6c0f7120ebe715755db2daea3de646118e6cbd3b78",
+    "tests/test_air_decode_semantic.c":
+        "67a36deef42f03959ebf2097ea1bc6e979e91d194a3571380a85072b4ef2239c",
+    "tests/test_item336_air_block13.c":
+        "391fd3cd03f6512e410b9d8ca4c59f544a68dae089a3bcbbe415437743d2c645",
+    "tests/test_item339_air_type_table.c":
+        "dbd3bacc3766af992fb22c08fa0233c976d73a78585d4233c7ac5e615d15aba7",
+    "tools/item330_air_corpus/air_corpus.py":
+        "c5d1a7a5320a9789d53caf8822a760aa807cd8c03aa6404cb5d4cea23d2b2782",
+    "tools/item330_air_corpus/air_corpus_probe.c":
+        "8faebbc27c5e9eb3411957e1d8cc26439e6540843e6b741cf0329b92c9590caf",
+    "tools/item330_air_corpus/build_probe.sh":
+        "9d01110626e66605ac8bf2d301af08167f8dcb4a4686dc0c32dea5efbf9f1beb",
+    "tools/item330_air_corpus/manifest.json":
+        "385076643971ebafdece76b7f41d8dcc2c2403e8466086899b90e4ee399ba64d",
 }
+
+AIR_METADATA_SOURCE_PATHS = frozenset({
+    "src/nmplugin/air_metadata.c",
+    "src/nmplugin/air_metadata.h",
+})
+AIR_METADATA_READONLY_INTERFACES = frozenset({
+    "NVMTL_AIR_DECODE_ERR_ARG",
+    "NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE",
+    "NVMTL_AIR_DECODE_ERR_MALFORMED",
+    "NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT",
+    "NVMTL_AIR_DECODE_ERR_TRUNCATED",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_BLOCK",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC",
+    "NVMTL_AIR_DECODE_OK",
+    "NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID",
+    "NVMTL_AIR_SEM_MAX_MD_OPERANDS",
+    "NVMTL_AIR_SEM_MAX_STRING",
+    "NVMTL_AIR_SEM_MD_NODE",
+    "NVMTL_AIR_SEM_MD_STRING",
+    "NVMTL_AIR_SEM_MD_VALUE",
+    "NVMTL_AIR_SEM_STAGE_FRAGMENT",
+    "NVMTL_AIR_SEM_STAGE_KERNEL",
+    "NVMTL_AIR_SEM_STAGE_NONE",
+    "NVMTL_AIR_SEM_STAGE_VERTEX",
+    "nvmtl_air_decode_error_t",
+    "nvmtl_air_sem_md_t",
+})
+AIR_METADATA_FORBIDDEN_TOKENS = (
+    "nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+    "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+    "nvmtl_air_constants",
+)
+AIR_METADATA_FORBIDDEN_NEEDLES = (
+    "libLLVM", "air-opt", "libvulkan", "libnvmtl_translate",
+    "metal2vulkan", "nvmtl_cache_",
+)
+PR_FILES = [
+    "src/nmplugin/air_metadata.c",
+    "src/nmplugin/air_metadata.h",
+    "tests/test_air_metadata.c",
+    "tests/test_air_metadata.py",
+    "tests/test_item303_air_decode_boundary.py",
+    "tests/test_item316_air_real_decode.py",
+    "tests/test_item318_air_strict_loader.py",
+    "tests/test_item319_air_buffer_ops.py",
+]
 
 EXPECTED_REPLAY = {
     "entries": 187, "ok": 187, "structural_reject": 0, "bind_ok": 187,
@@ -532,34 +582,224 @@ def git_rev(ref: str) -> str | None:
     return p.stdout.strip() if p.returncode == 0 else None
 
 
-def ensure_prereq(fail) -> dict:
-    out = {}
-    for name, (commit, files) in PREREQ_FILES.items():
-        base = PREREQ / name
-        if any(not (base / rel).is_file() for rel in files):
-            base.mkdir(parents=True, exist_ok=True)
-            paths = sorted(files.keys())
-            p = subprocess.run(["git", "archive", commit, "--"] + paths,
-                               cwd=str(ROOT), stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE)
-            if p.returncode != 0:
-                fail(f"cannot extract prereq {name} {commit}: {p.stderr.decode()[:200]}")
-                continue
-            import io, tarfile
-            with tarfile.open(fileobj=io.BytesIO(p.stdout), mode="r:") as tf:
-                tf.extractall(base)
-        hashes = {}
-        for rel, want in files.items():
-            fp = base / rel
-            if not fp.is_file():
-                fail(f"prereq missing {name}/{rel}")
-                continue
-            got = sha256_file(fp)
-            hashes[rel] = got
-            if got != want:
-                fail(f"prereq hash drift {name}/{rel}: {got} != {want}")
-        out[name] = {"commit": commit, "sha256": hashes}
-    return out
+def resolve_source_tree() -> pathlib.Path:
+    header = ROOT / "src" / "nmplugin" / "nvmtl_air_decode.h"
+    tool = ROOT / "tools" / "item330_air_corpus" / "air_corpus.py"
+    if not header.is_file() or not tool.is_file():
+        raise SystemExit(
+            "DRIFT: merged prerequisite sources missing; refusing old overlay")
+    text = header.read_text(encoding="utf-8")
+    for tok in ("NVMTL_AIR_SEM_TYPE_STRUCT",
+                "NVMTL_AIR_SEM_MAX_STRUCT_FIELDS",
+                "NVMTL_AIR_SEM_MAX_ATTR_GROUPS"):
+        if tok not in text:
+            raise SystemExit(
+                f"DRIFT: merged main header missing prerequisite marker {tok!r}; "
+                "refusing old overlay")
+    return ROOT
+
+
+def verify_dependency_hashes(fail) -> dict:
+    hashes = {}
+    for rel, want in EXPECTED_DEP_SHA256.items():
+        fp = ROOT / rel
+        if not fp.is_file():
+            fail(f"DRIFT: missing merged dependency source {rel}")
+            continue
+        got = sha256_file(fp)
+        hashes[rel] = got
+        if got != want:
+            fail(f"DRIFT: {rel} sha256 {got} != {want}")
+    return hashes
+
+
+def strip_c_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    return text
+
+
+def parse_public_decoder_header(header_text: str) -> dict:
+    code = strip_c_comments(header_text)
+    macros = set(re.findall(
+        r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)", code))
+    typedefs = set(m.group(1) for m in re.finditer(
+        r"typedef\s+(?:struct|enum|union)\b[^;{]*\{.*?\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;",
+        code, re.S))
+    typedefs |= set(m.group(2) for m in re.finditer(
+        r"typedef\s+(?!struct\b|enum\b|union\b)([^;]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
+        code))
+    enums = set()
+    for m in re.finditer(
+            r"(?:typedef\s+)?enum\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\{(.*?)\}\s*[A-Za-z_][A-Za-z0-9_]*\s*;",
+            code, re.S):
+        for item in m.group(1).split(","):
+            em = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)", item)
+            if em:
+                enums.add(em.group(1))
+    functions = set(re.findall(
+        r"\b(nvmtl_air_decode_[A-Za-z0-9_]*)\s*\([^;{}]*\)\s*;", code))
+    return {"macros": macros, "typedefs": typedefs, "enum_constants": enums,
+            "functions": functions}
+
+
+DECODER_INTERFACE_RE = re.compile(
+    r"\b(?:nvmtl_air_decode[A-Za-z0-9_]*|nvmtl_air_sem[A-Za-z0-9_]*|"
+    r"NVMTL_AIR_DECODE[A-Za-z0-9_]*|NVMTL_AIR_SEM[A-Za-z0-9_]*)\b")
+FILE_IO_CALL_RE = re.compile(
+    r"\b(?:fopen|fopen64|freopen|fdopen|fread|fwrite|fgetc|fputc|fgets|fputs|"
+    r"fprintf|fscanf|fclose|fflush|fseek|ftell|rewind|open|openat|creat|read|"
+    r"write|pread|pwrite|preadv|pwritev|lseek|lseek64|stat|lstat|fstat|access|"
+    r"unlink|unlinkat|remove|rename|renameat|mkdir|rmdir|opendir|readdir|"
+    r"closedir|mmap|munmap|msync|dup|dup2|fcntl|ioctl|truncate|ftruncate|"
+    r"chmod|chown|link|symlink|readlink|tmpfile|mkstemp|mkdtemp|scandir|glob|"
+    r"syscall)\s*\(")
+FILE_IO_INCLUDE_RE = re.compile(
+    r'#\s*include\s*[<"](?:stdio|fcntl|unistd|sys/stat|sys/mman|sys/file|'
+    r'sys/ioctl|dirent|aio)\.h[>"]')
+FORBIDDEN_SOURCE_PATTERNS = (
+    ("dlopen call", r"\bdlopen\s*\("),
+    ("dlsym call", r"\bdlsym\s*\("),
+    ("posix_spawn call", r"\bposix_spawn[A-Za-z0-9_]*\s*\("),
+    ("popen/system call", r"\b(?:popen|system)\s*\("),
+    ("getenv call", r"\b(?:getenv|setenv|unsetenv)\s*\("),
+    ("LLVM call", r"\bLLVM[A-Za-z0-9_]*\s*\("),
+    ("vk call", r"\bvk[A-Z][A-Za-z0-9_]*\s*\("),
+    ("LLVM include", r'#\s*include\s*[<"]llvm'),
+    ("Vulkan include", r'#\s*include\s*[<"]vulkan'),
+    ("IOKit include", r'#\s*include\s*[<"]IOKit'),
+    ("dlfcn include", r'#\s*include\s*<dlfcn\.h>'),
+    ("spawn include", r'#\s*include\s*<spawn\.h>'),
+)
+O2_ALLOWED_UNDEFINED = frozenset({
+    "____chkstk_darwin", "___bzero", "___stack_chk_fail",
+    "___stack_chk_guard", "_strcmp", "_memcpy", "_memmove", "_memset",
+    "___memset_chk", "___memcpy_chk", "___memmove_chk",
+})
+
+
+def air_metadata_reference(text: str) -> bool:
+    return ("nvmtl_air_metadata" in text or "air_metadata.h" in text or
+            "air_metadata.c" in text)
+
+
+def air_metadata_module_source_failures(dec_header_text: str, air_c: str,
+                                        air_h: str) -> list[str]:
+    failures: list[str] = []
+    info = parse_public_decoder_header(dec_header_text)
+    declared = (info["macros"] | info["enum_constants"] |
+                info["typedefs"] | info["functions"])
+    for name, text in (("air_metadata.c", air_c), ("air_metadata.h", air_h)):
+        code = strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        for token in sorted(set(DECODER_INTERFACE_RE.findall(scan))):
+            if token not in AIR_METADATA_READONLY_INTERFACES:
+                if token in declared:
+                    failures.append(
+                        f"air_metadata module must not reference {token}: {name}")
+                else:
+                    failures.append(
+                        f"air_metadata module {name} references undeclared decoder interface: {token}")
+            elif token not in declared:
+                failures.append(
+                    f"air_metadata module {name} references undeclared decoder interface: {token}")
+        for m in FILE_IO_CALL_RE.finditer(code):
+            fn = m.group(0).split("(", 1)[0].strip()
+            failures.append(f"air_metadata module {name} contains forbidden file I/O call: {fn}")
+        for m in FILE_IO_INCLUDE_RE.finditer(code):
+            failures.append(
+                f"air_metadata module {name} contains forbidden file I/O include: {m.group(0)}")
+        if re.search(r"\b(?:FILE|DIR|struct\s+stat)\b", code):
+            failures.append(f"air_metadata module {name} references file I/O type")
+        for bad in AIR_METADATA_FORBIDDEN_TOKENS:
+            if bad in code:
+                failures.append(f"air_metadata module must not reference {bad}: {name}")
+        for label, pat in FORBIDDEN_SOURCE_PATTERNS:
+            if re.search(pat, code):
+                failures.append(f"air_metadata module {name} contains forbidden {label}")
+        for needle in AIR_METADATA_FORBIDDEN_NEEDLES:
+            if needle in text:
+                failures.append(
+                    f"air_metadata module {name} contains forbidden string {needle!r}")
+    return failures
+
+
+def scan_production_wiring(root: pathlib.Path) -> list[str]:
+    failures: list[str] = []
+    plugin_dir = root / "src" / "nmplugin"
+    if not plugin_dir.is_dir():
+        return ["missing src/nmplugin directory"]
+    for p in sorted(plugin_dir.iterdir()):
+        if not p.is_file() or p.suffix not in (".c", ".h", ".m", ".mm"):
+            continue
+        rel = p.relative_to(root).as_posix()
+        text = p.read_text(encoding="utf-8", errors="replace")
+        # Wiring checks run before allowed-module special branches.
+        if rel not in AIR_METADATA_SOURCE_PATHS and air_metadata_reference(text):
+            failures.append(
+                f"air_metadata module must stay unwired; production file references it: {p.name}")
+    return failures
+
+
+_AIR_METADATA_FIXTURE_C = (
+    '#include "air_metadata.h"\n'
+    'int nv_fixture(const nvmtl_air_sem_md_t *md, nvmtl_air_decode_error_t *err) {\n'
+    '    if (!md || !err) return NVMTL_AIR_DECODE_ERR_ARG;\n'
+    '    return NVMTL_AIR_DECODE_OK;\n'
+    '}\n')
+_AIR_METADATA_FIXTURE_H = ('#include "nvmtl_air_decode.h"\n'
+                           '#define NV_FIXTURE_MAX NVMTL_AIR_SEM_MAX_STRING\n')
+
+
+def audit_air_metadata_readonly_fixtures(failures: list[str]) -> None:
+    dec_h = read("src/nmplugin/nvmtl_air_decode.h")
+    if air_metadata_module_source_failures(dec_h, _AIR_METADATA_FIXTURE_C,
+                                            _AIR_METADATA_FIXTURE_H):
+        failures.append("air_metadata read-only positive fixture failed")
+    cases = (
+        ("undeclared decoder interface",
+         _AIR_METADATA_FIXTURE_C +
+         "\n#if 0\nextern int nvmtl_air_decode_undeclared_probe(void);\n#endif\n",
+         _AIR_METADATA_FIXTURE_H,
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_probe"),
+        ("header undeclared decoder interface", _AIR_METADATA_FIXTURE_C,
+         _AIR_METADATA_FIXTURE_H +
+         "\nextern int nvmtl_air_decode_undeclared_hdr_probe(void);\n",
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_hdr_probe"),
+        ("unexecuted branch file I/O",
+         _AIR_METADATA_FIXTURE_C +
+         '\nstatic void dead_io(void) { if (0) { extern long write(int, const void *, unsigned long); (void)write(1, "", 0); } }\n',
+         _AIR_METADATA_FIXTURE_H, "forbidden file I/O call: write"),
+        ("header file I/O", _AIR_METADATA_FIXTURE_C,
+         _AIR_METADATA_FIXTURE_H + "\n#include <stdio.h>\n",
+         "forbidden file I/O include"),
+    )
+    for label, c_text, h_text, needle in cases:
+        got = air_metadata_module_source_failures(dec_h, c_text, h_text)
+        if not any(needle in msg for msg in got):
+            failures.append(
+                f"air_metadata fixture {label!r} missing expected failure {needle!r}; got={got}")
+        if any("DRIFT:" in msg or "compile failed" in msg for msg in got):
+            failures.append(f"air_metadata fixture {label!r} used drift/compile error: {got}")
+    with tempfile.TemporaryDirectory(prefix="air-metadata-wiring-") as td:
+        root = pathlib.Path(td)
+        plugin = root / "src" / "nmplugin"
+        plugin.mkdir(parents=True)
+        (plugin / "nvmtl_air_decode.h").write_text(dec_h, encoding="utf-8")
+        (plugin / "air_metadata.c").write_text(_AIR_METADATA_FIXTURE_C, encoding="utf-8")
+        (plugin / "air_metadata.h").write_text(_AIR_METADATA_FIXTURE_H, encoding="utf-8")
+        if scan_production_wiring(root):
+            failures.append("air_metadata wiring positive fixture failed")
+        for name in ("NVMTLLibraryLoad.m", "nvmtl_air_gateway.c",
+                     "nvmtl_air_loader_strict.c"):
+            path = plugin / name
+            path.write_text("/* negative fixture */ nvmtl_air_metadata_init\n", encoding="utf-8")
+            got = scan_production_wiring(root)
+            if not any(name in msg and
+                       "air_metadata module must stay unwired; production file references it" in msg
+                       for msg in got):
+                failures.append(f"air_metadata wiring fixture {name} not rejected; got={got}")
+            path.unlink()
 
 
 def main() -> int:
@@ -578,10 +818,13 @@ def main() -> int:
     AUDIT.mkdir(parents=True, exist_ok=True)
     PREREQ.mkdir(parents=True, exist_ok=True)
 
-    # 1. Baseline refs and isolated prereq hashes. The task started at
-    # 9e756b04; the latest main moved to 35fce17 (PR #287 item329, unrelated
-    # fixture files). This branch is fast-forwarded onto that latest main for
-    # a clean PR range; unrelated drift is recorded, dependency refs must match.
+    # 1. Baseline refs, real integrated main source contract and fixed hashes.
+    # The task started at 9e756b04; real main merged PR #298 at cc18f268.
+    # Dependency test inputs are the actual merged main files (no old overlay).
+    try:
+        resolve_source_tree()
+    except SystemExit as exc:
+        fail(str(exc))
     baseline = {}
     for ref, want in (("576a72e4", PR293), ("07b20410", PR295),
                       ("97ffc64f", PR290)):
@@ -592,39 +835,38 @@ def main() -> int:
     head = git_rev("HEAD")
     baseline["HEAD"] = head
     for label, want in (("recorded origin/main", ORIGIN_MAIN),
-                        ("latest main base", LATEST_MAIN_BASE)):
+                        ("integration main", INTEGRATION_MAIN)):
         if head is None or run(["git", "merge-base", "--is-ancestor", want, head],
                                timeout=30).returncode != 0:
             fail(f"HEAD {head} does not contain {label} {want}")
     observed_origin_main = git_rev("origin/main")
     drift = None
-    if observed_origin_main != ORIGIN_MAIN:
+    if observed_origin_main != INTEGRATION_MAIN:
         drift = {
             "recorded_origin_main": ORIGIN_MAIN,
-            "latest_main_base": LATEST_MAIN_BASE,
+            "integration_main": INTEGRATION_MAIN,
             "observed_origin_main": observed_origin_main,
             "observed_head": git_rev("origin/main^{commit}"),
-            "reason": "origin/main advanced after task start via PR #287 item329 render fixtures (unrelated); branch fast-forwarded onto latest main for PR range",
-            "handling": "recorded unrelated drift, continued; branch contains latest main base, no dependency commits merged",
+            "reason": "origin/main advanced beyond the recorded integration main cc18f268 (unrelated drift; reported, not merged)",
+            "handling": "recorded drift; branch contains integration main cc18f268; dependency files pinned by fixed SHA-256",
         }
-        notes.append("origin/main advanced after task start: %s -> %s (PR #287 item329, unrelated); branch based on latest main"
-                     % (ORIGIN_MAIN, observed_origin_main))
-        print(f"DRIFT recorded: origin/main={ORIGIN_MAIN} -> observed {observed_origin_main}; "
-              "branch based on latest main, unrelated PR #287 files only")
-    prereq_hashes = ensure_prereq(fail)
+        notes.append("origin/main advanced beyond integration main: %s -> %s"
+                     % (INTEGRATION_MAIN, observed_origin_main))
+        print(f"DRIFT recorded: origin/main={observed_origin_main} != integration {INTEGRATION_MAIN}")
+    dependency_hashes = verify_dependency_hashes(fail)
     summary["baseline"] = {
         "origin_main_recorded": ORIGIN_MAIN,
-        "latest_main_base": LATEST_MAIN_BASE,
+        "integration_main": INTEGRATION_MAIN,
         "origin_main_observed": observed_origin_main,
         "head": head,
         "pr293": baseline.get("576a72e4"),
         "pr295": baseline.get("07b20410"),
         "pr290": baseline.get("97ffc64f"),
         "origin_main_drift": drift,
-        "prereq_files": prereq_hashes,
+        "dependency_hashes": dependency_hashes,
     }
-    print("baseline: HEAD=%s recorded=%s latest_main=%s observed_origin_main=%s #293=%s #295=%s #290=%s prereq hashes OK"
-          % (head, ORIGIN_MAIN, LATEST_MAIN_BASE, observed_origin_main,
+    print("baseline: HEAD=%s recorded=%s integration_main=%s observed_origin_main=%s #293=%s #295=%s #290=%s pinned hashes OK"
+          % (head, ORIGIN_MAIN, INTEGRATION_MAIN, observed_origin_main,
              baseline.get("576a72e4"), baseline.get("07b20410"),
              baseline.get("97ffc64f")))
 
@@ -679,14 +921,10 @@ def main() -> int:
          "src/nmplugin", "test_air_decode_bitstream: OK", "bitstream"),
         ("tests/test_air_decode_semantic.c", "src/nmplugin/nvmtl_air_decode.c",
          "src/nmplugin", "test_air_decode_semantic: OK", "semantic"),
-        ("build/air_metadata/prereq/item295/tests/test_item339_air_type_table.c",
-         "build/air_metadata/prereq/item295/src/nmplugin/nvmtl_air_decode.c",
-         "build/air_metadata/prereq/item295/src/nmplugin",
-         "test_item339_air_type_table: OK", "item339_type_table"),
-        ("build/air_metadata/prereq/item293/tests/test_item336_air_block13.c",
-         "build/air_metadata/prereq/item293/src/nmplugin/nvmtl_air_decode.c",
-         "build/air_metadata/prereq/item293/src/nmplugin",
-         "test_item336_air_block13: OK", "item336_block13"),
+        ("tests/test_item339_air_type_table.c", "src/nmplugin/nvmtl_air_decode.c",
+         "src/nmplugin", "test_item339_air_type_table: OK", "item339_type_table"),
+        ("tests/test_item336_air_block13.c", "src/nmplugin/nvmtl_air_decode.c",
+         "src/nmplugin", "test_item336_air_block13: OK", "item336_block13"),
     ]
     reg_results = {}
     for src, dec, inc, marker, label in reg_cases:
@@ -709,7 +947,7 @@ def main() -> int:
     replay_unavailable = False
     replay_summary = {}
     try:
-        tool = PREREQ / "item290" / "tools" / "item330_air_corpus"
+        tool = ROOT / "tools" / "item330_air_corpus"
         spec = importlib.util.spec_from_file_location("item290_air_corpus",
                                                       tool / "air_corpus.py")
         ac = importlib.util.module_from_spec(spec)
@@ -866,11 +1104,28 @@ def main() -> int:
         allowed_inc = include_audit[name][1]
         if got_inc != allowed_inc:
             fail(f"{name} build includes differ: got {sorted(got_inc)} expected {sorted(allowed_inc)}")
+    dec_h_actual = read("src/nmplugin/nvmtl_air_decode.h")
+    failures.extend(air_metadata_module_source_failures(dec_h_actual, mod_c, mod_h))
+    failures.extend(scan_production_wiring(ROOT))
+    audit_air_metadata_readonly_fixtures(failures)
+    summary["readonly_interface_audit"] = {
+        "allowed_paths": sorted(AIR_METADATA_SOURCE_PATHS),
+        "allowed_decoder_interfaces": sorted(AIR_METADATA_READONLY_INTERFACES),
+        "allowed_count": len(AIR_METADATA_READONLY_INTERFACES),
+        "fixtures": "positive read-only + undeclared c/h + dead-branch I/O + three wiring negatives",
+    }
     summary["build_inputs"] = {name: sorted(include_audit[name][1]) for name in include_audit}
-    tracked_diff = run(["git", "diff", "--name-only"]).stdout.strip()
-    if tracked_diff:
-        fail(f"tracked files modified (must be only new module/tests): {tracked_diff}")
-    summary["tracked_files_modified"] = tracked_diff.splitlines() if tracked_diff else []
+    changed = [x for x in run(["git", "diff", "--name-only"]).stdout.splitlines() if x.strip()]
+    out_of_scope = sorted(set(changed) - set(PR_FILES))
+    if out_of_scope:
+        fail(f"out-of-scope tracked modifications: {out_of_scope}")
+    untracked = [x for x in run(["git", "ls-files", "--others", "--exclude-standard"]).stdout.splitlines() if x.strip()]
+    untracked_out = sorted(set(untracked) - set(PR_FILES))
+    if untracked_out:
+        fail(f"unexpected untracked files: {untracked_out}")
+    summary["tracked_files_modified"] = changed
+    summary["untracked_files"] = untracked
+    summary["pr_scope_ok"] = not out_of_scope and not untracked_out
 
     obj = AUDIT / "air_metadata.o"
     p = run([cc] + common + ["-c", "src/nmplugin/air_metadata.c",
@@ -934,6 +1189,61 @@ def main() -> int:
                 if bad_deps or non_system:
                     fail(f"test binary dependency mismatch: {deps}")
                 deps_evidence["test_binary_dependencies"] = deps
+    # Independent uninstrumented -O2 object: minimal external symbol set.
+    o2_obj = AUDIT / "air_metadata_o2.o"
+    p = run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+             "-Isrc/nmplugin", "-c", "src/nmplugin/air_metadata.c",
+             "-o", str(o2_obj)])
+    if p.returncode != 0:
+        fail(f"O2 uninstrumented compile failed: {p.stderr.strip()[:400]}")
+    else:
+        nm = shutil.which("nm") or "/usr/bin/nm"
+        pg = run([nm, "-g", str(o2_obj)])
+        pu = run([nm, "-u", str(o2_obj)])
+        if pg.returncode != 0 or pu.returncode != 0:
+            fail("O2 object nm audit failed")
+        else:
+            o2_exports = sorted(re.findall(r"(?m)^[0-9A-Fa-f]+\s+[TDSB]\s+(\S+)\s*$", pg.stdout))
+            expected_exports = sorted([
+                "_nvmtl_air_metadata_bind_entry",
+                "_nvmtl_air_metadata_entry_operand",
+                "_nvmtl_air_metadata_entry_string",
+                "_nvmtl_air_metadata_export_sem_md",
+                "_nvmtl_air_metadata_feed_record",
+                "_nvmtl_air_metadata_finalize",
+                "_nvmtl_air_metadata_init",
+                "_nvmtl_air_metadata_kind_name",
+            ])
+            if o2_exports != expected_exports:
+                fail(f"O2 module exports mismatch: {o2_exports}")
+            o2_undef = set()
+            for line in pu.stdout.splitlines():
+                toks = line.split()
+                if toks and toks[-1].startswith("_"):
+                    o2_undef.add(toks[-1])
+            extra = sorted(o2_undef - O2_ALLOWED_UNDEFINED)
+            if extra:
+                fail(f"O2 module has non-minimal undefined symbols: {extra}")
+            if any(re.search(r"LLVM|vk[A-Z]|vulkan|Vulkan|radeon|Radeon|turnip|Turnip|"
+                             r"metal2vulkan|nvmtl_translate|xlate_|air[_-]opt|"
+                             r"dlopen|dlsym|posix_spawn|popen|system|getenv", s)
+                   for s in o2_undef):
+                fail(f"O2 module has forbidden undefined symbols: {sorted(o2_undef)}")
+            otool = shutil.which("otool") or "/usr/bin/otool"
+            po = run([otool, "-L", str(o2_obj)])
+            odeps = [ln.strip().split(" (", 1)[0] for ln in po.stdout.splitlines()[1:]
+                     if ln.strip()] if po.returncode == 0 else []
+            if odeps:
+                fail(f"O2 module object has dynamic deps: {odeps}")
+            deps_evidence["o2_object_audit"] = {
+                "compile_flags": "-O2 no instrumentation",
+                "exports": o2_exports,
+                "undefined_symbols": sorted(o2_undef),
+                "allowed_minimal_undefined": sorted(O2_ALLOWED_UNDEFINED),
+                "dependencies": odeps,
+            }
+            print("O2 uninstrumented object: exports=8 undefined="
+                  + ",".join(sorted(o2_undef)) + " deps=0")
     summary["dependency_evidence"] = deps_evidence
     p = run([sys.executable, "-B", "tools/audit_native_g2_dependencies.py",
              "--format", "json", "--artifact", f"executable={binp}"], timeout=180)
@@ -993,6 +1303,9 @@ def main() -> int:
     }
     summary["notes"] = notes
     summary["deliverables"] = deliverables
+    summary["dependency_source"] = ("real integrated main cc18f268 (PR #298 merged; "
+                                    "prerequisites #290/#293/#295 verified by fixed SHA-256; "
+                                    "no old-prerequisite overlay)")
     summary["limitations"] = [
         "Only the explicit #290 19-file manifest sample is read; no root/Volumes scan.",
         "The module validates metadata records/attachments/entry binding, not the type/value table content or AIR instruction semantics; the replay extractor cross-checks input counts against the read-only function signature type for evidence.",
