@@ -31,6 +31,11 @@ Run:
   python3 -B tools/audit_strict_air_zero_deps.py --format json
   python3 -B tools/audit_strict_air_zero_deps.py --self-test
   python3 -B tools/audit_strict_air_zero_deps.py --artifact production-bundle=path ...
+
+Subprocess output is captured as raw bytes and decoded with a reversible
+byte-to-string mapping (latin-1) so non-UTF-8 Mach-O string data is never
+dropped or replaced; every byte round-trips exactly. A failing subcommand is
+always reported as an audit error, never skipped.
 """
 from __future__ import annotations
 
@@ -42,6 +47,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Dict, List, Sequence, Tuple
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -340,38 +346,73 @@ def audit_build_recipes() -> Dict[str, object]:
     }
 
 
-def run_cmd(cmd: Sequence[str]) -> Tuple[int, str]:
-    proc = subprocess.run([str(c) for c in cmd], text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def run_cmd(cmd: Sequence[str]) -> Tuple[int, bytes]:
+    """Run a subprocess and return its raw stdout+stderr bytes untouched.
+
+    Output is deliberately not decoded here: a non-zero exit (or an exec
+    failure) remains an explicit failure for the caller, and arbitrary
+    non-UTF-8 binary output is preserved byte-for-byte.
+    """
+    try:
+        proc = subprocess.run([str(c) for c in cmd],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        return 127, f"exec failed: {exc}".encode("utf-8", "replace")
     return proc.returncode, proc.stdout
 
 
-def audit_artifact(kind: str, path: pathlib.Path) -> Dict[str, object]:
+def decode_lossless(data: bytes) -> str:
+    """Reversible bytes -> str mapping (latin-1): every byte round-trips.
+
+    Unlike ``errors="ignore"``/``"replace"`` this drops no bytes and invents
+    no characters, so ASCII forbidden markers adjacent to invalid UTF-8 are
+    still matched exactly. ``s.encode("latin-1") == data`` for all inputs.
+    """
+    return data.decode("latin-1")
+
+
+def evaluate_otool_bytes(kind: str, data: bytes) -> Dict[str, object]:
+    return evaluate_otool(kind, decode_lossless(data))
+
+
+def evaluate_nm_bytes(kind: str, data: bytes) -> Dict[str, object]:
+    return evaluate_nm(kind, decode_lossless(data))
+
+
+def evaluate_strings_bytes(kind: str, data: bytes) -> Dict[str, object]:
+    return evaluate_strings(kind, decode_lossless(data))
+
+
+def audit_artifact(kind: str, path: pathlib.Path,
+                   tool_paths: Dict[str, str] | None = None) -> Dict[str, object]:
     entry: Dict[str, object] = {"kind": kind, "path": str(path)}
     if not path.is_file():
         entry["error"] = "missing artifact"
         return entry
     errors: List[str] = []
-    otool_bin = shutil.which("otool") or "/usr/bin/otool"
-    nm_bin = shutil.which("nm") or "/usr/bin/nm"
-    strings_bin = shutil.which("strings") or "/usr/bin/strings"
-    rc, out = run_cmd([otool_bin, "-L", path])
+    tp = tool_paths or {}
+    otool_bin = tp.get("otool") or shutil.which("otool") or "/usr/bin/otool"
+    nm_bin = tp.get("nm") or shutil.which("nm") or "/usr/bin/nm"
+    strings_bin = tp.get("strings") or shutil.which("strings") or "/usr/bin/strings"
+    rc, raw = run_cmd([otool_bin, "-L", path])
     if rc != 0:
-        errors.append(f"otool -L failed: {out.strip()}")
+        errors.append(f"otool -L failed: {decode_lossless(raw).strip()}")
     else:
-        ev = evaluate_otool(kind, out)
+        ev = evaluate_otool_bytes(kind, raw)
         entry["otool"] = ev
         errors.extend(ev["errors"])
-    rc, out = run_cmd([nm_bin, "-u", path])
+    rc, raw = run_cmd([nm_bin, "-u", path])
     if rc != 0:
-        errors.append(f"nm -u failed: {out.strip()}")
+        errors.append(f"nm -u failed: {decode_lossless(raw).strip()}")
     else:
-        ev = evaluate_nm(kind, out)
+        ev = evaluate_nm_bytes(kind, raw)
         entry["nm"] = ev
         errors.extend(ev["errors"])
-    rc, out = run_cmd([strings_bin, "-a", path])
-    if rc == 0:
-        ev = evaluate_strings(kind, out)
+    rc, raw = run_cmd([strings_bin, "-a", path])
+    if rc != 0:
+        errors.append(f"strings -a failed (rc={rc}): {decode_lossless(raw).strip()}")
+    else:
+        ev = evaluate_strings_bytes(kind, raw)
         entry["strings"] = ev
         errors.extend(ev["errors"])
     entry["errors"] = errors
@@ -455,6 +496,88 @@ def self_test() -> Dict[str, object]:
                        ('void f(){ posix_spawn(0,0,0,0,0,0); }', "subprocess")):
         pat = dict(FORBIDDEN_SOURCE_PATTERNS)[name]
         check(bool(pat.search(text)), f"source negative pattern missed {name}")
+
+    # Byte-preserving subprocess/output regressions: non-UTF-8 bytes before and
+    # after forbidden ASCII markers must still be detected; normal output must
+    # pass; failing subcommands must still reject.
+    non_utf8 = (b"\xff\xfe PRE libLLVM.dylib MID \xc3\x28 air-opt POST \x80\xf0\x28\x8c\x28\n"
+                b"normal line\n")
+    check(decode_lossless(non_utf8).encode("latin-1") == non_utf8,
+          "lossless decode is not byte-reversible")
+    ev = evaluate_strings_bytes("compiler-dylib", non_utf8)
+    hits = "\n".join(ev["forbidden_string_hits"])
+    check(not ev["ok"] and "libLLVM.dylib" in hits and "air-opt" in hits,
+          "non-UTF-8 forbidden markers before/after were not both detected")
+    ev = evaluate_strings_bytes("production-bundle", non_utf8)
+    anchors = "\n".join(ev["legacy_anchors"])
+    check(ev["ok"] and "libLLVM.dylib" in anchors and "air-opt" in anchors
+          and not ev["bundle_wide_zero_anchor"],
+          "production legacy anchors around non-UTF-8 bytes not reported")
+    ev = evaluate_strings_bytes("compiler-dylib", b"hello\nnormal utf8 \xc3\xa9 ok\n")
+    check(ev["ok"] and not ev["forbidden_string_hits"],
+          "normal output rejected")
+    ev = evaluate_strings_bytes("compiler-dylib", b"")
+    check(ev["ok"], "empty normal output rejected")
+    # Real subprocess path must preserve raw invalid bytes and detect markers.
+    rc, raw = run_cmd([sys.executable, "-c",
+                       "import sys; sys.stdout.buffer.write("
+                       "b'\\xff\\xfe pre libvulkan_radeon.dylib mid \\xc3\\x28 "
+                       "air-opt post \\x80\\n')"])
+    check(rc == 0 and raw[:2] == b"\xff\xfe",
+          "run_cmd did not preserve raw non-UTF-8 subprocess bytes")
+    ev = evaluate_strings_bytes("compiler-dylib", raw)
+    hits = "\n".join(ev["forbidden_string_hits"])
+    check(not ev["ok"] and "libvulkan_radeon.dylib" in hits and "air-opt" in hits,
+          "subprocess non-UTF-8 forbidden markers not detected")
+    # Audit through the real audit_artifact subprocess path using harmless test
+    # scripts (only tool paths injected; production defaults unchanged).
+    with tempfile.TemporaryDirectory(prefix="audit327-selftest-") as td:
+        tdp = pathlib.Path(td)
+        artifact = tdp / "fake.artifact"
+        artifact.write_bytes(b"not-a-real-macho-binary")
+
+        def mk_script(name: str, body: str) -> str:
+            p = tdp / name
+            p.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+            p.chmod(0o755)
+            return str(p)
+
+        otool_ok = mk_script("otool_ok.py",
+            "print('/x:')\n"
+            "print('\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)')")
+        otool_compiler_ok = mk_script("otool_compiler_ok.py",
+            "print('/x:')\n"
+            "print('\\t@rpath/libnullarc_air_nir.dylib (compatibility version 0.0.0, current version 0.0.0)')\n"
+            "print('\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)')")
+        nm_ok = mk_script("nm_ok.py", "print('                 _printf')")
+        strings_ok = mk_script("strings_ok.py", "print('hello'); print('world')")
+        strings_non_utf8 = mk_script("strings_badbytes.py",
+            "import sys\n"
+            "sys.stdout.buffer.write(b'\\xff\\xfe pre libLLVM.dylib mid \\xc3\\x28 air-opt post \\x80\\n')")
+        strings_fail = mk_script("strings_fail.py",
+            "import sys\n"
+            "sys.stdout.write('partial libLLVM output')\n"
+            "sys.exit(3)")
+
+        tools_ok = {"otool": otool_ok, "nm": nm_ok, "strings": strings_ok}
+        ev = audit_artifact("test-binary", artifact, tool_paths=tools_ok)
+        check(ev["ok"], "normal-output artifact audit rejected")
+        ev = audit_artifact("compiler-dylib", artifact,
+                            tool_paths={"otool": otool_compiler_ok, "nm": nm_ok,
+                                        "strings": strings_non_utf8})
+        check(not ev["ok"], "non-UTF-8 artifact with forbidden markers accepted")
+        check(ev.get("otool", {}).get("ok") and ev.get("nm", {}).get("ok"),
+              "non-UTF-8 artifact regression failed for the wrong reason")
+        shits = "\n".join(ev.get("strings", {}).get("forbidden_string_hits", []))
+        check("libLLVM.dylib" in shits and "air-opt" in shits,
+              "artifact non-UTF-8 hits missing markers")
+        ev = audit_artifact("test-binary", artifact,
+                            tool_paths={"otool": otool_ok, "nm": nm_ok,
+                                        "strings": strings_fail})
+        check(not ev["ok"] and any("strings -a failed" in e for e in ev["errors"]),
+              "failing strings subcommand was not rejected")
+        check(any("partial libLLVM output" in e for e in ev["errors"]),
+              "failing subcommand output was not preserved")
     return {"ok": not failures, "checks": checks, "failures": failures}
 
 
