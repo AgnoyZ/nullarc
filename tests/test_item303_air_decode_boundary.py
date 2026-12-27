@@ -113,8 +113,17 @@ def main() -> int:
         if p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
+        if p.name in ("nvmtl_air_constants.c", "nvmtl_air_constants.h"):
+            for bad in ("nvmtl_air_decode_semantic", "nvmtl_air_decode_to_text",
+                        "nvmtl_air_decode_scan", "nvmtl_air_decode_status_str",
+                        "nvmtl_air_gateway", "nvmtl_air_loader_strict", "nvmtl_air_strict_"):
+                if bad in text:
+                    fail(f"constants module must not reference {bad}: {p.name}")
+            continue
         if "nvmtl_air_decode" in text:
             fail(f"decoder must stay unwired; production file references it: {p.name}")
+        if "nvmtl_air_constants" in text:
+            fail(f"constants module must stay unwired; production file references it: {p.name}")
         if p.name != "nvmtl_g2_standalone_gate.h":
             if "NVMTL_RENDER_G2_STANDALONE" in text or "nvmtl_g2_standalone_parse_gate" in text:
                 fail(f"standalone gate must remain unwired; production file references it: {p.name}")
