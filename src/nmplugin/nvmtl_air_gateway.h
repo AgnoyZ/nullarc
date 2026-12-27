@@ -21,23 +21,31 @@
  *     types, one defined void-return function, one reachable metadata graph of
  *     demonstrated scalar/buffer compute descriptors with uint 4/4 buffers;
  *   - vertex (NVMTL_AIR_GATEWAY_STAGE_VERTEX) and fragment
- *     (NVMTL_AIR_GATEWAY_STAGE_FRAGMENT): only the constant VS/PS shapes proven
- *     through the Item 316 real Mesa frontend, decoded through
- *     nvmtl_air_decode_semantic_ex(NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR):
- *       * one defined function returning a `<4 x float>` constant vector
- *         (aggregate/data/zeroinitializer) from a single basic block;
- *       * vertex: no arguments, exactly one output leaf
- *         `{!"air.arg_type_name", !"float4", !"air.position"}`;
- *       * fragment: either no arguments or exactly one `ptr addrspace(1)`
- *         buffer argument with the demonstrated `air.buffer` descriptor
- *         (location_index count 1, address_space 1, size/align 16/16,
- *         type_name `"float4"`, safe `air.arg_name`), and exactly one RT0
- *         output leaf `{!"air.render_target", i32 0, !"air.arg_type_name",
- *         !"float4"}`;
- *       * types restricted to void, i32, f32, `<4 x float>`, opaque
- *         pointer(addrspace 0/1) and function; constants restricted to i32,
- *         f32 and `<4 x float>` vector/zeroinitializer; all metadata records
- *         must belong to the reachable graph.
+ *     (NVMTL_AIR_GATEWAY_STAGE_FRAGMENT): the constant VS/PS shapes proven
+ *     through the Item 316 real Mesa frontend, plus (Item 326) the guarded
+ *     vertex-buffer VS, decoded through nvmtl_air_decode_semantic_ex() with
+ *     NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR (and, on the vertex retry path,
+ *     NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO):
+ *       * constant shapes: one defined function returning a `<4 x float>`
+ *         constant vector (aggregate/data/zeroinitializer) from a single basic
+ *         block; vertex has no arguments and one output leaf
+ *         `{!"air.arg_type_name", !"float4", !"air.position"}`; fragment has
+ *         either no arguments or one `ptr addrspace(1)` float4 buffer arg and
+ *         one RT0 output leaf;
+ *       * Item 326 vertex-buffer VS: `define <4 x float> @entry(ptr
+ *         addrspace(1) %0, i32 %1)` with exactly `zext i32 %1 to i64`,
+ *         `getelementptr inbounds <4 x float>, ptr addrspace(1) %0, i64`,
+ *         `load <4 x float>, ..., align 16` and `ret` of the loaded value;
+ *         inputs are one canonical 16-operand `air.buffer` descriptor
+ *         (air.read, address_space 1, 16/16, float4, Metal location 0..30) and
+ *         the 6-operand `air.vertex_id` descriptor (`uint`). This shape emits
+ *         `vertex_id`-indexed clip-space positions; it is still a hand-authored
+ *         AIR-text subset, not a general compiler;
+ *       * types restricted to void, i32, (vertex-buffer VS) i64, f32,
+ *         `<4 x float>`, opaque pointer(addrspace 1 for the buffer) and
+ *         function; constants restricted to i32, f32 and `<4 x float>`
+ *         vector/zeroinitializer; all metadata records must belong to the
+ *         reachable graph.
  *   - compute BUFFER_OPS (Item 323): !air.kernel single-block void kernel with
  *     exact uint 4/4 buffer descriptors (read/write/read_write), at most one
  *     thread_position_in_grid descriptor, CAST/GEP/LOAD/ADD/STORE instructions
@@ -99,7 +107,12 @@
  * Version 3 (Item 323) adds the guarded compute BUFFER_OPS uint buffer
  * read/add/write subset (Item 319 decoder opt-in), the structured compute
  * summary carried in the result/payload (vertex/fragment/classic unchanged as
- * before) and the isolated v3 cache namespace/identity.
+ * before) and the isolated v3 cache namespace/identity. Item 326 extends the
+ * already-versioned vertex subset with the guarded float4 vertex-buffer VS
+ * without changing the ABI version, decoder revision, payload magic/version or
+ * cache namespace identity (all previously accepted source bytes keep the same
+ * canonical text and all previously rejected inputs stay rejected; the new
+ * source bytes have distinct source SHA-256 cache keys).
  * Result text is caller-owned and released with nullarc_air_gateway_free().
  */
 #ifndef NVMTL_AIR_GATEWAY_H
