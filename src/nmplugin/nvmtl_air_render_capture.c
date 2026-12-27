@@ -217,6 +217,7 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
     info->rsrc4 = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_RSRC4);
     info->wave_size = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_WAVE_SIZE);
     info->exec_size = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_EXEC_SIZE);
+    info->scratch_bytes_per_wave = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_SCRATCH_PER_WAVE);
     info->user_sgprs = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_USER_SGPR_COUNT);
     info->arg_abi = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_ARG_ABI);
     info->arg_buffer_bytes = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_ARG_BUFFER_BYTES);
@@ -263,7 +264,6 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_TG2) != 0u ||
         rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_RESERVED0) != 0u ||
         rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_LDS_BYTES) != 0u ||
-        rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_SCRATCH_PER_WAVE) != 0u ||
         rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_GFX_RESERVED1) != 0u ||
         rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_GFX_RESERVED2) != 0u ||
         rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_GFX_RESERVED3) != 0u) {
@@ -291,46 +291,81 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         return NVMTL_AIR_RENDER_ERR_NVSC_ISA;
     }
     if (info->desc_table_sgpr_offset != NVMTL_AIR_NIR_GFX_SGPR_NONE ||
-        info->attr_ring_sgpr_offset != NVMTL_AIR_NIR_GFX_SGPR_NONE) {
-        rp_err(err, err_len, "graphics NVSC declares an unsupported descriptor table or attribute ring");
-        return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
-    }
-    if (info->num_inputs != 0u || info->num_outputs != 1u ||
         info->has_discard != 0u || info->has_textures != 0u ||
-        info->n_textures != 0u || info->n_samplers != 0u ||
-        info->vs_param_exports != 0u || info->vs_has_attr_ring != 0u ||
-        info->spi_ps_input_cntl_count != 0u) {
+        info->n_textures != 0u || info->n_samplers != 0u) {
         rp_err(err, err_len,
-               "graphics NVSC stage is outside the guarded position/color single-RT0 interface subset");
+               "graphics NVSC declares an unsupported descriptor table, discard or texture");
         return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
     }
     if (stage == NVMTL_AIR_NVSC_STAGE_VERTEX) {
-        if ((info->spi_shader_pos_format & 0xFu) == 0u) {
-            rp_err(err, err_len, "graphics NVSC vertex stage has no position format");
+        if ((info->spi_shader_pos_format & 0xFu) == 0u ||
+            info->num_inputs != 0u ||
+            info->spi_ps_input_cntl_count != 0u ||
+            info->num_outputs < 1u || info->num_outputs > 2u ||
+            info->vs_param_exports > 1u) {
+            rp_err(err, err_len, "graphics NVSC vertex stage interface metadata is invalid");
             return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
         }
-        if (info->n_buffers == 1u) {
-            if (info->user_sgprs != 2u || info->n_arg_slots != 1u) {
-                rp_err(err, err_len, "graphics NVSC vertex buffer USER_DATA layout is invalid");
+        if (info->vs_param_exports == 0u) {
+            if (info->vs_has_attr_ring != 0u ||
+                info->attr_ring_sgpr_offset != NVMTL_AIR_NIR_GFX_SGPR_NONE ||
+                info->num_outputs != 1u || info->scratch_bytes_per_wave != 0u) {
+                rp_err(err, err_len, "graphics NVSC constant/vertex-buffer vertex stage declares stray varying metadata");
                 return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
             }
-        } else if (info->user_sgprs != 0u) {
-            rp_err(err, err_len, "graphics NVSC constant vertex stage has USER_DATA without a buffer");
-            return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+            if (info->n_buffers == 1u) {
+                if (info->user_sgprs != 2u || info->n_arg_slots != 1u) {
+                    rp_err(err, err_len, "graphics NVSC vertex buffer USER_DATA layout is invalid");
+                    return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+                }
+            } else if (info->user_sgprs != 0u) {
+                rp_err(err, err_len, "graphics NVSC constant vertex stage has USER_DATA without a buffer");
+                return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+            }
+        } else {
+            if (info->vs_has_attr_ring != 1u || info->attr_ring_sgpr_offset != 2u ||
+                info->num_outputs != 2u || info->n_buffers != 1u ||
+                info->user_sgprs != 6u || info->n_arg_slots != 1u ||
+                info->spi_vs_out_config != 0u || info->pa_cl_vs_out_cntl != 0u) {
+                rp_err(err, err_len,
+                       "graphics NVSC interpolated vertex stage attribute-ring/export/USER_DATA layout is invalid");
+                return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+            }
         }
     } else {
-        if (info->spi_shader_col_format != 4u || info->cb_shader_mask != 0xFu) {
-            rp_err(err, err_len, "graphics NVSC fragment stage is not RT0 FP16_ABGR");
+        if (info->num_outputs != 1u || info->num_inputs > 1u ||
+            info->scratch_bytes_per_wave != 0u ||
+            info->attr_ring_sgpr_offset != NVMTL_AIR_NIR_GFX_SGPR_NONE ||
+            info->spi_shader_col_format != 4u || info->cb_shader_mask != 0xFu ||
+            info->vs_param_exports != 0u || info->vs_has_attr_ring != 0u) {
+            rp_err(err, err_len, "graphics NVSC fragment stage is not the guarded RT0 interpolated/constant subset");
             return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
         }
-        if (info->n_buffers == 1u) {
-            if (info->user_sgprs != 2u || info->n_arg_slots != 1u) {
-                rp_err(err, err_len, "graphics NVSC fragment buffer USER_DATA layout is invalid");
+        if (info->num_inputs == 0u) {
+            if (info->spi_ps_input_cntl_count != 0u) {
+                rp_err(err, err_len, "graphics NVSC constant fragment stage declares input slots");
                 return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
             }
-        } else if (info->user_sgprs != 0u) {
-            rp_err(err, err_len, "graphics NVSC fragment stage has USER_DATA without a buffer");
-            return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+            if (info->n_buffers == 1u) {
+                if (info->user_sgprs != 2u || info->n_arg_slots != 1u) {
+                    rp_err(err, err_len, "graphics NVSC fragment buffer USER_DATA layout is invalid");
+                    return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+                }
+            } else if (info->user_sgprs != 0u) {
+                rp_err(err, err_len, "graphics NVSC fragment stage has USER_DATA without a buffer");
+                return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+            }
+        } else {
+            if (info->spi_ps_input_cntl_count != 1u || info->n_buffers != 0u ||
+                info->n_arg_slots != 0u || info->user_sgprs != 0u ||
+                info->spi_ps_input_ena != 0x00000002u ||
+                info->spi_ps_input_addr != 0x00000002u ||
+                info->spi_ps_in_control != 0x00008001u ||
+                info->spi_baryc_cntl != 0x00020000u) {
+                rp_err(err, err_len,
+                       "graphics NVSC fragment interpolated input SPI/barycentric slot metadata is not perspective-center slot 0");
+                return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+            }
         }
     }
 
@@ -341,6 +376,8 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         info->buffer_type_align[i] = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_ALIGN + i * 4u);
         info->buffer_flags[i] = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_BUFFER_FLAGS + i * 4u);
         const uint32_t bparam = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM + i * 4u);
+        const uint32_t want_size = (stage == NVMTL_AIR_NVSC_STAGE_VERTEX &&
+                                    info->vs_param_exports == 1u) ? 32u : 16u;
         if (i >= info->n_buffers) {
             if ((bparam | info->buffer_binding[i] | info->buffer_access[i] |
                  info->buffer_type_size[i] | info->buffer_type_align[i] |
@@ -351,7 +388,8 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         } else {
             if (bparam != 0u || info->buffer_binding[i] >= NULLARC_AIR_NIR_MAX_BUFFERS ||
                 info->buffer_access[i] != NVMTL_AIR_NVSC_ACCESS_READ ||
-                info->buffer_type_size[i] != 16u || info->buffer_type_align[i] != 16u ||
+                info->buffer_type_size[i] != want_size ||
+                info->buffer_type_align[i] != 16u ||
                 info->buffer_flags[i] != NVMTL_AIR_NVSC_BUFFER_FLAG_ACCESSED) {
                 rp_err(err, err_len, "graphics NVSC buffer binding metadata is invalid");
                 return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
@@ -396,8 +434,11 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         info->arg_slot_size[k] = ss;
     }
     if (info->n_buffers == 1u) {
+        const uint32_t want_ud = (stage == NVMTL_AIR_NVSC_STAGE_VERTEX &&
+                                  info->vs_param_exports == 1u) ? 6u : 2u;
         if (slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER || slots[0].index != 0u ||
-            slots[0].offset != 0u || slots[0].size != 2u || info->user_sgprs != 2u) {
+            slots[0].offset != 0u || slots[0].size != 2u ||
+            info->user_sgprs != want_ud) {
             rp_err(err, err_len, "graphics NVSC buffer argument slot is not the direct 2-word slot");
             return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
         }
@@ -427,7 +468,7 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
     gfx.lds_bytes = 0u;
     gfx.wave_size = info->wave_size;
     gfx.exec_size = info->exec_size;
-    gfx.scratch_bytes_per_wave = 0u;
+    gfx.scratch_bytes_per_wave = info->scratch_bytes_per_wave;
     gfx.rsrc1 = info->rsrc1;
     gfx.rsrc2 = info->rsrc2;
     gfx.rsrc3 = info->rsrc3;
@@ -506,13 +547,38 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
         rp_err(err, err_len, "graphics pipeline stages are not a VS/PS pair");
         return NVMTL_AIR_RENDER_ERR_PIPELINE_STAGE;
     }
-    /* VS produces only POSITION (zero varying exports) and the constant PS
-     * consumes zero interpolated inputs: the stage interface matches exactly.
-     * The VS may be constant-position or read one guarded float4 vertex
-     * buffer; the PS may read one optional float4 constant buffer. */
-    if (info.vs.num_outputs != 1u || info.vs.vs_param_exports != 0u ||
-        info.vs.has_textures != 0u || info.ps.num_inputs != 0u ||
-        info.ps.has_textures != 0u ||
+    /* Stage interface: either the legacy constant/vertex-buffer VS (position
+     * only) paired with the constant PS (zero interpolated inputs), or the
+     * Item 327 interpolated-color VS (one VAR0 export) paired with the
+     * perspective-center interpolated PS (one input slot). Any other
+     * mismatch fails closed. */
+    const uint32_t vs_exports = info.vs.vs_param_exports;
+    const uint32_t ps_inputs = info.ps.spi_ps_input_cntl_count;
+    const int legacy_iface = (vs_exports == 0u && ps_inputs == 0u &&
+                              info.vs.num_outputs == 1u &&
+                              info.vs.vs_has_attr_ring == 0u &&
+                              info.ps.num_inputs == 0u);
+    const int interp_iface = (vs_exports == 1u && ps_inputs == 1u &&
+                              info.vs.num_outputs == 2u &&
+                              info.vs.vs_has_attr_ring == 1u &&
+                              info.vs.attr_ring_sgpr_offset == 2u &&
+                              info.vs.user_sgprs == 6u &&
+                              info.vs.n_buffers == 1u &&
+                              info.ps.num_inputs == 1u &&
+                              info.ps.n_buffers == 0u &&
+                              info.ps.n_arg_slots == 0u &&
+                              info.ps.user_sgprs == 0u &&
+                              info.ps.spi_ps_input_ena == 0x00000002u &&
+                              info.ps.spi_ps_input_addr == 0x00000002u &&
+                              info.ps.spi_ps_in_control == 0x00008001u &&
+                              info.ps.spi_baryc_cntl == 0x00020000u);
+    if (!legacy_iface && !interp_iface) {
+        free(vs_isa);
+        free(ps_isa);
+        rp_err(err, err_len, "graphics VS/PS stage interface or binding combination is unsupported");
+        return NVMTL_AIR_RENDER_ERR_PIPELINE_INTERFACE;
+    }
+    if (info.vs.has_textures != 0u || info.ps.has_textures != 0u ||
         info.vs.n_buffers > 1u || info.ps.n_scalars != 0u ||
         info.ps.n_buffers > 1u) {
         free(vs_isa);
@@ -522,12 +588,12 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
     }
     info.has_vertex_buffer = info.vs.n_buffers;
     info.vertex_buffer_binding = info.has_vertex_buffer ? info.vs.buffer_binding[0] : 0u;
-    info.vertex_buffer_type_size = info.has_vertex_buffer ? 16u : 0u;
-    info.vertex_buffer_type_align = info.has_vertex_buffer ? 16u : 0u;
+    info.vertex_buffer_type_size = info.has_vertex_buffer ? info.vs.buffer_type_size[0] : 0u;
+    info.vertex_buffer_type_align = info.has_vertex_buffer ? info.vs.buffer_type_align[0] : 0u;
     info.has_fragment_buffer = info.ps.n_buffers;
     info.fragment_buffer_binding = info.has_fragment_buffer ? info.ps.buffer_binding[0] : 0u;
-    info.fragment_buffer_type_size = info.has_fragment_buffer ? 16u : 0u;
-    info.fragment_buffer_type_align = info.has_fragment_buffer ? 16u : 0u;
+    info.fragment_buffer_type_size = info.has_fragment_buffer ? info.ps.buffer_type_size[0] : 0u;
+    info.fragment_buffer_type_align = info.has_fragment_buffer ? info.ps.buffer_type_align[0] : 0u;
     info.color_write_mask = 0xFu;
     if ((info.has_vertex_buffer &&
          info.vertex_buffer_binding >= NULLARC_AIR_NIR_MAX_BUFFERS) ||
@@ -1235,7 +1301,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     shaders.custom_vs.vs_param_exports = p->info.vs.vs_param_exports;
     shaders.custom_vs.vs_has_attr_ring = p->info.vs.vs_has_attr_ring;
     shaders.custom_vs.user_sgpr_count = p->info.vs.user_sgprs;
-    shaders.custom_vs.scratch_bytes_per_wave = 0u;
+    shaders.custom_vs.scratch_bytes_per_wave = p->info.vs.scratch_bytes_per_wave;
     shaders.custom_ps.isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_PS;
     shaders.custom_ps.wave_size = p->info.ps.wave_size;
     shaders.custom_ps.rsrc1 = p->info.ps.rsrc1;
@@ -1250,10 +1316,13 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     shaders.custom_ps.spi_baryc_cntl = p->info.ps.spi_baryc_cntl;
     shaders.custom_ps.db_shader_control = p->info.ps.db_shader_control;
     shaders.custom_ps.n_ps_input_cntl = p->info.ps.spi_ps_input_cntl_count;
+    for (uint32_t k = 0; k < p->info.ps.spi_ps_input_cntl_count &&
+                         k < NVMTL_G1_MAX_PS_INPUT_CNTL; k++)
+        shaders.custom_ps.ps_input_cntl[k] = 0u; /* guarded slot 0: OFFSET 0, smooth perspective */
     shaders.custom_ps.has_discard = p->info.ps.has_discard;
     shaders.custom_ps.has_textures = p->info.ps.has_textures;
     shaders.custom_ps.user_sgpr_count = p->info.ps.user_sgprs;
-    shaders.custom_ps.scratch_bytes_per_wave = 0u;
+    shaders.custom_ps.scratch_bytes_per_wave = p->info.ps.scratch_bytes_per_wave;
 
     nvmtl_g1_exec_pass_input input;
     memset(&input, 0, sizeof input);
@@ -1266,7 +1335,9 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     /* The guarded clear quad uses the fixed Phase 9 VS metadata whose
      * RSRC2.SCRATCH_EN is set; provide a capture-only scratch placeholder only
      * for LOAD_CLEAR passes. No device sees it. */
-    if (c->target_load_action == NVMTL_AIR_RENDER_LOAD_CLEAR) {
+    if (c->target_load_action == NVMTL_AIR_RENDER_LOAD_CLEAR ||
+        p->info.vs.scratch_bytes_per_wave != 0u ||
+        p->info.ps.scratch_bytes_per_wave != 0u) {
         input.scratch_va = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_VA;
         input.scratch_bytes = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_BYTES;
         input.scratch_waves = 0u;
@@ -1354,6 +1425,16 @@ static int rp_pipeline_identity_equal(const nvmtl_air_render_pipeline_info_t *a,
            a->ps.isa_fnv1a64 == b->ps.isa_fnv1a64 &&
            a->vs.isa_bytes == b->vs.isa_bytes &&
            a->ps.isa_bytes == b->ps.isa_bytes &&
+           a->vs.num_outputs == b->vs.num_outputs &&
+           a->vs.vs_param_exports == b->vs.vs_param_exports &&
+           a->vs.vs_has_attr_ring == b->vs.vs_has_attr_ring &&
+           a->vs.scratch_bytes_per_wave == b->vs.scratch_bytes_per_wave &&
+           a->ps.num_inputs == b->ps.num_inputs &&
+           a->ps.spi_ps_input_cntl_count == b->ps.spi_ps_input_cntl_count &&
+           a->ps.spi_ps_input_ena == b->ps.spi_ps_input_ena &&
+           a->ps.spi_ps_input_addr == b->ps.spi_ps_input_addr &&
+           a->ps.spi_ps_in_control == b->ps.spi_ps_in_control &&
+           a->ps.spi_baryc_cntl == b->ps.spi_baryc_cntl &&
            a->has_vertex_buffer == b->has_vertex_buffer &&
            a->vertex_buffer_binding == b->vertex_buffer_binding &&
            a->vertex_buffer_type_size == b->vertex_buffer_type_size &&
