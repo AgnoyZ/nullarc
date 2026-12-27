@@ -1,0 +1,317 @@
+{
+  "schema": "nullarc-item339-air-type-table/1",
+  "baseline": {
+    "origin_main_commit": "769f306126d93dc6fd77d1202364804fdb2b4ce7",
+    "item336_pr": 293,
+    "item336_commit": "576a72e48f2e2d2487ac34d4eb9f83ec3c1013a1",
+    "item330_pr": 290,
+    "item330_commit": "97ffc64f3c03ccdbbf5fc467625961ade77c1284",
+    "item327_pr": 294,
+    "item327_commit": "7d8054abed0116cc7c3f2d8d6a8a097646c8d6e1",
+    "manifest_files": 19,
+    "manifest_files_per_framework": {
+      "QuartzCore": 1,
+      "CoreImage": 14,
+      "SkyLight": 1,
+      "RenderBox": 2,
+      "MediaCoreUI": 1
+    },
+    "dependency_file_checksums_sha256": {
+      "item336_src_decoder": "0c5cc77703c64f1a05b53429201b63edff59bf175ed2c7005957c3904da4ca1a",
+      "item336_src_header": "b0192f3829190bee73bd0eb23994e408990421eefd31edb42c61ea821e007902",
+      "item336_tests_c": "391fd3cd03f6512e410b9d8ca4c59f544a68dae089a3bcbbe415437743d2c645",
+      "item336_tests_py": "d7b35cc5f845d5cf37ed8053638514d6f245a944b1d698658cc2a6eb76e50ccd",
+      "item330_air_corpus_py": "c5d1a7a5320a9789d53caf8822a760aa807cd8c03aa6404cb5d4cea23d2b2782",
+      "item330_probe_c": "8faebbc27c5e9eb3411957e1d8cc26439e6540843e6b741cf0329b92c9590caf",
+      "item330_build_probe_sh": "9d01110626e66605ac8bf2d301af08167f8dcb4a4686dc0c32dea5efbf9f1beb",
+      "item330_manifest_json": "385076643971ebafdece76b7f41d8dcc2c2403e8466086899b90e4ee399ba64d"
+    },
+    "observed_origin_main_drift": {
+      "commit": "9e756b043781db7468b5de41de48da58b41ca3a8",
+      "reason": "origin/main advanced during task via merged PR #286 (item328 standalone); not merged into this branch and not included in this PR increment"
+    },
+    "item327_dependency_head_drift": {
+      "validated_commit": "7d8054abed0116cc7c3f2d8d6a8a097646c8d6e1",
+      "observed_pr_head_commit": "913ed0a171410305c8d57019e61d20d2d79fdce6",
+      "reason": "PR #294 appended an audit-tool-only commit (strict zero-deps raw subprocess bytes); interpolation verification was performed at the requested 7d8054ab commit"
+    }
+  },
+  "sample": {
+    "containers_unique": 19,
+    "slices_unique": 101,
+    "bitcode_modules_unique": 2458,
+    "bitcode_entries_unique": 3523,
+    "sampled_entries": 187,
+    "sampled_unique_raw_air_sha256": 187,
+    "sampled_raw_air_sha256_digest": "323640d96cc64fe1b2d9dc8239e3217ce1bbe91b1fc330066354112ac4f21c5b",
+    "sampled_raw_air_sha256_digest_matches_baseline_and_after": true,
+    "sampled_per_framework": {
+      "QuartzCore": 48,
+      "CoreImage": 48,
+      "SkyLight": 31,
+      "RenderBox": 48,
+      "MediaCoreUI": 12
+    },
+    "stage_mix": {
+      "fragment": 93,
+      "compute": 54,
+      "vertex": 40
+    },
+    "sampling_parameters": {
+      "max_entries_per_framework": 48,
+      "max_entries_total": 192,
+      "max_entry_bytes": 2097152,
+      "max_section_bytes": 4194304,
+      "max_read_bytes_total": 2147483648,
+      "timeout_per_entry_sec": 10,
+      "timeout_total_sec": 300,
+      "memory_limit_mb": 1024
+    }
+  },
+  "observed_type_tables": {
+    "entries_analyzed": 187,
+    "num_entry_min": 10,
+    "num_entry_max": 286,
+    "actual_type_count_min": 10,
+    "actual_type_count_max": 286,
+    "numentry_equals_actual_non_struct_name_count": 187,
+    "type_record_codes_present": {
+      "2": 187,
+      "3": 181,
+      "5": 114,
+      "6": 298,
+      "7": 782,
+      "8": 3703,
+      "10": 83,
+      "11": 783,
+      "12": 1116,
+      "16": 187,
+      "18": 297,
+      "19": 876,
+      "20": 578,
+      "21": 1861
+    },
+    "observed_maxima": {
+      "integer_width_bits": 64,
+      "pointer_addrspace_max": 4,
+      "pointer_addrspace_values": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "vector_lanes_max": 4,
+      "function_type_params_max": 41,
+      "struct_anon_fields_max": 13,
+      "struct_named_fields_max": 52,
+      "struct_name_length_max": 50,
+      "array_elements_max": 32768
+    },
+    "reference_directions": {
+      "pointer_forward_or_self": 0,
+      "array_forward": 0,
+      "vector_forward": 0,
+      "struct_forward_or_self": 0,
+      "function_return_forward": 0,
+      "function_param_forward": 0,
+      "dangling_struct_name": 0
+    },
+    "struct_name_following_record_codes": {
+      "20": 578,
+      "6": 298
+    }
+  },
+  "budgets": {
+    "max_types": 512,
+    "max_type_params": 48,
+    "max_struct_members": 56,
+    "max_array_elements": 65536,
+    "max_struct_name": 56
+  },
+  "stage_comparison": {
+    "before": {
+      "mtlb": {
+        "denominator": 3523,
+        "attempted": 3523,
+        "success": 3523,
+        "failure": 0,
+        "unattempted": 0,
+        "success_rate": 1.0
+      },
+      "air_decode": {
+        "status": "measured",
+        "denominator": 3523,
+        "attempted": 187,
+        "success": 0,
+        "failure": 187,
+        "unattempted": 3336,
+        "success_rate": 0.0,
+        "failure_reasons": {
+          "decode_semantic_limit:block=17:record=1": 181,
+          "decode_unsupported_semantic:block=17:record=18": 3,
+          "decode_unsupported_semantic:block=17:record=8": 3
+        },
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "entry_name_over_limit": 6
+        }
+      },
+      "nir": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "aco_isa": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "bytes_read_from_inputs": 932936256
+    },
+    "after": {
+      "mtlb": {
+        "denominator": 3523,
+        "attempted": 3523,
+        "success": 3523,
+        "failure": 0,
+        "unattempted": 0,
+        "success_rate": 1.0
+      },
+      "air_decode": {
+        "status": "measured",
+        "denominator": 3523,
+        "attempted": 187,
+        "success": 0,
+        "failure": 187,
+        "unattempted": 3336,
+        "success_rate": 0.0,
+        "failure_reasons": {
+          "decode_unsupported_block:block=10": 187
+        },
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "entry_name_over_limit": 6
+        }
+      },
+      "nir": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "aco_isa": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "bytes_read_from_inputs": 932936256
+    },
+    "note": "Crossing block 17 is not counted as AIR decode success; all 187 remain explicit failures at the next module container block 10. NIR/ACO stay not_attempted with null success rate."
+  },
+  "dependency_evidence": {
+    "metal2vulkan": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "vulkan_turnip_radv_runtime": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "libllvm": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "legacy_backend_fallback": {
+      "paths_executed": 0,
+      "required": 0,
+      "ok": true
+    },
+    "strict_gateway_abi_version": 3,
+    "strict_decoder_contract_version": 1,
+    "all_audited_component_artifacts_system_only": true,
+    "forbidden_dependency_matches_total": 0,
+    "forbidden_undefined_matches_total": 0,
+    "component_artifacts": {
+      "decoder_object": "no dependencies; only libc allocation/string symbols",
+      "gateway_dylib": "libSystem.B.dylib only; 11 exported ABI symbols",
+      "corpus_probe": "libSystem.B.dylib only; 45 exported symbols",
+      "nir_aco_dylib": "libSystem.B.dylib, libc++.1.dylib, libz.1.dylib; 6 exported ABI symbols"
+    },
+    "whole_bundle_scope": "Production NVMTLDriver.bundle was not rebuilt or touched by this decoder-only increment; shared-bundle legacy anchors therefore remain reported separately and no bundle-wide zero-anchor claim is made."
+  },
+  "runtime": {
+    "probe_entries_attempted": 187,
+    "probe_timeouts": 0,
+    "probe_abnormal_exits": 0,
+    "cache_isolated": true,
+    "security_violations": [],
+    "forbidden_calls_total": 0,
+    "dlopen_bad_total": 0
+  },
+  "privacy": {
+    "sanitized": true,
+    "system_binaries_committed": 0,
+    "bitcode_or_ir_committed": 0,
+    "entry_names_in_report": 0,
+    "local_paths_in_report": 0,
+    "source_paths_in_report": 0,
+    "raw_diagnostics_in_report": 0
+  },
+  "tests": {
+    "item339_air_type_table_c": "507 checks OK normal and AddressSanitizer+UndefinedBehaviorSanitizer; leaks tool 0 leaks",
+    "item339_air_type_table_py": "source/symbol/privacy/summary audit",
+    "decoder_bitstream": "106 checks OK",
+    "decoder_semantic": "177 checks OK (type-limit negative updated to the measured budget boundary)",
+    "item336_air_block13": "OK",
+    "item316": "667 checks OK",
+    "item317": "1206 checks OK with external Mesa frontend",
+    "item318": "1409 checks OK with external Mesa frontend",
+    "item319_audit": "24 pre-existing mainline audit violations identical before/after; C harness 301 checks with 1 identical pre-existing unknown-flag-bit failure before/after",
+    "item327_combined_with_item339": "992 checks OK hermetic and 2 real Mesa release/debug evidence lines OK; ObjC integration OK"
+  }
+}
