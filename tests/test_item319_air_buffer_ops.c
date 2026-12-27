@@ -1322,7 +1322,10 @@ static void test_negative_decode(void)
     meta_handles_t h;
     fixture_t fx;
 
-    /* Flags: old APIs still refuse the instruction subset; bit 1 stays unknown. */
+    /* Flags: old APIs still refuse the instruction subset; bit 1/bit 4 stay
+     * unknown; the public VERTEX_VBO bit (bit 3) is accepted as a known flag
+     * and therefore refused semantically (not as an argument error) for this
+     * compute kernel fixture. */
     make_add_one(&s, &h);
     build_fixture(&s, &fx);
     expect_bad(&fx, NVMTL_AIR_SEMANTIC_FLAG_NONE,
@@ -1330,7 +1333,10 @@ static void test_negative_decode(void)
     expect_bad(&fx, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
                NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, "float flag refuses instructions");
     expect_bad(&fx, 2u, NVMTL_AIR_DECODE_ERR_ARG, "bit 1 flag remains unknown");
-    expect_bad(&fx, 8u, NVMTL_AIR_DECODE_ERR_ARG, "unknown flag bit 3");
+    expect_bad(&fx, NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO,
+               NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+               "known vertex vbo flag refuses compute instructions");
+    expect_bad(&fx, 16u, NVMTL_AIR_DECODE_ERR_ARG, "unknown flag bit 4");
 
     /* Type restrictions under BUFFER_OPS. */
     make_add_one(&s, &h);
