@@ -33,7 +33,9 @@ void nvlog(const char *fmt, ...);
 #ifndef NVMTL_SPV_PREWARM_EXTERNAL
 #include "nvmtl_spv_prewarm.c"
 #endif
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 #define NVMTL_AIR_OPT   "/Library/GPUBundles/nvmtl/air-opt"
+#endif
 #include <unistd.h>
 
 /* Per-app compile profiles.
@@ -218,12 +220,14 @@ static const char *nvmtl_app_profile_cache_tag(void)
     });
     return tag;
 }
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 static inline const char *nvmtl_pick_ll(const char *staged, const char *dev) {
     return access(staged, R_OK) == 0 ? staged : dev;
 }
 #ifndef NVMTL_XLATE_LIB
 #define NVMTL_XLATE_LIB nvmtl_pick_ll("/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib", \
                                       "/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib")
+#endif
 #endif
 
 typedef int (*nvmtl_translate_fn)(const char *ll, const char *stage, uint8_t **out, size_t *out_len, char *err, size_t err_len);
@@ -241,6 +245,7 @@ typedef int (*nvmtl_lower_ex_fn)(const uint8_t *, size_t, uint32_t, uint8_t **, 
 static nvmtl_lower_ex_fn xlate_lower_ex;
 static nvmtl_translate_fn xlate;
 static char gXlateTag[96] = "untagged";
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capacity) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) {
@@ -270,6 +275,7 @@ static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capac
         nvlog("translator cache: content read failed; using process-private identity");
     }
 }
+#endif
 typedef int (*nvmtl_sampler_fn)(const char *, const char *, const char *, uint8_t **, size_t *, char *, size_t);
 static nvmtl_sampler_fn xlate_sampler;
 typedef void (*nvmtl_tglen_fn)(const uint32_t *, uint32_t);
@@ -297,7 +303,11 @@ static _Atomic int gSpvPrewarmBindlessDisabled = 0;
 static void nvmtl_spv_prewarm_schedule_startup_pass(void);
 
 static int nvmtl_air_strict_enabled(void) {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return 1;
+#else
     return nvmtl_air_strict_gate_selected(getenv(NVMTL_AIR_STRICT_ENV));
+#endif
 }
 
 /* Same exact-"1" strict opt-in test for the early NVMTLDevice.m / library
@@ -314,6 +324,9 @@ static int nvmtl_xlate_ready(void) {
             nvlog("translate: strict AIR mode active - legacy translator dlopen refused");
         return 0;
     }
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return 0;
+#else
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         /* The profile must be applied before the translator tag is built: an
@@ -383,6 +396,7 @@ static int nvmtl_xlate_ready(void) {
         nvmtl_spv_prewarm_schedule_startup_pass();
     });
     return xlate != NULL;
+#endif
 }
 
 #ifndef NVMTL_AIRCACHE_DIR
@@ -1023,6 +1037,10 @@ static NSString *nvmtl_aircache_path(NSData *air) {
 
 static BOOL nvmtl_run_air_opt(const char *input, const char *output) {
     if (nvmtl_air_strict_enabled()) return NO;
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    (void)input; (void)output;
+    return NO;
+#else
     posix_spawn_file_actions_t actions;
     int rc = posix_spawn_file_actions_init(&actions);
     if (rc) return NO;
@@ -1051,8 +1069,10 @@ static BOOL nvmtl_run_air_opt(const char *input, const char *output) {
         }
         usleep(10000);
     }
+#endif
 }
 
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 static void *(*nvLLVMContextCreate)(void);
 static void (*nvLLVMContextDispose)(void *);
 static void (*nvLLVMContextSetDiagnosticHandler)(void *, void (*)(void *, void *), void *);
@@ -1172,6 +1192,7 @@ static BOOL nvmtl_bitcode_reader_ready(void) {
     });
     return ready;
 }
+#endif
 #define NVMTL_AIR_UNROLL_PIPELINE "function(sroa,loop(loop-rotate),indvars,loop-unroll<O3>,sroa,simplifycfg,early-cse)"
 static BOOL nvmtl_air_unroll_wanted(NSData *air) {
     (void)nvmtl_app_profile_for_this_process();   /* apply a profile's unroll switch first */
@@ -1179,6 +1200,12 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
     static const char needle[] = "air.simdgroup_matrix_8x8";
     return !off && air.length && memmem(air.bytes, air.length, needle, sizeof needle - 1) != NULL;
 }
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+static NSString *nvmtl_air_in_memory(NSData *air) {
+    (void)air;
+    return nil;
+}
+#else
 // The largest shader library measured in a real app is a few megabytes. The reader we hand this to is
 // LLVM's, which its own documentation declines to call hardened against malicious input, so cap the blob
 // before it gets there: a library over the cap falls through to the out-of-process path below, where a
@@ -1214,6 +1241,7 @@ static NSString *nvmtl_air_in_memory(NSData *air) {
     nvLLVMContextDispose(context);
     return result;
 }
+#endif
 
 /* Item 318: opt-in strict LLVM-free AIR cold/warm path. The gate is exact "1"
  * and default-OFF; when inactive every legacy path below is byte-for-byte

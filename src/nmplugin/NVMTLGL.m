@@ -6,8 +6,10 @@
 
 #include <CommonCrypto/CommonDigest.h>
 
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 #define NVGL_LLVM   "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib"
 #define NVGL_PLUGIN "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin32023.dylib"
+#endif
 
 typedef void *(*nvgl_gen_fn)(void *, const void *, size_t, void *, size_t, void **, size_t *);
 static struct {
@@ -19,6 +21,10 @@ static NSString *gGLWhy;
 static char gGLRetKey, gGLReflV, gGLReflF;
 
 static BOOL nvmtl_gl_ready(void) {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    gGLWhy = @"GL lowering disabled in strict standalone build";
+    return NO;
+#else
     if (nvmtl_air_strict_enabled()) {
         gGLWhy = @"GL lowering disabled in strict AIR mode (no indirect GPUCompiler libLLVM load)";
         return NO;
@@ -40,6 +46,7 @@ static BOOL nvmtl_gl_ready(void) {
         nvlog("GL: in-process lowering ready (libGLDPlugin32023 + GPUCompiler 32023 libLLVM)");
     });
     return ready;
+#endif
 }
 
 static NSData *nvmtl_gl_lower(NSData *ir, NSData *pd, NSData **retData, NSString **why) {
