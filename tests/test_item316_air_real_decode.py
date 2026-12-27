@@ -65,6 +65,119 @@ STRICT_LOADER_SOURCE_PATHS = frozenset({
     "src/nmplugin/nvmtl_air_strict_compile.c",
     "src/nmplugin/nvmtl_air_strict_compile.h",
 })
+CONSTANTS_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_constants.c",
+    "src/nmplugin/nvmtl_air_constants.h",
+})
+AIR_METADATA_SOURCE_PATHS = frozenset({
+    "src/nmplugin/air_metadata.c",
+    "src/nmplugin/air_metadata.h",
+})
+
+# Item 343 independent CONSTANTS_BLOCK decoder is a read-only consumer of
+# decoder type-table/status/error declarations only; it must not call the
+# semantic decoder/scan/text runtime entries and stays unwired. The exact set
+# is checked against declarations in the actual nvmtl_air_decode.h below.
+CONSTANTS_READONLY_INTERFACES = frozenset({
+    "NVMTL_AIR_DECODE_ERR_ARG",
+    "NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE",
+    "NVMTL_AIR_DECODE_ERR_MALFORMED",
+    "NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC",
+    "NVMTL_AIR_DECODE_OK",
+    "NVMTL_AIR_SEM_MAX_ARRAY_ELEMENTS",
+    "NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS",
+    "NVMTL_AIR_SEM_MAX_TYPES",
+    "NVMTL_AIR_SEM_MAX_VEC_LANES",
+    "NVMTL_AIR_SEM_NO_INDEX",
+    "NVMTL_AIR_SEM_TYPE_ARRAY",
+    "NVMTL_AIR_SEM_TYPE_FLOAT",
+    "NVMTL_AIR_SEM_TYPE_FUNCTION",
+    "NVMTL_AIR_SEM_TYPE_HALF",
+    "NVMTL_AIR_SEM_TYPE_INTEGER",
+    "NVMTL_AIR_SEM_TYPE_POINTER",
+    "NVMTL_AIR_SEM_TYPE_STRUCT",
+    "NVMTL_AIR_SEM_TYPE_VECTOR",
+    "nvmtl_air_decode_error_t",
+    "nvmtl_air_sem_type_t",
+})
+CONSTANTS_FORBIDDEN_TOKENS = (
+    "nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+    "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+)
+CONSTANTS_FORBIDDEN_NEEDLES = (
+    "libLLVM", "air-opt", "libvulkan", "libnvmtl_translate",
+    "metal2vulkan", "nvmtl_cache_",
+)
+AIR_METADATA_READONLY_INTERFACES = frozenset({
+    "NVMTL_AIR_DECODE_ERR_ARG",
+    "NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE",
+    "NVMTL_AIR_DECODE_ERR_MALFORMED",
+    "NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT",
+    "NVMTL_AIR_DECODE_ERR_TRUNCATED",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_BLOCK",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC",
+    "NVMTL_AIR_DECODE_OK",
+    "NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID",
+    "NVMTL_AIR_SEM_MAX_MD_OPERANDS",
+    "NVMTL_AIR_SEM_MAX_STRING",
+    "NVMTL_AIR_SEM_MD_NODE",
+    "NVMTL_AIR_SEM_MD_STRING",
+    "NVMTL_AIR_SEM_MD_VALUE",
+    "NVMTL_AIR_SEM_STAGE_FRAGMENT",
+    "NVMTL_AIR_SEM_STAGE_KERNEL",
+    "NVMTL_AIR_SEM_STAGE_NONE",
+    "NVMTL_AIR_SEM_STAGE_VERTEX",
+    "nvmtl_air_decode_error_t",
+    "nvmtl_air_sem_md_t",
+})
+AIR_METADATA_FORBIDDEN_TOKENS = (
+    "nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+    "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+    "nvmtl_air_constants",
+)
+AIR_METADATA_FORBIDDEN_NEEDLES = (
+    "libLLVM", "air-opt", "libvulkan", "libnvmtl_translate",
+    "metal2vulkan", "nvmtl_cache_",
+)
+
+
+def air_metadata_reference(text: str) -> bool:
+    return ("nvmtl_air_metadata" in text or "air_metadata.h" in text or
+            "air_metadata.c" in text)
+FILE_IO_CALL_RE = re.compile(
+    r"\b(?:fopen|fopen64|freopen|fdopen|fread|fwrite|fgetc|fputc|fgets|fputs|"
+    r"fprintf|fscanf|fclose|fflush|fseek|ftell|rewind|open|openat|creat|read|"
+    r"write|pread|pwrite|preadv|pwritev|lseek|lseek64|stat|lstat|fstat|access|"
+    r"unlink|unlinkat|remove|rename|renameat|mkdir|rmdir|opendir|readdir|"
+    r"closedir|mmap|munmap|msync|dup|dup2|fcntl|ioctl|truncate|ftruncate|"
+    r"chmod|chown|link|symlink|readlink|tmpfile|mkstemp|mkdtemp|scandir|glob|"
+    r"syscall)\s*\("
+)
+FILE_IO_INCLUDE_RE = re.compile(
+    r'#\s*include\s*[<"](?:stdio|fcntl|unistd|sys/stat|sys/mman|sys/file|'
+    r'sys/ioctl|dirent|aio)\.h[>"]'
+)
+CONSTANTS_FORBIDDEN_SOURCE_PATTERNS = (
+    ("dlopen call", r"\bdlopen\s*\("),
+    ("dlsym call", r"\bdlsym\s*\("),
+    ("posix_spawn call", r"\bposix_spawn[A-Za-z0-9_]*\s*\("),
+    ("popen/system call", r"\b(?:popen|system)\s*\("),
+    ("getenv call", r"\b(?:getenv|setenv|unsetenv)\s*\("),
+    ("LLVM call", r"\bLLVM[A-Za-z0-9_]*\s*\("),
+    ("vk call", r"\bvk[A-Z][A-Za-z0-9_]*\s*\("),
+    ("LLVM include", r'#\s*include\s*[<"]llvm'),
+    ("Vulkan include", r'#\s*include\s*[<"]vulkan'),
+    ("IOKit include", r'#\s*include\s*[<"]IOKit'),
+    ("dlfcn include", r'#\s*include\s*<dlfcn\.h>'),
+    ("spawn include", r'#\s*include\s*<spawn\.h>'),
+)
+ALLOWED_MEMORY_UNDEFINED = frozenset({
+    "_memcpy", "_memmove", "_memset", "_bzero", "___bzero",
+    "___memset_chk", "___memcpy_chk", "___memmove_chk",
+})
 
 # The standalone gateway may use only these existing default 2C decoder
 # interfaces. Extended Item 316 opt-ins (semantic_ex / FLOAT_VECTOR types,
@@ -104,6 +217,9 @@ GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
     "NVMTL_AIR_SEM_MAX_VEC_LANES",
     "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR",
     "NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO",  # Item 326 guarded VBO VS
+    "NVMTL_AIR_SEM_TYPE_STRUCT",            # Item 327 two-field float4 aggregate
+    "NVMTL_AIR_SEM_CONST_UNDEF",            # Item 327 struct undef insertvalue operand
+    "NVMTL_AIR_SEM_INST_INSERTVALUE",       # Item 327 struct insertvalue
     "NVMTL_AIR_SEM_INST_FLAG_INBOUNDS",
     "NVMTL_AIR_SEM_VALUE_CONSTANT",
     "NVMTL_AIR_SEM_VALUE_FUNCTION",
@@ -148,6 +264,164 @@ DECODER_INTERFACE_RE = re.compile(
 )
 
 
+def _strip_c_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    return text
+
+
+def _parse_public_decoder_header(header_text: str) -> dict:
+    code = _strip_c_comments(header_text)
+    macros = set()
+    for m in re.finditer(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)", code):
+        macros.add(m.group(1))
+    typedefs = set()
+    for m in re.finditer(r"typedef\s+(?:struct|enum|union)\b[^;{]*\{.*?\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;", code, re.S):
+        typedefs.add(m.group(1))
+    for m in re.finditer(r"typedef\s+(?!struct\b|enum\b|union\b)([^;]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code):
+        typedefs.add(m.group(2))
+    enum_constants = set()
+    for m in re.finditer(r"(?:typedef\s+)?enum\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\{(.*?)\}\s*[A-Za-z_][A-Za-z0-9_]*\s*;", code, re.S):
+        for item in m.group(1).split(","):
+            em = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)", item)
+            if em:
+                enum_constants.add(em.group(1))
+    functions = set()
+    for m in re.finditer(r"\b(nvmtl_air_decode_[A-Za-z0-9_]*)\s*\([^;{}]*\)\s*;", code):
+        functions.add(m.group(1))
+    return {"macros": macros, "enum_constants": enum_constants,
+            "typedefs": typedefs, "functions": functions}
+
+
+def constants_module_source_failures(dec_header_text: str, constants_c: str,
+                                     constants_h: str) -> list[str]:
+    failures: list[str] = []
+    info = _parse_public_decoder_header(dec_header_text)
+    declared = (info["macros"] | info["enum_constants"] |
+                info["typedefs"] | info["functions"])
+    for name, text in (("nvmtl_air_constants.c", constants_c),
+                       ("nvmtl_air_constants.h", constants_h)):
+        code = _strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        for token in sorted(set(DECODER_INTERFACE_RE.findall(scan))):
+            if token not in CONSTANTS_READONLY_INTERFACES or token not in declared:
+                if token in declared:
+                    msg = f"references unsupported decoder interface: {token}"
+                else:
+                    msg = (f"references unsupported/undeclared decoder interface: {token} "
+                           "(not declared in nvmtl_air_decode.h)")
+                failures.append(f"constants module src/nmplugin/{name} {msg}")
+        for m in FILE_IO_CALL_RE.finditer(code):
+            fn = m.group(0).split("(", 1)[0].strip()
+            failures.append(
+                f"constants module src/nmplugin/{name} contains forbidden file I/O call: {fn}")
+        for m in FILE_IO_INCLUDE_RE.finditer(code):
+            failures.append(
+                f"constants module src/nmplugin/{name} contains forbidden file I/O include: {m.group(0)}")
+        if re.search(r"\b(?:FILE|DIR|struct\s+stat)\b", code):
+            failures.append(f"constants module src/nmplugin/{name} references file I/O type")
+        for bad in CONSTANTS_FORBIDDEN_TOKENS:
+            if bad in code:
+                failures.append(f"constants module src/nmplugin/{name} must not reference {bad}")
+        for label, pat in CONSTANTS_FORBIDDEN_SOURCE_PATTERNS:
+            if re.search(pat, code):
+                failures.append(f"constants module src/nmplugin/{name} contains forbidden {label}")
+        for needle in CONSTANTS_FORBIDDEN_NEEDLES:
+            if needle in text:
+                failures.append(
+                    f"constants module src/nmplugin/{name} contains forbidden string {needle!r}")
+    return failures
+
+
+def air_metadata_module_source_failures(dec_header_text: str, air_c: str,
+                                        air_h: str) -> list[str]:
+    failures: list[str] = []
+    info = _parse_public_decoder_header(dec_header_text)
+    declared = (info["macros"] | info["enum_constants"] |
+                info["typedefs"] | info["functions"])
+    for name, text in (("air_metadata.c", air_c), ("air_metadata.h", air_h)):
+        code = _strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        for token in sorted(set(DECODER_INTERFACE_RE.findall(scan))):
+            if (token not in AIR_METADATA_READONLY_INTERFACES or
+                    token not in declared):
+                if token in declared:
+                    msg = f"references unsupported decoder interface: {token}"
+                else:
+                    msg = (f"references unsupported/undeclared decoder interface: {token} "
+                           "(not declared in nvmtl_air_decode.h)")
+                failures.append(f"air_metadata module src/nmplugin/{name} {msg}")
+        for m in FILE_IO_CALL_RE.finditer(code):
+            fn = m.group(0).split("(", 1)[0].strip()
+            failures.append(
+                f"air_metadata module src/nmplugin/{name} contains forbidden file I/O call: {fn}")
+        for m in FILE_IO_INCLUDE_RE.finditer(code):
+            failures.append(
+                f"air_metadata module src/nmplugin/{name} contains forbidden file I/O include: {m.group(0)}")
+        if re.search(r"\b(?:FILE|DIR|struct\s+stat)\b", code):
+            failures.append(
+                f"air_metadata module src/nmplugin/{name} references file I/O type")
+        for bad in AIR_METADATA_FORBIDDEN_TOKENS:
+            if bad in code:
+                failures.append(
+                    f"air_metadata module src/nmplugin/{name} must not reference {bad}")
+        for label, pat in CONSTANTS_FORBIDDEN_SOURCE_PATTERNS:
+            if re.search(pat, code):
+                failures.append(
+                    f"air_metadata module src/nmplugin/{name} contains forbidden {label}")
+        for needle in AIR_METADATA_FORBIDDEN_NEEDLES:
+            if needle in text:
+                failures.append(
+                    f"air_metadata module src/nmplugin/{name} contains forbidden string {needle!r}")
+    return failures
+
+
+def audit_constants_object(root: pathlib.Path, failures: list[str]) -> None:
+    cc = os.environ.get("CC", "cc")
+    with tempfile.TemporaryDirectory(prefix="item316-constants-obj-") as td:
+        obj = pathlib.Path(td) / "nvmtl_air_constants.o"
+        proc = subprocess.run(
+            [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+             "-I", str(root / "src" / "nmplugin"), "-c",
+             str(root / "src" / "nmplugin" / "nvmtl_air_constants.c"),
+             "-o", str(obj)], cwd=str(root), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        if proc.returncode != 0:
+            failures.append(
+                f"constants module object compile failed: {proc.stderr.strip()[:300]}")
+            return
+        nm = shutil.which("nm") or "/usr/bin/nm"
+        pu = subprocess.run([nm, "-u", str(obj)], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if pu.returncode != 0:
+            failures.append("constants module nm -u failed")
+        else:
+            syms = set()
+            for line in pu.stdout.splitlines():
+                toks = line.split()
+                if not toks:
+                    continue
+                if len(toks) == 1:
+                    syms.add(toks[0])
+                elif len(toks) >= 3 and toks[-2] == "U":
+                    syms.add(toks[-1])
+            extra = sorted(syms - ALLOWED_MEMORY_UNDEFINED)
+            if extra:
+                failures.append(
+                    f"constants module object has non-memory undefined symbols: {extra}")
+        pg = subprocess.run([nm, "-g", str(obj)], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if pg.returncode != 0:
+            failures.append("constants module nm -g failed")
+        else:
+            exports = set(re.findall(
+                r"(?m)^[0-9A-Fa-f]+\s+[TDSB]\s+(\S+)\s*$", pg.stdout))
+            expected = {"_nvmtl_air_constants_init", "_nvmtl_air_constants_record",
+                        "_nvmtl_air_constants_finalize"}
+            if exports != expected:
+                failures.append(f"constants module exports mismatch: {sorted(exports)}")
+
+
 def scan_production_sources(root: pathlib.Path) -> list[str]:
     """Check production sources for direct decoder or indirect gateway wiring.
 
@@ -160,13 +434,48 @@ def scan_production_sources(root: pathlib.Path) -> list[str]:
     plugin_dir = root / "src" / "nmplugin"
     if not plugin_dir.is_dir():
         return ["missing src/nmplugin directory"]
+    constants_present = any(
+        p.name in ("nvmtl_air_constants.c", "nvmtl_air_constants.h")
+        for p in plugin_dir.iterdir() if p.is_file())
+    air_metadata_present = any(
+        p.name in ("air_metadata.c", "air_metadata.h")
+        for p in plugin_dir.iterdir() if p.is_file())
+    if constants_present or air_metadata_present:
+        header_path = plugin_dir / "nvmtl_air_decode.h"
+        if not header_path.is_file():
+            failures.append("missing src/nmplugin/nvmtl_air_decode.h for read-only consumer audit")
+        else:
+            header_text = header_path.read_text(encoding="utf-8", errors="replace")
+            if constants_present:
+                c_path = plugin_dir / "nvmtl_air_constants.c"
+                h_path = plugin_dir / "nvmtl_air_constants.h"
+                c_text = c_path.read_text(encoding="utf-8", errors="replace") if c_path.is_file() else ""
+                h_text = h_path.read_text(encoding="utf-8", errors="replace") if h_path.is_file() else ""
+                failures.extend(constants_module_source_failures(
+                    header_text, c_text, h_text))
+            if air_metadata_present:
+                c_path = plugin_dir / "air_metadata.c"
+                h_path = plugin_dir / "air_metadata.h"
+                c_text = c_path.read_text(encoding="utf-8", errors="replace") if c_path.is_file() else ""
+                h_text = h_path.read_text(encoding="utf-8", errors="replace") if h_path.is_file() else ""
+                failures.extend(air_metadata_module_source_failures(
+                    header_text, c_text, h_text))
     for p in sorted(plugin_dir.iterdir()):
         if not p.is_file() or p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
         rel = p.relative_to(root).as_posix()
+        text = p.read_text(encoding="utf-8", errors="replace")
+        # Wiring checks run before all allowed-module / decoder special branches.
+        if rel not in CONSTANTS_SOURCE_PATHS and "nvmtl_air_constants" in text:
+            failures.append(
+                f"constants module must stay unwired; production file references it: {p.name}")
+        if rel not in AIR_METADATA_SOURCE_PATHS and air_metadata_reference(text):
+            failures.append(
+                f"air_metadata module must stay unwired; production file references it: {p.name}")
         if rel in DECODER_SOURCE_PATHS:
             continue
-        text = p.read_text(encoding="utf-8", errors="replace")
+        if rel in CONSTANTS_SOURCE_PATHS or rel in AIR_METADATA_SOURCE_PATHS:
+            continue
         if rel in GATEWAY_SOURCE_PATHS:
             for token in sorted(set(DECODER_INTERFACE_RE.findall(text))):
                 if token not in GATEWAY_ALLOWED_DECODER_INTERFACES:
@@ -200,6 +509,92 @@ def _scan_source_fixture(files: dict[str, str]) -> list[str]:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
         return scan_production_sources(root)
+
+
+_CONSTANTS_FIXTURE_C = (
+    '#include "nvmtl_air_constants.h"\n'
+    'int nv_fixture(const nvmtl_air_sem_type_t *t, nvmtl_air_decode_error_t *e) {\n'
+    '    if (!t || !e) return NVMTL_AIR_DECODE_ERR_ARG;\n'
+    '    return NVMTL_AIR_DECODE_OK;\n'
+    '}\n')
+_CONSTANTS_FIXTURE_H = ('#include "nvmtl_air_decode.h"\n'
+                        '#define NV_FIXTURE_MAX NVMTL_AIR_SEM_MAX_TYPES\n')
+
+
+_AIR_METADATA_FIXTURE_C = (
+    '#include "air_metadata.h"\n'
+    'int nv_fixture(const nvmtl_air_sem_md_t *md, nvmtl_air_decode_error_t *err) {\n'
+    '    if (!md || !err) return NVMTL_AIR_DECODE_ERR_ARG;\n'
+    '    return NVMTL_AIR_DECODE_OK;\n'
+    '}\n')
+_AIR_METADATA_FIXTURE_H = ('#include "nvmtl_air_decode.h"\n'
+                           '#define NV_FIXTURE_MAX NVMTL_AIR_SEM_MAX_STRING\n')
+
+
+def audit_air_metadata_allowlist_fixtures(failures: list[str]) -> None:
+    dec_h = read("src/nmplugin/nvmtl_air_decode.h")
+    cases = (
+        (
+            "air_metadata read-only positive",
+            {"src/nmplugin/nvmtl_air_decode.h": dec_h,
+             "src/nmplugin/air_metadata.c": _AIR_METADATA_FIXTURE_C,
+             "src/nmplugin/air_metadata.h": _AIR_METADATA_FIXTURE_H},
+            (),
+        ),
+        (
+            "air_metadata undeclared decoder interface",
+            {"src/nmplugin/nvmtl_air_decode.h": dec_h,
+             "src/nmplugin/air_metadata.c":
+                 _AIR_METADATA_FIXTURE_C +
+                 "\n#if 0\nextern int nvmtl_air_decode_undeclared_probe(void);\n#endif\n",
+             "src/nmplugin/air_metadata.h": _AIR_METADATA_FIXTURE_H},
+            ("undeclared decoder interface", "nvmtl_air_decode_undeclared_probe"),
+        ),
+        (
+            "air_metadata header undeclared decoder interface",
+            {"src/nmplugin/nvmtl_air_decode.h": dec_h,
+             "src/nmplugin/air_metadata.c": _AIR_METADATA_FIXTURE_C,
+             "src/nmplugin/air_metadata.h":
+                 _AIR_METADATA_FIXTURE_H +
+                 "\nextern int nvmtl_air_decode_undeclared_hdr_probe(void);\n"},
+            ("undeclared decoder interface", "nvmtl_air_decode_undeclared_hdr_probe"),
+        ),
+        (
+            "air_metadata unexecuted branch file I/O",
+            {"src/nmplugin/nvmtl_air_decode.h": dec_h,
+             "src/nmplugin/air_metadata.c":
+                 _AIR_METADATA_FIXTURE_C +
+                 '\nstatic void dead_io(void) { if (0) { extern long write(int, const void *, unsigned long); (void)write(1, "", 0); } }\n',
+             "src/nmplugin/air_metadata.h": _AIR_METADATA_FIXTURE_H},
+            ("forbidden file I/O call: write",),
+        ),
+        (
+            "air_metadata wired in NVMTLLibraryLoad.m",
+            {"src/nmplugin/NVMTLLibraryLoad.m": "/* probe */ nvmtl_air_metadata_init\n"},
+            ("air_metadata module must stay unwired; production file references it: NVMTLLibraryLoad.m",),
+        ),
+        (
+            "air_metadata wired in gateway",
+            {"src/nmplugin/nvmtl_air_gateway.c": "/* probe */ nvmtl_air_metadata_init\n"},
+            ("air_metadata module must stay unwired; production file references it: nvmtl_air_gateway.c",),
+        ),
+        (
+            "air_metadata wired in strict loader",
+            {"src/nmplugin/nvmtl_air_loader_strict.c": "/* probe */ nvmtl_air_metadata_init\n"},
+            ("air_metadata module must stay unwired; production file references it: nvmtl_air_loader_strict.c",),
+        ),
+    )
+    for label, files, expected in cases:
+        found = _scan_source_fixture(files)
+        if not expected:
+            if found:
+                failures.append(
+                    f"audit fixture {label!r} unexpectedly failed: {found}")
+            continue
+        for needle in expected:
+            if not any(needle in msg for msg in found):
+                failures.append(
+                    f"audit fixture {label!r} missing expected failure {needle!r}; got {found!r}")
 
 
 def audit_consumer_allowlist_fixtures(failures: list[str]) -> None:
@@ -310,6 +705,46 @@ def audit_consumer_allowlist_fixtures(failures: list[str]) -> None:
             ("gateway file src/nmplugin/nvmtl_air_gateway.c references unsupported decoder interface: "
              "nvmtl_air_decode_scan",),
         ),
+        (
+            "constants module read-only positive",
+            {"src/nmplugin/nvmtl_air_decode.h": read("src/nmplugin/nvmtl_air_decode.h"),
+             "src/nmplugin/nvmtl_air_constants.c": _CONSTANTS_FIXTURE_C,
+             "src/nmplugin/nvmtl_air_constants.h": _CONSTANTS_FIXTURE_H},
+            (),
+        ),
+        (
+            "constants undeclared decoder interface",
+            {"src/nmplugin/nvmtl_air_decode.h": read("src/nmplugin/nvmtl_air_decode.h"),
+             "src/nmplugin/nvmtl_air_constants.c":
+                 _CONSTANTS_FIXTURE_C +
+                 "\n#if 0\nextern int nvmtl_air_decode_undeclared_probe(void);\n#endif\n",
+             "src/nmplugin/nvmtl_air_constants.h": _CONSTANTS_FIXTURE_H},
+            ("undeclared decoder interface", "nvmtl_air_decode_undeclared_probe"),
+        ),
+        (
+            "constants unexecuted branch file I/O",
+            {"src/nmplugin/nvmtl_air_decode.h": read("src/nmplugin/nvmtl_air_decode.h"),
+             "src/nmplugin/nvmtl_air_constants.c":
+                 _CONSTANTS_FIXTURE_C +
+                 '\nstatic void dead_io(void) { if (0) { extern long write(int, const void *, unsigned long); (void)write(1, "", 0); } }\n',
+             "src/nmplugin/nvmtl_air_constants.h": _CONSTANTS_FIXTURE_H},
+            ("forbidden file I/O call: write",),
+        ),
+        (
+            "constants wired in NVMTLLibraryLoad.m",
+            {"src/nmplugin/NVMTLLibraryLoad.m": "/* probe */ nvmtl_air_constants_init\n"},
+            ("constants module must stay unwired; production file references it: NVMTLLibraryLoad.m",),
+        ),
+        (
+            "constants wired in gateway",
+            {"src/nmplugin/nvmtl_air_gateway.c": "/* probe */ nvmtl_air_constants_init\n"},
+            ("constants module must stay unwired; production file references it: nvmtl_air_gateway.c",),
+        ),
+        (
+            "constants wired in strict loader",
+            {"src/nmplugin/nvmtl_air_loader_strict.c": "/* probe */ nvmtl_air_constants_init\n"},
+            ("constants module must stay unwired; production file references it: nvmtl_air_loader_strict.c",),
+        ),
     )
     for label, files, expected in fixtures:
         found = _scan_source_fixture(files)
@@ -393,7 +828,9 @@ def audit(failures: list[str]) -> None:
     # gateway consumer paths restricted to the default decoder interface set;
     # production direct decoder or indirect gateway wiring stays forbidden.
     failures.extend(scan_production_sources(ROOT))
+    audit_constants_object(ROOT, failures)
     audit_consumer_allowlist_fixtures(failures)
+    audit_air_metadata_allowlist_fixtures(failures)
     for anchor in ("air-runtime/libLLVM.dylib", "LLVMParseBitcodeInContext2", "NVMTL_AIR_OPT"):
         if anchor not in library_load:
             failures.append(f"legacy cold-decode anchor missing: {anchor!r}")

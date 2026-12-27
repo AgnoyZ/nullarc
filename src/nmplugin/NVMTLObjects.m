@@ -39,6 +39,9 @@ static NSError *nvmtl_native_bus_objc_make_error(nvmtl_native_bus_objc_entry ent
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#if defined(NVMTL_NATIVE_FRONTEND) && NVMTL_NATIVE_FRONTEND
+extern int nvmtl_native_frontend_objc_handle_commit(void *cb);
+#endif
 static int nvmtl_trace_on(void);
 static void nvtrace_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Guard the call site: converting NSString arguments on every draw is expensive
@@ -9927,6 +9930,9 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
      * helper only queries AppKit on the main thread and never initializes AppKit from a CLI process. */
     if (_hasPresentDesc && !_presentWindowAttached && _presentDrawableLayer)
         _presentWindowAttached = nvmtl_present_layer_window_attached(_presentDrawableLayer) ? YES : NO;
+#if defined(NVMTL_NATIVE_FRONTEND) && NVMTL_NATIVE_FRONTEND
+    if (nvmtl_native_frontend_objc_handle_commit((__bridge void *)self)) return;
+#endif
     if (_strictRenderCapture) {
         /* Item 325: strict AIR renders are captured and validated offline only.
          * No Vulkan/native submission is performed; the constant VS output is a
@@ -9949,7 +9955,9 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
                 const int has_vbo = (nd > 0u &&
                     nvmtl_air_render_capture_draw_record(_strictRenderCapture, 0u, &dr) == NVMTL_AIR_RENDER_OK &&
                     dr.vertex_buffer_count != 0u);
-                if (has_vbo) {
+                if (has_vbo && dr.pipeline.vs.vs_param_exports == 1u) {
+                    msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/interpolated varying slot/vertex-buffer bindings/lifetime/bounds/PM4 OK; interpolated vertex-color triangle geometry verified by CPU barycentric reference over decoded VS/PS semantics only, GPU pixels not claimed); GPU submission disabled in strict mode", nd];
+                } else if (has_vbo) {
                     msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/vertex-buffer bindings/lifetime/bounds/PM4 OK; vertex-buffer triangle geometry verified by CPU reference over decoded VS semantics only, GPU pixels not claimed); GPU submission disabled in strict mode", nd];
                 } else {
                     msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/bindings/lifetime/bounds/PM4 OK; constant VS pipeline preparation only, degenerate triangle, no valid pixels claimed); GPU submission disabled in strict mode", nd];

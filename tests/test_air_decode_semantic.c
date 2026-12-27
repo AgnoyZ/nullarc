@@ -140,9 +140,12 @@ static void emit_type_block(bw_t *w, int mode)
     blk_t b = bw_begin_block(w, 2u, 17u, 2u);
     uint64_t one[1];
     if (mode == 6) {
-        one[0] = 17u; bw_rec(w, 2u, 1u, one, 1u);
+        /* Item 339 raised the measured type-table budget; keep this negative
+         * test on the real over-budget boundary (NUM_ENTRY > budget). */
+        const unsigned over = NVMTL_AIR_SEM_MAX_TYPES + 1u;
+        one[0] = over; bw_rec(w, 2u, 1u, one, 1u);
         uint64_t z[1] = { 0u };
-        for (unsigned i = 0; i < 17u; i++) bw_rec(w, 2u, 25u, z, 1u);
+        for (unsigned i = 0; i < over; i++) bw_rec(w, 2u, 25u, z, 1u);
     } else {
         one[0] = (mode == 7) ? 4u : 5u;
         bw_rec(w, 2u, 1u, one, 1u);
