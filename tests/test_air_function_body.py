@@ -72,6 +72,238 @@ FORBIDDEN_SUBSTRINGS = (
 )
 
 
+FUNCTION_BODY_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_function_body.c",
+    "src/nmplugin/nvmtl_air_function_body.h",
+})
+FUNCTION_BODY_READONLY_INTERFACES = frozenset({
+    "NVMTL_AIR_SEM_TYPE_FLOAT",
+    "NVMTL_AIR_SEM_TYPE_FUNCTION",
+    "NVMTL_AIR_SEM_TYPE_INTEGER",
+    "NVMTL_AIR_SEM_TYPE_POINTER",
+    "NVMTL_AIR_SEM_TYPE_VECTOR",
+    "NVMTL_AIR_SEM_TYPE_VOID",
+    "NVMTL_AIR_SEM_VALUE_ARGUMENT",
+    "NVMTL_AIR_SEM_VALUE_CONSTANT",
+    "NVMTL_AIR_SEM_VALUE_FUNCTION",
+    "NVMTL_AIR_SEM_VALUE_INSTRUCTION",
+    "NVMTL_AIR_SEM_VALUE_NONE",
+    "nvmtl_air_sem_function_t",
+    "nvmtl_air_sem_module_t",
+    "nvmtl_air_sem_type_t",
+    "nvmtl_air_sem_value_t",
+})
+FUNCTION_BODY_FORBIDDEN_TOKENS = (
+    "nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+    "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+    "nvmtl_air_constants", "air_metadata",
+)
+FUNCTION_BODY_FORBIDDEN_NEEDLES = (
+    FORBIDDEN_SUBSTRINGS[0],
+    "libLLVM", "air-opt", "libvulkan", "libnvmtl_translate", "nvmtl_cache_",
+)
+DECODER_INTERFACE_RE = re.compile(
+    r"\b(?:nvmtl_air_decode[A-Za-z0-9_]*|nvmtl_air_sem[A-Za-z0-9_]*|"
+    r"NVMTL_AIR_DECODE[A-Za-z0-9_]*|NVMTL_AIR_SEM[A-Za-z0-9_]*)\b"
+)
+FILE_IO_CALL_RE = re.compile(
+    r"\b(?:fopen|fopen64|freopen|fdopen|fread|fwrite|fgetc|fputc|fgets|fputs|"
+    r"fprintf|fscanf|fclose|fflush|fseek|ftell|rewind|open|openat|creat|read|"
+    r"write|pread|pwrite|preadv|pwritev|lseek|lseek64|stat|lstat|fstat|access|"
+    r"unlink|unlinkat|remove|rename|renameat|mkdir|rmdir|opendir|readdir|"
+    r"closedir|mmap|munmap|msync|dup|dup2|fcntl|ioctl|truncate|ftruncate|"
+    r"chmod|chown|link|symlink|readlink|tmpfile|mkstemp|mkdtemp|scandir|glob|"
+    r"syscall)\s*\("
+)
+FILE_IO_INCLUDE_RE = re.compile(
+    r'#\s*include\s*[<"](?:stdio|fcntl|unistd|sys/stat|sys/mman|sys/file|'
+    r'sys/ioctl|dirent|aio)\.h[>"]'
+)
+FUNCTION_BODY_SOURCE_FORBIDDEN_PATTERNS = (
+    ("dlopen call", r"\bdlopen\s*\("),
+    ("dlsym call", r"\bdlsym\s*\("),
+    ("posix_spawn call", r"\bposix_spawn[A-Za-z0-9_]*\s*\("),
+    ("popen/system call", r"\b(?:popen|system)\s*\("),
+    ("getenv call", r"\b(?:getenv|setenv|unsetenv)\s*\("),
+    ("LLVM call", r"\bLLVM[A-Za-z0-9_]*\s*\("),
+    ("vk call", r"\bvk[A-Z][A-Za-z0-9_]*\s*\("),
+    ("LLVM include", r'#\s*include\s*[<"]llvm'),
+    ("Vulkan include", r'#\s*include\s*[<"]vulkan'),
+    ("IOKit include", r'#\s*include\s*[<"]IOKit'),
+    ("dlfcn include", r'#\s*include\s*<dlfcn\.h>'),
+    ("spawn include", r'#\s*include\s*<spawn\.h>'),
+)
+
+
+def strip_c_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    return text
+
+
+def parse_public_decoder_header(header_text: str) -> dict:
+    code = strip_c_comments(header_text)
+    macros = set()
+    for m in re.finditer(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)", code):
+        macros.add(m.group(1))
+    typedefs = set()
+    for m in re.finditer(
+            r"typedef\s+(?:struct|enum|union)\b[^;{]*\{.*?\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;",
+            code, re.S):
+        typedefs.add(m.group(1))
+    for m in re.finditer(
+            r"typedef\s+(?!struct\b|enum\b|union\b)([^;]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code):
+        typedefs.add(m.group(2))
+    enum_constants = set()
+    for m in re.finditer(
+            r"(?:typedef\s+)?enum\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\{(.*?)\}\s*[A-Za-z_][A-Za-z0-9_]*\s*;",
+            code, re.S):
+        for item in m.group(1).split(","):
+            em = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)", item)
+            if em:
+                enum_constants.add(em.group(1))
+    functions = set()
+    for m in re.finditer(r"\b(nvmtl_air_decode_[A-Za-z0-9_]*)\s*\([^;{}]*\)\s*;", code):
+        functions.add(m.group(1))
+    return {"macros": macros, "enum_constants": enum_constants,
+            "typedefs": typedefs, "functions": functions}
+
+
+def function_body_reference(text: str) -> bool:
+    return "nvmtl_air_function_body" in text or "nvmtl_afb_" in text
+
+
+def function_body_referenced_interfaces(fb_c: str, fb_h: str) -> set[str]:
+    tokens: set[str] = set()
+    for text in (fb_c, fb_h):
+        code = strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        tokens.update(DECODER_INTERFACE_RE.findall(scan))
+    return tokens
+
+
+def function_body_module_source_failures(dec_header_text: str, fb_c: str,
+                                         fb_h: str) -> list[str]:
+    failures: list[str] = []
+    info = parse_public_decoder_header(dec_header_text)
+    declared = (info["macros"] | info["enum_constants"] |
+                info["typedefs"] | info["functions"])
+    for name, text in (("nvmtl_air_function_body.c", fb_c),
+                       ("nvmtl_air_function_body.h", fb_h)):
+        code = strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        for token in sorted(set(DECODER_INTERFACE_RE.findall(scan))):
+            if token not in FUNCTION_BODY_READONLY_INTERFACES:
+                if token in declared:
+                    failures.append(
+                        f"function_body module must not reference {token}: {name}")
+                else:
+                    failures.append(
+                        f"function_body module {name} references undeclared decoder interface: {token}")
+            elif token not in declared:
+                failures.append(
+                    f"function_body module {name} references undeclared decoder interface: {token}")
+        for m in FILE_IO_CALL_RE.finditer(code):
+            fn = m.group(0).split("(", 1)[0].strip()
+            failures.append(
+                f"function_body module {name} contains forbidden file I/O call: {fn}")
+        for m in FILE_IO_INCLUDE_RE.finditer(code):
+            failures.append(
+                f"function_body module {name} contains forbidden file I/O include: {m.group(0)}")
+        if re.search(r"\b(?:FILE|DIR|struct\s+stat)\b", code):
+            failures.append(f"function_body module {name} references file I/O type")
+        for bad in FUNCTION_BODY_FORBIDDEN_TOKENS:
+            if bad in code:
+                failures.append(f"function_body module must not reference {bad}: {name}")
+        for label, pat in FUNCTION_BODY_SOURCE_FORBIDDEN_PATTERNS:
+            if re.search(pat, code):
+                failures.append(f"function_body module {name} contains forbidden {label}")
+        for needle in FUNCTION_BODY_FORBIDDEN_NEEDLES:
+            if needle in text:
+                failures.append(
+                    f"function_body module {name} contains forbidden string {needle!r}")
+    return failures
+
+
+def scan_function_body_production_wiring(root: pathlib.Path) -> list[str]:
+    failures: list[str] = []
+    plugin_dir = root / "src" / "nmplugin"
+    if not plugin_dir.is_dir():
+        return ["missing src/nmplugin directory"]
+    for p in sorted(plugin_dir.iterdir()):
+        if not p.is_file() or p.suffix not in (".c", ".h", ".m", ".mm"):
+            continue
+        rel = p.relative_to(root).as_posix()
+        text = p.read_text(encoding="utf-8", errors="replace")
+        # Wiring checks run before any allowed-module special branch.
+        if rel not in FUNCTION_BODY_SOURCE_PATHS and function_body_reference(text):
+            failures.append(
+                f"function_body module must stay unwired; production file references it: {p.name}")
+    return failures
+
+
+_FUNCTION_BODY_FIXTURE_C = (
+    '#include "nvmtl_air_function_body.h"\n'
+    'int nv_fixture(const nvmtl_air_sem_module_t *mod, nvmtl_air_sem_type_t *ty)\n'
+    '{\n'
+    '    if (!mod || !ty) return 0;\n'
+    '    return 0;\n'
+    '}\n')
+_FUNCTION_BODY_FIXTURE_H = ('#include "nvmtl_air_decode.h"\n'
+                            '#define NV_FIXTURE_MAX 1\n')
+
+
+def audit_function_body_readonly_fixtures(failures: list[str]) -> None:
+    dec_h = read("src/nmplugin/nvmtl_air_decode.h")
+    if function_body_module_source_failures(dec_h, _FUNCTION_BODY_FIXTURE_C,
+                                            _FUNCTION_BODY_FIXTURE_H):
+        failures.append("function_body read-only positive fixture failed")
+    cases = (
+        ("undeclared decoder interface",
+         _FUNCTION_BODY_FIXTURE_C +
+         "\n#if 0\nextern int nvmtl_air_decode_undeclared_probe(void);\n#endif\n",
+         _FUNCTION_BODY_FIXTURE_H,
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_probe"),
+        ("header undeclared decoder interface", _FUNCTION_BODY_FIXTURE_C,
+         _FUNCTION_BODY_FIXTURE_H +
+         "\nextern int nvmtl_air_decode_undeclared_hdr_probe(void);\n",
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_hdr_probe"),
+        ("unexecuted branch file I/O",
+         _FUNCTION_BODY_FIXTURE_C +
+         '\nstatic void dead_io(void) { if (0) { extern long write(int, const void *, unsigned long); (void)write(1, "", 0); } }\n',
+         _FUNCTION_BODY_FIXTURE_H, "forbidden file I/O call: write"),
+        ("header file I/O", _FUNCTION_BODY_FIXTURE_C,
+         _FUNCTION_BODY_FIXTURE_H + "\n#include <stdio.h>\n",
+         "forbidden file I/O include"),
+    )
+    for label, c_text, h_text, needle in cases:
+        got = function_body_module_source_failures(dec_h, c_text, h_text)
+        if not any(needle in msg for msg in got):
+            failures.append(
+                f"function_body fixture {label!r} missing expected failure {needle!r}; got={got}")
+    with tempfile.TemporaryDirectory(prefix="item340-function-body-wiring-") as td:
+        root = pathlib.Path(td)
+        plugin = root / "src" / "nmplugin"
+        plugin.mkdir(parents=True)
+        (plugin / "nvmtl_air_decode.h").write_text(dec_h, encoding="utf-8")
+        (plugin / "nvmtl_air_function_body.c").write_text(
+            _FUNCTION_BODY_FIXTURE_C, encoding="utf-8")
+        (plugin / "nvmtl_air_function_body.h").write_text(
+            _FUNCTION_BODY_FIXTURE_H, encoding="utf-8")
+        if scan_function_body_production_wiring(root):
+            failures.append("function_body wiring positive fixture failed")
+        for name in ("NVMTLLibraryLoad.m", "nvmtl_air_gateway.c",
+                     "nvmtl_air_loader_strict.c"):
+            path = plugin / name
+            path.write_text("/* negative fixture */ nvmtl_afb_body_begin\n", encoding="utf-8")
+            got = scan_function_body_production_wiring(root)
+            if not any(name in msg and
+                       "function_body module must stay unwired; production file references it" in msg
+                       for msg in got):
+                failures.append(f"function_body wiring fixture {name} not rejected; got={got}")
+            path.unlink()
+
+
 def read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
@@ -98,6 +330,23 @@ def main() -> int:
     mod_h = read("src/nmplugin/nvmtl_air_function_body.h")
     test_c = read("tests/test_air_function_body.c")
     replay_c = read("tests/test_air_function_body_replay.c")
+    dec_header = read("src/nmplugin/nvmtl_air_decode.h")
+    header_info = parse_public_decoder_header(dec_header)
+    declared = (header_info["macros"] | header_info["enum_constants"] |
+                header_info["typedefs"] | header_info["functions"])
+    referenced = function_body_referenced_interfaces(mod_c, mod_h)
+    if referenced != FUNCTION_BODY_READONLY_INTERFACES:
+        failures.append(
+            "function_body read-only interface set drift: "
+            f"extra={sorted(referenced - FUNCTION_BODY_READONLY_INTERFACES)} "
+            f"missing={sorted(FUNCTION_BODY_READONLY_INTERFACES - referenced)}")
+    undeclared = sorted(FUNCTION_BODY_READONLY_INTERFACES - declared)
+    if undeclared:
+        failures.append(
+            f"function_body read-only interfaces undeclared in nvmtl_air_decode.h: {undeclared}")
+    failures.extend(function_body_module_source_failures(dec_header, mod_c, mod_h))
+    failures.extend(scan_function_body_production_wiring(ROOT))
+    audit_function_body_readonly_fixtures(failures)
 
     # --- New module source / dependency boundary audit ----------------------
     for tok in (
@@ -132,6 +381,23 @@ def main() -> int:
     for inc in includes:
         if inc not in allowed_includes:
             fail(f"module has unexpected include: {inc!r}")
+    expected_includes = {
+        "nvmtl_air_function_body.c": {"nvmtl_air_function_body.h", "stdlib.h", "string.h"},
+        "nvmtl_air_function_body.h": {"stddef.h", "stdint.h", "nvmtl_air_decode.h"},
+        "test_air_function_body.c": {"nvmtl_air_function_body.h", "stdint.h",
+                                     "stdio.h", "string.h"},
+        "test_air_function_body_replay.c": {
+            "nvmtl_air_function_body.h", "nvmtl_air_decode.c", "errno.h",
+            "fcntl.h", "stdint.h", "stdio.h", "stdlib.h", "string.h", "unistd.h"},
+    }
+    for name, text in (("nvmtl_air_function_body.c", mod_c),
+                       ("nvmtl_air_function_body.h", mod_h),
+                       ("test_air_function_body.c", test_c),
+                       ("test_air_function_body_replay.c", replay_c)):
+        got_inc = set(re.findall(r'(?m)^\s*#\s*include\s+[<"]([^>"]+)[>"]', text))
+        if got_inc != expected_includes[name]:
+            fail(f"{name} build includes differ: got {sorted(got_inc)} "
+                 f"expected {sorted(expected_includes[name])}")
     for name, text in (("nvmtl_air_function_body.c", mod_c),
                        ("nvmtl_air_function_body.h", mod_h),
                        ("test_air_function_body.c", test_c)):
@@ -279,6 +545,54 @@ def main() -> int:
                     fail(f"non-system dependency in module test binary: {dep}")
             print(f"dependency otool -L {target.name}: "
                   f"{', '.join(sorted(set(ln.split(' (', 1)[0].split('/')[-1] for ln in lines)))}")
+
+    # --- O2 independent object: minimal external symbols, no dependencies ---
+    o2_obj = OUT / "nvmtl_air_function_body_o2.o"
+    proc = run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                "-Isrc/nmplugin", "-c", "src/nmplugin/nvmtl_air_function_body.c",
+                "-o", str(o2_obj)])
+    if proc.returncode != 0:
+        fail(f"O2 uninstrumented compile failed: {proc.stderr.strip()[:400]}")
+    else:
+        nm = shutil.which("nm") or "/usr/bin/nm"
+        pg = run([nm, "-g", str(o2_obj)])
+        pu = run([nm, "-u", str(o2_obj)])
+        if pg.returncode != 0 or pu.returncode != 0:
+            fail("O2 object nm audit failed")
+        else:
+            expected_exports = {
+                "_nvmtl_afb_status_str", "_nvmtl_afb_mapping_init",
+                "_nvmtl_afb_mapping_next_defined", "_nvmtl_afb_mapping_note_body",
+                "_nvmtl_afb_mapping_finish", "_nvmtl_afb_body_begin",
+                "_nvmtl_afb_body_record", "_nvmtl_afb_body_end",
+                "_nvmtl_afb_body_stats", "_nvmtl_afb_body_free",
+                "_nvmtl_afb_env_from_sem_module",
+            }
+            exports = set(re.findall(
+                r"(?m)^[0-9A-Fa-f]+\s+[TDSB]\s+(\S+)\s*$", pg.stdout))
+            if exports != expected_exports:
+                fail(f"O2 module exports mismatch: {sorted(exports)}")
+            undef_syms = sorted({
+                line.split()[-1] for line in pu.stdout.splitlines() if line.strip()})
+            allowed_o2 = {"_calloc", "_free", "_realloc"}
+            if set(undef_syms) != allowed_o2:
+                fail(f"O2 module undefined symbols mismatch: got={undef_syms} "
+                     f"expected={sorted(allowed_o2)}")
+            bad_syms = [s for s in sorted(exports | set(undef_syms))
+                        if any(tok.lower() in s.lower() for tok in FORBIDDEN_SUBSTRINGS)]
+            if bad_syms:
+                fail(f"O2 module forbidden symbols: {bad_syms}")
+            otool = shutil.which("otool") or "/usr/bin/otool"
+            po = run([otool, "-L", str(o2_obj)])
+            if po.returncode != 0:
+                fail(f"O2 object otool -L failed: {po.stderr.strip()[:200]}")
+            else:
+                odeps = [ln.strip().split(" (", 1)[0]
+                         for ln in po.stdout.splitlines()[1:] if ln.strip()]
+                if odeps:
+                    fail(f"O2 module object has dynamic deps: {odeps}")
+            print("O2 uninstrumented object: exports="
+                  f"{len(exports)} undefined={','.join(undef_syms)} deps=0")
 
     # --- Privacy audit of the new deliverables ------------------------------
     for rel, text in (
