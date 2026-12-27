@@ -280,3 +280,32 @@ With the corrected pitches it measured 0.000 to three decimal places.
 All 80 frames decoded at the expected size with no zero-valued chroma bytes on these
 patterns. P010 has offline coverage only. These tests used generated inputs and a local
 build. UU client picture quality still requires a new installation and visual acceptance.
+
+## Motion follow-up after r5
+
+The UU host loaded r5 after reboot. The owner confirmed normal static images but still
+observed ghosting, stale regions or tearing during motion. The remaining symptom has
+not been attributed to any specific stage of screen capture, encoding or delivery.
+
+An idle-window experiment used a generated scrolling pattern inside a moving window
+at 1728x1080, NV12, 30 fps nominal, 4 Mbps VBR, 32 frames per codec. With an intact
+stream, independent software decoding showed no complete changed tile closer to the
+previous input than the current one. This check compared mean absolute differences
+on complete 16x16 luma and 16x8 interleaved chroma tiles where consecutive inputs
+differed by more than 20 sample levels on average. It cannot exclude sub-tile errors.
+
+Removing the ninth picture (a P frame) from the synthetic Annex B stream produced
+a different last frame for AVC and only eight decoded pictures for HEVC. In a second
+run with an IDR at zero-based index 15, dropping the same P frame produced 31 AVC
+and 25 HEVC pictures. For each codec the last 17 decoded NV12 frames matched its own
+intact control byte for byte. This experiment tests recovery after deliberate loss.
+It provides no evidence of actual packet loss on the UU connection.
+
+The VideoToolbox wrapper previously ignored the time limit when a frame cap was
+configured, including the default 60 frames. Mid-stream changes to that frame cap
+also failed to reach the active session. The wrapper now honors the two limits
+independently, uses presentation timestamps for elapsed time, and restarts the
+reference chain after a local delivery failure. The public VT mock tests exercise
+variable timestamps, forced keyframes, changing limits and a missing slice. The
+existing default cadence is unchanged. The driver cannot observe downstream packet
+loss directly. Client motion quality needs separate testing with the updated wrapper.

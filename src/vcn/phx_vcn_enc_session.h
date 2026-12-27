@@ -122,6 +122,9 @@ public:
     // Encodes one frame synchronously (submit + wait + feedback + bitstream readback).
     int encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &out);
 
+    // Keep the current reference and elapsed frame count when the caller changes the cap.
+    void setGopLength(uint32_t frames) { cfg_.gopLength = frames; }
+
     // Dynamically updates bitrate / rate-control mode mid-session via a VCN RC-reinit IB.
     int reconfigureRateControl(uint32_t bitrateBps, uint32_t maxBitrateBps, RateControlMode mode);
 
