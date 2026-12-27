@@ -188,14 +188,14 @@ def main() -> int:
         "docs/item339-air-type-table-summary.json",
     ]
     forbidden_text_patterns = [
-        (r"/Users/", "absolute user path"),
-        (r"/home/", "absolute home path"),
-        (r"/System/Library/", "absolute system framework path"),
-        (r"/Volumes/", "volume path"),
-        (r"/private/", "private path"),
-        (r"/var/folders", "temporary host path"),
-        (r"file://", "file URL"),
-        (r"4243c0de", "raw bitcode magic hex"),
+        (r"/" + "Users" + "/", "absolute user path"),
+        (r"/" + "home" + "/", "absolute home path"),
+        (r"/" + "System/Library" + "/", "absolute system framework path"),
+        (r"/" + "Volumes" + "/", "volume path"),
+        (r"/" + "private" + "/", "private path"),
+        (r"/" + "var/folders", "temporary host path"),
+        ("file:" + "//", "file URL"),
+        ("4243" + "c0de", "raw bitcode magic hex"),
         (r"__metal_implicit", "system symbol name"),
         (r"\bCI_FILTERS\b", "system entry name"),
     ]
