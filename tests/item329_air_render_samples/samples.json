@@ -1,0 +1,87 @@
+{
+  "schema": "nullarc-air-render-samples/1",
+  "description": "Project-owned MSL render fixtures for Item 329 strict native AIR render validation.",
+  "samples": [
+    {
+      "id": "constant",
+      "description": "Constant clip-space vertex position and constant RT0 fragment color (Item 325 2K guarded shape).",
+      "expectation": "supported",
+      "stages": {
+        "vertex": {
+          "entry": "item329_vs_const",
+          "source": "item329_vs_const.metal",
+          "semantics": "constant <4 x float> air.position (no arguments, no varying exports)",
+          "expected_output": [0.5, -0.5, 0.25, 1.0],
+          "expected_output_bits": ["0x3f000000", "0xbf000000", "0x3e800000", "0x3f800000"],
+          "binding": null,
+          "user_sgprs": 0,
+          "vertex_buffer_required": 0
+        },
+        "fragment": {
+          "entry": "item329_ps_const",
+          "source": "item329_ps_const.metal",
+          "semantics": "constant <4 x float> RT0 color (no arguments, no interpolated inputs)",
+          "expected_output": [0.1, 0.5, 0.25, 1.0],
+          "expected_output_bits": ["0x3dcccccd", "0x3f000000", "0x3e800000", "0x3f800000"],
+          "binding": null,
+          "user_sgprs": 0,
+          "vertex_buffer_required": 0
+        }
+      }
+    },
+    {
+      "id": "vertex_buffer",
+      "description": "vertex_id-indexed float4 clip-space vertex buffer load (Metal binding 1) plus constant RT0 fragment color (Item 326 2L guarded shape).",
+      "expectation": "supported",
+      "stages": {
+        "vertex": {
+          "entry": "item329_vs_vbo",
+          "source": "item329_vs_vbo.metal",
+          "semantics": "verts[vertex_id] float4 buffer read (ptr addrspace(1), zext/GEP/load/ret) -> air.position",
+          "expected_output": null,
+          "expected_output_bits": null,
+          "binding": 1,
+          "user_sgprs": 2,
+          "vertex_buffer_required": 48
+        },
+        "fragment": {
+          "entry": "item329_ps_vbo",
+          "source": "item329_ps_vbo.metal",
+          "semantics": "constant <4 x float> RT0 color (no arguments, no interpolated inputs)",
+          "expected_output": [0.25, 0.5, 0.75, 1.0],
+          "expected_output_bits": ["0x3e800000", "0x3f000000", "0x3f400000", "0x3f800000"],
+          "binding": null,
+          "user_sgprs": 0,
+          "vertex_buffer_required": 48
+        }
+      }
+    },
+    {
+      "id": "color_interp",
+      "description": "Vertex color varying export and fragment linear color interpolation. Unsupported by the current 2K/2L guarded subset: accepted runs must fail closed and record the first incompatibility instead of claiming support.",
+      "expectation": "first-incompatibility-expected",
+      "stages": {
+        "vertex": {
+          "entry": "item329_vs_color",
+          "source": "item329_vs_color.metal",
+          "semantics": "vertex_id float4 position plus interpolated float4 color varying export",
+          "expected_output": null,
+          "expected_output_bits": null,
+          "binding": 1,
+          "user_sgprs": 4,
+          "vertex_buffer_required": 48
+        },
+        "fragment": {
+          "entry": "item329_ps_interp",
+          "source": "item329_ps_interp.metal",
+          "semantics": "fragment stage_in interpolated float4 color varying -> RT0 color",
+          "expected_output": null,
+          "expected_output_bits": null,
+          "binding": null,
+          "user_sgprs": 0,
+          "vertex_buffer_required": 48
+        }
+      }
+    }
+  ]
+}
