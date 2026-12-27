@@ -207,7 +207,11 @@ const char *nvmtl_air_decode_status_str(int status);
 /* Item 316 extended subset (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR only). */
 #define NVMTL_AIR_SEM_TYPE_FLOAT     4u
 #define NVMTL_AIR_SEM_TYPE_VECTOR    5u
+/* Item 327: two-field <{ <4 x float>, <4 x float> }> vertex-output aggregate
+ * (NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO + FLOAT_VECTOR only). */
+#define NVMTL_AIR_SEM_TYPE_STRUCT    6u
 #define NVMTL_AIR_SEM_MAX_VEC_LANES  4u
+#define NVMTL_AIR_SEM_MAX_STRUCT_FIELDS 2u
 
 typedef struct {
     uint32_t kind;
@@ -219,12 +223,15 @@ typedef struct {
     uint32_t float_bits;           /* FLOAT: 32 (f32 only) */
     uint32_t elem_type;            /* VECTOR: element type id (INTEGER or FLOAT) */
     uint32_t elem_count;           /* VECTOR: lane count 1..NVMTL_AIR_SEM_MAX_VEC_LANES */
+    uint32_t field_count;          /* STRUCT: field count (2 in the guarded subset) */
+    uint32_t field_types[NVMTL_AIR_SEM_MAX_STRUCT_FIELDS]; /* STRUCT: field type ids */
 } nvmtl_air_sem_type_t;
 
 #define NVMTL_AIR_SEM_CONST_INTEGER  1u
 #define NVMTL_AIR_SEM_CONST_NULL     2u
 #define NVMTL_AIR_SEM_CONST_FLOAT    3u
 #define NVMTL_AIR_SEM_CONST_VECTOR   4u
+#define NVMTL_AIR_SEM_CONST_UNDEF    5u /* Item 327: struct undef operand for insertvalue */
 
 typedef struct {
     uint32_t kind;
@@ -261,14 +268,17 @@ typedef struct {
  *   - ADD: NUW and/or NSW;
  *   - LOAD/STORE: VOLATILE.
  * Only these supported semantic combinations are representable. Operand order:
- * GEP [base, index]; CAST [source]; LOAD [pointer]; ADD [lhs, rhs];
- * STORE [value, pointer]. */
+ * GEP [base, index] (or [base, index, field-index-constant] for the
+ * Item 327 struct GEP, where opcode carries the field index 0/1);
+ * CAST [source]; LOAD [pointer]; ADD [lhs, rhs]; STORE [value, pointer];
+ * INSERTVALUE [aggregate, inserted-value] (opcode = field index 0/1). */
 #define NVMTL_AIR_SEM_INST_UNKNOWN 0u
 #define NVMTL_AIR_SEM_INST_GEP     1u
 #define NVMTL_AIR_SEM_INST_CAST    2u
 #define NVMTL_AIR_SEM_INST_LOAD    3u
 #define NVMTL_AIR_SEM_INST_ADD     4u
 #define NVMTL_AIR_SEM_INST_STORE   5u
+#define NVMTL_AIR_SEM_INST_INSERTVALUE 6u /* Item 327: insertvalue into 2-field float4 struct */
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
