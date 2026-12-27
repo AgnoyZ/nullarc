@@ -718,11 +718,65 @@ static void test_truncation(void)
     }
 }
 
+static void test_canonical_struct_and_old_sample_isolation(void)
+{
+    nvmtl_air_sem_module_t mod;
+    nvmtl_air_decode_error_t err;
+
+    /* Canonical legal three-field STRUCT_ANON: [packed, field...]. */
+    rec_clear(&g_custom[0], 18u);
+    g_custom[0].nops = 4u;
+    g_custom[0].ops[0] = 0u;
+    g_custom[0].ops[1] = 2u;
+    g_custom[0].ops[2] = 2u;
+    g_custom[0].ops[3] = 2u;
+    CHECK_EQ(run_custom(g_custom, 1u, NVMTL_AIR_SEMANTIC_FLAG_NONE,
+                        -1, 0, &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_STRUCT);
+    CHECK_EQ(mod.types[3].field_count, 3u);
+    CHECK_EQ(mod.types[3].field_types[0], 2u);
+    CHECK_EQ(mod.types[3].field_types[1], 2u);
+    CHECK_EQ(mod.types[3].field_types[2], 2u);
+
+    /* Canonical interpolation two-field struct [0, vec, vec]. */
+    rec_clear(&g_custom[0], 3u);              /* 3: float */
+    rec_ops2(&g_custom[1], 12u, 4u, 3u);      /* 4: <4 x float> */
+    rec_clear(&g_custom[2], 18u);             /* 5: {<4 x float>, <4 x float>} */
+    g_custom[2].nops = 3u;
+    g_custom[2].ops[0] = 0u;
+    g_custom[2].ops[1] = 4u;
+    g_custom[2].ops[2] = 4u;
+    CHECK_EQ(run_custom(g_custom, 3u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
+                        -1, 0, &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[5].field_count, NVMTL_AIR_SEM_STRUCT_INTERP_FIELDS);
+    CHECK_EQ(mod.types[5].field_types[0], 4u);
+    CHECK_EQ(mod.types[5].field_types[1], 4u);
+
+    /* Old item327 non-canonical sample [0, count, vec, vec] is explicitly
+     * isolated: canonical interpretation is a legal three-field struct
+     * {i32, vec, vec}, never a two-field interpolation aggregate. */
+    rec_clear(&g_custom[2], 18u);
+    g_custom[2].nops = 4u;
+    g_custom[2].ops[0] = 0u;
+    g_custom[2].ops[1] = 2u;
+    g_custom[2].ops[2] = 4u;
+    g_custom[2].ops[3] = 4u;
+    CHECK_EQ(run_custom(g_custom, 3u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
+                        -1, 0, &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[5].kind, NVMTL_AIR_SEM_TYPE_STRUCT);
+    CHECK_EQ(mod.types[5].field_count, 3u);
+    CHECK(mod.types[5].field_count != NVMTL_AIR_SEM_STRUCT_INTERP_FIELDS);
+    CHECK_EQ(mod.types[5].field_types[0], 2u);
+    CHECK_EQ(mod.types[5].field_types[1], 4u);
+    CHECK_EQ(mod.types[5].field_types[2], 4u);
+}
+
 int main(void)
 {
     test_valid_large_and_nested();
     test_count_arity_and_overflow();
     test_illegal_recursion_and_unknown();
+    test_canonical_struct_and_old_sample_isolation();
     test_truncation();
     if (g_failures) {
         fprintf(stderr, "test_item339_air_type_table: %d failure(s) in %d checks\n",

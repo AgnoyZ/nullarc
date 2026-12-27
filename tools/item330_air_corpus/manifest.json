@@ -1,0 +1,117 @@
+{
+  "schema": "nullarc-air-corpus-manifest/1",
+  "baseline": "b8d39de",
+  "scope": "Explicit system metallib inputs for Item 330 AIR corpus sampling. Only the five listed framework Resources directories are permitted; symlink targets must remain inside the matching framework. No directory scanning outside this manifest.",
+  "frameworks": {
+    "QuartzCore": {
+      "inputs": [
+        {
+          "root": "Resources",
+          "file": "default.metallib"
+        }
+      ]
+    },
+    "CoreImage": {
+      "inputs": [
+        {
+          "root": "Resources",
+          "file": "CIPortraitBlurStitchableV2.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "CIPortraitBlurStitchableV3.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_filters.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_filters_stitchable.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_stdlib.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_stdlib_h.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_stdlib_stitchable.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_stdlib_stitchable_h.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_ubershader.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_uberwrapper.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ci_uberwrapper_bin.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "coreui_archive_bin.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "default.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "ubershader_archive_bin.metallib"
+        }
+      ]
+    },
+    "SkyLight": {
+      "inputs": [
+        {
+          "root": "Resources",
+          "file": "SkyLightShaders.air64.metallib"
+        }
+      ]
+    },
+    "RenderBox": {
+      "inputs": [
+        {
+          "root": "Resources",
+          "file": "archive.metallib"
+        },
+        {
+          "root": "Resources",
+          "file": "default.metallib"
+        }
+      ]
+    },
+    "MediaCoreUI": {
+      "inputs": [
+        {
+          "root": "Resources",
+          "file": "default.metallib"
+        }
+      ]
+    }
+  },
+  "limits": {
+    "max_files": 64,
+    "max_slices": 256,
+    "max_metadata_entries_per_slice": 8192,
+    "max_entries_per_framework": 48,
+    "max_entries_total": 192,
+    "max_entry_bytes": 2097152,
+    "max_section_bytes": 4194304,
+    "max_read_bytes_total": 2147483648,
+    "timeout_per_entry_sec": 10,
+    "timeout_total_sec": 300,
+    "memory_limit_mb": 1024,
+    "chunk_bytes": 1048576
+  }
+}
