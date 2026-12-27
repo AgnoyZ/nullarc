@@ -72,6 +72,114 @@ ALLOWED_GATEWAY_DECODER_IMPORTS = {
     "_nvmtl_air_decode_semantic_ex",
     "_nvmtl_air_decode_to_text",
 }
+CONSTANTS_READONLY_INTERFACES = frozenset({
+    "NVMTL_AIR_DECODE_ERR_ARG",
+    "NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE",
+    "NVMTL_AIR_DECODE_ERR_MALFORMED",
+    "NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC",
+    "NVMTL_AIR_DECODE_OK",
+    "NVMTL_AIR_SEM_MAX_ARRAY_ELEMENTS",
+    "NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS",
+    "NVMTL_AIR_SEM_MAX_TYPES",
+    "NVMTL_AIR_SEM_MAX_VEC_LANES",
+    "NVMTL_AIR_SEM_NO_INDEX",
+    "NVMTL_AIR_SEM_TYPE_ARRAY",
+    "NVMTL_AIR_SEM_TYPE_FLOAT",
+    "NVMTL_AIR_SEM_TYPE_FUNCTION",
+    "NVMTL_AIR_SEM_TYPE_HALF",
+    "NVMTL_AIR_SEM_TYPE_INTEGER",
+    "NVMTL_AIR_SEM_TYPE_POINTER",
+    "NVMTL_AIR_SEM_TYPE_STRUCT",
+    "NVMTL_AIR_SEM_TYPE_VECTOR",
+    "nvmtl_air_decode_error_t",
+    "nvmtl_air_sem_type_t",
+})
+CONSTANTS_FORBIDDEN_TOKENS = (
+    "nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+    "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+)
+CONSTANTS_FORBIDDEN_NEEDLES = (
+    "libLLVM", "air-opt", "libvulkan", "libnvmtl_translate",
+    "metal2vulkan", "nvmtl_cache_",
+)
+AIR_METADATA_SOURCE_PATHS = frozenset({
+    "src/nmplugin/air_metadata.c",
+    "src/nmplugin/air_metadata.h",
+})
+AIR_METADATA_READONLY_INTERFACES = frozenset({
+    "NVMTL_AIR_DECODE_ERR_ARG",
+    "NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE",
+    "NVMTL_AIR_DECODE_ERR_MALFORMED",
+    "NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT",
+    "NVMTL_AIR_DECODE_ERR_TRUNCATED",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_BLOCK",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC",
+    "NVMTL_AIR_DECODE_OK",
+    "NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID",
+    "NVMTL_AIR_SEM_MAX_MD_OPERANDS",
+    "NVMTL_AIR_SEM_MAX_STRING",
+    "NVMTL_AIR_SEM_MD_NODE",
+    "NVMTL_AIR_SEM_MD_STRING",
+    "NVMTL_AIR_SEM_MD_VALUE",
+    "NVMTL_AIR_SEM_STAGE_FRAGMENT",
+    "NVMTL_AIR_SEM_STAGE_KERNEL",
+    "NVMTL_AIR_SEM_STAGE_NONE",
+    "NVMTL_AIR_SEM_STAGE_VERTEX",
+    "nvmtl_air_decode_error_t",
+    "nvmtl_air_sem_md_t",
+})
+AIR_METADATA_FORBIDDEN_TOKENS = (
+    "nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+    "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+    "nvmtl_air_constants",
+)
+AIR_METADATA_FORBIDDEN_NEEDLES = (
+    "libLLVM", "air-opt", "libvulkan", "libnvmtl_translate",
+    "metal2vulkan", "nvmtl_cache_",
+)
+
+
+def air_metadata_reference(text: str) -> bool:
+    return ("nvmtl_air_metadata" in text or "air_metadata.h" in text or
+            "air_metadata.c" in text)
+DECODER_INTERFACE_RE = re.compile(
+    r"\b(?:nvmtl_air_decode[A-Za-z0-9_]*|nvmtl_air_sem[A-Za-z0-9_]*|"
+    r"NVMTL_AIR_DECODE[A-Za-z0-9_]*|NVMTL_AIR_SEM[A-Za-z0-9_]*)\b"
+)
+FILE_IO_CALL_RE = re.compile(
+    r"\b(?:fopen|fopen64|freopen|fdopen|fread|fwrite|fgetc|fputc|fgets|fputs|"
+    r"fprintf|fscanf|fclose|fflush|fseek|ftell|rewind|open|openat|creat|read|"
+    r"write|pread|pwrite|preadv|pwritev|lseek|lseek64|stat|lstat|fstat|access|"
+    r"unlink|unlinkat|remove|rename|renameat|mkdir|rmdir|opendir|readdir|"
+    r"closedir|mmap|munmap|msync|dup|dup2|fcntl|ioctl|truncate|ftruncate|"
+    r"chmod|chown|link|symlink|readlink|tmpfile|mkstemp|mkdtemp|scandir|glob|"
+    r"syscall)\s*\("
+)
+FILE_IO_INCLUDE_RE = re.compile(
+    r'#\s*include\s*[<"](?:stdio|fcntl|unistd|sys/stat|sys/mman|sys/file|'
+    r'sys/ioctl|dirent|aio)\.h[>"]'
+)
+CONSTANTS_FORBIDDEN_SOURCE_PATTERNS = (
+    ("dlopen call", r"\bdlopen\s*\("),
+    ("dlsym call", r"\bdlsym\s*\("),
+    ("posix_spawn call", r"\bposix_spawn[A-Za-z0-9_]*\s*\("),
+    ("popen/system call", r"\b(?:popen|system)\s*\("),
+    ("getenv call", r"\b(?:getenv|setenv|unsetenv)\s*\("),
+    ("LLVM call", r"\bLLVM[A-Za-z0-9_]*\s*\("),
+    ("vk call", r"\bvk[A-Z][A-Za-z0-9_]*\s*\("),
+    ("LLVM include", r'#\s*include\s*[<"]llvm'),
+    ("Vulkan include", r'#\s*include\s*[<"]vulkan'),
+    ("IOKit include", r'#\s*include\s*[<"]IOKit'),
+    ("dlfcn include", r'#\s*include\s*<dlfcn\.h>'),
+    ("spawn include", r'#\s*include\s*<spawn\.h>'),
+)
+ALLOWED_MEMORY_UNDEFINED = frozenset({
+    "_memcpy", "_memmove", "_memset", "_bzero", "___bzero",
+    "___memset_chk", "___memcpy_chk", "___memmove_chk",
+})
 
 
 def read(rel: str) -> str:
@@ -92,6 +200,296 @@ def run(cmd, *, env=None, cwd=ROOT, timeout=1200):
 
 def fail(msg: str) -> None:
     print(f"test_item318_air_strict_loader: FAIL: {msg}", file=sys.stderr)
+
+
+def _strip_c_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    return text
+
+
+def parse_public_decoder_header(header_text: str) -> dict:
+    code = _strip_c_comments(header_text)
+    macros = set()
+    for m in re.finditer(r"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)", code):
+        macros.add(m.group(1))
+    typedefs = set()
+    for m in re.finditer(r"typedef\s+(?:struct|enum|union)\b[^;{]*\{.*?\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;", code, re.S):
+        typedefs.add(m.group(1))
+    for m in re.finditer(r"typedef\s+(?!struct\b|enum\b|union\b)([^;]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", code):
+        typedefs.add(m.group(2))
+    enum_constants = set()
+    for m in re.finditer(r"(?:typedef\s+)?enum\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\{(.*?)\}\s*[A-Za-z_][A-Za-z0-9_]*\s*;", code, re.S):
+        for item in m.group(1).split(","):
+            em = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)", item)
+            if em:
+                enum_constants.add(em.group(1))
+    functions = set()
+    for m in re.finditer(r"\b(nvmtl_air_decode_[A-Za-z0-9_]*)\s*\([^;{}]*\)\s*;", code):
+        functions.add(m.group(1))
+    return {"macros": macros, "enum_constants": enum_constants,
+            "typedefs": typedefs, "functions": functions}
+
+
+def constants_module_source_failures(dec_header_text: str, constants_c: str,
+                                     constants_h: str) -> list[str]:
+    failures: list[str] = []
+    info = parse_public_decoder_header(dec_header_text)
+    declared = (info["macros"] | info["enum_constants"] |
+                info["typedefs"] | info["functions"])
+    for name, text in (("nvmtl_air_constants.c", constants_c),
+                       ("nvmtl_air_constants.h", constants_h)):
+        code = _strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        for token in sorted(set(DECODER_INTERFACE_RE.findall(scan))):
+            if token not in CONSTANTS_READONLY_INTERFACES:
+                if token in declared:
+                    failures.append(
+                        f"constants module {name} must not reference {token}: {name}")
+                else:
+                    failures.append(
+                        f"constants module {name} references undeclared decoder interface: {token}")
+            elif token not in declared:
+                failures.append(
+                    f"constants module {name} references undeclared decoder interface: {token}")
+        for m in FILE_IO_CALL_RE.finditer(code):
+            fn = m.group(0).split("(", 1)[0].strip()
+            failures.append(
+                f"constants module {name} contains forbidden file I/O call: {fn}")
+        for m in FILE_IO_INCLUDE_RE.finditer(code):
+            failures.append(
+                f"constants module {name} contains forbidden file I/O include: {m.group(0)}")
+        if re.search(r"\b(?:FILE|DIR|struct\s+stat)\b", code):
+            failures.append(f"constants module {name} references file I/O type")
+        for bad in CONSTANTS_FORBIDDEN_TOKENS:
+            if bad in code:
+                failures.append(
+                    f"constants module {name} must not reference {bad}: {name}")
+        for label, pat in CONSTANTS_FORBIDDEN_SOURCE_PATTERNS:
+            if re.search(pat, code):
+                failures.append(f"constants module {name} contains forbidden {label}")
+        for needle in CONSTANTS_FORBIDDEN_NEEDLES:
+            if needle in text:
+                failures.append(
+                    f"constants module {name} contains forbidden string {needle!r}")
+    return failures
+
+
+def air_metadata_module_source_failures(dec_header_text: str, air_c: str,
+                                        air_h: str) -> list[str]:
+    failures: list[str] = []
+    info = parse_public_decoder_header(dec_header_text)
+    declared = (info["macros"] | info["enum_constants"] |
+                info["typedefs"] | info["functions"])
+    for name, text in (("air_metadata.c", air_c), ("air_metadata.h", air_h)):
+        code = _strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        for token in sorted(set(DECODER_INTERFACE_RE.findall(scan))):
+            if token not in AIR_METADATA_READONLY_INTERFACES:
+                if token in declared:
+                    failures.append(
+                        f"air_metadata module {name} must not reference {token}: {name}")
+                else:
+                    failures.append(
+                        f"air_metadata module {name} references undeclared decoder interface: {token}")
+            elif token not in declared:
+                failures.append(
+                    f"air_metadata module {name} references undeclared decoder interface: {token}")
+        for m in FILE_IO_CALL_RE.finditer(code):
+            fn = m.group(0).split("(", 1)[0].strip()
+            failures.append(
+                f"air_metadata module {name} contains forbidden file I/O call: {fn}")
+        for m in FILE_IO_INCLUDE_RE.finditer(code):
+            failures.append(
+                f"air_metadata module {name} contains forbidden file I/O include: {m.group(0)}")
+        if re.search(r"\b(?:FILE|DIR|struct\s+stat)\b", code):
+            failures.append(f"air_metadata module {name} references file I/O type")
+        for bad in AIR_METADATA_FORBIDDEN_TOKENS:
+            if bad in code:
+                failures.append(
+                    f"air_metadata module {name} must not reference {bad}: {name}")
+        for label, pat in CONSTANTS_FORBIDDEN_SOURCE_PATTERNS:
+            if re.search(pat, code):
+                failures.append(f"air_metadata module {name} contains forbidden {label}")
+        for needle in AIR_METADATA_FORBIDDEN_NEEDLES:
+            if needle in text:
+                failures.append(
+                    f"air_metadata module {name} contains forbidden string {needle!r}")
+    return failures
+
+
+def scan_constants_production_wiring(root: pathlib.Path) -> list[str]:
+    failures: list[str] = []
+    plugin_dir = root / "src" / "nmplugin"
+    if not plugin_dir.is_dir():
+        return ["missing src/nmplugin directory"]
+    for p in sorted(plugin_dir.iterdir()):
+        if not p.is_file() or p.suffix not in (".c", ".h", ".m", ".mm"):
+            continue
+        rel = p.relative_to(root).as_posix()
+        text = p.read_text(encoding="utf-8", errors="replace")
+        # Wiring checks run before allowed-module special branches.
+        if rel not in ("src/nmplugin/nvmtl_air_constants.c",
+                       "src/nmplugin/nvmtl_air_constants.h") and "nvmtl_air_constants" in text:
+            failures.append(
+                f"unexpected constants module reference in production file: {p.name}")
+        if rel not in AIR_METADATA_SOURCE_PATHS and air_metadata_reference(text):
+            failures.append(
+                f"unexpected air_metadata module reference in production file: {p.name}")
+    return failures
+
+
+def audit_constants_object(root: pathlib.Path, failures: list[str]) -> None:
+    cc = os.environ.get("CC", "cc")
+    with tempfile.TemporaryDirectory(prefix="item318-constants-obj-") as td:
+        obj = pathlib.Path(td) / "nvmtl_air_constants.o"
+        proc = subprocess.run(
+            [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+             "-I", str(root / "src" / "nmplugin"), "-c",
+             str(root / "src" / "nmplugin" / "nvmtl_air_constants.c"),
+             "-o", str(obj)], cwd=str(root), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        if proc.returncode != 0:
+            failures.append(
+                f"constants module object compile failed: {proc.stderr.strip()[:300]}")
+            return
+        nm = shutil.which("nm") or "/usr/bin/nm"
+        pu = subprocess.run([nm, "-u", str(obj)], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if pu.returncode != 0:
+            failures.append("constants module nm -u failed")
+        else:
+            syms = set()
+            for line in pu.stdout.splitlines():
+                toks = line.split()
+                if not toks:
+                    continue
+                if len(toks) == 1:
+                    syms.add(toks[0])
+                elif len(toks) >= 3 and toks[-2] == "U":
+                    syms.add(toks[-1])
+            extra = sorted(syms - ALLOWED_MEMORY_UNDEFINED)
+            if extra:
+                failures.append(
+                    f"constants module object has non-memory undefined symbols: {extra}")
+        pg = subprocess.run([nm, "-g", str(obj)], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if pg.returncode != 0:
+            failures.append("constants module nm -g failed")
+        else:
+            exports = set(re.findall(
+                r"(?m)^[0-9A-Fa-f]+\s+[TDSB]\s+(\S+)\s*$", pg.stdout))
+            expected = {"_nvmtl_air_constants_init", "_nvmtl_air_constants_record",
+                        "_nvmtl_air_constants_finalize"}
+            if exports != expected:
+                failures.append(f"constants module exports mismatch: {sorted(exports)}")
+
+
+def audit_constants_fixtures(failures: list[str]) -> None:
+    dec_h = read("src/nmplugin/nvmtl_air_decode.h")
+    fixture_c = (
+        '#include "nvmtl_air_constants.h"\n'
+        'int nv_fixture(const nvmtl_air_sem_type_t *t, nvmtl_air_decode_error_t *e) {\n'
+        '    if (!t || !e) return NVMTL_AIR_DECODE_ERR_ARG;\n'
+        '    return NVMTL_AIR_DECODE_OK;\n'
+        '}\n')
+    fixture_h = ('#include "nvmtl_air_decode.h"\n'
+                 '#define NV_FIXTURE_MAX NVMTL_AIR_SEM_MAX_TYPES\n')
+    if constants_module_source_failures(dec_h, fixture_c, fixture_h):
+        failures.append("constants read-only positive fixture failed")
+    cases = (
+        ("undeclared decoder interface",
+         fixture_c + "\n#if 0\nextern int nvmtl_air_decode_undeclared_probe(void);\n#endif\n",
+         fixture_h, "undeclared decoder interface: nvmtl_air_decode_undeclared_probe"),
+        ("header undeclared decoder interface", fixture_c,
+         fixture_h + "\nextern int nvmtl_air_decode_undeclared_hdr_probe(void);\n",
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_hdr_probe"),
+        ("unexecuted branch file I/O",
+         fixture_c + '\nstatic void dead_io(void) { if (0) { extern long write(int, const void *, unsigned long); (void)write(1, "", 0); } }\n',
+         fixture_h, "forbidden file I/O call: write"),
+        ("header file I/O", fixture_c, fixture_h + "\n#include <stdio.h>\n",
+         "forbidden file I/O include"),
+    )
+    for label, c_text, h_text, needle in cases:
+        got = constants_module_source_failures(dec_h, c_text, h_text)
+        if not any(needle in msg for msg in got):
+            failures.append(
+                f"constants fixture {label!r} missing expected failure {needle!r}; got={got}")
+    with tempfile.TemporaryDirectory(prefix="item318-constants-wiring-") as td:
+        root = pathlib.Path(td)
+        plugin = root / "src" / "nmplugin"
+        plugin.mkdir(parents=True)
+        (plugin / "nvmtl_air_constants.c").write_text(fixture_c, encoding="utf-8")
+        (plugin / "nvmtl_air_constants.h").write_text(fixture_h, encoding="utf-8")
+        if scan_constants_production_wiring(root):
+            failures.append("constants wiring positive fixture failed")
+        for name in ("NVMTLLibraryLoad.m", "nvmtl_air_gateway.c",
+                     "nvmtl_air_loader_strict.c"):
+            path = plugin / name
+            path.write_text("/* negative fixture */ nvmtl_air_constants_init\n", encoding="utf-8")
+            got = scan_constants_production_wiring(root)
+            if not any(name in msg and "unexpected constants module reference" in msg
+                       for msg in got):
+                failures.append(f"wiring fixture {name} not rejected; got={got}")
+            path.unlink()
+
+
+_AIR_METADATA_FIXTURE_C = (
+    '#include "air_metadata.h"\n'
+    'int nv_fixture(const nvmtl_air_sem_md_t *md, nvmtl_air_decode_error_t *err) {\n'
+    '    if (!md || !err) return NVMTL_AIR_DECODE_ERR_ARG;\n'
+    '    return NVMTL_AIR_DECODE_OK;\n'
+    '}\n')
+_AIR_METADATA_FIXTURE_H = ('#include "nvmtl_air_decode.h"\n'
+                           '#define NV_FIXTURE_MAX NVMTL_AIR_SEM_MAX_STRING\n')
+
+
+def audit_air_metadata_fixtures(failures: list[str]) -> None:
+    dec_h = read("src/nmplugin/nvmtl_air_decode.h")
+    if air_metadata_module_source_failures(dec_h, _AIR_METADATA_FIXTURE_C,
+                                            _AIR_METADATA_FIXTURE_H):
+        failures.append("air_metadata read-only positive fixture failed")
+    cases = (
+        ("undeclared decoder interface",
+         _AIR_METADATA_FIXTURE_C +
+         "\n#if 0\nextern int nvmtl_air_decode_undeclared_probe(void);\n#endif\n",
+         _AIR_METADATA_FIXTURE_H,
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_probe"),
+        ("header undeclared decoder interface", _AIR_METADATA_FIXTURE_C,
+         _AIR_METADATA_FIXTURE_H +
+         "\nextern int nvmtl_air_decode_undeclared_hdr_probe(void);\n",
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_hdr_probe"),
+        ("unexecuted branch file I/O",
+         _AIR_METADATA_FIXTURE_C +
+         '\nstatic void dead_io(void) { if (0) { extern long write(int, const void *, unsigned long); (void)write(1, "", 0); } }\n',
+         _AIR_METADATA_FIXTURE_H, "forbidden file I/O call: write"),
+        ("header file I/O", _AIR_METADATA_FIXTURE_C,
+         _AIR_METADATA_FIXTURE_H + "\n#include <stdio.h>\n",
+         "forbidden file I/O include"),
+    )
+    for label, c_text, h_text, needle in cases:
+        got = air_metadata_module_source_failures(dec_h, c_text, h_text)
+        if not any(needle in msg for msg in got):
+            failures.append(
+                f"air_metadata fixture {label!r} missing expected failure {needle!r}; got={got}")
+    with tempfile.TemporaryDirectory(prefix="item318-air-metadata-wiring-") as td:
+        root = pathlib.Path(td)
+        plugin = root / "src" / "nmplugin"
+        plugin.mkdir(parents=True)
+        (plugin / "nvmtl_air_decode.h").write_text(dec_h, encoding="utf-8")
+        (plugin / "air_metadata.c").write_text(_AIR_METADATA_FIXTURE_C, encoding="utf-8")
+        (plugin / "air_metadata.h").write_text(_AIR_METADATA_FIXTURE_H, encoding="utf-8")
+        if scan_constants_production_wiring(root):
+            failures.append("air_metadata wiring positive fixture failed")
+        for name in ("NVMTLLibraryLoad.m", "nvmtl_air_gateway.c",
+                     "nvmtl_air_loader_strict.c"):
+            path = plugin / name
+            path.write_text("/* negative fixture */ nvmtl_air_metadata_init\n", encoding="utf-8")
+            got = scan_constants_production_wiring(root)
+            if not any(name in msg and "unexpected air_metadata module reference" in msg
+                       for msg in got):
+                failures.append(f"air_metadata wiring fixture {name} not rejected; got={got}")
+            path.unlink()
 
 
 def audit_sources(failures: list[str]) -> None:
@@ -115,7 +513,18 @@ def audit_sources(failures: list[str]) -> None:
     cache_rec = read("src/nmplugin/nvmtl_cache_rec.h")
     decode_h = read("src/nmplugin/nvmtl_air_decode.h")
     decode_c = read("src/nmplugin/nvmtl_air_decode.c")
+    constants_c = read("src/nmplugin/nvmtl_air_constants.c")
+    constants_h = read("src/nmplugin/nvmtl_air_constants.h")
+    air_c = read("src/nmplugin/air_metadata.c")
+    air_h = read("src/nmplugin/air_metadata.h")
     audit_tool = read("tools/audit_native_g2_dependencies.py")
+
+    failures.extend(constants_module_source_failures(decode_h, constants_c, constants_h))
+    failures.extend(air_metadata_module_source_failures(decode_h, air_c, air_h))
+    failures.extend(scan_constants_production_wiring(ROOT))
+    audit_constants_object(ROOT, failures)
+    audit_constants_fixtures(failures)
+    audit_air_metadata_fixtures(failures)
 
     for tok in (
         "#define NVMTL_AIR_GATEWAY_ABI_VERSION      3u",
@@ -453,13 +862,21 @@ def audit_sources(failures: list[str]) -> None:
     for p in sorted((ROOT / "src" / "nmplugin").iterdir()):
         if p.suffix not in (".c", ".h", ".m", ".mm"):
             continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        # Wiring checks run before allowed-module / decoder / scoped skips.
+        if p.name not in ("nvmtl_air_constants.c", "nvmtl_air_constants.h") and "nvmtl_air_constants" in text:
+            failures.append(f"unexpected constants module reference in production file: {p.name}")
+        if p.name not in ("air_metadata.c", "air_metadata.h") and air_metadata_reference(text):
+            failures.append(f"unexpected air_metadata module reference in production file: {p.name}")
         if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h",
                       "nvmtl_air_gateway.c", "nvmtl_air_gateway.h",
                       "nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h",
                       "nvmtl_air_strict_compile.c", "nvmtl_air_strict_compile.h",
                       "NVMTLLibraryLoad.m", "NVMTLGL.m"):
             continue
-        text = p.read_text(encoding="utf-8", errors="replace")
+        if p.name in ("nvmtl_air_constants.c", "nvmtl_air_constants.h",
+                      "air_metadata.c", "air_metadata.h"):
+            continue
         if ("nvmtl_air_gateway" in text or "nullarc_air_gateway" in text or
                 "NVMTL_AIR_GATEWAY" in text):
             failures.append(f"unexpected gateway reference in production file: {p.name}")
