@@ -78,6 +78,8 @@ extern "C" {
 #define NVMTL_AIR_DECODE_MAX_LOCAL_ABBREVS      64u
 #define NVMTL_AIR_DECODE_MAX_ABBREV_OPS         16u
 #define NVMTL_AIR_DECODE_MAX_ABBREV_FIELDS      12u
+/* Measured real AIR PARAMATTR_GROUP records reach 313 operands (strings are
+ * inline); the generic record buffer covers that measured scale. */
 #define NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS    64u
 #define NVMTL_AIR_DECODE_MAX_ARRAY_ELEMENTS     65536u
 
@@ -185,7 +187,14 @@ const char *nvmtl_air_decode_status_str(int status);
  *     structurally validated only (its symbol layout is not interpreted);
  *   - optional MODULE-level SYNC_SCOPE_NAMES_BLOCK (id 26): unique, non-empty,
  *     ordered SYNC_SCOPE_NAME ASCII strings (empty system-scope name allowed);
- *   - MODULE_CODE_TRIPLE / DATALAYOUT strings.
+ *   - MODULE_CODE_TRIPLE / DATALAYOUT strings;
+ *   - optional module-level PARAMATTR_GROUP_BLOCK (id 10, group records
+ *     [grpid, index, attr...]) and PARAMATTR_BLOCK (id 9, one record per
+ *     1-based attribute-list id listing group ids), immediately wired to the
+ *     MODULE_CODE_FUNCTION paramattr id. Attribute records are structurally
+ *     validated (budgets, duplicate ids, indices, string terminators, known
+ *     attribute encodings) and references are validated after module parsing;
+ *     attributes are not emitted into the canonical IR text.
  *
  * Unsupported semantic constructs fail closed with
  * NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC: all other instructions
@@ -217,6 +226,16 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_STRING         64u
 #define NVMTL_AIR_SEM_MAX_TRIPLE         64u
 #define NVMTL_AIR_SEM_MAX_DATALAYOUT     128u
+/* Measured real AIR attribute-table budgets (observed maxima: 117 groups,
+ * 95 attribute lists/module, 16 group ids/list, 20 attributes/group, 39
+ * parameter attribute index, 30-byte string). */
+#define NVMTL_AIR_SEM_MAX_ATTR_GROUPS      128u
+#define NVMTL_AIR_SEM_MAX_ATTR_LISTS       128u
+#define NVMTL_AIR_SEM_MAX_ATTR_LIST        32u
+#define NVMTL_AIR_SEM_MAX_ATTR_GROUP_ATTRS 32u
+#define NVMTL_AIR_SEM_MAX_ATTR_INDEX       64u
+#define NVMTL_AIR_SEM_MAX_ATTR_STRING      64u
+#define NVMTL_AIR_SEM_MAX_ATTR_RECORD_OPERANDS 512u
 #define NVMTL_AIR_SEM_MAX_TEXT           4096u
 #define NVMTL_AIR_SEM_MAX_INSTRS         16u
 #define NVMTL_AIR_SEM_MAX_INST_OPERANDS  4u

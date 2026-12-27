@@ -53,6 +53,8 @@
 
 /* LLVM bitcode block IDs / record codes used by the 2C semantic subset. */
 #define NV_BLOCK_MODULE              8u
+#define NV_BLOCK_PARAMATTR           9u
+#define NV_BLOCK_PARAMATTR_GROUP     10u
 #define NV_BLOCK_CONSTANTS           11u
 #define NV_BLOCK_FUNCTION            12u
 #define NV_BLOCK_IDENTIFICATION      13u
@@ -74,6 +76,15 @@
 #define NV_MODULE_CODE_TRIPLE        2u
 #define NV_MODULE_CODE_DATALAYOUT    3u
 #define NV_MODULE_CODE_FUNCTION      8u
+
+/* LLVM PARAMATTR record codes and attribute wire encodings. */
+#define NV_PARAMATTR_CODE_ENTRY_OLD  1u
+#define NV_PARAMATTR_CODE_ENTRY      2u
+#define NV_PARAMATTR_GRP_CODE_ENTRY  3u
+#define NV_ATTR_TAG_ENUM             0u
+#define NV_ATTR_TAG_INT              1u
+#define NV_ATTR_TAG_STRING           3u
+#define NV_ATTR_TAG_STRING_VALUE     4u
 
 #define NV_TYPE_CODE_NUMENTRY        1u
 #define NV_TYPE_CODE_VOID            2u
@@ -156,6 +167,12 @@ typedef struct {
 } nv_ctx_t;
 
 typedef struct {
+    uint32_t group_count;
+    uint32_t groups[NVMTL_AIR_SEM_MAX_ATTR_LIST];
+    size_t   bit_off;
+} nv_attr_list_entry_t;
+
+typedef struct {
     nvmtl_air_sem_module_t mod;
     uint32_t flags;
     int      ident_seen;
@@ -177,6 +194,16 @@ typedef struct {
     int      type_deferred_status;
     uint32_t type_deferred_record;
     size_t   type_deferred_bit_off;
+    int      attr_group_block_seen;
+    int      attr_list_block_seen;
+    int      attr_group_records_seen;
+    int      attr_list_records_seen;
+    uint32_t attr_group_count;
+    uint8_t  attr_group_defined[NVMTL_AIR_SEM_MAX_ATTR_GROUPS + 1u];
+    uint32_t attr_list_count;
+    nv_attr_list_entry_t attr_lists[NVMTL_AIR_SEM_MAX_ATTR_LISTS];
+    int      func_attr_id_seen;
+    uint32_t func_attr_id;
     uint32_t current_const_type;
     int      pending_named;
     int      named_seen;
@@ -218,7 +245,7 @@ typedef struct {
 typedef struct {
     uint32_t code;
     uint32_t count;
-    uint64_t ops[NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS];
+    uint64_t ops[NVMTL_AIR_SEM_MAX_ATTR_RECORD_OPERANDS];
     uint8_t  payload_kind;
     uint32_t payload_len;
     const uint8_t *blob;
@@ -491,8 +518,15 @@ static int nv_decode_scalar(nv_reader_t *r, const nv_op_t *op, uint64_t *out)
     }
 }
 
+static uint32_t nv_record_operand_limit(const nv_state_t *s, const nv_ctx_t *ctx)
+{
+    if (s && s->sem && ctx && ctx->block_id == NV_BLOCK_PARAMATTR_GROUP)
+        return NVMTL_AIR_SEM_MAX_ATTR_RECORD_OPERANDS;
+    return NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS;
+}
+
 static int nv_decode_payload(nv_reader_t *r, const nv_op_t *elem, uint8_t kind,
-                             nv_record_t *rec)
+                             nv_record_t *rec, uint32_t max_ops)
 {
     uint64_t len64 = 0;
     int rc = nv_rd_vbr(r, 6u, &len64);
@@ -518,7 +552,7 @@ static int nv_decode_payload(nv_reader_t *r, const nv_op_t *elem, uint8_t kind,
     if (kind == NV_PAYLOAD_ARRAY) {
         if (len64 > NVMTL_AIR_DECODE_MAX_ARRAY_ELEMENTS)
             return NVMTL_AIR_DECODE_ERR_ARRAY_LIMIT;
-        if (len64 > (uint64_t)(NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS - rec->count))
+        if (len64 > (uint64_t)(max_ops - rec->count))
             return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
         for (uint64_t i = 0; i < len64; i++) {
             uint64_t v = 0;
@@ -558,7 +592,7 @@ static int nv_decode_unabbrev_record(nv_state_t *s, nv_ctx_t *ctx, nv_reader_t *
                    rec->code, UINT32_MAX, r->bit);
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD;
     }
-    if (nops64 > NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS)
+    if (nops64 > nv_record_operand_limit(s, ctx))
         return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
     for (uint32_t i = 0; i < (uint32_t)nops64; i++) {
         uint64_t v = 0;
@@ -592,8 +626,9 @@ static int nv_decode_abbrev_record(nv_state_t *s, nv_ctx_t *ctx, nv_reader_t *r,
                    rec->code, abbrev_id, r->bit);
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD;
     }
+    const uint32_t max_ops = nv_record_operand_limit(s, ctx);
     for (uint32_t i = 1u; i < ab->field_count; i++) {
-        if (rec->count >= NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS)
+        if (rec->count >= max_ops)
             return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
         uint64_t v = 0;
         rc = nv_decode_scalar(r, &ab->fields[i], &v);
@@ -601,7 +636,7 @@ static int nv_decode_abbrev_record(nv_state_t *s, nv_ctx_t *ctx, nv_reader_t *r,
         rec->ops[rec->count++] = v;
     }
     if (ab->payload_kind != NV_PAYLOAD_NONE) {
-        rc = nv_decode_payload(r, &ab->payload_elem, ab->payload_kind, rec);
+        rc = nv_decode_payload(r, &ab->payload_elem, ab->payload_kind, rec, max_ops);
         if (rc) return rc;
     }
     return NVMTL_AIR_DECODE_OK;
@@ -1488,7 +1523,8 @@ static int nv_sem_block_allowed(uint32_t parent, uint32_t child)
         return child == NV_BLOCK_IDENTIFICATION || child == NV_BLOCK_MODULE ||
                child == NV_BLOCK_STRTAB || child == NV_BLOCK_SYMTAB;
     if (parent == NV_BLOCK_MODULE)
-        return child == NV_BLOCK_TYPE || child == NV_BLOCK_CONSTANTS ||
+        return child == NV_BLOCK_PARAMATTR || child == NV_BLOCK_PARAMATTR_GROUP ||
+               child == NV_BLOCK_TYPE || child == NV_BLOCK_CONSTANTS ||
                child == NV_BLOCK_METADATA || child == NV_BLOCK_FUNCTION ||
                child == NV_BLOCK_SYNC_SCOPE_NAMES;
     if (parent == NV_BLOCK_FUNCTION)
@@ -1518,6 +1554,18 @@ static int nv_sem_enter_block(nv_state_t *s, nv_ctx_t *child)
             return NVMTL_AIR_DECODE_ERR_MALFORMED;
         sem->sync_scope_seen = 1;
         sem->sync_scope_count = 0u;
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_PARAMATTR_GROUP:
+        if (sem->attr_group_block_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->attr_group_block_seen = 1;
+        sem->attr_group_count = 0u;
+        sem->attr_group_records_seen = 0;
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_PARAMATTR:
+        if (sem->attr_list_block_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->attr_list_block_seen = 1;
+        sem->attr_list_count = 0u;
+        sem->attr_list_records_seen = 0;
         return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_MODULE:
         if (sem->module_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
@@ -1584,6 +1632,10 @@ static int nv_sem_exit_block(nv_state_t *s, nv_ctx_t *child)
         if (!sem->symtab_blob_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
     } else if (child->block_id == NV_BLOCK_SYNC_SCOPE_NAMES) {
         if (sem->sync_scope_count == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_PARAMATTR_GROUP) {
+        if (!sem->attr_group_records_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_PARAMATTR) {
+        if (!sem->attr_list_records_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
     } else if (child->block_id == NV_BLOCK_TYPE) {
         if (sem->pending_struct_name)
             return NVMTL_AIR_DECODE_ERR_MALFORMED;
@@ -1703,7 +1755,12 @@ static int nv_sem_module_record(nv_state_t *s, const nv_record_t *rec, size_t bi
             rec->ops[5] != NVMTL_AIR_SEM_LINK_INTERNAL)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_MODULE, rec->code, bit_off);
-        for (uint32_t i = 6u; i < rec->count; i++) {
+        if (rec->ops[6] > UINT32_MAX)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        sem->func_attr_id = (uint32_t)rec->ops[6];
+        sem->func_attr_id_seen = 1;
+        for (uint32_t i = 7u; i < rec->count; i++) {
             if (rec->ops[i] != 0u)
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                    NV_BLOCK_MODULE, rec->code, bit_off);
@@ -2687,6 +2744,193 @@ static int nv_sem_strtab_record(nv_state_t *s, const nv_record_t *rec, size_t bi
     return NVMTL_AIR_DECODE_OK;
 }
 
+static int nv_sem_validate_attr_tokens(nv_state_t *s, const nv_record_t *rec,
+                                        uint32_t start, size_t bit_off)
+{
+    uint32_t i = start;
+    uint32_t attr_count = 0u;
+    while (i < rec->count) {
+        const uint64_t tag = rec->ops[i];
+        if (tag == NV_ATTR_TAG_ENUM) {
+            if (i + 1u >= rec->count || rec->ops[i + 1u] > UINT32_MAX)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+            i += 2u;
+        } else if (tag == NV_ATTR_TAG_INT) {
+            if (i + 2u >= rec->count || rec->ops[i + 1u] > UINT32_MAX ||
+                rec->ops[i + 2u] > UINT32_MAX)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+            i += 3u;
+        } else if (tag == NV_ATTR_TAG_STRING ||
+                   tag == NV_ATTR_TAG_STRING_VALUE) {
+            const uint32_t key_start = i + 1u;
+            uint32_t j = key_start;
+            while (j < rec->count && rec->ops[j] != 0u) {
+                const uint64_t c = rec->ops[j];
+                if (c < 0x20u || c > 0x7eu)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                       NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+                if (j - key_start >= NVMTL_AIR_SEM_MAX_ATTR_STRING)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                       NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+                j++;
+            }
+            if (j >= rec->count || j == key_start)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+            i = j + 1u;
+            if (tag == NV_ATTR_TAG_STRING_VALUE) {
+                const uint32_t val_start = i;
+                j = i;
+                while (j < rec->count && rec->ops[j] != 0u) {
+                    const uint64_t c = rec->ops[j];
+                    if (c < 0x20u || c > 0x7eu)
+                        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+                    if (j - val_start >= NVMTL_AIR_SEM_MAX_ATTR_STRING)
+                        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+                    j++;
+                }
+                if (j >= rec->count)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                       NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+                i = j + 1u;
+            }
+        } else {
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+        }
+        if (++attr_count > NVMTL_AIR_SEM_MAX_ATTR_GROUP_ATTRS)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    }
+    if (attr_count == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_sem_paramattr_group_record(nv_state_t *s, const nv_record_t *rec,
+                                         size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->payload_kind == NV_PAYLOAD_BLOB)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    if (rec->code != NV_PARAMATTR_GRP_CODE_ENTRY) {
+        if (rec->code == NV_PARAMATTR_CODE_ENTRY_OLD ||
+            rec->code == NV_PARAMATTR_CODE_ENTRY)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    }
+    if (rec->count < 4u || rec->ops[0] == 0u || rec->ops[0] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    const uint32_t gid = (uint32_t)rec->ops[0];
+    if (gid > NVMTL_AIR_SEM_MAX_ATTR_GROUPS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    if (sem->attr_group_defined[gid])
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    if (sem->attr_group_count >= NVMTL_AIR_SEM_MAX_ATTR_GROUPS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    if (rec->ops[1] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    const uint32_t attr_index = (uint32_t)rec->ops[1];
+    if (attr_index != NVMTL_AIR_SEM_NO_INDEX &&
+        attr_index > NVMTL_AIR_SEM_MAX_ATTR_INDEX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
+    const int rc = nv_sem_validate_attr_tokens(s, rec, 2u, bit_off);
+    if (rc != NVMTL_AIR_DECODE_OK) return rc;
+    sem->attr_group_defined[gid] = 1u;
+    sem->attr_group_count++;
+    sem->attr_group_records_seen = 1;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_sem_paramattr_list_record(nv_state_t *s, const nv_record_t *rec,
+                                        size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->payload_kind == NV_PAYLOAD_BLOB)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_PARAMATTR, rec->code, bit_off);
+    if (rec->code != NV_PARAMATTR_CODE_ENTRY) {
+        if (rec->code == NV_PARAMATTR_CODE_ENTRY_OLD)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_PARAMATTR, rec->code, bit_off);
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_PARAMATTR, rec->code, bit_off);
+    }
+    if (rec->count == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_PARAMATTR, rec->code, bit_off);
+    if (rec->count > NVMTL_AIR_SEM_MAX_ATTR_LIST ||
+        sem->attr_list_count >= NVMTL_AIR_SEM_MAX_ATTR_LISTS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_PARAMATTR, rec->code, bit_off);
+    nv_attr_list_entry_t *ent = &sem->attr_lists[sem->attr_list_count];
+    ent->bit_off = bit_off;
+    ent->group_count = (uint32_t)rec->count;
+    for (uint32_t i = 0; i < (uint32_t)rec->count; i++) {
+        if (rec->ops[i] > UINT32_MAX ||
+            (uint32_t)rec->ops[i] == 0u ||
+            (uint32_t)rec->ops[i] > NVMTL_AIR_SEM_MAX_ATTR_GROUPS)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_PARAMATTR, rec->code, bit_off);
+        const uint32_t gid = (uint32_t)rec->ops[i];
+        for (uint32_t j = 0; j < i; j++) {
+            if (ent->groups[j] == gid)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_PARAMATTR, rec->code, bit_off);
+        }
+        if (sem->attr_group_block_seen && !sem->attr_group_defined[gid])
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_PARAMATTR, rec->code, bit_off);
+        ent->groups[i] = gid;
+    }
+    sem->attr_list_count++;
+    sem->attr_list_records_seen = 1;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_sem_validate_attributes(nv_state_t *s)
+{
+    nv_sem_state_t *sem = s->sem;
+    for (uint32_t li = 0; li < sem->attr_list_count; li++) {
+        const nv_attr_list_entry_t *ent = &sem->attr_lists[li];
+        for (uint32_t i = 0; i < ent->group_count; i++) {
+            const uint32_t gid = ent->groups[i];
+            if (gid == 0u || gid > NVMTL_AIR_SEM_MAX_ATTR_GROUPS ||
+                !sem->attr_group_defined[gid])
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_PARAMATTR, NV_PARAMATTR_CODE_ENTRY,
+                                   ent->bit_off);
+        }
+    }
+    if (sem->func_attr_id_seen && sem->func_attr_id != 0u) {
+        if (!sem->attr_list_block_seen) {
+            if (sem->attr_group_block_seen)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
+        }
+        if ((uint64_t)sem->func_attr_id > (uint64_t)sem->attr_list_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_handle_record(nv_state_t *s, nv_ctx_t *ctx,
                                 const nv_record_t *rec, size_t bit_off)
 {
@@ -2697,6 +2941,9 @@ static int nv_sem_handle_record(nv_state_t *s, nv_ctx_t *ctx,
         if (drc != NVMTL_AIR_DECODE_OK) return drc;
     }
     switch (ctx->block_id) {
+    case NV_BLOCK_PARAMATTR: return nv_sem_paramattr_list_record(s, rec, bit_off);
+    case NV_BLOCK_PARAMATTR_GROUP:
+        return nv_sem_paramattr_group_record(s, rec, bit_off);
     case NV_BLOCK_IDENTIFICATION: return nv_sem_ident_record(s, rec, bit_off);
     case NV_BLOCK_MODULE:    return nv_sem_module_record(s, rec, bit_off);
     case NV_BLOCK_TYPE:      return nv_sem_type_record(s, rec, bit_off);
@@ -2865,6 +3112,10 @@ static int nv_sem_finalize(nv_state_t *s)
     mod->air_entry_function = entry_func;
     mod->air_outputs_node = out_md;
     mod->air_inputs_node = in_md;
+    {
+        const int arc = nv_sem_validate_attributes(s);
+        if (arc != NVMTL_AIR_DECODE_OK) return arc;
+    }
     return NVMTL_AIR_DECODE_OK;
 }
 
