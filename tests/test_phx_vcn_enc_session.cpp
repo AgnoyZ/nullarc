@@ -353,6 +353,8 @@ void testParameterSetsWithExistingParsers() {
     assert(pHevcSps.generalProfileIdc == 1u);  // Main
     assert(pHevcSps.bitDepthLumaMinus8 == 0u && pHevcSps.bitDepthChromaMinus8 == 0u);
     assert(pHevcSps.maxBitDepth() == 8u);
+    assert(pHevcSps.maxTransformHierarchyDepthInter == 4u);
+    assert(pHevcSps.maxTransformHierarchyDepthIntra == 4u);
     assert(pHevcSps.picWidthInLumaSamples == 1920u);
     assert(pHevcSps.picHeightInLumaSamples == 1088u);
     assert(pHevcSps.sampleAdaptiveOffsetEnabledFlag == false);
@@ -376,6 +378,8 @@ void testParameterSetsWithExistingParsers() {
     assert(pSps10.generalProfileIdc == 2u);
     assert(pSps10.bitDepthLumaMinus8 == 2u && pSps10.bitDepthChromaMinus8 == 2u);
     assert(pSps10.maxBitDepth() == 10u);
+    assert(pSps10.maxTransformHierarchyDepthInter == 4u);
+    assert(pSps10.maxTransformHierarchyDepthIntra == 4u);
     assert(pSps10.picWidthInLumaSamples == 1920u);
     assert(pSps10.picHeightInLumaSamples == 1088u);
     assert(pPps10.cuQpDeltaEnabledFlag == true);
@@ -651,7 +655,7 @@ void testHevcMain10P010Flow() {
             sawParams = true;
             assert(pkg.payload.size() == 11u);
             assert(pkg.payload[6] == plan.inputPitch);
-            assert(pkg.payload[7] == plan.inputPitch);
+            assert(pkg.payload[7] * 4u == plan.inputRowBytes);  // P010 UV pair
             assert(pkg.payload[8] == kInputSwizzleLinear);
         }
     }
@@ -817,6 +821,25 @@ static void runInputPatternCase(Codec codec, uint32_t width, EncodePixelFormat f
         assert(session.encodeFrame(in, out) == 0);
         assert(out.isIdr == (f == 0u));  // frames 1..3 are P frames referencing prior output
         assert(out.frameIndex == f);
+
+        // Reconstruct the byte addresses the encoder will read from ENC_PARAMS.
+        // Equal Y/UV element pitches would skip alternate UV rows and overrun the plane.
+        unsigned paramsCount = 0;
+        for (const auto &pkg : transport.submissions.back().pkgs) {
+            if (pkg.cmd != kCmdEncParams)
+                continue;
+            ++paramsCount;
+            const auto &p = pkg.payload;
+            assert(p.size() == 11u);
+            const uint64_t yVa = (uint64_t{p[2]} << 32) | p[3];
+            const uint64_t uvVa = (uint64_t{p[4]} << 32) | p[5];
+            const uint64_t uvStride = uint64_t{p[7]} * 2u;
+            assert(yVa == inputAlloc.va && p[6] == plan.inputRowBytes);
+            assert(uvVa == yVa + plan.inputLumaSize);
+            assert(uvStride == plan.inputRowBytes);
+            assert(uvVa + uvStride * (plan.alignedHeight / 2u) <= yVa + inputAlloc.mem.size());
+        }
+        assert(paramsCount == 1u);
 
         const uint8_t *dstY = inputAlloc.mem.data();
         const uint8_t *dstUV = dstY + plan.inputLumaSize;

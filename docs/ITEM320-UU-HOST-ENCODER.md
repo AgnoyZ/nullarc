@@ -235,7 +235,7 @@ read of those padding bytes is an inference from the code/contract; the uninitia
 itself is confirmed by the offline regression.
 
 Fix: fill the complete destination luma/chroma row stride with deterministic edge replication
-for NV12 and BGRA (and copy full bottom rows) in `phxvcnvt_enc_session.cpp`; P010 behavior is
+for NV12 and BGRA (and copy full bottom rows) in `phx_vcn_enc_session.cpp`; P010 behavior is
 unchanged. Regression `tests/test_phx_vcn_enc_session.cpp` now uses poisoned allocations
 (`0xA5`), self-made 8-bar color patterns plus moving 96x96 blocks and localized partial-update
 frames for H.264/HEVC at 1728x1080 and 1920x1080 (NV12 video/full range, BGRA video/full range,
@@ -243,8 +243,40 @@ frames for H.264/HEVC at 1728x1080 and 1920x1080 (NV12 video/full range, BGRA vi
 padding sample of the prepared VCN input surface frame-by-frame; the test fails on the pre-fix
 code at the first poisoned padding byte and passes after the fix.
 
-Evidence boundary: this regression is a CPU simulation of the exact VCN transport input surface
-(no VCN hardware encode was run while the owner's UU session was active; no synthetic probe was
-run against the live session and no real UU stream was saved). Real VCN bitstream decode
-comparison and live UU visual re-acceptance remain pending an owner-approved idle window and a
-new staged deployment; this fix is not deployed or merged here.
+## Follow-up after r4 visual testing
+
+The owner still saw green and grey regions with the padding fix loaded. The CPU reference
+above checks the prepared bytes. Two more errors affect how the hardware reads them and
+how a decoder interprets the output.
+
+* The VCN ENC_PARAMS input pitches count elements of each plane. NV12 has one Y byte
+  per pixel and two bytes per UV pair. At width 1728, the 1792-byte stride therefore
+  needs pitches 1792 and 896. Using 1792 for both skips alternate chroma rows and
+  addresses data past the end of the UV plane. P010 similarly uses two and four bytes
+  per element. The change leaves the reconstruction buffer and CPU byte strides alone.
+* The HEVC SPS must describe the transform splits emitted by VCN. The path from a
+  64x64 coding tree block to 4x4 transforms needs depth 4 for inter and intra. Signalling
+  depth 1 changes which split flags the decoder reads. On the same 1920x1080 HEVC
+  NV12 stream after the pitch correction, changing only the SPS reduced the last two
+  frames' mean absolute UV errors from 15.675 and 22.281 to 0.009 and 0.012.
+
+The offline session test now reconstructs UV addresses from the submitted command,
+checks row stride and plane bounds, and parses the Main and Main10 SPS depths.
+
+### Isolated hardware measurements
+
+With UU idle, encode generated BT.709 bars, moving blocks and local updates via the real
+VCN transport. Decode Annex B with FFmpeg's software h264/hevc decoders, hardware
+acceleration disabled, one thread, error exit enabled. Compare each visible NV12 plane
+with the generated reference. Errors below are in 8-bit sample units. The r4 H.264
+1728x1080 NV12 first frame had a lower-half UV mean absolute error of 114.631.
+With the corrected pitches it measured 0.000 to three decimal places.
+
+| Low-latency test at 60 fps nominal | Frames | Max frame Y MAE | Max frame UV MAE |
+| --- | ---: | ---: | ---: |
+| QP 20, AVC and HEVC, 1728/1920 x 1080, NV12 and BGRA, four frames per case | 32 | 0.250 | 0.012 |
+| CBR and VBR, 4 Mbps target, AVC and HEVC, 1728x1080 NV12, 12 frames per case, GOP 10 | 48 | 0.007 | 0.092 |
+
+All 80 frames decoded at the expected size with no zero-valued chroma bytes on these
+patterns. P010 has offline coverage only. These tests used generated inputs and a local
+build. UU client picture quality still requires a new installation and visual acceptance.
