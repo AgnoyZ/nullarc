@@ -19,6 +19,13 @@
 
 ## 1. ABI and behavior
 
+> **Item 323 history:** the gateway was extended to ABI version 3 / decoder
+> revision 4 (`0x00010004`) for the guarded BUFFER_OPS compute subset and its
+> isolated `air-cache-gateway-v3` cache (record kind `0x4759`, payload magic
+> `AGW3`). The v1/v2 namespaces and historical identities remain untouched and
+> unreachable; details live in `docs/item323-air-compute-capture.md`.
+
+
 `nvmtl_air_gateway.h` declares the versioned `nullarc_air_gateway_*` C ABI
 (`NVMTL_AIR_GATEWAY_ABI_VERSION == 2`, decoder revision `3`,
 `NVMTL_AIR_GATEWAY_DECODER_ID_V2 == 0x00010003u`):

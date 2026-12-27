@@ -118,13 +118,13 @@ def audit_sources(failures: list[str]) -> None:
     audit_tool = read("tools/audit_native_g2_dependencies.py")
 
     for tok in (
-        "#define NVMTL_AIR_GATEWAY_ABI_VERSION      2u",
-        "#define NVMTL_AIR_GATEWAY_DECODER_REVISION 3u",
-        "#define NVMTL_AIR_GATEWAY_DECODER_ID_V2    0x00010003u",
-        "#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  \"air-cache-gateway-v2\"",
-        "#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4758u",
-        "#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    \"AGW2\"",
-        "#define NVMTL_AIR_GATEWAY_PAYLOAD_VERSION  2u",
+        "#define NVMTL_AIR_GATEWAY_ABI_VERSION      3u",
+        "#define NVMTL_AIR_GATEWAY_DECODER_REVISION 4u",
+        "#define NVMTL_AIR_GATEWAY_DECODER_ID_V3    0x00010004u",
+        "#define NVMTL_AIR_GATEWAY_CACHE_NAMESPACE  \"air-cache-gateway-v3\"",
+        "#define NVMTL_AIR_GATEWAY_RECORD_KIND      0x4759u",
+        "#define NVMTL_AIR_GATEWAY_PAYLOAD_MAGIC    \"AGW3\"",
+        "#define NVMTL_AIR_GATEWAY_PAYLOAD_VERSION  3u",
         "nullarc_air_gateway_bytes_to_text_auto(",
         "nullarc_air_gateway_cache_key_auto(",
         "constant VS/PS",

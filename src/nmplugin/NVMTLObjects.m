@@ -1132,6 +1132,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
+    if (_strictMem) { free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; }
     if (_nativeBuf) { nvmtl_vk_native_buf_owner_released(_nativeBuf); _nativeBuf = NULL; }
     nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
@@ -1142,6 +1143,8 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents {
     nvmtl_buf_settle(self);
+    /* Item 323: strict host backing has no Vulkan mapping. */
+    if (_strictMem) return _strictMem;
     /* Item 275: Private G2 mirror buffers stay GPU-only; never expose the internal B mapping. */
     if (_nativeBuf && nvmtl_vk_native_buf_is_g2_private(_nativeBuf)) return NULL;
     if (_shadow.map) return _shadow.map;
@@ -1157,6 +1160,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (NSUInteger)length { return _b.size; }
 - (void)didModifyRange:(NSRange)r {
     nvmtl_buf_settle(self);
+    if (_strictMem) return;   /* strict host memory is already coherent; no Vulkan path */
     /* Item 275: A is authoritative for a G2 private mirror; CPU range writes are not a legal
      * update path for MTLStorageModePrivate and must not touch the mirror. */
     if (_nativeBuf && nvmtl_vk_native_buf_is_g2_private(_nativeBuf)) return;
@@ -6631,7 +6635,10 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 
 #pragma mark - compute / blit
 @implementation NVMTLComputePipelineState
-- (void)dealloc { nvmtl_vk_pipeline_destroy(&_p); }
+- (void)dealloc {
+    if (_strictPipeline) { nvmtl_air_compute_pipeline_destroy(_strictPipeline); _strictPipeline = NULL; }
+    else nvmtl_vk_pipeline_destroy(&_p);
+}
 - (BOOL)supportIndirectCommandBuffers { return _icb; }
 - (MTLResourceID)gpuResourceID {
     MTLResourceID r; r._impl = _icb ? nvmtl_resid_pipe(self, &_resid) : 0; return r; }
@@ -7078,6 +7085,19 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     return 1;
 }
 
+/* Item 323: strict AIR offline compute capture helpers. The encoder records
+ * pipeline/bindings/dispatches into the pure-C capture and never touches the
+ * Vulkan command buffer or native transport in strict mode. */
+static void nvmtl_strict_enc_fail(NVMTLCommandBuffer *cb, NSString *msg)
+{
+    nvlog("strict AIR compute encoder refused: %s", msg.UTF8String ?: "?");
+    if (!cb) return;
+    NSError *e = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                     code:MTLCommandBufferErrorInternal
+                                 userInfo:@{ NSLocalizedDescriptionKey: (msg ?: @"strict AIR compute encoder refused") }];
+    [cb nvmtlRecordEncodingError:e];
+}
+
 @implementation NVMTLComputeCommandEncoder
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 /* Stage 2D native recording helpers. Inert unless NVMTL_COMPUTE_BACKEND=native is active on an eligible process. */
@@ -7356,7 +7376,28 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
     return selected;
 }
 static int nvmtl_zprobe_on(void);
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)ps { _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps);
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)ps {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        NVMTLComputePipelineState *sps = (NVMTLComputePipelineState *)ps;
+        if (!ps || ![ps isKindOfClass:[NVMTLComputePipelineState class]] ||
+            !sps->_strictOnly || !sps->_strictPipeline) {
+            _ps = nil;
+            nvmtl_strict_enc_fail(_cb, @"setComputePipelineState requires a strict native NVSC compute pipeline state (no legacy SPIR-V/Vulkan fallback)");
+            return;
+        }
+        const int rc = nvmtl_air_compute_capture_set_pipeline(_cb->_strictCapture, sps->_strictPipeline);
+        if (rc != NVMTL_AIR_COMPUTE_OK) {
+            _ps = nil;
+            nvmtl_strict_enc_fail(_cb, [NSString stringWithFormat:@"strict compute pipeline capture refused (%s)",
+                                        nvmtl_air_compute_status_str(rc)]);
+            return;
+        }
+        _ps = sps;
+        nvmtl_retain_resource(_cb, ps);
+        return;
+    }
+    _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps);
     if (ps && nvmtl_zprobe_on())
         nvlog("ZENC setPipeline %s  tew=%lu maxT=%lu staticTG=%lu",
               _ps && _ps->_function ? _ps->_function->_fname.UTF8String : "?",
@@ -7364,6 +7405,37 @@ static int nvmtl_zprobe_on(void);
               (unsigned long)[ps staticThreadgroupMemoryLength]);
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (!b) {
+            (void)nvmtl_air_compute_capture_unbind_buffer(_cb->_strictCapture, (uint32_t)i);
+            return;
+        }
+        if (i >= NVMTL_AIR_COMPUTE_MAX_BINDINGS ||
+            ![b isKindOfClass:[NVMTLBuffer class]]) {
+            nvmtl_strict_enc_fail(_cb, @"strict compute setBuffer refused: out-of-range index or non-NVMTL buffer");
+            return;
+        }
+        NVMTLBuffer *sb = (NVMTLBuffer *)b;
+        if (!sb->_strictMem || !sb->_strictMemLen) {
+            nvmtl_strict_enc_fail(_cb, @"strict compute setBuffer refused: buffer has no strict host backing");
+            return;
+        }
+        const uint64_t rid = (uint64_t)(uintptr_t)sb;
+        const uint64_t base = (uint64_t)(uintptr_t)sb->_strictMem;
+        const uint64_t len = (uint64_t)sb->_strictMemLen;
+        int rc = nvmtl_air_compute_capture_resource_add(_cb->_strictCapture, rid, base, len);
+        if (rc == NVMTL_AIR_COMPUTE_OK)
+            rc = nvmtl_air_compute_capture_bind_buffer(_cb->_strictCapture, (uint32_t)i, rid,
+                                                       (uint64_t)off, len);
+        if (rc != NVMTL_AIR_COMPUTE_OK) {
+            nvmtl_strict_enc_fail(_cb, [NSString stringWithFormat:@"strict compute setBuffer[%lu] capture refused (%s)",
+                                        (unsigned long)i, nvmtl_air_compute_status_str(rc)]);
+            return;
+        }
+        nvmtl_retain_resource(_cb, b);
+        return;
+    }
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (!nb) {
         [_bufAt removeObjectForKey:@(i)];   // the binding table must not keep the previous resource
@@ -7406,6 +7478,11 @@ static int nvmtl_zprobe_on(void);
     [self nvmtlNativeRecordBuffer:b offset:off atIndex:i];
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (as) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: acceleration structures are not supported by the guarded subset");
+        return;
+    }
     if (!_cb) return;
     [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
@@ -7422,6 +7499,23 @@ static int nvmtl_zprobe_on(void);
     if (a->_uid.buf) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 31, &a->_uid, 0);
 }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (!bytes || !len) {
+            (void)nvmtl_air_compute_capture_unset_bytes(_cb->_strictCapture, (uint32_t)i);
+            return;
+        }
+        if (i >= NVMTL_AIR_COMPUTE_MAX_BINDINGS || len > 16u) {
+            nvmtl_strict_enc_fail(_cb, @"strict compute setBytes refused: index out of range or length over 16 bytes");
+            return;
+        }
+        const int rc = nvmtl_air_compute_capture_set_bytes(_cb->_strictCapture, (uint32_t)i,
+                                                           bytes, (uint32_t)len);
+        if (rc != NVMTL_AIR_COMPUTE_OK)
+            nvmtl_strict_enc_fail(_cb, [NSString stringWithFormat:@"strict compute setBytes[%lu] capture refused (%s)",
+                                        (unsigned long)i, nvmtl_air_compute_status_str(rc)]);
+        return;
+    }
     if (i == 23 && len <= sizeof _nvcKP && bytes) { memcpy(_nvcKP, bytes, len); _nvcKPLen = (uint32_t)len; }
     else if (i == 29 && len == sizeof _nvcCP && bytes) { memcpy(_nvcCP, bytes, len); _nvcCPLen = (uint32_t)len; }
     size_t roff = 0;
@@ -7523,6 +7617,11 @@ static void nvmtl_zprobe_drain(void) {
     }
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (t) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: texture bindings are not supported by the guarded subset");
+        return;
+    }
     if (nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordTexture:t atIndex:i];
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (nvmtl_sass_tables_wanted()) {
@@ -7577,6 +7676,21 @@ static void nvmtl_zprobe_drain(void) {
     if (_e78Concurrent) nvmtl_enc78_count(E78C_CONC, 1);
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (!_ps || !_ps->_strictOnly || !_ps->_strictPipeline) {
+            nvmtl_strict_enc_fail(_cb, @"strict compute dispatch refused: no strict NVSC compute pipeline set");
+            return;
+        }
+        uint32_t g[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
+        uint32_t t[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
+        char e[256]; e[0] = 0;
+        const int rc = nvmtl_air_compute_capture_dispatch(_cb->_strictCapture, g, t, e, sizeof e);
+        if (rc != NVMTL_AIR_COMPUTE_OK)
+            nvmtl_strict_enc_fail(_cb, [NSString stringWithFormat:@"strict compute dispatch capture refused (%s): %s",
+                                        nvmtl_air_compute_status_str(rc), e[0] ? e : "invalid dispatch"]);
+        return;
+    }
     if (_ps && _ps->_sassKernel) {
         [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
@@ -7609,6 +7723,21 @@ static void nvmtl_zprobe_drain(void) {
     }
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (!_ps || !_ps->_strictOnly || !_ps->_strictPipeline) {
+            nvmtl_strict_enc_fail(_cb, @"strict compute dispatchThreads refused: no strict NVSC compute pipeline set");
+            return;
+        }
+        uint32_t th[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
+        uint32_t t[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
+        char e[256]; e[0] = 0;
+        const int rc = nvmtl_air_compute_capture_dispatch_threads(_cb->_strictCapture, th, t, e, sizeof e);
+        if (rc != NVMTL_AIR_COMPUTE_OK)
+            nvmtl_strict_enc_fail(_cb, [NSString stringWithFormat:@"strict compute dispatchThreads capture refused (%s): %s",
+                                        nvmtl_air_compute_status_str(rc), e[0] ? e : "invalid dispatch"]);
+        return;
+    }
     if (_ps && _ps->_sassKernel) {
         [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_NON_BUFFER_BINDING];
         int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
@@ -7643,6 +7772,11 @@ static void nvmtl_zprobe_drain(void) {
     }
 }
 - (void)setBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        nvmtl_strict_enc_fail(_cb, @"strict AIR compute: setBufferOffset is not supported; call setBuffer:offset:atIndex:");
+        return;
+    }
     { NSArray *b = _bufAt[@(i)]; if (b) _bufAt[@(i)] = @[b[0], @(off)]; }
     if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off))
         nvlog("compute setBufferOffset: nothing bound at index %lu", (unsigned long)i);
@@ -7650,6 +7784,11 @@ static void nvmtl_zprobe_drain(void) {
     if (nb && nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordBuffer:nb[0] offset:off atIndex:i];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)len atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (len) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: dynamic threadgroup memory is not supported");
+        return;
+    }
     if (nvmtl_vk_native_optin_process()) {
         if (nvmtl_vk_native_p2_optin_process() || nvmtl_vk_native_p3_optin_process()) {
             nvmtl_drv_native_rec *rec = [self nvmtlNativeRec];
@@ -7666,6 +7805,11 @@ static void nvmtl_zprobe_drain(void) {
     if (was != len) { _e78Key = nil; _e78VarSel = nil; }
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        nvmtl_strict_enc_fail(_cb, @"strict AIR compute: indirect command buffers are not supported");
+        return;
+    }
     [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
     if (!b) { nvlog("compute executeCommandsInBuffer: nil"); return; }
@@ -7681,6 +7825,11 @@ static void nvmtl_zprobe_drain(void) {
     nvlog("compute executeCommandsInBuffer: replayed %lu of %lu slot(s)", (unsigned long)n, (unsigned long)r.length);
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (ss) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: sampler bindings are not supported by the guarded subset");
+        return;
+    }
     if (nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordSampler:ss lodMin:0.0f lodMax:0.0f hasLodClamp:NO atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
     if (nvmtl_sass_tables_wanted()) {
@@ -7697,6 +7846,11 @@ static void nvmtl_zprobe_drain(void) {
     if (nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, ns ? &ns->_s : NULL)) nvlog("compute setSamplerState: bind FAILED");
 }
 - (void)setSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        if (ss) nvmtl_strict_enc_fail(_cb, @"strict AIR compute: sampler bindings are not supported by the guarded subset");
+        return;
+    }
     [self setSamplerState:ss atIndex:i];
     if (nvmtl_vk_native_optin_process()) [self nvmtlNativeRecordSampler:ss lodMin:lo lodMax:hi hasLodClamp:YES atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
@@ -7713,6 +7867,11 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off
                          threadsPerThreadgroup:(MTLSize)tg {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) { nvmtl_strict_enc_fail(_cb, @"strict AIR compute encoder: operation after endEncoding is refused"); return; }
+        nvmtl_strict_enc_fail(_cb, @"strict AIR compute: indirect dispatch is not supported");
+        return;
+    }
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) {
         [self nvmtlNativeIneligible:NVMTL_NATIVE_FALLBACK_INDIRECT];
@@ -7777,9 +7936,11 @@ static void nvmtl_zprobe_drain(void) {
 - (void)useHeap:(id<MTLHeap>)h {}
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    if (_cb && _cb->_strictCapture) { _nativeBarrier = YES; return; }
     _nativeBarrier = YES;
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)updateFence:(id<MTLFence>)f {
+    if (_cb && _cb->_strictCapture) return;
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         if (nvmtl_native_bus_objc_encode_fence_update((__bridge void *)_cb, (__bridge void *)f, 1, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT)
@@ -7787,6 +7948,7 @@ static void nvmtl_zprobe_drain(void) {
     }
 }
 - (void)waitForFence:(id<MTLFence>)f {
+    if (_cb && _cb->_strictCapture) { _nativeBarrier = YES; return; }
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         if (nvmtl_native_bus_objc_encode_fence_wait((__bridge void *)_cb, (__bridge void *)f, 1, &dec) == NVMTL_NATIVE_BUS_OBJC_GATE_REJECT) {
@@ -7797,12 +7959,20 @@ static void nvmtl_zprobe_drain(void) {
     _nativeBarrier = YES; nvmtl_vk_cmd_barrier(&_cb->_c);
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n {
+    if (_cb && _cb->_strictCapture) { _nativeBarrier = YES; return; }
     _nativeBarrier = YES;
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)sp {}
 - (void)endEncoding {
+    if (_cb && _cb->_strictCapture) {
+        if (_strictEnded) return;
+        _strictEnded = YES;
+        _cb->_nEnd++;
+        _bufAt = nil; _samplers = nil; _tgLen = nil; _e78Key = nil;
+        return;
+    }
     if (nvmtl_g79_on(NVMTL_G79_ENC)) {
         if (_e78NDisp) { _cb->_g79C2C = YES; if (_e78Loose || _g79Bar) _cb->_g79Owed = YES; }
         _e78Loose = NO; _g79Bar = NO;
@@ -9380,6 +9550,53 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
      * helper only queries AppKit on the main thread and never initializes AppKit from a CLI process. */
     if (_hasPresentDesc && !_presentWindowAttached && _presentDrawableLayer)
         _presentWindowAttached = nvmtl_present_layer_window_attached(_presentDrawableLayer) ? YES : NO;
+    if (_strictCapture) {
+        /* Item 323: strict AIR computes are captured and validated offline only.
+         * No Vulkan/native submission is performed and completion is reported as
+         * an error with the explicit capture-validated/refused reason rather than
+         * faking a successful GPU execution. */
+        char verr[256];
+        verr[0] = 0;
+        const int vrc = nvmtl_air_compute_capture_validate(_strictCapture, verr, sizeof verr);
+        const uint32_t nd = nvmtl_air_compute_capture_dispatch_count(_strictCapture);
+        NSString *msg;
+        if (_nEnc > _nEnd) {
+            msg = @"strict AIR offline capture refused (compute encoder still open): endEncoding is required before commit; GPU submission disabled in strict mode";
+        } else if (vrc == NVMTL_AIR_COMPUTE_OK) {
+            msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u dispatch(es): ABI/ISA/bindings/lifetime/bounds OK); GPU submission disabled in strict mode", nd];
+        } else {
+            msg = [NSString stringWithFormat:@"strict AIR offline capture refused (%s): %s; GPU submission disabled in strict mode",
+                   nvmtl_air_compute_status_str(vrc), verr[0] ? verr : "invalid capture"];
+        }
+        NSError *serr = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                            code:MTLCommandBufferErrorInternal
+                                        userInfo:@{ NSLocalizedDescriptionKey: msg }];
+        /* Honor scheduled-handler contracts before the terminal error state. */
+        [self nvmtlMarkScheduled];
+        [self nvmtlRecordEncodingError:serr];
+        (void)nvmtl_cb_finalize(&_fault, NVMTL_CB_OUTCOME_ERROR);
+        _committed = YES;
+        [_completionCondition lock];
+        if (!_cbError) {
+            _cbError = serr;
+        } else if (![_cbError.localizedDescription containsString:@"GPU submission disabled in strict mode"]) {
+            NSString *combined = [NSString stringWithFormat:@"%@; %@",
+                                  _cbError.localizedDescription ?: @"strict AIR capture error", msg];
+            _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                           code:MTLCommandBufferErrorInternal
+                                       userInfo:@{ NSLocalizedDescriptionKey: combined }];
+        }
+        _cbstatus = MTLCommandBufferStatusError;
+        _executionDone = YES;
+        [_completionCondition broadcast];
+        [_completionCondition unlock];
+        [_parts removeAllObjects];
+        [_scratch removeAllObjects];
+        [(NVMTLResSet *)_resources removeAllObjects];
+        nvmtl_bus_iosurf_leases_clear(self);
+        [self nvmtlFinishCallbacks];
+        return;
+    }
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) &&
         nvmtl_native_bus_objc_takeover_enabled()) {
         /* Preserve strict Metal FIFO order on this queue across RADV -> Bus TAKEOVER transitions. */
@@ -9476,6 +9693,11 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
     if (!each) (void)nvmtl_surface_commit_wait(self);
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    if (_strictCapture) {
+        NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new];
+        e->_cb = self; _nEnc++;
+        return e;
+    }
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
         nvmtl_native_bus_objc_mark_unsupported((__bridge void *)self, "encoder.compute");
     nvmtl_cb_note_encoder(self, NVMTL_MIXED_ENC_KIND_OTHER);
@@ -9492,6 +9714,12 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    if (_strictCapture) {
+        nvlog("strict AIR mode: blit encoder is not supported (no legacy Vulkan/RADV fallback)");
+        [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+            userInfo:@{ NSLocalizedDescriptionKey: @"strict AIR mode: blit encoder is not supported (no legacy Vulkan/RADV fallback)" }]];
+        return nil;
+    }
     /* Wave 17 W17-NM1: one blit encoder after render encoder(s) may join the mixed Render G2 -> Blit chain;
      * any other interleaving (prior compute/other/blit encoder) still latches the multi-pass capture ineligible. */
     const int prior_non_render = nvmtl_cb_prior_has_non_render(self);
@@ -9555,6 +9783,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
     if (_nativeRender) { nvmtl_g1_runtime_capture_destroy(_nativeRender); _nativeRender = NULL; }
     if (_nativeRenderG2) { nvmtl_g2_runtime_capture_destroy(_nativeRenderG2); _nativeRenderG2 = NULL; }
     if (_nativeRenderMP) { nvmtl_mp_cb_capture_destroy(_nativeRenderMP); _nativeRenderMP = NULL; }
+    if (_strictCapture) { nvmtl_air_compute_capture_destroy(_strictCapture); _strictCapture = NULL; }
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
@@ -9612,6 +9841,20 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
 - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
 - (id<MTLCommandBuffer>)commandBuffer {
+    if (nvmtl_air_native_only() || _strict) {
+        /* Item 323: strict AIR offline capture command buffer; no Vulkan/NVK
+         * command pool or queue submission state is created. */
+        NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
+        if (!cb) return nil;
+        cb->_queue = self;
+        cb->_capacityHeld = NO;
+        cb->_resources = [NVMTLResSet new];
+        if (nvmtl_air_compute_capture_create(&cb->_strictCapture, NULL, 0) != NVMTL_AIR_COMPUTE_OK) {
+            nvlog("queue: strict AIR capture allocation failed");
+            return nil;
+        }
+        return cb;
+    }
     dispatch_semaphore_t cap = nil;
     if (nvmtl_async_commit_on()) {
         @synchronized ([NVMTLCommandQueue class]) { if (!_capacity) _capacity = dispatch_semaphore_create(_capacityCount ? _capacityCount : 64); cap = _capacity; }

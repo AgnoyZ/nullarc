@@ -1353,6 +1353,43 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 323: strict native Metal AIR compute pipeline + offline capture
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item323-air-compute-capture",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-item323-air-compute-capture"),
+            description=(
+                "Item 323: gateway v3 BUFFER_OPS uint buffer read/add/write subset + isolated "
+                "air-cache-gateway-v3 cache, strict compile NVSC v2, pure-C strict compute "
+                "pipeline/capture ABI/ISA/bindings/resource-lifetime/bounds validation through real "
+                "native dispatch preparation and PM4 packet-walk gate (offline capture only, no GPU "
+                "submission), Objective-C strict pipeline/encoder/commit wiring audit, forbidden-call "
+                "probes, optional real Mesa CPU NIR/ACO release/debug parity; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        # -------------------------------------------------------------------
+        # Item 323: macOS CPU-only production Objective-C integration
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item323-air-objc-integration",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-item323-objc-integration"),
+            description=(
+                "Item 323: macOS CPU-only production NVMTLDevice.m Objective-C integration in strict "
+                "NVMTL_AIR_STRICT=1 mode (library load, function, compute PSO, host buffer, encoder "
+                "binding/dispatch, endEncoding, commit refusal/status/errors/callbacks, missing/OOB/"
+                "lifetime/order negatives; instrumented dlopen/dlsym/spawn boundary proves no LLVM/"
+                "air-opt/legacy translator/Vulkan/RADV fallback and no GPU submission); real Mesa "
+                "frontend when MESA_DIR is set, deterministic external-frontend test double otherwise; "
+                "strictly offline"
+            ),
+            uses_make=True,
+        ),
     ]
 
 
