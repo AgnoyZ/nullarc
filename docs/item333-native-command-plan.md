@@ -12,7 +12,7 @@
   capture, Item 325 2K render capture, Item 323 2I compute capture and the
   stage 3A–3C contracts), fast-forwarded to current `origin/main` `550c62a7`
   (PR #284 documentation/AGENTS/README update only). Branch
-  `AgnoyZ/item333-native-plan`; independent PR. No public file, `Makefile`, CI
+  `AgnoyZ/item333-native-plan`; PR #291. No public file, `Makefile`, CI
   registration, other task directory or default path was modified.
 
 ## 1. Existing implementation and 3A–3C contract check (reuse, not duplicate)
