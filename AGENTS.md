@@ -5,7 +5,7 @@
 - **Default development branch:** `main` (`AgnoyZ/nullarc`, v0.4.0+ architecture).
   `upstream34/vram-layout-fix` is a legacy transition/reference branch, not the
   default.
-- **Runtime architecture:** Metal apps / WindowServer -> `NVMTLDriver.bundle`
+- **Released default path (v0.14.0)** Metal apps / WindowServer -> `NVMTLDriver.bundle`
   (`libnvmtl_translate` AIR -> SPIR-V) -> Mesa RADV -> PhxBringup v2 / PhxAccel
   -> RDNA 3 `gfx1103` (Radeon 780M). VCN 4.0.2 video runs through
   `libphxvcnvt` / PhxBringup; strict AMFI stays enabled via `NMTrust.kext` +
@@ -18,6 +18,48 @@
   `ioreg -rn PhxBringup`, `ioreg -rn PhxAccel`, `sysctl debug.phx*`) and make
   the staged control reproduce the live binary byte-for-byte before applying
   an isolated delta.
+
+## Independent Native Metal
+
+Use the [architecture overview](README.md#independent-native-metal-target)
+to distinguish the target from the released driver. Keep the independent path
+off by default during development. Preserve the existing release path and its
+safety interlocks. Reject unsupported operations explicitly in strict mode.
+
+### Component boundaries
+
+- `NVMTLDriver.bundle` implements Metal objects and validates API calls. Keep
+  hardware packet generation and shader compilation behind separate interfaces.
+- The compiler decodes AIR and lowers it through NIR and ACO to GFX11 ISA
+  and reflection data. Standalone Mesa compiler components are allowed when
+  their own dependencies pass the checks below.
+- The runtime owns devices, queues and command buffer state. The resource
+  manager validates handles and retains buffers, textures and heaps in flight.
+- The command planner records immutable dispatch and draw operations. Validate
+  resource ranges and pass order before emitting GFX11 PM4. Submission tracks
+  completion per queue. A timeout alone cannot justify releasing GPU resources.
+- Reuse the PhxBringup and PhxAccel interfaces. Keep VCN video, display and
+  IOSurface ownership boundaries intact when changing the Metal runtime.
+
+### Acceptance criteria
+
+The full Native Metal driver must build and run with **zero dependency** on
+`metal2vulkan`, Vulkan runtimes (including RADV and Turnip), and `libLLVM`.
+Apply this requirement to every stage, including cold compilation and cache hits.
+
+1. Audit build inputs, static archives, symbols, direct and transitive Mach-O
+   dependencies, dynamic loads and fallback paths. Check the final bundle as
+   well as individual libraries. Report remaining dependencies by component.
+2. Verify the strict path with the excluded dependencies absent in an isolated
+   environment. Never remove libraries from a running installation for a test.
+   Include negative tests for unsupported inputs and unintended fallback.
+3. Distinguish hand-authored bitcode from Apple-generated AIR. Report missing
+   tools or inputs as unavailable. For corpus results, give the denominator,
+   per-stage successes, rejections, timeouts and untested entries separately.
+4. Record offline command preparation, hardware execution and client-visible
+   results separately. Final acceptance requires the independent production
+   path to produce correct compute readbacks and rendered pixels on hardware.
+   Follow the hardware safety gate below before running any live test.
 
 ## Non-Negotiable Invariants
 
