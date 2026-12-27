@@ -438,8 +438,10 @@ public:
         push(static_cast<uint32_t>(lumaVa & 0xFFFFFFFFu));
         push(static_cast<uint32_t>(chromaVa >> 32));
         push(static_cast<uint32_t>(chromaVa & 0xFFFFFFFFu));
+        // VCN input pitches count plane elements, not bytes. NV12 and P010
+        // have one interleaved UV pair per two Y samples at the same byte stride.
         push(pitch);
-        push(pitch);
+        push(pitch / 2u);
         push(kInputSwizzleLinear);
         push(refIdx);
         push(recIdx);
