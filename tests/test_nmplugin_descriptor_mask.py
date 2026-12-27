@@ -120,7 +120,10 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # Re-pinned for Item 285 (filtered G2 commit native-buffer liveness view) and Item 287 (ordered
 # Managed G2 VMID-B snapshot mirror wiring in nvmtl_vk.c); the descriptor refresh patch still
 # applies cleanly with zero context drift.
-BASELINE_SHA256 = "41b85a0af9423977b665509ad051340fdba509ffab6d40c96d7a04c548395ec6"
+# Re-pinned for Item 328 (dedicated strict standalone compile-time guards around the Vulkan/Turnip
+# and NVK loader bodies in nvmtl_vk.c; macro-off default behavior is unchanged and the descriptor
+# refresh patch still applies cleanly with zero context drift).
+BASELINE_SHA256 = "f2757a047c9a87fc2fd2493492b257f3fbee6a8a9a540ea22333dfa00e3a076f"
 
 
 def function(text, signature):
