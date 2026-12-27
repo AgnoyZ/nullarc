@@ -4,17 +4,17 @@
   pure-C decoder TYPE_BLOCK support and own synthetic regression fixtures. No
   production registration, Makefile/CI change, 2M interpolation change, merge,
   deployment, reboot or GPU submission.
-- **Baseline:** `origin/main` `769f306126d93dc6fd77d1202364804fdb2b4ce7`,
-  branch `AgnoyZ/item339-air-type-table`; independent PR to `main`.
+- **Baseline:** original `origin/main`
+  `769f306126d93dc6fd77d1202364804fdb2b4ce7`, then integrated with current
+  `main` `f2c4aa4a9f7a13ee92faa42d8a5acb104e668082` (PR #293/#294/#299/#290
+  merged); branch `AgnoyZ/item339-air-type-table`, independent PR to `main`.
 - **Prerequisites:** PR #293 at `576a72e48f2e2d2487ac34d4eb9f83ec3c1013a1`
-  (item336 block 13 / container decoding) and PR #290 at
+  (item336 block 13 / container decoding), PR #290 at
   `97ffc64f3c03ccdbbf5fc467625961ade77c1284` (item330 bounded corpus tool and
-  19-file manifest). They are not merged into `main`; for integration
-  verification their committed files were extracted into ignored temporary
-  trees in this worktree. This PR contains only its own increment. PR #294
-  (`7d8054abed0116cc7c3f2d8d6a8a097646c8d6e1`, item327 interpolation) was
-  combined only in a separate ignored temporary tree to verify interpolation
-  did not regress; its branch was not modified.
+  19-file manifest) and PR #294 (`913ed0a171410305c8d57019e61d20d2d79fdce6`,
+  item327 interpolation). They are now merged into `main`; this branch merges
+  current `main` and retains only the canonical conflict resolution and its
+  dedicated test updates.
 - **Observed drift (reported, not merged):** while this task ran,
   `origin/main` advanced from the recorded `769f3061` base to
   `9e756b043781db7468b5de41de48da58b41ca3a8` (merged PR #286 item328, which
@@ -107,7 +107,7 @@ type references in the sample. All observed type record codes are
 
 ## 3. Tests, sanitizer and regression comparison
 
-`tests/test_item339_air_type_table.c` (507 checks, hand-authored bitstreams)
+`tests/test_item339_air_type_table.c` (524 checks, hand-authored bitstreams)
 covers budget boundaries (512 types, 286 real-max table, 56 fields, 48 params,
 65,536 array elements, 56-char struct names), nested struct/array/vector/
 function/pointer tables, address spaces 0..4, legal forward pointer recursive

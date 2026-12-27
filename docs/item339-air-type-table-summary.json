@@ -34,7 +34,8 @@
       "validated_commit": "7d8054abed0116cc7c3f2d8d6a8a097646c8d6e1",
       "observed_pr_head_commit": "913ed0a171410305c8d57019e61d20d2d79fdce6",
       "reason": "PR #294 appended an audit-tool-only commit (strict zero-deps raw subprocess bytes); interpolation verification was performed at the requested 7d8054ab commit"
-    }
+    },
+    "integrated_main_commit": "f2c4aa4a9f7a13ee92faa42d8a5acb104e668082"
   },
   "sample": {
     "containers_unique": 19,
@@ -303,7 +304,7 @@
     "raw_diagnostics_in_report": 0
   },
   "tests": {
-    "item339_air_type_table_c": "507 checks OK normal and AddressSanitizer+UndefinedBehaviorSanitizer; leaks tool 0 leaks",
+    "item339_air_type_table_c": "524 checks OK normal and AddressSanitizer+UndefinedBehaviorSanitizer; leaks tool 0 leaks",
     "item339_air_type_table_py": "source/symbol/privacy/summary audit",
     "decoder_bitstream": "106 checks OK",
     "decoder_semantic": "177 checks OK (type-limit negative updated to the measured budget boundary)",
