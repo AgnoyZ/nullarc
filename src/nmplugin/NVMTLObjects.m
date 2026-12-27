@@ -39,6 +39,9 @@ static NSError *nvmtl_native_bus_objc_make_error(nvmtl_native_bus_objc_entry ent
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#if defined(NVMTL_NATIVE_FRONTEND) && NVMTL_NATIVE_FRONTEND
+extern int nvmtl_native_frontend_objc_handle_commit(void *cb);
+#endif
 static int nvmtl_trace_on(void);
 static void nvtrace_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Guard the call site: converting NSString arguments on every draw is expensive
@@ -9927,6 +9930,9 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
      * helper only queries AppKit on the main thread and never initializes AppKit from a CLI process. */
     if (_hasPresentDesc && !_presentWindowAttached && _presentDrawableLayer)
         _presentWindowAttached = nvmtl_present_layer_window_attached(_presentDrawableLayer) ? YES : NO;
+#if defined(NVMTL_NATIVE_FRONTEND) && NVMTL_NATIVE_FRONTEND
+    if (nvmtl_native_frontend_objc_handle_commit((__bridge void *)self)) return;
+#endif
     if (_strictRenderCapture) {
         /* Item 325: strict AIR renders are captured and validated offline only.
          * No Vulkan/native submission is performed; the constant VS output is a
