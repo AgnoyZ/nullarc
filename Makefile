@@ -4483,3 +4483,23 @@ test-item326-objc-integration:
 	@echo "test-item326-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, vertex-buffer VS/PS functions, render PSO, strict host texture and vertex buffer, render encoder/binding/draw/endEncoding, commit refusal/status/errors/callbacks, invalid pass/binding/bounds/lifetime/order negatives, CPU reference only/cannot prove GPU pixels, no LLVM/air-opt/translator/Vulkan/RADV fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
 
 check-wave18c: test-item326-objc-integration
+
+# ---- Item 327: strict native Metal AIR interpolated vertex-color interpolation ----
+.PHONY: audit-strict-air-zero-deps
+audit-strict-air-zero-deps:
+	python3 -B tools/audit_strict_air_zero_deps.py --self-test --format text
+	@echo "audit-strict-air-zero-deps: OK (repeatable zero-dependency audit for strict AIR compile/production Native Metal pipeline+command paths: no metal2vulkan/Vulkan-Turnip/libLLVM links, symbols or strict-path source references; shared driver legacy anchors reported honestly and never claimed bundle-wide clean; self-tests reject forbidden link/symbol/string/source samples)"
+
+.PHONY: test-item327-air-render-capture
+test-item327-air-render-capture:
+	python3 -B tests/test_item327_air_render_capture.py
+	@echo "test-item327-air-render-capture: OK (strict decoder/gateway struct return+insertvalue vertex-color VS and perspective-center fragment input PS, interpolated export/interpolation-slot/SPI/binding NVSC v2 metadata, pure-C render pipeline/capture vertex-buffer ABI/interface/bindings/lifetime/bounds/order validation with G1 native render package preparation and CP packet-walk gate, independent CPU barycentric reference comparing decoded VS/PS semantics at multiple interior samples/colors/varying w (CPU only, cannot prove GPU pixels), unsupported-interpolation/interface/bounds/cache-isolation negatives, zero-dependency audit, Mesa release/debug parity when MESA_DIR/MESA_BUILD set; strictly offline, no GPU submission)"
+
+check-wave18c: test-item327-air-render-capture
+
+.PHONY: test-item327-objc-integration
+test-item327-objc-integration:
+	python3 -B tests/test_item327_objc_integration.py
+	@echo "test-item327-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, interpolated vertex-color VS/PS functions, render PSO, interface-mismatch PSO refusal, strict host texture and 96-byte vertex buffer, render encoder/binding/draw/endEncoding, commit refusal/status/errors/callbacks, invalid pass/binding/bounds/lifetime/order negatives, CPU barycentric reference only/cannot prove GPU pixels, zero-dependency audit + dlopen/dlsym/spawn/loaded-image isolation proving no LLVM/air-opt/metal2vulkan/Vulkan/Turnip/legacy translator fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
+
+check-wave18c: test-item327-objc-integration
