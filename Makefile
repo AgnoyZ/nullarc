@@ -4459,3 +4459,18 @@ test-item325-objc-integration:
 	@echo "test-item325-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, VS/PS functions, render PSO, strict host texture, render encoder/bindings/draw/endEncoding, commit refusal/status/errors/callbacks, invalid pass/binding/lifetime/order negatives, no LLVM/air-opt/translator/Vulkan/RADV fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
 
 check-wave18c: test-item325-objc-integration
+
+# ---- Item 326: strict native Metal AIR vertex-buffer VS / constant PS render capture ----
+.PHONY: test-item326-air-render-capture
+test-item326-air-render-capture:
+	python3 -B tests/test_item326_air_render_capture.py
+	@echo "test-item326-air-render-capture: OK (strict gateway/decoder vertex_id-indexed float4 vertex-buffer VS + constant PS, NVSC v2 graphics metadata, pure-C render pipeline/capture vertex-buffer ABI/binding/lifetime/bounds/order validation with G1 native render package preparation and CP packet-walk gate, independent CPU reference homogeneous/winding/coverage checks (CPU only, cannot prove GPU pixels), unsupported-semantics/cache-isolation negatives, Objective-C strict render wiring/order audit, Mesa release/debug parity when MESA_DIR/MESA_BUILD set; strictly offline, no GPU submission)"
+
+check-wave18c: test-item326-air-render-capture
+
+.PHONY: test-item326-objc-integration
+test-item326-objc-integration:
+	python3 -B tests/test_item326_objc_integration.py
+	@echo "test-item326-objc-integration: OK (macOS CPU-only production NVMTLDevice.m Objective-C methods executed in strict mode: library load, vertex-buffer VS/PS functions, render PSO, strict host texture and vertex buffer, render encoder/binding/draw/endEncoding, commit refusal/status/errors/callbacks, invalid pass/binding/bounds/lifetime/order negatives, CPU reference only/cannot prove GPU pixels, no LLVM/air-opt/translator/Vulkan/RADV fallback or GPU submission; real Mesa frontend when MESA_DIR set, deterministic external-frontend double otherwise; strictly offline)"
+
+check-wave18c: test-item326-objc-integration

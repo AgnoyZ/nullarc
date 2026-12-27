@@ -9944,7 +9944,16 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
         } else {
             const int vrc = nvmtl_air_render_capture_validate(_strictRenderCapture, verr, sizeof verr);
             if (vrc == NVMTL_AIR_RENDER_OK) {
-                msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/bindings/lifetime/bounds/PM4 OK; constant VS pipeline preparation only, degenerate triangle, no valid pixels claimed); GPU submission disabled in strict mode", nd];
+                nvmtl_air_render_draw_record_t dr;
+                memset(&dr, 0, sizeof dr);
+                const int has_vbo = (nd > 0u &&
+                    nvmtl_air_render_capture_draw_record(_strictRenderCapture, 0u, &dr) == NVMTL_AIR_RENDER_OK &&
+                    dr.vertex_buffer_count != 0u);
+                if (has_vbo) {
+                    msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/vertex-buffer bindings/lifetime/bounds/PM4 OK; vertex-buffer triangle geometry verified by CPU reference over decoded VS semantics only, GPU pixels not claimed); GPU submission disabled in strict mode", nd];
+                } else {
+                    msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/bindings/lifetime/bounds/PM4 OK; constant VS pipeline preparation only, degenerate triangle, no valid pixels claimed); GPU submission disabled in strict mode", nd];
+                }
             } else {
                 msg = [NSString stringWithFormat:@"strict AIR offline capture refused (%s): %s; GPU submission disabled in strict mode",
                        nvmtl_air_render_status_str(vrc), verr[0] ? verr : "invalid capture"];

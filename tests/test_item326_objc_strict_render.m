@@ -1,0 +1,1001 @@
+/*
+ * NullArc - Item 326 macOS CPU-only production Objective-C render integration test.
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 NullArc Contributors
+ *
+ * Executes the real production Objective-C methods compiled from the
+ * NVMTLDevice.m umbrella translation unit in strict NVMTL_AIR_STRICT=1 mode:
+ * library loading, guarded vertex-buffer VS + constant PS function creation,
+ * strict render PSO creation, host-backed strict render texture creation,
+ * strict vertex buffer binding (Metal index 1), render pass encoder,
+ * viewport/scissor/draw, endEncoding and command-buffer commit refusal with
+ * callbacks. Fixtures are original hand-authored version-2 bitcode (no real
+ * Apple AIR); the VS reads a float4 clip-space vertex by air.vertex_id (no
+ * hard-coded output). The CPU reference verifies homogeneous divide, winding
+ * and coverage over decoded VS semantics only and cannot prove GPU pixels.
+ * Only the hardware and external frontend boundary are isolated: no device
+ * init, no Metal GPU/IOKit, no Vulkan/RADV, no GPU submission. Dynamic
+ * loader/subprocess edges are instrumented to prove no LLVM, air-opt, legacy
+ * translator or Vulkan/RADV fallback is attempted.
+ */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <objc/message.h>
+#import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <spawn.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+void nvlog(const char *fmt, ...);
+@interface MTLIOAccelDevice : NSObject
+@end
+#include "NVMTLObjects.h"
+#include "nvmtl_air_render_capture.h"
+#include "item326_air_fixture.h"
+#include "item326_vertex_ref.h"
+
+/* ---- instrumented external loader / subprocess boundary ---- */
+static _Atomic int g_dlopen_calls;
+static _Atomic int g_dlopen_bad;
+static _Atomic int g_dlsym_calls;
+static _Atomic int g_dlsym_bad;
+static _Atomic int g_spawn_calls;
+static char g_last_dlopen[PATH_MAX];
+
+static int item323_path_forbidden(const char *p)
+{
+    if (!p) return 1;
+    static const char *const bad[] = {
+        "LLVM", "llvm", "air-runtime", "air-opt", "libnvmtl_translate",
+        "translate", "libvulkan", "vulkan", "Vk", "radeon", "Radeon",
+        "turnip", "Turnip", "libnvk", "IOKit"
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        if (strstr(p, bad[i])) return 1;
+    return strstr(p, "libnullarc_air_nir.dylib") == NULL;
+}
+
+void *item323_dlopen(const char *path, int mode)
+{
+    atomic_fetch_add(&g_dlopen_calls, 1);
+    if (path) snprintf(g_last_dlopen, sizeof g_last_dlopen, "%s", path);
+    else g_last_dlopen[0] = 0;
+    if (item323_path_forbidden(path)) {
+        atomic_fetch_add(&g_dlopen_bad, 1);
+        return NULL;
+    }
+    return dlopen(path, mode);
+}
+
+void *item323_dlsym(void *handle, const char *symbol)
+{
+    atomic_fetch_add(&g_dlsym_calls, 1);
+    if (!symbol || strstr(symbol, "LLVM") || strstr(symbol, "llvm") ||
+        strstr(symbol, "translate") || strstr(symbol, "Translate") ||
+        strstr(symbol, "vk") || strstr(symbol, "xlate") ||
+        strstr(symbol, "air_opt") || strstr(symbol, "air-opt")) {
+        atomic_fetch_add(&g_dlsym_bad, 1);
+        return NULL;
+    }
+    return dlsym(handle, symbol);
+}
+
+int item323_posix_spawn(pid_t *pid, const char *path,
+                        const posix_spawn_file_actions_t *file_actions,
+                        const posix_spawnattr_t *attrp,
+                        char *const argv[], char *const envp[])
+{
+    (void)pid; (void)path; (void)file_actions; (void)attrp; (void)argv; (void)envp;
+    atomic_fetch_add(&g_spawn_calls, 1);
+    return ENOSYS;
+}
+
+static void check_no_forbidden_runtime(const char *where)
+{
+    CHECK_EQ(atomic_load(&g_dlopen_bad), 0);
+    CHECK_EQ(atomic_load(&g_dlsym_bad), 0);
+    CHECK_EQ(atomic_load(&g_spawn_calls), 0);
+    const uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        CHECK(strstr(name, "libLLVM") == NULL);
+        CHECK(strstr(name, "libvulkan") == NULL);
+        CHECK(strstr(name, "libnvmtl_translate") == NULL);
+        CHECK(strstr(name, "libnullarc_air_nir") == NULL || i > 0);
+    }
+    CHECK(dlsym(RTLD_DEFAULT, "vkCreateInstance") == NULL);
+    (void)where;
+}
+
+static NSData *wrap_metallib(NSData *air)
+{
+    if (!air || air.length == 0u || air.length > UINT32_MAX - 20u) return nil;
+    const size_t total = 20u + air.length;
+    uint8_t *b = (uint8_t *)calloc(1u, total);
+    if (!b) return nil;
+    const uint32_t magic = 0x0B17C0DEu, version = 0u, offset = 20u;
+    const uint32_t size = (uint32_t)air.length;
+    memcpy(b + 0u, &magic, 4u);
+    memcpy(b + 4u, &version, 4u);
+    memcpy(b + 8u, &offset, 4u);
+    memcpy(b + 12u, &size, 4u);
+    memcpy(b + 20u, air.bytes, air.length);
+    return [NSData dataWithBytesNoCopy:b length:total freeWhenDone:YES];
+}
+
+static id<MTLLibrary> load_fixture_library(id dev, const fixture_t *fx, NSError **err)
+{
+    NSData *air = [NSData dataWithBytes:fx->data length:fx->size];
+    NSData *mtlb = wrap_metallib(air);
+    if (!mtlb) return nil;
+    dispatch_data_t dd = dispatch_data_create(mtlb.bytes, mtlb.length,
+                                              dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+                                              DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    return [dev newLibraryWithData:dd error:err];
+}
+
+static void build_vs(fixture_t *fx)
+{
+    spec_t s; memset(&s, 0, sizeof s);
+    make_item326_vs_vbo(&s, "item326_vs_vbo");
+    build_fixture(&s, fx);
+}
+static void build_ps(fixture_t *fx)
+{
+    spec_t s; memset(&s, 0, sizeof s);
+    make_item326_ps_const(&s, "item326_ps_const");
+    build_fixture(&s, fx);
+}
+
+static MTLRenderPipelineDescriptor *make_pipe_desc(id<MTLFunction> vf, id<MTLFunction> ff)
+{
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = vf;
+    d.fragmentFunction = ff;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    d.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    d.colorAttachments[0].blendingEnabled = NO;
+    d.rasterSampleCount = 1;
+    d.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
+    d.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
+    d.alphaToCoverageEnabled = NO;
+    d.alphaToOneEnabled = NO;
+    d.rasterizationEnabled = YES;
+    d.label = @"item326_render";
+    return d;
+}
+
+static MTLTextureDescriptor *make_tex_desc(NSUInteger w, NSUInteger h, MTLPixelFormat fmt)
+{
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+    td.textureType = MTLTextureType2D;
+    td.width = w;
+    td.height = h;
+    td.depth = 1;
+    td.mipmapLevelCount = 1;
+    td.sampleCount = 1;
+    td.arrayLength = 1;
+    td.pixelFormat = fmt;
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget;
+    return td;
+}
+
+static id<MTLTexture> make_target(id dev, NSUInteger w, NSUInteger h, MTLPixelFormat fmt)
+{
+    return [dev newTextureWithDescriptor:make_tex_desc(w, h, fmt)];
+}
+
+static MTLRenderPassDescriptor *make_pass(id<MTLTexture> tex, MTLLoadAction load, MTLStoreAction store)
+{
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor new];
+    rpd.colorAttachments[0].texture = tex;
+    rpd.colorAttachments[0].loadAction = load;
+    rpd.colorAttachments[0].storeAction = store;
+    if (load == MTLLoadActionClear) {
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+    }
+    return rpd;
+}
+
+static id<MTLBuffer> make_vertex_buffer(id dev, const uint8_t data[ITEM326_REF_BUFFER_BYTES])
+{
+    id<MTLBuffer> b = [dev newBufferWithLength:ITEM326_REF_BUFFER_BYTES
+                                       options:MTLResourceStorageModeShared];
+    if (b && b.contents && data) memcpy(b.contents, data, ITEM326_REF_BUFFER_BYTES);
+    return b;
+}
+
+static void commit_expect_refusal(id<MTLCommandBuffer> cb, const char *needle,
+                                  int want_scheduled, int want_completed,
+                                  const char *label)
+{
+    _Atomic int *completed = (_Atomic int *)calloc(1u, sizeof *completed);
+    _Atomic int *scheduled = (_Atomic int *)calloc(1u, sizeof *scheduled);
+    __block MTLCommandBufferStatus seen_status = MTLCommandBufferStatusNotEnqueued;
+    __block NSError *seen_error = nil;
+    CHECK(completed && scheduled);
+    if (want_completed) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done) { seen_status = done.status; seen_error = done.error; }
+            atomic_fetch_add(completed, 1);
+        }];
+    }
+    if (want_scheduled) {
+        [cb addScheduledHandler:^(id<MTLCommandBuffer> scheduledCb) {
+            (void)scheduledCb;
+            atomic_fetch_add(scheduled, 1);
+        }];
+    }
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    [cb commit];
+    const uint64_t commit_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0;
+    CHECK(commit_ns < 2000000000ull);
+    CHECK(cb.status == MTLCommandBufferStatusError);
+    CHECK(cb.error != nil);
+    NSString *desc = cb.error.localizedDescription ?: @"";
+    if (needle && needle[0]) {
+        if (![desc containsString:@(needle)]) {
+            fprintf(stderr, "FAIL %s: commit error missing '%s': %s\n", label, needle, desc.UTF8String);
+            g_failures++;
+        }
+        g_checks++;
+    }
+    CHECK([desc containsString:@"GPU submission disabled in strict mode"]);
+    const uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    [cb waitUntilScheduled];
+    [cb waitUntilCompleted];
+    const uint64_t wait_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t1;
+    CHECK(wait_ns < 2000000000ull);
+    CHECK_EQ(atomic_load(completed), want_completed);
+    CHECK_EQ(atomic_load(scheduled), want_scheduled);
+    if (want_completed) {
+        CHECK(seen_status == MTLCommandBufferStatusError);
+        CHECK(seen_error != nil);
+        CHECK([seen_error.localizedDescription containsString:@"GPU submission disabled in strict mode"]);
+    }
+    free(completed);
+    free(scheduled);
+}
+
+static void pass_neg(id dev, id qObj, int kind, const char *needle, const char *label)
+{
+    id<MTLCommandBuffer> cb = [qObj commandBuffer];
+    id<MTLTexture> t = nil;
+    if (kind != 8) t = make_target(dev, 64, 32, MTLPixelFormatBGRA8Unorm);
+    MTLRenderPassDescriptor *rpd = nil;
+    if (kind == 0) {
+        rpd = nil;
+    } else if (kind == 8) {
+        NVMTLTexture *foreign = [NVMTLTexture new];
+        rpd = make_pass((id<MTLTexture>)foreign, MTLLoadActionDontCare, MTLStoreActionStore);
+    } else {
+        rpd = make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore);
+        switch (kind) {
+        case 1: rpd.colorAttachments[1].texture = t; break;
+        case 2: rpd.depthAttachment.texture = t; break;
+        case 3: rpd.colorAttachments[0].resolveTexture = t; break;
+        case 4: rpd.renderTargetArrayLength = 2; break;
+        case 5: {
+            id<MTLBuffer> vis = [dev newBufferWithLength:8 options:MTLResourceStorageModeShared];
+            rpd.visibilityResultBuffer = vis;
+            break;
+        }
+        case 6: rpd.colorAttachments[0].level = 1; break;
+        case 7: rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; break;
+        default: break;
+        }
+    }
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rpd];
+    CHECK(e == nil);
+    CHECK(cb.error != nil && [cb.error.localizedDescription containsString:@(needle)]);
+    commit_expect_refusal(cb, needle, 1, 1, label);
+}
+
+static void neg_case(id dev, id qObj, id<MTLRenderPipelineState> pso,
+                     const char *needle, const char *label,
+                     void (^op)(id<MTLRenderCommandEncoder>))
+{
+    id<MTLCommandBuffer> cb = [qObj commandBuffer];
+    NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cb;
+    id<MTLTexture> t = make_target(dev, 64, 32, MTLPixelFormatBGRA8Unorm);
+    id<MTLRenderCommandEncoder> e =
+        [cb renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+    CHECK(e != nil);
+    if (pso) [e setRenderPipelineState:pso];
+    op(e);
+    if (!(cb.error != nil && [cb.error.localizedDescription containsString:@(needle)])) {
+        fprintf(stderr, "FAIL %s: missing '%s' in '%s'\n", label, needle,
+                cb.error.localizedDescription.UTF8String ?: "(nil)");
+        g_failures++;
+    }
+    g_checks++;
+    CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 0u);
+    [e endEncoding];
+    commit_expect_refusal(cb, needle, 1, 1, label);
+}
+
+static void cpu_reference_evidence(const uint8_t buf[ITEM326_REF_BUFFER_BYTES],
+                                   const char *tag, uint64_t *out_count,
+                                   double *out_area, int *out_sign)
+{
+    item326_clip_t clip[3];
+    double ndc[3][3];
+    item326_screen_t scr[3];
+    for (uint32_t i = 0; i < 3u; i++) {
+        CHECK(item326_ref_clip_from_buffer(buf, i, &clip[i]));
+        CHECK(item326_ref_ndc(&clip[i], ndc[i]));
+        CHECK(item326_ref_viewport(ndc[i], 64u, 32u, &scr[i]));
+    }
+    const double area_ndc = item326_ref_area2_ndc(ndc);
+    const double area_scr = item326_ref_area2_screen(scr);
+    item326_coverage_t cov;
+    CHECK(item326_ref_rasterize(scr, 64u, 32u, &cov));
+    CHECK(item326_ref_triangle_inside_viewport(scr, 64u, 32u));
+    CHECK(cov.count > 0u);
+    if (out_count) *out_count = cov.count;
+    if (out_area) *out_area = area_ndc;
+    if (out_sign) *out_sign = area_ndc > 0.0 ? 1 : -1;
+    printf("EVIDENCE_OBJC_RENDER ref_%s w0=%.0f w1=%.0f w2=%.0f "
+           "ndc_area2=%.4f screen_area2=%.4f cov=%u box=%u,%u..%u,%u "
+           "cpu_reference_only=1 gpu_pixels_not_proven=1\n",
+           tag, clip[0].w, clip[1].w, clip[2].w, area_ndc, area_scr,
+           cov.count, cov.min_x, cov.min_y, cov.max_x, cov.max_y);
+}
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        if (argc < 3) {
+            fprintf(stderr, "usage: %s <temp-root> <libnullarc_air_nir.dylib> [real|double]\n", argv[0]);
+            return 2;
+        }
+        const char *root = argv[1];
+        const char *dylib = argv[2];
+        const char *mode = argc >= 4 ? argv[3] : "double";
+        NSString *rootNs = @(root);
+        [[NSFileManager defaultManager] createDirectoryAtPath:rootNs
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSString *aircache = [rootNs stringByAppendingPathComponent:@"aircache"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:aircache
+                                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        setenv("NVMTL_AIRCACHE", aircache.fileSystemRepresentation, 1);
+        setenv("NVMTL_SPVCACHE_OFF", "1", 1);
+        setenv("NVMTL_FCCACHE_OFF", "1", 1);
+        setenv("NVMTL_LINKCACHE_OFF", "1", 1);
+        setenv("NVMTL_AIR_NIR_CACHE", "0", 1);
+        setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+        setenv("NVMTL_AIR_STRICT", "1", 1);
+        setenv("NVMTL_DIRECT_SASS", "0", 1);
+        setenv("NVMTL_NVCONV", "0", 1);
+        unsetenv("NVMTL_COMPUTE_BACKEND");
+        unsetenv("NVMTL_AIR_COMPILER");
+        unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
+        unsetenv("NVMTL_AIR_COMPILER_TEX");
+        unsetenv("NVMTL_AIR_COMPILER_PHASE15");
+        unsetenv("NVMTL_AIR_COMPILER_ARGBUF");
+        unsetenv("NVMTL_AIR_COMPILER_TEX3D");
+        unsetenv("NVMTL_RENDER_G2_AIR_NIR");
+        unsetenv("NVMTL_VENDOR_COMPILER");
+        setenv("NVMTL_AIR_NIR_DYLIB", dylib, 1);
+
+        Class devClass = NSClassFromString(@"NVMTLDevice");
+        CHECK(devClass != Nil);
+        if (!devClass) return 1;
+        id dev = [devClass alloc];
+        gNVMTLMainDevice = dev;
+        CHECK(dev != nil);
+
+        /* ---- 1. strict library load + VBO VS / constant PS functions ---- */
+        fixture_t fvs, fps;
+        build_vs(&fvs); build_ps(&fps);
+        NSError *err = nil;
+        id<MTLLibrary> vlib = load_fixture_library(dev, &fvs, &err);
+        CHECK(vlib != nil && err == nil);
+        id<MTLLibrary> plib = load_fixture_library(dev, &fps, &err);
+        CHECK(plib != nil && err == nil);
+        if (!vlib || !plib) {
+            fprintf(stderr, "library load failed: %s\n", err.localizedDescription.UTF8String ?: "(nil)");
+            return 1;
+        }
+        id<MTLFunction> vfn = [vlib newFunctionWithName:@"item326_vs_vbo"];
+        id<MTLFunction> pfn = [plib newFunctionWithName:@"item326_ps_const"];
+        CHECK(vfn != nil && pfn != nil);
+        if (!vfn || !pfn) return 1;
+        CHECK([vfn isKindOfClass:[NVMTLFunction class]]);
+        CHECK([pfn isKindOfClass:[NVMTLFunction class]]);
+        CHECK_EQ([(NVMTLFunction *)vfn functionType], MTLFunctionTypeVertex);
+        CHECK_EQ([(NVMTLFunction *)pfn functionType], MTLFunctionTypeFragment);
+        CHECK(((NVMTLFunction *)vfn)->_spirv.length > NVMTL_AIR_NVSC_HEADER_BYTES);
+        CHECK(((NVMTLFunction *)pfn)->_spirv.length > NVMTL_AIR_NVSC_HEADER_BYTES);
+        check_no_forbidden_runtime("function creation");
+
+        /* ---- 2. strict render PSO creation + descriptor negatives ---- */
+        err = nil;
+        id<MTLRenderPipelineState> psoObj =
+            [dev newRenderPipelineStateWithDescriptor:make_pipe_desc(vfn, pfn) error:&err];
+        CHECK(psoObj != nil);
+        CHECK(err == nil);
+        CHECK([psoObj isKindOfClass:[NVMTLRenderPipelineState class]]);
+        NVMTLRenderPipelineState *pso = (NVMTLRenderPipelineState *)psoObj;
+        CHECK(pso->_strictOnly == YES);
+        CHECK(pso->_strictPipeline != NULL);
+        CHECK_STR([psoObj.label UTF8String], "item326_render");
+        nvmtl_air_render_pipeline_info_t pinfo;
+        memset(&pinfo, 0, sizeof pinfo);
+        CHECK_EQ(nvmtl_air_render_pipeline_info(pso->_strictPipeline, &pinfo), NVMTL_AIR_RENDER_OK);
+        CHECK_STR(pinfo.vs.entry_name, "item326_vs_vbo");
+        CHECK_STR(pinfo.ps.entry_name, "item326_ps_const");
+        CHECK_EQ(pinfo.has_vertex_buffer, 1u);
+        CHECK_EQ(pinfo.vertex_buffer_binding, 1u);
+        CHECK_EQ(pinfo.vertex_buffer_type_size, 16u);
+        CHECK_EQ(pinfo.vertex_buffer_type_align, 16u);
+        CHECK_EQ(pinfo.has_fragment_buffer, 0u);
+        CHECK_EQ(pinfo.vs.wave_size, 32u);
+        CHECK_EQ(pinfo.ps.wave_size, 32u);
+        CHECK_EQ(pinfo.vs.num_outputs, 1u);
+        CHECK_EQ(pinfo.ps.num_outputs, 1u);
+        CHECK_EQ(pinfo.vs.user_sgprs, 2u);
+        CHECK_EQ(pinfo.ps.user_sgprs, 0u);
+        CHECK_EQ(pinfo.ps.spi_shader_col_format, 4u);
+        CHECK_EQ(pinfo.ps.cb_shader_mask, 0xFu);
+        if (strcmp(mode, "real") == 0) {
+            CHECK_EQ(pinfo.vs.isa_bytes, 104u);
+            CHECK_EQ(pinfo.ps.isa_bytes, 28u);
+        } else {
+            CHECK_EQ(pinfo.vs.isa_bytes, 8u);
+            CHECK_EQ(pinfo.ps.isa_bytes, 8u);
+        }
+        {
+            MTLRenderPipelineReflection *refl = nil;
+            NSError *oerr = nil;
+            id<MTLRenderPipelineState> pso2 =
+                [dev newRenderPipelineStateWithDescriptor:make_pipe_desc(vfn, pfn)
+                                                 options:MTLPipelineOptionNone
+                                              reflection:&refl error:&oerr];
+            CHECK(pso2 != nil);
+            CHECK(oerr == nil);
+            NSError *oerr2 = nil;
+            id<MTLRenderPipelineState> psoOpt =
+                [dev newRenderPipelineStateWithDescriptor:make_pipe_desc(vfn, pfn)
+                                                 options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                              reflection:NULL error:&oerr2];
+            CHECK(psoOpt == nil);
+            CHECK(oerr2 != nil);
+        }
+        {
+            NSError *e1 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:nil error:&e1] == nil);
+            CHECK(e1 != nil);
+            MTLRenderPipelineDescriptor *d = make_pipe_desc(vfn, pfn);
+            d.fragmentFunction = nil;
+            NSError *e2 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e2] == nil);
+            CHECK(e2 != nil && [e2.localizedDescription containsString:@"vertex and fragment functions are required"]);
+            NVMTLFunction *fake = [NVMTLFunction new];
+            fake->_fname = @"fake"; fake->_stage = @"vertex";
+            fake->_spirv = [NSData dataWithBytes:"SPV" length:3];
+            NVMTLFunction *fakef = [NVMTLFunction new];
+            fakef->_fname = @"fakef"; fakef->_stage = @"fragment";
+            fakef->_spirv = [NSData dataWithBytes:"SPV" length:3];
+            d = make_pipe_desc(fake, fakef);
+            NSError *e3 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e3] == nil);
+            CHECK(e3 != nil && [e3.localizedDescription containsString:@"render pipeline refused"]);
+            d = make_pipe_desc(pfn, pfn);
+            NSError *e4 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e4] == nil);
+            CHECK(e4 != nil && [e4.localizedDescription containsString:@"stages disagree"]);
+            d = make_pipe_desc(vfn, pfn);
+            d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            NSError *e5 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e5] == nil);
+            CHECK(e5 != nil && [e5.localizedDescription containsString:@"single color attachment"]);
+            d = make_pipe_desc(vfn, pfn);
+            d.rasterSampleCount = 2;
+            NSError *e6 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e6] == nil);
+            CHECK(e6 != nil && [e6.localizedDescription containsString:@"single-sample"]);
+            d = make_pipe_desc(vfn, pfn);
+            d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            NSError *e7 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e7] == nil);
+            CHECK(e7 != nil && [e7.localizedDescription containsString:@"depth/stencil attachments"]);
+            d = make_pipe_desc(vfn, pfn);
+            d.alphaToCoverageEnabled = YES;
+            NSError *e8 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e8] == nil);
+            CHECK(e8 != nil && [e8.localizedDescription containsString:@"alpha-to-coverage"]);
+            d = make_pipe_desc(vfn, pfn);
+            d.colorAttachments[0].blendingEnabled = YES;
+            NSError *e9 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e9] == nil);
+            CHECK(e9 != nil && [e9.localizedDescription containsString:@"blending is not supported"]);
+            d = make_pipe_desc(vfn, pfn);
+            d.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
+            NSError *e10 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e10] == nil);
+            CHECK(e10 != nil && [e10.localizedDescription containsString:@"partial color write masks"]);
+            d = make_pipe_desc(vfn, pfn);
+            d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            NSError *e11 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e11] == nil);
+            CHECK(e11 != nil && [e11.localizedDescription containsString:@"outside the guarded 8-bit"]);
+            d = make_pipe_desc(vfn, pfn);
+            MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
+            vd.attributes[0].format = MTLVertexFormatFloat2;
+            vd.attributes[0].bufferIndex = 0;
+            vd.attributes[0].offset = 0;
+            vd.layouts[0].stride = 8;
+            d.vertexDescriptor = vd;
+            NSError *e12 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e12] == nil);
+            CHECK(e12 != nil && [e12.localizedDescription containsString:@"vertex input attributes"]);
+            CHECK([e12.localizedDescription containsString:@"vertex-buffer/constant VS subset"]);
+            d = make_pipe_desc(vfn, pfn);
+            MTLLinkedFunctions *lf = [MTLLinkedFunctions new];
+            lf.functions = @[vfn];
+            d.vertexLinkedFunctions = lf;
+            NSError *e13 = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e13] == nil);
+            CHECK(e13 != nil && [e13.localizedDescription containsString:@"linked/private/binary functions"]);
+        }
+        check_no_forbidden_runtime("render pipeline state");
+
+        /* ---- 3. strict host-backed render texture + creation negatives ---- */
+        const uint32_t TW = 64u, TH = 32u;
+        const uint32_t pitch = 256u;
+        const size_t tlen = (size_t)pitch * TH;
+        uint8_t pattern[256 * 32];
+        for (size_t i = 0; i < sizeof pattern; i++) pattern[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        const uint8_t *patp = pattern;
+        id<MTLTexture> texObj = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+        CHECK(texObj != nil);
+        CHECK([texObj isKindOfClass:[NVMTLTexture class]]);
+        NVMTLTexture *tex = (NVMTLTexture *)texObj;
+        CHECK(tex->_strictMem != NULL);
+        CHECK_EQ(tex->_strictMemLen, tlen);
+        CHECK_EQ(tex->_strictPitch, pitch);
+        [texObj replaceRegion:MTLRegionMake2D(0, 0, TW, TH) mipmapLevel:0
+                    withBytes:pattern bytesPerRow:pitch];
+        uint8_t readback[256 * 32];
+        memset(readback, 0, sizeof readback);
+        [texObj getBytes:readback bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, TW, TH)
+             mipmapLevel:0];
+        CHECK(memcmp(readback, pattern, sizeof pattern) == 0);
+        {
+            MTLTextureDescriptor *t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
+            t.sampleCount = 2;
+            CHECK([dev newTextureWithDescriptor:t] == nil);
+            t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
+            t.mipmapLevelCount = 2;
+            CHECK([dev newTextureWithDescriptor:t] == nil);
+            t = make_tex_desc(TW, TH, MTLPixelFormatRGBA16Float);
+            CHECK([dev newTextureWithDescriptor:t] == nil);
+            t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
+            t.usage = MTLTextureUsageShaderRead;
+            CHECK([dev newTextureWithDescriptor:t] == nil);
+        }
+        check_no_forbidden_runtime("render texture");
+
+        /* ---- 4. valid strict vertex-buffer render encoder + offline capture ---- */
+        uint8_t buf_a[ITEM326_REF_BUFFER_BYTES], buf_b[ITEM326_REF_BUFFER_BYTES];
+        item326_ref_put_vertex(buf_a, 0u, -0.75f, -0.5f, 0.25f, 1.0f);
+        item326_ref_put_vertex(buf_a, 1u,  0.75f, -0.5f, 0.25f, 1.0f);
+        item326_ref_put_vertex(buf_a, 2u,  0.0f,   0.75f, 0.25f, 1.0f);
+        item326_ref_put_vertex(buf_b, 0u,  0.5f, -1.0f, -0.5f, 2.0f);
+        item326_ref_put_vertex(buf_b, 1u, -0.5f, -1.0f, -0.5f, 2.0f);
+        item326_ref_put_vertex(buf_b, 2u,  0.0f,  1.0f,  0.5f, 2.0f);
+        uint64_t covA = 0u, covB = 0u;
+        double areaA = 0.0, areaB = 0.0;
+        int signA = 0, signB = 0;
+        cpu_reference_evidence(buf_a, "A", &covA, &areaA, &signA);
+        cpu_reference_evidence(buf_b, "B", &covB, &areaB, &signB);
+        CHECK(signA != signB);
+        CHECK(areaA != areaB);
+        CHECK(covA != covB && covA > 0u && covB > 0u);
+
+        id<MTLCommandQueue> qObj = [dev newCommandQueue];
+        CHECK(qObj != nil);
+        NVMTLCommandQueue *mq = (NVMTLCommandQueue *)qObj;
+        CHECK(mq->_strict == YES);
+        {
+            id<MTLCommandBuffer> cbObj = [qObj commandBuffer];
+            CHECK(cbObj != nil);
+            NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cbObj;
+            CHECK(mcb->_strictCapture != NULL);
+            CHECK(mcb->_strictRenderCapture == NULL);
+            __weak NVMTLRenderPipelineState *weakPS = nil;
+            __weak NVMTLTexture *weakTex = nil;
+            __weak NVMTLBuffer *weakVB = nil;
+            id<MTLRenderCommandEncoder> encObj = nil;
+            @autoreleasepool {
+                NSError *perr = nil;
+                id<MTLRenderPipelineState> localPso =
+                    [dev newRenderPipelineStateWithDescriptor:make_pipe_desc(vfn, pfn) error:&perr];
+                CHECK(localPso != nil && perr == nil);
+                weakPS = (NVMTLRenderPipelineState *)localPso;
+                id<MTLTexture> localTex = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+                CHECK(localTex != nil);
+                [localTex replaceRegion:MTLRegionMake2D(0, 0, TW, TH) mipmapLevel:0
+                              withBytes:pattern bytesPerRow:pitch];
+                weakTex = (NVMTLTexture *)localTex;
+                id<MTLBuffer> localVB = make_vertex_buffer(dev, buf_a);
+                CHECK(localVB != nil);
+                weakVB = (NVMTLBuffer *)localVB;
+                encObj = [cbObj renderCommandEncoderWithDescriptor:make_pass(localTex, MTLLoadActionDontCare, MTLStoreActionStore)];
+                CHECK(encObj != nil);
+                CHECK([encObj isKindOfClass:[NVMTLRenderCommandEncoder class]]);
+                [encObj setRenderPipelineState:localPso];
+                [encObj setViewport:(MTLViewport){ 0.0, 0.0, (double)TW, (double)TH, 0.0, 1.0 }];
+                [encObj setScissorRect:(MTLScissorRect){ 0, 0, TW, TH }];
+                [encObj setVertexBuffer:localVB offset:0 atIndex:1];
+                /* local objects drop here: CB/capture retention keeps them alive. */
+            }
+            CHECK(weakPS != nil);
+            CHECK(weakTex != nil);
+            CHECK(weakVB != nil);
+            [encObj drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            NVMTLCommandBuffer *mcb2 = (NVMTLCommandBuffer *)cbObj;
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb2->_strictRenderCapture), 1u);
+            nvmtl_air_render_draw_record_t rec;
+            memset(&rec, 0, sizeof rec);
+            CHECK_EQ(nvmtl_air_render_capture_draw_record(mcb2->_strictRenderCapture, 0u, &rec),
+                     NVMTL_AIR_RENDER_OK);
+            CHECK_EQ(rec.vertex_buffer_count, 1u);
+            CHECK_EQ(rec.vertex_binding, 1u);
+            CHECK_EQ(rec.vertex_offset, 0u);
+            CHECK_EQ(rec.vertex_length, ITEM326_REF_BUFFER_BYTES);
+            CHECK_EQ(rec.vertex_required, ITEM326_REF_BUFFER_BYTES);
+            CHECK_EQ(rec.fragment_buffer_count, 0u);
+            CHECK_EQ(rec.g1_draws_emitted, 1u);
+            CHECK_EQ(rec.g1_emitted_attr_ring, 1u);
+            CHECK_EQ(rec.g1_emitted_clear_quad, 0u);
+            CHECK_EQ(rec.pipeline.has_vertex_buffer, 1u);
+            CHECK_EQ(rec.pipeline.vertex_buffer_binding, 1u);
+            CHECK(rec.pm4_dwords > 0u && rec.pm4_dwords <= NVMTL_AIR_RENDER_MAX_PM4_DWORDS);
+            CHECK_STR(rec.pipeline.vs.entry_name, "item326_vs_vbo");
+            CHECK_STR(rec.pipeline.ps.entry_name, "item326_ps_const");
+            CHECK_EQ(rec.vertex_resource_id, (uint64_t)(uintptr_t)(NVMTLBuffer *)weakVB);
+            uint32_t vrefs = 0u;
+            CHECK_EQ(nvmtl_air_render_capture_resource_refs(mcb2->_strictRenderCapture,
+                                                            rec.vertex_resource_id, &vrefs),
+                     NVMTL_AIR_RENDER_OK);
+            CHECK(vrefs >= 2u);
+            char cerr[256]; cerr[0] = 0;
+            [encObj endEncoding];
+            CHECK_EQ(nvmtl_air_render_capture_validate(mcb2->_strictRenderCapture, cerr, sizeof cerr),
+                     NVMTL_AIR_RENDER_OK);
+            NVMTLTexture *wt = (NVMTLTexture *)weakTex;
+            NVMTLBuffer *wb = (NVMTLBuffer *)weakVB;
+            CHECK(wt != nil && wt->_strictMem != NULL);
+            CHECK(wb != nil && wb->_strictMem != NULL);
+            uint8_t cur[256 * 32];
+            memset(cur, 0, sizeof cur);
+            [wt getBytes:cur bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, TW, TH) mipmapLevel:0];
+            CHECK(memcmp(cur, pattern, sizeof pattern) == 0);
+            commit_expect_refusal(cbObj, "strict AIR offline capture validated", 1, 1, "valid VBO render commit");
+            CHECK([cbObj.error.localizedDescription containsString:@"vertex-buffer triangle geometry verified by CPU reference over decoded VS semantics only"]);
+            CHECK([cbObj.error.localizedDescription containsString:@"GPU pixels not claimed"]);
+            CHECK(![cbObj.error.localizedDescription containsString:@"degenerate triangle"]);
+            memset(cur, 0, sizeof cur);
+            [wt getBytes:cur bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, TW, TH) mipmapLevel:0];
+            CHECK(memcmp(cur, pattern, sizeof pattern) == 0); /* no GPU write */
+            CHECK(memcmp(wb->_strictMem, buf_a, sizeof buf_a) == 0); /* no GPU write */
+            printf("EVIDENCE_OBJC_RENDER vbo mode=%s vs_isa=%u vs_fnv=%016llx ps_isa=%u "
+                   "ps_fnv=%016llx user_sgprs=%u binding=%u size=%u align=%u "
+                   "vb_required=%llu pm4_dwords=%u load=%u clear_quad=%u covA=%llu "
+                   "cpu_reference_only=1 gpu_pixels_not_proven=1\n",
+                   mode, rec.pipeline.vs.isa_bytes,
+                   (unsigned long long)rec.pipeline.vs.isa_fnv1a64,
+                   rec.pipeline.ps.isa_bytes,
+                   (unsigned long long)rec.pipeline.ps.isa_fnv1a64,
+                   rec.pipeline.vs.user_sgprs, rec.pipeline.vertex_buffer_binding,
+                   rec.pipeline.vertex_buffer_type_size, rec.pipeline.vertex_buffer_type_align,
+                   (unsigned long long)rec.vertex_required, rec.pm4_dwords,
+                   rec.load_action, rec.g1_emitted_clear_quad, (unsigned long long)covA);
+            check_no_forbidden_runtime("valid VBO render commit");
+        }
+
+        /* ---- 5. second vertex buffer input (w=2, reversed winding) ---- */
+        {
+            id<MTLCommandBuffer> cbObj = [qObj commandBuffer];
+            NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cbObj;
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+            id<MTLBuffer> vb = make_vertex_buffer(dev, buf_b);
+            CHECK(t && vb);
+            id<MTLRenderCommandEncoder> e =
+                [cbObj renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+            CHECK(e != nil);
+            [e setRenderPipelineState:psoObj];
+            [e setVertexBuffer:vb offset:0 atIndex:1];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+            nvmtl_air_render_draw_record_t rec;
+            CHECK_EQ(nvmtl_air_render_capture_draw_record(mcb->_strictRenderCapture, 0u, &rec),
+                     NVMTL_AIR_RENDER_OK);
+            CHECK_EQ(rec.vertex_buffer_count, 1u);
+            CHECK_EQ(rec.vertex_required, ITEM326_REF_BUFFER_BYTES);
+            [e endEncoding];
+            char cerr[256]; cerr[0] = 0;
+            CHECK_EQ(nvmtl_air_render_capture_validate(mcb->_strictRenderCapture, cerr, sizeof cerr),
+                     NVMTL_AIR_RENDER_OK);
+            commit_expect_refusal(cbObj, "strict AIR offline capture validated", 1, 1, "input B render commit");
+            CHECK(memcmp(vb.contents, buf_b, sizeof buf_b) == 0);
+            CHECK(covB != covA && areaB != areaA);
+            printf("EVIDENCE_OBJC_RENDER vbob mode=%s vb_required=%llu pm4_dwords=%u "
+                   "covB=%llu cov_changed=1 winding_flipped=1 cpu_reference_only=1 "
+                   "gpu_pixels_not_proven=1\n",
+                   mode, (unsigned long long)rec.vertex_required, rec.pm4_dwords,
+                   (unsigned long long)covB);
+        }
+
+        /* ---- 6. clear load-action path with a vertex buffer ---- */
+        {
+            id<MTLCommandBuffer> cbObj = [qObj commandBuffer];
+            NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cbObj;
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatRGBA8Unorm);
+            id<MTLBuffer> vb = make_vertex_buffer(dev, buf_a);
+            CHECK(t && vb);
+            id<MTLRenderCommandEncoder> e =
+                [cbObj renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionClear, MTLStoreActionStore)];
+            CHECK(e != nil);
+            [e setRenderPipelineState:psoObj];
+            [e setVertexBuffer:vb offset:0 atIndex:1];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+            nvmtl_air_render_draw_record_t rec;
+            CHECK_EQ(nvmtl_air_render_capture_draw_record(mcb->_strictRenderCapture, 0u, &rec),
+                     NVMTL_AIR_RENDER_OK);
+            CHECK_EQ(rec.load_action, NVMTL_AIR_RENDER_LOAD_CLEAR);
+            CHECK_EQ(rec.g1_emitted_clear_quad, 1u);
+            CHECK_EQ(rec.g1_draws_emitted, 2u);
+            [e endEncoding];
+            char cerr[256]; cerr[0] = 0;
+            CHECK_EQ(nvmtl_air_render_capture_validate(mcb->_strictRenderCapture, cerr, sizeof cerr),
+                     NVMTL_AIR_RENDER_OK);
+            commit_expect_refusal(cbObj, "strict AIR offline capture validated", 1, 1, "clear VBO render commit");
+            check_no_forbidden_runtime("clear VBO render commit");
+        }
+
+        /* ---- 7. vertex buffer binding negatives ---- */
+        {
+            struct { int kind; const char *needle; } cases[] = {
+                { 0, "required buffer unbound" },      /* missing binding */
+                { 1, "required buffer unbound" },      /* wrong index 0 */
+                { 2, "required buffer unbound" },      /* bound only at fragment stage */
+                { 3, "binding offset misaligned" },    /* offset 8 */
+                { 4, "binding range invalid" },        /* offset 16 in 48-byte buffer */
+                { 5, "binding range invalid" },        /* 47-byte buffer */
+                { 6, "required buffer unbound" },      /* nil buffer */
+                { 7, "out-of-range index" },           /* index 32 */
+                { 8, "no strict host backing" },       /* foreign NVMTLBuffer */
+            };
+            for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+                id<MTLCommandBuffer> cb = [qObj commandBuffer];
+                NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cb;
+                id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+                NSUInteger blen = (cases[k].kind == 5) ? ITEM326_REF_BUFFER_BYTES - 1u
+                                                       : ITEM326_REF_BUFFER_BYTES;
+                id<MTLBuffer> b = [dev newBufferWithLength:blen options:MTLResourceStorageModeShared];
+                id<MTLRenderCommandEncoder> e =
+                    [cb renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+                CHECK(e != nil);
+                [e setRenderPipelineState:psoObj];
+                switch (cases[k].kind) {
+                case 0: break;
+                case 1: [e setVertexBuffer:b offset:0 atIndex:0]; break;
+                case 2: [e setFragmentBuffer:b offset:0 atIndex:1]; break;
+                case 3: [e setVertexBuffer:b offset:8 atIndex:1]; break;
+                case 4: [e setVertexBuffer:b offset:16 atIndex:1]; break;
+                case 5: [e setVertexBuffer:b offset:0 atIndex:1]; break;
+                case 6: [e setVertexBuffer:nil offset:0 atIndex:1]; break;
+                case 7: [e setVertexBuffer:b offset:0 atIndex:32]; break;
+                case 8: { NVMTLBuffer *fake = [NVMTLBuffer new]; [e setVertexBuffer:fake offset:0 atIndex:1]; break; }
+                default: break;
+                }
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 0u);
+                CHECK(cb.error != nil);
+                if (cb.error && ![cb.error.localizedDescription containsString:@(cases[k].needle)]) {
+                    fprintf(stderr, "FAIL vertex binding case %zu: missing '%s' in '%s'\n", k,
+                            cases[k].needle, cb.error.localizedDescription.UTF8String ?: "");
+                    g_failures++;
+                }
+                g_checks++;
+                [e endEncoding];
+                commit_expect_refusal(cb, cases[k].needle, 1, 1, "vertex binding negative commit");
+            }
+        }
+
+        /* ---- 8. invalid pass / state / order / lifecycle negatives ---- */
+        {
+            pass_neg(dev, qObj, 0, "nil descriptor", "nil render pass commit");
+            pass_neg(dev, qObj, 1, "only one color attachment", "multi-attachment render pass commit");
+            pass_neg(dev, qObj, 2, "depth/stencil attachments", "depth render pass commit");
+            pass_neg(dev, qObj, 3, "resolve textures", "resolve render pass commit");
+            pass_neg(dev, qObj, 4, "array render targets", "array render pass commit");
+            pass_neg(dev, qObj, 5, "visibility queries", "visibility render pass commit");
+            pass_neg(dev, qObj, 6, "level/slice/depthPlane", "attachment level render pass commit");
+            pass_neg(dev, qObj, 7, "load/store action", "store action render pass commit");
+            pass_neg(dev, qObj, 8, "no strict host backing", "foreign texture render pass commit");
+        }
+        {
+            id<MTLCommandBuffer> cb = [qObj commandBuffer];
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+            id<MTLRenderCommandEncoder> e =
+                [cb renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+            CHECK(e != nil);
+            NVMTLRenderPipelineState *fakePs = [NVMTLRenderPipelineState new];
+            [e setRenderPipelineState:fakePs];
+            CHECK(cb.error != nil);
+            CHECK([cb.error.localizedDescription containsString:@"requires a strict native NVSC render pipeline state"]);
+            [e endEncoding];
+            commit_expect_refusal(cb, "requires a strict native NVSC render pipeline state", 1, 1,
+                                  "fake render pipeline commit");
+        }
+        {
+            neg_case(dev, qObj, nil, "no pipeline set", "draw before pipeline",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                     });
+            neg_case(dev, qObj, psoObj, "viewport is outside", "viewport bounds",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e setViewport:(MTLViewport){ 0.0, 0.0, 65.0, 32.0, 0.0, 1.0 }];
+                     });
+            neg_case(dev, qObj, psoObj, "scissor rect is empty or outside", "scissor bounds",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e setScissorRect:(MTLScissorRect){ 60, 0, 8, 32 }];
+                     });
+            neg_case(dev, qObj, psoObj, "unsupported primitive type", "draw strip",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:3];
+                     });
+            neg_case(dev, qObj, psoObj, "draw vertex range invalid", "draw count 4",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:4];
+                     });
+            neg_case(dev, qObj, psoObj, "draw instance parameters invalid", "draw instances",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:2];
+                     });
+            neg_case(dev, qObj, psoObj, "setVertexBytes is not supported", "vertex bytes",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e setVertexBytes:patp length:16 atIndex:0];
+                     });
+            neg_case(dev, qObj, psoObj, "setFragmentBytes is not supported", "fragment bytes",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e setFragmentBytes:patp length:16 atIndex:2];
+                     });
+            neg_case(dev, qObj, psoObj, "fragment texture bindings are not supported", "fragment texture",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e setFragmentTexture:texObj atIndex:0];
+                     });
+            neg_case(dev, qObj, psoObj, "fragment sampler bindings are not supported", "fragment sampler",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e setFragmentSamplerState:[NVMTLSamplerState new] atIndex:0];
+                     });
+            neg_case(dev, qObj, psoObj, "indexed draws are not supported", "indexed draw",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         id<MTLBuffer> idxb = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+                         [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                      indexBuffer:idxb indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                     });
+            neg_case(dev, qObj, psoObj, "culling is not supported", "cull",
+                     ^(id<MTLRenderCommandEncoder> e) { [e setCullMode:MTLCullModeBack]; });
+            neg_case(dev, qObj, psoObj, "line fill mode is not supported", "fill",
+                     ^(id<MTLRenderCommandEncoder> e) { [e setTriangleFillMode:MTLTriangleFillModeLines]; });
+            neg_case(dev, qObj, psoObj, "blend color is not supported", "blend color",
+                     ^(id<MTLRenderCommandEncoder> e) {
+                         [e setBlendColorRed:0.0 green:0.0 blue:0.0 alpha:1.0];
+                     });
+            neg_case(dev, qObj, psoObj, "setVertexBufferOffset is not supported", "vertex buffer offset",
+                     ^(id<MTLRenderCommandEncoder> e) { [e setVertexBufferOffset:0 atIndex:1]; });
+        }
+        {
+            /* EndEncoding/order/lifetime negatives with a real bound VBO draw. */
+            id<MTLCommandBuffer> cb = [qObj commandBuffer];
+            NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cb;
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+            id<MTLBuffer> vb = make_vertex_buffer(dev, buf_a);
+            id<MTLRenderCommandEncoder> e =
+                [cb renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+            CHECK(e != nil);
+            [e setRenderPipelineState:psoObj];
+            [e setVertexBuffer:vb offset:0 atIndex:1];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+            [e endEncoding];
+            [e setViewport:(MTLViewport){ 0.0, 0.0, 64.0, 32.0, 0.0, 1.0 }];
+            CHECK(cb.error != nil && [cb.error.localizedDescription containsString:@"operation after endEncoding is refused"]);
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+            char cerr[256]; cerr[0] = 0;
+            CHECK_EQ(nvmtl_air_render_capture_validate(mcb->_strictRenderCapture, cerr, sizeof cerr),
+                     NVMTL_AIR_RENDER_OK);
+            commit_expect_refusal(cb, "operation after endEncoding is refused", 1, 1,
+                                  "after-end VBO render commit");
+        }
+        {
+            id<MTLCommandBuffer> cb = [qObj commandBuffer];
+            NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cb;
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+            id<MTLBuffer> vb = make_vertex_buffer(dev, buf_a);
+            id<MTLRenderCommandEncoder> e =
+                [cb renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+            [e setRenderPipelineState:psoObj];
+            [e setVertexBuffer:vb offset:0 atIndex:1];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+            commit_expect_refusal(cb, "endEncoding is required before commit", 1, 1,
+                                  "open VBO render encoder commit");
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+        }
+        {
+            id<MTLCommandBuffer> cb = [qObj commandBuffer];
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+            id<MTLRenderCommandEncoder> e =
+                [cb renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+            CHECK(e != nil);
+            [e endEncoding];
+            commit_expect_refusal(cb, "strict AIR offline capture refused (capture empty)", 1, 1,
+                                  "empty render capture commit");
+        }
+        {
+            id<MTLCommandBuffer> cb = [qObj commandBuffer];
+            NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cb;
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+            MTLRenderPassDescriptor *rp = make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore);
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+            CHECK(e != nil);
+            CHECK([cb renderCommandEncoderWithDescriptor:rp] != nil);
+            CHECK(cb.error != nil && [cb.error.localizedDescription containsString:@"only one strict render pass"]);
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 0u);
+            [e endEncoding];
+            commit_expect_refusal(cb, "only one strict render pass", 1, 1,
+                                  "second render pass commit");
+        }
+        {
+            id<MTLCommandBuffer> cb = [qObj commandBuffer];
+            NVMTLCommandBuffer *mcb = (NVMTLCommandBuffer *)cb;
+            id<MTLTexture> t = make_target(dev, TW, TH, MTLPixelFormatBGRA8Unorm);
+            id<MTLBuffer> vb = make_vertex_buffer(dev, buf_a);
+            id<MTLRenderCommandEncoder> e =
+                [cb renderCommandEncoderWithDescriptor:make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore)];
+            CHECK(e != nil);
+            [e setRenderPipelineState:psoObj];
+            [e setVertexBuffer:vb offset:0 atIndex:1];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+            NSError *perr = nil;
+            id<MTLRenderPipelineState> pso2 =
+                [dev newRenderPipelineStateWithDescriptor:make_pipe_desc(vfn, pfn) error:&perr];
+            CHECK(pso2 != nil && perr == nil);
+            [e setRenderPipelineState:pso2];
+            CHECK(cb.error != nil && [cb.error.localizedDescription containsString:@"switching render pipeline after a recorded draw"]);
+            CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 1u);
+            [e endEncoding];
+            char cerr[256]; cerr[0] = 0;
+            CHECK_EQ(nvmtl_air_render_capture_validate(mcb->_strictRenderCapture, cerr, sizeof cerr),
+                     NVMTL_AIR_RENDER_OK);
+            commit_expect_refusal(cb, "switching render pipeline after a recorded draw", 1, 1,
+                                  "pipeline switch VBO render commit");
+        }
+
+        CHECK_EQ(atomic_load(&g_dlopen_bad), 0);
+        CHECK_EQ(atomic_load(&g_dlsym_bad), 0);
+        CHECK_EQ(atomic_load(&g_spawn_calls), 0);
+        CHECK_HAS(g_last_dlopen, "libnullarc_air_nir.dylib");
+        printf("test_item326_objc_strict_render: %s (%d checks) mode=%s dlopen=%d dlsym=%d\n",
+               g_failures ? "FAIL" : "PASS", g_checks, mode,
+               atomic_load(&g_dlopen_calls), atomic_load(&g_dlsym_calls));
+        return g_failures ? 1 : 0;
+    }
+}

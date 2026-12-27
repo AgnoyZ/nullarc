@@ -2875,7 +2875,7 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
         for (NSUInteger a = 0u; a < NVMTL_NVIN; a++) {
             MTLVertexAttributeDescriptor *ad = vd.attributes[a];
             if (ad && ad.format != MTLVertexFormatInvalid)
-                return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex input attributes are not supported by the constant VS subset");
+                return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex input attributes are not supported by the guarded vertex-buffer/constant VS subset");
         }
     }
     nvmtl_air_render_pipeline_t *sp = NULL;

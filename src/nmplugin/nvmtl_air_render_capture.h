@@ -3,23 +3,25 @@
  * Copyright (c) 2026 NullMoth Systems.
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
- * nvmtl_air_render_capture.h - Item 325: strict native NVSC constant VS/PS
- * render pipeline validation and offline pre-submission draw capture.
+ * nvmtl_air_render_capture.h - Item 325/326: strict native NVSC VS/PS render
+ * pipeline validation and offline pre-submission draw capture.
  *
  * Pure C11 over the NVSC v2 graphics container emitted by the strict compile
  * adapter, the shared GFX11 graphics binding layout contract and the existing
  * pure-C G1 render pass classifier/PM4 encoder/IB validator. The guarded subset
  * is one color attachment (single sample, 2D 8-bit UNORM/sRGB), one non-indexed
- * three-vertex triangle draw with a constant-position VS and constant-color PS,
- * and at most one direct-ABI float4 fragment buffer binding. It validates ABI,
- * two-stage ISA, stage interfaces, bindings, resource lifetime, bounds and
- * ordering and records the emitted PM4 package offline only. It never submits
- * GPU work, never calls Vulkan/RADV/dlopen/LLVM, and every GPU placement address
- * it hands to the PM4 layout gate is a capture-only placeholder. Strict commit
- * refuses submission and reports an error instead of claiming success. The
- * constant VS output is the same position for every vertex, so the guarded
- * triangle is geometrically degenerate: this path is pipeline preparation only
- * and claims no valid pixels.
+ * three-vertex triangle draw, a constant-position VS or (Item 326) a guarded
+ * float4 vertex-buffer VS indexed by vertex_id, a constant-color PS, and at
+ * most one direct-ABI buffer per stage. It validates ABI, two-stage ISA, stage
+ * interfaces, bindings, resource lifetime, bounds and ordering and records the
+ * emitted PM4 package offline only. It never submits GPU work, never calls
+ * Vulkan/RADV/dlopen/LLVM, and every GPU placement address it hands to the PM4
+ * layout gate is a capture-only placeholder. Strict commit refuses submission
+ * and reports an error instead of claiming success. No GPU pixel result is
+ * claimed; any triangle homogeneous/winding/coverage verification lives in an
+ * independent CPU reference over decoded VS semantics. The legacy constant
+ * VS output is degenerate (pipeline preparation only), while the guarded
+ * vertex-buffer VS can express a non-zero-area triangle.
  */
 #ifndef NVMTL_AIR_RENDER_CAPTURE_H
 #define NVMTL_AIR_RENDER_CAPTURE_H
@@ -171,6 +173,10 @@ typedef struct {
 typedef struct {
     nvmtl_air_render_stage_info_t vs;
     nvmtl_air_render_stage_info_t ps;
+    uint32_t has_vertex_buffer;
+    uint32_t vertex_buffer_binding;
+    uint32_t vertex_buffer_type_size;
+    uint32_t vertex_buffer_type_align;
     uint32_t has_fragment_buffer;
     uint32_t fragment_buffer_binding;
     uint32_t fragment_buffer_type_size;
@@ -202,6 +208,13 @@ typedef struct {
     float    viewport[6];
     uint32_t has_scissor;
     uint32_t scissor[4];
+    uint32_t vertex_buffer_count;
+    uint32_t vertex_binding;
+    uint64_t vertex_resource_id;
+    uint64_t vertex_base;
+    uint64_t vertex_offset;
+    uint64_t vertex_length;
+    uint64_t vertex_required;
     uint32_t fragment_buffer_count;
     uint32_t fragment_binding[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_resource_id[NVMTL_AIR_NVSC_MAX_BUFFERS];

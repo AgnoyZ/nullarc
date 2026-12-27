@@ -1427,6 +1427,47 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 326: strict native Metal AIR vertex-buffer triangle render capture
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item326-air-render-capture",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir", "render"),
+            command=("make", "-j1", "test-item326-air-render-capture"),
+            description=(
+                "Item 326: strict gateway/decoder vertex_id-indexed float4 vertex-buffer VS + "
+                "constant PS, NVSC v2 graphics metadata, pure-C render pipeline/capture "
+                "vertex-buffer ABI/binding/lifetime/bounds/order validation and real G1 native "
+                "render package preparation/CP packet-walk gate, independent CPU reference "
+                "homogeneous/winding/coverage validation (CPU only, cannot prove GPU pixels), "
+                "unsupported-semantics/cache-isolation negatives, Objective-C strict render "
+                "wiring/order audit, forbidden-call probes, optional real Mesa CPU NIR/ACO "
+                "release/debug parity; strictly offline, no GPU submission"
+            ),
+            uses_make=True,
+        ),
+        # -------------------------------------------------------------------
+        # Item 326: macOS CPU-only production Objective-C render integration
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item326-air-objc-integration",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir", "render"),
+            command=("make", "-j1", "test-item326-objc-integration"),
+            description=(
+                "Item 326: macOS CPU-only production NVMTLDevice.m Objective-C render integration "
+                "in strict NVMTL_AIR_STRICT=1 mode (library load, vertex-buffer VS/constant PS "
+                "functions, render PSO, strict host render texture/vertex buffer, render pass "
+                "encoder/bindings/draw/endEncoding, commit refusal/status/errors/callbacks, "
+                "unsupported semantics/bounds/lifetime/order negatives; CPU reference only, "
+                "cannot prove GPU pixels; instrumented dlopen/dlsym/spawn boundary proves no "
+                "LLVM/air-opt/legacy translator/Vulkan/RADV fallback and no GPU submission); "
+                "real Mesa frontend when MESA_DIR is set, deterministic Graphics ABI v2 test "
+                "double otherwise; strictly offline"
+            ),
+            uses_make=True,
+        ),
     ]
 
 
