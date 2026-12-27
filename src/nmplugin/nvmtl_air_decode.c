@@ -55,9 +55,20 @@
 #define NV_BLOCK_MODULE              8u
 #define NV_BLOCK_CONSTANTS           11u
 #define NV_BLOCK_FUNCTION            12u
+#define NV_BLOCK_IDENTIFICATION      13u
 #define NV_BLOCK_METADATA            15u
 #define NV_BLOCK_TYPE                17u
 #define NV_BLOCK_STRTAB              23u
+#define NV_BLOCK_SYMTAB              25u
+#define NV_BLOCK_SYNC_SCOPE_NAMES    26u
+
+/* LLVM IDENTIFICATION_BLOCK record codes: producer string and format epoch. */
+#define NV_IDENT_CODE_STRING         1u
+#define NV_IDENT_CODE_EPOCH          2u
+
+/* LLVM SYMTAB/SYNC_SCOPE_NAMES container record codes. */
+#define NV_SYMTAB_CODE_BLOB          1u
+#define NV_SYNC_SCOPE_CODE_NAME      1u
 
 #define NV_MODULE_CODE_VERSION       1u
 #define NV_MODULE_CODE_TRIPLE        2u
@@ -136,6 +147,13 @@ typedef struct {
 typedef struct {
     nvmtl_air_sem_module_t mod;
     uint32_t flags;
+    int      ident_seen;
+    int      ident_string_seen;
+    int      ident_epoch_seen;
+    int      symtab_seen;
+    int      symtab_blob_seen;
+    int      sync_scope_seen;
+    uint32_t sync_scope_count;
     int      module_seen;
     int      function_body_seen;
     int      in_function;
@@ -1298,10 +1316,12 @@ static int nv_sem_block_allowed(uint32_t parent, uint32_t child)
 {
     if (child == NVMTL_AIR_DECODE_BLOCKINFO_BLOCK_ID) return 1;
     if (parent == NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID)
-        return child == NV_BLOCK_MODULE || child == NV_BLOCK_STRTAB;
+        return child == NV_BLOCK_IDENTIFICATION || child == NV_BLOCK_MODULE ||
+               child == NV_BLOCK_STRTAB || child == NV_BLOCK_SYMTAB;
     if (parent == NV_BLOCK_MODULE)
         return child == NV_BLOCK_TYPE || child == NV_BLOCK_CONSTANTS ||
-               child == NV_BLOCK_METADATA || child == NV_BLOCK_FUNCTION;
+               child == NV_BLOCK_METADATA || child == NV_BLOCK_FUNCTION ||
+               child == NV_BLOCK_SYNC_SCOPE_NAMES;
     if (parent == NV_BLOCK_FUNCTION)
         return child == NV_BLOCK_CONSTANTS;
     return 0;
@@ -1311,6 +1331,25 @@ static int nv_sem_enter_block(nv_state_t *s, nv_ctx_t *child)
 {
     nv_sem_state_t *sem = s->sem;
     switch (child->block_id) {
+    case NV_BLOCK_IDENTIFICATION:
+        /* Optional top-level LLVM identification block: at most one and only
+         * ahead of the module/strtab blocks it describes. */
+        if (sem->ident_seen || sem->module_seen || sem->strtab_seen ||
+            sem->symtab_seen || sem->in_function)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->ident_seen = 1;
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_SYMTAB:
+        if (sem->symtab_seen || sem->in_function)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->symtab_seen = 1;
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_SYNC_SCOPE_NAMES:
+        if (sem->sync_scope_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->sync_scope_seen = 1;
+        sem->sync_scope_count = 0u;
+        return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_MODULE:
         if (sem->module_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
         sem->module_seen = 1;
@@ -1372,6 +1411,10 @@ static int nv_sem_exit_block(nv_state_t *s, nv_ctx_t *child)
         sem->in_function = 0;
     } else if (child->block_id == NV_BLOCK_METADATA) {
         if (sem->pending_named) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_SYMTAB) {
+        if (!sem->symtab_blob_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_SYNC_SCOPE_NAMES) {
+        if (sem->sync_scope_count == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
     }
     return NVMTL_AIR_DECODE_OK;
 }
@@ -2172,6 +2215,86 @@ static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t 
     }
 }
 
+/* LLVM IDENTIFICATION_BLOCK (id 13): informational producer string and format
+ * epoch only. It is parsed and bounds-checked top-level metadata, never an IR
+ * construct, so nothing here is emitted into the canonical module text. */
+static int nv_sem_ident_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    switch (rec->code) {
+    case NV_IDENT_CODE_STRING:
+        if (sem->ident_string_seen || rec->payload_kind == NV_PAYLOAD_BLOB)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_IDENTIFICATION, rec->code, bit_off);
+        for (uint32_t i = 0; i < rec->count; i++) {
+            const uint64_t c = rec->ops[i];
+            if (c == 0u || c > 0x7fu)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_IDENTIFICATION, rec->code, bit_off);
+        }
+        sem->ident_string_seen = 1;
+        return NVMTL_AIR_DECODE_OK;
+    case NV_IDENT_CODE_EPOCH:
+        if (sem->ident_epoch_seen || rec->count != 1u ||
+            rec->payload_kind != NV_PAYLOAD_NONE)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_IDENTIFICATION, rec->code, bit_off);
+        if (rec->ops[0] != 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_VERSION,
+                               NV_BLOCK_IDENTIFICATION, rec->code, bit_off);
+        sem->ident_epoch_seen = 1;
+        return NVMTL_AIR_DECODE_OK;
+    default:
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_IDENTIFICATION, rec->code, bit_off);
+    }
+}
+
+/* LLVM SYMTAB_BLOCK (id 25): one opaque, bounded SYMTAB_BLOB record. The
+ * blob's internal symbol table layout is not interpreted here and never
+ * affects the canonical module text; only the spec record/payload and
+ * single-block/single-record boundaries are enforced. */
+static int nv_sem_symtab_record(nv_state_t *s, const nv_record_t *rec,
+                                size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->code != NV_SYMTAB_CODE_BLOB)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_SYMTAB, rec->code, bit_off);
+    if (rec->payload_kind != NV_PAYLOAD_BLOB || !rec->blob ||
+        rec->blob_size == 0u || rec->count != 0u || sem->symtab_blob_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_SYMTAB, rec->code, bit_off);
+    sem->symtab_blob_seen = 1;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* LLVM SYNC_SCOPE_NAMES_BLOCK (id 26): ordered SYNC_SCOPE_NAME string
+ * records (the empty name is the implicit system scope). The block must be
+ * non-empty and unique; names stay bounded ASCII metadata only. */
+static int nv_sem_sync_scope_record(nv_state_t *s, const nv_record_t *rec,
+                                    size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->code != NV_SYNC_SCOPE_CODE_NAME)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_SYNC_SCOPE_NAMES, rec->code, bit_off);
+    if (rec->payload_kind == NV_PAYLOAD_BLOB)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_SYNC_SCOPE_NAMES, rec->code, bit_off);
+    for (uint32_t i = 0; i < rec->count; i++) {
+        const uint64_t c = rec->ops[i];
+        if (c == 0u || c > 0x7fu)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_SYNC_SCOPE_NAMES, rec->code, bit_off);
+    }
+    if (sem->sync_scope_count == UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_SYNC_SCOPE_NAMES, rec->code, bit_off);
+    sem->sync_scope_count++;
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_strtab_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
@@ -2194,12 +2317,16 @@ static int nv_sem_handle_record(nv_state_t *s, nv_ctx_t *ctx,
     if (ctx->block_id == NVMTL_AIR_DECODE_BLOCKINFO_BLOCK_ID)
         return nv_handle_record(s, ctx, rec);
     switch (ctx->block_id) {
+    case NV_BLOCK_IDENTIFICATION: return nv_sem_ident_record(s, rec, bit_off);
     case NV_BLOCK_MODULE:    return nv_sem_module_record(s, rec, bit_off);
     case NV_BLOCK_TYPE:      return nv_sem_type_record(s, rec, bit_off);
     case NV_BLOCK_CONSTANTS: return nv_sem_const_record(s, rec, bit_off);
     case NV_BLOCK_FUNCTION:  return nv_sem_function_record(s, rec, bit_off);
     case NV_BLOCK_METADATA:  return nv_sem_metadata_record(s, rec, bit_off);
     case NV_BLOCK_STRTAB:    return nv_sem_strtab_record(s, rec, bit_off);
+    case NV_BLOCK_SYMTAB:    return nv_sem_symtab_record(s, rec, bit_off);
+    case NV_BLOCK_SYNC_SCOPE_NAMES:
+        return nv_sem_sync_scope_record(s, rec, bit_off);
     default:
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
                            ctx->block_id, rec->code, bit_off);
