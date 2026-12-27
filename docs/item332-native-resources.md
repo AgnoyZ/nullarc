@@ -262,3 +262,16 @@ Item 332 offline suite: PASS (offline CPU only; not a hardware/driver acceptance
   `submission_acquire(queue_id, seq, ...)` to have been recorded; otherwise it fails closed STALE.
 - No live hardware, deployment, signing, kext/AuxKC, boot-arg, gate default, `kKextBuild=36` or
   Wave32 interlock change; no merge or force push.
+
+## 6. Pull request record
+
+- **PR:** #289 `item332: native 3E independent resource management`
+  <https://github.com/AgnoyZ/nullarc/pull/289> (base `main`, head
+  `AgnoyZ/item332-native-resources`, baseline `b8d39de`).
+- **Verified locally (2026-12-27, offline CPU only):** source/include/wiring audit OK; clean-object
+  nm audit OK (core 16 undefined libc+heap symbols, adapter 6 undefined device/GPUVA symbols,
+  40 exports / 36 required ABI); real-module link suite 383 checks / 0 failures; injected-provider
+  suite 147 checks / 0 failures; both binaries `otool -L` show only system/sanitizer runtime
+  libraries with zero forbidden dependencies. GitHub reports `MERGEABLE` / `CLEAN` with no status
+  checks configured.
+- **Hardware / deployment:** none performed or claimed.
