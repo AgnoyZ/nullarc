@@ -218,12 +218,26 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         }
     }
     if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
-        if (g->n_buffers != 0u || g->n_arg_slots != 0u || g->user_sgprs != 0u ||
+        if (g->n_buffers > 1u ||
             g->vs_param_exports != 0u || g->vs_has_attr_ring != 0u ||
             g->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
             (g->spi_shader_pos_format & 0xFu) == 0u) {
             snprintf(err, err_len,
-                     "strict graphics vertex stage requires the constant position-only subset");
+                     "strict graphics vertex stage requires the constant-position or guarded float4 vertex-buffer subset");
+            return 0;
+        }
+        if (g->n_buffers == 1u) {
+            if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
+                g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
+                g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
+                g->arg_slots[0].size != 2u) {
+                snprintf(err, err_len,
+                         "strict graphics vertex buffer ABI is not the direct 2-word slot");
+                return 0;
+            }
+        } else if (g->user_sgprs != 0u || g->n_arg_slots != 0u) {
+            snprintf(err, err_len,
+                     "strict graphics constant vertex stage has USER_DATA without an argument");
             return 0;
         }
     } else {

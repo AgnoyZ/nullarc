@@ -446,13 +446,32 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
  *     dialect. Widths for integer types under BUFFER_OPS are narrowed to 32/64
  *     and pointer address spaces to 1 because that is all the real front end
  *     was verified with. No cache/gateway/runtime caller is added.
+ *
+ * ---- Item 326: opt-in vertex-buffer graphics subset ----
+ *
+ * NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO is independent of BUFFER_OPS and may be
+ * combined with FLOAT_VECTOR. It is intended for !air.vertex modules that read
+ * one float4 clip-space vertex from a direct-ABI ptr addrspace(1) buffer using
+ * the hardware vertex_id. With VERTEX_VBO the checked subset additionally
+ * accepts, in a single-block function returning <4 x float>:
+ *   - function instructions CAST (zext/sext i32->i64), GEP with one i64 index
+ *     and a <4 x float> pointee element type in addrspace(1), LOAD
+ *     <4 x float> from addrspace(1) (non-volatile, explicit alignment), and a
+ *     non-void RET returning the loaded instruction value;
+ *   - the existing FLOAT_VECTOR types/constants plus i64 (for the GEP index)
+ *     and pointer addrspace(1);
+ *   - no other instruction kinds, flags, stores or memory writes. The AIR
+ *     argument metadata graph (buffer/vertex_id descriptors) is validated by
+ *     the gateway guard, which is the only production consumer of this flag.
  */
 #define NVMTL_AIR_SEMANTIC_FLAG_NONE         0u
 #define NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR 1u
 /* Bit 1 (2u) stays reserved/unknown: the pinned Item 316 regression asserts it is rejected. */
 #define NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS   4u
+#define NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO   8u
 #define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | \
-                                              NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS)
+                                              NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
                                  uint32_t flags,
