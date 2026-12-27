@@ -955,9 +955,11 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
     if report["stages"]["air_decode"]["attempted"] > 0:
         eq(report["stages"]["air_decode"]["success"] + report["stages"]["air_decode"]["failure"],
            report["stages"]["air_decode"]["attempted"], "real decode outcomes sum")
-    # Measured Apple AIR baseline after Item 336 block-13 support: every attempted
-    # real entry fails closed at the later block-17 semantic gate, block 13 is no
-    # longer the first error and no entry is reported as a decode success.
+    # Measured Apple AIR baseline after Item 339 type-table support: every
+    # attempted real entry fails closed at the later module container block 10;
+    # blocks 13 and 17 are no longer the first error and no entry is reported as
+    # a decode success. The old block-17 distribution remains an explicit
+    # rejected negative expectation.
     air = report["stages"]["air_decode"]
     reasons = air["failure_reasons"]
     if air["attempted"] > 0:
@@ -965,8 +967,12 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
         eq(air["failure"], air["attempted"], "real decode failures equal attempts")
         check(not any("block=13" in r for r in reasons),
               "real decode block 13 is no longer the first error")
-        eq(reasons, {"decode_semantic_limit:block=17:record=1": air["attempted"]},
-           "real decode measured block 17 first-error distribution")
+        check(not any("block=17" in r for r in reasons),
+              "real decode block 17 is no longer the first error")
+        check(reasons != {"decode_semantic_limit:block=17:record=1": air["attempted"]},
+              "real decode old block 17 distribution rejected")
+        eq(reasons, {"decode_unsupported_block:block=10": air["attempted"]},
+           "real decode measured block 10 first-error distribution")
     # Full 19-file/187-entry baseline recorded by Item 336 for the same manifest:
     # AIR decode 0/187 success with the measured block-17 first-error distribution;
     # NIR and real ACO ISA remain not attempted with null rates.
@@ -987,6 +993,28 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
         eq(after[stage]["attempted"], 0, f"full corpus {stage} attempted 0")
         eq(after[stage]["success"], 0, f"full corpus {stage} success 0")
         check(after[stage]["success_rate"] is None, f"full corpus {stage} null success_rate")
+    # Item 339 measured transition on the same 187 SHA sample: old block-17
+    # distribution is rejected as current, new block-10 distribution is strict,
+    # AIR remains 0/187 and NIR/ACO remain not_attempted/null.
+    current = json.loads((ROOT / "docs" / "item339-air-type-table-summary.json").read_text(encoding="utf-8"))
+    cur_after = current["stage_comparison"]["after"]
+    eq(cur_after["air_decode"]["attempted"], 187, "item339 full corpus AIR attempted 187")
+    eq(cur_after["air_decode"]["success"], 0, "item339 full corpus AIR success 0/187")
+    eq(cur_after["air_decode"]["failure"], 187, "item339 full corpus AIR failure 187/187")
+    eq(cur_after["air_decode"]["failure_reasons"],
+       {"decode_unsupported_block:block=10": 187},
+       "item339 full corpus measured block 10 first-error distribution")
+    check(cur_after["air_decode"]["failure_reasons"] != {
+        "decode_semantic_limit:block=17:record=1": 181,
+        "decode_unsupported_semantic:block=17:record=18": 3,
+        "decode_unsupported_semantic:block=17:record=8": 3,
+    }, "item339 old block 17 distribution rejected")
+    for stage in ("nir", "aco_isa"):
+        st = cur_after[stage]
+        eq(st["status"], "not_attempted", f"item339 full corpus {stage} not attempted")
+        eq(st["attempted"], 0, f"item339 full corpus {stage} attempted 0")
+        eq(st["success"], 0, f"item339 full corpus {stage} success 0")
+        check(st["success_rate"] is None, f"item339 full corpus {stage} null success_rate")
     mesa_ok, _ = T._mesa_libs_present(env.get("MESA_DIR") or "", env.get("MESA_BUILD") or "")
     if mesa_ok and T.NIR_DYLIB.is_file():
         eq(report["status"], "OK", "real corpus status OK with Mesa available")

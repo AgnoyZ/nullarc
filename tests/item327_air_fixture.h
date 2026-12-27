@@ -154,7 +154,7 @@ typedef struct {
     uint32_t params[MAX_PARAMS];
     uint32_t elem;
     uint32_t count;
-    uint32_t fields[2];
+    uint32_t fields[4];
 } ty_t;
 
 typedef struct {
@@ -332,10 +332,11 @@ static void emit_type_block(bw_t *w, const spec_t *s)
         case TK_PTR: code = 25u; ops[n++] = t->as; break;
         case TK_VEC: code = 12u; ops[n++] = t->count; ops[n++] = t->elem; break;
         case TK_STRUCT:
+            /* Canonical LLVM STRUCT_ANON encoding: [packed, field types...],
+             * without a non-canonical field-count prefix. */
             code = 18u;
             ops[n++] = 0u; /* unpacked */
-            ops[n++] = t->count;
-            for (uint32_t f = 0; f < t->count && f < 2u; f++) ops[n++] = t->fields[f];
+            for (uint32_t f = 0; f < t->count && f < 4u; f++) ops[n++] = t->fields[f];
             break;
         case TK_FUNC:
             code = 21u;
