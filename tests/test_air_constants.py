@@ -3,10 +3,11 @@
 # Copyright (c) 2026 NullArc Contributors
 """Independent AIR CONSTANTS_BLOCK (block 11) decoder audit and regressions.
 
-CPU-only, offline, single-threaded, nice 15. Verifies the recorded baseline
-hashes and stops on drift, composes the missing prerequisite increments
-(PR #290 tool, PR #293 block 13 / container decode, PR #295 type table) only
-in an ignored independent build directory with hash verification, then:
+CPU-only, offline, single-threaded, nice 15. Verifies fixed SHA-256 hashes of
+the merged prerequisite sources on integrated main (PR #290 tool, PR #293
+block 13 / container decode, PR #295 type table, plus later main changes) and
+stops on any drift; old prerequisite combinations are never overlaid onto
+production source, then:
 
   * builds/runs tests/test_air_constants.c (normal, sanitizer, leaks);
   * runs existing type-table, block-13, bitstream and semantic regressions;
@@ -19,8 +20,10 @@ in an ignored independent build directory with hash verification, then:
     fallback tokens, and runs the repository privacy and dependency scripts.
 
 Block-level success is reported separately and is never treated as full-chain
-AIR decode success. Nothing is committed, deployed, installed, rebooted or
-dispatched to a GPU.
+AIR decode success: on integrated main after PR #301 the full chain still
+fails closed at the deferred TYPE_BLOCK semantic consumer (block 17 records
+6/10/16 distribution 81/72/34), not block 10. Nothing is committed, deployed,
+installed, rebooted or dispatched to a GPU.
 """
 from __future__ import annotations
 
@@ -42,6 +45,7 @@ CC = os.environ.get("CC", "cc")
 
 BASELINE = {
     "origin_main": "9e756b043781db7468b5de41de48da58b41ca3a8",
+    "integration_main": "6fcd4a1f9fbd97eda103b7a6fc93e266debde34b",
     "item336_pr": 293,
     "item336_commit": "576a72e48f2e2d2487ac34d4eb9f83ec3c1013a1",
     "item339_pr": 295,
@@ -50,11 +54,17 @@ BASELINE = {
     "item330_commit": "97ffc64f3c03ccdbbf5fc467625961ade77c1284",
 }
 
+# Fixed expected dependency hashes (never computed from the files under test).
+# Old prerequisite composition (PR #293 + PR #295 overlay) produced decoder C
+# 77bb11fc... and header af094edf.... Real integrated main
+# (6fcd4a1f, after PR #293/#295/#301/#296/#327 and other merges) has decoder C
+# ee55e7c0... and header bf5102a8...; the semantic test and all four PR #290
+# tool files below are unchanged from the old composition.
 EXPECTED_DEP_SHA256 = {
     "src/nmplugin/nvmtl_air_decode.c":
-        "77bb11fcfab8942d9a017050bf97c42ef4b1901a7d5bf8fa070565d9157256cc",
+        "ee55e7c095ff4f635d7bfd02e2bf35ab1bda3aa825c3d91a33a6c795010b53bf",
     "src/nmplugin/nvmtl_air_decode.h":
-        "af094edfaf8911fc729d3924b18e8a68d17cc0a499d6847008a0067a31ddad38",
+        "bf5102a8a5c72f459281ae597b867f20e3127e9f63ffd2d3aea0d5a4a260ee03",
     "tests/test_air_decode_semantic.c":
         "67a36deef42f03959ebf2097ea1bc6e979e91d194a3571380a85072b4ef2239c",
     "tools/item330_air_corpus/air_corpus.py":
@@ -80,8 +90,6 @@ EXPECTED_SAMPLE = {
     },
 }
 
-OBSERVED_DRIFT: dict = {}
-
 NEW_FILES = [
     "src/nmplugin/nvmtl_air_constants.c",
     "src/nmplugin/nvmtl_air_constants.h",
@@ -89,6 +97,17 @@ NEW_FILES = [
     "tests/test_air_constants_replay.c",
     "tests/test_air_constants.py",
 ]
+
+# Necessary PR test adaptations: existing unwired-production audits must
+# recognize the new independent nvmtl_air_constants module as a read-only
+# type-table/status consumer; these test files are otherwise untouched.
+NECESSARY_TEST_ADAPTATIONS = [
+    "tests/test_item303_air_decode_boundary.py",
+    "tests/test_item316_air_real_decode.py",
+    "tests/test_item318_air_strict_loader.py",
+    "tests/test_item319_air_buffer_ops.py",
+]
+PR_FILES = NEW_FILES + NECESSARY_TEST_ADAPTATIONS
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -114,139 +133,30 @@ def git(*args, cwd=ROOT, binary=False):
                           text=(not binary), check=False)
 
 
-def git_archive(commit: str, paths: list[str], dest: pathlib.Path) -> None:
-    args = ["git", "archive", "--format=tar", commit]
-    if paths:
-        args.extend(paths)
-    p = subprocess.run(args, cwd=str(ROOT), stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, check=False)
-    if p.returncode != 0:
-        raise RuntimeError(f"git archive {commit} failed: {p.stderr.decode()[:200]}")
-    import io
-    import tarfile
-    with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tf:
-        tf.extractall(dest)
+def resolve_source_tree() -> pathlib.Path:
+    """Use the real merged source tree and never overlay old prerequisites.
 
-
-def check_refs_drift() -> tuple[list[str], dict | None]:
-    """Fail on dependency-branch drift; report (but stay on recorded base for)
-    origin/main moving during the task, as recorded precedent does."""
-    deps = {
-        "refs/remotes/origin/AgnoyZ/item336-air-block13": BASELINE["item336_commit"],
-        "refs/remotes/origin/AgnoyZ/item339-air-type-table": BASELINE["item339_commit"],
-        "refs/remotes/origin/AgnoyZ/item330-air-corpus": BASELINE["item330_commit"],
-    }
-    drift = []
-    for ref, want in deps.items():
-        p = git("rev-parse", "--verify", ref)
-        got = p.stdout.strip() if p.returncode == 0 else ""
-        if got != want:
-            drift.append(f"{ref}: expected {want}, observed {got or 'missing'}")
-    p = git("rev-parse", "--verify", "refs/remotes/origin/main")
-    main_got = p.stdout.strip() if p.returncode == 0 else ""
-    main_obs = None
-    if main_got != BASELINE["origin_main"]:
-        main_obs = {"recorded": BASELINE["origin_main"],
-                    "observed": main_got or "missing",
-                    "action": "stayed on recorded origin_main commit; not merged"}
-    return drift, main_obs
-
-
-def compose_dependencies() -> pathlib.Path:
-    """Use the worktree if prerequisites are present, else compose in build/."""
+    The original PR head was based on pre-merge main; this branch integrates
+    real main (6fcd4a1f) which already contains PR #290/#293/#295 plus later
+    changes. All verification uses the source tree itself after the fixed
+    dependency hashes below are checked; any missing merged prerequisite marker
+    fails closed instead of patching old prerequisite commits over production
+    source.
+    """
     header = ROOT / "src" / "nmplugin" / "nvmtl_air_decode.h"
-    if ("NVMTL_AIR_SEM_TYPE_STRUCT" in header.read_text(encoding="utf-8") and
-            (ROOT / "tools" / "item330_air_corpus" / "air_corpus.py").is_file()):
-        return ROOT
-    drift, main_obs = check_refs_drift()
-    if drift:
-        raise SystemExit("DRIFT: " + "; ".join(drift))
-    if main_obs:
-        OBSERVED_DRIFT["origin_main"] = main_obs
-    if COMBINED.exists():
-        shutil.rmtree(COMBINED)
-    COMBINED.mkdir(parents=True)
-    git_archive(BASELINE["origin_main"], [], COMBINED)
-    # PR #293 increment (item336 block 13 / container blocks + tests/docs).
-    p293 = git("diff", f"{BASELINE['item336_commit']}^",
-               BASELINE["item336_commit"], "--",
-               "src/nmplugin/nvmtl_air_decode.c",
-               "src/nmplugin/nvmtl_air_decode.h", binary=True)
-    if p293.returncode != 0:
-        raise RuntimeError("cannot produce item336 diff")
-    (BUILD / "item336.patch").write_bytes(p293.stdout)
-    r = run(["patch", "-p1", "--forward", "--batch", "-i",
-             str(BUILD / "item336.patch")], cwd=COMBINED)
-    if r.returncode != 0:
-        raise RuntimeError(f"item336 patch failed: {r.stdout} {r.stderr}")
-    # PR #295 increment; one hunk conflicts with the item336 SYMTAB/SYNC branch
-    # addition in nv_sem_exit_block and is resolved deterministically below.
-    p295 = git("diff", f"{BASELINE['item339_commit']}^",
-               BASELINE["item339_commit"], "--",
-               "src/nmplugin/nvmtl_air_decode.c",
-               "src/nmplugin/nvmtl_air_decode.h",
-               "tests/test_air_decode_semantic.c", binary=True)
-    if p295.returncode != 0:
-        raise RuntimeError("cannot produce item339 diff")
-    (BUILD / "item339.patch").write_bytes(p295.stdout)
-    r = run(["patch", "-p1", "--forward", "--batch", "-i",
-             str(BUILD / "item339.patch")], cwd=COMBINED)
-    rej = COMBINED / "src" / "nmplugin" / "nvmtl_air_decode.c.rej"
-    if r.returncode != 0:
-        if not rej.is_file():
-            raise RuntimeError(f"item339 patch failed: {r.stdout} {r.stderr}")
-        # Extract the added TYPE exit-block branch lines from the patch.
-        text = p295.stdout.decode("utf-8", "replace").splitlines()
-        added = []
-        started = False
-        for line in text:
-            if not started and line.startswith("+") and \
-                    "NV_BLOCK_TYPE" in line and "child->block_id" in line:
-                started = True
-            if started:
-                if line.startswith("+"):
-                    added.append(line[1:])
-                else:
-                    break
-        if not added:
-            raise RuntimeError("cannot locate item339 exit-block branch hunk")
-        dec_c = COMBINED / "src" / "nmplugin" / "nvmtl_air_decode.c"
-        body = dec_c.read_text(encoding="utf-8")
-        anchor = "    } else if (child->block_id == NV_BLOCK_SYMTAB) {"
-        if anchor not in body:
-            raise RuntimeError("item339 merge anchor missing")
-        body = body.replace(anchor, "\n".join(added) + "\n" + anchor, 1)
-        dec_c.write_text(body, encoding="utf-8")
-        rej.unlink()
-        for extra in rej.parent.glob("*.orig"):
-            extra.unlink()
-    # #290 tool and prerequisite tests/docs from their recorded commits.
-    git_archive(BASELINE["item330_commit"],
-                ["tools/item330_air_corpus"], COMBINED)
-    git_archive(BASELINE["item336_commit"],
-                ["tests/test_item336_air_block13.c",
-                 "tests/test_item336_air_block13.py",
-                 "docs/item336-air-block13.md",
-                 "docs/item336-air-block13-summary.json"], COMBINED)
-    git_archive(BASELINE["item339_commit"],
-                ["tests/test_item339_air_type_table.c",
-                 "tests/test_item339_air_type_table.py",
-                 "docs/item339-air-type-table.md",
-                 "docs/item339-air-type-table-summary.json"], COMBINED)
-    for rel, want in EXPECTED_DEP_SHA256.items():
-        got = sha256_file(COMBINED / rel)
-        if got != want:
+    tool = ROOT / "tools" / "item330_air_corpus" / "air_corpus.py"
+    if not header.is_file() or not tool.is_file():
+        raise SystemExit(
+            "DRIFT: merged prerequisite sources missing; refusing old overlay")
+    text = header.read_text(encoding="utf-8")
+    for tok in ("NVMTL_AIR_SEM_TYPE_STRUCT",
+                "NVMTL_AIR_SEM_MAX_STRUCT_FIELDS",
+                "NVMTL_AIR_SEM_MAX_ATTR_GROUPS"):
+        if tok not in text:
             raise SystemExit(
-                f"DRIFT: composed {rel} sha256 {got} != recorded {want}")
-    # Overlay only the new module/tests; shared files stay from the baseline.
-    for rel in ("src/nmplugin/nvmtl_air_constants.c",
-                "src/nmplugin/nvmtl_air_constants.h",
-                "tests/test_air_constants.c",
-                "tests/test_air_constants_replay.c"):
-        dst = COMBINED / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / rel, dst)
-    return COMBINED
+                f"DRIFT: merged main header missing prerequisite marker {tok!r}; "
+                "refusing old overlay")
+    return ROOT
 
 
 def build_and_run_c(bin_root: pathlib.Path, combined: pathlib.Path,
@@ -545,8 +455,41 @@ def run_replay(combined: pathlib.Path, audit: pathlib.Path, summary: dict) -> li
     if not failures:
         print("replay: OK (187 samples, 723 block-11 instances: 187 module + "
               "536 function; module ok 133/187, function ok 73/536; "
-              "block-level only, full AIR decode remains rejected at block 10)")
+              "block-level only, full AIR decode remains rejected later: "
+              "main block 17 deferred type records 6/10/16 = 81/72/34)")
         print("selftest:", json.dumps(selftest, sort_keys=True))
+    return failures
+
+
+def verify_dependency_tamper_rejection(audit: pathlib.Path,
+                                       summary: dict) -> list[str]:
+    """Negative check: a tampered pinned dependency must fail the hash gate (rc=2)."""
+    failures: list[str] = []
+    tamper = audit / "tamper_negative"
+    if tamper.exists():
+        shutil.rmtree(tamper)
+    tamper.mkdir(parents=True)
+    copy_files = ["tests/test_air_constants.py"] + list(EXPECTED_DEP_SHA256)
+    for rel in copy_files:
+        dst = tamper / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dst)
+    dec = tamper / "src/nmplugin/nvmtl_air_decode.c"
+    with dec.open("ab") as f:
+        f.write(b"\n/* tampered dependency negative */\n")
+    p = run([sys.executable, "-B", "tests/test_air_constants.py"],
+            cwd=tamper, timeout=120)
+    ok = (p.returncode == 2 and "DRIFT:" in p.stderr and
+          "nvmtl_air_decode.c" in p.stderr)
+    summary["tamper_negative"] = {
+        "ok": ok, "rc": p.returncode,
+        "stderr": p.stderr.strip()[:300],
+    }
+    if not ok:
+        failures.append(
+            f"tampered dependency negative was not rejected: rc={p.returncode} "
+            f"{p.stderr.strip()[:200]}")
+    shutil.rmtree(tamper, ignore_errors=True)
     return failures
 
 
@@ -588,18 +531,28 @@ def source_and_symbol_audit(combined: pathlib.Path, summary: dict) -> list[str]:
     for tok in ("SETTYPE", "AGGREGATE", "DATA", "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC"):
         if tok not in mod_h:
             failures.append(f"header missing documentation token {tok!r}")
-    # Shared files must not be modified by this task.
-    p = run(["git", "diff", "--name-only"], cwd=ROOT)
-    changed = [x for x in p.stdout.splitlines() if x.strip()]
-    if changed:
-        failures.append(f"tracked files modified: {changed}")
-    status = run(["git", "status", "--porcelain"], cwd=ROOT).stdout.splitlines()
-    for line in status:
-        rel = line[3:].strip() if len(line) > 3 else ""
-        if line and not line.startswith("??"):
-            failures.append(f"unexpected git status entry: {line}")
-        elif rel and rel not in NEW_FILES:
-            failures.append(f"unexpected untracked file: {rel}")
+    # PR scope: only the five PR files may differ from the merged source tree.
+    # In an archive/isolated copy without .git this scope audit is skipped.
+    git_probe = run(["git", "rev-parse", "--is-inside-work-tree"], cwd=ROOT)
+    if git_probe.returncode == 0 and git_probe.stdout.strip() == "true":
+        changed = [x for x in run(["git", "diff", "--name-only"], cwd=ROOT)
+                   .stdout.splitlines() if x.strip()]
+        out_of_scope = sorted(set(changed) - set(PR_FILES))
+        if out_of_scope:
+            failures.append(f"out-of-scope tracked modifications: {out_of_scope}")
+        untracked = [x for x in run(["git", "ls-files", "--others",
+                                     "--exclude-standard"], cwd=ROOT)
+                     .stdout.splitlines() if x.strip()]
+        untracked_out = sorted(set(untracked) - set(PR_FILES))
+        if untracked_out:
+            failures.append(f"unexpected untracked files: {untracked_out}")
+        summary["git_scope"] = {
+            "tracked_modified": changed,
+            "untracked": untracked,
+            "scope_ok": not out_of_scope and not untracked_out,
+        }
+    else:
+        summary["git_scope"] = {"skipped": "no git repository in isolated copy"}
     # Module object symbol audit.
     cc = shutil.which(CC) or CC
     obj = AUDIT / "nvmtl_air_constants.o"
@@ -670,7 +623,7 @@ def source_and_symbol_audit(combined: pathlib.Path, summary: dict) -> list[str]:
     summary["dependencies"] = deps_audit
     # Repository scripts: privacy and dependency audit.
     privacy = run(["python3", "-B", ".github/scripts/privacy_audit.py",
-                   "--repo-root", str(ROOT), "--files", *NEW_FILES], cwd=ROOT)
+                   "--repo-root", str(ROOT), "--files", *PR_FILES], cwd=ROOT)
     summary["privacy_script"] = {
         "rc": privacy.returncode,
         "summary": (privacy.stdout.strip() or privacy.stderr.strip())[:400],
@@ -702,21 +655,15 @@ def main() -> int:
     AUDIT.mkdir(parents=True, exist_ok=True)
     summary: dict = {"schema": "nullarc-air-constants-audit/1",
                      "baseline": BASELINE}
-    OBSERVED_DRIFT.clear()
     failures: list[str] = []
     try:
-        combined = compose_dependencies()
+        combined = resolve_source_tree()
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    summary["combined_root"] = ("worktree" if combined == ROOT else
-                                "build/air_constants/combined")
-    if OBSERVED_DRIFT:
-        summary["observed_drift"] = dict(OBSERVED_DRIFT)
-        for ref, obs in OBSERVED_DRIFT.items():
-            print(f"DRIFT observed (reported, not merged): {ref} recorded "
-                  f"{obs['recorded']} observed {obs['observed']}; "
-                  f"action: {obs['action']}")
+    summary["combined_root"] = "worktree"
+    summary["dependency_source"] = ("integrated main (prerequisites merged; "
+                                    "no old-prerequisite overlay)")
     for rel in ("src/nmplugin/nvmtl_air_decode.c",
                 "src/nmplugin/nvmtl_air_decode.h",
                 "tests/test_air_decode_semantic.c",
@@ -732,7 +679,7 @@ def main() -> int:
     summary["dependency_hashes"] = {
         rel: EXPECTED_DEP_SHA256[rel] for rel in EXPECTED_DEP_SHA256
     }
-    # Module/tests are copied into the combined tree for header resolution.
+    failures += verify_dependency_tamper_rejection(AUDIT, summary)
     failures += build_and_run_c(AUDIT, combined, summary)
     failures += run_existing_regressions(combined, summary)
     failures += run_replay(combined, AUDIT, summary)
@@ -750,8 +697,8 @@ def main() -> int:
     print("test_air_constants.py: OK (unit normal+sanitizer+leaks, existing "
           "type-table/block13/bitstream/semantic regressions, real 187-sample "
           "block-11 replay + truncation selftest, source/symbol/dependency "
-          "audit, privacy + repo dependency scripts; block-level only, not "
-          "full-chain AIR decode success; CPU-only offline)")
+          "audit, privacy + repo dependency scripts, tamper negative; "
+          "block-level only, not full-chain AIR decode success; CPU-only offline)")
     return 0
 
 

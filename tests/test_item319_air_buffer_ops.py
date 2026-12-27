@@ -53,6 +53,17 @@ STRICT_LOADER_SOURCE_PATHS = frozenset({
     "src/nmplugin/nvmtl_air_strict_compile.c",
     "src/nmplugin/nvmtl_air_strict_compile.h",
 })
+CONSTANTS_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_constants.c",
+    "src/nmplugin/nvmtl_air_constants.h",
+})
+CONSTANTS_FORBIDDEN_DECODER_CALLS = (
+    "nvmtl_air_decode_semantic",
+    "nvmtl_air_decode_semantic_ex",
+    "nvmtl_air_decode_to_text",
+    "nvmtl_air_decode_scan",
+    "nvmtl_air_decode_status_str",
+)
 
 # Scoped consumer contract: the gateway may reference only decoder interfaces
 # that are actually declared/defined in the public decoder header. Every token
@@ -270,6 +281,22 @@ def scan_production_sources(root: pathlib.Path,
         if rel in DECODER_SOURCE_PATHS:
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
+        if rel in CONSTANTS_SOURCE_PATHS:
+            for token in sorted(set(DECODER_INTERFACE_RE.findall(text))):
+                error = _gateway_interface_error(token, header_info)
+                if error:
+                    failures.append(f"constants module {rel} {error}")
+            for call in CONSTANTS_FORBIDDEN_DECODER_CALLS:
+                if call in text:
+                    failures.append(
+                        f"constants module {rel} must not call decoder runtime interface: {call}")
+            for token in ("NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS",
+                          "NVMTL_AIR_SEM_INST_GEP", "NVMTL_AIR_SEM_INST_STORE",
+                          "NVMTL_AIR_SEM_ARG_KIND_BUFFER"):
+                if token in text:
+                    failures.append(
+                        f"Item 319 opt-in interface must stay unused in constants module {rel}: {token}")
+            continue
         if rel in GATEWAY_SOURCE_PATHS:
             for token in sorted(set(DECODER_INTERFACE_RE.findall(text))):
                 error = _gateway_interface_error(token, header_info)
@@ -304,6 +331,8 @@ def scan_production_sources(root: pathlib.Path,
             continue
         if "nvmtl_air_decode" in text:
             failures.append(f"decoder must stay unwired; production file references it: {p.name}")
+        if "nvmtl_air_constants" in text:
+            failures.append(f"constants module must stay unwired; production file references it: {p.name}")
         if ("nvmtl_air_gateway" in text or "nullarc_air_gateway" in text or
                 "NVMTL_AIR_GATEWAY" in text):
             failures.append(f"gateway must stay scoped to the strict loader/compile; production file references it: {p.name}")

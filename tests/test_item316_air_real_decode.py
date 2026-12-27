@@ -65,6 +65,47 @@ STRICT_LOADER_SOURCE_PATHS = frozenset({
     "src/nmplugin/nvmtl_air_strict_compile.c",
     "src/nmplugin/nvmtl_air_strict_compile.h",
 })
+CONSTANTS_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_constants.c",
+    "src/nmplugin/nvmtl_air_constants.h",
+})
+
+# Item 343 independent CONSTANTS_BLOCK decoder is a read-only consumer of
+# decoder type-table/status/error declarations only; it must not call the
+# semantic decoder/scan/text runtime entries and stays unwired.
+CONSTANTS_ALLOWED_DECODER_INTERFACES = frozenset({
+    "NVMTL_AIR_DECODE_ERR_ARG",
+    "NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE",
+    "NVMTL_AIR_DECODE_ERR_MALFORMED",
+    "NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD",
+    "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC",
+    "NVMTL_AIR_DECODE_OK",
+    "NVMTL_AIR_SEM_MAX_ARRAY_ELEMENTS",
+    "NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS",
+    "NVMTL_AIR_SEM_MAX_TYPES",
+    "NVMTL_AIR_SEM_MAX_VEC_LANES",
+    "NVMTL_AIR_SEM_NO_INDEX",
+    "NVMTL_AIR_SEM_TYPE_ARRAY",
+    "NVMTL_AIR_SEM_TYPE_FLOAT",
+    "NVMTL_AIR_SEM_TYPE_FUNCTION",
+    "NVMTL_AIR_SEM_TYPE_HALF",
+    "NVMTL_AIR_SEM_TYPE_INTEGER",
+    "NVMTL_AIR_SEM_TYPE_POINTER",
+    "NVMTL_AIR_SEM_TYPE_STRUCT",
+    "NVMTL_AIR_SEM_TYPE_VECTOR",
+    "nvmtl_air_decode",
+    "nvmtl_air_decode_error_t",
+    "nvmtl_air_decode_status_t",
+    "nvmtl_air_sem_type_t",
+})
+CONSTANTS_FORBIDDEN_DECODER_CALLS = (
+    "nvmtl_air_decode_semantic(",
+    "nvmtl_air_decode_semantic_ex(",
+    "nvmtl_air_decode_to_text(",
+    "nvmtl_air_decode_scan(",
+    "nvmtl_air_decode_status_str(",
+)
 
 # The standalone gateway may use only these existing default 2C decoder
 # interfaces. Extended Item 316 opt-ins (semantic_ex / FLOAT_VECTOR types,
@@ -170,6 +211,19 @@ def scan_production_sources(root: pathlib.Path) -> list[str]:
         if rel in DECODER_SOURCE_PATHS:
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
+        if rel in CONSTANTS_SOURCE_PATHS:
+            for token in sorted(set(DECODER_INTERFACE_RE.findall(text))):
+                if token not in CONSTANTS_ALLOWED_DECODER_INTERFACES:
+                    failures.append(
+                        f"constants module {rel} references unsupported decoder interface: {token}")
+            for call in CONSTANTS_FORBIDDEN_DECODER_CALLS:
+                if call in text:
+                    failures.append(
+                        f"constants module {rel} must not call decoder runtime interface: {call}")
+            continue
+        if "nvmtl_air_constants" in text:
+            failures.append(
+                f"constants module must stay unwired; production file references it: {p.name}")
         if rel in GATEWAY_SOURCE_PATHS:
             for token in sorted(set(DECODER_INTERFACE_RE.findall(text))):
                 if token not in GATEWAY_ALLOWED_DECODER_INTERFACES:

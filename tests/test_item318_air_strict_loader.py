@@ -460,11 +460,23 @@ def audit_sources(failures: list[str]) -> None:
                       "NVMTLLibraryLoad.m", "NVMTLGL.m"):
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
+        if p.name in ("nvmtl_air_constants.c", "nvmtl_air_constants.h"):
+            for bad in ("nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+                        "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+                        "nvmtl_air_decode_semantic", "nvmtl_air_decode_semantic_ex",
+                        "nvmtl_air_decode_to_text", "nvmtl_air_decode_scan",
+                        "nvmtl_air_decode_status_str"):
+                if bad in text:
+                    failures.append(
+                        f"constants module {p.name} must not reference {bad}: {p.name}")
+            continue
         if ("nvmtl_air_gateway" in text or "nullarc_air_gateway" in text or
                 "NVMTL_AIR_GATEWAY" in text):
             failures.append(f"unexpected gateway reference in production file: {p.name}")
         if "nvmtl_air_decode" in text:
             failures.append(f"unexpected decoder reference in production file: {p.name}")
+        if "nvmtl_air_constants" in text:
+            failures.append(f"unexpected constants module reference in production file: {p.name}")
         if "nvmtl_air_loader_strict" in text or "nvmtl_air_strict_" in text:
             failures.append(f"unexpected strict loader reference in production file: {p.name}")
     if "nvmtl_air_decode" in strict_c or "nvmtl_air_decode" in strict_h:
