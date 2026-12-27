@@ -206,3 +206,45 @@ Fix and regression:
   `libnmxvt.dylib`, and `libnvencvt.dylib` copies through the standard staged trust/AuxKC path
   and running a fresh active UU session; the static bundle path did not register on the
   observed macOS 26 x86_64 host.
+
+## r3 hardware-encode picture-corruption follow-up (padding/stride)
+
+Field observation (read-only; no desktop capture or real stream saved): after the r3 reboot
+(boottime `1798335769`, active kernel `debug.nmtrust_hashes=22`), an active UU host session ran
+through `UURemoteServer` PID 1976 with the deployed r3 `libphxvcnvt`/`libnmxvt` (`59d5f11d...`).
+A 62.61 s sample (`2026-12-27T01:51:06.273Z`–`01:52:08.888Z`) recorded `debug.phx_vcn_encodes`
+1001 -> 2459 (delta 1458, ~23.3/s), `decodes=2`, `ctx_active=1`, all VCN/PM/hang/reset/UMA/zc
+fault counters 0, and no `VTEncoderXPCService` process. `UURemoteServer` CPU was 12.2–23.1%
+(avg 16.9%); the server mapped the r3 `NVMTLDriver.bundle` + `libnmxvt.dylib`, held active
+`IOAccelPhxNativeClient` contexts, and its `IOSurface` mappings (~2736 KiB each) are consistent
+with an inferred 1728x1080 NV12 input; the UU host has no visible window, and its streamer logs
+are binary, so client-visible FPS/latency and the source capture API were not directly readable.
+System unified logs showed no VCN error/reset/timeout lines. The owner reported localized green
+and grey regions in the real UU picture; that visual symptom is owner-reported, not captured here.
+
+First likely corruption stage in the deployed r3 path: the VT pixel-buffer -> VCN input-surface
+copy in `src/vcn/phx_vcn_enc_session.cpp:copyInputFrame` / `convertBgraToNv12`. For 8-bit NV12
+and BGRA the destination VCN input pitch is 256B-aligned (`1728 -> 1792`, `1920 -> 2048`), but
+the code edge-filled only to `alignedWidth` and copied bottom rows only `alignedWidth` bytes.
+Bytes `[width, inputPitch)` on every row (including the aligned bottom rows) therefore retained
+uninitialized/poisoned memory. The P010 path already filled the full `inputRowBytes`. This is
+consistent with right/bottom border prediction reading non-edge samples (zero/stale UV/Y can
+appear green/grey) while leaving capture, plane base offsets, crop units, synchronous frame
+reuse, DPB/reference indices, and parameter sets otherwise unchanged. The exact VCN hardware
+read of those padding bytes is an inference from the code/contract; the uninitialized padding
+itself is confirmed by the offline regression.
+
+Fix: fill the complete destination luma/chroma row stride with deterministic edge replication
+for NV12 and BGRA (and copy full bottom rows) in `phxvcnvt_enc_session.cpp`; P010 behavior is
+unchanged. Regression `tests/test_phx_vcn_enc_session.cpp` now uses poisoned allocations
+(`0xA5`), self-made 8-bar color patterns plus moving 96x96 blocks and localized partial-update
+frames for H.264/HEVC at 1728x1080 and 1920x1080 (NV12 video/full range, BGRA video/full range,
+4 frames/case, P frames after the initial IDR). An independent reference reads every visible and
+padding sample of the prepared VCN input surface frame-by-frame; the test fails on the pre-fix
+code at the first poisoned padding byte and passes after the fix.
+
+Evidence boundary: this regression is a CPU simulation of the exact VCN transport input surface
+(no VCN hardware encode was run while the owner's UU session was active; no synthetic probe was
+run against the live session and no real UU stream was saved). Real VCN bitstream decode
+comparison and live UU visual re-acceptance remain pending an owner-approved idle window and a
+new staged deployment; this fix is not deployed or merged here.

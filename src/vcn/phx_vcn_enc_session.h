@@ -100,8 +100,8 @@ struct EncodeMemoryPlan {
 
 bool planEncodeMemory(const EncodeConfig &cfg, EncodeMemoryPlan &plan);
 
-// Converts 32BGRA pixels into 8-bit NV12 (BT.709 video range or full range) with edge replication
-// into [width, alignedWidth) and [height, alignedHeight).
+// Converts 32BGRA pixels into 8-bit NV12 (BT.709 video range or full range), replicating right
+// edge samples through dstYStride/dstUVStride and bottom rows through alignedHeight.
 void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width, uint32_t height,
                        uint32_t alignedWidth, uint32_t alignedHeight, bool fullRange,
                        uint8_t *dstY, uint32_t dstYStride, uint8_t *dstUV, uint32_t dstUVStride);
