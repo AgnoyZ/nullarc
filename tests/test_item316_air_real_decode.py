@@ -104,6 +104,9 @@ GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
     "NVMTL_AIR_SEM_MAX_VEC_LANES",
     "NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR",
     "NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO",  # Item 326 guarded VBO VS
+    "NVMTL_AIR_SEM_TYPE_STRUCT",            # Item 327 two-field float4 aggregate
+    "NVMTL_AIR_SEM_CONST_UNDEF",            # Item 327 struct undef insertvalue operand
+    "NVMTL_AIR_SEM_INST_INSERTVALUE",       # Item 327 struct insertvalue
     "NVMTL_AIR_SEM_INST_FLAG_INBOUNDS",
     "NVMTL_AIR_SEM_VALUE_CONSTANT",
     "NVMTL_AIR_SEM_VALUE_FUNCTION",

@@ -1486,6 +1486,60 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 327: strict native Metal AIR vertex-color interpolation
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item327-air-render-capture",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir", "render"),
+            command=("make", "-j1", "test-item327-air-render-capture"),
+            description=(
+                "Item 327: strict decoder/gateway two-field struct return insertvalue "
+                "vertex-color VS + perspective-center fragment input PS, NVSC v2 interpolated "
+                "export/interpolation-slot/SPI/binding metadata, pure-C render pipeline/capture "
+                "stage-interface/vertex-buffer ABI/lifetime/bounds/order validation and real G1 "
+                "native render package preparation/CP packet-walk gate, independent CPU "
+                "barycentric reference comparing decoded VS/PS semantics across multiple "
+                "interior samples, color changes and varying w (CPU only, cannot prove GPU "
+                "pixels), unsupported-interpolation/interface/bounds/cache-isolation negatives, "
+                "zero-dependency audit, optional real Mesa CPU NIR/ACO release/debug parity; "
+                "strictly offline, no GPU submission"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="item327-air-objc-integration",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir", "render"),
+            command=("make", "-j1", "test-item327-objc-integration"),
+            description=(
+                "Item 327: macOS CPU-only production NVMTLDevice.m Objective-C interpolated "
+                "vertex-color render integration in strict NVMTL_AIR_STRICT=1 mode (library "
+                "load, VS/PS functions, render PSO, interface-mismatch PSO refusal, strict host "
+                "render texture/96-byte vertex buffer, render pass encoder/bindings/draw/"
+                "endEncoding, commit refusal/status/errors/callbacks, unsupported interpolation/"
+                "bounds/lifetime/order negatives; CPU barycentric reference only, cannot prove "
+                "GPU pixels; zero-dependency audit plus instrumented dlopen/dlsym/spawn and "
+                "loaded-image isolation proves no LLVM/air-opt/metal2vulkan/Vulkan/Turnip/legacy "
+                "translator fallback and no GPU submission); real Mesa frontend when MESA_DIR is "
+                "set, deterministic Graphics ABI v2 test double otherwise; strictly offline"
+            ),
+            uses_make=True,
+        ),
+        SuiteSpec(
+            name="item327-zero-deps-audit",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir", "render", "security"),
+            command=("make", "-j1", "audit-strict-air-zero-deps"),
+            description=(
+                "Item 327: repeatable strict AIR zero-dependency audit with self-test negatives; "
+                "rejects metal2vulkan/Vulkan/Turnip/libLLVM links, symbols, strings and strict-"
+                "path source references; reports shared driver legacy anchors honestly without "
+                "claiming bundle-wide zero-anchor compliance"
+            ),
+            uses_make=True,
+        ),
     ]
 
 

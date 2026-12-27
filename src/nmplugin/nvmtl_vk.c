@@ -161,11 +161,13 @@ static VkImageAspectFlags nvmtl_barrier_aspect(const nvk_image *img)
 #include <sys/stat.h>
 #include <pthread.h>
 static pthread_mutex_t g_gpu_clock_lock = PTHREAD_MUTEX_INITIALIZER;
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 static inline const char *nvmtl_pick_vk(const char *staged, const char *dev) {
     return access(staged, R_OK) == 0 ? staged : dev;
 }
 #define NVMTL_LOADER nvmtl_pick_vk("/Library/GPUBundles/nvmtl/libvulkan.dylib", \
                                    "/Library/GPUBundles/nvmtl/libvulkan.dylib")
+#endif
 /*
  * The Vulkan driver under this process's Metal device follows the GPU it runs on: NVK for NVIDIA (the NVAccel
  * accelerator), RADV for AMD and ANV for Intel (NMXAccel, the accelerator for the GPUs NMXGPU drives).
@@ -218,6 +220,7 @@ uint16_t nvmtl_vk_vendor(void)
     if (s) IOObjectRelease(s);
     return v;
 }
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 static const char *nvmtl_vk_icd_json(void) {
     switch (nvmtl_vk_vendor()) {
     case 0x1002: return "/Library/GPUBundles/nvmtl/radeon_icd.json";
@@ -235,6 +238,7 @@ static inline const char *nvmtl_icd_lib_path(void) {
     }
 }
 #define NVMTL_ICD_LIB nvmtl_icd_lib_path()
+#endif
 
 static void *g_lib;
 static int g_sample_loader_unwrapped;
@@ -995,6 +999,10 @@ static void nvmtl_pipe_cache_open(const VkPhysicalDeviceProperties *pp) {
 
 static int nvmtl_vk_initialize(void)
 {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    g_state = -1;
+    return -1;
+#else
     if (g_state) return g_state == 1 ? 0 : -1;
     g_state = -1;
     nvmtl_set_mesa_cache_version();
@@ -1496,6 +1504,7 @@ static int nvmtl_vk_initialize(void)
     nvlog("vk: UP in this Metal process — \"%s\" api %u.%u.%u, queue family %u", g_name,
           VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
     return 0;
+#endif
 }
 static pthread_once_t g_vk_once = PTHREAD_ONCE_INIT;
 static void nvmtl_vk_initialize_once(void) { (void)nvmtl_vk_initialize(); }
@@ -5206,6 +5215,11 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
                                uint32_t regs, uint32_t smem, uint32_t barriers, uint32_t nparams,
                                const uint32_t threads[3], const uint32_t tg[3])
 {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    (void)c; (void)sass; (void)sass_len; (void)regs; (void)smem; (void)barriers;
+    (void)nparams; (void)threads; (void)tg;
+    return -3;
+#else
     static int (*hook)(void *, const void *, uint32_t, uint32_t, uint32_t, uint32_t,
                        const uint64_t *, uint32_t, const uint32_t *, const uint32_t *);
     static int looked;
@@ -5261,6 +5275,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
                 sass_len, regs, nparams, tg[0], tg[1], tg[2], grid[0], grid[1], grid[2],
                 nparams ? (unsigned long long)params[0] : 0ull);
     return 0;
+#endif
 }
 
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tgIn[3])

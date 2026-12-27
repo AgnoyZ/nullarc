@@ -1,0 +1,1073 @@
+{
+  "schema": "nullarc-item330-air-corpus-summary/1",
+  "baseline": "b8d39de",
+  "status": "OK",
+  "scope": {
+    "system_inputs": [
+      "QuartzCore",
+      "CoreImage",
+      "SkyLight",
+      "RenderBox",
+      "MediaCoreUI"
+    ],
+    "allowed_resource_roots": [
+      "Resources",
+      "Versions/Current/Resources"
+    ],
+    "manifest_schema": "nullarc-air-corpus-manifest/1",
+    "stages": [
+      "mtlb",
+      "air_decode",
+      "nir",
+      "aco_isa"
+    ],
+    "stage_definitions": {
+      "mtlb": "metadata function entry -> validated wrapper + raw AIR bitstream extracted",
+      "air_decode": "mainline strict gateway v3 produced canonical AIR text",
+      "nir": "mainline libnullarc_air_nir ABI accepted AIR text and lowered/validated NIR",
+      "aco_isa": "mainline libnullarc_air_nir returned real ACO GFX11 Wave32 ISA ending in s_endpgm"
+    },
+    "function_type_to_stage": {
+      "0": "vertex",
+      "1": "fragment",
+      "2": "compute"
+    }
+  },
+  "limits": {
+    "max_files": 64,
+    "max_slices": 256,
+    "max_metadata_entries_per_slice": 8192,
+    "max_entries_per_framework": 48,
+    "max_entries_total": 192,
+    "max_entry_bytes": 2097152,
+    "max_section_bytes": 4194304,
+    "max_read_bytes_total": 2147483648,
+    "timeout_per_entry_sec": 10,
+    "timeout_total_sec": 300,
+    "memory_limit_mb": 1024,
+    "chunk_bytes": 1048576
+  },
+  "dependency_evidence": {
+    "metal2vulkan": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "vulkan_turnip_radv_runtime": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "libllvm": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "legacy_backend_fallback": {
+      "paths_executed": 0,
+      "required": 0,
+      "ok": true
+    },
+    "strict_entry": "nvmtl_air_strict_compile_expected",
+    "strict_gateway_abi_version": 3,
+    "strict_decoder_contract_version": 1,
+    "all_audited_artifacts_system_only": true,
+    "forbidden_dependency_matches_total": 0,
+    "forbidden_undefined_matches_total": 0,
+    "artifacts": {
+      "gateway": {
+        "present": true,
+        "dependencies_system_only": true,
+        "dependency_basenames": [
+          "libSystem.B.dylib"
+        ],
+        "forbidden_dependency_matches": 0,
+        "forbidden_undefined_matches": 0,
+        "exported_symbol_count": 11,
+        "exports_exact": true,
+        "audit_ok": true
+      },
+      "probe": {
+        "present": true,
+        "dependencies_system_only": true,
+        "dependency_basenames": [
+          "libSystem.B.dylib"
+        ],
+        "forbidden_dependency_matches": 0,
+        "forbidden_undefined_matches": 0,
+        "exported_symbol_count": 45,
+        "exports_exact": null,
+        "audit_ok": true
+      },
+      "nir_aco": {
+        "present": true,
+        "dependencies_system_only": true,
+        "dependency_basenames": [
+          "libSystem.B.dylib",
+          "libc++.1.dylib",
+          "libz.1.dylib"
+        ],
+        "forbidden_dependency_matches": 0,
+        "forbidden_undefined_matches": 0,
+        "exported_symbol_count": 6,
+        "exports_exact": true,
+        "audit_ok": true
+      }
+    },
+    "probe_runtime_forbidden_calls": 0,
+    "probe_runtime_dlopen_bad": 0,
+    "probe_dlopen_allowlist": [
+      "libnullarc_air_nir.dylib (exact resolved path) and mainline gateway linked into probe"
+    ],
+    "gateway_status": "available",
+    "nir_aco_status": "available",
+    "nir_aco_reason": "ok"
+  },
+  "inventory": {
+    "containers": {
+      "listed": 19,
+      "present": 19,
+      "unique": 19,
+      "duplicate_excluded": 0,
+      "missing": 0,
+      "parse_failures": {}
+    },
+    "slices": {
+      "total": 101,
+      "unique": 101,
+      "duplicate_excluded": 0,
+      "mtlb_bitcode": 15,
+      "compiled_macho": 86,
+      "unknown": 0
+    },
+    "bitcode_modules": {
+      "occurrences": 5868,
+      "unique": 2458,
+      "duplicate_references": 3410,
+      "unique_bytes": 17568820,
+      "by_origin": {
+        "mtlb_slice": {
+          "occurrences": 3552,
+          "unique": 2452,
+          "duplicate_references": 1100
+        },
+        "embedded_metallib": {
+          "occurrences": 2316,
+          "unique": 6,
+          "duplicate_references": 2310
+        }
+      }
+    },
+    "bitcode_entries": {
+      "occurrences": 5868,
+      "unique": 3523,
+      "duplicate_excluded": 2345,
+      "valid_wrapper": 3523,
+      "invalid_wrapper": 0,
+      "mapped_type": 649,
+      "unmapped_type": 2874,
+      "oversize": 0,
+      "by_type": {
+        "0": 73,
+        "1": 186,
+        "2": 390,
+        "4": 1806,
+        "5": 1068
+      },
+      "by_origin": {
+        "mtlb_slice": {
+          "occurrences": 3552,
+          "unique": 3517,
+          "duplicate_excluded": 35
+        },
+        "embedded_metallib": {
+          "occurrences": 2316,
+          "unique": 6,
+          "duplicate_excluded": 2310
+        }
+      }
+    },
+    "embedded_mtlb_containers": {
+      "occurrences": 5074,
+      "unique": 5010,
+      "duplicate_excluded": 64,
+      "metadata_only_unique": 4900,
+      "metadata_only_entries_occurrences": 10058,
+      "bitcode_bearing_unique": 110,
+      "parse_failures": {}
+    },
+    "helper_symbols": {
+      "unique": 2,
+      "occurrences": 52,
+      "definition": "distinct _agc.* helper symbols from compiled Mach-O __visible LC_SYMTAB string tables (content-deduped tokens)"
+    },
+    "visible_symbols": {
+      "unique": 915,
+      "occurrences": 12820
+    },
+    "non_enumerable": {
+      "compiled_macho_slices": 86,
+      "embedded_metadata_only_mtlb_containers_unique": 4900,
+      "embedded_metadata_only_entries_occurrences": 10058,
+      "metadata_entries_without_bitcode": 0,
+      "unknown_slices": 0,
+      "visible_sections_unparsed": 0,
+      "section_size_limit_skipped": 0,
+      "read_budget_exhausted": 0
+    }
+  },
+  "stages": {
+    "mtlb": {
+      "status": "measured",
+      "denominator": 3523,
+      "attempted": 3523,
+      "success": 3523,
+      "failure": 0,
+      "unattempted": 0,
+      "success_rate": 1.0,
+      "failure_reasons": {},
+      "unattempted_reasons": {}
+    },
+    "air_decode": {
+      "status": "measured",
+      "denominator": 3523,
+      "attempted": 187,
+      "success": 0,
+      "failure": 187,
+      "unattempted": 3336,
+      "success_rate": 0.0,
+      "failure_reasons": {
+        "decode_unsupported_block:block=13": 187
+      },
+      "unattempted_reasons": {
+        "unsupported_function_type": 2874,
+        "not_sampled": 456,
+        "entry_name_over_limit": 6
+      }
+    },
+    "nir": {
+      "status": "not_attempted",
+      "denominator": 3523,
+      "attempted": 0,
+      "success": 0,
+      "failure": 0,
+      "unattempted": 3523,
+      "success_rate": null,
+      "failure_reasons": {},
+      "unattempted_reasons": {
+        "unsupported_function_type": 2874,
+        "not_sampled": 456,
+        "air_decode_failure": 187,
+        "entry_name_over_limit": 6
+      }
+    },
+    "aco_isa": {
+      "status": "not_attempted",
+      "denominator": 3523,
+      "attempted": 0,
+      "success": 0,
+      "failure": 0,
+      "unattempted": 3523,
+      "success_rate": null,
+      "failure_reasons": {},
+      "unattempted_reasons": {
+        "unsupported_function_type": 2874,
+        "not_sampled": 456,
+        "air_decode_failure": 187,
+        "entry_name_over_limit": 6
+      }
+    }
+  },
+  "per_framework": {
+    "QuartzCore": {
+      "status": "ok",
+      "inputs": {
+        "listed": 1,
+        "present": 1,
+        "duplicate_excluded": 0,
+        "missing": 0
+      },
+      "inventory": {
+        "containers_unique": 1,
+        "slices_total": 19,
+        "slices_unique": 19,
+        "slices_duplicate_excluded": 0,
+        "slices_mtlb": 1,
+        "slices_compiled_macho": 18,
+        "slices_unknown": 0,
+        "modules_occurrences": 180,
+        "modules_unique": 180,
+        "modules_duplicate_occurrences": 0,
+        "modules_unique_bytes": 1344228,
+        "modules_occurrences_top": 180,
+        "modules_occurrences_embedded": 0,
+        "modules_unique_top": 180,
+        "modules_unique_embedded": 0,
+        "modules_duplicate_occurrences_top": 0,
+        "modules_duplicate_occurrences_embedded": 0,
+        "entries_occurrences": 180,
+        "entries_unique": 180,
+        "entries_duplicate_excluded": 0,
+        "entries_occurrences_top": 180,
+        "entries_occurrences_embedded": 0,
+        "entries_unique_top": 180,
+        "entries_unique_embedded": 0,
+        "entries_duplicate_excluded_top": 0,
+        "entries_duplicate_excluded_embedded": 0,
+        "entries_valid_wrapper": 180,
+        "entries_invalid_wrapper": 0,
+        "entries_mapped_type": 180,
+        "entries_unmapped_type": 0,
+        "entries_oversize": 0,
+        "metadata_entries_without_bitcode": 0,
+        "compiled_macho_slices": 18,
+        "embedded_mtlb_occurrences": 4628,
+        "embedded_mtlb_unique": 4611,
+        "embedded_mtlb_duplicate_excluded": 17,
+        "embedded_metadata_only_mtlb_unique": 4611,
+        "embedded_metadata_only_entries_occurrences": 9400,
+        "embedded_bitcode_mtlb_unique": 0,
+        "helper_symbols_unique": 0,
+        "helper_symbols_occurrences": 0,
+        "visible_symbols_unique": 0,
+        "visible_symbols_occurrences": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0,
+        "container_parse_failures": {},
+        "embedded_parse_failures": {},
+        "entry_types": {
+          "0": 37,
+          "1": 119,
+          "2": 24
+        }
+      },
+      "non_enumerable": {
+        "compiled_macho_slices": 18,
+        "embedded_metadata_only_mtlb_containers_unique": 4611,
+        "embedded_metadata_only_entries_occurrences": 9400,
+        "metadata_entries_without_bitcode": 0,
+        "unknown_slices": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0
+      },
+      "stages": {
+        "mtlb": {
+          "status": "measured",
+          "denominator": 180,
+          "attempted": 180,
+          "success": 180,
+          "failure": 0,
+          "unattempted": 0,
+          "success_rate": 1.0,
+          "failure_reasons": {},
+          "unattempted_reasons": {}
+        },
+        "air_decode": {
+          "status": "measured",
+          "denominator": 180,
+          "attempted": 48,
+          "success": 0,
+          "failure": 48,
+          "unattempted": 132,
+          "success_rate": 0.0,
+          "failure_reasons": {
+            "decode_unsupported_block:block=13": 48
+          },
+          "unattempted_reasons": {
+            "not_sampled": 132
+          }
+        },
+        "nir": {
+          "status": "not_attempted",
+          "denominator": 180,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 180,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "not_sampled": 132,
+            "air_decode_failure": 48
+          }
+        },
+        "aco_isa": {
+          "status": "not_attempted",
+          "denominator": 180,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 180,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "not_sampled": 132,
+            "air_decode_failure": 48
+          }
+        }
+      }
+    },
+    "CoreImage": {
+      "status": "ok",
+      "inputs": {
+        "listed": 14,
+        "present": 14,
+        "duplicate_excluded": 0,
+        "missing": 0
+      },
+      "inventory": {
+        "containers_unique": 14,
+        "slices_total": 61,
+        "slices_unique": 61,
+        "slices_duplicate_excluded": 0,
+        "slices_mtlb": 11,
+        "slices_compiled_macho": 50,
+        "slices_unknown": 0,
+        "modules_occurrences": 5563,
+        "modules_unique": 2153,
+        "modules_duplicate_occurrences": 3410,
+        "modules_unique_bytes": 14562264,
+        "modules_occurrences_top": 3247,
+        "modules_occurrences_embedded": 2316,
+        "modules_unique_top": 2147,
+        "modules_unique_embedded": 6,
+        "modules_duplicate_occurrences_top": 1100,
+        "modules_duplicate_occurrences_embedded": 2310,
+        "entries_occurrences": 5563,
+        "entries_unique": 3218,
+        "entries_duplicate_excluded": 2345,
+        "entries_occurrences_top": 3247,
+        "entries_occurrences_embedded": 2316,
+        "entries_unique_top": 3212,
+        "entries_unique_embedded": 6,
+        "entries_duplicate_excluded_top": 35,
+        "entries_duplicate_excluded_embedded": 2310,
+        "entries_valid_wrapper": 3218,
+        "entries_invalid_wrapper": 0,
+        "entries_mapped_type": 366,
+        "entries_unmapped_type": 2852,
+        "entries_oversize": 0,
+        "metadata_entries_without_bitcode": 0,
+        "compiled_macho_slices": 50,
+        "embedded_mtlb_occurrences": 140,
+        "embedded_mtlb_unique": 110,
+        "embedded_mtlb_duplicate_excluded": 30,
+        "embedded_metadata_only_mtlb_unique": 0,
+        "embedded_metadata_only_entries_occurrences": 0,
+        "embedded_bitcode_mtlb_unique": 110,
+        "helper_symbols_unique": 2,
+        "helper_symbols_occurrences": 22,
+        "visible_symbols_unique": 912,
+        "visible_symbols_occurrences": 12760,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0,
+        "container_parse_failures": {},
+        "embedded_parse_failures": {},
+        "entry_types": {
+          "2": 366,
+          "4": 1784,
+          "5": 1068
+        }
+      },
+      "non_enumerable": {
+        "compiled_macho_slices": 50,
+        "embedded_metadata_only_mtlb_containers_unique": 0,
+        "embedded_metadata_only_entries_occurrences": 0,
+        "metadata_entries_without_bitcode": 0,
+        "unknown_slices": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0
+      },
+      "stages": {
+        "mtlb": {
+          "status": "measured",
+          "denominator": 3218,
+          "attempted": 3218,
+          "success": 3218,
+          "failure": 0,
+          "unattempted": 0,
+          "success_rate": 1.0,
+          "failure_reasons": {},
+          "unattempted_reasons": {}
+        },
+        "air_decode": {
+          "status": "measured",
+          "denominator": 3218,
+          "attempted": 48,
+          "success": 0,
+          "failure": 48,
+          "unattempted": 3170,
+          "success_rate": 0.0,
+          "failure_reasons": {
+            "decode_unsupported_block:block=13": 48
+          },
+          "unattempted_reasons": {
+            "unsupported_function_type": 2852,
+            "not_sampled": 312,
+            "entry_name_over_limit": 6
+          }
+        },
+        "nir": {
+          "status": "not_attempted",
+          "denominator": 3218,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 3218,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "unsupported_function_type": 2852,
+            "not_sampled": 312,
+            "air_decode_failure": 48,
+            "entry_name_over_limit": 6
+          }
+        },
+        "aco_isa": {
+          "status": "not_attempted",
+          "denominator": 3218,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 3218,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "unsupported_function_type": 2852,
+            "not_sampled": 312,
+            "air_decode_failure": 48,
+            "entry_name_over_limit": 6
+          }
+        }
+      }
+    },
+    "SkyLight": {
+      "status": "ok",
+      "inputs": {
+        "listed": 1,
+        "present": 1,
+        "duplicate_excluded": 0,
+        "missing": 0
+      },
+      "inventory": {
+        "containers_unique": 1,
+        "slices_total": 1,
+        "slices_unique": 1,
+        "slices_duplicate_excluded": 0,
+        "slices_mtlb": 1,
+        "slices_compiled_macho": 0,
+        "slices_unknown": 0,
+        "modules_occurrences": 31,
+        "modules_unique": 31,
+        "modules_duplicate_occurrences": 0,
+        "modules_unique_bytes": 503700,
+        "modules_occurrences_top": 31,
+        "modules_occurrences_embedded": 0,
+        "modules_unique_top": 31,
+        "modules_unique_embedded": 0,
+        "modules_duplicate_occurrences_top": 0,
+        "modules_duplicate_occurrences_embedded": 0,
+        "entries_occurrences": 31,
+        "entries_unique": 31,
+        "entries_duplicate_excluded": 0,
+        "entries_occurrences_top": 31,
+        "entries_occurrences_embedded": 0,
+        "entries_unique_top": 31,
+        "entries_unique_embedded": 0,
+        "entries_duplicate_excluded_top": 0,
+        "entries_duplicate_excluded_embedded": 0,
+        "entries_valid_wrapper": 31,
+        "entries_invalid_wrapper": 0,
+        "entries_mapped_type": 31,
+        "entries_unmapped_type": 0,
+        "entries_oversize": 0,
+        "metadata_entries_without_bitcode": 0,
+        "compiled_macho_slices": 0,
+        "embedded_mtlb_occurrences": 0,
+        "embedded_mtlb_unique": 0,
+        "embedded_mtlb_duplicate_excluded": 0,
+        "embedded_metadata_only_mtlb_unique": 0,
+        "embedded_metadata_only_entries_occurrences": 0,
+        "embedded_bitcode_mtlb_unique": 0,
+        "helper_symbols_unique": 0,
+        "helper_symbols_occurrences": 0,
+        "visible_symbols_unique": 0,
+        "visible_symbols_occurrences": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0,
+        "container_parse_failures": {},
+        "embedded_parse_failures": {},
+        "entry_types": {
+          "0": 7,
+          "1": 24
+        }
+      },
+      "non_enumerable": {
+        "compiled_macho_slices": 0,
+        "embedded_metadata_only_mtlb_containers_unique": 0,
+        "embedded_metadata_only_entries_occurrences": 0,
+        "metadata_entries_without_bitcode": 0,
+        "unknown_slices": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0
+      },
+      "stages": {
+        "mtlb": {
+          "status": "measured",
+          "denominator": 31,
+          "attempted": 31,
+          "success": 31,
+          "failure": 0,
+          "unattempted": 0,
+          "success_rate": 1.0,
+          "failure_reasons": {},
+          "unattempted_reasons": {}
+        },
+        "air_decode": {
+          "status": "measured",
+          "denominator": 31,
+          "attempted": 31,
+          "success": 0,
+          "failure": 31,
+          "unattempted": 0,
+          "success_rate": 0.0,
+          "failure_reasons": {
+            "decode_unsupported_block:block=13": 31
+          },
+          "unattempted_reasons": {}
+        },
+        "nir": {
+          "status": "not_attempted",
+          "denominator": 31,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 31,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "air_decode_failure": 31
+          }
+        },
+        "aco_isa": {
+          "status": "not_attempted",
+          "denominator": 31,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 31,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "air_decode_failure": 31
+          }
+        }
+      }
+    },
+    "RenderBox": {
+      "status": "ok",
+      "inputs": {
+        "listed": 2,
+        "present": 2,
+        "duplicate_excluded": 0,
+        "missing": 0
+      },
+      "inventory": {
+        "containers_unique": 2,
+        "slices_total": 19,
+        "slices_unique": 19,
+        "slices_duplicate_excluded": 0,
+        "slices_mtlb": 1,
+        "slices_compiled_macho": 18,
+        "slices_unknown": 0,
+        "modules_occurrences": 82,
+        "modules_unique": 82,
+        "modules_duplicate_occurrences": 0,
+        "modules_unique_bytes": 1101064,
+        "modules_occurrences_top": 82,
+        "modules_occurrences_embedded": 0,
+        "modules_unique_top": 82,
+        "modules_unique_embedded": 0,
+        "modules_duplicate_occurrences_top": 0,
+        "modules_duplicate_occurrences_embedded": 0,
+        "entries_occurrences": 82,
+        "entries_unique": 82,
+        "entries_duplicate_excluded": 0,
+        "entries_occurrences_top": 82,
+        "entries_occurrences_embedded": 0,
+        "entries_unique_top": 82,
+        "entries_unique_embedded": 0,
+        "entries_duplicate_excluded_top": 0,
+        "entries_duplicate_excluded_embedded": 0,
+        "entries_valid_wrapper": 82,
+        "entries_invalid_wrapper": 0,
+        "entries_mapped_type": 60,
+        "entries_unmapped_type": 22,
+        "entries_oversize": 0,
+        "metadata_entries_without_bitcode": 0,
+        "compiled_macho_slices": 18,
+        "embedded_mtlb_occurrences": 306,
+        "embedded_mtlb_unique": 289,
+        "embedded_mtlb_duplicate_excluded": 17,
+        "embedded_metadata_only_mtlb_unique": 289,
+        "embedded_metadata_only_entries_occurrences": 658,
+        "embedded_bitcode_mtlb_unique": 0,
+        "helper_symbols_unique": 0,
+        "helper_symbols_occurrences": 30,
+        "visible_symbols_unique": 3,
+        "visible_symbols_occurrences": 60,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0,
+        "container_parse_failures": {},
+        "embedded_parse_failures": {},
+        "entry_types": {
+          "0": 24,
+          "1": 36,
+          "4": 22
+        }
+      },
+      "non_enumerable": {
+        "compiled_macho_slices": 18,
+        "embedded_metadata_only_mtlb_containers_unique": 289,
+        "embedded_metadata_only_entries_occurrences": 658,
+        "metadata_entries_without_bitcode": 0,
+        "unknown_slices": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0
+      },
+      "stages": {
+        "mtlb": {
+          "status": "measured",
+          "denominator": 82,
+          "attempted": 82,
+          "success": 82,
+          "failure": 0,
+          "unattempted": 0,
+          "success_rate": 1.0,
+          "failure_reasons": {},
+          "unattempted_reasons": {}
+        },
+        "air_decode": {
+          "status": "measured",
+          "denominator": 82,
+          "attempted": 48,
+          "success": 0,
+          "failure": 48,
+          "unattempted": 34,
+          "success_rate": 0.0,
+          "failure_reasons": {
+            "decode_unsupported_block:block=13": 48
+          },
+          "unattempted_reasons": {
+            "unsupported_function_type": 22,
+            "not_sampled": 12
+          }
+        },
+        "nir": {
+          "status": "not_attempted",
+          "denominator": 82,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 82,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "air_decode_failure": 48,
+            "unsupported_function_type": 22,
+            "not_sampled": 12
+          }
+        },
+        "aco_isa": {
+          "status": "not_attempted",
+          "denominator": 82,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 82,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "air_decode_failure": 48,
+            "unsupported_function_type": 22,
+            "not_sampled": 12
+          }
+        }
+      }
+    },
+    "MediaCoreUI": {
+      "status": "ok",
+      "inputs": {
+        "listed": 1,
+        "present": 1,
+        "duplicate_excluded": 0,
+        "missing": 0
+      },
+      "inventory": {
+        "containers_unique": 1,
+        "slices_total": 1,
+        "slices_unique": 1,
+        "slices_duplicate_excluded": 0,
+        "slices_mtlb": 1,
+        "slices_compiled_macho": 0,
+        "slices_unknown": 0,
+        "modules_occurrences": 12,
+        "modules_unique": 12,
+        "modules_duplicate_occurrences": 0,
+        "modules_unique_bytes": 57564,
+        "modules_occurrences_top": 12,
+        "modules_occurrences_embedded": 0,
+        "modules_unique_top": 12,
+        "modules_unique_embedded": 0,
+        "modules_duplicate_occurrences_top": 0,
+        "modules_duplicate_occurrences_embedded": 0,
+        "entries_occurrences": 12,
+        "entries_unique": 12,
+        "entries_duplicate_excluded": 0,
+        "entries_occurrences_top": 12,
+        "entries_occurrences_embedded": 0,
+        "entries_unique_top": 12,
+        "entries_unique_embedded": 0,
+        "entries_duplicate_excluded_top": 0,
+        "entries_duplicate_excluded_embedded": 0,
+        "entries_valid_wrapper": 12,
+        "entries_invalid_wrapper": 0,
+        "entries_mapped_type": 12,
+        "entries_unmapped_type": 0,
+        "entries_oversize": 0,
+        "metadata_entries_without_bitcode": 0,
+        "compiled_macho_slices": 0,
+        "embedded_mtlb_occurrences": 0,
+        "embedded_mtlb_unique": 0,
+        "embedded_mtlb_duplicate_excluded": 0,
+        "embedded_metadata_only_mtlb_unique": 0,
+        "embedded_metadata_only_entries_occurrences": 0,
+        "embedded_bitcode_mtlb_unique": 0,
+        "helper_symbols_unique": 0,
+        "helper_symbols_occurrences": 0,
+        "visible_symbols_unique": 0,
+        "visible_symbols_occurrences": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0,
+        "container_parse_failures": {},
+        "embedded_parse_failures": {},
+        "entry_types": {
+          "0": 5,
+          "1": 7
+        }
+      },
+      "non_enumerable": {
+        "compiled_macho_slices": 0,
+        "embedded_metadata_only_mtlb_containers_unique": 0,
+        "embedded_metadata_only_entries_occurrences": 0,
+        "metadata_entries_without_bitcode": 0,
+        "unknown_slices": 0,
+        "visible_sections_unparsed": 0,
+        "section_size_limit_skipped": 0,
+        "read_budget_exhausted": 0
+      },
+      "stages": {
+        "mtlb": {
+          "status": "measured",
+          "denominator": 12,
+          "attempted": 12,
+          "success": 12,
+          "failure": 0,
+          "unattempted": 0,
+          "success_rate": 1.0,
+          "failure_reasons": {},
+          "unattempted_reasons": {}
+        },
+        "air_decode": {
+          "status": "measured",
+          "denominator": 12,
+          "attempted": 12,
+          "success": 0,
+          "failure": 12,
+          "unattempted": 0,
+          "success_rate": 0.0,
+          "failure_reasons": {
+            "decode_unsupported_block:block=13": 12
+          },
+          "unattempted_reasons": {}
+        },
+        "nir": {
+          "status": "not_attempted",
+          "denominator": 12,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 12,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "air_decode_failure": 12
+          }
+        },
+        "aco_isa": {
+          "status": "not_attempted",
+          "denominator": 12,
+          "attempted": 0,
+          "success": 0,
+          "failure": 0,
+          "unattempted": 12,
+          "success_rate": null,
+          "failure_reasons": {},
+          "unattempted_reasons": {
+            "air_decode_failure": 12
+          }
+        }
+      }
+    }
+  },
+  "blockers": [
+    {
+      "stage": "air_decode",
+      "kind": "failure",
+      "reason": "decode_unsupported_block:block=13",
+      "count": 187,
+      "share_of_stage_attempted": 1.0
+    }
+  ],
+  "unattempted_blockers": [
+    {
+      "stage": "aco_isa",
+      "kind": "unattempted",
+      "reason": "unsupported_function_type",
+      "count": 2874,
+      "share_of_stage_denominator": 0.815782
+    },
+    {
+      "stage": "air_decode",
+      "kind": "unattempted",
+      "reason": "unsupported_function_type",
+      "count": 2874,
+      "share_of_stage_denominator": 0.815782
+    },
+    {
+      "stage": "nir",
+      "kind": "unattempted",
+      "reason": "unsupported_function_type",
+      "count": 2874,
+      "share_of_stage_denominator": 0.815782
+    },
+    {
+      "stage": "aco_isa",
+      "kind": "unattempted",
+      "reason": "not_sampled",
+      "count": 456,
+      "share_of_stage_denominator": 0.129435
+    },
+    {
+      "stage": "air_decode",
+      "kind": "unattempted",
+      "reason": "not_sampled",
+      "count": 456,
+      "share_of_stage_denominator": 0.129435
+    },
+    {
+      "stage": "nir",
+      "kind": "unattempted",
+      "reason": "not_sampled",
+      "count": 456,
+      "share_of_stage_denominator": 0.129435
+    },
+    {
+      "stage": "aco_isa",
+      "kind": "unattempted",
+      "reason": "air_decode_failure",
+      "count": 187,
+      "share_of_stage_denominator": 0.05308
+    },
+    {
+      "stage": "nir",
+      "kind": "unattempted",
+      "reason": "air_decode_failure",
+      "count": 187,
+      "share_of_stage_denominator": 0.05308
+    },
+    {
+      "stage": "aco_isa",
+      "kind": "unattempted",
+      "reason": "entry_name_over_limit",
+      "count": 6,
+      "share_of_stage_denominator": 0.001703
+    },
+    {
+      "stage": "air_decode",
+      "kind": "unattempted",
+      "reason": "entry_name_over_limit",
+      "count": 6,
+      "share_of_stage_denominator": 0.001703
+    },
+    {
+      "stage": "nir",
+      "kind": "unattempted",
+      "reason": "entry_name_over_limit",
+      "count": 6,
+      "share_of_stage_denominator": 0.001703
+    }
+  ],
+  "recommendations": [
+    {
+      "blocker": "decode_unsupported_block:block=13",
+      "count": 187,
+      "recommendation": "Extend the strict AIR semantic decoder allowlist/record coverage for bitcode block id 13 before modules reach NIR; currently the strict entry refuses at AIR decode, so NIR/ACO coverage is gated by this first blocker."
+    },
+    {
+      "blocker": "unsupported_function_type",
+      "count": 2874,
+      "recommendation": "Verify the Metal semantics/ABI of MTLB function TYPE values outside {0,1,2} (observed unmapped types stay unattempted, not failed or mislabeled)."
+    },
+    {
+      "blocker": "nir_not_attempted",
+      "count": 3523,
+      "recommendation": "NIR/ACO were available but not attempted because AIR decode produced zero decoded entries; keep these stages reported as not_attempted (no fabricated 0% rate)."
+    },
+    {
+      "blocker": "aco_not_attempted",
+      "count": 3523,
+      "recommendation": "Real ACO ISA was available but not attempted until an entry passes AIR decode and NIR; no synthetic or fixture result is substituted for corpus coverage."
+    },
+    {
+      "blocker": "compiled_slices_and_helper_symbols",
+      "count": 86,
+      "recommendation": "Keep compiled Mach-O slices, embedded metadata-only MTLBs and __visible helper symbols in their own inventory categories; they are not enumerable AIR bitcode entries."
+    }
+  ],
+  "runtime": {
+    "probe_entries_attempted": 187,
+    "probe_timeouts": 0,
+    "probe_abnormal_exits": 0,
+    "cache_isolated": true,
+    "security_violations": [],
+    "forbidden_calls_total": 0,
+    "dlopen_bad_total": 0
+  },
+  "privacy": {
+    "sanitized": true,
+    "system_binaries_committed": 0,
+    "bitcode_or_ir_committed": 0,
+    "entry_names_in_report": 0,
+    "local_paths_in_report": 0,
+    "source_paths_in_report": 0,
+    "raw_diagnostics_in_report": 0
+  },
+  "limitations": [
+    "Only the explicit manifest's system framework Resources files are sampled; no other system, user, /Volumes or root path is scanned.",
+    "Stage sample size is bounded per framework and globally; unattempted entries are reported explicitly and are never counted as 0% success.",
+    "AIR decode uses the mainline strict hand-authored-subset gateway; genuine Apple AIR bitcode may be refused before NIR/ACO.",
+    "NIR/ACO stage attribution is measured only for entries that pass strict AIR decode; if Mesa static libraries are unavailable these stages are marked UNAVAILABLE.",
+    "Compiled Mach-O slices and embedded metadata-only MTLBs are inventory categories and are not enumerable AIR bitcode entries; helper symbols come only from bounded __visible LC_SYMTAB parsing.",
+    "Offline CPU-only measurement: no GPU submission, hardware acceptance, deployment or merge is claimed."
+  ]
+}

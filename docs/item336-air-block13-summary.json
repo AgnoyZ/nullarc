@@ -1,0 +1,417 @@
+{
+  "schema": "nullarc-item336-air-block13/1",
+  "baseline": {
+    "main_commit": "550c62a",
+    "prerequisite_pr": 290,
+    "prerequisite_commit": "97ffc64f",
+    "prerequisite_tool": "tools/item330_air_corpus",
+    "manifest_files": 19,
+    "manifest_files_per_framework": {
+      "QuartzCore": 1,
+      "CoreImage": 14,
+      "SkyLight": 1,
+      "RenderBox": 2,
+      "MediaCoreUI": 1
+    }
+  },
+  "sample": {
+    "containers_unique": 19,
+    "slices_unique": 101,
+    "bitcode_modules_unique": 2458,
+    "bitcode_entries_unique": 3523,
+    "sampled_entries": 187,
+    "sampled_unique_raw_air_sha256": 187,
+    "sampled_per_framework": {
+      "QuartzCore": 48,
+      "CoreImage": 48,
+      "SkyLight": 31,
+      "RenderBox": 48,
+      "MediaCoreUI": 12
+    },
+    "sampling_parameters": {
+      "max_entries_per_framework": 48,
+      "max_entries_total": 192,
+      "max_entry_bytes": 2097152,
+      "max_section_bytes": 4194304,
+      "max_read_bytes_total": 2147483648,
+      "timeout_per_entry_sec": 10,
+      "timeout_total_sec": 300,
+      "memory_limit_mb": 1024
+    },
+    "dedupe_keys": [
+      "resolved input path",
+      "(dev,inode)",
+      "content sha256",
+      "slice content sha256",
+      "bitcode module content sha256",
+      "(raw AIR sha256, entry name, function type) entry key"
+    ]
+  },
+  "stage_comparison": {
+    "before": {
+      "air_decode": {
+        "status": "measured",
+        "denominator": 3523,
+        "attempted": 187,
+        "success": 0,
+        "failure": 187,
+        "unattempted": 3336,
+        "success_rate": 0.0,
+        "failure_reasons": {
+          "decode_unsupported_block:block=13": 187
+        },
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "entry_name_over_limit": 6
+        }
+      },
+      "nir": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "failure_reasons": {},
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "aco_isa": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "failure_reasons": {},
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "bytes_read_from_inputs": 932936256
+    },
+    "after": {
+      "air_decode": {
+        "status": "measured",
+        "denominator": 3523,
+        "attempted": 187,
+        "success": 0,
+        "failure": 187,
+        "unattempted": 3336,
+        "success_rate": 0.0,
+        "failure_reasons": {
+          "decode_semantic_limit:block=17:record=1": 181,
+          "decode_unsupported_semantic:block=17:record=18": 3,
+          "decode_unsupported_semantic:block=17:record=8": 3
+        },
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "entry_name_over_limit": 6
+        }
+      },
+      "nir": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "failure_reasons": {},
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "aco_isa": {
+        "status": "not_attempted",
+        "denominator": 3523,
+        "attempted": 0,
+        "success": 0,
+        "failure": 0,
+        "unattempted": 3523,
+        "success_rate": null,
+        "failure_reasons": {},
+        "unattempted_reasons": {
+          "unsupported_function_type": 2874,
+          "not_sampled": 456,
+          "air_decode_failure": 187,
+          "entry_name_over_limit": 6
+        }
+      },
+      "bytes_read_from_inputs": 932936256
+    },
+    "note": "Crossing block 13 is not counted as AIR decode success; no entry reached NIR or real ACO ISA in either run."
+  },
+  "container_structure": {
+    "entries_analyzed": 187,
+    "top_level_block_id_sequence": {
+      "13,8,25,23": 187
+    },
+    "identification_block_13": {
+      "llvm_block_id": 13,
+      "parent": "top_level",
+      "position_index": 0,
+      "count_per_entry": {
+        "1": 187
+      },
+      "abbrev_width": 5,
+      "words": 3,
+      "local_abbrevs_defined": 2,
+      "wire_body_identical_entries": 187,
+      "record_sequence": [
+        1,
+        2
+      ],
+      "string_record": {
+        "code": 1,
+        "encoding": "array of char6",
+        "length_values": {
+          "0": 187
+        }
+      },
+      "epoch_record": {
+        "code": 2,
+        "operand_values": {
+          "0": 187
+        }
+      }
+    },
+    "strtab_block_23": {
+      "parent": "top_level",
+      "entries_present": 187,
+      "record_shape": "[1:blob]",
+      "exact_block_end": 187
+    },
+    "symtab_block_25": {
+      "llvm_block_id": 25,
+      "parent": "top_level",
+      "entries_present": 187,
+      "record_shape": "[1:blob]",
+      "records_per_entry": 1,
+      "blob_nonempty": 187,
+      "exact_block_end": 187,
+      "blob_bytes_min": 112,
+      "blob_bytes_max": 9376
+    },
+    "sync_scope_names_block_26": {
+      "llvm_block_id": 26,
+      "parent": "module_block_8",
+      "entries_present": 187,
+      "block_count_per_entry": 1,
+      "record_count_per_entry": {
+        "2": 187
+      },
+      "record_shapes": [
+        {
+          "code": 1,
+          "length": 12
+        },
+        {
+          "code": 1,
+          "length": 0
+        }
+      ],
+      "payload": "scalar ASCII chars"
+    },
+    "module_child_block_ids_present_entry_counts": {
+      "0": 187,
+      "9": 187,
+      "10": 187,
+      "11": 187,
+      "12": 187,
+      "14": 187,
+      "15": 187,
+      "17": 187,
+      "21": 187,
+      "22": 187,
+      "26": 187
+    },
+    "container_blocks_now_handled": [
+      13,
+      25,
+      26
+    ],
+    "residual_unsupported_module_container_block_ids": {
+      "9": 187,
+      "10": 187,
+      "14": 187,
+      "21": 187,
+      "22": 187
+    }
+  },
+  "next_semantic_gap": {
+    "observed_air_decode_failures": {
+      "decode_semantic_limit:block=17:record=1": 181,
+      "decode_unsupported_semantic:block=17:record=18": 3,
+      "decode_unsupported_semantic:block=17:record=8": 3
+    },
+    "primary": "TYPE_BLOCK (17) NUM_ENTRY record 1 exceeds NVMTL_AIR_SEM_MAX_TYPES=16",
+    "num_entry_values": {
+      "min": 10,
+      "max": 286,
+      "entries": 187
+    },
+    "type_record_codes_present": {
+      "2": 187,
+      "3": 181,
+      "5": 114,
+      "6": 298,
+      "7": 782,
+      "8": 3703,
+      "10": 83,
+      "11": 783,
+      "12": 1116,
+      "16": 187,
+      "18": 297,
+      "19": 876,
+      "20": 578,
+      "21": 1861
+    },
+    "multi_function_entries": 55,
+    "blocker_ranking_after": [
+      {
+        "stage": "air_decode",
+        "reason": "decode_semantic_limit:block=17:record=1",
+        "count": 181,
+        "share_of_attempted": 0.9679
+      },
+      {
+        "stage": "air_decode",
+        "reason": "decode_unsupported_semantic:block=17:record=18",
+        "count": 3,
+        "share_of_attempted": 0.016
+      },
+      {
+        "stage": "air_decode",
+        "reason": "decode_unsupported_semantic:block=17:record=8",
+        "count": 3,
+        "share_of_attempted": 0.016
+      }
+    ],
+    "residual_container_blockers_after_semantic_gap": "module blocks 9,10,14,21,22 occur in 187/187 sampled entries; multi-function entries 55/187"
+  },
+  "dependency_evidence": {
+    "metal2vulkan": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "vulkan_turnip_radv_runtime": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "libllvm": {
+      "dependency_matches": 0,
+      "required": 0,
+      "ok": true
+    },
+    "legacy_backend_fallback": {
+      "paths_executed": 0,
+      "required": 0,
+      "ok": true
+    },
+    "strict_entry": "nvmtl_air_strict_compile_expected",
+    "strict_gateway_abi_version": 3,
+    "strict_decoder_contract_version": 1,
+    "all_audited_artifacts_system_only": true,
+    "forbidden_dependency_matches_total": 0,
+    "forbidden_undefined_matches_total": 0,
+    "artifacts": {
+      "gateway": {
+        "present": true,
+        "dependencies_system_only": true,
+        "dependency_basenames": [
+          "libSystem.B.dylib"
+        ],
+        "forbidden_dependency_matches": 0,
+        "forbidden_undefined_matches": 0,
+        "exported_symbol_count": 11,
+        "exports_exact": true,
+        "audit_ok": true
+      },
+      "probe": {
+        "present": true,
+        "dependencies_system_only": true,
+        "dependency_basenames": [
+          "libSystem.B.dylib"
+        ],
+        "forbidden_dependency_matches": 0,
+        "forbidden_undefined_matches": 0,
+        "exported_symbol_count": 45,
+        "exports_exact": null,
+        "audit_ok": true
+      },
+      "nir_aco": {
+        "present": true,
+        "dependencies_system_only": true,
+        "dependency_basenames": [
+          "libSystem.B.dylib",
+          "libc++.1.dylib",
+          "libz.1.dylib"
+        ],
+        "forbidden_dependency_matches": 0,
+        "forbidden_undefined_matches": 0,
+        "exported_symbol_count": 6,
+        "exports_exact": true,
+        "audit_ok": true
+      }
+    },
+    "probe_runtime_forbidden_calls": 0,
+    "probe_runtime_dlopen_bad": 0,
+    "probe_dlopen_allowlist": [
+      "libnullarc_air_nir.dylib (exact resolved path) and mainline gateway linked into probe"
+    ],
+    "gateway_status": "available",
+    "nir_aco_status": "available",
+    "nir_aco_reason": "ok"
+  },
+  "runtime_evidence": {
+    "probe_entries_attempted": 187,
+    "probe_timeouts": 0,
+    "probe_abnormal_exits": 0,
+    "cache_isolated": true,
+    "security_violations": [],
+    "forbidden_calls_total": 0,
+    "dlopen_bad_total": 0,
+    "bytes_read_from_inputs": 932936256,
+    "total_seconds": 3.666
+  },
+  "verification": {
+    "own_regression": {
+      "test": "tests/test_item336_air_block13.c",
+      "checks": 108,
+      "failures": 0
+    },
+    "existing_decoder_tests": {
+      "tests/test_air_decode_semantic.c": "OK (177 checks)",
+      "tests/test_air_decode_bitstream.c": "OK (106 checks)",
+      "tests/test_item303_air_decode_boundary.py": "OK",
+      "tests/test_item303_semantic_audit.py": "OK",
+      "tests/test_item317_air_cache_gateway.py": "OK (985 checks; frontend compile skipped)",
+      "tests/test_item318_air_strict_loader.py": "OK (831 checks; frontend compile skipped)"
+    },
+    "privacy_audit": "tests/test_item336_air_block13.py",
+    "excluded_preexisting_failure": "tests/test_item319_air_buffer_ops.py fails its source-interface audit on the untouched mainline baseline (gateway already references newer item319/item326 interfaces)."
+  },
+  "limitations": [
+    "Bounded deterministic sample from the PR #290 explicit 19-file manifest only; no system-wide scan.",
+    "PR #290 tool files are not merged into main; integration used git archive of 97ffc64 into an ignored temporary directory.",
+    "Block 13, SYMTAB block 25 and SYNC_SCOPE_NAMES block 26 are structurally parsed/validated; no entry passes the next TYPE_BLOCK semantic gate, so AIR decode success/NIR/ACO remain 0 attempted (success_rate null).",
+    "Offline CPU-only measurement; no GPU, hardware acceptance, deployment, merge or system change."
+  ]
+}

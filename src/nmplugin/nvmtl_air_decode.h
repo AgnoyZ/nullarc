@@ -178,6 +178,13 @@ const char *nvmtl_air_decode_status_str(int status);
  *     METADATA_NAME/METADATA_NAMED_NODE for one AIR entry named metadata
  *     (!air.kernel, !air.vertex or !air.fragment) naming the function;
  *   - top-level STRTAB_BLOCK [STRTAB_BLOB] for the version-2 function name;
+ *   - optional top-level IDENTIFICATION_BLOCK (id 13): at most one, before the
+ *     module, with one STRING record (bounded ASCII producer chars) and one
+ *     EPOCH [0] record; parsed and validated but not emitted into IR text;
+ *   - optional top-level SYMTAB_BLOCK (id 25): one bounded SYMTAB_BLOB record,
+ *     structurally validated only (its symbol layout is not interpreted);
+ *   - optional MODULE-level SYNC_SCOPE_NAMES_BLOCK (id 26): unique, non-empty,
+ *     ordered SYNC_SCOPE_NAME ASCII strings (empty system-scope name allowed);
  *   - MODULE_CODE_TRIPLE / DATALAYOUT strings.
  *
  * Unsupported semantic constructs fail closed with
@@ -199,7 +206,7 @@ const char *nvmtl_air_decode_status_str(int status);
  * 41 function-type parameters, 52 struct fields, 32768 array elements,
  * 50-byte struct names). */
 #define NVMTL_AIR_SEM_MAX_TYPE_PARAMS    48u
-#define NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS 56u
+#define NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS 56u /* alias of the common field limit */
 #define NVMTL_AIR_SEM_MAX_ARRAY_ELEMENTS 65536u
 #define NVMTL_AIR_SEM_MAX_STRUCT_NAME    56u
 #define NVMTL_AIR_SEM_MAX_VALUES         32u
@@ -222,6 +229,8 @@ const char *nvmtl_air_decode_status_str(int status);
 /* Item 316 extended subset (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR only). */
 #define NVMTL_AIR_SEM_TYPE_FLOAT     4u
 #define NVMTL_AIR_SEM_TYPE_VECTOR    5u
+/* Item 327 guarded interpolation aggregate uses exactly two fields; Item 339
+ * provides the generic measured 56-field type-table limit below. */
 #define NVMTL_AIR_SEM_TYPE_STRUCT    6u
 #define NVMTL_AIR_SEM_TYPE_ARRAY     7u
 #define NVMTL_AIR_SEM_TYPE_HALF      8u
@@ -229,6 +238,10 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_TYPE_OPAQUE    10u
 #define NVMTL_AIR_SEM_TYPE_METADATA  11u
 #define NVMTL_AIR_SEM_MAX_VEC_LANES  4u
+/* Common measured 56-field limit; the Item 327 guarded interpolation struct
+ * remains exactly two fields. */
+#define NVMTL_AIR_SEM_MAX_STRUCT_FIELDS 56u
+#define NVMTL_AIR_SEM_STRUCT_INTERP_FIELDS 2u
 
 typedef struct {
     uint32_t kind;
@@ -243,7 +256,7 @@ typedef struct {
     uint32_t pointee_type;         /* POINTER: pointee type id, NO_INDEX for opaque */
     uint32_t is_packed;            /* STRUCT: packed flag 0/1 */
     uint32_t is_named;             /* STRUCT: STRUCT_NAMED vs STRUCT_ANON */
-    uint32_t field_count;          /* STRUCT: field count */
+    uint32_t field_count;          /* STRUCT: field count (0..56) */
     uint32_t field_types[NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS];
     uint64_t array_len;            /* ARRAY: element count */
 } nvmtl_air_sem_type_t;
@@ -252,6 +265,7 @@ typedef struct {
 #define NVMTL_AIR_SEM_CONST_NULL     2u
 #define NVMTL_AIR_SEM_CONST_FLOAT    3u
 #define NVMTL_AIR_SEM_CONST_VECTOR   4u
+#define NVMTL_AIR_SEM_CONST_UNDEF    5u /* Item 327: struct undef operand for insertvalue */
 
 typedef struct {
     uint32_t kind;
@@ -288,14 +302,17 @@ typedef struct {
  *   - ADD: NUW and/or NSW;
  *   - LOAD/STORE: VOLATILE.
  * Only these supported semantic combinations are representable. Operand order:
- * GEP [base, index]; CAST [source]; LOAD [pointer]; ADD [lhs, rhs];
- * STORE [value, pointer]. */
+ * GEP [base, index] (or [base, index, field-index-constant] for the
+ * Item 327 struct GEP, where opcode carries the field index 0/1);
+ * CAST [source]; LOAD [pointer]; ADD [lhs, rhs]; STORE [value, pointer];
+ * INSERTVALUE [aggregate, inserted-value] (opcode = field index 0/1). */
 #define NVMTL_AIR_SEM_INST_UNKNOWN 0u
 #define NVMTL_AIR_SEM_INST_GEP     1u
 #define NVMTL_AIR_SEM_INST_CAST    2u
 #define NVMTL_AIR_SEM_INST_LOAD    3u
 #define NVMTL_AIR_SEM_INST_ADD     4u
 #define NVMTL_AIR_SEM_INST_STORE   5u
+#define NVMTL_AIR_SEM_INST_INSERTVALUE 6u /* Item 327: insertvalue into 2-field float4 struct */
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u

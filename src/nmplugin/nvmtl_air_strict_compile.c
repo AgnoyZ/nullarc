@@ -185,14 +185,12 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         return 0;
     }
     if (g->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || g->arg_buffer_bytes != 0u ||
-        g->wave_size != 32u || g->num_outputs != 1u || g->num_inputs != 0u ||
-        g->has_discard != 0u || g->has_textures != 0u ||
+        g->wave_size != 32u || g->has_discard != 0u || g->has_textures != 0u ||
         g->n_textures != 0u || g->n_samplers != 0u || g->n_scalars != 0u ||
-        g->scratch_bytes_per_wave != 0u || g->lds_bytes != 0u ||
-        g->spi_ps_input_cntl_count != 0u ||
+        g->lds_bytes != 0u ||
         g->desc_table_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE) {
         snprintf(err, err_len,
-                 "strict graphics requires the guarded direct-ABI constant VS/PS subset (single RT0, no inputs/textures/scratch/LDS)");
+                 "strict graphics requires the guarded direct-ABI constant/vertex-buffer/interpolated VS and PS subset (single RT0, no textures/scratch/LDS)");
         return 0;
     }
     nvmtl_air_nir_gfx_binding_map bm;
@@ -218,47 +216,91 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         }
     }
     if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
-        if (g->n_buffers > 1u ||
-            g->vs_param_exports != 0u || g->vs_has_attr_ring != 0u ||
-            g->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
-            (g->spi_shader_pos_format & 0xFu) == 0u) {
+        if (g->num_inputs != 0u || g->num_outputs < 1u || g->num_outputs > 2u ||
+            g->n_buffers > 1u || (g->spi_shader_pos_format & 0xFu) == 0u ||
+            g->pa_cl_vs_out_cntl != 0u) {
             snprintf(err, err_len,
-                     "strict graphics vertex stage requires the constant-position or guarded float4 vertex-buffer subset");
+                     "strict graphics vertex stage requires the constant-position, float4 vertex-buffer or interpolated vertex-color subset");
             return 0;
         }
-        if (g->n_buffers == 1u) {
-            if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
+        if (g->vs_param_exports > 1u) {
+            snprintf(err, err_len,
+                     "strict graphics vertex stage exports more than the single guarded varying");
+            return 0;
+        }
+        if (g->vs_param_exports == 1u) {
+            if (g->vs_has_attr_ring != 1u || g->attr_ring_sgpr_offset != 2u ||
+                g->num_outputs != 2u || g->n_buffers != 1u || g->user_sgprs != 6u ||
+                g->n_arg_slots != 1u ||
                 g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
                 g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
-                g->arg_slots[0].size != 2u) {
+                g->arg_slots[0].size != 2u || g->spi_vs_out_config != 0u) {
                 snprintf(err, err_len,
-                         "strict graphics vertex buffer ABI is not the direct 2-word slot");
+                         "strict graphics interpolated vertex stage ABI/attribute-ring/varying export metadata is invalid");
                 return 0;
             }
-        } else if (g->user_sgprs != 0u || g->n_arg_slots != 0u) {
-            snprintf(err, err_len,
-                     "strict graphics constant vertex stage has USER_DATA without an argument");
-            return 0;
+        } else {
+            if (g->vs_has_attr_ring != 0u ||
+                g->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
+                g->num_outputs != 1u || g->scratch_bytes_per_wave != 0u) {
+                snprintf(err, err_len,
+                         "strict graphics vertex stage declares an attribute ring without a varying export");
+                return 0;
+            }
+            if (g->n_buffers == 1u) {
+                if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
+                    g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
+                    g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
+                    g->arg_slots[0].size != 2u) {
+                    snprintf(err, err_len,
+                             "strict graphics vertex buffer ABI is not the direct 2-word slot");
+                    return 0;
+                }
+            } else if (g->user_sgprs != 0u || g->n_arg_slots != 0u) {
+                snprintf(err, err_len,
+                         "strict graphics constant vertex stage has USER_DATA without an argument");
+                return 0;
+            }
         }
     } else {
-        if (g->n_buffers > 1u || g->n_arg_slots != g->n_buffers ||
+        if (g->num_outputs != 1u || g->num_inputs > 1u ||
+            g->scratch_bytes_per_wave != 0u ||
             g->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
-            g->spi_shader_col_format != 4u || g->cb_shader_mask != 0xFu) {
+            g->spi_shader_col_format != 4u || g->cb_shader_mask != 0xFu ||
+            g->n_buffers > 1u || g->n_arg_slots != g->n_buffers) {
             snprintf(err, err_len,
-                     "strict graphics fragment stage requires RT0 FP16_ABGR with at most one float4 buffer");
+                     "strict graphics fragment stage requires RT0 FP16_ABGR with zero or one guarded interpolated input/buffer");
             return 0;
         }
-        if (g->n_buffers == 1u) {
-            if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
-                g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
-                g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
-                g->arg_slots[0].size != 2u) {
-                snprintf(err, err_len, "strict graphics fragment buffer ABI is not the direct 2-word slot");
+        if (g->num_inputs == 1u) {
+            if (g->spi_ps_input_cntl_count != 1u || g->spi_ps_input_cntl[0] != 0u ||
+                g->n_buffers != 0u || g->n_arg_slots != 0u || g->user_sgprs != 0u ||
+                g->spi_ps_input_ena != 0x00000002u ||
+                g->spi_ps_input_addr != 0x00000002u ||
+                g->spi_ps_in_control != 0x00008001u ||
+                g->spi_baryc_cntl != 0x00020000u) {
+                snprintf(err, err_len,
+                         "strict graphics interpolated fragment input SPI/barycentric slot metadata is not perspective-center slot 0");
                 return 0;
             }
-        } else if (g->user_sgprs != 0u) {
-            snprintf(err, err_len, "strict graphics fragment stage has USER_DATA without an argument");
-            return 0;
+        } else {
+            if (g->spi_ps_input_cntl_count != 0u) {
+                snprintf(err, err_len,
+                         "strict graphics constant fragment stage declares interpolated input slots");
+                return 0;
+            }
+            if (g->n_buffers == 1u) {
+                if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
+                    g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
+                    g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
+                    g->arg_slots[0].size != 2u) {
+                    snprintf(err, err_len, "strict graphics fragment buffer ABI is not the direct 2-word slot");
+                    return 0;
+                }
+            } else if (g->user_sgprs != 0u) {
+                snprintf(err, err_len, "strict graphics fragment stage has USER_DATA without a buffer");
+                return 0;
+            }
         }
     }
     *bm_out = bm;
@@ -454,7 +496,7 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
         vgprs = result->graphics.vgprs;
         sgprs = result->graphics.sgprs;
         lds_bytes = 0u;
-        scratch = 0u;
+        scratch = result->graphics.scratch_bytes_per_wave;
         arg_buffer_bytes = 0u;
         n_buffers = result->graphics.n_buffers;
         n_scalars = result->graphics.n_scalars;
@@ -565,10 +607,14 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
         for (uint32_t i = 0; i < NVMTL_AIR_NVSC_MAX_BUFFERS && i < g->n_buffers; i++) {
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_BINDING + i * 4u,
                      gbm.buffer_binding[i]);
-            /* Guarded fragment buffer descriptor is fixed float4 (16/16), air.read. */
+            /* Guarded buffer descriptors: float4 (16/16) for the legacy VS/PS
+             * shapes, interleaved float4x2 (32/16) for the interpolated VS. */
+            const uint32_t bsize = (result->text.stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
+                                    gbm.n_buffers > i &&
+                                    g->vs_param_exports == 1u) ? 32u : 16u;
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_ACCESS + i * 4u,
                      NVMTL_AIR_NVSC_ACCESS_READ);
-            sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_SIZE + i * 4u, 16u);
+            sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_SIZE + i * 4u, bsize);
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_ALIGN + i * 4u, 16u);
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_FLAGS + i * 4u,
                      NVMTL_AIR_NVSC_BUFFER_FLAG_ACCESSED);
