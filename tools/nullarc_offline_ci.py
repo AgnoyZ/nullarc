@@ -1390,6 +1390,24 @@ def build_suite_catalog() -> List[SuiteSpec]:
             ),
             uses_make=True,
         ),
+        # -------------------------------------------------------------------
+        # Item 324 / AIR 2J: real Apple AIR compute acceptance entry
+        # -------------------------------------------------------------------
+        SuiteSpec(
+            name="item324-air-real-acceptance",
+            group="native-metal",
+            extra_groups=("nmplugin", "stage3-air-nir"),
+            command=("make", "-j1", "test-item324-air-real-acceptance"),
+            description=(
+                "Item 324: explicit local real Apple AIR add_one acceptance entry, provenance "
+                "manifest/compiler-recompile verification, container-vs-AIR-bitcode split "
+                "(raw/wrapper/metallib), strict C/Mesa/2I-ObjC harness wiring audit, honest "
+                "Metal-compiler unavailable probe, hand-authored-fixture/container/provenance "
+                "negatives, strict C acceptance harness build+malformed fail-closed; no install, "
+                "no LLVM/legacy backend, no GPU submission; strictly offline"
+            ),
+            uses_make=True,
+        ),
     ]
 
 
