@@ -80,6 +80,8 @@ typedef enum {
     NVMTL_MP_PASS_BLIT = 4
 } nvmtl_mp_pass_kind;
 
+#define NVMTL_GFX11_V_028A90_CS_PARTIAL_FLUSH 7u
+
 #define NVMTL_MP_MAX_COMPUTE_RESOURCES 16u
 #define NVMTL_MP_MAX_BLIT_DWORDS NVMTL_MP_MAX_IB_DWORDS
 
