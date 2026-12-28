@@ -128,6 +128,39 @@ AIR_METADATA_FORBIDDEN_NEEDLES = (
 )
 
 
+FUNCTION_BODY_SOURCE_PATHS = frozenset({
+    "src/nmplugin/nvmtl_air_function_body.c",
+    "src/nmplugin/nvmtl_air_function_body.h",
+})
+FUNCTION_BODY_READONLY_INTERFACES = frozenset({
+    "NVMTL_AIR_SEM_TYPE_FLOAT",
+    "NVMTL_AIR_SEM_TYPE_FUNCTION",
+    "NVMTL_AIR_SEM_TYPE_INTEGER",
+    "NVMTL_AIR_SEM_TYPE_POINTER",
+    "NVMTL_AIR_SEM_TYPE_VECTOR",
+    "NVMTL_AIR_SEM_TYPE_VOID",
+    "NVMTL_AIR_SEM_VALUE_ARGUMENT",
+    "NVMTL_AIR_SEM_VALUE_CONSTANT",
+    "NVMTL_AIR_SEM_VALUE_FUNCTION",
+    "NVMTL_AIR_SEM_VALUE_INSTRUCTION",
+    "NVMTL_AIR_SEM_VALUE_NONE",
+    "nvmtl_air_sem_function_t",
+    "nvmtl_air_sem_module_t",
+    "nvmtl_air_sem_type_t",
+    "nvmtl_air_sem_value_t",
+})
+FUNCTION_BODY_FORBIDDEN_TOKENS = (
+    "nvmtl_air_gateway", "nullarc_air_gateway", "NVMTL_AIR_GATEWAY",
+    "nvmtl_air_loader_strict", "nvmtl_air_strict_",
+    "nvmtl_air_constants", "air_metadata",
+)
+FUNCTION_BODY_FORBIDDEN_NEEDLES = AIR_METADATA_FORBIDDEN_NEEDLES
+
+
+def function_body_reference(text: str) -> bool:
+    return ("nvmtl_air_function_body" in text or "nvmtl_afb_" in text)
+
+
 def air_metadata_reference(text: str) -> bool:
     return ("nvmtl_air_metadata" in text or "air_metadata.h" in text or
             "air_metadata.c" in text)
@@ -256,6 +289,49 @@ def air_metadata_module_source_failures(dec_header_text: str, air_c: str,
     return failures
 
 
+def function_body_module_source_failures(dec_header_text: str, fb_c: str,
+                                         fb_h: str) -> list[str]:
+    failures: list[str] = []
+    header_info = parse_public_decoder_header(dec_header_text)
+    declared = (header_info["macros"] | header_info["enum_constants"] |
+                header_info["typedefs"] | header_info["functions"])
+    for name, text in (("nvmtl_air_function_body.c", fb_c),
+                       ("nvmtl_air_function_body.h", fb_h)):
+        code = strip_c_comments(text)
+        scan = re.sub(r'#\s*include\s*[<"]nvmtl_air_decode\.h[>"]', " ", code)
+        for token in sorted(set(DECODER_INTERFACE_RE.findall(scan))):
+            if token not in FUNCTION_BODY_READONLY_INTERFACES:
+                if token in declared:
+                    failures.append(
+                        f"function_body module must not reference {token}: {name}")
+                else:
+                    failures.append(
+                        f"function_body module {name} references undeclared decoder interface: {token}")
+            elif token not in declared:
+                failures.append(
+                    f"function_body module {name} references undeclared decoder interface: {token}")
+        for m in FILE_IO_CALL_RE.finditer(code):
+            fn = m.group(0).split("(", 1)[0].strip()
+            failures.append(
+                f"function_body module {name} contains forbidden file I/O call: {fn}")
+        for m in FILE_IO_INCLUDE_RE.finditer(code):
+            failures.append(
+                f"function_body module {name} contains forbidden file I/O include: {m.group(0)}")
+        if re.search(r"\b(?:FILE|DIR|struct\s+stat)\b", code):
+            failures.append(f"function_body module {name} references file I/O type")
+        for bad in FUNCTION_BODY_FORBIDDEN_TOKENS:
+            if bad in code:
+                failures.append(f"function_body module must not reference {bad}: {name}")
+        for label, pat in CONSTANTS_FORBIDDEN_SOURCE_PATTERNS:
+            if re.search(pat, code):
+                failures.append(f"function_body module {name} contains forbidden {label}")
+        for needle in FUNCTION_BODY_FORBIDDEN_NEEDLES:
+            if needle in text:
+                failures.append(
+                    f"function_body module {name} contains forbidden string {needle!r}")
+    return failures
+
+
 def scan_constants_production_wiring(root: pathlib.Path) -> list[str]:
     failures: list[str] = []
     plugin_dir = root / "src" / "nmplugin"
@@ -273,6 +349,9 @@ def scan_constants_production_wiring(root: pathlib.Path) -> list[str]:
         if rel not in AIR_METADATA_SOURCE_PATHS and air_metadata_reference(text):
             failures.append(
                 f"air_metadata module must stay unwired; production file references it: {p.name}")
+        if rel not in FUNCTION_BODY_SOURCE_PATHS and function_body_reference(text):
+            failures.append(
+                f"function_body module must stay unwired; production file references it: {p.name}")
     return failures
 
 
@@ -424,6 +503,68 @@ def audit_air_metadata_fixtures(failures: list[str]) -> None:
             path.unlink()
 
 
+_FUNCTION_BODY_FIXTURE_C = (
+    '#include "nvmtl_air_function_body.h"\n'
+    'int nv_fixture(const nvmtl_air_sem_module_t *mod, nvmtl_air_sem_type_t *ty)\n'
+    '{\n'
+    '    if (!mod || !ty) return 0;\n'
+    '    return 0;\n'
+    '}\n')
+_FUNCTION_BODY_FIXTURE_H = ('#include "nvmtl_air_decode.h"\n'
+                            '#define NV_FIXTURE_MAX 1\n')
+
+
+def audit_function_body_fixtures(failures: list[str]) -> None:
+    dec_h = read("src/nmplugin/nvmtl_air_decode.h")
+    if function_body_module_source_failures(dec_h, _FUNCTION_BODY_FIXTURE_C,
+                                            _FUNCTION_BODY_FIXTURE_H):
+        failures.append("function_body read-only positive fixture failed")
+    cases = (
+        ("undeclared decoder interface",
+         _FUNCTION_BODY_FIXTURE_C +
+         "\n#if 0\nextern int nvmtl_air_decode_undeclared_probe(void);\n#endif\n",
+         _FUNCTION_BODY_FIXTURE_H,
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_probe"),
+        ("header undeclared decoder interface", _FUNCTION_BODY_FIXTURE_C,
+         _FUNCTION_BODY_FIXTURE_H +
+         "\nextern int nvmtl_air_decode_undeclared_hdr_probe(void);\n",
+         "undeclared decoder interface: nvmtl_air_decode_undeclared_hdr_probe"),
+        ("unexecuted branch file I/O",
+         _FUNCTION_BODY_FIXTURE_C +
+         '\nstatic void dead_io(void) { if (0) { extern long write(int, const void *, unsigned long); (void)write(1, "", 0); } }\n',
+         _FUNCTION_BODY_FIXTURE_H, "forbidden file I/O call: write"),
+        ("header file I/O", _FUNCTION_BODY_FIXTURE_C,
+         _FUNCTION_BODY_FIXTURE_H + "\n#include <stdio.h>\n",
+         "forbidden file I/O include"),
+    )
+    for label, c_text, h_text, needle in cases:
+        got = function_body_module_source_failures(dec_h, c_text, h_text)
+        if not any(needle in msg for msg in got):
+            failures.append(
+                f"function_body fixture {label!r} missing expected failure {needle!r}; got={got}")
+    with tempfile.TemporaryDirectory(prefix="item303-function-body-wiring-") as td:
+        root = pathlib.Path(td)
+        plugin = root / "src" / "nmplugin"
+        plugin.mkdir(parents=True)
+        (plugin / "nvmtl_air_decode.h").write_text(dec_h, encoding="utf-8")
+        (plugin / "nvmtl_air_function_body.c").write_text(
+            _FUNCTION_BODY_FIXTURE_C, encoding="utf-8")
+        (plugin / "nvmtl_air_function_body.h").write_text(
+            _FUNCTION_BODY_FIXTURE_H, encoding="utf-8")
+        if scan_constants_production_wiring(root):
+            failures.append("function_body wiring positive fixture failed")
+        for name in ("NVMTLLibraryLoad.m", "nvmtl_air_gateway.c",
+                     "nvmtl_air_loader_strict.c"):
+            path = plugin / name
+            path.write_text("/* negative fixture */ nvmtl_afb_body_begin\n", encoding="utf-8")
+            got = scan_constants_production_wiring(root)
+            if not any(name in msg and
+                       "function_body module must stay unwired; production file references it" in msg
+                       for msg in got):
+                failures.append(f"function_body wiring fixture {name} not rejected; got={got}")
+            path.unlink()
+
+
 def main() -> int:
     failures: list[str] = []
 
@@ -436,12 +577,16 @@ def main() -> int:
     constants_h = read("src/nmplugin/nvmtl_air_constants.h")
     air_c = read("src/nmplugin/air_metadata.c")
     air_h = read("src/nmplugin/air_metadata.h")
+    fb_c = read("src/nmplugin/nvmtl_air_function_body.c")
+    fb_h = read("src/nmplugin/nvmtl_air_function_body.h")
     failures.extend(constants_module_source_failures(dec_h, constants_c, constants_h))
     failures.extend(air_metadata_module_source_failures(dec_h, air_c, air_h))
+    failures.extend(function_body_module_source_failures(dec_h, fb_c, fb_h))
     failures.extend(scan_constants_production_wiring(ROOT))
     audit_constants_object(ROOT, failures)
     audit_constants_fixtures(failures)
     audit_air_metadata_fixtures(failures)
+    audit_function_body_fixtures(failures)
     test_c = read("tests/test_air_decode_bitstream.c")
     doc = read("docs/item303-llvm-free-air-decode.md")
     build_sh = read("src/nmplugin/build.sh")
@@ -520,13 +665,17 @@ def main() -> int:
             fail(f"constants module must stay unwired; production file references it: {p.name}")
         if p.name not in ("air_metadata.c", "air_metadata.h") and air_metadata_reference(text):
             fail(f"air_metadata module must stay unwired; production file references it: {p.name}")
+        if (p.name not in ("nvmtl_air_function_body.c", "nvmtl_air_function_body.h")
+                and function_body_reference(text)):
+            fail(f"function_body module must stay unwired; production file references it: {p.name}")
         if p.name in ("nvmtl_air_decode.c", "nvmtl_air_decode.h",
                       "nvmtl_air_gateway.c", "nvmtl_air_gateway.h",
                       "nvmtl_air_loader_strict.c", "nvmtl_air_loader_strict.h",
                       "nvmtl_air_strict_compile.c", "nvmtl_air_strict_compile.h"):
             continue
         if p.name in ("nvmtl_air_constants.c", "nvmtl_air_constants.h",
-                      "air_metadata.c", "air_metadata.h"):
+                      "air_metadata.c", "air_metadata.h",
+                      "nvmtl_air_function_body.c", "nvmtl_air_function_body.h"):
             continue
         if "nvmtl_air_decode" in text:
             fail(f"decoder must stay unwired; production file references it: {p.name}")
