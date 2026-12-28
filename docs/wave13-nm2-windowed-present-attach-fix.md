@@ -1,9 +1,13 @@
 # Wave 13 W13-NM2 — Windowed First-Frame Present Attach Fix (Item 244)
 
-**Status:** Offline root-cause fix, offline AppKit/QuartzCore unit test, and CI wiring complete.
-No `src/phxbringup/` changes (`kKextBuild=36` unchanged), no kext/AuxKC/EFI/NVRAM/system
-mutations, no live GPU probes. Live re-acceptance of Gate S2-4c (`metal_native_present_probe
---windowed --live --i-understand-live-gpu`) remains pending explicit owner authorization.
+**Status:** Offline root-cause fix, pure-CPU simulated offline units, offline
+load-record guard, and CI wiring complete. The original real-window AppKit/
+QuartzCore test has been isolated behind an explicitly authorized build-only
+manual entry and is never executed by `test-wave13-nm2`, `NATIVE_METAL_ALL_TARGETS`,
+or the offline CI runner. No `src/phxbringup/` changes (`kKextBuild=36` unchanged),
+no kext/AuxKC/EFI/NVRAM/system mutations, no live GPU probes. Live re-acceptance
+of Gate S2-4c (`metal_native_present_probe --windowed --live
+--i-understand-live-gpu`) remains pending explicit owner authorization.
 
 ## 1. Observed Failure (Wave 12B Gate S2-4c)
 
@@ -95,30 +99,92 @@ retained layer (`_presentDrawableLayer` in `NVMTLObjects.h`) is cleared in both 
 paths (`nvmtlFinishNativeStatus` and `nvmtlFinishExecution`). Off the main thread the re-check
 can still observe a superlayer tree and otherwise fails closed to RADV.
 
-## 3. Offline Verification
+## 3. Offline Verification (Pure-CPU Simulation + Load Guard)
 
-New test `tests/test_wave13_nm2_window_attach.m` replicates the probe's NSWindow/NSView/
-`CAMetalLayer` sequence without creating a Metal device or drawable (zero GPU submissions):
+The original `tests/test_wave13_nm2_window_attach.m` initialized AppKit/
+QuartzCore/CoreGraphics/Foundation and created a real `NSApplication`/
+`NSWindow`/`NSView`/`CAMetalLayer` in the offline target (including the
+CLI variant). Those paths connected to WindowServer and could create
+PhxAccel GPU tasks even without an explicit Metal device (linking
+Foundation/CoreFoundation alone transitively loads QuartzCore/Metal/
+IOAccelerator in this environment). The test was therefore changed as follows:
 
-| Case | Scenario | Expected |
-|---|---|---|
-| a | standalone headless `CAMetalLayer` (no `NSApp`, and with `NSApp` but no window) | `0` |
-| b | first-frame windowed `NSWindow` + `view.layer = metalLayer` + `orderFront:` (no runloop yet; asserts `superlayer == nil`, `delegate == nil`) | `1` |
-| c | after a runloop turn (`superlayer != nil`) | `1` |
-| d | background-thread calls on headless, first-frame, and attached layers | no crash / no AppKit main-thread violation; `0` / `0` / `1` |
-| e | unrelated visible `NSWindow` + standalone offscreen `CAMetalLayer` | `0` (no process-wide false positive) |
-| f | binary invoked as `WindowServer` (symlink) | `1` (WindowServer fast path) |
+- `tests/test_wave13_nm2_window_attach.m` is now a pure-CPU simulation. It
+  compiles with `NVMTL_PRESENT_WINDOW_ATTACH_TEST_HOOKS`, creates fake
+  layer/view/window/application objects with the ObjC runtime, injects
+  environment queries (main-thread predicate, process name, NSApp state,
+  CGWindowList owner records), and calls the production classification
+  functions in `nvmtl_present_window_attach.h` verbatim. It links only
+  libSystem/libobjc (plus the sanitizer runtime), never AppKit, QuartzCore,
+  CoreGraphics, Foundation, CoreFoundation, Metal, or a real window.
+- Scenario coverage is preserved and extended: (a) headless standalone layer
+  before/after AppKit becomes available, (b) first-frame windowed
+  `NSWindow`/`NSView` ownership with `superlayer == nil` and `delegate == nil`,
+  (c) subsequent `superlayer != nil` hierarchy, (d) background-thread calls
+  (headless, first-frame, superlayer, delegate), (e) unrelated/hidden/
+  unordered windows with zero process-wide false positives, (f) simulated
+  `WindowServer` identity via an injected process-name query (the test never
+  borrows a `WindowServer` symlink/procname), plus nested subview search,
+  delegate NSView.window and `superlayer` cases, CLI CGWindowList fallback
+  ownership (self vs other PID, missing list), NSApp-authoritative rejection,
+  and explicit rejection negatives.
+- An offline load-record guard runs at simulation startup: it verifies the
+  process's own dyld loaded images and a spawned child process's loaded images
+  against a forbidden-framework/driver list (AppKit, QuartzCore, Metal,
+  CoreGraphics, Foundation/CoreFoundation, IOKit/IOAccelerator, OpenGL,
+  Vulkan/RADV/Turnip, libLLVM, NVMTLDriver, PhxAccel, PhxBringup, WindowServer).
+  Harmless child fixture modes simulate a violation record and missing
+  detection data; both must fail closed, while the harmless fixture passes.
+- The Python contract test preflights both simulated binaries with `otool -L`,
+  `nm -u`, and `nm -gU` before execution (no framework/transitive links, no
+  framework/driver symbols, `_main` entry present, no missing detection data),
+  and checks the header contract, `NVMTLObjects.m`/`NVMTLObjects.h` wiring,
+  Makefile/CI registration, and that `kKextBuild` stays `36`. The Wave 12
+  contract test continues to cover the shared header tokens;
+  `tests/test_native_present_closure.c` covers the
+  `nvmtl_present_native_execute_ex(window_attached=0/1)` fail-closed contract.
 
-The test is built twice: an AppKit variant (full NSWindow scenarios) and a `-DW13_CLI_ONLY`
-variant without AppKit linkage (pure-CLI headless path), plus a `WindowServer` symlink run from
-`tests/test_wave13_nm2_window_attach_fix.py`. The Python contract test also checks the header
-contract, `NVMTLObjects.m`/`NVMTLObjects.h` wiring, Makefile/CI registration, and that
-`kKextBuild` stays `36`. The Wave 12 contract test was updated to look for the helper tokens in
-the shared header; `tests/test_native_present_closure.c` continues to cover the
-`nvmtl_present_native_execute_ex(window_attached=0/1)` fail-closed contract.
+### 3.1 Explicitly Authorized Manual Real-Window Entry
 
-Wired into `Makefile` (`test-wave13-nm2`, `NATIVE_METAL_ALL_TARGETS`) and
-`tools/nullarc_offline_ci.py` (`wave13-nm2-windowed-present-attach-fix` suite).
+The original real-window AppKit/QuartzCore scenarios live in
+`tests/test_wave13_nm2_window_attach_real_window.m`. They are built as a
+dynamic module (`build/tests/test_wave13_nm2_window_attach_real_window.dylib`,
+not an internal executable payload) only by the build-only Makefile target
+`test-wave13-nm2-real-window-manual`. The module is reached only through the
+libSystem-only launcher `tests/test_wave13_nm2_window_attach_manual.c` and
+`test-wave13-nm2-real-window-manual`: without the exact
+`--i-authorize-real-window-test` token the launcher exits 3 and refuses before
+resolving or `dlopen`-ing the module, so AppKit/QuartzCore/CoreGraphics/Metal
+are not loaded on refusal. Only after the token check does the launcher
+`dlopen` the adjacent module and call `w13_real_window_module_main`; the
+module repeats the token check before any AppKit call. This manual target is
+not reachable from the default `all`/`test` targets, `test-wave13-nm2`,
+`NATIVE_METAL_ALL_TARGETS`, or `tools/nullarc_offline_ci.py`, and must not be
+run without explicit owner authorization.
+
+The offline contract test exercises the launcher against a harmless stand-in
+module with missing, wrong, and correct confirmation tokens plus a missing
+module path; the real AppKit module is never executed by the offline target.
+The launcher preflight allows only libSystem plus the post-authorization
+`dlopen`/`dlsym` symbols and verifies no `exec*`/`posix_spawn` executable
+payload path remains.
+
+### 3.2 Offline GFXOFF/METAL/VCN Simulation Isolation
+
+The GFXOFF soak and P12 Python suites keep the real scripts unchanged and
+inject only harmless stand-in commands. `--with-mix` tests supply fake
+`PHX_SOAK_METAL_BIN` / `PHX_SOAK_VCN_SCRIPT` stand-ins (or missing paths, or a
+temp-root script copy with unset injection), cover missing injection, wrong
+exit status, and the correct pass path, verify the Wave32/RADV_PERFTEST
+interlock passed to the stand-in, and prove the poison `PATH` is never
+invoked. The built-in `--self-test` is also run under a poison `PATH` with
+ambient `PHX_SOAK_*` variables redirected to prove it uses internal mocks
+only. No real METAL/VCN payload or live hardware path is executed.
+
+Wired into `Makefile` (`test-wave13-nm2`, `NATIVE_METAL_ALL_TARGETS`,
+`test-wave13-nm2-real-window-manual` manual-only) and
+`tools/nullarc_offline_ci.py` (`wave13-nm2-windowed-present-attach-fix` suite,
+which runs only `make -j1 test-wave13-nm2` simulation/contract).
 
 ## 4. Remaining Live Acceptance (Not Run Here)
 

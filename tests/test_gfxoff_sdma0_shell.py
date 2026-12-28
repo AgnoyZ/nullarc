@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -115,6 +116,9 @@ elif args[0] == "-n":
                 "PHX_VERIFY_PGREP_BIN": str(pgrep_sh),
                 "PHX_VERIFY_IOREG_BIN": str(ioreg_sh),
                 "PHX_VERIFY_SLEEP_BIN": str(sleep_sh),
+                "PHX_VERIFY_PYTHON_BIN": sys.executable,
+                "PHX_VERIFY_METAL_BIN": str(tmp / "no-metal"),
+                "PHX_VERIFY_VCN_SCRIPT": str(tmp / "no-vcn"),
                 "PHX_VERIFY_KILL_SWITCH": str(tmp / "kill-switch"),
                 "PHX_VERIFY_PENDING_MARK": str(tmp / "pending.mark"),
             }
@@ -167,6 +171,25 @@ elif args[0] == "-n":
             self.assertEqual(summary["idle_residency_pct"], 100.0)
             self.assertGreater(summary["entries_delta"], 0)
             self.assertEqual(summary["delta_idle_minus_off"]["socket_mw"], -3000.0)
+
+    def test_live_with_mix_missing_injection_fails_closed_before_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out = tmp / "out"
+            env, writes = self._make_mocks(tmp)
+            env["PHX_VERIFY_METAL_BIN"] = str(tmp / "missing-metal")
+            res = subprocess.run(
+                [
+                    "bash", str(VERIFY_SH), "--live",
+                    "--baseline-sec", "0", "--idle-sec", "2",
+                    "--with-mix", "--out-dir", str(out),
+                ],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("--with-mix requires executable", res.stderr)
+            self.assertEqual(writes.read_text(), "")
+            self.assertFalse(out.exists())
 
     def test_live_mock_fault_aborts_and_disables_gfxoff(self):
         with tempfile.TemporaryDirectory() as td:
