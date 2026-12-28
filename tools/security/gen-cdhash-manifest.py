@@ -93,6 +93,12 @@ MH_CIGAM_64 = b"\xfe\xed\xfa\xcf"
 MH_CIGAM = b"\xfe\xed\xfa\xce"
 
 
+def _host_tool(name, default):
+    """Offline test hook: NULLARC_<NAME>_BIN overrides a read-only host query binary."""
+    override = os.environ.get(f"NULLARC_{name}_BIN")
+    return override if override else default
+
+
 def run_readonly(argv):
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=15)
@@ -298,7 +304,7 @@ def image_entry(path):
 
 
 def kext_rows():
-    rc, out, _ = run_readonly(["/usr/sbin/kextstat"])
+    rc, out, _ = run_readonly([_host_tool("KEXTSTAT", "/usr/sbin/kextstat")])
     rows = []
     if rc != 0:
         return rows
@@ -310,14 +316,14 @@ def kext_rows():
 
 
 def host_state():
-    rc, ver, _ = run_readonly(["/usr/bin/sw_vers", "-productVersion"])
-    _, build, _ = run_readonly(["/usr/bin/sw_vers", "-buildVersion"])
-    _, uname, _ = run_readonly(["/usr/bin/uname", "-m"])
-    rc, bootargs, _ = run_readonly(["/usr/sbin/nvram", "boot-args"])
+    rc, ver, _ = run_readonly([_host_tool("SW_VERS", "/usr/bin/sw_vers"), "-productVersion"])
+    _, build, _ = run_readonly([_host_tool("SW_VERS", "/usr/bin/sw_vers"), "-buildVersion"])
+    _, uname, _ = run_readonly([_host_tool("UNAME", "/usr/bin/uname"), "-m"])
+    rc, bootargs, _ = run_readonly([_host_tool("NVRAM", "/usr/sbin/nvram"), "boot-args"])
     if rc != 0 or not bootargs:
-        _, bootargs, _ = run_readonly(["/usr/sbin/sysctl", "-n", "kern.bootargs"])
+        _, bootargs, _ = run_readonly([_host_tool("SYSCTL", "/usr/sbin/sysctl"), "-n", "kern.bootargs"])
     bootargs = bootargs.replace("boot-args\t", "").strip()
-    _, sip, _ = run_readonly(["/usr/bin/csrutil", "status"])
+    _, sip, _ = run_readonly([_host_tool("CSRUTIL", "/usr/bin/csrutil"), "status"])
     # amfi=0x80 sets the "allow untrusted kexts / unsigned" AMFI debug flags;
     # amfi_get_out_of_my_way=0x1 / 0x2 disables library validation entirely.
     amfi = {

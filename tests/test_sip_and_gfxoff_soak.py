@@ -830,6 +830,9 @@ class SoakLiveMockTest(unittest.TestCase):
                    PHX_SOAK_IOREG_BIN=str(self.bin / "ioreg"),
                    PHX_SOAK_PYTHON_BIN=sys.executable,
                    PHX_SOAK_PHXCTL_BIN=str(self.base / "no-phxctl"),
+                   PHX_SOAK_TUNE_CONF=str(self.base / "no-tune.conf"),
+                   PHX_SOAK_METAL_BIN=str(self.base / "no-metal"),
+                   PHX_SOAK_VCN_SCRIPT=str(self.base / "no-vcn"),
                    SOAK_STATE=str(self.state), SOAK_WRITES=str(self.writes))
         env.update(extra)
         return env

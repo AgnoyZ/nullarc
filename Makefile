@@ -2754,26 +2754,60 @@ test-wave12-nm1: $(TEST_BIN_DIR)/test_wave12_nm1_blit_safety
 	@echo "test-wave12-nm1: OK (default CP-DMA-only blit safety, headless present window gate, success evidence fields)"
 
 # ---- Wave 13 W13-NM2 (Item 244): windowed first-frame present attach classification ----
-$(TEST_BIN_DIR)/test_wave13_nm2_window_attach: tests/test_wave13_nm2_window_attach.m \
+# Offline target runs only pure-CPU simulations (fake ObjC objects + injected
+# queries, production classification logic reused from the shared header). The
+# simulated binary links only libSystem/libobjc (+ sanitizer runtime), never
+# AppKit/QuartzCore/CoreGraphics/Foundation/Metal or a real window. The original
+# real-window AppKit test is isolated in the explicitly authorized manual entry
+# below and is never built/run by test-wave13-nm2, NATIVE_METAL_ALL_TARGETS, or CI.
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach.o: tests/test_wave13_nm2_window_attach.m \
         src/nmplugin/nvmtl_present_window_attach.h Makefile | $(TEST_BIN_DIR)
-	xcrun clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -fblocks \
+	xcrun clang -fno-objc-arc -O1 -g -Wall -Wextra -Werror -fblocks \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-	    tests/test_wave13_nm2_window_attach.m \
-	    -framework AppKit -framework QuartzCore -framework CoreGraphics -framework Foundation -o $@
+	    -c tests/test_wave13_nm2_window_attach.m -o $@
 
-$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli: tests/test_wave13_nm2_window_attach.m \
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach: $(TEST_BIN_DIR)/test_wave13_nm2_window_attach.o \
+        tests/test_wave13_nm2_window_attach.m src/nmplugin/nvmtl_present_window_attach.h Makefile | $(TEST_BIN_DIR)
+	xcrun clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    $(TEST_BIN_DIR)/test_wave13_nm2_window_attach.o -lobjc -o $@
+
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli.o: tests/test_wave13_nm2_window_attach.m \
         src/nmplugin/nvmtl_present_window_attach.h Makefile | $(TEST_BIN_DIR)
-	xcrun clang -O1 -g -Wall -Wextra -Werror -fobjc-arc -fblocks \
+	xcrun clang -fno-objc-arc -O1 -g -Wall -Wextra -Werror -fblocks \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-	    -DW13_CLI_ONLY tests/test_wave13_nm2_window_attach.m \
-	    -framework QuartzCore -framework CoreGraphics -framework Foundation -o $@
+	    -DW13_CLI_ONLY -c tests/test_wave13_nm2_window_attach.m -o $@
+
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli: $(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli.o \
+        tests/test_wave13_nm2_window_attach.m src/nmplugin/nvmtl_present_window_attach.h Makefile | $(TEST_BIN_DIR)
+	xcrun clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    $(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli.o -lobjc -o $@
+
+# Explicitly authorized manual entry only: build-only targets, never built or
+# executed by the default target, test-wave13-nm2, NATIVE_METAL_ALL_TARGETS, or
+# CI. The pure-libSystem launcher refuses a missing/invalid token before it
+# dlopens the adjacent AppKit/QuartzCore module; the real-window implementation
+# is a module, not an internal executable payload.
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_manual: tests/test_wave13_nm2_window_attach_manual.c Makefile | $(TEST_BIN_DIR)
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror tests/test_wave13_nm2_window_attach_manual.c -o $@
+
+$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_real_window.dylib: tests/test_wave13_nm2_window_attach_real_window.m \
+        src/nmplugin/nvmtl_present_window_attach.h Makefile | $(TEST_BIN_DIR)
+	xcrun clang -fobjc-arc -O1 -g -Wall -Wextra -Werror -fblocks -dynamiclib \
+	    tests/test_wave13_nm2_window_attach_real_window.m \
+	    -framework AppKit -framework QuartzCore -framework CoreGraphics -framework Foundation -o $@
 
 .PHONY: test-wave13-nm2
 test-wave13-nm2: $(TEST_BIN_DIR)/test_wave13_nm2_window_attach $(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli
+	python3 -B tests/test_wave13_nm2_window_attach_fix.py --preflight-linkage ./$(TEST_BIN_DIR)/test_wave13_nm2_window_attach
+	python3 -B tests/test_wave13_nm2_window_attach_fix.py --preflight-linkage ./$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN_DIR)/test_wave13_nm2_window_attach
 	ASAN_OPTIONS=detect_leaks=0 ./$(TEST_BIN_DIR)/test_wave13_nm2_window_attach_cli
 	python3 -B tests/test_wave13_nm2_window_attach_fix.py
-	@echo "test-wave13-nm2: OK (windowed first-frame orderFront attach classification, headless no-false-positive, background-thread safety)"
+	@echo "test-wave13-nm2: OK (simulated pure-CPU windowed first-frame attach classification, injected queries, load-record guard, headless no-false-positive, background-thread safety)"
+
+.PHONY: test-wave13-nm2-real-window-manual
+test-wave13-nm2-real-window-manual: $(TEST_BIN_DIR)/test_wave13_nm2_window_attach_manual $(TEST_BIN_DIR)/test_wave13_nm2_window_attach_real_window.dylib
+	@echo "test-wave13-nm2-real-window-manual: built only (NOT executed by make/CI); explicit authorized manual run requires --i-authorize-real-window-test on $(TEST_BIN_DIR)/test_wave13_nm2_window_attach_manual (libSystem-only launcher, dlopens adjacent test_wave13_nm2_window_attach_real_window.dylib)"
 
 .PHONY: test-wave13-nm1
 test-wave13-nm1: $(TEST_BIN_DIR)/test_native_render_g2_runtime
