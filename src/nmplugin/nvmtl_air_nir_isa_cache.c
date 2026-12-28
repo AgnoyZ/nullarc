@@ -33,6 +33,32 @@
 #define AIRC_KEY_PREIMAGE_MAX 640u
 #define AIRC_SPEC_MAX_BYTES 8192u
 
+/* Keep this cache glue link-independent from the larger loader TU. */
+static uint32_t airc_fc_type_bytes(uint32_t type)
+{
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_BOOL && type <= NULLARC_AIR_NIR_FC_TYPE_BOOL4)
+        return type - NULLARC_AIR_NIR_FC_TYPE_BOOL + 1u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_INT8 && type <= NULLARC_AIR_NIR_FC_TYPE_INT8X4)
+        return type - NULLARC_AIR_NIR_FC_TYPE_INT8 + 1u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_UINT8 && type <= NULLARC_AIR_NIR_FC_TYPE_UINT8X4)
+        return type - NULLARC_AIR_NIR_FC_TYPE_UINT8 + 1u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_INT16 && type <= NULLARC_AIR_NIR_FC_TYPE_INT16X4)
+        return (type - NULLARC_AIR_NIR_FC_TYPE_INT16 + 1u) * 2u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_UINT16 && type <= NULLARC_AIR_NIR_FC_TYPE_UINT16X4)
+        return (type - NULLARC_AIR_NIR_FC_TYPE_UINT16 + 1u) * 2u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_INT32 && type <= NULLARC_AIR_NIR_FC_TYPE_INT32X4)
+        return (type - NULLARC_AIR_NIR_FC_TYPE_INT32 + 1u) * 4u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_UINT32 && type <= NULLARC_AIR_NIR_FC_TYPE_UINT32X4)
+        return (type - NULLARC_AIR_NIR_FC_TYPE_UINT32 + 1u) * 4u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_HALF && type <= NULLARC_AIR_NIR_FC_TYPE_HALF4)
+        return (type - NULLARC_AIR_NIR_FC_TYPE_HALF + 1u) * 2u;
+    if (type >= NULLARC_AIR_NIR_FC_TYPE_FLOAT && type <= NULLARC_AIR_NIR_FC_TYPE_FLOAT4)
+        return (type - NULLARC_AIR_NIR_FC_TYPE_FLOAT + 1u) * 4u;
+    if (type == NULLARC_AIR_NIR_FC_TYPE_INT64 || type == NULLARC_AIR_NIR_FC_TYPE_UINT64)
+        return 8u;
+    return 0u;
+}
+
 static inline void airc_put_le32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -328,6 +354,8 @@ static int airc_spec_digest(const nvmtl_air_nir_cache_id_t *id, uint8_t out[32])
         airc_put_le32(buf + pos, id->tg[i]);
         pos += 4u;
     }
+    if (id->fc_spec_count > 0u && !id->fc_specs)
+        return -1;
     if (id->fc_spec_count > 0u && id->fc_specs) {
         if (id->fc_spec_count > NULLARC_AIR_NIR_MAX_FC_SPECS)
             return -1;
@@ -350,7 +378,9 @@ static int airc_spec_digest(const nvmtl_air_nir_cache_id_t *id, uint8_t out[32])
         pos += 4u;
         for (uint32_t i = 0; i < id->fc_spec_count; i++) {
             const nullarc_air_nir_fc_spec_t *s = sorted[i];
-            if (s->byte_size == 0u || s->byte_size > NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES)
+            if (s->byte_size == 0u || s->byte_size > NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES ||
+                (i > 0u && sorted[i - 1u]->index == s->index) ||
+                (s->data_type != 0u && airc_fc_type_bytes(s->data_type) == 0u))
                 return -1;
             if (pos + 12u + s->byte_size > sizeof buf)
                 return -1;
@@ -409,7 +439,20 @@ nvmtl_isa_status_t nvmtl_air_nir_cache_build_meta(const nvmtl_air_nir_cache_id_t
                       (id->allow_textures ? (1u << 12) : 0u) |
                       ((id->gfx_binding_opts & NVMTL_AIR_NIR_CACHE_FLAG_GFX_BIND_MASK)
                        << NVMTL_AIR_NIR_CACHE_FLAG_GFX_BIND_SHIFT);
-    (void)nvmtl_air_nir_cache_entry_name(id->ll, id->ll_len, id->stage, out_meta->entry_name);
+    if (id->entry_name && id->entry_name[0]) {
+        const size_t entry_len = strlen(id->entry_name);
+        if (entry_len >= sizeof out_meta->entry_name)
+            return NVMTL_ISA_ERR_ARG;
+        for (size_t i = 0; i < entry_len; i++) {
+            const unsigned char ch = (unsigned char)id->entry_name[i];
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '$'))
+                return NVMTL_ISA_ERR_ARG;
+        }
+        memcpy(out_meta->entry_name, id->entry_name, entry_len + 1u);
+    } else {
+        (void)nvmtl_air_nir_cache_entry_name(id->ll, id->ll_len, id->stage, out_meta->entry_name);
+    }
     if (nvmtl_isa_sha256_bytes((const uint8_t *)(id->ll ? id->ll : ""), id->ll_len,
                                out_meta->input_ir_sha256) != 0)
         return NVMTL_ISA_ERR_ARG;

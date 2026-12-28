@@ -90,6 +90,7 @@ typedef struct {
     const char *fc_spec_str;          /* explicit FC spec string (may be NULL) */
     uint32_t gfx_binding_opts;        /* Wave 10: packed effective graphics binding limits (0 for compute) */
     const uint8_t *dylib_fingerprint; /* 32 bytes; from nvmtl_air_nir_cache_dylib_fingerprint() */
+    const char *entry_name;            /* optional explicit entry name; empty uses parsed AIR metadata */
 } nvmtl_air_nir_cache_id_t;
 
 /* Wave 10 graphics binding option packing: 14 bits (max_buffers[3:0] | max_scalars[7:4] |
