@@ -71,8 +71,20 @@ typedef enum {
     NVMTL_AIR_COMPUTE_ERR_DISPATCH_LIMIT = -64,
     NVMTL_AIR_COMPUTE_ERR_CAPTURE_FULL = -70,
     NVMTL_AIR_COMPUTE_ERR_CAPTURE_EMPTY = -71,
-    NVMTL_AIR_COMPUTE_ERR_CAPTURE_INVALID = -72
+    NVMTL_AIR_COMPUTE_ERR_CAPTURE_INVALID = -72,
+    NVMTL_AIR_COMPUTE_ERR_WRITE_PERMISSION = -73,
+    NVMTL_AIR_COMPUTE_ERR_BIND_ALIAS = -74
 } nvmtl_air_compute_status_t;
+
+typedef struct {
+    int status;
+    uint32_t binding_index;
+    uint32_t conflicting_binding_index;
+    uint64_t resource_id;
+    uint64_t required_bytes;
+    uint64_t available_bytes;
+    uint64_t alignment;
+} nvmtl_air_compute_diagnostic_t;
 
 typedef struct {
     uint32_t stage;
@@ -131,6 +143,7 @@ typedef struct {
     uint64_t buffer_base[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t buffer_offset[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t buffer_length[NVMTL_AIR_NVSC_MAX_BUFFERS];
+    uint64_t buffer_bound_length[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t buffer_required[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint32_t buffer_binding[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint32_t buffer_access[NVMTL_AIR_NVSC_MAX_BUFFERS];
@@ -160,6 +173,9 @@ void nvmtl_air_compute_capture_destroy(nvmtl_air_compute_capture_t *c);
  * (host pointer or synthetic test value), never a submitted GPU VA. */
 int nvmtl_air_compute_capture_resource_add(nvmtl_air_compute_capture_t *c,
                                            uint64_t id, uint64_t base, uint64_t length);
+int nvmtl_air_compute_capture_resource_add_access(nvmtl_air_compute_capture_t *c,
+                                                  uint64_t id, uint64_t base,
+                                                  uint64_t length, int writable);
 int nvmtl_air_compute_capture_resource_release(nvmtl_air_compute_capture_t *c,
                                                uint64_t id);
 int nvmtl_air_compute_capture_resource_refs(const nvmtl_air_compute_capture_t *c,
@@ -169,6 +185,9 @@ int nvmtl_air_compute_capture_set_pipeline(nvmtl_air_compute_capture_t *c,
 int nvmtl_air_compute_capture_bind_buffer(nvmtl_air_compute_capture_t *c,
                                           uint32_t index, uint64_t resource_id,
                                           uint64_t offset, uint64_t length);
+int nvmtl_air_compute_capture_bind_buffer_range(nvmtl_air_compute_capture_t *c,
+                                                uint32_t index, uint64_t resource_id,
+                                                uint64_t offset, uint64_t bound_length);
 int nvmtl_air_compute_capture_unbind_buffer(nvmtl_air_compute_capture_t *c,
                                             uint32_t index);
 int nvmtl_air_compute_capture_set_bytes(nvmtl_air_compute_capture_t *c,
