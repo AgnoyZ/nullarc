@@ -1,0 +1,12 @@
+--- a/src/nmplugin/nvmtl_air_decode.c
++++ b/src/nmplugin/nvmtl_air_decode.c
+@@ -6761,7 +6761,8 @@
+            strcmp(name, "air.compile_options") == 0 ||
+            strcmp(name, "air.sampler_states") == 0 ||
+            strcmp(name, "air.function_constants") == 0 ||
+-           strcmp(name, "air.visible_function_references") == 0;
++           strcmp(name, "air.visible_function_references") == 0 ||
++           strcmp(name, "air.source_file_name") == 0;
+ }
+ 
+ static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)

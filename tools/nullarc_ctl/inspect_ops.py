@@ -24,7 +24,7 @@ from . import common
 def read_sysctls(runner: common.CommandRunner, names: tuple[str, ...]) -> dict[str, int | str | None]:
     out: dict[str, int | str | None] = {}
     for name in names:
-        res = runner.run(["/usr/sbin/sysctl", "-n", name], timeout=10)
+        res = runner.run([common.tool_bin("SYSCTL", "/usr/sbin/sysctl"), "-n", name], timeout=10)
         if res.rc != 0 or not res.stdout:
             out[name] = None
             continue
@@ -38,17 +38,17 @@ def read_sysctls(runner: common.CommandRunner, names: tuple[str, ...]) -> dict[s
 
 def read_boot_args(runner: common.CommandRunner) -> tuple[str, str]:
     """Return ``(boot_args, source)`` from nvram or kern.bootargs."""
-    res = runner.run(["/usr/sbin/nvram", "boot-args"], timeout=10)
+    res = runner.run([common.tool_bin("NVRAM", "/usr/sbin/nvram"), "boot-args"], timeout=10)
     if res.rc == 0 and res.stdout:
         return common.normalize_boot_args(res.stdout), "nvram"
-    res2 = runner.run(["/usr/sbin/sysctl", "-n", "kern.bootargs"], timeout=10)
+    res2 = runner.run([common.tool_bin("SYSCTL", "/usr/sbin/sysctl"), "-n", "kern.bootargs"], timeout=10)
     if res2.rc == 0 and res2.stdout:
         return common.normalize_boot_args(res2.stdout), "sysctl:kern.bootargs"
     return "", "unavailable"
 
 
 def read_windowserver_pid(runner: common.CommandRunner) -> int | None:
-    res = runner.run(["/usr/bin/pgrep", "-x", "WindowServer"], timeout=10)
+    res = runner.run([common.tool_bin("PGREP", "/usr/bin/pgrep"), "-x", "WindowServer"], timeout=10)
     if res.rc != 0 or not res.stdout:
         return None
     first = res.stdout.splitlines()[0].strip()
@@ -56,11 +56,11 @@ def read_windowserver_pid(runner: common.CommandRunner) -> int | None:
 
 
 def read_os_info(runner: common.CommandRunner) -> dict[str, str]:
-    ver = runner.run(["/usr/bin/sw_vers", "-productVersion"], timeout=10).stdout
-    bld = runner.run(["/usr/bin/sw_vers", "-buildVersion"], timeout=10).stdout
-    rel = runner.run(["/usr/bin/uname", "-r"], timeout=10).stdout
-    kern = runner.run(["/usr/bin/uname", "-v"], timeout=10).stdout
-    arch = runner.run(["/usr/bin/uname", "-m"], timeout=10).stdout
+    ver = runner.run([common.tool_bin("SW_VERS", "/usr/bin/sw_vers"), "-productVersion"], timeout=10).stdout
+    bld = runner.run([common.tool_bin("SW_VERS", "/usr/bin/sw_vers"), "-buildVersion"], timeout=10).stdout
+    rel = runner.run([common.tool_bin("UNAME", "/usr/bin/uname"), "-r"], timeout=10).stdout
+    kern = runner.run([common.tool_bin("UNAME", "/usr/bin/uname"), "-v"], timeout=10).stdout
+    arch = runner.run([common.tool_bin("UNAME", "/usr/bin/uname"), "-m"], timeout=10).stdout
     return {
         "product_version": ver,
         "build_version": bld,
@@ -108,7 +108,7 @@ def collect_live_trust_images(runner: common.CommandRunner) -> list[dict[str, An
 # --------------------------------------------------------------------------- #
 
 def check_phxbringup(runner: common.CommandRunner) -> tuple[common.CheckResult, dict[str, Any]]:
-    res = runner.run(["/usr/sbin/ioreg", "-r", "-c", "PhxBringup", "-d", "1"], timeout=10)
+    res = runner.run([common.tool_bin("IOREG", "/usr/sbin/ioreg"), "-r", "-c", "PhxBringup", "-d", "1"], timeout=10)
     if res.rc != 0 or "PhxBringup" not in res.stdout:
         return (
             common.CheckResult(
@@ -186,7 +186,7 @@ def check_vcn_fw(bringup_props: dict[str, Any]) -> common.CheckResult:
 
 
 def check_loaded_kexts(runner: common.CommandRunner) -> tuple[common.CheckResult, dict[str, dict[str, str]]]:
-    res = runner.run(["/usr/sbin/kextstat"], timeout=15)
+    res = runner.run([common.tool_bin("KEXTSTAT", "/usr/sbin/kextstat")], timeout=15)
     if res.rc != 0:
         return (
             common.CheckResult("kexts", "FAIL", f"kextstat failed (rc={res.rc})", {"stderr": res.stderr}),
@@ -1023,7 +1023,7 @@ def _detect_local_pii_tokens(runner: common.CommandRunner) -> tuple[tuple[str, .
                 hosts.add(h.split(".", 1)[0])
 
     serials: set[str] = set()
-    res = runner.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], timeout=10)
+    res = runner.run([common.tool_bin("IOREG", "/usr/sbin/ioreg"), "-rd1", "-c", "IOPlatformExpertDevice"], timeout=10)
     if res.rc == 0 and res.stdout:
         props = common.parse_ioreg_properties(res.stdout)
         for key in ("IOPlatformSerialNumber", "IOPlatformUUID"):
@@ -1074,7 +1074,7 @@ def run_diag(
     ota_report = run_ota_check(runner)
 
     # Collect PhxAccel / NMXAccel safe subset from ioreg
-    accel_res = runner.run(["/usr/sbin/ioreg", "-r", "-c", "NMXAccel", "-d", "1"], timeout=10)
+    accel_res = runner.run([common.tool_bin("IOREG", "/usr/sbin/ioreg"), "-r", "-c", "NMXAccel", "-d", "1"], timeout=10)
     accel_props = common.parse_ioreg_properties(accel_res.stdout) if accel_res.rc == 0 else {}
     accel_summary = {
         k: accel_props.get(k)

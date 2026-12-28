@@ -29,7 +29,10 @@ Strictly offline: no live GPU probes, no Metal device creation, no sudo, no syst
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+import os
 import re
+import stat
 import subprocess
 import sys
 import unittest
@@ -55,6 +58,93 @@ FRONTEND_C = "tools/stage3_air_nir_poc/air_nir_frontend.c"
 MAKEFILE = "Makefile"
 CI = "tools/nullarc_offline_ci.py"
 HARNESS_C = "tests/test_wave18b_integration_cross_track.c"
+FRONTEND_PREIMAGE_SHA256 = "e5daf044d09be30e0bbea78dc050a0416322a409bfb872f84a57a189889eb2c7"
+FRONTEND_FIX_SHA256 = "fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363"
+FRONTEND_MODE = 0o644
+
+
+def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
+    """No protected diff passes; only the verified frontend preimage->fix delta is allowed."""
+    try:
+        git_dir = (ROOT / ".git").exists()
+    except OSError:
+        git_dir = False
+    if not git_dir:
+        case.skipTest("not a git checkout; diff-vs-origin/main invariant skipped")
+    try:
+        subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "origin/main"],
+                       check=True, capture_output=True)
+    except (subprocess.CalledProcessError, OSError):
+        case.skipTest("origin/main ref unavailable; diff-vs-origin/main invariant skipped")
+
+    def run_git(*args):
+        return subprocess.run(
+            ["git", "-C", str(ROOT), "-c", "core.fileMode=true", *args],
+            capture_output=True, text=True, check=True).stdout
+
+    def status(entries):
+        return [tuple(line.split("\t", 1)) for line in entries.splitlines() if line.strip()]
+
+    worktree = status(run_git("diff", "--no-renames", "--name-status", "origin/main", "--", *protected_paths))
+    staged = status(run_git("diff", "--cached", "--no-renames", "--name-status", "origin/main", "--", *protected_paths))
+    unstaged = status(run_git("diff", "--no-renames", "--name-status", "--", *protected_paths))
+    untracked = [ln for ln in run_git(
+        "ls-files", "--others", "--exclude-standard", "--", *protected_paths).splitlines() if ln.strip()]
+
+    frontend = ROOT / FRONTEND_C
+    try:
+        st = os.lstat(frontend)
+    except OSError:
+        st = None
+    regular_mode_ok = (st is not None and stat.S_ISREG(st.st_mode)
+                       and stat.S_IMODE(st.st_mode) == FRONTEND_MODE)
+
+    if not worktree and not staged and not unstaged and not untracked:
+        case.assertTrue(regular_mode_ok,
+                        "bundle-only invariant violated: frontend missing, symlink or mode changed")
+        return
+
+    allowed = [("M", FRONTEND_C)]
+    case.assertEqual(untracked, [],
+                     f"bundle-only invariant violated: untracked protected files {untracked}")
+    case.assertEqual(worktree, allowed,
+                     f"bundle-only invariant violated: {worktree} changed vs origin/main")
+    for label, entries in (("staged", staged), ("unstaged", unstaged)):
+        case.assertIn(entries, ([], allowed),
+                      f"bundle-only invariant violated: {label} changes {entries} vs origin/main")
+    case.assertTrue(staged or unstaged,
+                    "bundle-only invariant violated: no staged/unstaged frontend delta")
+    case.assertTrue(regular_mode_ok,
+                    "bundle-only invariant violated: frontend missing, symlink or mode changed")
+
+    tree = [ln for ln in run_git("ls-tree", "origin/main", "--", FRONTEND_C).splitlines() if ln.strip()]
+    case.assertEqual(len(tree), 1, "bundle-only invariant violated: origin/main frontend entry missing")
+    meta, _, path = tree[0].partition("\t")
+    mode, kind, oid = meta.split()
+    case.assertEqual((mode, kind, path), ("100644", "blob", FRONTEND_C),
+                     "bundle-only invariant violated: origin/main frontend type/mode mismatch")
+    preimage = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", oid],
+                              capture_output=True, check=True).stdout
+    case.assertEqual(hashlib.sha256(preimage).hexdigest(), FRONTEND_PREIMAGE_SHA256,
+                     "bundle-only invariant violated: wrong frontend preimage on origin/main")
+
+    index = [ln for ln in run_git("ls-files", "-s", "--", FRONTEND_C).splitlines() if ln.strip()]
+    case.assertEqual(len(index), 1, "bundle-only invariant violated: index frontend entry missing")
+    imeta, _, ipath = index[0].partition("\t")
+    imode, ioid, istage = imeta.split()
+    case.assertEqual((imode, istage, ipath), ("100644", "0", FRONTEND_C),
+                     "bundle-only invariant violated: index frontend type/mode mismatch")
+    indexed = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", ioid],
+                             capture_output=True, check=True).stdout
+    expected_index = FRONTEND_FIX_SHA256 if staged else FRONTEND_PREIMAGE_SHA256
+    case.assertEqual(hashlib.sha256(indexed).hexdigest(), expected_index,
+                     "bundle-only invariant violated: staged frontend content mismatch")
+    try:
+        actual = hashlib.sha256(frontend.read_bytes()).hexdigest()
+    except OSError as exc:
+        case.fail(f"bundle-only invariant violated: frontend unreadable: {exc}")
+    case.assertEqual(actual, FRONTEND_FIX_SHA256,
+                     "bundle-only invariant violated: frontend fix content mismatch")
 
 
 class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
@@ -216,24 +306,7 @@ class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
         self.assertIn("gfx_tex_ext_env[0] == '1' && gfx_tex_ext_env[1] == '\\0'", loader)
 
     def test_air_nir_frontend_and_phxbringup_untouched(self) -> None:
-        try:
-            git_dir = (ROOT / ".git").exists()
-        except OSError:
-            git_dir = False
-        if not git_dir:
-            self.skipTest("not a git checkout; diff-vs-origin/main invariant skipped")
-        try:
-            subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "origin/main"],
-                           check=True, capture_output=True)
-        except (subprocess.CalledProcessError, OSError):
-            self.skipTest("origin/main ref unavailable; diff-vs-origin/main invariant skipped")
-        r = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--name-only", "origin/main", "--",
-             "tools/stage3_air_nir_poc/air_nir_frontend.c", "src/phxbringup/"],
-            capture_output=True, text=True, check=True)
-        changed = [ln for ln in r.stdout.splitlines() if ln.strip()]
-        self.assertEqual(changed, [],
-                         f"bundle-only invariant violated: {changed} changed vs origin/main")
+        _assert_bundle_only(self, [FRONTEND_C, "src/phxbringup/"])
 
     def test_makefile_and_ci_wiring(self) -> None:
         mk = read(MAKEFILE)

@@ -610,7 +610,10 @@ def build_suite_catalog() -> List[SuiteSpec]:
             name="wave13-nm2-windowed-present-attach-fix",
             group="native-metal",
             command=("make", "-j1", "test-wave13-nm2"),
-            description="W13-NM2 windowed first-frame orderFront present attach classification, headless no-false-positive & thread-safety",
+            description=(
+                "W13-NM2 pure-CPU simulated first-frame attach classification, injected queries, "
+                "offline load-record guard, link/entry preflight; manual real-window entry not run"
+            ),
             uses_make=True,
         ),
         SuiteSpec(

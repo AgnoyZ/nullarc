@@ -952,7 +952,7 @@ static void expect_bad(const fixture_t *fx, uint32_t flags, int want,
                        const char *label)
 {
     nvmtl_air_decode_info_t info;
-    nvmtl_air_sem_module_t mod;
+    static nvmtl_air_sem_module_t mod;
     nvmtl_air_decode_error_t err;
     const int rc = decode_fx(fx, flags, &info, &mod, &err);
     g_checks++;
@@ -996,7 +996,7 @@ static void test_positive_decode(void)
     meta_handles_t h;
     fixture_t fx;
     nvmtl_air_decode_info_t info;
-    nvmtl_air_sem_module_t mod;
+    static nvmtl_air_sem_module_t mod;
     nvmtl_air_decode_error_t err;
     char text[NVMTL_AIR_SEM_MAX_TEXT];
     size_t len = 0;
@@ -1066,7 +1066,7 @@ static void test_positive_decode(void)
     /* Wrapped container decodes to the same text. */
     fixture_t wrapped;
     wrap_fixture(&fx, &wrapped);
-    nvmtl_air_sem_module_t wmod;
+    static nvmtl_air_sem_module_t wmod;
     char wtext[NVMTL_AIR_SEM_MAX_TEXT];
     size_t wlen = 0;
     CHECK_EQ(decode_text_fx(&wrapped, NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS, &wmod,
@@ -1255,7 +1255,7 @@ static void test_observable_results(void)
     meta_handles_t h;
     fixture_t fx;
     nvmtl_air_decode_info_t info;
-    nvmtl_air_sem_module_t mod;
+    static nvmtl_air_sem_module_t mod;
     nvmtl_air_decode_error_t err;
 
     /* A: in-place add 1 wraps 0xffffffff -> 0. */
@@ -1586,7 +1586,7 @@ static void test_negative_decode(void)
         /* The fragment path is rejected for buffer ops: either the stage check
          * (UNSUPPORTED_SEMANTIC) or the pre-existing fragment output check. */
         nvmtl_air_decode_info_t info;
-        nvmtl_air_sem_module_t mod;
+        static nvmtl_air_sem_module_t mod;
         nvmtl_air_decode_error_t err;
         int rc = decode_fx(&fx2, NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS, &info, &mod, &err);
         CHECK(rc == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC ||
@@ -1601,7 +1601,7 @@ static void test_negative_decode(void)
         fixture_t t = fx;
         t.size = cut;
         nvmtl_air_decode_info_t info;
-        nvmtl_air_sem_module_t mod;
+        static nvmtl_air_sem_module_t mod;
         nvmtl_air_decode_error_t err;
         const int rc = decode_fx(&t, NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
                                  &info, &mod, &err);
@@ -1716,7 +1716,7 @@ static void test_frontend(void)
     meta_handles_t h;
     fixture_t fx;
     nvmtl_air_decode_info_t info;
-    nvmtl_air_sem_module_t mod;
+    static nvmtl_air_sem_module_t mod;
     nvmtl_air_decode_error_t err;
     char text[NVMTL_AIR_SEM_MAX_TEXT];
     size_t len = 0;
