@@ -133,8 +133,9 @@ static int cap_validate_summary_fields(const nvmtl_air_compute_pipeline_info_t *
             cap_err(err, err_len, "NVSC buffer access is invalid");
             return 0;
         }
-        if (in->buffer_type_size[i] != 4u || in->buffer_type_align[i] != 4u) {
-            cap_err(err, err_len, "NVSC buffer type size/alignment must be 4/4");
+        if (in->buffer_type_size[i] != 4u || in->buffer_type_align[i] < 4u ||
+            (in->buffer_type_align[i] & (in->buffer_type_align[i] - 1u)) != 0u) {
+            cap_err(err, err_len, "NVSC buffer type size/alignment must be 4 and a power of two >= 4");
             return 0;
         }
         if ((in->buffer_flags[i] & ~(uint32_t)(NVMTL_AIR_NVSC_BUFFER_FLAG_ACCESSED |
@@ -498,6 +499,7 @@ typedef struct {
     uint64_t length;
     uint32_t app_live;
     uint32_t refs;
+    int writable;
 } cap_resource_t;
 
 typedef struct {
@@ -506,6 +508,7 @@ typedef struct {
     uint64_t offset;
     uint64_t length;
     uint64_t base;
+    uint64_t bound_length;
 } cap_binding_t;
 
 typedef struct {
@@ -581,12 +584,19 @@ void nvmtl_air_compute_capture_destroy(nvmtl_air_compute_capture_t *c)
 int nvmtl_air_compute_capture_resource_add(nvmtl_air_compute_capture_t *c,
                                            uint64_t id, uint64_t base, uint64_t length)
 {
-    if (!c || !id || !base || !length) return NVMTL_AIR_COMPUTE_ERR_ARG;
+    return nvmtl_air_compute_capture_resource_add_access(c, id, base, length, 1);
+}
+
+int nvmtl_air_compute_capture_resource_add_access(nvmtl_air_compute_capture_t *c,
+                                                  uint64_t id, uint64_t base,
+                                                  uint64_t length, int writable)
+{
+    if (!c || !id || !base || !length || (writable != 0 && writable != 1)) return NVMTL_AIR_COMPUTE_ERR_ARG;
     cap_resource_t *r = cap_resource_find(c->resources, id);
     if (r) {
         if (!cap_resource_live(r))
             return NVMTL_AIR_COMPUTE_ERR_RESOURCE_LIFETIME;
-        if (r->base != base || r->length != length)
+        if (r->base != base || r->length != length || r->writable != writable)
             return NVMTL_AIR_COMPUTE_ERR_RESOURCE;
         r->app_live = 1u;
         return NVMTL_AIR_COMPUTE_OK;
@@ -600,6 +610,7 @@ int nvmtl_air_compute_capture_resource_add(nvmtl_air_compute_capture_t *c,
             c->resources[i].length = length;
             c->resources[i].app_live = 1u;
             c->resources[i].refs = 0u;
+            c->resources[i].writable = writable;
             return NVMTL_AIR_COMPUTE_OK;
         }
     }
@@ -643,16 +654,25 @@ int nvmtl_air_compute_capture_bind_buffer(nvmtl_air_compute_capture_t *c,
                                           uint32_t index, uint64_t resource_id,
                                           uint64_t offset, uint64_t length)
 {
-    if (!c || index >= NVMTL_AIR_COMPUTE_MAX_BINDINGS ||
-        index >= NVMTL_AIR_COMPUTE_MAX_BINDINGS)
+    if (!c || index >= NVMTL_AIR_COMPUTE_MAX_BINDINGS) return NVMTL_AIR_COMPUTE_ERR_BIND_INDEX;
+    cap_resource_t *r = cap_resource_find(c->resources, resource_id);
+    if (!r) return NVMTL_AIR_COMPUTE_ERR_BIND_LIFETIME;
+    if (length != 0u && length != r->length) return NVMTL_AIR_COMPUTE_ERR_BIND_BOUNDS;
+    if (offset > r->length) return NVMTL_AIR_COMPUTE_ERR_BIND_BOUNDS;
+    return nvmtl_air_compute_capture_bind_buffer_range(c, index, resource_id, offset, r->length - offset);
+}
+
+int nvmtl_air_compute_capture_bind_buffer_range(nvmtl_air_compute_capture_t *c,
+                                                uint32_t index, uint64_t resource_id,
+                                                uint64_t offset, uint64_t bound_length)
+{
+    if (!c || index >= NVMTL_AIR_COMPUTE_MAX_BINDINGS)
         return NVMTL_AIR_COMPUTE_ERR_BIND_INDEX;
     cap_resource_t *r = cap_resource_find(c->resources, resource_id);
     if (!r) return NVMTL_AIR_COMPUTE_ERR_BIND_LIFETIME;
-    if (length != 0u && length != r->length)
-        return NVMTL_AIR_COMPUTE_ERR_BIND_BOUNDS;
     if (!cap_resource_live(r))
         return NVMTL_AIR_COMPUTE_ERR_BIND_LIFETIME;
-    if (offset >= r->length) return NVMTL_AIR_COMPUTE_ERR_BIND_BOUNDS;
+    if (offset > r->length || bound_length > r->length - offset || bound_length == 0u) return NVMTL_AIR_COMPUTE_ERR_BIND_BOUNDS;
     if ((offset & 3u) != 0u) return NVMTL_AIR_COMPUTE_ERR_BIND_ALIGN;
     cap_binding_t *b = &c->binds[index];
     if (b->bound) {
@@ -664,6 +684,7 @@ int nvmtl_air_compute_capture_bind_buffer(nvmtl_air_compute_capture_t *c,
     b->offset = offset;
     b->length = r->length;
     b->base = r->base;
+    b->bound_length = bound_length;
     r->refs++;
     return NVMTL_AIR_COMPUTE_OK;
 }
@@ -742,16 +763,13 @@ int nvmtl_air_compute_capture_dispatch(nvmtl_air_compute_capture_t *c,
                 tg[0], tg[1], tg[2], p->info.tg[0], p->info.tg[1], p->info.tg[2]);
         return NVMTL_AIR_COMPUTE_ERR_DISPATCH_TG;
     }
-    if (p->info.has_thread_position &&
-        (grid[1] != 1u || grid[2] != 1u || tg[1] != 1u || tg[2] != 1u)) {
-        cap_err(err, err_len,
-                "thread_position_in_grid scalar subset requires a one-dimensional grid/threadgroup");
-        return NVMTL_AIR_COMPUTE_ERR_DISPATCH_GRID;
-    }
     uint64_t x_threads = 0u, total = 0u;
     if (!cap_mul_u64(grid[0], tg[0], &x_threads) || x_threads > UINT32_MAX ||
-        !cap_mul_u64(x_threads, grid[1], &total) ||
-        !cap_mul_u64(total, grid[2], &total)) {
+        !cap_mul_u64(grid[0], tg[0], &total) ||
+        !cap_mul_u64(total, grid[1], &total) ||
+        !cap_mul_u64(total, grid[2], &total) ||
+        !cap_mul_u64(total, tg[1], &total) ||
+        !cap_mul_u64(total, tg[2], &total)) {
         cap_err(err, err_len, "dispatch thread count overflows");
         return NVMTL_AIR_COMPUTE_ERR_DISPATCH_GRID;
     }
@@ -785,25 +803,36 @@ int nvmtl_air_compute_capture_dispatch(nvmtl_air_compute_capture_t *c,
             cap_err(err, err_len, "bound buffer %u resource lifetime is not live", i);
             return NVMTL_AIR_COMPUTE_ERR_BIND_LIFETIME;
         }
+        if (p->info.buffer_access[i] != NVMTL_AIR_NVSC_ACCESS_READ && !r->writable) {
+            cap_err(err, err_len, "buffer %u resource %llu is not writable", i, (unsigned long long)b->resource_id);
+            return NVMTL_AIR_COMPUTE_ERR_WRITE_PERMISSION;
+        }
         const uint64_t align = p->info.buffer_type_align[i];
-        if (align == 0u || (b->offset & (align - 1u)) != 0u) {
+        if (align == 0u || (align & (align - 1u)) != 0u || b->base > UINT64_MAX - b->offset ||
+            ((b->base + b->offset) % align) != 0u || ((b->base + b->offset) & 3u) != 0u) {
             cap_err(err, err_len, "buffer %u offset %llu is not aligned to %llu",
                     i, (unsigned long long)b->offset, (unsigned long long)align);
             return NVMTL_AIR_COMPUTE_ERR_BIND_ALIGN;
         }
-        uint64_t required = 4u;
+        uint64_t required = p->info.buffer_type_size[i];
         if (p->info.buffer_flags[i] & NVMTL_AIR_NVSC_BUFFER_FLAG_THREAD_EXTENT) {
-            if (!cap_mul_u64(x_threads, 4u, &required)) {
+            if (!cap_mul_u64(total, p->info.buffer_type_size[i], &required)) {
                 cap_err(err, err_len, "buffer %u required byte range overflows", i);
                 return NVMTL_AIR_COMPUTE_ERR_DISPATCH_BOUNDS;
             }
         }
-        if (b->offset > b->length || required > b->length - b->offset) {
+        if (b->offset > b->length || b->bound_length > b->length - b->offset ||
+            required > b->bound_length) {
             cap_err(err, err_len,
                     "buffer %u range [%llu,+%llu) exceeds bound length %llu",
                     i, (unsigned long long)b->offset,
-                    (unsigned long long)required, (unsigned long long)b->length);
+                    (unsigned long long)required, (unsigned long long)b->bound_length);
             return NVMTL_AIR_COMPUTE_ERR_DISPATCH_BOUNDS;
+        }
+        if (b->base > UINT64_MAX - b->offset ||
+            required > UINT64_MAX - (b->base + b->offset)) {
+            cap_err(err, err_len, "buffer %u capture range overflows", i);
+            return NVMTL_AIR_COMPUTE_ERR_BIND_BOUNDS;
         }
         uint64_t va = 0u;
         if (!cap_mul_u64(1u, b->base, &va) || va > UINT64_MAX - b->offset) {
@@ -815,9 +844,26 @@ int nvmtl_air_compute_capture_dispatch(nvmtl_air_compute_capture_t *c,
         rec.buffer_offset[i] = b->offset;
         rec.buffer_length[i] = b->length;
         rec.buffer_required[i] = required;
+        rec.buffer_bound_length[i] = b->bound_length;
         rec.buffer_binding[i] = idx;
         rec.buffer_access[i] = p->info.buffer_access[i];
         rec.buffer_flags[i] = p->info.buffer_flags[i];
+    }
+    for (uint32_t i = 0; i < p->info.n_buffers; i++) {
+        const uint64_t a0 = rec.buffer_base[i] + rec.buffer_offset[i];
+        const uint64_t a1 = a0 + rec.buffer_required[i];
+        for (uint32_t j = 0; j < p->info.n_buffers; j++) {
+            if (i == j) continue;
+            const uint64_t b0 = rec.buffer_base[j] + rec.buffer_offset[j];
+            const uint64_t b1 = b0 + rec.buffer_required[j];
+            if ((p->info.buffer_access[j] != NVMTL_AIR_NVSC_ACCESS_READ ||
+                 p->info.buffer_access[i] != NVMTL_AIR_NVSC_ACCESS_READ) &&
+                rec.buffer_required[i] <= UINT64_MAX - a0 &&
+                rec.buffer_required[j] <= UINT64_MAX - b0 && a0 < b1 && b0 < a1) {
+                cap_err(err, err_len, "buffer %u overlaps writable binding %u", i, j);
+                return NVMTL_AIR_COMPUTE_ERR_BIND_ALIAS;
+            }
+        }
     }
     for (uint32_t i = 0; i < p->info.n_scalars; i++) {
         const uint32_t idx = p->info.scalar_binding[i];
@@ -988,7 +1034,9 @@ int nvmtl_air_compute_capture_validate(const nvmtl_air_compute_capture_t *c,
                 return NVMTL_AIR_COMPUTE_ERR_BIND_LIFETIME;
             }
             if (r->buffer_offset[i] > r->buffer_length[i] ||
-                r->buffer_required[i] > r->buffer_length[i] - r->buffer_offset[i]) {
+                r->buffer_offset[i] > r->buffer_length[i] ||
+                r->buffer_required[i] > r->buffer_bound_length[i] ||
+                r->buffer_bound_length[i] > r->buffer_length[i] - r->buffer_offset[i]) {
                 cap_err(err, err_len, "dispatch %u buffer %u bounds are invalid", d, i);
                 return NVMTL_AIR_COMPUTE_ERR_DISPATCH_BOUNDS;
             }
@@ -1047,6 +1095,8 @@ const char *nvmtl_air_compute_status_str(int status)
     case NVMTL_AIR_COMPUTE_ERR_CAPTURE_FULL: return "capture full";
     case NVMTL_AIR_COMPUTE_ERR_CAPTURE_EMPTY: return "capture empty";
     case NVMTL_AIR_COMPUTE_ERR_CAPTURE_INVALID: return "capture invalid";
+    case NVMTL_AIR_COMPUTE_ERR_WRITE_PERMISSION: return "resource is not writable";
+    case NVMTL_AIR_COMPUTE_ERR_BIND_ALIAS: return "writable buffer ranges overlap";
     default: return "unknown";
     }
 }
