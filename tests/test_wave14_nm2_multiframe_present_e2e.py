@@ -105,7 +105,7 @@ class Wave14Nm2ContractTests(unittest.TestCase):
         self.assertIn("entry->has_second = 1;", objc_c)
         self.assertIn("entry->forced_status = (int)NVMTL_NATIVE_BUS_OBJC_STATUS_ERR_STATE;", objc_c)
         # G2 wait/signal event sync and host event propagation.
-        vk = read("src/nmplugin/nvmtl_vk.c")
+        vk = read("src/nmplugin/nvmtl_vk.c") + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         drv_h = read("src/nmplugin/nvmtl_native_driver.h")
         self.assertIn("nvmtl_vk_native_render_g2_commit_ex", drv_h)
         self.assertIn("nvmtl_vk_native_event_host_signal", drv_h)

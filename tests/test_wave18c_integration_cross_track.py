@@ -251,7 +251,7 @@ class Wave18cIntegrationSourceContract(unittest.TestCase):
             self.assertIn(tok, objs, f"NVMTLObjects.m missing full-plane upload wiring: {tok}")
         self.assertNotIn("nvmtl_vk_native_buf_mark_cpu_upload(root->_g2NativeBuf);", objs)
         # Backwards-compatible 1-arg entry stays fail-closed (partial upload never clears desync).
-        self.assertIn("nvmtl_vk_native_buf_mark_cpu_upload_ex(p, 0);", read("src/nmplugin/nvmtl_vk.c"))
+        self.assertIn("nvmtl_vk_native_buf_mark_cpu_upload_ex(p, 0);", read("src/nmplugin/nvmtl_vk.c") + read("src/nmplugin/nvmtl_native_vk_runtime.c"))
 
     def test_mp_refuse_log_contract_and_frozen_invariants(self) -> None:
         objs = read("src/nmplugin/NVMTLObjects.m")

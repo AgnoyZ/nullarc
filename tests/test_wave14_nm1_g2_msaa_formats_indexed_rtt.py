@@ -120,7 +120,7 @@ class Wave14Nm1G2Tests(unittest.TestCase):
         self.assertIn("uint64_t sampled_va[8]", read(RT_H))
         self.assertIn("nvmtl_g2_runtime_capture_color0_shadow_span", read(RT_H))
         # Shadow-diff[g2] start uses the shadow span API and forwards shadow_bytes.
-        vk = read("src/nmplugin/nvmtl_vk.c")
+        vk = read("src/nmplugin/nvmtl_vk.c") + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.assertIn("nvmtl_g2_runtime_capture_color0_shadow_span(cap, &span)", vk)
         self.assertIn("nvmtl_g2_runtime_capture_override_color0_va(cap, s->shadow_gpu_va, (uint64_t)s->buf_bytes)", vk)
 
