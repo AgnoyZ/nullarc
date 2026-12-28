@@ -1344,6 +1344,98 @@ static void runProductionLateConcurrentCreate(LateRegisterFn nmxvtRegister,
     printf("production-late-concurrent-create: OK threads=%d\n", kThreads);
 }
 
+void runPropertyAndLifecycleChecks(VtMockEncodeTransport &transport) {
+    const void *specKeys[1] = {
+        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+    };
+    const void *specVals[1] = {kCFBooleanTrue};
+    CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    CaptureCtx cap;
+    VTCompressionSessionRef session = nullptr;
+    OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360, kCMVideoCodecType_H264,
+                                             spec, nullptr, kCFAllocatorDefault, &onEncodedFrame,
+                                             &cap, &session);
+    CFRelease(spec);
+    assert(st == noErr && session != nullptr);
+
+    // Invalid numeric properties must fail cleanly with kVTParameterErr.
+    double nanVal = NAN;
+    CFNumberRef nanNum = CFNumberCreate(nullptr, kCFNumberDoubleType, &nanVal);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, nanNum) ==
+           kVTParameterErr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ConstantBitRate, nanNum) ==
+           kVTParameterErr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, nanNum) ==
+           kVTParameterErr);
+    CFRelease(nanNum);
+
+    // CBR -> VBR transition clears ConstantBitRate reporting.
+    int32_t cbr = 3000000;
+    CFNumberRef cbrNum = CFNumberCreate(nullptr, kCFNumberSInt32Type, &cbr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ConstantBitRate, cbrNum) ==
+           noErr);
+    CFRelease(cbrNum);
+    CFNumberRef cbrRead = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_ConstantBitRate,
+                                 kCFAllocatorDefault, &cbrRead) == noErr);
+    assert(cbrRead != nullptr);
+    CFRelease(cbrRead);
+
+    int32_t abr = 4000000;
+    CFNumberRef abrNum = CFNumberCreate(nullptr, kCFNumberSInt32Type, &abr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, abrNum) ==
+           noErr);
+    CFRelease(abrNum);
+    CFNumberRef cbrAfter = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_ConstantBitRate,
+                                 kCFAllocatorDefault, &cbrAfter) != noErr);
+    assert(cbrAfter == nullptr);
+
+    // CopyProperty matches declared RW properties.
+    double q = 0.75;
+    CFNumberRef qNum = CFNumberCreate(nullptr, kCFNumberDoubleType, &q);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qNum) == noErr);
+    CFRelease(qNum);
+    CFNumberRef qRead = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_Quality, kCFAllocatorDefault,
+                                 &qRead) == noErr);
+    double qActual = -1.0;
+    assert(qRead && CFNumberGetValue(qRead, kCFNumberDoubleType, &qActual) && qActual == 0.75);
+    CFRelease(qRead);
+
+    assert(VTSessionSetProperty(session,
+                                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                kCFBooleanTrue) == noErr);
+    CFBooleanRef spRead = nullptr;
+    assert(VTSessionCopyProperty(session,
+                                 kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                 kCFAllocatorDefault, &spRead) == noErr);
+    assert(spRead == kCFBooleanTrue);
+    CFRelease(spRead);
+
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode,
+                                kVTH264EntropyMode_CABAC) == noErr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                                kVTProfileLevel_H264_High_AutoLevel) == noErr);
+
+    // Open session by encoding one frame, then confirm immutable SPS/PPS properties are rejected.
+    CVPixelBufferRef pb =
+        makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                           nullptr, nullptr, nullptr) == noErr);
+    CVPixelBufferRelease(pb);
+    assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode,
+                                kVTH264EntropyMode_CAVLC) == kVTPropertyNotSupportedErr);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                                kVTProfileLevel_H264_Main_AutoLevel) == kVTPropertyNotSupportedErr);
+    (void)transport;
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1445,6 +1537,7 @@ int main(int argc, char **argv) {
     runEncoderErrorPathTokenContract(transport);
     runResolutionMatrix(transport);
     runForcedFallbackAfterLtrc(transport, calls);
+    runPropertyAndLifecycleChecks(transport);
 
     // Static CoreMedia encoder factory contract (used by PhxVcnVideoEncoder_CreateInstance in the
     // plug-in shim). Unsupported/null calls fail closed; H.264 and HEVC return a real object and

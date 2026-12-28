@@ -268,12 +268,20 @@ int H264Decoder::decodePicture(const H264Picture &pic, const std::vector<uint8_t
         return -EBUSY;
 
     reclaimInactiveDpbBuffers(pic);
+    const bool hadTarget = (slots_[pic.slotIndex].buffer.handle != 0);
+    const bool hadDpb = (slots_[pic.slotIndex].dpbBuffer.handle != 0);
+    auto rollbackPreSubmit = [&]() {
+        if (!hadTarget)
+            recycleTargetBuffer(pic.slotIndex);
+        if (!hadDpb)
+            recycleDpbBuffer(pic.slotIndex);
+    };
     rc = acquireTargetBuffer(pic.slotIndex, codedWidth_, codedHeight_);
     if (rc != 0)
         return rc;
     rc = ensureDpbBuffer(pic.slotIndex, codedWidth_, codedHeight_);
     if (rc != 0) {
-        recycleTargetBuffer(pic.slotIndex);
+        rollbackPreSubmit();
         return rc;
     }
 
@@ -283,8 +291,10 @@ int H264Decoder::decodePicture(const H264Picture &pic, const std::vector<uint8_t
     uint32_t numRefs = 0;
     for (uint32_t idx = 0; idx < pic.referenceSlotCount; idx++) {
         const uint8_t refSlot = pic.refSlotIndex[idx];
-        if (refSlot >= H264Parser::kMaxDpbSlots || slots_[refSlot].dpbBuffer.handle == 0)
+        if (refSlot >= H264Parser::kMaxDpbSlots || slots_[refSlot].dpbBuffer.handle == 0) {
+            rollbackPreSubmit();
             return -EINVAL;
+        }
         refSurfaces[numRefs] = slots_[refSlot].dpbSurface;
         refIds[numRefs] = refSlot;
         numRefs++;
@@ -296,12 +306,16 @@ int H264Decoder::decodePicture(const H264Picture &pic, const std::vector<uint8_t
     phx_vcn_msg::MessageAvc avcMsg{};
     phx_vcn_msg::AvcIts avcIts{};
     uint32_t dpbArraySize = 0;
-    if (!buildAvcMessage(pic, avcMsg, avcIts, dpbArraySize))
+    if (!buildAvcMessage(pic, avcMsg, avcIts, dpbArraySize)) {
+        rollbackPreSubmit();
         return -EINVAL;
+    }
 
     rc = ensureBitstreamBuffer(auBytes.size());
-    if (rc != 0)
+    if (rc != 0) {
+        rollbackPreSubmit();
         return rc;
+    }
     memcpy(bitstreamBuf_.cpu, auBytes.data(), auBytes.size());
     transport_.flushCpuWrites(bitstreamBuf_, 0, auBytes.size());
 
