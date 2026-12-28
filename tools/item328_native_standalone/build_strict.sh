@@ -14,9 +14,8 @@
 # bundling or legacy fallback are used.
 #
 # Usage:
-#   sh tools/item328_native_standalone/build_strict.sh [Vulkan-Headers include dir] [output dir]
+#   sh tools/item328_native_standalone/build_strict.sh [output dir]
 # Env:
-#   VULKAN_HEADERS / VULKAN_HEADERS_INCLUDE  fallback include directory
 #   ITEM328_OUT                              fallback output directory
 #   MESA_DIR / MESA_BUILD                    optional: also build the production
 #                                            libnullarc_air_nir.dylib via the
@@ -30,14 +29,9 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 
-VK=${1:-${VULKAN_HEADERS:-${VULKAN_HEADERS_INCLUDE:-${HOME}/gpu/Vulkan-Headers/include}}}
-OUT=${2:-${ITEM328_OUT:-"$root/build/item328_native_standalone"}}
+OUT=${1:-${ITEM328_OUT:-"$root/build/item328_native_standalone"}}
 CC=${CC:-xcrun clang}
 
-if [ ! -r "$VK/vulkan/vulkan_core.h" ]; then
-    echo "build_strict.sh: Vulkan headers not found at $VK (set VULKAN_HEADERS)" >&2
-    exit 2
-fi
 if [ ! -r "$here/strict_config.h" ]; then
     echo "build_strict.sh: missing $here/strict_config.h" >&2
     exit 2
@@ -125,7 +119,7 @@ done
 # Production Objective-C umbrella, compiled with the dedicated strict config.
 DEV_OBJ="$TMP/NVMTLDevice.o"
 $CC -arch x86_64 -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation \
-    -I"$VK" -I"$SRC" -I"$root/src" \
+    -I"$SRC" -I"$root/src" \
     -DNVMTL_NATIVE_STANDALONE=1 -include "$here/strict_config.h" \
     -c "$SRC/NVMTLDevice.m" -o "$DEV_OBJ"
 record_object "$DEV_OBJ" "src/nmplugin/NVMTLDevice.m"

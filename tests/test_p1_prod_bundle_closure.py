@@ -436,5 +436,29 @@ class OfflineBundleAndDylibFailClosedTests(unittest.TestCase):
                 self.assertGreater(r8_diag["driver"]["legacy_anchor_count"], 0)
 
 
+class ProductionHeaderClosureTests(unittest.TestCase):
+    def test_nvmtldevice_has_no_forbidden_header_inputs(self) -> None:
+        import os
+        src = ROOT / "src/nmplugin"
+        cfg = ROOT / "tools/item328_native_standalone/strict_config.h"
+        env = {k: v for k, v in os.environ.items() if k not in ("VULKAN_HEADERS", "VULKAN_HEADERS_INCLUDE")}
+        proc = subprocess.run(
+            ["xcrun", "clang", "-arch", "x86_64", "-fobjc-arc", "-O1", "-H",
+             "-I" + str(src), "-I" + str(ROOT / "src"), "-DNVMTL_NATIVE_STANDALONE=1",
+             "-include", str(cfg), "-fsyntax-only", str(src / "NVMTLDevice.m")],
+            cwd=src, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout[-5000:])
+        forbidden = __import__("re").compile(r"(?i)(vulkan|Vulkan-Headers|metal2vulkan|libllvm|/llvm/|gpucompiler|nvmtl_vk\.c)")
+        paths = [line.lstrip(". ") for line in proc.stdout.splitlines() if line.lstrip().startswith(".")]
+        self.assertFalse([path for path in paths if forbidden.search(path)], proc.stdout)
+
+        def gate(lines: list[str]) -> bool:
+            return not any(forbidden.search(line) for line in lines)
+
+        self.assertFalse(gate([". /sdk/vulkan/vulkan_core.h"]))
+        self.assertFalse(gate([". /repo/src/nmplugin/nvmtl_vk.c"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

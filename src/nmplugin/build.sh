@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the zero-dependency Native Metal production plugin (NVMTLDriver).
-# Usage: ./build.sh [Vulkan-Headers include dir]  ->  ./NVMTLDriver.new
+# Usage: ./build.sh -> ./NVMTLDriver.new
 #
 # Production builds compile with NVMTL_NATIVE_STANDALONE=1 and force-include
 # tools/item328_native_standalone/strict_config.h so all legacy translator,
@@ -17,7 +17,6 @@ set -eu
 cd "$(dirname "$0")"
 ROOT=$(CDPATH= cd -- "../.." && pwd)
 STRICT_CFG="$ROOT/tools/item328_native_standalone/strict_config.h"
-VK=${1:-${VULKAN_HEADERS:-${VULKAN_HEADERS_INCLUDE:-$HOME/gpu/Vulkan-Headers/include}}}
 OUT=${OUT:-build}
 OUTBIN=${DRIVER_OUT:-NVMTLDriver.new}
 if [ ! -r "$STRICT_CFG" ]; then
@@ -45,7 +44,7 @@ for u in nvmtl_ws_hotpath nvmtl_res2_guard nvmtl_native_telemetry nvmtl_present_
 done
 
 # shellcheck disable=SC2086
-xcrun clang -arch x86_64 -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation -I"$VK" $STRICT_FLAGS \
+xcrun clang -arch x86_64 -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation $STRICT_FLAGS \
   -c NVMTLDevice.m -o "$OUT/umbrella/NVMTLDevice.o"
 
 xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation \

@@ -19,7 +19,7 @@ and host-file boundaries are replaced with non-forwarding counting stubs.
 Zero GPU, zero IOKit device open, zero WindowServer, zero live bundle touch.
 
 Run:
-  nice -n 15 python3 -B tests/test_p1_prod_zerodep_driver.py [--keep]
+  python3 -B tests/test_p1_prod_zerodep_driver.py [--keep]
 """
 from __future__ import annotations
 
@@ -171,7 +171,7 @@ def compile_companions(objdir: pathlib.Path, *, strict: bool, sanitize: bool) ->
         steps.append((cmd, out_o))
 
     for cmd, out_o in steps:
-        p = run(["nice", "-n", "15"] + cmd, env=clean_env())
+        p = run(cmd, env=clean_env())
         if p.returncode != 0:
             raise RuntimeError(f"compile failed for {out_o.name}:\n{p.stdout[-3000:]}")
         objs.append(out_o)
@@ -186,8 +186,9 @@ def build_harness(out_dir: pathlib.Path, vk: pathlib.Path, companions: list[path
     stage.mkdir(parents=True)
 
     shutil.copy2(SRC / "NVMTLDevice.m", stage / "NVMTLDevice.m")
-    (stage / "nvmtl_vk.c").write_text(
-        VK_SHIM_TEMPLATE.replace("@REAL_VK_C@", str(SRC / "nvmtl_vk.c")), encoding="utf-8"
+    vk_source = "nvmtl_vk_standalone.c" if strict else "nvmtl_vk.c"
+    (stage / vk_source).write_text(
+        VK_SHIM_TEMPLATE.replace("@REAL_VK_C@", str(SRC / vk_source)), encoding="utf-8"
     )
     (stage / "p1a_bus_shim.c").write_text(
         BUS_SHIM_TEMPLATE.replace("@REAL_BUS_C@", str(SRC / "nvmtl_native_metal_bus.c")), encoding="utf-8"
@@ -198,9 +199,9 @@ def build_harness(out_dir: pathlib.Path, vk: pathlib.Path, companions: list[path
 
     umb_obj = stage / "NVMTLDevice.harness.o"
     p = run(
-        ["nice", "-n", "15", "xcrun", "clang", "-arch", "x86_64", "-fobjc-arc", "-O1"] + san +
+        ["xcrun", "clang", "-arch", "x86_64", "-fobjc-arc", "-O1"] + san +
         ["-Wno-protocol", "-Wno-incomplete-implementation", "-Wno-deprecated-declarations",
-         "-I", str(vk), "-I", str(SRC), "-I", str(ROOT / "src")] + strict_flags +
+         *( [] if strict else ["-I", str(vk)]), "-I", str(SRC), "-I", str(ROOT / "src")] + strict_flags +
         ["-include", str(INSTRUMENT_H), "-c", str(stage / "NVMTLDevice.m"), "-o", str(umb_obj)],
         env=clean_env(),
     )
@@ -209,7 +210,7 @@ def build_harness(out_dir: pathlib.Path, vk: pathlib.Path, companions: list[path
 
     bus_obj = stage / "p1a_bus_shim.o"
     p = run(
-        ["nice", "-n", "15", "xcrun", "clang", "-std=c11", "-arch", "x86_64",
+        ["xcrun", "clang", "-std=c11", "-arch", "x86_64",
          "-Wall", "-Wextra", "-Werror", "-O1"] + san +
         ["-I", str(SRC), "-I", str(ROOT / "src")] + strict_flags +
         ["-DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL", "-DNVMTL_NATIVE_ISA_CACHE_EXTERNAL",
@@ -222,9 +223,9 @@ def build_harness(out_dir: pathlib.Path, vk: pathlib.Path, companions: list[path
 
     test_obj = stage / "p1a_init_test.o"
     p = run(
-        ["nice", "-n", "15", "xcrun", "clang", "-arch", "x86_64", "-O1"] + san +
+        ["xcrun", "clang", "-arch", "x86_64", "-O1"] + san +
         ["-Wno-deprecated-declarations", "-Wno-unused-function",
-         "-I", str(vk), "-I", str(SRC), "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+         *( [] if strict else ["-I", str(vk)]), "-I", str(SRC), "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
          "-c", str(TEST_M), "-o", str(test_obj)],
         env=clean_env(),
     )
@@ -233,7 +234,7 @@ def build_harness(out_dir: pathlib.Path, vk: pathlib.Path, companions: list[path
 
     binary = out_dir / "p1_prod_zerodep_init_test"
     p = run(
-        ["nice", "-n", "15", "xcrun", "clang", "-arch", "x86_64"] + san +
+        ["xcrun", "clang", "-arch", "x86_64"] + san +
         ["-o", str(binary), str(test_obj), str(umb_obj), str(bus_obj)] +
         [str(o) for o in companions] +
         ["-framework", "CoreFoundation", "-framework", "Foundation",
@@ -261,7 +262,7 @@ def run_case(binary: pathlib.Path, work: pathlib.Path, name: str, mode: str,
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
     })
     env.update(extra_env)
-    cmd = ["nice", "-n", "15", str(binary), mode] + list(argv_extra)
+    cmd = [str(binary), mode] + list(argv_extra)
     p = run(cmd, env=env, cwd=run_dir)
     ev: dict[str, str] = {}
     lc: dict[str, object] = {}
