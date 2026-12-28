@@ -763,6 +763,12 @@ int nvmtl_air_compute_capture_dispatch(nvmtl_air_compute_capture_t *c,
                 tg[0], tg[1], tg[2], p->info.tg[0], p->info.tg[1], p->info.tg[2]);
         return NVMTL_AIR_COMPUTE_ERR_DISPATCH_TG;
     }
+    if (p->info.has_thread_position &&
+        (grid[1] != 1u || grid[2] != 1u || tg[1] != 1u || tg[2] != 1u)) {
+        cap_err(err, err_len,
+                "thread_position_in_grid scalar subset requires a one-dimensional grid/threadgroup");
+        return NVMTL_AIR_COMPUTE_ERR_DISPATCH_GRID;
+    }
     uint64_t x_threads = 0u, total = 0u;
     if (!cap_mul_u64(grid[0], tg[0], &x_threads) || x_threads > UINT32_MAX ||
         !cap_mul_u64(grid[0], tg[0], &total) ||
