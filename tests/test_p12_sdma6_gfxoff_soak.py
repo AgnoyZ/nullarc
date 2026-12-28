@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -32,56 +33,83 @@ ROOT = Path(__file__).resolve().parents[1]
 SOAK_SH = ROOT / "tools/power/phx_gfxoff_soak.sh"
 REPORT_PY = ROOT / "tools/bench/p12_sdma6_gfxoff_soak.py"
 
-MOCK_SYSCTL = r'''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
+MOCK_SYSCTL = r'''#!/bin/bash
+set -u
+sdir="${MOCK_STATE_DIR:?}"
+wf="${MOCK_WRITES:?}"
 
-sf = Path(os.environ["MOCK_STATE"])
-wf = Path(os.environ["MOCK_WRITES"])
-state = json.loads(sf.read_text())
-args = sys.argv[1:]
-if args[:1] == ["-w"]:
-    for item in args[1:]:
-        k, v = item.split("=", 1)
-        state[k] = v
-        if k == "debug.phx_gfxoff" and v == "1":
-            state["debug.phx_gfxoff_state"] = "2"
-            on = os.environ.get("MOCK_SOCKET_ON", "")
-            if on:
-                state["debug.phx_pm_socket_mw"] = on
-        if k == "debug.phx_gfxoff" and v == "0":
-            state["debug.phx_gfxoff_state"] = "0"
-        with wf.open("a") as fh:
-            fh.write(item + "\n")
-    sf.write_text(json.dumps(state))
-    sys.exit(0)
-if args[:1] == ["-n"] and len(args) == 2:
-    name = args[1]
-    if name == "debug.phx_gfxoff_entries" and state.get("debug.phx_gfxoff") == "1":
-        state[name] = str(int(state.get(name, "0")) + 1)
-        sf.write_text(json.dumps(state))
-    if name == "debug.phx_pm_throttler" and os.environ.get("MOCK_THROTTLER_SEQ"):
-        seq = json.loads(os.environ["MOCK_THROTTLER_SEQ"])
-        idx = int(state.get("_throttler_idx", "0"))
-        val = seq[min(idx, len(seq) - 1)]
-        state["_throttler_idx"] = str(idx + 1)
-        sf.write_text(json.dumps(state))
-        print(val)
-        sys.exit(0)
-    if name == "debug.phx_gfxoff_sdma_ok" and os.environ.get("MOCK_SDMA_FALLBACK") == "1":
-        if state.get("debug.phx_gfxoff") == "1":
-            print("1")
-            sys.exit(0)
-        sys.exit(1)
-    trip = os.environ.get("MOCK_TRIP_FAULT", "")
-    if trip and name == trip and int(state.get("debug.phx_gfxoff_entries", "0")) >= 1:
-        state[name] = "1"
-        sf.write_text(json.dumps(state))
-    if name in state:
-        print(state[name])
-        sys.exit(0)
-    sys.exit(1)
-sys.exit(1)
+read_key() {
+    local p="$sdir/$1"
+    if [ -f "$p" ]; then
+        IFS= read -r _val < "$p" || true
+        return 0
+    fi
+    _val=""
+    return 1
+}
+
+if [ "${1:-}" = "-w" ]; then
+    shift
+    for item in "$@"; do
+        k="${item%%=*}"
+        v="${item#*=}"
+        printf '%s\n' "$v" > "$sdir/$k"
+        if [ "$k" = "debug.phx_gfxoff" ] && [ "$v" = "1" ]; then
+            printf '2\n' > "$sdir/debug.phx_gfxoff_state"
+            if [ -n "${MOCK_SOCKET_ON:-}" ]; then
+                printf '%s\n' "$MOCK_SOCKET_ON" > "$sdir/debug.phx_pm_socket_mw"
+            fi
+        elif [ "$k" = "debug.phx_gfxoff" ] && [ "$v" = "0" ]; then
+            printf '0\n' > "$sdir/debug.phx_gfxoff_state"
+        fi
+        printf '%s\n' "$item" >> "$wf"
+    done
+    exit 0
+fi
+
+if [ "${1:-}" = "-n" ] && [ "$#" -eq 2 ]; then
+    name="$2"
+    if [ "$name" = "debug.phx_gfxoff_entries" ]; then
+        if read_key "debug.phx_gfxoff" && [ "$_val" = "1" ]; then
+            cur=0
+            if read_key "$name" && [ -n "$_val" ]; then cur="$_val"; fi
+            cur=$(( cur + 1 ))
+            printf '%s\n' "$cur" > "$sdir/$name"
+        fi
+    fi
+    if [ "$name" = "debug.phx_pm_throttler" ] && [ -n "${MOCK_THROTTLER_SEQ:-}" ]; then
+        # shellcheck disable=SC2206
+        seq=( $MOCK_THROTTLER_SEQ )
+        idx=0
+        if read_key "_throttler_idx" && [ -n "$_val" ]; then idx="$_val"; fi
+        pick="$idx"
+        last=$(( ${#seq[@]} - 1 ))
+        if [ "$pick" -gt "$last" ]; then pick="$last"; fi
+        printf '%s\n' $(( idx + 1 )) > "$sdir/_throttler_idx"
+        printf '%s\n' "${seq[$pick]}"
+        exit 0
+    fi
+    if [ "$name" = "debug.phx_gfxoff_sdma_ok" ] && [ "${MOCK_SDMA_FALLBACK:-}" = "1" ]; then
+        if read_key "debug.phx_gfxoff" && [ "$_val" = "1" ]; then
+            printf '1\n'
+            exit 0
+        fi
+        exit 1
+    fi
+    if [ -n "${MOCK_TRIP_FAULT:-}" ] && [ "$name" = "$MOCK_TRIP_FAULT" ]; then
+        ent=0
+        if read_key "debug.phx_gfxoff_entries" && [ -n "$_val" ]; then ent="$_val"; fi
+        if [ "$ent" -ge 1 ]; then
+            printf '1\n' > "$sdir/$name"
+        fi
+    fi
+    if read_key "$name"; then
+        printf '%s\n' "$_val"
+        exit 0
+    fi
+    exit 1
+fi
+exit 1
 '''
 
 
@@ -89,6 +117,26 @@ def make_exec(path: Path, body: str) -> Path:
     path.write_text(body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+def make_standin(path: Path, tag: str, rc: int = 0) -> Path:
+    """Harmless METAL/VCN stand-in for --with-mix simulation (no hardware)."""
+    body = f'''#!/bin/bash
+printf '%s|%s|%s|%s\\n' '{tag}' "$*" "${{NVMTL_COMPUTE_WAVE_SIZE:-}}" "${{RADV_PERFTEST:-}}" >> "${{STANDIN_LOG:?}}"
+echo '{tag} invoked: $*'
+exit {rc}
+'''
+    return make_exec(path, body)
+
+
+def make_poison_bin(tmp: Path):
+    """PATH commands that must never run in offline soak tests."""
+    bdir = tmp / "poison-bin"
+    bdir.mkdir(parents=True, exist_ok=True)
+    body = '#!/bin/bash\nprintf \'%s\\n\' "$0 $*" >> "${POISON_LOG:?}"\nexit 99\n'
+    for name in ("sysctl", "pgrep", "ioreg", "sleep", "phxctl"):
+        make_exec(bdir / name, body)
+    return bdir, tmp / "poison.log"
 
 
 def base_state() -> dict[str, str]:
@@ -146,7 +194,7 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
     ):
         bdir = tmp / "bin"
         bdir.mkdir(parents=True, exist_ok=True)
-        sysctl = make_exec(bdir / "sysctl", "#!" + sys.executable + "\n" + MOCK_SYSCTL)
+        sysctl = make_exec(bdir / "sysctl", MOCK_SYSCTL)
         pgrep = make_exec(bdir / "pgrep", "#!/bin/bash\necho 4242\n")
         ioreg = make_exec(bdir / "ioreg", ioreg_body)
         state = base_state()
@@ -156,9 +204,11 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
                     state.pop(k, None)
                 else:
                     state[k] = v
-        sf = tmp / "state.json"
+        sdir = tmp / "state"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for k, v in state.items():
+            (sdir / k).write_text(f"{v}\n", encoding="utf-8")
         wf = tmp / "writes.log"
-        sf.write_text(json.dumps(state), encoding="utf-8")
         wf.write_text("", encoding="utf-8")
         conf = tmp / "power-tune.conf"
         conf.write_text("CPPC_EPP=160\n", encoding="utf-8")
@@ -170,14 +220,16 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
             PHX_SOAK_PYTHON_BIN=sys.executable,
             PHX_SOAK_PHXCTL_BIN=str(tmp / "no-phxctl"),
             PHX_SOAK_TUNE_CONF=str(conf),
-            MOCK_STATE=str(sf),
+            PHX_SOAK_METAL_BIN=str(tmp / "no-metal"),
+            PHX_SOAK_VCN_SCRIPT=str(tmp / "no-vcn"),
+            MOCK_STATE_DIR=str(sdir),
             MOCK_WRITES=str(wf),
         )
         if real_sleep:
             sleep = make_exec(bdir / "sleep", "#!/bin/bash\n/bin/sleep 0.2\n")
             env["PHX_SOAK_SLEEP_BIN"] = str(sleep)
         if throttler_seq is not None:
-            env["MOCK_THROTTLER_SEQ"] = json.dumps(throttler_seq)
+            env["MOCK_THROTTLER_SEQ"] = " ".join(str(x) for x in throttler_seq)
         if sdma_fallback:
             env["MOCK_SDMA_FALLBACK"] = "1"
         if socket_on:
@@ -188,7 +240,7 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
         out = tmp / "out"
         cmd = ["/bin/bash", str(SOAK_SH), "--live", "--duration", duration,
                "--sample-sec", "1", "--out-dir", str(out)] + list(extra_args)
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=45)
         summary = json.loads((out / "summary.json").read_text()) if (out / "summary.json").exists() else None
         return res, out, summary
 
@@ -403,6 +455,155 @@ class P12Sdma6GfxoffSoakTest(unittest.TestCase):
             data2 = json.loads(res2.stdout)["key_probe"]
             self.assertTrue(data2["sdma_unhalted"])
             self.assertIn("debug.phx_gfxoff_sdma_ok", data2["missing_sysctl"])
+
+    def test_with_mix_missing_injection_fails_closed_without_writes(self):
+        # Explicit missing METAL_BIN: preflight fails before arming/creating out.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, wf = self._setup(tmp)
+            env["PHX_SOAK_METAL_BIN"] = str(tmp / "missing-metal")
+            res, out, summary = self._run_soak(tmp, env, "--with-mix")
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("--with-mix requires executable", res.stderr)
+            self.assertEqual(wf.read_text(), "")
+            self.assertFalse(out.exists())
+            self.assertIsNone(summary)
+
+        # Explicit missing VCN_SCRIPT: the existing harmless METAL stand-in is
+        # never invoked because preflight fails first.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, wf = self._setup(tmp)
+            log = tmp / "standin.log"
+            metal = make_standin(tmp / "metal", "metal", 0)
+            env.update(
+                PHX_SOAK_METAL_BIN=str(metal),
+                PHX_SOAK_VCN_SCRIPT=str(tmp / "missing-vcn"),
+                STANDIN_LOG=str(log),
+            )
+            res, out, summary = self._run_soak(tmp, env, "--with-mix")
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("--with-mix requires executable", res.stderr)
+            self.assertEqual(wf.read_text(), "")
+            self.assertFalse(out.exists())
+            self.assertFalse(log.exists(), "preflight failure must not run the metal stand-in")
+
+        # Missing env injection: copy the script into a temp root whose default
+        # $ROOT/build/ai/phx_mtl_audit and $ROOT/tools/vcn/vcn_media_e2e.sh do not
+        # exist; unset mix paths must fail closed rather than reach real paths.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            copied = tmp / "copy" / "tools" / "power" / "phx_gfxoff_soak.sh"
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SOAK_SH, copied)
+            env, wf = self._setup(tmp)
+            env.pop("PHX_SOAK_METAL_BIN", None)
+            env.pop("PHX_SOAK_VCN_SCRIPT", None)
+            poison_bin, poison_log = make_poison_bin(tmp)
+            env["PATH"] = f"{poison_bin}:{Path(sys.executable).parent}:/usr/bin:/bin"
+            env["POISON_LOG"] = str(poison_log)
+            out = tmp / "out"
+            res = subprocess.run(
+                ["/bin/bash", str(copied), "--live", "--with-mix", "--duration", "2",
+                 "--sample-sec", "1", "--out-dir", str(out)],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("--with-mix requires executable", res.stderr)
+            self.assertEqual(wf.read_text(), "")
+            self.assertFalse(out.exists())
+            self.assertFalse(poison_log.exists(), "missing injection must not fall back to PATH")
+
+    def test_with_mix_harmless_standins_wrong_and_correct_isolated(self):
+        # Wrong METAL stand-in aborts, restores the gate, and never runs VCN.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, wf = self._setup(tmp)
+            log = tmp / "standin.log"
+            metal = make_standin(tmp / "metal-bad", "metal", 7)
+            vcn = make_standin(tmp / "vcn-ok", "vcn", 0)
+            poison_bin, poison_log = make_poison_bin(tmp)
+            env.update(
+                PHX_SOAK_METAL_BIN=str(metal),
+                PHX_SOAK_VCN_SCRIPT=str(vcn),
+                PHX_SOAK_MIX_EVERY_SEC="1",
+                STANDIN_LOG=str(log),
+            )
+            env["PATH"] = f"{poison_bin}:{Path(sys.executable).parent}:/usr/bin:/bin"
+            env["POISON_LOG"] = str(poison_log)
+            # Wall-clock soak budget >= 10s so iteration 2 always triggers --with-mix even under nice -n 15 load.
+            res, out, summary = self._run_soak(tmp, env, "--with-mix", duration="10")
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("wave32-metal-compute-burst-failed", res.stderr)
+            writes = wf.read_text().splitlines()
+            self.assertEqual(writes[-1], "debug.phx_gfxoff=0")
+            self.assertIsNotNone(summary)
+            self.assertFalse(summary["pass"])
+            self.assertIn("wave32-metal-compute-burst-failed", summary["abort_reason"])
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(l.startswith("metal|--wave --mps|") for l in lines), lines)
+            self.assertFalse(any(l.startswith("vcn|") for l in lines), lines)
+            self.assertFalse(poison_log.exists())
+
+        # Wrong VCN stand-in aborts after METAL succeeded and restores the gate.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, wf = self._setup(tmp)
+            log = tmp / "standin.log"
+            metal = make_standin(tmp / "metal-ok", "metal", 0)
+            vcn = make_standin(tmp / "vcn-bad", "vcn", 9)
+            env.update(
+                PHX_SOAK_METAL_BIN=str(metal),
+                PHX_SOAK_VCN_SCRIPT=str(vcn),
+                PHX_SOAK_MIX_EVERY_SEC="1",
+                STANDIN_LOG=str(log),
+            )
+            res, out, summary = self._run_soak(tmp, env, "--with-mix", duration="10")
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("vcn-probe-burst-failed", res.stderr)
+            writes = wf.read_text().splitlines()
+            self.assertEqual(writes[-1], "debug.phx_gfxoff=0")
+            self.assertIsNotNone(summary)
+            self.assertFalse(summary["pass"])
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(l.startswith("metal|--wave --mps|") for l in lines), lines)
+            self.assertTrue(any(l.startswith("vcn|--live --expect-pool-mib 128|") for l in lines), lines)
+
+        # Correct harmless stand-ins pass with the Wave32/VCN interlock recorded.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, wf = self._setup(tmp)
+            log = tmp / "standin.log"
+            metal = make_standin(tmp / "metal-ok", "metal", 0)
+            vcn = make_standin(tmp / "vcn-ok", "vcn", 0)
+            poison_bin, poison_log = make_poison_bin(tmp)
+            env.update(
+                PHX_SOAK_METAL_BIN=str(metal),
+                PHX_SOAK_VCN_SCRIPT=str(vcn),
+                PHX_SOAK_MIX_EVERY_SEC="1",
+                STANDIN_LOG=str(log),
+            )
+            env["PATH"] = f"{poison_bin}:{Path(sys.executable).parent}:/usr/bin:/bin"
+            env["POISON_LOG"] = str(poison_log)
+            # Wall-clock soak budget >= 10s so iteration 2 always triggers --with-mix even under nice -n 15 load.
+            res, out, summary = self._run_soak(tmp, env, "--with-mix", duration="10")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIsNotNone(summary)
+            self.assertTrue(summary["pass"], summary)
+            self.assertTrue(summary["config"]["with_mix"], summary["config"])
+            self.assertEqual(wf.read_text().splitlines()[-1], "debug.phx_gfxoff=0")
+            lines = log.read_text(encoding="utf-8").splitlines()
+            metal_lines = [l.split("|") for l in lines if l.startswith("metal|")]
+            vcn_lines = [l.split("|") for l in lines if l.startswith("vcn|")]
+            self.assertTrue(metal_lines, lines)
+            self.assertEqual(metal_lines[0][1], "--wave --mps")
+            self.assertEqual(metal_lines[0][2], "32")
+            self.assertTrue(metal_lines[0][3], "RADV_PERFTEST interlock must be set")
+            self.assertTrue(vcn_lines, lines)
+            self.assertEqual(vcn_lines[0][1], "--live --expect-pool-mib 128")
+            self.assertIn("metal invoked", (out / "mix.log").read_text(encoding="utf-8"))
+            self.assertIn("vcn invoked", (out / "mix.log").read_text(encoding="utf-8"))
+            self.assertFalse(poison_log.exists())
 
     def test_soak_preflight_ioreg_sdma_fallback_and_no_legacy_sysctl_names(self):
         source = SOAK_SH.read_text(encoding="utf-8")

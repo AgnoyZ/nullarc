@@ -35,6 +35,10 @@ for _p in (str(TOOLS_DIR), str(TESTS_DIR)):
         sys.path.insert(0, _p)
 
 import build_release_bundle as brb  # noqa: E402
+import nullarc_offline_host_fixture as offline_host_fixture  # noqa: E402
+
+# Item 457 hostfix: explicit fixed host fixture + counting stubs + subprocess guard.
+HOST_FIXTURE_ENV = offline_host_fixture.install_test_environment()
 import test_nullarc_ctl as base_test  # noqa: E402
 from nullarc_ctl import common  # noqa: E402
 from nullarc_ctl import inspect_ops  # noqa: E402
@@ -48,6 +52,8 @@ BOOT_ARGS_DIRTY = (
     "-v keepsyms=1 alcid=11 amfi=0x80 amfi_get_out_of_my_way=0x1 "
     "-amfipassbeta phxdebug=1 -btleadv"
 )
+FIXTURE_HARNESS = TESTS_DIR / "nullarc_offline_setup_harness.py"
+DEVICE_FIXTURE_SCHEMA = "nullarc.offline-device-fixture/v1"
 
 
 # --------------------------------------------------------------------------- #
@@ -168,6 +174,56 @@ def _iopci_output(gpu_id: str) -> str:
         f'      "vendor-id" = <{v}>\n'
         f'      "device-id" = <{d}>\n'
         "    }\n"
+    )
+
+
+def write_device_fixture(path: pathlib.Path, gpu_id: str = "1002:1900") -> pathlib.Path:
+    path.write_text(
+        json.dumps(
+            {
+                "schema": DEVICE_FIXTURE_SCHEMA,
+                "ioreg_iopci": _iopci_output(gpu_id),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _run_fixture_harness(
+    release_root: pathlib.Path,
+    cli_args: list[str],
+    *,
+    fixture: pathlib.Path | None,
+    record: pathlib.Path,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        sys.executable,
+        "-B",
+        str(FIXTURE_HARNESS),
+        "--release-root",
+        str(release_root),
+        "--record",
+        str(record),
+    ]
+    if fixture is not None:
+        cmd += ["--fixture", str(fixture)]
+    cmd += ["--"] + list(cli_args)
+    base = dict(os.environ if env is None else env)
+    base.pop("PYTHONPATH", None)
+    base["PYTHONDONTWRITEBYTECODE"] = "1"
+    base["NO_COLOR"] = "1"
+    return subprocess.run(
+        cmd,
+        cwd=str(release_root),
+        env=base,
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
 
 
@@ -1332,21 +1388,256 @@ class TestReleaseBundleSelfContained(unittest.TestCase):
             self.assertIn("--release-dir", p_install_help.stdout)
             self.assertIn("--dry-run", p_install_help.stdout)
 
-            p_setup = run_cli(
-                str(rel_root / "nullarc-ctl"),
-                "setup",
-                "--dry-run",
-                "--force-preflight",
-                "--no-auxkc",
-                "--root",
-                str(fake_root),
+            # The standalone setup invocation must use the deterministic offline
+            # device fixture harness: it stays isolated from the host `ioreg` and
+            # `system_profiler` while preserving the same CLI output assertions.
+            fixture = write_device_fixture(tmp / "device-fixture.json", "1002:1900")
+            record = tmp / "setup-record.json"
+            p_setup = _run_fixture_harness(
+                rel_root,
+                [
+                    "setup",
+                    "--dry-run",
+                    "--force-preflight",
+                    "--no-auxkc",
+                    "--root",
+                    str(fake_root),
+                ],
+                fixture=fixture,
+                record=record,
+                env=env,
             )
             self.assertEqual(p_setup.returncode, 0, p_setup.stdout + p_setup.stderr)
             self.assertIn("DRY-RUN (no mutations)", p_setup.stdout)
             self.assertIn("release integrity", p_setup.stdout)
             self.assertIn("Next steps:", p_setup.stdout)
+            rec = json.loads(record.read_text(encoding="utf-8"))
+            self.assertIsNone(rec["refused_reason"])
+            self.assertTrue(rec["authorized_offline_dry_run"])
+            self.assertEqual(rec["device_ids"], ["1002:1900"])
+            self.assertEqual(
+                rec["fixture_sha256"],
+                hashlib.sha256(fixture.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(rec["host_exec_attempts"], [])
+            self.assertTrue(all(c["source"] != "unhandled_refused" for c in rec["commands"]))
+            ioreg_calls = [c for c in rec["commands"] if c["program"] == "ioreg"]
+            self.assertTrue(ioreg_calls)
+            self.assertTrue(any("IOPCIDevice" in c["argv"] for c in ioreg_calls))
+            for call in ioreg_calls:
+                self.assertEqual(call["source"], "device_fixture", call)
+            self.assertFalse(any(c["program"] == "system_profiler" for c in rec["commands"]))
             # Dry-run left the isolated fake root untouched.
             self.assertEqual(list(fake_root.iterdir()), [])
+
+
+# --------------------------------------------------------------------------- #
+# Offline device-fixture harness: present / missing / wrong / unauthorized
+# --------------------------------------------------------------------------- #
+
+class TestOfflineDeviceFixtureHarness(OnboardingReleaseCase):
+    def _run(self, cli_args, *, fixture=None, record_name="record.json"):
+        record = self.tmp / record_name
+        proc = _run_fixture_harness(
+            self.release_dir,
+            cli_args,
+            fixture=fixture,
+            record=record,
+        )
+        rec = json.loads(record.read_text(encoding="utf-8"))
+        return proc, rec
+
+    def test_present_fixture_reports_device_with_zero_host_calls(self) -> None:
+        fixture = write_device_fixture(self.tmp / "present.json", "1002:1900")
+        root = self.tmp / "empty-root"
+        root.mkdir()
+        proc, rec = self._run(
+            [
+                "setup",
+                "--dry-run",
+                "--force-preflight",
+                "--no-auxkc",
+                "--root",
+                str(root),
+                "--json",
+            ],
+            fixture=fixture,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rep = json.loads(proc.stdout)
+        self.assertTrue(rep["dry_run"])
+        checks = {c["name"]: c for c in rep["preflight"]["checks"]}
+        self.assertEqual(checks["gpu"]["status"], "PASS", checks["gpu"])
+        self.assertIn("1002:1900", checks["gpu"]["summary"])
+        self.assertIsNone(rec["refused_reason"])
+        self.assertTrue(rec["authorized_offline_dry_run"])
+        self.assertEqual(rec["device_ids"], ["1002:1900"])
+        self.assertEqual(rec["host_exec_attempts"], [])
+        self.assertEqual(rec["fixture_sha256"], hashlib.sha256(fixture.read_bytes()).hexdigest())
+        ioreg_calls = [c for c in rec["commands"] if c["program"] == "ioreg"]
+        self.assertTrue(ioreg_calls)
+        self.assertTrue(any("IOPCIDevice" in c["argv"] for c in ioreg_calls))
+        for call in ioreg_calls:
+            self.assertEqual(call["source"], "device_fixture")
+            self.assertEqual(call["rc"], 0)
+        self.assertFalse(any(c["program"] == "system_profiler" for c in rec["commands"]))
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_missing_fixture_refuses_without_host_fallback(self) -> None:
+        for mode, fixture in (
+            ("omitted", None),
+            ("nonexistent", self.tmp / "does-not-exist-device-fixture.json"),
+        ):
+            root = self.tmp / f"empty-root-{mode}"
+            root.mkdir()
+            proc, rec = self._run(
+                [
+                    "setup",
+                    "--dry-run",
+                    "--force-preflight",
+                    "--no-auxkc",
+                    "--root",
+                    str(root),
+                ],
+                fixture=fixture,
+                record_name=f"missing-{mode}.json",
+            )
+            self.assertEqual(proc.returncode, 90, proc.stderr)
+            self.assertIn("missing_device_fixture", proc.stderr)
+            self.assertEqual(rec["refused_reason"], "missing_device_fixture")
+            self.assertFalse(rec["authorized_offline_dry_run"])
+            self.assertEqual(rec["commands"], [])
+            self.assertEqual(rec["host_exec_attempts"], [])
+            self.assertEqual(rec["result_rc"], 90)
+            self.assertNotIn("/usr/sbin/ioreg", proc.stdout + proc.stderr)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_wrong_input_fixture_refuses_without_host_fallback(self) -> None:
+        bad_payloads = {
+            "malformed-json": "{ this is not json",
+            "not-object": json.dumps(["1002:1900"]),
+            "wrong-schema": json.dumps(
+                {"schema": "other-schema/1", "ioreg_iopci": _iopci_output("1002:1900")}
+            ),
+            "missing-ioreg": json.dumps({"schema": DEVICE_FIXTURE_SCHEMA}),
+            "empty-ioreg": json.dumps({"schema": DEVICE_FIXTURE_SCHEMA, "ioreg_iopci": "  "}),
+            "bad-hex": json.dumps(
+                {
+                    "schema": DEVICE_FIXTURE_SCHEMA,
+                    "ioreg_iopci": (
+                        '+-o AMDGPU@0 <class IOPCIDevice>\n'
+                        f'      "vendor-id" = <zzzz>\n'
+                        f'      "device-id" = <oooo>\n'
+                    ),
+                }
+            ),
+        }
+        for name, payload in bad_payloads.items():
+            fixture = self.tmp / f"bad-{name}.json"
+            if isinstance(payload, str):
+                fixture.write_text(payload, encoding="utf-8")
+            root = self.tmp / f"empty-root-{name}"
+            root.mkdir()
+            proc, rec = self._run(
+                [
+                    "setup",
+                    "--dry-run",
+                    "--force-preflight",
+                    "--no-auxkc",
+                    "--root",
+                    str(root),
+                ],
+                fixture=fixture,
+                record_name=f"wrong-{name}.json",
+            )
+            self.assertEqual(proc.returncode, 91, f"{name}: {proc.stderr}")
+            self.assertIn("invalid_device_fixture", proc.stderr)
+            self.assertEqual(rec["refused_reason"], "invalid_device_fixture", name)
+            self.assertEqual(rec["commands"], [], name)
+            self.assertEqual(rec["host_exec_attempts"], [], name)
+            self.assertEqual(rec["device_ids"], [], name)
+            self.assertEqual(list(root.iterdir()), [], name)
+
+    def test_well_formed_unsupported_device_fails_preflight_without_host(self) -> None:
+        for gpu_id in ("1002:1234", "8086:1234"):
+            tag = gpu_id.replace(":", "_")
+            fixture = write_device_fixture(self.tmp / f"unsupported-{tag}.json", gpu_id)
+            root = self.tmp / f"empty-root-unsupported-{tag}"
+            root.mkdir()
+            proc, rec = self._run(
+                [
+                    "setup",
+                    "--dry-run",
+                    "--force-preflight",
+                    "--no-auxkc",
+                    "--root",
+                    str(root),
+                    "--json",
+                ],
+                fixture=fixture,
+                record_name=f"unsupported-{tag}.json",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            rep = json.loads(proc.stdout)
+            checks = {c["name"]: c for c in rep["preflight"]["checks"]}
+            self.assertEqual(checks["gpu"]["status"], "FAIL", checks["gpu"])
+            self.assertIn(gpu_id, checks["gpu"]["summary"])
+            self.assertEqual(rec["device_ids"], [gpu_id])
+            self.assertEqual(rec["host_exec_attempts"], [])
+            self.assertFalse(any(c["program"] == "system_profiler" for c in rec["commands"]))
+            self.assertTrue(any(
+                c["program"] == "ioreg" and c["source"] == "device_fixture"
+                for c in rec["commands"]
+            ))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_unauthorized_paths_refuse_before_any_probe(self) -> None:
+        fixture = write_device_fixture(self.tmp / "auth.json", "1002:1900")
+        cases = (
+            (
+                "apply",
+                [
+                    "setup",
+                    "--apply",
+                    "--force-preflight",
+                    "--no-auxkc",
+                    "--root",
+                    str(self.tmp / "empty-root-apply"),
+                ],
+                "unauthorized_apply",
+            ),
+            (
+                "implicit-dry-run",
+                [
+                    "setup",
+                    "--force-preflight",
+                    "--no-auxkc",
+                    "--root",
+                    str(self.tmp / "empty-root-implicit"),
+                ],
+                "missing_dry_run",
+            ),
+            (
+                "preflight",
+                ["preflight", "--root", str(self.tmp / "empty-root-preflight")],
+                "unsupported_subcommand",
+            ),
+        )
+        for name, args, reason in cases:
+            root = pathlib.Path(args[-1])
+            root.mkdir()
+            proc, rec = self._run(
+                args,
+                fixture=fixture,
+                record_name=f"auth-{name}.json",
+            )
+            self.assertEqual(proc.returncode, 92, f"{name}: {proc.stderr}")
+            self.assertIn(reason, proc.stderr)
+            self.assertEqual(rec["refused_reason"], reason)
+            self.assertFalse(rec["authorized_offline_dry_run"])
+            self.assertEqual(rec["commands"], [])
+            self.assertEqual(rec["host_exec_attempts"], [])
+            self.assertEqual(list(root.iterdir()), [])
 
 
 # --------------------------------------------------------------------------- #
