@@ -586,9 +586,34 @@ CVPixelBufferRef acquireOutputBuffer(DecoderState *state, const vt::PixelBufferP
     return pixelBuffer;
 }
 
+void attachColorAttachments(CVPixelBufferRef pixelBuffer, CMFormatDescriptionRef fmt) {
+    if (!pixelBuffer || !fmt)
+        return;
+    struct ColorPair {
+        CFStringRef cmKey;
+        CFStringRef cvKey;
+    };
+    const ColorPair pairs[3] = {
+        {kCMFormatDescriptionExtension_ColorPrimaries, kCVImageBufferColorPrimariesKey},
+        {kCMFormatDescriptionExtension_TransferFunction, kCVImageBufferTransferFunctionKey},
+        {kCMFormatDescriptionExtension_YCbCrMatrix, kCVImageBufferYCbCrMatrixKey},
+    };
+    for (const auto &p : pairs) {
+        CFTypeRef existing = CVBufferCopyAttachment(pixelBuffer, p.cvKey, nullptr);
+        if (existing) {
+            CFRelease(existing);
+            continue;
+        }
+        CFTypeRef val = CMFormatDescriptionGetExtension(fmt, p.cmKey);
+        if (val)
+            CVBufferSetAttachment(pixelBuffer, p.cvKey, val, kCVAttachmentMode_ShouldPropagate);
+    }
+}
+
 void finishOutputBuffer(DecoderState *state, CVPixelBufferRef pixelBuffer,
                         const vt::PixelBufferPlan &plan) {
     attachCleanAperture(pixelBuffer, plan);
+    attachColorAttachments(pixelBuffer, state->format);
     if (getenv("PHXVCNVT_DEBUG")) {
         CFDictionaryRef aperture = (CFDictionaryRef)CVBufferCopyAttachment(
             pixelBuffer, kCVImageBufferCleanApertureKey, NULL);

@@ -642,28 +642,37 @@ bool planEncodeMemory(const EncodeConfig &cfg, EncodeMemoryPlan &plan) {
     return true;
 }
 
-void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width, uint32_t height,
-                       uint32_t alignedWidth, uint32_t alignedHeight, bool fullRange,
-                       uint8_t *dstY, uint32_t dstYStride, uint8_t *dstUV, uint32_t dstUVStride) {
+void convertBgraToNv12WithMatrix(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
+                                 uint32_t height, uint32_t alignedWidth, uint32_t alignedHeight,
+                                 bool fullRange, uint32_t matrixCoeffs, uint8_t *dstY,
+                                 uint32_t dstYStride, uint8_t *dstUV, uint32_t dstUVStride) {
     // Destination row strides may exceed the aligned coded width (VCN input pitch is 256B-aligned,
     // e.g. 1728 -> 1792 and 1920 -> 2048). Every byte of each destination row must be initialized
     // by edge replication; otherwise VCN border prediction can read poisoned/uninitialized padding.
     (void)alignedWidth;
-    // BT.709 integer fixed-point coefficients (>> 8).
+    // Integer fixed-point coefficients (>> 8). Every UV row sums to 0 so pure gray stays 128.
     // Video range: Y in [16..235], UV in [16..240]
     // Full range:  Y in [0..255],  UV in [0..255]
-    const int32_t yr = fullRange ? 54 : 47;
-    const int32_t yg = fullRange ? 183 : 157;
-    const int32_t yb = fullRange ? 18 : 16;
+    struct YuvCoeffs {
+        int32_t yr, yg, yb;
+        int32_t ur, ug, ub;
+        int32_t vr, vg, vb;
+    };
+    const bool isBt601 = (matrixCoeffs == 5u || matrixCoeffs == 6u);
+    const bool isBt2020 = (matrixCoeffs == 9u || matrixCoeffs == 10u);
+    const YuvCoeffs c =
+        isBt601
+            ? (fullRange ? YuvCoeffs{77, 150, 29, -43, -85, 128, 128, -107, -21}
+                         : YuvCoeffs{66, 129, 25, -38, -74, 112, 112, -94, -18})
+            : (isBt2020
+                   ? (fullRange ? YuvCoeffs{67, 174, 15, -36, -92, 128, 128, -118, -10}
+                                : YuvCoeffs{58, 149, 13, -31, -81, 112, 112, -103, -9})
+                   : (fullRange ? YuvCoeffs{54, 183, 18, -29, -99, 128, 128, -116, -12}
+                                : YuvCoeffs{47, 157, 16, -26, -86, 112, 112, -102, -10}));
+    const int32_t yr = c.yr, yg = c.yg, yb = c.yb;
     const int32_t yOff = fullRange ? 0 : 16;
-
-    const int32_t ur = fullRange ? -29 : -26;
-    const int32_t ug = fullRange ? -99 : -86;
-    const int32_t ub = fullRange ? 128 : 112;
-
-    const int32_t vr = fullRange ? 128 : 112;
-    const int32_t vg = fullRange ? -116 : -102;
-    const int32_t vb = fullRange ? -12 : -10;
+    const int32_t ur = c.ur, ug = c.ug, ub = c.ub;
+    const int32_t vr = c.vr, vg = c.vg, vb = c.vb;
 
 #if defined(__SSE2__)
     const __m128i zero = _mm_setzero_si128();
@@ -681,35 +690,96 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
     const __m128i kTwo = _mm_set1_epi16(2);
 #endif
 
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t *row = bgra + static_cast<size_t>(y) * bgraStride;
-        uint8_t *yRow = dstY + static_cast<size_t>(y) * dstYStride;
+    // Single-pass 2-row fused loop: reads each BGRA row exactly once (hot in L1) while emitting
+    // two luma rows and one 2x2-averaged chroma row simultaneously.
+    const uint32_t uvH = height / 2u;
+    const uint32_t alignedUvH = alignedHeight / 2u;
+    for (uint32_t cy = 0; cy < uvH; ++cy) {
+        const uint8_t *r0 = bgra + static_cast<size_t>(cy * 2u) * bgraStride;
+        const uint8_t *r1 = bgra + static_cast<size_t>(cy * 2u + 1u) * bgraStride;
+        uint8_t *yRow0 = dstY + static_cast<size_t>(cy * 2u) * dstYStride;
+        uint8_t *yRow1 = dstY + static_cast<size_t>(cy * 2u + 1u) * dstYStride;
+        uint8_t *uvRow = dstUV + static_cast<size_t>(cy) * dstUVStride;
         uint32_t x = 0;
 #if defined(__SSE2__)
         for (; x + 4u <= width; x += 4u) {
-            const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + x * 4u));
-            const __m128i lo = _mm_unpacklo_epi8(px, zero);
-            const __m128i hi = _mm_unpackhi_epi8(px, zero);
-            const __m128i m0 = _mm_madd_epi16(lo, cY);
-            const __m128i m1 = _mm_madd_epi16(hi, cY);
-            const __m128i bg = _mm_castps_si128(
-                _mm_shuffle_ps(_mm_castsi128_ps(m0), _mm_castsi128_ps(m1), _MM_SHUFFLE(2, 0, 2, 0)));
-            const __m128i rr = _mm_castps_si128(
-                _mm_shuffle_ps(_mm_castsi128_ps(m0), _mm_castsi128_ps(m1), _MM_SHUFFLE(3, 1, 3, 1)));
-            const __m128i sum = _mm_add_epi32(_mm_add_epi32(bg, rr), k128);
-            const __m128i y32 = _mm_add_epi32(_mm_srai_epi32(sum, 8), kYOff);
-            const __m128i y16 = _mm_packs_epi32(y32, y32);
-            const __m128i y8 = _mm_packus_epi16(y16, y16);
-            const uint32_t packed = static_cast<uint32_t>(_mm_cvtsi128_si32(y8));
-            memcpy(yRow + x, &packed, sizeof(packed));
+            const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + x * 4u));
+            const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r1 + x * 4u));
+            const __m128i p0lo = _mm_unpacklo_epi8(p0, zero);
+            const __m128i p0hi = _mm_unpackhi_epi8(p0, zero);
+            const __m128i p1lo = _mm_unpacklo_epi8(p1, zero);
+            const __m128i p1hi = _mm_unpackhi_epi8(p1, zero);
+
+            // Luma row 0 (4 pixels)
+            const __m128i y0m0 = _mm_madd_epi16(p0lo, cY);
+            const __m128i y0m1 = _mm_madd_epi16(p0hi, cY);
+            const __m128i y0bg = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(y0m0), _mm_castsi128_ps(y0m1), _MM_SHUFFLE(2, 0, 2, 0)));
+            const __m128i y0rr = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(y0m0), _mm_castsi128_ps(y0m1), _MM_SHUFFLE(3, 1, 3, 1)));
+            const __m128i y0s = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(y0bg, y0rr), k128), 8), kYOff);
+            const uint32_t y0p = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(y0s, y0s), zero)));
+            memcpy(yRow0 + x, &y0p, sizeof(y0p));
+
+            // Luma row 1 (4 pixels)
+            const __m128i y1m0 = _mm_madd_epi16(p1lo, cY);
+            const __m128i y1m1 = _mm_madd_epi16(p1hi, cY);
+            const __m128i y1bg = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(y1m0), _mm_castsi128_ps(y1m1), _MM_SHUFFLE(2, 0, 2, 0)));
+            const __m128i y1rr = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(y1m0), _mm_castsi128_ps(y1m1), _MM_SHUFFLE(3, 1, 3, 1)));
+            const __m128i y1s = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(y1bg, y1rr), k128), 8), kYOff);
+            const uint32_t y1p = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(y1s, y1s), zero)));
+            memcpy(yRow1 + x, &y1p, sizeof(y1p));
+
+            // Chroma 2x2 average (2 interleaved UV pairs) reusing unpacked p0/p1
+            const __m128i sum0 = _mm_add_epi16(p0lo, p1lo);
+            const __m128i sum1 = _mm_add_epi16(p0hi, p1hi);
+            const __m128i s01 = _mm_add_epi16(_mm_add_epi16(sum0, _mm_srli_si128(sum0, 8)), kTwo);
+            const __m128i s23 = _mm_add_epi16(_mm_add_epi16(sum1, _mm_srli_si128(sum1, 8)), kTwo);
+            const __m128i avg = _mm_srli_epi16(_mm_unpacklo_epi64(s01, s23), 2);
+            const __m128i mU = _mm_madd_epi16(avg, cU);
+            const __m128i mV = _mm_madd_epi16(avg, cV);
+            const __m128i bgUV = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(mU), _mm_castsi128_ps(mV), _MM_SHUFFLE(2, 0, 2, 0)));
+            const __m128i rrUV = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(mU), _mm_castsi128_ps(mV), _MM_SHUFFLE(3, 1, 3, 1)));
+            // Lanes: [U0, U1, V0, V1] -> pack to 4 bytes then interleave low/high halves as [U0,V0,U1,V1]
+            const __m128i uv32 = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(bgUV, rrUV), k128), 8), k128);
+            const __m128i uv8 = _mm_packus_epi16(_mm_packs_epi32(uv32, uv32), zero);
+            const __m128i uvInter = _mm_unpacklo_epi8(uv8, _mm_srli_si128(uv8, 2));
+            const uint32_t uvPacked = static_cast<uint32_t>(_mm_cvtsi128_si32(uvInter));
+            memcpy(uvRow + x, &uvPacked, sizeof(uvPacked));
         }
 #endif
-        for (; x < width; ++x) {
-            const int32_t b = row[x * 4u + 0u];
-            const int32_t g = row[x * 4u + 1u];
-            const int32_t r = row[x * 4u + 2u];
-            yRow[x] = clampU8(((yr * r + yg * g + yb * b + 128) >> 8) + yOff);
+        for (; x < width; x += 2u) {
+            const uint32_t p0 = x * 4u;
+            const uint32_t p1 = (x + 1u) * 4u;
+            yRow0[x + 0u] = clampU8(((yr * r0[p0 + 2] + yg * r0[p0 + 1] + yb * r0[p0 + 0] + 128) >> 8) + yOff);
+            yRow0[x + 1u] = clampU8(((yr * r0[p1 + 2] + yg * r0[p1 + 1] + yb * r0[p1 + 0] + 128) >> 8) + yOff);
+            yRow1[x + 0u] = clampU8(((yr * r1[p0 + 2] + yg * r1[p0 + 1] + yb * r1[p0 + 0] + 128) >> 8) + yOff);
+            yRow1[x + 1u] = clampU8(((yr * r1[p1 + 2] + yg * r1[p1 + 1] + yb * r1[p1 + 0] + 128) >> 8) + yOff);
+            const int32_t b = (r0[p0 + 0] + r0[p1 + 0] + r1[p0 + 0] + r1[p1 + 0] + 2) >> 2;
+            const int32_t g = (r0[p0 + 1] + r0[p1 + 1] + r1[p0 + 1] + r1[p1 + 1] + 2) >> 2;
+            const int32_t r = (r0[p0 + 2] + r0[p1 + 2] + r1[p0 + 2] + r1[p1 + 2] + 2) >> 2;
+            uvRow[x + 0u] = clampU8(((ur * r + ug * g + ub * b + 128) >> 8) + 128);
+            uvRow[x + 1u] = clampU8(((vr * r + vg * g + vb * b + 128) >> 8) + 128);
         }
+        if (dstYStride > width) {
+            memset(yRow0 + width, yRow0[width - 1u], dstYStride - width);
+            memset(yRow1 + width, yRow1[width - 1u], dstYStride - width);
+        }
+        for (uint32_t px = width; px < dstUVStride; px += 2u) {
+            uvRow[px + 0u] = uvRow[width - 2u];
+            uvRow[px + 1u] = uvRow[width - 1u];
+        }
+    }
+    if ((height & 1u) != 0u) {
+        const uint32_t y = height - 1u;
+        const uint8_t *row = bgra + static_cast<size_t>(y) * bgraStride;
+        uint8_t *yRow = dstY + static_cast<size_t>(y) * dstYStride;
+        for (uint32_t x = 0; x < width; ++x)
+            yRow[x] = clampU8(((yr * row[x * 4u + 2u] + yg * row[x * 4u + 1u] + yb * row[x * 4u + 0u] + 128) >> 8) + yOff);
         if (dstYStride > width)
             memset(yRow + width, yRow[width - 1u], dstYStride - width);
     }
@@ -717,62 +787,17 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
         memcpy(dstY + static_cast<size_t>(y) * dstYStride,
                dstY + static_cast<size_t>(height - 1u) * dstYStride, dstYStride);
     }
-
-    const uint32_t uvH = height / 2u;
-    const uint32_t alignedUvH = alignedHeight / 2u;
-    for (uint32_t cy = 0; cy < uvH; ++cy) {
-        const uint8_t *r0 = bgra + static_cast<size_t>(cy * 2u) * bgraStride;
-        const uint8_t *r1 = bgra + static_cast<size_t>(cy * 2u + 1u) * bgraStride;
-        uint8_t *uvRow = dstUV + static_cast<size_t>(cy) * dstUVStride;
-        uint32_t cx = 0;
-#if defined(__SSE2__)
-        for (; cx + 4u <= width; cx += 4u) {
-            const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + cx * 4u));
-            const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r1 + cx * 4u));
-            const __m128i sum0 =
-                _mm_add_epi16(_mm_unpacklo_epi8(p0, zero), _mm_unpacklo_epi8(p1, zero));
-            const __m128i sum1 =
-                _mm_add_epi16(_mm_unpackhi_epi8(p0, zero), _mm_unpackhi_epi8(p1, zero));
-            const __m128i s01 = _mm_add_epi16(_mm_add_epi16(sum0, _mm_srli_si128(sum0, 8)), kTwo);
-            const __m128i s23 = _mm_add_epi16(_mm_add_epi16(sum1, _mm_srli_si128(sum1, 8)), kTwo);
-            const __m128i avg = _mm_srli_epi16(_mm_unpacklo_epi64(s01, s23), 2);
-
-            const __m128i mU = _mm_madd_epi16(avg, cU);
-            const __m128i mV = _mm_madd_epi16(avg, cV);
-            const __m128i bgU = _mm_castps_si128(
-                _mm_shuffle_ps(_mm_castsi128_ps(mU), _mm_castsi128_ps(mV), _MM_SHUFFLE(2, 0, 2, 0)));
-            const __m128i rrU = _mm_castps_si128(
-                _mm_shuffle_ps(_mm_castsi128_ps(mU), _mm_castsi128_ps(mV), _MM_SHUFFLE(3, 1, 3, 1)));
-            // Lanes are [U0, U1, V0, V1].
-            const __m128i uv32 =
-                _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(bgU, rrU), k128), 8), k128);
-            const __m128i uv16 = _mm_packs_epi32(uv32, uv32);
-            const __m128i uv8 = _mm_packus_epi16(uv16, uv16);
-            const uint32_t uvPacked = static_cast<uint32_t>(_mm_cvtsi128_si32(uv8));
-            uvRow[cx + 0u] = static_cast<uint8_t>(uvPacked & 0xFFu);         // U0
-            uvRow[cx + 1u] = static_cast<uint8_t>((uvPacked >> 16) & 0xFFu); // V0
-            uvRow[cx + 2u] = static_cast<uint8_t>((uvPacked >> 8) & 0xFFu);  // U1
-            uvRow[cx + 3u] = static_cast<uint8_t>((uvPacked >> 24) & 0xFFu); // V1
-        }
-#endif
-        for (; cx < width; cx += 2u) {
-            const uint32_t p0 = cx * 4u;
-            const uint32_t p1 = (cx + 1u) * 4u;
-            const int32_t b = (r0[p0 + 0] + r0[p1 + 0] + r1[p0 + 0] + r1[p1 + 0] + 2) >> 2;
-            const int32_t g = (r0[p0 + 1] + r0[p1 + 1] + r1[p0 + 1] + r1[p1 + 1] + 2) >> 2;
-            const int32_t r = (r0[p0 + 2] + r0[p1 + 2] + r1[p0 + 2] + r1[p1 + 2] + 2) >> 2;
-            uvRow[cx + 0u] = clampU8(((ur * r + ug * g + ub * b + 128) >> 8) + 128);
-            uvRow[cx + 1u] = clampU8(((vr * r + vg * g + vb * b + 128) >> 8) + 128);
-        }
-        for (uint32_t px = width; px < dstUVStride; px += 2u) {
-            uvRow[px + 0u] = uvRow[width - 2u];
-            uvRow[px + 1u] = uvRow[width - 1u];
-        }
-    }
     for (uint32_t cy = uvH; cy < alignedUvH; ++cy) {
         memcpy(dstUV + static_cast<size_t>(cy) * dstUVStride,
                dstUV + static_cast<size_t>(uvH - 1u) * dstUVStride, dstUVStride);
     }
+}
+
+void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width, uint32_t height,
+                       uint32_t alignedWidth, uint32_t alignedHeight, bool fullRange,
+                       uint8_t *dstY, uint32_t dstYStride, uint8_t *dstUV, uint32_t dstUVStride) {
+    convertBgraToNv12WithMatrix(bgra, bgraStride, width, height, alignedWidth, alignedHeight,
+                                fullRange, 1u, dstY, dstYStride, dstUV, dstUVStride);
 }
 
 EncodeSession::~EncodeSession() { close(); }
@@ -788,6 +813,7 @@ int EncodeSession::submitAndWait(const std::vector<uint32_t> &ib) {
     }
 
     const uint64_t startMs = transport_->nowMs();
+    uint32_t attempt = 0;
     for (;;) {
         const int st = transport_->isComplete(seq);
         if (st == 1)
@@ -806,7 +832,7 @@ int EncodeSession::submitAndWait(const std::vector<uint32_t> &ib) {
             faulted_ = true;
             return (wr < 0) ? wr : -ETIMEDOUT;
         }
-        transport_->sleepMs(1u);
+        transport_->pollYield(attempt++);
     }
 }
 
@@ -977,9 +1003,10 @@ void EncodeSession::copyInputFrame(const EncodeFrameInput &in) {
     uint8_t *dstY = input_.cpu;
     uint8_t *dstUV = input_.cpu + plan_.inputLumaSize;
     if (in.format == EncodePixelFormat::Bgra32) {
-        convertBgraToNv12(in.plane0, in.stride0, cfg_.width, cfg_.height, plan_.alignedWidth,
-                          plan_.alignedHeight, cfg_.fullRange, dstY, plan_.inputPitch, dstUV,
-                          plan_.inputPitch);
+        convertBgraToNv12WithMatrix(in.plane0, in.stride0, cfg_.width, cfg_.height,
+                                    plan_.alignedWidth, plan_.alignedHeight, cfg_.fullRange,
+                                    cfg_.matrixCoeffs, dstY, plan_.inputPitch, dstUV,
+                                    plan_.inputPitch);
         return;
     }
 
