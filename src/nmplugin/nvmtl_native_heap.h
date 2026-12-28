@@ -171,9 +171,15 @@ typedef struct {
     uint64_t free_bytes;
 } nvmtl_heap;
 
+typedef enum {
+    NVMTL_HEAP_POOL_BLOCK_FREE = 0,
+    NVMTL_HEAP_POOL_BLOCK_ACTIVE = 1,
+    NVMTL_HEAP_POOL_BLOCK_PENDING = 2,
+    NVMTL_HEAP_POOL_BLOCK_CACHED = 3
+} nvmtl_heap_pool_block_state;
+
 typedef struct {
-    int used;
-    int pending;
+    nvmtl_heap_pool_block_state state;
     uint32_t alloc_id;
     uint64_t offset;
     uint64_t size;
@@ -184,6 +190,7 @@ typedef struct {
 typedef struct {
     uint64_t cached_bytes;
     uint64_t active_bytes;
+    uint64_t pending_bytes;
     uint64_t acquire_count;
     uint64_t release_count;
     uint64_t reclaim_count;
@@ -191,6 +198,7 @@ typedef struct {
     uint64_t cache_misses;
     uint64_t trim_count;
     uint32_t active_count;
+    uint32_t pending_count;
     uint32_t cached_count;
 } nvmtl_heap_pool_stats;
 
@@ -199,6 +207,7 @@ typedef struct {
     nvmtl_heap_pool_block blocks[NVMTL_HEAP_POOL_MAX_BLOCKS];
     uint64_t cached_bytes;
     uint64_t active_bytes;
+    uint64_t pending_bytes;
     uint64_t acquire_count;
     uint64_t release_count;
     uint64_t reclaim_count;
