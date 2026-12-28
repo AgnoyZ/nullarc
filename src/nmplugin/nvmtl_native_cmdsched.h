@@ -75,6 +75,7 @@ extern "C" {
 #define NVMTL_NATIVE_PM4_TYPE3          3u
 #define NVMTL_NATIVE_PM4_OP_NOP         0x10u
 #define NVMTL_NATIVE_PM4_OP_RELEASE_MEM 0x49u
+#define NVMTL_NATIVE_PM4_OP_ACQUIRE_MEM 0x58u
 
 /* ---- Configuration & public types ------------------------------------------------------------------------------ */
 
