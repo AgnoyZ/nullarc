@@ -440,8 +440,23 @@ def audit_source() -> Dict[str, object]:
                 if forbidden in raw:
                     violations.append(Violation("build_recipe", f"{rel}: forbidden Vulkan build input {forbidden!r}"))
     umbrella = _read("src/nmplugin/NVMTLDevice.m")
-    if "#include <vulkan/" in umbrella or '#include "nvmtl_vk.c"' in umbrella:
-        violations.append(Violation("build_recipe", "NVMTLDevice.m contains direct Vulkan or legacy includes"))
+    if "#include <vulkan/" in umbrella:
+        violations.append(Violation("build_recipe", "NVMTLDevice.m contains a direct Vulkan header include"))
+    standalone_macro = "NVMTL_NATIVE_" + "STANDALONE"
+    expected_switch = (
+        f"#if defined({standalone_macro}) && {standalone_macro}\n"
+        '#include \"nvmtl_vk_standalone.c\"\n'
+        '#include \"nvmtl_native_vk_runtime.c\"\n'
+        "#else\n"
+        '#include \"nvmtl_vk.c\"\n'
+        "#endif"
+    )
+    if expected_switch not in umbrella:
+        violations.append(Violation("build_recipe", "NVMTLDevice.m is missing the exact guarded standalone/legacy backend switch"))
+    legacy_includes = [m.start() for m in re.finditer(r'^\s*#include\s+[<\"]nvmtl_vk\.c[>\"]', umbrella, re.MULTILINE)]
+    switch_pos = umbrella.find(expected_switch)
+    if switch_pos < 0 or len(legacy_includes) != 1 or not (switch_pos <= legacy_includes[0] < switch_pos + len(expected_switch)):
+        violations.append(Violation("build_recipe", "NVMTLDevice.m includes nvmtl_vk.c outside the guarded legacy branch"))
 
     return {
         "schema": SCHEMA,
@@ -546,6 +561,30 @@ def self_test() -> int:
     def check(cond: bool, msg: str) -> None:
         if not cond:
             failures.append(msg)
+
+    standalone_macro = "NVMTL_NATIVE_" + "STANDALONE"
+    switch = (
+        f"#if defined({standalone_macro}) && {standalone_macro}\n"
+        '#include \"nvmtl_vk_standalone.c\"\n'
+        '#include \"nvmtl_native_vk_runtime.c\"\n'
+        "#else\n#include \"nvmtl_vk.c\"\n#endif"
+    )
+    def umbrella_errors(text: str) -> List[str]:
+        errors: List[str] = []
+        if "#include <vulkan/" in text:
+            errors.append("direct Vulkan header include")
+        pos = text.find(switch)
+        matches = [m.start() for m in re.finditer(r'^\s*#include\s+[<\"]nvmtl_vk\.c[>\"]', text, re.MULTILINE)]
+        if pos < 0:
+            errors.append("missing guarded backend switch")
+        if pos < 0 or len(matches) != 1 or not (pos <= matches[0] < pos + len(switch)):
+            errors.append("legacy include outside guarded branch")
+        return errors
+    check(not umbrella_errors(switch), "guarded standalone/legacy include switch rejected")
+    check(any("legacy include outside guarded branch" in e for e in umbrella_errors(switch + '\n#include \"nvmtl_vk.c\"')),
+          "unconditional legacy include was not rejected")
+    check(any("direct Vulkan header include" in e for e in umbrella_errors(switch + "\n#include <vulkan/vulkan_core.h>")),
+          "direct Vulkan header include was not rejected")
 
     # Comment / string masking must not hide real code tokens nor flag comments/strings.
     sample = (

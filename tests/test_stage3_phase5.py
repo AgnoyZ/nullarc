@@ -294,7 +294,7 @@ class LoaderContractTests(unittest.TestCase):
             self.assertIn(needle, pm4, needle)
 
     def test_driver_integration_is_opt_in_and_wired(self):
-        vk = read(VK_C)
+        vk = read(VK_C) + read(ROOT / "src/nmplugin/nvmtl_native_vk_runtime.c")
         vk_c = strip_c_comments(vk)
         for needle in ("nvmtl_air_nir_loader.h", "nvmtl_vk_compute_pipeline_attach_air",
                        "nvmtl_vk_native_try_air", "nvmtl_air_nir_compile",
@@ -526,7 +526,7 @@ class Phase5CContractTests(unittest.TestCase):
             self.assertIn(needle, c, needle)
 
     def test_driver_uploads_air_isa_into_vmid_b_and_falls_back_closed(self):
-        vk = read(VK_C)
+        vk = read(VK_C) + read(ROOT / "src/nmplugin/nvmtl_native_vk_runtime.c")
         vk_c = strip_c_comments(vk)
         for needle in ("nvmtl_native_air_var", "nvmtl_vk_native_air_plan_build",
                        "nvmtl_vk_native_air_ensure_isa", "nvmtl_air_nir_get_layout",

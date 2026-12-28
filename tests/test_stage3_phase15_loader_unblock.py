@@ -233,7 +233,7 @@ class Phase15ContractTests(unittest.TestCase):
         self.assertIn("_airFcSpecs", obj_m)
         self.assertIn("nvmtl_vk_compute_pipeline_attach_air_fc", read(NVMTL_DEV_M))
         self.assertIn("nvmtl_vk_compute_pipeline_attach_air_fc", read(NVMTL_VK_H))
-        vk_c = read(NVMTL_VK_C)
+        vk_c = read(NVMTL_VK_C) + read(ROOT / "src/nmplugin/nvmtl_native_vk_runtime.c")
         self.assertIn("nvmtl_air_nir_compile_ex", vk_c)
         self.assertIn("nvmtl_air_nir_tex3d_enabled", vk_c)
 

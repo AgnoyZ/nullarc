@@ -147,7 +147,7 @@ class Wave15Nm1G2MultipassTests(unittest.TestCase):
         self.assertIn("NVMTL_G1_DIFF_SKIP_REASON_COUNT       = 10,", h)
         c = read(SD_C)
         self.assertIn('case NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED: return "multipass_unsupported";', c)
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.check_tokens(vk, (
             "exact shadow-diff semantics for same-CB multi-pass captures",
             "if (nvmtl_mp_cb_capture_pass_count(cb) != 1u) {",
