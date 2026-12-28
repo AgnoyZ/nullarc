@@ -306,8 +306,8 @@ def audit_sources(failures: list[str], checks: list[int]) -> None:
         if tok not in build:
             failures.append(f"build_strict.sh missing token {tok!r}")
     checks[0] += 1
-    if "NVMTL_NATIVE_STANDALONE" in prod_build or "strict_config" in prod_build:
-        failures.append("default src/nmplugin/build.sh must not use the strict config/macro")
+    if "NVMTL_NATIVE_STANDALONE=1" not in prod_build or "strict_config.h" not in prod_build:
+        failures.append("production src/nmplugin/build.sh must enable zero-dep standalone config/macro")
 
     non_comment = [ln for ln in build.splitlines() if not ln.lstrip().startswith("#")]
     for rx, label in (

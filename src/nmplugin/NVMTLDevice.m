@@ -160,7 +160,9 @@ static void nvmtl_alloc_failed(const char *what) {
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
-@interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
+@interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
+    BOOL _nvmtlLegacyDeviceReady;
+}
 @end
 #import "NVMTLObjects.h"
 /* Item 318: defined in NVMTLLibraryLoad.m (same umbrella translation unit);
@@ -693,7 +695,13 @@ static void nvmtl_install_hw_resource_pools(id dev)
     nvlog("  hw resource pools: installed 3 (slot 2 + count)");
 }
 - (void)dealloc {
-    nvmtl_present_pool_device_teardown();
+    /* Item 497: only tear down the present pool / native-bus device reference
+     * when legacy device bring-up actually completed. A refused or failed init
+     * must not decrement another live device's bus reference or run teardown. */
+    if (_nvmtlLegacyDeviceReady) {
+        nvmtl_present_pool_device_teardown();
+        nvmtl_native_bus_objc_device_dealloc();
+    }
     /* Wave 14 W14-NM2: drop the cached drawable/root backings before the device
      * goes away so retired/resized IOSurfaces release their SurfaceShare export
      * slots and live_end returns to 0 on device teardown. */
@@ -706,10 +714,19 @@ static void nvmtl_install_hw_resource_pools(id dev)
         if (cache) [cache removeAllObjects];
     }
     if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
-    nvmtl_native_bus_objc_device_dealloc();
 }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
     nvlog("-[NVMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
+    /* Item 497: strict AIR mode (compile-time strict standalone target or the
+     * runtime exact-"1" NVMTL_AIR_STRICT gate) has no native Metal device
+     * bring-up wired in this tree. Refuse before the Metal superclass device
+     * init, the per-app profile, vendor/IOKit discovery or any legacy Vulkan/
+     * RADV initialization, so strict mode never enters the old path and never
+     * leaves a half-initialized device behind. */
+    if (nvmtl_air_native_only()) {
+        nvlog("  strict AIR mode: native Metal device bring-up unavailable - legacy device initialization refused for %s", getprogname());
+        return nil;
+    }
     /* Wave 14 W14-NM2: resolve the per-app profile + native opt-in once per
      * process BEFORE any native gate caches its decision. Default-OFF: an
      * unprofiled, non-allowlisted process gets the exact unchanged path. */
@@ -729,6 +746,9 @@ static void nvmtl_install_hw_resource_pools(id dev)
     [self nvmtlProbeGPUPass];
     if (nvmtl_vk_init()) {
         nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
+        /* Do not leave the strong main-device reference pointing at a
+         * half-initialized device on this failure path. */
+        if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
         return nil;
     }
     nvmtl_gl_caps_enable();
@@ -753,6 +773,9 @@ static void nvmtl_install_hw_resource_pools(id dev)
      * owned transport and tears it down cleanly. Default RADV processes perform zero IOKit calls. */
     nvmtl_native_bus_objc_device_init_with_phx(
         NVMTL_NATIVE_BUS_OBJC_TRANSPORT_RADV_BORROWED, 0ull, 1, 0ull, NULL, 0);
+    /* device_init_with_phx() has taken the bus device reference; dealloc may
+     * release it and tear down the present pool from here on. */
+    _nvmtlLegacyDeviceReady = YES;
     if (nvmtl_native_bus_objc_is_enabled()) {
         nvmtl_native_bus_objc_diag busdiag;
         nvmtl_native_bus_objc_get_diag(&busdiag);
