@@ -17,6 +17,7 @@
  *
  * Duplicate location indices are deterministically deduplicated with later entries overriding earlier ones
  * (matching MTLFunctionConstantValues setConstantValue:type:atIndex: semantics), then sorted ascending by index.
+ * Strict compile callers validate that the resulting typed table has unique indices.
  * Bool components are normalized to 0 or 1.
  */
 #ifndef NVMTL_AIR_NIR_FC_ENCODE_H
