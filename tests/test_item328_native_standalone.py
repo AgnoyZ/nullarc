@@ -92,15 +92,6 @@ def clean_env(extra=None):
     return env
 
 
-def vulkan_headers_dir():
-    cands = [os.environ.get("VULKAN_HEADERS"), os.environ.get("VULKAN_HEADERS_INCLUDE")]
-    cands.append(str(pathlib.Path.home() / "gpu" / "Vulkan-Headers" / "include"))
-    for c in cands:
-        if c and (pathlib.Path(c) / "vulkan" / "vulkan_core.h").is_file():
-            return pathlib.Path(c)
-    return None
-
-
 def parse_otool_L(path: pathlib.Path, failures: list[str], checks: list[int]) -> list[str]:
     p = run(["otool", "-L", str(path)])
     if p.returncode != 0:
@@ -355,15 +346,19 @@ def audit_sources(failures: list[str], checks: list[int]) -> None:
             if tok not in text:
                 failures.append(f"{rel}: missing expected guard/default anchor {tok!r}")
 
-    # The strict macro may appear in src/nmplugin only in the three guarded files.
+    # The strict macro may appear only in the source files that select strict behavior.
     macro_files = set()
     for p in (ROOT / "src" / "nmplugin").iterdir():
         if p.suffix in (".c", ".h", ".m", ".mm"):
             if "NVMTL_NATIVE_STANDALONE" in p.read_text(encoding="utf-8", errors="replace"):
                 macro_files.add(p.name)
     checks[0] += 1
-    if macro_files != {"NVMTLLibraryLoad.m", "nvmtl_vk.c", "NVMTLGL.m"}:
-        failures.append(f"NVMTL_NATIVE_STANDALONE leaked outside the three guarded files: {sorted(macro_files)}")
+    allowed_macro_files = {
+        "NVMTLLibraryLoad.m", "nvmtl_vk.c", "NVMTLGL.m", "NVMTLDevice.m",
+        "NVMTLSass.m", "nvmtl_vk_abi_consts.h",
+    }
+    if macro_files != allowed_macro_files:
+        failures.append(f"NVMTL_NATIVE_STANDALONE guard file set mismatch: {sorted(macro_files)}")
     for rel in ("Makefile", "tools/nullarc_offline_ci.py", "tools/audit_native_g2_dependencies.py"):
         checks[0] += 1
         if "NVMTL_NATIVE_STANDALONE" in read(rel):
@@ -533,13 +528,6 @@ def main() -> int:
     checks = [0]
     audit_sources(failures, checks)
 
-    vk = vulkan_headers_dir()
-    if vk is None:
-        for m in failures:
-            print(f"test_item328_native_standalone: FAIL: {m}", file=sys.stderr)
-        print("test_item328_native_standalone: SKIP runtime/build (Vulkan headers not found; set VULKAN_HEADERS)")
-        return 1 if failures else 0
-
     mesa_dir = os.environ.get("MESA_DIR", "").strip()
     mesa_build = None
     if mesa_dir:
@@ -561,7 +549,7 @@ def main() -> int:
             benv["MESA_DIR"] = mesa_dir
             benv["MESA_BUILD"] = str(mesa_build)
         print(f"  building strict production artifact into {out_dir} ...")
-        p = run(["nice", "-n", "15", "sh", str(BUILD_SH), str(vk), str(out_dir)], env=benv)
+        p = run(["sh", str(BUILD_SH), str(out_dir)], env=benv)
         if p.returncode != 0:
             print(p.stdout[-4000:])
             print("test_item328_native_standalone: FAIL: strict build failed", file=sys.stderr)

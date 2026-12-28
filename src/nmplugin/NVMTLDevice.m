@@ -16,7 +16,7 @@
 #include <syslog.h>
 #include <unistd.h>
 #include <stdint.h>
-#include <vulkan/vulkan_core.h>
+#include "nvmtl_vk_abi_consts.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -3818,7 +3818,12 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 #import "NVMTLGLVBlank.m"
 #import "NVMTLEmbedded.m"
 #import "NVMTLVendorCompiler.m"
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+#include "nvmtl_vk_standalone.c"
+#include "nvmtl_native_vk_runtime.c"
+#else
 #include "nvmtl_vk.c"
+#endif
 #import "NVMTLSass.m"
 
 // Item 130 (VCN-TAKEOVER-01): synchronous load-time AMD VideoToolbox registration.

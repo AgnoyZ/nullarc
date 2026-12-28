@@ -101,8 +101,8 @@ KNOWN_DEPENDENCIES: Dict[str, Tuple[Tuple[str, str], ...]] = {
         ("src/nmplugin/nvmtl_vk.c", "dlopen(NVMTL_ICD_LIB"),
     ),
     "vulkan_header_include_only": (
-        ("src/nmplugin/NVMTLDevice.m", "#include <vulkan/vulkan_core.h>"),
-        ("src/nmplugin/build.sh", '-I"$VK"'),
+        ("src/nmplugin/nvmtl_vk_abi_consts.h", "#include <vulkan/vulkan_core.h>"),
+        ("src/nmplugin/build_legacy.sh", '-I"$VK"'),
     ),
     "translator_shared_lib": (
         ("src/nmplugin/NVMTLLibraryLoad.m", "libnvmtl_translate.dylib"),
@@ -429,12 +429,19 @@ def audit_source() -> Dict[str, object]:
                 if rx.search(ln):
                     violations.append(Violation("build_recipe", f"{driver_recipe}: {label} in {ln.strip()!r}"))
                     driver_ok = False
-        if '-I"$VK"' not in raw:
-            violations.append(Violation("build_recipe", f"{driver_recipe}: Vulkan header include dir missing"))
-            driver_ok = False
         recipes[driver_recipe] = {"ok": driver_ok}
     else:
         violations.append(Violation("build_recipe", f"{driver_recipe}: missing file"))
+
+    for rel in ("src/nmplugin/build.sh", "tools/item328_native_standalone/build_strict.sh"):
+        if (ROOT / rel).is_file():
+            raw = _read(rel)
+            for forbidden in ("VULKAN_HEADERS", "Vulkan-Headers", '-I"$VK"'):
+                if forbidden in raw:
+                    violations.append(Violation("build_recipe", f"{rel}: forbidden Vulkan build input {forbidden!r}"))
+    umbrella = _read("src/nmplugin/NVMTLDevice.m")
+    if "#include <vulkan/" in umbrella or '#include "nvmtl_vk.c"' in umbrella:
+        violations.append(Violation("build_recipe", "NVMTLDevice.m contains direct Vulkan or legacy includes"))
 
     return {
         "schema": SCHEMA,
