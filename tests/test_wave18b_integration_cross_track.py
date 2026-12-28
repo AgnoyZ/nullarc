@@ -58,8 +58,8 @@ FRONTEND_C = "tools/stage3_air_nir_poc/air_nir_frontend.c"
 MAKEFILE = "Makefile"
 CI = "tools/nullarc_offline_ci.py"
 HARNESS_C = "tests/test_wave18b_integration_cross_track.c"
-FRONTEND_PREIMAGE_SHA256 = "e5daf044d09be30e0bbea78dc050a0416322a409bfb872f84a57a189889eb2c7"
-FRONTEND_FIX_SHA256 = "fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363"
+FRONTEND_PREIMAGE_SHA256 = "fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363"
+FRONTEND_FIX_SHA256 = "0e14f66f7b851c888fe360825633ced8cf4a8569483465cceda656b729f16961"
 FRONTEND_MODE = 0o644
 
 
