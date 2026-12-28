@@ -955,11 +955,11 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
     if report["stages"]["air_decode"]["attempted"] > 0:
         eq(report["stages"]["air_decode"]["success"] + report["stages"]["air_decode"]["failure"],
            report["stages"]["air_decode"]["attempted"], "real decode outcomes sum")
-    # Measured Apple AIR baseline after PR #301 PARAMATTR support: every
-    # attempted real entry fails closed at the deferred TYPE_BLOCK semantic
-    # consumer (block 17 records 6/10/16); block 13 and block 10 are no longer
-    # the first error and no entry is reported as a decode success. The old
-    # block-10 and pre-Item-339 block-17 distributions remain rejected negatives.
+    # Measured Apple AIR baseline on the Item 414 ported decoder (Item 409
+    # semantics: block 11 constants and block 12 GLOBALVAR STORE rejection
+    # reachable): every attempted real entry still fails closed; block 13 and
+    # block 10 remain non-first errors and no entry is a decode success. The
+    # old block-10 and block-17 distributions remain rejected negatives.
     air = report["stages"]["air_decode"]
     reasons = air["failure_reasons"]
     if air["attempted"] > 0:
@@ -973,9 +973,9 @@ def test_real_corpus_bounded(tmp: pathlib.Path):
               "real decode old block 10 distribution rejected")
         check(reasons != {"decode_semantic_limit:block=17:record=1": air["attempted"]},
               "real decode old block 17 distribution rejected")
-        eq(reasons, {"decode_unsupported_semantic:block=17:record=6": 1,
-                     "decode_unsupported_semantic:block=17:record=10": 1},
-           "real decode measured block 17 deferred-type first-error distribution")
+        eq(reasons, {"decode_invalid_reference:block=12:record=44": 1,
+                     "decode_semantic_limit:block=11:record=6": 1},
+           "real decode measured Item 409-semantics first-error distribution")
     # Full 19-file/187-entry baseline recorded by Item 336 for the same manifest:
     # AIR decode 0/187 success with the measured block-17 first-error distribution;
     # NIR and real ACO ISA remain not attempted with null rates.
