@@ -70,7 +70,37 @@ struct nvmtl_native_cmdsched {
     int quarantined;
     int diag_valid;
     nvmtl_native_hang_diag diag;
+    nvmtl_native_gfx11_guardrail_policy guardrail_policy;
 };
+
+static int sched_validate_pm4_ib(const uint32_t *ib, uint32_t dwords);
+
+nvmtl_native_status nvmtl_native_cmdsched_validate_guardrails(
+    const nvmtl_native_gfx11_guardrail_policy *policy,
+    const nvmtl_native_guardrail_submission *sub, const uint32_t *ib, uint32_t ib_dwords)
+{
+    if (!policy || !sub || !ib || ib_dwords == 0u) return NVMTL_NATIVE_ERR_INVALID;
+    if (sub->is_compute) {
+        if (policy->enforce_wave32_interlock && sub->wave_size != 32u) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_WAVE32;
+        uint32_t max_threads = policy->max_threads_per_group ? policy->max_threads_per_group : 1024u;
+        if (sub->threads_per_group == 0u || sub->threads_per_group > max_threads ||
+            sub->grid_x == 0u || sub->grid_y == 0u || sub->grid_z == 0u) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_DISPATCH;
+    }
+    if (!sched_validate_pm4_ib(ib, ib_dwords)) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_PM4;
+    if (policy->enforce_uma_coherency) {
+        for (uint32_t i = 0u; i < sub->n_bo_gpuvas; i++)
+            if (sub->bo_gpuvas[i] >= 0x100000000ull && !sub->has_coherency_packet) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_UMA_COH;
+    }
+    return NVMTL_NATIVE_OK;
+}
+
+nvmtl_native_status nvmtl_native_cmdsched_set_guardrails(
+    nvmtl_native_cmdsched *sched, const nvmtl_native_gfx11_guardrail_policy *policy)
+{
+    if (!sched || !policy || policy->max_threads_per_group > 1024u) return NVMTL_NATIVE_ERR_INVALID;
+    sched->guardrail_policy = *policy;
+    return NVMTL_NATIVE_OK;
+}
 
 /* ---- Small helpers --------------------------------------------------------------------------------------------- */
 
@@ -522,6 +552,16 @@ nvmtl_native_status nvmtl_native_cmdsched_submit(nvmtl_native_cmdsched *sched,
         sched->stats.reject_malformed_ib++;
         sched->stats.submits_rejected++;
         return NVMTL_NATIVE_ERR_INVALID;
+    }
+    if (desc->guardrails) {
+        nvmtl_native_status gr = nvmtl_native_cmdsched_validate_guardrails(
+            &sched->guardrail_policy, desc->guardrails, desc->ib, desc->ib_dwords);
+        if (gr != NVMTL_NATIVE_OK) {
+            sched->stats.guardrail_rejections++;
+            sched->stats.last_guardrail_rejection = (nvmtl_native_guardrail_error)gr;
+            sched->stats.submits_rejected++;
+            return gr;
+        }
     }
 
     /* 2. Referenced BO list validation (before pinning). */
