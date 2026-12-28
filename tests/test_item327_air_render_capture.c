@@ -457,8 +457,12 @@ static void test_reference_and_decode(void)
     {
         nvmtl_air_sem_module_t m2;
         int st2 = 0;
+        /* Item 384: the Item 339 generic type table accepts the STRUCT_ANON
+         * declaration under FLOAT_VECTOR, while the guarded function-local
+         * SETTYPE still rejects it fail-closed (invalid reference, block 11
+         * record 1) without VERTEX_VBO|FLOAT_VECTOR. */
         CHECK(!decode_fixture(&vs_fx, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, &m2, &st2));
-        CHECK_EQ(st2, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC);
+        CHECK_EQ(st2, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE);
         CHECK(!decode_fixture(&vs_fx, 0u, &m2, &st2));
         CHECK(!decode_fixture(&vs_fx, NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO, &m2, &st2));
     }
@@ -1254,6 +1258,9 @@ static void test_synth_pipeline_mismatch_negatives(void)
     EXPECT_NVSC_REJECT(ps, NVMTL_AIR_NVSC_OFF_GFX_SPI_BARYC_CNTL, 0u, "PS baryc CENTER without POS ena");
     EXPECT_NVSC_REJECT(ps, NVMTL_AIR_NVSC_OFF_GFX_SPI_BARYC_CNTL, 0x00010000u, "PS baryc CENTROID");
     EXPECT_NVSC_REJECT(ps, NVMTL_AIR_NVSC_OFF_GFX_NUM_OUTPUTS, 2u, "PS outputs 2");
+    /* Item 384: explicit RT mask / color-format negative coverage. */
+    EXPECT_NVSC_REJECT(ps, NVMTL_AIR_NVSC_OFF_GFX_CB_SHADER_MASK, 0x7u, "PS cb shader mask 0x7");
+    EXPECT_NVSC_REJECT(ps, NVMTL_AIR_NVSC_OFF_GFX_SPI_SHADER_COL_FORMAT, 2u, "PS col format not FP16_ABGR");
     EXPECT_NVSC_REJECT(ps, NVMTL_AIR_NVSC_OFF_GFX_RESERVED1, 1u, "reserved1 nonzero");
     EXPECT_NVSC_REJECT(ps, NVMTL_AIR_NVSC_OFF_RESERVED0, 1u, "reserved0 nonzero");
 #undef EXPECT_NVSC_REJECT

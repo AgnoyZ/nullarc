@@ -63,9 +63,9 @@ BASELINE = {
 # tool files below are unchanged from the old composition.
 EXPECTED_DEP_SHA256 = {
     "src/nmplugin/nvmtl_air_decode.c":
-        "ee55e7c095ff4f635d7bfd02e2bf35ab1bda3aa825c3d91a33a6c795010b53bf",
+        "10ba2f354f7503137af71b7cb9043a2e04a0fbab7679b6a12eb9110098025046",
     "src/nmplugin/nvmtl_air_decode.h":
-        "bf5102a8a5c72f459281ae597b867f20e3127e9f63ffd2d3aea0d5a4a260ee03",
+        "34ee97148227845e7dafe4d98418cd3f2eec50e2363d5ecd3c7c47531e45cb20",
     "tests/test_air_decode_semantic.c":
         "67a36deef42f03959ebf2097ea1bc6e979e91d194a3571380a85072b4ef2239c",
     "tools/item330_air_corpus/air_corpus.py":

@@ -62,17 +62,18 @@ ITEM339_DIGEST = "323640d96cc64fe1b2d9dc8239e3217ce1bbe91b1fc330066354112ac4f21c
 # Old prerequisite commits are never overlaid onto production source.
 EXPECTED_DEP_SHA256 = {
     "src/nmplugin/nvmtl_air_decode.c":
-        "ee55e7c095ff4f635d7bfd02e2bf35ab1bda3aa825c3d91a33a6c795010b53bf",
+        "10ba2f354f7503137af71b7cb9043a2e04a0fbab7679b6a12eb9110098025046",
     "src/nmplugin/nvmtl_air_decode.h":
-        "bf5102a8a5c72f459281ae597b867f20e3127e9f63ffd2d3aea0d5a4a260ee03",
+        "34ee97148227845e7dafe4d98418cd3f2eec50e2363d5ecd3c7c47531e45cb20",
     "tests/test_air_decode_bitstream.c":
         "0af489d9cdc896d06d7c6c6c0f7120ebe715755db2daea3de646118e6cbd3b78",
     "tests/test_air_decode_semantic.c":
         "67a36deef42f03959ebf2097ea1bc6e979e91d194a3571380a85072b4ef2239c",
     "tests/test_item336_air_block13.c":
         "391fd3cd03f6512e410b9d8ca4c59f544a68dae089a3bcbbe415437743d2c645",
+    # Item 414: item409 strict HALF/LABEL/OPAQUE/METADATA type-table test update.
     "tests/test_item339_air_type_table.c":
-        "dbd3bacc3766af992fb22c08fa0233c976d73a78585d4233c7ac5e615d15aba7",
+        "223db343c2c5e5e8c55caaa9cc1c6f998316fd84dd2f441dfed5546b05fab50d",
     "tools/item330_air_corpus/air_corpus.py":
         "c5d1a7a5320a9789d53caf8822a760aa807cd8c03aa6404cb5d4cea23d2b2782",
     "tools/item330_air_corpus/air_corpus_probe.c":

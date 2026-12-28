@@ -21,6 +21,1568 @@
  * No I/O, no environment, no dynamic loading, no LLVM/Vulkan/IOKit calls.
  */
 #include "nvmtl_air_decode.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+/* Vendored private copy of item409 constants parser logic (renamed/static;
+ * mainline independent constants module remains untouched and unwired). */
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * decoder-private constants.h - independent LLVM bitcode CONSTANTS_BLOCK (block 11)
+ * value decoder for the LLVM-free AIR path.
+ *
+ * SCOPE (independent, fail-closed, no runtime wiring)
+ * ---------------------------------------------------
+ * This module decodes already-extracted CONSTANTS_BLOCK records (record code,
+ * flattened operands, payload kind) against the existing semantic type table
+ * (nvmtl_air_sem_type_t from nvmtl_air_decode.h, read-only) and writes decoded
+ * constants into a caller-owned output state. It is a separate translation
+ * unit: it does not modify the shared dispatcher (nvmtl_air_decode.c/.h), the
+ * type table definition, attribute blocks, other modules or the global build.
+ *
+ * Supported record codes (LLVM bitcode ConstantsCodes):
+ *   - 1  SETTYPE   : [type id], switches the current value type;
+ *   - 2  NULL      : [] zeroinitializer, preserved as kind ZERO with bits = 0
+ *                    for integer/float/half/pointer/vector/array/struct types;
+ *   - 3  UNDEF     : [] LLVM undef, preserved strictly as kind UNDEF with
+ *                    executable = 0. It is never a zeroinitializer and must
+ *                    not be consumed as zero or as a concrete/executable
+ *                    constant; bits/signed_value stay inert zero sentinels;
+ *   - 4  INTEGER   : [sign-rotated 64-bit operand], preserved as the exact
+ *                    width-masked two's-complement bit pattern plus signed value
+ *                    for integer widths 1..64 (all of i1/i8/i16/i32/i64);
+ *   - 6  FLOAT     : [raw IEEE-754 bit pattern], preserved verbatim for f16
+ *                    (HALF type, 16 bits) and f32 (FLOAT type, 32 bits),
+ *                    including -0.0, subnormals, infinities and NaN payloads;
+ *   - 7  AGGREGATE : [absolute value ids...] for array/vector/struct types,
+ *                    preserved as absolute value ids; every referenced value
+ *                    must be a prior value (an earlier constant in this block
+ *                    or, below value_base, a read-only prior value resolved
+ *                    through the explicit resolver) whose type matches the
+ *                    aggregate element/field type; aggregates referencing a
+ *                    non-executable local value (UNDEF/POISON/CAST) or a
+ *                    prior value resolved only by type are marked
+ *                    executable = 0 rather than treated as concrete;
+ *   - 11 CE_CAST   : [opcode, opty, opval] restricted to the provable subset
+ *                    observed in the real corpus: opcode 11 (CAST_BITCAST,
+ *                    requiring equal pointer address spaces) or 12
+ *                    (CAST_ADDRSPACECAST) between two pointer types. The
+ *                    result uses the SETTYPE result type, opty is the operand
+ *                    type, and opval is a value reference compatible with
+ *                    opty. A prior value (opval < value_base) is resolved
+ *                    through the read-only resolver; a prior in-block
+ *                    constant (opval < current value id) is checked
+ *                    immediately; a strictly forward in-block reference
+ *                    (current value id < opval < value_base +
+ *                    NV_DCONST_MAX_CONSTANTS) is recorded in the
+ *                    bounded pending table (NV_DCONST_MAX_PENDING)
+ *                    and validated only by nv_dconst_finalize()
+ *                    after the whole block has been decoded. Self references
+ *                    and the pending-table overflow fail immediately. The
+ *                    result is preserved as kind CAST with executable = 0,
+ *                    cast_opcode/source_type_id/source_value_id; it is an
+ *                    unevaluated pointer cast, never materialized as zero or
+ *                    integer bits;
+ *   - 12 CE_GEP and 20 CE_INBOUNDS_GEP : [source element type, base pointer
+ *                    type, base value id, (index type, index value id)...]
+ *                    restricted to the provable subset observed in the real
+ *                    corpus (item362): legacy pointer types with the pointee
+ *                    equal to the source element type, a prior non-constant
+ *                    base pointer value (module global/function value or a
+ *                    prior executable/non-UNDEF/POISON in-block pointer),
+ *                    concrete prior non-negative integer index constants
+ *                    (i32/i64), and a result pointer type (SETTYPE) whose
+ *                    addrspace matches the base pointer and whose pointee is
+ *                    the indexed element type. The first index must be zero;
+ *                    the remaining indices are bounds-checked against
+ *                    array/vector lengths and struct field counts using a
+ *                    bounded, overflow-free layout model (packed/unpacked
+ *                    structs, arrays, vectors, integer/half/float scalars;
+ *                    pointer fields are not modeled and are rejected). The
+ *                    final byte offset must be aligned to the pointee type.
+ *                    Preserved as kind GEP with executable = 0 plus
+ *                    gep_source_type_id/gep_base_type_id/gep_base_value_id/
+ *                    gep_pointee_type_id/gep_offset/gep_offset_align/
+ *                    gep_index_count and the index type/value id arrays; it
+ *                    is an unevaluated pointer GEP, never materialized as
+ *                    zero, integer bits or an executable constant. Negative
+ *                    indices, nonzero first indices, out-of-bounds or
+ *                    misaligned accesses, wrong/unknown types or forms,
+ *                    address-space mismatches, forward/self references,
+ *                    recursive layout cycles, layout/offset arithmetic
+ *                    overflow, index-count excess and opaque pointers fail
+ *                    closed with structured diagnostics;
+ *   - 22 DATA      : [raw element bit patterns...] for array/vector types with
+ *                    scalar integer/float/half elements, preserved bitwise and
+ *                    width-checked per element;
+ *   - 26 POISON    : [] LLVM poison, preserved strictly as kind POISON with
+ *                    executable = 0, same non-zero/non-executable contract as
+ *                    UNDEF (verified by the real corpus: 877/877 records have
+ *                    zero operands).
+ *
+ * Explicitly rejected semantics (fail-closed, never silently skipped):
+ *   - code 5 WIDE_INTEGER, 8/9 STRING/CSTRING and the constant expression
+ *     codes 10 CE_BINOP, 13 CE_SELECT, 14 CE_EXTRACTELT,
+ *     15 CE_INSERTELT, 16 CE_SHUFFLEVEC, 17 CE_CMP, 18 INLINEASM_OLD,
+ *     19 CE_SHUFVEC_EX, 21 BLOCKADDRESS, 23 INLINEASM,
+ *     24 CE_GEP_WITH_INRANGE_INDEX and 25 CE_UNOP return
+ *     NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC (12/20 are accepted only in
+ *     the restricted GEP subset above);
+ *   - any other unknown record code returns
+ *     NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD (the verified LLVM 12 constants
+ *     enum ends at 26; newer 27..36 codes are not implemented);
+ *   - blob payloads, wrong arity, values wider than their declared type width,
+ *     SETTYPE out of range or to a non-value type, constants before SETTYPE,
+ *     aggregate references that are forward/self/out-of-range or type
+ *     mismatched, aggregate element counts that do not match the set type,
+ *     DATA elements wider than the element type, UNDEF/POISON with operands
+ *     or non-NONE payloads, and CE_CAST with an unknown cast opcode, a
+ *     non-pointer operand/result type, a bitcast address-space mismatch, or a
+ *     forward/self/out-of-range/type-mismatched/undefined operand all fail
+ *     closed with structured diagnostics (block id 11 and exact record code).
+ *
+ * Forward CE_CAST final validation (nv_dconst_finalize):
+ *   - each pending cast must reference a decoded constant in this block whose
+ *     type is compatible with opty and whose kind is not UNDEF/POISON;
+ *   - a missing/truncated target, an out-of-range target, a self reference, a
+ *     cycle of any length in the in-block cast dependency chain, a type
+ *     mismatch, an illegal address space or a non-pointer/unknown conversion
+ *     rejects the whole block (no partial block is ever published as
+ *     finalized);
+ *   - multi-hop forward chains are accepted only when the chain terminates at
+ *     a concrete/prior value; cycle detection is iterative and bounded by the
+ *     decoded constant count (no recursion);
+ *   - UNDEF/POISON/CAST values stay executable = 0, and aggregates that
+ *     reference a non-executable value (including a forward-resolved CAST)
+ *     stay executable = 0.
+ *
+ * Budgets are measured from the PR #290 187-entry sample (723 block-11
+ * instances: 187 module-level and 536 function-level; observed maxima in
+ * parentheses):
+ *   NV_DCONST_MAX_RECORDS   400 (381 records, function-level)
+ *   NV_DCONST_MAX_CONSTANTS 384 (374 constants, function-level)
+ *   NV_DCONST_MAX_SETTYPES  32  (28 SETTYPE records)
+ *   NV_DCONST_MAX_ELEMENTS  48  (40 aggregate elements, 4 DATA)
+ *   NV_DCONST_MAX_PENDING   64  (1 forward CE_CAST, module-level)
+ * Exceeding any budget returns NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT.
+ *
+ * Explicit read-only dependency interfaces
+ * ----------------------------------------
+ * - type table: view.types/view.type_count borrow the existing
+ *   nvmtl_air_sem_type_t table read-only; this module never mutates it.
+ * - value numbering: view.value_base is the absolute value id of the first
+ *   constant in this block (existing values already in the enclosing value
+ *   list). Values below value_base that are referenced by AGGREGATE records
+ *   are resolved through the optional read-only view.resolve_prior callback;
+ *   without the callback such references fail closed as invalid references.
+ *
+ * Integration point (not wired here)
+ * ----------------------------------
+ * A future dispatcher increment in nv_sem_const_record() can build a
+ * nv_dconst_view_t from the existing semantic state (types,
+ * type_count, current value list size as value_base, and a read-only resolver
+ * over sem->mod.values[]) and pass each decoded nv_record_t as a
+ * nv_dconst_record_t. This module adds no runtime caller, no cache
+ * or gateway change, no I/O, no environment read, no dynamic loading, no
+ * subprocess and no LLVM/Vulkan/RADV dependency.
+ */
+
+
+#define NV_DCONST_BLOCK_ID   11u
+#define NV_DCONST_NO_INDEX   NVMTL_AIR_SEM_NO_INDEX
+
+#define NV_DCONST_MAX_RECORDS    400u
+#define NV_DCONST_MAX_CONSTANTS  384u
+#define NV_DCONST_MAX_SETTYPES   32u
+#define NV_DCONST_MAX_ELEMENTS   48u
+#define NV_DCONST_MAX_PENDING    64u
+#define NV_DCONST_MAX_GEP_INDICES 16u
+#define NV_DCONST_MAX_GEP_DEPTH   32u
+#define NV_DCONST_MAX_GEP_BYTES   (1ULL << 32)
+
+/* Payload kind mirrors the bounded bitstream reader's record payload. */
+#define NV_DCONST_PAYLOAD_NONE   0u
+#define NV_DCONST_PAYLOAD_ARRAY  1u
+#define NV_DCONST_PAYLOAD_BLOB   2u
+
+/* Decoded constant kinds (the wire record code is kept in record_code). */
+#define NV_DCONST_KIND_NONE      0u
+#define NV_DCONST_KIND_INTEGER   1u
+#define NV_DCONST_KIND_FLOAT     2u
+#define NV_DCONST_KIND_ZERO      3u
+#define NV_DCONST_KIND_AGGREGATE 4u
+#define NV_DCONST_KIND_DATA      5u
+#define NV_DCONST_KIND_UNDEF     6u
+#define NV_DCONST_KIND_POISON    7u
+#define NV_DCONST_KIND_CAST      8u
+#define NV_DCONST_KIND_GEP       9u
+
+/* Strict non-executable kinds: never zero, never materializable constants. */
+#define NV_DCONST_KIND_IS_NON_EXECUTABLE(kind) \
+    ((kind) == NV_DCONST_KIND_UNDEF || \
+     (kind) == NV_DCONST_KIND_POISON || \
+     (kind) == NV_DCONST_KIND_CAST || \
+     (kind) == NV_DCONST_KIND_GEP)
+
+typedef struct {
+    uint32_t kind;          /* NV_DCONST_KIND_* */
+    uint32_t type_id;       /* SETTYPE type id reused from the existing table */
+    uint32_t bit_width;     /* scalar width or aggregate/data total bits (0 if unknown) */
+    uint32_t value_id;      /* absolute value id = view.value_base + index */
+    uint32_t record_code;   /* originating constants record code
+                               (2,3,4,6,7,11,22,26) */
+    uint32_t elem_type_id;  /* DATA/AGGREGATE scalar element type id or NO_INDEX */
+    uint32_t elem_count;    /* DATA/AGGREGATE element/field count */
+    uint32_t cast_opcode;   /* CE_CAST opcode: 11 CAST_BITCAST or
+                               12 CAST_ADDRSPACECAST; 0 otherwise */
+    uint32_t source_type_id;/* CE_CAST operand type (opty) or NO_INDEX */
+    uint32_t source_value_id;/* CE_CAST operand absolute value id or NO_INDEX */
+    uint32_t executable;    /* 1 only for concrete materializable constants
+                               (INTEGER/FLOAT/ZERO/DATA and AGGREGATE of
+                               executable local elements); 0 for UNDEF, POISON,
+                               CAST and aggregates referencing non-executable
+                               local values or prior values resolved only by
+                               type. Must be 0 for UNDEF/POISON/CAST. */
+    uint64_t bits;          /* scalar bit pattern; 0 for ZERO/aggregate/data;
+                               inert zero sentinel (never a value) for
+                               UNDEF/POISON/CAST/GEP */
+    int64_t  signed_value;  /* INTEGER decoded signed value; 0 otherwise */
+    uint32_t gep_source_type_id;  /* 12/20 GEP source element type id or
+                                     NO_INDEX */
+    uint32_t gep_base_type_id;    /* 12/20 GEP base pointer type id or
+                                     NO_INDEX */
+    uint32_t gep_base_value_id;   /* 12/20 GEP base absolute value id or
+                                     NO_INDEX */
+    uint32_t gep_pointee_type_id; /* computed final element type id or
+                                     NO_INDEX */
+    uint32_t gep_offset_align;    /* alignment of the final element type */
+    uint32_t gep_index_count;     /* number of validated (type, value) index
+                                     pairs (<= MAX_GEP_INDICES) */
+    uint32_t gep_index_type_ids[NV_DCONST_MAX_GEP_INDICES];
+    uint32_t gep_index_value_ids[NV_DCONST_MAX_GEP_INDICES];
+    uint64_t gep_offset;          /* bounded overflow-free byte offset from
+                                     the base pointer (0 for non-GEP) */
+    uint64_t elements[NV_DCONST_MAX_ELEMENTS];
+                            /* AGGREGATE: absolute value ids;
+                               DATA: raw per-element bit patterns */
+} nv_dconst_value_t;
+
+/* One bounded pending forward CE_CAST validation entry. */
+typedef struct {
+    uint32_t constant_index;  /* index in state->values[] of the CAST value */
+    uint32_t cast_opcode;     /* 11 CAST_BITCAST or 12 CAST_ADDRSPACECAST */
+    uint32_t source_type_id;  /* opcode operand type id (opty) */
+    uint32_t source_value_id; /* forward absolute value id (in-block) */
+    size_t   bit_offset;      /* originating record bit offset for diagnostics */
+} nv_dconst_pending_t;
+
+/*
+ * Read-only resolution of a value id below view.value_base (module globals/
+ * functions/aliases, module constants or function arguments already present in
+ * the enclosing LLVM value list). Must not mutate module state. Returns 0 and
+ * fills *type_id_out / *is_constant_out (1 for a constant definition, 0 for a
+ * global/function/argument/other value) on success; non-zero is rejected.
+ */
+typedef int (*nv_dconst_resolve_fn)(void *ctx, uint32_t value_id,
+                                              uint32_t *type_id_out,
+                                              uint32_t *is_constant_out);
+
+/*
+ * Optional read-only resolution of a concrete prior constant below
+ * view.value_base for GEP index operands. Returns 0 and fills type id, kind
+ * (NV_DCONST_KIND_*), exact bits and signed value on success;
+ * non-zero is rejected. Only ZERO and INTEGER kinds are concrete index
+ * values; UNDEF/POISON/CAST/aggregate/data or unknown prior constants fail
+ * closed. A NULL callback keeps all prior-constant GEP indices rejected.
+ */
+typedef int (*nv_dconst_resolve_prior_value_fn)(
+    void *ctx, uint32_t value_id, uint32_t *type_id_out, uint32_t *kind_out,
+    uint64_t *bits_out, int64_t *signed_value_out);
+
+typedef struct {
+    const nvmtl_air_sem_type_t *types; /* borrowed read-only existing type table */
+    uint32_t type_count;
+    uint32_t value_base;               /* absolute id of the first constant here */
+    nv_dconst_resolve_fn resolve_prior; /* optional read-only resolver */
+    void *resolve_ctx;                 /* opaque resolver context */
+    /* Optional prior concrete-constant resolver for GEP index values; uses
+     * resolve_ctx. Appended after the item347 fields for source compatibility
+     * (existing callers leave it NULL via initialization). */
+    nv_dconst_resolve_prior_value_fn resolve_prior_value;
+} nv_dconst_view_t;
+
+typedef struct {
+    uint32_t code;          /* constants record code */
+    const uint64_t *operands;
+    uint32_t operand_count; /* flattened operands (array payload already expanded) */
+    uint32_t payload_kind;  /* NV_DCONST_PAYLOAD_* */
+    size_t   bit_offset;    /* diagnostic origin in input bitstream; 0 if unknown */
+} nv_dconst_record_t;
+
+typedef struct {
+    nv_dconst_view_t view;
+    uint32_t records_seen;
+    uint32_t settype_count;
+    uint32_t const_count;
+    uint32_t current_type_id; /* NO_INDEX until the first SETTYPE */
+    nv_dconst_value_t values[NV_DCONST_MAX_CONSTANTS];
+    /* Bounded pending table for forward CE_CAST references (resolved only at
+     * finalize; never published partially). */
+    uint32_t pending_count;
+    nv_dconst_pending_t pending[NV_DCONST_MAX_PENDING];
+    /* Fail-closed sticky state: once any record or finalize fails, the block
+     * cannot be finalized or extended. 0 = fresh, 1 = finalized ok,
+     * 2 = failed. */
+    uint32_t record_failed;
+    int32_t  record_fail_status;
+    uint32_t record_fail_code;
+    size_t   record_fail_bit_offset;
+    uint32_t finalize_state;
+    int32_t  finalize_status;
+    uint32_t finalize_fail_code;
+    size_t   finalize_fail_bit_offset;
+} nv_dconst_t;
+
+/*
+ * Initialize a caller-owned decoder state and borrow the read-only view.
+ * The state is zeroed; `values` is filled by accepted constant records.
+ */
+static int nv_dconst_init(nv_dconst_t *state,
+                             const nv_dconst_view_t *view);
+
+/*
+ * Decode one CONSTANTS_BLOCK record. On failure returns a negative
+ * nvmtl_air_decode_status_t value and, when err is non-NULL, fills
+ * err->status / block_id (11) / record_code / abbrev_id (UINT32_MAX) /
+ * bit_offset. A failed record is not added to state->values.
+ */
+static int nv_dconst_record(nv_dconst_t *state,
+                               const nv_dconst_record_t *record,
+                               nvmtl_air_decode_error_t *err);
+
+/*
+ * Finalize the block. The block may be empty; every per-record budget and
+ * reference check is enforced in nv_dconst_record(). Every pending
+ * forward CE_CAST is resolved and validated here; any failure (missing /
+ * truncated / out-of-range target, self reference, cycle, type mismatch,
+ * illegal address space or UNDEF/POISON target) rejects the whole block and
+ * is sticky: no partial block is ever reported as finalized.
+ */
+static int nv_dconst_finalize(nv_dconst_t *state,
+                                 nvmtl_air_decode_error_t *err);
+
+
+/*
+ * NullMoth NVIDIA driver for macOS
+ * Copyright (c) 2026 NullMoth Systems.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * decoder-private constants.c - independent CONSTANTS_BLOCK (block 11) record
+ * decoder for the LLVM-free AIR path. Pure C, no I/O, no environment read,
+ * no dynamic loading, no subprocess, no LLVM/Vulkan/RADV dependency.
+ */
+static int nv_const_fail(nvmtl_air_decode_error_t *err, int status,
+                         uint32_t record_code, size_t bit_offset)
+{
+    if (err) {
+        err->status = (int32_t)status;
+        err->block_id = NV_DCONST_BLOCK_ID;
+        err->record_code = record_code;
+        err->abbrev_id = UINT32_MAX;
+        err->bit_offset = bit_offset;
+        err->byte_offset = bit_offset / 8u;
+    }
+    return status;
+}
+
+static int nv_const_ok(nvmtl_air_decode_error_t *err, uint32_t record_code,
+                       size_t bit_offset)
+{
+    if (err) {
+        err->status = NVMTL_AIR_DECODE_OK;
+        err->block_id = NV_DCONST_BLOCK_ID;
+        err->record_code = record_code;
+        err->abbrev_id = UINT32_MAX;
+        err->bit_offset = bit_offset;
+        err->byte_offset = bit_offset / 8u;
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_type_kind_is_value(uint32_t kind)
+{
+    switch (kind) {
+    case NVMTL_AIR_SEM_TYPE_INTEGER:
+    case NVMTL_AIR_SEM_TYPE_FLOAT:
+    case NVMTL_AIR_SEM_TYPE_HALF:
+    case NVMTL_AIR_SEM_TYPE_POINTER:
+    case NVMTL_AIR_SEM_TYPE_VECTOR:
+    case NVMTL_AIR_SEM_TYPE_ARRAY:
+    case NVMTL_AIR_SEM_TYPE_STRUCT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static uint64_t nv_width_mask(uint32_t width)
+{
+    if (width == 0u) return 0u;
+    if (width >= 64u) return UINT64_MAX;
+    return (((uint64_t)1u) << width) - 1u;
+}
+
+/* Validate a SETTYPE target against the borrowed read-only type table. */
+static int nv_type_validate(const nvmtl_air_sem_type_t *types,
+                            uint32_t type_count, uint32_t tid)
+{
+    if (!types || tid >= type_count)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const nvmtl_air_sem_type_t *t = &types[tid];
+    switch (t->kind) {
+    case NVMTL_AIR_SEM_TYPE_INTEGER:
+        if (t->int_bits == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        if (t->int_bits > 64u) return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_FLOAT:
+        if (t->float_bits == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        if (t->float_bits != 32u) return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_HALF:
+        return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_POINTER:
+        if (t->pointee_type != NV_DCONST_NO_INDEX &&
+            t->pointee_type >= type_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_VECTOR: {
+        if (t->elem_count == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        if (t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        if (t->elem_type >= type_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const uint32_t ek = types[t->elem_type].kind;
+        if (ek != NVMTL_AIR_SEM_TYPE_INTEGER &&
+            ek != NVMTL_AIR_SEM_TYPE_FLOAT &&
+            ek != NVMTL_AIR_SEM_TYPE_HALF)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NVMTL_AIR_SEM_TYPE_ARRAY:
+        if (t->array_len > NVMTL_AIR_SEM_MAX_ARRAY_ELEMENTS)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        if (t->elem_type >= type_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (!nv_type_kind_is_value(types[t->elem_type].kind))
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_STRUCT:
+        if (t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        for (uint32_t i = 0; i < t->field_count; i++) {
+            if (t->field_types[i] >= type_count)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            if (!nv_type_kind_is_value(types[t->field_types[i]].kind))
+                return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        }
+        return NVMTL_AIR_DECODE_OK;
+    default:
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    }
+}
+
+static uint64_t nv_type_width_rec(const nvmtl_air_sem_type_t *types,
+                                  uint32_t type_count, uint32_t tid,
+                                  unsigned depth)
+{
+    if (!types || tid >= type_count || depth > 8u) return 0u;
+    const nvmtl_air_sem_type_t *t = &types[tid];
+    switch (t->kind) {
+    case NVMTL_AIR_SEM_TYPE_INTEGER:
+        return t->int_bits <= 64u ? (uint64_t)t->int_bits : 0u;
+    case NVMTL_AIR_SEM_TYPE_FLOAT:
+        return t->float_bits == 32u ? 32u : 0u;
+    case NVMTL_AIR_SEM_TYPE_HALF:
+        return 16u;
+    case NVMTL_AIR_SEM_TYPE_POINTER:
+        return 0u;
+    case NVMTL_AIR_SEM_TYPE_VECTOR: {
+        if (t->elem_count == 0u || t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES)
+            return 0u;
+        const uint64_t ew = nv_type_width_rec(types, type_count, t->elem_type,
+                                              depth + 1u);
+        if (ew == 0u || ew > (uint64_t)UINT32_MAX / t->elem_count) return 0u;
+        return ew * t->elem_count;
+    }
+    case NVMTL_AIR_SEM_TYPE_ARRAY: {
+        if (t->array_len > NVMTL_AIR_SEM_MAX_ARRAY_ELEMENTS) return 0u;
+        const uint64_t ew = nv_type_width_rec(types, type_count, t->elem_type,
+                                              depth + 1u);
+        if (ew == 0u || (t->array_len != 0u &&
+                         ew > (uint64_t)UINT32_MAX / t->array_len))
+            return 0u;
+        return ew * t->array_len;
+    }
+    case NVMTL_AIR_SEM_TYPE_STRUCT: {
+        uint64_t total = 0u;
+        for (uint32_t i = 0; i < t->field_count; i++) {
+            const uint64_t fw = nv_type_width_rec(types, type_count,
+                                                  t->field_types[i], depth + 1u);
+            if (fw == 0u || fw > (uint64_t)UINT32_MAX - total) return 0u;
+            total += fw;
+        }
+        return total;
+    }
+    default:
+        return 0u;
+    }
+}
+
+static uint32_t nv_type_width_u32(const nvmtl_air_sem_type_t *types,
+                                  uint32_t type_count, uint32_t tid)
+{
+    const uint64_t w = nv_type_width_rec(types, type_count, tid, 0u);
+    return w <= (uint64_t)UINT32_MAX ? (uint32_t)w : 0u;
+}
+
+static int64_t nv_decode_signed(uint64_t v)
+{
+    if ((v & 1u) == 0u) return (int64_t)(v >> 1);
+    if (v != 1u) return -(int64_t)(v >> 1);
+    return INT64_MIN;
+}
+
+/* Read-only type compatibility for an AGGREGATE reference. */
+static int nv_ref_type_compatible(const nvmtl_air_sem_type_t *types,
+                                  uint32_t type_count, uint32_t expected_tid,
+                                  uint32_t target_tid, uint32_t is_constant)
+{
+    if (expected_tid >= type_count || target_tid >= type_count) return 0;
+    if (expected_tid == target_tid) return 1;
+    const nvmtl_air_sem_type_t *expected = &types[expected_tid];
+    if (expected->kind != NVMTL_AIR_SEM_TYPE_POINTER) return 0;
+    if (expected->pointee_type != NV_DCONST_NO_INDEX) {
+        /* Legacy typed pointer: a function/global value id is typed with its
+         * pointee (for example fn type id) in the enclosing value list. */
+        return expected->pointee_type == target_tid;
+    }
+    /* Opaque pointer: accept non-constant address-like prior values. */
+    if (is_constant) return 0;
+    const uint32_t tk = types[target_tid].kind;
+    return tk == NVMTL_AIR_SEM_TYPE_POINTER || tk == NVMTL_AIR_SEM_TYPE_FUNCTION;
+}
+
+/* ---- Item 362: bounded overflow-free GEP layout/index validation ---- */
+
+typedef struct {
+    uint64_t size;
+    uint32_t align;
+} nv_gep_layout_t;
+
+static int nv_gep_checked_add(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (b > UINT64_MAX - a) return 0;
+    *out = a + b;
+    return 1;
+}
+
+static int nv_gep_checked_mul(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a != 0u && b > UINT64_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int nv_gep_align_up(uint64_t v, uint32_t align, uint64_t *out)
+{
+    if (align == 0u) return 0;
+    const uint64_t a = (uint64_t)align;
+    const uint64_t rem = v % a;
+    if (rem == 0u) {
+        *out = v;
+        return 1;
+    }
+    if (a - rem > UINT64_MAX - v) return 0;
+    *out = v + (a - rem);
+    return 1;
+}
+
+static int nv_gep_vec_align(uint64_t size, uint32_t *align_out)
+{
+    if (size == 0u || size > NV_DCONST_MAX_GEP_BYTES)
+        return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    uint64_t a = 1u;
+    while (a < size) {
+        if (a > (UINT64_C(1) << 30)) return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        a <<= 1;
+    }
+    if (a > (uint64_t)UINT32_MAX) return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    *align_out = (uint32_t)a;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/*
+ * Bounded layout model for GEP traversal: scalar integer widths observed in
+ * AIR (i1/i8/i16/i32/i64), half/f32, vector, array and packed/unpacked
+ * struct. Pointer fields are deliberately not modeled (safety boundary
+ * unclear); recursion depth, array/vector sizes and every multiplication,
+ * addition and alignment step are checked against overflow and a byte cap.
+ */
+static int nv_gep_layout_rec(const nvmtl_air_sem_type_t *types,
+                             uint32_t type_count, uint32_t tid,
+                             uint32_t depth, uint32_t *anc,
+                             nv_gep_layout_t *out)
+{
+    if (!types || tid >= type_count) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    if (depth >= NV_DCONST_MAX_GEP_DEPTH)
+        return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    for (uint32_t i = 0u; i < depth; i++)
+        if (anc[i] == tid) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    anc[depth] = tid;
+    const nvmtl_air_sem_type_t *t = &types[tid];
+    switch (t->kind) {
+    case NVMTL_AIR_SEM_TYPE_INTEGER:
+        switch (t->int_bits) {
+        case 1u:
+        case 8u:  out->size = 1u; out->align = 1u; return NVMTL_AIR_DECODE_OK;
+        case 16u: out->size = 2u; out->align = 2u; return NVMTL_AIR_DECODE_OK;
+        case 32u: out->size = 4u; out->align = 4u; return NVMTL_AIR_DECODE_OK;
+        case 64u: out->size = 8u; out->align = 8u; return NVMTL_AIR_DECODE_OK;
+        default:  return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        }
+    case NVMTL_AIR_SEM_TYPE_FLOAT:
+        if (t->float_bits != 32u)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        out->size = 4u; out->align = 4u;
+        return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_HALF:
+        out->size = 2u; out->align = 2u;
+        return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_POINTER:
+        /* Pointer-field layout is not established by the sampled evidence. */
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    case NVMTL_AIR_SEM_TYPE_VECTOR: {
+        if (t->elem_count == 0u || t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        nv_gep_layout_t el;
+        int rc = nv_gep_layout_rec(types, type_count, t->elem_type,
+                                   depth + 1u, anc, &el);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
+        uint64_t total = 0u;
+        if (!nv_gep_checked_mul(el.size, t->elem_count, &total) ||
+            total > NV_DCONST_MAX_GEP_BYTES)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        uint32_t align = 0u;
+        rc = nv_gep_vec_align(total, &align);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
+        out->size = total; out->align = align;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NVMTL_AIR_SEM_TYPE_ARRAY: {
+        if (t->array_len == 0u)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        if (t->array_len > NVMTL_AIR_SEM_MAX_ARRAY_ELEMENTS)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        nv_gep_layout_t el;
+        int rc = nv_gep_layout_rec(types, type_count, t->elem_type,
+                                   depth + 1u, anc, &el);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
+        uint64_t total = 0u;
+        if (!nv_gep_checked_mul(el.size, t->array_len, &total) ||
+            total > NV_DCONST_MAX_GEP_BYTES)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        out->size = total; out->align = el.align;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NVMTL_AIR_SEM_TYPE_STRUCT: {
+        if (t->field_count == 0u)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        if (t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        uint64_t cur = 0u;
+        uint32_t max_align = 1u;
+        for (uint32_t i = 0u; i < t->field_count; i++) {
+            nv_gep_layout_t fl;
+            int rc = nv_gep_layout_rec(types, type_count, t->field_types[i],
+                                       depth + 1u, anc, &fl);
+            if (rc != NVMTL_AIR_DECODE_OK) return rc;
+            if (!t->is_packed) {
+                if (fl.align > max_align) max_align = fl.align;
+                if (!nv_gep_align_up(cur, fl.align, &cur))
+                    return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+            }
+            if (!nv_gep_checked_add(cur, fl.size, &cur) ||
+                cur > NV_DCONST_MAX_GEP_BYTES)
+                return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        }
+        if (!t->is_packed) {
+            if (!nv_gep_align_up(cur, max_align, &cur) ||
+                cur > NV_DCONST_MAX_GEP_BYTES)
+                return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        }
+        out->size = cur;
+        out->align = t->is_packed ? 1u : max_align;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    default:
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    }
+}
+
+static int nv_gep_struct_field(const nvmtl_air_sem_type_t *types,
+                               uint32_t type_count, uint32_t struct_tid,
+                               uint32_t field_index, uint64_t *offset_out,
+                               uint32_t *field_tid_out)
+{
+    if (!types || struct_tid >= type_count)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const nvmtl_air_sem_type_t *st = &types[struct_tid];
+    if (st->kind != NVMTL_AIR_SEM_TYPE_STRUCT)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    if (field_index >= st->field_count)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    uint64_t cur = 0u;
+    for (uint32_t i = 0u; i <= field_index; i++) {
+        uint32_t ftid = st->field_types[i];
+        uint32_t anc[NV_DCONST_MAX_GEP_DEPTH];
+        nv_gep_layout_t fl;
+        int rc = nv_gep_layout_rec(types, type_count, ftid, 0u, anc, &fl);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
+        if (!st->is_packed) {
+            if (!nv_gep_align_up(cur, fl.align, &cur))
+                return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        }
+        if (i == field_index) {
+            *offset_out = cur;
+            *field_tid_out = ftid;
+            return NVMTL_AIR_DECODE_OK;
+        }
+        if (!nv_gep_checked_add(cur, fl.size, &cur) ||
+            cur > NV_DCONST_MAX_GEP_BYTES)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    }
+    return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+}
+
+static int nv_gep_resolve_index(const nv_dconst_t *state,
+                                uint32_t idx_tid, uint64_t raw_vid,
+                                int64_t *value_out)
+{
+    if (raw_vid > (uint64_t)UINT32_MAX)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const uint32_t idx_vid = (uint32_t)raw_vid;
+    const uint32_t type_count = state->view.type_count;
+    uint32_t tid = NV_DCONST_NO_INDEX;
+    uint32_t kind = NV_DCONST_KIND_NONE;
+    uint64_t bits = 0u;
+    int64_t sval = 0;
+    if (idx_vid < state->view.value_base) {
+        if (!state->view.resolve_prior_value)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (state->view.resolve_prior_value(state->view.resolve_ctx, idx_vid,
+                                            &tid, &kind, &bits, &sval) != 0)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (tid >= type_count || tid != idx_tid)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    } else {
+        const uint32_t idx = idx_vid - state->view.value_base;
+        if (idx >= state->const_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE; /* self/forward */
+        const nv_dconst_value_t *iv = &state->values[idx];
+        if (iv->type_id != idx_tid)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        kind = iv->kind;
+        bits = iv->bits;
+        sval = iv->signed_value;
+    }
+    if (kind == NV_DCONST_KIND_ZERO) {
+        if (bits != 0u || sval != 0)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        *value_out = 0;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    if (kind != NV_DCONST_KIND_INTEGER)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    const nvmtl_air_sem_type_t *it = &state->view.types[idx_tid];
+    const uint32_t width = it->int_bits;
+    if (width == 0u || width > 64u)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    if (width < 64u) {
+        const int64_t minv = -(int64_t)((UINT64_C(1) << (width - 1u)));
+        const int64_t maxv = (int64_t)((UINT64_C(1) << (width - 1u)) - 1u);
+        if (sval < minv || sval > maxv)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    }
+    if (bits != (((uint64_t)sval) & nv_width_mask(width)))
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    *value_out = sval;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_gep_decode_record(nv_dconst_t *state,
+                                const nv_dconst_record_t *record,
+                                nv_dconst_value_t *v)
+{
+    const nvmtl_air_sem_type_t *types = state->view.types;
+    const uint32_t type_count = state->view.type_count;
+    const uint64_t *ops = record->operands;
+    const uint32_t nops = record->operand_count;
+    if (record->payload_kind != NV_DCONST_PAYLOAD_NONE)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    if (nops < 5u || (nops & 1u) == 0u)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    const uint32_t k = (nops - 3u) / 2u;
+    if (k > NV_DCONST_MAX_GEP_INDICES)
+        return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    if (ops[0] > (uint64_t)UINT32_MAX || ops[1] > (uint64_t)UINT32_MAX)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    const uint32_t src_tid = (uint32_t)ops[0];
+    const uint32_t base_tid = (uint32_t)ops[1];
+    int rc = nv_type_validate(types, type_count, src_tid);
+    if (rc != NVMTL_AIR_DECODE_OK) return rc;
+    rc = nv_type_validate(types, type_count, base_tid);
+    if (rc != NVMTL_AIR_DECODE_OK) return rc;
+    const nvmtl_air_sem_type_t *bt = &types[base_tid];
+    const nvmtl_air_sem_type_t *ct = &types[state->current_type_id];
+    if (bt->kind != NVMTL_AIR_SEM_TYPE_POINTER ||
+        ct->kind != NVMTL_AIR_SEM_TYPE_POINTER)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    if (bt->pointee_type == NV_DCONST_NO_INDEX ||
+        ct->pointee_type == NV_DCONST_NO_INDEX)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    if (bt->pointee_type != src_tid)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    if (bt->addrspace != ct->addrspace)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+
+    uint32_t anc[NV_DCONST_MAX_GEP_DEPTH];
+    nv_gep_layout_t src_layout;
+    rc = nv_gep_layout_rec(types, type_count, src_tid, 0u, anc, &src_layout);
+    if (rc != NVMTL_AIR_DECODE_OK) return rc;
+
+    if (ops[2] > (uint64_t)UINT32_MAX)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const uint32_t base_vid = (uint32_t)ops[2];
+    if (base_vid >= state->view.value_base)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE; /* in-block/self/forward */
+    if (!state->view.resolve_prior)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    uint32_t resolved_tid = NV_DCONST_NO_INDEX;
+    uint32_t is_constant = 0u;
+    if (state->view.resolve_prior(state->view.resolve_ctx, base_vid,
+                                  &resolved_tid, &is_constant) != 0)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    if (resolved_tid >= type_count || resolved_tid != base_tid)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    if (is_constant)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+
+    uint64_t offset = 0u;
+    uint32_t cur_tid = src_tid;
+    for (uint32_t i = 0u; i < k; i++) {
+        if (ops[3u + 2u * i] > (uint64_t)UINT32_MAX)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        const uint32_t idx_tid = (uint32_t)ops[3u + 2u * i];
+        rc = nv_type_validate(types, type_count, idx_tid);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
+        const nvmtl_air_sem_type_t *it = &types[idx_tid];
+        if (it->kind != NVMTL_AIR_SEM_TYPE_INTEGER ||
+            (it->int_bits != 32u && it->int_bits != 64u))
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        int64_t ival = 0;
+        rc = nv_gep_resolve_index(state, idx_tid, ops[4u + 2u * i], &ival);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
+        if (ival < 0)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        v->gep_index_type_ids[i] = idx_tid;
+        v->gep_index_value_ids[i] = (uint32_t)ops[4u + 2u * i];
+        if (i == 0u) {
+            if (ival != 0)
+                return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+            continue;
+        }
+        if (cur_tid >= type_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const nvmtl_air_sem_type_t *cty = &types[cur_tid];
+        if (cty->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+            if (ival > (int64_t)UINT32_MAX ||
+                (uint64_t)ival >= (uint64_t)cty->field_count)
+                return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+            uint64_t foff = 0u;
+            uint32_t ftid = NV_DCONST_NO_INDEX;
+            rc = nv_gep_struct_field(types, type_count, cur_tid,
+                                     (uint32_t)ival, &foff, &ftid);
+            if (rc != NVMTL_AIR_DECODE_OK) return rc;
+            if (!nv_gep_checked_add(offset, foff, &offset) ||
+                offset > NV_DCONST_MAX_GEP_BYTES)
+                return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+            cur_tid = ftid;
+        } else if (cty->kind == NVMTL_AIR_SEM_TYPE_ARRAY ||
+                   cty->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
+            const uint64_t len = (cty->kind == NVMTL_AIR_SEM_TYPE_ARRAY)
+                                     ? cty->array_len
+                                     : (uint64_t)cty->elem_count;
+            if (len == 0u || (uint64_t)ival >= len)
+                return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+            const uint32_t etid = cty->elem_type;
+            uint32_t eanc[NV_DCONST_MAX_GEP_DEPTH];
+            nv_gep_layout_t el;
+            rc = nv_gep_layout_rec(types, type_count, etid, 0u, eanc, &el);
+            if (rc != NVMTL_AIR_DECODE_OK) return rc;
+            uint64_t step = 0u;
+            if (!nv_gep_checked_mul(el.size, (uint64_t)ival, &step))
+                return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+            if (!nv_gep_checked_add(offset, step, &offset) ||
+                offset > NV_DCONST_MAX_GEP_BYTES)
+                return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+            cur_tid = etid;
+        } else {
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        }
+    }
+    if (cur_tid != ct->pointee_type)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    nv_gep_layout_t final_layout;
+    uint32_t fanc[NV_DCONST_MAX_GEP_DEPTH];
+    rc = nv_gep_layout_rec(types, type_count, cur_tid, 0u, fanc,
+                           &final_layout);
+    if (rc != NVMTL_AIR_DECODE_OK) return rc;
+    if (final_layout.align == 0u || (offset % final_layout.align) != 0u)
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    v->kind = NV_DCONST_KIND_GEP;
+    v->gep_source_type_id = src_tid;
+    v->gep_base_type_id = base_tid;
+    v->gep_base_value_id = base_vid;
+    v->gep_pointee_type_id = cur_tid;
+    v->gep_offset_align = final_layout.align;
+    v->gep_index_count = k;
+    v->gep_offset = offset;
+    v->bit_width = 0u;
+    v->bits = 0u;
+    v->signed_value = 0;
+    v->executable = 0u;
+    (void)src_layout;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_code_is_known_unsupported(uint32_t code)
+{
+    if (code == 5u || code == 8u || code == 9u) return 1;
+    if (code == 10u || code == 13u || code == 14u || code == 15u ||
+        code == 16u || code == 17u || code == 18u || code == 19u ||
+        code == 21u) return 1;
+    if (code == 23u || code == 24u || code == 25u) return 1;
+    return 0;
+}
+
+static int nv_dconst_init(nv_dconst_t *state,
+                             const nv_dconst_view_t *view)
+{
+    if (!state || !view) return NVMTL_AIR_DECODE_ERR_ARG;
+    if (view->type_count != 0u) {
+        if (!view->types) return NVMTL_AIR_DECODE_ERR_ARG;
+        if (view->type_count > NVMTL_AIR_SEM_MAX_TYPES)
+            return NVMTL_AIR_DECODE_ERR_ARG;
+    }
+    memset(state, 0, sizeof *state);
+    state->view = *view;
+    state->current_type_id = NV_DCONST_NO_INDEX;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_const_record_impl(nv_dconst_t *state,
+                                const nv_dconst_record_t *record,
+                                nvmtl_air_decode_error_t *err)
+{
+    if (!state || !record) return NVMTL_AIR_DECODE_ERR_ARG;
+    const size_t bit_off = record->bit_offset;
+    const uint32_t code = record->code;
+    if (record->operand_count != 0u && !record->operands)
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_ARG, code, bit_off);
+    if (state->records_seen >= NV_DCONST_MAX_RECORDS)
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                             code, bit_off);
+    state->records_seen++;
+    if (record->payload_kind > NV_DCONST_PAYLOAD_BLOB)
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                             code, bit_off);
+    if (record->payload_kind == NV_DCONST_PAYLOAD_BLOB)
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                             code, bit_off);
+
+    const nvmtl_air_sem_type_t *types = state->view.types;
+    const uint32_t type_count = state->view.type_count;
+    const uint64_t *ops = record->operands;
+    const uint32_t nops = record->operand_count;
+
+    if (code == 1u) { /* SETTYPE */
+        if (state->settype_count >= NV_DCONST_MAX_SETTYPES)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                 code, bit_off);
+        if (nops != 1u || ops[0] > (uint64_t)UINT32_MAX)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        const uint32_t tid = (uint32_t)ops[0];
+        const int trc = nv_type_validate(types, type_count, tid);
+        if (trc != NVMTL_AIR_DECODE_OK)
+            return nv_const_fail(err, trc, code, bit_off);
+        state->current_type_id = tid;
+        state->settype_count++;
+        return nv_const_ok(err, code, bit_off);
+    }
+
+    if (state->current_type_id == NV_DCONST_NO_INDEX ||
+        !types || state->current_type_id >= type_count)
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                             code, bit_off);
+    const nvmtl_air_sem_type_t *ct = &types[state->current_type_id];
+
+    if (state->const_count >= NV_DCONST_MAX_CONSTANTS ||
+        state->view.value_base >
+            (uint64_t)UINT32_MAX - (uint64_t)state->const_count)
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                             code, bit_off);
+
+    nv_dconst_value_t v;
+    memset(&v, 0, sizeof v);
+    v.type_id = state->current_type_id;
+    v.value_id = state->view.value_base + state->const_count;
+    v.record_code = code;
+    v.elem_type_id = NV_DCONST_NO_INDEX;
+    v.source_type_id = NV_DCONST_NO_INDEX;
+    v.source_value_id = NV_DCONST_NO_INDEX;
+    v.executable = 0u;
+
+    switch (code) {
+    case 2u: { /* NULL / zeroinitializer */
+        if (nops != 0u)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        if (!nv_type_kind_is_value(ct->kind))
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        v.kind = NV_DCONST_KIND_ZERO;
+        v.bit_width = nv_type_width_u32(types, type_count, v.type_id);
+        v.bits = 0u;
+        v.executable = 1u;
+        break;
+    }
+    case 3u:   /* UNDEF: strict non-zero/non-executable representation */
+    case 26u: { /* POISON: strict non-zero/non-executable representation */
+        if (nops != 0u ||
+            record->payload_kind != NV_DCONST_PAYLOAD_NONE)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        if (!nv_type_kind_is_value(ct->kind))
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        v.kind = (code == 3u) ? NV_DCONST_KIND_UNDEF
+                              : NV_DCONST_KIND_POISON;
+        v.bit_width = nv_type_width_u32(types, type_count, v.type_id);
+        v.bits = 0u;          /* inert sentinel, never a zeroinitializer */
+        v.signed_value = 0;
+        v.executable = 0u;
+        break;
+    }
+    case 12u:   /* CE_GEP */
+    case 20u: { /* CE_INBOUNDS_GEP: restricted bounded GEP subset */
+        const int grc = nv_gep_decode_record(state, record, &v);
+        if (grc != NVMTL_AIR_DECODE_OK)
+            return nv_const_fail(err, grc, code, bit_off);
+        break;
+    }
+    case 11u: { /* CE_CAST: provable pointer bitcast/addrspacecast subset */
+        if (nops != 3u)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        if (ops[0] > (uint64_t)UINT32_MAX)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                 code, bit_off);
+        const uint32_t cast_op = (uint32_t)ops[0];
+        if (cast_op != 11u && cast_op != 12u)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                 code, bit_off);
+        if (ops[1] > (uint64_t)UINT32_MAX)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        const uint32_t op_type_id = (uint32_t)ops[1];
+        const int otrc = nv_type_validate(types, type_count, op_type_id);
+        if (otrc != NVMTL_AIR_DECODE_OK)
+            return nv_const_fail(err, otrc, code, bit_off);
+        const nvmtl_air_sem_type_t *ot = &types[op_type_id];
+        if (ot->kind != NVMTL_AIR_SEM_TYPE_POINTER ||
+            ct->kind != NVMTL_AIR_SEM_TYPE_POINTER)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                 code, bit_off);
+        if (cast_op == 11u && ot->addrspace != ct->addrspace)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                 code, bit_off);
+        if (ops[2] > (uint64_t)UINT32_MAX)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        const uint32_t opv = (uint32_t)ops[2];
+        const uint32_t cur_index = state->const_count;
+        if (opv < state->view.value_base) {
+            if (!state->view.resolve_prior)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+            uint32_t target_tid = NV_DCONST_NO_INDEX;
+            uint32_t is_constant = 0u;
+            if (state->view.resolve_prior(state->view.resolve_ctx, opv,
+                                          &target_tid, &is_constant) != 0)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+            if (target_tid >= type_count ||
+                !nv_ref_type_compatible(types, type_count, op_type_id,
+                                        target_tid, is_constant))
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+        } else {
+            const uint32_t idx = opv - state->view.value_base;
+            if (idx == cur_index) {
+                /* Self reference: opval names this very CAST value. */
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+            }
+            if (idx < cur_index) {
+                /* Prior in-block constant: validate immediately as before. */
+                const nv_dconst_value_t *src = &state->values[idx];
+                if (src->kind == NV_DCONST_KIND_UNDEF ||
+                    src->kind == NV_DCONST_KIND_POISON)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+                if (!nv_ref_type_compatible(types, type_count, op_type_id,
+                                            src->type_id, 1u))
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+            } else {
+                /* Strictly forward in-block reference: record it in the
+                 * bounded pending table; finalize resolves and validates it
+                 * only after the whole block has been decoded. */
+                if (idx >= NV_DCONST_MAX_CONSTANTS)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+                if (state->pending_count >= NV_DCONST_MAX_PENDING)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                         code, bit_off);
+                nv_dconst_pending_t *p =
+                    &state->pending[state->pending_count++];
+                p->constant_index = cur_index;
+                p->cast_opcode = cast_op;
+                p->source_type_id = op_type_id;
+                p->source_value_id = opv;
+                p->bit_offset = bit_off;
+            }
+        }
+        v.kind = NV_DCONST_KIND_CAST;
+        v.cast_opcode = cast_op;
+        v.source_type_id = op_type_id;
+        v.source_value_id = opv;
+        v.bit_width = 0u;
+        v.bits = 0u;
+        v.signed_value = 0;
+        v.executable = 0u;
+        break;
+    }
+    case 4u: { /* INTEGER (sign-rotated) */
+        if (ct->kind != NVMTL_AIR_SEM_TYPE_INTEGER)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        if (nops != 1u)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        const uint32_t width = ct->int_bits;
+        if (width == 0u || width > 64u)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        const int64_t sval = nv_decode_signed(ops[0]);
+        if (width < 64u) {
+            const int64_t minv =
+                -(int64_t)(((uint64_t)1u) << (width - 1u));
+            const int64_t maxv =
+                (int64_t)((((uint64_t)1u) << (width - 1u)) - 1u);
+            if (sval < minv || sval > maxv)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                     code, bit_off);
+        }
+        v.kind = NV_DCONST_KIND_INTEGER;
+        v.bit_width = width;
+        v.bits = ((uint64_t)sval) & nv_width_mask(width);
+        v.signed_value = sval;
+        v.executable = 1u;
+        break;
+    }
+    case 6u: { /* FLOAT raw IEEE-754 bit pattern */
+        uint32_t width = 0u;
+        if (ct->kind == NVMTL_AIR_SEM_TYPE_FLOAT) {
+            if (ct->float_bits != 32u)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                     code, bit_off);
+            width = 32u;
+        } else if (ct->kind == NVMTL_AIR_SEM_TYPE_HALF) {
+            width = 16u;
+        } else {
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        }
+        if (nops != 1u)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        if (ops[0] > nv_width_mask(width))
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        v.kind = NV_DCONST_KIND_FLOAT;
+        v.bit_width = width;
+        v.bits = ops[0];
+        v.executable = 1u;
+        break;
+    }
+    case 7u: { /* AGGREGATE: absolute value-id references */
+        uint32_t expected = 0u;
+        uint32_t elem_tid = NV_DCONST_NO_INDEX;
+        if (ct->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
+            expected = ct->elem_count;
+            elem_tid = ct->elem_type;
+            if (elem_tid >= type_count)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+            const uint32_t ek = types[elem_tid].kind;
+            if (ek != NVMTL_AIR_SEM_TYPE_INTEGER &&
+                ek != NVMTL_AIR_SEM_TYPE_FLOAT &&
+                ek != NVMTL_AIR_SEM_TYPE_HALF)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                     code, bit_off);
+        } else if (ct->kind == NVMTL_AIR_SEM_TYPE_ARRAY) {
+            if (ct->array_len > NV_DCONST_MAX_ELEMENTS)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                     code, bit_off);
+            expected = (uint32_t)ct->array_len;
+            elem_tid = ct->elem_type;
+            if (elem_tid >= type_count ||
+                !nv_type_kind_is_value(types[elem_tid].kind))
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+        } else if (ct->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+            expected = ct->field_count;
+            if (elem_tid >= type_count && elem_tid != NV_DCONST_NO_INDEX)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+        } else {
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        }
+        if (expected > NV_DCONST_MAX_ELEMENTS)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                 code, bit_off);
+        if (nops != expected)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        uint32_t all_exec = 1u;
+        for (uint32_t i = 0; i < expected; i++) {
+            uint32_t exp_tid = elem_tid;
+            if (ct->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+                if (i >= ct->field_count)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                         code, bit_off);
+                exp_tid = ct->field_types[i];
+            }
+            if (exp_tid >= type_count)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+            if (ops[i] > (uint64_t)UINT32_MAX)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     code, bit_off);
+            const uint32_t vid = (uint32_t)ops[i];
+            if (vid < state->view.value_base) {
+                if (!state->view.resolve_prior)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+                uint32_t target_tid = NV_DCONST_NO_INDEX;
+                uint32_t is_constant = 0u;
+                if (state->view.resolve_prior(state->view.resolve_ctx, vid,
+                                              &target_tid, &is_constant) != 0)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+                if (target_tid >= type_count ||
+                    !nv_ref_type_compatible(types, type_count, exp_tid,
+                                            target_tid, is_constant))
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+                all_exec = 0u; /* prior kind is not decoded here */
+            } else {
+                const uint32_t idx = vid - state->view.value_base;
+                if (idx >= state->const_count)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+                if (state->values[idx].type_id != exp_tid)
+                    return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                         code, bit_off);
+                if (!state->values[idx].executable)
+                    all_exec = 0u;
+            }
+            v.elements[i] = ops[i];
+        }
+        v.kind = NV_DCONST_KIND_AGGREGATE;
+        v.elem_type_id = elem_tid;
+        v.elem_count = expected;
+        v.bit_width = nv_type_width_u32(types, type_count, v.type_id);
+        v.executable = all_exec;
+        break;
+    }
+    case 22u: { /* DATA: raw per-element bit patterns */
+        uint32_t expected = 0u;
+        uint32_t elem_tid = NV_DCONST_NO_INDEX;
+        if (ct->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
+            expected = ct->elem_count;
+            elem_tid = ct->elem_type;
+        } else if (ct->kind == NVMTL_AIR_SEM_TYPE_ARRAY) {
+            if (ct->array_len > NV_DCONST_MAX_ELEMENTS)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                     code, bit_off);
+            expected = (uint32_t)ct->array_len;
+            elem_tid = ct->elem_type;
+        } else {
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        }
+        if (expected > NV_DCONST_MAX_ELEMENTS)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                 code, bit_off);
+        if (elem_tid >= type_count)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 code, bit_off);
+        const nvmtl_air_sem_type_t *et = &types[elem_tid];
+        uint32_t width = 0u;
+        if (et->kind == NVMTL_AIR_SEM_TYPE_INTEGER) {
+            if (et->int_bits == 0u || et->int_bits > 64u)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                     code, bit_off);
+            width = et->int_bits;
+        } else if (et->kind == NVMTL_AIR_SEM_TYPE_FLOAT) {
+            if (et->float_bits != 32u)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                     code, bit_off);
+            width = 32u;
+        } else if (et->kind == NVMTL_AIR_SEM_TYPE_HALF) {
+            width = 16u;
+        } else {
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                 code, bit_off);
+        }
+        if (nops != expected)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                 code, bit_off);
+        const uint64_t mask = nv_width_mask(width);
+        for (uint32_t i = 0; i < expected; i++) {
+            if (width < 64u && ops[i] > mask)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                     code, bit_off);
+            v.elements[i] = ops[i];
+        }
+        if (expected != 0u && width > (uint64_t)UINT32_MAX / expected)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                 code, bit_off);
+        v.kind = NV_DCONST_KIND_DATA;
+        v.elem_type_id = elem_tid;
+        v.elem_count = expected;
+        v.bit_width = width * expected;
+        v.executable = 1u;
+        break;
+    }
+    default:
+        if (nv_code_is_known_unsupported(code))
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                 code, bit_off);
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                             code, bit_off);
+    }
+
+    state->values[state->const_count++] = v;
+    return nv_const_ok(err, code, bit_off);
+}
+
+static int nv_dconst_record(nv_dconst_t *state,
+                               const nv_dconst_record_t *record,
+                               nvmtl_air_decode_error_t *err)
+{
+    if (!state || !record) return NVMTL_AIR_DECODE_ERR_ARG;
+    if (state->finalize_state != 0u)
+        return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                             record->code, record->bit_offset);
+    if (state->record_failed) {
+        int status = (int)state->record_fail_status;
+        if (status == NVMTL_AIR_DECODE_OK)
+            status = NVMTL_AIR_DECODE_ERR_MALFORMED;
+        return nv_const_fail(err, status, state->record_fail_code,
+                             state->record_fail_bit_offset);
+    }
+    const int rc = nv_const_record_impl(state, record, err);
+    if (rc != NVMTL_AIR_DECODE_OK) {
+        /* Fail-closed: the block can no longer be finalized or extended. */
+        state->record_failed = 1u;
+        state->record_fail_status = rc;
+        state->record_fail_code = record->code;
+        state->record_fail_bit_offset = record->bit_offset;
+    }
+    return rc;
+}
+
+static size_t nv_const_cast_offset(const nv_dconst_t *state,
+                                   uint32_t const_index)
+{
+    for (uint32_t p = 0u; p < state->pending_count; p++) {
+        if (state->pending[p].constant_index == const_index)
+            return state->pending[p].bit_offset;
+    }
+    return 0u;
+}
+
+/*
+ * Final validation of the whole block. Iterative and bounded by the decoded
+ * constant count: no recursion, no partial block acceptance.
+ */
+static int nv_const_validate_block(nv_dconst_t *state,
+                                   nvmtl_air_decode_error_t *err)
+{
+    const nvmtl_air_sem_type_t *types = state->view.types;
+    const uint32_t type_count = state->view.type_count;
+    const uint32_t base = state->view.value_base;
+    const uint32_t n = state->const_count;
+
+    /* 1. Pending entries must describe the decoded forward CAST values. */
+    for (uint32_t p = 0u; p < state->pending_count; p++) {
+        const nv_dconst_pending_t *e = &state->pending[p];
+        const uint32_t cidx = e->constant_index;
+        if (cidx >= n)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 NV_DCONST_BLOCK_ID, e->bit_offset);
+        const nv_dconst_value_t *cv = &state->values[cidx];
+        if (cv->kind != NV_DCONST_KIND_CAST ||
+            cv->cast_opcode != e->cast_opcode ||
+            cv->source_type_id != e->source_type_id ||
+            cv->source_value_id != e->source_value_id ||
+            cv->source_value_id <= cv->value_id)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 NV_DCONST_BLOCK_ID, e->bit_offset);
+    }
+
+    /* 2. Every in-block CE_CAST reference must be a decoded constant of a
+     *    compatible type, never UNDEF/POISON, never itself or out of range. */
+    for (uint32_t i = 0u; i < n; i++) {
+        const nv_dconst_value_t *cv = &state->values[i];
+        if (cv->kind != NV_DCONST_KIND_CAST) continue;
+        if (cv->source_value_id < base) continue; /* prior value: checked at record */
+        const uint32_t tidx = cv->source_value_id - base;
+        if (tidx >= n || tidx == i)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 NV_DCONST_BLOCK_ID,
+                                 nv_const_cast_offset(state, i));
+        const nv_dconst_value_t *tv = &state->values[tidx];
+        if (tv->kind == NV_DCONST_KIND_UNDEF ||
+            tv->kind == NV_DCONST_KIND_POISON)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 NV_DCONST_BLOCK_ID,
+                                 nv_const_cast_offset(state, i));
+        if (!nv_ref_type_compatible(types, type_count, cv->source_type_id,
+                                    tv->type_id, 1u))
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 NV_DCONST_BLOCK_ID,
+                                 nv_const_cast_offset(state, i));
+    }
+
+    /* 3. Iterative bounded cycle detection across in-block cast chains. Every
+     *    cycle contains a forward edge, so walking from each CAST with an
+     *    in-block source with a visited array and strict hop bound detects all
+     *    self references and cycles of any length without recursion. */
+    for (uint32_t i = 0u; i < n; i++) {
+        const nv_dconst_value_t *cv = &state->values[i];
+        if (cv->kind != NV_DCONST_KIND_CAST) continue;
+        if (cv->source_value_id < base) continue;
+        uint8_t seen[NV_DCONST_MAX_CONSTANTS];
+        memset(seen, 0, sizeof seen);
+        uint32_t cur = i;
+        int ended = 0;
+        for (uint32_t hops = 0u; hops <= n; hops++) {
+            if (cur >= n || seen[cur])
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     NV_DCONST_BLOCK_ID,
+                                     nv_const_cast_offset(state, i));
+            seen[cur] = 1u;
+            const nv_dconst_value_t *w = &state->values[cur];
+            if (w->kind != NV_DCONST_KIND_CAST) {
+                ended = 1;
+                break;
+            }
+            if (w->source_value_id < base) {
+                ended = 1; /* terminates at a prior module value */
+                break;
+            }
+            const uint32_t next = w->source_value_id - base;
+            if (next >= n || next == cur)
+                return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                     NV_DCONST_BLOCK_ID,
+                                     nv_const_cast_offset(state, i));
+            cur = next;
+        }
+        if (!ended)
+            return nv_const_fail(err, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                 NV_DCONST_BLOCK_ID,
+                                 nv_const_cast_offset(state, i));
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_dconst_finalize(nv_dconst_t *state,
+                                 nvmtl_air_decode_error_t *err)
+{
+    if (!state) return NVMTL_AIR_DECODE_ERR_ARG;
+    if (state->finalize_state == 1u)
+        return nv_const_ok(err, UINT32_MAX, 0u);
+    if (state->finalize_state == 2u)
+        return nv_const_fail(err, (int)state->finalize_status,
+                             state->finalize_fail_code,
+                             state->finalize_fail_bit_offset);
+    if (state->record_failed) {
+        int status = (int)state->record_fail_status;
+        if (status == NVMTL_AIR_DECODE_OK)
+            status = NVMTL_AIR_DECODE_ERR_MALFORMED;
+        state->finalize_state = 2u;
+        state->finalize_status = status;
+        state->finalize_fail_code = state->record_fail_code;
+        state->finalize_fail_bit_offset = state->record_fail_bit_offset;
+        return nv_const_fail(err, status, state->finalize_fail_code,
+                             state->finalize_fail_bit_offset);
+    }
+    nvmtl_air_decode_error_t local_err;
+    memset(&local_err, 0, sizeof local_err);
+    nvmtl_air_decode_error_t *e = err ? err : &local_err;
+    const int rc = nv_const_validate_block(state, e);
+    if (rc != NVMTL_AIR_DECODE_OK) {
+        state->finalize_state = 2u;
+        state->finalize_status = rc;
+        state->finalize_fail_code =
+            (e->record_code != UINT32_MAX) ? e->record_code
+                                           : NV_DCONST_BLOCK_ID;
+        state->finalize_fail_bit_offset = e->bit_offset;
+        return rc;
+    }
+    state->finalize_state = 1u;
+    state->finalize_status = NVMTL_AIR_DECODE_OK;
+    state->finalize_fail_code = UINT32_MAX;
+    state->finalize_fail_bit_offset = 0u;
+    return nv_const_ok(err, UINT32_MAX, 0u);
+}
+
+
+#if NV_DCONST_BLOCK_ID != 11u
+#error "Item 347 constants module block id must remain CONSTANTS_BLOCK (11)"
+#endif
+#if NV_DCONST_MAX_ELEMENTS > NVMTL_AIR_SEM_MAX_CONST_ELEMENTS
+#error "Item 347 constants element budget exceeds semantic table capacity"
+#endif
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -58,8 +1620,19 @@
 #define NV_BLOCK_CONSTANTS           11u
 #define NV_BLOCK_FUNCTION            12u
 #define NV_BLOCK_IDENTIFICATION      13u
+#define NV_BLOCK_VALUE_SYMTAB        14u
 #define NV_BLOCK_METADATA            15u
+#define NV_BLOCK_METADATA_ATTACHMENT 16u
 #define NV_BLOCK_TYPE                17u
+/* Item 376 (ported from Item 373): LLVM OPERAND_BUNDLE_TAGS_BLOCK (id 21):
+ * module-level operand bundle tag declaration table. Declaration record code 1
+ * carries one tag's ASCII bytes; tag ids are assigned 0-based in declaration
+ * order. */
+#define NV_BLOCK_OPERAND_BUNDLE_TAGS 21u
+#define NV_OB_CODE_TAG               1u
+/* LLVM METADATA_KIND_BLOCK (id 22): module-level metadata kind table. */
+#define NV_BLOCK_METADATA_KIND       22u
+#define NV_MK_CODE_KIND              6u
 #define NV_BLOCK_STRTAB              23u
 #define NV_BLOCK_SYMTAB              25u
 #define NV_BLOCK_SYNC_SCOPE_NAMES    26u
@@ -72,10 +1645,21 @@
 #define NV_SYMTAB_CODE_BLOB          1u
 #define NV_SYNC_SCOPE_CODE_NAME      1u
 
+/* Measured module-level VALUE_SYMTAB_BLOCK record layout: code 3 carries
+ * [value id, function-block word offset]; every sampled module entry uses
+ * this shape (552 records across 187 modules). */
+#define NV_VST_CODE_FUNCTION_ENTRY   3u
+
 #define NV_MODULE_CODE_VERSION       1u
 #define NV_MODULE_CODE_TRIPLE        2u
 #define NV_MODULE_CODE_DATALAYOUT    3u
+#define NV_MODULE_CODE_SECTIONNAME   5u
+#define NV_MODULE_CODE_GLOBALVAR     7u
 #define NV_MODULE_CODE_FUNCTION      8u
+#define NV_MODULE_CODE_VSTOFFSET     13u
+/* Optional LLVM v2 MODULE_CODE_FUNCTION fields (absent legacy slots read 0). */
+#define NV_FUNC_FIELD(rec, i) (((i) < (rec)->count) ? (rec)->ops[(i)] : 0u)
+#define NV_MODULE_CODE_SOURCE_FILENAME 16u
 
 /* LLVM PARAMATTR record codes and attribute wire encodings. */
 #define NV_PARAMATTR_CODE_ENTRY_OLD  1u
@@ -106,20 +1690,62 @@
 
 #define NV_CST_CODE_SETTYPE          1u
 #define NV_CST_CODE_NULL             2u
+/* Item 379: function-local block 11 records measured in the fixed corpus
+ * (ported from Item 375): record 3 UNDEF (28 first-error samples, zero
+ * operands, i32 SETTYPE) and record 26 POISON (2 samples, zero operands,
+ * vector SETTYPE). Both are strict non-executable constants. Item 381 counts
+ * the 16-constant function block-11 budget per function (reset at each
+ * function entry; module constants no longer consume it) while module block
+ * 11 keeps its Item 347 256-constant budget and all constants share the
+ * 624-value table. */
 #define NV_CST_CODE_UNDEF            3u
 #define NV_CST_CODE_INTEGER          4u
 #define NV_CST_CODE_FLOAT            6u
 #define NV_CST_CODE_AGGREGATE        7u
 #define NV_CST_CODE_DATA             22u
+#define NV_CST_CODE_POISON           26u
 
 #define NV_FUNC_CODE_DECLAREBLOCKS   1u
 #define NV_FUNC_CODE_INST_BINOP      2u
 #define NV_FUNC_CODE_INST_CAST       3u
+/* Item 402 (ported from Item 398): FUNCTION_BLOCK record 6 is EXTRACTELT,
+ * verified empirically against clang 21 extractelement bitcode (two relative
+ * value operands: [aggregate, index]) and the 30 measured fixed-corpus
+ * record-6 samples. SELECT (5), INSERTELT (7), SHUFFLEVEC (8), SWITCH (12),
+ * PHI (16) and all other records remain explicitly unsupported. */
+#define NV_FUNC_CODE_INST_EXTRACTELT 6u
 #define NV_FUNC_CODE_INST_RET        10u
+/* Item 382: basic-block branch terminator (unconditional [target] or
+ * conditional [true_target, false_target, cond_rel]); target indices are
+ * 0-based in the enclosing function's declared block range. PHI (16),
+ * SWITCH (12) and all other records remain explicitly unsupported. */
+#define NV_FUNC_CODE_INST_BR         11u
 #define NV_FUNC_CODE_INST_LOAD       20u
 #define NV_FUNC_CODE_INST_INSERTVAL  27u
 #define NV_FUNC_CODE_INST_GEP        43u
 #define NV_FUNC_CODE_INST_STORE      44u
+/* Item 412: FUNC_CODE_INST_CALL record 34. Independent clang 21 bitcode
+ * samples verify the v2 wire layout [paramattrs, cc_info, fnty, fnid_rel,
+ * arg_rel...] with cc_info = 0x8000 | (calling_conv << 1) | tail (C=0,
+ * Fast=8, musttail sets bit 14); call-site/declaration attribute enum ids
+ * verified separately: nounwind=18, readnone=20, willreturn=61, nofree=62,
+ * nosync=63, mustprogress=70. */
+#define NV_FUNC_CODE_INST_CALL       34u
+#define NV_CALL_CCINFO_BASE          0x8000u
+#define NV_CALL_CCINFO_TAIL          0x1u
+#define NV_ATTR_ENUM_NOUNWIND        18u
+#define NV_ATTR_ENUM_READNONE        20u
+#define NV_ATTR_ENUM_WILLRETURN      61u
+#define NV_ATTR_ENUM_NOFREE          62u
+#define NV_ATTR_ENUM_NOSYNC          63u
+#define NV_ATTR_ENUM_MUSTPROGRESS    70u
+/* Item 376 (ported from Item 373): modern LLVM bitcode emits one
+ * FUNC_CODE_INST_OPERAND_BUNDLE record per operand bundle immediately before
+ * its call/invoke/callbr record; its operands start with the 0-based block 21
+ * tag id followed by bundle input value ids. No fixed-corpus sample uses one;
+ * any such actual use is rejected as unimplemented semantics rather than
+ * skipped. */
+#define NV_FUNC_CODE_OPERAND_BUNDLE  55u
 
 /* Item 319 wire flag encodings validated against installed clang 21 bitcode
  * references (reference output kept under ignored build/, not committed). */
@@ -130,12 +1756,23 @@
 #define NV_BINOP_WIRE_FLAG_NUW       1u
 #define NV_BINOP_WIRE_FLAG_NSW       2u
 #define NV_BINOP_ADD                 0u
+/* Item 403: LLVM 21 wire BINOP opcodes verified against synthetic clang/IR
+ * fixtures (record 2): ADD=0, LSHR=8, AND=10. Only these minimal cases are
+ * admitted below; every other opcode (including SUB/MUL/div/rem/shift-left/
+ * ashr/or/xor/float binops) remains explicitly unsupported. */
+#define NV_BINOP_LSHR                8u
+#define NV_BINOP_AND                 10u
 
 #define NV_MD_CODE_STRING_OLD        1u
 #define NV_MD_CODE_VALUE             2u
 #define NV_MD_CODE_NODE              3u
 #define NV_MD_CODE_NAME              4u
+#define NV_MD_CODE_DISTINCT_NODE     5u
 #define NV_MD_CODE_NAMED_NODE        10u
+#define NV_MD_CODE_ATTACHMENT        11u
+#define NV_MD_CODE_STRINGS           35u
+#define NV_MD_CODE_INDEX_OFFSET      38u
+#define NV_MD_CODE_INDEX             39u
 
 #define NV_STRTAB_CODE_BLOB          1u
 
@@ -160,6 +1797,7 @@ typedef struct {
 typedef struct {
     uint32_t    block_id;
     uint32_t    abbrev_width;
+    size_t      block_start_bit;
     size_t      block_end_bit;
     uint32_t    blockinfo_target;
     uint32_t    local_count;
@@ -171,6 +1809,57 @@ typedef struct {
     uint32_t groups[NVMTL_AIR_SEM_MAX_ATTR_LIST];
     size_t   bit_off;
 } nv_attr_list_entry_t;
+
+/* Item 352: one validated MODULE_CODE_FUNCTION declaration (isproto=1).
+ * Declarations occupy module value ids but are not stored as the single
+ * canonical defined function; name/paramattr/partition boundaries are
+ * validated after the STRTAB block and attribute blocks have been parsed.
+ * Item 361 bounds declarations explicitly by the measured 94+2 headroom budget
+ * instead of inheriting the shared value-table size; each declaration still
+ * consumes one shared module value id. */
+typedef struct {
+    uint32_t name_offset;
+    uint32_t name_size;
+    uint32_t attr_id;
+    uint32_t partition_offset;
+    uint32_t value_id;       /* module value id of the declaration */
+    uint32_t type_id;        /* declared FUNCTION type id */
+    uint32_t calling_conv;   /* validated C=0 / Fast=8 from module record */
+    uint32_t linkage;        /* validated linkage 0 external */
+    size_t   bit_off;
+} nv_func_decl_t;
+
+/* Item 412: classification of one validated PARAMATTR_GROUP record used only
+ * to prove direct-call side-effect absence. Unknown attributes stay recorded
+ * as unknown and fail closed only when referenced by a call; existing
+ * non-call module/function attribute handling is unchanged. */
+typedef struct {
+    uint8_t defined;
+    uint8_t unknown;
+    uint8_t readnone;
+    uint8_t nounwind;
+    uint8_t willreturn;
+    uint8_t nofree;
+    uint8_t nosync;
+    uint8_t mustprogress;
+    uint8_t non_function_index;
+} nv_attr_group_info_t;
+
+/* Item 354: one MODULE_CODE_FUNCTION definition bound in definition order.
+ * Definitions consume shared module value ids (unlike declarations they carry
+ * an index into module.functions[]), and their FUNCTION_BLOCK bodies bind in
+ * definition order; name/partition/attribute validation stays deferred to
+ * finalize. */
+typedef struct {
+    uint32_t value_id;
+    uint32_t name_offset;
+    uint32_t name_size;
+    uint32_t attr_id;
+    uint32_t section_id;
+    uint32_t partition_offset;
+    size_t   bit_off;
+    int      body_seen;
+} nv_func_def_t;
 
 typedef struct {
     nvmtl_air_sem_module_t mod;
@@ -184,28 +1873,34 @@ typedef struct {
     uint32_t sync_scope_count;
     int      module_seen;
     int      function_body_seen;
+    uint32_t body_count;
+    uint32_t current_func;
     int      in_function;
     uint32_t module_value_count;
+    /* Item 381: per-function count of accepted block-11 constants. Reset at
+     * each function entry; independent of the module constant count. */
+    uint32_t func_const_count;
     int      type_numentry_seen;
     uint32_t type_numentry;
-    int      pending_struct_name;
-    uint32_t pending_struct_name_len;
-    int      type_deferred;
-    int      type_deferred_status;
-    uint32_t type_deferred_record;
-    size_t   type_deferred_bit_off;
     int      attr_group_block_seen;
     int      attr_list_block_seen;
     int      attr_group_records_seen;
     int      attr_list_records_seen;
     uint32_t attr_group_count;
     uint8_t  attr_group_defined[NVMTL_AIR_SEM_MAX_ATTR_GROUPS + 1u];
+    nv_attr_group_info_t attr_group_info[NVMTL_AIR_SEM_MAX_ATTR_GROUPS + 1u];
     uint32_t attr_list_count;
     nv_attr_list_entry_t attr_lists[NVMTL_AIR_SEM_MAX_ATTR_LISTS];
-    int      func_attr_id_seen;
-    uint32_t func_attr_id;
+    int      pending_struct_name;
+    uint32_t pending_struct_name_len;
+    int      type_deferred;
+    int      type_deferred_status;
+    uint32_t type_deferred_record;
+    size_t   type_deferred_bit_off;
     uint32_t current_const_type;
     int      pending_named;
+    char     pending_named_name[NVMTL_AIR_SEM_MAX_MD_NAME];
+    uint32_t pending_named_stage;
     int      named_seen;
     int      named_complete;
     uint32_t named_stage;
@@ -214,9 +1909,111 @@ typedef struct {
     int      strtab_seen;
     const uint8_t *strtab;
     size_t   strtab_len;
-    uint32_t func_name_offset;
-    uint32_t func_name_size;
+    nv_func_decl_t func_decls[NVMTL_AIR_SEM_MAX_FUNCTION_DECLS];
+    uint32_t func_decl_count;
+    nv_func_def_t func_defs[NVMTL_AIR_SEM_MAX_FUNCTION_DEFS];
+    uint32_t datalayout_bytes_total;
+    uint32_t section_bytes_total;
+    int      vstoffset_seen;
+    uint32_t vstoffset_word;
+    size_t   vstoffset_target_bit;
+    int      vst_block_seen;
+    int      vst_record_seen;
+    uint32_t vst_record_count;
+    /* Item 357: module-level CONSTANTS_BLOCK (block 11) decoded through the
+     * independent Item 347 decoder-private constants interface. The state is reset
+     * on every module-level block entry and finalized on exit; function-level
+     * block 11 keeps the original bounded dispatcher path. */
+    int      mod_const_active;
+    uint32_t mod_const_value_base;
+    nv_dconst_t mod_const;
+    /* Item 360: module-level METADATA_KIND_BLOCK (id 22) strict state. */
+    int      module_const_block_seen;
+    int      metadata_block_seen;
+    int      metadata_kind_block_seen;
+    uint32_t metadata_kind_count;
+    uint8_t  metadata_kind_id_seen[NVMTL_AIR_SEM_MAX_MD_KINDS];
+    /* Item 376 (ported from Item 373): module-level
+     * OPERAND_BUNDLE_TAGS_BLOCK (id 21) state. */
+    int      operand_bundle_tags_block_seen;
+    /* Item 363: shared metadata table / attachment strict state. */
+    int      md_shared_table;
+    int      md_block_string_seen;
+    int      md_block_nonstring_seen;
+    int      md_attachment_block_seen;
+    uint32_t md_attachment_records_seen;
+    /* Item 448: function-local METADATA_BLOCK (id 15 nested inside FUNCTION
+     * block 12) state. At most one per function body; reset on every FUNCTION
+     * entry. Records append to the same shared metadata table as the module
+     * block, with strict strings-first ordering and sequential references. */
+    int      func_md_block_seen;
+    /* Item 365: per-metadata-block record 38/39 index state. Pointers index
+     * the consecutive code 2/3/5 metadata entry records between the records;
+     * the bounded array holds their absolute record-start bit offsets. */
+    int      md_meta_entry_seen;
+    int      md_index_offset_seen;
+    int      md_index_table_seen;
+    int      md_index_active;
+    uint64_t md_index_span_bits;
+    uint32_t md_index_entry_count;
+    size_t   md_index_entry_bits[NVMTL_AIR_SEM_MAX_MD_INDEX_ENTRIES];
+    /* Item 378 (ported from Item 377): one bit per shared metadata entry whose
+     * source semantic record was block 15 record 5 (distinct-node shape in the
+     * measured subset). Kept in the private decoder state so the public module
+     * layout stays byte-identical and finalize can attribute closure failures
+     * precisely. */
+    uint8_t  md_record5_entry[(NVMTL_AIR_SEM_MAX_METADATA + 7u) / 8u];
+    /* Item 382: active-function minimal acyclic CFG state. Reset on every
+     * FUNCTION_BLOCK entry/exit; block indices are 0-based record order. */
+    uint32_t cfg_block_count;       /* declared block count (0 before DECLAREBLOCKS) */
+    uint32_t cfg_block_index;       /* current block cursor */
+    uint32_t cfg_terminators;       /* BR/CBR/RET terminator records seen */
+    uint32_t cfg_inst_block[NVMTL_AIR_SEM_MAX_INSTRS];
+                                    /* block of each function->insts[] entry */
 } nv_sem_state_t;
+
+/* Item 361: compile-time budget/resource/overflow invariants.  The module
+ * value table is the explicit sum of its four independently bounded
+ * producers; every append checks one of those producer caps as well as the
+ * shared table cap via nv_sem_value_room(). */
+_Static_assert(NVMTL_AIR_SEM_MAX_VALUES ==
+                   NVMTL_AIR_SEM_MAX_GLOBALS +
+                   NVMTL_AIR_SEM_MAX_FUNCTION_DEFS +
+                   NVMTL_AIR_SEM_MAX_FUNCTION_DECLS +
+                   NVMTL_AIR_SEM_MAX_CONSTANTS,
+               "module value budget must equal the sum of bounded producers");
+_Static_assert(NVMTL_AIR_SEM_MAX_VALUES > 256u,
+               "item361 value budget must cover the measured 325-value peak");
+_Static_assert(NVMTL_AIR_SEM_MAX_VALUES <= UINT32_MAX - 1u,
+               "value ids plus the 1-based initializer encoding must fit uint32");
+_Static_assert((size_t)NVMTL_AIR_SEM_MAX_VALUES <=
+                   SIZE_MAX / sizeof(nvmtl_air_sem_value_t),
+               "value-table byte size must not overflow size_t");
+_Static_assert(sizeof(nvmtl_air_sem_module_t) <= NVMTL_AIR_SEM_MAX_MODULE_BYTES,
+               "public module table exceeds the merged resource ceiling");
+/* Item 366: Item 363's shared metadata tables (1024 entries, 128-byte
+ * MDString buffers, 2048 attachment pairs) raise the public module layout
+ * from the Item 364 995,384-byte layout to 1,231,944 bytes; the explicit
+ * merged ceiling is 1280 KiB (see decode.h).  The decoder's private state
+ * additionally owns the bounded Item 362 constants work table (384 x 608-byte
+ * values + 64 pending entries) and the explicit declaration/definition/
+ * attribute tables (each compile-time bounded).  Keep the compositional
+ * ceiling; the Item 364 1 MiB layout is not claimed ABI-compatible. */
+_Static_assert(sizeof(nv_sem_state_t) <=
+                   NVMTL_AIR_SEM_MAX_MODULE_BYTES +
+                   sizeof(nv_dconst_t) + 64u * 1024u,
+               "decoder state exceeds module + bounded constants/scratch ceiling");
+_Static_assert(sizeof(((nv_sem_state_t *)0)->func_decls) /
+                       sizeof(nv_func_decl_t) ==
+                   NVMTL_AIR_SEM_MAX_FUNCTION_DECLS,
+               "declaration table must match its explicit budget");
+_Static_assert(sizeof(((nv_sem_state_t *)0)->func_defs) /
+                       sizeof(nv_func_def_t) ==
+                   NVMTL_AIR_SEM_MAX_FUNCTION_DEFS,
+               "definition table must match its explicit budget");
+_Static_assert(NVMTL_AIR_SEM_MAX_FUNC_CONSTANTS <=
+                   NVMTL_AIR_SEM_MAX_CONSTANTS,
+               "legacy function constant budget must fit the unified table");
 
 typedef struct {
     nv_global_abbrev_t global[NVMTL_AIR_DECODE_MAX_GLOBAL_ABBREVS];
@@ -250,7 +2047,28 @@ typedef struct {
     uint32_t payload_len;
     const uint8_t *blob;
     size_t    blob_size;
+    /* Bounded byte payload for MODULE_CODE_DATALAYOUT only. */
+    int      has_text;
+    uint32_t text_len;
+    char     text[NVMTL_AIR_DECODE_MAX_DATALAYOUT_BYTES + 1u];
 } nv_record_t;
+
+/* Overflow-safe shared value-table room check (no arithmetic wrap before the
+ * bound comparison). */
+static int nv_sem_value_room(const nv_sem_state_t *sem, uint64_t add)
+{
+    if (add > (uint64_t)NVMTL_AIR_SEM_MAX_VALUES) return 0;
+    return (uint64_t)sem->mod.value_count <=
+           (uint64_t)NVMTL_AIR_SEM_MAX_VALUES - add;
+}
+
+/* Item 354: the function whose body is currently being decoded.  Only called
+ * while sem->in_function is set (bound by nv_sem_enter_block to the next
+ * definition in order). */
+static nvmtl_air_sem_function_t *nv_sem_current_fn(nv_sem_state_t *sem)
+{
+    return &sem->mod.functions[sem->current_func];
+}
 
 static void nv_set_err(nv_state_t *s, int status, uint32_t block_id,
                        uint32_t record_code, uint32_t abbrev_id,
@@ -518,11 +2336,121 @@ static int nv_decode_scalar(nv_reader_t *r, const nv_op_t *op, uint64_t *out)
     }
 }
 
-static uint32_t nv_record_operand_limit(const nv_state_t *s, const nv_ctx_t *ctx)
+static uint32_t nv_record_operand_limit(const nv_state_t *s, const nv_ctx_t *ctx,
+                                        uint32_t code)
 {
-    if (s && s->sem && ctx && ctx->block_id == NV_BLOCK_PARAMATTR_GROUP)
-        return NVMTL_AIR_SEM_MAX_ATTR_RECORD_OPERANDS;
+    if (s && s->sem && ctx) {
+        if (ctx->block_id == NV_BLOCK_PARAMATTR_GROUP)
+            return NVMTL_AIR_SEM_MAX_ATTR_RECORD_OPERANDS;
+        /* Item 365: only block 15 METADATA_INDEX (record 39) carries a
+         * measured ARRAY payload wider than the generic 64-operand cap. Every
+         * other record keeps NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS. */
+        if (ctx->block_id == NV_BLOCK_METADATA &&
+            code == NV_MD_CODE_INDEX && !s->sem->in_function)
+            return NVMTL_AIR_SEM_MAX_MD_INDEX_ENTRIES;
+        /* Item 367 / 372 / 374: only a METADATA_NODE inside the validated
+         * module-level record 38/39 index run may exceed the generic
+         * 64-operand reader cap; Item 374 raises this scoped bound from the
+         * 68 single-definition budget to the empirically reached, legal
+         * 255-operand large-node bound. Legacy non-indexed blocks keep the
+         * generic cap, and every other record is unchanged. */
+        if (ctx->block_id == NV_BLOCK_METADATA &&
+            code == NV_MD_CODE_NODE && !s->sem->in_function &&
+            s->sem->md_index_active)
+            return NVMTL_AIR_SEM_MAX_MD_NODE_OPERANDS_LARGE;
+    }
     return NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS;
+}
+
+/* Item 2X: bounded byte reader for MODULE_CODE_DATALAYOUT (block 8 record 3)
+ * only. Real AIR records carry the target layout as 215 inline ASCII operand
+ * bytes, which exceeds the generic 64-operand cap; all other records keep
+ * that cap. Per-record and cumulative byte budgets are fixed and checked
+ * before reading, every byte must be printable ASCII, and no ABI meaning is
+ * inferred while reading. */
+static int nv_is_datalayout_record(const nv_state_t *s, const nv_ctx_t *ctx,
+                                   uint32_t code)
+{
+    return s && s->sem && ctx && ctx->block_id == NV_BLOCK_MODULE &&
+           code == NV_MODULE_CODE_DATALAYOUT;
+}
+
+static int nv_dl_check_reserve(const nv_state_t *s, uint32_t used,
+                               uint64_t add)
+{
+    if (!s || !s->sem) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    const uint32_t total = s->sem->datalayout_bytes_total;
+    if (used > NVMTL_AIR_DECODE_MAX_DATALAYOUT_BYTES ||
+        add > (uint64_t)(NVMTL_AIR_DECODE_MAX_DATALAYOUT_BYTES - used))
+        return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
+    if (total > NVMTL_AIR_DECODE_MAX_DATALAYOUT_TOTAL ||
+        add > (uint64_t)(NVMTL_AIR_DECODE_MAX_DATALAYOUT_TOTAL - total))
+        return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_dl_append_byte(nv_state_t *s, nv_record_t *rec, uint64_t raw)
+{
+    if (raw < 0x20u || raw > 0x7eu)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    if (rec->text_len >= NVMTL_AIR_DECODE_MAX_DATALAYOUT_BYTES ||
+        s->sem->datalayout_bytes_total >= NVMTL_AIR_DECODE_MAX_DATALAYOUT_TOTAL)
+        return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
+    rec->text[rec->text_len++] = (char)raw;
+    s->sem->datalayout_bytes_total++;
+    rec->text[rec->text_len] = 0;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_decode_datalayout_unabbrev(nv_state_t *s, nv_record_t *rec,
+                                         uint64_t nops, nv_reader_t *r)
+{
+    rec->has_text = 1;
+    rec->text_len = 0;
+    rec->text[0] = 0;
+    int rc = nv_dl_check_reserve(s, 0u, nops);
+    if (rc) return rc;
+    for (uint64_t i = 0; i < nops; i++) {
+        uint64_t v = 0;
+        rc = nv_rd_vbr(r, 6u, &v);
+        if (rc) return rc;
+        rc = nv_dl_append_byte(s, rec, v);
+        if (rc) return rc;
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_decode_datalayout_abbrev(nv_state_t *s, nv_record_t *rec,
+                                       const nv_abbrev_t *ab, nv_reader_t *r)
+{
+    rec->has_text = 1;
+    rec->text_len = 0;
+    rec->text[0] = 0;
+    int rc = nv_dl_check_reserve(s, 0u, ab->field_count - 1u);
+    if (rc) return rc;
+    for (uint32_t i = 1u; i < ab->field_count; i++) {
+        uint64_t v = 0;
+        rc = nv_decode_scalar(r, &ab->fields[i], &v);
+        if (rc) return rc;
+        rc = nv_dl_append_byte(s, rec, v);
+        if (rc) return rc;
+    }
+    if (ab->payload_kind == NV_PAYLOAD_NONE) return NVMTL_AIR_DECODE_OK;
+    if (ab->payload_kind != NV_PAYLOAD_ARRAY)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    uint64_t len64 = 0;
+    rc = nv_rd_vbr(r, 6u, &len64);
+    if (rc) return rc;
+    rc = nv_dl_check_reserve(s, rec->text_len, len64);
+    if (rc) return rc;
+    for (uint64_t i = 0; i < len64; i++) {
+        uint64_t v = 0;
+        rc = nv_decode_scalar(r, &ab->payload_elem, &v);
+        if (rc) return rc;
+        rc = nv_dl_append_byte(s, rec, v);
+        if (rc) return rc;
+    }
+    return NVMTL_AIR_DECODE_OK;
 }
 
 static int nv_decode_payload(nv_reader_t *r, const nv_op_t *elem, uint8_t kind,
@@ -592,7 +2520,9 @@ static int nv_decode_unabbrev_record(nv_state_t *s, nv_ctx_t *ctx, nv_reader_t *
                    rec->code, UINT32_MAX, r->bit);
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD;
     }
-    if (nops64 > nv_record_operand_limit(s, ctx))
+    if (nv_is_datalayout_record(s, ctx, rec->code))
+        return nv_decode_datalayout_unabbrev(s, rec, nops64, r);
+    if (nops64 > nv_record_operand_limit(s, ctx, rec->code))
         return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
     for (uint32_t i = 0; i < (uint32_t)nops64; i++) {
         uint64_t v = 0;
@@ -626,7 +2556,9 @@ static int nv_decode_abbrev_record(nv_state_t *s, nv_ctx_t *ctx, nv_reader_t *r,
                    rec->code, abbrev_id, r->bit);
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD;
     }
-    const uint32_t max_ops = nv_record_operand_limit(s, ctx);
+    if (nv_is_datalayout_record(s, ctx, rec->code))
+        return nv_decode_datalayout_abbrev(s, rec, ab, r);
+    const uint32_t max_ops = nv_record_operand_limit(s, ctx, rec->code);
     for (uint32_t i = 1u; i < ab->field_count; i++) {
         if (rec->count >= max_ops)
             return NVMTL_AIR_DECODE_ERR_RECORD_LIMIT;
@@ -699,11 +2631,161 @@ static int nv_sem_chars_to_buf(const nv_record_t *rec, uint32_t start,
     return NVMTL_AIR_DECODE_OK;
 }
 
+/* Item 2X: structural validation for the bounded MODULE_CODE_DATALAYOUT text.
+ * This checks the measured LLVM data-layout grammar for well-formedness and
+ * contradictory/duplicate specifications, without resolving or inventing any
+ * target ABI property. The string is emitted verbatim afterwards. */
+#define NV_DL_MAX_KEYS 64u
+
+static int nv_dl_parse_uint(const char **pp, const char *end, uint32_t *out)
+{
+    const char *p = *pp;
+    if (p >= end || *p < '0' || *p > '9')
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    uint32_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        const uint32_t digit = (uint32_t)(*p - '0');
+        if (v > (UINT32_MAX - digit) / 10u)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        v = v * 10u + digit;
+        p++;
+    }
+    *pp = p;
+    *out = v;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_dl_add_key(uint32_t *keys, uint32_t *count, uint32_t key)
+{
+    for (uint32_t i = 0; i < *count; i++) {
+        if (keys[i] == key)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    }
+    if (*count >= NV_DL_MAX_KEYS)
+        return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    keys[(*count)++] = key;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_sem_validate_datalayout_text(const char *text, size_t len)
+{
+    if (len == 0u)
+        return NVMTL_AIR_DECODE_OK;
+    uint32_t int_keys[NV_DL_MAX_KEYS], float_keys[NV_DL_MAX_KEYS];
+    uint32_t vec_keys[NV_DL_MAX_KEYS], agg_keys[NV_DL_MAX_KEYS];
+    uint32_t ptr_keys[NV_DL_MAX_KEYS];
+    uint32_t n_int = 0u, n_float = 0u, n_vec = 0u, n_agg = 0u, n_ptr = 0u;
+    int endian_seen = 0, stack_seen = 0, native_seen = 0;
+    size_t pos = 0u;
+    while (pos < len) {
+        const size_t cstart = pos;
+        while (pos < len && text[pos] != '-') pos++;
+        const size_t clen = pos - cstart;
+        if (clen == 0u)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        const char *c = text + cstart;
+        const char *ce = c + clen;
+        const char *p = c;
+        const char tag = *p++;
+        if (tag == 'e' || tag == 'E') {
+            if (clen != 1u || endian_seen)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            endian_seen = 1;
+        } else if (tag == 'S') {
+            uint32_t v = 0u;
+            if (stack_seen)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            int rc = nv_dl_parse_uint(&p, ce, &v);
+            if (rc || p != ce || v == 0u)
+                return rc ? rc : NVMTL_AIR_DECODE_ERR_MALFORMED;
+            stack_seen = 1;
+        } else if (tag == 'p') {
+            uint32_t as = 0u, sz = 0u, abi = 0u, pref = 0u;
+            if (p < ce && *p != ':') {
+                int rc = nv_dl_parse_uint(&p, ce, &as);
+                if (rc) return rc;
+            }
+            if (p >= ce || *p != ':') return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            p++;
+            int rc = nv_dl_parse_uint(&p, ce, &sz);
+            if (rc) return rc;
+            if (p >= ce || *p != ':') return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            p++;
+            rc = nv_dl_parse_uint(&p, ce, &abi);
+            if (rc) return rc;
+            if (p >= ce || *p != ':') return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            p++;
+            rc = nv_dl_parse_uint(&p, ce, &pref);
+            if (rc) return rc;
+            if (p != ce || sz == 0u || abi == 0u || pref == 0u)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            rc = nv_dl_add_key(ptr_keys, &n_ptr, as);
+            if (rc) return rc;
+        } else if (tag == 'i' || tag == 'f' || tag == 'v' || tag == 'a') {
+            uint32_t sz = 0u, abi = 0u, pref = 0u;
+            int rc = nv_dl_parse_uint(&p, ce, &sz);
+            if (rc || sz == 0u)
+                return rc ? rc : NVMTL_AIR_DECODE_ERR_MALFORMED;
+            if (p >= ce || *p != ':') return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            p++;
+            rc = nv_dl_parse_uint(&p, ce, &abi);
+            if (rc || abi == 0u)
+                return rc ? rc : NVMTL_AIR_DECODE_ERR_MALFORMED;
+            if (p < ce) {
+                if (*p != ':') return NVMTL_AIR_DECODE_ERR_MALFORMED;
+                p++;
+                rc = nv_dl_parse_uint(&p, ce, &pref);
+                if (rc || pref == 0u)
+                    return rc ? rc : NVMTL_AIR_DECODE_ERR_MALFORMED;
+            }
+            if (p != ce) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            uint32_t *keys = int_keys;
+            uint32_t *count = &n_int;
+            if (tag == 'f') { keys = float_keys; count = &n_float; }
+            else if (tag == 'v') { keys = vec_keys; count = &n_vec; }
+            else if (tag == 'a') { keys = agg_keys; count = &n_agg; }
+            rc = nv_dl_add_key(keys, count, sz);
+            if (rc) return rc;
+        } else if (tag == 'n') {
+            if (p < ce && *p == 'i')
+                return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+            if (native_seen)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            uint32_t last = 0u;
+            int first = 1;
+            for (;;) {
+                uint32_t v = 0u;
+                int rc = nv_dl_parse_uint(&p, ce, &v);
+                if (rc || v == 0u || (!first && v <= last))
+                    return rc ? rc : NVMTL_AIR_DECODE_ERR_MALFORMED;
+                last = v;
+                first = 0;
+                if (p == ce) break;
+                if (*p != ':') return NVMTL_AIR_DECODE_ERR_MALFORMED;
+                p++;
+                if (p == ce) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            }
+            native_seen = 1;
+        } else {
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        }
+        if (pos < len) {
+            pos++;
+            if (pos >= len)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        }
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
 /* Item 339: known real-AIR type records outside the current flag subset are
  * parsed and shape-checked first, then reported at the first later semantic
  * consumer (or finalize) with the originating block-17 record coordinates.
  * This keeps real type tables auditable without silently accepting shapes the
- * current semantic subset cannot represent. */
+ * current semantic subset cannot represent. Item 2W resolves the deferred
+ * OPAQUE/HALF/METADATA declarations under their real constraints; Item 2X
+ * resolves the zero-operand LABEL declaration as a strict non-value type.
+ * Flag-gated FLOAT/VECTOR remain deferred fail-closed. */
 static void nv_sem_defer_type(nv_state_t *s, int status, uint32_t record_code,
                               size_t bit_off)
 {
@@ -770,11 +2852,11 @@ static uint32_t nv_sem_type_bit_width(const nvmtl_air_sem_module_t *mod, uint32_
     }
     if (t->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
         uint32_t sum = 0u;
-        if (t->field_count == 0u || t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_FIELDS)
+        if (t->field_count == 0u || t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS)
             return 0u;
         for (uint32_t i = 0; i < t->field_count; i++) {
             const uint32_t fw = nv_sem_type_bit_width(mod, t->field_types[i]);
-            if (fw == 0u || fw > 0xFFFFFFFFu - sum) return 0u;
+            if (fw == 0u || fw > UINT32_MAX - sum) return 0u;
             sum += fw;
         }
         return sum;
@@ -802,6 +2884,20 @@ static int nv_sem_type_is_int(const nvmtl_air_sem_module_t *mod, uint32_t tid,
     return t->kind == NVMTL_AIR_SEM_TYPE_INTEGER && t->int_bits == bits;
 }
 
+/* Item 403: exact integer-width probe (1..64 bits) used by the bounded
+ * TRUNC/LSHR/AND subsets so widths are preserved rather than coerced. */
+static int nv_sem_type_int_bits(const nvmtl_air_sem_module_t *mod, uint32_t tid,
+                                uint32_t *bits)
+{
+    if (tid >= mod->type_count) return 0;
+    const nvmtl_air_sem_type_t *t = &mod->types[tid];
+    if (t->kind != NVMTL_AIR_SEM_TYPE_INTEGER || t->int_bits == 0u ||
+        t->int_bits > 64u)
+        return 0;
+    if (bits) *bits = t->int_bits;
+    return 1;
+}
+
 static int nv_sem_type_is_ptr_as1(const nvmtl_air_sem_module_t *mod, uint32_t tid)
 {
     if (tid >= mod->type_count) return 0;
@@ -820,12 +2916,15 @@ static int nv_sem_type_is_vec4f32(const nvmtl_air_sem_module_t *mod, uint32_t ti
     return e->kind == NVMTL_AIR_SEM_TYPE_FLOAT && e->float_bits == 32u;
 }
 
+/* Item 384 (canonical Item 327): exactly one unpacked anonymous two-field
+ * struct whose fields are both vec4f32. Named/packed/other shapes fail closed. */
 static int nv_sem_type_is_struct2vec4f32(const nvmtl_air_sem_module_t *mod, uint32_t tid)
 {
     if (tid >= mod->type_count) return 0;
     const nvmtl_air_sem_type_t *t = &mod->types[tid];
     if (t->kind != NVMTL_AIR_SEM_TYPE_STRUCT ||
-        t->field_count != NVMTL_AIR_SEM_STRUCT_INTERP_FIELDS)
+        t->field_count != NVMTL_AIR_SEM_STRUCT_INTERP_FIELDS ||
+        t->is_named != 0u || t->is_packed != 0u)
         return 0;
     for (uint32_t i = 0; i < t->field_count; i++)
         if (!nv_sem_type_is_vec4f32(mod, t->field_types[i])) return 0;
@@ -855,7 +2954,7 @@ static int nv_sem_resolve_operand(nv_state_t *s, const nv_record_t *rec,
                                   nvmtl_air_sem_value_t *out)
 {
     nv_sem_state_t *sem = s->sem;
-    const nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    const nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (rel == 0u || rel > base)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
@@ -865,7 +2964,8 @@ static int nv_sem_resolve_operand(nv_state_t *s, const nv_record_t *rec,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     const nvmtl_air_sem_value_t *v = &sem->mod.values[abs_id];
     if (v->kind == NVMTL_AIR_SEM_VALUE_NONE ||
-        v->kind == NVMTL_AIR_SEM_VALUE_FUNCTION)
+        v->kind == NVMTL_AIR_SEM_VALUE_FUNCTION ||
+        v->kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT &&
@@ -884,14 +2984,31 @@ static int nv_sem_resolve_operand(nv_state_t *s, const nv_record_t *rec,
     return NVMTL_AIR_DECODE_OK;
 }
 
+static int nv_sem_inst_append_raw(nv_state_t *s, nvmtl_air_sem_inst_t *inst)
+{
+    nv_sem_state_t *sem = s->sem;
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
+    if (fn->inst_count >= NVMTL_AIR_SEM_MAX_INSTRS)
+        return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    if (sem->cfg_block_count == 0u ||
+        sem->cfg_block_index >= sem->cfg_block_count)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    sem->cfg_inst_block[fn->inst_count] = sem->cfg_block_index;
+    fn->insts[fn->inst_count++] = *inst;
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_inst_append(nv_state_t *s, nvmtl_air_sem_inst_t *inst)
 {
     nv_sem_state_t *sem = s->sem;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (fn->inst_count >= NVMTL_AIR_SEM_MAX_INSTRS)
         return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    if (sem->cfg_block_count == 0u ||
+        sem->cfg_block_index >= sem->cfg_block_count)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
     if (inst->kind != NVMTL_AIR_SEM_INST_STORE) {
-        if (sem->mod.value_count >= NVMTL_AIR_SEM_MAX_VALUES)
+        if (!nv_sem_value_room(sem, 1u))
             return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
         inst->value_id = sem->mod.value_count;
         nvmtl_air_sem_value_t v;
@@ -903,8 +3020,7 @@ static int nv_sem_inst_append(nv_state_t *s, nvmtl_air_sem_inst_t *inst)
     } else {
         inst->value_id = NVMTL_AIR_SEM_NO_INDEX;
     }
-    fn->insts[fn->inst_count++] = *inst;
-    return NVMTL_AIR_DECODE_OK;
+    return nv_sem_inst_append_raw(s, inst);
 }
 
 static int nv_sem_decode_align_code(uint64_t code, uint32_t *out_align)
@@ -918,17 +3034,110 @@ static int nv_sem_decode_align_code(uint64_t code, uint32_t *out_align)
     return NVMTL_AIR_DECODE_OK;
 }
 
+/* Item 403: a node/constant operand must be an executable, exact-type
+ * constant when it is a constant; UNDEF/POISON/CAST/aggregate constants have
+ * no complete concrete expression in this subset and fail closed. */
+static int nv_sem_operand_defined(const nvmtl_air_sem_module_t *mod,
+                                  const nvmtl_air_sem_value_t *v)
+{
+    if (!v || v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT) return 1;
+    if (v->index >= mod->const_count) return 0;
+    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    return c->executable && c->type_id == v->type_id;
+}
+
+/* Item 403: a logical right shift is admitted only when its shift amount is a
+ * proven executable static integer constant of the same exact integer type
+ * and in the defined range 0..width-1. Dynamic or out-of-range shifts (which
+ * have poison/undefined semantics) and undefined/poison/CAST constants fail
+ * closed; return 1 for accepted, 0 for unsupported dynamic/poison semantics,
+ * -1 for an invalid/out-of-range reference. */
+static int nv_sem_lshr_shift(const nvmtl_air_sem_module_t *mod,
+                             const nvmtl_air_sem_value_t *v, uint32_t width)
+{
+    if (!v || v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT) return 0;
+    if (v->index >= mod->const_count) return -1;
+    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    if (v->type_id != c->type_id || c->type_id >= mod->type_count) return -1;
+    const nvmtl_air_sem_type_t *t = &mod->types[c->type_id];
+    if (t->kind != NVMTL_AIR_SEM_TYPE_INTEGER || t->int_bits != width)
+        return -1;
+    if (!c->executable) return -1;
+    uint64_t shift;
+    if (c->kind == NVMTL_AIR_SEM_CONST_NULL) {
+        if (c->bits != 0u) return -1;
+        shift = 0u;
+    } else if (c->kind == NVMTL_AIR_SEM_CONST_INTEGER) {
+        if (c->signed_value < 0) return -1;
+        shift = (uint64_t)c->signed_value;
+    } else {
+        return -1;
+    }
+    if (shift >= (uint64_t)width) return -1;
+    return 1;
+}
+
 static int nv_sem_inst_binop(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (fn->has_return)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->count != 3u && rec->count != 4u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    if (rec->ops[2] != NV_BINOP_ADD)
+    const uint64_t opcode = rec->ops[2];
+    if (opcode == NV_BINOP_LSHR || opcode == NV_BINOP_AND) {
+        /* Item 403 FLOAT_VECTOR-only bounded bitwise subset. Flags are not
+         * representable here (e.g. lshr exact poison semantics), so any
+         * extra operand/flags record is rejected fail-closed. */
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (rec->count != 3u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        const uint64_t base = (uint64_t)sem->mod.value_count;
+        nvmtl_air_sem_value_t lhs, rhs;
+        int rc = nv_sem_resolve_operand(s, rec, base, rec->ops[0], bit_off, &lhs);
+        if (rc) return rc;
+        rc = nv_sem_resolve_operand(s, rec, base, rec->ops[1], bit_off, &rhs);
+        if (rc) return rc;
+        const uint32_t lt = nv_sem_value_type_id(&sem->mod, fn, &lhs);
+        const uint32_t rt = nv_sem_value_type_id(&sem->mod, fn, &rhs);
+        uint32_t lw = 0u, rw = 0u;
+        if (!nv_sem_type_int_bits(&sem->mod, lt, &lw) ||
+            !nv_sem_type_int_bits(&sem->mod, rt, &rw) || lw != rw)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (!nv_sem_operand_defined(&sem->mod, &lhs) ||
+            !nv_sem_operand_defined(&sem->mod, &rhs))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (opcode == NV_BINOP_LSHR) {
+            const int sres = nv_sem_lshr_shift(&sem->mod, &rhs, lw);
+            if (sres < 0)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_FUNCTION, rec->code, bit_off);
+            if (sres == 0)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_FUNCTION, rec->code, bit_off);
+        }
+        nvmtl_air_sem_inst_t inst;
+        memset(&inst, 0, sizeof inst);
+        inst.kind = opcode == NV_BINOP_LSHR ? NVMTL_AIR_SEM_INST_LSHR
+                                            : NVMTL_AIR_SEM_INST_AND;
+        inst.type_id = lt;
+        inst.operand_count = 2u;
+        inst.operands[0] = lhs;
+        inst.operands[1] = rhs;
+        inst.elem_type_id = NVMTL_AIR_SEM_NO_INDEX;
+        rc = nv_sem_inst_append(s, &inst);
+        if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
+        return NVMTL_AIR_DECODE_OK;
+    }
+    if (opcode != NV_BINOP_ADD)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     const uint64_t raw_flags = rec->count == 4u ? rec->ops[3] : 0u;
@@ -968,19 +3177,28 @@ static int nv_sem_inst_binop(nv_state_t *s, const nv_record_t *rec, size_t bit_o
 static int nv_sem_inst_cast(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (fn->has_return)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->count != 3u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    if (rec->ops[2] != NVMTL_AIR_SEM_CAST_ZEXT &&
-        rec->ops[2] != NVMTL_AIR_SEM_CAST_SEXT)
+    const uint64_t opcode = rec->ops[2];
+    if (opcode != NVMTL_AIR_SEM_CAST_TRUNC &&
+        opcode != NVMTL_AIR_SEM_CAST_ZEXT &&
+        opcode != NVMTL_AIR_SEM_CAST_SEXT)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    if (rec->ops[1] > UINT32_MAX ||
-        !nv_sem_type_is_int(&sem->mod, (uint32_t)rec->ops[1], 64u))
+    if (opcode == NVMTL_AIR_SEM_CAST_TRUNC &&
+        !(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (rec->ops[1] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    uint32_t dbits = 0u;
+    if (!nv_sem_type_int_bits(&sem->mod, (uint32_t)rec->ops[1], &dbits))
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     const uint64_t base = (uint64_t)sem->mod.value_count;
@@ -988,9 +3206,25 @@ static int nv_sem_inst_cast(nv_state_t *s, const nv_record_t *rec, size_t bit_of
     int rc = nv_sem_resolve_operand(s, rec, base, rec->ops[0], bit_off, &src);
     if (rc) return rc;
     const uint32_t st = nv_sem_value_type_id(&sem->mod, fn, &src);
-    if (!nv_sem_type_is_int(&sem->mod, st, 32u))
+    uint32_t sbits = 0u;
+    if (!nv_sem_type_int_bits(&sem->mod, st, &sbits))
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (opcode == NVMTL_AIR_SEM_CAST_TRUNC) {
+        if (!nv_sem_operand_defined(&sem->mod, &src))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        /* Exact narrowing truncation only; widening/equal widths are not a
+         * trunc and remain INVALID_REFERENCE. */
+        if (dbits >= sbits)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+    } else {
+        /* Existing Item 319 zext/sext contract is unchanged: i32 -> i64. */
+        if (dbits != 64u || sbits != 32u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
     nvmtl_air_sem_inst_t inst;
     memset(&inst, 0, sizeof inst);
     inst.kind = NVMTL_AIR_SEM_INST_CAST;
@@ -1015,45 +3249,244 @@ static int nv_sem_inst_pointer_kind_ok(const nvmtl_air_sem_function_t *fn,
     return 0;
 }
 
+/* Item 395: bounded module GLOBALVAR addrspace(2) read-only memory subset.
+ * Ported from Item 389 onto the Item 391 baseline (Item 388 CFG + Item 387
+ * scalar f32 NULL) with strict proof obligations:
+ *   - type: declared storage type equals the operation type, is a supported
+ *     integer (1..64-bit), f32 or 1..4-lane integer/f32 vector, and a
+ *     pointer-to-storage type in addrspace(2) exists;
+ *   - address space: GLOBALVAR addrspace must be exactly 2 (constant memory);
+ *   - initialization: the declaration must carry an initializer that resolves
+ *     to a module constant of the exact declared type (structural evidence;
+ *     constant executability remains separately enforced by finalize and is
+ *     not claimed here);
+ *   - permission: address space 2 is read-only, so STORE is never accepted for
+ *     its globals, including non-constant declarations (no writable proof);
+ *     only direct GLOBALVAR provenance is admitted and ambiguous same-name
+ *     alias declarations fail closed, so aliases cannot bypass the check.
+ * Only LOAD is admitted, only under NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR.
+ * HALF/f16 operations stay UNSUPPORTED_SEMANTIC. Align/volatile/operand
+ * counts/relative references/dominance stay strictly validated. No gateway,
+ * backend, ABI, budget or control-flow change. */
+#define NV_SEM_GLOBAL_MEM_ADDRSPACE 2u
+
+static uint32_t nv_sem_mod_find_pointer_type(const nvmtl_air_sem_module_t *mod,
+                                             uint32_t pointee,
+                                             uint32_t addrspace)
+{
+    for (uint32_t i = 0u; i < mod->type_count; i++) {
+        const nvmtl_air_sem_type_t *t = &mod->types[i];
+        if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER &&
+            t->pointee_type == pointee && t->addrspace == addrspace)
+            return i;
+    }
+    return NVMTL_AIR_SEM_NO_INDEX;
+}
+
+static int nv_sem_global_mem_type_ok(const nvmtl_air_sem_module_t *mod,
+                                     uint32_t tid)
+{
+    if (tid >= mod->type_count) return 0;
+    const nvmtl_air_sem_type_t *t = &mod->types[tid];
+    if (t->kind == NVMTL_AIR_SEM_TYPE_INTEGER)
+        return t->int_bits >= 1u && t->int_bits <= 64u;
+    if (t->kind == NVMTL_AIR_SEM_TYPE_FLOAT)
+        return t->float_bits == 32u;
+    if (t->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
+        if (t->elem_count == 0u || t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES ||
+            t->elem_type >= mod->type_count)
+            return 0;
+        const nvmtl_air_sem_type_t *e = &mod->types[t->elem_type];
+        if (e->kind == NVMTL_AIR_SEM_TYPE_INTEGER)
+            return e->int_bits >= 1u && e->int_bits <= 64u;
+        if (e->kind == NVMTL_AIR_SEM_TYPE_FLOAT)
+            return e->float_bits == 32u;
+        return 0;
+    }
+    return 0;
+}
+
+/* Item 395: same-name/overlapping-name GLOBALVAR declarations are ambiguous
+ * aliases. The subset refuses them outright: an alias declaration (for example
+ * a non-constant spelling of a constant global's symbol) cannot be used to
+ * bypass the read-only/permission proof. On decode the strtab bytes are also
+ * compared, catching equal names stored at disjoint offsets; text emission
+ * passes NULL because the public module struct carries no strtab. */
+static int nv_sem_global_alias_ok(const nvmtl_air_sem_module_t *mod, uint32_t gi,
+                                  const uint8_t *strtab, size_t strtab_len)
+{
+    if (gi >= mod->global_count) return 0;
+    const nvmtl_air_sem_global_t *g = &mod->globals[gi];
+    if (g->name_size == 0u) return 0;
+    if ((uint64_t)g->name_offset + g->name_size > UINT32_MAX) return 0;
+    const uint64_t g_end = (uint64_t)g->name_offset + g->name_size;
+    if (strtab && g_end > strtab_len) return 0;
+    for (uint32_t j = 0u; j < mod->global_count; j++) {
+        if (j == gi) continue;
+        const nvmtl_air_sem_global_t *h = &mod->globals[j];
+        if (h->name_size == 0u) return 0;
+        const uint64_t h_begin = (uint64_t)h->name_offset;
+        const uint64_t h_end = h_begin + h->name_size;
+        int alias = 0;
+        if (h_begin < g_end && (uint64_t)g->name_offset < h_end)
+            alias = 1;
+        if (!alias && g->name_size == h->name_size &&
+            g->name_offset == h->name_offset)
+            alias = 1;
+        if (!alias && strtab && g->name_size == h->name_size &&
+            g_end <= strtab_len && h_end <= strtab_len &&
+            memcmp(strtab + g->name_offset, strtab + h->name_offset,
+                   g->name_size) == 0)
+            alias = 1;
+        if (alias) return 0;
+    }
+    return 1;
+}
+
+static int nv_sem_global_initializer_ok(const nvmtl_air_sem_module_t *mod,
+                                        const nvmtl_air_sem_global_t *g)
+{
+    if (!g->has_initializer) return 0;
+    if (g->initializer_value_id >= mod->value_count) return 0;
+    const nvmtl_air_sem_value_t *iv = &mod->values[g->initializer_value_id];
+    if (iv->kind != NVMTL_AIR_SEM_VALUE_CONSTANT ||
+        iv->index >= mod->const_count)
+        return 0;
+    const nvmtl_air_sem_const_t *c = &mod->constants[iv->index];
+    if (iv->type_id != g->type_id || c->type_id != g->type_id)
+        return 0;
+    /* Structural exact-type module constant initializer evidence only; the
+     * constant's executable flag is deliberately not claimed here (finalize
+     * still requires c->executable for the module-level initializer). */
+    return 1;
+}
+
+static int nv_sem_global_mem_ref_ok(const nvmtl_air_sem_module_t *mod,
+                                    const nvmtl_air_sem_value_t *v,
+                                    uint32_t value_type_id, int is_store,
+                                    const uint8_t *strtab, size_t strtab_len)
+{
+    if (!v || v->kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR) return 0;
+    if (v->index >= mod->global_count) return 0;
+    const nvmtl_air_sem_global_t *g = &mod->globals[v->index];
+    if (v->type_id != g->type_id) return 0;
+    if (g->addrspace != NV_SEM_GLOBAL_MEM_ADDRSPACE) return 0;
+    if (g->type_id != value_type_id) return 0;
+    if (!nv_sem_global_mem_type_ok(mod, value_type_id)) return 0;
+    if (nv_sem_mod_find_pointer_type(mod, g->type_id, g->addrspace) ==
+        NVMTL_AIR_SEM_NO_INDEX)
+        return 0;
+    if (!nv_sem_global_alias_ok(mod, v->index, strtab, strtab_len)) return 0;
+    if (!nv_sem_global_initializer_ok(mod, g)) return 0;
+    /* Address space 2 is constant/read-only. Constants and declarations
+     * without a proven writable permission (including is_constant == 0
+     * globals in this read-only space) can never be STORE targets. */
+    if (is_store) return 0;
+    return 1;
+}
+
+static int nv_sem_resolve_mem_operand(nv_state_t *s, const nv_record_t *rec,
+                                      uint64_t base, uint64_t rel, size_t bit_off,
+                                      nvmtl_air_sem_value_t *out)
+{
+    nv_sem_state_t *sem = s->sem;
+    const nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
+    if (rel == 0u || rel > base)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const uint32_t abs_id = (uint32_t)(base - rel);
+    if (abs_id >= sem->mod.value_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const nvmtl_air_sem_value_t *v = &sem->mod.values[abs_id];
+    if (v->kind == NVMTL_AIR_SEM_VALUE_NONE ||
+        v->kind == NVMTL_AIR_SEM_VALUE_FUNCTION)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (v->kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR &&
+        v->index >= sem->mod.global_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT &&
+        v->index >= sem->mod.const_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (v->kind == NVMTL_AIR_SEM_VALUE_ARGUMENT &&
+        v->index >= fn->param_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (v->kind == NVMTL_AIR_SEM_VALUE_INSTRUCTION &&
+        v->index >= fn->inst_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    *out = *v;
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_inst_load(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (fn->has_return)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->count != 4u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    if (rec->ops[1] > UINT32_MAX ||
-        !(nv_sem_type_is_int(&sem->mod, (uint32_t)rec->ops[1], 32u) ||
-          ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO) &&
-           nv_sem_type_is_vec4f32(&sem->mod, (uint32_t)rec->ops[1]))))
+    if (rec->ops[1] > UINT32_MAX)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const uint32_t ltype = (uint32_t)rec->ops[1];
+    const uint64_t base = (uint64_t)sem->mod.value_count;
+    nvmtl_air_sem_value_t ptr;
+    int rc = nv_sem_resolve_mem_operand(s, rec, base, rec->ops[0], bit_off, &ptr);
+    if (rc) return rc;
+    uint32_t inst_addrspace = 1u;
+    if (ptr.kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (!nv_sem_global_mem_type_ok(&sem->mod, ltype))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (!nv_sem_global_mem_ref_ok(&sem->mod, &ptr, ltype, 0,
+                                      sem->strtab, sem->strtab_len))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        inst_addrspace = NV_SEM_GLOBAL_MEM_ADDRSPACE;
+    } else {
+        /* FLOAT_VECTOR alone never enables buffer-pointer LOADs. */
+        if (!(sem->flags & (NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS |
+                            NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (!(nv_sem_type_is_int(&sem->mod, ltype, 32u) ||
+              ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO) &&
+               nv_sem_type_is_vec4f32(&sem->mod, ltype))))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
     uint32_t align = 0u;
-    int rc = nv_sem_decode_align_code(rec->ops[2], &align);
+    rc = nv_sem_decode_align_code(rec->ops[2], &align);
     if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->ops[3] > 1u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    const uint64_t base = (uint64_t)sem->mod.value_count;
-    nvmtl_air_sem_value_t ptr;
-    rc = nv_sem_resolve_operand(s, rec, base, rec->ops[0], bit_off, &ptr);
-    if (rc) return rc;
-    const uint32_t pt = nv_sem_value_type_id(&sem->mod, fn, &ptr);
-    if (!nv_sem_type_is_ptr_as1(&sem->mod, pt) ||
-        !nv_sem_inst_pointer_kind_ok(fn, &ptr))
-        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (ptr.kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+        const uint32_t pt = nv_sem_value_type_id(&sem->mod, fn, &ptr);
+        if (!nv_sem_type_is_ptr_as1(&sem->mod, pt) ||
+            !nv_sem_inst_pointer_kind_ok(fn, &ptr))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
     nvmtl_air_sem_inst_t inst;
     memset(&inst, 0, sizeof inst);
     inst.kind = NVMTL_AIR_SEM_INST_LOAD;
-    inst.type_id = (uint32_t)rec->ops[1];
+    inst.type_id = ltype;
     inst.operand_count = 1u;
     inst.operands[0] = ptr;
     inst.align = align;
-    inst.addrspace = 1u;
+    inst.addrspace = inst_addrspace;
     inst.flags = rec->ops[3] ? NVMTL_AIR_SEM_INST_FLAG_VOLATILE : 0u;
     inst.elem_type_id = NVMTL_AIR_SEM_NO_INDEX;
     rc = nv_sem_inst_append(s, &inst);
@@ -1064,31 +3497,55 @@ static int nv_sem_inst_load(nv_state_t *s, const nv_record_t *rec, size_t bit_of
 static int nv_sem_inst_store(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (fn->has_return)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->count != 4u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    uint32_t align = 0u;
-    int rc = nv_sem_decode_align_code(rec->ops[2], &align);
-    if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
-    if (rec->ops[3] > 1u)
-        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
-                           NV_BLOCK_FUNCTION, rec->code, bit_off);
     const uint64_t base = (uint64_t)sem->mod.value_count;
     nvmtl_air_sem_value_t ptr, val;
-    rc = nv_sem_resolve_operand(s, rec, base, rec->ops[0], bit_off, &ptr);
+    int rc = nv_sem_resolve_mem_operand(s, rec, base, rec->ops[0], bit_off, &ptr);
     if (rc) return rc;
     rc = nv_sem_resolve_operand(s, rec, base, rec->ops[1], bit_off, &val);
     if (rc) return rc;
     const uint32_t pt = nv_sem_value_type_id(&sem->mod, fn, &ptr);
     const uint32_t vt = nv_sem_value_type_id(&sem->mod, fn, &val);
-    if (!nv_sem_type_is_ptr_as1(&sem->mod, pt) ||
-        !nv_sem_inst_pointer_kind_ok(fn, &ptr) ||
-        !nv_sem_type_is_int(&sem->mod, vt, 32u))
-        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+    uint32_t inst_addrspace = 1u;
+    if (ptr.kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (!nv_sem_global_mem_type_ok(&sem->mod, vt))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        /* Item 395: addrspace(2) is read-only. Constants and any object
+         * without a proven writable permission are prohibited as STORE
+         * targets; a direct GLOBALVAR alias declaration cannot bypass this
+         * because every GLOBALVAR STORE path is rejected here. */
+        if (!nv_sem_global_mem_ref_ok(&sem->mod, &ptr, vt, 1,
+                                      sem->strtab, sem->strtab_len) ||
+            ptr.kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        inst_addrspace = NV_SEM_GLOBAL_MEM_ADDRSPACE;
+    } else {
+        /* FLOAT_VECTOR alone never enables buffer-pointer STOREs. */
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (!nv_sem_type_is_ptr_as1(&sem->mod, pt) ||
+            !nv_sem_inst_pointer_kind_ok(fn, &ptr) ||
+            !nv_sem_type_is_int(&sem->mod, vt, 32u))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
+    uint32_t align = 0u;
+    rc = nv_sem_decode_align_code(rec->ops[2], &align);
+    if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (rec->ops[3] > 1u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     nvmtl_air_sem_inst_t inst;
     memset(&inst, 0, sizeof inst);
@@ -1098,8 +3555,144 @@ static int nv_sem_inst_store(nv_state_t *s, const nv_record_t *rec, size_t bit_o
     inst.operands[0] = val;
     inst.operands[1] = ptr;
     inst.align = align;
-    inst.addrspace = 1u;
+    inst.addrspace = inst_addrspace;
     inst.flags = rec->ops[3] ? NVMTL_AIR_SEM_INST_FLAG_VOLATILE : 0u;
+    inst.elem_type_id = NVMTL_AIR_SEM_NO_INDEX;
+    rc = nv_sem_inst_append(s, &inst);
+    if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 402 (ported from Item 398): bounded EXTRACTELT subset (FUNCTION_BLOCK
+ * record 6, enabled only under FLOAT_VECTOR). The aggregate operand must be a
+ * current-function vector-typed value (argument or prior instruction; the
+ * corpus source is an admitted addrspace(2) global LOAD result). Constant
+ * vector aggregates are not admitted: executable constants are outside this
+ * minimal subset and UNDEF/POISON/CAST constants cannot prove defined element
+ * semantics. The index must be an executable static integer constant of
+ * exactly 32 or 64 bits in the static lane range 0..lanes-1. Dynamic index
+ * values and non-executable constants fail closed. The result consumes one
+ * value id with type_id set to the vector element type; existing per-function
+ * value scoping and acyclic-CFG dominance validation provide function
+ * isolation and cross-block dominance. */
+static int nv_sem_extractelt_elem_type(const nvmtl_air_sem_module_t *mod,
+                                       uint32_t vec_type_id,
+                                       uint32_t *elem_type_out)
+{
+    if (vec_type_id >= mod->type_count) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const nvmtl_air_sem_type_t *t = &mod->types[vec_type_id];
+    if (t->kind != NVMTL_AIR_SEM_TYPE_VECTOR || t->elem_count == 0u ||
+        t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    if (t->elem_type >= mod->type_count)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const nvmtl_air_sem_type_t *e = &mod->types[t->elem_type];
+    if (e->kind == NVMTL_AIR_SEM_TYPE_INTEGER) {
+        if (e->int_bits == 0u || e->int_bits > 64u)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    } else if (e->kind == NVMTL_AIR_SEM_TYPE_FLOAT) {
+        if (e->float_bits != 32u)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    } else {
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+    }
+    if (elem_type_out) *elem_type_out = t->elem_type;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Validate an executable static 32/64-bit integer index constant in
+ * 0..lanes-1. Returns INVALID_REFERENCE for wrong/non-executable/out-of-range
+ * values and UNSUPPORTED_SEMANTIC for integer widths outside 32/64 bits. */
+static int nv_sem_extractelt_index(const nvmtl_air_sem_module_t *mod,
+                                   const nvmtl_air_sem_value_t *v,
+                                   uint32_t lanes)
+{
+    if (!v || v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT) return -1;
+    if (v->index >= mod->const_count) return -1;
+    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    if (v->type_id != c->type_id) return -1;
+    if (c->type_id >= mod->type_count) return -1;
+    const nvmtl_air_sem_type_t *t = &mod->types[c->type_id];
+    if (t->kind != NVMTL_AIR_SEM_TYPE_INTEGER) return -1;
+    if (t->int_bits != 32u && t->int_bits != 64u) return 0;
+    if (!c->executable) return -1;
+    int64_t idx;
+    if (c->kind == NVMTL_AIR_SEM_CONST_NULL) {
+        if (c->bits != 0u) return -1;
+        idx = 0;
+    } else if (c->kind == NVMTL_AIR_SEM_CONST_INTEGER) {
+        idx = c->signed_value;
+    } else {
+        return -1;
+    }
+    if (idx < 0 || lanes == 0u || (uint64_t)idx >= (uint64_t)lanes) return -1;
+    return 1;
+}
+
+static int nv_sem_inst_extractelt(nv_state_t *s, const nv_record_t *rec,
+                                  size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
+    if (fn->has_return)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (rec->count != 2u || rec->payload_kind != NV_PAYLOAD_NONE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const uint64_t base = (uint64_t)sem->mod.value_count;
+    nvmtl_air_sem_value_t agg, idx;
+    int rc = nv_sem_resolve_operand(s, rec, base, rec->ops[0], bit_off, &agg);
+    if (rc) return rc;
+    rc = nv_sem_resolve_operand(s, rec, base, rec->ops[1], bit_off, &idx);
+    if (rc) return rc;
+    const uint32_t vt = nv_sem_value_type_id(&sem->mod, fn, &agg);
+    uint32_t elem_type = NVMTL_AIR_SEM_NO_INDEX;
+    rc = nv_sem_extractelt_elem_type(&sem->mod, vt, &elem_type);
+    if (rc)
+        return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (agg.kind == NVMTL_AIR_SEM_VALUE_CONSTANT) {
+        if (agg.index >= sem->mod.const_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        const nvmtl_air_sem_const_t *c = &sem->mod.constants[agg.index];
+        if (!c->executable || c->type_id != vt)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
+    if (agg.kind != NVMTL_AIR_SEM_VALUE_ARGUMENT &&
+        agg.kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (agg.kind == NVMTL_AIR_SEM_VALUE_ARGUMENT &&
+        agg.index >= fn->param_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (agg.kind == NVMTL_AIR_SEM_VALUE_INSTRUCTION &&
+        (agg.index >= fn->inst_count ||
+         fn->insts[agg.index].type_id != vt))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const nvmtl_air_sem_type_t *vty = &sem->mod.types[vt];
+    if (idx.kind != NVMTL_AIR_SEM_VALUE_CONSTANT)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const int ires = nv_sem_extractelt_index(&sem->mod, &idx, vty->elem_count);
+    if (ires < 0)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (ires == 0)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    nvmtl_air_sem_inst_t inst;
+    memset(&inst, 0, sizeof inst);
+    inst.kind = NVMTL_AIR_SEM_INST_EXTRACTELT;
+    inst.type_id = elem_type;
+    inst.operand_count = 2u;
+    inst.operands[0] = agg;
+    inst.operands[1] = idx;
     inst.elem_type_id = NVMTL_AIR_SEM_NO_INDEX;
     rc = nv_sem_inst_append(s, &inst);
     if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
@@ -1109,16 +3702,24 @@ static int nv_sem_inst_store(nv_state_t *s, const nv_record_t *rec, size_t bit_o
 static int nv_sem_inst_gep(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (fn->has_return)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->count < 4u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
+    /* Item 384 (ported canonical Item 327): the 5-operand struct GEP is only
+     * admitted under the VERTEX_VBO|FLOAT_VECTOR vertex-color subset. */
     const int struct_gep = ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO) &&
                             (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
                             rec->count == 5u);
+    /* Item 392 merge: the Item 384/327 guarded struct interpolation subset is
+     * single-block only. Item 382 multi-block CFG must not absorb it; branch
+     * pseudo-instructions are never treated as straight-line interpolation. */
+    if (struct_gep && fn->block_count != 1u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->count != 4u && !struct_gep)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
@@ -1200,15 +3801,19 @@ static int nv_sem_inst_gep(nv_state_t *s, const nv_record_t *rec, size_t bit_off
     return NVMTL_AIR_DECODE_OK;
 }
 
-/* Item 327: insertvalue into the two-field vec4f32 struct built from struct
- * undef / an earlier insertvalue and a vec4f32 LOAD result. Record 27 carries
- * three operands: aggregate relative id, inserted relative id, field literal. */
+/* Item 384 (ported canonical Item 327): insertvalue into the guarded two-field
+ * vec4f32 struct built from struct undef / an earlier insertvalue and a
+ * vec4f32 LOAD result. Record 27 carries three operands: aggregate relative
+ * id, inserted relative id, field literal 0/1. */
 static int nv_sem_inst_insertvalue(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
     if (fn->has_return)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (fn->block_count != 1u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if (rec->count != 3u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
@@ -1333,7 +3938,7 @@ static int nv_sem_validate_arg_desc(nv_state_t *s, uint32_t param_index,
 {
     nv_sem_state_t *sem = s->sem;
     const nvmtl_air_sem_module_t *mod = &sem->mod;
-    const nvmtl_air_sem_function_t *fn = &mod->functions[0];
+    const nvmtl_air_sem_function_t *fn = &mod->functions[mod->air_entry_function];
     if (desc_idx < 0 || (uint32_t)desc_idx >= mod->md_count)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     const nvmtl_air_sem_md_t *d = &mod->metadata[(uint32_t)desc_idx];
@@ -1438,6 +4043,30 @@ static int nv_sem_pointer_root_arg(const nvmtl_air_sem_module_t *mod,
     return 0;
 }
 
+/* Item 372: bounds-checked access to a metadata node operand. The first 16
+ * operands stay inline; a larger indexed node stores operands 16..count-1 in
+ * the module's shared bounded tail pool at node_operand_offset. Both the
+ * offset bound and the relative index are checked with subtraction so a
+ * corrupt/overflowing offset can never wrap or read past the pool. */
+static int nv_sem_md_operand_at(const nvmtl_air_sem_module_t *mod,
+                                const nvmtl_air_sem_md_t *m, uint32_t i,
+                                int32_t *out)
+{
+    if (!mod || !m || !out || i >= m->operand_count) return 0;
+    if (i < NVMTL_AIR_SEM_MAX_MD_OPERANDS) {
+        *out = m->operands[i];
+        return 1;
+    }
+    if (m->node_operand_offset == NVMTL_AIR_SEM_NO_INDEX ||
+        m->node_operand_offset > mod->md_node_operand_pool_count)
+        return 0;
+    const uint32_t rel = i - NVMTL_AIR_SEM_MAX_MD_OPERANDS;
+    if (rel >= mod->md_node_operand_pool_count - m->node_operand_offset)
+        return 0;
+    *out = mod->md_node_operand_pool[m->node_operand_offset + rel];
+    return 1;
+}
+
 static void nv_sem_md_mark(const nvmtl_air_sem_module_t *mod, int32_t midx,
                            uint8_t *marked, uint32_t depth)
 {
@@ -1450,8 +4079,11 @@ static void nv_sem_md_mark(const nvmtl_air_sem_module_t *mod, int32_t midx,
     const nvmtl_air_sem_md_t *m = &mod->metadata[i];
     if (m->kind == NVMTL_AIR_SEM_MD_NODE) {
         for (uint32_t j = 0; j < m->operand_count; j++) {
-            if (m->operands[j] >= 0)
-                nv_sem_md_mark(mod, m->operands[j], marked, depth + 1u);
+            int32_t v;
+            if (!nv_sem_md_operand_at(mod, m, j, &v))
+                return;
+            if (v >= 0)
+                nv_sem_md_mark(mod, v, marked, depth + 1u);
         }
     }
 }
@@ -1461,7 +4093,7 @@ static int nv_sem_validate_buffer_meta(nv_state_t *s, const nvmtl_air_sem_md_t *
 {
     nv_sem_state_t *sem = s->sem;
     const nvmtl_air_sem_module_t *mod = &sem->mod;
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = &sem->mod.functions[sem->mod.air_entry_function];
     if (sem->named_stage != NVMTL_AIR_SEM_STAGE_KERNEL)
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
     if (outputs->operand_count != 0u)
@@ -1470,11 +4102,12 @@ static int nv_sem_validate_buffer_meta(nv_state_t *s, const nvmtl_air_sem_md_t *
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     uint32_t buffers = 0u;
     for (uint32_t i = 0; i < fn->param_count; i++) {
-        if (inputs->operands[i] < 0 ||
-            (uint32_t)inputs->operands[i] >= mod->md_count)
+        int32_t opidx = -1;
+        if (!nv_sem_md_operand_at(mod, inputs, i, &opidx) ||
+            opidx < 0 || (uint32_t)opidx >= mod->md_count)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         const uint32_t ordinal = buffers;
-        int rc = nv_sem_validate_arg_desc(s, i, inputs->operands[i], ordinal,
+        int rc = nv_sem_validate_arg_desc(s, i, opidx, ordinal,
                                           &buffers, &fn->arg_info[i]);
         if (rc) return rc;
     }
@@ -1516,6 +4149,271 @@ static int nv_sem_validate_buffer_meta(nv_state_t *s, const nvmtl_air_sem_md_t *
     return NVMTL_AIR_DECODE_OK;
 }
 
+/* Item 357: read-only prior-value resolution for module-level block 11.
+ * Mirrors the Item 347 replay convention: module GLOBALVAR values carry the
+ * pointer type to their declared value type/address space when such a pointer
+ * type exists (falling back to the declared type), FUNCTION values carry the
+ * pointer-to-function type when present (address space 0, then 2, else the
+ * function type), and earlier constants report their stored type_id with
+ * is_constant = 1. Nothing is mutated. */
+static uint32_t nv_sem_find_pointer_type(const nv_sem_state_t *sem,
+                                         uint32_t pointee,
+                                         uint32_t addrspace)
+{
+    for (uint32_t i = 0u; i < sem->mod.type_count; i++) {
+        const nvmtl_air_sem_type_t *t = &sem->mod.types[i];
+        if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER &&
+            t->pointee_type == pointee && t->addrspace == addrspace)
+            return i;
+    }
+    return NVMTL_AIR_SEM_NO_INDEX;
+}
+
+static int nv_sem_const_resolve_prior(void *ctx, uint32_t value_id,
+                                      uint32_t *type_id_out,
+                                      uint32_t *is_constant_out)
+{
+    nv_sem_state_t *sem = (nv_sem_state_t *)ctx;
+    if (!sem || !type_id_out || !is_constant_out) return -1;
+    if (value_id >= sem->mod.value_count) return -1;
+    const nvmtl_air_sem_value_t *v = &sem->mod.values[value_id];
+    if (v->kind == NVMTL_AIR_SEM_VALUE_NONE) return -1;
+    uint32_t tid = v->type_id;
+    uint32_t is_const = 0u;
+    if (v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT) {
+        if (v->index >= sem->mod.const_count) return -1;
+        const nvmtl_air_sem_const_t *c = &sem->mod.constants[v->index];
+        if (c->type_id >= sem->mod.type_count) return -1;
+        tid = c->type_id;
+        is_const = 1u;
+    } else if (v->kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+        if (v->index >= sem->mod.global_count) return -1;
+        const nvmtl_air_sem_global_t *g = &sem->mod.globals[v->index];
+        if (g->type_id >= sem->mod.type_count) return -1;
+        const uint32_t pt =
+            nv_sem_find_pointer_type(sem, g->type_id, g->addrspace);
+        tid = (pt != NVMTL_AIR_SEM_NO_INDEX) ? pt : g->type_id;
+    } else if (v->kind == NVMTL_AIR_SEM_VALUE_FUNCTION) {
+        uint32_t pt = nv_sem_find_pointer_type(sem, v->type_id, 0u);
+        if (pt == NVMTL_AIR_SEM_NO_INDEX)
+            pt = nv_sem_find_pointer_type(sem, v->type_id, 2u);
+        tid = (pt != NVMTL_AIR_SEM_NO_INDEX) ? pt : v->type_id;
+    }
+    if (tid >= sem->mod.type_count) return -1;
+    *type_id_out = tid;
+    *is_constant_out = is_const;
+    return 0;
+}
+
+/* Item 362/364: read-only concrete prior constant resolver for restricted GEP
+ * index values below view.value_base. Only a decoded ZERO/INTEGER module
+ * constant is concrete; anything else fails closed. */
+static int nv_sem_const_resolve_prior_value(void *ctx, uint32_t value_id,
+                                            uint32_t *type_id_out,
+                                            uint32_t *kind_out,
+                                            uint64_t *bits_out,
+                                            int64_t *signed_value_out)
+{
+    nv_sem_state_t *sem = (nv_sem_state_t *)ctx;
+    if (!sem || !type_id_out || !kind_out || !bits_out || !signed_value_out)
+        return -1;
+    if (value_id >= sem->mod.value_count) return -1;
+    const nvmtl_air_sem_value_t *v = &sem->mod.values[value_id];
+    if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT) return -1;
+    if (v->index >= sem->mod.const_count) return -1;
+    const nvmtl_air_sem_const_t *c = &sem->mod.constants[v->index];
+    if (c->type_id >= sem->mod.type_count) return -1;
+    if (c->kind == NVMTL_AIR_SEM_CONST_NULL) {
+        *kind_out = NV_DCONST_KIND_ZERO;
+        *bits_out = 0u;
+        *signed_value_out = 0;
+    } else if (c->kind == NVMTL_AIR_SEM_CONST_INTEGER) {
+        *kind_out = NV_DCONST_KIND_INTEGER;
+        *bits_out = c->bits;
+        *signed_value_out = c->signed_value;
+    } else {
+        return -1;
+    }
+    *type_id_out = c->type_id;
+    return 0;
+}
+
+static int nv_sem_module_const_begin(nv_sem_state_t *sem)
+{
+    nv_dconst_view_t view;
+    memset(&view, 0, sizeof view);
+    view.types = sem->mod.types;
+    view.type_count = sem->mod.type_count;
+    view.value_base = sem->mod.value_count;
+    view.resolve_prior = nv_sem_const_resolve_prior;
+    view.resolve_ctx = sem;
+    view.resolve_prior_value = nv_sem_const_resolve_prior_value;
+    const int rc = nv_dconst_init(&sem->mod_const, &view);
+    if (rc != NVMTL_AIR_DECODE_OK) return rc;
+    sem->mod_const_active = 1;
+    sem->mod_const_value_base = sem->mod.value_count;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_sem_module_const_end(nv_sem_state_t *sem)
+{
+    if (!sem->mod_const_active) return NVMTL_AIR_DECODE_OK;
+    nvmtl_air_decode_error_t cerr;
+    memset(&cerr, 0, sizeof cerr);
+    const int rc = nv_dconst_finalize(&sem->mod_const, &cerr);
+    sem->mod_const_active = 0;
+    return rc;
+}
+
+/* Item 382: validate the accepted acyclic multi-block CFG subset. Block
+ * boundaries are the BR/CBR pseudo-instructions in function->insts[]; the
+ * final block ends with the single RET. All targets must be in range (checked
+ * at decode), every block must be reachable from entry block 0, the CFG must
+ * be acyclic, and every instruction/condition/RET value reference must be
+ * defined in a block dominating its use block (constants/arguments dominate
+ * all). Validation runs at FUNCTION_BLOCK exit before value_count is restored;
+ * failure never publishes a module. */
+static int nv_sem_validate_cfg(nv_state_t *s, nvmtl_air_sem_function_t *fn)
+{
+    nv_sem_state_t *sem = s->sem;
+    const uint32_t n = fn->block_count;
+    if (n < 2u || n > NVMTL_AIR_SEM_MAX_BLOCKS)
+        return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    uint32_t succ[NVMTL_AIR_SEM_MAX_BLOCKS][2];
+    uint32_t nsucc[NVMTL_AIR_SEM_MAX_BLOCKS];
+    memset(succ, 0, sizeof succ);
+    memset(nsucc, 0, sizeof nsucc);
+    uint32_t branches = 0u;
+    for (uint32_t i = 0u; i < fn->inst_count; i++) {
+        const nvmtl_air_sem_inst_t *in = &fn->insts[i];
+        const uint32_t b = sem->cfg_inst_block[i];
+        if (b >= n) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        if (in->kind != NVMTL_AIR_SEM_INST_BR &&
+            in->kind != NVMTL_AIR_SEM_INST_CBR) {
+            if (in->kind == NVMTL_AIR_SEM_INST_UNKNOWN)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            continue;
+        }
+        branches++;
+        if (in->value_id != NVMTL_AIR_SEM_NO_INDEX || b >= n - 1u ||
+            nsucc[b] != 0u)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        if (in->kind == NVMTL_AIR_SEM_INST_BR) {
+            if (in->operand_count != 1u ||
+                in->operands[0].kind != NVMTL_AIR_SEM_VALUE_NONE ||
+                in->operands[0].index >= n)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            succ[b][0] = in->operands[0].index;
+            nsucc[b] = 1u;
+        } else {
+            if (in->operand_count != 3u ||
+                in->operands[1].kind != NVMTL_AIR_SEM_VALUE_NONE ||
+                in->operands[2].kind != NVMTL_AIR_SEM_VALUE_NONE ||
+                in->operands[1].index >= n || in->operands[2].index >= n)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            succ[b][0] = in->operands[1].index;
+            succ[b][1] = in->operands[2].index;
+            nsucc[b] = 2u;
+        }
+    }
+    if (branches != n - 1u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    for (uint32_t b = 0u; b + 1u < n; b++)
+        if (nsucc[b] == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+
+    /* Unreachable blocks are outside this minimal subset. */
+    uint32_t seen = 1u;
+    for (;;) {
+        uint32_t add = 0u;
+        for (uint32_t b = 0u; b < n; b++) {
+            if (!(seen & (1u << b))) continue;
+            for (uint32_t k = 0u; k < nsucc[b]; k++)
+                add |= 1u << succ[b][k];
+        }
+        if ((seen | add) == seen) break;
+        seen |= add;
+    }
+    if (seen != ((1u << n) - 1u))
+        return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+
+    /* Acyclic (Kahn topological count). Cyclic/loop CFGs stay unsupported. */
+    uint32_t indeg[NVMTL_AIR_SEM_MAX_BLOCKS];
+    memset(indeg, 0, sizeof indeg);
+    for (uint32_t b = 0u; b < n; b++)
+        for (uint32_t k = 0u; k < nsucc[b]; k++) indeg[succ[b][k]]++;
+    uint32_t queue[NVMTL_AIR_SEM_MAX_BLOCKS];
+    uint32_t qh = 0u, qt = 0u;
+    for (uint32_t b = 0u; b < n; b++)
+        if (indeg[b] == 0u) queue[qt++] = b;
+    uint32_t visited = 0u;
+    while (qh < qt) {
+        const uint32_t b = queue[qh++];
+        visited++;
+        for (uint32_t k = 0u; k < nsucc[b]; k++) {
+            const uint32_t t = succ[b][k];
+            if (--indeg[t] == 0u) queue[qt++] = t;
+        }
+    }
+    if (visited != n) return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+
+    /* Dominator bitmasks (n <= NVMTL_AIR_SEM_MAX_BLOCKS <= 32). */
+    const uint32_t all = (1u << n) - 1u;
+    uint32_t dom[NVMTL_AIR_SEM_MAX_BLOCKS];
+    dom[0] = 1u;
+    for (uint32_t b = 1u; b < n; b++) dom[b] = all;
+    for (uint32_t iter = 0u; iter < n; iter++) {
+        int changed = 0;
+        for (uint32_t b = 1u; b < n; b++) {
+            uint32_t nd = all;
+            int has_pred = 0;
+            for (uint32_t p = 0u; p < n; p++) {
+                for (uint32_t k = 0u; k < nsucc[p]; k++) {
+                    if (succ[p][k] == b) {
+                        nd &= dom[p];
+                        has_pred = 1;
+                    }
+                }
+            }
+            if (!has_pred) return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+            nd |= 1u << b;
+            if (nd != dom[b]) {
+                dom[b] = nd;
+                changed = 1;
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (uint32_t i = 0u; i < fn->inst_count; i++) {
+        const nvmtl_air_sem_inst_t *in = &fn->insts[i];
+        const uint32_t use_b = sem->cfg_inst_block[i];
+        if (in->kind == NVMTL_AIR_SEM_INST_BR) continue;
+        for (uint32_t j = 0u; j < in->operand_count; j++) {
+            const nvmtl_air_sem_value_t *op = &in->operands[j];
+            if (op->kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION) continue;
+            if (op->index >= fn->inst_count)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            const uint32_t def_b = sem->cfg_inst_block[op->index];
+            if (def_b >= n || !(dom[use_b] & (1u << def_b)) ||
+                (def_b == use_b && op->index >= i))
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        }
+    }
+    if (!fn->return_void && fn->return_value_id != NVMTL_AIR_SEM_NO_INDEX) {
+        if (fn->return_value_id >= sem->mod.value_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const nvmtl_air_sem_value_t *rv =
+            &sem->mod.values[fn->return_value_id];
+        if (rv->kind == NVMTL_AIR_SEM_VALUE_INSTRUCTION) {
+            if (rv->index >= fn->inst_count)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            const uint32_t def_b = sem->cfg_inst_block[rv->index];
+            if (def_b >= n || !(dom[n - 1u] & (1u << def_b)))
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        }
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_block_allowed(uint32_t parent, uint32_t child)
 {
     if (child == NVMTL_AIR_DECODE_BLOCKINFO_BLOCK_ID) return 1;
@@ -1525,10 +4423,16 @@ static int nv_sem_block_allowed(uint32_t parent, uint32_t child)
     if (parent == NV_BLOCK_MODULE)
         return child == NV_BLOCK_PARAMATTR || child == NV_BLOCK_PARAMATTR_GROUP ||
                child == NV_BLOCK_TYPE || child == NV_BLOCK_CONSTANTS ||
-               child == NV_BLOCK_METADATA || child == NV_BLOCK_FUNCTION ||
-               child == NV_BLOCK_SYNC_SCOPE_NAMES;
+               child == NV_BLOCK_METADATA ||
+               child == NV_BLOCK_OPERAND_BUNDLE_TAGS ||
+               child == NV_BLOCK_METADATA_KIND ||
+               child == NV_BLOCK_FUNCTION ||
+               child == NV_BLOCK_SYNC_SCOPE_NAMES ||
+               child == NV_BLOCK_VALUE_SYMTAB;
     if (parent == NV_BLOCK_FUNCTION)
-        return child == NV_BLOCK_CONSTANTS;
+        return child == NV_BLOCK_CONSTANTS ||
+               child == NV_BLOCK_METADATA_ATTACHMENT ||
+               child == NV_BLOCK_METADATA;
     return 0;
 }
 
@@ -1536,6 +4440,21 @@ static int nv_sem_enter_block(nv_state_t *s, nv_ctx_t *child)
 {
     nv_sem_state_t *sem = s->sem;
     switch (child->block_id) {
+    case NV_BLOCK_PARAMATTR_GROUP:
+        if (sem->attr_group_block_seen || sem->metadata_kind_block_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->attr_group_block_seen = 1;
+        sem->attr_group_count = 0u;
+        sem->attr_group_records_seen = 0;
+        memset(sem->attr_group_info, 0, sizeof sem->attr_group_info);
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_PARAMATTR:
+        if (sem->attr_list_block_seen || sem->metadata_kind_block_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->attr_list_block_seen = 1;
+        sem->attr_list_count = 0u;
+        sem->attr_list_records_seen = 0;
+        return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_IDENTIFICATION:
         /* Optional top-level LLVM identification block: at most one and only
          * ahead of the module/strtab blocks it describes. */
@@ -1555,32 +4474,55 @@ static int nv_sem_enter_block(nv_state_t *s, nv_ctx_t *child)
         sem->sync_scope_seen = 1;
         sem->sync_scope_count = 0u;
         return NVMTL_AIR_DECODE_OK;
-    case NV_BLOCK_PARAMATTR_GROUP:
-        if (sem->attr_group_block_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
-        sem->attr_group_block_seen = 1;
-        sem->attr_group_count = 0u;
-        sem->attr_group_records_seen = 0;
-        return NVMTL_AIR_DECODE_OK;
-    case NV_BLOCK_PARAMATTR:
-        if (sem->attr_list_block_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
-        sem->attr_list_block_seen = 1;
-        sem->attr_list_count = 0u;
-        sem->attr_list_records_seen = 0;
+    case NV_BLOCK_VALUE_SYMTAB:
+        if (sem->vst_block_seen || sem->in_function ||
+            !sem->vstoffset_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        if (child->block_start_bit != sem->vstoffset_target_bit)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        sem->vst_block_seen = 1;
+        sem->vst_record_seen = 0;
+        sem->vst_record_count = 0u;
         return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_MODULE:
         if (sem->module_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
         sem->module_seen = 1;
         return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_FUNCTION: {
-        if (sem->mod.func_count != 1u || sem->function_body_seen)
+        /* Item 354: bind FUNCTION_BLOCK bodies to definitions in definition
+         * order. Declarations never consume a body; a body when no unbound
+         * definition remains is a duplicate/mismatched body. */
+        if (!sem->function_body_seen && sem->mod.func_count == 0u &&
+            sem->mod.declaration_count != 0u)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        if (sem->in_function || sem->body_count >= sem->mod.func_count)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const uint32_t fi = sem->body_count;
+        if (fi >= NVMTL_AIR_SEM_MAX_FUNCTION_DEFS ||
+            sem->func_defs[fi].body_seen)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        sem->func_defs[fi].body_seen = 1;
+        sem->body_count++;
         sem->function_body_seen = 1;
+        sem->current_func = fi;
         sem->in_function = 1;
+        sem->mod.functions[fi].value_base = sem->mod.value_count;
+        sem->md_attachment_block_seen = 0;
+        sem->md_attachment_records_seen = 0;
+        sem->func_md_block_seen = 0;
+        sem->cfg_block_count = 0u;
+        sem->cfg_block_index = 0u;
+        sem->cfg_terminators = 0u;
+        memset(sem->cfg_inst_block, 0, sizeof sem->cfg_inst_block);
         sem->module_value_count = sem->mod.value_count;
-        const nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+        sem->func_const_count = 0u;
+        const nvmtl_air_sem_function_t *fn = &sem->mod.functions[fi];
+        if (!nv_sem_value_room(sem, (uint64_t)fn->param_count)) {
+            sem->in_function = 0;
+            sem->current_func = 0u;
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        }
         for (uint32_t i = 0; i < fn->param_count; i++) {
-            if (sem->mod.value_count >= NVMTL_AIR_SEM_MAX_VALUES)
-                return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
             nvmtl_air_sem_value_t v;
             memset(&v, 0, sizeof v);
             v.kind = NVMTL_AIR_SEM_VALUE_ARGUMENT;
@@ -1592,13 +4534,81 @@ static int nv_sem_enter_block(nv_state_t *s, nv_ctx_t *child)
     }
     case NV_BLOCK_CONSTANTS:
         sem->current_const_type = NVMTL_AIR_SEM_NO_INDEX;
+        if (!sem->in_function) {
+            /* Item 357: module-level block 11 uses the Item 347 decoder.
+             * Item 360: canonical ordering places module CONSTANTS ahead of
+             * the METADATA_KIND table; a later constants block is reordered. */
+            if (sem->mod_const_active || sem->metadata_kind_block_seen)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            sem->module_const_block_seen = 1;
+            return nv_sem_module_const_begin(sem);
+        }
+        sem->mod_const_active = 0;
         return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_METADATA:
-        if (sem->in_function || sem->pending_named)
+        if (sem->pending_named)
             return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        if (sem->in_function) {
+            /* Item 448: function-local METADATA_BLOCK from real Apple AIR.
+             * One block per function body, before the attachment block; its
+             * strict strings-first/sequential layout is enforced by
+             * nv_sem_metadata_record(). */
+            if (sem->func_md_block_seen || sem->md_attachment_block_seen)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            sem->func_md_block_seen = 1;
+        } else {
+            if (sem->operand_bundle_tags_block_seen)
+                return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            sem->metadata_block_seen = 1;
+        }
+        sem->md_block_string_seen = 0;
+        sem->md_block_nonstring_seen = 0;
+        /* Item 365: record 38/39 index state is strictly per metadata block. */
+        sem->md_meta_entry_seen = 0;
+        sem->md_index_offset_seen = 0;
+        sem->md_index_table_seen = 0;
+        sem->md_index_active = 0;
+        sem->md_index_span_bits = 0u;
+        sem->md_index_entry_count = 0u;
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_OPERAND_BUNDLE_TAGS:
+        /* Item 376 (ported from Item 373): one canonical module-level operand
+         * bundle tag table, positioned after module records/TYPE/CONSTANTS/
+         * METADATA_KIND and the first METADATA block, and before
+         * SYNC_SCOPE_NAMES/FUNCTION/VALUE_SYMTAB. This is a declaration-only
+         * bounded subset; tag use is refused. */
+        if (sem->in_function || !sem->module_seen ||
+            !sem->type_numentry_seen || !sem->module_const_block_seen ||
+            !sem->metadata_block_seen ||
+            sem->operand_bundle_tags_block_seen || sem->sync_scope_seen ||
+            sem->function_body_seen || sem->vst_block_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->operand_bundle_tags_block_seen = 1;
+        sem->mod.operand_bundle_tag_count = 0u;
+        memset(sem->mod.operand_bundle_tags, 0,
+               sizeof sem->mod.operand_bundle_tags);
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_METADATA_ATTACHMENT:
+        if (!sem->in_function || sem->md_attachment_block_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->md_attachment_block_seen = 1;
+        sem->md_attachment_records_seen = 0;
+        return NVMTL_AIR_DECODE_OK;
+    case NV_BLOCK_METADATA_KIND:
+        /* Item 360: one canonical module-level metadata kind table, positioned
+         * after module records/TYPE/CONSTANTS and before METADATA/FUNCTION. */
+        if (sem->in_function || !sem->module_seen ||
+            !sem->type_numentry_seen || !sem->module_const_block_seen ||
+            sem->metadata_kind_block_seen || sem->metadata_block_seen ||
+            sem->function_body_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->metadata_kind_block_seen = 1;
+        sem->metadata_kind_count = 0u;
+        memset(sem->metadata_kind_id_seen, 0,
+               sizeof sem->metadata_kind_id_seen);
         return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_TYPE:
-        if (sem->mod.type_count != 0u)
+        if (sem->mod.type_count != 0u || sem->metadata_kind_block_seen)
             return NVMTL_AIR_DECODE_ERR_MALFORMED;
         return NVMTL_AIR_DECODE_OK;
     case NV_BLOCK_STRTAB:
@@ -1613,8 +4623,19 @@ static int nv_sem_exit_block(nv_state_t *s, nv_ctx_t *child)
 {
     nv_sem_state_t *sem = s->sem;
     if (child->block_id == NV_BLOCK_FUNCTION) {
-        nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
-        if (fn->block_count != 1u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        const uint32_t fi = sem->current_func;
+        if (fi >= sem->mod.func_count || fi >= NVMTL_AIR_SEM_MAX_FUNCTION_DEFS)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nvmtl_air_sem_function_t *fn = &sem->mod.functions[fi];
+        if (fn->block_count == 0u ||
+            sem->cfg_block_count != fn->block_count)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        /* Preserve the pinned legacy empty multi-block fixture rejection
+         * (DECLAREBLOCKS > 1 with no terminator records at all). */
+        if (fn->block_count > 1u && sem->cfg_terminators == 0u)
+            return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
+        if (sem->cfg_terminators != fn->block_count)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
         if (!fn->has_return) return NVMTL_AIR_DECODE_ERR_MALFORMED;
         const uint32_t rt = fn->ret_type;
         if (rt >= sem->mod.type_count) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
@@ -1624,18 +4645,41 @@ static int nv_sem_exit_block(nv_state_t *s, nv_ctx_t *child)
             if (fn->return_void || fn->return_type_id != rt)
                 return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         }
+        if (fn->block_count > 1u) {
+            const int cfg_rc = nv_sem_validate_cfg(s, fn);
+            if (cfg_rc != NVMTL_AIR_DECODE_OK) return cfg_rc;
+        }
         sem->mod.value_count = sem->module_value_count;
+        sem->cfg_block_count = 0u;
+        sem->cfg_block_index = 0u;
+        sem->cfg_terminators = 0u;
+        memset(sem->cfg_inst_block, 0, sizeof sem->cfg_inst_block);
         sem->in_function = 0;
+        sem->current_func = 0u;
     } else if (child->block_id == NV_BLOCK_METADATA) {
         if (sem->pending_named) return NVMTL_AIR_DECODE_ERR_MALFORMED;
-    } else if (child->block_id == NV_BLOCK_SYMTAB) {
-        if (!sem->symtab_blob_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
-    } else if (child->block_id == NV_BLOCK_SYNC_SCOPE_NAMES) {
-        if (sem->sync_scope_count == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
-    } else if (child->block_id == NV_BLOCK_PARAMATTR_GROUP) {
-        if (!sem->attr_group_records_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
-    } else if (child->block_id == NV_BLOCK_PARAMATTR) {
-        if (!sem->attr_list_records_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        /* Item 448: a function-local metadata block must start with the
+         * measured METADATA_STRINGS record and contain at least that record. */
+        if (sem->in_function && !sem->md_block_string_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        /* Item 365: an index offset record without its closing index table is
+         * a missing pair and fails closed at the metadata block boundary. */
+        if (sem->md_index_active ||
+            (sem->md_index_offset_seen && !sem->md_index_table_seen))
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        sem->md_index_active = 0;
+        sem->md_index_offset_seen = 0;
+        sem->md_index_table_seen = 0;
+        sem->md_index_entry_count = 0u;
+        sem->md_meta_entry_seen = 0;
+        sem->md_block_string_seen = 0;
+    } else if (child->block_id == NV_BLOCK_METADATA_ATTACHMENT) {
+        if (!sem->md_attachment_records_seen)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_OPERAND_BUNDLE_TAGS) {
+        /* Item 376: the measured table always declares exactly 8 tags. */
+        if (sem->mod.operand_bundle_tag_count != NVMTL_AIR_SEM_MAX_OB_TAGS)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
     } else if (child->block_id == NV_BLOCK_TYPE) {
         if (sem->pending_struct_name)
             return NVMTL_AIR_DECODE_ERR_MALFORMED;
@@ -1650,21 +4694,56 @@ static int nv_sem_exit_block(nv_state_t *s, nv_ctx_t *child)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         for (uint32_t i = 0; i < sem->mod.type_count; i++) {
             const nvmtl_air_sem_type_t *t = &sem->mod.types[i];
-            if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER &&
-                t->pointee_type != NVMTL_AIR_SEM_NO_INDEX &&
-                t->pointee_type >= sem->mod.type_count)
+            if (t->kind != NVMTL_AIR_SEM_TYPE_POINTER ||
+                t->pointee_type == NVMTL_AIR_SEM_NO_INDEX)
+                continue;
+            if (t->pointee_type >= sem->mod.type_count)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            /* Forward legacy pointers still must obey the real pointee
+             * restriction once the target type is resolved. */
+            const uint32_t pk = sem->mod.types[t->pointee_type].kind;
+            if (pk == NVMTL_AIR_SEM_TYPE_LABEL ||
+                pk == NVMTL_AIR_SEM_TYPE_METADATA)
                 return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         }
+    } else if (child->block_id == NV_BLOCK_SYMTAB) {
+        if (!sem->symtab_blob_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_SYNC_SCOPE_NAMES) {
+        if (sem->sync_scope_count == 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_METADATA_KIND) {
+        if (sem->metadata_kind_count == 0u)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_PARAMATTR_GROUP) {
+        if (!sem->attr_group_records_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_PARAMATTR) {
+        if (!sem->attr_list_records_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_VALUE_SYMTAB) {
+        if (!sem->vst_record_seen) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+    } else if (child->block_id == NV_BLOCK_CONSTANTS && !sem->in_function) {
+        const int crc = nv_sem_module_const_end(sem);
+        if (crc != NVMTL_AIR_DECODE_OK) return crc;
     }
     return NVMTL_AIR_DECODE_OK;
 }
 
-static int nv_sem_add_const(nv_state_t *s, uint32_t kind, uint32_t type_id,
-                            uint32_t bit_width, uint64_t bits, int64_t signed_value)
+static int nv_sem_add_const_full(nv_state_t *s, uint32_t kind, uint32_t type_id,
+                                 uint32_t bit_width, uint64_t bits,
+                                 int64_t signed_value, uint32_t executable,
+                                 uint32_t record_code)
 {
     nv_sem_state_t *sem = s->sem;
+    /* Item 381: the function-local block-11 budget is counted per function
+     * and resets at each function entry (measured fixed-corpus peak after
+     * lifting the legacy shared cap: 15 local constants in one function; the
+     * 16-slot bound is retained as the minimal bound covering it and the
+     * legacy per-function allowance). Module block 11 keeps its independent
+     * Item 347 path; the unified 256-constant table and shared 624-value room
+     * stay module-wide, so memory remains bounded with no array growth. Item
+     * 379 UNDEF/POISON constants consume the same slot and function-local
+     * value id lifecycle as every other accepted function constant. */
     if (sem->mod.const_count >= NVMTL_AIR_SEM_MAX_CONSTANTS ||
-        sem->mod.value_count >= NVMTL_AIR_SEM_MAX_VALUES)
+        sem->func_const_count >= NVMTL_AIR_SEM_MAX_FUNC_CONSTANTS ||
+        !nv_sem_value_room(sem, 1u))
         return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
     const uint32_t ci = sem->mod.const_count++;
     nvmtl_air_sem_const_t *c = &sem->mod.constants[ci];
@@ -1675,20 +4754,292 @@ static int nv_sem_add_const(nv_state_t *s, uint32_t kind, uint32_t type_id,
     c->value_id = sem->mod.value_count;
     c->bits = bits;
     c->signed_value = signed_value;
+    c->executable = executable;
+    c->record_code = record_code;
     nvmtl_air_sem_value_t v;
     memset(&v, 0, sizeof v);
     v.kind = NVMTL_AIR_SEM_VALUE_CONSTANT;
     v.type_id = type_id;
     v.index = ci;
     sem->mod.values[sem->mod.value_count++] = v;
+    if (sem->in_function) sem->func_const_count++;
     return NVMTL_AIR_DECODE_OK;
 }
 
-static int nv_sem_module_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
+static int nv_sem_add_const(nv_state_t *s, uint32_t kind, uint32_t type_id,
+                            uint32_t bit_width, uint64_t bits, int64_t signed_value)
+{
+    /* legacy function-level subset constants are concrete */
+    return nv_sem_add_const_full(s, kind, type_id, bit_width, bits,
+                                 signed_value, 1u, 0u);
+}
+
+/* Item 351: MODULE_CODE_GLOBALVAR (block 8 record 7). Only the two measured
+ * AIR record layouts are supported: the 8-field abbreviated form and the
+ * 18-field full form. Field mapping measured over the fixed 187-entry corpus:
+ *   [0] STRTAB name offset, [1] name length (> 0),
+ *   [2] declared value type id, [3] (addrspace << 2) | 2 | is_constant,
+ *   [4] initializer value id + 1 (0 = no initializer),
+ *   [5] linkage (0 external / 2 appending / 3 internal),
+ *   [6] alignment code (0 = none, else log2+1), [7] 1-based section id,
+ *   full form only: [8] visibility 0, [9] thread_local 0, [10] unnamed_addr
+ *   0/1, [11] dso_local 0/1, [12..14] reserved 0, [15] writer flag 1,
+ *   [16] writer table-end offset bounded by STRTAB size, [17] partition 0.
+ * Declarations consume module value ids in order and are stored by that id;
+ * forward initializer references stay pending until finalize validates them
+ * against the resolved module constant table with exact type equality. */
+static int nv_sem_globalvar_record(nv_state_t *s, const nv_record_t *rec,
+                                   size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->payload_kind != NV_PAYLOAD_NONE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (rec->count != 8u && rec->count != 18u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (sem->mod.func_count != 0u || sem->mod.declaration_count != 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (sem->mod.global_count >= NVMTL_AIR_SEM_MAX_GLOBALS ||
+        !nv_sem_value_room(sem, 1u))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const uint64_t *o = rec->ops;
+    if (o[0] > UINT32_MAX || o[1] > UINT32_MAX || o[1] == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (o[2] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const uint32_t tid = (uint32_t)o[2];
+    if (tid >= sem->mod.type_count ||
+        !nv_sem_type_kind_is_value(sem->mod.types[tid].kind))
+        return nv_sem_fail(s,
+                           tid >= sem->mod.type_count
+                               ? NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE
+                               : NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (o[3] > UINT32_MAX || (o[3] & 3u) < 2u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const uint32_t addrspace = (uint32_t)(o[3] >> 2);
+    if (addrspace > NVMTL_AIR_SEM_MAX_GLOBAL_ADDRSPACE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const uint32_t is_constant = (uint32_t)(o[3] & 1u);
+    const int has_init = o[4] != 0u;
+    uint32_t init_vid = NVMTL_AIR_SEM_NO_INDEX;
+    if (has_init) {
+        if (o[4] - 1u > UINT32_MAX)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        init_vid = (uint32_t)(o[4] - 1u);
+    }
+    if (o[5] != NVMTL_AIR_SEM_LINK_EXTERNAL &&
+        o[5] != NVMTL_AIR_SEM_LINK_APPENDING &&
+        o[5] != NVMTL_AIR_SEM_LINK_INTERNAL)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    uint32_t alignment = 0u;
+    {
+        const int rc = nv_sem_decode_align_code(o[6], &alignment);
+        if (rc)
+            return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+    }
+    if (o[7] > UINT32_MAX || (uint32_t)o[7] > sem->mod.section_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    uint32_t unnamed_addr = 0u, dso_local = 0u, table_end = 0u;
+    if (rec->count == 18u) {
+        if (o[8] != 0u || o[9] != 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (o[10] > 1u || o[11] > 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (o[12] != 0u || o[13] != 0u || o[14] != 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (o[15] != 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (o[16] > UINT32_MAX)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (o[17] != 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        unnamed_addr = (uint32_t)o[10];
+        dso_local = (uint32_t)o[11];
+        table_end = (uint32_t)o[16];
+    }
+    const uint32_t gi = sem->mod.global_count;
+    nvmtl_air_sem_global_t g;
+    memset(&g, 0, sizeof g);
+    g.value_id = sem->mod.value_count;
+    g.name_offset = (uint32_t)o[0];
+    g.name_size = (uint32_t)o[1];
+    g.type_id = tid;
+    g.addrspace = addrspace;
+    g.is_constant = is_constant;
+    g.linkage = (uint32_t)o[5];
+    g.alignment = alignment;
+    g.section_id = (uint32_t)o[7];
+    g.has_initializer = (uint32_t)has_init;
+    g.initializer_value_id = init_vid;
+    g.initializer_const_index = NVMTL_AIR_SEM_NO_INDEX;
+    g.unnamed_addr = unnamed_addr;
+    g.dso_local = dso_local;
+    g.name_table_end = table_end;
+    sem->mod.globals[gi] = g;
+    sem->mod.global_count++;
+    nvmtl_air_sem_value_t v;
+    memset(&v, 0, sizeof v);
+    v.kind = NVMTL_AIR_SEM_VALUE_GLOBALVAR;
+    v.type_id = tid;
+    v.index = gi;
+    sem->mod.values[sem->mod.value_count++] = v;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 355: MODULE_CODE_VSTOFFSET (block 8 record 13). Measured layout is
+ * one non-blob operand carrying a 32-bit-word offset from the start of the
+ * raw bitcode stream (the "BC" magic word) to the VALUE_SYMTAB_BLOCK (14)
+ * header. All 187 sampled modules place exactly one such record as the last
+ * module record and point it, word-exactly, at the module-level block 14
+ * header. The target header is probed with the existing bounded bit reader
+ * at the referenced word offset and must decode as ENTER_SUBBLOCK -> block 14
+ * inside the current module block; traversal later enforces the same block
+ * start bit on actual entry. */
+static int nv_sem_vstoffset_record(nv_state_t *s, nv_ctx_t *ctx,
+                                   const nv_record_t *rec, size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->payload_kind != NV_PAYLOAD_NONE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (rec->count != 1u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (sem->vstoffset_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const uint64_t word = rec->ops[0];
+    if (word > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const size_t base_bytes = (s->info && s->info->stream_offset >= 4u)
+                                  ? s->info->stream_offset - 4u
+                                  : 0u;
+    const size_t total_bits = s->air_size * 8u;
+    if (base_bytes > SIZE_MAX / 8u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const size_t base_bits = base_bytes * 8u;
+    if ((uint64_t)word > (uint64_t)(SIZE_MAX - base_bits) / 32u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const size_t target_bit = base_bits + (size_t)word * 32u;
+    if (target_bit < base_bits ||
+        target_bit >= total_bits ||
+        target_bit >= ctx->block_end_bit)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+
+    nv_reader_t tr = { s->air, s->air_size, target_bit };
+    uint64_t id64 = 0;
+    int rc = nv_rd_bits(&tr, ctx->abbrev_width, &id64);
+    if (rc)
+        return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+    if (id64 != NV_ABBREV_ENTER_SUBBLOCK)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    uint64_t bid = 0;
+    rc = nv_rd_vbr(&tr, 8u, &bid);
+    if (rc)
+        return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+    if (bid != NV_BLOCK_VALUE_SYMTAB)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    uint64_t width = 0;
+    rc = nv_rd_vbr(&tr, 4u, &width);
+    if (rc)
+        return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+    if (width < 2u || width > 15u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    rc = nv_rd_align32(&tr);
+    if (rc)
+        return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+    uint64_t words = 0;
+    rc = nv_rd_bits(&tr, 32u, &words);
+    if (rc)
+        return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+    if (words == 0u || words > (uint64_t)(SIZE_MAX / 32u))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const size_t body_bits = (size_t)words * 32u;
+    if (tr.bit > total_bits || body_bits > total_bits - tr.bit)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_BLOCK_LENGTH,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    const size_t end_bit = tr.bit + body_bits;
+    if (end_bit > ctx->block_end_bit)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (target_bit <= bit_off)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (sem->mod.func_count == 0u && sem->mod.declaration_count == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+
+    sem->vstoffset_seen = 1;
+    sem->vstoffset_word = (uint32_t)word;
+    sem->vstoffset_target_bit = target_bit;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Module-level VALUE_SYMTAB_BLOCK (id 14) accepted only as the validated
+ * VSTOFFSET target. Its records stay a bounded structural subset: the single
+ * measured module-level code 3 [value id, function-block word offset] form
+ * with two 32-bit operands and no payload; every accepted entry is counted
+ * without changing canonical text or module value numbering. */
+static int nv_sem_value_symtab_record(nv_state_t *s, const nv_record_t *rec,
+                                      size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (!sem->vst_block_seen || sem->in_function)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_VALUE_SYMTAB, rec->code, bit_off);
+    if (rec->code != NV_VST_CODE_FUNCTION_ENTRY)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_VALUE_SYMTAB, rec->code, bit_off);
+    if (rec->payload_kind != NV_PAYLOAD_NONE || rec->count != 2u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_VALUE_SYMTAB, rec->code, bit_off);
+    if (rec->ops[0] > UINT32_MAX || rec->ops[1] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_VALUE_SYMTAB, rec->code, bit_off);
+    sem->vst_record_seen = 1;
+    sem->vst_record_count++;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static int nv_sem_module_record(nv_state_t *s, nv_ctx_t *ctx,
+                                const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
     if (!sem->module_seen)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    /* Item 360: canonical module order places all module records ahead of the
+     * METADATA_KIND table; a later module record is a reordered block. */
+    if (sem->metadata_kind_block_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_MODULE, rec->code, bit_off);
+    if (sem->vstoffset_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_MODULE, rec->code, bit_off);
     switch (rec->code) {
     case NV_MODULE_CODE_VERSION:
@@ -1720,24 +5071,112 @@ static int nv_sem_module_record(nv_state_t *s, const nv_record_t *rec, size_t bi
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_MODULE, rec->code, bit_off);
         {
-            int rc = nv_sem_chars_to_buf(rec, 0u, sem->mod.datalayout,
-                                         sizeof sem->mod.datalayout);
-            if (rc) return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+            size_t dlen = 0u;
+            if (rec->has_text) {
+                if (rec->text_len >= sizeof sem->mod.datalayout)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                       NV_BLOCK_MODULE, rec->code, bit_off);
+                for (uint32_t i = 0; i < rec->text_len; i++) {
+                    const unsigned char c = (unsigned char)rec->text[i];
+                    if (c < 0x20u || c > 0x7eu)
+                        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                           NV_BLOCK_MODULE, rec->code, bit_off);
+                }
+                memcpy(sem->mod.datalayout, rec->text, rec->text_len);
+                sem->mod.datalayout[rec->text_len] = 0;
+                dlen = rec->text_len;
+            } else {
+                int rc = nv_sem_chars_to_buf(rec, 0u, sem->mod.datalayout,
+                                             sizeof sem->mod.datalayout);
+                if (rc)
+                    return nv_sem_fail(s, rc, NV_BLOCK_MODULE, rec->code, bit_off);
+                dlen = strlen(sem->mod.datalayout);
+            }
+            const int drc = nv_sem_validate_datalayout_text(sem->mod.datalayout,
+                                                            dlen);
+            if (drc)
+                return nv_sem_fail(s, drc, NV_BLOCK_MODULE, rec->code, bit_off);
         }
         sem->mod.has_datalayout = 1;
         return NVMTL_AIR_DECODE_OK;
-    case NV_MODULE_CODE_FUNCTION: {
-        if (sem->mod.func_count >= NVMTL_AIR_SEM_MAX_FUNCTIONS)
+    case NV_MODULE_CODE_SECTIONNAME: {
+        if (rec->payload_kind == NV_PAYLOAD_BLOB)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (sem->mod.func_count != 0u || sem->mod.declaration_count != 0u ||
+            sem->mod.global_count != 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (rec->count == 0u ||
+            rec->count > NVMTL_AIR_SEM_MAX_SECTION_NAME)
+            return nv_sem_fail(s,
+                               rec->count == 0u
+                                   ? NVMTL_AIR_DECODE_ERR_MALFORMED
+                                   : NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (sem->mod.section_count >= NVMTL_AIR_SEM_MAX_SECTIONS ||
+            rec->count >
+                (uint64_t)(NVMTL_AIR_SEM_MAX_SECTION_BYTES -
+                           sem->section_bytes_total))
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
                                NV_BLOCK_MODULE, rec->code, bit_off);
+        char name[NVMTL_AIR_SEM_MAX_SECTION_NAME + 1u];
+        for (uint32_t i = 0u; i < rec->count; i++) {
+            const uint64_t c = rec->ops[i];
+            if (c < 0x20u || c > 0x7eu)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_MODULE, rec->code, bit_off);
+            name[i] = (char)c;
+        }
+        name[rec->count] = 0;
+        for (uint32_t i = 0u; i < sem->mod.section_count; i++) {
+            if (strcmp(sem->mod.sections[i], name) == 0)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_MODULE, rec->code, bit_off);
+        }
+        memcpy(sem->mod.sections[sem->mod.section_count], name,
+               rec->count + 1u);
+        sem->mod.section_count++;
+        sem->section_bytes_total += rec->count;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NV_MODULE_CODE_SOURCE_FILENAME: {
+        if (sem->mod.has_source_filename ||
+            sem->mod.func_count != 0u || sem->mod.declaration_count != 0u ||
+            sem->mod.global_count != 0u ||
+            rec->payload_kind == NV_PAYLOAD_BLOB)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (rec->count == 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (rec->count > NVMTL_AIR_SEM_MAX_SOURCE_FILENAME)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        for (uint32_t i = 0u; i < rec->count; i++) {
+            const uint64_t c = rec->ops[i];
+            if (c < 0x20u || c > 0x7eu)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_MODULE, rec->code, bit_off);
+            sem->mod.source_filename[i] = (char)c;
+        }
+        sem->mod.source_filename[rec->count] = 0;
+        sem->mod.has_source_filename = 1;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NV_MODULE_CODE_VSTOFFSET:
+        return nv_sem_vstoffset_record(s, ctx, rec, bit_off);
+    case NV_MODULE_CODE_GLOBALVAR:
+        return nv_sem_globalvar_record(s, rec, bit_off);
+    case NV_MODULE_CODE_FUNCTION: {
         if (rec->count < 10u || rec->payload_kind == NV_PAYLOAD_BLOB)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_MODULE, rec->code, bit_off);
-        if (rec->ops[0] > UINT32_MAX || rec->ops[1] > UINT32_MAX ||
-            rec->ops[1] == 0u)
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+        if (rec->count > 21u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_MODULE, rec->code, bit_off);
-        if (rec->ops[2] > UINT32_MAX)
+        if (rec->ops[0] > UINT32_MAX || rec->ops[1] > UINT32_MAX ||
+            rec->ops[1] == 0u || rec->ops[2] > UINT32_MAX)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_MODULE, rec->code, bit_off);
         const uint32_t ty = (uint32_t)rec->ops[2];
@@ -1748,46 +5187,141 @@ static int nv_sem_module_record(nv_state_t *s, const nv_record_t *rec, size_t bi
         if (sem->mod.types[ty].param_count > NVMTL_AIR_SEM_MAX_PARAMS)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
                                NV_BLOCK_MODULE, rec->code, bit_off);
-        if (rec->ops[3] != 0u || rec->ops[4] != 0u)
+        const uint64_t cc = rec->ops[3];
+        if (cc != 0u && cc != 8u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_MODULE, rec->code, bit_off);
-        if (rec->ops[5] != NVMTL_AIR_SEM_LINK_EXTERNAL &&
-            rec->ops[5] != NVMTL_AIR_SEM_LINK_INTERNAL)
+        const uint64_t isproto = rec->ops[4];
+        if (isproto > 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        const uint64_t linkage = rec->ops[5];
+        if (linkage != NVMTL_AIR_SEM_LINK_EXTERNAL &&
+            linkage != NVMTL_AIR_SEM_LINK_INTERNAL)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_MODULE, rec->code, bit_off);
         if (rec->ops[6] > UINT32_MAX)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_MODULE, rec->code, bit_off);
-        sem->func_attr_id = (uint32_t)rec->ops[6];
-        sem->func_attr_id_seen = 1;
-        for (uint32_t i = 7u; i < rec->count; i++) {
-            if (rec->ops[i] != 0u)
-                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                                   NV_BLOCK_MODULE, rec->code, bit_off);
-        }
-        if (sem->mod.value_count >= NVMTL_AIR_SEM_MAX_VALUES)
+        const uint32_t attr_id = (uint32_t)rec->ops[6];
+        const uint64_t align_enc = rec->ops[7];
+        /* LLVM parseAlignmentValue: exponent <= MaxAlignmentExponent + 1. */
+        if (align_enc > 33u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        const uint64_t alignment = align_enc == 0u ? 0u
+                                   : ((uint64_t)1u << (align_enc - 1u));
+        if (rec->ops[8] > UINT32_MAX ||
+            (uint32_t)rec->ops[8] > sem->mod.section_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        const uint32_t section_id = (uint32_t)rec->ops[8];
+        const uint64_t visibility = rec->ops[9];
+        if (visibility > 2u ||
+            (linkage == NVMTL_AIR_SEM_LINK_INTERNAL && visibility != 0u))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (NV_FUNC_FIELD(rec, 10u) != 0u) /* GC table is not decoded. */
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        const uint64_t unnamed_addr = NV_FUNC_FIELD(rec, 11u);
+        if (unnamed_addr > 2u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (NV_FUNC_FIELD(rec, 12u) != 0u || /* prologue data */
+            NV_FUNC_FIELD(rec, 13u) != 0u || /* DLL storage class */
+            NV_FUNC_FIELD(rec, 14u) != 0u || /* comdat */
+            NV_FUNC_FIELD(rec, 15u) != 0u || /* prefix data */
+            NV_FUNC_FIELD(rec, 16u) != 0u)   /* personality fn */
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        const uint64_t dso_local = NV_FUNC_FIELD(rec, 17u);
+        if (dso_local > 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (NV_FUNC_FIELD(rec, 18u) != 0u) /* function address space */
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        const uint64_t part_off = NV_FUNC_FIELD(rec, 19u);
+        const uint64_t part_size = NV_FUNC_FIELD(rec, 20u);
+        if (part_off > UINT32_MAX)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (part_size != 0u) /* non-empty partition name is unsupported */
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        if (isproto == 0u &&
+            sem->mod.func_count >= NVMTL_AIR_SEM_MAX_FUNCTION_DEFS)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
                                NV_BLOCK_MODULE, rec->code, bit_off);
-        const uint32_t fi = sem->mod.func_count++;
+        if (!nv_sem_value_room(sem, 1u))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        nvmtl_air_sem_value_t v;
+        memset(&v, 0, sizeof v);
+        v.kind = NVMTL_AIR_SEM_VALUE_FUNCTION;
+        v.type_id = ty;
+        if (isproto == 1u) {
+            if (sem->func_decl_count >= NVMTL_AIR_SEM_MAX_FUNCTION_DECLS)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                   NV_BLOCK_MODULE, rec->code, bit_off);
+            nv_func_decl_t *decl = &sem->func_decls[sem->func_decl_count++];
+            decl->name_offset = (uint32_t)rec->ops[0];
+            decl->name_size = (uint32_t)rec->ops[1];
+            decl->attr_id = attr_id;
+            decl->partition_offset = (uint32_t)part_off;
+            decl->value_id = sem->mod.value_count;
+            decl->type_id = ty;
+            decl->calling_conv = (uint32_t)cc;
+            decl->linkage = (uint32_t)linkage;
+            decl->bit_off = bit_off;
+            v.index = NVMTL_AIR_SEM_NO_INDEX;
+            sem->mod.values[sem->mod.value_count++] = v;
+            sem->mod.declaration_count++;
+            return NVMTL_AIR_DECODE_OK;
+        }
+        const uint32_t fi = sem->mod.func_count;
+        if (fi >= NVMTL_AIR_SEM_MAX_FUNCTION_DEFS)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_MODULE, rec->code, bit_off);
+        /* A definition symbol may not be redefined with the same STRTAB name
+         * range (same offset/length means identical name bytes). */
+        for (uint32_t d = 0; d < sem->mod.func_count; d++) {
+            if (sem->func_defs[d].name_offset == (uint32_t)rec->ops[0] &&
+                sem->func_defs[d].name_size == (uint32_t)rec->ops[1])
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                   NV_BLOCK_MODULE, rec->code, bit_off);
+        }
         nvmtl_air_sem_function_t *fn = &sem->mod.functions[fi];
         memset(fn, 0, sizeof *fn);
         fn->value_id = sem->mod.value_count;
         fn->type_id = ty;
-        fn->linkage = (uint32_t)rec->ops[5];
+        fn->linkage = (uint32_t)linkage;
+        fn->section_id = section_id;
+        fn->calling_conv = (uint32_t)cc;
+        fn->visibility = (uint32_t)visibility;
+        fn->unnamed_addr = (uint32_t)unnamed_addr;
+        fn->dso_local = (uint32_t)dso_local;
+        fn->alignment = alignment;
+        fn->partition_offset = (uint32_t)part_off;
         fn->ret_type = sem->mod.types[ty].ret_type;
         fn->param_count = sem->mod.types[ty].param_count;
         for (uint32_t i = 0; i < fn->param_count; i++)
             fn->param_types[i] = sem->mod.types[ty].param_types[i];
         fn->return_value_id = NVMTL_AIR_SEM_NO_INDEX;
         fn->return_const_index = NVMTL_AIR_SEM_NO_INDEX;
-        nvmtl_air_sem_value_t v;
-        memset(&v, 0, sizeof v);
-        v.kind = NVMTL_AIR_SEM_VALUE_FUNCTION;
-        v.type_id = ty;
+        nv_func_def_t *df = &sem->func_defs[fi];
+        memset(df, 0, sizeof *df);
+        df->value_id = fn->value_id;
+        df->name_offset = (uint32_t)rec->ops[0];
+        df->name_size = (uint32_t)rec->ops[1];
+        df->attr_id = attr_id;
+        df->section_id = section_id;
+        df->partition_offset = (uint32_t)part_off;
+        df->bit_off = bit_off;
         v.index = fi;
         sem->mod.values[sem->mod.value_count++] = v;
-        sem->func_name_offset = (uint32_t)rec->ops[0];
-        sem->func_name_size = (uint32_t)rec->ops[1];
+        sem->mod.func_count++;
         return NVMTL_AIR_DECODE_OK;
     }
     default:
@@ -1882,32 +5416,37 @@ static int nv_sem_type_record(nv_state_t *s, const nv_record_t *rec, size_t bit_
         if (rec->count != 0u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_TYPE, rec->code, bit_off);
-        nv_sem_defer_type(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                          rec->code, bit_off);
+        /* HALF is LLVM f16: 16-bit floating-point value type. Declarations
+         * are strict; operations using it stay fail-closed in constants and
+         * function bodies. */
         t.kind = NVMTL_AIR_SEM_TYPE_HALF;
+        t.float_bits = 16u;
         break;
     case NV_TYPE_CODE_LABEL:
         if (rec->count != 0u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_TYPE, rec->code, bit_off);
-        nv_sem_defer_type(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                          rec->code, bit_off);
+        /* LABEL is LLVM's zero-operand non-value basic-block type. The
+         * standalone declaration is accepted strictly; every value/aggregate/
+         * parameter/return/pointee/storage/arithmetic reference stays
+         * rejected by the existing value-kind and reference guards. */
         t.kind = NVMTL_AIR_SEM_TYPE_LABEL;
         break;
     case NV_TYPE_CODE_METADATA:
         if (rec->count != 0u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_TYPE, rec->code, bit_off);
-        nv_sem_defer_type(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                          rec->code, bit_off);
+        /* Metadata declaration is strict; its legal reference context is a
+         * function-type parameter (intrinsic declaration). By-value, pointer,
+         * aggregate and return references stay rejected. */
         t.kind = NVMTL_AIR_SEM_TYPE_METADATA;
         break;
     case NV_TYPE_CODE_OPAQUE:
         if (rec->count != 1u || rec->ops[0] != 0u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_TYPE, rec->code, bit_off);
-        nv_sem_defer_type(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                          rec->code, bit_off);
+        /* Incomplete type: named by a preceding STRUCT_NAME when present;
+         * only valid behind a pointer, never by value. */
         t.kind = NVMTL_AIR_SEM_TYPE_OPAQUE;
         if (sem->pending_struct_name) {
             t.is_named = 1u;
@@ -1988,9 +5527,11 @@ static int nv_sem_type_record(nv_state_t *s, const nv_record_t *rec, size_t bit_
                                NV_BLOCK_TYPE, rec->code, bit_off);
         const uint32_t ety = (uint32_t)rec->ops[1];
         const nvmtl_air_sem_type_t *et = &sem->mod.types[ety];
-        int vec_defer = 0;
         if (et->kind == NVMTL_AIR_SEM_TYPE_HALF) {
-            vec_defer = 1;
+            /* HALF lanes must carry the exact f16 width (16 bits). */
+            if (et->float_bits != 16u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_TYPE, rec->code, bit_off);
         } else if (et->kind != NVMTL_AIR_SEM_TYPE_FLOAT &&
                    et->kind != NVMTL_AIR_SEM_TYPE_INTEGER) {
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
@@ -2003,7 +5544,7 @@ static int nv_sem_type_record(nv_state_t *s, const nv_record_t *rec, size_t bit_
             !nv_sem_text_int_width_ok(et->int_bits))
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_TYPE, rec->code, bit_off);
-        if (vec_defer || !(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
             nv_sem_defer_type(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                               rec->code, bit_off);
         t.kind = NVMTL_AIR_SEM_TYPE_VECTOR;
@@ -2086,6 +5627,12 @@ static int nv_sem_type_record(nv_state_t *s, const nv_record_t *rec, size_t bit_
             if (pk == NVMTL_AIR_SEM_TYPE_VOID || pk == NVMTL_AIR_SEM_TYPE_FUNCTION)
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                    NV_BLOCK_TYPE, rec->code, bit_off);
+            /* METADATA has exactly one legal type-table reference context:
+             * an intrinsic function-type parameter declaration. */
+            if (pk == NVMTL_AIR_SEM_TYPE_METADATA) {
+                t.param_types[i] = pty;
+                continue;
+            }
             if (!nv_sem_type_kind_is_value(pk))
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                    NV_BLOCK_TYPE, rec->code, bit_off);
@@ -2104,9 +5651,152 @@ static int nv_sem_type_record(nv_state_t *s, const nv_record_t *rec, size_t bit_
     return NVMTL_AIR_DECODE_OK;
 }
 
+/* Item 357: module-level CONSTANTS_BLOCK (block 11) record path delegated to
+ * the independent Item 347 decoder-private constants decoder. The record is validated
+ * and only then committed to the shared module constant/value tables; any
+ * failure leaves no partial constant or value entry. UNDEF/POISON/CE_CAST and
+ * aggregates depending on them keep executable = 0 (never zero/executable). */
+static int nv_sem_module_const_record(nv_state_t *s, const nv_record_t *rec,
+                                      size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (!sem->mod_const_active)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    nv_dconst_record_t cr;
+    memset(&cr, 0, sizeof cr);
+    cr.code = rec->code;
+    cr.operands = rec->ops;
+    cr.operand_count = rec->count;
+    cr.payload_kind = (uint32_t)rec->payload_kind;
+    cr.bit_offset = bit_off;
+    nvmtl_air_decode_error_t cerr;
+    memset(&cerr, 0, sizeof cerr);
+    const uint32_t prev_count = sem->mod_const.const_count;
+    const int rc = nv_dconst_record(&sem->mod_const, &cr, &cerr);
+    if (rc != NVMTL_AIR_DECODE_OK)
+        return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    if (sem->mod_const.const_count == prev_count)
+        return NVMTL_AIR_DECODE_OK; /* SETTYPE adds no value id */
+    const nv_dconst_value_t *mv =
+        &sem->mod_const.values[sem->mod_const.const_count - 1u];
+    if (sem->mod.const_count >= NVMTL_AIR_SEM_MAX_CONSTANTS ||
+        !nv_sem_value_room(sem, 1u))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    if (sem->mod_const_value_base > sem->mod.value_count ||
+        (uint64_t)sem->mod_const_value_base +
+                (uint64_t)sem->mod.const_count != (uint64_t)mv->value_id ||
+        mv->value_id != sem->mod.value_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    if (mv->type_id >= sem->mod.type_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    const nvmtl_air_sem_type_t *mty = &sem->mod.types[mv->type_id];
+    uint32_t kind = 0u;
+    switch (mv->kind) {
+    case NV_DCONST_KIND_INTEGER:
+        kind = NVMTL_AIR_SEM_CONST_INTEGER;
+        break;
+    case NV_DCONST_KIND_FLOAT:
+        kind = NVMTL_AIR_SEM_CONST_FLOAT;
+        break;
+    case NV_DCONST_KIND_ZERO:
+        kind = NVMTL_AIR_SEM_CONST_NULL;
+        break;
+    case NV_DCONST_KIND_AGGREGATE:
+        kind = (mty->kind == NVMTL_AIR_SEM_TYPE_VECTOR)
+                   ? NVMTL_AIR_SEM_CONST_VECTOR
+                   : NVMTL_AIR_SEM_CONST_AGGREGATE;
+        break;
+    case NV_DCONST_KIND_DATA:
+        kind = (mty->kind == NVMTL_AIR_SEM_TYPE_VECTOR)
+                   ? NVMTL_AIR_SEM_CONST_VECTOR
+                   : NVMTL_AIR_SEM_CONST_DATA;
+        break;
+    case NV_DCONST_KIND_UNDEF:
+        kind = NVMTL_AIR_SEM_CONST_UNDEF;
+        break;
+    case NV_DCONST_KIND_POISON:
+        kind = NVMTL_AIR_SEM_CONST_POISON;
+        break;
+    case NV_DCONST_KIND_CAST:
+        kind = NVMTL_AIR_SEM_CONST_CAST;
+        break;
+    case NV_DCONST_KIND_GEP:
+        kind = NVMTL_AIR_SEM_CONST_GEP;
+        break;
+    default:
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    }
+    if (mv->elem_count > NVMTL_AIR_SEM_MAX_CONST_ELEMENTS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    nvmtl_air_sem_const_t c;
+    memset(&c, 0, sizeof c);
+    c.kind = kind;
+    c.type_id = mv->type_id;
+    c.bit_width = mv->bit_width;
+    c.value_id = mv->value_id;
+    c.bits = mv->bits;
+    c.signed_value = mv->signed_value;
+    c.elem_type = mv->elem_type_id;
+    c.elem_count = mv->elem_count;
+    for (uint32_t i = 0u; i < mv->elem_count; i++)
+        c.elem_bits[i] = mv->elements[i];
+    /* Existing vector callers/text expect raw element *bits*; Item 347
+     * AGGREGATE operands are validated absolute prior value ids. */
+    if (kind == NVMTL_AIR_SEM_CONST_VECTOR &&
+        mv->kind == NV_DCONST_KIND_AGGREGATE) {
+        for (uint32_t i = 0u; i < mv->elem_count; i++) {
+            const uint64_t vid64 = mv->elements[i];
+            if (vid64 > UINT32_MAX ||
+                (uint32_t)vid64 >= sem->mod.value_count)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            const nvmtl_air_sem_value_t *pv =
+                &sem->mod.values[(uint32_t)vid64];
+            if (pv->kind != NVMTL_AIR_SEM_VALUE_CONSTANT ||
+                pv->index >= sem->mod.const_count)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            const nvmtl_air_sem_const_t *ec =
+                &sem->mod.constants[pv->index];
+            c.elem_bits[i] = ec->executable ? ec->bits : 0u;
+        }
+    }
+    c.executable = mv->executable ? 1u : 0u;
+    c.record_code = mv->record_code;
+    c.cast_opcode = mv->cast_opcode;
+    c.source_type_id = mv->source_type_id;
+    c.source_value_id = mv->source_value_id;
+    c.gep_source_type_id = mv->gep_source_type_id;
+    c.gep_base_type_id = mv->gep_base_type_id;
+    c.gep_base_value_id = mv->gep_base_value_id;
+    c.gep_pointee_type_id = mv->gep_pointee_type_id;
+    c.gep_offset_align = mv->gep_offset_align;
+    c.gep_index_count = mv->gep_index_count;
+    c.gep_offset = mv->gep_offset;
+    /* Commit constant and shared value numbering only after full validation. */
+    sem->mod.constants[sem->mod.const_count] = c;
+    nvmtl_air_sem_value_t val;
+    memset(&val, 0, sizeof val);
+    val.kind = NVMTL_AIR_SEM_VALUE_CONSTANT;
+    val.type_id = c.type_id;
+    val.index = sem->mod.const_count;
+    sem->mod.values[sem->mod.value_count] = val;
+    sem->mod.const_count++;
+    sem->mod.value_count++;
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
+    if (!sem->in_function)
+        return nv_sem_module_const_record(s, rec, bit_off);
     if (rec->payload_kind == NV_PAYLOAD_BLOB)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_CONSTANTS, rec->code, bit_off);
@@ -2125,14 +5815,79 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
             if (k != NVMTL_AIR_SEM_TYPE_INTEGER && k != NVMTL_AIR_SEM_TYPE_POINTER &&
                 !((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
                   (k == NVMTL_AIR_SEM_TYPE_FLOAT || k == NVMTL_AIR_SEM_TYPE_VECTOR)) &&
-                !((sem->flags & (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
-                                 NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)) &&
+                !((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
+                  (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO) &&
                   k == NVMTL_AIR_SEM_TYPE_STRUCT))
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                    NV_BLOCK_CONSTANTS, rec->code, bit_off);
             sem->current_const_type = tid;
         }
         return NVMTL_AIR_DECODE_OK;
+    case NV_CST_CODE_UNDEF:
+    case NV_CST_CODE_POISON: {
+        /* Item 379 (ported from Item 375): function-local block 11 strict
+         * non-executable constants. The wire record has exactly zero operands
+         * and no payload; the active SETTYPE must be an existing
+         * legacy-legible value type (i32/i64, pointer, or FLOAT/VECTOR under
+         * FLOAT_VECTOR). The value consumes the next function-local value id
+         * and is never executable or a zeroinitializer. */
+        if (rec->count != 0u || rec->payload_kind != NV_PAYLOAD_NONE)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
+        if (sem->current_const_type == NVMTL_AIR_SEM_NO_INDEX ||
+            sem->current_const_type >= sem->mod.type_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
+        const nvmtl_air_sem_type_t *t = &sem->mod.types[sem->current_const_type];
+        if (t->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+            /* Item 384 (ported canonical Item 327): only a guarded two-field
+             * vec4f32 struct UNDEF under VERTEX_VBO|FLOAT_VECTOR. Asserting
+             * FILTER-only/other flag combinations stay unsupported semantics. */
+            if (rec->code != NV_CST_CODE_UNDEF)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) ||
+                !(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO))
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            if (!sem->in_function ||
+                nv_sem_current_fn(sem)->block_count != 1u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            if (!nv_sem_type_is_struct2vec4f32(&sem->mod, sem->current_const_type))
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            const uint32_t swidth =
+                nv_sem_type_bit_width(&sem->mod, sem->current_const_type);
+            if (swidth != 256u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            rc = nv_sem_add_const_full(s, NVMTL_AIR_SEM_CONST_UNDEF,
+                                       sem->current_const_type, swidth, 0u, 0,
+                                       0u, rec->code);
+            if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            return NVMTL_AIR_DECODE_OK;
+        }
+        if (t->kind != NVMTL_AIR_SEM_TYPE_INTEGER &&
+            t->kind != NVMTL_AIR_SEM_TYPE_POINTER &&
+            !((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
+              (t->kind == NVMTL_AIR_SEM_TYPE_FLOAT ||
+               t->kind == NVMTL_AIR_SEM_TYPE_VECTOR)))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
+        const uint32_t width =
+            nv_sem_type_bit_width(&sem->mod, sem->current_const_type);
+        if (t->kind == NVMTL_AIR_SEM_TYPE_VECTOR && width == 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
+        rc = nv_sem_add_const_full(
+            s,
+            rec->code == NV_CST_CODE_UNDEF ? NVMTL_AIR_SEM_CONST_UNDEF
+                                           : NVMTL_AIR_SEM_CONST_POISON,
+            sem->current_const_type, width, 0u, 0, 0u, rec->code);
+        if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
+        return NVMTL_AIR_DECODE_OK;
+    }
     case NV_CST_CODE_INTEGER: {
         if (rec->count != 1u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
@@ -2184,36 +5939,28 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
             if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
             return NVMTL_AIR_DECODE_OK;
         }
+        /* Item 387: scalar float CST_CODE_NULL (record 2) is LLVM's
+         * zeroinitializer for the supported f32 FLOAT type: exact +0.0 with
+         * bits 0x00000000. Only FLOAT_VECTOR enables f32 types at all; f16
+         * HALF and un-flagged or non-32-bit float types stay rejected. -0.0
+         * is a distinct CST_CODE_FLOAT 0x80000000 payload and is never
+         * rewritten here; UNDEF/POISON remain separate non-executable kinds. */
+        if (t->kind == NVMTL_AIR_SEM_TYPE_FLOAT) {
+            if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) ||
+                t->float_bits != 32u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            rc = nv_sem_add_const(s, NVMTL_AIR_SEM_CONST_NULL,
+                                  sem->current_const_type, 32u, 0u, 0);
+            if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            return NVMTL_AIR_DECODE_OK;
+        }
         if (t->kind != NVMTL_AIR_SEM_TYPE_INTEGER &&
             t->kind != NVMTL_AIR_SEM_TYPE_POINTER)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_CONSTANTS, rec->code, bit_off);
         const uint32_t width = (t->kind == NVMTL_AIR_SEM_TYPE_INTEGER) ? t->int_bits : 0u;
         rc = nv_sem_add_const(s, NVMTL_AIR_SEM_CONST_NULL,
-                              sem->current_const_type, width, 0u, 0);
-        if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
-        return NVMTL_AIR_DECODE_OK;
-    }
-    case NV_CST_CODE_UNDEF: {
-        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) ||
-            !(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO))
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
-        if (rec->count != 0u)
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
-                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
-        if (sem->current_const_type == NVMTL_AIR_SEM_NO_INDEX ||
-            sem->current_const_type >= sem->mod.type_count)
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
-        if (!nv_sem_type_is_struct2vec4f32(&sem->mod, sem->current_const_type))
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
-        const uint32_t width = nv_sem_type_bit_width(&sem->mod, sem->current_const_type);
-        if (width != 256u)
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                               NV_BLOCK_CONSTANTS, rec->code, bit_off);
-        rc = nv_sem_add_const(s, NVMTL_AIR_SEM_CONST_UNDEF,
                               sem->current_const_type, width, 0u, 0);
         if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
         return NVMTL_AIR_DECODE_OK;
@@ -2263,6 +6010,7 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
         const nvmtl_air_sem_type_t *et = &sem->mod.types[t->elem_type];
         uint64_t elem_bits[NVMTL_AIR_SEM_MAX_VEC_LANES];
         memset(elem_bits, 0, sizeof elem_bits);
+        int lane_non_exec = 0;
         for (uint32_t i = 0; i < t->elem_count; i++) {
             /* LLVM bitcode CONSTANTS_BLOCK aggregate operands are absolute
              * module/function value IDs (unlike version-1 instruction operands
@@ -2281,18 +6029,35 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
             if (ec->type_id != t->elem_type)
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                    NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            const int non_exec =
+                (ec->kind == NVMTL_AIR_SEM_CONST_UNDEF ||
+                 ec->kind == NVMTL_AIR_SEM_CONST_POISON);
             if (et->kind == NVMTL_AIR_SEM_TYPE_FLOAT) {
-                if (ec->kind != NVMTL_AIR_SEM_CONST_FLOAT || ec->bit_width != 32u)
+                /* Item 387: an executable exact-type scalar f32 CST_CODE_NULL
+                 * constant is +0.0 (bits 0) and may be an aggregate lane just
+                 * like a CST_CODE_FLOAT 0x00000000 lane. UNDEF/POISON lanes
+                 * stay non-executable via non_exec (the aggregate itself is
+                 * marked executable = 0 below); -0.0 keeps its 0x80000000. */
+                const int null_lane = (ec->kind == NVMTL_AIR_SEM_CONST_NULL);
+                if (!non_exec &&
+                    ((!null_lane &&
+                      (ec->kind != NVMTL_AIR_SEM_CONST_FLOAT ||
+                       ec->bit_width != 32u)) ||
+                     (null_lane &&
+                      (!ec->executable || ec->bit_width != 32u ||
+                       ec->bits != 0u))))
                     return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                        NV_BLOCK_CONSTANTS, rec->code, bit_off);
-                elem_bits[i] = ec->bits & 0xFFFFFFFFull;
+                elem_bits[i] = non_exec ? 0u : (ec->bits & 0xFFFFFFFFull);
             } else {
-                if (ec->kind != NVMTL_AIR_SEM_CONST_INTEGER &&
+                if (!non_exec &&
+                    ec->kind != NVMTL_AIR_SEM_CONST_INTEGER &&
                     ec->kind != NVMTL_AIR_SEM_CONST_NULL)
                     return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                        NV_BLOCK_CONSTANTS, rec->code, bit_off);
-                elem_bits[i] = ec->bits;
+                elem_bits[i] = non_exec ? 0u : ec->bits;
             }
+            if (non_exec) lane_non_exec = 1;
         }
         const uint32_t width = nv_sem_type_bit_width(&sem->mod, sem->current_const_type);
         if (width == 0u)
@@ -2305,6 +6070,10 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
         out->elem_type = t->elem_type;
         out->elem_count = t->elem_count;
         memcpy(out->elem_bits, elem_bits, sizeof elem_bits);
+        /* An aggregate over any UNDEF/POISON lane is strictly non-executable,
+         * preserving the non-zero/non-executable contract; executable lanes
+         * keep their exact bit patterns. */
+        if (lane_non_exec) out->executable = 0u;
         return NVMTL_AIR_DECODE_OK;
     }
     case NV_CST_CODE_DATA: {
@@ -2375,15 +6144,329 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
     }
 }
 
+/* Item 382: minimal acyclic basic-block BR terminator. Unconditional record
+ * is [target]; conditional record is [true_target, false_target, cond_rel]
+ * with the condition encoded like every function operand relative to the
+ * current shared value count and required to have exact i1 type. Targets are
+ * 0-based block indices in this function only; branch pseudo-instructions
+ * delimit blocks in fn->insts[] and consume no value id. */
+static int nv_sem_inst_br(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
+    if (fn->has_return)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (fn->block_count == 0u ||
+        fn->block_count > NVMTL_AIR_SEM_MAX_BLOCKS ||
+        sem->cfg_block_count != fn->block_count ||
+        sem->cfg_block_index >= fn->block_count ||
+        sem->cfg_terminators >= fn->block_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (rec->payload_kind != NV_PAYLOAD_NONE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    nvmtl_air_sem_inst_t inst;
+    memset(&inst, 0, sizeof inst);
+    inst.value_id = NVMTL_AIR_SEM_NO_INDEX;
+    inst.type_id = NVMTL_AIR_SEM_NO_INDEX;
+    inst.elem_type_id = NVMTL_AIR_SEM_NO_INDEX;
+    if (rec->count == 1u) {
+        if (rec->ops[0] > UINT32_MAX ||
+            (uint32_t)rec->ops[0] >= fn->block_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        inst.kind = NVMTL_AIR_SEM_INST_BR;
+        inst.operand_count = 1u;
+        inst.operands[0].kind = NVMTL_AIR_SEM_VALUE_NONE;
+        inst.operands[0].index = (uint32_t)rec->ops[0];
+    } else if (rec->count == 3u) {
+        if (rec->ops[0] > UINT32_MAX ||
+            (uint32_t)rec->ops[0] >= fn->block_count ||
+            rec->ops[1] > UINT32_MAX ||
+            (uint32_t)rec->ops[1] >= fn->block_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        const uint64_t base = (uint64_t)sem->mod.value_count;
+        nvmtl_air_sem_value_t cond;
+        int rc = nv_sem_resolve_operand(s, rec, base, rec->ops[2], bit_off,
+                                        &cond);
+        if (rc) return rc;
+        const uint32_t ct = nv_sem_value_type_id(&sem->mod, fn, &cond);
+        if (!nv_sem_type_is_int(&sem->mod, ct, 1u))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (cond.kind == NVMTL_AIR_SEM_VALUE_CONSTANT &&
+            (cond.index >= sem->mod.const_count ||
+             !sem->mod.constants[cond.index].executable))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        inst.kind = NVMTL_AIR_SEM_INST_CBR;
+        inst.type_id = ct;
+        inst.operand_count = 3u;
+        inst.operands[0] = cond;
+        inst.operands[1].kind = NVMTL_AIR_SEM_VALUE_NONE;
+        inst.operands[1].index = (uint32_t)rec->ops[0];
+        inst.operands[2].kind = NVMTL_AIR_SEM_VALUE_NONE;
+        inst.operands[2].index = (uint32_t)rec->ops[1];
+    } else {
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
+    int rc = nv_sem_inst_append_raw(s, &inst);
+    if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
+    sem->cfg_block_index++;
+    sem->cfg_terminators++;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+
+/* Item 412: classify a structurally validated PARAMATTR_GROUP record for the
+ * direct-call side-effect proof. Only ENUM attributes in the measured benign
+ * set (AIR enum encoding verified independently) are recognized; every other
+ * token/attribute marks the group unknown (rejected only when a call
+ * references it, preserving all existing non-call attribute behavior). */
+static void nv_sem_classify_attr_group(nv_sem_state_t *sem, uint32_t gid,
+                                       const nv_record_t *rec)
+{
+    if (gid >= NVMTL_AIR_SEM_MAX_ATTR_GROUPS + 1u) return;
+    nv_attr_group_info_t *gi = &sem->attr_group_info[gid];
+    memset(gi, 0, sizeof *gi);
+    gi->defined = 1u;
+    if (rec->ops[1] != NVMTL_AIR_SEM_NO_INDEX) gi->non_function_index = 1u;
+    uint32_t i = 2u;
+    while (i < rec->count) {
+        const uint64_t tag = rec->ops[i];
+        if (tag == NV_ATTR_TAG_ENUM) {
+            if (i + 1u >= rec->count) { gi->unknown = 1u; return; }
+            const uint64_t v = rec->ops[i + 1u];
+            switch (v) {
+            case NV_ATTR_ENUM_NOUNWIND:     gi->nounwind = 1u; break;
+            case NV_ATTR_ENUM_READNONE:     gi->readnone = 1u; break;
+            case NV_ATTR_ENUM_WILLRETURN:   gi->willreturn = 1u; break;
+            case NV_ATTR_ENUM_NOFREE:       gi->nofree = 1u; break;
+            case NV_ATTR_ENUM_NOSYNC:       gi->nosync = 1u; break;
+            case NV_ATTR_ENUM_MUSTPROGRESS: gi->mustprogress = 1u; break;
+            default:                        gi->unknown = 1u; break;
+            }
+            i += 2u;
+        } else {
+            /* String/string-value or other attribute tags cannot prove
+             * absence of side effects in this subset. */
+            gi->unknown = 1u;
+            return;
+        }
+    }
+}
+
+typedef struct {
+    int readnone;
+    int nounwind;
+    int willreturn;
+} nv_call_attr_summary_t;
+
+/* Item 412: evaluate one attribute list referenced by a call or by the callee
+ * declaration. Every group must be a function-index attribute group using
+ * only the known benign set; unknown attributes/side effects, parameter/return
+ * attribute groups and missing references fail closed. */
+static int nv_sem_call_attr_list_eval(nv_state_t *s, uint32_t list_id,
+                                      nv_call_attr_summary_t *out,
+                                      size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    memset(out, 0, sizeof *out);
+    if (list_id == 0u) return NVMTL_AIR_DECODE_OK;
+    if (list_id > sem->attr_list_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, NV_FUNC_CODE_INST_CALL, bit_off);
+    const nv_attr_list_entry_t *ent = &sem->attr_lists[list_id - 1u];
+    for (uint32_t i = 0u; i < ent->group_count; i++) {
+        const uint32_t gid = ent->groups[i];
+        if (gid == 0u || gid > NVMTL_AIR_SEM_MAX_ATTR_GROUPS ||
+            !sem->attr_group_defined[gid] ||
+            !sem->attr_group_info[gid].defined)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, NV_FUNC_CODE_INST_CALL,
+                               bit_off);
+        const nv_attr_group_info_t *gi = &sem->attr_group_info[gid];
+        if (gi->non_function_index || gi->unknown)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, NV_FUNC_CODE_INST_CALL,
+                               bit_off);
+        if (gi->readnone) out->readnone = 1;
+        if (gi->nounwind) out->nounwind = 1;
+        if (gi->willreturn) out->willreturn = 1;
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
+static uint32_t nv_sem_find_decl_by_value(const nv_sem_state_t *sem,
+                                          uint32_t value_id)
+{
+    for (uint32_t d = 0u; d < sem->func_decl_count; d++)
+        if (sem->func_decls[d].value_id == value_id) return d;
+    return NVMTL_AIR_SEM_NO_INDEX;
+}
+
+/* Item 412: bounded FLOAT_VECTOR direct CALL subset. Wire record 34 verified
+ * from the measured module 158 target and independent clang 21 fixtures:
+ * [paramattrs, cc_info, fnty, fnid_rel, arg_rel...]. The callee must be a
+ * direct relative reference to a validated module FUNCTION declaration
+ * (isproto=1, external linkage, C calling convention). fnty/declaration type
+ * and every argument type must match exactly; cc_info must be the known 0x8000
+ * base with optional tail bit and C convention; call-site and declaration
+ * attribute lists must prove readnone/nounwind/willreturn with no unknown
+ * attributes; unknown/indirect/out-of-range callees, definition callees,
+ * wrong signatures, fastcc/musttail flags and unknown side effects fail
+ * closed. Non-void calls consume one function-local value id; void calls
+ * consume none. */
+static int nv_sem_inst_call(nv_state_t *s, const nv_record_t *rec,
+                            size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    nvmtl_air_sem_function_t *fn = nv_sem_current_fn(sem);
+    /* Preserve the baseline non-FLOAT_VECTOR CALL rejection (record 34 was
+     * unconditionally UNSUPPORTED_SEMANTIC before Item 412) before shape
+     * validation; the direct-call subset is FLOAT_VECTOR-only. */
+    if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    /* Keep the baseline CALL rejection status for malformed/unknown call
+     * record shapes (Item 316/318/386/388/391 pinned record 34 contract). */
+    if (rec->payload_kind != NV_PAYLOAD_NONE || rec->count < 4u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (fn->has_return)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const uint64_t raw_attrs = rec->ops[0];
+    const uint64_t raw_cc = rec->ops[1];
+    const uint64_t raw_fnty = rec->ops[2];
+    if (raw_attrs > UINT32_MAX || raw_cc > UINT32_MAX || raw_fnty > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    /* Only the measured 0x8000 base with optional tail bit and C calling
+     * convention (cc bits 1..13 zero) is accepted; fastcc/musttail/unknown
+     * flag bits fail closed. */
+    if (raw_cc != NV_CALL_CCINFO_BASE &&
+        raw_cc != (NV_CALL_CCINFO_BASE | NV_CALL_CCINFO_TAIL))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const int tail = (raw_cc & NV_CALL_CCINFO_TAIL) != 0u;
+    const uint64_t base = (uint64_t)sem->mod.value_count;
+    const uint64_t callee_rel = rec->ops[3];
+    if (callee_rel == 0u || callee_rel > base)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const uint64_t callee_abs64 = base - callee_rel;
+    if (callee_abs64 >= (uint64_t)sem->mod.value_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const uint32_t callee_abs = (uint32_t)callee_abs64;
+    const nvmtl_air_sem_value_t *callee = &sem->mod.values[callee_abs];
+    if (callee->kind != NVMTL_AIR_SEM_VALUE_FUNCTION)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const uint32_t di = nv_sem_find_decl_by_value(sem, callee_abs);
+    if (di == NVMTL_AIR_SEM_NO_INDEX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const nv_func_decl_t *decl = &sem->func_decls[di];
+    if (decl->calling_conv != 0u || decl->linkage != NVMTL_AIR_SEM_LINK_EXTERNAL)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (decl->type_id >= sem->mod.type_count ||
+        (uint32_t)raw_fnty != decl->type_id ||
+        callee->type_id != decl->type_id)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const nvmtl_air_sem_type_t *ft = &sem->mod.types[decl->type_id];
+    if (ft->kind != NVMTL_AIR_SEM_TYPE_FUNCTION)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (ft->param_count > NVMTL_AIR_SEM_MAX_INST_OPERANDS - 1u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    if (rec->count - 4u != ft->param_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    nv_call_attr_summary_t cs;
+    int rc = nv_sem_call_attr_list_eval(s, (uint32_t)raw_attrs, &cs, bit_off);
+    if (rc) return rc;
+    nv_call_attr_summary_t ds;
+    rc = nv_sem_call_attr_list_eval(s, decl->attr_id, &ds, bit_off);
+    if (rc) return rc;
+    /* Unknown side effects are rejected: the callee declaration must prove
+     * readnone (no memory read/write), nounwind and willreturn, and every
+     * call-site/declaration attribute must be in the benign allowlist above. */
+    if (!ds.readnone || !ds.nounwind || !ds.willreturn)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    nvmtl_air_sem_value_t args[NVMTL_AIR_SEM_MAX_INST_OPERANDS - 1u];
+    for (uint32_t i = 0u; i < ft->param_count; i++) {
+        rc = nv_sem_resolve_operand(s, rec, base, rec->ops[4u + i], bit_off,
+                                    &args[i]);
+        if (rc) return rc;
+        const uint32_t at = nv_sem_value_type_id(&sem->mod, fn, &args[i]);
+        if (at != ft->param_types[i] ||
+            !nv_sem_operand_defined(&sem->mod, &args[i]))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
+    if (ft->ret_type >= sem->mod.type_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    const nvmtl_air_sem_type_t *rt = &sem->mod.types[ft->ret_type];
+    const int ret_void = (rt->kind == NVMTL_AIR_SEM_TYPE_VOID);
+    if (!ret_void) {
+        uint32_t w = 0u;
+        const int scalar_int = nv_sem_type_int_bits(&sem->mod, ft->ret_type, &w);
+        const int scalar_f32 = (rt->kind == NVMTL_AIR_SEM_TYPE_FLOAT &&
+                                rt->float_bits == 32u);
+        if (!scalar_int && !scalar_f32 &&
+            rt->kind != NVMTL_AIR_SEM_TYPE_VECTOR)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+    }
+    nvmtl_air_sem_inst_t inst;
+    memset(&inst, 0, sizeof inst);
+    inst.kind = NVMTL_AIR_SEM_INST_CALL;
+    inst.type_id = ft->ret_type;
+    inst.operand_count = 1u + ft->param_count;
+    inst.operands[0].kind = NVMTL_AIR_SEM_VALUE_FUNCTION;
+    inst.operands[0].type_id = decl->type_id;
+    inst.operands[0].index = callee_abs;
+    for (uint32_t i = 0u; i < ft->param_count; i++)
+        inst.operands[1u + i] = args[i];
+    inst.flags = tail ? NVMTL_AIR_SEM_INST_FLAG_TAIL : 0u;
+    inst.elem_type_id = NVMTL_AIR_SEM_NO_INDEX;
+    if (ret_void) {
+        inst.value_id = NVMTL_AIR_SEM_NO_INDEX;
+        rc = nv_sem_inst_append_raw(s, &inst);
+    } else {
+        rc = nv_sem_inst_append(s, &inst);
+    }
+    if (rc) return nv_sem_fail(s, rc, NV_BLOCK_FUNCTION, rec->code, bit_off);
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
-    if (!sem->in_function || sem->mod.func_count != 1u)
+    if (!sem->in_function || sem->current_func >= sem->mod.func_count ||
+        sem->current_func >= NVMTL_AIR_SEM_MAX_FUNCTION_DEFS)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    nvmtl_air_sem_function_t *fn = &sem->mod.functions[0];
+    nvmtl_air_sem_function_t *fn = &sem->mod.functions[sem->current_func];
     if (rec->payload_kind == NV_PAYLOAD_BLOB)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_FUNCTION, rec->code, bit_off);
+    /* Item 376 (ported from Item 373): operand bundle use records are actual
+     * use of the block 21 declaration table and are not implemented; reject
+     * rather than skip. */
+    if (rec->code == NV_FUNC_CODE_OPERAND_BUNDLE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
     if ((sem->flags & (NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS |
                        NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)) && fn->has_return)
@@ -2394,14 +6477,24 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
         if (rec->count != 1u || fn->block_count != 0u || rec->ops[0] == 0u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_FUNCTION, rec->code, bit_off);
-        if (rec->ops[0] != 1u)
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+        if (rec->ops[0] > NVMTL_AIR_SEM_MAX_BLOCKS)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
                                NV_BLOCK_FUNCTION, rec->code, bit_off);
-        fn->block_count = 1u;
+        fn->block_count = (uint32_t)rec->ops[0];
+        sem->cfg_block_count = fn->block_count;
+        sem->cfg_block_index = 0u;
+        sem->cfg_terminators = 0u;
+        memset(sem->cfg_inst_block, 0, sizeof sem->cfg_inst_block);
         return NVMTL_AIR_DECODE_OK;
     case NV_FUNC_CODE_INST_BINOP:
     case NV_FUNC_CODE_INST_STORE:
-        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS))
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS) &&
+            !(rec->code == NV_FUNC_CODE_INST_STORE &&
+              (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR)) &&
+            !(rec->code == NV_FUNC_CODE_INST_BINOP &&
+              (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
+              rec->count == 3u &&
+              (rec->ops[2] == NV_BINOP_LSHR || rec->ops[2] == NV_BINOP_AND)))
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_FUNCTION, rec->code, bit_off);
         return rec->code == NV_FUNC_CODE_INST_BINOP
@@ -2417,7 +6510,13 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
     case NV_FUNC_CODE_INST_LOAD:
     case NV_FUNC_CODE_INST_GEP:
         if (!(sem->flags & (NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS |
-                            NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)))
+                            NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)) &&
+            !(rec->code == NV_FUNC_CODE_INST_LOAD &&
+              (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR)) &&
+            !(rec->code == NV_FUNC_CODE_INST_CAST &&
+              (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
+              (rec->count != 3u ||
+               rec->ops[2] == NVMTL_AIR_SEM_CAST_TRUNC)))
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_FUNCTION, rec->code, bit_off);
         if ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO) &&
@@ -2429,9 +6528,27 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
         case NV_FUNC_CODE_INST_LOAD:  return nv_sem_inst_load(s, rec, bit_off);
         default:                      return nv_sem_inst_gep(s, rec, bit_off);
         }
+    case NV_FUNC_CODE_INST_EXTRACTELT:
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        return nv_sem_inst_extractelt(s, rec, bit_off);
+    case NV_FUNC_CODE_INST_BR:
+        return nv_sem_inst_br(s, rec, bit_off);
+    case NV_FUNC_CODE_INST_CALL:
+        return nv_sem_inst_call(s, rec, bit_off);
     case NV_FUNC_CODE_INST_RET: {
-        if (fn->block_count != 1u || fn->has_return)
+        if (fn->block_count == 0u || fn->has_return)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        if (sem->cfg_block_index >= fn->block_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_FUNCTION, rec->code, bit_off);
+        /* Minimal subset: only the final declared block may hold the single
+         * RET. Early/multi-exit returns stay unsupported. */
+        if (fn->block_count > 1u &&
+            sem->cfg_block_index != fn->block_count - 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_FUNCTION, rec->code, bit_off);
         if (fn->ret_type >= sem->mod.type_count)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
@@ -2447,6 +6564,7 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
             fn->return_type_id = rt;
             fn->return_value_id = NVMTL_AIR_SEM_NO_INDEX;
             fn->return_const_index = NVMTL_AIR_SEM_NO_INDEX;
+            sem->cfg_terminators++;
             return NVMTL_AIR_DECODE_OK;
         }
         if (rec->count != 1u || rk == NVMTL_AIR_SEM_TYPE_VOID)
@@ -2467,6 +6585,9 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
                                NV_BLOCK_FUNCTION, rec->code, bit_off);
         if (v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT) {
             if (v->index >= sem->mod.const_count)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_FUNCTION, rec->code, bit_off);
+            if (!sem->mod.constants[v->index].executable)
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                    NV_BLOCK_FUNCTION, rec->code, bit_off);
             fn->return_const_index = v->index;
@@ -2492,6 +6613,7 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
         fn->return_void = 0;
         fn->return_type_id = v->type_id;
         fn->return_value_id = val_id;
+        sem->cfg_terminators++;
         return NVMTL_AIR_DECODE_OK;
     }
     default:
@@ -2506,17 +6628,436 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
 /* Preserve the pinned 2C/FLOAT_VECTOR metadata-record cap (Item 303 regression);
  * two-buffer Item 319 fixtures need up to 64 records for canonical descriptors. */
 #define NV_SEM_LEGACY_MAX_METADATA 32u
+#define NV_SEM_LEGACY_BUFFER_MAX_METADATA 64u
 
 static int nv_sem_add_md(nv_state_t *s, const nvmtl_air_sem_md_t *md)
 {
     nv_sem_state_t *sem = s->sem;
     if (sem->mod.md_count >= NVMTL_AIR_SEM_MAX_METADATA)
         return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
-    if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS) &&
-        sem->mod.md_count >= NV_SEM_LEGACY_MAX_METADATA)
-        return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    if (!sem->md_shared_table) {
+        /* Preserve the pinned legacy caps for bitcode without METADATA_STRINGS:
+         * 32 metadata entries by default, 64 under the Item 319 buffer subset. */
+        if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS) &&
+            sem->mod.md_count >= NV_SEM_LEGACY_MAX_METADATA)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+        if ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS) &&
+            sem->mod.md_count >= NV_SEM_LEGACY_BUFFER_MAX_METADATA)
+            return NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT;
+    }
     sem->mod.metadata[sem->mod.md_count++] = *md;
     return NVMTL_AIR_DECODE_OK;
+}
+
+static uint32_t nv_sem_md_entry_record_code(const nv_sem_state_t *sem,
+                                            uint32_t md_index)
+{
+    if (!sem || md_index >= NVMTL_AIR_SEM_MAX_METADATA) return NV_MD_CODE_NODE;
+    const uint8_t mask = (uint8_t)(1u << (md_index & 7u));
+    return (sem->md_record5_entry[md_index >> 3u] & mask)
+               ? NV_MD_CODE_DISTINCT_NODE : NV_MD_CODE_NODE;
+}
+
+/* LLVM METADATA_KIND_BLOCK (id 22, Item 360): module-level metadata kind
+ * name table. Every record is METADATA_KIND (code 6) with operands
+ * [kind id, printable-ASCII name bytes...]; names and ids are validated and
+ * stored for later metadata references. The table references no IR values or
+ * types and never changes canonical text. */
+static int nv_sem_metadata_kind_record(nv_state_t *s, const nv_record_t *rec,
+                                       size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->code != NV_MK_CODE_KIND)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    if (rec->payload_kind == NV_PAYLOAD_BLOB || rec->count < 2u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    const uint32_t name_len = rec->count - 1u;
+    if (name_len >= NVMTL_AIR_SEM_MAX_MD_KIND_NAME)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    if (sem->metadata_kind_count >= NVMTL_AIR_SEM_MAX_MD_KINDS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    if (rec->ops[0] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    const uint32_t kind = (uint32_t)rec->ops[0];
+    if (kind >= NVMTL_AIR_SEM_MAX_MD_KINDS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    if (sem->metadata_kind_id_seen[kind])
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    if (kind != sem->metadata_kind_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    char name[NVMTL_AIR_SEM_MAX_MD_KIND_NAME];
+    for (uint32_t i = 0; i < name_len; i++) {
+        const uint64_t c = rec->ops[1u + i];
+        if (c < 0x21u || c > 0x7eu)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+        name[i] = (char)c;
+    }
+    name[name_len] = 0;
+    for (uint32_t i = 0; i < sem->metadata_kind_count; i++) {
+        if (strcmp(sem->mod.metadata_kind_names[i], name) == 0)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA_KIND, rec->code, bit_off);
+    }
+    memcpy(sem->mod.metadata_kind_names[kind], name, name_len + 1u);
+    sem->metadata_kind_id_seen[kind] = 1u;
+    sem->metadata_kind_count++;
+    sem->mod.metadata_kind_count = sem->metadata_kind_count;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Strict VBR6 bit-reader over a bounded metadata strings blob header. */
+static int nv_sem_md_vbr6(const uint8_t *blob, size_t bit_limit,
+                          size_t *bit_pos, uint64_t *out)
+{
+    uint64_t v = 0;
+    unsigned shift = 0;
+    unsigned chunks = 0;
+    for (;;) {
+        if (*bit_pos > bit_limit || bit_limit - *bit_pos < 6u)
+            return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        uint64_t c = 0;
+        for (unsigned k = 0; k < 6u; k++) {
+            const size_t b = *bit_pos + k;
+            const uint8_t byte = blob[b >> 3];
+            if ((byte >> (b & 7u)) & 1u) c |= (uint64_t)1u << k;
+        }
+        *bit_pos += 6u;
+        if (++chunks > 13u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        const uint64_t payload = c & 31u;
+        if (shift >= 64u) {
+            if (payload != 0u) return NVMTL_AIR_DECODE_ERR_MALFORMED;
+        } else {
+            if (shift != 0u) {
+                const unsigned room = 64u - shift;
+                if ((payload >> room) != 0u)
+                    return NVMTL_AIR_DECODE_ERR_MALFORMED;
+            }
+            v |= payload << shift;
+        }
+        shift += 5u;
+        if (!((c >> 5) & 1u)) break;
+    }
+    *out = v;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 363: strict METADATA_STRINGS (block 15 record 35). Measured encoding:
+ * operands [count, data_offset], plus a blob whose first data_offset bytes are
+ * a VBR6 stream of count string lengths padded with zero bits to a 4-byte
+ * aligned offset, followed by count concatenated printable-ASCII strings.
+ * Validated fully before committing any metadata entry (fail-closed, no partial
+ * table mutation). Strings are appended in stream order to the shared metadata
+ * table so 1-based metadata IDs match subsequent node/value/name records. */
+static int nv_sem_metadata_strings_record(nv_state_t *s, const nv_record_t *rec,
+                                          size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->payload_kind != NV_PAYLOAD_BLOB || !rec->blob) {
+        /* Keep the pinned legacy fixture (inline/no-payload record 35) rejected
+         * as an unsupported encoding rather than accepting non-measured forms. */
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    }
+    if (sem->md_block_nonstring_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->count != 2u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->blob_size == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->blob_size > NVMTL_AIR_SEM_MAX_MD_STRINGS_BLOB)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->ops[0] > UINT32_MAX || rec->ops[1] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    const uint64_t count64 = rec->ops[0];
+    const uint64_t off64 = rec->ops[1];
+    if (count64 == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (count64 > NVMTL_AIR_SEM_MAX_MD_STRINGS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (off64 == 0u || off64 > rec->blob_size || (off64 & 3u) != 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    const uint32_t count = (uint32_t)count64;
+    const size_t off = (size_t)off64;
+    uint64_t lens[NVMTL_AIR_SEM_MAX_MD_STRINGS];
+    size_t bitpos = 0u;
+    uint64_t sum = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        int rc = nv_sem_md_vbr6(rec->blob, off * 8u, &bitpos, &lens[i]);
+        if (rc != NVMTL_AIR_DECODE_OK)
+            return nv_sem_fail(s, rc, NV_BLOCK_METADATA, rec->code, bit_off);
+        if (lens[i] > NVMTL_AIR_SEM_MAX_MD_STRING_LEN - 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        sum += lens[i];
+        if (sum > rec->blob_size - off)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+    }
+    const size_t hdr_bytes = (bitpos + 7u) / 8u;
+    if (((hdr_bytes + 3u) & ~(size_t)3u) != off)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    for (size_t q = bitpos; q < off * 8u; q++) {
+        if ((rec->blob[q >> 3] >> (q & 7u)) & 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+    }
+    if (sum != (uint64_t)(rec->blob_size - off))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    size_t pos = off;
+    uint64_t total_bytes = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        const size_t len = (size_t)lens[i];
+        const uint8_t *str = rec->blob + pos;
+        for (size_t k = 0u; k < len; k++) {
+            const uint8_t c = str[k];
+            if (c < 0x20u || c > 0x7eu)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+        if (len != 0u) {
+            char tmp[NVMTL_AIR_SEM_MAX_MD_STRING_LEN];
+            memcpy(tmp, str, len);
+            tmp[len] = 0;
+            if (strstr(tmp, "air.simdgroup_matrix_8x8") != NULL)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+        total_bytes += len;
+        if (total_bytes > NVMTL_AIR_SEM_MAX_MD_STRING_BYTES)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        pos += len;
+    }
+    if (sem->mod.md_count >
+            NVMTL_AIR_SEM_MAX_METADATA - count ||
+        sem->mod.md_string_count >
+            NVMTL_AIR_SEM_MAX_MD_STRINGS - count ||
+        sem->mod.md_string_bytes >
+            NVMTL_AIR_SEM_MAX_MD_STRING_BYTES - total_bytes)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    sem->md_shared_table = 1;
+    sem->md_block_string_seen = 1;
+    pos = off;
+    for (uint32_t i = 0u; i < count; i++) {
+        const size_t len = (size_t)lens[i];
+        nvmtl_air_sem_md_t md;
+        memset(&md, 0, sizeof md);
+        md.kind = NVMTL_AIR_SEM_MD_STRING;
+        memcpy(md.string, rec->blob + pos, len);
+        md.string[len] = 0;
+        const int rc = nv_sem_add_md(s, &md);
+        if (rc != NVMTL_AIR_DECODE_OK)
+            return nv_sem_fail(s, rc, NV_BLOCK_METADATA, rec->code, bit_off);
+        sem->mod.md_string_count++;
+        sem->mod.md_string_bytes += (uint32_t)len;
+        pos += len;
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 365: bounded module-level METADATA_INDEX_OFFSET (block 15 record 38).
+ * Measured encoding over the fixed 187-sample corpus: exactly one non-blob
+ * two-operand record after METADATA_STRINGS and before any metadata entry:
+ * operands [span_bits, 0]. span_bits is a positive bit count from the first
+ * metadata entry record's start bit to the METADATA_INDEX record's start bit;
+ * the second operand is always 0. Offsets are bit offsets, not bytes, and the
+ * pair adds no metadata table entries or IR value/type ids. A non-positive
+ * span is a non-measured legacy shape and stays unsupported (keeping the
+ * pinned Item 363 fail-closed fixture); all other malformed/duplicate/
+ * out-of-order forms fail closed. */
+static int nv_sem_metadata_index_offset_record(nv_state_t *s,
+                                               const nv_record_t *rec,
+                                               size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->payload_kind != NV_PAYLOAD_NONE || rec->count != 2u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->ops[0] == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->ops[1] != 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (!sem->md_block_string_seen || sem->md_block_nonstring_seen ||
+        sem->md_index_offset_seen || sem->md_index_table_seen ||
+        sem->md_meta_entry_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->ops[0] > NVMTL_AIR_SEM_MAX_MD_INDEX_SPAN_BITS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    sem->md_index_span_bits = rec->ops[0];
+    sem->md_index_offset_seen = 1;
+    sem->md_index_table_seen = 0;
+    sem->md_index_active = 1;
+    sem->md_index_entry_count = 0u;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 365: bounded METADATA_INDEX (block 15 record 39). Only the measured
+ * ARRAY form is supported (a non-array legacy fixture stays UNSUPPORTED). The
+ * array has exactly one element per consecutive code 2/3/5 metadata entry
+ * record between records 38 and 39; element 0 is the differential origin (0)
+ * and each next element is the positive bit delta from the previous entry
+ * record's start bit. Prefix accumulation starts at the recorded absolute bit
+ * offset of the first entry and must close exactly on every entry record
+ * boundary (never a record middle or another block), with overflow rejected.
+ * The span operand from record 38 must equal first entry to record 39 start.
+ * Fully validated before committing any index counters or metadata state. */
+static int nv_sem_metadata_index_record(nv_state_t *s, const nv_record_t *rec,
+                                        size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->payload_kind != NV_PAYLOAD_ARRAY)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->payload_len != rec->count || rec->count == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (!sem->md_index_offset_seen || !sem->md_index_active ||
+        sem->md_index_table_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->count > NVMTL_AIR_SEM_MAX_MD_INDEX_ENTRIES)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (sem->md_index_entry_count == 0u ||
+        rec->count != sem->md_index_entry_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (rec->ops[0] != 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    const size_t first_bit = sem->md_index_entry_bits[0];
+    if (bit_off < first_bit)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if ((uint64_t)(bit_off - first_bit) != sem->md_index_span_bits)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    uint64_t acc = (uint64_t)first_bit;
+    for (uint32_t i = 1u; i < rec->count; i++) {
+        const uint64_t delta = rec->ops[i];
+        if (delta == 0u || delta > UINT64_MAX - acc)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        acc += delta;
+        if (acc != (uint64_t)sem->md_index_entry_bits[i])
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+    }
+    sem->md_index_active = 0;
+    sem->md_index_table_seen = 1;
+    sem->mod.md_index_pair_count++;
+    sem->mod.md_index_entry_count += rec->count;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 363: strict METADATA_ATTACHMENT (block 16 record 11). Operands are
+ * [opaque value id, metadata kind id, 1-based metadata ID, ...]. The value id
+ * is bounded opaque AIR data (never mapped to IR types/values); kind ids must
+ * exist in the block 22 kind table; metadata IDs are bounds-checked and closed
+ * at finalize so forward references and cross-kind sharing resolve strictly. */
+static int nv_sem_metadata_attachment_record(nv_state_t *s,
+                                             const nv_record_t *rec,
+                                             size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->code != NV_MD_CODE_ATTACHMENT)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+    if (rec->payload_kind != NV_PAYLOAD_NONE || rec->count < 3u ||
+        (rec->count & 1u) == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+    if (rec->count > NVMTL_AIR_SEM_MAX_MD_ATTACH_OPERANDS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+    if (rec->ops[0] > UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+    const uint32_t value_id = (uint32_t)rec->ops[0];
+    if (value_id > NVMTL_AIR_SEM_MAX_MD_ATTACH_VALUE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+    const uint32_t pairs = (rec->count - 1u) / 2u;
+    if (sem->mod.md_attachment_count >
+        NVMTL_AIR_SEM_MAX_MD_ATTACHMENTS - pairs)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+    for (uint32_t i = 0u; i < pairs; i++) {
+        const uint64_t k64 = rec->ops[1u + 2u * i];
+        const uint64_t m64 = rec->ops[2u + 2u * i];
+        if (k64 > UINT32_MAX || m64 > UINT32_MAX)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+        if ((uint32_t)k64 >= sem->mod.metadata_kind_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+        if (m64 == 0u || m64 > NVMTL_AIR_SEM_MAX_METADATA)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_METADATA_ATTACHMENT, rec->code, bit_off);
+    }
+    for (uint32_t i = 0u; i < pairs; i++) {
+        nvmtl_air_sem_md_attachment_t at;
+        at.value_id = value_id;
+        at.kind_id = (uint32_t)rec->ops[1u + 2u * i];
+        at.metadata_id = (uint32_t)rec->ops[2u + 2u * i];
+        at.metadata_index = at.metadata_id - 1u;
+        sem->mod.md_attachments[sem->mod.md_attachment_count++] = at;
+    }
+    sem->md_attachment_records_seen++;
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 376 (ported from Item 370 via Item 373): exact measured AIR named-metadata
+ * names (block 15 record 4). Stage names keep the legacy AIR entry binding
+ * semantics; the other eight names are measured llvm/air named metadata lists
+ * and are stored/validated structurally (names, immediate record 10 pairing,
+ * bounded refs, node type) without inventing new semantics or skipping unknown
+ * record kinds. Item 371/374 GLOBALVAR pointer checks and the Item 374 large
+ * node/index closure rules are untouched. */
+static uint32_t nv_sem_md_named_stage(const char *name)
+{
+    if (strcmp(name, "air.kernel") == 0) return NVMTL_AIR_SEM_STAGE_KERNEL;
+    if (strcmp(name, "air.vertex") == 0) return NVMTL_AIR_SEM_STAGE_VERTEX;
+    if (strcmp(name, "air.fragment") == 0) return NVMTL_AIR_SEM_STAGE_FRAGMENT;
+    return NVMTL_AIR_SEM_STAGE_NONE;
+}
+
+static int nv_sem_md_named_name_known(const char *name)
+{
+    if (nv_sem_md_named_stage(name) != NVMTL_AIR_SEM_STAGE_NONE) return 1;
+    return strcmp(name, "llvm.module.flags") == 0 ||
+           strcmp(name, "llvm.ident") == 0 ||
+           strcmp(name, "air.version") == 0 ||
+           strcmp(name, "air.language_version") == 0 ||
+           strcmp(name, "air.compile_options") == 0 ||
+           strcmp(name, "air.sampler_states") == 0 ||
+           strcmp(name, "air.function_constants") == 0 ||
+           strcmp(name, "air.visible_function_references") == 0 ||
+           strcmp(name, "air.source_file_name") == 0;
 }
 
 static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
@@ -2525,9 +7066,69 @@ static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t 
     if (sem->pending_named && rec->code != NV_MD_CODE_NAMED_NODE)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_METADATA, rec->code, bit_off);
-    if (sem->in_function)
-        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+    if (sem->in_function) {
+        /* Item 448: strict function-local metadata subset (real Apple AIR
+         * block 15 nested inside FUNCTION block 12). Only METADATA_STRINGS
+         * (first, once), METADATA_VALUE, METADATA_NODE and
+         * METADATA_DISTINCT_NODE are admitted; named metadata, the legacy
+         * old-string record, record 38/39 index tables and every unknown
+         * record kind fail closed instead of being skipped. */
+        const int allowed = rec->code == NV_MD_CODE_STRINGS ||
+                            rec->code == NV_MD_CODE_VALUE ||
+                            rec->code == NV_MD_CODE_NODE ||
+                            rec->code == NV_MD_CODE_DISTINCT_NODE;
+        if (!allowed) {
+            if (rec->code >= 1u && rec->code <= 49u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+        if (rec->code == NV_MD_CODE_STRINGS) {
+            if (sem->md_block_string_seen || sem->md_block_nonstring_seen)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+        } else if (!sem->md_block_string_seen) {
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+    }
+    if (rec->code == NV_MD_CODE_STRINGS)
+        return nv_sem_metadata_strings_record(s, rec, bit_off);
+    if (rec->code == NV_MD_CODE_INDEX_OFFSET) {
+        const int irc = nv_sem_metadata_index_offset_record(s, rec, bit_off);
+        if (irc == NVMTL_AIR_DECODE_OK) sem->md_block_nonstring_seen = 1;
+        return irc;
+    }
+    if (rec->code == NV_MD_CODE_INDEX) {
+        const int irc = nv_sem_metadata_index_record(s, rec, bit_off);
+        if (irc == NVMTL_AIR_DECODE_OK) sem->md_block_nonstring_seen = 1;
+        return irc;
+    }
+    /* Item 365: in indexed form only consecutive metadata entry records may
+     * sit between records 38 and 39; names/old strings are out of order and
+     * entries after record 39 are not covered by the index. */
+    const int is_md_entry = rec->code == NV_MD_CODE_VALUE ||
+                            rec->code == NV_MD_CODE_NODE ||
+                            rec->code == NV_MD_CODE_DISTINCT_NODE;
+    if (sem->md_index_active &&
+        (rec->code == NV_MD_CODE_STRING_OLD || rec->code == NV_MD_CODE_NAME ||
+         rec->code == NV_MD_CODE_NAMED_NODE))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_METADATA, rec->code, bit_off);
+    if (sem->md_index_table_seen && is_md_entry)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_METADATA, rec->code, bit_off);
+    if (is_md_entry) {
+        sem->md_meta_entry_seen = 1;
+        if (sem->md_index_active) {
+            if (sem->md_index_entry_count >= NVMTL_AIR_SEM_MAX_MD_INDEX_ENTRIES)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            sem->md_index_entry_bits[sem->md_index_entry_count++] = bit_off;
+        }
+    }
+    sem->md_block_nonstring_seen = 1;
     int rc;
     nvmtl_air_sem_md_t md;
     memset(&md, 0, sizeof md);
@@ -2537,6 +7138,11 @@ static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t 
             return nv_sem_fail(s, rec->payload_kind == NV_PAYLOAD_BLOB
                                   ? NVMTL_AIR_DECODE_ERR_MALFORMED
                                   : NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (sem->mod.md_string_count >= NVMTL_AIR_SEM_MAX_MD_STRINGS ||
+            sem->mod.md_string_bytes + rec->count >
+                NVMTL_AIR_SEM_MAX_MD_STRING_BYTES)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
                                NV_BLOCK_METADATA, rec->code, bit_off);
         for (uint32_t i = 0; i < rec->count; i++) {
             const uint64_t c = rec->ops[i];
@@ -2552,6 +7158,8 @@ static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t 
         md.kind = NVMTL_AIR_SEM_MD_STRING;
         rc = nv_sem_add_md(s, &md);
         if (rc) return nv_sem_fail(s, rc, NV_BLOCK_METADATA, rec->code, bit_off);
+        sem->mod.md_string_count++;
+        sem->mod.md_string_bytes += rec->count;
         return NVMTL_AIR_DECODE_OK;
     case NV_MD_CODE_VALUE: {
         if (rec->payload_kind == NV_PAYLOAD_BLOB || rec->count != 2u)
@@ -2574,6 +7182,27 @@ static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t 
             if (tk != NVMTL_AIR_SEM_TYPE_FUNCTION && tk != NVMTL_AIR_SEM_TYPE_POINTER)
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                    NV_BLOCK_METADATA, rec->code, bit_off);
+        } else if (v->kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+            /* Item 374 (ported from Item 371): a metadata reference to a
+             * module GLOBALVAR must be the typed pointer to that declaration's
+             * exact declared storage object type in the declaration's address
+             * space, bound to the same module value id. No arbitrary pointer
+             * compatibility, implicit conversion or opaque-pointee fallback is
+             * admitted; the exact initializer type stays enforced by the
+             * existing finalize check. Shared value numbering (624 budget),
+             * record 38/39 index closure and the original name gate are
+             * unchanged. */
+            if (v->index >= sem->mod.global_count)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            const nvmtl_air_sem_global_t *g = &sem->mod.globals[v->index];
+            const nvmtl_air_sem_type_t *gt = &sem->mod.types[tyid];
+            if (g->value_id != vid || g->type_id >= sem->mod.type_count ||
+                gt->kind != NVMTL_AIR_SEM_TYPE_POINTER ||
+                gt->pointee_type != g->type_id ||
+                gt->addrspace != g->addrspace)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
         } else if (v->type_id != tyid) {
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_METADATA, rec->code, bit_off);
@@ -2585,60 +7214,247 @@ static int nv_sem_metadata_record(nv_state_t *s, const nv_record_t *rec, size_t 
         if (rc) return nv_sem_fail(s, rc, NV_BLOCK_METADATA, rec->code, bit_off);
         return NVMTL_AIR_DECODE_OK;
     }
-    case NV_MD_CODE_NODE:
+    case NV_MD_CODE_NODE: {
+        /* Item 367/372/374: the 68 single-definition budget and the Item 374
+         * empirically reached 255 large-node bound apply only inside an active
+         * record 38/39 index run; legacy non-indexed blocks stay at the pinned
+         * 16-operand cap. Operands past the 16 inline slots are stored in the
+         * shared bounded module tail pool with overflow-safe bounds. */
+        const uint32_t max_operands = sem->md_index_active
+                                          ? NVMTL_AIR_SEM_MAX_MD_NODE_OPERANDS_LARGE
+                                          : NVMTL_AIR_SEM_MAX_MD_OPERANDS;
         if (rec->payload_kind == NV_PAYLOAD_BLOB)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_METADATA, rec->code, bit_off);
-        if (rec->count > NVMTL_AIR_SEM_MAX_MD_OPERANDS)
+        if (rec->count > max_operands ||
+            sem->mod.md_node_count >= NVMTL_AIR_SEM_MAX_MD_NODES)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
                                NV_BLOCK_METADATA, rec->code, bit_off);
+        for (uint32_t i = 0; i < rec->count; i++) {
+            if (rec->ops[i] > (uint64_t)INT32_MAX + 1u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            /* Item 448: function-local nodes are strictly sequential: each
+             * non-null operand is a 1-based ID of an already-published shared
+             * metadata entry (no forward/self references). */
+            if (sem->in_function && rec->ops[i] > (uint64_t)sem->mod.md_count)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+        const uint32_t inline_count =
+            rec->count < NVMTL_AIR_SEM_MAX_MD_OPERANDS
+                ? rec->count
+                : NVMTL_AIR_SEM_MAX_MD_OPERANDS;
+        const uint32_t tail = rec->count - inline_count;
+        uint32_t pool_off = NVMTL_AIR_SEM_NO_INDEX;
+        if (tail > 0u) {
+            const uint32_t used = sem->mod.md_node_operand_pool_count;
+            if (used > NVMTL_AIR_SEM_MAX_MD_NODE_POOL ||
+                tail > NVMTL_AIR_SEM_MAX_MD_NODE_POOL - used)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            pool_off = used;
+        }
         md.kind = NVMTL_AIR_SEM_MD_NODE;
         md.operand_count = rec->count;
-        for (uint32_t i = 0; i < rec->count; i++) {
+        md.node_operand_offset = pool_off;
+        for (uint32_t i = 0; i < inline_count; i++) {
             const uint64_t op = rec->ops[i];
-            if (op == 0u) {
-                md.operands[i] = -1;
-            } else {
-                if (op > (uint64_t)INT32_MAX + 1u)
-                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                                       NV_BLOCK_METADATA, rec->code, bit_off);
-                md.operands[i] = (int32_t)(op - 1u);
-            }
+            md.operands[i] = (op == 0u) ? -1 : (int32_t)(op - 1u);
         }
         rc = nv_sem_add_md(s, &md);
         if (rc) return nv_sem_fail(s, rc, NV_BLOCK_METADATA, rec->code, bit_off);
-        return NVMTL_AIR_DECODE_OK;
-    case NV_MD_CODE_NAME: {
-        if (rec->payload_kind == NV_PAYLOAD_BLOB || sem->pending_named ||
-            sem->named_seen)
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
-                               NV_BLOCK_METADATA, rec->code, bit_off);
-        char name[16];
-        rc = nv_sem_chars_to_buf(rec, 0u, name, sizeof name);
-        if (rc) return nv_sem_fail(s, rc, NV_BLOCK_METADATA, rec->code, bit_off);
-        uint32_t stage;
-        if (strcmp(name, "air.kernel") == 0) stage = NVMTL_AIR_SEM_STAGE_KERNEL;
-        else if (strcmp(name, "air.vertex") == 0) stage = NVMTL_AIR_SEM_STAGE_VERTEX;
-        else if (strcmp(name, "air.fragment") == 0) stage = NVMTL_AIR_SEM_STAGE_FRAGMENT;
-        else return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                                NV_BLOCK_METADATA, rec->code, bit_off);
-        sem->pending_named = 1;
-        sem->named_stage = stage;
-        memcpy(sem->named_name, name, sizeof sem->named_name);
+        if (tail > 0u) {
+            for (uint32_t i = inline_count; i < rec->count; i++) {
+                const uint64_t op = rec->ops[i];
+                sem->mod.md_node_operand_pool[pool_off + (i - inline_count)] =
+                    (op == 0u) ? -1 : (int32_t)(op - 1u);
+            }
+            sem->mod.md_node_operand_pool_count = pool_off + tail;
+        }
+        sem->mod.md_node_count++;
         return NVMTL_AIR_DECODE_OK;
     }
-    case NV_MD_CODE_NAMED_NODE:
+    case NV_MD_CODE_DISTINCT_NODE: {
+        /* Item 378 (ported from Item 377): narrow evidence-backed subset for block 15 record 5.
+         * The fixed 187-sample corpus has exactly one module-level record 5
+         * reached before the record 4 name gate: inside the active record
+         * 38/39 index run, inline non-blob two-operand form whose operands are
+         * 1-based metadata IDs (self + forward reference inside the closed
+         * table). Only that module-level indexed, inline shape is admitted,
+         * stored positionally as an MD_NODE entry (the decoder never performs
+         * uniquing, so positional identity is preserved) with the same shared
+         * metadata/value budgets and tail pool as record 3. Record 5 outside an
+         * active index run keeps the original fail-closed rejection; blob,
+         * over-limit, out-of-range and dangling-reference inputs fail closed
+         * with no partial publication. Generic 64 reader / 16 legacy / 255
+         * record-3 limits, naming (record 4) and block 21 are unchanged. */
+        if (!sem->md_index_active && !sem->in_function)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (sem->in_function && rec->count == 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        const uint32_t max_operands =
+            sem->in_function ? NVMTL_AIR_SEM_MAX_MD_OPERANDS
+                             : NVMTL_AIR_DECODE_MAX_RECORD_OPERANDS;
+        if (rec->payload_kind == NV_PAYLOAD_BLOB)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (rec->count > max_operands ||
+            sem->mod.md_node_count >= NVMTL_AIR_SEM_MAX_MD_NODES)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        for (uint32_t i = 0; i < rec->count; i++) {
+            if (rec->ops[i] > (uint64_t)INT32_MAX + 1u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+        if (sem->in_function) {
+            /* Real Apple AIR function-local record 5 carries its own 1-based
+             * node ID as the first operand, followed by 1-based IDs of
+             * already-published entries (or 0 null). Require that exact
+             * self-first sequential layout; no forward references. */
+            if (rec->ops[0] != (uint64_t)sem->mod.md_count + 1u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            for (uint32_t i = 1; i < rec->count; i++) {
+                if (rec->ops[i] > (uint64_t)sem->mod.md_count)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                       NV_BLOCK_METADATA, rec->code, bit_off);
+            }
+        }
+        const uint32_t inline_count =
+            rec->count < NVMTL_AIR_SEM_MAX_MD_OPERANDS
+                ? rec->count
+                : NVMTL_AIR_SEM_MAX_MD_OPERANDS;
+        const uint32_t tail = rec->count - inline_count;
+        uint32_t pool_off = NVMTL_AIR_SEM_NO_INDEX;
+        if (tail > 0u) {
+            const uint32_t used = sem->mod.md_node_operand_pool_count;
+            if (used > NVMTL_AIR_SEM_MAX_MD_NODE_POOL ||
+                tail > NVMTL_AIR_SEM_MAX_MD_NODE_POOL - used)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            pool_off = used;
+        }
+        md.kind = NVMTL_AIR_SEM_MD_NODE;
+        md.operand_count = rec->count;
+        md.node_operand_offset = pool_off;
+        for (uint32_t i = 0; i < inline_count; i++) {
+            const uint64_t op = rec->ops[i];
+            md.operands[i] = (op == 0u) ? -1 : (int32_t)(op - 1u);
+        }
+        rc = nv_sem_add_md(s, &md);
+        if (rc) return nv_sem_fail(s, rc, NV_BLOCK_METADATA, rec->code, bit_off);
+        const uint32_t md_index = sem->mod.md_count - 1u;
+        sem->md_record5_entry[md_index >> 3u] |=
+            (uint8_t)(1u << (md_index & 7u));
+        if (tail > 0u) {
+            for (uint32_t i = inline_count; i < rec->count; i++) {
+                const uint64_t op = rec->ops[i];
+                sem->mod.md_node_operand_pool[pool_off + (i - inline_count)] =
+                    (op == 0u) ? -1 : (int32_t)(op - 1u);
+            }
+            sem->mod.md_node_operand_pool_count = pool_off + tail;
+        }
+        sem->mod.md_node_count++;
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NV_MD_CODE_NAME: {
+        if (rec->payload_kind == NV_PAYLOAD_BLOB || sem->pending_named)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (rec->count == 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (rec->count >= NVMTL_AIR_SEM_MAX_MD_NAME)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        char name[NVMTL_AIR_SEM_MAX_MD_NAME];
+        for (uint32_t i = 0; i < rec->count; i++) {
+            const uint64_t c = rec->ops[i];
+            if (c < 0x21u || c > 0x7eu)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+            name[i] = (char)c;
+        }
+        name[rec->count] = 0;
+        const uint32_t stage = nv_sem_md_named_stage(name);
+        if (!nv_sem_md_named_name_known(name))
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        /* Measured AIR named metadata starts with llvm.module.flags; legacy
+         * subset fixtures bind a stage name directly. Any other leading name
+         * keeps the pinned unsupported-named-metadata refusal. */
+        if (sem->mod.md_named_count == 0u && stage == NVMTL_AIR_SEM_STAGE_NONE &&
+            strcmp(name, "llvm.module.flags") != 0)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        for (uint32_t i = 0; i < sem->mod.md_named_count; i++) {
+            if (strcmp(sem->mod.md_named[i].name, name) == 0)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+        if (stage != NVMTL_AIR_SEM_STAGE_NONE &&
+            sem->named_stage != NVMTL_AIR_SEM_STAGE_NONE)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (sem->mod.md_named_count >= NVMTL_AIR_SEM_MAX_MD_NAMED)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        sem->pending_named = 1;
+        sem->pending_named_stage = stage;
+        memcpy(sem->pending_named_name, name, rec->count + 1u);
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NV_MD_CODE_NAMED_NODE: {
         if (!sem->pending_named)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                                NV_BLOCK_METADATA, rec->code, bit_off);
-        if (rec->payload_kind == NV_PAYLOAD_BLOB || rec->count != 1u ||
-            rec->ops[0] > UINT32_MAX)
+        if (rec->payload_kind == NV_PAYLOAD_BLOB)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (rec->count == 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        if (sem->pending_named_stage != NVMTL_AIR_SEM_STAGE_NONE &&
+            rec->count != 1u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_METADATA, rec->code, bit_off);
+        if (sem->mod.md_named_count >= NVMTL_AIR_SEM_MAX_MD_NAMED ||
+            rec->count > NVMTL_AIR_SEM_MAX_MD_NAMED_REFS -
+                             sem->mod.md_named_ref_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                               NV_BLOCK_METADATA, rec->code, bit_off);
+        for (uint32_t i = 0; i < rec->count; i++) {
+            if (rec->ops[i] > UINT32_MAX)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, rec->code, bit_off);
+        }
+        nvmtl_air_sem_md_named_t *b =
+            &sem->mod.md_named[sem->mod.md_named_count];
+        memset(b, 0, sizeof *b);
+        memcpy(b->name, sem->pending_named_name,
+               strlen(sem->pending_named_name) + 1u);
+        b->ref_offset = sem->mod.md_named_ref_count;
+        b->ref_count = (uint32_t)rec->count;
+        for (uint32_t i = 0; i < rec->count; i++)
+            sem->mod.md_named_refs[sem->mod.md_named_ref_count++] =
+                (uint32_t)rec->ops[i];
+        const uint32_t pstage = sem->pending_named_stage;
+        sem->mod.md_named_count++;
+        sem->mod.md_name_binding_count++;
         sem->pending_named = 0;
+        sem->pending_named_stage = NVMTL_AIR_SEM_STAGE_NONE;
         sem->named_seen = 1;
-        sem->named_ref = (uint32_t)rec->ops[0];
+        if (pstage != NVMTL_AIR_SEM_STAGE_NONE) {
+            sem->named_stage = pstage;
+            sem->named_ref = (uint32_t)rec->ops[0];
+            memcpy(sem->named_name, b->name, strlen(b->name) + 1u);
+        }
         return NVMTL_AIR_DECODE_OK;
+    }
     default:
         if (rec->code >= 1u && rec->code <= 49u)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
@@ -2850,6 +7666,7 @@ static int nv_sem_paramattr_group_record(nv_state_t *s, const nv_record_t *rec,
                            NV_BLOCK_PARAMATTR_GROUP, rec->code, bit_off);
     const int rc = nv_sem_validate_attr_tokens(s, rec, 2u, bit_off);
     if (rc != NVMTL_AIR_DECODE_OK) return rc;
+    nv_sem_classify_attr_group(sem, gid, rec);
     sem->attr_group_defined[gid] = 1u;
     sem->attr_group_count++;
     sem->attr_group_records_seen = 1;
@@ -2902,6 +7719,23 @@ static int nv_sem_paramattr_list_record(nv_state_t *s, const nv_record_t *rec,
     return NVMTL_AIR_DECODE_OK;
 }
 
+static int nv_sem_validate_function_attr_ref(nv_state_t *s, uint32_t attr_id,
+                                             size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (!sem->attr_list_block_seen) {
+        if (sem->attr_group_block_seen)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, bit_off);
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, bit_off);
+    }
+    if ((uint64_t)attr_id > (uint64_t)sem->attr_list_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, bit_off);
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_validate_attributes(nv_state_t *s)
 {
     nv_sem_state_t *sem = s->sem;
@@ -2916,18 +7750,100 @@ static int nv_sem_validate_attributes(nv_state_t *s)
                                    ent->bit_off);
         }
     }
-    if (sem->func_attr_id_seen && sem->func_attr_id != 0u) {
-        if (!sem->attr_list_block_seen) {
-            if (sem->attr_group_block_seen)
-                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                                   NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
-        }
-        if ((uint64_t)sem->func_attr_id > (uint64_t)sem->attr_list_count)
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
+    for (uint32_t fi = 0; fi < sem->mod.func_count; fi++) {
+        const nv_func_def_t *df = &sem->func_defs[fi];
+        if (df->attr_id == 0u) continue;
+        const int rc = nv_sem_validate_function_attr_ref(s, df->attr_id,
+                                                         df->bit_off);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
     }
+    for (uint32_t d = 0; d < sem->func_decl_count; d++) {
+        const nv_func_decl_t *decl = &sem->func_decls[d];
+        if (decl->attr_id == 0u) continue;
+        const int rc = nv_sem_validate_function_attr_ref(s, decl->attr_id,
+                                                         decl->bit_off);
+        if (rc != NVMTL_AIR_DECODE_OK) return rc;
+    }
+    return NVMTL_AIR_DECODE_OK;
+}
+
+/* Item 376 (ported from Item 373): bounded module-level OPERAND_BUNDLE_TAGS
+ * (block 21 record 1). Real records across all 187 fixed samples declare the
+ * same eight tags in the same order: deopt(0, 5 bytes), funclet(1, 7),
+ * gc-transition(2, 13), cfguardtarget(3, 13), preallocated(4, 12),
+ * gc-live(5, 7), clang.arc.attachedcall(6, 22), ptrauth(7, 7). Only this exact
+ * declaration table shape (8 tags, ids 0..7, printable ASCII, <=22 bytes) is
+ * accepted; tag names outside the measured set and any reordering/duplicate
+ * fail closed. Tag declarations carry no implemented semantics: actual use
+ * records (block 12 record 55) are rejected, and no block or record is
+ * skipped. */
+static const char *const nv_sem_ob_tag_names[NVMTL_AIR_SEM_MAX_OB_TAGS] = {
+    "deopt",
+    "funclet",
+    "gc-transition",
+    "cfguardtarget",
+    "preallocated",
+    "gc-live",
+    "clang.arc.attachedcall",
+    "ptrauth"
+};
+
+static int nv_sem_operand_bundle_tags_record(nv_state_t *s,
+                                             const nv_record_t *rec,
+                                             size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (rec->code != NV_OB_CODE_TAG) {
+        if (rec->code >= 1u && rec->code <= 49u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
+                           NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    }
+    if (rec->payload_kind != NV_PAYLOAD_NONE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    if (rec->count == 0u)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    if (rec->count > NVMTL_AIR_SEM_MAX_OB_TAG_LEN)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    if (sem->mod.operand_bundle_tag_count >= NVMTL_AIR_SEM_MAX_OB_TAGS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    char name[NVMTL_AIR_SEM_MAX_OB_TAG_NAME];
+    for (uint32_t i = 0; i < rec->count; i++) {
+        const uint64_t c = rec->ops[i];
+        if (c < 0x21u || c > 0x7eu)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+        name[i] = (char)c;
+    }
+    name[rec->count] = 0;
+    uint32_t known = UINT32_MAX;
+    for (uint32_t i = 0; i < NVMTL_AIR_SEM_MAX_OB_TAGS; i++) {
+        if (strcmp(name, nv_sem_ob_tag_names[i]) == 0) {
+            known = i;
+            break;
+        }
+    }
+    if (known == UINT32_MAX)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    for (uint32_t i = 0; i < sem->mod.operand_bundle_tag_count; i++) {
+        if (strcmp(sem->mod.operand_bundle_tags[i], name) == 0)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                               NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    }
+    /* Numbering is declaration order (0-based): the measured canonical order
+     * fixes each tag's id; a reordered or skipped declaration fails closed. */
+    if (known != sem->mod.operand_bundle_tag_count)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
+                           NV_BLOCK_OPERAND_BUNDLE_TAGS, rec->code, bit_off);
+    memcpy(sem->mod.operand_bundle_tags[sem->mod.operand_bundle_tag_count],
+           name, rec->count + 1u);
+    sem->mod.operand_bundle_tag_count++;
     return NVMTL_AIR_DECODE_OK;
 }
 
@@ -2945,15 +7861,23 @@ static int nv_sem_handle_record(nv_state_t *s, nv_ctx_t *ctx,
     case NV_BLOCK_PARAMATTR_GROUP:
         return nv_sem_paramattr_group_record(s, rec, bit_off);
     case NV_BLOCK_IDENTIFICATION: return nv_sem_ident_record(s, rec, bit_off);
-    case NV_BLOCK_MODULE:    return nv_sem_module_record(s, rec, bit_off);
+    case NV_BLOCK_MODULE:    return nv_sem_module_record(s, ctx, rec, bit_off);
     case NV_BLOCK_TYPE:      return nv_sem_type_record(s, rec, bit_off);
     case NV_BLOCK_CONSTANTS: return nv_sem_const_record(s, rec, bit_off);
     case NV_BLOCK_FUNCTION:  return nv_sem_function_record(s, rec, bit_off);
     case NV_BLOCK_METADATA:  return nv_sem_metadata_record(s, rec, bit_off);
+    case NV_BLOCK_METADATA_KIND:
+        return nv_sem_metadata_kind_record(s, rec, bit_off);
+    case NV_BLOCK_OPERAND_BUNDLE_TAGS:
+        return nv_sem_operand_bundle_tags_record(s, rec, bit_off);
+    case NV_BLOCK_METADATA_ATTACHMENT:
+        return nv_sem_metadata_attachment_record(s, rec, bit_off);
     case NV_BLOCK_STRTAB:    return nv_sem_strtab_record(s, rec, bit_off);
     case NV_BLOCK_SYMTAB:    return nv_sem_symtab_record(s, rec, bit_off);
     case NV_BLOCK_SYNC_SCOPE_NAMES:
         return nv_sem_sync_scope_record(s, rec, bit_off);
+    case NV_BLOCK_VALUE_SYMTAB:
+        return nv_sem_value_symtab_record(s, rec, bit_off);
     default:
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
                            ctx->block_id, rec->code, bit_off);
@@ -2970,6 +7894,9 @@ static int nv_sem_finalize(nv_state_t *s)
     if (mod->version != 2u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_VERSION,
                            NV_BLOCK_MODULE, NV_MODULE_CODE_VERSION, 0);
+    if (sem->vstoffset_seen && !sem->vst_block_seen)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, NV_MODULE_CODE_VSTOFFSET, 0);
     {
         const int drc = nv_sem_check_type_deferred(s);
         if (drc != NVMTL_AIR_DECODE_OK) return drc;
@@ -2983,43 +7910,170 @@ static int nv_sem_finalize(nv_state_t *s)
     if (sem->type_numentry != mod->type_count)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_TYPE, NV_TYPE_CODE_NUMENTRY, 0);
-    if (mod->func_count != 1u || !sem->function_body_seen)
+    if (mod->func_count == 0u) {
+        if (mod->declaration_count != 0u && sem->body_count == 0u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_FUNCTION, NV_FUNC_CODE_DECLAREBLOCKS, 0);
+    }
+    if (mod->func_count > NVMTL_AIR_SEM_MAX_FUNCTION_DEFS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                           NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
+    if (mod->func_count == 1u) {
+        if (!sem->func_defs[0].body_seen || sem->body_count != 1u)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_FUNCTION, NV_FUNC_CODE_DECLAREBLOCKS, 0);
+    } else {
+        /* Complete multi-definition binding: every definition owns exactly one
+         * body bound in definition order. */
+        for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+            if (!sem->func_defs[fi].body_seen)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                                   sem->func_defs[fi].bit_off);
+        }
+    }
+    for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+        if (mod->functions[fi].section_id > mod->section_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                               sem->func_defs[fi].bit_off);
+    }
     if (!sem->strtab_seen || !sem->strtab)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_STRTAB, NV_STRTAB_CODE_BLOB, 0);
-    if ((uint64_t)sem->func_name_offset + sem->func_name_size > sem->strtab_len ||
-        sem->func_name_size == 0u || sem->func_name_size >= NVMTL_AIR_SEM_MAX_NAME)
-        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                           NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
-    nvmtl_air_sem_function_t *fn = &mod->functions[0];
-    for (uint32_t i = 0; i < sem->func_name_size; i++) {
-        const uint8_t c = sem->strtab[sem->func_name_offset + i];
-        if (c == 0u || c < 0x21u || c > 0x7eu)
+    for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+        const nv_func_def_t *df = &sem->func_defs[fi];
+        nvmtl_air_sem_function_t *fn = &mod->functions[fi];
+        if ((uint64_t)df->partition_offset > sem->strtab_len)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
-        if ((sem->flags & (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
-                           NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS)) &&
-            !nv_sem_name_char_ok(c, i == 0u))
-            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
-                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION, 0);
-        fn->name[i] = (char)c;
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                               df->bit_off);
+        if ((uint64_t)df->name_offset + df->name_size > sem->strtab_len ||
+            df->name_size == 0u ||
+            df->name_size >= NVMTL_AIR_SEM_MAX_NAME)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                               df->bit_off);
+        for (uint32_t i = 0; i < df->name_size; i++) {
+            const uint8_t c = sem->strtab[df->name_offset + i];
+            if (c == 0u || c < 0x21u || c > 0x7eu)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                                   df->bit_off);
+            if ((sem->flags & (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
+                               NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS)) &&
+                !nv_sem_name_char_ok(c, i == 0u))
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                                   df->bit_off);
+            fn->name[i] = (char)c;
+        }
+        fn->name[df->name_size] = 0;
     }
-    fn->name[sem->func_name_size] = 0;
+    for (uint32_t d = 0; d < sem->func_decl_count; d++) {
+        const nv_func_decl_t *decl = &sem->func_decls[d];
+        if ((uint64_t)decl->partition_offset > sem->strtab_len)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                               decl->bit_off);
+        if ((uint64_t)decl->name_offset + decl->name_size > sem->strtab_len ||
+            decl->name_size == 0u ||
+            decl->name_size >= NVMTL_AIR_SEM_MAX_NAME)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                               decl->bit_off);
+        for (uint32_t i = 0; i < decl->name_size; i++) {
+            const uint8_t c = sem->strtab[decl->name_offset + i];
+            if (c == 0u || c < 0x21u || c > 0x7eu)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                                   decl->bit_off);
+            if ((sem->flags & (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
+                               NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS)) &&
+                !nv_sem_name_char_ok(c, i == 0u))
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_FUNCTION,
+                                   decl->bit_off);
+        }
+    }
+    for (uint32_t i = 0; i < mod->global_count; i++) {
+        nvmtl_air_sem_global_t *g = &mod->globals[i];
+        if (g->section_id > mod->section_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        if ((uint64_t)g->name_offset + g->name_size > sem->strtab_len)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        if (g->name_table_end > sem->strtab_len)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        if (!g->has_initializer) continue;
+        if (g->initializer_value_id >= mod->value_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        const nvmtl_air_sem_value_t *v =
+            &mod->values[g->initializer_value_id];
+        if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT ||
+            v->index >= mod->const_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+        if (c->type_id != g->type_id)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        if (!c->executable)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        g->initializer_const_index = v->index;
+    }
     for (uint32_t i = 0; i < mod->md_count; i++) {
         nvmtl_air_sem_md_t *m = &mod->metadata[i];
         if (m->kind == NVMTL_AIR_SEM_MD_NODE) {
             for (uint32_t j = 0; j < m->operand_count; j++) {
-                if (m->operands[j] >= 0 &&
-                    (uint32_t)m->operands[j] >= mod->md_count)
+                int32_t opidx = -1;
+                if (!nv_sem_md_operand_at(mod, m, j, &opidx) ||
+                    (opidx >= 0 && (uint32_t)opidx >= mod->md_count))
                     return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
-                                       NV_BLOCK_METADATA, NV_MD_CODE_NODE, 0);
+                                       NV_BLOCK_METADATA,
+                                       nv_sem_md_entry_record_code(sem, i), 0);
             }
         } else if (m->kind == NVMTL_AIR_SEM_MD_VALUE) {
             if (m->value_id >= mod->value_count)
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                    NV_BLOCK_METADATA, NV_MD_CODE_VALUE, 0);
+        }
+    }
+    for (uint32_t i = 0; i < mod->md_attachment_count; i++) {
+        const nvmtl_air_sem_md_attachment_t *at = &mod->md_attachments[i];
+        if (at->kind_id >= mod->metadata_kind_count ||
+            at->metadata_index >= mod->md_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_METADATA_ATTACHMENT,
+                               NV_MD_CODE_ATTACHMENT, 0);
+    }
+    /* Item 376 (ported from Item 370 via Item 373): every named metadata
+     * binding must have an in-range, non-empty ref list whose 0-based metadata
+     * indices all name metadata NODE entries (strings, values and
+     * distinct/unknown kinds are wrong-domain refs). */
+    if (mod->md_named_count == 0u ||
+        mod->md_named_count > NVMTL_AIR_SEM_MAX_MD_NAMED ||
+        mod->md_named_ref_count > NVMTL_AIR_SEM_MAX_MD_NAMED_REFS)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
+    for (uint32_t i = 0; i < mod->md_named_count; i++) {
+        const nvmtl_air_sem_md_named_t *b = &mod->md_named[i];
+        if (b->name[0] == 0 || b->ref_count == 0u ||
+            (uint64_t)b->ref_offset + b->ref_count > mod->md_named_ref_count)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
+        for (uint32_t j = 0; j < b->ref_count; j++) {
+            const uint32_t idx = mod->md_named_refs[b->ref_offset + j];
+            if (idx >= mod->md_count ||
+                mod->metadata[idx].kind != NVMTL_AIR_SEM_MD_NODE)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
         }
     }
     if (!sem->named_seen || sem->named_stage == NVMTL_AIR_SEM_STAGE_NONE)
@@ -3051,9 +8105,10 @@ static int nv_sem_finalize(nv_state_t *s)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
     const uint32_t entry_func = mod->values[fnv->value_id].index;
-    if (entry_func != 0u)
+    if (entry_func == NVMTL_AIR_SEM_NO_INDEX || entry_func >= mod->func_count)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
+    const nvmtl_air_sem_function_t *efn = &mod->functions[entry_func];
     const nvmtl_air_sem_md_t *inputs = &mod->metadata[in_md];
     const nvmtl_air_sem_md_t *outputs = &mod->metadata[out_md];
     if (sem->named_stage == NVMTL_AIR_SEM_STAGE_KERNEL && inputs->operand_count == 0u)
@@ -3064,21 +8119,23 @@ static int nv_sem_finalize(nv_state_t *s)
         outputs->operand_count == 0u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
-    if (inputs->operand_count != fn->param_count)
+    if (inputs->operand_count != efn->param_count)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                            NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
     for (uint32_t i = 0; i < inputs->operand_count; i++) {
-        if (inputs->operands[i] < 0 ||
-            (uint32_t)inputs->operands[i] >= mod->md_count)
+        int32_t opidx = -1;
+        if (!nv_sem_md_operand_at(mod, inputs, i, &opidx) ||
+            opidx < 0 || (uint32_t)opidx >= mod->md_count)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
-        const nvmtl_air_sem_md_t *arg = &mod->metadata[inputs->operands[i]];
+        const nvmtl_air_sem_md_t *arg = &mod->metadata[(uint32_t)opidx];
+        int32_t arg0 = -1;
         if (arg->kind != NVMTL_AIR_SEM_MD_NODE || arg->operand_count < 1u ||
-            arg->operands[0] < 0 ||
-            (uint32_t)arg->operands[0] >= mod->md_count)
+            !nv_sem_md_operand_at(mod, arg, 0u, &arg0) || arg0 < 0 ||
+            (uint32_t)arg0 >= mod->md_count)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
-        const nvmtl_air_sem_md_t *idxmd = &mod->metadata[arg->operands[0]];
+        const nvmtl_air_sem_md_t *idxmd = &mod->metadata[(uint32_t)arg0];
         if (idxmd->kind != NVMTL_AIR_SEM_MD_VALUE ||
             idxmd->value_id >= mod->value_count ||
             mod->values[idxmd->value_id].kind != NVMTL_AIR_SEM_VALUE_CONSTANT)
@@ -3091,15 +8148,26 @@ static int nv_sem_finalize(nv_state_t *s)
                                NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
         const nvmtl_air_sem_const_t *idxconst = &mod->constants[cidx];
         const nvmtl_air_sem_type_t *idxty = &mod->types[idxconst->type_id];
-        if (idxconst->kind != NVMTL_AIR_SEM_CONST_INTEGER ||
-            idxty->kind != NVMTL_AIR_SEM_TYPE_INTEGER ||
-            idxconst->signed_value != (int64_t)i)
+        /* Item 380/383: the integer zero of an integer type may be encoded
+         * either as CST_CODE_INTEGER (record 4) or as CST_CODE_NULL (record
+         * 2). Both are the executable zero value of that integer type (the
+         * constant text emitter renders NULL i32 as "0"); CST_CODE_NULL is
+         * accepted only for the exact integer zero and never for pointer/
+         * non-integer types, non-zero indices or non-executable constants. */
+        const int idxconst_is_zero =
+            (idxconst->kind == NVMTL_AIR_SEM_CONST_NULL);
+        if (idxty->kind != NVMTL_AIR_SEM_TYPE_INTEGER ||
+            !idxconst->executable ||
+            (idxconst->kind != NVMTL_AIR_SEM_CONST_INTEGER &&
+             !idxconst_is_zero) ||
+            (idxconst_is_zero ? 0 : idxconst->signed_value) != (int64_t)i)
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_METADATA, NV_MD_CODE_NAMED_NODE, 0);
     }
     mod->air_entry_node = sem->named_ref;
     mod->air_outputs_node = out_md;
     mod->air_inputs_node = in_md;
+    mod->air_entry_function = entry_func;
     if (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS) {
         const int vrc = nv_sem_validate_buffer_meta(s, inputs, outputs);
         if (vrc)
@@ -3229,6 +8297,7 @@ static int nv_scan_block(nv_state_t *s, nv_reader_t *r, nv_ctx_t *ctx, int is_to
             memset(child, 0, sizeof *child);
             child->block_id = hdr.block_id;
             child->abbrev_width = hdr.abbrev_width;
+            child->block_start_bit = id_bit;
             child->block_end_bit = hdr.end_bit;
             child->blockinfo_target = UINT32_MAX;
             s->info->blocks_total++;
@@ -3552,7 +8621,9 @@ static int nv_tb_type(nv_text_t *tb, const nvmtl_air_sem_module_t *mod, uint32_t
         return NVMTL_AIR_DECODE_OK;
     }
     case NVMTL_AIR_SEM_TYPE_STRUCT: {
-        if (t->field_count == 0u || t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_FIELDS)
+        /* Item 384 (ported canonical Item 327): only the guarded unpacked
+         * anonymous two-field vec4f32 aggregate is representable in text. */
+        if (!nv_sem_type_is_struct2vec4f32(mod, tid))
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_puts(tb, "<{ ");
         for (uint32_t i = 0; i < t->field_count; i++) {
@@ -3613,6 +8684,15 @@ static int nv_tb_const(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
 {
     if (c->type_id >= mod->type_count) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     const nvmtl_air_sem_type_t *t = &mod->types[c->type_id];
+    if (c->kind == NVMTL_AIR_SEM_CONST_UNDEF) {
+        if (!nv_sem_type_is_struct2vec4f32(mod, c->type_id))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        int rc = nv_tb_type(tb, mod, c->type_id);
+        if (rc) return rc;
+        nv_tb_puts(tb, " undef");
+        return NVMTL_AIR_DECODE_OK;
+    }
+    if (!c->executable) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if (c->kind == NVMTL_AIR_SEM_CONST_NULL) {
         if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER) {
             int rc = nv_tb_type(tb, mod, c->type_id);
@@ -3633,15 +8713,14 @@ static int nv_tb_const(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
             nv_tb_puts(tb, " zeroinitializer");
             return NVMTL_AIR_DECODE_OK;
         }
+        if (t->kind == NVMTL_AIR_SEM_TYPE_FLOAT) {
+            /* Item 387: canonical exact spelling of scalar f32 +0.0; the
+             * negative zero 0x80000000 only exists as CONST_FLOAT. */
+            if (t->float_bits != 32u || c->bit_width != 32u || c->bits != 0u)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            return nv_tb_float_scalar(tb, mod, c->type_id, 0u);
+        }
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-    }
-    if (c->kind == NVMTL_AIR_SEM_CONST_UNDEF) {
-        if (t->kind != NVMTL_AIR_SEM_TYPE_STRUCT)
-            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-        int rc = nv_tb_type(tb, mod, c->type_id);
-        if (rc) return rc;
-        nv_tb_puts(tb, " undef");
-        return NVMTL_AIR_DECODE_OK;
     }
     if (c->kind == NVMTL_AIR_SEM_CONST_FLOAT) {
         if (t->kind != NVMTL_AIR_SEM_TYPE_FLOAT || c->bit_width != 32u)
@@ -3739,6 +8818,12 @@ static int nv_tb_value_untyped(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
         nv_tb_printf(tb, "%%%u", inst_name[v->index]);
         return NVMTL_AIR_DECODE_OK;
     }
+    if (v->kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+        if (v->index >= mod->global_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_printf(tb, "@g%u", mod->globals[v->index].value_id);
+        return NVMTL_AIR_DECODE_OK;
+    }
     if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if (v->index >= mod->const_count)
@@ -3748,11 +8833,12 @@ static int nv_tb_value_untyped(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     const nvmtl_air_sem_type_t *t = &mod->types[c->type_id];
     if (c->kind == NVMTL_AIR_SEM_CONST_UNDEF) {
-        if (t->kind != NVMTL_AIR_SEM_TYPE_STRUCT)
+        if (!nv_sem_type_is_struct2vec4f32(mod, c->type_id))
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_puts(tb, "undef");
         return NVMTL_AIR_DECODE_OK;
     }
+    if (!c->executable) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if (c->kind == NVMTL_AIR_SEM_CONST_NULL) {
         if (t->kind == NVMTL_AIR_SEM_TYPE_INTEGER) {
             nv_tb_putc(tb, '0');
@@ -3765,9 +8851,13 @@ static int nv_tb_value_untyped(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     }
     if (c->kind != NVMTL_AIR_SEM_CONST_INTEGER ||
-        t->kind != NVMTL_AIR_SEM_TYPE_INTEGER || t->int_bits < 2u ||
+        t->kind != NVMTL_AIR_SEM_TYPE_INTEGER || t->int_bits == 0u ||
         t->int_bits > 64u)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    if (t->int_bits == 1u) {
+        nv_tb_puts(tb, (c->bits & 1u) ? "true" : "false");
+        return NVMTL_AIR_DECODE_OK;
+    }
     uint64_t bits = c->bits;
     int64_t sv;
     if (t->int_bits == 64u) {
@@ -3787,7 +8877,19 @@ static int nv_tb_value_typed(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
                              const uint32_t *inst_name,
                              const nvmtl_air_sem_value_t *v)
 {
-    const uint32_t tid = nv_sem_value_type_id(mod, fn, v);
+    uint32_t tid;
+    if (v && v->kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+        if (v->index >= mod->global_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const nvmtl_air_sem_global_t *g = &mod->globals[v->index];
+        if (g->addrspace != NV_SEM_GLOBAL_MEM_ADDRSPACE)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        tid = nv_sem_mod_find_pointer_type(mod, g->type_id, g->addrspace);
+        if (tid == NVMTL_AIR_SEM_NO_INDEX)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    } else {
+        tid = nv_sem_value_type_id(mod, fn, v);
+    }
     int rc = nv_tb_type(tb, mod, tid);
     if (rc) return rc;
     nv_tb_putc(tb, ' ');
@@ -3802,11 +8904,16 @@ static int nv_tb_inst_line(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
     if (in->flags & ~(NVMTL_AIR_SEM_INST_FLAG_INBOUNDS |
                       NVMTL_AIR_SEM_INST_FLAG_NUW |
                       NVMTL_AIR_SEM_INST_FLAG_NSW |
-                      NVMTL_AIR_SEM_INST_FLAG_VOLATILE))
+                      NVMTL_AIR_SEM_INST_FLAG_VOLATILE |
+                      NVMTL_AIR_SEM_INST_FLAG_TAIL))
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if (in->align != 0u && (in->align & (in->align - 1u)) != 0u)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-    if (in->kind == NVMTL_AIR_SEM_INST_STORE) {
+    if (in->kind == NVMTL_AIR_SEM_INST_STORE ||
+        in->kind == NVMTL_AIR_SEM_INST_BR ||
+        in->kind == NVMTL_AIR_SEM_INST_CBR ||
+        (in->kind == NVMTL_AIR_SEM_INST_CALL &&
+         in->value_id == NVMTL_AIR_SEM_NO_INDEX)) {
         if (name != NVMTL_AIR_SEM_NO_INDEX)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_puts(tb, "  ");
@@ -3818,16 +8925,52 @@ static int nv_tb_inst_line(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
     }
 
     switch (in->kind) {
+    case NVMTL_AIR_SEM_INST_BR: {
+        if (in->operand_count != 1u || in->value_id != NVMTL_AIR_SEM_NO_INDEX ||
+            in->operands[0].kind != NVMTL_AIR_SEM_VALUE_NONE ||
+            in->operands[0].index >= fn->block_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_printf(tb, "br label %%bb%u\n", in->operands[0].index);
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NVMTL_AIR_SEM_INST_CBR: {
+        if (in->operand_count != 3u || in->value_id != NVMTL_AIR_SEM_NO_INDEX ||
+            in->operands[1].kind != NVMTL_AIR_SEM_VALUE_NONE ||
+            in->operands[2].kind != NVMTL_AIR_SEM_VALUE_NONE ||
+            in->operands[1].index >= fn->block_count ||
+            in->operands[2].index >= fn->block_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const uint32_t ct = nv_sem_value_type_id(mod, fn, &in->operands[0]);
+        if (!nv_sem_type_is_int(mod, ct, 1u))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_puts(tb, "br ");
+        if (nv_tb_value_typed(tb, mod, fn, inst_name, &in->operands[0]))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_printf(tb, ", label %%bb%u, label %%bb%u\n",
+                     in->operands[1].index, in->operands[2].index);
+        return NVMTL_AIR_DECODE_OK;
+    }
     case NVMTL_AIR_SEM_INST_CAST: {
         if (in->operand_count != 1u ||
-            (in->opcode != NVMTL_AIR_SEM_CAST_ZEXT &&
-             in->opcode != NVMTL_AIR_SEM_CAST_SEXT) ||
-            !nv_sem_type_is_int(mod, in->type_id, 64u))
+            (in->opcode != NVMTL_AIR_SEM_CAST_TRUNC &&
+             in->opcode != NVMTL_AIR_SEM_CAST_ZEXT &&
+             in->opcode != NVMTL_AIR_SEM_CAST_SEXT))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        uint32_t dbits = 0u;
+        if (!nv_sem_type_int_bits(mod, in->type_id, &dbits))
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         const uint32_t st = nv_sem_value_type_id(mod, fn, &in->operands[0]);
-        if (!nv_sem_type_is_int(mod, st, 32u))
+        uint32_t sbits = 0u;
+        if (!nv_sem_type_int_bits(mod, st, &sbits))
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-        nv_tb_puts(tb, in->opcode == NVMTL_AIR_SEM_CAST_ZEXT ? "zext " : "sext ");
+        if (in->opcode == NVMTL_AIR_SEM_CAST_TRUNC) {
+            if (dbits >= sbits)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        } else if (dbits != 64u || sbits != 32u) {
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        }
+        nv_tb_puts(tb, in->opcode == NVMTL_AIR_SEM_CAST_TRUNC ? "trunc " :
+                       (in->opcode == NVMTL_AIR_SEM_CAST_ZEXT ? "zext " : "sext "));
         if (nv_tb_value_typed(tb, mod, fn, inst_name, &in->operands[0]))
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_puts(tb, " to ");
@@ -3873,13 +9016,21 @@ static int nv_tb_inst_line(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
     }
     case NVMTL_AIR_SEM_INST_LOAD: {
         if (in->operand_count != 1u ||
-            (in->flags & ~NVMTL_AIR_SEM_INST_FLAG_VOLATILE) != 0u ||
-            !(nv_sem_type_is_int(mod, in->type_id, 32u) ||
-              nv_sem_type_is_vec4f32(mod, in->type_id)))
+            (in->flags & ~NVMTL_AIR_SEM_INST_FLAG_VOLATILE) != 0u)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-        const uint32_t pt = nv_sem_value_type_id(mod, fn, &in->operands[0]);
-        if (!nv_sem_type_is_ptr_as1(mod, pt))
-            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (in->operands[0].kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+            if (in->addrspace != NV_SEM_GLOBAL_MEM_ADDRSPACE ||
+                !nv_sem_global_mem_ref_ok(mod, &in->operands[0], in->type_id, 0,
+                                          NULL, 0))
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        } else {
+            if (!(nv_sem_type_is_int(mod, in->type_id, 32u) ||
+                  nv_sem_type_is_vec4f32(mod, in->type_id)))
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            const uint32_t pt = nv_sem_value_type_id(mod, fn, &in->operands[0]);
+            if (!nv_sem_type_is_ptr_as1(mod, pt))
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        }
         nv_tb_puts(tb, "load ");
         if (in->flags & NVMTL_AIR_SEM_INST_FLAG_VOLATILE) nv_tb_puts(tb, "volatile ");
         if (nv_tb_type(tb, mod, in->type_id)) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
@@ -3887,6 +9038,65 @@ static int nv_tb_inst_line(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
         if (nv_tb_value_typed(tb, mod, fn, inst_name, &in->operands[0]))
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         if (in->align) nv_tb_printf(tb, ", align %u", in->align);
+        nv_tb_putc(tb, '\n');
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NVMTL_AIR_SEM_INST_EXTRACTELT: {
+        if (in->operand_count != 2u || in->value_id == NVMTL_AIR_SEM_NO_INDEX ||
+            in->flags != 0u || in->align != 0u || in->addrspace != 0u)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const nvmtl_air_sem_value_t *agg = &in->operands[0];
+        if (agg->kind != NVMTL_AIR_SEM_VALUE_ARGUMENT &&
+            agg->kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const uint32_t vt = nv_sem_value_type_id(mod, fn, agg);
+        uint32_t elem_type = NVMTL_AIR_SEM_NO_INDEX;
+        if (nv_sem_extractelt_elem_type(mod, vt, &elem_type) !=
+                NVMTL_AIR_DECODE_OK ||
+            elem_type != in->type_id)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (agg->kind == NVMTL_AIR_SEM_VALUE_ARGUMENT &&
+            agg->index >= fn->param_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (agg->kind == NVMTL_AIR_SEM_VALUE_INSTRUCTION &&
+            agg->index >= fn->inst_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const nvmtl_air_sem_type_t *vty = &mod->types[vt];
+        if (nv_sem_extractelt_index(mod, &in->operands[1],
+                                    vty->elem_count) != 1)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_puts(tb, "extractelement ");
+        if (nv_tb_value_typed(tb, mod, fn, inst_name, agg))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_puts(tb, ", ");
+        if (nv_tb_value_typed(tb, mod, fn, inst_name, &in->operands[1]))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_putc(tb, '\n');
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NVMTL_AIR_SEM_INST_LSHR:
+    case NVMTL_AIR_SEM_INST_AND: {
+        uint32_t w = 0u;
+        if (in->operand_count != 2u || in->flags != 0u ||
+            !nv_sem_type_int_bits(mod, in->type_id, &w))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const uint32_t lt = nv_sem_value_type_id(mod, fn, &in->operands[0]);
+        const uint32_t rt = nv_sem_value_type_id(mod, fn, &in->operands[1]);
+        uint32_t lw = 0u, rw = 0u;
+        if (!nv_sem_type_int_bits(mod, lt, &lw) ||
+            !nv_sem_type_int_bits(mod, rt, &rw) || lw != w || rw != w)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (in->kind == NVMTL_AIR_SEM_INST_LSHR &&
+            nv_sem_lshr_shift(mod, &in->operands[1], w) != 1)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_puts(tb, in->kind == NVMTL_AIR_SEM_INST_LSHR ? "lshr " : "and ");
+        if (nv_tb_type(tb, mod, in->type_id)) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_putc(tb, ' ');
+        if (nv_tb_value_untyped(tb, mod, fn, inst_name, &in->operands[0]))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_puts(tb, ", ");
+        if (nv_tb_value_untyped(tb, mod, fn, inst_name, &in->operands[1]))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_putc(tb, '\n');
         return NVMTL_AIR_DECODE_OK;
     }
@@ -3915,13 +9125,25 @@ static int nv_tb_inst_line(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
     }
     case NVMTL_AIR_SEM_INST_STORE: {
         if (in->operand_count != 2u ||
-            (in->flags & ~NVMTL_AIR_SEM_INST_FLAG_VOLATILE) != 0u ||
-            !nv_sem_type_is_int(mod, in->type_id, 32u) ||
-            !nv_sem_type_is_int(mod,
-                                nv_sem_value_type_id(mod, fn, &in->operands[0]), 32u) ||
-            !nv_sem_type_is_ptr_as1(mod,
-                                    nv_sem_value_type_id(mod, fn, &in->operands[1])))
+            (in->flags & ~NVMTL_AIR_SEM_INST_FLAG_VOLATILE) != 0u)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const uint32_t vt = nv_sem_value_type_id(mod, fn, &in->operands[0]);
+        if (in->operands[1].kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR) {
+            /* Read-only addrspace(2): global STOREs are never valid and never
+             * accepted, in particular constants and unproven-writable aliases. */
+            if (in->addrspace != 0u ||
+                !nv_sem_global_mem_ref_ok(mod, &in->operands[1], in->type_id, 1,
+                                          NULL, 0) ||
+                in->operands[1].kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        } else {
+            if (!nv_sem_type_is_int(mod, in->type_id, 32u) ||
+                !nv_sem_type_is_int(mod, vt, 32u) ||
+                !nv_sem_type_is_ptr_as1(mod,
+                                        nv_sem_value_type_id(mod, fn,
+                                                             &in->operands[1])))
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        }
         nv_tb_puts(tb, "store ");
         if (in->flags & NVMTL_AIR_SEM_INST_FLAG_VOLATILE) nv_tb_puts(tb, "volatile ");
         if (nv_tb_type(tb, mod, in->type_id)) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
@@ -3933,6 +9155,48 @@ static int nv_tb_inst_line(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         if (in->align) nv_tb_printf(tb, ", align %u", in->align);
         nv_tb_putc(tb, '\n');
+        return NVMTL_AIR_DECODE_OK;
+    }
+    case NVMTL_AIR_SEM_INST_CALL: {
+        if (in->operand_count < 1u ||
+            in->operand_count > NVMTL_AIR_SEM_MAX_INST_OPERANDS ||
+            (in->flags & ~NVMTL_AIR_SEM_INST_FLAG_TAIL) != 0u ||
+            in->align != 0u || in->addrspace != 0u || in->opcode != 0u ||
+            in->elem_type_id != NVMTL_AIR_SEM_NO_INDEX)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const nvmtl_air_sem_value_t *cv = &in->operands[0];
+        if (cv->kind != NVMTL_AIR_SEM_VALUE_FUNCTION ||
+            cv->index >= mod->value_count ||
+            cv->type_id >= mod->type_count ||
+            mod->values[cv->index].kind != NVMTL_AIR_SEM_VALUE_FUNCTION ||
+            mod->values[cv->index].index != NVMTL_AIR_SEM_NO_INDEX ||
+            mod->values[cv->index].type_id != cv->type_id)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const nvmtl_air_sem_type_t *ft = &mod->types[cv->type_id];
+        if (ft->kind != NVMTL_AIR_SEM_TYPE_FUNCTION ||
+            in->operand_count != 1u + ft->param_count ||
+            in->type_id != ft->ret_type)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (in->type_id >= mod->type_count)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        const int is_void =
+            (mod->types[in->type_id].kind == NVMTL_AIR_SEM_TYPE_VOID);
+        if ((in->value_id == NVMTL_AIR_SEM_NO_INDEX) != is_void)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (in->flags & NVMTL_AIR_SEM_INST_FLAG_TAIL) nv_tb_puts(tb, "tail ");
+        nv_tb_puts(tb, "call ");
+        if (nv_tb_type(tb, mod, in->type_id))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_printf(tb, " @f%u(", cv->index);
+        for (uint32_t i = 0u; i < ft->param_count; i++) {
+            if (i) nv_tb_puts(tb, ", ");
+            if (nv_sem_value_type_id(mod, fn, &in->operands[1u + i]) !=
+                    ft->param_types[i] ||
+                nv_tb_value_typed(tb, mod, fn, inst_name,
+                                  &in->operands[1u + i]))
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        }
+        nv_tb_puts(tb, ")\n");
         return NVMTL_AIR_DECODE_OK;
     }
     case NVMTL_AIR_SEM_INST_INSERTVALUE: {
@@ -3999,9 +9263,16 @@ int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
     tb.cap = out_cap;
     tb.len = 0u;
     tb.overflow = 0;
-    if (mod->func_count != 1u || mod->type_count == 0u)
+    if (mod->func_count == 0u ||
+        mod->func_count > NVMTL_AIR_SEM_MAX_FUNCTION_DEFS ||
+        mod->type_count == 0u)
         goto invalid;
 
+    if (mod->has_source_filename) {
+        nv_tb_puts(&tb, "source_filename = \"");
+        nv_tb_escaped(&tb, mod->source_filename);
+        nv_tb_puts(&tb, "\"\n");
+    }
     if (mod->has_triple) {
         nv_tb_puts(&tb, "target triple = \"");
         nv_tb_escaped(&tb, mod->triple);
@@ -4012,22 +9283,44 @@ int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
         nv_tb_escaped(&tb, mod->datalayout);
         nv_tb_puts(&tb, "\"\n");
     }
-    if (mod->has_triple || mod->has_datalayout) nv_tb_putc(&tb, '\n');
+    if (mod->has_source_filename || mod->has_triple || mod->has_datalayout)
+        nv_tb_putc(&tb, '\n');
 
-    const nvmtl_air_sem_function_t *fn = &mod->functions[0];
+    for (uint32_t fi = 0; fi < mod->func_count; fi++) {
+    const nvmtl_air_sem_function_t *fn = &mod->functions[fi];
     if (fn->inst_count > NVMTL_AIR_SEM_MAX_INSTRS) goto invalid;
+    if (fn->block_count == 0u ||
+        fn->block_count > NVMTL_AIR_SEM_MAX_BLOCKS) goto invalid;
     uint32_t inst_name[NVMTL_AIR_SEM_MAX_INSTRS];
     for (uint32_t i = 0; i < NVMTL_AIR_SEM_MAX_INSTRS; i++)
         inst_name[i] = NVMTL_AIR_SEM_NO_INDEX;
     uint32_t next_name = fn->param_count;
+    uint32_t branch_count = 0u;
     for (uint32_t i = 0; i < fn->inst_count; i++) {
         if (fn->insts[i].kind == NVMTL_AIR_SEM_INST_STORE) continue;
+        if (fn->insts[i].kind == NVMTL_AIR_SEM_INST_BR ||
+            fn->insts[i].kind == NVMTL_AIR_SEM_INST_CBR) {
+            branch_count++;
+            continue;
+        }
+        if (fn->insts[i].kind == NVMTL_AIR_SEM_INST_CALL &&
+            fn->insts[i].value_id == NVMTL_AIR_SEM_NO_INDEX)
+            continue;
         if (next_name == UINT32_MAX) goto invalid;
         inst_name[i] = next_name++;
     }
+    if (fn->block_count > 1u && branch_count != fn->block_count - 1u)
+        goto invalid;
     nv_tb_puts(&tb, "define ");
     if (fn->linkage == NVMTL_AIR_SEM_LINK_INTERNAL) nv_tb_puts(&tb, "internal ");
     else if (fn->linkage != NVMTL_AIR_SEM_LINK_EXTERNAL) goto invalid;
+    if (fn->dso_local > 1u) goto invalid;
+    if (fn->dso_local) nv_tb_puts(&tb, "dso_local ");
+    if (fn->visibility == 1u) nv_tb_puts(&tb, "hidden ");
+    else if (fn->visibility == 2u) nv_tb_puts(&tb, "protected ");
+    else if (fn->visibility != 0u) goto invalid;
+    if (fn->calling_conv == 8u) nv_tb_puts(&tb, "fastcc ");
+    else if (fn->calling_conv != 0u) goto invalid;
     if (nv_tb_type(&tb, mod, fn->ret_type)) goto invalid;
     nv_tb_puts(&tb, " @");
     nv_tb_puts(&tb, fn->name);
@@ -4037,14 +9330,39 @@ int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
         if (nv_tb_type(&tb, mod, fn->param_types[i])) goto invalid;
         nv_tb_printf(&tb, " %%%u", i);
     }
-    nv_tb_puts(&tb, ") {\nentry:\n");
+    nv_tb_putc(&tb, ')');
+    if (fn->unnamed_addr == 1u) nv_tb_puts(&tb, " unnamed_addr");
+    else if (fn->unnamed_addr == 2u) nv_tb_puts(&tb, " local_unnamed_addr");
+    else if (fn->unnamed_addr != 0u) goto invalid;
+    if (fn->section_id != 0u) {
+        if (fn->section_id > mod->section_count) goto invalid;
+        nv_tb_puts(&tb, " section \"");
+        nv_tb_escaped(&tb, mod->sections[fn->section_id - 1u]);
+        nv_tb_putc(&tb, '"');
+    }
+    if (fn->alignment != 0u) {
+        if (fn->alignment > (1ULL << 32) ||
+            (fn->alignment & (fn->alignment - 1u)) != 0u)
+            goto invalid;
+        nv_tb_printf(&tb, " align %llu",
+                     (unsigned long long)fn->alignment);
+    }
+    nv_tb_puts(&tb, " {\nentry:\n");
+    uint32_t cur_block = 0u;
     if (fn->inst_count > 0u) {
         for (uint32_t i = 0; i < fn->inst_count; i++) {
-            if (nv_tb_inst_line(&tb, mod, fn, inst_name, &fn->insts[i],
-                                inst_name[i]))
+            const nvmtl_air_sem_inst_t *in = &fn->insts[i];
+            if (nv_tb_inst_line(&tb, mod, fn, inst_name, in, inst_name[i]))
                 goto invalid;
+            if (in->kind == NVMTL_AIR_SEM_INST_BR ||
+                in->kind == NVMTL_AIR_SEM_INST_CBR) {
+                cur_block++;
+                if (cur_block >= fn->block_count) goto invalid;
+                nv_tb_printf(&tb, "bb%u:\n", cur_block);
+            }
         }
     }
+    if (cur_block != fn->block_count - 1u) goto invalid;
     nv_tb_puts(&tb, "  ret ");
     if (fn->return_void) {
         nv_tb_puts(&tb, "void\n");
@@ -4067,14 +9385,15 @@ int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
             break;
         }
         if (!printed) {
-            if (fn->return_value_id < mod->value_count) goto invalid;
-            const uint32_t arg_index = fn->return_value_id - mod->value_count;
+            if (fn->return_value_id < fn->value_base) goto invalid;
+            const uint32_t arg_index = fn->return_value_id - fn->value_base;
             if (arg_index >= fn->param_count) goto invalid;
             if (nv_tb_type(&tb, mod, fn->return_type_id)) goto invalid;
             nv_tb_printf(&tb, " %%%u\n", arg_index);
         }
     }
     nv_tb_puts(&tb, "}\n\n");
+    }
 
     if (mod->air_stage == NVMTL_AIR_SEM_STAGE_NONE ||
         mod->air_entry_node >= mod->md_count ||
@@ -4090,16 +9409,45 @@ int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
     }
     if (mod->air_entry_name[0] == 0)
         goto invalid;
-    nv_tb_putc(&tb, '!');
-    nv_tb_puts(&tb, mod->air_entry_name);
-    nv_tb_printf(&tb, " = !{!%u}\n", md_text[mod->air_entry_node]);
+    if (mod->md_named_count == 0u ||
+        mod->md_named_count > NVMTL_AIR_SEM_MAX_MD_NAMED ||
+        mod->md_named_ref_count > NVMTL_AIR_SEM_MAX_MD_NAMED_REFS)
+        goto invalid;
+    int stage_named = 0;
+    for (uint32_t bi = 0; bi < mod->md_named_count; bi++) {
+        const nvmtl_air_sem_md_named_t *b = &mod->md_named[bi];
+        if (b->name[0] == 0 || b->ref_count == 0u ||
+            (uint64_t)b->ref_offset + b->ref_count > mod->md_named_ref_count)
+            goto invalid;
+        nv_tb_putc(&tb, '!');
+        nv_tb_puts(&tb, b->name);
+        nv_tb_puts(&tb, " = !{");
+        for (uint32_t j = 0; j < b->ref_count; j++) {
+            const uint32_t idx = mod->md_named_refs[b->ref_offset + j];
+            if (idx >= mod->md_count ||
+                mod->metadata[idx].kind != NVMTL_AIR_SEM_MD_NODE ||
+                md_text[idx] == NVMTL_AIR_SEM_NO_INDEX)
+                goto invalid;
+            if (j) nv_tb_puts(&tb, ", ");
+            nv_tb_printf(&tb, "!%u", md_text[idx]);
+        }
+        nv_tb_puts(&tb, "}\n");
+        if (b->ref_count == 1u &&
+            mod->md_named_refs[b->ref_offset] == mod->air_entry_node &&
+            strcmp(b->name, mod->air_entry_name) == 0)
+            stage_named = 1;
+    }
+    if (!stage_named)
+        goto invalid;
     for (uint32_t i = 0; i < mod->md_count; i++) {
         if (mod->metadata[i].kind != NVMTL_AIR_SEM_MD_NODE) continue;
         nv_tb_printf(&tb, "!%u = !{", md_text[i]);
         const nvmtl_air_sem_md_t *m = &mod->metadata[i];
         for (uint32_t j = 0; j < m->operand_count; j++) {
+            int32_t opidx = -1;
             if (j) nv_tb_puts(&tb, ", ");
-            if (nv_tb_md_operand(&tb, mod, md_text, m->operands[j])) goto invalid;
+            if (!nv_sem_md_operand_at(mod, m, j, &opidx) ||
+                nv_tb_md_operand(&tb, mod, md_text, opidx)) goto invalid;
         }
         nv_tb_puts(&tb, "}\n");
     }
@@ -4116,6 +9464,76 @@ invalid:
     out[0] = 0;
     if (err) err->status = NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+}
+
+/* Overflow-checked allocation wrapper: rejects zero/overflowing byte size
+ * before calling calloc; callers free both decoder allocations on NOMEM. */
+static void *nv_checked_calloc(size_t count, size_t size)
+{
+    if (count == 0u || size == 0u) return NULL;
+    if (count > SIZE_MAX / size) return NULL;
+    return calloc(count, size);
+}
+
+/* Item 395: post-finalize ambiguous-alias closure. nv_sem_finalize itself
+ * keeps its Item 385/388 body unchanged; this separate check runs only after a
+ * successful finalize, when the STRTAB block is present and every global name
+ * span has been bounds-validated. Any overlapping/identical name span or
+ * equal symbol bytes at distinct offsets is an ambiguous alias declaration and
+ * fails closed (an alias spelling cannot bypass the read-only STORE refusal
+ * or initialization evidence). */
+static int nv_sem_check_global_aliases(nv_state_t *s)
+{
+    if (!s || !s->sem) return NVMTL_AIR_DECODE_ERR_ARG;
+    nv_sem_state_t *sem = s->sem;
+    const nvmtl_air_sem_module_t *mod = &sem->mod;
+    /* Only globals actually referenced by an admitted LOAD need the alias
+     * closure; unrelated declarations (budget fixtures) keep their existing
+     * contract and are not rejected merely for sharing a placeholder name. */
+    uint8_t used[NVMTL_AIR_SEM_MAX_GLOBALS];
+    memset(used, 0, sizeof used);
+    int any_used = 0;
+    for (uint32_t fi = 0u; fi < mod->func_count; fi++) {
+        const nvmtl_air_sem_function_t *fn = &mod->functions[fi];
+        for (uint32_t ii = 0u; ii < fn->inst_count; ii++) {
+            const nvmtl_air_sem_inst_t *in = &fn->insts[ii];
+            if (in->kind == NVMTL_AIR_SEM_INST_LOAD &&
+                in->operands[0].kind == NVMTL_AIR_SEM_VALUE_GLOBALVAR &&
+                in->operands[0].index < NVMTL_AIR_SEM_MAX_GLOBALS) {
+                used[in->operands[0].index] = 1u;
+                any_used = 1;
+            }
+        }
+    }
+    if (!any_used) return NVMTL_AIR_DECODE_OK;
+    if (!sem->strtab_seen || !sem->strtab)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+    for (uint32_t i = 0u; i < mod->global_count; i++) {
+        if (!used[i]) continue;
+        const nvmtl_air_sem_global_t *g = &mod->globals[i];
+        if (g->name_size == 0u ||
+            (uint64_t)g->name_offset + g->name_size > sem->strtab_len)
+            return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                               NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        for (uint32_t j = 0u; j < mod->global_count; j++) {
+            if (j == i) continue;
+            const nvmtl_air_sem_global_t *h = &mod->globals[j];
+            if (h->name_size == 0u ||
+                (uint64_t)h->name_offset + h->name_size > sem->strtab_len)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+            const uint64_t gb = g->name_offset, ge = gb + g->name_size;
+            const uint64_t hb = h->name_offset, he = hb + h->name_size;
+            if ((hb < ge && gb < he) ||
+                (g->name_size == h->name_size &&
+                 memcmp(sem->strtab + g->name_offset,
+                        sem->strtab + h->name_offset, g->name_size) == 0))
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_MODULE, NV_MODULE_CODE_GLOBALVAR, 0);
+        }
+    }
+    return NVMTL_AIR_DECODE_OK;
 }
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
@@ -4161,8 +9579,8 @@ int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
         if (err) err->status = NVMTL_AIR_DECODE_ERR_TRUNCATED;
         return NVMTL_AIR_DECODE_ERR_TRUNCATED;
     }
-    nv_state_t *s = (nv_state_t *)calloc(1u, sizeof *s);
-    nv_sem_state_t *sem = (nv_sem_state_t *)calloc(1u, sizeof *sem);
+    nv_state_t *s = (nv_state_t *)nv_checked_calloc(1u, sizeof *s);
+    nv_sem_state_t *sem = (nv_sem_state_t *)nv_checked_calloc(1u, sizeof *sem);
     if (!s || !sem) {
         free(s);
         free(sem);
@@ -4187,6 +9605,7 @@ int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
         s->depth = 1u;
         rc = nv_scan_block(s, &r, top, 1);
         if (rc == NVMTL_AIR_DECODE_OK) rc = nv_sem_finalize(s);
+        if (rc == NVMTL_AIR_DECODE_OK) rc = nv_sem_check_global_aliases(s);
         if (rc == NVMTL_AIR_DECODE_OK) {
             *mod = sem->mod;
             if (err) {
@@ -4237,5 +9656,1439 @@ const char *nvmtl_air_decode_status_str(int status)
     case NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC: return "unsupported semantic construct";
     case NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT:     return "semantic limit";
     default:                                       return "unknown";
+    }
+}
+
+/* ---- Item 390: independent read-only bounded descriptor parser -----------
+ *
+ * The parser below operates only on a caller-provided decoded module. It has
+ * no I/O, environment, allocation, cache or dynamic-loading side effects and
+ * never writes through the module pointer. Every descriptor role is derived
+ * from validated operand evidence (metadata kind, i32 constant type, key tags,
+ * literal grammar, module type table, function signature and named metadata),
+ * never from an input SHA, path or entry name. Missing/duplicate/ambiguous
+ * evidence fails closed with a negative status and a fully zeroed result.
+ */
+#define NV_DESC_OK  NVMTL_AIR_DESCRIPTOR_OK
+
+typedef struct {
+    unsigned semantic;
+    unsigned generated;
+    unsigned type_key;
+    unsigned name_key;
+    unsigned unused_key;
+    unsigned loc_key;
+    unsigned as_key;
+    unsigned size_key;
+    unsigned align_key;
+    unsigned rt_key;
+    unsigned pos_key;
+    unsigned vo_key;
+    unsigned fi_key;
+    unsigned buf_key;
+    unsigned vid_key;
+    unsigned tpg_key;
+    unsigned interp;
+    unsigned persp;
+    unsigned access;
+} nv_desc_tokens_t;
+
+static int nv_desc_operand(const nvmtl_air_sem_module_t *mod,
+                           const nvmtl_air_sem_md_t *node, uint32_t i,
+                           int32_t *out)
+{
+    if (!mod || !node || !out) return NVMTL_AIR_DESCRIPTOR_ERR_ARGUMENT;
+    if (i >= node->operand_count) return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+    if (node->operand_count <= NVMTL_AIR_SEM_MAX_MD_OPERANDS) {
+        *out = node->operands[i];
+        return NV_DESC_OK;
+    }
+    if (node->node_operand_offset == NVMTL_AIR_SEM_NO_INDEX)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const uint64_t off = (uint64_t)node->node_operand_offset + (uint64_t)i;
+    if (off >= mod->md_node_operand_pool_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    *out = mod->md_node_operand_pool[off];
+    return NV_DESC_OK;
+}
+
+static int nv_desc_md_node(const nvmtl_air_sem_module_t *mod, int32_t idx,
+                           const nvmtl_air_sem_md_t **out)
+{
+    if (idx < 0 || (uint32_t)idx >= mod->md_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    *out = &mod->metadata[(uint32_t)idx];
+    return NV_DESC_OK;
+}
+
+static int nv_desc_md_string(const nvmtl_air_sem_module_t *mod, int32_t idx,
+                             const char **out, int *is_str)
+{
+    *out = NULL;
+    *is_str = 0;
+    if (idx < 0 || (uint32_t)idx >= mod->md_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const nvmtl_air_sem_md_t *m = &mod->metadata[(uint32_t)idx];
+    if (m->kind != NVMTL_AIR_SEM_MD_STRING) return NV_DESC_OK;
+    if (memchr(m->string, 0, sizeof m->string) == NULL)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    *out = m->string;
+    *is_str = 1;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_operand_string(const nvmtl_air_sem_module_t *mod,
+                                  const nvmtl_air_sem_md_t *node, uint32_t i,
+                                  const char **out, int *is_str)
+{
+    int32_t idx = -1;
+    int rc = nv_desc_operand(mod, node, i, &idx);
+    if (rc) return rc;
+    return nv_desc_md_string(mod, idx, out, is_str);
+}
+
+static int nv_desc_resolve_i32_const(const nvmtl_air_sem_module_t *mod,
+                                     int32_t md_idx, int32_t *out)
+{
+    if (!out) return NVMTL_AIR_DESCRIPTOR_ERR_ARGUMENT;
+    if (md_idx < 0 || (uint32_t)md_idx >= mod->md_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const nvmtl_air_sem_md_t *m = &mod->metadata[(uint32_t)md_idx];
+    if (m->kind != NVMTL_AIR_SEM_MD_VALUE)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    if (m->value_type_id >= mod->type_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const nvmtl_air_sem_type_t *vt = &mod->types[m->value_type_id];
+    if (vt->kind != NVMTL_AIR_SEM_TYPE_INTEGER || vt->int_bits != 32u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    if (m->value_id >= mod->value_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const nvmtl_air_sem_value_t *v = &mod->values[m->value_id];
+    if (v->type_id != m->value_type_id)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    if (v->index >= mod->const_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    if (c->type_id >= mod->type_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    if (c->type_id != m->value_type_id)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    const nvmtl_air_sem_type_t *ct = &mod->types[c->type_id];
+    if (ct->kind != NVMTL_AIR_SEM_TYPE_INTEGER || ct->int_bits != 32u ||
+        c->bit_width != 32u || !c->executable)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    if (c->kind == NVMTL_AIR_SEM_CONST_INTEGER) {
+        if (c->signed_value < INT32_MIN || c->signed_value > INT32_MAX)
+            return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+        *out = (int32_t)c->signed_value;
+        return NV_DESC_OK;
+    }
+    if (c->kind == NVMTL_AIR_SEM_CONST_NULL && c->bits == 0u &&
+        c->signed_value == 0) {
+        *out = 0;
+        return NV_DESC_OK;
+    }
+    return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+}
+
+static int nv_desc_operand_i32(const nvmtl_air_sem_module_t *mod,
+                               const nvmtl_air_sem_md_t *node, uint32_t i,
+                               int32_t *out)
+{
+    int32_t idx = -1;
+    int rc = nv_desc_operand(mod, node, i, &idx);
+    if (rc) return rc;
+    return nv_desc_resolve_i32_const(mod, idx, out);
+}
+
+static int nv_desc_op_is_key(const nvmtl_air_sem_module_t *mod,
+                             const nvmtl_air_sem_md_t *node, uint32_t i,
+                             const char *key, int *ok)
+{
+    const char *s = NULL;
+    int is_str = 0;
+    int rc = nv_desc_operand_string(mod, node, i, &s, &is_str);
+    if (rc) return rc;
+    *ok = (is_str && s && strcmp(s, key) == 0);
+    return NV_DESC_OK;
+}
+
+static int nv_desc_generated_valid(const char *s)
+{
+    if (!s) return 0;
+    const size_t n = strlen(s);
+    if (n < 12u || strncmp(s, "generated(", 10u) != 0 || s[n - 1u] != ')')
+        return 0;
+    for (size_t i = 10u; i + 1u < n; i++) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x21u || c > 0x7eu || c == '"' || c == '\\' || c == ')')
+            return 0;
+    }
+    return 1;
+}
+
+static int nv_desc_scan_tokens(const nvmtl_air_sem_module_t *mod,
+                               const nvmtl_air_sem_md_t *node,
+                               nv_desc_tokens_t *t)
+{
+    memset(t, 0, sizeof *t);
+    for (uint32_t i = 0; i < node->operand_count; i++) {
+        const char *s = NULL;
+        int is_str = 0;
+        int rc = nv_desc_operand_string(mod, node, i, &s, &is_str);
+        if (rc) return rc;
+        if (!is_str) continue;
+        unsigned *counter = NULL;
+        if (strcmp(s, "air.position") == 0) {
+            t->pos_key++; t->semantic++;
+        } else if (strcmp(s, "air.fragment_input") == 0) {
+            t->fi_key++; t->semantic++;
+        } else if (strcmp(s, "air.buffer") == 0) {
+            t->buf_key++; t->semantic++;
+        } else if (strcmp(s, "air.vertex_id") == 0) {
+            t->vid_key++; t->semantic++;
+        } else if (strcmp(s, "air.thread_position_in_grid") == 0) {
+            t->tpg_key++; t->semantic++;
+        } else if (strcmp(s, "air.render_target") == 0) {
+            t->rt_key++; t->semantic++;
+        } else if (strcmp(s, "air.vertex_output") == 0) {
+            t->vo_key++; t->semantic++;
+        } else if (strcmp(s, "air.arg_type_name") == 0) {
+            t->type_key++; counter = &t->type_key;
+        } else if (strcmp(s, "air.arg_name") == 0) {
+            t->name_key++; counter = &t->name_key;
+        } else if (strcmp(s, "air.arg_unused") == 0) {
+            t->unused_key++; counter = &t->unused_key;
+        } else if (strcmp(s, "air.location_index") == 0) {
+            t->loc_key++; counter = &t->loc_key;
+        } else if (strcmp(s, "air.address_space") == 0) {
+            t->as_key++; counter = &t->as_key;
+        } else if (strcmp(s, "air.arg_type_size") == 0) {
+            t->size_key++; counter = &t->size_key;
+        } else if (strcmp(s, "air.arg_type_align_size") == 0) {
+            t->align_key++; counter = &t->align_key;
+        } else if (strcmp(s, "air.center") == 0 ||
+                   strcmp(s, "air.centroid") == 0 ||
+                   strcmp(s, "air.sample") == 0 ||
+                   strcmp(s, "air.flat") == 0) {
+            t->interp++; counter = &t->interp;
+        } else if (strcmp(s, "air.perspective") == 0 ||
+                   strcmp(s, "air.no_perspective") == 0) {
+            t->persp++; counter = &t->persp;
+        } else if (strcmp(s, "air.read") == 0 ||
+                   strcmp(s, "air.write") == 0 ||
+                   strcmp(s, "air.read_write") == 0) {
+            t->access++; counter = &t->access;
+        } else if (strncmp(s, "generated(", 10u) == 0) {
+            if (!nv_desc_generated_valid(s))
+                return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            t->generated++; counter = &t->generated;
+        } else if (strncmp(s, "air.", 4u) == 0) {
+            return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+        }
+        if (counter && *counter > 1u)
+            return NVMTL_AIR_DESCRIPTOR_ERR_DUPLICATE;
+    }
+    if (t->semantic > 1u) return NVMTL_AIR_DESCRIPTOR_ERR_DUPLICATE;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_copy_string(char *dst, size_t cap, const char *src)
+{
+    if (!src || !dst || cap == 0u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const size_t n = strlen(src);
+    if (n == 0u) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (n >= cap) return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+    memcpy(dst, src, n + 1u);
+    return NV_DESC_OK;
+}
+
+static int nv_desc_valid_name(const char *s, size_t cap)
+{
+    if (!s || !s[0]) return 0;
+    size_t n = 0;
+    for (; s[n] != 0; n++) {
+        const unsigned char c = (unsigned char)s[n];
+        if (n + 1u >= cap) return 0;
+        if (c < 0x21u || c > 0x7eu || c == '"' || c == '\\') return 0;
+    }
+    return n > 0u;
+}
+
+static int nv_desc_valid_type_name(const char *s, size_t cap)
+{
+    if (!s || !s[0]) return 0;
+    size_t n = 0;
+    for (; s[n] != 0; n++) {
+        const unsigned char c = (unsigned char)s[n];
+        if (n + 1u >= cap) return 0;
+        if (c < 0x20u || c > 0x7eu || c == '"' || c == '\\') return 0;
+    }
+    return n > 0u;
+}
+
+static int nv_desc_type_is_float32(const nvmtl_air_sem_module_t *mod,
+                                   uint32_t tid)
+{
+    if (tid >= mod->type_count) return 0;
+    const nvmtl_air_sem_type_t *t = &mod->types[tid];
+    return t->kind == NVMTL_AIR_SEM_TYPE_FLOAT && t->float_bits == 32u;
+}
+
+static int nv_desc_type_is_ptr(const nvmtl_air_sem_module_t *mod, uint32_t tid)
+{
+    if (tid >= mod->type_count) return 0;
+    return mod->types[tid].kind == NVMTL_AIR_SEM_TYPE_POINTER;
+}
+
+/* Known AIR textual type-name predicate. Returns 1 on a shape match,
+ * 0 otherwise; *known is set to 1 only for a recognised spelling. */
+static int nv_desc_type_predicate(const nvmtl_air_sem_module_t *mod,
+                                  const nvmtl_air_sem_type_t *t,
+                                  const char *name, int *known)
+{
+    *known = 1;
+    if (strcmp(name, "float") == 0)
+        return t->kind == NVMTL_AIR_SEM_TYPE_FLOAT && t->float_bits == 32u;
+    if (strcmp(name, "half") == 0)
+        return t->kind == NVMTL_AIR_SEM_TYPE_HALF && t->float_bits == 16u;
+    if (strcmp(name, "float2") == 0 || strcmp(name, "float3") == 0 ||
+        strcmp(name, "float4") == 0) {
+        const uint32_t lanes = (uint32_t)(name[5] - '0');
+        return t->kind == NVMTL_AIR_SEM_TYPE_VECTOR && t->elem_count == lanes &&
+               nv_desc_type_is_float32(mod, t->elem_type);
+    }
+    if (strcmp(name, "int") == 0 || strcmp(name, "uint") == 0 ||
+        strcmp(name, "i32") == 0 || strcmp(name, "u32") == 0)
+        return t->kind == NVMTL_AIR_SEM_TYPE_INTEGER && t->int_bits == 32u;
+    if (strcmp(name, "short") == 0 || strcmp(name, "ushort") == 0 ||
+        strcmp(name, "i16") == 0 || strcmp(name, "u16") == 0)
+        return t->kind == NVMTL_AIR_SEM_TYPE_INTEGER && t->int_bits == 16u;
+    if (strcmp(name, "char") == 0 || strcmp(name, "uchar") == 0 ||
+        strcmp(name, "i8") == 0 || strcmp(name, "u8") == 0)
+        return t->kind == NVMTL_AIR_SEM_TYPE_INTEGER && t->int_bits == 8u;
+    if (strcmp(name, "long") == 0 || strcmp(name, "ulong") == 0 ||
+        strcmp(name, "i64") == 0 || strcmp(name, "u64") == 0)
+        return t->kind == NVMTL_AIR_SEM_TYPE_INTEGER && t->int_bits == 64u;
+    *known = 0;
+    return 0;
+}
+
+static int nv_desc_check_type_name(const nvmtl_air_sem_module_t *mod,
+                                   uint32_t tid, const char *name)
+{
+    if (tid >= mod->type_count) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    int known = 0;
+    const int ok = nv_desc_type_predicate(mod, &mod->types[tid], name, &known);
+    if (!known) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    return ok ? NV_DESC_OK : NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+}
+
+static int nv_desc_known_type_name(const char *name)
+{
+    static const char *const k_names[] = {
+        "float", "half", "float2", "float3", "float4",
+        "int", "uint", "i32", "u32", "short", "ushort", "i16", "u16",
+        "char", "uchar", "i8", "u8", "long", "ulong", "i64", "u64"
+    };
+    for (size_t i = 0; i < sizeof k_names / sizeof k_names[0]; i++) {
+        if (strcmp(name, k_names[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int nv_desc_resolve_named_type(const nvmtl_air_sem_module_t *mod,
+                                      const char *name, uint32_t *tid_out)
+{
+    if (!nv_desc_known_type_name(name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    uint32_t found = NVMTL_AIR_SEM_NO_INDEX;
+    uint32_t matches = 0u;
+    for (uint32_t i = 0; i < mod->type_count; i++) {
+        int k = 0;
+        if (nv_desc_type_predicate(mod, &mod->types[i], name, &k) && k) {
+            found = i;
+            matches++;
+        }
+    }
+    if (matches != 1u) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    *tid_out = found;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_interp_token(const char *s, uint32_t *out)
+{
+    if (strcmp(s, "air.center") == 0) { *out = NVMTL_AIR_DESCRIPTOR_INTERP_CENTER; return NV_DESC_OK; }
+    if (strcmp(s, "air.centroid") == 0) { *out = NVMTL_AIR_DESCRIPTOR_INTERP_CENTROID; return NV_DESC_OK; }
+    if (strcmp(s, "air.sample") == 0) { *out = NVMTL_AIR_DESCRIPTOR_INTERP_SAMPLE; return NV_DESC_OK; }
+    if (strcmp(s, "air.flat") == 0) { *out = NVMTL_AIR_DESCRIPTOR_INTERP_FLAT; return NV_DESC_OK; }
+    return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+}
+
+static int nv_desc_persp_token(const char *s, uint32_t *out)
+{
+    if (strcmp(s, "air.perspective") == 0) { *out = NVMTL_AIR_DESCRIPTOR_PERSP_PERSPECTIVE; return NV_DESC_OK; }
+    if (strcmp(s, "air.no_perspective") == 0) { *out = NVMTL_AIR_DESCRIPTOR_PERSP_NO_PERSPECTIVE; return NV_DESC_OK; }
+    return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+}
+
+static int nv_desc_access_token(const char *s, uint32_t *out)
+{
+    if (strcmp(s, "air.read") == 0) { *out = NVMTL_AIR_SEM_ACCESS_READ; return NV_DESC_OK; }
+    if (strcmp(s, "air.write") == 0) { *out = NVMTL_AIR_SEM_ACCESS_WRITE; return NV_DESC_OK; }
+    if (strcmp(s, "air.read_write") == 0) { *out = NVMTL_AIR_SEM_ACCESS_READ_WRITE; return NV_DESC_OK; }
+    return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+}
+
+static int nv_desc_parse_index_slot(const nvmtl_air_sem_module_t *mod,
+                                    const nvmtl_air_sem_md_t *node,
+                                    uint32_t expected_slot,
+                                    const nvmtl_air_sem_function_t *fn,
+                                    uint32_t *param_out)
+{
+    int32_t v = -1;
+    int rc = nv_desc_operand_i32(mod, node, 0u, &v);
+    if (rc) return rc;
+    if (v < 0 || (uint32_t)v >= fn->param_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    if ((uint32_t)v != expected_slot)
+        return NVMTL_AIR_DESCRIPTOR_ERR_SLOT;
+    *param_out = (uint32_t)v;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_parse_position_input(const nvmtl_air_sem_module_t *mod,
+                                        const nvmtl_air_sem_md_t *node,
+                                        uint32_t md_idx, uint32_t expected_slot,
+                                        const nvmtl_air_sem_function_t *fn,
+                                        const nv_desc_tokens_t *t,
+                                        nvmtl_air_descriptor_input_t *in)
+{
+    int rc;
+    if (t->pos_key != 1u || t->type_key != 1u || t->name_key != 1u ||
+        t->buf_key || t->fi_key || t->vid_key || t->tpg_key ||
+        t->rt_key || t->vo_key || t->generated || t->access ||
+        t->loc_key || t->as_key || t->size_key || t->align_key)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const uint32_t nops = node->operand_count;
+    if (nops < 6u) return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+    if (nops != 6u && nops != 8u && nops != 9u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+    if (nops == 6u && (t->interp || t->persp || t->unused_key))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (nops >= 8u && (t->interp != 1u || t->persp != 1u))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (nops == 8u && t->unused_key)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (nops == 9u && t->unused_key != 1u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+
+    rc = nv_desc_parse_index_slot(mod, node, expected_slot, fn, &in->param_index);
+    if (rc) return rc;
+    in->slot = in->param_index;
+
+    uint32_t ti = 2u;
+    if (nops >= 8u) {
+        const char *is = NULL, *ps = NULL;
+        int is_str = 0;
+        rc = nv_desc_operand_string(mod, node, 2u, &is, &is_str);
+        if (rc) return rc;
+        if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        rc = nv_desc_operand_string(mod, node, 3u, &ps, &is_str);
+        if (rc) return rc;
+        if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        rc = nv_desc_interp_token(is, &in->interpolation);
+        if (rc) return rc;
+        rc = nv_desc_persp_token(ps, &in->perspective);
+        if (rc) return rc;
+        ti = 4u;
+    }
+    int ok = 0;
+    rc = nv_desc_op_is_key(mod, node, ti, "air.arg_type_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *type_name = NULL;
+    int is_str = 0;
+    rc = nv_desc_operand_string(mod, node, ti + 1u, &type_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_type_name(type_name, sizeof in->type_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_op_is_key(mod, node, ti + 2u, "air.arg_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *arg_name = NULL;
+    rc = nv_desc_operand_string(mod, node, ti + 3u, &arg_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_name(arg_name, sizeof in->arg_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (nops == 9u) {
+        rc = nv_desc_op_is_key(mod, node, 8u, "air.arg_unused", &ok);
+        if (rc) return rc;
+        if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    }
+    if (ti + 3u >= nops) return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+
+    const uint32_t ptid = fn->param_types[in->param_index];
+    if (ptid >= mod->type_count) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    rc = nv_desc_check_type_name(mod, ptid, type_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->type_name, sizeof in->type_name, type_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->arg_name, sizeof in->arg_name, arg_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->semantic, sizeof in->semantic, "air.position");
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->builtin, sizeof in->builtin, "air.position");
+    if (rc) return rc;
+    in->role = NVMTL_AIR_DESCRIPTOR_INPUT_BUILTIN_POSITION;
+    in->is_builtin = 1u;
+    in->metadata_index = md_idx;
+    in->operand_count = nops;
+    in->param_type_id = ptid;
+    in->type_id = ptid;
+    in->unused = (nops == 9u) ? 1u : 0u;
+    in->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_INDEX |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SLOT |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_BUILTIN |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_NAME |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_ID |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_ARG_NAME;
+    if (nops >= 8u)
+        in->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_INTERPOLATION |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_PERSPECTIVE;
+    if (nops == 9u)
+        in->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_UNUSED;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_parse_fragment_input(const nvmtl_air_sem_module_t *mod,
+                                        const nvmtl_air_sem_md_t *node,
+                                        uint32_t md_idx, uint32_t expected_slot,
+                                        const nvmtl_air_sem_function_t *fn,
+                                        const nv_desc_tokens_t *t,
+                                        nvmtl_air_descriptor_input_t *in)
+{
+    int rc;
+    if (t->fi_key != 1u || t->type_key != 1u || t->name_key != 1u ||
+        t->pos_key || t->buf_key || t->vid_key || t->tpg_key ||
+        t->rt_key || t->vo_key || t->access || t->unused_key ||
+        t->loc_key || t->as_key || t->size_key || t->align_key ||
+        t->interp != 1u || t->persp != 1u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const uint32_t nops = node->operand_count;
+    if (nops < 8u) return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+    if (nops != 8u && nops != 9u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+    if (nops == 8u && t->generated)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (nops == 9u && t->generated != 1u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+
+    rc = nv_desc_parse_index_slot(mod, node, expected_slot, fn, &in->param_index);
+    if (rc) return rc;
+    in->slot = in->param_index;
+    uint32_t ti = 2u;
+    if (nops == 9u) {
+        const char *gen = NULL;
+        int is_str = 0;
+        rc = nv_desc_operand_string(mod, node, 2u, &gen, &is_str);
+        if (rc) return rc;
+        if (!is_str || !nv_desc_generated_valid(gen))
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        rc = nv_desc_copy_string(in->generated_name, sizeof in->generated_name, gen);
+        if (rc) return rc;
+        in->has_generated_name = 1u;
+        ti = 3u;
+    }
+    const char *is = NULL, *ps = NULL;
+    int is_str = 0;
+    rc = nv_desc_operand_string(mod, node, ti, &is, &is_str);
+    if (rc) return rc;
+    if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_operand_string(mod, node, ti + 1u, &ps, &is_str);
+    if (rc) return rc;
+    if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_interp_token(is, &in->interpolation);
+    if (rc) return rc;
+    rc = nv_desc_persp_token(ps, &in->perspective);
+    if (rc) return rc;
+    int ok = 0;
+    rc = nv_desc_op_is_key(mod, node, ti + 2u, "air.arg_type_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *type_name = NULL;
+    rc = nv_desc_operand_string(mod, node, ti + 3u, &type_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_type_name(type_name, sizeof in->type_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_op_is_key(mod, node, ti + 4u, "air.arg_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *arg_name = NULL;
+    rc = nv_desc_operand_string(mod, node, ti + 5u, &arg_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_name(arg_name, sizeof in->arg_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (ti + 5u >= nops) return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+
+    const uint32_t ptid = fn->param_types[in->param_index];
+    if (ptid >= mod->type_count) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    rc = nv_desc_check_type_name(mod, ptid, type_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->type_name, sizeof in->type_name, type_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->arg_name, sizeof in->arg_name, arg_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->semantic, sizeof in->semantic, "air.fragment_input");
+    if (rc) return rc;
+    in->role = NVMTL_AIR_DESCRIPTOR_INPUT_FRAGMENT;
+    in->is_builtin = 0u;
+    in->metadata_index = md_idx;
+    in->operand_count = nops;
+    in->param_type_id = ptid;
+    in->type_id = ptid;
+    in->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_INDEX |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SLOT |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_INTERPOLATION |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_PERSPECTIVE |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_NAME |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_ID |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_ARG_NAME;
+    if (in->has_generated_name)
+        in->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_GENERATED;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_parse_buffer_input(const nvmtl_air_sem_module_t *mod,
+                                      const nvmtl_air_sem_md_t *node,
+                                      uint32_t md_idx, uint32_t expected_slot,
+                                      const nvmtl_air_sem_function_t *fn,
+                                      const nv_desc_tokens_t *t,
+                                      nvmtl_air_descriptor_input_t *in)
+{
+    int rc;
+    if (t->buf_key != 1u || t->loc_key != 1u || t->as_key != 1u ||
+        t->size_key != 1u || t->type_key != 1u || t->name_key != 1u ||
+        t->access != 1u || t->align_key > 1u || t->pos_key || t->fi_key ||
+        t->vid_key || t->tpg_key || t->rt_key || t->vo_key ||
+        t->generated || t->interp || t->persp || t->unused_key)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const uint32_t nops = node->operand_count;
+    if (nops != 14u && nops != 16u)
+        return nops < 14u ? NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED
+                          : NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+    const int has_align = (nops == 16u);
+    if ((t->align_key == 1u) != has_align)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_parse_index_slot(mod, node, expected_slot, fn, &in->param_index);
+    if (rc) return rc;
+    in->slot = in->param_index;
+    int ok = 0;
+    rc = nv_desc_op_is_key(mod, node, 1u, "air.buffer", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_op_is_key(mod, node, 2u, "air.location_index", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    int32_t loc = -1, count = -1, as = -1, size = -1, align = 0;
+    rc = nv_desc_operand_i32(mod, node, 3u, &loc);
+    if (rc) return rc;
+    rc = nv_desc_operand_i32(mod, node, 4u, &count);
+    if (rc) return rc;
+    if (loc < 0 || count < 1 || count > 64) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const char *acc = NULL;
+    int is_str = 0;
+    rc = nv_desc_operand_string(mod, node, 5u, &acc, &is_str);
+    if (rc) return rc;
+    if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    uint32_t access = NVMTL_AIR_SEM_ACCESS_NONE;
+    rc = nv_desc_access_token(acc, &access);
+    if (rc) return rc;
+    rc = nv_desc_op_is_key(mod, node, 6u, "air.address_space", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_operand_i32(mod, node, 7u, &as);
+    if (rc) return rc;
+    if (as < 0 || (uint32_t)as > NVMTL_AIR_SEM_MAX_GLOBAL_ADDRSPACE)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    rc = nv_desc_op_is_key(mod, node, 8u, "air.arg_type_size", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_operand_i32(mod, node, 9u, &size);
+    if (rc) return rc;
+    if (size <= 0) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    uint32_t pi = 10u;
+    if (has_align) {
+        rc = nv_desc_op_is_key(mod, node, 10u, "air.arg_type_align_size", &ok);
+        if (rc) return rc;
+        if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        rc = nv_desc_operand_i32(mod, node, 11u, &align);
+        if (rc) return rc;
+        if (align <= 0) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+        pi = 12u;
+    }
+    rc = nv_desc_op_is_key(mod, node, pi, "air.arg_type_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *type_name = NULL;
+    rc = nv_desc_operand_string(mod, node, pi + 1u, &type_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_type_name(type_name, sizeof in->type_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_op_is_key(mod, node, pi + 2u, "air.arg_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *arg_name = NULL;
+    rc = nv_desc_operand_string(mod, node, pi + 3u, &arg_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_name(arg_name, sizeof in->arg_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (pi + 3u >= nops) return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+
+    const uint32_t ptid = fn->param_types[in->param_index];
+    if (ptid >= mod->type_count) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    if (!nv_desc_type_is_ptr(mod, ptid))
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    rc = nv_desc_copy_string(in->type_name, sizeof in->type_name, type_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->arg_name, sizeof in->arg_name, arg_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->semantic, sizeof in->semantic, "air.buffer");
+    if (rc) return rc;
+    in->role = NVMTL_AIR_DESCRIPTOR_INPUT_BUFFER;
+    in->is_builtin = 0u;
+    in->metadata_index = md_idx;
+    in->operand_count = nops;
+    in->param_type_id = ptid;
+    in->type_id = NVMTL_AIR_SEM_NO_INDEX;
+    in->location_index = (uint32_t)loc;
+    in->location_count = (uint32_t)count;
+    in->access = access;
+    in->address_space = (uint32_t)as;
+    in->type_size = (uint32_t)size;
+    in->type_align = has_align ? (uint32_t)align : 0u;
+    in->has_type_align = has_align ? 1u : 0u;
+    in->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_INDEX |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SLOT |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_NAME |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_ARG_NAME |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_ACCESS |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_ADDRESS_SPACE |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SIZE_ALIGN;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_parse_simple_input(const nvmtl_air_sem_module_t *mod,
+                                      const nvmtl_air_sem_md_t *node,
+                                      uint32_t md_idx, uint32_t expected_slot,
+                                      const nvmtl_air_sem_function_t *fn,
+                                      const nv_desc_tokens_t *t,
+                                      uint32_t role, const char *semantic,
+                                      nvmtl_air_descriptor_input_t *in)
+{
+    int rc;
+    const unsigned sem_count = (strcmp(semantic, "air.vertex_id") == 0)
+                                   ? t->vid_key : t->tpg_key;
+    if (sem_count != 1u || t->type_key != 1u || t->name_key != 1u ||
+        t->pos_key || t->fi_key || t->buf_key || t->rt_key || t->vo_key ||
+        t->generated || t->interp || t->persp || t->access ||
+        t->unused_key || t->loc_key || t->as_key || t->size_key || t->align_key)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (node->operand_count < 6u) return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+    if (node->operand_count != 6u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+    rc = nv_desc_parse_index_slot(mod, node, expected_slot, fn, &in->param_index);
+    if (rc) return rc;
+    in->slot = in->param_index;
+    int ok = 0;
+    rc = nv_desc_op_is_key(mod, node, 1u, semantic, &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_op_is_key(mod, node, 2u, "air.arg_type_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *type_name = NULL;
+    int is_str = 0;
+    rc = nv_desc_operand_string(mod, node, 3u, &type_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_type_name(type_name, sizeof in->type_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_op_is_key(mod, node, 4u, "air.arg_name", &ok);
+    if (rc) return rc;
+    if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *arg_name = NULL;
+    rc = nv_desc_operand_string(mod, node, 5u, &arg_name, &is_str);
+    if (rc) return rc;
+    if (!is_str || !nv_desc_valid_name(arg_name, sizeof in->arg_name))
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const uint32_t ptid = fn->param_types[in->param_index];
+    if (ptid >= mod->type_count) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    rc = nv_desc_check_type_name(mod, ptid, type_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->type_name, sizeof in->type_name, type_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->arg_name, sizeof in->arg_name, arg_name);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->semantic, sizeof in->semantic, semantic);
+    if (rc) return rc;
+    rc = nv_desc_copy_string(in->builtin, sizeof in->builtin, semantic);
+    if (rc) return rc;
+    in->role = role;
+    in->is_builtin = 1u;
+    in->metadata_index = md_idx;
+    in->operand_count = node->operand_count;
+    in->param_type_id = ptid;
+    in->type_id = ptid;
+    in->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_INDEX |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SLOT |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_BUILTIN |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_NAME |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_ID |
+                     NVMTL_AIR_DESCRIPTOR_FIELD_ARG_NAME;
+    return NV_DESC_OK;
+}
+
+static int nv_desc_parse_input(const nvmtl_air_sem_module_t *mod,
+                               int32_t md_idx, uint32_t expected_slot,
+                               const nvmtl_air_sem_function_t *fn,
+                               nvmtl_air_descriptor_input_t *in)
+{
+    const nvmtl_air_sem_md_t *node = NULL;
+    int rc = nv_desc_md_node(mod, md_idx, &node);
+    if (rc) return rc;
+    if (node->kind != NVMTL_AIR_SEM_MD_NODE)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (node->operand_count > NVMTL_AIR_SEM_MAX_MD_OPERANDS)
+        return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+    if (node->operand_count < 3u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+    nv_desc_tokens_t t;
+    rc = nv_desc_scan_tokens(mod, node, &t);
+    if (rc) return rc;
+    if (t.semantic != 1u) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *sem = NULL;
+    int is_str = 0;
+    rc = nv_desc_operand_string(mod, node, 1u, &sem, &is_str);
+    if (rc) return rc;
+    if (!is_str || !sem) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (strcmp(sem, "air.position") == 0)
+        return nv_desc_parse_position_input(mod, node, (uint32_t)md_idx,
+                                            expected_slot, fn, &t, in);
+    if (strcmp(sem, "air.fragment_input") == 0)
+        return nv_desc_parse_fragment_input(mod, node, (uint32_t)md_idx,
+                                            expected_slot, fn, &t, in);
+    if (strcmp(sem, "air.buffer") == 0)
+        return nv_desc_parse_buffer_input(mod, node, (uint32_t)md_idx,
+                                          expected_slot, fn, &t, in);
+    if (strcmp(sem, "air.vertex_id") == 0)
+        return nv_desc_parse_simple_input(mod, node, (uint32_t)md_idx,
+                                          expected_slot, fn, &t,
+                                          NVMTL_AIR_DESCRIPTOR_INPUT_VERTEX_ID,
+                                          "air.vertex_id", in);
+    if (strcmp(sem, "air.thread_position_in_grid") == 0)
+        return nv_desc_parse_simple_input(mod, node, (uint32_t)md_idx,
+                                          expected_slot, fn, &t,
+                                          NVMTL_AIR_DESCRIPTOR_INPUT_THREAD_POSITION,
+                                          "air.thread_position_in_grid", in);
+    return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+}
+
+static int nv_desc_parse_output(const nvmtl_air_sem_module_t *mod,
+                                int32_t md_idx, uint32_t ordinal,
+                                nvmtl_air_descriptor_output_t *out)
+{
+    const nvmtl_air_sem_md_t *node = NULL;
+    int rc = nv_desc_md_node(mod, md_idx, &node);
+    if (rc) return rc;
+    if (node->kind != NVMTL_AIR_SEM_MD_NODE)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (node->operand_count > NVMTL_AIR_SEM_MAX_MD_OPERANDS)
+        return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+    if (node->operand_count < 3u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED;
+    nv_desc_tokens_t t;
+    rc = nv_desc_scan_tokens(mod, node, &t);
+    if (rc) return rc;
+    if (t.semantic != 1u) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *first = NULL;
+    int is_str = 0;
+    rc = nv_desc_operand_string(mod, node, 0u, &first, &is_str);
+    if (rc) return rc;
+    if (!is_str || !first) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    out->metadata_index = (uint32_t)md_idx;
+    out->operand_count = node->operand_count;
+    out->slot = ordinal;
+
+    if (strcmp(first, "air.render_target") == 0) {
+        if (t.rt_key != 1u || t.type_key != 1u || t.name_key > 1u ||
+            t.pos_key || t.vo_key || t.fi_key || t.buf_key || t.vid_key ||
+            t.tpg_key || t.generated || t.interp || t.persp || t.access ||
+            t.unused_key || t.loc_key || t.as_key || t.size_key || t.align_key)
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        const uint32_t nops = node->operand_count;
+        if (nops != 4u && nops != 5u && nops != 6u && nops != 7u)
+            return nops < 4u ? NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED
+                             : NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+        int32_t rt = -1, aux = 0;
+        rc = nv_desc_operand_i32(mod, node, 1u, &rt);
+        if (rc) return rc;
+        if (rt < 0 || (uint32_t)rt > NVMTL_AIR_DESCRIPTOR_MAX_RT_INDEX)
+            return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+        uint32_t pi = 2u;
+        const int has_aux = (nops == 5u || nops == 7u);
+        if (has_aux) {
+            rc = nv_desc_operand_i32(mod, node, 2u, &aux);
+            if (rc) return rc;
+            if (aux < 0 || (uint32_t)aux > NVMTL_AIR_DESCRIPTOR_MAX_RT_INDEX)
+                return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+            pi = 3u;
+        }
+        const int has_name = (nops == 6u || nops == 7u);
+        if ((t.name_key == 1u) != has_name)
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        int ok = 0;
+        rc = nv_desc_op_is_key(mod, node, pi, "air.arg_type_name", &ok);
+        if (rc) return rc;
+        if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        const char *type_name = NULL;
+        rc = nv_desc_operand_string(mod, node, pi + 1u, &type_name, &is_str);
+        if (rc) return rc;
+        if (!is_str || !nv_desc_valid_type_name(type_name, sizeof out->type_name))
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        const char *arg_name = NULL;
+        if (has_name) {
+            rc = nv_desc_op_is_key(mod, node, pi + 2u, "air.arg_name", &ok);
+            if (rc) return rc;
+            if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_operand_string(mod, node, pi + 3u, &arg_name, &is_str);
+            if (rc) return rc;
+            if (!is_str || !nv_desc_valid_name(arg_name, sizeof out->arg_name))
+                return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        }
+        uint32_t tid = NVMTL_AIR_SEM_NO_INDEX;
+        rc = nv_desc_resolve_named_type(mod, type_name, &tid);
+        if (rc) return rc;
+        if (ordinal > NVMTL_AIR_DESCRIPTOR_MAX_OUTPUTS) return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+        out->role = NVMTL_AIR_DESCRIPTOR_OUTPUT_RENDER_TARGET;
+        rc = nv_desc_copy_string(out->semantic, sizeof out->semantic,
+                                 "air.render_target");
+        if (rc) return rc;
+        rc = nv_desc_copy_string(out->type_name, sizeof out->type_name, type_name);
+        if (rc) return rc;
+        out->type_id = tid;
+        out->slot = (uint32_t)rt;
+        out->render_target_index = (uint32_t)rt;
+        out->has_aux_index = has_aux ? 1u : 0u;
+        out->aux_index = has_aux ? (uint32_t)aux : 0u;
+        if (has_name) {
+            rc = nv_desc_copy_string(out->arg_name, sizeof out->arg_name, arg_name);
+            if (rc) return rc;
+            out->has_arg_name = 1u;
+        }
+        out->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_INDEX |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_SLOT |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_NAME |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_ID;
+        if (has_aux) out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_AUX_INDEX;
+        if (has_name) out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_ARG_NAME;
+        return NV_DESC_OK;
+    }
+
+    if ((strcmp(first, "air.position") == 0) ||
+        (node->operand_count == 3u && strcmp(first, "air.arg_type_name") == 0)) {
+        int is_pos_third = 0;
+        if (node->operand_count == 3u) {
+            rc = nv_desc_op_is_key(mod, node, 2u, "air.position", &is_pos_third);
+            if (rc) return rc;
+        }
+        if (strcmp(first, "air.position") != 0 && !is_pos_third)
+            return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+        if (t.pos_key != 1u || t.type_key != 1u || t.name_key > 1u ||
+            t.rt_key || t.vo_key || t.generated || t.interp || t.persp ||
+            t.access || t.unused_key || t.loc_key || t.as_key ||
+            t.size_key || t.align_key || t.fi_key || t.buf_key ||
+            t.vid_key || t.tpg_key)
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        const uint32_t nops = node->operand_count;
+        const char *type_name = NULL, *arg_name = NULL;
+        int ok = 0;
+        if (nops == 5u) {
+            if (t.name_key != 1u) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_op_is_key(mod, node, 1u, "air.arg_type_name", &ok);
+            if (rc) return rc;
+            if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_operand_string(mod, node, 2u, &type_name, &is_str);
+            if (rc) return rc;
+            if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_op_is_key(mod, node, 3u, "air.arg_name", &ok);
+            if (rc) return rc;
+            if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_operand_string(mod, node, 4u, &arg_name, &is_str);
+            if (rc) return rc;
+            if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            if (!nv_desc_valid_name(arg_name, sizeof out->arg_name))
+                return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        } else if (nops == 3u) {
+            if (t.name_key) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_op_is_key(mod, node, 0u, "air.arg_type_name", &ok);
+            if (rc) return rc;
+            if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_operand_string(mod, node, 1u, &type_name, &is_str);
+            if (rc) return rc;
+            if (!is_str) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_op_is_key(mod, node, 2u, "air.position", &ok);
+            if (rc) return rc;
+            if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        } else {
+            return nops < 3u ? NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED
+                             : NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+        }
+        if (!nv_desc_valid_type_name(type_name, sizeof out->type_name))
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        uint32_t tid = NVMTL_AIR_SEM_NO_INDEX;
+        rc = nv_desc_resolve_named_type(mod, type_name, &tid);
+        if (rc) return rc;
+        out->role = NVMTL_AIR_DESCRIPTOR_OUTPUT_VERTEX_POSITION;
+        out->is_builtin = 1u;
+        rc = nv_desc_copy_string(out->semantic, sizeof out->semantic, "air.position");
+        if (rc) return rc;
+        rc = nv_desc_copy_string(out->type_name, sizeof out->type_name, type_name);
+        if (rc) return rc;
+        out->type_id = tid;
+        out->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_BUILTIN |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_NAME |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_ID;
+        if (arg_name) {
+            rc = nv_desc_copy_string(out->arg_name, sizeof out->arg_name, arg_name);
+            if (rc) return rc;
+            out->has_arg_name = 1u;
+            out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_ARG_NAME;
+        }
+        return NV_DESC_OK;
+    }
+
+    if (strcmp(first, "air.vertex_output") == 0) {
+        if (t.vo_key != 1u || t.type_key != 1u || t.name_key != 1u ||
+            t.generated > 1u || t.rt_key || t.pos_key || t.fi_key ||
+            t.buf_key || t.vid_key || t.tpg_key || t.interp || t.persp ||
+            t.access || t.unused_key || t.loc_key || t.as_key ||
+            t.size_key || t.align_key)
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        const uint32_t nops = node->operand_count;
+        if (nops != 5u && nops != 6u)
+            return nops < 5u ? NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED
+                             : NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+        const int has_gen = (nops == 6u);
+        if ((t.generated == 1u) != has_gen)
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        uint32_t pi = 1u;
+        if (has_gen) {
+            const char *gen = NULL;
+            rc = nv_desc_operand_string(mod, node, 1u, &gen, &is_str);
+            if (rc) return rc;
+            if (!is_str || !nv_desc_generated_valid(gen))
+                return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            rc = nv_desc_copy_string(out->generated_name,
+                                     sizeof out->generated_name, gen);
+            if (rc) return rc;
+            out->has_generated_name = 1u;
+            pi = 2u;
+        }
+        int ok = 0;
+        rc = nv_desc_op_is_key(mod, node, pi, "air.arg_type_name", &ok);
+        if (rc) return rc;
+        if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        const char *type_name = NULL;
+        rc = nv_desc_operand_string(mod, node, pi + 1u, &type_name, &is_str);
+        if (rc) return rc;
+        if (!is_str || !nv_desc_valid_type_name(type_name, sizeof out->type_name))
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        rc = nv_desc_op_is_key(mod, node, pi + 2u, "air.arg_name", &ok);
+        if (rc) return rc;
+        if (!ok) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        const char *arg_name = NULL;
+        rc = nv_desc_operand_string(mod, node, pi + 3u, &arg_name, &is_str);
+        if (rc) return rc;
+        if (!is_str || !nv_desc_valid_name(arg_name, sizeof out->arg_name))
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        uint32_t tid = NVMTL_AIR_SEM_NO_INDEX;
+        rc = nv_desc_resolve_named_type(mod, type_name, &tid);
+        if (rc) return rc;
+        out->role = NVMTL_AIR_DESCRIPTOR_OUTPUT_VERTEX_OUTPUT;
+        rc = nv_desc_copy_string(out->semantic, sizeof out->semantic,
+                                 "air.vertex_output");
+        if (rc) return rc;
+        rc = nv_desc_copy_string(out->type_name, sizeof out->type_name, type_name);
+        if (rc) return rc;
+        rc = nv_desc_copy_string(out->arg_name, sizeof out->arg_name, arg_name);
+        if (rc) return rc;
+        out->type_id = tid;
+        out->has_arg_name = 1u;
+        out->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_NAME |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_ID |
+                          NVMTL_AIR_DESCRIPTOR_FIELD_ARG_NAME;
+        if (has_gen) out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_GENERATED;
+        return NV_DESC_OK;
+    }
+    return NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED;
+}
+
+static int nv_desc_parse_return(const nvmtl_air_sem_module_t *mod,
+                                const nvmtl_air_sem_function_t *fn,
+                                nvmtl_air_descriptor_module_t *out)
+{
+    out->return_kind = NVMTL_AIR_DESCRIPTOR_RETURN_NONE;
+    out->return_value_id = NVMTL_AIR_SEM_NO_INDEX;
+    out->return_param_index = NVMTL_AIR_SEM_NO_INDEX;
+    out->return_param_type_id = NVMTL_AIR_SEM_NO_INDEX;
+    out->return_const_index = NVMTL_AIR_SEM_NO_INDEX;
+    out->return_type_id = NVMTL_AIR_SEM_NO_INDEX;
+    if (!fn->has_return) return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (fn->ret_type >= mod->type_count) return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    if (fn->return_void) {
+        if (mod->types[fn->ret_type].kind != NVMTL_AIR_SEM_TYPE_VOID)
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        if (fn->return_value_id != NVMTL_AIR_SEM_NO_INDEX ||
+            fn->return_const_index != NVMTL_AIR_SEM_NO_INDEX)
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        out->return_kind = NVMTL_AIR_DESCRIPTOR_RETURN_VOID;
+        out->return_type_id = fn->ret_type;
+        out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_RETURN;
+        return NV_DESC_OK;
+    }
+    if (fn->return_type_id != fn->ret_type)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    if (fn->return_const_index != NVMTL_AIR_SEM_NO_INDEX) {
+        if (fn->return_const_index >= mod->const_count)
+            return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+        const nvmtl_air_sem_const_t *c = &mod->constants[fn->return_const_index];
+        if (c->type_id != fn->ret_type || !c->executable)
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        out->return_kind = NVMTL_AIR_DESCRIPTOR_RETURN_CONSTANT;
+        out->return_const_index = fn->return_const_index;
+        out->return_value_id = fn->return_value_id;
+        out->return_type_id = fn->ret_type;
+        out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_RETURN;
+        return NV_DESC_OK;
+    }
+    if (fn->return_value_id == NVMTL_AIR_SEM_NO_INDEX)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (fn->return_value_id < fn->value_base)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const uint32_t rel = fn->return_value_id - fn->value_base;
+    if (rel < fn->param_count) {
+        if (fn->param_types[rel] != fn->return_type_id)
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        out->return_kind = NVMTL_AIR_DESCRIPTOR_RETURN_ARGUMENT;
+        out->return_value_id = fn->return_value_id;
+        out->return_param_index = rel;
+        out->return_param_type_id = fn->param_types[rel];
+        out->return_type_id = fn->ret_type;
+        out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_RETURN;
+        return NV_DESC_OK;
+    }
+    if (fn->inst_count <= NVMTL_AIR_SEM_MAX_INSTRS) {
+        for (uint32_t i = 0; i < fn->inst_count; i++) {
+            if (fn->insts[i].value_id == fn->return_value_id) {
+                out->return_kind = NVMTL_AIR_DESCRIPTOR_RETURN_INSTRUCTION;
+                out->return_value_id = fn->return_value_id;
+                out->return_type_id = fn->ret_type;
+                out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_RETURN;
+                return NV_DESC_OK;
+            }
+        }
+    }
+    return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+}
+
+static int nv_desc_parse_data(const nvmtl_air_sem_module_t *mod,
+                              nvmtl_air_descriptor_module_t *out)
+{
+    uint32_t data_consts = 0u;
+    for (uint32_t ci = 0; ci < mod->const_count; ci++) {
+        if (mod->constants[ci].kind == NVMTL_AIR_SEM_CONST_DATA)
+            data_consts++;
+    }
+    if (data_consts > NVMTL_AIR_DESCRIPTOR_MAX_DATA_CONSTANTS)
+        return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+    if (data_consts == 0u) return NV_DESC_OK;
+
+    for (uint32_t ci = 0; ci < mod->const_count; ci++) {
+        const nvmtl_air_sem_const_t *c = &mod->constants[ci];
+        if (c->kind != NVMTL_AIR_SEM_CONST_DATA) continue;
+        if (c->type_id >= mod->type_count)
+            return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+        const nvmtl_air_sem_type_t *t = &mod->types[c->type_id];
+        if (t->kind != NVMTL_AIR_SEM_TYPE_ARRAY)
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        if (t->array_len != c->elem_count || t->elem_type != c->elem_type)
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        if (c->elem_type >= mod->type_count)
+            return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+        const nvmtl_air_sem_type_t *et = &mod->types[c->elem_type];
+        if (et->kind != NVMTL_AIR_SEM_TYPE_INTEGER || et->int_bits == 0u ||
+            et->int_bits > 64u)
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        if (c->elem_count == 0u ||
+            c->elem_count > NVMTL_AIR_DESCRIPTOR_MAX_DATA_ELEMENTS)
+            return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+        if (c->bit_width != c->elem_count * et->int_bits)
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        if (!c->executable) return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+        const uint64_t mask = (et->int_bits == 64u)
+                                  ? UINT64_MAX
+                                  : (((uint64_t)1u << et->int_bits) - 1u);
+        for (uint32_t i = 0; i < c->elem_count; i++) {
+            if (c->elem_bits[i] > mask)
+                return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+        }
+
+        uint32_t matches = 0u;
+        const char *flag_name = NULL;
+        int64_t behavior = 0;
+        uint32_t md_value_idx = NVMTL_AIR_SEM_NO_INDEX;
+        for (uint32_t bi = 0; bi < mod->md_named_count; bi++) {
+            const nvmtl_air_sem_md_named_t *b = &mod->md_named[bi];
+            if (b->name[0] == 0 ||
+                memchr(b->name, 0, sizeof b->name) == NULL)
+                return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+            if ((uint64_t)b->ref_offset + b->ref_count >
+                mod->md_named_ref_count)
+                return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+            if (strcmp(b->name, "llvm.module.flags") != 0) continue;
+            for (uint32_t ri = 0; ri < b->ref_count; ri++) {
+                const uint32_t ref = mod->md_named_refs[b->ref_offset + ri];
+                if (ref >= mod->md_count)
+                    return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+                const nvmtl_air_sem_md_t *fn_node = &mod->metadata[ref];
+                if (fn_node->kind != NVMTL_AIR_SEM_MD_NODE ||
+                    fn_node->operand_count != 3u)
+                    continue;
+                const char *key = NULL;
+                int is_str = 0;
+                int rc = nv_desc_operand_string(mod, fn_node, 1u, &key, &is_str);
+                if (rc) return rc;
+                if (!is_str || !key) continue;
+                int32_t val_md_idx = -1;
+                rc = nv_desc_operand(mod, fn_node, 2u, &val_md_idx);
+                if (rc) return rc;
+                if (val_md_idx < 0 || (uint32_t)val_md_idx >= mod->md_count)
+                    return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+                const nvmtl_air_sem_md_t *vm = &mod->metadata[(uint32_t)val_md_idx];
+                if (vm->kind != NVMTL_AIR_SEM_MD_VALUE ||
+                    vm->value_id >= mod->value_count)
+                    continue;
+                const nvmtl_air_sem_value_t *v = &mod->values[vm->value_id];
+                if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT ||
+                    v->index != ci)
+                    continue;
+                int32_t beh = 0;
+                rc = nv_desc_operand_i32(mod, fn_node, 0u, &beh);
+                if (rc) return rc;
+                if (vm->value_type_id != c->type_id ||
+                    v->type_id != c->type_id)
+                    return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+                matches++;
+                flag_name = key;
+                behavior = beh;
+                md_value_idx = (uint32_t)val_md_idx;
+                if (matches > 1u)
+                    return NVMTL_AIR_DESCRIPTOR_ERR_DUPLICATE;
+            }
+        }
+        if (matches == 0u) {
+            /* A module-level DATA constant without a proven flag/role is
+             * insufficient evidence: fail closed rather than guessing. */
+            return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+        }
+        if (out->data_count >= NVMTL_AIR_DESCRIPTOR_MAX_DATA_CONSTANTS)
+            return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+        nvmtl_air_descriptor_data_t *d = &out->data[out->data_count++];
+        memset(d, 0, sizeof *d);
+        d->const_index = ci;
+        d->value_id = c->value_id;
+        d->type_id = c->type_id;
+        d->elem_type = c->elem_type;
+        d->elem_count = c->elem_count;
+        d->bit_width = c->bit_width;
+        d->element_count = c->elem_count;
+        for (uint32_t i = 0; i < c->elem_count; i++)
+            d->elements[i] = c->elem_bits[i];
+        d->role = NVMTL_AIR_DESCRIPTOR_DATA_ROLE_MODULE_FLAG;
+        int rc = nv_desc_copy_string(d->module_flag_name,
+                                     sizeof d->module_flag_name, flag_name);
+        if (rc) return rc;
+        d->module_flag_behavior = behavior;
+        d->metadata_index = md_value_idx;
+        d->field_mask = NVMTL_AIR_DESCRIPTOR_FIELD_DATA |
+                        NVMTL_AIR_DESCRIPTOR_FIELD_SEMANTIC |
+                        NVMTL_AIR_DESCRIPTOR_FIELD_TYPE_ID |
+                        NVMTL_AIR_DESCRIPTOR_FIELD_SLOT;
+    }
+    return NV_DESC_OK;
+}
+
+static int nv_desc_parse_impl(const nvmtl_air_sem_module_t *mod,
+                              nvmtl_air_descriptor_module_t *out)
+{
+    int rc;
+    if (mod->air_stage != NVMTL_AIR_SEM_STAGE_KERNEL &&
+        mod->air_stage != NVMTL_AIR_SEM_STAGE_VERTEX &&
+        mod->air_stage != NVMTL_AIR_SEM_STAGE_FRAGMENT)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const char *want_entry = mod->air_stage == NVMTL_AIR_SEM_STAGE_KERNEL
+                                 ? "air.kernel"
+                             : mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX
+                                 ? "air.vertex" : "air.fragment";
+    if (memchr(mod->air_entry_name, 0, sizeof mod->air_entry_name) == NULL)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if (strcmp(mod->air_entry_name, want_entry) != 0)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    rc = nv_desc_copy_string(out->entry_name, sizeof out->entry_name,
+                             mod->air_entry_name);
+    if (rc) return rc;
+    out->stage = mod->air_stage;
+    out->entry_node = mod->air_entry_node;
+    out->entry_function = mod->air_entry_function;
+    if (mod->air_entry_function >= mod->func_count ||
+        mod->air_entry_function >= NVMTL_AIR_SEM_MAX_FUNCTION_DEFS)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+
+    const nvmtl_air_sem_md_t *entry = NULL;
+    rc = nv_desc_md_node(mod, (int32_t)mod->air_entry_node, &entry);
+    if (rc) return rc;
+    if (entry->kind != NVMTL_AIR_SEM_MD_NODE || entry->operand_count != 3u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const nvmtl_air_sem_md_t *inp = NULL, *outp = NULL;
+    rc = nv_desc_md_node(mod, (int32_t)mod->air_inputs_node, &inp);
+    if (rc) return rc;
+    rc = nv_desc_md_node(mod, (int32_t)mod->air_outputs_node, &outp);
+    if (rc) return rc;
+    if (inp->kind != NVMTL_AIR_SEM_MD_NODE ||
+        outp->kind != NVMTL_AIR_SEM_MD_NODE)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    int32_t fn_md_idx = -1, in_md_idx = -1, out_md_idx = -1;
+    rc = nv_desc_operand(mod, entry, 0u, &fn_md_idx);
+    if (rc) return rc;
+    rc = nv_desc_operand(mod, entry, 1u, &out_md_idx);
+    if (rc) return rc;
+    rc = nv_desc_operand(mod, entry, 2u, &in_md_idx);
+    if (rc) return rc;
+    if (fn_md_idx < 0 || (uint32_t)fn_md_idx >= mod->md_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_RANGE;
+    const nvmtl_air_sem_md_t *fmn = &mod->metadata[(uint32_t)fn_md_idx];
+    if (fmn->kind != NVMTL_AIR_SEM_MD_VALUE ||
+        fmn->value_id >= mod->value_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    const nvmtl_air_sem_value_t *fv = &mod->values[fmn->value_id];
+    if (fv->kind != NVMTL_AIR_SEM_VALUE_FUNCTION ||
+        fv->index != mod->air_entry_function)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if ((uint32_t)in_md_idx != mod->air_inputs_node ||
+        (uint32_t)out_md_idx != mod->air_outputs_node)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+
+    const nvmtl_air_sem_function_t *fn = &mod->functions[mod->air_entry_function];
+    if (fn->type_id >= mod->type_count ||
+        mod->types[fn->type_id].kind != NVMTL_AIR_SEM_TYPE_FUNCTION ||
+        fn->param_count > NVMTL_AIR_SEM_MAX_PARAMS ||
+        mod->types[fn->type_id].param_count != fn->param_count ||
+        mod->types[fn->type_id].ret_type != fn->ret_type)
+        return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    for (uint32_t i = 0; i < fn->param_count; i++) {
+        if (fn->param_types[i] >= mod->type_count ||
+            mod->types[fn->type_id].param_types[i] != fn->param_types[i])
+            return NVMTL_AIR_DESCRIPTOR_ERR_TYPE;
+    }
+    if (inp->operand_count > NVMTL_AIR_DESCRIPTOR_MAX_INPUTS ||
+        outp->operand_count > NVMTL_AIR_DESCRIPTOR_MAX_OUTPUTS)
+        return NVMTL_AIR_DESCRIPTOR_ERR_LIMIT;
+    if (inp->operand_count != fn->param_count)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+    if ((mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX ||
+         mod->air_stage == NVMTL_AIR_SEM_STAGE_FRAGMENT) &&
+        outp->operand_count == 0u)
+        return NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT;
+
+    out->input_count = inp->operand_count;
+    for (uint32_t i = 0; i < inp->operand_count; i++) {
+        int32_t dm = -1;
+        rc = nv_desc_operand(mod, inp, i, &dm);
+        if (rc) return rc;
+        rc = nv_desc_parse_input(mod, dm, i, fn, &out->inputs[i]);
+        if (rc) return rc;
+        out->field_mask |= out->inputs[i].field_mask;
+    }
+    if (out->input_count > 1u) {
+        for (uint32_t i = 0; i < out->input_count; i++) {
+            for (uint32_t j = i + 1u; j < out->input_count; j++) {
+                if (out->inputs[i].param_index == out->inputs[j].param_index)
+                    return NVMTL_AIR_DESCRIPTOR_ERR_DUPLICATE;
+            }
+        }
+    }
+
+    out->output_count = outp->operand_count;
+    uint32_t rt_seen = 0u;
+    for (uint32_t i = 0; i < outp->operand_count; i++) {
+        int32_t dm = -1;
+        rc = nv_desc_operand(mod, outp, i, &dm);
+        if (rc) return rc;
+        rc = nv_desc_parse_output(mod, dm, i, &out->outputs[i]);
+        if (rc) return rc;
+        out->field_mask |= out->outputs[i].field_mask;
+        if (out->outputs[i].role == NVMTL_AIR_DESCRIPTOR_OUTPUT_RENDER_TARGET) {
+            const uint32_t bit = 1u << out->outputs[i].render_target_index;
+            if (rt_seen & bit) return NVMTL_AIR_DESCRIPTOR_ERR_DUPLICATE;
+            rt_seen |= bit;
+        }
+    }
+
+    rc = nv_desc_parse_return(mod, fn, out);
+    if (rc) return rc;
+    rc = nv_desc_parse_data(mod, out);
+    if (rc) return rc;
+    if (out->data_count) out->field_mask |= NVMTL_AIR_DESCRIPTOR_FIELD_DATA;
+    return NV_DESC_OK;
+}
+
+int nvmtl_air_decode_descriptor_parse(const nvmtl_air_sem_module_t *mod,
+                                      nvmtl_air_descriptor_module_t *out)
+{
+    if (!out) return NVMTL_AIR_DESCRIPTOR_ERR_ARGUMENT;
+    memset(out, 0, sizeof *out);
+    if (!mod) return NVMTL_AIR_DESCRIPTOR_ERR_ARGUMENT;
+    const int rc = nv_desc_parse_impl(mod, out);
+    if (rc != NV_DESC_OK) {
+        memset(out, 0, sizeof *out);
+        return rc;
+    }
+    return NV_DESC_OK;
+}
+
+const char *nvmtl_air_decode_descriptor_status_str(int status)
+{
+    switch (status) {
+    case NVMTL_AIR_DESCRIPTOR_OK:               return "ok";
+    case NVMTL_AIR_DESCRIPTOR_ERR_ARGUMENT:     return "argument error";
+    case NVMTL_AIR_DESCRIPTOR_ERR_INSUFFICIENT: return "insufficient descriptor evidence";
+    case NVMTL_AIR_DESCRIPTOR_ERR_TYPE:         return "wrong descriptor index/field type";
+    case NVMTL_AIR_DESCRIPTOR_ERR_DUPLICATE:    return "duplicate descriptor field or slot";
+    case NVMTL_AIR_DESCRIPTOR_ERR_RANGE:        return "descriptor reference out of range";
+    case NVMTL_AIR_DESCRIPTOR_ERR_LIMIT:        return "descriptor bound exceeded";
+    case NVMTL_AIR_DESCRIPTOR_ERR_UNSUPPORTED:  return "unsupported descriptor shape";
+    case NVMTL_AIR_DESCRIPTOR_ERR_TRUNCATED:    return "truncated descriptor operands";
+    case NVMTL_AIR_DESCRIPTOR_ERR_SLOT:         return "descriptor slot evidence mismatch";
+    default:                                    return "unknown";
     }
 }

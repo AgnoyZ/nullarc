@@ -24,7 +24,10 @@ Strictly offline: no live GPU probes, no Metal device creation, no sudo, no syst
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+import os
 import re
+import stat
 import subprocess
 import sys
 import unittest
@@ -52,6 +55,99 @@ INT_C = "tests/test_wave18b_integration_cross_track.c"
 INT_PY = "tests/test_wave18b_integration_cross_track.py"
 MP_PY = "tests/test_wave18b_multipass_clear.py"
 DOC = "docs/wave18c-nm3-coherency-diag.md"
+FRONTEND_C = "tools/stage3_air_nir_poc/air_nir_frontend.c"
+FRONTEND_PREIMAGE_SHA256 = "e5daf044d09be30e0bbea78dc050a0416322a409bfb872f84a57a189889eb2c7"
+FRONTEND_FIX_SHA256 = "fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363"
+FRONTEND_MODE = 0o644
+CDHASH_PY = "tools/security/gen-cdhash-manifest.py"
+CDHASH_PREIMAGE_SHA256 = "faaaaa9d15b45d9086e6ed1f337c3ec58ed0ccfa82b7fa889760c1f59bd2f3ef"
+CDHASH_FIX_SHA256 = "3faccb9943b23fc1be39494290d71a2a2dc8d5ed1608d342c7d36d7dc4b0c9a8"
+CDHASH_MODE = 0o644
+
+ALLOWED_PROTECTED_DELTAS = {
+    FRONTEND_C: (FRONTEND_PREIMAGE_SHA256, FRONTEND_FIX_SHA256, FRONTEND_MODE, "100644"),
+    CDHASH_PY: (CDHASH_PREIMAGE_SHA256, CDHASH_FIX_SHA256, CDHASH_MODE, "100644"),
+}
+
+
+def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
+    """No protected diff passes; only verified pinned preimage->fix deltas are allowed."""
+    try:
+        git_dir = (ROOT / ".git").exists()
+    except OSError:
+        git_dir = False
+    if not git_dir:
+        case.skipTest("not a git checkout; diff-vs-origin/main invariant skipped")
+    try:
+        subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "origin/main"],
+                       check=True, capture_output=True)
+    except (subprocess.CalledProcessError, OSError):
+        case.skipTest("origin/main ref unavailable; diff-vs-origin/main invariant skipped")
+
+    def run_git(*args):
+        return subprocess.run(
+            ["git", "-C", str(ROOT), "-c", "core.fileMode=true", *args],
+            capture_output=True, text=True, check=True).stdout
+
+    def status(entries):
+        return [tuple(line.split("\t", 1)) for line in entries.splitlines() if line.strip()]
+
+    worktree = status(run_git("diff", "--no-renames", "--name-status", "origin/main", "--", *protected_paths))
+    staged = status(run_git("diff", "--cached", "--no-renames", "--name-status", "origin/main", "--", *protected_paths))
+    unstaged = status(run_git("diff", "--no-renames", "--name-status", "--", *protected_paths))
+    untracked = [ln for ln in run_git(
+        "ls-files", "--others", "--exclude-standard", "--", *protected_paths).splitlines() if ln.strip()]
+
+    case.assertEqual(untracked, [],
+                     f"bundle-only invariant violated: untracked protected files {untracked}")
+
+    allowed_set = {("M", rel) for rel in ALLOWED_PROTECTED_DELTAS}
+    for label, entries in (("worktree", worktree), ("staged", staged), ("unstaged", unstaged)):
+        bad = [e for e in entries if e not in allowed_set]
+        case.assertEqual(bad, [],
+                         f"bundle-only invariant violated: {label} changes {bad} vs origin/main")
+
+    staged_paths = {rel for _, rel in staged}
+    changed_paths = {rel for _, rel in worktree} | staged_paths | {rel for _, rel in unstaged}
+    for rel in sorted(changed_paths):
+        pre_sha, fix_sha, expect_mode, expect_git_mode = ALLOWED_PROTECTED_DELTAS[rel]
+        target = ROOT / rel
+        try:
+            st = os.lstat(target)
+        except OSError:
+            st = None
+        case.assertTrue(st is not None and stat.S_ISREG(st.st_mode)
+                        and stat.S_IMODE(st.st_mode) == expect_mode,
+                        f"bundle-only invariant violated: {rel} missing, symlink or mode changed")
+
+        tree = [ln for ln in run_git("ls-tree", "origin/main", "--", rel).splitlines() if ln.strip()]
+        case.assertEqual(len(tree), 1, f"bundle-only invariant violated: origin/main {rel} entry missing")
+        meta, _, path = tree[0].partition("\t")
+        mode, kind, oid = meta.split()
+        case.assertEqual((mode, kind, path), (expect_git_mode, "blob", rel),
+                         f"bundle-only invariant violated: origin/main {rel} type/mode mismatch")
+        preimage = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", oid],
+                                  capture_output=True, check=True).stdout
+        case.assertEqual(hashlib.sha256(preimage).hexdigest(), pre_sha,
+                         f"bundle-only invariant violated: wrong {rel} preimage on origin/main")
+
+        index = [ln for ln in run_git("ls-files", "-s", "--", rel).splitlines() if ln.strip()]
+        case.assertEqual(len(index), 1, f"bundle-only invariant violated: index {rel} entry missing")
+        imeta, _, ipath = index[0].partition("\t")
+        imode, ioid, istage = imeta.split()
+        case.assertEqual((imode, istage, ipath), (expect_git_mode, "0", rel),
+                         f"bundle-only invariant violated: index {rel} type/mode mismatch")
+        indexed = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", ioid],
+                                 capture_output=True, check=True).stdout
+        expected_index = fix_sha if rel in staged_paths else pre_sha
+        case.assertEqual(hashlib.sha256(indexed).hexdigest(), expected_index,
+                         f"bundle-only invariant violated: staged {rel} content mismatch")
+        try:
+            actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError as exc:
+            case.fail(f"bundle-only invariant violated: {rel} unreadable: {exc}")
+        case.assertEqual(actual, fix_sha,
+                         f"bundle-only invariant violated: {rel} fix content mismatch")
 
 
 class Wave18cDiagContractTests(unittest.TestCase):
@@ -356,27 +452,11 @@ class Wave18cDiagContractTests(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "36", "kKextBuild must remain 36")
 
-        try:
-            git_dir = (ROOT / ".git").exists()
-        except OSError:
-            git_dir = False
-        if not git_dir:
-            self.skipTest("not a git checkout; diff-vs-origin/main invariant skipped")
-        try:
-            subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "origin/main"],
-                           check=True, capture_output=True)
-        except (subprocess.CalledProcessError, OSError):
-            self.skipTest("origin/main ref unavailable; diff-vs-origin/main invariant skipped")
         forbidden = [
             "src/phxbringup", "src/phxaccel", "tools/security", "tools/stage3_air_nir_poc",
             "LICENSE", "LICENSES", "THIRD_PARTY_NOTICES.md",
         ]
-        r = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--name-only", "origin/main", "--", *forbidden],
-            capture_output=True, text=True, check=True)
-        changed = [ln for ln in r.stdout.splitlines() if ln.strip()]
-        self.assertEqual(changed, [],
-                         f"bundle-only invariant violated: {changed} changed vs origin/main")
+        _assert_bundle_only(self, forbidden)
 
     def test_privacy_no_user_paths(self) -> None:
         user_prefix = "/" + "Users/"

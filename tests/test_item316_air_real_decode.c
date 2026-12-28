@@ -1204,12 +1204,16 @@ static void test_negative_decode(void)
     build_fixture(&s, &fx);
     CHECK_EQ(decode_fx(&fx, 2u, &info, &mod, &err), NVMTL_AIR_DECODE_ERR_ARG);
 
-    /* half (type code 10) and double (code 4) remain unsupported. */
+    /* Item 2W: half (type code 10) is a strict 16-bit f16 declaration;
+     * double (code 4) remains unsupported. */
     make_frag_const(&s, 0);
     ty_raw(&s, 10u, NULL, 0u);
-    s.types[s.ntypes - 1].bits = 16u;
-    expect_bad(&s, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
-               NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, "half type");
+    build_fixture(&s, &fx);
+    CHECK_EQ(decode_fx(&fx, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, &info, &mod, &err),
+             NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.type_count, (uint32_t)s.ntypes);
+    CHECK_EQ(mod.types[s.ntypes - 1].kind, NVMTL_AIR_SEM_TYPE_HALF);
+    CHECK_EQ(mod.types[s.ntypes - 1].float_bits, 16u);
     make_frag_const(&s, 0);
     ty_raw(&s, 4u, NULL, 0u);
     expect_bad(&s, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
@@ -1249,11 +1253,28 @@ static void test_negative_decode(void)
     s.fconst[0].ty = 1u; /* i32 type id */
     expect_bad(&s, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
                NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, "float record wrong type");
-    /* NULL is refused for scalar float (zero must be an explicit CST_FLOAT). */
+    /* Item 387 contract migration: scalar f32 CST_CODE_NULL is the exact
+     * +0.0 constant (kind NULL, bit_width 32, bits 0) and is accepted alone
+     * and as an exact-type lane of a float vector aggregate. */
     make_frag_const(&s, 0);
     s.fconst[0].kind = CK_NULL;
-    expect_bad(&s, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
-               NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, "null float constant");
+    build_fixture(&s, &fx);
+    {
+        char nf_text[2048];
+        size_t nf_len = 0u;
+        CHECK_EQ(decode_text_fx(&fx, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, &mod,
+                                nf_text, sizeof nf_text, &nf_len, &err),
+                 NVMTL_AIR_DECODE_OK);
+        CHECK_EQ(mod.constants[1].kind, NVMTL_AIR_SEM_CONST_NULL);
+        CHECK_EQ(mod.constants[1].bit_width, 32u);
+        CHECK_EQ(mod.constants[1].bits, 0u);
+        CHECK_EQ(mod.constants[1].executable, 1u);
+        CHECK_EQ(mod.constants[5].kind, NVMTL_AIR_SEM_CONST_VECTOR);
+        CHECK_EQ(mod.constants[5].elem_bits[0], 0u);
+        CHECK(strstr(nf_text, "ret <4 x float> <float 0x00000000, "
+                              "float 0x3F000000, float 0x3E800000, "
+                              "float 0x3F800000>") != NULL);
+    }
 
     /* Aggregate vector constant shape/reference validation using absolute IDs. */
     make_frag_const(&s, 0);
