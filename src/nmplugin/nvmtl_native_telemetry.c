@@ -12,6 +12,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 
 static void telemetry_sanitize_tag(const char *tag, char *out, size_t cap)
@@ -316,4 +317,157 @@ void nvmtl_native_telemetry_note_g2_cb_fallback(uint32_t reasons)
         (void)__atomic_fetch_add(&g_tel_cb_uncommitted, 1ull, __ATOMIC_RELAXED);
     if (reasons & NVMTL_TELEMETRY_CB_FB_EVENT_OVERFLOW)
         (void)__atomic_fetch_add(&g_tel_cb_event_overflow, 1ull, __ATOMIC_RELAXED);
+}
+
+/* ---- Strict-mode first-error telemetry ---- */
+
+static _Atomic uint32_t g_strict_latched;
+static _Atomic uint64_t g_strict_total_refusals;
+static _Atomic uint64_t g_strict_stage_refusals[NVMTL_STRICT_STAGE_COUNT];
+static _Atomic uint64_t g_strict_pass_count;
+static _Atomic uint64_t g_strict_silent_fallback_violations;
+static nvmtl_strict_first_error g_strict_first_error;
+
+static int strict_stage_valid(nvmtl_strict_stage stage)
+{
+    return stage > NVMTL_STRICT_STAGE_NONE && stage < NVMTL_STRICT_STAGE_COUNT;
+}
+
+const char *nvmtl_strict_stage_name(nvmtl_strict_stage stage)
+{
+    static const char *const names[NVMTL_STRICT_STAGE_COUNT] = {
+        "none", "decode", "gateway", "frontend", "compile",
+        "compute_capture", "render_capture", "multipass", "cmdsched"
+    };
+    if ((unsigned)stage >= NVMTL_STRICT_STAGE_COUNT) return "none";
+    return names[stage];
+}
+
+static void strict_sanitize_component(const char *src, char *out, size_t cap)
+{
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!src || !src[0]) return;
+    const char *base = src;
+    for (const char *p = src; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    size_t n = 0u;
+    for (size_t i = 0u; base[i] && n + 1u < cap; i++) {
+        const unsigned char c = (unsigned char)base[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')
+            out[n++] = (char)c;
+        else
+            out[n++] = '_';
+    }
+    out[n] = '\0';
+}
+
+void nvmtl_strict_telemetry_reset(void)
+{
+    memset(&g_strict_first_error, 0, sizeof g_strict_first_error);
+    atomic_store_explicit(&g_strict_latched, 0u, memory_order_release);
+    atomic_store_explicit(&g_strict_total_refusals, 0ull, memory_order_release);
+    atomic_store_explicit(&g_strict_pass_count, 0ull, memory_order_release);
+    atomic_store_explicit(&g_strict_silent_fallback_violations, 0ull, memory_order_release);
+    for (unsigned i = 0u; i < NVMTL_STRICT_STAGE_COUNT; i++)
+        atomic_store_explicit(&g_strict_stage_refusals[i], 0ull, memory_order_release);
+}
+
+void nvmtl_strict_telemetry_note_pass(nvmtl_strict_stage stage)
+{
+    if (strict_stage_valid(stage))
+        atomic_fetch_add_explicit(&g_strict_pass_count, 1ull, memory_order_relaxed);
+}
+
+void nvmtl_strict_telemetry_note_refusal(nvmtl_strict_stage stage,
+                                         int32_t error_code, uint32_t block_id,
+                                         uint32_t record_code, uint64_t bit_offset,
+                                         uint32_t guard_reason, const char *detail_tag)
+{
+    atomic_fetch_add_explicit(&g_strict_total_refusals, 1ull, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_strict_stage_refusals[strict_stage_valid(stage) ? stage : NVMTL_STRICT_STAGE_NONE], 1ull, memory_order_relaxed);
+    if (error_code == 0) return;
+    uint32_t expected = 0u;
+    if (atomic_compare_exchange_strong_explicit(&g_strict_latched, &expected, 2u,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        nvmtl_strict_first_error *e = &g_strict_first_error;
+        memset(e, 0, sizeof *e);
+        e->valid = 1u;
+        e->stage = strict_stage_valid(stage) ? stage : NVMTL_STRICT_STAGE_NONE;
+        e->error_code = error_code;
+        e->block_id = block_id;
+        e->record_code = record_code;
+        e->bit_offset = bit_offset;
+        e->guard_reason = guard_reason;
+        strict_sanitize_component(detail_tag, e->detail_tag, sizeof e->detail_tag);
+        atomic_store_explicit(&g_strict_latched, 1u, memory_order_release);
+    }
+}
+
+void nvmtl_strict_telemetry_note_silent_fallback_violation(nvmtl_strict_stage stage)
+{
+    (void)stage;
+    atomic_fetch_add_explicit(&g_strict_silent_fallback_violations, 1ull, memory_order_relaxed);
+}
+
+void nvmtl_strict_telemetry_snapshot_get(nvmtl_strict_telemetry_snapshot *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    uint32_t latch_state = atomic_load_explicit(&g_strict_latched, memory_order_acquire);
+    while (latch_state == 2u)
+        latch_state = atomic_load_explicit(&g_strict_latched, memory_order_acquire);
+    if (latch_state == 1u)
+        out->first_error = g_strict_first_error;
+    out->total_refusals = atomic_load_explicit(&g_strict_total_refusals, memory_order_acquire);
+    for (unsigned i = 0u; i < NVMTL_STRICT_STAGE_COUNT; i++)
+        out->stage_refusals[i] = atomic_load_explicit(&g_strict_stage_refusals[i], memory_order_acquire);
+    out->strict_pass_count = atomic_load_explicit(&g_strict_pass_count, memory_order_acquire);
+    out->silent_fallback_violations = atomic_load_explicit(&g_strict_silent_fallback_violations, memory_order_acquire);
+}
+
+size_t nvmtl_strict_telemetry_format_kv(const nvmtl_strict_telemetry_snapshot *s,
+                                        const char *app_or_tag, char *buf, size_t cap)
+{
+    if (!s || !buf || cap == 0u) return 0u;
+    char tag[48], detail[48];
+    strict_sanitize_component(app_or_tag, tag, sizeof tag);
+    strict_sanitize_component(s->first_error.detail_tag, detail, sizeof detail);
+    buf[0] = '\0';
+    size_t off = 0u;
+#define SKV(fmt, ...) do { off = telemetry_append(buf, cap, off, fmt, __VA_ARGS__); } while (0)
+    SKV("%s tag=%s strict_first_error_valid=%u strict_first_error_stage=%s strict_first_error_code=%d strict_first_error_block=%u strict_first_error_record=%u strict_first_error_bit_offset=%llu strict_first_error_guard=%u strict_first_error_detail=%s strict_total_refusals=%llu", NVMTL_TELEMETRY_EVENT_NAME, tag, s->first_error.valid, nvmtl_strict_stage_name(s->first_error.stage), s->first_error.error_code, s->first_error.block_id, s->first_error.record_code, (unsigned long long)s->first_error.bit_offset, s->first_error.guard_reason, detail, (unsigned long long)s->total_refusals);
+    for (unsigned i = 0u; i < NVMTL_STRICT_STAGE_COUNT; i++) SKV(" strict_stage_refusals_%s=%llu", nvmtl_strict_stage_name((nvmtl_strict_stage)i), (unsigned long long)s->stage_refusals[i]);
+    SKV(" strict_pass_count=%llu strict_silent_fallback_violations=%llu", (unsigned long long)s->strict_pass_count, (unsigned long long)s->silent_fallback_violations);
+#undef SKV
+    return off;
+}
+
+size_t nvmtl_strict_telemetry_format_json(const nvmtl_strict_telemetry_snapshot *s,
+                                          const char *app_or_tag, char *buf, size_t cap)
+{
+    if (!s || !buf || cap == 0u) return 0u;
+    char tag[48], detail[48];
+    strict_sanitize_component(app_or_tag, tag, sizeof tag);
+    strict_sanitize_component(s->first_error.detail_tag, detail, sizeof detail);
+    buf[0] = '\0';
+    size_t off = 0u;
+#define SJSON(fmt, ...) do { off = telemetry_append(buf, cap, off, fmt, __VA_ARGS__); } while (0)
+    SJSON("{\"event\":\"%s\",\"tag\":\"%s\",\"first_error\":{\"valid\":%u,\"stage\":\"%s\",\"error_code\":%d,\"block_id\":%u,\"record_code\":%u,\"bit_offset\":%llu,\"guard_reason\":%u,\"detail_tag\":\"%s\"},\"total_refusals\":%llu,\"stage_refusals\":{", NVMTL_TELEMETRY_EVENT_NAME, tag, s->first_error.valid, nvmtl_strict_stage_name(s->first_error.stage), s->first_error.error_code, s->first_error.block_id, s->first_error.record_code, (unsigned long long)s->first_error.bit_offset, s->first_error.guard_reason, detail, (unsigned long long)s->total_refusals);
+    for (unsigned i = 0u; i < NVMTL_STRICT_STAGE_COUNT; i++) SJSON("%s\"%s\":%llu", i ? "," : "", nvmtl_strict_stage_name((nvmtl_strict_stage)i), (unsigned long long)s->stage_refusals[i]);
+    SJSON("},\"strict_pass_count\":%llu,\"silent_fallback_violations\":%llu}", (unsigned long long)s->strict_pass_count, (unsigned long long)s->silent_fallback_violations);
+#undef SJSON
+    return off;
+}
+
+size_t nvmtl_strict_telemetry_format(nvmtl_native_telemetry_mode mode,
+                                     const nvmtl_strict_telemetry_snapshot *s,
+                                     const char *app_or_tag, char *buf, size_t cap)
+{
+    if (buf && cap) buf[0] = '\0';
+    if (mode == NVMTL_TELEMETRY_MODE_KV) return nvmtl_strict_telemetry_format_kv(s, app_or_tag, buf, cap);
+    if (mode == NVMTL_TELEMETRY_MODE_JSON) return nvmtl_strict_telemetry_format_json(s, app_or_tag, buf, cap);
+    return 0u;
 }
