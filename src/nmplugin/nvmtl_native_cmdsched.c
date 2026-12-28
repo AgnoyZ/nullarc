@@ -90,7 +90,6 @@ nvmtl_native_status nvmtl_native_cmdsched_validate_guardrails(
         uint32_t waves = (sub->threads_per_group + sub->wave_size - 1u) / sub->wave_size;
         if (policy->max_waves > 0u && waves > policy->max_waves) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_DISPATCH;
     }
-    if (!sched_validate_pm4_ib(ib, ib_dwords)) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_PM4;
     if (policy->enforce_uma_coherency) {
         if (sub->n_bo_gpuvas > 0u && !sub->bo_gpuvas) return NVMTL_NATIVE_ERR_INVALID;
         for (uint32_t i = 0u; i < sub->n_bo_gpuvas; i++)
