@@ -54,6 +54,7 @@ static _Thread_local uint64_t mp_tls_fail_mask = 0ull;
 static _Thread_local uint32_t mp_tls_pass_index = 0u;
 /* Wave 18C (Item 273): formatted SPI_BARYC_CNTL rejection message (stable for the caller's info pointer). */
 static _Thread_local char mp_tls_baryc_err[96];
+static int mp_ranges_overlap(uint64_t a_va, uint64_t a_sz, uint64_t b_va, uint64_t b_sz);
 
 static uint64_t mp_st_attempts = 0ull;
 static uint64_t mp_st_submits = 0ull;
@@ -225,8 +226,70 @@ static const char *mp_pass_kind_name(nvmtl_mp_pass_kind k)
     switch (k) {
     case NVMTL_MP_PASS_G1: return "G1";
     case NVMTL_MP_PASS_G2: return "G2";
+    case NVMTL_MP_PASS_COMPUTE: return "COMPUTE";
+    case NVMTL_MP_PASS_BLIT: return "BLIT";
     default:               return "NONE";
     }
+}
+
+static int mp_u64_range_valid(uint64_t va, uint64_t bytes)
+{
+    return va != 0ull && bytes != 0ull && va <= UINT64_MAX - bytes;
+}
+
+static int mp_type3_ib_valid(const uint32_t *ib, uint32_t ndw)
+{
+    if (!ib || ndw == 0u || ndw > NVMTL_MP_MAX_IB_DWORDS) return 0;
+    uint32_t off = 0u;
+    while (off < ndw) {
+        const uint32_t h = ib[off];
+        if ((h >> 30) != 3u) return 0;
+        const uint32_t payload = ((h >> 16) & 0x3FFFu) + 1u;
+        if (payload == 0u || payload > ndw - off - 1u) return 0;
+        off += payload + 1u;
+    }
+    return off == ndw;
+}
+
+int nvmtl_mp_compute_pass_validate(const nvmtl_mp_compute_pass_desc *desc)
+{
+    if (!desc || !mp_type3_ib_valid(desc->ib, desc->ib_dwords) ||
+        desc->resource_count > NVMTL_MP_MAX_COMPUTE_RESOURCES ||
+        (desc->requires_wave32 && desc->wave_size != 32u) ||
+        (!desc->requires_wave32 && desc->wave_size != 0u && desc->wave_size != 32u && desc->wave_size != 64u))
+        return -1;
+    if (desc->resource_count > 0u && !desc->resources) return -1;
+    for (uint32_t i = 0u; i < desc->resource_count; i++) {
+        if (!mp_u64_range_valid(desc->resources[i].va, desc->resources[i].size_bytes) ||
+            (desc->resources[i].is_write != 0 && desc->resources[i].is_write != 1)) return -1;
+    }
+    return 0;
+}
+
+int nvmtl_mp_blit_pass_validate(const nvmtl_mp_blit_pass_desc *desc)
+{
+    if (!desc || !mp_type3_ib_valid(desc->ib, desc->ib_dwords) ||
+        !mp_u64_range_valid(desc->src_va, desc->src_bytes) ||
+        !mp_u64_range_valid(desc->dst_va, desc->dst_bytes)) return -1;
+    if ((desc->src_va & 0xFFu) != 0u || (desc->dst_va & 0xFFu) != 0u) return -1;
+    if (mp_ranges_overlap(desc->src_va, desc->src_bytes, desc->dst_va, desc->dst_bytes)) return -1;
+    return 0;
+}
+
+static int mp_format_compatible(nvmtl_mp_color_format a, nvmtl_mp_color_format b)
+{
+    return (a == b) || ((a == NVMTL_MP_FORMAT_RGBA8 || a == NVMTL_MP_FORMAT_BGRA8) &&
+                        (b == NVMTL_MP_FORMAT_RGBA8 || b == NVMTL_MP_FORMAT_BGRA8));
+}
+
+int nvmtl_mp_msaa_resolve_validate(const nvmtl_mp_msaa_resolve_desc *desc)
+{
+    if (!desc || desc->sample_count != 4u || desc->width == 0u || desc->height == 0u ||
+        desc->width > 16384u || desc->height > 16384u || !mp_format_compatible(desc->src_format, desc->dst_format) ||
+        !mp_u64_range_valid(desc->src_va, desc->src_bytes) || !mp_u64_range_valid(desc->dst_va, desc->dst_bytes) ||
+        (desc->src_va & 0xFFFFu) != 0u || (desc->dst_va & 0xFFu) != 0u ||
+        mp_ranges_overlap(desc->src_va, desc->src_bytes, desc->dst_va, desc->dst_bytes)) return -1;
+    return 0;
 }
 
 void nvmtl_mp_shadow_diff_report_init(nvmtl_mp_shadow_diff_report *rep)
@@ -412,6 +475,15 @@ typedef struct {
     nvmtl_g1_runtime_capture *g1;
     nvmtl_g2_runtime_capture *g2;
     int                       owned;
+    uint32_t                  mixed_ib[NVMTL_MP_MAX_IB_DWORDS];
+    uint32_t                  mixed_ib_dwords;
+    nvmtl_mp_resource_range   resources[NVMTL_MP_MAX_COMPUTE_RESOURCES];
+    uint32_t                  resource_count;
+    int                       requires_wave32;
+    uint32_t                  wave_size;
+    uint64_t                  src_va, src_bytes, dst_va, dst_bytes;
+    nvmtl_mp_msaa_resolve_desc resolve;
+    int                       has_resolve;
 } mp_pass_slot;
 
 typedef struct {
@@ -524,6 +596,63 @@ int nvmtl_mp_cb_capture_add_g2_pass(nvmtl_mp_cb_capture *cb,
         if (nvmtl_g2_runtime_capture_native_buf_at(g2_cap, i, &nb, &va, &sz) == 0)
             mp_cb_add_native_buf(cb, nb, va, sz);
     }
+    return 0;
+}
+
+int nvmtl_mp_cb_capture_add_compute_pass(nvmtl_mp_cb_capture *cb,
+                                         const nvmtl_mp_compute_pass_desc *desc)
+{
+    if (!cb || !desc || nvmtl_mp_compute_pass_validate(desc) != 0 ||
+        cb->pass_count >= NVMTL_MP_MAX_PASSES) {
+        if (cb) cb->ineligible_mask |= (cb->pass_count >= NVMTL_MP_MAX_PASSES) ?
+            NVMTL_MP_FB_EMPTY_OR_OVERFLOW : NVMTL_MP_FB_PASS_INELIGIBLE;
+        return -1;
+    }
+    mp_pass_slot *slot = &cb->passes[cb->pass_count++];
+    memset(slot, 0, sizeof *slot);
+    slot->kind = NVMTL_MP_PASS_COMPUTE;
+    memcpy(slot->mixed_ib, desc->ib, (size_t)desc->ib_dwords * sizeof(uint32_t));
+    slot->mixed_ib_dwords = desc->ib_dwords;
+    slot->resource_count = desc->resource_count;
+    if (desc->resource_count > 0u) memcpy(slot->resources, desc->resources,
+                                          (size_t)desc->resource_count * sizeof(slot->resources[0]));
+    slot->requires_wave32 = desc->requires_wave32;
+    slot->wave_size = desc->wave_size;
+    return 0;
+}
+
+int nvmtl_mp_cb_capture_add_blit_pass(nvmtl_mp_cb_capture *cb,
+                                      const nvmtl_mp_blit_pass_desc *desc)
+{
+    if (!cb || !desc || nvmtl_mp_blit_pass_validate(desc) != 0 ||
+        cb->pass_count >= NVMTL_MP_MAX_PASSES) {
+        if (cb) cb->ineligible_mask |= (cb->pass_count >= NVMTL_MP_MAX_PASSES) ?
+            NVMTL_MP_FB_EMPTY_OR_OVERFLOW : NVMTL_MP_FB_PASS_INELIGIBLE;
+        return -1;
+    }
+    mp_pass_slot *slot = &cb->passes[cb->pass_count++];
+    memset(slot, 0, sizeof *slot);
+    slot->kind = NVMTL_MP_PASS_BLIT;
+    memcpy(slot->mixed_ib, desc->ib, (size_t)desc->ib_dwords * sizeof(uint32_t));
+    slot->mixed_ib_dwords = desc->ib_dwords;
+    slot->src_va = desc->src_va; slot->src_bytes = desc->src_bytes;
+    slot->dst_va = desc->dst_va; slot->dst_bytes = desc->dst_bytes;
+    return 0;
+}
+
+int nvmtl_mp_cb_capture_attach_msaa_resolve(nvmtl_mp_cb_capture *cb,
+                                            uint32_t pass_index,
+                                            const nvmtl_mp_msaa_resolve_desc *desc)
+{
+    if (!cb || !desc || pass_index >= cb->pass_count ||
+        (cb->passes[pass_index].kind != NVMTL_MP_PASS_G2 &&
+         cb->passes[pass_index].kind != NVMTL_MP_PASS_BLIT) ||
+        nvmtl_mp_msaa_resolve_validate(desc) != 0) {
+        if (cb) cb->ineligible_mask |= NVMTL_MP_FB_PASS_INELIGIBLE;
+        return -1;
+    }
+    cb->passes[pass_index].resolve = *desc;
+    cb->passes[pass_index].has_resolve = 1;
     return 0;
 }
 
@@ -928,6 +1057,12 @@ int nvmtl_mp_emit_interpass_barrier(nvmtl_gfx11_ib *ib, const nvmtl_mp_transitio
     if (tr->from_kind == NVMTL_MP_PASS_NONE || tr->to_kind == NVMTL_MP_PASS_NONE) return -1;
 
     const size_t saved_ndw = ib->ndw;
+    if (tr->flush_cs) {
+        const uint32_t event = (tr->to_kind == NVMTL_MP_PASS_COMPUTE &&
+                                tr->from_kind != NVMTL_MP_PASS_COMPUTE) ?
+                               NVMTL_GFX11_V_028A90_PS_PARTIAL_FLUSH : 7u;
+        if (mp_ib_event_write(ib, event, 0u) != 0) goto rollback;
+    }
 
     /* 1. Drain VGT and CB metadata if not using combined CACHE_FLUSH_AND_INV_TS. */
     if (mp_ib_event_write(ib, NVMTL_G1_V_028A90_VGT_FLUSH, 0u) != 0) goto rollback;
@@ -1385,6 +1520,26 @@ typedef struct {
     int                samples_prior_rt;
 } mp_pass_meta;
 
+static int mp_mixed_hazard(const mp_pass_slot *a, const mp_pass_slot *b)
+{
+    if (!a || !b) return 0;
+    if (a->kind == NVMTL_MP_PASS_COMPUTE) {
+        for (uint32_t i = 0u; i < a->resource_count; i++) {
+            for (uint32_t j = 0u; b->kind == NVMTL_MP_PASS_COMPUTE && j < b->resource_count; j++)
+                if ((a->resources[i].is_write || b->resources[j].is_write) &&
+                    mp_ranges_overlap(a->resources[i].va, a->resources[i].size_bytes,
+                                      b->resources[j].va, b->resources[j].size_bytes)) return 1;
+            if (b->kind == NVMTL_MP_PASS_BLIT &&
+                ((a->resources[i].is_write && mp_ranges_overlap(a->resources[i].va, a->resources[i].size_bytes, b->dst_va, b->dst_bytes)) ||
+                 (mp_ranges_overlap(a->resources[i].va, a->resources[i].size_bytes, b->src_va, b->src_bytes)))) return 1;
+        }
+    }
+    if (a->kind == NVMTL_MP_PASS_BLIT && b->kind == NVMTL_MP_PASS_BLIT)
+        return mp_ranges_overlap(a->dst_va, a->dst_bytes, b->src_va, b->src_bytes) ||
+               mp_ranges_overlap(a->dst_va, a->dst_bytes, b->dst_va, b->dst_bytes);
+    return 0;
+}
+
 static int mp_fail(nvmtl_mp_submit_result *res_out, uint64_t mask, const char *msg)
 {
     mp_tls_err = msg;
@@ -1443,6 +1598,20 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
         const mp_pass_slot *slot = &cb->passes[i];
         mp_tls_pass_index = i;
         meta[i].kind = slot->kind;
+        if (slot->kind == NVMTL_MP_PASS_COMPUTE) {
+            nvmtl_mp_compute_pass_desc d = { slot->mixed_ib, slot->mixed_ib_dwords, slot->resources,
+                                             slot->resource_count, slot->requires_wave32, slot->wave_size };
+            if (nvmtl_mp_compute_pass_validate(&d) != 0)
+                return mp_fail(res_out, NVMTL_MP_FB_INVARIANT_REJECT, "invalid compute pass");
+            continue;
+        }
+        if (slot->kind == NVMTL_MP_PASS_BLIT) {
+            nvmtl_mp_blit_pass_desc d = { slot->mixed_ib, slot->mixed_ib_dwords, slot->src_va, slot->src_bytes,
+                                          slot->dst_va, slot->dst_bytes };
+            if (nvmtl_mp_blit_pass_validate(&d) != 0)
+                return mp_fail(res_out, NVMTL_MP_FB_PASS_INELIGIBLE, "invalid blit pass");
+            continue;
+        }
 
         if (slot->kind == NVMTL_MP_PASS_G1) {
             if (!slot->g1)
@@ -1596,7 +1765,15 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
         size_t pass_ndw = 0u;
         mp_tls_pass_index = i;
 
-        if (slot->kind == NVMTL_MP_PASS_G1) {
+        if (slot->kind == NVMTL_MP_PASS_COMPUTE || slot->kind == NVMTL_MP_PASS_BLIT) {
+            pass_ndw = slot->mixed_ib_dwords;
+            if (pass_ndw == 0u || pass_ndw > pass_cap || !mp_type3_ib_valid(slot->mixed_ib, slot->mixed_ib_dwords)) {
+                free(unified_buf);
+                free(pass_buf);
+                return mp_fail(res_out, NVMTL_MP_FB_INVARIANT_REJECT, "mixed pass IB validation failed");
+            }
+            memcpy(pass_buf, slot->mixed_ib, pass_ndw * sizeof(uint32_t));
+        } else if (slot->kind == NVMTL_MP_PASS_G1) {
             nvmtl_g1_runtime_submit_io g1_io;
             memset(&g1_io, 0, sizeof g1_io);
             g1_io.register_isa = io->register_isa;
@@ -1703,6 +1880,16 @@ int nvmtl_mp_encode_and_submit(const nvmtl_mp_cb_capture *cb,
             tr.to_kind = meta[i + 1u].kind;
             tr.flush_cb = 1;
             tr.flush_db = meta[i].used_db ? 1 : 0;
+            tr.flush_cs = ((cb->passes[i + 1u].kind == NVMTL_MP_PASS_COMPUTE &&
+                            slot->kind != NVMTL_MP_PASS_COMPUTE) ||
+                           (slot->kind == NVMTL_MP_PASS_COMPUTE &&
+                            cb->passes[i + 1u].kind != NVMTL_MP_PASS_COMPUTE &&
+                            mp_mixed_hazard(slot, &cb->passes[i + 1u])) ||
+                           (slot->kind == NVMTL_MP_PASS_COMPUTE &&
+                            cb->passes[i + 1u].kind == NVMTL_MP_PASS_COMPUTE &&
+                            mp_mixed_hazard(slot, &cb->passes[i + 1u])));
+            tr.gcr_wb = tr.flush_cs;
+            tr.gcr_inv = tr.flush_cs;
             tr.inv_tcp_gl1_gl2 = 1;
             tr.rt_to_texture_edge = meta[i + 1u].samples_prior_rt ? 1 : 0;
             tr.cold_state_reset = 1;

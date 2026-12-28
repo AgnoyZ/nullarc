@@ -75,8 +75,60 @@ int nvmtl_mp_bridge_parse_env_ex(const char *enable_env, int g2_optin_active);
 typedef enum {
     NVMTL_MP_PASS_NONE = 0,
     NVMTL_MP_PASS_G1   = 1, /* G1 2D compositor pass */
-    NVMTL_MP_PASS_G2   = 2  /* G2 3D pass (VBO/IBO + D32F/D32F_S8 + MRT0/MRT1) */
+    NVMTL_MP_PASS_G2   = 2, /* G2 3D pass (VBO/IBO + D32F/D32F_S8 + MRT0/MRT1) */
+    NVMTL_MP_PASS_COMPUTE = 3,
+    NVMTL_MP_PASS_BLIT = 4
 } nvmtl_mp_pass_kind;
+
+#define NVMTL_MP_MAX_COMPUTE_RESOURCES 16u
+#define NVMTL_MP_MAX_BLIT_DWORDS NVMTL_MP_MAX_IB_DWORDS
+
+typedef struct {
+    uint64_t va;
+    uint64_t size_bytes;
+    int is_write;
+} nvmtl_mp_resource_range;
+
+typedef struct {
+    const uint32_t *ib;
+    uint32_t ib_dwords;
+    const nvmtl_mp_resource_range *resources;
+    uint32_t resource_count;
+    int requires_wave32;
+    uint32_t wave_size;
+} nvmtl_mp_compute_pass_desc;
+
+typedef struct {
+    const uint32_t *ib;
+    uint32_t ib_dwords;
+    uint64_t src_va;
+    uint64_t src_bytes;
+    uint64_t dst_va;
+    uint64_t dst_bytes;
+} nvmtl_mp_blit_pass_desc;
+
+typedef enum {
+    NVMTL_MP_FORMAT_RGBA8 = 1,
+    NVMTL_MP_FORMAT_BGRA8 = 2,
+    NVMTL_MP_FORMAT_RGBA16F = 3,
+    NVMTL_MP_FORMAT_RGBA32F = 4
+} nvmtl_mp_color_format;
+
+typedef struct {
+    uint32_t sample_count;
+    uint32_t width;
+    uint32_t height;
+    nvmtl_mp_color_format src_format;
+    nvmtl_mp_color_format dst_format;
+    uint64_t src_va;
+    uint64_t src_bytes;
+    uint64_t dst_va;
+    uint64_t dst_bytes;
+} nvmtl_mp_msaa_resolve_desc;
+
+int nvmtl_mp_compute_pass_validate(const nvmtl_mp_compute_pass_desc *desc);
+int nvmtl_mp_blit_pass_validate(const nvmtl_mp_blit_pass_desc *desc);
+int nvmtl_mp_msaa_resolve_validate(const nvmtl_mp_msaa_resolve_desc *desc);
 
 typedef enum {
     NVMTL_MP_FB_BIT_GATE_OFF             = 0,  /* Native G1/G2 opt-in gate inactive or kill switch active */
@@ -112,6 +164,9 @@ typedef struct {
     int                flush_cb;            /* 1: flush CB data/meta from Pass N */
     int                flush_db;            /* 1: flush DB (CACHE_FLUSH_AND_INV_TS) when Pass N used depth/stencil */
     int                inv_tcp_gl1_gl2;     /* 1: invalidate GLV (TCP/L0) + GL1 + GL2 in ACQUIRE_MEM */
+    int                flush_cs;            /* 1: drain compute waves for a dependency edge */
+    int                gcr_wb;              /* 1: write back GL2 before the next pass */
+    int                gcr_inv;             /* 1: invalidate GLV/GL1/GL2 for the next pass */
     int                rt_to_texture_edge;  /* 1: Pass N+1 samples a color RT written by an earlier pass */
     int                cold_state_reset;    /* 1: emit VRS/DB/CB_BLEND0/PA_SC_GENERIC_SCISSOR/SPI_BARYC_CNTL reset */
     uint32_t           rt_width_next;       /* Next pass RT width (for scissor reset) */
@@ -180,6 +235,14 @@ int nvmtl_mp_cb_capture_add_g1_pass(nvmtl_mp_cb_capture *cb,
 int nvmtl_mp_cb_capture_add_g2_pass(nvmtl_mp_cb_capture *cb,
                                     nvmtl_g2_runtime_capture *g2_cap,
                                     int take_ownership);
+
+int nvmtl_mp_cb_capture_add_compute_pass(nvmtl_mp_cb_capture *cb,
+                                         const nvmtl_mp_compute_pass_desc *desc);
+int nvmtl_mp_cb_capture_add_blit_pass(nvmtl_mp_cb_capture *cb,
+                                      const nvmtl_mp_blit_pass_desc *desc);
+int nvmtl_mp_cb_capture_attach_msaa_resolve(nvmtl_mp_cb_capture *cb,
+                                            uint32_t pass_index,
+                                            const nvmtl_mp_msaa_resolve_desc *desc);
 
 /* Mark the command buffer ineligible (e.g. an unsupported encoder or interleaved non-native op occurred).
  * Latches atomically so the entire CB falls back cleanly to RADV with zero state leakage. */
