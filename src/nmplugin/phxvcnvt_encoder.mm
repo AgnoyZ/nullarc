@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -79,6 +80,9 @@ struct EncoderState {
     uint32_t maxBitrateBps = 0;
     uint32_t vbvBufferMs = 1000;
     uint32_t maxKeyInterval = 60;
+    double maxKeySeconds = 0.0;
+    CMTime lastIdrPts = kCMTimeInvalid;
+    bool needsRefresh = false;
     uint32_t fps = 30;
     bool fpsKnown = false;
     bool cbr = false;
@@ -482,12 +486,17 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
             }
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
-        const double v = cfNumberToDouble(value, 0.0);
-        s->maxKeyInterval = (v > 0.0) ? static_cast<uint32_t>(v) : 0u;
+        const double v = cfNumberToDouble(value, -1.0);
+        if (!std::isfinite(v) || v < 0 || v > INT32_MAX || std::floor(v) != v)
+            return kVTParameterErr;
+        s->maxKeyInterval = static_cast<uint32_t>(v);
+        if (s->opened)
+            s->session.setGopLength(s->maxKeyInterval);
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) {
-        const double secs = cfNumberToDouble(value, 0.0);
-        if (secs > 0.0 && s->maxKeyInterval == 0)
-            s->maxKeyInterval = std::max<uint32_t>(1u, static_cast<uint32_t>(secs * (s->fps ? s->fps : 30u)));
+        const double secs = cfNumberToDouble(value, -1.0);
+        if (!std::isfinite(secs) || secs < 0)
+            return kVTParameterErr;
+        s->maxKeySeconds = secs;
     } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) {
         const double v = cfNumberToDouble(value, 0.0);
         if (v >= 1.0 && v <= 240.0) {
@@ -581,6 +590,10 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
     if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
         int32_t v = static_cast<int32_t>(s->maxKeyInterval);
         *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &v);
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) {
+        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberDoubleType, &s->maxKeySeconds);
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) {
@@ -747,10 +760,17 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         return noErr;
     }
 
+    // Screen capture can pause between changes. Enforce elapsed time independently
+    // of the frame cap and start a fresh prediction chain on a timeline reset.
     bool forceKey = false;
+    if (s->maxKeySeconds > 0 && CMTIME_IS_NUMERIC(pts)) {
+        forceKey = !CMTIME_IS_NUMERIC(s->lastIdrPts) || pts.epoch != s->lastIdrPts.epoch ||
+                   CMTimeCompare(pts, s->lastIdrPts) < 0 ||
+                   CMTimeGetSeconds(CMTimeSubtract(pts, s->lastIdrPts)) >= s->maxKeySeconds;
+    }
     if (frameProps) {
         CFTypeRef fk = CFDictionaryGetValue(frameProps, kVTEncodeFrameOptionKey_ForceKeyFrame);
-        forceKey = cfBoolValue(fk, false);
+        forceKey = forceKey || cfBoolValue(fk, false);
     }
 
     const CVReturn lockRc = CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
@@ -761,7 +781,7 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     }
 
     phx_vcn::EncodeFrameInput in{};
-    in.forceKeyFrame = forceKey;
+    in.forceKeyFrame = forceKey || s->needsRefresh;
     if (isBgra) {
         in.format = phx_vcn::EncodePixelFormat::Bgra32;
         in.plane0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(img));
@@ -784,6 +804,9 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     const int encRc = s->session.encodeFrame(in, out);
     CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
 
+    // VCN advances its reference before packaging and VT delivery. If this
+    // frame cannot be delivered, the decoder cannot use it as a reference.
+    s->needsRefresh = true;
     if (encRc != 0 || out.annexB.empty()) {
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
                                          nullptr);
@@ -838,7 +861,13 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         }
     }
 
-    VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, st, 0, st == noErr ? sb : nullptr);
+    const OSStatus emitted = VTEncoderSessionEmitEncodedFrame(
+        s->vtSession, frame, st, 0, st == noErr ? sb : nullptr);
+    if (st == noErr && sb && emitted == noErr) {
+        s->needsRefresh = false;
+        if (out.isIdr)
+            s->lastIdrPts = pts;
+    }
     if (sb)
         CFRelease(sb);
     if (bb)

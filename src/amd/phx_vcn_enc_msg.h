@@ -574,11 +574,14 @@ inline std::vector<uint8_t> buildHevcSps(const ParamSetConfig &cfg) {
     bw.writeUe(0u);         // sps_max_num_reorder_pics[0] = 0
     bw.writeUe(0u);         // sps_max_latency_increase_plus1[0]
     bw.writeUe(0u);         // log2_min_luma_coding_block_size_minus3 = 0 (8x8)
-    bw.writeUe(3u);         // log2_diff_max_min_luma_coding_block_size = 3 (64x64 CTB)
+    constexpr uint32_t log2CodingBlockDiff = 3u; // 8x8 to 64x64 CTB
+    bw.writeUe(log2CodingBlockDiff);
     bw.writeUe(0u);         // log2_min_luma_transform_block_size_minus2 = 0 (4x4)
     bw.writeUe(3u);         // log2_diff_max_min_luma_transform_block_size = 3 (32x32)
-    bw.writeUe(1u);         // max_transform_hierarchy_depth_inter = 1
-    bw.writeUe(1u);         // max_transform_hierarchy_depth_intra = 1
+    // VCN can split from a 64x64 CTB down to 4x4 transforms. A smaller
+    // signalled depth changes which split flags the CABAC decoder reads.
+    bw.writeUe(log2CodingBlockDiff + 1u); // max_transform_hierarchy_depth_inter
+    bw.writeUe(log2CodingBlockDiff + 1u); // max_transform_hierarchy_depth_intra
     bw.writeBit(0u);        // scaling_list_enabled_flag
     bw.writeBit(0u);        // amp_enabled_flag = 0 (matches amp_disabled=1 in spec_misc)
     bw.writeBit(0u);        // sample_adaptive_offset_enabled_flag = 0 (matches disable_sao=1)

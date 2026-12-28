@@ -438,8 +438,10 @@ public:
         push(static_cast<uint32_t>(lumaVa & 0xFFFFFFFFu));
         push(static_cast<uint32_t>(chromaVa >> 32));
         push(static_cast<uint32_t>(chromaVa & 0xFFFFFFFFu));
+        // VCN input pitches count plane elements, not bytes. NV12 and P010
+        // have one interleaved UV pair per two Y samples at the same byte stride.
         push(pitch);
-        push(pitch);
+        push(pitch / 2u);
         push(kInputSwizzleLinear);
         push(refIdx);
         push(recIdx);
@@ -638,6 +640,10 @@ bool planEncodeMemory(const EncodeConfig &cfg, EncodeMemoryPlan &plan) {
 void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width, uint32_t height,
                        uint32_t alignedWidth, uint32_t alignedHeight, bool fullRange,
                        uint8_t *dstY, uint32_t dstYStride, uint8_t *dstUV, uint32_t dstUVStride) {
+    // Destination row strides may exceed the aligned coded width (VCN input pitch is 256B-aligned,
+    // e.g. 1728 -> 1792 and 1920 -> 2048). Every byte of each destination row must be initialized
+    // by edge replication; otherwise VCN border prediction can read poisoned/uninitialized padding.
+    (void)alignedWidth;
     // BT.709 integer fixed-point coefficients (>> 8).
     // Video range: Y in [16..235], UV in [16..240]
     // Full range:  Y in [0..255],  UV in [0..255]
@@ -663,12 +669,12 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
             const int32_t r = row[x * 4u + 2u];
             yRow[x] = clampU8(((yr * r + yg * g + yb * b + 128) >> 8) + yOff);
         }
-        if (alignedWidth > width)
-            memset(yRow + width, yRow[width - 1u], alignedWidth - width);
+        if (dstYStride > width)
+            memset(yRow + width, yRow[width - 1u], dstYStride - width);
     }
     for (uint32_t y = height; y < alignedHeight; ++y) {
         memcpy(dstY + static_cast<size_t>(y) * dstYStride,
-               dstY + static_cast<size_t>(height - 1u) * dstYStride, alignedWidth);
+               dstY + static_cast<size_t>(height - 1u) * dstYStride, dstYStride);
     }
 
     const uint32_t uvH = height / 2u;
@@ -686,14 +692,14 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
             uvRow[cx + 0u] = clampU8(((ur * r + ug * g + ub * b + 128) >> 8) + 128);
             uvRow[cx + 1u] = clampU8(((vr * r + vg * g + vb * b + 128) >> 8) + 128);
         }
-        for (uint32_t cx = width; cx < alignedWidth; cx += 2u) {
+        for (uint32_t cx = width; cx < dstUVStride; cx += 2u) {
             uvRow[cx + 0u] = uvRow[width - 2u];
             uvRow[cx + 1u] = uvRow[width - 1u];
         }
     }
     for (uint32_t cy = uvH; cy < alignedUvH; ++cy) {
         memcpy(dstUV + static_cast<size_t>(cy) * dstUVStride,
-               dstUV + static_cast<size_t>(uvH - 1u) * dstUVStride, alignedWidth);
+               dstUV + static_cast<size_t>(uvH - 1u) * dstUVStride, dstUVStride);
     }
 }
 
@@ -943,19 +949,20 @@ void EncodeSession::copyInputFrame(const EncodeFrameInput &in) {
         return;
     }
 
-    // NV12 linear copy with right/bottom edge replication into the aligned margin.
+    // NV12 linear copy with right/bottom edge replication through the full VCN row stride.
+    // inputRowBytes equals inputPitch for 8-bit NV12 and can exceed alignedWidth (1728->1792,
+    // 1920->2048); all padding bytes must be deterministic edge samples, not uninitialized memory.
     const uint32_t rowBytes = plan_.inputRowBytes;
     for (uint32_t y = 0; y < cfg_.height; ++y) {
         const uint8_t *src = in.plane0 + static_cast<size_t>(y) * in.stride0;
         uint8_t *dst = dstY + static_cast<size_t>(y) * rowBytes;
         memcpy(dst, src, cfg_.width);
-        if (plan_.alignedWidth > cfg_.width)
-            memset(dst + cfg_.width, dst[cfg_.width - 1u], plan_.alignedWidth - cfg_.width);
+        if (rowBytes > cfg_.width)
+            memset(dst + cfg_.width, dst[cfg_.width - 1u], rowBytes - cfg_.width);
     }
     for (uint32_t y = cfg_.height; y < plan_.alignedHeight; ++y) {
         memcpy(dstY + static_cast<size_t>(y) * rowBytes,
-               dstY + static_cast<size_t>(cfg_.height - 1u) * rowBytes,
-               plan_.alignedWidth);
+               dstY + static_cast<size_t>(cfg_.height - 1u) * rowBytes, rowBytes);
     }
 
     const uint32_t uvH = cfg_.height / 2u;
@@ -964,14 +971,14 @@ void EncodeSession::copyInputFrame(const EncodeFrameInput &in) {
         const uint8_t *src = in.plane1 + static_cast<size_t>(cy) * in.stride1;
         uint8_t *dst = dstUV + static_cast<size_t>(cy) * rowBytes;
         memcpy(dst, src, cfg_.width);
-        for (uint32_t cx = cfg_.width; cx < plan_.alignedWidth; cx += 2u) {
+        for (uint32_t cx = cfg_.width; cx < rowBytes; cx += 2u) {
             dst[cx + 0u] = dst[cfg_.width - 2u];
             dst[cx + 1u] = dst[cfg_.width - 1u];
         }
     }
     for (uint32_t cy = uvH; cy < alignedUvH; ++cy) {
         memcpy(dstUV + static_cast<size_t>(cy) * rowBytes,
-               dstUV + static_cast<size_t>(uvH - 1u) * rowBytes, plan_.alignedWidth);
+               dstUV + static_cast<size_t>(uvH - 1u) * rowBytes, rowBytes);
     }
 }
 
