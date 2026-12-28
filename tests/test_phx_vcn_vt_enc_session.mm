@@ -53,6 +53,7 @@ public:
     uint64_t nextVa = 0x800C600000ull;
     uint32_t nextSeq = 1u;
     uint32_t encodeCount = 0;
+    bool emitAudOnly = false;
     uint32_t lastInputBitDepth = 0;
     uint32_t lastInputPacking = 0;
     uint32_t lastOutputBitDepth = 0;
@@ -139,6 +140,8 @@ public:
             }
             for (int i = 0; i < 48; ++i)
                 nalu.push_back(static_cast<uint8_t>(0x55 + i));
+            if (emitAudOnly)
+                nalu = {0, 0, 0, 1, 0x09, 0xf0}; // H.264 AUD stripped during packaging
             memcpy(bs->mem.data() + (bsVa - bs->va), nalu.data(), nalu.size());
 
             uint32_t fbw[kFeedbackPartitionDwords] = {};
@@ -327,8 +330,34 @@ void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     };
     const uint32_t beforeEnc = transport.encodeCount;
-    for (int i = 0; i < 4; ++i) {
-        CVPixelBufferRef pb = makeTestPixelBuffer(640, 360, formats[i]);
+    // Variable-rate capture: a timestamp gap reaches the time cap before the
+    // frame cap. The forced key at frame 3 must restart both deadlines.
+    const int ticks[] = {0, 1, 2, 3, 7, 9, 10, 11, 17};
+    constexpr int count = sizeof(ticks) / sizeof(ticks[0]);
+    auto setDuration = [&](double seconds) {
+        CFNumberRef num = CFNumberCreate(nullptr, kCFNumberDoubleType, &seconds);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                                    num) == noErr);
+        CFRelease(num);
+        CFNumberRef value = nullptr;
+        assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                                     nullptr, &value) == noErr);
+        double actual = -1;
+        assert(value && CFNumberGetValue(value, kCFNumberDoubleType, &actual));
+        assert(actual == seconds);
+        CFRelease(value);
+    };
+    setDuration(0.2);
+    for (int i = 0; i < count; ++i) {
+        if (i == 6) {
+            setDuration(0.0);
+            keyInt = 2;
+            kiNum = CFNumberCreate(nullptr, kCFNumberSInt32Type, &keyInt);
+            assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                                        kiNum) == noErr);
+            CFRelease(kiNum);
+        }
+        CVPixelBufferRef pb = makeTestPixelBuffer(640, 360, formats[i % 4]);
         CFDictionaryRef fprops = nullptr;
         if (i == 3) {
             const void *fk[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -337,7 +366,7 @@ void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
                                         &kCFTypeDictionaryKeyCallBacks,
                                         &kCFTypeDictionaryValueCallBacks);
         }
-        st = VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(i, 30), CMTimeMake(1, 30),
+        st = VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(ticks[i], 30), CMTimeMake(1, 30),
                                              fprops, nullptr, nullptr);
         assert(st == noErr);
         if (fprops)
@@ -348,13 +377,13 @@ void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
     VTCompressionSessionInvalidate(session);
     CFRelease(session);
 
-    assert(transport.encodeCount - beforeEnc == 4u);
+    assert(transport.encodeCount - beforeEnc == count);
     assert(cap.lastStatus == noErr);
-    assert(cap.samples.size() == 4u);
+    assert(cap.samples.size() == count);
 
-    for (size_t i = 0; i < 4u; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         const auto &s = cap.samples[i];
-        const bool expectIdr = (i == 0 || i == 3);
+        const bool expectIdr = (i == 0 || i == 3 || i == 5 || i == 7);
         assert(s.subType == codec);
         assert(s.hasDependsKey && s.dependsValue == !expectIdr);
         if (expectIdr) {
@@ -543,6 +572,32 @@ void runEncoderErrorPathTokenContract(VtMockEncodeTransport &transport) {
         assert(cap.statuses[0] == noErr);
         assert(cap.statuses[1] == kVTVideoEncoderMalfunctionErr);
         assert(cap.statuses[2] == kVTVideoEncoderMalfunctionErr);
+    }
+
+    // VCN completed a frame, but VT cannot deliver a sample without a slice.
+    // Resume with an IDR, then allow prediction from that delivered frame.
+    {
+        CaptureCtx cap;
+        VTCompressionSessionRef session = nullptr;
+        assert(VTCompressionSessionCreate(nullptr, 640, 360, kCMVideoCodecType_H264,
+                                           nullptr, nullptr, nullptr, onEncodedFrame, &cap,
+                                           &session) == noErr);
+        for (int i = 0; i < 4; ++i) {
+            transport.emitAudOnly = i == 1;
+            CVPixelBufferRef pb = makeTestPixelBuffer(
+                640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(i, 30),
+                                                   CMTimeMake(1, 30), nullptr, nullptr,
+                                                   nullptr) == noErr);
+            CVPixelBufferRelease(pb);
+        }
+        assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        assert(cap.statuses.size() == 4 && cap.statuses[1] == kVTVideoEncoderMalfunctionErr);
+        assert(cap.samples.size() == 3);
+        assert(cap.samples[0].firstNalByte == 0x65 && cap.samples[1].firstNalByte == 0x65);
+        assert(cap.samples[2].firstNalByte == 0x41);
     }
 }
 
