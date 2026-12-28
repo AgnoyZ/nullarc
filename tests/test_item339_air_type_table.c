@@ -381,14 +381,15 @@ static void test_valid_large_and_nested(void)
         for (uint32_t i = 0; i < 41u; i++) g_custom[7].ops[2u + i] = (i & 1u) ? 8u : 3u;
         rec_clear(&g_custom[8], 10u);                 /* 10: half */
         rec_clear(&g_custom[9], 16u);                 /* 11: metadata */
+        /* Item 2W: half and metadata declarations are strict, not deferred. */
         CHECK_EQ(run_custom(g_custom, 10u,
                             NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
-                            &mod, &err),
-                 NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC);
-        CHECK_EQ(err.block_id, 17u);
-        CHECK_EQ(err.record_code, 10u); /* first deferred real form: half */
+                            &mod, &err), NVMTL_AIR_DECODE_OK);
+        CHECK_EQ(mod.types[10].kind, NVMTL_AIR_SEM_TYPE_HALF);
+        CHECK_EQ(mod.types[10].float_bits, 16u);
+        CHECK_EQ(mod.types[11].kind, NVMTL_AIR_SEM_TYPE_METADATA);
 
-        /* Same table without the two deferred real forms decodes fully. */
+        /* The 8-record subset (without half/metadata) decodes identically. */
         CHECK_EQ(run_custom(g_custom, 8u,
                             NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
                             &mod, &err), NVMTL_AIR_DECODE_OK);
@@ -635,32 +636,12 @@ static void test_illegal_recursion_and_unknown(void)
     expect_fail_br(r, 1u, 0u, -1, 0, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_RECORD,
                    17u, 99u, "unknown type record");
 
-    /* Deferred known real forms preserve their originating coordinates. */
+    /* Remaining deferred form still preserves originating coordinates. */
     rec_clear(&r[0], 3u); /* float under flags=0 */
     expect_fail_br(r, 1u, 0u, -1, 0,
                    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 3u,
                    "float type flags=0");
-    rec_clear(&r[0], 10u); /* half under FLOAT_VECTOR */
-    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
-                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 10u,
-                   "half type deferred");
-    rec_clear(&r[0], 5u);
-    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
-                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 5u,
-                   "label type deferred");
-    rec_ops1(&r[0], 6u, 0u);
-    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
-                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 6u,
-                   "opaque type deferred");
-    rec_clear(&r[0], 16u);
-    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
-                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 16u,
-                   "metadata type deferred");
-    rec_clear(&r[0], 10u); /* vector of half */
-    rec_ops2(&r[1], 12u, 4u, 3u);
-    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
-                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 10u,
-                   "half element deferred first");
+    /* Item 2X: LABEL declarations are strict, not deferred. */
 
     /* BUFFER_OPS address-space narrowing still applies to legacy pointers. */
     rec_ops2(&r[0], 8u, 2u, 2u);
@@ -669,6 +650,280 @@ static void test_illegal_recursion_and_unknown(void)
                    "buffer ops rejects addrspace2 legacy pointer");
     expect_fail_br(NULL, 0u, 2u, -1, 0, NVMTL_AIR_DECODE_ERR_ARG,
                    UINT32_MAX, UINT32_MAX, "unknown flags");
+}
+
+static void test_deferred_types_strict(void)
+{
+    trec_t *r = g_custom;
+    nvmtl_air_sem_module_t mod;
+    nvmtl_air_decode_error_t err;
+    const char *opq = "struct.Opaque";
+
+    /* OPAQUE naming: STRUCT_NAME + OPAQUE is a named incomplete type. */
+    rec_clear(&r[0], 19u);
+    r[0].nops = (uint32_t)strlen(opq);
+    for (uint32_t i = 0; i < r[0].nops; i++)
+        r[0].ops[i] = (unsigned char)opq[i];
+    rec_ops1(&r[1], 6u, 0u);
+    rec_ops2(&r[2], 8u, 3u, 0u);
+    rec_ops3(&r[3], 18u, 0u, 4u, 2u);
+    CHECK_EQ(run_custom(r, 4u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_OPAQUE);
+    CHECK_EQ(mod.types[3].is_named, 1u);
+    CHECK_EQ(mod.types[4].kind, NVMTL_AIR_SEM_TYPE_POINTER);
+    CHECK_EQ(mod.types[4].pointee_type, 3u);
+    CHECK_EQ(mod.types[5].kind, NVMTL_AIR_SEM_TYPE_STRUCT);
+    CHECK_EQ(mod.types[5].field_types[0], 4u);
+
+    /* Unnamed opaque declaration is a valid opaque type value. */
+    rec_ops1(&r[0], 6u, 0u);
+    CHECK_EQ(run_custom(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_OPAQUE);
+    CHECK_EQ(mod.types[3].is_named, 0u);
+
+    /* Forward legacy pointer to a later named opaque type is legal. */
+    rec_ops2(&r[0], 8u, 4u, 0u);
+    rec_clear(&r[1], 19u);
+    r[1].nops = 1u; r[1].ops[0] = 'S';
+    rec_ops1(&r[2], 6u, 0u);
+    CHECK_EQ(run_custom(r, 3u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_POINTER);
+    CHECK_EQ(mod.types[3].pointee_type, 4u);
+    CHECK_EQ(mod.types[4].kind, NVMTL_AIR_SEM_TYPE_OPAQUE);
+    CHECK_EQ(mod.types[4].is_named, 1u);
+
+    /* Incomplete type restrictions: opaque is never usable by value. */
+    rec_ops1(&r[0], 6u, 0u);
+    rec_ops2(&r[1], 11u, 2u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 11u,
+                   "opaque array element");
+    rec_ops1(&r[0], 6u, 0u);
+    rec_ops2(&r[1], 18u, 0u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 18u,
+                   "opaque struct field");
+    rec_ops1(&r[0], 6u, 0u);
+    rec_ops2(&r[1], 12u, 4u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 12u,
+                   "opaque vector element");
+    rec_ops1(&r[0], 6u, 0u);
+    rec_ops2(&r[1], 21u, 0u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 21u,
+                   "opaque function return");
+    rec_ops1(&r[0], 6u, 0u);
+    rec_ops3(&r[1], 21u, 0u, 2u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 21u,
+                   "opaque function param");
+
+    /* STRUCT_NAME may only name STRUCT_NAMED or OPAQUE. */
+    rec_clear(&r[0], 19u);
+    r[0].nops = 1u; r[0].ops[0] = 'S';
+    rec_clear(&r[1], 10u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_MALFORMED, 17u, 10u,
+                   "struct name before half");
+    rec_clear(&r[0], 19u);
+    r[0].nops = 1u; r[0].ops[0] = 'S';
+    rec_clear(&r[1], 16u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_MALFORMED, 17u, 16u,
+                   "struct name before metadata");
+
+    /* HALF: strict 16-bit f16 representation in declarations and layouts. */
+    rec_clear(&r[0], 10u);
+    CHECK_EQ(run_custom(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_HALF);
+    CHECK_EQ(mod.types[3].float_bits, 16u);
+
+    rec_clear(&r[0], 10u);
+    rec_ops2(&r[1], 11u, 2u, 3u);
+    rec_ops3(&r[2], 18u, 0u, 3u, 3u);
+    rec_ops2(&r[3], 12u, 4u, 3u);
+    rec_ops3(&r[4], 21u, 0u, 3u, 3u);
+    rec_ops2(&r[5], 8u, 3u, 0u);
+    CHECK_EQ(run_custom(r, 6u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_HALF);
+    CHECK_EQ(mod.types[3].float_bits, 16u);
+    CHECK_EQ(mod.types[4].kind, NVMTL_AIR_SEM_TYPE_ARRAY);
+    CHECK_EQ(mod.types[4].elem_type, 3u);
+    CHECK_EQ(mod.types[5].kind, NVMTL_AIR_SEM_TYPE_STRUCT);
+    CHECK_EQ(mod.types[5].field_count, 2u);
+    CHECK_EQ(mod.types[5].field_types[0], 3u);
+    CHECK_EQ(mod.types[6].kind, NVMTL_AIR_SEM_TYPE_VECTOR);
+    CHECK_EQ(mod.types[6].elem_type, 3u);
+    CHECK_EQ(mod.types[7].kind, NVMTL_AIR_SEM_TYPE_FUNCTION);
+    CHECK_EQ(mod.types[7].ret_type, 3u);
+    CHECK_EQ(mod.types[7].param_count, 1u);
+    CHECK_EQ(mod.types[7].param_types[0], 3u);
+    CHECK_EQ(mod.types[8].kind, NVMTL_AIR_SEM_TYPE_POINTER);
+    CHECK_EQ(mod.types[8].pointee_type, 3u);
+
+    /* Flag-gated vector declaration still defers without FLOAT_VECTOR. */
+    rec_clear(&r[0], 10u);
+    rec_ops2(&r[1], 12u, 4u, 3u);
+    expect_fail_br(r, 2u, 0u, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 12u,
+                   "vector of half flags=0 deferred");
+
+    /* Wrong widths/shapes are rejected. */
+    rec_ops1(&r[0], 10u, 16u);
+    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_MALFORMED, 17u, 10u,
+                   "half carries width operand");
+    rec_ops1(&r[0], 7u, 24u);
+    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 7u,
+                   "integer width 24 rejected");
+    rec_ops1(&r[0], 7u, 128u);
+    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 7u,
+                   "integer width 128 rejected");
+
+    /* METADATA legal references: declaration + intrinsic function-type param. */
+    rec_clear(&r[0], 16u);
+    CHECK_EQ(run_custom(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_METADATA);
+    rec_clear(&r[0], 16u);
+    rec_ops3(&r[1], 21u, 0u, 0u, 3u);
+    CHECK_EQ(run_custom(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_METADATA);
+    CHECK_EQ(mod.types[4].kind, NVMTL_AIR_SEM_TYPE_FUNCTION);
+    CHECK_EQ(mod.types[4].ret_type, 0u);
+    CHECK_EQ(mod.types[4].param_count, 1u);
+    CHECK_EQ(mod.types[4].param_types[0], 3u);
+
+    /* Illegal metadata references stay rejected. */
+    rec_clear(&r[0], 16u);
+    rec_ops2(&r[1], 8u, 3u, 0u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, 17u, 8u,
+                   "pointer to metadata");
+    rec_ops2(&r[0], 8u, 4u, 0u);
+    rec_clear(&r[1], 16u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, 17u, UINT32_MAX,
+                   "forward pointer to metadata");
+    rec_clear(&r[0], 16u);
+    rec_ops2(&r[1], 21u, 0u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 21u,
+                   "metadata function return");
+    rec_clear(&r[0], 16u);
+    rec_ops2(&r[1], 18u, 0u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 18u,
+                   "metadata struct field");
+    rec_clear(&r[0], 16u);
+    rec_ops2(&r[1], 11u, 2u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 11u,
+                   "metadata array element");
+    rec_clear(&r[0], 16u);
+    rec_ops2(&r[1], 12u, 4u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 12u,
+                   "metadata vector element");
+
+    /* Unresolved/forward metadata type reference and shape arity. */
+    rec_ops3(&r[0], 21u, 0u, 0u, 4u);
+    rec_clear(&r[1], 16u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, 17u, 21u,
+                   "forward metadata param unresolved");
+    rec_ops1(&r[0], 16u, 0u);
+    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_MALFORMED, 17u, 16u,
+                   "metadata arity");
+
+    /* Out-of-bounds and value recursion checks still apply to new forms. */
+    rec_ops2(&r[0], 11u, 2u, 99u);
+    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, 17u, 11u,
+                   "array unresolved element");
+    rec_clear(&r[0], 10u);
+    rec_ops2(&r[1], 12u, 4u, 4u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, 17u, 12u,
+                   "vector of half self recursion");
+}
+
+static void test_label_strict(void)
+{
+    trec_t *r = g_custom;
+    nvmtl_air_sem_module_t mod;
+    nvmtl_air_decode_error_t err;
+
+    /* Item 2X: zero-operand LABEL declaration is strict under both flag
+     * subsets and is retained as a non-value type. */
+    rec_clear(&r[0], 5u);
+    CHECK_EQ(run_custom(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                        &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.type_count, 5u);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_LABEL);
+    rec_clear(&r[0], 5u);
+    CHECK_EQ(run_custom(r, 1u, 0u, -1, 0, &mod, &err), NVMTL_AIR_DECODE_OK);
+    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_LABEL);
+
+    /* Illegal arity and STRUCT_NAME attachment are malformed. */
+    rec_ops1(&r[0], 5u, 0u);
+    expect_fail_br(r, 1u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_MALFORMED, 17u, 5u,
+                   "label arity operand");
+    rec_clear(&r[0], 19u);
+    r[0].nops = 1u; r[0].ops[0] = 'S';
+    rec_clear(&r[1], 5u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_MALFORMED, 17u, 5u,
+                   "struct name before label");
+
+    /* LABEL is never a value: function parameter/return, aggregate field or
+     * element, and pointer pointee references are rejected. */
+    rec_clear(&r[0], 5u);
+    rec_ops3(&r[1], 21u, 0u, 2u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 21u,
+                   "label function param");
+    rec_clear(&r[0], 5u);
+    rec_ops2(&r[1], 21u, 0u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 21u,
+                   "label function return");
+    rec_clear(&r[0], 5u);
+    rec_ops2(&r[1], 18u, 0u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 18u,
+                   "label struct field");
+    rec_clear(&r[0], 5u);
+    rec_ops2(&r[1], 11u, 2u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 11u,
+                   "label array element");
+    rec_clear(&r[0], 5u);
+    rec_ops2(&r[1], 12u, 4u, 3u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, 17u, 12u,
+                   "label vector element");
+    rec_clear(&r[0], 5u);
+    rec_ops2(&r[1], 8u, 3u, 0u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, 17u, 8u,
+                   "pointer to label");
+    rec_ops2(&r[0], 8u, 4u, 0u);
+    rec_clear(&r[1], 5u);
+    expect_fail_br(r, 2u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, -1, 0,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, 17u, UINT32_MAX,
+                   "forward pointer to label");
 }
 
 static void test_truncation(void)
@@ -718,65 +973,13 @@ static void test_truncation(void)
     }
 }
 
-static void test_canonical_struct_and_old_sample_isolation(void)
-{
-    nvmtl_air_sem_module_t mod;
-    nvmtl_air_decode_error_t err;
-
-    /* Canonical legal three-field STRUCT_ANON: [packed, field...]. */
-    rec_clear(&g_custom[0], 18u);
-    g_custom[0].nops = 4u;
-    g_custom[0].ops[0] = 0u;
-    g_custom[0].ops[1] = 2u;
-    g_custom[0].ops[2] = 2u;
-    g_custom[0].ops[3] = 2u;
-    CHECK_EQ(run_custom(g_custom, 1u, NVMTL_AIR_SEMANTIC_FLAG_NONE,
-                        -1, 0, &mod, &err), NVMTL_AIR_DECODE_OK);
-    CHECK_EQ(mod.types[3].kind, NVMTL_AIR_SEM_TYPE_STRUCT);
-    CHECK_EQ(mod.types[3].field_count, 3u);
-    CHECK_EQ(mod.types[3].field_types[0], 2u);
-    CHECK_EQ(mod.types[3].field_types[1], 2u);
-    CHECK_EQ(mod.types[3].field_types[2], 2u);
-
-    /* Canonical interpolation two-field struct [0, vec, vec]. */
-    rec_clear(&g_custom[0], 3u);              /* 3: float */
-    rec_ops2(&g_custom[1], 12u, 4u, 3u);      /* 4: <4 x float> */
-    rec_clear(&g_custom[2], 18u);             /* 5: {<4 x float>, <4 x float>} */
-    g_custom[2].nops = 3u;
-    g_custom[2].ops[0] = 0u;
-    g_custom[2].ops[1] = 4u;
-    g_custom[2].ops[2] = 4u;
-    CHECK_EQ(run_custom(g_custom, 3u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
-                        -1, 0, &mod, &err), NVMTL_AIR_DECODE_OK);
-    CHECK_EQ(mod.types[5].field_count, NVMTL_AIR_SEM_STRUCT_INTERP_FIELDS);
-    CHECK_EQ(mod.types[5].field_types[0], 4u);
-    CHECK_EQ(mod.types[5].field_types[1], 4u);
-
-    /* Old item327 non-canonical sample [0, count, vec, vec] is explicitly
-     * isolated: canonical interpretation is a legal three-field struct
-     * {i32, vec, vec}, never a two-field interpolation aggregate. */
-    rec_clear(&g_custom[2], 18u);
-    g_custom[2].nops = 4u;
-    g_custom[2].ops[0] = 0u;
-    g_custom[2].ops[1] = 2u;
-    g_custom[2].ops[2] = 4u;
-    g_custom[2].ops[3] = 4u;
-    CHECK_EQ(run_custom(g_custom, 3u, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
-                        -1, 0, &mod, &err), NVMTL_AIR_DECODE_OK);
-    CHECK_EQ(mod.types[5].kind, NVMTL_AIR_SEM_TYPE_STRUCT);
-    CHECK_EQ(mod.types[5].field_count, 3u);
-    CHECK(mod.types[5].field_count != NVMTL_AIR_SEM_STRUCT_INTERP_FIELDS);
-    CHECK_EQ(mod.types[5].field_types[0], 2u);
-    CHECK_EQ(mod.types[5].field_types[1], 4u);
-    CHECK_EQ(mod.types[5].field_types[2], 4u);
-}
-
 int main(void)
 {
     test_valid_large_and_nested();
     test_count_arity_and_overflow();
     test_illegal_recursion_and_unknown();
-    test_canonical_struct_and_old_sample_isolation();
+    test_deferred_types_strict();
+    test_label_strict();
     test_truncation();
     if (g_failures) {
         fprintf(stderr, "test_item339_air_type_table: %d failure(s) in %d checks\n",

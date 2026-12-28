@@ -272,6 +272,9 @@ GATEWAY_ALLOWED_DECODER_INTERFACES = frozenset({
     "nvmtl_air_sem_inst_t",
     "NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT",
     "NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC",
+    # Item 414: ported gateway retries the guarded vertex subset on the
+    # decoder's INVALID_REFERENCE (block 11 record 1) first error.
+    "NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE",
     "NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS",
     "NVMTL_AIR_SEM_ACCESS_NONE",
     "NVMTL_AIR_SEM_ACCESS_READ",

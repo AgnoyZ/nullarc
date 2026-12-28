@@ -36,7 +36,26 @@ _Static_assert(NVMTL_AIR_GATEWAY_COMPUTE_SUMMARY_OFFSET +
                    sizeof(nvmtl_air_gateway_compute_t) <=
                    NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES,
                "compute summary must fit the payload header");
+_Static_assert(sizeof(nvmtl_air_sem_module_t) <= (1280u * 1024u),
+               "gateway module allocation must stay within the merged 1280 KiB ceiling");
 #endif
+
+/* Item 361: overflow-checked heap allocation for the cold-path semantic module
+ * (Item 358 stack hardening kept intact: same malloc/free visibility, same
+ * NOMEM contract, no new runtime imports).  Item 366: mirrors the merged
+ * decoder's public resource threshold (1280 KiB, Item 363 shared metadata
+ * tables) as a local literal, keeping the decoder interface allowlist
+ * unchanged; heap allocation and the NOMEM path are unchanged. */
+static nvmtl_air_sem_module_t *gw_alloc_sem_module(void)
+{
+    const size_t count = 1u;
+    const size_t elem = sizeof(nvmtl_air_sem_module_t);
+    if (elem == 0u || elem > (size_t)(1280u * 1024u))
+        return NULL;
+    if (count > SIZE_MAX / elem)
+        return NULL;
+    return (nvmtl_air_sem_module_t *)malloc(count * elem);
+}
 
 #define GW_DECODER_ID      NVMTL_AIR_GATEWAY_DECODER_ID_V3
 #define GW_TEXT_OFFSET     NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES
@@ -273,6 +292,113 @@ static int gw_const_is_vec4f32(const nvmtl_air_sem_module_t *mod,
     if (c->kind != NVMTL_AIR_SEM_CONST_VECTOR) return 0;
     return c->elem_count == 4u && gw_type_is_f32(mod, c->elem_type) &&
            c->bit_width == 128u;
+}
+
+/* Item 455: real Apple AIR item329_ps_interp (color_interp/fragment) decodes
+ * as a fragment function with two <4 x float> parameters, one basic block, zero
+ * instructions and RET of argument #1 (<4 x float>), the stage_in color. The
+ * decoder validates the RET type against the signature and restores the module
+ * value_count after the function block, so argument N has absolute value id
+ * mod->value_count + N. Admit only this exact two-parameter/argument-#1 shape;
+ * the existing single-parameter frag_interp path stays unchanged and every
+ * other 2-parameter return (argument #0, wrong type, constant, instruction,
+ * etc.) remains rejected with GUARD_RETURN. */
+static int gw_fragment_returns_second_vec4f32(const nvmtl_air_sem_module_t *mod,
+                                              const nvmtl_air_sem_function_t *fn)
+{
+    if (!mod || !fn) return 0;
+    if (mod->air_stage != NVMTL_AIR_SEM_STAGE_FRAGMENT) return 0;
+    if (fn->param_count != 2u) return 0;
+    if (fn->param_types[0] >= mod->type_count ||
+        fn->param_types[1] >= mod->type_count) return 0;
+    if (!gw_type_is_vec4f32(mod, fn->param_types[0]) ||
+        !gw_type_is_vec4f32(mod, fn->param_types[1]) ||
+        !gw_type_is_vec4f32(mod, fn->ret_type)) return 0;
+    if (fn->return_void || fn->return_type_id != fn->ret_type ||
+        fn->return_const_index != NVMTL_AIR_SEM_NO_INDEX ||
+        fn->inst_count != 0u) return 0;
+    if (fn->return_value_id < mod->value_count ||
+        fn->return_value_id - mod->value_count != 1u) return 0;
+    return 1;
+}
+
+/* Item 447: admit a METADATA type declaration only when it is a proven dead
+ * primitive declaration: the decoder constructs it as zero-operand code 16
+ * with every non-kind field at its default, and no type/value/constant/global
+ * /function-signature/instruction/metadata-VALUE reference may name it. Any
+ * reference (including a function-type parameter or metadata VALUE) keeps the
+ * declaration rejected with GUARD_TYPE. The compute path stays unchanged and
+ * continues to reject METADATA declarations. */
+static int gw_metadata_type_is_unreferenced(const nvmtl_air_sem_module_t *mod,
+                                            uint32_t type_id)
+{
+    if (!mod || type_id >= mod->type_count) return 0;
+    const nvmtl_air_sem_type_t *t = &mod->types[type_id];
+    if (t->kind != NVMTL_AIR_SEM_TYPE_METADATA) return 0;
+    if (t->int_bits != 0u || t->float_bits != 0u || t->addrspace != 0u ||
+        t->ret_type != 0u || t->param_count != 0u || t->elem_type != 0u ||
+        t->elem_count != 0u || t->pointee_type != NVMTL_AIR_SEM_NO_INDEX ||
+        t->is_packed != 0u || t->is_named != 0u || t->field_count != 0u ||
+        t->array_len != 0u)
+        return 0;
+    for (uint32_t i = 0; i < mod->type_count; i++) {
+        const nvmtl_air_sem_type_t *u = &mod->types[i];
+        if (u->kind == NVMTL_AIR_SEM_TYPE_FUNCTION) {
+            if (u->ret_type == type_id ||
+                u->param_count > NVMTL_AIR_SEM_MAX_TYPE_PARAMS)
+                return 0;
+            for (uint32_t j = 0; j < u->param_count; j++)
+                if (u->param_types[j] == type_id) return 0;
+        } else if (u->kind == NVMTL_AIR_SEM_TYPE_POINTER) {
+            if (u->pointee_type == type_id) return 0;
+        } else if (u->kind == NVMTL_AIR_SEM_TYPE_VECTOR ||
+                   u->kind == NVMTL_AIR_SEM_TYPE_ARRAY) {
+            if (u->elem_type == type_id) return 0;
+        } else if (u->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+            if (u->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS) return 0;
+            for (uint32_t j = 0; j < u->field_count; j++)
+                if (u->field_types[j] == type_id) return 0;
+        }
+    }
+    for (uint32_t i = 0; i < mod->value_count; i++)
+        if (mod->values[i].type_id == type_id) return 0;
+    for (uint32_t i = 0; i < mod->const_count; i++) {
+        const nvmtl_air_sem_const_t *c = &mod->constants[i];
+        if (c->type_id == type_id || c->elem_type == type_id ||
+            c->source_type_id == type_id || c->gep_source_type_id == type_id ||
+            c->gep_base_type_id == type_id || c->gep_pointee_type_id == type_id)
+            return 0;
+    }
+    for (uint32_t i = 0; i < mod->global_count; i++)
+        if (mod->globals[i].type_id == type_id) return 0;
+    for (uint32_t i = 0; i < mod->func_count; i++) {
+        const nvmtl_air_sem_function_t *fn = &mod->functions[i];
+        if (fn->type_id == type_id || fn->ret_type == type_id ||
+            fn->return_type_id == type_id)
+            return 0;
+        if (fn->param_count > NVMTL_AIR_SEM_MAX_PARAMS) return 0;
+        for (uint32_t j = 0; j < fn->param_count; j++)
+            if (fn->param_types[j] == type_id) return 0;
+        if (fn->arg_info_count > NVMTL_AIR_SEM_MAX_PARAMS) return 0;
+        for (uint32_t j = 0; j < fn->arg_info_count; j++)
+            if (fn->arg_info[j].type_id == type_id) return 0;
+        if (fn->inst_count > NVMTL_AIR_SEM_MAX_INSTRS) return 0;
+        for (uint32_t j = 0; j < fn->inst_count; j++) {
+            const nvmtl_air_sem_inst_t *in = &fn->insts[j];
+            if (in->type_id == type_id || in->elem_type_id == type_id) return 0;
+            if (in->operand_count > NVMTL_AIR_SEM_MAX_INST_OPERANDS) return 0;
+            for (uint32_t k = 0; k < in->operand_count; k++)
+                if (in->operands[k].type_id == type_id) return 0;
+        }
+    }
+    if (mod->md_count > NVMTL_AIR_SEM_MAX_METADATA) return 0;
+    for (uint32_t i = 0; i < mod->md_count; i++) {
+        const nvmtl_air_sem_md_t *m = &mod->metadata[i];
+        if (m->kind == NVMTL_AIR_SEM_MD_VALUE && m->value_type_id == type_id)
+            return 0;
+    }
+    if (mod->md_attachment_count > NVMTL_AIR_SEM_MAX_MD_ATTACHMENTS) return 0;
+    return 1;
 }
 
 static int gw_guard_entry_value(gw_guard_t *g, int32_t idx)
@@ -974,6 +1100,8 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                                  fn->param_count == 1u &&
                                  fn->param_types[0] < mod->type_count &&
                                  gw_type_is_vec4f32(mod, fn->param_types[0]));
+        const int frag_interp_arg1 =
+            gw_fragment_returns_second_vec4f32(mod, fn);
         if (vertex_interp) {
             if (mod->air_stage != NVMTL_AIR_SEM_STAGE_VERTEX ||
                 fn->return_void || fn->return_type_id != fn->ret_type ||
@@ -992,6 +1120,12 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                     fn->inst_count != 3u)
                     return NVMTL_AIR_GATEWAY_GUARD_RETURN;
             } else if (frag_interp) {
+                if (fn->return_const_index != NVMTL_AIR_SEM_NO_INDEX ||
+                    fn->inst_count != 0u)
+                    return NVMTL_AIR_GATEWAY_GUARD_RETURN;
+            } else if (frag_interp_arg1) {
+                /* gw_fragment_returns_second_vec4f32 already proved the exact
+                 * two-vec4f32-parameter / argument-#1 / zero-instruction return. */
                 if (fn->return_const_index != NVMTL_AIR_SEM_NO_INDEX ||
                     fn->inst_count != 0u)
                     return NVMTL_AIR_GATEWAY_GUARD_RETURN;
@@ -1035,6 +1169,9 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                 for (uint32_t j = 0; j < t->param_count; j++)
                     if (t->param_types[j] >= mod->type_count)
                         return NVMTL_AIR_GATEWAY_GUARD_TYPE;
+            } else if (t->kind == NVMTL_AIR_SEM_TYPE_METADATA) {
+                if (!gw_metadata_type_is_unreferenced(mod, i))
+                    return NVMTL_AIR_GATEWAY_GUARD_TYPE;
             } else {
                 return NVMTL_AIR_GATEWAY_GUARD_TYPE;
             }
@@ -2118,6 +2255,13 @@ static int gw_vertex_vbo_retry_needed(int status, const nvmtl_air_decode_error_t
         if (e->block_id == 17u) return e->record_code == 18u; /* struct anon */
         if (e->block_id == 11u) return e->record_code == 3u;  /* undef */
     }
+    /* Item 384: the Item 339 generic type table accepts the guarded STRUCT_ANON
+     * declaration under FLOAT_VECTOR, while function-local SETTYPE rejects it
+     * without VERTEX_VBO; retry the guarded vertex subset on that exact first
+     * error so pre-existing bytes remain fail-closed. */
+    if (status == NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE &&
+        e->block_id == 11u && e->record_code == 1u)
+        return 1;
     return 0;
 }
 
@@ -2446,32 +2590,45 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
         }
     }
 
-    /* Cold path: decode + guard + emit canonical text. */
-    nvmtl_air_sem_module_t mod;
-    memset(&mod, 0, sizeof mod);
+    /* Cold path: decode + guard + emit canonical text.  The semantic module
+     * storage (sizeof(nvmtl_air_sem_module_t), 866672 bytes with the Item 361
+     * derived 384-entry value table) is heap-allocated per call with an
+     * explicit overflow-checked allocation and NOMEM path instead of living in
+     * an 872 KiB stack frame; the public API/ABI is unchanged and no new
+     * runtime import is added. */
+    nvmtl_air_sem_module_t *mod = gw_alloc_sem_module();
+    if (!mod) {
+        gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_NOMEM);
+        return NVMTL_AIR_GATEWAY_ERR_NOMEM;
+    }
+    memset(mod, 0, sizeof *mod);
     uint32_t decode_mode = 0u;
-    if (gw_decode_stage(air, air_size, stage, &mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
+    if (gw_decode_stage(air, air_size, stage, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_DECODE);
         return NVMTL_AIR_GATEWAY_ERR_DECODE;
     }
     nvmtl_air_gateway_compute_t compute;
-    const uint32_t guard = gw_guard_module(&mod, stage, entry_name, decode_mode, &compute);
+    const uint32_t guard = gw_guard_module(mod, stage, entry_name, decode_mode, &compute);
     d->guard_reason = guard;
     if (guard != NVMTL_AIR_GATEWAY_GUARD_OK) {
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
     char text[NVMTL_AIR_SEM_MAX_TEXT];
     size_t text_len = 0u;
     uint8_t text_sha[32];
-    const int emit_rc = gw_emit_text(&mod, stage, entry_name, &compute, text, sizeof text,
+    const int emit_rc = gw_emit_text(mod, stage, entry_name, &compute, text, sizeof text,
                                      &text_len, text_sha, d);
     if (emit_rc != NVMTL_AIR_GATEWAY_OK) {
+        free(mod);
         gw_set_result_status(result, d, emit_rc);
         return emit_rc;
     }
     char *copy = (char *)malloc(text_len + 1u);
     if (!copy) {
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_NOMEM);
         return NVMTL_AIR_GATEWAY_ERR_NOMEM;
     }
@@ -2484,6 +2641,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
     d->status = NVMTL_AIR_GATEWAY_OK;
     d->source = NVMTL_AIR_GATEWAY_SOURCE_COLD;
     memcpy(d->text_sha256, text_sha, 32u);
+    free(mod);
     return NVMTL_AIR_GATEWAY_OK;
 }
 
@@ -2609,44 +2767,56 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
 
     /* Cold path: decode once with the Item 316 FLOAT_VECTOR opt-in (or Item
      * 319 BUFFER_OPS compute), derive stage/entry (or require expected), guard
-     * strictly and emit text. */
-    nvmtl_air_sem_module_t mod;
-    memset(&mod, 0, sizeof mod);
+     * strictly and emit text.  The 866672-byte semantic module storage is
+     * heap-allocated through the overflow-checked helper with an explicit
+     * NOMEM path and freed on every exit; no new runtime import is added
+     * (malloc/memset are already used by gateway). */
+    nvmtl_air_sem_module_t *mod = gw_alloc_sem_module();
+    if (!mod) {
+        gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_NOMEM);
+        return NVMTL_AIR_GATEWAY_ERR_NOMEM;
+    }
+    memset(mod, 0, sizeof *mod);
     uint32_t decode_mode = 0u;
-    if (gw_decode_any(air, air_size, &mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
+    if (gw_decode_any(air, air_size, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_DECODE);
         return NVMTL_AIR_GATEWAY_ERR_DECODE;
     }
     uint32_t actual_stage = 0u;
-    if (mod.air_stage == NVMTL_AIR_SEM_STAGE_KERNEL)
+    if (mod->air_stage == NVMTL_AIR_SEM_STAGE_KERNEL)
         actual_stage = NVMTL_AIR_GATEWAY_STAGE_COMPUTE;
-    else if (mod.air_stage == NVMTL_AIR_SEM_STAGE_VERTEX)
+    else if (mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX)
         actual_stage = NVMTL_AIR_GATEWAY_STAGE_VERTEX;
-    else if (mod.air_stage == NVMTL_AIR_SEM_STAGE_FRAGMENT)
+    else if (mod->air_stage == NVMTL_AIR_SEM_STAGE_FRAGMENT)
         actual_stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     if (!gw_stage_supported(actual_stage)) {
         d->guard_reason = NVMTL_AIR_GATEWAY_GUARD_STAGE;
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE);
         return NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE;
     }
     if (actual_stage != NVMTL_AIR_GATEWAY_STAGE_COMPUTE) decode_mode = 0u;
-    if (mod.func_count != NVMTL_AIR_SEM_MAX_FUNCTIONS) {
+    if (mod->func_count != NVMTL_AIR_SEM_MAX_FUNCTIONS) {
         d->guard_reason = NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
-    const char *actual_entry = mod.functions[0].name;
+    const char *actual_entry = mod->functions[0].name;
     if (!gw_is_bare_name(actual_entry, NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME)) {
         d->guard_reason = NVMTL_AIR_GATEWAY_GUARD_NAME;
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
     nvmtl_air_gateway_compute_t compute;
     const uint32_t guard = gw_guard_module(
-        &mod, expected_entry ? expected_stage : actual_stage,
+        mod, expected_entry ? expected_stage : actual_stage,
         expected_entry ? expected_entry : actual_entry, decode_mode, &compute);
     d->guard_reason = guard;
     if (guard != NVMTL_AIR_GATEWAY_GUARD_OK) {
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
@@ -2654,14 +2824,16 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     char text[NVMTL_AIR_SEM_MAX_TEXT];
     size_t text_len = 0u;
     uint8_t text_sha[32];
-    const int emit_rc = gw_emit_text(&mod, actual_stage, actual_entry, &compute, text,
+    const int emit_rc = gw_emit_text(mod, actual_stage, actual_entry, &compute, text,
                                      sizeof text, &text_len, text_sha, d);
     if (emit_rc != NVMTL_AIR_GATEWAY_OK) {
+        free(mod);
         gw_set_result_status(result, d, emit_rc);
         return emit_rc;
     }
     char *copy = (char *)malloc(text_len + 1u);
     if (!copy) {
+        free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_NOMEM);
         return NVMTL_AIR_GATEWAY_ERR_NOMEM;
     }
@@ -2674,5 +2846,6 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     d->status = NVMTL_AIR_GATEWAY_OK;
     d->source = NVMTL_AIR_GATEWAY_SOURCE_COLD;
     memcpy(d->text_sha256, text_sha, 32u);
+    free(mod);
     return NVMTL_AIR_GATEWAY_OK;
 }
