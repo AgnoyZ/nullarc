@@ -12,6 +12,11 @@
 #include <string.h>
 
 #include <algorithm>
+#include <limits>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace phx_vcn {
 
@@ -660,10 +665,46 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
     const int32_t vg = fullRange ? -116 : -102;
     const int32_t vb = fullRange ? -12 : -10;
 
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i cY = _mm_set_epi16(0, static_cast<int16_t>(yr), static_cast<int16_t>(yg),
+                                     static_cast<int16_t>(yb), 0, static_cast<int16_t>(yr),
+                                     static_cast<int16_t>(yg), static_cast<int16_t>(yb));
+    const __m128i cU = _mm_set_epi16(0, static_cast<int16_t>(ur), static_cast<int16_t>(ug),
+                                     static_cast<int16_t>(ub), 0, static_cast<int16_t>(ur),
+                                     static_cast<int16_t>(ug), static_cast<int16_t>(ub));
+    const __m128i cV = _mm_set_epi16(0, static_cast<int16_t>(vr), static_cast<int16_t>(vg),
+                                     static_cast<int16_t>(vb), 0, static_cast<int16_t>(vr),
+                                     static_cast<int16_t>(vg), static_cast<int16_t>(vb));
+    const __m128i k128 = _mm_set1_epi32(128);
+    const __m128i kYOff = _mm_set1_epi32(yOff);
+    const __m128i kTwo = _mm_set1_epi16(2);
+#endif
+
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t *row = bgra + static_cast<size_t>(y) * bgraStride;
         uint8_t *yRow = dstY + static_cast<size_t>(y) * dstYStride;
-        for (uint32_t x = 0; x < width; ++x) {
+        uint32_t x = 0;
+#if defined(__SSE2__)
+        for (; x + 4u <= width; x += 4u) {
+            const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + x * 4u));
+            const __m128i lo = _mm_unpacklo_epi8(px, zero);
+            const __m128i hi = _mm_unpackhi_epi8(px, zero);
+            const __m128i m0 = _mm_madd_epi16(lo, cY);
+            const __m128i m1 = _mm_madd_epi16(hi, cY);
+            const __m128i bg = _mm_castps_si128(
+                _mm_shuffle_ps(_mm_castsi128_ps(m0), _mm_castsi128_ps(m1), _MM_SHUFFLE(2, 0, 2, 0)));
+            const __m128i rr = _mm_castps_si128(
+                _mm_shuffle_ps(_mm_castsi128_ps(m0), _mm_castsi128_ps(m1), _MM_SHUFFLE(3, 1, 3, 1)));
+            const __m128i sum = _mm_add_epi32(_mm_add_epi32(bg, rr), k128);
+            const __m128i y32 = _mm_add_epi32(_mm_srai_epi32(sum, 8), kYOff);
+            const __m128i y16 = _mm_packs_epi32(y32, y32);
+            const __m128i y8 = _mm_packus_epi16(y16, y16);
+            const uint32_t packed = static_cast<uint32_t>(_mm_cvtsi128_si32(y8));
+            memcpy(yRow + x, &packed, sizeof(packed));
+        }
+#endif
+        for (; x < width; ++x) {
             const int32_t b = row[x * 4u + 0u];
             const int32_t g = row[x * 4u + 1u];
             const int32_t r = row[x * 4u + 2u];
@@ -683,7 +724,38 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
         const uint8_t *r0 = bgra + static_cast<size_t>(cy * 2u) * bgraStride;
         const uint8_t *r1 = bgra + static_cast<size_t>(cy * 2u + 1u) * bgraStride;
         uint8_t *uvRow = dstUV + static_cast<size_t>(cy) * dstUVStride;
-        for (uint32_t cx = 0; cx < width; cx += 2u) {
+        uint32_t cx = 0;
+#if defined(__SSE2__)
+        for (; cx + 4u <= width; cx += 4u) {
+            const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + cx * 4u));
+            const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r1 + cx * 4u));
+            const __m128i sum0 =
+                _mm_add_epi16(_mm_unpacklo_epi8(p0, zero), _mm_unpacklo_epi8(p1, zero));
+            const __m128i sum1 =
+                _mm_add_epi16(_mm_unpackhi_epi8(p0, zero), _mm_unpackhi_epi8(p1, zero));
+            const __m128i s01 = _mm_add_epi16(_mm_add_epi16(sum0, _mm_srli_si128(sum0, 8)), kTwo);
+            const __m128i s23 = _mm_add_epi16(_mm_add_epi16(sum1, _mm_srli_si128(sum1, 8)), kTwo);
+            const __m128i avg = _mm_srli_epi16(_mm_unpacklo_epi64(s01, s23), 2);
+
+            const __m128i mU = _mm_madd_epi16(avg, cU);
+            const __m128i mV = _mm_madd_epi16(avg, cV);
+            const __m128i bgU = _mm_castps_si128(
+                _mm_shuffle_ps(_mm_castsi128_ps(mU), _mm_castsi128_ps(mV), _MM_SHUFFLE(2, 0, 2, 0)));
+            const __m128i rrU = _mm_castps_si128(
+                _mm_shuffle_ps(_mm_castsi128_ps(mU), _mm_castsi128_ps(mV), _MM_SHUFFLE(3, 1, 3, 1)));
+            // Lanes are [U0, U1, V0, V1].
+            const __m128i uv32 =
+                _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(bgU, rrU), k128), 8), k128);
+            const __m128i uv16 = _mm_packs_epi32(uv32, uv32);
+            const __m128i uv8 = _mm_packus_epi16(uv16, uv16);
+            const uint32_t uvPacked = static_cast<uint32_t>(_mm_cvtsi128_si32(uv8));
+            uvRow[cx + 0u] = static_cast<uint8_t>(uvPacked & 0xFFu);         // U0
+            uvRow[cx + 1u] = static_cast<uint8_t>((uvPacked >> 16) & 0xFFu); // V0
+            uvRow[cx + 2u] = static_cast<uint8_t>((uvPacked >> 8) & 0xFFu);  // U1
+            uvRow[cx + 3u] = static_cast<uint8_t>((uvPacked >> 24) & 0xFFu); // V1
+        }
+#endif
+        for (; cx < width; cx += 2u) {
             const uint32_t p0 = cx * 4u;
             const uint32_t p1 = (cx + 1u) * 4u;
             const int32_t b = (r0[p0 + 0] + r0[p1 + 0] + r1[p0 + 0] + r1[p1 + 0] + 2) >> 2;
@@ -692,9 +764,9 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
             uvRow[cx + 0u] = clampU8(((ur * r + ug * g + ub * b + 128) >> 8) + 128);
             uvRow[cx + 1u] = clampU8(((vr * r + vg * g + vb * b + 128) >> 8) + 128);
         }
-        for (uint32_t cx = width; cx < dstUVStride; cx += 2u) {
-            uvRow[cx + 0u] = uvRow[width - 2u];
-            uvRow[cx + 1u] = uvRow[width - 1u];
+        for (uint32_t px = width; px < dstUVStride; px += 2u) {
+            uvRow[px + 0u] = uvRow[width - 2u];
+            uvRow[px + 1u] = uvRow[width - 1u];
         }
     }
     for (uint32_t cy = uvH; cy < alignedUvH; ++cy) {
@@ -726,8 +798,10 @@ int EncodeSession::submitAndWait(const std::vector<uint32_t> &ib) {
         }
         const uint64_t elapsed = transport_->nowMs() - startMs;
         if (elapsed >= cfg_.waitTimeoutMs) {
+            // Transport::waitBounded matches isComplete(): 1 = retired, 0 = still pending,
+            // negative = device/transport error.
             const int wr = transport_->waitBounded(seq, cfg_.waitTimeoutMs);
-            if (wr == 0)
+            if (wr == 1)
                 return 0;
             faulted_ = true;
             return (wr < 0) ? wr : -ETIMEDOUT;
@@ -743,8 +817,10 @@ int EncodeSession::submitInitIb(bool includeSessionInit, bool includePreset) {
     const uint32_t peakBps =
         (cfg_.rateControl == RateControlMode::Cbr) ? targetBps : std::max(targetBps, cfg_.maxBitrateBps);
     const uint32_t vbvMs = cfg_.vbvBufferMs ? cfg_.vbvBufferMs : 1000u;
-    const uint32_t vbvBits = std::max<uint32_t>(
-        64000u, static_cast<uint32_t>((static_cast<uint64_t>(targetBps) * vbvMs) / 1000u));
+    const uint64_t vbvBitsRaw = (static_cast<uint64_t>(targetBps) * vbvMs) / 1000ull;
+    const uint32_t vbvBits = static_cast<uint32_t>(
+        std::min<uint64_t>(std::max<uint64_t>(vbvBitsRaw, 64000ull),
+                           std::numeric_limits<uint32_t>::max()));
     const uint32_t qp = std::min(cfg_.qp, 51u);
 
     EncIbBuilder ib;
@@ -820,7 +896,7 @@ int EncodeSession::open(Transport &transport, const EncodeConfig &config) {
     psc.fpsNum = cfg_.fpsNum;
     psc.fpsDen = cfg_.fpsDen;
     psc.h264ProfileIdc = cfg_.h264ProfileIdc;
-    psc.h264LevelIdc = chooseH264LevelIdc(cfg_.width, cfg_.height, cfg_.fpsNum / cfg_.fpsDen);
+    psc.h264LevelIdc = chooseH264LevelIdc(cfg_.width, cfg_.height, ceilFps(cfg_.fpsNum, cfg_.fpsDen));
     psc.cabac = cfg_.cabac;
     psc.fullRange = cfg_.fullRange;
     psc.colorPrimaries = cfg_.colorPrimaries;
@@ -999,11 +1075,19 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
     if (cfg_.bitDepth == 10u) {
         if (in.format != EncodePixelFormat::P010 || !in.plane1)
             return -EINVAL;
+        const uint32_t minRowBytes = cfg_.width * 2u;
+        if (in.stride0 < minRowBytes || in.stride1 < minRowBytes)
+            return -EINVAL;
     } else {
         if (in.format == EncodePixelFormat::P010)
             return -EINVAL;
-        if (in.format == EncodePixelFormat::Nv12 && !in.plane1)
-            return -EINVAL;
+        if (in.format == EncodePixelFormat::Nv12) {
+            if (!in.plane1 || in.stride0 < cfg_.width || in.stride1 < cfg_.width)
+                return -EINVAL;
+        } else if (in.format == EncodePixelFormat::Bgra32) {
+            if (in.stride0 < cfg_.width * 4u)
+                return -EINVAL;
+        }
     }
 
     copyInputFrame(in);
@@ -1043,8 +1127,8 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
     }
 
     if (cfg_.codec == Codec::H264) {
-        const uint32_t levelIdc = chooseH264LevelIdc(cfg_.width, cfg_.height,
-                                                     cfg_.fpsNum / (cfg_.fpsDen ? cfg_.fpsDen : 1u));
+        const uint32_t levelIdc =
+            chooseH264LevelIdc(cfg_.width, cfg_.height, ceilFps(cfg_.fpsNum, cfg_.fpsDen));
         ib.emitH264SliceControl(plan_.alignedWidth, plan_.alignedHeight);
         ib.emitH264SpecMisc(cfg_.h264ProfileIdc, levelIdc, cfg_.cabac);
         ib.emitH264Deblocking();

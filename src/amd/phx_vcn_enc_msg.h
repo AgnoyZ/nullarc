@@ -13,6 +13,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <vector>
 
@@ -339,6 +340,17 @@ struct ParamSetConfig {
     uint32_t matrixCoeffs = 1u;      // 1 = BT.709
 };
 
+inline uint32_t ceilFps(uint32_t fpsNum, uint32_t fpsDen) {
+    if (fpsNum == 0u)
+        return 30u;
+    if (fpsDen == 0u)
+        return fpsNum;
+    const uint64_t num = fpsNum;
+    const uint64_t den = fpsDen;
+    const uint64_t q = (num + den - 1ull) / den;
+    return q > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(q);
+}
+
 inline uint32_t chooseH264LevelIdc(uint32_t width, uint32_t height, uint32_t fps) {
     const uint64_t mbs = static_cast<uint64_t>((width + 15u) / 16u) * ((height + 15u) / 16u);
     const uint64_t mbps = mbs * (fps ? fps : 30u);
@@ -386,7 +398,7 @@ inline std::vector<uint8_t> buildH264Sps(const ParamSetConfig &cfg) {
     const uint32_t profileIdc =
         (cfg.h264ProfileIdc == 66u || cfg.h264ProfileIdc == 77u) ? cfg.h264ProfileIdc : 100u;
     const uint32_t levelIdc =
-        cfg.h264LevelIdc ? cfg.h264LevelIdc : chooseH264LevelIdc(cfg.width, cfg.height, cfg.fpsNum / (cfg.fpsDen ? cfg.fpsDen : 1u));
+        cfg.h264LevelIdc ? cfg.h264LevelIdc : chooseH264LevelIdc(cfg.width, cfg.height, ceilFps(cfg.fpsNum, cfg.fpsDen));
 
     RbspBitWriter bw;
     bw.writeBits(profileIdc, 8);
@@ -509,7 +521,7 @@ inline void writeHevcProfileTierLevel(RbspBitWriter &bw, uint32_t levelIdc,
 
 // Builds a standard-compliant HEVC VPS NALU (type 32, without Annex-B start code).
 inline std::vector<uint8_t> buildHevcVps(const ParamSetConfig &cfg) {
-    const uint32_t fps = cfg.fpsNum / (cfg.fpsDen ? cfg.fpsDen : 1u);
+    const uint32_t fps = ceilFps(cfg.fpsNum, cfg.fpsDen);
     const uint32_t levelIdc = chooseHevcLevelIdc(cfg.width, cfg.height, fps);
 
     RbspBitWriter bw;
@@ -540,7 +552,7 @@ inline std::vector<uint8_t> buildHevcVps(const ParamSetConfig &cfg) {
 // 64x64 CTB, 8x8 min CB, 4x4 min TB, 32x32 max TB, AMP disabled, SAO disabled, strong intra
 // smoothing enabled, aligned width to 64 and height to 16 (matching radv_enc_aligned_coded_extent).
 inline std::vector<uint8_t> buildHevcSps(const ParamSetConfig &cfg) {
-    const uint32_t fps = cfg.fpsNum / (cfg.fpsDen ? cfg.fpsDen : 1u);
+    const uint32_t fps = ceilFps(cfg.fpsNum, cfg.fpsDen);
     const uint32_t levelIdc = chooseHevcLevelIdc(cfg.width, cfg.height, fps);
     const uint32_t alignedW = (cfg.width + 63u) & ~63u;
     const uint32_t alignedH = (cfg.height + 15u) & ~15u;
@@ -663,6 +675,7 @@ inline std::vector<uint8_t> annexBToLengthPrefixed(const uint8_t *data, size_t s
     std::vector<uint8_t> out;
     if (!data || size == 0)
         return out;
+    out.reserve(size + 16u);
 
     auto isParamOrAud = [isHevc](uint8_t b0) -> bool {
         if (isHevc) {
@@ -674,7 +687,7 @@ inline std::vector<uint8_t> annexBToLengthPrefixed(const uint8_t *data, size_t s
     };
 
     auto appendNalu = [&](const uint8_t *nal, size_t len) {
-        if (len == 0)
+        if (len == 0 || len > 0xFFFFFFFFu)
             return;
         if (stripParamSets && isParamOrAud(nal[0]))
             return;
@@ -685,8 +698,7 @@ inline std::vector<uint8_t> annexBToLengthPrefixed(const uint8_t *data, size_t s
         out[base + 1] = static_cast<uint8_t>(l >> 16);
         out[base + 2] = static_cast<uint8_t>(l >> 8);
         out[base + 3] = static_cast<uint8_t>(l);
-        for (size_t i = 0; i < len; ++i)
-            out[base + 4u + i] = nal[i];
+        memcpy(out.data() + base + 4u, nal, len);
     };
 
     size_t nalStart = size;

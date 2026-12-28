@@ -152,21 +152,34 @@ static uint32_t brUe(PhxBitReader *br) {
     return (1u << leadingZeros) - 1u + value;
 }
 
-// Removes emulation-prevention bytes (00 00 03 -> 00 00). Returns the RBSP length, or 0 if the
-// input is too large for the stack buffer.
+// Removes emulation-prevention bytes (00 00 03 -> 00 00) using ISO/IEC 14496-10 section 7.4.1.1's
+// stateless 3-byte rule (matching phx_bitstream.h ebspToRbsp). Returns the RBSP length, or 0 if
+// the input exceeds `capacity`.
 static size_t rbspUnescape(const uint8_t *src, size_t size, uint8_t *dst, size_t capacity) {
     size_t out = 0;
-    unsigned zeros = 0;
-    for (size_t i = 0; i < size; i++) {
-        if (out >= capacity)
-            return 0;
-        const uint8_t b = src[i];
-        if (zeros >= 2 && b == 0x03) {
-            zeros = 0;
-            continue;
+    size_t i = 0;
+    while (i < size) {
+        if (i + 2 < size && src[i + 2] > 3) {
+            if (out + 2 > capacity)
+                return 0;
+            dst[out++] = src[i];
+            dst[out++] = src[i + 1];
+            i += 2;
+        } else if (i + 2 < size && src[i] == 0 && src[i + 1] == 0 && src[i + 2] != 0) {
+            if (src[i + 2] == 3) {
+                if (out + 2 > capacity)
+                    return 0;
+                dst[out++] = 0;
+                dst[out++] = 0;
+                i += 3;
+            } else {
+                break;  // start code: not part of this NAL
+            }
+        } else {
+            if (out >= capacity)
+                return 0;
+            dst[out++] = src[i++];
         }
-        dst[out++] = b;
-        zeros = b == 0x00 ? zeros + 1 : 0;
     }
     return out;
 }
@@ -244,14 +257,28 @@ static int hevcSpsSupported(const uint8_t *nal, size_t size) {
 
 static int h264FormatSupported(CMFormatDescriptionRef fmt) {
     size_t count = 0;
-    const uint8_t *sps = NULL;
-    size_t spsSize = 0;
-    int nalLength = 0;
-    const OSStatus rc = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-        fmt, 0, &sps, &spsSize, &count, &nalLength);
-    if (rc != noErr || !sps || spsSize == 0)
+    const uint8_t *first = NULL;
+    size_t firstSize = 0;
+    int firstNalLength = 0;
+    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, &first, &firstSize, &count,
+                                                           &firstNalLength) != noErr ||
+        count == 0)
         return 0;
-    return h264SpsSupported(sps, spsSize);
+    (void)first;
+    (void)firstSize;
+    (void)firstNalLength;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *ps = NULL;
+        size_t psSize = 0;
+        int nalLength = 0;
+        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &psSize, NULL,
+                                                               &nalLength) != noErr)
+            continue;
+        if (!ps || psSize == 0 || (ps[0] & 0x1fu) != 7u)
+            continue;  // not an SPS
+        return h264SpsSupported(ps, psSize);
+    }
+    return 0;
 }
 
 static int hevcFormatSupported(CMFormatDescriptionRef fmt) {

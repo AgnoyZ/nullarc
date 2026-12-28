@@ -88,6 +88,7 @@ struct EncoderState {
     bool cbr = false;
     bool constantQp = false;
     uint32_t qp = 26;
+    double quality = -1.0;
     bool realTime = false;
     bool lowLatency = false;
     bool speedPriority = false;
@@ -453,36 +454,37 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
 
     bool rcChanged = false;
     if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
-        const double v = cfNumberToDouble(value, 0.0);
-        if (v > 0.0) {
-            s->bitrateBps = static_cast<uint32_t>(std::min(v, 100000000.0));
-            s->constantQp = false;
-            rcChanged = true;
-        }
+        const double v = cfNumberToDouble(value, -1.0);
+        if (!std::isfinite(v) || v <= 0.0)
+            return kVTParameterErr;
+        s->bitrateBps = static_cast<uint32_t>(std::min(v, 100000000.0));
+        s->cbr = false;
+        s->constantQp = false;
+        rcChanged = true;
     } else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) {
-        const double v = cfNumberToDouble(value, 0.0);
-        if (v > 0.0) {
-            s->bitrateBps = static_cast<uint32_t>(std::min(v, 100000000.0));
-            s->maxBitrateBps = s->bitrateBps;
-            s->cbr = true;
-            s->constantQp = false;
-            rcChanged = true;
-        }
+        const double v = cfNumberToDouble(value, -1.0);
+        if (!std::isfinite(v) || v <= 0.0)
+            return kVTParameterErr;
+        s->bitrateBps = static_cast<uint32_t>(std::min(v, 100000000.0));
+        s->maxBitrateBps = s->bitrateBps;
+        s->cbr = true;
+        s->constantQp = false;
+        rcChanged = true;
     } else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
         if (value && CFGetTypeID(value) == CFArrayGetTypeID()) {
             CFArrayRef arr = static_cast<CFArrayRef>(value);
             if (CFArrayGetCount(arr) >= 2) {
-                const double bytes = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 0), 0.0);
-                const double secs = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 1), 1.0);
-                if (bytes > 0.0 && secs > 0.0) {
-                    const double bps = (bytes * 8.0) / secs;
-                    s->maxBitrateBps = static_cast<uint32_t>(std::min(bps, 100000000.0));
-                    if (s->bitrateBps == 0)
-                        s->bitrateBps = s->maxBitrateBps;
-                    s->vbvBufferMs =
-                        static_cast<uint32_t>(std::min(std::max(secs * 1000.0, 200.0), 4000.0));
-                    rcChanged = true;
-                }
+                const double bytes = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 0), -1.0);
+                const double secs = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 1), -1.0);
+                if (!std::isfinite(bytes) || !std::isfinite(secs) || bytes <= 0.0 || secs <= 0.0)
+                    return kVTParameterErr;
+                const double bps = (bytes * 8.0) / secs;
+                s->maxBitrateBps = static_cast<uint32_t>(std::min(bps, 100000000.0));
+                if (s->bitrateBps == 0)
+                    s->bitrateBps = s->maxBitrateBps;
+                s->vbvBufferMs =
+                    static_cast<uint32_t>(std::min(std::max(secs * 1000.0, 200.0), 4000.0));
+                rcChanged = true;
             }
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
@@ -498,19 +500,22 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
             return kVTParameterErr;
         s->maxKeySeconds = secs;
     } else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) {
-        const double v = cfNumberToDouble(value, 0.0);
+        const double v = cfNumberToDouble(value, -1.0);
+        if (!std::isfinite(v) || v < 0.0)
+            return kVTParameterErr;
         if (v >= 1.0 && v <= 240.0) {
             s->fps = static_cast<uint32_t>(v + 0.5);
             s->fpsKnown = true;
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) {
         const double q = cfNumberToDouble(value, -1.0);
-        if (q >= 0.0 && q <= 1.0) {
-            // Map VideoToolbox quality [0.0..1.0] to QP [42..16].
-            s->qp = static_cast<uint32_t>(42.0 - q * 26.0 + 0.5);
-            if (s->bitrateBps == 0 && !s->cbr)
-                s->constantQp = true;
-        }
+        if (!std::isfinite(q) || q < 0.0 || q > 1.0)
+            return kVTParameterErr;
+        // Map VideoToolbox quality [0.0..1.0] to QP [42..16].
+        s->quality = q;
+        s->qp = static_cast<uint32_t>(42.0 - q * 26.0 + 0.5);
+        if (s->bitrateBps == 0 && !s->cbr)
+            s->constantQp = true;
     } else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
         s->realTime = cfBoolValue(value, false);
     } else if (CFEqual(key, kVTVideoEncoderSpecification_EnableLowLatencyRateControl)) {
@@ -526,12 +531,14 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
             return kVTPropertyNotSupportedErr;
         if (!s->isHevc) {
             CFStringRef ps = static_cast<CFStringRef>(value);
+            uint32_t nextProfile = 100u;
             if (CFStringFind(ps, CFSTR("Baseline"), 0).location != kCFNotFound)
-                s->h264ProfileIdc = 66u;
+                nextProfile = 66u;
             else if (CFStringFind(ps, CFSTR("Main"), 0).location != kCFNotFound)
-                s->h264ProfileIdc = 77u;
-            else
-                s->h264ProfileIdc = 100u;
+                nextProfile = 77u;
+            if (s->opened && nextProfile != s->h264ProfileIdc)
+                return kVTPropertyNotSupportedErr;
+            s->h264ProfileIdc = nextProfile;
         } else {
             const bool main10 = CFEqual(static_cast<CFStringRef>(value),
                                         kVTProfileLevel_HEVC_Main10_AutoLevel);
@@ -543,17 +550,30 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
     } else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
         if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
             CFStringRef es = static_cast<CFStringRef>(value);
+            int nextEntropy = s->h264Entropy;
             if (CFEqual(es, kVTH264EntropyMode_CAVLC))
-                s->h264Entropy = 0;
+                nextEntropy = 0;
             else if (CFEqual(es, kVTH264EntropyMode_CABAC))
-                s->h264Entropy = 1;
+                nextEntropy = 1;
+            if (s->opened && nextEntropy != s->h264Entropy)
+                return kVTPropertyNotSupportedErr;
+            s->h264Entropy = nextEntropy;
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) {
-        s->colorPrimaries = colourCodeFromCF(0, value);
+        const uint32_t nextCode = colourCodeFromCF(0, value);
+        if (s->opened && nextCode != s->colorPrimaries)
+            return kVTPropertyNotSupportedErr;
+        s->colorPrimaries = nextCode;
     } else if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) {
-        s->transferChars = colourCodeFromCF(1, value);
+        const uint32_t nextCode = colourCodeFromCF(1, value);
+        if (s->opened && nextCode != s->transferChars)
+            return kVTPropertyNotSupportedErr;
+        s->transferChars = nextCode;
     } else if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix)) {
-        s->matrixCoeffs = colourCodeFromCF(2, value);
+        const uint32_t nextCode = colourCodeFromCF(2, value);
+        if (s->opened && nextCode != s->matrixCoeffs)
+            return kVTPropertyNotSupportedErr;
+        s->matrixCoeffs = nextCode;
     } else {
         return kVTPropertyNotSupportedErr;
     }
@@ -562,7 +582,10 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
         const uint32_t peak = s->cbr ? s->bitrateBps : std::max(s->bitrateBps, s->maxBitrateBps);
         const phx_vcn::RateControlMode mode =
             s->cbr ? phx_vcn::RateControlMode::Cbr : phx_vcn::RateControlMode::Vbr;
-        (void)s->session.reconfigureRateControl(s->bitrateBps, peak, mode);
+        if (s->session.reconfigureRateControl(s->bitrateBps, peak, mode) != 0) {
+            s->failed = true;
+            return kVTVideoEncoderMalfunctionErr;
+        }
     }
     return noErr;
 }
@@ -587,6 +610,15 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
         *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &v);
         return noErr;
     }
+    if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate) && s->cbr) {
+        int32_t v = static_cast<int32_t>(s->bitrateBps);
+        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &v);
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_Quality) && s->quality >= 0.0) {
+        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberDoubleType, &s->quality);
+        return noErr;
+    }
     if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
         int32_t v = static_cast<int32_t>(s->maxKeyInterval);
         *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &v);
@@ -603,6 +635,15 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
     }
     if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
         *static_cast<CFTypeRef *>(out) = CFRetain(s->realTime ? kCFBooleanTrue : kCFBooleanFalse);
+        return noErr;
+    }
+    if (CFEqual(key, kVTVideoEncoderSpecification_EnableLowLatencyRateControl)) {
+        *static_cast<CFTypeRef *>(out) = CFRetain(s->lowLatency ? kCFBooleanTrue : kCFBooleanFalse);
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) {
+        *static_cast<CFTypeRef *>(out) =
+            CFRetain(s->speedPriority ? kCFBooleanTrue : kCFBooleanFalse);
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) && s->isHevc) {
@@ -645,6 +686,8 @@ OSStatus encInvalidate(CMBaseObjectRef o) {
     s->ownedTransport.reset();
     s->transport = nullptr;
     s->opened = false;
+    s->needsRefresh = false;
+    s->lastIdrPts = kCMTimeInvalid;
     return noErr;
 }
 
@@ -667,7 +710,8 @@ CFStringRef encCopyDebugDescription(CMBaseObjectRef o) {
 OSStatus encStartSession(VTVideoEncoderRef e, VTEncoderSessionRef session,
                          CMVideoDimensions dims) {
     EncoderState *s = stateOf(e);
-    if (!s || dims.width < 16 || dims.height < 16)
+    if (!s || dims.width < 16 || dims.height < 16 || dims.width > 4096 || dims.height > 2304 ||
+        (dims.width & 1) != 0 || (dims.height & 1) != 0)
         return kVTParameterErr;
     std::lock_guard<Mutex> guard(s->lock);
     s->vtSession = session;
