@@ -130,7 +130,7 @@ def _parse_csr_active_config(raw: str | None) -> int | None:
 def _detect_gpu_pci_ids(runner: common.CommandRunner) -> list[str]:
     ids: set[str] = set()
     res = runner.run(
-        ["/usr/sbin/ioreg", "-l", "-w0", "-r", "-c", "IOPCIDevice"], timeout=20
+        [common.tool_bin("IOREG", "/usr/sbin/ioreg"), "-l", "-w0", "-r", "-c", "IOPCIDevice"], timeout=20
     )
     if res.rc == 0 and res.stdout:
         for block in re.split(r"(?=\+-o )", res.stdout):
@@ -147,7 +147,7 @@ def _detect_gpu_pci_ids(runner: common.CommandRunner) -> list[str]:
             device = int.from_bytes(db, "little")
             ids.add(f"{vendor:04x}:{device:04x}")
     if not ids:
-        sp = runner.run(["/usr/sbin/system_profiler", "SPDisplaysDataType"], timeout=30)
+        sp = runner.run([common.tool_bin("SYSTEM_PROFILER", "/usr/sbin/system_profiler"), "SPDisplaysDataType"], timeout=30)
         if sp.rc == 0 and sp.stdout:
             for m in re.finditer(
                 r"Vendor ID:\s*0x([0-9a-fA-F]+)[\s\S]{0,400}?Device ID:\s*0x([0-9a-fA-F]+)",
@@ -172,12 +172,12 @@ def _resolve_probes(
         out.setdefault("boot_args_source", source)
     out.setdefault("boot_args_source", "explicit")
     if "sip_status" not in out:
-        out["sip_status"] = runner.run(["/usr/bin/csrutil", "status"], timeout=10).stdout
+        out["sip_status"] = runner.run([common.tool_bin("CSRUTIL", "/usr/bin/csrutil"), "status"], timeout=10).stdout
     if "csr_active_config_int" not in out:
         if "csr_active_config_raw" in out:
             out["csr_active_config_int"] = _parse_csr_active_config(out["csr_active_config_raw"])
         else:
-            res = runner.run(["/usr/sbin/nvram", "csr-active-config"], timeout=10)
+            res = runner.run([common.tool_bin("NVRAM", "/usr/sbin/nvram"), "csr-active-config"], timeout=10)
             raw = res.stdout if res.rc == 0 else ""
             out["csr_active_config_raw"] = raw
             out["csr_active_config_int"] = _parse_csr_active_config(raw)

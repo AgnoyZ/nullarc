@@ -273,6 +273,10 @@ typedef struct {
     * calls to module-internal helpers can be inlined. Heap-allocated because the table is large. */
    air_module_fn *fns;
    unsigned num_fns;
+   /* Arena owning every heap air_type/field array parsed for this compile call. Types are copied by value
+    * (sharing these pointers) throughout the parser, fns, SSA and phi records, all of which are dead once
+    * air_nir_compile_text returns; one ralloc context frees the whole graph exactly once on success and error. */
+   void *type_ctx;
    /* Opt-in flag (Phase 7): allow 2D texture/sampler kernel arguments and intrinsics when set via opts->flags. */
    bool allow_textures;
    /* Opt-in flag (Phase 9): allow !air.vertex and !air.fragment graphics shader compilation. */
@@ -505,8 +509,10 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       memset(&st, 0, sizeof st);
       st.kind = TY_STRUCT;
       st.struct_align = 1;
-      st.field_off = rzalloc_array(NULL, unsigned, AIR_STRUCT_MAX_FIELDS);
-      st.field_ty = rzalloc_array(NULL, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      st.field_off = rzalloc_array(p->type_ctx, unsigned, AIR_STRUCT_MAX_FIELDS);
+      st.field_ty = rzalloc_array(p->type_ctx, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      if (!st.field_off || !st.field_ty)
+         return fail(p, "out of memory parsing an inline struct type");
       unsigned off = 0;
       for (;;) {
          skip_ws(pp);
@@ -525,7 +531,9 @@ parse_type(air_parser *p, const char **pp, air_type *out)
             fa = 1;
          off = (off + fa - 1) & ~(fa - 1);
          st.field_off[st.num_fields] = off;
-         st.field_ty[st.num_fields] = rzalloc(NULL, air_type);
+         st.field_ty[st.num_fields] = rzalloc(p->type_ctx, air_type);
+         if (!st.field_ty[st.num_fields])
+            return fail(p, "out of memory parsing an inline struct type");
          *st.field_ty[st.num_fields] = ft;
          st.num_fields++;
          off += fs;
@@ -563,7 +571,9 @@ parse_type(air_parser *p, const char **pp, air_type *out)
          return fail(p, "vector element must be integer or float");
       if (!accept(pp, ">"))
          return fail(p, "expected '>' closing a vector type");
-      air_type *heap = rzalloc(NULL, air_type);
+      air_type *heap = rzalloc(p->type_ctx, air_type);
+      if (!heap)
+         return fail(p, "out of memory parsing a vector type");
       *heap = elem;
       *out = (air_type){TY_VEC, 0, 0, n, heap};
       return true;
@@ -579,7 +589,9 @@ parse_type(air_parser *p, const char **pp, air_type *out)
          return false;
       if (!accept(pp, "]"))
          return fail(p, "expected ']' closing an array type");
-      air_type *heap = rzalloc(NULL, air_type);
+      air_type *heap = rzalloc(p->type_ctx, air_type);
+      if (!heap)
+         return fail(p, "out of memory parsing an array type");
       *heap = elem;
       *out = (air_type){TY_VEC, 0, 0, n, heap};
       out->is_array = true;   /* arrays share the vector representation but not its alignment */
@@ -592,8 +604,10 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       memset(&st, 0, sizeof st);
       st.kind = TY_STRUCT;
       st.struct_align = 1;
-      st.field_off = rzalloc_array(NULL, unsigned, AIR_STRUCT_MAX_FIELDS);
-      st.field_ty = rzalloc_array(NULL, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      st.field_off = rzalloc_array(p->type_ctx, unsigned, AIR_STRUCT_MAX_FIELDS);
+      st.field_ty = rzalloc_array(p->type_ctx, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      if (!st.field_off || !st.field_ty)
+         return fail(p, "out of memory parsing an inline struct type");
       unsigned off = 0;
       for (;;) {
          skip_ws(pp);
@@ -610,7 +624,9 @@ parse_type(air_parser *p, const char **pp, air_type *out)
             fa = 1;
          off = (off + fa - 1) & ~(fa - 1);
          st.field_off[st.num_fields] = off;
-         st.field_ty[st.num_fields] = rzalloc(NULL, air_type);
+         st.field_ty[st.num_fields] = rzalloc(p->type_ctx, air_type);
+         if (!st.field_ty[st.num_fields])
+            return fail(p, "out of memory parsing an inline struct type");
          *st.field_ty[st.num_fields] = ft;
          st.num_fields++;
          off += fs;
@@ -7725,27 +7741,40 @@ typedef struct {
    bool terminated;
 } air_block_src;
 
-static void
+static bool
 block_src_add(air_block_src *b, const char *line)
 {
    if (b->num_lines == b->cap) {
-      b->cap = b->cap ? b->cap * 2 : 8;
-      b->lines = realloc(b->lines, b->cap * sizeof(char *));
+      unsigned new_cap = b->cap ? b->cap * 2 : 8;
+      char **nl = realloc(b->lines, (size_t)new_cap * sizeof(char *));
+      if (!nl)
+         return false;
+      b->lines = nl;
+      b->cap = new_cap;
    }
-   b->lines[b->num_lines++] = strdup(line);
+   char *copy = strdup(line);
+   if (!copy)
+      return false;
+   b->lines[b->num_lines++] = copy;
+   return true;
 }
 
 /* Phase 14: take ownership of an already heap-allocated line instead of copying it again. The kernel body lines
  * returned by inline_module_body are owned by this function and never mutated, so the block table can store them
  * directly rather than allocating a third copy of every instruction line. */
-static void
+static bool
 block_src_add_owned(air_block_src *b, char *line)
 {
    if (b->num_lines == b->cap) {
-      b->cap = b->cap ? b->cap * 2 : 8;
-      b->lines = realloc(b->lines, b->cap * sizeof(char *));
+      unsigned new_cap = b->cap ? b->cap * 2 : 8;
+      char **nl = realloc(b->lines, (size_t)new_cap * sizeof(char *));
+      if (!nl)
+         return false;
+      b->lines = nl;
+      b->cap = new_cap;
    }
    b->lines[b->num_lines++] = line;
+   return true;
 }
 
 /* Is the text at `s` a phi (after an optional type and flags)? */
@@ -7994,9 +8023,7 @@ block_emit_order(air_block_src *blocks, unsigned n, unsigned *order)
    unsigned *blk_deps = NULL;
    unsigned blk_deps_cap = 0;
    if (!indeg || !rev_count || !rev_start) {
-      free(indeg);
-      free(rev_count);
-      free(rev_start);
+      /* The common epilogue below frees each pointer exactly once. */
       ok = false;
    }
    if (ok) {
@@ -9426,7 +9453,9 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
             ft.kind = TY_PTR;
             ft.as = v.as;
          } else if (v.v->num_components > 1) {
-            air_type *el = rzalloc(NULL, air_type);
+            air_type *el = rzalloc(f->p->type_ctx, air_type);
+            if (!el)
+               return fail(f->p, "out of memory parsing a freeze type");
             el->kind = TY_INT;
             el->bits = v.v->bit_size;
             ft.kind = TY_VEC;
@@ -10121,8 +10150,17 @@ find_kernel_body(air_parser *p, char ***body, unsigned *body_len)
 
    unsigned n = (unsigned)(end - brace - 1);
    char **out = calloc(n ? n : 1, sizeof(char *));
-   for (unsigned i = 0; i < n; i++)
+   if (!out)
+      return fail(p, "out of memory allocating the kernel body");
+   for (unsigned i = 0; i < n; i++) {
       out[i] = strdup(p->lines[brace + 1 + i]);
+      if (!out[i]) {
+         while (i > 0)
+            free(out[--i]);
+         free(out);
+         return fail(p, "out of memory copying the kernel body");
+      }
+   }
    *body = out;
    *body_len = n;
    return true;
@@ -11188,8 +11226,10 @@ register_structs(air_parser *p)
       memset(&st, 0, sizeof st);
       st.kind = TY_STRUCT;
       st.struct_align = 1;
-      st.field_off = rzalloc_array(NULL, unsigned, AIR_STRUCT_MAX_FIELDS);
-      st.field_ty = rzalloc_array(NULL, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      st.field_off = rzalloc_array(p->type_ctx, unsigned, AIR_STRUCT_MAX_FIELDS);
+      st.field_ty = rzalloc_array(p->type_ctx, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      if (!st.field_off || !st.field_ty)
+         return fail(p, "out of memory registering a struct type");
 
       unsigned off = 0;
       while (*tp && *tp != '}') {
@@ -11224,7 +11264,9 @@ register_structs(air_parser *p)
          if (!packed)
             off = (off + fa - 1) & ~(fa - 1);
          st.field_off[st.num_fields] = off;
-         st.field_ty[st.num_fields] = rzalloc(NULL, air_type);
+         st.field_ty[st.num_fields] = rzalloc(p->type_ctx, air_type);
+         if (!st.field_ty[st.num_fields])
+            return fail(p, "out of memory registering a struct field");
          *st.field_ty[st.num_fields] = ft;
          st.num_fields++;
          off += fs;
@@ -11376,17 +11418,23 @@ typedef struct {
    char *s;
    size_t n;
    size_t cap;
+   bool failed;
 } sbuf;
 
 static void
 sb_reserve(sbuf *b, size_t extra)
 {
-   if (b->n + extra + 1 <= b->cap)
+   if (b->failed || b->n + extra + 1 <= b->cap)
       return;
    size_t cap = b->cap ? b->cap * 2 : 256;
    while (cap < b->n + extra + 1)
       cap *= 2;
-   b->s = realloc(b->s, cap);
+   char *ns = realloc(b->s, cap);
+   if (!ns) {
+      b->failed = true;
+      return;
+   }
+   b->s = ns;
    b->cap = cap;
 }
 
@@ -11394,6 +11442,8 @@ static void
 sb_putn(sbuf *b, const char *s, size_t n)
 {
    sb_reserve(b, n);
+   if (b->failed)
+      return;
    memcpy(b->s + b->n, s, n);
    b->n += n;
    b->s[b->n] = 0;
@@ -11417,6 +11467,7 @@ sb_free(sbuf *b)
    free(b->s);
    b->s = NULL;
    b->n = b->cap = 0;
+   b->failed = false;
 }
 
 typedef struct {
@@ -11425,24 +11476,37 @@ typedef struct {
    unsigned cap;
 } line_vec;
 
-static void
+static bool
 lv_push(line_vec *lv, const char *s)
 {
    if (lv->n == lv->cap) {
-      lv->cap = lv->cap ? lv->cap * 2 : 32;
-      lv->v = realloc(lv->v, lv->cap * sizeof(*lv->v));
+      unsigned new_cap = lv->cap ? lv->cap * 2 : 32;
+      char **nv = realloc(lv->v, (size_t)new_cap * sizeof(*nv));
+      if (!nv)
+         return false;
+      lv->v = nv;
+      lv->cap = new_cap;
    }
-   lv->v[lv->n++] = strdup(s);
+   char *copy = strdup(s);
+   if (!copy)
+      return false;
+   lv->v[lv->n++] = copy;
+   return true;
 }
 
-static void
+static bool
 lv_push_move(line_vec *lv, char *s)
 {
    if (lv->n == lv->cap) {
-      lv->cap = lv->cap ? lv->cap * 2 : 32;
-      lv->v = realloc(lv->v, lv->cap * sizeof(*lv->v));
+      unsigned new_cap = lv->cap ? lv->cap * 2 : 32;
+      char **nv = realloc(lv->v, (size_t)new_cap * sizeof(*nv));
+      if (!nv)
+         return false;
+      lv->v = nv;
+      lv->cap = new_cap;
    }
    lv->v[lv->n++] = s;
+   return true;
 }
 
 static void
@@ -11642,10 +11706,21 @@ next_param:;
       }
       if (end >= p->num_lines)
          return fail(p, "the definition of '%s' is not terminated", name);
-      fn->body_len = end - brace - 1;
-      fn->body = calloc(fn->body_len ? fn->body_len : 1, sizeof(char *));
-      for (unsigned i = 0; i < fn->body_len; i++)
-         fn->body[i] = strdup(p->lines[brace + 1 + i]);
+      unsigned body_len = end - brace - 1;
+      char **body = calloc(body_len ? body_len : 1, sizeof(char *));
+      if (!body)
+         return fail(p, "out of memory allocating the body of '%s'", name);
+      for (unsigned i = 0; i < body_len; i++) {
+         body[i] = strdup(p->lines[brace + 1 + i]);
+         if (!body[i]) {
+            while (i > 0)
+               free(body[--i]);
+            free(body);
+            return fail(p, "out of memory copying the body of '%s'", name);
+         }
+      }
+      fn->body_len = body_len;
+      fn->body = body;
       fn->defined = true;
       fn->registered = true;
       snprintf(fn->name, sizeof fn->name, "%s", name);
@@ -12156,7 +12231,8 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
       char bind[768];
       snprintf(bind, sizeof bind, "  %%%sp%u = bitcast %s %s to %s", prefix, i, ci->arg_txt[i],
                ci->val_txt[i], ci->arg_txt[i]);
-      lv_push(out, bind);
+      if (!lv_push(out, bind))
+         return fail(p, "out of memory in helper inlining");
    }
 
    /* Record the block split and branch to the helper entry. */
@@ -12188,7 +12264,8 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
    {
       char br[AIR_LABEL_MAX + 32];
       snprintf(br, sizeof br, "  br label %%%s", entry);
-      lv_push(out, br);
+      if (!lv_push(out, br))
+         return fail(p, "out of memory in helper inlining");
    }
 
    /* Every ret in the helper branches to the continuation and becomes a phi source. */
@@ -12200,18 +12277,30 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
    if (!fn->body[0] || !parse_block_label(fn->body[0], first_label, sizeof first_label)) {
       char entry_line[AIR_LABEL_MAX + 32];
       snprintf(entry_line, sizeof entry_line, "%s:", entry);
-      lv_push(&renamed, entry_line);
+      if (!lv_push(&renamed, entry_line)) {
+         lv_free(&renamed);
+         ctx->depth--;
+         return fail(p, "out of memory in helper inlining");
+      }
    }
    for (unsigned i = 0; i < fn->body_len; i++) {
       sbuf sb = {0};
       rename_helper_line(p, fn, prefix, entry_alias, fn->body[i], &sb);
-      /* Phase 14: transfer ownership of the renamed buffer directly instead of strdup'ing and freeing it. */
-      if (sb.s) {
-         lv_push_move(&renamed, sb.s);
-         sb.s = NULL;
-      } else {
-         lv_push(&renamed, "");
+      if (sb.failed) {
+         sb_free(&sb);
+         lv_free(&renamed);
+         ctx->depth--;
+         return fail(p, "out of memory in helper inlining");
       }
+      /* Phase 14: transfer ownership of the renamed buffer directly instead of strdup'ing and freeing it. */
+      bool pushed = sb.s ? lv_push_move(&renamed, sb.s) : lv_push(&renamed, "");
+      if (!pushed) {
+         sb_free(&sb);
+         lv_free(&renamed);
+         ctx->depth--;
+         return fail(p, "out of memory in helper inlining");
+      }
+      sb.s = NULL;
       sb_free(&sb);
    }
 
@@ -12238,7 +12327,10 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
       if (parse_block_label(line, lab, sizeof lab)) {
          label_norm(lab, cur, sizeof cur);
          /* Move instead of duplicating: expanded owns every string and is freed below. */
-         lv_push_move(out, expanded.v[i]);
+         if (!lv_push_move(out, expanded.v[i])) {
+            lv_free(&expanded);
+            return fail(p, "out of memory in helper inlining");
+         }
          expanded.v[i] = NULL;
          continue;
       }
@@ -12246,9 +12338,11 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
       while (*s && isspace((unsigned char)*s))
          s++;
       if (strncmp(s, "ret", 3) == 0 && (s[3] == 0 || isspace((unsigned char)s[3]))) {
-         if (nrets >= AIR_MAX_RETS)
+         if (nrets >= AIR_MAX_RETS) {
+            lv_free(&expanded);
             return unsupported(p, "the helper '%s' has more than %d return instructions",
                                fn->name, AIR_MAX_RETS);
+         }
          ret_rec *rr = &rets[nrets++];
          snprintf(rr->pred, sizeof rr->pred, "%s", cur);
          rr->is_void = false;
@@ -12261,22 +12355,30 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
             air_type rt;
             if (!parse_type(p, &s, &rt)) {
                /* The front end's own type error is kept as the precise first cause. */
+               lv_free(&expanded);
                return false;
             }
             skip_ws(&s);
             size_t vl = strlen(s);
             while (vl > 0 && isspace((unsigned char)s[vl - 1]))
                vl--;
-            if (vl == 0)
+            if (vl == 0) {
+               lv_free(&expanded);
                return unsupported(p, "the helper '%s' has a return without a value", fn->name);
-            if (vl >= sizeof rr->value)
+            }
+            if (vl >= sizeof rr->value) {
+               lv_free(&expanded);
                return unsupported(p, "a return value of the helper '%s' is too long", fn->name);
+            }
             memcpy(rr->value, s, vl);
             rr->value[vl] = 0;
          }
          char br[AIR_LABEL_MAX + 32];
          snprintf(br, sizeof br, "  br label %%%s", cont);
-         lv_push(out, br);
+         if (!lv_push(out, br)) {
+            lv_free(&expanded);
+            return fail(p, "out of memory in helper inlining");
+         }
       } else if (strncmp(s, "unreachable", 11) == 0 &&
                  (s[11] == 0 || isspace((unsigned char)s[11]))) {
          /* Phase 16: an `unreachable` inside an inlined helper is not a kernel return. Leaving it for
@@ -12286,9 +12388,11 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
           * still a CFG predecessor of the continuation in this line-oriented front end, so branch to the
           * continuation and feed the call-result phi an undef value (LLVM semantics: reaching unreachable is UB,
           * so any value is valid). */
-         if (nrets >= AIR_MAX_RETS)
+         if (nrets >= AIR_MAX_RETS) {
+            lv_free(&expanded);
             return unsupported(p, "the helper '%s' has more than %d return instructions",
                                fn->name, AIR_MAX_RETS);
+         }
          ret_rec *rr = &rets[nrets++];
          snprintf(rr->pred, sizeof rr->pred, "%s", cur);
          if (ci->dst[0] && ci->ret_t.kind != TY_VOID) {
@@ -12300,9 +12404,15 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
          }
          char br[AIR_LABEL_MAX + 32];
          snprintf(br, sizeof br, "  br label %%%s", cont);
-         lv_push(out, br);
+         if (!lv_push(out, br)) {
+            lv_free(&expanded);
+            return fail(p, "out of memory in helper inlining");
+         }
       } else {
-         lv_push_move(out, expanded.v[i]);
+         if (!lv_push_move(out, expanded.v[i])) {
+            lv_free(&expanded);
+            return fail(p, "out of memory in helper inlining");
+         }
          expanded.v[i] = NULL;
       }
    }
@@ -12313,7 +12423,8 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
    {
       char labline[AIR_LABEL_MAX + 32];
       snprintf(labline, sizeof labline, "%s:", cont);
-      lv_push(out, labline);
+      if (!lv_push(out, labline))
+         return fail(p, "out of memory in helper inlining");
    }
    if (ci->dst[0]) {
       if (ci->ret_t.kind == TY_VOID)
@@ -12326,14 +12437,24 @@ inline_expand_call(air_parser *p, air_inline_ctx *ctx, inline_call *ci, const ch
       sb_puts(&sb, head);
       bool any = false;
       for (unsigned i = 0; i < nrets; i++) {
-         if (rets[i].is_void)
+         if (rets[i].is_void) {
+            sb_free(&sb);
             return unsupported(p, "the helper '%s' returns void on one path and a value on another", fn->name);
+         }
          char src[AIR_LABEL_MAX + 512];
          snprintf(src, sizeof src, "%s[ %s, %%%s ]", any ? ", " : "", rets[i].value, rets[i].pred);
          sb_puts(&sb, src);
+         if (sb.failed) {
+            sb_free(&sb);
+            return fail(p, "out of memory in helper inlining");
+         }
          any = true;
       }
-      lv_push(out, sb.s);
+      if (sb.failed || !lv_push_move(out, sb.s)) {
+         sb_free(&sb);
+         return fail(p, "out of memory in helper inlining");
+      }
+      sb.s = NULL;
       sb_free(&sb);
    } else {
       /* A void call: every return must be void (a value returned to an unused call is still well-defined,
@@ -12365,10 +12486,12 @@ inline_expand_lines(air_parser *p, air_inline_ctx *ctx, char **lines, unsigned n
       if (parse_block_label(line, lab, sizeof lab)) {
          label_norm(lab, cur, sizeof cur);
          if (steal) {
-            lv_push_move(out, lines[i]);
+            if (!lv_push_move(out, lines[i]))
+               return fail(p, "out of memory in helper inlining");
             lines[i] = NULL;
          } else {
-            lv_push(out, line);
+            if (!lv_push(out, line))
+               return fail(p, "out of memory in helper inlining");
          }
          continue;
       }
@@ -12392,10 +12515,12 @@ inline_expand_lines(air_parser *p, air_inline_ctx *ctx, char **lines, unsigned n
       if (p->failed)
          return false;
       if (steal) {
-         lv_push_move(out, lines[i]);
+         if (!lv_push_move(out, lines[i]))
+            return fail(p, "out of memory in helper inlining");
          lines[i] = NULL;
       } else {
-         lv_push(out, line);
+         if (!lv_push(out, line))
+            return fail(p, "out of memory in helper inlining");
       }
    }
    return true;
@@ -12420,8 +12545,19 @@ inline_module_body(air_parser *p, char **body, unsigned body_len, const char *en
          sbuf sb = {0};
          phi_rewrite_pred(out.v[li], (const char (*)[AIR_LABEL_MAX])ctx->split_old,
                           (const char (*)[AIR_LABEL_MAX])ctx->split_new, ctx->num_splits, &sb);
+         if (sb.failed) {
+            sb_free(&sb);
+            free(ctx);
+            lv_free(&out);
+            return fail(p, "out of memory rewriting phi predecessors");
+         }
          free(out.v[li]);
          out.v[li] = sb.s ? sb.s : strdup("");
+         if (!out.v[li]) {
+            free(ctx);
+            lv_free(&out);
+            return fail(p, "out of memory rewriting phi predecessors");
+         }
       }
    }
    free(ctx);
@@ -12443,6 +12579,13 @@ build_function(air_fn *f)
    air_parser *p = f->p;
    char **raw_body = NULL;
    unsigned raw_len = 0;
+   char **body = NULL;
+   unsigned body_len = 0;
+   air_block_src *blocks = NULL;
+   unsigned num_blocks = 0;
+   unsigned char *const_used = NULL;
+   unsigned *emit_order = NULL;
+   bool result = false;
    if (!find_kernel_body(p, &raw_body, &raw_len))
       return false;
    /* LLVM omits the entry block label when the entry block is unnamed, and numbers it `%K` where K is the
@@ -12467,18 +12610,18 @@ build_function(air_fn *f)
    }
 
    /* Phase 4B: expand every module-internal helper call before the body is split into blocks. */
-   char **body = NULL;
-   unsigned body_len = 0;
    if (!inline_module_body(p, raw_body, raw_len, kernel_entry_label, &body, &body_len))
-      return false;
+      goto fail_out;
 
    /* Phase 14: a const-initialised global that the inlined entry body actually stores to is no longer
     * foldable at constant offsets (its value is dynamic); the scratch backing still carries the initializer.
     * One pass over the body's '@' tokens records both store-touched constants and the const-init globals
     * that are actually referenced (instead of O(syms * body_lines) strstr scans). */
-   unsigned char *const_used = calloc(p->num_syms ? p->num_syms : 1u, 1u);
-   if (!const_used)
-      return fail(p, "out of memory tracking constant globals");
+   const_used = calloc(p->num_syms ? p->num_syms : 1u, 1u);
+   if (!const_used) {
+      fail(p, "out of memory tracking constant globals");
+      goto fail_out;
+   }
    for (unsigned li = 0; li < body_len; li++) {
       const char *ln = body[li];
       const char *trimmed = ln;
@@ -12511,24 +12654,21 @@ build_function(air_fn *f)
    }
 
    unsigned blocks_cap = MAX_LABELS;
-   air_block_src *blocks = calloc(blocks_cap, sizeof(*blocks));
+   blocks = calloc(blocks_cap, sizeof(*blocks));
    if (!blocks) {
-      free(const_used);
-      return fail(p, "out of memory allocating basic blocks");
+      fail(p, "out of memory allocating basic blocks");
+      goto fail_out;
    }
-   unsigned num_blocks = 0;
-   unsigned *emit_order = NULL;
    air_block_src *cur = NULL;
    for (unsigned i = 0; i < body_len; i++) {
       char label[AIR_LABEL_MAX];
       if (parse_block_label(body[i], label, sizeof label)) {
          if (num_blocks >= blocks_cap) {
             unsigned new_cap = blocks_cap * 2u;
-            air_block_src *nb = realloc(blocks, new_cap * sizeof(*blocks));
+            air_block_src *nb = realloc(blocks, (size_t)new_cap * sizeof(*blocks));
             if (!nb) {
-               free(blocks);
-               free(const_used);
-               return fail(p, "out of memory growing the basic-block table");
+               fail(p, "out of memory growing the basic-block table");
+               goto fail_out;
             }
             memset(nb + blocks_cap, 0, (new_cap - blocks_cap) * sizeof(*nb));
             blocks = nb;
@@ -12548,16 +12688,22 @@ build_function(air_fn *f)
       if (line_opens_switch(body[i])) {
          char folded[4096];
          unsigned last = fold_switch_cases(p, body, body_len, i, folded, sizeof folded);
-         block_src_add(cur, folded);
+         if (!block_src_add(cur, folded)) {
+            fail(p, "out of memory storing basic-block lines");
+            goto fail_out;
+         }
          i = last;
          continue;
       }
-      block_src_add_owned(cur, body[i]);
+      if (!block_src_add_owned(cur, body[i])) {
+         fail(p, "out of memory storing basic-block lines");
+         goto fail_out;
+      }
       body[i] = NULL;
    }
    if (num_blocks == 0) {
-      free(const_used);
-      return fail(p, "the kernel body has no basic blocks");
+      fail(p, "the kernel body has no basic blocks");
+      goto fail_out;
    }
 
    nir_function_impl *impl = f->b.impl;
@@ -12840,14 +12986,34 @@ build_function(air_fn *f)
       goto fail_out;
 
    nir_sort_unstructured_blocks(impl);
-   free(const_used);
-   free(emit_order);
-   return true;
+   result = true;
+   goto cleanup;
 
 fail_out:
+   result = false;
+
+cleanup:
+   if (blocks) {
+      for (unsigned bi = 0; bi < num_blocks; bi++) {
+         for (unsigned li = 0; li < blocks[bi].num_lines; li++)
+            free(blocks[bi].lines[li]);
+         free(blocks[bi].lines);
+      }
+      free(blocks);
+   }
+   if (body) {
+      for (unsigned i = 0; i < body_len; i++)
+         free(body[i]);
+      free(body);
+   }
+   if (raw_body) {
+      for (unsigned i = 0; i < raw_len; i++)
+         free(raw_body[i]);
+      free(raw_body);
+   }
    free(const_used);
    free(emit_order);
-   return false;
+   return result;
 }
 
 /* ---- the entry point ------------------------------------------------------------------------------------ */
@@ -12859,21 +13025,36 @@ split_lines(air_parser *p, const char *text)
 {
    p->cap = 256;
    p->lines = calloc(p->cap, sizeof(char *));
+   if (!p->lines) {
+      p->cap = 0;
+      return fail(p, "out of memory splitting input lines");
+   }
    const char *s = text;
    while (*s) {
       const char *e = strchr(s, '\n');
       size_t len = e ? (size_t)(e - s) : strlen(s);
       char *line = malloc(len + 1);
+      if (!line)
+         return fail(p, "out of memory splitting input lines");
       memcpy(line, s, len);
       line[len] = 0;
       strip_comment(line);
       char *t = trim(line);
       if (*t) {
+         /* Keep the malloc base pointer in p->lines so cleanup can free every entry with free(). */
+         if (t != line)
+            memmove(line, t, strlen(t) + 1);
          if (p->num_lines == p->cap) {
-            p->cap *= 2;
-            p->lines = realloc(p->lines, p->cap * sizeof(char *));
+            unsigned new_cap = p->cap * 2u;
+            char **nl = realloc(p->lines, (size_t)new_cap * sizeof(char *));
+            if (!nl) {
+               free(line);
+               return fail(p, "out of memory growing the input line table");
+            }
+            p->lines = nl;
+            p->cap = new_cap;
          }
-         p->lines[p->num_lines++] = t;
+         p->lines[p->num_lines++] = line;
       } else {
          free(line);
       }
@@ -12882,6 +13063,43 @@ split_lines(air_parser *p, const char *text)
       s = e + 1;
    }
    return true;
+}
+
+/* Release every per-call allocation owned by the parser. Successful and failing compiles both end here. */
+static void
+air_parser_cleanup(air_parser *p)
+{
+   if (p->lines) {
+      for (unsigned i = 0; i < p->num_lines; i++)
+         free(p->lines[i]);
+      free(p->lines);
+      p->lines = NULL;
+      p->num_lines = 0;
+      p->cap = 0;
+   }
+   if (p->fns) {
+      for (unsigned i = 0; i < p->num_fns; i++) {
+         if (p->fns[i].body) {
+            for (unsigned j = 0; j < p->fns[i].body_len; j++)
+               free(p->fns[i].body[j]);
+            free(p->fns[i].body);
+            p->fns[i].body = NULL;
+            p->fns[i].body_len = 0;
+         }
+      }
+      free(p->fns);
+      p->fns = NULL;
+      p->num_fns = 0;
+   }
+   for (unsigned i = 0; i < p->num_syms; i++) {
+      free(p->syms[i].const_bytes);
+      p->syms[i].const_bytes = NULL;
+   }
+   p->num_syms = 0;
+   if (p->type_ctx) {
+      ralloc_free(p->type_ctx);
+      p->type_ctx = NULL;
+   }
 }
 
 int
@@ -12942,12 +13160,26 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    p.fc_specs = opts->fc_specs;
    p.fc_spec_count = opts->fc_spec_count;
    p.fc_spec_str = opts->fc_spec_str;
-   split_lines(&p, ll);
+   p.type_ctx = ralloc_context(NULL);
+   if (!p.type_ctx) {
+      air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
+      return AIR_NIR_ERR_NOMEM;
+   }
+   if (!split_lines(&p, ll)) {
+      air_parser_cleanup(&p);
+      return AIR_NIR_ERR_NOMEM;
+   }
 
-   if (!read_function_constants(&p))
-      return p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_PARSE;
-   if (!read_kernel_metadata(&p))
-      return p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_NO_KERNEL;
+   if (!read_function_constants(&p)) {
+      int rc = p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_PARSE;
+      air_parser_cleanup(&p);
+      return rc;
+   }
+   if (!read_kernel_metadata(&p)) {
+      int rc = p.unsupported ? AIR_NIR_ERR_UNSUPPORTED : AIR_NIR_ERR_NO_KERNEL;
+      air_parser_cleanup(&p);
+      return rc;
+   }
 
    /* Phase 16: MRT1-only + air.discard_fragment fragment shaders are admitted. The former fail-closed gate here
     * worked around a real inliner bug: a helper's `unreachable` was left as a kernel `jump_return` inside a
@@ -12960,6 +13192,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    air_nir_shader *sh = calloc(1, sizeof(*sh));
    if (!sh) {
       air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
+      air_parser_cleanup(&p);
       return AIR_NIR_ERR_NOMEM;
    }
    sh->stage = opts->stage;
@@ -13094,6 +13327,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             air_nir_err(err, err_len,
                         "air_nir_compile_text: air.point_coord exceeds the 32-entry PS input limit");
             free(sh);
+            air_parser_cleanup(&p);
             return AIR_NIR_ERR_UNSUPPORTED;
          }
          m->varying_idx = sh->ps_num_interp++;
@@ -13172,6 +13406,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                            "air_nir_compile_text: air.position_in_patch argument '%s' must be float2/uint2",
                            m->arg_name);
                free(sh);
+               air_parser_cleanup(&p);
                return AIR_NIR_ERR_UNSUPPORTED;
             }
             ns += 2u;
@@ -13196,12 +13431,14 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             air_nir_err(err, err_len, "air_nir_compile_text: %u buffer arguments exceed the %u-entry overflow "
                         "argument table this front end supports", nb, (unsigned)AIR_NIR_MAX_ARG_BUFFERS);
             free(sh);
+            air_parser_cleanup(&p);
             return AIR_NIR_ERR_UNSUPPORTED;
          }
          if (ns > AIR_NIR_MAX_ARG_SCALARS) {
             air_nir_err(err, err_len, "air_nir_compile_text: more than %u scalar arguments",
                         (unsigned)AIR_NIR_MAX_ARG_SCALARS);
             free(sh);
+            air_parser_cleanup(&p);
             return AIR_NIR_ERR_UNSUPPORTED;
          }
          unsigned off = 0, bslot = 0, sslot = 0, nslots = 0;
@@ -13228,6 +13465,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                            "%u-byte overflow argument table limit", nb * 2, ns,
                            (unsigned)AIR_NIR_ARG_BUFFER_MAX_BYTES);
                free(sh);
+               air_parser_cleanup(&p);
                return AIR_NIR_ERR_UNSUPPORTED;
             }
          }
@@ -13237,6 +13475,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                         "%u-byte overflow argument table limit", nb * 2, ns,
                         (unsigned)AIR_NIR_ARG_BUFFER_MAX_BYTES);
             free(sh);
+            air_parser_cleanup(&p);
             return AIR_NIR_ERR_UNSUPPORTED;
          }
          sh->arg_buffer_bytes = off;
@@ -13266,6 +13505,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                air_nir_err(err, err_len, "air_nir_compile_text: threadgroup argument '%s' declares no "
                            "air.arg_type_size, so its LDS allocation cannot be sized", m->arg_name);
                free(sh);
+               air_parser_cleanup(&p);
                return AIR_NIR_ERR_UNSUPPORTED;
             }
             m->address_space = 3;
@@ -13436,6 +13676,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
                      "words the dispatch packet supplies", sh->num_user_sgprs,
                      (unsigned)AIR_NIR_MAX_USER_DATA);
          free(sh);
+         air_parser_cleanup(&p);
          return AIR_NIR_ERR_UNSUPPORTED;
       }
    }
@@ -13450,6 +13691,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             air_nir_err(err, err_len, "air_nir_compile_text: internal: the argument-table GPUVA is not "
                         "USER_DATA[0:1]");
             free(sh);
+            air_parser_cleanup(&p);
             return AIR_NIR_ERR_NIR;
          }
       }
@@ -13462,6 +13704,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             air_nir_err(err, err_len, "air_nir_compile_text: internal: workgroup id SGPR %u offset disagrees with "
                         "the user-data layout", d);
             free(sh);
+            air_parser_cleanup(&p);
             return AIR_NIR_ERR_NIR;
          }
          next++;
@@ -13473,6 +13716,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
             air_nir_err(err, err_len, "air_nir_compile_text: internal: threadgroup-size SGPR offset disagrees "
                         "with the user-data layout");
             free(sh);
+            air_parser_cleanup(&p);
             return AIR_NIR_ERR_NIR;
          }
       }
@@ -13483,6 +13727,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    if (!options) {
       air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
       free(sh);
+      air_parser_cleanup(&p);
       return AIR_NIR_ERR_NOMEM;
    }
    ac_nir_set_options(&air_nir_gpu_info()->compiler_info, false, options);
@@ -13496,8 +13741,13 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       air_nir_err(err, err_len, "air_nir_compile_text: out of memory");
       ralloc_free(options);
       free(sh);
+      air_parser_cleanup(&p);
       return AIR_NIR_ERR_NOMEM;
    }
+   /* nir_shader_create stores options in sh->nir->options without taking a ralloc parent. Make the options a
+    * child of sh->nir so air_nir_free()'s ralloc_free(sh->nir) releases them with the shader, and error paths
+    * that free sh->nir release them too. */
+   ralloc_steal(sh->nir, options);
    if (sh->stage == AIR_NIR_STAGE_COMPUTE) {
       sh->nir->info.workgroup_size[0] = sh->workgroup_size[0];
       sh->nir->info.workgroup_size[1] = sh->workgroup_size[1];
@@ -13520,7 +13770,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       nir_shader *n0 = sh->nir;
       free(sh);
       ralloc_free(n0);
-      ralloc_free(options);
+      air_parser_cleanup(&p);
       return AIR_NIR_ERR_NOMEM;
    }
    air_fn *f = fp;
@@ -13533,7 +13783,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
       free(fp);
       free(sh);
       ralloc_free(n0);
-      ralloc_free(options);
+      air_parser_cleanup(&p);
       return AIR_NIR_ERR_NOMEM;
    }
    f->labels_cap = MAX_LABELS;
@@ -13565,6 +13815,7 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
    free(f->label_hash);
    free(f->labels);
    free(fp);
+   air_parser_cleanup(&p);
    *out = sh;
    return AIR_NIR_OK;
 
@@ -13576,6 +13827,7 @@ error:;
       free(fp);
       free(sh);
       ralloc_free(n);
+      air_parser_cleanup(&p);
       if (p.unsupported)
          return AIR_NIR_ERR_UNSUPPORTED;
       return p.failed ? AIR_NIR_ERR_PARSE : AIR_NIR_ERR_NIR;

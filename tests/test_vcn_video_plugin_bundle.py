@@ -40,6 +40,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+_TESTS_DIR = Path(__file__).resolve().parent
+if str(_TESTS_DIR) not in __import__("sys").path:
+    __import__("sys").path.insert(0, str(_TESTS_DIR))
+import nullarc_offline_host_fixture as offline_host_fixture
+
+# Item 457 hostfix: explicit fixed host fixture + counting stubs + subprocess guard.
+HOST_FIXTURE_ENV = offline_host_fixture.install_test_environment()
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_SRC_DIR = REPO_ROOT / "src" / "vcn_plugin_bundle"
 BUILD_SCRIPT = BUNDLE_SRC_DIR / "build_bundle.sh"
