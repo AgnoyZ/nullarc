@@ -13,6 +13,15 @@
 namespace phx {
 namespace sched {
 
+static uint64_t waitSlice(const Scheduler &s, uint64_t rem) {
+    const uint64_t cap = s.submitWaitSliceNs ? s.submitWaitSliceNs : Scheduler::kWaitSliceNs;
+    return rem > cap ? cap : rem;
+}
+
+static uint32_t waitStepUs(uint64_t slice) {
+    return slice >= 1000ull ? static_cast<uint32_t>((slice > 1000000000ull ? 1000000000ull : slice) / 1000ull) : 1u;
+}
+
 // The packet constants are phx_sched.h's: the live ones, shared with the post-reset liveness probe (softreset.cpp)
 // so the two emitters cannot drift.
 
@@ -88,10 +97,12 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
                 return Status::Busy;
             }
             const uint64_t beforeNs = phx_os_time_ns(os);
-            const int timed = phx_os_mutex_sleep(gpuLock, this, kWaitSliceNs);
+            const uint64_t rem = kRetryBudgetNs - (beforeNs - start);
+            const uint64_t slice = waitSlice(*this, rem);
+            const int timed = phx_os_mutex_sleep(gpuLock, this, slice);
             if (timed == 0) fairness.spaceWaitWakeups++;
             phx_os_mutex_unlock(gpuLock);
-            if (timed != 0 && phx_os_time_ns(os) == beforeNs) phx_os_sleep_us(os, 1000);
+            if (timed != 0 && phx_os_time_ns(os) == beforeNs) phx_os_sleep_us(os, waitStepUs(slice));
             continue;
         }
         const phx_submit_verdict_t verdict = phx_ctx_recovery_check_submit(&recovery, ctx, start);
@@ -146,13 +157,15 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
             const uint64_t beforeNs = phx_os_time_ns(os);
             const uint64_t elapsed = beforeNs - start;
             const uint64_t rem = kRetryBudgetNs - elapsed;
-            const uint64_t slice = rem > kWaitSliceNs ? kWaitSliceNs : rem;
+            const uint64_t slice = waitSlice(*this, rem);
+            __atomic_add_fetch(&spaceWaiters, 1u, __ATOMIC_ACQ_REL);
             const int timed = phx_os_mutex_sleep(gpuLock, this, slice);
             if (timed == 0) fairness.spaceWaitWakeups++;
+            __atomic_sub_fetch(&spaceWaiters, 1u, __ATOMIC_ACQ_REL);
             if (isComp && __atomic_sub_fetch(&compositorWaiting, 1u, __ATOMIC_ACQ_REL) == 0u)
                 phx_os_mutex_wake(gpuLock, this);
             phx_os_mutex_unlock(gpuLock);
-            if (timed != 0 && phx_os_time_ns(os) == beforeNs) phx_os_sleep_us(os, 1000);
+            if (timed != 0 && phx_os_time_ns(os) == beforeNs) phx_os_sleep_us(os, waitStepUs(slice));
             continue;
         }
         (void)retried;

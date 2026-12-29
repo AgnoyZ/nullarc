@@ -22,7 +22,9 @@ Status Scheduler::init(phx_os_ctx *ctx, const Aperture *ap, uint64_t mc, phx_os_
     compositorReserveDw = 128;
     normalClientMaxInFlight = 32;
     allowNormalFallbackToGfx = true;
+    submitWaitSliceNs = kWaitSliceNs;
     __atomic_store_n(&compositorWaiting, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&spaceWaiters, 0u, __ATOMIC_RELEASE);
     fairness = SchedFairnessStats{};
     for (uint32_t i = 0; i < kLostHistory; i++) lost[i] = Lost{};
     lostCount = 0; lostEvicted = false; lostEvictedGen = 0;
