@@ -6667,6 +6667,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
                   free(_pk); _pk = NULL; _npk = 0;
                   nvmtl_vk_heap_destroy(&_hm); free(_fr); _fr = NULL; }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt offset:(NSUInteger)off {
+    if (_strictHeap) { if (_type != MTLHeapTypePlacement) return nil; nvmtl_native_heap_alloc_info ai; if (nvmtl_native_heap_alloc_placement(_strictHeap, off, len, 256u, (uint32_t)_hazard, &ai) != 0) return nil; NVMTLBuffer *b=[NVMTLBuffer new]; b->_storage=_storage; b->_subHeap=self; b->_strictHeapAllocId=ai.allocation_id; b->_heapOffset=(NSUInteger)ai.offset; b->_b.size=len; _used += ai.size; return b; }
     if (_type != MTLHeapTypePlacement) { nvlog("heap newBufferWithLength:offset: on a non-placement heap"); return nil; }
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
@@ -6715,6 +6716,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     return (a > 1 && left % a) ? left - (left % a) : left;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
+    if (_strictHeap) { nvmtl_native_heap_alloc_info ai; if (nvmtl_native_heap_alloc(_strictHeap, len, 256u, (uint32_t)_hazard, &ai) != 0) return nil; NVMTLBuffer *b=[NVMTLBuffer new]; b->_storage=_storage; b->_subHeap=self; b->_strictHeapAllocId=ai.allocation_id; b->_heapOffset=(NSUInteger)ai.offset; b->_b.size=len; _used += ai.size; return b; }
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         if (nvmtl_native_bus_objc_encode_heap_alloc((__bridge void *)self, (uint64_t)_size,
