@@ -22,7 +22,9 @@
 #include <sys/errno.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include "PhxPmfCore.h"
+#include "phx_cppc_policy.h"
 
 extern "C" {
 void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);
@@ -60,7 +62,9 @@ struct CpuSnap {
 };
 static CpuSnap gSnap[kMaxCpus], gSnap2[kMaxCpus];
 static volatile SInt32 gNcpu = 0;
-static int gSupported = 0, gEpp = -1, gMin = -1, gMax = -1, gApplied = 0, gEnabled = 0;
+static int gSupported = 0, gEpp = 160, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;
+static bool gPhxOff = false, gPmfOff = false;
+static phx::RescueOptions gRescue;
 static IOLock *gLock = nullptr;
 
 static void snapOne(void *arg) {
@@ -169,8 +173,8 @@ static int handleEnable(struct sysctl_oid *oidp, void *, int, struct sysctl_req 
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr)
         return err;
-    if (v != 1 || !gSupported)
-        return EINVAL;
+    if (v != 1 || !gSupported || gPhxOff)
+        return EBUSY;
     IOLockLock(gLock);
     WriteOp w = {1, 0, 0};
     mp_rendezvous_no_intrs(writeOne, &w);
@@ -186,8 +190,8 @@ static int handleApply(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr)
         return err;
-    if (v != 1 || !gSupported)
-        return EINVAL;
+    if (v != 1 || !gSupported || gPhxOff)
+        return EBUSY;
     IOLockLock(gLock);
     snapshot(gSnap);
     const uint64_t c1 = gSnap[0].cap1;
@@ -198,7 +202,7 @@ static int handleApply(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
         ownMax = true;
         keep &= ~0xffull;
     } else if (gMax >= 0) {
-        if (gMax < lowest || gMax > highest) { IOLockUnlock(gLock); return EINVAL; }
+        if (gMax < lowest || gMax > highest) { IOLockUnlock(gLock); return EBUSY; }
         val |= static_cast<uint64_t>(gMax);
         keep &= ~0xffull;
     }
@@ -206,12 +210,12 @@ static int handleApply(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
         ownMin = true;
         keep &= ~0xff00ull;
     } else if (gMin >= 0) {
-        if (gMin < lowest || gMin > highest || (gMax >= 0 && gMin > gMax)) { IOLockUnlock(gLock); return EINVAL; }
+        if (gMin < lowest || gMin > highest || (gMax >= 0 && gMin > gMax)) { IOLockUnlock(gLock); return EBUSY; }
         val |= static_cast<uint64_t>(gMin) << 8;
         keep &= ~0xff00ull;
     }
     if (gEpp >= 0) {
-        if (gEpp > 255) { IOLockUnlock(gLock); return EINVAL; }
+        if (gEpp > 255) { IOLockUnlock(gLock); return EBUSY; }
         val |= static_cast<uint64_t>(gEpp) << 24;
         keep &= ~0xff000000ull;
     }
@@ -235,7 +239,7 @@ static int handleBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
     if (err || !req->newptr)
         return err;
     if (v != 0 && v != 1)
-        return EINVAL;
+        return EBUSY;
     IOLockLock(gLock);
     WriteOp w = {3, static_cast<uint64_t>(v), 0};
     mp_rendezvous_no_intrs(writeOne, &w);
@@ -458,9 +462,9 @@ static int handlePmfDytcVer(struct sysctl_oid *oidp, void *, int, struct sysctl_
 
 static int handlePmfDytcStatus(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     if (!gPmfLock)
-        return ENOTSUP;
+        return EBUSY;
     if (req->newptr)
-        return EINVAL;
+        return EBUSY;
     int v = 0;
     bool refresh = false;
     IOLockLock(gPmfLock);
@@ -504,13 +508,15 @@ static int handlePmfDytcMode(struct sysctl_oid *oidp, void *, int, struct sysctl
 
 static int handlePmfDytcReassert(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     if (!gPmfLock)
-        return ENOTSUP;
+        return EBUSY;
     int v = 0;
     const int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr)
         return err;
     if (v == 0)
         return 0;
+    if (gPhxOff || gPmfOff)
+        return EBUSY;
     // Item 267: strict whitelist in phxpmf::isAllowedReassertMode: 1 DUAP (0x000FB001 then
     // 0x00105001), 2 DUPF (0x0012B001), 3 DUBT (0x0013B001). Any other value (negative, 4+ or a
     // raw DYTC word) is refused with EINVAL before any ACPI call and counted in `rejected` by the
@@ -522,12 +528,12 @@ static int handlePmfDytcReassert(struct sysctl_oid *oidp, void *, int, struct sy
     IOLockUnlock(gPmfLock);
     IOLog("PhxCPPC: PMF DYTC reassert mode=%d rc=%d applies=%u errors=%u rejected=%u last_err=%u disarmed=%u\n", v, rc,
           applies, errors, rejected, last, dis);
-    return rc;
+    return rc == 0 ? 0 : EBUSY;
 }
 
 static int handlePmfAlibMw(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     if (!gPmfLock)
-        return ENOTSUP;
+        return EBUSY;
     int v = 0;
     IOLockLock(gPmfLock);
     v = static_cast<int>(gPmf.alibMw());
@@ -535,14 +541,16 @@ static int handlePmfAlibMw(struct sysctl_oid *oidp, void *, int, struct sysctl_r
     const int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr)
         return err;
-    IOLockLock(gPmfLock);
+    // PMF/ALIB remains observational. Active power-limit writes are intentionally disabled.
+    return EBUSY;
+    /*IOLockLock(gPmfLock);
     const int rc = gPmf.applyAlibMw(static_cast<uint32_t>(v));
     const uint32_t applies = gPmf.applies(), errors = gPmf.errors(), rejected = gPmf.rejected(), last = gPmf.lastErr();
     const uint32_t dis = gPmf.disarmed() ? 1u : 0u;
     IOLockUnlock(gPmfLock);
     IOLog("PhxCPPC: PMF ALIB(0x0C) mw=%d rc=%d applies=%u errors=%u rejected=%u last_err=%u disarmed=%u\n", v, rc,
           applies, errors, rejected, last, dis);
-    return rc;
+    return rc;*/
 }
 
 static int handlePmfApplies(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -664,6 +672,21 @@ void PhxCPPC::late(thread_call_param_t self, thread_call_param_t) {
 bool PhxCPPC::start(IOService *provider) {
     if (!IOService::start(provider))
         return false;
+    char dytcArg[16] = {};
+    uint32_t rescueFlag = 0;
+    gRescue.phxOff = PE_parse_boot_argn("-phxoff", &rescueFlag, sizeof(rescueFlag));
+    gRescue.pmfOff = PE_parse_boot_argn("-phxpmf_off", &rescueFlag, sizeof(rescueFlag));
+    if (PE_parse_boot_argn("-phxdytc", dytcArg, sizeof(dytcArg))) {
+        char assembled[32] = "-phxdytc=";
+        size_t offset = sizeof("-phxdytc=") - 1;
+        for (size_t i = 0; i + offset + 1 < sizeof(assembled) && dytcArg[i] != '\0'; ++i)
+            assembled[offset + i] = dytcArg[i];
+        gRescue = phx::RescueOptions::parse(assembled);
+        gRescue.phxOff = PE_parse_boot_argn("-phxoff", &rescueFlag, sizeof(rescueFlag));
+        gRescue.pmfOff = PE_parse_boot_argn("-phxpmf_off", &rescueFlag, sizeof(rescueFlag));
+    }
+    gPhxOff = gRescue.phxOff;
+    gPmfOff = gRescue.pmfOff;
     uint32_t r[4];
     cpuid(0, r);
     const bool amd = r[1] == 0x68747541 && r[3] == 0x69746e65 && r[2] == 0x444d4163;   // "AuthenticAMD"
