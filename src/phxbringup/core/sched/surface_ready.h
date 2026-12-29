@@ -130,6 +130,12 @@ public:
     // Ok: this exact ticket finished successfully under `generation`. Busy: still in flight. Faulted: known lost.
     // StaleHandle: unknown/older generation. NEVER Ok from a watermark alone.
     virtual Status result(uint64_t seq, uint32_t generation) const = 0;
+    virtual bool supportsEventWait() const { return false; }
+    virtual uint64_t progressEpoch() const { return 0; }
+    // May take gpuLock and sleep. SurfaceReady calls this only with lock_ NOT held.
+    virtual Status waitProgress(uint64_t sinceEpoch, uint64_t timeoutNs) {
+        (void)sinceEpoch; (void)timeoutNs; return Status::NotReady;
+    }
 };
 
 // Counts-only diagnostic for an ARM the core refused Busy. Filled ONLY when the caller asks (the selector-23 ARM

@@ -18,6 +18,12 @@ Status Scheduler::init(phx_os_ctx *ctx, const Aperture *ap, uint64_t mc, phx_os_
     if (!o.killWaves || !o.softReset) return Status::BadArgument;
     os = ctx; aper = ap; gpuLock = lock; lender = l; ops = o; mcBase = mc;
     for (uint32_t i = 0; i < kQueues; i++) clearQueue(q[i]);
+    compositorReserveSlots = 8;
+    compositorReserveDw = 128;
+    normalClientMaxInFlight = 32;
+    allowNormalFallbackToGfx = true;
+    __atomic_store_n(&compositorWaiting, 0u, __ATOMIC_RELEASE);
+    fairness = SchedFairnessStats{};
     for (uint32_t i = 0; i < kLostHistory; i++) lost[i] = Lost{};
     lostCount = 0; lostEvicted = false; lostEvictedGen = 0;
     __atomic_store_n(&generation, 0u, __ATOMIC_RELEASE);
@@ -208,6 +214,28 @@ void Scheduler::retireLocked(Queue &c) {
         advanced = true;
     }
     if (advanced) { __atomic_add_fetch(&progressEpoch, 1ull, __ATOMIC_ACQ_REL); phx_os_mutex_wake(gpuLock, this); }
+}
+
+bool Scheduler::hasActiveCompositorLocked() const {
+    for (uint32_t i = 0; i < PHX_CTX_RECOVERY_MAX_CONTEXTS; i++) {
+        if (recovery.entries[i].state != PHX_CTX_STATE_FREE &&
+            recovery.entries[i].role == PHX_CTX_ROLE_COMPOSITOR) return true;
+    }
+    return false;
+}
+
+uint32_t Scheduler::ctxInFlightLocked(const Queue &c, uint32_t ctx) const {
+    uint32_t count = 0;
+    for (uint32_t i = c.head; i != c.tail; i++)
+        if (c.fctx[i & (kDepth - 1u)] == ctx) count++;
+    return count;
+}
+
+void Scheduler::fairnessStats(SchedFairnessStats *out) const {
+    if (!out || !gpuLock) return;
+    phx_os_mutex_lock(gpuLock);
+    *out = fairness;
+    phx_os_mutex_unlock(gpuLock);
 }
 
 } // namespace phx::sched
