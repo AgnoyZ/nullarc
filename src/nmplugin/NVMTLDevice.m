@@ -1194,7 +1194,7 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
     t->_g2NativeSliceStride = (layers > 1u) ? plan.slice_stride_bytes : 0u;
 }
 
-static id<MTLTexture> nvmtl_strict_new_texture(MTLTextureDescriptor *d) {
+static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDescriptor *d) {
     if (!d) { nvlog("newTextureWithDescriptor(strict): nil descriptor"); return nil; }
     if (d.textureType != MTLTextureType2D) {
         nvlog("newTextureWithDescriptor(strict): textureType %lu is outside the 2D single-color-target subset", (unsigned long)d.textureType);
@@ -1225,7 +1225,7 @@ static id<MTLTexture> nvmtl_strict_new_texture(MTLTextureDescriptor *d) {
     const size_t len = (size_t)pitch * (size_t)d.height;
     NVMTLTexture *t = [NVMTLTexture new];
     nvmtl_native_texture_desc td = { (uint32_t)d.width, (uint32_t)d.height, 4u, pitch, len, NVMTL_NATIVE_BO_CPU_MAPPED }; int rs = 0;
-    t->_strictResource = nvmtl_native_resource_texture_create(_strictNativeCtx, &td, &rs);
+    t->_strictResource = nvmtl_native_resource_texture_create(device->_strictNativeCtx, &td, &rs);
     if (!t->_strictResource) { nvlog("newTextureWithDescriptor(strict): native backing allocation failed"); return nil; }
     nvmtl_native_resource_info ri; nvmtl_native_resource_get(t->_strictResource, &ri); t->_strictMem = ri.cpu_ptr; t->_strictMemLen = (size_t)ri.size;
     t->_strictPitch = pitch;
@@ -1250,7 +1250,7 @@ static id<MTLTexture> nvmtl_strict_new_texture(MTLTextureDescriptor *d) {
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
-    if (nvmtl_air_native_only()) return nvmtl_strict_new_texture(d);
+    if (nvmtl_air_native_only()) return nvmtl_strict_new_texture(self, d);
     if (nvmtl_vk_init()) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
         extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
