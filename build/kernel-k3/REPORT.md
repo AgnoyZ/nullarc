@@ -16,4 +16,4 @@ Baseline: 9de14717cfbc1c725fd22b46ad1152f7ae853d42
 
 Follow-up commit updates PR #312 at https://github.com/AgnoyZ/nullarc/pull/312. Offline simulator verification only. Live kext, AuxKC, GPU, and WindowServer acceptance require separate owner authorization.
 
-Final commit SHA: pending commit creation.
+Final commit SHA: 562e8a846960ef5eb7b2005953cd0aa4bdf2760b.
