@@ -45,7 +45,7 @@ public:
     // Reserves size from the all-client total before anything is allocated; false (counted in Cap) when the cap
     // says no, in which case nothing is reserved. The bytes are taken first and given back if that passes the cap,
     // so two clients allocating at once cannot both be told yes against a total the other has not added to yet.
-    bool charge(uint64_t size) {
+    bool charge(uint64_t size, bool isCompositor = false) {
         // The counters are int64: a size above INT64_MAX would become negative after the cast and turn the
         // reservation (and the later -bytes release) into wrap-around. Refuse it before touching the counters.
         if (size > static_cast<uint64_t>(INT64_MAX)) {
@@ -55,7 +55,16 @@ public:
         const int capMb = phx::atomic_load_i32(&capMb_);
         const int64_t bytes = static_cast<int64_t>(size);
         const int64_t now = phx::atomic_fetch_add_i64(&bytes_, bytes) + bytes;
-        if (capMb > 0 && static_cast<uint64_t>(now) > (static_cast<uint64_t>(capMb) << 20)) {
+        uint64_t effectiveCap = capMb > 0 ? (static_cast<uint64_t>(capMb) << 20) : 0;
+        if (capMb > 0 && !isCompositor) {
+            const int32_t reserveMb = phx::atomic_load_i32(&compositorReserveMb_);
+            if (reserveMb > 0) {
+                const uint64_t capBytes = static_cast<uint64_t>(capMb) << 20;
+                const uint64_t reserveBytes = reserveMb >= capMb ? capBytes : static_cast<uint64_t>(reserveMb) << 20;
+                effectiveCap = capBytes - reserveBytes;
+            }
+        }
+        if (capMb > 0 && static_cast<uint64_t>(now) > effectiveCap) {
             phx::atomic_fetch_add_i64(&bytes_, -bytes);
             refused(Refusal::Cap, "phx_mem_cap_mb", size);
             return false;
@@ -92,6 +101,8 @@ public:
     int64_t peak()  const { return phx::atomic_load_i64(&peak_); }
     int32_t capMb() const { return phx::atomic_load_i32(&capMb_); }
     void   setCapMb(int32_t mb) { phx::atomic_store_i32(&capMb_, mb); }
+    int32_t compositorReserveMb() const { return phx::atomic_load_i32(&compositorReserveMb_); }
+    void setCompositorReserveMb(int32_t mb) { phx::atomic_store_i32(&compositorReserveMb_, mb < 0 ? 0 : mb); }
     int32_t refusals(Refusal r) const { return phx::atomic_load_i32(&refusals_[static_cast<uint32_t>(r)]); }
 
     // Fills defs[0..12) with the debug.phx_mem_* block (bytes, peak, cap_mb, ref_vis..ref_host): the shell
@@ -106,6 +117,7 @@ private:
     int64_t     bytes_ = 0;
     int64_t     peak_ = 0;
     int32_t     capMb_ = kDefaultCapMb;
+    int32_t     compositorReserveMb_ = 0;
     int32_t     logged_ = 0;
     int32_t     refusals_[kRefusalCount] = {};
 };

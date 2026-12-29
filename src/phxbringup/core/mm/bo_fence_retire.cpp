@@ -26,6 +26,8 @@ namespace mm {
 // gives up only if the GPU is stuck). lock_ held; the bounded wait is done with the lock dropped, as the live code.
 bool BoTable::deferZombie(const Bo &freed, uint64_t seq) {
     if (nZombies_ == kMaxZombies) {
+        reapLocked(false);
+        if (nZombies_ < kMaxZombies) goto append;
         for (int i = 0; i < 2000 && gpu_->gpuRetired() < seq; i++) {
             unlock();
             phx_os_sleep_us(os_, 1000);   // IOSleep(1): may not run under the client lock
@@ -35,6 +37,7 @@ bool BoTable::deferZombie(const Bo &freed, uint64_t seq) {
         if (nZombies_ == kMaxZombies)
             return false;
     }
+append:
     zq_[nZombies_].bo = freed;
     zq_[nZombies_].seq = seq;
     nZombies_++;

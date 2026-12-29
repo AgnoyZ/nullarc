@@ -196,7 +196,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     // Charged once the BO is certain to be made (#17): the pool is chosen and a handle was found. The charge and
     // the kernel allocation are outside the lock in this port; the pool counter is settled after the allocation,
     // under the lock, and the pool is re-checked there (another creator may have filled it meanwhile).
-    const bool charged = !budget_ || budget_->charge(size);
+    const bool charged = !budget_ || budget_->charge(size, isCompositor_);
     if (!charged) {
         putFreeSlotLocked(h);
         unlock();
@@ -268,7 +268,7 @@ Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle
         return Status::NoResources;
     }
     unlock();
-    if (budget_ && !budget_->charge(bytes)) { lock(); putFreeSlotLocked(h); unlock(); return Status::NoMemory; }
+    if (budget_ && !budget_->charge(bytes, isCompositor_)) { lock(); putFreeSlotLocked(h); unlock(); return Status::NoMemory; }
     phx_os_mem *mem = nullptr;
     if (phx_os_mem_import(os_, userVa, bytes, task, &mem) != 0) {
         if (budget_) budget_->uncharge(bytes);
@@ -350,7 +350,7 @@ void BoTable::noteSubmitShared(uint64_t seq, uint32_t vmid) {
         bool mapped = false;
         for (uint32_t i = 0; i < kMaxMaps; i++) {
             const Map &m = maps_[i];
-            if (m.used && m.bo.slot() == h && m.bo.gen() == b.gen) { mapped = true; break; }
+            if (m.used && !m.pending && m.bo.slot() == h && m.bo.gen() == b.gen) { mapped = true; break; }
         }
         if (!mapped) continue;
         SharedWrite &w = sw_[swPos_];
@@ -432,6 +432,73 @@ void BoTable::releaseBacking(Bo &b) {
         if (budget_) budget_->uncharge(b.size);
     }
     b = Bo{};
+}
+
+bool BoTable::hasExecMapLocked(uint32_t slot, uint32_t gen) const {
+    for (uint32_t i = 0; i < kMaxMaps; i++) {
+        const Map &m = maps_[i];
+        if (m.used && !m.pending && m.bo.slot() == slot && m.bo.gen() == gen && (m.flags & kVmPageExecutable)) return true;
+    }
+    return false;
+}
+
+Status BoTable::setReclaimable(uint32_t userspaceHandle, bool reclaimable, uint64_t fenceSeq) {
+    lock();
+    Bo *b = lookupUserspace(userspaceHandle);
+    if (!b) { unlock(); return Status::NotFound; }
+    if (b->backing == Backing::Shared) { unlock(); return Status::Unsupported; }
+    if (reclaimable && (b->pins || b->mapInFlight)) { unlock(); return Status::Busy; }
+    b->reclaimable = reclaimable;
+    b->lastFenceSeq = fenceSeq;
+    b->lastUseTick = ++useTick_;
+    unlock();
+    return Status::Ok;
+}
+
+uint64_t BoTable::reclaimIdleLocked(uint64_t targetBytes, uint32_t *reclaimedCountOut) {
+    reapLocked(false);
+    uint64_t total = 0;
+    uint32_t count = 0;
+    for (;;) {
+        uint32_t victim = kMaxBos;
+        uint64_t oldest = ~0ull;
+        for (uint32_t h = 1; h < kMaxBos; h++) {
+            Bo &b = bos_[h];
+            const uint64_t seq = b.lastFenceSeq ? b.lastFenceSeq : lastSeq_;
+            if (!b.live() || !b.reclaimable || b.backing == Backing::Shared || b.pins || b.mapInFlight ||
+                hasExecMapLocked(h, b.gen) || gpuBusy(seq) || b.lastUseTick >= oldest) continue;
+            victim = h;
+            oldest = b.lastUseTick;
+        }
+        if (victim >= kMaxBos || (targetBytes && total >= targetBytes)) break;
+        Bo freed = bos_[victim];
+        unmapAllLocked(victim, &bos_[victim]);
+        if (freed.backing == Backing::Uma) umaUsed_ = umaUsed_ >= freed.size ? umaUsed_ - freed.size : 0;
+        else if (freed.backing == Backing::Host) hostUsed_ = hostUsed_ >= freed.size ? hostUsed_ - freed.size : 0;
+        else if (freed.domain == 2) gttUsed_ = gttUsed_ >= freed.size ? gttUsed_ - freed.size : 0;
+        else if (freed.bits & kPlacedHiPool) hiUsed_ = hiUsed_ >= freed.size ? hiUsed_ - freed.size : 0;
+        else visUsed_ = visUsed_ >= freed.size ? visUsed_ - freed.size : 0;
+        dropSharedWritesLocked(makeHandle(victim, freed.gen).raw);
+        bos_[victim] = Bo{};
+        liveBos_--;
+        putFreeSlotLocked(victim);
+        total += freed.size;
+        count++;
+        unlock();
+        releaseBacking(freed);
+        lock();
+    }
+    reclaimedBytesCount += total;
+    reclaimedBosCount += count;
+    if (reclaimedCountOut) *reclaimedCountOut = count;
+    return total;
+}
+
+uint64_t BoTable::reclaimIdle(uint64_t targetBytes, uint32_t *reclaimedCountOut) {
+    lock();
+    const uint64_t n = reclaimIdleLocked(targetBytes, reclaimedCountOut);
+    unlock();
+    return n;
 }
 
 void BoTable::unmapAllLocked(uint32_t userspaceHandle, Bo *b) {
@@ -625,7 +692,7 @@ bool BoTable::ibCovered(uint64_t vaCanon, uint64_t bytes) const {
         bool ok = false;
         for (uint32_t i = 0; i < kMaxMaps; i++) {
             const Map &mp = maps_[i];
-            if (mp.used && (mp.flags & kVmPageExecutable) && cur >= mp.va && cur - mp.va < mp.size) {
+            if (mp.used && !mp.pending && (mp.flags & kVmPageExecutable) && cur >= mp.va && cur - mp.va < mp.size) {
                 // Resolve through the map's generation, not just its slot: after a slot reuse, the old map entry
                 // (if any survived a race) must not vouch for, or be classified by, the new occupant.
                 const Bo *mapped = nullptr;
