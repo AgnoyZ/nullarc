@@ -66,13 +66,13 @@ int main(void)
     check(s.first_error.valid == 1 && s.first_error.error_code < 0, "race latch");
     check(s.total_refusals == 1600 && stage_sum(&s) == 1600 && s.silent_fallback_violations == 0, "race totals");
 
-    check(nvmtl_strict_telemetry_format_kv(&s, "/Users/alice/secret/MyApp \"evil\"\n", buf, sizeof buf) > 0, "KV format");
+    check(nvmtl_strict_telemetry_format_kv(&s, "/Users/Shared/secret/MyApp \"evil\"\n", buf, sizeof buf) > 0, "KV format");
     check(strstr(buf, "strict_total_refusals=1600") != NULL, "KV totals");
     nvmtl_strict_telemetry_reset();
     nvmtl_strict_telemetry_note_refusal(NVMTL_STRICT_STAGE_DECODE, -7, 12, 28, 1042, 0, "/private/var/bad/key\t\"");
     nvmtl_strict_telemetry_note_silent_fallback_violation(NVMTL_STRICT_STAGE_DECODE);
     nvmtl_strict_telemetry_snapshot_get(&s);
-    check(nvmtl_strict_telemetry_format_json(&s, "/Users/alice/secret/MyApp \"evil\"\n", buf, sizeof buf) > 0, "JSON format");
+    check(nvmtl_strict_telemetry_format_json(&s, "/Users/Shared/secret/MyApp \"evil\"\n", buf, sizeof buf) > 0, "JSON format");
     check(strstr(buf, "silent_fallback_violations\":1") != NULL, "JSON violation");
     check(strchr(buf, '/') == NULL && strchr(buf, '\n') == NULL && strchr(buf, '\t') == NULL, "sanitized JSON");
     puts(buf);
