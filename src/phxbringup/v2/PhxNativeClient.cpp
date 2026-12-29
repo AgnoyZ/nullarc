@@ -49,6 +49,11 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     if (!owner_) return false;
     connId_ = owner_->nextConnectionId();
     if (!connId_) return false;
+    const int32_t pid = proc_selfpid();
+    char procName[32] = {};
+    proc_name(pid, procName, sizeof(procName));
+    ctxRole_ = phx_ctx_recovery_classify_proc(procName);
+    if (owner_->sched().isPidQuarantined(pid, ctxRole_)) return false;
     if (owner_->sessionClaim()) sessionClaimed_ = true;
     prepareLock_ = phx_os_mutex_alloc(owner_->osCtx(), "v2-client-prep", PHX_OS_RANK_NONE);
     if (!prepareLock_) return false;
@@ -74,11 +79,7 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
         prepareLock_ = nullptr;
         return false;
     }
-    const int32_t pid = proc_selfpid();
     pid_ = pid;
-    char procName[32] = {};
-    proc_name(pid, procName, sizeof(procName));
-    ctxRole_ = phx_ctx_recovery_classify_proc(procName);
     // Every BO backing this connection creates or destroys is accounted into the device telemetry for `pid`.
     memObs_.owner = owner_;
     memObs_.pid = pid;
@@ -144,6 +145,7 @@ void IOAccelPhxNativeClient::free() {
 
 bool IOAccelPhxNativeClient::ensureVmid() {
     if (vmid_) return true;
+    if (owner_->sched().isPidQuarantined(pid_ ? pid_ : proc_selfpid(), ctxRole_)) return false;
     vmid_ = owner_->vmidAlloc();
     if (vmid_) {
         table_.setVmid(vmid_);
@@ -697,6 +699,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         tk.seq = target;
         tk.generation = gen;
         for (;;) {
+            const uint64_t ep = owner_->sched().progressEpochRead();
             if (owner_->sched().deviceLostLatch()) { aborted = true; break; }
             if (haveTicket) {
                 const phx::Status r = owner_->sched().resultLockFree(tk);
@@ -719,8 +722,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             }
             const uint64_t elapsed = phx_os_time_ns(owner_->osCtx()) - start;
             if (timeout == 0 || elapsed >= timeout) { timedOut = timeout != 0; break; }
-            if (elapsed < 1000000ull) phx_os_delay_us(owner_->osCtx(), 50);
-            else phx_os_sleep_us(owner_->osCtx(), 1000);
+            (void)owner_->sched().waitForProgress(ep, timeout ? timeout - elapsed : 0);
         }
         if (aborted) return kIOReturnAborted;   // dropped/lost generation: RADV/native transport -> DEVICE_LOST
         if (retired >= target) {
