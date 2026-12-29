@@ -25,6 +25,22 @@ Status tlbFlush(phx_os_ctx *os, uint32_t vmid) {
     return Status::Timeout;
 }
 
+Status tlbFlushBatch(phx_os_ctx *os, const uint32_t *vmids, uint32_t count, uint32_t *flushedCountOut) {
+    if (flushedCountOut) *flushedCountOut = 0;
+    if (!os || !vmids || !count) return Status::BadArgument;
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (vmids[i] < kFirstHwVmid || vmids[i] >= kFirstHwVmid + kNumHwVmids) return Status::BadArgument;
+        mask |= 1u << (vmids[i] - kFirstHwVmid);
+    }
+    for (uint32_t i = 0; i < kNumHwVmids; i++) if (mask & (1u << i)) {
+        const Status r = tlbFlush(os, kFirstHwVmid + i);
+        if (r != Status::Ok) return r;
+        if (flushedCountOut) (*flushedCountOut)++;
+    }
+    return Status::Ok;
+}
+
 Status vmidProgram(phx_os_ctx *os, uint32_t vmid, uint64_t rootPhys) {
     if (!os || vmid < kFirstHwVmid || vmid >= kFirstHwVmid + kNumHwVmids) return Status::BadArgument;
     if (!rootPhys || (rootPhys & ~kPtAddrMask)) return Status::BadArgument;

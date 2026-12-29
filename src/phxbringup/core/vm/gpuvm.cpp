@@ -265,6 +265,35 @@ Status Space::mapPages(uint64_t va, const phx_os_mem *mem, uint64_t off, uint64_
     return mapEncoded(va, off, bytes, encodeSysPage, &enc);
 }
 
+Status Space::mapPagesBatched(uint64_t va, const phx_os_mem *mem, uint64_t off, uint64_t bytes, const PteFlags &flags) {
+    if (!mem || !bytes || (bytes & (kPageBytes - 1)) || (off & (kPageBytes - 1)) || off > ~0ull - (bytes - 1)) return Status::BadArgument;
+    SysEncoder enc{mem, os, flags};
+    return mapEncodedBatched(va, off, bytes, encodeSysPage, &enc);
+}
+
+Status Space::mapEncodedBatched(uint64_t va, uint64_t off, uint64_t bytes, EncodePage encodePage, void *ctx) {
+    if (!encodePage || !busy || !rangeOk(va, bytes)) return !encodePage || !rangeOk(va, bytes) ? Status::BadArgument : Status::NotReady;
+    uint64_t *runStart = nullptr, *runEnd = nullptr;
+    auto flushRun = [&]() {
+        if (runStart && runEnd > runStart) phx_os_cache_maint(os, PHX_OS_CACHE_FLUSH_LINE, runStart,
+            static_cast<uint64_t>(runEnd - runStart) * sizeof(uint64_t));
+        runStart = runEnd = nullptr;
+    };
+    Status r = Status::Ok;
+    for (uint64_t p = 0; p < bytes; p += kPageBytes) {
+        const uint64_t leaf = encodePage(ctx, off + p);
+        if (!leaf) { r = Status::Faulted; break; }
+        uint64_t *pte = walk(va + p, true);
+        if (!pte) { notePt(budget, "page tables", bytes); r = Status::NoResources; break; }
+        *pte = leaf;
+        if (runStart && pte == runEnd && (reinterpret_cast<uintptr_t>(pte) >> 12) == (reinterpret_cast<uintptr_t>(runStart) >> 12)) runEnd = pte + 1;
+        else { flushRun(); runStart = pte; runEnd = pte + 1; }
+    }
+    flushRun();
+    if (r != Status::Ok) unmapBatched(va, bytes);
+    return r;
+}
+
 Status Space::unmap(uint64_t va, uint64_t bytes) {
     if (!rangeOk(va, bytes)) return Status::BadArgument;
     for (uint64_t p = 0; p < bytes; p += kPageBytes) {
@@ -275,6 +304,67 @@ Status Space::unmap(uint64_t va, uint64_t bytes) {
         }
     }
     return Status::Ok;
+}
+
+Status Space::unmapBatched(uint64_t va, uint64_t bytes) {
+    if (!rangeOk(va, bytes)) return Status::BadArgument;
+    uint64_t *runStart = nullptr, *runEnd = nullptr;
+    auto flushRun = [&]() {
+        if (runStart && runEnd > runStart)
+            phx_os_cache_maint(os, PHX_OS_CACHE_FLUSH_LINE, runStart,
+                               static_cast<uint64_t>(runEnd - runStart) * sizeof(uint64_t));
+        runStart = runEnd = nullptr;
+    };
+    for (uint64_t p = 0; p < bytes; p += kPageBytes) {
+        uint64_t *pte = walk(va + p, false);
+        if (!pte || !*pte) { flushRun(); continue; }
+        *pte = 0;
+        if (runStart && pte == runEnd && (reinterpret_cast<uintptr_t>(pte) >> 12) == (reinterpret_cast<uintptr_t>(runStart) >> 12)) runEnd = pte + 1;
+        else { flushRun(); runStart = pte; runEnd = pte + 1; }
+    }
+    flushRun();
+    return Status::Ok;
+}
+
+Status Space::applyBatchInternal(const BatchOp *ops, uint32_t count, uint32_t *appliedOut, bool *mutated) {
+    if (appliedOut) *appliedOut = 0;
+    if (mutated) *mutated = false;
+    if (!ops || !count || !busy) return !ops || !count ? Status::BadArgument : Status::NotReady;
+    if (!busy) return Status::NotReady;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!rangeOk(ops[i].va, ops[i].bytes)) return Status::BadArgument;
+        if (ops[i].kind == BatchOp::Kind::MapSys && (!ops[i].mem || (ops[i].off & (kPageBytes - 1)) || ops[i].off > ~0ull - (ops[i].bytes - 1))) return Status::BadArgument;
+        if (ops[i].kind == BatchOp::Kind::MapEncoded && !ops[i].encodePage) return Status::BadArgument;
+        if (ops[i].kind != BatchOp::Kind::MapSys && ops[i].kind != BatchOp::Kind::MapEncoded && ops[i].kind != BatchOp::Kind::Unmap) return Status::BadArgument;
+        for (uint32_t j = 0; j < i; j++)
+            if (ops[i].va < ops[j].va + ops[j].bytes && ops[j].va < ops[i].va + ops[i].bytes) return Status::BadArgument;
+        if (!rangeOk(ops[i].va, ops[i].bytes)) return Status::BadArgument;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (mutated) *mutated = true;
+        Status r = Status::BadArgument;
+        if (ops[i].kind == BatchOp::Kind::MapSys) r = mapPagesBatched(ops[i].va, ops[i].mem, ops[i].off, ops[i].bytes, ops[i].flags);
+        else if (ops[i].kind == BatchOp::Kind::MapEncoded) r = mapEncodedBatched(ops[i].va, ops[i].off, ops[i].bytes, ops[i].encodePage, ops[i].ctx);
+        else if (ops[i].kind == BatchOp::Kind::Unmap) r = unmapBatched(ops[i].va, ops[i].bytes);
+        if (r != Status::Ok) {
+            for (uint32_t j = 0; j < i; j++) if (ops[j].kind != BatchOp::Kind::Unmap) unmapBatched(ops[j].va, ops[j].bytes);
+            return r;
+        }
+    }
+    if (appliedOut) *appliedOut = count;
+    return Status::Ok;
+}
+
+Status Space::applyBatch(const BatchOp *ops, uint32_t count, uint32_t *appliedOut) {
+    bool mutated = false;
+    return applyBatchInternal(ops, count, appliedOut, &mutated);
+}
+
+Status Space::applyBatchAndFlush(const BatchOp *ops, uint32_t count, uint32_t *appliedOut) {
+    bool mutated = false;
+    const Status r = applyBatchInternal(ops, count, appliedOut, &mutated);
+    if (hw && mutated) { const Status f = tlbFlush(os, hw); if (r == Status::Ok && f != Status::Ok) return f; }
+    return r;
 }
 
 uint64_t Space::readPte(uint64_t va) const {

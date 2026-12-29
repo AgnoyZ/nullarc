@@ -155,14 +155,28 @@ struct Space {
     // `va` and `off` page aligned; `bytes` a non-zero multiple of 4 KiB; the range inside 48 bits. On any failure
     // (BadArgument; NoResources when the reserved tables run out: prepare() was too small) every leaf is back to 0.
     Status mapPages(uint64_t va, const phx_os_mem *mem, uint64_t off, uint64_t bytes, const PteFlags &flags);
+    Status mapPagesBatched(uint64_t va, const phx_os_mem *mem, uint64_t off, uint64_t bytes, const PteFlags &flags);
     // The same for a range the caller has already encoded (the high-UMA pool's encodePagePte: the leaf carries
     // the pool's own flags, which the VM layer must not second-guess). The callback returns 0 for a page it
     // refuses, which fails the whole map with Faulted and rolls back.
     typedef uint64_t (*EncodePage)(void *ctx, uint64_t off);
     Status mapEncoded(uint64_t va, uint64_t off, uint64_t bytes, EncodePage encodePage, void *ctx);
+    Status mapEncodedBatched(uint64_t va, uint64_t off, uint64_t bytes, EncodePage encodePage, void *ctx);
     // Writes 0 to every mapped leaf in the range and flushes each line. Never-mapped leaves are skipped: the
     // result is "nothing in [va, va+bytes) is mapped", as the pinned vmUnmap(). Ok / BadArgument.
     Status unmap(uint64_t va, uint64_t bytes);
+    Status unmapBatched(uint64_t va, uint64_t bytes);
+    struct BatchOp {
+        enum class Kind : uint8_t { MapSys = 1, MapEncoded = 2, Unmap = 3 };
+        Kind kind = Kind::MapSys;
+        uint64_t va = 0, off = 0, bytes = 0;
+        const phx_os_mem *mem = nullptr;
+        PteFlags flags = kSysPage;
+        EncodePage encodePage = nullptr;
+        void *ctx = nullptr;
+    };
+    Status applyBatch(const BatchOp *ops, uint32_t count, uint32_t *appliedOut = nullptr);
+    Status applyBatchAndFlush(const BatchOp *ops, uint32_t count, uint32_t *appliedOut = nullptr);
     // Fail-closed S4 path: clears every LEAF whose physical page lies in [physLo, physHi), wherever it is mapped.
     // Only tables recorded as leaves are scanned, so a PDE (child | 7) is never mistaken for a mapping. Returns
     // how many leaves were cleared.
@@ -182,6 +196,7 @@ struct Space {
     void   releaseChunks();
 
 private:
+    Status applyBatchInternal(const BatchOp *ops, uint32_t count, uint32_t *appliedOut, bool *mutated);
     uint64_t *tableKva(uint32_t index) const;
     uint64_t  tablePhys(uint32_t index) const;
     // Walks to the leaf PTE, taking intermediate tables out of the reserved budget when `alloc`. NULL when the
@@ -252,6 +267,7 @@ static constexpr uint32_t kCtxEndLoValue  = 0xffffffffu, kCtxEndHiValue = 0xf;
 // engine did not ack within kTlbPollUs (the live code gave up silently after the same budget; here the caller
 // learns of it). May be called under gpuLock: it only spins (phx_os_delay_us <= the under-lock cap).
 Status tlbFlush(phx_os_ctx *os, uint32_t vmid);
+Status tlbFlushBatch(phx_os_ctx *os, const uint32_t *vmids, uint32_t count, uint32_t *flushedCountOut = nullptr);
 // Points hardware VMID `vmid` (8..15) at the page directory at `rootPhys` and flushes it: the register writes
 // are vmBind's, verbatim (base lo|3, base hi, CNTL, start 0, end 0xf_ffffffff). Ok / BadArgument / Timeout.
 // May be called under gpuLock: it only spins.

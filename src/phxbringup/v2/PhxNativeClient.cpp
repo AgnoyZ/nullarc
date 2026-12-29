@@ -79,6 +79,7 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
         prepareLock_ = nullptr;
         return false;
     }
+    table_.setCompositor(ctxRole_ == PHX_CTX_ROLE_COMPOSITOR);
     pid_ = pid;
     // Every BO backing this connection creates or destroys is accounted into the device telemetry for `pid`.
     memObs_.owner = owner_;

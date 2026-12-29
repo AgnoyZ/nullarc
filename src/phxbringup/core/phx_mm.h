@@ -104,6 +104,10 @@ struct Bo {
     uint32_t    shareSurfaceID = 0;  // Shared: the plane this Bo was created for (selector-23 checks)
     uint32_t    sharePlane = 0;
     uint32_t    pins    = 0;         // bulk-copy pins (pinSys/unpin); free() answers Busy while non-zero
+    uint64_t    lastUseTick = 0;
+    uint64_t    lastFenceSeq = 0;
+    uint32_t    mapInFlight = 0;
+    bool        reclaimable = false;
     bool live() const { return backing != Backing::None; }
 };
 
@@ -121,6 +125,7 @@ struct BoPin {
 
 struct Map {
     bool     used = false;
+    bool     pending = false;
     BoHandle bo{};
     uint64_t va = 0, size = 0, off = 0;
     uint32_t flags = 0;
@@ -197,7 +202,7 @@ public:
     // Zombies released per pass outside the lock. The live kext moved 32 Zombie structs (Bo + seq) on its stack;
     // a Bo here carries more (the Uma mirror, the handle), so the batch is 8 Bo (<= 1024 bytes: G4's frame cap)
     // and reapLocked loops until the list stops yielding: same bounded stack, same "no sleep under the lock".
-    static constexpr uint32_t kZombieBatch = 8;
+    static constexpr uint32_t kZombieBatch = 4;
 
     BoTable();
     // `budget` is the shared all-client wired counter (#17); may be NULL (no cap, no accounting).
@@ -210,6 +215,10 @@ public:
     bool   ready() const { return lock_ != nullptr; }
     // Per-client memory accounting (the shell's telemetry). Set before the first create; must outlive the table.
     void   setMemoryObserver(MemoryObserver *o) { memObserver_ = o; }
+    void   setCompositor(bool c) { isCompositor_ = c; }
+    bool   isCompositor() const { return isCompositor_; }
+    Status setReclaimable(uint32_t userspaceHandle, bool reclaimable, uint64_t fenceSeq = 0);
+    uint64_t reclaimIdle(uint64_t targetBytes, uint32_t *reclaimedCountOut = nullptr);
 
     Status create     (const BoCreateIn &in, BoHandle *out, uint64_t *outSize, uint32_t *outDomain, uint32_t *outBits);
     Status importHost (uint64_t userVa, uint64_t bytes, void *task, BoHandle *out);
@@ -278,6 +287,8 @@ public:
     // Counters the live kext exposes as debug.phx_bo_deferred / phx_bo_close_busy.
     int32_t deferredCount = 0;   // cumulative: every Bo ever put on the zombie list (a gauge is stats().zombies)
     int32_t closeBusyCount = 0;
+    uint64_t reclaimedBytesCount = 0;
+    uint32_t reclaimedBosCount = 0;
 
 private:
     void   releaseBacking  (Bo &b);              // NO lock held: frees memory / returns UMA slot (may block)
@@ -291,6 +302,8 @@ private:
     bool   gpuBusy         (uint64_t seq) const { return gpu_ && gpu_->gpuBusy(seq); }
     bool   deferZombie     (const Bo &freed, uint64_t seq);      // lock_ held; may drop it to wait
     void   reapLocked      (bool all);            // lock_ held; drops it around the releases
+    uint64_t reclaimIdleLocked(uint64_t targetBytes, uint32_t *reclaimedCountOut);
+    bool hasExecMapLocked(uint32_t slot, uint32_t gen) const;
     uint32_t takeFreeSlotLocked();
     void   putFreeSlotLocked(uint32_t slot);
     // Item 265 P1: rate-limited refusal telemetry (caller holds NO lock): names the pool that said no, the
@@ -344,6 +357,8 @@ private:
     uint32_t sharedBos_ = 0;
     uint64_t lastSeq_ = 0;
     volatile uint32_t refusalLogs_ = 0;   // Item 265 P1: rate limit for logRefusal
+    uint64_t useTick_ = 0;
+    bool isCompositor_ = false;
 };
 
 } // namespace phx::mm
