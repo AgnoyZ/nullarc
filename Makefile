@@ -134,6 +134,9 @@ test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_r
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
 
+$(TEST_BIN_DIR)/test_phx_m2_boot_policy: tests/test_phx_m2_boot_policy.cpp src/phxaccel/accel/phx_m2_boot_policy.cpp src/phxaccel/accel/phx_zc_policy.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $^ -o $@
+
 $(TEST_BIN_DIR)/test_phx_zc_async_tsan: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -Isrc $< -o $@
 
@@ -2363,6 +2366,7 @@ CORE_UNIT_TESTS += test_k3_fault_isolation
 CORE_UNIT_TESTS += test_k2_priority_sched
 CORE_UNIT_TESTS += test_k1_mm_gpuvm
 CORE_UNIT_TESTS += test_phx_pm_policy
+CORE_UNIT_TESTS += test_phx_selfstart_policy
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn tsan_log_ring tsan_k3_fault_isolation tsan_k2_priority_sched tsan_k1_mm_gpuvm
 
@@ -2433,6 +2437,9 @@ $(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR
 
 $(CORE_BIN_DIR)/test_phx_pm_policy: tests/core/test_phx_pm_policy.cpp src/phxbringup/core/pm/phx_pm_policy.cpp | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -Isrc/phxbringup/core/pm $^ -o $@
+
+$(CORE_BIN_DIR)/test_phx_selfstart_policy: tests/core/test_phx_selfstart_policy.cpp src/phxbringup/core/boot/phx_selfstart_policy.cpp | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $^ -o $@
 
 $(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) $(CORE_COMMON_O_TSAN) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(filter-out $(CORE_COMMON_O),$(CORE_SIM)) $(CORE_COMMON_O_TSAN) -lpthread -o $@

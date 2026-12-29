@@ -65,6 +65,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <libkern/OSAtomic.h>
 extern int gPhxZeroCopy;
 extern int gPhxZcAsync;   // phxfb.cpp: debug.phxfb_zc_async, default 0
+extern void phxfb_refresh_bringup_policy();
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
 int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
@@ -1826,6 +1827,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vsync, CTLFLAG_RW | CTLFLAG_LOCKED, &gI
 NVACCEL_CNT(nvaccel_iop_vsync_waits,  gCntIopVsyncWaits,  "completion checks answered 'not yet' (the frame waits for its tick)");
 NVACCEL_CNT(nvaccel_iop_vsync_late,   gCntIopVsyncLate,   "frames completed past two refreshes without a tick");
 static int    gIopFlip = 0;
+extern "C" void phxAccelApplyIopBridge(uint32_t mask);
 static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
 // Layer 3: closing a gate drains the asynchronous worker before the gate value changes, so no
 // flip can be programmed after the disable returns. Enabling is a plain store.
@@ -1840,6 +1842,7 @@ static int nvacceliopflip_sysctl SYSCTL_HANDLER_ARGS
     // Close the gate first (no worker can pass the four-gate check any more), then wait for any
     // flip that already passed it. A worker that had not programmed yet re-reads the gate and drops.
     __atomic_store_n(&gIopFlip, next, __ATOMIC_RELEASE);
+    phxfb_refresh_bringup_policy();
     if (!next) (void)phxAccelIopAsyncDrainAll();
     return 0;
 }
@@ -1956,6 +1959,7 @@ static int nvacceliopasync_sysctl SYSCTL_HANDLER_ARGS
     if (policyError) return policyError;
     const int next = v ? 1 : 0;
     __atomic_store_n(&gIopAsync, next, __ATOMIC_RELEASE);
+    phxfb_refresh_bringup_policy();
     if (!next) (void)phxAccelIopAsyncDrainAll();
     return 0;
 }

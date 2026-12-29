@@ -42,6 +42,9 @@
 #include "phx_hidpi_scanout.h"
 #include "phx_hidpi_present.h"
 #include "phx_zc_policy.h"
+#include "phx_m2_boot_policy.h"
+
+static volatile int gPhxM2BootMode = 0;
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -207,8 +210,12 @@ static bool phxHiDpiHandoff(const phx::dcnzc::VerifiedBacking *backing, const ui
                             uint32_t pageCount, uint32_t rasterW, uint32_t rasterH, bool planVerified);
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS;
+void phxfb_refresh_bringup_policy();
 static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_zc_policy_snapshot_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_m2_boot_mode_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_m2_boot_mode, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_m2_boot_mode_sysctl, "I", "effective PhxAMDFB M2 boot policy mode");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_policy, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             phxfb_zc_policy_snapshot_sysctl, "S,PhxAccelZcSnapshot", "zero-copy policy rescue, fault, effective and transition snapshot");
 // The coherent HOME snapshot (opaque, authoritative) plus scalar mirrors.  The scalar reads are
@@ -427,6 +434,7 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
                                               &sysctl__debug_phxfb_zc_last_status, &sysctl__debug_phxfb_zc_last_fmt,
                                               &sysctl__debug_phxfb_hwcursor, &sysctl__debug_phxfb_hwcur_images,
                                               &sysctl__debug_phxfb_zc_home_snapshot,
+                                              &sysctl__debug_phxfb_m2_boot_mode,
                                               &sysctl__debug_phxfb_zc_home_request,
                                               &sysctl__debug_phxfb_zc_home_state,
                                               &sysctl__debug_phxfb_zc_home_source,
@@ -4791,13 +4799,23 @@ bool PhxAMDFB::start(IOService *provider)
 {
     char arg[8];
     char policyArgs[96] = {};
-    if (PE_parse_boot_argn("phxoff", arg, sizeof arg)) strlcat(policyArgs, "-phxoff ", sizeof policyArgs);
-    if (PE_parse_boot_argn("phxzc_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_off ", sizeof policyArgs);
-    if (PE_parse_boot_argn("phxzc_async_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_async_off ", sizeof policyArgs);
-    if (PE_parse_boot_argn("phxcursor_off", arg, sizeof arg)) strlcat(policyArgs, "-phxcursor_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxoff", arg, sizeof arg)) strlcat(policyArgs, "-phxoff ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxzc_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxzc_async_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_async_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxhwcursor_off", arg, sizeof arg) ||
+        PE_parse_boot_argn("-phxcursor_off", arg, sizeof arg)) strlcat(policyArgs, "-phxcursor_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) strlcat(policyArgs, "-phxfboff ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxfb_m1", arg, sizeof arg)) strlcat(policyArgs, "-phxfb_m1 ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxfb_nvram_arm", arg, sizeof arg)) strlcat(policyArgs, "-phxfb_nvram_arm ", sizeof policyArgs);
     phxAccelZcPolicyInit(policyArgs);
-    if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) { PFBLOG("-phxfboff: leaving the firmware framebuffer"); return false; }
-    if (!takeBootArming()) { PFBLOG("NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot"); return false; }
+    const phx::fb::M2BootPolicy bootPolicy = phx::fb::resolveM2BootPolicy(policyArgs);
+    if (!bootPolicy.startFramebuffer) { PFBLOG("rescue policy selected M1 firmware framebuffer"); return false; }
+    setProperty("phxfb-boot-mode", static_cast<unsigned long long>(bootPolicy.mode), 32);
+    __atomic_store_n(&gPhxM2BootMode, static_cast<int>(bootPolicy.mode), __ATOMIC_RELEASE);
+    if (bootPolicy.consumeNvramArming && !takeBootArming()) {
+        PFBLOG("legacy NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot");
+        return false;
+    }
     fPCI = OSDynamicCast(IOPCIDevice, provider);
     if (!fPCI) return false;
     // Phase 2 hardware generalization: resolve table-driven machine quirks from PCI subsystem IDs
@@ -5051,6 +5069,7 @@ bool PhxAMDFB::start(IOService *provider)
     captureTenBitDcnLocked();
     IOLockUnlock(fZcLock);
     __atomic_store_n(&gPhxFbInstance, this, __ATOMIC_RELEASE);
+    phxfb_refresh_bringup_policy();
     __atomic_store_n(&fStarted, true, __ATOMIC_RELEASE);
     publishTenBitState();
     publishDrrState();
@@ -5370,4 +5389,60 @@ static int phxfb_zc_policy_snapshot_sysctl SYSCTL_HANDLER_ARGS
     PhxAccelZcSnapshot snapshot{};
     phxAccelZcGetSnapshot(&snapshot);
     return SYSCTL_OUT(req, &snapshot, sizeof(snapshot));
+}
+
+static bool phxfb_copy_u32(IOService *service, const char *name, uint32_t *value) {
+    if (!service || !name || !value) return false;
+    OSObject *object = service->copyProperty(name);
+    OSNumber *number = OSDynamicCast(OSNumber, object);
+    const bool valid = number != nullptr;
+    if (valid) *value = number->unsigned32BitValue();
+    OSSafeReleaseNULL(object);
+    return valid;
+}
+
+void phxfb_refresh_bringup_policy() {
+    OSDictionary *matching = IOService::serviceMatching("PhxBringup");
+    if (!matching) return;
+    IOService *service = IOService::copyMatchingService(matching);
+    matching->release();
+    if (!service) return;
+    uint32_t boot = 0, surface = 0, ringFaults = 0, sdmaFaults = 0;
+    const bool complete = phxfb_copy_u32(service, "phx-boot-state", &boot) &&
+                          phxfb_copy_u32(service, "phx-surfshare-ready", &surface) &&
+                          phxfb_copy_u32(service, "phx-ring-faults", &ringFaults) &&
+                          phxfb_copy_u32(service, "phx-sdma-faults", &sdmaFaults);
+    service->release();
+    if (!complete) return;
+    static uint32_t lastBoot = UINT32_MAX, lastSurface = UINT32_MAX, lastRing = UINT32_MAX, lastSdma = UINT32_MAX;
+    if (boot == lastBoot && surface == lastSurface && ringFaults == lastRing && sdmaFaults == lastSdma) return;
+    lastBoot = boot; lastSurface = surface; lastRing = ringFaults; lastSdma = sdmaFaults;
+    PhxAccelZcInputs inputs{};
+    inputs.surface_share_ready = surface;
+    inputs.m2_active = boot == 2u;
+    inputs.ring_fault_count = ringFaults;
+    inputs.sdma_fault_count = sdmaFaults;
+    inputs.display_ready = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE) != nullptr;
+    inputs.cursor_ready = inputs.display_ready;
+    inputs.async_ready = phxAccelIopAsyncReady() ? 1u : 0u;
+    const uint32_t mask = phxAccelZcUpdateInputs(&inputs);
+    PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    if (!fb) return;
+    if ((mask & PHX_ZC_LAYER2) == 0u && __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE))
+        (void)fb->zcDisableRequest();
+    if ((mask & PHX_ZC_LAYER2) != 0u && !__atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE))
+        fb->zcEnableZeroCopy();
+    if ((mask & PHX_ZC_LAYER3) == 0u) __atomic_store_n(&gPhxZcAsync, 0, __ATOMIC_RELEASE);
+    if ((mask & PHX_ZC_CURSOR) == 0u && __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE))
+        fb->hwCursorGateSet(false);
+    else if ((mask & PHX_ZC_CURSOR) != 0u && !__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gPhxHwCursor, 1, __ATOMIC_RELEASE);
+        fb->hwCursorGateSet(true);
+    }
+}
+
+static int phxfb_m2_boot_mode_sysctl SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&gPhxM2BootMode, __ATOMIC_ACQUIRE);
+    return sysctl_handle_int(oidp, &value, 0, req);
 }

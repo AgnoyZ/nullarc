@@ -159,8 +159,14 @@ bool PhxBringup::start(IOService *provider) {
     // step that failed even when the failure happens before registerService() and no service node exists.
     IOLog("PhxBringup: v2 start entry (build %u)\n", kKextBuild);
     int dummy = 0;
-    if (PE_parse_boot_argn("-phxbringupoff", &dummy, sizeof(dummy))) {
-        IOLog("PhxBringup: v2 start skipped (-phxbringupoff)\n");
+    char policyArgs[128] = {};
+    if (PE_parse_boot_argn("-phxoff", &dummy, sizeof(dummy))) strlcat(policyArgs, "-phxoff ", sizeof(policyArgs));
+    if (PE_parse_boot_argn("-phxbringupoff", &dummy, sizeof(dummy))) strlcat(policyArgs, "-phxbringupoff ", sizeof(policyArgs));
+    if (PE_parse_boot_argn("-phxselfstart_off", &dummy, sizeof(dummy))) strlcat(policyArgs, "-phxselfstart_off ", sizeof(policyArgs));
+    if (PE_parse_boot_argn("-phxzc_off", &dummy, sizeof(dummy))) strlcat(policyArgs, "-phxzc_off ", sizeof(policyArgs));
+    selfStartPolicy_ = phx::boot::SelfStartPolicy::fromBootArgs(policyArgs);
+    if (PE_parse_boot_argn("-phxoff", &dummy, sizeof(dummy)) || PE_parse_boot_argn("-phxbringupoff", &dummy, sizeof(dummy))) {
+        IOLog("PhxBringup: v2 start skipped by global/rescue boot argument\n");
         return false;
     }
     if (!IOService::start(provider)) {
@@ -386,11 +392,11 @@ bool PhxBringup::start(IOService *provider) {
                               PE_parse_boot_argn("-phxbringupoff", &pmArg, sizeof(pmArg));
     parsedPmArgs.pmOff = PE_parse_boot_argn("-phxpm_off", &pmArg, sizeof(pmArg));
     parsedPmArgs.cgOff = PE_parse_boot_argn("-phxpm_cg_off", &pmArg, sizeof(pmArg));
-    if (PE_parse_boot_argn("phxpm_mode", &pmArg, sizeof(pmArg))) {
+    if (PE_parse_boot_argn("-phxpm_mode", &pmArg, sizeof(pmArg)) || PE_parse_boot_argn("phxpm_mode", &pmArg, sizeof(pmArg))) {
         parsedPmArgs.modePresent = true;
         if (pmArg < 0 || pmArg > 2) parsedPmArgs.invalid = true; else parsedPmArgs.mode = pmArg;
     }
-    if (PE_parse_boot_argn("phxpm_gfx_min", &pmArg, sizeof(pmArg))) {
+    if (PE_parse_boot_argn("-phxpm_gfx_min", &pmArg, sizeof(pmArg)) || PE_parse_boot_argn("phxpm_gfx_min", &pmArg, sizeof(pmArg))) {
         parsedPmArgs.gfxMinPresent = true;
         if (pmArg < 0 || pmArg > 4000) parsedPmArgs.invalid = true; else parsedPmArgs.gfxMin = pmArg;
     }
@@ -1559,6 +1565,10 @@ IOReturn PhxBringup::bootFwStage(uint32_t op, uint32_t arg0, uint32_t arg1, cons
         fill();
         return kIOReturnUnsupported;
     }
+    const uint32_t bootState = __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE);
+    if (bootState == 2u) { fill(); return kIOReturnSuccess; }
+    if (bootState == 1u) { fill(); return kIOReturnBusy; }
+    if (bootState == 3u) { fill(); return kIOReturnExclusiveAccess; }
     if (!OSCompareAndSwap(0u, 1u, &fwStageBusy_)) {
         fill();
         return kIOReturnBusy;
@@ -1609,12 +1619,23 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
     if (op == PHXN_BOOT_OP_STATUS) { fill(); return kIOReturnSuccess; }
     if (op == PHXN_BOOT_OP_CLAIM) return claimAccel();
     if (op != PHXN_BOOT_OP_BOOTSTRAP) return kIOReturnBadArgument;
+    const uint32_t completedState = __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE);
+    if (completedState == 2u) { fill(); return kIOReturnSuccess; }
+    if (completedState == 1u) { fill(); return kIOReturnBusy; }
+    if (completedState == 3u) { fill(); return kIOReturnExclusiveAccess; }
 
     // A geometry that is not the proven layout is refused BEFORE the run is counted: nothing was written and a
     // corrected boot can still try once.
     if (!geomOk) return kIOReturnUnsupported;
     if (flags & ~static_cast<uint32_t>(PHXN_BOOT_F_KNOWN)) return kIOReturnBadArgument;
     if (!powerAwake()) return kIOReturnNotReady;
+    phx::boot::SelfStartInputs startInputs{};
+    startInputs.barsMapped = mmio_ != nullptr && fbAper_ != nullptr;
+    startInputs.geometryValid = geomOk;
+    startInputs.powerAwake = powerAwake();
+    startInputs.firmwareReady = fwStage_.phase() == phx::ip::FwStagePhase::Done;
+    if (!startInputs.firmwareReady) return kIOReturnNotReady;
+    if (!selfStartPolicy_.begin(startInputs)) return kIOReturnBusy;
     // One-shot, and the latch is taken here rather than in core so two clients cannot race into the sequence.
     if (!OSCompareAndSwap(0, 1, &bootState_)) {
         return __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) == 1 ? kIOReturnBusy : kIOReturnExclusiveAccess;
@@ -1665,7 +1686,15 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
     if (adopted[0] || adopted[1]) publishStartup();
     publishGfxoffProps();
 
+    selfStartPolicy_.complete(result == kIOReturnSuccess);
     __atomic_store_n(&bootState_, result == kIOReturnSuccess ? 2u : 3u, __ATOMIC_RELEASE);
+    int rescueArg = 0;
+    const bool rescueZcOff = PE_parse_boot_argn("-phxzc_off", &rescueArg, sizeof(rescueArg));
+    if (result == kIOReturnSuccess && !rescueZcOff && selfStartPolicy_.surfaceShareMayEnable(
+            __atomic_load_n(&surfShareManualOff_, __ATOMIC_ACQUIRE) != 0u)) {
+        __atomic_store_n(&surfShareGate_, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&surfShareWasEnabled_, 1u, __ATOMIC_RELEASE);
+    }
     if (result == kIOReturnSuccess && vcnAutoAllowed_ && PHX_VCN_FW_EMBEDDED) {
         const phx::vcn::BootAction action =
             phx::vcn::PhxVcnAutoBootPolicy{}.begin(true, vcnAutoArgs_, &vcnAutoState_);
@@ -1688,6 +1717,23 @@ void PhxBringup::publishBootState() {
     phx_os_mutex_lock(stateLock_);
     setProperty("phx-boot-state", static_cast<unsigned long long>(__atomic_load_n(&bootState_, __ATOMIC_ACQUIRE)), 32);
     phx_os_mutex_unlock(stateLock_);
+    publishZcBridgeProps();
+}
+
+void PhxBringup::publishZcBridgeProps() {
+    if (__atomic_load_n(&surfShareWasEnabled_, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&surfShareGate_, __ATOMIC_ACQUIRE) == 0)
+        __atomic_store_n(&surfShareManualOff_, 1u, __ATOMIC_RELEASE);
+    const uint32_t resets = static_cast<uint32_t>(__atomic_load_n(&sched_.softResets, __ATOMIC_ACQUIRE));
+    const phx::ip::Sdma6Stats sdmaStats = phx::ip::sdma6Stats();
+    __atomic_store_n(&sdmaFaults_, sdmaStats.faults, __ATOMIC_RELEASE);
+    const uint32_t boot = __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE);
+    const bool ready = boot == 2u && __atomic_load_n(&surfShareGate_, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t surf = ready ? 1u : 0u;
+    const uint32_t sdma = __atomic_load_n(&sdmaFaults_, __ATOMIC_ACQUIRE);
+    if (surf != zcSurfShareProp_) { setProperty("phx-surfshare-ready", static_cast<unsigned long long>(surf), 32); zcSurfShareProp_ = surf; }
+    if (resets != zcRingFaultProp_) { setProperty("phx-ring-faults", static_cast<unsigned long long>(resets), 32); zcRingFaultProp_ = resets; }
+    if (sdma != zcSdmaFaultProp_) { setProperty("phx-sdma-faults", static_cast<unsigned long long>(sdma), 32); zcSdmaFaultProp_ = sdma; }
 }
 
 
@@ -1826,6 +1872,7 @@ static volatile int32_t gPmVddEdcSys = 0;
 static volatile int32_t gPmSocEdcSys = 0;
 
 void PhxBringup::refreshSysctls() {
+    publishZcBridgeProps();
     publishAliasProps();   // an on-demand alias re-check inside queryHiPool/alloc updated the members
     const phx::mm::UmaCounters &uc = uma_.counters();
     phx::uma::HighUmaAllocator::Stats us = uma_.stats();
@@ -2185,6 +2232,7 @@ void PhxBringup::registerSysctlsOnce() {
             gate.desc = "PhxBringup v2 selector-23 share/async fence (0 off, default)";
             gate.flags = 0;
             const int gr = phx_os_sysctl_register(os_, &gate, 1);
+            publishZcBridgeProps();
             if (gr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: phx_surfshare register failed (%d)", gr);
             // Power-notification DELIVERY record, as separate read-only rows so the pinned 71-row live table
             // is untouched. The userspace observer proves what the PLATFORM sent; these counters prove what
