@@ -1135,7 +1135,8 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
-    if (_strictMem) { free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; }
+    if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
+    if (_strictMem) { _strictMem = NULL; _strictMemLen = 0u; }
     if (_nativeBuf) { nvmtl_vk_native_buf_owner_released(_nativeBuf); _nativeBuf = NULL; }
     nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
@@ -1493,6 +1494,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
+    if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
     if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
     nvmtl_tex_objs_gone++;
     if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
@@ -1508,7 +1510,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && (_hostOn || _hostCopy)) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = _hostCopy = NO; }
     if (_g2NativeBuf) { nvmtl_vk_native_buf_owner_released(_g2NativeBuf); _g2NativeBuf = NULL; _g2NativeSize = 0; _g2NativePitch = 0; _g2NativeSliceStride = 0; }
     if (_g2StencilNativeBuf) { nvmtl_vk_native_buf_owner_released(_g2StencilNativeBuf); _g2StencilNativeBuf = NULL; _g2StencilNativeSize = 0; }
-    if (_strictMem) { free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u; }
+    if (_strictMem) { _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u; }
     if (_retiredBackings) {   // in-place upgrades: the replaced images/buffers/views die with their owning texture
         for (NVMTLRetiredBacking *old in _retiredBackings) {
             if (old->_img.img) nvmtl_vk_image_destroy(&old->_img);
@@ -6485,6 +6487,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 @end
 
 @implementation NVMTLFence
+- (void)dealloc { if (_strictSync) { nvmtl_native_sync_release(_strictSync); _strictSync = NULL; } }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
@@ -6659,6 +6662,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
                                             | ((MTLResourceOptions)[self hazardTrackingMode] << MTLResourceHazardTrackingModeShift); }
 - (NSUInteger)allocatedSize { return _size; }
 - (void)dealloc { for (uint32_t k = 0; k < _npk; k++) nvmtl_vk_image_destroy(&_pk[k].img);
+                  if (_strictHeap) { nvmtl_native_heap_release(_strictHeap); _strictHeap = NULL; }
                   free(_pk); _pk = NULL; _npk = 0;
                   nvmtl_vk_heap_destroy(&_hm); free(_fr); _fr = NULL; }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt offset:(NSUInteger)off {
@@ -10366,12 +10370,14 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (void)commit {}
 @end
 @implementation NVMTLEvent
+- (void)dealloc { if (_strictSync) { nvmtl_native_sync_release(_strictSync); _strictSync = NULL; } }
 - (instancetype)init { if ((self = [super init])) _condition = [NSCondition new]; return self; }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
 - (void)setSignaledValue:(uint64_t)v {
+    if (_strictSync) { if (nvmtl_native_sync_host_signal(_strictSync, v) != 0) return; _value = v; return; }
     nvmtl_vk_native_event_host_signal((__bridge void *)self, v);
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
@@ -10384,12 +10390,14 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 }
 @end
 @implementation NVMTLSharedEvent
+- (void)dealloc { if (_strictSync) { nvmtl_native_sync_release(_strictSync); _strictSync = NULL; } }
 - (instancetype)init { if ((self = [super init])) { _condition = [NSCondition new]; _notifications = [NSMutableArray new]; } return self; }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (uint64_t)signaledValue { return nvmtl_event_read(_condition, &_value); }
 - (void)setSignaledValue:(uint64_t)v {
+    if (_strictSync) { if (nvmtl_native_sync_host_signal(_strictSync, v) != 0) return; _value = v; return; }
     nvmtl_vk_native_event_host_signal((__bridge void *)self, v);
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
