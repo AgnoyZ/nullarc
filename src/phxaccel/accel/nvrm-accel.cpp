@@ -1898,7 +1898,6 @@ extern "C" bool phxAccelApplyM2Sequence() {
     d->release();
     gNvIop = 1;
     NVAccel::gAccel->triggerFromSysctl(3);
-    phxAccelSetIopTuning(1, 1);
     return gNvAccelArmed != 0;
 }
 extern "C" void phxAccelApplyIopBridge(uint32_t mask)

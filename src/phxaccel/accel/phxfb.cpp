@@ -57,6 +57,7 @@ extern "C" bool phxAccelApplyM2Sequence();
 extern "C" bool phxAgdcAutoArm();
 extern "C" bool phxHoldIsActive();
 extern "C" bool phxHoldAutoRelease();
+extern "C" void phxAccelSetIopTuning(int sse, int vsync);
 extern "C" void phxM2NoteManualOverride() { gPhxM2ManualOverride = true; }
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
@@ -5470,6 +5471,12 @@ void phxfb_refresh_bringup_policy() {
         // The helper uses the same state setters as the existing sysctls and
         // preserves the Z1/Z4 bridge, which is refreshed after this block.
         gPhxM2ArmSucceeded = phxAccelApplyM2Sequence() && phxAgdcAutoArm();
+        if (gPhxM2ArmSucceeded) {
+            // The audited order puts AGDC creation ahead of the final SSE and
+            // VBL completion gates. This keeps the display machine visible
+            // before copied-frame completion is enabled.
+            phxAccelSetIopTuning(1, 1);
+        }
         gPhxM2ArmCompleted = true;
         if (currentFb) currentFb->setProperty("phx-m2-auto-arm", gPhxM2ArmSucceeded ? "armed" : "failed");
     } else if (armAction == phx::m2::Action::ReleaseHold) {
