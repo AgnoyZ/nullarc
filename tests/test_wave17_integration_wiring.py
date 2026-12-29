@@ -121,7 +121,7 @@ class Wave17IntegrationWiringTests(unittest.TestCase):
         # pass full_plane = 0 (fail-closed for the sticky desync latch).
         self.assertIn("nvmtl_vk_native_buf_mark_cpu_upload_ex(root->_g2NativeBuf, full_plane);", objs)
         self.assertNotIn("nvmtl_vk_native_buf_mark_cpu_upload(root->_g2NativeBuf);", objs)
-        vk = read(SRC / "nvmtl_vk.c")
+        vk = read(SRC / "nvmtl_vk.c") + read(SRC / "nvmtl_native_vk_runtime.c")
         self.assertIn("void nvmtl_vk_native_buf_mark_cpu_upload(void *p)", vk)
         self.assertIn("nvmtl_coh_mark_both_clean(&nb->coh);", vk)
         self.assertIn("if (full_plane && nvmtl_coh_mark_full_cpu_upload(&nb->coh)) {", vk)

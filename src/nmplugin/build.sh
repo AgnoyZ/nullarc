@@ -1,33 +1,54 @@
 #!/bin/sh
-# Builds the Metal plugin natively on the Mac (NVMTLDevice.m #includes every other source here).
-# Usage: ./build.sh [Vulkan-Headers include dir]  ->  ./NVMTLDriver.new, installed by tools/phxctl/plugdeploy.sh
+# Builds the zero-dependency Native Metal production plugin (NVMTLDriver).
+# Usage: ./build.sh -> ./NVMTLDriver.new
+#
+# Production builds compile with NVMTL_NATIVE_STANDALONE=1 and force-include
+# tools/item328_native_standalone/strict_config.h so all legacy translator,
+# Vulkan/RADV/Turnip/NVK loader, external bitcode-tool subprocess, and
+# GPUCompiler/LLVM paths (all 21 legacy anchors + posix_spawn imports) are
+# physically excluded from both intermediate objects and the final NVMTLDriver bundle.
+#
+# For historical offline comparison regressions only, use ./build_legacy.sh
+# (non-production, emits NVMTLDriver.legacy).
 #
 # The selector-23 client (src/uapi) is C++ and cannot be #included into the C/ObjC umbrella, so it is compiled to
 # objects here and linked beside it. nvmtl_surf_share.c is the C glue the plugin's IOSurface paths call.
 set -eu
 cd "$(dirname "$0")"
-VK=${1:-$HOME/gpu/Vulkan-Headers/include}
+ROOT=$(CDPATH= cd -- "../.." && pwd)
+STRICT_CFG="$ROOT/tools/item328_native_standalone/strict_config.h"
 OUT=${OUT:-build}
 OUTBIN=${DRIVER_OUT:-NVMTLDriver.new}
-mkdir -p "$OUT"
+if [ ! -r "$STRICT_CFG" ]; then
+  echo "build.sh: missing strict config $STRICT_CFG" >&2
+  exit 2
+fi
+mkdir -p "$OUT" "$OUT/umbrella"
 
-xcrun clang -arch x86_64 -O1 -I.. -c nvmtl_surf_share.c -o "$OUT/nvmtl_surf_share.o"
+STRICT_FLAGS="-DNVMTL_NATIVE_STANDALONE=1 -include $STRICT_CFG"
+
+# shellcheck disable=SC2086
+xcrun clang -arch x86_64 -O1 -I.. $STRICT_FLAGS -c nvmtl_surf_share.c -o "$OUT/nvmtl_surf_share.o"
 xcrun clang++ -arch x86_64 -std=c++17 -O1 -fno-rtti -fno-exceptions -c ../uapi/phx_surf_share_client.cpp -o "$OUT/phx_surf_share_client.o"
 xcrun clang++ -arch x86_64 -std=c++17 -O1 -fno-rtti -fno-exceptions -c ../uapi/phx_surf_share_c.cpp -o "$OUT/phx_surf_share_c.o"
 
-xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I../common -c ../common/phx_ctx_recovery.c -o "$OUT/phx_ctx_recovery.o"
+# shellcheck disable=SC2086
+xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I../common $STRICT_FLAGS -c ../common/phx_ctx_recovery.c -o "$OUT/phx_ctx_recovery.o"
 
-# Stage 2D + P2: the native compute runtime translation units. NVMTLDevice.m #includes nvmtl_vk.c and the pure-C
-# headers; these eight .c files are linked beside the bundle because the PhxNativeABI, GFX11 T#/S# builders, and
-# async runtime need their own translation units. None of them opens a device unless the opt-in path runs.
+# Native Metal runtime, PM4, AIR decode/gateway/strict-compile, and G1/G2 translation units.
 for u in nvmtl_ws_hotpath nvmtl_res2_guard nvmtl_native_telemetry nvmtl_present_drawable_pool nvmtl_pm4_compute nvmtl_pm4_gfx11_tex nvmtl_pm4_gfx11_blit nvmtl_pm4_gfx11_render nvmtl_pm4_gfx11_render_ext nvmtl_native_present_iosurface nvmtl_radv_binary nvmtl_native_compute nvmtl_native_compute_p3 nvmtl_native_runtime nvmtl_native_async nvmtl_pm4_phxn_c nvmtl_air_nir_loader nvmtl_air_nir_isa_cache nvmtl_native_isa_cache nvmtl_air_nir_gfx_layout nvmtl_air_nir_fc_encode nvmtl_air_decode nvmtl_air_gateway nvmtl_air_loader_strict nvmtl_air_strict_compile nvmtl_air_compute_capture nvmtl_air_render_capture nvmtl_g2_pipeline_shape nvmtl_g2_backend_ops nvmtl_g2_runtime_adapter nvmtl_g2_shape_fb_map nvmtl_native_iosurface_vmidb nvmtl_native_render_g1_plan nvmtl_native_render_g1_exec nvmtl_native_render_g1_shadow nvmtl_native_render_g1_runtime nvmtl_native_render_shadow_diff nvmtl_native_render_g2 nvmtl_native_render_g2_runtime nvmtl_native_render_multipass nvmtl_native_scratch nvmtl_native_heap nvmtl_native_sync nvmtl_native_device nvmtl_native_cmdsched nvmtl_native_blit nvmtl_native_icb nvmtl_native_query nvmtl_native_core_runtime nvmtl_native_argbuf nvmtl_native_funcconst nvmtl_native_metal_bus nvmtl_native_metal_bus_objc nvmtl_native_phx_transport; do
-  xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I. -I.. \
+  # shellcheck disable=SC2086
+  xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I. -I.. $STRICT_FLAGS \
     -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL \
     -DNVMTL_AIR_NIR_GFX_LAYOUT_EXTERNAL -DNVMTL_AIR_NIR_FC_ENCODE_EXTERNAL -c "$u.c" -o "$OUT/$u.o"
 done
 
-xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation -I"$VK" \
-  -o "$OUTBIN" NVMTLDevice.m \
+# shellcheck disable=SC2086
+xcrun clang -arch x86_64 -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation $STRICT_FLAGS \
+  -c NVMTLDevice.m -o "$OUT/umbrella/NVMTLDevice.o"
+
+xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation \
+  -o "$OUTBIN" "$OUT/umbrella/NVMTLDevice.o" \
   "$OUT/nvmtl_surf_share.o" "$OUT/phx_surf_share_c.o" "$OUT/phx_surf_share_client.o" "$OUT/phx_ctx_recovery.o" "$OUT/nvmtl_ws_hotpath.o" "$OUT/nvmtl_res2_guard.o" \
   "$OUT/nvmtl_native_telemetry.o" "$OUT/nvmtl_present_drawable_pool.o" \
   "$OUT/nvmtl_pm4_compute.o" "$OUT/nvmtl_pm4_gfx11_tex.o" "$OUT/nvmtl_pm4_gfx11_blit.o" "$OUT/nvmtl_pm4_gfx11_render.o" "$OUT/nvmtl_radv_binary.o" "$OUT/nvmtl_native_compute.o" "$OUT/nvmtl_native_compute_p3.o" \
@@ -48,4 +69,4 @@ xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-im
   "$OUT/nvmtl_native_core_runtime.o" \
   "$OUT/nvmtl_native_argbuf.o" "$OUT/nvmtl_native_funcconst.o" "$OUT/nvmtl_native_metal_bus.o" "$OUT/nvmtl_native_metal_bus_objc.o" "$OUT/nvmtl_native_phx_transport.o" \
   -framework CoreFoundation -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lc++
-echo "built $OUTBIN"
+echo "built $OUTBIN (zero-dep native standalone production)"

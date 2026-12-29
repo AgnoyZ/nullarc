@@ -83,7 +83,7 @@ def main() -> int:
     objs_h = _read("src/nmplugin/NVMTLObjects.h")
     device = _read("src/nmplugin/NVMTLDevice.m")
     evsync = _read("src/nmplugin/NVMTLEventSync.m")
-    vk = _read("src/nmplugin/nvmtl_vk.c")
+    vk = _read("src/nmplugin/nvmtl_vk.c") + _read("src/nmplugin/nvmtl_native_vk_runtime.c")
     driver_h = _read("src/nmplugin/nvmtl_native_driver.h")
     optin = _read("src/nmplugin/nvmtl_native_optin.h")
     libload = _read("src/nmplugin/NVMTLLibraryLoad.m")

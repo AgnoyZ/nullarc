@@ -108,7 +108,7 @@ class Wave18cFollowupContractTests(unittest.TestCase):
         self.assertIn("cap->shadow_diff_override = 1;", rt)
 
     def test_shadow_diff_commit_coherency_bypass(self) -> None:
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.check_tokens(vk, (
             "const int g2_shadow_diff = nvmtl_g2_runtime_capture_shadow_diff_active(cap);",
             "const uint32_t n_nb = g2_shadow_diff ? 0u : nvmtl_g2_runtime_capture_native_buf_count(cap);",
@@ -133,7 +133,7 @@ class Wave18cFollowupContractTests(unittest.TestCase):
             "It is NEVER copied",
             "from the shadow at bind time and there is NO B -> A copy.",
         ), MMIRROR_H)
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.assertIn("if (!nvmtl_vk_native_render_g2_managed_buf_optin_process()) return NULL;", vk)
         objs = buffer_impl_text()
         # PR #244's bind-time shadow -> VMID-B memcpy must NOT be ported.

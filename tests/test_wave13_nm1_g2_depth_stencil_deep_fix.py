@@ -87,7 +87,7 @@ class Wave13Nm1G2DepthStencilDeepFixTests(unittest.TestCase):
         self.assertIn("NVMTL_EXT_PA_SC_MODE_CNTL_0_1X", c[idx:idx + 200])
 
     def test_vk_fill_native_comment_corrected(self) -> None:
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.assertIn("switch the DB into its clear-pass mode", vk)
         self.assertNotIn("they act on HiZ/HTILE\n * metadata on GFX11", vk)
 

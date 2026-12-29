@@ -243,7 +243,7 @@ class Wave9AG2AirNirContractTests(unittest.TestCase):
         self.assertIn('fprintf(stderr, "%s\\n", line)', shadow_c)
         self.assertIn("shadow-diff[%s]: skipped reason=%s", shadow_c)
         self.assertIn("nvmtl_g1_shadow_diff_format_live_line(backend, dst", shadow_c)
-        self.assertIn('fprintf(stderr, "%s\\n", line)', read(VK_C))
+        self.assertIn('fprintf(stderr, "%s\\n", line)', read(VK_C) + read(SRC / "nvmtl_native_vk_runtime.c"))
 
     def test_present_contract(self):
         ph = read(PRESENT_H)
