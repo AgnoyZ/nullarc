@@ -26,6 +26,7 @@
 #include "../core/phx_vm.h"
 #include "../core/phx_sched.h"
 #include "../core/phx_ip.h"
+#include "../core/pm/phx_pm_policy.h"
 #include "../core/ip/gfxoff.h"
 #include "../core/ip/sdma6.h"
 #include "../core/ip/mes11_bootstrap.h"
@@ -640,6 +641,7 @@ private:
     // no MMIO, no SMU, so boot/runtime register traffic is byte-identical to v0.4.0. The state/ref/counters are
     // copied here by refreshSysctls so the rows stay plain int32 cells.
     phx::ip::Gfxoff        gfxoff_;
+    phx::pm::SmuPmPolicy    smuPmPolicy_;
     int32_t                gfxoffGate_ = 0;
     volatile int32_t       gfxoffSdmaUnhalt_ = 0;   // opt-in (default 0): safe SDMA0 unhalt without phxdebug=1
     bool                   gfxoffSdmaUnhaltDone_ = false;
