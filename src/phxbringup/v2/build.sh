@@ -41,7 +41,7 @@ done
 
 # Every core unit, then the shell. core is compiled from its own tree so the gate sees the same objects the
 # kext does (backend_iokit.cpp is the only one that includes an OS header).
-CORE_SRCS=$(find "$ROOT/core/mm" "$ROOT/core/vm" "$ROOT/core/sched" "$ROOT/core/ip" "$ROOT/core/vcn" -name '*.cpp' | sort)
+CORE_SRCS=$(find "$ROOT/core/mm" "$ROOT/core/vm" "$ROOT/core/sched" "$ROOT/core/ip" "$ROOT/core/vcn" "$ROOT/core/boot" -name '*.cpp' | sort)
 for src in $CORE_SRCS "$ROOT/core/backend_iokit.cpp" "$HERE/PhxBringupService.cpp" "$HERE/PhxNativeClient.cpp" \
            "$HERE/PhxDebugClient.cpp" "$HERE/PhxAccelBridge.cpp" "$HERE/PhxSurfaceShare.cpp"; do
   obj="$OBJ/$(basename "$src" .cpp).o"

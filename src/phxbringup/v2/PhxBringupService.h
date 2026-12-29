@@ -27,6 +27,7 @@
 #include "../core/phx_sched.h"
 #include "../core/phx_ip.h"
 #include "../core/pm/phx_pm_policy.h"
+#include "../core/boot/phx_selfstart_policy.h"
 #include "../core/ip/gfxoff.h"
 #include "../core/ip/sdma6.h"
 #include "../core/ip/mes11_bootstrap.h"
@@ -246,6 +247,7 @@ public:
     void refreshSysctls();     // objects -> values (and the tuning inputs -> objects), the PM tick calls it
     void publishStartup();     // publishes phx-startup when a bit changed (the startup contract's sequence)
     void publishBootState();   // publishes phx-boot-state (selector 128's latch) for the read-only observers
+    void publishZcBridgeProps();
 
     // The scheduler's Ops: they only forward; no algorithm here.
     void schedKillWaves(uint32_t vmid, bool all);
@@ -500,6 +502,14 @@ private:
     phx::ip::MesBootstrap mesBoot_;
     // 0 never run, 1 running, 2 succeeded, 3 failed (latched: never a second program of a live GPU).
     volatile UInt32 bootState_ = 0;
+    phx::boot::SelfStartPolicy selfStartPolicy_{};
+    volatile UInt32 ringFaults_ = 0;
+    volatile UInt32 sdmaFaults_ = 0;
+    volatile UInt32 surfShareManualOff_ = 0;
+    volatile UInt32 surfShareWasEnabled_ = 0;
+    uint32_t zcSurfShareProp_ = UINT32_MAX;
+    uint32_t zcRingFaultProp_ = UINT32_MAX;
+    uint32_t zcSdmaFaultProp_ = UINT32_MAX;
     bool            bootHwBound_ = false;
 
     // Selector 129's hardware seam: writes into the fixed fw_buf window and drives the PSP/SMU mailboxes through
