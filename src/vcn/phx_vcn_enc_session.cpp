@@ -805,16 +805,9 @@ void convertBgraToNv12(const uint8_t *bgra, uint32_t bgraStride, uint32_t width,
 
 EncodeSession::~EncodeSession() { close(); }
 
-int EncodeSession::submitAndWait(const std::vector<uint32_t> &ib) {
-    if (!transport_ || ib.empty())
+int EncodeSession::waitSeq(uint32_t seq) {
+    if (!transport_)
         return -EINVAL;
-    uint32_t seq = 0;
-    const int rc = transport_->submit(ib.data(), static_cast<uint32_t>(ib.size()), seq);
-    if (rc != 0) {
-        faulted_ = true;
-        return rc;
-    }
-
     const uint64_t startMs = transport_->nowMs();
     uint32_t attempt = 0;
     for (;;) {
@@ -837,6 +830,18 @@ int EncodeSession::submitAndWait(const std::vector<uint32_t> &ib) {
         }
         transport_->pollYield(attempt++);
     }
+}
+
+int EncodeSession::submitAndWait(const std::vector<uint32_t> &ib) {
+    if (!transport_ || ib.empty())
+        return -EINVAL;
+    uint32_t seq = 0;
+    const int rc = transport_->submit(ib.data(), static_cast<uint32_t>(ib.size()), seq);
+    if (rc != 0) {
+        faulted_ = true;
+        return rc;
+    }
+    return waitSeq(seq);
 }
 
 int EncodeSession::submitInitIb(bool includeSessionInit, bool includePreset) {
@@ -898,6 +903,7 @@ int EncodeSession::open(Transport &transport, const EncodeConfig &config) {
         return -EINVAL;
 
     cfg_ = config;
+    cfg_.pipelineDepth = plan_.slotCount;
     if (cfg_.fpsNum == 0 || cfg_.fpsDen == 0) {
         cfg_.fpsNum = 30u;
         cfg_.fpsDen = 1u;
@@ -944,20 +950,26 @@ int EncodeSession::open(Transport &transport, const EncodeConfig &config) {
 
     sessionCtx_ = transport_->allocate(plan_.sessionCtxBytes, 4096u);
     dpb_ = transport_->allocate(plan_.dpbTotalBytes, 4096u);
-    input_ = transport_->allocate(plan_.inputLumaSize + plan_.inputChromaSize, 4096u);
-    bitstream_ = transport_->allocate(plan_.bitstreamBytes, 4096u);
-    feedback_ = transport_->allocate(plan_.feedbackBytes, 4096u);
+    bool buffersValid = bufValid(sessionCtx_) && bufValid(dpb_);
+    for (uint32_t i = 0; buffersValid && i < plan_.slotCount; ++i) {
+        slots_[i].input = transport_->allocate(plan_.inputLumaSize + plan_.inputChromaSize, 4096u);
+        slots_[i].bitstream = transport_->allocate(plan_.bitstreamBytes, 4096u);
+        slots_[i].feedback = transport_->allocate(plan_.feedbackBytes, 4096u);
+        buffersValid = bufValid(slots_[i].input) && bufValid(slots_[i].bitstream) &&
+                       bufValid(slots_[i].feedback);
+        if (buffersValid) {
+            memset(slots_[i].feedback.cpu, 0, slots_[i].feedback.size);
+            transport_->flushCpuWrites(slots_[i].feedback, 0, slots_[i].feedback.size);
+        }
+    }
 
-    if (!bufValid(sessionCtx_) || !bufValid(dpb_) || !bufValid(input_) || !bufValid(bitstream_) ||
-        !bufValid(feedback_)) {
+    if (!buffersValid) {
         close();
         return -ENOMEM;
     }
 
     memset(sessionCtx_.cpu, 0, sessionCtx_.size);
     transport_->flushCpuWrites(sessionCtx_, 0, sessionCtx_.size);
-    memset(feedback_.cpu, 0, feedback_.size);
-    transport_->flushCpuWrites(feedback_, 0, feedback_.size);
 
     const int rc = submitInitIb(true, true);
     if (rc != 0) {
@@ -970,8 +982,13 @@ int EncodeSession::open(Transport &transport, const EncodeConfig &config) {
 }
 
 void EncodeSession::close() {
-    pending_[0] = PendingInput{};
-    pending_[1] = PendingInput{};
+    for (uint32_t i = 0; i < kMaxPipeSlots; ++i) {
+        if (slots_[i].inFlight) {
+            if (transport_ && !faulted_)
+                (void)waitSeq(slots_[i].seq);
+            slots_[i].inFlight = false;
+        }
+    }
     if (transport_) {
         if (open_ && !faulted_ && bufValid(sessionCtx_)) {
             EncIbBuilder ib;
@@ -983,20 +1000,20 @@ void EncodeSession::close() {
             ib.endSq();
             (void)submitAndWait(ib.dwords());
         }
-        if (bufValid(feedback_))
-            transport_->release(feedback_);
-        if (bufValid(bitstream_))
-            transport_->release(bitstream_);
-        if (bufValid(input_))
-            transport_->release(input_);
+        for (uint32_t i = 0; i < kMaxPipeSlots; ++i) {
+            if (bufValid(slots_[i].feedback))
+                transport_->release(slots_[i].feedback);
+            if (bufValid(slots_[i].bitstream))
+                transport_->release(slots_[i].bitstream);
+            if (bufValid(slots_[i].input))
+                transport_->release(slots_[i].input);
+            slots_[i] = {};
+        }
         if (bufValid(dpb_))
             transport_->release(dpb_);
         if (bufValid(sessionCtx_))
             transport_->release(sessionCtx_);
     }
-    feedback_ = {};
-    bitstream_ = {};
-    input_ = {};
     dpb_ = {};
     sessionCtx_ = {};
     transport_ = nullptr;
@@ -1004,9 +1021,9 @@ void EncodeSession::close() {
     faulted_ = false;
 }
 
-void EncodeSession::copyInputFrame(const EncodeFrameInput &in) {
-    uint8_t *dstY = input_.cpu;
-    uint8_t *dstUV = input_.cpu + plan_.inputLumaSize;
+void EncodeSession::copyInputFrame(const EncodeFrameInput &in, const Transport::Buffer &dstInput) {
+    uint8_t *dstY = dstInput.cpu;
+    uint8_t *dstUV = dstInput.cpu + plan_.inputLumaSize;
     if (in.format == EncodePixelFormat::Bgra32) {
         convertBgraToNv12WithMatrix(in.plane0, in.stride0, cfg_.width, cfg_.height,
                                     plan_.alignedWidth, plan_.alignedHeight, cfg_.fullRange,
@@ -1126,10 +1143,17 @@ int EncodeSession::reconfigureRateControl(uint32_t bitrateBps, uint32_t maxBitra
     return rc;
 }
 
-int EncodeSession::encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutput &out) {
-    out = {};
+int EncodeSession::submitFrame(const EncodeFrameInput &in, uint32_t &slotOut) {
     if (!open_ || faulted_ || !in.plane0)
         return -EINVAL;
+    uint32_t slot = 0;
+    for (; slot < plan_.slotCount; ++slot) {
+        if (!slots_[slot].inFlight)
+            break;
+    }
+    if (slot == plan_.slotCount)
+        return -EAGAIN;
+    PipeSlot &s = slots_[slot];
     if (cfg_.bitDepth == 10u) {
         if (in.format != EncodePixelFormat::P010 || !in.plane1)
             return -EINVAL;
@@ -1167,34 +1191,30 @@ int EncodeSession::encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutp
         directSource.chromaBytes = plan_.inputChromaSize;
         directSource.contiguous = (in.plane1 == in.plane0 + plan_.inputLumaSize);
         transport_->armDirectUpload(&directSource);
-        transport_->flushCpuWrites(input_, 0, plan_.inputLumaSize + plan_.inputChromaSize);
+        transport_->flushCpuWrites(s.input, 0, plan_.inputLumaSize + plan_.inputChromaSize);
         transport_->clearDirectUpload();
         directUploadUsed = directSource.consumed;
     }
     if (!directUploadUsed) {
-        copyInputFrame(in);
-        transport_->flushCpuWrites(input_, 0, plan_.inputLumaSize + plan_.inputChromaSize);
+        copyInputFrame(in, s.input);
+        transport_->flushCpuWrites(s.input, 0, plan_.inputLumaSize + plan_.inputChromaSize);
     }
 
     // Clear feedback buffer before submission.
-    memset(feedback_.cpu, 0, kFeedbackPartitionBytes);
-    transport_->flushCpuWrites(feedback_, 0, kFeedbackPartitionBytes);
+    memset(s.feedback.cpu, 0, kFeedbackPartitionBytes);
+    transport_->flushCpuWrites(s.feedback, 0, kFeedbackPartitionBytes);
 
     const bool isIdr = !hasValidRef_ || in.forceKeyFrame ||
                        (cfg_.gopLength > 0 && frameInGop_ >= cfg_.gopLength);
-    if (isIdr) {
-        frameInGop_ = 0;
-        frameNum_ = 0;
-        curRecSlot_ = 0;
-    }
-
-    const uint32_t poc = (cfg_.codec == Codec::H264) ? (frameInGop_ * 2u) : frameInGop_;
+    const uint32_t nextFrameInGop = isIdr ? 0u : frameInGop_;
+    const uint32_t nextFrameNum = isIdr ? 0u : frameNum_;
+    const uint32_t recIdx = isIdr ? 0u : curRecSlot_;
+    const uint32_t poc = (cfg_.codec == Codec::H264) ? (nextFrameInGop * 2u) : nextFrameInGop;
     const uint32_t picType = isIdr ? kPicTypeI : kPicTypeP;
     const uint32_t refIdx = isIdr ? 0xFFFFFFFFu : prevRefSlot_;
-    const uint32_t recIdx = curRecSlot_;
 
-    const uint64_t lumaVa = input_.va;
-    const uint64_t chromaVa = input_.va + plan_.inputLumaSize;
+    const uint64_t lumaVa = s.input.va;
+    const uint64_t chromaVa = s.input.va + plan_.inputLumaSize;
 
     EncIbBuilder ib;
     ib.beginSq();
@@ -1215,7 +1235,7 @@ int EncodeSession::encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutp
         ib.emitH264SliceControl(plan_.alignedWidth, plan_.alignedHeight);
         ib.emitH264SpecMisc(cfg_.h264ProfileIdc, levelIdc, cfg_.cabac);
         ib.emitH264Deblocking();
-        ib.emitH264SliceHeader(isIdr, frameNum_, idrPicId_, poc, cfg_.cabac);
+        ib.emitH264SliceHeader(isIdr, nextFrameNum, idrPicId_, poc, cfg_.cabac);
         ib.emitLayerSelect(0u);
         ib.emitEncParams(picType, plan_.bitstreamBytes, lumaVa, chromaVa, plan_.inputPitch, refIdx,
                          recIdx);
@@ -1232,8 +1252,8 @@ int EncodeSession::encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutp
 
     const bool tenBit = (cfg_.bitDepth == 10u);
     ib.emitCtxV4(dpb_.va, plan_, cfg_.codec == Codec::H264, tenBit);
-    ib.emitBitstream(bitstream_.va, plan_.bitstreamBytes);
-    ib.emitFeedback(feedback_.va);
+    ib.emitBitstream(s.bitstream.va, plan_.bitstreamBytes);
+    ib.emitFeedback(s.feedback.va);
     ib.emitIntraRefreshOff();
     ib.emitQpMapOff();
     ib.emitInputFormat(tenBit);
@@ -1242,82 +1262,65 @@ int EncodeSession::encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutp
     ib.finishTask();
     ib.endSq();
 
-    const int rc = submitAndWait(ib.dwords());
-    if (rc != 0)
+    uint32_t seq = 0;
+    const int rc = transport_->submit(ib.dwords().data(), static_cast<uint32_t>(ib.dwords().size()), seq);
+    if (rc != 0) {
+        faulted_ = true;
         return rc;
-
-    const int fbRc = transport_->readback(feedback_, 0, kFeedbackPartitionBytes);
-    if (fbRc != 0) {
-        faulted_ = true;
-        return fbRc;
     }
-
-    uint32_t fb[kFeedbackPartitionDwords] = {};
-    memcpy(fb, feedback_.cpu, kFeedbackPartitionBytes);
-    const uint32_t bsOffset = fb[kFeedbackBsOffsetIdx];
-    const uint32_t rawSize = fb[kFeedbackBsSizeIdx];
-    const uint32_t padSize = fb[kFeedbackBsPadIdx];
-    const uint32_t bsBytes = (rawSize >= padSize) ? (rawSize - padSize) : 0u;
-    if (bsBytes == 0 || bsOffset > plan_.bitstreamBytes ||
-        bsBytes > plan_.bitstreamBytes - bsOffset) {
-        return -EIO;
-    }
-
-    const int bsRc = transport_->readback(bitstream_, bsOffset, bsBytes);
-    if (bsRc != 0) {
-        faulted_ = true;
-        return bsRc;
-    }
-
-    out.annexB.assign(bitstream_.cpu + bsOffset, bitstream_.cpu + bsOffset + bsBytes);
-    out.isIdr = isIdr;
-    out.frameIndex = framesEncoded_;
-    out.poc = poc;
-    out.feedbackStatus = fb[kFeedbackStatusIdx];
-    out.directUploadUsed = directUploadUsed;
-
-    // Advance reference/DPB ping-pong state.
+    s.inFlight = true;
+    s.seq = seq;
+    s.isIdr = isIdr;
+    s.frameIndex = framesEncoded_;
+    s.poc = poc;
+    s.directUploadUsed = directUploadUsed;
     prevRefSlot_ = recIdx;
     prevPicType_ = picType;
     prevPoc_ = poc;
     hasValidRef_ = true;
     curRecSlot_ = (recIdx + 1u) % plan_.dpbSlots;
     framesEncoded_++;
-    frameInGop_++;
-    frameNum_ = (frameNum_ + 1u) & 0xFFu;
+    frameInGop_ = nextFrameInGop + 1u;
+    frameNum_ = (nextFrameNum + 1u) & 0xFFu;
     if (isIdr)
         idrPicId_ = (idrPicId_ + 1u) & 0xFFFFu;
-
+    slotOut = slot;
     return 0;
 }
 
-uint32_t EncodeSession::pendingFrames() const {
-    return (pending_[0].active ? 1u : 0u) + (pending_[1].active ? 1u : 0u);
-}
-
-int EncodeSession::submitFrame(const EncodeFrameInput &in, uint32_t &slotOut) {
-    if (!open_ || faulted_)
-        return -EINVAL;
-    for (uint32_t slot = 0; slot < std::min<uint32_t>(cfg_.pipelineDepth, 2u); ++slot) {
-        if (!pending_[slot].active) {
-            EncodeFrameOutput out{};
-            const int rc = encodeFrameLegacy(in, out);
-            if (rc != 0)
-                return rc;
-            pending_[slot].output = std::move(out);
-            pending_[slot].active = true;
-            slotOut = slot;
-            return 0;
-        }
-    }
-    return -EAGAIN;
-}
-
 int EncodeSession::collectFrame(uint32_t slot, EncodeFrameOutput &out) {
-    if (slot >= 2u || !pending_[slot].active)
+    out = {};
+    if (!open_ || slot >= plan_.slotCount || !slots_[slot].inFlight)
         return -EINVAL;
-    out = std::move(pending_[slot].output);
-    pending_[slot] = PendingInput{};
+    PipeSlot &s = slots_[slot];
+    const int rc = waitSeq(s.seq);
+    s.inFlight = false;
+    if (rc != 0)
+        return rc;
+    const int fbRc = transport_->readback(s.feedback, 0, kFeedbackPartitionBytes);
+    if (fbRc != 0) {
+        faulted_ = true;
+        return fbRc;
+    }
+    uint32_t fb[kFeedbackPartitionDwords] = {};
+    memcpy(fb, s.feedback.cpu, kFeedbackPartitionBytes);
+    const uint32_t bsOffset = fb[kFeedbackBsOffsetIdx];
+    const uint32_t rawSize = fb[kFeedbackBsSizeIdx];
+    const uint32_t padSize = fb[kFeedbackBsPadIdx];
+    const uint32_t bsBytes = (rawSize >= padSize) ? (rawSize - padSize) : 0u;
+    if (bsBytes == 0 || bsOffset > plan_.bitstreamBytes || bsBytes > plan_.bitstreamBytes - bsOffset)
+        return -EIO;
+    const int bsRc = transport_->readback(s.bitstream, bsOffset, bsBytes);
+    if (bsRc != 0) {
+        faulted_ = true;
+        return bsRc;
+    }
+    out.annexB.assign(s.bitstream.cpu + bsOffset, s.bitstream.cpu + bsOffset + bsBytes);
+    out.isIdr = s.isIdr;
+    out.frameIndex = s.frameIndex;
+    out.poc = s.poc;
+    out.feedbackStatus = fb[kFeedbackStatusIdx];
+    out.directUploadUsed = s.directUploadUsed;
     return 0;
 }
 
@@ -1327,6 +1330,13 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
     if (rc != 0)
         return rc;
     return collectFrame(slot, out);
+}
+
+uint32_t EncodeSession::pendingFrames() const {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < plan_.slotCount; ++i)
+        count += slots_[i].inFlight ? 1u : 0u;
+    return count;
 }
 
 }  // namespace phx_vcn

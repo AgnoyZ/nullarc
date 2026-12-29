@@ -258,6 +258,57 @@ void testCoherentArenaPath() {
     freeKernel(kernel);
 }
 
+void testDirectUploadPreservesShadowAndUploadsArena() {
+    for (bool bulk : {true, false}) {
+        FakeKernel kernel;
+        kernel.bulkUnsupported = !bulk;
+        PhxBringupVcnTransport transport(std::make_unique<FakeOps>(kernel));
+        UserClientConfig config = makeConfig();
+        config.flags = PHXN_VCN_F_COHERENT_MC;
+        assert(transport.open(config));
+        Transport::Buffer buffer = transport.allocate(8192, 4096);
+        memset(buffer.cpu, 0xA5, static_cast<size_t>(buffer.size));
+        std::vector<uint8_t> contiguous(4096u, 0x31u);
+        Transport::DirectUploadSource source{};
+        source.luma = contiguous.data();
+        source.lumaBytes = 2048u;
+        source.chroma = contiguous.data() + 2048u;
+        source.chromaOffsetInSurface = 2048u;
+        source.chromaBytes = 2048u;
+        source.contiguous = true;
+        transport.armDirectUpload(&source);
+        transport.flushCpuWrites(buffer, 0, 4096u);
+        assert(source.consumed);
+        assert(std::all_of(kernel.arena.begin(), kernel.arena.begin() + 4096,
+                           [](uint8_t b) { return b == 0x31u; }));
+        assert(std::all_of(buffer.cpu, buffer.cpu + buffer.size, [](uint8_t b) { return b == 0xA5u; }));
+
+        std::vector<uint8_t> luma(2048u, 0x42u);
+        std::vector<uint8_t> chroma(1024u, 0x73u);
+        source = {};
+        source.luma = luma.data();
+        source.lumaBytes = luma.size();
+        source.chroma = chroma.data();
+        source.chromaOffsetInSurface = 2048u;
+        source.chromaBytes = chroma.size();
+        transport.armDirectUpload(&source);
+        transport.flushCpuWrites(buffer, 0, 4096u);
+        assert(source.consumed);
+        assert(std::all_of(kernel.arena.begin(), kernel.arena.begin() + 2048,
+                           [](uint8_t b) { return b == 0x42u; }));
+        assert(std::all_of(kernel.arena.begin() + 2048, kernel.arena.begin() + 3072,
+                           [](uint8_t b) { return b == 0x73u; }));
+        assert(std::all_of(buffer.cpu, buffer.cpu + buffer.size, [](uint8_t b) { return b == 0xA5u; }));
+        if (bulk)
+            assert(!kernel.bulkIos.empty());
+        else
+            assert(!kernel.arenaIoChunks.empty());
+        transport.release(buffer);
+        transport.close();
+        freeKernel(kernel);
+    }
+}
+
 // A full 1080p NV12 surface (3,110,400 B) is the Stage 9B target: one selector-127 upload, one
 // selector-127 readback, zero selector-126 calls, every byte bit-exact, and the staging BO freed on
 // close(). This is the path that replaces ~3,264 syscalls + HDP flushes per frame with one each.
@@ -1513,6 +1564,7 @@ int main() {
     testGateOffFailsClosed();
     testFullLifecycle();
     testCoherentArenaPath();
+    testDirectUploadPreservesShadowAndUploadsArena();
     testBulkCoherentFrameTransfer();
     testBulkFallsBackToArenaIo();
     testStagingGrowth4KP010Frame();

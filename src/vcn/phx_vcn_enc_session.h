@@ -159,10 +159,10 @@ public:
     const std::vector<uint8_t> &hevcPps() const { return pps_; }
 
 private:
-    int encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutput &out);
+    int waitSeq(uint32_t seq);
     int submitAndWait(const std::vector<uint32_t> &ib);
     int submitInitIb(bool includeSessionInit, bool includePreset);
-    void copyInputFrame(const EncodeFrameInput &in);
+    void copyInputFrame(const EncodeFrameInput &in, const Transport::Buffer &dstInput);
 
     Transport *transport_ = nullptr;
     EncodeConfig cfg_{};
@@ -172,9 +172,19 @@ private:
 
     Transport::Buffer sessionCtx_{};
     Transport::Buffer dpb_{};
-    Transport::Buffer input_{};
-    Transport::Buffer bitstream_{};
-    Transport::Buffer feedback_{};
+    static constexpr uint32_t kMaxPipeSlots = 2u;
+    struct PipeSlot {
+        Transport::Buffer input{};
+        Transport::Buffer bitstream{};
+        Transport::Buffer feedback{};
+        bool inFlight = false;
+        uint32_t seq = 0;
+        bool isIdr = false;
+        uint32_t frameIndex = 0;
+        uint32_t poc = 0;
+        bool directUploadUsed = false;
+    };
+    PipeSlot slots_[kMaxPipeSlots]{};
 
     std::vector<uint8_t> vps_;
     std::vector<uint8_t> sps_;
@@ -190,11 +200,6 @@ private:
     uint32_t prevPicType_ = phx_vcn_enc::kPicTypeI;
     uint32_t prevPoc_ = 0;
     bool hasValidRef_ = false;
-    struct PendingInput {
-        bool active = false;
-        EncodeFrameOutput output{};
-    };
-    PendingInput pending_[2]{};
 };
 
 }  // namespace phx_vcn
