@@ -1135,6 +1135,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
+    if (_strictHeapAllocId && _subHeap && _subHeap->_strictHeap) { nvmtl_native_heap_free(_subHeap->_strictHeap, _strictHeapAllocId, 0); _strictHeapAllocId = 0; }
     if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
     if (_strictMem) { _strictMem = NULL; _strictMemLen = 0u; }
     if (_nativeBuf) { nvmtl_vk_native_buf_owner_released(_nativeBuf); _nativeBuf = NULL; }
