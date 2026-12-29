@@ -292,6 +292,8 @@ struct Scheduler {
     uint32_t normalClientMaxInFlight = 32;
     bool allowNormalFallbackToGfx = true;
     volatile uint32_t compositorWaiting = 0;
+    uint64_t submitWaitSliceNs = kWaitSliceNs;
+    volatile uint32_t spaceWaiters = 0;
     SchedFairnessStats fairness{};
     volatile uint64_t gSeq;             // the newest sequence PUBLISHED (its queue history holds it); monotonic
     volatile uint64_t gNext;            // the sequence allocator (the next ticket's number): >= gSeq while a
@@ -385,6 +387,7 @@ struct Scheduler {
     Status wait(const Ticket &t, uint64_t timeoutNs);
     static constexpr uint64_t kWaitSliceNs = 1000000ull;
     uint64_t progressEpochRead() const { return __atomic_load_n(&progressEpoch, __ATOMIC_ACQUIRE); }
+    uint32_t spaceWaitersRead() const { return __atomic_load_n(&spaceWaiters, __ATOMIC_ACQUIRE); }
     Status waitForProgress(uint64_t sinceEpoch, uint64_t timeoutNs);
     void fairnessStats(SchedFairnessStats *out) const;
 
