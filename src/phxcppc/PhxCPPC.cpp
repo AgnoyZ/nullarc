@@ -174,7 +174,7 @@ static int handleEnable(struct sysctl_oid *oidp, void *, int, struct sysctl_req 
     if (err || !req->newptr)
         return err;
     if (v != 1 || !gSupported || gPhxOff)
-        return EBUSY;
+        return EINVAL;
     IOLockLock(gLock);
     WriteOp w = {1, 0, 0};
     mp_rendezvous_no_intrs(writeOne, &w);
@@ -191,7 +191,7 @@ static int handleApply(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
     if (err || !req->newptr)
         return err;
     if (v != 1 || !gSupported || gPhxOff)
-        return EBUSY;
+        return EINVAL;
     IOLockLock(gLock);
     snapshot(gSnap);
     const uint64_t c1 = gSnap[0].cap1;
@@ -202,7 +202,7 @@ static int handleApply(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
         ownMax = true;
         keep &= ~0xffull;
     } else if (gMax >= 0) {
-        if (gMax < lowest || gMax > highest) { IOLockUnlock(gLock); return EBUSY; }
+        if (gMax < lowest || gMax > highest) { IOLockUnlock(gLock); return EINVAL; }
         val |= static_cast<uint64_t>(gMax);
         keep &= ~0xffull;
     }
@@ -210,12 +210,12 @@ static int handleApply(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
         ownMin = true;
         keep &= ~0xff00ull;
     } else if (gMin >= 0) {
-        if (gMin < lowest || gMin > highest || (gMax >= 0 && gMin > gMax)) { IOLockUnlock(gLock); return EBUSY; }
+        if (gMin < lowest || gMin > highest || (gMax >= 0 && gMin > gMax)) { IOLockUnlock(gLock); return EINVAL; }
         val |= static_cast<uint64_t>(gMin) << 8;
         keep &= ~0xff00ull;
     }
     if (gEpp >= 0) {
-        if (gEpp > 255) { IOLockUnlock(gLock); return EBUSY; }
+        if (gEpp > 255) { IOLockUnlock(gLock); return EINVAL; }
         val |= static_cast<uint64_t>(gEpp) << 24;
         keep &= ~0xff000000ull;
     }
@@ -239,7 +239,7 @@ static int handleBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
     if (err || !req->newptr)
         return err;
     if (v != 0 && v != 1)
-        return EBUSY;
+        return EINVAL;
     IOLockLock(gLock);
     WriteOp w = {3, static_cast<uint64_t>(v), 0};
     mp_rendezvous_no_intrs(writeOne, &w);
@@ -264,7 +264,7 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_cppc_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 // ---- Item 245/248: runtime native ACPI PMF guard (VPC0.DYTC + \_SB.ALIB) --------------------------------------------
 // Thin IOKit bridge over phxpmf::Core. All ACPI evaluations are serialized on gPmfLock, separate from the MSR
 // lock gLock, and nothing here issues an MSR write. The module is opt-in: startup only probes read-only DYTC
-// query/status; every write requires an explicit sysctl. Refusals return EINVAL / EBUSY / ENOTSUP, never EAGAIN.
+// query/status; every write requires an explicit sysctl. Refusals return EINVAL / EBUSY / ENOTSUP.
 // Item 267: CB-01 OEM power modes are selected by DYTC SET words (DUAP/DUPF/DUBT -> VPC0.TCAM -> 27-byte XSMU
 // ALIB(0x0C) packet); the legacy 17-byte PLVL packet exposed through phx_pmf_alib_mw is not a CB-01 power lever
 // and stays only for backward compatibility with existing callers/tests.
@@ -464,7 +464,7 @@ static int handlePmfDytcStatus(struct sysctl_oid *oidp, void *, int, struct sysc
     if (!gPmfLock)
         return EBUSY;
     if (req->newptr)
-        return EBUSY;
+        return EINVAL;
     int v = 0;
     bool refresh = false;
     IOLockLock(gPmfLock);
@@ -528,7 +528,7 @@ static int handlePmfDytcReassert(struct sysctl_oid *oidp, void *, int, struct sy
     IOLockUnlock(gPmfLock);
     IOLog("PhxCPPC: PMF DYTC reassert mode=%d rc=%d applies=%u errors=%u rejected=%u last_err=%u disarmed=%u\n", v, rc,
           applies, errors, rejected, last, dis);
-    return rc == 0 ? 0 : EBUSY;
+    return rc == EINVAL ? EINVAL : (rc == 0 ? 0 : EBUSY);
 }
 
 static int handlePmfAlibMw(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
