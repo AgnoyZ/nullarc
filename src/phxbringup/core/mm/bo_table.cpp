@@ -126,6 +126,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
             b.backing = Backing::Uma; b.gen = gen_[h]; b.size = a.bytes; b.domain = 4;
             b.bits = kPlacedHiPool | kPlacedZeroed;
             b.uma.ownerId = ownerId_; b.uma.serial = a.serial; b.uma.offset = a.vramOffset; b.uma.slot = a.slot;
+            b.lastUseTick = ++useTick_;
             liveBos_++;
             umaUsed_ += a.bytes;
             accountMemory(b, true);
@@ -159,6 +160,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
                 b.backing = Backing::Uma; b.gen = gen_[h]; b.size = a.bytes; b.domain = 4;
                 b.bits = kPlacedHiPool | kPlacedZeroed;
                 b.uma.ownerId = ownerId_; b.uma.serial = a.serial; b.uma.offset = a.vramOffset; b.uma.slot = a.slot;
+                b.lastUseTick = ++useTick_;
                 liveBos_++;
                 umaUsed_ += a.bytes;
                 accountMemory(b, true);
@@ -243,6 +245,7 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
     b = Bo{};
     b.backing = Backing::Sys; b.gen = gen_[h]; b.size = size; b.domain = domain; b.bits = bits;
     b.mem = mem; b.kva = static_cast<uint8_t *>(info.kva);
+    b.lastUseTick = ++useTick_;
     liveBos_++;
     accountMemory(b, true);
     *out = makeHandle(h, b.gen); *outSize = size; *outDomain = domain; *outBits = bits;
@@ -290,6 +293,7 @@ Status BoTable::importHost(uint64_t userVa, uint64_t bytes, void *task, BoHandle
     Bo &b = bos_[h];
     b = Bo{};
     b.backing = Backing::Host; b.gen = gen_[h]; b.size = bytes; b.domain = 2; b.bits = 0; b.mem = mem;
+    b.lastUseTick = ++useTick_;
     liveBos_++;
     accountMemory(b, true);
     *out = makeHandle(h, b.gen);
@@ -315,6 +319,7 @@ Status BoTable::createShared(SharedRef ref, phx_os_mem *mem, uint64_t bytes, uin
     b = Bo{};
     b.backing = Backing::Shared; b.gen = gen_[h]; b.size = bytes; b.domain = 2; b.bits = 0;
     b.mem = mem; b.share = ref; b.sharePerm = perm; b.shareSurfaceID = surfaceID; b.sharePlane = plane;
+    b.lastUseTick = ++useTick_;
     liveBos_++; sharedBos_++; sharedUsed_ += bytes;
     *out = makeHandle(h, b.gen);
     unlock();
@@ -532,6 +537,7 @@ Status BoTable::pinSys(uint32_t userspaceHandle, uint64_t off, uint64_t bytes, B
     if (b->backing != Backing::Sys || !b->kva || b->size == 0) { unlock(); return Status::Unsupported; }
     if (off > b->size || bytes > b->size - off) { unlock(); return Status::BadArgument; }
     b->pins++;
+    b->lastUseTick = ++useTick_;
     out->handle = userspaceHandle;
     out->gen = b->gen;
     out->kva = b->kva;
@@ -564,6 +570,12 @@ Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool r
     // A selector-127 bulk copy is reading or writing this BO's kernel mapping with no table lock held. The backing
     // must outlive that copy, so the free is refused (retryable) until unpin() -- never a use-after-free.
     if (b->pins) { unlock(); return Status::Busy; }
+    while (b->mapInFlight) {
+        phx_os_mutex_sleep(lock_, b, 5ull * 1000000ull);
+        b = lookupUserspace(userspaceHandle);
+        if (!b) { unlock(); return Status::NotFound; }
+        if (b->pins) { unlock(); return Status::Busy; }
+    }
     unmapAllLocked(userspaceHandle, b);
     dropSharedWritesLocked(makeHandle(userspaceHandle, b->gen).raw);   // a released grant can no longer arm
     if (b->backing == Backing::Uma) {
@@ -648,40 +660,63 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
             return Status::NoMemory;
         }
         Map &m = maps_[freei];
-        m = Map{}; m.used = true; m.bo = makeHandle(userspaceHandle, b->gen); m.va = va; m.size = size; m.off = off; m.flags = flags;
-        liveMaps_++;
-        if (gpu_ && gpu_->gpuReady()) {
-            bool r = false;
-            if (vmid_) {
-                if (b->backing == Backing::Uma)
-                    r = gpu_->mapUma(vmid_, va, b->uma.ownerId, b->uma.slot, b->uma.serial, off, size, (flags & (1u << 2)) != 0);
-                else if (b->backing == Backing::Shared)
-                    r = gpu_->mapShared(vmid_, va, b->mem, off, size, (b->sharePerm & ShareWrite) != 0);
-                else
-                    r = gpu_->mapSys(vmid_, va, b->mem, off, size);
-            }
-            if (!r) {
-                // Item 268: the GPUVM page-table map refused; this is the client-visible page-table refusal.
-                if (budget_) budget_->refused(Refusal::Pt, "GPUVM map", size);
-                m.used = false; liveMaps_--; unlock(); return Status::NoResources;
-            }
-        }
+        m = Map{}; m.used = true; m.pending = gpu_ && gpu_->gpuReady();
+        m.bo = makeHandle(userspaceHandle, b->gen); m.va = va; m.size = size; m.off = off; m.flags = flags;
+        b->lastUseTick = ++useTick_;
+        if (!m.pending) { liveMaps_++; unlock(); return Status::Ok; }
+        const BoHandle boHandle = m.bo;
+        const uint32_t vmid = vmid_;
+        const Backing backing = b->backing;
+        const Bo::Uma uma = b->uma;
+        phx_os_mem *mem = b->mem;
+        const uint32_t sharePerm = b->sharePerm;
+        b->mapInFlight++;
         unlock();
-        return Status::Ok;
-    }
-    for (uint32_t i = 0; i < kMaxMaps; i++) {
-        if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle && maps_[i].bo.gen() == b->gen &&
-            maps_[i].va == va && maps_[i].size == size) {
-            const uint32_t boRaw = maps_[i].bo.raw;
-            maps_[i].used = false; liveMaps_--;
-            dropSharedWritesLocked(boRaw);   // the PTE this binding relied on is gone
-            if (vmid_ && gpu_) gpu_->unmap(vmid_, va, size);
-            unlock();
-            return Status::Ok;
+        bool r = false;
+        if (vmid) {
+            if (backing == Backing::Uma) r = gpu_->mapUma(vmid, va, uma.ownerId, uma.slot, uma.serial, off, size,
+                                                          (flags & kVmPageExecutable) != 0);
+            else if (backing == Backing::Shared) r = gpu_->mapShared(vmid, va, mem, off, size, (sharePerm & ShareWrite) != 0);
+            else r = gpu_->mapSys(vmid, va, mem, off, size);
+        } else r = true;
+        lock();
+        Bo *b2 = lookup(boHandle);
+        if (b2 && b2->mapInFlight) { b2->mapInFlight--; if (!b2->mapInFlight) phx_os_mutex_wake(lock_, b2); }
+        if (!r) {
+            maps_[freei] = Map{};
+            if (budget_) budget_->refused(Refusal::Pt, "GPUVM map", size);
+            unlock(); return Status::NoResources;
         }
+        maps_[freei].pending = false; liveMaps_++;
+        unlock(); return Status::Ok;
     }
-    unlock();
-    return Status::BadArgument;
+    for (;;) {
+        b = lookupUserspace(userspaceHandle);
+        if (!b) { unlock(); return Status::NotFound; }
+        int found = -1;
+        for (uint32_t i = 0; i < kMaxMaps; i++) {
+            if (maps_[i].used && maps_[i].bo.slot() == userspaceHandle && maps_[i].bo.gen() == b->gen &&
+                maps_[i].va == va && maps_[i].size == size) { found = static_cast<int>(i); break; }
+        }
+        if (found < 0) { unlock(); return Status::BadArgument; }
+        if (maps_[found].pending) { phx_os_mutex_sleep(lock_, b, 5ull * 1000000ull); continue; }
+        const uint32_t boRaw = maps_[found].bo.raw;
+        const BoHandle boHandle{boRaw};
+        maps_[found].pending = true; liveMaps_--; dropSharedWritesLocked(boRaw);
+        const uint32_t vmid = vmid_;
+        if (vmid && gpu_) {
+            b->mapInFlight++;
+            unlock();
+            (void)gpu_->unmap(vmid, va, size);
+            lock();
+            maps_[found] = Map{};
+            Bo *b2 = lookup(boHandle);
+            if (b2 && b2->mapInFlight) { b2->mapInFlight--; if (!b2->mapInFlight) phx_os_mutex_wake(lock_, b2); }
+            unlock(); return Status::Ok;
+        }
+        maps_[found] = Map{};
+        unlock(); return Status::Ok;
+    }
 }
 
 bool BoTable::ibCovered(uint64_t vaCanon, uint64_t bytes) const {
