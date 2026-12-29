@@ -23,6 +23,7 @@ SelfStartPolicy SelfStartPolicy::fromBootArgs(const char *args) {
     SelfStartPolicy result;
     result.suppressed_ = hasArg(args, "-phxoff") || hasArg(args, "-phxbringupoff") ||
                          hasArg(args, "-phxselfstart_off");
+    result.selfStartOff_ = hasArg(args, "-phxselfstart_off");
     result.bringupDisabled_ = hasArg(args, "-phxoff") || hasArg(args, "-phxbringupoff");
     result.zeroCopyOff_ = hasArg(args, "-phxzc_off");
     if (result.suppressed_) result.state_ = SelfStartState::Suppressed;
@@ -31,6 +32,12 @@ SelfStartPolicy SelfStartPolicy::fromBootArgs(const char *args) {
 
 bool SelfStartPolicy::ready(const SelfStartInputs &inputs) const {
     return !suppressed_ && inputs.barsMapped && inputs.geometryValid && inputs.powerAwake && inputs.firmwareReady;
+}
+
+bool SelfStartPolicy::autonomousEnabled(const SelfStartInputs &inputs, uint32_t bootState, bool failedLatch) const {
+    return inputs.embeddedBootFwAvailable && !inputs.phxOff && !inputs.bringupOff && !inputs.selfStartOff &&
+           !selfStartOff_ && !failedLatch && bootState != 2u && inputs.barsMapped && inputs.geometryValid &&
+           inputs.powerAwake && inputs.firmwareReady;
 }
 
 bool SelfStartPolicy::begin(const SelfStartInputs &inputs) {

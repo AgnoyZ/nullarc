@@ -13,6 +13,7 @@
 #include "../core/vcn/vcn_ring.h"
 #include "../core/vcn/vcn_arena.h"
 #include "../core/vcn/phx_vcn_embedded_fw.h"
+#include "../core/ip/boot_fw_embedded.h"
 #include "../core/pm/phx_pm_policy.cpp"
 #ifndef PHX_VCN_FW_EMBEDDED
 #include "../core/vcn/phx_vcn_fw_stub.h"
@@ -510,10 +511,18 @@ bool PhxBringup::start(IOService *provider) {
     __atomic_or_fetch(&startupFlags_, kStartupService, __ATOMIC_ACQ_REL);
     publishStartup();
     registerService();
+    ip::BootFwView embeddedFw{};
+    if (phx_boot_fw_view(&embeddedFw) && embeddedFw.available && !selfStartPolicy_.suppressed()) {
+        (void)phx_os_timer_periodic(os_, 100, &PhxBringup::bootFwTick, this, &bootFwTimer_);
+    }
     return true;
 }
 
 void PhxBringup::teardown() {
+    if (bootFwTimer_) {
+        phx_os_timer_periodic(os_, 0, nullptr, bootFwTimer_, nullptr);
+        bootFwTimer_ = nullptr;
+    }
     if (watchdogTimer_) {
         phx_os_timer_periodic(os_, 0, nullptr, nullptr, &watchdogTimer_);
         watchdogTimer_ = nullptr;
@@ -1367,6 +1376,7 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
 
 IOReturn PhxBringup::claimAccel() {
     if (!pci_ || !gpuReady()) return kIOReturnNotReady;
+    if (__atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) == 2u && __atomic_load_n(&claimed_, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
     // Once per boot: a retried claim (the startup tool after a partial run, a second script) is a no-op that
     // reports success, so a stale retry can neither re-run matching over a live accelerator nor flip the flag.
     if (!OSCompareAndSwap(0, 1, &claimed_)) return kIOReturnSuccess;
@@ -1533,6 +1543,8 @@ IOReturn PhxBringup::bootFwStage(uint32_t op, uint32_t arg0, uint32_t arg1, cons
                                  uint64_t out[8]) {
     for (uint32_t i = 0; i < 8; i++) out[i] = 0;
     if (!os_ || !fbAper_ || !pspLock_) return kIOReturnNotReady;
+    if (__atomic_load_n(&bootFwStageActive_, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&bootFwAttempted_, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
     if (!__atomic_load_n(&fwStageInit_, __ATOMIC_ACQUIRE)) {
         phx_os_mutex_lock(pspLock_);
         if (!__atomic_load_n(&fwStageInit_, __ATOMIC_ACQUIRE)) {
@@ -1585,9 +1597,95 @@ IOReturn PhxBringup::bootFwStage(uint32_t op, uint32_t arg0, uint32_t arg1, cons
     return statusToIor(s);
 }
 
+void PhxBringup::bootFwTick(void *arg) {
+    PhxBringup *self = static_cast<PhxBringup *>(arg);
+    if (self) self->bootFwTick();
+}
+
+bool PhxBringup::stageEmbeddedBootFw() {
+    ip::BootFwView view{};
+    if (!phx_boot_fw_view(&view) || !view.available || !os_ || !fbAper_ || !pspLock_) return false;
+    if (!__atomic_load_n(&fwStageInit_, __ATOMIC_ACQUIRE)) {
+        phx_os_mutex_lock(pspLock_);
+        if (!__atomic_load_n(&fwStageInit_, __ATOMIC_ACQUIRE)) {
+            fwStageHw_.d = this;
+            phx::ip::FwStageGeometry live{};
+            live.mcBase = fbMcBase_; live.fbPhys = fbPhys_; live.fbBytes = fbSize_; live.apertureBytes = fbAperLen_;
+            (void)fwStage_.init(&fwStageHw_, live);
+            __atomic_store_n(&fwStageInit_, 1u, __ATOMIC_RELEASE);
+        }
+        phx_os_mutex_unlock(pspLock_);
+    }
+    __atomic_store_n(&bootFwStageActive_, 1u, __ATOMIC_RELEASE);
+    if (!OSCompareAndSwap(0u, 1u, &fwStageBusy_)) {
+        __atomic_store_n(&bootFwStageActive_, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    struct StageContext { PhxBringup *self; bool ok; } context{this, true};
+    auto stage = [](void *opaque, uint32_t slot, const uint8_t *data, uint32_t size) -> bool {
+        StageContext *ctx = static_cast<StageContext *>(opaque);
+        for (uint32_t offset = 0; offset < size;) {
+            const uint32_t chunk = size - offset > phx::ip::kFwChunkMax ? phx::ip::kFwChunkMax : size - offset;
+            const phx::Status result = ctx->self->fwStage_.stageChunk(slot, offset, data + offset, chunk);
+            if (result != phx::Status::Ok) return false;
+            offset += chunk;
+        }
+        if (slot == phx::ip::kFwTocSlot) return ctx->self->fwStage_.prelude() == phx::Status::Ok;
+        const uint32_t index = slot - 1u;
+        return ctx->self->fwStage_.loadEntry(index) == phx::Status::Ok;
+    };
+    size_t peak = 0;
+    phx::ip::BootFwResult result = phx::ip::phx_boot_fw_unpack(view, stage, &context, &peak);
+    if (result == phx::ip::BootFwResult::Ok) result = fwStage_.finalize() == phx::Status::Ok
+        ? phx::ip::BootFwResult::Ok : phx::ip::BootFwResult::Stage;
+    __atomic_store_n(&bootFwStageActive_, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fwStageBusy_, 0u, __ATOMIC_RELEASE);
+    return result == phx::ip::BootFwResult::Ok;
+}
+
+void PhxBringup::bootFwTick() {
+    if (stopped_ || sleeping_ || __atomic_load_n(&bootFwAttempted_, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) == 2u) {
+        if (OSCompareAndSwap(0u, 1u, &bootFwAttempted_)) setProperty("phx-boot-fw-status", "already-booted");
+        return;
+    }
+    ip::BootFwView view{}; (void)ip::phx_boot_fw_view(&view);
+    phx::boot::SelfStartInputs inputs{};
+    inputs.embeddedBootFwAvailable = view.available; inputs.barsMapped = mmio_ && fbAper_ && doorbellMap_;
+    inputs.geometryValid = fbSize_ != 0 && fbMcBase_ != 0 && fbAperLen_ != 0; inputs.powerAwake = powerAwake();
+    inputs.firmwareReady = true;
+    if (!selfStartPolicy_.autonomousEnabled(inputs, __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE),
+                                            __atomic_load_n(&bootFwFailed_, __ATOMIC_ACQUIRE) != 0)) return;
+    if (!OSCompareAndSwap(0u, 1u, &bootFwAttempted_)) return;
+    const bool staged = stageEmbeddedBootFw();
+    if (!staged) {
+        __atomic_store_n(&bootFwFailed_, 1u, __ATOMIC_RELEASE);
+        setProperty("phx-boot-fw-status", "stage-failed");
+        return;
+    }
+    uint64_t out[8]{};
+    const IOReturn boot = bootBringup(PHXN_BOOT_OP_BOOTSTRAP, PHXN_BOOT_F_UNHALT_SDMA, out);
+    if (boot != kIOReturnSuccess || __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) != 2u) {
+        __atomic_store_n(&bootFwFailed_, 1u, __ATOMIC_RELEASE);
+        setProperty("phx-boot-fw-status", "boot-failed");
+        return;
+    }
+    const IOReturn claim = claimAccel();
+    if (claim != kIOReturnSuccess) {
+        __atomic_store_n(&bootFwFailed_, 1u, __ATOMIC_RELEASE);
+        setProperty("phx-boot-fw-status", "claim-failed");
+        return;
+    }
+    setProperty("phx-boot-fw-status", "claimed");
+}
+
 IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
     for (uint32_t i = 0; i < 8; i++) out[i] = 0;
     if (!os_ || !fbAper_ || !doorbellMap_) return kIOReturnNotReady;
+    if (op == PHXN_BOOT_OP_BOOTSTRAP &&
+        (__atomic_load_n(&bootFwStageActive_, __ATOMIC_ACQUIRE) ||
+         (__atomic_load_n(&bootFwAttempted_, __ATOMIC_ACQUIRE) &&
+          __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) != 2u))) return kIOReturnBusy;
     if (!bootHwBound_) { bootHw_.d = this; bootHwBound_ = true; }
 
     phx::ip::BootGeometry live{};
@@ -1617,7 +1715,10 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
         return geomOk ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     if (op == PHXN_BOOT_OP_STATUS) { fill(); return kIOReturnSuccess; }
-    if (op == PHXN_BOOT_OP_CLAIM) return claimAccel();
+    if (op == PHXN_BOOT_OP_CLAIM) {
+        if (__atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) == 2u && __atomic_load_n(&claimed_, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+        return claimAccel();
+    }
     if (op != PHXN_BOOT_OP_BOOTSTRAP) return kIOReturnBadArgument;
     const uint32_t completedState = __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE);
     if (completedState == 2u) { fill(); return kIOReturnSuccess; }

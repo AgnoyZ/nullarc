@@ -66,8 +66,15 @@ class Retirement(unittest.TestCase):
         shared = self.root / "Users/Shared/phx-v2/state"
         shared.parent.mkdir(parents=True)
         shared.write_text("state")
+        firmware = self.root / "Users/Shared/gpu/fw/psp_13_0_4_toc.bin"
+        firmware.parent.mkdir(parents=True)
+        firmware.write_bytes(b"firmware")
+        vcn_firmware = self.root / "Library/Application Support/Nullarc/vcn_4_0_2.bin"
+        vcn_firmware.write_bytes(b"vcn")
         run("retire", "--root", self.root, "--tx-dir", self.tx, "--scope", "all-five", "--apply", "--launchctl-cmd", *self.fake_launchctl()[:2], self.fake_launchctl()[2])
         self.assertFalse(shared.parent.exists())
+        self.assertTrue(firmware.exists())
+        self.assertTrue(vcn_firmware.exists())
         run("rollback", "--root", self.root, "--tx-dir", self.tx, "--scope", "all-five", "--apply", "--restore-kexts")
         self.assertTrue(shared.exists())
 

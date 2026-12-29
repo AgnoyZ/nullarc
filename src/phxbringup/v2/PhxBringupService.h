@@ -32,6 +32,7 @@
 #include "../core/ip/sdma6.h"
 #include "../core/ip/mes11_bootstrap.h"
 #include "../core/ip/fw_stage_bootstrap.h"
+#include "../core/ip/boot_fw_embedded.h"
 #include "../core/pm_gate.h"
 #include "../core/power_transition.h"
 #include "../core/power_notify.h"
@@ -529,6 +530,10 @@ private:
     phx::ip::FwStageBootstrap fwStage_;
     volatile UInt32 fwStageInit_ = 0;
     volatile UInt32 fwStageBusy_ = 0;
+    void *bootFwTimer_ = nullptr;
+    volatile UInt32 bootFwAttempted_ = 0;
+    volatile UInt32 bootFwFailed_ = 0;
+    volatile UInt32 bootFwStageActive_ = 0;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
@@ -536,6 +541,9 @@ private:
         static_cast<PhxBringup *>(user)->revokeWindow(physLo, physHi);
     }
     static void pmTick(void *arg);
+    static void bootFwTick(void *arg);
+    void bootFwTick();
+    bool stageEmbeddedBootFw();
     static int  smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after);
 
     void readFbLayout();

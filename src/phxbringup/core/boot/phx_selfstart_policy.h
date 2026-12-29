@@ -16,6 +16,7 @@ struct SelfStartInputs {
     bool geometryValid = false;
     bool powerAwake = false;
     bool firmwareReady = false;
+    bool embeddedBootFwAvailable = false;
 };
 
 class SelfStartPolicy {
@@ -24,6 +25,7 @@ public:
     bool suppressed() const { return suppressed_; }
     bool ready(const SelfStartInputs &inputs) const;
     bool begin(const SelfStartInputs &inputs);
+    bool autonomousEnabled(const SelfStartInputs &inputs, uint32_t bootState, bool failedLatch) const;
     void complete(bool succeeded);
     void recordExternalComplete(bool succeeded);
     SelfStartState state() const { return state_; }
@@ -32,6 +34,7 @@ public:
 
 private:
     bool suppressed_ = false;
+    bool selfStartOff_ = false;
     bool zeroCopyOff_ = false;
     bool bringupDisabled_ = false;
     SelfStartState state_ = SelfStartState::Idle;
