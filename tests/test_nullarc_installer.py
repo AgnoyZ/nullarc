@@ -453,14 +453,30 @@ class InstallerTestCase(unittest.TestCase):
         clang = shutil.which("clang")
         codesign = shutil.which("codesign")
         if not clang or not codesign:
-            self.skipTest("clang and codesign are required for Mach-O preflight fixtures")
+            self.fail("clang and codesign are required for Mach-O preflight fixtures")
         output.parent.mkdir(parents=True, exist_ok=True)
         src = self.base / (output.name + "-fixture.c")
         src.write_text(source)
-        subprocess.run([clang, "-target", "x86_64-apple-macosx10.15", *flags,
-                        str(src), "-o", str(output)], check=True, capture_output=True, text=True)
-        subprocess.run([codesign, "-s", "-", str(output)], check=True,
-                       capture_output=True, text=True)
+        sdk = None
+        xcrun = shutil.which("xcrun")
+        if xcrun:
+            sdk_result = subprocess.run([xcrun, "--show-sdk-path"], capture_output=True, text=True)
+            if sdk_result.returncode == 0 and sdk_result.stdout.strip():
+                sdk = sdk_result.stdout.strip()
+        command = [clang, "-target", "x86_64-apple-macosx10.15"]
+        if sdk:
+            command += ["-isysroot", sdk]
+        command += [*flags, str(src), "-o", str(output)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            self.fail("Mach-O compiler failed (rc=%d)\ncommand: %s\nstdout:\n%s\nstderr:\n%s" %
+                      (result.returncode, " ".join(command), result.stdout, result.stderr))
+        sign_command = [codesign, "-s", "-", str(output)]
+        sign_result = subprocess.run(sign_command, capture_output=True, text=True)
+        if sign_result.returncode != 0:
+            self.fail("Mach-O codesign failed (rc=%d)\ncommand: %s\nstdout:\n%s\nstderr:\n%s" %
+                      (sign_result.returncode, " ".join(sign_command),
+                       sign_result.stdout, sign_result.stderr))
 
     def strict_macho_stage(self, *, missing_export: bool = False) -> tuple[Path, Path]:
         main = self.env.stage / "NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
