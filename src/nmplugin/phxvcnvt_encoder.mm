@@ -79,7 +79,7 @@ struct EncoderState {
     // VideoToolbox properties
     uint32_t bitrateBps = 0;
     uint32_t maxBitrateBps = 0;
-    uint32_t vbvBufferMs = 1000;
+    uint32_t vbvBufferMs = 0;
     uint32_t maxKeyInterval = 60;
     double maxKeySeconds = 0.0;
     double dataRateLimitBytes = 0.0;
@@ -109,8 +109,17 @@ struct EncoderState {
     phx_vcn::EncodeSession session;
     bool opened = false;
     bool failed = false;
+    struct PendingVtFrame {
+        bool active = false;
+        uint32_t slot = 0;
+        VTEncoderFrameRef frame = nullptr;
+        CMTime pts = kCMTimeInvalid;
+        CMTime dur = kCMTimeInvalid;
+    };
+    PendingVtFrame pending{};
 
     ~EncoderState() {
+        pending = {};
         session.close();
         ownedTransport.reset();
         transport = nullptr;
@@ -130,6 +139,8 @@ EncoderState *stateOf(CMBaseObjectRef obj) {
         return nullptr;
     return *static_cast<EncoderState **>(CMBaseObjectGetDerivedStorage(obj));
 }
+
+void emitCollectedFrameLocked(EncoderState *s);
 
 // ---- H.273 colour string mapping (mirrors nvencvt.c) ----
 struct ColourMapEntry {
@@ -295,6 +306,28 @@ uint32_t defaultBitrateFor(uint32_t w, uint32_t h, uint32_t fps, bool isHevc) {
     return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(bps, 500000ull), 60000000ull));
 }
 
+bool effectiveLowLatency(const EncoderState *s) { return s->lowLatency || s->realTime; }
+
+uint32_t effectiveFps(const EncoderState *s) {
+    if (s->fpsKnown)
+        return s->fps ? s->fps : 30u;
+    if (s->baseLayerFrameRate >= 1.0 && s->baseLayerFrameRate <= 240.0)
+        return static_cast<uint32_t>(s->baseLayerFrameRate + 0.5);
+    return s->fps ? s->fps : 30u;
+}
+
+uint32_t effectiveVbvMs(const EncoderState *s) {
+    return s->vbvBufferMs ? s->vbvBufferMs : (effectiveLowLatency(s) ? 200u : 1000u);
+}
+
+uint32_t effectivePeakBps(const EncoderState *s, uint32_t targetBps) {
+    if (s->cbr)
+        return targetBps;
+    if (s->maxBitrateBps)
+        return std::max(s->maxBitrateBps, targetBps);
+    return targetBps * (effectiveLowLatency(s) ? 5u : 6u) / 4u;
+}
+
 OSStatus setAcceptedPixelFormats(EncoderState *s) {
     if (!s || !s->vtSession)
         return noErr;
@@ -376,13 +409,15 @@ OSStatus openEncoderLocked(EncoderState *s) {
     cfg.width = s->width;
     cfg.height = s->height;
     cfg.bitDepth = s->bitDepth;
-    cfg.fpsNum = s->fps ? s->fps : 30u;
+    cfg.fpsNum = effectiveFps(s);
     cfg.fpsDen = 1u;
     cfg.bitrateBps =
         s->bitrateBps ? s->bitrateBps : defaultBitrateFor(s->width, s->height, cfg.fpsNum, s->isHevc);
-    cfg.maxBitrateBps =
-        s->maxBitrateBps ? std::max(s->maxBitrateBps, cfg.bitrateBps) : (cfg.bitrateBps * 3u / 2u);
-    cfg.vbvBufferMs = s->vbvBufferMs ? s->vbvBufferMs : 1000u;
+    const bool lowLatency = effectiveLowLatency(s);
+    cfg.maxBitrateBps = effectivePeakBps(s, cfg.bitrateBps);
+    cfg.vbvBufferMs = effectiveVbvMs(s);
+    cfg.lowLatency = lowLatency;
+    cfg.pipelineDepth = (!lowLatency && s->maxFrameDelayCount != 0) ? 2u : 1u;
     if (s->cbr)
         cfg.rateControl = phx_vcn::RateControlMode::Cbr;
     else if (s->constantQp)
@@ -393,7 +428,6 @@ OSStatus openEncoderLocked(EncoderState *s) {
     cfg.gopLength = s->maxKeyInterval;
     cfg.h264ProfileIdc = s->h264ProfileIdc ? s->h264ProfileIdc : 100u;
     cfg.cabac = (cfg.h264ProfileIdc == 66u) ? false : (s->h264Entropy != 0);
-    cfg.lowLatency = s->lowLatency || s->realTime;
     cfg.preset = s->speedPriority ? phx_vcn::EncodePreset::Speed : phx_vcn::EncodePreset::Balance;
     cfg.fullRange = s->fullRange;
     cfg.colorPrimaries = s->colorPrimaries ? s->colorPrimaries : 1u;
@@ -423,8 +457,17 @@ OSStatus openEncoderLocked(EncoderState *s) {
                 ? (static_cast<uint64_t>(plan.alignedWidth) * plan.alignedHeight * 3u)
                 : ((static_cast<uint64_t>(plan.alignedWidth) * plan.alignedHeight * 3u) / 2u);
         const uint64_t frameBytes = (frameBytesRaw + 4095u) & ~4095ull;
-        const uint64_t needBytes = plan.totalBytes + (2ull << 20);
-        const uint64_t reqFrames = (needBytes + frameBytes - 1u) / frameBytes;
+        uint64_t needBytes = plan.totalBytes + (2ull << 20);
+        uint64_t reqFrames = (needBytes + frameBytes - 1u) / frameBytes;
+        const uint64_t maxKernelArenaBytes = (656ull << 10) + 17ull * frameBytes;
+        if (cfg.pipelineDepth == 2u &&
+            (reqFrames > 16u || needBytes > maxKernelArenaBytes)) {
+            cfg.pipelineDepth = 1u;
+            if (!phx_vcn::planEncodeMemory(cfg, plan))
+                return kVTParameterErr;
+            needBytes = plan.totalBytes + (2ull << 20);
+            reqFrames = (needBytes + frameBytes - 1u) / frameBytes;
+        }
         const uint64_t slots = std::max<uint64_t>(plan.dpbSlots, reqFrames);
         uc.dpbSlots = static_cast<uint32_t>(std::min<uint64_t>(slots, 16u));
         uc.waitTimeoutMs = cfg.waitTimeoutMs;
@@ -463,6 +506,16 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
         return kVTParameterErr;
     std::lock_guard<Mutex> guard(s->lock);
 
+    const uint32_t oldBitrate = s->bitrateBps;
+    const uint32_t oldMaxBitrate = s->maxBitrateBps;
+    const uint32_t oldVbvMs = s->vbvBufferMs;
+    const double oldDrlBytes = s->dataRateLimitBytes;
+    const double oldDrlSecs = s->dataRateLimitSecs;
+    const bool oldCbr = s->cbr;
+    const bool oldConstQp = s->constantQp;
+    const uint32_t oldFps = s->fps;
+    const bool oldFpsKnown = s->fpsKnown;
+    const double oldBaseLayerFps = s->baseLayerFrameRate;
     bool rcChanged = false;
     if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
         const double v = cfNumberToDouble(value, -1.0);
@@ -482,24 +535,23 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
         s->constantQp = false;
         rcChanged = true;
     } else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
-        if (value && CFGetTypeID(value) == CFArrayGetTypeID()) {
-            CFArrayRef arr = static_cast<CFArrayRef>(value);
-            if (CFArrayGetCount(arr) >= 2) {
-                const double bytes = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 0), -1.0);
-                const double secs = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 1), -1.0);
-                if (!std::isfinite(bytes) || !std::isfinite(secs) || bytes <= 0.0 || secs <= 0.0)
-                    return kVTParameterErr;
-                const double bps = (bytes * 8.0) / secs;
-                s->maxBitrateBps = static_cast<uint32_t>(std::min(bps, 100000000.0));
-                s->dataRateLimitBytes = bytes;
-                s->dataRateLimitSecs = secs;
-                if (s->bitrateBps == 0)
-                    s->bitrateBps = s->maxBitrateBps;
-                s->vbvBufferMs =
-                    static_cast<uint32_t>(std::min(std::max(secs * 1000.0, 200.0), 4000.0));
-                rcChanged = true;
-            }
-        }
+        if (!value || CFGetTypeID(value) != CFArrayGetTypeID() ||
+            CFArrayGetCount(static_cast<CFArrayRef>(value)) < 2)
+            return kVTParameterErr;
+        CFArrayRef arr = static_cast<CFArrayRef>(value);
+        const double bytes = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 0), -1.0);
+        const double secs = cfNumberToDouble(CFArrayGetValueAtIndex(arr, 1), -1.0);
+        if (!std::isfinite(bytes) || !std::isfinite(secs) || bytes <= 0.0 || secs <= 0.0)
+            return kVTParameterErr;
+        const double bps = (bytes * 8.0) / secs;
+        s->maxBitrateBps = static_cast<uint32_t>(std::min(bps, 100000000.0));
+        s->dataRateLimitBytes = bytes;
+        s->dataRateLimitSecs = secs;
+        if (s->bitrateBps == 0)
+            s->bitrateBps = s->maxBitrateBps;
+        s->vbvBufferMs =
+            static_cast<uint32_t>(std::min(std::max(secs * 1000.0, 200.0), 4000.0));
+        rcChanged = true;
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
         const double v = cfNumberToDouble(value, -1.0);
         if (!std::isfinite(v) || v < 0 || v > INT32_MAX || std::floor(v) != v)
@@ -509,7 +561,7 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
             s->session.setGopLength(s->maxKeyInterval);
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
         const double v = cfNumberToDouble(value, -2.0);
-        if (!std::isfinite(v) || std::floor(v) != v || (v != -1.0 && v != 0.0))
+        if (!std::isfinite(v) || std::floor(v) != v || v < -1.0 || v > 1.0)
             return kVTParameterErr;
         s->maxFrameDelayCount = static_cast<int32_t>(v);
     } else if (CFEqual(key, kVTCompressionPropertyKey_BaseLayerFrameRate)) {
@@ -517,6 +569,8 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
         if (!std::isfinite(v) || v <= 0.0 || v > 240.0)
             return kVTParameterErr;
         s->baseLayerFrameRate = v;
+        if (!s->fpsKnown && v >= 1.0)
+            rcChanged = true;
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) {
         const double secs = cfNumberToDouble(value, -1.0);
         if (!std::isfinite(secs) || secs < 0)
@@ -529,6 +583,7 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
         if (v >= 1.0 && v <= 240.0) {
             s->fps = static_cast<uint32_t>(v + 0.5);
             s->fpsKnown = true;
+            rcChanged = true;
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) {
         const double q = cfNumberToDouble(value, -1.0);
@@ -607,10 +662,28 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
     }
 
     if (rcChanged && s->opened && !s->failed) {
-        const uint32_t peak = s->cbr ? s->bitrateBps : std::max(s->bitrateBps, s->maxBitrateBps);
+        if (s->pending.active)
+            emitCollectedFrameLocked(s);
+        const uint32_t target = s->bitrateBps
+                                    ? s->bitrateBps
+                                    : defaultBitrateFor(s->width, s->height, effectiveFps(s), s->isHevc);
+        const uint32_t peak = effectivePeakBps(s, target);
         const phx_vcn::RateControlMode mode =
-            s->cbr ? phx_vcn::RateControlMode::Cbr : phx_vcn::RateControlMode::Vbr;
-        if (s->session.reconfigureRateControl(s->bitrateBps, peak, mode) != 0) {
+            s->cbr ? phx_vcn::RateControlMode::Cbr
+                   : (s->constantQp ? phx_vcn::RateControlMode::ConstantQp
+                                    : phx_vcn::RateControlMode::Vbr);
+        if (s->session.reconfigureRateControl(target, peak, mode, effectiveVbvMs(s),
+                                              effectiveFps(s), 1u) != 0) {
+            s->bitrateBps = oldBitrate;
+            s->maxBitrateBps = oldMaxBitrate;
+            s->vbvBufferMs = oldVbvMs;
+            s->dataRateLimitBytes = oldDrlBytes;
+            s->dataRateLimitSecs = oldDrlSecs;
+            s->cbr = oldCbr;
+            s->constantQp = oldConstQp;
+            s->fps = oldFps;
+            s->fpsKnown = oldFpsKnown;
+            s->baseLayerFrameRate = oldBaseLayerFps;
             s->failed = true;
             return kVTVideoEncoderMalfunctionErr;
         }
@@ -629,13 +702,13 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_NumberOfPendingFrames)) {
-        int32_t zero = 0;
-        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &zero);
+        int32_t value = s->pending.active ? static_cast<int32_t>(s->session.pendingFrames()) : 0;
+        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &value);
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
-        int32_t zero = 0;
-        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &zero);
+        *static_cast<CFTypeRef *>(out) =
+            CFNumberCreate(alloc, kCFNumberSInt32Type, &s->maxFrameDelayCount);
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_BaseLayerFrameRate) && s->baseLayerFrameRate > 0.0) {
@@ -744,6 +817,9 @@ OSStatus encInvalidate(CMBaseObjectRef o) {
     if (!s)
         return noErr;
     std::lock_guard<Mutex> guard(s->lock);
+    if (s->pending.active)
+        emitCollectedFrameLocked(s);
+    s->pending = {};
     s->session.close();
     s->ownedTransport.reset();
     s->transport = nullptr;
@@ -782,14 +858,92 @@ OSStatus encStartSession(VTVideoEncoderRef e, VTEncoderSessionRef session,
     return setAcceptedPixelFormats(s);
 }
 
+void emitEncodedOutputLocked(EncoderState *s, VTEncoderFrameRef frame, CMTime pts, CMTime dur,
+                             VTEncodeInfoFlags emitFlags, int encRc,
+                             const phx_vcn::EncodeFrameOutput &out) {
+    OSStatus st = noErr;
+    CMSampleBufferRef sb = nullptr;
+    CMBlockBufferRef bb = nullptr;
+    std::vector<uint8_t> avcc;
+    if (encRc != 0 || out.annexB.empty()) {
+        st = kVTVideoEncoderMalfunctionErr;
+    } else {
+        avcc = phx_vcn_enc::annexBToLengthPrefixed(out.annexB.data(), out.annexB.size(),
+                                                   s->isHevc, true);
+        if (avcc.empty()) {
+            st = kVTVideoEncoderMalfunctionErr;
+        } else {
+            void *buf = malloc(avcc.size());
+            if (!buf) {
+                st = kVTAllocationFailedErr;
+            } else {
+                memcpy(buf, avcc.data(), avcc.size());
+                st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, buf, avcc.size(),
+                                                        kCFAllocatorMalloc, nullptr, 0, avcc.size(),
+                                                        0, &bb);
+                if (st != noErr) {
+                    free(buf);
+                } else {
+                    const CMSampleTimingInfo timing = {dur, pts, pts};
+                    const size_t sampleSize = avcc.size();
+                    st = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, s->formatDesc, 1, 1,
+                                                   &timing, 1, &sampleSize, &sb);
+                    if (st == noErr && sb) {
+                        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sb, true);
+                        if (attachments && CFArrayGetCount(attachments) > 0) {
+                            CFMutableDictionaryRef att = const_cast<CFMutableDictionaryRef>(
+                                static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0)));
+                            if (!out.isIdr)
+                                CFDictionarySetValue(att, kCMSampleAttachmentKey_NotSync,
+                                                     kCFBooleanTrue);
+                            CFDictionarySetValue(att, kCMSampleAttachmentKey_DependsOnOthers,
+                                                 out.isIdr ? kCFBooleanFalse : kCFBooleanTrue);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const OSStatus emitted = VTEncoderSessionEmitEncodedFrame(
+        s->vtSession, frame, st, emitFlags, st == noErr ? sb : nullptr);
+    if (st == noErr && sb && emitted == noErr) {
+        if (emitFlags == 0)
+            s->needsRefresh = false;
+        if (out.isIdr && CMTIME_IS_NUMERIC(pts))
+            s->lastIdrPts = pts;
+    } else {
+        s->needsRefresh = true;
+    }
+    if (sb)
+        CFRelease(sb);
+    if (bb)
+        CFRelease(bb);
+}
+
+void emitCollectedFrameLocked(EncoderState *s) {
+    if (!s->pending.active)
+        return;
+    const EncoderState::PendingVtFrame p = s->pending;
+    s->pending = {};
+    phx_vcn::EncodeFrameOutput out{};
+    const int rc = s->session.collectFrame(p.slot, out);
+    emitEncodedOutputLocked(s, p.frame, p.pts, p.dur, kVTEncodeInfo_Asynchronous, rc, out);
+}
+
 OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBufferRef img,
                         CMTime pts, CMTime dur, CFDictionaryRef frameProps,
                         VTEncodeInfoFlags *infoFlagsOut) {
     EncoderState *s = stateOf(e);
-    if (!s || !img)
+    if (!s)
         return kVTParameterErr;
 
     std::lock_guard<Mutex> guard(s->lock);
+    if (!img) {
+        if (s->pending.active)
+            emitCollectedFrameLocked(s);
+        return kVTParameterErr;
+    }
     const OSType pf = CVPixelBufferGetPixelFormatType(img);
     const bool isNv12Video = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     const bool isNv12Full = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
@@ -797,27 +951,32 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
     const bool isP010 = (pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
 
     if (!isNv12Video && !isNv12Full && !isBgra && !isP010) {
+        if (s->pending.active) emitCollectedFrameLocked(s);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
                                          nullptr);
         return noErr;
     }
     if (isP010 && !s->isHevc) {
+        if (s->pending.active) emitCollectedFrameLocked(s);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
                                          nullptr);
         return noErr;
     }
     if (CVPixelBufferGetWidth(img) < s->width || CVPixelBufferGetHeight(img) < s->height) {
+        if (s->pending.active) emitCollectedFrameLocked(s);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTParameterErr, 0, nullptr);
         return noErr;
     }
 
     const uint32_t inputDepth = isP010 ? 10u : 8u;
     if (s->bitDepthExplicit && s->bitDepth != inputDepth) {
+        if (s->pending.active) emitCollectedFrameLocked(s);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
                                          nullptr);
         return noErr;
     }
     if (s->opened && s->bitDepth != inputDepth) {
+        if (s->pending.active) emitCollectedFrameLocked(s);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTPixelTransferNotSupportedErr, 0,
                                          nullptr);
         return noErr;
@@ -855,12 +1014,14 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
 
         const OSStatus ost = openEncoderLocked(s);
         if (ost != noErr) {
+            if (s->pending.active) emitCollectedFrameLocked(s);
             s->failed = true;
             VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, ost, 0, nullptr);
             return noErr;
         }
     }
     if (s->failed) {
+        if (s->pending.active) emitCollectedFrameLocked(s);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
                                          nullptr);
         return noErr;
@@ -881,6 +1042,7 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
 
     const CVReturn lockRc = CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
     if (lockRc != kCVReturnSuccess) {
+        if (s->pending.active) emitCollectedFrameLocked(s);
         VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
                                          nullptr);
         return noErr;
@@ -898,98 +1060,63 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
         in.plane1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 1));
         in.stride1 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
+        in.plane0Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
+        in.plane1Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
     } else {
         in.format = phx_vcn::EncodePixelFormat::Nv12;
         in.plane0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 0));
         in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
         in.plane1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 1));
         in.stride1 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
+        in.plane0Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
+        in.plane1Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
+    }
+
+    if (s->session.pipelineDepth() >= 2u) {
+        const uint32_t framesBefore = s->session.framesEncoded();
+        uint32_t newSlot = 0;
+        const int subRc = s->session.submitFrame(in, newSlot);
+        CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+        if (s->pending.active)
+            emitCollectedFrameLocked(s);
+        if (subRc != 0) {
+            s->needsRefresh = true;
+            VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
+                                             nullptr);
+            if (infoFlagsOut)
+                *infoFlagsOut = 0;
+            return noErr;
+        }
+        if (framesBefore == 0 || in.forceKeyFrame) {
+            s->needsRefresh = false;
+            if (CMTIME_IS_NUMERIC(pts))
+                s->lastIdrPts = pts;
+        }
+        s->pending = {true, newSlot, frame, pts, dur};
+        if (infoFlagsOut)
+            *infoFlagsOut = kVTEncodeInfo_Asynchronous;
+        return noErr;
     }
 
     phx_vcn::EncodeFrameOutput out{};
     const int encRc = s->session.encodeFrame(in, out);
     CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
-
-    // VCN advances its reference before packaging and VT delivery. If this
-    // frame cannot be delivered, the decoder cannot use it as a reference.
-    s->needsRefresh = true;
-    if (encRc != 0 || out.annexB.empty()) {
-        VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
-                                         nullptr);
-        return noErr;
-    }
-
-    const std::vector<uint8_t> avcc =
-        phx_vcn_enc::annexBToLengthPrefixed(out.annexB.data(), out.annexB.size(), s->isHevc, true);
-    if (avcc.empty()) {
-        VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTVideoEncoderMalfunctionErr, 0,
-                                         nullptr);
-        return noErr;
-    }
-
-    void *buf = malloc(avcc.size());
-    if (!buf) {
-        VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, kVTAllocationFailedErr, 0, nullptr);
-        return noErr;
-    }
-    memcpy(buf, avcc.data(), avcc.size());
-
-    CMBlockBufferRef bb = nullptr;
-    OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, buf, avcc.size(),
-                                                     kCFAllocatorMalloc, nullptr, 0, avcc.size(),
-                                                     0, &bb);
-    if (st != noErr) {
-        free(buf);
-        VTEncoderSessionEmitEncodedFrame(s->vtSession, frame, st, 0, nullptr);
-        return noErr;
-    }
-
-    CMSampleBufferRef sb = nullptr;
-    const CMSampleTimingInfo timing = {
-        .duration = dur,
-        .presentationTimeStamp = pts,
-        .decodeTimeStamp = pts,  // IPPP: DTS == PTS
-    };
-    const size_t sampleSize = avcc.size();
-    st = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, s->formatDesc, 1, 1, &timing, 1,
-                                   &sampleSize, &sb);
-    if (st == noErr && sb) {
-        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sb, true);
-        if (attachments && CFArrayGetCount(attachments) > 0) {
-            CFMutableDictionaryRef att = const_cast<CFMutableDictionaryRef>(
-                static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0)));
-            // NullMoth keyframe sync-flag fix (nvencvt.c): Apple's encoders set NotSync=true ONLY
-            // on non-keyframes and leave kCMSampleAttachmentKey_NotSync ABSENT on keyframes.
-            if (!out.isIdr)
-                CFDictionarySetValue(att, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
-            CFDictionarySetValue(att, kCMSampleAttachmentKey_DependsOnOthers,
-                                 out.isIdr ? kCFBooleanFalse : kCFBooleanTrue);
-        }
-    }
-
-    const OSStatus emitted = VTEncoderSessionEmitEncodedFrame(
-        s->vtSession, frame, st, 0, st == noErr ? sb : nullptr);
-    if (st == noErr && sb && emitted == noErr) {
-        s->needsRefresh = false;
-        if (out.isIdr)
-            s->lastIdrPts = pts;
-    }
-    if (sb)
-        CFRelease(sb);
-    if (bb)
-        CFRelease(bb);
-
+    emitEncodedOutputLocked(s, frame, pts, dur, 0, encRc, out);
     if (infoFlagsOut)
-        *infoFlagsOut = 0;  // synchronous emit
-    // Frame token ownership was transferred to VideoToolbox by VTEncoderSessionEmitEncodedFrame;
-    // always return noErr so VT never attempts to double-claim/fail the same token.
+        *infoFlagsOut = 0;
     return noErr;
 }
 
 OSStatus encCompleteFrames(VTVideoEncoderRef e, CMTime until) {
-    (void)e;
-    (void)until;
-    return noErr;  // all frames are emitted synchronously in encodeFrame
+    EncoderState *s = stateOf(e);
+    if (!s)
+        return noErr;
+    std::lock_guard<Mutex> guard(s->lock);
+    if (s->pending.active &&
+        (!CMTIME_IS_NUMERIC(until) || !CMTIME_IS_NUMERIC(s->pending.pts) ||
+         CMTimeCompare(s->pending.pts, until) <= 0))
+        emitCollectedFrameLocked(s);
+    return noErr;
 }
 
 OSStatus encCopySupportedProps(VTVideoEncoderRef e, CFDictionaryRef *out) {

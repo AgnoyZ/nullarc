@@ -54,6 +54,10 @@ public:
     int pollReturn = 1;
     int waitBoundedReturn = 1;
     uint32_t waitBoundedCalls = 0;
+    bool holdCompletion = false;
+    bool directUploadSupported = false;
+    DirectUploadSource *directUpload = nullptr;
+    uint32_t closeSawPending = 0;
     uint8_t allocFill = 0u;
     uint32_t syntheticPadBytes = 8u;
     std::vector<SubmittedIb> submissions;
@@ -88,7 +92,14 @@ public:
 
     void flushCpuWrites(const Buffer &b, uint64_t off, uint64_t len) override {
         assert(off <= b.size && len <= b.size - off);
+        if (directUpload && off == 0 && directUpload->lumaBytes + directUpload->chromaBytes <= len) {
+            directUpload->consumed = true;
+            directUpload = nullptr;
+        }
     }
+    void armDirectUpload(DirectUploadSource *source) override { directUpload = source; }
+    void clearDirectUpload() override { directUpload = nullptr; }
+    bool supportsDirectUpload() const override { return directUploadSupported; }
 
     int readback(const Buffer &b, uint64_t off, uint64_t len) override {
         assert(off <= b.size && len <= b.size - off);
@@ -190,6 +201,14 @@ public:
                 assert(pkgBytes == 24u);  // VCN4: 2 header + 4 payload dwords
             } else if (pkg.cmd == kOpEncode) {
                 isEncode = true;
+            } else if (pkg.cmd == kOpCloseSession) {
+                closeSawPending = static_cast<uint32_t>(std::count_if(
+                    submissions.begin(), submissions.end(), [](const SubmittedIb &prior) {
+                        return std::any_of(prior.pkgs.begin(), prior.pkgs.end(),
+                                           [](const ParsedPackage &entry) {
+                                               return entry.cmd == kOpEncode;
+                                           });
+                    }));
             }
 
             rec.pkgs.push_back(std::move(pkg));
@@ -240,7 +259,7 @@ public:
 
     int isComplete(uint32_t seq) override {
         (void)seq;
-        return pollReturn;
+        return holdCompletion ? 0 : pollReturn;
     }
 
     int waitBounded(uint32_t seq, uint32_t timeoutMs) override {
@@ -266,6 +285,140 @@ public:
         return n;
     }
 };
+
+void testAsyncDoubleBuffering() {
+    MockEncodeTransport transport;
+    EncodeSession session;
+    EncodeConfig cfg{};
+    cfg.codec = Codec::Hevc;
+    cfg.width = 256;
+    cfg.height = 256;
+    cfg.pipelineDepth = 2;
+    cfg.gopLength = 8;
+    assert(session.open(transport, cfg) == 0);
+    assert(session.pipelineDepth() == 2u);
+    std::vector<uint8_t> y(cfg.width * cfg.height, 0x41u);
+    std::vector<uint8_t> uv(cfg.width * (cfg.height / 2u), 0x82u);
+    EncodeFrameInput in{EncodePixelFormat::Nv12, y.data(), cfg.width, uv.data(), cfg.width, false};
+    transport.holdCompletion = true;
+    uint32_t slot0 = 9u, slot1 = 9u;
+    assert(session.submitFrame(in, slot0) == 0);
+    assert(session.submitFrame(in, slot1) == 0);
+    assert(slot0 != slot1 && session.pendingFrames() == 2u);
+    assert(session.reconfigureRateControl(3000000u, 4000000u, RateControlMode::Vbr) == -EBUSY);
+    uint32_t slot2 = 9u;
+    assert(session.submitFrame(in, slot2) == -EAGAIN);
+    const SubmittedIb &ib0 = transport.submissions[1];
+    const SubmittedIb &ib1 = transport.submissions[2];
+    uint64_t luma[2] = {}, bitstream[2] = {}, feedback[2] = {};
+    uint32_t rec[2] = {};
+    const SubmittedIb *ibs[] = {&ib0, &ib1};
+    for (uint32_t i = 0; i < 2; ++i) {
+        for (const auto &pkg : ibs[i]->pkgs) {
+            if (pkg.cmd == kCmdEncParams) {
+                luma[i] = (static_cast<uint64_t>(pkg.payload[2]) << 32) | pkg.payload[3];
+                rec[i] = pkg.payload[10];
+            } else if (pkg.cmd == kCmdBitstream) {
+                bitstream[i] = (static_cast<uint64_t>(pkg.payload[1]) << 32) | pkg.payload[2];
+            } else if (pkg.cmd == kCmdFeedback) {
+                feedback[i] = (static_cast<uint64_t>(pkg.payload[1]) << 32) | pkg.payload[2];
+            }
+        }
+    }
+    assert(luma[0] != luma[1] && bitstream[0] != bitstream[1] && feedback[0] != feedback[1]);
+    assert(rec[0] == 0u && rec[1] == 1u);
+    transport.holdCompletion = false;
+    EncodeFrameOutput out{};
+    assert(session.collectFrame(slot0, out) == 0 && out.frameIndex == 0u && out.annexB.size() > 64u);
+    assert(session.pendingFrames() == 1u);
+    assert(session.collectFrame(slot1, out) == 0 && out.frameIndex == 1u && out.poc == 1u);
+    assert(session.pendingFrames() == 0u);
+    transport.holdCompletion = true;
+    uint32_t closeSlot = 0;
+    assert(session.submitFrame(in, closeSlot) == 0);
+    transport.holdCompletion = false;
+    const size_t beforeClose = transport.submissions.size();
+    session.close();
+    assert(transport.submissions.size() == beforeClose + 1u);
+    assert(transport.closeSawPending == 3u);
+    assert(transport.liveAllocs() == 0u);
+    const auto &closeIb = transport.submissions.back();
+    bool hasClose = false;
+    for (const auto &pkg : closeIb.pkgs)
+        hasClose |= pkg.cmd == kOpCloseSession;
+    assert(hasClose);
+}
+
+void testDirectUploadAndFallback() {
+    MockEncodeTransport transport;
+    transport.directUploadSupported = true;
+    EncodeSession session;
+    EncodeConfig cfg{};
+    cfg.codec = Codec::Hevc;
+    cfg.width = 256;
+    cfg.height = 256;
+    assert(session.open(transport, cfg) == 0);
+    const EncodeMemoryPlan &plan = session.memoryPlan();
+    std::vector<uint8_t> contiguous(plan.inputLumaSize + plan.inputChromaSize, 0x5Au);
+    EncodeFrameInput direct{EncodePixelFormat::Nv12, contiguous.data(), plan.inputRowBytes,
+                            contiguous.data() + plan.inputLumaSize, plan.inputRowBytes, false};
+    direct.plane0Bytes = plan.inputLumaSize;
+    direct.plane1Bytes = plan.inputChromaSize;
+    transport.allocs[2]->mem.assign(plan.inputLumaSize + plan.inputChromaSize, 0xA5u);
+    EncodeFrameOutput out{};
+    assert(session.encodeFrame(direct, out) == 0 && out.directUploadUsed);
+    assert(std::all_of(transport.allocs[2]->mem.begin(), transport.allocs[2]->mem.end(),
+                       [](uint8_t b) { return b == 0xA5u; }));
+    session.close();
+
+    MockEncodeTransport p010Transport;
+    p010Transport.directUploadSupported = true;
+    EncodeSession p010Session;
+    cfg.bitDepth = 10u;
+    assert(p010Session.open(p010Transport, cfg) == 0);
+    const EncodeMemoryPlan &p010Plan = p010Session.memoryPlan();
+    std::vector<uint8_t> p010Luma(p010Plan.inputLumaSize, 0x61u);
+    std::vector<uint8_t> p010Chroma(p010Plan.inputChromaSize, 0x72u);
+    EncodeFrameInput p010{EncodePixelFormat::P010, p010Luma.data(), p010Plan.inputRowBytes,
+                          p010Chroma.data(), p010Plan.inputRowBytes, false};
+    p010.plane0Bytes = p010Plan.inputLumaSize;
+    p010.plane1Bytes = p010Plan.inputChromaSize;
+    assert(p010Session.encodeFrame(p010, out) == 0 && out.directUploadUsed);
+    assert(std::all_of(p010Transport.allocs[2]->mem.begin(), p010Transport.allocs[2]->mem.end(),
+                       [](uint8_t b) { return b == 0u; }));
+    p010Session.close();
+
+    MockEncodeTransport fallbackTransport;
+    fallbackTransport.directUploadSupported = true;
+    EncodeSession fallback;
+    cfg.bitDepth = 8u;
+    cfg.width = 1920;
+    cfg.height = 1080;
+    assert(fallback.open(fallbackTransport, cfg) == 0);
+    std::vector<uint8_t> y(cfg.width * cfg.height, 0x19u);
+    std::vector<uint8_t> uv(cfg.width * (cfg.height / 2u), 0x37u);
+    EncodeFrameInput unaligned{EncodePixelFormat::Nv12, y.data(), cfg.width, uv.data(), cfg.width, false};
+    assert(fallback.encodeFrame(unaligned, out) == 0 && !out.directUploadUsed);
+    const auto &input = fallbackTransport.allocs[2]->mem;
+    const auto &fallbackPlan = fallback.memoryPlan();
+    assert(input[(cfg.height - 1u) * fallbackPlan.inputRowBytes] == 0x19u);
+    assert(input[(cfg.height) * fallbackPlan.inputRowBytes] == 0x19u);
+    fallback.close();
+
+    MockEncodeTransport mismatchTransport;
+    mismatchTransport.directUploadSupported = true;
+    EncodeSession mismatch;
+    cfg.bitDepth = 8u;
+    cfg.width = 256u;
+    cfg.height = 256u;
+    assert(mismatch.open(mismatchTransport, cfg) == 0);
+    std::vector<uint8_t> strideY(257u * cfg.height, 0x44u);
+    std::vector<uint8_t> strideUv(257u * cfg.height / 2u, 0x66u);
+    EncodeFrameInput mismatched{EncodePixelFormat::Nv12, strideY.data(), 257u,
+                                strideUv.data(), 257u, false};
+    assert(mismatch.encodeFrame(mismatched, out) == 0 && !out.directUploadUsed);
+    mismatch.close();
+}
 
 void testMemoryPlan() {
     EncodeConfig cfg{};
@@ -1230,6 +1383,17 @@ void testVbvClampAndCeilFps() {
         }
     }
     assert(sawRcLayerInit);
+    const EncodeConfig old = session.config();
+    assert(session.reconfigureRateControl(12000000u, 18000000u, RateControlMode::Cbr,
+                                          750u, 60000u, 1001u) == 0);
+    assert(session.config().vbvBufferMs == 750u);
+    assert(session.config().fpsNum == 60000u && session.config().fpsDen == 1001u);
+    const EncodeConfig updated = session.config();
+    transport.failNextSubmit = true;
+    assert(session.reconfigureRateControl(9000000u, 11000000u, RateControlMode::Vbr,
+                                          300u, 24u, 1u) == -EIO);
+    assert(memcmp(&session.config(), &updated, sizeof(updated)) == 0);
+    assert(memcmp(&old, &session.config(), sizeof(old)) != 0);
     session.close();
     assert(transport.liveAllocs() == 0u);
 }
@@ -1266,6 +1430,8 @@ int main() {
     testAnnexBAndBgraConversion();
     testEncodeSessionFlow(Codec::H264);
     testEncodeSessionFlow(Codec::Hevc);
+    testAsyncDoubleBuffering();
+    testDirectUploadAndFallback();
     testInputSurfacePatterns();
     testHevcMain10P010Flow();
     testWaitBoundedContract();

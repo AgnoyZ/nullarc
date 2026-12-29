@@ -198,6 +198,9 @@ public:
     void armDirectReadback(DirectReadbackTarget *target) override;
     void clearDirectReadback() override;
     bool supportsDirectReadback() const override { return true; }
+    void armDirectUpload(DirectUploadSource *source) override;
+    void clearDirectUpload() override;
+    bool supportsDirectUpload() const override { return true; }
     int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) override;
     int isComplete(uint32_t seq) override;
     // One bounded kernel-side wait, used by DecodeSession only once its userspace polling budget is
@@ -245,6 +248,7 @@ private:
     // selector 126; everything larger goes through selector 127 with the staging BO, falling back
     // to the 126 loop when the kernel does not speak 127.
     int arenaIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena);
+    int arenaIoFrom(LiveBuffer &b, uint64_t off, uint64_t len, const uint8_t *src);
     int arenaIoTo(LiveBuffer &b, uint64_t off, uint64_t len, uint8_t *dst);
     // Selector 126 only: one call, one drain per <= PHXN_VCN_ARENA_IO_MAX bytes.
     int arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena,
@@ -289,6 +293,7 @@ private:
     Buffer ib_{};
     // Borrowed single-frame direct-output target armed by CvPixelBufferBackend; never owned here.
     DirectReadbackTarget *directTarget_ = nullptr;
+    DirectUploadSource *directUpload_ = nullptr;
 };
 
 // NVMTL_VCNVT=1 (canonical) or legacy NVMTL_VCN_VT=1 / NMXVT=1 / PHXVCNVT_REAL=1 enables the

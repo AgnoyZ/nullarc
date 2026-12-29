@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <memory>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -60,6 +61,15 @@ public:
     uint32_t lastCtxSwizzle = 0;
     bool failSubmit = false;
     bool failAllocate = false;
+    bool failNextRcReinit = false;
+    uint32_t lastRcTargetBps = 0;
+    uint32_t lastRcPeakBps = 0;
+    uint32_t lastRcFpsNum = 0;
+    uint32_t lastRcFpsDen = 0;
+    uint32_t lastRcVbvBits = 0;
+    uint32_t lastLowLatency = 0;
+    std::vector<uint64_t> submittedBitstreamVas;
+    std::vector<uint64_t> submittedFeedbackVas;
 
     Buffer allocate(uint64_t size, uint32_t alignment) override {
         if (failAllocate)
@@ -101,6 +111,7 @@ public:
         uint32_t picType = kPicTypeI;
         uint64_t bsVa = 0;
         uint64_t fbVa = 0;
+        bool initRc = false;
 
         while (pos < dwords) {
             const uint32_t bytes = ib[pos];
@@ -113,6 +124,17 @@ public:
                 bsVa = (static_cast<uint64_t>(ib[pos + 3u]) << 32) | ib[pos + 4u];
             else if (cmd == kCmdFeedback)
                 fbVa = (static_cast<uint64_t>(ib[pos + 3u]) << 32) | ib[pos + 4u];
+            else if (cmd == kCmdRcLayerInit) {
+                lastRcTargetBps = ib[pos + 2u];
+                lastRcPeakBps = ib[pos + 3u];
+                lastRcFpsNum = ib[pos + 4u];
+                lastRcFpsDen = ib[pos + 5u];
+                lastRcVbvBits = ib[pos + 6u];
+            } else if (cmd == kCmdEncLatency) {
+                lastLowLatency = ib[pos + 2u];
+            } else if (cmd == kOpInitRc) {
+                initRc = true;
+            }
             else if (cmd == kCmdInputFormat) {
                 lastInputBitDepth = ib[pos + 2u + 5u];
                 lastInputPacking = ib[pos + 2u + 6u];
@@ -125,8 +147,14 @@ public:
             pos += bytes / 4u;
         }
 
+        if (initRc && failNextRcReinit) {
+            failNextRcReinit = false;
+            return -5;
+        }
         if (isEncode) {
             encodeCount++;
+            submittedBitstreamVas.push_back(bsVa);
+            submittedFeedbackVas.push_back(fbVa);
             Alloc *bs = findAlloc(bsVa);
             Alloc *fb = findAlloc(fbVa);
             assert(bs != nullptr && fb != nullptr);
@@ -169,6 +197,8 @@ struct EmittedSample {
     FourCharCode subType = 0;
     size_t dataBytes = 0;
     uint8_t firstNalByte = 0;
+    CMTime pts = kCMTimeInvalid;
+    VTEncodeInfoFlags infoFlags = 0;
 };
 
 struct CaptureCtx {
@@ -212,7 +242,7 @@ static std::vector<std::vector<uint8_t>> parameterSetsFromFormat(CMFormatDescrip
     return out;
 }
 
-void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
+void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags infoFlags,
                     CMSampleBufferRef sb) {
     auto *ctx = static_cast<CaptureCtx *>(refCon);
     ctx->lastStatus = status;
@@ -221,6 +251,8 @@ void onEncodedFrame(void *refCon, void *, OSStatus status, VTEncodeInfoFlags,
         return;
 
     EmittedSample es{};
+    es.infoFlags = infoFlags;
+    es.pts = CMSampleBufferGetPresentationTimeStamp(sb);
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
     assert(fmt != nullptr);
     es.subType = CMFormatDescriptionGetMediaSubType(fmt);
@@ -567,6 +599,236 @@ void runHevcMain10Session(VtMockEncodeTransport &transport) {
     assert(transport.lastInputPacking == kColorPackingP010);
     assert(transport.lastOutputBitDepth == kColorBitDepth10);
     assert(transport.lastCtxSwizzle == kRecSwizzle10BitVcn4);
+}
+
+static CFNumberRef number(double value) {
+    return CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &value);
+}
+
+static void setMaxDelay(VTCompressionSessionRef session, double value) {
+    CFNumberRef n = number(value);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, n) == noErr);
+    CFRelease(n);
+}
+
+static int32_t copiedInt(VTCompressionSessionRef session, CFStringRef key) {
+    CFTypeRef value = nullptr;
+    assert(VTSessionCopyProperty(session, key, kCFAllocatorDefault, &value) == noErr);
+    int32_t result = 0;
+    assert(CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt32Type, &result));
+    CFRelease(value);
+    return result;
+}
+
+static VTCompressionSessionRef createTestSession(FourCharCode codec, CaptureCtx *cap) {
+    const void *keys[] = {kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder};
+    const void *values[] = {kCFBooleanTrue};
+    CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    VTCompressionSessionRef session = nullptr;
+    assert(VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360, codec, spec, nullptr,
+                                      kCFAllocatorDefault, &onEncodedFrame, cap, &session) == noErr);
+    CFRelease(spec);
+    assert(session != nullptr);
+    return session;
+}
+
+static void runP2AsyncAndRateControlTests(VtMockEncodeTransport &transport) {
+    {
+        CaptureCtx cap;
+        auto session = createTestSession(kCMVideoCodecType_H264, &cap);
+        const double badValues[] = {-2.0, 2.0, 1.5, std::numeric_limits<double>::quiet_NaN()};
+        for (double badValue : badValues) {
+            CFNumberRef bad = number(badValue);
+            assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, bad) ==
+                   kVTParameterErr);
+            CFRelease(bad);
+        }
+        for (double accepted : {0.0, 1.0, -1.0}) {
+            setMaxDelay(session, accepted);
+            assert(copiedInt(session, kVTCompressionPropertyKey_MaxFrameDelayCount) ==
+                   static_cast<int32_t>(accepted));
+        }
+        CFRelease(session);
+    }
+    for (FourCharCode codec : {kCMVideoCodecType_H264, kCMVideoCodecType_HEVC}) {
+        for (int32_t delay : {1, -1}) {
+            CaptureCtx cap;
+            auto session = createTestSession(codec, &cap);
+            setMaxDelay(session, delay);
+            assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+            std::vector<VTEncodeInfoFlags> flags;
+            const size_t vaStart = transport.submittedBitstreamVas.size();
+            for (int i = 0; i < 4; ++i) {
+                auto pb = makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                VTEncodeInfoFlags info = 0;
+                assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(i, 30),
+                                                       CMTimeMake(1, 30), nullptr, nullptr, &info) == noErr);
+                flags.push_back(info);
+                CVPixelBufferRelease(pb);
+                assert(copiedInt(session, kVTCompressionPropertyKey_NumberOfPendingFrames) == 1);
+                assert(cap.samples.size() == static_cast<size_t>(i));
+            }
+            assert((flags[0] & kVTEncodeInfo_Asynchronous) != 0);
+            assert(cap.samples.size() == 3u);
+            assert(cap.samples[0].pts.value == 0 && cap.samples[0].pts.timescale == 30);
+            assert(!cap.samples[0].hasNotSyncKey && cap.samples[0].hasDependsKey &&
+                   !cap.samples[0].dependsValue);
+            assert(transport.submittedBitstreamVas[vaStart] !=
+                   transport.submittedBitstreamVas[vaStart + 1]);
+            assert(transport.submittedFeedbackVas[vaStart] !=
+                   transport.submittedFeedbackVas[vaStart + 1]);
+            assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+            assert(cap.samples.size() == 4u);
+            for (int i = 0; i < 4; ++i) {
+                assert(cap.samples[i].pts.value == i);
+                if (i > 0)
+                    assert(cap.samples[i].hasNotSyncKey && cap.samples[i].dependsValue);
+            }
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+    }
+
+    {
+        CaptureCtx cap;
+        auto session = createTestSession(kCMVideoCodecType_H264, &cap);
+        setMaxDelay(session, 1);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+        auto pb = makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        VTEncodeInfoFlags info = 0;
+        assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                               nullptr, nullptr, &info) == noErr);
+        CVPixelBufferRelease(pb);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+        assert(cap.samples.size() == 1u);
+    }
+
+    {
+        CaptureCtx cap;
+        auto session = createTestSession(kCMVideoCodecType_H264, &cap);
+        setMaxDelay(session, 1);
+        CFNumberRef seconds = number(1.0);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                                    seconds) == noErr);
+        CFRelease(seconds);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+        const double times[] = {0.0, 0.033, 0.066, 1.05};
+        for (double t : times) {
+            auto pb = makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMakeWithSeconds(t, 1000),
+                                                   CMTimeMake(1, 30), nullptr, nullptr, nullptr) == noErr);
+            CVPixelBufferRelease(pb);
+        }
+        assert(VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr);
+        assert(cap.samples.size() == 4u);
+        assert(!cap.samples[0].hasNotSyncKey && cap.samples[1].hasNotSyncKey &&
+               cap.samples[2].hasNotSyncKey && !cap.samples[3].hasNotSyncKey);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+
+    {
+        CaptureCtx cap;
+        auto session = createTestSession(kCMVideoCodecType_H264, &cap);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) == noErr);
+        setMaxDelay(session, 1);
+        int32_t bitrate = 4000000;
+        CFNumberRef br = CFNumberCreate(nullptr, kCFNumberSInt32Type, &bitrate);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br) == noErr);
+        CFRelease(br);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+        auto pb = makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                               nullptr, nullptr, nullptr) == noErr);
+        CVPixelBufferRelease(pb);
+        assert(transport.lastLowLatency == 1000u);
+        assert(transport.lastRcPeakBps == 5000000u && transport.lastRcVbvBits == 800000u);
+        assert(copiedInt(session, kVTCompressionPropertyKey_NumberOfPendingFrames) == 0);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+
+    {
+        CaptureCtx cap;
+        auto session = createTestSession(kCMVideoCodecType_H264, &cap);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+                                    number(4000000.0)) == noErr);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+        auto pb = makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                               nullptr, nullptr, nullptr) == noErr);
+        CVPixelBufferRelease(pb);
+        assert(transport.lastRcPeakBps == 6000000u && transport.lastRcVbvBits == 4000000u);
+        int32_t fps = 60;
+        CFNumberRef fpsNum = CFNumberCreate(nullptr, kCFNumberSInt32Type, &fps);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum) == noErr);
+        CFRelease(fpsNum);
+        assert(transport.lastRcFpsNum == 60u && transport.lastRcFpsDen == 1u);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+
+    {
+        CaptureCtx cap;
+        auto session = createTestSession(kCMVideoCodecType_H264, &cap);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue) == noErr);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+                                    number(4000000.0)) == noErr);
+        double limitsData[] = {1000000.0, 1.0};
+        CFNumberRef bytes = number(limitsData[0]);
+        CFNumberRef secs = number(limitsData[1]);
+        const void *items[] = {bytes, secs};
+        CFArrayRef limits = CFArrayCreate(nullptr, items, 2, &kCFTypeArrayCallBacks);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits) == noErr);
+        CFRelease(limits);
+        CFRelease(bytes);
+        CFRelease(secs);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+        auto pb = makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                               nullptr, nullptr, nullptr) == noErr);
+        CVPixelBufferRelease(pb);
+        assert(transport.lastRcPeakBps == 8000000u && transport.lastRcVbvBits == 4000000u);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+
+    {
+        CaptureCtx cap;
+        auto session = createTestSession(kCMVideoCodecType_H264, &cap);
+        setMaxDelay(session, 1);
+        assert(VTCompressionSessionPrepareToEncodeFrames(session) == noErr);
+        auto pb = makeTestPixelBuffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        assert(VTCompressionSessionEncodeFrame(session, pb, CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                               nullptr, nullptr, nullptr) == noErr);
+        CVPixelBufferRelease(pb);
+        double limitsData[] = {750000.0, 0.5};
+        CFNumberRef bytes = number(limitsData[0]);
+        CFNumberRef secs = number(limitsData[1]);
+        const void *items[] = {bytes, secs};
+        CFArrayRef limits = CFArrayCreate(nullptr, items, 2, &kCFTypeArrayCallBacks);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits) == noErr);
+        CFRelease(limits);
+        CFRelease(bytes);
+        CFRelease(secs);
+        assert(cap.samples.size() == 1u);
+        assert(transport.lastRcPeakBps == 12000000u && transport.lastRcVbvBits == 6000000u);
+        int32_t fps = 60;
+        CFNumberRef fpsNum = CFNumberCreate(nullptr, kCFNumberSInt32Type, &fps);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum) == noErr);
+        CFRelease(fpsNum);
+        assert(transport.lastRcFpsNum == 60u);
+        const int32_t previous = copiedInt(session, kVTCompressionPropertyKey_AverageBitRate);
+        transport.failNextRcReinit = true;
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+                                    number(9000000.0)) == kVTVideoEncoderMalfunctionErr);
+        assert(copiedInt(session, kVTCompressionPropertyKey_AverageBitRate) == previous);
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
 }
 
 // Stage 3C-2 regression: encEncodeFrame() MUST return noErr after calling
@@ -1243,6 +1505,7 @@ static void runProductionLateAllowed(const char *processName, LateRegisterFn nmx
     runCodecSession(kCMVideoCodecType_H264, transport);
     runCodecSession(kCMVideoCodecType_HEVC, transport);
     runHevcMain10Session(transport);
+    runP2AsyncAndRateControlTests(transport);
     runResolutionMatrix(transport);
 
     // LTRC + RequireHardware still fails -12902 before selection; the normal non-LTRC fallback
@@ -1626,6 +1889,7 @@ int main(int argc, char **argv) {
     runCodecSession(kCMVideoCodecType_H264, transport);
     runCodecSession(kCMVideoCodecType_HEVC, transport);
     runHevcMain10Session(transport);
+    runP2AsyncAndRateControlTests(transport);
     runEncoderErrorPathTokenContract(transport);
     runResolutionMatrix(transport);
     runForcedFallbackAfterLtrc(transport, calls);

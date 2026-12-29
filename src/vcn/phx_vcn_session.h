@@ -89,6 +89,21 @@ public:
     virtual void clearDirectReadback() {}
     virtual bool supportsDirectReadback() const { return false; }
 
+    // Borrowed single-frame source planes for a direct arena upload. The owner keeps them
+    // locked until flushCpuWrites returns and clears the source on every exit path.
+    struct DirectUploadSource {
+        const uint8_t *luma = nullptr;
+        uint64_t lumaBytes = 0;
+        const uint8_t *chroma = nullptr;
+        uint64_t chromaOffsetInSurface = 0;
+        uint64_t chromaBytes = 0;
+        bool contiguous = false;
+        bool consumed = false;
+    };
+    virtual void armDirectUpload(DirectUploadSource *source) { (void)source; }
+    virtual void clearDirectUpload() {}
+    virtual bool supportsDirectUpload() const { return false; }
+
     // Submits the IB (little-endian dwords) to the decode ring. On success returns 0 and stores a
     // sequence number the transport will report complete exactly when this IB has retired.
     virtual int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) = 0;
