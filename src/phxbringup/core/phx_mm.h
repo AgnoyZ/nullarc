@@ -202,7 +202,7 @@ public:
     // Zombies released per pass outside the lock. The live kext moved 32 Zombie structs (Bo + seq) on its stack;
     // a Bo here carries more (the Uma mirror, the handle), so the batch is 8 Bo (<= 1024 bytes: G4's frame cap)
     // and reapLocked loops until the list stops yielding: same bounded stack, same "no sleep under the lock".
-    static constexpr uint32_t kZombieBatch = 8;
+    static constexpr uint32_t kZombieBatch = 4;
 
     BoTable();
     // `budget` is the shared all-client wired counter (#17); may be NULL (no cap, no accounting).
