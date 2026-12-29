@@ -70,7 +70,41 @@ struct nvmtl_native_cmdsched {
     int quarantined;
     int diag_valid;
     nvmtl_native_hang_diag diag;
+    nvmtl_native_gfx11_guardrail_policy guardrail_policy;
 };
+
+static int sched_validate_pm4_ib(const uint32_t *ib, uint32_t dwords);
+static int sched_ib_has_coherency_packet(const uint32_t *ib,uint32_t dwords){uint32_t p=0;while(p<dwords){uint32_t h=ib[p],op=(h>>8)&0xFFu,c=(h>>16)&0x3FFFu;if(op==NVMTL_NATIVE_PM4_OP_ACQUIRE_MEM||op==NVMTL_NATIVE_PM4_OP_RELEASE_MEM)return 1;p+=c+2u;}return 0;}
+
+nvmtl_native_status nvmtl_native_cmdsched_validate_guardrails(
+    const nvmtl_native_gfx11_guardrail_policy *policy,
+    const nvmtl_native_guardrail_submission *sub, const uint32_t *ib, uint32_t ib_dwords)
+{
+    if (!policy || !sub || !ib || ib_dwords == 0u) return NVMTL_NATIVE_ERR_INVALID;
+    if (!sched_validate_pm4_ib(ib, ib_dwords)) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_PM4;
+    if (sub->is_compute) {
+        if ((sub->wave_size != 32u && sub->wave_size != 64u) || (policy->enforce_wave32_interlock && sub->wave_size != 32u)) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_WAVE32;
+        uint32_t max_threads = policy->max_threads_per_group ? policy->max_threads_per_group : 1024u;
+        if (sub->threads_per_group == 0u || sub->threads_per_group > max_threads ||
+            sub->grid_x == 0u || sub->grid_y == 0u || sub->grid_z == 0u) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_DISPATCH;
+        uint32_t waves = (sub->threads_per_group + sub->wave_size - 1u) / sub->wave_size;
+        if (policy->max_waves > 0u && waves > policy->max_waves) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_DISPATCH;
+    }
+    if (policy->enforce_uma_coherency) {
+        if (sub->n_bo_gpuvas > 0u && !sub->bo_gpuvas) return NVMTL_NATIVE_ERR_INVALID;
+        for (uint32_t i = 0u; i < sub->n_bo_gpuvas; i++)
+            if (sub->bo_gpuvas[i] >= 0x100000000ull && (!sub->has_coherency_packet || !sched_ib_has_coherency_packet(ib, ib_dwords))) return (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_UMA_COH;
+    }
+    return NVMTL_NATIVE_OK;
+}
+
+nvmtl_native_status nvmtl_native_cmdsched_set_guardrails(
+    nvmtl_native_cmdsched *sched, const nvmtl_native_gfx11_guardrail_policy *policy)
+{
+    if (!sched || !policy || policy->max_threads_per_group > 1024u) return NVMTL_NATIVE_ERR_INVALID;
+    sched->guardrail_policy = *policy;
+    return NVMTL_NATIVE_OK;
+}
 
 /* ---- Small helpers --------------------------------------------------------------------------------------------- */
 
@@ -522,6 +556,21 @@ nvmtl_native_status nvmtl_native_cmdsched_submit(nvmtl_native_cmdsched *sched,
         sched->stats.reject_malformed_ib++;
         sched->stats.submits_rejected++;
         return NVMTL_NATIVE_ERR_INVALID;
+    }
+    int policy_active = sched->guardrail_policy.enforce_wave32_interlock ||
+                        sched->guardrail_policy.enforce_uma_coherency ||
+                        sched->guardrail_policy.max_threads_per_group ||
+                        sched->guardrail_policy.max_waves;
+    if (desc->guardrails || policy_active) {
+        nvmtl_native_status gr = desc->guardrails ?
+            nvmtl_native_cmdsched_validate_guardrails(&sched->guardrail_policy, desc->guardrails, desc->ib, desc->ib_dwords) :
+            (nvmtl_native_status)NVMTL_NATIVE_ERR_GUARDRAIL_PM4;
+        if (gr != NVMTL_NATIVE_OK) {
+            sched->stats.guardrail_rejections++;
+            sched->stats.last_guardrail_rejection = (nvmtl_native_guardrail_error)gr;
+            sched->stats.submits_rejected++;
+            return gr;
+        }
     }
 
     /* 2. Referenced BO list validation (before pinning). */
