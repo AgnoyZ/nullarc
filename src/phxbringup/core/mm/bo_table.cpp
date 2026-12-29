@@ -216,7 +216,8 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         int umaMode = 0;
         if (uma_ && uma_->queryHiPool(&umaHiTotal, &umaHiFree, &umaMode) && umaMode >= 2) effectiveGttCap = budgets_.umaFullGttCap;
         if (size > budgets_.gttMaxBo || !phx::quotaAllows(gttUsed_, size, effectiveGttCap)) {
-            if (reclaimIdleLocked(size, nullptr) > 0 && size <= budgets_.gttMaxBo && phx::quotaAllows(gttUsed_, size, effectiveGttCap)) goto gtt_selected;
+            if (size <= budgets_.gttMaxBo && !phx::quotaAllows(gttUsed_, size, effectiveGttCap) &&
+                reclaimIdleLocked(size, nullptr) > 0 && phx::quotaAllows(gttUsed_, size, effectiveGttCap)) goto gtt_selected;
             if (budget_) budget_->refused(Refusal::Gtt, "GTT", size);
             putFreeSlotLocked(h);
             unlock();

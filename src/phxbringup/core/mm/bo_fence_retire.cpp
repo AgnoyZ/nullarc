@@ -28,12 +28,12 @@ bool BoTable::deferZombie(const Bo &freed, uint64_t seq) {
     if (nZombies_ == kMaxZombies) {
         reapLocked(false);
         if (nZombies_ < kMaxZombies) goto append;
-        for (int i = 0; i < 2000 && gpu_->gpuRetired() < seq; i++) {
+        for (int i = 0; i < 2000 && nZombies_ == kMaxZombies; i++) {
             unlock();
             phx_os_sleep_us(os_, 1000);   // IOSleep(1): may not run under the client lock
             lock();
+            reapLocked(false);
         }
-        reapLocked(false);
         if (nZombies_ == kMaxZombies)
             return false;
     }
