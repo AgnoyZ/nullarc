@@ -308,7 +308,7 @@ int nvmtl_native_sync_wait(nvmtl_native_sync_resource *x, uint64_t v,
   (void)t;
   if (!x || !v)
     return NVMTL_NATIVE_ERR_INVALID;
-  if (x->value < v)
+  if (t != 0u && x->value < v)
     return NVMTL_NATIVE_ERR_TIMEOUT;
   if (aq(x))
     return NVMTL_NATIVE_ERR_INVALID;
