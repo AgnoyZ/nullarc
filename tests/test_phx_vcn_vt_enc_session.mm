@@ -287,7 +287,7 @@ CVPixelBufferRef makeTestPixelBuffer(uint32_t w, uint32_t h, OSType pf) {
 void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
     CaptureCtx cap;
     const void *specKeys[1] = {
-        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
     };
     const void *specVals[1] = {kCFBooleanTrue};
     CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, specKeys, specVals, 1,
@@ -307,6 +307,70 @@ void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
                                  kCFAllocatorDefault, &hwUsed) == noErr);
     assert(hwUsed == kCFBooleanTrue);
     CFRelease(hwUsed);
+
+    const CFStringRef requestedProfile = codec == kCMVideoCodecType_H264
+        ? kVTProfileLevel_H264_Main_4_1 : kVTProfileLevel_HEVC_Main_AutoLevel;
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, requestedProfile) == noErr);
+    CFTypeRef profileReadback = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                                 kCFAllocatorDefault, &profileReadback) == noErr);
+    assert(CFEqual(profileReadback, requestedProfile));
+    CFRelease(profileReadback);
+    int32_t maxDelay = -1;
+    CFNumberRef delayNum = CFNumberCreate(nullptr, kCFNumberSInt32Type, &maxDelay);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, delayNum) == noErr);
+    CFRelease(delayNum);
+    double baseRate = 29.97;
+    CFNumberRef rateNum = CFNumberCreate(nullptr, kCFNumberDoubleType, &baseRate);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_BaseLayerFrameRate, rateNum) == noErr);
+    CFRelease(rateNum);
+    CFTypeRef rateReadback = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_BaseLayerFrameRate,
+                                 kCFAllocatorDefault, &rateReadback) == noErr);
+    double actualRate = 0.0;
+    assert(CFNumberGetValue(static_cast<CFNumberRef>(rateReadback), kCFNumberDoubleType, &actualRate));
+    assert(actualRate == baseRate);
+    CFRelease(rateReadback);
+    double limitValues[2] = {500000.0, 1.0};
+    CFNumberRef limitBytes = CFNumberCreate(nullptr, kCFNumberDoubleType, &limitValues[0]);
+    CFNumberRef limitSecs = CFNumberCreate(nullptr, kCFNumberDoubleType, &limitValues[1]);
+    const void *limitItems[2] = {limitBytes, limitSecs};
+    CFArrayRef limits = CFArrayCreate(nullptr, limitItems, 2, &kCFTypeArrayCallBacks);
+    assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits) == noErr);
+    CFRelease(limits);
+    CFRelease(limitBytes);
+    CFRelease(limitSecs);
+    CFTypeRef limitsReadback = nullptr;
+    assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_DataRateLimits,
+                                 kCFAllocatorDefault, &limitsReadback) == noErr);
+    assert(CFArrayGetCount(static_cast<CFArrayRef>(limitsReadback)) == 2);
+    CFRelease(limitsReadback);
+    const double invalidNumbers[] = {-2.0, 1.5, NAN};
+    for (double invalid : invalidNumbers) {
+        CFNumberRef bad = CFNumberCreate(nullptr, kCFNumberDoubleType, &invalid);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, bad) ==
+               kVTParameterErr);
+        CFRelease(bad);
+    }
+    const double invalidRates[] = {0.0, -30.0, NAN};
+    for (double invalid : invalidRates) {
+        CFNumberRef bad = CFNumberCreate(nullptr, kCFNumberDoubleType, &invalid);
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_BaseLayerFrameRate, bad) ==
+               kVTParameterErr);
+        CFRelease(bad);
+    }
+    if (codec == kCMVideoCodecType_H264) {
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode,
+                                    kVTH264EntropyMode_CAVLC) == noErr);
+        CFTypeRef entropy = nullptr;
+        assert(VTSessionCopyProperty(session, kVTCompressionPropertyKey_H264EntropyMode,
+                                     kCFAllocatorDefault, &entropy) == noErr);
+        assert(CFEqual(entropy, kVTH264EntropyMode_CAVLC));
+        CFRelease(entropy);
+    } else {
+        assert(VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode,
+                                    kVTH264EntropyMode_CAVLC) == kVTPropertyNotSupportedErr);
+    }
 
     int32_t bitrate = 2500000;
     CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
@@ -403,6 +467,33 @@ void runCodecSession(FourCharCode codec, VtMockEncodeTransport &transport) {
     assert(transport.lastInputPacking == kColorPackingNv12);
     assert(transport.lastOutputBitDepth == kColorBitDepth8);
     assert(transport.lastCtxSwizzle == kRecSwizzle256BD);
+}
+
+void verifyRegisteredEncoderList() {
+    // Host x86_64 VideoToolbox omits SupportedSelectionProperties from list results even though
+    // static Info.plist metadata and registration supply it, and rejects LTRC before factory selection.
+    CFArrayRef list = nullptr;
+    assert(VTCopyVideoEncoderList(nullptr, &list) == noErr && list != nullptr);
+    bool foundAvc = false;
+    bool foundHevc = false;
+    for (CFIndex i = 0; i < CFArrayGetCount(list); ++i) {
+        CFDictionaryRef entry = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(list, i));
+        CFStringRef encoderId = static_cast<CFStringRef>(
+            CFDictionaryGetValue(entry, kVTVideoEncoderList_EncoderID));
+        if (!encoderId)
+            continue;
+        const bool avc = CFEqual(encoderId, CFSTR("org.nullarc.phxvcnvt.encoder.avc"));
+        const bool hevc = CFEqual(encoderId, CFSTR("org.nullarc.phxvcnvt.encoder.hevc"));
+        if (!avc && !hevc)
+            continue;
+        CFBooleanRef hardware = static_cast<CFBooleanRef>(
+            CFDictionaryGetValue(entry, kVTVideoEncoderList_IsHardwareAccelerated));
+        assert(hardware && CFBooleanGetValue(hardware));
+        foundAvc = foundAvc || avc;
+        foundHevc = foundHevc || hevc;
+    }
+    CFRelease(list);
+    assert(foundAvc && foundHevc);
 }
 
 void runHevcMain10Session(VtMockEncodeTransport &transport) {
@@ -1525,6 +1616,7 @@ int main(int argc, char **argv) {
     // Register with high rating above Apple's encoders.
     assert(reg(1500) == 0);
     assert(isReg() == 1);
+    verifyRegisteredEncoderList();
 
     // Inject mock VCN 4.0 transport and drive real VTCompressionSessions for H.264 & HEVC.
     VtMockEncodeTransport transport;
