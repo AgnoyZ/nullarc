@@ -32,6 +32,7 @@
 #include "../core/ip/sdma6.h"
 #include "../core/ip/mes11_bootstrap.h"
 #include "../core/ip/fw_stage_bootstrap.h"
+#include "../core/ip/boot_fw_embedded.h"
 #include "../core/pm_gate.h"
 #include "../core/power_transition.h"
 #include "../core/power_notify.h"
@@ -101,7 +102,7 @@ public:
     // Selector 128: the in-kernel one-shot MES/KIQ/GART bring-up (Item #77). Root-only by the caller's privilege,
     // boot-latched here and in core, and independent of phxdebug. op is one of PHXN_BOOT_OP_*; `flags` is read by
     // BOOTSTRAP only and must contain no bit outside PHXN_BOOT_F_KNOWN. No address/offset/payload input exists.
-    IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]);
+    IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8], bool fromAutonomous = false);
     // Selector 129 (Item #77 Stage 2): bounded, root-only, boot-latched PSP firmware staging. Root-only by the
     // caller's privilege; the whole firmware sequence and table live in core/ip/fw_stage_bootstrap.*. `op` is
     // one of PHXN_FWSTAGE_OP_*; only STAGE_CHUNK reads `bytes`/`len` (<=4 KiB). Mutating ops are serialized by
@@ -529,6 +530,11 @@ private:
     phx::ip::FwStageBootstrap fwStage_;
     volatile UInt32 fwStageInit_ = 0;
     volatile UInt32 fwStageBusy_ = 0;
+    void *bootFwTimer_ = nullptr;
+    volatile UInt32 bootFwAttempted_ = 0;
+    volatile UInt32 bootFwFailed_ = 0;
+    volatile UInt32 bootFwInProgress_ = 0;
+    volatile UInt32 bootFwStageActive_ = 0;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
@@ -536,6 +542,9 @@ private:
         static_cast<PhxBringup *>(user)->revokeWindow(physLo, physHi);
     }
     static void pmTick(void *arg);
+    static void bootFwTick(void *arg);
+    void bootFwTick();
+    bool stageEmbeddedBootFw();
     static int  smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after);
 
     void readFbLayout();

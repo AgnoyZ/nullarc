@@ -27,6 +27,9 @@ CXXFLAGS="$CFLAGS -std=c++17 -fapple-kext -fno-rtti -fno-exceptions"
 if [ -n "${PHX_VCN_FW_HEADER:-}" ]; then
   CXXFLAGS="$CXXFLAGS -include $PHX_VCN_FW_HEADER"
 fi
+if [ -n "${PHX_BOOT_FW_HEADER:-}" ]; then
+  CXXFLAGS="$CXXFLAGS -DPHX_BOOT_FW_HEADER_INCLUDED -include $PHX_BOOT_FW_HEADER"
+fi
 
 echo "CC  kmod_info.c"
 clang -x c $CFLAGS -c "$HERE/kmod_info.c" -o "$OBJ/kmod_info.o"
