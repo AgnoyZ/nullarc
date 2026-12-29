@@ -1516,7 +1516,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && (_hostOn || _hostCopy)) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = _hostCopy = NO; }
     if (_g2NativeBuf) { nvmtl_vk_native_buf_owner_released(_g2NativeBuf); _g2NativeBuf = NULL; _g2NativeSize = 0; _g2NativePitch = 0; _g2NativeSliceStride = 0; }
     if (_g2StencilNativeBuf) { nvmtl_vk_native_buf_owner_released(_g2StencilNativeBuf); _g2StencilNativeBuf = NULL; _g2StencilNativeSize = 0; }
-    if (_strictMem) { if (!hadStrictResource) { if (_strictMem) { free(_strictMem); } } _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u; }
+    if (_strictMem) { if (!hadStrictResource) free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u; }
     if (_retiredBackings) {   // in-place upgrades: the replaced images/buffers/views die with their owning texture
         for (NVMTLRetiredBacking *old in _retiredBackings) {
             if (old->_img.img) nvmtl_vk_image_destroy(&old->_img);
