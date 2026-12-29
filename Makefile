@@ -2332,7 +2332,7 @@ CORE_COMMON_C  := src/common/phx_ctx_recovery.c
 CORE_COMMON_O  := $(CORE_BIN_DIR)/phx_ctx_recovery.o
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
                   $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp) \
-                  $(wildcard $(CORE_DIR)/ip/*.cpp) $(wildcard $(CORE_DIR)/vcn/*.cpp) \
+                  $(wildcard $(CORE_DIR)/ip/*.cpp) $(filter-out $(CORE_DIR)/vcn/phx_vcn_embedded_fw.cpp,$(wildcard $(CORE_DIR)/vcn/*.cpp)) \
                   $(CORE_COMMON_O)
 
 $(CORE_COMMON_O): $(CORE_COMMON_C) src/common/phx_ctx_recovery.h | $(CORE_BIN_DIR)
@@ -2695,6 +2695,8 @@ $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy: tests/test_vcn_iosurface_zerocopy.m
 test-vcn-iosurface-zerocopy: $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL -u PHX_VCN_ZEROCOPY_OUT ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 test-vcn: $(VCN_TESTS)
+	$(CXX) $(CXXFLAGS) -Wno-missing-field-initializers -fsanitize=address,undefined -fno-sanitize-recover=all -fno-exceptions -fno-rtti -Isrc/phxbringup/core/vcn tests/test_phx_vcn_embedded_fw.cpp src/phxbringup/core/vcn/phx_vcn_embedded_fw.cpp -lz -o $(TEST_BIN_DIR)/test_phx_vcn_embedded_fw
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_embedded_fw
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_phx_vcndecode_tool.py
 	@for t in $(VCN_TESTS); do \

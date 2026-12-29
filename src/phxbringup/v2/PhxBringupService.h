@@ -42,6 +42,7 @@
 #include "../core/vcn/vcn_arena.h"
 #include "../core/vcn/vcn_coherent_pt.h"
 #include "../core/vcn/vcn_vm.h"
+#include "../core/vcn/phx_vcn_embedded_fw.h"
 #include "../../common/phx_hw_profiles.h"
 #include "../../common/phx_vram_policy.h"
 #include "PhxV2Tables.h"
@@ -204,6 +205,7 @@ public:
     // Root-only firmware staging (selector 125): op 1 stages a <=4 KiB chunk of the payload at fw_buf+offset, op 2
     // issues LOAD_IP_FW type 13 and latches the PSP's answer, op 3 reports the latch. No phxdebug needed.
     IOReturn vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, const void *bytes, uint64_t out[4]);
+    IOReturn vcnAutoBringup();
     void publishVcnProps();
     // VCN-TAKEOVER-06: the live VCN pool budgets, exposed over PHXN_SEL_QUERYINFO /
     // PHXN_SEL_VCN_STATS so sandboxed WebKit.GPU never needs an ioreg property read.
@@ -691,6 +693,9 @@ private:
     // vcnGate_ directly; the Device gate is latched from it on every VCN selector, so a runtime write is honoured.
     int32_t  vcnGate_ = 0;
     volatile int32_t vcnGpuVmGate_ = 0;   // debug.phx_vcn_gpuvm: dynamic VCN GPUVM gate, DEFAULT 0
+    phx::vcn::AutoBootState vcnAutoState_{};
+    bool vcnAutoAllowed_ = false;
+    phx::vcn::RescueArgs vcnAutoArgs_{};
     volatile int64_t vcnDecodesSys_ = 0, vcnEncodesSys_ = 0, vcnErrorsSys_ = 0;
     volatile int64_t vcnBulkOpsSys_ = 0, vcnArenaOpsSys_ = 0;   // selector 127 / 126 successful copies
     volatile int64_t vcnGpuVmBosSys_ = 0, vcnGpuVmBytesSys_ = 0;
