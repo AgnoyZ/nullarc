@@ -245,6 +245,16 @@ struct FaultEvent {
     uint64_t seq = 0, fence = 0, nowNs = 0;
 };
 
+struct SchedFairnessStats {
+    uint64_t compositorSubmits = 0;
+    uint64_t normalSubmits = 0;
+    uint64_t compositorReserveBlocks = 0;
+    uint64_t normalQuotaBlocks = 0;
+    uint64_t compositorYieldBlocks = 0;
+    uint64_t spaceWaitWakeups = 0;
+    uint64_t strictLaneRefusals = 0;
+};
+
 // The fault-snapshot register dword indexes (BAR5). Every one is verified in-tree: phxctl.c gc_regs, ip/gfxoff.h
 // (GRBM_STATUS / GRBM_STATUS2), phxctl/mesboot.c (CP_STAT via phxctl.c; GCVM fault status/addr at SEG0(0x15c8/9/a)).
 static constexpr uint32_t kFaultRegGrbmStatus      = 0x1260u + 0x0DA4u;
@@ -277,6 +287,12 @@ struct Scheduler {
     uint64_t       mcBase = 0;          // = fbMcBase: a BAR0 offset X is the GPU address mcBase + X in a packet
 
     Queue    q[kQueues]{};
+    uint32_t compositorReserveSlots = 8;
+    uint32_t compositorReserveDw = 128;
+    uint32_t normalClientMaxInFlight = 32;
+    bool allowNormalFallbackToGfx = true;
+    volatile uint32_t compositorWaiting = 0;
+    SchedFairnessStats fairness{};
     volatile uint64_t gSeq;             // the newest sequence PUBLISHED (its queue history holds it); monotonic
     volatile uint64_t gNext;            // the sequence allocator (the next ticket's number): >= gSeq while a
                                         // submit is between the allocation and the tail++ that publishes it
@@ -370,6 +386,7 @@ struct Scheduler {
     static constexpr uint64_t kWaitSliceNs = 1000000ull;
     uint64_t progressEpochRead() const { return __atomic_load_n(&progressEpoch, __ATOMIC_ACQUIRE); }
     Status waitForProgress(uint64_t sinceEpoch, uint64_t timeoutNs);
+    void fairnessStats(SchedFairnessStats *out) const;
 
     // ---- retirement -----------------------------------------------------------------------------------------------
     // Everything up to the returned sequence has finished: the oldest submission still running on any queue,
@@ -464,6 +481,8 @@ private:
     bool isCtxRegisteredLocked(uint32_t ctx) const;
     bool isPidQuarantinedLocked(int32_t pid) const;
     bool isCtxCompositorLocked(uint32_t ctx) const;
+    bool hasActiveCompositorLocked() const;
+    uint32_t ctxInFlightLocked(const Queue &c, uint32_t ctx) const;
     void recordPidQuarantineLocked(int32_t pid, phx_ctx_role_t role, uint32_t reason, uint64_t nowNs);
     void classifyQueueLocked(const Queue &c, uint64_t done, bool creditInnocentDrop);
     // Writes the one retained snapshot if none is valid yet; otherwise only bumps laterEvents. gpuLock held.

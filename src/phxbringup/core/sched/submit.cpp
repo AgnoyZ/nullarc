@@ -52,12 +52,21 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
     const uint64_t start = phx_os_time_ns(os);
     Queue *qp = nullptr;
     bool emitTs = false;
+    bool acceptedComp = false;
     uint32_t gen = 0;
     // Re-select and validate under the lock after every sleep: adoption, queue geometry, retirement and other
     // submitters may have changed. Nothing is reserved while waiting with gpuLock released.
     for (bool retried = false;; retried = true) {
         phx_os_mutex_lock(gpuLock);
         const bool ready0 = isReady(q[0]), ready1 = isReady(q[1]);
+        const bool isComp = (ctx != 0u) && isCtxCompositorLocked(ctx);
+        acceptedComp = isComp;
+        const bool isRegisteredNormal = (ctx != 0u) && isCtxRegisteredLocked(ctx) && !isComp;
+        if (!gfx && !ready0 && ready1 && !isComp && !allowNormalFallbackToGfx) {
+            fairness.strictLaneRefusals++;
+            phx_os_mutex_unlock(gpuLock);
+            return Status::NotReady;
+        }
         qp = gfx ? (ready1 ? &q[1] : &q[0]) : (ready0 ? &q[0] : &q[1]);
         if (!isReady(*qp) || !lender->lent(ctx)) {
             phx_os_mutex_unlock(gpuLock);
@@ -78,8 +87,11 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
                 phx_os_mutex_unlock(gpuLock);
                 return Status::Busy;
             }
+            const uint64_t beforeNs = phx_os_time_ns(os);
+            const int timed = phx_os_mutex_sleep(gpuLock, this, kWaitSliceNs);
+            if (timed == 0) fairness.spaceWaitWakeups++;
             phx_os_mutex_unlock(gpuLock);
-            phx_os_sleep_us(os, 1000);
+            if (timed != 0 && phx_os_time_ns(os) == beforeNs) phx_os_sleep_us(os, 1000);
             continue;
         }
         const phx_submit_verdict_t verdict = phx_ctx_recovery_check_submit(&recovery, ctx, start);
@@ -98,17 +110,53 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
         }
         const uint32_t need = static_cast<uint32_t>(needL);
         retireLocked(c);
-        const bool hasSpace = c.tail - c.head < kMaxOutstanding &&
-                              c.wptr + need - c.doneEnd <= c.ringDw - kRingKeepDw;
-        if (retried || !hasSpace) {
+        const uint32_t inFlight = c.tail - c.head;
+        const uint64_t usedDw = c.wptr - c.doneEnd;
+        const bool physSpace = inFlight < kMaxOutstanding && usedDw + need <= c.ringDw - kRingKeepDw;
+        bool admitted = physSpace;
+        if (admitted && !isComp) {
+        }
+        if (!isComp && __atomic_load_n(&compositorWaiting, __ATOMIC_ACQUIRE) != 0u) {
+            fairness.compositorYieldBlocks++;
+            admitted = false;
+        }
+        if (admitted && !isComp) {
+            if (admitted && hasActiveCompositorLocked() && compositorReserveSlots > 0u) {
+                const uint32_t normalSlotCap = compositorReserveSlots < kMaxOutstanding ?
+                    kMaxOutstanding - compositorReserveSlots : 0u;
+                const uint64_t ringCap = c.ringDw - kRingKeepDw;
+                const uint64_t normalDwCap = compositorReserveDw < ringCap ? ringCap - compositorReserveDw : 0ull;
+                if (inFlight >= normalSlotCap || usedDw + need > normalDwCap) {
+                    fairness.compositorReserveBlocks++;
+                    admitted = false;
+                }
+            }
+            if (admitted && isRegisteredNormal && normalClientMaxInFlight > 0u &&
+                ctxInFlightLocked(c, ctx) >= normalClientMaxInFlight) {
+                fairness.normalQuotaBlocks++;
+                admitted = false;
+            }
+        }
+        if (!admitted) {
             if (phx_os_time_ns(os) - start >= kRetryBudgetNs) {
                 phx_os_mutex_unlock(gpuLock);
                 return Status::Busy;
             }
+            if (isComp) __atomic_add_fetch(&compositorWaiting, 1u, __ATOMIC_ACQ_REL);
+            const uint64_t beforeNs = phx_os_time_ns(os);
+            const uint64_t elapsed = beforeNs - start;
+            const uint64_t rem = kRetryBudgetNs - elapsed;
+            const uint64_t slice = rem > kWaitSliceNs ? kWaitSliceNs : rem;
+            const int timed = phx_os_mutex_sleep(gpuLock, this, slice);
+            if (timed == 0) fairness.spaceWaitWakeups++;
+            if (isComp && __atomic_sub_fetch(&compositorWaiting, 1u, __ATOMIC_ACQ_REL) == 0u)
+                phx_os_mutex_wake(gpuLock, this);
+            phx_os_mutex_unlock(gpuLock);
+            if (timed != 0 && phx_os_time_ns(os) == beforeNs) phx_os_sleep_us(os, 1000);
+            continue;
         }
-        if (hasSpace) break;   // the lock is kept through VM binding, packet emission and the doorbell
-        phx_os_mutex_unlock(gpuLock);
-        phx_os_sleep_us(os, 1000);   // may block: never under a mutex
+        (void)retried;
+        break;   // the lock is kept through VM binding, packet emission and the doorbell
     }
     Queue &c = *qp;
     Status bindSt = Status::Ok;
@@ -189,6 +237,8 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
     hdpFlush(os);
     atomic_mfence();
     __atomic_store_n(reinterpret_cast<volatile uint64_t *>(aper->doorbell + c.dbByte), c.wptr, __ATOMIC_RELEASE);
+    if (acceptedComp) fairness.compositorSubmits++;
+    else fairness.normalSubmits++;
     phx_os_mutex_unlock(gpuLock);
     if (out) *out = Ticket{seq, gen};   // gen was read under gpuLock, with the history write
     return Status::Ok;
