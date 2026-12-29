@@ -56,13 +56,13 @@ void Scheduler::captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq
     ev.nowNs = phx_os_time_ns(os); ev.pid = pid;
     if (qi < kQueues && isReady(q[qi])) {
         ev.fence = queueFence(q[qi]);
-        uint32_t s = 0;
+        uint32_t s = 0; bool found = false;
         for (uint32_t i = q[qi].head; i != q[qi].tail; i++) {
             const uint32_t x = i & (kDepth - 1);
-            if (!seq || histLoad(&q[qi].fseq[x]) == seq) { s = x; break; }
+            if (!seq || histLoad(&q[qi].fseq[x]) == seq) { s = x; found = true; break; }
         }
-        ev.vmid = q[qi].fvmid[s]; ev.ctx = q[qi].fctx[s];
-        if (ev.pid <= 0) ev.pid = q[qi].fpid[s];
+        if (found) { ev.vmid = q[qi].fvmid[s]; ev.ctx = q[qi].fctx[s];
+            if (ev.pid <= 0) ev.pid = q[qi].fpid[s]; }
     }
     faultHistory[faultHistoryHead] = ev;
     faultHistoryHead = (faultHistoryHead + 1) % kFaultHistory;
