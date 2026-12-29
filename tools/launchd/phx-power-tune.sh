@@ -20,7 +20,7 @@ KILL_SWITCH="${PHX_TUNE_OFF:-/Users/Shared/gpu/phxpm-off}"
 PHXBOOT_MARK="${PHX_TUNE_MARK:-/var/db/phxboot.pending}"
 LOG="${PHX_TUNE_LOG:-/var/log/phx-power-tune.log}"
 WAIT_MAX_S="${PHX_TUNE_WAIT_MAX:-180}"
-GUARD_S="${PHX_TUNE_GUARD_S:-1}"
+GUARD_S="${PHX_TUNE_GUARD_S:-2}"
 DRY_RUN="${PHX_TUNE_DRY_RUN:-0}"
 V2_GATE="${PHX_TUNE_V2_GATE:-/Users/Shared/phx-v2/startup/pm-gate.conf}"
 V2_PYTHON="${PHX_TUNE_V2_PYTHON:-/usr/bin/python3}"
@@ -47,13 +47,39 @@ GFXOFF_PENDING="${PHX_TUNE_GFXOFF_PENDING:-/var/db/phxgfxoff.pending}"
 GFXOFF_SETTLE_S="${PHX_TUNE_GFXOFF_SETTLE_S:-60}"
 PHXCTL_BIN="${PHX_TUNE_PHXCTL:-/Users/Shared/phx-v2/gpu/phxctl/phxctl}"
 UNSAFE_EPP="${PHX_TUNE_UNSAFE_EPP:-0}"
+# Item 245/248: opt-in GFX floor + resident PMF/EC guard (default conservative; disable with PMF_WATCH=0)
+PM_GFX_MIN=0
+PMF_WATCH=1
+PMF_POLL_S=3
+PMF_STAPM_FLOOR_W=35
+PMF_THERM_CEIL_C=78
+PMF_AC_LIMIT_MW=45000
+PMF_BATT_LIMIT_MW=25000
+CPPC_BATT_MAX=135
+PMF_BACKOFF_CPPC_MAX=130
+PMF_HEAL_COOLDOWN_S=30
+PMF_BACKOFF_S=60
+PMF_WRITE_GAP_S=2
+PMF_RECOVER_W=40
+PMF_BACKOFF_W=25
+PMF_ANOMALY_STREAK=2
+# Item 267: the resident watch is a READ-ONLY diagnostic logger by default (PMF_WATCH_WRITE=0).
+# PMF_WATCH_WRITE=1 (alias PMF_WATCH_HEAL=1) is an explicit opt-in that restores the legacy watch
+# heal writes (DYTC reassert / ALIB(0x0C) / CPPC backoff). Boot-time tuning is never affected.
+PMF_WATCH_WRITE=0
+PMF_LOAD_MIN_MW=25000
+# Item 267: opt-in one-shot boot DYTC mode (default keep = no extra write). Applied once in the
+# boot apply path after the v2 gate/fault checks; never written inside the --watch loop.
+DYTC_BOOT_MODE=""
+WATCH=0
 
 for arg in "$@"; do
     case "$arg" in
         --dry-run) DRY_RUN=1 ;;
         --unsafe-epp) UNSAFE_EPP=1 ;;
+        --watch) WATCH=1 ;;
         -h|--help)
-            echo "Usage: phx-power-tune.sh [--dry-run] [--unsafe-epp]"
+            echo "Usage: phx-power-tune.sh [--dry-run] [--unsafe-epp] [--watch]"
             echo "Environment: PHX_TUNE_DRY_RUN=1 PHX_TUNE_CONF=... (see conf keys)"
             exit 0 ;;
         *) echo "WARN: ignoring unknown argument: $arg" >&2 ;;
@@ -90,6 +116,18 @@ load_conf() {
         key="${line%%=*}"
         val="${line#*=}"
         [ "$key" != "$line" ] || continue
+        # Item 267: DYTC_BOOT_MODE is a string key (keep/duap/dupf/dubt or 0/1/2/3). Invalid values
+        # warn and fall back to keep (fail-closed, the daemon never exits non-zero for a bad value).
+        if [ "$key" = "DYTC_BOOT_MODE" ]; then
+            case "$val" in
+                ''|keep|off|0) DYTC_BOOT_MODE="" ;;
+                duap|1) DYTC_BOOT_MODE="duap" ;;
+                dupf|2) DYTC_BOOT_MODE="dupf" ;;
+                dubt|3) DYTC_BOOT_MODE="dubt" ;;
+                *) log "WARN: ignoring invalid DYTC_BOOT_MODE=$val in $CONF"; DYTC_BOOT_MODE="" ;;
+            esac
+            continue
+        fi
         if ! is_int "$val"; then
             log "WARN: ignoring non-integer $key=$val in $CONF"
             continue
@@ -98,6 +136,37 @@ load_conf() {
             PM_CG)       in_range "$val" 0 1     && PM_CG="$val"       || log "WARN: PM_CG out of range: $val" ;;
             PM_MODE)     in_range "$val" 0 2     && PM_MODE="$val"     || log "WARN: PM_MODE out of range: $val" ;;
             PM_GFX_MAX)  in_range "$val" 0 4000  && PM_GFX_MAX="$val"  || log "WARN: PM_GFX_MAX out of range: $val" ;;
+            PM_GFX_MIN)  in_range "$val" 0 4000  && PM_GFX_MIN="$val"  || log "WARN: PM_GFX_MIN out of range: $val" ;;
+            PMF_WATCH)   in_range "$val" 0 1     && PMF_WATCH="$val"   || log "WARN: PMF_WATCH out of range: $val" ;;
+            PMF_POLL_S)  in_range "$val" 1 60    && PMF_POLL_S="$val"  || log "WARN: PMF_POLL_S out of range: $val" ;;
+            PMF_STAPM_FLOOR_W) in_range "$val" 10 50 && PMF_STAPM_FLOOR_W="$val" || log "WARN: PMF_STAPM_FLOOR_W out of range: $val" ;;
+            PMF_THERM_CEIL_C)  in_range "$val" 50 95 && PMF_THERM_CEIL_C="$val"  || log "WARN: PMF_THERM_CEIL_C out of range: $val" ;;
+            PMF_AC_LIMIT_MW)   in_range "$val" 15000 50000 && PMF_AC_LIMIT_MW="$val" || log "WARN: PMF_AC_LIMIT_MW out of range: $val" ;;
+            PMF_BATT_LIMIT_MW) in_range "$val" 15000 50000 && PMF_BATT_LIMIT_MW="$val" || log "WARN: PMF_BATT_LIMIT_MW out of range: $val" ;;
+            CPPC_BATT_MAX)     in_range "$val" 0 255 && CPPC_BATT_MAX="$val" || log "WARN: CPPC_BATT_MAX out of range: $val" ;;
+            # Item 267: watch writes are opt-in. PMF_WATCH_WRITE=0 (default) keeps the watch a
+            # read-only diagnostic logger; 1 (alias PMF_WATCH_HEAL=1) enables the heal writes.
+            PMF_WATCH_WRITE)       in_range "$val" 0 1 && PMF_WATCH_WRITE="$val" || log "WARN: PMF_WATCH_WRITE out of range: $val" ;;
+            PMF_WATCH_HEAL)        in_range "$val" 0 1 && PMF_WATCH_WRITE="$val" || log "WARN: PMF_WATCH_HEAL out of range: $val" ;;
+            PMF_LOAD_MIN_MW)       in_range "$val" 0 60000 && PMF_LOAD_MIN_MW="$val" || log "WARN: PMF_LOAD_MIN_MW out of range: $val" ;;
+            PMF_ANOMALY_STREAK)    in_range "$val" 1 10 && PMF_ANOMALY_STREAK="$val" || log "WARN: PMF_ANOMALY_STREAK out of range: $val" ;;
+            PMF_HEAL_COOLDOWN_S)   in_range "$val" 1 600 && PMF_HEAL_COOLDOWN_S="$val" || log "WARN: PMF_HEAL_COOLDOWN_S out of range: $val" ;;
+            PMF_BACKOFF_CPPC_MAX)  in_range "$val" 0 255 && PMF_BACKOFF_CPPC_MAX="$val" || log "WARN: PMF_BACKOFF_CPPC_MAX out of range: $val" ;;
+            # Legacy Item 245 keys: accepted silently so an existing config keeps parsing cleanly.
+            # PMF_CONFIRM_SAMPLES maps to PMF_ANOMALY_STREAK; PMF_HEAL_INTERVAL_S only raises the
+            # cooldown (the old 10 s default must not defeat the new load-gated cooldown floor).
+            PMF_CONFIRM_SAMPLES)   in_range "$val" 1 10 && PMF_ANOMALY_STREAK="$val" || log "WARN: PMF_CONFIRM_SAMPLES out of range: $val" ;;
+            PMF_FALLBACK_CPPC_MAX) in_range "$val" 0 255 && PMF_BACKOFF_CPPC_MAX="$val" || log "WARN: PMF_FALLBACK_CPPC_MAX out of range: $val" ;;
+            PMF_HEAL_INTERVAL_S)
+                if in_range "$val" 1 600; then
+                    [ "$val" -gt "$PMF_HEAL_COOLDOWN_S" ] && PMF_HEAL_COOLDOWN_S="$val"
+                else
+                    log "WARN: PMF_HEAL_INTERVAL_S out of range: $val"
+                fi ;;
+            PMF_BACKOFF_S)         in_range "$val" 5 600 && PMF_BACKOFF_S="$val" || log "WARN: PMF_BACKOFF_S out of range: $val" ;;
+            PMF_WRITE_GAP_S)       in_range "$val" 0 10 && PMF_WRITE_GAP_S="$val" || log "WARN: PMF_WRITE_GAP_S out of range: $val" ;;
+            PMF_RECOVER_W)         in_range "$val" 20 50 && PMF_RECOVER_W="$val" || log "WARN: PMF_RECOVER_W out of range: $val" ;;
+            PMF_BACKOFF_W)         in_range "$val" 10 35 && PMF_BACKOFF_W="$val" || log "WARN: PMF_BACKOFF_W out of range: $val" ;;
             CPPC_ENABLE) in_range "$val" 0 1     && CPPC_ENABLE="$val" || log "WARN: CPPC_ENABLE out of range: $val" ;;
             CPPC_BOOST)  in_range "$val" 0 1     && CPPC_BOOST="$val"  || log "WARN: CPPC_BOOST out of range: $val" ;;
             CPPC_MIN)    in_range "$val" -2 255  && CPPC_MIN="$val"    || log "WARN: CPPC_MIN out of range: $val" ;;
@@ -193,8 +262,8 @@ v2_gate() {
             0|1) break ;;
         esac
         [ "$waited" -ge "$WAIT_MAX_S" ] && break
-        sleep 1
-        waited=$((waited + 1))
+        sleep 2
+        waited=$((waited + 2))
     done
     if [ "$rc" -ne 0 ]; then
         log "v2 gate: this boot's startup is not ready (boot-state rc=$rc): $out; skipping GPU PM"
@@ -497,6 +566,416 @@ run_gfxoff_optin() {
     return 0
 }
 
+# ---- Item 267: opt-in one-shot boot DYTC mode (DYTC_BOOT_MODE; default keep) ----
+# Maps the configured mode to the kernel whitelist value: 1 DUAP, 2 DUPF, 3 DUBT. Keep/off/0/unset
+# return non-zero (no write). This runs once in the boot apply path only, never inside --watch.
+dytc_boot_reassert_word() {
+    case "${1:-}" in
+        duap|1) printf '1\n' ;;
+        dupf|2) printf '2\n' ;;
+        dubt|3) printf '3\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+dytc_boot_faults_zero() {
+    local c v
+    for c in debug.phx_pm_errors debug.phx_hang_kills debug.phx_soft_resets debug.phx_uma_vram_faults debug.phxfb_zc_faults; do
+        v="$(sget "$c")"; v="${v:-0}"
+        if [ "$v" != "0" ]; then
+            log "DYTC boot mode guard: fault counter $c=$v (must be 0)"
+            return 1
+        fi
+    done
+    return 0
+}
+
+apply_dytc_boot_mode() {
+    local val label sup disarmed status modev
+    if ! val="$(dytc_boot_reassert_word "$DYTC_BOOT_MODE")"; then
+        case "$DYTC_BOOT_MODE" in
+            ''|keep|off|0) return 0 ;;
+        esac
+        log "WARN: DYTC_BOOT_MODE=$DYTC_BOOT_MODE is not supported; skipping"
+        return 0
+    fi
+    case "$val" in
+        1) label="DUAP" ;;
+        2) label="DUPF" ;;
+        3) label="DUBT" ;;
+    esac
+    if [ -e "$KILL_SWITCH" ]; then
+        log "DYTC boot mode $label skipped: kill switch present ($KILL_SWITCH)"
+        return 0
+    fi
+    if [ "$GATE_OK" != "1" ]; then
+        log "DYTC boot mode $label skipped: v2 boot-state/pm-ready gate did not pass"
+        return 0
+    fi
+    if ! dytc_boot_faults_zero; then
+        log "DYTC boot mode $label skipped: pre-existing Phx fault counter is non-zero"
+        return 0
+    fi
+    sup="$(sget debug.phx_pmf_supported)"
+    if [ "$sup" != "1" ]; then
+        log "DYTC boot mode $label skipped: debug.phx_pmf_supported=${sup:-missing} (must be 1)"
+        return 0
+    fi
+    disarmed="$(sget debug.phx_pmf_disarmed)"
+    if [ "$disarmed" != "0" ]; then
+        log "DYTC boot mode $label skipped: debug.phx_pmf_disarmed=${disarmed:-missing} (must be 0)"
+        return 0
+    fi
+    if ! sset debug.phx_pmf_dytc_reassert "$val"; then
+        log "WARN: DYTC boot mode $label: debug.phx_pmf_dytc_reassert=$val failed"
+        return 0
+    fi
+    # Single post-apply log read only; the --watch loop never reads debug.phx_pmf_dytc_status.
+    status="$(sget debug.phx_pmf_dytc_status)"
+    modev="$(sget debug.phx_pmf_dytc_mode)"
+    log "DYTC boot mode $label applied: debug.phx_pmf_dytc_reassert=$val dytc_status=${status:-missing} dytc_mode=${modev:-missing} pmf_errors=$(sget debug.phx_pmf_errors) disarmed=$(sget debug.phx_pmf_disarmed)"
+    return 0
+}
+
+# ---- Item 245/248/267: resident PMF/EC guard (--watch; PMF_WATCH=1) ----
+# Low-overhead poll of fast sysctls only (never debug.phx_pmf_dytc_status: the kext caches that;
+# a stale read triggers a 0.3-3.6 s live ACPI DYTC(2) evaluation).
+# Item 267: the default is READ-ONLY diagnostics (PMF_WATCH_WRITE=0): the watch logs confirmed SPL
+# cliff episodes and issues no sysctl writes at all. The legacy heal writes (DYTC DUAP reassert,
+# ALIB(0x0C), CPPC max backoff, battery/AC profile) run only with the explicit opt-in
+# PMF_WATCH_WRITE=1 (alias PMF_WATCH_HEAL=1). Boot-time PM_CG/PM_MODE/CPPC tuning is unaffected.
+# Cliff criterion (Item 267 A/B): throttler bit 0 (SPL) is set AND stapm_cur < PMF_STAPM_FLOOR_W,
+# REGARDLESS of socket_mw (the cliff itself clamps socket_mw to 3-6 W, far below the old
+# 25000 mW gate, which is why every real cliff was ignored as "idle"). A throttler == 0 sample,
+# even with low stapm_cur, is a smooth recovery ramp and is never classified as a cliff.
+# Consecutive cliff samples are debounced by PMF_ANOMALY_STREAK and an episode is reported once.
+# Write mode keeps the legacy cooldown/backoff/thermal-ceiling semantics; PMF_LOAD_MIN_MW is
+# still parsed for config compatibility but no longer gates anomaly detection.
+PMF_W_APPLIED_POWER=""
+PMF_W_BAD_SAMPLES=0
+PMF_W_HEAL_COUNT=0
+PMF_W_BACKOFF=0
+PMF_W_LAST_HEAL_TS=0
+PMF_W_BACKOFF_TS=0
+PMF_W_HOT_LOGGED=0
+PMF_W_MISSING_LOGGED=0
+PMF_W_CLIFF_ACTIVE=0
+PMF_W_AC_CPPC_MAX=160
+
+pmf_recover_backoff() {
+    local reason="$1"
+    log "watch: recovered ${reason}; restoring CPPC max ${PMF_W_AC_CPPC_MAX} and leaving backoff"
+    pmf_set_cppc_max "$PMF_W_AC_CPPC_MAX" "backoff recovery"
+    PMF_W_BACKOFF=0
+    PMF_W_BACKOFF_TS=0
+    PMF_W_HEAL_COUNT=0
+    PMF_W_LAST_HEAL_TS=0
+}
+
+pmf_read_temp_mc() {
+    local smc soc gfx best=""
+    smc="$(sget debug.phx_smc_temp_mc)"
+    soc="$(sget debug.phx_pm_soc_temp)"
+    gfx="$(sget debug.phx_pm_gfx_temp)"
+    if is_int "$smc" && [ "$smc" -gt 0 ]; then
+        best="$smc"
+    fi
+    if is_int "$soc" && [ "$soc" -gt 0 ]; then
+        local v=$((soc * 10))
+        if [ -z "$best" ] || [ "$v" -gt "$best" ]; then best="$v"; fi
+    fi
+    if is_int "$gfx" && [ "$gfx" -gt 0 ]; then
+        local v=$((gfx * 10))
+        if [ -z "$best" ] || [ "$v" -gt "$best" ]; then best="$v"; fi
+    fi
+    printf '%s\n' "$best"
+}
+
+pmf_temp_state() {
+    local mc
+    mc="$(pmf_read_temp_mc)"
+    if [ -z "$mc" ]; then
+        printf 'unknown\n'
+        return 0
+    fi
+    if [ "$mc" -ge $((PMF_THERM_CEIL_C * 1000)) ]; then
+        printf 'hot:%s\n' "$mc"
+    else
+        printf 'ok:%s\n' "$mc"
+    fi
+}
+
+pmf_power_source() {
+    local out
+    out="$(ioreg -r -c AppleSmartBattery 2>/dev/null || true)"
+    if printf '%s\n' "$out" | grep -qE '"ExternalConnected"[[:space:]]*=[[:space:]]*Yes'; then
+        printf 'ac\n'
+        return 0
+    fi
+    if printf '%s\n' "$out" | grep -qE '"ExternalConnected"[[:space:]]*=[[:space:]]*No'; then
+        printf 'batt\n'
+        return 0
+    fi
+    out="$(pmset -g batt 2>/dev/null || true)"
+    if printf '%s\n' "$out" | grep -q 'AC Power'; then
+        printf 'ac\n'
+        return 0
+    fi
+    if printf '%s\n' "$out" | grep -q 'Battery Power'; then
+        printf 'batt\n'
+        return 0
+    fi
+    printf 'batt\n'
+}
+
+pmf_ac_cppc_max() {
+    if is_int "$CPPC_MAX" && [ "$CPPC_MAX" -ge 1 ] && [ "$CPPC_MAX" -le 255 ]; then
+        printf '%s\n' "$CPPC_MAX"
+    else
+        printf '160\n'
+    fi
+}
+
+pmf_set_cppc_max() {
+    local target="$1" reason="$2"
+    if [ "$CPPC_ENABLE" != "1" ]; then
+        log "watch: CPPC_ENABLE=0; skipping cppc_max=$target ($reason)"
+        return 0
+    fi
+    if [ "$(sget debug.phx_cppc_supported)" != "1" ]; then
+        log "watch: PhxCPPC unsupported; skipping cppc_max=$target ($reason)"
+        return 0
+    fi
+    if [ "$(sget debug.phx_cppc_max)" = "$target" ]; then
+        return 0
+    fi
+    if sset debug.phx_cppc_max "$target"; then
+        log "watch: debug.phx_cppc_max=$target ($reason)"
+        return 0
+    fi
+    log "WARN: watch: failed setting debug.phx_cppc_max=$target ($reason)"
+    return 1
+}
+
+pmf_apply_battery_profile() {
+    local why="$1"
+    log "watch: power=battery ($why): CPPC max ${CPPC_BATT_MAX}, ALIB ${PMF_BATT_LIMIT_MW}mW"
+    pmf_set_cppc_max "$CPPC_BATT_MAX" "battery profile"
+    if [ "$(sget debug.phx_pmf_supported)" = "1" ]; then
+        if sset debug.phx_pmf_alib_mw "$PMF_BATT_LIMIT_MW"; then
+            log "watch: PMF ALIB(0x0C) -> ${PMF_BATT_LIMIT_MW}mW (battery)"
+        else
+            log "WARN: watch: debug.phx_pmf_alib_mw=${PMF_BATT_LIMIT_MW} failed (battery)"
+        fi
+    else
+        log "watch: PMF kernel sysctls unavailable; battery ALIB skipped (CPPC guard active)"
+    fi
+}
+
+pmf_apply_ac_profile() {
+    local why="$1"
+    local ac_cppc
+    ac_cppc="$(pmf_ac_cppc_max)"
+    log "watch: power=AC ($why): CPPC max ${ac_cppc}, ALIB ${PMF_AC_LIMIT_MW}mW"
+    pmf_set_cppc_max "$ac_cppc" "AC profile"
+    if [ "$(sget debug.phx_pmf_supported)" = "1" ]; then
+        if sset debug.phx_pmf_alib_mw "$PMF_AC_LIMIT_MW"; then
+            log "watch: PMF ALIB(0x0C) -> ${PMF_AC_LIMIT_MW}mW (AC)"
+        else
+            log "WARN: watch: debug.phx_pmf_alib_mw=${PMF_AC_LIMIT_MW} failed (AC)"
+        fi
+    else
+        log "watch: PMF kernel sysctls unavailable; AC ALIB skipped (CPPC guard active)"
+    fi
+}
+
+pmf_heal_attempt() {
+    local stapm="$1" throttler="$2" socket="$3" temp_state="$4" power="$5"
+    local pmf_sup rc
+    pmf_sup="$(sget debug.phx_pmf_supported)"
+    log "watch: EC anomaly confirmed stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?} temp=${temp_state#*:}mc pmf_supported=${pmf_sup:-missing} power=${power}"
+    if [ "$pmf_sup" = "1" ]; then
+        rc=0
+        if sset debug.phx_pmf_dytc_reassert 1; then
+            log "watch: PMF DYTC DUAP reassert triggered"
+        else
+            rc=$?
+            log "WARN: watch: debug.phx_pmf_dytc_reassert=1 failed (rc=$rc)"
+        fi
+        if [ "$PMF_WRITE_GAP_S" -gt 0 ]; then
+            sleep "$PMF_WRITE_GAP_S"
+        fi
+        rc=0
+        if sset debug.phx_pmf_alib_mw "$PMF_AC_LIMIT_MW"; then
+            log "watch: PMF ALIB(0x0C) equalized limit -> ${PMF_AC_LIMIT_MW}mW"
+        else
+            rc=$?
+            log "WARN: watch: debug.phx_pmf_alib_mw=${PMF_AC_LIMIT_MW} failed (rc=$rc)"
+        fi
+    else
+        if [ "$PMF_W_MISSING_LOGGED" = "0" ]; then
+            log "watch: debug.phx_pmf_supported=${pmf_sup:-missing}; graceful degradation: log + CPPC peak shaving only"
+            PMF_W_MISSING_LOGGED=1
+        fi
+    fi
+}
+
+run_watch_loop() {
+    PMF_W_APPLIED_POWER=""
+    PMF_W_BAD_SAMPLES=0
+    PMF_W_HEAL_COUNT=0
+    PMF_W_BACKOFF=0
+    PMF_W_LAST_HEAL_TS=0
+    PMF_W_BACKOFF_TS=0
+    PMF_W_HOT_LOGGED=0
+    PMF_W_MISSING_LOGGED=0
+    PMF_W_CLIFF_ACTIVE=0
+    PMF_W_AC_CPPC_MAX="$(pmf_ac_cppc_max)"
+    local poll=0 max_polls="${PHX_TUNE_WATCH_MAX_POLLS:-0}"
+    if ! is_int "$max_polls" || [ "$max_polls" -lt 0 ]; then max_polls=0; fi
+    local wmode="read-only"
+    [ "$PMF_WATCH_WRITE" = "1" ] && wmode="write"
+    log "watch: started mode=${wmode} poll=${PMF_POLL_S}s floor=${PMF_STAPM_FLOOR_W}W load_min=${PMF_LOAD_MIN_MW}mW(ignored) ceil=${PMF_THERM_CEIL_C}C ac_limit=${PMF_AC_LIMIT_MW}mW batt_limit=${PMF_BATT_LIMIT_MW}mW ac_cppc=${PMF_W_AC_CPPC_MAX} batt_cppc=${CPPC_BATT_MAX} backoff_cppc=${PMF_BACKOFF_CPPC_MAX} streak=${PMF_ANOMALY_STREAK} cooldown=${PMF_HEAL_COOLDOWN_S}s backoff=${PMF_BACKOFF_S}s write=${PMF_WATCH_WRITE}"
+    if [ "$PMF_WATCH_WRITE" != "1" ]; then
+        log "watch: read-only diagnostic mode (PMF_WATCH_WRITE=0): SPL cliff logging only, no sysctl writes"
+    fi
+    while :; do
+        if [ "$max_polls" -gt 0 ] && [ "$poll" -ge "$max_polls" ]; then
+            log "watch: max polls (${max_polls}) reached; exiting"
+            break
+        fi
+        if [ -e "$KILL_SWITCH" ]; then
+            log "watch: kill switch present ($KILL_SWITCH); exiting"
+            break
+        fi
+        poll=$((poll + 1))
+        local now stapm throttler socket spl stapm_low cliff
+        now="$(date +%s 2>/dev/null || echo 0)"
+        is_int "$now" || now=0
+        stapm="$(sget debug.phx_pm_stapm_cur_mw)"
+        throttler="$(sget debug.phx_pm_throttler)"
+        socket="$(sget debug.phx_pm_socket_mw)"
+
+        # Item 267 cliff criterion: SPL bit (throttler & 0x1) AND stapm_cur < floor, regardless of
+        # socket_mw. throttler == 0 (even with low stapm_cur) is a smooth recovery ramp, not a cliff.
+        spl=0
+        stapm_low=0
+        cliff=0
+        if is_int "$throttler" && [ $((throttler & 1)) -ne 0 ]; then spl=1; fi
+        if is_int "$stapm" && [ "$stapm" -lt "$PMF_STAPM_FLOOR_W" ]; then stapm_low=1; fi
+        if [ "$spl" = "1" ] && [ "$stapm_low" = "1" ]; then cliff=1; fi
+
+        if [ "$cliff" = "1" ]; then
+            PMF_W_BAD_SAMPLES=$((PMF_W_BAD_SAMPLES + 1))
+        else
+            PMF_W_BAD_SAMPLES=0
+            if [ "$PMF_W_CLIFF_ACTIVE" = "1" ]; then
+                log "watch: SPL cliff cleared (stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?})"
+                PMF_W_CLIFF_ACTIVE=0
+            fi
+        fi
+
+        if [ "$PMF_WATCH_WRITE" != "1" ]; then
+            # Default read-only diagnostic mode: report a confirmed cliff episode once and never write.
+            if [ "$cliff" = "1" ] && [ "$PMF_W_CLIFF_ACTIVE" = "0" ] && [ "$PMF_W_BAD_SAMPLES" -ge "$PMF_ANOMALY_STREAK" ]; then
+                log "watch: SPL cliff detected stapm_cur=${stapm:-?} throttler=${throttler:-?} socket_mw=${socket:-?} (read-only PMF_WATCH_WRITE=0; no heal)"
+                PMF_W_CLIFF_ACTIVE=1
+            fi
+        else
+            # Explicit opt-in write mode (PMF_WATCH_WRITE=1): legacy heal semantics, fixed cliff
+            # criterion (no socket_mw gate), thermal ceiling, cooldown and CPPC backoff.
+            local power temp_state blocked
+            power="$(pmf_power_source)"
+            temp_state="$(pmf_temp_state)"
+            blocked=0
+            case "$temp_state" in
+                hot:*)
+                    if [ "$PMF_W_HOT_LOGGED" = "0" ]; then
+                        log "watch: thermal guard active temp_mc=${temp_state#hot:} >= ceil_c=${PMF_THERM_CEIL_C}; suppressing all watch writes"
+                        PMF_W_HOT_LOGGED=1
+                    fi
+                    blocked=1
+                    PMF_W_BAD_SAMPLES=0 ;;
+                unknown)
+                    if [ "$PMF_W_HOT_LOGGED" = "0" ]; then
+                        log "watch: thermal sensors unavailable; suppressing all watch writes (fail-closed)"
+                        PMF_W_HOT_LOGGED=1
+                    fi
+                    blocked=1
+                    PMF_W_BAD_SAMPLES=0 ;;
+                *)
+                    PMF_W_HOT_LOGGED=0 ;;
+            esac
+
+            if [ "$blocked" = "0" ]; then
+                if [ -z "$PMF_W_APPLIED_POWER" ]; then
+                    if [ "$power" = "batt" ]; then
+                        pmf_apply_battery_profile "initial battery"
+                        PMF_W_APPLIED_POWER="batt"
+                    else
+                        PMF_W_APPLIED_POWER="ac"
+                    fi
+                elif [ "$power" != "$PMF_W_APPLIED_POWER" ]; then
+                    if [ "$power" = "batt" ]; then
+                        pmf_apply_battery_profile "AC->battery"
+                        PMF_W_APPLIED_POWER="batt"
+                        PMF_W_BAD_SAMPLES=0
+                        PMF_W_HEAL_COUNT=0
+                        PMF_W_BACKOFF=0
+                        PMF_W_LAST_HEAL_TS=0
+                    else
+                        pmf_apply_ac_profile "battery->AC"
+                        PMF_W_APPLIED_POWER="ac"
+                        PMF_W_BAD_SAMPLES=0
+                        PMF_W_HEAL_COUNT=0
+                        PMF_W_BACKOFF=0
+                        PMF_W_LAST_HEAL_TS=0
+                    fi
+                fi
+
+                if [ "$power" = "ac" ]; then
+                    if [ "$cliff" = "1" ]; then
+                        if [ "$PMF_W_BAD_SAMPLES" -ge "$PMF_ANOMALY_STREAK" ]; then
+                            PMF_W_BAD_SAMPLES=0
+                            PMF_W_CLIFF_ACTIVE=1
+                            if [ "$PMF_W_BACKOFF" = "1" ]; then
+                                if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
+                                    pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
+                                elif [ "$now" -ge "$PMF_W_LAST_HEAL_TS" ] && [ $((now - PMF_W_LAST_HEAL_TS)) -ge "$PMF_BACKOFF_S" ]; then
+                                    pmf_heal_attempt "$stapm" "$throttler" "$socket" "$temp_state" "$power"
+                                    PMF_W_LAST_HEAL_TS="$now"
+                                fi
+                            elif [ "$now" -ge "$PMF_W_LAST_HEAL_TS" ] && [ $((now - PMF_W_LAST_HEAL_TS)) -ge "$PMF_HEAL_COOLDOWN_S" ]; then
+                                pmf_heal_attempt "$stapm" "$throttler" "$socket" "$temp_state" "$power"
+                                PMF_W_HEAL_COUNT=$((PMF_W_HEAL_COUNT + 1))
+                                PMF_W_LAST_HEAL_TS="$now"
+                                if [ "$PMF_W_HEAL_COUNT" -ge 3 ] && is_int "$stapm" && [ "$stapm" -lt "$PMF_BACKOFF_W" ]; then
+                                    log "watch: EC still at stapm_cur=${stapm}W < ${PMF_BACKOFF_W}W after ${PMF_W_HEAL_COUNT} heal attempts; entering backoff and setting CPPC max ${PMF_BACKOFF_CPPC_MAX}"
+                                    PMF_W_BACKOFF=1
+                                    PMF_W_BACKOFF_TS="$now"
+                                    pmf_set_cppc_max "$PMF_BACKOFF_CPPC_MAX" "EC backoff"
+                                fi
+                            fi
+                        fi
+                    else
+                        if [ "$PMF_W_BACKOFF" = "1" ]; then
+                            if is_int "$stapm" && [ "$stapm" -ge "$PMF_RECOVER_W" ]; then
+                                pmf_recover_backoff "stapm_cur=${stapm}W >= ${PMF_RECOVER_W}W"
+                            elif [ "$now" -ge "$PMF_W_BACKOFF_TS" ] && [ $((now - PMF_W_BACKOFF_TS)) -ge "$PMF_BACKOFF_S" ]; then
+                                pmf_recover_backoff "idle for $((now - PMF_W_BACKOFF_TS))s >= ${PMF_BACKOFF_S}s backoff"
+                            fi
+                        elif [ "$PMF_W_HEAL_COUNT" -gt 0 ]; then
+                            PMF_W_HEAL_COUNT=0
+                        fi
+                    fi
+                fi
+            fi
+        fi
+        sleep "$PMF_POLL_S"
+    done
+    log "watch: done"
+}
+
 # Ensure log is readable without root
 touch "$LOG" 2>/dev/null && chmod 0644 "$LOG" 2>/dev/null || true
 
@@ -513,6 +992,10 @@ if [ "$(sget kern.safeboot)" = "1" ]; then
 fi
 
 load_conf
+if [ "$PM_GFX_MIN" -ne 0 ] && [ "$PM_GFX_MAX" -ne 0 ] && [ "$PM_GFX_MIN" -gt "$PM_GFX_MAX" ]; then
+    log "WARN: PM_GFX_MIN=$PM_GFX_MIN exceeds PM_GFX_MAX=$PM_GFX_MAX; keeping 0"
+    PM_GFX_MIN=0
+fi
 if [ "$CPPC_EPP" -lt 96 ] && [ "$UNSAFE_EPP" != "1" ]; then
     log "ERROR: CPPC_EPP=$CPPC_EPP violates safe minimum 96; forcing 128"
     CPPC_EPP=128
@@ -526,10 +1009,11 @@ else
     V2_MODE="refuse"
     log "WARN: unusable v2 gate path $V2_GATE: skipping GPU PM (CPPC stays independent)"
 fi
-log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF"
+log "target config: PM_CG=$PM_CG PM_MODE=$PM_MODE PM_GFX_MIN=$PM_GFX_MIN PM_GFX_MAX=$PM_GFX_MAX CPPC_ENABLE=$CPPC_ENABLE CPPC_BOOST=$CPPC_BOOST CPPC_MIN=$CPPC_MIN CPPC_MAX=$CPPC_MAX CPPC_EPP=$CPPC_EPP PHX_SDMA_UNHALT=$PHX_SDMA_UNHALT PHX_GFXOFF=$PHX_GFXOFF PMF_WATCH=$PMF_WATCH PMF_WATCH_WRITE=$PMF_WATCH_WRITE DYTC_BOOT_MODE=${DYTC_BOOT_MODE:-keep}"
 
 if [ "$DRY_RUN" = "1" ]; then
     sset debug.phx_pm_gfx_max "$PM_GFX_MAX"
+    [ "$PM_GFX_MIN" -ne 0 ] && sset debug.phx_pm_gfx_min "$PM_GFX_MIN"
     sset debug.phx_pm_cg "$PM_CG"
     sset debug.phx_pm_mode "$PM_MODE"
     [ "$CPPC_ENABLE" = "1" ] && sset debug.phx_cppc_enable 1
@@ -539,6 +1023,9 @@ if [ "$DRY_RUN" = "1" ]; then
     sset debug.phx_cppc_epp "$CPPC_EPP"
     sset debug.phx_cppc_apply 1
     plan_gfxoff_optin_dry_run
+    if dytc_val="$(dytc_boot_reassert_word "$DYTC_BOOT_MODE")"; then
+        log "DRY_RUN: would write debug.phx_pmf_dytc_reassert=$dytc_val once at boot (after the v2 gate/fault checks; requires debug.phx_pmf_supported=1 and debug.phx_pmf_disarmed=0)"
+    fi
     log "dry-run complete"
     exit 0
 fi
@@ -561,8 +1048,8 @@ while [ "$waited" -lt "$WAIT_MAX_S" ]; do
     if [ ! -e "$PHXBOOT_MARK" ] && pgrep -qx WindowServer && [ "$pm_state" = "1" ] && [ -n "$cppc_sup" ]; then
         break
     fi
-    sleep 1
-    waited=$((waited + 1))
+    sleep 2
+    waited=$((waited + 2))
 done
 
 # The loop can end on its time limit right after the switch appeared, without another look.
@@ -588,6 +1075,9 @@ if [ "$pm_state" = "1" ] && v2_gate; then
         log "WARN: skipping GPU PM due to non-zero pre-existing faults (pm_err=$err_before hangs=$hang_before uma=$uma_before zc=$zc_before)"
     else
         sset debug.phx_pm_gfx_max "$PM_GFX_MAX" || log "WARN: failed setting debug.phx_pm_gfx_max"
+        if [ "$PM_GFX_MIN" -ne 0 ]; then
+            sset debug.phx_pm_gfx_min "$PM_GFX_MIN" || log "WARN: failed setting debug.phx_pm_gfx_min"
+        fi
         sset debug.phx_pm_cg "$PM_CG"           || log "WARN: failed setting debug.phx_pm_cg"
         sset debug.phx_pm_mode "$PM_MODE"       || log "WARN: failed setting debug.phx_pm_mode"
         sleep "$GUARD_S"
@@ -600,6 +1090,9 @@ if [ "$pm_state" = "1" ] && v2_gate; then
         if [ "$ws_after" != "$ws_before" ] || [ "$err_after" -gt "$err_before" ] || [ "$hang_after" -gt "$hang_before" ] || [ "$uma_after" -gt "$uma_before" ] || [ "$zc_after" -gt "$zc_before" ]; then
             log "ERROR: GPU PM health guard tripped (ws $ws_before->$ws_after err $err_before->$err_after hang $hang_before->$hang_after uma $uma_before->$uma_after zc $zc_before->$zc_after); reverting cg=0 mode=0 gfx_max=0"
             sset debug.phx_pm_gfx_max 0 || true
+            if [ "$PM_GFX_MIN" -ne 0 ]; then
+                sset debug.phx_pm_gfx_min 0 || true
+            fi
             sset debug.phx_pm_mode 0 || true
             sset debug.phx_pm_cg 0 || true
         else
@@ -630,12 +1123,24 @@ else
     log "INFO: PhxCPPC skipped (supported=${cppc_sup:-missing}, CPPC_ENABLE=$CPPC_ENABLE)"
 fi
 
-# ---- 3. Optional boot-persistent SDMA0 unhalt + GFXOFF (default off) ----
+# ---- 3. Optional one-shot boot DYTC mode (DYTC_BOOT_MODE; default keep) ----
+apply_dytc_boot_mode
+
+# ---- 4. Optional boot-persistent SDMA0 unhalt + GFXOFF (default off) ----
 if optin_enabled; then
     if ! run_gfxoff_optin; then
         log "ERROR: GFXOFF/SDMA opt-in failed; base PM/CPPC tuning remains applied, opt-in disabled/restored"
         log "done"
         exit 1
+    fi
+fi
+
+# ---- 5. Optional resident PMF/EC guard (--watch; PMF_WATCH=1 by default) ----
+if [ "$WATCH" = "1" ]; then
+    if [ "$PMF_WATCH" = "1" ]; then
+        run_watch_loop
+    else
+        log "watch: disabled by PMF_WATCH=0"
     fi
 fi
 
