@@ -84,7 +84,6 @@ static int gAlias = 1;
 SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 0,
            "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
 int gPhxZeroCopy = 0;
-int gPhxBosFlush = 1;
 static thread_call_t gPhxM2PollCall = nullptr;
 static volatile bool gPhxM2PollStopping = false;
 static volatile uint32_t gPhxM2PollBusy = 0;
@@ -5453,7 +5452,7 @@ void phxfb_refresh_bringup_policy() {
     if (ringFaults || sdmaFaults) gPhxM2Fault = true;
     PhxAMDFB *currentFb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
     IOService *provider = currentFb ? currentFb->getProvider() : nullptr;
-    OSObject *claimedObject = provider ? provider->getProperty("nmxgpu-claimed") : nullptr;
+    OSObject *claimedObject = provider ? provider->copyProperty("nmxgpu-claimed") : nullptr;
     OSNumber *claimedNumber = OSDynamicCast(OSNumber, claimedObject);
     const bool claimed = claimedObject == kOSBooleanTrue ||
         (claimedNumber && claimedNumber->unsigned32BitValue() != 0);
@@ -5485,11 +5484,6 @@ void phxfb_refresh_bringup_policy() {
         if (currentFb) currentFb->setProperty("phx-m2-auto-arm", gPhxM2ArmSucceeded ? "armed" : "failed");
     } else if (armAction == phx::m2::Action::ReleaseHold) {
         if (phxHoldAutoRelease() && currentFb) currentFb->setProperty("phx-m2-auto-arm", "hold-released");
-    }
-    if (gPhxM2ArmPolicy.state() == phx::m2::State::Idle ||
-        gPhxM2ArmPolicy.state() == phx::m2::State::Armed) {
-        __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE);
-        return;
     }
     PhxAccelZcInputs inputs{};
     inputs.surface_share_ready = surface;
@@ -5525,9 +5519,10 @@ static void phxfb_m2_poll(thread_call_param_t, thread_call_param_t)
         const phx::m2::State state = gPhxM2ArmPolicy.state();
         const bool terminal = state == phx::m2::State::HoldReleased ||
             state == phx::m2::State::Suppressed || state == phx::m2::State::LatchedFailed;
-        if (!terminal && phxHoldIsActive() && !gPhxM2PollStopping) {
+        const uint32_t interval = (!terminal && phxHoldIsActive()) ? 200u : 1000u;
+        if (!gPhxM2PollStopping) {
             uint64_t deadline = 0;
-            clock_interval_to_deadline(200, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(interval, kMillisecondScale, &deadline);
             thread_call_enter_delayed(gPhxM2PollCall, deadline);
         }
     }
@@ -5536,7 +5531,7 @@ static void phxfb_m2_poll(thread_call_param_t, thread_call_param_t)
 
 static void phxfb_start_m2_poll()
 {
-    if (gPhxM2ArmPolicy.suppressedByRescue() || gPhxM2PollCall) return;
+    if (gPhxM2PollCall) return;
     gPhxM2PollStopping = false;
     gPhxM2PollCall = thread_call_allocate(phxfb_m2_poll, nullptr);
     if (!gPhxM2PollCall) return;
@@ -5547,10 +5542,11 @@ static void phxfb_start_m2_poll()
 
 static void phxfb_stop_m2_poll()
 {
-    gPhxM2PollStopping = true;
+    __atomic_store_n(&gPhxM2PollStopping, true, __ATOMIC_RELEASE);
     if (!gPhxM2PollCall) return;
     thread_call_cancel(gPhxM2PollCall);
     while (__atomic_load_n(&gPhxM2PollBusy, __ATOMIC_ACQUIRE) != 0) IOSleep(1);
+    thread_call_cancel(gPhxM2PollCall);
     thread_call_free(gPhxM2PollCall);
     gPhxM2PollCall = nullptr;
 }

@@ -341,9 +341,9 @@ void phxAgdcRemove()
     gSysctls = false;
     if (gCall) {
         thread_call_cancel(gCall);
-        for (int i = 0; gBusy && i < 200; i++) IOSleep(10);
-        if (!gBusy) { thread_call_free(gCall); gCall = nullptr; }
+        for (unsigned i = 0; i < 500 && gBusy; ++i) IOSleep(1);
+        if (!gBusy) { thread_call_cancel(gCall); thread_call_free(gCall); gCall = nullptr; }
     }
     if (gAgdc && !gBusy) { gWant = 0; agdcWork(nullptr, nullptr); }
-    if (gAgdcLock) { IOLockFree(gAgdcLock); gAgdcLock = nullptr; }
+    if (!gBusy && gAgdcLock) { IOLockFree(gAgdcLock); gAgdcLock = nullptr; }
 }
