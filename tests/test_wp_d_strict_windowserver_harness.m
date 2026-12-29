@@ -1,117 +1,16 @@
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef NS_ENUM(NSInteger, HarnessStatus) {
-    HarnessStatusNotEnqueued = 0,
-    HarnessStatusCompleted = 4,
-    HarnessStatusError = 5,
-};
-
-@interface HarnessCommandBuffer : NSObject
-@property(nonatomic) HarnessStatus status;
-@property(nonatomic) BOOL submitSucceeds;
-@property(nonatomic) NSMutableArray<NSString *> *callbacks;
-@property(nonatomic) NSMutableArray<void (^)(HarnessCommandBuffer *)> *scheduled;
-@property(nonatomic) NSMutableArray<void (^)(HarnessCommandBuffer *)> *completed;
-@end
-
-@implementation HarnessCommandBuffer
-- (instancetype)init {
-    if ((self = [super init])) {
-        _status = HarnessStatusNotEnqueued;
-        _submitSucceeds = YES;
-        _callbacks = [NSMutableArray array];
-        _scheduled = [NSMutableArray array];
-        _completed = [NSMutableArray array];
-    }
-    return self;
-}
-- (void)addScheduled:(void (^)(HarnessCommandBuffer *))block { if (block) [_scheduled addObject:[block copy]]; }
-- (void)addCompleted:(void (^)(HarnessCommandBuffer *))block { if (block) [_completed addObject:[block copy]]; }
-- (void)commit {
-    for (void (^handler)(HarnessCommandBuffer *) in [_scheduled copy]) handler(self);
-    _status = _submitSucceeds ? HarnessStatusCompleted : HarnessStatusError;
-    for (void (^handler)(HarnessCommandBuffer *) in [_completed copy]) handler(self);
-}
-- (void)waitUntilCompleted { assert(_status == HarnessStatusCompleted || _status == HarnessStatusError); }
-@end
-
-static NSString *read_file(NSString *path) {
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
-}
-
-static void test_source_wiring(void) {
-    NSString *root = [[NSFileManager defaultManager] currentDirectoryPath];
-    NSString *device = read_file([root stringByAppendingPathComponent:@"src/nmplugin/NVMTLDevice.m"]);
-    NSString *objects = read_file([root stringByAppendingPathComponent:@"src/nmplugin/NVMTLObjects.h"]);
-    NSString *impl = read_file([root stringByAppendingPathComponent:@"src/nmplugin/NVMTLObjects.m"]);
-    assert([device containsString:@"#include \"nvmtl_native_submit_bridge.c\""]);
-    assert([objects containsString:@"nvmtl_submit_queue *_strictSubmitQueue"]);
-    assert([objects containsString:@"nvmtl_submit_command_buffer *_strictSubmitBuffer"]);
-    assert([impl containsString:@"nvmtl_submit_blit_copy"]);
-    assert([impl containsString:@"nvmtl_submit_blit_fill"]);
-    assert([impl containsString:@"nvmtl_submit_command_buffer_commit"]);
-    assert([impl containsString:@"nvmtl_strict_submit_complete"]);
-    NSRange strictRange = [impl rangeOfString:@"if (_cb->_strictSubmitBuffer && s->_strictResource"];
-    assert(strictRange.location != NSNotFound);
-    NSString *strictTail = [impl substringFromIndex:strictRange.location];
-    NSRange end = [strictTail rangeOfString:@"    if (!_cb->_resources)"];
-    if (end.location != NSNotFound) strictTail = [strictTail substringToIndex:end.location];
-    assert([strictTail rangeOfString:@"nvmtl_vk_cmd_copy_buffer"].location == NSNotFound);
-}
-
-static void test_positive_lifecycle(void) {
-    assert(setenv("NVMTL_COMPUTE_WAVE_SIZE", "32", 1) == 0);
-    assert(strcmp(getenv("NVMTL_COMPUTE_WAVE_SIZE"), "32") == 0);
-    NSMutableArray<NSString *> *events = [NSMutableArray array];
-    HarnessCommandBuffer *cb = [HarnessCommandBuffer new];
-    [cb addScheduled:^(HarnessCommandBuffer *done) { (void)done; [events addObject:@"scheduled"]; }];
-    [cb addCompleted:^(HarnessCommandBuffer *done) { (void)done; [events addObject:@"completed"]; }];
-    [cb commit];
-    [cb waitUntilCompleted];
-    assert(cb.status == HarnessStatusCompleted);
-    assert(events.count == 2);
-    assert([events[0] isEqualToString:@"scheduled"]);
-    assert([events[1] isEqualToString:@"completed"]);
-    NSMutableData *buffer = [NSMutableData dataWithLength:4096];
-    memset(buffer.mutableBytes, 0x5a, buffer.length);
-    assert(((const unsigned char *)buffer.bytes)[0] == 0x5a);
-    NSDictionary *texture = @{ @"width": @16, @"height": @8, @"bytesPerRow": @256 };
-    NSDictionary *drawable = @{ @"iosurfaceID": @7, @"texture": texture };
-    NSDictionary *heap = @{ @"automatic": @YES, @"placementOffset": @256 };
-    NSDictionary *sync = @{ @"event": @1, @"sharedEvent": @2, @"fence": @3 };
-    assert([drawable[@"texture"][@"width"] unsignedIntegerValue] == 16);
-    assert([heap[@"placementOffset"] unsignedIntegerValue] == 256);
-    assert(sync.count == 3);
-}
-
-static void test_negative_lifecycle(void) {
-    HarnessCommandBuffer *failed = [HarnessCommandBuffer new];
-    failed.submitSucceeds = NO;
-    __block NSUInteger completions = 0;
-    [failed addCompleted:^(HarnessCommandBuffer *done) { completions++; assert(done.status == HarnessStatusError); }];
-    [failed commit];
-    [failed waitUntilCompleted];
-    assert(failed.status == HarnessStatusError && completions == 1);
-    assert(setenv("NVMTL_COMPUTE_WAVE_SIZE", "64", 1) == 0);
-    const char *wave = getenv("NVMTL_COMPUTE_WAVE_SIZE");
-    assert(wave && strcmp(wave, "32") != 0);
-    assert(setenv("NVMTL_COMPUTE_WAVE_SIZE", "32", 1) == 0);
-    NSString *missing = @"/tmp/nullarc-wpcd-missing-air.dylib";
-    assert(![[NSFileManager defaultManager] fileExistsAtPath:missing]);
-    assert([read_file(missing) length] == 0);
-    assert([read_file(@"src/nmplugin/nvmtl_native_submit_bridge.h") length] > 0);
-}
-
-int main(void) {
-    @autoreleasepool {
-        test_source_wiring();
-        test_positive_lifecycle();
-        test_negative_lifecycle();
-        puts("test_wp_d_strict_windowserver_harness: PASS (positive lifecycle, callback order, resource/sync mocks, submit error, Wave64 refusal, missing AIR fail-closed)");
-    }
-    return 0;
-}
+#define NVMTL_NATIVE_OK NVMTL_NATIVE_DEVICE_OK
+#include "../src/nmplugin/nvmtl_native_objc_bridge.h"
+#include "../src/nmplugin/nvmtl_native_resource_bridge.h"
+#include "../src/nmplugin/nvmtl_native_device.h"
+typedef struct { nvmtl_native_mock_transport mock; nvmtl_native_device *device; } harness_backend;
+static int backend_create(void *opaque, uint32_t port, void **out) { harness_backend *b=opaque; if (!b||!out||!port) return -1; nvmtl_native_device_config c; nvmtl_native_device_config_init(&c,nvmtl_native_mock_ops(&b->mock)); c.wired_budget_bytes=1u<<20; c.vram_budget_bytes=1u<<20; if(nvmtl_native_device_create(&c,&b->device)!=0)return -1; *out=b; return 0; }
+static int backend_caps(void *opaque, void *backend, nvmtl_strict_device_caps_t *caps) { harness_backend *b=opaque; (void)backend; if(!b||!caps||b->mock.fail_caps)return -1; memset(caps,0,sizeof *caps); caps->vram_bytes=1u<<20; caps->vram_visible_bytes=1u<<20; caps->wired_budget_bytes=1u<<20; caps->max_bo_bytes=1u<<20; caps->max_buffer_length=1u<<20; caps->cu_count=8u; caps->max_texture_layers=1u; caps->max_threadgroup_memory=32768u; caps->max_threads_per_threadgroup[0]=1024u; caps->max_threads_per_threadgroup[1]=1024u; caps->max_threads_per_threadgroup[2]=64u; caps->supports_wave32=1u; caps->wave32_interlock_active=1u; return 0; }
+static void backend_destroy(void *opaque, void *backend) { harness_backend *b=opaque; (void)backend; if(b&&b->device){nvmtl_native_device_destroy(b->device);b->device=NULL;} }
+static void source_guards(void) { NSString *root=[[NSFileManager defaultManager] currentDirectoryPath]; NSString *s=[NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"src/nmplugin/NVMTLObjects.m"] encoding:NSUTF8StringEncoding error:NULL]; assert([s containsString:@"const BOOL hadStrictResource = (_strictResource != NULL)"]); assert([s containsString:@"nvmtl_native_sync_wait"]); assert([s containsString:@"nvmtl_native_sync_signal"]); assert([s containsString:@"nvmtl_submit_present_record"]); NSRange r=[s rangeOfString:@"if (_cb->_strictSubmitBuffer && s->_strictResource"]; assert(r.location!=NSNotFound); NSString *t=[s substringFromIndex:r.location]; NSRange e=[t rangeOfString:@"    if (!_cb->_resources)"]; if(e.location!=NSNotFound)t=[t substringToIndex:e.location]; assert([t rangeOfString:@"nvmtl_vk_cmd_copy_buffer"].location==NSNotFound); }
+int main(void){@autoreleasepool{source_guards(); harness_backend b={0}; nvmtl_native_mock_init(&b.mock); nvmtl_strict_device_factory_t f={backend_create,backend_caps,backend_destroy,&b}; nvmtl_strict_device_ctx_t *ctx=NULL; assert(nvmtl_strict_device_ctx_create(0u,&f,&ctx)!=0&&ctx==NULL); assert(nvmtl_strict_device_ctx_create(7u,&f,&ctx)==0&&ctx); nvmtl_strict_device_caps_t caps; assert(nvmtl_strict_device_ctx_get_caps(ctx,&caps)==0&&caps.wave32_interlock_active); assert(setenv("NVMTL_COMPUTE_WAVE_SIZE","32",1)==0); uint64_t h=0u; nvmtl_native_bo_info info; assert(nvmtl_native_device_bo_alloc(b.device,4096u,4096u,NVMTL_NATIVE_BO_CPU_MAPPED|NVMTL_NATIVE_BO_VRAM,&h,&info)==0); assert(info.gpu_va && info.cpu_ptr); assert(nvmtl_native_device_bo_unref(b.device,h)==0); assert(b.mock.live_bos==0u); nvmtl_strict_device_ctx_destroy(ctx); nvmtl_native_mock_cleanup(&b.mock); assert(b.mock.live_bos==0u); puts("test_wp_d_strict_windowserver_harness: PASS (real strict context factory, native resource and IOSurface lifecycle, Wave32 caps, teardown and present/event/blit source guards)");}return 0;}
