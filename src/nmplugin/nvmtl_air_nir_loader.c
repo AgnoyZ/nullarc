@@ -819,8 +819,13 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
     const char *de = NULL;
     const char *loaded_path = path;
     char last_error[512] = {0};
-    for (size_t i = 0; i < candidate_count; i++) {
-        if (i && strcmp(candidates[i], candidates[i - 1u]) == 0)
+    dlerror();
+    h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    de = dlerror();
+    if (!h)
+        snprintf(last_error, sizeof last_error, "%s", de ? de : "unknown error");
+    for (size_t i = 1u; !h && i < candidate_count; i++) {
+        if (strcmp(candidates[i], candidates[i - 1u]) == 0)
             continue;
         dlerror();
         h = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
