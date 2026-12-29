@@ -40,6 +40,27 @@ static int gl_spi_ps_input_valid(uint32_t v)
     return 1;
 }
 
+static int gl_check_ps_color_outputs(const nullarc_air_nir_graphics_result_t *r,
+                                     char *err, size_t err_len)
+{
+    uint32_t active_targets = 0u;
+    for (uint32_t rt = 0u; rt < 8u; rt++) {
+        const uint32_t shift = rt * 4u;
+        const uint32_t format = (r->spi_shader_col_format >> shift) & 0xFu;
+        const uint32_t mask = (r->cb_shader_mask >> shift) & 0xFu;
+        if ((format == 0u) != (mask == 0u))
+            return gl_fail(err, err_len,
+                           "PS SPI_SHADER_COL_FORMAT and CB_SHADER_MASK target nibbles disagree");
+        if (format > 9u)
+            return gl_fail(err, err_len, "PS SPI_SHADER_COL_FORMAT contains an invalid target encoding");
+        if (format != 0u)
+            active_targets++;
+    }
+    if (active_targets == 0u)
+        return gl_fail(err, err_len, "PS SPI_SHADER_COL_FORMAT and CB_SHADER_MASK are zero");
+    return 0;
+}
+
 int nvmtl_air_nir_gfx_layout_expected_ge_pc_alloc(uint32_t vs_rsrc4, uint32_t *out_ge_pc_alloc)
 {
     if (!out_ge_pc_alloc)
@@ -141,10 +162,8 @@ static int gl_check_stage_invariants(const nullarc_air_nir_graphics_result_t *r,
         return gl_fail(err, err_len, "PS SPI_PS_INPUT_ADDR violates the Mesa GFX11 invariant");
     if ((r->spi_ps_in_control & NVMTL_AIR_NIR_GFX_SPI_PS_IN_CONTROL_W32) == 0u)
         return gl_fail(err, err_len, "PS SPI_PS_IN_CONTROL missing PS_W32_EN");
-    if ((r->spi_shader_col_format & 0xFu) == 0u)
-        return gl_fail(err, err_len, "PS SPI_SHADER_COL_FORMAT is zero");
-    if ((r->cb_shader_mask & 0xFu) == 0u)
-        return gl_fail(err, err_len, "PS CB_SHADER_MASK is zero");
+    if (gl_check_ps_color_outputs(r, err, err_len) != 0)
+        return -1;
     if (r->spi_ps_input_cntl_count > NULLARC_AIR_NIR_GFX_MAX_PS_INPUT_CNTL)
         return gl_fail(err, err_len, "PS SPI_PS_INPUT_CNTL count exceeds 32");
     /* SPI_BARYC_CNTL follows the shared GFX11 1x whitelist (nvmtl_gfx11_spi_baryc.h): SAMPLE (0x00020000) is
