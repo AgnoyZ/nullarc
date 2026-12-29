@@ -1826,6 +1826,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vsync, CTLFLAG_RW | CTLFLAG_LOCKED, &gI
 NVACCEL_CNT(nvaccel_iop_vsync_waits,  gCntIopVsyncWaits,  "completion checks answered 'not yet' (the frame waits for its tick)");
 NVACCEL_CNT(nvaccel_iop_vsync_late,   gCntIopVsyncLate,   "frames completed past two refreshes without a tick");
 static int    gIopFlip = 0;
+extern "C" void phxAccelApplyIopBridge(uint32_t mask);
 static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
 // Layer 3: closing a gate drains the asynchronous worker before the gate value changes, so no
 // flip can be programmed after the disable returns. Enabling is a plain store.
@@ -1872,6 +1873,16 @@ static SInt64 gCntIopFlipHit, gCntIopFlipMiss;
 NVACCEL_CNT(nvaccel_iop_flip_hit,     gCntIopFlipHit,     "swaps resolved from the cache (no accelerator lock)");
 NVACCEL_CNT(nvaccel_iop_flip_miss,    gCntIopFlipMiss,    "swaps that resolved under the accelerator lock");
 static int    gIopAsync = 1;
+extern "C" void phxAccelApplyIopBridge(uint32_t mask)
+{
+    const int flip = (mask & PHX_ZC_LAYER2) ? 1 : 0;
+    const int previousFlip = __atomic_exchange_n(&gIopFlip, flip, __ATOMIC_ACQ_REL);
+    if (previousFlip && !flip) (void)phxAccelIopAsyncDrainAll();
+
+    const int async = ((mask & PHX_ZC_LAYER3) && phxAccelIopAsyncReady()) ? 1 : 0;
+    const int previousAsync = __atomic_exchange_n(&gIopAsync, async, __ATOMIC_ACQ_REL);
+    if (previousAsync && !async) (void)phxAccelIopAsyncDrainAll();
+}
 
 /*
  * Frame completion off WindowServer's thread. NVIDIA's display path never makes the compositor wait for the GPU: a flip
