@@ -52,6 +52,58 @@ typedef enum {
     NVMTL_TELEMETRY_MODE_JSON = 2
 } nvmtl_native_telemetry_mode;
 
+typedef enum {
+    NVMTL_STRICT_STAGE_NONE = 0,
+    NVMTL_STRICT_STAGE_DECODE = 1,
+    NVMTL_STRICT_STAGE_GATEWAY = 2,
+    NVMTL_STRICT_STAGE_FRONTEND = 3,
+    NVMTL_STRICT_STAGE_COMPILE = 4,
+    NVMTL_STRICT_STAGE_COMPUTE_CAPTURE = 5,
+    NVMTL_STRICT_STAGE_RENDER_CAPTURE = 6,
+    NVMTL_STRICT_STAGE_MULTIPASS = 7,
+    NVMTL_STRICT_STAGE_CMDSCHED = 8,
+    NVMTL_STRICT_STAGE_COUNT = 9
+} nvmtl_strict_stage;
+
+typedef struct {
+    uint32_t valid;
+    nvmtl_strict_stage stage;
+    int32_t error_code;
+    uint32_t block_id;
+    uint32_t record_code;
+    uint64_t bit_offset;
+    uint32_t guard_reason;
+    char detail_tag[48];
+} nvmtl_strict_first_error;
+
+typedef struct {
+    nvmtl_strict_first_error first_error;
+    uint64_t total_refusals;
+    uint64_t stage_refusals[NVMTL_STRICT_STAGE_COUNT];
+    uint64_t strict_pass_count;
+    uint64_t silent_fallback_violations;
+} nvmtl_strict_telemetry_snapshot;
+
+const char *nvmtl_strict_stage_name(nvmtl_strict_stage stage);
+void nvmtl_strict_telemetry_reset(void);
+void nvmtl_strict_telemetry_note_pass(nvmtl_strict_stage stage);
+void nvmtl_strict_telemetry_note_refusal(nvmtl_strict_stage stage,
+                                         int32_t error_code,
+                                         uint32_t block_id,
+                                         uint32_t record_code,
+                                         uint64_t bit_offset,
+                                         uint32_t guard_reason,
+                                         const char *detail_tag);
+void nvmtl_strict_telemetry_note_silent_fallback_violation(nvmtl_strict_stage stage);
+void nvmtl_strict_telemetry_snapshot_get(nvmtl_strict_telemetry_snapshot *out);
+size_t nvmtl_strict_telemetry_format_kv(const nvmtl_strict_telemetry_snapshot *s,
+                                        const char *app_or_tag, char *buf, size_t cap);
+size_t nvmtl_strict_telemetry_format_json(const nvmtl_strict_telemetry_snapshot *s,
+                                          const char *app_or_tag, char *buf, size_t cap);
+size_t nvmtl_strict_telemetry_format(nvmtl_native_telemetry_mode mode,
+                                     const nvmtl_strict_telemetry_snapshot *s,
+                                     const char *app_or_tag, char *buf, size_t cap);
+
 typedef struct {
     /* ---- Legacy Wave 14 counters (always emitted, unchanged key names) ---- */
     uint64_t g2_native_draws;
