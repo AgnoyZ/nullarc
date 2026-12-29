@@ -56,6 +56,9 @@ typedef struct {
 nvmtl_native_status nvmtl_submit_queue_create(nvmtl_strict_device_ctx_t *device,
                                               const nvmtl_native_cmdsched_config *config,
                                               nvmtl_submit_queue **out_queue);
+nvmtl_native_status nvmtl_submit_queue_create_for_device(nvmtl_native_device *device,
+                                                         const nvmtl_native_cmdsched_config *config,
+                                                         nvmtl_submit_queue **out_queue);
 void nvmtl_submit_queue_destroy(nvmtl_submit_queue *queue);
 nvmtl_native_status nvmtl_submit_command_buffer_create(nvmtl_submit_queue *queue,
                                                        nvmtl_submit_command_buffer **out_buffer);

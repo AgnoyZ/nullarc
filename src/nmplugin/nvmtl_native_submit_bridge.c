@@ -1,6 +1,7 @@
 #include "nvmtl_native_submit_bridge.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include "nvmtl_native_blit.h"
 
@@ -60,10 +61,19 @@ nvmtl_native_status nvmtl_submit_queue_create(nvmtl_strict_device_ctx_t *device,
     if (!device || !config || !out_queue) return NVMTL_NATIVE_ERR_INVALID;
     const nvmtl_native_device *native = nvmtl_strict_device_ctx_native_device(device);
     if (!native) return NVMTL_NATIVE_ERR_INVALID;
+    return nvmtl_submit_queue_create_for_device((nvmtl_native_device *)native, config, out_queue);
+}
+
+nvmtl_native_status nvmtl_submit_queue_create_for_device(nvmtl_native_device *native,
+                                                         const nvmtl_native_cmdsched_config *config,
+                                                         nvmtl_submit_queue **out_queue)
+{
+    if (out_queue) *out_queue = NULL;
+    if (!native || !config || !out_queue) return NVMTL_NATIVE_ERR_INVALID;
     nvmtl_submit_queue *queue = calloc(1u, sizeof *queue);
     if (!queue) return NVMTL_NATIVE_ERR_NOMEM;
     nvmtl_native_cmdsched_config cfg = *config;
-    cfg.device = (nvmtl_native_device *)native;
+    cfg.device = native;
     nvmtl_native_status status = nvmtl_native_cmdsched_create(&cfg, &queue->scheduler);
     if (status != (nvmtl_native_status)0) { free(queue); return status; }
     queue->device = (nvmtl_native_device *)native;
@@ -116,13 +126,22 @@ nvmtl_native_status nvmtl_submit_command_buffer_record(nvmtl_submit_command_buff
         if (!items) return NVMTL_NATIVE_ERR_NOMEM;
         buffer->operations = items;
         buffer->capacity = next;
+        for (size_t i = 0; i < buffer->count; i++) {
+            if (buffer->operations[i].bo_count)
+                buffer->operations[i].bo_handles = buffer->operations[i].retained_bo_handles;
+        }
     }
     nvmtl_submit_operation copy = *operation;
     if (operation->bo_count) {
         memcpy(copy.retained_bo_handles, operation->bo_handles, operation->bo_count * sizeof(uint64_t));
         copy.bo_handles = copy.retained_bo_handles;
     }
-    buffer->operations[buffer->count++] = copy;
+    nvmtl_submit_operation *stored = &buffer->operations[buffer->count++];
+    *stored = copy;
+    if (operation->bo_count) {
+        memcpy(stored->retained_bo_handles, operation->bo_handles, operation->bo_count * sizeof(uint64_t));
+        stored->bo_handles = stored->retained_bo_handles;
+    }
     return (nvmtl_native_status)0;
 }
 
@@ -221,7 +240,7 @@ nvmtl_native_status nvmtl_submit_command_buffer_commit(nvmtl_submit_command_buff
         guardrails.is_compute = op->operation_kind == NVMTL_SUBMIT_COMPUTE;
         guardrails.wave_size = op->wave_size; guardrails.threads_per_group = op->threads_per_group;
         guardrails.grid_x = op->grid[0]; guardrails.grid_y = op->grid[1]; guardrails.grid_z = op->grid[2];
-        desc.guardrails = &guardrails;
+        if (guardrails.is_compute) desc.guardrails = &guardrails;
         if (previous_sequence && previous_kind != op->kind) {
             desc.has_dependency = 1; desc.dep_queue = previous_kind; desc.dep_seq = previous_sequence;
         }
@@ -303,9 +322,12 @@ nvmtl_native_status nvmtl_submit_pipeline_compile(nvmtl_submit_queue *queue,
     if (rc != NVMTL_AIR_NIR_OK || !pipeline->isa || !pipeline->isa_bytes) { free(pipeline->isa); free(pipeline); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
     pipeline->stage = desc->stage; pipeline->wave_size = 32u; pipeline->queue = queue;
     nvmtl_native_bo_info bo;
-    nvmtl_native_status alloc = nvmtl_native_device_bo_alloc(queue->device, pipeline->isa_bytes, 256u,
-        NVMTL_NATIVE_BO_CPU_MAPPED, &pipeline->isa_bo, &bo);
+    nvmtl_native_status alloc = nvmtl_native_device_bo_alloc(queue->device, pipeline->isa_bytes,
+        NVMTL_NATIVE_PAGE_SIZE,
+        NVMTL_NATIVE_BO_CPU_MAPPED | NVMTL_NATIVE_BO_VRAM, &pipeline->isa_bo, &bo);
     if (alloc != (nvmtl_native_status)0 || !bo.cpu_ptr) {
+        if (error && error_size) snprintf(error, error_size, "ISA BO allocation failed (%d, cpu=%p, bytes=%zu)",
+                                          alloc, bo.cpu_ptr, pipeline->isa_bytes);
         if (alloc == (nvmtl_native_status)0) nvmtl_native_device_bo_unref(queue->device, pipeline->isa_bo);
         free(pipeline->isa); free(pipeline); return alloc != (nvmtl_native_status)0 ? alloc : NVMTL_NATIVE_ERR_UNSUPPORTED;
     }
