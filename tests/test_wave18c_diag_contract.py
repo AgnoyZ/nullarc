@@ -232,7 +232,7 @@ class Wave18cDiagContractTests(unittest.TestCase):
         # Buffer-backed planes stay on the conservative after_radv() path.
         self.assertIn("nvmtl_vk_native_buf_after_radv(bb->_nativeBuf, ok);", ev)
 
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.check_tokens(vk, (
             "void nvmtl_vk_native_buf_after_radv_ex(void *p, int ok, int radv_wrote)",
             "nvmtl_g2_coh_radv_after(&nb->coh, (ok && radv_wrote) ? 1 : 0, nb->radv_map != NULL, &nb->desync)",
@@ -252,7 +252,7 @@ class Wave18cDiagContractTests(unittest.TestCase):
         ), "nvmtl_native_buf_coh.h")
         drv = read(DRV_H)
         self.assertIn("void nvmtl_vk_native_buf_mark_cpu_upload_ex(void *nb, int full_plane);", drv)
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.check_tokens(vk, (
             "void nvmtl_vk_native_buf_mark_cpu_upload_ex(void *p, int full_plane)",
             "if (full_plane && nvmtl_coh_mark_full_cpu_upload(&nb->coh)) {",
@@ -324,7 +324,7 @@ class Wave18cDiagContractTests(unittest.TestCase):
         ):
             self.assertIn(reason, fn, f"skip reason string missing enum {reason}")
 
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         start = vk[vk.index("nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_multipass_shadow_diff_start("):]
         start = start[:start.index("\n}\n") + 3]
         # Every record_skip path in the multipass shadow-diff starter publishes a non-empty reason.
@@ -351,7 +351,7 @@ class Wave18cDiagContractTests(unittest.TestCase):
 
     # ---- 4. Diagnostics under NVMTL_RENDER_G2_LOG=1 ---------------------------------------------
     def test_g2_log_diagnostics(self) -> None:
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.check_tokens(vk, (
             "static void nvmtl_vk_g2_desync_reject_log(",
             'nvmtl_vk_g2_desync_reject_log("g1_commit",',

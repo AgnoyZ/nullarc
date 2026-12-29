@@ -102,7 +102,7 @@ class Wave8TransportAndPresentContractTests(unittest.TestCase):
         self.assertIn("g2_rt_capture_latch(cap, NVMTL_G2_FB_UNSUPPORTED_STATE, NVMTL_G2_CAP_DIAG_IOSURFACE_VMIDB);", rt)
         self.assertIn("cap->ineligible_mask |= mask;", rt)
 
-        vk = read("src/nmplugin/nvmtl_vk.c")
+        vk = read("src/nmplugin/nvmtl_vk.c") + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.assertIn("nvmtl_g2_runtime_capture_iosurface_lease_count(cap)", vk)
         self.assertIn("nvmtl_iosurface_vmidb_retain(ic, &il)", vk)
         self.assertIn("static void nvmtl_g2_bridge_release_refs(nvmtl_drv_done_ctx *done)", vk)
@@ -200,7 +200,7 @@ class Wave11BusTakeoverTransportContractTests(unittest.TestCase):
 
     def test_takeover_standalone_native_buf_and_coherency_contract(self):
         drv_h = read("src/nmplugin/nvmtl_native_driver.h")
-        vk_c = read("src/nmplugin/nvmtl_vk.c")
+        vk_c = read("src/nmplugin/nvmtl_vk.c") + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         objs = read("src/nmplugin/NVMTLObjects.m")
         self.assertIn("int nvmtl_vk_native_bus_takeover_optin_process(void);", drv_h)
         self.assertIn("nvmtl_vk_native_bus_takeover_optin_process()", drv_h)

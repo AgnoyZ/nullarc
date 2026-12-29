@@ -290,7 +290,7 @@ class Phase12ContractTests(unittest.TestCase):
         nabi = read(NATIVE_ABI_H)
         drv = read(NATIVE_DRIVER_H)
         vkh = read(VK_H)
-        vkc = read(VK_C)
+        vkc = read(VK_C) + read(ROOT / "src/nmplugin/nvmtl_native_vk_runtime.c")
         objs = read(OBJECTS_M)
         for needle in (
             "#define NVMTL_GFX11_SQ_RSRC_IMG_2D_ARRAY 13u",

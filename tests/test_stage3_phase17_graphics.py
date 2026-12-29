@@ -292,7 +292,7 @@ class Phase17ContractTests(unittest.TestCase):
         rh = read(RADV_BIN_H)
         rc = read(RADV_BIN_C)
         nh = read(NATIVE_ABI_H)
-        vkc = read(VK_C)
+        vkc = read(VK_C) + read(SRC / "nvmtl_native_vk_runtime.c")
         vkh = read(VK_H)
         for needle in ("NVMTL_RADV_INLINE_PC_MASK_OFFSET", "0x48u",
                        "have_inline_pc_mask", "inline_push_constant_mask"):

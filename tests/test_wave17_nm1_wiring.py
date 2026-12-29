@@ -78,7 +78,7 @@ def main() -> int:
     ], [], failures)
 
     # 2. Static wiring checks.
-    vk = _read("src/nmplugin/nvmtl_vk.c")
+    vk = _read("src/nmplugin/nvmtl_vk.c") + _read("src/nmplugin/nvmtl_native_vk_runtime.c")
     objs = _read("src/nmplugin/NVMTLObjects.m")
     objs_h = _read("src/nmplugin/NVMTLObjects.h")
     driver_h = _read("src/nmplugin/nvmtl_native_driver.h")

@@ -317,7 +317,7 @@ class Item275SourceAndDocContractTests(unittest.TestCase):
             self.assertNotIn(token, h, f"G2 private mirror policy must stay independent of compute P3 ({token})")
 
     def test_driver_gate_and_creation_are_p3_independent(self) -> None:
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         gate = self.function_body(vk, "int nvmtl_vk_native_render_g2_private_buf_optin_process(void)")
         self.check_tokens(gate, (
             "nvmtl_g2_pmirror_env_selected(getenv(NVMTL_G2_PMIRROR_ENV))",

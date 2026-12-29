@@ -30,10 +30,14 @@ static BOOL nvmtl_sass_error(NSError **error, NSInteger code, NSString *message)
 }
 
 /* The dummy buffer's address: a table slot nothing is bound to must read 256 bytes of zeroes, never fault. */
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 static uint64_t nvmtl_vk_dummy_address(void) { return nvmtl_vk_buffer_address(&g_dummyBuf); }
+#endif
 
 #import "NVMTLSassLaunch.m"
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 #import "NVMTLSassResolve.m"
+#endif
 #include <math.h>
 #include "nvmtl_sass_gate.h"
 
@@ -101,6 +105,7 @@ static nvmtl_sass_dispatch_v3_fn g_sass_dispatch;
 static NSString *g_sass_dir;
 
 /* Decided once per process, after Vulkan is up, and said once in the log with the reason. */
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 static BOOL nvmtl_sass_enabled(void)
 {
     static int on = -1;
@@ -130,11 +135,19 @@ static BOOL nvmtl_sass_enabled(void)
     return on == 1;
 }
 
+#else
+static BOOL nvmtl_sass_enabled(void) { return NO; }
+#endif
+
 /* Whether the compute encoder keeps its per-index texture and sampler tables for the launcher. */
+#if !(defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE)
 BOOL nvmtl_sass_tables_wanted(void)
 {
     return nvmtl_sass_enabled();
 }
+#else
+BOOL nvmtl_sass_tables_wanted(void) { return NO; }
+#endif
 
 /* The record must describe THIS program, built by THIS compiler for THIS target; everything it claims
  * is checked here, and the reader below refuses any layout the launcher cannot honour, so the encoder
@@ -250,6 +263,10 @@ id nvmtl_sass_kernel_for_linked(id function, NSDictionary *mods, NSDictionary *f
 static BOOL nvmtl_sass_encode(NVMTLSassKernel *kernel, NVMTLComputeCommandEncoder *encoder,
                               MTLSize grid, MTLSize group, uint32_t kind, NSError **error)
 {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    (void)kernel; (void)encoder; (void)grid; (void)group; (void)kind;
+    return nvmtl_sass_error(error, 5, @"Direct SASS is unavailable in standalone mode");
+#else
     if (kind > 1) return nvmtl_sass_error(error, 1, @"Unknown dispatch kind");
     uint32_t local[3] = { (uint32_t)group.width, (uint32_t)group.height, (uint32_t)group.depth };
     uint64_t input[3] = { grid.width, grid.height, grid.depth };
@@ -319,6 +336,7 @@ static BOOL nvmtl_sass_encode(NVMTLSassKernel *kernel, NVMTLComputeCommandEncode
     pvkCmdPipelineBarrier(commands->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, NULL, 0, NULL);
     return YES;
+#endif
 }
 
 /* Called first by both dispatch methods when the bound pipeline carries machine code. Returns 1 when

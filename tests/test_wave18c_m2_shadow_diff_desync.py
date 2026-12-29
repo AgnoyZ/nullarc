@@ -79,7 +79,7 @@ class Wave18cM2ShadowDiffDesyncContract(unittest.TestCase):
         ), G2_H)
 
     def test_g2_commit_coherency_isolation_and_normal_gate(self) -> None:
-        vk = read(VK_C)
+        vk = read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.check_tokens(vk, (
             "const int g2_shadow_diff = nvmtl_g2_runtime_capture_shadow_diff_active(cap);",
             "const uint32_t n_nb = g2_shadow_diff ? 0u : nvmtl_g2_runtime_capture_native_buf_count(cap);",
@@ -118,7 +118,7 @@ class Wave18cM2ShadowDiffDesyncContract(unittest.TestCase):
         ), EVSYNC_M)
         # The shadow-diff fix must not bypass the RADV-boundary sticky latch.
         self.assertIn("nvmtl_g2_coh_radv_after(&nb->coh, (ok && radv_wrote) ? 1 : 0, nb->radv_map != NULL, &nb->desync);",
-                      read(VK_C))
+                      read(VK_C) + read("src/nmplugin/nvmtl_native_vk_runtime.c"))
 
     def test_offline_model_test_reproduces_three_rejects(self) -> None:
         t = read(COH_TEST)

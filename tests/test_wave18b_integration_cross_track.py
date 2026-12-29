@@ -260,7 +260,7 @@ class Wave18bIntegrationCrossTrackTests(unittest.TestCase):
         sdc_txt = read(sdc)
         self.assertIn("nvmtl_g1_shadow_diff_skip_reason_str", sdc_txt)
         self.assertIn("NVMTL_G1_DIFF_SKIP_MULTIPASS_UNSUPPORTED", sdc_txt)
-        vk = read(vkc)
+        vk = read(vkc) + read("src/nmplugin/nvmtl_native_vk_runtime.c")
         self.assertIn("nvmtl_vk_mp_shadow_diff_skip", vk)
         self.assertIn("nvmtl_mp_note_skip_reason(nvmtl_g1_shadow_diff_skip_reason_str(", vk)
         start = vk[vk.index("nvmtl_vk_shadow_diff_session *nvmtl_vk_native_render_multipass_shadow_diff_start("):]
