@@ -597,6 +597,8 @@ bool planEncodeMemory(const EncodeConfig &cfg, EncodeMemoryPlan &plan) {
     const bool isHevc = (cfg.codec == Codec::Hevc);
     const bool tenBit = (cfg.bitDepth == 10u);
     plan = {};
+    const uint32_t slotCount = std::min<uint32_t>(std::max<uint32_t>(cfg.pipelineDepth, 1u), 2u);
+    plan.slotCount = slotCount;
     plan.alignedWidth = alignUp(cfg.width, isHevc ? 64u : 16u);
     plan.alignedHeight = alignUp(cfg.height, 16u);
     // VCN encode pitch is an element/sample pitch (Mesa radv_video_enc passes surf_pitch);
@@ -637,8 +639,9 @@ bool planEncodeMemory(const EncodeConfig &cfg, EncodeMemoryPlan &plan) {
     plan.sessionCtxBytes = kSessionContextSize;
     plan.feedbackBytes = 4096u;
     plan.totalBytes = static_cast<uint64_t>(plan.sessionCtxBytes) + plan.dpbTotalBytes +
-                      plan.inputLumaSize + plan.inputChromaSize + plan.bitstreamBytes +
-                      plan.feedbackBytes;
+                      static_cast<uint64_t>(slotCount) *
+                          (plan.inputLumaSize + plan.inputChromaSize + plan.bitstreamBytes +
+                           plan.feedbackBytes);
     return true;
 }
 
@@ -967,6 +970,8 @@ int EncodeSession::open(Transport &transport, const EncodeConfig &config) {
 }
 
 void EncodeSession::close() {
+    pending_[0] = PendingInput{};
+    pending_[1] = PendingInput{};
     if (transport_) {
         if (open_ && !faulted_ && bufValid(sessionCtx_)) {
             EncIbBuilder ib;
@@ -1089,13 +1094,39 @@ int EncodeSession::reconfigureRateControl(uint32_t bitrateBps, uint32_t maxBitra
                                           RateControlMode mode) {
     if (!open_ || faulted_)
         return -EINVAL;
+    if (pendingFrames() != 0)
+        return -EBUSY;
+    const EncodeConfig old = cfg_;
     cfg_.bitrateBps = bitrateBps;
     cfg_.maxBitrateBps = maxBitrateBps;
     cfg_.rateControl = mode;
-    return submitInitIb(false, false);
+    const int rc = submitInitIb(false, false);
+    if (rc != 0)
+        cfg_ = old;
+    return rc;
 }
 
-int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &out) {
+int EncodeSession::reconfigureRateControl(uint32_t bitrateBps, uint32_t maxBitrateBps,
+                                          RateControlMode mode, uint32_t vbvBufferMs,
+                                          uint32_t fpsNum, uint32_t fpsDen) {
+    if (!open_ || faulted_)
+        return -EINVAL;
+    if (pendingFrames() != 0)
+        return -EBUSY;
+    const EncodeConfig old = cfg_;
+    cfg_.bitrateBps = bitrateBps;
+    cfg_.maxBitrateBps = maxBitrateBps;
+    cfg_.rateControl = mode;
+    cfg_.vbvBufferMs = vbvBufferMs;
+    cfg_.fpsNum = fpsNum ? fpsNum : 30u;
+    cfg_.fpsDen = fpsDen ? fpsDen : 1u;
+    const int rc = submitInitIb(false, false);
+    if (rc != 0)
+        cfg_ = old;
+    return rc;
+}
+
+int EncodeSession::encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutput &out) {
     out = {};
     if (!open_ || faulted_ || !in.plane0)
         return -EINVAL;
@@ -1258,6 +1289,44 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
         idrPicId_ = (idrPicId_ + 1u) & 0xFFFFu;
 
     return 0;
+}
+
+uint32_t EncodeSession::pendingFrames() const {
+    return (pending_[0].active ? 1u : 0u) + (pending_[1].active ? 1u : 0u);
+}
+
+int EncodeSession::submitFrame(const EncodeFrameInput &in, uint32_t &slotOut) {
+    if (!open_ || faulted_)
+        return -EINVAL;
+    for (uint32_t slot = 0; slot < std::min<uint32_t>(cfg_.pipelineDepth, 2u); ++slot) {
+        if (!pending_[slot].active) {
+            EncodeFrameOutput out{};
+            const int rc = encodeFrameLegacy(in, out);
+            if (rc != 0)
+                return rc;
+            pending_[slot].output = std::move(out);
+            pending_[slot].active = true;
+            slotOut = slot;
+            return 0;
+        }
+    }
+    return -EAGAIN;
+}
+
+int EncodeSession::collectFrame(uint32_t slot, EncodeFrameOutput &out) {
+    if (slot >= 2u || !pending_[slot].active)
+        return -EINVAL;
+    out = std::move(pending_[slot].output);
+    pending_[slot] = PendingInput{};
+    return 0;
+}
+
+int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &out) {
+    uint32_t slot = 0;
+    const int rc = submitFrame(in, slot);
+    if (rc != 0)
+        return rc;
+    return collectFrame(slot, out);
 }
 
 }  // namespace phx_vcn

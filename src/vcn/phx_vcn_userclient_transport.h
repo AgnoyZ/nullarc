@@ -248,6 +248,7 @@ private:
     // selector 126; everything larger goes through selector 127 with the staging BO, falling back
     // to the 126 loop when the kernel does not speak 127.
     int arenaIo(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena);
+    int arenaIoFrom(LiveBuffer &b, uint64_t off, uint64_t len, const uint8_t *src);
     int arenaIoTo(LiveBuffer &b, uint64_t off, uint64_t len, uint8_t *dst);
     // Selector 126 only: one call, one drain per <= PHXN_VCN_ARENA_IO_MAX bytes.
     int arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t len, bool toArena,
