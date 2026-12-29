@@ -46,6 +46,8 @@ extern "C" {
 #define NVMTL_HEAP_MAX_ALLOCS       128u
 #define NVMTL_HEAP_MAX_DEFERRED     128u
 #define NVMTL_HEAP_MAX_FREE_RANGES  512u
+#define NVMTL_HEAP_POOL_MAX_BLOCKS  256u
+#define NVMTL_HEAP_SURFSHARE_MAX_SLOTS 256u
 
 typedef enum {
     NVMTL_HEAP_OK = 0,
@@ -169,6 +171,81 @@ typedef struct {
     uint64_t free_bytes;
 } nvmtl_heap;
 
+typedef enum {
+    NVMTL_HEAP_POOL_BLOCK_FREE = 0,
+    NVMTL_HEAP_POOL_BLOCK_ACTIVE = 1,
+    NVMTL_HEAP_POOL_BLOCK_PENDING = 2,
+    NVMTL_HEAP_POOL_BLOCK_CACHED = 3
+} nvmtl_heap_pool_block_state;
+
+typedef struct {
+    nvmtl_heap_pool_block_state state;
+    uint32_t alloc_id;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t align;
+    uint64_t retire_fence;
+} nvmtl_heap_pool_block;
+
+typedef struct {
+    uint64_t cached_bytes;
+    uint64_t active_bytes;
+    uint64_t pending_bytes;
+    uint64_t acquire_count;
+    uint64_t release_count;
+    uint64_t reclaim_count;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t trim_count;
+    uint32_t active_count;
+    uint32_t pending_count;
+    uint32_t cached_count;
+} nvmtl_heap_pool_stats;
+
+typedef struct {
+    nvmtl_heap *heap;
+    nvmtl_heap_pool_block blocks[NVMTL_HEAP_POOL_MAX_BLOCKS];
+    uint64_t cached_bytes;
+    uint64_t active_bytes;
+    uint64_t pending_bytes;
+    uint64_t acquire_count;
+    uint64_t release_count;
+    uint64_t reclaim_count;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t trim_count;
+} nvmtl_heap_pool;
+
+typedef struct {
+    uint64_t surface_id;
+    uint32_t plane;
+    uint64_t generation;
+    uint32_t alloc_id;
+    uint64_t last_used_fence;
+    int active;
+    int pending_retire;
+    uint64_t retire_fence;
+} nvmtl_heap_surfshare_slot;
+
+typedef struct {
+    uint32_t active_slots;
+    uint32_t pending_slots;
+    uint32_t capacity;
+    uint64_t binds;
+    uint64_t retires;
+    uint64_t reclaimed;
+    uint64_t rejects;
+} nvmtl_heap_surfshare_stats;
+
+typedef struct {
+    nvmtl_heap_surfshare_slot slots[NVMTL_HEAP_SURFSHARE_MAX_SLOTS];
+    uint32_t capacity;
+    uint64_t binds;
+    uint64_t retires;
+    uint64_t reclaimed;
+    uint64_t rejects;
+} nvmtl_heap_surfshare_table;
+
 /* Initialize a heap covering [base_va, base_va + total_bytes).
  * base_va must be nonzero and 256B aligned; total_bytes must be a nonzero
  * multiple of 256 and base_va + total_bytes must not overflow. */
@@ -235,6 +312,32 @@ void nvmtl_heap_get_stats(const nvmtl_heap *h, nvmtl_heap_stats *out);
  * allocations in-bounds/aligned/non-overlapping-unless-aliased, free disjoint
  * from live and deferred, and used + deferred + free == total. */
 nvmtl_heap_status nvmtl_heap_validate(const nvmtl_heap *h);
+
+nvmtl_heap_status nvmtl_heap_pool_init(nvmtl_heap_pool *pool, nvmtl_heap *heap);
+nvmtl_heap_status nvmtl_heap_pool_acquire(nvmtl_heap_pool *pool, uint64_t size, uint32_t align,
+                                          uint64_t fence, nvmtl_heap_alloc_info *out_info);
+nvmtl_heap_status nvmtl_heap_pool_release(nvmtl_heap_pool *pool, uint32_t alloc_id,
+                                          uint64_t retire_fence);
+nvmtl_heap_status nvmtl_heap_pool_reclaim(nvmtl_heap_pool *pool, uint64_t completed_fence,
+                                          uint32_t *out_reclaimed);
+nvmtl_heap_status nvmtl_heap_pool_trim(nvmtl_heap_pool *pool, uint64_t max_cached_bytes);
+void nvmtl_heap_pool_get_stats(const nvmtl_heap_pool *pool, nvmtl_heap_pool_stats *out);
+nvmtl_heap_status nvmtl_heap_pool_validate(const nvmtl_heap_pool *pool);
+
+nvmtl_heap_status nvmtl_heap_surfshare_init(nvmtl_heap_surfshare_table *table, uint32_t capacity);
+nvmtl_heap_status nvmtl_heap_surfshare_bind(nvmtl_heap_surfshare_table *table, uint64_t surface_id,
+                                            uint32_t plane, uint64_t generation, uint32_t alloc_id,
+                                            uint64_t fence);
+nvmtl_heap_status nvmtl_heap_surfshare_retire_generation(nvmtl_heap_surfshare_table *table,
+                                                          uint64_t surface_id, uint32_t plane,
+                                                          uint64_t generation, uint64_t retire_fence);
+nvmtl_heap_status nvmtl_heap_surfshare_disconnect_cleanup(nvmtl_heap_surfshare_table *table,
+                                                           uint64_t retire_fence);
+nvmtl_heap_status nvmtl_heap_surfshare_reclaim(nvmtl_heap_surfshare_table *table,
+                                               uint64_t completed_fence, uint32_t *out_reclaimed);
+void nvmtl_heap_surfshare_get_stats(const nvmtl_heap_surfshare_table *table,
+                                    nvmtl_heap_surfshare_stats *out);
+nvmtl_heap_status nvmtl_heap_surfshare_validate(const nvmtl_heap_surfshare_table *table);
 
 #ifdef __cplusplus
 }

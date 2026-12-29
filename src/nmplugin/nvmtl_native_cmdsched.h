@@ -75,6 +75,7 @@ extern "C" {
 #define NVMTL_NATIVE_PM4_TYPE3          3u
 #define NVMTL_NATIVE_PM4_OP_NOP         0x10u
 #define NVMTL_NATIVE_PM4_OP_RELEASE_MEM 0x49u
+#define NVMTL_NATIVE_PM4_OP_ACQUIRE_MEM 0x58u
 
 /* ---- Configuration & public types ------------------------------------------------------------------------------ */
 
@@ -85,6 +86,30 @@ typedef enum {
     NVMTL_NATIVE_HANG_REASON_DEVICE_LOST = 3,      /* device already quarantined externally */
     NVMTL_NATIVE_HANG_REASON_EXPLICIT = 4          /* explicit cmdsched_quarantine() */
 } nvmtl_native_hang_reason;
+
+typedef enum {
+    NVMTL_NATIVE_ERR_GUARDRAIL_WAVE32 = -1001,
+    NVMTL_NATIVE_ERR_GUARDRAIL_UMA_COH = -1002,
+    NVMTL_NATIVE_ERR_GUARDRAIL_DISPATCH = -1003,
+    NVMTL_NATIVE_ERR_GUARDRAIL_PM4 = -1004
+} nvmtl_native_guardrail_error;
+
+typedef struct {
+    int enforce_wave32_interlock;
+    int enforce_uma_coherency;
+    uint32_t max_threads_per_group;
+    uint32_t max_waves;
+} nvmtl_native_gfx11_guardrail_policy;
+
+typedef struct {
+    int is_compute;
+    uint32_t wave_size;
+    uint32_t threads_per_group;
+    uint32_t grid_x, grid_y, grid_z;
+    int has_coherency_packet;
+    const uint64_t *bo_gpuvas;
+    uint32_t n_bo_gpuvas;
+} nvmtl_native_guardrail_submission;
 
 const char *nvmtl_native_hang_reason_name(nvmtl_native_hang_reason reason);
 
@@ -116,6 +141,7 @@ typedef struct {
     uint64_t dep_timeout_ns;         /* 0 -> cfg.default_timeout_ns */
     nvmtl_native_submit_cb callback; /* optional, invoked in strict FIFO order on completion */
     void *user_ctx;
+    const nvmtl_native_guardrail_submission *guardrails;
 } nvmtl_native_submit_desc;
 
 typedef struct {
@@ -187,6 +213,8 @@ typedef struct {
     uint64_t ring_wraps;             /* global sum of per-queue cursor wraps */
     uint64_t retire_unpin_errors;
     uint64_t retire_slot_errors;
+    uint64_t guardrail_rejections;
+    nvmtl_native_guardrail_error last_guardrail_rejection;
 } nvmtl_native_cmdsched_stats;
 
 /* ---- EOP fence packet emitter ---------------------------------------------------------------------------------- */
@@ -213,6 +241,12 @@ void nvmtl_native_cmdsched_destroy(nvmtl_native_cmdsched *sched);
 nvmtl_native_status nvmtl_native_cmdsched_submit(nvmtl_native_cmdsched *sched,
                                                  const nvmtl_native_submit_desc *desc,
                                                  uint64_t *out_seq);
+nvmtl_native_status nvmtl_native_cmdsched_validate_guardrails(
+    const nvmtl_native_gfx11_guardrail_policy *policy,
+    const nvmtl_native_guardrail_submission *submission,
+    const uint32_t *ib, uint32_t ib_dwords);
+nvmtl_native_status nvmtl_native_cmdsched_set_guardrails(
+    nvmtl_native_cmdsched *sched, const nvmtl_native_gfx11_guardrail_policy *policy);
 
 /* Non-blocking rollup for both queues (GFX then COMPUTE): query fences, retire completed submissions in strict
  * FIFO order, release pins/recycle IB slots, and invoke completion callbacks. */
