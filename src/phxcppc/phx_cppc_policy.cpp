@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "phx_cppc_policy.h"
 
-#include <cctype>
-#include <cstring>
+#include <ctype.h>
+#include <string.h>
 
 namespace phx {
 namespace {

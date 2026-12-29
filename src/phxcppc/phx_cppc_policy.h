@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
-#include <cstdint>
+#include <stdint.h>
+#ifndef KERNEL
 #include <string>
+#endif
 
 namespace phx {
 
@@ -16,7 +18,9 @@ struct RescueOptions {
     bool dytcRequested = false;
 
     static RescueOptions parse(const char *args);
+#ifndef KERNEL
     static RescueOptions parse(const std::string &args) { return parse(args.c_str()); }
+#endif
 };
 
 struct PolicyConfig {
