@@ -4822,6 +4822,7 @@ bool PhxAMDFB::start(IOService *provider)
     if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) strlcat(policyArgs, "-phxfboff ", sizeof policyArgs);
     if (PE_parse_boot_argn("-phxfb_m1", arg, sizeof arg)) strlcat(policyArgs, "-phxfb_m1 ", sizeof policyArgs);
     if (PE_parse_boot_argn("-phxfb_nvram_arm", arg, sizeof arg)) strlcat(policyArgs, "-phxfb_nvram_arm ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxselfstart_off", arg, sizeof arg)) strlcat(policyArgs, "-phxselfstart_off ", sizeof policyArgs);
     phxAccelZcPolicyInit(policyArgs);
     const phx::fb::M2BootPolicy bootPolicy = phx::fb::resolveM2BootPolicy(policyArgs);
     gPhxM2ArmPolicy = phx::m2::ArmPolicy(policyArgs);
@@ -5445,6 +5446,10 @@ void phxfb_refresh_bringup_policy() {
                           phxfb_copy_u32(service, "phx-sdma-faults", &sdmaFaults);
     service->release();
     if (!complete) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
+    // Any reported bring-up fault keeps the policy fail-closed. The counters
+    // are monotonic for this boot, so a transient observation cannot clear a
+    // latched failure on a later refresh.
+    if (ringFaults || sdmaFaults) gPhxM2Fault = true;
     PhxAMDFB *currentFb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
     IOService *provider = currentFb ? currentFb->getProvider() : nullptr;
     const bool claimed = provider && provider->getProperty("nmxgpu-claimed") == kOSBooleanTrue;
