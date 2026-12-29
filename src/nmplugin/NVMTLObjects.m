@@ -1130,17 +1130,17 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (void)dealloc {
+    const BOOL hadStrictResource = (_strictResource != NULL);
     void *const hostBytes = _hostBytes;
     const size_t hostBytesLen = _hostBytesLen;
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
     if (_strictHeapAllocId && _subHeap && _subHeap->_strictHeap) { nvmtl_native_heap_free(_subHeap->_strictHeap, _strictHeapAllocId, 0); _strictHeapAllocId = 0; }
-    if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
+    if (hadStrictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
     /* Keep the standalone host-backing ownership contract explicit for capture-only objects.
      * Native resources own their mapped pointer and release it through nvmtl_native_resource_release. */
-    /* if (_strictMem) { free(_strictMem); } */
-    if (_strictMem) { if (!_strictResource) free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; }
+    if (_strictMem) { if (!hadStrictResource) free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; }
     if (_nativeBuf) { nvmtl_vk_native_buf_owner_released(_nativeBuf); _nativeBuf = NULL; }
     nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
@@ -1498,8 +1498,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
+    const BOOL hadStrictResource = (_strictResource != NULL);
     if (_strictHeapAllocId && _subHeap && _subHeap->_strictHeap) { nvmtl_native_heap_free(_subHeap->_strictHeap, _strictHeapAllocId, 0); _strictHeapAllocId = 0; }
-    if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
+    if (hadStrictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
     if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
     nvmtl_tex_objs_gone++;
     if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
@@ -1515,8 +1516,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && (_hostOn || _hostCopy)) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = _hostCopy = NO; }
     if (_g2NativeBuf) { nvmtl_vk_native_buf_owner_released(_g2NativeBuf); _g2NativeBuf = NULL; _g2NativeSize = 0; _g2NativePitch = 0; _g2NativeSliceStride = 0; }
     if (_g2StencilNativeBuf) { nvmtl_vk_native_buf_owner_released(_g2StencilNativeBuf); _g2StencilNativeBuf = NULL; _g2StencilNativeSize = 0; }
-    /* if (_strictMem) { free(_strictMem); } */
-    if (_strictMem) { if (!_strictResource) free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u; }
+    if (_strictMem) { if (!hadStrictResource) free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u; }
     if (_retiredBackings) {   // in-place upgrades: the replaced images/buffers/views die with their owning texture
         for (NVMTLRetiredBacking *old in _retiredBackings) {
             if (old->_img.img) nvmtl_vk_image_destroy(&old->_img);
@@ -9843,6 +9843,17 @@ static void nvmtl_strict_submit_complete(void *context, nvmtl_native_status stat
     }
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
+    if (_strictSubmitBuffer && [drawable respondsToSelector:@selector(texture)]) {
+        NVMTLTexture *texture = (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
+        if ([texture isKindOfClass:[NVMTLTexture class]] && texture->_strictResource) {
+            nvmtl_native_resource_info info;
+            if (nvmtl_native_resource_get(texture->_strictResource, &info) == 0) {
+                static const uint32_t present_nop[] = { 0xC0001000u, 0u };
+                if (nvmtl_submit_present_record(_strictSubmitBuffer, present_nop, 2u, info.handle) != (nvmtl_native_status)0)
+                    [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native present rejected"}]];
+            }
+        }
+    }
     [self nvmtlRecordDrawable:drawable presentation:^{ [drawable present]; }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {
@@ -9855,6 +9866,18 @@ static void nvmtl_strict_submit_complete(void *context, nvmtl_native_status stat
 - (void)pushDebugGroup:(NSString *)g { nvtrace("GROUP %s", g.UTF8String ?: "?"); }
 - (void)popDebugGroup {}
 - (void)encodeSignalEvent:(id<MTLEvent>)e value:(uint64_t)v {
+    if (_strictSubmitBuffer && [e isKindOfClass:[NVMTLEvent class]]) {
+        NVMTLEvent *event = (NVMTLEvent *)e;
+        if (event->_strictSync && nvmtl_native_sync_signal(event->_strictSync, v) != 0)
+            [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native event signal rejected"}]];
+        return;
+    }
+    if (_strictSubmitBuffer && [e isKindOfClass:[NVMTLSharedEvent class]]) {
+        NVMTLSharedEvent *event = (NVMTLSharedEvent *)e;
+        if (event->_strictSync && nvmtl_native_sync_signal(event->_strictSync, v) != 0)
+            [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native shared event signal rejected"}]];
+        return;
+    }
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_event_signal((__bridge void *)self, (__bridge void *)e, v, 1, &dec);
@@ -9867,6 +9890,18 @@ static void nvmtl_strict_submit_complete(void *context, nvmtl_native_status stat
     [self nvmtlRecordSignal:e value:v];
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v {
+    if (_strictSubmitBuffer && [e isKindOfClass:[NVMTLEvent class]]) {
+        NVMTLEvent *event = (NVMTLEvent *)e;
+        if (event->_strictSync && nvmtl_native_sync_wait(event->_strictSync, v, 1000000000ull) != 0)
+            [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native event wait rejected"}]];
+        return;
+    }
+    if (_strictSubmitBuffer && [e isKindOfClass:[NVMTLSharedEvent class]]) {
+        NVMTLSharedEvent *event = (NVMTLSharedEvent *)e;
+        if (event->_strictSync && nvmtl_native_sync_wait(event->_strictSync, v, 1000000000ull) != 0)
+            [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native shared event wait rejected"}]];
+        return;
+    }
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
         nvmtl_native_bus_objc_decision dec;
         const nvmtl_native_bus_objc_gate g = nvmtl_native_bus_objc_encode_event_wait((__bridge void *)self, (__bridge void *)e, v, 1, &dec);
