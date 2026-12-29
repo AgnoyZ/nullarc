@@ -53,6 +53,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
 #include "phx_dcn_handoff.h"    // isScaledHidpiBacking / scaledAsleepNoOp: the scaled layout rule
 #include "phx_zc_async.h"       // Layer 3: the host-testable PhxAMDFB asynchronous flip state machine
+#include "phx_zc_policy.h"
 #include "phxfb_10bit.h"        // Item #47: CPU-copy modes for the 8/10-bit scanout depth
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
@@ -1833,6 +1834,8 @@ static int nvacceliopflip_sysctl SYSCTL_HANDLER_ARGS
     int v = __atomic_load_n(&gIopFlip, __ATOMIC_ACQUIRE);
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER2, v);
+    if (policyError) return policyError;
     const int next = v ? 1 : 0;
     // Close the gate first (no worker can pass the four-gate check any more), then wait for any
     // flip that already passed it. A worker that had not programmed yet re-reads the gate and drops.
@@ -1949,6 +1952,8 @@ static int nvacceliopasync_sysctl SYSCTL_HANDLER_ARGS
     int v = __atomic_load_n(&gIopAsync, __ATOMIC_ACQUIRE);
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER3, v);
+    if (policyError) return policyError;
     const int next = v ? 1 : 0;
     __atomic_store_n(&gIopAsync, next, __ATOMIC_RELEASE);
     if (!next) (void)phxAccelIopAsyncDrainAll();
@@ -2563,6 +2568,7 @@ static void nvAccelIopAsyncRun(void *p0, void *)
         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: async flip REFUSED (0x%x, flipResult %d) head %u -- that frame is not on the panel",
                                                      (unsigned)rr, e->f.flipResult, head); }
         if (++gIopAsyncRefuseRun >= 3 && gIopAsync) {
+            phxAccelZcNoteAsyncFault();
             gIopAsync = 0;
             ALOG("iop: b89k 3 async refusals in a row -- debug.nvaccel_iop_async=0 (synchronous flip, which copies on refusal)");
         }
