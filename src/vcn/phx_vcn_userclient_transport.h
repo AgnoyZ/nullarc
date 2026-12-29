@@ -198,6 +198,9 @@ public:
     void armDirectReadback(DirectReadbackTarget *target) override;
     void clearDirectReadback() override;
     bool supportsDirectReadback() const override { return true; }
+    void armDirectUpload(DirectUploadSource *source) override;
+    void clearDirectUpload() override;
+    bool supportsDirectUpload() const override { return true; }
     int submit(const uint32_t *ib, uint32_t dwords, uint32_t &seqOut) override;
     int isComplete(uint32_t seq) override;
     // One bounded kernel-side wait, used by DecodeSession only once its userspace polling budget is
@@ -289,6 +292,7 @@ private:
     Buffer ib_{};
     // Borrowed single-frame direct-output target armed by CvPixelBufferBackend; never owned here.
     DirectReadbackTarget *directTarget_ = nullptr;
+    DirectUploadSource *directUpload_ = nullptr;
 };
 
 // NVMTL_VCNVT=1 (canonical) or legacy NVMTL_VCN_VT=1 / NMXVT=1 / PHXVCNVT_REAL=1 enables the

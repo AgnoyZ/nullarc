@@ -955,6 +955,50 @@ void PhxBringupVcnTransport::flushCpuWrites(const Buffer &buf, uint64_t off, uin
             fault_ = -EINVAL;
             return;
         }
+        DirectUploadSource *const source = directUpload_;
+        directUpload_ = nullptr;
+        if (coherentMc_ && source && off == 0 && source->luma && source->chroma &&
+            source->lumaBytes != 0 && source->chromaBytes != 0 &&
+            source->lumaBytes <= live->size && source->chromaOffsetInSurface <= live->size &&
+            source->chromaBytes <= live->size - source->chromaOffsetInSurface &&
+            source->chromaOffsetInSurface <= source->lumaBytes &&
+            (source->chromaOffsetInSurface & 3ull) == 0 && (source->lumaBytes & 3ull) == 0 &&
+            (source->chromaBytes & 3ull) == 0 && len >= source->lumaBytes + source->chromaBytes) {
+            int directRc = 0;
+            if (source->contiguous &&
+                source->chroma == source->luma + source->chromaOffsetInSurface &&
+                source->lumaBytes == source->chromaOffsetInSurface) {
+                directRc = arenaBulk(*live, 0, source->lumaBytes + source->chromaBytes, true,
+                                     const_cast<uint8_t *>(source->luma));
+                if (directRc == kBulkUnsupported)
+                    directRc = arenaIoLoop(*live, 0, source->lumaBytes + source->chromaBytes,
+                                           true, const_cast<uint8_t *>(source->luma));
+            } else {
+                directRc = arenaBulk(*live, 0, source->lumaBytes, true,
+                                     const_cast<uint8_t *>(source->luma));
+                if (directRc == kBulkUnsupported)
+                    directRc = arenaIoLoop(*live, 0, source->lumaBytes, true,
+                                           const_cast<uint8_t *>(source->luma));
+                if (directRc == 0) {
+                    directRc = arenaBulk(*live, source->chromaOffsetInSurface,
+                                         source->chromaBytes, true,
+                                         const_cast<uint8_t *>(source->chroma));
+                    if (directRc == kBulkUnsupported)
+                        directRc = arenaIoLoop(*live, source->chromaOffsetInSurface,
+                                               source->chromaBytes, true,
+                                               const_cast<uint8_t *>(source->chroma));
+                }
+            }
+            if (directRc == 0) {
+                source->consumed = true;
+                return;
+            }
+            if (directRc != -EINVAL) {
+                fault_ = directRc;
+                quarantineAll();
+                return;
+            }
+        }
         const int rc = dynamicBo_ ? gpuVmIo(*live, off, len, true)
                                   : arenaIo(*live, off, len, true);
         if (rc != 0) {
@@ -968,6 +1012,14 @@ void PhxBringupVcnTransport::flushCpuWrites(const Buffer &buf, uint64_t off, uin
     (void)len;
     // x86-64 has coherent CPU/GPU writes through the shared BO; the fence guarantees ordering.
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void PhxBringupVcnTransport::armDirectUpload(DirectUploadSource *source) {
+    directUpload_ = source;
+}
+
+void PhxBringupVcnTransport::clearDirectUpload() {
+    directUpload_ = nullptr;
 }
 
 void PhxBringupVcnTransport::armDirectReadback(DirectReadbackTarget *target) {
@@ -1200,7 +1252,7 @@ int PhxBringupVcnTransport::arenaIoLoop(LiveBuffer &b, uint64_t off, uint64_t le
                                         uint8_t *dstOverride) {
     // Selector 126 requires a 4-byte-aligned arena offset; bytes may be any length. Rounding the
     // start down stays inside this buffer, so a readback can never touch a neighbour's bytes.
-    if (dstOverride && (toArena || (off & 3ull) != 0))
+    if (dstOverride && !toArena && (off & 3ull) != 0)
         return -EINVAL;
     uint64_t cur = off & ~3ull;
     const uint64_t end = off + len;
@@ -1223,7 +1275,7 @@ int PhxBringupVcnTransport::arenaBulk(LiveBuffer &b, uint64_t off, uint64_t len,
         return 0;
     if (off > b.size || len > b.size - off)
         return -EINVAL;
-    if (dstOverride && (toArena || (off & 3ull) != 0))
+    if (dstOverride && !toArena && (off & 3ull) != 0)
         return -EINVAL;
     // Selector 127 requires a 4-byte-aligned arena offset. Start at the 4-byte boundary at or below
     // `off`, exactly like the 126 loop; that head stays inside this buffer, never a neighbour's. Size

@@ -67,6 +67,8 @@ struct EncodeFrameInput {
     const uint8_t *plane1 = nullptr;    // interleaved UV plane (NV12/P010), bytes
     uint32_t stride1 = 0;
     bool forceKeyFrame = false;
+    uint32_t plane0Bytes = 0;
+    uint32_t plane1Bytes = 0;
 };
 
 struct EncodeFrameOutput {
@@ -75,6 +77,7 @@ struct EncodeFrameOutput {
     uint32_t frameIndex = 0;
     uint32_t poc = 0;
     uint32_t feedbackStatus = 0;
+    bool directUploadUsed = false;
 };
 
 // Pure sizing planner so callers can check arena budget before allocating.
