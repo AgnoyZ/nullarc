@@ -46,6 +46,19 @@ bool SelfStartPolicy::begin(const SelfStartInputs &inputs) {
     return true;
 }
 
+bool SelfStartPolicy::beginAutonomous(const SelfStartInputs &inputs) {
+    return beginAutonomous(inputs, 0u, false);
+}
+
+bool SelfStartPolicy::beginAutonomous(const SelfStartInputs &inputs, uint32_t bootState, bool failedLatch) {
+    if (!autonomousEnabled(inputs, bootState, failedLatch) || !ready(inputs)) return false;
+    return begin(inputs);
+}
+
+void SelfStartPolicy::completeAutonomous(bool succeeded) {
+    complete(succeeded);
+}
+
 void SelfStartPolicy::complete(bool succeeded) {
     if (state_ == SelfStartState::Running) state_ = succeeded ? SelfStartState::Succeeded : SelfStartState::LatchedFailed;
 }

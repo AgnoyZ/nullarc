@@ -102,7 +102,7 @@ public:
     // Selector 128: the in-kernel one-shot MES/KIQ/GART bring-up (Item #77). Root-only by the caller's privilege,
     // boot-latched here and in core, and independent of phxdebug. op is one of PHXN_BOOT_OP_*; `flags` is read by
     // BOOTSTRAP only and must contain no bit outside PHXN_BOOT_F_KNOWN. No address/offset/payload input exists.
-    IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]);
+    IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8], bool fromAutonomous = false);
     // Selector 129 (Item #77 Stage 2): bounded, root-only, boot-latched PSP firmware staging. Root-only by the
     // caller's privilege; the whole firmware sequence and table live in core/ip/fw_stage_bootstrap.*. `op` is
     // one of PHXN_FWSTAGE_OP_*; only STAGE_CHUNK reads `bytes`/`len` (<=4 KiB). Mutating ops are serialized by
@@ -533,6 +533,7 @@ private:
     void *bootFwTimer_ = nullptr;
     volatile UInt32 bootFwAttempted_ = 0;
     volatile UInt32 bootFwFailed_ = 0;
+    volatile UInt32 bootFwInProgress_ = 0;
     volatile UInt32 bootFwStageActive_ = 0;
 
     static void watchdogTick(void *arg);
