@@ -2133,6 +2133,7 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
+    if (nvmtl_air_native_only()) { if (!d || !surf || plane >= MAX((NSUInteger)1, IOSurfaceGetPlaneCount(surf)) || !d.width || !d.height || d.width > 16384u || d.height > 16384u) return nil; size_t w=IOSurfaceGetWidthOfPlane(surf,(uint32_t)plane), h=IOSurfaceGetHeightOfPlane(surf,(uint32_t)plane), pitch=IOSurfaceGetBytesPerRowOfPlane(surf,(uint32_t)plane), bytes=IOSurfaceGetAllocSize(surf); if(!w||!h||!pitch||!bytes||w<d.width||h<d.height)return nil; int rs=0; NVMTLTexture*t=[NVMTLTexture new]; t->_strictResource=nvmtl_native_resource_iosurface_create(_strictNativeCtx,(uint32_t)IOSurfaceGetID(surf),bytes,NVMTL_NATIVE_PAGE_SIZE,NVMTL_NATIVE_BO_IOSURFACE,&rs); if(!t->_strictResource)return nil; nvmtl_native_resource_info ri; nvmtl_native_resource_get(t->_strictResource,&ri); t->_strictMem=ri.cpu_ptr; t->_strictMemLen=(size_t)ri.size; t->_strictPitch=(uint32_t)pitch; t->_surf=(IOSurfaceRef)CFRetain(surf); t->_surfOwned=YES; t->_plane=plane; t->_fmt=d.pixelFormat; t->_i.w=(uint32_t)w; t->_i.h=(uint32_t)h; t->_i.bpp=4u; t->_i.mtl_type=(uint32_t)MTLTextureType2D; t->_i.mips=1u; t->_i.layers=1u; t->_i.samples=1u; t->_usage=d.usage; return t; }
     NSMapTable *cache = nil;
     @synchronized(self) {
         static NSMapTable *s_mainSurfCache;
