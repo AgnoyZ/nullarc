@@ -56,7 +56,10 @@
 extern "C" {
 #endif
 
-#define NVMTL_AIR_NIR_DEFAULT_DYLIB "/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib"
+#define NVMTL_AIR_NIR_DEFAULT_DYLIB \
+    "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib"
+#define NVMTL_AIR_NIR_BUNDLE_DYLIB "@loader_path/../../../nvmtl/libnullarc_air_nir.dylib"
+#define NVMTL_AIR_NIR_LEGACY_DYLIB "/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib"
 #define NVMTL_AIR_NIR_ENV_COMPILER  "NVMTL_AIR_COMPILER"
 #define NVMTL_AIR_NIR_ENV_TEX       "NVMTL_AIR_COMPILER_TEX"
 #define NVMTL_AIR_NIR_ENV_PHASE15   "NVMTL_AIR_COMPILER_PHASE15"

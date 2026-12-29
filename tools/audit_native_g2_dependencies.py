@@ -115,7 +115,9 @@ KNOWN_DEPENDENCIES: Dict[str, Tuple[Tuple[str, str], ...]] = {
     "g2_compiler_dylib": (
         ("src/nmplugin/nvmtl_air_nir_loader.c", "dlopen(path, RTLD_NOW | RTLD_LOCAL)"),
         ("src/nmplugin/nvmtl_air_nir_loader.h",
-         'NVMTL_AIR_NIR_DEFAULT_DYLIB "/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib"'),
+         'NVMTL_AIR_NIR_DEFAULT_DYLIB'),
+        ("src/nmplugin/nvmtl_air_nir_loader.h",
+         'CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib'),
         ("tools/stage3_air_nir_poc/build_dylib.sh", "-DAMD_LLVM_AVAILABLE=0"),
     ),
     "release_packaging": (
