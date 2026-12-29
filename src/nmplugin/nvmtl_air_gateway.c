@@ -10,6 +10,8 @@
  * and no external tool or runtime fallback.
  */
 #include "nvmtl_air_gateway.h"
+#define GW_SEM_FLAG_CMP_SELECT_GEP_PHI (1u << 8)
+#define GW_SEM_FLAG_TEX_CALL (1u << 9)
 
 #include "nvmtl_air_decode.h"
 #include "nvmtl_cache_rec.h"
@@ -2211,6 +2213,7 @@ static int gw_buffer_ops_retry_needed(int status, const nvmtl_air_decode_error_t
 }
 
 static int gw_decode_compute(const uint8_t *air, size_t air_size,
+                             uint32_t options,
                              nvmtl_air_sem_module_t *mod, uint32_t *mode,
                              nvmtl_air_gateway_diag_t *d)
 {
@@ -2220,7 +2223,12 @@ static int gw_decode_compute(const uint8_t *air, size_t air_size,
     memset(&info, 0, sizeof info);
     memset(&derr, 0, sizeof derr);
     memset(mod, 0, sizeof *mod);
-    int drc = nvmtl_air_decode_semantic(air, air_size, &info, mod, &derr);
+    uint32_t opt_flags = 0u;
+    if (options & NVMTL_AIR_GATEWAY_OPTION_CMP_SELECT_GEP_PHI) opt_flags |= GW_SEM_FLAG_CMP_SELECT_GEP_PHI;
+    if (options & NVMTL_AIR_GATEWAY_OPTION_TEX_CALL) opt_flags |= GW_SEM_FLAG_TEX_CALL;
+    int drc = opt_flags == 0u
+        ? nvmtl_air_decode_semantic(air, air_size, &info, mod, &derr)
+        : nvmtl_air_decode_semantic_ex(air, air_size, opt_flags, &info, mod, &derr);
     if (drc == NVMTL_AIR_DECODE_OK) {
         gw_diag_copy_decode(d, drc, &derr);
         return drc;
@@ -2232,7 +2240,7 @@ static int gw_decode_compute(const uint8_t *air, size_t air_size,
         memset(&derr, 0, sizeof derr);
         memset(mod, 0, sizeof *mod);
         drc = nvmtl_air_decode_semantic_ex(air, air_size,
-                                           NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
+                                           opt_flags | NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
                                            &info, mod, &derr);
         if (drc == NVMTL_AIR_DECODE_OK) {
             if (mode) *mode = NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS;
@@ -2265,21 +2273,23 @@ static int gw_vertex_vbo_retry_needed(int status, const nvmtl_air_decode_error_t
     return 0;
 }
 
-static int gw_decode_stage(const uint8_t *air, size_t air_size, uint32_t stage,
+static int gw_decode_stage(const uint8_t *air, size_t air_size, uint32_t stage, uint32_t options,
                            nvmtl_air_sem_module_t *mod, uint32_t *mode,
                            nvmtl_air_gateway_diag_t *d)
 {
     if (stage == NVMTL_AIR_GATEWAY_STAGE_COMPUTE)
-        return gw_decode_compute(air, air_size, mod, mode, d);
+        return gw_decode_compute(air, air_size, options, mod, mode, d);
     if (mode) *mode = 0u;
-    const uint32_t flags = stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX
+    uint32_t flags = stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX
                                ? (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
                                   NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)
                                : NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR;
+    if (options & NVMTL_AIR_GATEWAY_OPTION_CMP_SELECT_GEP_PHI) flags |= GW_SEM_FLAG_CMP_SELECT_GEP_PHI;
+    if (options & NVMTL_AIR_GATEWAY_OPTION_TEX_CALL) flags |= GW_SEM_FLAG_TEX_CALL;
     return gw_decode_with_flags(air, air_size, flags, mod, d);
 }
 
-static int gw_decode_any(const uint8_t *air, size_t air_size,
+static int gw_decode_any(const uint8_t *air, size_t air_size, uint32_t options,
                          nvmtl_air_sem_module_t *mod, uint32_t *mode,
                          nvmtl_air_gateway_diag_t *d)
 {
@@ -2289,8 +2299,11 @@ static int gw_decode_any(const uint8_t *air, size_t air_size,
     memset(&info, 0, sizeof info);
     memset(&derr, 0, sizeof derr);
     memset(mod, 0, sizeof *mod);
-    int drc = nvmtl_air_decode_semantic_ex(air, air_size,
-                                           NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
+    uint32_t opt_flags = 0u;
+    if (options & NVMTL_AIR_GATEWAY_OPTION_CMP_SELECT_GEP_PHI) opt_flags |= GW_SEM_FLAG_CMP_SELECT_GEP_PHI;
+    if (options & NVMTL_AIR_GATEWAY_OPTION_TEX_CALL) opt_flags |= GW_SEM_FLAG_TEX_CALL;
+    uint32_t any_flags = NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | opt_flags;
+    int drc = nvmtl_air_decode_semantic_ex(air, air_size, any_flags,
                                            &info, mod, &derr);
     if (drc == NVMTL_AIR_DECODE_OK) {
         if (mode && mod->air_stage == NVMTL_AIR_SEM_STAGE_KERNEL)
@@ -2305,7 +2318,7 @@ static int gw_decode_any(const uint8_t *air, size_t air_size,
         memset(&derr, 0, sizeof derr);
         memset(mod, 0, sizeof *mod);
         drc = nvmtl_air_decode_semantic_ex(air, air_size,
-                                           NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
+                                           opt_flags | NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
                                            &info, mod, &derr);
         if (drc == NVMTL_AIR_DECODE_OK) {
             if (mode) *mode = NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS;
@@ -2318,7 +2331,7 @@ static int gw_decode_any(const uint8_t *air, size_t air_size,
         memset(&derr, 0, sizeof derr);
         memset(mod, 0, sizeof *mod);
         drc = nvmtl_air_decode_semantic_ex(air, air_size,
-                                           NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
+                                           opt_flags | NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
                                            NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO,
                                            &info, mod, &derr);
         if (drc == NVMTL_AIR_DECODE_OK && mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX) {
@@ -2531,7 +2544,10 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE);
         return NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE;
     }
-    if (options != NVMTL_AIR_GATEWAY_OPTIONS_V1) {
+    if ((options & ~NVMTL_AIR_GATEWAY_OPTIONS_KNOWN) ||
+        (options != 0u && options != NVMTL_AIR_GATEWAY_OPTION_CMP_SELECT_GEP_PHI &&
+         options != NVMTL_AIR_GATEWAY_OPTION_TEX_CALL &&
+         options != (NVMTL_AIR_GATEWAY_OPTION_CMP_SELECT_GEP_PHI | NVMTL_AIR_GATEWAY_OPTION_TEX_CALL))) {
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_OPTIONS);
         return NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_OPTIONS;
     }
@@ -2603,7 +2619,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
     }
     memset(mod, 0, sizeof *mod);
     uint32_t decode_mode = 0u;
-    if (gw_decode_stage(air, air_size, stage, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
+    if (gw_decode_stage(air, air_size, stage, options, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
         free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_DECODE);
         return NVMTL_AIR_GATEWAY_ERR_DECODE;
@@ -2690,7 +2706,10 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_OVERSIZE);
         return NVMTL_AIR_GATEWAY_ERR_OVERSIZE;
     }
-    if (options != NVMTL_AIR_GATEWAY_OPTIONS_V1) {
+    if ((options & ~NVMTL_AIR_GATEWAY_OPTIONS_KNOWN) ||
+        (options != 0u && options != NVMTL_AIR_GATEWAY_OPTION_CMP_SELECT_GEP_PHI &&
+         options != NVMTL_AIR_GATEWAY_OPTION_TEX_CALL &&
+         options != (NVMTL_AIR_GATEWAY_OPTION_CMP_SELECT_GEP_PHI | NVMTL_AIR_GATEWAY_OPTION_TEX_CALL))) {
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_OPTIONS);
         return NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_OPTIONS;
     }
@@ -2778,7 +2797,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     }
     memset(mod, 0, sizeof *mod);
     uint32_t decode_mode = 0u;
-    if (gw_decode_any(air, air_size, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
+    if (gw_decode_any(air, air_size, options, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
         free(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_DECODE);
         return NVMTL_AIR_GATEWAY_ERR_DECODE;

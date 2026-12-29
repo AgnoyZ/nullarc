@@ -835,6 +835,10 @@ typedef struct {
  *   indirect, out-of-range, mismatched-signature and unknown-side-effect calls
  *   fail closed. */
 #define NVMTL_AIR_SEM_INST_CALL 12u
+#define NVMTL_AIR_SEM_INST_CMP 13u
+#define NVMTL_AIR_SEM_INST_SELECT 14u
+#define NVMTL_AIR_SEM_INST_PHI 15u
+#define NVMTL_AIR_SEM_INST_CALL_ARG_EXT 16u
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
@@ -1140,9 +1144,13 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
 /* Bit 1 (2u) stays reserved/unknown: the pinned Item 316 regression asserts it is rejected. */
 #define NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS   4u
 #define NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO   8u
+#define NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI 256u
+#define NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL      512u
 #define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | \
                                               NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS | \
-                                              NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO)
+                                              NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL)
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
                                  uint32_t flags,

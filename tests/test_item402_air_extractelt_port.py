@@ -122,9 +122,9 @@ def main() -> int:
             failures.append(f"test C missing tamper-negative token: {tok!r}")
     pinned = {
         "src/nmplugin/nvmtl_air_gateway.c":
-            "87245d96a8ee2cedf303c97168dc66b14f8b55dfd5f0cad858c2b0fbc722144c",
+            "7d1ee4a9d28d38e72aceb1a0f969d021904689a9da1aec58ce73a050e79e1ab6",
         "src/nmplugin/nvmtl_air_gateway.h":
-            "a0b9ef7efcc04aeb0bd54488bc03e969ca36c0f4e22672327ab2bfc3c92ad1ef",
+            "e0df5befebf3b48c7cdb19daba7751b61930893e62d6f30571f7d925c551f0dc",
         "src/nmplugin/nvmtl_air_constants.c":
             "f3832a6d4af2829a9abf005e0bbb58b1ceee0ed5f2c52a96b383f5bd5f8f246c",
         "src/nmplugin/nvmtl_air_constants.h":
