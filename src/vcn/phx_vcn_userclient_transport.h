@@ -206,6 +206,7 @@ public:
     int waitBounded(uint32_t seq, uint32_t timeoutMs) override;
     uint64_t nowMs() override;
     void sleepMs(uint32_t ms) override;
+    void pollYield(uint32_t attempt) override;
 
 private:
     struct LiveBuffer {

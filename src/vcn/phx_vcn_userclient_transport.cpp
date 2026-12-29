@@ -1517,6 +1517,19 @@ void PhxBringupVcnTransport::sleepMs(uint32_t ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
+void PhxBringupVcnTransport::pollYield(uint32_t attempt) {
+    // Sub-millisecond progressive backoff slashes macOS 1ms sleep_for oversleep (~1.2-2.5ms) for
+    // typical low-latency encode/decode frames without spinning CPU on slow or wedged frames.
+    if (attempt < 4u)
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    else if (attempt < 12u)
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    else if (attempt < 24u)
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+    else
+        sleepMs(1u);
+}
+
 bool probeUserClientAbiWith(UserClientOps &ops) {
     // Lightweight: negotiate HELLO + QUERYINFO only. Never create a VCN context from the probe —
     // VT calls this at decoder-factory time, and a context has real bandwidth/power cost.
