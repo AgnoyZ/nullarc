@@ -111,14 +111,27 @@ Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
         const Status r = result(t);
         if (r != Status::Busy) return r;
         if (timeoutNs && phx_os_time_ns(os) - start >= timeoutNs) return Status::Busy;
-        phx_os_sleep_us(os, 1000);   // may block: never under a mutex
+        const uint64_t elapsed = phx_os_time_ns(os) - start;
+        if (timeoutNs && elapsed >= timeoutNs) return Status::Busy;
+        (void)waitForProgress(timeoutNs ? timeoutNs - elapsed : 0);
     }
+}
+
+Status Scheduler::waitForProgress(uint64_t timeoutNs) {
+    if (!os || !gpuLock) return Status::NotReady;
+    phx_os_mutex_lock(gpuLock);
+    if (deviceLostLatch()) { phx_os_mutex_unlock(gpuLock); return Status::Faulted; }
+    const int timed = phx_os_mutex_sleep(gpuLock, this, timeoutNs);
+    phx_os_mutex_unlock(gpuLock);
+    return timed ? Status::Busy : Status::Ok;
 }
 
 void Scheduler::latchDeviceLostLocked(DeviceLostReason why) {
     if (__atomic_load_n(&deviceLost, __ATOMIC_RELAXED) != 0) return;
     __atomic_store_n(&deviceLostReason, static_cast<uint32_t>(why), __ATOMIC_RELAXED);
     __atomic_store_n(&deviceLost, 1u, __ATOMIC_RELEASE);
+    captureFaultLocked(FaultReason::DeviceLost, 0xffffffffu, 0, 0, 0);
+    phx_os_mutex_wake(gpuLock, this);
 }
 
 // One queue, under gpuLock: its unfinished range goes into the lost history, and it restarts from the plan.
@@ -304,6 +317,7 @@ Status Scheduler::softReset() {
         c.lastProgress = now;
     }
     for (uint32_t k = 0; k < kQueues; k++) q[k].generation = gen;
+    phx_os_mutex_wake(gpuLock, this);
     // Bounded reset retries: a reset that keeps hang-checking again inside the window is not recovering anything;
     // the watchdog's stage 3 turns this counter into a deviceLost latch instead of another reset.
     const uint64_t winNs = static_cast<uint64_t>(resetRetryWindowMs) * 1000000ull;
@@ -343,6 +357,7 @@ Status Scheduler::softReset() {
     phx_os_mutex_lock(gpuLock);
     if (!probeOk) latchDeviceLostLocked(DeviceLostReason::ProbeTimeout);
     __atomic_store_n(&resetInProgress, 0u, __ATOMIC_RELEASE);
+    phx_os_mutex_wake(gpuLock, this);
     hdpFlush(os);
     phx_os_mutex_unlock(gpuLock);
     if (!probeOk) {

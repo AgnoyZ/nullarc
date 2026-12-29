@@ -69,6 +69,10 @@ Status Scheduler::submit(uint32_t ctx, bool gfx, const uint64_t *ibVa, const uin
             phx_os_mutex_unlock(gpuLock);
             return Status::Faulted;
         }
+        if (isPidQuarantinedLocked(pid) && ctx != 0u && !isCtxRegisteredLocked(ctx) && !isCtxCompositorLocked(ctx)) {
+            phx_os_mutex_unlock(gpuLock);
+            return Status::Faulted;
+        }
         if (__atomic_load_n(&resetInProgress, __ATOMIC_RELAXED) != 0) {
             if (phx_os_time_ns(os) - start >= kRetryBudgetNs) {
                 phx_os_mutex_unlock(gpuLock);
