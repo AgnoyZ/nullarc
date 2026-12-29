@@ -53,6 +53,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
 #include "phx_dcn_handoff.h"    // isScaledHidpiBacking / scaledAsleepNoOp: the scaled layout rule
 #include "phx_zc_async.h"       // Layer 3: the host-testable PhxAMDFB asynchronous flip state machine
+#include "phx_zc_policy.h"
 #include "phxfb_10bit.h"        // Item #47: CPU-copy modes for the 8/10-bit scanout depth
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
@@ -2563,6 +2564,7 @@ static void nvAccelIopAsyncRun(void *p0, void *)
         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: async flip REFUSED (0x%x, flipResult %d) head %u -- that frame is not on the panel",
                                                      (unsigned)rr, e->f.flipResult, head); }
         if (++gIopAsyncRefuseRun >= 3 && gIopAsync) {
+            phxAccelZcNoteAsyncFault();
             gIopAsync = 0;
             ALOG("iop: b89k 3 async refusals in a row -- debug.nvaccel_iop_async=0 (synchronous flip, which copies on refusal)");
         }
