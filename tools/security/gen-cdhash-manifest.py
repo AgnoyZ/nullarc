@@ -81,6 +81,13 @@ TRUST_IMAGES = [
     "nvmtl/libvulkan.1.4.362.dylib",
     "nvmtl/libvulkan_radeon.dylib",
 ]
+STRICT_TRUST_IMAGES = [
+    GPU_NVMTL_MACOS + "/NVMTLDriver",
+    GPU_NVMTL_MACOS + "/libnmxvt.dylib",
+    GPU_NVMTL_MACOS + "/libnvencvt.dylib",
+    "nvmtl/libphxvcnvt.dylib",
+    "nvmtl/libnullarc_air_nir.dylib",
+]
 TRUST_LIST_TEMPLATE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     "src", "nmtrust", "NMTrustList-Info.plist.in")
@@ -437,7 +444,7 @@ def verify(manifest_path):
     return 0 if drift == 0 else 1
 
 
-def emit_trust_list_kext(extra_paths, out_dir, gpu_root=None):
+def emit_trust_list_kext(extra_paths, out_dir, gpu_root=None, strict_standalone=False):
     """Write <out_dir>/Contents/Info.plist from the live GPU tree plus --extra-binary.
 
     ``gpu_root`` remaps the PhxGPU tree into a fake root (``--root``); the
@@ -448,7 +455,13 @@ def emit_trust_list_kext(extra_paths, out_dir, gpu_root=None):
     is a hard error, not a warning.
     Duplicate 20-byte cdhashes (the live tree ships several identical dylibs) are stored once.
     """
-    paths = [os.path.join(gpu_root or GPU_ROOT, rel) for rel in TRUST_IMAGES]
+    gpu = gpu_root or GPU_ROOT
+    if strict_standalone:
+        required = {STRICT_TRUST_IMAGES[0], STRICT_TRUST_IMAGES[-1]}
+        paths = [os.path.join(gpu, rel) for rel in STRICT_TRUST_IMAGES
+                 if rel in required or os.path.exists(os.path.join(gpu, rel))]
+    else:
+        paths = [os.path.join(gpu, rel) for rel in TRUST_IMAGES]
     paths.extend(extra_paths)
 
     rows = []
@@ -527,6 +540,8 @@ def main(argv=None):
                          "remapped by --root or overridden by --video-plugin-bundle); default behavior is unchanged")
     ap.add_argument("--video-plugin-bundle", metavar="DIR",
                     help="explicit path to a staged PhxVcnVideoDecoder.bundle (implies --include-video-plugin)")
+    ap.add_argument("--strict-standalone", action="store_true",
+                    help="trust the strict standalone Native Metal and VCN images")
     ap.add_argument("--gpu-root", metavar="DIR",
                     help="explicit PhxGPU tree (default: GPU_ROOT, remapped by --root)")
     ap.add_argument("--quiet", action="store_true", help="only print the JSON")
@@ -554,7 +569,8 @@ def main(argv=None):
             extra_trust.append(plugin_bin)
 
     if args.emit_trust_list_kext:
-        return emit_trust_list_kext(extra_trust, args.emit_trust_list_kext, gpu_root=gpu_root)
+        return emit_trust_list_kext(extra_trust, args.emit_trust_list_kext,
+                                    gpu_root=gpu_root, strict_standalone=args.strict_standalone)
 
     if args.verify:
         return verify(args.verify)

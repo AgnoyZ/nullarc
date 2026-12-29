@@ -83,6 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "(comma separated; repeatable)")
         ip.add_argument("--stage-dir", default=".", metavar="DIR",
                         help="release/staging directory (default: current directory)")
+        ip.add_argument("--strict-native", action="store_true",
+                        help="enforce strict standalone Native Metal stage validation")
         ip.add_argument("--efi-device", default="disk0s1", metavar="DEV",
                         help="EFI partition device for the OpenCore kext (default: disk0s1)")
         ip.add_argument("--efi-mount", metavar="DIR", help="use an already-mounted EFI at DIR")
@@ -176,7 +178,8 @@ def main(argv: list[str] | None = None) -> int:
                 sync_kext_policy=args.sync_kext_policy,
                 install_guards=args.install_guards,
                 no_guards=args.no_guards,
-                no_lastgood=args.no_lastgood)
+                no_lastgood=args.no_lastgood,
+                strict_native=args.strict_native)
             install_mod.install(ctx, _components(args, for_uninstall=False))
             return 0
 
