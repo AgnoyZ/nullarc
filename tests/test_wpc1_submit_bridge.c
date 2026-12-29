@@ -1,7 +1,9 @@
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define NVMTL_NATIVE_OK NVMTL_NATIVE_DEVICE_OK
 #include "nvmtl_native_device.h"
@@ -43,12 +45,30 @@ int main(void)
     char test_tmp[1024];
     int path_length = snprintf(test_tmp, sizeof test_tmp, "%s", tmp_base);
     assert(path_length > 0 && (size_t)path_length < sizeof test_tmp);
+    const char *env_dylib = getenv("NVMTL_AIR_NIR_DYLIB");
     char air_nir_path[1024];
     char missing_air_nir_path[1024];
+    char corrupt_path[1024];
     char missing_symbol_source[1024];
-    assert(snprintf(air_nir_path, sizeof air_nir_path, "%s/libnullarc_air_nir.dylib", test_tmp) > 0);
-    assert(snprintf(missing_air_nir_path, sizeof missing_air_nir_path, "%s/libnullarc_air_nir_missing_symbol.dylib", test_tmp) > 0);
-    assert(snprintf(missing_symbol_source, sizeof missing_symbol_source, "%s/missing_symbol.c", test_tmp) > 0);
+    int path_size;
+    if (env_dylib && env_dylib[0]) {
+        path_size = snprintf(air_nir_path, sizeof air_nir_path, "%s", env_dylib);
+    } else {
+        path_size = snprintf(air_nir_path, sizeof air_nir_path, "%s/libnullarc_air_nir.dylib", test_tmp);
+    }
+    assert(path_size > 0 && (size_t)path_size < sizeof air_nir_path);
+    path_size = snprintf(missing_air_nir_path, sizeof missing_air_nir_path,
+                         "%s/libnullarc_air_nir_nonexistent_%ld.dylib", test_tmp, (long)getpid());
+    assert(path_size > 0 && (size_t)path_size < sizeof missing_air_nir_path);
+    path_size = snprintf(corrupt_path, sizeof corrupt_path,
+                         "%s/libnullarc_air_nir_missing_symbol_%ld.dylib", test_tmp, (long)getpid());
+    assert(path_size > 0 && (size_t)path_size < sizeof corrupt_path);
+    path_size = snprintf(missing_symbol_source, sizeof missing_symbol_source,
+                         "%s/missing_symbol_%ld.c", test_tmp, (long)getpid());
+    assert(path_size > 0 && (size_t)path_size < sizeof missing_symbol_source);
+    assert(unlink(missing_air_nir_path) == 0 || errno == ENOENT);
+    assert(unlink(corrupt_path) == 0 || errno == ENOENT);
+    assert(unlink(missing_symbol_source) == 0 || errno == ENOENT);
     assert(nvmtl_submit_queue_create(NULL, NULL, NULL) == NVMTL_NATIVE_ERR_INVALID);
     assert(nvmtl_submit_command_buffer_create(NULL, NULL) == NVMTL_NATIVE_ERR_INVALID);
     assert(nvmtl_submit_command_buffer_begin(NULL) == NVMTL_NATIVE_ERR_INVALID);
@@ -88,7 +108,6 @@ int main(void)
     nvmtl_air_nir_compiled missing_result;
     assert(nvmtl_air_nir_compile(compute_ir, &missing_opts, &missing_result, compile_error, sizeof compile_error) == NVMTL_AIR_NIR_ERR_DLOPEN);
     nvmtl_air_nir_strict_selection_pop();
-    const char *corrupt_path = missing_air_nir_path;
     FILE *fake = fopen(missing_symbol_source, "w");
     assert(fake);
     fputs("#include \"nvmtl_air_nir_abi.h\"\n"
@@ -167,8 +186,8 @@ int main(void)
     assert(mock.live_bos == 0u);
     nvmtl_native_mock_cleanup(&mock);
     assert(mock.live_bos == 0u);
-    assert(remove(missing_symbol_source) == 0);
-    assert(remove(corrupt_path) == 0);
+    assert(unlink(missing_symbol_source) == 0);
+    assert(unlink(corrupt_path) == 0);
     puts("test_wpc1_submit_bridge: PASS (compute/render AIR pipelines, Wave64 rejection, ordered mock submit, callback, zero BO leaks)");
     return 0;
 }
