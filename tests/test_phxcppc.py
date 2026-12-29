@@ -52,11 +52,11 @@ class PhxCPPCTests(unittest.TestCase):
         self.assertIn('kHwcrCpbDis = 1ull << 25', TEXT)           # HWCR.CpbDis
 
     def test_opt_in_defaults_and_guards(self):
-        # every tunable starts at "keep"; nothing is applied or enabled on load
-        self.assertIn('static int gSupported = 0, gEpp = -1, gMin = -1, gMax = -1, gApplied = 0, gEnabled = 0;', TEXT)
-        self.assertNotIn('PE_parse_boot_argn', TEXT)              # no boot-arg turns it on
-        for handler, guard in (('handleEnable', 'if (v != 1 || !gSupported)'),
-                                ('handleApply', 'if (v != 1 || !gSupported)'),
+        # Verified production defaults are EPP/max 160, with rescue boot arguments parsed at start.
+        self.assertIn('static int gSupported = 0, gEpp = 160, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;', TEXT)
+        self.assertIn('PE_parse_boot_argn("-phxdytc"', TEXT)
+        for handler, guard in (('handleEnable', 'if (v != 1 || !gSupported || gPhxOff)'),
+                                ('handleApply', 'if (v != 1 || !gSupported || gPhxOff)'),
                                 ('handleBoost', 'if (v != 0 && v != 1)')):
             body = function(TEXT, f'static int {handler}(')
             self.assertIn(guard, body)
