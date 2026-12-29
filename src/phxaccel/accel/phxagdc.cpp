@@ -7,6 +7,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <sys/sysctl.h>
+#include <sys/errno.h>
+extern "C" void phxM2NoteManualOverride();
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
@@ -184,11 +186,13 @@ static PhxDeviceControl *gAgdc = nullptr;
 static int gState = 0, gWant = 0;
 static thread_call_t gCall = nullptr;
 static SInt32 gBusy = 0;
+static IOLock *gAgdcLock = nullptr;
 
 static void dropTargets() { OSSafeReleaseNULL(gFB); gPci = nullptr; }
 
 static void agdcWork(thread_call_param_t, thread_call_param_t)
 {
+    if (gAgdcLock) IOLockLock(gAgdcLock);
     OSIncrementAtomic(&gBusy);
     if (gWant == 1 && !gAgdc) do {
         const OSSymbol *name = OSSymbol::withCStringNoCopy("AppleGraphicsDeviceControl");
@@ -218,6 +222,7 @@ static void agdcWork(thread_call_param_t, thread_call_param_t)
         AGLOG("terminate -> %d", ok);
     }
     OSDecrementAtomic(&gBusy);
+    if (gAgdcLock) IOLockUnlock(gAgdcLock);
 }
 
 static int phxagdc_sysctl SYSCTL_HANDLER_ARGS
@@ -225,6 +230,7 @@ static int phxagdc_sysctl SYSCTL_HANDLER_ARGS
     int v = gState;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
+    phxM2NoteManualOverride();
     if (v != 0 && v != 1) return EINVAL;
     gWant = v;
     if (!gCall) gCall = thread_call_allocate(agdcWork, nullptr);
@@ -261,6 +267,30 @@ static void holdSet(bool on, const char *why)
     IOLockUnlock(gHoldLock);
 }
 static void holdExpired(thread_call_param_t, thread_call_param_t) { holdSet(false, "timeout"); }
+extern "C" bool phxAgdcAutoArm() {
+    if (!gCall) gCall = thread_call_allocate(agdcWork, nullptr);
+    if (!gCall) return false;
+    if (!gAgdcLock) gAgdcLock = IOLockAlloc();
+    if (!gAgdcLock) return false;
+    gWant = 1;
+    thread_call_enter(gCall);
+    for (unsigned i = 0; i < 500; ++i) {
+        IOLockLock(gAgdcLock);
+        const bool ready = gState == 1;
+        const bool busy = gBusy != 0;
+        IOLockUnlock(gAgdcLock);
+        if (ready && !busy) return true;
+        IOSleep(1);
+    }
+    return false;
+}
+extern "C" bool phxHoldIsActive() { return gHold != 0; }
+extern "C" bool phxHoldAutoRelease() {
+    if (!gHoldFB) return false;
+    holdSet(false, "z5b-auto");
+    return gHold == 0;
+}
+
 void phxHoldInit(IOService *fb, unsigned bootHoldSec)
 {
     if (!gHoldLock) gHoldLock = IOLockAlloc();
@@ -278,6 +308,7 @@ static int phxhold_sysctl SYSCTL_HANDLER_ARGS
     int v = gHold;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
+    phxM2NoteManualOverride();
     if (!gHoldFB) return ENXIO;
     holdSet(v != 0, "sysctl");
     return 0;
@@ -289,6 +320,7 @@ static bool gSysctls = false;
 void phxAgdcInstall()
 {
     if (gSysctls) return;
+    if (!gAgdcLock) gAgdcLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_phxagdc); sysctl_register_oid(&sysctl__debug_phxagdc_cmds);
     sysctl_register_oid(&sysctl__debug_phxagdc_fb_replies); sysctl_register_oid(&sysctl__debug_phxagdc_refused);
     sysctl_register_oid(&sysctl__debug_phxagdc_last_refused); sysctl_register_oid(&sysctl__debug_phxagdc_k5);
@@ -309,8 +341,9 @@ void phxAgdcRemove()
     gSysctls = false;
     if (gCall) {
         thread_call_cancel(gCall);
-        for (int i = 0; gBusy && i < 200; i++) IOSleep(10);
-        if (!gBusy) { thread_call_free(gCall); gCall = nullptr; }
+        for (unsigned i = 0; i < 500 && gBusy; ++i) IOSleep(1);
+        if (!gBusy) { thread_call_cancel(gCall); thread_call_free(gCall); gCall = nullptr; }
     }
     if (gAgdc && !gBusy) { gWant = 0; agdcWork(nullptr, nullptr); }
+    if (!gBusy && gAgdcLock) { IOLockFree(gAgdcLock); gAgdcLock = nullptr; }
 }
