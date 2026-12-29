@@ -246,6 +246,7 @@ typedef struct {
    uint32_t stage; /* AIR_NIR_STAGE_COMPUTE (1), _VERTEX (2), _FRAGMENT (3) */
    air_arg_meta arg_meta[MAX_ARGS];
    unsigned num_arg_meta;
+   bool has_explicit_empty_arg_list;
    air_out_meta out_meta[AIR_NIR_MAX_STAGE_OUTPUTS];
    unsigned num_out_meta;
 
@@ -9795,6 +9796,17 @@ read_kernel_metadata(air_parser *p)
       unsigned cur_child = child_idx++;
       if (!child)
          continue;
+      if (p->stage == AIR_NIR_STAGE_COMPUTE && cur_child == 1) {
+         const char *empty = child;
+         while (*empty && isspace((unsigned char)*empty))
+            empty++;
+         if (strncmp(empty, "!{}", 3) == 0) {
+            empty += 3;
+            while (*empty && isspace((unsigned char)*empty))
+               empty++;
+            p->has_explicit_empty_arg_list = (*empty == 0);
+         }
+      }
 
       /* Phase 17: a post-tessellation vertex shader carries !"air.patch" on its 3rd child node. It is not an
        * input list and must not be scanned as one; the patch inputs themselves arrive as normal vertex arguments
@@ -10033,7 +10045,7 @@ read_kernel_metadata(air_parser *p)
                     md_has_key(anode, "air.imageblock")) {
             if (!p->allow_textures || (md_has_key(anode, "air.imageblock") &&
                                        !m->is_arg_unused)) {
-               return fail(p, "argument %ld is an AIR %s, which this compute-only front end does not implement",
+               return unsupported(p, "argument %ld is an AIR %s, which this front end does not implement",
                            idx, md_has_key(anode, "air.texture") ? "texture"
                            : md_has_key(anode, "air.sampler") ? "sampler" : "imageblock");
             }
@@ -10098,8 +10110,9 @@ read_kernel_metadata(air_parser *p)
       }
    }
 
-   if (p->stage == AIR_NIR_STAGE_COMPUTE && p->num_arg_meta == 0)
-      return fail(p, "!air.kernel declares no arguments");
+   if (p->stage == AIR_NIR_STAGE_COMPUTE && p->num_arg_meta == 0 &&
+       !p->has_explicit_empty_arg_list)
+      return fail(p, "!air.kernel has no argument descriptors or explicit empty argument list");
    if (p->stage == AIR_NIR_STAGE_VERTEX && p->num_out_meta == 0)
       return fail(p, "!air.vertex declares no outputs");
    return true;
@@ -13803,6 +13816,18 @@ air_nir_compile_text(const char *ll, const air_nir_opts *opts, air_nir_shader **
     * expanded (Phase 4B). */
    if (!register_module_functions(&p))
       goto error;
+   if (opts->stage == AIR_NIR_STAGE_COMPUTE) {
+      air_module_fn *entry = find_module_fn(&p, p.kernel_name);
+      if (!entry) {
+         fail(&p, "the kernel '%s' has no definition in this module", p.kernel_name);
+         goto error;
+      }
+      if (entry->num_params != p.num_arg_meta) {
+         fail(&p, "kernel signature has %u parameters but !air.kernel metadata has %u descriptors",
+              entry->num_params, p.num_arg_meta);
+         goto error;
+      }
+   }
    register_globals(&p, sh);
    if (p.failed)
       goto error;
