@@ -71,7 +71,7 @@ extern "C" uint32_t phxAccelZcUpdateInputs(const PhxAccelZcInputs *inputs) {
     gState.ready = 0;
     if (inputs->surface_share_ready && inputs->m2_active && inputs->display_ready) gState.ready |= 1u;
     if (inputs->async_ready) gState.ready |= 2u;
-    if (inputs->cursor_ready) gState.ready |= 4u;
+    if (inputs->cursor_ready && inputs->display_ready) gState.ready |= 4u;
     if (inputs->ring_fault_count >= 2u) gState.faults |= PHX_ZC_FAULT_RING;
     if (inputs->sdma_fault_count >= 2u) gState.faults |= PHX_ZC_FAULT_SDMA;
     update();
@@ -94,6 +94,9 @@ extern "C" int phxAccelZcManualSet(uint32_t layer, int value) {
         (layer == PHX_ZC_LAYER3 && (gState.faults & (PHX_ZC_FAULT_ASYNC | PHX_ZC_FAULT_SDMA | PHX_ZC_FAULT_RING))) ||
         (layer == PHX_ZC_CURSOR && (gState.faults & PHX_ZC_FAULT_CURSOR)))) return EBUSY;
     if (layer == PHX_ZC_LAYER3 && value && !(gState.effective & PHX_ZC_LAYER2)) return EBUSY;
+    if (value && layer == PHX_ZC_LAYER2) gState.faults &= ~(static_cast<uint32_t>(PHX_ZC_FAULT_ZEROCOPY) | static_cast<uint32_t>(PHX_ZC_FAULT_RING));
+    if (value && layer == PHX_ZC_LAYER3) gState.faults &= ~(static_cast<uint32_t>(PHX_ZC_FAULT_ASYNC) | static_cast<uint32_t>(PHX_ZC_FAULT_SDMA));
+    if (value && layer == PHX_ZC_CURSOR) gState.faults &= ~static_cast<uint32_t>(PHX_ZC_FAULT_CURSOR);
     uint32_t next = value ? (gState.effective | layer) : (gState.effective & ~layer);
     if (layer == PHX_ZC_LAYER2 && !value) next &= ~static_cast<uint32_t>(PHX_ZC_LAYER3);
     setEffective(next);

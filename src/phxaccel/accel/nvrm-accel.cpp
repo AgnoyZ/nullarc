@@ -1834,6 +1834,8 @@ static int nvacceliopflip_sysctl SYSCTL_HANDLER_ARGS
     int v = __atomic_load_n(&gIopFlip, __ATOMIC_ACQUIRE);
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER2, v);
+    if (policyError) return policyError;
     const int next = v ? 1 : 0;
     // Close the gate first (no worker can pass the four-gate check any more), then wait for any
     // flip that already passed it. A worker that had not programmed yet re-reads the gate and drops.
@@ -1950,6 +1952,8 @@ static int nvacceliopasync_sysctl SYSCTL_HANDLER_ARGS
     int v = __atomic_load_n(&gIopAsync, __ATOMIC_ACQUIRE);
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER3, v);
+    if (policyError) return policyError;
     const int next = v ? 1 : 0;
     __atomic_store_n(&gIopAsync, next, __ATOMIC_RELEASE);
     if (!next) (void)phxAccelIopAsyncDrainAll();
