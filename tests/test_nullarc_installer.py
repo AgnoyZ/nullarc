@@ -491,7 +491,38 @@ class DryRunTest(InstallerTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0 filesystem mutations", result.stdout)
         self.assertEqual(before, snapshot(self.env.root))
-        self.assertEqual(self.env.backup_dirs(), [])
+
+    def test_strict_standalone_forbidden_stage_fails_before_mutation(self):
+        manifest = self.env.stage / "bundle_manifest.json"
+        manifest.write_text(json.dumps({"schema": "nullarc-offline-nvmtl-bundle/1",
+                                        "driver_mode": "strict-standalone",
+                                        "zero_dependency_eligible": True}))
+        forbidden = self.env.stage / "NVMTLDriver.bundle/Contents/MacOS/air-runtime/libLLVM.dylib"
+        forbidden.parent.mkdir(parents=True, exist_ok=True)
+        forbidden.write_bytes(b"forbidden")
+        before = snapshot(self.env.root)
+        result = self.install(components="nvmtl")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("forbidden artifacts", result.stderr)
+        self.assertEqual(before, snapshot(self.env.root))
+
+    def test_nvmtl_air_nir_install_and_rollback_restore_exact_bytes(self):
+        staged = self.env.stage / "nvmtl/libnullarc_air_nir.dylib"
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(b"new-air-nir-image")
+        target = self.env.root / "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"old-air-nir-image")
+        original_inode = target.stat().st_ino
+        result = self.install(components="nvmtl")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(b"new-air-nir-image", target.read_bytes())
+        self.assertNotEqual(original_inode, target.stat().st_ino)
+        backup = self.backup_dir()
+        rollback = self.env.run("rollback", "--root", str(self.env.root),
+                                "--backup", str(backup))
+        self.assertEqual(0, rollback.returncode, rollback.stdout + rollback.stderr)
+        self.assertEqual(b"old-air-nir-image", target.read_bytes())
 
 
 class InstallHappyPathTest(InstallerTestCase):

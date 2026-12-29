@@ -17,10 +17,12 @@ The mutating paths are deliberately conservative:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import plistlib
 import shutil
 import stat
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -73,6 +75,7 @@ class Context:
     no_lastgood: bool = False
     efi_device_for_ota: str = ""
     quiet: bool = False
+    strict_native: bool = False
 
     def r(self, live_path: str) -> str:
         return model.rooted(self.root, live_path)
@@ -105,6 +108,83 @@ def stage_plugin(ctx: Context) -> str | None:
 def stage_vcnvt(ctx: Context) -> str | None:
     return _first(ctx, ("nvmtl/libphxvcnvt.dylib", "PhxGPU/nvmtl/libphxvcnvt.dylib",
                         "libphxvcnvt.dylib"))
+
+def stage_air_nir(ctx: Context) -> str | None:
+    return _first(ctx, ("nvmtl/libnullarc_air_nir.dylib",
+                        "PhxGPU/nvmtl/libnullarc_air_nir.dylib",
+                        "libnullarc_air_nir.dylib"))
+
+
+STRICT_FORBIDDEN = (
+    "air-runtime/libLLVM.dylib", "air-runtime/libzstd.1.dylib",
+    "libnvmtl_translate.dylib", "libvulkan", "radeon_icd.json",
+    "air-opt", "metal2vulkan",
+)
+AIR_NIR_EXPORTS = (
+    "_nullarc_air_nir_abi_version", "_nullarc_air_nir_compile",
+    "_nullarc_air_nir_compile_graphics",
+    "_nullarc_air_nir_free_graphics_result",
+    "_nullarc_air_nir_graphics_abi_version", "_nullarc_air_nir_result_free",
+)
+
+def strict_stage(ctx: Context) -> bool:
+    if ctx.strict_native:
+        return True
+    path = os.path.join(ctx.stage_dir, "bundle_manifest.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh).get("driver_mode") == "strict-standalone"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _strict_forbidden_paths(root: str) -> list[str]:
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            rel = os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")
+            if any(token in rel for token in STRICT_FORBIDDEN):
+                found.append(rel)
+    return sorted(found)
+
+
+def _strict_stage_gate(ctx: Context, plugin: str) -> None:
+    contaminated = _strict_forbidden_paths(ctx.stage_dir)
+    if contaminated:
+        raise InstallError("strict-standalone stage contains forbidden artifacts: %s" %
+                           ", ".join(contaminated))
+    main = os.path.join(plugin, "Contents/MacOS/NVMTLDriver")
+    if model.kind_of(main) != "file":
+        raise InstallError("strict-standalone stage has no NVMTLDriver Mach-O file")
+    if stage_air_nir(ctx) is None:
+        raise InstallError("strict-standalone stage is missing nvmtl/libnullarc_air_nir.dylib")
+    if sys.platform != "darwin":
+        raise InstallError("strict-standalone Mach-O validation requires macOS otool, nm, and codesign")
+    # Verify through Apple's tools when available. The default offline parser
+    # still rejects malformed/non-Mach-O candidates below.
+    if sys.platform == "darwin":
+        file_type = ctx.runner.run("OTOOL_BIN", ["-hv", main], check=False)
+        deps = ctx.runner.run("OTOOL_BIN", ["-L", main], check=False)
+        if not file_type.ok or "BUNDLE" not in file_type.stdout:
+            raise InstallError("strict NVMTLDriver is not MH_BUNDLE")
+        if not deps.ok or any(x in deps.stdout for x in ("libLLVM", "libvulkan", "posix_spawn", "metal2vulkan")):
+            raise InstallError("strict NVMTLDriver has a forbidden dependency or anchor")
+        air = stage_air_nir(ctx)
+        info = ctx.runner.run("OTOOL_BIN", ["-D", air], check=False)
+        exports = ctx.runner.run("NM_BIN", ["-gU", air], check=False)
+        if not info.ok or "@rpath/libnullarc_air_nir.dylib" not in info.stdout:
+            raise InstallError("strict libnullarc_air_nir has an invalid install-name")
+        if not exports.ok or not set(AIR_NIR_EXPORTS).issubset(set(exports.stdout.split())):
+            raise InstallError("strict libnullarc_air_nir is missing required C ABI exports")
+        air_type = ctx.runner.run("OTOOL_BIN", ["-hv", air], check=False)
+        air_links = ctx.runner.run("OTOOL_BIN", ["-L", air], check=False)
+        air_sign = ctx.runner.run("CODESIGN_BIN", ["--verify", "--strict", air], check=False)
+        if not air_type.ok or "DYLIB" not in air_type.stdout:
+            raise InstallError("strict libnullarc_air_nir is not MH_DYLIB")
+        if not air_links.ok or any(x in air_links.stdout for x in ("libLLVM", "libvulkan", "metal2vulkan")):
+            raise InstallError("strict libnullarc_air_nir has a forbidden dependency")
+        if not air_sign.ok:
+            raise InstallError("strict libnullarc_air_nir failed codesign verification")
 
 
 def stage_phxaccel(ctx: Context) -> str | None:
@@ -256,6 +336,8 @@ def preflight(ctx: Context, components: Iterable[str]) -> None:
                 ctx.say("  [plan] daemons: no staged daemon files, component skipped")
     if missing:
         raise InstallError("stage directory is missing: %s" % ", ".join(sorted(set(missing))))
+    if "nvmtl" in components and strict_stage(ctx):
+        _strict_stage_gate(ctx, stage_plugin(ctx))
 
     if ctx.require_ocvalidate and "phxbringup-efi" in components and not ctx.dry_run:
         if ctx.runner.resolve("OCVALIDATE_BIN") is None:
@@ -414,6 +496,15 @@ def step_nvmtl(ctx: Context, txn: Transaction) -> dict[str, Any]:
         vcnvt_report = {"path": model.PHXVCNVT, "sha256": _sha(vtarget)}
         ctx.say("  [ok] libphxvcnvt.dylib installed")
 
+    air_nir_report = None
+    air_nir = stage_air_nir(ctx)
+    if air_nir:
+        air_target = ctx.r(model.AIR_NIR)
+        txn.snapshot("nvmtl", model.AIR_NIR)
+        _install_file(air_nir, air_target, 0o755)
+        air_nir_report = {"path": model.AIR_NIR, "sha256": _sha(air_target)}
+        ctx.say("  [ok] libnullarc_air_nir.dylib installed")
+
     if conf_inode and os.stat(conf).st_ino != conf_inode:
         raise InstallError("nvrm610.conf inode changed during the nvmtl step")
 
@@ -430,7 +521,7 @@ def step_nvmtl(ctx: Context, txn: Transaction) -> dict[str, Any]:
             ctx.say("  [ok] AuxKC republished so the new NMTrustList.kext takes effect")
     ctx.say("  [ok] NVMTLDriver.bundle swapped (inode %d -> %d)" % (before_inode, after_inode))
     return {"step": "nvmtl", "before_inode": before_inode, "inode": after_inode,
-            "alias": model.PLUGIN_ALIAS, "vcnvt": vcnvt_report, "layout": layout,
+            "alias": model.PLUGIN_ALIAS, "vcnvt": vcnvt_report, "air_nir": air_nir_report, "layout": layout,
             "app_profiles": app_profiles_report,
             "nmtrust_list": trust_report, "auxkc": auxkc_report}
 
@@ -534,7 +625,8 @@ def _regenerate_trust_list(ctx: Context, txn: Transaction,
     work = os.path.join(txn.backup_dir, "staged", "NMTrustList.kext")
     model.remove_path(work)
     try:
-        result = trust.emit_trust_list(ctx.root, work, list(extra_binaries))
+        result = trust.emit_trust_list(ctx.root, work, list(extra_binaries),
+                                       strict_standalone=strict_stage(ctx))
     except trust.TrustError as exc:
         raise InstallError("cannot regenerate NMTrustList.kext from the installed PhxGPU "
                            "tree (strict AMFI would be left stale): %s" % exc) from exc

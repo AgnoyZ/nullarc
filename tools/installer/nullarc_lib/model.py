@@ -56,6 +56,7 @@ NVMTL_ALIAS = GPUBUNDLES + "/nvmtl"
 NVRM_CONF = NVMTL_DIR + "/nvrm610.conf"
 NVRM_CONF_ALIAS = NVMTL_ALIAS + "/nvrm610.conf"
 PHXVCNVT = NVMTL_DIR + "/libphxvcnvt.dylib"
+AIR_NIR = NVMTL_DIR + "/libnullarc_air_nir.dylib"
 EXTENSIONS = "/Library/Extensions"
 PHXACCEL_KEXT = EXTENSIONS + "/PhxAccel.kext"
 # Strict AMFI support.  NMTrust.kext enforces a per-image allow-list read from
