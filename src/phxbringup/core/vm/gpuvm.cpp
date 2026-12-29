@@ -326,8 +326,9 @@ Status Space::unmapBatched(uint64_t va, uint64_t bytes) {
     return Status::Ok;
 }
 
-Status Space::applyBatch(const BatchOp *ops, uint32_t count, uint32_t *appliedOut) {
+Status Space::applyBatchInternal(const BatchOp *ops, uint32_t count, uint32_t *appliedOut, bool *mutated) {
     if (appliedOut) *appliedOut = 0;
+    if (mutated) *mutated = false;
     if (!ops || !count || !busy) return !ops || !count ? Status::BadArgument : Status::NotReady;
     if (!busy) return Status::NotReady;
     for (uint32_t i = 0; i < count; i++) {
@@ -338,6 +339,9 @@ Status Space::applyBatch(const BatchOp *ops, uint32_t count, uint32_t *appliedOu
         for (uint32_t j = 0; j < i; j++)
             if (ops[i].va < ops[j].va + ops[j].bytes && ops[j].va < ops[i].va + ops[i].bytes) return Status::BadArgument;
         if (!rangeOk(ops[i].va, ops[i].bytes)) return Status::BadArgument;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (mutated) *mutated = true;
         Status r = Status::BadArgument;
         if (ops[i].kind == BatchOp::Kind::MapSys) r = mapPagesBatched(ops[i].va, ops[i].mem, ops[i].off, ops[i].bytes, ops[i].flags);
         else if (ops[i].kind == BatchOp::Kind::MapEncoded) r = mapEncodedBatched(ops[i].va, ops[i].off, ops[i].bytes, ops[i].encodePage, ops[i].ctx);
@@ -351,9 +355,15 @@ Status Space::applyBatch(const BatchOp *ops, uint32_t count, uint32_t *appliedOu
     return Status::Ok;
 }
 
+Status Space::applyBatch(const BatchOp *ops, uint32_t count, uint32_t *appliedOut) {
+    bool mutated = false;
+    return applyBatchInternal(ops, count, appliedOut, &mutated);
+}
+
 Status Space::applyBatchAndFlush(const BatchOp *ops, uint32_t count, uint32_t *appliedOut) {
-    const Status r = applyBatch(ops, count, appliedOut);
-    if (hw) { const Status f = tlbFlush(os, hw); if (r == Status::Ok && f != Status::Ok) return f; }
+    bool mutated = false;
+    const Status r = applyBatchInternal(ops, count, appliedOut, &mutated);
+    if (hw && mutated) { const Status f = tlbFlush(os, hw); if (r == Status::Ok && f != Status::Ok) return f; }
     return r;
 }
 

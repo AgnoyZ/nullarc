@@ -120,6 +120,19 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         phx::uma::HighUmaAllocator::Allocation a{};
         const Status r = uma_->alloc(ownerId_, size, align, &a);
         lock();
+        if (r != Status::Ok && reclaimIdleLocked(size, nullptr) > 0) {
+            unlock();
+            a = phx::uma::HighUmaAllocator::Allocation{};
+            const Status retry = uma_->alloc(ownerId_, size, align, &a);
+            lock();
+            if (retry == Status::Ok) {
+                Bo &b = bos_[h]; b = Bo{}; b.backing = Backing::Uma; b.gen = gen_[h]; b.size = a.bytes; b.domain = 4;
+                b.bits = kPlacedHiPool | kPlacedZeroed; b.uma.ownerId = ownerId_; b.uma.serial = a.serial;
+                b.uma.offset = a.vramOffset; b.uma.slot = a.slot; b.lastUseTick = ++useTick_; liveBos_++; umaUsed_ += a.bytes;
+                accountMemory(b, true); *out = makeHandle(h, b.gen); *outSize = a.bytes; *outDomain = 4; *outBits = b.bits;
+                unlock(); return Status::Ok;
+            }
+        }
         if (r == Status::Ok) {
             Bo &b = bos_[h];
             b = Bo{};
@@ -168,12 +181,29 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
                 unlock();
                 return Status::Ok;
             }
+            if (reclaimIdleLocked(size, nullptr) > 0) {
+                unlock();
+                phx::uma::HighUmaAllocator::Allocation retryAlloc{};
+                const Status retry = uma_->alloc(ownerId_, size, align, &retryAlloc);
+                lock();
+                if (retry == Status::Ok) {
+                    Bo &b = bos_[h]; b = Bo{}; b.backing = Backing::Uma; b.gen = gen_[h]; b.size = retryAlloc.bytes; b.domain = 4;
+                    b.bits = kPlacedHiPool | kPlacedZeroed; b.uma.ownerId = ownerId_; b.uma.serial = retryAlloc.serial;
+                    b.uma.offset = retryAlloc.vramOffset; b.uma.slot = retryAlloc.slot; b.lastUseTick = ++useTick_; liveBos_++; umaUsed_ += retryAlloc.bytes;
+                    accountMemory(b, true); *out = makeHandle(h, b.gen); *outSize = retryAlloc.bytes; *outDomain = 4; *outBits = b.bits;
+                    unlock(); return Status::Ok;
+                }
+            }
             if (budget_) budget_->refused(Refusal::Vis, "CPU-visible VRAM / high-UMA", size);
             putFreeSlotLocked(h);
             unlock();
             logRefusal("visible+hiuma", size, d, f);
             return Status::NoMemory;
         } else {
+            if (reclaimIdleLocked(size, nullptr) > 0) {
+                if (phx::quotaAllows(visUsed_, size, budgets_.visTotal)) { domain = 4; bits = kPlacedCpuMappable | kPlacedZeroed; pool = &visUsed_; poolCap = budgets_.visTotal; goto pool_selected; }
+                if (wantsHiUma && phx::quotaAllows(hiUsed_, size, budgets_.hiTotal)) { domain = 4; bits = kPlacedHiPool | kPlacedZeroed; pool = &hiUsed_; poolCap = budgets_.hiTotal; goto pool_selected; }
+            }
             if (budget_) budget_->refused(wantsHiUma ? Refusal::Hi : Refusal::Vis,
                                           wantsHiUma ? "VRAM (CPU-visible and wired high pools full)" : "CPU-visible VRAM", size);
             putFreeSlotLocked(h);
@@ -186,19 +216,24 @@ Status BoTable::create(const BoCreateIn &in, BoHandle *out, uint64_t *outSize, u
         int umaMode = 0;
         if (uma_ && uma_->queryHiPool(&umaHiTotal, &umaHiFree, &umaMode) && umaMode >= 2) effectiveGttCap = budgets_.umaFullGttCap;
         if (size > budgets_.gttMaxBo || !phx::quotaAllows(gttUsed_, size, effectiveGttCap)) {
+            if (reclaimIdleLocked(size, nullptr) > 0 && size <= budgets_.gttMaxBo && phx::quotaAllows(gttUsed_, size, effectiveGttCap)) goto gtt_selected;
             if (budget_) budget_->refused(Refusal::Gtt, "GTT", size);
             putFreeSlotLocked(h);
             unlock();
             logRefusal("gtt", size, d, f);
             return Status::NoMemory;
         }
+gtt_selected:
         domain = 2; bits = kPlacedZeroed; pool = &gttUsed_; poolCap = effectiveGttCap;
     }
+
+pool_selected:;
 
     // Charged once the BO is certain to be made (#17): the pool is chosen and a handle was found. The charge and
     // the kernel allocation are outside the lock in this port; the pool counter is settled after the allocation,
     // under the lock, and the pool is re-checked there (another creator may have filled it meanwhile).
-    const bool charged = !budget_ || budget_->charge(size, isCompositor_);
+    bool charged = !budget_ || budget_->charge(size, isCompositor_);
+    if (!charged && reclaimIdleLocked(size, nullptr) > 0) charged = !budget_ || budget_->charge(size, isCompositor_);
     if (!charged) {
         putFreeSlotLocked(h);
         unlock();
@@ -570,10 +605,11 @@ Status BoTable::releaseCommon(uint32_t userspaceHandle, uint64_t lastSeq, bool r
     // A selector-127 bulk copy is reading or writing this BO's kernel mapping with no table lock held. The backing
     // must outlive that copy, so the free is refused (retryable) until unpin() -- never a use-after-free.
     if (b->pins) { unlock(); return Status::Busy; }
+    const uint32_t origGen = b->gen;
     while (b->mapInFlight) {
         phx_os_mutex_sleep(lock_, b, 5ull * 1000000ull);
         b = lookupUserspace(userspaceHandle);
-        if (!b) { unlock(); return Status::NotFound; }
+        if (!b || b->gen != origGen) { unlock(); return Status::NotFound; }
         if (b->pins) { unlock(); return Status::Busy; }
     }
     unmapAllLocked(userspaceHandle, b);
@@ -675,10 +711,10 @@ Status BoTable::map(uint32_t userspaceHandle, uint64_t vaCanon, uint64_t off, ui
         bool r = false;
         if (vmid) {
             if (backing == Backing::Uma) r = gpu_->mapUma(vmid, va, uma.ownerId, uma.slot, uma.serial, off, size,
-                                                          (flags & kVmPageExecutable) != 0);
+                                                          (flags & (1u << 2)) != 0);
             else if (backing == Backing::Shared) r = gpu_->mapShared(vmid, va, mem, off, size, (sharePerm & ShareWrite) != 0);
             else r = gpu_->mapSys(vmid, va, mem, off, size);
-        } else r = true;
+        }
         lock();
         Bo *b2 = lookup(boHandle);
         if (b2 && b2->mapInFlight) { b2->mapInFlight--; if (!b2->mapInFlight) phx_os_mutex_wake(lock_, b2); }

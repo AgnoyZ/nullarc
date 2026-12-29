@@ -196,6 +196,7 @@ struct Space {
     void   releaseChunks();
 
 private:
+    Status applyBatchInternal(const BatchOp *ops, uint32_t count, uint32_t *appliedOut, bool *mutated);
     uint64_t *tableKva(uint32_t index) const;
     uint64_t  tablePhys(uint32_t index) const;
     // Walks to the leaf PTE, taking intermediate tables out of the reserved budget when `alloc`. NULL when the
