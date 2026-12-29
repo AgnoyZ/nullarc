@@ -50,6 +50,13 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
                                       const char *cache_dir, uint32_t options,
                                       nvmtl_air_strict_compile_result_t *result);
 
+int nvmtl_air_strict_compile_expected_fc(const uint8_t *air, size_t air_size,
+                                         uint32_t stage, const char *entry_name,
+                                         const char *cache_dir, uint32_t options,
+                                         const nullarc_air_nir_fc_spec_t *fc_specs,
+                                         uint32_t fc_spec_count, const char *fc_spec_str,
+                                         nvmtl_air_strict_compile_result_t *result);
+
 /*
  * Serialize the successful native compile result into the versioned NVSC v2
  * non-SPIR-V blob (640-byte fixed header with layout + guarded compute summary
