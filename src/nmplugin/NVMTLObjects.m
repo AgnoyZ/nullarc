@@ -1495,6 +1495,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
+    if (_strictHeapAllocId && _subHeap && _subHeap->_strictHeap) { nvmtl_native_heap_free(_subHeap->_strictHeap, _strictHeapAllocId, 0); _strictHeapAllocId = 0; }
     if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
     if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
     nvmtl_tex_objs_gone++;
@@ -6677,6 +6678,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     return b;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off {
+    if (_strictHeap) { if (!d || d.textureType != MTLTextureType2D || !d.width || !d.height) return nil; uint64_t pitch=((uint64_t)d.width*4u+255u)&~255ull, size=pitch*d.height; nvmtl_native_heap_alloc_info ai; if(nvmtl_native_heap_alloc_placement(_strictHeap,off,size,256u,(uint32_t)_hazard,&ai)!=0)return nil; NVMTLTexture*t=[NVMTLTexture new]; t->_subHeap=self; t->_strictHeapAllocId=ai.allocation_id; t->_strictPitch=(uint32_t)pitch; t->_i.w=(uint32_t)d.width; t->_i.h=(uint32_t)d.height; t->_i.bpp=4u; t->_fmt=d.pixelFormat; t->_usage=d.usage; return t; }
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     extern nvk_queue *nvmtl_device_queue(void);
