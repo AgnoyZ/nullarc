@@ -13,6 +13,7 @@
 #include "../core/vcn/vcn_ring.h"
 #include "../core/vcn/vcn_arena.h"
 #include "../core/vcn/phx_vcn_embedded_fw.h"
+#include "../core/pm/phx_pm_policy.cpp"
 #ifndef PHX_VCN_FW_EMBEDDED
 #include "../core/vcn/phx_vcn_fw_stub.h"
 #endif
@@ -379,6 +380,31 @@ bool PhxBringup::start(IOService *provider) {
     // adoptQueue (the point at which userspace says the GPU is to be driven).
     phx::ip::PmConfig pm{};
     pm.periodMs = 0;   // one timer: the shell's, behind the counted gate
+    phx::pm::PolicyArgs parsedPmArgs{};
+    int pmArg = 0;
+    parsedPmArgs.bringupOff = PE_parse_boot_argn("-phxoff", &pmArg, sizeof(pmArg)) ||
+                              PE_parse_boot_argn("-phxbringupoff", &pmArg, sizeof(pmArg));
+    parsedPmArgs.pmOff = PE_parse_boot_argn("-phxpm_off", &pmArg, sizeof(pmArg));
+    parsedPmArgs.cgOff = PE_parse_boot_argn("-phxpm_cg_off", &pmArg, sizeof(pmArg));
+    if (PE_parse_boot_argn("phxpm_mode", &pmArg, sizeof(pmArg))) {
+        parsedPmArgs.modePresent = true;
+        if (pmArg < 0 || pmArg > 2) parsedPmArgs.invalid = true; else parsedPmArgs.mode = pmArg;
+    }
+    if (PE_parse_boot_argn("phxpm_gfx_min", &pmArg, sizeof(pmArg))) {
+        parsedPmArgs.gfxMinPresent = true;
+        if (pmArg < 0 || pmArg > 4000) parsedPmArgs.invalid = true; else parsedPmArgs.gfxMin = pmArg;
+    }
+    const phx::pm::PolicyConfig pmPolicy = phx::pm::SmuPmPolicy::resolve(parsedPmArgs);
+    smuPmPolicy_.initialize(pmPolicy);
+    if (pmPolicy.enabled) {
+        pm.mode = pmPolicy.mode;
+        pm.gfxMin = pmPolicy.gfxMin;
+        pm.cg = pmPolicy.cg;
+        ints_[static_cast<uint32_t>(Var::PmMs)] = 250;
+        ints_[static_cast<uint32_t>(Var::PmMode)] = pm.mode;
+        ints_[static_cast<uint32_t>(Var::PmCg)] = pm.cg;
+        pmGfxMin_ = pm.gfxMin;
+    }
     ip::PmConfig &slots = ip::smu13Config();
     slots = pm;
     ipDev_.count = 0;
@@ -705,7 +731,13 @@ void PhxBringup::pmTick(void *arg) {
     // raw GC registers while the block is powered down. Lock-free and false on the default-off path.
     ip::smu13SetGfxParked(d->gfxoff_.parked());
     // the live pmTick(): phx_pm_ms = 0 is telemetry OFF, not a faster tick
-    if (d->ints_[static_cast<uint32_t>(Var::PmMs)] > 0) ip::smu13Tick();
+    if (d->ints_[static_cast<uint32_t>(Var::PmMs)] > 0) {
+        const bool applyingPolicy = d->smuPmPolicy_.begin(ip::smu13State().state == 1);
+        const uint32_t errorsBefore = ip::smu13State().errors;
+        const phx::Status tick = ip::smu13Tick();
+        if (applyingPolicy)
+            d->smuPmPolicy_.complete(tick == phx::Status::Ok && ip::smu13State().errors == errorsBefore);
+    }
     d->refreshSysctls();
     d->surfaceTick();
     d->gfxoffTick();   // default off: returns before it takes any lock or reads the clock
@@ -1734,6 +1766,12 @@ void PhxBringup::applyTuningInputs() {
     budget_.setCapMb(ints_[static_cast<uint32_t>(Var::MemCapMb)]);
     uma_.setMode(ints_[static_cast<uint32_t>(Var::UmaVram)]);
     ip::PmConfig &pm = ip::smu13Config();
+    const phx::pm::PolicySnapshot policy = smuPmPolicy_.snapshot();
+    if (policy.enabled && !policy.applied) {
+        pm.mode = policy.config.mode;
+        pm.cg = policy.config.cg;
+        pm.gfxMin = policy.config.gfxMin;
+    }
     pm.mode = ints_[static_cast<uint32_t>(Var::PmMode)];
     pm.gfxMax = ints_[static_cast<uint32_t>(Var::PmGfxMax)];
     // The opt-in floor lives outside the pinned table (see registerPmGfxMinSysctl). Negative is "unset"; the

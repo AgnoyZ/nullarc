@@ -2362,6 +2362,7 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
 CORE_UNIT_TESTS += test_k3_fault_isolation
 CORE_UNIT_TESTS += test_k2_priority_sched
 CORE_UNIT_TESTS += test_k1_mm_gpuvm
+CORE_UNIT_TESTS += test_phx_pm_policy
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn tsan_log_ring tsan_k3_fault_isolation tsan_k2_priority_sched tsan_k1_mm_gpuvm
 
@@ -2429,6 +2430,9 @@ test-phase2-integration: $(CORE_BIN_DIR)/test_phase2_integration
 
 $(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
+
+$(CORE_BIN_DIR)/test_phx_pm_policy: tests/core/test_phx_pm_policy.cpp src/phxbringup/core/pm/phx_pm_policy.cpp | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -Isrc/phxbringup/core/pm $^ -o $@
 
 $(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) $(CORE_COMMON_O_TSAN) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(filter-out $(CORE_COMMON_O),$(CORE_SIM)) $(CORE_COMMON_O_TSAN) -lpthread -o $@
