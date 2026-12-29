@@ -1,18 +1,33 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "phx_cppc_policy.h"
 
-#include <ctype.h>
-#include <string.h>
+#include <stddef.h>
 
-namespace phx {
+
 namespace {
 
+bool isSpace(unsigned char value) {
+    return value == ' ' || (value >= '\t' && value <= '\r');
+}
+
 bool tokenEquals(const char *token, size_t length, const char *value) {
-    return std::strlen(value) == length && std::strncmp(token, value, length) == 0;
+    size_t index = 0;
+    while (value[index] != '\0' && index < length && token[index] == value[index])
+        ++index;
+    return index == length && value[index] == '\0';
+}
+
+bool tokenStartsWith(const char *token, const char *prefix, size_t length) {
+    for (size_t index = 0; index < length; ++index) {
+        if (token[index] != prefix[index])
+            return false;
+    }
+    return true;
 }
 
 } // namespace
 
+namespace phx {
 RescueOptions RescueOptions::parse(const char *args) {
     RescueOptions result;
     if (args == nullptr)
@@ -20,10 +35,10 @@ RescueOptions RescueOptions::parse(const char *args) {
 
     const char *cursor = args;
     while (*cursor != '\0') {
-        while (std::isspace(static_cast<unsigned char>(*cursor)) != 0)
+        while (isSpace(static_cast<unsigned char>(*cursor)))
             ++cursor;
         const char *start = cursor;
-        while (*cursor != '\0' && std::isspace(static_cast<unsigned char>(*cursor)) == 0)
+        while (*cursor != '\0' && !isSpace(static_cast<unsigned char>(*cursor)))
             ++cursor;
         const size_t length = static_cast<size_t>(cursor - start);
         if (tokenEquals(start, length, "-phxoff")) {
@@ -36,7 +51,7 @@ RescueOptions RescueOptions::parse(const char *args) {
         }
         constexpr char prefix[] = "-phxdytc=";
         constexpr size_t prefixLength = sizeof(prefix) - 1;
-        if (length > prefixLength && std::strncmp(start, prefix, prefixLength) == 0) {
+        if (length > prefixLength && tokenStartsWith(start, prefix, prefixLength)) {
             const char *value = start + prefixLength;
             const size_t valueLength = length - prefixLength;
             result.dytcRequested = true;
