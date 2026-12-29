@@ -227,7 +227,11 @@ class LoaderContractTests(unittest.TestCase):
         self.c_code = strip_c_comments(self.c)
 
     def test_strict_opt_in_requires_native_and_nir_and_excludes_processes(self):
-        self.assertIn("#define NVMTL_AIR_NIR_DEFAULT_DYLIB \"/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib\"",
+        self.assertIn("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib",
+                      self.h)
+        self.assertIn("#define NVMTL_AIR_NIR_BUNDLE_DYLIB \"@loader_path/../../../nvmtl/libnullarc_air_nir.dylib\"",
+                      self.h)
+        self.assertIn("#define NVMTL_AIR_NIR_LEGACY_DYLIB \"/Library/GPUBundles/nvmtl/libnullarc_air_nir.dylib\"",
                       self.h)
         self.assertIn("#define NVMTL_AIR_NIR_ENV_COMPILER  \"NVMTL_AIR_COMPILER\"", self.h)
         self.assertIn("#define NVMTL_AIR_NIR_ENV_DYLIB     \"NVMTL_AIR_NIR_DYLIB\"", self.h)
@@ -235,7 +239,8 @@ class LoaderContractTests(unittest.TestCase):
         self.assertIn("strcmp(air_compiler_env, NVMTL_AIR_NIR_COMPILER_NIR) != 0", self.c_code)
         self.assertIn("nvmtl_compute_backend_excluded_process(progname)", self.c_code)
         self.assertIn("NVMTL_AIR_NIR_COMPILER_NIR  \"nir\"", self.h)
-        self.assertIn("return (p && p[0]) ? p : NVMTL_AIR_NIR_DEFAULT_DYLIB;", self.c_code)
+        self.assertIn("return (p && p[0]) ? p : NVMTL_AIR_NIR_BUNDLE_DYLIB;", self.c_code)
+        self.assertIn("NVMTL_AIR_NIR_DEFAULT_DYLIB, NVMTL_AIR_NIR_LEGACY_DYLIB", self.c_code)
 
     def test_default_path_never_calls_dlopen(self):
         # The enabled check must precede every side effect in nvmtl_air_nir_compile; the selection helpers
