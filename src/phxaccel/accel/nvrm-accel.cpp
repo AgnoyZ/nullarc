@@ -65,6 +65,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <sys/sysctl.h>
 #include <libkern/OSAtomic.h>
 extern int gPhxZeroCopy;
+extern int gPhxBosFlush;
 extern "C" void phxM2NoteManualOverride();
 extern int gPhxZcAsync;   // phxfb.cpp: debug.phxfb_zc_async, default 0
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
@@ -1886,6 +1887,8 @@ extern "C" void phxAccelSetIopTuning(int sse, int vsync) {
     __atomic_store_n(&gIopVsync, vsync ? 1 : 0, __ATOMIC_RELEASE);
 }
 extern "C" bool phxAccelApplyM2Sequence() {
+    __atomic_store_n(&gPhxBosFlush, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gIopFlip, 0, __ATOMIC_RELEASE);
     (void)phxAccelIopAsyncDrainAll();
     if (!NVAccel::gAccel) return false;
