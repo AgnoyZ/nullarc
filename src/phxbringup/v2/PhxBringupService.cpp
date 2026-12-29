@@ -12,6 +12,10 @@
 #include "../core/phx_atomic.h"
 #include "../core/vcn/vcn_ring.h"
 #include "../core/vcn/vcn_arena.h"
+#include "../core/vcn/phx_vcn_embedded_fw.h"
+#ifndef PHX_VCN_FW_EMBEDDED
+#include "../core/vcn/phx_vcn_fw_stub.h"
+#endif
 
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -411,6 +415,16 @@ bool PhxBringup::start(IOService *provider) {
     // The gate is latched into the Device on every VCN selector, so a later write is honoured without a reload.
     int32_t vcnVt = 0;
     if (PE_parse_boot_argn("phxvcnvt", &vcnVt, sizeof(vcnVt)) && vcnVt != 0) vcnGate_ = 1;
+    int gpuVmOff = 0;
+    int bar0 = 0;
+    const bool globalOff = PE_parse_boot_argn("-phxoff", &dummy, sizeof(dummy)) ||
+                           PE_parse_boot_argn("-phxbringupoff", &dummy, sizeof(dummy));
+    const bool vcnOff = PE_parse_boot_argn("-phxvcn_off", &dummy, sizeof(dummy));
+    gpuVmOff = PE_parse_boot_argn("-phxvcn_gpuvm_off", &dummy, sizeof(dummy));
+    bar0 = PE_parse_boot_argn("-phxvcn_bar0", &dummy, sizeof(dummy));
+    vcnAutoArgs_ = {globalOff, globalOff, vcnOff, gpuVmOff != 0, bar0 != 0};
+    vcnAutoAllowed_ = !globalOff && !vcnOff;
+    vcnAutoState_.useBar0 = bar0 != 0 || gpuVmOff != 0;
     vcn_.setGate(vcnGate_ != 0);
     // debug.phx_vcn_gpuvm is DEFAULT 0 in Stage 1/2: the dynamic BO mode (selectors 130/131, F_GPUVM_BO) fails
     // closed with Unsupported until a root writes the sysctl (Stage 3 only, with explicit owner approval).
@@ -1620,6 +1634,11 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
     publishGfxoffProps();
 
     __atomic_store_n(&bootState_, result == kIOReturnSuccess ? 2u : 3u, __ATOMIC_RELEASE);
+    if (result == kIOReturnSuccess && vcnAutoAllowed_ && PHX_VCN_FW_EMBEDDED) {
+        const phx::vcn::BootAction action =
+            phx::vcn::PhxVcnAutoBootPolicy{}.begin(true, vcnAutoArgs_, &vcnAutoState_);
+        if (action == phx::vcn::BootAction::Stage) (void)vcnAutoBringup();
+    }
     publishBootState();
     if (result == kIOReturnSuccess) {
         IOLog("PhxBringup: v2 boot bring-up complete: %u reg writes, %u VRAM writes, %u doorbells, MES fence %u\n",
@@ -2718,6 +2737,15 @@ void PhxBringup::publishVcnProps() {
 IOReturn PhxBringup::vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, const void *bytes, uint64_t out[4]) {
     out[0] = out[1] = out[2] = out[3] = 0;
     if (!os_ || !fbAper_) return kIOReturnNotReady;
+    if (vcnAutoState_.staged) {
+        if (op == 1) { out[0] = 0; return kIOReturnSuccess; }
+        if (op == 2) {
+            out[0] = 0;
+            out[2] = static_cast<uint32_t>(vcn_.firmwareMc());
+            out[3] = static_cast<uint32_t>(vcn_.firmwareMc() >> 32);
+            return kIOReturnSuccess;
+        }
+    }
     if (op == 1) {
         if (!bytes || size == 0 || size > 4096u) return kIOReturnBadArgument;
         const IOReturn r = fwStage(offset, bytes, size);
@@ -2742,6 +2770,46 @@ IOReturn PhxBringup::vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, con
         return kIOReturnSuccess;
     }
     return kIOReturnBadArgument;
+}
+
+IOReturn PhxBringup::vcnAutoBringup() {
+#if PHX_VCN_FW_EMBEDDED
+    if (!os_ || !fbAper_ || !fwBufSize_) { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); return kIOReturnNotReady; }
+    uint8_t *raw = static_cast<uint8_t *>(IOMalloc(kPhxVcnFwRawSize));
+    if (!raw) { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); return kIOReturnNoMemory; }
+    size_t written = 0;
+    const phx::vcn::FirmwareResult verified = phx::vcn::phx_vcn_fw_decompress_and_verify(
+        phx_vcn_fw_zblob, kPhxVcnFwCompressedSize, raw, kPhxVcnFwRawSize, kPhxVcnFwSha256, &written);
+    IOReturn result = kIOReturnError;
+    constexpr uint32_t kVcnFwSlot = 0x900000u;
+    if (verified == phx::vcn::FirmwareResult::Ok && written == kPhxVcnFwRawSize &&
+        kVcnFwSlot + written <= fwBufSize_) {
+        result = fwStage(kVcnFwSlot, raw, static_cast<uint32_t>(written));
+        if (result == kIOReturnSuccess) {
+            uint64_t out[4] = {};
+            result = loadIpFw(phx_vcn40::kPspFwTypeVcn, kVcnFwSlot, static_cast<uint32_t>(written), out);
+            if (result == kIOReturnSuccess && out[0] == 0) {
+                (void)vcnHw_.initCoherentIdentity();
+            } else if (result == kIOReturnSuccess) {
+                result = kIOReturnError;
+            }
+        }
+    }
+    bzero(raw, kPhxVcnFwRawSize);
+    IOFree(raw, kPhxVcnFwRawSize);
+    if (result == kIOReturnSuccess) {
+        phx::vcn::PhxVcnAutoBootPolicy{}.complete(&vcnAutoState_, true, false, false);
+        __atomic_store_n(&vcnGate_, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&vcnGpuVmGate_, 0, __ATOMIC_RELEASE);
+        vcn_.setGate(true);
+        vcn_.setGpuVmGate(false);
+        publishVcnProps();
+    } else { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); }
+    return result;
+#else
+    phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_);
+    return kIOReturnUnsupported;
+#endif
 }
 
 bool PhxBringup::VcnHw::windows(uint64_t *endOut) {
