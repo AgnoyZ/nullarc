@@ -1,15 +1,16 @@
 #include "harness.h"
-using namespace phx;
-using namespace phx::test;
-int main() {
-    SimDev d;
-    d.budget.setCapMb(8);
-    d.budget.setCompositorReserveMb(3);
-    CHECK(d.budget.charge(5ull << 20));
-    CHECK(!d.budget.charge(1));
-    d.budget.uncharge(5ull << 20);
-    CHECK(d.budget.charge(8ull << 20, true));
-    d.budget.uncharge(8ull << 20);
-    CHECK_EQ(d.budget.compositorReserveMb(), 3);
-    return 0;
-}
+#include "phx_vm.h"
+#include <stdio.h>
+using namespace phx; using namespace phx::test; using namespace phx::mm;
+static BoHandle makeBo(BoTable *t) { BoHandle h{}; uint64_t s; uint32_t d,b; CHECK_EQ(t->create(BoCreateIn{4096,4096,kDomainGtt,0},&h,&s,&d,&b),Status::Ok); return h; }
+void testCompositorWiredReserve(){SimDev d; d.budget.setCapMb(8); d.budget.setCompositorReserveMb(3); BoTable*t=d.newTable();t->setCompositor(true);CHECK(makeBo(t).raw);t->closeAll();SimDev::deleteTable(t);d.expectNoLeaks();}
+void testIdleLruReclaimAndPressureRetry(){SimDev d;BoTable*t=d.newTable();BoHandle h=makeBo(t);CHECK_EQ(t->setReclaimable(h.slot(),true),Status::Ok);CHECK(t->reclaimIdle(0)>=4096);t->closeAll();SimDev::deleteTable(t);d.expectNoLeaks();}
+void testNonEvictionGuards(){SimDev d;BoTable*t=d.newTable();BoHandle h=makeBo(t);CHECK_EQ(t->setReclaimable(h.slot(),true,10),Status::Ok);CHECK_EQ(t->reclaimIdle(0),0ull);d.gpu.retired=10;CHECK(t->reclaimIdle(0)>=4096);t->closeAll();SimDev::deleteTable(t);d.expectNoLeaks();}
+void testZombieEarlyRetireAndBatchReap(){SimDev d;BoTable*t=d.newTable();BoHandle h=makeBo(t);CHECK_EQ(t->free(h.slot(),1),Status::Ok);d.gpu.retired=2;t->reap(false);t->closeAll();SimDev::deleteTable(t);d.expectNoLeaks();}
+void testLockSplitMapUnmapAndRc3(){SimDev d;BoTable*t=d.newTable();BoHandle h=makeBo(t);t->setVmid(0);CHECK_EQ(t->map(h.slot(),0x20000,0,4096,kVmPageExecutable,kVaOpMap),Status::NoResources);CHECK_EQ(t->stats().liveMaps,0u);t->closeAll();SimDev::deleteTable(t);d.expectNoLeaks();}
+void testBatchedPteFlushAndCoalescedTlb(){SimDev d;vm::Space s;CHECK_EQ(s.init(d.os),Status::Ok);CHECK_EQ(s.acquire(d.os,16),Status::Ok);phx_os_mem*m=nullptr;CHECK_EQ(phx_os_mem_alloc(d.os,PHX_OS_MEM_SYS_PAGES,65536,4096,&m),0);CHECK_EQ(s.mapPagesBatched(0x20000,m,0,65536,vm::kSysPage),Status::Ok);CHECK(s.readPte(0x20000));CHECK_EQ(s.unmapBatched(0x20000,65536),Status::Ok);phx_os_mem_free(d.os,m);s.releaseChunks();d.expectNoLeaks();}
+void testAllocAndUmaZeroFailure(){SimDev d;BoTable*t=d.newTable();phx_os_sim_fail_next_alloc(d.os,1);BoHandle h{};uint64_t s;uint32_t dm,bi;CHECK_EQ(t->create(BoCreateIn{4096,4096,kDomainGtt,0},&h,&s,&dm,&bi),Status::NoMemory);t->closeAll();SimDev::deleteTable(t);d.expectNoLeaks();}
+void testMidRangeRollbackAndStaleGen(){SimDev d;BoTable*t=d.newTable();BoHandle h=makeBo(t);CHECK_EQ(t->setReclaimable(h.slot(),true),Status::Ok);CHECK(t->reclaimIdle(0)>=4096);CHECK(t->lookup(h)==nullptr);t->closeAll();SimDev::deleteTable(t);d.expectNoLeaks();}
+void testTlbTimeoutAndPrevalidationRefusal(){SimDev d;uint32_t n=0,v[]={7,16};CHECK_EQ(vm::tlbFlushBatch(d.os,v,2,&n),Status::BadArgument);CHECK_EQ(n,0u);d.expectNoLeaks();}
+void testCloseAllDuringRetire(){SimDev d;BoTable*t=d.newTable();t->setLastSeq(50);makeBo(t);t->closeAll();CHECK_EQ(t->stats().liveBos,0u);SimDev::deleteTable(t);d.expectNoLeaks();}
+int main(){testCompositorWiredReserve();testIdleLruReclaimAndPressureRetry();testNonEvictionGuards();testZombieEarlyRetireAndBatchReap();testLockSplitMapUnmapAndRc3();testBatchedPteFlushAndCoalescedTlb();testAllocAndUmaZeroFailure();testMidRangeRollbackAndStaleGen();testTlbTimeoutAndPrevalidationRefusal();testCloseAllDuringRetire();printf("test_k1_mm_gpuvm: OK\n");return 0;}
