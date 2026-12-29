@@ -300,6 +300,17 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         self.assertNotIn("vp09", codecs)
         encoder_codecs = [im["CMMatchingInfo"]["VTCodecType"] for im in encoder_impls]
         self.assertEqual(tuple(encoder_codecs), EXPECTED_DEFAULT_ENCODER_FOURCCS)
+        for encoder in encoder_impls:
+            self.assertEqual(encoder["CMMatchingInfo"]["VTQualityRating"], 90)
+            selection = encoder["SupportedSelectionProperties"]
+            self.assertEqual(selection["EnableLowLatencyRateControl"], [True, False])
+            if encoder["CMMatchingInfo"]["VTCodecType"] == "avc1":
+                self.assertEqual(selection["ProfileLevel"], ["H264_Baseline_AutoLevel",
+                                 "H264_Main_AutoLevel", "H264_High_AutoLevel"])
+            else:
+                self.assertEqual(encoder["CMMatchingInfo"]["VTSupportedProfileArray"], [1, 2])
+                self.assertEqual(selection["ProfileLevel"], ["HEVC_Main_AutoLevel",
+                                 "HEVC_Main10_AutoLevel"])
         # Release-gate parity: the default bundle advertises exactly 5 clear decoder codecs (no
         # vp09 diagnostic entry, no protected DRM entries) plus the 2 hardware encoder entries,
         # and the Info.plist template itself carries no literal vp09 entry (only the placeholder).
@@ -377,6 +388,8 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         self.assertIn("_PhxVcnVideoDecoder_EnsureRegistered", exported)
         self.assertIn("_PhxVcnVideoEncoder_CreateInstance", exported)
         self.assertIn("_PhxVcnPluginProcessAllowed", exported)
+        self.assertIn("_PhxVcnPluginEncoderProcessAllowed", exported)
+        self.assertIn("_PhxVcnPluginEncoderEnabled", exported)
         self.assertIn("_PhxVcnPluginPathIsRootOwnedSafe", exported)
         self.assertIn("_PhxVcnPluginEvaluateGateWithConf", exported)
 
@@ -434,6 +447,9 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         lib = ctypes.CDLL(str(self.test_dylib))
         lib.PhxVcnPluginProcessAllowed.argtypes = [ctypes.c_char_p]
         lib.PhxVcnPluginProcessAllowed.restype = ctypes.c_int
+        lib.PhxVcnPluginEncoderProcessAllowed.argtypes = [ctypes.c_char_p]
+        lib.PhxVcnPluginEncoderProcessAllowed.restype = ctypes.c_int
+        lib.PhxVcnPluginEncoderEnabled.restype = ctypes.c_int
 
         lib.PhxVcnPluginPathIsRootOwnedSafe.argtypes = [ctypes.c_char_p]
         lib.PhxVcnPluginPathIsRootOwnedSafe.restype = ctypes.c_int
@@ -466,6 +482,10 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         self.assertEqual(lib.PhxVcnPluginProcessAllowed(b"VTDecoderXPCService"), 1)
         self.assertEqual(lib.PhxVcnPluginProcessAllowed(b"Google Chrome Helper (GPU)"), 1)
         self.assertEqual(lib.PhxVcnPluginProcessAllowed(b"com.apple.WebKit.GPU"), 1)
+        for name in (b"NormalApp", b"UURemoteServer", b"VTEncoderXPCService"):
+            self.assertEqual(lib.PhxVcnPluginEncoderProcessAllowed(name), 1)
+        for name in (None, b"", b"WindowServer", b"VTDecoderXPCService"):
+            self.assertEqual(lib.PhxVcnPluginEncoderProcessAllowed(name), 0)
 
         # Root-owned safety check rejects user-owned files, symlinks, and ".." traversal.
         user_file = self.tmpdir / "user_owned.dylib"
@@ -489,6 +509,14 @@ class TestVcnVideoPluginBundle(unittest.TestCase):
         gate_keys = ("NVMTL_VCNVT", "NVMTL_VCN_VT", "NMXVT", "PHXVCNVT_REAL")
         saved = {k: os.environ.get(k) for k in gate_keys}
         try:
+            self.assertEqual(lib.PhxVcnPluginEncoderEnabled(), 1)
+            os.environ["PHXVCNVT_NO_ENCODER"] = "1"
+            self.assertEqual(lib.PhxVcnPluginEncoderEnabled(), 0)
+            out_disabled = ctypes.c_void_p(0x9abc)
+            self.assertEqual(lib.PhxVcnVideoEncoder_CreateInstance(
+                _fourcc("avc1"), None, ctypes.byref(out_disabled)), -12908)
+            self.assertIsNone(out_disabled.value)
+            os.environ.pop("PHXVCNVT_NO_ENCODER", None)
             for k in gate_keys:
                 os.environ.pop(k, None)
 

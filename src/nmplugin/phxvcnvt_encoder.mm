@@ -74,6 +74,7 @@ struct EncoderState {
     uint32_t height = 0;
     uint32_t bitDepth = 8;           // 8-bit (NV12/BGRA) or 10-bit HEVC Main10 (P010)
     bool bitDepthExplicit = false;   // set by ProfileLevel selection (Main / Main10)
+    CFStringRef selectedProfile = nullptr;
 
     // VideoToolbox properties
     uint32_t bitrateBps = 0;
@@ -81,6 +82,10 @@ struct EncoderState {
     uint32_t vbvBufferMs = 1000;
     uint32_t maxKeyInterval = 60;
     double maxKeySeconds = 0.0;
+    double dataRateLimitBytes = 0.0;
+    double dataRateLimitSecs = 0.0;
+    int32_t maxFrameDelayCount = 0;
+    double baseLayerFrameRate = 0.0;
     CMTime lastIdrPts = kCMTimeInvalid;
     bool needsRefresh = false;
     uint32_t fps = 30;
@@ -112,6 +117,10 @@ struct EncoderState {
         if (formatDesc) {
             CFRelease(formatDesc);
             formatDesc = nullptr;
+        }
+        if (selectedProfile) {
+            CFRelease(selectedProfile);
+            selectedProfile = nullptr;
         }
     }
 };
@@ -249,6 +258,8 @@ CFDictionaryRef supportedPropertiesDict() {
         CFDictionarySetValue(d, kVTCompressionPropertyKey_AverageBitRate, numRW);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_ConstantBitRate, numRW);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_DataRateLimits, enumRW);
+        CFDictionarySetValue(d, kVTCompressionPropertyKey_MaxFrameDelayCount, numRW);
+        CFDictionarySetValue(d, kVTCompressionPropertyKey_BaseLayerFrameRate, numRW);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_MaxKeyFrameInterval, numRW);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, numRW);
         CFDictionarySetValue(d, kVTCompressionPropertyKey_ExpectedFrameRate, numRW);
@@ -480,6 +491,8 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
                     return kVTParameterErr;
                 const double bps = (bytes * 8.0) / secs;
                 s->maxBitrateBps = static_cast<uint32_t>(std::min(bps, 100000000.0));
+                s->dataRateLimitBytes = bytes;
+                s->dataRateLimitSecs = secs;
                 if (s->bitrateBps == 0)
                     s->bitrateBps = s->maxBitrateBps;
                 s->vbvBufferMs =
@@ -494,6 +507,16 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
         s->maxKeyInterval = static_cast<uint32_t>(v);
         if (s->opened)
             s->session.setGopLength(s->maxKeyInterval);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
+        const double v = cfNumberToDouble(value, -2.0);
+        if (!std::isfinite(v) || std::floor(v) != v || (v != -1.0 && v != 0.0))
+            return kVTParameterErr;
+        s->maxFrameDelayCount = static_cast<int32_t>(v);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_BaseLayerFrameRate)) {
+        const double v = cfNumberToDouble(value, -1.0);
+        if (!std::isfinite(v) || v <= 0.0 || v > 240.0)
+            return kVTParameterErr;
+        s->baseLayerFrameRate = v;
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) {
         const double secs = cfNumberToDouble(value, -1.0);
         if (!std::isfinite(secs) || secs < 0)
@@ -547,7 +570,12 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
             s->bitDepth = main10 ? 10u : 8u;
             s->bitDepthExplicit = true;
         }
+        if (s->selectedProfile)
+            CFRelease(s->selectedProfile);
+        s->selectedProfile = static_cast<CFStringRef>(CFRetain(value));
     } else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
+        if (s->isHevc)
+            return kVTPropertyNotSupportedErr;
         if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
             CFStringRef es = static_cast<CFStringRef>(value);
             int nextEntropy = s->h264Entropy;
@@ -605,6 +633,24 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
         *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &zero);
         return noErr;
     }
+    if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
+        int32_t zero = 0;
+        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &zero);
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_BaseLayerFrameRate) && s->baseLayerFrameRate > 0.0) {
+        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberDoubleType, &s->baseLayerFrameRate);
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits) && s->dataRateLimitBytes > 0.0) {
+        CFNumberRef bytes = CFNumberCreate(alloc, kCFNumberDoubleType, &s->dataRateLimitBytes);
+        CFNumberRef secs = CFNumberCreate(alloc, kCFNumberDoubleType, &s->dataRateLimitSecs);
+        const void *values[2] = {bytes, secs};
+        *static_cast<CFTypeRef *>(out) = CFArrayCreate(alloc, values, 2, &kCFTypeArrayCallBacks);
+        CFRelease(bytes);
+        CFRelease(secs);
+        return noErr;
+    }
     if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
         int32_t v = static_cast<int32_t>(s->bitrateBps);
         *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &v);
@@ -646,10 +692,26 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
             CFRetain(s->speedPriority ? kCFBooleanTrue : kCFBooleanFalse);
         return noErr;
     }
-    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) && s->isHevc) {
-        *static_cast<CFTypeRef *>(out) = CFRetain(
-            s->bitDepth == 10u ? kVTProfileLevel_HEVC_Main10_AutoLevel
-                               : kVTProfileLevel_HEVC_Main_AutoLevel);
+    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+        CFStringRef profile = s->selectedProfile;
+        if (!profile && s->isHevc)
+            profile = s->bitDepth == 10u ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                                         : kVTProfileLevel_HEVC_Main_AutoLevel;
+        if (!profile && !s->isHevc) {
+            profile = s->h264ProfileIdc == 66u ? kVTProfileLevel_H264_Baseline_AutoLevel
+                     : s->h264ProfileIdc == 77u ? kVTProfileLevel_H264_Main_AutoLevel
+                                                : kVTProfileLevel_H264_High_AutoLevel;
+        }
+        *static_cast<CFTypeRef *>(out) = CFRetain(profile);
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
+        if (s->isHevc)
+            return kCMBaseObjectError_ValueNotAvailable;
+        const bool baseline = s->h264ProfileIdc == 66u;
+        const bool cavlc = s->h264Entropy == 0 || (s->h264Entropy < 0 && baseline);
+        *static_cast<CFTypeRef *>(out) = CFRetain(cavlc ? kVTH264EntropyMode_CAVLC
+                                                       : kVTH264EntropyMode_CABAC);
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
@@ -1055,15 +1117,17 @@ OSStatus registerOneEncoder(RegisterEncFn regFn, FourCharCode codec, CFStringRef
                                              &kCFTypeDictionaryKeyCallBacks,
                                              &kCFTypeDictionaryValueCallBacks);
 
-    const void *keys[5] = {
+    const void *keys[7] = {
         CFSTR("CMClassImplementationID"),
         CFSTR("CMClassImplementationName"),
         CFSTR("VTRating"),
         CFSTR("VTIsHardwareAccelerated"),
         kVTVideoEncoderList_SupportedSelectionProperties,
+        kVTVideoEncoderList_EncoderID,
+        kVTVideoEncoderList_IsHardwareAccelerated,
     };
-    const void *vals[5] = {implId, implName, r, kCFBooleanTrue, sel};
-    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 5,
+    const void *vals[7] = {implId, implName, r, kCFBooleanTrue, sel, implId, kCFBooleanTrue};
+    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 7,
                                               &kCFTypeDictionaryKeyCallBacks,
                                               &kCFTypeDictionaryValueCallBacks);
 
