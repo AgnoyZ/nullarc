@@ -43,6 +43,7 @@ for u in nvmtl_ws_hotpath nvmtl_res2_guard nvmtl_native_telemetry nvmtl_present_
     -DNVMTL_AIR_NIR_GFX_LAYOUT_EXTERNAL -DNVMTL_AIR_NIR_FC_ENCODE_EXTERNAL -c "$u.c" -o "$OUT/$u.o"
 done
 
+# shellcheck disable=SC2086
 xcrun clang -arch x86_64 -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation $STRICT_FLAGS \
   -c NVMTLDevice.m -o "$OUT/umbrella/NVMTLDevice.o"
 

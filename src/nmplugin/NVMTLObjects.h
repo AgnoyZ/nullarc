@@ -41,7 +41,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     NSUInteger _dirtyLo, _dirtyHi;
     void *_nativeBuf;   /* P0 zero-copy: opaque nvmtl_native_buf * (persistent VMID B BO), NULL on the radv/staged path */
     void *_strictMem;   /* Item 323: strict-mode host backing without Vulkan */
-    size_t _strictMemLen; nvmtl_native_resource *_strictResource; } @end
+    size_t _strictMemLen; nvmtl_native_resource *_strictResource; uint32_t _strictHeapAllocId; } @end
 #include <sched.h>
 static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
@@ -107,7 +107,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   void *_g2NativeBuf; uint64_t _g2NativeSize; uint32_t _g2NativePitch; uint32_t _g2NativeSliceStride;
   void *_g2StencilNativeBuf; uint64_t _g2StencilNativeSize;
   /* Item 325: strict-mode host-backed single-sample 2D color target (no Vulkan image). */
-  void *_strictMem; size_t _strictMemLen; uint32_t _strictPitch; nvmtl_native_resource *_strictResource;
+  void *_strictMem; size_t _strictMemLen; uint32_t _strictPitch; nvmtl_native_resource *_strictResource; uint32_t _strictHeapAllocId;
 }
 - (void)dealloc;
 - (nvk_image *)nvi;
