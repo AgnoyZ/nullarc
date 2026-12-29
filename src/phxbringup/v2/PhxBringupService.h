@@ -301,6 +301,11 @@ private:
             t.generation = generation;
             return d->sched_.resultLockFree(t);
         }
+        bool supportsEventWait() const override { return true; }
+        uint64_t progressEpoch() const override { return d->sched_.progressEpochRead(); }
+        phx::Status waitProgress(uint64_t sinceEpoch, uint64_t timeoutNs) override {
+            return d->sched_.waitForProgress(sinceEpoch, timeoutNs);
+        }
     } surfaceRetire_;
 
     // The GFXOFF controller's device view: the ONE SMU mailbox (under the Device's smuLock, a leaf, from a

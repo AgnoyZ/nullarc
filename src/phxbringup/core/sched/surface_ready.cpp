@@ -578,6 +578,7 @@ Status SurfaceReady::wait(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint
     const uint64_t cap = timeoutNs > kSrMaxWaitNs ? kSrMaxWaitNs : timeoutNs;
     const uint64_t start = phx_os_time_ns(os_);
     for (;;) {
+        const uint64_t ep = retire_ && retire_->supportsEventWait() ? retire_->progressEpoch() : 0;
         const uint64_t now = phx_os_time_ns(os_);
         advance(now);
         SurfState st = SurfState::None;
@@ -590,7 +591,14 @@ Status SurfaceReady::wait(uint32_t surfaceID, uint32_t plane, uint64_t seq, uint
         }
         const uint64_t elapsed = now - start;
         if (elapsed >= cap) return Status::Timeout;   // cap 0 is a poll: not ready means Timeout now
-        phx_os_sleep_us(os_, elapsed < 1000000ull ? 50 : 1000);
+        if (retire_ && retire_->supportsEventWait()) {
+            const uint64_t beforeNs = phx_os_time_ns(os_);
+            const Status wr = retire_->waitProgress(ep, cap - elapsed);
+            if (wr == Status::Busy && phx_os_time_ns(os_) == beforeNs)
+                phx_os_sleep_us(os_, elapsed < 1000000ull ? 50 : 1000);
+        } else {
+            phx_os_sleep_us(os_, elapsed < 1000000ull ? 50 : 1000);
+        }
     }
 }
 
