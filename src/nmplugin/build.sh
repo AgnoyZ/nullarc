@@ -46,8 +46,6 @@ done
 # shellcheck disable=SC2086
 xcrun clang -std=c11 -arch x86_64 -Wall -Wextra -Werror -O1 -I. -I.. $STRICT_FLAGS \
   -DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL -DNVMTL_NATIVE_ISA_CACHE_EXTERNAL \
-  -DNVMTL_AIR_NIR_GFX_LAYOUT_EXTERNAL -DNVMTL_AIR_NIR_FC_ENCODE_EXTERNAL -c nvmtl_native_resource_bridge.c -o "$OUT/nvmtl_native_resource_bridge.o"
-
 # shellcheck disable=SC2086
 xcrun clang -arch x86_64 -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-implementation $STRICT_FLAGS \
   -c NVMTLDevice.m -o "$OUT/umbrella/NVMTLDevice.o"
