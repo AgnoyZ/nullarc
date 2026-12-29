@@ -50,6 +50,24 @@ uint32_t Scheduler::queueHoldingLocked(uint64_t seq, uint32_t *slotOut) const {
 
 void Scheduler::captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq, int32_t pid, uint32_t stage) {
     if (!os) return;
+    FaultEvent ev{};
+    ev.reason = static_cast<uint32_t>(reason); ev.queue = qi; ev.stage = stage;
+    ev.generation = __atomic_load_n(&generation, __ATOMIC_RELAXED); ev.seq = seq;
+    ev.nowNs = phx_os_time_ns(os); ev.pid = pid;
+    if (qi < kQueues && isReady(q[qi])) {
+        ev.fence = queueFence(q[qi]);
+        uint32_t s = 0;
+        for (uint32_t i = q[qi].head; i != q[qi].tail; i++) {
+            const uint32_t x = i & (kDepth - 1);
+            if (!seq || histLoad(&q[qi].fseq[x]) == seq) { s = x; break; }
+        }
+        ev.vmid = q[qi].fvmid[s]; ev.ctx = q[qi].fctx[s];
+        if (ev.pid <= 0) ev.pid = q[qi].fpid[s];
+    }
+    faultHistory[faultHistoryHead] = ev;
+    faultHistoryHead = (faultHistoryHead + 1) % kFaultHistory;
+    if (faultHistoryCount < kFaultHistory) faultHistoryCount++; else faultHistoryDropped++;
+    if (faultHistoryTotal != 0xffffffffu) faultHistoryTotal++;
     if (__atomic_load_n(&faultPublished, __ATOMIC_ACQUIRE) != 0) {
         if (fault.laterEvents != 0xFFFFFFFFu) fault.laterEvents++;   // under gpuLock
         return;
@@ -124,6 +142,18 @@ void Scheduler::captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq
     f.valid = 1;
     fault = f;
     __atomic_store_n(&faultPublished, 1u, __ATOMIC_RELEASE);
+}
+
+uint32_t Scheduler::faultHistorySnapshot(FaultEvent *out, uint32_t cap, uint32_t *total, uint32_t *dropped) const {
+    if (!gpuLock) return 0;
+    phx_os_mutex_lock(gpuLock);
+    if (total) *total = faultHistoryTotal; if (dropped) *dropped = faultHistoryDropped;
+    const uint32_t n = out && cap < faultHistoryCount ? cap : (out ? faultHistoryCount : 0);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t oldest = (faultHistoryHead + kFaultHistory - faultHistoryCount) % kFaultHistory;
+        out[i] = faultHistory[(oldest + i) % kFaultHistory];
+    }
+    phx_os_mutex_unlock(gpuLock); return n;
 }
 
 void Scheduler::noteWaitTimeout(uint64_t seq, int32_t pid) {

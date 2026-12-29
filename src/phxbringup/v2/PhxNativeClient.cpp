@@ -79,6 +79,7 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     char procName[32] = {};
     proc_name(pid, procName, sizeof(procName));
     ctxRole_ = phx_ctx_recovery_classify_proc(procName);
+    if (owner_->sched().isPidQuarantined(pid_, ctxRole_)) return false;
     // Every BO backing this connection creates or destroys is accounted into the device telemetry for `pid`.
     memObs_.owner = owner_;
     memObs_.pid = pid;
@@ -144,6 +145,7 @@ void IOAccelPhxNativeClient::free() {
 
 bool IOAccelPhxNativeClient::ensureVmid() {
     if (vmid_) return true;
+    if (owner_->sched().isPidQuarantined(pid_ ? pid_ : proc_selfpid(), ctxRole_)) return false;
     vmid_ = owner_->vmidAlloc();
     if (vmid_) {
         table_.setVmid(vmid_);
@@ -719,8 +721,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             }
             const uint64_t elapsed = phx_os_time_ns(owner_->osCtx()) - start;
             if (timeout == 0 || elapsed >= timeout) { timedOut = timeout != 0; break; }
-            if (elapsed < 1000000ull) phx_os_delay_us(owner_->osCtx(), 50);
-            else phx_os_sleep_us(owner_->osCtx(), 1000);
+            (void)owner_->sched().waitForProgress(timeout ? timeout - elapsed : 0);
         }
         if (aborted) return kIOReturnAborted;   // dropped/lost generation: RADV/native transport -> DEVICE_LOST
         if (retired >= target) {
