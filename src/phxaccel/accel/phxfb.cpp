@@ -211,6 +211,7 @@ static bool phxHiDpiHandoff(const phx::dcnzc::VerifiedBacking *backing, const ui
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS;
 void phxfb_refresh_bringup_policy();
+extern "C" void phxAccelApplyIopBridge(uint32_t mask);
 static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_zc_policy_snapshot_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_m2_boot_mode_sysctl SYSCTL_HANDLER_ARGS;
@@ -2889,6 +2890,7 @@ private:
     static void vblFire(OSObject *p0, IOTimerEventSource *) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
         if (__atomic_load_n(&me->fStopping, __ATOMIC_ACQUIRE)) return;
+        phxfb_refresh_bringup_policy();
         const uint64_t at = mach_absolute_time(), due = me->fVblNext;
         uint64_t near; nanoseconds_to_absolutetime(50000, &near);
         if (gVblStaged && due > at + near) { me->fVblTimer->wakeAtTime(due); return; }   // an early stage
@@ -5402,21 +5404,29 @@ static bool phxfb_copy_u32(IOService *service, const char *name, uint32_t *value
 }
 
 void phxfb_refresh_bringup_policy() {
+    static volatile uint32_t refreshBusy = 0;
+    static uint64_t lastPoll = 0;
+    uint64_t now = mach_absolute_time();
+    uint64_t interval = 0;
+    nanoseconds_to_absolutetime(1000000000ull, &interval);
+    if (!__sync_bool_compare_and_swap(&refreshBusy, 0, 1)) return;
+    if (lastPoll && now - lastPoll < interval) {
+        __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    lastPoll = now;
     OSDictionary *matching = IOService::serviceMatching("PhxBringup");
-    if (!matching) return;
+    if (!matching) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
     IOService *service = IOService::copyMatchingService(matching);
     matching->release();
-    if (!service) return;
+    if (!service) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
     uint32_t boot = 0, surface = 0, ringFaults = 0, sdmaFaults = 0;
     const bool complete = phxfb_copy_u32(service, "phx-boot-state", &boot) &&
                           phxfb_copy_u32(service, "phx-surfshare-ready", &surface) &&
                           phxfb_copy_u32(service, "phx-ring-faults", &ringFaults) &&
                           phxfb_copy_u32(service, "phx-sdma-faults", &sdmaFaults);
     service->release();
-    if (!complete) return;
-    static uint32_t lastBoot = UINT32_MAX, lastSurface = UINT32_MAX, lastRing = UINT32_MAX, lastSdma = UINT32_MAX;
-    if (boot == lastBoot && surface == lastSurface && ringFaults == lastRing && sdmaFaults == lastSdma) return;
-    lastBoot = boot; lastSurface = surface; lastRing = ringFaults; lastSdma = sdmaFaults;
+    if (!complete) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
     PhxAccelZcInputs inputs{};
     inputs.surface_share_ready = surface;
     inputs.m2_active = boot == 2u;
@@ -5427,18 +5437,20 @@ void phxfb_refresh_bringup_policy() {
     inputs.async_ready = phxAccelIopAsyncReady() ? 1u : 0u;
     const uint32_t mask = phxAccelZcUpdateInputs(&inputs);
     PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
-    if (!fb) return;
+    if (!fb) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
     if ((mask & PHX_ZC_LAYER2) == 0u && __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE))
         (void)fb->zcDisableRequest();
     if ((mask & PHX_ZC_LAYER2) != 0u && !__atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE))
         fb->zcEnableZeroCopy();
-    if ((mask & PHX_ZC_LAYER3) == 0u) __atomic_store_n(&gPhxZcAsync, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPhxZcAsync, (mask & PHX_ZC_LAYER3) != 0u, __ATOMIC_RELEASE);
+    phxAccelApplyIopBridge(mask);
     if ((mask & PHX_ZC_CURSOR) == 0u && __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE))
         fb->hwCursorGateSet(false);
     else if ((mask & PHX_ZC_CURSOR) != 0u && !__atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gPhxHwCursor, 1, __ATOMIC_RELEASE);
         fb->hwCursorGateSet(true);
     }
+    __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE);
 }
 
 static int phxfb_m2_boot_mode_sysctl SYSCTL_HANDLER_ARGS

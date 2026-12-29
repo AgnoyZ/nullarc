@@ -65,7 +65,6 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <libkern/OSAtomic.h>
 extern int gPhxZeroCopy;
 extern int gPhxZcAsync;   // phxfb.cpp: debug.phxfb_zc_async, default 0
-extern void phxfb_refresh_bringup_policy();
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
 int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
@@ -1842,7 +1841,6 @@ static int nvacceliopflip_sysctl SYSCTL_HANDLER_ARGS
     // Close the gate first (no worker can pass the four-gate check any more), then wait for any
     // flip that already passed it. A worker that had not programmed yet re-reads the gate and drops.
     __atomic_store_n(&gIopFlip, next, __ATOMIC_RELEASE);
-    phxfb_refresh_bringup_policy();
     if (!next) (void)phxAccelIopAsyncDrainAll();
     return 0;
 }
@@ -1875,6 +1873,16 @@ static SInt64 gCntIopFlipHit, gCntIopFlipMiss;
 NVACCEL_CNT(nvaccel_iop_flip_hit,     gCntIopFlipHit,     "swaps resolved from the cache (no accelerator lock)");
 NVACCEL_CNT(nvaccel_iop_flip_miss,    gCntIopFlipMiss,    "swaps that resolved under the accelerator lock");
 static int    gIopAsync = 1;
+extern "C" void phxAccelApplyIopBridge(uint32_t mask)
+{
+    const int flip = (mask & PHX_ZC_LAYER2) ? 1 : 0;
+    const int previousFlip = __atomic_exchange_n(&gIopFlip, flip, __ATOMIC_ACQ_REL);
+    if (previousFlip && !flip) (void)phxAccelIopAsyncDrainAll();
+
+    const int async = ((mask & PHX_ZC_LAYER3) && phxAccelIopAsyncReady()) ? 1 : 0;
+    const int previousAsync = __atomic_exchange_n(&gIopAsync, async, __ATOMIC_ACQ_REL);
+    if (previousAsync && !async) (void)phxAccelIopAsyncDrainAll();
+}
 
 /*
  * Frame completion off WindowServer's thread. NVIDIA's display path never makes the compositor wait for the GPU: a flip
@@ -1959,7 +1967,6 @@ static int nvacceliopasync_sysctl SYSCTL_HANDLER_ARGS
     if (policyError) return policyError;
     const int next = v ? 1 : 0;
     __atomic_store_n(&gIopAsync, next, __ATOMIC_RELEASE);
-    phxfb_refresh_bringup_policy();
     if (!next) (void)phxAccelIopAsyncDrainAll();
     return 0;
 }

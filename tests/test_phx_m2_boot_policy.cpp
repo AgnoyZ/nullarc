@@ -19,6 +19,10 @@ int main() {
     PhxAccelZcInputs inputs{1, 1, 0, 0, 1, 1, 1};
     phxAccelZcPolicyInit("");
     assert(phxAccelZcUpdateInputs(&inputs) == (PHX_ZC_LAYER2 | PHX_ZC_LAYER3 | PHX_ZC_CURSOR));
+    assert(phxAccelZcManualSet(PHX_ZC_LAYER2, 0) == 0);
+    assert((phxAccelZcUpdateInputs(&inputs) & (PHX_ZC_LAYER2 | PHX_ZC_LAYER3)) == 0);
+    assert(phxAccelZcManualSet(PHX_ZC_LAYER2, 1) == 0);
+    assert((phxAccelZcUpdateInputs(&inputs) & PHX_ZC_LAYER2) != 0);
     inputs.sdma_fault_count = 2;
     assert(phxAccelZcUpdateInputs(&inputs) == (PHX_ZC_LAYER2 | PHX_ZC_CURSOR));
     inputs.sdma_fault_count = 0;

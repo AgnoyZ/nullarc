@@ -25,6 +25,7 @@ public:
     bool ready(const SelfStartInputs &inputs) const;
     bool begin(const SelfStartInputs &inputs);
     void complete(bool succeeded);
+    void recordExternalComplete(bool succeeded);
     SelfStartState state() const { return state_; }
     SelectorReplay selectorReplay() const;
     bool surfaceShareMayEnable(bool explicitRuntimeDisable) const;
@@ -32,6 +33,7 @@ public:
 private:
     bool suppressed_ = false;
     bool zeroCopyOff_ = false;
+    bool bringupDisabled_ = false;
     SelfStartState state_ = SelfStartState::Idle;
 };
 

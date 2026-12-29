@@ -1629,13 +1629,6 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
     if (!geomOk) return kIOReturnUnsupported;
     if (flags & ~static_cast<uint32_t>(PHXN_BOOT_F_KNOWN)) return kIOReturnBadArgument;
     if (!powerAwake()) return kIOReturnNotReady;
-    phx::boot::SelfStartInputs startInputs{};
-    startInputs.barsMapped = mmio_ != nullptr && fbAper_ != nullptr;
-    startInputs.geometryValid = geomOk;
-    startInputs.powerAwake = powerAwake();
-    startInputs.firmwareReady = fwStage_.phase() == phx::ip::FwStagePhase::Done;
-    if (!startInputs.firmwareReady) return kIOReturnNotReady;
-    if (!selfStartPolicy_.begin(startInputs)) return kIOReturnBusy;
     // One-shot, and the latch is taken here rather than in core so two clients cannot race into the sequence.
     if (!OSCompareAndSwap(0, 1, &bootState_)) {
         return __atomic_load_n(&bootState_, __ATOMIC_ACQUIRE) == 1 ? kIOReturnBusy : kIOReturnExclusiveAccess;
@@ -1686,7 +1679,7 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]) {
     if (adopted[0] || adopted[1]) publishStartup();
     publishGfxoffProps();
 
-    selfStartPolicy_.complete(result == kIOReturnSuccess);
+    selfStartPolicy_.recordExternalComplete(result == kIOReturnSuccess);
     __atomic_store_n(&bootState_, result == kIOReturnSuccess ? 2u : 3u, __ATOMIC_RELEASE);
     int rescueArg = 0;
     const bool rescueZcOff = PE_parse_boot_argn("-phxzc_off", &rescueArg, sizeof(rescueArg));
