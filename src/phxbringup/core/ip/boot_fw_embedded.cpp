@@ -70,14 +70,14 @@ BootFwResult phx_boot_fw_unpack(const BootFwView &view, BootFwStageFn stage, voi
     if (!view.slices || !view.blob || view.count != 18 || !stage) return BootFwResult::Invalid;
     size_t maxRaw = 0; for (uint32_t i = 0; i < view.count; ++i) { if (view.slices[i].rawSize > kMaxSliceBytes) return BootFwResult::Bounds; if (view.slices[i].rawSize > maxRaw) maxRaw = view.slices[i].rawSize; }
     if (peakScratch) *peakScratch = maxRaw;
-#ifdef KERNEL
+#if defined(KERNEL) || defined(MACOS_KEXT)
     uint8_t *scratch = static_cast<uint8_t *>(IOMalloc(maxRaw));
 #else
     uint8_t *scratch = static_cast<uint8_t *>(malloc(maxRaw));
 #endif
     if (!scratch) return BootFwResult::Allocation; BootFwResult result = BootFwResult::Ok;
     for (uint32_t i = 0; i < view.count; ++i) { result = unpackOne(view, view.slices[i], scratch, stage, context, peakScratch); if (result != BootFwResult::Ok) break; }
-#ifdef KERNEL
+#if defined(KERNEL) || defined(MACOS_KEXT)
     IOFree(scratch, maxRaw);
 #else
     free(scratch);

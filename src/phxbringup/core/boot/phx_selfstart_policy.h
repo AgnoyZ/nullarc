@@ -25,6 +25,10 @@ public:
     bool suppressed() const { return suppressed_; }
     bool ready(const SelfStartInputs &inputs) const;
     bool begin(const SelfStartInputs &inputs);
+    bool beginAutonomous(const SelfStartInputs &inputs);
+    bool beginAutonomous(const SelfStartInputs &inputs, uint32_t bootState, bool failedLatch);
+    void completeAutonomous(bool succeeded);
+    bool autonomousExternalBusy() const { return state_ == SelfStartState::Running; }
     bool autonomousEnabled(const SelfStartInputs &inputs, uint32_t bootState, bool failedLatch) const;
     void complete(bool succeeded);
     void recordExternalComplete(bool succeeded);
