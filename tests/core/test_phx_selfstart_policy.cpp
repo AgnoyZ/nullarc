@@ -23,6 +23,17 @@ int main() {
     assert(zcOff.begin(ready));
     zcOff.complete(true);
     assert(!zcOff.surfaceShareMayEnable(false));
+    SelfStartPolicy external = SelfStartPolicy::fromBootArgs("-phxselfstart_off");
+    external.recordExternalComplete(true);
+    assert(external.selectorReplay() == SelectorReplay::Success);
+    assert(external.surfaceShareMayEnable(false));
+    assert(!external.surfaceShareMayEnable(true));
+    SelfStartPolicy externalZcOff = SelfStartPolicy::fromBootArgs("-phxselfstart_off -phxzc_off");
+    externalZcOff.recordExternalComplete(true);
+    assert(!externalZcOff.surfaceShareMayEnable(false));
+    SelfStartPolicy externalBringupOff = SelfStartPolicy::fromBootArgs("-phxbringupoff");
+    externalBringupOff.recordExternalComplete(true);
+    assert(!externalBringupOff.surfaceShareMayEnable(false));
     SelfStartPolicy failed = SelfStartPolicy::fromBootArgs("");
     ready.firmwareReady = false;
     assert(!failed.begin(ready));

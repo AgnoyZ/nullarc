@@ -10,6 +10,7 @@
 namespace {
 struct State {
     uint32_t rescue = 0;
+    uint32_t manualOff = 0;
     uint32_t faults = 0;
     uint32_t effective = 0;
     uint32_t transitions[3] = {0, 0, 0};
@@ -45,12 +46,12 @@ void setEffective(uint32_t mask) {
 
 void update() {
     uint32_t mask = 0;
-    if (!(gState.rescue & PHX_ZC_LAYER2) && !(gState.faults & (PHX_ZC_FAULT_ZEROCOPY | PHX_ZC_FAULT_RING)) &&
+    if (!(gState.rescue & PHX_ZC_LAYER2) && !(gState.manualOff & PHX_ZC_LAYER2) && !(gState.faults & (PHX_ZC_FAULT_ZEROCOPY | PHX_ZC_FAULT_RING)) &&
         (gState.ready & 1u)) mask |= PHX_ZC_LAYER2;
-    if ((mask & PHX_ZC_LAYER2) && !(gState.rescue & PHX_ZC_LAYER3) &&
+    if ((mask & PHX_ZC_LAYER2) && !(gState.rescue & PHX_ZC_LAYER3) && !(gState.manualOff & PHX_ZC_LAYER3) &&
         !(gState.faults & (PHX_ZC_FAULT_ASYNC | PHX_ZC_FAULT_SDMA | PHX_ZC_FAULT_RING)) &&
         (gState.ready & 2u)) mask |= PHX_ZC_LAYER3;
-    if (!(gState.rescue & PHX_ZC_CURSOR) && !(gState.faults & PHX_ZC_FAULT_CURSOR) &&
+    if (!(gState.rescue & PHX_ZC_CURSOR) && !(gState.manualOff & PHX_ZC_CURSOR) && !(gState.faults & PHX_ZC_FAULT_CURSOR) &&
         (gState.ready & 4u)) mask |= PHX_ZC_CURSOR;
     setEffective(mask);
 }
@@ -97,6 +98,8 @@ extern "C" int phxAccelZcManualSet(uint32_t layer, int value) {
     if (value && layer == PHX_ZC_LAYER2) gState.faults &= ~(static_cast<uint32_t>(PHX_ZC_FAULT_ZEROCOPY) | static_cast<uint32_t>(PHX_ZC_FAULT_RING));
     if (value && layer == PHX_ZC_LAYER3) gState.faults &= ~(static_cast<uint32_t>(PHX_ZC_FAULT_ASYNC) | static_cast<uint32_t>(PHX_ZC_FAULT_SDMA));
     if (value && layer == PHX_ZC_CURSOR) gState.faults &= ~static_cast<uint32_t>(PHX_ZC_FAULT_CURSOR);
+    if (value) gState.manualOff &= ~layer;
+    else gState.manualOff |= layer;
     uint32_t next = value ? (gState.effective | layer) : (gState.effective & ~layer);
     if (layer == PHX_ZC_LAYER2 && !value) next &= ~static_cast<uint32_t>(PHX_ZC_LAYER3);
     setEffective(next);

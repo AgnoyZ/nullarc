@@ -23,6 +23,7 @@ SelfStartPolicy SelfStartPolicy::fromBootArgs(const char *args) {
     SelfStartPolicy result;
     result.suppressed_ = hasArg(args, "-phxoff") || hasArg(args, "-phxbringupoff") ||
                          hasArg(args, "-phxselfstart_off");
+    result.bringupDisabled_ = hasArg(args, "-phxoff") || hasArg(args, "-phxbringupoff");
     result.zeroCopyOff_ = hasArg(args, "-phxzc_off");
     if (result.suppressed_) result.state_ = SelfStartState::Suppressed;
     return result;
@@ -42,6 +43,10 @@ void SelfStartPolicy::complete(bool succeeded) {
     if (state_ == SelfStartState::Running) state_ = succeeded ? SelfStartState::Succeeded : SelfStartState::LatchedFailed;
 }
 
+void SelfStartPolicy::recordExternalComplete(bool succeeded) {
+    if (state_ != SelfStartState::Running) state_ = succeeded ? SelfStartState::Succeeded : SelfStartState::LatchedFailed;
+}
+
 SelectorReplay SelfStartPolicy::selectorReplay() const {
     switch (state_) {
     case SelfStartState::Running: return SelectorReplay::Busy;
@@ -55,7 +60,7 @@ SelectorReplay SelfStartPolicy::selectorReplay() const {
 }
 
 bool SelfStartPolicy::surfaceShareMayEnable(bool explicitRuntimeDisable) const {
-    return state_ == SelfStartState::Succeeded && !zeroCopyOff_ && !explicitRuntimeDisable;
+    return state_ == SelfStartState::Succeeded && !bringupDisabled_ && !zeroCopyOff_ && !explicitRuntimeDisable;
 }
 
 } // namespace phx::boot
