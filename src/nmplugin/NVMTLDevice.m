@@ -171,7 +171,9 @@ static void nvmtl_alloc_failed(const char *what) {
 }
 @end
 #import "NVMTLObjects.h"
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
 #include "nvmtl_native_resource_bridge.c"
+#endif
 /* Item 318: defined in NVMTLLibraryLoad.m (same umbrella translation unit);
  * declared here so the pipeline-state entries below can fail closed on the
  * strict opt-in before GL rewrite, linker or Vulkan bootstrap. */
