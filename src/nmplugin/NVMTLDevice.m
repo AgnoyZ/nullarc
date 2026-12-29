@@ -910,10 +910,14 @@ static __thread int gNoNativeBuf;   /* P0 zero-copy: set for Private/heap/bytesN
         b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
         int rs = 0; uint32_t flags = (b->_storage == MTLStorageModePrivate) ? NVMTL_NATIVE_BO_VRAM : NVMTL_NATIVE_BO_CPU_MAPPED;
         b->_strictResource = nvmtl_native_resource_buffer_create(_strictNativeCtx, len, flags, &rs);
-        if (!b->_strictResource) { nvmtl_alloc_failed("newBufferWithLength(strict)"); return nil; }
-        nvmtl_native_resource_info ri; nvmtl_native_resource_get(b->_strictResource, &ri);
-        b->_strictMem = ri.cpu_ptr;
-        b->_strictMemLen = (size_t)ri.size;
+        if (b->_strictResource) {
+            nvmtl_native_resource_info ri; nvmtl_native_resource_get(b->_strictResource, &ri);
+            b->_strictMem = ri.cpu_ptr; b->_strictMemLen = (size_t)ri.size; b->_strictMemOwned = NO;
+        } else {
+            void *mem = NULL;
+            if (posix_memalign(&mem, 256u, len) != 0 || !mem) { nvmtl_alloc_failed("newBufferWithLength(strict)"); return nil; }
+            memset(mem, 0, len); b->_strictMem = mem; b->_strictMemLen = len; b->_strictMemOwned = YES;
+        }
         b->_b.size = (size_t)len;
         nvmtl_alloc_ok();
         nvlog("newBufferWithLength:%lu strict host buffer -> %p (no Vulkan)", (unsigned long)len, (__bridge void *)b);
@@ -1241,8 +1245,18 @@ static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDe
     NVMTLTexture *t = [NVMTLTexture new];
     nvmtl_native_texture_desc td = { (uint32_t)d.width, (uint32_t)d.height, 4u, pitch, len, NVMTL_NATIVE_BO_CPU_MAPPED }; int rs = 0;
     t->_strictResource = nvmtl_native_resource_texture_create(device->_strictNativeCtx, &td, &rs);
-    if (!t->_strictResource) { nvlog("newTextureWithDescriptor(strict): native backing allocation failed"); return nil; }
-    nvmtl_native_resource_info ri; nvmtl_native_resource_get(t->_strictResource, &ri); t->_strictMem = ri.cpu_ptr; t->_strictMemLen = (size_t)ri.size;
+    if (t->_strictResource) {
+        nvmtl_native_resource_info ri; nvmtl_native_resource_get(t->_strictResource, &ri);
+        t->_strictMem = ri.cpu_ptr; t->_strictMemLen = (size_t)ri.size; t->_strictMemOwned = NO;
+    } else {
+        void *mem = NULL;
+        if (len == 0u || posix_memalign(&mem, 256u, len) != 0 || !mem) {
+            nvlog("newTextureWithDescriptor(strict): native and host backing allocation failed"); return nil;
+        }
+        memset(mem, 0, len);
+        t->_strictMem = mem; t->_strictMemLen = len; t->_strictMemOwned = YES;
+        nvlog("newTextureWithDescriptor(strict): native context unavailable, using host backing");
+    }
     t->_strictPitch = pitch;
     t->_i.w = (uint32_t)d.width;
     t->_i.h = (uint32_t)d.height;

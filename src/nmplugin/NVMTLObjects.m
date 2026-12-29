@@ -1130,17 +1130,15 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (void)dealloc {
-    const BOOL hadStrictResource = (_strictResource != NULL);
     void *const hostBytes = _hostBytes;
     const size_t hostBytesLen = _hostBytesLen;
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
     if (_strictHeapAllocId && _subHeap && _subHeap->_strictHeap) { nvmtl_native_heap_free(_subHeap->_strictHeap, _strictHeapAllocId, 0); _strictHeapAllocId = 0; }
-    if (hadStrictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
-    /* Keep the standalone host-backing ownership contract explicit for capture-only objects.
-     * Native resources own their mapped pointer and release it through nvmtl_native_resource_release. */
-    if (_strictMem) { if (!hadStrictResource) free(_strictMem); _strictMem = NULL; _strictMemLen = 0u; }
+    if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
+    if (_strictMemOwned && _strictMem) free(_strictMem);
+    if (_strictMem) { _strictMem = NULL; _strictMemLen = 0u; _strictMemOwned = NO; }
     if (_nativeBuf) { nvmtl_vk_native_buf_owner_released(_nativeBuf); _nativeBuf = NULL; }
     nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
@@ -1498,9 +1496,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
-    const BOOL hadStrictResource = (_strictResource != NULL);
     if (_strictHeapAllocId && _subHeap && _subHeap->_strictHeap) { nvmtl_native_heap_free(_subHeap->_strictHeap, _strictHeapAllocId, 0); _strictHeapAllocId = 0; }
-    if (hadStrictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
+    if (_strictResource) { nvmtl_native_resource_release(_strictResource); _strictResource = NULL; }
     if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
     nvmtl_tex_objs_gone++;
     if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
@@ -1516,8 +1513,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && (_hostOn || _hostCopy)) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = _hostCopy = NO; }
     if (_g2NativeBuf) { nvmtl_vk_native_buf_owner_released(_g2NativeBuf); _g2NativeBuf = NULL; _g2NativeSize = 0; _g2NativePitch = 0; _g2NativeSliceStride = 0; }
     if (_g2StencilNativeBuf) { nvmtl_vk_native_buf_owner_released(_g2StencilNativeBuf); _g2StencilNativeBuf = NULL; _g2StencilNativeSize = 0; }
-    if (!hadStrictResource) { if (_strictMem) { free(_strictMem); } }
-    _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u;
+    if (_strictMemOwned && _strictMem) free(_strictMem);
+    if (_strictMem) { _strictMem = NULL; _strictMemLen = 0u; _strictPitch = 0u; _strictMemOwned = NO; }
     if (_retiredBackings) {   // in-place upgrades: the replaced images/buffers/views die with their owning texture
         for (NVMTLRetiredBacking *old in _retiredBackings) {
             if (old->_img.img) nvmtl_vk_image_destroy(&old->_img);

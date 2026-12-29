@@ -267,7 +267,7 @@ def audit_sources(failures: list[str]) -> None:
     tx_guard = device_m.find("if (nvmtl_air_native_only())", tx_fn)
     tx_vk = device_m.find("nvmtl_vk_init()", tx_fn)
     if not (tx_fn >= 0 and tx_guard > tx_fn and tx_vk > tx_guard and
-            "nvmtl_strict_new_texture(d)" in device_m[tx_guard:tx_vk]):
+            "nvmtl_strict_new_texture(self, d)" in device_m[tx_guard:tx_vk]):
         failures.append("strict newTextureWithDescriptor must create a host target before nvmtl_vk_init")
     if "_strictMem" not in device_m or "posix_memalign(&mem, 256u, len)" not in device_m:
         failures.append("strict texture host backing allocation missing in NVMTLDevice.m")
@@ -351,7 +351,7 @@ def audit_sources(failures: list[str]) -> None:
                 "operation after endEncoding is refused"):
         if tok not in main_m:
             failures.append(f"strict ObjC render wiring missing token: {tok!r}")
-    if "if (_strictMem) { free(_strictMem);" not in main_m:
+    if "if (_strictMemOwned && _strictMem) free(_strictMem);" not in main_m:
         failures.append("strict texture dealloc must free host backing")
     if "memcpy((uint8_t *)_strictMem + (region.origin.y + yy) * _strictPitch" not in main_m:
         failures.append("texture strict accessors must copy host backing through the canonical pitch")
@@ -592,6 +592,7 @@ def main() -> int:
 
         binary = tmp / "test_item326_objc_strict_render"
         long_cmd = [cc, "-arch", "x86_64", str(test_obj), str(dev_obj), str(loader_obj)]
+        long_cmd += [str(SRC / "nvmtl_native_objc_bridge.c"), str(SRC / "nvmtl_native_resource_bridge.c"), str(SRC / "nvmtl_native_submit_bridge.c")]
         long_cmd += [str(o) for o in objs]
         long_cmd += ["-framework", "CoreFoundation", "-framework", "Foundation",
                      "-framework", "IOKit", "-framework", "IOSurface", "-framework", "Metal",

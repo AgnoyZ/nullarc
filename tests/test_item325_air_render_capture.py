@@ -201,7 +201,7 @@ def audit_sources(failures: list[str]) -> None:
         failures.append("production ObjC must use nvmtl_air_render_* (not direct strict loader/compile symbols)")
     if "if (_strictCapture) { free(_strictMem)" in main_m:
         failures.append("unexpected")
-    if "if (_strictMem) { free(_strictMem);" not in main_m:
+    if "if (_strictMemOwned && _strictMem) free(_strictMem);" not in main_m:
         failures.append("strict texture dealloc missing host free")
     for tok in ("nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances",
                 "nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, l)"):
