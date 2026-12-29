@@ -1,4 +1,5 @@
 #include "nvmtl_native_resource_bridge.h"
+#define NVMTL_NATIVE_OK NVMTL_DEVICE_STATUS_OK
 #include <stdlib.h>
 #include <string.h>
 struct nvmtl_native_resource {
