@@ -238,6 +238,13 @@ struct Fault {
     uint64_t vmFaultAddr;  // GCVM_L2_PROTECTION_FAULT_ADDR   (SEG0(0x15C9) lo : SEG0(0x15CA) hi)
 };
 
+struct FaultEvent {
+    uint32_t reason = 0, queue = 0xffffffffu, stage = 0, generation = 0;
+    uint32_t vmid = 0, ctx = 0;
+    int32_t pid = 0;
+    uint64_t seq = 0, fence = 0, nowNs = 0;
+};
+
 // The fault-snapshot register dword indexes (BAR5). Every one is verified in-tree: phxctl.c gc_regs, ip/gfxoff.h
 // (GRBM_STATUS / GRBM_STATUS2), phxctl/mesboot.c (CP_STAT via phxctl.c; GCVM fault status/addr at SEG0(0x15c8/9/a)).
 static constexpr uint32_t kFaultRegGrbmStatus      = 0x1260u + 0x0DA4u;
@@ -275,6 +282,7 @@ struct Scheduler {
                                         // submit is between the allocation and the tail++ that publishes it
     mutable volatile uint64_t lastRetired;   // retired() is monotonic: "<= r finished" is permanent, so the
                                         // reader never answers lower than an answer it already gave
+    volatile uint64_t progressEpoch = 0;
     int      tsEnable = 1;              // = debug.phx_gpu_ts
     int      hangMs   = 3000;           // = debug.phx_hang_ms; <= 0 disables the watchdog
     volatile int32_t softResets;        // = debug.phx_soft_resets
@@ -290,6 +298,12 @@ struct Scheduler {
     // The lock-free publication of `fault`. `fault` itself is written plainly under gpuLock and is only copied under
     // gpuLock; the separate release-published flag is the only field a lock-free reader touches.
     mutable volatile uint32_t faultPublished;
+    static constexpr uint32_t kFaultHistory = 16;
+    FaultEvent faultHistory[kFaultHistory]{};
+    uint32_t faultHistoryHead = 0;
+    uint32_t faultHistoryCount = 0;
+    uint32_t faultHistoryTotal = 0;
+    uint32_t faultHistoryDropped = 0;
     // ---- Item 265: soft reset liveness, bounded retries and the device-lost latch -----------------------------------
     volatile uint32_t deviceLost;        // latched 1: unrecoverable; no more resets, no submits, unfinished = Faulted
     volatile uint32_t deviceLostReason;  // DeviceLostReason
@@ -306,6 +320,10 @@ struct Scheduler {
     uint32_t resetRetryMax = 2;          // resets allowed inside the window before deviceLost latches
     uint64_t resetWindowStartNs = 0;     // under gpuLock
     uint32_t resetsInWindow = 0;         // under gpuLock
+    struct PidQuarantine { int32_t pid = 0; uint32_t faults = 0; uint32_t reason = 0; uint64_t lastNs = 0; };
+    static constexpr uint32_t kPidQuarantine = 32;
+    PidQuarantine pidQuarantine[kPidQuarantine]{};
+    uint32_t pidQuarantineClock = 0;
     volatile uint32_t deviceLostLogged;  // shell/test helper: latch already reported
     // Matched client budget timeouts (not first faults while the watchdog is armed).
     volatile int32_t clientWaitTimeouts;
@@ -349,6 +367,9 @@ struct Scheduler {
     Status resultLockFree(const Ticket &t) const;
     // Polls result() until it is not Busy or `timeoutNs` passes (0: forever). Never under a mutex: it sleeps.
     Status wait(const Ticket &t, uint64_t timeoutNs);
+    static constexpr uint64_t kWaitSliceNs = 1000000ull;
+    uint64_t progressEpochRead() const { return __atomic_load_n(&progressEpoch, __ATOMIC_ACQUIRE); }
+    Status waitForProgress(uint64_t sinceEpoch, uint64_t timeoutNs);
 
     // ---- retirement -----------------------------------------------------------------------------------------------
     // Everything up to the returned sequence has finished: the oldest submission still running on any queue,
@@ -386,6 +407,9 @@ struct Scheduler {
     // on the cold path; never call with gpuLock held. Used by the client wait path for tickets older than its
     // per-connection ticket ring (which no longer knows their generation).
     bool lostSeq(uint64_t seq);
+    bool isPidQuarantined(int32_t pid, phx_ctx_role_t role) const;
+    void recordPidQuarantine(int32_t pid, phx_ctx_role_t role, uint32_t reason, uint64_t nowNs);
+    uint32_t faultHistorySnapshot(FaultEvent *out, uint32_t cap, uint32_t *total, uint32_t *dropped) const;
 
     // ---- reset -----------------------------------------------------------------------------------------------------
     // Drops the work that will never finish and restarts the rings, then PROVES the restarted ring retired a
@@ -438,6 +462,9 @@ private:
     void latchDeviceLostLocked(DeviceLostReason why);
     // Per-context recovery helpers (gpuLock held).
     bool isCtxRegisteredLocked(uint32_t ctx) const;
+    bool isPidQuarantinedLocked(int32_t pid) const;
+    bool isCtxCompositorLocked(uint32_t ctx) const;
+    void recordPidQuarantineLocked(int32_t pid, phx_ctx_role_t role, uint32_t reason, uint64_t nowNs);
     void classifyQueueLocked(const Queue &c, uint64_t done, bool creditInnocentDrop);
     // Writes the one retained snapshot if none is valid yet; otherwise only bumps laterEvents. gpuLock held.
     void captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq, int32_t pid, uint32_t stage);

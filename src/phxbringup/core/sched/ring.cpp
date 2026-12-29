@@ -24,6 +24,7 @@ Status Scheduler::init(phx_os_ctx *ctx, const Aperture *ap, uint64_t mc, phx_os_
     __atomic_store_n(&gSeq, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&gNext, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&lastRetired, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&progressEpoch, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&softResets, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&lostSubmits, 0, __ATOMIC_RELAXED);
     // The retained snapshot and its separate publication word: both are member state that a re-init (tests, a
@@ -185,6 +186,7 @@ void Scheduler::retireLocked(Queue &c) {
     const uint64_t done = queueFence(c);
     if (c.head == c.tail || histLoad(&c.fseq[c.head & (kDepth - 1)]) > done) return;
     const uint64_t nowNs = phx_os_time_ns(os);
+    bool advanced = false;
     while (c.head != c.tail && histLoad(&c.fseq[c.head & (kDepth - 1)]) <= done) {
         const uint32_t idx = c.head & (kDepth - 1);
         uint64_t gpuNs = 0;
@@ -203,7 +205,9 @@ void Scheduler::retireLocked(Queue &c) {
         // head moves: the slot it leaves may be reused by a submit. RELEASE so the reuse (a later store under
         // gpuLock) cannot be seen by a lock-free reader before the head that frees it.
         __atomic_store_n(&c.head, c.head + 1, __ATOMIC_RELEASE);
+        advanced = true;
     }
+    if (advanced) { __atomic_add_fetch(&progressEpoch, 1ull, __ATOMIC_ACQ_REL); phx_os_mutex_wake(gpuLock, this); }
 }
 
 } // namespace phx::sched

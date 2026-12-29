@@ -78,12 +78,21 @@ void Scheduler::tick(uint64_t nowNs) {
                 // FIRST evidence, before killWaves runs: the history, the fence and the VMID binding are intact.
                 captureFaultLocked(FaultReason::HangStage1, k, act[k].seq, 0, 1);
                 classifyQueueLocked(c, done, false);
-                const uint32_t guiltyCtx = recoveryClass.found_guilty ? recoveryClass.guilty_ctx_id : c.fctx[oldest];
+                uint32_t guiltyCtx = recoveryClass.found_guilty ? recoveryClass.guilty_ctx_id : c.fctx[oldest];
+                if (guiltyCtx == 0u || isCtxCompositorLocked(guiltyCtx)) {
+                    guiltyCtx = 0u;
+                    for (uint32_t i = c.head; i != c.tail; i++) {
+                        const uint32_t s = i & (kDepth - 1);
+                        const uint32_t candidate = c.fctx[s];
+                        if (candidate != 0u && !isCtxCompositorLocked(candidate)) { guiltyCtx = candidate; break; }
+                    }
+                }
                 c.killedCtx = guiltyCtx;
                 if (guiltyCtx != 0u && isCtxRegisteredLocked(guiltyCtx)) {
                     phx_recovery_decision_t dec{};
                     (void)phx_ctx_recovery_on_event(&recovery, guiltyCtx, act[k].vmid,
                                                     PHX_HANG_EVENT_TIMEOUT, nowNs, &dec);
+                    if (dec.context_banned) recordPidQuarantineLocked(dec.guilty_pid, PHX_CTX_ROLE_APP, static_cast<uint32_t>(FaultReason::HangStage1), nowNs);
                     __atomic_store_n(&recoveryFailClosed, recovery.fail_closed ? 1u : 0u, __ATOMIC_RELEASE);
                 }
                 c.killedSeq = histLoad(&c.fseq[oldest]);
