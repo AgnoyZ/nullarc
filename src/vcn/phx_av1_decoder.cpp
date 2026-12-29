@@ -351,12 +351,20 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
     rc = ensureSession(sessW, sessH, seq.bitDepth);
     if (rc != 0)
         return rc;
+    const bool hadTarget = (slots_[targetSlot].buffer.handle != 0);
+    const bool hadDpb = (slots_[targetSlot].dpbBuffer.handle != 0);
+    auto rollbackPreSubmit = [&]() {
+        if (!hadTarget)
+            recycleTargetBuffer(targetSlot);
+        if (!hadDpb)
+            recycleDpbBuffer(targetSlot);
+    };
     rc = acquireTargetBuffer(targetSlot, codedWidth_, codedHeight_);
     if (rc != 0)
         return rc;
     rc = ensureDpbBuffer(targetSlot, codedWidth_, codedHeight_);
     if (rc != 0) {
-        recycleTargetBuffer(targetSlot);
+        rollbackPreSubmit();
         return rc;
     }
 
@@ -381,25 +389,27 @@ int Av1Decoder::decodeFrame(const Av1SequenceHeader &seq, const Av1FrameHeader &
         if (slot < kNumRefSlots) {
             const uint8_t dpb = oldMap[slot];
             if (dpb != 0x7fu && !addRef(dpb)) {
-                recycleTargetBuffer(targetSlot);
+                rollbackPreSubmit();
                 return -EINVAL;
             }
         }
     }
     for (uint32_t i = 0; i < kNumRefSlots; i++) {
         if (oldMap[i] != 0x7fu && !addRef(oldMap[i])) {
-            recycleTargetBuffer(targetSlot);
+            rollbackPreSubmit();
             return -EINVAL;
         }
     }
     if (!addRef(targetSlot)) {
-        recycleTargetBuffer(targetSlot);
+        rollbackPreSubmit();
         return -EINVAL;
     }
 
     rc = ensureBitstreamBuffer(size);
-    if (rc != 0)
+    if (rc != 0) {
+        rollbackPreSubmit();
         return rc;
+    }
     memcpy(bitstreamBuf_.cpu, data, size);
     transport_.flushCpuWrites(bitstreamBuf_, 0, size);
 

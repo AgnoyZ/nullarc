@@ -51,6 +51,9 @@ public:
 
     bool failNextSubmit = false;
     bool injectZeroFeedback = false;
+    int pollReturn = 1;
+    int waitBoundedReturn = 1;
+    uint32_t waitBoundedCalls = 0;
     uint8_t allocFill = 0u;
     uint32_t syntheticPadBytes = 8u;
     std::vector<SubmittedIb> submissions;
@@ -237,11 +240,23 @@ public:
 
     int isComplete(uint32_t seq) override {
         (void)seq;
-        return 1;
+        return pollReturn;
+    }
+
+    int waitBounded(uint32_t seq, uint32_t timeoutMs) override {
+        (void)seq;
+        (void)timeoutMs;
+        waitBoundedCalls++;
+        return waitBoundedReturn;
     }
 
     uint64_t nowMs() override { return clockMs; }
     void sleepMs(uint32_t ms) override { clockMs += ms; }
+    std::vector<uint32_t> pollAttempts;
+    void pollYield(uint32_t attempt) override {
+        pollAttempts.push_back(attempt);
+        sleepMs(1u);
+    }
 
     size_t liveAllocs() const {
         size_t n = 0;
@@ -922,6 +937,303 @@ static void testInputSurfacePatterns() {
     runInputPatternCase(Codec::Hevc, 1920u, EncodePixelFormat::Bgra32, false);
 }
 
+void testWaitBoundedContract() {
+    // Late retirement (waitBounded returns 1) must succeed without faulting the session.
+    {
+        MockEncodeTransport transport;
+        EncodeSession session;
+        EncodeConfig cfg{};
+        cfg.codec = Codec::H264;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.waitTimeoutMs = 5u;
+        assert(session.open(transport, cfg) == 0);
+
+        transport.pollReturn = 0;
+        transport.waitBoundedReturn = 1;
+        std::vector<uint8_t> y(cfg.width * cfg.height, 64u);
+        std::vector<uint8_t> uv(cfg.width * (cfg.height / 2), 128u);
+        EncodeFrameInput in{EncodePixelFormat::Nv12, y.data(), cfg.width, uv.data(), cfg.width, false};
+        EncodeFrameOutput out{};
+        assert(session.encodeFrame(in, out) == 0);
+        assert(transport.waitBoundedCalls == 1u);
+        assert(!out.annexB.empty());
+
+        transport.pollReturn = 1;
+        session.close();
+        assert(transport.liveAllocs() == 0u);
+    }
+    // Still pending (waitBounded returns 0) must return -ETIMEDOUT and fault the session.
+    {
+        MockEncodeTransport transport;
+        EncodeSession session;
+        EncodeConfig cfg{};
+        cfg.codec = Codec::H264;
+        cfg.width = 640;
+        cfg.height = 480;
+        cfg.waitTimeoutMs = 5u;
+        assert(session.open(transport, cfg) == 0);
+
+        transport.pollReturn = 0;
+        transport.waitBoundedReturn = 0;
+        std::vector<uint8_t> y(cfg.width * cfg.height, 64u);
+        std::vector<uint8_t> uv(cfg.width * (cfg.height / 2), 128u);
+        EncodeFrameInput in{EncodePixelFormat::Nv12, y.data(), cfg.width, uv.data(), cfg.width, false};
+        EncodeFrameOutput out{};
+        assert(session.encodeFrame(in, out) == -ETIMEDOUT);
+        assert(transport.waitBoundedCalls == 1u);
+        // Session is now faulted; subsequent encode must refuse cleanly.
+        transport.pollReturn = 1;
+        assert(session.encodeFrame(in, out) == -EINVAL);
+        session.close();
+        assert(transport.liveAllocs() == 0u);
+    }
+}
+
+void testInputStrideValidation() {
+    MockEncodeTransport transport;
+    EncodeSession session;
+    EncodeConfig cfg{};
+    cfg.codec = Codec::H264;
+    cfg.width = 64;
+    cfg.height = 64;
+    assert(session.open(transport, cfg) == 0);
+
+    std::vector<uint8_t> y(cfg.width * cfg.height, 64u);
+    std::vector<uint8_t> uv(cfg.width * (cfg.height / 2), 128u);
+    std::vector<uint8_t> bgra(cfg.width * cfg.height * 4u, 128u);
+    EncodeFrameOutput out{};
+
+    EncodeFrameInput badY{EncodePixelFormat::Nv12, y.data(), cfg.width - 1u, uv.data(), cfg.width, false};
+    assert(session.encodeFrame(badY, out) == -EINVAL);
+    EncodeFrameInput badUv{EncodePixelFormat::Nv12, y.data(), cfg.width, uv.data(), cfg.width - 2u, false};
+    assert(session.encodeFrame(badUv, out) == -EINVAL);
+    EncodeFrameInput badZero{EncodePixelFormat::Nv12, y.data(), 0u, uv.data(), cfg.width, false};
+    assert(session.encodeFrame(badZero, out) == -EINVAL);
+    EncodeFrameInput badBgra{EncodePixelFormat::Bgra32, bgra.data(), cfg.width * 4u - 1u, nullptr, 0u, false};
+    assert(session.encodeFrame(badBgra, out) == -EINVAL);
+    session.close();
+    assert(transport.liveAllocs() == 0u);
+
+    // P010 stride validation
+    cfg.codec = Codec::Hevc;
+    cfg.bitDepth = 10u;
+    assert(session.open(transport, cfg) == 0);
+    std::vector<uint8_t> y10(cfg.width * 2u * cfg.height, 0u);
+    std::vector<uint8_t> uv10(cfg.width * 2u * (cfg.height / 2), 0u);
+    EncodeFrameInput badP010Y{EncodePixelFormat::P010, y10.data(), cfg.width * 2u - 2u, uv10.data(), cfg.width * 2u, false};
+    assert(session.encodeFrame(badP010Y, out) == -EINVAL);
+    EncodeFrameInput badP010Uv{EncodePixelFormat::P010, y10.data(), cfg.width * 2u, uv10.data(), cfg.width * 2u - 4u, false};
+    assert(session.encodeFrame(badP010Uv, out) == -EINVAL);
+    session.close();
+    assert(transport.liveAllocs() == 0u);
+}
+
+void testBgraSse2BitExact() {
+    static auto clampRef = [](int32_t v) -> uint8_t {
+        return v < 0 ? 0u : (v > 255 ? 255u : static_cast<uint8_t>(v));
+    };
+    uint32_t seed = 0x12345678u;
+    auto nextByte = [&]() -> uint8_t {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<uint8_t>(seed >> 24);
+    };
+    const uint32_t widths[] = {16u, 18u, 22u, 64u, 258u};
+    for (uint32_t w : widths) {
+        const uint32_t h = 18u;
+        const uint32_t alignedH = 32u;
+        const uint32_t dstStride = (w + 255u) & ~255u;
+        const uint32_t srcStride = w * 4u + 16u;
+        std::vector<uint8_t> bgra(static_cast<size_t>(srcStride) * h, 0xCCu);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t *p = bgra.data() + static_cast<size_t>(y) * srcStride + x * 4u;
+                if (y == 0 && x < 5) {
+                    static const uint8_t corners[5][3] = {
+                        {0, 0, 0}, {255, 255, 255}, {0, 0, 255}, {0, 255, 0}, {255, 0, 0}};
+                    p[0] = corners[x][0];
+                    p[1] = corners[x][1];
+                    p[2] = corners[x][2];
+                } else {
+                    p[0] = nextByte();
+                    p[1] = nextByte();
+                    p[2] = nextByte();
+                }
+                p[3] = 255u;
+            }
+        }
+        for (bool fullRange : {false, true}) {
+            std::vector<uint8_t> gotY(static_cast<size_t>(dstStride) * alignedH, 0xA5u);
+            std::vector<uint8_t> gotUV(static_cast<size_t>(dstStride) * (alignedH / 2u), 0xA5u);
+            convertBgraToNv12(bgra.data(), srcStride, w, h, w, alignedH, fullRange,
+                              gotY.data(), dstStride, gotUV.data(), dstStride);
+
+            const int32_t yr = fullRange ? 54 : 47;
+            const int32_t yg = fullRange ? 183 : 157;
+            const int32_t yb = fullRange ? 18 : 16;
+            const int32_t yOff = fullRange ? 0 : 16;
+            const int32_t ur = fullRange ? -29 : -26;
+            const int32_t ug = fullRange ? -99 : -86;
+            const int32_t ub = fullRange ? 128 : 112;
+            const int32_t vr = fullRange ? 128 : 112;
+            const int32_t vg = fullRange ? -116 : -102;
+            const int32_t vb = fullRange ? -12 : -10;
+
+            for (uint32_t y = 0; y < alignedH; ++y) {
+                const uint32_t sy = y < h ? y : (h - 1u);
+                const uint8_t *srow = bgra.data() + static_cast<size_t>(sy) * srcStride;
+                const uint8_t *drow = gotY.data() + static_cast<size_t>(y) * dstStride;
+                for (uint32_t x = 0; x < dstStride; ++x) {
+                    const uint32_t sx = x < w ? x : (w - 1u);
+                    const int32_t b = srow[sx * 4u + 0u];
+                    const int32_t g = srow[sx * 4u + 1u];
+                    const int32_t r = srow[sx * 4u + 2u];
+                    const uint8_t expY = clampRef(((yr * r + yg * g + yb * b + 128) >> 8) + yOff);
+                    assert(drow[x] == expY);
+                }
+            }
+            for (uint32_t cy = 0; cy < alignedH / 2u; ++cy) {
+                const uint32_t scy = cy < h / 2u ? cy : (h / 2u - 1u);
+                const uint8_t *r0 = bgra.data() + static_cast<size_t>(scy * 2u) * srcStride;
+                const uint8_t *r1 = bgra.data() + static_cast<size_t>(scy * 2u + 1u) * srcStride;
+                const uint8_t *drow = gotUV.data() + static_cast<size_t>(cy) * dstStride;
+                for (uint32_t cx = 0; cx < dstStride; cx += 2u) {
+                    const uint32_t sx = cx < w ? cx : (w - 2u);
+                    const uint32_t p0 = sx * 4u;
+                    const uint32_t p1 = (sx + 1u) * 4u;
+                    const int32_t b = (r0[p0 + 0] + r0[p1 + 0] + r1[p0 + 0] + r1[p1 + 0] + 2) >> 2;
+                    const int32_t g = (r0[p0 + 1] + r0[p1 + 1] + r1[p0 + 1] + r1[p1 + 1] + 2) >> 2;
+                    const int32_t r = (r0[p0 + 2] + r0[p1 + 2] + r1[p0 + 2] + r1[p1 + 2] + 2) >> 2;
+                    assert(drow[cx + 0u] == clampRef(((ur * r + ug * g + ub * b + 128) >> 8) + 128));
+                    assert(drow[cx + 1u] == clampRef(((vr * r + vg * g + vb * b + 128) >> 8) + 128));
+                }
+            }
+        }
+    }
+}
+
+void testBgraMatrixModesAndPollYield() {
+    static auto clampRef = [](int32_t v) -> uint8_t {
+        return v < 0 ? 0u : (v > 255 ? 255u : static_cast<uint8_t>(v));
+    };
+    struct MatrixCase {
+        uint32_t matrix;
+        bool fullRange;
+        int32_t yr, yg, yb, yOff;
+        int32_t ur, ug, ub;
+        int32_t vr, vg, vb;
+    };
+    const MatrixCase cases[] = {
+        {1u, false, 47, 157, 16, 16, -26, -86, 112, 112, -102, -10},   // BT.709 video
+        {1u, true,  54, 183, 18,  0, -29, -99, 128, 128, -116, -12},   // BT.709 full
+        {6u, false, 66, 129, 25, 16, -38, -74, 112, 112,  -94, -18},   // BT.601 video
+        {6u, true,  77, 150, 29,  0, -43, -85, 128, 128, -107, -21},   // BT.601 full
+        {9u, false, 58, 149, 13, 16, -31, -81, 112, 112, -103,  -9},   // BT.2020 video
+        {9u, true,  67, 174, 15,  0, -36, -92, 128, 128, -118, -10},   // BT.2020 full
+    };
+    const uint32_t w = 22u, h = 4u, alignedH = 16u, dstStride = 256u, srcStride = w * 4u + 16u;
+    std::vector<uint8_t> bgra(static_cast<size_t>(srcStride) * h, 0u);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t *p = bgra.data() + static_cast<size_t>(y) * srcStride + x * 4u;
+            if (x < 4u) {
+                const uint8_t g = static_cast<uint8_t>(x * 80u);  // pure gray -> exact UV=128
+                p[0] = g; p[1] = g; p[2] = g;
+            } else {
+                p[0] = static_cast<uint8_t>((x * 53u + y * 17u) & 0xFFu);
+                p[1] = static_cast<uint8_t>((x * 97u + y * 31u) & 0xFFu);
+                p[2] = static_cast<uint8_t>((x * 131u + y * 43u) & 0xFFu);
+            }
+            p[3] = 255u;
+        }
+    }
+    for (const auto &mc : cases) {
+        std::vector<uint8_t> gotY(static_cast<size_t>(dstStride) * alignedH, 0xA5u);
+        std::vector<uint8_t> gotUV(static_cast<size_t>(dstStride) * (alignedH / 2u), 0xA5u);
+        convertBgraToNv12WithMatrix(bgra.data(), srcStride, w, h, w, alignedH, mc.fullRange,
+                                    mc.matrix, gotY.data(), dstStride, gotUV.data(), dstStride);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t *srow = bgra.data() + static_cast<size_t>(y) * srcStride;
+            const uint8_t *drow = gotY.data() + static_cast<size_t>(y) * dstStride;
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t expY = clampRef(
+                    ((mc.yr * srow[x * 4u + 2u] + mc.yg * srow[x * 4u + 1u] +
+                      mc.yb * srow[x * 4u + 0u] + 128) >> 8) + mc.yOff);
+                assert(drow[x] == expY);
+            }
+        }
+        for (uint32_t cy = 0; cy < h / 2u; ++cy) {
+            const uint8_t *r0 = bgra.data() + static_cast<size_t>(cy * 2u) * srcStride;
+            const uint8_t *r1 = bgra.data() + static_cast<size_t>(cy * 2u + 1u) * srcStride;
+            const uint8_t *drow = gotUV.data() + static_cast<size_t>(cy) * dstStride;
+            for (uint32_t cx = 0; cx < w; cx += 2u) {
+                const uint32_t p0 = cx * 4u, p1 = (cx + 1u) * 4u;
+                const int32_t b = (r0[p0 + 0] + r0[p1 + 0] + r1[p0 + 0] + r1[p1 + 0] + 2) >> 2;
+                const int32_t g = (r0[p0 + 1] + r0[p1 + 1] + r1[p0 + 1] + r1[p1 + 1] + 2) >> 2;
+                const int32_t r = (r0[p0 + 2] + r0[p1 + 2] + r1[p0 + 2] + r1[p1 + 2] + 2) >> 2;
+                assert(drow[cx + 0u] == clampRef(((mc.ur * r + mc.ug * g + mc.ub * b + 128) >> 8) + 128));
+                assert(drow[cx + 1u] == clampRef(((mc.vr * r + mc.vg * g + mc.vb * b + 128) >> 8) + 128));
+                if (cx < 4u) {
+                    assert(drow[cx + 0u] == 128u);
+                    assert(drow[cx + 1u] == 128u);
+                }
+            }
+        }
+    }
+
+    // Verify pollYield receives monotonic attempt indices 0, 1, 2, ...
+    MockEncodeTransport transport;
+    EncodeSession session;
+    EncodeConfig cfg{};
+    cfg.codec = Codec::H264;
+    cfg.width = 640;
+    cfg.height = 480;
+    cfg.waitTimeoutMs = 4u;
+    assert(session.open(transport, cfg) == 0);
+    transport.pollAttempts.clear();
+    transport.pollReturn = 0;
+    transport.waitBoundedReturn = 1;
+    std::vector<uint8_t> y(cfg.width * cfg.height, 64u);
+    std::vector<uint8_t> uv(cfg.width * (cfg.height / 2), 128u);
+    EncodeFrameInput in{EncodePixelFormat::Nv12, y.data(), cfg.width, uv.data(), cfg.width, false};
+    EncodeFrameOutput out{};
+    assert(session.encodeFrame(in, out) == 0);
+    assert(transport.pollAttempts.size() == 4u);
+    for (uint32_t i = 0; i < 4u; ++i)
+        assert(transport.pollAttempts[i] == i);
+    transport.pollReturn = 1;
+    session.close();
+    assert(transport.liveAllocs() == 0u);
+}
+
+void testVbvClampAndCeilFps() {
+    assert(ceilFps(2997u, 100u) == 30u);
+    assert(ceilFps(5994u, 100u) == 60u);
+    assert(ceilFps(30u, 1u) == 30u);
+    assert(ceilFps(0u, 1u) == 30u);
+    assert(ceilFps(60u, 0u) == 60u);
+
+    MockEncodeTransport transport;
+    EncodeSession session;
+    EncodeConfig cfg{};
+    cfg.codec = Codec::H264;
+    cfg.width = 640;
+    cfg.height = 480;
+    cfg.bitrateBps = 50000000u;
+    cfg.vbvBufferMs = 100000u;  // 5e9 bits > UINT32_MAX -> must clamp, never wrap
+    assert(session.open(transport, cfg) == 0);
+    bool sawRcLayerInit = false;
+    for (const auto &pkg : transport.submissions.front().pkgs) {
+        if (pkg.cmd == kCmdRcLayerInit) {
+            sawRcLayerInit = true;
+            assert(pkg.payload[4] == 0xFFFFFFFFu);
+        }
+    }
+    assert(sawRcLayerInit);
+    session.close();
+    assert(transport.liveAllocs() == 0u);
+}
+
 void testFaultPaths() {
     MockEncodeTransport transport;
     EncodeSession session;
@@ -956,6 +1268,11 @@ int main() {
     testEncodeSessionFlow(Codec::Hevc);
     testInputSurfacePatterns();
     testHevcMain10P010Flow();
+    testWaitBoundedContract();
+    testInputStrideValidation();
+    testBgraSse2BitExact();
+    testBgraMatrixModesAndPollYield();
+    testVbvClampAndCeilFps();
     testFaultPaths();
     printf("test_phx_vcn_enc_session: OK (H.264 + HEVC + HEVC Main10 P010 + parser cross-check + input-pattern stride/padding reference + DPB ping-pong + RC reconfig + faults)\n");
     return 0;

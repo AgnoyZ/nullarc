@@ -523,6 +523,7 @@ void DecodeSession::releaseAll() {
 int DecodeSession::waitSeq(uint32_t seq) {
     // Real monotonic elapsed time from the transport; polling time counts against the budget.
     const uint64_t start = transport_.nowMs();
+    uint32_t attempt = 0;
     for (;;) {
         const int rc = transport_.isComplete(seq);
         if (rc == 1)
@@ -541,7 +542,7 @@ int DecodeSession::waitSeq(uint32_t seq) {
                 return last;
             return -ETIMEDOUT;
         }
-        transport_.sleepMs(1);
+        transport_.pollYield(attempt++);
     }
 }
 

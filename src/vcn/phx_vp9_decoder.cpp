@@ -295,12 +295,20 @@ int Vp9Decoder::decodeFrame(const Vp9FrameHeader &hdr, const uint8_t *data, size
     if (rc != 0)
         return rc;
 
+    const bool hadTarget = (slots_[targetSlot].buffer.handle != 0);
+    const bool hadDpb = (slots_[targetSlot].dpbBuffer.handle != 0);
+    auto rollbackPreSubmit = [&]() {
+        if (!hadTarget)
+            recycleTargetBuffer(targetSlot);
+        if (!hadDpb)
+            recycleDpbBuffer(targetSlot);
+    };
     rc = acquireTargetBuffer(targetSlot, codedWidth_, codedHeight_);
     if (rc != 0)
         return rc;
     rc = ensureDpbBuffer(targetSlot, codedWidth_, codedHeight_);
     if (rc != 0) {
-        recycleTargetBuffer(targetSlot);
+        rollbackPreSubmit();
         return rc;
     }
 
@@ -327,24 +335,34 @@ int Vp9Decoder::decodeFrame(const Vp9FrameHeader &hdr, const uint8_t *data, size
         return true;
     };
     for (uint32_t i = 0; i < 3; i++) {
-        if (!addRef(frameRefs[i]))
+        if (!addRef(frameRefs[i])) {
+            rollbackPreSubmit();
             return -EINVAL;
+        }
     }
     for (uint32_t i = 0; i < kNumRefSlots; i++) {
-        if (oldMap[i] != 0x7fu && !addRef(oldMap[i]))
+        if (oldMap[i] != 0x7fu && !addRef(oldMap[i])) {
+            rollbackPreSubmit();
             return -EINVAL;
+        }
     }
-    if (!addRef(targetSlot))
+    if (!addRef(targetSlot)) {
+        rollbackPreSubmit();
         return -EINVAL;
+    }
 
     phx_vcn_msg::MessageVp9 vp9Msg{};
     phx_vcn_msg::Vp9ProbsSegment probs{};
-    if (!buildVp9Message(hdr, targetSlot, oldMap, frameRefs, outputFormat_, vp9Msg, probs))
+    if (!buildVp9Message(hdr, targetSlot, oldMap, frameRefs, outputFormat_, vp9Msg, probs)) {
+        rollbackPreSubmit();
         return -EINVAL;
+    }
 
     rc = ensureBitstreamBuffer(size);
-    if (rc != 0)
+    if (rc != 0) {
+        rollbackPreSubmit();
         return rc;
+    }
     memcpy(bitstreamBuf_.cpu, data, size);
     transport_.flushCpuWrites(bitstreamBuf_, 0, size);
 

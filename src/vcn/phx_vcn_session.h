@@ -110,6 +110,14 @@ public:
     // with nowMs() across both, so polling time counts against it.
     virtual uint64_t nowMs() = 0;
     virtual void sleepMs(uint32_t ms) = 0;
+
+    // Adaptive yield between completion polls (`attempt` starts at 0). Defaults to sleepMs(1) so
+    // deterministic mock transports keep their exact fake-clock progression; real transports can
+    // sleep sub-millisecond early to avoid macOS 1ms timer coalescing oversleep.
+    virtual void pollYield(uint32_t attempt) {
+        (void)attempt;
+        sleepMs(1u);
+    }
 };
 
 // Sizing that only depends on the stream parameters (Mesa ac_vcn_dec.c).
