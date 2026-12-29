@@ -5,6 +5,7 @@ install.sh / uninstall.sh are rewritten into a temporary tree (as test_install_s
 so nothing here reaches the host's sysctls, launchd or /Library.
 """
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -178,6 +179,15 @@ class Sandbox:
 
 
 class SyntaxTest(unittest.TestCase):
+
+    def test_launchd_and_kit_scripts_are_byte_identical(self):
+        launchd_script = ROOT / 'tools/launchd/phx-power-tune.sh'
+        kit_script = KIT / 'phx-power-tune.sh'
+        launchd_bytes = launchd_script.read_bytes()
+        kit_bytes = kit_script.read_bytes()
+        self.assertEqual(launchd_bytes, kit_bytes)
+        self.assertEqual(hashlib.sha256(launchd_bytes).digest(),
+                         hashlib.sha256(kit_bytes).digest())
     def test_scripts_parse_and_plist_is_valid(self):
         for script in sorted(KIT.glob('*.sh')):
             with self.subTest(script=script.name):
