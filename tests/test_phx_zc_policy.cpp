@@ -28,6 +28,8 @@ int main() {
     phxAccelZcGetSnapshot(&state);
     assert((state.fault_mask & PHX_ZC_FAULT_ASYNC) != 0);
     assert(state.transitions_layer3 == 2);
+    assert(phxAccelZcManualSet(PHX_ZC_LAYER3, 1) == EBUSY);
+    assert(phxAccelZcManualSet(PHX_ZC_LAYER3, 0) == 0);
     phxAccelZcPolicyInit(""); in.sdma_fault_count = 0; (void)phxAccelZcUpdateInputs(&in);
     phxAccelZcNoteCursorFault(); phxAccelZcGetSnapshot(&state);
     assert(state.effective_mask == (PHX_ZC_LAYER2 | PHX_ZC_LAYER3));

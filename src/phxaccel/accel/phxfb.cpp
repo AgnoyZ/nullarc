@@ -4791,10 +4791,10 @@ bool PhxAMDFB::start(IOService *provider)
 {
     char arg[8];
     char policyArgs[96] = {};
-    if (PE_parse_boot_argn("-phxoff", arg, sizeof arg)) strlcat(policyArgs, "-phxoff ", sizeof policyArgs);
-    if (PE_parse_boot_argn("-phxzc_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_off ", sizeof policyArgs);
-    if (PE_parse_boot_argn("-phxzc_async_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_async_off ", sizeof policyArgs);
-    if (PE_parse_boot_argn("-phxcursor_off", arg, sizeof arg)) strlcat(policyArgs, "-phxcursor_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("phxoff", arg, sizeof arg)) strlcat(policyArgs, "-phxoff ", sizeof policyArgs);
+    if (PE_parse_boot_argn("phxzc_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("phxzc_async_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_async_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("phxcursor_off", arg, sizeof arg)) strlcat(policyArgs, "-phxcursor_off ", sizeof policyArgs);
     phxAccelZcPolicyInit(policyArgs);
     if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) { PFBLOG("-phxfboff: leaving the firmware framebuffer"); return false; }
     if (!takeBootArming()) { PFBLOG("NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot"); return false; }
