@@ -412,6 +412,8 @@ def is_expandable_user_path(path: str) -> bool:
 HOOK_DEFAULTS = {
     "KMUTIL_BIN": ("kmutil", "/usr/bin/kmutil"),
     "CODESIGN_BIN": ("codesign", "/usr/bin/codesign"),
+    "OTOOL_BIN": ("otool", "/usr/bin/otool"),
+    "NM_BIN": ("nm", "/usr/bin/nm"),
     "CSRUTIL_BIN": ("csrutil", "/usr/bin/csrutil"),
     "DISKUTIL_BIN": ("diskutil", "/usr/sbin/diskutil"),
     "OCVALIDATE_BIN": ("ocvalidate", "/usr/local/bin/ocvalidate"),
