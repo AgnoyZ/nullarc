@@ -380,10 +380,10 @@ OSStatus openEncoderLocked(EncoderState *s) {
     cfg.fpsDen = 1u;
     cfg.bitrateBps =
         s->bitrateBps ? s->bitrateBps : defaultBitrateFor(s->width, s->height, cfg.fpsNum, s->isHevc);
+    const bool lowLatency = s->lowLatency || s->realTime;
     cfg.maxBitrateBps = s->maxBitrateBps
                             ? std::max(s->maxBitrateBps, cfg.bitrateBps)
-                            : (cfg.bitrateBps * 5u / 4u);
-    const bool lowLatency = s->lowLatency || s->realTime;
+                            : (cfg.bitrateBps * (lowLatency ? 5u : 6u) / 4u);
     cfg.vbvBufferMs = s->vbvBufferMs ? s->vbvBufferMs : (lowLatency && s->dataRateLimitSecs <= 0.0 ? 200u : 1000u);
     cfg.lowLatency = lowLatency;
     cfg.pipelineDepth = (!lowLatency && s->maxFrameDelayCount != 0) ? 2u : 1u;
@@ -632,7 +632,7 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_NumberOfPendingFrames)) {
-        int32_t value = s->maxFrameDelayCount;
+        int32_t value = 0;
         *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &value);
         return noErr;
     }
