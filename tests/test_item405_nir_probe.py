@@ -27,10 +27,10 @@ PROBE_SRC = ROOT / "tests" / "item405_nir_probe.c"
 FRONTEND = ROOT / "tools" / "stage3_air_nir_poc"
 
 PRODUCTION_PINS = {
-    "src/nmplugin/nvmtl_air_decode.c": "10ba2f354f7503137af71b7cb9043a2e04a0fbab7679b6a12eb9110098025046",
-    "src/nmplugin/nvmtl_air_decode.h": "34ee97148227845e7dafe4d98418cd3f2eec50e2363d5ecd3c7c47531e45cb20",
-    "src/nmplugin/nvmtl_air_gateway.c": "87245d96a8ee2cedf303c97168dc66b14f8b55dfd5f0cad858c2b0fbc722144c",
-    "src/nmplugin/nvmtl_air_gateway.h": "a0b9ef7efcc04aeb0bd54488bc03e969ca36c0f4e22672327ab2bfc3c92ad1ef",
+    "src/nmplugin/nvmtl_air_decode.c": "dda7bf766725d7d59a2c0985ad25beb92b535fa05aa01acc79ec60e7b4295ec0",
+    "src/nmplugin/nvmtl_air_decode.h": "625bd6a85b9e6c9ce088689d0b5d72017bc7aee5b175f9a27aa597282fd689fa",
+    "src/nmplugin/nvmtl_air_gateway.c": "7d1ee4a9d28d38e72aceb1a0f969d021904689a9da1aec58ce73a050e79e1ab6",
+    "src/nmplugin/nvmtl_air_gateway.h": "e0df5befebf3b48c7cdb19daba7751b61930893e62d6f30571f7d925c551f0dc",
     "src/nmplugin/nvmtl_air_constants.c": "f3832a6d4af2829a9abf005e0bbb58b1ceee0ed5f2c52a96b383f5bd5f8f246c",
     "src/nmplugin/nvmtl_air_constants.h": "b3fbbe51338238385b95620511e8e7f7fe759bcfc90124d4c8522e3c9f13daf8",
 }
