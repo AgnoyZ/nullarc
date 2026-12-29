@@ -70,6 +70,6 @@ xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 -Wno-protocol -Wno-incomplete-im
   "$OUT/nvmtl_pm4_gfx11_render_ext.o" "$OUT/nvmtl_native_present_iosurface.o" \
   "$OUT/nvmtl_native_icb.o" "$OUT/nvmtl_native_query.o" \
   "$OUT/nvmtl_native_core_runtime.o" \
-  "$OUT/nvmtl_native_argbuf.o" "$OUT/nvmtl_native_funcconst.o" "$OUT/nvmtl_native_metal_bus.o" "$OUT/nvmtl_native_metal_bus_objc.o" "$OUT/nvmtl_native_phx_transport.o" "$OUT/nvmtl_native_resource_bridge.o" \
+  "$OUT/nvmtl_native_argbuf.o" "$OUT/nvmtl_native_funcconst.o" "$OUT/nvmtl_native_metal_bus.o" "$OUT/nvmtl_native_metal_bus_objc.o" "$OUT/nvmtl_native_phx_transport.o" \
   -framework CoreFoundation -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lc++
 echo "built $OUTBIN (zero-dep native standalone production)"
