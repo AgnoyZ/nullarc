@@ -401,23 +401,30 @@ class MesaIntegrationTests(unittest.TestCase):
                 self.assertIn("wave_size=32", h.stdout, fixture)
                 self.assertEqual(h.stderr, "", fixture + ": " + h.stderr)
 
-    def test_texture_fixtures_fail_closed_by_default_on_dylib_and_harness(self):
+    def test_plain_2d_texture_fixtures_fail_closed_by_default_and_compile_opt_in(self):
         for fixture, tg in PHASE7_TEXTURE_FIXTURES:
             with self.subTest(fixture=fixture, tg=tg):
-                # Default dylib entrypoint MUST fail closed (falls back to SPIR-V/RADV).
                 r = self._run_loader(fixture, tg)
-                self.assertNotEqual(r.returncode, 0, fixture + " must fail closed by default")
+                self.assertNotEqual(r.returncode, 0, fixture + " must fail closed without texture opt-in")
                 status, tel = parse_loader_output(r.stdout + r.stderr)
-                self.assertLess(int(status["rc"]), 0, fixture)
+                self.assertEqual(status["rc"], "-6", status)
                 self.assertEqual(tel["hits"], 0, fixture)
                 self.assertEqual(tel["fallbacks"], 1, fixture)
 
-                # Default air_nir_phase1 (without --allow-textures) MUST also fail closed.
+                # The standalone harness also requires its explicit texture opt-in.
                 h = subprocess.run([str(PHASE1_BIN),
                                     "--fixture=tests/fixtures/stage3_air/%s" % fixture,
                                     "--tg=%d,%d,%d" % tg],
                                    capture_output=True, text=True, cwd=str(ROOT))
-                self.assertNotEqual(h.returncode, 0, fixture + " harness must fail closed by default")
+                self.assertNotEqual(h.returncode, 0, fixture + " harness must fail closed without opt-in")
+
+                r = self._run_loader(fixture, tg, extra_env={"NVMTL_AIR_COMPILER_TEX": "1"})
+                self.assertEqual(r.returncode, 0, fixture + ": " + r.stdout + r.stderr)
+                status, tel = parse_loader_output(r.stdout + r.stderr)
+                self.assertEqual(status["rc"], "0", status)
+                self.assertGreater(int(status["isa_bytes"]), 0, fixture)
+                self.assertEqual(tel["hits"], 1, fixture)
+                self.assertEqual(tel["fallbacks"], 0, fixture)
 
     def test_texture_fixtures_compile_opt_in_through_g1_g2_wave32(self):
         for fixture, tg in PHASE7_TEXTURE_FIXTURES:
@@ -435,13 +442,42 @@ class MesaIntegrationTests(unittest.TestCase):
                 self.assertEqual(h.stderr, "", fixture + ": " + h.stderr)
 
                 # Opt-in dylib compile in test mode verifies the dylib produces valid Wave32 s_endpgm ISA.
-                r = self._run_loader(fixture, tg, extra_env={"NULLARC_AIR_NIR_ENABLE_TEXTURES": "1"})
+                r = self._run_loader(fixture, tg, extra_env={"NVMTL_AIR_COMPILER_TEX": "1"})
                 status, tel = parse_loader_output(r.stdout + r.stderr)
                 self.assertEqual(status["rc"], "0", fixture + ": " + r.stdout + r.stderr)
                 self.assertGreater(int(status["isa_bytes"]), 0, fixture)
                 self.assertEqual(int(status["user_sgpr"]), 2, fixture)
                 self.assertEqual(tel["hits"], 1, fixture)
                 self.assertEqual(tel["fallbacks"], 0, fixture)
+
+    def test_texture2d_array_remains_default_off_and_opt_in(self):
+        fixture = "phase12_tex2d_array_f32.ll"
+        args = ["--compile", str(FIXTURES / fixture), "16", "16", "1", "--tex-flag"]
+        denied = subprocess.run([str(LOADER_BIN), *args], capture_output=True, text=True, cwd=str(ROOT),
+                                env=clean_env({
+                                    "NVMTL_COMPUTE_BACKEND": "native",
+                                    "NVMTL_AIR_COMPILER": "nir",
+                                    "NVMTL_AIR_NIR_DYLIB": str(DYLIB),
+                                }))
+        self.assertNotEqual(denied.returncode, 0, denied.stdout + denied.stderr)
+        denied_status, denied_tel = parse_loader_output(denied.stdout + denied.stderr)
+        self.assertEqual(denied_status["rc"], "-6", denied_status)
+        self.assertEqual(denied_tel["dlopen_ok"], 0)
+        self.assertEqual(denied_tel["fallbacks"], 1)
+
+        allowed_env = clean_env({
+            "NVMTL_COMPUTE_BACKEND": "native",
+            "NVMTL_AIR_COMPILER": "nir",
+            "NVMTL_AIR_COMPILER_TEX": "1",
+            "NVMTL_AIR_NIR_DYLIB": str(DYLIB),
+        })
+        allowed = subprocess.run([str(LOADER_BIN), *args], capture_output=True, text=True,
+                                  cwd=str(ROOT), env=allowed_env)
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        allowed_status, allowed_tel = parse_loader_output(allowed.stdout + allowed.stderr)
+        self.assertEqual(allowed_status["rc"], "0", allowed_status)
+        self.assertEqual(allowed_tel["dlopen_ok"], 1)
+        self.assertEqual(allowed_tel["fallbacks"], 0)
 
     def test_const_global_f32_scratch_stores_precede_load_in_nir_and_isa(self):
         """Regression test for Wave 4 const_global_f32 mismatch:

@@ -13,7 +13,7 @@ Always-on (no-Mesa) tests verify:
     render_target framebuffer-fetch inputs, and PS render-target index resolution from constant globals;
   * frontend performance work (symbol hash, label hash, single-pass phi rewrite, single-pass const scan,
     scan metadata index) stays behavior-preserving while preserving MAX_LABELS 8192 and ABI invariants;
-  * nvmtl_air_nir_loader.c rejects function constants, argument buffers / bindless descriptors and
+  * nvmtl_air_nir_loader.c rejects function constants when the explicit kill switch is set, argument buffers / bindless descriptors and
     unverified graphics outputs strictly fail-closed before dlopen in both compute and graphics paths,
     without over-blocking plain modules;
   * ABI/label/build invariants hold (MAX_LABELS 8192, 6 exported symbols, kKextBuild 36, ABI v1/v2);
@@ -495,12 +495,20 @@ class Phase14MesaIntegrationTests(unittest.TestCase):
             env["NULLARC_AIR_FC_SPEC"] = fc_spec
         return env
 
+    def _compute_loader_env_fc_disabled(self, fc_spec=None):
+        env = self._compute_loader_env(fc_spec)
+        env["NVMTL_AIR_COMPILER_FC"] = "0"
+        return env
+
     def _gfx_env(self):
         return {
             "NVMTL_COMPUTE_BACKEND": "native",
             "NVMTL_AIR_GRAPHICS_COMPILER": "nir",
             "NVMTL_AIR_NIR_DYLIB": str(DYLIB),
         }
+
+    def _gfx_env_fc_disabled(self):
+        return dict(self._gfx_env(), NVMTL_AIR_COMPILER_FC="0")
 
     def test_phase14_funcconst_specialization_fold_and_runtime_gate(self):
         fx = FIXTURES / "phase14_funcconst_fold.ll"
@@ -573,9 +581,17 @@ class Phase14MesaIntegrationTests(unittest.TestCase):
         self.assertNotEqual(rbogus.returncode, 0, rbogus.stdout + rbogus.stderr)
         self.assertIn("does not match any declared function constant", rbogus.stdout + rbogus.stderr)
 
-        # Runtime compute loader rejects function-constant modules before dlopen, even specialized.
+        # FC is default-on after Wave 18C. Verify the specialized path, then test the explicit kill switch.
         r = run_loader(["--compile", str(fx), "16", "16", "1", "--tex-flag"],
                        self._compute_loader_env(fc_spec=spec_a))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        specialized, specialized_tel, _ = parse_compute_output(r.stdout)
+        self.assertEqual(specialized["rc"], "0", specialized)
+        self.assertEqual(specialized_tel["dlopen_ok"], "1", specialized_tel)
+        self.assertEqual(specialized_tel["compile_failures"], "0", specialized_tel)
+
+        r = run_loader(["--compile", str(fx), "16", "16", "1", "--tex-flag"],
+                       self._compute_loader_env_fc_disabled(fc_spec=spec_a))
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         st2, tel, _ = parse_compute_output(r.stdout + r.stderr)
         self.assertEqual(st2["rc"], "-6", st2)
@@ -685,7 +701,7 @@ class Phase14MesaIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             fc_file = Path(td) / "fc_gfx.ll"
             fc_file.write_text("; !air.function_constants = !{}\n" + base, encoding="utf-8")
-            r = run_loader(["--compile-graphics", str(fc_file), "fragment"], self._gfx_env())
+            r = run_loader(["--compile-graphics", str(fc_file), "fragment"], self._gfx_env_fc_disabled())
             self.assertNotEqual(r.returncode, 0)
             st, tel, _ = parse_gfx_output(r.stdout + r.stderr)
             self.assertEqual(st["rc"], "-6", st)
@@ -695,6 +711,18 @@ class Phase14MesaIntegrationTests(unittest.TestCase):
             self.assertEqual(tel["graphics_unsupported_fallbacks"], "1", tel)
             self.assertEqual(tel["graphics_compile_failures"], "0", tel)
             self.assertEqual(tel["dlopen_ok"], "0", tel)
+
+            # With the documented default-on FC contract, the guard is passed and missing stage metadata
+            # is classified explicitly as no_entry by the compiler.
+            r = run_loader(["--compile-graphics", str(fc_file), "fragment"], self._gfx_env())
+            self.assertNotEqual(r.returncode, 0)
+            st, tel, _ = parse_gfx_output(r.stdout + r.stderr)
+            self.assertEqual(st["rc"], "-5", st)
+            self.assertEqual(st["reason_name"], "no_entry", st)
+            self.assertIn("no !air.fragment metadata", st.get("diag", ""), st)
+            self.assertEqual(tel["graphics_compile_failures"], "1", tel)
+            self.assertEqual(tel["graphics_unsupported_fallbacks"], "0", tel)
+            self.assertEqual(tel["dlopen_ok"], "1", tel)
 
             ab_file = Path(td) / "argbuf_gfx.ll"
             ab_file.write_text("; !\"air.indirect_argument\"\n" + base, encoding="utf-8")
