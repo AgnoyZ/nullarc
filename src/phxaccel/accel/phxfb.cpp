@@ -43,8 +43,21 @@
 #include "phx_hidpi_present.h"
 #include "phx_zc_policy.h"
 #include "phx_m2_boot_policy.h"
+#include "phx_m2_arm_policy.h"
 
 static volatile int gPhxM2BootMode = 0;
+static phx::m2::ArmPolicy gPhxM2ArmPolicy;
+static volatile bool gPhxM2ManualOverride = false;
+static volatile bool gPhxM2ArmCompleted = false;
+static volatile bool gPhxM2ArmSucceeded = false;
+static volatile bool gPhxM2Fault = false;
+
+extern "C" bool phxAccelNmxRegistered();
+extern "C" bool phxAccelApplyM2Sequence();
+extern "C" bool phxAgdcAutoArm();
+extern "C" bool phxHoldIsActive();
+extern "C" bool phxHoldAutoRelease();
+extern "C" void phxM2NoteManualOverride() { gPhxM2ManualOverride = true; }
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -4811,6 +4824,11 @@ bool PhxAMDFB::start(IOService *provider)
     if (PE_parse_boot_argn("-phxfb_nvram_arm", arg, sizeof arg)) strlcat(policyArgs, "-phxfb_nvram_arm ", sizeof policyArgs);
     phxAccelZcPolicyInit(policyArgs);
     const phx::fb::M2BootPolicy bootPolicy = phx::fb::resolveM2BootPolicy(policyArgs);
+    gPhxM2ArmPolicy = phx::m2::ArmPolicy(policyArgs);
+    gPhxM2ManualOverride = false;
+    gPhxM2ArmCompleted = false;
+    gPhxM2ArmSucceeded = false;
+    gPhxM2Fault = false;
     if (!bootPolicy.startFramebuffer) { PFBLOG("rescue policy selected M1 firmware framebuffer"); return false; }
     setProperty("phxfb-boot-mode", static_cast<unsigned long long>(bootPolicy.mode), 32);
     __atomic_store_n(&gPhxM2BootMode, static_cast<int>(bootPolicy.mode), __ATOMIC_RELEASE);
@@ -5427,6 +5445,31 @@ void phxfb_refresh_bringup_policy() {
                           phxfb_copy_u32(service, "phx-sdma-faults", &sdmaFaults);
     service->release();
     if (!complete) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
+    PhxAMDFB *currentFb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    IOService *provider = currentFb ? currentFb->getProvider() : nullptr;
+    const bool claimed = provider && provider->getProperty("nmxgpu-claimed") == kOSBooleanTrue;
+    phx::m2::Inputs armInputs{};
+    armInputs.m2BootAllowed = __atomic_load_n(&gPhxM2BootMode, __ATOMIC_ACQUIRE) == static_cast<int>(phx::fb::M2BootMode::M2Default);
+    armInputs.bringupBooted = boot == 2u;
+    armInputs.bringupClaimed = claimed;
+    armInputs.accelRegistered = phxAccelNmxRegistered();
+    armInputs.framebufferReady = currentFb != nullptr;
+    armInputs.holdActive = phxHoldIsActive();
+    armInputs.faultObserved = gPhxM2Fault;
+    armInputs.manualOverride = gPhxM2ManualOverride;
+    armInputs.armCompleted = gPhxM2ArmCompleted;
+    armInputs.armSucceeded = gPhxM2ArmSucceeded;
+    const phx::m2::Action armAction = gPhxM2ArmPolicy.tick(armInputs);
+    if (currentFb) currentFb->setProperty("phx-m2-auto-arm", gPhxM2ArmPolicy.status());
+    if (armAction == phx::m2::Action::ArmM2) {
+        // The helper uses the same state setters as the existing sysctls and
+        // preserves the Z1/Z4 bridge, which is refreshed after this block.
+        gPhxM2ArmSucceeded = phxAccelApplyM2Sequence() && phxAgdcAutoArm();
+        gPhxM2ArmCompleted = true;
+        if (currentFb) currentFb->setProperty("phx-m2-auto-arm", gPhxM2ArmSucceeded ? "armed" : "failed");
+    } else if (armAction == phx::m2::Action::ReleaseHold) {
+        if (phxHoldAutoRelease() && currentFb) currentFb->setProperty("phx-m2-auto-arm", "hold-released");
+    }
     PhxAccelZcInputs inputs{};
     inputs.surface_share_ready = surface;
     inputs.m2_active = boot == 2u;

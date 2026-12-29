@@ -7,6 +7,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <sys/sysctl.h>
+#include <sys/errno.h>
+extern "C" void phxM2NoteManualOverride();
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
@@ -225,6 +227,7 @@ static int phxagdc_sysctl SYSCTL_HANDLER_ARGS
     int v = gState;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
+    phxM2NoteManualOverride();
     if (v != 0 && v != 1) return EINVAL;
     gWant = v;
     if (!gCall) gCall = thread_call_allocate(agdcWork, nullptr);
@@ -261,6 +264,20 @@ static void holdSet(bool on, const char *why)
     IOLockUnlock(gHoldLock);
 }
 static void holdExpired(thread_call_param_t, thread_call_param_t) { holdSet(false, "timeout"); }
+extern "C" bool phxAgdcAutoArm() {
+    if (!gCall) gCall = thread_call_allocate(agdcWork, nullptr);
+    if (!gCall) return false;
+    gWant = 1;
+    agdcWork(nullptr, nullptr);
+    return gState == 1;
+}
+extern "C" bool phxHoldIsActive() { return gHold != 0; }
+extern "C" bool phxHoldAutoRelease() {
+    if (!gHoldFB) return false;
+    holdSet(false, "z5b-auto");
+    return gHold == 0;
+}
+
 void phxHoldInit(IOService *fb, unsigned bootHoldSec)
 {
     if (!gHoldLock) gHoldLock = IOLockAlloc();
@@ -278,6 +295,7 @@ static int phxhold_sysctl SYSCTL_HANDLER_ARGS
     int v = gHold;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
+    phxM2NoteManualOverride();
     if (!gHoldFB) return ENXIO;
     holdSet(v != 0, "sysctl");
     return 0;
