@@ -699,6 +699,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         tk.seq = target;
         tk.generation = gen;
         for (;;) {
+            const uint64_t ep = owner_->sched().progressEpochRead();
             if (owner_->sched().deviceLostLatch()) { aborted = true; break; }
             if (haveTicket) {
                 const phx::Status r = owner_->sched().resultLockFree(tk);
@@ -721,7 +722,6 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             }
             const uint64_t elapsed = phx_os_time_ns(owner_->osCtx()) - start;
             if (timeout == 0 || elapsed >= timeout) { timedOut = timeout != 0; break; }
-            const uint64_t ep = owner_->sched().progressEpochRead();
             (void)owner_->sched().waitForProgress(ep, timeout ? timeout - elapsed : 0);
         }
         if (aborted) return kIOReturnAborted;   // dropped/lost generation: RADV/native transport -> DEVICE_LOST
