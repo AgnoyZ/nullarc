@@ -24,6 +24,9 @@ CFLAGS="-arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common
   -fno-strict-aliasing -Wall -Wextra -Werror -Wframe-larger-than=1024 -Werror=atomic-memory-ordering
   ${EXTRA_CFLAGS:-}"
 CXXFLAGS="$CFLAGS -std=c++17 -fapple-kext -fno-rtti -fno-exceptions"
+if [ -n "${PHX_VCN_FW_HEADER:-}" ]; then
+  CXXFLAGS="$CXXFLAGS -include $PHX_VCN_FW_HEADER"
+fi
 
 echo "CC  kmod_info.c"
 clang -x c $CFLAGS -c "$HERE/kmod_info.c" -o "$OBJ/kmod_info.o"
