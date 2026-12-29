@@ -313,6 +313,7 @@ def main() -> int:
 
         binary = tmp / "test_item323_objc_strict_compute"
         long_cmd = [cc, "-arch", "x86_64", str(test_obj), str(dev_obj), str(loader_obj)]
+        long_cmd += [str(SRC / "nvmtl_native_objc_bridge.c"), str(SRC / "nvmtl_native_resource_bridge.c"), str(SRC / "nvmtl_native_submit_bridge.c")]
         long_cmd += [str(o) for o in objs]
         long_cmd += ["-framework", "CoreFoundation", "-framework", "Foundation",
                      "-framework", "IOKit", "-framework", "IOSurface", "-framework", "Metal",

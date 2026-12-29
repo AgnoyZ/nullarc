@@ -3,7 +3,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "nvmtl_native_objc_bridge.h"
+/* NVMTLDevice.m also includes nvmtl_compute_backend.h, whose independent
+ * fallback enum owns NVMTL_NATIVE_OK.  Rename the device status enumerator
+ * while importing its declarations so the two status domains can coexist in
+ * the umbrella translation unit. */
+#define NVMTL_NATIVE_OK NVMTL_DEVICE_STATUS_OK
 #include "nvmtl_native_device.h"
+#undef NVMTL_NATIVE_OK
 #include "nvmtl_native_heap.h"
 #include "nvmtl_native_sync.h"
 #include "nvmtl_native_iosurface_vmidb.h"
