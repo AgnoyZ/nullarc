@@ -125,7 +125,9 @@ int main(void)
     assert(setenv("NVMTL_AIR_NIR_DYLIB", corrupt_path, 1) == 0);
     nvmtl_air_nir_loader_reset();
     nvmtl_air_nir_strict_selection_push();
-    assert(nvmtl_air_nir_compile(compute_ir, &missing_opts, &missing_result, compile_error, sizeof compile_error) == NVMTL_AIR_NIR_ERR_ABI);
+    nvmtl_air_nir_graphics_opts missing_gfx_opts = { .stage = NULLARC_AIR_NIR_STAGE_VERTEX, .wave_size = 32u };
+    nullarc_air_nir_graphics_result_t missing_gfx_result;
+    assert(nvmtl_air_nir_compile_graphics(vertex_ir, &missing_gfx_opts, &missing_gfx_result, compile_error, sizeof compile_error) == NVMTL_AIR_NIR_ERR_ABI);
     nvmtl_air_nir_strict_selection_pop();
     assert(setenv("NVMTL_AIR_NIR_DYLIB", air_nir_path, 1) == 0);
     nvmtl_air_nir_loader_reset();
