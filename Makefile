@@ -2335,7 +2335,7 @@ CORE_COMMON_C  := src/common/phx_ctx_recovery.c
 CORE_COMMON_O  := $(CORE_BIN_DIR)/phx_ctx_recovery.o
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
                   $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp) \
-                  $(wildcard $(CORE_DIR)/ip/*.cpp) $(filter-out $(CORE_DIR)/vcn/phx_vcn_embedded_fw.cpp,$(wildcard $(CORE_DIR)/vcn/*.cpp)) \
+                  $(filter-out $(CORE_DIR)/ip/boot_fw_embedded.cpp,$(wildcard $(CORE_DIR)/ip/*.cpp)) $(filter-out $(CORE_DIR)/vcn/phx_vcn_embedded_fw.cpp,$(wildcard $(CORE_DIR)/vcn/*.cpp)) \
                   $(CORE_COMMON_O)
 
 $(CORE_COMMON_O): $(CORE_COMMON_C) src/common/phx_ctx_recovery.h | $(CORE_BIN_DIR)
@@ -2366,7 +2366,7 @@ CORE_UNIT_TESTS += test_k3_fault_isolation
 CORE_UNIT_TESTS += test_k2_priority_sched
 CORE_UNIT_TESTS += test_k1_mm_gpuvm
 CORE_UNIT_TESTS += test_phx_pm_policy
-CORE_UNIT_TESTS += test_phx_selfstart_policy
+CORE_UNIT_TESTS += test_phx_selfstart_policy test_boot_fw_embedded
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn tsan_log_ring tsan_k3_fault_isolation tsan_k2_priority_sched tsan_k1_mm_gpuvm
 
@@ -2441,6 +2441,9 @@ $(CORE_BIN_DIR)/test_phx_pm_policy: tests/core/test_phx_pm_policy.cpp src/phxbri
 $(CORE_BIN_DIR)/test_phx_selfstart_policy: tests/core/test_phx_selfstart_policy.cpp src/phxbringup/core/boot/phx_selfstart_policy.cpp | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $^ -o $@
 
+$(CORE_BIN_DIR)/test_boot_fw_embedded: tests/core/test_boot_fw_embedded.cpp src/phxbringup/core/ip/boot_fw_embedded.cpp $(BOOT_FW_HEADER) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -DPHX_BOOT_FW_HEADER_INCLUDED -include $(BOOT_FW_HEADER) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $(filter %.cpp,$^) -lz -o $@
+
 $(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) $(CORE_COMMON_O_TSAN) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(filter-out $(CORE_COMMON_O),$(CORE_SIM)) $(CORE_COMMON_O_TSAN) -lpthread -o $@
 
@@ -2472,7 +2475,7 @@ test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
 # -fno-strict-aliasing is XNU/Linux kernel build hygiene, defence in depth: the typed table copies in the core are
 # TBAA-clean by construction and the -O2 test_smu13_dpm gate proves it with strict aliasing enabled.
 CORE_KERNEL_SRCS := $(sort $(wildcard $(CORE_DIR)/mm/*.cpp) $(wildcard $(CORE_DIR)/vm/*.cpp) \
-                           $(wildcard $(CORE_DIR)/sched/*.cpp) $(wildcard $(CORE_DIR)/ip/*.cpp) \
+                           $(wildcard $(CORE_DIR)/sched/*.cpp) $(filter-out $(CORE_DIR)/ip/boot_fw_embedded.cpp,$(wildcard $(CORE_DIR)/ip/*.cpp)) \
                            $(wildcard $(CORE_DIR)/vcn/*.cpp)) $(CORE_DIR)/backend_iokit.cpp
 CORE_KERNEL_OBJS := $(CORE_KERNEL_SRCS)
 CORE_KEXT_DIR    := build/core-kext
