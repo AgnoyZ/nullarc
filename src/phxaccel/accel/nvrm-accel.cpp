@@ -54,6 +54,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include "phx_dcn_handoff.h"    // isScaledHidpiBacking / scaledAsleepNoOp: the scaled layout rule
 #include "phx_zc_async.h"       // Layer 3: the host-testable PhxAMDFB asynchronous flip state machine
 #include "phx_zc_policy.h"
+#include "phx_m2_arm_policy.h"
 #include "phxfb_10bit.h"        // Item #47: CPU-copy modes for the 8/10-bit scanout depth
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
@@ -64,6 +65,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <sys/sysctl.h>
 #include <libkern/OSAtomic.h>
 extern int gPhxZeroCopy;
+extern "C" void phxM2NoteManualOverride();
 extern int gPhxZcAsync;   // phxfb.cpp: debug.phxfb_zc_async, default 0
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
@@ -125,6 +127,7 @@ static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeall
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
 static void nvaccelInstallSysctl(void);
 static int gNvAccelArmed = 0;
+static volatile bool gNvAccelRegistered = false;
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
 // a headless GPU hands frames to another GPU's WindowServer through system memory, so IOSurfaces must be copied out.
 static int gNvHeadless = 0;
@@ -1079,7 +1082,9 @@ public:
             // accelerator that does not wait, that mark would let a CPU lock or a copied present read a surface before
             // its pixels landed, so the plugin keeps marking them after the GPU finishes.
             setProperty("NVAccelSurfaceWait", 1ULL, 32);
-            registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
+            registerService();
+            gNvAccelRegistered = true;
+            ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
             for (unsigned i = 0; i < NV_CARRIERS; i++) {
                 IOAccelNVRMCarrier *c = OSTypeAlloc(IOAccelNVRMCarrier);
@@ -1741,6 +1746,7 @@ static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
     int v = gNvIop;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    phxM2NoteManualOverride();
     NVAccel *a = NVAccel::gAccel;
     if (!a) return ENXIO;
     if (v) {
@@ -1768,6 +1774,7 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
     int v = gNvAccelArmed;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    phxM2NoteManualOverride();
     NVAccel::triggerFromSysctl(v);
     return 0;
 }
@@ -1873,6 +1880,27 @@ static SInt64 gCntIopFlipHit, gCntIopFlipMiss;
 NVACCEL_CNT(nvaccel_iop_flip_hit,     gCntIopFlipHit,     "swaps resolved from the cache (no accelerator lock)");
 NVACCEL_CNT(nvaccel_iop_flip_miss,    gCntIopFlipMiss,    "swaps that resolved under the accelerator lock");
 static int    gIopAsync = 1;
+extern "C" bool phxAccelNmxRegistered() { return gNvAccelRegistered && NVAccel::gAccel != nullptr; }
+extern "C" void phxAccelSetIopTuning(int sse, int vsync) {
+    __atomic_store_n(&gIopSse, sse ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIopVsync, vsync ? 1 : 0, __ATOMIC_RELEASE);
+}
+extern "C" bool phxAccelApplyM2Sequence() {
+    __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIopFlip, 0, __ATOMIC_RELEASE);
+    (void)phxAccelIopAsyncDrainAll();
+    if (!NVAccel::gAccel) return false;
+    NVAccel::gAccel->triggerFromSysctl(1);
+    OSDictionary *d = OSDictionary::withCapacity(2);
+    if (!d) return false;
+    d->setObject("DisplayPipeSupported", kOSBooleanTrue);
+    d->setObject("TransactionsSupported", kOSBooleanTrue);
+    NVAccel::gAccel->setProperty("IOAccelDisplayPipeCapabilities", d);
+    d->release();
+    gNvIop = 1;
+    NVAccel::gAccel->triggerFromSysctl(3);
+    return gNvAccelArmed != 0;
+}
 extern "C" void phxAccelApplyIopBridge(uint32_t mask)
 {
     const int flip = (mask & PHX_ZC_LAYER2) ? 1 : 0;

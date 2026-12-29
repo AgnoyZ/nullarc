@@ -23,6 +23,8 @@
 #include <libkern/locks.h>
 #include <libkern/c++/OSData.h>
 #include <sys/sysctl.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <sys/errno.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
@@ -43,8 +45,25 @@
 #include "phx_hidpi_present.h"
 #include "phx_zc_policy.h"
 #include "phx_m2_boot_policy.h"
+#include "phx_m2_arm_policy.h"
 
 static volatile int gPhxM2BootMode = 0;
+static phx::m2::ArmPolicy gPhxM2ArmPolicy;
+static volatile bool gPhxM2ManualOverride = false;
+static volatile bool gPhxM2ArmCompleted = false;
+static volatile bool gPhxM2ArmSucceeded = false;
+static volatile bool gPhxM2Fault = false;
+
+extern "C" bool phxAccelNmxRegistered();
+extern "C" bool phxAccelApplyM2Sequence();
+extern "C" bool phxAgdcAutoArm();
+extern "C" bool phxHoldIsActive();
+extern "C" bool phxHoldAutoRelease();
+extern "C" void phxAccelSetIopTuning(int sse, int vsync);
+extern "C" void phxM2NoteManualOverride() { gPhxM2ManualOverride = true; }
+static void phxfb_m2_poll(thread_call_param_t, thread_call_param_t);
+static void phxfb_start_m2_poll();
+static void phxfb_stop_m2_poll();
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -65,6 +84,9 @@ static int gAlias = 1;
 SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 0,
            "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
 int gPhxZeroCopy = 0;
+static thread_call_t gPhxM2PollCall = nullptr;
+static volatile bool gPhxM2PollStopping = false;
+static volatile uint32_t gPhxM2PollBusy = 0;
 // Item #47: opt-in 30-bit SDR (ARGB2101010). DEFAULT OFF. With this 0 the framebuffer
 // advertises exactly the origin/main depth table and every present path keeps narrowing l10r,
 // so the proven 8-bit stack is unchanged. Turn it on with -phxfb10bit / phxfb10bit=1 or
@@ -2890,7 +2912,6 @@ private:
     static void vblFire(OSObject *p0, IOTimerEventSource *) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
         if (__atomic_load_n(&me->fStopping, __ATOMIC_ACQUIRE)) return;
-        phxfb_refresh_bringup_policy();
         const uint64_t at = mach_absolute_time(), due = me->fVblNext;
         uint64_t near; nanoseconds_to_absolutetime(50000, &near);
         if (gVblStaged && due > at + near) { me->fVblTimer->wakeAtTime(due); return; }   // an early stage
@@ -4809,8 +4830,14 @@ bool PhxAMDFB::start(IOService *provider)
     if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) strlcat(policyArgs, "-phxfboff ", sizeof policyArgs);
     if (PE_parse_boot_argn("-phxfb_m1", arg, sizeof arg)) strlcat(policyArgs, "-phxfb_m1 ", sizeof policyArgs);
     if (PE_parse_boot_argn("-phxfb_nvram_arm", arg, sizeof arg)) strlcat(policyArgs, "-phxfb_nvram_arm ", sizeof policyArgs);
+    if (PE_parse_boot_argn("-phxselfstart_off", arg, sizeof arg)) strlcat(policyArgs, "-phxselfstart_off ", sizeof policyArgs);
     phxAccelZcPolicyInit(policyArgs);
     const phx::fb::M2BootPolicy bootPolicy = phx::fb::resolveM2BootPolicy(policyArgs);
+    gPhxM2ArmPolicy = phx::m2::ArmPolicy(policyArgs);
+    gPhxM2ManualOverride = false;
+    gPhxM2ArmCompleted = false;
+    gPhxM2ArmSucceeded = false;
+    gPhxM2Fault = false;
     if (!bootPolicy.startFramebuffer) { PFBLOG("rescue policy selected M1 firmware framebuffer"); return false; }
     setProperty("phxfb-boot-mode", static_cast<unsigned long long>(bootPolicy.mode), 32);
     __atomic_store_n(&gPhxM2BootMode, static_cast<int>(bootPolicy.mode), __ATOMIC_RELEASE);
@@ -5071,7 +5098,6 @@ bool PhxAMDFB::start(IOService *provider)
     captureTenBitDcnLocked();
     IOLockUnlock(fZcLock);
     __atomic_store_n(&gPhxFbInstance, this, __ATOMIC_RELEASE);
-    phxfb_refresh_bringup_policy();
     __atomic_store_n(&fStarted, true, __ATOMIC_RELEASE);
     publishTenBitState();
     publishDrrState();
@@ -5081,6 +5107,7 @@ bool PhxAMDFB::start(IOService *provider)
     // initialised yet (a no-op); after a stop/restart of the same kext instance it releases the
     // hold that kept the torn-down scanout safe. A fresh instance must not inherit it.
     if (phxAccelIopAsyncReady()) phxAccelIopAsyncResumeAll();
+    phxfb_start_m2_poll();
     PFBLOG("panel published: %ux%u row %u at 0x%llx (vbl timer %s)", fWidth, fHeight, fRowBytes,
            (unsigned long long)fBase, fVblTimer ? "running" : "MISSING");
     return true;
@@ -5088,6 +5115,7 @@ bool PhxAMDFB::start(IOService *provider)
 
 void PhxAMDFB::stop(IOService *provider)
 {
+    phxfb_stop_m2_poll();
     __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
     __atomic_store_n(&fStarted, false, __ATOMIC_RELEASE);
     // Layer 3: prove no asynchronous flip is in flight or can program before the scanout and
@@ -5405,16 +5433,7 @@ static bool phxfb_copy_u32(IOService *service, const char *name, uint32_t *value
 
 void phxfb_refresh_bringup_policy() {
     static volatile uint32_t refreshBusy = 0;
-    static uint64_t lastPoll = 0;
-    uint64_t now = mach_absolute_time();
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(1000000000ull, &interval);
     if (!__sync_bool_compare_and_swap(&refreshBusy, 0, 1)) return;
-    if (lastPoll && now - lastPoll < interval) {
-        __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE);
-        return;
-    }
-    lastPoll = now;
     OSDictionary *matching = IOService::serviceMatching("PhxBringup");
     if (!matching) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
     IOService *service = IOService::copyMatchingService(matching);
@@ -5427,6 +5446,45 @@ void phxfb_refresh_bringup_policy() {
                           phxfb_copy_u32(service, "phx-sdma-faults", &sdmaFaults);
     service->release();
     if (!complete) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }
+    // Any reported bring-up fault keeps the policy fail-closed. The counters
+    // are monotonic for this boot, so a transient observation cannot clear a
+    // latched failure on a later refresh.
+    if (ringFaults || sdmaFaults) gPhxM2Fault = true;
+    PhxAMDFB *currentFb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    IOService *provider = currentFb ? currentFb->getProvider() : nullptr;
+    OSObject *claimedObject = provider ? provider->copyProperty("nmxgpu-claimed") : nullptr;
+    OSNumber *claimedNumber = OSDynamicCast(OSNumber, claimedObject);
+    const bool claimed = claimedObject == kOSBooleanTrue ||
+        (claimedNumber && claimedNumber->unsigned32BitValue() != 0);
+    OSSafeReleaseNULL(claimedObject);
+    phx::m2::Inputs armInputs{};
+    armInputs.m2BootAllowed = __atomic_load_n(&gPhxM2BootMode, __ATOMIC_ACQUIRE) == static_cast<int>(phx::fb::M2BootMode::M2Default);
+    armInputs.bringupBooted = boot == 2u;
+    armInputs.bringupClaimed = claimed;
+    armInputs.accelRegistered = phxAccelNmxRegistered();
+    armInputs.framebufferReady = currentFb != nullptr;
+    armInputs.holdActive = phxHoldIsActive();
+    armInputs.faultObserved = gPhxM2Fault;
+    armInputs.manualOverride = gPhxM2ManualOverride;
+    armInputs.armCompleted = gPhxM2ArmCompleted;
+    armInputs.armSucceeded = gPhxM2ArmSucceeded;
+    const phx::m2::Action armAction = gPhxM2ArmPolicy.tick(armInputs);
+    if (currentFb) currentFb->setProperty("phx-m2-auto-arm", gPhxM2ArmPolicy.status());
+    if (armAction == phx::m2::Action::ArmM2) {
+        // The helper uses the same state setters as the existing sysctls and
+        // preserves the Z1/Z4 bridge, which is refreshed after this block.
+        gPhxM2ArmSucceeded = phxAccelApplyM2Sequence() && phxAgdcAutoArm();
+        if (gPhxM2ArmSucceeded) {
+            // The audited order puts AGDC creation ahead of the final SSE and
+            // VBL completion gates. This keeps the display machine visible
+            // before copied-frame completion is enabled.
+            phxAccelSetIopTuning(1, 1);
+        }
+        gPhxM2ArmCompleted = true;
+        if (currentFb) currentFb->setProperty("phx-m2-auto-arm", gPhxM2ArmSucceeded ? "armed" : "failed");
+    } else if (armAction == phx::m2::Action::ReleaseHold) {
+        if (phxHoldAutoRelease() && currentFb) currentFb->setProperty("phx-m2-auto-arm", "hold-released");
+    }
     PhxAccelZcInputs inputs{};
     inputs.surface_share_ready = surface;
     inputs.m2_active = boot == 2u;
@@ -5451,6 +5509,46 @@ void phxfb_refresh_bringup_policy() {
         fb->hwCursorGateSet(true);
     }
     __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE);
+}
+
+static void phxfb_m2_poll(thread_call_param_t, thread_call_param_t)
+{
+    __atomic_add_fetch(&gPhxM2PollBusy, 1, __ATOMIC_ACQ_REL);
+    if (!gPhxM2PollStopping) {
+        phxfb_refresh_bringup_policy();
+        const phx::m2::State state = gPhxM2ArmPolicy.state();
+        const bool terminal = state == phx::m2::State::HoldReleased ||
+            state == phx::m2::State::Suppressed || state == phx::m2::State::LatchedFailed;
+        const uint32_t interval = (!terminal && phxHoldIsActive()) ? 200u : 1000u;
+        if (!gPhxM2PollStopping) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(interval, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(gPhxM2PollCall, deadline);
+        }
+    }
+    __atomic_sub_fetch(&gPhxM2PollBusy, 1, __ATOMIC_ACQ_REL);
+}
+
+static void phxfb_start_m2_poll()
+{
+    if (gPhxM2PollCall) return;
+    gPhxM2PollStopping = false;
+    gPhxM2PollCall = thread_call_allocate(phxfb_m2_poll, nullptr);
+    if (!gPhxM2PollCall) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(gPhxM2PollCall, deadline);
+}
+
+static void phxfb_stop_m2_poll()
+{
+    __atomic_store_n(&gPhxM2PollStopping, true, __ATOMIC_RELEASE);
+    if (!gPhxM2PollCall) return;
+    thread_call_cancel(gPhxM2PollCall);
+    while (__atomic_load_n(&gPhxM2PollBusy, __ATOMIC_ACQUIRE) != 0) IOSleep(1);
+    thread_call_cancel(gPhxM2PollCall);
+    thread_call_free(gPhxM2PollCall);
+    gPhxM2PollCall = nullptr;
 }
 
 static int phxfb_m2_boot_mode_sysctl SYSCTL_HANDLER_ARGS
