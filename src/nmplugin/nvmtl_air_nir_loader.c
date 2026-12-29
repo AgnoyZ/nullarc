@@ -726,7 +726,13 @@ static int validate_fc_specs_arg(const nullarc_air_nir_fc_spec_t *fc_specs, uint
 const char *nvmtl_air_nir_dylib_path(void)
 {
     const char *p = getenv(NVMTL_AIR_NIR_ENV_DYLIB);
-    return (p && p[0]) ? p : NVMTL_AIR_NIR_DEFAULT_DYLIB;
+    return (p && p[0]) ? p : NVMTL_AIR_NIR_BUNDLE_DYLIB;
+}
+
+static int loader_has_explicit_path(void)
+{
+    const char *p = getenv(NVMTL_AIR_NIR_ENV_DYLIB);
+    return p && p[0];
 }
 
 void nvmtl_air_nir_telemetry_reset(void)
@@ -807,14 +813,29 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
     if (g_loader.handle)
         loader_unload_locked();
 
-    dlerror();
-    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    const char *de = dlerror();
+    const char *candidates[3] = { path, NVMTL_AIR_NIR_DEFAULT_DYLIB, NVMTL_AIR_NIR_LEGACY_DYLIB };
+    const size_t candidate_count = loader_has_explicit_path() ? 1u : 3u;
+    void *h = NULL;
+    const char *de = NULL;
+    const char *loaded_path = path;
+    char last_error[512] = {0};
+    for (size_t i = 0; i < candidate_count; i++) {
+        if (i && strcmp(candidates[i], candidates[i - 1u]) == 0)
+            continue;
+        dlerror();
+        h = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        de = dlerror();
+        if (h) {
+            loaded_path = candidates[i];
+            break;
+        }
+        snprintf(last_error, sizeof last_error, "%s", de ? de : "unknown error");
+    }
     if (!h) {
         g_loader.tel.dlopen_failures++;
         g_loader.tel.fallbacks++;
         char buf[512];
-        snprintf(buf, sizeof buf, "dlopen failed for %s: %s", path, de ? de : "unknown error");
+        snprintf(buf, sizeof buf, "dlopen failed for canonical compiler paths: %s", last_error);
         set_err(err, err_len, buf);
         return NVMTL_AIR_NIR_ERR_DLOPEN;
     }
@@ -822,12 +843,25 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
     nullarc_abi_version_fn version = NULL;
     nullarc_compile_fn compile = NULL;
     nullarc_result_free_fn result_free = NULL;
+    nullarc_gfx_abi_version_fn gfx_version = NULL;
+    nullarc_gfx_compile_fn gfx_compile = NULL;
+    nullarc_gfx_result_free_fn gfx_result_free = NULL;
     if (!loader_load_symbol(h, "nullarc_air_nir_abi_version", &version, sizeof version) ||
         !loader_load_symbol(h, "nullarc_air_nir_compile", &compile, sizeof compile) ||
-        !loader_load_symbol(h, "nullarc_air_nir_result_free", &result_free, sizeof result_free)) {
+        !loader_load_symbol(h, "nullarc_air_nir_result_free", &result_free, sizeof result_free) ||
+        !loader_load_symbol(h, "nullarc_air_nir_graphics_abi_version", &gfx_version, sizeof gfx_version) ||
+        !loader_load_symbol(h, "nullarc_air_nir_compile_graphics", &gfx_compile, sizeof gfx_compile) ||
+        !loader_load_symbol(h, "nullarc_air_nir_free_graphics_result", &gfx_result_free, sizeof gfx_result_free)) {
         g_loader.tel.abi_mismatches++;
         g_loader.tel.fallbacks++;
         set_err(err, err_len, "dylib is missing one or more of the required ABI symbols");
+        dlclose(h);
+        return NVMTL_AIR_NIR_ERR_ABI;
+    }
+    if (gfx_version() != 2u) {
+        g_loader.tel.abi_mismatches++;
+        g_loader.tel.fallbacks++;
+        set_err(err, err_len, "dylib graphics ABI version does not match version 2");
         dlclose(h);
         return NVMTL_AIR_NIR_ERR_ABI;
     }
@@ -845,10 +879,14 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
     }
 
     g_loader.handle = h;
-    snprintf(g_loader.path, sizeof g_loader.path, "%s", path);
+    snprintf(g_loader.path, sizeof g_loader.path, "%s", loaded_path);
     g_loader.version = version;
     g_loader.compile = compile;
     g_loader.result_free = result_free;
+    g_loader.gfx_version = gfx_version;
+    g_loader.gfx_compile = gfx_compile;
+    g_loader.gfx_result_free = gfx_result_free;
+    g_loader.gfx_probe_state = 1;
     g_loader.tel.dlopen_ok++;
     return NVMTL_AIR_NIR_OK;
 }
