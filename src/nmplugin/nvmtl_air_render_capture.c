@@ -559,6 +559,7 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
                               info.vs.vs_has_attr_ring == 0u &&
                               info.ps.num_inputs == 0u);
     const int interp_iface = (vs_exports == 1u && ps_inputs == 1u &&
+                              info.ps.num_inputs == info.vs.vs_param_exports &&
                               info.vs.num_outputs == 2u &&
                               info.vs.vs_has_attr_ring == 1u &&
                               info.vs.attr_ring_sgpr_offset == 2u &&
@@ -738,7 +739,8 @@ void nvmtl_air_render_capture_destroy(nvmtl_air_render_capture_t *c)
 int nvmtl_air_render_capture_resource_add(nvmtl_air_render_capture_t *c,
                                           uint64_t id, uint64_t base, uint64_t length)
 {
-    if (!c || !id || !base || !length) return NVMTL_AIR_RENDER_ERR_ARG;
+    if (!c || !id || !base || !length || length > UINT64_MAX - base)
+        return NVMTL_AIR_RENDER_ERR_ARG;
     rp_resource_t *r = rp_resource_find(c->resources, id);
     if (r) {
         if (!rp_resource_live(r)) return NVMTL_AIR_RENDER_ERR_RESOURCE_LIFETIME;
@@ -1120,6 +1122,11 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     if (p->info.has_vertex_buffer) {
         const uint32_t bidx = p->info.vertex_buffer_binding;
         const uint32_t align = p->info.vertex_buffer_type_align;
+        if (p->info.vertex_buffer_type_size == 0u ||
+            (uint64_t)vertex_count > UINT64_MAX / p->info.vertex_buffer_type_size) {
+            rp_err(err, err_len, "vertex buffer draw range overflows");
+            return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
+        }
         const uint64_t required = (uint64_t)p->info.vertex_buffer_type_size *
                                   (uint64_t)vertex_count;
         if (bidx >= NVMTL_AIR_RENDER_MAX_BINDINGS || !c->vbinds[bidx].bound) {
@@ -1132,7 +1139,8 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
             rp_err(err, err_len, "bound vertex buffer resource lifetime is not live");
             return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
         }
-        if (align == 0u || (vb->offset & (uint64_t)(align - 1u)) != 0u) {
+        if (align == 0u || (align & (align - 1u)) != 0u ||
+            (vb->offset & (uint64_t)(align - 1u)) != 0u) {
             rp_err(err, err_len, "vertex buffer offset %llu is not aligned to %u",
                    (unsigned long long)vb->offset, align);
             return NVMTL_AIR_RENDER_ERR_BIND_ALIGN;

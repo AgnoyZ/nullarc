@@ -307,10 +307,28 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
     return 1;
 }
 
-int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
-                                      uint32_t stage, const char *entry_name,
-                                      const char *cache_dir, uint32_t options,
-                                      nvmtl_air_strict_compile_result_t *result)
+static int sc_validate_fc_specs(const nullarc_air_nir_fc_spec_t *specs, uint32_t count)
+{
+    if (count > NULLARC_AIR_NIR_MAX_FC_SPECS || (count != 0u && !specs))
+        return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const nullarc_air_nir_fc_spec_t *spec = &specs[i];
+        const uint32_t expected = nvmtl_air_nir_fc_type_bytes(spec->data_type);
+        if (spec->reserved != 0u || spec->data_type == 0u || expected == 0u ||
+            spec->byte_size != expected)
+            return 0;
+        for (uint32_t j = 0; j < i; j++)
+            if (specs[j].index == spec->index) return 0;
+    }
+    return 1;
+}
+
+int nvmtl_air_strict_compile_expected_fc(const uint8_t *air, size_t air_size,
+                                         uint32_t stage, const char *entry_name,
+                                         const char *cache_dir, uint32_t options,
+                                         const nullarc_air_nir_fc_spec_t *fc_specs,
+                                         uint32_t fc_spec_count, const char *fc_spec_str,
+                                         nvmtl_air_strict_compile_result_t *result)
 {
     if (!result) return NVMTL_AIR_GATEWAY_ERR_ARG;
     memset(result, 0, sizeof *result);
@@ -318,6 +336,13 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
         result->status = NVMTL_AIR_GATEWAY_ERR_ARG;
         result->text.status = NVMTL_AIR_GATEWAY_ERR_ARG;
         result->text.diag.status = NVMTL_AIR_GATEWAY_ERR_ARG;
+        return result->status;
+    }
+    if (!sc_validate_fc_specs(fc_specs, fc_spec_count)) {
+        result->status = NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+        result->native_status = result->status;
+        snprintf(result->native_error, sizeof result->native_error,
+                 "strict compile function constant table is invalid");
         return result->status;
     }
 
@@ -344,7 +369,7 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
         opts.flags = 0u;
         nvmtl_air_nir_strict_selection_push();
         const int nrc = nvmtl_air_nir_compile_ex(
-            result->text.gw.text, &opts, NULL, 0u, NULL, &result->compute,
+            result->text.gw.text, &opts, fc_specs, fc_spec_count, fc_spec_str, &result->compute,
             result->native_error, sizeof result->native_error);
         nvmtl_air_nir_strict_selection_pop();
         result->native_status = nrc;
@@ -384,7 +409,7 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
         opts.flags = 0u;
         nvmtl_air_nir_strict_selection_push();
         const int nrc = nvmtl_air_nir_compile_graphics_ex(
-            result->text.gw.text, &opts, NULL, 0u, NULL, &result->graphics,
+            result->text.gw.text, &opts, fc_specs, fc_spec_count, fc_spec_str, &result->graphics,
             result->native_error, sizeof result->native_error);
         nvmtl_air_nir_strict_selection_pop();
         result->native_status = nrc;
@@ -424,6 +449,15 @@ int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
 
     result->status = NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE;
     return result->status;
+}
+
+int nvmtl_air_strict_compile_expected(const uint8_t *air, size_t air_size,
+                                      uint32_t stage, const char *entry_name,
+                                      const char *cache_dir, uint32_t options,
+                                      nvmtl_air_strict_compile_result_t *result)
+{
+    return nvmtl_air_strict_compile_expected_fc(air, air_size, stage, entry_name,
+                                                cache_dir, options, NULL, 0u, NULL, result);
 }
 
 static void sc_put_arr32(uint8_t *base, size_t offset, const uint32_t *vals,
