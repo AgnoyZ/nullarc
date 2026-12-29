@@ -16,19 +16,26 @@ extern "C" {
 typedef struct nvmtl_submit_queue nvmtl_submit_queue;
 typedef struct nvmtl_submit_command_buffer nvmtl_submit_command_buffer;
 typedef struct nvmtl_submit_pipeline nvmtl_submit_pipeline;
+typedef enum { NVMTL_SUBMIT_COMPUTE = 1, NVMTL_SUBMIT_RENDER = 2, NVMTL_SUBMIT_BLIT = 3,
+               NVMTL_SUBMIT_SYNC = 4, NVMTL_SUBMIT_PRESENT = 5 } nvmtl_submit_operation_kind;
 
 typedef void (*nvmtl_submit_completion_fn)(void *context, nvmtl_native_status status, uint64_t sequence);
 
 typedef struct {
+    nvmtl_submit_operation_kind operation_kind;
     nvmtl_native_queue_kind kind;
     const uint32_t *pm4;
     uint32_t pm4_dwords;
     const uint64_t *bo_handles;
     uint32_t bo_count;
+    uint64_t retained_bo_handles[NVMTL_NATIVE_SCHED_MAX_PINNED_BOS];
     uint32_t wave_size;
     uint32_t threads_per_group;
     uint32_t grid[3];
+    uint32_t owns_pm4;
 } nvmtl_submit_operation;
+
+typedef struct { uint64_t handle, gpu_va, size; void *cpu_ptr; } nvmtl_submit_resource;
 
 typedef struct {
     const char *air_ir;
@@ -37,6 +44,14 @@ typedef struct {
     uint32_t wave_size;
     uint32_t descriptor_supported;
 } nvmtl_submit_pipeline_desc;
+
+typedef struct {
+    const char *vertex_air_ir;
+    const char *fragment_air_ir;
+    uint32_t color_format;
+    uint32_t depth_format;
+    uint32_t descriptor_supported;
+} nvmtl_submit_render_pipeline_desc;
 
 nvmtl_native_status nvmtl_submit_queue_create(nvmtl_strict_device_ctx_t *device,
                                               const nvmtl_native_cmdsched_config *config,
@@ -47,17 +62,39 @@ nvmtl_native_status nvmtl_submit_command_buffer_create(nvmtl_submit_queue *queue
 nvmtl_native_status nvmtl_submit_command_buffer_begin(nvmtl_submit_command_buffer *buffer);
 nvmtl_native_status nvmtl_submit_command_buffer_record(nvmtl_submit_command_buffer *buffer,
                                                        const nvmtl_submit_operation *operation);
+nvmtl_native_status nvmtl_submit_encoder_record(nvmtl_submit_command_buffer *buffer,
+                                                nvmtl_submit_operation_kind kind,
+                                                const uint32_t *pm4, uint32_t pm4_dwords,
+                                                const uint64_t *bo_handles, uint32_t bo_count,
+                                                uint32_t wave_size);
+nvmtl_native_status nvmtl_submit_blit_fill(nvmtl_submit_command_buffer *buffer,
+                                           const nvmtl_submit_resource *destination,
+                                           uint64_t offset, uint64_t length, uint8_t value);
+nvmtl_native_status nvmtl_submit_blit_copy(nvmtl_submit_command_buffer *buffer,
+                                           const nvmtl_submit_resource *source, uint64_t source_offset,
+                                           const nvmtl_submit_resource *destination, uint64_t destination_offset,
+                                           uint64_t length);
+nvmtl_native_status nvmtl_submit_present_record(nvmtl_submit_command_buffer *buffer,
+                                                const uint32_t *present_pm4, uint32_t pm4_dwords,
+                                                uint64_t drawable_bo_handle);
 nvmtl_native_status nvmtl_submit_command_buffer_commit(nvmtl_submit_command_buffer *buffer,
                                                         nvmtl_submit_completion_fn completion,
                                                         void *context, uint64_t *out_sequence);
 nvmtl_native_status nvmtl_submit_command_buffer_wait_completed(nvmtl_submit_command_buffer *buffer,
                                                                uint64_t timeout_ns);
 void nvmtl_submit_command_buffer_destroy(nvmtl_submit_command_buffer *buffer);
-nvmtl_native_status nvmtl_submit_pipeline_compile(const nvmtl_submit_pipeline_desc *desc,
+nvmtl_native_status nvmtl_submit_pipeline_compile(nvmtl_submit_queue *queue,
+                                                  const nvmtl_submit_pipeline_desc *desc,
                                                   nvmtl_submit_pipeline **out_pipeline,
                                                   char *error, size_t error_size);
+nvmtl_native_status nvmtl_submit_render_pipeline_compile(nvmtl_submit_queue *queue,
+                                                         const nvmtl_submit_render_pipeline_desc *desc,
+                                                         nvmtl_submit_pipeline **out_pipeline,
+                                                         char *error, size_t error_size);
 void nvmtl_submit_pipeline_destroy(nvmtl_submit_pipeline *pipeline);
 const uint8_t *nvmtl_submit_pipeline_isa(const nvmtl_submit_pipeline *pipeline, size_t *out_bytes);
+uint64_t nvmtl_submit_pipeline_isa_gpuva(const nvmtl_submit_pipeline *pipeline);
+uint64_t nvmtl_submit_pipeline_fragment_gpuva(const nvmtl_submit_pipeline *pipeline);
 
 #ifdef __cplusplus
 }
