@@ -96,6 +96,18 @@ PHX_VCN_PLUGIN_EXPORT int PhxVcnPluginProcessAllowed(const char *process_name) {
     return 1;
 }
 
+PHX_VCN_PLUGIN_EXPORT int PhxVcnPluginEncoderProcessAllowed(const char *process_name) {
+    if (!process_name || !process_name[0] || strcmp(process_name, "WindowServer") == 0 ||
+        strcmp(process_name, "VTDecoderXPCService") == 0)
+        return 0;
+    return 1;
+}
+
+PHX_VCN_PLUGIN_EXPORT int PhxVcnPluginEncoderEnabled(void) {
+    const char *disabled = getenv("PHXVCNVT_NO_ENCODER");
+    return !(disabled && strcmp(disabled, "1") == 0);
+}
+
 // Pure root-owned file + parent directory check, matching NVMTLDevice.m's nvmtl_loadable_root_only.
 // Note: /Library/GPUBundles/nvmtl may be a root-owned symlink into CoreTypes/PhxGPU/nvmtl, so we
 // check the target file itself with lstat() (must be regular, uid 0, no group/other write) AND
@@ -349,6 +361,8 @@ PHX_VCN_PLUGIN_EXPORT OSStatus PhxVcnVideoEncoder_CreateInstance(FourCharCode co
     *instanceOut = NULL;
 
     const char *me = getprogname();
+    if (!PhxVcnPluginEncoderEnabled() || !PhxVcnPluginEncoderProcessAllowed(me))
+        return kPhxVtCouldNotFindEncoderErr;
     if (!PhxVcnPluginEvaluateGateWithConf(me, PHX_VCN_PLUGIN_DEFAULT_CONF, 1))
         return kPhxVtCouldNotFindEncoderErr;
 

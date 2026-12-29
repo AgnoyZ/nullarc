@@ -196,6 +196,19 @@
 				<true/>
 				<key>VTRating</key>
 				<integer>@VT_RATING@</integer>
+				<key>VTQualityRating</key>
+				<integer>90</integer>
+			</dict>
+			<key>SupportedSelectionProperties</key>
+			<dict>
+				<key>ProfileLevel</key>
+				<array>
+					<string>H264_Baseline_AutoLevel</string>
+					<string>H264_Main_AutoLevel</string>
+					<string>H264_High_AutoLevel</string>
+				</array>
+				<key>EnableLowLatencyRateControl</key>
+				<array><true/><false/></array>
 			</dict>
 			<key>VTCodecName</key>
 			<string>H.264</string>
@@ -229,6 +242,20 @@
 				<true/>
 				<key>VTRating</key>
 				<integer>@VT_RATING@</integer>
+				<key>VTQualityRating</key>
+				<integer>90</integer>
+				<key>VTSupportedProfileArray</key>
+				<array><integer>1</integer><integer>2</integer></array>
+			</dict>
+			<key>SupportedSelectionProperties</key>
+			<dict>
+				<key>ProfileLevel</key>
+				<array>
+					<string>HEVC_Main_AutoLevel</string>
+					<string>HEVC_Main10_AutoLevel</string>
+				</array>
+				<key>EnableLowLatencyRateControl</key>
+				<array><true/><false/></array>
 			</dict>
 			<key>VTCodecName</key>
 			<string>HEVC</string>
