@@ -1117,8 +1117,33 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
         }
     }
 
-    copyInputFrame(in);
-    transport_->flushCpuWrites(input_, 0, plan_.inputLumaSize + plan_.inputChromaSize);
+    bool directUploadUsed = false;
+    const bool directEligible = transport_->supportsDirectUpload() &&
+                                (in.format == EncodePixelFormat::Nv12 ||
+                                 in.format == EncodePixelFormat::P010) &&
+                                cfg_.width == plan_.alignedWidth &&
+                                cfg_.height == plan_.alignedHeight &&
+                                in.stride0 == plan_.inputRowBytes &&
+                                in.stride1 == plan_.inputRowBytes &&
+                                in.plane0Bytes >= plan_.inputLumaSize &&
+                                in.plane1Bytes >= plan_.inputChromaSize;
+    Transport::DirectUploadSource directSource{};
+    if (directEligible) {
+        directSource.luma = in.plane0;
+        directSource.lumaBytes = plan_.inputLumaSize;
+        directSource.chroma = in.plane1;
+        directSource.chromaOffsetInSurface = plan_.inputLumaSize;
+        directSource.chromaBytes = plan_.inputChromaSize;
+        directSource.contiguous = (in.plane1 == in.plane0 + plan_.inputLumaSize);
+        transport_->armDirectUpload(&directSource);
+        transport_->flushCpuWrites(input_, 0, plan_.inputLumaSize + plan_.inputChromaSize);
+        transport_->clearDirectUpload();
+        directUploadUsed = directSource.consumed;
+    }
+    if (!directUploadUsed) {
+        copyInputFrame(in);
+        transport_->flushCpuWrites(input_, 0, plan_.inputLumaSize + plan_.inputChromaSize);
+    }
 
     // Clear feedback buffer before submission.
     memset(feedback_.cpu, 0, kFeedbackPartitionBytes);
@@ -1218,6 +1243,7 @@ int EncodeSession::encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &ou
     out.frameIndex = framesEncoded_;
     out.poc = poc;
     out.feedbackStatus = fb[kFeedbackStatusIdx];
+    out.directUploadUsed = directUploadUsed;
 
     // Advance reference/DPB ping-pong state.
     prevRefSlot_ = recIdx;

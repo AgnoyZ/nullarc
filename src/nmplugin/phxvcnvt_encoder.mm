@@ -898,12 +898,16 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
         in.plane1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 1));
         in.stride1 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
+        in.plane0Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
+        in.plane1Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
     } else {
         in.format = phx_vcn::EncodePixelFormat::Nv12;
         in.plane0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 0));
         in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
         in.plane1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 1));
         in.stride1 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
+        in.plane0Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
+        in.plane1Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
     }
 
     phx_vcn::EncodeFrameOutput out{};
