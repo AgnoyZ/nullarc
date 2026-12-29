@@ -52,6 +52,7 @@ struct EncodeConfig {
     uint32_t transferChars = 1;         // H.273 (1 = BT.709)
     uint32_t matrixCoeffs = 1;          // H.273 (1 = BT.709)
     uint32_t waitTimeoutMs = 2000;
+    uint32_t pipelineDepth = 1;
 };
 
 enum class EncodePixelFormat : uint8_t {
@@ -67,8 +68,8 @@ struct EncodeFrameInput {
     const uint8_t *plane1 = nullptr;    // interleaved UV plane (NV12/P010), bytes
     uint32_t stride1 = 0;
     bool forceKeyFrame = false;
-    uint32_t plane0Bytes = 0;
-    uint32_t plane1Bytes = 0;
+    uint64_t plane0Bytes = 0;
+    uint64_t plane1Bytes = 0;
 };
 
 struct EncodeFrameOutput {
@@ -99,6 +100,7 @@ struct EncodeMemoryPlan {
     uint32_t sessionCtxBytes = phx_vcn_enc::kSessionContextSize;
     uint32_t feedbackBytes = 4096u;
     uint64_t totalBytes = 0;
+    uint32_t slotCount = 1;
 };
 
 bool planEncodeMemory(const EncodeConfig &cfg, EncodeMemoryPlan &plan);
@@ -131,12 +133,18 @@ public:
 
     // Encodes one frame synchronously (submit + wait + feedback + bitstream readback).
     int encodeFrame(const EncodeFrameInput &in, EncodeFrameOutput &out);
+    int submitFrame(const EncodeFrameInput &in, uint32_t &slotOut);
+    int collectFrame(uint32_t slot, EncodeFrameOutput &out);
+    uint32_t pendingFrames() const;
+    uint32_t pipelineDepth() const { return cfg_.pipelineDepth; }
 
     // Keep the current reference and elapsed frame count when the caller changes the cap.
     void setGopLength(uint32_t frames) { cfg_.gopLength = frames; }
 
     // Dynamically updates bitrate / rate-control mode mid-session via a VCN RC-reinit IB.
     int reconfigureRateControl(uint32_t bitrateBps, uint32_t maxBitrateBps, RateControlMode mode);
+    int reconfigureRateControl(uint32_t bitrateBps, uint32_t maxBitrateBps, RateControlMode mode,
+                               uint32_t vbvBufferMs, uint32_t fpsNum, uint32_t fpsDen);
 
     bool isOpen() const { return open_; }
     const EncodeConfig &config() const { return cfg_; }
@@ -151,6 +159,7 @@ public:
     const std::vector<uint8_t> &hevcPps() const { return pps_; }
 
 private:
+    int encodeFrameLegacy(const EncodeFrameInput &in, EncodeFrameOutput &out);
     int submitAndWait(const std::vector<uint32_t> &ib);
     int submitInitIb(bool includeSessionInit, bool includePreset);
     void copyInputFrame(const EncodeFrameInput &in);
@@ -181,6 +190,11 @@ private:
     uint32_t prevPicType_ = phx_vcn_enc::kPicTypeI;
     uint32_t prevPoc_ = 0;
     bool hasValidRef_ = false;
+    struct PendingInput {
+        bool active = false;
+        EncodeFrameOutput output{};
+    };
+    PendingInput pending_[2]{};
 };
 
 }  // namespace phx_vcn

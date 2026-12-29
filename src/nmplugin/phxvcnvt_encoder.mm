@@ -380,9 +380,13 @@ OSStatus openEncoderLocked(EncoderState *s) {
     cfg.fpsDen = 1u;
     cfg.bitrateBps =
         s->bitrateBps ? s->bitrateBps : defaultBitrateFor(s->width, s->height, cfg.fpsNum, s->isHevc);
-    cfg.maxBitrateBps =
-        s->maxBitrateBps ? std::max(s->maxBitrateBps, cfg.bitrateBps) : (cfg.bitrateBps * 3u / 2u);
-    cfg.vbvBufferMs = s->vbvBufferMs ? s->vbvBufferMs : 1000u;
+    cfg.maxBitrateBps = s->maxBitrateBps
+                            ? std::max(s->maxBitrateBps, cfg.bitrateBps)
+                            : (cfg.bitrateBps * 5u / 4u);
+    const bool lowLatency = s->lowLatency || s->realTime;
+    cfg.vbvBufferMs = s->vbvBufferMs ? s->vbvBufferMs : (lowLatency && s->dataRateLimitSecs <= 0.0 ? 200u : 1000u);
+    cfg.lowLatency = lowLatency;
+    cfg.pipelineDepth = (!lowLatency && s->maxFrameDelayCount != 0) ? 2u : 1u;
     if (s->cbr)
         cfg.rateControl = phx_vcn::RateControlMode::Cbr;
     else if (s->constantQp)
@@ -393,7 +397,6 @@ OSStatus openEncoderLocked(EncoderState *s) {
     cfg.gopLength = s->maxKeyInterval;
     cfg.h264ProfileIdc = s->h264ProfileIdc ? s->h264ProfileIdc : 100u;
     cfg.cabac = (cfg.h264ProfileIdc == 66u) ? false : (s->h264Entropy != 0);
-    cfg.lowLatency = s->lowLatency || s->realTime;
     cfg.preset = s->speedPriority ? phx_vcn::EncodePreset::Speed : phx_vcn::EncodePreset::Balance;
     cfg.fullRange = s->fullRange;
     cfg.colorPrimaries = s->colorPrimaries ? s->colorPrimaries : 1u;
@@ -509,7 +512,7 @@ OSStatus encSetProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef value) {
             s->session.setGopLength(s->maxKeyInterval);
     } else if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
         const double v = cfNumberToDouble(value, -2.0);
-        if (!std::isfinite(v) || std::floor(v) != v || (v != -1.0 && v != 0.0))
+        if (!std::isfinite(v) || std::floor(v) != v || v < -1.0 || v > 1.0)
             return kVTParameterErr;
         s->maxFrameDelayCount = static_cast<int32_t>(v);
     } else if (CFEqual(key, kVTCompressionPropertyKey_BaseLayerFrameRate)) {
@@ -629,8 +632,8 @@ OSStatus encCopyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allo
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_NumberOfPendingFrames)) {
-        int32_t zero = 0;
-        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &zero);
+        int32_t value = s->maxFrameDelayCount;
+        *static_cast<CFTypeRef *>(out) = CFNumberCreate(alloc, kCFNumberSInt32Type, &value);
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount)) {
@@ -898,16 +901,16 @@ OSStatus encEncodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVImageBuf
         in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
         in.plane1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 1));
         in.stride1 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
-        in.plane0Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
-        in.plane1Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
+        in.plane0Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
+        in.plane1Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
     } else {
         in.format = phx_vcn::EncodePixelFormat::Nv12;
         in.plane0 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 0));
         in.stride0 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
         in.plane1 = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(img, 1));
         in.stride1 = static_cast<uint32_t>(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
-        in.plane0Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
-        in.plane1Bytes = static_cast<uint32_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
+        in.plane0Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 0)) * in.stride0;
+        in.plane1Bytes = static_cast<uint64_t>(CVPixelBufferGetHeightOfPlane(img, 1)) * in.stride1;
     }
 
     phx_vcn::EncodeFrameOutput out{};
