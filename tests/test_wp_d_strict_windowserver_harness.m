@@ -89,6 +89,7 @@ static void source_guards(void)
         encoding:NSUTF8StringEncoding error:NULL];
     assert(source);
     assert([source containsString:@"const BOOL hadStrictResource = (_strictResource != NULL)"]);
+    assert([source containsString:@"if (_strictMem) { if (!hadStrictResource) free(_strictMem);"]);
     assert([source containsString:@"nvmtl_native_sync_wait"]);
     assert([source containsString:@"nvmtl_native_sync_signal"]);
     assert([source containsString:@"nvmtl_submit_present_record"]);
