@@ -41,6 +41,7 @@
 #include "phx_hidpi_modes.h"
 #include "phx_hidpi_scanout.h"
 #include "phx_hidpi_present.h"
+#include "phx_zc_policy.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -207,6 +208,9 @@ static bool phxHiDpiHandoff(const phx::dcnzc::VerifiedBacking *backing, const ui
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_zc_home_snapshot_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_zc_policy_snapshot_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_policy, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_zc_policy_snapshot_sysctl, "S,PhxAccelZcSnapshot", "zero-copy policy rescue, fault, effective and transition snapshot");
 // The coherent HOME snapshot (opaque, authoritative) plus scalar mirrors.  The scalar reads are
 // only valid when the epoch is the same before and after them; the opaque snapshot needs no retry.
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_zc_home_snapshot, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -1134,6 +1138,7 @@ class PhxAMDFB : public IOFramebuffer {
             priorSurf0Ttu1 == UINT32_MAX || priorCur0Ttu0 == UINT32_MAX ||
             priorCur0Ttu1 == UINT32_MAX) {
             fCurTripped = true;
+            phxAccelZcNoteCursorFault();
             OSAddAtomic64(1, &gCurErrors);
             curWriteDisabledInLock();
             return;
@@ -1189,6 +1194,7 @@ class PhxAMDFB : public IOFramebuffer {
             fCurDiagCur0Ttu1 = ttuOk && ttu.repairNeeded ? ttu.values.cur0Cntl1 : priorCur0Ttu1;
             if (!ttuOk) {
                 fCurTripped = true;
+                phxAccelZcNoteCursorFault();
                 OSAddAtomic64(1, &gCurErrors);
                 curWriteDisabledInLock();
                 return;
@@ -1224,6 +1230,7 @@ class PhxAMDFB : public IOFramebuffer {
         ok &= zcWrite(kRegCnvcCur0Control, wroteCnvc);
         if (!ok) {
             fCurTripped = true;
+            phxAccelZcNoteCursorFault();
             OSAddAtomic64(1, &gCurErrors);
             curWriteDisabledInLock();
             return;
@@ -2557,6 +2564,7 @@ private:
         const uint32_t fault = zcRead(phx::dcnzc::kRegVmFaultStatus);
         if (fault == UINT32_MAX || (fault & 0xffffu) != 0) {
             fZcTripped = true;
+            phxAccelZcNoteZeroCopyFault();
             gPhxZeroCopy = 0;
             // A VM fault is a reset-class event: a terminal proof from an
             // earlier gate-off period must not survive it.
@@ -4513,6 +4521,7 @@ public:
             fCurHwEnabled = pos.visible;
         } else {
             fCurTripped = true;
+            phxAccelZcNoteCursorFault();
             OSAddAtomic64(1, &gCurErrors);
             curWriteDisabledInLock();
         }
@@ -4781,6 +4790,12 @@ static bool nvramTenBitGate()
 bool PhxAMDFB::start(IOService *provider)
 {
     char arg[8];
+    char policyArgs[96] = {};
+    if (PE_parse_boot_argn("phxoff", arg, sizeof arg)) strlcat(policyArgs, "-phxoff ", sizeof policyArgs);
+    if (PE_parse_boot_argn("phxzc_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("phxzc_async_off", arg, sizeof arg)) strlcat(policyArgs, "-phxzc_async_off ", sizeof policyArgs);
+    if (PE_parse_boot_argn("phxcursor_off", arg, sizeof arg)) strlcat(policyArgs, "-phxcursor_off ", sizeof policyArgs);
+    phxAccelZcPolicyInit(policyArgs);
     if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) { PFBLOG("-phxfboff: leaving the firmware framebuffer"); return false; }
     if (!takeBootArming()) { PFBLOG("NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot"); return false; }
     fPCI = OSDynamicCast(IOPCIDevice, provider);
@@ -5233,6 +5248,8 @@ static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     const int normalized = value ? 1 : 0;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER2, value);
+    if (policyError) return policyError;
     PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
     if (normalized) {
         if (fb) fb->zcEnableZeroCopy();
@@ -5315,6 +5332,8 @@ static int phxfb_zc_async_sysctl SYSCTL_HANDLER_ARGS
     int value = __atomic_load_n(&gPhxZcAsync, __ATOMIC_ACQUIRE);
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER3, value);
+    if (policyError) return policyError;
     if (value) {
         phxAccelIopAsyncClearFaultLatch();
         __atomic_store_n(&gPhxZcAsync, 1, __ATOMIC_RELEASE);
@@ -5332,6 +5351,8 @@ static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS
     int value = __atomic_load_n(&gPhxHwCursor, __ATOMIC_ACQUIRE);
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_CURSOR, value);
+    if (policyError) return policyError;
     const int normalized = value ? 1 : 0;
     __atomic_store_n(&gPhxHwCursor, normalized, __ATOMIC_RELEASE);
     // Retain the cached image on 1->0 and reprogram from it on 0->1, so the toggle is lossless
@@ -5342,4 +5363,11 @@ static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS
     PFBLOG("debug.phxfb_hwcursor=%d -- DCN hardware cursor %s", normalized,
            normalized ? "on (cached image programmed when zero-copy is armed)" : "off (image retained)");
     return 0;
+}
+
+static int phxfb_zc_policy_snapshot_sysctl SYSCTL_HANDLER_ARGS
+{
+    PhxAccelZcSnapshot snapshot{};
+    phxAccelZcGetSnapshot(&snapshot);
+    return SYSCTL_OUT(req, &snapshot, sizeof(snapshot));
 }
