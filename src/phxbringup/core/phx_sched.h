@@ -282,6 +282,7 @@ struct Scheduler {
                                         // submit is between the allocation and the tail++ that publishes it
     mutable volatile uint64_t lastRetired;   // retired() is monotonic: "<= r finished" is permanent, so the
                                         // reader never answers lower than an answer it already gave
+    volatile uint64_t progressEpoch = 0;
     int      tsEnable = 1;              // = debug.phx_gpu_ts
     int      hangMs   = 3000;           // = debug.phx_hang_ms; <= 0 disables the watchdog
     volatile int32_t softResets;        // = debug.phx_soft_resets
@@ -366,7 +367,9 @@ struct Scheduler {
     Status resultLockFree(const Ticket &t) const;
     // Polls result() until it is not Busy or `timeoutNs` passes (0: forever). Never under a mutex: it sleeps.
     Status wait(const Ticket &t, uint64_t timeoutNs);
-    Status waitForProgress(uint64_t timeoutNs);
+    static constexpr uint64_t kWaitSliceNs = 1000000ull;
+    uint64_t progressEpochRead() const { return __atomic_load_n(&progressEpoch, __ATOMIC_ACQUIRE); }
+    Status waitForProgress(uint64_t sinceEpoch, uint64_t timeoutNs);
 
     // ---- retirement -----------------------------------------------------------------------------------------------
     // Everything up to the returned sequence has finished: the oldest submission still running on any queue,
@@ -461,6 +464,7 @@ private:
     bool isCtxRegisteredLocked(uint32_t ctx) const;
     bool isPidQuarantinedLocked(int32_t pid) const;
     bool isCtxCompositorLocked(uint32_t ctx) const;
+    void recordPidQuarantineLocked(int32_t pid, phx_ctx_role_t role, uint32_t reason, uint64_t nowNs);
     void classifyQueueLocked(const Queue &c, uint64_t done, bool creditInnocentDrop);
     // Writes the one retained snapshot if none is valid yet; otherwise only bumps laterEvents. gpuLock held.
     void captureFaultLocked(FaultReason reason, uint32_t qi, uint64_t seq, int32_t pid, uint32_t stage);

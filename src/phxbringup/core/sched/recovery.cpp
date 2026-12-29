@@ -77,7 +77,7 @@ bool Scheduler::isCtxCompositorLocked(uint32_t ctx) const {
     return false;
 }
 
-void Scheduler::recordPidQuarantine(int32_t pid, phx_ctx_role_t role, uint32_t reason, uint64_t nowNs) {
+void Scheduler::recordPidQuarantineLocked(int32_t pid, phx_ctx_role_t role, uint32_t reason, uint64_t nowNs) {
     if (!gpuLock || pid <= 0 || role == PHX_CTX_ROLE_COMPOSITOR) return;
     for (uint32_t i = 0; i < kPidQuarantine; i++) if (pidQuarantine[i].pid == pid) {
         if (pidQuarantine[i].faults != 0xffffffffu) pidQuarantine[i].faults++;
@@ -85,6 +85,13 @@ void Scheduler::recordPidQuarantine(int32_t pid, phx_ctx_role_t role, uint32_t r
     }
     PidQuarantine &e = pidQuarantine[pidQuarantineClock++ % kPidQuarantine];
     e = PidQuarantine{pid, 1, reason, nowNs};
+}
+
+void Scheduler::recordPidQuarantine(int32_t pid, phx_ctx_role_t role, uint32_t reason, uint64_t nowNs) {
+    if (!gpuLock) return;
+    phx_os_mutex_lock(gpuLock);
+    recordPidQuarantineLocked(pid, role, reason, nowNs);
+    phx_os_mutex_unlock(gpuLock);
 }
 
 void Scheduler::unregisterCtx(uint32_t ctx) {

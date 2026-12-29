@@ -110,18 +110,20 @@ Status Scheduler::wait(const Ticket &t, uint64_t timeoutNs) {
     for (;;) {
         const Status r = result(t);
         if (r != Status::Busy) return r;
-        if (timeoutNs && phx_os_time_ns(os) - start >= timeoutNs) return Status::Busy;
         const uint64_t elapsed = phx_os_time_ns(os) - start;
         if (timeoutNs && elapsed >= timeoutNs) return Status::Busy;
-        (void)waitForProgress(timeoutNs ? timeoutNs - elapsed : 0);
+        const uint64_t ep = progressEpochRead();
+        (void)waitForProgress(ep, timeoutNs ? timeoutNs - elapsed : 0);
     }
 }
 
-Status Scheduler::waitForProgress(uint64_t timeoutNs) {
+Status Scheduler::waitForProgress(uint64_t sinceEpoch, uint64_t timeoutNs) {
     if (!os || !gpuLock) return Status::NotReady;
     phx_os_mutex_lock(gpuLock);
     if (deviceLostLatch()) { phx_os_mutex_unlock(gpuLock); return Status::Faulted; }
-    const int timed = phx_os_mutex_sleep(gpuLock, this, timeoutNs);
+    if (progressEpochRead() != sinceEpoch) { phx_os_mutex_unlock(gpuLock); return Status::Ok; }
+    const uint64_t slice = timeoutNs == 0 || timeoutNs > kWaitSliceNs ? kWaitSliceNs : timeoutNs;
+    const int timed = phx_os_mutex_sleep(gpuLock, this, slice);
     phx_os_mutex_unlock(gpuLock);
     return timed ? Status::Busy : Status::Ok;
 }
@@ -130,6 +132,7 @@ void Scheduler::latchDeviceLostLocked(DeviceLostReason why) {
     if (__atomic_load_n(&deviceLost, __ATOMIC_RELAXED) != 0) return;
     __atomic_store_n(&deviceLostReason, static_cast<uint32_t>(why), __ATOMIC_RELAXED);
     __atomic_store_n(&deviceLost, 1u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&progressEpoch, 1ull, __ATOMIC_ACQ_REL);
     captureFaultLocked(FaultReason::DeviceLost, 0xffffffffu, 0, 0, 0);
     phx_os_mutex_wake(gpuLock, this);
 }
@@ -153,6 +156,8 @@ void Scheduler::restartQueue(Queue &c, uint32_t lostGen, uint64_t nowNs, const R
                 (void)phx_ctx_recovery_on_event(&recovery, recoveryClass.guilty_ctx_id,
                                                 recoveryClass.guilty_vmid,
                                                 PHX_HANG_EVENT_QUEUE_RESET_FAIL, nowNs, &dec);
+                if (dec.context_banned && !isCtxCompositorLocked(recoveryClass.guilty_ctx_id))
+                    recordPidQuarantineLocked(dec.guilty_pid, PHX_CTX_ROLE_APP, static_cast<uint32_t>(FaultReason::SoftReset), nowNs);
                 __atomic_store_n(&recoveryFailClosed, recovery.fail_closed ? 1u : 0u, __ATOMIC_RELEASE);
             }
             const uint32_t firstSlot = first & (kDepth - 1), lastSlot = (c.tail - 1) & (kDepth - 1);
@@ -317,6 +322,7 @@ Status Scheduler::softReset() {
         c.lastProgress = now;
     }
     for (uint32_t k = 0; k < kQueues; k++) q[k].generation = gen;
+    __atomic_add_fetch(&progressEpoch, 1ull, __ATOMIC_ACQ_REL);
     phx_os_mutex_wake(gpuLock, this);
     // Bounded reset retries: a reset that keeps hang-checking again inside the window is not recovering anything;
     // the watchdog's stage 3 turns this counter into a deviceLost latch instead of another reset.
@@ -357,6 +363,7 @@ Status Scheduler::softReset() {
     phx_os_mutex_lock(gpuLock);
     if (!probeOk) latchDeviceLostLocked(DeviceLostReason::ProbeTimeout);
     __atomic_store_n(&resetInProgress, 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&progressEpoch, 1ull, __ATOMIC_ACQ_REL);
     phx_os_mutex_wake(gpuLock, this);
     hdpFlush(os);
     phx_os_mutex_unlock(gpuLock);
