@@ -8584,6 +8584,16 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     }
     NVMTLBuffer *s = (NVMTLBuffer *)src, *d = (NVMTLBuffer *)dst;
     if (!s || !d) { nvlog("blit copyFromBuffer: nil"); return; }
+    if (_cb->_strictSubmitBuffer && s->_strictResource && d->_strictResource) {
+        nvmtl_native_resource_info si, di;
+        if (nvmtl_native_resource_get(s->_strictResource, &si) == 0 && nvmtl_native_resource_get(d->_strictResource, &di) == 0) {
+            nvmtl_native_status rs = nvmtl_submit_blit_copy(_cb->_strictSubmitBuffer,
+                &(nvmtl_submit_resource){si.handle, si.gpu_va, si.size, si.cpu_ptr}, so,
+                &(nvmtl_submit_resource){di.handle, di.gpu_va, di.size, di.cpu_ptr}, dof, size);
+            if (rs != (nvmtl_native_status)0) [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native blit copy rejected"}]];
+        }
+        return;
+    }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
@@ -8631,6 +8641,16 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     }
     NVMTLBuffer *b = (NVMTLBuffer *)buf;
     if (!b) { nvlog("blit fillBuffer: nil buffer"); return; }
+    if (_cb->_strictSubmitBuffer && b->_strictResource) {
+        nvmtl_native_resource_info bi;
+        if (nvmtl_native_resource_get(b->_strictResource, &bi) == 0) {
+            nvmtl_native_status rs = nvmtl_submit_blit_fill(_cb->_strictSubmitBuffer,
+                &(nvmtl_submit_resource){bi.handle, bi.gpu_va, bi.size, bi.cpu_ptr},
+                (uint64_t)range.location, (uint64_t)range.length, value);
+            if (rs != (nvmtl_native_status)0) [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native blit fill rejected"}]];
+        }
+        return;
+    }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
     /* Wave 18C W18C-NM3 (Item 273): fillBuffer writes the destination buffer plane. */
@@ -9344,6 +9364,13 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
 #endif
 
 @implementation NVMTLCommandBuffer
+static void nvmtl_strict_submit_complete(void *context, nvmtl_native_status status, uint64_t sequence)
+{
+    NVMTLCommandBuffer *cb = (__bridge_transfer NVMTLCommandBuffer *)context;
+    if (!cb) return;
+    cb->_strictSubmitSequence = sequence;
+    [cb nvmtlFinishNativeStatus:status == (nvmtl_native_status)0 ? NVMTL_PM4_OK : NVMTL_PM4_ERR_TRANSPORT];
+}
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
 // (Unity 6 does), and this runs on the execution queue that completes it. Vampire Survivors hung on its first frame
 // (1.14.2-1.14.4, sample from a user: the execution queue in objc_sync_enter here, Unity's thread in waitUntilCompleted).
@@ -9939,6 +9966,23 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
      * helper only queries AppKit on the main thread and never initializes AppKit from a CLI process. */
     if (_hasPresentDesc && !_presentWindowAttached && _presentDrawableLayer)
         _presentWindowAttached = nvmtl_present_layer_window_attached(_presentDrawableLayer) ? YES : NO;
+    if (_strictSubmitBuffer) {
+        if (_strictSubmitSequence == 0u) {
+            static const uint32_t nop[] = { 0xC0001000u, 0u };
+            (void)nvmtl_submit_encoder_record(_strictSubmitBuffer, NVMTL_SUBMIT_BLIT, nop, 2u, NULL, 0u, 0u);
+        }
+        uint64_t sequence = 0u;
+        void *completionToken = (__bridge_retained void *)self;
+        nvmtl_native_status st = nvmtl_submit_command_buffer_commit(_strictSubmitBuffer,
+            nvmtl_strict_submit_complete, completionToken, &sequence);
+        _strictSubmitSequence = sequence;
+        _committed = YES;
+        if (st != (nvmtl_native_status)0) {
+            CFBridgingRelease(completionToken);
+            [self nvmtlFinishNativeStatus:NVMTL_PM4_ERR_TRANSPORT];
+        }
+        return;
+    }
 #if defined(NVMTL_NATIVE_FRONTEND) && NVMTL_NATIVE_FRONTEND
     if (nvmtl_native_frontend_objc_handle_commit((__bridge void *)self)) return;
 #endif
@@ -10229,6 +10273,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
     }
 }
 - (void)dealloc {
+    if (_strictSubmitBuffer) { nvmtl_submit_command_buffer_destroy(_strictSubmitBuffer); _strictSubmitBuffer = NULL; }
     nvmtl_native_bus_objc_session_finish((__bridge void *)self, 0);
     nvmtl_bus_iosurf_leases_clear(self);
     nvmtl_res2_cb_done(self);
@@ -10294,7 +10339,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
 - (void)removeResidencySet:(id<MTLResidencySet>)r {}
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
-- (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
+- (void)dealloc { if (_strictSubmitQueue) { nvmtl_submit_queue_destroy(_strictSubmitQueue); _strictSubmitQueue = NULL; } nvmtl_vk_queue_destroy(&_q); }
 - (id<MTLCommandBuffer>)commandBuffer {
     if (nvmtl_air_native_only() || _strict) {
         /* Item 323: strict AIR offline capture command buffer; no Vulkan/NVK
@@ -10304,6 +10349,14 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
         cb->_queue = self;
         cb->_capacityHeld = NO;
         cb->_resources = [NVMTLResSet new];
+        if (_strictSubmitQueue && nvmtl_submit_command_buffer_create(_strictSubmitQueue, &cb->_strictSubmitBuffer) == (nvmtl_native_status)0) {
+            if (nvmtl_submit_command_buffer_begin(cb->_strictSubmitBuffer) == (nvmtl_native_status)0)
+                cb->_strictNativeSubmission = YES;
+            else {
+                nvmtl_submit_command_buffer_destroy(cb->_strictSubmitBuffer);
+                cb->_strictSubmitBuffer = NULL;
+            }
+        }
         if (nvmtl_air_compute_capture_create(&cb->_strictCapture, NULL, 0) != NVMTL_AIR_COMPUTE_OK) {
             nvlog("queue: strict AIR capture allocation failed");
             return nil;

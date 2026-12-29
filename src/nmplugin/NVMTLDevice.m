@@ -46,6 +46,7 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch
 #include "nvmtl_native_objc_bridge.h" /* WP-A: strict standalone device/context/capability boundary */
 #if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
 #include "nvmtl_native_objc_bridge.c"
+#include "nvmtl_native_submit_bridge.c"
 #endif
 #include "nvmtl_air_nir_loader.h"    /* Wave 17 integration: opt-in GFX_TEX_EXT gate for linear 2D-array backing */
 #include "nvmtl_log_failure.h"
@@ -875,6 +876,17 @@ static void nvmtl_install_hw_resource_pools(id dev)
         q->_capacityCount = n ? n : 64;
         q->_dev = self;
         q->_strict = YES;
+        if (_strictNativeCtx) {
+            nvmtl_native_cmdsched_config cfg;
+            memset(&cfg, 0, sizeof cfg);
+            cfg.ring_slot_count = 8u;
+            cfg.max_ib_dwords = 4096u;
+            cfg.max_pinned_bos = 32u;
+            cfg.retire_depth = 8u;
+            cfg.hang_timeout_threshold = 2u;
+            cfg.default_timeout_ns = 1000000000ull;
+            (void)nvmtl_submit_queue_create(_strictNativeCtx, &cfg, &q->_strictSubmitQueue);
+        }
         nvlog("newCommandQueue -> %p (strict AIR offline capture queue, no Vulkan)", (__bridge void *)q);
         return q;
     }
