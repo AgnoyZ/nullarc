@@ -161,9 +161,13 @@ def ensure_objc_handoff_binary():
                     f"-I{vk}", f"-I{nm}", "-c", str(OBJC_HANDOFF_TEST), "-o", str(test_obj)])
     exe = build / "test_wave18a_fc_handoff"
     objs = sorted(str(p) for p in objdir.glob("*.o"))
-    deps = [dev_obj, test_obj] + [Path(p) for p in objs]
+    native_bridges = [nm / "nvmtl_native_objc_bridge.c",
+                      nm / "nvmtl_native_resource_bridge.c",
+                      nm / "nvmtl_native_submit_bridge.c"]
+    deps = [dev_obj, test_obj, *native_bridges] + [Path(p) for p in objs]
     if not exe.exists() or exe.stat().st_mtime < _newest_mtime(deps):
-        _run_quiet(["clang", "-arch", "x86_64", str(test_obj), str(dev_obj), *objs,
+        _run_quiet(["clang", "-arch", "x86_64", str(test_obj), str(dev_obj),
+                    *(str(p) for p in native_bridges), *objs,
                     "-framework", "CoreFoundation", "-framework", "Foundation",
                     "-framework", "IOKit", "-framework", "IOSurface", "-framework", "Metal",
                     "-lc++", "-o", str(exe)])

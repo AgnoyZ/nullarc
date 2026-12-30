@@ -15,6 +15,7 @@
 #include "nvmtl_native_driver.h"   /* P0 zero-copy: nvmtl_vk_native_buf_* helpers and the native record surface */
 #include "nvmtl_native_metal_bus_objc.h" /* Item 191 (P9-1): opt-in unified Native Metal execution bus bridge */
 #include "nvmtl_native_present_iosurface.h" /* Wave 7C / P10-3b: opt-in native present fence-sync glue */
+#include "nvmtl_native_submit_bridge.h" /* WP-C2: strict native scheduler adapter */
 #include "nvmtl_air_compute_capture.h" /* Item 323: strict NVSC compute pipeline + offline capture */
 #include "nvmtl_air_render_capture.h" /* Item 325: strict NVSC render pipeline + offline capture */
 #include "nvmtl_native_resource_bridge.h"
@@ -190,6 +191,7 @@ extern id gNVMTLMainDevice;
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
   BOOL _strict;
+  nvmtl_submit_queue *_strictSubmitQueue;
 } @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
@@ -230,6 +232,9 @@ extern id gNVMTLMainDevice;
   unsigned _encSeqN;
   nvmtl_g2_plane_usage_rec _g2Planes[NVMTL_G2_PLANE_MAX_RECS];
   uint32_t _g2PlaneCount;
+  nvmtl_submit_command_buffer *_strictSubmitBuffer;
+  BOOL _strictNativeSubmission;
+  uint64_t _strictSubmitSequence;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;

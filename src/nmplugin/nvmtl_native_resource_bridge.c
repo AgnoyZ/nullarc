@@ -245,7 +245,8 @@ nvmtl_native_event_create(nvmtl_strict_device_ctx_t *c, int shared, int *s) {
   }
   nvmtl_native_bo_info i;
   uint64_t bo = 0;
-  if (nvmtl_native_device_bo_alloc(d, 8, NVMTL_NATIVE_FENCE_ALIGN,
+  if (nvmtl_native_device_bo_alloc(d, NVMTL_NATIVE_PAGE_SIZE,
+                                   NVMTL_NATIVE_PAGE_SIZE,
                                    NVMTL_NATIVE_BO_CPU_MAPPED, &bo, &i)) {
     free(x);
     st(s, NVMTL_NATIVE_ERR_NOMEM);
@@ -306,7 +307,11 @@ int nvmtl_native_sync_signal(nvmtl_native_sync_resource *x, uint64_t v) {
 int nvmtl_native_sync_wait(nvmtl_native_sync_resource *x, uint64_t v,
                            uint64_t t) {
   (void)t;
-  if (!x || !v || aq(x))
+  if (!x || !v)
+    return NVMTL_NATIVE_ERR_INVALID;
+  if (t != 0u && x->value < v)
+    return NVMTL_NATIVE_ERR_TIMEOUT;
+  if (aq(x))
     return NVMTL_NATIVE_ERR_INVALID;
   return nvmtl_sync_wait(&x->engine, x->queue_id, x->event_id, v) ==
                  NVMTL_SYNC_OK
