@@ -1192,14 +1192,22 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
     }
     if (part->commands.cb || ahead) {
-        [self nvmtlMarkScheduled];
-        if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         int result;
-        if (part->inflight) result = nvmtl_gsub_finish(part);
-        else if (part->aheadFailed) result = part->aheadFailed;
-        else {
+        if (part->inflight) {
+            [self nvmtlMarkScheduled];
+            if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            result = nvmtl_gsub_finish(part);
+        } else if (part->aheadFailed) {
+            [self nvmtlMarkScheduled];
+            if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            result = part->aheadFailed;
+        } else {
+            /* Sync host-copy input buffers BEFORE publishing MTLCommandBufferStatusScheduled
+             * (matching nvmtlSubmitAhead), so scheduled handlers never unmap client pages mid-copy. */
             nvmtl_prepare_submission_copies(part);
             for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+            [self nvmtlMarkScheduled];
+            if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
             nvmtl_inflight *inlinePart = nvmtl_vk_inflight_new();
             if (!inlinePart) result = -1;
             else {
@@ -1317,6 +1325,17 @@ static void nvmtl_gsub_ahead_pass1(void) {
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
         nvmtl_surface_commit_prepare(self);
+        /* Fallback snapshot: if any no-copy buffer could not acquire a private mach_vm_remap alias,
+         * snapshot its live client bytes synchronously on the committing thread before [cb commit] returns. */
+        for (id p in _parts) {
+            if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+            NVMTLSubmissionPart *part = (NVMTLSubmissionPart *)p;
+            if (part->waitEvent) break;
+            nvmtl_prepare_submission_copies(part);
+            for (NVMTLBuffer *buffer in part->copyInputs) {
+                if (buffer->_hostPtr && !buffer->_hostSyncPtr) nvmtl_buffer_sync_in(buffer);
+            }
+        }
     }
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
