@@ -2,12 +2,19 @@
 #define NVMTL_NATIVE_OK NVMTL_DEVICE_STATUS_OK
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <limits.h>
+#include "nvmtl_pm4_gfx11_tex.h"
 struct nvmtl_native_resource {
   nvmtl_native_device *dev;
   uint64_t handle, size, gpu_va;
   uint32_t refs, flags;
   void *cpu;
+  uint32_t width, height, pixel_format, mip_levels, array_length;
 };
+struct nvmtl_native_sampler { nvmtl_native_sampler_desc desc; };
+struct nvmtl_native_texture_view { nvmtl_native_resource *parent; nvmtl_native_texture_view_desc desc; };
+struct nvmtl_native_buffer { void *host_ptr; uint64_t length; nvmtl_native_buffer_deallocator deallocator; void *context; };
 struct nvmtl_native_heap_resource {
   nvmtl_native_device *dev;
   uint64_t bo;
@@ -111,9 +118,85 @@ nvmtl_native_resource *nvmtl_native_resource_texture_create(
     st(s, NVMTL_NATIVE_ERR_OVERFLOW);
     return NULL;
   }
-  return nvmtl_native_resource_buffer_create(
+  if (d->size && d->size < z) { st(s, NVMTL_NATIVE_ERR_INVALID); return NULL; }
+  nvmtl_native_resource *r = nvmtl_native_resource_buffer_create(
       c, d->size ? d->size : z, d->flags | NVMTL_NATIVE_BO_CPU_MAPPED, s);
+  if (r) { r->width=d->width; r->height=d->height; r->mip_levels=1u; r->array_length=1u; }
+  return r;
 }
+
+static uint32_t format_bpp(uint32_t f) {
+  switch (f) {
+  case NVMTL_NATIVE_FORMAT_R8_UNORM: return 1u;
+  case NVMTL_NATIVE_FORMAT_RG8_UNORM: return 2u;
+  case NVMTL_NATIVE_FORMAT_RGBA8_UNORM: case NVMTL_NATIVE_FORMAT_RGBA8_SRGB:
+  case NVMTL_NATIVE_FORMAT_BGRA8_UNORM: case NVMTL_NATIVE_FORMAT_BGRA8_SRGB:
+  case NVMTL_NATIVE_FORMAT_RGB10A2_UNORM: case NVMTL_NATIVE_FORMAT_DEPTH32_FLOAT: return 4u;
+  case NVMTL_NATIVE_FORMAT_RGBA16_FLOAT: return 8u;
+  default: return 0u;
+  }
+}
+int nvmtl_native_compositor_texture_validate(const nvmtl_native_compositor_texture_desc *d) {
+  if (!d || !d->width || !d->height || d->width>16384u || d->height>16384u || !format_bpp(d->pixel_format) ||
+      (d->storage_mode!=NVMTL_NATIVE_STORAGE_SHARED && d->storage_mode!=NVMTL_NATIVE_STORAGE_PRIVATE) ||
+      !d->usage || (d->usage & ~(NVMTL_NATIVE_USAGE_SHADER_READ|NVMTL_NATIVE_USAGE_SHADER_WRITE|NVMTL_NATIVE_USAGE_RENDER_TARGET))) return NVMTL_NATIVE_ERR_INVALID;
+  uint32_t bpp=format_bpp(d->pixel_format);
+  if (d->iosurface_id) {
+    if (!d->bytes_per_row || d->bytes_per_pixel!=bpp || d->bytes_per_row < (uint64_t)d->width*bpp || d->bytes_per_row % bpp || d->offset % bpp || !d->bo_size) return NVMTL_NATIVE_ERR_INVALID;
+    uint64_t rows=d->height, span;
+    if (rows && d->bytes_per_row > (UINT64_MAX-d->offset)/rows) return NVMTL_NATIVE_ERR_OVERFLOW;
+    span=(uint64_t)d->bytes_per_row*rows;
+    if (d->offset > d->bo_size || span > d->bo_size-d->offset) return NVMTL_NATIVE_ERR_INVALID;
+  } else if (d->plane || d->bytes_per_row || d->bytes_per_pixel || d->offset) return NVMTL_NATIVE_ERR_INVALID;
+  return 0;
+}
+nvmtl_native_resource *nvmtl_native_compositor_texture_create(nvmtl_strict_device_ctx_t *c,const nvmtl_native_compositor_texture_desc *d,int *status) {
+  int rc=nvmtl_native_compositor_texture_validate(d); if (rc) { st(status,rc); return NULL; }
+  uint64_t pitch=d->bytes_per_row ? d->bytes_per_row : (((uint64_t)d->width*format_bpp(d->pixel_format)+255u)&~255ull);
+  uint64_t size=d->bo_size ? d->bo_size : pitch*d->height;
+  nvmtl_native_resource *r=d->iosurface_id ? nvmtl_native_resource_iosurface_create(c,d->iosurface_id,size,NVMTL_NATIVE_PAGE_SIZE,NVMTL_NATIVE_BO_CPU_MAPPED,status) : nvmtl_native_resource_buffer_create(c,size,NVMTL_NATIVE_BO_CPU_MAPPED,status);
+  if (r) { r->width=d->width;r->height=d->height;r->pixel_format=d->pixel_format;r->mip_levels=1u;r->array_length=1u; }
+  return r;
+}
+static int sampler_address_valid(uint32_t mode) { return mode==0u || mode==1u || mode==2u || mode==3u || mode==6u; }
+nvmtl_native_sampler *nvmtl_native_sampler_create(const nvmtl_native_sampler_desc *d) {
+  if (!d || !sampler_address_valid(d->address_u) || !sampler_address_valid(d->address_v) || !sampler_address_valid(d->address_w) || d->min_filter>1u || d->mag_filter>1u || d->mip_filter>2u ||
+      d->max_anisotropy<1u || d->max_anisotropy>16u || d->compare_enable>1u || (d->compare_enable ? (d->compare_function<1u||d->compare_function>7u) : d->compare_function!=0u) ||
+      d->normalized_coords>1u || !isfinite(d->min_lod) || !isfinite(d->max_lod) || d->min_lod<0.0f || d->max_lod<d->min_lod || d->max_lod>15.0f) return NULL;
+  nvmtl_native_sampler *s=malloc(sizeof *s); if (s) s->desc=*d; return s;
+}
+void nvmtl_native_sampler_destroy(nvmtl_native_sampler *s) { free(s); }
+int nvmtl_native_sampler_encode_gfx11_words(const nvmtl_native_sampler *s, uint32_t words[4]) {
+  if (!s || !words) return NVMTL_NATIVE_ERR_INVALID;
+  const nvmtl_native_sampler_desc *d=&s->desc; nvmtl_gfx11_sampler_desc g; memset(&g,0,sizeof g);
+  g.address_u=d->address_u; g.address_v=d->address_v; g.address_w=d->address_w; g.min_filter=d->min_filter; g.mag_filter=d->mag_filter; g.mip_filter=d->mip_filter;
+  g.max_anisotropy=d->max_anisotropy>1u; g.compare_enable=(int)d->compare_enable; g.depth_compare_func=d->compare_function; g.unnormalized_coords=!d->normalized_coords; g.min_lod=d->min_lod; g.max_lod=d->max_lod;
+  if (nvmtl_pm4_write_gfx11_sampler(&g,words)!=NVMTL_PM4_OK) return NVMTL_NATIVE_ERR_INVALID;
+  uint32_t ratio=0u; for (uint32_t n=d->max_anisotropy; n>1u; n>>=1u) ratio++;
+  words[0]=(words[0]&~(7u<<9))|((ratio&7u)<<9);
+  return 0;
+}
+nvmtl_native_texture_view *nvmtl_native_texture_view_create(nvmtl_native_resource *p,const nvmtl_native_texture_view_desc *d) {
+  if (!p || !p->refs || !d || !p->width || !p->height || !p->pixel_format || !d->mip_count || !d->slice_count ||
+      d->base_mip>p->mip_levels || d->mip_count>p->mip_levels-d->base_mip || d->base_slice>p->array_length || d->slice_count>p->array_length-d->base_slice) return NULL;
+  uint32_t a=format_bpp(p->pixel_format), b=format_bpp(d->pixel_format); if (!a || a!=b) return NULL;
+  int srgb=(p->pixel_format==NVMTL_NATIVE_FORMAT_RGBA8_SRGB && d->pixel_format==NVMTL_NATIVE_FORMAT_RGBA8_UNORM) || (p->pixel_format==NVMTL_NATIVE_FORMAT_RGBA8_UNORM && d->pixel_format==NVMTL_NATIVE_FORMAT_RGBA8_SRGB) || (p->pixel_format==NVMTL_NATIVE_FORMAT_BGRA8_SRGB && d->pixel_format==NVMTL_NATIVE_FORMAT_BGRA8_UNORM) || (p->pixel_format==NVMTL_NATIVE_FORMAT_BGRA8_UNORM && d->pixel_format==NVMTL_NATIVE_FORMAT_BGRA8_SRGB);
+  if (!srgb && p->pixel_format!=d->pixel_format) return NULL;
+  nvmtl_native_resource_retain(p);
+  nvmtl_native_texture_view *v=malloc(sizeof *v); if (!v) { nvmtl_native_resource_release(p); return NULL; } v->parent=p; v->desc=*d; return v;
+}
+void nvmtl_native_texture_view_destroy(nvmtl_native_texture_view *v) { if (v) { nvmtl_native_resource_release(v->parent); free(v); } }
+int nvmtl_native_texture_view_get(const nvmtl_native_texture_view *v,nvmtl_native_resource_info *o) { return v ? nvmtl_native_resource_get(v->parent,o) : NVMTL_NATIVE_ERR_INVALID; }
+nvmtl_native_buffer *nvmtl_native_buffer_create_nocopy(void *p,uint64_t n,nvmtl_native_buffer_deallocator f,void *c) { if (!p || !n || ((uintptr_t)p%NVMTL_NATIVE_PAGE_SIZE) || n>SIZE_MAX || (uintptr_t)p>UINTPTR_MAX-(uintptr_t)n) return NULL; nvmtl_native_buffer *b=malloc(sizeof *b); if (b) { b->host_ptr=p;b->length=n;b->deallocator=f;b->context=c; } return b; }
+void nvmtl_native_buffer_destroy(nvmtl_native_buffer *b) { if (b) { if (b->deallocator) b->deallocator(b->host_ptr,b->context); free(b); } }
+void *nvmtl_native_buffer_contents(const nvmtl_native_buffer *b) { return b ? b->host_ptr : NULL; }
+static int caps_gfx11(const nvmtl_native_device_caps *c) { return c && c->gfx_ip_major==11u && c->gfx_ip_minor==0u && c->gfx_ip_rev==3u; }
+int nvmtl_native_caps_supports_bc_texture_compression(const nvmtl_native_device_caps *c) { (void)c; return 0; }
+int nvmtl_native_caps_supports_32bit_float_filtering(const nvmtl_native_device_caps *c) { return caps_gfx11(c); }
+int nvmtl_native_caps_supports_32bit_msaa(const nvmtl_native_device_caps *c) { return caps_gfx11(c); }
+int nvmtl_native_caps_supports_texture_sample_count(const nvmtl_native_device_caps *c,uint32_t n) { return caps_gfx11(c) && (n==1u||n==2u||n==4u||n==8u); }
+int nvmtl_native_caps_supports_vertex_amplification_count(const nvmtl_native_device_caps *c,uint32_t n) { return caps_gfx11(c) && n==1u; }
+int nvmtl_native_caps_supports_pixel_format(const nvmtl_native_device_caps *c,uint32_t f,uint32_t u) { return caps_gfx11(c) && format_bpp(f) && u && !(u & ~(NVMTL_NATIVE_USAGE_SHADER_READ|NVMTL_NATIVE_USAGE_SHADER_WRITE|NVMTL_NATIVE_USAGE_RENDER_TARGET)); }
 void nvmtl_native_resource_retain(nvmtl_native_resource *r) {
   if (r && r->refs &&
       nvmtl_native_device_bo_ref(r->dev, r->handle) == NVMTL_NATIVE_OK)
