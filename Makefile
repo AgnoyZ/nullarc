@@ -4294,9 +4294,14 @@ $(TEST_BIN_DIR)/test_native_phx_transport: tests/test_native_phx_transport.c \
 	    src/nmplugin/nvmtl_native_heap.c \
 	    src/nmplugin/nvmtl_native_sync.c -framework IOKit -framework CoreFoundation -o $@
 
-.PHONY: test-native-phx-transport
+.PHONY: test-native-phx-transport test-strict-bootstrap-proxy
 test-native-phx-transport: $(TEST_BIN_DIR)/test_native_phx_transport
 	$(TEST_BIN_DIR)/test_native_phx_transport
+$(TEST_BIN_DIR)/test_strict_bootstrap_proxy: tests/test_strict_bootstrap_proxy.c src/nmplugin/nvmtl_native_objc_bridge.c src/nmplugin/nvmtl_native_phx_transport.c src/nmplugin/nvmtl_native_device.c src/nmplugin/nvmtl_native_cmdsched.c src/nmplugin/nvmtl_native_core_runtime.c src/nmplugin/nvmtl_native_isa_cache.c src/nmplugin/nvmtl_native_scratch.c src/nmplugin/nvmtl_native_heap.c src/nmplugin/nvmtl_native_sync.c
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Werror -O1 -Isrc/nmplugin -Isrc $^ -framework IOKit -framework CoreFoundation -o $@
+test-strict-bootstrap-proxy: $(TEST_BIN_DIR)/test_strict_bootstrap_proxy
+	$<
 # ---- End Item 194 (P9-4) ----
 
 # ---- Wave 7A / P12-1 (Item 199): WindowServer 120Hz NVMTLDriver CPU Hot-Path Optimization (offline only) ----

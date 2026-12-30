@@ -54,6 +54,14 @@
 #endif
 #include "../phxbringup/PhxNativeABI.h"
 
+typedef struct nvmtl_strict_bootstrap_diag_t {
+    int32_t status; int32_t kern_return; uint32_t stage; uint32_t open_path;
+    uint32_t observed_abi_version; uint32_t observed_abi_minor;
+    uint32_t observed_kext_build; uint32_t observed_max_ibs; uint32_t observed_vmid;
+    uint32_t observed_flags; uint32_t observed_wave32; uint32_t wave32_interlock;
+    uint32_t mismatch_mask;
+} nvmtl_strict_bootstrap_diag_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -212,6 +220,9 @@ typedef struct nvmtl_phx_call {
 } nvmtl_phx_call;
 
 typedef struct nvmtl_phx_iokit_ops {
+    /* Optional: open the user client on an existing accelerator service port. */
+    int      (*open_service_port)(void *ctx, uint64_t service_port, uint32_t uc_type,
+                                  uint64_t *out_conn);
     /* Open a connection to the PhxBringup ('N48N') user client. Returns 0 on success and writes a nonzero
      * opaque connection token to *out_conn. */
     int      (*open_service)(void *ctx, uint32_t uc_type, uint64_t *out_conn);
@@ -297,6 +308,8 @@ typedef struct nvmtl_phx_abi_report {
 typedef struct {
     nvmtl_phx_iokit_ops iokit;               /* required: injectable low-level ops */
     int      allow_system_iokit;             /* must be 1 to accept nvmtl_phx_iokit_ops_system() */
+    uint64_t preferred_service_port;         /* optional NMXAccel port for sandbox-safe N48N proxy open */
+    nvmtl_strict_bootstrap_diag_t *bootstrap_diag; /* optional failure details, caller-owned */
     uint32_t cu_count;                       /* 0 -> 12 (GFX1103 / Phoenix 780M) */
     uint32_t supports_wave64;                /* 0 -> 1 */
 } nvmtl_phx_transport_config;
