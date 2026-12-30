@@ -172,6 +172,8 @@ static void nvmtl_alloc_failed(const char *what) {
 }
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
+                               error:(NSError **)error;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
@@ -2940,7 +2942,15 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
 
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)err {
     if (err) *err = nil;
-    NSData *bytes = [NSData dataWithData:(NSData *)data];
+    if (!data || !dispatch_data_get_size(data))
+        return nvmtl_fail(err, @"newLibraryWithData: no library bytes");
+    const void *buffer = NULL;
+    size_t length = 0;
+    __attribute__((objc_precise_lifetime)) dispatch_data_t mapped =
+        dispatch_data_create_map(data, &buffer, &length);
+    if (!mapped || !buffer || !length)
+        return nvmtl_fail(err, @"newLibraryWithData: cannot map library bytes");
+    NSData *bytes = [NSData dataWithBytes:buffer length:length];
     NSDictionary *stages = nil, *airs = nil;
     NSDictionary<NSString *, NSData *> *fns = nvmtl_translate_metallib(bytes, &stages, &airs);
     if (!fns) return nvmtl_fail(err, @"newLibraryWithData: translation produced nothing");
@@ -2977,8 +2987,14 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     return [self nvmtlLinkCI:_cmd functions:fns info:info error:err];
 }
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt error:(NSError **)err {
-    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
-    id apple = ((id (*)(struct objc_super *, SEL, id, id, NSError **))objc_msgSendSuper)(&sup, @selector(newLibraryWithSource:options:error:), src, opt, err);
+    if (nvmtl_air_native_only())
+        return nvmtl_fail(err, @"newLibraryWithSource: strict mode requires a precompiled metallib");
+    if (err) *err = nil;
+    id<MTLLibrary> apple = [super newLibraryWithSource:src options:opt error:err];
+    if (!apple) {
+        if (err && *err) return nil;
+        return nvmtl_fail(err, @"newLibraryWithSource: the system compiler did not return a library");
+    }
     id<MTLLibrary> mine = [self nvmtlBridgeAppleLibrary:apple what:"newLibraryWithSource" error:err];
     nvmtl_note_compile_dylibs(mine, opt.libraries);
     return mine;
@@ -4258,11 +4274,12 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 }
 - (NSUInteger)maxThreadgroupMemoryLength { return [self maxComputeThreadgroupMemory]; }
 - (MTLSize)maxThreadsPerThreadgroup {
-#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
-    return MTLSizeMake(_strictNativeCaps.max_threads_per_threadgroup[0], _strictNativeCaps.max_threads_per_threadgroup[1], _strictNativeCaps.max_threads_per_threadgroup[2]);
-#else
+    if (nvmtl_air_native_only()) {
+        // Each GFX1103 axis can reach 1024. Dispatch validation still caps
+        // the product of the three axes at 1024.
+        return MTLSizeMake(1024, 1024, 1024);
+    }
     uint32_t wg[3] = { 0, 0, 0 }; nvmtl_vk_limits(NULL, NULL, wg, NULL, NULL); return MTLSizeMake(wg[0], wg[1], wg[2]);
-#endif
 }
 - (NSUInteger)gpuCoreCount {
 #if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE

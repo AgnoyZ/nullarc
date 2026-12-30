@@ -4535,6 +4535,10 @@ test-item323-objc-integration:
 
 check-wave18c: test-item323-objc-integration
 
+.PHONY: test-p4-2-objc-errors-caps
+test-p4-2-objc-errors-caps:
+	python3 -B tests/test_p4_2_objc_errors_caps.py
+
 # ---- Item 324: AIR 2J explicit real Apple AIR acceptance entry + provenance ----
 .PHONY: test-item324-air-real-acceptance
 test-item324-air-real-acceptance:
