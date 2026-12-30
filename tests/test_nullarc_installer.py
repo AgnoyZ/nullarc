@@ -30,10 +30,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from tools.nullarc_ctl import common, mutate_ops
-from tools import assemble_nvmtl_bundle_offline as strict_assembler
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.nullarc_ctl import common, mutate_ops  # noqa: E402
+from tools import assemble_nvmtl_bundle_offline as strict_assembler  # noqa: E402
 CTL = ROOT / "tools/installer/nullarc_ctl.py"
 WRAPPER = ROOT / "tools/nullarc-ctl.sh"
 
