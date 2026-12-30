@@ -2968,6 +2968,9 @@ IOReturn PhxBringup::vcnAutoBringup() {
     constexpr uint32_t kVcnFwSlot = 0x900000u;
     if (verified == phx::vcn::FirmwareResult::Ok && written == kPhxVcnFwRawSize &&
         kVcnFwSlot + written <= fwBufSize_) {
+        // Select the high-UMA arena before creating the coherent identity.  The
+        // rescue -phxvcn_bar0 path is the only reason to retain the BAR0 carve-out.
+        __atomic_store_n(&vcnHw_.arenaSource_, vcnAutoState_.useBar0 ? 0 : 1, __ATOMIC_RELEASE);
         result = fwStage(kVcnFwSlot, raw, static_cast<uint32_t>(written));
         if (result == kIOReturnSuccess) {
             uint64_t out[4] = {};
@@ -2982,12 +2985,15 @@ IOReturn PhxBringup::vcnAutoBringup() {
     bzero(raw, kPhxVcnFwRawSize);
     IOFree(raw, kPhxVcnFwRawSize);
     if (result == kIOReturnSuccess) {
-        phx::vcn::PhxVcnAutoBootPolicy{}.complete(&vcnAutoState_, true, false, false);
+        phx::vcn::PhxVcnAutoBootPolicy{}.complete(&vcnAutoState_, true, !vcnAutoState_.useBar0 && !vcnAutoArgs_.gpuVmOff, false);
         __atomic_store_n(&vcnGate_, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&vcnGpuVmGate_, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&vcnGpuVmGate_, (!vcnAutoState_.useBar0 && !vcnAutoArgs_.gpuVmOff) ? 1 : 0, __ATOMIC_RELEASE);
         vcn_.setGate(true);
-        vcn_.setGpuVmGate(false);
+        vcn_.setGpuVmGate(__atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE) != 0);
         publishVcnProps();
+        IOLog("PhxBringup: VCN autonomous staging complete (arena_source=%d gpuvm=%d fw_bytes=%u)\n",
+              __atomic_load_n(&vcnHw_.arenaSource_, __ATOMIC_ACQUIRE),
+              __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), kPhxVcnFwRawSize);
     } else { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); }
     return result;
 #else
