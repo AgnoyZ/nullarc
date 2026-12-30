@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "nvmtl_native_blit.h"
+#include "nvmtl_pm4_gfx11_render.h"
 
 struct nvmtl_submit_queue {
     nvmtl_native_cmdsched *scheduler;
@@ -208,12 +209,193 @@ nvmtl_native_status nvmtl_submit_blit_copy(nvmtl_submit_command_buffer *buffer,
     return status;
 }
 
+nvmtl_native_status nvmtl_submit_blit_sync(nvmtl_submit_command_buffer *buffer,
+                                           const nvmtl_submit_resource *resource)
+{
+    if (!buffer || !buffer->recording || !resource || !resource->handle || !resource->gpu_va || !resource->size)
+        return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(64u, sizeof *ib);
+    if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_blit_ctx ctx;
+    nvmtl_native_blit_buffer src = { .gpu_va = resource->gpu_va, .size_bytes = resource->size };
+    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 64u);
+    if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_synchronize_resource(&ctx, &src);
+    if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    uint64_t handle = resource->handle;
+    nvmtl_submit_operation op = { .operation_kind = NVMTL_SUBMIT_BLIT, .kind = NVMTL_NATIVE_QUEUE_GFX,
+        .pm4 = ib, .pm4_dwords = (uint32_t)ctx.ib_dwords, .bo_handles = &handle, .bo_count = 1u, .owns_pm4 = 1u };
+    nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &op);
+    if (status) free(ib);
+    return status;
+}
+
+static nvmtl_native_status bridge_append_blit(nvmtl_submit_command_buffer *buffer, uint32_t *ib,
+                                              nvmtl_native_blit_ctx *ctx, const uint64_t *handles, uint32_t count)
+{
+    if (!ctx->ib_dwords) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    nvmtl_submit_operation op = { .operation_kind = NVMTL_SUBMIT_BLIT, .kind = NVMTL_NATIVE_QUEUE_GFX,
+        .pm4 = ib, .pm4_dwords = (uint32_t)ctx->ib_dwords, .bo_handles = handles, .bo_count = count, .owns_pm4 = 1u };
+    nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &op);
+    if (status) free(ib);
+    return status;
+}
+
+nvmtl_native_status nvmtl_submit_blit_copy_buffer_to_texture(nvmtl_submit_command_buffer *buffer,
+    const nvmtl_submit_resource *src, uint64_t src_offset, uint64_t src_row, uint64_t src_image,
+    const nvmtl_native_blit_texture *dst, uint32_t slice, uint32_t level, uint32_t x, uint32_t y, uint32_t z,
+    uint32_t width, uint32_t height, uint32_t depth, uint32_t unused)
+{
+    (void)unused;
+    if (!buffer || !buffer->recording || !src || !src->handle || !src->gpu_va || !src->size || !dst || !width || !height || !depth ||
+        src_offset > src->size || src_image > src->size - src_offset) return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(2048u, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_blit_ctx ctx; nvmtl_native_blit_buffer sb = { src->gpu_va, src->size };
+    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 2048u);
+    if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_copy_buffer_to_texture(&ctx, &sb, src_offset, src_row, src_image, dst, slice, level, x, y, z, width, height, depth);
+    if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    return bridge_append_blit(buffer, ib, &ctx, &src->handle, 1u);
+}
+
+nvmtl_native_status nvmtl_submit_blit_copy_texture_to_buffer(nvmtl_submit_command_buffer *buffer,
+    const nvmtl_native_blit_texture *src, uint32_t slice, uint32_t level, uint32_t x, uint32_t y, uint32_t z,
+    uint32_t width, uint32_t height, uint32_t depth, const nvmtl_submit_resource *dst, uint64_t off, uint64_t row, uint64_t image)
+{
+    if (!buffer || !buffer->recording || !src || !dst || !dst->handle || !dst->gpu_va || !dst->size || !width || !height || !depth) return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(2048u, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_blit_ctx ctx; nvmtl_native_blit_buffer db = { dst->gpu_va, dst->size };
+    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 2048u);
+    if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_copy_texture_to_buffer(&ctx, src, slice, level, x, y, z, width, height, depth, &db, off, row, image);
+    if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    return bridge_append_blit(buffer, ib, &ctx, &dst->handle, 1u);
+}
+
+nvmtl_native_status nvmtl_submit_blit_copy_texture(nvmtl_submit_command_buffer *buffer,
+    const nvmtl_native_blit_texture *src, uint32_t ss, uint32_t sl, uint32_t sx, uint32_t sy, uint32_t sz,
+    const nvmtl_native_blit_texture *dst, uint32_t ds, uint32_t dl, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t dep)
+{
+    if (!buffer || !buffer->recording || !src || !dst || !w || !h || !dep) return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(2048u, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_blit_ctx ctx; nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 2048u);
+    if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_copy_texture_to_texture(&ctx, src, ss, sl, sx, sy, sz, dst, ds, dl, dx, dy, dz, w, h, dep);
+    if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    uint64_t handles[2] = { src->gpu_va, dst->gpu_va }; return bridge_append_blit(buffer, ib, &ctx, handles, 2u);
+}
+
+static nvmtl_gfx11_rt_format bridge_rt_format(uint32_t format)
+{
+    return (nvmtl_gfx11_rt_format)format;
+}
+
+nvmtl_native_status nvmtl_submit_render_draw(nvmtl_submit_command_buffer *buffer,
+                                             const nvmtl_submit_pipeline *pipeline,
+                                             const nvmtl_submit_render_draw_desc *desc)
+{
+    if (!buffer || !buffer->recording || !pipeline || !desc || !pipeline->isa_va ||
+        !pipeline->fragment_isa_va || !desc->color.handle || !desc->color.gpu_va ||
+        !desc->width || !desc->height || !desc->pitch || desc->pitch < desc->width * 4u ||
+        desc->pitch % NVMTL_GFX11_RT_PITCH_ALIGN || desc->width > NVMTL_GFX11_RT_MAX_DIM ||
+        desc->height > NVMTL_GFX11_RT_MAX_DIM || desc->color_format == 0u ||
+        (desc->depth_enabled && (!desc->depth.handle || !desc->depth.gpu_va)))
+        return NVMTL_NATIVE_ERR_INVALID;
+    if ((uint64_t)desc->pitch * desc->height > desc->color.size) return NVMTL_NATIVE_ERR_INVALID;
+    nvmtl_gfx11_render_draw_desc draw;
+    memset(&draw, 0, sizeof draw);
+    draw.rt.gpu_va = desc->color.gpu_va; draw.rt.width = desc->width; draw.rt.height = desc->height;
+    draw.rt.pitch_bytes = desc->pitch; draw.rt.format = bridge_rt_format(desc->color_format);
+    draw.blend = NVMTL_GFX11_BLEND_OPAQUE; draw.spi_shader_col_format = desc->spi_shader_col_format ? desc->spi_shader_col_format : 4u;
+    draw.ngg_vs.gpu_va = pipeline->isa_va; draw.ps.gpu_va = pipeline->fragment_isa_va;
+    draw.vertex_count = desc->vertex_count ? desc->vertex_count : 3u;
+    draw.instance_count = desc->instance_count ? desc->instance_count : 1u;
+    draw.prim_type = desc->primitive_type ? desc->primitive_type : 4u;
+    uint32_t *ib = calloc(512u, sizeof *ib);
+    if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_gfx11_ib gfx = { .buf = ib, .cap_dw = 512u, .ndw = 0u };
+    nvmtl_gfx11_render_status rs = nvmtl_gfx11_encode_render_ib(&gfx, &draw);
+    if (rs != NVMTL_GFX11_RENDER_OK || !gfx.ndw) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    uint64_t handles[4]; uint32_t count = 0u;
+    handles[count++] = desc->color.handle;
+    if (desc->depth_enabled) handles[count++] = desc->depth.handle;
+    handles[count++] = pipeline->isa_bo;
+    if (pipeline->fragment_isa_bo && count < 3u) handles[count++] = pipeline->fragment_isa_bo;
+    nvmtl_submit_operation op = { .operation_kind = NVMTL_SUBMIT_RENDER, .kind = NVMTL_NATIVE_QUEUE_GFX,
+        .pm4 = ib, .pm4_dwords = (uint32_t)gfx.ndw, .bo_handles = handles, .bo_count = count, .owns_pm4 = 1u };
+    nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &op);
+    if (status) free(ib);
+    return status;
+}
+
+nvmtl_native_status nvmtl_submit_compute_dispatch(nvmtl_submit_command_buffer *buffer,
+                                                  const nvmtl_submit_pipeline *pipeline,
+                                                  const nvmtl_submit_compute_dispatch_desc *desc)
+{
+    if (!buffer || !buffer->recording || !pipeline || !desc || !pipeline->isa_va || pipeline->stage != 1u ||
+        desc->wave_size != 32u || pipeline->wave_size != 32u) return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    for (unsigned i = 0; i < 3u; i++)
+        if (!desc->grid[i] || !desc->threadgroup[i] || desc->threadgroup[i] > NVMTL_GFX11_MAX_TG_DIM)
+            return NVMTL_NATIVE_ERR_INVALID;
+    if ((uint64_t)desc->threadgroup[0] * desc->threadgroup[1] * desc->threadgroup[2] > NVMTL_GFX11_MAX_TG_INVOCATIONS ||
+        desc->buffer_count > NVMTL_PM4_MAX_USER_DATA / 2u || (desc->buffer_count && !desc->buffer_vas))
+        return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(512u, sizeof *ib);
+    if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_pm4_cmd cmd;
+    if (nvmtl_pm4_begin(&cmd, ib, 512u) != NVMTL_PM4_OK) { free(ib); return NVMTL_NATIVE_ERR_INVALID; }
+    nvmtl_pm4_stage1c_dispatch dispatch; memset(&dispatch, 0, sizeof dispatch);
+    dispatch.isa = (const uint32_t *)pipeline->isa; dispatch.isa_dwords = (uint32_t)(pipeline->isa_bytes / 4u);
+    dispatch.isa_gpu_va = pipeline->isa_va; dispatch.wave_size = 32u;
+    dispatch.tg_size[0] = desc->threadgroup[0]; dispatch.tg_size[1] = desc->threadgroup[1]; dispatch.tg_size[2] = desc->threadgroup[2];
+    dispatch.grid[0] = desc->grid[0]; dispatch.grid[1] = desc->grid[1]; dispatch.grid[2] = desc->grid[2];
+    dispatch.rsrc1 = 0u; dispatch.rsrc2 = pipeline->layout.user_sgpr_count << 1;
+    for (uint32_t i = 0; i < desc->buffer_count; i++) {
+        dispatch.user_data[dispatch.n_user_data++] = (uint32_t)desc->buffer_vas[i];
+        dispatch.user_data[dispatch.n_user_data++] = (uint32_t)(desc->buffer_vas[i] >> 32);
+    }
+    if (desc->has_scalar) dispatch.user_data[dispatch.n_user_data++] = desc->scalar;
+    if (!dispatch.n_user_data || nvmtl_pm4_emit_compute_dispatch_bda(&cmd, &dispatch) != NVMTL_PM4_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    nvmtl_submit_operation op = { .operation_kind = NVMTL_SUBMIT_COMPUTE, .kind = NVMTL_NATIVE_QUEUE_COMPUTE,
+        .pm4 = ib, .pm4_dwords = cmd.count_dwords, .bo_handles = NULL, .bo_count = 0u, .wave_size = 32u,
+        .threads_per_group = desc->threadgroup[0] * desc->threadgroup[1] * desc->threadgroup[2],
+        .grid = { desc->grid[0], desc->grid[1], desc->grid[2] }, .owns_pm4 = 1u };
+    nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &op);
+    if (status) free(ib);
+    return status;
+}
+
 nvmtl_native_status nvmtl_submit_present_record(nvmtl_submit_command_buffer *buffer,
                                                 const uint32_t *present_pm4, uint32_t pm4_dwords,
                                                 uint64_t drawable_bo_handle)
 {
     if (!drawable_bo_handle) return NVMTL_NATIVE_ERR_INVALID;
     return nvmtl_submit_encoder_record(buffer, NVMTL_SUBMIT_PRESENT, present_pm4, pm4_dwords, &drawable_bo_handle, 1u, 0u);
+}
+
+nvmtl_native_status nvmtl_submit_present_iosurface(nvmtl_submit_command_buffer *buffer,
+                                                   const nvmtl_present_desc *desc,
+                                                   uint64_t drawable_bo_handle,
+                                                   uint64_t fence_va, uint64_t fence_seq,
+                                                   int depth_active)
+{
+    if (!buffer || !buffer->recording || !desc || !drawable_bo_handle ||
+        nvmtl_present_validate_desc(desc, NULL) != NVMTL_PRESENT_REJECT_NONE ||
+        !nvmtl_present_validate_fence_va(fence_va) || (depth_active != 0 && depth_active != 1))
+        return NVMTL_NATIVE_ERR_INVALID;
+    nvmtl_native_bo_info bo;
+    if (nvmtl_native_device_bo_get(buffer->queue->device, drawable_bo_handle, &bo) !=
+        (nvmtl_native_status)0 || !(bo.flags & NVMTL_NATIVE_BO_IOSURFACE) || !bo.gpu_va ||
+        bo.gpu_va != desc->gpu_va || bo.size < desc->length)
+        return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(64u, sizeof *ib);
+    if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_gfx11_ib gfx = { .buf = ib, .cap_dw = 64u, .ndw = 0u };
+    uint32_t emitted = 0u;
+    nvmtl_present_status ps = nvmtl_present_emit_flush_epilogue(&gfx, fence_va, fence_seq,
+                                                               depth_active, &emitted, NULL);
+    if (ps != NVMTL_PRESENT_OK || !emitted) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    nvmtl_submit_operation op = { .operation_kind = NVMTL_SUBMIT_PRESENT, .kind = NVMTL_NATIVE_QUEUE_GFX,
+        .pm4 = ib, .pm4_dwords = emitted, .bo_handles = &drawable_bo_handle, .bo_count = 1u, .owns_pm4 = 1u };
+    nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &op);
+    if (status != (nvmtl_native_status)0) free(ib);
+    return status;
 }
 
 nvmtl_native_status nvmtl_submit_command_buffer_commit(nvmtl_submit_command_buffer *buffer,
