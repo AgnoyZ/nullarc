@@ -21,7 +21,7 @@ struct IOWorkLoop;
 static IOTimerEventSource *allocatedTimer;
 static IOWorkLoop *allocatedLoop;
 static uint64_t clockNow, highBusyUntil, gPhxVblLastAbs, gPhxVblSeq;
-static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax;
+static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax, gVblHwLocked;
 static int gVblStaged;
 static std::atomic<unsigned> checks{0};
 static std::atomic<bool> gateAttempted{false};
@@ -110,6 +110,7 @@ struct PhxAMDFB {
     uint64_t fVblNext = 0, fFrameNs = 8333333;
     IOTimerEventSource *fVblTimer = nullptr;
     IOWorkLoop *fVblWorkLoop = nullptr;
+    bool otgNextVblDeadline(bool, uint64_t &) const { return false; }
     // ACTUAL_VBL_CALLBACK
     // ACTUAL_VBL_RETIRE
     void startTimer() {

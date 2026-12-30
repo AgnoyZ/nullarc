@@ -20,6 +20,9 @@ inline constexpr uint32_t kRegCursorMemPwrCtrl = kDcnSeg2Base + 0x0680u;  // 0x0
 
 // DPP0 / CNVC0 cursor registers (DCN 3.1.4 DMU segment 2, dword offsets)
 inline constexpr uint32_t kRegCnvcCur0Control = kDcnSeg2Base + 0x0cf1u;   // 0x041b1
+// DPP/CNVC instance stride verified from Linux dcn_3_1_4_offset.h:
+// regCNVC_CUR1_CURSOR0_CONTROL (0x0e5c) - regCNVC_CUR0_CURSOR0_CONTROL (0x0cf1) == 0x016b
+inline constexpr uint32_t kCnvcStride = 0x016bu;
 
 // HUBP0 / HUBPREQ0 deadline (TTU) registers (dcn_3_1_4_offset.h:3432,3514,3518,3520,3526,3528;
 // segment 2, so the file's segment-relative offsets gain kDcnSeg2Base 0x034c0).
@@ -37,6 +40,10 @@ inline constexpr uint32_t kRegCur0TtuCntl1 = kDcnSeg2Base + 0x0631u;      // 0x0
 // mapped through the flat DCN VM contexts (VMID1..3) renders as a solid white rectangle even
 // with valid PTEs, clean CNVC bits, and initialized TTU/DLG registers.
 inline constexpr uint64_t kCursorVramOffset = 0x00FC0000ull;
+// Head 1 (external HDMI/DP, HUBP1) dedicated 128 KiB VRAM cursor double-buffer immediately
+// following Head 0's cursor window: [0x00FE0000, 0x01000000), 64 KiB aligned, strictly clear
+// of console framebuffer [0, 0xFA0000) and PSP ring [0x1100000, ...).
+inline constexpr uint64_t kCursor1VramOffset = 0x00FE0000ull;
 
 // CURSOR0_0_CURSOR_CONTROL fields
 inline constexpr uint32_t kCurCtlEnable = 1u << 0;
@@ -606,6 +613,109 @@ inline bool repackCursorImage32(const uint32_t *src, uint32_t width, uint32_t he
         uint32_t *dstRow = dst + static_cast<uint64_t>(row) * pitchPixels;
         for (uint32_t col = 0; col < width; ++col) dstRow[col] = srcRow[col];
         for (uint32_t col = width; col < pitchPixels; ++col) dstRow[col] = 0u;
+    }
+    return true;
+}
+
+// Map a signed cursor top-left coordinate from desktop backing space (e.g. 3200x1800 HiDPI)
+// into physical raster space (e.g. 1920x1080) with symmetric half-up rounding, purely in integer math.
+inline constexpr int32_t mapCursorCoordToRaster(int32_t coord, uint32_t backingDim, uint32_t rasterDim) {
+    if (!backingDim || !rasterDim || backingDim == rasterDim) return coord;
+    const int64_t num = static_cast<int64_t>(coord) * static_cast<int64_t>(rasterDim);
+    const int64_t den = static_cast<int64_t>(backingDim);
+    const int64_t bias = num >= 0 ? (den / 2) : -(den / 2);
+    return static_cast<int32_t>((num + bias) / den);
+}
+
+// Compute the scaled cursor bitmap dimension for an external display whose backing resolution
+// differs from the physical raster (no DSCL scaler active on HUBP1). Clamped to [1, kMaxCursorDim].
+inline constexpr uint32_t scaledCursorDim(uint32_t rawDim, uint32_t backingDim, uint32_t rasterDim) {
+    if (!rawDim) return 0u;
+    if (!backingDim || !rasterDim || backingDim == rasterDim)
+        return rawDim > kMaxCursorDim ? kMaxCursorDim : rawDim;
+    const uint64_t scaled = (static_cast<uint64_t>(rawDim) * rasterDim + (backingDim / 2u)) / backingDim;
+    if (scaled < 1ull) return 1u;
+    if (scaled > kMaxCursorDim) return kMaxCursorDim;
+    return static_cast<uint32_t>(scaled);
+}
+
+// Pure-integer premultiplied-alpha bilinear rescale + repack of an unpremultiplied 32bpp ARGB
+// cursor bitmap into a DCN cursor buffer with row stride `pitchPixels`. Premultiplying RGB by A
+// before interpolation prevents dark or bright halos around antialiased transparent edges.
+inline bool rescaleAndRepackCursorImage32(const uint32_t *src, uint32_t srcW, uint32_t srcH,
+                                          uint32_t *dst, uint32_t dstW, uint32_t dstH,
+                                          uint32_t pitchPixels, uint32_t dstPixelsCapacity) {
+    if (!src || !dst || !srcW || !srcH || !dstW || !dstH) return false;
+    if (srcW > kMaxCursorDim || srcH > kMaxCursorDim || dstW > kMaxCursorDim || dstH > kMaxCursorDim) return false;
+    if (pitchPixels < dstW || (pitchPixels != 64u && pitchPixels != 128u)) return false;
+    if (static_cast<uint64_t>(pitchPixels) * dstH > dstPixelsCapacity) return false;
+    if (srcW == dstW && srcH == dstH)
+        return repackCursorImage32(src, srcW, srcH, dst, pitchPixels, dstPixelsCapacity);
+
+    const uint32_t maxSx = srcW - 1u;
+    const uint32_t maxSy = srcH - 1u;
+    // Center-aligned 16.16 fixed-point mapping: (dx + 0.5) * src / dst - 0.5
+    const int64_t xStep = (static_cast<int64_t>(srcW) << 16) / static_cast<int64_t>(dstW);
+    const int64_t yStep = (static_cast<int64_t>(srcH) << 16) / static_cast<int64_t>(dstH);
+    const int64_t xInit = (xStep >> 1) - 32768;
+    const int64_t yInit = (yStep >> 1) - 32768;
+
+    for (uint32_t dy = 0; dy < dstH; ++dy) {
+        int64_t fy = yInit + static_cast<int64_t>(dy) * yStep;
+        if (fy < 0) fy = 0;
+        const int64_t maxFy = static_cast<int64_t>(maxSy) << 16;
+        if (fy > maxFy) fy = maxFy;
+        const uint32_t y0 = static_cast<uint32_t>(fy >> 16);
+        const uint32_t y1 = y0 < maxSy ? (y0 + 1u) : maxSy;
+        const uint32_t wy = static_cast<uint32_t>((fy >> 8) & 0xff);
+        const uint32_t iwy = 256u - wy;
+        const uint32_t *row0 = src + static_cast<uint64_t>(y0) * srcW;
+        const uint32_t *row1 = src + static_cast<uint64_t>(y1) * srcW;
+        uint32_t *dstRow = dst + static_cast<uint64_t>(dy) * pitchPixels;
+
+        for (uint32_t dx = 0; dx < dstW; ++dx) {
+            int64_t fx = xInit + static_cast<int64_t>(dx) * xStep;
+            if (fx < 0) fx = 0;
+            const int64_t maxFx = static_cast<int64_t>(maxSx) << 16;
+            if (fx > maxFx) fx = maxFx;
+            const uint32_t x0 = static_cast<uint32_t>(fx >> 16);
+            const uint32_t x1 = x0 < maxSx ? (x0 + 1u) : maxSx;
+            const uint32_t wx = static_cast<uint32_t>((fx >> 8) & 0xff);
+            const uint32_t iwx = 256u - wx;
+
+            const uint32_t w00 = iwx * iwy;
+            const uint32_t w01 = wx * iwy;
+            const uint32_t w10 = iwx * wy;
+            const uint32_t w11 = wx * wy;
+
+            const uint32_t p00 = row0[x0], p01 = row0[x1];
+            const uint32_t p10 = row1[x0], p11 = row1[x1];
+
+            const uint64_t a00 = (p00 >> 24) & 0xffu, a01 = (p01 >> 24) & 0xffu;
+            const uint64_t a10 = (p10 >> 24) & 0xffu, a11 = (p11 >> 24) & 0xffu;
+            const uint64_t wa00 = a00 * w00, wa01 = a01 * w01, wa10 = a10 * w10, wa11 = a11 * w11;
+            const uint64_t aSum = wa00 + wa01 + wa10 + wa11;
+            const uint32_t outA = static_cast<uint32_t>((aSum + 32768ull) >> 16);
+            if (outA == 0u || aSum == 0ull) {
+                dstRow[dx] = 0u;
+                continue;
+            }
+            const uint64_t rSum = ((p00 >> 16) & 0xffu) * wa00 + ((p01 >> 16) & 0xffu) * wa01 +
+                                  ((p10 >> 16) & 0xffu) * wa10 + ((p11 >> 16) & 0xffu) * wa11;
+            const uint64_t gSum = ((p00 >> 8) & 0xffu) * wa00 + ((p01 >> 8) & 0xffu) * wa01 +
+                                  ((p10 >> 8) & 0xffu) * wa10 + ((p11 >> 8) & 0xffu) * wa11;
+            const uint64_t bSum = (p00 & 0xffu) * wa00 + (p01 & 0xffu) * wa01 +
+                                  (p10 & 0xffu) * wa10 + (p11 & 0xffu) * wa11;
+            uint32_t outR = static_cast<uint32_t>((rSum + (aSum >> 1)) / aSum);
+            uint32_t outG = static_cast<uint32_t>((gSum + (aSum >> 1)) / aSum);
+            uint32_t outB = static_cast<uint32_t>((bSum + (aSum >> 1)) / aSum);
+            if (outR > 255u) outR = 255u;
+            if (outG > 255u) outG = 255u;
+            if (outB > 255u) outB = 255u;
+            const uint32_t clampedA = outA > 255u ? 255u : outA;
+            dstRow[dx] = (clampedA << 24) | (outR << 16) | (outG << 8) | outB;
+        }
+        for (uint32_t dx = dstW; dx < pitchPixels; ++dx) dstRow[dx] = 0u;
     }
     return true;
 }

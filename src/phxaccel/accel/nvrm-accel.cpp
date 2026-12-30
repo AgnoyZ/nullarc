@@ -1244,6 +1244,11 @@ void NVResource::removeFromAperture() { }
 void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
 {
     if (a0) *a0 = 0;
+#ifdef NMX_ACCEL
+    // PhxAccel has no NVIDIA BAR1 aperture; never wrap NVVidMemory's system-RAM address in IODeviceMemory
+    // even if debug.nvaccelfb=4 is written.
+    return nullptr;
+#else
     if (!gNvAperture) {
         if (fApLogged < 4) { fApLogged++;
             ALOG("NVResource::getApertureMemoryDescriptor: aperture gate CLOSED -- returning nullptr "
@@ -1265,6 +1270,7 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
         ALOG("NVResource::getApertureMemoryDescriptor -> %p over BAR1 phys 0x%llx (%llu bytes), offset 0",
              d, m->fPhys, m->fBytes); }
     return fApDesc;
+#endif
 }
 
 static void nvSVForgetResource(NVResource *resource);
@@ -1464,7 +1470,11 @@ static SInt64 gCntIopCopyH0, gIopCopyH0UsSum;
 // The present cadence against the panel's (PhxFB's VBL tick, phxfb.cpp): gaps between copied frames of about one
 // refresh, two, three, or more (idle), and the summed delay from the last tick to each present.
 extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
-static uint64_t gIopLastAbs;
+extern "C" uint64_t phxFbHeadFrameAbs(unsigned head);
+extern "C" uint64_t phxFbHeadVblLastAbs(unsigned head);
+extern "C" uint64_t phxFbHeadVblSeq(unsigned head);
+extern "C" bool phxFbZeroCopyFlipPending(unsigned head);
+static uint64_t gIopLastAbs[kNvMaxFB];
 static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 static int gIopSse = 0;   // debug.nvaccel_iop_sse
 
@@ -1542,9 +1552,14 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
     bool phxComplete = false;
     if (nvAccelPhxAsyncCompletion(this, &phxComplete)) return phxComplete;
     if (nvAccelIopAsyncBusy(this)) return false;
-    if (!gIopVsync || !gPhxFrameAbs || !fIopVblSeq) return true;
-    if (__atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE) != fIopVblSeq) { fIopVblSeq = 0; return true; }
-    if (mach_absolute_time() - gIopLastAbs > 2 * gPhxFrameAbs) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
+    unsigned head = 0;
+    if (!gIopVsync || !fIopVblSeq || !NVAccel::gAccel || !NVAccel::gAccel->pipeFramebuffer(this, &head) ||
+        head >= kNvMaxFB)
+        return true;
+    const uint64_t frameAbs = phxFbHeadFrameAbs(head);
+    if (!frameAbs) return true;
+    if (phxFbHeadVblSeq(head) != fIopVblSeq) { fIopVblSeq = 0; return true; }
+    if (mach_absolute_time() - gIopLastAbs[head] > 2 * frameAbs) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
     OSAddAtomic64(1, &gCntIopVsyncWaits);
     return false;
 }
@@ -1557,6 +1572,77 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
 static bool nvAccelResolvePresent(IOSurface *s, unsigned *backingRefOut, unsigned long long *seqOut);
 static bool nvSurfWaitReady(unsigned int id);
 static bool nvAccelIopHome(IOService *fb, unsigned head);
+// External head scaled HiDPI software downsample fallback (only reached if WindowServer
+// hands performTransaction an unscaled backing larger than the physical scanout; when
+// WindowServer downscales on the 780M Metal compositor itself, w == q.width && h == q.height
+// and this helper is never entered).
+static void nvIopDownsample8(const volatile unsigned int *src, unsigned sw, unsigned sh, unsigned spr,
+                             volatile unsigned int *dst, unsigned dw, unsigned dh, unsigned dpr,
+                             phx::fb10::CopyMode copyMode)
+{
+    if (!sw || !sh || !dw || !dh || spr < sw || dpr < dw) return;
+    const unsigned int *sbase = (const unsigned int *)(uintptr_t)src;
+    const bool narrow = (copyMode == phx::fb10::kNarrow10To8);
+    const auto loadPx = [&](uint32_t v) -> uint64_t {
+        return narrow ? (uint64_t)phx::fb10::narrow10To8(v) : (uint64_t)v;
+    };
+    if (sw == dw * 2u && sh == dh * 2u) {
+        // Exact 2x2 box filter (e.g. 3840x2160 -> 1920x1080): razor-sharp 4-tap average.
+        for (unsigned y = 0; y < dh; y++) {
+            const unsigned int *s0 = sbase + (unsigned long)(y * 2u) * spr;
+            const unsigned int *s1 = s0 + spr;
+            unsigned int *dp = (unsigned int *)(uintptr_t)(dst + (unsigned long)y * dpr);
+            for (unsigned x = 0; x < dw; x++) {
+                const unsigned sx = x * 2u;
+                const uint64_t p00 = loadPx(s0[sx]), p01 = loadPx(s0[sx + 1u]);
+                const uint64_t p10 = loadPx(s1[sx]), p11 = loadPx(s1[sx + 1u]);
+                const uint64_t rb = ((p00 & 0x00ff00ffull) + (p01 & 0x00ff00ffull) +
+                                     (p10 & 0x00ff00ffull) + (p11 & 0x00ff00ffull) + 0x00020002ull) >> 2;
+                const uint64_t g  = (((p00 >> 8) & 0xffull) + ((p01 >> 8) & 0xffull) +
+                                     ((p10 >> 8) & 0xffull) + ((p11 >> 8) & 0xffull) + 2ull) >> 2;
+                const unsigned px = 0xff000000u | (unsigned)(rb & 0x00ff00ffull) | ((unsigned)(g & 0xffull) << 8);
+                __asm__ __volatile__("movnti %1, %0" : "=m"(dp[x]) : "r"(px));
+            }
+        }
+        return;
+    }
+    // General center-aligned bilinear downsample (e.g. 2560x1440 / 2880x1620 / 3200x1800 -> 1920x1080).
+    const uint64_t xStep = ((uint64_t)sw << 16) / dw;
+    const uint64_t yStep = ((uint64_t)sh << 16) / dh;
+    const uint64_t xStart = xStep > 65536ull ? ((xStep - 65536ull) >> 1) : 0ull;
+    const uint64_t yStart = yStep > 65536ull ? ((yStep - 65536ull) >> 1) : 0ull;
+    const unsigned maxSx = sw - 1u, maxSy = sh - 1u;
+    for (unsigned y = 0; y < dh; y++) {
+        const uint64_t fy = yStart + (uint64_t)y * yStep;
+        unsigned y0 = (unsigned)(fy >> 16);
+        if (y0 > maxSy) y0 = maxSy;
+        const unsigned y1 = y0 < maxSy ? y0 + 1u : maxSy;
+        const uint64_t wy = (fy >> 8) & 0xffull;
+        const uint64_t iwy = 256ull - wy;
+        const unsigned int *s0 = sbase + (unsigned long)y0 * spr;
+        const unsigned int *s1 = sbase + (unsigned long)y1 * spr;
+        unsigned int *dp = (unsigned int *)(uintptr_t)(dst + (unsigned long)y * dpr);
+        uint64_t fx = xStart;
+        for (unsigned x = 0; x < dw; x++, fx += xStep) {
+            unsigned x0 = (unsigned)(fx >> 16);
+            if (x0 > maxSx) x0 = maxSx;
+            const unsigned x1 = x0 < maxSx ? x0 + 1u : maxSx;
+            const uint64_t wx = (fx >> 8) & 0xffull;
+            const uint64_t iwx = 256ull - wx;
+            const uint64_t p00 = loadPx(s0[x0]), p01 = loadPx(s0[x1]);
+            const uint64_t p10 = loadPx(s1[x0]), p11 = loadPx(s1[x1]);
+            const uint64_t topRB = (((p00 & 0x00ff00ffull) * iwx + (p01 & 0x00ff00ffull) * wx) >> 8) & 0x00ff00ffull;
+            const uint64_t botRB = (((p10 & 0x00ff00ffull) * iwx + (p11 & 0x00ff00ffull) * wx) >> 8) & 0x00ff00ffull;
+            const uint64_t rb    = ((topRB * iwy + botRB * wy) >> 8) & 0x00ff00ffull;
+            const uint64_t topG  = ((((p00 >> 8) & 0xffull) * iwx + ((p01 >> 8) & 0xffull) * wx) >> 8) & 0xffull;
+            const uint64_t botG  = ((((p10 >> 8) & 0xffull) * iwx + ((p11 >> 8) & 0xffull) * wx) >> 8) & 0xffull;
+            const uint64_t g     = ((topG * iwy + botG * wy) >> 8) & 0xffull;
+            const unsigned px    = 0xff000000u | (unsigned)rb | ((unsigned)g << 8);
+            __asm__ __volatile__("movnti %1, %0" : "=m"(dp[x]) : "r"(px));
+        }
+    }
+}
+
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
@@ -1596,8 +1682,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
     } else if (s && nvAccelIopFlip(fb, head, s, this, deferred)) {
         if (deferred) return kIOReturnSuccess;
-        gIopLastAbs = mach_absolute_time();
-        fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
+        if (head < kNvMaxFB) {
+            gIopLastAbs[head] = mach_absolute_time();
+            fIopVblSeq = phxFbHeadVblSeq(head);
+        }
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
     } else if (s) {
@@ -1630,7 +1718,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     q.version = NVRM_VRAM_ABI_VERSION;
     IOReturn ret = a->askFramebufferForScanout(&q, fb);
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
-    if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
+    const unsigned spr = pitch / 4, dpr = q.pitch / 4;
+    const bool extScale = (head != 0) && (w != q.width || h != q.height) &&
+                          w >= q.width && h >= q.height && w <= 8192 && h <= 8192 &&
+                          spr >= w && dpr >= q.width;
+    if ((w != q.width || h != q.height) && !extScale)
+        NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
     // Item #47: the aperture's ACTIVE depth decides the transform, not just the source fourcc.
     // q.bitsPerComponent is 0 on a framebuffer that predates the field; that is the origin/main
@@ -1638,7 +1731,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     const phx::fb10::CopyMode copyMode = phx::fb10::copyModeFor(
         q.bitsPerComponent == 10,
         l10r ? phx::fb10::kPixelFormatL10r : phx::fb10::kPixelFormatBgra);
-    if (copyMode == phx::fb10::kRefuse)
+    if (copyMode == phx::fb10::kRefuse || (extScale && copyMode == phx::fb10::kExpand8To10))
         NVIOP_FAIL(kIOReturnUnsupported, "scanout depth %u with source format 0x%x",
                    q.bitsPerComponent, l10r ? phx::fb10::kPixelFormatL10r : phx::fb10::kPixelFormatBgra);
     const bool expanding = copyMode == phx::fb10::kExpand8To10;
@@ -1646,10 +1739,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Layer 3: a copied frame must never race an in-flight asynchronous flip on this head. Drain
     // first (bounded, fail-closed) so returning the panel to HOME cannot be undone by a worker
     // that had not programmed yet. Idle async state makes this a no-op.
-    if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
+    if (head == 0 && phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
     if (!nvAccelIopHome(fb, head)) return kIOReturnSuccess;
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
-    const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
     if (gIopBench) {   // one read-only pass over the source first: tells a slow read side from a slow write side
         gIopBench = 0;
@@ -1661,14 +1753,15 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         ALOG("iop: bench: reading the %ux%u source took %llu us (sum 0x%x)", w, h, ns / 1000, sum);
     }
     const uint64_t t0 = mach_absolute_time();
-    if (gPhxFrameAbs) {
-        const uint64_t prev = gIopLastAbs, fr = gPhxFrameAbs;
-        gIopLastAbs = t0;
+    const uint64_t headFrameAbs = head < kNvMaxFB ? phxFbHeadFrameAbs(head) : 0;
+    if (head < kNvMaxFB && headFrameAbs) {
+        const uint64_t prev = gIopLastAbs[head], fr = headFrameAbs;
+        gIopLastAbs[head] = t0;
         if (prev && t0 > prev) {
             const uint64_t g = t0 - prev;
             OSAddAtomic64(1, &gCntIopGap[g < fr * 3 / 2 ? 0 : g < fr * 5 / 2 ? 1 : g < fr * 7 / 2 ? 2 : 3]);
         }
-        const uint64_t v = gPhxVblLastAbs;
+        const uint64_t v = phxFbHeadVblLastAbs(head);
         if (v && t0 > v) { uint64_t ns; absolutetime_to_nanoseconds(t0 - v, &ns); OSAddAtomic64((SInt64)(ns / 1000), &gIopPhaseUsSum); }
     }
     // 8 bytes (two pixels) per access when both sides allow it: half the uncached-side transactions of the dword loop.
@@ -1680,7 +1773,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Equal packed strides are one continuous copy. Save/restore XMM state
     // once for that frame, retaining the row path for padding, tails or
     // unequal pitches. No source ownership or completion boundary changes.
-    if (h && sse && words >= 16 && !(words & 15u) && words == spr && words == dpr) {
+    if (extScale) {
+        nvIopDownsample8(src, w, h, spr, d, q.width, q.height, dpr, copyMode);
+    } else if (h && sse && words >= 16 && !(words & 15u) && words == spr && words == dpr) {
         nvIopRowSSE((const void *)src, (void *)(uintptr_t)d, (unsigned long)h * words * 4, copyMode);
     } else for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
@@ -1713,7 +1808,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         }
     }
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
-    fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
+    fIopVblSeq = head < kNvMaxFB ? phxFbHeadVblSeq(head) : 0;
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
         const SInt64 us = (SInt64)(ns / 1000);
@@ -2799,8 +2894,10 @@ static int phxAsyncHostHome(void *, void *fb, unsigned head)
 static bool phxAsyncHostFront(void *, unsigned head) { return head < kNvMaxFB && gIopFlipped[head]; }
 static void phxAsyncHostProgrammed(void *, unsigned head, uint64_t, uint64_t)
 {
-    if (head < kNvMaxFB) gIopFlipped[head] = true;
-    gIopLastAbs = mach_absolute_time();
+    if (head < kNvMaxFB) {
+        gIopFlipped[head] = true;
+        gIopLastAbs[head] = mach_absolute_time();
+    }
 }
 static void phxAsyncHostSignal(void *, void *pipe)
 {
@@ -2884,16 +2981,21 @@ static int nvAccelPhxAsyncCompletion(const void *pipe, bool *complete)
     if (!gPhxZcAsyncEngine.ready()) return 0;
     unsigned head = 0;
     if (!gPhxZcAsyncEngine.owns_pipe(pipe, &head)) return 0;
+    if (head >= kNvMaxFB) return 0;
+    const uint64_t frameAbs = phxFbHeadFrameAbs(head);
     uint64_t frameUs = 0;
-    if (gPhxFrameAbs) {
+    if (frameAbs) {
         uint64_t ns = 0;
-        absolutetime_to_nanoseconds(gPhxFrameAbs, &ns);
+        absolutetime_to_nanoseconds(frameAbs, &ns);
         frameUs = ns / 1000;
     }
     const bool vsync = __atomic_load_n(&gIopVsync, __ATOMIC_ACQUIRE) != 0;
-    const uint64_t seq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
-    *complete = gPhxZcAsyncEngine.completion(head, vsync, gPhxFrameAbs != 0, frameUs,
-                                             phxAsyncHostNowUs(nullptr), seq)
+    const uint64_t seq = phxFbHeadVblSeq(head);
+    const bool hwPending = vsync && frameAbs != 0 &&
+                           gPhxZcAsyncEngine.seq_advanced(head, seq) &&
+                           phxFbZeroCopyFlipPending(head);
+    *complete = gPhxZcAsyncEngine.completion(head, vsync, frameAbs != 0, frameUs,
+                                             phxAsyncHostNowUs(nullptr), seq, hwPending)
                 == phx::zcasync::Engine::kComplete;
     return 1;
 }
@@ -2928,6 +3030,9 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
 {
     if (!fb || !s || head >= kNvMaxFB) return false;
     if (fb->metaCast("PhxAMDFB")) {
+        // Head 1+ (external HDMI/DP) always uses the CPU/SSE copy path into its dedicated BAR0
+        // scan-out window; never touch Head 0's zero-copy / DCN HOME machinery.
+        if (head != 0) return false;
         const bool hadZeroCopyFront = gIopFlipped[head];
         // Layer 3: with all four gates on, hand this frame to the thread_call worker. The worker
         // performs nvSurfWaitReady -> nvAccelResolvePresent -> zcFlip off WindowServer's thread, so

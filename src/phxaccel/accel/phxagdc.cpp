@@ -36,7 +36,7 @@ struct PhxAGDCGPUCapability {
 static_assert(sizeof(PhxAGDCVendorInfo) == 0x2c, "AGDCVendorInfo_t is 0x2c");
 static_assert(sizeof(PhxAGDCGPUCapability) == 0xdc, "AGDCGPUCapability_t is 0xdc");
 
-static IOService *gPci = nullptr, *gFB = nullptr;   // held while the service is up
+static IOService *gPci = nullptr, *gFB[2] = {};   // held while the service is up; by IOFBDependentIndex (0 = panel, 1 = external)
 static SInt64 gCmds = 0, gRefused = 0, gFbReplies = 0, gK5 = 0, gScaledK5 = 0;
 static int gLastRefused = 0, gLogged = 0;
 static int gLogged711 = 0;   // 0x711 type/result trace, independent of the generic command log
@@ -53,9 +53,9 @@ public:
 };
 OSDefineMetaClassAndStructors(PhxDeviceControl, AppleGraphicsDeviceControl)
 
-static uint32_t fbU32(const char *key, uint32_t dflt)
+static uint32_t fbU32(IOService *fb, const char *key, uint32_t dflt)
 {
-    OSObject *o = gFB ? gFB->copyProperty(key) : nullptr;
+    OSObject *o = fb ? fb->copyProperty(key) : nullptr;
     OSNumber *n = OSDynamicCast(OSNumber, o);
     const uint32_t v = n ? n->unsigned32BitValue() : dflt;
     OSSafeReleaseNULL(o);
@@ -88,24 +88,31 @@ struct PanelMode {
     uint16_t bpc = NVK5_BPC_8;                  // Item #47: PhxFB30BitActive selects 10 bpc
 };
 
-// CVT reduced-blanking timing for the panel's mode (PhxFB's IOFBConfig), in nvrm-agdc-k5.h's word layout.
-static void panelMode(PanelMode &pm)
+// CVT reduced-blanking timing for a head's mode (PhxFB's IOFBConfig), in nvrm-agdc-k5.h's word layout.
+static void panelMode(PanelMode &pm, unsigned head = 0)
 {
-    uint32_t w = fbU32("PhxFBWidth", 2560), h = fbU32("PhxFBHeight", 1600);
-    const uint32_t mhz = fbU32("PhxFBRefreshMilliHz", 60000), ht = fbU32("PhxFBHTotal", 0),
-                   vt = fbU32("PhxFBVTotal", 0);
+    IOService *const fb = head < 2 ? gFB[head] : nullptr;
+    uint32_t w = fbU32(fb, "PhxFBWidth", 2560), h = fbU32(fb, "PhxFBHeight", 1600);
+    const uint32_t mhz = fbU32(fb, "PhxFBRefreshMilliHz", 60000), ht = fbU32(fb, "PhxFBHTotal", 0),
+                   vt = fbU32(fb, "PhxFBVTotal", 0);
     pm.rasterW = w; pm.rasterH = h; pm.refreshMilliHz = mhz;
-    pm.backingW = fbU32("PhxFBModeBackingWidth", w);
-    pm.backingH = fbU32("PhxFBModeBackingHeight", h);
-    if (!pm.backingW || !pm.backingH) { pm.backingW = w; pm.backingH = h; }
-    // Only the geometry PhxFB marked verified may reach CoreDisplay as a scaled endpoint; any
-    // other registered candidate keeps the raster endpoint and stays on the compositor path.
-    pm.scaled = fbU32("PhxFBModeScaledVerified", 0) != 0 &&
-                (pm.backingW != w || pm.backingH != h) &&
-                pm.backingW <= 16384 && pm.backingH <= 16384;
-    // Item #47: advertise the depth the framebuffer is actually scanning, never more. HDR is
-    // not claimed by this panel; dynamicRange/colorimetry stay SDR (0x0001) in nvk5_fill_link.
-    pm.bpc = fbU32("PhxFB30BitActive", 0) != 0 ? NVK5_BPC_10 : NVK5_BPC_8;
+    if (head == 0) {
+        pm.backingW = fbU32(fb, "PhxFBModeBackingWidth", w);
+        pm.backingH = fbU32(fb, "PhxFBModeBackingHeight", h);
+        if (!pm.backingW || !pm.backingH) { pm.backingW = w; pm.backingH = h; }
+        // Only the geometry PhxFB marked verified may reach CoreDisplay as a scaled endpoint; any
+        // other registered candidate keeps the raster endpoint and stays on the compositor path.
+        pm.scaled = fbU32(fb, "PhxFBModeScaledVerified", 0) != 0 &&
+                    (pm.backingW != w || pm.backingH != h) &&
+                    pm.backingW <= 16384 && pm.backingH <= 16384;
+        // Item #47: advertise the depth the framebuffer is actually scanning, never more. HDR is
+        // not claimed by this panel; dynamicRange/colorimetry stay SDR (0x0001) in nvk5_fill_link.
+        pm.bpc = fbU32(fb, "PhxFB30BitActive", 0) != 0 ? NVK5_BPC_10 : NVK5_BPC_8;
+    } else {
+        pm.backingW = w; pm.backingH = h;
+        pm.scaled = false;
+        pm.bpc = NVK5_BPC_8;
+    }
     // the totals and refresh PhxAMDFB read off the display engine; CVT-RB (48/32/80 horizontal, 3/6/37 vertical) otherwise
     const uint32_t htot = ht > w ? ht : w + 160, vtot = vt > h ? vt : h + 46;
     bzero(pm.t, NVK5_TIMING_WORDS * sizeof(uint32_t));
@@ -131,10 +138,11 @@ IOReturn PhxDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
         if (!out || !outSize || *outSize != sizeof(PhxAGDCGPUCapability)) return kIOReturnBadArgument;
         PhxAGDCGPUCapability *c = (PhxAGDCGPUCapability *)out;
         bzero(c, sizeof *c);
-        c->portMask = 1ull << 1;
+        const unsigned n = gFB[1] ? 2u : 1u;
+        c->portMask = ((1ull << n) - 1) << 1;   // a head's link answers as port 1 + its index
         c->countA = c->countB = c->countC = c->countD = 1;
-        c->maxFramebuffers = 1; c->pciDevice = gPci; c->framebuffer[0] = gFB;
-        if (OSAddAtomic64(1, &gFbReplies) < 4) AGLOG("0x980: one framebuffer (PhxFB id %#llx)", gFB ? gFB->getRegistryEntryID() : 0ull);
+        c->maxFramebuffers = n; c->pciDevice = gPci; c->framebuffer[0] = gFB[0]; c->framebuffer[1] = gFB[1];
+        if (OSAddAtomic64(1, &gFbReplies) < 4) AGLOG("0x980: %u framebuffer(s) (PhxFB id %#llx)", n, gFB[0] ? gFB[0]->getRegistryEntryID() : 0ull);
         return kIOReturnSuccess;
     }
     // IOPresentment asks for the panel's link (0x921) and plane capabilities (0x711) before it presents through the
@@ -142,32 +150,37 @@ IOReturn PhxDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
     // in software. The firmware lit the panel without telling its timing, so the answer carries the CVT reduced-blanking
     // timing of the mode (NullMoth's K5 replies, nvrm-agdc-k5.h).
     if (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX) {
-        PanelMode pm{}; panelMode(pm);
+        PanelMode pm[2]{};
+        const unsigned nfb = gFB[1] ? 2u : 1u;
+        for (unsigned i = 0; i < nfb; i++) panelMode(pm[i], i);
         int why = 0;
         const bool caps = cmd == NVK5_CMD_FBCAPEX;
         uint32_t capType = 0;
         if (caps && in && inSize == sizeof(struct NVAGDCFBExtCap))
             capType = ((const struct NVAGDCFBExtCap *)in)->type;
-        const nvk5_head head = {pm.t, sizeof pm.t, pm.scaled, pm.bpc};
-        int32_t selectedHead;
+        const nvk5_head hs[2] = {
+            { pm[0].t, sizeof pm[0].t, pm[0].scaled, pm[0].bpc },
+            { pm[1].t, sizeof pm[1].t, pm[1].scaled, pm[1].bpc },
+        };
+        int32_t selectedHead = -1;
         const int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0,
-                                        &head, 1, &why, &selectedHead);
-        if (caps && gLogged711 < 40) { gLogged711++; AGLOG("0x711 type %#x -> r=%d why=%#x", capType, r, why); }
+                                        hs, nfb, &why, &selectedHead);
+        if (caps && gLogged711 < 40) { gLogged711++; AGLOG("0x711 type %#x head %d -> r=%d why=%#x", capType, (int)selectedHead, r, why); }
         if (r == NVK5_R_LINK) {
-            if (pm.scaled) {
-                nvk5_link_apply_scaled((struct NVAGDCLinkConfig *)out, pm.backingW, pm.backingH);
+            if (selectedHead == 0 && pm[0].scaled) {
+                nvk5_link_apply_scaled((struct NVAGDCLinkConfig *)out, pm[0].backingW, pm[0].backingH);
                 if (OSAddAtomic64(1, &gScaledK5) < 4)
-                    AGLOG("0x921 scaled: backing %ux%u over raster %ux%u", pm.backingW, pm.backingH,
-                          pm.rasterW, pm.rasterH);
+                    AGLOG("0x921 scaled: backing %ux%u over raster %ux%u", pm[0].backingW, pm[0].backingH,
+                          pm[0].rasterW, pm[0].rasterH);
             }
-        } else if (r == NVK5_R_CAPS && pm.scaled && capType == NVK5_CAP_PLANESCALER) {
+        } else if (r == NVK5_R_CAPS && selectedHead == 0 && pm[0].scaled && capType == NVK5_CAP_PLANESCALER) {
             // Only the plane-scaler record has the min/max descriptor pairs; the CSC/gamma/
             // linearization/cursor records carry no geometry and must be left byte-exact.
-            nvk5_planescaler_apply_scaled((struct NVAGDCFBExtCap *)out, pm.backingW, pm.backingH,
-                                          pm.rasterW, pm.rasterH, pm.refreshMilliHz);
+            nvk5_planescaler_apply_scaled((struct NVAGDCFBExtCap *)out, pm[0].backingW, pm[0].backingH,
+                                          pm[0].rasterW, pm[0].rasterH, pm[0].refreshMilliHz);
             if (OSAddAtomic64(1, &gScaledK5) < 4)
-                AGLOG("0x711 scaled: %ux%u -> %ux%u, %u ms period", pm.backingW, pm.backingH,
-                      pm.rasterW, pm.rasterH, pm.refreshMilliHz ? 1000000u / pm.refreshMilliHz : 0u);
+                AGLOG("0x711 scaled: %ux%u -> %ux%u, %u ms period", pm[0].backingW, pm[0].backingH,
+                      pm[0].rasterW, pm[0].rasterH, pm[0].refreshMilliHz ? 1000000u / pm[0].refreshMilliHz : 0u);
         }
         if (r == NVK5_R_LINK || r == NVK5_R_CAPS) {
             if (OSAddAtomic64(1, &gK5) < 8) AGLOG("command %#x answered (%s)", cmd, r == NVK5_R_LINK ? "link config" : capName(capType));
@@ -188,7 +201,7 @@ static thread_call_t gCall = nullptr;
 static SInt32 gBusy = 0;
 static IOLock *gAgdcLock = nullptr;
 
-static void dropTargets() { OSSafeReleaseNULL(gFB); gPci = nullptr; }
+static void dropTargets() { for (IOService *&f : gFB) OSSafeReleaseNULL(f); gPci = nullptr; }
 
 static void agdcWork(thread_call_param_t, thread_call_param_t)
 {
@@ -203,17 +216,26 @@ static void agdcWork(thread_call_param_t, thread_call_param_t)
               sizeof(AppleGraphicsDeviceControl), sizeof(PhxDeviceControl));
         if (!baseSize || baseSize > sizeof(PhxDeviceControl)) { gState = -6; AGLOG("base class larger than this object: not creating"); break; }
         OSDictionary *m = IOService::serviceMatching("PhxAMDFB");
-        IOService *fb = m ? IOService::copyMatchingService(m) : nullptr;
+        OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
         OSSafeReleaseNULL(m);
+        IOService *fbs[2] = {};
+        while (OSObject *o = it ? it->getNextObject() : nullptr) {   // head 0 = panel, head 1 = external
+            IOService *f = OSDynamicCast(IOService, o);
+            OSNumber *n = f ? OSDynamicCast(OSNumber, f->getProperty("IOFBDependentIndex")) : nullptr;
+            const unsigned i = n ? n->unsigned32BitValue() : 0;
+            if (f && i < 2 && !fbs[i]) { f->retain(); fbs[i] = f; }
+        }
+        OSSafeReleaseNULL(it);
+        IOService *fb = fbs[0];
         IOService *p = fb ? fb->getProvider() : nullptr;
-        if (!fb || !OSDynamicCast(IOPCIDevice, p)) { gState = -1; AGLOG("no PhxFB on a PCI device yet"); OSSafeReleaseNULL(fb); break; }
-        gFB = fb; gPci = p;
+        if (!fb || !OSDynamicCast(IOPCIDevice, p)) { gState = -1; AGLOG("no PhxFB on a PCI device yet"); for (IOService *&f : fbs) OSSafeReleaseNULL(f); break; }
+        gFB[0] = fbs[0]; gFB[1] = fbs[1]; gPci = p;
         PhxDeviceControl *d = OSTypeAlloc(PhxDeviceControl);
         if (!d || !d->init(nullptr)) { gState = -3; AGLOG("alloc/init failed"); OSSafeReleaseNULL(d); dropTargets(); break; }
         if (!d->attach(p)) { gState = -4; AGLOG("attach(%s) failed", p->getName()); d->release(); dropTargets(); break; }
         if (!d->start(p)) { gState = -5; AGLOG("AppleGraphicsDeviceControl::start failed"); d->detach(p); d->release(); dropTargets(); break; }
         gAgdc = d; gState = 1;
-        AGLOG("UP on %s: one framebuffer slot (PhxFB); vendor calls so far %lld", p->getName(), gCmds);
+        AGLOG("UP on %s: %u framebuffer slot(s) (PhxFB); vendor calls so far %lld", p->getName(), gFB[1] ? 2u : 1u, gCmds);
     } while (0);
     else if (gWant == 0 && gAgdc) {
         PhxDeviceControl *d = gAgdc; gAgdc = nullptr;

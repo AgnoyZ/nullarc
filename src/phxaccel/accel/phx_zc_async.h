@@ -298,18 +298,24 @@ public:
         return kStarted;
     }
 
-    // isTransactionComplete: true only once the programmed frame has had its latch tick.
+    // True when the worker is done and the VBL counter has moved past program_vbl_seq.
+    bool seq_advanced(u32 head, u64 vbl_seq) {
+        if (!fReady || head >= fN) return false;
+        Entry &e = fE[head];
+        if (load32(&e.busy)) return false;
+        const u64 seq = load64(&e.program_vbl_seq);
+        return seq != 0 && vbl_seq != seq;
+    }
+
+    // isTransactionComplete: true only once the programmed frame has had its latch tick
+    // (and, when hw_pending is supplied by DCN0 HUBP0, kFlipPending has cleared in hardware).
     Completion completion(u32 head, bool vsync_on, bool frame_known, u64 frame_us,
-                          u64 now_us, u64 vbl_seq) {
+                          u64 now_us, u64 vbl_seq, bool hw_pending = false) {
         if (!fReady || head >= fN) return kComplete;
         Entry &e = fE[head];
         if (load32(&e.busy)) return kWaitTick;
         const u64 seq = load64(&e.program_vbl_seq);
         if (!vsync_on || !frame_known || !seq) {
-            store64(&e.program_vbl_seq, 0);
-            return kComplete;
-        }
-        if (vbl_seq != seq) {
             store64(&e.program_vbl_seq, 0);
             return kComplete;
         }
@@ -319,6 +325,17 @@ public:
         // cannot underflow into a false "late" completion.
         if (programmed && now_us > programmed && (now_us - programmed) > 2 * frame_us) {
             fHost.count(fHost.ctx, kCntVsyncLate, 1);
+            store64(&e.program_vbl_seq, 0);
+            return kComplete;
+        }
+        if (vbl_seq != seq) {
+            if (hw_pending) {
+                // Boundary race: flip was programmed right after hardware VUPDATE and microseconds
+                // before the VBL timer fired. Keep waiting for the next VBL where HUBP0 latches it.
+                store64(&e.program_vbl_seq, vbl_seq);
+                fHost.count(fHost.ctx, kCntVsyncWait, 1);
+                return kWaitTick;
+            }
             store64(&e.program_vbl_seq, 0);
             return kComplete;
         }
