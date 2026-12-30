@@ -32,6 +32,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.nullarc_ctl import common, mutate_ops  # noqa: E402
+from tools import assemble_nvmtl_bundle_offline as strict_assembler  # noqa: E402
 CTL = ROOT / "tools/installer/nullarc_ctl.py"
 WRAPPER = ROOT / "tools/nullarc-ctl.sh"
 
@@ -501,6 +506,74 @@ class InstallerTestCase(unittest.TestCase):
             "zero_dependency_eligible": True,
         }))
         return main, air
+
+
+class P4HardeningGateTest(InstallerTestCase):
+    def test_auxkc_bootstrap_four_kexts_then_defaults_to_five(self):
+        required = list(common.REQUIRED_AUXKC_KEXTS)
+        bootstrap = [x for x in required if x != "com.nullarc.NMTrustList"]
+        self.assertEqual(mutate_ops._validate_auxkc_ids(bootstrap, require_required=False), sorted(bootstrap))
+        discovered = {x: "/fake/" + x for x in bootstrap}
+        for bid, default_path in common.AUXKC_KEXT_PATHS.items():
+            discovered.setdefault(bid, default_path)
+        self.assertEqual(mutate_ops._validate_auxkc_ids(discovered), sorted(required))
+        for bad in ("org.drip.PhxBringup", "com.example.RogueKext"):
+            with self.assertRaises(Exception):
+                mutate_ops._validate_auxkc_ids(bootstrap + [bad], require_required=False)
+
+    def test_auxkc_exact_five_and_optional_rvi_six_pass(self):
+        required = list(common.REQUIRED_AUXKC_KEXTS)
+        self.assertEqual(mutate_ops._validate_auxkc_ids(required), sorted(required))
+        self.assertEqual(
+            mutate_ops._validate_auxkc_ids(required + ["com.apple.nke.rvi"]),
+            sorted(required + ["com.apple.nke.rvi"]),
+        )
+
+    def test_auxkc_missing_forbidden_and_unknown_fail_closed(self):
+        required = list(common.REQUIRED_AUXKC_KEXTS)
+        for ids, fragment in (
+            ([x for x in required if x != "com.luuumi.PhxAccel"], "missing required"),
+            (required + ["org.drip.PhxBringup"], "forbidden"),
+            (required + ["com.example.RogueKext"], "unexpected"),
+        ):
+            with self.subTest(ids=ids):
+                with self.assertRaisesRegex(Exception, fragment):
+                    mutate_ops._validate_auxkc_ids(ids)
+
+    def test_signed_input_expected_sha_and_tamper_gate(self):
+        image = self.base / "signed-input"
+        self.build_macho(image, "int entry(void) { return 0; }\n", "-bundle")
+        digest = strict_assembler.sha256_file(image)
+        self.assertEqual(strict_assembler.verify_signed_input(image, digest, "driver"), [])
+        with image.open("r+b") as fh:
+            fh.seek(4096)
+            byte = fh.read(1)
+            fh.seek(4096)
+            fh.write(bytes([byte[0] ^ 1]))
+        errors = strict_assembler.verify_signed_input(image, digest, "driver")
+        self.assertTrue(any("codesign --verify --strict failed" in e for e in errors))
+
+    def test_forbidden_vulkan_dylib_is_rejected(self):
+        clang = shutil.which("clang")
+        self.assertIsNotNone(clang)
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        lib = self.base / "libvulkan.1.dylib"
+        src = self.base / "vulkan.c"
+        src.write_text("int forbidden_symbol(void) { return 1; }\n")
+        result = subprocess.run([clang, "-target", "x86_64-apple-macosx10.15", "-isysroot", sdk, "-dynamiclib", str(src), "-o", str(lib)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = self.base / "forbidden.bundle"
+        bsrc = self.base / "bundle.c"
+        bsrc.write_text("extern int forbidden_symbol(void); int entry(void) { return forbidden_symbol(); }\n")
+        result = subprocess.run([clang, "-target", "x86_64-apple-macosx10.15", "-isysroot", sdk, "-bundle", str(bsrc), "-L" + str(self.base), "-lvulkan.1", "-o", str(bundle)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        subprocess.run(["codesign", "-s", "-", str(bundle)], check=True, capture_output=True)
+        main, _air = self.strict_macho_stage()
+        (self.env.stage / "PhxGPU/NVMTLDriver.bundle/Contents/MacOS").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(bundle, self.env.stage / "PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver")
+        report = strict_assembler.verify_staged_bundle(self.env.stage, driver_mode="strict-standalone")
+        self.assertFalse(report["ok"])
+        self.assertIn("vulkan", repr(report).lower())
 
 
 class AuditTest(InstallerTestCase):
