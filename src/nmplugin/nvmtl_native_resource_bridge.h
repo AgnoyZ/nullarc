@@ -34,7 +34,7 @@ enum {
   NVMTL_NATIVE_FORMAT_RGBA8_UNORM = 70u, NVMTL_NATIVE_FORMAT_RGBA8_SRGB = 71u,
   NVMTL_NATIVE_FORMAT_BGRA8_UNORM = 80u, NVMTL_NATIVE_FORMAT_BGRA8_SRGB = 81u,
   NVMTL_NATIVE_FORMAT_RGB10A2_UNORM = 90u, NVMTL_NATIVE_FORMAT_R8_UNORM = 10u,
-  NVMTL_NATIVE_FORMAT_RG8_UNORM = 30u, NVMTL_NATIVE_FORMAT_RGBA16_FLOAT = 112u,
+  NVMTL_NATIVE_FORMAT_RG8_UNORM = 30u, NVMTL_NATIVE_FORMAT_RGBA16_FLOAT = 115u,
   NVMTL_NATIVE_FORMAT_DEPTH32_FLOAT = 252u
 };
 typedef struct {
@@ -42,8 +42,15 @@ typedef struct {
   uint32_t iosurface_id, plane, bytes_per_row, bytes_per_pixel;
   uint64_t offset, bo_size;
 } nvmtl_native_compositor_texture_desc;
+typedef struct {
+  uint32_t storage_mode, usage, iosurface_id, plane;
+  uint32_t bytes_per_row, bytes_per_pixel;
+  uint64_t offset;
+  uint32_t pixel_format, width, height;
+} nvmtl_native_texture_meta;
 int nvmtl_native_compositor_texture_validate(const nvmtl_native_compositor_texture_desc *desc);
 nvmtl_native_resource *nvmtl_native_compositor_texture_create(nvmtl_strict_device_ctx_t *ctx, const nvmtl_native_compositor_texture_desc *desc, int *status);
+int nvmtl_native_resource_get_texture_meta(const nvmtl_native_resource *resource, nvmtl_native_texture_meta *out_meta);
 typedef struct nvmtl_native_sampler nvmtl_native_sampler;
 typedef struct {
   uint32_t address_u, address_v, address_w, min_filter, mag_filter, mip_filter;

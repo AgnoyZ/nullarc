@@ -11,6 +11,7 @@ struct nvmtl_native_resource {
   uint32_t refs, flags;
   void *cpu;
   uint32_t width, height, pixel_format, mip_levels, array_length;
+  nvmtl_native_texture_meta texture_meta;
 };
 struct nvmtl_native_sampler { nvmtl_native_sampler_desc desc; };
 struct nvmtl_native_texture_view { nvmtl_native_resource *parent; nvmtl_native_texture_view_desc desc; };
@@ -154,9 +155,28 @@ nvmtl_native_resource *nvmtl_native_compositor_texture_create(nvmtl_strict_devic
   int rc=nvmtl_native_compositor_texture_validate(d); if (rc) { st(status,rc); return NULL; }
   uint64_t pitch=d->bytes_per_row ? d->bytes_per_row : (((uint64_t)d->width*format_bpp(d->pixel_format)+255u)&~255ull);
   uint64_t size=d->bo_size ? d->bo_size : pitch*d->height;
-  nvmtl_native_resource *r=d->iosurface_id ? nvmtl_native_resource_iosurface_create(c,d->iosurface_id,size,NVMTL_NATIVE_PAGE_SIZE,NVMTL_NATIVE_BO_CPU_MAPPED,status) : nvmtl_native_resource_buffer_create(c,size,NVMTL_NATIVE_BO_CPU_MAPPED,status);
-  if (r) { r->width=d->width;r->height=d->height;r->pixel_format=d->pixel_format;r->mip_levels=1u;r->array_length=1u; }
+  uint32_t bo_flags=d->storage_mode==NVMTL_NATIVE_STORAGE_PRIVATE ? NVMTL_NATIVE_BO_VRAM : NVMTL_NATIVE_BO_CPU_MAPPED;
+  nvmtl_native_resource *r=d->iosurface_id ? nvmtl_native_resource_iosurface_create(c,d->iosurface_id,size,NVMTL_NATIVE_PAGE_SIZE,bo_flags,status) : nvmtl_native_resource_buffer_create(c,size,bo_flags,status);
+  if (r) {
+    r->width=d->width;r->height=d->height;r->pixel_format=d->pixel_format;
+    r->mip_levels=1u;r->array_length=1u;
+    r->texture_meta.storage_mode=d->storage_mode;
+    r->texture_meta.usage=d->usage;
+    r->texture_meta.iosurface_id=d->iosurface_id;
+    r->texture_meta.plane=d->plane;
+    r->texture_meta.bytes_per_row=d->bytes_per_row ? d->bytes_per_row : (uint32_t)pitch;
+    r->texture_meta.bytes_per_pixel=format_bpp(d->pixel_format);
+    r->texture_meta.offset=d->offset;
+    r->texture_meta.pixel_format=d->pixel_format;
+    r->texture_meta.width=d->width;
+    r->texture_meta.height=d->height;
+  }
   return r;
+}
+int nvmtl_native_resource_get_texture_meta(const nvmtl_native_resource *r,nvmtl_native_texture_meta *out) {
+  if (!r || !r->refs || !r->pixel_format || !out) return NVMTL_NATIVE_ERR_INVALID;
+  *out=r->texture_meta;
+  return 0;
 }
 static int sampler_address_valid(uint32_t mode) { return mode==0u || mode==1u || mode==2u || mode==3u || mode==6u; }
 nvmtl_native_sampler *nvmtl_native_sampler_create(const nvmtl_native_sampler_desc *d) {
@@ -190,7 +210,8 @@ int nvmtl_native_texture_view_get(const nvmtl_native_texture_view *v,nvmtl_nativ
 nvmtl_native_buffer *nvmtl_native_buffer_create_nocopy(void *p,uint64_t n,nvmtl_native_buffer_deallocator f,void *c) { if (!p || !n || ((uintptr_t)p%NVMTL_NATIVE_PAGE_SIZE) || n>SIZE_MAX || (uintptr_t)p>UINTPTR_MAX-(uintptr_t)n) return NULL; nvmtl_native_buffer *b=malloc(sizeof *b); if (b) { b->host_ptr=p;b->length=n;b->deallocator=f;b->context=c; } return b; }
 void nvmtl_native_buffer_destroy(nvmtl_native_buffer *b) { if (b) { if (b->deallocator) b->deallocator(b->host_ptr,b->context); free(b); } }
 void *nvmtl_native_buffer_contents(const nvmtl_native_buffer *b) { return b ? b->host_ptr : NULL; }
-static int caps_gfx11(const nvmtl_native_device_caps *c) { return c && c->gfx_ip_major==11u && c->gfx_ip_minor==0u && c->gfx_ip_rev==3u; }
+static int caps_gfx11(const nvmtl_native_device_caps *c) { return c && c->gfx_ip_major==11u; }
+/* Strict compositor formats currently exclude BC containers pending audited upload and view semantics. */
 int nvmtl_native_caps_supports_bc_texture_compression(const nvmtl_native_device_caps *c) { (void)c; return 0; }
 int nvmtl_native_caps_supports_32bit_float_filtering(const nvmtl_native_device_caps *c) { return caps_gfx11(c); }
 int nvmtl_native_caps_supports_32bit_msaa(const nvmtl_native_device_caps *c) { return caps_gfx11(c); }
