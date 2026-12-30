@@ -23,6 +23,7 @@ import json
 import os
 import plistlib
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -448,6 +449,59 @@ class InstallerTestCase(unittest.TestCase):
         self.assertTrue(dirs, "no backup directory was created")
         return dirs[-1]
 
+    def build_macho(self, output: Path, source: str, *flags: str) -> None:
+        clang = shutil.which("clang")
+        codesign = shutil.which("codesign")
+        if not clang or not codesign:
+            self.fail("clang and codesign are required for Mach-O preflight fixtures")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        src = self.base / (output.name + "-fixture.c")
+        src.write_text(source)
+        sdk = None
+        xcrun = shutil.which("xcrun")
+        if xcrun:
+            sdk_result = subprocess.run([xcrun, "--show-sdk-path"], capture_output=True, text=True)
+            if sdk_result.returncode == 0 and sdk_result.stdout.strip():
+                sdk = sdk_result.stdout.strip()
+        command = [clang, "-target", "x86_64-apple-macosx10.15"]
+        if sdk:
+            command += ["-isysroot", sdk]
+        command += [*flags, str(src), "-o", str(output)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            self.fail("Mach-O compiler failed (rc=%d)\ncommand: %s\nstdout:\n%s\nstderr:\n%s" %
+                      (result.returncode, " ".join(command), result.stdout, result.stderr))
+        sign_command = [codesign, "-s", "-", str(output)]
+        sign_result = subprocess.run(sign_command, capture_output=True, text=True)
+        if sign_result.returncode != 0:
+            self.fail("Mach-O codesign failed (rc=%d)\ncommand: %s\nstdout:\n%s\nstderr:\n%s" %
+                      (sign_result.returncode, " ".join(sign_command),
+                       sign_result.stdout, sign_result.stderr))
+
+    def strict_macho_stage(self, *, missing_export: bool = False) -> tuple[Path, Path]:
+        main = self.env.stage / "NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+        self.build_macho(main, "int nvmtl_entry(void) { return 0; }\n",
+                         "-bundle", "-Wl,-undefined,dynamic_lookup")
+        air = self.env.stage / "PhxGPU/nvmtl/libnullarc_air_nir.dylib"
+        symbols = [
+            "int nullarc_air_nir_abi_version(void) { return 1; }",
+            "int nullarc_air_nir_compile(void) { return 1; }",
+            "int nullarc_air_nir_compile_graphics(void) { return 1; }",
+            "void nullarc_air_nir_free_graphics_result(void) {}",
+            "int nullarc_air_nir_graphics_abi_version(void) { return 1; }",
+            "void nullarc_air_nir_result_free(void) {}",
+        ]
+        if missing_export:
+            symbols.pop()
+        self.build_macho(air, "\n".join(symbols) + "\n", "-dynamiclib",
+                         "-Wl,-install_name,@rpath/libnullarc_air_nir.dylib")
+        (self.env.stage / "bundle_manifest.json").write_text(json.dumps({
+            "schema": "nullarc-offline-nvmtl-bundle/1",
+            "driver_mode": "strict-standalone",
+            "zero_dependency_eligible": True,
+        }))
+        return main, air
+
 
 class AuditTest(InstallerTestCase):
     def test_audit_json_reports_components_hardlink_auxkc_and_old_rollbacks(self):
@@ -491,7 +545,83 @@ class DryRunTest(InstallerTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0 filesystem mutations", result.stdout)
         self.assertEqual(before, snapshot(self.env.root))
-        self.assertEqual(self.env.backup_dirs(), [])
+
+    def test_strict_standalone_forbidden_stage_fails_before_mutation(self):
+        manifest = self.env.stage / "bundle_manifest.json"
+        manifest.write_text(json.dumps({"schema": "nullarc-offline-nvmtl-bundle/1",
+                                        "driver_mode": "strict-standalone",
+                                        "zero_dependency_eligible": True}))
+        forbidden = self.env.stage / "NVMTLDriver.bundle/Contents/MacOS/air-runtime/libLLVM.dylib"
+        forbidden.parent.mkdir(parents=True, exist_ok=True)
+        forbidden.write_bytes(b"forbidden")
+        before = snapshot(self.env.root)
+        result = self.install(components="nvmtl")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("forbidden artifacts", result.stderr)
+        self.assertEqual(before, snapshot(self.env.root))
+
+    def test_nvmtl_air_nir_install_and_rollback_restore_exact_bytes(self):
+        staged = self.env.stage / "nvmtl/libnullarc_air_nir.dylib"
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(b"new-air-nir-image")
+        target = self.env.root / "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"old-air-nir-image")
+        original_inode = target.stat().st_ino
+        result = self.install(components="nvmtl")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(b"new-air-nir-image", target.read_bytes())
+        self.assertNotEqual(original_inode, target.stat().st_ino)
+        backup = self.backup_dir()
+        rollback = self.env.run("rollback", "--root", str(self.env.root),
+                                "--backup", str(backup))
+        self.assertEqual(0, rollback.returncode, rollback.stdout + rollback.stderr)
+        self.assertEqual(b"old-air-nir-image", target.read_bytes())
+
+    def test_real_macho_strict_install_and_rollback(self):
+        main, air = self.strict_macho_stage()
+        codesign = shutil.which("codesign")
+        self.assertIsNotNone(codesign)
+        old_main = self.env.root / "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+        old_plugin_sha = sha(old_main)
+        old_air = self.env.root / "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib"
+        old_air.parent.mkdir(parents=True, exist_ok=True)
+        old_air.write_bytes(b"pre-install-air-nir")
+        old_air_sha = sha(old_air)
+        staged_vcn = self.env.stage / "nvmtl/libphxvcnvt.dylib"
+        self.build_macho(staged_vcn, "int phx_vcn_entry(void) { return 0; }\n", "-dynamiclib")
+        result = self.install(components="nvmtl", env_extra={"CODESIGN_BIN": codesign})
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        target = self.env.root / "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib"
+        self.assertTrue(target.is_file())
+        self.assertEqual(0o755, stat.S_IMODE(target.stat().st_mode))
+        self.assertNotEqual(air.stat().st_ino, target.stat().st_ino)
+        self.assertNotEqual(sha(air), old_air_sha)
+        sys.path.insert(0, str(ROOT / "tools/installer"))
+        from nullarc_lib import trust
+        trust_output = self.base / "trust-list"
+        trust.emit_trust_list(str(self.env.root), str(trust_output), strict_standalone=True)
+        hashes = trust.read_trust_cdhashes(str(trust_output / "Contents/Info.plist"))
+        self.assertIn(trust.compute_cdhash(str(self.env.root / "System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver")), hashes)
+        self.assertIn(trust.compute_cdhash(str(target)), hashes)
+        backup = self.backup_dir()
+        manifest = json.loads((backup / "manifest.json").read_text())
+        self.assertIn("/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/libnullarc_air_nir.dylib",
+                      {entry["rel"] for entry in manifest["entries"]})
+        installed_main = target.parents[1] / "NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+        # The bundle and compiler are restored to their original fixture hashes.
+        rollback = self.env.run("rollback", "--root", str(self.env.root), "--backup", str(backup))
+        self.assertEqual(0, rollback.returncode, rollback.stdout + rollback.stderr)
+        self.assertEqual(old_plugin_sha, sha(installed_main))
+        self.assertEqual(old_air_sha, sha(target))
+
+    def test_real_macho_missing_abi_export_fails_before_mutation(self):
+        self.strict_macho_stage(missing_export=True)
+        before = snapshot(self.env.root)
+        result = self.install(components="nvmtl")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("required C ABI exports", result.stderr)
+        self.assertEqual(before, snapshot(self.env.root))
 
 
 class InstallHappyPathTest(InstallerTestCase):

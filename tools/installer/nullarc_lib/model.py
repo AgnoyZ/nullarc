@@ -56,6 +56,7 @@ NVMTL_ALIAS = GPUBUNDLES + "/nvmtl"
 NVRM_CONF = NVMTL_DIR + "/nvrm610.conf"
 NVRM_CONF_ALIAS = NVMTL_ALIAS + "/nvrm610.conf"
 PHXVCNVT = NVMTL_DIR + "/libphxvcnvt.dylib"
+AIR_NIR = NVMTL_DIR + "/libnullarc_air_nir.dylib"
 EXTENSIONS = "/Library/Extensions"
 PHXACCEL_KEXT = EXTENSIONS + "/PhxAccel.kext"
 # Strict AMFI support.  NMTrust.kext enforces a per-image allow-list read from
@@ -411,6 +412,8 @@ def is_expandable_user_path(path: str) -> bool:
 HOOK_DEFAULTS = {
     "KMUTIL_BIN": ("kmutil", "/usr/bin/kmutil"),
     "CODESIGN_BIN": ("codesign", "/usr/bin/codesign"),
+    "OTOOL_BIN": ("otool", "/usr/bin/otool"),
+    "NM_BIN": ("nm", "/usr/bin/nm"),
     "CSRUTIL_BIN": ("csrutil", "/usr/bin/csrutil"),
     "DISKUTIL_BIN": ("diskutil", "/usr/sbin/diskutil"),
     "OCVALIDATE_BIN": ("ocvalidate", "/usr/local/bin/ocvalidate"),
