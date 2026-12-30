@@ -211,7 +211,9 @@ FORBIDDEN_AUXKC_KEXTS = frozenset({
     "org.drip.PhxCPPC", "com.nullarc.PhxCPPC",
 })
 
-def _validate_auxkc_ids(bundle_ids: Sequence[str]) -> list[str]:
+def _validate_auxkc_ids(
+    bundle_ids: Sequence[str], *, require_required: bool = True
+) -> list[str]:
     ids = [str(x).strip() for x in bundle_ids if str(x).strip()]
     present = set(ids)
     forbidden = sorted(
@@ -225,9 +227,9 @@ def _validate_auxkc_ids(bundle_ids: Sequence[str]) -> list[str]:
     if unknown:
         raise common.OpsError("AuxKC contains unexpected kext ID(s): " + ", ".join(unknown))
     missing = sorted(set(common.REQUIRED_AUXKC_KEXTS) - present)
-    if missing:
+    if missing and require_required:
         raise common.OpsError("AuxKC is missing required kext ID(s): " + ", ".join(missing))
-    if len(present) not in (len(common.REQUIRED_AUXKC_KEXTS), len(common.REQUIRED_AUXKC_KEXTS) + 1):
+    if require_required and len(present) not in (len(common.REQUIRED_AUXKC_KEXTS), len(common.REQUIRED_AUXKC_KEXTS) + 1):
         raise common.OpsError(f"AuxKC must contain exactly 5 or 6 allowed kext IDs (got {len(present)})")
     return sorted(present)
 
@@ -492,10 +494,11 @@ def plan_auxkc_build(
                 continue
             discovered_system[bid] = _auxkc_system_path(runner, row.get("path") or "")
             preserved_ids.append(bid)
-        _validate_auxkc_ids(discovered_system)
+        _validate_auxkc_ids(discovered_system, require_required=False)
 
     for bid, default_path in common.AUXKC_KEXT_PATHS.items():
         discovered_system.setdefault(bid, default_path)
+    _validate_auxkc_ids(discovered_system)
 
     missing: list[str] = []
     resolved_live: dict[str, str] = {}
