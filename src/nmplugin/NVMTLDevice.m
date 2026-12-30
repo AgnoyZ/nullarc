@@ -77,6 +77,15 @@ uint16_t nvmtl_vk_vendor(void);
 const char *nvmtl_vk_device_name(void);
 void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, size_t *bytes);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);
+int nvmtl_vk_is_integrated_gpu(void);
+uint64_t nvmtl_vk_bpark_trim(uint64_t max_keep_bytes, int host_only, uint32_t *out_count);
+uint64_t nvmtl_vk_pool_trim_empty(uint32_t keep_empty, size_t max_keep_block_size, uint32_t *out_count);
+int nvmtl_vk_has_trimmable_sysmem(uint64_t max_bpark_host_bytes, uint32_t keep_empty_blocks, size_t max_keep_block_size);
+extern void (*nvmtl_mem_idle_arm_hook)(void);
+void nvmtl_mem_idle_arm_global(void);
+void nvmtl_res2_reap_now(void);
+static void nvmtl_mem_elasticity_start(id dev);
+static void nvmtl_mem_elasticity_stop(id dev);
 
 static int nvmtl_sample_payload_abi(id value) {
     if (![value isKindOfClass:[NSDictionary class]]) return 0;
@@ -713,6 +722,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
      * when legacy device bring-up actually completed. A refused or failed init
      * must not decrement another live device's bus reference or run teardown. */
     if (_nvmtlLegacyDeviceReady) {
+        nvmtl_mem_elasticity_stop(self);
         nvmtl_present_pool_device_teardown();
         nvmtl_native_bus_objc_device_dealloc();
     }
@@ -792,6 +802,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
         return nil;
     }
     nvmtl_gl_caps_enable();
+    nvmtl_mem_elasticity_start(self);
     nvmtl_nmxvt_register();
     if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
         nvmtl_nvdec_register();
@@ -1623,6 +1634,22 @@ static uint64_t nvmtl_surface_keep_size(NVMTLTexture *t) {
     const uint64_t retired = __atomic_load_n(&t->_retiredBytes, __ATOMIC_RELAXED);
     return nvmtl_surface_keep_root_bytes(surf, (uint64_t)t->_hostBuf.size, (uint64_t)t->_vramBuf.size, retired);
 }
+static CFIndex nvmtl_surface_keep_internal_refs(NSDictionary *keep, IOSurfaceRef surf) {
+    if (!keep || !surf) return 0;
+    CFIndex n = 0;
+    for (NSString *k in keep) {
+        NVMTLTexture *b = keep[k];
+        if (b && b->_surf == surf && b->_surfOwned) n++;
+    }
+    return n;
+}
+static BOOL nvmtl_surface_keep_is_external(NSDictionary *keep, NVMTLTexture *b) {
+    if (!b || !b->_surf) return NO;
+    const CFIndex rc = CFGetRetainCount(b->_surf);
+    if (rc <= 1) return NO;
+    const CFIndex internal = nvmtl_surface_keep_internal_refs(keep, b->_surf);
+    return nvmtl_surface_keep_has_external_owner((long)rc, (long)internal) != 0;
+}
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
@@ -1636,9 +1663,10 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
         if ([k isEqualToString:key]) continue;   // grace sweep never evicts the fresh insert in this call
         NVMTLTexture *b = keep[k];
         if (!b->_surf) { if (!evict) evict = [NSMutableArray new]; [evict addObject:k]; continue; }
-        // The backing holds one reference to _surf (CFRetain in nvmtlNewSurfaceTexture); >1 means the application or
-        // another owner still holds the surface. While it does, pin unconditionally and treat it as recently used.
-        const BOOL external = CFGetRetainCount(b->_surf) > 1;
+        // Multi-planar video surfaces (e.g. NV12 / P010 plane 0 + plane 1) or multi-descriptor variants hold one
+        // CFRetain(_surf) per keep entry; compare CFGetRetainCount against internal keep references so biplanar
+        // surfaces do not self-pin at retain count 2 after external playback finishes.
+        const BOOL external = nvmtl_surface_keep_is_external(keep, b);
         if (nvmtl_surface_keep_observe(now, grace, &b->_surfKeepStamp, external) == NVMTL_SURF_KEEP_EVICT) {
             if (!evict) evict = [NSMutableArray new]; [evict addObject:k];
         } else if (external) {
@@ -1673,6 +1701,260 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     }
     if (evicted_by_cap) atomic_fetch_add(&g_surface_keep_evictions, evicted_by_cap);
     nvmtl_surface_keep_maybe_log(keep);
+    nvmtl_mem_idle_arm_global();
+}
+
+/* ---- XNU memory-pressure integration + self-quiescing idle IOSurface/GTT reaper ----
+ * Fixes two structural wired-memory leaks on integrated UMA APUs:
+ *   1. Dead IOSurface Host BOs (CFGetRetainCount(_surf) <= 1) previously stayed wired forever after a
+ *      process stopped creating new IOSurface textures, because grace eviction only ran inside
+ *      nvmtl_surface_keep() on the next cold insert.
+ *   2. macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE (WARN / CRITICAL) immediately purges unreferenced
+ *      SURF_KEEP Host BOs (0 ms grace), parked dead MTLBuffers, and empty GTT pool blocks before XNU
+ *      has to stall or over-compress user pages.
+ * Active surfaces with external owners (CFGetRetainCount(_surf) > 1) are NEVER touched, and recently-hit
+ * WindowServer swapchain surfaces are shielded across VSync cycles. */
+static os_unfair_lock g_nvmtl_mem_el_lock = OS_UNFAIR_LOCK_INIT;
+static __weak id g_nvmtl_mem_el_dev;
+static dispatch_queue_t g_nvmtl_mem_el_q;
+static dispatch_source_t g_nvmtl_mem_el_timer;
+static dispatch_source_t g_nvmtl_mem_el_press;
+static _Atomic int g_nvmtl_mem_el_armed;
+static uint64_t g_nvmtl_mem_el_last_cmd;
+static uint32_t g_nvmtl_mem_el_idle_ticks;
+
+static int nvmtl_mem_elasticity_disabled(void) {
+    static int dis = -1;
+    if (dis < 0) {
+        const char *e = getenv("NVMTL_NO_MEM_ELASTICITY");
+        dis = (e && e[0] == '1') ? 1 : 0;
+    }
+    return dis;
+}
+
+static void nvmtl_surface_keep_sweep_device(id dev, BOOL immediate_unref, uint64_t min_idle_ns,
+                                            uint32_t *out_evicted, uint64_t *out_freed_bytes,
+                                            uint32_t *out_remaining, uint32_t *out_unref_remaining) {
+    if (out_evicted) *out_evicted = 0u;
+    if (out_freed_bytes) *out_freed_bytes = 0ull;
+    if (out_remaining) *out_remaining = 0u;
+    if (out_unref_remaining) *out_unref_remaining = 0u;
+    if (!dev) return;
+    uint32_t evicted_cnt = 0u, rem_cnt = 0u, unref_rem = 0u;
+    uint64_t freed_b = 0ull;
+    const uint64_t now = nvmtl_surface_keep_now();
+    const uint64_t grace = immediate_unref ? 0ull : nvmtl_surface_keep_grace();
+    @autoreleasepool {
+        NSMutableArray *dropped = nil;
+        @synchronized (dev) {
+            NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
+            if (keep.count) {
+                NSMutableArray *evictKeys = nil;
+                for (NSString *k in keep.allKeys) {
+                    NVMTLTexture *b = keep[k];
+                    if (!b || !b->_surf) {
+                        if (!evictKeys) evictKeys = [NSMutableArray new];
+                        if (b) {
+                            if (!dropped) dropped = [NSMutableArray new];
+                            [dropped addObject:b];
+                            freed_b += b->_surfKeepBytes;
+                        }
+                        [evictKeys addObject:k];
+                        continue;
+                    }
+                    const BOOL external = nvmtl_surface_keep_is_external(keep, b);
+                    /* WindowServer drops its transient IOSurfaceRef between 120 Hz frames while keeping
+                     * _surfKeepUsed fresh on every cache hit. Under memory pressure (immediate_unref),
+                     * shield recently-hit surfaces (now - _surfKeepUsed < min_idle_ns) so active on-screen
+                     * swapchains never cold-reimport mid-animation. */
+                    const BOOL hot_recent = (!external && min_idle_ns > 0ull &&
+                                             b->_surfKeepUsed != 0ull && now >= b->_surfKeepUsed &&
+                                             (now - b->_surfKeepUsed) < min_idle_ns);
+                    if (!hot_recent &&
+                        nvmtl_surface_keep_observe(now, grace, &b->_surfKeepStamp, external) == NVMTL_SURF_KEEP_EVICT) {
+                        if (!evictKeys) evictKeys = [NSMutableArray new];
+                        if (!dropped) dropped = [NSMutableArray new];
+                        [evictKeys addObject:k];
+                        [dropped addObject:b];
+                        freed_b += b->_surfKeepBytes;
+                    } else if (!external) {
+                        unref_rem++;
+                    }
+                }
+                if (evictKeys.count) {
+                    evicted_cnt = (uint32_t)evictKeys.count;
+                    atomic_fetch_add(&g_surface_keep_evictions, (uint64_t)evicted_cnt);
+                    for (NSString *k in evictKeys) [keep removeObjectForKey:k];
+                }
+                rem_cnt = (uint32_t)keep.count;
+            }
+        }
+        /* Release strong refs outside @synchronized(dev) so -dealloc -> BOFREE runs lock-free. */
+        [dropped removeAllObjects];
+        dropped = nil;
+    }
+    if (out_evicted) *out_evicted = evicted_cnt;
+    if (out_freed_bytes) *out_freed_bytes = freed_b;
+    if (out_remaining) *out_remaining = rem_cnt;
+    if (out_unref_remaining) *out_unref_remaining = unref_rem;
+}
+
+void nvmtl_mem_idle_arm_global(void) {
+    if (nvmtl_mem_elasticity_disabled()) return;
+    /* Only wake from quiesced state (0); if already armed (1 = 1.5s, 2 = 4s watch), avoid
+     * calling dispatch_source_set_timer on every buffer dealloc or cold surface insert. */
+    if (atomic_load_explicit(&g_nvmtl_mem_el_armed, memory_order_relaxed) != 0) return;
+    os_unfair_lock_lock(&g_nvmtl_mem_el_lock);
+    if (g_nvmtl_mem_el_timer && atomic_load_explicit(&g_nvmtl_mem_el_armed, memory_order_relaxed) == 0) {
+        atomic_store_explicit(&g_nvmtl_mem_el_armed, 1, memory_order_relaxed);
+        dispatch_source_set_timer(g_nvmtl_mem_el_timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 1500ull * NSEC_PER_MSEC),
+                                  1500ull * NSEC_PER_MSEC,
+                                  500ull * NSEC_PER_MSEC);
+    }
+    os_unfair_lock_unlock(&g_nvmtl_mem_el_lock);
+}
+
+static void nvmtl_mem_elasticity_handle_pressure(unsigned long flags) {
+    id dev = nil;
+    os_unfair_lock_lock(&g_nvmtl_mem_el_lock);
+    dev = g_nvmtl_mem_el_dev;
+    os_unfair_lock_unlock(&g_nvmtl_mem_el_lock);
+    const BOOL critical = (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
+    const char *pn = getprogname();
+    const int isWS = (pn && !strcmp(pn, "WindowServer")) ? 1 : 0;
+    const uint64_t hot_shield_ns = critical ? (100ull * NSEC_PER_MSEC)
+                                            : ((isWS ? 500ull : 200ull) * NSEC_PER_MSEC);
+    uint32_t surf_cnt = 0u, bpark_cnt = 0u, pool_cnt = 0u;
+    uint64_t surf_b = 0ull;
+    if (dev) nvmtl_surface_keep_sweep_device(dev, YES, hot_shield_ns, &surf_cnt, &surf_b, NULL, NULL);
+    const uint64_t bpark_b = nvmtl_vk_bpark_trim(0ull, critical ? 0 : 1, &bpark_cnt);
+    const uint64_t pool_b  = nvmtl_vk_pool_trim_empty(0u, 0u, &pool_cnt);
+    nvmtl_res2_reap_now();
+    if (surf_cnt || bpark_cnt || pool_cnt) {
+        nvlog("memory pressure (%s): reclaimed %u idle IOSurfaces (%llu MiB), %u parked buffers (%llu MiB), %u empty GTT pools (%llu MiB)",
+              critical ? "CRITICAL" : "WARN", surf_cnt, (unsigned long long)(surf_b >> 20),
+              bpark_cnt, (unsigned long long)(bpark_b >> 20),
+              pool_cnt, (unsigned long long)(pool_b >> 20));
+    }
+}
+
+static void nvmtl_mem_elasticity_handle_tick(void) {
+    id dev = nil;
+    os_unfair_lock_lock(&g_nvmtl_mem_el_lock);
+    dev = g_nvmtl_mem_el_dev;
+    os_unfair_lock_unlock(&g_nvmtl_mem_el_lock);
+    if (!dev) return;
+
+    const char *pn = getprogname();
+    const int isWS = (pn && !strcmp(pn, "WindowServer")) ? 1 : 0;
+    uint32_t surf_ev = 0u, rem_keep = 0u, unref_rem = 0u;
+    uint64_t surf_b = 0ull;
+    nvmtl_surface_keep_sweep_device(dev, NO, 0ull, &surf_ev, &surf_b, &rem_keep, &unref_rem);
+
+    uint64_t begun = 0ull, sub = 0ull;
+    nvmtl_vk_cmd_counts(&begun, &sub, NULL);
+    const uint64_t act = begun + sub;
+    if (act != g_nvmtl_mem_el_last_cmd) {
+        g_nvmtl_mem_el_last_cmd = act;
+        g_nvmtl_mem_el_idle_ticks = 0u;
+    } else {
+        g_nvmtl_mem_el_idle_ticks++;
+    }
+
+    const uint64_t max_bpark_host = isWS ? (16ull << 20) : 0ull;
+    const uint32_t keep_empty_pool = (!isWS && g_nvmtl_mem_el_idle_ticks >= 6u) ? 0u : 1u;
+    const size_t max_keep_pool_sz = isWS ? (8ull << 20) : (4ull << 20);
+
+    if (g_nvmtl_mem_el_idle_ticks >= 2u) {
+        uint32_t bp_cnt = 0u, pl_cnt = 0u;
+        (void)nvmtl_vk_bpark_trim(max_bpark_host, 1, &bp_cnt);
+        (void)nvmtl_vk_pool_trim_empty(keep_empty_pool, max_keep_pool_sz, &pl_cnt);
+        nvmtl_res2_reap_now();
+    }
+
+    const int more_sys = nvmtl_vk_has_trimmable_sysmem(max_bpark_host,
+                                                       isWS ? 1u : 0u,
+                                                       max_keep_pool_sz);
+    os_unfair_lock_lock(&g_nvmtl_mem_el_lock);
+    if (g_nvmtl_mem_el_timer) {
+        if (rem_keep == 0u && !more_sys) {
+            /* Nothing left to reap: quiesce completely to 0 wakeups until the next insert/retire. */
+            atomic_store_explicit(&g_nvmtl_mem_el_armed, 0, memory_order_relaxed);
+            dispatch_source_set_timer(g_nvmtl_mem_el_timer, DISPATCH_TIME_FOREVER,
+                                      DISPATCH_TIME_FOREVER, 1000ull * NSEC_PER_MSEC);
+        } else if (unref_rem == 0u && !more_sys) {
+            /* All kept surfaces are currently owned externally: relax to a coalesced 4s watch. */
+            atomic_store_explicit(&g_nvmtl_mem_el_armed, 2, memory_order_relaxed);
+            dispatch_source_set_timer(g_nvmtl_mem_el_timer,
+                                      dispatch_time(DISPATCH_TIME_NOW, 4000ull * NSEC_PER_MSEC),
+                                      4000ull * NSEC_PER_MSEC,
+                                      2000ull * NSEC_PER_MSEC);
+        } else if (atomic_load_explicit(&g_nvmtl_mem_el_armed, memory_order_relaxed) != 1) {
+            atomic_store_explicit(&g_nvmtl_mem_el_armed, 1, memory_order_relaxed);
+            dispatch_source_set_timer(g_nvmtl_mem_el_timer,
+                                      dispatch_time(DISPATCH_TIME_NOW, 1500ull * NSEC_PER_MSEC),
+                                      1500ull * NSEC_PER_MSEC,
+                                      500ull * NSEC_PER_MSEC);
+        }
+    }
+    os_unfair_lock_unlock(&g_nvmtl_mem_el_lock);
+}
+
+static void nvmtl_mem_elasticity_start(id dev) {
+    if (!dev || nvmtl_mem_elasticity_disabled()) return;
+    nvmtl_mem_idle_arm_hook = nvmtl_mem_idle_arm_global;
+    os_unfair_lock_lock(&g_nvmtl_mem_el_lock);
+    g_nvmtl_mem_el_dev = dev;
+    if (!g_nvmtl_mem_el_q) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                                             QOS_CLASS_UTILITY, 0);
+        g_nvmtl_mem_el_q = dispatch_queue_create("com.nvmtl.mem-elasticity", attr);
+    }
+    if (!g_nvmtl_mem_el_timer && g_nvmtl_mem_el_q) {
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_nvmtl_mem_el_q);
+        if (t) {
+            dispatch_source_set_timer(t, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 1000ull * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(t, ^{ @autoreleasepool { nvmtl_mem_elasticity_handle_tick(); } });
+            g_nvmtl_mem_el_timer = t;
+            atomic_store_explicit(&g_nvmtl_mem_el_armed, 0, memory_order_relaxed);
+            dispatch_resume(t);
+        }
+    }
+    if (!g_nvmtl_mem_el_press && g_nvmtl_mem_el_q) {
+        dispatch_source_t p = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                                     DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                                     g_nvmtl_mem_el_q);
+        if (p) {
+            __weak dispatch_source_t weakP = p;
+            dispatch_source_set_event_handler(p, ^{
+                @autoreleasepool {
+                    dispatch_source_t strongP = weakP;
+                    const unsigned long fl = strongP ? dispatch_source_get_data(strongP) : DISPATCH_MEMORYPRESSURE_WARN;
+                    nvmtl_mem_elasticity_handle_pressure(fl);
+                }
+            });
+            g_nvmtl_mem_el_press = p;
+            dispatch_resume(p);
+        }
+    }
+    os_unfair_lock_unlock(&g_nvmtl_mem_el_lock);
+    nvlog("memory elasticity: ON (XNU memory-pressure WARN/CRITICAL + self-quiescing idle reaper, proc=%s)",
+          getprogname() ?: "?");
+}
+
+static void nvmtl_mem_elasticity_stop(id dev) {
+    dispatch_source_t t = nil, p = nil;
+    os_unfair_lock_lock(&g_nvmtl_mem_el_lock);
+    if (!g_nvmtl_mem_el_dev || g_nvmtl_mem_el_dev == dev) {
+        g_nvmtl_mem_el_dev = nil;
+        t = g_nvmtl_mem_el_timer; g_nvmtl_mem_el_timer = nil;
+        p = g_nvmtl_mem_el_press; g_nvmtl_mem_el_press = nil;
+        atomic_store_explicit(&g_nvmtl_mem_el_armed, 0, memory_order_relaxed);
+    }
+    os_unfair_lock_unlock(&g_nvmtl_mem_el_lock);
+    if (t) dispatch_source_cancel(t);
+    if (p) dispatch_source_cancel(p);
 }
 
 /* Wave 11 (W11-NM1) + Wave 14 (W14-NM2): evict dead (CFGetRetainCount <= 1) shared-grant entries from the keep
@@ -1692,7 +1974,7 @@ static void nvmtl_surface_keep_reclaim_dead_shared(id dev) {
                 for (NSString *k in keep.allKeys) {
                     NVMTLTexture *b = keep[k];
                     if (!b || (!b->_hostBuf.sharedGrant.bo && !b->_vramBuf.sharedGrant.bo)) continue;
-                    if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) {
+                    if (!nvmtl_surface_keep_is_external(keep, b)) {
                         if (!evictKeys) evictKeys = [NSMutableArray new];
                         if (!dropped) dropped = [NSMutableArray new];
                         [evictKeys addObject:k];

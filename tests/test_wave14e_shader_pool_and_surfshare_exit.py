@@ -150,9 +150,11 @@ class Wave14ESurfShareExitContractTests(unittest.TestCase):
         # The general telemetry path must never release live SurfaceShare grants during runtime.
         emit_fn = function(objects, "void nvmtl_native_telemetry_emit_now(const char *tag)")
         self.assertNotIn("nvmtl_surf_share_release_all_for_exit", emit_fn)
-        # Runtime dead-reclaim keeps the CFGetRetainCount <= 1 safety rule.
+        # Runtime dead-reclaim uses the ownership-aware predicate, which preserves
+        # the single-plane rule and handles multi-plane internal retains.
         reclaim = function(device, "static void nvmtl_surface_keep_reclaim_dead_shared(id dev)")
-        self.assertIn("CFGetRetainCount(b->_surf) <= 1", reclaim)
+        self.assertIn("nvmtl_surface_keep_is_external(keep, b)", reclaim)
+        self.assertIn("nvmtl_surface_keep_internal_refs(keep, b->_surf)", device)
 
     def test_cpp_lifecycle_test_registered(self) -> None:
         t = read("tests/test_surf_share_lifecycle.cpp")
