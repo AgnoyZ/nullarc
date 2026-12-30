@@ -1,0 +1,381 @@
+#include "nvmtl_native_submit_bridge.h"
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include "nvmtl_native_blit.h"
+
+struct nvmtl_submit_queue {
+    nvmtl_native_cmdsched *scheduler;
+    nvmtl_native_device *device;
+};
+
+struct nvmtl_submit_command_buffer {
+    nvmtl_submit_queue *queue;
+    nvmtl_submit_operation *operations;
+    size_t count;
+    size_t capacity;
+    uint64_t sequence;
+    nvmtl_native_queue_kind kind;
+    int recording;
+    int committed;
+    int callback_fired;
+    nvmtl_submit_completion_fn completion;
+    void *completion_context;
+};
+
+struct nvmtl_submit_pipeline {
+    uint8_t *isa;
+    size_t isa_bytes;
+    uint32_t stage;
+    uint32_t wave_size;
+    nvmtl_air_nir_layout layout;
+    nvmtl_submit_queue *queue;
+    uint64_t isa_bo;
+    uint64_t isa_va;
+    uint64_t fragment_isa_bo;
+    uint64_t fragment_isa_va;
+    uint32_t color_format;
+    uint32_t depth_format;
+};
+
+typedef struct {
+    nvmtl_submit_completion_fn callback;
+    void *context;
+} nvmtl_submit_completion_token;
+
+static void bridge_complete(void *context, nvmtl_native_queue_kind kind, uint64_t sequence,
+                            nvmtl_native_status status)
+{
+    (void)kind;
+    nvmtl_submit_completion_token *token = context;
+    if (token && token->callback) token->callback(token->context, status, sequence);
+    free(token);
+}
+
+nvmtl_native_status nvmtl_submit_queue_create(nvmtl_strict_device_ctx_t *device,
+                                              const nvmtl_native_cmdsched_config *config,
+                                              nvmtl_submit_queue **out_queue)
+{
+    if (out_queue) *out_queue = NULL;
+    if (!device || !config || !out_queue) return NVMTL_NATIVE_ERR_INVALID;
+    const nvmtl_native_device *native = nvmtl_strict_device_ctx_native_device(device);
+    if (!native) return NVMTL_NATIVE_ERR_INVALID;
+    return nvmtl_submit_queue_create_for_device((nvmtl_native_device *)native, config, out_queue);
+}
+
+nvmtl_native_status nvmtl_submit_queue_create_for_device(nvmtl_native_device *native,
+                                                         const nvmtl_native_cmdsched_config *config,
+                                                         nvmtl_submit_queue **out_queue)
+{
+    if (out_queue) *out_queue = NULL;
+    if (!native || !config || !out_queue) return NVMTL_NATIVE_ERR_INVALID;
+    nvmtl_submit_queue *queue = calloc(1u, sizeof *queue);
+    if (!queue) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_cmdsched_config cfg = *config;
+    cfg.device = native;
+    nvmtl_native_status status = nvmtl_native_cmdsched_create(&cfg, &queue->scheduler);
+    if (status != (nvmtl_native_status)0) { free(queue); return status; }
+    queue->device = (nvmtl_native_device *)native;
+    *out_queue = queue;
+    return (nvmtl_native_status)0;
+}
+
+void nvmtl_submit_queue_destroy(nvmtl_submit_queue *queue)
+{
+    if (!queue) return;
+    nvmtl_native_cmdsched_destroy(queue->scheduler);
+    free(queue);
+}
+
+nvmtl_native_status nvmtl_submit_command_buffer_create(nvmtl_submit_queue *queue,
+                                                       nvmtl_submit_command_buffer **out_buffer)
+{
+    if (out_buffer) *out_buffer = NULL;
+    if (!queue || !queue->scheduler || !out_buffer) return NVMTL_NATIVE_ERR_INVALID;
+    nvmtl_submit_command_buffer *buffer = calloc(1u, sizeof *buffer);
+    if (!buffer) return NVMTL_NATIVE_ERR_NOMEM;
+    buffer->queue = queue;
+    *out_buffer = buffer;
+    return (nvmtl_native_status)0;
+}
+
+nvmtl_native_status nvmtl_submit_command_buffer_begin(nvmtl_submit_command_buffer *buffer)
+{
+    if (!buffer || buffer->committed || buffer->recording) return NVMTL_NATIVE_ERR_INVALID;
+    buffer->count = 0u;
+    buffer->recording = 1;
+    return (nvmtl_native_status)0;
+}
+
+nvmtl_native_status nvmtl_submit_command_buffer_record(nvmtl_submit_command_buffer *buffer,
+                                                       const nvmtl_submit_operation *operation)
+{
+    if (!buffer || !buffer->recording || !operation || !operation->pm4 || !operation->pm4_dwords ||
+        operation->kind >= NVMTL_NATIVE_QUEUE_COUNT) return NVMTL_NATIVE_ERR_INVALID;
+    if (operation->bo_count > NVMTL_NATIVE_SCHED_MAX_PINNED_BOS ||
+        (operation->bo_count && !operation->bo_handles)) return NVMTL_NATIVE_ERR_INVALID;
+    if (operation->kind == NVMTL_NATIVE_QUEUE_COMPUTE && operation->wave_size != 32u)
+        return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    if (operation->operation_kind == NVMTL_SUBMIT_COMPUTE && operation->wave_size != 32u)
+        return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    if (buffer->count == buffer->capacity) {
+        size_t next = buffer->capacity ? buffer->capacity * 2u : 4u;
+        if (next > SIZE_MAX / sizeof *buffer->operations) return NVMTL_NATIVE_ERR_OVERFLOW;
+        void *items = realloc(buffer->operations, next * sizeof *buffer->operations);
+        if (!items) return NVMTL_NATIVE_ERR_NOMEM;
+        buffer->operations = items;
+        buffer->capacity = next;
+        for (size_t i = 0; i < buffer->count; i++) {
+            if (buffer->operations[i].bo_count)
+                buffer->operations[i].bo_handles = buffer->operations[i].retained_bo_handles;
+        }
+    }
+    nvmtl_submit_operation copy = *operation;
+    if (operation->bo_count) {
+        memcpy(copy.retained_bo_handles, operation->bo_handles, operation->bo_count * sizeof(uint64_t));
+        copy.bo_handles = copy.retained_bo_handles;
+    }
+    nvmtl_submit_operation *stored = &buffer->operations[buffer->count++];
+    *stored = copy;
+    if (operation->bo_count) {
+        memcpy(stored->retained_bo_handles, operation->bo_handles, operation->bo_count * sizeof(uint64_t));
+        stored->bo_handles = stored->retained_bo_handles;
+    }
+    return (nvmtl_native_status)0;
+}
+
+nvmtl_native_status nvmtl_submit_encoder_record(nvmtl_submit_command_buffer *buffer,
+                                                nvmtl_submit_operation_kind kind,
+                                                const uint32_t *pm4, uint32_t pm4_dwords,
+                                                const uint64_t *bo_handles, uint32_t bo_count,
+                                                uint32_t wave_size)
+{
+    nvmtl_submit_operation operation;
+    memset(&operation, 0, sizeof operation);
+    operation.operation_kind = kind;
+    operation.kind = kind == NVMTL_SUBMIT_COMPUTE ? NVMTL_NATIVE_QUEUE_COMPUTE : NVMTL_NATIVE_QUEUE_GFX;
+    operation.pm4 = pm4; operation.pm4_dwords = pm4_dwords;
+    operation.bo_handles = bo_handles; operation.bo_count = bo_count;
+    operation.wave_size = wave_size;
+    operation.owns_pm4 = kind == NVMTL_SUBMIT_BLIT;
+    return nvmtl_submit_command_buffer_record(buffer, &operation);
+}
+
+nvmtl_native_status nvmtl_submit_blit_fill(nvmtl_submit_command_buffer *buffer,
+                                           const nvmtl_submit_resource *destination,
+                                           uint64_t offset, uint64_t length, uint8_t value)
+{
+    if (!buffer || !buffer->recording || !destination || !destination->handle || !destination->gpu_va ||
+        offset > destination->size || length > destination->size - offset) return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(1024u, sizeof *ib);
+    if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_blit_ctx ctx;
+    nvmtl_native_blit_buffer dst = { .gpu_va = destination->gpu_va, .size_bytes = destination->size };
+    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 1024u);
+    if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_fill_buffer(&ctx, &dst, offset, length, value);
+    if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    uint64_t handle = destination->handle;
+    nvmtl_submit_operation operation = { .operation_kind = NVMTL_SUBMIT_BLIT, .kind = NVMTL_NATIVE_QUEUE_GFX,
+        .pm4 = ib, .pm4_dwords = (uint32_t)ctx.ib_dwords, .bo_handles = &handle, .bo_count = 1u, .owns_pm4 = 1u };
+    nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &operation);
+    if (status != (nvmtl_native_status)0) free(ib);
+    return status;
+}
+
+nvmtl_native_status nvmtl_submit_blit_copy(nvmtl_submit_command_buffer *buffer,
+                                           const nvmtl_submit_resource *source, uint64_t source_offset,
+                                           const nvmtl_submit_resource *destination, uint64_t destination_offset,
+                                           uint64_t length)
+{
+    if (!buffer || !buffer->recording || !source || !destination || !source->handle || !destination->handle ||
+        source_offset > source->size || length > source->size - source_offset ||
+        destination_offset > destination->size || length > destination->size - destination_offset)
+        return NVMTL_NATIVE_ERR_INVALID;
+    uint32_t *ib = calloc(1024u, sizeof *ib);
+    if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_blit_ctx ctx;
+    nvmtl_native_blit_buffer src = { .gpu_va = source->gpu_va, .size_bytes = source->size };
+    nvmtl_native_blit_buffer dst = { .gpu_va = destination->gpu_va, .size_bytes = destination->size };
+    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 1024u);
+    if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_copy_buffer(&ctx, &src, source_offset, &dst, destination_offset, length);
+    if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    uint64_t handles[2] = { source->handle, destination->handle };
+    nvmtl_submit_operation operation = { .operation_kind = NVMTL_SUBMIT_BLIT, .kind = NVMTL_NATIVE_QUEUE_GFX,
+        .pm4 = ib, .pm4_dwords = (uint32_t)ctx.ib_dwords, .bo_handles = handles, .bo_count = 2u, .owns_pm4 = 1u };
+    nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &operation);
+    if (status != (nvmtl_native_status)0) free(ib);
+    return status;
+}
+
+nvmtl_native_status nvmtl_submit_present_record(nvmtl_submit_command_buffer *buffer,
+                                                const uint32_t *present_pm4, uint32_t pm4_dwords,
+                                                uint64_t drawable_bo_handle)
+{
+    if (!drawable_bo_handle) return NVMTL_NATIVE_ERR_INVALID;
+    return nvmtl_submit_encoder_record(buffer, NVMTL_SUBMIT_PRESENT, present_pm4, pm4_dwords, &drawable_bo_handle, 1u, 0u);
+}
+
+nvmtl_native_status nvmtl_submit_command_buffer_commit(nvmtl_submit_command_buffer *buffer,
+                                                        nvmtl_submit_completion_fn completion,
+                                                        void *context, uint64_t *out_sequence)
+{
+    if (out_sequence) *out_sequence = 0u;
+    if (!buffer || !buffer->recording || !buffer->count || !out_sequence) return NVMTL_NATIVE_ERR_INVALID;
+    buffer->completion = completion;
+    buffer->completion_context = context;
+    nvmtl_submit_completion_token *token = calloc(1u, sizeof *token);
+    if (!token) return NVMTL_NATIVE_ERR_NOMEM;
+    token->callback = completion; token->context = context;
+    nvmtl_native_queue_kind previous_kind = NVMTL_NATIVE_QUEUE_GFX;
+    uint64_t previous_sequence = 0u;
+    for (size_t i = 0; i < buffer->count; i++) {
+        const nvmtl_submit_operation *op = &buffer->operations[i];
+        nvmtl_native_submit_desc desc;
+        memset(&desc, 0, sizeof desc);
+        desc.queue_kind = op->kind; desc.ib = op->pm4; desc.ib_dwords = op->pm4_dwords;
+        desc.bo_handles = op->bo_handles; desc.n_bo_handles = op->bo_count;
+        nvmtl_native_guardrail_submission guardrails;
+        memset(&guardrails, 0, sizeof guardrails);
+        guardrails.is_compute = op->operation_kind == NVMTL_SUBMIT_COMPUTE;
+        guardrails.wave_size = op->wave_size; guardrails.threads_per_group = op->threads_per_group;
+        guardrails.grid_x = op->grid[0]; guardrails.grid_y = op->grid[1]; guardrails.grid_z = op->grid[2];
+        if (guardrails.is_compute) desc.guardrails = &guardrails;
+        if (previous_sequence && previous_kind != op->kind) {
+            desc.has_dependency = 1; desc.dep_queue = previous_kind; desc.dep_seq = previous_sequence;
+        }
+        if (i + 1u == buffer->count) { desc.callback = bridge_complete; desc.user_ctx = token; }
+        nvmtl_native_status status = nvmtl_native_cmdsched_submit(buffer->queue->scheduler, &desc, &buffer->sequence);
+        if (status != (nvmtl_native_status)0) {
+            for (size_t pending = i; pending < buffer->count; pending++) {
+                if (buffer->operations[pending].owns_pm4) {
+                    free((void *)buffer->operations[pending].pm4);
+                    buffer->operations[pending].pm4 = NULL;
+                }
+            }
+            buffer->recording = 0;
+            buffer->committed = 1;
+            if (completion) completion(context, status, buffer->sequence);
+            free(token);
+            return status;
+        }
+        buffer->kind = op->kind;
+        previous_kind = op->kind; previous_sequence = buffer->sequence;
+        if (op->owns_pm4) { free((void *)op->pm4); buffer->operations[i].pm4 = NULL; }
+    }
+    if (!completion) free(token);
+    buffer->recording = 0;
+    buffer->committed = 1;
+    *out_sequence = buffer->sequence;
+    return (nvmtl_native_status)0;
+}
+
+nvmtl_native_status nvmtl_submit_command_buffer_wait_completed(nvmtl_submit_command_buffer *buffer,
+                                                               uint64_t timeout_ns)
+{
+    if (!buffer || !buffer->committed || !buffer->sequence) return NVMTL_NATIVE_ERR_INVALID;
+    return nvmtl_native_cmdsched_wait_seq(buffer->queue->scheduler, buffer->kind, buffer->sequence, timeout_ns);
+}
+
+void nvmtl_submit_command_buffer_destroy(nvmtl_submit_command_buffer *buffer)
+{
+    if (!buffer) return;
+    for (size_t i = 0; i < buffer->count; i++)
+        if (buffer->operations[i].owns_pm4) free((void *)buffer->operations[i].pm4);
+    free(buffer->operations);
+    free(buffer);
+}
+
+nvmtl_native_status nvmtl_submit_pipeline_compile(nvmtl_submit_queue *queue,
+                                                  const nvmtl_submit_pipeline_desc *desc,
+                                                  nvmtl_submit_pipeline **out_pipeline,
+                                                  char *error, size_t error_size)
+{
+    if (out_pipeline) *out_pipeline = NULL;
+    if (error && error_size) error[0] = 0;
+    if (!queue || !desc || !desc->air_ir || !out_pipeline || !desc->descriptor_supported || desc->wave_size != 32u)
+        return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    nvmtl_submit_pipeline *pipeline = calloc(1u, sizeof *pipeline);
+    if (!pipeline) return NVMTL_NATIVE_ERR_NOMEM;
+    int rc;
+    if (desc->stage == 1u) {
+        nvmtl_air_nir_opts opts = { .stage = 1u, .wave_size = 32u, .tg = { desc->workgroup[0], desc->workgroup[1], desc->workgroup[2] } };
+        nvmtl_air_nir_compiled compiled;
+        nvmtl_air_nir_strict_selection_push();
+        rc = nvmtl_air_nir_compile(desc->air_ir, &opts, &compiled, error, error_size);
+        nvmtl_air_nir_strict_selection_pop();
+        if (rc == NVMTL_AIR_NIR_OK) {
+            if (!compiled.layout_valid || nvmtl_air_nir_get_layout(&compiled, &pipeline->layout, error, error_size) != NVMTL_AIR_NIR_OK) {
+                nvmtl_air_nir_compiled_free(&compiled); free(pipeline); return NVMTL_NATIVE_ERR_UNSUPPORTED;
+            }
+            pipeline->isa = compiled.isa; pipeline->isa_bytes = compiled.isa_bytes;
+            compiled.isa = NULL; nvmtl_air_nir_compiled_free(&compiled);
+        }
+    } else if (desc->stage == NULLARC_AIR_NIR_STAGE_VERTEX || desc->stage == NULLARC_AIR_NIR_STAGE_FRAGMENT) {
+        nvmtl_air_nir_graphics_opts opts = { .stage = desc->stage, .wave_size = 32u };
+        nullarc_air_nir_graphics_result_t compiled;
+        nvmtl_air_nir_strict_selection_push();
+        rc = nvmtl_air_nir_compile_graphics(desc->air_ir, &opts, &compiled, error, error_size);
+        nvmtl_air_nir_strict_selection_pop();
+        if (rc == NVMTL_AIR_NIR_OK) { pipeline->isa = compiled.isa; pipeline->isa_bytes = compiled.isa_bytes; compiled.isa = NULL; nvmtl_air_nir_graphics_result_free(&compiled); }
+    } else { free(pipeline); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    if (rc != NVMTL_AIR_NIR_OK || !pipeline->isa || !pipeline->isa_bytes) { free(pipeline->isa); free(pipeline); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
+    pipeline->stage = desc->stage; pipeline->wave_size = 32u; pipeline->queue = queue;
+    nvmtl_native_bo_info bo;
+    nvmtl_native_status alloc = nvmtl_native_device_bo_alloc(queue->device, pipeline->isa_bytes,
+        NVMTL_NATIVE_PAGE_SIZE,
+        NVMTL_NATIVE_BO_CPU_MAPPED | NVMTL_NATIVE_BO_VRAM, &pipeline->isa_bo, &bo);
+    if (alloc != (nvmtl_native_status)0 || !bo.cpu_ptr) {
+        if (error && error_size) snprintf(error, error_size, "ISA BO allocation failed (%d, cpu=%p, bytes=%zu)",
+                                          alloc, bo.cpu_ptr, pipeline->isa_bytes);
+        if (alloc == (nvmtl_native_status)0) nvmtl_native_device_bo_unref(queue->device, pipeline->isa_bo);
+        free(pipeline->isa); free(pipeline); return alloc != (nvmtl_native_status)0 ? alloc : NVMTL_NATIVE_ERR_UNSUPPORTED;
+    }
+    memcpy(bo.cpu_ptr, pipeline->isa, pipeline->isa_bytes); pipeline->isa_va = bo.gpu_va;
+    *out_pipeline = pipeline;
+    return (nvmtl_native_status)0;
+}
+
+nvmtl_native_status nvmtl_submit_render_pipeline_compile(nvmtl_submit_queue *queue,
+                                                         const nvmtl_submit_render_pipeline_desc *desc,
+                                                         nvmtl_submit_pipeline **out_pipeline,
+                                                         char *error, size_t error_size)
+{
+    if (out_pipeline) *out_pipeline = NULL;
+    if (!queue || !desc || !out_pipeline || !desc->vertex_air_ir || !desc->fragment_air_ir ||
+        !desc->descriptor_supported || desc->color_format == 0u) return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    nvmtl_submit_pipeline_desc vertex = { .air_ir = desc->vertex_air_ir, .stage = NULLARC_AIR_NIR_STAGE_VERTEX, .wave_size = 32u, .descriptor_supported = 1u };
+    nvmtl_submit_pipeline_desc fragment = { .air_ir = desc->fragment_air_ir, .stage = NULLARC_AIR_NIR_STAGE_FRAGMENT, .wave_size = 32u, .descriptor_supported = 1u };
+    nvmtl_submit_pipeline *vs = NULL, *ps = NULL;
+    nvmtl_native_status status = nvmtl_submit_pipeline_compile(queue, &vertex, &vs, error, error_size);
+    if (status != (nvmtl_native_status)0) return status;
+    status = nvmtl_submit_pipeline_compile(queue, &fragment, &ps, error, error_size);
+    if (status != (nvmtl_native_status)0) { nvmtl_submit_pipeline_destroy(vs); return status; }
+    vs->fragment_isa_bo = ps->isa_bo; vs->fragment_isa_va = ps->isa_va;
+    vs->color_format = desc->color_format; vs->depth_format = desc->depth_format;
+    ps->isa_bo = 0u; ps->isa_va = 0u;
+    nvmtl_submit_pipeline_destroy(ps);
+    *out_pipeline = vs;
+    return (nvmtl_native_status)0;
+}
+
+void nvmtl_submit_pipeline_destroy(nvmtl_submit_pipeline *pipeline)
+{
+    if (!pipeline) return;
+    if (pipeline->queue && pipeline->isa_bo) nvmtl_native_device_bo_unref(pipeline->queue->device, pipeline->isa_bo);
+    if (pipeline->queue && pipeline->fragment_isa_bo) nvmtl_native_device_bo_unref(pipeline->queue->device, pipeline->fragment_isa_bo);
+    free(pipeline->isa);
+    free(pipeline);
+}
+
+uint64_t nvmtl_submit_pipeline_isa_gpuva(const nvmtl_submit_pipeline *pipeline)
+{ return pipeline ? pipeline->isa_va : 0u; }
+
+uint64_t nvmtl_submit_pipeline_fragment_gpuva(const nvmtl_submit_pipeline *pipeline)
+{ return pipeline ? pipeline->fragment_isa_va : 0u; }
+
+const uint8_t *nvmtl_submit_pipeline_isa(const nvmtl_submit_pipeline *pipeline, size_t *out_bytes)
+{
+    if (out_bytes) *out_bytes = pipeline ? pipeline->isa_bytes : 0u;
+    return pipeline ? pipeline->isa : NULL;
+}
