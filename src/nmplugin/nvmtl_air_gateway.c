@@ -2247,7 +2247,8 @@ static int gw_decode_compute(const uint8_t *air, size_t air_size,
         memset(&derr, 0, sizeof derr);
         memset(mod, 0, sizeof *mod);
         drc = nvmtl_air_decode_semantic_ex(air, air_size,
-                                           opt_flags | NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
+                                           opt_flags | NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
+                                           NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
                                            &info, mod, &derr);
         if (drc == NVMTL_AIR_DECODE_OK) {
             if (mode) *mode = NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS;
@@ -2325,7 +2326,8 @@ static int gw_decode_any(const uint8_t *air, size_t air_size, uint32_t options,
         memset(&derr, 0, sizeof derr);
         memset(mod, 0, sizeof *mod);
         drc = nvmtl_air_decode_semantic_ex(air, air_size,
-                                           opt_flags | NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
+                                           opt_flags | NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
+                                           NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS,
                                            &info, mod, &derr);
         if (drc == NVMTL_AIR_DECODE_OK) {
             if (mode) *mode = NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS;
