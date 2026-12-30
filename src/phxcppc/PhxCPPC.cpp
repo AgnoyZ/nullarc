@@ -63,7 +63,7 @@ struct CpuSnap {
 static CpuSnap gSnap[kMaxCpus], gSnap2[kMaxCpus];
 static volatile SInt32 gNcpu = 0;
 static int gSupported = 0, gEpp = 128, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;
-static bool gPhxOff = false, gPmfOff = false, gAutoApplyOff = false;
+static bool gPhxOff = false, gPmfOff = false;
 static phx::RescueOptions gRescue;
 static IOLock *gLock = nullptr;
 
@@ -698,6 +698,8 @@ bool PhxCPPC::start(IOService *provider) {
     gRescue.phxOff = PE_parse_boot_argn("-phxoff", &rescueFlag, sizeof(rescueFlag));
     const bool pmOff = PE_parse_boot_argn("-phxpm_off", &rescueFlag, sizeof(rescueFlag));
     const bool selfStartOff = PE_parse_boot_argn("-phxselfstart_off", &rescueFlag, sizeof(rescueFlag));
+    gRescue.pmOff = pmOff;
+    gRescue.selfStartOff = selfStartOff;
     gRescue.pmfOff = PE_parse_boot_argn("-phxpmf_off", &rescueFlag, sizeof(rescueFlag));
     if (PE_parse_boot_argn("-phxdytc", dytcArg, sizeof(dytcArg))) {
         char assembled[32] = "-phxdytc=";
@@ -706,11 +708,12 @@ bool PhxCPPC::start(IOService *provider) {
             assembled[offset + i] = dytcArg[i];
         gRescue = phx::RescueOptions::parse(assembled);
         gRescue.phxOff = PE_parse_boot_argn("-phxoff", &rescueFlag, sizeof(rescueFlag));
+        gRescue.pmOff = pmOff;
+        gRescue.selfStartOff = selfStartOff;
         gRescue.pmfOff = PE_parse_boot_argn("-phxpmf_off", &rescueFlag, sizeof(rescueFlag));
     }
     gPhxOff = gRescue.phxOff;
     gPmfOff = gRescue.pmfOff;
-    gAutoApplyOff = pmOff || selfStartOff;
     uint32_t r[4];
     cpuid(0, r);
     const bool amd = r[1] == 0x68747541 && r[3] == 0x69746e65 && r[2] == 0x444d4163;   // "AuthenticAMD"

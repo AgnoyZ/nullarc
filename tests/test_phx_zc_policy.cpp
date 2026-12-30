@@ -12,6 +12,13 @@ int main() {
     assert(phxAccelZcManualSet(PHX_ZC_LAYER2, 2) == EINVAL);
     phxAccelZcPolicyInit("-phxzc_async_off");
     assert(phxAccelZcUpdateInputs(&in) == (PHX_ZC_LAYER2 | PHX_ZC_CURSOR));
+    phxAccelZcPolicyInit("");
+    in.async_ready = 0;
+    assert(phxAccelZcUpdateInputs(&in) == (PHX_ZC_LAYER2 | PHX_ZC_CURSOR));
+    in.async_ready = 1;
+    assert(phxAccelZcUpdateInputs(&in) == (PHX_ZC_LAYER2 | PHX_ZC_LAYER3 | PHX_ZC_CURSOR));
+    assert(phxAccelZcManualSet(PHX_ZC_LAYER3, 0) == 0);
+    assert(phxAccelZcUpdateInputs(&in) == (PHX_ZC_LAYER2 | PHX_ZC_CURSOR));
     phxAccelZcPolicyInit("-phxcursor_off");
     assert(phxAccelZcUpdateInputs(&in) == (PHX_ZC_LAYER2 | PHX_ZC_LAYER3));
     phxAccelZcPolicyInit("-phxzc_off");

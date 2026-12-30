@@ -715,7 +715,6 @@ private:
     int32_t  vcnGate_ = 0;
     volatile int32_t vcnGpuVmGate_ = 0;   // debug.phx_vcn_gpuvm: dynamic VCN GPUVM gate, DEFAULT 0
     phx::vcn::AutoBootState vcnAutoState_{};
-    bool vcnAutoAllowed_ = false;
     phx::vcn::RescueArgs vcnAutoArgs_{};
     volatile int64_t vcnDecodesSys_ = 0, vcnEncodesSys_ = 0, vcnErrorsSys_ = 0;
     volatile int64_t vcnBulkOpsSys_ = 0, vcnArenaOpsSys_ = 0;   // selector 127 / 126 successful copies
