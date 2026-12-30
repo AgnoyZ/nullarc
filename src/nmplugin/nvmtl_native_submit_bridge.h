@@ -70,6 +70,7 @@ typedef struct {
     uint32_t threadgroup[3];
     uint32_t wave_size;
     const uint64_t *buffer_vas;
+    const uint64_t *buffer_bo_handles;
     uint32_t buffer_count;
     uint32_t scalar;
     uint32_t has_scalar;
@@ -102,14 +103,14 @@ nvmtl_native_status nvmtl_submit_blit_copy(nvmtl_submit_command_buffer *buffer,
 nvmtl_native_status nvmtl_submit_blit_sync(nvmtl_submit_command_buffer *buffer,
                                            const nvmtl_submit_resource *resource);
 nvmtl_native_status nvmtl_submit_blit_copy_buffer_to_texture(nvmtl_submit_command_buffer *,
-    const nvmtl_submit_resource *, uint64_t, uint64_t, uint64_t, const nvmtl_native_blit_texture *,
-    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    const nvmtl_submit_resource *, uint64_t, uint64_t, uint64_t, const nvmtl_native_blit_texture *, uint64_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 nvmtl_native_status nvmtl_submit_blit_copy_texture_to_buffer(nvmtl_submit_command_buffer *,
-    const nvmtl_native_blit_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    const nvmtl_native_blit_texture *, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
     const nvmtl_submit_resource *, uint64_t, uint64_t, uint64_t);
 nvmtl_native_status nvmtl_submit_blit_copy_texture(nvmtl_submit_command_buffer *,
     const nvmtl_native_blit_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-    const nvmtl_native_blit_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    uint64_t, const nvmtl_native_blit_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t);
 nvmtl_native_status nvmtl_submit_render_draw(nvmtl_submit_command_buffer *,
                                              const nvmtl_submit_pipeline *,
                                              const nvmtl_submit_render_draw_desc *);
