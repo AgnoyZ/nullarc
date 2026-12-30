@@ -107,9 +107,13 @@ static uint32_t gPhxDrrNotifyCount = 0;
 int gPhxDrr = 0;
 static int phxfb_10bit_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_drr_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_reprobe_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_drr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phxfb_drr_sysctl, "I",
             "1 = offer 60 Hz twins of the mode table backed by OTG0 DRR vertical-total switching; 0 = legacy single-refresh table (default)");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_reprobe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxfb_reprobe_sysctl, "I",
+            "read: active panel refresh in mHz; write 1: re-measure live OTG0 refresh/timing (e.g. after boot eDP 120Hz switch) and rebuild mode table");
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_10bit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phxfb_10bit_sysctl, "I",
             "1 = advertise the opt-in 30-bit (ARGB2101010) SDR depth when the live eDP stream is 10bpc; 0 = 8-bit only (default)");
@@ -404,6 +408,7 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
                                               &sysctl__debug_phxfb_10bit,
                                               &sysctl__debug_phxfb_10bit_notifies,
                                               &sysctl__debug_phxfb_drr,
+                                              &sysctl__debug_phxfb_reprobe,
                                               &sysctl__debug_phxfb_zerocopy,
                                               &sysctl__debug_phxfb_zc_async,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_faults,
@@ -2953,30 +2958,55 @@ private:
     // Integer frame-counter endpoints can differ by one frame: at 120 Hz,
     // 200 ms has ~4.2 % quantization, but 2 s has ~0.42 % (and ~1.04 % at
     // the lowest snapped rate, 48 Hz). Use actual elapsed time after sleeping.
-    void measureRefresh() {
+    // Pure OTG0 live refresh/timing probe (read-only BAR5 access, sleeps sleepMs ms).
+    bool probeOtg0Timing(uint32_t sleepMs, uint32_t &mhzOut, uint32_t &htOut, uint32_t &vtOut,
+                         phx::PanelTiming &ptOut, bool &ptValidOut) {
+        mhzOut = htOut = vtOut = 0;
+        ptOut = {};
+        ptValidOut = false;
         IOMemoryMap *mm = fPCI ? fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
-        if (!mm || mm->getLength() < 0x5100u * 4) { OSSafeReleaseNULL(mm); PFBLOG("refresh: no MMIO view, 60 Hz assumed"); return; }
+        if (!mm || mm->getLength() < 0x5100u * 4) { OSSafeReleaseNULL(mm); return false; }
         const volatile uint32_t *r = (const volatile uint32_t *)mm->getVirtualAddress();
         const auto timingBefore = phx::readOtgTiming(r);
-        const uint32_t ctl = r[0x34c0 + 0x1b41], ht = r[0x34c0 + 0x1b2a] + 1, vt = r[0x34c0 + 0x1b2f] + 1;
-        const uint32_t c0 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t0 = mach_absolute_time();
-        IOSleep(2000);
-        const uint32_t c1 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t1 = mach_absolute_time();
+        const uint32_t ctl = r[0x34c0 + 0x1b41], ht = (r[0x34c0 + 0x1b2a] & 0x7fffu) + 1u, vt = (r[0x34c0 + 0x1b2f] & 0x7fffu) + 1u;
+        const uint32_t c0 = r[0x34c0 + 0x1b4c] & 0xffffffu; const uint64_t t0 = mach_absolute_time();
+        IOSleep(sleepMs);
+        const uint32_t c1 = r[0x34c0 + 0x1b4c] & 0xffffffu; const uint64_t t1 = mach_absolute_time();
         const auto timingAfter = phx::readOtgTiming(r);
         mm->release();
         uint64_t ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
-        const uint32_t frames = (c1 - c0) & 0xffffff;
-        if (!(ctl & 1) || !ns || frames < 4 || ht < 100 || vt < 100) { PFBLOG("refresh: OTG0 not running (ctl 0x%x, %u frames), 60 Hz assumed", ctl, frames); return; }
+        const uint32_t frames = (c1 - c0) & 0xffffffu;
+        if (!(ctl & 1u) || !ns || frames < 4 || ht < 100 || vt < 100) {
+            PFBLOG("refresh: OTG0 not running (ctl 0x%x, %u frames)", ctl, frames);
+            return false;
+        }
         uint32_t mhz = (uint32_t)(((uint64_t)frames * 1000000000000ull) / ns);
         static const uint32_t kStd[] = { 48000, 50000, 60000, 75000, 90000, 100000, 120000, 144000, 165000, 240000 };
         for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
-        if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
+        if (mhz < 24000 || mhz > 360000) {
+            PFBLOG("refresh: %u mHz measured, out of range", mhz);
+            return false;
+        }
+        mhzOut = mhz; htOut = ht; vtOut = vt;
+        ptValidOut = phx::decodePanelTiming(timingBefore, timingAfter, fWidth, fHeight, mhz, ptOut);
+        PFBLOG("detailed timing: %s (clock estimated from measured refresh)", ptValidOut ? "validated" : "unavailable; legacy fallback");
+        PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
+        return true;
+    }
+
+    void measureRefresh() {
+        uint32_t mhz = 0, ht = 0, vt = 0;
+        phx::PanelTiming pt{};
+        bool ptValid = false;
+        if (!probeOtg0Timing(2000, mhz, ht, vt, pt, ptValid)) {
+            PFBLOG("refresh: probe unavailable, 60 Hz assumed");
+            return;
+        }
         fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
         fNativeRefreshMilliHz = mhz; fNativeHTotal = ht; fNativeVTotal = vt;
-        fFrameNs = 1000000000000ull / mhz;
-        fPanelTimingValid = phx::decodePanelTiming(timingBefore, timingAfter, fWidth, fHeight, mhz, fPanelTiming);
-        PFBLOG("detailed timing: %s (clock estimated from measured refresh)", fPanelTimingValid ? "validated" : "unavailable; legacy fallback");
-        PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
+        __atomic_store_n(&fFrameNs, 1000000000000ull / mhz, __ATOMIC_RELEASE);
+        fPanelTiming = pt;
+        fPanelTimingValid = ptValid;
     }
 
     bool tryReadEdidSizeFromEntry(IORegistryEntry *entry, phx::panelsize::Size &out, bool *usedQuirkOut = nullptr) {
@@ -3861,6 +3891,71 @@ public:
         PFBLOG("debug.phxfb_drr=%d -- %s", enable ? 1 : 0,
                enable ? "60 Hz mode twins offered with OTG0 DRR"
                       : "legacy single-refresh mode table");
+        return 0;
+    }
+
+    uint32_t activeRefreshMilliHz() const {
+        return __atomic_load_n(&fRefreshMilliHz, __ATOMIC_ACQUIRE);
+    }
+
+    // Runtime OTG0 refresh/timing re-probe (debug.phxfb_reprobe=1). Called from sysctl thread
+    // with no framebuffer lock held, typically during early boot (while debug.phxfb_hold=1,
+    // before WindowServer opens Head 0) right after edp0-120hz switches eDP0 from UEFI GOP
+    // 60 Hz to native 120 Hz. Refuses with EBUSY (never EAGAIN) if zero-copy is armed/enabled,
+    // a secondary DRR mode is active, or the panel is asleep/stopping.
+    int reprobeRefresh() {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&fStarted, __ATOMIC_ACQUIRE) || !fZcLock) {
+            return EBUSY;
+        }
+        IOLockLock(fZcLock);
+        const bool busy = displayAsleep() || fZcArmed ||
+                          __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) != 0 ||
+                          drrSecondaryActiveLocked();
+        IOLockUnlock(fZcLock);
+        if (busy) {
+            PFBLOG("debug.phxfb_reprobe=1 refused: panel asleep, zero-copy active, or DRR secondary active");
+            return EBUSY;
+        }
+        uint32_t mhz = 0, ht = 0, vt = 0;
+        phx::PanelTiming pt{};
+        bool ptValid = false;
+        if (!probeOtg0Timing(1200, mhz, ht, vt, pt, ptValid)) {
+            PFBLOG("debug.phxfb_reprobe=1 failed: OTG0 timing unreadable or out of range");
+            return EIO;
+        }
+        IOLockLock(fZcLock);
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || displayAsleep() ||
+            fZcArmed || __atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE) != 0) {
+            IOLockUnlock(fZcLock);
+            return EBUSY;
+        }
+        const uint32_t oldMhz = fRefreshMilliHz;
+        __atomic_store_n(&fRefreshMilliHz, mhz, __ATOMIC_RELEASE);
+        fHTotal = ht;
+        fVTotal = vt;
+        fNativeRefreshMilliHz = mhz;
+        fNativeHTotal = ht;
+        fNativeVTotal = vt;
+        const uint64_t newFrameNs = 1000000000000ull / mhz;
+        __atomic_store_n(&fFrameNs, newFrameNs, __ATOMIC_RELEASE);
+        fPanelTiming = pt;
+        fPanelTimingValid = ptValid;
+        fModesReady = false;
+        ensureModes();
+        publishCurrentMode();
+        captureTenBitDcnLocked();
+        IOLockUnlock(fZcLock);
+
+        nanoseconds_to_absolutetime(newFrameNs, &gPhxFrameAbs);
+        setProperty("PhxFBDetailedTimingValid", ptValid ? kOSBooleanTrue : kOSBooleanFalse);
+        if (ptValid) setProperty("PhxFBEstimatedPixelClock", pt.pixelClock, 64);
+        publishTenBitState();
+        publishDrrState();
+        scheduleVblResync();
+        scheduleDrrNotify();
+        PFBLOG("reprobe: OTG0 %u -> %u mHz (%ux%u, detailed=%d, pclk=%llu)",
+               oldMhz, mhz, ht, vt, ptValid ? 1 : 0, (unsigned long long)pt.pixelClock);
         return 0;
     }
 
@@ -5394,6 +5489,17 @@ static int phxfb_zc_async_sysctl SYSCTL_HANDLER_ARGS
         PFBLOG("debug.phxfb_zc_async=0 -- proven synchronous zero-copy path");
     }
     return 0;
+}
+
+static int phxfb_reprobe_sysctl SYSCTL_HANDLER_ARGS
+{
+    PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    int value = fb ? (int)fb->activeRefreshMilliHz() : 0;
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (!value) return 0;
+    if (!fb) return ENXIO;
+    return fb->reprobeRefresh();
 }
 
 static int phxfb_hwcursor_sysctl SYSCTL_HANDLER_ARGS

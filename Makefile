@@ -130,6 +130,7 @@ test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_r
 	./$(TEST_BIN_DIR)/test_phx_drr_refresh
 	python3 -B tests/test_display_override.py
 	python3 -B tests/test_phxfb_display_size_drr_wiring.py
+	python3 -B tests/test_edp0_120hz_dml.py
 
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
