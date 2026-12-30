@@ -1592,6 +1592,7 @@ test: $(TESTS) build/phx_surface_accept test-sysctl-oid-capacity $(TEST_BIN_DIR)
 	python3 -B tests/test_nmplugin_ws_mark_once.py
 	python3 -B tests/test_windowserver_opt.py
 	python3 -B tests/test_nmplugin_surface_epoch.py
+	python3 -B tests/test_nmplugin_nocopy_mach_vm_alias.py
 	python3 -B tests/test_nmplugin_surface_root_share.py
 	python3 -B tests/test_nmplugin_surface_upgrade_liveness.py
 	python3 -B tests/test_item265_hang_recovery_contract.py
@@ -1943,7 +1944,7 @@ $(TEST_BIN_DIR)/test_nmplugin_sampler_key: tests/test_nmplugin_sampler_key.m src
 		-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
 		tests/test_nmplugin_sampler_key.m -framework Foundation -o $@
 
-.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-surface-epoch test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-metal-capabilities test-nmplugin-packed-yuv422
+.PHONY: test-nmplugin-sampler-key test-nmplugin-surface-key test-nmplugin-nocopy-mach-vm-alias test-nmplugin-surface-epoch test-nmplugin-descriptor-mask test-nmplugin-refresh-surface-publish test-nmplugin-metal-capabilities test-nmplugin-packed-yuv422
 test-nmplugin-sampler-key: $(TEST_BIN_DIR)/test_nmplugin_sampler_key
 	./$(TEST_BIN_DIR)/test_nmplugin_sampler_key
 
@@ -1975,6 +1976,9 @@ test-nmplugin-rt-descriptors: $(TEST_BIN_DIR)/test_nmplugin_rt_descriptors
 
 test-nmplugin-surface-key:
 	python3 tests/test_nmplugin_surface_key.py
+
+test-nmplugin-nocopy-mach-vm-alias:
+	python3 -B tests/test_nmplugin_nocopy_mach_vm_alias.py
 
 test-nmplugin-descriptor-mask:
 	python3 tests/test_nmplugin_descriptor_mask.py

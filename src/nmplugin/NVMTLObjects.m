@@ -1144,6 +1144,10 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
+    if (_hostRemapBase && _hostRemapSize) {
+        (void)mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)_hostRemapBase, (mach_vm_size_t)_hostRemapSize);
+    }
+    _hostSyncPtr = NULL; _hostRemapBase = 0; _hostRemapSize = 0; _hostRemapProt = 0;
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         d(hostBytes, (NSUInteger)hostBytesLen); } }
 - (MTLStorageMode)storageMode { return _storage; }
@@ -1584,7 +1588,9 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
 // The CPU's view of a buffer texture's bytes (NULL for a buffer the CPU cannot see) and a hash of its rows.
 static const uint8_t *nvmtl_buftex_bytes(NVMTLTexture *r) {
-    const uint8_t *p = (const uint8_t *)[r->_backBuf contents];
+    NVMTLBuffer *bb = r ? r->_backBuf : nil;
+    if (!bb) return NULL;
+    const uint8_t *p = (const uint8_t *)(bb->_hostSyncPtr ? bb->_hostSyncPtr : [bb contents]);
     return p ? p + r->_backOff : NULL;
 }
 static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
@@ -10980,11 +10986,22 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)b atSampleIndex:(NSUInteger)i withBarrier:(BOOL)w { nvmtl_sample_counter(_cb, b, i, self, w); }
 @end
 
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 {
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
+    if (b->_hostSyncPtr) {
+        memcpy(b->_b.map, b->_hostSyncPtr, b->_hostLen);
+    } else {
+        /* Fail-closed kernel-validated copy when mach_vm_remap could not alias a split VM range:
+         * never SIGSEGV if the caller unmapped _hostPtr after commit; _b.map keeps its prior snapshot. */
+        mach_vm_size_t got = 0;
+        (void)mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)b->_hostPtr,
+                                     (mach_vm_size_t)b->_hostLen, (mach_vm_address_t)b->_b.map, &got);
+    }
     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
 }
 
@@ -10996,9 +11013,29 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
         return;
     }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
-    const uint64_t t0 = nvmtl_perf_now();
-    memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
-    nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+    if (b->_hostSyncPtr) {
+        if (!(b->_hostRemapProt & VM_PROT_WRITE)) return;
+        const uint64_t t0 = nvmtl_perf_now();
+        memcpy(b->_hostSyncPtr, b->_b.map, b->_hostLen);
+        nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+        return;
+    }
+    mach_vm_address_t reg_addr = (mach_vm_address_t)b->_hostPtr;
+    mach_vm_size_t reg_size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj_name = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &reg_addr, &reg_size, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t)&info, &count, &obj_name) == KERN_SUCCESS) {
+        if (obj_name != MACH_PORT_NULL) (void)mach_port_deallocate(mach_task_self(), obj_name);
+        const uint64_t start = (uint64_t)(uintptr_t)b->_hostPtr;
+        if (reg_addr <= start && b->_hostLen <= UINT64_MAX - start &&
+            start + b->_hostLen <= reg_addr + reg_size && (info.protection & VM_PROT_WRITE)) {
+            const uint64_t t0 = nvmtl_perf_now();
+            memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
+            nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+        }
+    }
 }
 
 #pragma mark - Stage 2D opt-in native completion
