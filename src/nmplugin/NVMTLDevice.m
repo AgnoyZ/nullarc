@@ -1617,6 +1617,22 @@ static uint64_t nvmtl_surface_keep_size(NVMTLTexture *t) {
     const uint64_t retired = __atomic_load_n(&t->_retiredBytes, __ATOMIC_RELAXED);
     return nvmtl_surface_keep_root_bytes(surf, (uint64_t)t->_hostBuf.size, (uint64_t)t->_vramBuf.size, retired);
 }
+static CFIndex nvmtl_surface_keep_internal_refs(NSDictionary *keep, IOSurfaceRef surf) {
+    if (!keep || !surf) return 0;
+    CFIndex n = 0;
+    for (NSString *k in keep) {
+        NVMTLTexture *b = keep[k];
+        if (b && b->_surf == surf && b->_surfOwned) n++;
+    }
+    return n;
+}
+static BOOL nvmtl_surface_keep_is_external(NSDictionary *keep, NVMTLTexture *b) {
+    if (!b || !b->_surf) return NO;
+    const CFIndex rc = CFGetRetainCount(b->_surf);
+    if (rc <= 1) return NO;
+    const CFIndex internal = nvmtl_surface_keep_internal_refs(keep, b->_surf);
+    return nvmtl_surface_keep_has_external_owner((long)rc, (long)internal) != 0;
+}
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
@@ -1630,9 +1646,10 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
         if ([k isEqualToString:key]) continue;   // grace sweep never evicts the fresh insert in this call
         NVMTLTexture *b = keep[k];
         if (!b->_surf) { if (!evict) evict = [NSMutableArray new]; [evict addObject:k]; continue; }
-        // The backing holds one reference to _surf (CFRetain in nvmtlNewSurfaceTexture); >1 means the application or
-        // another owner still holds the surface. While it does, pin unconditionally and treat it as recently used.
-        const BOOL external = CFGetRetainCount(b->_surf) > 1;
+        // Multi-planar video surfaces (e.g. NV12 / P010 plane 0 + plane 1) or multi-descriptor variants hold one
+        // CFRetain(_surf) per keep entry; compare CFGetRetainCount against internal keep references so biplanar
+        // surfaces do not self-pin at retain count 2 after external playback finishes.
+        const BOOL external = nvmtl_surface_keep_is_external(keep, b);
         if (nvmtl_surface_keep_observe(now, grace, &b->_surfKeepStamp, external) == NVMTL_SURF_KEEP_EVICT) {
             if (!evict) evict = [NSMutableArray new]; [evict addObject:k];
         } else if (external) {
@@ -1686,7 +1703,7 @@ static void nvmtl_surface_keep_reclaim_dead_shared(id dev) {
                 for (NSString *k in keep.allKeys) {
                     NVMTLTexture *b = keep[k];
                     if (!b || (!b->_hostBuf.sharedGrant.bo && !b->_vramBuf.sharedGrant.bo)) continue;
-                    if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) {
+                    if (!nvmtl_surface_keep_is_external(keep, b)) {
                         if (!evictKeys) evictKeys = [NSMutableArray new];
                         if (!dropped) dropped = [NSMutableArray new];
                         [evictKeys addObject:k];

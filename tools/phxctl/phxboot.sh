@@ -56,9 +56,42 @@ if [ -e "$MARK" ]; then
 fi
 for i in $(seq 1 60); do ioreg -l | grep -q '"phx-build"' && break; sleep 1; done
 wait_fb
-M2=0; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && M2=1
+M2=0; M2_HEALTHY=0; _boot_sp=""
+boot_sleep() {
+    sleep "$1" </dev/null >/dev/null 2>&1 & _boot_sp=$!
+    wait "$_boot_sp" 2>/dev/null || true
+    _boot_sp=""
+}
+# A normal shutdown or reboot (launchd SIGTERM) during the ~90 s startup watch is not a GPU/kernel hang:
+# clear this boot's pending marker so the next boot does not trip $OFF (phxboot-off), and if M2 has
+# already presented live frames with zero WindowServer crashes and zero ZC faults, re-arm one-shot
+# NVRAM phxfb-boot=1 that PhxAMDFB::start() consumed at boot start.
+on_boot_term() {
+    trap - TERM INT HUP
+    [ -n "$_boot_sp" ] && kill "$_boot_sp" 2>/dev/null || true
+    if [ "$M2" = 1 ] && [ "$M2_HEALTHY" = 1 ] && [ -e "$G/phxboot-m2" ] && [ ! -e "$OFF" ]; then
+        local _n=0
+        if [ -n "${before:-}" ] && [ -d "$DR" ]; then
+            _n=$(( $(ls "$DR" 2>/dev/null | grep -c '^WindowServer[-_]' || true) - before ))
+        fi
+        if [ "$_n" -le 0 ] && \
+           [ "$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)" -gt 0 ] && \
+           [ "$(sysctl -n debug.phxfb_zc_faults 2>/dev/null || echo 0)" = "0" ]; then
+            nvram phxfb-boot=1 >/dev/null 2>&1 && { nv_commit; echo "clean shutdown during startup watch: PhxAMDFB armed for the next boot"; }
+        fi
+    fi
+    if [ -e "$MARK" ]; then
+        echo "phxboot: terminated by signal during startup window; clearing $MARK"
+        rm -f "$MARK"
+    fi
+    release
+    sync
+    exit 0
+}
+ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && M2=1
 ioreg -l | grep -q '"phx-build"' || { [ $M2 = 1 ] && m2_fail "PhxBringup not loaded"; echo "PhxBringup not loaded"; exit 0; }
 echo "PhxAMDFB on the panel: $M2"
+trap on_boot_term TERM INT HUP
 touch "$MARK"; sync
 apps_only
 MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched | grep -E "^compute:|^gfx:|adopt"
@@ -91,17 +124,18 @@ if [ $M2 = 1 ]; then
     release
     echo "armed and released at $(date '+%T'); agdc $(sysctl -n debug.phxagdc)"
     for ((t = 0; t < 20; t += 5)); do
-        sleep 5
+        boot_sleep 5
         n=$(( $(ls $DR | grep -c '^WindowServer[-_]') - before ))
         [ $n -ge 3 ] && m2_fail "WindowServer crashed or hung $n times on the 780M"
     done
     pgrep -qx WindowServer || m2_fail "no WindowServer"
+    [ "$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)" -gt 0 ] && M2_HEALTHY=1
     if [ ! -e "$ZCOFF" ] && [ "$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)" -gt 0 ] && [ "$(sysctl -n debug.phxfb_zc_faults 2>/dev/null || echo 1)" = "0" ]; then
         echo "enabling DCN 3.1.4 zero-copy at $(date '+%T')"
         sysctl -w debug.nvaccel_iop_flip=1 debug.phxfb_zerocopy=1 >/dev/null 2>&1 || true
     fi
     for ((t = 20; t < 90; t += 5)); do
-        sleep 5
+        boot_sleep 5
         n=$(( $(ls $DR | grep -c '^WindowServer[-_]') - before ))
         [ $n -ge 3 ] && m2_fail "WindowServer crashed or hung $n times after zero-copy"
         if [ "$(sysctl -n debug.phxfb_zc_faults 2>/dev/null || echo 0)" != "0" ]; then
@@ -117,6 +151,7 @@ else
 fi
 [ -e $G/phxboot-m2 ] && nvram phxfb-boot=1 && { nv_commit; echo "PhxAMDFB armed for the next boot"; }
 rm -f "$MARK"; sync
+trap - TERM INT HUP
 echo "done $(date '+%T')"
 # keep $PGT in step with the installed PhxGPU (a new plugin build or nvrm610.conf), shader caches left out
 if [ -e $PG/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver ] && { [ ! -f $PGT ] || \
