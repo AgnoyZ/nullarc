@@ -17,6 +17,7 @@
 #include "nvmtl_native_present_iosurface.h" /* Wave 7C / P10-3b: opt-in native present fence-sync glue */
 #include "nvmtl_air_compute_capture.h" /* Item 323: strict NVSC compute pipeline + offline capture */
 #include "nvmtl_air_render_capture.h" /* Item 325: strict NVSC render pipeline + offline capture */
+#include "nvmtl_native_resource_bridge.h"
 
 /* True only for the Item 318 strict native-result container (NVSC). The
  * Objective-C strict compile entry returns this non-SPIR-V blob after real
@@ -40,7 +41,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     NSUInteger _dirtyLo, _dirtyHi;
     void *_nativeBuf;   /* P0 zero-copy: opaque nvmtl_native_buf * (persistent VMID B BO), NULL on the radv/staged path */
     void *_strictMem;   /* Item 323: strict-mode host backing without Vulkan */
-    size_t _strictMemLen; } @end
+    size_t _strictMemLen; BOOL _strictMemOwned; nvmtl_native_resource *_strictResource; uint32_t _strictHeapAllocId; } @end
 #include <sched.h>
 static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
@@ -106,8 +107,9 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
   void *_g2NativeBuf; uint64_t _g2NativeSize; uint32_t _g2NativePitch; uint32_t _g2NativeSliceStride;
   void *_g2StencilNativeBuf; uint64_t _g2StencilNativeSize;
   /* Item 325: strict-mode host-backed single-sample 2D color target (no Vulkan image). */
-  void *_strictMem; size_t _strictMemLen; uint32_t _strictPitch;
+  void *_strictMem; size_t _strictMemLen; uint32_t _strictPitch; BOOL _strictMemOwned; nvmtl_native_resource *_strictResource; uint32_t _strictHeapAllocId;
 }
+- (void)dealloc;
 - (nvk_image *)nvi;
 - (void *)nvview;
 - (void *)nvsampleview;
@@ -246,14 +248,14 @@ extern id gNVMTLMainDevice;
 @interface NVMTLDepthStencilState : NSObject <MTLDepthStencilState> { @public int _write; int _compare;
   int _stencil; uint32_t _sf[6], _sb[6]; } @end
 @interface NVMTLSamplerState : NSObject <MTLSamplerState> { @public nvk_sampler _s; NSDictionary *_pixelState; uint64_t _resid; } @end
-@interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; } @end
+@interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; nvmtl_native_sync_resource *_strictSync; } @end
 @interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableArray *_allocs; } @end
-@interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; } @end
-@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; } @end
+@interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; nvmtl_native_sync_resource *_strictSync; } @end
+@interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; nvmtl_native_sync_resource *_strictSync; } @end
 @interface NVMTLHeap : NSObject <MTLHeap> {
   @public id<MTLDevice> _dev; NSUInteger _size; NSUInteger _used;
   MTLStorageMode _storage; MTLCPUCacheMode _cache; NSString *_label;
-  nvk_heap _hm; MTLHeapType _type;
+  nvk_heap _hm; MTLHeapType _type; nvmtl_native_heap_resource *_strictHeap;
 }
 - (void)nvmtlReleaseSubAllocation:(NSUInteger)bytes;
 - (void)nvmtlGiveRange:(NSUInteger)off length:(NSUInteger)len;
