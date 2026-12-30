@@ -7,6 +7,43 @@
 #import <Metal/Metal.h>
 #import "NVMTLObjects.h"
 #import <IOSurface/IOSurfaceRef.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+
+/* Pin a private zero-copy Mach VM alias (copy=FALSE) over newBufferWithBytesNoCopy:'s client range.
+ * QuartzCore wraps cross-process CA::Render::Shmem mappings via newBufferWithBytesNoCopy: and unmaps its own
+ * virtual range via mach_vm_deallocate (CA::Render::Shmem::~Shmem on TerminateWindow) as soon as the layer
+ * dies, while nvmtl.execution may still be running nvmtl_buffer_sync_in on a queued command buffer. Sharing
+ * the underlying vm_object under our own private VM range costs 0 extra physical RAM, sees live shared writes,
+ * and remains mapped until NVMTLBuffer -dealloc runs after all in-flight command buffers release the buffer. */
+static void nvmtl_buffer_pin_host_alias(NVMTLBuffer *b, void *ptr, size_t len)
+{
+    if (!b || !ptr || !len || !vm_page_size) return;
+    const mach_vm_size_t pmask = (mach_vm_size_t)vm_page_size - 1u;
+    const mach_vm_size_t poff  = (mach_vm_size_t)((uintptr_t)ptr & pmask);
+    if ((uint64_t)len > UINT64_MAX - (uint64_t)poff - (uint64_t)pmask) return;
+    const mach_vm_address_t src_page = (mach_vm_address_t)((uintptr_t)ptr - (uintptr_t)poff);
+    const mach_vm_size_t map_size    = ((mach_vm_size_t)len + poff + pmask) & ~pmask;
+    mach_vm_address_t dst_page = 0;
+    vm_prot_t cur_prot = 0, max_prot = 0;
+    const kern_return_t kr = mach_vm_remap(mach_task_self(), &dst_page, map_size, 0,
+                                           VM_FLAGS_ANYWHERE, mach_task_self(), src_page,
+                                           FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
+    if (kr == KERN_SUCCESS && dst_page) {
+        if (cur_prot & VM_PROT_READ) {
+            b->_hostRemapBase = (uint64_t)dst_page;
+            b->_hostRemapSize = (uint64_t)map_size;
+            b->_hostRemapProt = (int)cur_prot;
+            b->_hostSyncPtr   = (void *)((uintptr_t)dst_page + (uintptr_t)poff);
+            static int said;
+            if (!said++) nvlog("newBufferWithBytesNoCopy: pinned private Mach VM alias (prot 0x%x) over %zu-byte client pages",
+                               (unsigned)cur_prot, len);
+        } else {
+            (void)mach_vm_deallocate(mach_task_self(), dst_page, map_size);
+        }
+    }
+}
+
 @implementation NVMTLDevice (Contract)
 - (NSUInteger)doubleFPConfig { return 0; }
 - (NSUInteger)featureProfile { return 10002; }
@@ -55,9 +92,11 @@ static void nvbt(const char *tag, int *count, int max);
         }
         nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM refused - the GPU reads the caller's pages directly", (unsigned long)a1);
         b->_b = b->_shadow; memset(&b->_shadow, 0, sizeof b->_shadow);
+        nvmtl_buffer_pin_host_alias(b, a0, (size_t)a1);
         return b;
     }
     if (nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+        nvmtl_buffer_pin_host_alias(b, a0, (size_t)a1);
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
         return b;
     }
@@ -71,7 +110,8 @@ static void nvbt(const char *tag, int *count, int max);
         b->_hostDealloc = nil;
         return nil;
     }
-    memcpy(b->_b.map, a0, a1);
+    nvmtl_buffer_pin_host_alias(b, a0, (size_t)a1);
+    memcpy(b->_b.map, b->_hostSyncPtr ? b->_hostSyncPtr : a0, a1);
     b->_hostPtr = a0; b->_hostLen = (size_t)a1;
     { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: COPIED %lu bytes at %p (import alignment %zu) \u2014 resynced at every submission",
                                           (unsigned long)a1, a0, nvmtl_vk_host_import_align()); }
