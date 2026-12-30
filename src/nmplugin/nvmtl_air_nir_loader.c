@@ -726,7 +726,13 @@ static int validate_fc_specs_arg(const nullarc_air_nir_fc_spec_t *fc_specs, uint
 const char *nvmtl_air_nir_dylib_path(void)
 {
     const char *p = getenv(NVMTL_AIR_NIR_ENV_DYLIB);
-    return (p && p[0]) ? p : NVMTL_AIR_NIR_DEFAULT_DYLIB;
+    return (p && p[0]) ? p : NVMTL_AIR_NIR_BUNDLE_DYLIB;
+}
+
+static int loader_has_explicit_path(void)
+{
+    const char *p = getenv(NVMTL_AIR_NIR_ENV_DYLIB);
+    return p && p[0];
 }
 
 void nvmtl_air_nir_telemetry_reset(void)
@@ -807,14 +813,34 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
     if (g_loader.handle)
         loader_unload_locked();
 
+    const char *candidates[3] = { path, NVMTL_AIR_NIR_DEFAULT_DYLIB, NVMTL_AIR_NIR_LEGACY_DYLIB };
+    const size_t candidate_count = loader_has_explicit_path() ? 1u : 3u;
+    void *h = NULL;
+    const char *de = NULL;
+    const char *loaded_path = path;
+    char last_error[512] = {0};
     dlerror();
-    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    const char *de = dlerror();
+    h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    de = dlerror();
+    if (!h)
+        snprintf(last_error, sizeof last_error, "%s", de ? de : "unknown error");
+    for (size_t i = 1u; !h && i < candidate_count; i++) {
+        if (strcmp(candidates[i], candidates[i - 1u]) == 0)
+            continue;
+        dlerror();
+        h = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        de = dlerror();
+        if (h) {
+            loaded_path = candidates[i];
+            break;
+        }
+        snprintf(last_error, sizeof last_error, "%s", de ? de : "unknown error");
+    }
     if (!h) {
         g_loader.tel.dlopen_failures++;
         g_loader.tel.fallbacks++;
         char buf[512];
-        snprintf(buf, sizeof buf, "dlopen failed for %s: %s", path, de ? de : "unknown error");
+        snprintf(buf, sizeof buf, "dlopen failed for canonical compiler paths: %s", last_error);
         set_err(err, err_len, buf);
         return NVMTL_AIR_NIR_ERR_DLOPEN;
     }
@@ -831,7 +857,6 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
         dlclose(h);
         return NVMTL_AIR_NIR_ERR_ABI;
     }
-
     const uint32_t ver = version();
     if (ver != NULLARC_AIR_NIR_ABI_VERSION) {
         g_loader.tel.abi_mismatches++;
@@ -845,7 +870,7 @@ static int loader_ensure_locked(const char *path, char *err, size_t err_len)
     }
 
     g_loader.handle = h;
-    snprintf(g_loader.path, sizeof g_loader.path, "%s", path);
+    snprintf(g_loader.path, sizeof g_loader.path, "%s", loaded_path);
     g_loader.version = version;
     g_loader.compile = compile;
     g_loader.result_free = result_free;
