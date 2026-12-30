@@ -8,6 +8,8 @@
 #include "nvmtl_native_cmdsched.h"
 #undef NVMTL_NATIVE_OK
 #include "nvmtl_native_objc_bridge.h"
+#include "nvmtl_native_present_iosurface.h"
+#include "nvmtl_native_blit.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,6 +55,26 @@ typedef struct {
     uint32_t descriptor_supported;
 } nvmtl_submit_render_pipeline_desc;
 
+typedef struct {
+    nvmtl_submit_resource color;
+    nvmtl_submit_resource depth;
+    uint32_t color_format;
+    uint32_t width, height, pitch;
+    uint32_t depth_enabled;
+    uint32_t primitive_type, vertex_count, instance_count;
+    uint32_t spi_shader_col_format;
+} nvmtl_submit_render_draw_desc;
+
+typedef struct {
+    uint32_t grid[3];
+    uint32_t threadgroup[3];
+    uint32_t wave_size;
+    const uint64_t *buffer_vas;
+    uint32_t buffer_count;
+    uint32_t scalar;
+    uint32_t has_scalar;
+} nvmtl_submit_compute_dispatch_desc;
+
 nvmtl_native_status nvmtl_submit_queue_create(nvmtl_strict_device_ctx_t *device,
                                               const nvmtl_native_cmdsched_config *config,
                                               nvmtl_submit_queue **out_queue);
@@ -77,9 +99,33 @@ nvmtl_native_status nvmtl_submit_blit_copy(nvmtl_submit_command_buffer *buffer,
                                            const nvmtl_submit_resource *source, uint64_t source_offset,
                                            const nvmtl_submit_resource *destination, uint64_t destination_offset,
                                            uint64_t length);
+nvmtl_native_status nvmtl_submit_blit_sync(nvmtl_submit_command_buffer *buffer,
+                                           const nvmtl_submit_resource *resource);
+nvmtl_native_status nvmtl_submit_blit_copy_buffer_to_texture(nvmtl_submit_command_buffer *,
+    const nvmtl_submit_resource *, uint64_t, uint64_t, uint64_t, const nvmtl_native_blit_texture *,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+nvmtl_native_status nvmtl_submit_blit_copy_texture_to_buffer(nvmtl_submit_command_buffer *,
+    const nvmtl_native_blit_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    const nvmtl_submit_resource *, uint64_t, uint64_t, uint64_t);
+nvmtl_native_status nvmtl_submit_blit_copy_texture(nvmtl_submit_command_buffer *,
+    const nvmtl_native_blit_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    const nvmtl_native_blit_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+nvmtl_native_status nvmtl_submit_render_draw(nvmtl_submit_command_buffer *,
+                                             const nvmtl_submit_pipeline *,
+                                             const nvmtl_submit_render_draw_desc *);
+nvmtl_native_status nvmtl_submit_compute_dispatch(nvmtl_submit_command_buffer *,
+                                                  const nvmtl_submit_pipeline *,
+                                                  const nvmtl_submit_compute_dispatch_desc *);
 nvmtl_native_status nvmtl_submit_present_record(nvmtl_submit_command_buffer *buffer,
                                                 const uint32_t *present_pm4, uint32_t pm4_dwords,
                                                 uint64_t drawable_bo_handle);
+/* Record the validated GFX11 IOSurface flush/fence epilogue. The supplied
+ * drawable handle must resolve to a live imported IOSurface BO. */
+nvmtl_native_status nvmtl_submit_present_iosurface(nvmtl_submit_command_buffer *buffer,
+                                                   const nvmtl_present_desc *desc,
+                                                   uint64_t drawable_bo_handle,
+                                                   uint64_t fence_va, uint64_t fence_seq,
+                                                   int depth_active);
 nvmtl_native_status nvmtl_submit_command_buffer_commit(nvmtl_submit_command_buffer *buffer,
                                                         nvmtl_submit_completion_fn completion,
                                                         void *context, uint64_t *out_sequence);
