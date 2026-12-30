@@ -24,6 +24,12 @@ CFLAGS="-arch x86_64 -mmacosx-version-min=11.0 -mkernel -fno-builtin -fno-common
   -fno-strict-aliasing -Wall -Wextra -Werror -Wframe-larger-than=1024 -Werror=atomic-memory-ordering
   ${EXTRA_CFLAGS:-}"
 CXXFLAGS="$CFLAGS -std=c++17 -fapple-kext -fno-rtti -fno-exceptions"
+if [ -n "${PHX_VCN_FW_HEADER:-}" ]; then
+  CXXFLAGS="$CXXFLAGS -include $PHX_VCN_FW_HEADER"
+fi
+if [ -n "${PHX_BOOT_FW_HEADER:-}" ]; then
+  CXXFLAGS="$CXXFLAGS -DPHX_BOOT_FW_HEADER_INCLUDED -include $PHX_BOOT_FW_HEADER"
+fi
 
 echo "CC  kmod_info.c"
 clang -x c $CFLAGS -c "$HERE/kmod_info.c" -o "$OBJ/kmod_info.o"
@@ -38,7 +44,7 @@ done
 
 # Every core unit, then the shell. core is compiled from its own tree so the gate sees the same objects the
 # kext does (backend_iokit.cpp is the only one that includes an OS header).
-CORE_SRCS=$(find "$ROOT/core/mm" "$ROOT/core/vm" "$ROOT/core/sched" "$ROOT/core/ip" "$ROOT/core/vcn" -name '*.cpp' | sort)
+CORE_SRCS=$(find "$ROOT/core/mm" "$ROOT/core/vm" "$ROOT/core/sched" "$ROOT/core/ip" "$ROOT/core/vcn" "$ROOT/core/boot" -name '*.cpp' | sort)
 for src in $CORE_SRCS "$ROOT/core/backend_iokit.cpp" "$HERE/PhxBringupService.cpp" "$HERE/PhxNativeClient.cpp" \
            "$HERE/PhxDebugClient.cpp" "$HERE/PhxAccelBridge.cpp" "$HERE/PhxSurfaceShare.cpp"; do
   obj="$OBJ/$(basename "$src" .cpp).o"

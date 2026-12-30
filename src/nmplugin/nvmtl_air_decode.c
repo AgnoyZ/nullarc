@@ -8805,10 +8805,21 @@ static int nv_parse_container(nv_state_t *s, const uint8_t *air, size_t air_size
                        NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID, UINT32_MAX, UINT32_MAX, r.bit);
             return NVMTL_AIR_DECODE_ERR_BAD_WRAPPER_BOUNDS;
         }
-        if (offset + size != (uint64_t)air_size) {
-            nv_set_err(s, NVMTL_AIR_DECODE_ERR_TRAILING_DATA,
-                       NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID, UINT32_MAX, UINT32_MAX, r.bit);
-            return NVMTL_AIR_DECODE_ERR_TRAILING_DATA;
+        uint64_t end = offset + size;
+        uint64_t pad = (uint64_t)air_size - end;
+        if (pad != 0u) {
+            if (pad >= 16u || ((uint64_t)air_size % 16u) != 0u) {
+                nv_set_err(s, NVMTL_AIR_DECODE_ERR_TRAILING_DATA,
+                           NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID, UINT32_MAX, UINT32_MAX, r.bit);
+                return NVMTL_AIR_DECODE_ERR_TRAILING_DATA;
+            }
+            for (uint64_t i = end; i < (uint64_t)air_size; i++) {
+                if (air[i] != 0u) {
+                    nv_set_err(s, NVMTL_AIR_DECODE_ERR_TRAILING_DATA,
+                               NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID, UINT32_MAX, UINT32_MAX, r.bit);
+                    return NVMTL_AIR_DECODE_ERR_TRAILING_DATA;
+                }
+            }
         }
         if (((uint32_t)air[offset] | ((uint32_t)air[offset + 1u] << 8) |
              ((uint32_t)air[offset + 2u] << 16) | ((uint32_t)air[offset + 3u] << 24)) !=
@@ -8824,6 +8835,8 @@ static int nv_parse_container(nv_state_t *s, const uint8_t *air, size_t air_size
         s->info->wrapper_cpu_type = (uint32_t)cpu_type;
         s->info->stream_offset = (size_t)offset + 4u;
         s->info->stream_size = (size_t)size - 4u;
+        /* Exclude validated file-alignment padding from bitstream traversal. */
+        s->air_size = (size_t)end;
         return NVMTL_AIR_DECODE_OK;
     }
 
@@ -8898,12 +8911,12 @@ int nvmtl_air_decode_scan(const uint8_t *air, size_t air_size,
         return rc;
     }
 
-    nv_reader_t r = { air, air_size, info->stream_offset * 8u };
+    nv_reader_t r = { air, s->air_size, info->stream_offset * 8u };
     nv_ctx_t *top = &s->stack[0];
     memset(top, 0, sizeof *top);
     top->block_id = NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID;
     top->abbrev_width = 2u;
-    top->block_end_bit = air_size * 8u;
+    top->block_end_bit = s->air_size * 8u;
     top->blockinfo_target = UINT32_MAX;
     s->depth = 1u;
 
@@ -10109,12 +10122,12 @@ int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
     sem->flags = flags;
     int rc = nv_parse_container(s, air, air_size);
     if (rc == NVMTL_AIR_DECODE_OK) {
-        nv_reader_t r = { air, air_size, info->stream_offset * 8u };
+        nv_reader_t r = { air, s->air_size, info->stream_offset * 8u };
         nv_ctx_t *top = &s->stack[0];
         memset(top, 0, sizeof *top);
         top->block_id = NVMTL_AIR_DECODE_TOP_LEVEL_BLOCK_ID;
         top->abbrev_width = 2u;
-        top->block_end_bit = air_size * 8u;
+        top->block_end_bit = s->air_size * 8u;
         top->blockinfo_target = UINT32_MAX;
         s->depth = 1u;
         rc = nv_scan_block(s, &r, top, 1);
