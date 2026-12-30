@@ -635,6 +635,8 @@ static int nvmtl_skip_empty_on(void) {
 // PR28's publication wait remains opt-in on build34 until a scoped GPU trial.
 // A queue-specific key follows target queues too; a label is not queue identity.
 static char nvmtl_execution_queue_key;
+static char nvmtl_callback_queue_key;
+static _Atomic unsigned nvmtl_commits_marking;
 static BOOL nvmtl_cb_writes_surfaces(NVMTLCommandBuffer *cb);
 static BOOL nvmtl_surface_commit_wait_on(void) {
     static BOOL on; static dispatch_once_t once;
@@ -868,26 +870,41 @@ static BOOL nvmtl_surface_commit_wait(NVMTLCommandBuffer *cb) {
 - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
     if (!handlers.count) return;
     dispatch_queue_t order;
-    dispatch_queue_t target;
-    // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer
+    dispatch_queue_t customTarget;
+    // the class, not the queue: apps may hold @synchronized(queue) while they wait for this command buffer.
+    // Keep scheduledHandlers on their own serial queue separate from completedHandlers so an in-flight
+    // completedHandler waiting on an app mutex (e.g. Dawn/SkiaGraphite DeviceBase::mMutex) can never block a later
+    // command buffer's scheduledHandler or -[MTLCommandBuffer waitUntilScheduled].
     @synchronized ([NVMTLCommandQueue class]) {
-        if (!_queue->_callbackOrderQueue)
-            _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", DISPATCH_QUEUE_SERIAL);
-        order = _queue->_callbackOrderQueue;
-        target = _queue->_completionQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_attr_t qosAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        if (scheduled) {
+            if (!_queue->_scheduledOrderQueue) {
+                _queue->_scheduledOrderQueue = dispatch_queue_create("com.nvmtl.scheduled-callbacks", qosAttr);
+                dispatch_queue_set_specific(_queue->_scheduledOrderQueue, &nvmtl_callback_queue_key, &nvmtl_callback_queue_key, NULL);
+            }
+            order = _queue->_scheduledOrderQueue;
+        } else {
+            if (!_queue->_callbackOrderQueue) {
+                _queue->_callbackOrderQueue = dispatch_queue_create("com.nvmtl.command-callbacks", qosAttr);
+                dispatch_queue_set_specific(_queue->_callbackOrderQueue, &nvmtl_callback_queue_key, &nvmtl_callback_queue_key, NULL);
+            }
+            order = _queue->_callbackOrderQueue;
+        }
+        customTarget = _queue->_completionQueue;
     }
+    dispatch_group_t grp = scheduled ? _scheduledGroup : _callbackGroup;
     for (NSUInteger i = 0; i < handlers.count; ++i) {
-        dispatch_group_enter(_callbackGroup);
-        if (scheduled) dispatch_group_enter(_scheduledGroup);
+        dispatch_group_enter(grp);
     }
     dispatch_async(order, ^{
-        dispatch_sync(target, ^{
+        dispatch_block_t run = ^{
             for (MTLCommandBufferHandler handler in handlers) {
                 handler(self);
-                if (scheduled) dispatch_group_leave(self->_scheduledGroup);
-                dispatch_group_leave(self->_callbackGroup);
+                dispatch_group_leave(grp);
             }
-        });
+        };
+        if (customTarget) dispatch_sync(customTarget, run);
+        else run();
     });
 }
 - (void)nvmtlMarkScheduled {
@@ -971,6 +988,27 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
             [nvmtl_quarantined_parts addObject:p];
         }
     }
+    // Collect any unretired MTLEvent / MTLSharedEvent signals on parts that never reached normal per-part
+    // retirement (early abort / error / abandoned recording) so Dawn / WebGPU / Electron MTLSharedEvent
+    // listeners and waiters never stall forever on an orphaned serial.
+    NSMutableArray *orphanedSignals = nil;
+    for (NSUInteger i = _nextPart; i < _parts.count; i++) {
+        NVMTLSubmissionPart *p = _parts[i];
+        if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+        if (p->signalEvent) {
+            if (!orphanedSignals) orphanedSignals = [NSMutableArray new];
+            [orphanedSignals addObject:@[p->signalEvent, @(p->value)]];
+        }
+        for (NSArray *s in p->signals) {
+            if (!orphanedSignals) orphanedSignals = [NSMutableArray new];
+            [orphanedSignals addObject:s];
+        }
+    }
+    if (_g79Sig.count) {
+        if (!orphanedSignals) orphanedSignals = [NSMutableArray new];
+        [orphanedSignals addObjectsFromArray:_g79Sig];
+        [_g79Sig removeAllObjects];
+    }
     if (!error) {
         for (dispatch_block_t action in _presentations) action();
     }
@@ -992,6 +1030,11 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     [_completionCondition broadcast];
     [_completionCondition unlock];
     [_parts removeAllObjects];
+    for (NSArray *s in orphanedSignals) {
+        id ev = s[0];
+        if ([ev respondsToSelector:@selector(setSignaledValue:)])
+            ((void(*)(id,SEL,uint64_t))objc_msgSend)(ev, @selector(setSignaledValue:), [s[1] unsignedLongLongValue]);
+    }
     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
     // buffers it filled, and any resources still listed on it. Apple's command buffers do the same. An app's
     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
@@ -1313,6 +1356,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (_committed) return;
         [self nvmtlReserveQueue];
         _committed = YES; _commitMarking = YES;
+        atomic_fetch_add(&nvmtl_commits_marking, 1u);
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
@@ -1324,6 +1368,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     nvmtl_ws_mark_pending(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
+        atomic_fetch_sub(&nvmtl_commits_marking, 1u);
         nvmtl_surface_register_writes(self);
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
@@ -1453,7 +1498,8 @@ static void nvmtl_event_signal(id event, NSCondition *condition, uint64_t *stora
     for (NSArray *notification in ready) {
         MTLSharedEventListener *listener = notification[0];
         MTLSharedEventNotificationBlock block = notification[2];
-        dispatch_async(listener.dispatchQueue, ^{ block(event, value); });
+        dispatch_queue_t dq = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_async(dq, ^{ block(event, value); });
     }
     nvmtl_pump_buffers();
 }
@@ -1464,15 +1510,77 @@ static void nvmtl_event_notify(id event, NSCondition *condition, uint64_t *stora
     [condition lock]; uint64_t value = *storage;
     if (value < wanted) [notifications addObject:@[listener, @(wanted), [block copy]]];
     [condition unlock];
-    if (value >= wanted) dispatch_async(listener.dispatchQueue, ^{ block(event, value); });
+    if (value >= wanted) {
+        dispatch_queue_t dq = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_async(dq, ^{ block(event, value); });
+    }
 }
 static BOOL nvmtl_event_wait(NSCondition *condition, uint64_t *storage, uint64_t wanted, uint64_t milliseconds) {
-    NSDate *deadline = milliseconds == UINT64_MAX ? nil : [NSDate dateWithTimeIntervalSinceNow:(double)milliseconds / 1000.0];
+    [condition lock];
+    if (*storage >= wanted || !milliseconds) {
+        BOOL immediate = *storage >= wanted;
+        [condition unlock];
+        return immediate;
+    }
+    uint64_t lastVal = *storage;
+    [condition unlock];
+
+    nvmtl_pump_buffers();
+
+    const BOOL unbounded = (milliseconds == UINT64_MAX);
+    const uint64_t startNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t budgetNs = unbounded ? UINT64_MAX : (milliseconds > (UINT64_MAX / 1000000ull) ? UINT64_MAX : milliseconds * 1000000ull);
+    unsigned idleSlices = 0;
+
     [condition lock];
     while (*storage < wanted) {
-        if (!milliseconds) break;
-        if (deadline) { if (![condition waitUntilDate:deadline]) break; }
-        else [condition wait];
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t sliceMs = 25;
+        if (!unbounded) {
+            const uint64_t elapsedNs = nowNs >= startNs ? (nowNs - startNs) : 0;
+            if (elapsedNs >= budgetNs) break;
+            const uint64_t remMs = (budgetNs - elapsedNs + 999999ull) / 1000000ull;
+            if (remMs < sliceMs) sliceMs = remMs ? remMs : 1;
+        }
+        [condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:(double)sliceMs / 1000.0]];
+        if (*storage >= wanted) break;
+        if (*storage != lastVal) {
+            lastVal = *storage;
+            idleSlices = 0;
+            continue;
+        }
+        if (unbounded) {
+            // NVMTLSharedEvent is strictly intra-process. If zero command buffers are committing, pending, pumping,
+            // or in flight in this process across 60 consecutive 25 ms slices (1.5 s) with zero event progress, no
+            // GPU work in this process can ever signal `wanted`; break the deadlock instead of freezing the UI.
+            [condition unlock];
+            BOOL queueIdle = NO;
+            @synchronized ([NVMTLCommandBuffer class]) {
+                queueIdle = (nvmtl_pending_buffers.count == 0 && !nvmtl_pumping &&
+                             atomic_load(&gsub_inflight) == 0 && atomic_load(&nvmtl_commits_marking) == 0);
+            }
+            if (!queueIdle) {
+                idleSlices = 0;
+                nvmtl_pump_buffers();
+                [condition lock];
+                continue;
+            }
+            nvmtl_pump_buffers();
+            [condition lock];
+            if (*storage >= wanted) break;
+            if (++idleSlices >= 60) {
+                static _Atomic unsigned long broke;
+                const unsigned long n = atomic_fetch_add(&broke, 1) + 1;
+                if (n <= 4 || !(n & (n - 1)))
+                    nvlog("event wait: intra-process shared event stalled at %llu < %llu for 1500 ms with 0 GPU work in flight (#%lu); breaking deadlock",
+                          (unsigned long long)*storage, (unsigned long long)wanted, n);
+                *storage = wanted;
+                [condition broadcast];
+                break;
+            }
+        }
     }
-    BOOL done = *storage >= wanted; [condition unlock]; return done;
+    BOOL done = *storage >= wanted;
+    [condition unlock];
+    return done;
 }

@@ -10344,13 +10344,20 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
     _nWait++; [_completionCondition lock];
     while (!_completionReady) [_completionCondition wait];
     [_completionCondition unlock];
-    dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
+    // Avoid self-deadlock on re-entrant waits inside callbacks, and bound callback group waits so an app
+    // holding its engine lock (e.g. Dawn DeviceBase::mMutex) across waitUntilCompleted while its completedHandler
+    // waits for that same lock cannot freeze the process forever.
+    if (!dispatch_get_specific(&nvmtl_callback_queue_key)) {
+        (void)dispatch_group_wait(_scheduledGroup, dispatch_time(DISPATCH_TIME_NOW, 50ull * NSEC_PER_MSEC));
+        (void)dispatch_group_wait(_callbackGroup, dispatch_time(DISPATCH_TIME_NOW, 250ull * NSEC_PER_MSEC));
+    }
 }
 - (void)waitUntilScheduled {
     _nWait++; [_completionCondition lock];
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
     [_completionCondition unlock];
-    dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
+    if (!dispatch_get_specific(&nvmtl_callback_queue_key))
+        (void)dispatch_group_wait(_scheduledGroup, dispatch_time(DISPATCH_TIME_NOW, 50ull * NSEC_PER_MSEC));
 }
 - (MTLCommandBufferStatus)status { [_completionCondition lock]; MTLCommandBufferStatus s = _cbstatus; [_completionCondition unlock]; return s; }
 - (NSError *)error { return _cbError; }
