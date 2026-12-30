@@ -43,6 +43,10 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key, nvmtl_surface_epoch
 #include "nvmtl_native_compute_p3.h" /* P3 / Item 197: Private buffer, 2D-Array UAV & live P3 routing */
 #include "nvmtl_pm4_phxn_c.h"        /* Stage 2D: the pure-C PhxNativeABI transport */
 #include "nvmtl_native_driver.h"     /* Stage 2D: the opt-in NVMTLDriver native compute commit surface */
+#include "nvmtl_native_objc_bridge.h" /* WP-A: strict standalone device/context/capability boundary */
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+#include "nvmtl_native_objc_bridge.c"
+#endif
 #include "nvmtl_air_nir_loader.h"    /* Wave 17 integration: opt-in GFX_TEX_EXT gate for linear 2D-array backing */
 #include "nvmtl_log_failure.h"
 #include "nvmtl_file_safety.h"   /* O_NOFOLLOW + fstat(S_ISREG, nlink==1, owner) for every log/config file */
@@ -162,6 +166,8 @@ static void nvmtl_alloc_failed(const char *what) {
 @protocol MTLDeviceSPI <NSObject> @end
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
     BOOL _nvmtlLegacyDeviceReady;
+    nvmtl_strict_device_ctx_t *_strictNativeCtx;
+    nvmtl_strict_device_caps_t _strictNativeCaps;
 }
 @end
 #import "NVMTLObjects.h"
@@ -695,6 +701,10 @@ static void nvmtl_install_hw_resource_pools(id dev)
     nvlog("  hw resource pools: installed 3 (slot 2 + count)");
 }
 - (void)dealloc {
+    if (_strictNativeCtx) {
+        nvmtl_strict_device_ctx_destroy(_strictNativeCtx);
+        _strictNativeCtx = NULL;
+    }
     /* Item 497: only tear down the present pool / native-bus device reference
      * when legacy device bring-up actually completed. A refused or failed init
      * must not decrement another live device's bus reference or run teardown. */
@@ -717,6 +727,28 @@ static void nvmtl_install_hw_resource_pools(id dev)
 }
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
     nvlog("-[NVMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
+    self = [super initWithAcceleratorPort:port];
+    if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    if (!port || nvmtl_strict_device_ctx_create(port, NULL, &_strictNativeCtx) != 0) {
+        nvlog("  strict native device bootstrap failed for accelerator port %u", port);
+        if (_strictNativeCtx) {
+            nvmtl_strict_device_ctx_destroy(_strictNativeCtx);
+            _strictNativeCtx = NULL;
+        }
+        return nil;
+    }
+    if (nvmtl_strict_device_ctx_get_caps(_strictNativeCtx, &_strictNativeCaps) != 0 ||
+        !_strictNativeCaps.wave32_interlock_active || setenv("NVMTL_COMPUTE_WAVE_SIZE", "32", 1) != 0) {
+        nvmtl_strict_device_ctx_destroy(_strictNativeCtx);
+        _strictNativeCtx = NULL;
+        return nil;
+    }
+    gNVMTLMainDevice = self;
+    nvlog("strict native device ready: CU %u VRAM %llu MiB Wave32=%u", _strictNativeCaps.cu_count,
+          (unsigned long long)(_strictNativeCaps.vram_bytes >> 20), _strictNativeCaps.wave32_interlock_active);
+    return self;
+#else
     /* Item 497: strict AIR mode (compile-time strict standalone target or the
      * runtime exact-"1" NVMTL_AIR_STRICT gate) has no native Metal device
      * bring-up wired in this tree. Refuse before the Metal superclass device
@@ -731,8 +763,6 @@ static void nvmtl_install_hw_resource_pools(id dev)
      * process BEFORE any native gate caches its decision. Default-OFF: an
      * unprofiled, non-allowlisted process gets the exact unchanged path. */
     (void)nvmtl_app_profile_this_process();
-    self = [super initWithAcceleratorPort:port];
-    if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
     {   /* one GPU per process: the plugin runs a single Vulkan device, so a second Metal device on another vendor's
            accelerator (a PC with an NVIDIA card and an AMD or Intel GPU) is refused rather than given the wrong GPU */
         uint16_t mine = nvmtl_vk_set_accelerator(port), live = nvmtl_vk_vendor();
@@ -784,6 +814,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
               (unsigned long long)busdiag.transport_failures);
     }
     return self;
+#endif
 }
 
 - (void)nvmtlProbeGPUPass {
@@ -808,19 +839,28 @@ static void nvmtl_install_hw_resource_pools(id dev)
     }
 }
 - (NSString *)vendorName {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return @"AMD";
+#else
     static NSMutableSet *seen; static dispatch_once_t once; dispatch_once(&once, ^{ seen = [NSMutableSet new]; });
     Dl_info i = {0}; const char *who = dladdr(__builtin_return_address(0), &i) && i.dli_fname ? i.dli_fname : "?";
     NSString *v = nvmtl_vk_vendor() == 0x1002 ? @"AMD" : nvmtl_vk_vendor() == 0x8086 ? @"Intel" : @"NVIDIA";
     @synchronized(seen) { NSString *k = @(who); if (![seen containsObject:k]) { [seen addObject:k]; nvlog("vendorName -> %s (asked by %s)", v.UTF8String, who); } }
     return v;
+#endif
 }
 - (NSString *)name {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return [NSString stringWithFormat:@"AMD Radeon (NullArc native GFX%u%u%u)",
+            _strictNativeCaps.cu_count ? 11u : 11u, 0u, 3u];
+#else
     static int vk = 0; if (!vk) { vk = 1; nvmtl_vk_init(); }
     const char *vkname = nvmtl_vk_device_name();
     NSString *full = [NSString stringWithUTF8String:(vkname ? vkname : "NVIDIA GPU")];
     NSRange cut = [full rangeOfString:@" (NVK "];
     NSString *marketing = (cut.location != NSNotFound) ? [full substringToIndex:cut.location] : full;
     return [NSString stringWithFormat:@"%@ (NVMTL over %@)", marketing, full];
+#endif
 }
 - (id<MTLCommandQueue>)newCommandQueue { return [self newCommandQueueWithMaxCommandBufferCount:64]; }
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n {
@@ -3514,8 +3554,14 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
     return ps; }
 
-- (BOOL)supportsRaytracing { return nvmtl_vk_supports_raytracing() != 0; }
-- (BOOL)supportsRaytracingFromRender { return nvmtl_vk_supports_raytracing() != 0; }
+- (BOOL)supportsRaytracing {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return NO;
+#else
+    return nvmtl_vk_supports_raytracing() != 0;
+#endif
+}
+- (BOOL)supportsRaytracingFromRender { return [self supportsRaytracing]; }
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)desc {
     MTLAccelerationStructureSizes s = { 0, 0, 0 };
     static nvmtl_geom geoms[NVMTL_MAX_GEOMS]; int instance = 0; uint32_t icount = 0;
@@ -3702,14 +3748,36 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     nvlog("newArgumentEncoderWithArguments: %lu descriptor(s) -> %lu field(s), %lu bytes", (unsigned long)args.count, (unsigned long)fields.count, (unsigned long)off);
     return e;
 }
-- (NSUInteger)currentAllocatedSize { return (NSUInteger)nvmtl_vk_allocated_bytes(); }
+- (NSUInteger)currentAllocatedSize {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return (NSUInteger)(_strictNativeCaps.vram_bytes - _strictNativeCaps.vram_visible_bytes);
+#else
+    return (NSUInteger)nvmtl_vk_allocated_bytes();
+#endif
+}
 - (uint64_t)recommendedMaxWorkingSetSize {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return _strictNativeCaps.wired_budget_bytes;
+#else
     uint64_t ws = nvmtl_vk_working_set();
     nvlog("recommendedMaxWorkingSetSize -> %llu MB", (unsigned long long)(ws >> 20));
     return ws;
+#endif
 }
-- (BOOL)hasUnifiedMemory { return NO; }
-- (uint64_t)dedicatedMemorySize { return nvmtl_vk_vram_bytes(); }
+- (BOOL)hasUnifiedMemory {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return YES;
+#else
+    return NO;
+#endif
+}
+- (uint64_t)dedicatedMemorySize {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return _strictNativeCaps.vram_visible_bytes;
+#else
+    return nvmtl_vk_vram_bytes();
+#endif
+}
 
 - (BOOL)nvmtlSampleCountOK:(NSUInteger)n {
     nvmtl_capability_snapshot caps;
@@ -3723,6 +3791,9 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 - (BOOL)supportsSampleCount:(NSUInteger)n { return [self nvmtlSampleCountOK:n]; }
 
 - (NSUInteger)maxBufferLength {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return (NSUInteger)_strictNativeCaps.max_buffer_length;
+#else
     uint64_t range = 0; nvmtl_vk_pubcaps(NULL, NULL, &range, NULL);
     if (!range) { static int said; if (!said++) nvlog("maxBufferLength: NVK limits unavailable - answering 0 (UNKNOWN)"); return 0; }
     uint64_t three_q = nvmtl_vk_working_set() / 4 * 3;
@@ -3731,9 +3802,14 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     if (!said++) nvlog("maxBufferLength -> %llu MB (NVK maxStorageBufferRange %llu MB, 3/4 of working set %llu MB)",
                        (unsigned long long)(v >> 20), (unsigned long long)(range >> 20), (unsigned long long)(three_q >> 20));
     return (NSUInteger)v;
+#endif
 }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)fmt {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    (void)fmt;
+    return 256u;
+#else
     (void)fmt;
     uint64_t a = 0; nvmtl_vk_pubcaps(NULL, NULL, NULL, &a);
     uint64_t v = a > 256 ? a : 256;
@@ -3741,6 +3817,7 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     if (!said++) nvlog("minimumLinearTextureAlignmentForPixelFormat: -> %llu (NVK asked %llu, Apple's D300 ruler 256)",
                        (unsigned long long)v, (unsigned long long)a);
     return (NSUInteger)v;
+#endif
 }
 
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)fmt {
@@ -3751,11 +3828,21 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
-- (BOOL)areProgrammableSamplePositionsSupported { return nvmtl_vk_sample_positions_backend() != 0; }
+- (BOOL)areProgrammableSamplePositionsSupported {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return NO;
+#else
+    return nvmtl_vk_sample_positions_backend() != 0;
+#endif
+}
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    (void)positions; (void)count;
+#else
     nvmtl_sample_pattern p;
     if (!positions || count > UINT32_MAX || nvmtl_vk_sample_positions_default((uint32_t)count, &p)) return;
     for (NSUInteger i = 0; i < count; ++i) positions[i] = (MTLSamplePosition){ p.position[i].x, p.position[i].y };
+#endif
 }
 
 - (BOOL)shouldMaximizeConcurrentCompilation { return [objc_getAssociatedObject(self, _cmd) boolValue]; }
@@ -3774,6 +3861,9 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 }
 
 - (MTLArchitecture *)architecture {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return nil;
+#else
     id cached = objc_getAssociatedObject(self, _cmd);
     if (cached) return cached;
     Class ac = objc_getClass("MTLArchitecture");
@@ -3797,15 +3887,40 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     objc_setAssociatedObject(self, _cmd, a, OBJC_ASSOCIATION_RETAIN);
     nvlog("architecture -> %s", [s UTF8String]);
     return a;
+#endif
 }
 
-- (NSUInteger)maxTextureLayers { uint32_t l = 0; nvmtl_vk_limits(&l, NULL, NULL, NULL, NULL); return l; }
-- (NSUInteger)maxComputeThreadgroupMemory { uint32_t b = 0; nvmtl_vk_limits(NULL, &b, NULL, NULL, NULL); return b; }
+- (NSUInteger)maxTextureLayers {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return _strictNativeCaps.max_texture_layers;
+#else
+    uint32_t l = 0; nvmtl_vk_limits(&l, NULL, NULL, NULL, NULL); return l;
+#endif
+}
+- (NSUInteger)maxComputeThreadgroupMemory {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return _strictNativeCaps.max_threadgroup_memory;
+#else
+    uint32_t b = 0; nvmtl_vk_limits(NULL, &b, NULL, NULL, NULL); return b;
+#endif
+}
 - (NSUInteger)maxThreadgroupMemoryLength { return [self maxComputeThreadgroupMemory]; }
-- (MTLSize)maxThreadsPerThreadgroup { uint32_t wg[3] = { 0, 0, 0 }; nvmtl_vk_limits(NULL, NULL, wg, NULL, NULL); return MTLSizeMake(wg[0], wg[1], wg[2]); }
-- (NSUInteger)gpuCoreCount { uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL, NULL, &sm);
+- (MTLSize)maxThreadsPerThreadgroup {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return MTLSizeMake(_strictNativeCaps.max_threads_per_threadgroup[0], _strictNativeCaps.max_threads_per_threadgroup[1], _strictNativeCaps.max_threads_per_threadgroup[2]);
+#else
+    uint32_t wg[3] = { 0, 0, 0 }; nvmtl_vk_limits(NULL, NULL, wg, NULL, NULL); return MTLSizeMake(wg[0], wg[1], wg[2]);
+#endif
+}
+- (NSUInteger)gpuCoreCount {
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    return _strictNativeCaps.cu_count;
+#else
+    uint32_t sm = 0; nvmtl_vk_limits(NULL, NULL, NULL, NULL, &sm);
     if (!sm) { static int said; if (!said++) nvlog("gpuCoreCount: NVK reported no SM count; answering 1 so MPS divides by something real"); return 1; }
-    return sm; }
+    return sm;
+#endif
+}
 
 @end
 
