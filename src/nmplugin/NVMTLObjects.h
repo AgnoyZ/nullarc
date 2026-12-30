@@ -193,7 +193,7 @@ extern id gNVMTLMainDevice;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
   nvmtl_air_render_pipeline_t *_strictPipeline; BOOL _strictOnly; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
-  @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
+  @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue, _scheduledOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
   BOOL _strict;
   nvmtl_submit_queue *_strictSubmitQueue;
 } @end

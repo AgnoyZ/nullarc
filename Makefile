@@ -2157,6 +2157,10 @@ test-upstream34-plugin-prs:
 test-nmplugin-surface-commit-wait:
 	python3 tests/test_nmplugin_surface_commit_wait.py
 
+.PHONY: test-nmplugin-callback-event-deadlock
+test-nmplugin-callback-event-deadlock:
+	python3 -B tests/test_nmplugin_callback_event_deadlock.py
+
 .PHONY: test-nmplugin-release-logging
 test-nmplugin-release-logging:
 	python3 -B tests/test_nmplugin_release_logging.py
