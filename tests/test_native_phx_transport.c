@@ -407,6 +407,14 @@ static int fake_open_service(void *ctx, uint32_t uc_type, uint64_t *out_conn)
     return 0;
 }
 
+static int fake_open_service_port(void *ctx, uint64_t service_port, uint32_t uc_type,
+                                  uint64_t *out_conn)
+{
+    fake_kext *k = (fake_kext *)ctx;
+    if (service_port != 56723ull) return NVMTL_PHX_IO_BAD_ARGUMENT;
+    return fake_open_service(k, uc_type, out_conn);
+}
+
 static void fake_close_service(void *ctx, uint64_t conn)
 {
     fake_kext *k = (fake_kext *)ctx;
@@ -940,6 +948,7 @@ static nvmtl_phx_iokit_ops fake_iokit_ops(fake_kext *k)
     nvmtl_phx_iokit_ops io;
     memset(&io, 0, sizeof(io));
     io.open_service = fake_open_service;
+    io.open_service_port = fake_open_service_port;
     io.close_service = fake_close_service;
     io.call_method = fake_call_method;
     io.map_memory = fake_map_memory;
@@ -956,6 +965,43 @@ static nvmtl_native_status create_with_fake(fake_kext *k, nvmtl_phx_transport **
     nvmtl_phx_transport_config_init(&cfg, fake_iokit_ops(k));
     if (out_tr) *out_tr = NULL;
     return nvmtl_phx_transport_create(&cfg, out_tr);
+}
+
+static void test_preferred_accelerator_port_open(void)
+{
+    fake_kext k;
+    nvmtl_phx_iokit_ops io;
+    fake_init(&k);
+    io = fake_iokit_ops(&k);
+    nvmtl_phx_transport_config cfg;
+    nvmtl_phx_transport_config_init(&cfg, io);
+    cfg.preferred_service_port = 56723ull;
+    nvmtl_phx_transport *tr = NULL;
+    CHECK(nvmtl_phx_transport_create(&cfg, &tr) == NVMTL_NATIVE_OK);
+    CHECK(tr != NULL);
+    CHECK(k.open_attempts == 1u);
+    nvmtl_phx_transport_destroy(tr);
+    CHECK(k.close_count == 1u);
+    fake_cleanup(&k);
+}
+
+static void test_proxy_fallback_and_diagnostics(void)
+{
+    fake_kext k;
+    fake_init(&k);
+    nvmtl_phx_iokit_ops io = fake_iokit_ops(&k);
+    nvmtl_phx_transport_config cfg;
+    nvmtl_strict_bootstrap_diag_t diag;
+    nvmtl_phx_transport_config_init(&cfg, io);
+    cfg.preferred_service_port = 56723ull;
+    cfg.bootstrap_diag = &diag;
+    io.open_service_port = NULL;
+    cfg.iokit = io;
+    nvmtl_phx_transport *tr = NULL;
+    CHECK(nvmtl_phx_transport_create(&cfg, &tr) == NVMTL_NATIVE_OK);
+    CHECK(diag.open_path == 2u);
+    nvmtl_phx_transport_destroy(tr);
+    fake_cleanup(&k);
 }
 
 /* =================================================================================================================
@@ -2729,6 +2775,8 @@ static void test_core_runtime_quarantine(void)
 
 int main(void)
 {
+    test_preferred_accelerator_port_open();
+    test_proxy_fallback_and_diagnostics();
     test_golden_abi();
     test_hello_decode();
     test_va_validator();

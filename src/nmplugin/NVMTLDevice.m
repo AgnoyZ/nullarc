@@ -735,7 +735,13 @@ static void nvmtl_install_hw_resource_pools(id dev)
     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
 #if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
     if (!port || nvmtl_strict_device_ctx_create(port, NULL, &_strictNativeCtx) != 0) {
-        nvlog("  strict native device bootstrap failed for accelerator port %u", port);
+        const nvmtl_strict_bootstrap_diag_t *diag = nvmtl_strict_device_last_bootstrap_diag();
+        nvlog("strict native bootstrap failed port=%u stage=%u status=%d kr=%d open=%u abi=%u.%u build=%u maxIB=%u vmid=%u",
+              port, diag ? diag->stage : 0u, diag ? diag->status : -1,
+              diag ? diag->kern_return : 0, diag ? diag->open_path : 0u,
+              diag ? diag->observed_abi_version : 0u, diag ? diag->observed_abi_minor : 0u,
+              diag ? diag->observed_kext_build : 0u, diag ? diag->observed_max_ibs : 0u,
+              diag ? diag->observed_vmid : 0u);
         if (_strictNativeCtx) {
             nvmtl_strict_device_ctx_destroy(_strictNativeCtx);
             _strictNativeCtx = NULL;

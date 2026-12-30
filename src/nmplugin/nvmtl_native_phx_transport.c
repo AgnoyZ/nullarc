@@ -1139,14 +1139,20 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
 {
     if (out_tr) *out_tr = NULL;
     if (!cfg || !out_tr) return NVMTL_NATIVE_ERR_INVALID;
-    if (!phx_iokit_ops_complete(&cfg->iokit)) return NVMTL_NATIVE_ERR_INVALID;
-    if (nvmtl_phx_iokit_ops_is_system(&cfg->iokit)) {
-        if (!cfg->allow_system_iokit || !nvmtl_phx_iokit_system_is_enabled())
-            return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    if (!phx_iokit_ops_complete(&cfg->iokit)) {
+        if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 0u; cfg->bootstrap_diag->status = NVMTL_NATIVE_ERR_INVALID; }
+        return NVMTL_NATIVE_ERR_INVALID;
     }
+    if (nvmtl_phx_iokit_ops_is_system(&cfg->iokit)) {
+        if (!cfg->allow_system_iokit || !nvmtl_phx_iokit_system_is_enabled()) {
+            if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 0u; cfg->bootstrap_diag->status = NVMTL_NATIVE_ERR_UNSUPPORTED; }
+            return NVMTL_NATIVE_ERR_UNSUPPORTED;
+        }
+    }
+    if (cfg->bootstrap_diag) memset(cfg->bootstrap_diag, 0, sizeof(*cfg->bootstrap_diag));
     const uint32_t cu_count = cfg->cu_count ? cfg->cu_count : NVMTL_NATIVE_GFX1103_CU_COUNT;
-    if (cu_count == 0u || cu_count > 256u) return NVMTL_NATIVE_ERR_INVALID;
-    if (cfg->supports_wave64 > 1u) return NVMTL_NATIVE_ERR_INVALID;
+    if (cu_count == 0u || cu_count > 256u) { if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 0u; cfg->bootstrap_diag->status = NVMTL_NATIVE_ERR_INVALID; } return NVMTL_NATIVE_ERR_INVALID; }
+    if (cfg->supports_wave64 > 1u) { if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 0u; cfg->bootstrap_diag->status = NVMTL_NATIVE_ERR_INVALID; } return NVMTL_NATIVE_ERR_INVALID; }
     const uint32_t wave64 = cfg->supports_wave64 ? cfg->supports_wave64 : 1u;
 
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)calloc(1u, sizeof(*tr));
@@ -1156,6 +1162,10 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
         return NVMTL_NATIVE_ERR_NOMEM;
     }
     tr->iokit = cfg->iokit;
+    if (cfg->bootstrap_diag) {
+        memset(cfg->bootstrap_diag, 0, sizeof(*cfg->bootstrap_diag));
+        cfg->bootstrap_diag->stage = 1u;
+    }
     tr->owns_conn = owns_conn ? 1 : 0;
     tr->borrowed_conn = tr->owns_conn ? 0 : 1;
     tr->submit_capable = submit_capable ? 1 : 0;
@@ -1167,8 +1177,26 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
         return NVMTL_NATIVE_ERR_NOMEM;
     }
 
-    int rc = tr->iokit.open_service(tr->iokit.ctx, PHXN_UC_TYPE, &tr->conn);
+    if (cfg->bootstrap_diag) cfg->bootstrap_diag->stage = 1u;
+    int rc = NVMTL_PHX_IO_NO_DEVICE;
+    if (cfg->preferred_service_port != 0ull && tr->iokit.open_service_port) {
+        if (cfg->bootstrap_diag) cfg->bootstrap_diag->open_path = 1u;
+        rc = tr->iokit.open_service_port(tr->iokit.ctx, cfg->preferred_service_port,
+                                         PHXN_UC_TYPE, &tr->conn);
+        if (rc != 0 && (rc == NVMTL_PHX_IO_UNSUPPORTED || rc == NVMTL_PHX_IO_NOT_FOUND ||
+                        rc == NVMTL_PHX_IO_NO_DEVICE)) {
+            if (cfg->bootstrap_diag) cfg->bootstrap_diag->open_path = 2u;
+            rc = tr->iokit.open_service(tr->iokit.ctx, PHXN_UC_TYPE, &tr->conn);
+        }
+    } else {
+        if (cfg->bootstrap_diag) cfg->bootstrap_diag->open_path = 2u;
+        rc = tr->iokit.open_service(tr->iokit.ctx, PHXN_UC_TYPE, &tr->conn);
+    }
     if (rc != 0 || tr->conn == 0ull) {
+        if (cfg->bootstrap_diag) {
+            cfg->bootstrap_diag->status = rc;
+            cfg->bootstrap_diag->kern_return = rc;
+        }
         free(tr->bos);
         pthread_mutex_destroy(&tr->lock);
         free(tr);
@@ -1185,16 +1213,28 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
     uint32_t hello_n = 4u;
     rc = phx_do_call(tr, PHXN_SEL_HELLO, hello_in, 2u, NULL, 0u, hello_out, &hello_n, NULL, NULL);
     if (rc != 0) {
+        if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 2u; cfg->bootstrap_diag->status = rc; cfg->bootstrap_diag->kern_return = rc; }
         fail_st = phx_handle_io_error(tr, rc);
         goto fail;
     }
     if (hello_n != 4u) {
+        if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 3u; cfg->bootstrap_diag->status = NVMTL_NATIVE_ERR_TRANSPORT; cfg->bootstrap_diag->mismatch_mask = 1u; }
         tr->stats.abi_mismatch_rejects++;
         fail_st = NVMTL_NATIVE_ERR_TRANSPORT;
         goto fail;
     }
     nvmtl_native_status vrc = nvmtl_phx_parse_hello(hello_out, &tr->hs);
     if (vrc != NVMTL_NATIVE_OK) {
+        if (cfg->bootstrap_diag) {
+            cfg->bootstrap_diag->stage = 4u;
+            cfg->bootstrap_diag->status = vrc;
+            cfg->bootstrap_diag->observed_abi_version = (uint32_t)(hello_out[0] & 0xffu);
+            cfg->bootstrap_diag->observed_abi_minor = (uint32_t)((hello_out[0] >> 16) & 0xffffu);
+            cfg->bootstrap_diag->observed_kext_build = (uint32_t)hello_out[1];
+            cfg->bootstrap_diag->observed_max_ibs = (uint32_t)hello_out[2];
+            cfg->bootstrap_diag->observed_vmid = (uint32_t)hello_out[3];
+            cfg->bootstrap_diag->mismatch_mask = 2u;
+        }
         tr->stats.abi_mismatch_rejects++;
         fail_st = vrc;
         goto fail;
@@ -1207,10 +1247,12 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
     size_t info_sz = sizeof(raw_info);
     rc = phx_do_call(tr, PHXN_SEL_QUERYINFO, NULL, 0u, NULL, 0u, NULL, NULL, &raw_info, &info_sz);
     if (rc != 0) {
+        if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 5u; cfg->bootstrap_diag->status = rc; cfg->bootstrap_diag->kern_return = rc; }
         fail_st = phx_handle_io_error(tr, rc);
         goto fail;
     }
     if (info_sz != sizeof(raw_info)) {
+        if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 6u; cfg->bootstrap_diag->status = NVMTL_NATIVE_ERR_TRANSPORT; cfg->bootstrap_diag->mismatch_mask = 4u; }
         tr->stats.abi_mismatch_rejects++;
         fail_st = NVMTL_NATIVE_ERR_TRANSPORT;
         goto fail;
@@ -1219,6 +1261,23 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
         raw_info.vmid != PHXN_VMID || raw_info.max_ibs != PHXN_MAX_IBS ||
         raw_info.reserved[2] != PHXN_ABI_MINOR ||
         (raw_info.flags & ~(uint32_t)NVMTL_PHX_INFO_KNOWN_FLAGS) != 0u) {
+        if (cfg->bootstrap_diag) {
+            cfg->bootstrap_diag->stage = 7u;
+            cfg->bootstrap_diag->status = NVMTL_NATIVE_ERR_UNSUPPORTED;
+            cfg->bootstrap_diag->observed_abi_version = raw_info.abi_version;
+            cfg->bootstrap_diag->observed_abi_minor = raw_info.reserved[2];
+            cfg->bootstrap_diag->observed_kext_build = raw_info.kext_build;
+            cfg->bootstrap_diag->observed_max_ibs = raw_info.max_ibs;
+            cfg->bootstrap_diag->observed_vmid = raw_info.vmid;
+            cfg->bootstrap_diag->observed_flags = raw_info.flags;
+            cfg->bootstrap_diag->mismatch_mask =
+                (raw_info.abi_version != PHXN_ABI_VERSION ? 0x10u : 0u) |
+                (raw_info.kext_build != NVMTL_PHXN_KEXT_BUILD ? 0x20u : 0u) |
+                (raw_info.reserved[2] != PHXN_ABI_MINOR ? 0x40u : 0u) |
+                (raw_info.max_ibs != PHXN_MAX_IBS ? 0x80u : 0u) |
+                (raw_info.vmid != PHXN_VMID ? 0x100u : 0u) |
+                ((raw_info.flags & ~(uint32_t)NVMTL_PHX_INFO_KNOWN_FLAGS) != 0u ? 0x200u : 0u);
+        }
         tr->stats.abi_mismatch_rejects++;
         fail_st = NVMTL_NATIVE_ERR_UNSUPPORTED;
         goto fail;
@@ -1229,6 +1288,7 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
     nvmtl_phxbringup_transport_desc desc;
     vrc = nvmtl_phxbringup_desc_from_info(&desc, &minfo, cu_count, 1u, wave64);
     if (vrc != NVMTL_NATIVE_OK) {
+        if (cfg->bootstrap_diag) { cfg->bootstrap_diag->stage = 8u; cfg->bootstrap_diag->status = vrc; cfg->bootstrap_diag->mismatch_mask |= 0x400u; }
         tr->stats.abi_mismatch_rejects++;
         fail_st = vrc;
         goto fail;
@@ -1241,6 +1301,16 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
     }
     tr->desc = desc;
     tr->info = minfo;
+    if (cfg->bootstrap_diag) {
+        cfg->bootstrap_diag->observed_abi_version = raw_info.abi_version;
+        cfg->bootstrap_diag->observed_abi_minor = raw_info.reserved[2];
+        cfg->bootstrap_diag->observed_kext_build = raw_info.kext_build;
+        cfg->bootstrap_diag->observed_max_ibs = raw_info.max_ibs;
+        cfg->bootstrap_diag->observed_vmid = raw_info.vmid;
+        cfg->bootstrap_diag->observed_flags = raw_info.flags;
+        cfg->bootstrap_diag->status = 0;
+        cfg->bootstrap_diag->kern_return = 0;
+    }
     if (va_low_base_override != 0ull) {
         const uint64_t base = phx_align_up(va_low_base_override, NVMTL_PHX_VA_STRIDE);
         if (base < desc.va_low_first || base > desc.va_low_last) {
@@ -1288,9 +1358,12 @@ static nvmtl_native_status phx_transport_create_impl(const nvmtl_phx_transport_c
     }
 
     *out_tr = tr;
+    if (cfg->bootstrap_diag) cfg->bootstrap_diag->stage = 9u;
     return NVMTL_NATIVE_OK;
 
 fail:
+    if (cfg->bootstrap_diag && cfg->bootstrap_diag->status == 0)
+        cfg->bootstrap_diag->status = fail_st;
     if (tr->submit_capable) {
         for (uint32_t qi = 0u; qi < (uint32_t)NVMTL_NATIVE_QUEUE_COUNT; qi++) {
             if (tr->ctx_id[qi] != 0u) {
@@ -1607,6 +1680,22 @@ static int sys_open_service(void *ctx, uint32_t uc_type, uint64_t *out_conn)
     return NVMTL_PHX_IO_SUCCESS;
 }
 
+static int sys_open_service_port(void *ctx, uint64_t service_port, uint32_t uc_type,
+                                 uint64_t *out_conn)
+{
+    (void)ctx;
+    if (!out_conn || service_port == 0ull) return NVMTL_PHX_IO_BAD_ARGUMENT;
+    *out_conn = 0ull;
+    if (!g_phx_system_enabled) return NVMTL_PHX_IO_NOT_OPEN;
+    io_connect_t conn = IO_OBJECT_NULL;
+    const kern_return_t kr = IOServiceOpen((io_service_t)service_port, mach_task_self(),
+                                           uc_type, &conn);
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL)
+        return kr != KERN_SUCCESS ? (int)kr : NVMTL_PHX_IO_ERROR;
+    *out_conn = (uint64_t)conn;
+    return NVMTL_PHX_IO_SUCCESS;
+}
+
 static void sys_close_service(void *ctx, uint64_t conn)
 {
     (void)ctx;
@@ -1675,6 +1764,7 @@ static void sys_sleep_ns(void *ctx, uint64_t ns)
 }
 
 static const nvmtl_phx_iokit_ops g_phx_system_iokit_ops = {
+    sys_open_service_port,
     sys_open_service,
     sys_close_service,
     sys_call_method,
@@ -1713,6 +1803,7 @@ static void sys_unmap_memory(void *ctx, uint64_t conn, uint32_t memory_type, voi
 static uint64_t sys_monotonic_time_ns(void *ctx) { (void)ctx; return 0ull; }
 
 static const nvmtl_phx_iokit_ops g_phx_system_iokit_ops = {
+    NULL,
     sys_open_service,
     sys_close_service,
     sys_call_method,

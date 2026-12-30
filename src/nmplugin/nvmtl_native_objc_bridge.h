@@ -10,6 +10,8 @@ extern "C" {
 typedef struct nvmtl_strict_device_ctx nvmtl_strict_device_ctx_t;
 typedef struct nvmtl_native_device nvmtl_native_device;
 typedef struct nvmtl_phx_transport nvmtl_phx_transport;
+typedef struct nvmtl_phx_iokit_ops nvmtl_phx_iokit_ops;
+typedef struct nvmtl_strict_bootstrap_diag_t nvmtl_strict_bootstrap_diag_t;
 
 typedef struct {
     uint64_t vram_bytes;
@@ -36,6 +38,13 @@ typedef struct {
     void *context;
 } nvmtl_strict_device_factory_t;
 
+/* Testable production constructor. The supplied vtable is used only for the
+ * transport handshake and native-device construction. The normal factory
+ * passes nvmtl_phx_iokit_ops_system(). */
+int nvmtl_strict_production_create_with_iokit_ops(
+    const nvmtl_phx_iokit_ops *iokit, uint32_t accelerator_port,
+    void **out_backend);
+
 /* Creates an owned PhxBringup transport/device, validates ABI 1.12/build 36,
  * and snapshots caps. accelerator_port must be nonzero. hooks==NULL selects the
  * production system factory. Hook contexts and the returned context are caller-
@@ -50,6 +59,7 @@ const nvmtl_native_device *nvmtl_strict_device_ctx_native_device(
     const nvmtl_strict_device_ctx_t *context);
 nvmtl_phx_transport *nvmtl_strict_device_ctx_transport(
     const nvmtl_strict_device_ctx_t *context);
+const nvmtl_strict_bootstrap_diag_t *nvmtl_strict_device_last_bootstrap_diag(void);
 
 /* WP-C loader path contract. NVMTL_AIR_NIR_DYLIB, when set and nonempty, is
  * returned verbatim. The bundle-relative path supports staged bundles. */
