@@ -91,6 +91,16 @@ def sha256_file(path: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+def verify_signed_input(path: pathlib.Path, expected_sha256: str | None, label: str) -> list[str]:
+    errors: list[str] = []
+    digest = sha256_file(path)
+    if expected_sha256 and digest.lower() != expected_sha256.strip().lower():
+        errors.append(f"{label} SHA-256 mismatch: got {digest}, expected {expected_sha256}")
+    rc, _out, err = run_cmd(["codesign", "--verify", "--strict", "--verbose=2", str(path)])
+    if rc != 0:
+        errors.append(f"{label} codesign --verify --strict failed: {err.strip()}")
+    return errors
+
 
 def run_cmd(argv: list[str], *, timeout: int = 300) -> tuple[int, str, str]:
     p = subprocess.run(
@@ -456,6 +466,8 @@ def assemble_bundle(
     short_version: str,
     bundle_version: str,
     template_path: pathlib.Path = INFO_PLIST_TEMPLATE,
+    expected_driver_sha256: str | None = None,
+    expected_compiler_sha256: str | None = None,
 ) -> dict[str, Any]:
     if not driver_binary.is_file():
         return {
@@ -472,6 +484,14 @@ def assemble_bundle(
             "driver_mode": driver_mode,
             "zero_dependency_eligible": False,
             "errors": [f"REFUSED: missing libnullarc_air_nir.dylib: {air_nir_dylib}"],
+        }
+    input_errors = verify_signed_input(driver_binary, expected_driver_sha256, "driver")
+    input_errors += verify_signed_input(air_nir_dylib, expected_compiler_sha256, "compiler dylib")
+    if input_errors:
+        return {
+            "schema": "nullarc-offline-nvmtl-bundle/1", "ok": False,
+            "driver_mode": driver_mode, "zero_dependency_eligible": False,
+            "errors": ["REFUSED: " + e for e in input_errors],
         }
 
     # Build cleanly inside out_dir/PhxGPU (never touch system paths)
@@ -536,6 +556,8 @@ def main(argv: list[str] | None = None) -> int:
     p_asm.add_argument("--short-version", default="0.14.0", help="CFBundleShortVersionString")
     p_asm.add_argument("--bundle-version", default="36", help="CFBundleVersion")
     p_asm.add_argument("--template", default=str(INFO_PLIST_TEMPLATE), help="Info.plist.in template")
+    p_asm.add_argument("--expected-driver-sha256", metavar="HEX")
+    p_asm.add_argument("--expected-compiler-sha256", metavar="HEX")
     p_asm.add_argument("--json", action="store_true", help="Print JSON report to stdout")
 
     p_ver = sub.add_parser("verify", help="Fail-closed verification of an existing offline stage")
@@ -558,6 +580,8 @@ def main(argv: list[str] | None = None) -> int:
             short_version=args.short_version,
             bundle_version=args.bundle_version,
             template_path=pathlib.Path(args.template).resolve(),
+            expected_driver_sha256=args.expected_driver_sha256,
+            expected_compiler_sha256=args.expected_compiler_sha256,
         )
     else:
         report = verify_staged_bundle(
