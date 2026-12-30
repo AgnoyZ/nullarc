@@ -69,6 +69,8 @@ RescueOptions RescueOptions::parse(const char *args) {
                 result.dytc = DytcMode::Dupf;
             else if (tokenEquals(value, valueLength, "dubt"))
                 result.dytc = DytcMode::Dubt;
+            else if (tokenEquals(value, valueLength, "keep"))
+                result.dytc = DytcMode::Keep;
             else {
                 result.dytc = DytcMode::Keep;
                 result.dytcRequested = false;
@@ -80,10 +82,7 @@ RescueOptions RescueOptions::parse(const char *args) {
 
 Policy::Policy(const RescueOptions &options, const PolicyConfig &config, bool dytcSupported)
     : options_(options), config_(config), dytcSupported_(dytcSupported) {
-    if (dytcSupported_ && !options_.dytcRequested) {
-        options_.dytc = DytcMode::Dupf;
-        options_.dytcRequested = true;
-    }
+    (void)dytcSupported_;
 }
 
 PolicyAction Policy::baseAction() const {
@@ -97,15 +96,21 @@ PolicyAction Policy::baseAction() const {
 }
 
 PolicyAction Policy::boot(uint64_t) {
-    PolicyAction action = baseAction();
     if (booted_)
-        return action;
+        return PolicyAction{};
     booted_ = true;
     if (options_.phxOff || options_.pmOff || options_.selfStartOff)
-        return action;
+        return PolicyAction{};
+    PolicyAction action = baseAction();
     action.applyCppc = config_.cppcEnable;
     action.applyBoost = config_.boost;
-    action.applyDytc = options_.dytcRequested;
+    if (options_.pmfOff)
+        action.dytc = DytcMode::Keep;
+    else if (options_.dytcRequested)
+        action.dytc = options_.dytc;
+    else
+        action.dytc = config_.defaultDytc;
+    action.applyDytc = action.dytc != DytcMode::Keep;
     action.applyPmf = false;
     return action;
 }

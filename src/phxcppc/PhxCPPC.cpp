@@ -687,7 +687,31 @@ void PhxCPPC::late(thread_call_param_t self, thread_call_param_t) {
           "min %llu des %llu epp %llu, boost %s\n",
           kPhxCppcVersion, static_cast<int>(gNcpu), gEnabled, c1 & 0xff, (c1 >> 8) & 0xff, (c1 >> 16) & 0xff, (c1 >> 24) & 0xff,
           r & 0xff, (r >> 8) & 0xff, (r >> 16) & 0xff, (r >> 24) & 0xff, (gSnap[0].hwcr & kHwcrCpbDis) ? "off" : "on");
+    // PMF attachment and read-only probe happen after the MSR lock is released.  The
+    // ACPI state lock is never nested under gLock.
     pmfSetupAndProbe();
+    const int dytcMode = phx::dytcReassertCode(bootAction.dytc);
+    if (dytcMode != 0 && !gPhxOff && !gPmfOff && gPmfLock != nullptr) {
+        int rc = phxpmf::kErrENOTSUP;
+        bool attempted = false;
+        uint32_t status = 0u, mode = 0u, applies = 0u, errors = 0u, rejected = 0u, lastErr = 0u, disarmed = 0u;
+        IOLockLock(gPmfLock);
+        if (gPmf.supported() && !gPmf.disarmed()) {
+            attempted = true;
+            rc = gPmf.reassertDytc(static_cast<uint32_t>(dytcMode));
+            status = gPmf.dytcStatusRaw();
+            mode = gPmf.dytcMode();
+            applies = gPmf.applies();
+            errors = gPmf.errors();
+            rejected = gPmf.rejected();
+            lastErr = gPmf.lastErr();
+            disarmed = gPmf.disarmed() ? 1u : 0u;
+        }
+        IOLockUnlock(gPmfLock);
+        if (attempted)
+            IOLog("PhxCPPC: boot PMF DYTC auto-reassert mode=%d rc=%d status=0x%08x cur_mode=0x%04x applies=%u errors=%u rejected=%u last_err=%u disarmed=%u\n",
+                  dytcMode, rc, status, mode, applies, errors, rejected, lastErr, disarmed);
+    }
 }
 
 bool PhxCPPC::start(IOService *provider) {

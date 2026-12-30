@@ -32,6 +32,7 @@ struct PolicyConfig {
     int minPerformance = -2;
     int maxPerformance = 160;
     bool pmfObservational = true;
+    DytcMode defaultDytc = DytcMode::Dupf;
     uint64_t transitionDebounceMs = 500;
 };
 
@@ -47,6 +48,17 @@ struct PolicyAction {
     int minPerformance = -2;
     int maxPerformance = -2;
 };
+
+// Map the policy enum to the strict PMF reassert whitelist. Keep is a no-op.
+constexpr int dytcReassertCode(DytcMode mode) {
+    switch (mode) {
+    case DytcMode::Keep: return 0;
+    case DytcMode::Duap: return 1;
+    case DytcMode::Dupf: return 2;
+    case DytcMode::Dubt: return 3;
+    }
+    return 0;
+}
 
 class Policy {
 public:
