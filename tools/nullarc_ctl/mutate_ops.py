@@ -203,6 +203,34 @@ KMUTIL_INSPECT_BOOL_OPTS: dict[str, str] = {
     "--no-header": "no_header",
 }
 
+# AuxKC admission is intentionally closed. Apple's RemoteVirtualInterface is
+# the only optional sixth entry accepted on supported hosts.
+OPTIONAL_AUXKC_KEXTS = frozenset({"com.apple.nke.rvi"})
+FORBIDDEN_AUXKC_KEXTS = frozenset({
+    "org.drip.PhxBringup", "com.nullarc.PhxBringup",
+    "org.drip.PhxCPPC", "com.nullarc.PhxCPPC",
+})
+
+def _validate_auxkc_ids(bundle_ids: Sequence[str]) -> list[str]:
+    ids = [str(x).strip() for x in bundle_ids if str(x).strip()]
+    present = set(ids)
+    forbidden = sorted(
+        bid for bid in present
+        if bid in FORBIDDEN_AUXKC_KEXTS or "PhxBringup" in bid or "PhxCPPC" in bid
+    )
+    if forbidden:
+        raise common.OpsError("AuxKC contains forbidden kext ID(s): " + ", ".join(forbidden))
+    allowed = set(common.REQUIRED_AUXKC_KEXTS) | set(OPTIONAL_AUXKC_KEXTS)
+    unknown = sorted(present - allowed)
+    if unknown:
+        raise common.OpsError("AuxKC contains unexpected kext ID(s): " + ", ".join(unknown))
+    missing = sorted(set(common.REQUIRED_AUXKC_KEXTS) - present)
+    if missing:
+        raise common.OpsError("AuxKC is missing required kext ID(s): " + ", ".join(missing))
+    if len(present) not in (len(common.REQUIRED_AUXKC_KEXTS), len(common.REQUIRED_AUXKC_KEXTS) + 1):
+        raise common.OpsError(f"AuxKC must contain exactly 5 or 6 allowed kext IDs (got {len(present)})")
+    return sorted(present)
+
 # Flags the `kmutil create` capability probe requires the installed tool to
 # document.  `--aux-path` is deliberately NOT accepted: it is not valid kmutil
 # syntax (the documented short flag is `-A` / `--auxiliary-path`).
@@ -464,6 +492,7 @@ def plan_auxkc_build(
                 continue
             discovered_system[bid] = _auxkc_system_path(runner, row.get("path") or "")
             preserved_ids.append(bid)
+        _validate_auxkc_ids(discovered_system)
 
     for bid, default_path in common.AUXKC_KEXT_PATHS.items():
         discovered_system.setdefault(bid, default_path)
@@ -548,6 +577,7 @@ def plan_auxkc_build(
             verified_signatures.append(target)
 
     bundle_ids = sorted(resolved_live)
+    _validate_auxkc_ids(bundle_ids)
     bundle_paths_live = [resolved_live[bid] for bid in bundle_ids]
     bundle_system_paths = {
         bid: _auxkc_system_path(runner, sys_path)
@@ -808,6 +838,7 @@ def validate_candidate_auxkc(
 ) -> dict[str, Any]:
     """Verify a staged candidate AuxKC has required/preserved kexts at final paths."""
     present = {row["bundle_id"]: row for row in rows if row.get("bundle_id")}
+    _validate_auxkc_ids(list(present))
     missing_required = [bid for bid in common.REQUIRED_AUXKC_KEXTS if bid not in present]
     if missing_required:
         raise common.OpsError(

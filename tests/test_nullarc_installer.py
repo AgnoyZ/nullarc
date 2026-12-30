@@ -30,6 +30,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from tools.nullarc_ctl import common, mutate_ops
+from tools import assemble_nvmtl_bundle_offline as strict_assembler
 
 ROOT = Path(__file__).resolve().parents[1]
 CTL = ROOT / "tools/installer/nullarc_ctl.py"
@@ -501,6 +503,40 @@ class InstallerTestCase(unittest.TestCase):
             "zero_dependency_eligible": True,
         }))
         return main, air
+
+
+class P4HardeningGateTest(InstallerTestCase):
+    def test_auxkc_exact_five_and_optional_rvi_six_pass(self):
+        required = list(common.REQUIRED_AUXKC_KEXTS)
+        self.assertEqual(mutate_ops._validate_auxkc_ids(required), sorted(required))
+        self.assertEqual(
+            mutate_ops._validate_auxkc_ids(required + ["com.apple.nke.rvi"]),
+            sorted(required + ["com.apple.nke.rvi"]),
+        )
+
+    def test_auxkc_missing_forbidden_and_unknown_fail_closed(self):
+        required = list(common.REQUIRED_AUXKC_KEXTS)
+        for ids, fragment in (
+            ([x for x in required if x != "com.luuumi.PhxAccel"], "missing required"),
+            (required + ["org.drip.PhxBringup"], "forbidden"),
+            (required + ["com.example.RogueKext"], "unexpected"),
+        ):
+            with self.subTest(ids=ids):
+                with self.assertRaisesRegex(Exception, fragment):
+                    mutate_ops._validate_auxkc_ids(ids)
+
+    def test_signed_input_expected_sha_and_tamper_gate(self):
+        image = self.base / "signed-input"
+        self.build_macho(image, "int entry(void) { return 0; }\n", "-bundle")
+        digest = strict_assembler.sha256_file(image)
+        self.assertEqual(strict_assembler.verify_signed_input(image, digest, "driver"), [])
+        with image.open("r+b") as fh:
+            fh.seek(4096)
+            byte = fh.read(1)
+            fh.seek(4096)
+            fh.write(bytes([byte[0] ^ 1]))
+        errors = strict_assembler.verify_signed_input(image, digest, "driver")
+        self.assertTrue(any("codesign --verify --strict failed" in e for e in errors))
 
 
 class AuditTest(InstallerTestCase):
