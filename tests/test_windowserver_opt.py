@@ -582,7 +582,8 @@ int main(void) {
         self.assertNotIn("if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) [keep removeObjectForKey:k];", keep)
         epoch = function(source, "static void nvmtl_surface_cache_epoch_sync(id dev, NSMapTable *cache) {")
         self.assertIn("[keep removeAllObjects]", epoch)
-        self.assertIn("CFGetRetainCount(b->_surf) > 1", keep)
+        self.assertIn("nvmtl_surface_keep_is_external(keep, b)", keep)
+        self.assertIn("nvmtl_surface_keep_internal_refs(keep, b->_surf)", source)
 
     def test_keep_byte_budget_sums_every_root_backing(self):
         # Item 229: each keep entry owns its own Host Bo / image. The byte budget must sum per entry

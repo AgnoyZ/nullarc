@@ -225,11 +225,25 @@ static inline void nvmtl_surface_keep_touch(uint64_t now_ns, uint64_t *stamp_ns,
     if (used_ns) *used_ns = now_ns;
 }
 
+/* Multi-entry IOSurface ownership predicate:
+ * A biplanar / multi-planar video IOSurface (e.g. NV12 / P010 plane 0 + plane 1) or
+ * multi-descriptor surface places `internal_keep_refs` (>= 1) root entries into `keep`,
+ * each holding its own CFRetain(_surf) (_surfOwned == YES). Once all external owners
+ * release the IOSurfaceRef, CFGetRetainCount(_surf) settles at `internal_keep_refs`
+ * rather than 1. Comparing against `internal_keep_refs` breaks the self-pinning cycle
+ * while still protecting any surface that has at least one non-keep reference. */
+static inline int nvmtl_surface_keep_has_external_owner(long cf_retain_count,
+                                                        long internal_keep_refs)
+{
+    const long baseline = internal_keep_refs > 0 ? internal_keep_refs : 1;
+    return cf_retain_count > baseline ? 1 : 0;
+}
+
 /*
  * Decide one existing backing's fate.
- *   externally_retained: the IOSurface has a reference besides the backing's own CFRetain
- *                        (CFGetRetainCount > 1); the application still owns it, so pin it and
- *                        clear any grace stamp.
+ *   externally_retained: the IOSurface has a reference besides the keep table's own CFRetain(s)
+ *                        (CFGetRetainCount > internal_keep_refs); the application still owns it,
+ *                        so pin it and clear any grace stamp.
  *   stamp_ns:            0 = not currently in grace; otherwise the first time the backing was
  *                        observed with no external reference. It is never refreshed while the
  *                        backing stays unreferenced, so the window is bounded from first sight.

@@ -493,15 +493,18 @@ static void nvmtl_grave_put(const nvk_image *old) {
     os_unfair_lock_unlock(&gGraveLock);
 }
 static int gRes2On = -1; static uint64_t gRes2Cold, gRes2Hot, gRes2Margin;
+void nvmtl_res2_reap_now(void) { nvmtl_res2_reap(); }
 static int nvmtl_res2_on(void) {
     if (gRes2On < 0) {
         const char *e = getenv("NVMTL_NO_RES2"), *c = getenv("NVMTL_RES2_COLD"), *h = getenv("NVMTL_RES2_HOT"), *m = getenv("NVMTL_RES2_MARGIN_MB");
+        const int apu = nvmtl_vk_is_integrated_gpu();
         gRes2Cold = c && *c ? strtoull(c, NULL, 10) : 600;
         gRes2Hot = h && *h ? strtoull(h, NULL, 10) : 120;
         gRes2Margin = (m && *m ? strtoull(m, NULL, 10) : 256) << 20;
-        gRes2On = !(e && e[0] == '1');
-        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
-              gRes2On ? "ON" : "OFF", e ? e : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
+        gRes2On = (e && e[0]) ? (e[0] == '0') : !apu;
+        nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s, integrated_uma=%d) - cold %llu ticks, hot %llu ticks, margin %llu MB",
+              gRes2On ? "ON" : "OFF", e ? e : (apu ? "apu-default-1" : "unset"), apu,
+              (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
     }
     return gRes2On;
 }

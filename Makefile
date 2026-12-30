@@ -4360,6 +4360,10 @@ $(TEST_BIN_DIR)/test_nmplugin_surface_keep: tests/test_nmplugin_surface_keep.c \
 test-nmplugin-surface-keep: $(TEST_BIN_DIR)/test_nmplugin_surface_keep
 	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_nmplugin_surface_keep
 
+.PHONY: test-nmplugin-memory-elasticity
+test-nmplugin-memory-elasticity:
+	python3 -B tests/test_nmplugin_memory_elasticity.py
+
 # RC3: WAITSEQ zero-timeout must stay a non-blocking query.
 $(TEST_BIN_DIR)/test_nmplugin_phxn_wait_zero: tests/test_nmplugin_phxn_wait_zero.c \
         src/nmplugin/nvmtl_phxn_wait_policy.h Makefile | $(TEST_BIN_DIR)

@@ -45,6 +45,11 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q,nvk_image *i,const void
 void (*nvmtl_pre_release_hook)(void *);
 void (*nvmtl_pre_submit_hook)(void);
 void (*nvmtl_purge_report_hook)(const char *);
+void (*nvmtl_mem_idle_arm_hook)(void);
+int nvmtl_vk_is_integrated_gpu(void) { return 0; }
+uint64_t nvmtl_vk_bpark_trim(uint64_t max_keep_bytes, int host_only, uint32_t *out_count) { (void)max_keep_bytes; (void)host_only; if (out_count) *out_count = 0; return 0; }
+uint64_t nvmtl_vk_pool_trim_empty(uint32_t keep_empty, size_t max_keep_block_size, uint32_t *out_count) { (void)keep_empty; (void)max_keep_block_size; if (out_count) *out_count = 0; return 0; }
+int nvmtl_vk_has_trimmable_sysmem(uint64_t max_bpark_host_bytes, uint32_t keep_empty_blocks, size_t max_keep_block_size) { (void)max_bpark_host_bytes; (void)keep_empty_blocks; (void)max_keep_block_size; return 0; }
 uint64_t (*nvmtl_reclaim_hook)(uint64_t);
 uint64_t (*nvmtl_res2_evict_hook)(uint64_t);
 void (*nvmtl_res2_pressure_hook)(uint64_t);

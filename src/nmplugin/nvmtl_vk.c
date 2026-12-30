@@ -222,11 +222,19 @@ static long nvmtl_gpu_wait_budget_ms(void)
     cached = (me && strcmp(me, "WindowServer") == 0) ? 5000 : 60000;
     return cached;
 }
-static size_t g_alloc_bytes;
+static _Atomic size_t g_alloc_bytes;
 static uint64_t g_buf_made, g_buf_gone, g_img_made, g_img_gone;
-static uint64_t g_pool_blocks, g_pool_live, g_pool_bytes;
+static _Atomic uint64_t g_pool_blocks;
+static uint64_t g_pool_live, g_pool_bytes;
 static uint64_t g_img_align, g_sys_align;
+static int g_integrated_gpu;
+int nvmtl_vk_is_integrated_gpu(void) { return g_integrated_gpu; }
+static inline int nvmtl_no_res2_env_or_apu(const char *e) {
+    if (e && e[0]) return e[0] != '0';
+    return g_integrated_gpu ? 1 : 0;
+}
 void (*nvmtl_purge_report_hook)(const char *why);
+void (*nvmtl_mem_idle_arm_hook)(void);
 static uint64_t g_budget_delta;
 static int g_budget_stale;
 static void nvmtl_vk_budget_charge(uint64_t bytes)
@@ -258,7 +266,7 @@ static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_
 
 static uint64_t g_buf_vram_refused;
 static uint64_t g_heap_vram_refused;
-static uint64_t g_cmd_begun, g_cmd_submitted, g_cmd_abandoned;
+static _Atomic uint64_t g_cmd_begun, g_cmd_submitted, g_cmd_abandoned;
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned)
 {
     if (begun) *begun = g_cmd_begun; if (submitted) *submitted = g_cmd_submitted; if (abandoned) *abandoned = g_cmd_abandoned;
@@ -1044,6 +1052,7 @@ static int nvmtl_vk_initialize(void)
     snprintf(g_name, sizeof g_name, "%s", pp.deviceName);
     g_lim = pp.limits;
     g_device_id = pp.deviceID;
+    g_integrated_gpu = (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     { VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV };
       VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sm };
       pvkGetPhysicalDeviceProperties2(g_pdev, &p2); g_sm_count = sm.shaderSMCount;
@@ -1580,7 +1589,7 @@ static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
 #define NVMTL_POOL_FIRST (4u << 20)   // a process's first pool block; each next one doubles the pool, up to the block cap
 #define NVMTL_POOL_MAX   (4u << 20)
 #define NVMTL_POOL_KEEP  2
-static size_t g_bar1_bytes; static int g_bar1_off;
+static _Atomic size_t g_bar1_bytes; static int g_bar1_off;
 static int bar1_on(void)
 {
     static int env = -1;
@@ -1678,6 +1687,43 @@ static void bpark_drain_private(void)
     if (nout) { atomic_fetch_add(&g_bpark_drained, nout);
         nvlog("buffer park: VRAM wall refused - drained %u parked Private buffers", nout); }
 }
+/* Trim parked dead MTLBuffers under macOS memory pressure or process idle.
+ * When host_only != 0, only HOST_VISIBLE (kind == 1, wired system-RAM GTT) buffers are
+ * evicted (oldest first) down to max_keep_bytes, leaving free BIOS-UMA Private buffers reusable. */
+uint64_t nvmtl_vk_bpark_trim(uint64_t max_keep_bytes, int host_only, uint32_t *out_count)
+{
+    if (out_count) *out_count = 0;
+    if (g_state != 1) return 0;
+    nvk_buffer out[NVMTL_BUFPARK_N];
+    unsigned nout = 0;
+    uint64_t freed = 0;
+    pthread_mutex_lock(&g_bpark_lock);
+    uint64_t cur = 0;
+    for (unsigned k = 0; k < g_bpark_n; k++) {
+        if (!host_only || bpark_kind(&g_bpark[k]) == 1) cur += g_bpark[k].alloc;
+    }
+    if (cur > max_keep_bytes) {
+        unsigned w = 0;
+        for (unsigned k = 0; k < g_bpark_n; k++) {
+            const int match = !host_only || bpark_kind(&g_bpark[k]) == 1;
+            if (match && cur > max_keep_bytes) {
+                const uint64_t a = g_bpark[k].alloc;
+                cur = a < cur ? cur - a : 0;
+                g_bpark_bytes = a < g_bpark_bytes ? g_bpark_bytes - a : 0;
+                freed += a;
+                out[nout++] = g_bpark[k];
+            } else {
+                g_bpark[w++] = g_bpark[k];
+            }
+        }
+        g_bpark_n = w;
+    }
+    pthread_mutex_unlock(&g_bpark_lock);
+    for (unsigned k = 0; k < nout; k++) bpark_free(&out[k]);
+    if (nout) atomic_fetch_add(&g_bpark_drained, nout);
+    if (out_count) *out_count = nout;
+    return freed;
+}
 static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer *out);
 static pthread_mutex_t nvmtl_submit_mutex;
 static uint64_t g_res3_made, g_res3_madesys, g_res3_off, g_res3_on, g_res3_off_b, g_res3_on_b;
@@ -1688,7 +1734,7 @@ static int nvmtl_vk_sparse_on(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_NO_SPARSE_BUF"), *r = getenv("NVMTL_NO_RES2");
-        on = g_sparse && g_qsparse && !(e && e[0] == '1') && !(r && r[0] == '1');
+        on = g_sparse && g_qsparse && !(e && e[0] == '1') && !nvmtl_no_res2_env_or_apu(r);
         nvlog("residency (res3): Private buffers >= 1 MiB %s (NVK sparse bind %s, queue sparse %s, NVMTL_NO_SPARSE_BUF=%s)",
               on ? "get a STABLE GPU address whose memory pages" : "as before (fixed memory)",
               g_sparse ? "present" : "ABSENT", g_qsparse ? "yes" : "no", e ? e : "unset");
@@ -2217,7 +2263,7 @@ uint64_t nvmtl_vk_working_set(void)
 {
     uint64_t b = 0, u = 0; if (nvmtl_vk_init()) return 2ull << 30;
     { static int res2 = -1; if (res2 < 0) { const char *e = getenv("NVMTL_NO_RES2"), *w = getenv("NVMTL_RES2_WS");
-          res2 = !(w && w[0] == '0') && g_sparse && !(e && e[0] == '1'); }
+          res2 = !(w && w[0] == '0') && g_sparse && !nvmtl_no_res2_env_or_apu(e); }
       if (res2 && nvmtl_vk_vram_bytes()) return nvmtl_vk_vram_bytes(); }
     nvmtl_vk_vram_budget(&b, &u);
     static long long ovr = -2; if (ovr == -2) { const char *e = getenv("NVMTL_VRAM_WS_NONIMAGE_MB"); ovr = (e && *e) ? atoll(e) : -1; }
@@ -7308,6 +7354,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
     if (g_state != 1 || !b || !b->buf) return;
     if (!bpark_on() || b->pool || b->placed || b->imported || b->moff || !b->mem || !b->alloc || b->alloc > NVMTL_BUFPARK_MAX1) {
         nvmtl_vk_buffer_destroy(b); return; }
+    const int parked_host = (bpark_kind(b) == 1);
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b->size;
     nvk_buffer ev[NVMTL_BUFPARK_N + 1]; unsigned nev = 0;
@@ -7322,6 +7369,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
     for (unsigned k = 0; k < nev; k++) bpark_free(&ev[k]);
     if (nev) atomic_fetch_add(&g_bpark_evicted, nev);
     atomic_fetch_add(&g_bpark_parked, 1); bpark_census("park");
+    if (parked_host && nvmtl_mem_idle_arm_hook) nvmtl_mem_idle_arm_hook();
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
 }
 
@@ -9286,10 +9334,12 @@ static int pool_buffer_create(size_t size, nvk_buffer *out) { return pool_buffer
 static void pool_buffer_release(nvk_buffer *b)
 {
     pool_block *blk = (pool_block *)b->pool; if (!blk) return;
+    int became_empty_sys = 0;
     pthread_mutex_lock(&g_pool_lock);
     blk->nlive--; g_pool_live--; g_pool_bytes -= b->alloc;
     pool_block_give(blk, b->poff, b->alloc);
     if (!blk->nlive) {
+        if (!blk->vram) became_empty_sys = 1;
         pool_block **head = blk->vram ? &g_vpool : &g_pool;
         uint32_t empties = 0; for (pool_block *p = *head; p; p = p->next) if (!p->nlive) empties++;
         if (empties > NVMTL_POOL_KEEP) {
@@ -9301,6 +9351,62 @@ static void pool_buffer_release(nvk_buffer *b)
     }
     pthread_mutex_unlock(&g_pool_lock);
     b->pool = NULL;
+    if (became_empty_sys && nvmtl_mem_idle_arm_hook) nvmtl_mem_idle_arm_hook();
+}
+/* Release empty (nlive == 0) wired system-RAM GTT pool blocks under memory pressure or idle. */
+uint64_t nvmtl_vk_pool_trim_empty(uint32_t keep_empty, size_t max_keep_block_size, uint32_t *out_count)
+{
+    if (out_count) *out_count = 0;
+    if (g_state != 1) return 0;
+    uint64_t freed = 0;
+    uint32_t cnt = 0, kept = 0;
+    pthread_mutex_lock(&g_pool_lock);
+    pool_block **pp = &g_pool;
+    while (*pp) {
+        pool_block *blk = *pp;
+        if (!blk->nlive) {
+            if (kept < keep_empty && blk->heap.size <= max_keep_block_size) {
+                kept++;
+                pp = &blk->next;
+                continue;
+            }
+            *pp = blk->next;
+            const size_t hs = blk->heap.size;
+            nvmtl_vk_heap_destroy(&blk->heap);
+            free(blk->fr);
+            free(blk);
+            if (g_pool_blocks) g_pool_blocks--;
+            freed += hs;
+            cnt++;
+        } else {
+            pp = &blk->next;
+        }
+    }
+    pthread_mutex_unlock(&g_pool_lock);
+    if (out_count) *out_count = cnt;
+    return freed;
+}
+int nvmtl_vk_has_trimmable_sysmem(uint64_t max_bpark_host_bytes, uint32_t keep_empty_blocks, size_t max_keep_block_size)
+{
+    if (g_state != 1) return 0;
+    uint64_t host_bpark = 0;
+    pthread_mutex_lock(&g_bpark_lock);
+    for (unsigned k = 0; k < g_bpark_n; k++) {
+        if (bpark_kind(&g_bpark[k]) == 1) host_bpark += g_bpark[k].alloc;
+    }
+    pthread_mutex_unlock(&g_bpark_lock);
+    if (host_bpark > max_bpark_host_bytes) return 1;
+    int extra_pool = 0;
+    uint32_t kept = 0;
+    pthread_mutex_lock(&g_pool_lock);
+    for (pool_block *p = g_pool; p; p = p->next) {
+        if (!p->nlive) {
+            if (kept < keep_empty_blocks && p->heap.size <= max_keep_block_size) kept++;
+            else { extra_pool = 1; break; }
+        }
+    }
+    pthread_mutex_unlock(&g_pool_lock);
+    return extra_pool;
 }
 
 int nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len)
