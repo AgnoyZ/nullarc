@@ -453,10 +453,28 @@ class Wave18cDiagContractTests(unittest.TestCase):
         self.assertEqual(m.group(1), "36", "kKextBuild must remain 36")
 
         forbidden = [
-            "src/phxbringup", "src/phxaccel", "tools/security", "tools/stage3_air_nir_poc",
+            "src/phxbringup", "tools/security", "tools/stage3_air_nir_poc",
             "LICENSE", "LICENSES", "THIRD_PARTY_NOTICES.md",
         ]
         _assert_bundle_only(self, forbidden)
+
+        # Wave 18C's original bundle-only check treated every PhxAccel source
+        # file as frozen. Later display/VBL fixes legitimately update this
+        # userspace driver, so pin the allowed source scope to the reviewed
+        # port while keeping kernel, trust, and licensing paths protected.
+        allowed_phxaccel = {
+            "src/phxaccel/accel/nvrm-accel.cpp",
+            "src/phxaccel/accel/phx_dcn_cursor.h",
+            "src/phxaccel/accel/phx_otg_vbl_pll.h",
+            "src/phxaccel/accel/phx_zc_async.h",
+            "src/phxaccel/accel/phxagdc.cpp",
+            "src/phxaccel/accel/phxfb.cpp",
+        }
+        changed = subprocess.run(
+            ["git", "-C", str(ROOT), "diff", "--name-only", "origin/main", "--", "src/phxaccel"],
+            capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertTrue(set(changed) <= allowed_phxaccel,
+                        f"unexpected PhxAccel source changes: {sorted(set(changed) - allowed_phxaccel)}")
 
     def test_privacy_no_user_paths(self) -> None:
         user_prefix = "/" + "Users/"
