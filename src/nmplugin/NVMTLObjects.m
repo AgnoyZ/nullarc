@@ -8596,6 +8596,20 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
 }
 
 @implementation NVMTLBlitCommandEncoder
+- (BOOL)nvmtlStrictTexture:(NVMTLTexture *)t out:(nvmtl_native_blit_texture *)out info:(nvmtl_native_resource_info *)ri {
+    if (!t || !t->_strictResource || !out || !ri || nvmtl_native_resource_get(t->_strictResource, ri) != 0) return NO;
+    nvmtl_native_texture_meta m; if (nvmtl_native_resource_get_texture_meta(t->_strictResource, &m) != 0) return NO;
+    memset(out, 0, sizeof *out); out->gpu_va = ri->gpu_va; out->size_bytes = ri->size;
+    out->width = m.width; out->height = m.height; out->depth = 1u; out->array_length = 1u; out->mip_levels = 1u; out->sample_count = 1u;
+    out->sw_mode = NVMTL_NBLIT_SW_MODE_LINEAR; out->bytes_per_row = m.bytes_per_row;
+    switch ((uint32_t)t->_fmt) {
+        case 70u: out->format = NVMTL_NBLIT_FMT_RGBA8_UNORM; break; case 71u: out->format = NVMTL_NBLIT_FMT_RGBA8_UNORM_SRGB; break;
+        case 80u: out->format = NVMTL_NBLIT_FMT_BGRA8_UNORM; break; case 81u: out->format = NVMTL_NBLIT_FMT_BGRA8_UNORM_SRGB; break;
+        case 10u: out->format = NVMTL_NBLIT_FMT_R8_UNORM; break; case 30u: out->format = NVMTL_NBLIT_FMT_RG8_UNORM; break;
+        default: return NO;
+    }
+    return YES;
+}
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
      destinationOffset:(NSUInteger)dof size:(NSUInteger)size {
@@ -8790,6 +8804,14 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     }
     if (d && dl + d->_baseLevel > 0) (d->_parent ?: d)->_mipsWritten = YES;
     if (!s || !d) { nvlog("blit copyFromTexture: nil"); return; }
+    if (_cb->_strictSubmitBuffer && s->_strictResource && d->_strictResource) {
+        nvmtl_native_blit_texture st, dt; nvmtl_native_resource_info si, di;
+        if ([self nvmtlStrictTexture:s out:&st info:&si] && [self nvmtlStrictTexture:d out:&dt info:&di]) {
+            nvmtl_native_status rs = nvmtl_submit_blit_copy_texture(_cb->_strictSubmitBuffer, &st, 0u, (uint32_t)(sl+s->_baseLevel), (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z, si.handle, &dt, 0u, (uint32_t)(dl+d->_baseLevel), (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z, (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1u), di.handle);
+            if (rs != (nvmtl_native_status)0) [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native texture blit rejected"}]];
+        }
+        return;
+    }
     if (sl >= s.mipmapLevelCount || dl >= d.mipmapLevelCount || ss >= nvmtl_texture_slice_count(s) || ds >= nvmtl_texture_slice_count(d)) {
         nvlog("blit copyFromTexture: subresource outside view"); return;
     }

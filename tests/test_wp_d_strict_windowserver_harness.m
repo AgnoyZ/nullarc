@@ -88,8 +88,8 @@ static void source_guards(void)
     NSString *source = [NSString stringWithContentsOfFile:path
         encoding:NSUTF8StringEncoding error:NULL];
     assert(source);
-    assert([source containsString:@"const BOOL hadStrictResource = (_strictResource != NULL)"]);
-    assert([source containsString:@"if (_strictMem) { if (!hadStrictResource) free(_strictMem);"]);
+    assert([source containsString:@"if (_strictResource) { nvmtl_native_resource_release(_strictResource);"]);
+    assert([source containsString:@"if (_strictMemOwned && _strictMem) free(_strictMem);"]);
     assert([source containsString:@"nvmtl_native_sync_wait"]);
     assert([source containsString:@"nvmtl_native_sync_signal"]);
     assert([source containsString:@"nvmtl_submit_present_record"]);
@@ -101,6 +101,7 @@ static void source_guards(void)
     assert(end.location != NSNotFound);
     strict_copy = [strict_copy substringToIndex:end.location];
     assert([strict_copy rangeOfString:@"nvmtl_vk_cmd_copy_buffer"].location == NSNotFound);
+    assert([source rangeOfString:@"nvmtl_submit_blit_copy_texture"].location != NSNotFound);
 }
 
 static void resource_and_heap_lifecycle(nvmtl_strict_device_ctx_t *context)
