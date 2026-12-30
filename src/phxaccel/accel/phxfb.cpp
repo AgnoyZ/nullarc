@@ -30,6 +30,7 @@
 #include "nvrm_gpuva_abi.h"
 #include "../PhxHardwarePolicy.hpp"
 #include "phx_panel_timing.h"
+#include "phx_otg_vbl_pll.h"
 #include "phx_dcn_zerocopy.h"
 #include "phxfb_10bit.h"
 #include "../../amd/phx_dcn314_deepcolor.h"
@@ -366,12 +367,20 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_hwcur_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &
 // 50 us remain (debug.phxfb_vbl_staged, 0 = one plain deadline). The lateness of each tick is summed for the
 // measurements, and nvrm-accel.cpp times its presents against the last tick (gPhxVblLastAbs, gPhxFrameAbs).
 static int gVblStaged = 1;
-static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax;
+static int gVblHwPll = 1;
+static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax, gVblHwLocked, gVblHwHold;
 uint64_t gPhxVblLastAbs, gPhxFrameAbs;
 volatile uint64_t gPhxVblSeq;   // ticks so far, counted before the handlers run: the display pipe completes on the next one
+enum { kPhxHeads = 5 };
+uint64_t gPhxExtraVblLastAbs[kPhxHeads], gPhxExtraFrameAbs[kPhxHeads];
+volatile uint64_t gPhxExtraVblSeq[kPhxHeads];
 SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_staged, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblStaged, 0,
            "1 = the VBL tick is armed early and re-armed until its deadline (little coalescing slop), 0 = one plain deadline");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_hw_pll, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblHwPll, 0,
+           "1 = phase-lock VBL deadlines to live DCN 3.1.4 OTG_STATUS_POSITION (blankEnd + 12 lines), 0 = free-running software period");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblN, "VBL ticks fired");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_hw_locked, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblHwLocked, "VBL deadlines phase-aligned to DCN OTG_STATUS_POSITION");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_hw_hold, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblHwHold, "async zero-copy completions held one extra VBL because HUBP0 kFlipPending was still set");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_sum, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsSum, "microseconds the VBL ticks fired past their deadlines, summed");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_max, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsMax, "the latest VBL tick, microseconds past its deadline (writable: 0 restarts it)");
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
@@ -471,7 +480,11 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias,
                                               &sysctl__debug_phxfb_zc_home_flags,
                                               &sysctl__debug_phxfb_hwcur_moves, &sysctl__debug_phxfb_hwcur_errors,
                                               &sysctl__debug_phxfb_vbl_staged,
-                                              &sysctl__debug_phxfb_vbl_n, &sysctl__debug_phxfb_vbl_late_us_sum,
+                                              &sysctl__debug_phxfb_vbl_hw_pll,
+                                              &sysctl__debug_phxfb_vbl_n,
+                                              &sysctl__debug_phxfb_vbl_hw_locked,
+                                              &sysctl__debug_phxfb_vbl_hw_hold,
+                                              &sysctl__debug_phxfb_vbl_late_us_sum,
                                               &sysctl__debug_phxfb_vbl_late_us_max,
                                               &sysctl__debug_phxfb_bl_gamma };
 static bool gFbSysctl;
@@ -2910,6 +2923,40 @@ private:
         return kIOReturnUnsupported;
     }
 
+    bool otgNextVblDeadline(bool periodic, uint64_t &deadlineOut) const {
+        const uint64_t frameNs = __atomic_load_n(&fFrameNs, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&gVblHwPll, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+            displayAsleep() || !fMmio || !frameNs) {
+            return false;
+        }
+        phx::vblpll::Sample s{};
+        s.otgControl = zcRead(phx::vblpll::kRegOtgControl);
+        if (s.otgControl == UINT32_MAX || !(s.otgControl & 1u)) return false;
+        s.hTotalRaw = zcRead(phx::vblpll::kRegOtgHTotal);
+        s.vTotalRaw = zcRead(phx::vblpll::kRegOtgVTotal);
+        s.vBlankRaw = zcRead(phx::vblpll::kRegOtgVBlankStartEnd);
+        const uint64_t now = mach_absolute_time();
+        s.positionRaw = zcRead(phx::vblpll::kRegOtgStatusPosition);
+        s.frameNs = frameNs;
+
+        uint64_t delayNs = 0;
+        if (!phx::vblpll::computeDelayNs(s, periodic, delayNs)) return false;
+        uint64_t delayAbs = 0;
+        nanoseconds_to_absolutetime(delayNs, &delayAbs);
+        deadlineOut = now + delayAbs;
+        return true;
+    }
+
+public:
+    bool hubpZeroCopyFlipPending() const {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || displayAsleep() || !fMmio)
+            return false;
+        const uint32_t flip = zcRead(phx::dcnzc::kRegHubpFlipCtl);
+        return flip != UINT32_MAX && (flip & phx::dcnzc::kFlipPending) != 0u;
+    }
+private:
+
     static void vblFire(OSObject *p0, IOTimerEventSource *) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
         if (__atomic_load_n(&me->fStopping, __ATOMIC_ACQUIRE)) return;
@@ -2929,11 +2976,17 @@ private:
             const IOFBInterruptProc proc = __atomic_load_n(&q.proc, __ATOMIC_ACQUIRE);
             if (proc) proc(q.target, q.ref);
         }
-        uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+        uint64_t hwNext = 0;
         const uint64_t now = mach_absolute_time();
-        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+        if (me->otgNextVblDeadline(true, hwNext)) {
+            me->fVblNext = hwNext;
+            OSAddAtomic64(1, &gVblHwLocked);
+        } else {
+            uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+            me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+        }
         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
-        me->fVblTimer->wakeAtTime(gVblStaged ? me->fVblNext - lead : me->fVblNext);
+        me->fVblTimer->wakeAtTime((gVblStaged && me->fVblNext > now + lead) ? me->fVblNext - lead : me->fVblNext);
     }
 
     static IOReturn vblRetire(OSObject *owner, void *, void *, void *, void *) {
@@ -3733,15 +3786,21 @@ private:
         scheduleDrrNotify();
     }
     // Resynchronise the VBL timer to the new frame period after a DRR switch, serialised with
-    // vblFire() through the workloop gate.
+    // vblFire() through the workloop gate and phase-locked to DCN OTG_STATUS_POSITION when active.
     static IOReturn vblResyncThunk(OSObject *owner, void *, void *, void *, void *) {
         PhxAMDFB *me = (PhxAMDFB *)owner;
         if (__atomic_load_n(&me->fStopping, __ATOMIC_ACQUIRE) || !me->fVblTimer) return kIOReturnSuccess;
-        uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+        uint64_t d = 0;
+        if (me->otgNextVblDeadline(false, d)) {
+            OSAddAtomic64(1, &gVblHwLocked);
+        } else {
+            uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+            d = mach_absolute_time() + period;
+        }
+        me->fVblNext = d;
         const uint64_t now = mach_absolute_time();
-        me->fVblNext = now + period;
         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
-        me->fVblTimer->wakeAtTime(gVblStaged ? me->fVblNext - lead : me->fVblNext);
+        me->fVblTimer->wakeAtTime((gVblStaged && me->fVblNext > now + lead) ? me->fVblNext - lead : me->fVblNext);
         return kIOReturnSuccess;
     }
     void scheduleVblResync() {
@@ -5046,7 +5105,13 @@ bool PhxAMDFB::start(IOService *provider)
             OSSafeReleaseNULL(fVblWorkLoop);
         }
     }
-    if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; fVblTimer->wakeAtTime(d); }
+    if (fVblTimer) {
+        uint64_t d = 0;
+        if (otgNextVblDeadline(false, d)) OSAddAtomic64(1, &gVblHwLocked);
+        else clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d);
+        fVblNext = d;
+        fVblTimer->wakeAtTime(d);
+    }
     static IOPMPowerState states[2] = {
         { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         { 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -5559,4 +5624,31 @@ static int phxfb_m2_boot_mode_sysctl SYSCTL_HANDLER_ARGS
 {
     int value = __atomic_load_n(&gPhxM2BootMode, __ATOMIC_ACQUIRE);
     return sysctl_handle_int(oidp, &value, 0, req);
+}
+
+extern "C" uint64_t phxFbHeadFrameAbs(unsigned head)
+{
+    if (head == 0) return gPhxFrameAbs;
+    return head < kPhxHeads ? gPhxExtraFrameAbs[head] : 0;
+}
+
+extern "C" uint64_t phxFbHeadVblLastAbs(unsigned head)
+{
+    if (head == 0) return gPhxVblLastAbs;
+    return head < kPhxHeads ? gPhxExtraVblLastAbs[head] : 0;
+}
+
+extern "C" uint64_t phxFbHeadVblSeq(unsigned head)
+{
+    if (head == 0) return __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
+    return head < kPhxHeads ? __atomic_load_n(&gPhxExtraVblSeq[head], __ATOMIC_ACQUIRE) : 0;
+}
+
+extern "C" bool phxFbZeroCopyFlipPending(unsigned head)
+{
+    if (head != 0 || !__atomic_load_n(&gPhxZeroCopy, __ATOMIC_ACQUIRE)) return false;
+    PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
+    if (!fb || !fb->hubpZeroCopyFlipPending()) return false;
+    OSAddAtomic64(1, &gVblHwHold);
+    return true;
 }

@@ -51,6 +51,7 @@ TESTS = $(TEST_BIN_DIR)/test_rdna3_discovery_uma \
         $(TEST_BIN_DIR)/test_phx_10bit_sdr \
         $(TEST_BIN_DIR)/test_phx_panel_size \
         $(TEST_BIN_DIR)/test_phx_drr_refresh \
+        $(TEST_BIN_DIR)/test_phx_otg_vbl_pll \
         $(TEST_BIN_DIR)/test_phx_zc_async \
         $(TEST_BIN_DIR)/test_phx_zc_async_tsan \
         $(TEST_BIN_DIR)/test_phx_dcn_cursor \
@@ -124,10 +125,17 @@ $(TEST_BIN_DIR)/test_phx_drr_refresh: tests/test_phx_drr_refresh.cpp \
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        -Isrc/phxaccel/accel $< -o $@
 
+$(TEST_BIN_DIR)/test_phx_otg_vbl_pll: tests/test_phx_otg_vbl_pll.cpp \
+        src/phxaccel/accel/phx_otg_vbl_pll.h src/phxaccel/accel/phx_dcn_cursor.h \
+        src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -Isrc/phxaccel/accel -Isrc/phxaccel $< -o $@
+
 .PHONY: test-display
-test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_refresh
+test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_refresh $(TEST_BIN_DIR)/test_phx_otg_vbl_pll
 	./$(TEST_BIN_DIR)/test_phx_panel_size
 	./$(TEST_BIN_DIR)/test_phx_drr_refresh
+	./$(TEST_BIN_DIR)/test_phx_otg_vbl_pll
 	python3 -B tests/test_display_override.py
 	python3 -B tests/test_phxfb_display_size_drr_wiring.py
 
