@@ -124,7 +124,8 @@ PATCH = ROOT / "tools/build34_refresh_descriptor.patch"
 # and NVK loader bodies in nvmtl_vk.c; macro-off default behavior is unchanged and the descriptor
 # refresh patch still applies cleanly with zero context drift).
 # Re-pinned for P1 standalone zero-Vulkan-header split (Native runtime moved to nvmtl_native_vk_runtime.c); tools/build34_refresh_descriptor.patch still applies cleanly with zero context drift.
-BASELINE_SHA256 = "1415e7dbbfe6f000981324dff494f7ee1dc4a7fa5a2c2575495c433e5ae3ced8"
+# Re-pinned for XNU memory-pressure elasticity + integrated GPU res2/res3 default-off + parked/empty GTT pool trim helpers in nvmtl_vk.c; tools/build34_refresh_descriptor.patch still applies cleanly with zero context drift.
+BASELINE_SHA256 = "c6fb99069520182bda4d47b6a333947ce1ad0efb9b174a17b139f4c2ab933b20"
 
 
 def function(text, signature):
