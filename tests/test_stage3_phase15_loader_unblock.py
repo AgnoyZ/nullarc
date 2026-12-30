@@ -409,7 +409,11 @@ class Phase15MesaIntegrationTests(unittest.TestCase):
             ("phase13_tex3d_f32.ll", ["--compile", str(FIXTURES / "phase13_tex3d_f32.ll"), "16", "16", "1", "--tex-flag"]),
             ("phase13_texcube_f32.ll", ["--compile", str(FIXTURES / "phase13_texcube_f32.ll"), "16", "16", "1", "--tex-flag"]),
         ):
-            r = run_loader(args, self._compute_env({"NVMTL_AIR_COMPILER_TEX": "1"}))
+            env = {"NVMTL_AIR_COMPILER_TEX": "1"}
+            if fx_name == "phase14_funcconst_fold.ll":
+                # Wave 18C graduated function constants to default-on. This case tests the explicit kill switch.
+                env["NVMTL_AIR_COMPILER_FC"] = "0"
+            r = run_loader(args, self._compute_env(env))
             self.assertNotEqual(r.returncode, 0, fx_name)
             st, tel, _ = parse_compute_output(r.stdout + r.stderr)
             self.assertEqual(st["rc"], "-6", (fx_name, st))

@@ -151,7 +151,8 @@ def _parse_wrapper_at(data: bytes, start: int, limit: int) -> dict:
     """Validate one Darwin LLVM bitcode wrapper starting at `start`.
 
     Mirrors nvmtl_air_decode.c: version 0, offset >= 20, size >= 4, the raw
-    AIR magic at offset, and the wrapper blob ending exactly at `limit`.
+    AIR magic at offset, and only the bounded zero padding used to align a
+    Darwin wrapper to its 16-byte file boundary.
     """
     if start + 20 > limit:
         raise ProvenanceError("wrapper header truncated")
@@ -166,7 +167,11 @@ def _parse_wrapper_at(data: bytes, start: int, limit: int) -> dict:
         raise ProvenanceError(f"unsupported wrapper version {version}")
     if offset < 20 or size < 4 or start + offset > limit or size > limit - (start + offset):
         raise ProvenanceError("wrapper bounds invalid")
-    if offset + size != limit - start:
+    total = limit - start
+    end = offset + size
+    pad = total - end
+    if pad and (pad >= 16 or total % 16 != 0 or
+                any(data[start + end:limit])):
         raise ProvenanceError("wrapper trailing data")
     air_off = start + offset
     air_bytes = data[air_off:air_off + size]
@@ -554,20 +559,19 @@ def verify_compiler_rebuild(meta: dict, metal: dict | None = None) -> dict:
         raise ProvenanceError(
             "local Apple Metal compiler version does not match manifest compiler.version; "
             "cannot verify provenance")
-    with tempfile.TemporaryDirectory(prefix="item324-recompile-") as td:
+    with tempfile.TemporaryDirectory(prefix=".item324-recompile-",
+                                     dir=meta["manifest_dir"]) as td:
         tdir = pathlib.Path(td)
-        src = tdir / meta["source_name"]
-        src.write_bytes(meta["source_bytes"])
-        out_name = meta["output_air_name"]
+        out_name = f"{tdir.name}/{meta['output_air_name']}"
         argv = CANONICAL_METAL_ARGV + [meta["source_name"], "-o", out_name]
         try:
             proc = subprocess.run(
-                argv, cwd=str(tdir), text=True, stdout=subprocess.PIPE,
+                argv, cwd=meta["manifest_dir"], text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, timeout=120,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ProvenanceError(f"Apple Metal compiler invocation failed: {exc}") from exc
-        out_air = tdir / out_name
+        out_air = pathlib.Path(meta["manifest_dir"]) / out_name
         if proc.returncode != 0 or not out_air.is_file():
             raise ProvenanceError(
                 "Apple Metal compiler did not produce AIR for the recorded source/args: "
@@ -710,7 +714,12 @@ def _audit_binary_deps(binary: pathlib.Path, label: str) -> None:
     for line in proc.stdout.splitlines():
         m = re.match(r"^\s+(\S+)\s+\(compatibility version", line)
         if m:
-            deps.append(m.group(1))
+            dependency = m.group(1)
+            # otool -L lists a dylib's own install name before its linked
+            # dependencies. It is an identity, not a loaded dependency.
+            if dependency == f"@rpath/{binary.name}":
+                continue
+            deps.append(dependency)
     if not deps:
         raise RuntimeError(f"otool -L {label} produced no dependencies")
     for dep in deps:
