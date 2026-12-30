@@ -15,7 +15,7 @@ int main() {
   assert(RescueOptions::parse("-phxdytc=invalid").dytc == DytcMode::Keep);
   Policy p({}, {}, true);
   auto boot = p.boot(0);
-  assert(boot.applyCppc && boot.applyBoost && boot.epp == 160 && boot.maxPerformance == 160);
+  assert(boot.applyCppc && boot.applyBoost && boot.epp == 128 && boot.maxPerformance == 160);
   assert(boot.applyDytc && boot.dytc == DytcMode::Dupf);
   assert(!p.boot(1).applyCppc);
   assert(!p.update(0, PowerSource::AC).powerTransition);
@@ -29,6 +29,11 @@ int main() {
   assert(!off.boot(0).applyCppc);
   Policy pmf(RescueOptions::parse("-phxpmf_off"), {}, true);
   assert(pmf.boot(0).applyCppc);
+  Policy pm(RescueOptions::parse("-phxpm_off"), {}, true);
+  assert(!pm.boot(0).applyCppc);
+  Policy self(RescueOptions::parse("-phxselfstart_off"), {}, true);
+  assert(!self.boot(0).applyCppc);
+  assert(boot.epp != 64);
 }
 '''
 

@@ -76,6 +76,7 @@ void phxHoldInit(IOService *fb, unsigned bootHoldSec);   // phxagdc.cpp: debug.p
 extern "C" int  phxAccelIopAsyncDrainAll(void);
 extern "C" int  phxAccelIopAsyncActive(void);
 extern "C" int  phxAccelIopAsyncReady(void);
+extern "C" int  phxAccelIopAsyncEnsureReady(void);
 extern "C" void phxAccelIopAsyncHoldAll(void);
 extern "C" void phxAccelIopAsyncResumeAll(void);
 extern "C" void phxAccelIopAsyncClearFaultLatch(void);
@@ -5492,7 +5493,10 @@ void phxfb_refresh_bringup_policy() {
     inputs.sdma_fault_count = sdmaFaults;
     inputs.display_ready = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE) != nullptr;
     inputs.cursor_ready = inputs.display_ready;
-    inputs.async_ready = phxAccelIopAsyncReady() ? 1u : 0u;
+    // Initialize the worker before evaluating Layer 3.  Waiting for ready here while
+    // the worker itself is only initialized by an async submission creates a boot
+    // circular dependency and leaves zc_async disabled forever.
+    inputs.async_ready = phxAccelIopAsyncEnsureReady() ? 1u : 0u;
     const uint32_t mask = phxAccelZcUpdateInputs(&inputs);
     PhxAMDFB *fb = __atomic_load_n(&gPhxFbInstance, __ATOMIC_ACQUIRE);
     if (!fb) { __atomic_store_n(&refreshBusy, 0, __ATOMIC_RELEASE); return; }

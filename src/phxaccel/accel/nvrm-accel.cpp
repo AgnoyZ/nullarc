@@ -2873,6 +2873,12 @@ static void nvAccelPhxAsyncInit(void)
     }
 }
 
+extern "C" int phxAccelIopAsyncEnsureReady(void)
+{
+    nvAccelPhxAsyncInit();
+    return gPhxZcAsyncEngine.ready() ? 1 : 0;
+}
+
 static int nvAccelPhxAsyncCompletion(const void *pipe, bool *complete)
 {
     if (!gPhxZcAsyncEngine.ready()) return 0;

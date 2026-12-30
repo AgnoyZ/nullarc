@@ -62,7 +62,7 @@ struct CpuSnap {
 };
 static CpuSnap gSnap[kMaxCpus], gSnap2[kMaxCpus];
 static volatile SInt32 gNcpu = 0;
-static int gSupported = 0, gEpp = 160, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;
+static int gSupported = 0, gEpp = 128, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;
 static bool gPhxOff = false, gPmfOff = false;
 static phx::RescueOptions gRescue;
 static IOLock *gLock = nullptr;
@@ -675,6 +675,8 @@ bool PhxCPPC::start(IOService *provider) {
     char dytcArg[16] = {};
     uint32_t rescueFlag = 0;
     gRescue.phxOff = PE_parse_boot_argn("-phxoff", &rescueFlag, sizeof(rescueFlag));
+    gRescue.phxOff = gRescue.phxOff || PE_parse_boot_argn("-phxpm_off", &rescueFlag, sizeof(rescueFlag)) ||
+                     PE_parse_boot_argn("-phxselfstart_off", &rescueFlag, sizeof(rescueFlag));
     gRescue.pmfOff = PE_parse_boot_argn("-phxpmf_off", &rescueFlag, sizeof(rescueFlag));
     if (PE_parse_boot_argn("-phxdytc", dytcArg, sizeof(dytcArg))) {
         char assembled[32] = "-phxdytc=";
@@ -711,6 +713,24 @@ bool PhxCPPC::start(IOService *provider) {
     regCall = thread_call_allocate(late, this);
     if (!gLock || !gPmfLock || !gPmfStatusLock || !regCall)
         return false;
+    if (!gPhxOff) {
+        IOLockLock(gLock);
+        WriteOp enable = {1, 0, 0, false, false};
+        mp_rendezvous_no_intrs(writeOne, &enable);
+        snapshot(gSnap);
+        const uint64_t cap = gSnap[0].cap1;
+        const int lowest = static_cast<int>(cap & 0xff), highest = static_cast<int>((cap >> 24) & 0xff);
+        if (gMax >= lowest && gMax <= highest && gEpp >= 0 && gEpp <= 255) {
+            uint64_t value = static_cast<uint64_t>(gMax) | (static_cast<uint64_t>(gEpp) << 24);
+            // Replace the boot policy's max and EPP while preserving the firmware-selected min field.
+            WriteOp request = {2, value, ~(0xffull | 0xff000000ull), false, false};
+            mp_rendezvous_no_intrs(writeOne, &request);
+            gApplied = 1;
+        }
+        snapshot(gSnap);
+        gEnabled = (gSnap[0].en & 1) ? 1 : 0;
+        IOLockUnlock(gLock);
+    }
     uint64_t d;
     clock_interval_to_deadline(20000, kMillisecondScale, &d);
     thread_call_enter_delayed(regCall, d);
