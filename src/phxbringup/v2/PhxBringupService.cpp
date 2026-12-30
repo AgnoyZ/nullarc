@@ -456,7 +456,6 @@ bool PhxBringup::start(IOService *provider) {
     gpuVmOff = PE_parse_boot_argn("-phxvcn_gpuvm_off", &dummy, sizeof(dummy));
     bar0 = PE_parse_boot_argn("-phxvcn_bar0", &dummy, sizeof(dummy));
     vcnAutoArgs_ = {globalOff, globalOff, vcnOff, gpuVmOff != 0, bar0 != 0};
-    vcnAutoAllowed_ = !globalOff && !vcnOff;
     vcnAutoState_.useBar0 = bar0 != 0 || gpuVmOff != 0;
     vcn_.setGate(vcnGate_ != 0);
     // debug.phx_vcn_gpuvm is DEFAULT 0 in Stage 1/2: the dynamic BO mode (selectors 130/131, F_GPUVM_BO) fails
@@ -1793,10 +1792,15 @@ IOReturn PhxBringup::bootBringup(uint32_t op, uint32_t flags, uint64_t out[8], b
         __atomic_store_n(&surfShareGate_, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&surfShareWasEnabled_, 1u, __ATOMIC_RELEASE);
     }
-    if (result == kIOReturnSuccess && vcnAutoAllowed_ && PHX_VCN_FW_EMBEDDED) {
+    if (result == kIOReturnSuccess && PHX_VCN_FW_EMBEDDED) {
         const phx::vcn::BootAction action =
             phx::vcn::PhxVcnAutoBootPolicy{}.begin(true, vcnAutoArgs_, &vcnAutoState_);
-        if (action == phx::vcn::BootAction::Stage) (void)vcnAutoBringup();
+        if (action == phx::vcn::BootAction::Stage) {
+            (void)vcnAutoBringup();
+        } else {
+            phx_os_log(os_, PHX_OS_LOG_INFO, "v2: VCN autonomous stage skipped by policy (action=%u)",
+                       static_cast<unsigned>(action));
+        }
     }
     publishBootState();
     if (result == kIOReturnSuccess) {
@@ -2964,7 +2968,11 @@ IOReturn PhxBringup::vcnAutoBringup() {
         return kIOReturnNotReady;
     }
     uint8_t *raw = static_cast<uint8_t *>(IOMalloc(kPhxVcnFwRawSize));
-    if (!raw) { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); return kIOReturnNoMemory; }
+    if (!raw) {
+        phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_);
+        phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN autonomous stage failed: firmware buffer allocation");
+        return kIOReturnNoMemory;
+    }
     size_t written = 0;
     const phx::vcn::FirmwareResult verified = phx::vcn::phx_vcn_fw_decompress_and_verify(
         phx_vcn_fw_zblob, kPhxVcnFwCompressedSize, raw, kPhxVcnFwRawSize, kPhxVcnFwSha256, &written);
@@ -3002,6 +3010,9 @@ IOReturn PhxBringup::vcnAutoBringup() {
         IOLog("PhxBringup: VCN autonomous staging complete (arena_source=%d gpuvm=%d fw_bytes=%u)\n",
               __atomic_load_n(&vcnHw_.arenaSource_, __ATOMIC_ACQUIRE),
               __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), kPhxVcnFwRawSize);
+        phx_os_log(os_, PHX_OS_LOG_INFO, "v2: VCN autonomous stage complete (arena=%u gpuvm=%u bytes=%u)",
+                   __atomic_load_n(&vcnHw_.arenaSource_, __ATOMIC_ACQUIRE),
+                   __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), kPhxVcnFwRawSize);
     } else { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); }
     if (result != kIOReturnSuccess)
         phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN autonomous stage failed: rc=0x%x", static_cast<unsigned>(result));
