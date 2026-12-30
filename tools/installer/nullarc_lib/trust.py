@@ -43,6 +43,13 @@ TRUST_IMAGES = (
     "nvmtl/libvulkan.1.4.362.dylib",
     "nvmtl/libvulkan_radeon.dylib",
 )
+STRICT_TRUST_IMAGES = (
+    "NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+    "NVMTLDriver.bundle/Contents/MacOS/libnmxvt.dylib",
+    "NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib",
+    "nvmtl/libphxvcnvt.dylib",
+    "nvmtl/libnullarc_air_nir.dylib",
+)
 
 
 class TrustError(RuntimeError):
@@ -83,7 +90,8 @@ def _gen_argv() -> list[str]:
     return [sys.executable, GEN_SCRIPT]
 
 
-def emit_trust_list(root: str, out_kext_dir: str, extra_binaries: Iterable[str] = ()) -> dict:
+def emit_trust_list(root: str, out_kext_dir: str, extra_binaries: Iterable[str] = (),
+                    *, strict_standalone: bool = False) -> dict:
     """Generate ``<out_kext_dir>/Contents/Info.plist`` for the installed tree.
 
     ``root`` is the fake/live root, so a test root and a real Mac run the same
@@ -91,6 +99,8 @@ def emit_trust_list(root: str, out_kext_dir: str, extra_binaries: Iterable[str] 
     allow-list under strict AMFI is a hard failure, never a warning.
     """
     argv = _gen_argv() + ["--root", root or "/", "--emit-trust-list-kext", out_kext_dir]
+    if strict_standalone:
+        argv.append("--strict-standalone")
     for path in extra_binaries:
         argv += ["--extra-binary", path]
     try:

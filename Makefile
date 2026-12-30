@@ -134,6 +134,9 @@ test-display: $(TEST_BIN_DIR)/test_phx_panel_size $(TEST_BIN_DIR)/test_phx_drr_r
 $(TEST_BIN_DIR)/test_phx_zc_async: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
 
+$(TEST_BIN_DIR)/test_phx_m2_boot_policy: tests/test_phx_m2_boot_policy.cpp src/phxaccel/accel/phx_m2_boot_policy.cpp src/phxaccel/accel/phx_zc_policy.cpp | $(TEST_BIN_DIR)
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all $^ -o $@
+
 $(TEST_BIN_DIR)/test_phx_zc_async_tsan: tests/test_phx_zc_async.cpp src/phxaccel/accel/phx_zc_async.h src/phxaccel/nvrm_vram_abi.h | $(TEST_BIN_DIR)
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -Isrc $< -o $@
 
@@ -2332,7 +2335,7 @@ CORE_COMMON_C  := src/common/phx_ctx_recovery.c
 CORE_COMMON_O  := $(CORE_BIN_DIR)/phx_ctx_recovery.o
 CORE_SIM       := $(CORE_DIR)/backend_sim.cpp $(wildcard $(CORE_DIR)/mm/*.cpp) \
                   $(wildcard $(CORE_DIR)/vm/*.cpp) $(wildcard $(CORE_DIR)/sched/*.cpp) \
-                  $(wildcard $(CORE_DIR)/ip/*.cpp) $(wildcard $(CORE_DIR)/vcn/*.cpp) \
+                  $(filter-out $(CORE_DIR)/ip/boot_fw_embedded.cpp,$(wildcard $(CORE_DIR)/ip/*.cpp)) $(filter-out $(CORE_DIR)/vcn/phx_vcn_embedded_fw.cpp,$(wildcard $(CORE_DIR)/vcn/*.cpp)) \
                   $(CORE_COMMON_O)
 
 $(CORE_COMMON_O): $(CORE_COMMON_C) src/common/phx_ctx_recovery.h | $(CORE_BIN_DIR)
@@ -2362,6 +2365,8 @@ CORE_UNIT_TESTS := test_os_iface_sim test_bo_table test_uma_pool test_zombie_ret
 CORE_UNIT_TESTS += test_k3_fault_isolation
 CORE_UNIT_TESTS += test_k2_priority_sched
 CORE_UNIT_TESTS += test_k1_mm_gpuvm
+CORE_UNIT_TESTS += test_phx_pm_policy
+CORE_UNIT_TESTS += test_phx_selfstart_policy test_boot_fw_embedded test_boot_fw_stub
 CORE_TSAN_TESTS := tsan_bo_churn tsan_uma_churn tsan_sched_vm_churn tsan_fault_churn tsan_pm_gate_churn \
                    tsan_gpuvm_prepare tsan_vcn_churn tsan_log_ring tsan_k3_fault_isolation tsan_k2_priority_sched tsan_k1_mm_gpuvm
 
@@ -2430,6 +2435,24 @@ test-phase2-integration: $(CORE_BIN_DIR)/test_phase2_integration
 $(CORE_BIN_DIR)/test_%: tests/core/test_%.cpp $(CORE_TEST_DEPS) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $< $(CORE_SIM) -lpthread -o $@
 
+$(CORE_BIN_DIR)/test_phx_pm_policy: tests/core/test_phx_pm_policy.cpp src/phxbringup/core/pm/phx_pm_policy.cpp | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g -Isrc/phxbringup/core/pm $^ -o $@
+
+$(CORE_BIN_DIR)/test_phx_selfstart_policy: tests/core/test_phx_selfstart_policy.cpp src/phxbringup/core/boot/phx_selfstart_policy.cpp | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $^ -o $@
+
+BOOT_FW_HEADER ?= $(CORE_BIN_DIR)/synth_boot_fw_generated.h
+
+$(CORE_BIN_DIR)/synth_boot_fw_generated.h: tools/firmware/gen_boot_fw_header.py | $(CORE_BIN_DIR)
+	python3 -c 'from pathlib import Path; files=(("psp_13_0_4_toc.bin",2560),("gc_11_0_1_pfp.bin",263424),("gc_11_0_1_me.bin",263424),("gc_11_0_1_mec.bin",268160),("sdma_6_0_1.bin",34560),("gc_11_0_1_mes_2.bin",266976),("gc_11_0_1_mes1.bin",235600),("gc_11_0_1_imu.bin",132352),("gc_11_0_1_rlc.bin",157040)); root=Path("$(CORE_BIN_DIR)/synth-fw"); root.mkdir(parents=True,exist_ok=True); [(root/name).write_bytes(bytes([16+i])*size) for i,(name,size) in enumerate(files)]'
+	python3 tools/firmware/gen_boot_fw_header.py --fw-dir $(CORE_BIN_DIR)/synth-fw --output $@
+
+$(CORE_BIN_DIR)/test_boot_fw_embedded: tests/core/test_boot_fw_embedded.cpp src/phxbringup/core/ip/boot_fw_embedded.cpp $(BOOT_FW_HEADER) | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -DPHX_BOOT_FW_HEADER_INCLUDED -include $(BOOT_FW_HEADER) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $(filter %.cpp,$^) -lz -o $@
+
+$(CORE_BIN_DIR)/test_boot_fw_stub: tests/core/test_boot_fw_embedded.cpp src/phxbringup/core/ip/boot_fw_embedded.cpp | $(CORE_BIN_DIR)
+	$(CXX) $(CORE_CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -O1 -g $^ -lz -o $@
+
 $(CORE_BIN_DIR)/tsan_%: tests/core/tsan_%.cpp $(CORE_TEST_DEPS) $(CORE_COMMON_O_TSAN) | $(CORE_BIN_DIR)
 	$(CXX) $(CORE_CXXFLAGS) -fsanitize=thread -O1 -g $< $(filter-out $(CORE_COMMON_O),$(CORE_SIM)) $(CORE_COMMON_O_TSAN) -lpthread -o $@
 
@@ -2461,7 +2484,7 @@ test-core-tsan: $(addprefix $(CORE_BIN_DIR)/,$(CORE_TSAN_TESTS))
 # -fno-strict-aliasing is XNU/Linux kernel build hygiene, defence in depth: the typed table copies in the core are
 # TBAA-clean by construction and the -O2 test_smu13_dpm gate proves it with strict aliasing enabled.
 CORE_KERNEL_SRCS := $(sort $(wildcard $(CORE_DIR)/mm/*.cpp) $(wildcard $(CORE_DIR)/vm/*.cpp) \
-                           $(wildcard $(CORE_DIR)/sched/*.cpp) $(wildcard $(CORE_DIR)/ip/*.cpp) \
+                           $(wildcard $(CORE_DIR)/sched/*.cpp) $(filter-out $(CORE_DIR)/ip/boot_fw_embedded.cpp,$(wildcard $(CORE_DIR)/ip/*.cpp)) \
                            $(wildcard $(CORE_DIR)/vcn/*.cpp)) $(CORE_DIR)/backend_iokit.cpp
 CORE_KERNEL_OBJS := $(CORE_KERNEL_SRCS)
 CORE_KEXT_DIR    := build/core-kext
@@ -2695,6 +2718,8 @@ $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy: tests/test_vcn_iosurface_zerocopy.m
 test-vcn-iosurface-zerocopy: $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 	env -u NVMTL_VCNVT -u NVMTL_VCN_VT -u NMXVT -u PHXVCNVT_REAL -u PHX_VCN_ZEROCOPY_OUT ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_vcn_iosurface_zerocopy
 test-vcn: $(VCN_TESTS)
+	$(CXX) $(CXXFLAGS) -Wno-missing-field-initializers -fsanitize=address,undefined -fno-sanitize-recover=all -fno-exceptions -fno-rtti -Isrc/phxbringup/core/vcn tests/test_phx_vcn_embedded_fw.cpp src/phxbringup/core/vcn/phx_vcn_embedded_fw.cpp -lz -o $(TEST_BIN_DIR)/test_phx_vcn_embedded_fw
+	ASAN_OPTIONS=detect_leaks=0 $(TEST_BIN_DIR)/test_phx_vcn_embedded_fw
 	python3 -B tests/test_phx_vcn40_tool.py
 	python3 -B tests/test_phx_vcndecode_tool.py
 	@for t in $(VCN_TESTS); do \

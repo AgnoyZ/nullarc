@@ -171,8 +171,15 @@ static int gw_check_container(const uint8_t *air, size_t air_size)
         if (offset < 20u || size < 4u || (uint64_t)offset > (uint64_t)air_size ||
             (uint64_t)size > (uint64_t)air_size - (uint64_t)offset)
             return NVMTL_AIR_GATEWAY_ERR_CONTAINER;
-        if ((uint64_t)offset + (uint64_t)size != (uint64_t)air_size)
-            return NVMTL_AIR_GATEWAY_ERR_CONTAINER;
+        const uint64_t end = (uint64_t)offset + (uint64_t)size;
+        const uint64_t pad = (uint64_t)air_size - end;
+        if (pad != 0u) {
+            if (pad >= 16u || ((uint64_t)air_size % 16u) != 0u)
+                return NVMTL_AIR_GATEWAY_ERR_CONTAINER;
+            for (uint64_t i = end; i < (uint64_t)air_size; i++) {
+                if (air[i] != 0u) return NVMTL_AIR_GATEWAY_ERR_CONTAINER;
+            }
+        }
         if (gw_le32(air + offset) != NVMTL_AIR_DECODE_RAW_MAGIC)
             return NVMTL_AIR_GATEWAY_ERR_CONTAINER;
         return NVMTL_AIR_GATEWAY_OK;

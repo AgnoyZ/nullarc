@@ -53,6 +53,8 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include "phx_dcn_zerocopy.h"   // PhxSurfResolveEsc / PhxSurfPresentEsc: the kernel-to-kernel latch contract
 #include "phx_dcn_handoff.h"    // isScaledHidpiBacking / scaledAsleepNoOp: the scaled layout rule
 #include "phx_zc_async.h"       // Layer 3: the host-testable PhxAMDFB asynchronous flip state machine
+#include "phx_zc_policy.h"
+#include "phx_m2_arm_policy.h"
 #include "phxfb_10bit.h"        // Item #47: CPU-copy modes for the 8/10-bit scanout depth
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
@@ -63,6 +65,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <sys/sysctl.h>
 #include <libkern/OSAtomic.h>
 extern int gPhxZeroCopy;
+extern "C" void phxM2NoteManualOverride();
 extern int gPhxZcAsync;   // phxfb.cpp: debug.phxfb_zc_async, default 0
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
@@ -124,6 +127,7 @@ static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeall
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
 static void nvaccelInstallSysctl(void);
 static int gNvAccelArmed = 0;
+static volatile bool gNvAccelRegistered = false;
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
 // a headless GPU hands frames to another GPU's WindowServer through system memory, so IOSurfaces must be copied out.
 static int gNvHeadless = 0;
@@ -1078,7 +1082,9 @@ public:
             // accelerator that does not wait, that mark would let a CPU lock or a copied present read a surface before
             // its pixels landed, so the plugin keeps marking them after the GPU finishes.
             setProperty("NVAccelSurfaceWait", 1ULL, 32);
-            registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
+            registerService();
+            gNvAccelRegistered = true;
+            ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
             for (unsigned i = 0; i < NV_CARRIERS; i++) {
                 IOAccelNVRMCarrier *c = OSTypeAlloc(IOAccelNVRMCarrier);
@@ -1740,6 +1746,7 @@ static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
     int v = gNvIop;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    phxM2NoteManualOverride();
     NVAccel *a = NVAccel::gAccel;
     if (!a) return ENXIO;
     if (v) {
@@ -1767,6 +1774,7 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
     int v = gNvAccelArmed;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    phxM2NoteManualOverride();
     NVAccel::triggerFromSysctl(v);
     return 0;
 }
@@ -1825,6 +1833,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vsync, CTLFLAG_RW | CTLFLAG_LOCKED, &gI
 NVACCEL_CNT(nvaccel_iop_vsync_waits,  gCntIopVsyncWaits,  "completion checks answered 'not yet' (the frame waits for its tick)");
 NVACCEL_CNT(nvaccel_iop_vsync_late,   gCntIopVsyncLate,   "frames completed past two refreshes without a tick");
 static int    gIopFlip = 0;
+extern "C" void phxAccelApplyIopBridge(uint32_t mask);
 static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
 // Layer 3: closing a gate drains the asynchronous worker before the gate value changes, so no
 // flip can be programmed after the disable returns. Enabling is a plain store.
@@ -1833,6 +1842,8 @@ static int nvacceliopflip_sysctl SYSCTL_HANDLER_ARGS
     int v = __atomic_load_n(&gIopFlip, __ATOMIC_ACQUIRE);
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER2, v);
+    if (policyError) return policyError;
     const int next = v ? 1 : 0;
     // Close the gate first (no worker can pass the four-gate check any more), then wait for any
     // flip that already passed it. A worker that had not programmed yet re-reads the gate and drops.
@@ -1869,6 +1880,37 @@ static SInt64 gCntIopFlipHit, gCntIopFlipMiss;
 NVACCEL_CNT(nvaccel_iop_flip_hit,     gCntIopFlipHit,     "swaps resolved from the cache (no accelerator lock)");
 NVACCEL_CNT(nvaccel_iop_flip_miss,    gCntIopFlipMiss,    "swaps that resolved under the accelerator lock");
 static int    gIopAsync = 1;
+extern "C" bool phxAccelNmxRegistered() { return gNvAccelRegistered && NVAccel::gAccel != nullptr; }
+extern "C" void phxAccelSetIopTuning(int sse, int vsync) {
+    __atomic_store_n(&gIopSse, sse ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIopVsync, vsync ? 1 : 0, __ATOMIC_RELEASE);
+}
+extern "C" bool phxAccelApplyM2Sequence() {
+    __atomic_store_n(&gPhxZeroCopy, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIopFlip, 0, __ATOMIC_RELEASE);
+    (void)phxAccelIopAsyncDrainAll();
+    if (!NVAccel::gAccel) return false;
+    NVAccel::gAccel->triggerFromSysctl(1);
+    OSDictionary *d = OSDictionary::withCapacity(2);
+    if (!d) return false;
+    d->setObject("DisplayPipeSupported", kOSBooleanTrue);
+    d->setObject("TransactionsSupported", kOSBooleanTrue);
+    NVAccel::gAccel->setProperty("IOAccelDisplayPipeCapabilities", d);
+    d->release();
+    gNvIop = 1;
+    NVAccel::gAccel->triggerFromSysctl(3);
+    return gNvAccelArmed != 0;
+}
+extern "C" void phxAccelApplyIopBridge(uint32_t mask)
+{
+    const int flip = (mask & PHX_ZC_LAYER2) ? 1 : 0;
+    const int previousFlip = __atomic_exchange_n(&gIopFlip, flip, __ATOMIC_ACQ_REL);
+    if (previousFlip && !flip) (void)phxAccelIopAsyncDrainAll();
+
+    const int async = ((mask & PHX_ZC_LAYER3) && phxAccelIopAsyncReady()) ? 1 : 0;
+    const int previousAsync = __atomic_exchange_n(&gIopAsync, async, __ATOMIC_ACQ_REL);
+    if (previousAsync && !async) (void)phxAccelIopAsyncDrainAll();
+}
 
 /*
  * Frame completion off WindowServer's thread. NVIDIA's display path never makes the compositor wait for the GPU: a flip
@@ -1949,6 +1991,8 @@ static int nvacceliopasync_sysctl SYSCTL_HANDLER_ARGS
     int v = __atomic_load_n(&gIopAsync, __ATOMIC_ACQUIRE);
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    const int policyError = phxAccelZcManualSet(PHX_ZC_LAYER3, v);
+    if (policyError) return policyError;
     const int next = v ? 1 : 0;
     __atomic_store_n(&gIopAsync, next, __ATOMIC_RELEASE);
     if (!next) (void)phxAccelIopAsyncDrainAll();
@@ -2563,6 +2607,7 @@ static void nvAccelIopAsyncRun(void *p0, void *)
         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: async flip REFUSED (0x%x, flipResult %d) head %u -- that frame is not on the panel",
                                                      (unsigned)rr, e->f.flipResult, head); }
         if (++gIopAsyncRefuseRun >= 3 && gIopAsync) {
+            phxAccelZcNoteAsyncFault();
             gIopAsync = 0;
             ALOG("iop: b89k 3 async refusals in a row -- debug.nvaccel_iop_async=0 (synchronous flip, which copies on refusal)");
         }

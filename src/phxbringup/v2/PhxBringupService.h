@@ -26,10 +26,13 @@
 #include "../core/phx_vm.h"
 #include "../core/phx_sched.h"
 #include "../core/phx_ip.h"
+#include "../core/pm/phx_pm_policy.h"
+#include "../core/boot/phx_selfstart_policy.h"
 #include "../core/ip/gfxoff.h"
 #include "../core/ip/sdma6.h"
 #include "../core/ip/mes11_bootstrap.h"
 #include "../core/ip/fw_stage_bootstrap.h"
+#include "../core/ip/boot_fw_embedded.h"
 #include "../core/pm_gate.h"
 #include "../core/power_transition.h"
 #include "../core/power_notify.h"
@@ -42,6 +45,7 @@
 #include "../core/vcn/vcn_arena.h"
 #include "../core/vcn/vcn_coherent_pt.h"
 #include "../core/vcn/vcn_vm.h"
+#include "../core/vcn/phx_vcn_embedded_fw.h"
 #include "../../common/phx_hw_profiles.h"
 #include "../../common/phx_vram_policy.h"
 #include "PhxV2Tables.h"
@@ -98,7 +102,7 @@ public:
     // Selector 128: the in-kernel one-shot MES/KIQ/GART bring-up (Item #77). Root-only by the caller's privilege,
     // boot-latched here and in core, and independent of phxdebug. op is one of PHXN_BOOT_OP_*; `flags` is read by
     // BOOTSTRAP only and must contain no bit outside PHXN_BOOT_F_KNOWN. No address/offset/payload input exists.
-    IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8]);
+    IOReturn bootBringup(uint32_t op, uint32_t flags, uint64_t out[8], bool fromAutonomous = false);
     // Selector 129 (Item #77 Stage 2): bounded, root-only, boot-latched PSP firmware staging. Root-only by the
     // caller's privilege; the whole firmware sequence and table live in core/ip/fw_stage_bootstrap.*. `op` is
     // one of PHXN_FWSTAGE_OP_*; only STAGE_CHUNK reads `bytes`/`len` (<=4 KiB). Mutating ops are serialized by
@@ -204,6 +208,7 @@ public:
     // Root-only firmware staging (selector 125): op 1 stages a <=4 KiB chunk of the payload at fw_buf+offset, op 2
     // issues LOAD_IP_FW type 13 and latches the PSP's answer, op 3 reports the latch. No phxdebug needed.
     IOReturn vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, const void *bytes, uint64_t out[4]);
+    IOReturn vcnAutoBringup();
     void publishVcnProps();
     // VCN-TAKEOVER-06: the live VCN pool budgets, exposed over PHXN_SEL_QUERYINFO /
     // PHXN_SEL_VCN_STATS so sandboxed WebKit.GPU never needs an ioreg property read.
@@ -243,6 +248,7 @@ public:
     void refreshSysctls();     // objects -> values (and the tuning inputs -> objects), the PM tick calls it
     void publishStartup();     // publishes phx-startup when a bit changed (the startup contract's sequence)
     void publishBootState();   // publishes phx-boot-state (selector 128's latch) for the read-only observers
+    void publishZcBridgeProps();
 
     // The scheduler's Ops: they only forward; no algorithm here.
     void schedKillWaves(uint32_t vmid, bool all);
@@ -497,6 +503,14 @@ private:
     phx::ip::MesBootstrap mesBoot_;
     // 0 never run, 1 running, 2 succeeded, 3 failed (latched: never a second program of a live GPU).
     volatile UInt32 bootState_ = 0;
+    phx::boot::SelfStartPolicy selfStartPolicy_{};
+    volatile UInt32 ringFaults_ = 0;
+    volatile UInt32 sdmaFaults_ = 0;
+    volatile UInt32 surfShareManualOff_ = 0;
+    volatile UInt32 surfShareWasEnabled_ = 0;
+    uint32_t zcSurfShareProp_ = UINT32_MAX;
+    uint32_t zcRingFaultProp_ = UINT32_MAX;
+    uint32_t zcSdmaFaultProp_ = UINT32_MAX;
     bool            bootHwBound_ = false;
 
     // Selector 129's hardware seam: writes into the fixed fw_buf window and drives the PSP/SMU mailboxes through
@@ -516,6 +530,11 @@ private:
     phx::ip::FwStageBootstrap fwStage_;
     volatile UInt32 fwStageInit_ = 0;
     volatile UInt32 fwStageBusy_ = 0;
+    void *bootFwTimer_ = nullptr;
+    volatile UInt32 bootFwAttempted_ = 0;
+    volatile UInt32 bootFwFailed_ = 0;
+    volatile UInt32 bootFwInProgress_ = 0;
+    volatile UInt32 bootFwStageActive_ = 0;
 
     static void watchdogTick(void *arg);
     static phx::Status bindBlocks(phx::ip::Device *dev, void *ctx);
@@ -523,6 +542,9 @@ private:
         static_cast<PhxBringup *>(user)->revokeWindow(physLo, physHi);
     }
     static void pmTick(void *arg);
+    static void bootFwTick(void *arg);
+    void bootFwTick();
+    bool stageEmbeddedBootFw();
     static int  smuBridge(void *ctx, uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *after);
 
     void readFbLayout();
@@ -638,6 +660,7 @@ private:
     // no MMIO, no SMU, so boot/runtime register traffic is byte-identical to v0.4.0. The state/ref/counters are
     // copied here by refreshSysctls so the rows stay plain int32 cells.
     phx::ip::Gfxoff        gfxoff_;
+    phx::pm::SmuPmPolicy    smuPmPolicy_;
     int32_t                gfxoffGate_ = 0;
     volatile int32_t       gfxoffSdmaUnhalt_ = 0;   // opt-in (default 0): safe SDMA0 unhalt without phxdebug=1
     bool                   gfxoffSdmaUnhaltDone_ = false;
@@ -691,6 +714,9 @@ private:
     // vcnGate_ directly; the Device gate is latched from it on every VCN selector, so a runtime write is honoured.
     int32_t  vcnGate_ = 0;
     volatile int32_t vcnGpuVmGate_ = 0;   // debug.phx_vcn_gpuvm: dynamic VCN GPUVM gate, DEFAULT 0
+    phx::vcn::AutoBootState vcnAutoState_{};
+    bool vcnAutoAllowed_ = false;
+    phx::vcn::RescueArgs vcnAutoArgs_{};
     volatile int64_t vcnDecodesSys_ = 0, vcnEncodesSys_ = 0, vcnErrorsSys_ = 0;
     volatile int64_t vcnBulkOpsSys_ = 0, vcnArenaOpsSys_ = 0;   // selector 127 / 126 successful copies
     volatile int64_t vcnGpuVmBosSys_ = 0, vcnGpuVmBytesSys_ = 0;
