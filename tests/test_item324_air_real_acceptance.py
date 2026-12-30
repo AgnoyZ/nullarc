@@ -336,6 +336,19 @@ def test_classifier(tool, tmp: pathlib.Path) -> None:
     check(wb["blob_sha256"] != wb["air_sha256"],
           "wrapper container hash must differ from AIR bitstream hash")
 
+    # Apple aligns Darwin wrapper files to a 16-byte boundary.
+    for pad, raw_size in ((4, 8), (8, 4), (12, 16)):
+        padded_raw = tool.RAW_MAGIC + bytes(raw_size - 4)
+        padded_wrapper = make_wrapper(padded_raw) + bytes(pad)
+        check_eq(len(padded_wrapper) % 16, 0, f"{pad}-byte wrapper alignment")
+        padded_blob = tool.classify_container(padded_wrapper)["blobs"][0]
+        check_eq(padded_blob["blob_bytes"], len(padded_wrapper),
+                 f"{pad}-byte padding blob length")
+        check_eq(padded_blob["air_bytes"], len(padded_raw),
+                 f"{pad}-byte padding AIR length")
+        check_eq(padded_blob["air_sha256"], tool.sha256_hex(padded_raw),
+                 f"{pad}-byte padding AIR fingerprint")
+
     fake_mtlb = b"MTLB" + b"\x11" * 12 + wrapper + b"\x22" * 8
     c_mtlb = tool.classify_container(fake_mtlb)
     check_eq(c_mtlb["container"], tool.CONTAINER_METALLIB, "metallib classification")
@@ -364,6 +377,9 @@ def test_classifier(tool, tmp: pathlib.Path) -> None:
         ("wrapper-version", b"\xde\xc0\x17\x0b" + (1).to_bytes(4, "little") + (20).to_bytes(4, "little")
             + len(raw).to_bytes(4, "little") + b"\x00" * 4 + raw),
         ("wrapper-trailing", wrapper + b"x"),
+        ("wrapper-aligned-nonzero-padding", make_wrapper(tool.RAW_MAGIC + bytes(4)) + b"\x00\x00\x00\x01"),
+        ("wrapper-unaligned-zero-padding", wrapper + b"\x00"),
+        ("wrapper-oversized-zero-padding", make_wrapper(tool.RAW_MAGIC + bytes(8)) + bytes(16)),
         ("wrapper-bad-offset", b"\xde\xc0\x17\x0b" + (0).to_bytes(4, "little") + (4).to_bytes(4, "little")
             + len(raw).to_bytes(4, "little") + b"\x00" * 4 + raw),
         ("wrapper-payload-not-raw", make_wrapper(b"nope")),
@@ -374,6 +390,25 @@ def test_classifier(tool, tmp: pathlib.Path) -> None:
         except tool.ProvenanceError:
             check(True, f"invalid container {label} rejected")
     _ = tmp
+
+
+def test_c_wrapper_padding(tmp: pathlib.Path) -> None:
+    source = ROOT / "tests" / "test_item324_wrapper_padding.c"
+    for label, extra_flags in (("normal", []),
+                               ("asan-ubsan", ["-fsanitize=address,undefined",
+                                                   "-fno-sanitize-recover=all"])):
+        binary = tmp / f"wrapper-padding-{label}"
+        proc = run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
+                    "-Werror", *extra_flags, "-Isrc/nmplugin", str(source),
+                    "src/nmplugin/nvmtl_air_decode.c",
+                    "-o", str(binary)])
+        check_eq(proc.returncode, 0, f"C wrapper padding {label} compile: {proc.stdout}")
+        if proc.returncode == 0:
+            env = os.environ.copy()
+            if label == "asan-ubsan":
+                env["ASAN_OPTIONS"] = "detect_leaks=0"
+            check_eq(run([str(binary)], env=env).returncode, 0,
+                     f"C wrapper padding {label} positive/negative cases")
 
 
 def test_manifest_negatives(tool, tmp: pathlib.Path, fixture_bytes: bytes) -> None:
@@ -590,6 +625,7 @@ def main() -> int:
     try:
         test_probe(tool)
         test_classifier(tool, tmp)
+        test_c_wrapper_padding(tmp)
         cc = os.environ.get("CC", "cc")
         dumper = build_fixture_dumper(tmp, cc)
         fixture_file = tmp / "hand_authored_add_one.air"

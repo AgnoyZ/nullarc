@@ -565,7 +565,7 @@ class Phase12MesaIntegrationTests(unittest.TestCase):
         self.assertEqual(tel["graphics_unsupported_fallbacks"], "1", tel)
         self.assertEqual(tel["graphics_compile_failures"], "0", tel)
 
-        # MRT1-only fragment shader with discard stays fail-closed.
+        # Phase 16 supports MRT1-only fragment shaders with discard.
         base = read(FIXTURES / "gfx_ps_rounded_rect_mask.ll")
         mrt1 = base.replace('!{!"air.render_target", i32 0, i32 0,',
                             '!{!"air.render_target", i32 1, i32 0,')
@@ -574,13 +574,15 @@ class Phase12MesaIntegrationTests(unittest.TestCase):
             p = Path(td) / "mrt1_discard.ll"
             p.write_text(mrt1, encoding="utf-8")
             r = run_loader(["--compile-graphics", str(p), "fragment"], self._gfx_env())
-            self.assertNotEqual(r.returncode, 0)
-            st, tel, _ = parse_gfx_output(r.stdout + r.stderr)
-            self.assertEqual(st["rc"], "-6", st)
-            self.assertEqual(st["reason_name"], "unsupported_feature", st)
-            self.assertIn("render target 1 without render target 0 with discard", st.get("diag", ""), st)
-            self.assertEqual(tel["graphics_unsupported_fallbacks"], "1", tel)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            st, tel, _ = parse_gfx_output(r.stdout)
+            self.assertEqual(st["rc"], "0", st)
+            self.assertEqual(st["reason_name"], "ok", st)
+            self.assertEqual(st["col_fmt"], "0x00000040", st)
+            self.assertEqual(st["cb_mask"], "0x000000F0", st)
+            self.assertEqual(tel["graphics_unsupported_fallbacks"], "0", tel)
             self.assertEqual(tel["graphics_compile_failures"], "0", tel)
+            self.assertEqual(tel["dlopen_ok"], "1", tel)
 
     def test_phase12_array_compute_fixture_opt_in_gate_and_isa_parity(self):
         fx = FIXTURES / "phase12_tex2d_array_f32.ll"
@@ -657,8 +659,9 @@ class Phase12MesaIntegrationTests(unittest.TestCase):
                                       st.get("diag", ""), st)
                         self.assertEqual(tel["dlopen_ok"], "0", f"{kind}: {tel}")
                     else:
-                        self.assertIn("non-2D AIR texture", st.get("diag", ""), st)
-                        self.assertEqual(tel["dlopen_ok"], "1", f"{kind}: {tel}")
+                        self.assertIn("unsupported runtime feature (fail closed)",
+                                      st.get("diag", ""), st)
+                        self.assertEqual(tel["dlopen_ok"], "0", f"{kind}: {tel}")
                     self.assertEqual(tel["unsupported_fallbacks"], "1", f"{kind}: {tel}")
                     self.assertEqual(tel["compile_failures"], "0", f"{kind}: {tel}")
 
