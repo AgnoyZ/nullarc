@@ -3190,13 +3190,10 @@ static int nv_sem_inst_cast(nv_state_t *s, const nv_record_t *rec, size_t bit_of
     if (fn->has_return)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    if (rec->count != 2u && rec->count != 3u)
+    if (rec->count != 3u)
         return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_MALFORMED,
                            NV_BLOCK_FUNCTION, rec->code, bit_off);
-    /* LLVM 21 AIR abbreviates the common zext cast by omitting the opcode.
-     * A two-operand CAST record is accepted only when the source and
-     * destination widths prove zext below. */
-    const uint64_t opcode = rec->count == 2u ? NVMTL_AIR_SEM_CAST_ZEXT : rec->ops[2];
+    const uint64_t opcode = rec->ops[2];
     if (opcode != NVMTL_AIR_SEM_CAST_TRUNC &&
         opcode != NVMTL_AIR_SEM_CAST_ZEXT &&
         opcode != NVMTL_AIR_SEM_CAST_SEXT)
@@ -6838,9 +6835,10 @@ static int nv_sem_function_record(nv_state_t *s, const nv_record_t *rec, size_t 
             !(rec->code == NV_FUNC_CODE_INST_GEP &&
               (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI)) &&
             !(rec->code == NV_FUNC_CODE_INST_CAST &&
-              (sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
-              (rec->count == 2u ||
-               (rec->count == 3u && rec->ops[2] != NVMTL_AIR_SEM_CAST_TRUNC))))
+              ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS) ||
+               ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) &&
+                rec->count == 3u &&
+                rec->ops[2] != NVMTL_AIR_SEM_CAST_TRUNC))))
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
                                NV_BLOCK_FUNCTION, rec->code, bit_off);
         if ((sem->flags & NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO) &&
