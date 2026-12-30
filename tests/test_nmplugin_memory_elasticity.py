@@ -67,6 +67,7 @@ static id g_locked_dev;
 @interface NVMTLTexture : NSObject {
 @public
     IOSurfaceRef _surf;
+    BOOL _surfOwned;
     uint64_t _surfKeepBytes;
     uint64_t _surfKeepStamp;
     uint64_t _surfKeepUsed;
@@ -134,6 +135,8 @@ __BPARK_TRIM_FN__
 __POOL_TRIM_FN__
 
 __HAS_TRIMMABLE_FN__
+
+__SURFACE_KEEP_OWNER_FN__
 
 __SWEEP_DEVICE_FN__
 
@@ -215,18 +218,21 @@ int main(void) {
         /* sExt: retained by external caller AND texture -> CFGetRetainCount == 2 (must NEVER be evicted). */
         NVMTLTexture *tExt = [NVMTLTexture new];
         tExt->_surf = (IOSurfaceRef)CFRetain(sExt);
+        tExt->_surfOwned = YES;
         tExt->_surfKeepBytes = 16384;
         tExt->_surfKeepUsed = g_fake_now_ns - 5000000000ull;
 
         /* sHot: transferred to texture only (CFGetRetainCount == 1), hit 50 ms ago (shielded under 500 ms). */
         NVMTLTexture *tHot = [NVMTLTexture new];
         tHot->_surf = sHot;
+        tHot->_surfOwned = YES;
         tHot->_surfKeepBytes = 16384;
         tHot->_surfKeepUsed = g_fake_now_ns - 50000000ull;
 
         /* sOld: transferred to texture only (CFGetRetainCount == 1), hit 2 s ago (must be evicted under pressure). */
         NVMTLTexture *tOld = [NVMTLTexture new];
         tOld->_surf = sOld;
+        tOld->_surfOwned = YES;
         tOld->_surfKeepBytes = 32768;
         tOld->_surfKeepUsed = g_fake_now_ns - 2000000000ull;
 
@@ -279,6 +285,9 @@ class MemoryElasticityTests(unittest.TestCase):
             .replace("__BPARK_TRIM_FN__", extract_block(vk_c, "uint64_t nvmtl_vk_bpark_trim("))
             .replace("__POOL_TRIM_FN__", extract_block(vk_c, "uint64_t nvmtl_vk_pool_trim_empty("))
             .replace("__HAS_TRIMMABLE_FN__", extract_block(vk_c, "int nvmtl_vk_has_trimmable_sysmem("))
+            .replace("__SURFACE_KEEP_OWNER_FN__",
+                     extract_block(dev_m, "static CFIndex nvmtl_surface_keep_internal_refs(") + "\n" +
+                     extract_block(dev_m, "static BOOL nvmtl_surface_keep_is_external("))
             .replace("__SWEEP_DEVICE_FN__", extract_block(dev_m, "static void nvmtl_surface_keep_sweep_device("))
         )
 
