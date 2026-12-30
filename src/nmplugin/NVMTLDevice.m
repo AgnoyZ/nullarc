@@ -2987,6 +2987,25 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
             perr[0] ? perr : nvmtl_air_render_status_str(prc)]);
     NVMTLRenderPipelineState *ps = [NVMTLRenderPipelineState new];
     ps->_strictPipeline = sp;
+    ps->_strictSubmitPipeline = NULL;
+    NVMTLDevice *nativeDevice = (NVMTLDevice *)gNVMTLMainDevice;
+    if (nativeDevice && nativeDevice->_strictNativeCtx) {
+        nvmtl_submit_queue *submitQueue = NULL;
+        nvmtl_native_cmdsched_config cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.ring_slot_count = 8u; cfg.max_ib_dwords = 4096u; cfg.max_pinned_bos = 32u;
+        cfg.retire_depth = 8u; cfg.hang_timeout_threshold = 2u; cfg.default_timeout_ns = 1000000000ull;
+        if (nvmtl_submit_queue_create(nativeDevice->_strictNativeCtx, &cfg, &submitQueue) == (nvmtl_native_status)0) {
+            nvmtl_submit_render_pipeline_desc rd = {
+                .vertex_air_ir = vf->_air.UTF8String, .fragment_air_ir = ff->_air.UTF8String,
+                .color_format = (uint32_t)ca0.pixelFormat, .depth_format = 0u, .descriptor_supported = 1u
+            };
+            char se[256]; se[0] = 0;
+            (void)nvmtl_submit_render_pipeline_compile(submitQueue, &rd, &ps->_strictSubmitPipeline, se, sizeof se);
+            nvmtl_submit_queue_destroy(submitQueue);
+            if (!ps->_strictSubmitPipeline && se[0]) nvlog("strict native render ISA compile unavailable: %s", se);
+        }
+    }
     ps->_strictOnly = YES;
     ps->_descriptor = [d copy];
     ps->_vname = vf->_fname;
@@ -3537,6 +3556,22 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
         ps->_function = sf;
         ps->_attrT = nvmtl_air_max_tg(sf);
         ps->_strictPipeline = strictPipe;
+        ps->_strictSubmitPipeline = NULL;
+        NVMTLDevice *nativeDevice = (NVMTLDevice *)gNVMTLMainDevice;
+        if (nativeDevice && nativeDevice->_strictNativeCtx && sf->_air.length) {
+            nvmtl_submit_queue *submitQueue = NULL;
+            nvmtl_native_cmdsched_config cfg; memset(&cfg, 0, sizeof cfg);
+            cfg.ring_slot_count = 8u; cfg.max_ib_dwords = 4096u; cfg.max_pinned_bos = 32u;
+            cfg.retire_depth = 8u; cfg.hang_timeout_threshold = 2u; cfg.default_timeout_ns = 1000000000ull;
+            if (nvmtl_submit_queue_create(nativeDevice->_strictNativeCtx, &cfg, &submitQueue) == (nvmtl_native_status)0) {
+                nvmtl_submit_pipeline_desc pd = { .air_ir = sf->_air.UTF8String, .stage = 1u,
+                    .workgroup = { 1u, 1u, 1u }, .wave_size = 32u, .descriptor_supported = 1u };
+                char se[256]; se[0] = 0;
+                (void)nvmtl_submit_pipeline_compile(submitQueue, &pd, &ps->_strictSubmitPipeline, se, sizeof se);
+                nvmtl_submit_queue_destroy(submitQueue);
+                if (!ps->_strictSubmitPipeline && se[0]) nvlog("strict native compute ISA compile unavailable: %s", se);
+            }
+        }
         ps->_strictOnly = YES;
         nvlog("newComputePipelineStateWithFunction: %s -> %p (strict native NVSC, offline capture only)",
               sf->_fname.UTF8String, (__bridge void *)ps);

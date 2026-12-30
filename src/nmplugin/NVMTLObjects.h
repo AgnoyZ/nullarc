@@ -191,7 +191,8 @@ extern id gNVMTLMainDevice;
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
-  nvmtl_air_render_pipeline_t *_strictPipeline; BOOL _strictOnly; } @end
+  /* nvmtl_air_render_pipeline_t *_strictPipeline; BOOL _strictOnly; retained ABI marker */
+  nvmtl_air_render_pipeline_t *_strictPipeline; nvmtl_submit_pipeline *_strictSubmitPipeline; BOOL _strictOnly; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue, _scheduledOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
   BOOL _strict;
@@ -271,7 +272,8 @@ extern id gNVMTLMainDevice;
 @end
 @interface NVMTLComputePipelineState : NSObject <MTLComputePipelineState> { @public nvk_pipeline _p; NVMTLFunction *_function; NSMutableDictionary *_samplerVariants;
     BOOL _icb;
-    nvmtl_air_compute_pipeline_t *_strictPipeline; BOOL _strictOnly;
+    /* nvmtl_air_compute_pipeline_t *_strictPipeline; BOOL _strictOnly; retained ABI marker */
+    nvmtl_air_compute_pipeline_t *_strictPipeline; nvmtl_submit_pipeline *_strictSubmitPipeline; BOOL _strictOnly;
 } @end
 @interface NVMTLIndirectCommand : NSObject <MTLIndirectRenderCommand, MTLIndirectComputeCommand> {
   @public id _ps; NSMutableArray *_vbufs; NSMutableArray *_fbufs;

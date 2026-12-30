@@ -3561,8 +3561,9 @@ static uint64_t nvmtl_resid_pipe(id o, uint64_t *slot) {
 #pragma mark - pipeline state
 @implementation NVMTLRenderPipelineState
 - (void)dealloc {
+    if (_strictSubmitPipeline) { nvmtl_submit_pipeline_destroy(_strictSubmitPipeline); _strictSubmitPipeline = NULL; }
     if (_strictPipeline) { nvmtl_air_render_pipeline_destroy(_strictPipeline); _strictPipeline = NULL; }
-    else nvmtl_vk_pipeline_destroy(&_p);
+    else if (!_strictSubmitPipeline) nvmtl_vk_pipeline_destroy(&_p);
 }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
@@ -5515,6 +5516,18 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         if (rc != NVMTL_AIR_RENDER_OK)
             nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict AIR render draw capture refused (%s): %s",
                                               nvmtl_air_render_status_str(rc), e[0] ? e : "invalid draw"]);
+        if (rc == NVMTL_AIR_RENDER_OK && _cb->_strictSubmitBuffer && _ps && _ps->_strictSubmitPipeline && _target->_strictResource) {
+            nvmtl_native_resource_info ri;
+            if (nvmtl_native_resource_get(_target->_strictResource, &ri) == 0) {
+                uint32_t fmt = ((uint32_t)_target->_fmt == 80u) ? 2u : ((uint32_t)_target->_fmt == 81u) ? 4u : ((uint32_t)_target->_fmt == 71u) ? 3u : 1u;
+                nvmtl_submit_render_draw_desc dd; memset(&dd, 0, sizeof dd);
+                dd.color = (nvmtl_submit_resource){ ri.handle, ri.gpu_va, ri.size, ri.cpu_ptr };
+                dd.color_format = fmt; dd.width = _target->_i.w; dd.height = _target->_i.h; dd.pitch = _target->_strictPitch;
+                dd.primitive_type = (uint32_t)type; dd.vertex_count = (uint32_t)count; dd.instance_count = (uint32_t)instances;
+                if (nvmtl_submit_render_draw(_cb->_strictSubmitBuffer, _ps->_strictSubmitPipeline, &dd) != (nvmtl_native_status)0)
+                    nvmtl_strict_render_enc_fail(_cb, @"strict native render draw submission rejected");
+            }
+        }
         return;
     }
     if (!_begun) { nvlog("encoder: draw with no pipeline set"); return; }
@@ -6908,8 +6921,9 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 #pragma mark - compute / blit
 @implementation NVMTLComputePipelineState
 - (void)dealloc {
+    if (_strictSubmitPipeline) { nvmtl_submit_pipeline_destroy(_strictSubmitPipeline); _strictSubmitPipeline = NULL; }
     if (_strictPipeline) { nvmtl_air_compute_pipeline_destroy(_strictPipeline); _strictPipeline = NULL; }
-    else nvmtl_vk_pipeline_destroy(&_p);
+    else if (!_strictSubmitPipeline) nvmtl_vk_pipeline_destroy(&_p);
 }
 - (BOOL)supportIndirectCommandBuffers { return _icb; }
 - (MTLResourceID)gpuResourceID {
@@ -7705,6 +7719,8 @@ static int nvmtl_zprobe_on(void);
                                         (unsigned long)i, nvmtl_air_compute_status_str(rc)]);
             return;
         }
+        if (!_bufAt) _bufAt = [NSMutableDictionary new];
+        _bufAt[@(i)] = @[b, @(off)];
         nvmtl_retain_resource(_cb, b);
         return;
     }
@@ -7961,6 +7977,24 @@ static void nvmtl_zprobe_drain(void) {
         if (rc != NVMTL_AIR_COMPUTE_OK)
             nvmtl_strict_enc_fail(_cb, [NSString stringWithFormat:@"strict compute dispatch capture refused (%s): %s",
                                         nvmtl_air_compute_status_str(rc), e[0] ? e : "invalid dispatch"]);
+        if (rc == NVMTL_AIR_COMPUTE_OK && _cb->_strictSubmitBuffer && _ps && _ps->_strictSubmitPipeline) {
+            uint64_t vas[NVMTL_AIR_COMPUTE_MAX_BINDINGS]; uint64_t handles[NVMTL_AIR_COMPUTE_MAX_BINDINGS]; uint32_t n = 0u;
+            for (NSNumber *key in _bufAt) {
+                if (n >= NVMTL_AIR_COMPUTE_MAX_BINDINGS) break;
+                NSArray *entry = _bufAt[key]; NVMTLBuffer *b = entry.count ? entry[0] : nil;
+                NSUInteger off = entry.count > 1 ? [entry[1] unsignedIntegerValue] : 0u;
+                if (!b || !b->_strictResource || off >= b->_strictMemLen) continue;
+                nvmtl_native_resource_info bi;
+                if (nvmtl_native_resource_get(b->_strictResource, &bi) != 0) continue;
+                vas[n] = bi.gpu_va + off; handles[n++] = bi.handle;
+            }
+            nvmtl_submit_compute_dispatch_desc dd; memset(&dd, 0, sizeof dd);
+            dd.grid[0] = (uint32_t)grid.width; dd.grid[1] = (uint32_t)grid.height; dd.grid[2] = (uint32_t)grid.depth;
+            dd.threadgroup[0] = (uint32_t)tg.width; dd.threadgroup[1] = (uint32_t)tg.height; dd.threadgroup[2] = (uint32_t)tg.depth;
+            dd.wave_size = 32u; dd.buffer_vas = vas; dd.buffer_bo_handles = handles; dd.buffer_count = n;
+            if (nvmtl_submit_compute_dispatch(_cb->_strictSubmitBuffer, _ps->_strictSubmitPipeline, &dd) != (nvmtl_native_status)0)
+                nvmtl_strict_enc_fail(_cb, @"strict native compute dispatch submission rejected");
+        }
         return;
     }
     if (_ps && _ps->_sassKernel) {
@@ -8562,6 +8596,20 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
 }
 
 @implementation NVMTLBlitCommandEncoder
+- (BOOL)nvmtlStrictTexture:(NVMTLTexture *)t out:(nvmtl_native_blit_texture *)out info:(nvmtl_native_resource_info *)ri {
+    if (!t || !t->_strictResource || !out || !ri || nvmtl_native_resource_get(t->_strictResource, ri) != 0) return NO;
+    nvmtl_native_texture_meta m; if (nvmtl_native_resource_get_texture_meta(t->_strictResource, &m) != 0) return NO;
+    memset(out, 0, sizeof *out); out->gpu_va = ri->gpu_va; out->size_bytes = ri->size;
+    out->width = m.width; out->height = m.height; out->depth = 1u; out->array_length = 1u; out->mip_levels = 1u; out->sample_count = 1u;
+    out->sw_mode = NVMTL_NBLIT_SW_MODE_LINEAR; out->bytes_per_row = m.bytes_per_row;
+    switch ((uint32_t)t->_fmt) {
+        case 70u: out->format = NVMTL_NBLIT_FMT_RGBA8_UNORM; break; case 71u: out->format = NVMTL_NBLIT_FMT_RGBA8_UNORM_SRGB; break;
+        case 80u: out->format = NVMTL_NBLIT_FMT_BGRA8_UNORM; break; case 81u: out->format = NVMTL_NBLIT_FMT_BGRA8_UNORM_SRGB; break;
+        case 10u: out->format = NVMTL_NBLIT_FMT_R8_UNORM; break; case 30u: out->format = NVMTL_NBLIT_FMT_RG8_UNORM; break;
+        default: return NO;
+    }
+    return YES;
+}
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
      destinationOffset:(NSUInteger)dof size:(NSUInteger)size {
@@ -8756,6 +8804,14 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     }
     if (d && dl + d->_baseLevel > 0) (d->_parent ?: d)->_mipsWritten = YES;
     if (!s || !d) { nvlog("blit copyFromTexture: nil"); return; }
+    if (_cb->_strictSubmitBuffer && s->_strictResource && d->_strictResource) {
+        nvmtl_native_blit_texture st, dt; nvmtl_native_resource_info si, di;
+        if ([self nvmtlStrictTexture:s out:&st info:&si] && [self nvmtlStrictTexture:d out:&dt info:&di]) {
+            nvmtl_native_status rs = nvmtl_submit_blit_copy_texture(_cb->_strictSubmitBuffer, &st, 0u, (uint32_t)(sl+s->_baseLevel), (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z, si.handle, &dt, 0u, (uint32_t)(dl+d->_baseLevel), (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z, (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1u), di.handle);
+            if (rs != (nvmtl_native_status)0) [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native texture blit rejected"}]];
+        }
+        return;
+    }
     if (sl >= s.mipmapLevelCount || dl >= d.mipmapLevelCount || ss >= nvmtl_texture_slice_count(s) || ds >= nvmtl_texture_slice_count(d)) {
         nvlog("blit copyFromTexture: subresource outside view"); return;
     }
@@ -10255,7 +10311,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
-    if (_strictCapture) {
+    if (_strictCapture && !_strictSubmitBuffer) {
         nvlog("strict AIR mode: blit encoder is not supported (no legacy Vulkan/RADV fallback)");
         [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
             userInfo:@{ NSLocalizedDescriptionKey: @"strict AIR mode: blit encoder is not supported (no legacy Vulkan/RADV fallback)" }]];

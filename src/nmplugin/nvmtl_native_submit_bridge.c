@@ -34,6 +34,7 @@ struct nvmtl_submit_pipeline {
     uint32_t rsrc2;
     nvmtl_air_nir_layout layout;
     nvmtl_submit_queue *queue;
+    nvmtl_native_device *device;
     uint64_t isa_bo;
     uint64_t isa_va;
     uint64_t fragment_isa_bo;
@@ -552,7 +553,7 @@ nvmtl_native_status nvmtl_submit_pipeline_compile(nvmtl_submit_queue *queue,
         if (rc == NVMTL_AIR_NIR_OK) { pipeline->isa = compiled.isa; pipeline->isa_bytes = compiled.isa_bytes; compiled.isa = NULL; nvmtl_air_nir_graphics_result_free(&compiled); }
     } else { free(pipeline); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
     if (rc != NVMTL_AIR_NIR_OK || !pipeline->isa || !pipeline->isa_bytes) { free(pipeline->isa); free(pipeline); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
-    pipeline->stage = desc->stage; pipeline->wave_size = 32u; pipeline->queue = queue;
+    pipeline->stage = desc->stage; pipeline->wave_size = 32u; pipeline->queue = queue; pipeline->device = queue->device;
     nvmtl_native_bo_info bo;
     nvmtl_native_status alloc = nvmtl_native_device_bo_alloc(queue->device, pipeline->isa_bytes,
         NVMTL_NATIVE_PAGE_SIZE,
@@ -594,8 +595,8 @@ nvmtl_native_status nvmtl_submit_render_pipeline_compile(nvmtl_submit_queue *que
 void nvmtl_submit_pipeline_destroy(nvmtl_submit_pipeline *pipeline)
 {
     if (!pipeline) return;
-    if (pipeline->queue && pipeline->isa_bo) nvmtl_native_device_bo_unref(pipeline->queue->device, pipeline->isa_bo);
-    if (pipeline->queue && pipeline->fragment_isa_bo) nvmtl_native_device_bo_unref(pipeline->queue->device, pipeline->fragment_isa_bo);
+    if (pipeline->device && pipeline->isa_bo) nvmtl_native_device_bo_unref(pipeline->device, pipeline->isa_bo);
+    if (pipeline->device && pipeline->fragment_isa_bo) nvmtl_native_device_bo_unref(pipeline->device, pipeline->fragment_isa_bo);
     free(pipeline->isa);
     free(pipeline);
 }
