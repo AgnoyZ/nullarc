@@ -34,10 +34,11 @@ int main() {
   Policy off(RescueOptions::parse("-phxoff"), {}, true);
   assert(!off.boot(0).applyCppc);
   Policy pmf(RescueOptions::parse("-phxpmf_off"), {}, true);
-  assert(pmf.boot(0).applyCppc);
-  assert(pmf.boot(1).dytc == DytcMode::Keep);
+  auto pmfBoot = pmf.boot(0);
+  assert(pmfBoot.applyCppc && !pmfBoot.applyDytc && pmfBoot.dytc == DytcMode::Keep);
   Policy pmfDupf(RescueOptions::parse("-phxpmf_off -phxdytc=dupf"), {}, true);
-  assert(pmfDupf.boot(0).applyCppc && pmfDupf.boot(1).dytc == DytcMode::Keep);
+  auto pmfDupfBoot = pmfDupf.boot(0);
+  assert(pmfDupfBoot.applyCppc && !pmfDupfBoot.applyDytc && pmfDupfBoot.dytc == DytcMode::Keep);
   const DytcMode modes[] = {DytcMode::Duap, DytcMode::Dupf, DytcMode::Dubt};
   const char *names[] = {"duap", "dupf", "dubt"};
   for (int i = 0; i < 3; ++i) {
@@ -48,14 +49,23 @@ int main() {
     assert(explicitBoot.applyCppc && explicitBoot.applyDytc && explicitBoot.dytc == modes[i]);
   }
   Policy keep(RescueOptions::parse("-phxdytc=keep"), {}, false);
-  assert(keep.boot(0).applyCppc && !keep.boot(1).applyDytc);
+  auto keepBoot = keep.boot(0);
+  assert(keepBoot.applyCppc && !keepBoot.applyDytc && keepBoot.dytc == DytcMode::Keep);
   Policy pm(RescueOptions::parse("-phxpm_off"), {}, true);
-  assert(!pm.boot(0).applyCppc);
+  auto pmBoot = pm.boot(0);
+  assert(!pmBoot.applyCppc && !pmBoot.applyBoost && !pmBoot.applyDytc && pmBoot.dytc == DytcMode::Keep);
   Policy self(RescueOptions::parse("-phxselfstart_off"), {}, true);
-  assert(!self.boot(0).applyCppc);
+  auto selfBoot = self.boot(0);
+  assert(!selfBoot.applyCppc && !selfBoot.applyBoost && !selfBoot.applyDytc && selfBoot.dytc == DytcMode::Keep);
   Policy offDupf(RescueOptions::parse("-phxoff -phxdytc=dupf"), {}, false);
   auto offAction = offDupf.boot(0);
   assert(!offAction.applyCppc && !offAction.applyBoost && offAction.dytc == DytcMode::Keep);
+  Policy pmDupf(RescueOptions::parse("-phxpm_off -phxdytc=dupf"), {}, false);
+  auto pmDupfAction = pmDupf.boot(0);
+  assert(!pmDupfAction.applyCppc && !pmDupfAction.applyBoost && !pmDupfAction.applyDytc && pmDupfAction.dytc == DytcMode::Keep);
+  Policy selfDupf(RescueOptions::parse("-phxselfstart_off -phxdytc=dupf"), {}, false);
+  auto selfDupfAction = selfDupf.boot(0);
+  assert(!selfDupfAction.applyCppc && !selfDupfAction.applyBoost && !selfDupfAction.applyDytc && selfDupfAction.dytc == DytcMode::Keep);
   assert(boot.epp != 64);
 }
 '''
