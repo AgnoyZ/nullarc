@@ -2958,7 +2958,11 @@ IOReturn PhxBringup::vcnStageFw(uint32_t op, uint32_t offset, uint32_t size, con
 
 IOReturn PhxBringup::vcnAutoBringup() {
 #if PHX_VCN_FW_EMBEDDED
-    if (!os_ || !fbAper_ || !fwBufSize_) { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); return kIOReturnNotReady; }
+    if (!os_ || !fbAper_ || !fwBufSize_) {
+        phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_);
+        phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN autonomous stage skipped: prerequisites unavailable (fwbuf=%u)", fwBufSize_);
+        return kIOReturnNotReady;
+    }
     uint8_t *raw = static_cast<uint8_t *>(IOMalloc(kPhxVcnFwRawSize));
     if (!raw) { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); return kIOReturnNoMemory; }
     size_t written = 0;
@@ -2982,6 +2986,10 @@ IOReturn PhxBringup::vcnAutoBringup() {
             }
         }
     }
+    else {
+        phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN autonomous stage rejected: verify=%u written=%u fwbuf=%u slot=0x%x",
+                   static_cast<unsigned>(verified), static_cast<unsigned>(written), fwBufSize_, kVcnFwSlot);
+    }
     bzero(raw, kPhxVcnFwRawSize);
     IOFree(raw, kPhxVcnFwRawSize);
     if (result == kIOReturnSuccess) {
@@ -2995,9 +3003,12 @@ IOReturn PhxBringup::vcnAutoBringup() {
               __atomic_load_n(&vcnHw_.arenaSource_, __ATOMIC_ACQUIRE),
               __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), kPhxVcnFwRawSize);
     } else { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); }
+    if (result != kIOReturnSuccess)
+        phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN autonomous stage failed: rc=0x%x", static_cast<unsigned>(result));
     return result;
 #else
     phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_);
+    phx_os_log(os_, PHX_OS_LOG_INFO, "v2: VCN autonomous stage skipped: embedded firmware unavailable");
     return kIOReturnUnsupported;
 #endif
 }
