@@ -456,7 +456,7 @@ bool PhxBringup::start(IOService *provider) {
     gpuVmOff = PE_parse_boot_argn("-phxvcn_gpuvm_off", &dummy, sizeof(dummy));
     bar0 = PE_parse_boot_argn("-phxvcn_bar0", &dummy, sizeof(dummy));
     vcnAutoArgs_ = {globalOff, globalOff, vcnOff, gpuVmOff != 0, bar0 != 0};
-    vcnAutoState_.useBar0 = bar0 != 0 || gpuVmOff != 0;
+    vcnAutoState_.useBar0 = bar0 != 0;
     vcn_.setGate(vcnGate_ != 0);
     // debug.phx_vcn_gpuvm is DEFAULT 0 in Stage 1/2: the dynamic BO mode (selectors 130/131, F_GPUVM_BO) fails
     // closed with Unsupported until a root writes the sysctl (Stage 3 only, with explicit owner approval).
@@ -2977,26 +2977,37 @@ IOReturn PhxBringup::vcnAutoBringup() {
     const phx::vcn::FirmwareResult verified = phx::vcn::phx_vcn_fw_decompress_and_verify(
         phx_vcn_fw_zblob, kPhxVcnFwCompressedSize, raw, kPhxVcnFwRawSize, kPhxVcnFwSha256, &written);
     IOReturn result = kIOReturnError;
+    phx::Status identityStatus = phx::Status::NotReady;
     constexpr uint32_t kVcnFwSlot = 0x900000u;
-    if (verified == phx::vcn::FirmwareResult::Ok && written == kPhxVcnFwRawSize &&
-        kVcnFwSlot + written <= fwBufSize_) {
+    uint32_t payloadOff = 0, payloadSize = 0;
+    const bool parsed = verified == phx::vcn::FirmwareResult::Ok && written == kPhxVcnFwRawSize &&
+        phx::vcn::phx_vcn_fw_parse_payload(raw, written, &payloadOff, &payloadSize);
+    if (parsed && static_cast<uint64_t>(kVcnFwSlot) + payloadSize <= fwBufSize_) {
         // Select the high-UMA arena before creating the coherent identity.  The
         // rescue -phxvcn_bar0 path is the only reason to retain the BAR0 carve-out.
         __atomic_store_n(&vcnHw_.arenaSource_, vcnAutoState_.useBar0 ? 0 : 1, __ATOMIC_RELEASE);
-        result = fwStage(kVcnFwSlot, raw, static_cast<uint32_t>(written));
+        result = fwStage(kVcnFwSlot, raw + payloadOff, payloadSize);
         if (result == kIOReturnSuccess) {
             uint64_t out[4] = {};
-            result = loadIpFw(phx_vcn40::kPspFwTypeVcn, kVcnFwSlot, static_cast<uint32_t>(written), out);
-            if (result == kIOReturnSuccess && out[0] == 0) {
-                (void)vcnHw_.initCoherentIdentity();
-            } else if (result == kIOReturnSuccess) {
-                result = kIOReturnError;
+            result = loadIpFw(phx_vcn40::kPspFwTypeVcn, kVcnFwSlot, payloadSize, out);
+            if (result == kIOReturnSuccess && out[0] == 0 && (out[2] | out[3]) != 0 && vcn_.firmwareLoaded()) {
+                identityStatus = vcnHw_.initCoherentIdentity();
+                if (identityStatus != phx::Status::Ok) result = kIOReturnError;
+            } else {
+                phx_os_log(os_, PHX_OS_LOG_ERROR,
+                           "v2: VCN autonomous LOAD_IP_FW rejected (rc=0x%x psp=0x%x mc=0x%llx loaded=%u)",
+                           static_cast<unsigned>(result), static_cast<unsigned>(out[0]),
+                           static_cast<unsigned long long>((out[3] << 32) | out[2]),
+                           vcn_.firmwareLoaded() ? 1u : 0u);
+                if (result == kIOReturnSuccess) result = kIOReturnError;
             }
         }
     }
     else {
-        phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN autonomous stage rejected: verify=%u written=%u fwbuf=%u slot=0x%x",
-                   static_cast<unsigned>(verified), static_cast<unsigned>(written), fwBufSize_, kVcnFwSlot);
+        phx_os_log(os_, PHX_OS_LOG_ERROR,
+                   "v2: VCN autonomous stage rejected: verify=%u written=%u parsed=%u payload_off=%u payload_size=%u fwbuf=%u",
+                   static_cast<unsigned>(verified), static_cast<unsigned>(written), parsed ? 1u : 0u,
+                   payloadOff, payloadSize, fwBufSize_);
     }
     bzero(raw, kPhxVcnFwRawSize);
     IOFree(raw, kPhxVcnFwRawSize);
@@ -3007,12 +3018,14 @@ IOReturn PhxBringup::vcnAutoBringup() {
         vcn_.setGate(true);
         vcn_.setGpuVmGate(__atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE) != 0);
         publishVcnProps();
-        IOLog("PhxBringup: VCN autonomous staging complete (arena_source=%d gpuvm=%d fw_bytes=%u)\n",
+        IOLog("PhxBringup: VCN autonomous staging complete (arena_source=%d gpuvm=%d payload_off=%u payload_bytes=%u identity=%u)\n",
               __atomic_load_n(&vcnHw_.arenaSource_, __ATOMIC_ACQUIRE),
-              __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), kPhxVcnFwRawSize);
-        phx_os_log(os_, PHX_OS_LOG_INFO, "v2: VCN autonomous stage complete (arena=%u gpuvm=%u bytes=%u)",
+              __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), payloadOff, payloadSize,
+              static_cast<unsigned>(identityStatus));
+        phx_os_log(os_, PHX_OS_LOG_INFO, "v2: VCN autonomous stage complete (arena=%u gpuvm=%u payload_off=%u payload_bytes=%u identity=%u)",
                    __atomic_load_n(&vcnHw_.arenaSource_, __ATOMIC_ACQUIRE),
-                   __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), kPhxVcnFwRawSize);
+                   __atomic_load_n(&vcnGpuVmGate_, __ATOMIC_ACQUIRE), payloadOff, payloadSize,
+                   static_cast<unsigned>(identityStatus));
     } else { phx::vcn::PhxVcnAutoBootPolicy{}.fail(&vcnAutoState_); }
     if (result != kIOReturnSuccess)
         phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN autonomous stage failed: rc=0x%x", static_cast<unsigned>(result));

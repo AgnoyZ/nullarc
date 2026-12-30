@@ -12,22 +12,26 @@
 namespace phx { namespace vcn { namespace {
 struct AllocState { size_t live; };
 struct AllocHeader { size_t bytes; };
-voidpf zallocBounded(voidpf opaque,uInt count,uInt size){AllocState*s=static_cast<AllocState*>(opaque);if(!s||!count||!size||count>65536u/size)return Z_NULL;size_t bytes=static_cast<size_t>(count)*size;if(bytes>65536u-s->live-sizeof(AllocHeader))return Z_NULL;
+static constexpr size_t kZallocCap = 131072u;
+voidpf zallocBounded(voidpf opaque,uInt count,uInt size){AllocState*s=static_cast<AllocState*>(opaque);if(!s||!count||!size||count>(kZallocCap-sizeof(AllocHeader))/size)return Z_NULL;const size_t bytes=static_cast<size_t>(count)*size;const size_t total=bytes+sizeof(AllocHeader);if(total>kZallocCap||s->live>kZallocCap-total)return Z_NULL;
 #ifdef KERNEL
-void*p=IOMalloc(bytes);
+void*p=IOMalloc(total);
 #else
-void*p=malloc(bytes);
+void*p=malloc(total);
 #endif
-if(!p)return Z_NULL;AllocHeader*h=static_cast<AllocHeader*>(p);h->bytes=bytes;if(s)s->live+=bytes+sizeof(*h);return h+1;}
-void zfreeBounded(voidpf opaque,voidpf p){if(!p)return;AllocState*s=static_cast<AllocState*>(opaque);AllocHeader*h=static_cast<AllocHeader*>(p)-1;if(s&&s->live>=h->bytes+sizeof(*h))s->live-=h->bytes+sizeof(*h);
+if(!p)return Z_NULL;AllocHeader*h=static_cast<AllocHeader*>(p);h->bytes=total;s->live+=total;return h+1;}
+void zfreeBounded(voidpf opaque,voidpf p){if(!p)return;AllocState*s=static_cast<AllocState*>(opaque);AllocHeader*h=static_cast<AllocHeader*>(p)-1;const size_t total=h->bytes;if(s&&s->live>=total)s->live-=total;
 #ifdef KERNEL
-IOFree(h,h->bytes+sizeof(*h));
+IOFree(h,total);
 #else
 free(h);
 #endif
 }
+uint32_t readLe16(const uint8_t *raw,size_t offset){return static_cast<uint32_t>(raw[offset])|(static_cast<uint32_t>(raw[offset+1])<<8);}
+uint32_t readLe32(const uint8_t *raw,size_t offset){return static_cast<uint32_t>(raw[offset])|(static_cast<uint32_t>(raw[offset+1])<<8)|(static_cast<uint32_t>(raw[offset+2])<<16)|(static_cast<uint32_t>(raw[offset+3])<<24);}
 bool token(const char*p,size_t n,const char*s){size_t i=0;while(i<n&&s[i]&&p[i]==s[i])++i;return i==n&&s[i]=='\0';}
 }
+bool phx_vcn_fw_parse_payload(const uint8_t*raw,size_t rawLen,uint32_t*outPayloadOffset,uint32_t*outPayloadSize){if(outPayloadOffset)*outPayloadOffset=0;if(outPayloadSize)*outPayloadSize=0;if(!raw||!outPayloadOffset||!outPayloadSize||rawLen<32)return false;const uint32_t sizeBytes=readLe32(raw,0),headerSizeBytes=readLe32(raw,4),ipMajor=readLe16(raw,12),ipMinor=readLe16(raw,14),ucodeSizeBytes=readLe32(raw,20),ucodeArrayOffsetBytes=readLe32(raw,24);if(sizeBytes!=rawLen||headerSizeBytes<32||ipMajor!=4||ipMinor!=0||ucodeArrayOffsetBytes<headerSizeBytes||(ucodeArrayOffsetBytes&3u)!=0||ucodeSizeBytes==0||(ucodeSizeBytes&3u)!=0||static_cast<uint64_t>(ucodeArrayOffsetBytes)+ucodeSizeBytes>rawLen)return false;*outPayloadOffset=ucodeArrayOffsetBytes;*outPayloadSize=ucodeSizeBytes;return true;}
 FirmwareResult phx_vcn_fw_decompress_and_verify(const uint8_t*in,size_t n,uint8_t*out,size_t expected,const uint8_t hash[32],size_t*written){if(written)*written=0;if(!in||!out||!expected||!hash||!written||n>0xffffffffu||expected>0xffffffffu)return FirmwareResult::Invalid;z_stream stream={};AllocState alloc={0};stream.zalloc=zallocBounded;stream.zfree=zfreeBounded;stream.opaque=&alloc;stream.next_in=const_cast<Bytef*>(in);stream.avail_in=static_cast<uInt>(n);stream.next_out=out;stream.avail_out=static_cast<uInt>(expected);int init=inflateInit(&stream);if(init!=Z_OK){memset(out,0,expected);return init==Z_MEM_ERROR?FirmwareResult::Allocation:FirmwareResult::Inflate;}int status=inflate(&stream,Z_FINISH);bool valid=status==Z_STREAM_END&&stream.total_out==expected&&stream.total_in==n;inflateEnd(&stream);if(!valid){memset(out,0,expected);return status==Z_STREAM_END?FirmwareResult::Size:FirmwareResult::Inflate;}uint8_t digest[32];
 #ifdef KERNEL
 SHA256_CTX ctx;SHA256_Init(&ctx);SHA256_Update(&ctx,out,expected);SHA256_Final(digest,&ctx);
