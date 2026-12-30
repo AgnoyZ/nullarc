@@ -53,7 +53,7 @@ class PhxCPPCTests(unittest.TestCase):
 
     def test_opt_in_defaults_and_guards(self):
         # Verified production defaults are EPP/max 160, with rescue boot arguments parsed at start.
-        self.assertIn('static int gSupported = 0, gEpp = 160, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;', TEXT)
+        self.assertIn('static int gSupported = 0, gEpp = 128, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;', TEXT)
         self.assertIn('PE_parse_boot_argn("-phxdytc"', TEXT)
         for handler, guard in (('handleEnable', 'if (v != 1 || !gSupported || gPhxOff)'),
                                 ('handleApply', 'if (v != 1 || !gSupported || gPhxOff)'),

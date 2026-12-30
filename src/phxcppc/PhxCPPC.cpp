@@ -62,7 +62,7 @@ struct CpuSnap {
 };
 static CpuSnap gSnap[kMaxCpus], gSnap2[kMaxCpus];
 static volatile SInt32 gNcpu = 0;
-static int gSupported = 0, gEpp = 160, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;
+static int gSupported = 0, gEpp = 128, gMin = -1, gMax = 160, gApplied = 0, gEnabled = 0;
 static bool gPhxOff = false, gPmfOff = false;
 static phx::RescueOptions gRescue;
 static IOLock *gLock = nullptr;
@@ -659,6 +659,27 @@ void PhxCPPC::late(thread_call_param_t self, thread_call_param_t) {
     me->registered = true;
     IOLockLock(gLock);
     snapshot(gSnap);
+    // Apply the shared policy only from this delayed, sleepable callback.  CPPC
+    // writes are therefore kept out of the early IOService start path.
+    phx::PolicyConfig policyConfig;
+    policyConfig.epp = gEpp;
+    policyConfig.maxPerformance = gMax;
+    phx::Policy bootPolicy(gRescue, policyConfig, false);
+    const phx::PolicyAction bootAction = bootPolicy.boot(0);
+    if (bootAction.applyCppc && gSupported) {
+        WriteOp enable = {1, 0, 0, false, false};
+        mp_rendezvous_no_intrs(writeOne, &enable);
+        snapshot(gSnap);
+        const uint64_t cap = gSnap[0].cap1;
+        const int lowest = static_cast<int>(cap & 0xff), highest = static_cast<int>((cap >> 24) & 0xff);
+        if (gMax >= lowest && gMax <= highest && gEpp >= 0 && gEpp <= 255) {
+            uint64_t value = static_cast<uint64_t>(gMax) | (static_cast<uint64_t>(gEpp) << 24);
+            WriteOp request = {2, value, ~(0xffull | 0xff000000ull), false, false};
+            mp_rendezvous_no_intrs(writeOne, &request);
+            gApplied = 1;
+        }
+        snapshot(gSnap);
+    }
     IOLockUnlock(gLock);
     const uint64_t c1 = gSnap[0].cap1, r = gSnap[0].req;
     gEnabled = (gSnap[0].en & 1) ? 1 : 0;
@@ -675,6 +696,10 @@ bool PhxCPPC::start(IOService *provider) {
     char dytcArg[16] = {};
     uint32_t rescueFlag = 0;
     gRescue.phxOff = PE_parse_boot_argn("-phxoff", &rescueFlag, sizeof(rescueFlag));
+    const bool pmOff = PE_parse_boot_argn("-phxpm_off", &rescueFlag, sizeof(rescueFlag));
+    const bool selfStartOff = PE_parse_boot_argn("-phxselfstart_off", &rescueFlag, sizeof(rescueFlag));
+    gRescue.pmOff = pmOff;
+    gRescue.selfStartOff = selfStartOff;
     gRescue.pmfOff = PE_parse_boot_argn("-phxpmf_off", &rescueFlag, sizeof(rescueFlag));
     if (PE_parse_boot_argn("-phxdytc", dytcArg, sizeof(dytcArg))) {
         char assembled[32] = "-phxdytc=";
@@ -683,6 +708,8 @@ bool PhxCPPC::start(IOService *provider) {
             assembled[offset + i] = dytcArg[i];
         gRescue = phx::RescueOptions::parse(assembled);
         gRescue.phxOff = PE_parse_boot_argn("-phxoff", &rescueFlag, sizeof(rescueFlag));
+        gRescue.pmOff = pmOff;
+        gRescue.selfStartOff = selfStartOff;
         gRescue.pmfOff = PE_parse_boot_argn("-phxpmf_off", &rescueFlag, sizeof(rescueFlag));
     }
     gPhxOff = gRescue.phxOff;

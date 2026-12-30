@@ -45,6 +45,14 @@ RescueOptions RescueOptions::parse(const char *args) {
             result.phxOff = true;
             continue;
         }
+        if (tokenEquals(start, length, "-phxpm_off")) {
+            result.pmOff = true;
+            continue;
+        }
+        if (tokenEquals(start, length, "-phxselfstart_off")) {
+            result.selfStartOff = true;
+            continue;
+        }
         if (tokenEquals(start, length, "-phxpmf_off")) {
             result.pmfOff = true;
             continue;
@@ -93,7 +101,7 @@ PolicyAction Policy::boot(uint64_t) {
     if (booted_)
         return action;
     booted_ = true;
-    if (options_.phxOff)
+    if (options_.phxOff || options_.pmOff || options_.selfStartOff)
         return action;
     action.applyCppc = config_.cppcEnable;
     action.applyBoost = config_.boost;

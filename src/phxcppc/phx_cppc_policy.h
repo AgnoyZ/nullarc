@@ -13,6 +13,8 @@ enum class PowerSource : uint8_t { Unknown, AC, Battery };
 
 struct RescueOptions {
     bool phxOff = false;
+    bool pmOff = false;
+    bool selfStartOff = false;
     bool pmfOff = false;
     DytcMode dytc = DytcMode::Keep;
     bool dytcRequested = false;
@@ -26,7 +28,7 @@ struct RescueOptions {
 struct PolicyConfig {
     bool cppcEnable = true;
     bool boost = true;
-    int epp = 160;
+    int epp = 128;
     int minPerformance = -2;
     int maxPerformance = 160;
     bool pmfObservational = true;
@@ -41,7 +43,7 @@ struct PolicyAction {
     bool powerTransition = false;
     PowerSource source = PowerSource::Unknown;
     DytcMode dytc = DytcMode::Keep;
-    int epp = 160;
+    int epp = 128;
     int minPerformance = -2;
     int maxPerformance = -2;
 };
