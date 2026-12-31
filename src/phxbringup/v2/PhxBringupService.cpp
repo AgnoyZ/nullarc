@@ -873,7 +873,7 @@ IOReturn PhxBringup::writeReg(uint32_t reg, uint32_t value, uint32_t *readback) 
     if ((static_cast<uint64_t>(reg) + 1) * 4 > mmio_->getLength()) return kIOReturnBadArgument;
     phx_os_mmio_write(os_, reg, value);
     __asm__ __volatile__("mfence" ::: "memory");
-    *readback = phx_os_mmio_read(os_, reg);
+    if (readback) *readback = phx_os_mmio_read(os_, reg);
     return kIOReturnSuccess;
 }
 
@@ -2158,6 +2158,14 @@ void PhxBringup::publishProps() {
     setProperty("phx-debug", debug_);
     setProperty("phx-fb-aper-phys", static_cast<unsigned long long>(fbAperPhys_), 64);
     setProperty("phx-fb-aper-len", static_cast<unsigned long long>(fbAperLen_), 64);
+    {
+        const PE_Video &v = PE_state.video;
+        const uint64_t bootFbBytes = (v.v_rowBytes && v.v_height)
+            ? static_cast<uint64_t>(v.v_rowBytes) * static_cast<uint64_t>(v.v_height) : 0ull;
+        setProperty("phx-bootfb-bytes", static_cast<unsigned long long>(bootFbBytes), 64);
+        setProperty("phx-bootfb-width", static_cast<unsigned long long>(v.v_width), 32);
+        setProperty("phx-bootfb-height", static_cast<unsigned long long>(v.v_height), 32);
+    }
     setProperty("phx-startup", static_cast<unsigned long long>(0), 32);
     publishGfxoffProps();
     publishCtxRecoveryProps();
