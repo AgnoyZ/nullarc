@@ -4160,7 +4160,8 @@ static uint32_t nv_sem_gep_result_element(const nvmtl_air_sem_module_t *mod,
         if (i == 0u) continue;
         const nvmtl_air_sem_type_t *ct = &mod->types[cur];
         if (ct->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
-            if (!nv_sem_type_is_int(mod, it, 32u) ||
+            if (ct->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS ||
+                !nv_sem_type_is_int(mod, it, 32u) ||
                 idx->kind != NVMTL_AIR_SEM_VALUE_CONSTANT || idx->index >= mod->const_count)
                 return NVMTL_AIR_SEM_NO_INDEX;
             const nvmtl_air_sem_const_t *ic = &mod->constants[idx->index];
@@ -9582,8 +9583,14 @@ static int nv_tb_gep_type(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
         nv_tb_putc(tb, ']');
         return NVMTL_AIR_DECODE_OK;
     }
+    if (!nv_sem_type_kind_is_value(t->kind))
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if (t->kind != NVMTL_AIR_SEM_TYPE_STRUCT) return nv_tb_type(tb, mod, tid);
-    if (t->is_named || t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS)
+    /* GEP source types may be identified LLVM structs. The decoder keeps the
+     * bounded body and field types but not the source-level identified name,
+     * so print the equivalent literal aggregate type here. */
+    if (t->is_named > 1u || t->is_packed > 1u ||
+        t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     nv_tb_puts(tb, t->is_packed ? "<{ " : "{ ");
     for (uint32_t i = 0u; i < t->field_count; i++) {
@@ -10340,7 +10347,16 @@ static int nv_tb_inst_line(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
         if (nv_tb_type(tb, mod, in->type_id))
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         const char *dname = nv_tb_find_decl_name(mod, cv->index);
-        if (dname && strncmp(dname, "air.convert.", 12u) == 0)
+        const int dot = dname && strcmp(dname, "air.dot.v4f32") == 0;
+        const int fmax = dname && strcmp(dname, "air.fast_fmax.f32") == 0;
+        if ((dot || fmax) &&
+            (ft->param_count != 2u || ft->param_types[0] != ft->param_types[1] ||
+             mod->types[in->type_id].kind != NVMTL_AIR_SEM_TYPE_FLOAT ||
+             mod->types[in->type_id].float_bits != 32u ||
+             (dot ? !nv_sem_type_is_vec4f32(mod, ft->param_types[0])
+                  : ft->param_types[0] != in->type_id)))
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        if (dot || fmax || (dname && strncmp(dname, "air.convert.", 12u) == 0))
             nv_tb_printf(tb, " @%s(", dname);
         else
             nv_tb_printf(tb, " @f%u(", cv->index);

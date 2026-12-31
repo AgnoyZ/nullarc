@@ -5,7 +5,9 @@
 #endif
 #include "nvmtl_air_decode.h"
 #include "nvmtl_air_gateway.h"
+#include "nvmtl_air_nir_abi.h"
 #include <dirent.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -153,7 +155,9 @@ static void bw_def_encoding(bw_t *w, unsigned encoding)
 #define TY_PACKED_VARYINGS 48u
 #define TY_V4I32 49u
 #define TY_PACKED_VARYINGS_3 50u
-#define TY_TYPE_EXT_COUNT 51u
+#define TY_FUNC_DOT 51u
+#define TY_FUNC_MAX 52u
+#define TY_TYPE_EXT_COUNT 53u
 #define TY_TYPE_LEGACY_COUNT 21u
 
 typedef struct {
@@ -233,11 +237,12 @@ typedef struct {
     uint32_t blocks;
     const crec_t *local_consts;
     uint32_t nlocal_records;
+    uint32_t named_gep;
     uint32_t abbrev_gep;
     uint32_t global_f32;
 } call_spec_t;
 
-static void emit_extended_types(bw_t *w)
+static void emit_extended_types(bw_t *w, uint32_t named_gep)
 {
     blk_t b = bw_begin_block(w, 2u, 17u, 2u);
     uint64_t ne[1] = { TY_TYPE_EXT_COUNT }; bw_rec(w, 2u, 1u, ne, 1u);
@@ -265,7 +270,9 @@ static void emit_extended_types(bw_t *w)
     { uint64_t o[]={4u,TY_I1}; bw_rec(w,2u,12u,o,2u); }
     { uint64_t o[]={1u}; bw_rec(w,2u,25u,o,1u); }
     { uint64_t o[]={TY_F32,1u}; bw_rec(w,2u,8u,o,2u); }
-    { uint64_t o[]={0u,TY_V4F32,TY_I32}; bw_rec(w,2u,18u,o,3u); }
+    if (named_gep) bw_rec_chars(w, 2u, 19u, "Uniforms");
+    bw_rec(w, 2u, named_gep ? 20u : 18u,
+           (uint64_t[]){0u, TY_V4F32, TY_I32}, 3u);
     { uint64_t o[]={4u,TY_F32}; bw_rec(w,2u,11u,o,2u); }
     { uint64_t o[]={0u,TY_VOID,TY_I32,TY_I32}; bw_rec(w,2u,21u,o,4u); }
     { uint64_t o[]={0u,TY_VOID,TY_F32,TY_F32}; bw_rec(w,2u,21u,o,4u); }
@@ -297,6 +304,8 @@ static void emit_extended_types(bw_t *w)
     bw_rec(w, 2u, 18u, (uint64_t[]){ 1u, TY_V4F32, TY_V2F32 }, 3u);
     bw_rec(w, 2u, 12u, (uint64_t[]){ 4u, TY_I32 }, 2u);
     bw_rec(w, 2u, 18u, (uint64_t[]){ 1u, TY_V4F32, TY_V2F32, TY_F32 }, 4u);
+    bw_rec(w, 2u, 21u, (uint64_t[]){0u, TY_F32, TY_V4F32, TY_V4F32}, 4u);
+    bw_rec(w, 2u, 21u, (uint64_t[]){0u, TY_F32, TY_F32, TY_F32}, 4u);
     /* The type table uses append-only entries, but forward references are
      * only legal through pointer records. Functions follow their parameter
      * types and are therefore emitted after all value types. */
@@ -565,7 +574,7 @@ static void build_call_fixture(bw_t *w, const call_spec_t *s)
     blk_t mod = bw_begin_block(w, 2u, 8u, 2u);
     { uint64_t v[1] = { 2u }; bw_rec(w, 2u, 1u, v, 1u); }
     bw_rec_chars(w, 2u, 2u, "air64-apple-macosx15.0.0");
-    emit_extended_types(w);
+    emit_extended_types(w, s->named_gep);
     emit_attr_blocks_call(w, s);
     const uint32_t module_values = 2u + s->global_f32;
     if (s->global_f32) {
@@ -863,6 +872,28 @@ static void test_abbrev_gep(void)
     s.abbrev_gep = 1u;
     run_sem_expect(&s, tracks_flags, 0,
                    "getelementptr inbounds { <4 x float>, i32 }, ptr addrspace(1) %0, i32 0, i32 1", 0u);
+    s.named_gep = 1u;
+    run_sem_expect(&s, tracks_flags, 0,
+                   "getelementptr inbounds { <4 x float>, i32 }, ptr addrspace(1) %0, i32 0, i32 1", 0u);
+    bw_t wire;
+    build_call_fixture(&wire, &s);
+    nvmtl_air_decode_info_t info;
+    nvmtl_air_decode_error_t err;
+    nvmtl_air_sem_module_t *mod = calloc(1u, sizeof *mod);
+    CHECK(mod != NULL);
+    if (!mod) return;
+    EQ(decode_call_local(&wire, tracks_flags, &info, mod, &err), 0);
+    char text[8192];
+    size_t len = 0u;
+    mod->types[TY_STRUCT_V4F_I32].field_types[0] = TY_STRUCT_V4F_I32;
+    EQ(nvmtl_air_decode_to_text(mod, text, sizeof text, &len, &err),
+       NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE);
+    CHECK(!len && !text[0]);
+    mod->types[TY_STRUCT_V4F_I32].field_types[0] = TY_V4F32;
+    mod->functions[0].insts[0].operands[0].index = s.entry_params;
+    EQ(nvmtl_air_decode_to_text(mod, text, sizeof text, &len, &err),
+       NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE);
+    free(mod);
     body[0].ops[0] = 2u; /* Standalone nusw cannot be emitted by this subset. */
     run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, NULL, 43u);
     body[0].ops[0] = 7u;
@@ -871,6 +902,104 @@ static void test_abbrev_gep(void)
     run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 43u);
     body[0].nops = 7u;
     run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT, NULL, 43u);
+}
+
+static void test_air_math_names(void)
+{
+    cgroup_t groups[] = { grp_benign_decl(), grp_benign_call() };
+    crec_t body[] = {
+        {34u, 6u, {0u, 0x8000u, TY_FUNC_DOT, 0u, 4u, 5u}, 56u, 1u},
+        {10u, 0u, {0u}, 0u, 0u}
+    };
+    call_spec_t s;
+    base_spec_local(&s, groups, 2, body, 2);
+    s.entry_params = 2u;
+    s.entry_type = TY_FUNC_VOID_2V4F32;
+    s.decl_type = TY_FUNC_DOT;
+    s.decl_name = "air.dot.v4f32";
+    run_sem_expect(&s, tracks_flags, 0, "call float @air.dot.v4f32(", 0u);
+    s.decl_name = "air.dot.v4f32.extra";
+    run_sem_expect(&s, tracks_flags, 0, "call float @f0(", 0u);
+    body[0].ops[2] = TY_FUNC_MAX;
+    s.decl_type = TY_FUNC_MAX;
+    s.entry_type = TY_FUNC_VOID_2F32;
+    s.decl_name = "air.fast_fmax.f32";
+    run_sem_expect(&s, tracks_flags, 0, "call float @air.fast_fmax.f32(", 0u);
+    s.decl_name = "air.dot.v4f32";
+    bw_t wire;
+    build_call_fixture(&wire, &s);
+    nvmtl_air_decode_info_t info;
+    nvmtl_air_decode_error_t err;
+    nvmtl_air_sem_module_t *mod = calloc(1u, sizeof *mod);
+    CHECK(mod != NULL);
+    if (!mod) return;
+    EQ(decode_call_local(&wire, tracks_flags, &info, mod, &err), 0);
+    char text[8192];
+    size_t len = 0u;
+    EQ(nvmtl_air_decode_to_text(mod, text, sizeof text, &len, &err),
+       NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE);
+    CHECK(!len && !text[0]);
+    free(mod);
+}
+
+static const char shader_math[] =
+    "define <4 x float> @shade(ptr addrspace(1) %0) {\n"
+    "entry:\n"
+    "  %1 = getelementptr { i32, <4 x float> }, ptr addrspace(1) %0, i32 0, i32 1\n"
+    "  %2 = load <4 x float>, ptr addrspace(1) %1, align 16\n"
+    "  %3 = call float @air.dot.v4f32(<4 x float> %2, <4 x float> %2)\n"
+    "  %4 = call float @air.fast_fmax.f32(float %3, float 0x00000000)\n"
+    "  %5 = insertelement <4 x float> zeroinitializer, float %4, i32 0\n"
+    "  ret <4 x float> %5\n"
+    "}\n"
+    "!air.fragment = !{!4}\n"
+    "!0 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 2, i32 1, !\"air.read\", "
+         "!\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 32, "
+         "!\"air.arg_type_align_size\", i32 16, !\"air.arg_type_name\", !\"Params\", "
+         "!\"air.arg_name\", !\"params\"}\n"
+    "!1 = !{!0}\n"
+    "!2 = !{!\"air.render_target\", i32 0, !\"air.arg_type_name\", !\"float4\"}\n"
+    "!3 = !{!2}\n"
+    "!4 = !{ptr @shade, !3, !1}\n";
+
+static void test_air_math_frontend(const char *path)
+{
+    void *lib = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+    if (!lib) fprintf(stderr, "frontend: %s\n", dlerror());
+    CHECK(lib != NULL);
+    if (!lib) return;
+    int (*compile)(const char *, const nullarc_air_nir_graphics_opts_t *,
+                   nullarc_air_nir_graphics_result_t *) = dlsym(lib, "nullarc_air_nir_compile_graphics");
+    void (*release)(nullarc_air_nir_graphics_result_t *) = dlsym(lib, "nullarc_air_nir_free_graphics_result");
+    CHECK(compile && release);
+    if (compile && release) {
+        const nullarc_air_nir_graphics_opts_t opts = {
+            sizeof opts, NULLARC_AIR_NIR_STAGE_FRAGMENT, 32u, 0u
+        };
+        nullarc_air_nir_graphics_result_t result;
+        const int rc = compile(shader_math, &opts, &result);
+        if (rc) fprintf(stderr, "frontend: %s\n", result.diagnostic);
+        EQ(rc, NULLARC_AIR_NIR_OK);
+        CHECK(result.isa && result.isa_bytes >= 4u && result.wave_size == 32u);
+        if (result.isa && result.isa_bytes >= 4u) {
+            uint32_t end;
+            memcpy(&end, result.isa + result.isa_bytes - 4u, sizeof end);
+            EQ(end, 0xbfb00000u);
+        }
+        release(&result);
+
+        char malformed[sizeof shader_math];
+        memcpy(malformed, shader_math, sizeof malformed);
+        char *field = strstr(malformed, "i32 0, i32 1\n");
+        CHECK(field != NULL);
+        if (field) {
+            field[strlen("i32 0, i32 ")] = '2';
+            CHECK(compile(malformed, &opts, &result) != NULLARC_AIR_NIR_OK);
+            CHECK(!result.isa && !result.isa_bytes);
+            release(&result);
+        }
+    }
+    dlclose(lib);
 }
 
 static void test_float_and_varyings(void)
@@ -1311,7 +1440,7 @@ static void test_gateway_options_family(void)
     expect_gateway_plumbing(&w, tex, 34u);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     EQ(sizeof(nvmtl_air_sem_inst_t),84u); EQ(sizeof(nvmtl_air_sem_function_t),7480u); EQ(sizeof(nvmtl_air_sem_module_t),1285152u);
     CHECK(NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI != 0u);
     CHECK(NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL != 0u);
@@ -1346,6 +1475,8 @@ int main(void) {
     test_instruction_overflow_pool();
     test_typed_memory();
     test_abbrev_gep();
+    test_air_math_names();
+    if (argc > 1) test_air_math_frontend(argv[1]);
     test_float_and_varyings();
     test_local_constant_records();
     test_phi_diamond_family();
