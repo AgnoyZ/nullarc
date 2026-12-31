@@ -1471,7 +1471,16 @@ static nvmtl_g1_exec_status g1_emit_vs_user_data(nvmtl_gfx11_ib *ib,
         }
     }
 
-    if (vs->user_sgpr_count == 6u && vs->vs_has_attr_ring) {
+    if (vs->user_sgpr_count == 10u && vs->vs_has_attr_ring) {
+        /* Three direct buffer addresses followed by the attribute-ring V#. */
+        for (uint32_t i = 0; i < 3u; i++) {
+            const uint64_t va = aux->vs_direct_buffer_va[i];
+            ud[2u * i] = (uint32_t)va;
+            ud[2u * i + 1u] = (uint32_t)(va >> 32);
+        }
+        memcpy(ud + 6u, attr_vdesc, 4u * sizeof *ud);
+        cnt = 10u;
+    } else if (vs->user_sgpr_count == 6u && vs->vs_has_attr_ring) {
         /* Stage 3 Phase 9 gfx_vs_quad_pos_uv ABI: [0..1] split VS UBO BDA, [2..5] attr_ring V#. */
         const uint64_t vs_ubo = g1_select_vs_ubo_va(aux);
         ud[0] = (uint32_t)(vs_ubo & 0xFFFFFFFFull);
@@ -1691,6 +1700,17 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_pass(nvmtl_gfx11_ib *ib,
             g1_validate_ps_meta(ps) != NVMTL_G1_EXEC_OK) {
             res->status = NVMTL_G1_EXEC_ERR_SHADER_META;
             return res->status;
+        }
+        if (vs->user_sgpr_count == 10u && vs->vs_has_attr_ring) {
+            const nvmtl_g1_exec_draw_aux *aux = input->draw_aux ? &input->draw_aux[i] : NULL;
+            if (d->pipeline.archetype != NVMTL_G1_SHADER_AIR_NIR_GFX ||
+                vs->vs_param_exports != 1u || !aux ||
+                !g1_is_valid_va(aux->vs_direct_buffer_va[0], 4u) ||
+                !g1_is_valid_va(aux->vs_direct_buffer_va[1], 4u) ||
+                !g1_is_valid_va(aux->vs_direct_buffer_va[2], 16u)) {
+                res->status = NVMTL_G1_EXEC_ERR_SHADER_META;
+                return res->status;
+            }
         }
         if (vs->vs_param_exports > max_vs_params)
             max_vs_params = vs->vs_param_exports;

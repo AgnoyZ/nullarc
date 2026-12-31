@@ -633,7 +633,7 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_SECTION_NAME    32u  /* bytes, excluding NUL */
 #define NVMTL_AIR_SEM_MAX_SECTION_BYTES   128u /* cumulative per module */
 #define NVMTL_AIR_SEM_MAX_SOURCE_FILENAME 64u  /* bytes, excluding NUL */
-#define NVMTL_AIR_SEM_MAX_TEXT           4096u
+#define NVMTL_AIR_SEM_MAX_TEXT           8192u
 #define NVMTL_AIR_SEM_MAX_INSTRS         16u
 #define NVMTL_AIR_SEM_MAX_EXT_INSTRS     128u
 #define NVMTL_AIR_SEM_MAX_INST_OVERFLOW  512u

@@ -250,6 +250,7 @@ typedef struct {
     uint64_t ps_ubo_va;              /* Split PS uniform buffer BDA for USER_DATA_PS[0..1] (0 -> fallback to uniform_buf_va) */
     uint64_t set0_table_va;          /* Optional VMID B Set-0 descriptor table VA (if 0, inline T#/S# or default) */
     int      emit_inline_tex_sgprs;  /* 1 = pack P2 8-dw T# + 4-dw S# directly into PS USER_DATA_0..11 (G0.5 style) */
+    uint64_t vs_direct_buffer_va[3]; /* Strict AIR VS buffer addresses for USER_DATA_GS[0..5] */
 } nvmtl_g1_exec_draw_aux;
 
 /* Full execution inputs for one G1 compositor pass. */

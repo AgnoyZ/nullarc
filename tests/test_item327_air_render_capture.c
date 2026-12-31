@@ -1523,8 +1523,213 @@ static void test_fragment_with_unused_position(const char *root, const char *dyl
     }
 }
 
+static void capture_direct_pair(uint8_t *vs, size_t vs_bytes,
+                                const uint8_t *ps, size_t ps_bytes)
+{
+    char error[256] = {0};
+    nvmtl_air_render_pipeline_t *p = NULL;
+    set_frontend_env(NULL);
+    const int status = nvmtl_air_render_pipeline_create(vs, vs_bytes, ps, ps_bytes,
+                                                        &p, error, sizeof error);
+    CHECK_EQ(status, NVMTL_AIR_RENDER_OK);
+    if (status != NVMTL_AIR_RENDER_OK) {
+        fprintf(stderr, "direct pipeline: %s%c", error, 10);
+        return;
+    }
+    nvmtl_air_render_capture_t *c = NULL;
+    CHECK_EQ(nvmtl_air_render_capture_create(&c, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    void *target = aligned_alloc_block(4096u, 0x4000u);
+    CHECK_EQ(nvmtl_air_render_capture_resource_add(c, 1u, (uintptr_t)target, 0x4000u),
+             NVMTL_AIR_RENDER_OK);
+    CHECK_EQ(nvmtl_air_render_capture_begin_pass(c, 1u, REF_W, REF_H, REF_PITCH,
+             NVMTL_AIR_RENDER_FMT_BGRA8_UNORM, NVMTL_AIR_RENDER_LOAD_DONT_CARE,
+             NVMTL_AIR_RENDER_STORE_STORE, NULL, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    CHECK_EQ(nvmtl_air_render_capture_set_pipeline(c, p, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    void *buffers[4];
+    for (unsigned i = 0; i < 4u; i++) {
+        buffers[i] = aligned_alloc_block(256u, 256u);
+        CHECK_EQ(nvmtl_air_render_capture_resource_add(c, i + 2u, (uintptr_t)buffers[i], 256u),
+                 NVMTL_AIR_RENDER_OK);
+    }
+    CHECK_EQ(nvmtl_air_render_capture_resource_add(c, 6u, 0u, 256u), NVMTL_AIR_RENDER_ERR_ARG);
+    CHECK_EQ(nvmtl_air_render_capture_resource_add(c, 6u, UINT64_C(1) << 48, 256u),
+             NVMTL_AIR_RENDER_OK);
+    CHECK_EQ(nvmtl_air_render_capture_bind_buffer(c, NVMTL_AIR_RENDER_STAGE_FRAGMENT,
+             0u, 5u, 0u, 256u, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    for (unsigned i = 0; i < 2u; i++) {
+        CHECK_EQ(nvmtl_air_render_capture_bind_buffer(c, NVMTL_AIR_RENDER_STAGE_VERTEX,
+                 i, i + 2u, 0u, 256u, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    }
+    const struct { uint64_t id, offset; int expected; } attempts[] = {
+        {0u, 0u, NVMTL_AIR_RENDER_ERR_BIND_UNBOUND},
+        {4u, 208u, NVMTL_AIR_RENDER_ERR_BIND_BOUNDS},
+        {4u, 4u, NVMTL_AIR_RENDER_ERR_BIND_ALIGN},
+        {6u, 0u, NVMTL_AIR_RENDER_ERR_DRAW_PREP},
+        {4u, 16u, NVMTL_AIR_RENDER_OK},
+    };
+    for (unsigned i = 0; i < sizeof attempts / sizeof attempts[0]; i++) {
+        if (attempts[i].id != 0u) {
+            CHECK_EQ(nvmtl_air_render_capture_bind_buffer(c, NVMTL_AIR_RENDER_STAGE_VERTEX, 2u,
+                     attempts[i].id, attempts[i].offset, 256u, error, sizeof error), NVMTL_AIR_RENDER_OK);
+        }
+        CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE,
+                 0u, 3u, 1u, 0u, error, sizeof error), attempts[i].expected);
+        CHECK_EQ(nvmtl_air_render_capture_draw_count(c), attempts[i].expected == NVMTL_AIR_RENDER_OK);
+    }
+    CHECK_EQ(nvmtl_air_render_capture_end(c, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    CHECK_EQ(nvmtl_air_render_capture_validate(c, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    nvmtl_air_render_draw_record_t rec = {0};
+    CHECK_EQ(nvmtl_air_render_capture_draw_record(c, 0u, &rec), NVMTL_AIR_RENDER_OK);
+    CHECK_EQ(rec.vertex_buffer_count, 3u);
+    CHECK_EQ(rec.g1_emitted_attr_ring, 1u);
+    CHECK_EQ(rec.g1_draws_emitted, 1u);
+    for (unsigned i = 0; i < 3u; i++) {
+        uint32_t lo = 0u, hi = 0u, refs = 0u;
+        CHECK(pm4_gs_user_data_word(&rec, 10u, 2u * i, &lo));
+        CHECK(pm4_gs_user_data_word(&rec, 10u, 2u * i + 1u, &hi));
+        CHECK_EQ(((uint64_t)hi << 32) | lo, (uintptr_t)buffers[i] + (i == 2u ? 16u : 0u));
+        CHECK_EQ(rec.vertex_buffers[i].required, i == 2u ? 64u : 24u);
+        CHECK_EQ(nvmtl_air_render_capture_resource_refs(c, i + 2u, &refs), NVMTL_AIR_RENDER_OK);
+        CHECK_EQ(refs, 2u);
+    }
+    nvmtl_air_render_capture_destroy(c);
+    nvmtl_air_render_pipeline_destroy(p);
+    free(target);
+    for (unsigned i = 0; i < 4u; i++) free(buffers[i]);
+
+    const struct { size_t off; uint32_t value; } bad_layouts[] = {
+        {NVMTL_AIR_NVSC_OFF_N_ARG_SLOTS, 4u},
+        {NVMTL_AIR_NVSC_OFF_N_BUFFERS, 4u},
+        {NVMTL_AIR_NVSC_OFF_USER_SGPR_COUNT, 12u},
+        {NVMTL_AIR_NVSC_OFF_SCRATCH_PER_WAVE, NVMTL_AIR_RENDER_DIRECT_VS_MAX_SCRATCH + 256u},
+    };
+    for (unsigned i = 0; i < sizeof bad_layouts / sizeof bad_layouts[0]; i++) {
+        uint8_t *field = vs + bad_layouts[i].off;
+        const uint32_t saved = get32(field);
+        put32(field, bad_layouts[i].value);
+        p = NULL;
+        CHECK_EQ(nvmtl_air_render_pipeline_create(vs, vs_bytes, ps, ps_bytes, &p, error, sizeof error),
+                 NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT);
+        CHECK(p == NULL);
+        nvmtl_air_render_pipeline_destroy(p);
+        put32(field, saved);
+    }
+    const size_t old_text_len = get32(vs + NVMTL_AIR_NVSC_OFF_TEXT_LEN);
+    const size_t text_limit = NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES;
+    const size_t isa_offset = NVMTL_AIR_NVSC_HEADER_BYTES +
+                              get32(vs + NVMTL_AIR_NVSC_OFF_ENTRY_LEN) + old_text_len;
+    CHECK(old_text_len <= text_limit && isa_offset <= vs_bytes);
+    if (old_text_len <= text_limit && isa_offset <= vs_bytes) {
+        uint8_t *padded = malloc(vs_bytes + text_limit + 1u - old_text_len);
+        CHECK(padded != NULL);
+        if (padded) {
+            memcpy(padded, vs, isa_offset);
+            for (unsigned extra = 0; extra < 2u; extra++) {
+                const size_t pad = text_limit + extra - old_text_len;
+                memset(padded + isa_offset, ' ', pad);
+                memcpy(padded + isa_offset + pad, vs + isa_offset, vs_bytes - isa_offset);
+                put64(padded + NVMTL_AIR_NVSC_OFF_TEXT_LEN, text_limit + extra);
+                p = NULL;
+                CHECK_EQ(nvmtl_air_render_pipeline_create(padded, vs_bytes + pad, ps, ps_bytes,
+                         &p, error, sizeof error), extra ? NVMTL_AIR_RENDER_ERR_NVSC_SIZE
+                                                         : NVMTL_AIR_RENDER_OK);
+                CHECK(extra ? p == NULL : p != NULL);
+                nvmtl_air_render_pipeline_destroy(p);
+            }
+            free(padded);
+        }
+    }
+    CHECK_EQ(g_dlopen_calls, 0);
+    CHECK_EQ(g_forbidden_calls, 0);
+}
+
+static void test_direct_vertex(const char *root, const char *dylib)
+{
+    static const char entry[] = "direct_test_vertex";
+    static const char frag[] = "direct_test_fragment";
+    spec_t s;
+    fixture_t fx, ps;
+    make_direct_vertex(&s, entry);
+    build_fixture(&s, &fx);
+    CHECK(s.ninst > 16);
+    make_direct_fragment(&s, frag);
+    build_fixture(&s, &ps);
+    char cache[PATH_MAX];
+    case_dir(root, "direct_vertex", cache, sizeof cache);
+    uint8_t *nvsc[2] = {NULL, NULL};
+    size_t bytes[2] = {0, 0};
+    nvsc_fixture_t ps_nvsc[2] = {0};
+    nvmtl_air_strict_compile_result_t cr;
+    for (unsigned run = 0; run < 2; run++) {
+        set_frontend_env(dylib);
+        const int rc = nvmtl_air_strict_compile_expected(fx.data, fx.size, NVMTL_AIR_GATEWAY_STAGE_VERTEX,
+                                                         entry, cache, 0u, &cr);
+        CHECK_EQ(rc, NVMTL_AIR_GATEWAY_OK);
+        if (rc) {
+            fprintf(stderr, "direct vertex: rc=%d decoder=%d block=%u record=%u guard=%u native=%s%c",
+                    rc, cr.text.diag.decode_status, cr.text.diag.decode_block_id,
+                    cr.text.diag.decode_record_code, cr.text.diag.guard_reason, cr.native_error, 10);
+        } else {
+            CHECK(cr.text.gw.text_len > 4095u);
+            CHECK_EQ(cr.text.gw.source, run ? NVMTL_AIR_GATEWAY_SOURCE_WARM
+                                          : NVMTL_AIR_GATEWAY_SOURCE_COLD);
+            CHECK_EQ(cr.graphics.n_arg_slots, 3u);
+            CHECK_EQ(cr.graphics.user_sgprs, 10u);
+            CHECK_EQ(cr.graphics.attr_ring_sgpr_offset, 6u);
+            CHECK(cr.graphics.scratch_bytes_per_wave > 0u);
+            CHECK_EQ(nvmtl_air_strict_compile_serialize(&cr, &nvsc[run], &bytes[run]), 0);
+            if (run == 0u)
+                printf("EVIDENCE item327_direct_vs text=%zu isa=%zu nvsc=%zu scratch=%u%c",
+                       (size_t)cr.text.gw.text_len, (size_t)cr.graphics.isa_bytes, bytes[run],
+                       cr.graphics.scratch_bytes_per_wave, 10);
+        }
+        CHECK_EQ(g_dlopen_calls, rc == 0 ? 1 : 0);
+        CHECK_EQ(g_forbidden_calls, 0);
+        CHECK_EQ(g_dlopen_forbidden, 0);
+        nvmtl_air_strict_compile_result_free(&cr);
+        compile_real(root, dylib, "direct_fragment", &ps, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+                     frag, &cr, &ps_nvsc[run]);
+        CHECK_EQ(cr.text.gw.source, run ? NVMTL_AIR_GATEWAY_SOURCE_WARM
+                                      : NVMTL_AIR_GATEWAY_SOURCE_COLD);
+        CHECK_EQ(cr.graphics.n_buffers, 1u);
+        CHECK_EQ(cr.graphics.num_inputs, 1u);
+        nvmtl_air_strict_compile_result_free(&cr);
+        if (nvsc[run] && ps_nvsc[run].len != 0u)
+            capture_direct_pair(nvsc[run], bytes[run], ps_nvsc[run].data, ps_nvsc[run].len);
+    }
+    if (nvsc[0] && nvsc[1]) {
+        CHECK_EQ(bytes[0], bytes[1]);
+        CHECK(bytes[0] == bytes[1] && memcmp(nvsc[0], nvsc[1], bytes[0]) == 0);
+    }
+    CHECK_EQ(ps_nvsc[0].len, ps_nvsc[1].len);
+    CHECK(ps_nvsc[0].len == ps_nvsc[1].len &&
+          memcmp(ps_nvsc[0].data, ps_nvsc[1].data, ps_nvsc[0].len) == 0);
+    for (unsigned i = 0; i < 3u; i++) {
+        if (i == 1u) {
+            make_direct_vertex(&s, entry);
+            s.types[s.fn_ty].params[3] = s.types[s.fn_ty].params[2];
+            build_fixture(&s, &fx);
+        } else if (i == 2u) {
+            make_direct_vertex(&s, entry);
+            build_fixture(&s, &fx);
+            fx.data[0] ^= 1u;
+        }
+        const uint32_t stage = i == 0u ? NVMTL_AIR_GATEWAY_STAGE_FRAGMENT : NVMTL_AIR_GATEWAY_STAGE_VERTEX;
+        set_frontend_env(dylib);
+        CHECK(nvmtl_air_strict_compile_expected(fx.data, fx.size, stage, entry,
+                                                NULL, 0u, &cr) != NVMTL_AIR_GATEWAY_OK);
+        CHECK(cr.text.gw.text == NULL && cr.graphics.isa == NULL);
+        CHECK_EQ(g_dlopen_calls, 0);
+        CHECK_EQ(g_forbidden_calls, 0);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+    free(nvsc[0]);
+    free(nvsc[1]);
+}
+
 static void test_real_mesa(const char *root, const char *dylib)
 {
+    test_direct_vertex(root, dylib);
     set_frontend_env(dylib);
     spec_t s;
     item327_handles_t h;
