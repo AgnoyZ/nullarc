@@ -1121,6 +1121,217 @@ int nvmtl_air_render_capture_set_scissor(nvmtl_air_render_capture_t *c,
     return NVMTL_AIR_RENDER_OK;
 }
 
+const uint8_t *nvmtl_air_render_pipeline_isa(const nvmtl_air_render_pipeline_t *p,
+                                             uint32_t stage, size_t *length)
+{
+    if (!length) return NULL;
+    *length = 0u;
+    if (!p || p->magic != RENDER_PIPELINE_MAGIC) return NULL;
+    if (stage == NVMTL_AIR_RENDER_STAGE_VERTEX) {
+        *length = p->vs_isa_bytes;
+        return p->vs_isa;
+    }
+    if (stage == NVMTL_AIR_RENDER_STAGE_FRAGMENT) {
+        *length = p->ps_isa_bytes;
+        return p->ps_isa;
+    }
+    return NULL;
+}
+
+int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
+                                  const nvmtl_air_render_placement_t *placement,
+                                  char *err, size_t err_len)
+{
+    if (!rec || !placement) return NVMTL_AIR_RENDER_ERR_ARG;
+    nvmtl_g1_pixel_format gfmt = NVMTL_G1_FMT_INVALID;
+    if (!rp_format_g1(rec->target_format, &gfmt)) {
+        rp_err(err, err_len, "render target format mapping failed");
+        return NVMTL_AIR_RENDER_ERR_TARGET_FORMAT;
+    }
+
+    nvmtl_g1_gate_config gate;
+    memset(&gate, 0, sizeof gate);
+    gate.requested_mode = NVMTL_G1_BACKEND_NATIVE;
+    gate.effective_mode = NVMTL_G1_BACKEND_NATIVE;
+    gate.allow_g1b = 1;
+    gate.process_allowed = 1;
+
+    const uint32_t rt_w = rec->target_width;
+    const uint32_t rt_h = rec->target_height;
+    nvmtl_g1_render_pass_desc pass;
+    memset(&pass, 0, sizeof pass);
+    pass.color_attachment_count = 1u;
+    nvmtl_g1_color_attachment_desc *ca = &pass.color[0];
+    ca->surface.vmid_b_va = placement->target_va;
+    ca->surface.vmid_a_va = 0ull;
+    ca->surface.alloc_bytes = (uint64_t)rec->target_pitch * (uint64_t)rec->target_height;
+    ca->surface.width = rt_w;
+    ca->surface.height = rt_h;
+    ca->surface.row_pitch_bytes = rec->target_pitch;
+    ca->surface.mip_level = 0u;
+    ca->surface.slice = 0u;
+    ca->surface.mip_count = 1u;
+    ca->surface.array_length = 1u;
+    ca->surface.sample_count = 1u;
+    ca->surface.format = gfmt;
+    ca->surface.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
+    ca->surface.tex_type = NVMTL_G1_TEX_2D;
+    ca->surface.last_owner = NVMTL_G1_OWNER_UNKNOWN;
+    ca->load_action = (nvmtl_g1_load_action)rec->load_action;
+    ca->store_action = (nvmtl_g1_store_action)rec->store_action;
+    ca->has_resolve_texture = 0;
+    memcpy(ca->clear_color, rec->clear_color, sizeof ca->clear_color);
+    pass.has_depth_attachment = 0;
+    pass.has_stencil_attachment = 0;
+    pass.has_custom_sample_positions = 0;
+    pass.render_target_width = rt_w;
+    pass.render_target_height = rt_h;
+    pass.render_target_array_length = 1u;
+    pass.has_visibility_query = 0;
+    pass.has_counter_sample = 0;
+    pass.has_prior_radv_encoder_in_cb = 0;
+    pass.has_following_radv_encoder_in_cb = 0;
+    pass.has_shared_event_wait = 0;
+    pass.has_shared_event_signal = 0;
+    pass.draw_count = 1u;
+
+    nvmtl_g1_draw_desc draw;
+    memset(&draw, 0, sizeof draw);
+    draw.pipeline.archetype = NVMTL_G1_SHADER_AIR_NIR_GFX;
+    draw.pipeline.vs_isa_va = placement->vs_isa_va;
+    draw.pipeline.ps_isa_va = placement->ps_isa_va;
+    draw.pipeline.wave_size = 32u;
+    draw.pipeline.blend = NVMTL_G1_BLEND_OPAQUE;
+    draw.pipeline.color_write_mask = 0xFu;
+    draw.prim_type = NVMTL_G1_PRIM_TRIANGLE;
+    draw.indexed = 0;
+    draw.indirect = 0;
+    draw.vertex_or_index_count = 3u;
+    draw.instance_count = 1u;
+    draw.n_vertex_buffers = 0u;
+    draw.n_frag_textures = 0u;
+    draw.n_frag_samplers = 0u;
+    draw.has_viewport = rec->has_viewport ? 1 : 0;
+    if (rec->has_viewport) {
+        draw.viewport.origin_x = rec->viewport[0];
+        draw.viewport.origin_y = rec->viewport[1];
+        draw.viewport.width = rec->viewport[2];
+        draw.viewport.height = rec->viewport[3];
+        draw.viewport.znear = rec->viewport[4];
+        draw.viewport.zfar = rec->viewport[5];
+    }
+    draw.has_scissor = rec->has_scissor ? 1 : 0;
+    if (rec->has_scissor) {
+        draw.scissor.x = rec->scissor[0];
+        draw.scissor.y = rec->scissor[1];
+        draw.scissor.width = rec->scissor[2];
+        draw.scissor.height = rec->scissor[3];
+    }
+    pass.draws = &draw;
+
+    nvmtl_g1_exec_draw_aux aux;
+    memset(&aux, 0, sizeof aux);
+    if (rec->vertex_buffer_count == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS) {
+        for (uint32_t i = 0; i < rec->vertex_buffer_count; i++)
+            aux.vs_direct_buffer_va[i] = placement->vertex_va[i];
+    } else if (rec->pipeline.has_vertex_buffer) {
+        aux.vs_ubo_va = placement->vertex_va[0];
+    }
+    if (rec->pipeline.vs.num_inputs != 0u) {
+        rec->vertex_input_table_va = placement->table_va;
+        aux.vs_vertex_input_table_va = rec->vertex_input_table_va;
+    }
+    if (rec->pipeline.has_fragment_buffer)
+        aux.ps_ubo_va = placement->fragment_va;
+
+    nvmtl_g1_exec_shader_set shaders;
+    memset(&shaders, 0, sizeof shaders);
+    nvmtl_g1_exec_init_phase9_quad_vs(&shaders.quad_vs,
+                                      placement->clear_vs_isa_va);
+    nvmtl_g1_exec_init_phase9_solid_ps(&shaders.solid_ps,
+                                       placement->clear_ps_isa_va);
+    shaders.custom_vs.isa_va = placement->vs_isa_va;
+    shaders.custom_vs.wave_size = rec->pipeline.vs.wave_size;
+    shaders.custom_vs.rsrc1 = rec->pipeline.vs.rsrc1;
+    shaders.custom_vs.rsrc2 = rec->pipeline.vs.rsrc2;
+    shaders.custom_vs.rsrc3 = rec->pipeline.vs.rsrc3;
+    shaders.custom_vs.rsrc4 = rec->pipeline.vs.rsrc4;
+    shaders.custom_vs.spi_vs_out_config = rec->pipeline.vs.spi_vs_out_config;
+    shaders.custom_vs.spi_shader_pos_format = rec->pipeline.vs.spi_shader_pos_format;
+    shaders.custom_vs.pa_cl_vs_out_cntl = rec->pipeline.vs.pa_cl_vs_out_cntl;
+    shaders.custom_vs.vs_param_exports = rec->pipeline.vs.vs_param_exports;
+    shaders.custom_vs.vs_has_attr_ring = rec->pipeline.vs.vs_has_attr_ring;
+    shaders.custom_vs.user_sgpr_count = rec->pipeline.vs.user_sgprs;
+    shaders.custom_vs.scratch_bytes_per_wave = rec->pipeline.vs.scratch_bytes_per_wave;
+    if (rec->pipeline.vs.num_inputs != 0u)
+        shaders.custom_vs.user_data_layout = NVMTL_G1_VS_USER_DATA_MATRIX_VERTEX_INPUT_TABLE;
+    shaders.custom_ps.isa_va = placement->ps_isa_va;
+    shaders.custom_ps.wave_size = rec->pipeline.ps.wave_size;
+    shaders.custom_ps.rsrc1 = rec->pipeline.ps.rsrc1;
+    shaders.custom_ps.rsrc2 = rec->pipeline.ps.rsrc2;
+    shaders.custom_ps.rsrc3 = rec->pipeline.ps.rsrc3;
+    shaders.custom_ps.rsrc4 = rec->pipeline.ps.rsrc4;
+    shaders.custom_ps.spi_ps_input_ena = rec->pipeline.ps.spi_ps_input_ena;
+    shaders.custom_ps.spi_ps_input_addr = rec->pipeline.ps.spi_ps_input_addr;
+    shaders.custom_ps.spi_ps_in_control = rec->pipeline.ps.spi_ps_in_control;
+    shaders.custom_ps.spi_shader_col_format = rec->pipeline.ps.spi_shader_col_format;
+    shaders.custom_ps.cb_shader_mask = rec->pipeline.ps.cb_shader_mask;
+    shaders.custom_ps.spi_baryc_cntl = rec->pipeline.ps.spi_baryc_cntl;
+    shaders.custom_ps.db_shader_control = rec->pipeline.ps.db_shader_control;
+    shaders.custom_ps.n_ps_input_cntl = rec->pipeline.ps.spi_ps_input_cntl_count;
+    for (uint32_t k = 0; k < rec->pipeline.ps.spi_ps_input_cntl_count &&
+                         k < NVMTL_G1_MAX_PS_INPUT_CNTL; k++)
+        shaders.custom_ps.ps_input_cntl[k] = 0u; /* guarded slot 0: OFFSET 0, smooth perspective */
+    shaders.custom_ps.has_discard = rec->pipeline.ps.has_discard;
+    shaders.custom_ps.has_textures = rec->pipeline.ps.has_textures;
+    shaders.custom_ps.user_sgpr_count = rec->pipeline.ps.user_sgprs;
+    shaders.custom_ps.scratch_bytes_per_wave = rec->pipeline.ps.scratch_bytes_per_wave;
+
+    nvmtl_g1_exec_pass_input input;
+    memset(&input, 0, sizeof input);
+    input.gate = &gate;
+    input.pass = &pass;
+    input.draw_aux = &aux;
+    input.shaders = &shaders;
+    input.attr_ring_va = placement->attr_ring_va;
+    input.attr_ring_bytes = placement->attr_ring_bytes;
+    input.scratch_va = placement->scratch_va;
+    input.scratch_bytes = placement->scratch_bytes;
+    input.clear_vs_ubo_va = placement->clear_vs_ubo_va;
+    input.clear_ps_ubo_va = placement->clear_ps_ubo_va;
+
+    nvmtl_gfx11_ib ib;
+    nvmtl_gfx11_ib_init(&ib, rec->pm4_ib, NVMTL_AIR_RENDER_MAX_PM4_DWORDS);
+    nvmtl_g1_exec_result eres;
+    memset(&eres, 0, sizeof eres);
+    const nvmtl_g1_exec_status est = nvmtl_g1_exec_encode_pass(&ib, &input, &eres);
+    if (est != NVMTL_G1_EXEC_OK || ib.ndw == 0u ||
+        ib.ndw > NVMTL_AIR_RENDER_MAX_PM4_DWORDS ||
+        eres.status != NVMTL_G1_EXEC_OK ||
+        eres.ib_dwords_written != (uint32_t)ib.ndw ||
+        eres.verdict.fallback_mask != NVMTL_G1_FB_NONE ||
+        !eres.verdict.eligible || !eres.verdict.execute_native ||
+        eres.draws_emitted == 0u || eres.emitted_attr_ring != 1) {
+        rp_err(err, err_len,
+               "native render package preparation refused: %s (mask=0x%llx draws=%u)",
+               nvmtl_g1_exec_status_name(est),
+               (unsigned long long)eres.verdict.fallback_mask, eres.draws_emitted);
+        return NVMTL_AIR_RENDER_ERR_DRAW_PREP;
+    }
+
+    rec->pm4_dwords = (uint32_t)ib.ndw;
+    rec->pm4_first = rec->pm4_ib[0];
+    rec->pm4_last = rec->pm4_ib[rec->pm4_dwords - 1u];
+    rec->g1_fallback_mask = 0u;
+    rec->g1_ib_dwords = eres.ib_dwords_written;
+    rec->g1_draws_emitted = eres.draws_emitted;
+    rec->g1_emitted_attr_ring = (uint32_t)eres.emitted_attr_ring;
+    rec->g1_emitted_clear_quad = (uint32_t)eres.emitted_clear_quad;
+    rec->g1_barrier_count = eres.barriers.count;
+
+    return NVMTL_AIR_RENDER_OK;
+}
+
 int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
                                   uint32_t primitive_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
@@ -1303,208 +1514,27 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
         rec.fragment_required[0] = required;
     }
 
-    nvmtl_g1_pixel_format gfmt = NVMTL_G1_FMT_INVALID;
-    if (!rp_format_g1(c->target_format, &gfmt)) {
-        rp_err(err, err_len, "render target format mapping failed");
-        return NVMTL_AIR_RENDER_ERR_TARGET_FORMAT;
+    /* Offline capture uses synthetic placement. The native bridge supplies BO VAs. */
+    nvmtl_air_render_placement_t placement = {
+        .target_va = NVMTL_AIR_RENDER_CAPTURE_TARGET_VA,
+        .vs_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_VS,
+        .ps_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_PS,
+        .table_va = rp_vertex_input_table_va(c->draw_count),
+        .attr_ring_va = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_VA,
+        .attr_ring_bytes = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_BYTES,
+        .clear_vs_isa_va = NVMTL_AIR_RENDER_CAPTURE_CLEAR_VS_VA,
+        .clear_ps_isa_va = NVMTL_AIR_RENDER_CAPTURE_CLEAR_PS_VA,
+    };
+    for (uint32_t i = 0; i < rec.vertex_buffer_count; i++)
+        placement.vertex_va[i] = rec.vertex_buffers[i].base + rec.vertex_buffers[i].offset;
+    placement.fragment_va = rec.fragment_base[0] + rec.fragment_offset[0];
+    if (rec.load_action == NVMTL_AIR_RENDER_LOAD_CLEAR ||
+        p->info.vs.scratch_bytes_per_wave || p->info.ps.scratch_bytes_per_wave) {
+        placement.scratch_va = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_VA;
+        placement.scratch_bytes = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_BYTES;
     }
-
-    /* Build the pure-C G1 native package inputs with capture-only placeholder
-     * VAs. Nothing below opens a device or hands anything to a transport. */
-    nvmtl_g1_gate_config gate;
-    memset(&gate, 0, sizeof gate);
-    gate.requested_mode = NVMTL_G1_BACKEND_NATIVE;
-    gate.effective_mode = NVMTL_G1_BACKEND_NATIVE;
-    gate.allow_g1b = 1;
-    gate.process_allowed = 1;
-
-    const uint32_t rt_w = c->target_width;
-    const uint32_t rt_h = c->target_height;
-    nvmtl_g1_render_pass_desc pass;
-    memset(&pass, 0, sizeof pass);
-    pass.color_attachment_count = 1u;
-    nvmtl_g1_color_attachment_desc *ca = &pass.color[0];
-    ca->surface.vmid_b_va = NVMTL_AIR_RENDER_CAPTURE_TARGET_VA;
-    ca->surface.vmid_a_va = 0ull;
-    ca->surface.alloc_bytes = (uint64_t)c->target_pitch * (uint64_t)c->target_height;
-    ca->surface.width = rt_w;
-    ca->surface.height = rt_h;
-    ca->surface.row_pitch_bytes = c->target_pitch;
-    ca->surface.mip_level = 0u;
-    ca->surface.slice = 0u;
-    ca->surface.mip_count = 1u;
-    ca->surface.array_length = 1u;
-    ca->surface.sample_count = 1u;
-    ca->surface.format = gfmt;
-    ca->surface.tiling = NVMTL_G1_TILING_LINEAR_BUFFER;
-    ca->surface.tex_type = NVMTL_G1_TEX_2D;
-    ca->surface.last_owner = NVMTL_G1_OWNER_UNKNOWN;
-    ca->load_action = (nvmtl_g1_load_action)c->target_load_action;
-    ca->store_action = (nvmtl_g1_store_action)c->target_store_action;
-    ca->has_resolve_texture = 0;
-    memcpy(ca->clear_color, c->target_clear, sizeof ca->clear_color);
-    pass.has_depth_attachment = 0;
-    pass.has_stencil_attachment = 0;
-    pass.has_custom_sample_positions = 0;
-    pass.render_target_width = rt_w;
-    pass.render_target_height = rt_h;
-    pass.render_target_array_length = 1u;
-    pass.has_visibility_query = 0;
-    pass.has_counter_sample = 0;
-    pass.has_prior_radv_encoder_in_cb = 0;
-    pass.has_following_radv_encoder_in_cb = 0;
-    pass.has_shared_event_wait = 0;
-    pass.has_shared_event_signal = 0;
-    pass.draw_count = 1u;
-
-    nvmtl_g1_draw_desc draw;
-    memset(&draw, 0, sizeof draw);
-    draw.pipeline.archetype = NVMTL_G1_SHADER_AIR_NIR_GFX;
-    draw.pipeline.vs_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_VS;
-    draw.pipeline.ps_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_PS;
-    draw.pipeline.wave_size = 32u;
-    draw.pipeline.blend = NVMTL_G1_BLEND_OPAQUE;
-    draw.pipeline.color_write_mask = 0xFu;
-    draw.prim_type = NVMTL_G1_PRIM_TRIANGLE;
-    draw.indexed = 0;
-    draw.indirect = 0;
-    draw.vertex_or_index_count = 3u;
-    draw.instance_count = 1u;
-    draw.n_vertex_buffers = 0u;
-    draw.n_frag_textures = 0u;
-    draw.n_frag_samplers = 0u;
-    draw.has_viewport = c->has_viewport ? 1 : 0;
-    if (c->has_viewport) {
-        draw.viewport.origin_x = c->viewport[0];
-        draw.viewport.origin_y = c->viewport[1];
-        draw.viewport.width = c->viewport[2];
-        draw.viewport.height = c->viewport[3];
-        draw.viewport.znear = c->viewport[4];
-        draw.viewport.zfar = c->viewport[5];
-    }
-    draw.has_scissor = c->has_scissor ? 1 : 0;
-    if (c->has_scissor) {
-        draw.scissor.x = c->scissor[0];
-        draw.scissor.y = c->scissor[1];
-        draw.scissor.width = c->scissor[2];
-        draw.scissor.height = c->scissor[3];
-    }
-    pass.draws = &draw;
-
-    nvmtl_g1_exec_draw_aux aux;
-    memset(&aux, 0, sizeof aux);
-    if (rec.vertex_buffer_count == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS) {
-        for (uint32_t i = 0; i < rec.vertex_buffer_count; i++)
-            aux.vs_direct_buffer_va[i] = rec.vertex_buffers[i].base + rec.vertex_buffers[i].offset;
-    } else if (p->info.has_vertex_buffer) {
-        aux.vs_ubo_va = rec.vertex_base + rec.vertex_offset;
-    }
-    if (p->info.vs.num_inputs != 0u) {
-        rec.vertex_input_table_va = rp_vertex_input_table_va(c->draw_count);
-        aux.vs_vertex_input_table_va = rec.vertex_input_table_va;
-    }
-    if (p->info.has_fragment_buffer)
-        aux.ps_ubo_va = rec.fragment_base[0] + rec.fragment_offset[0];
-
-    nvmtl_g1_exec_shader_set shaders;
-    memset(&shaders, 0, sizeof shaders);
-    nvmtl_g1_exec_init_phase9_quad_vs(&shaders.quad_vs,
-                                      NVMTL_AIR_RENDER_CAPTURE_CLEAR_VS_VA);
-    nvmtl_g1_exec_init_phase9_solid_ps(&shaders.solid_ps,
-                                       NVMTL_AIR_RENDER_CAPTURE_CLEAR_PS_VA);
-    shaders.custom_vs.isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_VS;
-    shaders.custom_vs.wave_size = p->info.vs.wave_size;
-    shaders.custom_vs.rsrc1 = p->info.vs.rsrc1;
-    shaders.custom_vs.rsrc2 = p->info.vs.rsrc2;
-    shaders.custom_vs.rsrc3 = p->info.vs.rsrc3;
-    shaders.custom_vs.rsrc4 = p->info.vs.rsrc4;
-    shaders.custom_vs.spi_vs_out_config = p->info.vs.spi_vs_out_config;
-    shaders.custom_vs.spi_shader_pos_format = p->info.vs.spi_shader_pos_format;
-    shaders.custom_vs.pa_cl_vs_out_cntl = p->info.vs.pa_cl_vs_out_cntl;
-    shaders.custom_vs.vs_param_exports = p->info.vs.vs_param_exports;
-    shaders.custom_vs.vs_has_attr_ring = p->info.vs.vs_has_attr_ring;
-    shaders.custom_vs.user_sgpr_count = p->info.vs.user_sgprs;
-    shaders.custom_vs.scratch_bytes_per_wave = p->info.vs.scratch_bytes_per_wave;
-    if (p->info.vs.num_inputs != 0u)
-        shaders.custom_vs.user_data_layout = NVMTL_G1_VS_USER_DATA_MATRIX_VERTEX_INPUT_TABLE;
-    shaders.custom_ps.isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_PS;
-    shaders.custom_ps.wave_size = p->info.ps.wave_size;
-    shaders.custom_ps.rsrc1 = p->info.ps.rsrc1;
-    shaders.custom_ps.rsrc2 = p->info.ps.rsrc2;
-    shaders.custom_ps.rsrc3 = p->info.ps.rsrc3;
-    shaders.custom_ps.rsrc4 = p->info.ps.rsrc4;
-    shaders.custom_ps.spi_ps_input_ena = p->info.ps.spi_ps_input_ena;
-    shaders.custom_ps.spi_ps_input_addr = p->info.ps.spi_ps_input_addr;
-    shaders.custom_ps.spi_ps_in_control = p->info.ps.spi_ps_in_control;
-    shaders.custom_ps.spi_shader_col_format = p->info.ps.spi_shader_col_format;
-    shaders.custom_ps.cb_shader_mask = p->info.ps.cb_shader_mask;
-    shaders.custom_ps.spi_baryc_cntl = p->info.ps.spi_baryc_cntl;
-    shaders.custom_ps.db_shader_control = p->info.ps.db_shader_control;
-    shaders.custom_ps.n_ps_input_cntl = p->info.ps.spi_ps_input_cntl_count;
-    for (uint32_t k = 0; k < p->info.ps.spi_ps_input_cntl_count &&
-                         k < NVMTL_G1_MAX_PS_INPUT_CNTL; k++)
-        shaders.custom_ps.ps_input_cntl[k] = 0u; /* guarded slot 0: OFFSET 0, smooth perspective */
-    shaders.custom_ps.has_discard = p->info.ps.has_discard;
-    shaders.custom_ps.has_textures = p->info.ps.has_textures;
-    shaders.custom_ps.user_sgpr_count = p->info.ps.user_sgprs;
-    shaders.custom_ps.scratch_bytes_per_wave = p->info.ps.scratch_bytes_per_wave;
-
-    nvmtl_g1_exec_pass_input input;
-    memset(&input, 0, sizeof input);
-    input.gate = &gate;
-    input.pass = &pass;
-    input.draw_aux = &aux;
-    input.shaders = &shaders;
-    input.attr_ring_va = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_VA;
-    input.attr_ring_bytes = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_BYTES;
-    /* The guarded clear quad uses the fixed Phase 9 VS metadata whose
-     * RSRC2.SCRATCH_EN is set; provide a capture-only scratch placeholder only
-     * for LOAD_CLEAR passes. No device sees it. */
-    if (c->target_load_action == NVMTL_AIR_RENDER_LOAD_CLEAR ||
-        p->info.vs.scratch_bytes_per_wave != 0u ||
-        p->info.ps.scratch_bytes_per_wave != 0u) {
-        input.scratch_va = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_VA;
-        input.scratch_bytes = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_BYTES;
-        input.scratch_waves = 0u;
-    } else {
-        input.scratch_va = 0ull;
-        input.scratch_bytes = 0u;
-        input.scratch_waves = 0u;
-    }
-    input.fence_va = 0ull;
-    input.fence_seq = 0ull;
-
-    uint32_t ib_storage[NVMTL_AIR_RENDER_MAX_PM4_DWORDS];
-    memset(ib_storage, 0, sizeof ib_storage);
-    nvmtl_gfx11_ib ib;
-    nvmtl_gfx11_ib_init(&ib, ib_storage, NVMTL_AIR_RENDER_MAX_PM4_DWORDS);
-    nvmtl_g1_exec_result eres;
-    memset(&eres, 0, sizeof eres);
-    const nvmtl_g1_exec_status est = nvmtl_g1_exec_encode_pass(&ib, &input, &eres);
-    if (est != NVMTL_G1_EXEC_OK || ib.ndw == 0u ||
-        ib.ndw > NVMTL_AIR_RENDER_MAX_PM4_DWORDS ||
-        eres.status != NVMTL_G1_EXEC_OK ||
-        eres.ib_dwords_written != (uint32_t)ib.ndw ||
-        eres.verdict.fallback_mask != NVMTL_G1_FB_NONE ||
-        !eres.verdict.eligible || !eres.verdict.execute_native ||
-        eres.draws_emitted == 0u || eres.emitted_attr_ring != 1) {
-        rp_err(err, err_len,
-               "native render package preparation refused: %s (mask=0x%llx draws=%u)",
-               nvmtl_g1_exec_status_name(est),
-               (unsigned long long)eres.verdict.fallback_mask, eres.draws_emitted);
-        return NVMTL_AIR_RENDER_ERR_DRAW_PREP;
-    }
-
-    rec.pm4_dwords = (uint32_t)ib.ndw;
-    memcpy(rec.pm4_ib, ib.buf, ib.ndw * sizeof(uint32_t));
-    rec.pm4_first = rec.pm4_ib[0];
-    rec.pm4_last = rec.pm4_ib[rec.pm4_dwords - 1u];
-    rec.g1_fallback_mask = 0u;
-    rec.g1_ib_dwords = eres.ib_dwords_written;
-    rec.g1_draws_emitted = eres.draws_emitted;
-    rec.g1_emitted_attr_ring = (uint32_t)eres.emitted_attr_ring;
-    rec.g1_emitted_clear_quad = (uint32_t)eres.emitted_clear_quad;
-    rec.g1_barrier_count = eres.barriers.count;
+    const int encoded = nvmtl_air_render_encode_draw(&rec, &placement, err, err_len);
+    if (encoded != NVMTL_AIR_RENDER_OK) return encoded;
 
     /* Pin the target, required stage buffers and pipeline for the command lifetime. */
     tr->refs++;

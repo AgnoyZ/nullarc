@@ -1849,6 +1849,24 @@ static void capture_attribute_pair(const uint8_t *vs, size_t vs_len,
         }
         if (i == 0) printf("EVIDENCE item327_attribute_capture pm4_dwords=%u matrix_bytes=%llu%c",
                            rec.pm4_dwords, (unsigned long long)rec.vertex_required, 10);
+        nvmtl_air_render_placement_t placement = {
+            .target_va = UINT64_C(0x100000000),
+            .vs_isa_va = UINT64_C(0x100010000),
+            .ps_isa_va = UINT64_C(0x100020000),
+            .vertex_va = {UINT64_C(0x100030010)},
+            .attr_ring_va = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_VA,
+            .attr_ring_bytes = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_BYTES,
+            .scratch_va = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_VA,
+            .scratch_bytes = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_BYTES,
+            .table_va = UINT64_C(0x100040000) + i * sizeof rec.vertex_input_table,
+        };
+        CHECK_EQ(nvmtl_air_render_encode_draw(&rec, &placement, err, sizeof err), 0);
+        uint32_t low = 0, high = 0;
+        CHECK(pm4_gs_user_data_word(&rec, 8, 6, &low));
+        CHECK(pm4_gs_user_data_word(&rec, 8, 7, &high));
+        CHECK_EQ((uint64_t)low | ((uint64_t)high << 32), placement.table_va);
+        placement.table_va += 4u;
+        CHECK(nvmtl_air_render_encode_draw(&rec, &placement, err, sizeof err) != 0);
     }
     nvmtl_air_render_capture_destroy(c);
     nvmtl_air_render_pipeline_destroy(pipeline);

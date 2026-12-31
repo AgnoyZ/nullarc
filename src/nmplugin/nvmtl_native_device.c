@@ -547,7 +547,7 @@ static nvmtl_native_status dev_alloc_common(nvmtl_native_device *dev, int is_imp
             (*fail_counter)++;
             return NVMTL_NATIVE_ERR_INVALID;
         }
-        if ((flags & NVMTL_NATIVE_BO_CPU_MAPPED) != 0u) {
+        if ((flags & (NVMTL_NATIVE_BO_CPU_MAPPED | NVMTL_NATIVE_BO_HIGH_VA)) != 0u) {
             dev->stats.flag_rejects++;
             (*fail_counter)++;
             return NVMTL_NATIVE_ERR_INVALID;
@@ -613,7 +613,8 @@ static nvmtl_native_status dev_alloc_common(nvmtl_native_device *dev, int is_imp
     }
 
     nvmtl_native_status vrc = nvmtl_native_va_validate_range(gpu_va, geom.aligned_size, geom.eff_align);
-    if (vrc != NVMTL_NATIVE_OK) {
+    if (vrc != NVMTL_NATIVE_OK ||
+        ((flags & NVMTL_NATIVE_BO_HIGH_VA) && (gpu_va >> 32) != 0xFFFF8000ull)) {
         dev_transport_rollback_free(dev, th);
         dev->stats.va_invalid_rejects++;
         (*fail_counter)++;
@@ -1052,16 +1053,17 @@ static uint64_t mock_align_up(uint64_t v, uint64_t a)
     return (v + (a - 1ull)) & ~(a - 1ull);
 }
 
-/* Allocates a deterministic monotonic low-canonical VA for the mock. */
-static uint64_t mock_alloc_va(nvmtl_native_mock_transport *m, uint64_t size, uint64_t align)
+/* Allocate from the requested canonical VA window. */
+static uint64_t mock_alloc_va(nvmtl_native_mock_transport *m, uint64_t size, uint64_t align, uint32_t flags)
 {
     if (m->override_next_va) {
         m->override_next_va = 0;
         return m->next_alloc_va;
     }
     uint64_t stride_align = align >= NVMTL_NATIVE_MOCK_VA_STRIDE ? align : NVMTL_NATIVE_MOCK_VA_STRIDE;
-    uint64_t va = mock_align_up(m->next_va, stride_align);
-    m->next_va = mock_align_up(va + size, stride_align);
+    uint64_t *next = (flags & NVMTL_NATIVE_BO_HIGH_VA) ? &m->next_high_va : &m->next_va;
+    uint64_t va = mock_align_up(*next, stride_align);
+    *next = mock_align_up(va + size, stride_align);
     return va;
 }
 
@@ -1091,7 +1093,7 @@ static int mock_bo_alloc(void *ctx, uint64_t size, uint64_t align, uint32_t flag
         cpu = calloc(1, (size_t)size);
         if (!cpu) return NVMTL_NATIVE_ERR_NOMEM;
     }
-    uint64_t va = mock_alloc_va(m, size, align);
+    uint64_t va = mock_alloc_va(m, size, align, flags);
     uint32_t handle = (uint32_t)slot + 1u;
     nvmtl_native_mock_bo *bo = &m->bos[slot];
     memset(bo, 0, sizeof(*bo));
@@ -1139,7 +1141,7 @@ static int mock_bo_import_iosurface(void *ctx, uint32_t surface_id, uint64_t siz
     int slot = mock_find_free_slot(m);
     if (slot < 0) return NVMTL_NATIVE_ERR_NOMEM;
 
-    uint64_t va = mock_alloc_va(m, size, align);
+    uint64_t va = mock_alloc_va(m, size, align, flags);
     uint32_t handle = (uint32_t)slot + 1u;
     nvmtl_native_mock_bo *bo = &m->bos[slot];
     memset(bo, 0, sizeof(*bo));
@@ -1293,6 +1295,7 @@ void nvmtl_native_mock_init(nvmtl_native_mock_transport *m)
     c->va_high_last = 0xFFFFFFFFFFFFF000ull;
 
     m->next_va = NVMTL_NATIVE_MOCK_VA_BASE;
+    m->next_high_va = NVMTL_NATIVE_VA_HIGH_BASE;
     m->last_reset_queue = NVMTL_NATIVE_QUEUE_GFX;
 }
 

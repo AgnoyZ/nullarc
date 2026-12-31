@@ -905,6 +905,8 @@ static void nvmtl_install_hw_resource_pools(id dev)
             cfg.hang_timeout_threshold = 2u;
             cfg.default_timeout_ns = 1000000000ull;
             (void)nvmtl_submit_queue_create(_strictNativeCtx, &cfg, &q->_strictSubmitQueue);
+            if (q->_strictSubmitQueue)
+                q->_strictSubmitWork = dispatch_queue_create("dev.nullarc.strict-submit", DISPATCH_QUEUE_SERIAL);
         }
         nvlog("newCommandQueue -> %p (strict AIR offline capture queue, no Vulkan)", (__bridge void *)q);
         return q;
@@ -3323,6 +3325,30 @@ static int nvmtl_strict_color_fmt_ok(MTLPixelFormat f) {
     return f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA8Unorm ||
            f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB;
 }
+static BOOL nvmtl_strict_vertex_layout(MTLVertexDescriptor *vd, uint32_t inputs, NVMTLRenderPipelineState *ps) {
+    if (inputs && inputs != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) return NO;
+    if (!vd) return inputs == 0u;
+    for (NSUInteger i = 0; i < 31u; i++) {
+        MTLVertexAttributeDescriptor *attr = vd.attributes[i];
+        if (i >= inputs) {
+            if (attr.format != MTLVertexFormatInvalid) return NO;
+            continue;
+        }
+        const NSUInteger size = i == 0u ? 16u : 8u;
+        const MTLVertexFormat format = i == 0u ? MTLVertexFormatFloat4 : MTLVertexFormatFloat2;
+        if (attr.format != format || attr.bufferIndex >= 31u) return NO;
+        MTLVertexBufferLayoutDescriptor *layout = vd.layouts[attr.bufferIndex];
+        if (!layout || layout.stepFunction != MTLVertexStepFunctionPerVertex || layout.stepRate != 1u ||
+            layout.stride < size || layout.stride > NVMTL_AIR_RENDER_ATTRIBUTE_MAX_STRIDE ||
+            (layout.stride & 3u) || (attr.offset & 3u) || attr.offset > layout.stride - size)
+            return NO;
+        ps->_strictAttributes[i].slot = (uint32_t)attr.bufferIndex;
+        ps->_strictAttributes[i].stride = (uint32_t)layout.stride;
+        ps->_strictAttributes[i].offset = (uint32_t)attr.offset;
+    }
+    ps->_strictAttributeCount = inputs;
+    return YES;
+}
 static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipelineDescriptor *d, NSError **err) {
     if (!d) return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d));
     if (d.binaryArchives.count > 0)
@@ -3370,14 +3396,6 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - partial color write masks are not supported");
     if (ca0.blendingEnabled)
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - blending is not supported by the opaque guarded subset");
-    MTLVertexDescriptor *vd = d.vertexDescriptor;
-    if (vd) {
-        for (NSUInteger a = 0u; a < NVMTL_NVIN; a++) {
-            MTLVertexAttributeDescriptor *ad = vd.attributes[a];
-            if (ad && ad.format != MTLVertexFormatInvalid)
-                return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex input attributes are not supported by the guarded vertex-buffer/constant VS subset");
-        }
-    }
     nvmtl_air_render_pipeline_t *sp = NULL;
     char perr[256];
     perr[0] = 0;
@@ -3390,9 +3408,19 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
             perr[0] ? perr : nvmtl_air_render_status_str(prc)]);
     NVMTLRenderPipelineState *ps = [NVMTLRenderPipelineState new];
     ps->_strictPipeline = sp;
+    nvmtl_air_render_pipeline_info_t info;
+    if (nvmtl_air_render_pipeline_info(sp, &info) != NVMTL_AIR_RENDER_OK)
+        return nvmtl_fail(err, @"strict AIR render pipeline reflection unavailable");
+    if (!nvmtl_strict_vertex_layout(d.vertexDescriptor, info.vs.num_inputs, ps)) {
+        if (!info.vs.num_inputs)
+            return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex input attributes are not supported by the guarded vertex-buffer/constant VS subset");
+        return nvmtl_fail(err, @"strict AIR render pipeline refused: unsupported or missing vertex descriptor layout");
+    }
+    ps->_strictUsesCapturedDraw = info.vs.num_inputs != 0u ||
+        (info.vs.n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS && info.has_fragment_buffer);
     ps->_strictSubmitPipeline = NULL;
     NVMTLDevice *nativeDevice = (NVMTLDevice *)gNVMTLMainDevice;
-    if (nativeDevice && nativeDevice->_strictNativeCtx) {
+    if (!ps->_strictUsesCapturedDraw && nativeDevice && nativeDevice->_strictNativeCtx) {
         nvmtl_submit_queue *submitQueue = NULL;
         nvmtl_native_cmdsched_config cfg;
         memset(&cfg, 0, sizeof cfg);
@@ -3414,7 +3442,7 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
     ps->_vname = vf->_fname;
     ps->_fname = ff->_fname;
     ps->_blend = [NSString stringWithFormat:@"strict opaque color mask 0x%x fmt %lu", 0xFu, (unsigned long)ca0.pixelFormat];
-    nvlog("newRenderPipelineStateWithDescriptor: %s / %s -> %p (strict native NVSC graphics pipeline, offline capture only)",
+    nvlog("newRenderPipelineStateWithDescriptor: %s / %s -> %p (strict native NVSC graphics pipeline)",
           vf->_fname.UTF8String, ff->_fname.UTF8String, (__bridge void *)ps);
     return ps;
 }

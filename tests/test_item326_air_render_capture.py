@@ -204,7 +204,7 @@ def audit_sources(failures: list[str]) -> None:
                 "nvmtl_air_render_capture_draw("):
         if tok not in main_m:
             failures.append(f"production render encoder/commit missing token: {tok!r}")
-    if "vertex input attributes are not supported by the guarded vertex-buffer/constant VS subset" not in device_m:
+    if "unsupported or missing vertex descriptor layout" not in device_m:
         failures.append("NVMTLDevice.m missing updated strict VS subset refusal")
     for tok in ("nvmtl_air_strict_compile_expected(",
                 "nvmtl_air_to_text(",

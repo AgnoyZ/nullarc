@@ -12,11 +12,14 @@
 #include "../src/nmplugin/nvmtl_native_device.h"
 #undef NVMTL_NATIVE_OK
 #include "../src/nmplugin/nvmtl_native_submit_bridge.h"
+#ifndef ITEM327_WP_D_INTEGRATION
 #include "../src/nmplugin/nvmtl_native_objc_bridge.c"
+#endif
 
 typedef struct {
     nvmtl_native_mock_transport mock;
     nvmtl_native_device *device;
+    nvmtl_native_transport_ops ops;
 } harness_backend;
 
 static unsigned completion_count;
@@ -37,9 +40,9 @@ static int backend_create(void *opaque, uint32_t port, void **out_backend)
     if (!backend || !out_backend || !port) return -1;
 
     nvmtl_native_device_config config;
-    nvmtl_native_device_config_init(&config, nvmtl_native_mock_ops(&backend->mock));
-    config.wired_budget_bytes = 1u << 20;
-    config.vram_budget_bytes = 1u << 20;
+    nvmtl_native_device_config_init(&config, backend->ops);
+    config.wired_budget_bytes = backend->mock.caps.gtt_bytes;
+    config.vram_budget_bytes = backend->mock.caps.vram_bytes;
     config.max_bos = 64u;
     config.max_ib_dwords = 131072u;
     if (nvmtl_native_device_create(&config, &backend->device) != 0) return -1;
@@ -76,9 +79,28 @@ static void backend_destroy(void *opaque, void *token)
     (void)token;
     if (backend && backend->device) {
         nvmtl_native_device_destroy(backend->device);
-    backend->device = NULL;
+        backend->device = NULL;
     }
 }
+
+#ifdef ITEM327_WP_D_INTEGRATION
+nvmtl_strict_device_ctx_t *wp_d_create_render_context(nvmtl_native_mock_transport **mock,
+    int (*submit)(void *, nvmtl_native_queue_kind, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t *))
+{
+    static harness_backend backend;
+    nvmtl_native_mock_init(&backend.mock);
+    backend.mock.caps.gtt_bytes = 32u << 20;
+    backend.mock.wait_completes_pending = 1;
+    backend.ops = nvmtl_native_mock_ops(&backend.mock);
+    backend.ops.submit_ib = submit;
+    nvmtl_strict_device_factory_t factory = { backend_create, backend_caps, backend_destroy, &backend };
+    nvmtl_strict_device_ctx_t *context = NULL;
+    if (nvmtl_strict_device_ctx_create(7u, &factory, &context) != 0) return NULL;
+    context->device = backend.device;
+    *mock = &backend.mock;
+    return context;
+}
+#endif
 
 static void source_guards(void)
 {
@@ -238,7 +260,11 @@ static void submit_lifecycle(nvmtl_strict_device_ctx_t *context,
     assert(backend->mock.live_bos == 0u);
 }
 
+#ifdef ITEM327_WP_D_INTEGRATION
+int wp_d_test_lifecycle(void)
+#else
 int main(void)
+#endif
 {
     @autoreleasepool {
         source_guards();
@@ -246,8 +272,9 @@ int main(void)
         nvmtl_native_mock_init(&backend.mock);
         backend.mock.caps.gtt_bytes = 1u << 20;
         backend.mock.caps.max_bos = 64u;
-    backend.mock.auto_complete = 1;
-    backend.mock.wait_completes_pending = 1;
+        backend.mock.auto_complete = 1;
+        backend.mock.wait_completes_pending = 1;
+        backend.ops = nvmtl_native_mock_ops(&backend.mock);
         nvmtl_strict_device_factory_t factory = {
             backend_create, backend_caps, backend_destroy, &backend
         };

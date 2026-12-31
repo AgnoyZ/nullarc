@@ -192,11 +192,16 @@ extern id gNVMTLMainDevice;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
   /* nvmtl_air_render_pipeline_t *_strictPipeline; BOOL _strictOnly; retained ABI marker */
-  nvmtl_air_render_pipeline_t *_strictPipeline; nvmtl_submit_pipeline *_strictSubmitPipeline; BOOL _strictOnly; } @end
+  nvmtl_air_render_pipeline_t *_strictPipeline; nvmtl_submit_pipeline *_strictSubmitPipeline; BOOL _strictOnly;
+  uint32_t _strictAttributeCount;
+  BOOL _strictUsesCapturedDraw;
+  struct { uint32_t slot, offset, stride; } _strictAttributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
+} @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue, _scheduledOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
   BOOL _strict;
   nvmtl_submit_queue *_strictSubmitQueue;
+  dispatch_queue_t _strictSubmitWork;
 } @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
@@ -323,6 +328,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   NSMutableArray *_visRecords;
   nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
   BOOL _strictEnded;
+  uint32_t _strictVertexBytesMask;
 } @end
 @interface NVMTLRenderCommandEncoder ()
 - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d;

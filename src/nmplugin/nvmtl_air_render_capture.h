@@ -218,6 +218,15 @@ typedef struct {
 
 typedef struct nvmtl_air_render_pipeline nvmtl_air_render_pipeline_t;
 typedef struct nvmtl_air_render_capture nvmtl_air_render_capture_t;
+/* Stage buffer GPU addresses include the binding offset. Attribute buffers
+ * are addressed through the separately uploaded vertex table. */
+typedef struct {
+    uint64_t target_va, vs_isa_va, ps_isa_va;
+    uint64_t vertex_va[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], fragment_va, table_va;
+    uint64_t attr_ring_va, scratch_va;
+    uint32_t attr_ring_bytes, scratch_bytes;
+    uint64_t clear_vs_isa_va, clear_ps_isa_va, clear_vs_ubo_va, clear_ps_ubo_va;
+} nvmtl_air_render_placement_t;
 
 typedef struct {
     uint32_t primitive_type;
@@ -278,6 +287,11 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
 void nvmtl_air_render_pipeline_destroy(nvmtl_air_render_pipeline_t *p);
 int nvmtl_air_render_pipeline_info(const nvmtl_air_render_pipeline_t *p,
                                    nvmtl_air_render_pipeline_info_t *out);
+const uint8_t *nvmtl_air_render_pipeline_isa(const nvmtl_air_render_pipeline_t *p,
+                                             uint32_t stage, size_t *length);
+int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
+                                  const nvmtl_air_render_placement_t *placement,
+                                  char *err, size_t err_len);
 
 int nvmtl_air_render_capture_create(nvmtl_air_render_capture_t **out,
                                     char *err, size_t err_len);
