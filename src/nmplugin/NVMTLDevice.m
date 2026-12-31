@@ -2449,7 +2449,92 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
-    if (nvmtl_air_native_only()) { if (!d || !surf || plane >= MAX((NSUInteger)1, IOSurfaceGetPlaneCount(surf)) || !d.width || !d.height || d.width > 16384u || d.height > 16384u) return nil; size_t w=IOSurfaceGetWidthOfPlane(surf,(uint32_t)plane), h=IOSurfaceGetHeightOfPlane(surf,(uint32_t)plane), pitch=IOSurfaceGetBytesPerRowOfPlane(surf,(uint32_t)plane), bytes=IOSurfaceGetAllocSize(surf); if(!w||!h||!pitch||!bytes||w<d.width||h<d.height)return nil; int rs=0; NVMTLTexture*t=[NVMTLTexture new]; t->_strictResource=nvmtl_native_resource_iosurface_create(_strictNativeCtx,(uint32_t)IOSurfaceGetID(surf),bytes,NVMTL_NATIVE_PAGE_SIZE,NVMTL_NATIVE_BO_IOSURFACE,&rs); if(!t->_strictResource)return nil; nvmtl_native_resource_info ri; nvmtl_native_resource_get(t->_strictResource,&ri); t->_strictMem=ri.cpu_ptr; t->_strictMemLen=(size_t)ri.size; t->_strictPitch=(uint32_t)pitch; t->_surf=(IOSurfaceRef)CFRetain(surf); t->_surfOwned=YES; t->_plane=plane; t->_fmt=d.pixelFormat; t->_i.w=(uint32_t)w; t->_i.h=(uint32_t)h; t->_i.bpp=4u; t->_i.mtl_type=(uint32_t)MTLTextureType2D; t->_i.mips=1u; t->_i.layers=1u; t->_i.samples=1u; t->_usage=d.usage; return t; }
+    if (nvmtl_air_native_only()) {
+        if (!d || !surf || d.textureType != MTLTextureType2D ||
+            d.sampleCount != 1u || d.mipmapLevelCount != 1u ||
+            d.arrayLength != 1u || d.depth != 1u ||
+            !d.width || !d.height || d.width > 16384u || d.height > 16384u ||
+            (d.storageMode != MTLStorageModeManaged &&
+             d.storageMode != MTLStorageModeShared &&
+             d.storageMode != MTLStorageModePrivate) ||
+            !(d.usage & MTLTextureUsageRenderTarget) ||
+            (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)))
+            return nil;
+        uint32_t bpp = 0u;
+        switch (d.pixelFormat) {
+        case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatRGB10A2Unorm:
+        case MTLPixelFormatBGR10A2Unorm:
+            bpp = 4u;
+            break;
+        case MTLPixelFormatRGBA16Float:
+            bpp = 8u;
+            break;
+        default:
+            return nil;
+        }
+        const NSUInteger planeCount = MAX((NSUInteger)1, IOSurfaceGetPlaneCount(surf));
+        if (plane >= planeCount) return nil;
+        const size_t w = planeCount > 1u ? IOSurfaceGetWidthOfPlane(surf, (uint32_t)plane) : IOSurfaceGetWidth(surf);
+        const size_t h = planeCount > 1u ? IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane) : IOSurfaceGetHeight(surf);
+        const size_t pitch = planeCount > 1u ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane) : IOSurfaceGetBytesPerRow(surf);
+        const size_t surfaceBpp = planeCount > 1u ? IOSurfaceGetBytesPerElementOfPlane(surf, (uint32_t)plane) : IOSurfaceGetBytesPerElement(surf);
+        const size_t bytes = IOSurfaceGetAllocSize(surf);
+        const uint32_t surfaceFormat = IOSurfaceGetPixelFormat(surf);
+        const uint32_t bgraFormat = (uint32_t)'BGRA';
+        const uint32_t rgbaFormat = (uint32_t)'RGBA';
+        const uint32_t rgbaHalfFormat = (uint32_t)'RGhA';
+        const uint32_t rgb10Format = (uint32_t)'RG10';
+        const uint32_t bgr10Format = (uint32_t)'BG10';
+        const BOOL formatMatches =
+            (d.pixelFormat == MTLPixelFormatBGRA8Unorm && surfaceFormat == bgraFormat) ||
+            (d.pixelFormat == MTLPixelFormatRGBA8Unorm && surfaceFormat == rgbaFormat) ||
+            (d.pixelFormat == MTLPixelFormatRGBA16Float && surfaceFormat == rgbaHalfFormat) ||
+            (d.pixelFormat == MTLPixelFormatRGB10A2Unorm && surfaceFormat == rgb10Format) ||
+            (d.pixelFormat == MTLPixelFormatBGR10A2Unorm && surfaceFormat == bgr10Format);
+        if (!w || !h || !pitch || !bytes || w < d.width || h < d.height ||
+            !formatMatches || surfaceBpp != bpp || w > SIZE_MAX / bpp || pitch < w * bpp ||
+            h > bytes / pitch) return nil;
+        NVMTLTexture *t = [NVMTLTexture new];
+        int rs = 0;
+        t->_strictResource = nvmtl_native_resource_iosurface_create(
+            _strictNativeCtx, (uint32_t)IOSurfaceGetID(surf), bytes,
+            NVMTL_NATIVE_PAGE_SIZE, NVMTL_NATIVE_BO_IOSURFACE, &rs);
+        if (t->_strictResource) {
+            nvmtl_native_resource_info ri;
+            nvmtl_native_resource_get(t->_strictResource, &ri);
+            t->_strictMem = ri.cpu_ptr;
+            t->_strictMemLen = (size_t)ri.size;
+        } else {
+            /* The display surface remains usable for CPU-backed strict clients when PhxBringup
+             * cannot import its IOSurface. The retained IOSurface owns this memory. */
+            t->_strictMem = planeCount > 1u
+                ? IOSurfaceGetBaseAddressOfPlane(surf, (uint32_t)plane)
+                : IOSurfaceGetBaseAddress(surf);
+            t->_strictMemLen = bytes;
+            if (!t->_strictMem) return nil;
+        }
+        t->_strictPitch = (uint32_t)pitch;
+        t->_surf = (IOSurfaceRef)CFRetain(surf);
+        t->_surfOwned = YES;
+        t->_plane = plane;
+        t->_fmt = d.pixelFormat;
+        t->_i.w = (uint32_t)d.width;
+        t->_i.h = (uint32_t)d.height;
+        t->_i.bpp = bpp;
+        t->_i.mtl_type = (uint32_t)d.textureType;
+        t->_i.mips = 1u;
+        t->_i.layers = 1u;
+        t->_i.samples = 1u;
+        t->_ropt = (MTLResourceOptions)d.cpuCacheMode |
+                   ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift) |
+                   ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
+        t->_fbo = nvmtl_desc_fbo(d);
+        t->_drawable = nvmtl_desc_drawable(d);
+        t->_usage = d.usage;
+        return t;
+    }
     NSMapTable *cache = nil;
     @synchronized(self) {
         static NSMapTable *s_mainSurfCache;
