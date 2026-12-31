@@ -5224,11 +5224,13 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
             nvmtl_strict_render_enc_fail(_cb, @"strict render setVertexBytes refused: invalid bytes, length or index");
             return;
         }
-        id<MTLBuffer> buffer = [_cb->_queue->_dev newBufferWithBytes:b length:l options:MTLResourceStorageModeShared];
-        if (!buffer) {
+        id<MTLBuffer> buffer = [_cb->_queue->_dev newBufferWithLength:l options:MTLResourceStorageModeShared];
+        void *contents = buffer ? buffer.contents : NULL;
+        if (!contents) {
             nvmtl_strict_render_enc_fail(_cb, @"strict render setVertexBytes allocation refused");
             return;
         }
+        memcpy(contents, b, l);
         [self setVertexBuffer:buffer offset:0 atIndex:i];
         if (_vbufAt[i] == buffer) _strictVertexBytesMask |= 1u << i;
         return;
