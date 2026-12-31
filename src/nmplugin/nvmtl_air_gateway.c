@@ -332,6 +332,159 @@ static int gw_fragment_returns_second_vec4f32(const nvmtl_air_sem_module_t *mod,
     return 1;
 }
 
+/* Track D Step 2: mark the bounded type/constant closure used by the selected
+ * graphics entry.  Invalid edges fail closed here, before a table entry can be
+ * skipped by the policy loops below. */
+typedef struct {
+    uint8_t types[NVMTL_AIR_SEM_MAX_TYPES];
+    uint8_t constants[NVMTL_AIR_SEM_MAX_CONSTANTS];
+} gw_reachability_t;
+
+static int gw_reach_type(const nvmtl_air_sem_module_t *mod, gw_reachability_t *r,
+                         uint32_t type_id)
+{
+    if (type_id >= mod->type_count) return 0;
+    uint32_t stack[NVMTL_AIR_SEM_MAX_TYPES];
+    uint32_t count = 0u;
+    if (!r->types[type_id]) { r->types[type_id] = 1u; stack[count++] = type_id; }
+    while (count) {
+        const nvmtl_air_sem_type_t *t = &mod->types[stack[--count]];
+        uint32_t edges[NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS + NVMTL_AIR_SEM_MAX_TYPE_PARAMS + 2u];
+        uint32_t edge_count = 0u;
+        if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER) {
+            if (t->pointee_type != NVMTL_AIR_SEM_NO_INDEX) edges[edge_count++] = t->pointee_type;
+            if (t->elem_type != NVMTL_AIR_SEM_NO_INDEX && t->elem_type != t->pointee_type)
+                edges[edge_count++] = t->elem_type;
+        } else if (t->kind == NVMTL_AIR_SEM_TYPE_VECTOR || t->kind == NVMTL_AIR_SEM_TYPE_ARRAY) {
+            edges[edge_count++] = t->elem_type;
+        } else if (t->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+            if (t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS) return 0;
+            for (uint32_t i = 0; i < t->field_count; i++) edges[edge_count++] = t->field_types[i];
+        } else if (t->kind == NVMTL_AIR_SEM_TYPE_FUNCTION) {
+            if (t->param_count > NVMTL_AIR_SEM_MAX_TYPE_PARAMS) return 0;
+            edges[edge_count++] = t->ret_type;
+            for (uint32_t i = 0; i < t->param_count; i++) edges[edge_count++] = t->param_types[i];
+        }
+        for (uint32_t i = 0; i < edge_count; i++) {
+            if (edges[i] >= mod->type_count) return 0;
+            if (!r->types[edges[i]]) {
+                if (count >= NVMTL_AIR_SEM_MAX_TYPES) return 0;
+                r->types[edges[i]] = 1u; stack[count++] = edges[i];
+            }
+        }
+    }
+    return 1;
+}
+
+static int gw_reach_value(const nvmtl_air_sem_module_t *mod, gw_reachability_t *r,
+                          uint32_t value_id)
+{
+    if (value_id >= mod->value_count) return value_id >= mod->value_count &&
+        value_id < mod->value_count + NVMTL_AIR_SEM_MAX_PARAMS;
+    const nvmtl_air_sem_value_t *v = &mod->values[value_id];
+    if (!gw_reach_type(mod, r, v->type_id)) return 0;
+    if (v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT) {
+        if (v->index >= mod->const_count) return 0;
+        r->constants[v->index] = 1u;
+    } else if (v->kind != NVMTL_AIR_SEM_VALUE_ARGUMENT &&
+               v->kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION &&
+               v->kind != NVMTL_AIR_SEM_VALUE_FUNCTION &&
+               v->kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR) return 0;
+    return 1;
+}
+
+static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
+                                    const nvmtl_air_sem_function_t *fn,
+                                    gw_reachability_t *r)
+{
+    memset(r, 0, sizeof *r);
+    /* Validate every table edge before unreachable entries may be skipped. */
+    if (mod->type_count > NVMTL_AIR_SEM_MAX_TYPES ||
+        mod->const_count > NVMTL_AIR_SEM_MAX_CONSTANTS) return 0;
+    for (uint32_t i = 0; i < mod->type_count; i++) {
+        const nvmtl_air_sem_type_t *t = &mod->types[i];
+        if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER &&
+            ((t->pointee_type != NVMTL_AIR_SEM_NO_INDEX && t->pointee_type >= mod->type_count) ||
+             (t->elem_type != NVMTL_AIR_SEM_NO_INDEX && t->elem_type >= mod->type_count))) return 0;
+        if ((t->kind == NVMTL_AIR_SEM_TYPE_VECTOR || t->kind == NVMTL_AIR_SEM_TYPE_ARRAY) &&
+            t->elem_type >= mod->type_count) return 0;
+        if (t->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+            if (t->field_count > NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS) return 0;
+            for (uint32_t j = 0; j < t->field_count; j++)
+                if (t->field_types[j] >= mod->type_count) return 0;
+        }
+        if (t->kind == NVMTL_AIR_SEM_TYPE_FUNCTION) {
+            if (t->ret_type >= mod->type_count || t->param_count > NVMTL_AIR_SEM_MAX_TYPE_PARAMS) return 0;
+            for (uint32_t j = 0; j < t->param_count; j++)
+                if (t->param_types[j] >= mod->type_count) return 0;
+        }
+    }
+    for (uint32_t i = 0; i < mod->const_count; i++)
+        if (mod->constants[i].type_id >= mod->type_count) return 0;
+    if (!gw_reach_type(mod, r, fn->ret_type)) return 0;
+    for (uint32_t i = 0; i < fn->param_count; i++)
+        if (!gw_reach_type(mod, r, fn->param_types[i])) return 0;
+    if (fn->return_type_id != NVMTL_AIR_SEM_NO_INDEX &&
+        !gw_reach_type(mod, r, fn->return_type_id)) return 0;
+    if (fn->return_const_index != NVMTL_AIR_SEM_NO_INDEX) {
+        if (fn->return_const_index >= mod->const_count) return 0;
+        r->constants[fn->return_const_index] = 1u;
+    }
+    for (uint32_t i = 0; i < fn->inst_count; i++) {
+        const nvmtl_air_sem_inst_t *in = &fn->insts[i];
+        if (in->type_id != NVMTL_AIR_SEM_NO_INDEX && !gw_reach_type(mod, r, in->type_id)) return 0;
+        if (in->elem_type_id != NVMTL_AIR_SEM_NO_INDEX &&
+            !gw_reach_type(mod, r, in->elem_type_id)) return 0;
+        if (in->operand_count > NVMTL_AIR_SEM_MAX_INST_OPERANDS) return 0;
+        for (uint32_t j = 0; j < in->operand_count; j++)
+            if (in->operands[j].kind != NVMTL_AIR_SEM_VALUE_NONE) {
+                if (!gw_reach_type(mod, r, in->operands[j].type_id)) return 0;
+                if (in->operands[j].kind == NVMTL_AIR_SEM_VALUE_CONSTANT &&
+                    !gw_reach_value(mod, r, in->operands[j].index)) return 0;
+                if (in->operands[j].kind != NVMTL_AIR_SEM_VALUE_CONSTANT &&
+                    in->operands[j].kind != NVMTL_AIR_SEM_VALUE_ARGUMENT &&
+                    in->operands[j].kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION &&
+                    in->operands[j].kind != NVMTL_AIR_SEM_VALUE_FUNCTION &&
+                    in->operands[j].kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR) return 0;
+            }
+    }
+    int changed;
+    do {
+        changed = 0;
+        uint8_t constants_before[NVMTL_AIR_SEM_MAX_CONSTANTS];
+        memcpy(constants_before, r->constants, sizeof constants_before);
+        for (uint32_t i = 0; i < mod->const_count; i++) {
+            if (!r->constants[i]) continue;
+            const nvmtl_air_sem_const_t *c = &mod->constants[i];
+            if (!gw_reach_type(mod, r, c->type_id)) return 0;
+            if (c->elem_type != NVMTL_AIR_SEM_NO_INDEX && c->elem_type != 0u &&
+                !gw_reach_type(mod, r, c->elem_type)) return 0;
+            if (c->kind == NVMTL_AIR_SEM_CONST_AGGREGATE) {
+                if (c->elem_count > NVMTL_AIR_SEM_MAX_CONST_ELEMENTS) return 0;
+                for (uint32_t j = 0; j < c->elem_count; j++) {
+                    const uint32_t value_id = (uint32_t)c->elem_bits[j];
+                    if (value_id >= mod->value_count) return 0;
+                    const nvmtl_air_sem_value_t *v = &mod->values[value_id];
+                    if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT || v->index >= mod->const_count) return 0;
+                    if (!r->constants[v->index]) { r->constants[v->index] = 1u; changed = 1; }
+                }
+            } else if (c->kind == NVMTL_AIR_SEM_CONST_CAST) {
+                if (c->source_type_id != NVMTL_AIR_SEM_NO_INDEX &&
+                    !gw_reach_type(mod, r, c->source_type_id)) return 0;
+                if (c->source_value_id != NVMTL_AIR_SEM_NO_INDEX &&
+                    !gw_reach_value(mod, r, c->source_value_id)) return 0;
+            } else if (c->kind == NVMTL_AIR_SEM_CONST_GEP) {
+                if (!gw_reach_type(mod, r, c->gep_source_type_id) ||
+                    !gw_reach_type(mod, r, c->gep_base_type_id) ||
+                    !gw_reach_type(mod, r, c->gep_pointee_type_id) ||
+                    !gw_reach_value(mod, r, c->gep_base_value_id)) return 0;
+            }
+        }
+        if (memcmp(constants_before, r->constants, sizeof constants_before) != 0) changed = 1;
+    } while (changed);
+    return 1;
+}
+
 /* Item 447: admit a METADATA type declaration only when it is a proven dead
  * primitive declaration: the decoder constructs it as zero-operand code 16
  * with every non-kind field at its default, and no type/value/constant/global
@@ -1231,6 +1384,9 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                                  gw_type_is_vec4f32(mod, fn->param_types[0]));
         const int frag_interp_arg1 =
             gw_fragment_returns_second_vec4f32(mod, fn);
+        gw_reachability_t reachable;
+        if (!gw_graphics_reachability(mod, fn, &reachable))
+            return NVMTL_AIR_GATEWAY_GUARD_TYPE;
         const int vertex_vid = (mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX &&
                                 fn->param_count == 1u &&
                                 gw_type_is_int_bits(mod, fn->param_types[0], 32u) &&
@@ -1293,6 +1449,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
         }
         uint32_t struct_types = 0u;
         for (uint32_t i = 0; i < mod->type_count; i++) {
+            if (!reachable.types[i]) continue;
             const nvmtl_air_sem_type_t *t = &mod->types[i];
             if (t->kind == NVMTL_AIR_SEM_TYPE_VOID ||
                 t->kind == NVMTL_AIR_SEM_TYPE_LABEL) continue;
@@ -1379,6 +1536,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
             }
         }
         for (uint32_t i = 0; i < mod->const_count; i++) {
+            if (!reachable.constants[i]) continue;
             const nvmtl_air_sem_const_t *c = &mod->constants[i];
             if (c->kind == NVMTL_AIR_SEM_CONST_INTEGER) {
                 const int ok_i32 = (c->bit_width == 32u && c->type_id < mod->type_count &&
