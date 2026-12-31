@@ -191,7 +191,7 @@ def audit_sources(failures: list[str]) -> None:
     for tok in ("nvmtl_air_strict_compile_expected(", "nvmtl_air_to_text(", "NVMTL_AIR_STRICT"):
         if tok not in libload_m:
             failures.append(f"NVMTLLibraryLoad.m missing strict/default anchor: {tok!r}")
-    for tok in ("vertex input attributes are not supported by the guarded vertex-buffer/constant VS subset",):
+    for tok in ("unsupported or missing vertex descriptor layout",):
         if tok not in device_m:
             failures.append("NVMTLDevice.m missing strict VS subset refusal token")
     for tok in ("nvmtl_air_render_capture", '"$OUT/nvmtl_air_render_capture.o"'):

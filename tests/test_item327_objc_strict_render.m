@@ -22,6 +22,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <spawn.h>
@@ -38,6 +39,8 @@ void nvlog(const char *fmt, ...);
 @end
 #include "NVMTLObjects.h"
 #include "nvmtl_air_render_capture.h"
+#include "nvmtl_native_resource_bridge.h"
+#include "nvmtl_native_render_g1_exec.h"
 #include "item327_air_fixture.h"
 #include "item327_interpolation_ref.h"
 
@@ -377,6 +380,284 @@ static void cpu_reference_evidence(const uint8_t buf[ITEM327_REF_BUFFER_BYTES],
            cov.count, cov.min_x, cov.min_y, cov.max_x, cov.max_y,
            n_samples, persp_affine_max,
            first_color.r, first_color.g, first_color.b, first_color.a);
+}
+
+int wp_d_test_lifecycle(void);
+nvmtl_strict_device_ctx_t *wp_d_create_render_context(nvmtl_native_mock_transport **mock,
+    int (*submit)(void *, nvmtl_native_queue_kind, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t *));
+
+typedef struct {
+    uint64_t vs[3], fs, table_va;
+    nullarc_air_nir_vertex_input_desc table[32];
+    uint32_t gs_count, draws;
+    uint8_t positions[36];
+} render_submission;
+static render_submission submitted[8];
+static unsigned fail_at_submit;
+
+static uint64_t pm4_address(const uint32_t *words)
+{
+    return words[0] | ((uint64_t)words[1] << 32u);
+}
+
+static int observe_render_submit(void *ctx, nvmtl_native_queue_kind kind, uint64_t ib_va,
+                                uint32_t dwords, uint64_t fence_va, uint64_t seq, uint64_t *id_out)
+{
+    nvmtl_native_mock_transport *mock = ctx;
+    const uint32_t *pm4 = NULL;
+    for (unsigned i = 0; i < NVMTL_NATIVE_MOCK_MAX_BOS; i++) {
+        const nvmtl_native_mock_bo *bo = &mock->bos[i];
+        if (!bo->live || !bo->cpu_ptr || ib_va < bo->gpu_va) continue;
+        const uint64_t offset = ib_va - bo->gpu_va;
+        if (offset < bo->size && dwords <= (bo->size - offset) / sizeof(uint32_t)) {
+            pm4 = (const uint32_t *)((const uint8_t *)bo->cpu_ptr + offset);
+            break;
+        }
+    }
+    if (!pm4 ||
+        mock->total_submits >= sizeof submitted / sizeof submitted[0])
+        return NVMTL_NATIVE_ERR_INVALID;
+    render_submission *s = &submitted[mock->total_submits];
+    memset(s, 0, sizeof *s);
+    for (uint32_t i = 0; i < dwords;) {
+        if ((pm4[i] >> 30u) != 3u) { i++; continue; }
+        const uint32_t n = ((pm4[i] >> 16u) & 0x3fffu) + 2u;
+        if (n > dwords - i) break;
+        const uint32_t opcode = (pm4[i] >> 8u) & 0xffu;
+        if (opcode == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) s->draws++;
+        if (opcode == NVMTL_GFX11_PKT3_SET_SH_REG && n >= 4u) {
+            const uint32_t *data = pm4 + i + 2u;
+            if (pm4[i + 1u] == NVMTL_GFX11_SH_IDX(NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0) &&
+                (n == 10u || n == 12u)) {
+                s->gs_count = n - 2u;
+                s->vs[0] = pm4_address(data);
+                if (s->gs_count == 8u) s->table_va = pm4_address(data + 6u);
+                else { s->vs[1] = pm4_address(data + 2u); s->vs[2] = pm4_address(data + 4u); }
+            } else if (pm4[i + 1u] == NVMTL_GFX11_SH_IDX(NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0) && n == 4u) {
+                s->fs = pm4_address(data);
+            }
+        }
+        i += n;
+    }
+    if (s->gs_count == 8u) {
+        const nvmtl_native_mock_bo *table = nvmtl_native_mock_find_bo_va(mock, s->table_va);
+        CHECK(table && table->cpu_ptr && table->size >= sizeof s->table);
+        if (table && table->cpu_ptr && table->size >= sizeof s->table) {
+            memcpy(s->table, table->cpu_ptr, sizeof s->table);
+            const nvmtl_native_mock_bo *positions = nvmtl_native_mock_find_bo_va(mock, s->table[1].buffer_va);
+            CHECK(positions && positions->cpu_ptr && positions->size >= sizeof s->positions);
+            if (positions && positions->cpu_ptr && positions->size >= sizeof s->positions)
+                memcpy(s->positions, positions->cpu_ptr, sizeof s->positions);
+        }
+        if (mock->total_submits == 1u) CHECK(nvmtl_native_mock_find_bo_va(mock, submitted[0].table_va));
+    }
+    if (fail_at_submit && mock->total_submits == fail_at_submit) return NVMTL_NATIVE_ERR_TRANSPORT;
+    return nvmtl_native_mock_ops(mock).submit_ib(ctx, kind, ib_va, dwords, fence_va, seq, id_out);
+}
+
+static MTLVertexDescriptor *table_layout(void)
+{
+    MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
+    const NSUInteger slots[] = {30u, 4u};
+    const NSUInteger strides[] = {20u, 12u};
+    const MTLVertexFormat formats[] = {MTLVertexFormatFloat4, MTLVertexFormatFloat2};
+    for (unsigned i = 0; i < 2u; i++) {
+        layout.attributes[i].format = formats[i];
+        layout.attributes[i].bufferIndex = slots[i];
+        layout.attributes[i].offset = 4u;
+        layout.layouts[slots[i]].stride = strides[i];
+        layout.layouts[slots[i]].stepFunction = MTLVertexStepFunctionPerVertex;
+        layout.layouts[slots[i]].stepRate = 1u;
+    }
+    return layout;
+}
+
+static uint64_t buffer_va(id<MTLBuffer> buffer)
+{
+    nvmtl_native_resource_info info;
+    NVMTLBuffer *b = (NVMTLBuffer *)buffer;
+    return b && nvmtl_native_resource_get(b->_strictResource, &info) == 0 ? info.gpu_va : 0u;
+}
+
+static id<MTLFunction> render_function(id dev, spec_t *spec)
+{
+    fixture_t fixture;
+    build_fixture(spec, &fixture);
+    NSError *error = nil;
+    id<MTLFunction> function = [load_fixture_library(dev, &fixture, &error) newFunctionWithName:@(spec->name)];
+    CHECK(function != nil);
+    return function;
+}
+
+static id<MTLRenderCommandEncoder> native_encoder(id dev, id<MTLCommandBuffer> cb,
+                                                id<MTLRenderPipelineState> pso, MTLLoadAction load)
+{
+    id<MTLTexture> target = make_target(dev, 64, 32, MTLPixelFormatBGRA8Unorm);
+    CHECK(target != nil);
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:
+        make_pass(target, load, MTLStoreActionStore)];
+    CHECK(enc != nil);
+    [enc setRenderPipelineState:pso];
+    return enc;
+}
+
+static void table_commit(id<MTLCommandBuffer> cb, MTLCommandBufferStatus status)
+{
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK_EQ(cb.status, status);
+    if (status == MTLCommandBufferStatusCompleted) CHECK(cb.error == nil);
+    else {
+        CHECK(cb.error != nil);
+        if (cb.error) fprintf(stderr, "expected strict submit refusal: %s%c", cb.error.localizedDescription.UTF8String, 10);
+    }
+}
+
+static void test_native_render_submission(id dev, id<MTLFunction> interp_fragment)
+{
+    CHECK_EQ(wp_d_test_lifecycle(), 0);
+    nvmtl_native_mock_transport *mock = NULL;
+    nvmtl_strict_device_ctx_t *context = wp_d_create_render_context(&mock, observe_render_submit);
+    Ivar ctx_ivar = class_getInstanceVariable([dev class], "_strictNativeCtx");
+    CHECK(context && ctx_ivar);
+    if (!context || !ctx_ivar) { nvmtl_strict_device_ctx_destroy(context); return; }
+    void *ctx_storage = (uint8_t *)(__bridge void *)dev + ivar_getOffset(ctx_ivar);
+    memcpy(ctx_storage, &context, sizeof context);
+    @autoreleasepool {
+        spec_t spec;
+        int32_t matrix_type, position_type;
+        make_attribute_vertex(&spec, "objc_table_vertex", &matrix_type, &position_type);
+        id<MTLFunction> table_vs = render_function(dev, &spec);
+        MTLRenderPipelineDescriptor *table_desc = make_pipe_desc(table_vs, interp_fragment);
+        for (unsigned invalid = 0; invalid < 5u; invalid++) {
+            MTLVertexDescriptor *layout = table_layout();
+            if (invalid == 0u) layout = nil;
+            if (invalid == 1u) layout.attributes[0].format = MTLVertexFormatFloat3;
+            if (invalid == 2u) layout.layouts[4].stepFunction = MTLVertexStepFunctionPerInstance;
+            if (invalid == 3u) layout.layouts[30].stride = 0u;
+            if (invalid == 4u) layout.attributes[1].offset = 8u;
+            table_desc.vertexDescriptor = layout;
+            NSError *err = nil;
+            CHECK([dev newRenderPipelineStateWithDescriptor:table_desc error:&err] == nil);
+            CHECK([err.localizedDescription containsString:@"unsupported or missing vertex descriptor layout"]);
+        }
+        table_desc.vertexDescriptor = table_layout();
+        NSError *err = nil;
+        id<MTLRenderPipelineState> table_pso = [dev newRenderPipelineStateWithDescriptor:table_desc error:&err];
+        CHECK(table_pso && !err);
+        if (!table_pso) fprintf(stderr, "table pipeline: %s%c", err.localizedDescription.UTF8String, 10);
+        table_desc.vertexDescriptor.layouts[30].stride = 0u;
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        CHECK(queue && ((NVMTLCommandQueue *)queue)->_strictSubmitQueue);
+        for (unsigned invalid = 0; invalid < 5u; invalid++) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = native_encoder(dev, cb, table_pso, MTLLoadActionDontCare);
+            id<MTLBuffer> color = [dev newBufferWithLength:invalid == 2u ? 59u : 128u options:0];
+            uint8_t bytes[64] = {0};
+            [enc setVertexBytes:bytes length:sizeof bytes atIndex:1];
+            [enc setVertexBytes:bytes length:sizeof bytes atIndex:4];
+            if (invalid != 0u) [enc setVertexBuffer:color offset:invalid == 3u ? 1u : 0u atIndex:30];
+            if (invalid == 1u) [enc setVertexBuffer:nil offset:0 atIndex:30];
+            if (invalid == 4u) [enc setVertexBuffer:color offset:0 atIndex:32];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            CHECK(cb.error != nil);
+            [enc endEncoding];
+            table_commit(cb, MTLCommandBufferStatusError);
+            CHECK_EQ(mock->total_submits, 0u);
+        }
+        for (unsigned run = 0; run < 4u; run++) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = native_encoder(dev, cb, table_pso, MTLLoadActionClear);
+            id<MTLBuffer> first = [dev newBufferWithLength:128u options:0];
+            id<MTLBuffer> second = [dev newBufferWithLength:128u options:0];
+            id<MTLBuffer> matrix = [dev newBufferWithLength:128u options:0];
+            uint8_t positions[36];
+            memset(positions, 0x57, sizeof positions);
+            [enc setVertexBuffer:first offset:0 atIndex:30];
+            [enc setVertexBuffer:matrix offset:16u atIndex:1];
+            [enc setVertexBytes:positions length:sizeof positions atIndex:4];
+            memset(positions, 0, sizeof positions);
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc setVertexBuffer:second offset:0 atIndex:30];
+            [enc setVertexBufferOffset:16u atIndex:30];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            CHECK(cb.error == nil);
+            const unsigned base = (unsigned)mock->total_submits;
+            if (run == 0u) continue; /* Abandon the recorded draws. */
+            if (run == 2u) fail_at_submit = base + 1u;
+            if (run == 3u) mock->wait_completes_pending = 0;
+            table_commit(cb, run == 1u ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError);
+            fail_at_submit = 0u;
+            CHECK_EQ(mock->total_submits, base + (run == 2u ? 1u : 2u));
+            const render_submission *a = &submitted[base], *b = &submitted[base + 1u];
+            CHECK_EQ(a->gs_count, 8u);
+            CHECK_EQ(b->gs_count, 8u);
+            CHECK_EQ(a->draws, 2u);
+            CHECK_EQ(b->draws, 1u);
+            CHECK(a->table_va && !(a->table_va & 15u) && a->table_va < (UINT64_C(1) << 48));
+            CHECK(a->table_va != b->table_va && b->table_va && !(b->table_va & 15u));
+            CHECK_EQ(a->vs[0], buffer_va(matrix) + 16u);
+            CHECK_EQ(b->vs[0], a->vs[0]);
+            CHECK_EQ(a->table[0].buffer_va, buffer_va(first));
+            CHECK_EQ(b->table[0].buffer_va, buffer_va(second));
+            CHECK_EQ(a->table[0].offset, 4u);
+            CHECK_EQ(b->table[0].offset, 20u);
+            CHECK_EQ(a->table[0].stride, 20u);
+            CHECK_EQ(b->table[0].stride, 20u);
+            CHECK_EQ(a->table[1].stride, 12u);
+            CHECK_EQ(a->table[1].offset, 4u);
+            CHECK_EQ(b->table[1].buffer_va, a->table[1].buffer_va);
+            const uint8_t zero[30u * sizeof a->table[0]] = {0};
+            CHECK(memcmp(a->table + 2, zero, sizeof zero) == 0);
+            CHECK(memcmp(b->table + 2, zero, sizeof zero) == 0);
+            for (size_t i = 0; i < sizeof a->positions; i++) CHECK_EQ(a->positions[i], 0x57u);
+            CHECK(memcmp(a->positions, b->positions, sizeof a->positions) == 0);
+            if (run == 3u) {
+                CHECK(nvmtl_native_mock_find_bo_va(mock, a->table_va));
+                CHECK(nvmtl_native_mock_find_bo_va(mock, b->table_va));
+                mock->wait_completes_pending = 1;
+            } else {
+                CHECK(!nvmtl_native_mock_find_bo_va(mock, a->table_va));
+                CHECK(!nvmtl_native_mock_find_bo_va(mock, b->table_va));
+            }
+        }
+        make_direct_vertex(&spec, "objc_direct_vertex");
+        id<MTLFunction> direct_vs = render_function(dev, &spec);
+        make_direct_fragment(&spec, "objc_direct_fragment", 0, 1);
+        id<MTLFunction> direct_ps = render_function(dev, &spec);
+        id<MTLRenderPipelineState> direct = [dev newRenderPipelineStateWithDescriptor:
+            make_pipe_desc(direct_vs, direct_ps) error:&err];
+        CHECK(direct && !err);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = native_encoder(dev, cb, direct, MTLLoadActionDontCare);
+        uint64_t vas[4];
+        for (unsigned i = 0; i < 4u; i++) {
+            id<MTLBuffer> buffer = [dev newBufferWithLength:256u options:0];
+            const NSUInteger offset = 16u * (i + 1u);
+            vas[i] = buffer_va(buffer) + offset;
+            CHECK(vas[i] > offset);
+            if (i < 3u) [enc setVertexBuffer:buffer offset:offset atIndex:i];
+            else [enc setFragmentBuffer:buffer offset:offset atIndex:0];
+        }
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        const unsigned base = (unsigned)mock->total_submits;
+        table_commit(cb, MTLCommandBufferStatusCompleted);
+        CHECK_EQ(mock->total_submits, base + 1u);
+        CHECK_EQ(submitted[base].gs_count, 10u);
+        CHECK_EQ(submitted[base].table_va, 0u);
+        CHECK_EQ(submitted[base].draws, 1u);
+        for (unsigned i = 0; i < 3u; i++) CHECK_EQ(submitted[base].vs[i], vas[i]);
+        CHECK_EQ(submitted[base].fs, vas[3]);
+        dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+    }
+    CHECK_EQ(mock->live_bos, 0u);
+    nvmtl_strict_device_ctx_destroy(context);
+    memset(ctx_storage, 0, sizeof context);
+    CHECK_EQ(mock->live_bos, 0u);
+    check_no_forbidden_runtime("native table and direct draws");
+    printf("EVIDENCE_OBJC_RENDER native_submit table_draws=5 direct_draws=1 live_mock_bos=%u gpu_pixels_not_proven=1%c", mock->live_bos, 10);
 }
 
 int main(int argc, char **argv)
@@ -1161,6 +1442,7 @@ int main(int argc, char **argv)
                                   "pipeline switch VBO render commit");
         }
 
+        if (strcmp(mode, "real") == 0) test_native_render_submission(dev, pfn);
         CHECK_EQ(atomic_load(&g_dlopen_bad), 0);
         CHECK_EQ(atomic_load(&g_dlsym_bad), 0);
         CHECK_EQ(atomic_load(&g_spawn_calls), 0);

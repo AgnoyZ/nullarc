@@ -44,6 +44,13 @@ extern "C" {
 #define NVMTL_AIR_RENDER_MAX_TEXT_BYTES  8191u
 #define NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS 3u
 #define NVMTL_AIR_RENDER_DIRECT_VS_MAX_SCRATCH 4096u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_VS_MAX_SCRATCH 4096u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_COUNT 2u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_PARAM 2u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_BINDING 1u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_SIZE 64u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN 16u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_MAX_STRIDE 2048u
 
 /* The final direct VS buffer is a fixed-size matrix. */
 static inline uint32_t nvmtl_air_render_direct_vs_buffer_size(uint32_t slot)
@@ -68,6 +75,7 @@ static inline uint32_t nvmtl_air_render_direct_vs_buffer_align(uint32_t slot)
 #define NVMTL_AIR_RENDER_CAPTURE_CLEAR_PS_VA      0x10031000ull
 #define NVMTL_AIR_RENDER_CAPTURE_SCRATCH_VA       0x10040000ull
 #define NVMTL_AIR_RENDER_CAPTURE_SCRATCH_BYTES    0x00010000u
+#define NVMTL_AIR_RENDER_CAPTURE_VERTEX_INPUT_TABLE_VA 0x10050000ull
 
 /* Stage identifiers match the NVSC stage encoding. */
 #define NVMTL_AIR_RENDER_STAGE_VERTEX    NVMTL_AIR_NVSC_STAGE_VERTEX
@@ -210,6 +218,15 @@ typedef struct {
 
 typedef struct nvmtl_air_render_pipeline nvmtl_air_render_pipeline_t;
 typedef struct nvmtl_air_render_capture nvmtl_air_render_capture_t;
+/* Stage buffer GPU addresses include the binding offset. Attribute buffers
+ * are addressed through the separately uploaded vertex table. */
+typedef struct {
+    uint64_t target_va, vs_isa_va, ps_isa_va;
+    uint64_t vertex_va[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], fragment_va, table_va;
+    uint64_t attr_ring_va, scratch_va;
+    uint32_t attr_ring_bytes, scratch_bytes;
+    uint64_t clear_vs_isa_va, clear_ps_isa_va, clear_vs_ubo_va, clear_ps_ubo_va;
+} nvmtl_air_render_placement_t;
 
 typedef struct {
     uint32_t primitive_type;
@@ -240,6 +257,9 @@ typedef struct {
     uint64_t vertex_length;
     uint64_t vertex_required;
     nvmtl_air_render_vertex_buffer_t vertex_buffers[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS];
+    nvmtl_air_render_vertex_buffer_t vertex_attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
+    uint64_t vertex_input_table_va;
+    nullarc_air_nir_vertex_input_desc vertex_input_table[NULLARC_AIR_NIR_VERTEX_INPUT_TABLE_ENTRIES];
     uint32_t fragment_buffer_count;
     uint32_t fragment_binding[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_resource_id[NVMTL_AIR_NVSC_MAX_BUFFERS];
@@ -267,6 +287,11 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
 void nvmtl_air_render_pipeline_destroy(nvmtl_air_render_pipeline_t *p);
 int nvmtl_air_render_pipeline_info(const nvmtl_air_render_pipeline_t *p,
                                    nvmtl_air_render_pipeline_info_t *out);
+const uint8_t *nvmtl_air_render_pipeline_isa(const nvmtl_air_render_pipeline_t *p,
+                                             uint32_t stage, size_t *length);
+int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
+                                  const nvmtl_air_render_placement_t *placement,
+                                  char *err, size_t err_len);
 
 int nvmtl_air_render_capture_create(nvmtl_air_render_capture_t **out,
                                     char *err, size_t err_len);
@@ -297,6 +322,12 @@ int nvmtl_air_render_capture_bind_buffer(nvmtl_air_render_capture_t *c,
 int nvmtl_air_render_capture_unbind_buffer(nvmtl_air_render_capture_t *c,
                                            uint32_t stage, uint32_t index,
                                            char *err, size_t err_len);
+/* Bind attribute location 0 (float4) or 1 (float2) independently of Metal buffer slots.
+ * The draw uses per-vertex stepping and captures the table and backing resources. */
+int nvmtl_air_render_capture_bind_vertex_attribute(nvmtl_air_render_capture_t *c,
+                                                   uint32_t location, uint64_t resource_id,
+                                                   uint32_t offset, uint32_t stride,
+                                                   char *err, size_t err_len);
 int nvmtl_air_render_capture_set_viewport(nvmtl_air_render_capture_t *c,
                                           const float vp[6], char *err, size_t err_len);
 int nvmtl_air_render_capture_set_scissor(nvmtl_air_render_capture_t *c,

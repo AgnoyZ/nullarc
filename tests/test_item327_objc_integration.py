@@ -400,6 +400,11 @@ def build_real_frontends(tmp: pathlib.Path, env: dict[str, str]) -> list[tuple[s
 
 
 def main() -> int:
+    asan = sys.argv[1:] == ["--asan"]
+    if sys.argv[1:] and not asan:
+        fail("usage: test_item327_objc_integration.py [--asan]")
+        return 2
+    sanitizer = ["-fsanitize=address", "-fno-omit-frame-pointer"] if asan else []
     failures: list[str] = []
     audit_sources(failures)
     if failures:
@@ -421,9 +426,19 @@ def main() -> int:
         objdir.mkdir()
         print("  building production NVMTLDevice.m umbrella objects (build.sh)...")
         objs, bundle = build_plugin_objects(objdir, vk, cc)
+        if asan:
+            for unit in ("nvmtl_air_render_capture", "nvmtl_native_cmdsched",
+                         "nvmtl_native_device", "nvmtl_native_render_g1_exec",
+                         "nvmtl_native_render_g1_plan", "nvmtl_native_phx_transport"):
+                proc = run([cc, "-std=c11", "-arch", "x86_64", "-O1", *sanitizer,
+                            "-Isrc/nmplugin", "-c", SRC / f"{unit}.c",
+                            "-o", objdir / f"{unit}.o"])
+                if proc.returncode:
+                    fail(f"ASan build for {unit} failed: {proc.stdout}")
+                    return 1
 
         loader_obj = tmp / "nvmtl_air_nir_loader_instrumented.o"
-        proc = run([cc, "-std=c11", "-arch", "x86_64", "-Wall", "-Wextra", "-Werror", "-O1",
+        proc = run([cc, "-std=c11", "-arch", "x86_64", "-Wall", "-Wextra", "-Werror", "-O1", *sanitizer,
                     "-Isrc/nmplugin", "-include", str(FORBIDDEN_H),
                     "-DNVMTL_AIR_NIR_ISA_CACHE_EXTERNAL", "-DNVMTL_NATIVE_ISA_CACHE_EXTERNAL",
                     "-DNVMTL_AIR_NIR_GFX_LAYOUT_EXTERNAL", "-DNVMTL_AIR_NIR_FC_ENCODE_EXTERNAL",
@@ -433,19 +448,24 @@ def main() -> int:
             return 1
 
         dev_obj = tmp / "NVMTLDevice_instrumented.o"
-        proc = run([cc, "-arch", "x86_64", "-fobjc-arc", "-O1", "-Wno-protocol",
+        dev_source = tmp / "strict_device_mock.m"
+        dev_source.write_text(chr(10).join(('#include "NVMTLDevice.m"',
+            '#include "test_wp_d_strict_windowserver_harness.m"', '')))
+        proc = run([cc, "-arch", "x86_64", "-fobjc-arc", "-O1", *sanitizer, "-Wno-protocol",
                     "-Wno-incomplete-implementation", "-Wno-deprecated-declarations",
-                    "-include", str(FORBIDDEN_H), f"-I{vk}", "-Isrc/nmplugin",
-                    "-c", "src/nmplugin/NVMTLDevice.m", "-o", str(dev_obj)])
+                    "-include", str(FORBIDDEN_H), "-Itests", "-Isrc/nmplugin",
+                    "-DNVMTL_NATIVE_STANDALONE=1", "-DITEM327_WP_D_INTEGRATION=1",
+                    "-c", dev_source, "-o", str(dev_obj)])
         if proc.returncode != 0:
             fail(f"instrumented production NVMTLDevice.m build failed:\n{proc.stdout}")
             return 1
-        audit_production_object(dev_obj, "production NVMTLDevice.m object", failures)
+        audit_production_object(dev_obj, "production NVMTLDevice.m object", failures,
+                                require_spawn=False)
         audit_production_object(loader_obj, "instrumented native loader object", failures,
                                 require_spawn=False)
 
         test_obj = tmp / "test_item327_objc_strict_render.o"
-        proc = run([cc, "-arch", "x86_64", "-fobjc-arc", "-O1", "-Wno-protocol",
+        proc = run([cc, "-arch", "x86_64", "-fobjc-arc", "-O1", *sanitizer, "-Wno-protocol",
                     "-Wno-incomplete-implementation", "-Wno-deprecated-declarations",
                     "-Wno-unused-function", f"-I{vk}", "-Isrc/nmplugin", "-Itests",
                     "-c", str(TEST_M), "-o", str(test_obj)])
@@ -454,8 +474,7 @@ def main() -> int:
             return 1
 
         binary = tmp / "test_item327_objc_strict_render"
-        long_cmd = [cc, "-arch", "x86_64", str(test_obj), str(dev_obj), str(loader_obj)]
-        long_cmd += [str(SRC / "nvmtl_native_objc_bridge.c"), str(SRC / "nvmtl_native_resource_bridge.c"), str(SRC / "nvmtl_native_submit_bridge.c")]
+        long_cmd = [cc, "-arch", "x86_64", *sanitizer, str(test_obj), str(dev_obj), str(loader_obj)]
         long_cmd += [str(o) for o in objs]
         long_cmd += ["-framework", "CoreFoundation", "-framework", "Foundation",
                      "-framework", "IOKit", "-framework", "IOSurface", "-framework", "Metal",
@@ -507,6 +526,8 @@ def main() -> int:
                 "TMPDIR": str(tmp),
                 "NVMTL_LOG_PATH": str(run_root / "nvmtl.log"),
             })
+            if asan:
+                benv["ASAN_OPTIONS"] = "detect_leaks=0"
             proc = run([str(binary), str(run_root), str(dylib),
                         "real" if mode.startswith("real") else "double"], env=benv)
             if proc.returncode != 0:
@@ -533,6 +554,9 @@ def main() -> int:
                 print("  " + ln)
             if mode.startswith("real"):
                 evidence_by_real[mode] = render_ev
+                if not any("native_submit table_draws=5 direct_draws=1 live_mock_bos=0" in line
+                           for line in render_ev) or "test_wp_d_strict_windowserver_harness: PASS" not in proc.stdout:
+                    failures.append(f"mode={mode} missing native render or WP-D lifecycle evidence")
             log_text = ""
             logp = run_root / "nvmtl.log"
             if logp.is_file():

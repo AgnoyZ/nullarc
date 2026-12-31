@@ -835,6 +835,74 @@ static void __attribute__((unused)) make_direct_vertex(spec_t *s, const char *na
     s->md[md_next(s)] = (md_t){.kind = MDK_NAMED, .ops = {entry}};
 }
 
+/* Attribute VS: scale a matrix column by the first coordinate and pass through tint. */
+static void __attribute__((unused)) make_attribute_vertex(spec_t *s, const char *name,
+                                                          int32_t *matrix, int32_t *position)
+{
+    memset(s, 0, sizeof *s);
+    s->name = name;
+    s->triple = kItem327Triple;
+    s->emit_metadata = s->emit_function = 1;
+    s->indexed_metadata = 1;
+    const unsigned i32 = ty_i32(s), i64 = ty_i64(s), f32 = ty_f32(s);
+    const unsigned v2 = ty_vec(s, f32, 2), v4 = ty_vec(s, f32, 4);
+    const unsigned mask = ty_vec(s, i32, 4), ptr = ty_ptr(s, 2);
+    const unsigned cols = ty_add(s, (ty_t){.kind = TK_ARRAY, .elem = v4, .count = 4});
+    const unsigned mat = ty_add(s, (ty_t){.kind = TK_STRUCT, .count = 1, .fields = {cols}});
+    const unsigned result = ty_struct(s, v4, v4);
+    s->types[result].bits = 1;
+    s->fn_ty = ty_func(s, result, (uint32_t[]){v4, v2, ptr}, 3);
+    const int values[] = {0, 1, 2, 16, 64};
+    for (unsigned i = 0; i < 5; i++) mconst_int(s, i32, values[i]);
+    mconst_int(s, i64, 0);
+    mconst_int(s, i64, 2);
+    fconst_undef(s, v2);
+    (void)const_add(s->fconst, &s->nfconst, CK_NULL, mask);
+    fconst_undef(s, result);
+
+    /* Module constants 1..7, parameters 8..10, local constants 11..13. */
+    const in_t instructions[] = {
+        {43, {1, mat, 4, 8, 13, 7}, 6}, /* 14: address of column 2 */
+        {20, {1, v4, 5, 0}, 4},        /* 15: aligned vector load */
+        {8, {7, 5, 4}, 3},             /* 16: splat coordinate x */
+        {2, {2, 1, 2}, 3},             /* 17: multiply column by x */
+        {27, {5, 1, 0}, 3},            /* 18: insert clip position */
+        {27, {1, 11, 1}, 3},           /* 19: insert tint */
+    };
+    memcpy(s->insts, instructions, sizeof instructions);
+    s->ninst = sizeof instructions / sizeof instructions[0];
+    s->ret_kind = 2;
+    s->ret_rel = 1;
+
+    const int32_t attr = md_str(s, "air.vertex_input"), location = md_str(s, "air.location_index");
+    const int32_t type = md_str(s, "air.arg_type_name"), label = md_str(s, "air.arg_name");
+    const int32_t float4 = md_str(s, "float4"), float2 = md_str(s, "float2");
+    const int32_t tint = md_str(s, "tint"), coord = md_str(s, "coord");
+    const int32_t buf = md_str(s, "air.buffer"), bytes = md_str(s, "air.buffer_size");
+    const int32_t read = md_str(s, "air.read"), space = md_str(s, "air.address_space");
+    const int32_t size = md_str(s, "air.arg_type_size"), align = md_str(s, "air.arg_type_align_size");
+    const int32_t matrix_type = md_str(s, "float4x4"), matrix_name = md_str(s, "transform");
+    const int32_t pos = md_str(s, "air.position"), output = md_str(s, "air.vertex_output");
+    const int32_t key = md_str(s, "generated(4tintDv4_f)");
+    int32_t n[5];
+    for (unsigned i = 0; i < 5; i++) n[i] = md_val(s, i32, i + 1u);
+    const int32_t color_arg = md_node(s, (int32_t[]){n[0], attr, location, n[0], n[1],
+                                                     type, float4, label, tint}, 9);
+    *position = md_node(s, (int32_t[]){n[1], attr, location, n[1], n[1],
+                                       type, float2, label, coord}, 9);
+    *matrix = md_node(s, (int32_t[]){n[2], buf, bytes, n[4], location, n[1], n[1], read,
+                                     space, n[2], size, n[4], align, n[3],
+                                     type, matrix_type, label, matrix_name}, 18);
+    const int32_t inputs = md_node(s, (int32_t[]){color_arg, *position, *matrix}, 3);
+    const int32_t clip = md_node(s, (int32_t[]){pos, type, float4, label, coord}, 5);
+    const int32_t varying = md_node(s, (int32_t[]){output, key, type, float4, label, tint}, 6);
+    const int32_t outputs = md_node(s, (int32_t[]){clip, varying}, 2);
+    const int32_t fn = md_val(s, (uint32_t)s->fn_ty, 0);
+    const int32_t entry = md_node(s, (int32_t[]){fn, outputs, inputs}, 3);
+    s->md[md_next(s)] = (md_t){.kind = MDK_NAME, .str = "air.vertex"};
+    s->md[md_next(s)] = (md_t){.kind = MDK_NAMED, .nops = 1, .ops = {entry}};
+}
+
 /* Fragment: one perspective-center float4 fragment input returned to RT0. */
 static void make_item327_ps_interp_h(spec_t *s, const char *name,
                                      item327_handles_t *h)

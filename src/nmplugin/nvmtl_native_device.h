@@ -91,9 +91,10 @@ typedef enum {
 #define NVMTL_NATIVE_BO_TILED       (1u << 2) /* tiled / GFX11 SW_MODE=24: requires >= 64 KiB alignment */
 #define NVMTL_NATIVE_BO_VRAM        (1u << 3) /* placed in VRAM/ReBAR visible aperture budget */
 #define NVMTL_NATIVE_BO_RING        (1u << 4) /* scheduler ring slab / fence slot */
+#define NVMTL_NATIVE_BO_HIGH_VA     (1u << 5) /* GFX11 SPI attribute-ring VA window */
 #define NVMTL_NATIVE_BO_SW_MODE24   NVMTL_NATIVE_BO_TILED
 #define NVMTL_NATIVE_BO_KNOWN_MASK  (NVMTL_NATIVE_BO_CPU_MAPPED | NVMTL_NATIVE_BO_IOSURFACE | \
-                                     NVMTL_NATIVE_BO_TILED | NVMTL_NATIVE_BO_VRAM | NVMTL_NATIVE_BO_RING)
+                                     NVMTL_NATIVE_BO_TILED | NVMTL_NATIVE_BO_VRAM | NVMTL_NATIVE_BO_RING | +                                     NVMTL_NATIVE_BO_HIGH_VA)
 
 /* Fault reason codes passed to transport.reset_or_quarantine() (aligned with PHXN_SEL_DBG_FAULT reasons). */
 #define NVMTL_NATIVE_FAULT_REASON_NONE         0u
@@ -531,7 +532,7 @@ typedef struct nvmtl_native_mock_transport {
     int wait_completes_pending;
 
     /* Deterministic bookkeeping. */
-    uint64_t next_va;
+    uint64_t next_va, next_high_va;
     uint64_t next_submit_id;
     uint64_t total_bo_allocs;
     uint64_t total_bo_frees;

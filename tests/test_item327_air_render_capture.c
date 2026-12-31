@@ -25,6 +25,7 @@
 #include "nvmtl_air_strict_compile.h"
 #include "nvmtl_air_nir_loader.h"
 #include "nvmtl_air_decode.h"
+#include "nvmtl_native_render_g1_exec.h"
 #include "nvmtl_pm4_gfx11_render.h"
 
 #include <dirent.h>
@@ -1771,6 +1772,180 @@ static void test_direct_fragment_preflight(const char *root, const char *dylib)
     }
 }
 
+static void capture_attribute_pair(const uint8_t *vs, size_t vs_len,
+                                   const uint8_t *ps, size_t ps_len)
+{
+    char err[256];
+    nvmtl_air_render_pipeline_t *pipeline = NULL;
+    int rc = nvmtl_air_render_pipeline_create(vs, vs_len, ps, ps_len, &pipeline, err, sizeof err);
+    CHECK_EQ(rc, 0);
+    if (rc) { fprintf(stderr, "attribute pipeline: %s%c", err, 10); return; }
+    nvmtl_air_render_capture_t *c = NULL;
+    CHECK_EQ(nvmtl_air_render_capture_create(&c, err, sizeof err), 0);
+    const uint64_t base[] = {0x20000000, 0x30000010, 0x40000000, 0x50000000, 0x60000000};
+    const uint64_t size[] = {0x4000, 80, 80, 44, 80};
+    for (unsigned i = 0; i < 5; i++)
+        CHECK_EQ(nvmtl_air_render_capture_resource_add(c, i + 1, base[i], size[i]), 0);
+    const float clear[4] = {0, 0, 0, 1}, vp[6] = {0, 0, REF_W, REF_H, 0, 1};
+    const uint32_t sc[4] = {0, 0, REF_W, REF_H};
+    CHECK_EQ(nvmtl_air_render_capture_begin_pass(c, 1, REF_W, REF_H, REF_PITCH,
+        NVMTL_AIR_RENDER_FMT_BGRA8_UNORM, NVMTL_AIR_RENDER_LOAD_DONT_CARE,
+        NVMTL_AIR_RENDER_STORE_STORE, clear, err, sizeof err), 0);
+    CHECK_EQ(nvmtl_air_render_capture_set_pipeline(c, pipeline, err, sizeof err), 0);
+    CHECK_EQ(nvmtl_air_render_capture_set_viewport(c, vp, err, sizeof err), 0);
+    CHECK_EQ(nvmtl_air_render_capture_set_scissor(c, sc, err, sizeof err), 0);
+#define DRAW() nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, 0, 3, 1, 0, err, sizeof err)
+#define STREAM(slot, id, off, stride) nvmtl_air_render_capture_bind_vertex_attribute(c, slot, id, off, stride, err, sizeof err)
+#define MATRIX(off) nvmtl_air_render_capture_bind_buffer(c, NVMTL_AIR_RENDER_STAGE_VERTEX, 1, 2, off, 0, err, sizeof err)
+    CHECK_EQ(STREAM(2, 3, 0, 16), NVMTL_AIR_RENDER_ERR_BIND_INDEX);
+    CHECK_EQ(STREAM(0, 3, 0, 12), NVMTL_AIR_RENDER_ERR_BIND_ALIGN);
+    CHECK_EQ(STREAM(1, 4, 0, 2052), NVMTL_AIR_RENDER_ERR_BIND_ALIGN);
+    CHECK_EQ(MATRIX(32), 0);
+    CHECK_EQ(DRAW(), NVMTL_AIR_RENDER_ERR_BIND_BOUNDS);
+    CHECK_EQ(MATRIX(16), 0);
+    CHECK_EQ(DRAW(), NVMTL_AIR_RENDER_ERR_BIND_UNBOUND);
+    CHECK_EQ(STREAM(0, 3, 2, 24), NVMTL_AIR_RENDER_ERR_BIND_ALIGN);
+    CHECK_EQ(STREAM(0, 3, 8, 24), 0);
+    CHECK_EQ(STREAM(1, 4, 8, 16), 0);
+    CHECK_EQ(DRAW(), NVMTL_AIR_RENDER_ERR_BIND_BOUNDS);
+    CHECK_EQ(STREAM(1, 4, 4, 16), 0);
+    CHECK_EQ(DRAW(), 0);
+    CHECK_EQ(STREAM(0, 5, 0, 16), 0);
+    for (unsigned id = 2; id <= 4; id++)
+        CHECK_EQ(nvmtl_air_render_capture_resource_release(c, id), 0);
+    CHECK_EQ(DRAW(), 0);
+#undef MATRIX
+#undef STREAM
+#undef DRAW
+    CHECK_EQ(nvmtl_air_render_capture_end(c, err, sizeof err), 0);
+    CHECK_EQ(nvmtl_air_render_capture_validate(c, err, sizeof err), 0);
+    for (unsigned id = 2; id <= 4; id++) {
+        uint32_t refs = 0;
+        CHECK_EQ(nvmtl_air_render_capture_resource_refs(c, id, &refs), 0);
+        CHECK(refs >= 1u);
+    }
+    uint32_t ring[4] = {0};
+    CHECK_EQ(nvmtl_g1_exec_build_attr_ring_vdesc(NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_VA,
+        NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_BYTES, 1, ring), NVMTL_G1_EXEC_OK);
+    for (unsigned i = 0; i < 2; i++) {
+        nvmtl_air_render_draw_record_t rec = {0};
+        CHECK_EQ(nvmtl_air_render_capture_draw_record(c, i, &rec), 0);
+        CHECK_EQ(rec.vertex_input_table_va, NVMTL_AIR_RENDER_CAPTURE_VERTEX_INPUT_TABLE_VA +
+                                           i * sizeof rec.vertex_input_table);
+        const nullarc_air_nir_vertex_input_desc expected[NULLARC_AIR_NIR_VERTEX_INPUT_TABLE_ENTRIES] = {
+            {base[i ? 4 : 2], i ? 16 : 24, i ? 0 : 8}, {base[3], 16, 4}
+        };
+        CHECK(memcmp(rec.vertex_input_table, expected, sizeof expected) == 0);
+        CHECK_EQ(rec.vertex_attributes[0].required, i ? 48 : 64);
+        CHECK_EQ(rec.vertex_attributes[1].required, 40);
+        CHECK_EQ(rec.vertex_required, 64);
+        CHECK_EQ(rec.g1_draws_emitted, 1);
+        const uint32_t words[8] = {(uint32_t)(base[1] + 16), 0, ring[0], ring[1], ring[2], ring[3],
+                                   (uint32_t)rec.vertex_input_table_va, 0};
+        for (unsigned j = 0; j < 8; j++) {
+            uint32_t word = 0;
+            CHECK(pm4_gs_user_data_word(&rec, 8, j, &word));
+            CHECK_EQ(word, words[j]);
+        }
+        if (i == 0) printf("EVIDENCE item327_attribute_capture pm4_dwords=%u matrix_bytes=%llu%c",
+                           rec.pm4_dwords, (unsigned long long)rec.vertex_required, 10);
+        nvmtl_air_render_placement_t placement = {
+            .target_va = UINT64_C(0x100000000),
+            .vs_isa_va = UINT64_C(0x100010000),
+            .ps_isa_va = UINT64_C(0x100020000),
+            .vertex_va = {UINT64_C(0x100030010)},
+            .attr_ring_va = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_VA,
+            .attr_ring_bytes = NVMTL_AIR_RENDER_CAPTURE_ATTR_RING_BYTES,
+            .scratch_va = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_VA,
+            .scratch_bytes = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_BYTES,
+            .table_va = UINT64_C(0x100040000) + i * sizeof rec.vertex_input_table,
+        };
+        CHECK_EQ(nvmtl_air_render_encode_draw(&rec, &placement, err, sizeof err), 0);
+        uint32_t low = 0, high = 0;
+        CHECK(pm4_gs_user_data_word(&rec, 8, 6, &low));
+        CHECK(pm4_gs_user_data_word(&rec, 8, 7, &high));
+        CHECK_EQ((uint64_t)low | ((uint64_t)high << 32), placement.table_va);
+        placement.table_va += 4u;
+        CHECK(nvmtl_air_render_encode_draw(&rec, &placement, err, sizeof err) != 0);
+    }
+    nvmtl_air_render_capture_destroy(c);
+    nvmtl_air_render_pipeline_destroy(pipeline);
+}
+
+static void test_attribute_vertex(const char *root, const char *dylib, const nvsc_fixture_t *ps)
+{
+    const char *entry = "fixture_attribute_vertex";
+    spec_t s;
+    fixture_t fx;
+    int32_t matrix, position;
+    make_attribute_vertex(&s, entry, &matrix, &position);
+    build_fixture(&s, &fx);
+    char cache[PATH_MAX];
+    case_dir(root, "attribute_vertex", cache, sizeof cache);
+    uint8_t *nvsc[2] = {NULL, NULL};
+    size_t size[2] = {0, 0};
+    nvmtl_air_strict_compile_result_t cr;
+    for (unsigned i = 0; i < 2; i++) {
+        set_frontend_env(dylib);
+        int rc = nvmtl_air_strict_compile_expected(fx.data, fx.size,
+            NVMTL_AIR_GATEWAY_STAGE_VERTEX, entry, cache, 0, &cr);
+        CHECK_EQ(rc, 0);
+        if (rc) fprintf(stderr, "attribute vertex: rc=%d decoder=%d block=%u record=%u guard=%u native=%s%c",
+                        rc, cr.text.diag.decode_status, cr.text.diag.decode_block_id,
+                        cr.text.diag.decode_record_code, cr.text.diag.guard_reason, cr.native_error, 10);
+        CHECK_EQ(g_dlopen_calls, 1);
+        CHECK_EQ(g_forbidden_calls, 0);
+        CHECK_EQ(cr.text.gw.source, i ? NVMTL_AIR_GATEWAY_SOURCE_WARM : NVMTL_AIR_GATEWAY_SOURCE_COLD);
+        CHECK_EQ(cr.graphics.wave_size, 32);
+        CHECK_EQ(cr.graphics.num_inputs, 2);
+        CHECK_EQ(cr.graphics.n_arg_slots, 2);
+        CHECK_EQ(cr.graphics.attr_ring_sgpr_offset, 2);
+        CHECK_EQ(cr.graphics.user_sgprs, 8);
+        CHECK_EQ(nvmtl_air_strict_compile_serialize(&cr, &nvsc[i], &size[i]), 0);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+    if (nvsc[0] && nvsc[1]) {
+        CHECK(size[0] == size[1] && memcmp(nvsc[0], nvsc[1], size[0]) == 0);
+        capture_attribute_pair(nvsc[1], size[1], ps->data, ps->len);
+        const unsigned offsets[] = {NVMTL_AIR_NVSC_OFF_SCRATCH_PER_WAVE,
+            NVMTL_AIR_NVSC_OFF_BUFFER_BINDING, NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_ALIGN, 0};
+        const uint32_t invalid[] = {4352, 2, 8, 0};
+        for (unsigned i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
+            set_frontend_env(dylib);
+            char err[256];
+            nvmtl_air_render_pipeline_t *pipeline = NULL;
+            const uint32_t saved = get32(nvsc[1] + offsets[i]);
+            put32(nvsc[1] + offsets[i], invalid[i]);
+            CHECK(nvmtl_air_render_pipeline_create(nvsc[1], size[1], ps->data, ps->len,
+                                                   &pipeline, err, sizeof err) != 0);
+            CHECK(pipeline == NULL);
+            CHECK_EQ(g_dlopen_calls, 0);
+            CHECK_EQ(g_forbidden_calls, 0);
+            put32(nvsc[1] + offsets[i], saved);
+        }
+    }
+    free(nvsc[0]);
+    free(nvsc[1]);
+    for (unsigned i = 0; i < 7; i++) {
+        make_attribute_vertex(&s, entry, &matrix, &position);
+        switch (i) {
+        case 0: s.md[matrix].ops[5] = s.md[matrix].ops[0]; break; /* binding */
+        case 1: s.md[position].ops[4] = s.md[matrix].ops[0]; break; /* count */
+        case 2: s.md[matrix].ops[13] = s.md[matrix].ops[5]; break; /* alignment */
+        case 3: s.types[s.fn_ty].params[1] = s.types[s.fn_ty].params[0]; break;
+        case 4: s.insts[1].ops[2] = 4; break; /* under-aligned load */
+        }
+        build_fixture(&s, &fx);
+        if (i == 5) fx.data[0] ^= 1u;
+        set_frontend_env(dylib);
+        CHECK(nvmtl_air_strict_compile_expected(fx.data, fx.size, i == 6 ?
+            NVMTL_AIR_GATEWAY_STAGE_FRAGMENT : NVMTL_AIR_GATEWAY_STAGE_VERTEX, entry, NULL, 0, &cr) != 0);
+        CHECK_EQ(g_dlopen_calls, 0);
+        CHECK_EQ(g_forbidden_calls, 0);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+}
+
 static void test_real_mesa(const char *root, const char *dylib)
 {
     test_direct_vertex(root, dylib);
@@ -1792,6 +1967,7 @@ static void test_real_mesa(const char *root, const char *dylib)
     compile_real(root, dylib, "real_ps_interp", &ps, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
                  "item327_ps_interp", &cps, &bps);
     test_fragment_with_unused_position(root, dylib, &bvs);
+    test_attribute_vertex(root, dylib, &bps);
 
     CHECK_HAS(cvs.text.gw.text, "insertvalue <{ <4 x float>, <4 x float> }> undef");
     CHECK_HAS(cvs.text.gw.text, "ret <{ <4 x float>, <4 x float> }> %8");

@@ -414,6 +414,30 @@ static phx_bo_slot *phx_bo_lookup(nvmtl_phx_transport *tr, uint32_t handle)
     return &tr->bos[handle];
 }
 
+static uint64_t phx_attr_ring_va(const nvmtl_phx_transport *tr, uint64_t size, uint64_t align)
+{
+    /* GFX11 requires this 4 GiB window. Use its last quarter on a borrowed
+     * connection to keep these mappings separate from the owner at its base. */
+    const uint64_t reserved = NVMTL_NATIVE_VA_HIGH_BASE + (tr->owns_conn ? 0ull : 0xC0000000ull);
+    const uint64_t limit = NVMTL_NATIVE_VA_HIGH_BASE + (tr->owns_conn ? 0xBFFFFFFFull : 0xFFFFFFFFull);
+    const uint64_t first = tr->desc.va_high_first > reserved ? tr->desc.va_high_first : reserved;
+    const uint64_t last = tr->desc.va_high_last < limit ? tr->desc.va_high_last : limit;
+    if (first > last) return 0ull;
+    uint64_t va = phx_align_up(first, align);
+    while (nvmtl_phx_validate_gpu_va(va, size, align, first, last) == NVMTL_NATIVE_OK) {
+        uint64_t next = va;
+        for (uint32_t i = 0; i < tr->bo_capacity; i++) {
+            const phx_bo_slot *bo = &tr->bos[i];
+            if (!bo->live || !(bo->flags & NVMTL_NATIVE_BO_HIGH_VA)) continue;
+            const uint64_t end = bo->gpu_va + bo->size;
+            if (va < end && bo->gpu_va < va + size && end > next) next = end;
+        }
+        if (next == va) return va;
+        va = phx_align_up(next, align);
+    }
+    return 0ull;
+}
+
 static int phx_va_in_live_bo(const nvmtl_phx_transport *tr, uint64_t va, uint64_t size, int require_exec)
 {
     if (!tr || !tr->bos || !nvmtl_native_va_is_canonical_48(va) || size == 0ull) return 0;
@@ -618,8 +642,10 @@ static int tr_op_bo_alloc_locked(nvmtl_phx_transport *tr, uint64_t size, uint64_
     }
 
     const uint64_t stride_align = a > NVMTL_PHX_VA_STRIDE ? a : NVMTL_PHX_VA_STRIDE;
-    const uint64_t va = phx_align_up(tr->low_next, stride_align);
-    if (nvmtl_phx_validate_gpu_va(va, ksize, a, tr->desc.va_low_first, tr->desc.va_low_last) != NVMTL_NATIVE_OK) {
+    const int high_va = (flags & NVMTL_NATIVE_BO_HIGH_VA) != 0u;
+    const uint64_t va = high_va ? phx_attr_ring_va(tr, ksize, stride_align) : phx_align_up(tr->low_next, stride_align);
+    if (!va || (!high_va &&
+        nvmtl_phx_validate_gpu_va(va, ksize, a, tr->desc.va_low_first, tr->desc.va_low_last) != NVMTL_NATIVE_OK)) {
         phx_rollback_alloc(tr, handle, NULL);
         return NVMTL_NATIVE_ERR_NOMEM;
     }
@@ -661,7 +687,7 @@ static int tr_op_bo_alloc_locked(nvmtl_phx_transport *tr, uint64_t size, uint64_
     slot->align = a;
     slot->cpu_ptr = cpu;
     slot->cpu_map_bytes = mapped_bytes;
-    tr->low_next = phx_align_up(va + ksize, NVMTL_PHX_VA_STRIDE);
+    if (!high_va) tr->low_next = phx_align_up(va + ksize, NVMTL_PHX_VA_STRIDE);
 
     *out_bo_handle = handle;
     *out_gpu_va = va;

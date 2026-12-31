@@ -10,6 +10,7 @@
 #include "nvmtl_native_objc_bridge.h"
 #include "nvmtl_native_present_iosurface.h"
 #include "nvmtl_native_blit.h"
+#include "nvmtl_air_render_capture.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,7 @@ typedef struct {
     uint32_t threads_per_group;
     uint32_t grid[3];
     uint32_t owns_pm4;
+    uint32_t hold_bo_refs;
 } nvmtl_submit_operation;
 
 typedef struct { uint64_t handle, gpu_va, size; void *cpu_ptr; } nvmtl_submit_resource;
@@ -114,6 +116,13 @@ nvmtl_native_status nvmtl_submit_blit_copy_texture(nvmtl_submit_command_buffer *
 nvmtl_native_status nvmtl_submit_render_draw(nvmtl_submit_command_buffer *,
                                              const nvmtl_submit_pipeline *,
                                              const nvmtl_submit_render_draw_desc *);
+/* Resolve all submitted addresses from native handles. The capture tokens
+ * and the capture-only PM4 are never used for GPU placement. */
+nvmtl_native_status nvmtl_submit_render_captured_draw(
+    nvmtl_submit_command_buffer *, const nvmtl_air_render_pipeline_t *,
+    nvmtl_air_render_draw_record_t *, uint64_t target,
+    const uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], uint64_t fragment,
+    const uint64_t attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT]);
 nvmtl_native_status nvmtl_submit_compute_dispatch(nvmtl_submit_command_buffer *,
                                                   const nvmtl_submit_pipeline *,
                                                   const nvmtl_submit_compute_dispatch_desc *);
