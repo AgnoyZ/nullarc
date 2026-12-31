@@ -1652,7 +1652,7 @@ static void test_direct_vertex(const char *root, const char *dylib)
     make_direct_vertex(&s, entry);
     build_fixture(&s, &fx);
     CHECK(s.ninst > 16);
-    make_direct_fragment(&s, frag);
+    make_direct_fragment(&s, frag, 0, 1);
     build_fixture(&s, &ps);
     char cache[PATH_MAX];
     case_dir(root, "direct_vertex", cache, sizeof cache);
@@ -1727,9 +1727,54 @@ static void test_direct_vertex(const char *root, const char *dylib)
     free(nvsc[1]);
 }
 
+static void test_direct_fragment_preflight(const char *root, const char *dylib)
+{
+    static const char entry[] = "fragment_buffer_bounds";
+    nvmtl_air_strict_compile_result_t cr;
+    spec_t s;
+    fixture_t fx;
+    nvsc_fixture_t nvsc[2] = {0};
+    make_direct_fragment(&s, entry, 30, 1);
+    build_fixture(&s, &fx);
+    for (unsigned run = 0; run < 2u; run++) {
+        compile_real(root, dylib, entry, &fx, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+                     entry, &cr, &nvsc[run]);
+        CHECK_EQ(cr.text.gw.source, run ? NVMTL_AIR_GATEWAY_SOURCE_WARM
+                                      : NVMTL_AIR_GATEWAY_SOURCE_COLD);
+        CHECK_EQ(cr.graphics.n_buffers, 1u);
+        CHECK(nvsc[run].len >= NVMTL_AIR_NVSC_HEADER_BYTES);
+        CHECK_EQ(get32(nvsc[run].data + NVMTL_AIR_NVSC_OFF_BUFFER_BINDING), 30u);
+        CHECK_EQ(g_dlopen_calls, 1);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+    CHECK(nvsc[0].len != 0u && nvsc[0].len == nvsc[1].len &&
+          memcmp(nvsc[0].data, nvsc[1].data, nvsc[0].len) == 0);
+
+    static const struct { int32_t binding, count; } invalid[] = {
+        {-1, 1}, {31, 1}, {0, 0}, {0, 2},
+    };
+    char cache[PATH_MAX];
+    case_dir(root, entry, cache, sizeof cache);
+    for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        make_direct_fragment(&s, entry, invalid[i].binding, invalid[i].count);
+        build_fixture(&s, &fx);
+        set_frontend_env(dylib);
+        CHECK_EQ(nvmtl_air_strict_compile_expected(fx.data, fx.size,
+                    NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, entry, cache, 0u, &cr),
+                 NVMTL_AIR_GATEWAY_ERR_GUARD);
+        CHECK_EQ(cr.text.diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_METADATA);
+        CHECK_EQ(cr.text.diag.cache_store, NVMTL_AIR_GATEWAY_CACHE_STORE_SKIPPED);
+        CHECK(cr.text.gw.text == NULL && cr.graphics.isa == NULL);
+        CHECK_EQ(g_dlopen_calls, 0);
+        CHECK_EQ(g_forbidden_calls, 0);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+}
+
 static void test_real_mesa(const char *root, const char *dylib)
 {
     test_direct_vertex(root, dylib);
+    test_direct_fragment_preflight(root, dylib);
     set_frontend_env(dylib);
     spec_t s;
     item327_handles_t h;

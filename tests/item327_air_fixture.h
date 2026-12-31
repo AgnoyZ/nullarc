@@ -902,8 +902,9 @@ static void __attribute__((unused)) make_item327_ps_interp(spec_t *s, const char
 }
 
 
-/* Fragment with unused stage inputs and a color at buffer binding 0. */
-static void __attribute__((unused)) make_direct_fragment(spec_t *s, const char *name)
+/* Fragment with unused stage inputs and a color in a read-only buffer. */
+static void __attribute__((unused)) make_direct_fragment(spec_t *s, const char *name,
+                                                        int32_t binding, int32_t count)
 {
     item327_handles_t h;
     make_item327_ps_interp_h(s, name, &h);
@@ -920,6 +921,8 @@ static void __attribute__((unused)) make_direct_fragment(spec_t *s, const char *
     mconst_int(s, (unsigned)h.t_i32, 1);
     mconst_int(s, (unsigned)h.t_i32, 16);
     mconst_int(s, (unsigned)h.t_i32, 2);
+    mconst_int(s, (unsigned)h.t_i32, binding);
+    mconst_int(s, (unsigned)h.t_i32, count);
     const int32_t unused = md_str(s, "air.arg_unused"), clip = md_str(s, "clip");
     const int32_t buffer = md_str(s, "air.buffer"), location = md_str(s, "air.location_index");
     const int32_t read = md_str(s, "air.read"), space = md_str(s, "air.address_space");
@@ -931,6 +934,8 @@ static void __attribute__((unused)) make_direct_fragment(spec_t *s, const char *
     const int32_t one = md_val(s, (unsigned)h.t_i32, 2);
     const int32_t sixteen = md_val(s, (unsigned)h.t_i32, 3);
     const int32_t two = md_val(s, (unsigned)h.t_i32, 4);
+    const int32_t binding_md = md_val(s, (unsigned)h.t_i32, 5);
+    const int32_t count_md = md_val(s, (unsigned)h.t_i32, 6);
     const int32_t input = md_node(s, (int32_t[]){
         zero, h.ps_s_fi, h.ps_s_center, h.ps_s_persp, h.s_tk, h.s_f4, h.s_an, clip, unused
     }, 9);
@@ -938,7 +943,7 @@ static void __attribute__((unused)) make_direct_fragment(spec_t *s, const char *
         one, varying, key, h.ps_s_center, persp, h.s_tk, float2, h.s_an, coords, unused
     }, 10);
     const int32_t color = md_node(s, (int32_t[]){
-        two, buffer, location, zero, one, read, space, one, size, sixteen,
+        two, buffer, location, binding_md, count_md, read, space, one, size, sixteen,
         align, sixteen, h.s_tk, h.s_f4, h.s_an, h.ps_s_col
     }, 16);
     const int32_t inputs = md_node(s, (int32_t[]){input, tex, color}, 3);

@@ -61,6 +61,7 @@ static nvmtl_air_sem_module_t *gw_alloc_sem_module(void)
 #define GW_DECODER_ID      NVMTL_AIR_GATEWAY_DECODER_ID_V3
 #define GW_TEXT_OFFSET     NVMTL_AIR_GATEWAY_PAYLOAD_HEADER_BYTES
 #define GW_COMPUTE_OFFSET  NVMTL_AIR_GATEWAY_COMPUTE_SUMMARY_OFFSET
+#define GW_MAX_GRAPHICS_BUFFER_BINDING 30u /* Metal buffer indices 0..30. */
 
 /* Payload header layout (little endian, fixed 512-byte header). */
 #define GW_PL_MAGIC        0u   /* 4 bytes "AGW3" */
@@ -735,7 +736,8 @@ static int gw_guard_fragment_buffer_desc(gw_guard_t *g, int32_t idx, uint32_t pa
     }
     if (!gw_md_expect_string(g, gw_md_op(g->mod, m, off + 0u), "air.location_index")) return 0;
     int32_t loc = 0, count = 0;
-    if (!gw_md_i32_value(g, gw_md_op(g->mod, m, off + 1u), &loc) || loc < 0) return 0;
+    if (!gw_md_i32_value(g, gw_md_op(g->mod, m, off + 1u), &loc) ||
+        loc < 0 || (uint32_t)loc > GW_MAX_GRAPHICS_BUFFER_BINDING) return 0;
     if (!gw_md_i32_value(g, gw_md_op(g->mod, m, off + 2u), &count) || count != 1) return 0;
     if (!gw_md_expect_string(g, gw_md_op(g->mod, m, off + 3u), "air.read")) return 0;
     if (!gw_md_expect_string(g, gw_md_op(g->mod, m, off + 4u), "air.address_space")) return 0;
@@ -2454,6 +2456,19 @@ static int gw_take_direct_number(const char **p, const char *end, uint32_t max, 
     return 1;
 }
 
+/* Apply the graphics buffer binding and count bounds to canonical cache text. */
+static int gw_validate_graphics_buffer_location(const char *p, const char *end)
+{
+    uint32_t value;
+    if (!gw_take(&p, end, "i32 ") || !gw_take_i32_lit(&p, end) ||
+        !gw_take(&p, end, ", !\"air.buffer\", ")) return 1;
+    if (gw_take(&p, end, "!\"air.buffer_size\", i32 ") &&
+        (!gw_take_i32_lit(&p, end) || !gw_take(&p, end, ", "))) return 0;
+    return gw_take(&p, end, "!\"air.location_index\", i32 ") &&
+           gw_take_direct_number(&p, end, GW_MAX_GRAPHICS_BUFFER_BINDING, &value) &&
+           gw_take(&p, end, ", i32 1, ");
+}
+
 static int gw_direct_ref(const char **p, const char *end, const gw_direct_vertex_t *vs,
                          enum gw_direct_type type, unsigned *lanes)
 {
@@ -3017,6 +3032,8 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
                 const size_t tail = (size_t)((p + llen) - (eq ? eq : p));
                 if (!eq || tail < 6u || memcmp(eq, "= !{", 4u) != 0) return 0;
                 if (p[llen - 2u] != '}' || p[llen - 1u] != '\n') return 0;
+                if (stage != NVMTL_AIR_GATEWAY_STAGE_COMPUTE &&
+                    !gw_validate_graphics_buffer_location(eq + 4u, p + llen - 2u)) return 0;
             } else if (gw_line_matches_named_list(p, llen, "!llvm.module.flags") ||
                        gw_line_matches_named_list(p, llen, "!air.compile_options") ||
                        gw_line_matches_named_list(p, llen, "!llvm.ident") ||
