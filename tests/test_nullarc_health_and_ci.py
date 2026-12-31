@@ -385,11 +385,13 @@ class OfflineCiRunnerTest(unittest.TestCase):
         self.assertEqual(clean["NULLARC_OFFLINE_CI"], "1")
         self.assertEqual(clean["PATH"], "/usr/bin")
 
-    def test_wrap_with_nice_enforces_nice_15(self):
-        wrapped = ci_mod.wrap_with_nice(["python3", "-B", "foo.py"], nice_level=15)
-        self.assertTrue(wrapped[0].endswith("nice"))
-        self.assertEqual(wrapped[1:3], ["-n", "15"])
-        self.assertEqual(wrapped[3:], ["python3", "-B", "foo.py"])
+    def test_wrap_with_nice_supports_direct_and_override(self):
+        wrapped = ci_mod.wrap_with_nice(["python3", "-B", "foo.py"], nice_level=0)
+        self.assertEqual(wrapped, ["python3", "-B", "foo.py"])
+        elevated = ci_mod.wrap_with_nice(["python3", "-B", "foo.py"], nice_level=10)
+        self.assertTrue(elevated[0].endswith("nice"))
+        self.assertEqual(elevated[1:3], ["-n", "10"])
+        self.assertEqual(elevated[3:], ["python3", "-B", "foo.py"])
 
     def test_forbidden_token_detection_rejects_live_gpu_suite(self):
         bad = [
@@ -435,11 +437,11 @@ class OfflineCiRunnerTest(unittest.TestCase):
                     self.assertEqual(data["schema"], "nullarc-offline-ci/1")
                     self.assertTrue(data["offline_only"])
                     self.assertEqual(data["overall"], "DRY_RUN")
-                    self.assertEqual(data["nice_level"], 15)
+                    self.assertEqual(data["nice_level"], 0)
                     self.assertEqual(data["jobs"], 2)
                     self.assertGreater(len(data["suites"]), 0)
                     for suite in data["suites"]:
-                        self.assertIn("-n 15", suite["command_str"])
+                        self.assertNotIn("nice", suite["command_str"])
                         self.assertNotIn("--i-understand-live-gpu", suite["command_str"])
                     md = m_out.read_text(encoding="utf-8")
                     self.assertIn("NullArc Offline CI Summary", md)
@@ -487,6 +489,19 @@ class OfflineCiRunnerTest(unittest.TestCase):
         self.assertEqual(rep_to["overall"], "FAIL")
         self.assertEqual(rep_to["counts"]["timed_out"], 1)
         self.assertEqual(rep_to["suites"][0]["status"], "TIMEOUT")
+
+    def test_lpt_dispatch_and_resource_keys(self):
+        suites = ci_mod.build_suite_catalog()
+        ordered = ci_mod.suite_dispatch_order(suites)
+        self.assertEqual(ordered[0].name, "wave18c-integration-cross-track")
+        self.assertEqual(ordered[1].name, "vcn-vt-offline")
+        self.assertEqual(ordered[2].name, "vcn-core-offline")
+        self.assertEqual(ci_mod.suite_resource_keys(suites[0]), ("make:check-nmplugin-compile",))
+        self.assertEqual(ci_mod.suite_resource_keys(suites[10]), ())
+
+    def test_default_jobs_is_host_bounded(self):
+        self.assertGreaterEqual(ci_mod.default_jobs(), 4)
+        self.assertLessEqual(ci_mod.default_jobs(), 8)
 
     def test_no_personal_paths_in_new_tools(self):
         user_path_re = re.compile(r"/Users/(?!Shared(?:/|$|\s)|<user>)[A-Za-z0-9._-]+")

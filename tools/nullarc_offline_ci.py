@@ -12,22 +12,22 @@ groups stay 100% backward compatible while new sweeps can select focused
 subsets.
 
 Safety guarantees:
-  - Always runs subprocesses under `nice -n 15` with bounded concurrency
-    (`--jobs`, default 2).
+  - Runs subprocesses at the requested priority with bounded concurrency
+    (`--jobs`, defaulting to a host-aware 4-8 workers).
   - Clears ambient live-host `NVMTL_*` / `PHXVCNVT_REAL` / `NMXVT` env vars so
     offline tests stay deterministic even when invoked from a live NullArc
     macOS desktop session.
   - Strictly offline: NEVER executes live GPU probes (`--i-understand-live-gpu`)
     or mutates host system state.
-  - Serializes `make` invocations on an internal lock while running pure Python
-    suites concurrently up to `--jobs`, preventing parallel `make` object races
-    in `build/`.
+  - Uses deterministic per-target resource locks for `make` invocations.
+    Independent targets can build concurrently while shared targets remain serialized.
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 import dataclasses
 import datetime as _dt
 import json
@@ -1555,10 +1555,83 @@ def build_sanitized_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, 
     return env
 
 
-def wrap_with_nice(command: Sequence[str], nice_level: int = 15) -> List[str]:
-    """Prefix a command with `nice -n <level>` for desktop smoothness."""
+def default_jobs() -> int:
+    """Choose a useful parallel default without oversubscribing small hosts."""
+    return min(8, max(4, (os.cpu_count() or 4) // 2))
+
+
+def wrap_with_nice(command: Sequence[str], nice_level: int = 0) -> List[str]:
+    """Prefix a command with nice only when a non-zero level was requested."""
+    if nice_level == 0:
+        return list(command)
     nice_bin = shutil.which("nice") or "/usr/bin/nice"
     return [nice_bin, "-n", str(nice_level), *command]
+
+
+class ResourceLockManager:
+    """Acquire independent suite resources in a stable order."""
+
+    def __init__(self) -> None:
+        self._locks: Dict[str, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(key, threading.Lock())
+
+    def acquire(self, keys: Sequence[str]) -> ExitStack:
+        stack = ExitStack()
+        for key in sorted(set(keys)):
+            stack.enter_context(self._lock_for(key))
+        return stack
+
+
+def suite_resource_keys(suite: SuiteSpec) -> Tuple[str, ...]:
+    """Return lock keys for shared outputs touched by a suite."""
+    if not suite.uses_make:
+        return ()
+    targets: List[str] = []
+    command_tokens: List[str] = list(suite.command)
+    for index, token in enumerate(command_tokens):
+        if token != "make" and not token.endswith("/make"):
+            continue
+        for candidate in command_tokens[index + 1 :]:
+            try:
+                nested = shlex.split(candidate) if index else [candidate]
+            except ValueError:
+                nested = [candidate]
+            for nested_token in nested:
+                if nested_token.startswith("-") or "=" in nested_token:
+                    continue
+                targets.append(nested_token)
+    if suite.command and suite.command[0] == "make" and not targets:
+        targets.extend(token for token in suite.command[1:] if not token.startswith("-") and "=" not in token)
+    if any("make " in token for token in command_tokens):
+        targets.append("build-directory")
+    return tuple(f"make:{target}" for target in targets) or (f"suite:{suite.name}",)
+
+
+# Approximate durations from recent clean offline runs. Keeping the hints in
+# the runner makes the dispatch policy deterministic before any result exists.
+SUITE_DURATION_HINTS: Dict[str, float] = {
+    "wave18c-integration-cross-track": 740.0,
+    "vcn-vt-offline": 495.0,
+    "vcn-core-offline": 465.0,
+    "security-phx-pmf-acpi-guard": 252.0,
+    "security-sdma6-gfxoff-soak": 231.0,
+    "wave18b-integration-cross-track": 137.0,
+    "security-release-and-bench": 111.0,
+    "vcn-browser-and-bundle": 110.0,
+    "item323-air-objc-integration": 110.0,
+    "item325-air-objc-integration": 107.0,
+}
+
+
+def suite_dispatch_order(suites: Sequence[SuiteSpec]) -> List[SuiteSpec]:
+    """Return suites in LPT order, preserving catalog order for ties."""
+    indexed = list(enumerate(suites))
+    indexed.sort(key=lambda item: (-SUITE_DURATION_HINTS.get(item[1].name, 1.0), item[0]))
+    return [suite for _, suite in indexed]
 
 
 def validate_catalog_offline_only(suites: Sequence[SuiteSpec]) -> None:
@@ -1623,8 +1696,8 @@ def execute_suite(
     repo_root: Path = REPO_ROOT,
     timeout_s: int = 180,
     dry_run: bool = False,
-    nice_level: int = 15,
-    make_lock: Optional[threading.Lock] = None,
+    nice_level: int = 0,
+    resource_locks: Optional[ResourceLockManager] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run a single offline suite (or emit its dry-run plan) and return structured result."""
@@ -1721,8 +1794,8 @@ def execute_suite(
                 "output_tail": [str(exc)],
             }
 
-    if suite.uses_make and make_lock is not None:
-        with make_lock:
+    if suite.uses_make and resource_locks is not None:
+        with resource_locks.acquire(suite_resource_keys(suite)):
             return _invoke()
     return _invoke()
 
@@ -1731,24 +1804,26 @@ def run_ci(
     suites: Sequence[SuiteSpec],
     *,
     repo_root: Path = REPO_ROOT,
-    jobs: int = 2,
+    jobs: int = default_jobs(),
     timeout_s: int = 180,
     dry_run: bool = False,
     fail_fast: bool = False,
-    nice_level: int = 15,
+    nice_level: int = 0,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Execute selected offline suites with bounded concurrency and return summary report."""
     validate_catalog_offline_only(suites)
-    bounded_jobs = max(1, int(jobs))
+    bounded_jobs = default_jobs() if int(jobs) <= 0 else max(1, int(jobs))
     t_start = time.monotonic()
 
     results_by_name: Dict[str, Dict[str, Any]] = {}
-    make_lock = threading.Lock()
+    resource_locks = ResourceLockManager()
     stop_event = threading.Event()
 
+    dispatch_suites = suite_dispatch_order(suites)
+
     if dry_run or fail_fast or bounded_jobs == 1:
-        for suite in suites:
+        for suite in dispatch_suites:
             if stop_event.is_set():
                 results_by_name[suite.name] = {
                     "name": suite.name,
@@ -1772,7 +1847,7 @@ def run_ci(
                 timeout_s=timeout_s,
                 dry_run=dry_run,
                 nice_level=nice_level,
-                make_lock=make_lock,
+                resource_locks=resource_locks,
             )
             results_by_name[suite.name] = res
             if on_result:
@@ -1789,9 +1864,9 @@ def run_ci(
                     timeout_s=timeout_s,
                     dry_run=False,
                     nice_level=nice_level,
-                    make_lock=make_lock,
+                    resource_locks=resource_locks,
                 ): suite
-                for suite in suites
+                for suite in dispatch_suites
             }
             for fut in as_completed(future_map):
                 res = fut.result()
@@ -1842,7 +1917,7 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
         "",
         (
             f"- **Mode:** `{'dry-run' if report['dry_run'] else 'offline-exec'}` "
-            f"(`nice -n {report['nice_level']}`, `--jobs {report['jobs']}`, "
+            f"(`priority {report['nice_level']}`, `--jobs {report['jobs']}`, "
             f"`timeout={report['timeout_s']}s`)"
         ),
         (
@@ -1902,8 +1977,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--jobs",
         "-j",
         type=int,
-        default=2,
-        help="Bounded worker concurrency (default: 2).",
+        default=default_jobs(),
+        help="Bounded worker concurrency (default: host-aware, 4-8 workers).",
     )
     ap.add_argument(
         "--timeout",
@@ -1920,6 +1995,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--fail-fast",
         action="store_true",
         help="Stop immediately on the first failing or timed-out suite.",
+    )
+    ap.add_argument(
+        "--nice",
+        type=int,
+        default=0,
+        metavar="LEVEL",
+        help="Optional process nice level. Zero runs commands directly (default: 0).",
     )
     ap.add_argument(
         "--list",
@@ -1980,7 +2062,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         timeout_s=args.timeout,
         dry_run=args.dry_run,
         fail_fast=args.fail_fast,
-        nice_level=15,
+        nice_level=args.nice,
         on_result=_progress,
     )
 
