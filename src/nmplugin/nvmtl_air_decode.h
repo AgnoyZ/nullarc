@@ -523,6 +523,7 @@ const char *nvmtl_air_decode_status_str(int status);
  * shared value table, so total constants/values and the 1280 KiB module
  * ceiling remain the 256/624 resource bounds. */
 #define NVMTL_AIR_SEM_MAX_FUNC_CONSTANTS 16u
+#define NVMTL_AIR_SEM_MAX_EXT_FUNC_CONSTANTS 64u
 #define NVMTL_AIR_SEM_MAX_CONST_ELEMENTS 48u
 /* Resource safety threshold for the fixed decoder module/state tables. Item
  * 364 bounded the public module at 1 MiB (995,384 B). Item 363's shared
@@ -841,6 +842,8 @@ typedef struct {
 #define NVMTL_AIR_SEM_INST_SELECT 14u
 #define NVMTL_AIR_SEM_INST_PHI 15u
 #define NVMTL_AIR_SEM_INST_CALL_ARG_EXT 16u
+#define NVMTL_AIR_SEM_INST_SHUFFLEVECTOR 19u
+#define NVMTL_AIR_SEM_INST_FBINOP 20u
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
@@ -860,7 +863,7 @@ typedef struct {
     uint32_t value_id;                   /* absolute function-local result value id, or NO_INDEX (STORE/BR/CBR) */
     uint32_t operand_count;
     nvmtl_air_sem_value_t operands[NVMTL_AIR_SEM_MAX_INST_OPERANDS];
-    uint32_t flags;                      /* NVMTL_AIR_SEM_INST_FLAG_* */
+    uint32_t flags;                      /* NVMTL_AIR_SEM_INST_FLAG_* or FP flags */
     uint32_t align;                      /* bytes, 0 when no explicit alignment was encoded */
     uint32_t addrspace;                  /* pointer address space for GEP/LOAD/STORE; 0 otherwise */
     uint32_t elem_type_id;               /* GEP pointee element type id; NO_INDEX otherwise */

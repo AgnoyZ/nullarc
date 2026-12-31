@@ -140,7 +140,7 @@ static void bw_rec_chars(bw_t *w, unsigned width, uint32_t code, const char *s)
 #define MAX_PARAMS 4
 #define MAX_INST_OPS 8
 
-enum { TK_VOID, TK_INT, TK_PTR, TK_FUNC };
+enum { TK_VOID, TK_INT, TK_PTR, TK_FUNC, TK_TYPED_PTR };
 enum { CK_INT = 1, CK_NULL = 2 };
 enum { MDK_STR = 1, MDK_VAL = 2, MDK_NODE = 3, MDK_NAME = 4, MDK_NAMED = 10 };
 
@@ -399,6 +399,7 @@ static void emit_type_block(bw_t *w, const spec_t *s)
         case TK_VOID: code = 2u; break;
         case TK_INT: code = 7u; ops[n++] = t->bits; break;
         case TK_PTR: code = 25u; ops[n++] = t->as; break;
+        case TK_TYPED_PTR: code = 8u; ops[n++] = t->ret; ops[n++] = t->as; break;
         case TK_FUNC:
             code = 21u;
             ops[n++] = 0u;
@@ -988,6 +989,38 @@ static void check_arg_info(const nvmtl_air_sem_function_t *fn, uint32_t i,
     CHECK_EQ(a->type_align, kind == NVMTL_AIR_SEM_ARG_KIND_BUFFER ? 4u : 0u);
     CHECK_STR(a->type_name, "uint");
     CHECK_STR(a->arg_name, name);
+}
+
+static void test_typed_store(void)
+{
+    spec_t s;
+    meta_handles_t h;
+    make_at0(&s, &h);
+    s.types[1].kind = TK_TYPED_PTR;
+    s.types[1].ret = 2u; /* i32 */
+    fixture_t fx;
+    build_fixture(&s, &fx);
+    static nvmtl_air_sem_module_t mod;
+    nvmtl_air_decode_error_t err;
+    char text[NVMTL_AIR_SEM_MAX_TEXT];
+    size_t len = 0u;
+    const uint32_t flags = NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS;
+    CHECK_EQ(decode_text_fx(&fx, flags, &mod, text, sizeof text, &len, &err),
+             NVMTL_AIR_DECODE_OK);
+    CHECK_STR(text, kGoldenAt0);
+
+    s.types[1].ret = (uint32_t)ty_i64(&s);
+    /* Keep the STORE's i32 and replace the LOAD and ADD with direct use of
+     * the existing local constant, so STORE is the first mismatched use. */
+    const uint64_t store[] = { 2u, 1u, 3u, 0u };
+    s.ninst = 0;
+    add_inst(&s, 44u, store, 4u);
+    add_inst(&s, 10u, NULL, 0u);
+    build_fixture(&s, &fx);
+    nvmtl_air_decode_info_t info;
+    CHECK_EQ(decode_fx(&fx, flags, &info, &mod, &err), NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE);
+    CHECK_EQ(err.block_id, 12u);
+    CHECK_EQ(err.record_code, 44u);
 }
 
 static void test_positive_decode(void)
@@ -1770,6 +1803,7 @@ static void test_frontend(void)
 int main(void)
 {
     test_positive_decode();
+    test_typed_store();
     test_observable_results();
     test_negative_decode();
 #ifdef ITEM319_HAVE_FRONTEND
