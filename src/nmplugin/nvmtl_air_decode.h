@@ -635,6 +635,8 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_SOURCE_FILENAME 64u  /* bytes, excluding NUL */
 #define NVMTL_AIR_SEM_MAX_TEXT           4096u
 #define NVMTL_AIR_SEM_MAX_INSTRS         16u
+#define NVMTL_AIR_SEM_MAX_EXT_INSTRS     128u
+#define NVMTL_AIR_SEM_MAX_INST_OVERFLOW  512u
 #define NVMTL_AIR_SEM_MAX_INST_OPERANDS  4u
 /* Item 382: minimal acyclic multi-block CFG subset budget. The fixed-187
  * Item 379 first-error 12:1 subset has 41 samples with declared blocks 3..7,
@@ -921,6 +923,8 @@ typedef struct {
     /* Item 319 (only populated when NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS is set). */
     uint32_t inst_count;
     nvmtl_air_sem_inst_t insts[NVMTL_AIR_SEM_MAX_INSTRS];
+    uint32_t overflow_inst_offset;
+    uint32_t overflow_inst_count;
     uint32_t arg_info_count;
     nvmtl_air_sem_arg_t arg_info[NVMTL_AIR_SEM_MAX_PARAMS];
 } nvmtl_air_sem_function_t;
@@ -988,6 +992,8 @@ typedef struct {
     uint32_t func_count;
     uint32_t declaration_count;    /* strictly validated function declarations */
     nvmtl_air_sem_function_t functions[NVMTL_AIR_SEM_MAX_FUNCTION_DEFS];
+    uint32_t inst_overflow_count;
+    nvmtl_air_sem_inst_t inst_overflow_pool[NVMTL_AIR_SEM_MAX_INST_OVERFLOW];
     uint32_t md_count;
     nvmtl_air_sem_md_t metadata[NVMTL_AIR_SEM_MAX_METADATA];
     /* Item 360: validated module-level METADATA_KIND table (never emitted into

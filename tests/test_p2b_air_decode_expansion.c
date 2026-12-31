@@ -773,6 +773,58 @@ static void test_gep_family(void)
                    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,NULL,43u);
 }
 
+static void test_instruction_overflow_pool(void)
+{
+    cgroup_t groups[2] = { grp_benign_decl(), grp_benign_call() };
+    crec_t recs[24];
+    for (uint32_t i = 0u; i < 23u; i++)
+        recs[i] = (crec_t){ 28u, 3u, { 4u, 5u, 40u }, 3u, 1u };
+    recs[23] = (crec_t){ 10u, 0u, { 0u }, 0u, 0u };
+    call_spec_t spec;
+    base_spec_local(&spec, groups, 2, recs, 24);
+    spec.entry_type = TY_FUNC_VOID_2I32;
+    spec.entry_params = 2u;
+    const uint32_t base_flags = NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI |
+                                NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR;
+    CHECK(run_sem_expect(&spec, base_flags, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT,
+                         NULL, 28u) == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT);
+    bw_t wire; build_call_fixture(&wire, &spec);
+    nvmtl_air_decode_info_t info; nvmtl_air_decode_error_t err;
+    nvmtl_air_sem_module_t *mod = calloc(1u, sizeof *mod);
+    CHECK(mod != NULL);
+    if (!mod) return;
+    int rc = decode_call_local(&wire, base_flags | NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO,
+                               &info, mod, &err);
+    EQ(rc, NVMTL_AIR_DECODE_OK);
+    if (rc == NVMTL_AIR_DECODE_OK) {
+        uint32_t fi = 0u;
+        for (uint32_t i = 0u; i < NVMTL_AIR_SEM_MAX_FUNCTION_DEFS; i++)
+            if (mod->functions[i].inst_count > mod->functions[fi].inst_count) fi = i;
+        EQ(mod->functions[fi].inst_count, 23u);
+        EQ(mod->functions[fi].overflow_inst_count, 7u);
+        CHECK(mod->inst_overflow_count >= 7u);
+        CHECK(mod->inst_overflow_pool[6].kind == NVMTL_AIR_SEM_INST_CMP);
+        char text[8192]; size_t len = 0u;
+        EQ(nvmtl_air_decode_to_text(mod, text, sizeof text, &len, &err),
+           NVMTL_AIR_DECODE_OK);
+        CHECK(len > 0u && strstr(text, "icmp slt i32") != NULL);
+    }
+    free(mod);
+
+    crec_t *too_many = calloc(130u, sizeof *too_many);
+    CHECK(too_many != NULL);
+    if (!too_many) return;
+    for (uint32_t i = 0u; i < 129u; i++)
+        too_many[i] = (crec_t){ 28u, 3u, { 4u, 5u, 40u }, 3u, 1u };
+    too_many[129] = (crec_t){ 10u, 0u, { 0u }, 0u, 0u };
+    base_spec_local(&spec, groups, 2, too_many, 130);
+    spec.entry_type = TY_FUNC_VOID_2I32; spec.entry_params = 2u;
+    CHECK(run_sem_expect(&spec, base_flags | NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO,
+                         NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT, NULL, 28u) ==
+          NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT);
+    free(too_many);
+}
+
 static const uint32_t tracks_flags = NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
     NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI;
 
@@ -1260,7 +1312,7 @@ static void test_gateway_options_family(void)
 }
 
 int main(void) {
-    EQ(sizeof(nvmtl_air_sem_inst_t),84u); EQ(sizeof(nvmtl_air_sem_function_t),7472u); EQ(sizeof(nvmtl_air_sem_module_t),1241496u);
+    EQ(sizeof(nvmtl_air_sem_inst_t),84u); EQ(sizeof(nvmtl_air_sem_function_t),7480u); EQ(sizeof(nvmtl_air_sem_module_t),1285152u);
     CHECK(NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI != 0u);
     CHECK(NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL != 0u);
     CHECK(NVMTL_AIR_SEM_INST_CALL_ARG_EXT > NVMTL_AIR_SEM_INST_CALL);
@@ -1291,6 +1343,7 @@ int main(void) {
     test_cmp2_family();
     test_select_family();
     test_gep_family();
+    test_instruction_overflow_pool();
     test_typed_memory();
     test_abbrev_gep();
     test_float_and_varyings();
