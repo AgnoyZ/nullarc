@@ -575,14 +575,14 @@ int main(void)
     CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_STAGE);
     nullarc_air_gateway_free(&res);
 
-    /* Referenced metadata type: decoder accepts void(metadata) function type,
-     * gateway must reject the type-table reference with GUARD_TYPE. */
+    /* Metadata mentioned only by an unreachable declaration is outside the
+     * selected entry's validation closure. */
     make_fragment_case(&s, "item447_bad_ref", MT_FUNC_PARAM);
     build_fixture(&s, &fx);
     rc = run_gateway(&fx, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
                      "item447_bad_ref", &res, &diag);
-    CHECK_EQ(rc, NVMTL_AIR_GATEWAY_ERR_GUARD);
-    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_TYPE);
+    CHECK_EQ(rc, NVMTL_AIR_GATEWAY_OK);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_OK);
     CHECK_EQ(diag.decode_status, 0);
     nullarc_air_gateway_free(&res);
 
