@@ -274,7 +274,6 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         }
         if (g->num_inputs == 1u) {
             if (g->spi_ps_input_cntl_count != 1u || g->spi_ps_input_cntl[0] != 0u ||
-                g->n_buffers != 0u || g->n_arg_slots != 0u || g->user_sgprs != 0u ||
                 g->spi_ps_input_ena != 0x00000002u ||
                 g->spi_ps_input_addr != 0x00000002u ||
                 g->spi_ps_in_control != 0x00008001u ||
@@ -289,18 +288,18 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
                          "strict graphics constant fragment stage declares interpolated input slots");
                 return 0;
             }
-            if (g->n_buffers == 1u) {
-                if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
-                    g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
-                    g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
-                    g->arg_slots[0].size != 2u) {
-                    snprintf(err, err_len, "strict graphics fragment buffer ABI is not the direct 2-word slot");
-                    return 0;
-                }
-            } else if (g->user_sgprs != 0u) {
-                snprintf(err, err_len, "strict graphics fragment stage has USER_DATA without a buffer");
+        }
+        if (g->n_buffers == 1u) {
+            if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
+                g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
+                g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
+                g->arg_slots[0].size != 2u) {
+                snprintf(err, err_len, "strict graphics fragment buffer ABI is not the direct 2-word slot");
                 return 0;
             }
+        } else if (g->user_sgprs != 0u || g->n_arg_slots != 0u) {
+            snprintf(err, err_len, "strict graphics fragment stage has USER_DATA without a buffer");
+            return 0;
         }
     }
     *bm_out = bm;

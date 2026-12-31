@@ -783,7 +783,8 @@ typedef struct {
 #define NVMTL_AIR_SEM_INST_CAST    2u
 #define NVMTL_AIR_SEM_INST_LOAD    3u
 #define NVMTL_AIR_SEM_INST_ADD     4u
-#define NVMTL_AIR_SEM_INST_MUL     17u
+#define NVMTL_AIR_SEM_INST_MUL       17u
+#define NVMTL_AIR_SEM_INST_INSERTELT 18u
 #define NVMTL_AIR_SEM_INST_STORE   5u
 /* Item 382: basic-block terminator pseudo-instructions stored in the same
  * function->insts[] array (value_id = NO_INDEX; no value number consumed):
