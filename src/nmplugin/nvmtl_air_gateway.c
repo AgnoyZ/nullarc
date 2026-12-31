@@ -875,21 +875,53 @@ static int gw_guard_vertex_output_color(gw_guard_t *g, int32_t idx)
 /* Fragment interpolated input descriptor (8 operands): only the perspective-
  * center float4 shape is proven; flat/linear/centroid/sample and every other
  * spelling or type fail closed. */
+static int gw_format_fragment_input_key(char key[96], const char *name)
+{
+    const int n = snprintf(key, 96u, "generated(%zu%sDv4_f)", strlen(name), name);
+    return n > 0 && n < 96;
+}
+
 static int gw_guard_fragment_input_desc(gw_guard_t *g, int32_t idx,
                                         uint32_t param_index)
 {
     const nvmtl_air_sem_md_t *m = gw_md_at(g, idx);
-    if (!m || m->kind != NVMTL_AIR_SEM_MD_NODE || m->operand_count != 8u) return 0;
+    if (!m || m->kind != NVMTL_AIR_SEM_MD_NODE) return 0;
+    const int generated = param_index == 1u;
+    if (m->operand_count != (generated ? 9u : 8u)) return 0;
     int32_t v = 0;
     if (!gw_md_i32_value(g, m->operands[0], &v) || v != (int32_t)param_index) return 0;
     if (!gw_md_expect_string(g, m->operands[1], "air.fragment_input")) return 0;
-    if (!gw_md_expect_string(g, m->operands[2], "air.center")) return 0;
-    if (!gw_md_expect_string(g, m->operands[3], "air.perspective")) return 0;
-    if (!gw_md_expect_string(g, m->operands[4], "air.arg_type_name")) return 0;
-    if (!gw_md_expect_string(g, m->operands[5], "float4")) return 0;
-    if (!gw_md_expect_string(g, m->operands[6], "air.arg_name")) return 0;
-    if (!gw_md_arg_name(g, m->operands[7])) return 0;
+    const uint32_t off = generated ? 3u : 2u;
+    if (!gw_md_expect_string(g, m->operands[off], "air.center") ||
+        !gw_md_expect_string(g, m->operands[off + 1u], "air.perspective") ||
+        !gw_md_expect_string(g, m->operands[off + 2u], "air.arg_type_name") ||
+        !gw_md_expect_string(g, m->operands[off + 3u], "float4") ||
+        !gw_md_expect_string(g, m->operands[off + 4u], "air.arg_name") ||
+        !gw_md_arg_name(g, m->operands[off + 5u]))
+        return 0;
+    if (generated) {
+        const char *name = gw_md_at(g, m->operands[off + 5u])->string;
+        char key[96];
+        if (!gw_format_fragment_input_key(key, name) ||
+            !gw_md_expect_string(g, m->operands[2], key)) return 0;
+    }
     return 1;
+}
+
+static int gw_guard_fragment_unused_position(gw_guard_t *g, int32_t idx)
+{
+    const nvmtl_air_sem_md_t *m = gw_md_at(g, idx);
+    if (!m || m->kind != NVMTL_AIR_SEM_MD_NODE || m->operand_count != 9u) return 0;
+    int32_t param;
+    if (!gw_md_i32_value(g, m->operands[0], &param) || param != 0) return 0;
+    return gw_md_expect_string(g, m->operands[1], "air.position") &&
+           gw_md_expect_string(g, m->operands[2], "air.center") &&
+           gw_md_expect_string(g, m->operands[3], "air.no_perspective") &&
+           gw_md_expect_string(g, m->operands[4], "air.arg_type_name") &&
+           gw_md_expect_string(g, m->operands[5], "float4") &&
+           gw_md_expect_string(g, m->operands[6], "air.arg_name") &&
+           gw_md_arg_name(g, m->operands[7]) &&
+           gw_md_expect_string(g, m->operands[8], "air.arg_unused");
 }
 
 /* Item 327 vertex-color VS chain: CAST zext vertex_id, two struct-field GEPs
@@ -1277,6 +1309,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
     if (mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX)
         if (fn->param_count > 2u)
             return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
+    const int frag_interp_arg1 = gw_fragment_returns_second_vec4f32(mod, fn);
 
     if (mod->air_stage == NVMTL_AIR_SEM_STAGE_KERNEL) {
         if (fn->ret_type >= mod->type_count ||
@@ -1386,8 +1419,6 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                                  fn->param_count == 1u &&
                                  fn->param_types[0] < mod->type_count &&
                                  gw_type_is_vec4f32(mod, fn->param_types[0]));
-        const int frag_interp_arg1 =
-            gw_fragment_returns_second_vec4f32(mod, fn);
         gw_reachability_t reachable;
         if (!gw_graphics_reachability(mod, fn, &reachable))
             return NVMTL_AIR_GATEWAY_GUARD_TYPE;
@@ -1890,6 +1921,10 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
             if (buf_count != 1u) return NVMTL_AIR_GATEWAY_GUARD_METADATA;
         } else if (fn->inst_count != 0u) {
             return NVMTL_AIR_GATEWAY_GUARD_METADATA;
+        } else if (frag_interp_arg1) {
+            if (!gw_guard_fragment_unused_position(&g, inputs->operands[0]) ||
+                !gw_guard_fragment_input_desc(&g, inputs->operands[1], 1u))
+                return NVMTL_AIR_GATEWAY_GUARD_METADATA;
         } else if (fn->param_count > 1u) {
             return NVMTL_AIR_GATEWAY_GUARD_METADATA;
         } else if (fn->param_count == 1u) {
@@ -2283,6 +2318,95 @@ static int gw_validate_vertex_interp_step(const char *p, size_t llen, int step)
     return llen == want && memcmp(p, lines[step], want) == 0;
 }
 
+static int gw_take_md_ref(const char **p, const char *end, uint32_t *id)
+{
+    if (!gw_take(p, end, "!") || *p == end || **p < '0' || **p > '9') return 0;
+    uint32_t n = 0u;
+    do {
+        n = 10u * n + (uint32_t)(**p - '0');
+        ++*p;
+        if (n >= NVMTL_AIR_SEM_MAX_METADATA) return 0;
+    } while (*p < end && **p >= '0' && **p <= '9');
+    *id = n;
+    return 1;
+}
+
+static const char *gw_find_md_node(const char *text, size_t len, uint32_t id,
+                                   const char **end)
+{
+    const char *node = NULL;
+    for (const char *p = text; p < text + len;) {
+        const char *line_end = memchr(p, '\n', (size_t)(text + len - p));
+        if (!line_end) return NULL;
+        const char *q = p;
+        uint32_t found;
+        if (gw_take_md_ref(&q, line_end, &found) && found == id) {
+            if (node || !gw_take(&q, line_end, " = !{")) return NULL;
+            node = q;
+            *end = line_end;
+        }
+        p = line_end + 1;
+    }
+    return node;
+}
+
+static int gw_take_md_arg_name(const char **p, const char *end, char name[64])
+{
+    if (!gw_take(p, end, "!\"")) return 0;
+    const char *quote = memchr(*p, '"', (size_t)(end - *p));
+    if (!quote || quote - *p >= 64) return 0;
+    const size_t len = (size_t)(quote - *p);
+    memcpy(name, *p, len);
+    name[len] = 0;
+    *p = quote + 1;
+    return gw_is_bare_name(name, 63u);
+}
+
+/* Follow the selected fragment entry on the cold and warm paths. In this
+ * form no-perspective is allowed only on the unread position descriptor. */
+static int gw_validate_fragment_position_text(const char *text, size_t len,
+                                              const char *entry_name, uint32_t root)
+{
+    const char *end;
+    const char *p = gw_find_md_node(text, len, root, &end);
+    uint32_t outputs, inputs, rt, position, varying;
+    if (!p || !gw_take(&p, end, "ptr @") || !gw_take(&p, end, entry_name) ||
+        !gw_take(&p, end, ", ") || !gw_take_md_ref(&p, end, &outputs) ||
+        !gw_take(&p, end, ", ") || !gw_take_md_ref(&p, end, &inputs) ||
+        !gw_take(&p, end, "}") || p != end) return 0;
+
+    p = gw_find_md_node(text, len, outputs, &end);
+    if (!p || !gw_take_md_ref(&p, end, &rt) || !gw_take(&p, end, "}") || p != end) return 0;
+    p = gw_find_md_node(text, len, rt, &end);
+    if (!p || !gw_take(&p, end, "!\"air.render_target\", i32 0, ")) return 0;
+    (void)gw_take(&p, end, "i32 0, "); /* Older AIR omits the second index. */
+    if (!gw_take(&p, end, "!\"air.arg_type_name\", !\"float4\"}") || p != end) return 0;
+
+    p = gw_find_md_node(text, len, inputs, &end);
+    if (!p || !gw_take_md_ref(&p, end, &position) || !gw_take(&p, end, ", ") ||
+        !gw_take_md_ref(&p, end, &varying) || !gw_take(&p, end, "}") || p != end) return 0;
+    char name[64];
+    p = gw_find_md_node(text, len, position, &end);
+    if (!p || !gw_take(&p, end, "i32 0, !\"air.position\", !\"air.center\", !\"air.no_perspective\", "
+                               "!\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", ") ||
+        !gw_take_md_arg_name(&p, end, name) ||
+        !gw_take(&p, end, ", !\"air.arg_unused\"}") || p != end) return 0;
+
+    p = gw_find_md_node(text, len, varying, &end);
+    if (!p || !gw_take(&p, end, "i32 1, !\"air.fragment_input\", !\"")) return 0;
+    const char *key = p;
+    const char *quote = memchr(p, '"', (size_t)(end - p));
+    if (!quote) return 0;
+    p = quote + 1;
+    char expected_key[96];
+    return gw_take(&p, end, ", !\"air.center\", !\"air.perspective\", "
+                            "!\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", ") &&
+           gw_take_md_arg_name(&p, end, name) && gw_take(&p, end, "}") && p == end &&
+           gw_format_fragment_input_key(expected_key, name) &&
+           (size_t)(quote - key) == strlen(expected_key) &&
+           memcmp(key, expected_key, (size_t)(quote - key)) == 0;
+}
+
 static int gw_validate_cached_text(const uint8_t *text, size_t len,
                                    uint32_t stage, const char *entry_name,
                                    const nvmtl_air_gateway_compute_t *compute)
@@ -2336,6 +2460,8 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
     static const char vbo_param[] = "ptr addrspace(1) %0, i32 %1) {\n";
     static const char interp_ps_param[] = "<4 x float> %0) {\n";
     static const char interp_ps_ret[] = "  ret <4 x float> %0\n";
+    static const char pos_interp_ps_params[] = "<4 x float> %0, <4 x float> %1";
+    static const char pos_interp_ps_ret[] = "  ret <4 x float> %1\n";
     int define_count = 0;
     int have_entry = 0;
     int have_ret = 0;
@@ -2347,7 +2473,9 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
     int vid_vs = 0;
     int interp_vs = 0;
     int interp_step = 0;
-    int ps_mode = -1; /* 0 const, 1 const+buffer, 2 interpolated, 3 buffer-load */
+    int ps_mode = -1; /* 0 const, 1 const+buffer, 2 interpolated, 3 buffer-load,
+                        * 4 struct zero, 5 interpolated with unused position */
+    uint32_t fragment_root = NVMTL_AIR_SEM_MAX_METADATA;
     int saw_vo = 0, saw_pos = 0, saw_vid = 0, saw_buf = 0;
     int saw_fi = 0, saw_center = 0, saw_persp = 0, saw_rt = 0, saw_bad_mode = 0;
     size_t pos = 0u;
@@ -2476,6 +2604,13 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
                     } else if (rlen == sizeof interp_ps_param - 1u &&
                                memcmp(rest, interp_ps_param, rlen) == 0) {
                         ps_mode = 2;
+                    } else if (rlen >= sizeof pos_interp_ps_params - 1u &&
+                               memcmp(rest, pos_interp_ps_params, sizeof pos_interp_ps_params - 1u) == 0) {
+                        const char *suffix = rest + sizeof pos_interp_ps_params - 1u;
+                        const char *end = p + llen;
+                        if ((!gw_take(&suffix, end, ") {\n") &&
+                             !gw_take(&suffix, end, kLocalUnnamed)) || suffix != end) return 0;
+                        ps_mode = 5;
                     } else if (gw_line_has(rest, rlen, "ptr addrspace(1) %") &&
                                ((rlen >= 4u && memcmp(rest + rlen - 4u, ") {\n", 4u) == 0) ||
                                 (rlen >= sizeof kLocalUnnamed - 1u &&
@@ -2545,10 +2680,10 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
             } else {
                 return 0;
             }
-        } else if (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT && ps_mode == 2 &&
+        } else if (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT && (ps_mode == 2 || ps_mode == 5) &&
                    p[0] == ' ') {
-            if (llen != sizeof interp_ps_ret - 1u ||
-                memcmp(p, interp_ps_ret, llen) != 0)
+            const char *ret = ps_mode == 5 ? pos_interp_ps_ret : interp_ps_ret;
+            if (llen != strlen(ret) || memcmp(p, ret, llen) != 0)
                 return 0;
             have_ret++;
         } else if (stage != NVMTL_AIR_GATEWAY_STAGE_COMPUTE && !vbo_vs && !vid_vs && !interp_vs &&
@@ -2563,6 +2698,10 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
             if (memcmp(p, key, strlen(key)) == 0 &&
                 gw_line_matches_named(p, llen, key)) {
                 have_named++;
+                if (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT) {
+                    const char *ref = p + strlen(key) + 5u;
+                    (void)gw_take_md_ref(&ref, p + llen, &fragment_root);
+                }
             } else if (p[1] >= '0' && p[1] <= '9') {
                 /* node definition line: !N = !{...}\n */
                 const char *eq = memchr(p, '=', llen);
@@ -2600,6 +2739,9 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
     if (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT && ps_mode == 2) {
         if (!saw_fi || !saw_center || !saw_persp || !saw_rt || saw_bad_mode) return 0;
     }
+    if (ps_mode == 5 && (fragment_root == NVMTL_AIR_SEM_MAX_METADATA ||
+        !gw_validate_fragment_position_text((const char *)text, len, entry_name, fragment_root)))
+        return 0;
     return define_count == 1 && have_entry && have_ret == 1 && have_named == 1;
 }
 
