@@ -1676,6 +1676,73 @@ NSDictionary<NSString *, NSData *> *nvmtl_index_metallib_uncached(NSData *lib, N
     return (out.count || visible) ? [out copy] : nil;
 }
 
+/* Select the AIR-bearing MTLB slice from a universal container. Apple's fat
+ * metallibs can also contain many GPU Mach-O slices, which are not AIR input. */
+static uint32_t nvmtl_fat_u32(const uint8_t *p, BOOL be) {
+    return be ? ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]
+              : ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
+}
+static uint64_t nvmtl_fat_u64(const uint8_t *p, BOOL be) {
+    uint64_t v = 0; if (be) { for (unsigned i = 0; i < 8; i++) v = (v << 8) | p[i]; }
+    else { for (int i = 7; i >= 0; i--) v = (v << 8) | p[i]; } return v;
+}
+static NSData *nvmtl_extract_mtlb_slice(NSData *container, uint64_t *sliceOffsetOut, NSError **error) {
+    if (sliceOffsetOut) *sliceOffsetOut = 0;
+    if (error) *error = nil;
+    if (![container isKindOfClass:NSData.class] || container.length < 4) {
+        if (error) *error = [NSError errorWithDomain:@"NVMTLMetallibContainer" code:1
+            userInfo:@{@"NSLocalizedDescriptionKey": @"metallib container is shorter than its magic"}];
+        return nil;
+    }
+    const uint8_t *b = container.bytes; const uint64_t n = container.length;
+    if (!memcmp(b, "MTLB", 4)) return container;
+    /* Existing callers may supply a single AIR bitcode wrapper directly. */
+    if (!memcmp(b, "\xde\xc0\x17\x0b", 4)) return container;
+    const BOOL be = !memcmp(b, "\xca\xfe\xba\xbe", 4) || !memcmp(b, "\xca\xfe\xba\xbf", 4);
+    const BOOL le = !memcmp(b, "\xbe\xba\xfe\xca", 4) || !memcmp(b, "\xbf\xba\xfe\xca", 4);
+    const BOOL is64 = (be && b[3] == 0xbf) || (le && b[0] == 0xbf);
+    if (!be && !le) {
+        if (error) *error = [NSError errorWithDomain:@"NVMTLMetallibContainer" code:2
+            userInfo:@{@"NSLocalizedDescriptionKey": @"metallib container magic is neither MTLB nor a supported fat magic"}];
+        return nil;
+    }
+    if (n < 8) goto malformed;
+    const uint32_t count = nvmtl_fat_u32(b + 4, be);
+    const uint64_t ent = is64 ? 32u : 20u;
+    if (!count || count > 256u || (uint64_t)count > (n - 8u) / ent) goto malformed;
+    uint64_t chosenOff = 0, chosenSize = 0; BOOL preferred = NO;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *a = b + 8u + (uint64_t)i * ent;
+        const uint32_t cpu = nvmtl_fat_u32(a, be);
+        uint64_t off = is64 ? nvmtl_fat_u64(a + 8, be) : nvmtl_fat_u32(a + 8, be);
+        uint64_t size = is64 ? nvmtl_fat_u64(a + 16, be) : nvmtl_fat_u32(a + 12, be);
+        if (off > n || size > n - off || size < 4u) goto malformed;
+        if (off < 8u + (uint64_t)count * ent) goto malformed;
+        if (memcmp(b + off, "MTLB", 4)) continue;
+        const BOOL prefer = cpu == 0x01000017u;
+        if (!chosenSize || (prefer && !preferred)) { chosenOff = off; chosenSize = size; preferred = prefer; }
+    }
+    if (!chosenSize) {
+        if (error) *error = [NSError errorWithDomain:@"NVMTLMetallibContainer" code:3
+            userInfo:@{@"NSLocalizedDescriptionKey": @"fat metallib contains no MTLB AIR slice"}];
+        return nil;
+    }
+    if (sliceOffsetOut) *sliceOffsetOut = chosenOff;
+    return [container subdataWithRange:NSMakeRange((NSUInteger)chosenOff, (NSUInteger)chosenSize)];
+malformed:
+    if (error) *error = [NSError errorWithDomain:@"NVMTLMetallibContainer" code:4
+        userInfo:@{@"NSLocalizedDescriptionKey": @"malformed or out-of-bounds fat metallib container"}];
+    return nil;
+}
+
+static NSData *nvmtl_mtlb_slice_cache_key(NSData *baseKey, uint64_t offset, uint64_t size) {
+    CC_SHA256_CTX hash; CC_SHA256_Init(&hash);
+    if (baseKey.length) CC_SHA256_Update(&hash, baseKey.bytes, (CC_LONG)baseKey.length);
+    uint64_t identity[2] = { offset, size }; CC_SHA256_Update(&hash, identity, sizeof identity);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(digest, &hash);
+    return [NSData dataWithBytes:digest length:sizeof digest];
+}
+
 static NSString *nvmtl_idx_path(NSData *key) {
     NSMutableString *h = [NSMutableString stringWithString:@"idx2-"]; const uint8_t *d = key.bytes;
     for (NSUInteger i = 0; i < key.length; i++) [h appendFormat:@"%02x", d[i]];
@@ -1872,6 +1939,10 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
     if (stageOut) *stageOut = nil;
     if (airOut) *airOut = nil;
     if (!lib) return nil;
+    uint64_t sliceOffset = 0; NSError *sliceError = nil;
+    NSData *original = lib;
+    lib = nvmtl_extract_mtlb_slice(lib, &sliceOffset, &sliceError);
+    if (!lib) { nvlog("library index: rejected metallib container: %s", sliceError.localizedDescription.UTF8String ?: "invalid container"); return nil; }
     static NSObject *lock;
     static NSMutableDictionary *entries;
     static NSMapTable *weakEntries;
@@ -1880,7 +1951,8 @@ NSDictionary<NSString *, NSData *> *nvmtl_translate_metallib_k(NSData *lib, NSDa
     static NSUInteger retainedBytes;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ lock=[NSObject new]; entries=[NSMutableDictionary new]; weakEntries=[NSMapTable strongToWeakObjectsMapTable]; lru=[NSMutableArray new]; });
-    NSData *key=knownKey.length==CC_SHA256_DIGEST_LENGTH ? knownKey : nvmtl_lib_sha256(lib);
+    NSData *baseKey = knownKey ?: nvmtl_lib_sha256(original);
+    NSData *key = nvmtl_mtlb_slice_cache_key(baseKey, sliceOffset, lib.length);
     @synchronized(lock) {
         NSDictionary *hit=[weakEntries objectForKey:key];
         NSArray *meta=hit ? objc_getAssociatedObject(hit,&metadataKey) : nil;
