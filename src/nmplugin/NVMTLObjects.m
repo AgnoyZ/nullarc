@@ -1811,20 +1811,57 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
         && r.size.width <= UINT32_MAX && r.size.height <= UINT32_MAX && r.size.depth <= UINT32_MAX
         && level <= UINT32_MAX && slice <= UINT32_MAX;
 }
+- (void)strictCopyRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice
+                 source:(const void *)source destination:(void *)destination
+                    row:(NSUInteger)row image:(NSUInteger)image {
+    const BOOL volume = _i.mtl_type == MTLTextureType3D;
+    const BOOL array = _i.mtl_type == MTLTextureType1DArray || _i.mtl_type == MTLTextureType2DArray;
+    const BOOL oneD = _i.mtl_type == MTLTextureType1D || _i.mtl_type == MTLTextureType1DArray;
+    const NSUInteger planes = array || volume ? _i.layers : 1u;
+    const NSUInteger plane = volume ? region.origin.z : slice;
+    const NSUInteger count = region.size.depth;
+    if ((!source && !destination) || level != 0u || !nvmtl_region_fits(region, level, slice) ||
+        !region.size.width || !region.size.height || !count ||
+        region.origin.x > _i.w || region.size.width > _i.w - region.origin.x ||
+        region.origin.y > _i.h || region.size.height > _i.h - region.origin.y ||
+        (volume ? slice != 0u : (region.origin.z != 0u || count != 1u)) ||
+        plane >= planes || count > planes - plane) {
+        nvlog("strict texture copy: invalid region, mip level or slice");
+        return;
+    }
+
+    const NSUInteger bpp = _i.bpp;
+    const NSUInteger rowBytes = region.size.width * bpp;
+    if (oneD && row == 0u) row = rowBytes;
+    NSUInteger imageBytes, lastImage, lastEnd;
+    if (row < rowBytes || __builtin_mul_overflow(row, region.size.height, &imageBytes)) {
+        nvlog("strict texture copy: invalid bytesPerRow");
+        return;
+    }
+    if (image == 0u) image = imageBytes;
+    if (image < imageBytes || __builtin_mul_overflow(count - 1u, image, &lastImage) ||
+        __builtin_add_overflow(lastImage, imageBytes, &lastEnd)) {
+        nvlog("strict texture copy: invalid bytesPerImage");
+        return;
+    }
+
+    const NSUInteger x = region.origin.x * bpp;
+    for (NSUInteger zz = 0; zz < count; zz++) {
+        const NSUInteger planeOffset = (plane + zz) * _strictSlicePitch;
+        for (NSUInteger yy = 0; yy < region.size.height; yy++) {
+            const NSUInteger hostOffset = zz * image + yy * row;
+            if (source)
+                memcpy((uint8_t *)_strictMem + (region.origin.y + yy) * _strictPitch + planeOffset + x,
+                       (const uint8_t *)source + hostOffset, rowBytes);
+            else
+                memcpy((uint8_t *)destination + hostOffset,
+                       (const uint8_t *)_strictMem + (region.origin.y + yy) * _strictPitch + planeOffset + x, rowBytes);
+        }
+    }
+}
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
     if (_strictMem) {
-        if (!nvmtl_region_fits(region, level, 0) || level != 0u || region.origin.z != 0u ||
-            region.size.depth > 1u || !bytes ||
-            region.origin.x > _i.w || region.size.width > _i.w - region.origin.x ||
-            region.origin.y > _i.h || region.size.height > _i.h - region.origin.y ||
-            row < (NSUInteger)region.size.width * 4u) {
-            nvlog("getBytes: strict host texture region/row is invalid — REFUSED");
-            return;
-        }
-        for (NSUInteger yy = 0; yy < region.size.height; yy++)
-            memcpy((uint8_t *)bytes + yy * row,
-                   (const uint8_t *)_strictMem + (region.origin.y + yy) * _strictPitch + region.origin.x * 4u,
-                   (size_t)region.size.width * 4u);
+        [self getBytes:bytes bytesPerRow:row bytesPerImage:0 fromRegion:region mipmapLevel:level slice:0];
         return;
     }
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("getBytes: the region does not fit the copy path — REFUSED"); return; }
@@ -1842,8 +1879,7 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img
       fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
     if (_strictMem) {
-        if (slice != 0u || img != 0u) { nvlog("getBytes: strict single-slice texture does not support slice/image"); return; }
-        [self getBytes:bytes bytesPerRow:row fromRegion:region mipmapLevel:level];
+        [self strictCopyRegion:region level:level slice:slice source:NULL destination:bytes row:row image:img];
         return;
     }
     if (!nvmtl_region_fits(region, level, slice)) { nvlog("getBytes:slice: the region does not fit the copy path — REFUSED"); return; }
@@ -1943,18 +1979,7 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
     if (_strictMem) {
-        if (!nvmtl_region_fits(region, level, 0) || level != 0u || region.origin.z != 0u ||
-            region.size.depth > 1u || !bytes ||
-            region.origin.x > _i.w || region.size.width > _i.w - region.origin.x ||
-            region.origin.y > _i.h || region.size.height > _i.h - region.origin.y ||
-            row < (NSUInteger)region.size.width * 4u) {
-            nvlog("replaceRegion: strict host texture region/row is invalid — REFUSED");
-            return;
-        }
-        for (NSUInteger yy = 0; yy < region.size.height; yy++)
-            memcpy((uint8_t *)_strictMem + (region.origin.y + yy) * _strictPitch + region.origin.x * 4u,
-                   (const uint8_t *)bytes + yy * row,
-                   (size_t)region.size.width * 4u);
+        [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:0];
         return;
     }
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
@@ -1996,6 +2021,10 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
+    if (_strictMem) {
+        [self strictCopyRegion:region level:level slice:slice source:bytes destination:NULL row:row image:img];
+        return;
+    }
     if (!nvmtl_region_fits(region, level, slice)) { nvlog("replaceRegion:slice: the region does not fit the copy path — REFUSED"); return; }
     if (_tbView) {
         id<MTLBuffer> bb = (id<MTLBuffer>)_backBuf; uint8_t *dst = (uint8_t *)[bb contents];
