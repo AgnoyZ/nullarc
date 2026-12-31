@@ -9,6 +9,7 @@
  * decoder-tool fallback.
  */
 #include "nvmtl_air_strict_compile.h"
+#include "nvmtl_air_render_capture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,9 @@
 
 #define NV_ISAC_SC_ENDPGM 0xBFB00000u
 #define NV_ISAC_SC_HEADER_BYTES NVMTL_AIR_NVSC_HEADER_BYTES
+
+_Static_assert(NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES == NVMTL_AIR_RENDER_MAX_TEXT_BYTES,
+               "NVSC text writer and render reader must agree on the maximum size");
 
 static void sc_put32(uint8_t *p, uint32_t v)
 {
@@ -216,8 +220,9 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         }
     }
     if (stage == NULLARC_AIR_NIR_STAGE_VERTEX) {
+        const int direct = g->n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS;
         if (g->num_inputs != 0u || g->num_outputs < 1u || g->num_outputs > 2u ||
-            g->n_buffers > 1u || (g->spi_shader_pos_format & 0xFu) == 0u ||
+            (g->n_buffers > 1u && !direct) || (g->spi_shader_pos_format & 0xFu) == 0u ||
             g->pa_cl_vs_out_cntl != 0u) {
             snprintf(err, err_len,
                      "strict graphics vertex stage requires the constant-position, float4 vertex-buffer or interpolated vertex-color subset");
@@ -229,18 +234,27 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
             return 0;
         }
         if (g->vs_param_exports == 1u) {
-            if (g->vs_has_attr_ring != 1u || g->attr_ring_sgpr_offset != 2u ||
-                g->num_outputs != 2u || g->n_buffers != 1u || g->user_sgprs != 6u ||
-                g->n_arg_slots != 1u ||
-                g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
-                g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
-                g->arg_slots[0].size != 2u || g->spi_vs_out_config != 0u) {
+            const uint32_t ring_offset = 2u * g->n_buffers;
+            if (g->vs_has_attr_ring != 1u || g->attr_ring_sgpr_offset != ring_offset ||
+                g->num_outputs != 2u || (!direct && g->n_buffers != 1u) ||
+                g->user_sgprs != ring_offset + 4u || g->spi_vs_out_config != 0u ||
+                (direct && (g->scratch_bytes_per_wave > NVMTL_AIR_RENDER_DIRECT_VS_MAX_SCRATCH ||
+                            g->scratch_bytes_per_wave % 256u != 0u || bm.buffer_unused_mask != 0u))) {
                 snprintf(err, err_len,
                          "strict graphics interpolated vertex stage ABI/attribute-ring/varying export metadata is invalid");
                 return 0;
             }
+            for (uint32_t i = 0; i < g->n_buffers; i++) {
+                const nullarc_air_nir_arg_slot *slot = &g->arg_slots[i];
+                if (slot->kind != NULLARC_AIR_NIR_SLOT_BUFFER || slot->index != i ||
+                    slot->offset != 2u * i || slot->size != 2u ||
+                    (direct && bm.buffer_binding[i] != i)) {
+                    snprintf(err, err_len, "strict graphics vertex buffer %u has an invalid direct slot", i);
+                    return 0;
+                }
+            }
         } else {
-            if (g->vs_has_attr_ring != 0u ||
+            if (direct || g->vs_has_attr_ring != 0u ||
                 g->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
                 g->num_outputs != 1u || g->scratch_bytes_per_wave != 0u) {
                 snprintf(err, err_len,
@@ -497,6 +511,7 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
     uint32_t lds_bytes = 0u, scratch = 0u, arg_buffer_bytes = 0u;
     uint32_t n_buffers = 0u, n_scalars = 0u, n_arg_slots = 0u, layout_valid = 0u;
     uint32_t tg[3] = { 0u, 0u, 0u };
+    nvmtl_air_nir_gfx_binding_map gbm;
     if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE) {
         const nvmtl_air_gateway_compute_t *sum = &result->text.gw.compute;
         if (sum->present != 1u ||
@@ -529,6 +544,15 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
         tg[1] = result->compute.tg[1];
         tg[2] = result->compute.tg[2];
     } else if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS) {
+        const uint32_t stage = result->text.stage;
+        char err[NULLARC_AIR_NIR_DIAG_MAX];
+        if ((stage != NVMTL_AIR_GATEWAY_STAGE_VERTEX && stage != NVMTL_AIR_GATEWAY_STAGE_FRAGMENT) ||
+            !sc_validate_graphics_layout(&result->graphics,
+                                         stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX
+                                             ? NULLARC_AIR_NIR_STAGE_VERTEX
+                                             : NULLARC_AIR_NIR_STAGE_FRAGMENT,
+                                         result->text.gw.text, err, sizeof err, &gbm))
+            return -1;
         isa = result->graphics.isa;
         isa_len = result->graphics.isa_bytes;
         rsrc1 = result->graphics.rsrc1;
@@ -611,8 +635,6 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
     sc_put32(buf + NVMTL_AIR_NVSC_OFF_TG0, tg[0]);
     sc_put32(buf + NVMTL_AIR_NVSC_OFF_TG1, tg[1]);
     sc_put32(buf + NVMTL_AIR_NVSC_OFF_TG2, tg[2]);
-    nvmtl_air_nir_gfx_binding_map gbm;
-    memset(&gbm, 0, sizeof gbm);
     if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_COMPUTE) {
         const nvmtl_air_gateway_compute_t *sum = &result->text.gw.compute;
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_PARAM_COUNT, sum->param_count);
@@ -640,13 +662,8 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
                      NVMTL_AIR_NVSC_MAX_SCALARS);
     } else if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS) {
         const nullarc_air_nir_graphics_result_t *g = &result->graphics;
-        char gberr[160];
-        gberr[0] = 0;
-        if (!nvmtl_air_nir_parse_graphics_bindings(result->text.gw.text, g->stage,
-                                                   g->n_buffers, g->n_textures,
-                                                   g->n_samplers, &gbm, gberr,
-                                                   sizeof gberr))
-            return -1;
+        const int direct_vs = g->stage == NULLARC_AIR_NIR_STAGE_VERTEX &&
+                              g->n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS;
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_PARAM_COUNT, 0u);
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_HAS_THREAD_POS, 0u);
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_THREAD_POS_PARAM, 0u);
@@ -657,13 +674,14 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
                      gbm.buffer_binding[i]);
             /* Guarded buffer descriptors: float4 (16/16) for the legacy VS/PS
              * shapes, interleaved float4x2 (32/16) for the interpolated VS. */
-            const uint32_t bsize = (result->text.stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
-                                    gbm.n_buffers > i &&
-                                    g->vs_param_exports == 1u) ? 32u : 16u;
+            const uint32_t bsize = direct_vs ? nvmtl_air_render_direct_vs_buffer_size(i) :
+                                  (g->vs_param_exports == 1u ? 32u : 16u);
+            const uint32_t align = direct_vs ? nvmtl_air_render_direct_vs_buffer_align(i) : 16u;
+            if (direct_vs) sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM + i * 4u, i);
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_ACCESS + i * 4u,
                      NVMTL_AIR_NVSC_ACCESS_READ);
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_SIZE + i * 4u, bsize);
-            sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_ALIGN + i * 4u, 16u);
+            sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_TYPE_ALIGN + i * 4u, align);
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_FLAGS + i * 4u,
                      NVMTL_AIR_NVSC_BUFFER_FLAG_ACCESSED);
         }

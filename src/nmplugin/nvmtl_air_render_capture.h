@@ -11,8 +11,8 @@
  * pure-C G1 render pass classifier/PM4 encoder/IB validator. The guarded subset
  * is one color attachment (single sample, 2D 8-bit UNORM/sRGB), one non-indexed
  * three-vertex triangle draw, a constant-position VS or (Item 326) a guarded
- * float4 vertex-buffer VS indexed by vertex_id, a constant-color PS, and at
- * most one direct-ABI buffer per stage. It validates ABI, two-stage ISA, stage
+ * vertex-buffer VS indexed by vertex_id, and a constant or interpolated PS.
+ * The direct vertex layout can bind two arrays and a matrix. It validates ABI, ISA, stage
  * interfaces, bindings, resource lifetime, bounds and ordering and records the
  * emitted PM4 package offline only. It never submits GPU work, never calls
  * Vulkan/RADV/dlopen/LLVM, and every GPU placement address it hands to the PM4
@@ -41,6 +41,20 @@ extern "C" {
 #define NVMTL_AIR_RENDER_MAX_DRAWS       8u
 #define NVMTL_AIR_RENDER_MAX_PM4_DWORDS  4096u
 #define NVMTL_AIR_RENDER_MAX_ENTRY       NVMTL_AIR_NVSC_MAX_ENTRY
+#define NVMTL_AIR_RENDER_MAX_TEXT_BYTES  8191u
+#define NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS 3u
+#define NVMTL_AIR_RENDER_DIRECT_VS_MAX_SCRATCH 4096u
+
+/* The final direct VS buffer is a fixed-size matrix. */
+static inline uint32_t nvmtl_air_render_direct_vs_buffer_size(uint32_t slot)
+{
+    return slot == 2u ? 64u : 8u;
+}
+
+static inline uint32_t nvmtl_air_render_direct_vs_buffer_align(uint32_t slot)
+{
+    return slot == 2u ? 16u : 4u;
+}
 
 /* Capture-only, 256-byte-aligned placeholder placement addresses used to
  * exercise the real G1 classifier/PM4 encoder/IB packet-walk gate offline.
@@ -185,6 +199,15 @@ typedef struct {
     uint32_t color_write_mask;
 } nvmtl_air_render_pipeline_info_t;
 
+typedef struct {
+    uint32_t binding;
+    uint64_t resource_id;
+    uint64_t base;
+    uint64_t offset;
+    uint64_t length;
+    uint64_t required;
+} nvmtl_air_render_vertex_buffer_t;
+
 typedef struct nvmtl_air_render_pipeline nvmtl_air_render_pipeline_t;
 typedef struct nvmtl_air_render_capture nvmtl_air_render_capture_t;
 
@@ -216,6 +239,7 @@ typedef struct {
     uint64_t vertex_offset;
     uint64_t vertex_length;
     uint64_t vertex_required;
+    nvmtl_air_render_vertex_buffer_t vertex_buffers[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS];
     uint32_t fragment_buffer_count;
     uint32_t fragment_binding[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_resource_id[NVMTL_AIR_NVSC_MAX_BUFFERS];

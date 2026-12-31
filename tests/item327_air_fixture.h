@@ -133,15 +133,15 @@ static void bw_rec_chars(bw_t *w, unsigned width, uint32_t code, const char *s)
 }
 
 /* ---- fixture specification (original fixed bitcode shapes) ---- */
-#define MAX_TYPES 10
+#define MAX_TYPES 12
 #define MAX_CONST 16
-#define MAX_MD 48
-#define MAX_MD_OPS 16
+#define MAX_MD 96
+#define MAX_MD_OPS 18
 #define MAX_PARAMS 4
-#define MAX_INST 8
+#define MAX_INST 64
 #define MAX_INST_OPS 8
 
-enum { TK_VOID, TK_INT, TK_PTR, TK_FLOAT, TK_VEC, TK_STRUCT, TK_FUNC };
+enum { TK_VOID, TK_INT, TK_PTR, TK_FLOAT, TK_VEC, TK_STRUCT, TK_FUNC, TK_ARRAY };
 enum { CK_INT, CK_NULL, CK_FLOAT, CK_VEC, CK_DATA, CK_UNDEF };
 enum { MDK_STR = 1, MDK_VAL = 2, MDK_NODE = 3, MDK_NAME = 4, MDK_NAMED = 10 };
 
@@ -204,6 +204,7 @@ typedef struct {
     md_t md[MAX_MD];
     int nmd;
     int emit_metadata;
+    int indexed_metadata;
     int emit_function;
     int strtab_mode;
 } spec_t;
@@ -331,11 +332,12 @@ static void emit_type_block(bw_t *w, const spec_t *s)
         case TK_INT: code = 7u; ops[n++] = t->bits; break;
         case TK_PTR: code = 25u; ops[n++] = t->as; break;
         case TK_VEC: code = 12u; ops[n++] = t->count; ops[n++] = t->elem; break;
+        case TK_ARRAY: code = 11u; ops[n++] = t->count; ops[n++] = t->elem; break;
         case TK_STRUCT:
             /* Canonical LLVM STRUCT_ANON encoding: [packed, field types...],
              * without a non-canonical field-count prefix. */
             code = 18u;
-            ops[n++] = 0u; /* unpacked */
+            ops[n++] = t->bits; /* packed flag */
             for (uint32_t f = 0; f < t->count && f < 4u; f++) ops[n++] = t->fields[f];
             break;
         case TK_FUNC:
@@ -419,37 +421,102 @@ static void emit_function_record(bw_t *w, const spec_t *s)
     bw_rec(w, 2u, 8u, ops, 19u);
 }
 
+static void emit_metadata_record(bw_t *w, unsigned width, const md_t *m)
+{
+    switch (m->kind) {
+    case MDK_STR:
+        bw_rec_chars(w, width, 1u, m->str ? m->str : "");
+        break;
+    case MDK_VAL: {
+        uint64_t ops[2] = { m->ty, m->vid };
+        bw_rec(w, width, 2u, ops, 2u);
+        break;
+    }
+    case MDK_NODE: {
+        uint64_t ops[MAX_MD_OPS];
+        for (uint32_t j = 0; j < m->nops; j++)
+            ops[j] = (m->ops[j] < 0) ? 0u : (uint64_t)m->ops[j] + 1u;
+        bw_rec(w, width, 3u, ops, m->nops);
+        break;
+    }
+    case MDK_NAME:
+        bw_rec_chars(w, width, 4u, m->str ? m->str : "");
+        break;
+    case MDK_NAMED: {
+        uint64_t ops[1] = { (uint64_t)m->ops[0] };
+        bw_rec(w, width, 10u, ops, 1u);
+        break;
+    }
+    default: g_failures++; break;
+    }
+}
+
+static void emit_indexed_metadata(bw_t *w, const spec_t *s, unsigned width)
+{
+    /* Abbreviation 4 stores string lengths and bytes in a blob. */
+    bw_put(w, 2u, width);
+    bw_vbr(w, 4u, 5u);
+    bw_put(w, 1u, 1u); bw_vbr(w, 35u, 8u);
+    for (unsigned i = 0; i < 2u; i++) {
+        bw_put(w, 0u, 1u); bw_put(w, 2u, 3u); bw_vbr(w, 6u, 5u);
+    }
+    bw_put(w, 0u, 1u); bw_put(w, 5u, 3u);
+
+    /* Abbreviation 5 stores the deltas between metadata entry offsets. */
+    bw_put(w, 2u, width);
+    bw_vbr(w, 3u, 5u);
+    bw_put(w, 1u, 1u); bw_vbr(w, 39u, 8u);
+    bw_put(w, 0u, 1u); bw_put(w, 3u, 3u);
+    bw_put(w, 0u, 1u); bw_put(w, 2u, 3u); bw_vbr(w, 6u, 5u);
+
+    bw_t records;
+    bw_init(&records);
+    int index = 0;
+    size_t string_bytes = 0;
+    for (; index < s->nmd && s->md[index].kind == MDK_STR; index++) {
+        const size_t len = strlen(s->md[index].str);
+        bw_vbr(&records, len, 6u);
+        string_bytes += len;
+    }
+    bw_align32(&records);
+    const size_t header_bytes = records.bit / 8u;
+    bw_put(w, 4u, width);
+    bw_vbr(w, (unsigned)index, 6u);
+    bw_vbr(w, header_bytes, 6u);
+    bw_vbr(w, header_bytes + string_bytes, 6u);
+    bw_align32(w);
+    for (size_t i = 0; i < header_bytes; i++) bw_put(w, records.buf[i], 8u);
+    for (int i = 0; i < index; i++) {
+        for (const char *p = s->md[i].str; *p; p++) bw_put(w, (unsigned char)*p, 8u);
+    }
+    bw_align32(w);
+
+    bw_init(&records);
+    size_t previous = 0;
+    uint64_t deltas[MAX_MD];
+    unsigned count = 0;
+    for (; index < s->nmd && s->md[index].kind != MDK_NAME; index++) {
+        deltas[count++] = records.bit - previous;
+        previous = records.bit;
+        emit_metadata_record(&records, width, &s->md[index]);
+    }
+    bw_rec(w, width, 38u, (uint64_t[]){records.bit, 0}, 2u);
+    for (size_t i = 0; i < records.bit; i++)
+        bw_put(w, (records.buf[i >> 3] >> (i & 7u)) & 1u, 1u);
+    bw_put(w, 5u, width);
+    bw_vbr(w, count, 6u);
+    for (unsigned i = 0; i < count; i++) bw_vbr(w, deltas[i], 6u);
+    for (; index < s->nmd; index++) emit_metadata_record(w, width, &s->md[index]);
+}
+
 static void emit_metadata_block(bw_t *w, const spec_t *s)
 {
-    blk_t b = bw_begin(w, 2u, 15u, 2u);
-    for (int i = 0; i < s->nmd; i++) {
-        const md_t *m = &s->md[i];
-        switch (m->kind) {
-        case MDK_STR:
-            bw_rec_chars(w, 2u, 1u, m->str ? m->str : "");
-            break;
-        case MDK_VAL: {
-            uint64_t ops[2] = { m->ty, m->vid };
-            bw_rec(w, 2u, 2u, ops, 2u);
-            break;
-        }
-        case MDK_NODE: {
-            uint64_t ops[MAX_MD_OPS];
-            for (uint32_t j = 0; j < m->nops; j++)
-                ops[j] = (m->ops[j] < 0) ? 0u : (uint64_t)m->ops[j] + 1u;
-            bw_rec(w, 2u, 3u, ops, m->nops);
-            break;
-        }
-        case MDK_NAME:
-            bw_rec_chars(w, 2u, 4u, m->str ? m->str : "");
-            break;
-        case MDK_NAMED: {
-            uint64_t ops[1] = { (uint64_t)m->ops[0] };
-            bw_rec(w, 2u, 10u, ops, 1u);
-            break;
-        }
-        default: g_failures++; break;
-        }
+    const unsigned width = s->indexed_metadata ? 3u : 2u;
+    blk_t b = bw_begin(w, 2u, 15u, width);
+    if (s->indexed_metadata) {
+        emit_indexed_metadata(w, s, width);
+    } else {
+        for (int i = 0; i < s->nmd; i++) emit_metadata_record(w, width, &s->md[i]);
     }
     bw_end(w, b);
 }
@@ -666,6 +733,108 @@ static void __attribute__((unused)) make_item327_vs_interp(spec_t *s, const char
     make_item327_vs_interp_h(s, name, NULL);
 }
 
+static unsigned direct_inst(spec_t *s, unsigned code, const uint64_t *ops, unsigned count)
+{
+    const unsigned result = 1u + (unsigned)s->nmconst + 4u + (unsigned)s->nfconst +
+                            (unsigned)s->ninst;
+    in_t *in = &s->insts[s->ninst++];
+    in->code = code;
+    in->nops = count;
+    memcpy(in->ops, ops, count * sizeof *ops);
+    return result;
+}
+
+/* Add vertex offsets to a matrix row and export a second packed array. */
+static void __attribute__((unused)) make_direct_vertex(spec_t *s, const char *name)
+{
+    memset(s, 0, sizeof *s);
+    s->name = name;
+    s->triple = kItem327Triple;
+    s->emit_metadata = s->emit_function = 1;
+    s->indexed_metadata = 1;
+    const unsigned i32 = ty_i32(s), i64 = ty_i64(s), f32 = ty_f32(s);
+    const unsigned v2 = ty_vec(s, f32, 2), v4 = ty_vec(s, f32, 4);
+    const unsigned ptr = ty_ptr(s, 1);
+    const unsigned pair = ty_add(s, (ty_t){.kind = TK_ARRAY, .elem = f32, .count = 2});
+    const unsigned rows = ty_add(s, (ty_t){.kind = TK_ARRAY, .elem = v4, .count = 4});
+    const unsigned matrix = ty_add(s, (ty_t){.kind = TK_STRUCT, .count = 1, .fields = {rows}});
+    const unsigned result = ty_struct(s, v4, v2);
+    s->types[result].bits = 1;
+    s->fn_ty = ty_func(s, result, (uint32_t[]){ptr, ptr, ptr, i32}, 4);
+
+    const int values[] = {0, 1, 2, 3, 4, 8, 16, 64};
+    int32_t n[8];
+    for (unsigned i = 0; i < 8; i++) {
+        mconst_int(s, i32, values[i]);
+    }
+    mconst_int(s, i64, 0);
+    mconst_int(s, i64, 1);
+    mconst_int(s, i64, 2);
+    mconst_int(s, i64, 3);
+    fconst_undef(s, v2);
+    fconst_undef(s, v4);
+    fconst_undef(s, result);
+    const unsigned arg = 1u + (unsigned)s->nmconst;
+    const unsigned undef = arg + 4u;
+    const unsigned first_inst = undef + 3u;
+#define REL(id) (first_inst + (unsigned)s->ninst - (id))
+#define INST(code, ...) direct_inst(s, code, (uint64_t[]){__VA_ARGS__}, sizeof((uint64_t[]){__VA_ARGS__}) / sizeof(uint64_t))
+    const unsigned vertex = INST(3, REL(arg + 3u), i64, NVMTL_AIR_SEM_CAST_ZEXT);
+    unsigned component[4];
+    for (unsigned i = 0; i < 4; i++) {
+        const unsigned address = INST(43, 1, pair, REL(arg + i / 2u), REL(vertex), REL(9u + i % 2u));
+        component[i] = INST(20, REL(address), f32, 3, 0);
+    }
+    const unsigned row_ptr = INST(43, 1, matrix, REL(arg + 2u), REL(9u), REL(1u), REL(10u));
+    const unsigned row = INST(20, REL(row_ptr), v4, 5, 0);
+    unsigned position = undef + 1u;
+    for (unsigned i = 0; i < 4; i++)
+        position = INST(7, REL(position), REL(component[i % 2u]), REL(1u + i));
+    unsigned varying = INST(7, REL(undef), REL(component[2]), REL(1u));
+    varying = INST(7, REL(varying), REL(component[3]), REL(2u));
+    position = INST(2, REL(position), REL(row), 0);
+    for (unsigned i = 0; i < 14; i++) {
+        const unsigned address = INST(43, 1, matrix, REL(arg + 2u), REL(9u),
+                                      REL(1u), REL(9u + i % 4u));
+        const unsigned next_row = INST(20, REL(address), v4, 5, 0);
+        position = INST(2, REL(position), REL(next_row), 0);
+    }
+    const unsigned pos = INST(27, REL(undef + 2u), REL(position), 0);
+    (void)INST(27, REL(pos), REL(varying), 1);
+#undef INST
+#undef REL
+    s->ret_kind = 2;
+    s->ret_rel = 1;
+
+    const int32_t buffer = md_str(s, "air.buffer"), location = md_str(s, "air.location_index");
+    const int32_t read = md_str(s, "air.read"), space = md_str(s, "air.address_space");
+    const int32_t size = md_str(s, "air.arg_type_size"), align = md_str(s, "air.arg_type_align_size");
+    const int32_t type = md_str(s, "air.arg_type_name"), label = md_str(s, "air.arg_name");
+    const int32_t packed = md_str(s, "packed_float2"), bytes = md_str(s, "air.buffer_size");
+    const int32_t array0 = md_str(s, "offsets"), array1 = md_str(s, "coordinates");
+    const int32_t matrix_type = md_str(s, "float4x4"), matrix_name = md_str(s, "rows");
+    const int32_t vertex_id = md_str(s, "air.vertex_id"), uint_type = md_str(s, "uint");
+    const int32_t vid_name = md_str(s, "index"), position_tag = md_str(s, "air.position");
+    const int32_t float4 = md_str(s, "float4"), float2 = md_str(s, "float2");
+    const int32_t output = md_str(s, "air.vertex_output"), varying_tag = md_str(s, "user(coords)");
+    for (unsigned i = 0; i < 8; i++) n[i] = md_val(s, i32, i + 1u);
+    const int32_t a = md_node(s, (int32_t[]){n[0], buffer, location, n[0], n[1], read, space, n[1],
+                            size, n[5], align, n[4], type, packed, label, array0}, 16);
+    const int32_t b = md_node(s, (int32_t[]){n[1], buffer, location, n[1], n[1], read, space, n[1],
+                            size, n[5], align, n[4], type, packed, label, array1}, 16);
+    const int32_t c = md_node(s, (int32_t[]){n[2], buffer, bytes, n[7], location, n[2], n[1], read,
+                            space, n[1], size, n[7], align, n[6], type, matrix_type, label, matrix_name}, 18);
+    const int32_t d = md_node(s, (int32_t[]){n[3], vertex_id, type, uint_type, label, vid_name}, 6);
+    const int32_t inputs = md_node(s, (int32_t[]){a, b, c, d}, 4);
+    const int32_t clip = md_node(s, (int32_t[]){position_tag, type, float4, label, array0}, 5);
+    const int32_t coords = md_node(s, (int32_t[]){output, varying_tag, type, float2, label, array1}, 6);
+    const int32_t outputs = md_node(s, (int32_t[]){clip, coords}, 2);
+    const int32_t fn = md_val(s, (uint32_t)s->fn_ty, 0);
+    const int32_t entry = md_node(s, (int32_t[]){fn, outputs, inputs}, 3);
+    s->md[md_next(s)] = (md_t){.kind = MDK_NAME, .str = "air.vertex"};
+    s->md[md_next(s)] = (md_t){.kind = MDK_NAMED, .ops = {entry}};
+}
+
 /* Fragment: one perspective-center float4 fragment input returned to RT0. */
 static void make_item327_ps_interp_h(spec_t *s, const char *name,
                                      item327_handles_t *h)
@@ -732,6 +901,54 @@ static void __attribute__((unused)) make_item327_ps_interp(spec_t *s, const char
     make_item327_ps_interp_h(s, name, NULL);
 }
 
+
+/* Fragment with unused stage inputs and a color at buffer binding 0. */
+static void __attribute__((unused)) make_direct_fragment(spec_t *s, const char *name)
+{
+    item327_handles_t h;
+    make_item327_ps_interp_h(s, name, &h);
+    s->indexed_metadata = 1;
+    const ty_t fn_type = s->types[s->fn_ty];
+    s->ntypes = s->fn_ty;
+    const unsigned ptr = ty_ptr(s, 1);
+    const unsigned vec2 = ty_vec(s, (unsigned)h.t_f32, 2);
+    s->fn_ty = ty_func(s, fn_type.ret, (uint32_t[]){fn_type.params[0], vec2, ptr}, 3);
+    s->insts[s->ninst++] = (in_t){.code = 20, .ops = {1, (unsigned)h.t_vec, 5, 0}, .nops = 4};
+    s->nmd = h.ps_m_v0;
+    s->md[h.ps_s_fi].str = "air.position";
+    s->md[h.ps_s_persp].str = "air.no_perspective";
+    mconst_int(s, (unsigned)h.t_i32, 1);
+    mconst_int(s, (unsigned)h.t_i32, 16);
+    mconst_int(s, (unsigned)h.t_i32, 2);
+    const int32_t unused = md_str(s, "air.arg_unused"), clip = md_str(s, "clip");
+    const int32_t buffer = md_str(s, "air.buffer"), location = md_str(s, "air.location_index");
+    const int32_t read = md_str(s, "air.read"), space = md_str(s, "air.address_space");
+    const int32_t size = md_str(s, "air.arg_type_size"), align = md_str(s, "air.arg_type_align_size");
+    const int32_t varying = md_str(s, "air.fragment_input"), persp = md_str(s, "air.perspective");
+    const int32_t key = md_str(s, "generated(6coordsDv2_f)"), coords = md_str(s, "coords");
+    const int32_t float2 = md_str(s, "float2");
+    const int32_t zero = md_val(s, (unsigned)h.t_i32, 1);
+    const int32_t one = md_val(s, (unsigned)h.t_i32, 2);
+    const int32_t sixteen = md_val(s, (unsigned)h.t_i32, 3);
+    const int32_t two = md_val(s, (unsigned)h.t_i32, 4);
+    const int32_t input = md_node(s, (int32_t[]){
+        zero, h.ps_s_fi, h.ps_s_center, h.ps_s_persp, h.s_tk, h.s_f4, h.s_an, clip, unused
+    }, 9);
+    const int32_t tex = md_node(s, (int32_t[]){
+        one, varying, key, h.ps_s_center, persp, h.s_tk, float2, h.s_an, coords, unused
+    }, 10);
+    const int32_t color = md_node(s, (int32_t[]){
+        two, buffer, location, zero, one, read, space, one, size, sixteen,
+        align, sixteen, h.s_tk, h.s_f4, h.s_an, h.ps_s_col
+    }, 16);
+    const int32_t inputs = md_node(s, (int32_t[]){input, tex, color}, 3);
+    const int32_t rt = md_node(s, (int32_t[]){h.ps_s_rt, zero, h.s_tk, h.s_f4}, 4);
+    const int32_t outputs = md_node(s, (int32_t[]){rt}, 1);
+    const int32_t fn = md_val(s, (unsigned)s->fn_ty, 0);
+    const int32_t entry = md_node(s, (int32_t[]){fn, outputs, inputs}, 3);
+    s->md[md_next(s)] = (md_t){.kind = MDK_NAME, .str = "air.fragment"};
+    s->md[md_next(s)] = (md_t){.kind = MDK_NAMED, .ops = {entry}};
+}
 
 /* Legacy constant-color PS (for pipeline-interface mismatch negatives only). */
 static void __attribute__((unused)) make_item327_ps_legacy_const(spec_t *s, const char *name)
