@@ -93,6 +93,11 @@ static void bw_def_begin(bw_t *w, unsigned width, uint32_t nops)
 }
 static void bw_def_literal(bw_t *w, uint64_t v) { bw_put(w, 1u, 1u); bw_vbr(w, v, 8u); }
 static void bw_def_blob(bw_t *w) { bw_put(w, 0u, 1u); bw_put(w, 5u, 3u); }
+static void bw_def_encoding(bw_t *w, unsigned encoding)
+{
+    bw_put(w, 0u, 1u);
+    bw_put(w, encoding, 3u);
+}
 
 /* Fixed type table ids (0-based, NUM_ENTRY = 16; no float type so the
  * FLOAT_VECTOR gate test reaches the FUNCTION_BLOCK record). */
@@ -143,7 +148,12 @@ static void bw_def_blob(bw_t *w) { bw_put(w, 0u, 1u); bw_put(w, 5u, 3u); }
 #define TY_FUNC_ENTRY_SAMPLE 43u
 #define TY_FUNC_TEX_WRITE 44u
 #define TY_FUNC_ENTRY_WRITE 45u
-#define TY_TYPE_EXT_COUNT 46u
+#define TY_TYPED_PTR_F32_AS2 46u
+#define TY_FUNC_VOID_TYPED_F32_AS2_PTR 47u
+#define TY_PACKED_VARYINGS 48u
+#define TY_V4I32 49u
+#define TY_PACKED_VARYINGS_3 50u
+#define TY_TYPE_EXT_COUNT 51u
 #define TY_TYPE_LEGACY_COUNT 21u
 
 typedef struct {
@@ -221,6 +231,10 @@ typedef struct {
     int nrecs;
     uint32_t entry_params;
     uint32_t blocks;
+    const crec_t *local_consts;
+    uint32_t nlocal_records;
+    uint32_t abbrev_gep;
+    uint32_t global_f32;
 } call_spec_t;
 
 static void emit_extended_types(bw_t *w)
@@ -278,6 +292,11 @@ static void emit_extended_types(bw_t *w)
                                TY_V4F32, TY_I32, TY_I32 };
     bw_rec(w, 2u, 21u, write, 7u);
     bw_rec(w, 2u, 21u, write, 7u);
+    bw_rec(w, 2u, 8u, (uint64_t[]){ TY_F32, 2u }, 2u);
+    bw_rec(w, 2u, 21u, (uint64_t[]){ 0u, TY_VOID, TY_TYPED_PTR_F32_AS2 }, 3u);
+    bw_rec(w, 2u, 18u, (uint64_t[]){ 1u, TY_V4F32, TY_V2F32 }, 3u);
+    bw_rec(w, 2u, 12u, (uint64_t[]){ 4u, TY_I32 }, 2u);
+    bw_rec(w, 2u, 18u, (uint64_t[]){ 1u, TY_V4F32, TY_V2F32, TY_F32 }, 4u);
     /* The type table uses append-only entries, but forward references are
      * only legal through pointer records. Functions follow their parameter
      * types and are therefore emitted after all value types. */
@@ -464,10 +483,31 @@ static uint64_t rel_call(uint32_t cur_vc, uint64_t abs_id)
 
 static void emit_body_block_call(bw_t *w, const call_spec_t *s, uint32_t function_values)
 {
-    blk_t fb = bw_begin_block(w, 2u, 12u, 2u);
-    { uint64_t nb[1] = { s->blocks }; bw_rec(w, 2u, 1u, nb, 1u); }
+    const unsigned width = s->abbrev_gep ? 3u : 2u;
+    blk_t fb = bw_begin_block(w, 2u, 12u, width);
+    bw_rec(w, width, 1u, (uint64_t[]){ s->blocks }, 1u);
     const uint32_t n_consts = s->entry_params > 0u ? s->entry_params : 1u;
     uint32_t cur_vc = function_values + n_consts + s->entry_params;
+    if (s->nlocal_records) {
+        blk_t cb = bw_begin_block(w, width, 11u, 2u);
+        for (uint32_t i = 0; i < s->nlocal_records; i++) {
+            const crec_t *r = &s->local_consts[i];
+            bw_rec(w, 2u, r->code, r->ops, r->nops);
+            cur_vc += r->consumes;
+        }
+        bw_end_block(w, cb);
+    }
+    if (s->abbrev_gep) {
+        bw_def_begin(w, width, 5u);
+        bw_def_literal(w, 43u);
+        bw_def_encoding(w, 2u);
+        bw_vbr(w, 6u, 5u);
+        bw_def_encoding(w, 2u);
+        bw_vbr(w, 6u, 5u);
+        bw_def_encoding(w, 3u);
+        bw_def_encoding(w, 2u);
+        bw_vbr(w, 6u, 5u);
+    }
     for (int i = 0; i < s->nrecs; i++) {
         const crec_t *r = &s->recs[i];
         if (r->nops > sizeof r->ops / sizeof r->ops[0]) {
@@ -480,7 +520,15 @@ static void emit_body_block_call(bw_t *w, const call_spec_t *s, uint32_t functio
         for (uint32_t j = 0; j < r->nops; j++)
             if (r->rel_mask & (1u << j))
                 ops[j] = rel_call(cur_vc, r->ops[j]);
-        bw_rec(w, 2u, r->code, ops, r->nops);
+        if (s->abbrev_gep && r->code == 43u) {
+            bw_put(w, 4u, width);
+            bw_vbr(w, ops[0], 6u);
+            bw_vbr(w, ops[1], 6u);
+            bw_vbr(w, r->nops - 2u, 6u);
+            for (uint32_t j = 2u; j < r->nops; j++) bw_vbr(w, ops[j], 6u);
+        } else {
+            bw_rec(w, width, r->code, ops, r->nops);
+        }
         cur_vc += r->consumes;
     }
     bw_end_block(w, fb);
@@ -519,6 +567,12 @@ static void build_call_fixture(bw_t *w, const call_spec_t *s)
     bw_rec_chars(w, 2u, 2u, "air64-apple-macosx15.0.0");
     emit_extended_types(w);
     emit_attr_blocks_call(w, s);
+    const uint32_t module_values = 2u + s->global_f32;
+    if (s->global_f32) {
+        bw_rec(w, 2u, 7u, (uint64_t[]){ def_off + def_len, 1u, TY_F32, 6u, 0u, 0u, 3u, 0u }, 8u);
+        strcat(blob, "g");
+        def_vid++;
+    }
     for (int i = 0; i < 2; i++) {
         const int is_decl = s->decl_first ? (i == 0) : (i == 1);
         if (is_decl)
@@ -531,8 +585,8 @@ static void build_call_fixture(bw_t *w, const call_spec_t *s)
                                       s->def_attr);
     }
     emit_const_block_call(w, s->entry_params);
-    emit_metadata_block_call(w, s->entry_params, def_vid, 2u, s->arg0_tex_access);
-    emit_body_block_call(w, s, 2u);
+    emit_metadata_block_call(w, s->entry_params, def_vid, module_values, s->arg0_tex_access);
+    emit_body_block_call(w, s, module_values);
     bw_end_block(w, mod);
     emit_strtab_block_call(w, blob);
 }
@@ -717,6 +771,182 @@ static void test_gep_family(void)
     base_spec_local(&s,groups,2,scalar,2); s.entry_type=TY_FUNC_VOID_PTR_I32; s.entry_params=2u;
     run_sem_expect(&s,NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
                    NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,NULL,43u);
+}
+
+static const uint32_t tracks_flags = NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
+    NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI;
+
+static void test_typed_memory(void)
+{
+    cgroup_t groups[] = { grp_benign_decl(), grp_benign_call() };
+    crec_t body[] = { {20u, 3u, {3u, 3u, 0u}, 1u, 1u}, {10u, 0u, {0u}, 0u, 0u} };
+    call_spec_t s;
+    base_spec_local(&s, groups, 2, body, 2);
+    s.entry_type = TY_FUNC_VOID_TYPED_F32_PTR;
+    run_sem_expect(&s, tracks_flags, 0, "load float, ptr addrspace(1) %0, align 4", 0);
+    s.entry_type = TY_FUNC_VOID_TYPED_F32_AS2_PTR;
+    run_sem_expect(&s, tracks_flags, 0, "load float, ptr addrspace(2) %0, align 4", 0);
+    run_sem_expect(&s, tracks_flags & ~NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI,
+                   NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 20u);
+    body[0].ops[2] = 2u;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_MALFORMED, NULL, 20u);
+    body[0].ops[2] = 0u;
+    s.entry_type = TY_FUNC_VOID_PTR;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_MALFORMED, NULL, 20u);
+    body[0] = (crec_t){20u, 4u, {3u, TY_V4F32, 5u, 0u}, 1u, 1u};
+    run_sem_expect(&s, tracks_flags, 0, "load <4 x float>, ptr addrspace(1) %0, align 16", 0);
+    s.entry_type = TY_FUNC_VOID_TYPED_F32_PTR;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 20u);
+}
+
+static void test_abbrev_gep(void)
+{
+    cgroup_t groups[] = { grp_benign_decl(), grp_benign_call() };
+    crec_t body[] = { {43u, 5u, {1u, TY_STRUCT_V4F_I32, 4u, 2u, 3u}, 28u, 1u},
+                      {10u, 0u, {0u}, 0u, 0u} };
+    call_spec_t s;
+    base_spec_local(&s, groups, 2, body, 2);
+    s.entry_type = TY_FUNC_VOID_PTR_I32;
+    s.entry_params = 2u;
+    s.abbrev_gep = 1u;
+    run_sem_expect(&s, tracks_flags, 0,
+                   "getelementptr inbounds { <4 x float>, i32 }, ptr addrspace(1) %0, i32 0, i32 1", 0u);
+    body[0].ops[0] = 2u; /* Standalone nusw cannot be emitted by this subset. */
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, NULL, 43u);
+    body[0].ops[0] = 7u;
+    run_sem_expect(&s, tracks_flags, 0, "getelementptr inbounds nuw", 0u);
+    body[0].ops[4] = 5u;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 43u);
+    body[0].nops = 7u;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT, NULL, 43u);
+}
+
+static void test_float_and_varyings(void)
+{
+    cgroup_t groups[] = { grp_benign_decl(), grp_benign_call() };
+    crec_t body[] = { {8u, 3u, {4u, 6u, 7u}, 7u, 1u},
+                      {2u, 4u, {8u, 5u, 2u, 254u}, 3u, 1u},
+                      {10u, 0u, {0u}, 0u, 0u} };
+    crec_t local[] = { {1u, 1u, {TY_V4F32}, 0u, 0u}, {26u, 0u, {0u}, 0u, 1u},
+                       {1u, 1u, {TY_V4I32}, 0u, 0u}, {2u, 0u, {0u}, 0u, 1u},
+                       {1u, 1u, {TY_V4I32}, 0u, 0u}, {7u, 4u, {2u, 3u, 7u, 2u}, 0u, 1u} };
+    call_spec_t s;
+    base_spec_local(&s, groups, 2, body, 3);
+    s.entry_type = TY_FUNC_VOID_2V4F32;
+    s.entry_params = 2u;
+    s.local_consts = local;
+    s.nlocal_records = 4u;
+    run_sem_expect(&s, tracks_flags, 0,
+                   "shufflevector <4 x float> %0, <4 x float> poison, <4 x i32> zeroinitializer", 0u);
+    run_sem_expect(&s, tracks_flags, 0, "fmul fast <4 x float>", 0u);
+    run_sem_expect(&s, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR,
+                   NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, NULL, 8u);
+    body[1].ops[3] = 256u;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, NULL, 2u);
+    body[1].ops[3] = 254u;
+    local[3] = (crec_t){22u, 4u, {0u, 1u, 2u, 8u}, 0u, 1u};
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 8u);
+    local[3].ops[3] = 7u;
+    run_sem_expect(&s, tracks_flags, 0, "<i32 0, i32 1, i32 2, i32 7>", 0u);
+    local[2].ops[0] = TY_I32;
+    local[3] = (crec_t){26u, 0u, {0u}, 0u, 1u};
+    s.nlocal_records = 6u;
+    body[0].ops[2] = 8u;
+    body[1].ops[0] = 9u;
+    run_sem_expect(&s, tracks_flags, 0, "<i32 0, i32 1, i32 poison, i32 0>", 0u);
+    local[5].ops[2] = 8u; /* A mask lane cannot refer to the aggregate itself. */
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 0u);
+
+    const crec_t scalar[] = { {2u, 3u, {4u, 5u, 4u}, 3u, 1u},
+                              {10u, 0u, {0u}, 0u, 0u} };
+    s.recs = scalar;
+    s.nrecs = 2;
+    s.nlocal_records = 0u;
+    s.entry_type = TY_FUNC_VOID_2F32;
+    run_sem_expect(&s, tracks_flags, 0, "fdiv float %0, %1", 0u);
+    body[0] = (crec_t){28u, 4u, {4u, 5u, 1u, 254u}, 3u, 1u};
+    body[1] = (crec_t){10u, 0u, {0u}, 0u, 0u};
+    s.recs = body;
+    run_sem_expect(&s, tracks_flags, 0, "fcmp fast oeq float %0, %1", 0u);
+    body[0].ops[3] = 256u;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, NULL, 28u);
+    body[0].ops[2] = 32u;
+    body[0].ops[3] = 254u;
+    s.entry_type = TY_FUNC_VOID_2I32;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC, NULL, 28u);
+
+    body[0] = (crec_t){27u, 3u, {4u, 3u, 0u}, 3u, 1u};
+    local[0].ops[0] = TY_PACKED_VARYINGS;
+    local[1].code = 3u;
+    s.recs = body;
+    s.entry_type = TY_FUNC_VOID_V4F32;
+    s.entry_params = 1u;
+    s.nlocal_records = 2u;
+    run_sem_expect(&s, tracks_flags, 0, "insertvalue <{ <4 x float>, <2 x float> }> undef", 0u);
+    body[0].ops[2] = 1u;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 27u);
+    s.entry_type = TY_FUNC_VOID_F32;
+    local[0].ops[0] = TY_PACKED_VARYINGS_3;
+    body[0].ops[2] = 2u;
+    run_sem_expect(&s, tracks_flags, 0,
+                   "insertvalue <{ <4 x float>, <2 x float>, float }> undef, float %0, i32 2", 0u);
+    body[0].ops[2] = 3u;
+    run_sem_expect(&s, tracks_flags, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE, NULL, 27u);
+}
+
+static void test_local_constant_records(void)
+{
+    cgroup_t groups[] = { grp_benign_decl(), grp_benign_call() };
+    const crec_t ret[] = { {10u, 0u, {0u}, 0u, 0u} };
+    call_spec_t s;
+    base_spec_local(&s, groups, 2, ret, 1);
+    crec_t local[NVMTL_AIR_SEM_MAX_EXT_FUNC_CONSTANTS + 2u];
+    local[0] = (crec_t){1u, 1u, {TY_PTR_AS1}, 0u, 0u};
+    local[1] = (crec_t){11u, 3u, {11u, TY_TYPED_PTR_F32, 0u}, 0u, 1u};
+    s.local_consts = local;
+    s.nlocal_records = 2u;
+    s.global_f32 = 1u;
+    bw_t w;
+    build_call_fixture(&w, &s);
+    static nvmtl_air_sem_module_t module;
+    nvmtl_air_decode_info_t info;
+    nvmtl_air_decode_error_t err;
+    int rc = decode_call_local(&w, tracks_flags, &info, &module, &err);
+    EQ(rc, NVMTL_AIR_DECODE_OK);
+    if (rc == NVMTL_AIR_DECODE_OK) {
+        const nvmtl_air_sem_const_t *cast = &module.constants[module.const_count - 1u];
+        EQ(cast->kind, NVMTL_AIR_SEM_CONST_CAST);
+        EQ(cast->type_id, TY_PTR_AS1);
+        EQ(cast->source_type_id, TY_TYPED_PTR_F32);
+        EQ(cast->source_value_id, 0u);
+        EQ(cast->executable, 0u);
+    }
+    local[1].ops[2] = 1000u;
+    build_call_fixture(&w, &s);
+    EQ(decode_call_local(&w, tracks_flags, &info, &module, &err), NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE);
+    EQ(err.block_id, 11u);
+    EQ(err.record_code, 11u);
+    local[1].ops[2] = 0u;
+    local[0].ops[0] = TY_TYPED_PTR_F32_AS2;
+    build_call_fixture(&w, &s);
+    EQ(decode_call_local(&w, tracks_flags, &info, &module, &err), NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC);
+    EQ(err.record_code, 11u);
+
+    s.global_f32 = 0u;
+    local[0].ops[0] = TY_I32;
+    for (uint32_t i = 1u; i < sizeof local / sizeof local[0]; i++)
+        local[i] = (crec_t){4u, 1u, {i * 2u}, 0u, 1u};
+    s.nlocal_records = NVMTL_AIR_SEM_MAX_EXT_FUNC_CONSTANTS + 1u;
+    run_sem_expect(&s, tracks_flags, 0, "ret void", 0u);
+    s.nlocal_records++;
+    build_call_fixture(&w, &s);
+    EQ(decode_call_local(&w, tracks_flags, &info, &module, &err), NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT);
+    EQ(err.block_id, 11u);
+    EQ(err.record_code, 4u);
+    s.nlocal_records = NVMTL_AIR_SEM_MAX_FUNC_CONSTANTS + 2u;
+    build_call_fixture(&w, &s);
+    EQ(decode_call_local(&w, NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR, &info, &module, &err),
+       NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT);
 }
 
 static void test_phi_diamond_family(void)
@@ -1061,6 +1291,10 @@ int main(void) {
     test_cmp2_family();
     test_select_family();
     test_gep_family();
+    test_typed_memory();
+    test_abbrev_gep();
+    test_float_and_varyings();
+    test_local_constant_records();
     test_phi_diamond_family();
     test_texture_call_family();
     test_gateway_options_family();
