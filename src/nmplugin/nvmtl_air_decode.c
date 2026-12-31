@@ -2846,13 +2846,15 @@ static uint32_t nv_sem_type_bit_width(const nvmtl_air_sem_module_t *mod, uint32_
     if (tid >= mod->type_count) return 0u;
     const nvmtl_air_sem_type_t *t = &mod->types[tid];
     if (t->kind == NVMTL_AIR_SEM_TYPE_INTEGER) return t->int_bits;
-    if (t->kind == NVMTL_AIR_SEM_TYPE_FLOAT) return t->float_bits;
+    if (t->kind == NVMTL_AIR_SEM_TYPE_FLOAT || t->kind == NVMTL_AIR_SEM_TYPE_HALF)
+        return t->float_bits;
     if (t->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
         if (t->elem_type >= mod->type_count) return 0u;
         const nvmtl_air_sem_type_t *e = &mod->types[t->elem_type];
         uint32_t eb = 0u;
         if (e->kind == NVMTL_AIR_SEM_TYPE_INTEGER) eb = e->int_bits;
-        else if (e->kind == NVMTL_AIR_SEM_TYPE_FLOAT) eb = e->float_bits;
+        else if (e->kind == NVMTL_AIR_SEM_TYPE_FLOAT || e->kind == NVMTL_AIR_SEM_TYPE_HALF)
+            eb = e->float_bits;
         else return 0u;
         if (eb == 0u || t->elem_count == 0u ||
             t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES)
@@ -6229,6 +6231,35 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
                                NV_BLOCK_CONSTANTS, rec->code, bit_off);
         const nvmtl_air_sem_type_t *t = &sem->mod.types[sem->current_const_type];
+        if (t->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+            if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR) ||
+                !t->is_packed || t->is_named || t->field_count == 0u ||
+                t->field_count > 2u)
+                return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                   NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            uint32_t width = 0u;
+            for (uint32_t i = 0u; i < t->field_count; i++) {
+                const uint32_t ftid = t->field_types[i];
+                if (ftid >= sem->mod.type_count)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                       NV_BLOCK_CONSTANTS, rec->code, bit_off);
+                const nvmtl_air_sem_type_t *ft = &sem->mod.types[ftid];
+                uint32_t fw = nv_sem_type_bit_width(&sem->mod, ftid);
+                if (ft->kind != NVMTL_AIR_SEM_TYPE_FLOAT &&
+                    ft->kind != NVMTL_AIR_SEM_TYPE_HALF &&
+                    ft->kind != NVMTL_AIR_SEM_TYPE_VECTOR)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                       NV_BLOCK_CONSTANTS, rec->code, bit_off);
+                if (fw == 0u || width > UINT32_MAX - fw)
+                    return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                                       NV_BLOCK_CONSTANTS, rec->code, bit_off);
+                width += fw;
+            }
+            rc = nv_sem_add_const(s, NVMTL_AIR_SEM_CONST_NULL,
+                                  sem->current_const_type, width, 0u, 0);
+            if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
+            return NVMTL_AIR_DECODE_OK;
+        }
         if (t->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
             if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
                 return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
@@ -9135,6 +9166,10 @@ static int nv_tb_type(nv_text_t *tb, const nvmtl_air_sem_module_t *mod, uint32_t
         if (t->float_bits != 32u) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_puts(tb, "float");
         return NVMTL_AIR_DECODE_OK;
+    case NVMTL_AIR_SEM_TYPE_HALF:
+        if (t->float_bits != 16u) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        nv_tb_puts(tb, "half");
+        return NVMTL_AIR_DECODE_OK;
     case NVMTL_AIR_SEM_TYPE_VECTOR: {
         if (t->elem_count == 0u || t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
@@ -9142,6 +9177,7 @@ static int nv_tb_type(nv_text_t *tb, const nvmtl_air_sem_module_t *mod, uint32_t
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         const nvmtl_air_sem_type_t *et = &mod->types[t->elem_type];
         if (et->kind != NVMTL_AIR_SEM_TYPE_FLOAT &&
+            et->kind != NVMTL_AIR_SEM_TYPE_HALF &&
             et->kind != NVMTL_AIR_SEM_TYPE_INTEGER)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_printf(tb, "<%u x ", t->elem_count);
@@ -9151,18 +9187,40 @@ static int nv_tb_type(nv_text_t *tb, const nvmtl_air_sem_module_t *mod, uint32_t
         return NVMTL_AIR_DECODE_OK;
     }
     case NVMTL_AIR_SEM_TYPE_STRUCT: {
-        /* Item 384 (ported canonical Item 327): only the guarded unpacked
-         * anonymous two-field vec4f32 aggregate is representable in text. */
-        if (!nv_sem_type_is_struct2vec4f32(mod, tid))
-            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-        nv_tb_puts(tb, "<{ ");
-        for (uint32_t i = 0; i < t->field_count; i++) {
-            if (i) nv_tb_puts(tb, ", ");
-            if (nv_tb_type(tb, mod, t->field_types[i]))
-                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        /* Bounded anonymous shader aggregates used by the native graphics path. */
+        if (nv_sem_type_is_struct2vec4f32(mod, tid)) {
+            nv_tb_puts(tb, "<{ ");
+            for (uint32_t i = 0; i < t->field_count; i++) {
+                if (i) nv_tb_puts(tb, ", ");
+                if (nv_tb_type(tb, mod, t->field_types[i]))
+                    return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            }
+            nv_tb_puts(tb, " }>");
+            return NVMTL_AIR_DECODE_OK;
         }
-        nv_tb_puts(tb, " }>");
-        return NVMTL_AIR_DECODE_OK;
+        if (t->is_packed && t->field_count > 0u && t->field_count <= 2u && !t->is_named) {
+            nv_tb_puts(tb, "<{ ");
+            for (uint32_t i = 0u; i < t->field_count; i++) {
+                const uint32_t ftid = t->field_types[i];
+                if (ftid >= mod->type_count) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+                const nvmtl_air_sem_type_t *ft = &mod->types[ftid];
+                const int is_vec4_half = (ft->kind == NVMTL_AIR_SEM_TYPE_VECTOR &&
+                                          ft->elem_count == 4u &&
+                                          ft->elem_type < mod->type_count &&
+                                          mod->types[ft->elem_type].kind == NVMTL_AIR_SEM_TYPE_HALF &&
+                                          mod->types[ft->elem_type].float_bits == 16u);
+                if (ft->kind != NVMTL_AIR_SEM_TYPE_FLOAT &&
+                    ft->kind != NVMTL_AIR_SEM_TYPE_HALF &&
+                    !nv_sem_type_is_vec4f32(mod, ftid) &&
+                    !is_vec4_half)
+                    return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+                if (i) nv_tb_puts(tb, ", ");
+                if (nv_tb_type(tb, mod, ftid)) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+            }
+            nv_tb_puts(tb, " }>");
+            return NVMTL_AIR_DECODE_OK;
+        }
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     }
     case NVMTL_AIR_SEM_TYPE_ARRAY: {
         if (t->array_len == 0u || t->array_len > NVMTL_AIR_SEM_MAX_VEC_LANES ||
@@ -9302,6 +9360,14 @@ static int nv_tb_const(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
     }
     if (!c->executable) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if (c->kind == NVMTL_AIR_SEM_CONST_NULL) {
+        if (t->kind == NVMTL_AIR_SEM_TYPE_STRUCT && !t->is_named &&
+            t->is_packed && t->field_count > 0u && t->field_count <= 2u &&
+            c->bits == 0u) {
+            int rc = nv_tb_type(tb, mod, c->type_id);
+            if (rc) return rc;
+            nv_tb_puts(tb, " zeroinitializer");
+            return NVMTL_AIR_DECODE_OK;
+        }
         if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER) {
             int rc = nv_tb_type(tb, mod, c->type_id);
             if (rc) return rc;

@@ -263,13 +263,28 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
             }
         }
     } else {
-        if (g->num_outputs != 1u || g->num_inputs > 1u ||
-            g->scratch_bytes_per_wave != 0u ||
+        uint32_t active_rts = 0u;
+        int col_fmt_ok = 1;
+        for (uint32_t rt = 0u; rt < 8u; rt++) {
+            const uint32_t cf = (g->spi_shader_col_format >> (rt * 4u)) & 0xFu;
+            const uint32_t cm = (g->cb_shader_mask >> (rt * 4u)) & 0xFu;
+            if (cf == 0u && cm == 0u) continue;
+            if (cf != 4u || cm != 0xFu) {
+                col_fmt_ok = 0;
+                break;
+            }
+            active_rts++;
+        }
+        const int allow_agg_scratch = (g->n_buffers == 0u && g->num_inputs == 0u &&
+                                       g->scratch_bytes_per_wave <= 1024u);
+        if (g->num_outputs == 0u || g->num_outputs > 2u ||
+            !col_fmt_ok || active_rts != g->num_outputs ||
+            g->num_inputs > 1u ||
+            (g->scratch_bytes_per_wave != 0u && !allow_agg_scratch) ||
             g->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
-            g->spi_shader_col_format != 4u || g->cb_shader_mask != 0xFu ||
             g->n_buffers > 1u || g->n_arg_slots != g->n_buffers) {
             snprintf(err, err_len,
-                     "strict graphics fragment stage requires RT0 FP16_ABGR with zero or one guarded interpolated input/buffer");
+                     "strict graphics fragment stage requires 1-2 FP16_ABGR render targets with zero or one guarded interpolated input/buffer");
             return 0;
         }
         if (g->num_inputs == 1u) {
