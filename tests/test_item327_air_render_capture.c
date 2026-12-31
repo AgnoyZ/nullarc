@@ -1430,6 +1430,99 @@ static int compile_real(const char *root, const char *dylib, const char *tag,
     return rc;
 }
 
+/* Original synthetic AIR for a live varying preceded by an unused position. */
+static void make_fragment_with_unused_position(spec_t *s, const char *entry,
+                                               item327_handles_t *h)
+{
+    make_item327_ps_interp_h(s, entry, h);
+    ty_t *fn = &s->types[s->fn_ty];
+    fn->nparams = 2u;
+    fn->params[1] = fn->params[0];
+    s->nmd = h->ps_m_arg;
+    mconst_int(s, (uint32_t)h->t_i32, 1);
+    int32_t one = md_val(s, (uint32_t)h->t_i32, 2u);
+    int32_t pos = md_str(s, "air.position");
+    int32_t linear = md_str(s, "air.no_perspective");
+    int32_t name = md_str(s, "unused_pos");
+    int32_t unused = md_str(s, "air.arg_unused");
+    int32_t key = md_str(s, "generated(5colorDv4_f)");
+    int32_t position = md_node(s, (int32_t[]){
+        h->ps_m_v0, pos, h->ps_s_center, linear, h->s_tk, h->s_f4, h->s_an, name, unused
+    }, 9u);
+    h->ps_m_arg = md_node(s, (int32_t[]){
+        one, h->ps_s_fi, key, h->ps_s_center, h->ps_s_persp, h->s_tk, h->s_f4, h->s_an, h->ps_s_col
+    }, 9u);
+    h->ps_m_inputs = md_node(s, (int32_t[]){ position, h->ps_m_arg }, 2u);
+    int32_t function = md_val(s, (uint32_t)s->fn_ty, 0u);
+    int32_t stage = md_node(s, (int32_t[]){ function, h->ps_m_outputs, h->ps_m_inputs }, 3u);
+    s->md[md_next(s)] = (md_t){ .kind = MDK_NAME, .str = "air.fragment" };
+    s->md[md_next(s)] = (md_t){ .kind = MDK_NAMED, .nops = 1u, .ops = { stage } };
+}
+
+static void test_fragment_with_unused_position(const char *root, const char *dylib,
+                                                const nvsc_fixture_t *vs)
+{
+    const char *entry = "fixture_position_varying";
+    const uint32_t stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
+    spec_t s;
+    item327_handles_t h;
+    fixture_t fx;
+    make_fragment_with_unused_position(&s, entry, &h);
+    build_fixture(&s, &fx);
+    nvsc_fixture_t cold = {0}, warm = {0};
+    nvmtl_air_strict_compile_result_t cr;
+    compile_real(root, dylib, "fragment_position", &fx, stage, entry, &cr, &cold);
+    CHECK_EQ(cr.text.gw.source, NVMTL_AIR_GATEWAY_SOURCE_COLD);
+    CHECK_EQ(cr.graphics.wave_size, 32u);
+    CHECK(cr.graphics.isa_bytes > 0u);
+    CHECK_EQ(cr.graphics.num_inputs, 1u);
+    CHECK_EQ(cr.graphics.num_outputs, 1u);
+    CHECK_EQ(cr.graphics.n_arg_slots, 0u);
+    CHECK_EQ(cr.graphics.n_buffers, 0u);
+    CHECK_EQ(cr.graphics.user_sgprs, 0u);
+    CHECK_EQ(cr.graphics.spi_ps_input_ena, 2u);
+    CHECK_EQ(cr.graphics.spi_ps_input_addr, 2u);
+    CHECK_EQ(cr.graphics.spi_baryc_cntl, 0x20000u);
+    CHECK_EQ(cr.graphics.cb_shader_mask, 0xfu);
+    nvmtl_air_strict_compile_result_free(&cr);
+
+    compile_real(root, dylib, "fragment_position", &fx, stage, entry, &cr, &warm);
+    CHECK_EQ(cr.text.gw.source, NVMTL_AIR_GATEWAY_SOURCE_WARM);
+    CHECK_EQ(warm.len, cold.len);
+    CHECK(memcmp(warm.data, cold.data, cold.len) == 0);
+    nvmtl_air_strict_compile_result_free(&cr);
+
+    char error[256];
+    nvmtl_air_render_pipeline_t *pipeline = NULL;
+    CHECK_EQ(nvmtl_air_render_pipeline_create(vs->data, vs->len, warm.data, warm.len,
+                                              &pipeline, error, sizeof error), NVMTL_AIR_RENDER_OK);
+    nvmtl_air_render_pipeline_destroy(pipeline);
+
+    for (unsigned i = 0; i < 7u; ++i) {
+        make_fragment_with_unused_position(&s, entry, &h);
+        md_t *varying = &s.md[h.ps_m_arg];
+        md_t *position = &s.md[s.md[h.ps_m_inputs].ops[0]];
+        switch (i) {
+        case 0: s.md[varying->ops[1]].str = "air.buffer"; break;
+        case 1: s.md[varying->ops[4]].str = "air.no_perspective"; break;
+        case 2: s.md[varying->ops[2]].str = "generated(4otherDv4_f)"; break;
+        case 3: position->nops--; break;
+        case 4: s.ret_rel = 2u; break; /* Return position instead of the varying. */
+        default: break;
+        }
+        build_fixture(&s, &fx);
+        const uint32_t requested = i == 5u ? NVMTL_AIR_GATEWAY_STAGE_VERTEX : stage;
+        if (i == 6u) fx.data[0] = 0;
+        set_frontend_env(dylib);
+        CHECK(nvmtl_air_strict_compile_expected(fx.data, fx.size, requested, entry,
+                                                NULL, 0u, &cr) != NVMTL_AIR_GATEWAY_OK);
+        CHECK(cr.text.gw.text == NULL && cr.graphics.isa == NULL);
+        CHECK_EQ(g_dlopen_calls, 0);
+        CHECK_EQ(g_forbidden_calls, 0);
+        nvmtl_air_strict_compile_result_free(&cr);
+    }
+}
+
 static void test_real_mesa(const char *root, const char *dylib)
 {
     set_frontend_env(dylib);
@@ -1448,6 +1541,7 @@ static void test_real_mesa(const char *root, const char *dylib)
                  "item327_vs_interp", &cvs, &bvs);
     compile_real(root, dylib, "real_ps_interp", &ps, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
                  "item327_ps_interp", &cps, &bps);
+    test_fragment_with_unused_position(root, dylib, &bvs);
 
     CHECK_HAS(cvs.text.gw.text, "insertvalue <{ <4 x float>, <4 x float> }> undef");
     CHECK_HAS(cvs.text.gw.text, "ret <{ <4 x float>, <4 x float> }> %8");
