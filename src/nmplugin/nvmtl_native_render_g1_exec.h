@@ -183,6 +183,11 @@ typedef enum {
 
 /* ---- Stage 3 Phase 9 Compatible GFX11 VS/PS Shader Metadata ------------------------------------------------------ */
 
+typedef enum {
+    NVMTL_G1_VS_USER_DATA_LEGACY = 0,
+    NVMTL_G1_VS_USER_DATA_MATRIX_VERTEX_INPUT_TABLE = 1
+} nvmtl_g1_vs_user_data_layout;
+
 /* Mirrors the VS register metadata exported by tools/stage3_air_nir_poc/air_nir_abi.h (Phase 9)
  * so compiled AIR->NIR->ACO NGG-VS shaders plug directly into the G1a/G1b executor with zero translation. */
 typedef struct {
@@ -199,6 +204,7 @@ typedef struct {
     uint32_t vs_has_attr_ring;       /* 1 if shader writes to GFX11 SPI attribute ring */
     uint32_t user_sgpr_count;        /* Expected user SGPR count (0..16) */
     uint32_t scratch_bytes_per_wave; /* Per-wave scratch requirement in bytes (256B multiple when RSRC2.SCRATCH_EN=1) */
+    nvmtl_g1_vs_user_data_layout user_data_layout;
 } nvmtl_g1_exec_vs_shader;
 
 /* Mirrors the PS register metadata exported by tools/stage3_air_nir_poc/air_nir_abi.h (Phase 9). */
@@ -251,6 +257,7 @@ typedef struct {
     uint64_t set0_table_va;          /* Optional VMID B Set-0 descriptor table VA (if 0, inline T#/S# or default) */
     int      emit_inline_tex_sgprs;  /* 1 = pack P2 8-dw T# + 4-dw S# directly into PS USER_DATA_0..11 (G0.5 style) */
     uint64_t vs_direct_buffer_va[3]; /* Strict AIR VS buffer addresses for USER_DATA_GS[0..5] */
+    uint64_t vs_vertex_input_table_va; /* 16-byte-aligned table GPU VA for the matrix/table layout */
 } nvmtl_g1_exec_draw_aux;
 
 /* Full execution inputs for one G1 compositor pass. */

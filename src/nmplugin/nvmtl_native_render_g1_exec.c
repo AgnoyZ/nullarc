@@ -11,6 +11,7 @@
  * ZERO Mesa runtime, ZERO IOKit calls, ZERO live GPU submissions.
  */
 #include "nvmtl_native_render_g1_exec.h"
+#include "nvmtl_air_nir_abi.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -142,6 +143,13 @@ static int g1_is_valid_va(uint64_t va, uint32_t align)
     if (align > 1u && (va & ((uint64_t)align - 1ull)) != 0ull) return 0;
     const uint64_t upper = va >> 47;
     return (upper == 0ull || upper == 0x1FFFFull);
+}
+
+static int g1_is_valid_va_span(uint64_t va, uint32_t align, uint32_t bytes)
+{
+    const uint64_t last = bytes - 1u;
+    return g1_is_valid_va(va, align) && va <= UINT64_MAX - last &&
+           g1_is_valid_va(va + last, 1u);
 }
 
 static int g1_is_valid_attr_ring(uint64_t va, uint32_t bytes)
@@ -1101,6 +1109,10 @@ static nvmtl_g1_exec_status g1_validate_vs_meta(const nvmtl_g1_exec_vs_shader *v
     if (vs->user_sgpr_count > NVMTL_G1_EXEC_MAX_USER_SGPRS) return NVMTL_G1_EXEC_ERR_SHADER_META;
     if ((vs->spi_shader_pos_format & 0xFu) == 0u) return NVMTL_G1_EXEC_ERR_SHADER_META;
     if (vs->vs_param_exports > 32u) return NVMTL_G1_EXEC_ERR_SHADER_META;
+    if (vs->user_data_layout != NVMTL_G1_VS_USER_DATA_LEGACY &&
+        (vs->user_data_layout != NVMTL_G1_VS_USER_DATA_MATRIX_VERTEX_INPUT_TABLE ||
+         vs->user_sgpr_count != 8u || vs->vs_has_attr_ring != 1u || vs->vs_param_exports != 1u))
+        return NVMTL_G1_EXEC_ERR_SHADER_META;
     const int rsrc_scratch = ((vs->rsrc2 & NVMTL_G1_RSRC2_SCRATCH_EN) != 0u);
     if (rsrc_scratch && (vs->scratch_bytes_per_wave == 0u ||
                          (vs->scratch_bytes_per_wave & (NVMTL_G1_SCRATCH_WAVESIZE_GRANULARITY - 1u)) != 0u))
@@ -1471,7 +1483,14 @@ static nvmtl_g1_exec_status g1_emit_vs_user_data(nvmtl_gfx11_ib *ib,
         }
     }
 
-    if (vs->user_sgpr_count == 10u && vs->vs_has_attr_ring) {
+    if (vs->user_data_layout == NVMTL_G1_VS_USER_DATA_MATRIX_VERTEX_INPUT_TABLE) {
+        ud[0] = (uint32_t)aux->vs_ubo_va;
+        ud[1] = (uint32_t)(aux->vs_ubo_va >> 32);
+        memcpy(ud + 2u, attr_vdesc, 4u * sizeof *ud);
+        ud[6] = (uint32_t)aux->vs_vertex_input_table_va;
+        ud[7] = (uint32_t)(aux->vs_vertex_input_table_va >> 32);
+        cnt = 8u;
+    } else if (vs->user_sgpr_count == 10u && vs->vs_has_attr_ring) {
         /* Three direct buffer addresses followed by the attribute-ring V#. */
         for (uint32_t i = 0; i < 3u; i++) {
             const uint64_t va = aux->vs_direct_buffer_va[i];
@@ -1674,7 +1693,8 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_pass(nvmtl_gfx11_ib *ib,
     uint32_t max_scratch_per_wave = 0u;
     int any_shader_scratch = 0;
     if (res->verdict.requires_clear_draw) {
-        if (g1_validate_vs_meta(&input->shaders->quad_vs) != NVMTL_G1_EXEC_OK ||
+        if (input->shaders->quad_vs.user_data_layout != NVMTL_G1_VS_USER_DATA_LEGACY ||
+            g1_validate_vs_meta(&input->shaders->quad_vs) != NVMTL_G1_EXEC_OK ||
             g1_validate_ps_meta(&input->shaders->solid_ps) != NVMTL_G1_EXEC_OK) {
             res->status = NVMTL_G1_EXEC_ERR_SHADER_META;
             return res->status;
@@ -1701,7 +1721,17 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_pass(nvmtl_gfx11_ib *ib,
             res->status = NVMTL_G1_EXEC_ERR_SHADER_META;
             return res->status;
         }
-        if (vs->user_sgpr_count == 10u && vs->vs_has_attr_ring) {
+        if (vs->user_data_layout == NVMTL_G1_VS_USER_DATA_MATRIX_VERTEX_INPUT_TABLE) {
+            const nvmtl_g1_exec_draw_aux *aux = input->draw_aux ? &input->draw_aux[i] : NULL;
+            if (d->pipeline.archetype != NVMTL_G1_SHADER_AIR_NIR_GFX || !aux ||
+                !g1_is_valid_va_span(aux->vs_ubo_va, 16u, 64u) ||
+                !g1_is_valid_va_span(aux->vs_vertex_input_table_va,
+                                     NULLARC_AIR_NIR_VERTEX_INPUT_DESC_BYTES,
+                                     NULLARC_AIR_NIR_VERTEX_INPUT_TABLE_BYTES)) {
+                res->status = NVMTL_G1_EXEC_ERR_SHADER_META;
+                return res->status;
+            }
+        } else if (vs->user_sgpr_count == 10u && vs->vs_has_attr_ring) {
             const nvmtl_g1_exec_draw_aux *aux = input->draw_aux ? &input->draw_aux[i] : NULL;
             if (d->pipeline.archetype != NVMTL_G1_SHADER_AIR_NIR_GFX ||
                 vs->vs_param_exports != 1u || !aux ||

@@ -280,9 +280,10 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
     }
     const int direct_vs = stage == NVMTL_AIR_NVSC_STAGE_VERTEX &&
                           info->n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS;
+    const int attribute_vs = stage == NVMTL_AIR_NVSC_STAGE_VERTEX && info->num_inputs != 0u;
     if (info->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || info->arg_buffer_bytes != 0u ||
         info->n_scalars != 0u || (info->n_buffers > 1u && !direct_vs) ||
-        info->n_arg_slots != info->n_buffers) {
+        info->n_arg_slots != info->n_buffers + (uint32_t)attribute_vs) {
         rp_err(err, err_len, "graphics NVSC ABI is not the guarded direct layout");
         return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
     }
@@ -301,7 +302,9 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
     }
     if (stage == NVMTL_AIR_NVSC_STAGE_VERTEX) {
         if ((info->spi_shader_pos_format & 0xFu) == 0u ||
-            info->num_inputs != 0u ||
+            (attribute_vs && (info->num_inputs != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT ||
+                              info->n_buffers != 1u || info->vs_param_exports != 1u ||
+                              info->spi_shader_pos_format != 4u)) ||
             info->spi_ps_input_cntl_count != 0u ||
             info->num_outputs < 1u || info->num_outputs > 2u ||
             info->vs_param_exports > 1u) {
@@ -328,9 +331,11 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
             const uint32_t ring_offset = 2u * info->n_buffers;
             if (info->vs_has_attr_ring != 1u || info->attr_ring_sgpr_offset != ring_offset ||
                 info->num_outputs != 2u || (!direct_vs && info->n_buffers != 1u) ||
-                info->user_sgprs != ring_offset + 4u ||
+                info->user_sgprs != ring_offset + (attribute_vs ? 6u : 4u) ||
                 (direct_vs && (info->scratch_bytes_per_wave > NVMTL_AIR_RENDER_DIRECT_VS_MAX_SCRATCH ||
                                info->scratch_bytes_per_wave % 256u != 0u)) ||
+                (attribute_vs && (info->scratch_bytes_per_wave > NVMTL_AIR_RENDER_ATTRIBUTE_VS_MAX_SCRATCH ||
+                                  info->scratch_bytes_per_wave % 256u != 0u)) ||
                 info->spi_vs_out_config != 0u || info->pa_cl_vs_out_cntl != 0u) {
                 rp_err(err, err_len,
                        "graphics NVSC interpolated vertex stage attribute-ring/export/USER_DATA layout is invalid");
@@ -382,8 +387,10 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         info->buffer_flags[i] = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_BUFFER_FLAGS + i * 4u);
         const uint32_t bparam = rp_get32(nvsc + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM + i * 4u);
         const uint32_t want_size = direct_vs ? nvmtl_air_render_direct_vs_buffer_size(i) :
+                                   attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_SIZE :
                                    (info->vs_param_exports == 1u ? 32u : 16u);
-        const uint32_t want_align = direct_vs ? nvmtl_air_render_direct_vs_buffer_align(i) : 16u;
+        const uint32_t want_align = direct_vs ? nvmtl_air_render_direct_vs_buffer_align(i) :
+                                    attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN : 16u;
         if (i >= info->n_buffers) {
             if ((bparam | info->buffer_binding[i] | info->buffer_access[i] |
                  info->buffer_type_size[i] | info->buffer_type_align[i] |
@@ -392,8 +399,9 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
                 return NVMTL_AIR_RENDER_ERR_NVSC_FIELD;
             }
         } else {
-            if (bparam != (direct_vs ? i : 0u) ||
+            if (bparam != (direct_vs ? i : attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_PARAM : 0u) ||
                 (direct_vs && info->buffer_binding[i] != i) ||
+                (attribute_vs && info->buffer_binding[i] != NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_BINDING) ||
                 info->buffer_binding[i] >= NULLARC_AIR_NIR_MAX_BUFFERS ||
                 info->buffer_access[i] != NVMTL_AIR_NVSC_ACCESS_READ ||
                 info->buffer_type_size[i] != want_size ||
@@ -447,6 +455,11 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
             rp_err(err, err_len, "graphics NVSC buffer argument slot is not the direct 2-word slot");
             return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
         }
+    }
+    if (attribute_vs && (slots[1].kind != NULLARC_AIR_NIR_SLOT_VERTEX_INPUT_TABLE ||
+                         slots[1].index != 0u || slots[1].offset != 6u || slots[1].size != 2u)) {
+        rp_err(err, err_len, "graphics NVSC vertex input table slot is invalid");
+        return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
     }
 
     uint8_t *isa = (uint8_t *)malloc(isa_len);
@@ -568,7 +581,7 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
                               info.vs.num_outputs == 2u &&
                               info.vs.vs_has_attr_ring == 1u &&
                               info.vs.attr_ring_sgpr_offset == 2u &&
-                              info.vs.user_sgprs == 6u &&
+                              info.vs.user_sgprs == (info.vs.num_inputs ? 8u : 6u) &&
                               info.vs.n_buffers == 1u &&
                               info.ps.num_inputs == 1u &&
                               info.ps.n_buffers == 0u &&
@@ -667,11 +680,18 @@ typedef struct {
     uint64_t base;
 } rp_binding_t;
 
+_Static_assert(sizeof(nullarc_air_nir_vertex_input_desc) == NULLARC_AIR_NIR_VERTEX_INPUT_DESC_BYTES &&
+               offsetof(nullarc_air_nir_vertex_input_desc, stride) == 8u &&
+               offsetof(nullarc_air_nir_vertex_input_desc, offset) == 12u,
+               "vertex input table must match the compiler's fetch ABI");
+
 struct nvmtl_air_render_capture {
     rp_pipeline_t *pipeline;
     rp_resource_t resources[NVMTL_AIR_RENDER_MAX_RESOURCES];
     rp_binding_t vbinds[NVMTL_AIR_RENDER_MAX_BINDINGS];
     rp_binding_t fbinds[NVMTL_AIR_RENDER_MAX_BINDINGS];
+    rp_binding_t attribute_binds[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
+    uint32_t attribute_strides[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
     int pass_begin;
     int ended;
     uint64_t target_rid;
@@ -710,6 +730,33 @@ static const rp_resource_t *rp_resource_find_const(const rp_resource_t *res, uin
 static int rp_resource_live(const rp_resource_t *r)
 {
     return r && r->used && (r->app_live || r->refs > 0u);
+}
+
+static uint32_t rp_attribute_size(uint32_t location)
+{
+    return location == 0u ? 16u : 8u;
+}
+
+static int rp_attribute_stride_valid(uint32_t location, uint32_t stride)
+{
+    return stride >= rp_attribute_size(location) &&
+           stride <= NVMTL_AIR_RENDER_ATTRIBUTE_MAX_STRIDE && (stride & 3u) == 0u;
+}
+
+static int rp_attribute_span_valid(uint64_t base, uint64_t offset, uint64_t length,
+                                   uint64_t required)
+{
+    if (base == 0u || ((base | offset) & 3u) != 0u || length > UINT64_MAX - base ||
+        offset > length || required == 0u || required > length - offset) return 0;
+    const uint64_t upper = base >> 47u;
+    return (upper == 0u || upper == 0x1ffffu) &&
+           ((base + offset + required - 1u) >> 47u) == upper;
+}
+
+static uint64_t rp_vertex_input_table_va(uint32_t draw_index)
+{
+    return NVMTL_AIR_RENDER_CAPTURE_VERTEX_INPUT_TABLE_VA +
+           (uint64_t)draw_index * NULLARC_AIR_NIR_VERTEX_INPUT_TABLE_BYTES;
 }
 
 int nvmtl_air_render_capture_create(nvmtl_air_render_capture_t **out,
@@ -964,6 +1011,28 @@ int nvmtl_air_render_capture_bind_buffer(nvmtl_air_render_capture_t *c,
     return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
 }
 
+int nvmtl_air_render_capture_bind_vertex_attribute(nvmtl_air_render_capture_t *c,
+                                                   uint32_t location, uint64_t resource_id,
+                                                   uint32_t offset, uint32_t stride,
+                                                   char *err, size_t err_len)
+{
+    if (err && err_len) err[0] = 0;
+    if (!c) return NVMTL_AIR_RENDER_ERR_ARG;
+    if (c->ended) return NVMTL_AIR_RENDER_ERR_ENDED;
+    if (location >= NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) {
+        rp_err(err, err_len, "vertex attribute location %u is out of range", location);
+        return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
+    }
+    if (!rp_attribute_stride_valid(location, stride)) {
+        rp_err(err, err_len, "vertex attribute %u stride %u is invalid", location, stride);
+        return NVMTL_AIR_RENDER_ERR_BIND_ALIGN;
+    }
+    const int rc = rp_bind(c->attribute_binds, c->resources, location, resource_id,
+                           offset, 0u, err, err_len);
+    if (rc == NVMTL_AIR_RENDER_OK) c->attribute_strides[location] = stride;
+    return rc;
+}
+
 static int rp_unbind(rp_binding_t *binds, rp_resource_t *res, uint32_t index,
                      char *err, size_t err_len)
 {
@@ -1129,7 +1198,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     for (uint32_t i = 0; i < rec.vertex_buffer_count; i++) {
         const uint32_t bidx = p->info.vs.buffer_binding[i];
         const uint32_t align = p->info.vs.buffer_type_align[i];
-        const uint32_t elements = i == 2u ? 1u : vertex_count;
+        const uint32_t elements = (i == 2u || p->info.vs.num_inputs != 0u) ? 1u : vertex_count;
         const uint64_t required = (uint64_t)p->info.vs.buffer_type_size[i] * elements;
         if (bidx >= NVMTL_AIR_RENDER_MAX_BINDINGS || !c->vbinds[bidx].bound) {
             rp_err(err, err_len, "required vertex buffer (Metal binding %u) is unbound", bidx);
@@ -1165,6 +1234,38 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     rec.vertex_offset = rec.vertex_buffers[0].offset;
     rec.vertex_length = rec.vertex_buffers[0].length;
     rec.vertex_required = rec.vertex_buffers[0].required;
+
+    rp_resource_t *attribute_resources[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
+    for (uint32_t i = 0; i < p->info.vs.num_inputs; i++) {
+        const rp_binding_t *binding = &c->attribute_binds[i];
+        if (!binding->bound) {
+            rp_err(err, err_len, "required vertex attribute %u is unbound", i);
+            return NVMTL_AIR_RENDER_ERR_BIND_UNBOUND;
+        }
+        rp_resource_t *resource = rp_resource_find(c->resources, binding->resource_id);
+        if (!rp_resource_live(resource) || binding->base != resource->base ||
+            binding->length != resource->length) {
+            rp_err(err, err_len, "vertex attribute %u backing resource is not live", i);
+            return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
+        }
+        const uint32_t stride = c->attribute_strides[i];
+        const uint64_t required = (uint64_t)(vertex_count - 1u) * stride + rp_attribute_size(i);
+        if (!rp_attribute_stride_valid(i, stride) || ((binding->base | binding->offset) & 3u) != 0u) {
+            rp_err(err, err_len, "vertex attribute %u has invalid stride or alignment", i);
+            return NVMTL_AIR_RENDER_ERR_BIND_ALIGN;
+        }
+        if (!rp_attribute_span_valid(binding->base, binding->offset, binding->length, required)) {
+            rp_err(err, err_len, "vertex attribute %u fetch exceeds the bound address range", i);
+            return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
+        }
+        attribute_resources[i] = resource;
+        rec.vertex_attributes[i] = (nvmtl_air_render_vertex_buffer_t){
+            i, binding->resource_id, binding->base, binding->offset, binding->length, required
+        };
+        rec.vertex_input_table[i] = (nullarc_air_nir_vertex_input_desc){
+            binding->base, stride, (uint32_t)binding->offset
+        };
+    }
 
     /* Required fragment direct-ABI buffer binding (constant PS with one float4 arg). */
     rec.fragment_buffer_count = p->info.ps.n_buffers;
@@ -1298,6 +1399,10 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     } else if (p->info.has_vertex_buffer) {
         aux.vs_ubo_va = rec.vertex_base + rec.vertex_offset;
     }
+    if (p->info.vs.num_inputs != 0u) {
+        rec.vertex_input_table_va = rp_vertex_input_table_va(c->draw_count);
+        aux.vs_vertex_input_table_va = rec.vertex_input_table_va;
+    }
     if (p->info.has_fragment_buffer)
         aux.ps_ubo_va = rec.fragment_base[0] + rec.fragment_offset[0];
 
@@ -1320,6 +1425,8 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     shaders.custom_vs.vs_has_attr_ring = p->info.vs.vs_has_attr_ring;
     shaders.custom_vs.user_sgpr_count = p->info.vs.user_sgprs;
     shaders.custom_vs.scratch_bytes_per_wave = p->info.vs.scratch_bytes_per_wave;
+    if (p->info.vs.num_inputs != 0u)
+        shaders.custom_vs.user_data_layout = NVMTL_G1_VS_USER_DATA_MATRIX_VERTEX_INPUT_TABLE;
     shaders.custom_ps.isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_PS;
     shaders.custom_ps.wave_size = p->info.ps.wave_size;
     shaders.custom_ps.rsrc1 = p->info.ps.rsrc1;
@@ -1403,6 +1510,8 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     tr->refs++;
     for (uint32_t i = 0; i < rec.vertex_buffer_count; i++)
         vertex_resources[i]->refs++;
+    for (uint32_t i = 0; i < p->info.vs.num_inputs; i++)
+        attribute_resources[i]->refs++;
     if (p->info.has_fragment_buffer) {
         rp_resource_t *fr = rp_resource_find(c->resources, rec.fragment_resource_id[0]);
         if (!fr) return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
@@ -1440,6 +1549,7 @@ static int rp_pipeline_identity_equal(const nvmtl_air_render_pipeline_info_t *a,
            a->ps.isa_fnv1a64 == b->ps.isa_fnv1a64 &&
            a->vs.isa_bytes == b->vs.isa_bytes &&
            a->ps.isa_bytes == b->ps.isa_bytes &&
+           a->vs.num_inputs == b->vs.num_inputs &&
            a->vs.num_outputs == b->vs.num_outputs &&
            a->vs.vs_param_exports == b->vs.vs_param_exports &&
            a->vs.vs_has_attr_ring == b->vs.vs_has_attr_ring &&
@@ -1514,13 +1624,36 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
                 return NVMTL_AIR_RENDER_ERR_RESOURCE_LIFETIME;
             }
             const uint32_t align = p->info.vs.buffer_type_align[i];
-            const uint32_t elements = i == 2u ? 1u : r->vertex_count;
+            const uint32_t elements = (i == 2u || p->info.vs.num_inputs != 0u) ? 1u : r->vertex_count;
             if (buf->binding != p->info.vs.buffer_binding[i] ||
                 ((buf->base | buf->offset) & (align - 1u)) != 0u ||
                 buf->required != (uint64_t)p->info.vs.buffer_type_size[i] * elements ||
                 buf->offset > buf->length || buf->required > buf->length - buf->offset) {
                 rp_err(err, err_len, "draw %u vertex buffer %u range or binding is invalid", d, i);
                 return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
+            }
+        }
+        if (p->info.vs.num_inputs != 0u) {
+            if (r->vertex_input_table_va != rp_vertex_input_table_va(d)) {
+                rp_err(err, err_len, "draw %u vertex input table address changed", d);
+                return NVMTL_AIR_RENDER_ERR_CAPTURE_INVALID;
+            }
+            for (uint32_t i = 0; i < p->info.vs.num_inputs; i++) {
+                const nvmtl_air_render_vertex_buffer_t *buf = &r->vertex_attributes[i];
+                const nullarc_air_nir_vertex_input_desc *desc = &r->vertex_input_table[i];
+                const rp_resource_t *resource = rp_resource_find_const(c->resources, buf->resource_id);
+                if (!rp_resource_live(resource) || resource->refs == 0u ||
+                    resource->base != buf->base || resource->length != buf->length) {
+                    rp_err(err, err_len, "draw %u vertex attribute %u resource lifetime expired", d, i);
+                    return NVMTL_AIR_RENDER_ERR_RESOURCE_LIFETIME;
+                }
+                const uint64_t required = (uint64_t)(r->vertex_count - 1u) * desc->stride + rp_attribute_size(i);
+                if (buf->binding != i || desc->buffer_va != buf->base || desc->offset != buf->offset ||
+                    !rp_attribute_stride_valid(i, desc->stride) || buf->required != required ||
+                    !rp_attribute_span_valid(buf->base, buf->offset, buf->length, required)) {
+                    rp_err(err, err_len, "draw %u vertex attribute %u descriptor or bounds are invalid", d, i);
+                    return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
+                }
             }
         }
         for (uint32_t i = 0; i < r->fragment_buffer_count; i++) {
