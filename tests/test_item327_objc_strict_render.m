@@ -643,6 +643,62 @@ int main(int argc, char **argv)
             t.usage = MTLTextureUsageShaderRead;
             CHECK([dev newTextureWithDescriptor:t] == nil);
         }
+        {
+            MTLTextureDescriptor *t = [MTLTextureDescriptor new]; t.textureType = MTLTextureType1D; t.width = 17; t.height = 1; t.depth = 1; t.mipmapLevelCount = 1; t.sampleCount = 1; t.arrayLength = 1; t.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            t.storageMode = MTLStorageModeShared; t.usage = MTLTextureUsageShaderRead;
+            NVMTLTexture *one = (NVMTLTexture *)[dev newTextureWithDescriptor:t];
+            CHECK(one != nil && one.width == 17 && one.height == 1 && one.textureType == MTLTextureType1D);
+            uint8_t one_in[68], one_out[68]; for (NSUInteger i = 0; i < sizeof one_in; i++) one_in[i] = (uint8_t)(i * 3u);
+            [one replaceRegion:MTLRegionMake1D(0, 17) mipmapLevel:0 withBytes:one_in bytesPerRow:0];
+            memset(one_out, 0, sizeof one_out); [one getBytes:one_out bytesPerRow:0 fromRegion:MTLRegionMake1D(0, 17) mipmapLevel:0];
+            CHECK(memcmp(one_in, one_out, sizeof one_in) == 0);
+            [one getBytes:one_out bytesPerRow:0 fromRegion:MTLRegionMake1D(1, 3) mipmapLevel:0];
+            CHECK(memcmp(one_in + 4, one_out, 12) == 0);
+            t.width = 0; CHECK([dev newTextureWithDescriptor:t] == nil);
+            t.width = NSUIntegerMax; CHECK([dev newTextureWithDescriptor:t] == nil);
+
+            t = [MTLTextureDescriptor new]; t.textureType = MTLTextureType1DArray; t.width = 17; t.height = 1; t.depth = 1; t.mipmapLevelCount = 1; t.sampleCount = 1; t.arrayLength = 3; t.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            t.storageMode = MTLStorageModeShared; t.usage = MTLTextureUsageShaderRead;
+            NVMTLTexture *array = (NVMTLTexture *)[dev newTextureWithDescriptor:t];
+            CHECK(array != nil && array.arrayLength == 3 && array.textureType == MTLTextureType1DArray);
+            uint8_t layer[68], layer_out[68]; memset(layer, 0x5a, sizeof layer);
+            [array replaceRegion:MTLRegionMake1D(0, 17) mipmapLevel:0 slice:2 withBytes:layer bytesPerRow:0 bytesPerImage:0];
+            memset(layer_out, 0, sizeof layer_out); [array getBytes:layer_out bytesPerRow:0 bytesPerImage:0 fromRegion:MTLRegionMake1D(0, 17) mipmapLevel:0 slice:2];
+            CHECK(memcmp(layer, layer_out, sizeof layer) == 0);
+            [array replaceRegion:MTLRegionMake1D(0, 17) mipmapLevel:0 slice:3 withBytes:layer bytesPerRow:0 bytesPerImage:0];
+            [array getBytes:layer_out bytesPerRow:0 bytesPerImage:0 fromRegion:MTLRegionMake1D(0, 17) mipmapLevel:0 slice:3];
+            CHECK(memcmp(layer, layer_out, sizeof layer) == 0);
+            t.arrayLength = 0; CHECK([dev newTextureWithDescriptor:t] == nil);
+
+            t = [MTLTextureDescriptor new]; t.textureType = MTLTextureType3D; t.width = 5; t.height = 4; t.depth = 3; t.mipmapLevelCount = 1; t.sampleCount = 1; t.arrayLength = 1; t.pixelFormat = MTLPixelFormatRGBA16Float;
+            t.storageMode = MTLStorageModeShared; t.usage = MTLTextureUsageShaderRead;
+            NVMTLTexture *volume = (NVMTLTexture *)[dev newTextureWithDescriptor:t];
+            CHECK(volume != nil && volume.width == 5 && volume.height == 4 && volume.depth == 3);
+            uint16_t voxels[5 * 4 * 3 * 4], voxels_out[5 * 4 * 3 * 4];
+            for (NSUInteger i = 0; i < sizeof voxels / sizeof voxels[0]; i++) voxels[i] = (uint16_t)(i * 29u);
+            [volume replaceRegion:MTLRegionMake3D(0, 0, 0, 5, 4, 3) mipmapLevel:0 slice:0 withBytes:voxels bytesPerRow:40 bytesPerImage:160];
+            memset(voxels_out, 0, sizeof voxels_out); [volume getBytes:voxels_out bytesPerRow:40 bytesPerImage:160 fromRegion:MTLRegionMake3D(0, 0, 0, 5, 4, 3) mipmapLevel:0 slice:0];
+            CHECK(memcmp(voxels, voxels_out, sizeof voxels) == 0);
+            [volume getBytes:voxels_out bytesPerRow:40 bytesPerImage:160 fromRegion:MTLRegionMake3D(0, 0, 2, 5, 4, 2) mipmapLevel:0 slice:0];
+            CHECK(memcmp(voxels, voxels_out, sizeof voxels) == 0);
+            [volume getBytes:voxels_out bytesPerRow:NSUIntegerMax bytesPerImage:0 fromRegion:MTLRegionMake3D(0, 0, 0, 5, 4, 3) mipmapLevel:0 slice:0];
+            CHECK(memcmp(voxels, voxels_out, sizeof voxels) == 0);
+
+            t = [MTLTextureDescriptor new]; t.textureType = MTLTextureType2DArray; t.width = 7; t.height = 5; t.depth = 1; t.mipmapLevelCount = 1; t.sampleCount = 1; t.arrayLength = 2; t.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            t.storageMode = MTLStorageModeShared; t.usage = MTLTextureUsageShaderRead;
+            NVMTLTexture *array2d = (NVMTLTexture *)[dev newTextureWithDescriptor:t];
+            CHECK(array2d != nil && array2d.arrayLength == 2);
+            CHECK_EQ(array2d->_strictPitch, 256u);
+            CHECK_EQ(array2d->_strictSlicePitch, 1280u);
+            uint8_t rows[7 * 5 * 4], rows_out[7 * 5 * 4]; memset(rows, 0xa7, sizeof rows);
+            [array2d replaceRegion:MTLRegionMake2D(0, 0, 7, 5) mipmapLevel:0 slice:1 withBytes:rows bytesPerRow:28 bytesPerImage:140];
+            memset(rows_out, 0, sizeof rows_out); [array2d getBytes:rows_out bytesPerRow:28 bytesPerImage:140 fromRegion:MTLRegionMake2D(0, 0, 7, 5) mipmapLevel:0 slice:1];
+            CHECK(memcmp(rows, rows_out, sizeof rows) == 0);
+            t.arrayLength = 0; CHECK([dev newTextureWithDescriptor:t] == nil);
+            t.arrayLength = 2; t.textureType = MTLTextureTypeCube; CHECK([dev newTextureWithDescriptor:t] == nil);
+            t = [MTLTextureDescriptor new]; t.textureType = MTLTextureType3D; t.width = 7; t.height = 5; t.depth = 0; t.mipmapLevelCount = 1; t.sampleCount = 1; t.arrayLength = 1; t.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            t.storageMode = MTLStorageModeShared; t.usage = MTLTextureUsageShaderRead; CHECK([dev newTextureWithDescriptor:t] == nil);
+        }
         check_no_forbidden_runtime("render texture");
 
         /* ---- 4. valid strict vertex-buffer render encoder + offline capture ---- */

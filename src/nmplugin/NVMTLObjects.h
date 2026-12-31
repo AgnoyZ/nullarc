@@ -111,8 +111,8 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) {
    * and 4x MSAA color textures. Allocated ONLY when NVMTL_RENDER_G2=1 (default NULL; zero RADV impact). */
   void *_g2NativeBuf; uint64_t _g2NativeSize; uint32_t _g2NativePitch; uint32_t _g2NativeSliceStride;
   void *_g2StencilNativeBuf; uint64_t _g2StencilNativeSize;
-  /* Item 325: strict-mode host-backed single-sample 2D color target (no Vulkan image). */
-  void *_strictMem; size_t _strictMemLen; uint32_t _strictPitch; BOOL _strictMemOwned; nvmtl_native_resource *_strictResource; uint32_t _strictHeapAllocId;
+  /* Host-visible storage for strict native textures. */
+  void *_strictMem; size_t _strictMemLen; uint32_t _strictPitch; uint32_t _strictSlicePitch; BOOL _strictMemOwned; nvmtl_native_resource *_strictResource; uint32_t _strictHeapAllocId;
 }
 - (void)dealloc;
 - (nvk_image *)nvi;

@@ -1234,35 +1234,54 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
 
 static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDescriptor *d) {
     if (!d) { nvlog("newTextureWithDescriptor(strict): nil descriptor"); return nil; }
-    if (d.textureType != MTLTextureType2D) {
-        nvlog("newTextureWithDescriptor(strict): textureType %lu is outside the 2D single-color-target subset", (unsigned long)d.textureType);
+    const BOOL type1d = d.textureType == MTLTextureType1D;
+    const BOOL type1da = d.textureType == MTLTextureType1DArray;
+    const BOOL type2d = d.textureType == MTLTextureType2D;
+    const BOOL type2da = d.textureType == MTLTextureType2DArray;
+    const BOOL type3d = d.textureType == MTLTextureType3D;
+    if (!(type1d || type1da || type2d || type2da || type3d)) {
+        nvlog("newTextureWithDescriptor(strict): textureType %lu is unsupported", (unsigned long)d.textureType);
         return nil;
     }
-    if (d.width == 0u || d.height == 0u || d.width > 16384u || d.height > 16384u) {
-        nvlog("newTextureWithDescriptor(strict): invalid dimensions %lux%lu", (unsigned long)d.width, (unsigned long)d.height);
+    const NSUInteger height = (type1d || type1da) ? 1u : d.height;
+    const NSUInteger depth = type3d ? d.depth : 1u;
+    const NSUInteger layers = (type1da || type2da) ? d.arrayLength : 1u;
+    if (!d.width || !height || !depth || !layers || d.width > 16384u || height > 16384u || depth > 2048u || layers > 2048u) {
+        nvlog("newTextureWithDescriptor(strict): invalid dimensions %lux%lux%lu layers %lu", (unsigned long)d.width, (unsigned long)height, (unsigned long)depth, (unsigned long)layers);
         return nil;
     }
-    if (d.sampleCount != 1u || d.mipmapLevelCount != 1u || d.arrayLength != 1u || d.depth != 1u) {
-        nvlog("newTextureWithDescriptor(strict): only single-sample 1-mip 2D targets are supported");
+    if (d.sampleCount != 1u || d.mipmapLevelCount != 1u ||
+        ((type1d || type1da) && d.height != 1u) || (!type3d && d.depth != 1u) ||
+        (!(type1da || type2da) && d.arrayLength != 1u)) {
+        nvlog("newTextureWithDescriptor(strict): malformed dimensions or unsupported sample/mip count");
         return nil;
     }
-    if (!nvmtl_strict_color_fmt_ok(d.pixelFormat)) {
-        nvlog("newTextureWithDescriptor(strict): pixel format %lu is outside the guarded 8-bit UNORM/sRGB subset", (unsigned long)d.pixelFormat);
+    uint32_t vkf = 0u, bpp = 0u; int a8 = 0;
+    if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8) || !bpp || a8 || bpp > 16u ||
+        (type2d && !nvmtl_strict_color_fmt_ok(d.pixelFormat))) {
+        nvlog("newTextureWithDescriptor(strict): pixel format %lu is unsupported", (unsigned long)d.pixelFormat);
         return nil;
     }
     if (d.storageMode != MTLStorageModeShared) {
         nvlog("newTextureWithDescriptor(strict): only MTLStorageModeShared host targets are supported");
         return nil;
     }
-    if (!(d.usage & MTLTextureUsageRenderTarget) ||
-        (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) != 0u) {
-        nvlog("newTextureWithDescriptor(strict): usage 0x%lx is outside the render-target-only subset", (unsigned long)d.usage);
+    if (!d.usage || (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) != 0u ||
+        (type2d && (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & MTLTextureUsageShaderWrite)))) {
+        nvlog("newTextureWithDescriptor(strict): unsupported usage 0x%lx", (unsigned long)d.usage);
         return nil;
     }
-    const uint32_t pitch = (((uint32_t)d.width * 4u) + 255u) & ~255u;
-    const size_t len = (size_t)pitch * (size_t)d.height;
+    const uint64_t pitch64 = ((uint64_t)d.width * bpp + 255u) & ~255ull;
+    const uint64_t slice64 = pitch64 * height;
+    const uint64_t layers64 = type3d ? depth : layers;
+    const uint64_t len64 = slice64 * layers64;
+    if (!pitch64 || slice64 / height != pitch64 || len64 / layers64 != slice64 || len64 > SIZE_MAX || pitch64 > UINT32_MAX || slice64 > UINT32_MAX) {
+        nvlog("newTextureWithDescriptor(strict): texture storage size overflow"); return nil;
+    }
+    const uint32_t pitch = (uint32_t)pitch64;
+    const size_t len = (size_t)len64;
     NVMTLTexture *t = [NVMTLTexture new];
-    nvmtl_native_texture_desc td = { (uint32_t)d.width, (uint32_t)d.height, 4u, pitch, len, NVMTL_NATIVE_BO_CPU_MAPPED }; int rs = 0;
+    nvmtl_native_texture_desc td = { (uint32_t)d.width, (uint32_t)height, bpp, pitch, len, NVMTL_NATIVE_BO_CPU_MAPPED }; int rs = 0;
     t->_strictResource = nvmtl_native_resource_texture_create(device->_strictNativeCtx, &td, &rs);
     if (t->_strictResource) {
         nvmtl_native_resource_info ri; nvmtl_native_resource_get(t->_strictResource, &ri);
@@ -1277,12 +1296,13 @@ static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDe
         nvlog("newTextureWithDescriptor(strict): native context unavailable, using host backing");
     }
     t->_strictPitch = pitch;
+    t->_strictSlicePitch = (uint32_t)slice64;
     t->_i.w = (uint32_t)d.width;
     t->_i.h = (uint32_t)d.height;
-    t->_i.bpp = 4u;
-    t->_i.mtl_type = (uint32_t)MTLTextureType2D;
+    t->_i.bpp = bpp;
+    t->_i.mtl_type = (uint32_t)d.textureType;
     t->_i.mips = 1u;
-    t->_i.layers = 1u;
+    t->_i.layers = (uint32_t)layers64;
     t->_i.samples = 1u;
     t->_fmt = d.pixelFormat;
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode |
