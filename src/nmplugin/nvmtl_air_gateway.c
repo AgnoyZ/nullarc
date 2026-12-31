@@ -336,15 +336,18 @@ static int gw_fragment_returns_second_vec4f32(const nvmtl_air_sem_module_t *mod,
  * graphics entry.  Invalid edges fail closed here, before a table entry can be
  * skipped by the policy loops below. */
 typedef struct {
-    uint8_t types[NVMTL_AIR_SEM_MAX_TYPES];
-    uint8_t constants[NVMTL_AIR_SEM_MAX_CONSTANTS];
+    uint8_t types[sizeof(((nvmtl_air_sem_module_t *)0)->types) /
+                  sizeof(((nvmtl_air_sem_module_t *)0)->types[0])];
+    uint8_t constants[sizeof(((nvmtl_air_sem_module_t *)0)->constants) /
+                      sizeof(((nvmtl_air_sem_module_t *)0)->constants[0])];
 } gw_reachability_t;
 
 static int gw_reach_type(const nvmtl_air_sem_module_t *mod, gw_reachability_t *r,
                          uint32_t type_id)
 {
     if (type_id >= mod->type_count) return 0;
-    uint32_t stack[NVMTL_AIR_SEM_MAX_TYPES];
+    uint32_t stack[sizeof(((nvmtl_air_sem_module_t *)0)->types) /
+                   sizeof(((nvmtl_air_sem_module_t *)0)->types[0])];
     uint32_t count = 0u;
     if (!r->types[type_id]) { r->types[type_id] = 1u; stack[count++] = type_id; }
     while (count) {
@@ -368,7 +371,8 @@ static int gw_reach_type(const nvmtl_air_sem_module_t *mod, gw_reachability_t *r
         for (uint32_t i = 0; i < edge_count; i++) {
             if (edges[i] >= mod->type_count) return 0;
             if (!r->types[edges[i]]) {
-                if (count >= NVMTL_AIR_SEM_MAX_TYPES) return 0;
+                if (count >= sizeof(((nvmtl_air_sem_module_t *)0)->types) /
+                             sizeof(((nvmtl_air_sem_module_t *)0)->types[0])) return 0;
                 r->types[edges[i]] = 1u; stack[count++] = edges[i];
             }
         }
@@ -389,7 +393,7 @@ static int gw_reach_value(const nvmtl_air_sem_module_t *mod, gw_reachability_t *
     } else if (v->kind != NVMTL_AIR_SEM_VALUE_ARGUMENT &&
                v->kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION &&
                v->kind != NVMTL_AIR_SEM_VALUE_FUNCTION &&
-               v->kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR) return 0;
+               v->kind != 5u) return 0;
     return 1;
 }
 
@@ -399,8 +403,8 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
 {
     memset(r, 0, sizeof *r);
     /* Validate every table edge before unreachable entries may be skipped. */
-    if (mod->type_count > NVMTL_AIR_SEM_MAX_TYPES ||
-        mod->const_count > NVMTL_AIR_SEM_MAX_CONSTANTS) return 0;
+    if (mod->type_count > sizeof(mod->types) / sizeof(mod->types[0]) ||
+        mod->const_count > sizeof(mod->constants) / sizeof(mod->constants[0])) return 0;
     for (uint32_t i = 0; i < mod->type_count; i++) {
         const nvmtl_air_sem_type_t *t = &mod->types[i];
         if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER &&
@@ -437,7 +441,7 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
             !gw_reach_type(mod, r, in->elem_type_id)) return 0;
         if (in->operand_count > NVMTL_AIR_SEM_MAX_INST_OPERANDS) return 0;
         for (uint32_t j = 0; j < in->operand_count; j++)
-            if (in->operands[j].kind != NVMTL_AIR_SEM_VALUE_NONE) {
+            if (in->operands[j].kind != 0u) {
                 if (!gw_reach_type(mod, r, in->operands[j].type_id)) return 0;
                 if (in->operands[j].kind == NVMTL_AIR_SEM_VALUE_CONSTANT &&
                     !gw_reach_value(mod, r, in->operands[j].index)) return 0;
@@ -445,13 +449,13 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
                     in->operands[j].kind != NVMTL_AIR_SEM_VALUE_ARGUMENT &&
                     in->operands[j].kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION &&
                     in->operands[j].kind != NVMTL_AIR_SEM_VALUE_FUNCTION &&
-                    in->operands[j].kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR) return 0;
+                    in->operands[j].kind != 5u) return 0;
             }
     }
     int changed;
     do {
         changed = 0;
-        uint8_t constants_before[NVMTL_AIR_SEM_MAX_CONSTANTS];
+        uint8_t constants_before[sizeof(mod->constants) / sizeof(mod->constants[0])];
         memcpy(constants_before, r->constants, sizeof constants_before);
         for (uint32_t i = 0; i < mod->const_count; i++) {
             if (!r->constants[i]) continue;
@@ -459,8 +463,8 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
             if (!gw_reach_type(mod, r, c->type_id)) return 0;
             if (c->elem_type != NVMTL_AIR_SEM_NO_INDEX && c->elem_type != 0u &&
                 !gw_reach_type(mod, r, c->elem_type)) return 0;
-            if (c->kind == NVMTL_AIR_SEM_CONST_AGGREGATE) {
-                if (c->elem_count > NVMTL_AIR_SEM_MAX_CONST_ELEMENTS) return 0;
+            if (c->kind == 8u) {
+                if (c->elem_count > sizeof(c->elem_bits) / sizeof(c->elem_bits[0])) return 0;
                 for (uint32_t j = 0; j < c->elem_count; j++) {
                     const uint32_t value_id = (uint32_t)c->elem_bits[j];
                     if (value_id >= mod->value_count) return 0;
@@ -468,12 +472,12 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
                     if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT || v->index >= mod->const_count) return 0;
                     if (!r->constants[v->index]) { r->constants[v->index] = 1u; changed = 1; }
                 }
-            } else if (c->kind == NVMTL_AIR_SEM_CONST_CAST) {
+            } else if (c->kind == 7u) {
                 if (c->source_type_id != NVMTL_AIR_SEM_NO_INDEX &&
                     !gw_reach_type(mod, r, c->source_type_id)) return 0;
                 if (c->source_value_id != NVMTL_AIR_SEM_NO_INDEX &&
                     !gw_reach_value(mod, r, c->source_value_id)) return 0;
-            } else if (c->kind == NVMTL_AIR_SEM_CONST_GEP) {
+            } else if (c->kind == 10u) {
                 if (!gw_reach_type(mod, r, c->gep_source_type_id) ||
                     !gw_reach_type(mod, r, c->gep_base_type_id) ||
                     !gw_reach_type(mod, r, c->gep_pointee_type_id) ||
