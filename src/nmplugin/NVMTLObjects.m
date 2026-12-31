@@ -277,7 +277,17 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
           free(dup); }
       unsetenv("NVMTL_CONF_SET"); }
     char recbuf[2048]; size_t recn = 0; recbuf[0] = 0;
-    FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
+    char confPath[1200] = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/nvrm610.conf";
+    Dl_info di;
+    if (dladdr((const void *)nvmtl_conf_knobs, &di) && di.dli_fname) {
+        char tmp[1024];
+        strlcpy(tmp, di.dli_fname, sizeof tmp);
+        for (int k = 0; k < 4; k++) { char *sl = strrchr(tmp, '/'); if (sl) *sl = '\0'; }
+        if (tmp[0]) snprintf(confPath, sizeof confPath, "%s/nvmtl/nvrm610.conf", tmp);
+    }
+    const char *openedPath = confPath;
+    FILE *f = fopen(confPath, "r");
+    if (!f) { openedPath = "/Library/GPUBundles/nvmtl/nvrm610.conf"; f = fopen(openedPath, "r"); }
     if (!f) { if (forgot) nvlog("conf: forgot %u inherited knob(s); no conf file", forgot); return; }
     char line[512];
     unsigned took = 0;
@@ -302,7 +312,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
     }
     fclose(f);
     if (recn) setenv("NVMTL_CONF_SET", recbuf, 1);
-    if (took || forgot) nvlog("conf: %u knob(s) read from /Library/GPUBundles/nvmtl/nvrm610.conf, %u inherited conf knob(s) forgotten first (the environment still wins)", took, forgot);
+    if (took || forgot) nvlog("conf: %u knob(s) read from %s, %u inherited conf knob(s) forgotten first (the environment still wins)", took, openedPath, forgot);
 }
 static int nvmtl_dontcare_clears(void) {
     static int on = -1;
