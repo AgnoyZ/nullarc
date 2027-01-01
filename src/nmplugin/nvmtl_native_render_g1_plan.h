@@ -239,7 +239,9 @@ typedef enum {
     NVMTL_G1_WRAP_REPEAT          = 1,
     NVMTL_G1_WRAP_MIRROR_REPEAT   = 2,
     NVMTL_G1_WRAP_CLAMP_TO_BORDER = 3,
-    NVMTL_G1_WRAP_UNSUPPORTED     = 4
+    NVMTL_G1_WRAP_MIRROR_CLAMP_TO_EDGE = 4,
+    NVMTL_G1_WRAP_CLAMP_TO_ZERO   = 5,
+    NVMTL_G1_WRAP_UNSUPPORTED     = 6
 } nvmtl_g1_wrap;
 
 typedef enum {
@@ -292,10 +294,16 @@ typedef struct {
     nvmtl_g1_filter mag_filter;
     nvmtl_g1_wrap   address_u;
     nvmtl_g1_wrap   address_v;
-    uint32_t        max_anisotropy;      /* Must be <= 1 for G1 */
-    int             compare_enable;      /* Must be 0 for G1 */
-    int             custom_border_color; /* Must be 0 for G1 */
+    uint32_t        max_anisotropy;
+    int             compare_enable;
+    int             custom_border_color; /* Custom border registers are unsupported. */
     int             unnormalized_coords; /* 0 or 1 */
+    nvmtl_g1_wrap   address_w;
+    uint32_t        mip_filter;          /* 0 none, 1 nearest, 2 linear */
+    uint32_t        border_color;        /* 0 transparent black, 1 opaque black, 2 opaque white */
+    uint32_t        compare_function;   /* Metal/GFX11 order, 0 disabled */
+    float           min_lod;
+    float           max_lod;
 } nvmtl_g1_sampler_desc;
 
 typedef struct {

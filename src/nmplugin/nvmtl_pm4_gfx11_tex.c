@@ -595,7 +595,8 @@ static uint32_t lod_unsigned_4_8(float v)
     return fixed > 0xFFFu ? 0xFFFu : fixed;
 }
 
-nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s, uint32_t out[4])
+static nvmtl_pm4_status write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s,
+                                           uint32_t max_supported_anisotropy, uint32_t out[4])
 {
     if (!s || !out) return NVMTL_PM4_ERR_ARG;
 
@@ -610,16 +611,9 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s
     if (s->border_color > NVMTL_GFX11_BORDER_OPAQUE_WHITE) return NVMTL_PM4_ERR_ARG;
     if (s->unnormalized_coords != 0 && s->unnormalized_coords != 1) return NVMTL_PM4_ERR_ARG;
 
-    /* GFX11 fail-closed checks. Wave 16 W16-NM2: depth-compare samplers are admitted when compare_enable
-     * requests one of the 1..7 GFX11 SQ_TEX_DEPTH_COMPARE_* functions; a mismatch between the enable flag
-     * and the encoded function fails closed (never silently emits a non-compare sampler).
-     * Anisotropy > 1 remains refused. */
-    if (s->compare_enable != 0) {
-        if (s->depth_compare_func < 1u || s->depth_compare_func > 7u) return NVMTL_PM4_ERR_ARG;
-    } else if (s->depth_compare_func != 0u) {
+    if (s->depth_compare_func > 7u || s->compare_enable != (s->depth_compare_func != 0u))
         return NVMTL_PM4_ERR_ARG;
-    }
-    if (s->max_anisotropy > 1u) return NVMTL_PM4_ERR_ARG;
+    if (s->max_anisotropy > max_supported_anisotropy) return NVMTL_PM4_ERR_ARG;
 
     if (!isfinite(s->min_lod) || !isfinite(s->max_lod) || s->max_lod < s->min_lod)
         return NVMTL_PM4_ERR_ARG;
@@ -640,29 +634,44 @@ nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s
         (s->address_v == NVMTL_GFX11_WRAP_CLAMP_TO_BORDER) ||
         (s->address_w == NVMTL_GFX11_WRAP_CLAMP_TO_BORDER);
     const uint32_t bcolor = uses_border ? s->border_color : (uint32_t)NVMTL_GFX11_BORDER_TRANS_BLACK;
+    uint32_t aniso_ratio = 0u;
+    for (uint32_t samples = s->max_anisotropy; samples > 1u; samples >>= 1u)
+        aniso_ratio++;
+    /* The anisotropic XY encodings are POINT+2 and BILINEAR+2. */
+    const uint32_t aniso_filter = aniso_ratio ? 2u : 0u;
 
     out[0] = NVMTL_GFX11_S0_CLAMP_X(s->address_u) |
              NVMTL_GFX11_S0_CLAMP_Y(s->address_v) |
              NVMTL_GFX11_S0_CLAMP_Z(s->address_w) |
-             NVMTL_GFX11_S0_MAX_ANISO_RATIO(0u) |
+             NVMTL_GFX11_S0_MAX_ANISO_RATIO(aniso_ratio) |
              NVMTL_GFX11_S0_DEPTH_COMPARE_FUNC(s->compare_enable ? s->depth_compare_func : 0u) |
              NVMTL_GFX11_S0_FORCE_UNNORMALIZED((uint32_t)s->unnormalized_coords) |
-             NVMTL_GFX11_S0_ANISO_THRESHOLD(0u) |
-             NVMTL_GFX11_S0_ANISO_BIAS(0u) |
+             NVMTL_GFX11_S0_ANISO_THRESHOLD(aniso_ratio >> 1u) |
+             NVMTL_GFX11_S0_ANISO_BIAS(aniso_ratio) |
              NVMTL_GFX11_S0_TRUNC_COORD(trunc_coord) |
              NVMTL_GFX11_S0_DISABLE_CUBE_WRAP(0u) |
              NVMTL_GFX11_S0_FILTER_MODE(0u);
     out[1] = NVMTL_GFX11_S1_MIN_LOD(lod_unsigned_4_8(s->min_lod)) |
              NVMTL_GFX11_S1_MAX_LOD(lod_unsigned_4_8(s->max_lod)) |
-             NVMTL_GFX11_S1_PERF_MIP(0u);
+             NVMTL_GFX11_S1_PERF_MIP(aniso_ratio ? aniso_ratio + 6u : 0u);
     out[2] = NVMTL_GFX11_S2_LOD_BIAS(0u) |
-             NVMTL_GFX11_S2_XY_MAG_FILTER(s->mag_filter) |
-             NVMTL_GFX11_S2_XY_MIN_FILTER(s->min_filter) |
+             NVMTL_GFX11_S2_XY_MAG_FILTER(s->mag_filter + aniso_filter) |
+             NVMTL_GFX11_S2_XY_MIN_FILTER(s->min_filter + aniso_filter) |
              NVMTL_GFX11_S2_MIP_FILTER(s->mip_filter) |
              NVMTL_GFX11_S2_ANISO_OVERRIDE_GFX10(0u);
     out[3] = NVMTL_GFX11_S3_BORDER_COLOR_PTR(0u) |
              NVMTL_GFX11_S3_BORDER_COLOR_TYPE(bcolor);
     return NVMTL_PM4_OK;
+}
+
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s, uint32_t out[4])
+{
+    return write_gfx11_sampler(s, 1u, out);
+}
+
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_metal_sampler(const nvmtl_gfx11_sampler_desc *s, uint32_t out[4])
+{
+    return write_gfx11_sampler(s, 16u, out);
 }
 
 /* ---- RADV 2-pass GFX11 Set-0 mixed descriptor-table layout ------------------------------------------------------ */
