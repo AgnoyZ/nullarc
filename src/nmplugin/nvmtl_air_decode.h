@@ -633,9 +633,10 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_SECTION_NAME    32u  /* bytes, excluding NUL */
 #define NVMTL_AIR_SEM_MAX_SECTION_BYTES   128u /* cumulative per module */
 #define NVMTL_AIR_SEM_MAX_SOURCE_FILENAME 64u  /* bytes, excluding NUL */
-#define NVMTL_AIR_SEM_MAX_TEXT           8192u
+#define NVMTL_AIR_SEM_MAX_TEXT           32768u
 #define NVMTL_AIR_SEM_MAX_INSTRS         16u
 #define NVMTL_AIR_SEM_MAX_EXT_INSTRS     128u
+#define NVMTL_AIR_SEM_MAX_STATIC_INSTRS  256u
 #define NVMTL_AIR_SEM_MAX_INST_OVERFLOW  512u
 #define NVMTL_AIR_SEM_MAX_INST_OPERANDS  4u
 /* Item 382: minimal acyclic multi-block CFG subset budget. The fixed-187
@@ -645,6 +646,7 @@ const char *nvmtl_air_decode_status_str(int status);
  * +1 headroom used by the other measured budgets. Branch pseudo-instructions
  * share the unchanged 16-entry MAX_INSTRS budget (N-1 branches). */
 #define NVMTL_AIR_SEM_MAX_BLOCKS         8u
+#define NVMTL_AIR_SEM_MAX_STATIC_BLOCKS  12u
 #define NVMTL_AIR_SEM_NO_INDEX           UINT32_MAX
 
 #define NVMTL_AIR_SEM_TYPE_VOID      0u
@@ -765,7 +767,8 @@ typedef struct {
     uint32_t initializer_value_id;    /* absolute module value id, or NO_INDEX */
     uint32_t initializer_const_index; /* resolved constants[] index, or NO_INDEX */
     uint32_t unnamed_addr;            /* 0 none / 1 unnamed_addr (full form) */
-    uint32_t dso_local;               /* 0 / 1 (full form) */
+    uint16_t dso_local;               /* 0 for short form, 1 for supported full form */
+    uint16_t externally_initialized;  /* 0 / 1 (full form) */
     uint32_t name_table_end;          /* full-form trailing table-end, <= strtab */
 } nvmtl_air_sem_global_t;
 
@@ -847,6 +850,8 @@ typedef struct {
 #define NVMTL_AIR_SEM_INST_SHUFFLEVECTOR 19u
 #define NVMTL_AIR_SEM_INST_FBINOP 20u
 #define NVMTL_AIR_SEM_INST_SAMPLE_COLOR 21u
+#define NVMTL_AIR_SEM_INST_OR 22u
+#define NVMTL_AIR_SEM_INST_XOR 23u
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
@@ -980,9 +985,12 @@ typedef struct {
     uint32_t section_count;
     char     sections[NVMTL_AIR_SEM_MAX_SECTIONS]
                      [NVMTL_AIR_SEM_MAX_SECTION_NAME + 1u];
-    int      has_source_filename;
+    uint8_t  has_source_filename;
     char     source_filename[NVMTL_AIR_SEM_MAX_SOURCE_FILENAME + 1u];
+    /* Optional specialization input, borrowed for the duration of text emission. */
+    uint8_t  static_spec_count;
     uint32_t type_count;
+    const struct nvmtl_air_static_spec *static_specs;
     nvmtl_air_sem_type_t types[NVMTL_AIR_SEM_MAX_TYPES];
     uint32_t value_count;          /* module-level value ids (0..value_count-1) */
     nvmtl_air_sem_value_t values[NVMTL_AIR_SEM_MAX_VALUES];
@@ -991,7 +999,10 @@ typedef struct {
     uint32_t global_count;
     nvmtl_air_sem_global_t globals[NVMTL_AIR_SEM_MAX_GLOBALS];
     uint32_t func_count;
-    uint32_t fragment_sample_mode; /* guarded sampled fragment body and sampler */
+    uint8_t  fragment_sample_mode; /* guarded sampled fragment body and sampler */
+    uint8_t  has_static_init;      /* validated AIR function-constant constructor */
+    uint8_t  static_ctor_global;  /* index of llvm.global_ctors */
+    uint8_t  static_used_global;  /* index of llvm.compiler.used, or UINT8_MAX */
     uint32_t declaration_count;    /* strictly validated function declarations */
     nvmtl_air_sem_function_t functions[NVMTL_AIR_SEM_MAX_FUNCTION_DEFS];
     uint32_t inst_overflow_count;
@@ -1160,12 +1171,15 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
 #define NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI 256u
 #define NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL      512u
 #define NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE 1024u
+/* Validate registered function-constant initializers for fragments. */
+#define NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT 2048u
 #define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | \
                                               NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS | \
                                               NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | \
                                               NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI | \
                                               NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL | \
-                                              NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE)
+                                              NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT)
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
                                  uint32_t flags,
@@ -1190,16 +1204,37 @@ static inline int nvmtl_air_fragment_sample_decode(const uint8_t *air, size_t ai
     return status;
 }
 
+/* Decode a fragment with a registered function-constant constructor. */
+static inline int nvmtl_air_fragment_static_init_decode(const uint8_t *air, size_t air_size,
+                                                        nvmtl_air_decode_info_t *info,
+                                                        nvmtl_air_sem_module_t *mod,
+                                                        nvmtl_air_decode_error_t *err)
+{
+    const uint32_t flags = NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO |
+        NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI | NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL |
+        NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT;
+    const int status = nvmtl_air_decode_semantic_ex(air, air_size, flags, info, mod, err);
+    return status;
+}
+
 /*
  * Emit the canonical LLVM-IR-text subset for a module produced by
  * nvmtl_air_decode_semantic() or nvmtl_air_decode_semantic_ex(). This is not a
  * general LLVM AsmWriter: only the documented subset is printed, with
  * metadata-node ids assigned in bitcode order. Returns
- * NVMTL_AIR_DECODE_ERR_OVERSIZE when out_cap is too small.
+ * NVMTL_AIR_DECODE_ERR_OVERSIZE when out_cap is too small. A validated static
+ * initializer can be evaluated during emission by passing a complete set of
+ * uint constants in the module's static_specs and static_spec_count fields.
  */
 int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
                              char *out, size_t out_cap, size_t *out_len,
                              nvmtl_air_decode_error_t *err);
+
+typedef struct nvmtl_air_static_spec {
+    uint32_t index;
+    uint32_t value;
+} nvmtl_air_static_spec_t;
+#define NVMTL_AIR_STATIC_MAX_SPECS NVMTL_AIR_SEM_MAX_GLOBALS
 
 /* ---- Item 390: independent read-only bounded descriptor parser ----
  *

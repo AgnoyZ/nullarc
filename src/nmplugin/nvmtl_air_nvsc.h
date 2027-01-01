@@ -41,6 +41,14 @@ extern "C" {
 #define NVMTL_AIR_NVSC_SAMPLE_PIXEL "; nullarc.strict.sample2d pixel"
 #define NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE 1u
 #define NVMTL_AIR_NVSC_SAMPLE_PIXEL_MODE 2u
+#define NVMTL_AIR_NVSC_STATIC_INIT "; nullarc.strict.fragment static_init"
+
+static inline int nvmtl_air_nvsc_has_static_init(const char *text, size_t len)
+{
+    const size_t n = sizeof(NVMTL_AIR_NVSC_STATIC_INIT) - 1u;
+    return text && len > n && text[n] == '\n' &&
+           memcmp(text, NVMTL_AIR_NVSC_STATIC_INIT, n) == 0;
+}
 
 static inline uint32_t nvmtl_air_nvsc_sample_mode(const char *text, size_t len)
 {
