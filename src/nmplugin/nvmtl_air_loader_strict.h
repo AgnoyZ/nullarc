@@ -59,7 +59,8 @@ int nvmtl_air_strict_air_to_text(const uint8_t *air, size_t air_size,
  * Compile-entry path: call the gateway with the expected stage/name before any
  * translation edge. The module (and any warm record) must match the expected
  * stage/name exactly; mismatch fails closed with ERR_GUARD and no record is
- * written. A valid warm record returns without invoking the decoder.
+ * written. Cache validation can re-decode the source to verify canonical text
+ * for some graphics profiles.
  */
 int nvmtl_air_strict_air_to_text_expected(const uint8_t *air, size_t air_size,
                                           uint32_t stage, const char *entry_name,

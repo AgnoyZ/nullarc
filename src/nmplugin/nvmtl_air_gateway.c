@@ -853,6 +853,30 @@ static int gw_direct_vertex_signature(const nvmtl_air_sem_module_t *mod,
            gw_type_is_f32(mod, varying->elem_type);
 }
 
+/* Read-only vertex_id-indexed position, optionally with a float2 or float3
+ * varying. The varying width also determines the buffer and return layouts. */
+static int gw_readonly_vertex_signature(const nvmtl_air_sem_module_t *mod,
+                                        const nvmtl_air_sem_function_t *fn)
+{
+    if (fn->param_count != 2u && fn->param_count != 3u) return -1;
+    const uint32_t buffers = fn->param_count - 1u;
+    if (!gw_type_is_int_bits(mod, fn->param_types[buffers], 32u)) return -1;
+    for (uint32_t i = 0; i < buffers; i++) {
+        if (fn->param_types[i] >= mod->type_count) return -1;
+        const nvmtl_air_sem_type_t *ptr = &mod->types[fn->param_types[i]];
+        if (ptr->kind != NVMTL_AIR_SEM_TYPE_POINTER || ptr->addrspace != 2u) return -1;
+    }
+    if (buffers == 1u) return gw_type_is_vec4f32(mod, fn->ret_type) ? 0 : -1;
+    if (fn->ret_type >= mod->type_count) return -1;
+    const nvmtl_air_sem_type_t *ret = &mod->types[fn->ret_type];
+    if (ret->kind != NVMTL_AIR_SEM_TYPE_STRUCT || !ret->is_packed || ret->is_named ||
+        ret->field_count != 2u || !gw_type_is_vec4f32(mod, ret->field_types[0]) ||
+        ret->field_types[1] >= mod->type_count) return -1;
+    const nvmtl_air_sem_type_t *varying = &mod->types[ret->field_types[1]];
+    return varying->kind == NVMTL_AIR_SEM_TYPE_VECTOR && gw_type_is_f32(mod, varying->elem_type) &&
+           (varying->elem_count == 2u || varying->elem_count == 3u) ? (int)varying->elem_count : -1;
+}
+
 static int gw_guard_vertex_buffer(gw_guard_t *g, int32_t id, uint32_t slot,
                                   uint32_t binding, uint32_t address_space)
 {
@@ -890,7 +914,7 @@ static int gw_guard_direct_vertex_position(gw_guard_t *g, int32_t id)
 
 static int gw_format_fragment_input_key(char key[96], const char *name);
 
-static int gw_guard_vertex_varying(gw_guard_t *g, int32_t id, int generated)
+static int gw_guard_vertex_varying(gw_guard_t *g, int32_t id, uint32_t generated_lanes)
 {
     const nvmtl_air_sem_md_t *m = gw_md_at(g, id);
     if (!m || m->kind != NVMTL_AIR_SEM_MD_NODE || m->operand_count != 6u) return 0;
@@ -898,13 +922,16 @@ static int gw_guard_vertex_varying(gw_guard_t *g, int32_t id, int generated)
     if (!key || key->kind != NVMTL_AIR_SEM_MD_STRING ||
         !gw_md_expect_string(g, m->operands[0], "air.vertex_output") ||
         !gw_md_expect_string(g, m->operands[2], "air.arg_type_name") ||
-        !gw_md_expect_string(g, m->operands[3], generated ? "float4" : "float2") ||
+        !gw_md_expect_string(g, m->operands[3], generated_lanes == 4u ? "float4" :
+                             generated_lanes == 3u ? "float3" : "float2") ||
         !gw_md_expect_string(g, m->operands[4], "air.arg_name") ||
         !gw_md_arg_name(g, m->operands[5])) return 0;
-    if (!generated) return strncmp(key->string, "user(", 5u) == 0;
+    if (generated_lanes == 0u) return strncmp(key->string, "user(", 5u) == 0;
     char expected[96];
-    return gw_format_fragment_input_key(expected, gw_md_at(g, m->operands[5])->string) &&
-           strcmp(key->string, expected) == 0;
+    const char *name = gw_md_at(g, m->operands[5])->string;
+    const int n = snprintf(expected, sizeof expected, "generated(%zu%sDv%u_f)",
+                           strlen(name), name, generated_lanes);
+    return n > 0 && (size_t)n < sizeof expected && strcmp(key->string, expected) == 0;
 }
 
 static int gw_guard_vertex_attribute(gw_guard_t *g, int32_t id, uint32_t slot,
@@ -1264,6 +1291,138 @@ static int gw_guard_vertex_vbo_ops(const nvmtl_air_sem_module_t *mod,
     return 1;
 }
 
+static int gw_readonly_buffer_desc(gw_guard_t *g, int32_t id, uint32_t slot,
+                                   uint32_t lanes, int32_t *binding)
+{
+    const nvmtl_air_sem_md_t *m = gw_md_at(g, id);
+    if (!m || m->kind != NVMTL_AIR_SEM_MD_NODE || m->operand_count != 16u) return 0;
+    int32_t v;
+    const char *type = lanes == 4u ? "float4" : lanes == 3u ? "packed_float3" : "float2";
+    return gw_md_i32_value(g, m->operands[0], &v) && v == (int32_t)slot &&
+           gw_md_expect_string(g, m->operands[1], "air.buffer") &&
+           gw_md_expect_string(g, m->operands[2], "air.location_index") &&
+           gw_md_i32_value(g, m->operands[3], binding) && *binding >= 0 &&
+           (uint32_t)*binding <= GW_MAX_GRAPHICS_BUFFER_BINDING &&
+           gw_md_i32_value(g, m->operands[4], &v) && v == 1 &&
+           gw_md_expect_string(g, m->operands[5], "air.read") &&
+           gw_md_expect_string(g, m->operands[6], "air.address_space") &&
+           gw_md_i32_value(g, m->operands[7], &v) && v == 2 &&
+           gw_md_expect_string(g, m->operands[8], "air.arg_type_size") &&
+           gw_md_i32_value(g, m->operands[9], &v) && v == (int32_t)(4u * lanes) &&
+           gw_md_expect_string(g, m->operands[10], "air.arg_type_align_size") &&
+           gw_md_i32_value(g, m->operands[11], &v) && v == (lanes == 3u ? 4 : (int32_t)(4u * lanes)) &&
+           gw_md_expect_string(g, m->operands[12], "air.arg_type_name") &&
+           gw_md_expect_string(g, m->operands[13], type) &&
+           gw_md_expect_string(g, m->operands[14], "air.arg_name") &&
+           gw_md_arg_name(g, m->operands[15]);
+}
+
+static int gw_readonly_vertex_metadata(gw_guard_t *g, const nvmtl_air_sem_md_t *inputs,
+                                       const nvmtl_air_sem_md_t *outputs, int lanes)
+{
+    const uint32_t buffers = lanes ? 2u : 1u;
+    int32_t position_binding, varying_binding;
+    if (inputs->operand_count != buffers + 1u || outputs->operand_count != buffers ||
+        !gw_guard_vertex_id_desc(g, inputs->operands[buffers], buffers) ||
+        !gw_readonly_buffer_desc(g, inputs->operands[0], 0u, 4u, &position_binding)) return 0;
+    if (!lanes) return gw_guard_vertex_output(g, outputs->operands[0]);
+    return gw_guard_direct_vertex_position(g, outputs->operands[0]) &&
+           gw_guard_vertex_varying(g, outputs->operands[1], (uint32_t)lanes) &&
+           gw_readonly_buffer_desc(g, inputs->operands[1], 1u, (uint32_t)lanes, &varying_binding) &&
+           position_binding != varying_binding;
+}
+
+static int gw_value_is_inst(const nvmtl_air_sem_value_t *v, uint32_t index)
+{
+    return v->kind == NVMTL_AIR_SEM_VALUE_INSTRUCTION && v->index == index;
+}
+
+static int gw_value_is_i64_const(const nvmtl_air_sem_module_t *mod,
+                                 const nvmtl_air_sem_value_t *v, uint32_t want)
+{
+    if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT || v->index >= mod->const_count) return 0;
+    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    return (c->kind == NVMTL_AIR_SEM_CONST_INTEGER || c->kind == NVMTL_AIR_SEM_CONST_NULL) &&
+           c->type_id == v->type_id && gw_type_is_int_bits(mod, v->type_id, 64u) && c->bits == want;
+}
+
+static int gw_value_is_undef(const nvmtl_air_sem_module_t *mod,
+                             const nvmtl_air_sem_value_t *v, uint32_t type)
+{
+    return v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT && v->type_id == type &&
+           v->index < mod->const_count && mod->constants[v->index].type_id == type &&
+           mod->constants[v->index].kind == NVMTL_AIR_SEM_CONST_UNDEF;
+}
+
+/* GEP and nonvolatile load from the given buffer at the zero-extended vertex
+ * ID. Packed float3 is loaded one scalar at a time with a [3 x float] stride. */
+static int gw_readonly_vertex_load(const nvmtl_air_sem_module_t *mod,
+                                   const nvmtl_air_sem_function_t *fn, uint32_t index,
+                                   uint32_t buffer, uint32_t type, uint32_t align, int lane)
+{
+    const nvmtl_air_sem_inst_t *gep = &fn->insts[index];
+    const nvmtl_air_sem_inst_t *load = &fn->insts[index + 1u];
+    if (gep->kind != NVMTL_AIR_SEM_INST_GEP || gep->operand_count != (lane < 0 ? 2u : 3u) ||
+        gep->flags != NVMTL_AIR_SEM_INST_FLAG_INBOUNDS || gep->addrspace != 2u ||
+        gep->operands[0].kind != NVMTL_AIR_SEM_VALUE_ARGUMENT || gep->operands[0].index != buffer ||
+        !gw_value_is_inst(&gep->operands[1], 0u) || gep->elem_type_id >= mod->type_count) return 0;
+    if (lane < 0) {
+        if (gep->elem_type_id != type) return 0;
+    } else {
+        const nvmtl_air_sem_type_t *src = &mod->types[gep->elem_type_id];
+        if (src->kind != NVMTL_AIR_SEM_TYPE_ARRAY || src->array_len != 3u || src->elem_type != type ||
+            !gw_value_is_i64_const(mod, &gep->operands[2], (uint32_t)lane)) return 0;
+    }
+    return load->kind == NVMTL_AIR_SEM_INST_LOAD && load->operand_count == 1u &&
+           load->type_id == type && load->align == align && load->addrspace == 2u &&
+           load->flags == 0u && gw_value_is_inst(&load->operands[0], index);
+}
+
+static int gw_guard_readonly_vertex_ops(const nvmtl_air_sem_module_t *mod,
+                                        const nvmtl_air_sem_function_t *fn, int lanes)
+{
+    const uint32_t count = lanes == 3 ? 14u : lanes == 2 ? 7u : 3u;
+    _Static_assert(NVMTL_AIR_SEM_MAX_INSTRS >= 14u, "read-only vertex instructions must be inline");
+    if (mod->declaration_count != 0u || fn->calling_conv != 0u || fn->inst_count != count ||
+        fn->return_void || fn->return_type_id != fn->ret_type ||
+        fn->return_const_index != NVMTL_AIR_SEM_NO_INDEX ||
+        fn->return_value_id != fn->insts[count - 1u].value_id) return 0;
+    const nvmtl_air_sem_inst_t *cast = &fn->insts[0];
+    if (cast->kind != NVMTL_AIR_SEM_INST_CAST || cast->opcode != NVMTL_AIR_SEM_CAST_ZEXT ||
+        cast->operand_count != 1u || cast->operands[0].kind != NVMTL_AIR_SEM_VALUE_ARGUMENT ||
+        cast->operands[0].index != fn->param_count - 1u ||
+        !gw_type_is_int_bits(mod, cast->type_id, 64u)) return 0;
+    const uint32_t position = lanes ? mod->types[fn->ret_type].field_types[0] : fn->ret_type;
+    if (!gw_readonly_vertex_load(mod, fn, 1u, 0u, position, 16u, -1)) return 0;
+    if (!lanes) return 1;
+
+    const uint32_t varying = mod->types[fn->ret_type].field_types[1];
+    if (lanes == 2) {
+        if (!gw_readonly_vertex_load(mod, fn, 3u, 1u, varying, 8u, -1)) return 0;
+    } else {
+        for (uint32_t lane = 0; lane < 3u; lane++) {
+            const uint32_t index = 3u + 3u * lane;
+            const nvmtl_air_sem_inst_t *insert = &fn->insts[index + 2u];
+            if (!gw_readonly_vertex_load(mod, fn, index, 1u, mod->types[varying].elem_type, 4u, (int)lane) ||
+                insert->kind != NVMTL_AIR_SEM_INST_INSERTELT || insert->operand_count != 3u ||
+                insert->type_id != varying || !gw_value_is_inst(&insert->operands[1], index + 1u) ||
+                !gw_value_is_i64_const(mod, &insert->operands[2], lane) ||
+                !(lane == 0u ? gw_value_is_undef(mod, &insert->operands[0], varying) :
+                               gw_value_is_inst(&insert->operands[0], index - 1u))) return 0;
+        }
+    }
+    const nvmtl_air_sem_inst_t *first = &fn->insts[count - 2u];
+    const nvmtl_air_sem_inst_t *last = &fn->insts[count - 1u];
+    return first->kind == NVMTL_AIR_SEM_INST_INSERTVALUE && first->operand_count == 2u &&
+           first->type_id == fn->ret_type && first->opcode == 0u &&
+           gw_value_is_undef(mod, &first->operands[0], fn->ret_type) &&
+           gw_value_is_inst(&first->operands[1], 2u) &&
+           last->kind == NVMTL_AIR_SEM_INST_INSERTVALUE && last->operand_count == 2u &&
+           last->type_id == fn->ret_type && last->opcode == 1u &&
+           gw_value_is_inst(&last->operands[0], count - 2u) &&
+           gw_value_is_inst(&last->operands[1], count - 3u);
+}
+
 /* ---- Item 323 BUFFER_OPS instruction-shape checks ---- */
 
 static int gw_ptr_root_arg(const nvmtl_air_sem_function_t *fn,
@@ -1525,14 +1684,17 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                               gw_direct_vertex_signature(mod, fn);
     const int vertex_attributes = mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX &&
                                   gw_attribute_vertex_signature(mod, fn);
+    const int readonly_lanes = stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX
+                             ? gw_readonly_vertex_signature(mod, fn) : -1;
     /* The existing graphics guards inspect only the inline instruction
      * array. The direct vertex subset checks the bounded canonical SSA body
      * produced by the decoder's inline-and-overflow walker. */
-    if (!vertex_direct && !vertex_attributes && stage != NVMTL_AIR_GATEWAY_STAGE_COMPUTE &&
+    if (!vertex_direct && !vertex_attributes && readonly_lanes < 0 &&
+        stage != NVMTL_AIR_GATEWAY_STAGE_COMPUTE &&
         fn->inst_count > NVMTL_AIR_SEM_MAX_INSTRS)
         return NVMTL_AIR_GATEWAY_GUARD_INSTRUCTION;
     if (mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX)
-        if (fn->param_count > 2u && !vertex_direct && !vertex_attributes)
+        if (fn->param_count > 2u && !vertex_direct && !vertex_attributes && readonly_lanes < 0)
             return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
     const int frag_interp_arg1 = gw_fragment_returns_second_vec4f32(mod, fn);
 
@@ -1624,6 +1786,9 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                 return NVMTL_AIR_GATEWAY_GUARD_TYPE;
             }
         }
+    } else if (readonly_lanes >= 0) {
+        if (!gw_guard_readonly_vertex_ops(mod, fn, readonly_lanes))
+            return NVMTL_AIR_GATEWAY_GUARD_INSTRUCTION;
     } else if (vertex_direct || vertex_attributes) {
         if (fn->inst_count == 0u || fn->inst_count > GW_DIRECT_VS_MAX_INSTRUCTIONS ||
             fn->return_void || fn->return_type_id != fn->ret_type ||
@@ -2009,7 +2174,10 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
         const int vertex_vbo = (fn->param_count == 2u && !vertex_interp &&
                                 fn->ret_type < mod->type_count &&
                                 gw_type_is_vec4f32(mod, fn->ret_type));
-        if (vertex_direct) {
+        if (readonly_lanes >= 0) {
+            if (!gw_readonly_vertex_metadata(&g, inputs, outputs, readonly_lanes))
+                return NVMTL_AIR_GATEWAY_GUARD_METADATA;
+        } else if (vertex_direct) {
             if (inputs->operand_count != 4u || outputs->operand_count != 2u ||
                 !gw_guard_direct_vertex_position(&g, outputs->operands[0]) ||
                 !gw_guard_vertex_varying(&g, outputs->operands[1], 0) ||
@@ -2021,7 +2189,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
         } else if (vertex_attributes) {
             if (inputs->operand_count != 3u || outputs->operand_count != 2u ||
                 !gw_guard_direct_vertex_position(&g, outputs->operands[0]) ||
-                !gw_guard_vertex_varying(&g, outputs->operands[1], 1) ||
+                !gw_guard_vertex_varying(&g, outputs->operands[1], 4u) ||
                 !gw_guard_vertex_attribute(&g, inputs->operands[0], 0u, "float4") ||
                 !gw_guard_vertex_attribute(&g, inputs->operands[1], 1u, "float2") ||
                 !gw_guard_vertex_buffer(&g, inputs->operands[2], 2u, 1u, 2u))
@@ -2905,6 +3073,32 @@ static int gw_vertex_definition(const char *p, const char *end, const char *entr
            (gw_take(&p, end, " {\n") || gw_take(&p, end, " local_unnamed_addr {\n")) && p == end;
 }
 
+/* Select the source-backed cache check using only a bounded signature match.
+ * The match itself never admits cached text. */
+static int gw_readonly_vertex_text_signature(const char *text, size_t len, const char *entry)
+{
+    const char *end = text + len;
+    for (const char *p = text; p < end;) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) return 0;
+        const char *q = p;
+        p = nl + 1;
+        if (!gw_take(&q, nl, "define ")) continue;
+        (void)gw_take(&q, nl, "internal ");
+        int aggregate = 0;
+        if (!gw_take(&q, nl, "<4 x float> @")) {
+            aggregate = 1;
+            if (!gw_take(&q, nl, "<{ <4 x float>, ") ||
+                (!gw_take(&q, nl, "<2 x float> }> @") && !gw_take(&q, nl, "<3 x float> }> @"))) return 0;
+        }
+        if (!gw_take(&q, nl, entry) || !gw_take(&q, nl, "(ptr addrspace(2) %0, ")) return 0;
+        return (aggregate ? gw_take(&q, nl, "ptr addrspace(2) %1, i32 %2)") :
+                            gw_take(&q, nl, "i32 %1)")) &&
+               (gw_take(&q, nl, " {") || gw_take(&q, nl, " local_unnamed_addr {")) && q == nl;
+    }
+    return 0;
+}
+
 /* Follow the selected fragment entry on the cold and warm paths. In this
  * form no-perspective is allowed only on the unread position descriptor. */
 static int gw_validate_fragment_position_text(const char *text, size_t len,
@@ -3007,18 +3201,22 @@ int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
     return rc;
 }
 
-static int gw_validate_cached_text(const uint8_t *text, size_t len,
-                                   uint32_t stage, const char *entry_name,
-                                   const nvmtl_air_gateway_compute_t *compute)
+static int gw_text_bytes_valid(const uint8_t *text, size_t len)
 {
     if (!text || len == 0u || len > NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES) return 0;
-    if (!gw_stage_supported(stage)) return 0;
     for (size_t i = 0; i < len; i++) {
         if (text[i] < 0x20u || text[i] > 0x7eu) {
             if (text[i] != '\n') return 0;
         }
     }
-    if (text[len - 1u] != '\n') return 0;
+    return text[len - 1u] == '\n';
+}
+
+static int gw_validate_cached_text(const uint8_t *text, size_t len,
+                                   uint32_t stage, const char *entry_name,
+                                   const nvmtl_air_gateway_compute_t *compute)
+{
+    if (!gw_stage_supported(stage) || !gw_text_bytes_valid(text, len)) return 0;
 
     const int buffer_ops = stage == NVMTL_AIR_GATEWAY_STAGE_COMPUTE && compute &&
                            compute->present == 1u &&
@@ -3470,6 +3668,26 @@ static uint32_t gw_payload_validate(const uint8_t *pl, size_t plen, const uint8_
         free(mod);
         if (canonical_len != tlen || memcmp(canonical, pl + GW_TEXT_OFFSET, tlen) != 0)
             return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
+    } else if (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
+               gw_readonly_vertex_text_signature(cached_text, tlen, entry_name)) {
+        /* Rebuild the validated vertex body and descriptors from the AIR. */
+        nvmtl_air_sem_module_t *mod = gw_alloc_sem_module();
+        if (!mod) return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
+        nvmtl_air_decode_info_t info = {0};
+        nvmtl_air_decode_error_t err = {0};
+        const uint32_t flags = NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR |
+                               NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | GW_SEM_FLAG_CMP_SELECT_GEP_PHI;
+        const int rc = nvmtl_air_decode_semantic_ex(air, air_size, flags, &info, mod, &err);
+        char canonical[NVMTL_AIR_SEM_MAX_TEXT];
+        size_t canonical_len = 0u;
+        const int ok = rc == NVMTL_AIR_DECODE_OK && mod->air_entry_function < mod->func_count &&
+            gw_readonly_vertex_signature(mod, &mod->functions[mod->air_entry_function]) >= 0 &&
+            gw_guard_module(mod, stage, entry_name, 0u, NULL) == NVMTL_AIR_GATEWAY_GUARD_OK &&
+            nvmtl_air_decode_to_text(mod, canonical, sizeof canonical, &canonical_len, &err) == NVMTL_AIR_DECODE_OK &&
+            canonical_len == tlen && memcmp(canonical, cached_text, tlen) == 0 &&
+            gw_text_bytes_valid((const uint8_t *)canonical, canonical_len);
+        free(mod);
+        if (!ok) return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
     } else if (!gw_validate_cached_text(pl + GW_TEXT_OFFSET, tlen, stage, entry_name, &compute))
         return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
     /* Reserved bytes after the compute summary must be zero. */
@@ -3708,19 +3926,20 @@ static int gw_decode_extended_vertex(const uint8_t *air, size_t air_size,
                                      nvmtl_air_gateway_diag_t *d)
 {
     const uint32_t extended = flags | GW_SEM_FLAG_CMP_SELECT_GEP_PHI | GW_SEM_FLAG_TEX_CALL;
+    const int gep = previous->block_id == 12u && previous->record_code == 43u;
     const int settype = previous->record_code == 1u;
     if (extended == flags || status != NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE ||
-        previous->block_id != 11u || (!settype && previous->record_code != 3u))
+        (!gep && (previous->block_id != 11u || (!settype && previous->record_code != 3u))))
         return 0;
     nvmtl_air_decode_info_t info = {0};
     nvmtl_air_decode_error_t err = {0};
     memset(mod, 0, sizeof *mod);
     const int rc = nvmtl_air_decode_semantic_ex(air, air_size, extended, &info, mod, &err);
     if (rc != NVMTL_AIR_DECODE_OK || mod->air_stage != NVMTL_AIR_SEM_STAGE_VERTEX ||
-        mod->func_count != NVMTL_AIR_SEM_MAX_FUNCTIONS ||
-        (!gw_attribute_vertex_signature(mod, &mod->functions[0]) &&
-         (settype || mod->functions[0].param_count != 4u)))
-        return 0;
+        mod->func_count != NVMTL_AIR_SEM_MAX_FUNCTIONS || mod->air_entry_function != 0u) return 0;
+    const nvmtl_air_sem_function_t *fn = &mod->functions[0];
+    if (gw_readonly_vertex_signature(mod, fn) < 0 &&
+        (gep || (!gw_attribute_vertex_signature(mod, fn) && (settype || fn->param_count != 4u)))) return 0;
     gw_diag_copy_decode(d, rc, &err);
     return 1;
 }
@@ -3958,8 +4177,11 @@ static int gw_emit_text(const nvmtl_air_sem_module_t *mod, uint32_t stage,
         d->decode_byte_offset = terr.byte_offset;
         return NVMTL_AIR_GATEWAY_ERR_INTERNAL;
     }
-    if (!gw_validate_cached_text((const uint8_t *)text, text_len, stage,
-                                 entry_name, compute))
+    const int readonly_vertex = stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
+        gw_readonly_vertex_signature(mod, &mod->functions[mod->air_entry_function]) >= 0;
+    if (readonly_vertex ? (!gw_text_bytes_valid((const uint8_t *)text, text_len) ||
+                           !gw_readonly_vertex_text_signature(text, text_len, entry_name)) :
+                          !gw_validate_cached_text((const uint8_t *)text, text_len, stage, entry_name, compute))
         return NVMTL_AIR_GATEWAY_ERR_INTERNAL;
     gw_sha256((const uint8_t *)text, text_len, text_sha);
     if (out_len) *out_len = text_len;
