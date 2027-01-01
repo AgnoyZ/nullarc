@@ -69,12 +69,14 @@ class AppProfileWiringTests(unittest.TestCase):
         self.assertIn("nvmtl_profile_air_leaf(", self.lib)
         self.assertIn("nvmtl_app_profile_cache_tag()", self.lib)
 
-        # Verify each individual cache-key builder passes the profile tag directly:
-        # 1) Central SPIR-V disk cache path (also serves fc, variant, refl, link)
-        spv_fn = self.lib.split("static NSString *nvmtl_spvcache_path_digest(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn("nvmtl_profile_spv_leaf(", spv_fn)
-        self.assertIn("nvmtl_app_profile_cache_tag()", spv_fn,
-                      "SPIR-V cache path builder must pass nvmtl_app_profile_cache_tag()")
+        # 1) The SPIR-V digest key carries the profile for both memo and disk use.
+        spv_key_fn = self.lib.split("static NSString *nvmtl_spvcache_key_digest(", 1)[1].split("\n}\n", 1)[0]
+        self.assertRegex(spv_key_fn,
+                         r"nvmtl_profile_spv_leaf\([^)]*,\s*nvmtl_app_profile_cache_tag\(\)\)",
+                         "SPIR-V cache key builder must pass nvmtl_app_profile_cache_tag()")
+        spv_path_fn = self.lib.split("static NSString *nvmtl_spvcache_path_digest(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("return nvmtl_spvcache_path_for_key(nvmtl_spvcache_key_digest(h, stage));", spv_path_fn,
+                      "SPIR-V disk cache path must use the same profiled digest key")
 
         # 2) AIR text cache path
         air_fn = self.lib.split("static NSString *nvmtl_aircache_path(", 1)[1].split("\n}\n", 1)[0]
