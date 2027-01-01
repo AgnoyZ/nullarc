@@ -766,9 +766,9 @@ static int tr_op_bo_free(void *ctx, uint32_t bo_handle)
     return rc;
 }
 
-static int tr_op_bo_import_iosurface_locked(nvmtl_phx_transport *tr, uint32_t surface_id, uint64_t size,
-                                            uint64_t align, uint32_t flags, uint32_t *out_bo_handle,
-                                            uint64_t *out_gpu_va)
+static int tr_share_iosurface_locked(nvmtl_phx_transport *tr, uint32_t surface_id, uint64_t size,
+                                            uint64_t align, uint32_t flags, const nvmtl_native_iosurface_layout *layout,
+                                            uint32_t *out_bo_handle, uint64_t *out_gpu_va)
 {
     if (!tr || !out_bo_handle || !out_gpu_va || !tr->open) return NVMTL_NATIVE_ERR_INVALID;
     *out_bo_handle = 0u;
@@ -789,19 +789,26 @@ static int tr_op_bo_import_iosurface_locked(nvmtl_phx_transport *tr, uint32_t su
     if (asize == 0ull || asize > NVMTL_PHX_MAX_BO_BYTES) return NVMTL_NATIVE_ERR_OVERFLOW;
     if (!tr->surfshare_granted) return NVMTL_NATIVE_ERR_UNSUPPORTED;
 
-    const uint64_t cookie = phx_find_cookie(tr, surface_id, 0u);
-    if (cookie == 0ull) return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    const uint64_t cookie = layout ? 0 : phx_find_cookie(tr, surface_id, 0u);
+    if (!layout && cookie == 0ull) return NVMTL_NATIVE_ERR_UNSUPPORTED;
 
     struct phxn_surf_share in;
     struct phxn_surf_share out;
     memset(&in, 0, sizeof(in));
     memset(&out, 0, sizeof(out));
     in.version = PHXN_SURF_SHARE_VERSION;
-    in.op = PHXN_SS_OP_IMPORT;
+    in.op = layout ? PHXN_SS_OP_EXPORT : PHXN_SS_OP_IMPORT;
     in.surfaceID = surface_id;
     in.plane = 0u;
     in.flags = PHXN_SS_PERM_READ | PHXN_SS_PERM_WRITE;
     in.cookie = cookie;
+    if (layout) {
+        in.length = asize;
+        in.pitch = layout->pitch;
+        in.width = layout->width;
+        in.height = layout->height;
+        in.format = layout->format;
+    }
     size_t outsz = sizeof(out);
     tr->stats.iosurface_import_calls++;
     const int rc = phx_do_call(tr, PHXN_SEL_SURF_SHARE, NULL, 0u, &in, sizeof(in), NULL, NULL, &out, &outsz);
@@ -821,7 +828,8 @@ static int tr_op_bo_import_iosurface_locked(nvmtl_phx_transport *tr, uint32_t su
     }
     if (out.length == 0ull || (out.length & (NVMTL_NATIVE_PAGE_SIZE - 1ull)) != 0ull ||
         (out.offset & (NVMTL_NATIVE_PAGE_SIZE - 1ull)) != 0ull ||
-        out.length < asize || out.length > NVMTL_PHX_MAX_BO_BYTES) {
+        out.length < asize || out.length > NVMTL_PHX_MAX_BO_BYTES ||
+        (layout && (out.offset != 0 || out.length != asize))) {
         (void)phx_shared_release(tr, handle);
         return NVMTL_NATIVE_ERR_TRANSPORT;
     }
@@ -868,13 +876,24 @@ static int tr_op_bo_import_iosurface_locked(nvmtl_phx_transport *tr, uint32_t su
     return NVMTL_NATIVE_OK;
 }
 
+static int tr_op_bo_export_iosurface(void *ctx, uint32_t surface_id, uint64_t size, uint64_t align,
+    uint32_t flags, const nvmtl_native_iosurface_layout *layout, uint32_t *handle, uint64_t *va)
+{
+    nvmtl_phx_transport *tr = ctx;
+    if (!tr || !layout) return NVMTL_NATIVE_ERR_INVALID;
+    pthread_mutex_lock(&tr->lock);
+    const int rc = tr_share_iosurface_locked(tr, surface_id, size, align, flags, layout, handle, va);
+    pthread_mutex_unlock(&tr->lock);
+    return rc;
+}
+
 static int tr_op_bo_import_iosurface(void *ctx, uint32_t surface_id, uint64_t size, uint64_t align,
                                      uint32_t flags, uint32_t *out_bo_handle, uint64_t *out_gpu_va)
 {
     nvmtl_phx_transport *tr = (nvmtl_phx_transport *)ctx;
     if (!tr) return NVMTL_NATIVE_ERR_INVALID;
     pthread_mutex_lock(&tr->lock);
-    const int rc = tr_op_bo_import_iosurface_locked(tr, surface_id, size, align, flags, out_bo_handle, out_gpu_va);
+    const int rc = tr_share_iosurface_locked(tr, surface_id, size, align, flags, NULL, out_bo_handle, out_gpu_va);
     pthread_mutex_unlock(&tr->lock);
     return rc;
 }
@@ -1488,6 +1507,7 @@ nvmtl_native_transport_ops nvmtl_phx_transport_ops(nvmtl_phx_transport *tr)
     ops.bo_alloc = tr_op_bo_alloc;
     ops.bo_free = tr_op_bo_free;
     ops.bo_import_iosurface = tr_op_bo_import_iosurface;
+    ops.bo_export_iosurface = tr_op_bo_export_iosurface;
     ops.submit_ib = tr_op_submit_ib;
     ops.query_fence = tr_op_query_fence;
     ops.wait_fence = tr_op_wait_fence;

@@ -13,6 +13,8 @@
 #include "nvmtl_native_device.h"
 
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +43,7 @@ struct nvmtl_native_device {
     nvmtl_native_device_stats stats;
 
     nvmtl_dev_slot *slots;
+    pthread_mutex_t bo_lock;
     uint32_t max_bos;
     uint32_t free_head;     /* 1-based slot index, 0 = empty */
     uint32_t active_count;
@@ -55,8 +58,17 @@ struct nvmtl_native_device {
     uint64_t ring_align;
     uint64_t tiled_align;
 
-    int quarantined;
+    _Atomic int quarantined;
 };
+
+static void unlock_bo_table(pthread_mutex_t **lock)
+{
+    pthread_mutex_unlock(*lock);
+}
+
+#define LOCK_BO_TABLE(dev) \
+    pthread_mutex_t *bo_lock __attribute__((cleanup(unlock_bo_table))) = &(dev)->bo_lock; \
+    pthread_mutex_lock(bo_lock)
 
 /* ---- Small helpers --------------------------------------------------------------------------------------------- */
 
@@ -434,6 +446,11 @@ nvmtl_native_status nvmtl_native_device_create(const nvmtl_native_device_config 
         free(dev);
         return NVMTL_NATIVE_ERR_NOMEM;
     }
+    if (pthread_mutex_init(&dev->bo_lock, NULL) != 0) {
+        free(slots);
+        free(dev);
+        return NVMTL_NATIVE_ERR_NOMEM;
+    }
 
     dev->ops = cfg->transport;
     dev->slots = slots;
@@ -465,7 +482,7 @@ nvmtl_native_status nvmtl_native_device_create(const nvmtl_native_device_config 
     dev->free_head = 1u;
     dev->active_count = 0u;
     dev->total_pins = 0u;
-    dev->quarantined = 0;
+    atomic_init(&dev->quarantined, 0);
     dev_stats_sync(dev);
 
     *out_dev = dev;
@@ -485,7 +502,7 @@ void nvmtl_native_device_destroy(nvmtl_native_device *dev)
         }
     }
     free(dev->slots);
-    memset(dev, 0, sizeof(*dev));
+    pthread_mutex_destroy(&dev->bo_lock);
     free(dev);
 }
 
@@ -509,14 +526,14 @@ nvmtl_native_status nvmtl_native_device_quarantine(nvmtl_native_device *dev,
     if (!dev) return NVMTL_NATIVE_ERR_INVALID;
     if ((unsigned)queue_kind >= (unsigned)NVMTL_NATIVE_QUEUE_COUNT) return NVMTL_NATIVE_ERR_INVALID;
 
-    dev->stats.quarantine_events++;
-    if (!dev->quarantined) {
-        dev->quarantined = 1;
-        dev->stats.device_lost_count++;
+    {
+        LOCK_BO_TABLE(dev);
+        dev->stats.quarantine_events++;
+        if (!atomic_exchange(&dev->quarantined, 1)) dev->stats.device_lost_count++;
+        dev->stats.quarantined = 1u;
+        dev->stats.last_fault_queue = queue_kind;
+        dev->stats.last_fault_reason = reason_code;
     }
-    dev->stats.quarantined = 1u;
-    dev->stats.last_fault_queue = queue_kind;
-    dev->stats.last_fault_reason = reason_code;
 
     int rc = dev->ops.reset_or_quarantine(dev->ops.ctx, queue_kind, reason_code);
     return normalize_transport_rc(rc);
@@ -527,8 +544,9 @@ nvmtl_native_status nvmtl_native_device_quarantine(nvmtl_native_device *dev,
 static nvmtl_native_status dev_alloc_common(nvmtl_native_device *dev, int is_import,
                                             uint32_t surface_id, uint64_t size, uint64_t align,
                                             uint32_t flags, uint64_t *out_handle,
-                                            nvmtl_native_bo_info *out_info)
+                                            nvmtl_native_bo_info *out_info, const nvmtl_native_iosurface_layout *layout)
 {
+    LOCK_BO_TABLE(dev);
     uint64_t *fail_counter = is_import ? &dev->stats.iosurface_import_fail : &dev->stats.bo_alloc_fail;
     if (dev->quarantined) {
         dev->stats.post_quarantine_rejects++;
@@ -596,7 +614,10 @@ static nvmtl_native_status dev_alloc_common(nvmtl_native_device *dev, int is_imp
     uint64_t gpu_va = 0ull;
     void *cpu_ptr = NULL;
     int rc;
-    if (is_import) {
+    if (layout) {
+        rc = dev->ops.bo_export_iosurface(dev->ops.ctx, surface_id, geom.aligned_size,
+                                          geom.eff_align, flags, layout, &th, &gpu_va);
+    } else if (is_import) {
         rc = dev->ops.bo_import_iosurface(dev->ops.ctx, surface_id, geom.aligned_size,
                                           geom.eff_align, flags, &th, &gpu_va);
     } else {
@@ -671,7 +692,7 @@ nvmtl_native_status nvmtl_native_device_bo_alloc(nvmtl_native_device *dev, uint6
     if (!dev || !out_handle) return NVMTL_NATIVE_ERR_INVALID;
     *out_handle = 0ull;
     if (out_info) memset(out_info, 0, sizeof(*out_info));
-    return dev_alloc_common(dev, 0, 0u, size, align, flags, out_handle, out_info);
+    return dev_alloc_common(dev, 0, 0u, size, align, flags, out_handle, out_info, NULL);
 }
 
 nvmtl_native_status nvmtl_native_device_bo_import_iosurface(nvmtl_native_device *dev, uint32_t surface_id,
@@ -682,13 +703,27 @@ nvmtl_native_status nvmtl_native_device_bo_import_iosurface(nvmtl_native_device 
     if (!dev || !out_handle) return NVMTL_NATIVE_ERR_INVALID;
     *out_handle = 0ull;
     if (out_info) memset(out_info, 0, sizeof(*out_info));
-    return dev_alloc_common(dev, 1, surface_id, size, align, flags, out_handle, out_info);
+    return dev_alloc_common(dev, 1, surface_id, size, align, flags, out_handle, out_info, NULL);
+}
+
+nvmtl_native_status nvmtl_native_device_bo_export_iosurface(nvmtl_native_device *dev, uint32_t surface_id,
+    uint64_t size, const nvmtl_native_iosurface_layout *layout, uint64_t *out_handle, nvmtl_native_bo_info *out_info)
+{
+    if (!dev || !out_handle || !layout || !layout->width || !layout->height ||
+        !layout->pitch || !layout->format || layout->height > size / layout->pitch)
+        return NVMTL_NATIVE_ERR_INVALID;
+    *out_handle = 0;
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    if (!dev->ops.bo_export_iosurface) return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    return dev_alloc_common(dev, 1, surface_id, size, NVMTL_NATIVE_PAGE_SIZE, NVMTL_NATIVE_BO_IOSURFACE,
+                            out_handle, out_info, layout);
 }
 
 nvmtl_native_status nvmtl_native_device_bo_get(nvmtl_native_device *dev, uint64_t handle,
                                                nvmtl_native_bo_info *out_info)
 {
     if (!dev) return NVMTL_NATIVE_ERR_INVALID;
+    LOCK_BO_TABLE(dev);
     nvmtl_dev_slot *slot = dev_lookup_slot(dev, handle);
     if (!slot) {
         dev->stats.handle_stale_rejects++;
@@ -702,6 +737,7 @@ nvmtl_native_status nvmtl_native_device_bo_get(nvmtl_native_device *dev, uint64_
 nvmtl_native_status nvmtl_native_device_bo_ref(nvmtl_native_device *dev, uint64_t handle)
 {
     if (!dev) return NVMTL_NATIVE_ERR_INVALID;
+    LOCK_BO_TABLE(dev);
     nvmtl_dev_slot *slot = dev_lookup_slot(dev, handle);
     if (!slot) {
         dev->stats.handle_stale_rejects++;
@@ -715,6 +751,7 @@ nvmtl_native_status nvmtl_native_device_bo_ref(nvmtl_native_device *dev, uint64_
 nvmtl_native_status nvmtl_native_device_bo_unref(nvmtl_native_device *dev, uint64_t handle)
 {
     if (!dev) return NVMTL_NATIVE_ERR_INVALID;
+    LOCK_BO_TABLE(dev);
     nvmtl_dev_slot *slot = dev_lookup_slot(dev, handle);
     if (!slot) {
         dev->stats.bo_free_stale_reject++;
@@ -735,6 +772,7 @@ nvmtl_native_status nvmtl_native_device_bo_unref(nvmtl_native_device *dev, uint6
 nvmtl_native_status nvmtl_native_device_bo_pin(nvmtl_native_device *dev, uint64_t handle)
 {
     if (!dev) return NVMTL_NATIVE_ERR_INVALID;
+    LOCK_BO_TABLE(dev);
     if (dev->quarantined) {
         dev->stats.post_quarantine_rejects++;
         return NVMTL_NATIVE_ERR_DEVICE_LOST;
@@ -755,6 +793,7 @@ nvmtl_native_status nvmtl_native_device_bo_pin(nvmtl_native_device *dev, uint64_
 nvmtl_native_status nvmtl_native_device_bo_unpin(nvmtl_native_device *dev, uint64_t handle)
 {
     if (!dev) return NVMTL_NATIVE_ERR_INVALID;
+    LOCK_BO_TABLE(dev);
     /* Cleanup (unpin) remains permitted while quarantined so in-flight pins can always be released. */
     nvmtl_dev_slot *slot = dev_lookup_slot(dev, handle);
     if (!slot) {
@@ -1160,6 +1199,13 @@ static int mock_bo_import_iosurface(void *ctx, uint32_t surface_id, uint64_t siz
     return NVMTL_NATIVE_OK;
 }
 
+static int mock_bo_export_iosurface(void *ctx, uint32_t id, uint64_t size, uint64_t align,
+    uint32_t flags, const nvmtl_native_iosurface_layout *layout, uint32_t *handle, uint64_t *va)
+{
+    if (!layout) return NVMTL_NATIVE_ERR_INVALID;
+    return mock_bo_import_iosurface(ctx, id, size, align, flags, handle, va);
+}
+
 static int mock_register_fence(nvmtl_native_mock_transport *m, nvmtl_native_queue_kind q,
                                uint64_t fence_va)
 {
@@ -1315,6 +1361,7 @@ nvmtl_native_transport_ops nvmtl_native_mock_ops(nvmtl_native_mock_transport *m)
     ops.bo_alloc = mock_bo_alloc;
     ops.bo_free = mock_bo_free;
     ops.bo_import_iosurface = mock_bo_import_iosurface;
+    ops.bo_export_iosurface = mock_bo_export_iosurface;
     ops.submit_ib = mock_submit_ib;
     ops.query_fence = mock_query_fence;
     ops.wait_fence = mock_wait_fence;

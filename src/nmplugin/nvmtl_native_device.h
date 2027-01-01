@@ -18,7 +18,8 @@
  *   - `nvmtl_native_mock_transport`, a deterministic in-memory mock used by
  *     the offline ASan + UBSan test suite.
  *
- * The module is caller-serialized (no internal locks) and fail-closed:
+ * The BO table is serialized across resource and scheduler callers. Transport
+ * submission and fence sequencing remain caller-managed. The device is fail-closed:
  * budgets, alignment, 48-bit canonical GPUVM VA bounds, overlaps and stale
  * generation-tagged handles are all validated before any transport call. Once
  * a fatal device-lost/quarantine transition latches, new BO allocations,
@@ -147,6 +148,10 @@ typedef struct {
  * layer. The live PhxBringup shim maps these calls onto N48N selectors 1 (QUERYINFO), 3 (BOCREATE), 4 (BOFREE),
  * 5 (GEMVA), 7 (SUBMIT), 8 (WAITSEQ) and 23 (SURF_SHARE import); the offline mock implements them in memory. */
 typedef struct {
+    uint32_t width, height, pitch, format;
+} nvmtl_native_iosurface_layout;
+
+typedef struct {
     /* Allocate a BO, return an opaque transport handle, its GPUVA and an optional CPU mapping. */
     int (*bo_alloc)(void *ctx, uint64_t size, uint64_t align, uint32_t flags,
                     uint32_t *out_bo_handle, uint64_t *out_gpu_va, void **out_cpu_ptr);
@@ -178,6 +183,10 @@ typedef struct {
     int (*reset_or_quarantine)(void *ctx, nvmtl_native_queue_kind queue_kind, uint32_t reason_code);
 
     void *ctx;
+
+    /* Optional direct sharing of a task-owned, offset-zero plane. */
+    int (*bo_export_iosurface)(void *ctx, uint32_t surface_id, uint64_t size, uint64_t align,
+        uint32_t flags, const nvmtl_native_iosurface_layout *layout, uint32_t *handle, uint64_t *va);
 } nvmtl_native_transport_ops;
 
 /* ---- Device configuration & opaque device ---------------------------------------------------------------------- */
@@ -284,6 +293,8 @@ nvmtl_native_status nvmtl_native_device_bo_import_iosurface(nvmtl_native_device 
                                                             uint64_t size, uint64_t align, uint32_t flags,
                                                             uint64_t *out_handle,
                                                             nvmtl_native_bo_info *out_info);
+nvmtl_native_status nvmtl_native_device_bo_export_iosurface(nvmtl_native_device *dev, uint32_t surface_id,
+    uint64_t size, const nvmtl_native_iosurface_layout *layout, uint64_t *out_handle, nvmtl_native_bo_info *out_info);
 nvmtl_native_status nvmtl_native_device_bo_get(nvmtl_native_device *dev, uint64_t handle,
                                                nvmtl_native_bo_info *out_info);
 nvmtl_native_status nvmtl_native_device_bo_ref(nvmtl_native_device *dev, uint64_t handle);

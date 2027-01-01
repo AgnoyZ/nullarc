@@ -272,7 +272,7 @@ typedef struct {
     uint64_t fragment_offset[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_length[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_required[NVMTL_AIR_NVSC_MAX_BUFFERS];
-    uint64_t sampled_texture_id, sampled_texture_length;
+    uint64_t sampled_texture_id, sampled_texture_base, sampled_texture_length;
     uint32_t sampled_texture_width, sampled_texture_height;
     uint32_t sampled_texture_pitch, sampled_texture_format;
     nvmtl_g1_sampler_desc sampler;

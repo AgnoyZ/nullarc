@@ -66,10 +66,10 @@ nvmtl_native_resource_buffer_create(nvmtl_strict_device_ctx_t *c, uint64_t z,
   st(s, 0);
   return r;
 }
-nvmtl_native_resource *
-nvmtl_native_resource_iosurface_create(nvmtl_strict_device_ctx_t *c,
+static nvmtl_native_resource *
+resource_iosurface_create(nvmtl_strict_device_ctx_t *c,
                                        uint32_t id, uint64_t z, uint64_t a,
-                                       uint32_t f, int *s) {
+                                       uint32_t f, const nvmtl_native_iosurface_layout *layout, int *s) {
   st(s, NVMTL_NATIVE_ERR_INVALID);
   nvmtl_native_device *d = dev_of(c);
   if (!d || !id || !z)
@@ -81,7 +81,8 @@ nvmtl_native_resource_iosurface_create(nvmtl_strict_device_ctx_t *c,
   }
   nvmtl_native_bo_info i;
   uint64_t h = 0;
-  nvmtl_native_status x = nvmtl_native_device_bo_import_iosurface(
+  nvmtl_native_status x = layout ? nvmtl_native_device_bo_export_iosurface(d, id, z, layout, &h, &i)
+                                 : nvmtl_native_device_bo_import_iosurface(
       d, id, z, a ? a : NVMTL_NATIVE_PAGE_SIZE, f | NVMTL_NATIVE_BO_IOSURFACE,
       &h, &i);
   if (x) {
@@ -99,6 +100,16 @@ nvmtl_native_resource_iosurface_create(nvmtl_strict_device_ctx_t *c,
   st(s, 0);
   return r;
 }
+nvmtl_native_resource *nvmtl_native_resource_iosurface_create(nvmtl_strict_device_ctx_t *c,
+    uint32_t id, uint64_t size, uint64_t align, uint32_t flags, int *status) {
+  return resource_iosurface_create(c, id, size, align, flags, NULL, status);
+}
+
+nvmtl_native_resource *nvmtl_native_resource_iosurface_share(nvmtl_strict_device_ctx_t *c,
+    uint32_t id, uint64_t size, const nvmtl_native_iosurface_layout *layout, int *status) {
+  return resource_iosurface_create(c, id, size, NVMTL_NATIVE_PAGE_SIZE, NVMTL_NATIVE_BO_IOSURFACE, layout, status);
+}
+
 nvmtl_native_resource *nvmtl_native_resource_texture_create(
     nvmtl_strict_device_ctx_t *c, const nvmtl_native_texture_desc *d, int *s) {
   if (!d || !d->width || !d->height || !d->bytes_per_pixel ||
@@ -247,6 +258,37 @@ int nvmtl_native_resource_get(const nvmtl_native_resource *r,
 void *nvmtl_native_resource_contents(const nvmtl_native_resource *r) {
   return r && r->refs ? r->cpu : NULL;
 }
+static nvmtl_native_resource *resource_alias(nvmtl_native_device *dev,
+    const nvmtl_native_resource_info *parent, uint64_t offset, uint64_t size) {
+  if (!size || offset > parent->size || size > parent->size - offset) return NULL;
+  nvmtl_native_resource *r = calloc(1, sizeof *r);
+  if (!r) return NULL;
+  if (nvmtl_native_device_bo_ref(dev, parent->handle) != NVMTL_NATIVE_OK) {
+    free(r);
+    return NULL;
+  }
+  r->dev = dev;
+  r->handle = parent->handle;
+  r->gpu_va = parent->gpu_va + offset;
+  r->size = size;
+  r->cpu = parent->cpu_ptr ? (unsigned char *)parent->cpu_ptr + offset : NULL;
+  r->flags = parent->flags;
+  r->refs = 1;
+  return r;
+}
+nvmtl_native_resource *nvmtl_native_resource_alias(const nvmtl_native_resource *parent,
+    uint64_t offset, uint64_t size) {
+  nvmtl_native_resource_info info;
+  if (nvmtl_native_resource_get(parent, &info)) return NULL;
+  return resource_alias(parent->dev, &info, offset, size);
+}
+nvmtl_native_resource *nvmtl_native_heap_resource_alias(const nvmtl_native_heap_resource *heap,
+    const nvmtl_native_heap_alloc_info *allocation) {
+  nvmtl_native_bo_info info;
+  if (!heap || !allocation || nvmtl_native_device_bo_get(heap->dev, heap->bo, &info)) return NULL;
+  const nvmtl_native_resource_info parent = {heap->bo, info.gpu_va, info.size, info.cpu_ptr, info.flags};
+  return resource_alias(heap->dev, &parent, allocation->offset, allocation->size);
+}
 int nvmtl_native_resource_did_modify(nvmtl_native_resource *r, uint64_t o,
                                      uint64_t z) {
   return (!r || !r->refs || o > r->size || z > r->size - o)
@@ -263,13 +305,28 @@ static int hout(const nvmtl_heap_alloc_info *a,
   o->allocation_id = a->id;
   return 0;
 }
+
+/* All ranges share one BO. Retire deferred ranges only after all queues
+ * have dropped their pins on it. Device quarantine prevents reuse even if
+ * scheduler teardown later unpins an unconfirmed submission. */
+static int heap_prepare(nvmtl_native_heap_resource *h) {
+  nvmtl_native_bo_info info;
+  if (!h || nvmtl_native_device_bo_get(h->dev, h->bo, &info))
+    return NVMTL_NATIVE_ERR_INVALID;
+  if (nvmtl_native_device_is_quarantined(h->dev)) return NVMTL_NATIVE_ERR_DEVICE_LOST;
+  if (!info.pin_count && h->heap.deferred_count &&
+      nvmtl_heap_complete_fence(&h->heap, h->heap.completed_fence + 1u) != NVMTL_HEAP_OK)
+    return NVMTL_NATIVE_ERR_INVALID;
+  return 0;
+}
 nvmtl_native_heap_resource *
 nvmtl_native_heap_create(nvmtl_strict_device_ctx_t *c,
                          const nvmtl_native_heap_desc *x, int *s) {
   st(s, NVMTL_NATIVE_ERR_INVALID);
   nvmtl_native_device *d = dev_of(c);
-  if (!d || !x || !x->size)
+  if (!d || !x || x->size < NVMTL_HEAP_GRANULE_BYTES || x->type > 1u || x->storage_mode > 2u)
     return NULL;
+  const uint64_t capacity = x->size - x->size % NVMTL_HEAP_GRANULE_BYTES;
   nvmtl_native_heap_resource *h = calloc(1, sizeof *h);
   if (!h) {
     st(s, NVMTL_NATIVE_ERR_NOMEM);
@@ -278,11 +335,11 @@ nvmtl_native_heap_create(nvmtl_strict_device_ctx_t *c,
   nvmtl_native_bo_info i;
   uint64_t bo = 0;
   nvmtl_native_status q = nvmtl_native_device_bo_alloc(
-      d, x->size, NVMTL_NATIVE_PAGE_SIZE,
+      d, capacity, NVMTL_NATIVE_PAGE_SIZE,
       x->storage_mode == 2 ? NVMTL_NATIVE_BO_VRAM : NVMTL_NATIVE_BO_CPU_MAPPED,
       &bo, &i);
   if (q ||
-      nvmtl_heap_init(&h->heap, i.gpu_va, i.size,
+      nvmtl_heap_init(&h->heap, i.gpu_va, capacity,
                       x->type ? NVMTL_HEAP_TYPE_PLACEMENT
                               : NVMTL_HEAP_TYPE_AUTOMATIC) != NVMTL_HEAP_OK) {
     if (!q)
@@ -305,8 +362,10 @@ void nvmtl_native_heap_release(nvmtl_native_heap_resource *h) {
 int nvmtl_native_heap_alloc(nvmtl_native_heap_resource *h, uint64_t z,
                             uint32_t a, uint32_t hz,
                             nvmtl_native_heap_alloc_info *o) {
-  if (!h || !o)
+  if (!o)
     return NVMTL_NATIVE_ERR_INVALID;
+  int status = heap_prepare(h);
+  if (status) return status;
   nvmtl_heap_alloc_info x;
   return nvmtl_heap_alloc(&h->heap, z, a, (nvmtl_heap_hazard_mode)hz, 0, &x) ==
                  NVMTL_HEAP_OK
@@ -317,8 +376,10 @@ int nvmtl_native_heap_alloc_placement(nvmtl_native_heap_resource *h,
                                       uint64_t off, uint64_t z, uint32_t a,
                                       uint32_t hz,
                                       nvmtl_native_heap_alloc_info *o) {
-  if (!h || !o)
+  if (!o)
     return NVMTL_NATIVE_ERR_INVALID;
+  int status = heap_prepare(h);
+  if (status) return status;
   nvmtl_heap_alloc_info x;
   return nvmtl_heap_alloc_placement(&h->heap, off, z, a,
                                     (nvmtl_heap_hazard_mode)hz, 0,
@@ -328,12 +389,22 @@ int nvmtl_native_heap_alloc_placement(nvmtl_native_heap_resource *h,
 }
 int nvmtl_native_heap_free(nvmtl_native_heap_resource *h, uint32_t id,
                            uint64_t f) {
-  if (!h || !id)
+  nvmtl_native_bo_info info;
+  if (!h || !id || nvmtl_native_device_bo_get(h->dev, h->bo, &info))
     return NVMTL_NATIVE_ERR_INVALID;
-  (void)nvmtl_heap_use(&h->heap, id, f);
+  if (info.pin_count && f <= h->heap.completed_fence)
+    f = h->heap.completed_fence + 1u;
+  if (f && nvmtl_heap_use(&h->heap, id, f) != NVMTL_HEAP_OK)
+    return NVMTL_NATIVE_ERR_INVALID;
   return nvmtl_heap_free(&h->heap, id) == NVMTL_HEAP_OK
              ? 0
              : NVMTL_NATIVE_ERR_INVALID;
+}
+uint64_t nvmtl_native_heap_max_available(nvmtl_native_heap_resource *h, uint32_t alignment) {
+  uint64_t available = 0;
+  if (!heap_prepare(h))
+    (void)nvmtl_heap_max_available(&h->heap, alignment, &available);
+  return available;
 }
 nvmtl_native_sync_resource *
 nvmtl_native_event_create(nvmtl_strict_device_ctx_t *c, int shared, int *s) {

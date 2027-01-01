@@ -449,16 +449,21 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
                            draw->fragment_buffer_count != (sampled ? 0u : 1u))) return NVMTL_NATIVE_ERR_INVALID;
     nvmtl_native_device *device = buffer->queue->device;
     nvmtl_native_bo_info bo;
-    if (nvmtl_native_device_bo_get(device, target, &bo) || draw->target_required > bo.size)
+    if (nvmtl_native_device_bo_get(device, target, &bo) || draw->target_base < bo.gpu_va ||
+        draw->target_base - bo.gpu_va > bo.size ||
+        draw->target_length > bo.size - (draw->target_base - bo.gpu_va) ||
+        draw->target_required > draw->target_length)
         return NVMTL_NATIVE_ERR_INVALID;
-    nvmtl_air_render_placement_t placement = { .target_va = bo.gpu_va };
+    nvmtl_air_render_placement_t placement = { .target_va = draw->target_base };
     uint64_t handles[NVMTL_NATIVE_SCHED_MAX_PINNED_BOS] = {target};
     uint32_t count = 1u;
     if (sampled) {
         if (nvmtl_native_device_bo_get(device, sampled_texture, &bo) ||
-            !draw->sampled_texture_length || draw->sampled_texture_length > bo.size)
+            !draw->sampled_texture_length || draw->sampled_texture_base < bo.gpu_va ||
+            draw->sampled_texture_base - bo.gpu_va > bo.size ||
+            draw->sampled_texture_length > bo.size - (draw->sampled_texture_base - bo.gpu_va))
             return NVMTL_NATIVE_ERR_INVALID;
-        placement.sampled_texture_va = bo.gpu_va;
+        placement.sampled_texture_va = draw->sampled_texture_base;
         handles[count++] = sampled_texture;
     }
     for (uint32_t i = 0; i < draw->vertex_buffer_count; i++) {
