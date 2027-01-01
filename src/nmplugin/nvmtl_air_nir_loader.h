@@ -150,6 +150,7 @@ typedef struct {
 #define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_3D       3u /* Phase 15 opt-in: NVMTL_AIR_COMPILER_TEX3D=1 / PHASE15=1 */
 #define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_CUBE     4u /* Phase 15 opt-in: NVMTL_AIR_COMPILER_TEX3D=1 / PHASE15=1 */
 #define NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D         5u /* Phase 18 opt-in: NVMTL_AIR_COMPILER_GFX_TEX_EXT=1 / TEX=1 */
+#define NVMTL_AIR_NIR_TEX_KIND_TEXTURE_1D_ARRAY 6u /* Guarded GPUPass LUT. */
 #define NVMTL_AIR_NIR_SGPR_NONE           0xFFFFFFFFu
 
 typedef struct {
@@ -453,10 +454,16 @@ typedef struct {
     uint32_t n_buffers;           /* dense compiler buffer slots (0..n_buffers-1) */
     uint32_t buffer_unused_mask;  /* bit b: dense slot b is explicit !"air.arg_unused" (Metal binding optional) */
     uint32_t buffer_binding[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t buffer_param[NULLARC_AIR_NIR_MAX_BUFFERS];
+    uint32_t buffer_span[NULLARC_AIR_NIR_MAX_BUFFERS];  /* specialized GPUPass live loads */
+    uint32_t buffer_align[NULLARC_AIR_NIR_MAX_BUFFERS];
     uint32_t has_tex_slots;       /* 1 when tex_slots[] carries the parsed Set-0 T#/S# table order */
     uint32_t n_tex_slots;         /* == expected_n_textures + expected_n_samplers */
     nvmtl_air_nir_tex_slot tex_slots[NVMTL_AIR_NIR_MAX_TEX_SLOTS];
 } nvmtl_air_nir_gfx_binding_map;
+
+/* Recognize the strict gateway's specialized GPUPass text. */
+int nvmtl_air_nir_is_guarded_gpupass(const char *ll);
 
 /* Parse !air.vertex / !air.fragment metadata from `ll` and verify the parsed buffer/texture/sampler counts agree
  * with the compiled result (`expected_n_*`). `stage` must be NULLARC_AIR_NIR_STAGE_VERTEX or _FRAGMENT. Returns 1

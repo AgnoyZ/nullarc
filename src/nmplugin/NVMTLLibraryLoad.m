@@ -1567,6 +1567,21 @@ NSData *nvmtl_compile_library_entry_fc(NSData *air, NSString *ll, NSString *stag
                       ? cres.graphics.diagnostic : nerr,
                   cres.text.status,
                   nvmtl_air_strict_guard_reason_str((int)cres.text.diag.guard_reason));
+            for (uint32_t i = 0; specs && i < count && i < NULLARC_AIR_NIR_MAX_FC_SPECS; i++) {
+                const nullarc_air_nir_fc_spec_t *spec = &specs[i];
+                const char hex[] = "0123456789abcdef";
+                char payload[2u * NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES + 1u];
+                uint32_t bytes = spec->byte_size;
+                if (bytes > sizeof spec->value) bytes = sizeof spec->value;
+                for (uint32_t j = 0; j < bytes; j++) {
+                    payload[2u * j] = hex[spec->value[j] >> 4u];
+                    payload[2u * j + 1u] = hex[spec->value[j] & 0xfu];
+                }
+                payload[2u * bytes] = 0;
+                nvlog("library: strict AIR refused specialization %s (%s): index=%u type=%u size=%u bytes_le=%s",
+                      name.UTF8String, stage.UTF8String, spec->index, spec->data_type,
+                      spec->byte_size, payload);
+            }
             if (error) {
                 if (cres.native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS && cres.graphics.diagnostic[0])
                     *error = [NSString stringWithUTF8String:cres.graphics.diagnostic];

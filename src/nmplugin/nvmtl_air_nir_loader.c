@@ -19,6 +19,7 @@
 #endif
 
 #include "nvmtl_air_nir_loader.h"
+#include "nvmtl_air_nvsc.h"
 #include "nvmtl_pm4_gfx11_tex.h"
 
 /* Wave 10 (W10-NM3): pure GFX11 graphics binding layout contract + Metal function constant encoder. Both are
@@ -373,10 +374,30 @@ static int air_ll_mentions_depth2d_descriptor(const char *ll)
     return 0;
 }
 
+static const char air_gpupass_prefix[] = NVMTL_AIR_NVSC_SAMPLE_BOUND "\n; nullarc.strict.gpupass specialized\n";
+
+int nvmtl_air_nir_is_guarded_gpupass(const char *ll)
+{
+    return ll && strncmp(ll, air_gpupass_prefix, sizeof air_gpupass_prefix - 1u) == 0;
+}
+
+static int air_ll_mentions_unsupported_texture1d(const char *ll, int gpupass)
+{
+    static const char lut[] = "texture1d_array<float, sample>\"";
+    const char *match = ll;
+    while ((match = strstr(match, "texture1d")) != NULL) {
+        if (!gpupass || match == ll || match[-1] != '"' ||
+            strncmp(match, lut, sizeof lut - 1u) != 0)
+            return 1;
+        match += sizeof lut - 1u;
+    }
+    return 0;
+}
+
 /* Phase 15 always-fail-closed guard for AIR features not lowered by the dylib compiler (raytracing,
  * mesh/object shaders, tessellation patches, unsupported texture dimensions/array_ref forms). These stay
  * refused pre-dlopen even when NVMTL_AIR_COMPILER_PHASE15=1 is active. */
-static int air_ll_mentions_unsupported_runtime_feature(const char *ll)
+static int air_ll_mentions_unsupported_runtime_feature(const char *ll, int gpupass)
 {
     if (!ll)
         return 0;
@@ -391,7 +412,7 @@ static int air_ll_mentions_unsupported_runtime_feature(const char *ll)
            strstr(ll, "texturecube_array") != NULL ||
            strstr(ll, "depthcube") != NULL ||
            air_ll_mentions_depth2d_array(ll) ||
-           strstr(ll, "texture1d") != NULL ||
+           air_ll_mentions_unsupported_texture1d(ll, gpupass) ||
            strstr(ll, "texture2d_ms") != NULL ||
            strstr(ll, "texture_buffer") != NULL ||
            strstr(ll, "array_ref<texture3d") != NULL ||
@@ -1205,7 +1226,7 @@ int nvmtl_air_nir_compile_ex(const char *ll, const nvmtl_air_nir_opts *opts,
     }
     /* Phase 15: features not lowered by the dylib compiler (raytracing, mesh/object, tessellation, unsupported
      * texture shapes) ALWAYS stay fail-closed pre-dlopen even when Phase 15 opt-in flags are active. */
-    if (air_ll_mentions_unsupported_runtime_feature(ll)) {
+    if (air_ll_mentions_unsupported_runtime_feature(ll, 0)) {
         g_loader.tel.unsupported_fallbacks++;
         g_loader.tel.fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
@@ -1842,6 +1863,8 @@ typedef struct {
     uint32_t kind;
     uint32_t access_write;
     uint32_t tex_kind;   /* Phase 18: NVMTL_AIR_NIR_TEX_KIND_* for texture slots */
+    uint32_t span;
+    uint32_t align;
     uint8_t  unused;     /* Item 285: explicit well-formed !"air.arg_unused" buffer argument */
 } air_gfx_elem;
 
@@ -2038,6 +2061,36 @@ static int air_gfx_elem_cmp(const void *a, const void *b)
     return (x->idx > y->idx) - (x->idx < y->idx);
 }
 
+/* Parse the decoder's ordered list of live constant-buffer loads. */
+static int air_gpupass_spans(const char *ll, uint32_t *spans, uint32_t *aligns)
+{
+    static const char key[] = "; nullarc.strict.buffer_span ";
+    const char *p = ll + sizeof air_gpupass_prefix - 1u;
+    uint32_t next = 0u;
+    while (strncmp(p, key, sizeof key - 1u) == 0) {
+        p += sizeof key - 1u;
+        uint32_t fields[3];
+        for (unsigned i = 0; i < 3; i++) {
+            if (*p < '0' || *p > '9') return 0;
+            uint32_t value = 0u;
+            do {
+                const uint32_t digit = (uint32_t)(*p++ - '0');
+                if (value > (UINT32_MAX - digit) / 10u) return 0;
+                value = value * 10u + digit;
+            } while (*p >= '0' && *p <= '9');
+            if (*p++ != (i == 2u ? '\n' : ' ')) return 0;
+            fields[i] = value;
+        }
+        const uint32_t param = fields[0], span = fields[1], align = fields[2];
+        if (param < next || param >= NVMTL_AIR_GFX_PARSE_MAX_ARGS || !span ||
+            !align || (align & (align - 1u))) return 0;
+        spans[param] = span;
+        aligns[param] = align;
+        next = param + 1u;
+    }
+    return 1;
+}
+
 static int air_parse_graphics_bindings_impl(const char *ll, uint32_t stage,
                                             int check_counts,
                                             uint32_t expected_n_buffers,
@@ -2124,6 +2177,13 @@ static int air_parse_graphics_bindings_impl(const char *ll, uint32_t stage,
     memset(seen_idx, 0, sizeof seen_idx);
     uint32_t n_elems = 0u;
     uint32_t n_buf = 0u, n_tex = 0u, n_samp = 0u;
+    const int gpupass = stage == NULLARC_AIR_NIR_STAGE_FRAGMENT && nvmtl_air_nir_is_guarded_gpupass(ll);
+    uint32_t spans[NVMTL_AIR_GFX_PARSE_MAX_ARGS] = {0};
+    uint32_t aligns[NVMTL_AIR_GFX_PARSE_MAX_ARGS] = {0};
+    if (gpupass && !air_gpupass_spans(ll, spans, aligns)) {
+        set_err(err, err_len, "malformed GPUPass constant-buffer spans");
+        return 0;
+    }
 
     if (found_args) {
         const char *ap = args_body;
@@ -2216,18 +2276,22 @@ static int air_parse_graphics_bindings_impl(const char *ll, uint32_t stage,
                                 air_has_token(abody, ablen, "air.read_write"))) ? 1u : 0u;
                 elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_SAMPLER;
                 if (is_tex) {
-                    /* Phase 18: map AIR texture type spellings to the slot kind contract. depth2d_array /
-                     * cube_array / 1D / MS / buffer shapes stay unsupported fail-closed. */
+                    const int is_1d = air_mem_find(abody, ablen, "texture1d") != NULL;
+                    const int lut = gpupass && is_1d && lr == 1 && loc == 1 &&
+                        !elems[n_elems].access_write && air_has_token(abody, ablen, "air.sample") &&
+                        air_mem_find(abody, ablen, "!\"air.arg_type_name\", !\"texture1d_array<float, sample>\"");
                     if (air_mem_find(abody, ablen, "depth2d_array") ||
                         air_mem_find(abody, ablen, "depthcube") ||
                         air_mem_find(abody, ablen, "texturecube_array") ||
-                        air_mem_find(abody, ablen, "texture1d") ||
+                        (is_1d && !lut) ||
                         air_mem_find(abody, ablen, "texture2d_ms") ||
                         air_mem_find(abody, ablen, "texture_buffer")) {
                         set_err(err, err_len, "graphics AIR texture shape is unsupported");
                         return 0;
                     }
-                    if (air_mem_find(abody, ablen, "depth2d"))
+                    if (lut)
+                        elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_1D_ARRAY;
+                    else if (air_mem_find(abody, ablen, "depth2d"))
                         elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_DEPTH_2D;
                     else if (air_mem_find(abody, ablen, "texture2d_array"))
                         elems[n_elems].tex_kind = NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D_ARRAY;
@@ -2268,6 +2332,22 @@ static int air_parse_graphics_bindings_impl(const char *ll, uint32_t stage,
                 /* Item 285: only an explicit well-formed !"air.arg_unused" marks the slot optional. Missing,
                  * malformed or ambiguous usage metadata fails closed as live (unused stays 0). */
                 elems[n_elems].unused = (air_gfx_arg_unused_explicit(abody, ablen) == 1) ? 1u : 0u;
+                if (gpupass) {
+                    int size = 0, align = 0;
+                    const int sr = air_meta_get_i32(abody, ablen, "air.buffer_size", &size);
+                    if (is_indirect_buf || is_unused || ar != 1 || as != 2 || lr != 1 ||
+                        !air_has_token(abody, ablen, "air.read") || air_has_token(abody, ablen, "air.write") ||
+                        air_has_token(abody, ablen, "air.read_write") || !spans[aidx] || sr < 0 ||
+                        (sr == 1 && (size <= 0 || spans[aidx] > (uint32_t)size)) ||
+                        air_meta_get_i32(abody, ablen, "air.arg_type_align_size", &align) != 1 ||
+                        align <= 0 || (uint32_t)align % aligns[aidx] != 0u) {
+                        set_err(err, err_len, "GPUPass span disagrees with read-only constant-buffer metadata");
+                        return 0;
+                    }
+                    elems[n_elems].span = spans[aidx];
+                    elems[n_elems].align = aligns[aidx];
+                    spans[aidx] = 0u;
+                }
                 n_elems++;
                 n_buf++;
             }
@@ -2279,6 +2359,12 @@ static int air_parse_graphics_bindings_impl(const char *ll, uint32_t stage,
         (n_buf != expected_n_buffers || n_tex != expected_n_textures || n_samp != expected_n_samplers)) {
         set_err(err, err_len, "graphics AIR binding metadata disagrees with the compiled layout counts");
         return 0;
+    }
+    for (uint32_t i = 0u; gpupass && i < NVMTL_AIR_GFX_PARSE_MAX_ARGS; i++) {
+        if (spans[i]) {
+            set_err(err, err_len, "GPUPass has an unmatched constant-buffer span");
+            return 0;
+        }
     }
 
     /* Buffers: dense compiler slots in ascending argument order; Metal indices must be unique and in range. */
@@ -2303,7 +2389,10 @@ static int air_parse_graphics_bindings_impl(const char *ll, uint32_t stage,
             return 0;
         }
         if (elems[i].unused) out->buffer_unused_mask |= (1u << bslot);
-        out->buffer_binding[bslot++] = (uint32_t)loc;
+        out->buffer_binding[bslot] = (uint32_t)loc;
+        out->buffer_param[bslot] = (uint32_t)elems[i].idx;
+        out->buffer_span[bslot] = elems[i].span;
+        out->buffer_align[bslot++] = elems[i].align;
     }
 
     /* Textures/samplers: Set-0 table slots follow argument order (front-end `load_named_arg` slot numbering). */
@@ -3492,7 +3581,10 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
         return NVMTL_AIR_NIR_ERR_UNSUPPORTED;
     }
     /* Phase 15: features not lowered by the dylib compiler ALWAYS stay fail-closed pre-dlopen. */
-    if (air_ll_mentions_unsupported_runtime_feature(ll)) {
+    const int gpupass = strict && opts->stage == NULLARC_AIR_NIR_STAGE_FRAGMENT &&
+                        (opts->flags & NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES) &&
+                        nvmtl_air_nir_is_guarded_gpupass(ll);
+    if (air_ll_mentions_unsupported_runtime_feature(ll, gpupass)) {
         g_loader.tel.graphics_unsupported_fallbacks++;
         pthread_mutex_unlock(&g_loader.lock);
         out->reason = NULLARC_AIR_NIR_GFX_REASON_UNSUPPORTED_FEATURE;

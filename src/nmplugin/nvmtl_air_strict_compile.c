@@ -162,6 +162,36 @@ static int sc_validate_compute_layout(const nvmtl_air_gateway_compute_t *sum,
     return 1;
 }
 
+static int sc_gpupass_layout_valid(const nullarc_air_nir_graphics_result_t *g,
+                                   const nvmtl_air_nir_gfx_binding_map *bm)
+{
+    const uint32_t desc = 2u * g->n_buffers;
+    if (g->n_buffers > 6u || g->num_inputs != 1u || g->num_outputs != 1u ||
+        g->user_sgprs != desc + 2u || g->desc_table_sgpr_offset != desc ||
+        bm->buffer_unused_mask || g->n_samplers != 1u ||
+        (g->n_textures != 1u && g->n_textures != 2u) || !bm->has_tex_slots ||
+        bm->n_tex_slots != g->n_textures + 1u || g->scratch_bytes_per_wave > 1024u)
+        return 0;
+
+    for (uint32_t i = 0; i < g->n_buffers; i++) {
+        const nullarc_air_nir_arg_slot *slot = &g->arg_slots[i];
+        if (slot->kind != NULLARC_AIR_NIR_SLOT_BUFFER || slot->index != i ||
+            slot->offset != 2u * i || slot->size != 2u ||
+            !bm->buffer_span[i] || !bm->buffer_align[i])
+            return 0;
+    }
+    for (uint32_t i = 0; i < bm->n_tex_slots; i++) {
+        const nvmtl_air_nir_tex_slot *slot = &bm->tex_slots[i];
+        const uint32_t kind = i == g->n_textures ? NVMTL_AIR_NIR_TEX_KIND_SAMPLER :
+                              i == 0u ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D :
+                                        NVMTL_AIR_NIR_TEX_KIND_TEXTURE_1D_ARRAY;
+        if (slot->kind != kind || slot->metal_index != (kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_1D_ARRAY) ||
+            slot->table_byte_off != i * 32u || slot->access_write)
+            return 0;
+    }
+    return 1;
+}
+
 /* Cross-check the guarded graphics result against the GFX11 ABI before writing NVSC. */
 static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *g,
                                        uint32_t stage, const char *text,
@@ -185,15 +215,20 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         return 0;
     }
     const uint32_t sampled = nvmtl_air_nvsc_sample_mode(text, strlen(text)) != 0u;
+    const int gpupass = stage == NULLARC_AIR_NIR_STAGE_FRAGMENT && nvmtl_air_nir_is_guarded_gpupass(text);
     if (g->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || g->arg_buffer_bytes != 0u ||
         g->wave_size != 32u || g->has_discard != 0u || g->has_textures != sampled ||
-        g->n_textures != sampled || g->n_samplers != sampled || g->n_scalars != 0u ||
-        g->lds_bytes != 0u ||
-        g->desc_table_sgpr_offset != (sampled ? 0u : NULLARC_AIR_NIR_GFX_SGPR_NONE) ||
-        (sampled && (stage != NULLARC_AIR_NIR_STAGE_FRAGMENT || g->n_buffers != 0u ||
-                     g->num_inputs != 1u || g->num_outputs != 1u || g->user_sgprs != 2u))) {
+        g->n_scalars != 0u || g->lds_bytes != 0u ||
+        (!gpupass && (g->n_textures != sampled || g->n_samplers != sampled ||
+                      g->desc_table_sgpr_offset != (sampled ? 0u : NULLARC_AIR_NIR_GFX_SGPR_NONE) ||
+                      (sampled && (stage != NULLARC_AIR_NIR_STAGE_FRAGMENT || g->n_buffers != 0u ||
+                                   g->num_inputs != 1u || g->num_outputs != 1u || g->user_sgprs != 2u))))) {
         snprintf(err, err_len,
-                 "strict graphics result disagrees with the guarded direct ABI");
+                 "strict graphics result disagrees with the guarded direct ABI "
+                 "(abi=%u arg_bytes=%u wave=%u discard=%u textures=%u sampled=%u "
+                 "scalars=%u lds=%u desc=%u gpupass=%d)",
+                 g->arg_abi, g->arg_buffer_bytes, g->wave_size, g->has_discard, g->has_textures,
+                 sampled, g->n_scalars, g->lds_bytes, g->desc_table_sgpr_offset, gpupass);
         return 0;
     }
     nvmtl_air_nir_gfx_binding_map bm;
@@ -213,7 +248,11 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         snprintf(err, err_len, "strict graphics binding map disagrees with the compiled layout");
         return 0;
     }
-    if (sampled && (!bm.has_tex_slots || bm.n_tex_slots != 2u ||
+    if (gpupass && !sc_gpupass_layout_valid(g, &bm)) {
+        snprintf(err, err_len, "strict GPUPass requires direct buffers followed by a read-only T0/[T1]/S0 table");
+        return 0;
+    }
+    if (sampled && !gpupass && (!bm.has_tex_slots || bm.n_tex_slots != 2u ||
         bm.tex_slots[0].kind != NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D ||
         bm.tex_slots[0].metal_index != 0u || bm.tex_slots[0].table_byte_off != 0u ||
         bm.tex_slots[0].access_write || bm.tex_slots[1].kind != NVMTL_AIR_NIR_TEX_KIND_SAMPLER ||
@@ -321,9 +360,9 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         if (g->num_outputs == 0u || g->num_outputs > 2u ||
             !col_fmt_ok || active_rts != g->num_outputs ||
             g->num_inputs > 1u ||
-            (g->scratch_bytes_per_wave != 0u && !allow_agg_scratch) ||
+            (g->scratch_bytes_per_wave != 0u && !allow_agg_scratch && !gpupass) ||
             g->attr_ring_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
-            g->n_buffers > 1u || g->n_arg_slots != g->n_buffers) {
+            (!gpupass && g->n_buffers > 1u) || g->n_arg_slots != g->n_buffers) {
             snprintf(err, err_len,
                      "strict graphics fragment stage requires 1-2 FP16_ABGR render targets with zero or one guarded interpolated input/buffer");
             return 0;
@@ -345,7 +384,7 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
                 return 0;
             }
         }
-        if (g->n_buffers == 1u) {
+        if (!gpupass && g->n_buffers == 1u) {
             if (g->user_sgprs != 2u || g->n_arg_slots != 1u ||
                 g->arg_slots[0].kind != NULLARC_AIR_NIR_SLOT_BUFFER ||
                 g->arg_slots[0].index != 0u || g->arg_slots[0].offset != 0u ||
@@ -353,7 +392,7 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
                 snprintf(err, err_len, "strict graphics fragment buffer ABI is not the direct 2-word slot");
                 return 0;
             }
-        } else if (g->user_sgprs != (sampled ? 2u : 0u) || g->n_arg_slots != 0u) {
+        } else if (!gpupass && (g->user_sgprs != (sampled ? 2u : 0u) || g->n_arg_slots != 0u)) {
             snprintf(err, err_len, "strict graphics fragment stage has USER_DATA without a buffer");
             return 0;
         }
@@ -720,6 +759,8 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
         const int direct_vs = g->stage == NULLARC_AIR_NIR_STAGE_VERTEX &&
                               g->n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS;
         const int attribute_vs = g->stage == NULLARC_AIR_NIR_STAGE_VERTEX && g->num_inputs != 0u;
+        const int gpupass = g->stage == NULLARC_AIR_NIR_STAGE_FRAGMENT &&
+                            nvmtl_air_nir_is_guarded_gpupass(result->text.gw.text);
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_PARAM_COUNT, 0u);
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_HAS_THREAD_POS, 0u);
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_THREAD_POS_PARAM, 0u);
@@ -730,12 +771,15 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
                      gbm.buffer_binding[i]);
             /* Guarded buffer descriptors: float4 (16/16) for the legacy VS/PS
              * shapes, interleaved float4x2 (32/16) for the interpolated VS. */
-            const uint32_t bsize = direct_vs ? nvmtl_air_render_direct_vs_buffer_size(i) :
+            const uint32_t bsize = gpupass ? gbm.buffer_span[i] :
+                                  direct_vs ? nvmtl_air_render_direct_vs_buffer_size(i) :
                                   attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_SIZE :
                                   (g->vs_param_exports == 1u ? 32u : 16u);
-            const uint32_t align = direct_vs ? nvmtl_air_render_direct_vs_buffer_align(i) :
+            const uint32_t align = gpupass ? gbm.buffer_align[i] :
+                                   direct_vs ? nvmtl_air_render_direct_vs_buffer_align(i) :
                                    attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN : 16u;
-            if (direct_vs) sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM + i * 4u, i);
+            if (gpupass || direct_vs) sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM + i * 4u,
+                                               gpupass ? gbm.buffer_param[i] : i);
             if (attribute_vs) sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM,
                                        NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_PARAM);
             sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_ACCESS + i * 4u,

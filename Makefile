@@ -425,7 +425,7 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
         src/nmplugin/nvmtl_native_runtime.h src/nmplugin/nvmtl_native_runtime.c \
         src/nmplugin/nvmtl_native_async.h src/nmplugin/nvmtl_native_async.c \
         src/nmplugin/nvmtl_air_nir_abi.h src/nmplugin/nvmtl_air_nir_loader.h \
-        src/nmplugin/nvmtl_air_nir_loader.c \
+        src/nmplugin/nvmtl_air_nir_loader.c src/nmplugin/nvmtl_air_nvsc.h \
         src/nmplugin/nvmtl_air_nir_isa_cache.h src/nmplugin/nvmtl_air_nir_isa_cache.c \
         src/nmplugin/nvmtl_native_isa_cache.h src/nmplugin/nvmtl_native_isa_cache.c \
         src/nmplugin/nvmtl_air_nir_gfx_layout.h src/nmplugin/nvmtl_air_nir_gfx_layout.c \
@@ -450,6 +450,7 @@ $(TEST_BIN_DIR)/test_native_compute_backend: tests/test_native_compute_backend.c
 # encodings. CPU only, ASan + UBSan, no device.
 $(TEST_BIN_DIR)/test_air_nir_loader: tests/test_air_nir_loader.c \
         src/nmplugin/nvmtl_air_nir_abi.h src/nmplugin/nvmtl_air_nir_loader.h \
+        src/nmplugin/nvmtl_air_nvsc.h \
         src/nmplugin/nvmtl_air_nir_loader.c src/nmplugin/nvmtl_air_nir_isa_cache.h \
         src/nmplugin/nvmtl_air_nir_isa_cache.c src/nmplugin/nvmtl_native_isa_cache.h \
         src/nmplugin/nvmtl_native_isa_cache.c src/nmplugin/nvmtl_native_compute.h \
