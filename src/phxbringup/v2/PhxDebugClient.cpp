@@ -190,14 +190,17 @@ IOReturn IOAccelPhxNativeClient::doDbgPspRaw(IOExternalMethodArguments *a) {
 
 IOReturn IOAccelPhxNativeClient::doDbgWriteReg(IOExternalMethodArguments *a) {
     if (!debugAllowed()) return owner_->debugEnabled() ? kIOReturnNotPrivileged : kIOReturnUnsupported;
-    if (!shape(a, 2, 1, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
+    const bool okShape = shape(a, 2, 1, 0, 0) || shape(a, 3, 1, 0, 0);
+    if (!okShape || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
         return kIOReturnBadArgument;
+    const bool noReadback = (a->scalarInputCount == 3 && a->scalarInput[2] != 0);
     uint32_t rb = 0;
     // The write targets BAR0: wake GFX first, and refuse (EBUSY) if it cannot be proven powered.
     PhxBringup::GfxoffGuard hold(owner_);
     if (!hold.ok) return kIOReturnBusy;
-    const IOReturn r = owner_->writeReg(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), &rb);
-    a->scalarOutput[0] = rb;
+    const IOReturn r = owner_->writeReg(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]),
+                                        noReadback ? nullptr : &rb);
+    a->scalarOutput[0] = noReadback ? 0ull : rb;
     return r;
 }
 
