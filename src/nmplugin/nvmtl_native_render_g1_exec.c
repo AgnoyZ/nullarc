@@ -558,6 +558,8 @@ static uint32_t g1_map_wrap(nvmtl_g1_wrap w, int *ok)
     case NVMTL_G1_WRAP_CLAMP_TO_EDGE:   return NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
     case NVMTL_G1_WRAP_REPEAT:          return NVMTL_GFX11_WRAP_REPEAT;
     case NVMTL_G1_WRAP_MIRROR_REPEAT:   return NVMTL_GFX11_WRAP_MIRRORED_REPEAT;
+    case NVMTL_G1_WRAP_MIRROR_CLAMP_TO_EDGE: return NVMTL_GFX11_WRAP_MIRROR_CLAMP_TO_EDGE;
+    case NVMTL_G1_WRAP_CLAMP_TO_ZERO:
     case NVMTL_G1_WRAP_CLAMP_TO_BORDER: return NVMTL_GFX11_WRAP_CLAMP_TO_BORDER;
     default:
         *ok = 0;
@@ -565,54 +567,63 @@ static uint32_t g1_map_wrap(nvmtl_g1_wrap w, int *ok)
     }
 }
 
+static nvmtl_g1_exec_status g1_encode_sampler(const nvmtl_g1_sampler_desc *samp,
+                                               uint32_t depth_compare_func, int metal,
+                                               uint32_t out_s[4])
+{
+    if (!samp || !out_s) return NVMTL_G1_EXEC_ERR_ARG;
+    if (samp->min_filter > NVMTL_G1_FILTER_LINEAR || samp->mag_filter > NVMTL_G1_FILTER_LINEAR ||
+        samp->custom_border_color || !isfinite(samp->min_lod) || !isfinite(samp->max_lod) ||
+        samp->max_lod < samp->min_lod)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    const int clamp_zero = samp->address_u == NVMTL_G1_WRAP_CLAMP_TO_ZERO ||
+                          samp->address_v == NVMTL_G1_WRAP_CLAMP_TO_ZERO ||
+                          samp->address_w == NVMTL_G1_WRAP_CLAMP_TO_ZERO;
+    const int clamp_border = samp->address_u == NVMTL_G1_WRAP_CLAMP_TO_BORDER ||
+                            samp->address_v == NVMTL_G1_WRAP_CLAMP_TO_BORDER ||
+                            samp->address_w == NVMTL_G1_WRAP_CLAMP_TO_BORDER;
+    /* Strict T0 formats have alpha, so Metal ClampToZero uses transparent black.
+     * The hardware has a single border color for all three axes. */
+    if (samp->border_color > NVMTL_GFX11_BORDER_OPAQUE_WHITE ||
+        (clamp_zero && clamp_border && samp->border_color != NVMTL_GFX11_BORDER_TRANS_BLACK))
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    int ok = 1;
+    const uint32_t u = g1_map_wrap(samp->address_u, &ok);
+    const uint32_t v = g1_map_wrap(samp->address_v, &ok);
+    const uint32_t w = g1_map_wrap(samp->address_w, &ok);
+    if (!ok) return NVMTL_G1_EXEC_ERR_TEX_DESC;
+
+    const nvmtl_gfx11_sampler_desc sd = {
+        .address_u = u, .address_v = v, .address_w = w,
+        .min_filter = (uint32_t)samp->min_filter, .mag_filter = (uint32_t)samp->mag_filter,
+        .mip_filter = samp->mip_filter,
+        .border_color = clamp_zero ? NVMTL_GFX11_BORDER_TRANS_BLACK : samp->border_color,
+        .unnormalized_coords = samp->unnormalized_coords,
+        .compare_enable = samp->compare_enable,
+        .depth_compare_func = depth_compare_func,
+        .max_anisotropy = samp->max_anisotropy,
+        /* Metal NotMipmapped selects level 0. */
+        .min_lod = samp->mip_filter ? samp->min_lod : 0.0f,
+        .max_lod = samp->mip_filter ? samp->max_lod : 0.0f,
+    };
+    const nvmtl_pm4_status rc = metal ? nvmtl_pm4_write_gfx11_metal_sampler(&sd, out_s) :
+                                       nvmtl_pm4_write_gfx11_sampler(&sd, out_s);
+    return rc == NVMTL_PM4_OK ? NVMTL_G1_EXEC_OK : NVMTL_G1_EXEC_ERR_TEX_DESC;
+}
+
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc_ex(const nvmtl_g1_sampler_desc *samp,
                                                           uint32_t depth_compare_func,
                                                           uint32_t out_s[4])
 {
-    if (!samp || !out_s) return NVMTL_G1_EXEC_ERR_ARG;
-
-    int ok = 1;
-    nvmtl_gfx11_sampler_desc sd;
-    memset(&sd, 0, sizeof sd);
-    sd.address_u = g1_map_wrap(samp->address_u, &ok);
-    sd.address_v = g1_map_wrap(samp->address_v, &ok);
-    sd.address_w = NVMTL_GFX11_WRAP_CLAMP_TO_EDGE;
-    if (!ok) return NVMTL_G1_EXEC_ERR_TEX_DESC;
-
-    sd.min_filter = (samp->min_filter == NVMTL_G1_FILTER_LINEAR)
-                        ? NVMTL_GFX11_FILTER_LINEAR
-                        : NVMTL_GFX11_FILTER_NEAREST;
-    sd.mag_filter = (samp->mag_filter == NVMTL_G1_FILTER_LINEAR)
-                        ? NVMTL_GFX11_FILTER_LINEAR
-                        : NVMTL_GFX11_FILTER_NEAREST;
-    sd.mip_filter = NVMTL_GFX11_MIP_NONE;
-    sd.border_color = NVMTL_GFX11_BORDER_TRANS_BLACK;
-    sd.unnormalized_coords = samp->unnormalized_coords ? 1 : 0;
-    sd.compare_enable = samp->compare_enable ? 1 : 0;
-    sd.max_anisotropy = samp->max_anisotropy;
-    sd.min_lod = 0.0f;
-    sd.max_lod = 0.0f;
-    /* Wave 16 W16-NM2: compare sampler mapping. compare_enable == 0 requires a zero function; compare_enable
-     * == 1 requires a GFX11 depth compare function 1..7 (0/NEVER is the disabled sentinel). */
-    if (sd.compare_enable) {
-        if (depth_compare_func < 1u || depth_compare_func > 7u)
-            return NVMTL_G1_EXEC_ERR_TEX_DESC;
-    } else if (depth_compare_func != 0u) {
-        return NVMTL_G1_EXEC_ERR_TEX_DESC;
-    }
-    sd.depth_compare_func = depth_compare_func;
-
-    if (samp->custom_border_color != 0)
-        return NVMTL_G1_EXEC_ERR_TEX_DESC;
-
-    if (nvmtl_pm4_write_gfx11_sampler(&sd, out_s) != NVMTL_PM4_OK)
-        return NVMTL_G1_EXEC_ERR_TEX_DESC;
-    return NVMTL_G1_EXEC_OK;
+    return g1_encode_sampler(samp, depth_compare_func, 0, out_s);
 }
 
 nvmtl_g1_exec_status nvmtl_g1_exec_encode_sampler_desc(const nvmtl_g1_sampler_desc *samp, uint32_t out_s[4])
 {
-    return nvmtl_g1_exec_encode_sampler_desc_ex(samp, 0u, out_s);
+    if (!samp) return NVMTL_G1_EXEC_ERR_ARG;
+    return g1_encode_sampler(samp, samp->compare_function, 1, out_s);
 }
 
 /* ---- GFX11 IP_GFX Building Blocks -------------------------------------------------------------------------------- */

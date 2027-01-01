@@ -737,6 +737,11 @@ typedef struct {
     uint64_t base;
 } rp_binding_t;
 
+typedef struct {
+    nvmtl_g1_sampler_desc desc[NVMTL_AIR_RENDER_MAX_SAMPLERS];
+    uint32_t bound;
+} rp_sampler_bindings_t;
+
 _Static_assert(sizeof(nullarc_air_nir_vertex_input_desc) == NULLARC_AIR_NIR_VERTEX_INPUT_DESC_BYTES &&
                offsetof(nullarc_air_nir_vertex_input_desc, stride) == 8u &&
                offsetof(nullarc_air_nir_vertex_input_desc, offset) == 12u,
@@ -750,8 +755,8 @@ struct nvmtl_air_render_capture {
     rp_binding_t attribute_binds[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
     uint32_t attribute_strides[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
     nvmtl_air_render_texture_t textures[NVMTL_AIR_RENDER_MAX_TEXTURES];
-    nvmtl_g1_sampler_desc sampler;
-    int sampler_bound;
+    rp_sampler_bindings_t vertex_samplers;
+    rp_sampler_bindings_t fragment_samplers;
     int pass_begin;
     int ended;
     uint64_t target_rid;
@@ -1239,23 +1244,32 @@ int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
     return NVMTL_AIR_RENDER_OK;
 }
 
-int nvmtl_air_render_capture_bind_sampler(nvmtl_air_render_capture_t *c,
-                                        uint32_t index, const nvmtl_g1_sampler_desc *sampler)
+int nvmtl_air_render_capture_bind_samplers(nvmtl_air_render_capture_t *c, uint32_t stage,
+                                          uint32_t first, uint32_t count,
+                                          const nvmtl_g1_sampler_desc *const samplers[])
 {
-    if (!c) return NVMTL_AIR_RENDER_ERR_ARG;
+    if (!c || (count && !samplers) ||
+        (stage != NVMTL_AIR_RENDER_STAGE_VERTEX && stage != NVMTL_AIR_RENDER_STAGE_FRAGMENT))
+        return NVMTL_AIR_RENDER_ERR_ARG;
     if (!c->pass_begin || c->ended) return NVMTL_AIR_RENDER_ERR_ORDER;
-    if (index != 0u) return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
-    if (sampler) {
-        if ((sampler->min_filter != NVMTL_G1_FILTER_LINEAR && sampler->min_filter != NVMTL_G1_FILTER_NEAREST) ||
-            (sampler->mag_filter != NVMTL_G1_FILTER_LINEAR && sampler->mag_filter != NVMTL_G1_FILTER_NEAREST) ||
-            sampler->address_u != NVMTL_G1_WRAP_CLAMP_TO_EDGE ||
-            sampler->address_v != NVMTL_G1_WRAP_CLAMP_TO_EDGE ||
-            sampler->max_anisotropy != 1u || sampler->unnormalized_coords ||
-            sampler->compare_enable || sampler->custom_border_color)
+    if (first > NVMTL_AIR_RENDER_MAX_SAMPLERS || count > NVMTL_AIR_RENDER_MAX_SAMPLERS - first)
+        return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t words[4];
+        if (samplers[i] && nvmtl_g1_exec_encode_sampler_desc(samplers[i], words) != NVMTL_G1_EXEC_OK)
             return NVMTL_AIR_RENDER_ERR_RESOURCE;
-        c->sampler = *sampler;
     }
-    c->sampler_bound = sampler != NULL;
+    rp_sampler_bindings_t *bindings = stage == NVMTL_AIR_RENDER_STAGE_VERTEX ?
+                                     &c->vertex_samplers : &c->fragment_samplers;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t index = first + i;
+        if (samplers[i]) {
+            bindings->desc[index] = *samplers[i];
+            bindings->bound |= 1u << index;
+        } else {
+            bindings->bound &= ~(1u << index);
+        }
+    }
     return NVMTL_AIR_RENDER_OK;
 }
 
@@ -1701,7 +1715,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
         rec.textures[i] = *tex;
     }
     if (p->info.ps.sample_mode) {
-        if (p->info.ps.sample_mode == NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE && !c->sampler_bound) {
+        if (p->info.ps.sample_mode == NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE && !(c->fragment_samplers.bound & 1u)) {
             rp_err(err, err_len, "required fragment sampler S0 is unbound");
             return NVMTL_AIR_RENDER_ERR_BIND_UNBOUND;
         }
@@ -1712,7 +1726,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
                 .max_anisotropy = 1u, .unnormalized_coords = 1,
             };
         } else {
-            rec.sampler = c->sampler;
+            rec.sampler = c->fragment_samplers.desc[0];
         }
     }
 

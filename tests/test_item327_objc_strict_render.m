@@ -972,7 +972,7 @@ static void test_sample_draws(id dev, id<MTLCommandQueue> queue, nvmtl_native_mo
         sd.magFilter = MTLSamplerMinMagFilterLinear;
         id<MTLSamplerState> sampler = [dev newSamplerStateWithDescriptor:sd];
         CHECK(sampler);
-        sd.sAddressMode = MTLSamplerAddressModeRepeat;
+        sd.sAddressMode = (MTLSamplerAddressMode)NSUIntegerMax;
         CHECK([dev newSamplerStateWithDescriptor:sd] == nil);
 
         const int loads = atomic_load(&g_dlopen_calls);

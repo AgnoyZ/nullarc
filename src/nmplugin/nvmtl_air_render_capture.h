@@ -39,6 +39,7 @@ extern "C" {
 #define NVMTL_AIR_RENDER_MAX_BINDINGS    32u
 #define NVMTL_AIR_RENDER_MAX_DRAWS       8u
 #define NVMTL_AIR_RENDER_MAX_TEXTURES    2u
+#define NVMTL_AIR_RENDER_MAX_SAMPLERS   16u
 #define NVMTL_AIR_RENDER_MAX_PM4_DWORDS  4096u
 #define NVMTL_AIR_RENDER_MAX_ENTRY       NVMTL_AIR_NVSC_MAX_ENTRY
 #define NVMTL_AIR_RENDER_MAX_TEXT_BYTES  32767u
@@ -351,13 +352,15 @@ int nvmtl_air_render_capture_bind_vertex_attribute(nvmtl_air_render_capture_t *c
                                                    uint32_t offset, uint32_t stride,
                                                    char *err, size_t err_len);
 uint32_t nvmtl_air_render_target_bpp(uint64_t format);
-/* T0 is the 2D source; T1 is the optional 1D-array LUT. Zero ID or NULL sampler unbinds the slot. */
+/* T0 is the 2D source; T1 is the optional 1D-array LUT. Zero ID unbinds a texture. */
 int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
                                         uint32_t index, uint64_t id, uint32_t width,
                                         uint32_t height, uint32_t pitch, uint32_t format,
                                         nvmtl_g1_tex_type type, uint32_t layers);
-int nvmtl_air_render_capture_bind_sampler(nvmtl_air_render_capture_t *c,
-                                        uint32_t index, const nvmtl_g1_sampler_desc *sampler);
+/* Copy a range of immutable sampler descriptors into one stage. NULL entries unbind slots. */
+int nvmtl_air_render_capture_bind_samplers(nvmtl_air_render_capture_t *c, uint32_t stage,
+                                          uint32_t first, uint32_t count,
+                                          const nvmtl_g1_sampler_desc *const samplers[]);
 int nvmtl_air_render_capture_set_viewport(nvmtl_air_render_capture_t *c,
                                           const float vp[6], char *err, size_t err_len);
 int nvmtl_air_render_capture_set_scissor(nvmtl_air_render_capture_t *c,

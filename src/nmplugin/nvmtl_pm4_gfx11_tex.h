@@ -412,7 +412,7 @@ typedef struct {
     uint32_t border_color;       /* nvmtl_gfx11_border_color (0..2); custom (3) refused */
     int      unnormalized_coords;/* 0 or 1 */
     int      compare_enable;     /* Wave 16: 1 enables depth comparison (depth_compare_func 1..7) */
-    uint32_t max_anisotropy;     /* 0 or 1 (anisotropy > 1 refused fail-closed) */
+    uint32_t max_anisotropy;     /* 0 or 1 for the baseline encoder, up to 16 for native Metal */
     float    min_lod;            /* finite; clamped to [0, 15] -> 4.8 unsigned fixed */
     float    max_lod;            /* finite, >= min_lod; clamped to [0, 15] -> 4.8 unsigned fixed */
     /* Wave 16 W16-NM2: GFX11 V_008F30_SQ_TEX_DEPTH_COMPARE_* (0=NEVER disabled, 1..7 = Less..Always).
@@ -421,9 +421,10 @@ typedef struct {
 } nvmtl_gfx11_sampler_desc;
 
 /* Build a 4-dword GFX11 S# (`SQ_IMG_SAMP_WORD0..3`) matching `ac_build_sampler_descriptor(GFX11, ...)`.
- * Refuses unsupported modes (custom border color, compare_enable != 0, max_anisotropy > 1, non-finite/inverted
- * LODs, invalid wrap/filter enums) fail-closed without modifying `out`. */
+ * Refuses unsupported modes (custom border color, invalid compare state, max_anisotropy > 1, non-finite/inverted
+ * LODs, invalid wrap/filter enums) without modifying `out`. */
 nvmtl_pm4_status nvmtl_pm4_write_gfx11_sampler(const nvmtl_gfx11_sampler_desc *s, uint32_t out[4]);
+nvmtl_pm4_status nvmtl_pm4_write_gfx11_metal_sampler(const nvmtl_gfx11_sampler_desc *s, uint32_t out[4]);
 
 /* ---- RADV Set-0 mixed descriptor-table 2-pass layout (radv_descriptor_set.c:100-233) ----------------------------
  *

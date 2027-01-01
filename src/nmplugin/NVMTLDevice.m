@@ -3902,22 +3902,48 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)sd {
     if (nvmtl_air_native_only()) {
-        if (!sd || !sd.normalizedCoordinates || sd.minFilter > MTLSamplerMinMagFilterLinear ||
-            sd.magFilter > MTLSamplerMinMagFilterLinear || sd.mipFilter != MTLSamplerMipFilterNotMipmapped ||
-            sd.sAddressMode != MTLSamplerAddressModeClampToEdge ||
-            sd.tAddressMode != MTLSamplerAddressModeClampToEdge ||
-            sd.rAddressMode != MTLSamplerAddressModeClampToEdge ||
-            sd.compareFunction != MTLCompareFunctionNever || sd.maxAnisotropy != 1u ||
-            sd.lodMinClamp != 0.0f || !(sd.lodMaxClamp >= 0.0f))
+        if (!sd) return nil;
+        static const nvmtl_g1_wrap wraps[] = {
+            [MTLSamplerAddressModeClampToEdge] = NVMTL_G1_WRAP_CLAMP_TO_EDGE,
+            [MTLSamplerAddressModeMirrorClampToEdge] = NVMTL_G1_WRAP_MIRROR_CLAMP_TO_EDGE,
+            [MTLSamplerAddressModeRepeat] = NVMTL_G1_WRAP_REPEAT,
+            [MTLSamplerAddressModeMirrorRepeat] = NVMTL_G1_WRAP_MIRROR_REPEAT,
+            [MTLSamplerAddressModeClampToZero] = NVMTL_G1_WRAP_CLAMP_TO_ZERO,
+            [MTLSamplerAddressModeClampToBorderColor] = NVMTL_G1_WRAP_CLAMP_TO_BORDER,
+        };
+        const MTLSamplerAddressMode u = sd.sAddressMode, v = sd.tAddressMode, w = sd.rAddressMode;
+        const MTLSamplerMinMagFilter min = sd.minFilter, mag = sd.magFilter;
+        const MTLSamplerMipFilter mip = sd.mipFilter;
+        const MTLCompareFunction compare = sd.compareFunction;
+        const NSUInteger aniso = sd.maxAnisotropy;
+        const MTLSamplerBorderColor border = sd.borderColor;
+        if (u >= sizeof wraps / sizeof wraps[0] || v >= sizeof wraps / sizeof wraps[0] ||
+            w >= sizeof wraps / sizeof wraps[0] || min > MTLSamplerMinMagFilterLinear ||
+            mag > MTLSamplerMinMagFilterLinear || mip > MTLSamplerMipFilterLinear ||
+            compare > MTLCompareFunctionAlways || aniso < 1u || aniso > 16u ||
+            border > MTLSamplerBorderColorOpaqueWhite)
+            return nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        if (@available(macOS 26.0, *)) {
+            if (sd.reductionMode != MTLSamplerReductionModeWeightedAverage || sd.lodBias != 0.0f)
+                return nil;
+        }
+#endif
+        const nvmtl_g1_sampler_desc native = {
+            .min_filter = min == MTLSamplerMinMagFilterLinear ? NVMTL_G1_FILTER_LINEAR : NVMTL_G1_FILTER_NEAREST,
+            .mag_filter = mag == MTLSamplerMinMagFilterLinear ? NVMTL_G1_FILTER_LINEAR : NVMTL_G1_FILTER_NEAREST,
+            .address_u = wraps[u], .address_v = wraps[v], .address_w = wraps[w],
+            .mip_filter = (uint32_t)mip, .max_anisotropy = (uint32_t)aniso,
+            .compare_enable = compare != MTLCompareFunctionNever, .compare_function = (uint32_t)compare,
+            .unnormalized_coords = !sd.normalizedCoordinates, .border_color = (uint32_t)border,
+            .min_lod = sd.lodMinClamp, .max_lod = sd.lodMaxClamp,
+        };
+        uint32_t words[4];
+        if (nvmtl_g1_exec_encode_sampler_desc(&native, words) != NVMTL_G1_EXEC_OK)
             return nil;
         NVMTLSamplerState *s = [NVMTLSamplerState new];
         s->_strictSampler = YES;
-        s->_strictSamplerDesc = (nvmtl_g1_sampler_desc){
-            .min_filter = sd.minFilter == MTLSamplerMinMagFilterLinear ? NVMTL_G1_FILTER_LINEAR : NVMTL_G1_FILTER_NEAREST,
-            .mag_filter = sd.magFilter == MTLSamplerMinMagFilterLinear ? NVMTL_G1_FILTER_LINEAR : NVMTL_G1_FILTER_NEAREST,
-            .address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE, .address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE,
-            .max_anisotropy = 1u,
-        };
+        s->_strictSamplerDesc = native;
         s->_label = [sd.label copy];
         return s;
     }

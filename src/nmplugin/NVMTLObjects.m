@@ -4617,6 +4617,48 @@ static void nvmtl_strict_render_enc_fail(NVMTLCommandBuffer *cb, NSString *msg)
     [cb nvmtlRecordEncodingError:e];
 }
 
+static void nvmtl_strict_render_bind_samplers(NVMTLRenderCommandEncoder *enc, uint32_t stage,
+                                             const id<MTLSamplerState> __unsafe_unretained samplers[],
+                                             const float *lo, const float *hi, BOOL clamped, NSRange range)
+{
+    if (enc->_strictEnded) {
+        nvmtl_strict_render_enc_fail(enc->_cb, @"strict AIR render encoder: operation after endEncoding is refused");
+        return;
+    }
+    const BOOL fragment = stage == NVMTL_AIR_RENDER_STAGE_FRAGMENT;
+    if (range.location > NVMTL_AIR_RENDER_MAX_SAMPLERS ||
+        range.length > NVMTL_AIR_RENDER_MAX_SAMPLERS - range.location ||
+        (range.length && (!samplers || (clamped && (!lo || !hi))))) {
+        nvmtl_strict_render_enc_fail(enc->_cb, fragment ? @"strict AIR render: invalid fragment sampler range" :
+                                                         @"strict AIR render: invalid vertex sampler range");
+        return;
+    }
+
+    nvmtl_g1_sampler_desc states[NVMTL_AIR_RENDER_MAX_SAMPLERS];
+    const nvmtl_g1_sampler_desc *bindings[NVMTL_AIR_RENDER_MAX_SAMPLERS] = {0};
+    NSString *why = fragment ? @"strict AIR render: invalid fragment sampler binding" :
+                               @"strict AIR render: invalid vertex sampler binding";
+    if (fragment && range.location == 0u && range.length == 1u)
+        why = @"strict AIR render: invalid S0 sampler binding";
+    for (NSUInteger i = 0; i < range.length; i++) {
+        NVMTLSamplerState *sampler = (NVMTLSamplerState *)samplers[i];
+        if (!sampler) continue;
+        if (![sampler isKindOfClass:[NVMTLSamplerState class]] || !sampler->_strictSampler) {
+            nvmtl_strict_render_enc_fail(enc->_cb, why);
+            return;
+        }
+        states[i] = sampler->_strictSamplerDesc;
+        if (clamped) {
+            states[i].min_lod = lo[i];
+            states[i].max_lod = hi[i];
+        }
+        bindings[i] = &states[i];
+    }
+    if (nvmtl_air_render_capture_bind_samplers(enc->_cb->_strictRenderCapture, stage,
+            (uint32_t)range.location, (uint32_t)range.length, bindings) != NVMTL_AIR_RENDER_OK)
+        nvmtl_strict_render_enc_fail(enc->_cb, why);
+}
+
 @implementation NVMTLRenderCommandEncoder
 - (void)dealloc {
     if (_wsState) {
@@ -5508,12 +5550,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        NVMTLSamplerState *sampler = (NVMTLSamplerState *)s;
-        if (i != 0u || (s && (![(id)s isKindOfClass:[NVMTLSamplerState class]] || !sampler->_strictSampler)) ||
-            nvmtl_air_render_capture_bind_sampler(_cb->_strictRenderCapture, 0u,
-                s ? &sampler->_strictSamplerDesc : NULL) != NVMTL_AIR_RENDER_OK)
-            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid S0 sampler binding");
+        const id<MTLSamplerState> __unsafe_unretained sampler = s;
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_FRAGMENT, &sampler, NULL, NULL, NO, NSMakeRange(i, 1));
         return;
     }
     NVMTLSamplerState *ns = (NVMTLSamplerState *)s;
@@ -5582,8 +5620,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (s) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: vertex sampler bindings are not supported by the guarded subset");
+        const id<MTLSamplerState> __unsafe_unretained sampler = s;
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_VERTEX, &sampler, NULL, NULL, NO, NSMakeRange(i, 1));
         return;
     }
     NVMTLSamplerState *ns = (NVMTLSamplerState *)s;
@@ -6670,20 +6708,23 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
     for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setFragmentTexture:t[k] atIndex:r.location + k];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {
+    if (_cb && _cb->_strictRenderCapture) {
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_VERTEX, ss, NULL, NULL, NO, r);
+        return;
+    }
     for (NSUInteger k = 0; k < r.length; k++) [self setVertexSamplerState:ss[k] atIndex:r.location + k];
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {
     if (_cb && _cb->_strictRenderCapture) {
-        if (r.length == 1u && r.location == 0u && ss) [self setFragmentSamplerState:ss[0] atIndex:0u];
-        else if (r.length) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid S0 sampler range");
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_FRAGMENT, ss, NULL, NULL, NO, r);
         return;
     }
     for (NSUInteger k = 0; k < r.length; k++) [self setFragmentSamplerState:ss[k] atIndex:r.location + k];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
-        if (lo == 0.0f && hi >= 0.0f) [self setFragmentSamplerState:ss atIndex:i];
-        else nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: unsupported S0 LOD clamps");
+        const id<MTLSamplerState> __unsafe_unretained sampler = ss;
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_FRAGMENT, &sampler, &lo, &hi, YES, NSMakeRange(i, 1));
         return;
     }
     [self setFragmentSamplerState:ss atIndex:i];
@@ -6706,6 +6747,11 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
     }
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictRenderCapture) {
+        const id<MTLSamplerState> __unsafe_unretained sampler = ss;
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_VERTEX, &sampler, &lo, &hi, YES, NSMakeRange(i, 1));
+        return;
+    }
     [self setVertexSamplerState:ss atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
     if (ns && i < 16) {
@@ -6726,14 +6772,16 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
     if (_cb && _cb->_strictRenderCapture) {
-        if (r.length == 1u && r.location == 0u && ss && lo && hi)
-            [self setFragmentSamplerState:ss[0] lodMinClamp:lo[0] lodMaxClamp:hi[0] atIndex:0u];
-        else if (r.length) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid S0 sampler range");
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_FRAGMENT, ss, lo, hi, YES, r);
         return;
     }
     for(NSUInteger k=0;k<r.length;k++) [self setFragmentSamplerState:ss[k] lodMinClamp:lo[k] lodMaxClamp:hi[k] atIndex:r.location+k];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
+    if (_cb && _cb->_strictRenderCapture) {
+        nvmtl_strict_render_bind_samplers(self, NVMTL_AIR_RENDER_STAGE_VERTEX, ss, lo, hi, YES, r);
+        return;
+    }
     for(NSUInteger k=0;k<r.length;k++) [self setVertexSamplerState:ss[k] lodMinClamp:lo[k] lodMaxClamp:hi[k] atIndex:r.location+k];
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { nvmtl_retain_resource(_cb, r); }

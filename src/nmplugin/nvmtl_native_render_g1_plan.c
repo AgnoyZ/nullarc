@@ -370,7 +370,7 @@ static uint64_t g1_validate_surface(const nvmtl_g1_gate_config *gate,
     return fb;
 }
 
-static uint64_t g1_validate_sampler(const nvmtl_g1_sampler_desc *s)
+static uint64_t g1_validate_sampler(const nvmtl_g1_sampler_desc *s, int air)
 {
     uint64_t fb = NVMTL_G1_FB_NONE;
     if (!s) return NVMTL_G1_FB_NULL_OR_MALFORMED;
@@ -378,9 +378,12 @@ static uint64_t g1_validate_sampler(const nvmtl_g1_sampler_desc *s)
         fb |= NVMTL_G1_FB_UNSUPPORTED_SAMPLER;
     if (s->mag_filter != NVMTL_G1_FILTER_NEAREST && s->mag_filter != NVMTL_G1_FILTER_LINEAR)
         fb |= NVMTL_G1_FB_UNSUPPORTED_SAMPLER;
-    if (s->address_u >= NVMTL_G1_WRAP_UNSUPPORTED || s->address_v >= NVMTL_G1_WRAP_UNSUPPORTED)
+    if (s->address_u >= NVMTL_G1_WRAP_UNSUPPORTED || s->address_v >= NVMTL_G1_WRAP_UNSUPPORTED ||
+        s->address_w >= NVMTL_G1_WRAP_UNSUPPORTED)
         fb |= NVMTL_G1_FB_UNSUPPORTED_SAMPLER;
-    if (s->max_anisotropy > 1u || s->compare_enable != 0 || s->custom_border_color != 0)
+    if (s->custom_border_color || s->max_anisotropy > (air ? 16u : 1u) ||
+        s->compare_function > 7u || s->compare_enable != (s->compare_function != 0u) ||
+        (!air && s->compare_enable))
         fb |= NVMTL_G1_FB_UNSUPPORTED_SAMPLER;
     return fb;
 }
@@ -543,7 +546,7 @@ void nvmtl_g1_classify_draw(const nvmtl_g1_gate_config *gate,
             fb |= g1_validate_surface(gate, &draw->frag_textures[i], 0, &req_tier);
         }
         for (uint32_t i = 0; i < draw->n_frag_samplers; i++) {
-            fb |= g1_validate_sampler(&draw->frag_samplers[i]);
+            fb |= g1_validate_sampler(&draw->frag_samplers[i], p->archetype == NVMTL_G1_SHADER_AIR_NIR_GFX);
         }
     }
 
