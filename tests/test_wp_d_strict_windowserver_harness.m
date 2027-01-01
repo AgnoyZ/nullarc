@@ -141,6 +141,13 @@ static void resource_and_heap_lifecycle(nvmtl_strict_device_ctx_t *context)
     assert(nvmtl_native_resource_get(buffer, &info) == 0 && info.gpu_va);
     nvmtl_native_resource_release(buffer);
 
+    const nvmtl_native_texture_desc private_desc = { 16u, 8u, 4u, 256u, 2048u, NVMTL_NATIVE_BO_VRAM };
+    nvmtl_native_resource *private_texture = nvmtl_native_resource_texture_create(context, &private_desc, &status);
+    assert(private_texture && status == 0);
+    assert(nvmtl_native_resource_get(private_texture, &info) == 0 && info.gpu_va && info.size >= 2048u);
+    assert(!info.cpu_ptr && !nvmtl_native_resource_contents(private_texture));
+    nvmtl_native_resource_release(private_texture);
+
     NSDictionary *properties = @{
         (id)kIOSurfaceWidth: @16,
         (id)kIOSurfaceHeight: @16,

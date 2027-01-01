@@ -39,6 +39,7 @@ void nvlog(const char *fmt, ...);
 @end
 #include "NVMTLObjects.h"
 #include "nvmtl_air_render_capture.h"
+#include "nvmtl_air_strict_compile.h"
 #include "nvmtl_native_resource_bridge.h"
 #include "nvmtl_native_render_g1_exec.h"
 #include "item327_air_fixture.h"
@@ -392,8 +393,9 @@ typedef struct {
     uint32_t gs_count, draws;
     uint8_t positions[36];
 } render_submission;
-static render_submission submitted[8];
+static render_submission submitted[32];
 static unsigned fail_at_submit;
+static struct { uint64_t src, dst; unsigned packets; } blits[32];
 
 static uint64_t pm4_address(const uint32_t *words)
 {
@@ -424,6 +426,13 @@ static int observe_render_submit(void *ctx, nvmtl_native_queue_kind kind, uint64
         const uint32_t n = ((pm4[i] >> 16u) & 0x3fffu) + 2u;
         if (n > dwords - i) break;
         const uint32_t opcode = (pm4[i] >> 8u) & 0xffu;
+        if (pm4[i] == NVMTL_NBLIT_PKT3_DMA_DATA_HEADER && n == NVMTL_NBLIT_DMA_DATA_DWORDS) {
+            const unsigned slot = (unsigned)mock->total_submits;
+            if (blits[slot].packets++ == 0u) {
+                blits[slot].src = pm4_address(pm4 + i + 2u);
+                blits[slot].dst = pm4_address(pm4 + i + 4u);
+            }
+        }
         if (opcode == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) s->draws++;
         if (opcode == NVMTL_GFX11_PKT3_SET_SH_REG && n >= 4u) {
             const uint32_t *data = pm4 + i + 2u;
@@ -511,6 +520,166 @@ static void table_commit(id<MTLCommandBuffer> cb, MTLCommandBufferStatus status)
         CHECK(cb.error != nil);
         if (cb.error) fprintf(stderr, "expected strict submit refusal: %s%c", cb.error.localizedDescription.UTF8String, 10);
     }
+}
+
+static uint64_t private_texture_va(id<MTLTexture> texture, nvmtl_native_mock_transport *mock)
+{
+    CHECK(texture && texture.storageMode == MTLStorageModePrivate);
+    if (!texture) return 0u;
+    NVMTLTexture *t = (NVMTLTexture *)texture;
+    nvmtl_native_resource_info info = {0};
+    CHECK_EQ(nvmtl_native_resource_get(t->_strictResource, &info), 0);
+    const nvmtl_native_mock_bo *bo = nvmtl_native_mock_find_bo_va(mock, info.gpu_va);
+    CHECK(!t->_strictMem && !info.cpu_ptr && bo && !bo->cpu_ptr);
+    CHECK(bo && (bo->flags & NVMTL_NATIVE_BO_VRAM) && !(bo->flags & NVMTL_NATIVE_BO_CPU_MAPPED));
+    return info.gpu_va;
+}
+
+static void test_private_blits(id dev, id<MTLCommandQueue> queue, nvmtl_native_mock_transport *mock)
+{
+    const unsigned base = (unsigned)mock->total_submits;
+    const unsigned live = mock->live_bos;
+    @autoreleasepool {
+        MTLTextureDescriptor *desc = make_tex_desc(16u, 8u, MTLPixelFormatBGRA8Unorm);
+        id<MTLTexture> shared = [dev newTextureWithDescriptor:desc];
+        nvmtl_native_resource_info sharedInfo = {0};
+        CHECK(shared && nvmtl_native_resource_get(((NVMTLTexture *)shared)->_strictResource, &sharedInfo) == 0);
+        desc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> target = [dev newTextureWithDescriptor:desc];
+        const uint64_t targetVA = private_texture_va(target, mock);
+        CHECK(targetVA && sharedInfo.gpu_va);
+
+        uint32_t bytes = 0x12345678u;
+        const MTLRegion pixel = MTLRegionMake2D(2u, 3u, 1u, 1u);
+        [target replaceRegion:pixel mipmapLevel:0 withBytes:&bytes bytesPerRow:4u];
+        [target replaceRegion:pixel mipmapLevel:0 slice:0 withBytes:&bytes bytesPerRow:4u bytesPerImage:4u];
+        [target getBytes:&bytes bytesPerRow:4u fromRegion:pixel mipmapLevel:0];
+        CHECK_EQ(bytes, 0x12345678u);
+        [target getBytes:&bytes bytesPerRow:4u bytesPerImage:4u fromRegion:pixel mipmapLevel:0 slice:0];
+        CHECK_EQ(bytes, 0x12345678u);
+
+        desc.width = 0u;
+        CHECK([dev newTextureWithDescriptor:desc] == nil);
+        desc.width = 16u;
+        desc.pixelFormat = MTLPixelFormatBC1_RGBA;
+        CHECK([dev newTextureWithDescriptor:desc] == nil);
+        desc.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        mock->fail_bo_alloc = 1;
+        CHECK([dev newTextureWithDescriptor:desc] == nil);
+        mock->fail_bo_alloc = 0;
+
+        id<MTLBuffer> buffer = [dev newBufferWithLength:128u options:MTLResourceStorageModeShared];
+        const uint64_t bufferVA = buffer_va(buffer);
+        CHECK(shared && target && buffer && bufferVA);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+        const MTLSize copy = MTLSizeMake(4u, 2u, 1u);
+        const MTLOrigin dst = MTLOriginMake(1u, 2u, 0u);
+        [enc copyFromBuffer:buffer sourceOffset:4u sourceBytesPerRow:20u sourceBytesPerImage:0
+            sourceSize:copy toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:pixel.origin];
+        [enc copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:pixel.origin sourceSize:copy
+            toTexture:shared destinationSlice:0 destinationLevel:0 destinationOrigin:dst];
+        [enc copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:pixel.origin sourceSize:copy
+            toBuffer:buffer destinationOffset:48u destinationBytesPerRow:24u destinationBytesPerImage:0];
+        [enc endEncoding];
+        target = nil;
+        shared = nil;
+        buffer = nil;
+        CHECK(nvmtl_native_mock_find_bo_va(mock, targetVA));
+        CHECK(nvmtl_native_mock_find_bo_va(mock, bufferVA));
+        table_commit(cb, MTLCommandBufferStatusCompleted);
+        CHECK_EQ(mock->total_submits, base + 4u); /* Three copies and the command-buffer fence NOP. */
+        const uint64_t imageVA = targetVA + 3u * 256u + 2u * 4u;
+        CHECK_EQ(blits[base].src, bufferVA + 4u);
+        CHECK_EQ(blits[base].dst, imageVA);
+        CHECK_EQ(blits[base + 1u].src, imageVA);
+        CHECK_EQ(blits[base + 1u].dst, sharedInfo.gpu_va + 2u * 256u + 4u);
+        CHECK_EQ(blits[base + 2u].src, imageVA);
+        CHECK_EQ(blits[base + 2u].dst, bufferVA + 48u);
+        for (unsigned i = 0; i < 3u; i++) CHECK_EQ(blits[base + i].packets, 2u);
+        dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+    }
+    CHECK_EQ(mock->live_bos, live);
+
+    const MTLTextureType types[] = { MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2DArray, MTLTextureType3D };
+    for (unsigned run = 0; run <= sizeof types / sizeof types[0]; run++) @autoreleasepool {
+        const BOOL abandon = run == sizeof types / sizeof types[0];
+        const unsigned i = abandon ? 1u : run;
+        MTLTextureDescriptor *desc = make_tex_desc(16u, i < 2u ? 1u : 8u, MTLPixelFormatBGRA8Unorm);
+        desc.textureType = types[i];
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        desc.arrayLength = i == 1u || i == 2u ? 3u : 1u;
+        desc.depth = i == 3u ? 3u : 1u;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+        const uint64_t va = private_texture_va(tex, mock);
+        CHECK_EQ(tex.width, 16u);
+        CHECK_EQ(tex.height, desc.height);
+        CHECK_EQ(tex.depth, desc.depth);
+        CHECK_EQ(tex.arrayLength, desc.arrayLength);
+        id<MTLBuffer> buffer = [dev newBufferWithLength:128u options:MTLResourceStorageModeShared];
+        const NSUInteger slice = i == 1u || i == 2u ? 1u : 0u;
+        const MTLOrigin origin = MTLOriginMake(2u, i >= 2u ? 1u : 0u, i == 3u ? 1u : 0u);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+        [enc copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:i < 2u ? 0u : 16u
+            sourceBytesPerImage:i == 3u ? 32u : 0u sourceSize:MTLSizeMake(4u, i < 2u ? 1u : 2u, i == 3u ? 2u : 1u)
+            toTexture:tex destinationSlice:slice destinationLevel:0 destinationOrigin:origin];
+        [enc endEncoding];
+        CHECK(cb.error == nil);
+        if (!abandon) {
+            const unsigned slot = (unsigned)mock->total_submits;
+            table_commit(cb, MTLCommandBufferStatusCompleted);
+            CHECK_EQ(blits[slot].dst, va + (slice + origin.z) * desc.height * 256u + origin.y * 256u + 8u);
+            if (i == 3u) CHECK_EQ(blits[slot + 1u].dst, blits[slot].dst + desc.height * 256u);
+            dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+        } else {
+            tex = nil;
+            CHECK(nvmtl_native_mock_find_bo_va(mock, va));
+        }
+    }
+    CHECK_EQ(mock->live_bos, live);
+
+    @autoreleasepool {
+        const NSUInteger row = 32768u, height = 150u;
+        MTLTextureDescriptor *desc = make_tex_desc(row / 4u, height, MTLPixelFormatBGRA8Unorm);
+        desc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+        const uint64_t va = private_texture_va(tex, mock);
+        id<MTLBuffer> buffer = [dev newBufferWithLength:row * height options:MTLResourceStorageModeShared];
+        const unsigned slot = (unsigned)mock->total_submits;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+        [enc copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:0
+            sourceSize:MTLSizeMake(desc.width - 2u, height, 1u) toTexture:tex
+            destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(1u, 0, 0)];
+        [enc endEncoding];
+        table_commit(cb, MTLCommandBufferStatusCompleted);
+        CHECK_EQ(mock->total_submits, slot + 3u); /* Two DMA batches plus the fence NOP. */
+        CHECK_EQ(blits[slot].dst, va + 4u);
+        CHECK_EQ(blits[slot + 1u].dst, va + 4u + (blits[slot].packets / 2u) * row);
+        CHECK_EQ(blits[slot].packets + blits[slot + 1u].packets, 2u * height);
+        dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+    }
+    CHECK_EQ(mock->live_bos, live);
+
+    @autoreleasepool {
+        MTLTextureDescriptor *desc = make_tex_desc(16u, 8u, MTLPixelFormatBGRA8Unorm);
+        desc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+        id<MTLBuffer> buffer = [dev newBufferWithLength:128u options:MTLResourceStorageModeShared];
+        const unsigned before = (unsigned)mock->total_submits;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+        [enc copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(15u, 0, 0)
+            sourceSize:MTLSizeMake(2u, 1u, 1u) toBuffer:buffer destinationOffset:0
+            destinationBytesPerRow:8u destinationBytesPerImage:0];
+        [enc endEncoding];
+        table_commit(cb, MTLCommandBufferStatusError);
+        CHECK_EQ(mock->total_submits, before);
+    }
+    CHECK_EQ(mock->live_bos, live);
+    puts("EVIDENCE_OBJC_RENDER private_texture_blits=pass live_mock_bos_recovered=1");
 }
 
 static void test_native_render_submission(id dev, id<MTLFunction> interp_fragment)
@@ -630,7 +799,14 @@ static void test_native_render_submission(id dev, id<MTLFunction> interp_fragmen
             make_pipe_desc(direct_vs, direct_ps) error:&err];
         CHECK(direct && !err);
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLRenderCommandEncoder> enc = native_encoder(dev, cb, direct, MTLLoadActionDontCare);
+        MTLTextureDescriptor *targetDesc = make_tex_desc(64u, 32u, MTLPixelFormatBGRA8Unorm);
+        targetDesc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> target = [dev newTextureWithDescriptor:targetDesc];
+        CHECK(private_texture_va(target, mock));
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:
+            make_pass(target, MTLLoadActionDontCare, MTLStoreActionStore)];
+        CHECK(enc);
+        [enc setRenderPipelineState:direct];
         uint64_t vas[4];
         for (unsigned i = 0; i < 4u; i++) {
             id<MTLBuffer> buffer = [dev newBufferWithLength:256u options:0];
@@ -651,6 +827,7 @@ static void test_native_render_submission(id dev, id<MTLFunction> interp_fragmen
         for (unsigned i = 0; i < 3u; i++) CHECK_EQ(submitted[base].vs[i], vas[i]);
         CHECK_EQ(submitted[base].fs, vas[3]);
         dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+        test_private_blits(dev, queue, mock);
     }
     CHECK_EQ(mock->live_bos, 0u);
     nvmtl_strict_device_ctx_destroy(context);
@@ -707,6 +884,19 @@ int main(int argc, char **argv)
         fixture_t fvs, fps;
         build_vs(&fvs); build_ps(&fps);
         NSError *err = nil;
+        const char *progname = getprogname();
+        setprogname("WindowServer");
+        const char *const disabled[] = { "off", "none", "0" };
+        for (unsigned i = 0; i < sizeof disabled / sizeof disabled[0]; i++) {
+            setenv("NVMTL_AIR_GRAPHICS_COMPILER", disabled[i], 1);
+            nvmtl_air_strict_compile_result_t denied;
+            CHECK_EQ(nvmtl_air_strict_compile_expected(fvs.data, fvs.size, NVMTL_AIR_GATEWAY_STAGE_VERTEX,
+                "item327_vs_interp", aircache.fileSystemRepresentation, 0u, &denied), NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+            CHECK_EQ(denied.native_status, NVMTL_AIR_NIR_ERR_NOT_SELECTED);
+            nvmtl_air_strict_compile_result_free(&denied);
+        }
+        CHECK_EQ(atomic_load(&g_dlopen_calls), 0);
+        unsetenv("NVMTL_AIR_GRAPHICS_COMPILER");
         id<MTLLibrary> vlib = load_fixture_library(dev, &fvs, &err);
         CHECK(vlib != nil && err == nil);
         id<MTLLibrary> plib = load_fixture_library(dev, &fps, &err);
@@ -717,6 +907,7 @@ int main(int argc, char **argv)
         }
         id<MTLFunction> vfn = [vlib newFunctionWithName:@"item327_vs_interp"];
         id<MTLFunction> pfn = [plib newFunctionWithName:@"item327_ps_interp"];
+        setprogname(progname);
         CHECK(vfn != nil && pfn != nil);
         if (!vfn || !pfn) return 1;
         CHECK([vfn isKindOfClass:[NVMTLFunction class]]);

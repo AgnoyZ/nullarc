@@ -104,6 +104,7 @@ nvmtl_native_status nvmtl_submit_blit_copy(nvmtl_submit_command_buffer *buffer,
                                            uint64_t length);
 nvmtl_native_status nvmtl_submit_blit_sync(nvmtl_submit_command_buffer *buffer,
                                            const nvmtl_submit_resource *resource);
+#define NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS 2048u
 nvmtl_native_status nvmtl_submit_blit_copy_buffer_to_texture(nvmtl_submit_command_buffer *,
     const nvmtl_submit_resource *, uint64_t, uint64_t, uint64_t, const nvmtl_native_blit_texture *, uint64_t,
     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);

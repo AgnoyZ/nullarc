@@ -266,7 +266,8 @@ static nvmtl_native_status bridge_append_blit(nvmtl_submit_command_buffer *buffe
 {
     if (!ctx->ib_dwords) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
     nvmtl_submit_operation op = { .operation_kind = NVMTL_SUBMIT_BLIT, .kind = NVMTL_NATIVE_QUEUE_GFX,
-        .pm4 = ib, .pm4_dwords = (uint32_t)ctx->ib_dwords, .bo_handles = handles, .bo_count = count, .owns_pm4 = 1u };
+        .pm4 = ib, .pm4_dwords = (uint32_t)ctx->ib_dwords, .bo_handles = handles, .bo_count = count,
+        .owns_pm4 = 1u, .hold_bo_refs = 1u };
     nvmtl_native_status status = nvmtl_submit_command_buffer_record(buffer, &op);
     if (status) free(ib);
     return status;
@@ -279,9 +280,9 @@ nvmtl_native_status nvmtl_submit_blit_copy_buffer_to_texture(nvmtl_submit_comman
 {
     if (!buffer || !buffer->recording || !src || !src->handle || !src->gpu_va || !src->size || !dst || !dst_bo_handle || !width || !height || !depth ||
         src_offset > src->size || src_image > src->size - src_offset) return NVMTL_NATIVE_ERR_INVALID;
-    uint32_t *ib = calloc(2048u, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    uint32_t *ib = calloc(NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
     nvmtl_native_blit_ctx ctx; nvmtl_native_blit_buffer sb = { src->gpu_va, src->size };
-    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 2048u);
+    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS);
     if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_copy_buffer_to_texture(&ctx, &sb, src_offset, src_row, src_image, dst, slice, level, x, y, z, width, height, depth);
     if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
     uint64_t handles[2] = { src->handle, dst_bo_handle };
@@ -293,9 +294,9 @@ nvmtl_native_status nvmtl_submit_blit_copy_texture_to_buffer(nvmtl_submit_comman
     uint32_t width, uint32_t height, uint32_t depth, const nvmtl_submit_resource *dst, uint64_t off, uint64_t row, uint64_t image)
 {
     if (!buffer || !buffer->recording || !src || !src_bo_handle || !dst || !dst->handle || !dst->gpu_va || !dst->size || !width || !height || !depth) return NVMTL_NATIVE_ERR_INVALID;
-    uint32_t *ib = calloc(2048u, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    uint32_t *ib = calloc(NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
     nvmtl_native_blit_ctx ctx; nvmtl_native_blit_buffer db = { dst->gpu_va, dst->size };
-    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 2048u);
+    nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS);
     if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_copy_texture_to_buffer(&ctx, src, slice, level, x, y, z, width, height, depth, &db, off, row, image);
     if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
     uint64_t handles[2] = { src_bo_handle, dst->handle };
@@ -307,8 +308,8 @@ nvmtl_native_status nvmtl_submit_blit_copy_texture(nvmtl_submit_command_buffer *
     uint64_t src_bo_handle, const nvmtl_native_blit_texture *dst, uint32_t ds, uint32_t dl, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t dep, uint64_t dst_bo_handle)
 {
     if (!buffer || !buffer->recording || !src || !src_bo_handle || !dst || !dst_bo_handle || !w || !h || !dep) return NVMTL_NATIVE_ERR_INVALID;
-    uint32_t *ib = calloc(2048u, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
-    nvmtl_native_blit_ctx ctx; nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, 2048u);
+    uint32_t *ib = calloc(NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS, sizeof *ib); if (!ib) return NVMTL_NATIVE_ERR_NOMEM;
+    nvmtl_native_blit_ctx ctx; nvmtl_native_blit_status bs = nvmtl_nblit_init(&ctx, ib, NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS);
     if (bs == NVMTL_NBLIT_OK) bs = nvmtl_nblit_copy_texture_to_texture(&ctx, src, ss, sl, sx, sy, sz, dst, ds, dl, dx, dy, dz, w, h, dep);
     if (bs != NVMTL_NBLIT_OK) { free(ib); return NVMTL_NATIVE_ERR_UNSUPPORTED; }
     uint64_t handles[2] = { src_bo_handle, dst_bo_handle }; return bridge_append_blit(buffer, ib, &ctx, handles, 2u);
