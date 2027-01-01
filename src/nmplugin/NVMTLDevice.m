@@ -1250,8 +1250,6 @@ static nvmtl_native_blit_format nvmtl_strict_blit_format(MTLPixelFormat format) 
     }
 }
 
-static int nvmtl_strict_color_fmt_ok(MTLPixelFormat f);
-
 NVMTLTexture *nvmtl_strict_texture_layout(MTLTextureDescriptor *d) {
     if (!d) { nvlog("newTextureWithDescriptor(strict): nil descriptor"); return nil; }
     const BOOL type1d = d.textureType == MTLTextureType1D;
@@ -1284,13 +1282,14 @@ NVMTLTexture *nvmtl_strict_texture_layout(MTLTextureDescriptor *d) {
         nvlog("newTextureWithDescriptor(strict): unsupported storage mode %lu", (unsigned long)d.storageMode);
         return nil;
     }
+    const uint32_t renderBpp = type2d ? nvmtl_air_render_target_bpp(d.pixelFormat) : 0u;
     if (d.pixelFormat == MTLPixelFormatInvalid ||
         (d.pixelFormat >= MTLPixelFormatBC1_RGBA && d.pixelFormat <= MTLPixelFormatBC7_RGBAUnorm_sRGB) ||
-        (isPrivate && nvmtl_strict_blit_format(d.pixelFormat) == NVMTL_NBLIT_FMT_INVALID) ||
+        (isPrivate && !renderBpp && nvmtl_strict_blit_format(d.pixelFormat) == NVMTL_NBLIT_FMT_INVALID) ||
         nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8) || !bpp || a8 || bpp > 16u ||
         (type2d && ((!isPrivate && !isManaged) || (d.usage & MTLTextureUsageRenderTarget)) &&
-         !nvmtl_strict_color_fmt_ok(d.pixelFormat))) {
-        nvlog("newTextureWithDescriptor(strict): pixel format %lu is unsupported", (unsigned long)d.pixelFormat);
+         renderBpp != bpp)) {
+        nvlog("newTextureWithDescriptor(strict): unsupported pixelFormat=%lu", (unsigned long)d.pixelFormat);
         return nil;
     }
     if ((!isPrivate && !d.usage) ||
@@ -3374,10 +3373,6 @@ static int nvmtl_strict_linked_nonempty(MTLLinkedFunctions *lf) {
     }
     return n != 0u;
 }
-static int nvmtl_strict_color_fmt_ok(MTLPixelFormat f) {
-    return f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA8Unorm ||
-           f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB;
-}
 static BOOL nvmtl_strict_vertex_layout(MTLVertexDescriptor *vd, uint32_t inputs, NVMTLRenderPipelineState *ps) {
     if (inputs && inputs != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) return NO;
     if (!vd) return inputs == 0u;
@@ -3441,10 +3436,12 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
         if (i != 0u)
             return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - only a single color attachment at index 0 is supported");
     }
-    if (!ca0 || ca0.pixelFormat == MTLPixelFormatInvalid || nvalid != 1u)
+    if (!nvmtl_air_render_target_bpp(ca0.pixelFormat))
+        return nvmtl_fail(err, [NSString stringWithFormat:
+            @"strict AIR mode: render pipeline refused - unsupported color attachment pixelFormat=%lu at index 0",
+            (unsigned long)ca0.pixelFormat]);
+    if (nvalid != 1u)
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - exactly one valid color attachment at index 0 is required");
-    if (!nvmtl_strict_color_fmt_ok(ca0.pixelFormat))
-        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - color attachment pixel format is outside the guarded 8-bit UNORM/sRGB subset");
     if (ca0.writeMask != MTLColorWriteMaskAll)
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - partial color write masks are not supported");
     if (ca0.blendingEnabled)

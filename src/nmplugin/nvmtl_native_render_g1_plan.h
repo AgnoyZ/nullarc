@@ -52,6 +52,7 @@ extern "C" {
 #define NVMTL_G1_MAX_COLOR_ATTACHMENTS  8u
 #define NVMTL_G1_MAX_DRAWS_PER_PASS     256u
 #define NVMTL_G1_MAX_FRAG_TEXTURES      8u
+#define NVMTL_G1_DIRECT_DESC_SLOT_BYTES 32u
 #define NVMTL_G1_MAX_FRAG_SAMPLERS      8u
 #define NVMTL_G1_MAX_VERTEX_BUFFERS     8u
 #define NVMTL_G1_MAX_BARRIERS           512u
@@ -156,7 +157,9 @@ typedef enum {
     NVMTL_G1_FMT_A8_UNORM        = 7,  /* MTLPixelFormatA8Unorm (glyph / clip mask textures) */
     NVMTL_G1_FMT_R8_UNORM        = 8,  /* MTLPixelFormatR8Unorm (single-channel mask) */
     NVMTL_G1_FMT_RG8_UNORM       = 9,  /* MTLPixelFormatRG8Unorm */
-    NVMTL_G1_FMT_OTHER           = 10  /* Compressed, packed YUV, depth/stencil, 32F, etc. */
+    NVMTL_G1_FMT_OTHER           = 10, /* Compressed, packed YUV, depth/stencil, etc. */
+    NVMTL_G1_FMT_RGB10A2_UNORM    = 11,
+    NVMTL_G1_FMT_R32_FLOAT       = 12  /* Sampled float LUT */
 } nvmtl_g1_pixel_format;
 
 typedef enum {
@@ -192,7 +195,8 @@ typedef enum {
     NVMTL_G1_TEX_2D_MS    = 2,
     NVMTL_G1_TEX_3D       = 3,
     NVMTL_G1_TEX_CUBE     = 4,
-    NVMTL_G1_TEX_1D       = 5
+    NVMTL_G1_TEX_1D       = 5,
+    NVMTL_G1_TEX_1D_ARRAY = 6
 } nvmtl_g1_tex_type;
 
 typedef enum {
