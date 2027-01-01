@@ -121,7 +121,7 @@ nvmtl_native_resource *nvmtl_native_resource_texture_create(
   }
   if (d->size && d->size < z) { st(s, NVMTL_NATIVE_ERR_INVALID); return NULL; }
   nvmtl_native_resource *r = nvmtl_native_resource_buffer_create(
-      c, d->size ? d->size : z, d->flags | NVMTL_NATIVE_BO_CPU_MAPPED, s);
+      c, d->size ? d->size : z, d->flags, s);
   if (r) { r->width=d->width; r->height=d->height; r->mip_levels=1u; r->array_length=1u; }
   return r;
 }

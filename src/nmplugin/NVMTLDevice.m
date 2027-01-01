@@ -1234,6 +1234,22 @@ static void nvmtl_g2_maybe_attach_surface_backing(NVMTLTexture *t, MTLTextureDes
     t->_g2NativeSliceStride = (layers > 1u) ? plan.slice_stride_bytes : 0u;
 }
 
+static nvmtl_native_blit_format nvmtl_strict_blit_format(MTLPixelFormat format) {
+    switch (format) {
+    case MTLPixelFormatR8Unorm: return NVMTL_NBLIT_FMT_R8_UNORM;
+    case MTLPixelFormatRG8Unorm: return NVMTL_NBLIT_FMT_RG8_UNORM;
+    case MTLPixelFormatRGBA8Unorm: return NVMTL_NBLIT_FMT_RGBA8_UNORM;
+    case MTLPixelFormatRGBA8Unorm_sRGB: return NVMTL_NBLIT_FMT_RGBA8_UNORM_SRGB;
+    case MTLPixelFormatBGRA8Unorm: return NVMTL_NBLIT_FMT_BGRA8_UNORM;
+    case MTLPixelFormatBGRA8Unorm_sRGB: return NVMTL_NBLIT_FMT_BGRA8_UNORM_SRGB;
+    case MTLPixelFormatRGBA16Float: return NVMTL_NBLIT_FMT_RGBA16_FLOAT;
+    case MTLPixelFormatRGBA32Float: return NVMTL_NBLIT_FMT_RGBA32_FLOAT;
+    case MTLPixelFormatR32Uint: return NVMTL_NBLIT_FMT_R32_UINT;
+    case MTLPixelFormatR32Float: return NVMTL_NBLIT_FMT_R32_FLOAT;
+    default: return NVMTL_NBLIT_FMT_INVALID;
+    }
+}
+
 static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDescriptor *d) {
     if (!d) { nvlog("newTextureWithDescriptor(strict): nil descriptor"); return nil; }
     const BOOL type1d = d.textureType == MTLTextureType1D;
@@ -1259,17 +1275,23 @@ static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDe
         return nil;
     }
     uint32_t vkf = 0u, bpp = 0u; int a8 = 0;
-    if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8) || !bpp || a8 || bpp > 16u ||
-        (type2d && !nvmtl_strict_color_fmt_ok(d.pixelFormat))) {
+    const BOOL isPrivate = d.storageMode == MTLStorageModePrivate;
+    if (d.pixelFormat == MTLPixelFormatInvalid ||
+        (d.pixelFormat >= MTLPixelFormatBC1_RGBA && d.pixelFormat <= MTLPixelFormatBC7_RGBAUnorm_sRGB) ||
+        (isPrivate && nvmtl_strict_blit_format(d.pixelFormat) == NVMTL_NBLIT_FMT_INVALID) ||
+        nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8) || !bpp || a8 || bpp > 16u ||
+        (type2d && (!isPrivate || (d.usage & MTLTextureUsageRenderTarget)) &&
+         !nvmtl_strict_color_fmt_ok(d.pixelFormat))) {
         nvlog("newTextureWithDescriptor(strict): pixel format %lu is unsupported", (unsigned long)d.pixelFormat);
         return nil;
     }
-    if (d.storageMode != MTLStorageModeShared) {
-        nvlog("newTextureWithDescriptor(strict): only MTLStorageModeShared host targets are supported");
+    if (!isPrivate && d.storageMode != MTLStorageModeShared) {
+        nvlog("newTextureWithDescriptor(strict): unsupported storage mode %lu", (unsigned long)d.storageMode);
         return nil;
     }
-    if (!d.usage || (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) != 0u ||
-        (type2d && (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & MTLTextureUsageShaderWrite)))) {
+    if ((!isPrivate && !d.usage) ||
+        (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) != 0u ||
+        (!isPrivate && type2d && (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & MTLTextureUsageShaderWrite)))) {
         nvlog("newTextureWithDescriptor(strict): unsupported usage 0x%lx", (unsigned long)d.usage);
         return nil;
     }
@@ -1283,11 +1305,21 @@ static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDe
     const uint32_t pitch = (uint32_t)pitch64;
     const size_t len = (size_t)len64;
     NVMTLTexture *t = [NVMTLTexture new];
-    nvmtl_native_texture_desc td = { (uint32_t)d.width, (uint32_t)height, bpp, pitch, len, NVMTL_NATIVE_BO_CPU_MAPPED }; int rs = 0;
+    const uint32_t flags = isPrivate ? NVMTL_NATIVE_BO_VRAM : NVMTL_NATIVE_BO_CPU_MAPPED;
+    nvmtl_native_texture_desc td = { (uint32_t)d.width, (uint32_t)height, bpp, pitch, len, flags };
+    int rs = 0;
     t->_strictResource = nvmtl_native_resource_texture_create(device->_strictNativeCtx, &td, &rs);
     if (t->_strictResource) {
-        nvmtl_native_resource_info ri; nvmtl_native_resource_get(t->_strictResource, &ri);
-        t->_strictMem = ri.cpu_ptr; t->_strictMemLen = (size_t)ri.size; t->_strictMemOwned = NO;
+        nvmtl_native_resource_info ri;
+        if (nvmtl_native_resource_get(t->_strictResource, &ri) != 0 ||
+            !ri.gpu_va || ri.size < len || (!isPrivate && !ri.cpu_ptr)) return nil;
+        if (!isPrivate) {
+            t->_strictMem = ri.cpu_ptr;
+            t->_strictMemLen = len;
+        }
+    } else if (isPrivate) {
+        nvlog("newTextureWithDescriptor(strict): private BO allocation failed (%d)", rs);
+        return nil;
     } else {
         void *mem = NULL;
         if (len == 0u || posix_memalign(&mem, 256u, len) != 0 || !mem) {
@@ -1313,9 +1345,9 @@ static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDe
     t->_fbo = nvmtl_desc_fbo(d);
     t->_drawable = nvmtl_desc_drawable(d);
     t->_usage = d.usage;
-    nvlog("newTextureWithDescriptor:%lux%lu fmt %lu strict host render target pitch %u -> %p (no Vulkan)",
+    nvlog("newTextureWithDescriptor:%lux%lu fmt %lu strict %s texture pitch %u -> %p (no Vulkan)",
           (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat,
-          pitch, (__bridge void *)t);
+          isPrivate ? "private" : "shared", pitch, (__bridge void *)t);
     return t;
 }
 

@@ -1320,7 +1320,7 @@ nvmtl_native_blit_status nvmtl_nblit_copy_buffer_to_texture(
             (((uint64_t)lay.row_pitch & 3u) != 0u) || ((xoff & 3u) != 0u))
             return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
         uint64_t dst_base = 0u;
-        if (!add_u64_checked(lay.gpu_va, xoff, &dst_base))
+        if (!add_u64_checked(dst_tex->gpu_va, rect.rect_tex_offset, &dst_base))
             return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
         nblit_row_copy_plan plan;
         plan.src_base = buf_va;
@@ -1495,7 +1495,7 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_buffer(
             (((uint64_t)lay.row_pitch & 3u) != 0u) || ((xoff & 3u) != 0u))
             return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
         uint64_t src_base = 0u;
-        if (!add_u64_checked(lay.gpu_va, xoff, &src_base))
+        if (!add_u64_checked(src_tex->gpu_va, rect.rect_tex_offset, &src_base))
             return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
         nblit_row_copy_plan plan;
         plan.src_base = src_base;
@@ -1655,8 +1655,8 @@ nvmtl_native_blit_status nvmtl_nblit_copy_texture_to_texture(
             (((sxoff | dxoff) & 3u) != 0u))
             return reject_ctx(ctx, NVMTL_NBLIT_ERR_UNSUPPORTED_OP);
         uint64_t src_base = 0u, dst_base = 0u;
-        if (!add_u64_checked(slay.gpu_va, sxoff, &src_base) ||
-            !add_u64_checked(dlay.gpu_va, dxoff, &dst_base))
+        if (!add_u64_checked(src_tex->gpu_va, srect.rect_tex_offset, &src_base) ||
+            !add_u64_checked(dst_tex->gpu_va, drect.rect_tex_offset, &dst_base))
             return reject_ctx(ctx, NVMTL_NBLIT_ERR_OVERFLOW);
         nblit_row_copy_plan plan;
         plan.src_base = src_base;

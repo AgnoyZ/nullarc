@@ -3286,17 +3286,20 @@ static int compile_graphics_ex_impl(const char *ll, const nvmtl_air_nir_graphics
     out->desc_table_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
     out->attr_ring_sgpr_offset = NULLARC_AIR_NIR_GFX_SGPR_NONE;
 
-    /* DEFAULT PATH: opt-in OFF -> zero dlopen, zero telemetry, immediate fail-closed return.
-     * The G2 bridge selection admits NVMTL_RENDER_G2_AIR_NIR=1 in addition to NVMTL_AIR_GRAPHICS_COMPILER=nir. */
-    const int selected = nvmtl_air_nir_graphics_enabled() ||
-                         (g2_selection && nvmtl_air_nir_g2_air_nir_enabled()) ||
-                         nvmtl_air_nir_strict_selected();
+    /* Strict graphics has no translator fallback. The legacy compute process
+     * exclusion does not apply to this graphics-only selection. */
+    const char *compiler = getenv(NVMTL_AIR_NIR_ENV_GFX_COMPILER);
+    const int strict = g_strict_selection > 0;
+    const int selected = strict
+        ? (!compiler || strcmp(compiler, NVMTL_AIR_NIR_COMPILER_NIR) == 0)
+        : (nvmtl_air_nir_graphics_enabled() ||
+           (g2_selection && nvmtl_air_nir_g2_air_nir_enabled()));
     if (!selected) {
         out->reason = NULLARC_AIR_NIR_GFX_REASON_NOT_SELECTED;
-        set_err(err, err_len, g2_selection
+        set_err(err, err_len, !strict && g2_selection
                     ? "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir and NVMTL_RENDER_G2_AIR_NIR!=1)"
                     : "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
-        set_gfx_diag(out, g2_selection
+        set_gfx_diag(out, !strict && g2_selection
                               ? "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir and NVMTL_RENDER_G2_AIR_NIR!=1)"
                               : "AIR graphics compiler not selected (NVMTL_AIR_GRAPHICS_COMPILER!=nir)");
         return NVMTL_AIR_NIR_ERR_NOT_SELECTED;

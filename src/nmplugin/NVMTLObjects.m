@@ -1860,6 +1860,10 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
     }
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
+    if ((_strictPitch || _strictResource) && self.storageMode == MTLStorageModePrivate) {
+        nvlog("getBytes: CPU access to a strict private texture is refused");
+        return;
+    }
     if (_strictMem) {
         [self getBytes:bytes bytesPerRow:row bytesPerImage:0 fromRegion:region mipmapLevel:level slice:0];
         return;
@@ -1878,6 +1882,10 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img
       fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    if ((_strictPitch || _strictResource) && self.storageMode == MTLStorageModePrivate) {
+        nvlog("getBytes:slice: CPU access to a strict private texture is refused");
+        return;
+    }
     if (_strictMem) {
         [self strictCopyRegion:region level:level slice:slice source:NULL destination:bytes row:row image:img];
         return;
@@ -1978,6 +1986,10 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
     return 1;
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
+    if ((_strictPitch || _strictResource) && self.storageMode == MTLStorageModePrivate) {
+        nvlog("replaceRegion: CPU access to a strict private texture is refused");
+        return;
+    }
     if (_strictMem) {
         [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:0];
         return;
@@ -2021,6 +2033,10 @@ static int nvmtl_g2_native_buf_upload_region(NVMTLTexture *root, uint32_t level,
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
+    if ((_strictPitch || _strictResource) && self.storageMode == MTLStorageModePrivate) {
+        nvlog("replaceRegion:slice: CPU access to a strict private texture is refused");
+        return;
+    }
     if (_strictMem) {
         [self strictCopyRegion:region level:level slice:slice source:bytes destination:NULL row:row image:img];
         return;
@@ -8721,21 +8737,99 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     (void)entry; (void)dec;
 }
 
-@implementation NVMTLBlitCommandEncoder
-- (BOOL)nvmtlStrictTexture:(NVMTLTexture *)t out:(nvmtl_native_blit_texture *)out info:(nvmtl_native_resource_info *)ri {
-    if (!t || !t->_strictResource || !out || !ri || nvmtl_native_resource_get(t->_strictResource, ri) != 0) return NO;
-    nvmtl_native_texture_meta m; if (nvmtl_native_resource_get_texture_meta(t->_strictResource, &m) != 0) return NO;
-    memset(out, 0, sizeof *out); out->gpu_va = ri->gpu_va; out->size_bytes = ri->size;
-    out->width = m.width; out->height = m.height; out->depth = 1u; out->array_length = 1u; out->mip_levels = 1u; out->sample_count = 1u;
-    out->sw_mode = NVMTL_NBLIT_SW_MODE_LINEAR; out->bytes_per_row = m.bytes_per_row;
-    switch ((uint32_t)t->_fmt) {
-        case 70u: out->format = NVMTL_NBLIT_FMT_RGBA8_UNORM; break; case 71u: out->format = NVMTL_NBLIT_FMT_RGBA8_UNORM_SRGB; break;
-        case 80u: out->format = NVMTL_NBLIT_FMT_BGRA8_UNORM; break; case 81u: out->format = NVMTL_NBLIT_FMT_BGRA8_UNORM_SRGB; break;
-        case 10u: out->format = NVMTL_NBLIT_FMT_R8_UNORM; break; case 30u: out->format = NVMTL_NBLIT_FMT_RG8_UNORM; break;
-        default: return NO;
+static void nvmtl_strict_blit_error(NVMTLCommandBuffer *cb, NSString *operation) {
+    [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey: operation}]];
+}
+
+typedef struct {
+    nvmtl_native_blit_texture texture;
+    uint64_t handle;
+    uint32_t firstPlane;
+} nvmtl_strict_blit_region;
+
+static BOOL nvmtl_strict_blit_texture_region(id<MTLTexture> texture, NSUInteger slice, NSUInteger level,
+        MTLOrigin origin, MTLSize size, nvmtl_strict_blit_region *out) {
+    if (![(id)texture isKindOfClass:[NVMTLTexture class]] || level != 0 ||
+        !size.width || !size.height || !size.depth) return NO;
+    NVMTLTexture *t = (NVMTLTexture *)texture;
+    nvmtl_native_resource_info ri;
+    if (!t->_strictResource || !t->_strictPitch || t->_parent || t->_fbo ||
+        t->_i.samples != 1u || t->_i.mips != 1u ||
+        nvmtl_native_resource_get(t->_strictResource, &ri) != 0 || !ri.handle || !ri.gpu_va) return NO;
+    const nvmtl_native_blit_format format = nvmtl_strict_blit_format(t->_fmt);
+    const uint32_t w = t->_i.w, h = t->_i.h, layers = t->_i.layers;
+    if (format == NVMTL_NBLIT_FMT_INVALID ||
+        origin.x >= w || size.width > w - origin.x || origin.y >= h || size.height > h - origin.y) return NO;
+    const BOOL volume = t->_i.mtl_type == MTLTextureType3D;
+    if (volume ? (slice || origin.z >= layers || size.depth > layers - origin.z)
+               : (slice >= layers || origin.z || size.depth != 1u)) return NO;
+
+    /* A linear volume has the same plane layout as a linear array. */
+    const uint64_t planeBytes = (uint64_t)t->_strictPitch * h;
+    if (planeBytes > UINT32_MAX || planeBytes > ri.size / layers ||
+        (t->_surf ? (t->_plane != 0u || layers != 1u) : t->_strictSlicePitch != planeBytes)) return NO;
+    *out = (nvmtl_strict_blit_region){
+        .texture = { .gpu_va = ri.gpu_va, .size_bytes = planeBytes * layers,
+            .format = format, .width = w, .height = h, .depth = 1u, .array_length = layers,
+            .mip_levels = 1u, .sample_count = 1u, .bytes_per_row = t->_strictPitch,
+            .bytes_per_image = (uint32_t)planeBytes, .sw_mode = NVMTL_NBLIT_SW_MODE_LINEAR,
+            .type = layers > 1u ? NVMTL_NBLIT_TEX_TYPE_2D_ARRAY : NVMTL_NBLIT_TEX_TYPE_2D,
+            .flags = t->_surf ? NVMTL_BLIT_TEX_IOSURFACE : 0u,
+            .surface_id = t->_surf ? IOSurfaceGetID(t->_surf) : 0u },
+        .handle = ri.handle, .firstPlane = (uint32_t)(volume ? origin.z : slice)
+    };
+    return YES;
+}
+
+static uint32_t nvmtl_strict_blit_rows(uint32_t width, nvmtl_native_blit_format format) {
+    const uint32_t bytes = width * nvmtl_nblit_format_info(format)->bytes_per_block;
+    const uint32_t packets = 1u + (bytes - 1u) / NVMTL_NBLIT_DMA_MAX_CHUNK_BYTES;
+    return (NVMTL_SUBMIT_TEXTURE_BLIT_IB_DWORDS - 2u * NVMTL_NBLIT_BARRIER_PAIR_DWORDS) /
+           (packets * NVMTL_NBLIT_DMA_DATA_DWORDS);
+}
+
+static BOOL nvmtl_strict_blit_buffer_texture(nvmtl_submit_command_buffer *cb, id<MTLBuffer> buffer,
+        NSUInteger offset, NSUInteger row, NSUInteger image, id<MTLTexture> texture,
+        NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, BOOL upload) {
+    nvmtl_strict_blit_region t;
+    if (![(id)buffer isKindOfClass:[NVMTLBuffer class]] ||
+        !nvmtl_strict_blit_texture_region(texture, slice, level, origin, size, &t)) return NO;
+    NVMTLBuffer *b = (NVMTLBuffer *)buffer;
+    nvmtl_native_resource_info info;
+    const uint64_t length = b.length;
+    if (!b->_strictResource || nvmtl_native_resource_get(b->_strictResource, &info) != 0 ||
+        !info.handle || !info.gpu_va || length > info.size || offset > length) return NO;
+    const nvmtl_submit_resource buf = { .handle = info.handle, .gpu_va = info.gpu_va, .size = length };
+    const uint32_t bpp = nvmtl_nblit_format_info(t.texture.format)->bytes_per_block;
+    const uint64_t rowBytes = size.width * bpp;
+    if (!row && (texture.textureType == MTLTextureType1D || texture.textureType == MTLTextureType1DArray))
+        row = rowBytes;
+    uint64_t span, lastPlane;
+    if (row < rowBytes || row % bpp || offset % bpp ||
+        __builtin_mul_overflow(row, size.height - 1u, &span) || __builtin_add_overflow(span, rowBytes, &span) ||
+        (image && (image < span || image % bpp)) || (size.depth > 1u && !image) ||
+        __builtin_mul_overflow(image, size.depth - 1u, &lastPlane) ||
+        lastPlane > length - offset || span > length - offset - lastPlane) return NO;
+    const uint32_t batch = nvmtl_strict_blit_rows((uint32_t)size.width, t.texture.format);
+    for (uint32_t z = 0; z < size.depth; z++) {
+        for (uint32_t y = 0; y < size.height; y += batch) {
+            const uint32_t rows = (uint32_t)MIN(size.height - y, batch);
+            const uint64_t at = offset + z * image + y * row;
+            const uint32_t plane = t.firstPlane + z;
+            const uint32_t ty = (uint32_t)(origin.y + y);
+            const nvmtl_native_status status = upload
+                ? nvmtl_submit_blit_copy_buffer_to_texture(cb, &buf, at, row, 0u, &t.texture, t.handle,
+                    plane, 0u, (uint32_t)origin.x, ty, 0u, (uint32_t)size.width, rows, 1u)
+                : nvmtl_submit_blit_copy_texture_to_buffer(cb, &t.texture, t.handle,
+                    plane, 0u, (uint32_t)origin.x, ty, 0u, (uint32_t)size.width, rows, 1u, &buf, at, row, 0u);
+            if (status) return NO;
+        }
     }
     return YES;
 }
+
+@implementation NVMTLBlitCommandEncoder
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
      destinationOffset:(NSUInteger)dof size:(NSUInteger)size {
@@ -8894,6 +8988,33 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof {
+    if (_cb && _cb->_strictSubmitBuffer) {
+        nvmtl_strict_blit_region s, d;
+        if (!nvmtl_strict_blit_texture_region(src, ss, sl, so, size, &s) ||
+            !nvmtl_strict_blit_texture_region(dst, ds, dl, dof, size, &d) ||
+            s.texture.format != d.texture.format ||
+            (s.texture.gpu_va == d.texture.gpu_va &&
+             s.firstPlane < d.firstPlane + size.depth && d.firstPlane < s.firstPlane + size.depth &&
+             so.x < dof.x + size.width && dof.x < so.x + size.width &&
+             so.y < dof.y + size.height && dof.y < so.y + size.height)) {
+            nvmtl_strict_blit_error(_cb, @"strict native texture blit rejected: invalid or overlapping regions");
+            return;
+        }
+        const uint32_t batch = nvmtl_strict_blit_rows((uint32_t)size.width, s.texture.format);
+        for (uint32_t z = 0; z < size.depth; z++) {
+            for (uint32_t y = 0; y < size.height; y += batch) {
+                const uint32_t rows = (uint32_t)MIN(size.height - y, batch);
+                if (nvmtl_submit_blit_copy_texture(_cb->_strictSubmitBuffer,
+                    &s.texture, s.firstPlane + z, 0u, (uint32_t)so.x, (uint32_t)(so.y + y), 0u, s.handle,
+                    &d.texture, d.firstPlane + z, 0u, (uint32_t)dof.x, (uint32_t)(dof.y + y), 0u,
+                    (uint32_t)size.width, rows, 1u, d.handle)) {
+                    nvmtl_strict_blit_error(_cb, @"strict native texture blit rejected by submission planner");
+                    return;
+                }
+            }
+        }
+        return;
+    }
     NVMTLTexture *s = (NVMTLTexture *)src, *d = (NVMTLTexture *)dst;
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
         nvmtl_native_bus_objc_decision dec;
@@ -8930,14 +9051,6 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
     }
     if (d && dl + d->_baseLevel > 0) (d->_parent ?: d)->_mipsWritten = YES;
     if (!s || !d) { nvlog("blit copyFromTexture: nil"); return; }
-    if (_cb->_strictSubmitBuffer && s->_strictResource && d->_strictResource) {
-        nvmtl_native_blit_texture st, dt; nvmtl_native_resource_info si, di;
-        if ([self nvmtlStrictTexture:s out:&st info:&si] && [self nvmtlStrictTexture:d out:&dt info:&di]) {
-            nvmtl_native_status rs = nvmtl_submit_blit_copy_texture(_cb->_strictSubmitBuffer, &st, 0u, (uint32_t)(sl+s->_baseLevel), (uint32_t)so.x, (uint32_t)so.y, (uint32_t)so.z, si.handle, &dt, 0u, (uint32_t)(dl+d->_baseLevel), (uint32_t)dof.x, (uint32_t)dof.y, (uint32_t)dof.z, (uint32_t)size.width, (uint32_t)size.height, (uint32_t)(size.depth ? size.depth : 1u), di.handle);
-            if (rs != (nvmtl_native_status)0) [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native texture blit rejected"}]];
-        }
-        return;
-    }
     if (sl >= s.mipmapLevelCount || dl >= d.mipmapLevelCount || ss >= nvmtl_texture_slice_count(s) || ds >= nvmtl_texture_slice_count(d)) {
         nvlog("blit copyFromTexture: subresource outside view"); return;
     }
@@ -9071,6 +9184,25 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
        destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)nslices levelCount:(NSUInteger)nlevels {
+    if (_cb && _cb->_strictSubmitBuffer) {
+        if (![(id)src isKindOfClass:[NVMTLTexture class]] || ![(id)dst isKindOfClass:[NVMTLTexture class]] ||
+            sl != 0 || dl != 0 || nlevels != 1u || !nslices ||
+            ss >= src.arrayLength || nslices > src.arrayLength - ss ||
+            ds >= dst.arrayLength || nslices > dst.arrayLength - ds) {
+            nvmtl_strict_blit_error(_cb, @"strict native texture blit rejected: invalid subresources");
+            return;
+        }
+        if (src == dst && ss < ds + nslices && ds < ss + nslices) {
+            nvmtl_strict_blit_error(_cb, @"strict native texture blit rejected: overlapping slices");
+            return;
+        }
+        for (NSUInteger k = 0; k < nslices && !_cb.error; k++) {
+            [self copyFromTexture:src sourceSlice:ss + k sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(src.width, src.height, src.depth) toTexture:dst
+                destinationSlice:ds + k destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        return;
+    }
     NVMTLTexture *s = (NVMTLTexture *)src, *d = (NVMTLTexture *)dst;
     if (!s || !d) { nvlog("blit copyFromTexture:sliceCount: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -9107,6 +9239,17 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {}
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
+    if (_cb && _cb->_strictSubmitBuffer) {
+        if (![(id)src isKindOfClass:[NVMTLTexture class]] || ![(id)dst isKindOfClass:[NVMTLTexture class]] ||
+            src.textureType != dst.textureType || src.width != dst.width || src.height != dst.height ||
+            src.depth != dst.depth || src.arrayLength != dst.arrayLength) {
+            nvmtl_strict_blit_error(_cb, @"strict native texture blit rejected: incompatible texture shapes");
+            return;
+        }
+        [self copyFromTexture:src sourceSlice:0 sourceLevel:0 toTexture:dst destinationSlice:0 destinationLevel:0
+            sliceCount:src.arrayLength levelCount:1];
+        return;
+    }
     NVMTLTexture *s = (NVMTLTexture *)src;
     if (!s) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
     [self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -9116,6 +9259,11 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof {
+    if (_cb && _cb->_strictSubmitBuffer) {
+        if (!nvmtl_strict_blit_buffer_texture(_cb->_strictSubmitBuffer, src, so, row, img, dst, ds, dl, dof, size, YES))
+            nvmtl_strict_blit_error(_cb, @"strict native buffer-to-texture blit rejected");
+        return;
+    }
     NVMTLBuffer *b = (NVMTLBuffer *)src; NVMTLTexture *t = (NVMTLTexture *)dst;
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
         nvmtl_native_bus_objc_decision dec;
@@ -9211,6 +9359,14 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dof
                options:(MTLBlitOption)opt {
+    if (_cb && _cb->_strictSubmitBuffer) {
+        if (opt != MTLBlitOptionNone)
+            nvmtl_strict_blit_error(_cb, @"strict native buffer-to-texture blit options are unsupported");
+        else
+            [self copyFromBuffer:src sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:size
+                toTexture:dst destinationSlice:ds destinationLevel:dl destinationOrigin:dof];
+        return;
+    }
     if (opt != MTLBlitOptionNone) {
         nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
         if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
@@ -9228,6 +9384,11 @@ static void nvmtl_native_bus_note_gate(NVMTLCommandBuffer *cb, nvmtl_native_bus_
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
       destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
 destinationBytesPerImage:(NSUInteger)img {
+    if (_cb && _cb->_strictSubmitBuffer) {
+        if (!nvmtl_strict_blit_buffer_texture(_cb->_strictSubmitBuffer, dst, dof, row, img, src, ss, sl, so, size, NO))
+            nvmtl_strict_blit_error(_cb, @"strict native texture-to-buffer blit rejected");
+        return;
+    }
     NVMTLTexture *t = (NVMTLTexture *)src; NVMTLBuffer *b = (NVMTLBuffer *)dst;
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0) && _cb) {
         nvmtl_native_bus_objc_decision dec;
@@ -9314,6 +9475,14 @@ destinationBytesPerImage:(NSUInteger)img {
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst
       destinationOffset:(NSUInteger)dof destinationBytesPerRow:(NSUInteger)row
 destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
+    if (_cb && _cb->_strictSubmitBuffer) {
+        if (opt != MTLBlitOptionNone)
+            nvmtl_strict_blit_error(_cb, @"strict native texture-to-buffer blit options are unsupported");
+        else
+            [self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:size toBuffer:dst
+                destinationOffset:dof destinationBytesPerRow:row destinationBytesPerImage:img];
+        return;
+    }
     if (opt != MTLBlitOptionNone) {
         nvmtl_blit_cb_mark_ineligible(_cb, NVMTL_BLIT_FB_UNSUPPORTED_FMT);
         if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0))
@@ -9693,8 +9862,22 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
             return nil;
         }
         NVMTLTexture *t = (NVMTLTexture *)tx;
-        if (!t->_strictMem || !t->_strictMemLen || !t->_strictPitch) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment has no strict host backing");
+        uint64_t targetBase = (uint64_t)(uintptr_t)t->_strictMem;
+        uint64_t targetLength = t->_strictMemLen;
+        if (_strictSubmitBuffer) {
+            nvmtl_native_resource_info info;
+            if (!t->_strictResource || nvmtl_native_resource_get(t->_strictResource, &info) != 0) {
+                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment has no native BO");
+                return nil;
+            }
+            targetBase = info.gpu_va;
+            targetLength = info.size;
+        }
+        if (!targetBase || !targetLength || !t->_strictPitch ||
+            (t.storageMode == MTLStorageModePrivate && !(t->_usage & MTLTextureUsageRenderTarget))) {
+            nvmtl_strict_render_enc_fail(self, _strictSubmitBuffer
+                ? @"strict AIR render pass refused: color attachment lacks renderable backing"
+                : @"strict AIR render pass refused: color attachment has no strict host backing");
             return nil;
         }
         if (t->_i.samples != 1u || t->_i.mtl_type != (uint32_t)MTLTextureType2D ||
@@ -9703,9 +9886,9 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
             return nil;
         }
         const uint32_t w = t->_i.w, h = t->_i.h;
-        const uint32_t want_pitch = ((w * 4u) + 255u) & ~255u;
+        const uint64_t want_pitch = (((uint64_t)w * 4u) + 255u) & ~255ull;
         if (w == 0u || h == 0u || t->_strictPitch != want_pitch ||
-            t->_strictMemLen < (size_t)t->_strictPitch * (size_t)h) {
+            targetLength < (uint64_t)t->_strictPitch * h) {
             nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment geometry/pitch is invalid");
             return nil;
         }
@@ -9732,9 +9915,7 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
         int rc = nvmtl_air_render_capture_create(&cap, e, sizeof e);
         if (rc == NVMTL_AIR_RENDER_OK) {
             const uint64_t rid = (uint64_t)(uintptr_t)t;
-            const uint64_t base = (uint64_t)(uintptr_t)t->_strictMem;
-            const uint64_t len = (uint64_t)t->_strictMemLen;
-            rc = nvmtl_air_render_capture_resource_add(cap, rid, base, len);
+            rc = nvmtl_air_render_capture_resource_add(cap, rid, targetBase, targetLength);
             if (rc == NVMTL_AIR_RENDER_OK)
                 rc = nvmtl_air_render_capture_begin_pass(cap, rid, w, h, t->_strictPitch,
                                                          (uint32_t)t->_fmt, load, store, clear,
