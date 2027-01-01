@@ -343,7 +343,7 @@ def audit_sources(failures: list[str]) -> None:
                 "nvmtl_air_render_capture_destroy(_strictRenderCapture)",
                 "nvmtl_air_render_pipeline_destroy(_strictPipeline)",
                 "strict AIR render: indexed draws are not supported",
-                "strict AIR render: setVertexBytes is not supported",
+                "[self nvmtlBindStrictInlineBytes:b length:l atIndex:i fragment:NO]",
                 "strict AIR render: invalid T0 texture binding",
                 "strict AIR render: invalid S0 sampler binding",
                 "strict AIR render encoder: operation after endEncoding is refused",

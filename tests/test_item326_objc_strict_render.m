@@ -854,25 +854,25 @@ int main(int argc, char **argv)
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setScissorRect:(MTLScissorRect){ 60, 0, 8, 32 }];
                      });
-            neg_case(dev, qObj, psoObj, "unsupported primitive type", "draw strip",
+            neg_case(dev, qObj, psoObj, "unsupported primitive type", "draw line",
                      ^(id<MTLRenderCommandEncoder> e) {
-                         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:3];
+                         [e drawPrimitives:MTLPrimitiveTypeLine vertexStart:0 vertexCount:3];
                      });
-            neg_case(dev, qObj, psoObj, "draw vertex range invalid", "draw count 4",
+            neg_case(dev, qObj, psoObj, "draw vertex range invalid", "draw count 2",
                      ^(id<MTLRenderCommandEncoder> e) {
-                         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:4];
+                         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:2];
                      });
             neg_case(dev, qObj, psoObj, "draw instance parameters invalid", "draw instances",
                      ^(id<MTLRenderCommandEncoder> e) {
-                         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:2];
+                         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:0];
                      });
-            neg_case(dev, qObj, psoObj, "setVertexBytes is not supported", "vertex bytes",
+            neg_case(dev, qObj, psoObj, "setVertexBytes refused: invalid bytes, length or index", "vertex bytes",
                      ^(id<MTLRenderCommandEncoder> e) {
-                         [e setVertexBytes:patp length:16 atIndex:0];
+                         [e setVertexBytes:patp length:0 atIndex:0];
                      });
-            neg_case(dev, qObj, psoObj, "setFragmentBytes is not supported", "fragment bytes",
+            neg_case(dev, qObj, psoObj, "setFragmentBytes refused: invalid bytes, length or index", "fragment bytes",
                      ^(id<MTLRenderCommandEncoder> e) {
-                         [e setFragmentBytes:patp length:16 atIndex:2];
+                         [e setFragmentBytes:patp length:16 atIndex:31];
                      });
             neg_case(dev, qObj, psoObj, "invalid T0 texture binding", "fragment texture",
                      ^(id<MTLRenderCommandEncoder> e) {

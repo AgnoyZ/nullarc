@@ -566,13 +566,15 @@ static void test_capture_negatives(void)
     uint32_t zero_sc[4] = { 0u, 0u, 0u, 32u };
     CHECK_EQ(nvmtl_air_render_capture_set_scissor(c, zero_sc, e, sizeof e),
              NVMTL_AIR_RENDER_ERR_SCISSOR);
-    CHECK_EQ(nvmtl_air_render_capture_draw(c, 4u, 0u, 3u, 1u, 0u, e, sizeof e),
+    CHECK_EQ(nvmtl_air_render_capture_draw(c, 1u, 0u, 3u, 1u, 0u, e, sizeof e),
              NVMTL_AIR_RENDER_ERR_DRAW_TYPE);
-    CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, 1u, 3u, 1u, 0u,
+    CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, 0u, 0u, 1u, 0u,
                                           e, sizeof e), NVMTL_AIR_RENDER_ERR_DRAW_RANGE);
-    CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, 0u, 6u, 1u, 0u,
+    CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE_STRIP, 0u, 2u, 1u, 0u,
                                           e, sizeof e), NVMTL_AIR_RENDER_ERR_DRAW_RANGE);
-    CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, 0u, 3u, 2u, 0u,
+    CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, UINT32_MAX - 2u, 3u,
+                                          1u, 0u, e, sizeof e), NVMTL_AIR_RENDER_ERR_DRAW_RANGE);
+    CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, 0u, 3u, 0u, 0u,
                                           e, sizeof e), NVMTL_AIR_RENDER_ERR_DRAW_INSTANCE);
     CHECK_EQ(nvmtl_air_render_capture_draw(c, NVMTL_AIR_RENDER_PRIM_TRIANGLE, 0u, 3u, 1u, 1u,
                                           e, sizeof e), NVMTL_AIR_RENDER_ERR_DRAW_INSTANCE);

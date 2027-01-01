@@ -443,10 +443,11 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     if (sampled != (sampled_texture != 0u) || (sampled && sampled_texture == target))
         return NVMTL_NATIVE_ERR_INVALID;
     const uint32_t attribute_count = info.vs.num_inputs;
-    if (attribute_count ? (attribute_count != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT ||
-                          draw->vertex_buffer_count != 1u || draw->fragment_buffer_count != 0u)
-                        : (draw->vertex_buffer_count != NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS ||
-                           draw->fragment_buffer_count != (sampled ? 0u : 1u))) return NVMTL_NATIVE_ERR_INVALID;
+    if ((attribute_count && attribute_count != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) ||
+        draw->vertex_buffer_count != info.vs.n_buffers ||
+        draw->vertex_buffer_count > NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS ||
+        draw->fragment_buffer_count != info.ps.n_buffers || draw->fragment_buffer_count > 1u)
+        return NVMTL_NATIVE_ERR_INVALID;
     nvmtl_native_device *device = buffer->queue->device;
     nvmtl_native_bo_info bo;
     if (nvmtl_native_device_bo_get(device, target, &bo) || draw->target_base < bo.gpu_va ||
@@ -479,7 +480,9 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
         const nvmtl_air_render_vertex_buffer_t range = { .offset = draw->fragment_offset[0],
             .length = draw->fragment_length[0], .required = draw->fragment_required[0] };
         uint64_t va;
-        if (!bridge_vertex_range(device, fragment, &range, 16u, &va)) return NVMTL_NATIVE_ERR_INVALID;
+        const uint64_t align = info.fragment_buffer_type_align;
+        if (!align || !bridge_vertex_range(device, fragment, &range, align, &va))
+            return NVMTL_NATIVE_ERR_INVALID;
         placement.fragment_va = va + range.offset;
         handles[count++] = fragment;
     }

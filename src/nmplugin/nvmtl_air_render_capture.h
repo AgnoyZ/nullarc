@@ -98,6 +98,7 @@ static inline uint32_t nvmtl_air_render_direct_vs_buffer_align(uint32_t slot)
 #define NVMTL_AIR_RENDER_STORE_DONT_CARE   0u
 #define NVMTL_AIR_RENDER_STORE_STORE       1u
 #define NVMTL_AIR_RENDER_PRIM_TRIANGLE     3u
+#define NVMTL_AIR_RENDER_PRIM_TRIANGLE_STRIP 4u
 
 typedef enum {
     NVMTL_AIR_RENDER_OK = 0,

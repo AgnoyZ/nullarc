@@ -1195,11 +1195,34 @@ int nvmtl_air_render_capture_bind_sampler(nvmtl_air_render_capture_t *c,
     return NVMTL_AIR_RENDER_OK;
 }
 
+static int rp_validate_draw_args(uint32_t primitive_type, uint32_t vertex_start,
+                                 uint32_t vertex_count, uint32_t instance_count,
+                                 uint32_t base_instance, char *err, size_t err_len)
+{
+    if (primitive_type != NVMTL_AIR_RENDER_PRIM_TRIANGLE &&
+        primitive_type != NVMTL_AIR_RENDER_PRIM_TRIANGLE_STRIP) {
+        rp_err(err, err_len, "only non-indexed triangle and triangle strip draws are supported");
+        return NVMTL_AIR_RENDER_ERR_DRAW_TYPE;
+    }
+    if (vertex_count < 3u || vertex_start > UINT32_MAX - vertex_count) {
+        rp_err(err, err_len, "draw requires at least three vertices and a bounded vertex range");
+        return NVMTL_AIR_RENDER_ERR_DRAW_RANGE;
+    }
+    if (!instance_count || base_instance != 0u) {
+        rp_err(err, err_len, "draw requires a positive instance count and a zero base instance");
+        return NVMTL_AIR_RENDER_ERR_DRAW_INSTANCE;
+    }
+    return NVMTL_AIR_RENDER_OK;
+}
+
 int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
                                   const nvmtl_air_render_placement_t *placement,
                                   char *err, size_t err_len)
 {
     if (!rec || !placement) return NVMTL_AIR_RENDER_ERR_ARG;
+    const int args = rp_validate_draw_args(rec->primitive_type, rec->vertex_start,
+        rec->vertex_count, rec->instance_count, rec->base_instance, err, err_len);
+    if (args != NVMTL_AIR_RENDER_OK) return args;
     nvmtl_g1_pixel_format gfmt = NVMTL_G1_FMT_INVALID;
     if (!rp_format_g1(rec->target_format, &gfmt)) {
         rp_err(err, err_len, "render target format mapping failed");
@@ -1260,11 +1283,13 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
     draw.pipeline.wave_size = 32u;
     draw.pipeline.blend = NVMTL_G1_BLEND_OPAQUE;
     draw.pipeline.color_write_mask = 0xFu;
-    draw.prim_type = NVMTL_G1_PRIM_TRIANGLE;
+    draw.prim_type = rec->primitive_type == NVMTL_AIR_RENDER_PRIM_TRIANGLE_STRIP
+        ? NVMTL_G1_PRIM_TRIANGLE_STRIP : NVMTL_G1_PRIM_TRIANGLE;
     draw.indexed = 0;
     draw.indirect = 0;
-    draw.vertex_or_index_count = 3u;
-    draw.instance_count = 1u;
+    draw.vertex_start = rec->vertex_start;
+    draw.vertex_or_index_count = rec->vertex_count;
+    draw.instance_count = rec->instance_count;
     draw.n_vertex_buffers = 0u;
     if (rec->pipeline.ps.sample_mode) {
         nvmtl_g1_pixel_format format;
@@ -1439,18 +1464,10 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
         rp_err(err, err_len, "render capture draw table is full");
         return NVMTL_AIR_RENDER_ERR_CAPTURE_FULL;
     }
-    if (primitive_type != NVMTL_AIR_RENDER_PRIM_TRIANGLE) {
-        rp_err(err, err_len, "only non-indexed MTLPrimitiveTypeTriangle draws are supported");
-        return NVMTL_AIR_RENDER_ERR_DRAW_TYPE;
-    }
-    if (vertex_start != 0u || vertex_count != 3u) {
-        rp_err(err, err_len, "only the minimal three-vertex triangle (start 0, count 3) is supported");
-        return NVMTL_AIR_RENDER_ERR_DRAW_RANGE;
-    }
-    if (instance_count != 1u || base_instance != 0u) {
-        rp_err(err, err_len, "only a single non-instanced draw (instance 1, base 0) is supported");
-        return NVMTL_AIR_RENDER_ERR_DRAW_INSTANCE;
-    }
+    const int args = rp_validate_draw_args(primitive_type, vertex_start, vertex_count,
+        instance_count, base_instance, err, err_len);
+    if (args != NVMTL_AIR_RENDER_OK) return args;
+    const uint32_t vertex_end = vertex_start + vertex_count;
     rp_resource_t *tr = rp_resource_find(c->resources, c->target_rid);
     if (!rp_resource_live(tr) || tr->refs == 0u || tr->base != c->target_base ||
         tr->length != c->target_length) {
@@ -1492,7 +1509,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     for (uint32_t i = 0; i < rec.vertex_buffer_count; i++) {
         const uint32_t bidx = p->info.vs.buffer_binding[i];
         const uint32_t align = p->info.vs.buffer_type_align[i];
-        const uint32_t elements = (i == 2u || p->info.vs.num_inputs != 0u) ? 1u : vertex_count;
+        const uint32_t elements = (i == 2u || p->info.vs.num_inputs != 0u) ? 1u : vertex_end;
         const uint64_t required = (uint64_t)p->info.vs.buffer_type_size[i] * elements;
         if (bidx >= NVMTL_AIR_RENDER_MAX_BINDINGS || !c->vbinds[bidx].bound) {
             rp_err(err, err_len, "required vertex buffer (Metal binding %u) is unbound", bidx);
@@ -1543,7 +1560,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
             return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
         }
         const uint32_t stride = c->attribute_strides[i];
-        const uint64_t required = (uint64_t)(vertex_count - 1u) * stride + rp_attribute_size(i);
+        const uint64_t required = (uint64_t)(vertex_end - 1u) * stride + rp_attribute_size(i);
         if (!rp_attribute_stride_valid(i, stride) || ((binding->base | binding->offset) & 3u) != 0u) {
             rp_err(err, err_len, "vertex attribute %u has invalid stride or alignment", i);
             return NVMTL_AIR_RENDER_ERR_BIND_ALIGN;
@@ -1735,6 +1752,10 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
     }
     for (uint32_t d = 0; d < c->draw_count; d++) {
         const nvmtl_air_render_draw_record_t *r = &c->records[d];
+        const int args = rp_validate_draw_args(r->primitive_type, r->vertex_start,
+            r->vertex_count, r->instance_count, r->base_instance, err, err_len);
+        if (args != NVMTL_AIR_RENDER_OK) return args;
+        const uint32_t vertex_end = r->vertex_start + r->vertex_count;
         const rp_pipeline_t *p = c->record_pipelines[d];
         if (!p || p->magic != RENDER_PIPELINE_MAGIC || p->refs == 0u) {
             rp_err(err, err_len, "draw %u pipeline lifetime is not live", d);
@@ -1768,7 +1789,7 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
                 return NVMTL_AIR_RENDER_ERR_RESOURCE_LIFETIME;
             }
             const uint32_t align = p->info.vs.buffer_type_align[i];
-            const uint32_t elements = (i == 2u || p->info.vs.num_inputs != 0u) ? 1u : r->vertex_count;
+            const uint32_t elements = (i == 2u || p->info.vs.num_inputs != 0u) ? 1u : vertex_end;
             if (buf->binding != p->info.vs.buffer_binding[i] ||
                 ((buf->base | buf->offset) & (align - 1u)) != 0u ||
                 buf->required != (uint64_t)p->info.vs.buffer_type_size[i] * elements ||
@@ -1791,7 +1812,7 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
                     rp_err(err, err_len, "draw %u vertex attribute %u resource lifetime expired", d, i);
                     return NVMTL_AIR_RENDER_ERR_RESOURCE_LIFETIME;
                 }
-                const uint64_t required = (uint64_t)(r->vertex_count - 1u) * desc->stride + rp_attribute_size(i);
+                const uint64_t required = (uint64_t)(vertex_end - 1u) * desc->stride + rp_attribute_size(i);
                 if (buf->binding != i || desc->buffer_va != buf->base || desc->offset != buf->offset ||
                     !rp_attribute_stride_valid(i, desc->stride) || buf->required != required ||
                     !rp_attribute_span_valid(buf->base, buf->offset, buf->length, required)) {
