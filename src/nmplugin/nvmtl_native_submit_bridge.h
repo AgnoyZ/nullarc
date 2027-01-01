@@ -122,7 +122,7 @@ nvmtl_native_status nvmtl_submit_render_draw(nvmtl_submit_command_buffer *,
 nvmtl_native_status nvmtl_submit_render_captured_draw(
     nvmtl_submit_command_buffer *, const nvmtl_air_render_pipeline_t *,
     nvmtl_air_render_draw_record_t *, uint64_t target,
-    const uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], uint64_t fragment,
+    const uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], uint64_t fragment, uint64_t sampled_texture,
     const uint64_t attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT]);
 nvmtl_native_status nvmtl_submit_compute_dispatch(nvmtl_submit_command_buffer *,
                                                   const nvmtl_submit_pipeline *,

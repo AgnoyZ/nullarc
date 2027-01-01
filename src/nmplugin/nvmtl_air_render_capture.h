@@ -31,6 +31,7 @@
 
 #include "nvmtl_air_nvsc.h"
 #include "nvmtl_air_nir_abi.h"
+#include "nvmtl_native_render_g1_plan.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,6 +79,8 @@ static inline uint32_t nvmtl_air_render_direct_vs_buffer_align(uint32_t slot)
 #define NVMTL_AIR_RENDER_CAPTURE_VERTEX_INPUT_TABLE_VA 0x10050000ull
 
 /* Stage identifiers match the NVSC stage encoding. */
+#define NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES 64u
+
 #define NVMTL_AIR_RENDER_STAGE_VERTEX    NVMTL_AIR_NVSC_STAGE_VERTEX
 #define NVMTL_AIR_RENDER_STAGE_FRAGMENT  NVMTL_AIR_NVSC_STAGE_FRAGMENT
 
@@ -180,6 +183,7 @@ typedef struct {
     uint32_t db_shader_control;
     uint32_t spi_ps_input_cntl_count;
     uint32_t desc_table_sgpr_offset;
+    uint32_t sample_mode;
     uint32_t attr_ring_sgpr_offset;
     uint32_t buffer_binding[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint32_t buffer_access[NVMTL_AIR_NVSC_MAX_BUFFERS];
@@ -223,6 +227,7 @@ typedef struct nvmtl_air_render_capture nvmtl_air_render_capture_t;
 typedef struct {
     uint64_t target_va, vs_isa_va, ps_isa_va;
     uint64_t vertex_va[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], fragment_va, table_va;
+    uint64_t sampled_texture_va, sample_table_va;
     uint64_t attr_ring_va, scratch_va;
     uint32_t attr_ring_bytes, scratch_bytes;
     uint64_t clear_vs_isa_va, clear_ps_isa_va, clear_vs_ubo_va, clear_ps_ubo_va;
@@ -267,6 +272,11 @@ typedef struct {
     uint64_t fragment_offset[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_length[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_required[NVMTL_AIR_NVSC_MAX_BUFFERS];
+    uint64_t sampled_texture_id, sampled_texture_length;
+    uint32_t sampled_texture_width, sampled_texture_height;
+    uint32_t sampled_texture_pitch, sampled_texture_format;
+    nvmtl_g1_sampler_desc sampler;
+    uint32_t sample_table[NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES / sizeof(uint32_t)];
     nvmtl_air_render_pipeline_info_t pipeline;
     uint32_t pm4_dwords;
     uint32_t pm4_first;
@@ -328,6 +338,12 @@ int nvmtl_air_render_capture_bind_vertex_attribute(nvmtl_air_render_capture_t *c
                                                    uint32_t location, uint64_t resource_id,
                                                    uint32_t offset, uint32_t stride,
                                                    char *err, size_t err_len);
+/* Bind only T0/S0. A zero resource ID or NULL sampler unbinds the slot. */
+int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
+                                        uint32_t index, uint64_t id, uint32_t width,
+                                        uint32_t height, uint32_t pitch, uint32_t format);
+int nvmtl_air_render_capture_bind_sampler(nvmtl_air_render_capture_t *c,
+                                        uint32_t index, const nvmtl_g1_sampler_desc *sampler);
 int nvmtl_air_render_capture_set_viewport(nvmtl_air_render_capture_t *c,
                                           const float vp[6], char *err, size_t err_len);
 int nvmtl_air_render_capture_set_scissor(nvmtl_air_render_capture_t *c,

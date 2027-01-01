@@ -3724,6 +3724,7 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
     @public nvmtl_g2_runtime_capture *_g2Cap;     /* Item 171: opt-in G2 3D native render capture (NULL unless NVMTL_RENDER_G2=1) */
     uint32_t _stencilRefF, _stencilRefB;          /* G2 3D stencil reference tracking */
     int _depthClipClamp;                          /* G2 3D depth clip mode: 0=clip, 1=clamp */
+    NVMTLTexture *_strictFragmentTexture;
 }
 - (void)nvmtlDumpBoundFragmentBuffers;
 @end
@@ -5309,7 +5310,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
         if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (s) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: fragment sampler bindings are not supported by the guarded subset");
+        NVMTLSamplerState *sampler = (NVMTLSamplerState *)s;
+        if (i != 0u || (s && (![(id)s isKindOfClass:[NVMTLSamplerState class]] || !sampler->_strictSampler)) ||
+            nvmtl_air_render_capture_bind_sampler(_cb->_strictRenderCapture, 0u,
+                s ? &sampler->_strictSamplerDesc : NULL) != NVMTL_AIR_RENDER_OK)
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid S0 sampler binding");
         return;
     }
     NVMTLSamplerState *ns = (NVMTLSamplerState *)s;
@@ -5415,7 +5420,40 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
         if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (t) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: fragment texture bindings are not supported by the guarded subset");
+        NVMTLTexture *tex = (NVMTLTexture *)t;
+        if (i != 0u || (t && (![(id)t isKindOfClass:[NVMTLTexture class]] ||
+            tex->_parent || tex->_fbo || tex->_i.mtl_type != MTLTextureType2D ||
+            tex->_i.samples != 1u || tex->_i.mips != 1u || tex->_i.layers != 1u ||
+            (tex->_usage && !(tex->_usage & MTLTextureUsageShaderRead)) ||
+            (tex->_usage & MTLTextureUsageShaderWrite)))) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid T0 texture binding");
+            return;
+        }
+        int rc = NVMTL_AIR_RENDER_OK;
+        const uint64_t rid = (uint64_t)(uintptr_t)tex;
+        uint64_t length = 0u, base = 0u;
+        if (tex) {
+            nvmtl_native_resource_info ri;
+            if (tex->_strictResource && nvmtl_native_resource_get(tex->_strictResource, &ri) == 0) {
+                base = ri.gpu_va;
+                length = ri.size;
+            } else if (!_cb->_strictSubmitBuffer) {
+                base = (uint64_t)(uintptr_t)tex->_strictMem;
+                length = tex->_strictMemLen;
+            }
+            rc = nvmtl_air_render_capture_resource_add(_cb->_strictRenderCapture, rid, base, length);
+        }
+        if (rc == NVMTL_AIR_RENDER_OK)
+            rc = nvmtl_air_render_capture_bind_texture(_cb->_strictRenderCapture, 0u, rid,
+                tex ? tex->_i.w : 0u, tex ? tex->_i.h : 0u, tex ? tex->_strictPitch : 0u,
+                tex ? (uint32_t)tex->_fmt : 0u);
+        if (rc != NVMTL_AIR_RENDER_OK) {
+            nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict AIR render: T0 binding refused (%s)",
+                nvmtl_air_render_status_str(rc)]);
+            return;
+        }
+        _strictFragmentTexture = tex;
+        if (tex) nvmtl_retain_resource(_cb, tex);
         return;
     }
     NVMTLTexture *nt = (NVMTLTexture *)t;
@@ -5645,9 +5683,20 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
                 vertices[i] = nvmtl_strict_render_buffer_handle(_vbufAt[draw.vertex_buffers[i].binding]);
             const uint64_t fragment = draw.fragment_buffer_count
                 ? nvmtl_strict_render_buffer_handle(_fbufAt[draw.fragment_binding[0]]) : 0u;
+            uint64_t sampledHandle = 0u;
+            if (draw.pipeline.ps.sample_mode) {
+                NVMTLTexture *tex = _strictFragmentTexture;
+                nvmtl_native_resource_info ri;
+                if (!tex || draw.sampled_texture_id != (uint64_t)(uintptr_t)tex || !tex->_strictResource ||
+                    nvmtl_native_resource_get(tex->_strictResource, &ri) != 0 || !ri.handle) {
+                    nvmtl_strict_render_enc_fail(_cb, @"strict native render draw requires a native T0 texture");
+                    return;
+                }
+                sampledHandle = ri.handle;
+            }
             if (drawIndex) draw.load_action = NVMTL_AIR_RENDER_LOAD_LOAD;
             nvmtl_native_status submit = nvmtl_submit_render_captured_draw(_cb->_strictSubmitBuffer,
-                _ps->_strictPipeline, &draw, targetInfo.handle, vertices, fragment, attributes);
+                _ps->_strictPipeline, &draw, targetInfo.handle, vertices, fragment, sampledHandle, attributes);
             if (submit != 0)
                 nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict native captured draw rejected (%d)", submit]);
         } else if (rc == NVMTL_AIR_RENDER_OK && _cb->_strictSubmitBuffer && _ps && _ps->_strictSubmitPipeline && _target && _target->_strictResource) {
@@ -6419,15 +6468,30 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
     for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setVertexTexture:t[k] atIndex:r.location + k];
 }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+    if (_cb && _cb->_strictRenderCapture) {
+        if (r.length == 1u && r.location == 0u && t) [self setFragmentTexture:t[0] atIndex:0u];
+        else if (r.length) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid T0 texture range");
+        return;
+    }
     for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setFragmentTexture:t[k] atIndex:r.location + k];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) [self setVertexSamplerState:ss[k] atIndex:r.location + k];
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss withRange:(NSRange)r {
+    if (_cb && _cb->_strictRenderCapture) {
+        if (r.length == 1u && r.location == 0u && ss) [self setFragmentSamplerState:ss[0] atIndex:0u];
+        else if (r.length) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid S0 sampler range");
+        return;
+    }
     for (NSUInteger k = 0; k < r.length; k++) [self setFragmentSamplerState:ss[k] atIndex:r.location + k];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)ss lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i {
+    if (_cb && _cb->_strictRenderCapture) {
+        if (lo == 0.0f && hi >= 0.0f) [self setFragmentSamplerState:ss atIndex:i];
+        else nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: unsupported S0 LOD clamps");
+        return;
+    }
     [self setFragmentSamplerState:ss atIndex:i];
     NVMTLSamplerState *ns = (NVMTLSamplerState *)ss;
     nvtrace("FRAGMENT SAMPLER[%lu] clamp %.2f..%.2f", (unsigned long)i, lo, hi);
@@ -6467,6 +6531,12 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
     }
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
+    if (_cb && _cb->_strictRenderCapture) {
+        if (r.length == 1u && r.location == 0u && ss && lo && hi)
+            [self setFragmentSamplerState:ss[0] lodMinClamp:lo[0] lodMaxClamp:hi[0] atIndex:0u];
+        else if (r.length) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid S0 sampler range");
+        return;
+    }
     for(NSUInteger k=0;k<r.length;k++) [self setFragmentSamplerState:ss[k] lodMinClamp:lo[k] lodMaxClamp:hi[k] atIndex:r.location+k];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])ss lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
@@ -7055,7 +7125,12 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     @synchronized (self) { if (!_resid) _resid = nvmtl_resid_for_sampler(self); }
     MTLResourceID rid; rid._impl = _resid; return rid;
 }
-- (void)dealloc { for (unsigned k = 0; k < _nclamp; k++) nvmtl_vk_sampler_destroy(&_clamp[k]); nvmtl_vk_sampler_destroy(&_s); }
+- (void)dealloc {
+    if (!_strictSampler) {
+        for (unsigned k = 0; k < _nclamp; k++) nvmtl_vk_sampler_destroy(&_clamp[k]);
+        nvmtl_vk_sampler_destroy(&_s);
+    }
+}
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
 @end
@@ -9874,7 +9949,7 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
             targetLength = info.size;
         }
         if (!targetBase || !targetLength || !t->_strictPitch ||
-            (t.storageMode == MTLStorageModePrivate && !(t->_usage & MTLTextureUsageRenderTarget))) {
+            ((t.storageMode == MTLStorageModePrivate || !t->_surf) && !(t->_usage & MTLTextureUsageRenderTarget))) {
             nvmtl_strict_render_enc_fail(self, _strictSubmitBuffer
                 ? @"strict AIR render pass refused: color attachment lacks renderable backing"
                 : @"strict AIR render pass refused: color attachment has no strict host backing");

@@ -133,15 +133,15 @@ static void bw_rec_chars(bw_t *w, unsigned width, uint32_t code, const char *s)
 }
 
 /* ---- fixture specification (original fixed bitcode shapes) ---- */
-#define MAX_TYPES 12
+#define MAX_TYPES 15
 #define MAX_CONST 16
 #define MAX_MD 96
 #define MAX_MD_OPS 18
-#define MAX_PARAMS 4
+#define MAX_PARAMS 9
 #define MAX_INST 64
-#define MAX_INST_OPS 8
+#define MAX_INST_OPS 13
 
-enum { TK_VOID, TK_INT, TK_PTR, TK_FLOAT, TK_VEC, TK_STRUCT, TK_FUNC, TK_ARRAY };
+enum { TK_VOID, TK_INT, TK_PTR, TK_FLOAT, TK_VEC, TK_STRUCT, TK_FUNC, TK_ARRAY, TK_TYPED_PTR };
 enum { CK_INT, CK_NULL, CK_FLOAT, CK_VEC, CK_DATA, CK_UNDEF };
 enum { MDK_STR = 1, MDK_VAL = 2, MDK_NODE = 3, MDK_NAME = 4, MDK_NAMED = 10 };
 
@@ -323,7 +323,7 @@ static void emit_type_block(bw_t *w, const spec_t *s)
     bw_rec(w, 2u, 1u, one, 1u);
     for (int i = 0; i < s->ntypes; i++) {
         const ty_t *t = &s->types[i];
-        uint64_t ops[8];
+        uint64_t ops[2u + MAX_PARAMS];
         memset(ops, 0, sizeof ops);
         uint32_t n = 0, code = 0;
         switch (t->kind) {
@@ -331,6 +331,7 @@ static void emit_type_block(bw_t *w, const spec_t *s)
         case TK_FLOAT: code = 3u; break;
         case TK_INT: code = 7u; ops[n++] = t->bits; break;
         case TK_PTR: code = 25u; ops[n++] = t->as; break;
+        case TK_TYPED_PTR: code = 8u; ops[n++] = t->elem; ops[n++] = t->as; break;
         case TK_VEC: code = 12u; ops[n++] = t->count; ops[n++] = t->elem; break;
         case TK_ARRAY: code = 11u; ops[n++] = t->count; ops[n++] = t->elem; break;
         case TK_STRUCT:

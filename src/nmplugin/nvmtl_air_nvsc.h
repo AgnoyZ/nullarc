@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,22 @@ extern "C" {
 #define NVMTL_AIR_NVSC_MAX_SLOTS   8u
 #define NVMTL_AIR_NVSC_MAX_PARAMS  8u
 #define NVMTL_AIR_NVSC_MAX_ENTRY   63u
+
+#define NVMTL_AIR_NVSC_SAMPLE_BOUND "; nullarc.strict.sample2d bound"
+#define NVMTL_AIR_NVSC_SAMPLE_PIXEL "; nullarc.strict.sample2d pixel"
+#define NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE 1u
+#define NVMTL_AIR_NVSC_SAMPLE_PIXEL_MODE 2u
+
+static inline uint32_t nvmtl_air_nvsc_sample_mode(const char *text, size_t len)
+{
+    const size_t n = sizeof(NVMTL_AIR_NVSC_SAMPLE_BOUND) - 1u;
+    if (!text || len <= n || text[n] != '\n') return 0u;
+    if (memcmp(text, NVMTL_AIR_NVSC_SAMPLE_BOUND, n) == 0)
+        return NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE;
+    if (memcmp(text, NVMTL_AIR_NVSC_SAMPLE_PIXEL, n) == 0)
+        return NVMTL_AIR_NVSC_SAMPLE_PIXEL_MODE;
+    return 0u;
+}
 
 /* Match the guarded semantic decoder access encoding (0 none, 1 read,
  * 2 write, 3 read_write) without depending on the decoder header. */

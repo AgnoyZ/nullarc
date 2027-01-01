@@ -184,13 +184,16 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
                  lerr[0] ? lerr : "graphics binding layout contract failed");
         return 0;
     }
+    const uint32_t sampled = nvmtl_air_nvsc_sample_mode(text, strlen(text)) != 0u;
     if (g->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || g->arg_buffer_bytes != 0u ||
-        g->wave_size != 32u || g->has_discard != 0u || g->has_textures != 0u ||
-        g->n_textures != 0u || g->n_samplers != 0u || g->n_scalars != 0u ||
+        g->wave_size != 32u || g->has_discard != 0u || g->has_textures != sampled ||
+        g->n_textures != sampled || g->n_samplers != sampled || g->n_scalars != 0u ||
         g->lds_bytes != 0u ||
-        g->desc_table_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE) {
+        g->desc_table_sgpr_offset != (sampled ? 0u : NULLARC_AIR_NIR_GFX_SGPR_NONE) ||
+        (sampled && (stage != NULLARC_AIR_NIR_STAGE_FRAGMENT || g->n_buffers != 0u ||
+                     g->num_inputs != 1u || g->num_outputs != 1u || g->user_sgprs != 2u))) {
         snprintf(err, err_len,
-                 "strict graphics requires the guarded direct ABI without textures or LDS");
+                 "strict graphics result disagrees with the guarded direct ABI");
         return 0;
     }
     nvmtl_air_nir_gfx_binding_map bm;
@@ -208,6 +211,15 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
     if (!bm.has_buffer_bindings || bm.n_buffers != g->n_buffers ||
         g->n_arg_slots != g->n_buffers + (uint32_t)attribute_vs) {
         snprintf(err, err_len, "strict graphics binding map disagrees with the compiled layout");
+        return 0;
+    }
+    if (sampled && (!bm.has_tex_slots || bm.n_tex_slots != 2u ||
+        bm.tex_slots[0].kind != NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D ||
+        bm.tex_slots[0].metal_index != 0u || bm.tex_slots[0].table_byte_off != 0u ||
+        bm.tex_slots[0].access_write || bm.tex_slots[1].kind != NVMTL_AIR_NIR_TEX_KIND_SAMPLER ||
+        bm.tex_slots[1].metal_index != 0u || bm.tex_slots[1].table_byte_off != 32u ||
+        bm.tex_slots[1].access_write)) {
+        snprintf(err, err_len, "strict sample requires one T0/S0 descriptor pair");
         return 0;
     }
     for (uint32_t i = 0; i < g->n_buffers; i++) {
@@ -341,7 +353,7 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
                 snprintf(err, err_len, "strict graphics fragment buffer ABI is not the direct 2-word slot");
                 return 0;
             }
-        } else if (g->user_sgprs != 0u || g->n_arg_slots != 0u) {
+        } else if (g->user_sgprs != (sampled ? 2u : 0u) || g->n_arg_slots != 0u) {
             snprintf(err, err_len, "strict graphics fragment stage has USER_DATA without a buffer");
             return 0;
         }
@@ -449,7 +461,16 @@ int nvmtl_air_strict_compile_expected_fc(const uint8_t *air, size_t air_size,
                          ? NULLARC_AIR_NIR_STAGE_VERTEX
                          : NULLARC_AIR_NIR_STAGE_FRAGMENT;
         opts.wave_size = 32u;
-        opts.flags = 0u;
+        if (nvmtl_air_nvsc_sample_mode(result->text.gw.text, result->text.gw.text_len)) {
+            if (fc_spec_count != 0u || (fc_spec_str && fc_spec_str[0] != 0)) {
+                result->native_status = NVMTL_AIR_NIR_ERR_UNSUPPORTED;
+                result->status = result->native_status;
+                snprintf(result->native_error, sizeof result->native_error,
+                         "strict sample does not support function constants");
+                return result->status;
+            }
+            opts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
+        }
         nvmtl_air_nir_strict_selection_push();
         const int nrc = nvmtl_air_nir_compile_graphics_ex(
             result->text.gw.text, &opts, fc_specs, fc_spec_count, fc_spec_str, &result->graphics,
