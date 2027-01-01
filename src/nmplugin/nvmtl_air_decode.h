@@ -647,6 +647,7 @@ const char *nvmtl_air_decode_status_str(int status);
  * share the unchanged 16-entry MAX_INSTRS budget (N-1 branches). */
 #define NVMTL_AIR_SEM_MAX_BLOCKS         8u
 #define NVMTL_AIR_SEM_MAX_STATIC_BLOCKS  12u
+#define NVMTL_AIR_SEM_MAX_EXT_BLOCKS     28u
 #define NVMTL_AIR_SEM_NO_INDEX           UINT32_MAX
 
 #define NVMTL_AIR_SEM_TYPE_VOID      0u
