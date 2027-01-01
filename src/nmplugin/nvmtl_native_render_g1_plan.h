@@ -332,6 +332,7 @@ typedef struct {
     nvmtl_g1_prim_type     prim_type;
     int                    indexed;           /* 1 = drawIndexedPrimitives, 0 = drawPrimitives */
     int                    indirect;          /* 1 = indirect draw (refused in G1) */
+    uint32_t               vertex_start;      /* First vertex of a non-indexed draw */
     uint32_t               vertex_or_index_count;
     uint32_t               instance_count;    /* Must be 1 for G1a */
     uint64_t               index_buf_va;      /* VMID B VA if indexed */

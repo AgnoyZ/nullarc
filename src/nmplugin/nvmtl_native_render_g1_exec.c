@@ -1881,6 +1881,7 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_pass(nvmtl_gfx11_ib *ib,
     }
 
     /* 7. Multi-layer compositor draw loop with planned inter-draw hazard barriers. */
+    uint32_t vertex_start = 0u; /* GE_INDX_OFFSET is initialized in the preamble. */
     for (uint32_t i = 0u; i < input->pass->draw_count; i++) {
         const nvmtl_g1_draw_desc *d = &input->pass->draws[i];
         const nvmtl_g1_exec_draw_aux *aux = input->draw_aux ? &input->draw_aux[i] : NULL;
@@ -1937,6 +1938,11 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_pass(nvmtl_gfx11_ib *ib,
             goto fail;
         set0_written += draw_set0;
 
+        if (d->vertex_start != vertex_start) {
+            if ((st = g1_emit_ucfg_reg(ib, NVMTL_R_030928_GE_INDX_OFFSET, d->vertex_start)) != NVMTL_G1_EXEC_OK)
+                goto fail;
+            vertex_start = d->vertex_start;
+        }
         if ((st = g1_emit_draw_auto(ib, d->prim_type, d->vertex_or_index_count, d->instance_count)) != NVMTL_G1_EXEC_OK)
             goto fail;
         draws_emitted++;
