@@ -228,6 +228,8 @@ uint32_t nvmtl_g1_format_bpp(nvmtl_g1_pixel_format fmt)
     case NVMTL_G1_FMT_RGBA8_UNORM:
     case NVMTL_G1_FMT_RGBA8_SRGB:
     case NVMTL_G1_FMT_BGR10A2_UNORM:
+    case NVMTL_G1_FMT_RGB10A2_UNORM:
+    case NVMTL_G1_FMT_R32_FLOAT:
         return 4u;
     case NVMTL_G1_FMT_RGBA16_FLOAT:
         return 8u;
@@ -248,6 +250,7 @@ int nvmtl_g1_format_supported_rt(nvmtl_g1_pixel_format fmt, nvmtl_g1_tier *min_t
         if (min_tier_out) *min_tier_out = NVMTL_G1_TIER_G1A;
         return 1;
     case NVMTL_G1_FMT_BGR10A2_UNORM:
+    case NVMTL_G1_FMT_RGB10A2_UNORM:
     case NVMTL_G1_FMT_RGBA16_FLOAT:
         if (min_tier_out) *min_tier_out = NVMTL_G1_TIER_G1B;
         return 1;
@@ -270,7 +273,9 @@ int nvmtl_g1_format_supported_sampled(nvmtl_g1_pixel_format fmt, nvmtl_g1_tier *
         if (min_tier_out) *min_tier_out = NVMTL_G1_TIER_G1A;
         return 1;
     case NVMTL_G1_FMT_BGR10A2_UNORM:
+    case NVMTL_G1_FMT_RGB10A2_UNORM:
     case NVMTL_G1_FMT_RGBA16_FLOAT:
+    case NVMTL_G1_FMT_R32_FLOAT:
         if (min_tier_out) *min_tier_out = NVMTL_G1_TIER_G1B;
         return 1;
     default:
@@ -314,8 +319,11 @@ static uint64_t g1_validate_surface(const nvmtl_g1_gate_config *gate,
         }
     }
 
-    /* Geometry, non-array 2D, mip 0, 256B linear pitch & backing span checks */
-    if (s->tex_type != NVMTL_G1_TEX_2D) {
+    const int lut = !is_render_target && s->tex_type == NVMTL_G1_TEX_1D_ARRAY &&
+        s->format == NVMTL_G1_FMT_R32_FLOAT && s->height == 1u &&
+        s->array_length >= 3u && s->array_length <= 2048u;
+    /* Geometry, mip 0, 256B linear pitch and backing span. */
+    if (s->tex_type != NVMTL_G1_TEX_2D && !lut) {
         fb |= NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
     }
     if (s->width == 0u || s->height == 0u || s->width > NVMTL_G1_SURF_MAX_DIM || s->height > NVMTL_G1_SURF_MAX_DIM) {
@@ -323,7 +331,7 @@ static uint64_t g1_validate_surface(const nvmtl_g1_gate_config *gate,
     }
     if (s->mip_level != 0u || s->slice != 0u ||
         (s->mip_count != 0u && s->mip_count != 1u) ||
-        (s->array_length != 0u && s->array_length != 1u)) {
+        (!lut && s->array_length != 0u && s->array_length != 1u)) {
         fb |= NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
     }
     if (bpp > 0u) {
@@ -331,10 +339,12 @@ static uint64_t g1_validate_surface(const nvmtl_g1_gate_config *gate,
         if (s->row_pitch_bytes == 0u ||
             (s->row_pitch_bytes & (NVMTL_G1_SURF_PITCH_ALIGN - 1u)) != 0u ||
             (uint64_t)s->row_pitch_bytes < min_row ||
-            (s->row_pitch_bytes % bpp) != 0u) {
+            (s->row_pitch_bytes % bpp) != 0u ||
+            (lut && s->row_pitch_bytes != ((min_row + 255u) & ~255ull))) {
             fb |= NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
         } else if (s->height > 0u) {
-            const uint64_t required_bytes = (uint64_t)s->row_pitch_bytes * (uint64_t)s->height;
+            const uint64_t required_bytes = (uint64_t)s->row_pitch_bytes * s->height *
+                (lut ? s->array_length : 1u);
             if (s->alloc_bytes < required_bytes) {
                 fb |= NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
             }
@@ -527,6 +537,9 @@ void nvmtl_g1_classify_draw(const nvmtl_g1_gate_config *gate,
             fb |= NVMTL_G1_FB_UNSUPPORTED_SHADER;
         }
         for (uint32_t i = 0; i < draw->n_frag_textures; i++) {
+            if (draw->frag_textures[i].tex_type == NVMTL_G1_TEX_1D_ARRAY &&
+                (p->archetype != NVMTL_G1_SHADER_AIR_NIR_GFX || i != 1u))
+                fb |= NVMTL_G1_FB_UNSUPPORTED_LAYOUT;
             fb |= g1_validate_surface(gate, &draw->frag_textures[i], 0, &req_tier);
         }
         for (uint32_t i = 0; i < draw->n_frag_samplers; i++) {

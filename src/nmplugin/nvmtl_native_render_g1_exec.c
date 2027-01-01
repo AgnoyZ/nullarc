@@ -355,7 +355,9 @@ static int g1_map_tex_format(nvmtl_g1_pixel_format fmt, nvmtl_gfx11_tex_format *
     case NVMTL_G1_FMT_BGRA8_SRGB:   *out = NVMTL_GFX11_TEX_FMT_BGRA8_SRGB;   return 0;
     case NVMTL_G1_FMT_RGBA8_UNORM:  *out = NVMTL_GFX11_TEX_FMT_RGBA8_UNORM;  return 0;
     case NVMTL_G1_FMT_RGBA8_SRGB:   *out = NVMTL_GFX11_TEX_FMT_RGBA8_SRGB;   return 0;
+    case NVMTL_G1_FMT_RGB10A2_UNORM:
     case NVMTL_G1_FMT_BGR10A2_UNORM:*out = NVMTL_GFX11_TEX_FMT_BGR10A2_UNORM;return 0;
+    case NVMTL_G1_FMT_R32_FLOAT:    *out = NVMTL_GFX11_TEX_FMT_R32_FLOAT;    return 0;
     case NVMTL_G1_FMT_RGBA16_FLOAT: *out = NVMTL_GFX11_TEX_FMT_RGBA16_FLOAT; return 0;
     case NVMTL_G1_FMT_R8_UNORM:     *out = NVMTL_GFX11_TEX_FMT_R8_UNORM;     return 0;
     case NVMTL_G1_FMT_RG8_UNORM:    *out = NVMTL_GFX11_TEX_FMT_RG8_UNORM;    return 0;
@@ -519,9 +521,12 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *
     const uint32_t samples = surf->sample_count ? surf->sample_count : 1u;
     const uint32_t layers = surf->array_length ? surf->array_length : 1u;
     if (mips != 1u || samples != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
-    if (surf->tex_type != NVMTL_G1_TEX_2D && surf->tex_type != NVMTL_G1_TEX_2D_ARRAY)
+    const int lut = surf->tex_type == NVMTL_G1_TEX_1D_ARRAY;
+    if (lut && (surf->format != NVMTL_G1_FMT_R32_FLOAT || surf->height != 1u || surf->array_length < 3u))
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
-    const int is_array = (surf->tex_type == NVMTL_G1_TEX_2D_ARRAY);
+    if (surf->tex_type != NVMTL_G1_TEX_2D && surf->tex_type != NVMTL_G1_TEX_2D_ARRAY && !lut)
+        return NVMTL_G1_EXEC_ERR_TEX_DESC;
+    const int is_array = surf->tex_type == NVMTL_G1_TEX_2D_ARRAY || lut;
     if (!is_array && layers != 1u) return NVMTL_G1_EXEC_ERR_TEX_DESC;
     if (is_array && (layers == 0u || layers > NVMTL_GFX11_TEX_MAX_ARRAY_LAYERS))
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
@@ -530,8 +535,21 @@ nvmtl_g1_exec_status nvmtl_g1_exec_encode_tex_desc(const nvmtl_g1_surface_desc *
     int is_a8 = 0;
     if (g1_map_tex_format(surf->format, &fmt, &is_a8) != 0)
         return NVMTL_G1_EXEC_ERR_TEX_DESC;
-    return g1_encode_tex_common(surf->vmid_b_va, surf->alloc_bytes, surf->width, surf->height,
-                                surf->row_pitch_bytes, layers, is_array, fmt, is_a8, out_t);
+    nvmtl_g1_exec_status status = g1_encode_tex_common(surf->vmid_b_va, surf->alloc_bytes,
+        surf->width, surf->height, surf->row_pitch_bytes, layers, is_array, fmt, is_a8, out_t);
+    if (status != NVMTL_G1_EXEC_OK) return status;
+    if (lut) {
+        /* A linear 1D array shares the slice layout with a height-one 2D array.
+         * WORD4 is last_layer (not pitch), and WORD3 TYPE is SQ_RSRC_IMG_1D_ARRAY. */
+        out_t[3] = (out_t[3] & ~NVMTL_GFX11_T3_TYPE(15u)) | NVMTL_GFX11_T3_TYPE(12u);
+    } else if (surf->format == NVMTL_G1_FMT_RGB10A2_UNORM) {
+        out_t[3] = (out_t[3] & ~(0xFFFu | NVMTL_GFX11_T3_BC_SWIZZLE(7u))) |
+            NVMTL_GFX11_T3_DST_SEL_X(NVMTL_GFX11_SQ_SEL_X) |
+            NVMTL_GFX11_T3_DST_SEL_Y(NVMTL_GFX11_SQ_SEL_Y) |
+            NVMTL_GFX11_T3_DST_SEL_Z(NVMTL_GFX11_SQ_SEL_Z) |
+            NVMTL_GFX11_T3_DST_SEL_W(NVMTL_GFX11_SQ_SEL_W);
+    }
+    return NVMTL_G1_EXEC_OK;
 }
 
 static uint32_t g1_map_wrap(nvmtl_g1_wrap w, int *ok)
@@ -1032,10 +1050,11 @@ static nvmtl_g1_exec_status g1_emit_cb0(nvmtl_gfx11_ib *ib, const nvmtl_g1_surfa
             sx_epsilon = 0u;
         }
         break;
+    case NVMTL_G1_FMT_RGB10A2_UNORM:
     case NVMTL_G1_FMT_BGR10A2_UNORM:
         cb_fmt = NVMTL_G1_V_028C70_COLOR_2_10_10_10;
         num_type = NVMTL_G1_V_028C70_NUMBER_UNORM;
-        comp_swap = NVMTL_V_028C70_SWAP_ALT;
+        comp_swap = rt->format == NVMTL_G1_FMT_BGR10A2_UNORM ? NVMTL_V_028C70_SWAP_ALT : NVMTL_V_028C70_SWAP_STD;
         if (is_fp16_export) {
             sx_downconvert = NVMTL_G1_V_028754_SX_RT_EXPORT_2_10_10_10;
             sx_epsilon = NVMTL_G1_V_028758_10BIT_FORMAT_0_5;
@@ -1560,6 +1579,44 @@ static nvmtl_g1_exec_status g1_emit_ps_user_data_for_draw(nvmtl_gfx11_ib *ib,
     memset(ud, 0, sizeof ud);
     uint32_t cnt = 0u;
 
+    if (aux && aux->ps_direct_table) {
+        const uint32_t nbuf = aux->ps_direct_buffer_count;
+        const uint32_t ntex = d->n_frag_textures;
+        if (d->pipeline.archetype != NVMTL_G1_SHADER_AIR_NIR_GFX || !ps->has_textures ||
+            nbuf > sizeof aux->ps_direct_buffer_va / sizeof aux->ps_direct_buffer_va[0] ||
+            2u * (nbuf + 1u) > NVMTL_G1_EXEC_MAX_USER_SGPRS ||
+            ps->user_sgpr_count != 2u * (nbuf + 1u) ||
+            !ntex || ntex > 2u || d->n_frag_samplers != 1u ||
+            d->frag_textures[0].tex_type != NVMTL_G1_TEX_2D ||
+            (ntex == 2u && d->frag_textures[1].tex_type != NVMTL_G1_TEX_1D_ARRAY) ||
+            aux->emit_inline_tex_sgprs || aux->ps_ubo_va || !set0_cursor || !set0_used_out)
+            return NVMTL_G1_EXEC_ERR_SHADER_META;
+        const uint32_t bytes = ((ntex + 1u) * NVMTL_G1_DIRECT_DESC_SLOT_BYTES + 63u) & ~63u;
+        if (set0_rem < bytes || !g1_is_valid_va_span(aux->set0_table_va, 64u, bytes))
+            return NVMTL_G1_EXEC_ERR_SHADER_META;
+        for (uint32_t i = 0; i < nbuf; i++) {
+            const uint64_t va = aux->ps_direct_buffer_va[i];
+            if (!g1_is_valid_va_span(va, 4u, 4u)) return NVMTL_G1_EXEC_ERR_SHADER_META;
+            ud[2u * i] = (uint32_t)va;
+            ud[2u * i + 1u] = (uint32_t)(va >> 32);
+        }
+        ud[2u * nbuf] = (uint32_t)aux->set0_table_va;
+        ud[2u * nbuf + 1u] = (uint32_t)(aux->set0_table_va >> 32);
+        memset(set0_cursor, 0, bytes);
+        for (uint32_t i = 0; i < ntex; i++) {
+            uint32_t tex[8];
+            const nvmtl_g1_exec_status st = nvmtl_g1_exec_encode_tex_desc(&d->frag_textures[i], tex);
+            if (st != NVMTL_G1_EXEC_OK) return st;
+            memcpy(set0_cursor + i * NVMTL_G1_DIRECT_DESC_SLOT_BYTES, tex, sizeof tex);
+        }
+        uint32_t sampler[4];
+        const nvmtl_g1_exec_status st = nvmtl_g1_exec_encode_sampler_desc(&d->frag_samplers[0], sampler);
+        if (st != NVMTL_G1_EXEC_OK) return st;
+        memcpy(set0_cursor + ntex * NVMTL_G1_DIRECT_DESC_SLOT_BYTES, sampler, sizeof sampler);
+        *set0_used_out = bytes;
+        return g1_emit_sh_reg_seq(ib, NVMTL_R_00B030_SPI_SHADER_USER_DATA_PS_0, ud, ps->user_sgpr_count);
+    }
+
     /* Encode P2 T# and S# descriptors whenever the draw binds textures/samplers. */
     uint32_t t_desc[8] = { 0 };
     uint32_t s_desc[4] = { 0 };
@@ -1596,22 +1653,7 @@ static nvmtl_g1_exec_status g1_emit_ps_user_data_for_draw(nvmtl_gfx11_ib *ib,
         }
     }
 
-    if (aux && aux->ps_table_only) {
-        if (d->pipeline.archetype != NVMTL_G1_SHADER_AIR_NIR_GFX ||
-            !ps->has_textures || ps->user_sgpr_count != 2u ||
-            d->n_frag_textures != 1u || d->n_frag_samplers != 1u ||
-            aux->emit_inline_tex_sgprs || aux->ps_ubo_va ||
-            !g1_is_valid_va_span(aux->set0_table_va, 64u, 64u) ||
-            !set0_cursor || set0_rem < 64u || !set0_used_out)
-            return NVMTL_G1_EXEC_ERR_SHADER_META;
-        memset(set0_cursor, 0, 64u);
-        memcpy(set0_cursor, t_desc, sizeof t_desc);
-        memcpy(set0_cursor + sizeof t_desc, s_desc, sizeof s_desc);
-        *set0_used_out = 64u;
-        ud[0] = (uint32_t)aux->set0_table_va;
-        ud[1] = (uint32_t)(aux->set0_table_va >> 32);
-        cnt = 2u;
-    } else if (have_tex && aux && aux->emit_inline_tex_sgprs) {
+    if (have_tex && aux && aux->emit_inline_tex_sgprs) {
         /* G0.5 direct-SGPR textured PS layout: [0..7] T#, [8..11] S#. */
         memcpy(&ud[0], t_desc, sizeof t_desc);
         memcpy(&ud[8], s_desc, sizeof s_desc);

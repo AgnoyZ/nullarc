@@ -9,9 +9,8 @@
  * Pure C11 over the NVSC v2 graphics container emitted by the strict compile
  * adapter, the shared GFX11 graphics binding layout contract and the existing
  * pure-C G1 render pass classifier/PM4 encoder/IB validator. The guarded subset
- * is one color attachment (single sample, 2D 8-bit UNORM/sRGB), one non-indexed
- * three-vertex triangle draw, a constant-position VS or (Item 326) a guarded
- * vertex-buffer VS indexed by vertex_id, and a constant or interpolated PS.
+ * is one single-sample linear 2D color attachment, non-indexed triangle draws,
+ * and guarded Wave32 vertex and fragment shaders.
  * The direct vertex layout can bind two arrays and a matrix. It validates ABI, ISA, stage
  * interfaces, bindings, resource lifetime, bounds and ordering and records the
  * emitted PM4 package offline only. It never submits GPU work, never calls
@@ -38,8 +37,8 @@ extern "C" {
 #endif
 
 #define NVMTL_AIR_RENDER_MAX_BINDINGS    32u
-#define NVMTL_AIR_RENDER_MAX_RESOURCES   16u
 #define NVMTL_AIR_RENDER_MAX_DRAWS       8u
+#define NVMTL_AIR_RENDER_MAX_TEXTURES    2u
 #define NVMTL_AIR_RENDER_MAX_PM4_DWORDS  4096u
 #define NVMTL_AIR_RENDER_MAX_ENTRY       NVMTL_AIR_NVSC_MAX_ENTRY
 #define NVMTL_AIR_RENDER_MAX_TEXT_BYTES  32767u
@@ -52,6 +51,9 @@ extern "C" {
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_SIZE 64u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN 16u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MAX_STRIDE 2048u
+#define NVMTL_AIR_RENDER_MAX_RESOURCES \
+    (1u + NVMTL_AIR_RENDER_MAX_DRAWS * (NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS + \
+     NVMTL_AIR_RENDER_ATTRIBUTE_COUNT + NVMTL_AIR_NVSC_MAX_BUFFERS + NVMTL_AIR_RENDER_MAX_TEXTURES))
 
 /* The final direct VS buffer is a fixed-size matrix. */
 static inline uint32_t nvmtl_air_render_direct_vs_buffer_size(uint32_t slot)
@@ -79,17 +81,20 @@ static inline uint32_t nvmtl_air_render_direct_vs_buffer_align(uint32_t slot)
 #define NVMTL_AIR_RENDER_CAPTURE_VERTEX_INPUT_TABLE_VA 0x10050000ull
 
 /* Stage identifiers match the NVSC stage encoding. */
-#define NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES 64u
+#define NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES 128u
 
 #define NVMTL_AIR_RENDER_STAGE_VERTEX    NVMTL_AIR_NVSC_STAGE_VERTEX
 #define NVMTL_AIR_RENDER_STAGE_FRAGMENT  NVMTL_AIR_NVSC_STAGE_FRAGMENT
 
-/* Pixel format raw values match MTLPixelFormat for the four guarded 8-bit
- * single-color-attachment formats. */
+/* Pixel format raw values match MTLPixelFormat. */
 #define NVMTL_AIR_RENDER_FMT_BGRA8_UNORM   80u
 #define NVMTL_AIR_RENDER_FMT_BGRA8_SRGB    81u
 #define NVMTL_AIR_RENDER_FMT_RGBA8_UNORM   70u
 #define NVMTL_AIR_RENDER_FMT_RGBA8_SRGB    71u
+#define NVMTL_AIR_RENDER_FMT_RGB10A2_UNORM 90u
+#define NVMTL_AIR_RENDER_FMT_BGR10A2_UNORM 94u
+#define NVMTL_AIR_RENDER_FMT_RGBA16_FLOAT  115u
+#define NVMTL_AIR_RENDER_FMT_R32_FLOAT    55u
 
 /* Load/store/primitive values match Metal's raw enums. */
 #define NVMTL_AIR_RENDER_LOAD_DONT_CARE    0u
@@ -185,6 +190,7 @@ typedef struct {
     uint32_t spi_ps_input_cntl_count;
     uint32_t desc_table_sgpr_offset;
     uint32_t sample_mode;
+    uint32_t is_gpupass;
     uint32_t attr_ring_sgpr_offset;
     uint32_t buffer_binding[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint32_t buffer_access[NVMTL_AIR_NVSC_MAX_BUFFERS];
@@ -223,12 +229,19 @@ typedef struct {
 
 typedef struct nvmtl_air_render_pipeline nvmtl_air_render_pipeline_t;
 typedef struct nvmtl_air_render_capture nvmtl_air_render_capture_t;
+
+typedef struct {
+    uint64_t resource_id, base, length;
+    uint32_t width, height, pitch, format, layers;
+    nvmtl_g1_tex_type type;
+} nvmtl_air_render_texture_t;
+
 /* Stage buffer GPU addresses include the binding offset. Attribute buffers
  * are addressed through the separately uploaded vertex table. */
 typedef struct {
     uint64_t target_va, vs_isa_va, ps_isa_va;
-    uint64_t vertex_va[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], fragment_va, table_va;
-    uint64_t sampled_texture_va, sample_table_va;
+    uint64_t vertex_va[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], fragment_va[NVMTL_AIR_NVSC_MAX_BUFFERS], table_va;
+    uint64_t sampled_texture_va[NVMTL_AIR_RENDER_MAX_TEXTURES], sample_table_va;
     uint64_t attr_ring_va, scratch_va;
     uint32_t attr_ring_bytes, scratch_bytes;
     uint64_t clear_vs_isa_va, clear_ps_isa_va, clear_vs_ubo_va, clear_ps_ubo_va;
@@ -273,9 +286,7 @@ typedef struct {
     uint64_t fragment_offset[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_length[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_required[NVMTL_AIR_NVSC_MAX_BUFFERS];
-    uint64_t sampled_texture_id, sampled_texture_base, sampled_texture_length;
-    uint32_t sampled_texture_width, sampled_texture_height;
-    uint32_t sampled_texture_pitch, sampled_texture_format;
+    nvmtl_air_render_texture_t textures[NVMTL_AIR_RENDER_MAX_TEXTURES];
     nvmtl_g1_sampler_desc sampler;
     uint32_t sample_table[NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES / sizeof(uint32_t)];
     nvmtl_air_render_pipeline_info_t pipeline;
@@ -339,10 +350,12 @@ int nvmtl_air_render_capture_bind_vertex_attribute(nvmtl_air_render_capture_t *c
                                                    uint32_t location, uint64_t resource_id,
                                                    uint32_t offset, uint32_t stride,
                                                    char *err, size_t err_len);
-/* Bind only T0/S0. A zero resource ID or NULL sampler unbinds the slot. */
+uint32_t nvmtl_air_render_target_bpp(uint64_t format);
+/* T0 is the 2D source; T1 is the optional 1D-array LUT. Zero ID or NULL sampler unbinds the slot. */
 int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
                                         uint32_t index, uint64_t id, uint32_t width,
-                                        uint32_t height, uint32_t pitch, uint32_t format);
+                                        uint32_t height, uint32_t pitch, uint32_t format,
+                                        nvmtl_g1_tex_type type, uint32_t layers);
 int nvmtl_air_render_capture_bind_sampler(nvmtl_air_render_capture_t *c,
                                         uint32_t index, const nvmtl_g1_sampler_desc *sampler);
 int nvmtl_air_render_capture_set_viewport(nvmtl_air_render_capture_t *c,

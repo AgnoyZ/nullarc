@@ -1616,10 +1616,10 @@ int main(int argc, char **argv)
             CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e10] == nil);
             CHECK(e10 != nil && [e10.localizedDescription containsString:@"partial color write masks"]);
             d = make_pipe_desc(vfn, pfn);
-            d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            d.colorAttachments[0].pixelFormat = MTLPixelFormatBC1_RGBA;
             NSError *e11 = nil;
             CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e11] == nil);
-            CHECK(e11 != nil && [e11.localizedDescription containsString:@"outside the guarded 8-bit"]);
+            CHECK(e11 != nil && [e11.localizedDescription containsString:@"pixelFormat=130"]);
             d = make_pipe_desc(vfn, pfn);
             MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
             vd.attributes[0].format = MTLVertexFormatFloat2;
@@ -1690,7 +1690,7 @@ int main(int argc, char **argv)
             t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
             t.mipmapLevelCount = 2;
             CHECK([dev newTextureWithDescriptor:t] == nil);
-            t = make_tex_desc(TW, TH, MTLPixelFormatRGBA16Float);
+            t = make_tex_desc(TW, TH, MTLPixelFormatBC1_RGBA);
             CHECK([dev newTextureWithDescriptor:t] == nil);
             t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
             t.usage = MTLTextureUsageShaderWrite;

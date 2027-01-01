@@ -431,22 +431,23 @@ static nvmtl_native_status bridge_clear(nvmtl_native_device *device, const float
 nvmtl_native_status nvmtl_submit_render_captured_draw(
     nvmtl_submit_command_buffer *buffer, const nvmtl_air_render_pipeline_t *pipeline,
     nvmtl_air_render_draw_record_t *draw, uint64_t target,
-    const uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], uint64_t fragment, uint64_t sampled_texture,
+    const uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS],
+    const uint64_t fragments[NVMTL_AIR_NVSC_MAX_BUFFERS],
+    const uint64_t sampled_textures[NVMTL_AIR_RENDER_MAX_TEXTURES],
     const uint64_t attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT])
 {
-    if (!buffer || !buffer->recording || !pipeline || !draw || !vertices || !attributes)
+    if (!buffer || !buffer->recording || !pipeline || !draw || !vertices || !fragments || !sampled_textures || !attributes)
         return NVMTL_NATIVE_ERR_INVALID;
     nvmtl_air_render_pipeline_info_t info;
     if (nvmtl_air_render_pipeline_info(pipeline, &info) != NVMTL_AIR_RENDER_OK ||
         memcmp(&info, &draw->pipeline, sizeof info) != 0) return NVMTL_NATIVE_ERR_INVALID;
-    const int sampled = info.ps.sample_mode != 0u;
-    if (sampled != (sampled_texture != 0u) || (sampled && sampled_texture == target))
-        return NVMTL_NATIVE_ERR_INVALID;
+    const uint32_t texture_count = info.ps.n_textures;
     const uint32_t attribute_count = info.vs.num_inputs;
     if ((attribute_count && attribute_count != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) ||
         draw->vertex_buffer_count != info.vs.n_buffers ||
         draw->vertex_buffer_count > NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS ||
-        draw->fragment_buffer_count != info.ps.n_buffers || draw->fragment_buffer_count > 1u)
+        draw->fragment_buffer_count != info.ps.n_buffers || draw->fragment_buffer_count > NVMTL_AIR_NVSC_MAX_BUFFERS ||
+        texture_count > NVMTL_AIR_RENDER_MAX_TEXTURES)
         return NVMTL_NATIVE_ERR_INVALID;
     nvmtl_native_device *device = buffer->queue->device;
     nvmtl_native_bo_info bo;
@@ -458,14 +459,15 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     nvmtl_air_render_placement_t placement = { .target_va = draw->target_base };
     uint64_t handles[NVMTL_NATIVE_SCHED_MAX_PINNED_BOS] = {target};
     uint32_t count = 1u;
-    if (sampled) {
-        if (nvmtl_native_device_bo_get(device, sampled_texture, &bo) ||
-            !draw->sampled_texture_length || draw->sampled_texture_base < bo.gpu_va ||
-            draw->sampled_texture_base - bo.gpu_va > bo.size ||
-            draw->sampled_texture_length > bo.size - (draw->sampled_texture_base - bo.gpu_va))
+    for (uint32_t i = 0; i < texture_count; i++) {
+        const nvmtl_air_render_texture_t *tex = &draw->textures[i];
+        const uint64_t handle = sampled_textures[i];
+        if (handle == target || nvmtl_native_device_bo_get(device, handle, &bo) ||
+            !tex->length || tex->base < bo.gpu_va || tex->base - bo.gpu_va > bo.size ||
+            tex->length > bo.size - (tex->base - bo.gpu_va))
             return NVMTL_NATIVE_ERR_INVALID;
-        placement.sampled_texture_va = draw->sampled_texture_base;
-        handles[count++] = sampled_texture;
+        placement.sampled_texture_va[i] = tex->base;
+        handles[count++] = handle;
     }
     for (uint32_t i = 0; i < draw->vertex_buffer_count; i++) {
         const nvmtl_air_render_vertex_buffer_t *range = &draw->vertex_buffers[i];
@@ -476,15 +478,16 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
         placement.vertex_va[i] = va + range->offset;
         handles[count++] = vertices[i];
     }
-    if (draw->fragment_buffer_count) {
-        const nvmtl_air_render_vertex_buffer_t range = { .offset = draw->fragment_offset[0],
-            .length = draw->fragment_length[0], .required = draw->fragment_required[0] };
+    for (uint32_t i = 0; i < draw->fragment_buffer_count; i++) {
+        const nvmtl_air_render_vertex_buffer_t range = { .offset = draw->fragment_offset[i],
+            .length = draw->fragment_length[i], .required = info.ps.buffer_type_size[i] };
         uint64_t va;
-        const uint64_t align = info.fragment_buffer_type_align;
-        if (!align || !bridge_vertex_range(device, fragment, &range, align, &va))
+        const uint64_t align = info.ps.buffer_type_align[i];
+        if (!align || draw->fragment_binding[i] != info.ps.buffer_binding[i] ||
+            !bridge_vertex_range(device, fragments[i], &range, align, &va))
             return NVMTL_NATIVE_ERR_INVALID;
-        placement.fragment_va = va + range.offset;
-        handles[count++] = fragment;
+        placement.fragment_va[i] = va + range.offset;
+        handles[count++] = fragments[i];
     }
 
     nullarc_air_nir_vertex_input_desc table[NULLARC_AIR_NIR_VERTEX_INPUT_TABLE_ENTRIES] = {0};
@@ -534,7 +537,7 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
         placement.scratch_va = bo.gpu_va;
     }
     void *sample_table_cpu = NULL;
-    if (sampled) {
+    if (texture_count) {
         status = nvmtl_native_device_bo_alloc(device, sizeof draw->sample_table, NVMTL_NATIVE_PAGE_SIZE,
             NVMTL_NATIVE_BO_CPU_MAPPED, &handles[count++], &bo);
         if (status) goto done;

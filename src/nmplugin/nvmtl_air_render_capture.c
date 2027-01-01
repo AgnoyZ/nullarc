@@ -12,6 +12,7 @@
 #include "nvmtl_air_render_capture.h"
 
 #include "nvmtl_air_nir_gfx_layout.h"
+#include "nvmtl_air_nir_loader.h"
 #include "nvmtl_native_render_g1_exec.h"
 #include "nvmtl_pm4_gfx11_render.h"
 
@@ -70,22 +71,33 @@ static int rp_bare_name(const char *s)
     return 1;
 }
 
-static int rp_format_g1(uint32_t fmt, nvmtl_g1_pixel_format *out)
+static int rp_format_g1(uint64_t fmt, nvmtl_g1_pixel_format *out)
 {
     if (!out) return 0;
+    /* Packed FP16 color exports lose RGBA16Unorm precision. XR formats need
+     * extended-range encoding (and BGRA10_XR a different 64-bit layout). */
     switch (fmt) {
     case NVMTL_AIR_RENDER_FMT_BGRA8_UNORM: *out = NVMTL_G1_FMT_BGRA8_UNORM; return 1;
     case NVMTL_AIR_RENDER_FMT_BGRA8_SRGB:  *out = NVMTL_G1_FMT_BGRA8_SRGB;  return 1;
     case NVMTL_AIR_RENDER_FMT_RGBA8_UNORM: *out = NVMTL_G1_FMT_RGBA8_UNORM; return 1;
     case NVMTL_AIR_RENDER_FMT_RGBA8_SRGB:  *out = NVMTL_G1_FMT_RGBA8_SRGB;  return 1;
+    case NVMTL_AIR_RENDER_FMT_RGB10A2_UNORM: *out = NVMTL_G1_FMT_RGB10A2_UNORM; return 1;
+    case NVMTL_AIR_RENDER_FMT_BGR10A2_UNORM: *out = NVMTL_G1_FMT_BGR10A2_UNORM; return 1;
+    case NVMTL_AIR_RENDER_FMT_RGBA16_FLOAT:  *out = NVMTL_G1_FMT_RGBA16_FLOAT; return 1;
     default: return 0;
     }
 }
 
-static int rp_pitch_valid(uint32_t width, uint32_t pitch)
+uint32_t nvmtl_air_render_target_bpp(uint64_t format)
 {
-    return pitch % NVMTL_G1_SURF_PITCH_ALIGN == 0u &&
-        pitch >= (uint64_t)width * 4u && pitch / 4u <= NVMTL_G1_SURF_MAX_DIM;
+    nvmtl_g1_pixel_format gfmt;
+    return rp_format_g1(format, &gfmt) ? nvmtl_g1_format_bpp(gfmt) : 0u;
+}
+
+static int rp_pitch_valid(uint32_t width, uint32_t pitch, uint32_t bpp)
+{
+    return bpp && pitch % NVMTL_G1_SURF_PITCH_ALIGN == 0u &&
+        pitch >= (uint64_t)width * bpp && pitch / bpp <= NVMTL_G1_SURF_MAX_DIM;
 }
 
 /* ---- NVSC graphics stage parser ---- */
@@ -196,7 +208,7 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
             return NVMTL_AIR_RENDER_ERR_NVSC_FIELD;
         }
     }
-    char entry[NVMTL_AIR_RENDER_MAX_ENTRY + 1u];
+    char entry[NVMTL_AIR_RENDER_MAX_ENTRY + 1u] = {0};
     memcpy(entry, entry_ptr, entry_len);
     entry[entry_len] = 0;
     if (!rp_bare_name(entry)) {
@@ -281,8 +293,9 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
     const int direct_vs = stage == NVMTL_AIR_NVSC_STAGE_VERTEX &&
                           info->n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS;
     const int attribute_vs = stage == NVMTL_AIR_NVSC_STAGE_VERTEX && info->num_inputs != 0u;
+    const int gpupass = stage == NVMTL_AIR_NVSC_STAGE_FRAGMENT && strcmp(entry, "GPUPass") == 0;
     if (info->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || info->arg_buffer_bytes != 0u ||
-        info->n_scalars != 0u || (info->n_buffers > 1u && !direct_vs) ||
+        info->n_scalars != 0u || (info->n_buffers > 1u && !direct_vs && !gpupass) ||
         info->n_arg_slots != info->n_buffers + (uint32_t)attribute_vs) {
         rp_err(err, err_len, "graphics NVSC ABI is not the guarded direct layout");
         return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
@@ -295,14 +308,45 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
     }
     info->sample_mode = nvmtl_air_nvsc_sample_mode((const char *)text_ptr, (size_t)text_len64);
     const uint32_t sampled = info->sample_mode != 0u;
-    if (info->desc_table_sgpr_offset != (sampled ? 0u : NVMTL_AIR_NIR_GFX_SGPR_NONE) ||
+    const uint32_t max_textures = gpupass ? 2u : 1u;
+    if (info->desc_table_sgpr_offset != (sampled ? 2u * info->n_buffers : NVMTL_AIR_NIR_GFX_SGPR_NONE) ||
         info->has_discard != 0u || info->has_textures != sampled ||
-        info->n_textures != sampled || info->n_samplers != sampled ||
-        (sampled && (stage != NVMTL_AIR_RENDER_STAGE_FRAGMENT || info->n_buffers != 0u ||
-                     info->num_inputs != 1u || info->user_sgprs != 2u))) {
+        info->n_textures < sampled || info->n_textures > max_textures * sampled ||
+        info->n_samplers != sampled ||
+        (gpupass && (info->sample_mode != NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE || info->n_buffers > 6u)) ||
+        (sampled && (stage != NVMTL_AIR_RENDER_STAGE_FRAGMENT || (!gpupass && info->n_buffers != 0u) ||
+                     info->num_inputs != 1u || info->user_sgprs != 2u * (info->n_buffers + 1u)))) {
         rp_err(err, err_len,
                "graphics NVSC declares an unsupported descriptor table, discard or texture");
         return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+    }
+    nvmtl_air_nir_gfx_binding_map gpupass_map;
+    if (gpupass) {
+        char *text = malloc((size_t)text_len64 + 1u);
+        if (!text) return NVMTL_AIR_RENDER_ERR_NOMEM;
+        memcpy(text, text_ptr, (size_t)text_len64);
+        text[text_len64] = 0;
+        const int valid = nvmtl_air_nir_is_guarded_gpupass(text) &&
+            nvmtl_air_nir_parse_graphics_bindings(text, stage, info->n_buffers,
+                info->n_textures, info->n_samplers, &gpupass_map, NULL, 0u);
+        free(text);
+        if (!valid || !gpupass_map.has_tex_slots || gpupass_map.buffer_unused_mask ||
+            gpupass_map.n_tex_slots != info->n_textures + 1u) {
+            rp_err(err, err_len, "GPUPass AIR binding metadata disagrees with NVSC");
+            return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+        }
+        for (uint32_t i = 0; i < gpupass_map.n_tex_slots; i++) {
+            const nvmtl_air_nir_tex_slot *slot = &gpupass_map.tex_slots[i];
+            const uint32_t want_kind = i == info->n_textures ? NVMTL_AIR_NIR_TEX_KIND_SAMPLER :
+                i == 0u ? NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D : NVMTL_AIR_NIR_TEX_KIND_TEXTURE_1D_ARRAY;
+            const uint32_t want_index = want_kind == NVMTL_AIR_NIR_TEX_KIND_TEXTURE_1D_ARRAY;
+            if (slot->kind != want_kind || slot->metal_index != want_index ||
+                slot->table_byte_off != i * 32u || slot->access_write) {
+                rp_err(err, err_len, "GPUPass AIR descriptor slot %u is invalid", i);
+                return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
+            }
+        }
+        info->is_gpupass = 1u;
     }
     if (stage == NVMTL_AIR_NVSC_STAGE_VERTEX) {
         if ((info->spi_shader_pos_format & 0xFu) == 0u ||
@@ -348,7 +392,8 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         }
     } else {
         if (info->num_outputs != 1u || info->num_inputs > 1u ||
-            info->scratch_bytes_per_wave != 0u ||
+            (info->scratch_bytes_per_wave != 0u && (!gpupass ||
+             info->scratch_bytes_per_wave > 1024u || info->scratch_bytes_per_wave % 256u != 0u)) ||
             info->attr_ring_sgpr_offset != NVMTL_AIR_NIR_GFX_SGPR_NONE ||
             info->spi_shader_col_format != 4u || info->cb_shader_mask != 0xFu ||
             info->vs_param_exports != 0u || info->vs_has_attr_ring != 0u) {
@@ -403,13 +448,15 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
                 return NVMTL_AIR_RENDER_ERR_NVSC_FIELD;
             }
         } else {
-            if (bparam != (direct_vs ? i : attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_PARAM : 0u) ||
+            if (bparam != (gpupass ? gpupass_map.buffer_param[i] : direct_vs ? i :
+                          attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_PARAM : 0u) ||
                 (direct_vs && info->buffer_binding[i] != i) ||
                 (attribute_vs && info->buffer_binding[i] != NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_BINDING) ||
+                (gpupass && info->buffer_binding[i] != gpupass_map.buffer_binding[i]) ||
                 info->buffer_binding[i] >= NULLARC_AIR_NIR_MAX_BUFFERS ||
                 info->buffer_access[i] != NVMTL_AIR_NVSC_ACCESS_READ ||
-                info->buffer_type_size[i] != want_size ||
-                info->buffer_type_align[i] != want_align ||
+                info->buffer_type_size[i] != (gpupass ? gpupass_map.buffer_span[i] : want_size) ||
+                info->buffer_type_align[i] != (gpupass ? gpupass_map.buffer_align[i] : want_align) ||
                 info->buffer_flags[i] != NVMTL_AIR_NVSC_BUFFER_FLAG_ACCESSED) {
                 rp_err(err, err_len, "graphics NVSC buffer binding metadata is invalid");
                 return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
@@ -553,14 +600,19 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
     nullarc_air_nir_arg_slot vs_slots[NVMTL_AIR_NVSC_MAX_SLOTS];
     nullarc_air_nir_arg_slot ps_slots[NVMTL_AIR_NVSC_MAX_SLOTS];
     uint8_t *vs_isa = NULL, *ps_isa = NULL;
-    int rc = rp_parse_stage(vs_nvsc, vs_nvsc_len, NVMTL_AIR_NVSC_STAGE_VERTEX,
-                            &info.vs, &vs_isa, vs_slots, err, err_len);
-    if (rc != NVMTL_AIR_RENDER_OK) return rc;
-    rc = rp_parse_stage(ps_nvsc, ps_nvsc_len, NVMTL_AIR_NVSC_STAGE_FRAGMENT,
-                        &info.ps, &ps_isa, ps_slots, err, err_len);
-    if (rc != NVMTL_AIR_RENDER_OK) {
-        free(vs_isa);
-        return rc;
+    for (uint32_t stage = NVMTL_AIR_NVSC_STAGE_VERTEX; stage <= NVMTL_AIR_NVSC_STAGE_FRAGMENT; stage++) {
+        const int vertex = stage == NVMTL_AIR_NVSC_STAGE_VERTEX;
+        nvmtl_air_render_stage_info_t *s = vertex ? &info.vs : &info.ps;
+        char detail[160] = {0};
+        const int rc = rp_parse_stage(vertex ? vs_nvsc : ps_nvsc, vertex ? vs_nvsc_len : ps_nvsc_len,
+            stage, s, vertex ? &vs_isa : &ps_isa, vertex ? vs_slots : ps_slots, detail, sizeof detail);
+        if (rc != NVMTL_AIR_RENDER_OK) {
+            free(vs_isa);
+            rp_err(err, err_len, "stage=%s ABI=%u buffers=%u textures=%u samplers=%u slots=%u: %s",
+                vertex ? "vertex" : "fragment", s->arg_abi, s->n_buffers, s->n_textures,
+                s->n_samplers, s->n_arg_slots, detail[0] ? detail : nvmtl_air_render_status_str(rc));
+            return rc;
+        }
     }
     if (info.vs.stage != NVMTL_AIR_RENDER_STAGE_VERTEX ||
         info.ps.stage != NVMTL_AIR_RENDER_STAGE_FRAGMENT) {
@@ -606,8 +658,8 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
         rp_err(err, err_len, "graphics VS/PS stage interface or binding combination is unsupported");
         return NVMTL_AIR_RENDER_ERR_PIPELINE_INTERFACE;
     }
-    if (info.ps.n_scalars != 0u ||
-        info.ps.n_buffers > 1u) {
+    if ((info.ps.is_gpupass && !direct_iface) ||
+        info.ps.n_scalars != 0u || (info.ps.n_buffers > 1u && !info.ps.is_gpupass)) {
         free(vs_isa);
         free(ps_isa);
         rp_err(err, err_len, "graphics VS/PS stage interface or binding combination is unsupported");
@@ -697,9 +749,7 @@ struct nvmtl_air_render_capture {
     rp_binding_t fbinds[NVMTL_AIR_RENDER_MAX_BINDINGS];
     rp_binding_t attribute_binds[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
     uint32_t attribute_strides[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
-    uint64_t sampled_texture_id;
-    uint32_t sampled_texture_width, sampled_texture_height;
-    uint32_t sampled_texture_pitch, sampled_texture_format;
+    nvmtl_air_render_texture_t textures[NVMTL_AIR_RENDER_MAX_TEXTURES];
     nvmtl_g1_sampler_desc sampler;
     int sampler_bound;
     int pass_begin;
@@ -870,9 +920,9 @@ int nvmtl_air_render_capture_begin_pass(nvmtl_air_render_capture_t *c,
         rp_err(err, err_len, "a strict render capture supports exactly one render pass");
         return NVMTL_AIR_RENDER_ERR_PASS_STATE;
     }
-    nvmtl_g1_pixel_format gfmt = NVMTL_G1_FMT_INVALID;
-    if (!rp_format_g1(format, &gfmt)) {
-        rp_err(err, err_len, "render target pixel format is outside the guarded 8-bit subset");
+    const uint32_t bpp = nvmtl_air_render_target_bpp(format);
+    if (!bpp) {
+        rp_err(err, err_len, "unsupported render target pixelFormat=%lu", (unsigned long)format);
         return NVMTL_AIR_RENDER_ERR_TARGET_FORMAT;
     }
     if (width == 0u || height == 0u || width > NVMTL_G1_SURF_MAX_DIM ||
@@ -880,7 +930,7 @@ int nvmtl_air_render_capture_begin_pass(nvmtl_air_render_capture_t *c,
         rp_err(err, err_len, "render target dimensions are outside the GFX11 2D limits");
         return NVMTL_AIR_RENDER_ERR_TARGET_DIM;
     }
-    if (!rp_pitch_valid(width, pitch)) {
+    if (!rp_pitch_valid(width, pitch, bpp)) {
         rp_err(err, err_len, "render target pitch 0x%x is invalid for width %u", pitch, width);
         return NVMTL_AIR_RENDER_ERR_TARGET_PITCH;
     }
@@ -1146,32 +1196,46 @@ const uint8_t *nvmtl_air_render_pipeline_isa(const nvmtl_air_render_pipeline_t *
     return NULL;
 }
 
+static int rp_texture_format(uint32_t index, const nvmtl_air_render_texture_t *tex,
+                             nvmtl_g1_pixel_format *format)
+{
+    if (index == 0u)
+        return tex->type == NVMTL_G1_TEX_2D && tex->layers == 1u && rp_format_g1(tex->format, format);
+    if (tex->type != NVMTL_G1_TEX_1D_ARRAY || tex->height != 1u ||
+        tex->layers < 3u || tex->layers > 2048u || tex->format != NVMTL_AIR_RENDER_FMT_R32_FLOAT)
+        return 0;
+    *format = NVMTL_G1_FMT_R32_FLOAT;
+    return 1;
+}
+
 int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
                                         uint32_t index, uint64_t id, uint32_t width,
-                                        uint32_t height, uint32_t pitch, uint32_t format)
+                                        uint32_t height, uint32_t pitch, uint32_t format,
+                                        nvmtl_g1_tex_type type, uint32_t layers)
 {
     if (!c) return NVMTL_AIR_RENDER_ERR_ARG;
     if (!c->pass_begin || c->ended) return NVMTL_AIR_RENDER_ERR_ORDER;
-    if (index != 0u) return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
+    if (index >= NVMTL_AIR_RENDER_MAX_TEXTURES) return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
+    nvmtl_air_render_texture_t tex = {0};
     if (id) {
         nvmtl_g1_pixel_format gfmt;
         const rp_resource_t *r = rp_resource_find_const(c->resources, id);
         if (!rp_resource_live(r) || id == c->target_rid)
             return NVMTL_AIR_RENDER_ERR_RESOURCE;
-        if (!rp_format_g1(format, &gfmt) || !width || !height ||
+        tex = (nvmtl_air_render_texture_t){id, r->base, r->length, width, height, pitch, format, layers, type};
+        if (!rp_texture_format(index, &tex, &gfmt)) return NVMTL_AIR_RENDER_ERR_RESOURCE;
+        const uint32_t bpp = nvmtl_g1_format_bpp(gfmt);
+        const uint64_t span = (uint64_t)pitch * height * layers;
+        if (!width || !height ||
             width > NVMTL_G1_SURF_MAX_DIM || height > NVMTL_G1_SURF_MAX_DIM ||
-            !rp_pitch_valid(width, pitch) || (r->base & (NVMTL_G1_SURF_VA_ALIGN - 1u)) ||
-            (uint64_t)pitch * height > r->length)
+            !rp_pitch_valid(width, pitch, bpp) || (r->base & (NVMTL_G1_SURF_VA_ALIGN - 1u)) ||
+            (index == 1u && pitch != (((uint64_t)width * bpp + 255u) & ~255ull)) || span > r->length)
             return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
         if (r->base >= c->target_base ? r->base - c->target_base < (uint64_t)c->target_pitch * c->target_height
-                                     : c->target_base - r->base < (uint64_t)pitch * height)
+                                     : c->target_base - r->base < span)
             return NVMTL_AIR_RENDER_ERR_RESOURCE;
     }
-    c->sampled_texture_id = id;
-    c->sampled_texture_width = width;
-    c->sampled_texture_height = height;
-    c->sampled_texture_pitch = pitch;
-    c->sampled_texture_format = format;
+    c->textures[index] = tex;
     return NVMTL_AIR_RENDER_OK;
 }
 
@@ -1225,7 +1289,7 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
     if (args != NVMTL_AIR_RENDER_OK) return args;
     nvmtl_g1_pixel_format gfmt = NVMTL_G1_FMT_INVALID;
     if (!rp_format_g1(rec->target_format, &gfmt)) {
-        rp_err(err, err_len, "render target format mapping failed");
+        rp_err(err, err_len, "unsupported render target pixelFormat=%lu", (unsigned long)rec->target_format);
         return NVMTL_AIR_RENDER_ERR_TARGET_FORMAT;
     }
 
@@ -1291,23 +1355,28 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
     draw.vertex_or_index_count = rec->vertex_count;
     draw.instance_count = rec->instance_count;
     draw.n_vertex_buffers = 0u;
-    if (rec->pipeline.ps.sample_mode) {
+    const uint32_t texture_count = rec->pipeline.ps.n_textures;
+    if (texture_count > NVMTL_AIR_RENDER_MAX_TEXTURES || rec->fragment_buffer_count > NVMTL_AIR_NVSC_MAX_BUFFERS)
+        return NVMTL_AIR_RENDER_ERR_DRAW_PREP;
+    for (uint32_t i = 0; i < texture_count; i++) {
+        const nvmtl_air_render_texture_t *tex = &rec->textures[i];
         nvmtl_g1_pixel_format format;
-        if (!rec->sampled_texture_id || rec->sampled_texture_id == rec->target_resource_id ||
-            placement->sampled_texture_va == placement->target_va ||
-            !rp_format_g1(rec->sampled_texture_format, &format)) {
-            rp_err(err, err_len, "sampled fragment requires a distinct supported texture");
+        if (!tex->resource_id || tex->resource_id == rec->target_resource_id ||
+            placement->sampled_texture_va[i] == placement->target_va || !rp_texture_format(i, tex, &format)) {
+            rp_err(err, err_len, "T%u requires a distinct supported texture (pixelFormat=%lu)", i,
+                   (unsigned long)tex->format);
             return NVMTL_AIR_RENDER_ERR_RESOURCE;
         }
-        draw.n_frag_textures = 1u;
-        draw.n_frag_samplers = 1u;
-        draw.frag_textures[0] = (nvmtl_g1_surface_desc){
-            .vmid_b_va = placement->sampled_texture_va, .alloc_bytes = rec->sampled_texture_length,
-            .width = rec->sampled_texture_width, .height = rec->sampled_texture_height,
-            .row_pitch_bytes = rec->sampled_texture_pitch, .mip_count = 1u,
-            .array_length = 1u, .sample_count = 1u, .format = format,
-            .tiling = NVMTL_G1_TILING_LINEAR_BUFFER, .tex_type = NVMTL_G1_TEX_2D,
+        draw.frag_textures[i] = (nvmtl_g1_surface_desc){
+            .vmid_b_va = placement->sampled_texture_va[i], .alloc_bytes = tex->length,
+            .width = tex->width, .height = tex->height, .row_pitch_bytes = tex->pitch,
+            .mip_count = 1u, .array_length = tex->layers, .sample_count = 1u, .format = format,
+            .tiling = NVMTL_G1_TILING_LINEAR_BUFFER, .tex_type = tex->type,
         };
+    }
+    if (texture_count) {
+        draw.n_frag_textures = texture_count;
+        draw.n_frag_samplers = 1u;
         draw.frag_samplers[0] = rec->sampler;
     }
     draw.has_viewport = rec->has_viewport ? 1 : 0;
@@ -1330,9 +1399,15 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
 
     nvmtl_g1_exec_draw_aux aux;
     memset(&aux, 0, sizeof aux);
-    if (rec->pipeline.ps.sample_mode) {
-        aux.ps_table_only = 1;
+    if (texture_count) {
+        _Static_assert(sizeof aux.ps_direct_buffer_va == sizeof placement->fragment_va,
+                       "strict PS buffer slots must agree with G1");
+        aux.ps_direct_table = 1;
+        aux.ps_direct_buffer_count = rec->fragment_buffer_count;
         aux.set0_table_va = placement->sample_table_va;
+        memcpy(aux.ps_direct_buffer_va, placement->fragment_va, sizeof aux.ps_direct_buffer_va);
+    } else if (rec->fragment_buffer_count) {
+        aux.ps_ubo_va = placement->fragment_va[0];
     }
     if (rec->vertex_buffer_count == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS) {
         for (uint32_t i = 0; i < rec->vertex_buffer_count; i++)
@@ -1344,9 +1419,6 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
         rec->vertex_input_table_va = placement->table_va;
         aux.vs_vertex_input_table_va = rec->vertex_input_table_va;
     }
-    if (rec->pipeline.has_fragment_buffer)
-        aux.ps_ubo_va = placement->fragment_va;
-
     nvmtl_g1_exec_shader_set shaders;
     memset(&shaders, 0, sizeof shaders);
     nvmtl_g1_exec_init_phase9_quad_vs(&shaders.quad_vs,
@@ -1419,7 +1491,7 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
         eres.verdict.fallback_mask != NVMTL_G1_FB_NONE ||
         !eres.verdict.eligible || !eres.verdict.execute_native ||
         eres.draws_emitted == 0u || eres.emitted_attr_ring != 1 ||
-        eres.set0_bytes_written != (rec->pipeline.ps.sample_mode ? sizeof rec->sample_table : 0u)) {
+        eres.set0_bytes_written != (texture_count * 64u)) {
         rp_err(err, err_len,
                "native render package preparation refused: %s (mask=0x%llx draws=%u)",
                nvmtl_g1_exec_status_name(est),
@@ -1578,23 +1650,24 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
         };
     }
 
-    /* Required fragment direct-ABI buffer binding (constant PS with one float4 arg). */
+    /* The compiler orders its pointer pairs by dense argument slot. */
     rec.fragment_buffer_count = p->info.ps.n_buffers;
-    if (p->info.has_fragment_buffer) {
-        const uint32_t bidx = p->info.fragment_buffer_binding;
-        const uint32_t align = p->info.fragment_buffer_type_align;
-        const uint64_t required = p->info.fragment_buffer_type_size;
+    rp_resource_t *fragment_resources[NVMTL_AIR_NVSC_MAX_BUFFERS];
+    for (uint32_t i = 0; i < rec.fragment_buffer_count; i++) {
+        const uint32_t bidx = p->info.ps.buffer_binding[i];
+        const uint32_t align = p->info.ps.buffer_type_align[i];
+        const uint64_t required = p->info.ps.buffer_type_size[i];
         if (bidx >= NVMTL_AIR_RENDER_MAX_BINDINGS || !c->fbinds[bidx].bound) {
             rp_err(err, err_len, "required fragment buffer (Metal binding %u) is unbound", bidx);
             return NVMTL_AIR_RENDER_ERR_BIND_UNBOUND;
         }
         const rp_binding_t *b = &c->fbinds[bidx];
-        const rp_resource_t *r = rp_resource_find_const(c->resources, b->resource_id);
+        rp_resource_t *r = rp_resource_find(c->resources, b->resource_id);
         if (!rp_resource_live(r) || b->length != r->length || b->base != r->base) {
             rp_err(err, err_len, "bound fragment buffer resource lifetime is not live");
             return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
         }
-        if (align == 0u || (b->offset & (uint64_t)(align - 1u)) != 0u) {
+        if (align == 0u || ((b->base | b->offset) & (uint64_t)(align - 1u)) != 0u) {
             rp_err(err, err_len, "fragment buffer offset %llu is not aligned to %u",
                    (unsigned long long)b->offset, align);
             return NVMTL_AIR_RENDER_ERR_BIND_ALIGN;
@@ -1606,30 +1679,32 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
                    (unsigned long long)b->length);
             return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
         }
-        rec.fragment_binding[0] = bidx;
-        rec.fragment_resource_id[0] = b->resource_id;
-        rec.fragment_base[0] = b->base;
-        rec.fragment_offset[0] = b->offset;
-        rec.fragment_length[0] = b->length;
-        rec.fragment_required[0] = required;
+        fragment_resources[i] = r;
+        rec.fragment_binding[i] = bidx;
+        rec.fragment_resource_id[i] = b->resource_id;
+        rec.fragment_base[i] = b->base;
+        rec.fragment_offset[i] = b->offset;
+        rec.fragment_length[i] = b->length;
+        rec.fragment_required[i] = required;
     }
 
-    rp_resource_t *sampled = NULL;
-    if (p->info.ps.sample_mode) {
-        if (!c->sampled_texture_id ||
-            (p->info.ps.sample_mode == NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE && !c->sampler_bound)) {
-            rp_err(err, err_len, "required T0/S0 binding is missing");
+    rp_resource_t *sampled[NVMTL_AIR_RENDER_MAX_TEXTURES];
+    for (uint32_t i = 0; i < p->info.ps.n_textures; i++) {
+        const nvmtl_air_render_texture_t *tex = &c->textures[i];
+        if (!tex->resource_id) {
+            rp_err(err, err_len, "required fragment texture T%u is unbound", i);
             return NVMTL_AIR_RENDER_ERR_BIND_UNBOUND;
         }
-        sampled = rp_resource_find(c->resources, c->sampled_texture_id);
-        if (!rp_resource_live(sampled)) return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
-        rec.sampled_texture_id = sampled->id;
-        rec.sampled_texture_base = sampled->base;
-        rec.sampled_texture_length = sampled->length;
-        rec.sampled_texture_width = c->sampled_texture_width;
-        rec.sampled_texture_height = c->sampled_texture_height;
-        rec.sampled_texture_pitch = c->sampled_texture_pitch;
-        rec.sampled_texture_format = c->sampled_texture_format;
+        sampled[i] = rp_resource_find(c->resources, tex->resource_id);
+        if (!rp_resource_live(sampled[i]) || sampled[i]->base != tex->base || sampled[i]->length != tex->length)
+            return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
+        rec.textures[i] = *tex;
+    }
+    if (p->info.ps.sample_mode) {
+        if (p->info.ps.sample_mode == NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE && !c->sampler_bound) {
+            rp_err(err, err_len, "required fragment sampler S0 is unbound");
+            return NVMTL_AIR_RENDER_ERR_BIND_UNBOUND;
+        }
         if (p->info.ps.sample_mode == NVMTL_AIR_NVSC_SAMPLE_PIXEL_MODE) {
             rec.sampler = (nvmtl_g1_sampler_desc){
                 .min_filter = NVMTL_G1_FILTER_LINEAR, .mag_filter = NVMTL_G1_FILTER_LINEAR,
@@ -1644,7 +1719,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     /* Offline capture uses synthetic placement. The native bridge supplies BO VAs. */
     nvmtl_air_render_placement_t placement = {
         .target_va = NVMTL_AIR_RENDER_CAPTURE_TARGET_VA,
-        .sampled_texture_va = 0x20000000ull,
+        .sampled_texture_va = {0x20000000ull, 0x30000000ull},
         .sample_table_va = 0x10060000ull,
         .vs_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_VS,
         .ps_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_PS,
@@ -1656,7 +1731,8 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     };
     for (uint32_t i = 0; i < rec.vertex_buffer_count; i++)
         placement.vertex_va[i] = rec.vertex_buffers[i].base + rec.vertex_buffers[i].offset;
-    placement.fragment_va = rec.fragment_base[0] + rec.fragment_offset[0];
+    for (uint32_t i = 0; i < rec.fragment_buffer_count; i++)
+        placement.fragment_va[i] = rec.fragment_base[i] + rec.fragment_offset[i];
     if (rec.load_action == NVMTL_AIR_RENDER_LOAD_CLEAR ||
         p->info.vs.scratch_bytes_per_wave || p->info.ps.scratch_bytes_per_wave) {
         placement.scratch_va = NVMTL_AIR_RENDER_CAPTURE_SCRATCH_VA;
@@ -1667,16 +1743,14 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
 
     /* Pin the draw resources and pipeline for the command lifetime. */
     tr->refs++;
-    if (sampled) sampled->refs++;
+    for (uint32_t i = 0; i < p->info.ps.n_textures; i++)
+        sampled[i]->refs++;
     for (uint32_t i = 0; i < rec.vertex_buffer_count; i++)
         vertex_resources[i]->refs++;
     for (uint32_t i = 0; i < p->info.vs.num_inputs; i++)
         attribute_resources[i]->refs++;
-    if (p->info.has_fragment_buffer) {
-        rp_resource_t *fr = rp_resource_find(c->resources, rec.fragment_resource_id[0]);
-        if (!fr) return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
-        fr->refs++;
-    }
+    for (uint32_t i = 0; i < rec.fragment_buffer_count; i++)
+        fragment_resources[i]->refs++;
     rp_pipeline_retain(p);
     const uint32_t at = c->draw_count;
     c->records[at] = rec;
@@ -1716,6 +1790,7 @@ static int rp_pipeline_identity_equal(const nvmtl_air_render_pipeline_info_t *a,
            a->vs.scratch_bytes_per_wave == b->vs.scratch_bytes_per_wave &&
            a->ps.num_inputs == b->ps.num_inputs &&
            a->ps.sample_mode == b->ps.sample_mode &&
+           a->ps.n_textures == b->ps.n_textures &&
            a->ps.spi_ps_input_cntl_count == b->ps.spi_ps_input_cntl_count &&
            a->ps.spi_ps_input_ena == b->ps.spi_ps_input_ena &&
            a->ps.spi_ps_input_addr == b->ps.spi_ps_input_addr &&
@@ -1730,6 +1805,10 @@ static int rp_pipeline_identity_equal(const nvmtl_air_render_pipeline_info_t *a,
            a->vertex_buffer_type_size == b->vertex_buffer_type_size &&
            a->vertex_buffer_type_align == b->vertex_buffer_type_align &&
            a->has_fragment_buffer == b->has_fragment_buffer &&
+           a->ps.n_buffers == b->ps.n_buffers &&
+           memcmp(a->ps.buffer_binding, b->ps.buffer_binding, sizeof a->ps.buffer_binding) == 0 &&
+           memcmp(a->ps.buffer_type_size, b->ps.buffer_type_size, sizeof a->ps.buffer_type_size) == 0 &&
+           memcmp(a->ps.buffer_type_align, b->ps.buffer_type_align, sizeof a->ps.buffer_type_align) == 0 &&
            a->fragment_buffer_binding == b->fragment_buffer_binding &&
            a->fragment_buffer_type_size == b->fragment_buffer_type_size &&
            a->fragment_buffer_type_align == b->fragment_buffer_type_align &&
@@ -1821,6 +1900,10 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
                 }
             }
         }
+        if (r->fragment_buffer_count != p->info.ps.n_buffers) {
+            rp_err(err, err_len, "draw %u fragment buffer count changed", d);
+            return NVMTL_AIR_RENDER_ERR_CAPTURE_INVALID;
+        }
         for (uint32_t i = 0; i < r->fragment_buffer_count; i++) {
             const rp_resource_t *fr =
                 rp_resource_find_const(c->resources, r->fragment_resource_id[i]);
@@ -1829,18 +1912,23 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
                 rp_err(err, err_len, "draw %u fragment buffer %u resource lifetime expired", d, i);
                 return NVMTL_AIR_RENDER_ERR_RESOURCE_LIFETIME;
             }
-            if (r->fragment_offset[i] > r->fragment_length[i] ||
+            const uint32_t align = p->info.ps.buffer_type_align[i];
+            if (r->fragment_binding[i] != p->info.ps.buffer_binding[i] ||
+                ((r->fragment_base[i] | r->fragment_offset[i]) & (align - 1u)) != 0u ||
+                r->fragment_required[i] != p->info.ps.buffer_type_size[i] ||
+                r->fragment_offset[i] > r->fragment_length[i] ||
                 r->fragment_required[i] > r->fragment_length[i] - r->fragment_offset[i]) {
                 rp_err(err, err_len, "draw %u fragment buffer %u bounds are invalid", d, i);
                 return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
             }
         }
-        if (p->info.ps.sample_mode) {
-            const rp_resource_t *texture = rp_resource_find_const(c->resources, r->sampled_texture_id);
+        for (uint32_t i = 0; i < p->info.ps.n_textures; i++) {
+            const nvmtl_air_render_texture_t *tex = &r->textures[i];
+            const rp_resource_t *texture = rp_resource_find_const(c->resources, tex->resource_id);
             if (!rp_resource_live(texture) || !texture->refs ||
-                texture->base != r->sampled_texture_base || texture->length != r->sampled_texture_length ||
-                (uint64_t)r->sampled_texture_pitch * r->sampled_texture_height > texture->length) {
-                rp_err(err, err_len, "draw %u sampled texture lifetime or bounds are invalid", d);
+                texture->base != tex->base || texture->length != tex->length ||
+                (uint64_t)tex->pitch * tex->height * tex->layers > texture->length) {
+                rp_err(err, err_len, "draw %u texture T%u lifetime or bounds are invalid", d, i);
                 return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
             }
         }
