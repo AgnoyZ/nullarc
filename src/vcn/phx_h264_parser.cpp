@@ -481,7 +481,7 @@ int32_t H264Parser::computePicOrderCnt(const H264SliceHeader &h, const H264Sps &
 // 8.2.1.1: prevPicOrderCntMsb/Lsb advance only with a picture that is a reference (a non-reference
 // picture must not disturb them) and reset at an IDR.
 void H264Parser::advancePicOrderCntState(const H264SliceHeader &h, bool isReference) {
-    if (h.nalUnitType == 5) {
+    if (h.nalUnitType == 5 || h.mmcoResetPoc) {
         prevPicOrderCntMsb_ = 0;
         prevPicOrderCntLsb_ = 0;
         return;
@@ -494,21 +494,17 @@ void H264Parser::advancePicOrderCntState(const H264SliceHeader &h, bool isRefere
 
 // Reads the slice header again from the start, in the order of 7.3.3, up to and including
 // dec_ref_pic_marking(). `h` already holds the fields parseSliceHeader() read; this walks past the
-// rest so that dec_ref_pic_marking() is found at the right bit, and refuses on the way whatever the
-// session layer cannot decode: weighted prediction (the table is not parsed), a reference list
-// that is longer than the limits, a long-term reference and any memory management command. A
-// non-reference slice has no dec_ref_pic_marking() and is accepted once its header is complete.
-bool H264Parser::acceptRefPicMarking(const H264SliceHeader &h, const H264Pps &p, const H264Sps &s,
+// rest (including pred_weight_table() per 7.3.3.2 when weighted prediction is active) so that
+// dec_ref_pic_marking() is found at the right bit, parses MMCO op 1 (unmark short-term ref) and
+// op 5 (unmark all refs) into `h`, and refuses long-term reference commands. A non-reference slice
+// has no dec_ref_pic_marking() and is accepted once its header is complete.
+bool H264Parser::acceptRefPicMarking(H264SliceHeader &h, const H264Pps &p, const H264Sps &s,
                                      const uint8_t *rbsp, size_t size) const {
     BitReader r(rbsp, size);
     // P and SP, B, I and SI: slice_type was reduced modulo 5 by parseSliceHeader().
     const bool pShape = h.sliceType == 0 || h.sliceType == 3;
     const bool bShape = h.sliceType == 1;
     const bool iShape = h.sliceType == 2 || h.sliceType == 4;
-    if (p.weightedPredFlag && pShape)
-        return false;   // pred_weight_table() follows ref_pic_list_modification()
-    if (bShape && p.weightedBipredIdc != 0)
-        return false;
 
     (void)r.ue();   // first_mb_in_slice
     (void)r.ue();   // slice_type
@@ -529,15 +525,19 @@ bool H264Parser::acceptRefPicMarking(const H264SliceHeader &h, const H264Pps &p,
         (void)r.ue();   // redundant_pic_cnt
     if (bShape)
         r.skip(1);      // direct_spatial_mv_pred_flag
+    uint32_t numRefIdxL0ActiveMinus1 = p.numRefIdxL0DefaultActiveMinus1;
+    uint32_t numRefIdxL1ActiveMinus1 = p.numRefIdxL1DefaultActiveMinus1;
     if (pShape || bShape) {
         if (r.bit() != 0) {   // num_ref_idx_active_override_flag
             const uint32_t l0 = r.ue();
             if (r.overflowed() || l0 > 31)
                 return false;
+            numRefIdxL0ActiveMinus1 = l0;
             if (bShape) {
                 const uint32_t l1 = r.ue();
                 if (r.overflowed() || l1 > 31)
                     return false;
+                numRefIdxL1ActiveMinus1 = l1;
             }
         }
     }
@@ -558,8 +558,47 @@ bool H264Parser::acceptRefPicMarking(const H264SliceHeader &h, const H264Pps &p,
             }
         }
     }
+    // pred_weight_table() (7.3.3.2): present for P/SP with weighted_pred_flag, or B with
+    // weighted_bipred_idc == 1 (implicit weighted_bipred_idc == 2 has no table in the slice).
+    if ((p.weightedPredFlag && pShape) || (p.weightedBipredIdc == 1 && bShape)) {
+        const uint32_t chromaArrayType = s.separateColourPlaneFlag ? 0u : s.chromaFormatIdc;
+        const uint32_t lumaDenom = r.ue();
+        if (r.overflowed() || lumaDenom > 7)
+            return false;
+        if (chromaArrayType != 0) {
+            const uint32_t chromaDenom = r.ue();
+            if (r.overflowed() || chromaDenom > 7)
+                return false;
+        }
+        auto skipWeightList = [&](uint32_t activeMinus1) -> bool {
+            for (uint32_t i = 0; i <= activeMinus1; i++) {
+                if (r.bit() != 0) {   // luma_weight_lN_flag
+                    (void)r.se();     // luma_weight_lN[i]
+                    (void)r.se();     // luma_offset_lN[i]
+                }
+                if (chromaArrayType != 0) {
+                    if (r.bit() != 0) {   // chroma_weight_lN_flag
+                        (void)r.se();     // chroma_weight_lN[i][0]
+                        (void)r.se();     // chroma_offset_lN[i][0]
+                        (void)r.se();     // chroma_weight_lN[i][1]
+                        (void)r.se();     // chroma_offset_lN[i][1]
+                    }
+                }
+                if (r.overflowed())
+                    return false;
+            }
+            return !r.overflowed();
+        };
+        if (!skipWeightList(numRefIdxL0ActiveMinus1))
+            return false;
+        if (bShape && !skipWeightList(numRefIdxL1ActiveMinus1))
+            return false;
+    }
     if (r.overflowed())
         return false;
+    h.adaptiveRefPicMarking = false;
+    h.mmcoResetPoc = false;
+    h.mmcoCount = 0;
     if (h.nalRefIdc == 0)
         return true;   // no dec_ref_pic_marking() in a non-reference slice
     if (h.nalUnitType == 5) {
@@ -567,8 +606,29 @@ bool H264Parser::acceptRefPicMarking(const H264SliceHeader &h, const H264Pps &p,
         if (r.bit() != 0)
             return false;   // long_term_reference_flag
     } else {
-        if (r.bit() != 0)
-            return false;   // adaptive_ref_pic_marking_mode_flag: MMCO is not implemented
+        if (r.bit() != 0) {   // adaptive_ref_pic_marking_mode_flag
+            h.adaptiveRefPicMarking = true;
+            for (;;) {
+                const uint32_t op = r.ue();
+                if (r.overflowed())
+                    return false;
+                if (op == 0)
+                    break;
+                if (h.mmcoCount >= H264SliceHeader::kMaxMmcoCmds)
+                    return false;
+                if (op == 1) {
+                    const uint32_t diffMinus1 = r.ue();
+                    if (r.overflowed())
+                        return false;
+                    h.mmco[h.mmcoCount++] = H264MmcoCmd{1, diffMinus1};
+                } else if (op == 5) {
+                    h.mmco[h.mmcoCount++] = H264MmcoCmd{5, 0};
+                    h.mmcoResetPoc = true;
+                } else {
+                    return false;   // long-term ref MMCO ops (2, 3, 4, 6) not implemented
+                }
+            }
+        }
     }
     return !r.overflowed();
 }
@@ -630,6 +690,31 @@ void H264Parser::applySlidingWindow() {
         dpb_[oldest].isReference = false;
 }
 
+// 8.2.5.4: adaptive memory management control operations (op 1: unmark short-term ref,
+// op 5: unmark all refs). Replaces sliding-window marking when adaptive_ref_pic_marking_mode_flag=1.
+void H264Parser::applyMmco(const H264SliceHeader &h, const H264Sps &s) {
+    const uint32_t maxFrameNum = 1u << s.log2MaxFrameNum();
+    const uint32_t mask = maxFrameNum - 1u;
+    for (uint32_t c = 0; c < h.mmcoCount; c++) {
+        const H264MmcoCmd &cmd = h.mmco[c];
+        if (cmd.op == 1) {
+            const uint32_t targetFn = (h.frameNum - (cmd.arg + 1u)) & mask;
+            for (uint32_t i = 0; i < kMaxDpbSlots; i++) {
+                if (dpb_[i].inUse && dpb_[i].isReference && !dpb_[i].longTerm &&
+                    dpb_[i].frameNum == targetFn) {
+                    dpb_[i].isReference = false;
+                    break;
+                }
+            }
+        } else if (cmd.op == 5) {
+            for (uint32_t i = 0; i < kMaxDpbSlots; i++) {
+                if (dpb_[i].inUse)
+                    dpb_[i].isReference = false;
+            }
+        }
+    }
+}
+
 H264Parser::Result H264Parser::fail() {
     failed_ = true;
     haveCurrent_ = false;
@@ -687,8 +772,12 @@ H264Parser::Result H264Parser::finishPicture() {
     uint8_t slot = allocateSlot();
     if (slot >= kMaxDpbSlots)
         return fail();
-    if (pic.isReference)
-        applySlidingWindow();
+    if (pic.isReference) {
+        if (current_.adaptiveRefPicMarking)
+            applyMmco(current_, s);
+        else
+            applySlidingWindow();
+    }
     DpbEntry &e = dpb_[slot];
     e.inUse = true;
     e.isReference = pic.isReference;

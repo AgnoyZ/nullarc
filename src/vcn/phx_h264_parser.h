@@ -96,7 +96,13 @@ struct H264Pps {
 };
 
 // The first slice header of a picture: the fields every slice of the picture shares.
+struct H264MmcoCmd {
+    uint8_t op = 0;        // 1 (unmark short-term), 5 (unmark all + reset POC)
+    uint32_t arg = 0;      // difference_of_pic_nums_minus1 for op == 1
+};
+
 struct H264SliceHeader {
+    static constexpr uint32_t kMaxMmcoCmds = 16;
     uint32_t firstMbInSlice = 0;
     uint8_t sliceType = 0;          // 0 P, 1 B, 2 I (already reduced modulo 5)
     uint8_t ppsId = 0;
@@ -109,6 +115,10 @@ struct H264SliceHeader {
     uint32_t picOrderCntLsb = 0;
     int32_t deltaPicOrderCntBottom = 0;
     int32_t deltaPicOrderCnt[2] = {0, 0};
+    bool adaptiveRefPicMarking = false;
+    bool mmcoResetPoc = false;
+    uint32_t mmcoCount = 0;
+    H264MmcoCmd mmco[kMaxMmcoCmds] = {};
 };
 
 // One picture of the stream, in decode order, with the DPB state to decode it.
@@ -208,12 +218,12 @@ private:
     // and returns false for anything but: an IDR that is a short-term reference, or a non-IDR
     // reference slice with adaptive_ref_pic_marking_mode_flag == 0 (the sliding window), and for
     // weighted prediction or an out-of-range reference count override.
-    bool acceptRefPicMarking(const H264SliceHeader &h, const H264Pps &p, const H264Sps &s,
+    bool acceptRefPicMarking(H264SliceHeader &h, const H264Pps &p, const H264Sps &s,
                              const uint8_t *rbsp, size_t size) const;
     bool isNewPicture(const H264SliceHeader &h) const;
-    // Sliding window (8.2.5.3): once the DPB holds max_num_ref_frames short-term references and
-    // the picture is a reference, the oldest short-term reference stops being one.
+    // Sliding window (8.2.5.3) and adaptive MMCO op 1/5 (8.2.5.4).
     void applySlidingWindow();
+    void applyMmco(const H264SliceHeader &h, const H264Sps &s);
     uint8_t allocateSlot();
     Result finishPicture();
     Result fail();

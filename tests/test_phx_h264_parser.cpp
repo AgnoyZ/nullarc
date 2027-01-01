@@ -811,29 +811,43 @@ static void testRefusedBySpsPps() {
     CHECK(!slicesAreRefused(c));
 }
 
-// Refused in the slice header itself, in dec_ref_pic_marking() and in the weighted-prediction
-// flags of the PPS.
+// Refused in the slice header itself and in dec_ref_pic_marking().
 static void testRefusedInSlice() {
     Refused c;
     c.slices = {SliceOptions{.idr = true, .longTermRef = true}};
     CHECK(slicesAreRefused(c));
-    c = Refused{};
-    c.slices = {SliceOptions{.idr = true}, SliceOptions{.rawSliceType = 0, .frameNum = 1, .adaptiveMarking = true}};
-    CHECK(slicesAreRefused(c));
-    // Weighted prediction, explicit and implicit.
-    c = Refused{};
-    c.slices = {SliceOptions{.idr = true}, SliceOptions{.rawSliceType = 0, .frameNum = 1}};
-    c.pps.weightedPred = true;
-    CHECK(slicesAreRefused(c));
+    // Unsupported MMCO op (e.g., op=3 long-term assignment) is still refused.
+    {
+        Stream t = baseStream();
+        t.feed(sliceNal(SliceOptions{.idr = true}));
+        BitWriter w;
+        w.ue(0); w.ue(0); w.ue(0); w.bits(1, 4); w.bits(2, 4);
+        w.bit(0); w.bit(0);   // num_ref_override=0, ref_pic_list_mod_l0=0
+        w.bit(1);             // adaptive_ref_pic_marking_mode_flag=1
+        w.ue(3); w.ue(0); w.ue(0); w.ue(0);   // op=3 (long-term) + terminator
+        w.sliceData();
+        t.feed(nal(1, 1, w.out()));
+        CHECK(!t.end());
+    }
+    // Out-of-range pred_weight_table() luma_log2_weight_denom (> 7) is refused.
+    {
+        Stream t;
+        t.feed(nal(3, 7, makeSps(SpsOptions{})));
+        t.feed(nal(3, 8, makePps(PpsOptions{.weightedPred = true})));
+        t.feed(sliceNal(SliceOptions{.idr = true}));
+        BitWriter w;
+        w.ue(0); w.ue(0); w.ue(0); w.bits(1, 4); w.bits(2, 4);
+        w.bit(0); w.bit(0);   // num_ref_override=0, ref_pic_list_mod_l0=0
+        w.ue(8);              // luma_log2_weight_denom = 8 (invalid, max 7)
+        w.sliceData();
+        t.feed(nal(1, 1, w.out()));
+        CHECK(!t.end());
+    }
+    // Implicit weighted B-slice (weighted_bipred_idc == 2) has no pred_weight_table and is accepted.
     c = Refused{};
     c.slices = {SliceOptions{.idr = true},
                 SliceOptions{.nalRefIdc = 0, .rawSliceType = 1, .frameNum = 1}};
-    c.pps.weightedBipredIdc = 1;
-    CHECK(slicesAreRefused(c));
     c.pps.weightedBipredIdc = 2;
-    CHECK(slicesAreRefused(c));
-    // The same PPS with weighted_bipred_idc 0 is fine for the B picture.
-    c.pps.weightedBipredIdc = 0;
     CHECK(!slicesAreRefused(c));
     // A P picture is not affected by weighted_bipred_idc, a B picture not by weighted_pred_flag.
     c = Refused{};
@@ -1313,6 +1327,74 @@ static void testScalingListsAndSlotRelease() {
     CHECK(!parser.releaseSlot(1));   // already released
 }
 
+static void testWeightedPredAndMmco() {
+    // 1. Weighted P-slice with explicit pred_weight_table() followed by adaptive MMCO op=1.
+    {
+        Stream t;
+        t.feed(nal(3, 7, makeSps(SpsOptions{.maxNumRefFrames = 4})));
+        t.feed(nal(3, 8, makePps(PpsOptions{.weightedPred = true, .weightedBipredIdc = 2})));
+        t.feed(sliceNal(SliceOptions{.idr = true, .pocLsb = 0}));
+        // P frame_num=1 with explicit pred_weight_table() and sliding window.
+        {
+            BitWriter w;
+            w.ue(0); w.ue(0); w.ue(0); w.bits(1, 4); w.bits(2, 4);
+            w.bit(0); w.bit(0);   // num_ref_override=0, ref_pic_list_mod_l0=0
+            w.ue(2); w.ue(1);     // luma/chroma_log2_weight_denom
+            w.bit(1); w.se(4); w.se(1);                 // luma_weight_l0[0]
+            w.bit(1); w.se(2); w.se(0); w.se(2); w.se(0); // chroma_weight_l0[0]
+            w.bit(0);             // adaptive_ref_pic_marking_mode_flag=0
+            w.sliceData();
+            t.feed(nal(1, 1, w.out()));
+        }
+        // P frame_num=2 with pred_weight_table() + MMCO op=1 unmarking frame_num=0 (diff_minus1 = 2-0-1 = 1).
+        {
+            BitWriter w;
+            w.ue(0); w.ue(0); w.ue(0); w.bits(2, 4); w.bits(4, 4);
+            w.bit(0); w.bit(0);
+            w.ue(0); w.ue(0);     // denoms
+            w.bit(0); w.bit(0);   // default luma/chroma weights
+            w.bit(1);             // adaptive_ref_pic_marking_mode_flag=1
+            w.ue(1); w.ue(1);     // op=1, difference_of_pic_nums_minus1=1 -> unmark frame_num=0
+            w.ue(0);              // terminator
+            w.sliceData();
+            t.feed(nal(1, 1, w.out()));
+        }
+        // P frame_num=3: only frame_num=1 and frame_num=2 should remain as references (0 was unmarked).
+        {
+            BitWriter w;
+            w.ue(0); w.ue(0); w.ue(0); w.bits(3, 4); w.bits(6, 4);
+            w.bit(0); w.bit(0);
+            w.ue(0); w.ue(0);
+            w.bit(0); w.bit(0);
+            w.bit(0);
+            w.sliceData();
+            t.feed(nal(1, 1, w.out()));
+        }
+        CHECK(t.end() && t.pictures.size() == 4);
+        CHECK(t.pictures[3].referenceSlotCount == 2);
+        CHECK(t.pictures[3].refFrameNum[0] == 1 && t.pictures[3].refFrameNum[1] == 2);
+    }
+    // 2. MMCO op=5 unmarks all prior references and resets POC state.
+    {
+        Stream t = baseStream();
+        t.feed(sliceNal(SliceOptions{.idr = true, .pocLsb = 0}));
+        t.feed(sliceNal(SliceOptions{.rawSliceType = 0, .frameNum = 1, .pocLsb = 4}));
+        {
+            BitWriter w;
+            w.ue(0); w.ue(0); w.ue(0); w.bits(2, 4); w.bits(8, 4);
+            w.bit(0); w.bit(0);
+            w.bit(1);             // adaptive_ref_pic_marking_mode_flag=1
+            w.ue(5); w.ue(0);     // op=5 (unmark all + reset POC) + terminator
+            w.sliceData();
+            t.feed(nal(1, 1, w.out()));
+        }
+        t.feed(sliceNal(SliceOptions{.rawSliceType = 0, .frameNum = 3, .pocLsb = 2}));
+        CHECK(t.end() && t.pictures.size() == 4);
+        CHECK(t.pictures[3].referenceSlotCount == 1 && t.pictures[3].refFrameNum[0] == 2);
+        CHECK(t.pictures[3].picOrderCnt[0] == 2);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1327,6 +1409,7 @@ int main() {
     testSliceHeaderWalk();
     testRefusedBySpsPps();
     testRefusedInSlice();
+    testWeightedPredAndMmco();
     testMalformed();
     testVui();
     testPictureBoundaries();
