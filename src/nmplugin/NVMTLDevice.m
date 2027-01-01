@@ -4168,6 +4168,8 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     return [self heapAccelerationStructureSizeAndAlignWithSize:s.accelerationStructureSize];
 }
 - (BOOL)supportsBCTextureCompression {
+    // Strict linear textures do not carry GFX1103's block-compressed formats.
+    if (nvmtl_air_native_only()) return NO;
     nvmtl_capability_snapshot caps;
     if (nvmtl_vk_capability_snapshot(&caps)) {
         static int said; if (!said++) nvlog("supportsBCTextureCompression: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
@@ -4176,6 +4178,9 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     return nvmtl_cap_supports_bc_texture_compression(&caps) ? YES : NO;
 }
 - (BOOL)supports32BitFloatFiltering {
+    // This flag requires R32Float, RG32Float and RGBA32Float. Strict sampling
+    // has no RG32Float descriptor.
+    if (nvmtl_air_native_only()) return NO;
     nvmtl_capability_snapshot caps;
     if (nvmtl_vk_capability_snapshot(&caps)) {
         static int said; if (!said++) nvlog("supports32BitFloatFiltering: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
@@ -4184,6 +4189,8 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     return nvmtl_cap_supports_32bit_float_filtering(&caps) ? YES : NO;
 }
 - (BOOL)supports32BitMSAA {
+    // Strict texture allocation and render capture only carry one sample.
+    if (nvmtl_air_native_only()) return NO;
     nvmtl_capability_snapshot caps;
     if (nvmtl_vk_capability_snapshot(&caps)) {
         static int said; if (!said++) nvlog("supports32BitMSAA: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)");
@@ -4192,6 +4199,8 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     return nvmtl_cap_supports_32bit_msaa(&caps) ? YES : NO;
 }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
+    // One view is the identity path. Strict rendering has no view mappings.
+    if (nvmtl_air_native_only()) return count == 1u;
     nvmtl_capability_snapshot caps;
     if (nvmtl_vk_capability_snapshot(&caps)) {
         /* Count 1 is the identity path and needs no amplification state. */
@@ -4204,9 +4213,13 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 - (BOOL)supportsInt64 { return YES; }
 - (BOOL)isQuadDataSharingSupported { return YES; }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)p {
+    // The strict backend does not expose Metal counter sample buffers.
+    if (nvmtl_air_native_only()) return NO;
     return p == MTLCounterSamplingPointAtDrawBoundary || p == MTLCounterSamplingPointAtDispatchBoundary || p == MTLCounterSamplingPointAtBlitBoundary;
 }
-- (NSArray *)counterSets { return @[nvmtl_timestamp_counter_set()]; }
+- (NSArray *)counterSets {
+    return nvmtl_air_native_only() ? @[] : @[nvmtl_timestamp_counter_set()];
+}
 - (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)desc error:(NSError **)err {
     const NSUInteger n = desc.sampleCount;
     NSInteger code = MTLCounterSampleBufferErrorInvalid;
@@ -4241,16 +4254,31 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 }
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; if (nvmtl_air_native_only()) { int s = 0; e->_strictSync = nvmtl_native_event_create(_strictNativeCtx, 0, &s); if (!e->_strictSync) return nil; } return e; }
 - (id<MTLSharedEvent>)newSharedEvent { NVMTLSharedEvent *e = [NVMTLSharedEvent new]; e->_dev = self; if (nvmtl_air_native_only()) { int s = 0; e->_strictSync = nvmtl_native_event_create(_strictNativeCtx, 1, &s); if (!e->_strictSync) return nil; } return e; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport {
+    // Tier 1 is the lowest public tier. Strict shader capture requires a
+    // validated direct ABI and cannot promise Tier 2 indexed bindings.
+    return nvmtl_air_native_only() ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
+}
 - (BOOL)supportsFamily:(MTLGPUFamily)f {
+    // The native device uses the existing desktop compatibility families.
     switch ((NSInteger)f) {
-        case MTLGPUFamilyMac2: case MTLGPUFamilyCommon1: case MTLGPUFamilyCommon2: case MTLGPUFamilyCommon3: return YES;
-        case 2001 : return YES;
-        case 5001 : return YES;
+        case MTLGPUFamilyMac1: case MTLGPUFamilyMac2:
+        case MTLGPUFamilyCommon1: case MTLGPUFamilyCommon2: case MTLGPUFamilyCommon3:
+        case MTLGPUFamilyMetal3: return YES;
         default: return NO;
     }
 }
-- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { return fs >= 10000 && fs <= 10005; }
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs {
+    if (fs == MTLFeatureSet_macOS_ReadWriteTextureTier2)
+        return [self readWriteTextureSupport] == MTLReadWriteTextureTier2;
+    return fs >= MTLFeatureSet_macOS_GPUFamily1_v1 && fs <= MTLFeatureSet_macOS_GPUFamily2_v1;
+}
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+// The system GL renderer queries these private selectors after loading its shaders.
+- (BOOL)supports32bpcMSAATextures { return [self supports32BitMSAA]; }
+- (BOOL)supportsTexture2DMultisampleArray { return NO; }
+- (BOOL)supportsArgumentBuffersTier2 { return [self argumentBuffersSupport] == MTLArgumentBuffersTier2; }
+#endif
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)hd {
     if (!hd || !hd.size) { nvlog("newHeapWithDescriptor: no size"); return nil; }
     NVMTLHeap *h = [NVMTLHeap new];
@@ -4372,6 +4400,7 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 }
 
 - (BOOL)nvmtlSampleCountOK:(NSUInteger)n {
+    if (nvmtl_air_native_only()) return n == 1u;
     nvmtl_capability_snapshot caps;
     if (nvmtl_vk_capability_snapshot(&caps)) {
         static int said; if (!said++) nvlog("supportsTextureSampleCount:%lu: the RADV capability snapshot is unavailable - answering NO (UNKNOWN)", (unsigned long)n);
@@ -4417,7 +4446,10 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
     return 256;
 }
 
-- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport {
+    // Strict compute capture currently rejects texture bindings.
+    return nvmtl_air_native_only() ? MTLReadWriteTextureTierNone : MTLReadWriteTextureTier2;
+}
 
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)areProgrammableSamplePositionsSupported {
@@ -4429,7 +4461,7 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 }
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
 #if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
-    (void)positions; (void)count;
+    if (positions && count == 1u) positions[0] = (MTLSamplePosition){0.5f, 0.5f};
 #else
     nvmtl_sample_pattern p;
     if (!positions || count > UINT32_MAX || nvmtl_vk_sample_positions_default((uint32_t)count, &p)) return;
@@ -4453,9 +4485,6 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 }
 
 - (MTLArchitecture *)architecture {
-#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
-    return nil;
-#else
     id cached = objc_getAssociatedObject(self, _cmd);
     if (cached) return cached;
     Class ac = objc_getClass("MTLArchitecture");
@@ -4465,6 +4494,9 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
         if (!said++) nvlog("architecture: MTLArchitecture%s unavailable on this macOS - answering nil (UNKNOWN)", ac ? "'s _name ivar" : "");
         return nil;
     }
+#if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
+    NSString *s = @"gfx1103";
+#else
     NSMutableString *s = [NSMutableString stringWithString:@"nvk_"];
     int gap = 1;
     for (const char *p = nvmtl_vk_device_name(); *p; p++) {
@@ -4473,18 +4505,19 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
         if (alnum) { if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a'); [s appendFormat:@"%c", c]; gap = 0; }
         else if (!gap) { [s appendString:@"_"]; gap = 1; }
     }
+#endif
     id a = [[ac alloc] init];
     if (!a) { static int said; if (!said++) nvlog("architecture: [MTLArchitecture alloc] init failed - answering nil (UNKNOWN)"); return nil; }
     object_setIvar(a, nv, (__bridge id)CFBridgingRetain([s copy]));
     objc_setAssociatedObject(self, _cmd, a, OBJC_ASSOCIATION_RETAIN);
     nvlog("architecture -> %s", [s UTF8String]);
     return a;
-#endif
 }
 
 - (NSUInteger)maxTextureLayers {
 #if defined(NVMTL_NATIVE_STANDALONE) && NVMTL_NATIVE_STANDALONE
-    return _strictNativeCaps.max_texture_layers;
+    // The GFX1103 texture layout and strict allocator allow 2048 array layers.
+    return 2048u;
 #else
     uint32_t l = 0; nvmtl_vk_limits(&l, NULL, NULL, NULL, NULL); return l;
 #endif
