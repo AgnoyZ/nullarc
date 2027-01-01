@@ -269,11 +269,14 @@ extern id gNVMTLMainDevice;
 @interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableArray *_allocs; } @end
 @interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; nvmtl_native_sync_resource *_strictSync; } @end
 @interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; nvmtl_native_sync_resource *_strictSync; } @end
+NVMTLTexture *nvmtl_strict_texture_layout(MTLTextureDescriptor *d);
+
 @interface NVMTLHeap : NSObject <MTLHeap> {
   @public id<MTLDevice> _dev; NSUInteger _size; NSUInteger _used;
   MTLStorageMode _storage; MTLCPUCacheMode _cache; NSString *_label;
   nvk_heap _hm; MTLHeapType _type; nvmtl_native_heap_resource *_strictHeap;
 }
+- (void)nvmtlReleaseStrictAllocation:(uint32_t)allocation length:(NSUInteger)length;
 - (void)nvmtlReleaseSubAllocation:(NSUInteger)bytes;
 - (void)nvmtlGiveRange:(NSUInteger)off length:(NSUInteger)len;
 @end

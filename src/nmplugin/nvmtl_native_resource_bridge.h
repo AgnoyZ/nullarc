@@ -77,6 +77,8 @@ int nvmtl_native_caps_supports_texture_sample_count(const nvmtl_native_device_ca
 int nvmtl_native_caps_supports_vertex_amplification_count(const nvmtl_native_device_caps *caps, uint32_t count);
 int nvmtl_native_caps_supports_pixel_format(const nvmtl_native_device_caps *caps, uint32_t pixel_format, uint32_t usage);
 nvmtl_native_resource *nvmtl_native_resource_buffer_create(nvmtl_strict_device_ctx_t *, uint64_t, uint32_t, int *);
+nvmtl_native_resource *nvmtl_native_resource_iosurface_share(nvmtl_strict_device_ctx_t *c,
+    uint32_t id, uint64_t size, const nvmtl_native_iosurface_layout *layout, int *status);
 nvmtl_native_resource *nvmtl_native_resource_iosurface_create(nvmtl_strict_device_ctx_t *, uint32_t, uint64_t, uint64_t, uint32_t, int *);
 nvmtl_native_resource *nvmtl_native_resource_texture_create(nvmtl_strict_device_ctx_t *, const nvmtl_native_texture_desc *, int *);
 void nvmtl_native_resource_retain(nvmtl_native_resource *);
@@ -88,7 +90,10 @@ nvmtl_native_heap_resource *nvmtl_native_heap_create(nvmtl_strict_device_ctx_t *
 void nvmtl_native_heap_release(nvmtl_native_heap_resource *);
 int nvmtl_native_heap_alloc(nvmtl_native_heap_resource *, uint64_t, uint32_t, uint32_t, nvmtl_native_heap_alloc_info *);
 int nvmtl_native_heap_alloc_placement(nvmtl_native_heap_resource *, uint64_t, uint64_t, uint32_t, uint32_t, nvmtl_native_heap_alloc_info *);
+nvmtl_native_resource *nvmtl_native_resource_alias(const nvmtl_native_resource *, uint64_t, uint64_t);
+nvmtl_native_resource *nvmtl_native_heap_resource_alias(const nvmtl_native_heap_resource *, const nvmtl_native_heap_alloc_info *);
 int nvmtl_native_heap_free(nvmtl_native_heap_resource *, uint32_t, uint64_t);
+uint64_t nvmtl_native_heap_max_available(nvmtl_native_heap_resource *, uint32_t);
 nvmtl_native_sync_resource *nvmtl_native_event_create(nvmtl_strict_device_ctx_t *, int, int *);
 void nvmtl_native_sync_release(nvmtl_native_sync_resource *);
 int nvmtl_native_sync_get(const nvmtl_native_sync_resource *, nvmtl_native_sync_info *);

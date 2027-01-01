@@ -20,6 +20,7 @@
  * translator or Vulkan/RADV fallback is attempted.
  */
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -390,6 +391,7 @@ nvmtl_strict_device_ctx_t *wp_d_create_render_context(nvmtl_native_mock_transpor
 
 typedef struct {
     uint64_t vs[3], fs, table_va;
+    uint64_t color_va;
     nullarc_air_nir_vertex_input_desc table[32];
     uint32_t gs_count, draws;
     uint32_t sample_table[16];
@@ -436,6 +438,12 @@ static int observe_render_submit(void *ctx, nvmtl_native_queue_kind kind, uint64
             }
         }
         if (opcode == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) s->draws++;
+        if (opcode == NVMTL_GFX11_PKT3_SET_CONTEXT_REG && n == 3u) {
+            if (pm4[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_R_028C60_CB_COLOR0_BASE))
+                s->color_va = (s->color_va & (UINT64_MAX << 40u)) | ((uint64_t)pm4[i + 2u] << 8u);
+            else if (pm4[i + 1u] == NVMTL_GFX11_CTX_IDX(NVMTL_R_028E40_CB_COLOR0_BASE_EXT))
+                s->color_va = (s->color_va & ((UINT64_C(1) << 40u) - 1u)) | ((uint64_t)pm4[i + 2u] << 40u);
+        }
         if (opcode == NVMTL_GFX11_PKT3_SET_SH_REG && n >= 4u) {
             const uint32_t *data = pm4 + i + 2u;
             if (pm4[i + 1u] == NVMTL_GFX11_SH_IDX(NVMTL_R_00B230_SPI_SHADER_USER_DATA_GS_0) &&
@@ -538,6 +546,221 @@ static uint64_t private_texture_va(id<MTLTexture> texture, nvmtl_native_mock_tra
     CHECK(!t->_strictMem && !info.cpu_ptr && bo && !bo->cpu_ptr);
     CHECK(bo && (bo->flags & NVMTL_NATIVE_BO_VRAM) && !(bo->flags & NVMTL_NATIVE_BO_CPU_MAPPED));
     return info.gpu_va;
+}
+
+static nvmtl_native_resource_info texture_backing(id<MTLTexture> texture)
+{
+    nvmtl_native_resource_info info = {0};
+    CHECK(texture && nvmtl_native_resource_get(((NVMTLTexture *)texture)->_strictResource, &info) == 0);
+    return info;
+}
+
+static id<MTLTexture> make_surface_target(id dev)
+{
+    NSDictionary *properties = @{
+        (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @32,
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @256,
+        (id)kIOSurfaceAllocSize: @8192, (id)kIOSurfacePixelFormat: @0x42475241u,
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    CHECK(surface != NULL);
+    if (!surface) return nil;
+    MTLTextureDescriptor *desc = make_tex_desc(64u, 32u, MTLPixelFormatBGRA8Unorm);
+    desc.storageMode = MTLStorageModeManaged;
+    desc.usage = MTLTextureUsageUnknown;
+    CHECK([dev newTextureWithDescriptor:desc iosurface:surface plane:1u] == nil);
+    id<MTLTexture> texture = [dev newTextureWithDescriptor:desc iosurface:surface plane:0u];
+    CHECK(texture && texture.iosurface == surface && texture.storageMode == MTLStorageModeManaged);
+    CFRelease(surface);
+    return texture;
+}
+
+static void test_managed_storage(id dev, id<MTLCommandQueue> queue, nvmtl_native_mock_transport *mock)
+{
+    const unsigned live = mock->live_bos;
+    @autoreleasepool {
+        const MTLTextureType types[] = { MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D,
+            MTLTextureType2DArray, MTLTextureType3D, MTLTextureTypeCube };
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (unsigned i = 0; i < sizeof types / sizeof types[0]; i++) {
+            const MTLTextureType type = types[i];
+            const BOOL array = type == MTLTextureType1DArray || type == MTLTextureType2DArray;
+            const BOOL volume = type == MTLTextureType3D;
+            const BOOL oneD = type == MTLTextureType1D || type == MTLTextureType1DArray;
+            const NSUInteger slice = array ? 1u : type == MTLTextureTypeCube ? 5u : 0u;
+            MTLTextureDescriptor *desc = make_tex_desc(4u, oneD ? 1u : 4u, MTLPixelFormatRGBA16Float);
+            desc.textureType = type;
+            desc.storageMode = MTLStorageModeManaged;
+            desc.arrayLength = array ? 2u : 1u;
+            desc.depth = volume ? 3u : 1u;
+            desc.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> texture = [dev newTextureWithDescriptor:desc];
+            nvmtl_native_resource_info info = texture_backing(texture);
+            CHECK(texture.storageMode == MTLStorageModeManaged && info.cpu_ptr &&
+                  (info.flags & NVMTL_NATIVE_BO_CPU_MAPPED));
+            const MTLRegion region = MTLRegionMake3D(1u, oneD ? 0u : 1u, volume ? 1u : 0u,
+                2u, oneD ? 1u : 2u, volume ? 2u : 1u);
+            uint64_t input[8], output[8] = {0};
+            for (unsigned j = 0; j < 8u; j++) input[j] = UINT64_C(0x0102030405060708) + j;
+            const NSUInteger row = region.size.width * sizeof input[0];
+            const NSUInteger image = row * region.size.height;
+            [texture replaceRegion:region mipmapLevel:0 slice:slice withBytes:input bytesPerRow:row bytesPerImage:image];
+            [texture getBytes:output bytesPerRow:row bytesPerImage:image fromRegion:region mipmapLevel:0 slice:slice];
+            CHECK(memcmp(input, output, image * region.size.depth) == 0);
+            [blit synchronizeTexture:texture slice:slice level:0];
+        }
+        id<MTLBuffer> buffer = [dev newBufferWithLength:256u options:MTLResourceStorageModeManaged];
+        CHECK(buffer.storageMode == MTLStorageModeManaged && buffer.contents != NULL);
+        [blit synchronizeResource:buffer];
+        [blit endEncoding];
+        table_commit(cb, MTLCommandBufferStatusCompleted);
+        dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+
+        MTLTextureDescriptor *invalid = make_tex_desc(4u, 4u, MTLPixelFormatBGRA8Unorm);
+        invalid.storageMode = (MTLStorageMode)99u;
+        CHECK([dev newTextureWithDescriptor:invalid] == nil);
+        invalid.storageMode = MTLStorageModeMemoryless;
+        CHECK([dev newTextureWithDescriptor:invalid] == nil);
+        id<MTLCommandBuffer> bad = [queue commandBuffer];
+        CHECK([bad renderCommandEncoderWithDescriptor:make_pass((id<MTLTexture>)[NVMTLTexture new],
+            MTLLoadActionDontCare, MTLStoreActionStore)] == nil);
+        CHECK([bad.error.localizedDescription containsString:@"color attachment has no native BO"]);
+        table_commit(bad, MTLCommandBufferStatusError);
+    }
+    CHECK_EQ(mock->live_bos, live);
+    puts("EVIDENCE_OBJC_RENDER managed_lut_shapes=6 managed_sync=1 invalid_storage_refused=1 unbacked_attachment_refused=1");
+}
+
+static void draw_backed_target(id dev, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipeline,
+    id<MTLTexture> target, nvmtl_native_mock_transport *mock, uint64_t expectedVA)
+{
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:
+        make_pass(target, MTLLoadActionDontCare, MTLStoreActionStore)];
+    CHECK(enc && expectedVA);
+    [enc setRenderPipelineState:pipeline];
+    for (unsigned i = 0; i < 4u; i++) {
+        id<MTLBuffer> buffer = [dev newBufferWithLength:256u options:0];
+        if (i < 3u) [enc setVertexBuffer:buffer offset:0 atIndex:i];
+        else [enc setFragmentBuffer:buffer offset:0 atIndex:0];
+    }
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    const unsigned before = mock->total_submits;
+    table_commit(cb, MTLCommandBufferStatusCompleted);
+    CHECK_EQ(mock->total_submits, before + 1u);
+    CHECK_EQ(submitted[before].color_va, expectedVA);
+    CHECK_EQ(submitted[before].draws, 1u);
+    dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+}
+
+static void test_backed_targets(id dev, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipeline,
+    nvmtl_native_mock_transport *mock, nvmtl_native_device *native)
+{
+    const unsigned live = mock->live_bos;
+    @autoreleasepool {
+        id<MTLTexture> surface = make_surface_target(dev);
+        nvmtl_native_resource_info info = texture_backing(surface);
+        const nvmtl_native_mock_bo *bo = nvmtl_native_mock_find_bo_va(mock, info.gpu_va);
+        CHECK(bo && bo->surface_id == IOSurfaceGetID(surface.iosurface) && (bo->flags & NVMTL_NATIVE_BO_IOSURFACE));
+        uint32_t pixel = 0x12345678u, output = 0;
+        const MTLRegion region = MTLRegionMake2D(2u, 3u, 1u, 1u);
+        [surface replaceRegion:region mipmapLevel:0 withBytes:&pixel bytesPerRow:sizeof pixel];
+        [surface getBytes:&output bytesPerRow:sizeof output fromRegion:region mipmapLevel:0];
+        CHECK_EQ(output, pixel);
+        draw_backed_target(dev, queue, pipeline, surface, mock, info.gpu_va);
+        id<MTLTexture> view = [surface newTextureViewWithPixelFormat:surface.pixelFormat];
+        CHECK_EQ(texture_backing(view).handle, info.handle);
+        surface = nil;
+        draw_backed_target(dev, queue, pipeline, view, mock, info.gpu_va);
+    }
+    CHECK_EQ(mock->live_bos, live);
+
+    @autoreleasepool {
+        MTLTextureDescriptor *desc = make_tex_desc(64u, 32u, MTLPixelFormatBGRA8Unorm);
+        desc.storageMode = MTLStorageModeManaged;
+        desc.textureType = MTLTextureType2DArray;
+        desc.arrayLength = 2u;
+        desc.usage |= MTLTextureUsagePixelFormatView;
+        id<MTLTexture> array = [dev newTextureWithDescriptor:desc];
+        const nvmtl_native_resource_info info = texture_backing(array);
+        id<MTLTexture> view = [array newTextureViewWithPixelFormat:desc.pixelFormat textureType:MTLTextureType2D
+            levels:NSMakeRange(0, 1) slices:NSMakeRange(1, 1)];
+        CHECK(view.storageMode == MTLStorageModeManaged && view.parentTexture == array);
+        CHECK_EQ(texture_backing(view).handle, info.handle);
+        CHECK_EQ(texture_backing(view).gpu_va, info.gpu_va + 8192u);
+        draw_backed_target(dev, queue, pipeline, view, mock, info.gpu_va + 8192u);
+        view = nil;
+        CHECK_EQ(texture_backing(array).handle, info.handle);
+
+        desc.storageMode = MTLStorageModePrivate;
+        desc.textureType = MTLTextureType2D;
+        desc.arrayLength = 1u;
+        id<MTLTexture> parent = [dev newTextureWithDescriptor:desc];
+        uint64_t parentVA = private_texture_va(parent, mock);
+        view = [parent newTextureViewWithPixelFormat:desc.pixelFormat];
+        parent = nil;
+        draw_backed_target(dev, queue, pipeline, view, mock, parentVA);
+
+        desc.storageMode = MTLStorageModeManaged;
+        id<MTLBuffer> buffer = [dev newBufferWithLength:9216u options:MTLResourceStorageModeManaged];
+        const uint64_t bufferVA = buffer_va(buffer);
+        id<MTLTexture> alias = [buffer newTextureWithDescriptor:desc offset:1024u bytesPerRow:256u];
+        CHECK(alias.buffer == buffer && alias.bufferOffset == 1024u);
+        CHECK_EQ(texture_backing(alias).gpu_va, bufferVA + 1024u);
+        buffer = nil;
+        draw_backed_target(dev, queue, pipeline, alias, mock, bufferVA + 1024u);
+
+        MTLHeapDescriptor *heapDesc = [MTLHeapDescriptor new];
+        heapDesc.type = MTLHeapTypePlacement;
+        heapDesc.storageMode = MTLStorageModeManaged;
+        heapDesc.size = 9471u;
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:heapDesc];
+        CHECK(heap);
+        CHECK_EQ([heap maxAvailableSizeWithAlignment:256u], 9216u);
+        CHECK([heap newBufferWithLength:1u options:MTLResourceStorageModeManaged offset:9216u] == nil);
+        nvmtl_native_resource_info placedInfo;
+        @autoreleasepool {
+            id<MTLTexture> placed = [heap newTextureWithDescriptor:desc offset:1024u];
+            placedInfo = texture_backing(placed);
+            CHECK(placed.heap == heap && placed.heapOffset == 1024u);
+            CHECK_EQ(heap.usedSize, 8192u);
+            [placed makeAliasable];
+            CHECK(!placed.isAliasable && heap.usedSize == 8192u);
+            nvmtl_native_bo_info heapBO = {0};
+            CHECK_EQ(nvmtl_native_device_bo_get(native, placedInfo.handle, &heapBO), 0);
+            draw_backed_target(dev, queue, pipeline, placed, mock, heapBO.gpu_va + 1024u);
+            CHECK_EQ(nvmtl_native_device_bo_pin(native, placedInfo.handle), 0);
+            CHECK_EQ(nvmtl_native_device_bo_pin(native, placedInfo.handle), 0);
+        }
+        CHECK_EQ(heap.usedSize, 0u);
+        CHECK([heap newTextureWithDescriptor:desc offset:1024u] == nil);
+        CHECK_EQ(nvmtl_native_device_bo_unpin(native, placedInfo.handle), 0);
+        CHECK([heap newTextureWithDescriptor:desc offset:1024u] == nil);
+        CHECK_EQ(nvmtl_native_device_bo_unpin(native, placedInfo.handle), 0);
+        CHECK_EQ([heap maxAvailableSizeWithAlignment:256u], 9216u);
+        @autoreleasepool {
+            id<MTLTexture> placed = [heap newTextureWithDescriptor:desc offset:1024u];
+            CHECK_EQ(texture_backing(placed).gpu_va, placedInfo.gpu_va);
+        }
+        CHECK_EQ(heap.usedSize, 0u);
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        @autoreleasepool {
+            id<MTLBuffer> range = [heap newBufferWithLength:256u options:MTLResourceStorageModeManaged offset:512u];
+            CHECK(range && [heap maxAvailableSizeWithAlignment:256u] == 8448u);
+            [blit fillBuffer:range range:NSMakeRange(0u, 256u) value:0xA5u];
+        }
+        [blit endEncoding];
+        CHECK([heap newBufferWithLength:256u options:MTLResourceStorageModeManaged offset:512u] == nil);
+        table_commit(cb, MTLCommandBufferStatusCompleted);
+        dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+        CHECK([heap newBufferWithLength:256u options:MTLResourceStorageModeManaged offset:512u] != nil);
+    }
+    CHECK_EQ(mock->live_bos, live);
+    puts("EVIDENCE_OBJC_RENDER iosurface_fill=1 view_release_orders=2 managed_render=1 buffer_offset=1024 heap_offset=1024 heap_retirement=1");
 }
 
 static void test_private_blits(id dev, id<MTLCommandQueue> queue, nvmtl_native_mock_transport *mock)
@@ -752,18 +975,28 @@ static void test_sample_draws(id dev, id<MTLCommandQueue> queue, nvmtl_native_mo
         CHECK([dev newSamplerStateWithDescriptor:sd] == nil);
 
         const int loads = atomic_load(&g_dlopen_calls);
-        for (unsigned run = 0; run < 10u; run++) @autoreleasepool {
+        for (unsigned run = 0; run < 11u; run++) @autoreleasepool {
+            const BOOL iosurface = run == 10u;
             const BOOL pixel = run == 1u || run == 3u;
-            const BOOL valid = run < 4u;
+            const BOOL valid = run < 4u || iosurface;
             const unsigned before = (unsigned)mock->total_submits;
             MTLTextureDescriptor *desc = make_tex_desc(16u, 8u, MTLPixelFormatBGRA8Unorm);
-            desc.storageMode = run & 2u ? MTLStorageModePrivate : MTLStorageModeShared;
+            desc.storageMode = iosurface ? MTLStorageModeManaged :
+                (run & 2u ? MTLStorageModePrivate : MTLStorageModeShared);
             desc.usage = run == 9u ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
             id<MTLTexture> source = [dev newTextureWithDescriptor:desc];
             nvmtl_native_resource_info info = {0};
             CHECK(source && nvmtl_native_resource_get(((NVMTLTexture *)source)->_strictResource, &info) == 0);
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLRenderCommandEncoder> enc = native_encoder(dev, cb, pipeline[pixel], MTLLoadActionDontCare);
+            id<MTLTexture> target = iosurface ? make_surface_target(dev) : nil;
+            id<MTLRenderCommandEncoder> enc;
+            if (iosurface) {
+                enc = [cb renderCommandEncoderWithDescriptor:make_pass(target, MTLLoadActionDontCare, MTLStoreActionStore)];
+                CHECK(enc != nil);
+                [enc setRenderPipelineState:pipeline[pixel]];
+            } else {
+                enc = native_encoder(dev, cb, pipeline[pixel], MTLLoadActionDontCare);
+            }
             uint64_t vertex_va[3];
             for (unsigned i = 0; i < 3u; i++) {
                 id<MTLBuffer> buffer = [dev newBufferWithLength:128u options:0];
@@ -783,6 +1016,7 @@ static void test_sample_draws(id dev, id<MTLCommandQueue> queue, nvmtl_native_mo
             CHECK_EQ(mock->total_submits, before + valid);
             if (valid) {
                 const render_submission *s = &submitted[before];
+                if (iosurface) CHECK_EQ(s->color_va, texture_backing(target).gpu_va);
                 CHECK_EQ(s->draws, 1u);
                 CHECK_EQ(s->gs_count, 10u);
                 for (unsigned i = 0; i < 3u; i++) CHECK_EQ(s->vs[i], vertex_va[i]);
@@ -807,6 +1041,7 @@ static void test_sample_draws(id dev, id<MTLCommandQueue> queue, nvmtl_native_mo
     }
     CHECK_EQ(mock->live_bos, live);
     puts("EVIDENCE_OBJC_RENDER sampled_draws=4 refused_draws=6 nvsc_cold_warm_equal=1 preflight_compiler_loads=0");
+    puts("EVIDENCE_OBJC_RENDER iosurface_sampled_draw=1 managed_lut_sample=1");
 }
 
 static void test_native_render_submission(id dev, id<MTLFunction> interp_fragment)
@@ -956,6 +1191,9 @@ static void test_native_render_submission(id dev, id<MTLFunction> interp_fragmen
         dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
         test_private_blits(dev, queue, mock);
         test_sample_draws(dev, queue, mock, direct_vs);
+        test_managed_storage(dev, queue, mock);
+        test_backed_targets(dev, queue, direct, mock,
+            (nvmtl_native_device *)nvmtl_strict_device_ctx_native_device(context));
     }
     CHECK_EQ(mock->live_bos, 0u);
     nvmtl_strict_device_ctx_destroy(context);

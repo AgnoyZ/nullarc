@@ -82,10 +82,10 @@ static int rp_format_g1(uint32_t fmt, nvmtl_g1_pixel_format *out)
     }
 }
 
-static uint32_t rp_canonical_pitch(uint32_t width)
+static int rp_pitch_valid(uint32_t width, uint32_t pitch)
 {
-    if (width > 0x3FFFFFFFu) return 0u;
-    return ((width * 4u) + 255u) & ~255u;
+    return pitch % NVMTL_G1_SURF_PITCH_ALIGN == 0u &&
+        pitch >= (uint64_t)width * 4u && pitch / 4u <= NVMTL_G1_SURF_MAX_DIM;
 }
 
 /* ---- NVSC graphics stage parser ---- */
@@ -880,10 +880,8 @@ int nvmtl_air_render_capture_begin_pass(nvmtl_air_render_capture_t *c,
         rp_err(err, err_len, "render target dimensions are outside the GFX11 2D limits");
         return NVMTL_AIR_RENDER_ERR_TARGET_DIM;
     }
-    const uint32_t want_pitch = rp_canonical_pitch(width);
-    if (want_pitch == 0u || pitch != want_pitch) {
-        rp_err(err, err_len, "render target pitch 0x%x is not the canonical 256B-aligned pitch 0x%x",
-               pitch, want_pitch);
+    if (!rp_pitch_valid(width, pitch)) {
+        rp_err(err, err_len, "render target pitch 0x%x is invalid for width %u", pitch, width);
         return NVMTL_AIR_RENDER_ERR_TARGET_PITCH;
     }
     if (load_action != NVMTL_AIR_RENDER_LOAD_DONT_CARE &&
@@ -1162,8 +1160,12 @@ int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
             return NVMTL_AIR_RENDER_ERR_RESOURCE;
         if (!rp_format_g1(format, &gfmt) || !width || !height ||
             width > NVMTL_G1_SURF_MAX_DIM || height > NVMTL_G1_SURF_MAX_DIM ||
-            pitch != rp_canonical_pitch(width) || (uint64_t)pitch * height > r->length)
+            !rp_pitch_valid(width, pitch) || (r->base & (NVMTL_G1_SURF_VA_ALIGN - 1u)) ||
+            (uint64_t)pitch * height > r->length)
             return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
+        if (r->base >= c->target_base ? r->base - c->target_base < (uint64_t)c->target_pitch * c->target_height
+                                     : c->target_base - r->base < (uint64_t)pitch * height)
+            return NVMTL_AIR_RENDER_ERR_RESOURCE;
     }
     c->sampled_texture_id = id;
     c->sampled_texture_width = width;
@@ -1605,6 +1607,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
         sampled = rp_resource_find(c->resources, c->sampled_texture_id);
         if (!rp_resource_live(sampled)) return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
         rec.sampled_texture_id = sampled->id;
+        rec.sampled_texture_base = sampled->base;
         rec.sampled_texture_length = sampled->length;
         rec.sampled_texture_width = c->sampled_texture_width;
         rec.sampled_texture_height = c->sampled_texture_height;
@@ -1814,7 +1817,7 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
         if (p->info.ps.sample_mode) {
             const rp_resource_t *texture = rp_resource_find_const(c->resources, r->sampled_texture_id);
             if (!rp_resource_live(texture) || !texture->refs ||
-                texture->length != r->sampled_texture_length ||
+                texture->base != r->sampled_texture_base || texture->length != r->sampled_texture_length ||
                 (uint64_t)r->sampled_texture_pitch * r->sampled_texture_height > texture->length) {
                 rp_err(err, err_len, "draw %u sampled texture lifetime or bounds are invalid", d);
                 return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;

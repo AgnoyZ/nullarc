@@ -338,7 +338,10 @@ def audit_sources(failures: list[str]) -> None:
             failures.append(f"strict ObjC render wiring missing token: {tok!r}")
     if "if (_strictMemOwned && _strictMem) free(_strictMem);" not in main_m:
         failures.append("strict texture dealloc must free host backing")
-    if "memcpy((uint8_t *)_strictMem + (region.origin.y + yy) * _strictPitch" not in main_m:
+    texture_copy = main_m.partition("- (void)strictCopyRegion:")[2].partition("- (void)getBytes:")[0]
+    texture_offset = "(region.origin.y + yy) * _strictPitch + planeOffset + x"
+    if (f"memcpy((uint8_t *)base + {texture_offset}," not in texture_copy or
+            f"(const uint8_t *)base + {texture_offset}, rowBytes" not in texture_copy):
         failures.append("texture strict accessors must copy host backing through the canonical pitch")
     for tok in ("nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances",
                 "nvmtl_vk_pipeline_create_rt(vf->_spirv.bytes",
