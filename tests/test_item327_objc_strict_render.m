@@ -1200,7 +1200,9 @@ static void test_coredisplay(id dev, id<MTLCommandQueue> queue, nvmtl_native_moc
     uint32_t all_features = 31u;
     [values setConstantValue:&all_features type:MTLDataTypeUInt atIndex:0];
     [values setConstantValue:&all_features type:MTLDataTypeUInt atIndex:1];
-    CHECK(![lib newFunctionWithName:@"GPUPass" constantValues:values error:&error] && error);
+    id<MTLFunction> full = [lib newFunctionWithName:@"GPUPass" constantValues:values error:&error];
+    CHECK(full && !error);
+    if (full) CHECK(![((NVMTLFunction *)full)->_spirv isEqualToData:serialized[0]]);
     [values setConstantValue:&zero type:MTLDataTypeUInt atIndex:0];
     [values setConstantValue:&zero type:MTLDataTypeUInt atIndex:1];
     setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
