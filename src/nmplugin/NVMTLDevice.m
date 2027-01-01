@@ -1291,7 +1291,8 @@ static id<MTLTexture> nvmtl_strict_new_texture(NVMTLDevice *device, MTLTextureDe
     }
     if ((!isPrivate && !d.usage) ||
         (d.usage & ~(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) != 0u ||
-        (!isPrivate && type2d && (!(d.usage & MTLTextureUsageRenderTarget) || (d.usage & MTLTextureUsageShaderWrite)))) {
+        (!isPrivate && type2d && (!(d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) ||
+                                   (d.usage & MTLTextureUsageShaderWrite)))) {
         nvlog("newTextureWithDescriptor(strict): unsupported usage 0x%lx", (unsigned long)d.usage);
         return nil;
     }
@@ -3449,7 +3450,8 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
         return nvmtl_fail(err, @"strict AIR render pipeline refused: unsupported or missing vertex descriptor layout");
     }
     ps->_strictUsesCapturedDraw = info.vs.num_inputs != 0u ||
-        (info.vs.n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS && info.has_fragment_buffer);
+        (info.vs.n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS &&
+         (info.has_fragment_buffer || info.ps.sample_mode));
     ps->_strictSubmitPipeline = NULL;
     NVMTLDevice *nativeDevice = (NVMTLDevice *)gNVMTLMainDevice;
     if (!ps->_strictUsesCapturedDraw && nativeDevice && nativeDevice->_strictNativeCtx) {
@@ -3882,6 +3884,26 @@ static NVMTLWsSamplerCacheHolder *nvmtl_ws_sampler_holder(void) {
 }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)sd {
+    if (nvmtl_air_native_only()) {
+        if (!sd || !sd.normalizedCoordinates || sd.minFilter > MTLSamplerMinMagFilterLinear ||
+            sd.magFilter > MTLSamplerMinMagFilterLinear || sd.mipFilter != MTLSamplerMipFilterNotMipmapped ||
+            sd.sAddressMode != MTLSamplerAddressModeClampToEdge ||
+            sd.tAddressMode != MTLSamplerAddressModeClampToEdge ||
+            sd.rAddressMode != MTLSamplerAddressModeClampToEdge ||
+            sd.compareFunction != MTLCompareFunctionNever || sd.maxAnisotropy != 1u ||
+            sd.lodMinClamp != 0.0f || !(sd.lodMaxClamp >= 0.0f))
+            return nil;
+        NVMTLSamplerState *s = [NVMTLSamplerState new];
+        s->_strictSampler = YES;
+        s->_strictSamplerDesc = (nvmtl_g1_sampler_desc){
+            .min_filter = sd.minFilter == MTLSamplerMinMagFilterLinear ? NVMTL_G1_FILTER_LINEAR : NVMTL_G1_FILTER_NEAREST,
+            .mag_filter = sd.magFilter == MTLSamplerMinMagFilterLinear ? NVMTL_G1_FILTER_LINEAR : NVMTL_G1_FILTER_NEAREST,
+            .address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE, .address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE,
+            .max_anisotropy = 1u,
+        };
+        s->_label = [sd.label copy];
+        return s;
+    }
     if (nvmtl_vk_init()) return nil;
     // WindowServer: every sampler filters linearly. Liquid Glass came out in 4-pixel blocks - its quarter-resolution
     // backdrop reached the panel through a nearest sampler in CoreAnimation's fixed_frag_lpf_cpf (the uber shader reads

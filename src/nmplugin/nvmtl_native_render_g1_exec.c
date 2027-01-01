@@ -1596,7 +1596,22 @@ static nvmtl_g1_exec_status g1_emit_ps_user_data_for_draw(nvmtl_gfx11_ib *ib,
         }
     }
 
-    if (have_tex && aux && aux->emit_inline_tex_sgprs) {
+    if (aux && aux->ps_table_only) {
+        if (d->pipeline.archetype != NVMTL_G1_SHADER_AIR_NIR_GFX ||
+            !ps->has_textures || ps->user_sgpr_count != 2u ||
+            d->n_frag_textures != 1u || d->n_frag_samplers != 1u ||
+            aux->emit_inline_tex_sgprs || aux->ps_ubo_va ||
+            !g1_is_valid_va_span(aux->set0_table_va, 64u, 64u) ||
+            !set0_cursor || set0_rem < 64u || !set0_used_out)
+            return NVMTL_G1_EXEC_ERR_SHADER_META;
+        memset(set0_cursor, 0, 64u);
+        memcpy(set0_cursor, t_desc, sizeof t_desc);
+        memcpy(set0_cursor + sizeof t_desc, s_desc, sizeof s_desc);
+        *set0_used_out = 64u;
+        ud[0] = (uint32_t)aux->set0_table_va;
+        ud[1] = (uint32_t)(aux->set0_table_va >> 32);
+        cnt = 2u;
+    } else if (have_tex && aux && aux->emit_inline_tex_sgprs) {
         /* G0.5 direct-SGPR textured PS layout: [0..7] T#, [8..11] S#. */
         memcpy(&ud[0], t_desc, sizeof t_desc);
         memcpy(&ud[8], s_desc, sizeof s_desc);

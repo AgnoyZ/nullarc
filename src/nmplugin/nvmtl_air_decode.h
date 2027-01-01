@@ -846,6 +846,7 @@ typedef struct {
 #define NVMTL_AIR_SEM_INST_CALL_ARG_EXT 16u
 #define NVMTL_AIR_SEM_INST_SHUFFLEVECTOR 19u
 #define NVMTL_AIR_SEM_INST_FBINOP 20u
+#define NVMTL_AIR_SEM_INST_SAMPLE_COLOR 21u
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
@@ -990,6 +991,7 @@ typedef struct {
     uint32_t global_count;
     nvmtl_air_sem_global_t globals[NVMTL_AIR_SEM_MAX_GLOBALS];
     uint32_t func_count;
+    uint32_t fragment_sample_mode; /* guarded sampled fragment body and sampler */
     uint32_t declaration_count;    /* strictly validated function declarations */
     nvmtl_air_sem_function_t functions[NVMTL_AIR_SEM_MAX_FUNCTION_DEFS];
     uint32_t inst_overflow_count;
@@ -1157,17 +1159,36 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
 #define NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO   8u
 #define NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI 256u
 #define NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL      512u
+#define NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE 1024u
 #define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | \
                                               NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS | \
                                               NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | \
                                               NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI | \
-                                              NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL)
+                                              NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE)
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
                                  uint32_t flags,
                                  nvmtl_air_decode_info_t *info,
                                  nvmtl_air_sem_module_t *mod,
                                  nvmtl_air_decode_error_t *err);
+
+/* Decode a bounded fragment sample body, including any static sampler data.
+ * The caller still validates the entry identity and stage binding metadata. */
+enum {
+    NVMTL_AIR_FRAGMENT_SAMPLE_BOUND = 1u,
+    NVMTL_AIR_FRAGMENT_SAMPLE_PIXEL = 2u,
+};
+static inline int nvmtl_air_fragment_sample_decode(const uint8_t *air, size_t air_size,
+                                                   nvmtl_air_decode_info_t *info,
+                                                   nvmtl_air_sem_module_t *mod,
+                                                   nvmtl_air_decode_error_t *err)
+{
+    const int status = nvmtl_air_decode_semantic_ex(air, air_size,
+        NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO |
+        NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE, info, mod, err);
+    return status;
+}
 
 /*
  * Emit the canonical LLVM-IR-text subset for a module produced by

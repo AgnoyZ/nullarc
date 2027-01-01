@@ -42,7 +42,8 @@ void nvlog(const char *fmt, ...);
 #include "nvmtl_air_strict_compile.h"
 #include "nvmtl_native_resource_bridge.h"
 #include "nvmtl_native_render_g1_exec.h"
-#include "item327_air_fixture.h"
+#include "item327_sample_fixture.h"
+#include "nvmtl_pm4_gfx11_tex.h"
 #include "item327_interpolation_ref.h"
 
 /* ---- instrumented external loader / subprocess boundary ---- */
@@ -391,11 +392,12 @@ typedef struct {
     uint64_t vs[3], fs, table_va;
     nullarc_air_nir_vertex_input_desc table[32];
     uint32_t gs_count, draws;
+    uint32_t sample_table[16];
     uint8_t positions[36];
 } render_submission;
-static render_submission submitted[32];
+static render_submission submitted[48];
 static unsigned fail_at_submit;
-static struct { uint64_t src, dst; unsigned packets; } blits[32];
+static struct { uint64_t src, dst; unsigned packets; } blits[48];
 
 static uint64_t pm4_address(const uint32_t *words)
 {
@@ -460,6 +462,9 @@ static int observe_render_submit(void *ctx, nvmtl_native_queue_kind kind, uint64
         }
         if (mock->total_submits == 1u) CHECK(nvmtl_native_mock_find_bo_va(mock, submitted[0].table_va));
     }
+    const nvmtl_native_mock_bo *sample = nvmtl_native_mock_find_bo_va(mock, s->fs);
+    if (sample && sample->cpu_ptr && sample->size >= sizeof s->sample_table)
+        memcpy(s->sample_table, sample->cpu_ptr, sizeof s->sample_table);
     if (fail_at_submit && mock->total_submits == fail_at_submit) return NVMTL_NATIVE_ERR_TRANSPORT;
     return nvmtl_native_mock_ops(mock).submit_ib(ctx, kind, ib_va, dwords, fence_va, seq, id_out);
 }
@@ -682,6 +687,128 @@ static void test_private_blits(id dev, id<MTLCommandQueue> queue, nvmtl_native_m
     puts("EVIDENCE_OBJC_RENDER private_texture_blits=pass live_mock_bos_recovered=1");
 }
 
+static void check_sample_preflight(const char *cache)
+{
+    const int loads = atomic_load(&g_dlopen_calls);
+    for (unsigned i = 0; i < 5u; i++) {
+        fixture_t fx;
+        build_sample_fixture(&fx, i == 0u, i == 1u ? 1u : 0u, i == 0u, i == 2u);
+        if (i == 3u) fx.data[0] ^= 1u;
+        const uint32_t stage = i == 4u ? NVMTL_AIR_GATEWAY_STAGE_VERTEX : NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
+        nvmtl_air_strict_compile_result_t r;
+        CHECK(nvmtl_air_strict_compile_expected(fx.data, fx.size, stage, "sample_fragment", cache, 0u, &r) < 0);
+        CHECK_EQ(atomic_load(&g_dlopen_calls), loads);
+        nvmtl_air_strict_compile_result_free(&r);
+    }
+}
+
+static id<MTLFunction> sample_function(id dev, const char *cache, BOOL pixel)
+{
+    fixture_t fx;
+    build_sample_fixture(&fx, pixel, 0u, 0, 0);
+    uint8_t *bytes[2] = {0};
+    size_t size[2] = {0};
+    for (unsigned i = 0; i < 2u; i++) {
+        nvmtl_air_strict_compile_result_t r;
+        const int rc = nvmtl_air_strict_compile_expected(fx.data, fx.size, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+            "sample_fragment", cache, 0u, &r);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(r.text.diag.cache_lookup, i ? NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT : NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
+        CHECK_EQ(r.graphics.wave_size, 32u);
+        if (rc == 0) CHECK_EQ(nvmtl_air_strict_compile_serialize(&r, &bytes[i], &size[i]), 0);
+        nvmtl_air_strict_compile_result_free(&r);
+    }
+    CHECK(bytes[0] && bytes[1] && size[0] == size[1] && memcmp(bytes[0], bytes[1], size[0]) == 0);
+    free(bytes[0]);
+    free(bytes[1]);
+    NSError *err = nil;
+    id<MTLLibrary> lib = load_fixture_library(dev, &fx, &err);
+    id<MTLFunction> fn = [lib newFunctionWithName:@"sample_fragment"];
+    CHECK(fn && !err);
+    return fn;
+}
+
+static void test_sample_draws(id dev, id<MTLCommandQueue> queue, nvmtl_native_mock_transport *mock,
+                              id<MTLFunction> vertex)
+{
+    const char *cache = getenv("NVMTL_AIRCACHE");
+    check_sample_preflight(cache);
+    const unsigned live = mock->live_bos;
+    @autoreleasepool {
+        id<MTLRenderPipelineState> pipeline[2];
+        for (unsigned pixel = 0; pixel < 2u; pixel++) {
+            NSError *err = nil;
+            id<MTLFunction> fragment = sample_function(dev, cache, pixel);
+            pipeline[pixel] = [dev newRenderPipelineStateWithDescriptor:make_pipe_desc(vertex, fragment) error:&err];
+            CHECK(pipeline[pixel] && !err);
+            if (!pipeline[pixel]) { fprintf(stderr, "sample PSO: %s%c", err.localizedDescription.UTF8String, 10); return; }
+        }
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        id<MTLSamplerState> sampler = [dev newSamplerStateWithDescriptor:sd];
+        CHECK(sampler);
+        sd.sAddressMode = MTLSamplerAddressModeRepeat;
+        CHECK([dev newSamplerStateWithDescriptor:sd] == nil);
+
+        const int loads = atomic_load(&g_dlopen_calls);
+        for (unsigned run = 0; run < 10u; run++) @autoreleasepool {
+            const BOOL pixel = run == 1u || run == 3u;
+            const BOOL valid = run < 4u;
+            const unsigned before = (unsigned)mock->total_submits;
+            MTLTextureDescriptor *desc = make_tex_desc(16u, 8u, MTLPixelFormatBGRA8Unorm);
+            desc.storageMode = run & 2u ? MTLStorageModePrivate : MTLStorageModeShared;
+            desc.usage = run == 9u ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
+            id<MTLTexture> source = [dev newTextureWithDescriptor:desc];
+            nvmtl_native_resource_info info = {0};
+            CHECK(source && nvmtl_native_resource_get(((NVMTLTexture *)source)->_strictResource, &info) == 0);
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = native_encoder(dev, cb, pipeline[pixel], MTLLoadActionDontCare);
+            uint64_t vertex_va[3];
+            for (unsigned i = 0; i < 3u; i++) {
+                id<MTLBuffer> buffer = [dev newBufferWithLength:128u options:0];
+                vertex_va[i] = buffer_va(buffer);
+                [enc setVertexBuffer:buffer offset:0u atIndex:i];
+            }
+            if (run != 4u) [enc setFragmentTexture:source atIndex:run == 6u ? 1u : 0u];
+            if (!pixel && run != 5u) {
+                id<MTLSamplerState> binding = run == 8u ? (id<MTLSamplerState>)[NVMTLSamplerState new] : sampler;
+                [enc setFragmentSamplerState:binding atIndex:run == 7u ? 1u : 0u];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            source = nil;
+            if (valid) CHECK(nvmtl_native_mock_find_bo_va(mock, info.gpu_va));
+            table_commit(cb, valid ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError);
+            CHECK_EQ(mock->total_submits, before + valid);
+            if (valid) {
+                const render_submission *s = &submitted[before];
+                CHECK_EQ(s->draws, 1u);
+                CHECK_EQ(s->gs_count, 10u);
+                for (unsigned i = 0; i < 3u; i++) CHECK_EQ(s->vs[i], vertex_va[i]);
+                CHECK(s->fs && !(s->fs & 63u) && s->fs != info.gpu_va);
+                uint32_t expected[16] = {0};
+                const nvmtl_gfx11_tex2d_linear_desc tex = {
+                    info.gpu_va, info.size, NVMTL_GFX11_TEX_FMT_BGRA8_UNORM, 16u, 8u, 256u,
+                };
+                CHECK_EQ(nvmtl_pm4_write_gfx11_tex2d_linear(&tex, expected), 0);
+                const nvmtl_g1_sampler_desc samp = {
+                    .min_filter = NVMTL_G1_FILTER_LINEAR, .mag_filter = NVMTL_G1_FILTER_LINEAR,
+                    .address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE, .address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE,
+                    .max_anisotropy = 1u, .unnormalized_coords = pixel,
+                };
+                CHECK_EQ(nvmtl_g1_exec_encode_sampler_desc(&samp, expected + 8), NVMTL_G1_EXEC_OK);
+                CHECK(memcmp(s->sample_table, expected, sizeof expected) == 0);
+                CHECK(!nvmtl_native_mock_find_bo_va(mock, s->fs));
+            }
+            dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+        }
+        CHECK_EQ(atomic_load(&g_dlopen_calls), loads);
+    }
+    CHECK_EQ(mock->live_bos, live);
+    puts("EVIDENCE_OBJC_RENDER sampled_draws=4 refused_draws=6 nvsc_cold_warm_equal=1 preflight_compiler_loads=0");
+}
+
 static void test_native_render_submission(id dev, id<MTLFunction> interp_fragment)
 {
     CHECK_EQ(wp_d_test_lifecycle(), 0);
@@ -828,6 +955,7 @@ static void test_native_render_submission(id dev, id<MTLFunction> interp_fragmen
         CHECK_EQ(submitted[base].fs, vas[3]);
         dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
         test_private_blits(dev, queue, mock);
+        test_sample_draws(dev, queue, mock, direct_vs);
     }
     CHECK_EQ(mock->live_bos, 0u);
     nvmtl_strict_device_ctx_destroy(context);
@@ -1112,7 +1240,7 @@ int main(int argc, char **argv)
             t = make_tex_desc(TW, TH, MTLPixelFormatRGBA16Float);
             CHECK([dev newTextureWithDescriptor:t] == nil);
             t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
-            t.usage = MTLTextureUsageShaderRead;
+            t.usage = MTLTextureUsageShaderWrite;
             CHECK([dev newTextureWithDescriptor:t] == nil);
         }
         {
@@ -1518,11 +1646,11 @@ int main(int argc, char **argv)
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setFragmentBytes:patp length:16 atIndex:2];
                      });
-            neg_case(dev, qObj, psoObj, "fragment texture bindings are not supported", "fragment texture",
+            neg_case(dev, qObj, psoObj, "invalid T0 texture binding", "fragment texture",
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setFragmentTexture:texObj atIndex:0];
                      });
-            neg_case(dev, qObj, psoObj, "fragment sampler bindings are not supported", "fragment sampler",
+            neg_case(dev, qObj, psoObj, "invalid S0 sampler binding", "fragment sampler",
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setFragmentSamplerState:[NVMTLSamplerState new] atIndex:0];
                      });

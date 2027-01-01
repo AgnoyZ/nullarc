@@ -563,7 +563,7 @@ int main(int argc, char **argv)
             t = make_tex_desc(TW, TH, MTLPixelFormatRGBA16Float);
             CHECK([dev newTextureWithDescriptor:t] == nil);
             t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
-            t.usage = MTLTextureUsageShaderRead;
+            t.usage = MTLTextureUsageShaderWrite;
             CHECK([dev newTextureWithDescriptor:t] == nil);
             t = make_tex_desc(TW, TH, MTLPixelFormatBGRA8Unorm);
             t.storageMode = MTLStorageModePrivate;
@@ -891,11 +891,11 @@ int main(int argc, char **argv)
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setFragmentBytes:patp length:16 atIndex:2];
                      });
-            neg_case(dev, qObj, psoObj, "fragment texture bindings are not supported", "fragment texture",
+            neg_case(dev, qObj, psoObj, "invalid T0 texture binding", "fragment texture",
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setFragmentTexture:texObj atIndex:0];
                      });
-            neg_case(dev, qObj, psoObj, "fragment sampler bindings are not supported", "fragment sampler",
+            neg_case(dev, qObj, psoObj, "invalid S0 sampler binding", "fragment sampler",
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setFragmentSamplerState:[NVMTLSamplerState new] atIndex:0];
                      });

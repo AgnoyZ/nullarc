@@ -293,9 +293,13 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
         rp_err(err, err_len, "graphics NVSC ISA failed the s_endpgm/instruction-size gate");
         return NVMTL_AIR_RENDER_ERR_NVSC_ISA;
     }
-    if (info->desc_table_sgpr_offset != NVMTL_AIR_NIR_GFX_SGPR_NONE ||
-        info->has_discard != 0u || info->has_textures != 0u ||
-        info->n_textures != 0u || info->n_samplers != 0u) {
+    info->sample_mode = nvmtl_air_nvsc_sample_mode((const char *)text_ptr, (size_t)text_len64);
+    const uint32_t sampled = info->sample_mode != 0u;
+    if (info->desc_table_sgpr_offset != (sampled ? 0u : NVMTL_AIR_NIR_GFX_SGPR_NONE) ||
+        info->has_discard != 0u || info->has_textures != sampled ||
+        info->n_textures != sampled || info->n_samplers != sampled ||
+        (sampled && (stage != NVMTL_AIR_RENDER_STAGE_FRAGMENT || info->n_buffers != 0u ||
+                     info->num_inputs != 1u || info->user_sgprs != 2u))) {
         rp_err(err, err_len,
                "graphics NVSC declares an unsupported descriptor table, discard or texture");
         return NVMTL_AIR_RENDER_ERR_NVSC_LAYOUT;
@@ -367,7 +371,7 @@ static int rp_parse_stage(const uint8_t *nvsc, size_t nvsc_len,
             }
         } else {
             if (info->spi_ps_input_cntl_count != 1u ||
-                info->user_sgprs != 2u * info->n_buffers ||
+                info->user_sgprs != 2u * (info->n_buffers + sampled) ||
                 info->spi_ps_input_ena != 0x00000002u ||
                 info->spi_ps_input_addr != 0x00000002u ||
                 info->spi_ps_in_control != 0x00008001u ||
@@ -586,22 +590,23 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
                               info.ps.num_inputs == 1u &&
                               info.ps.n_buffers == 0u &&
                               info.ps.n_arg_slots == 0u &&
-                              info.ps.user_sgprs == 0u &&
+                              info.ps.user_sgprs == (info.ps.sample_mode ? 2u : 0u) &&
+                              (!info.ps.sample_mode || info.vs.num_inputs != 0u) &&
                               info.ps.spi_ps_input_ena == 0x00000002u &&
                               info.ps.spi_ps_input_addr == 0x00000002u &&
                               info.ps.spi_ps_in_control == 0x00008001u &&
                               info.ps.spi_baryc_cntl == 0x00020000u);
     const int direct_iface = (info.vs.n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS &&
                               vs_exports == 1u && ps_inputs == 1u &&
-                              info.ps.n_buffers == 1u && info.ps.buffer_binding[0] == 0u);
+                              (info.ps.sample_mode ||
+                               (info.ps.n_buffers == 1u && info.ps.buffer_binding[0] == 0u)));
     if (!legacy_iface && !interp_iface && !direct_iface) {
         free(vs_isa);
         free(ps_isa);
         rp_err(err, err_len, "graphics VS/PS stage interface or binding combination is unsupported");
         return NVMTL_AIR_RENDER_ERR_PIPELINE_INTERFACE;
     }
-    if (info.vs.has_textures != 0u || info.ps.has_textures != 0u ||
-        info.ps.n_scalars != 0u ||
+    if (info.ps.n_scalars != 0u ||
         info.ps.n_buffers > 1u) {
         free(vs_isa);
         free(ps_isa);
@@ -692,6 +697,11 @@ struct nvmtl_air_render_capture {
     rp_binding_t fbinds[NVMTL_AIR_RENDER_MAX_BINDINGS];
     rp_binding_t attribute_binds[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
     uint32_t attribute_strides[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
+    uint64_t sampled_texture_id;
+    uint32_t sampled_texture_width, sampled_texture_height;
+    uint32_t sampled_texture_pitch, sampled_texture_format;
+    nvmtl_g1_sampler_desc sampler;
+    int sampler_bound;
     int pass_begin;
     int ended;
     uint64_t target_rid;
@@ -1138,6 +1148,51 @@ const uint8_t *nvmtl_air_render_pipeline_isa(const nvmtl_air_render_pipeline_t *
     return NULL;
 }
 
+int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
+                                        uint32_t index, uint64_t id, uint32_t width,
+                                        uint32_t height, uint32_t pitch, uint32_t format)
+{
+    if (!c) return NVMTL_AIR_RENDER_ERR_ARG;
+    if (!c->pass_begin || c->ended) return NVMTL_AIR_RENDER_ERR_ORDER;
+    if (index != 0u) return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
+    if (id) {
+        nvmtl_g1_pixel_format gfmt;
+        const rp_resource_t *r = rp_resource_find_const(c->resources, id);
+        if (!rp_resource_live(r) || id == c->target_rid)
+            return NVMTL_AIR_RENDER_ERR_RESOURCE;
+        if (!rp_format_g1(format, &gfmt) || !width || !height ||
+            width > NVMTL_G1_SURF_MAX_DIM || height > NVMTL_G1_SURF_MAX_DIM ||
+            pitch != rp_canonical_pitch(width) || (uint64_t)pitch * height > r->length)
+            return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
+    }
+    c->sampled_texture_id = id;
+    c->sampled_texture_width = width;
+    c->sampled_texture_height = height;
+    c->sampled_texture_pitch = pitch;
+    c->sampled_texture_format = format;
+    return NVMTL_AIR_RENDER_OK;
+}
+
+int nvmtl_air_render_capture_bind_sampler(nvmtl_air_render_capture_t *c,
+                                        uint32_t index, const nvmtl_g1_sampler_desc *sampler)
+{
+    if (!c) return NVMTL_AIR_RENDER_ERR_ARG;
+    if (!c->pass_begin || c->ended) return NVMTL_AIR_RENDER_ERR_ORDER;
+    if (index != 0u) return NVMTL_AIR_RENDER_ERR_BIND_INDEX;
+    if (sampler) {
+        if ((sampler->min_filter != NVMTL_G1_FILTER_LINEAR && sampler->min_filter != NVMTL_G1_FILTER_NEAREST) ||
+            (sampler->mag_filter != NVMTL_G1_FILTER_LINEAR && sampler->mag_filter != NVMTL_G1_FILTER_NEAREST) ||
+            sampler->address_u != NVMTL_G1_WRAP_CLAMP_TO_EDGE ||
+            sampler->address_v != NVMTL_G1_WRAP_CLAMP_TO_EDGE ||
+            sampler->max_anisotropy != 1u || sampler->unnormalized_coords ||
+            sampler->compare_enable || sampler->custom_border_color)
+            return NVMTL_AIR_RENDER_ERR_RESOURCE;
+        c->sampler = *sampler;
+    }
+    c->sampler_bound = sampler != NULL;
+    return NVMTL_AIR_RENDER_OK;
+}
+
 int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
                                   const nvmtl_air_render_placement_t *placement,
                                   char *err, size_t err_len)
@@ -1209,8 +1264,25 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
     draw.vertex_or_index_count = 3u;
     draw.instance_count = 1u;
     draw.n_vertex_buffers = 0u;
-    draw.n_frag_textures = 0u;
-    draw.n_frag_samplers = 0u;
+    if (rec->pipeline.ps.sample_mode) {
+        nvmtl_g1_pixel_format format;
+        if (!rec->sampled_texture_id || rec->sampled_texture_id == rec->target_resource_id ||
+            placement->sampled_texture_va == placement->target_va ||
+            !rp_format_g1(rec->sampled_texture_format, &format)) {
+            rp_err(err, err_len, "sampled fragment requires a distinct supported texture");
+            return NVMTL_AIR_RENDER_ERR_RESOURCE;
+        }
+        draw.n_frag_textures = 1u;
+        draw.n_frag_samplers = 1u;
+        draw.frag_textures[0] = (nvmtl_g1_surface_desc){
+            .vmid_b_va = placement->sampled_texture_va, .alloc_bytes = rec->sampled_texture_length,
+            .width = rec->sampled_texture_width, .height = rec->sampled_texture_height,
+            .row_pitch_bytes = rec->sampled_texture_pitch, .mip_count = 1u,
+            .array_length = 1u, .sample_count = 1u, .format = format,
+            .tiling = NVMTL_G1_TILING_LINEAR_BUFFER, .tex_type = NVMTL_G1_TEX_2D,
+        };
+        draw.frag_samplers[0] = rec->sampler;
+    }
     draw.has_viewport = rec->has_viewport ? 1 : 0;
     if (rec->has_viewport) {
         draw.viewport.origin_x = rec->viewport[0];
@@ -1231,6 +1303,10 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
 
     nvmtl_g1_exec_draw_aux aux;
     memset(&aux, 0, sizeof aux);
+    if (rec->pipeline.ps.sample_mode) {
+        aux.ps_table_only = 1;
+        aux.set0_table_va = placement->sample_table_va;
+    }
     if (rec->vertex_buffer_count == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS) {
         for (uint32_t i = 0; i < rec->vertex_buffer_count; i++)
             aux.vs_direct_buffer_va[i] = placement->vertex_va[i];
@@ -1292,6 +1368,10 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
     input.gate = &gate;
     input.pass = &pass;
     input.draw_aux = &aux;
+    if (rec->pipeline.ps.sample_mode) {
+        input.set0_cpu_buf = rec->sample_table;
+        input.set0_cpu_cap = sizeof rec->sample_table;
+    }
     input.shaders = &shaders;
     input.attr_ring_va = placement->attr_ring_va;
     input.attr_ring_bytes = placement->attr_ring_bytes;
@@ -1311,7 +1391,8 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
         eres.ib_dwords_written != (uint32_t)ib.ndw ||
         eres.verdict.fallback_mask != NVMTL_G1_FB_NONE ||
         !eres.verdict.eligible || !eres.verdict.execute_native ||
-        eres.draws_emitted == 0u || eres.emitted_attr_ring != 1) {
+        eres.draws_emitted == 0u || eres.emitted_attr_ring != 1 ||
+        eres.set0_bytes_written != (rec->pipeline.ps.sample_mode ? sizeof rec->sample_table : 0u)) {
         rp_err(err, err_len,
                "native render package preparation refused: %s (mask=0x%llx draws=%u)",
                nvmtl_g1_exec_status_name(est),
@@ -1514,9 +1595,37 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
         rec.fragment_required[0] = required;
     }
 
+    rp_resource_t *sampled = NULL;
+    if (p->info.ps.sample_mode) {
+        if (!c->sampled_texture_id ||
+            (p->info.ps.sample_mode == NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE && !c->sampler_bound)) {
+            rp_err(err, err_len, "required T0/S0 binding is missing");
+            return NVMTL_AIR_RENDER_ERR_BIND_UNBOUND;
+        }
+        sampled = rp_resource_find(c->resources, c->sampled_texture_id);
+        if (!rp_resource_live(sampled)) return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
+        rec.sampled_texture_id = sampled->id;
+        rec.sampled_texture_length = sampled->length;
+        rec.sampled_texture_width = c->sampled_texture_width;
+        rec.sampled_texture_height = c->sampled_texture_height;
+        rec.sampled_texture_pitch = c->sampled_texture_pitch;
+        rec.sampled_texture_format = c->sampled_texture_format;
+        if (p->info.ps.sample_mode == NVMTL_AIR_NVSC_SAMPLE_PIXEL_MODE) {
+            rec.sampler = (nvmtl_g1_sampler_desc){
+                .min_filter = NVMTL_G1_FILTER_LINEAR, .mag_filter = NVMTL_G1_FILTER_LINEAR,
+                .address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE, .address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE,
+                .max_anisotropy = 1u, .unnormalized_coords = 1,
+            };
+        } else {
+            rec.sampler = c->sampler;
+        }
+    }
+
     /* Offline capture uses synthetic placement. The native bridge supplies BO VAs. */
     nvmtl_air_render_placement_t placement = {
         .target_va = NVMTL_AIR_RENDER_CAPTURE_TARGET_VA,
+        .sampled_texture_va = 0x20000000ull,
+        .sample_table_va = 0x10060000ull,
         .vs_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_VS,
         .ps_isa_va = NVMTL_AIR_RENDER_CAPTURE_ISA_VA_PS,
         .table_va = rp_vertex_input_table_va(c->draw_count),
@@ -1536,8 +1645,9 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     const int encoded = nvmtl_air_render_encode_draw(&rec, &placement, err, err_len);
     if (encoded != NVMTL_AIR_RENDER_OK) return encoded;
 
-    /* Pin the target, required stage buffers and pipeline for the command lifetime. */
+    /* Pin the draw resources and pipeline for the command lifetime. */
     tr->refs++;
+    if (sampled) sampled->refs++;
     for (uint32_t i = 0; i < rec.vertex_buffer_count; i++)
         vertex_resources[i]->refs++;
     for (uint32_t i = 0; i < p->info.vs.num_inputs; i++)
@@ -1585,6 +1695,7 @@ static int rp_pipeline_identity_equal(const nvmtl_air_render_pipeline_info_t *a,
            a->vs.vs_has_attr_ring == b->vs.vs_has_attr_ring &&
            a->vs.scratch_bytes_per_wave == b->vs.scratch_bytes_per_wave &&
            a->ps.num_inputs == b->ps.num_inputs &&
+           a->ps.sample_mode == b->ps.sample_mode &&
            a->ps.spi_ps_input_cntl_count == b->ps.spi_ps_input_cntl_count &&
            a->ps.spi_ps_input_ena == b->ps.spi_ps_input_ena &&
            a->ps.spi_ps_input_addr == b->ps.spi_ps_input_addr &&
@@ -1698,6 +1809,15 @@ int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
                 r->fragment_required[i] > r->fragment_length[i] - r->fragment_offset[i]) {
                 rp_err(err, err_len, "draw %u fragment buffer %u bounds are invalid", d, i);
                 return NVMTL_AIR_RENDER_ERR_BIND_BOUNDS;
+            }
+        }
+        if (p->info.ps.sample_mode) {
+            const rp_resource_t *texture = rp_resource_find_const(c->resources, r->sampled_texture_id);
+            if (!rp_resource_live(texture) || !texture->refs ||
+                texture->length != r->sampled_texture_length ||
+                (uint64_t)r->sampled_texture_pitch * r->sampled_texture_height > texture->length) {
+                rp_err(err, err_len, "draw %u sampled texture lifetime or bounds are invalid", d);
+                return NVMTL_AIR_RENDER_ERR_BIND_LIFETIME;
             }
         }
         if (r->pm4_dwords == 0u || r->pm4_dwords > NVMTL_AIR_RENDER_MAX_PM4_DWORDS ||
