@@ -1517,7 +1517,15 @@ NSArray<NSString *> *nvmtl_externs_of_airs(NSDictionary<NSString *, NSString *> 
     }
 }
 
+NSData *nvmtl_compile_library_entry_fc(NSData *air, NSString *ll, NSString *stage, NSString *name,
+                                       const nullarc_air_nir_fc_spec_t *specs, uint32_t count, NSString **error);
+
 NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, NSString *name, NSString **error) {
+    return nvmtl_compile_library_entry_fc(air, ll, stage, name, NULL, 0u, error);
+}
+
+NSData *nvmtl_compile_library_entry_fc(NSData *air, NSString *ll, NSString *stage, NSString *name,
+                                       const nullarc_air_nir_fc_spec_t *specs, uint32_t count, NSString **error) {
     if (nvmtl_air_strict_enabled()) {
         if (!air || !stage || !name) {
             if (error) *error = @"missing AIR input, stage or entry name";
@@ -1531,9 +1539,12 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
             return nil;
         }
         nvmtl_air_strict_compile_result_t cres;
-        const int crc = nvmtl_air_strict_compile_expected(
+        const char *cache_dir = nvmtl_aircache_dir().fileSystemRepresentation;
+        const int crc = count ? nvmtl_air_strict_compile_expected_fc(
+            air.bytes, air.length, gstage, name.UTF8String, cache_dir,
+            NVMTL_AIR_GATEWAY_OPTIONS_V1, specs, count, NULL, &cres) : nvmtl_air_strict_compile_expected(
             air.bytes, air.length, gstage, name.UTF8String,
-            nvmtl_aircache_dir().fileSystemRepresentation,
+            cache_dir,
             NVMTL_AIR_GATEWAY_OPTIONS_V1, &cres);
         if (crc != NVMTL_AIR_GATEWAY_OK) {
             atomic_fetch_add(&gStrictFail, 1);
@@ -1574,7 +1585,7 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
         nvmtl_air_strict_compile_result_free(&cres);
         return strictData;
     }
-    if (!air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
+    if (count || !air || !ll || !stage || !nvmtl_xlate_ready()) { if(error)*error=@"missing entry or translator"; return nil; }
     if (nvmtl_spirv_is_whole(air.bytes, air.length)) return air;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     unsigned char airSha[CC_SHA256_DIGEST_LENGTH];

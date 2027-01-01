@@ -39,6 +39,7 @@ void nvlog(const char *fmt, ...);
 @interface MTLIOAccelDevice : NSObject
 @end
 #include "NVMTLObjects.h"
+#include "nvmtl_air_decode.h"
 #include "nvmtl_air_render_capture.h"
 #include "nvmtl_air_strict_compile.h"
 #include "nvmtl_native_resource_bridge.h"
@@ -1044,6 +1045,217 @@ static void test_sample_draws(id dev, id<MTLCommandQueue> queue, nvmtl_native_mo
     puts("EVIDENCE_OBJC_RENDER iosurface_sampled_draw=1 managed_lut_sample=1");
 }
 
+static void test_coredisplay_invalid_air(NSData *air, const char *cache,
+                                         const nullarc_air_nir_fc_spec_t *specs)
+{
+    nvmtl_air_sem_module_t *mod = calloc(1u, sizeof *mod);
+    CHECK(mod);
+    if (!mod) return;
+    nvmtl_air_decode_info_t info = {0};
+    const int decoded = nvmtl_air_fragment_static_init_decode(air.bytes, air.length, &info, mod, NULL);
+    CHECK_EQ(decoded, NVMTL_AIR_DECODE_OK);
+    if (decoded != NVMTL_AIR_DECODE_OK) {
+        free(mod);
+        return;
+    }
+
+    /* Bit offsets are relative to the raw bitcode magic. The expected wire
+     * values pin each mutation to the measured CoreDisplay record layout. */
+    static const struct {
+        size_t offset;
+        unsigned width, before, after, block, record;
+    } cases[] = {
+        {19557u,  6u,  62u,   60u,  8u,  7u},  /* ctor priority 65535 -> 65534 */
+        {37392u, 12u, 172u,  182u, 15u, 10u},  /* sampler binding 0 -> 16 */
+        {43359u, 12u, 108u,  126u, 12u, 62u},  /* store opcode -> unsupported opcode */
+        {43377u, 12u, 116u, 2036u, 12u, 44u},  /* store target -> out-of-range value ID */
+    };
+    if (info.stream_offset < 4u) {
+        CHECK(info.stream_offset >= 4u);
+        free(mod);
+        return;
+    }
+    const size_t base = (info.stream_offset - 4u) * 8u;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        NSMutableData *mutated = [air mutableCopy];
+        const size_t start = base + cases[i].offset;
+        const unsigned width = cases[i].width;
+        if (start + width > air.length * 8u) {
+            CHECK(start + width <= air.length * 8u);
+            continue;
+        }
+        uint8_t *bytes = mutated.mutableBytes;
+        unsigned original = 0;
+        for (unsigned j = 0; j < width; j++) {
+            const size_t bit = start + j;
+            const unsigned mask = 1u << (bit % 8u);
+            if (bytes[bit / 8u] & mask) original |= 1u << j;
+            bytes[bit / 8u] = (uint8_t)((bytes[bit / 8u] & ~mask) |
+                                      ((cases[i].after & (1u << j)) ? mask : 0u));
+        }
+        CHECK_EQ(original, cases[i].before);
+        if (original != cases[i].before) continue;
+        nvmtl_air_decode_error_t err = {0};
+        CHECK(nvmtl_air_fragment_static_init_decode(mutated.bytes, mutated.length, &info, mod, &err) < 0);
+        CHECK_EQ(err.block_id, cases[i].block);
+        CHECK_EQ(err.record_code, cases[i].record);
+        nvmtl_air_strict_compile_result_t result;
+        const int loads = atomic_load(&g_dlopen_calls);
+        const int symbols = atomic_load(&g_dlsym_calls);
+        CHECK(nvmtl_air_strict_compile_expected_fc(mutated.bytes, mutated.length,
+            NVMTL_AIR_GATEWAY_STAGE_FRAGMENT, "GPUPass", cache, 0u, specs, 2u, NULL, &result) < 0);
+        CHECK(!result.graphics.isa);
+        nvmtl_air_strict_compile_result_free(&result);
+        CHECK_EQ(atomic_load(&g_dlopen_calls), loads);
+        CHECK_EQ(atomic_load(&g_dlsym_calls), symbols);
+    }
+    free(mod);
+    puts("EVIDENCE_OBJC_RENDER gpupass_invalid_ctor=1 gpupass_invalid_record=1 gpupass_invalid_global=1 gpupass_invalid_binding=1");
+}
+
+static void test_coredisplay(id dev, id<MTLCommandQueue> queue, nvmtl_native_mock_transport *mock)
+{
+    NSString *path = @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib";
+    NSData *metallib = [NSData dataWithContentsOfFile:path];
+    if (!metallib) return;
+    NSError *error = nil;
+    dispatch_data_t data = dispatch_data_create(metallib.bytes, metallib.length,
+        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NVMTLLibrary *lib = (NVMTLLibrary *)[dev newLibraryWithData:data error:&error];
+    CHECK(lib && !error);
+    if (!lib) return;
+    id<MTLFunction> vs = [lib newFunctionWithName:@"ViewportToNDC"];
+    CHECK(vs && [lib newFunctionWithName:@"ColorFill"] && [lib newFunctionWithName:@"TextureCopy"]);
+    CHECK(![lib newFunctionWithName:@"GPUPass"]);
+    NSData *air = lib->_fns[@"GPUPass"];
+    CHECK(air.length > 20u);
+    if (!air || !vs) return;
+
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    uint32_t zero = 0;
+    [values setConstantValue:&zero type:MTLDataTypeUInt atIndex:0];
+    unsetenv("NVMTL_AIR_COMPILER_FC");
+    CHECK(![lib newFunctionWithName:@"GPUPass" constantValues:values error:&error] && error);
+    [values setConstantValue:&zero type:MTLDataTypeUInt atIndex:1];
+    id<MTLFunction> ps = [lib newFunctionWithName:@"GPUPass" constantValues:values error:&error];
+    CHECK(ps && !error && !lib->_compiledFns[@"GPUPass"]);
+    if (!ps) return;
+
+    const char *cache = getenv("NVMTL_AIRCACHE");
+    NSString *cold = [@(cache) stringByAppendingPathComponent:@"coredisplay"];
+    CHECK([[NSFileManager defaultManager] createDirectoryAtPath:cold withIntermediateDirectories:YES
+                                                     attributes:nil error:&error]);
+    const nullarc_air_nir_fc_spec_t specs[] = {
+        {.index = 0u, .data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32, .byte_size = 4u},
+        {.index = 1u, .data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32, .byte_size = 4u},
+    };
+    NSData *serialized[2] = {nil, nil};
+    size_t isa_bytes = 0;
+    for (unsigned i = 0; i < 2u; i++) {
+        nvmtl_air_strict_compile_result_t result;
+        int rc = nvmtl_air_strict_compile_expected_fc(air.bytes, air.length, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+            "GPUPass", cold.fileSystemRepresentation, 0u, specs, 2u, NULL, &result);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(result.text.diag.cache_lookup, i ? NVMTL_AIR_GATEWAY_CACHE_LOOKUP_HIT : NVMTL_AIR_GATEWAY_CACHE_LOOKUP_MISS);
+        CHECK_EQ(result.graphics.wave_size, 32u);
+        CHECK_EQ(result.graphics.n_buffers, 0u);
+        CHECK_EQ(result.graphics.n_textures, 1u);
+        CHECK_EQ(result.graphics.n_samplers, 1u);
+        CHECK_EQ(result.graphics.user_sgprs, 2u);
+        isa_bytes = result.graphics.isa_bytes;
+        CHECK(isa_bytes > 0u);
+        uint8_t *bytes = NULL;
+        size_t length = 0;
+        if (rc == 0 && nvmtl_air_strict_compile_serialize(&result, &bytes, &length) == 0)
+            serialized[i] = [NSData dataWithBytesNoCopy:bytes length:length freeWhenDone:YES];
+        nvmtl_air_strict_compile_result_free(&result);
+    }
+    CHECK([serialized[0] isEqualToData:serialized[1]]);
+    CHECK([serialized[0] isEqualToData:((NVMTLFunction *)ps)->_spirv]);
+    test_coredisplay_invalid_air(air, cache, specs);
+    const int loads = atomic_load(&g_dlopen_calls);
+    nvmtl_air_strict_compile_result_t refused;
+    CHECK(nvmtl_air_strict_compile_expected_fc(air.bytes, air.length - 4u, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT,
+        "GPUPass", cache, 0u, specs, 2u, NULL, &refused) < 0);
+    CHECK(!refused.graphics.isa);
+    nvmtl_air_strict_compile_result_free(&refused);
+    CHECK_EQ(atomic_load(&g_dlopen_calls), loads);
+    MTLFunctionConstantValues *wrong = [MTLFunctionConstantValues new];
+    [wrong setConstantValue:&zero type:MTLDataTypeUInt atIndex:0];
+    [wrong setConstantValue:&zero type:MTLDataTypeUInt atIndex:2];
+    CHECK(![lib newFunctionWithName:@"GPUPass" constantValues:wrong error:&error] && error);
+    [wrong reset];
+    float wrong_type = 0.0f;
+    [wrong setConstantValue:&zero type:MTLDataTypeUInt atIndex:0];
+    [wrong setConstantValue:&wrong_type type:MTLDataTypeFloat atIndex:1];
+    CHECK(![lib newFunctionWithName:@"GPUPass" constantValues:wrong error:&error] && error);
+
+    uint32_t available = 8u;
+    [values setConstantValue:&available type:MTLDataTypeUInt atIndex:0];
+    id<MTLFunction> enhanced = [lib newFunctionWithName:@"GPUPass" constantValues:values error:&error];
+    CHECK(enhanced && !error);
+    if (!enhanced) return;
+    CHECK(![((NVMTLFunction *)enhanced)->_spirv isEqualToData:serialized[0]]);
+
+    uint32_t all_features = 31u;
+    [values setConstantValue:&all_features type:MTLDataTypeUInt atIndex:0];
+    [values setConstantValue:&all_features type:MTLDataTypeUInt atIndex:1];
+    CHECK(![lib newFunctionWithName:@"GPUPass" constantValues:values error:&error] && error);
+    [values setConstantValue:&zero type:MTLDataTypeUInt atIndex:0];
+    [values setConstantValue:&zero type:MTLDataTypeUInt atIndex:1];
+    setenv("NVMTL_AIR_COMPILER_FC", "0", 1);
+    CHECK(![lib newFunctionWithName:@"GPUPass" constantValues:values error:&error] && error);
+    unsetenv("NVMTL_AIR_COMPILER_FC");
+
+    const unsigned live = mock->live_bos;
+    for (id<MTLFunction> fragment in @[ps, enhanced]) @autoreleasepool {
+        id<MTLRenderPipelineState> pipeline = [dev newRenderPipelineStateWithDescriptor:make_pipe_desc(vs, fragment)
+                                                                                error:&error];
+        CHECK(pipeline && !error);
+        if (!pipeline) return;
+        const unsigned before = (unsigned)mock->total_submits;
+        MTLTextureDescriptor *desc = make_tex_desc(16u, 8u, MTLPixelFormatBGRA8Unorm);
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> source = [dev newTextureWithDescriptor:desc];
+        nvmtl_native_resource_info info = {0};
+        CHECK(source && nvmtl_native_resource_get(((NVMTLTexture *)source)->_strictResource, &info) == 0);
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        id<MTLSamplerState> sampler = [dev newSamplerStateWithDescriptor:sd];
+        CHECK(sampler);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = native_encoder(dev, cb, pipeline, MTLLoadActionDontCare);
+        for (unsigned i = 0; i < 3u; i++)
+            [enc setVertexBuffer:[dev newBufferWithLength:128u options:0] offset:0u atIndex:i];
+        [enc setFragmentTexture:source atIndex:0];
+        [enc setFragmentSamplerState:sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        table_commit(cb, MTLCommandBufferStatusCompleted);
+        CHECK_EQ(mock->total_submits, before + 1u);
+        const render_submission *s = &submitted[before];
+        CHECK_EQ(s->draws, 1u);
+        CHECK_EQ(s->gs_count, 10u);
+        uint32_t expected[16] = {0};
+        const nvmtl_gfx11_tex2d_linear_desc tex = {
+            info.gpu_va, info.size, NVMTL_GFX11_TEX_FMT_BGRA8_UNORM, 16u, 8u, 256u,
+        };
+        const nvmtl_g1_sampler_desc samp = {
+            .min_filter = NVMTL_G1_FILTER_LINEAR, .mag_filter = NVMTL_G1_FILTER_LINEAR,
+            .address_u = NVMTL_G1_WRAP_CLAMP_TO_EDGE, .address_v = NVMTL_G1_WRAP_CLAMP_TO_EDGE,
+            .max_anisotropy = 1u,
+        };
+        CHECK_EQ(nvmtl_pm4_write_gfx11_tex2d_linear(&tex, expected), 0);
+        CHECK_EQ(nvmtl_g1_exec_encode_sampler_desc(&samp, expected + 8), NVMTL_G1_EXEC_OK);
+        CHECK(s->fs && !(s->fs & 63u) && memcmp(s->sample_table, expected, sizeof expected) == 0);
+        dispatch_sync(((NVMTLCommandQueue *)queue)->_strictSubmitWork, ^{});
+    }
+    CHECK_EQ(mock->live_bos, live);
+    printf("EVIDENCE_OBJC_RENDER coredisplay=4/4 gpupass_wave=32 isa_bytes=%zu nvsc_cold_warm_equal=1 gpupass_capture=1 gpupass_available8_capture=1%c",
+           isa_bytes, 10);
+}
+
 static void test_native_render_submission(id dev, id<MTLFunction> interp_fragment)
 {
     CHECK_EQ(wp_d_test_lifecycle(), 0);
@@ -1194,6 +1406,7 @@ static void test_native_render_submission(id dev, id<MTLFunction> interp_fragmen
         test_managed_storage(dev, queue, mock);
         test_backed_targets(dev, queue, direct, mock,
             (nvmtl_native_device *)nvmtl_strict_device_ctx_native_device(context));
+        test_coredisplay(dev, queue, mock);
     }
     CHECK_EQ(mock->live_bos, 0u);
     nvmtl_strict_device_ctx_destroy(context);

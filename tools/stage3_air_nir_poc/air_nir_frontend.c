@@ -33,9 +33,11 @@
 #include "nir_builtin_builder.h"
 #include "nir_control_flow.h"
 
+#include "ac_descriptors.h"
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
 #include "ac_shader_args.h"
+#include "sid.h"
 #include "util/half_float.h"
 
 #include "air_nir_abi.h"
@@ -3190,6 +3192,7 @@ typedef enum {
    AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D,
    AIR_INTR_READ_TEXTURE_2D_ARRAY,
    AIR_INTR_WRITE_TEXTURE_2D_ARRAY,
+   AIR_INTR_SAMPLE_TEXTURE_1D_ARRAY,
    AIR_INTR_SAMPLE_TEXTURE_2D_ARRAY,
    AIR_INTR_GATHER_TEXTURE_2D_ARRAY,
    AIR_INTR_GET_WIDTH_TEXTURE_2D_ARRAY,
@@ -3295,6 +3298,7 @@ static const air_intr_entry AIR_INTRS[] = {
    {"air.get_num_mip_levels_texture_2d", AIR_INTR_GET_NUM_MIP_LEVELS_TEXTURE_2D},
    {"air.read_texture_2d_array",         AIR_INTR_READ_TEXTURE_2D_ARRAY},
    {"air.write_texture_2d_array",        AIR_INTR_WRITE_TEXTURE_2D_ARRAY},
+   {"air.sample_texture_1d_array",       AIR_INTR_SAMPLE_TEXTURE_1D_ARRAY},
    {"air.sample_texture_2d_array",       AIR_INTR_SAMPLE_TEXTURE_2D_ARRAY},
    {"air.gather_texture_2d_array",       AIR_INTR_GATHER_TEXTURE_2D_ARRAY},
    {"air.get_width_texture_2d_array",    AIR_INTR_GET_WIDTH_TEXTURE_2D_ARRAY},
@@ -3808,6 +3812,33 @@ air_tex_load_sdesc(air_fn *f, nir_def *handle)
 {
    return nir_load_global(&f->b, 4, 32, handle, .align_mul = 16,
                           .access = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+}
+
+/* AIR's normalized, linear, clamp-to-edge LUT sampler. The pixel-coordinate
+ * encoding admitted by the strict 2D sampler guard differs in bit 15. */
+static nir_def *
+air_lut_sampler_desc(air_fn *f, const air_val *sampler)
+{
+   uint64_t words[2];
+   if (!sampler->sym || !sampler->sym->is_imm_const ||
+       sampler->sym->const_size != sizeof(words) || !sampler->sym->const_bytes)
+      return NULL;
+   memcpy(words, sampler->sym->const_bytes, sizeof(words));
+   if (words[0] != UINT64_C(0x007bff0000080a49) || words[1] != 0)
+      return NULL;
+
+   const struct ac_sampler_state state = {
+      .address_mode_u = V_008F30_SQ_TEX_CLAMP_LAST_TEXEL,
+      .address_mode_v = V_008F30_SQ_TEX_CLAMP_LAST_TEXEL,
+      .address_mode_w = V_008F30_SQ_TEX_CLAMP_LAST_TEXEL,
+      .cube_wrap = true,
+      .mag_filter = V_008F38_SQ_TEX_XY_FILTER_BILINEAR,
+      .min_filter = V_008F38_SQ_TEX_XY_FILTER_BILINEAR,
+      .aniso_single_level = true,
+   };
+   uint32_t desc[4];
+   ac_build_sampler_descriptor(GFX11, &state, desc);
+   return nir_imm_ivec4(&f->b, desc[0], desc[1], desc[2], desc[3]);
 }
 
 /* AIR texture intrinsics return either a bare vector or `{ <4 x T>, i8 }` (the residency-code wrapper);
@@ -5083,6 +5114,7 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       return true;
    }
 
+   case AIR_INTR_SAMPLE_TEXTURE_1D_ARRAY:
    case AIR_INTR_SAMPLE_TEXTURE_2D_ARRAY: {
       /* air.sample_texture_2d_array.<type>(tex, samp, uv_v2f, slice_i, is_offset, offset_v2i,
        *                                    is_lod, lod_or_bias, min_lod, flags)
@@ -5092,25 +5124,43 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
          return unsupported(f->p, "AIR intrinsic '%s' requires opt-in texture compilation", name);
       if (nops < 4 || !ops[0].is_ptr || !ops[1].is_ptr)
          return fail(f->p, "%s requires (texture, sampler, coord, slice, ...)", name);
+      const bool is_1d = kind == AIR_INTR_SAMPLE_TEXTURE_1D_ARRAY;
+      const unsigned dimensions = is_1d ? 1u : 2u;
+      if (is_1d && (nops != 10 || f->sh->stage != AIR_NIR_STAGE_FRAGMENT))
+         return unsupported(f->p, "%s requires the fragment LUT signature", name);
       nir_def *coord = ops[2].v;
-      if (coord->num_components < 2)
-         return fail(f->p, "%s requires a 2-component float coordinate", name);
+      if (coord->num_components < dimensions ||
+          (is_1d && (ops[2].is_ptr || ops[3].is_ptr || coord->num_components != 1 ||
+                     coord->bit_size != 32 || ops[3].v->num_components != 1 ||
+                     ops[3].v->bit_size != 32)))
+         return fail(f->p, "%s has a malformed coordinate or array layer", name);
       if (coord->bit_size != 32)
          coord = nir_f2f_exact(&f->b, coord, 32);
       nir_def *slice_i = ops[3].v;
       if (slice_i->bit_size != 32)
          slice_i = nir_u2u32(&f->b, slice_i);
       nir_def *slice_f = nir_u2f32(&f->b, slice_i);
-      nir_def *c3 = nir_vec3(&f->b, nir_channel(&f->b, coord, 0),
-                             nir_channel(&f->b, coord, 1), slice_f);
+      nir_def *array_coord = is_1d ? nir_vec2(&f->b, coord, slice_f) :
+         nir_vec3(&f->b, nir_channel(&f->b, coord, 0), nir_channel(&f->b, coord, 1), slice_f);
       nir_def *offset = NULL;
       if (nops >= 6 && !ops[4].is_ptr && ops[4].v->bit_size == 1) {
-         if (!air_tex_take_offset(f, &ops[4], &ops[5], 2, &offset))
+         if (!air_tex_take_offset(f, &ops[4], &ops[5], dimensions, &offset))
             return fail(f->p, "%s has a malformed texel offset", name);
       }
       const int lod_flag = air_tex_lod_flag(ops, nops, 6);
       if (lod_flag == -2)
          return fail(f->p, "%s requires a constant i1 is_lod flag", name);
+      if (is_1d) {
+         /* The admitted AIR LUT operation has no offset, bias, min LOD, or
+          * texture flags. Leave other 1D array forms fail-closed. */
+         for (unsigned i = 4; i < nops; i++) {
+            const unsigned bits = (i == 4 || i == 6) ? 1u : 32u;
+            if (ops[i].is_ptr || ops[i].v->num_components != 1 || ops[i].v->bit_size != bits ||
+                !nir_src_is_const(nir_src_for_ssa(ops[i].v)) ||
+                nir_src_as_uint(nir_src_for_ssa(ops[i].v)) != 0)
+               return unsupported(f->p, "%s has unsupported LUT operands", name);
+         }
+      }
       const bool have_lod_flag = (lod_flag >= 0);
       unsigned scalar_idx = have_lod_flag ? 7u : 6u;
       nir_def *lod = nir_imm_float(&f->b, 0.0f);
@@ -5134,7 +5184,9 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
       if (use_implicit_lod && have_scalar && air_tex_operand_nonzero(&ops[scalar_idx]))
          bias = lod;
       nir_def *t_desc = air_tex_load_tdesc(f, ops[0].v);
-      nir_def *s_desc = air_tex_load_sdesc(f, ops[1].v);
+      nir_def *s_desc = is_1d ? air_lut_sampler_desc(f, &ops[1]) : air_tex_load_sdesc(f, ops[1].v);
+      if (!s_desc)
+         return unsupported(f->p, "%s requires the normalized static LUT sampler", name);
       bool wrap_struct = false;
       const air_type *vec_t = air_tex_vec_type(dst_t, &wrap_struct);
       unsigned res_bits = ty_bits(vec_t);
@@ -5145,14 +5197,14 @@ emit_air_intrinsic(air_fn *f, const char *name, const air_type *dst_t, const cha
                       (min_lod ? 1u : 0u);
       nir_tex_instr *tex = nir_tex_instr_create(f->sh->nir, nsrc);
       tex->op = use_implicit_lod ? nir_texop_tex : nir_texop_txl;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->sampler_dim = is_1d ? GLSL_SAMPLER_DIM_1D : GLSL_SAMPLER_DIM_2D;
       tex->is_array = true;
-      tex->coord_components = 3;
+      tex->coord_components = dimensions + 1u;
       tex->dest_type = dest_type;
       unsigned si = 0;
       tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, t_desc);
       tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, s_desc);
-      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, c3);
+      tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_coord, array_coord);
       if (!use_implicit_lod)
          tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
       if (bias)
@@ -10062,7 +10114,10 @@ read_kernel_metadata(air_parser *p)
                const bool array_ref_ok2d = md_has(anode, "array_ref<texture2d<");
                const bool array_ref_ok2da = md_has(anode, "array_ref<texture2d_array<");
                if (md_has(anode, "texturecube_array") || md_has(anode, "depthcube") ||
-                   md_has(anode, "texture1d") || md_has(anode, "texture2d_ms") ||
+                   (md_has(anode, "texture1d") &&
+                    !(p->stage == AIR_NIR_STAGE_FRAGMENT &&
+                      md_has(anode, "texture1d_array<float, sample>"))) ||
+                   md_has(anode, "texture2d_ms") ||
                    md_has(anode, "texture_buffer") ||
                    (is_array_ref && !(array_ref_ok2d || array_ref_ok2da))) {
                   return unsupported(p, "argument %ld is a non-2D AIR texture, which is not yet supported", idx);
@@ -10088,6 +10143,9 @@ read_kernel_metadata(air_parser *p)
                long loc = md_int_after(anode, "air.location_index");
                m->tex_location = loc >= 0 ? (unsigned)loc : (unsigned)idx;
             }
+         } else if (p->stage == AIR_NIR_STAGE_FRAGMENT && m->is_arg_unused) {
+            /* A specialized-away resource has no descriptor or USER_DATA slot. */
+            m->kind = AIR_ARG_TEXTURE_UNUSED;
          } else if (md_has_key(anode, "air.arg_type_name") && !md_has_key(anode, "air.address_space")) {
             /* A by-value scalar: AIR gives it no address space and no buffer key. In the Stage 1C ABI it is
              * one USER_DATA word after the buffers (docs/STAGE3-AIR-NIR-POC.md §3: count in USER_DATA_6). */

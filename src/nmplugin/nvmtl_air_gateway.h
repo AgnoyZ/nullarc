@@ -141,7 +141,7 @@ extern "C" {
 #define NVMTL_AIR_GATEWAY_DECODER_ID_V3    0x00010004u
 
 #define NVMTL_AIR_GATEWAY_MAX_INPUT_BYTES  (64u * 1024u * 1024u)
-#define NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES   8191u
+#define NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES   32767u
 #define NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME   63u
 
 #define NVMTL_AIR_GATEWAY_OPTIONS_V1       0u
@@ -326,6 +326,11 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     nvmtl_air_gateway_diag_t *diag);
 
 NVMTL_AIR_GATEWAY_API void nullarc_air_gateway_free(nvmtl_air_gateway_result_t *result);
+
+/* Specialize a guarded static-initializer fragment from its source AIR. */
+int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
+                                          const uint32_t *indices, const uint32_t *values,
+                                          uint32_t count, nvmtl_air_gateway_result_t *result);
 
 /*
  * Pure cache-key helpers: lowercase 64-hex + NUL into out_hex[65]. They hash

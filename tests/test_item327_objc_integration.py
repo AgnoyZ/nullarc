@@ -554,6 +554,13 @@ def main() -> int:
                 print("  " + ln)
             if mode.startswith("real"):
                 evidence_by_real[mode] = render_ev
+                core_display = pathlib.Path("/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib")
+                if core_display.is_file() and not any(
+                    "coredisplay=4/4 gpupass_wave=32" in ln and "nvsc_cold_warm_equal=1 gpupass_capture=1" in ln
+                    and "gpupass_available8_capture=1" in ln
+                    for ln in render_ev
+                ):
+                    failures.append(f"mode={mode} missing real CoreDisplay strict admission and capture evidence")
                 if not any("native_submit table_draws=5 direct_draws=1 live_mock_bos=0" in line
                            for line in render_ev) or "test_wp_d_strict_windowserver_harness: PASS" not in proc.stdout:
                     failures.append(f"mode={mode} missing native render or WP-D lifecycle evidence")

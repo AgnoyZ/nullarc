@@ -461,6 +461,25 @@ int nvmtl_air_strict_compile_expected_fc(const uint8_t *air, size_t air_size,
                          ? NULLARC_AIR_NIR_STAGE_VERTEX
                          : NULLARC_AIR_NIR_STAGE_FRAGMENT;
         opts.wave_size = 32u;
+        if (nvmtl_air_nvsc_has_static_init(result->text.gw.text, result->text.gw.text_len)) {
+            uint32_t indices[NULLARC_AIR_NIR_MAX_FC_SPECS];
+            uint32_t values[NULLARC_AIR_NIR_MAX_FC_SPECS];
+            int typed = fc_spec_count != 0u && nvmtl_air_nir_fc_enabled();
+            for (uint32_t i = 0; i < fc_spec_count; i++) {
+                typed &= fc_specs[i].data_type == NULLARC_AIR_NIR_FC_TYPE_UINT32;
+                indices[i] = fc_specs[i].index;
+                memcpy(&values[i], fc_specs[i].value, sizeof values[i]);
+            }
+            if (!typed || nvmtl_air_gateway_specialize_fragment(air, air_size, indices, values,
+                                                                  fc_spec_count, &result->text.gw) != 0) {
+                return sc_fail_native(result, NVMTL_AIR_NIR_ERR_UNSUPPORTED,
+                                      "strict fragment requires matching uint function constants");
+            }
+            /* The specialization is already reflected in canonical code and bindings. */
+            fc_specs = NULL;
+            fc_spec_count = 0u;
+            fc_spec_str = NULL;
+        }
         if (nvmtl_air_nvsc_sample_mode(result->text.gw.text, result->text.gw.text_len)) {
             if (fc_spec_count != 0u || (fc_spec_str && fc_spec_str[0] != 0)) {
                 result->native_status = NVMTL_AIR_NIR_ERR_UNSUPPORTED;

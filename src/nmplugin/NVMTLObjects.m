@@ -3298,6 +3298,8 @@ NSDictionary *nvmtl_index_argument_fields(NSArray *fields) {
 @end
 
 extern NSData *nvmtl_compile_library_entry(NSData *, NSString *, NSString *, NSString *, NSString **);
+extern NSData *nvmtl_compile_library_entry_fc(NSData *, NSString *, NSString *, NSString *,
+                                              const nullarc_air_nir_fc_spec_t *, uint32_t, NSString **);
 @implementation NVMTLLibrary
 - (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
 - (NSString *)installName { return nil; }
@@ -3421,6 +3423,30 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         default: return 0;
     }
 }
+static NSData *nvmtl_compile_fragment_constants(NSData *air, NSString *name, NSArray *indexed, NSString **error)
+{
+    if (!nvmtl_air_nir_fc_enabled() || !indexed.count || indexed.count > NULLARC_AIR_NIR_MAX_FC_SPECS) return nil;
+    nvmtl_air_nir_fc_entry entries[NULLARC_AIR_NIR_MAX_FC_SPECS];
+    nullarc_air_nir_fc_spec_t specs[NULLARC_AIR_NIR_MAX_FC_SPECS];
+    NSUInteger n = 0;
+    for (id value in indexed) {
+        NSUInteger index = 0, type = 0;
+        const void *data = NULL;
+        if (!nvmtl_indexed_constant_read(value, &index, &type, &data) || index > UINT32_MAX ||
+            type != MTLDataTypeUInt || !data) return nil;
+        entries[n++] = (nvmtl_air_nir_fc_entry){
+            .index = (uint32_t)index, .mtl_data_type = (uint32_t)type,
+            .bytes = data, .byte_size = sizeof(uint32_t),
+        };
+    }
+    uint32_t count = 0;
+    uint8_t digest[32];
+    char specString[NVMTL_AIR_NIR_FC_SPEC_STR_MAX];
+    char diagnostic[160];
+    if (nvmtl_air_nir_fc_encode(entries, n, specs, (uint32_t)n, &count, specString, sizeof specString,
+                               digest, diagnostic, sizeof diagnostic) != NVMTL_AIR_NIR_OK) return nil;
+    return nvmtl_compile_library_entry_fc(air, nil, @"fragment", name, specs, count, error);
+}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)error {
     if (error) *error = nil;
     if (__builtin_expect(nvmtl_native_bus_objc_is_enabled(), 0)) {
@@ -3466,9 +3492,19 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         SEL nnamed = NSSelectorFromString(@"newNamedConstantArray");
         if (cv && [cv respondsToSelector:nnamed]) snamed = ((id (*)(id, SEL))objc_msgSend)(cv, nnamed);
         if (svals.count || snamed.count) {
+            NSString *why = nil;
+            NSString *stage = _stages[name];
+            NSData *native = nil;
+            if (!snamed.count && [stage isEqualToString:@"fragment"])
+                native = nvmtl_compile_fragment_constants(spv, name, svals, &why);
+            if (native) {
+                NVMTLFunction *f = [NVMTLFunction new];
+                f->_spirv = native; f->_fname = name; f->_stage = stage; f->_air = _airs[name]; f->_lib = self;
+                return f;
+            }
             nvlog("library: strict AIR mode refused constant specialization of \"%s\" (no legacy translator fallback)", name.UTF8String);
             if (error) *error = [NSError errorWithDomain:@"NVMTL" code:3
-                                        userInfo:@{NSLocalizedDescriptionKey: @"strict AIR: function constant specialization is not supported (no legacy translator fallback)"}];
+                                        userInfo:@{NSLocalizedDescriptionKey: why ?: @"strict AIR: function constant specialization is not supported (no legacy translator fallback)"}];
             return nil;
         }
         id<MTLFunction> vf = [self newFunctionWithName:name];
