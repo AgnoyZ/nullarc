@@ -382,7 +382,18 @@ int main(int argc, char **argv)
     if (rc != expected) fprintf(stderr, "%s: decode %d expected %d, block %u record %u bit %zu\n",
                                 argv[1], rc, expected, err.block_id, err.record_code, err.bit_offset);
     CHECK(rc == expected && err.status == expected);
-    if (rc == 0) {
+    if (rc == 0 && blocks == 0u) {
+        /* Track G20-A: the installed QuartzCore fixed_frag_lpf_cpf wrapper now
+         * closes under the scalable static-init decoder flags. Verify the
+         * golden module/function counts instead of the former boundary. */
+        CHECK(static_init);
+        CHECK(mod->func_count == 77u && mod->declaration_count == 74u &&
+              mod->global_count == 154u && mod->type_count == 211u &&
+              mod->const_count == 1461u);
+        CHECK(mod->has_static_init == 1u);
+        CHECK(mod->functions[1].block_count == 546u);
+        CHECK(mod->cfg_storage != NULL);
+    } else if (rc == 0) {
         CHECK(mod->func_count == (static_init ? 2u : 1u) && mod->functions[0].block_count == blocks);
         CHECK(mod->cfg_storage != NULL);
         char *out = malloc(NVMTL_AIR_SEM_MAX_SCALABLE_TEXT);
@@ -486,7 +497,7 @@ def main():
         wrapper, _ = quartzcore_slice_and_wrapper()
         path = work / "quartzcore.air"
         path.write_bytes(wrapper)
-        subprocess.run([binary, path, "-20", "0", str(4096 | 2048), work / "text"], check=True, env=env)
+        subprocess.run([binary, path, "0", "0", str(4096 | 2048), work / "text"], check=True, env=env)
     print(f"Track G12: {len(cases)} hand-authored CFG cases passed")
 
 
