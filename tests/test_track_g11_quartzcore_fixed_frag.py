@@ -140,10 +140,11 @@ static void check_quartzcore_g12_boundary(const char *path)
     nvmtl_air_gateway_result_t result = {0};
     nvmtl_air_gateway_diag_t diag = {0};
     const int admitted = nullarc_air_gateway_bytes_to_text_auto(air, size, 0u, NULL, NULL, 0u, &result, &diag);
-    CHECK_EQ(admitted, NVMTL_AIR_GATEWAY_ERR_DECODE);
-    CHECK_EQ(diag.decode_status, -22);
-    CHECK_EQ(diag.decode_block_id, 12u);
-    CHECK_EQ(diag.decode_record_code, 1u);
+    /* Track G20-A: the decoder retry now closes the installed wrapper, so the
+     * gateway progresses from a decode refusal to the multi-definition guard. */
+    CHECK_EQ(admitted, NVMTL_AIR_GATEWAY_ERR_GUARD);
+    CHECK_EQ(diag.decode_status, 0);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_METADATA);
     CHECK(result.text == NULL);
     nullarc_air_gateway_free(&result);
 
@@ -389,7 +390,7 @@ def main() -> int:
         if descriptor_result.returncode:
             return descriptor_result.returncode
 
-    print(f"QUARTZCORE fixed_frag_lpf_cpf wrapper_offset={wrapper_offset} size={len(wrapper)}; full entry remains a strict G12 refusal")
+    print(f"QUARTZCORE fixed_frag_lpf_cpf wrapper_offset={wrapper_offset} size={len(wrapper)}; full entry progresses to the strict METADATA gateway guard")
     return 0
 
 

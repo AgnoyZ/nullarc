@@ -513,6 +513,17 @@ const char *nvmtl_air_decode_status_str(int status);
  * inline 256-slot module table live in the heap-owned cfg_storage side table
  * so the public nvmtl_air_sem_module_t layout stays byte-identical. */
 #define NVMTL_AIR_SEM_MAX_SCALABLE_CONSTANTS 2048u
+/* Track G20-A: bounded SCALABLE_CFG-side capacities. The legacy fixed inline
+ * budgets (NVMTL_AIR_SEM_MAX_NAME=64, NVMTL_AIR_SEM_MAX_PHI_ARMS=16,
+ * NVMTL_AIR_SEM_DECODE_MAX_RECORD_OPERANDS=64, MD node pool 1024) stay
+ * unchanged for non-scalable callers; scalable decodes use these heap-owned
+ * bounded ceilings (measured QuartzCore wrapper demand in parentheses). */
+#define NVMTL_AIR_SEM_MAX_SCALABLE_NAME    512u   /* max 233 bytes measured */
+#define NVMTL_AIR_SEM_MAX_SCALABLE_PHI_ARMS 128u  /* max 59 arms measured */
+#define NVMTL_AIR_SEM_MAX_SCALABLE_RECORD_OPERANDS 512u /* PHI max 119 */
+#define NVMTL_AIR_SEM_MAX_SCALABLE_MD_NODE_POOL 65536u
+#define NVMTL_AIR_SEM_MAX_SCALABLE_EXTRA_OPERANDS 16384u
+#define NVMTL_AIR_SEM_MAX_SCALABLE_INST_POOL 16384u /* 6716 measured overflow */
 #define NVMTL_AIR_SEM_MAX_VALUES         (NVMTL_AIR_SEM_MAX_GLOBALS + \
                                           NVMTL_AIR_SEM_MAX_FUNCTION_DEFS + \
                                           NVMTL_AIR_SEM_MAX_FUNCTION_DECLS + \
@@ -875,6 +886,14 @@ typedef struct {
  * static initializer function only. Wrap flags are accepted and stripped;
  * constructor evaluation is deterministic modulo the declared bit width. */
 #define NVMTL_AIR_SEM_INST_SUB 25u
+/* Track G20-A: scalable AIR closure instructions. ALLOCA is a bounded,
+ * constant-size stack allocation in addrspace(0); UNOP is unary fneg on a
+ * scalar/vector f16/f32 value; SHL is scalar/vector integer shift-left. */
+#define NVMTL_AIR_SEM_INST_ALLOCA 26u
+#define NVMTL_AIR_SEM_INST_UNOP 27u
+#define NVMTL_AIR_SEM_INST_SHL 28u
+/* Generic aggregate extractvalue (struct/array/vector index path). */
+#define NVMTL_AIR_SEM_INST_EXTRACTVALUE 29u
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
@@ -888,6 +907,9 @@ typedef struct {
 /* Track G17: bounded same-bit-width numeric or same-address-space pointer
  * CAST_BITCAST (wire opcode 11), admitted only under SCALABLE_CFG. */
 #define NVMTL_AIR_SEM_CAST_BITCAST 11u
+/* Track G20-A: half-precision floating-point conversion casts. */
+#define NVMTL_AIR_SEM_CAST_FPTRUNC 7u
+#define NVMTL_AIR_SEM_CAST_FPEXT 8u
 
 typedef struct {
     uint32_t kind;                       /* NVMTL_AIR_SEM_INST_* */
@@ -916,6 +938,15 @@ struct nvmtl_air_sem_cfg_storage {
     nvmtl_air_sem_value_t *values_overflow;
     uint32_t dconst_overflow_count;
     void *dconst_overflow;
+    /* Track G20-A: scalable side tables. All are heap-owned by the decoder
+     * and released by nvmtl_air_sem_release_cfg(). */
+    uint32_t md_node_operand_pool_count;
+    int32_t *md_node_operand_pool;
+    uint32_t extra_operand_count;
+    nvmtl_air_sem_value_t *extra_operands;
+    char (*function_names)[NVMTL_AIR_SEM_MAX_SCALABLE_NAME];
+    const nvmtl_air_sem_inst_t *inst_overflow_pool;
+    uint32_t inst_overflow_count;
 };
 
 #define NVMTL_AIR_SEM_ARG_KIND_NONE           0u
@@ -1243,6 +1274,33 @@ static inline void nvmtl_air_sem_release_cfg(nvmtl_air_sem_module_t *mod)
  * module tables from the heap-owned SCALABLE_CFG side table (bounded to 2048
  * constants and the scalable value budget). Returns NULL for out-of-range
  * indices or when no scalable overflow storage is present. */
+/* Track G20-A: resolve function instruction idx including the heap-owned
+ * SCALABLE_CFG overflow instruction pool. Returns NULL when out of range. */
+static inline const nvmtl_air_sem_inst_t *nullarc_sem_function_inst(
+    const nvmtl_air_sem_module_t *mod, uint32_t function_index, uint32_t idx)
+{
+    if (!mod || function_index >= mod->func_count) return NULL;
+    const nvmtl_air_sem_function_t *fn = &mod->functions[function_index];
+    if (idx >= fn->inst_count) return NULL;
+    if (idx < NVMTL_AIR_SEM_MAX_INSTRS) return &fn->insts[idx];
+    const uint32_t extra = idx - NVMTL_AIR_SEM_MAX_INSTRS;
+    if (extra >= fn->overflow_inst_count) return NULL;
+    const struct nvmtl_air_sem_cfg_storage *st = mod->cfg_storage;
+    const nvmtl_air_sem_inst_t *pool = NULL;
+    uint32_t pool_count = 0u;
+    if (st && st->inst_overflow_pool) {
+        pool = st->inst_overflow_pool;
+        pool_count = st->inst_overflow_count;
+    } else {
+        pool = mod->inst_overflow_pool;
+        pool_count = mod->inst_overflow_count;
+    }
+    if (!pool || fn->overflow_inst_offset > pool_count ||
+        extra >= pool_count - fn->overflow_inst_offset)
+        return NULL;
+    return &pool[fn->overflow_inst_offset + extra];
+}
+
 static inline const nvmtl_air_sem_const_t *nullarc_sem_module_const(
     const nvmtl_air_sem_module_t *mod, uint32_t index)
 {
@@ -1265,6 +1323,62 @@ static inline const nvmtl_air_sem_value_t *nullarc_sem_module_value(
         id - NVMTL_AIR_SEM_MAX_VALUES >= st->values_overflow_count)
         return NULL;
     return &st->values_overflow[id - NVMTL_AIR_SEM_MAX_VALUES];
+}
+
+/* Track G20-A: scalable-access read-only accessors. They resolve the bounded
+ * SCALABLE_CFG heap side tables for long internal function names and
+ * instruction operands beyond the inline four-slot array, and fall back to
+ * the legacy inline fields for every other decode mode. */
+static inline const char *nullarc_sem_function_name(
+    const nvmtl_air_sem_module_t *mod, uint32_t function_index)
+{
+    if (!mod || function_index >= mod->func_count) return NULL;
+    const struct nvmtl_air_sem_cfg_storage *st = mod->cfg_storage;
+    if (st && st->function_names && st->function_names[function_index][0] != 0)
+        return st->function_names[function_index];
+    return mod->functions[function_index].name;
+}
+
+static inline const nvmtl_air_sem_value_t *nullarc_sem_inst_operand(
+    const nvmtl_air_sem_module_t *mod, const nvmtl_air_sem_inst_t *in,
+    uint32_t index)
+{
+    if (!in || index >= in->operand_count) return NULL;
+    if (index < NVMTL_AIR_SEM_MAX_INST_OPERANDS) return &in->operands[index];
+    const struct nvmtl_air_sem_cfg_storage *st = mod ? mod->cfg_storage : NULL;
+    if (!st || !st->extra_operands) return NULL;
+    const uint32_t extra = index - NVMTL_AIR_SEM_MAX_INST_OPERANDS;
+    const uint32_t off = in->align;
+    if (off > st->extra_operand_count ||
+        extra >= st->extra_operand_count - off)
+        return NULL;
+    return &st->extra_operands[off + extra];
+}
+
+static inline const nvmtl_air_sem_md_t *nullarc_sem_md_operand_at(
+    const nvmtl_air_sem_module_t *mod, const nvmtl_air_sem_md_t *m,
+    uint32_t index, int32_t *out)
+{
+    if (!mod || !m || !out || index >= m->operand_count) return NULL;
+    if (index < NVMTL_AIR_SEM_MAX_MD_OPERANDS) {
+        *out = m->operands[index];
+        return m;
+    }
+    if (m->node_operand_offset == NVMTL_AIR_SEM_NO_INDEX) return NULL;
+    const uint32_t rel = index - NVMTL_AIR_SEM_MAX_MD_OPERANDS;
+    const struct nvmtl_air_sem_cfg_storage *st = mod->cfg_storage;
+    if (st && st->md_node_operand_pool) {
+        if (m->node_operand_offset > st->md_node_operand_pool_count ||
+            rel >= st->md_node_operand_pool_count - m->node_operand_offset)
+            return NULL;
+        *out = st->md_node_operand_pool[m->node_operand_offset + rel];
+        return m;
+    }
+    if (m->node_operand_offset > mod->md_node_operand_pool_count ||
+        rel >= mod->md_node_operand_pool_count - m->node_operand_offset)
+        return NULL;
+    *out = mod->md_node_operand_pool[m->node_operand_offset + rel];
+    return m;
 }
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
