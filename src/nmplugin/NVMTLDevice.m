@@ -3183,19 +3183,31 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     if (!u) return nvmtl_fail(err, [NSString stringWithFormat:@"newDefaultLibraryWithBundle: %@ has no default.metallib", b.bundlePath]);
     return [self newLibraryWithURL:u error:err];
 }
-// Apple's neural-network kernels (Espresso's convolutions, MPSNeuralNetwork) hang this GPU within seconds of starting:
-// XProtect's remediators and Photos' analysis ran them in the background and took WindowServer down with them
-// (2026-10-21, 2026-10-22). Their libraries are refused here, so those frameworks run the networks on the CPU.
-// NVMTL_ALLOW_NN lets them through for the processes it names: "1" for every process, or a comma-separated list of
-// process names ("Preview,qlmanage,QuickLookUIService") for a process whose name is exactly one of them.
+// Apple's neural-network libraries have separate safety gates. Espresso's convolutions hang RDNA3 even with Wave32
+// and fall back cleanly to the CPU when refused, so it remains refused unless NVMTL_ALLOW_ESPRESSO=1 is explicit.
+// MPSNeuralNetwork does not provide that fallback, so NVMTL_ALLOW_NN is scoped to its framework only. The NN knob
+// accepts "1" for every process or a comma-separated list of exact process names.
 // NVMTL_NN_PROBE=1 lets them through for ONE process only: the nnprobe diagnostic tool (tools/mtlprobe/nnprobe.m),
 // which dispatches a single kernel into buffers it allocated itself, with a bounded wait. Both conditions must hold -
 // the variable, and that this process is nnprobe - so the variable set in the environment of Preview, qlmanage or
 // any other program changes nothing for it.
 // HARD SAFETY INTERLOCK (nvmtl_nn_allow_process, nvmtl_wave_size.h): on AMD every NN kernel must be wave32, because
-// a wave64 NN kernel hangs RDNA3 within seconds and takes WindowServer down. Neither knob is honoured on AMD unless
-// NVMTL_COMPUTE_WAVE_SIZE=32 is set as well. The decision is pure logic and unit-tested under ASan/UBSan.
+// a wave64 NN kernel hangs RDNA3 within seconds and takes WindowServer down. Neither MPS override is honoured on AMD
+// unless NVMTL_COMPUTE_WAVE_SIZE=32 is set as well. The decision is pure logic and unit-tested under ASan/UBSan.
 static BOOL nvmtl_nn_library(NSString *path) {
+    if (!path) return NO;
+    if ([path containsString:@"/Espresso.framework/"]) {
+        static int allow_espresso = -1;
+        if (allow_espresso < 0) {
+            const char *e = getenv("NVMTL_ALLOW_ESPRESSO");
+            allow_espresso = e && e[0] == '1' && e[1] == '\0';
+        }
+        if (allow_espresso) return NO;
+        static int said_espresso;
+        if (!said_espresso++)
+            nvlog("library: %s refused - Espresso kernels hang this GPU, falling back to CPU (set NVMTL_ALLOW_ESPRESSO=1 to override)", path.UTF8String);
+        return YES;
+    }
     static int allow = -1;
     if (allow < 0) {
         int refused_no_w32 = 0;
@@ -3206,8 +3218,7 @@ static BOOL nvmtl_nn_library(NSString *path) {
         else if (allow)
             nvlog("library: neural-network libraries allowed in %s (wave32 interlock active)", getprogname());
     }
-    if (allow || !path) return NO;
-    if (![path containsString:@"/Espresso.framework/"] && ![path containsString:@"/MPSNeuralNetwork.framework/"]) return NO;
+    if (allow || ![path containsString:@"/MPSNeuralNetwork.framework/"]) return NO;
     static int said; if (!said++) nvlog("library: %s refused - neural-network kernels hang this GPU, the framework runs them on the CPU", path.UTF8String);
     return YES;
 }
