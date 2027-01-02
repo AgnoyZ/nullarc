@@ -3435,18 +3435,30 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
 }
 static NSData *nvmtl_compile_fragment_constants(NSData *air, NSString *name, NSArray *indexed, NSString **error)
 {
-    if (!nvmtl_air_nir_fc_enabled() || !indexed.count || indexed.count > NULLARC_AIR_NIR_MAX_FC_SPECS) return nil;
+    if (!nvmtl_air_nir_fc_enabled() || !indexed.count ||
+        indexed.count > NULLARC_AIR_NIR_MAX_FC_SPECS) {
+        if (error) *error = @"strict AIR: function constant count is outside the supported range";
+        return nil;
+    }
     nvmtl_air_nir_fc_entry entries[NULLARC_AIR_NIR_MAX_FC_SPECS];
     nullarc_air_nir_fc_spec_t specs[NULLARC_AIR_NIR_MAX_FC_SPECS];
     NSUInteger n = 0;
     for (id value in indexed) {
         NSUInteger index = 0, type = 0;
         const void *data = NULL;
-        if (!nvmtl_indexed_constant_read(value, &index, &type, &data) || index > UINT32_MAX ||
-            type != MTLDataTypeUInt || !data) return nil;
+        if (!nvmtl_indexed_constant_read(value, &index, &type, &data) ||
+            index > UINT32_MAX || !data || n >= NULLARC_AIR_NIR_MAX_FC_SPECS) {
+            if (error) *error = @"strict AIR: malformed indexed function constant";
+            return nil;
+        }
+        const size_t byte_size = nvmtl_fc_width(type);
+        if (!byte_size || byte_size > NULLARC_AIR_NIR_MAX_FC_VALUE_BYTES) {
+            if (error) *error = @"strict AIR: unsupported function constant data type";
+            return nil;
+        }
         entries[n++] = (nvmtl_air_nir_fc_entry){
             .index = (uint32_t)index, .mtl_data_type = (uint32_t)type,
-            .bytes = data, .byte_size = sizeof(uint32_t),
+            .bytes = data, .byte_size = byte_size,
         };
     }
     uint32_t count = 0;

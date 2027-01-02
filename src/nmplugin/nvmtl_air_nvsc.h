@@ -42,6 +42,14 @@ extern "C" {
 #define NVMTL_AIR_NVSC_SAMPLE_BOUND_MODE 1u
 #define NVMTL_AIR_NVSC_SAMPLE_PIXEL_MODE 2u
 #define NVMTL_AIR_NVSC_STATIC_INIT "; nullarc.strict.fragment static_init"
+#define NVMTL_AIR_NVSC_QUARTZCORE_COMPOSITOR "; nullarc.strict.fragment quartzcore_compositor"
+
+static inline int nvmtl_air_nvsc_is_quartzcore_compositor(const char *text, size_t len)
+{
+    const size_t n = sizeof(NVMTL_AIR_NVSC_QUARTZCORE_COMPOSITOR) - 1u;
+    return text && len >= n &&
+           memcmp(text, NVMTL_AIR_NVSC_QUARTZCORE_COMPOSITOR, n) == 0;
+}
 
 static inline int nvmtl_air_nvsc_has_static_init(const char *text, size_t len)
 {

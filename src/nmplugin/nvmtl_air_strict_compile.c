@@ -215,11 +215,13 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         return 0;
     }
     const uint32_t sampled = nvmtl_air_nvsc_sample_mode(text, strlen(text)) != 0u;
+    const int compositor = nvmtl_air_nvsc_is_quartzcore_compositor(text, strlen(text));
     const int gpupass = stage == NULLARC_AIR_NIR_STAGE_FRAGMENT && nvmtl_air_nir_is_guarded_gpupass(text);
     if (g->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || g->arg_buffer_bytes != 0u ||
-        g->wave_size != 32u || g->has_discard != 0u || g->has_textures != sampled ||
+        g->wave_size != 32u || g->has_discard != 0u ||
+        (!compositor && g->has_textures != sampled) ||
         g->n_scalars != 0u || g->lds_bytes != 0u ||
-        (!gpupass && (g->n_textures != sampled || g->n_samplers != sampled ||
+        (!gpupass && !compositor && (g->n_textures != sampled || g->n_samplers != sampled ||
                       g->desc_table_sgpr_offset != (sampled ? 0u : NULLARC_AIR_NIR_GFX_SGPR_NONE) ||
                       (sampled && (stage != NULLARC_AIR_NIR_STAGE_FRAGMENT || g->n_buffers != 0u ||
                                    g->num_inputs != 1u || g->num_outputs != 1u || g->user_sgprs != 2u))))) {
@@ -251,6 +253,49 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
     if (gpupass && !sc_gpupass_layout_valid(g, &bm)) {
         snprintf(err, err_len, "strict GPUPass requires direct buffers followed by a read-only T0/[T1]/S0 table");
         return 0;
+    }
+    if (compositor) {
+        uint32_t active_rts = 0u;
+        if (stage != NULLARC_AIR_NIR_STAGE_FRAGMENT ||
+            g->n_buffers > NVMTL_AIR_NVSC_MAX_BUFFERS ||
+            g->n_arg_slots != g->n_buffers ||
+            g->n_arg_slots > NVMTL_AIR_NVSC_MAX_SLOTS ||
+            g->n_textures > NVMTL_AIR_NIR_GFX_MAX_TEX_SLOTS ||
+            g->n_samplers > 16u || g->num_outputs == 0u || g->num_outputs > 8u ||
+            g->num_inputs > 32u || g->spi_ps_input_cntl_count != g->num_inputs ||
+            g->scratch_bytes_per_wave > (1u << 20) ||
+            bm.n_buffers != g->n_buffers ||
+            ((g->n_textures || g->n_samplers) &&
+             (!bm.has_tex_slots || bm.n_tex_slots != g->n_textures + g->n_samplers)) ||
+            (!g->n_textures && !g->n_samplers && bm.has_tex_slots)) {
+            snprintf(err, err_len, "strict QuartzCore compositor layout exceeds the bounded NVSC graphics ABI");
+            return 0;
+        }
+        for (uint32_t rt = 0u; rt < 8u; rt++) {
+            const uint32_t cf = (g->spi_shader_col_format >> (rt * 4u)) & 0xFu;
+            const uint32_t cm = (g->cb_shader_mask >> (rt * 4u)) & 0xFu;
+            if (cf == 0u && cm == 0u) continue;
+            if (cf != 4u || cm != 0xFu) {
+                snprintf(err, err_len, "strict QuartzCore compositor render-target format is unsupported");
+                return 0;
+            }
+            active_rts++;
+        }
+        if (active_rts != g->num_outputs) {
+            snprintf(err, err_len, "strict QuartzCore compositor MRT count disagrees with shader exports");
+            return 0;
+        }
+        for (uint32_t i = 0u; i < g->n_arg_slots; i++) {
+            const nullarc_air_nir_arg_slot *slot = &g->arg_slots[i];
+            if (slot->kind != NULLARC_AIR_NIR_SLOT_BUFFER || slot->index >= g->n_buffers ||
+                slot->size != 2u || slot->offset > g->user_sgprs ||
+                slot->size > g->user_sgprs - slot->offset) {
+                snprintf(err, err_len, "strict QuartzCore compositor buffer slot is invalid");
+                return 0;
+            }
+        }
+        *bm_out = bm;
+        return 1;
     }
     if (sampled && !gpupass && (!bm.has_tex_slots || bm.n_tex_slots != 2u ||
         bm.tex_slots[0].kind != NVMTL_AIR_NIR_TEX_KIND_TEXTURE_2D ||
@@ -501,18 +546,13 @@ int nvmtl_air_strict_compile_expected_fc(const uint8_t *air, size_t air_size,
                          : NULLARC_AIR_NIR_STAGE_FRAGMENT;
         opts.wave_size = 32u;
         if (nvmtl_air_nvsc_has_static_init(result->text.gw.text, result->text.gw.text_len)) {
-            uint32_t indices[NULLARC_AIR_NIR_MAX_FC_SPECS];
-            uint32_t values[NULLARC_AIR_NIR_MAX_FC_SPECS];
-            int typed = fc_spec_count != 0u && nvmtl_air_nir_fc_enabled();
-            for (uint32_t i = 0; i < fc_spec_count; i++) {
-                typed &= fc_specs[i].data_type == NULLARC_AIR_NIR_FC_TYPE_UINT32;
-                indices[i] = fc_specs[i].index;
-                memcpy(&values[i], fc_specs[i].value, sizeof values[i]);
-            }
-            if (!typed || nvmtl_air_gateway_specialize_fragment(air, air_size, indices, values,
-                                                                  fc_spec_count, &result->text.gw) != 0) {
+            const int typed = nvmtl_air_nir_fc_enabled() &&
+                (!fc_spec_str || fc_spec_str[0] == 0) &&
+                nvmtl_air_gateway_specialize_fragment_fc(air, air_size, fc_specs,
+                    fc_spec_count, &result->text.gw) == NVMTL_AIR_GATEWAY_OK;
+            if (!typed) {
                 return sc_fail_native(result, NVMTL_AIR_NIR_ERR_UNSUPPORTED,
-                                      "strict fragment requires matching uint function constants");
+                                      "strict fragment function constants are missing required values or do not match AIR metadata");
             }
             /* The specialization is already reflected in canonical code and bindings. */
             fc_specs = NULL;
@@ -529,6 +569,9 @@ int nvmtl_air_strict_compile_expected_fc(const uint8_t *air, size_t air_size,
             }
             opts.flags = NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
         }
+        if (nvmtl_air_nvsc_is_quartzcore_compositor(result->text.gw.text,
+                                                    result->text.gw.text_len))
+            opts.flags |= NULLARC_AIR_NIR_GFX_FLAG_ALLOW_TEXTURES;
         nvmtl_air_nir_strict_selection_push();
         const int nrc = nvmtl_air_nir_compile_graphics_ex(
             result->text.gw.text, &opts, fc_specs, fc_spec_count, fc_spec_str, &result->graphics,
