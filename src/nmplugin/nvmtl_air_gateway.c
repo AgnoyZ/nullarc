@@ -1627,7 +1627,8 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
     const int buffer_ops = (stage == NVMTL_AIR_GATEWAY_STAGE_COMPUTE &&
                             mode == NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS);
     if (!mod || !entry_name) return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
-    if (mod->func_count != (mod->has_static_init ? 2u : NVMTL_AIR_SEM_MAX_FUNCTIONS) ||
+    if ((mod->has_static_init ? mod->func_count < 2u :
+         mod->func_count != NVMTL_AIR_SEM_MAX_FUNCTIONS) ||
         mod->air_entry_function >= mod->func_count ||
         mod->type_count == 0u || mod->md_count == 0u)
         return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
@@ -1677,11 +1678,19 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
         fn->linkage != NVMTL_AIR_SEM_LINK_INTERNAL)
         return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
     if (mod->has_static_init) {
-        char varying[64];
-        if (stage != NVMTL_AIR_GATEWAY_STAGE_FRAGMENT || !fn->has_return ||
-            !gw_type_is_vec4f32(mod, fn->ret_type) || !gw_sample_io_guard(mod, fn, varying))
+        if (!fn->has_return || !gw_type_is_vec4f32(mod, fn->ret_type))
             return NVMTL_AIR_GATEWAY_GUARD_METADATA;
-        return NVMTL_AIR_GATEWAY_GUARD_OK;
+        if (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT) {
+            char varying[64];
+            return gw_sample_io_guard(mod, fn, varying)
+                ? NVMTL_AIR_GATEWAY_GUARD_OK : NVMTL_AIR_GATEWAY_GUARD_METADATA;
+        }
+        if (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
+            (gw_direct_vertex_signature(mod, fn) ||
+             gw_attribute_vertex_signature(mod, fn) ||
+             gw_readonly_vertex_signature(mod, fn) >= 0))
+            return NVMTL_AIR_GATEWAY_GUARD_OK;
+        return NVMTL_AIR_GATEWAY_GUARD_METADATA;
     }
     if (fn->block_count != 1u || !fn->has_return)
         return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
