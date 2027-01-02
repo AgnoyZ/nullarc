@@ -3157,11 +3157,12 @@ static size_t gw_static_init_text(const nvmtl_air_sem_module_t *mod, char *text,
     return prefix_len + body_len;
 }
 
-int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
-                                          const uint32_t *indices, const uint32_t *values,
-                                          uint32_t count, nvmtl_air_gateway_result_t *result)
+static int gw_specialize_fragment_specs(const uint8_t *air, size_t air_size,
+                                        const nvmtl_air_static_spec_t *specs,
+                                        uint32_t count,
+                                        nvmtl_air_gateway_result_t *result)
 {
-    if (!air || !indices || !values || !count || count > NVMTL_AIR_STATIC_MAX_SPECS || !result ||
+    if (!air || (count && !specs) || count > NVMTL_AIR_STATIC_MAX_SPECS || !result ||
         result->stage != NVMTL_AIR_GATEWAY_STAGE_FRAGMENT ||
         !nvmtl_air_nvsc_has_static_init(result->text, result->text_len))
         return NVMTL_AIR_GATEWAY_ERR_ARG;
@@ -3172,11 +3173,10 @@ int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
     if (mod && text) {
         nvmtl_air_decode_info_t info = {0};
         nvmtl_air_decode_error_t err = {0};
-        nvmtl_air_static_spec_t specs[NVMTL_AIR_STATIC_MAX_SPECS];
-        for (uint32_t i = 0; i < count; i++)
-            specs[i] = (nvmtl_air_static_spec_t){indices[i], values[i]};
-        const char prefix[] = NVMTL_AIR_NVSC_SAMPLE_BOUND "\n";
-        const size_t prefix_len = sizeof prefix - 1u;
+        const char *prefix = strcmp(result->entry_name, "fixed_frag_lpf_cpf") == 0
+            ? NVMTL_AIR_NVSC_QUARTZCORE_COMPOSITOR "\n"
+            : NVMTL_AIR_NVSC_SAMPLE_BOUND "\n";
+        const size_t prefix_len = strlen(prefix);
         size_t body_len = 0u;
         rc = NVMTL_AIR_GATEWAY_ERR_GUARD;
         if (nvmtl_air_fragment_static_init_decode(air, air_size, &info, mod, &err) == NVMTL_AIR_DECODE_OK &&
@@ -3199,6 +3199,44 @@ int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
     free(text);
     free(mod);
     return rc;
+}
+
+int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
+                                          const uint32_t *indices, const uint32_t *values,
+                                          uint32_t count, nvmtl_air_gateway_result_t *result)
+{
+    if (!indices || !values || !count || count > NVMTL_AIR_STATIC_MAX_SPECS)
+        return NVMTL_AIR_GATEWAY_ERR_ARG;
+    nvmtl_air_static_spec_t specs[NVMTL_AIR_STATIC_MAX_SPECS];
+    memset(specs, 0, (size_t)count * sizeof *specs);
+    for (uint32_t i = 0u; i < count; i++) {
+        specs[i].index = indices[i];
+        specs[i].data_type = NULLARC_AIR_NIR_FC_TYPE_UINT32;
+        specs[i].byte_size = sizeof values[i];
+        memcpy(specs[i].value, &values[i], sizeof values[i]);
+    }
+    return gw_specialize_fragment_specs(air, air_size, specs, count, result);
+}
+
+int nvmtl_air_gateway_specialize_fragment_fc(
+    const uint8_t *air, size_t air_size,
+    const nullarc_air_nir_fc_spec_t *fc_specs, uint32_t count,
+    nvmtl_air_gateway_result_t *result)
+{
+    if (count > NVMTL_AIR_STATIC_MAX_SPECS || (count && !fc_specs))
+        return NVMTL_AIR_GATEWAY_ERR_ARG;
+    nvmtl_air_static_spec_t specs[NVMTL_AIR_STATIC_MAX_SPECS];
+    memset(specs, 0, (size_t)count * sizeof *specs);
+    for (uint32_t i = 0u; i < count; i++) {
+        const nullarc_air_nir_fc_spec_t *in = &fc_specs[i];
+        if (in->reserved != 0u || in->byte_size == 0u || in->byte_size > sizeof in->value)
+            return NVMTL_AIR_GATEWAY_ERR_ARG;
+        specs[i].index = in->index;
+        specs[i].data_type = in->data_type;
+        specs[i].byte_size = in->byte_size;
+        memcpy(specs[i].value, in->value, in->byte_size);
+    }
+    return gw_specialize_fragment_specs(air, air_size, specs, count, result);
 }
 
 static int gw_text_bytes_valid(const uint8_t *text, size_t len)

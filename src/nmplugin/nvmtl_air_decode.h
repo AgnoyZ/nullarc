@@ -1233,7 +1233,9 @@ int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
 
 typedef struct nvmtl_air_static_spec {
     uint32_t index;
-    uint32_t value;
+    uint32_t data_type;             /* nullarc_air_nir_fc_type_t */
+    uint32_t byte_size;
+    uint8_t value[32];              /* exact little-endian Metal payload */
 } nvmtl_air_static_spec_t;
 #define NVMTL_AIR_STATIC_MAX_SPECS NVMTL_AIR_SEM_MAX_GLOBALS
 

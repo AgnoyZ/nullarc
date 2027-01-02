@@ -121,6 +121,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "nvmtl_air_nir_abi.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -331,6 +333,13 @@ NVMTL_AIR_GATEWAY_API void nullarc_air_gateway_free(nvmtl_air_gateway_result_t *
 int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
                                           const uint32_t *indices, const uint32_t *values,
                                           uint32_t count, nvmtl_air_gateway_result_t *result);
+
+/* Typed form used by MTLFunctionConstantValues. Static-init functions accept
+ * only the scalar/vector types admitted by their checked AIR metadata. */
+int nvmtl_air_gateway_specialize_fragment_fc(
+    const uint8_t *air, size_t air_size,
+    const nullarc_air_nir_fc_spec_t *specs, uint32_t count,
+    nvmtl_air_gateway_result_t *result);
 
 /*
  * Pure cache-key helpers: lowercase 64-hex + NUL into out_hex[65]. They hash
