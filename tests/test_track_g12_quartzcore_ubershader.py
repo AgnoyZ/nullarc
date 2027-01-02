@@ -486,7 +486,7 @@ def main():
         wrapper, _ = quartzcore_slice_and_wrapper()
         path = work / "quartzcore.air"
         path.write_bytes(wrapper)
-        subprocess.run([binary, path, "-21", "0", str(4096 | 2048), work / "text"], check=True, env=env)
+        subprocess.run([binary, path, "-20", "0", str(4096 | 2048), work / "text"], check=True, env=env)
     print(f"Track G12: {len(cases)} hand-authored CFG cases passed")
 
 
