@@ -205,6 +205,13 @@ typedef struct {
     uint64_t isa_fnv1a64;
 } nvmtl_air_render_stage_info_t;
 
+/* Color registers translated from the validated Metal pipeline descriptor. */
+typedef struct {
+    uint32_t target_mask;
+    uint32_t blend_control;
+    uint32_t blend_opt;
+} nvmtl_air_render_color_state_t;
+
 typedef struct {
     nvmtl_air_render_stage_info_t vs;
     nvmtl_air_render_stage_info_t ps;
@@ -216,7 +223,9 @@ typedef struct {
     uint32_t fragment_buffer_binding;
     uint32_t fragment_buffer_type_size;
     uint32_t fragment_buffer_type_align;
-    uint32_t color_write_mask;
+    uint32_t color_write_mask; /* GFX11 channel order */
+    uint32_t blend_control;
+    uint32_t blend_opt;
 } nvmtl_air_render_pipeline_info_t;
 
 typedef struct {
@@ -269,6 +278,7 @@ typedef struct {
     float    viewport[6];
     uint32_t has_scissor;
     uint32_t scissor[4];
+    float    blend_color[4];
     uint32_t vertex_buffer_count;
     uint32_t vertex_binding;
     uint64_t vertex_resource_id;
@@ -307,6 +317,11 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
                                      const uint8_t *ps_nvsc, size_t ps_nvsc_len,
                                      nvmtl_air_render_pipeline_t **out,
                                      char *err, size_t err_len);
+int nvmtl_air_render_pipeline_create_with_color(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
+                                                const uint8_t *ps_nvsc, size_t ps_nvsc_len,
+                                                const nvmtl_air_render_color_state_t *color,
+                                                nvmtl_air_render_pipeline_t **out,
+                                                char *err, size_t err_len);
 void nvmtl_air_render_pipeline_destroy(nvmtl_air_render_pipeline_t *p);
 int nvmtl_air_render_pipeline_info(const nvmtl_air_render_pipeline_t *p,
                                    nvmtl_air_render_pipeline_info_t *out);
@@ -365,6 +380,8 @@ int nvmtl_air_render_capture_set_viewport(nvmtl_air_render_capture_t *c,
                                           const float vp[6], char *err, size_t err_len);
 int nvmtl_air_render_capture_set_scissor(nvmtl_air_render_capture_t *c,
                                          const uint32_t sc[4], char *err, size_t err_len);
+int nvmtl_air_render_capture_set_blend_color(nvmtl_air_render_capture_t *c,
+                                            const float rgba[4]);
 int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
                                   uint32_t primitive_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,

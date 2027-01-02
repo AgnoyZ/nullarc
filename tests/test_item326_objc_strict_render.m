@@ -515,14 +515,15 @@ int main(int argc, char **argv)
             CHECK(e8 != nil && [e8.localizedDescription containsString:@"alpha-to-coverage"]);
             d = make_pipe_desc(vfn, pfn);
             d.colorAttachments[0].blendingEnabled = YES;
+            d.colorAttachments[0].rgbBlendOperation = (MTLBlendOperation)UINT32_MAX;
             NSError *e9 = nil;
             CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e9] == nil);
-            CHECK(e9 != nil && [e9.localizedDescription containsString:@"blending is not supported"]);
+            CHECK(e9 != nil && [e9.localizedDescription containsString:@"invalid or unsupported blend operation or factor"]);
             d = make_pipe_desc(vfn, pfn);
-            d.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
+            d.colorAttachments[0].writeMask = (MTLColorWriteMask)0x10u;
             NSError *e10 = nil;
             CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e10] == nil);
-            CHECK(e10 != nil && [e10.localizedDescription containsString:@"partial color write masks"]);
+            CHECK(e10 != nil && [e10.localizedDescription containsString:@"invalid color write mask"]);
             d = make_pipe_desc(vfn, pfn);
             d.colorAttachments[0].pixelFormat = MTLPixelFormatBC1_RGBA;
             NSError *e11 = nil;
@@ -892,9 +893,9 @@ int main(int argc, char **argv)
                      ^(id<MTLRenderCommandEncoder> e) { [e setCullMode:MTLCullModeBack]; });
             neg_case(dev, qObj, psoObj, "line fill mode is not supported", "fill",
                      ^(id<MTLRenderCommandEncoder> e) { [e setTriangleFillMode:MTLTriangleFillModeLines]; });
-            neg_case(dev, qObj, psoObj, "blend color is not supported", "blend color",
+            neg_case(dev, qObj, psoObj, "invalid blend color", "blend color",
                      ^(id<MTLRenderCommandEncoder> e) {
-                         [e setBlendColorRed:0.0 green:0.0 blue:0.0 alpha:1.0];
+                         [e setBlendColorRed:__builtin_nanf("") green:0.0 blue:0.0 alpha:1.0];
                      });
             neg_case(dev, qObj, psoObj, "setVertexBufferOffset is not supported", "vertex buffer offset",
                      ^(id<MTLRenderCommandEncoder> e) { [e setVertexBufferOffset:0 atIndex:1]; });

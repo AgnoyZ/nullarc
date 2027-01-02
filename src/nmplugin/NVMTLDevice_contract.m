@@ -56,6 +56,22 @@ static void nvbt(const char *tag, int *count, int max);
 - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInteger)a2 deallocator:(id)a3
 {
     const MTLStorageMode sm = (MTLStorageMode)((a2 >> MTLResourceStorageModeShift) & 0xF);
+    if (nvmtl_air_native_only()) {
+        if (!a0 || !a1 || a1 > UINTPTR_MAX - (uintptr_t)a0 ||
+            (sm != MTLStorageModeShared && sm != MTLStorageModeManaged))
+            return nil;
+        NVMTLBuffer *b = [NVMTLBuffer new];
+        b->_storage = sm;
+        b->_ropt = a2 & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
+        // The native resource allocator has no import for caller-owned memory.
+        b->_strictMem = a0;
+        b->_strictMemLen = (size_t)a1;
+        b->_strictMemOwned = NO;
+        b->_b.size = (size_t)a1;
+        b->_hostBytes = a0; b->_hostBytesLen = (size_t)a1;
+        b->_hostDealloc = [a3 copy];
+        return b;
+    }
     if (!a1) { nvlog("newBufferWithBytesNoCopy: zero length -> nil (the deallocator is not called)"); return nil; }
     if (sm == MTLStorageModePrivate || sm == MTLStorageModeMemoryless) {
         nvlog("newBufferWithBytesNoCopy: storage mode %d -> nil (a real driver ABORTS: storageModePrivate incompatible with ...WithBytes variant of newBuffer)", (int)sm);
