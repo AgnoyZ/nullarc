@@ -432,7 +432,7 @@ int main(int argc, char **argv)
         if (static_init && expected == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC) {
             printf("Installed QuartzCore fixed_frag_lpf_cpf: scalable decode=%d block=%u record=%u bit=%zu\n",
                    rc, err.block_id, err.record_code, err.bit_offset);
-            CHECK(err.block_id == 11u && err.record_code == 20u);
+            CHECK(err.block_id == 12u && err.record_code == 2u && err.bit_offset == 190290u);
         }
     }
     nvmtl_air_sem_release_cfg(mod);
@@ -486,7 +486,7 @@ def main():
         wrapper, _ = quartzcore_slice_and_wrapper()
         path = work / "quartzcore.air"
         path.write_bytes(wrapper)
-        subprocess.run([binary, path, "-20", "0", str(4096 | 2048), work / "text"], check=True, env=env)
+        subprocess.run([binary, path, "-21", "0", str(4096 | 2048), work / "text"], check=True, env=env)
     print(f"Track G12: {len(cases)} hand-authored CFG cases passed")
 
 
