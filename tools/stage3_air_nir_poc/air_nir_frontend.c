@@ -2692,14 +2692,15 @@ emit_load(air_fn *f, const air_type *t, air_val ptr, unsigned align, nir_def **o
       return false;
    if (folded)
       return true;
+   /* A 1-bit memory load is not a valid NIR memory access width: ac_nir_lower_mem_access_bit_sizes computes
+    * bit_size / 8 == 0 and traps. Fail closed on any unfolded i1 load (a function-constant i1 load folded above
+    * never reaches here). Classify this before the address-shape check below so an i1 load stays an
+    * unsupported-feature refusal even when its symbolic module-scope global carries a 32-bit placeholder offset. */
+   if (bits == 1)
+      return unsupported(f->p, "a 1-bit load from memory is not supported (fail closed)");
    if (!ptr.is_ptr || ptr.as > 3 || ptr.v->num_components != 1 ||
        ptr.v->bit_size != ((ptr.as == 1 || ptr.as == 2) ? 64 : 32))
       return fail(f->p, "load requires an address with valid address space and width");
-   /* A 1-bit memory load is not a valid NIR memory access width: ac_nir_lower_mem_access_bit_sizes computes
-    * bit_size / 8 == 0 and traps. Fail closed on any unfolded i1 load (a function-constant i1 load folded above
-    * never reaches here). */
-   if (bits == 1)
-      return unsupported(f->p, "a 1-bit load from memory is not supported (fail closed)");
    if (t->kind == TY_PTR) {
       /* Loading a pointer value from memory (`load ptr addrspace(1), ptr %p`): the pointer is modelled as the
        * address-width integer of its address space (64-bit for addrspace 1/2, 32-bit for 0/3), and the loaded
@@ -3120,6 +3121,13 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *src_t, const a
    /* A float-to-float cast to the width the value already has is an identity (unless converting between half and
     * bfloat). BF16 conversions go through f32 via exact bit shift / RTE rounding. */
    if (strcmp(op, "fptrunc") == 0 || strcmp(op, "fpext") == 0) {
+      /* A wide vector (>4 lanes) is a scratch blob whose NIR value is a 32-bit byte offset, not lane data.
+       * Treating it as the destination type would be an identity on the offset and silently lose the
+       * conversion, so refuse wide half vector loads/conversions here; air.convert lowers them explicitly. */
+      if (ty_is_aggregate(src_t) || ty_is_aggregate(dst_t))
+         return unsupported(f->p,
+                            "wide half vector loads and conversions through %s are not supported; use air.convert",
+                            op);
       if (src_bf && dst_bf) {
          *out = src.v;
       } else if (src_bf) {
@@ -6991,9 +6999,6 @@ emit_load_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
       return false;
    if (!accept(pp, ","))
       return fail(f->p, "expected ',' after the loaded type");
-   if (vt.kind == TY_VEC && !vt.is_array && vt.count > 4 && ty_is_float(&vt) &&
-       ty_bits(&vt) == 16 && !ty_is_bfloat(&vt))
-      return unsupported(f->p, "half vector loads are limited to four components");
    air_type pt;
    if (!parse_type(f->p, pp, &pt))
       return false;
@@ -7009,7 +7014,14 @@ emit_load_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
       if (!ok)
          return false;
    }
-   if (!ptr.is_ptr || (pt.as && pt.as != ptr.as && !(ptr.as == 0 && ptr.sym)))
+   /* The declared pointer address space must agree with the pointer value's own space. Two exceptions are
+    * legitimate spellings the frontend already normalises: a constant global materialised into scratch
+    * storage (as 0, carrying sym) referenced through its declared addrspace(1)/(2) type, and a buffer
+    * argument whose LLVM parameter type says addrspace(1) while its AIR metadata binds it as addrspace(2)
+    * (or vice versa) -- both 1 and 2 are 64-bit buffer device addresses lowered by the same global path. */
+   if (!ptr.is_ptr ||
+       (pt.as && pt.as != ptr.as && !(ptr.as == 0 && ptr.sym) &&
+        !((pt.as == 1 || pt.as == 2) && (ptr.as == 1 || ptr.as == 2))))
       return fail(f->p, "load source does not match its declared pointer address space");
 
    unsigned align = 0;

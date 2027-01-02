@@ -59,7 +59,7 @@ MAKEFILE = "Makefile"
 CI = "tools/nullarc_offline_ci.py"
 HARNESS_C = "tests/test_wave18b_integration_cross_track.c"
 FRONTEND_PREIMAGE_SHA256 = "68b7891cd83ff60cf1f0730360340a8219ebc7fa352de9b4fce09bbaf2679a71"
-FRONTEND_FIX_SHA256 = "fc9ffbe20a59f3b07b31a10a0936c4d475774a58e4d4c2926043388944e7149c"
+FRONTEND_FIX_SHA256 = "ddaf6d7846fa36529c0d98f3e3d7d7886f277a9cef40d31182fdc26e4078c996"
 FRONTEND_MODE = 0o644
 # Reviewed exact (origin/main preimage, branch postimage) SHA-256 transitions.
 # The historical pair is retained from the earlier verified frontend fix; the
