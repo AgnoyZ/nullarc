@@ -1211,7 +1211,8 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_strictMemOwned && _strictMem) free(_strictMem);
     if (_strictMem) { _strictMem = NULL; _strictMemLen = 0u; _strictMemOwned = NO; }
     if (_nativeBuf) { nvmtl_vk_native_buf_owner_released(_nativeBuf); _nativeBuf = NULL; }
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
+    if (_b.buf) nvmtl_vk_buffer_retire(&_b);
+    if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
                     [h nvmtlReleaseSubAllocation:c]; }
@@ -6605,13 +6606,14 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
     if (_g2Cap) nvmtl_g2_runtime_capture_set_depth_bias(_g2Cap, (bias != 0.0f || slope != 0.0f) ? 1 : 0);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    const float rgba[4] = { r, g, b, a };
     if (_cb && _cb->_strictRenderCapture) {
         if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        (void)r; (void)g; (void)b; (void)a;
-        nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: blend color is not supported by the opaque guarded subset");
+        if (nvmtl_air_render_capture_set_blend_color(_cb->_strictRenderCapture, rgba) != NVMTL_AIR_RENDER_OK)
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid blend color");
         return;
     }
-    float rgba[4] = { r, g, b, a }; nvmtl_vk_cmd_set_blend_color(&_cb->_c, rgba);
+    nvmtl_vk_cmd_set_blend_color(&_cb->_c, rgba);
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_blend_color(_g1Shadow, rgba);
     if (_g1Cap) nvmtl_g1_runtime_capture_set_blend_color(_g1Cap, rgba);
     if (_g2Cap) nvmtl_g2_runtime_capture_set_blend_color(_g2Cap, rgba);
@@ -10479,8 +10481,31 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
     }
     return e;
 }
+- (void)nvmtlQueueDrawablePresentation:(dispatch_block_t)action {
+    if (!_presentations) _presentations = [NSMutableArray new];
+    [_presentations addObject:[action copy]];
+    _nPresent++;
+}
 - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
     if (!drawable || _committed) return;
+    if (_strictSubmitBuffer || nvmtl_air_native_only()) {
+        if (_strictSubmitBuffer && [drawable respondsToSelector:@selector(texture)]) {
+            id<MTLTexture> tx = [(id<CAMetalDrawable>)drawable texture];
+            NVMTLTexture *texture = [tx isKindOfClass:[NVMTLTexture class]] ? (NVMTLTexture *)tx : nil;
+            if (texture && texture->_strictResource) {
+                nvmtl_native_resource_info info;
+                static const uint32_t present_nop[] = { 0xC0001000u, 0u };
+                if (nvmtl_native_resource_get(texture->_strictResource, &info) != 0 ||
+                    nvmtl_submit_present_record(_strictSubmitBuffer, present_nop, 2u, info.handle) != 0) {
+                    [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native present rejected"}]];
+                    return;
+                }
+                nvmtl_retain_resource(self, texture);
+            }
+        }
+        [self nvmtlQueueDrawablePresentation:action];
+        return;
+    }
     /* Wave 14D (Item 257): resolve the drawable backing ONCE for both the unified-bus present record and
      * the native-present descriptor. Host-backed CAMetalLayer drawables have no _backBuf; their VMID-B
      * VA comes from the selector-23 import cache (same path the proven native present uses), with the
@@ -10581,9 +10606,7 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
         _present = (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
         nvmtl_surf_dirty(self, _present);
     }
-    if (!_presentations) _presentations = [NSMutableArray new];
-    [_presentations addObject:[action copy]];
-    _nPresent++;
+    [self nvmtlQueueDrawablePresentation:action];
     if (nvmtl_g1_shadow_enabled()) nvmtl_g1_shadow_note_frame_boundary();
 
     /* Wave 7C / P10-3b: record the linear IOSurface present descriptor for the opt-in native
@@ -10651,18 +10674,6 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
     }
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
-    if (_strictSubmitBuffer && [drawable respondsToSelector:@selector(texture)]) {
-        NVMTLTexture *texture = (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
-        if ([texture isKindOfClass:[NVMTLTexture class]] && texture->_strictResource) {
-            nvmtl_native_resource_info info;
-            if (nvmtl_native_resource_get(texture->_strictResource, &info) == 0) {
-                nvmtl_retain_resource(self, texture);
-                static const uint32_t present_nop[] = { 0xC0001000u, 0u };
-                if (nvmtl_submit_present_record(_strictSubmitBuffer, present_nop, 2u, info.handle) != (nvmtl_native_status)0)
-                    [self nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:@"strict native present rejected"}]];
-            }
-        }
-    }
     [self nvmtlRecordDrawable:drawable presentation:^{ [drawable present]; }];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {

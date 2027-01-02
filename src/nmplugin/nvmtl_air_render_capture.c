@@ -589,10 +589,24 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
                                      nvmtl_air_render_pipeline_t **out,
                                      char *err, size_t err_len)
 {
+    return nvmtl_air_render_pipeline_create_with_color(vs_nvsc, vs_nvsc_len, ps_nvsc, ps_nvsc_len,
+                                                       NULL, out, err, err_len);
+}
+
+int nvmtl_air_render_pipeline_create_with_color(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
+                                                const uint8_t *ps_nvsc, size_t ps_nvsc_len,
+                                                const nvmtl_air_render_color_state_t *color,
+                                                nvmtl_air_render_pipeline_t **out,
+                                                char *err, size_t err_len)
+{
     if (out) *out = NULL;
     if (err && err_len) err[0] = 0;
     if (!vs_nvsc || !ps_nvsc || !out) {
         rp_err(err, err_len, "null graphics NVSC input or output");
+        return NVMTL_AIR_RENDER_ERR_ARG;
+    }
+    if (color && color->target_mask > 0xFu) {
+        rp_err(err, err_len, "invalid color write mask");
         return NVMTL_AIR_RENDER_ERR_ARG;
     }
     nvmtl_air_render_pipeline_info_t info;
@@ -673,7 +687,11 @@ int nvmtl_air_render_pipeline_create(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
     info.fragment_buffer_binding = info.has_fragment_buffer ? info.ps.buffer_binding[0] : 0u;
     info.fragment_buffer_type_size = info.has_fragment_buffer ? info.ps.buffer_type_size[0] : 0u;
     info.fragment_buffer_type_align = info.has_fragment_buffer ? info.ps.buffer_type_align[0] : 0u;
-    info.color_write_mask = 0xFu;
+    info.color_write_mask = color ? color->target_mask : 0xFu;
+    if (color) {
+        info.blend_control = color->blend_control;
+        info.blend_opt = color->blend_opt;
+    }
     if ((info.has_vertex_buffer &&
          info.vertex_buffer_binding >= NULLARC_AIR_NIR_MAX_BUFFERS) ||
         (info.has_fragment_buffer &&
@@ -773,6 +791,7 @@ struct nvmtl_air_render_capture {
     float    viewport[6];
     int      has_scissor;
     uint32_t scissor[4];
+    float    blend_color[4];
     uint32_t draw_count;
     nvmtl_air_render_draw_record_t records[NVMTL_AIR_RENDER_MAX_DRAWS];
     rp_pipeline_t *record_pipelines[NVMTL_AIR_RENDER_MAX_DRAWS];
@@ -1201,6 +1220,18 @@ const uint8_t *nvmtl_air_render_pipeline_isa(const nvmtl_air_render_pipeline_t *
     return NULL;
 }
 
+int nvmtl_air_render_capture_set_blend_color(nvmtl_air_render_capture_t *c,
+                                            const float rgba[4])
+{
+    if (!c || !rgba) return NVMTL_AIR_RENDER_ERR_ARG;
+    if (c->ended) return NVMTL_AIR_RENDER_ERR_ENDED;
+    if (!c->pass_begin) return NVMTL_AIR_RENDER_ERR_PASS_INVALID;
+    for (uint32_t i = 0u; i < 4u; i++)
+        if (!isfinite(rgba[i])) return NVMTL_AIR_RENDER_ERR_ARG;
+    memcpy(c->blend_color, rgba, sizeof c->blend_color);
+    return NVMTL_AIR_RENDER_OK;
+}
+
 static int rp_texture_format(uint32_t index, const nvmtl_air_render_texture_t *tex,
                              nvmtl_g1_pixel_format *format)
 {
@@ -1291,6 +1322,43 @@ static int rp_validate_draw_args(uint32_t primitive_type, uint32_t vertex_start,
         return NVMTL_AIR_RENDER_ERR_DRAW_INSTANCE;
     }
     return NVMTL_AIR_RENDER_OK;
+}
+
+/* G1 prepares an opaque pass with an optional clear draw. Place the captured
+ * state immediately before the application draw so the clear can write RGBA. */
+static int rp_apply_draw_color(nvmtl_gfx11_ib *ib, const nvmtl_air_render_draw_record_t *rec)
+{
+    const nvmtl_air_render_pipeline_info_t *p = &rec->pipeline;
+    if (p->color_write_mask > 0xFu) return 0;
+    if (!p->blend_control && p->color_write_mask == 0xFu) return 1;
+
+    uint32_t state[] = {
+        NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u),
+        NVMTL_GFX11_CTX_IDX(NVMTL_R_028238_CB_TARGET_MASK), p->color_write_mask,
+        NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u),
+        NVMTL_GFX11_CTX_IDX(NVMTL_R_028780_CB_BLEND0_CONTROL), p->blend_control,
+        NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 2u),
+        NVMTL_GFX11_CTX_IDX(NVMTL_R_028760_SX_MRT0_BLEND_OPT), p->blend_opt,
+        NVMTL_GFX11_PKT3_HDR(NVMTL_GFX11_PKT3_SET_CONTEXT_REG, 5u),
+        NVMTL_GFX11_CTX_IDX(NVMTL_G1_R_028414_CB_BLEND_RED), 0u, 0u, 0u, 0u,
+    };
+    memcpy(state + 11u, rec->blend_color, sizeof rec->blend_color);
+    const size_t words = p->blend_control ? sizeof state / sizeof state[0] : 3u;
+    if (words > ib->cap_dw - ib->ndw) return 0;
+
+    size_t draw = ib->ndw;
+    for (size_t pos = 0u; pos < ib->ndw;) {
+        const uint32_t hdr = ib->buf[pos];
+        const unsigned op = (hdr >> 8) & 0xffu;
+        const unsigned count = (hdr >> 16) & 0x3fffu;
+        if (op == NVMTL_GFX11_PKT3_DRAW_INDEX_AUTO) draw = pos;
+        pos += (op == NVMTL_GFX11_PKT3_NOP && count == 0x3fffu) ? 1u : count + 2u;
+    }
+    if (draw == ib->ndw) return 0;
+    memmove(ib->buf + draw + words, ib->buf + draw, (ib->ndw - draw) * sizeof state[0]);
+    memcpy(ib->buf + draw, state, words * sizeof state[0]);
+    ib->ndw += words;
+    return nvmtl_g1_exec_validate_ib(ib->buf, ib->ndw, 1, 0, NULL) == NVMTL_G1_EXEC_OK;
 }
 
 int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
@@ -1513,11 +1581,15 @@ int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
         return NVMTL_AIR_RENDER_ERR_DRAW_PREP;
     }
 
+    if (!rp_apply_draw_color(&ib, rec)) {
+        rp_err(err, err_len, "native render package refused captured color state");
+        return NVMTL_AIR_RENDER_ERR_DRAW_PREP;
+    }
     rec->pm4_dwords = (uint32_t)ib.ndw;
     rec->pm4_first = rec->pm4_ib[0];
     rec->pm4_last = rec->pm4_ib[rec->pm4_dwords - 1u];
     rec->g1_fallback_mask = 0u;
-    rec->g1_ib_dwords = eres.ib_dwords_written;
+    rec->g1_ib_dwords = rec->pm4_dwords;
     rec->g1_draws_emitted = eres.draws_emitted;
     rec->g1_emitted_attr_ring = (uint32_t)eres.emitted_attr_ring;
     rec->g1_emitted_clear_quad = (uint32_t)eres.emitted_clear_quad;
@@ -1588,6 +1660,7 @@ int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
     if (c->has_viewport) memcpy(rec.viewport, c->viewport, sizeof rec.viewport);
     rec.has_scissor = (uint32_t)c->has_scissor;
     if (c->has_scissor) memcpy(rec.scissor, c->scissor, sizeof rec.scissor);
+    memcpy(rec.blend_color, c->blend_color, sizeof rec.blend_color);
     rec.pipeline = p->info;
 
     rec.vertex_buffer_count = p->info.vs.n_buffers;

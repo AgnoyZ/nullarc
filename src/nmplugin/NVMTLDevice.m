@@ -2529,7 +2529,9 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
         uint32_t bpp = 0u;
         switch (d.pixelFormat) {
         case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
         case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
         case MTLPixelFormatRGB10A2Unorm:
         case MTLPixelFormatBGR10A2Unorm:
             bpp = 4u;
@@ -2541,7 +2543,7 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
             return nil;
         }
         const NSUInteger planeCount = IOSurfaceGetPlaneCount(surf);
-        if (plane >= MAX((NSUInteger)1, planeCount)) return nil;
+        if (plane != 0u || planeCount > 1u) return nil;
         const size_t w = planeCount ? IOSurfaceGetWidthOfPlane(surf, (uint32_t)plane) : IOSurfaceGetWidth(surf);
         const size_t h = planeCount ? IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane) : IOSurfaceGetHeight(surf);
         const size_t pitch = planeCount ? IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane) : IOSurfaceGetBytesPerRow(surf);
@@ -2554,8 +2556,10 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
         const uint32_t rgb10Format = (uint32_t)'RG10';
         const uint32_t bgr10Format = (uint32_t)'BG10';
         const BOOL formatMatches =
-            (d.pixelFormat == MTLPixelFormatBGRA8Unorm && surfaceFormat == bgraFormat) ||
-            (d.pixelFormat == MTLPixelFormatRGBA8Unorm && surfaceFormat == rgbaFormat) ||
+            ((d.pixelFormat == MTLPixelFormatBGRA8Unorm || d.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) &&
+             surfaceFormat == bgraFormat) ||
+            ((d.pixelFormat == MTLPixelFormatRGBA8Unorm || d.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) &&
+             surfaceFormat == rgbaFormat) ||
             (d.pixelFormat == MTLPixelFormatRGBA16Float && surfaceFormat == rgbaHalfFormat) ||
             (d.pixelFormat == MTLPixelFormatRGB10A2Unorm && surfaceFormat == rgb10Format) ||
             (d.pixelFormat == MTLPixelFormatBGR10A2Unorm && (surfaceFormat == bgr10Format || surfaceFormat == (uint32_t)'l10r'));
@@ -2570,7 +2574,7 @@ static NVMTLTexture *nvmtl_surface_make_root(id dev, MTLTextureDescriptor *d, IO
                 (uint32_t)w, (uint32_t)h, (uint32_t)pitch, nvmtl_surf_share_fourcc(surfaceFormat)
             };
             // Selector 23 exports the whole IOSurface at offset zero.
-            if (planeCount > 1u || plane != 0u || !layout.format ||
+            if (!layout.format ||
                 w != IOSurfaceGetWidth(surf) || h != IOSurfaceGetHeight(surf) ||
                 pitch != IOSurfaceGetBytesPerRow(surf) ||
                 phx_surface_export_span(pitch * h, bytes, NVMTL_NATIVE_PAGE_SIZE, &span) != 0) {
@@ -3431,7 +3435,7 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
     if (!vf->_spirv || !nvmtl_air_is_nvsc_blob(vf->_spirv) ||
         !ff->_spirv || !nvmtl_air_is_nvsc_blob(ff->_spirv))
         return nvmtl_fail(err, nvmtl_strict_render_pipeline_why(d));
-    uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount);
+    const NSUInteger rsc = [d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount;
     if (rsc != 1u)
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - only single-sample pipelines are supported");
     if (d.depthAttachmentPixelFormat != MTLPixelFormatInvalid || d.stencilAttachmentPixelFormat != MTLPixelFormatInvalid)
@@ -3453,16 +3457,30 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
             (unsigned long)ca0.pixelFormat]);
     if (nvalid != 1u)
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - exactly one valid color attachment at index 0 is required");
-    if (ca0.writeMask != MTLColorWriteMaskAll)
-        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - partial color write masks are not supported");
-    if (ca0.blendingEnabled)
-        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - blending is not supported by the opaque guarded subset");
+    nvmtl_air_render_color_state_t color;
+    if (ca0.writeMask > MTLColorWriteMaskAll ||
+        nvmtl_g1_runtime_mtl_write_mask_to_cb_target_mask((uint32_t)ca0.writeMask, &color.target_mask) != 0)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - invalid color write mask");
+    const nvmtl_g2_blend_state_t blend = {
+        .enabled = ca0.blendingEnabled ? 1 : 0,
+        .src_rgb = (uint32_t)ca0.sourceRGBBlendFactor, .dst_rgb = (uint32_t)ca0.destinationRGBBlendFactor,
+        .rgb_op = (uint32_t)ca0.rgbBlendOperation,
+        .src_alpha = (uint32_t)ca0.sourceAlphaBlendFactor, .dst_alpha = (uint32_t)ca0.destinationAlphaBlendFactor,
+        .alpha_op = (uint32_t)ca0.alphaBlendOperation,
+    };
+    if (ca0.rgbBlendOperation > MTLBlendOperationMax || ca0.alphaBlendOperation > MTLBlendOperationMax ||
+        ca0.sourceRGBBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+        ca0.destinationRGBBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+        ca0.sourceAlphaBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+        ca0.destinationAlphaBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+        nvmtl_g2_encode_blend_state(&blend, &color.blend_control, &color.blend_opt) != NVMTL_G2_OK)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - invalid or unsupported blend operation or factor");
     nvmtl_air_render_pipeline_t *sp = NULL;
     char perr[256];
     perr[0] = 0;
-    const int prc = nvmtl_air_render_pipeline_create(
+    const int prc = nvmtl_air_render_pipeline_create_with_color(
         (const uint8_t *)vf->_spirv.bytes, vf->_spirv.length,
-        (const uint8_t *)ff->_spirv.bytes, ff->_spirv.length, &sp, perr, sizeof perr);
+        (const uint8_t *)ff->_spirv.bytes, ff->_spirv.length, &color, &sp, perr, sizeof perr);
     if (prc != NVMTL_AIR_RENDER_OK)
         return nvmtl_fail(err, [NSString stringWithFormat:
             @"strict AIR render pipeline refused: %s (no legacy SPIR-V/translator fallback)",
@@ -3503,7 +3521,8 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
     ps->_descriptor = [d copy];
     ps->_vname = vf->_fname;
     ps->_fname = ff->_fname;
-    ps->_blend = [NSString stringWithFormat:@"strict opaque color mask 0x%x fmt %lu", 0xFu, (unsigned long)ca0.pixelFormat];
+    ps->_blend = [NSString stringWithFormat:@"strict %@ color mask 0x%lx fmt %lu",
+                  blend.enabled ? @"blended" : @"opaque", (unsigned long)ca0.writeMask, (unsigned long)ca0.pixelFormat];
     nvlog("newRenderPipelineStateWithDescriptor: %s / %s -> %p (strict native NVSC graphics pipeline)",
           vf->_fname.UTF8String, ff->_fname.UTF8String, (__bridge void *)ps);
     return ps;

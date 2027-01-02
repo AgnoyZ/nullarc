@@ -247,8 +247,8 @@ def audit_sources(failures: list[str]) -> None:
     rp_vk = device_m.find("nvmtl_vk_init()", rp_fn)
     if not (rp_fn >= 0 and rp_guard > rp_fn and rp_build > rp_guard and rp_vk > rp_build):
         failures.append("strict render pipeline must be created before nvmtl_vk_init")
-    if "nvmtl_air_render_pipeline_create(" not in device_m:
-        failures.append("production render pipeline helper missing nvmtl_air_render_pipeline_create")
+    if "nvmtl_air_render_pipeline_create_with_color(" not in device_m:
+        failures.append("production render pipeline helper missing nvmtl_air_render_pipeline_create_with_color")
     tx_fn = device_m.find("- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {")
     tx_guard = device_m.find("if (nvmtl_air_native_only())", tx_fn)
     tx_vk = device_m.find("nvmtl_vk_init()", tx_fn)
@@ -331,7 +331,7 @@ def audit_sources(failures: list[str]) -> None:
                 "strict AIR render: invalid T0 texture binding",
                 "strict AIR render: invalid S0 sampler binding",
                 "strict AIR render encoder: operation after endEncoding is refused",
-                "strict AIR render: blend color is not supported",
+                "strict AIR render: invalid blend color",
                 "strict AIR render: culling is not supported",
                 "operation after endEncoding is refused"):
         if tok not in main_m:
