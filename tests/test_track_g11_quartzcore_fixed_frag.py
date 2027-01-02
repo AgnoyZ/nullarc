@@ -140,12 +140,18 @@ static void check_quartzcore_g12_boundary(const char *path)
     nvmtl_air_gateway_result_t result = {0};
     nvmtl_air_gateway_diag_t diag = {0};
     const int admitted = nullarc_air_gateway_bytes_to_text_auto(air, size, 0u, NULL, NULL, 0u, &result, &diag);
-    /* Track G20-A: the decoder retry now closes the installed wrapper, so the
-     * gateway progresses from a decode refusal to the multi-definition guard. */
-    CHECK_EQ(admitted, NVMTL_AIR_GATEWAY_ERR_GUARD);
+    /* Track G20-D2: the gateway now admits the installed fixed_frag_lpf_cpf
+     * wrapper through the bounded scalable compositor fragment guard and emits
+     * the static-init marker text; typed function-constant specialization and
+     * GFX11/NVSC v3 compilation happen in the strict compile step. */
+    CHECK_EQ(admitted, NVMTL_AIR_GATEWAY_OK);
     CHECK_EQ(diag.decode_status, 0);
-    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_METADATA);
-    CHECK(result.text == NULL);
+    CHECK_EQ(diag.guard_reason, NVMTL_AIR_GATEWAY_GUARD_OK);
+    CHECK(result.text != NULL);
+    CHECK_EQ(result.stage, NVMTL_AIR_GATEWAY_STAGE_FRAGMENT);
+    CHECK(strcmp(result.entry_name, "fixed_frag_lpf_cpf") == 0);
+    CHECK_EQ(result.text_len, strlen(NVMTL_AIR_NVSC_STATIC_INIT) + 1u);
+    CHECK(strncmp(result.text, NVMTL_AIR_NVSC_STATIC_INIT, strlen(NVMTL_AIR_NVSC_STATIC_INIT)) == 0);
     nullarc_air_gateway_free(&result);
 
     error = (nvmtl_air_decode_error_t){0};
@@ -390,7 +396,7 @@ def main() -> int:
         if descriptor_result.returncode:
             return descriptor_result.returncode
 
-    print(f"QUARTZCORE fixed_frag_lpf_cpf wrapper_offset={wrapper_offset} size={len(wrapper)}; full entry progresses to the strict METADATA gateway guard")
+    print(f"QUARTZCORE fixed_frag_lpf_cpf wrapper_offset={wrapper_offset} size={len(wrapper)}; full entry passes the scalable compositor fragment gateway guard")
     return 0
 
 

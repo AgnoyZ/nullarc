@@ -151,7 +151,10 @@ extern "C" {
 #define NVMTL_AIR_GATEWAY_DECODER_ID_V3    0x00010004u
 
 #define NVMTL_AIR_GATEWAY_MAX_INPUT_BYTES  (64u * 1024u * 1024u)
-#define NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES   32767u
+/* Track G20-D2: specialized QuartzCore compositor fragment text (entry +
+ * reachable helper definitions + metadata) reaches ~56 KiB; keep bounded
+ * headroom for richer multi-feature specializations. */
+#define NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES   131071u
 #define NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME   63u
 
 #define NVMTL_AIR_GATEWAY_OPTIONS_V1       0u
