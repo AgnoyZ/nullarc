@@ -37,6 +37,7 @@ fi
 
 B="$MESA_BUILD"
 CC=${CC:-cc}
+SANITIZER=${SANITIZER:-}
 
 for lib in \
     "$B/src/compiler/nir/libnir.a" \
@@ -137,7 +138,7 @@ $CC -std=c11 -O1 -g -dynamiclib -fvisibility=hidden \
     -Wall -Wextra -Werror \
     -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-variable \
     -Wno-unused-but-set-variable -Wno-sign-compare \
-    $INCLUDES $DEFINES \
+    $INCLUDES $DEFINES $SANITIZER \
     "$here/air_nir_frontend.c" "$here/air_nir_compiler.c" "$here/air_nir_dylib.c" \
     -o "$TMP_OUT" $LIBS
 
