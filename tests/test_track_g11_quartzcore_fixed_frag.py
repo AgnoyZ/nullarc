@@ -132,10 +132,10 @@ static void check_quartzcore_g12_boundary(const char *path)
     nvmtl_air_decode_info_t info = {0};
     nvmtl_air_decode_error_t error = {0};
     const int decoded = nvmtl_air_fragment_static_init_decode(air, size, &info, module, &error);
-    CHECK_EQ(decoded, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC);
-    CHECK_EQ(error.block_id, 11u);
-    CHECK_EQ(error.record_code, 20u);
-    CHECK_EQ(error.bit_offset, 177260u);
+    CHECK_EQ(decoded, NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT);
+    CHECK_EQ(error.block_id, 12u);
+    CHECK_EQ(error.record_code, 29u);
+    CHECK_EQ(error.bit_offset, 188878u);
 
     nvmtl_air_gateway_result_t result = {0};
     nvmtl_air_gateway_diag_t diag = {0};
