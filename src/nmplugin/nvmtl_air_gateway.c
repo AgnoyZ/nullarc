@@ -260,10 +260,10 @@ static int gw_md_i32_value(gw_guard_t *g, int32_t idx, int32_t *out)
     if (!m || m->kind != NVMTL_AIR_SEM_MD_VALUE) return 0;
     const nvmtl_air_sem_module_t *mod = g->mod;
     if (m->value_id >= mod->value_count) return 0;
-    const nvmtl_air_sem_value_t *v = &mod->values[m->value_id];
+    const nvmtl_air_sem_value_t *v = nullarc_sem_module_value(mod, m->value_id);
     if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT) return 0;
     if (v->index >= mod->const_count) return 0;
-    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    const nvmtl_air_sem_const_t *c = nullarc_sem_module_const(mod, v->index);
     if ((c->kind != NVMTL_AIR_SEM_CONST_INTEGER &&
          c->kind != NVMTL_AIR_SEM_CONST_NULL) || c->bit_width != 32u) return 0;
     if (c->type_id >= mod->type_count) return 0;
@@ -347,11 +347,13 @@ static int gw_fragment_returns_second_vec4f32(const nvmtl_air_sem_module_t *mod,
 /* Track D Step 2: mark the bounded type/constant closure used by the selected
  * graphics entry.  Invalid edges fail closed here, before a table entry can be
  * skipped by the policy loops below. */
+/* Matches the decoder scalable constant ceiling (2048). */
+#define GW_CONSTANT_CAP 2048u
+
 typedef struct {
     uint8_t types[sizeof(((nvmtl_air_sem_module_t *)0)->types) /
                   sizeof(((nvmtl_air_sem_module_t *)0)->types[0])];
-    uint8_t constants[sizeof(((nvmtl_air_sem_module_t *)0)->constants) /
-                      sizeof(((nvmtl_air_sem_module_t *)0)->constants[0])];
+    uint8_t constants[GW_CONSTANT_CAP];
 } gw_reachability_t;
 
 static int gw_reach_type(const nvmtl_air_sem_module_t *mod, gw_reachability_t *r,
@@ -397,7 +399,7 @@ static int gw_reach_value(const nvmtl_air_sem_module_t *mod, gw_reachability_t *
 {
     if (value_id >= mod->value_count) return value_id >= mod->value_count &&
         value_id < mod->value_count + NVMTL_AIR_SEM_MAX_PARAMS;
-    const nvmtl_air_sem_value_t *v = &mod->values[value_id];
+    const nvmtl_air_sem_value_t *v = nullarc_sem_module_value(mod, value_id);
     if (!gw_reach_type(mod, r, v->type_id)) return 0;
     if (v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT) {
         if (v->index >= mod->const_count) return 0;
@@ -416,7 +418,7 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
     memset(r, 0, sizeof *r);
     /* Validate every table edge before unreachable entries may be skipped. */
     if (mod->type_count > sizeof(mod->types) / sizeof(mod->types[0]) ||
-        mod->const_count > sizeof(mod->constants) / sizeof(mod->constants[0])) return 0;
+        mod->const_count > GW_CONSTANT_CAP) return 0;
     for (uint32_t i = 0; i < mod->type_count; i++) {
         const nvmtl_air_sem_type_t *t = &mod->types[i];
         if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER &&
@@ -436,7 +438,7 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
         }
     }
     for (uint32_t i = 0; i < mod->const_count; i++)
-        if (mod->constants[i].type_id >= mod->type_count) return 0;
+        if ((*nullarc_sem_module_const(mod, i)).type_id >= mod->type_count) return 0;
     if (!gw_reach_type(mod, r, fn->ret_type)) return 0;
     for (uint32_t i = 0; i < fn->param_count; i++)
         if (!gw_reach_type(mod, r, fn->param_types[i])) return 0;
@@ -467,11 +469,11 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
     int changed;
     do {
         changed = 0;
-        uint8_t constants_before[sizeof(mod->constants) / sizeof(mod->constants[0])];
+        uint8_t constants_before[GW_CONSTANT_CAP];
         memcpy(constants_before, r->constants, sizeof constants_before);
         for (uint32_t i = 0; i < mod->const_count; i++) {
             if (!r->constants[i]) continue;
-            const nvmtl_air_sem_const_t *c = &mod->constants[i];
+            const nvmtl_air_sem_const_t *c = nullarc_sem_module_const(mod, i);
             if (!gw_reach_type(mod, r, c->type_id)) return 0;
             if (c->elem_type != NVMTL_AIR_SEM_NO_INDEX && c->elem_type != 0u &&
                 !gw_reach_type(mod, r, c->elem_type)) return 0;
@@ -480,7 +482,7 @@ static int gw_graphics_reachability(const nvmtl_air_sem_module_t *mod,
                 for (uint32_t j = 0; j < c->elem_count; j++) {
                     const uint32_t value_id = (uint32_t)c->elem_bits[j];
                     if (value_id >= mod->value_count) return 0;
-                    const nvmtl_air_sem_value_t *v = &mod->values[value_id];
+                    const nvmtl_air_sem_value_t *v = nullarc_sem_module_value(mod, value_id);
                     if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT || v->index >= mod->const_count) return 0;
                     if (!r->constants[v->index]) { r->constants[v->index] = 1u; changed = 1; }
                 }
@@ -540,9 +542,9 @@ static int gw_metadata_type_is_unreferenced(const nvmtl_air_sem_module_t *mod,
         }
     }
     for (uint32_t i = 0; i < mod->value_count; i++)
-        if (mod->values[i].type_id == type_id) return 0;
+        if ((*nullarc_sem_module_value(mod, i)).type_id == type_id) return 0;
     for (uint32_t i = 0; i < mod->const_count; i++) {
-        const nvmtl_air_sem_const_t *c = &mod->constants[i];
+        const nvmtl_air_sem_const_t *c = nullarc_sem_module_const(mod, i);
         if (c->type_id == type_id || c->elem_type == type_id ||
             c->source_type_id == type_id || c->gep_source_type_id == type_id ||
             c->gep_base_type_id == type_id || c->gep_pointee_type_id == type_id)
@@ -590,7 +592,7 @@ static int gw_guard_entry_value(gw_guard_t *g, int32_t idx)
     if (vt->kind != NVMTL_AIR_SEM_TYPE_POINTER && vt->kind != NVMTL_AIR_SEM_TYPE_FUNCTION)
         return 0;
     if (m->value_id >= mod->value_count) return 0;
-    const nvmtl_air_sem_value_t *v = &mod->values[m->value_id];
+    const nvmtl_air_sem_value_t *v = nullarc_sem_module_value(mod, m->value_id);
     if (v->kind != NVMTL_AIR_SEM_VALUE_FUNCTION || v->index != 0u) return 0;
     if (g->mod->func_count != 1u) return 0;
     return 1;
@@ -967,7 +969,7 @@ static int gw_value_is_i32_const(const nvmtl_air_sem_module_t *mod,
     if (!mod || !v || v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT ||
         v->index >= mod->const_count)
         return 0;
-    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    const nvmtl_air_sem_const_t *c = nullarc_sem_module_const(mod, v->index);
     if (c->kind != NVMTL_AIR_SEM_CONST_INTEGER || c->bit_width != 32u ||
         c->signed_value != (int64_t)want)
         return 0;
@@ -1214,9 +1216,9 @@ static int gw_guard_vertex_interp_ops(const nvmtl_air_sem_module_t *mod,
         if (f == 0u) {
             if (ins->operands[0].kind != NVMTL_AIR_SEM_VALUE_CONSTANT ||
                 ins->operands[0].index >= mod->const_count ||
-                mod->constants[ins->operands[0].index].kind !=
+                (*nullarc_sem_module_const(mod, ins->operands[0].index)).kind !=
                     NVMTL_AIR_SEM_CONST_UNDEF ||
-                mod->constants[ins->operands[0].index].type_id != struct_type)
+                (*nullarc_sem_module_const(mod, ins->operands[0].index)).type_id != struct_type)
                 return 0;
         } else {
             if (ins->operands[0].kind != NVMTL_AIR_SEM_VALUE_INSTRUCTION ||
@@ -1351,7 +1353,7 @@ static int gw_value_is_i64_const(const nvmtl_air_sem_module_t *mod,
                                  const nvmtl_air_sem_value_t *v, uint32_t want)
 {
     if (v->kind != NVMTL_AIR_SEM_VALUE_CONSTANT || v->index >= mod->const_count) return 0;
-    const nvmtl_air_sem_const_t *c = &mod->constants[v->index];
+    const nvmtl_air_sem_const_t *c = nullarc_sem_module_const(mod, v->index);
     return (c->kind == NVMTL_AIR_SEM_CONST_INTEGER || c->kind == NVMTL_AIR_SEM_CONST_NULL) &&
            c->type_id == v->type_id && gw_type_is_int_bits(mod, v->type_id, 64u) && c->bits == want;
 }
@@ -1360,8 +1362,8 @@ static int gw_value_is_undef(const nvmtl_air_sem_module_t *mod,
                              const nvmtl_air_sem_value_t *v, uint32_t type)
 {
     return v->kind == NVMTL_AIR_SEM_VALUE_CONSTANT && v->type_id == type &&
-           v->index < mod->const_count && mod->constants[v->index].type_id == type &&
-           mod->constants[v->index].kind == NVMTL_AIR_SEM_CONST_UNDEF;
+           v->index < mod->const_count && (*nullarc_sem_module_const(mod, v->index)).type_id == type &&
+           (*nullarc_sem_module_const(mod, v->index)).kind == NVMTL_AIR_SEM_CONST_UNDEF;
 }
 
 /* GEP and nonvolatile load from the given buffer at the zero-extended vertex
@@ -1778,7 +1780,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
             }
         }
         for (uint32_t i = 0; i < mod->const_count; i++) {
-            const nvmtl_air_sem_const_t *c = &mod->constants[i];
+            const nvmtl_air_sem_const_t *c = nullarc_sem_module_const(mod, i);
             if (c->type_id >= mod->type_count)
                 return NVMTL_AIR_GATEWAY_GUARD_TYPE;
             const nvmtl_air_sem_type_t *ct = &mod->types[c->type_id];
@@ -1825,7 +1827,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
             (mod->air_stage == NVMTL_AIR_SEM_STAGE_FRAGMENT && fn->param_count == 0u &&
              gw_type_is_packed_color_struct(mod, fn->ret_type) &&
              fn->return_const_index < mod->const_count &&
-             mod->constants[fn->return_const_index].kind == NVMTL_AIR_SEM_CONST_NULL);
+             (*nullarc_sem_module_const(mod, fn->return_const_index)).kind == NVMTL_AIR_SEM_CONST_NULL);
         const int vertex_vbo = (mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX &&
                                 fn->param_count == 2u && !vertex_interp &&
                                 fn->ret_type < mod->type_count &&
@@ -1889,7 +1891,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                 /* The decoder restores value_count after leaving the function block,
                  * so return_value_id may name a function-scope constant value ID; the
                  * resolved return_const_index is the stable constant identity. */
-                const nvmtl_air_sem_const_t *rc = &mod->constants[fn->return_const_index];
+                const nvmtl_air_sem_const_t *rc = nullarc_sem_module_const(mod, fn->return_const_index);
                 if (rc->type_id != fn->ret_type ||
                     (!gw_const_is_vec4f32(mod, rc) &&
                      !(fragment_struct_zero && rc->kind == NVMTL_AIR_SEM_CONST_NULL &&
@@ -1987,7 +1989,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
         }
         for (uint32_t i = 0; i < mod->const_count; i++) {
             if (!reachable.constants[i]) continue;
-            const nvmtl_air_sem_const_t *c = &mod->constants[i];
+            const nvmtl_air_sem_const_t *c = nullarc_sem_module_const(mod, i);
             if (c->kind == NVMTL_AIR_SEM_CONST_INTEGER) {
                 const int ok_i32 = (c->bit_width == 32u && c->type_id < mod->type_count &&
                                     mod->types[c->type_id].kind == NVMTL_AIR_SEM_TYPE_INTEGER &&
@@ -2305,7 +2307,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
             fn->param_count == 0u && fn->inst_count == 0u &&
             gw_type_is_packed_color_struct(mod, fn->ret_type) &&
             fn->return_const_index < mod->const_count &&
-            mod->constants[fn->return_const_index].kind == NVMTL_AIR_SEM_CONST_NULL;
+            (*nullarc_sem_module_const(mod, fn->return_const_index)).kind == NVMTL_AIR_SEM_CONST_NULL;
         if (fragment_struct_zero) {
             for (uint32_t i = 0u; i < mod->md_count; i++) g.marked[i] = 1u;
         }
@@ -2316,7 +2318,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
             gw_type_is_packed_color_struct(mod, fn->ret_type)) {
             if (inputs->operand_count != 0u || fn->return_void ||
                 fn->return_type_id != fn->ret_type ||
-                mod->constants[fn->return_const_index].kind != NVMTL_AIR_SEM_CONST_NULL)
+                (*nullarc_sem_module_const(mod, fn->return_const_index)).kind != NVMTL_AIR_SEM_CONST_NULL)
                 return NVMTL_AIR_GATEWAY_GUARD_RETURN;
         } else if (fn->inst_count == 1u) {
             /* Fragment shader loading a single <4 x float> from a read-only
@@ -2385,15 +2387,15 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
         } else if (fragment_struct_zero) {
             if (fn->return_void || fn->return_type_id != fn->ret_type ||
                 fn->return_const_index >= mod->const_count ||
-                mod->constants[fn->return_const_index].type_id != fn->ret_type ||
-                mod->constants[fn->return_const_index].kind != NVMTL_AIR_SEM_CONST_NULL ||
-                mod->constants[fn->return_const_index].bits != 0u)
+                (*nullarc_sem_module_const(mod, fn->return_const_index)).type_id != fn->ret_type ||
+                (*nullarc_sem_module_const(mod, fn->return_const_index)).kind != NVMTL_AIR_SEM_CONST_NULL ||
+                (*nullarc_sem_module_const(mod, fn->return_const_index)).bits != 0u)
                 return NVMTL_AIR_GATEWAY_GUARD_RETURN;
         } else if (fn->return_void || fn->return_type_id != fn->ret_type ||
                    fn->return_const_index == NVMTL_AIR_SEM_NO_INDEX ||
                    fn->return_const_index >= mod->const_count ||
                    !gw_type_is_vec4f32(mod, fn->ret_type) ||
-                   !gw_const_is_vec4f32(mod, &mod->constants[fn->return_const_index])) {
+                   !gw_const_is_vec4f32(mod, nullarc_sem_module_const(mod, fn->return_const_index))) {
             return NVMTL_AIR_GATEWAY_GUARD_RETURN;
         }
         if (fragment_struct_zero) {

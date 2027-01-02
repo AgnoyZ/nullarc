@@ -508,6 +508,11 @@ const char *nvmtl_air_decode_status_str(int status);
  * existing function-exit value_count restore (they are not aliased into
  * module value ids). */
 #define NVMTL_AIR_SEM_MAX_CONSTANTS      256u
+/* Track G19: under SCALABLE_CFG the module/function unified constant table
+ * scales to a bounded 2048-entry ceiling. Overflow entries beyond the legacy
+ * inline 256-slot module table live in the heap-owned cfg_storage side table
+ * so the public nvmtl_air_sem_module_t layout stays byte-identical. */
+#define NVMTL_AIR_SEM_MAX_SCALABLE_CONSTANTS 2048u
 #define NVMTL_AIR_SEM_MAX_VALUES         (NVMTL_AIR_SEM_MAX_GLOBALS + \
                                           NVMTL_AIR_SEM_MAX_FUNCTION_DEFS + \
                                           NVMTL_AIR_SEM_MAX_FUNCTION_DECLS + \
@@ -899,7 +904,19 @@ typedef struct {
     uint32_t opcode;                     /* CAST: NVMTL_AIR_SEM_CAST_*; 0 otherwise */
 } nvmtl_air_sem_inst_t;
 
-struct nvmtl_air_sem_cfg_storage;
+/* Track G19: bounded SCALABLE_CFG overflow side-table view. The decoder owns
+ * the backing arrays (private layout) and publishes their addresses/counts
+ * here so read-only accessors can resolve entries beyond the inline 256-slot
+ * constant and MAX_VALUES value tables without changing the public module
+ * struct layout. */
+struct nvmtl_air_sem_cfg_storage {
+    uint32_t constants_overflow_count;
+    nvmtl_air_sem_const_t *constants_overflow;
+    uint32_t values_overflow_count;
+    nvmtl_air_sem_value_t *values_overflow;
+    uint32_t dconst_overflow_count;
+    void *dconst_overflow;
+};
 
 #define NVMTL_AIR_SEM_ARG_KIND_NONE           0u
 #define NVMTL_AIR_SEM_ARG_KIND_BUFFER         1u
@@ -1219,6 +1236,35 @@ static inline void nvmtl_air_sem_release_cfg(nvmtl_air_sem_module_t *mod)
         free(mod->cfg_storage);
         mod->cfg_storage = NULL;
     }
+}
+
+/* Track G19: read-only accessors for the unified constant/value tables. They
+ * transparently resolve entries beyond the inline 256-constant / 624-value
+ * module tables from the heap-owned SCALABLE_CFG side table (bounded to 2048
+ * constants and the scalable value budget). Returns NULL for out-of-range
+ * indices or when no scalable overflow storage is present. */
+static inline const nvmtl_air_sem_const_t *nullarc_sem_module_const(
+    const nvmtl_air_sem_module_t *mod, uint32_t index)
+{
+    if (!mod || index >= mod->const_count) return NULL;
+    if (index < NVMTL_AIR_SEM_MAX_CONSTANTS) return &mod->constants[index];
+    const struct nvmtl_air_sem_cfg_storage *st = mod->cfg_storage;
+    if (!st || !st->constants_overflow ||
+        index - NVMTL_AIR_SEM_MAX_CONSTANTS >= st->constants_overflow_count)
+        return NULL;
+    return &st->constants_overflow[index - NVMTL_AIR_SEM_MAX_CONSTANTS];
+}
+
+static inline const nvmtl_air_sem_value_t *nullarc_sem_module_value(
+    const nvmtl_air_sem_module_t *mod, uint32_t id)
+{
+    if (!mod || id >= mod->value_count) return NULL;
+    if (id < NVMTL_AIR_SEM_MAX_VALUES) return &mod->values[id];
+    const struct nvmtl_air_sem_cfg_storage *st = mod->cfg_storage;
+    if (!st || !st->values_overflow ||
+        id - NVMTL_AIR_SEM_MAX_VALUES >= st->values_overflow_count)
+        return NULL;
+    return &st->values_overflow[id - NVMTL_AIR_SEM_MAX_VALUES];
 }
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
