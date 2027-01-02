@@ -47,6 +47,7 @@
 #include <stdint.h>
 
 #include "nvmtl_air_nir_abi.h"
+#include "nvmtl_air_nvsc.h"
 #include "nvmtl_gfx11_spi_baryc.h"
 
 #ifdef __cplusplus
@@ -59,6 +60,14 @@ extern "C" {
 #define NVMTL_AIR_NIR_GFX_MAX_USER_SGPRS    16u
 #define NVMTL_AIR_NIR_GFX_MAX_TEX_SLOTS     32u /* matches NVMTL_AIR_NIR_MAX_TEX_SLOTS */
 #define NVMTL_AIR_NIR_GFX_SGPR_NONE         NULLARC_AIR_NIR_GFX_SGPR_NONE
+
+/* Track G20-B compositor NVSC v2 contract limits (shared with
+ * nvmtl_air_nvsc.h): a compositor fragment stage exports 1..8 color
+ * attachments and binds at most 16 textures and 16 samplers inside the
+ * 32-entry Set-0 descriptor table. */
+#define NVMTL_AIR_NIR_GFX_MAX_COLOR_ATTACHMENTS   8u
+#define NVMTL_AIR_NIR_GFX_MAX_COMPOSITOR_TEXTURES 16u
+#define NVMTL_AIR_NIR_GFX_MAX_COMPOSITOR_SAMPLERS 16u
 
 /* GFX11 hardware invariant constants (shared with the Native Render runtime validators). */
 #define NVMTL_AIR_NIR_GFX_S_ENDPGM                 0xBFB00000u
@@ -127,6 +136,28 @@ int nvmtl_air_nir_gfx_layout_validate_sparse_buffers(const uint32_t *buffer_bind
                                                      uint32_t n_buffers,
                                                      uint32_t *compact_slot,
                                                      char *err, size_t err_len);
+
+/* Track G20-B compositor layout summary (pure values, no owned pointers). */
+typedef struct {
+    uint32_t flags;                       /* NVMTL_AIR_NVSC_COMP_FLAG_* */
+    uint32_t color_attachment_count;      /* active PS render targets, 1..8 */
+    uint32_t color_attachment_formats;    /* SPI_SHADER_COL_FORMAT encoding */
+    uint32_t color_attachment_write_mask; /* CB_SHADER_MASK encoding */
+    uint32_t texture_count;               /* 0..16 */
+    uint32_t sampler_count;               /* 0..16 */
+    uint32_t blend_compat_flags;          /* NVMTL_AIR_NVSC_COMP_BLEND_FLAG_* */
+    uint32_t write_mask_compat_flags;     /* NVMTL_AIR_NVSC_COMP_MASK_FLAG_* */
+} nvmtl_air_nir_gfx_layout_compositor_info;
+
+/* Validate a compiled graphics result against the full binding layout AND the Track G20-B compositor
+ * contract (fragment stage only): 1..8 FP16_ABGR render targets with non-zero per-target export masks,
+ * num_outputs == active target count, at most 16 textures and 16 samplers, and consistent write-mask
+ * compatibility flags. Returns 0 valid, -1 fail-closed with a single-line diagnostic. When `info` is
+ * non-NULL it receives the derived compositor summary. Never mutates the result. */
+int nvmtl_air_nir_gfx_layout_validate_compositor(
+    const nullarc_air_nir_graphics_result_t *r,
+    nvmtl_air_nir_gfx_layout_compositor_info *info,
+    char *err, size_t err_len);
 
 /* Pure PM4 stream check for invariant 4 (split PWS flush + 64-bit EOP fence): a standalone PWS RELEASE_MEM,
  * followed by a PWS ACQUIRE_MEM, followed by a separate non-PWS DATA_SEL=64BIT fence RELEASE_MEM. Returns 0

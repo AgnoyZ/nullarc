@@ -15,6 +15,10 @@
 #define GW_SEM_FLAG_TEX_CALL (1u << 9)
 #define GW_SEM_FLAG_SCALABLE_CFG (1u << 12)
 #define GW_SEM_FLAG_LOCAL_CONST_GEP (1u << 13)
+/* Ordered definition storage budget (matches the decoder's 80-definition
+ * table; kept as a gateway-local literal so the gateway decoder interface
+ * allowlist stays unchanged). */
+#define GW_MAX_MODULE_FUNCTIONS 80u
 
 #include "nvmtl_air_decode.h"
 #include "nvmtl_cache_rec.h"
@@ -67,6 +71,15 @@ static void gw_free_sem_module(nvmtl_air_sem_module_t *mod)
 {
     if (mod) free(mod->cfg_storage);
     free(mod);
+}
+
+/* Release retained decoder CFG storage (if any) and reset a module in place. */
+static void gw_reset_sem_module(nvmtl_air_sem_module_t *mod)
+{
+    if (!mod) return;
+    free(mod->cfg_storage);
+    mod->cfg_storage = NULL;
+    memset(mod, 0, sizeof *mod);
 }
 
 #define GW_DECODER_ID      NVMTL_AIR_GATEWAY_DECODER_ID_V3
@@ -239,6 +252,7 @@ static int gw_derive_auto_key(const uint8_t *air, size_t air_size,
 
 typedef struct {
     const nvmtl_air_sem_module_t *mod;
+    uint32_t entry_def;             /* resolved entry definition index */
     uint8_t marked[NVMTL_AIR_SEM_MAX_METADATA];
 } gw_guard_t;
 
@@ -593,8 +607,13 @@ static int gw_guard_entry_value(gw_guard_t *g, int32_t idx)
         return 0;
     if (m->value_id >= mod->value_count) return 0;
     const nvmtl_air_sem_value_t *v = nullarc_sem_module_value(mod, m->value_id);
-    if (v->kind != NVMTL_AIR_SEM_VALUE_FUNCTION || v->index != 0u) return 0;
-    if (g->mod->func_count != 1u) return 0;
+    if (!v) return 0;
+    if (v->kind != NVMTL_AIR_SEM_VALUE_FUNCTION) return 0;
+    /* Track G20-B: the metadata entry must name the requested definition, not
+     * hard-coded definition index 0. The decoder binds the actual definition
+     * index into the module value; the guard resolves the requested entry name
+     * across all definitions and requires the two to agree. */
+    if (v->index != g->entry_def || v->index >= mod->func_count) return 0;
     return 1;
 }
 
@@ -1621,6 +1640,180 @@ static int gw_compute_summary_valid(const nvmtl_air_gateway_compute_t *s, uint32
                                                    : ((1u << s->param_count) - 1u));
 }
 
+/* Track G20-B: bounded multi-definition module helpers. The canonical AIR text
+ * emitted for a multi-definition module is consumed by the Stage 3 front end,
+ * which inlines pure helper definitions with its own fail-closed bounds. The
+ * gateway validates the same bounds up front so malformed or cyclic helper
+ * graphs fail closed with a guard reason before any text reaches the compiler.
+ * Depth/call/instruction budgets mirror the front end (AIR_INLINE_MAX_DEPTH 8
+ * and AIR_INLINE_MAX_CALLS 4096) with a conservative module-wide 65536
+ * instruction ceiling. Scalable-CFG function bodies beyond the 16 inline
+ * instruction slots live in decoder-private heap storage; the gateway scans
+ * the inline slots and the Stage 3 front end enforces its own bounded helper
+ * parsing/inlining over the complete emitted multi-definition text. */
+#define GW_HELPER_MAX_DEPTH      8u
+#define GW_HELPER_MAX_INSTS      65536u
+#define GW_HELPER_MAX_CALLS      4096u
+
+static const nvmtl_air_sem_inst_t *gw_fn_inst_at(const nvmtl_air_sem_module_t *mod,
+                                                 const nvmtl_air_sem_function_t *fn,
+                                                 uint32_t idx)
+{
+    if (!mod || !fn || idx >= fn->inst_count) return NULL;
+    if (idx < NVMTL_AIR_SEM_MAX_INSTRS) return &fn->insts[idx];
+    /* Heap cfg storage is opaque outside the decoder; only the inline pointer
+     * pool is addressable here. Callers fail closed when a helper needs the
+     * opaque overflow storage. */
+    if (mod->cfg_storage || fn->overflow_inst_count == 0u) return NULL;
+    const uint32_t extra = idx - NVMTL_AIR_SEM_MAX_INSTRS;
+    if (extra >= fn->overflow_inst_count ||
+        fn->overflow_inst_offset > mod->inst_overflow_count ||
+        extra >= mod->inst_overflow_count - fn->overflow_inst_offset)
+        return NULL;
+    return &mod->inst_overflow_pool[fn->overflow_inst_offset + extra];
+}
+
+static int gw_helper_name_ok(const char *name)
+{
+    if (!name || !name[0]) return 0;
+    for (size_t i = 0; i <= NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME; i++) {
+        const unsigned char c = (unsigned char)name[i];
+        if (c == 0u) return i > 0u;
+        if (i == 0u) {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$'))
+                return 0;
+        } else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$')) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int gw_helper_visit(const nvmtl_air_sem_module_t *mod, uint32_t def_idx,
+                           uint8_t state[GW_MAX_MODULE_FUNCTIONS],
+                           uint32_t depth, uint32_t *inst_budget, uint32_t *call_budget)
+{
+    if (!mod || def_idx >= mod->func_count) return 0;
+    if (state[def_idx] == 1u) return 0; /* direct or indirect recursion */
+    if (state[def_idx] == 2u) return 1;
+    if (depth > GW_HELPER_MAX_DEPTH) return 0;
+    const nvmtl_air_sem_function_t *fn = &mod->functions[def_idx];
+    if (fn->inst_count > *inst_budget) return 0;
+    *inst_budget -= fn->inst_count;
+    uint32_t scan = fn->inst_count;
+    if (scan > NVMTL_AIR_SEM_MAX_INSTRS &&
+        (mod->cfg_storage || def_idx == mod->air_entry_function))
+        scan = NVMTL_AIR_SEM_MAX_INSTRS;
+    state[def_idx] = 1u;
+    for (uint32_t i = 0; i < scan; i++) {
+        const nvmtl_air_sem_inst_t *in = gw_fn_inst_at(mod, fn, i);
+        if (!in) return 0;
+        if (in->kind != NVMTL_AIR_SEM_INST_CALL) continue;
+        if (in->operand_count < 1u ||
+            in->operands[0].kind != NVMTL_AIR_SEM_VALUE_FUNCTION)
+            return 0;
+        const uint32_t vid = in->operands[0].index;
+        if (vid >= mod->value_count) return 0;
+        const nvmtl_air_sem_value_t *callee = nullarc_sem_module_value(mod, vid);
+        if (!callee || callee->kind != NVMTL_AIR_SEM_VALUE_FUNCTION) return 0;
+        if (callee->index == NVMTL_AIR_SEM_NO_INDEX) continue; /* declaration/intrinsic */
+        if (callee->index >= mod->func_count) return 0;
+        if (*call_budget == 0u) return 0;
+        (*call_budget)--;
+        if (def_idx != mod->air_entry_function && callee->index == mod->air_entry_function)
+            return 0; /* a helper may not re-enter the entry point */
+        if (!gw_helper_visit(mod, callee->index, state, depth + 1u, inst_budget, call_budget))
+            return 0;
+    }
+    state[def_idx] = 2u;
+    return 1;
+}
+
+static int gw_guard_module_definitions(const nvmtl_air_sem_module_t *mod, uint32_t entry_def)
+{
+    if (!mod || mod->func_count == 0u ||
+        mod->func_count > GW_MAX_MODULE_FUNCTIONS ||
+        entry_def >= mod->func_count)
+        return 0;
+    for (uint32_t fi = 0u; fi < mod->func_count; fi++) {
+        const nvmtl_air_sem_function_t *fn = &mod->functions[fi];
+        if (!gw_helper_name_ok(fn->name)) return 0;
+        if (fn->type_id >= mod->type_count ||
+            mod->types[fn->type_id].kind != NVMTL_AIR_SEM_TYPE_FUNCTION ||
+            mod->types[fn->type_id].ret_type != fn->ret_type ||
+            mod->types[fn->type_id].param_count != fn->param_count ||
+            fn->param_count > NVMTL_AIR_SEM_MAX_PARAMS)
+            return 0;
+        if (fn->linkage != NVMTL_AIR_SEM_LINK_EXTERNAL &&
+            fn->linkage != NVMTL_AIR_SEM_LINK_INTERNAL)
+            return 0;
+        if (fn->calling_conv != 0u && fn->calling_conv != 8u) return 0;
+        if (fn->inst_count > GW_HELPER_MAX_INSTS) return 0;
+        for (uint32_t j = 0u; j < fn->param_count; j++) {
+            if (mod->types[fn->type_id].param_types[j] != fn->param_types[j] ||
+                fn->param_types[j] >= mod->type_count)
+                return 0;
+        }
+        /* Duplicate definition names are ambiguous to the text inliner. */
+        for (uint32_t fj = fi + 1u; fj < mod->func_count; fj++)
+            if (strcmp(fn->name, mod->functions[fj].name) == 0) return 0;
+    }
+    uint8_t state[GW_MAX_MODULE_FUNCTIONS];
+    memset(state, 0, sizeof state);
+    uint32_t inst_budget = GW_HELPER_MAX_INSTS;
+    uint32_t call_budget = GW_HELPER_MAX_CALLS;
+    for (uint32_t fi = 0u; fi < mod->func_count; fi++)
+        if (!gw_helper_visit(mod, fi, state, 0u, &inst_budget, &call_budget))
+            return 0;
+    return 1;
+}
+
+static int gw_guard_entry_metadata_node(gw_guard_t *g)
+{
+    const nvmtl_air_sem_md_t *entry = gw_md_at(g, (int32_t)g->mod->air_entry_node);
+    if (!entry || entry->kind != NVMTL_AIR_SEM_MD_NODE || entry->operand_count != 3u)
+        return 0;
+    if (entry->operands[0] < 0 || entry->operands[1] < 0 || entry->operands[2] < 0)
+        return 0;
+    if (!gw_guard_entry_value(g, entry->operands[0])) return 0;
+    if ((uint32_t)entry->operands[1] != g->mod->air_outputs_node ||
+        (uint32_t)entry->operands[2] != g->mod->air_inputs_node)
+        return 0;
+    return 1;
+}
+
+/* Track G20-B vertex static-init signature set: the static-initialized entry
+ * may use the same guarded vertex ABI shapes already proven by the regular
+ * vertex paths (direct/attribute/read-only, vertex-buffer, vertex_id and
+ * constant-position). Any other shape stays fail-closed. */
+static int gw_static_vertex_signature_ok(const nvmtl_air_sem_module_t *mod,
+                                         const nvmtl_air_sem_function_t *fn)
+{
+    if (gw_direct_vertex_signature(mod, fn) ||
+        gw_attribute_vertex_signature(mod, fn) ||
+        gw_readonly_vertex_signature(mod, fn) >= 0)
+        return 1;
+    if (!fn || fn->ret_type >= mod->type_count) return 0;
+    if (fn->param_count == 2u) {
+        if (fn->param_types[0] >= mod->type_count || fn->param_types[1] >= mod->type_count)
+            return 0;
+        const nvmtl_air_sem_type_t *p0 = &mod->types[fn->param_types[0]];
+        if (p0->kind == NVMTL_AIR_SEM_TYPE_POINTER && p0->addrspace == 1u &&
+            gw_type_is_int_bits(mod, fn->param_types[1], 32u) &&
+            (gw_type_is_vec4f32(mod, fn->ret_type) ||
+             gw_type_is_struct2vec4f32(mod, fn->ret_type)))
+            return 1;
+    }
+    if (fn->param_count == 1u && fn->param_types[0] < mod->type_count &&
+        gw_type_is_int_bits(mod, fn->param_types[0], 32u) &&
+        gw_type_is_vec4f32(mod, fn->ret_type))
+        return 1;
+    if (fn->param_count == 0u && gw_type_is_vec4f32(mod, fn->ret_type))
+        return 1;
+    return 0;
+}
+
 static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                                 uint32_t stage, const char *entry_name,
                                 uint32_t mode, nvmtl_air_gateway_compute_t *summary)
@@ -1629,8 +1822,8 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
     const int buffer_ops = (stage == NVMTL_AIR_GATEWAY_STAGE_COMPUTE &&
                             mode == NVMTL_AIR_GATEWAY_COMPUTE_MODE_BUFFER_OPS);
     if (!mod || !entry_name) return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
-    if ((mod->has_static_init ? mod->func_count < 2u :
-         mod->func_count != NVMTL_AIR_SEM_MAX_FUNCTIONS) ||
+    if ((mod->has_static_init ? mod->func_count < 2u : mod->func_count < 1u) ||
+        mod->func_count > GW_MAX_MODULE_FUNCTIONS ||
         mod->air_entry_function >= mod->func_count ||
         mod->type_count == 0u || mod->md_count == 0u)
         return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
@@ -1639,10 +1832,6 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
     if (mod->has_datalayout &&
         !gw_safe_module_string(mod->datalayout, NVMTL_AIR_SEM_MAX_DATALAYOUT - 1u))
         return NVMTL_AIR_GATEWAY_GUARD_STRING;
-
-    const nvmtl_air_sem_function_t *fn = &mod->functions[mod->air_entry_function];
-    if (!gw_is_bare_name(fn->name, NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME))
-        return NVMTL_AIR_GATEWAY_GUARD_NAME;
     if (mod->air_stage == NVMTL_AIR_SEM_STAGE_KERNEL) {
         if (stage != NVMTL_AIR_GATEWAY_STAGE_COMPUTE)
             return NVMTL_AIR_GATEWAY_GUARD_STAGE;
@@ -1661,8 +1850,32 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
     } else {
         return NVMTL_AIR_GATEWAY_GUARD_STAGE;
     }
-    if (strcmp(fn->name, entry_name) != 0)
+
+    /* Resolve the requested entry by name across every decoded definition.
+     * Real QuartzCore modules place the static constructor at definition 0
+     * and the named entry later (typically index 1); multi-definition modules
+     * may also carry bounded helper definitions. Missing or duplicate names
+     * and a disagreement with the metadata entry definition fail closed. */
+    if (!gw_is_bare_name(mod->functions[mod->air_entry_function].name,
+                         NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME))
+        return NVMTL_AIR_GATEWAY_GUARD_NAME;
+    uint32_t entry_def = NVMTL_AIR_SEM_NO_INDEX;
+    for (uint32_t i = 0u; i < mod->func_count; i++) {
+        if (strcmp(mod->functions[i].name, entry_name) != 0) continue;
+        if (!gw_is_bare_name(mod->functions[i].name, NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME))
+            return NVMTL_AIR_GATEWAY_GUARD_NAME;
+        if (entry_def != NVMTL_AIR_SEM_NO_INDEX)
+            return NVMTL_AIR_GATEWAY_GUARD_ENTRY_AMBIGUOUS;
+        entry_def = i;
+    }
+    if (entry_def == NVMTL_AIR_SEM_NO_INDEX)
         return NVMTL_AIR_GATEWAY_GUARD_ENTRY_MISMATCH;
+    if (entry_def != mod->air_entry_function)
+        return NVMTL_AIR_GATEWAY_GUARD_ENTRY_MISMATCH;
+
+    const nvmtl_air_sem_function_t *fn = &mod->functions[entry_def];
+    if (!gw_guard_module_definitions(mod, entry_def))
+        return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
 
     if (fn->type_id >= mod->type_count ||
         mod->types[fn->type_id].kind != NVMTL_AIR_SEM_TYPE_FUNCTION ||
@@ -1679,6 +1892,14 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
     if (fn->linkage != NVMTL_AIR_SEM_LINK_EXTERNAL &&
         fn->linkage != NVMTL_AIR_SEM_LINK_INTERNAL)
         return NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
+
+    gw_guard_t g;
+    memset(&g, 0, sizeof g);
+    g.mod = mod;
+    g.entry_def = entry_def;
+    if (!gw_guard_entry_metadata_node(&g))
+        return NVMTL_AIR_GATEWAY_GUARD_METADATA;
+
     if (mod->has_static_init) {
         if (!fn->has_return || !gw_type_is_vec4f32(mod, fn->ret_type))
             return NVMTL_AIR_GATEWAY_GUARD_METADATA;
@@ -1688,9 +1909,7 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
                 ? NVMTL_AIR_GATEWAY_GUARD_OK : NVMTL_AIR_GATEWAY_GUARD_METADATA;
         }
         if (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
-            (gw_direct_vertex_signature(mod, fn) ||
-             gw_attribute_vertex_signature(mod, fn) ||
-             gw_readonly_vertex_signature(mod, fn) >= 0))
+            gw_static_vertex_signature_ok(mod, fn))
             return NVMTL_AIR_GATEWAY_GUARD_OK;
         return NVMTL_AIR_GATEWAY_GUARD_METADATA;
     }
@@ -2083,9 +2302,6 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
 
     }
 
-    gw_guard_t g;
-    memset(&g, 0, sizeof g);
-    g.mod = mod;
     const nvmtl_air_sem_md_t *entry = gw_md_at(&g, (int32_t)mod->air_entry_node);
     if (!entry || entry->kind != NVMTL_AIR_SEM_MD_NODE || entry->operand_count != 3u)
         return NVMTL_AIR_GATEWAY_GUARD_METADATA;
@@ -3169,16 +3385,70 @@ static int gw_decode_static_init(const uint8_t *air, size_t air_size,
                                  nvmtl_air_decode_info_t *info, nvmtl_air_sem_module_t *mod,
                                  nvmtl_air_decode_error_t *err)
 {
-    const int rc = nvmtl_air_fragment_static_init_decode(air, air_size, info, mod, err);
-    if ((err->block_id == 12u && (rc == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT ||
-                                  (rc == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC && err->record_code == 12u))) ||
-        (err->block_id == 11u && rc == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC &&
-         err->record_code == 20u))
-        return nvmtl_air_fragment_static_init_decode_ex(air, air_size,
-                                                        GW_SEM_FLAG_SCALABLE_CFG |
-                                                        GW_SEM_FLAG_LOCAL_CONST_GEP,
-                                                        info, mod, err);
-    return rc;
+    nvmtl_air_decode_info_t info1 = {0}, info2 = {0};
+    nvmtl_air_decode_error_t err1 = {0}, err2 = {0};
+    memset(mod, 0, sizeof *mod);
+    const int rc1 = nvmtl_air_fragment_static_init_decode(air, air_size, &info1, mod, &err1);
+    if (rc1 == NVMTL_AIR_DECODE_OK) {
+        if (info) *info = info1;
+        if (err) *err = err1;
+        return rc1;
+    }
+    gw_reset_sem_module(mod);
+    /* Track G20-B: every static-init retry may escalate once to the bounded
+     * scalable-CFG + local-constant-GEP decoder mode (the real wrappers
+     * declare more than 12 basic blocks and local constant GEPs). */
+    const int rc2 = nvmtl_air_fragment_static_init_decode_ex(
+        air, air_size, GW_SEM_FLAG_SCALABLE_CFG | GW_SEM_FLAG_LOCAL_CONST_GEP,
+        &info2, mod, &err2);
+    if (rc2 == NVMTL_AIR_DECODE_OK) {
+        if (info) *info = info2;
+        if (err) *err = err2;
+        return rc2;
+    }
+    gw_reset_sem_module(mod);
+    /* Report the attempt that progressed further: a non-limit first failure
+     * keeps its own diagnostic, otherwise the scalable retry's. */
+    if (rc1 != NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT) {
+        if (info) *info = info1;
+        if (err) *err = err1;
+        return rc1;
+    }
+    if (info) *info = info2;
+    if (err) *err = err2;
+    return rc2;
+}
+
+/* Fresh static-init decode attempt after the regular graphics decode failed.
+ * Accepts only a module that decoded with has_static_init set and matches the
+ * requested gateway stage (0 = either vertex or fragment for auto mode). */
+static int gw_decode_static_init_retry(const uint8_t *air, size_t air_size,
+                                       uint32_t want_stage, uint32_t options,
+                                       nvmtl_air_sem_module_t *mod,
+                                       nvmtl_air_gateway_diag_t *d)
+{
+    if (options != 0u) return 0;
+    nvmtl_air_decode_info_t info = {0};
+    nvmtl_air_decode_error_t err = {0};
+    gw_reset_sem_module(mod);
+    const int rc = gw_decode_static_init(air, air_size, &info, mod, &err);
+    const int stage_ok = want_stage == 0u
+        ? (mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX ||
+           mod->air_stage == NVMTL_AIR_SEM_STAGE_FRAGMENT)
+        : (want_stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX
+               ? mod->air_stage == NVMTL_AIR_SEM_STAGE_VERTEX
+               : mod->air_stage == NVMTL_AIR_SEM_STAGE_FRAGMENT);
+    if (rc == NVMTL_AIR_DECODE_OK && mod->has_static_init && stage_ok) {
+        if (d) {
+            d->decode_status = rc;
+            d->decode_block_id = err.block_id;
+            d->decode_record_code = err.record_code;
+            d->decode_byte_offset = err.byte_offset;
+        }
+        return 1;
+    }
+    gw_reset_sem_module(mod);
+    return 0;
 }
 
 static size_t gw_static_init_text(const nvmtl_air_sem_module_t *mod, char *text, size_t cap,
@@ -3206,7 +3476,8 @@ static int gw_specialize_fragment_specs(const uint8_t *air, size_t air_size,
                                         nvmtl_air_gateway_result_t *result)
 {
     if (!air || (count && !specs) || count > NVMTL_AIR_STATIC_MAX_SPECS || !result ||
-        result->stage != NVMTL_AIR_GATEWAY_STAGE_FRAGMENT ||
+        (result->stage != NVMTL_AIR_GATEWAY_STAGE_FRAGMENT &&
+         result->stage != NVMTL_AIR_GATEWAY_STAGE_VERTEX) ||
         !nvmtl_air_nvsc_has_static_init(result->text, result->text_len))
         return NVMTL_AIR_GATEWAY_ERR_ARG;
 
@@ -3216,9 +3487,12 @@ static int gw_specialize_fragment_specs(const uint8_t *air, size_t air_size,
     if (mod && text) {
         nvmtl_air_decode_info_t info = {0};
         nvmtl_air_decode_error_t err = {0};
-        const char *prefix = strcmp(result->entry_name, "fixed_frag_lpf_cpf") == 0
-            ? NVMTL_AIR_NVSC_QUARTZCORE_COMPOSITOR "\n"
-            : NVMTL_AIR_NVSC_SAMPLE_BOUND "\n";
+        const char *prefix = "";
+        if (result->stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT) {
+            prefix = strcmp(result->entry_name, "fixed_frag_lpf_cpf") == 0
+                ? NVMTL_AIR_NVSC_QUARTZCORE_COMPOSITOR "\n"
+                : NVMTL_AIR_NVSC_SAMPLE_BOUND "\n";
+        }
         const size_t prefix_len = strlen(prefix);
         size_t body_len = 0u;
         rc = NVMTL_AIR_GATEWAY_ERR_GUARD;
@@ -3342,6 +3616,10 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
     static const char pos_interp_ps_params[] = "<4 x float> %0, <4 x float> %1";
     static const char pos_interp_ps_ret[] = "  ret <4 x float> %1\n";
     int define_count = 0;
+    int helper_defines = 0;
+    int helper_lines = 0;
+    int in_helper = 0;
+    char helper_names[GW_MAX_MODULE_FUNCTIONS][NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME + 1u];
     int have_entry = 0;
     int have_ret = 0;
     int have_named = 0;
@@ -3367,6 +3645,22 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
         const char *nl = memchr(p, '\n', len - pos);
         if (!nl) return 0;
         const size_t llen = (size_t)(nl - p) + 1u;
+        /* Track G20-B: bounded helper definition bodies (multi-definition
+         * modules). The entry body is still validated line by line below; a
+         * helper body is skipped structurally (balanced closing brace, no
+         * nested define/metadata lines, bounded total lines). The Stage 3
+         * front end enforces its own exact helper parsing/inlining bounds. */
+        if (in_helper) {
+            if (llen == 2u && p[0] == '}' && p[1] == '\n') {
+                in_helper = 0;
+            } else {
+                if ((p[0] == '!' || (llen >= 7u && memcmp(p, "define ", 7u) == 0)) ||
+                    ++helper_lines > 2048)
+                    return 0;
+            }
+            pos += llen;
+            continue;
+        }
         if (gw_line_has(p, llen, "!\"air.vertex_output\"")) saw_vo = 1;
         if (gw_line_has(p, llen, "!\"air.position\"")) saw_pos = 1;
         if (gw_line_has(p, llen, "!\"air.vertex_id\"")) saw_vid = 1;
@@ -3446,7 +3740,32 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
                 style = 1;
                 struct_ret = 2;
             }
-            if (!style) return 0;
+            if (!style) {
+                if (stage == NVMTL_AIR_GATEWAY_STAGE_COMPUTE) return 0;
+                /* Track G20-B: bounded non-entry helper definition header. */
+                if (helper_defines >= (int)GW_MAX_MODULE_FUNCTIONS ||
+                    llen < 10u || p[llen - 2u] != '{' || p[llen - 1u] != '\n')
+                    return 0;
+                const char *at = memchr(p, '@', llen);
+                if (!at || at + 1u >= p + llen) return 0;
+                const char *name_s = at + 1u;
+                const char *paren = memchr(name_s, '(', (size_t)(p + llen - name_s));
+                if (!paren || paren == name_s) return 0;
+                const size_t namelen = (size_t)(paren - name_s);
+                if (namelen > NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME) return 0;
+                char hname[NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME + 1u];
+                memcpy(hname, name_s, namelen);
+                hname[namelen] = 0;
+                if (!gw_helper_name_ok(hname) || strcmp(hname, entry_name) == 0)
+                    return 0;
+                for (int h = 0; h < helper_defines; h++)
+                    if (strcmp(helper_names[h], hname) == 0) return 0;
+                memcpy(helper_names[helper_defines], hname, namelen + 1u);
+                helper_defines++;
+                in_helper = 1;
+                pos += llen;
+                continue;
+            }
             if (stage == NVMTL_AIR_GATEWAY_STAGE_COMPUTE) {
                 const char *rest = p + prefix;
                 size_t rlen = llen - prefix;
@@ -3650,7 +3969,7 @@ static int gw_validate_cached_text(const uint8_t *text, size_t len,
     if (ps_mode == 5 && (fragment_root == NVMTL_AIR_SEM_MAX_METADATA ||
         !gw_validate_fragment_position_text((const char *)text, len, entry_name, fragment_root)))
         return 0;
-    return define_count == 1 && have_entry && have_ret == 1 && have_named == 1;
+    return define_count == 1 + helper_defines && have_entry && have_ret == 1 && have_named == 1;
 }
 
 /* ---- Payload encode/validate ---- */
@@ -3731,8 +4050,14 @@ static uint32_t gw_payload_validate(const uint8_t *pl, size_t plen, const uint8_
     const char *cached_text = (const char *)pl + GW_TEXT_OFFSET;
     const int static_init = nvmtl_air_nvsc_has_static_init(cached_text, tlen);
     if (static_init || nvmtl_air_nvsc_sample_mode(cached_text, tlen)) {
-        /* Revalidate globals, code, and binding metadata against source AIR. */
-        if (stage != NVMTL_AIR_GATEWAY_STAGE_FRAGMENT || options != 0u)
+        /* Revalidate globals, code, and binding metadata against source AIR.
+         * Track G20-B static-init entries cover vertex and fragment stages;
+         * sampled fragments remain fragment-only. */
+        const int stage_ok = static_init
+            ? (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX ||
+               stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT)
+            : (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT);
+        if (!stage_ok || options != 0u)
             return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
         nvmtl_air_sem_module_t *mod = gw_alloc_sem_module();
         if (!mod) return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
@@ -4017,8 +4342,8 @@ static int gw_decode_extended_vertex(const uint8_t *air, size_t air_size,
     memset(mod, 0, sizeof *mod);
     const int rc = nvmtl_air_decode_semantic_ex(air, air_size, extended, &info, mod, &err);
     if (rc != NVMTL_AIR_DECODE_OK || mod->air_stage != NVMTL_AIR_SEM_STAGE_VERTEX ||
-        mod->func_count != NVMTL_AIR_SEM_MAX_FUNCTIONS || mod->air_entry_function != 0u) return 0;
-    const nvmtl_air_sem_function_t *fn = &mod->functions[0];
+        mod->func_count == 0u || mod->air_entry_function >= mod->func_count) return 0;
+    const nvmtl_air_sem_function_t *fn = &mod->functions[mod->air_entry_function];
     if (gw_readonly_vertex_signature(mod, fn) < 0 &&
         (gep || (!gw_attribute_vertex_signature(mod, fn) && (settype || fn->param_count != 4u)))) return 0;
     gw_diag_copy_decode(d, rc, &err);
@@ -4167,6 +4492,15 @@ static int gw_decode_stage(const uint8_t *air, size_t air_size, uint32_t stage, 
     if (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT &&
         gw_decode_fragment_sample(air, air_size, options, rc, d->decode_block_id,
                                   d->decode_record_code, mod, d)) return NVMTL_AIR_DECODE_OK;
+    /* Track G20-B: vertex and fragment static-init/scalable retry. A module
+     * whose global constructor stores are rejected by the regular graphics
+     * pass is re-decoded with the STATIC_INIT flag (and SCALABLE_CFG on the
+     * bounded escalation inside gw_decode_static_init). */
+    if (rc != NVMTL_AIR_DECODE_OK &&
+        (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX ||
+         stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT) &&
+        gw_decode_static_init_retry(air, air_size, stage, options, mod, d))
+        return NVMTL_AIR_DECODE_OK;
     return rc;
 }
 
@@ -4226,6 +4560,10 @@ static int gw_decode_any(const uint8_t *air, size_t air_size, uint32_t options,
         }
         if (gw_decode_extended_vertex(air, air_size, flags, drc, &derr, mod, d))
             return NVMTL_AIR_DECODE_OK;
+    }
+    if (gw_decode_static_init_retry(air, air_size, 0u, options, mod, d)) {
+        if (mode) *mode = 0u;
+        return NVMTL_AIR_DECODE_OK;
     }
     memset(mod, 0, sizeof *mod);
     gw_diag_copy_decode(d, first_status, &first_err);
@@ -4332,6 +4670,7 @@ NVMTL_AIR_GATEWAY_API const char *nullarc_air_gateway_guard_reason_str(int reaso
     case NVMTL_AIR_GATEWAY_GUARD_METADATA: return "unsupported or unreachable metadata";
     case NVMTL_AIR_GATEWAY_GUARD_STRING: return "unsafe module string";
     case NVMTL_AIR_GATEWAY_GUARD_INSTRUCTION: return "unsupported instruction or memory access shape";
+    case NVMTL_AIR_GATEWAY_GUARD_ENTRY_AMBIGUOUS: return "ambiguous duplicate entry name";
     default: return "unknown";
     }
 }
@@ -4720,7 +5059,8 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
         return NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE;
     }
     if (actual_stage != NVMTL_AIR_GATEWAY_STAGE_COMPUTE) decode_mode = 0u;
-    if (mod->func_count != (mod->has_static_init ? 2u : NVMTL_AIR_SEM_MAX_FUNCTIONS) ||
+    if ((mod->has_static_init ? mod->func_count < 2u : mod->func_count < 1u) ||
+        mod->func_count > GW_MAX_MODULE_FUNCTIONS ||
         mod->air_entry_function >= mod->func_count) {
         d->guard_reason = NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
         gw_free_sem_module(mod);

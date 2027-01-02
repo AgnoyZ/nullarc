@@ -101,7 +101,15 @@
  * of the cache identity; non-zero values fail closed.
  *
  * ABI versioning: nullarc_air_gateway_abi_version() reports
- * NVMTL_AIR_GATEWAY_ABI_VERSION (3). Version 2 added constant VS/PS via the
+ * NVMTL_AIR_GATEWAY_ABI_VERSION (3). Track G20-B extends the graphics decode
+ * and guard surface without changing the ABI version, decoder revision,
+ * payload identity or cache namespace: multi-definition modules (a static
+ * initializer at definition index 0 with the named entry at index 1, plus
+ * bounded pure helper definitions) and vertex static-init/scalable-CFG modules
+ * decode, resolve the requested entry by name across all definitions and emit
+ * canonical text. Missing/duplicate entry names and out-of-range entry indices
+ * fail closed. Existing single-definition inputs keep identical text and cache
+ * records. Version 2 added constant VS/PS via the
  * Item 316 FLOAT_VECTOR decoder opt-in, the auto source-identity entry point,
  * the entry_name result field and the isolated v2 cache namespace/identity.
  * Version 3 (Item 323) adds the guarded compute BUFFER_OPS uint buffer
@@ -228,7 +236,10 @@ typedef enum {
     NVMTL_AIR_GATEWAY_GUARD_FUNCTION,
     NVMTL_AIR_GATEWAY_GUARD_METADATA,
     NVMTL_AIR_GATEWAY_GUARD_STRING,
-    NVMTL_AIR_GATEWAY_GUARD_INSTRUCTION
+    NVMTL_AIR_GATEWAY_GUARD_INSTRUCTION,
+    /* Appended (Track G20-B): the requested entry name resolves to more than
+     * one decoded module definition; duplicated/ambiguous entries fail closed. */
+    NVMTL_AIR_GATEWAY_GUARD_ENTRY_AMBIGUOUS
 } nvmtl_air_gateway_guard_reason_t;
 
 typedef enum {
@@ -329,7 +340,10 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
 
 NVMTL_AIR_GATEWAY_API void nullarc_air_gateway_free(nvmtl_air_gateway_result_t *result);
 
-/* Specialize a guarded static-initializer fragment from its source AIR. */
+/* Specialize a guarded static-initializer vertex or fragment shader module
+ * from its source AIR (Track G20-B supports multi-definition modules whose
+ * entry is at definition index 1 or later, the static constructor at a
+ * separate definition index, and bounded pure helper definitions). */
 int nvmtl_air_gateway_specialize_fragment(const uint8_t *air, size_t air_size,
                                           const uint32_t *indices, const uint32_t *values,
                                           uint32_t count, nvmtl_air_gateway_result_t *result);
