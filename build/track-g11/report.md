@@ -42,4 +42,4 @@ Each gateway result below is `-4` (decode refusal), guard 0. Bit offsets are wra
 
 ## 5. Publication
 
-Commit, push and PR details are added after the verification changes are published.
+The implementation was committed as `1db91291f0210e44194e028f7fcfe89a50220a9c` with author `AgnoyZ <73950618+AgnoyZ@users.noreply.github.com>` and no co-author trailer. Branch `AgnoyZ/p4-track-g11-quartzcore-compositor-shaders` is pushed to `origin`; non-draft PR #379 is open against `main`: https://github.com/AgnoyZ/nullarc/pull/379.
