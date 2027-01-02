@@ -644,6 +644,10 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_SWITCH_CASES   4096u
 #define NVMTL_AIR_SEM_MAX_INST_OVERFLOW  512u
 #define NVMTL_AIR_SEM_MAX_INST_OPERANDS  4u
+/* Track G18: bounded multi-arm PHI under SCALABLE_CFG. Up to 16 incoming
+ * (value, block) pairs; extra arms live in the cfg_storage side table so the
+ * public instruction/module layout stays byte-identical. */
+#define NVMTL_AIR_SEM_MAX_PHI_ARMS       16u
 /* Item 382: minimal acyclic multi-block CFG subset budget. The fixed-187
  * Item 379 first-error 12:1 subset has 41 samples with declared blocks 3..7,
  * only BR/RET terminators, no PHI/SWITCH/loops and all blocks reachable; 7 is
