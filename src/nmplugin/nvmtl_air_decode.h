@@ -610,6 +610,7 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_OB_TAG_NAME    23u /* 22 bytes + NUL */
 #define NVMTL_AIR_SEM_MAX_MD_OPERANDS    16u
 #define NVMTL_AIR_SEM_MAX_NAME           64u
+#define NVMTL_AIR_SEM_MAX_NAME_RECORDS   256u
 #define NVMTL_AIR_SEM_MAX_STRING         64u
 #define NVMTL_AIR_SEM_MAX_TRIPLE         64u
 /* Capacity including the terminating NUL: at most 256 datalayout chars
