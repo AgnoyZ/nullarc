@@ -126,7 +126,7 @@ def audit_sources(failures: list[str]) -> None:
         "binding offset misaligned",
         "binding range invalid",
         "endEncoding is required before commit",
-        "only one strict render pass",
+        "has an active encoder",
         "switching render pipeline after a recorded draw",
         "render pipeline refused",
         "strict native NVSC render pipeline state",
@@ -342,13 +342,13 @@ def audit_sources(failures: list[str]) -> None:
                 "nvmtl_air_render_capture_end(_cb->_strictRenderCapture",
                 "nvmtl_air_render_capture_destroy(_strictRenderCapture)",
                 "nvmtl_air_render_pipeline_destroy(_strictPipeline)",
-                "strict AIR render: indexed draws are not supported",
+                "strict AIR render: indexed draw range or offset alignment is invalid",
                 "[self nvmtlBindStrictInlineBytes:b length:l atIndex:i fragment:NO]",
                 "strict AIR render: invalid T0 texture binding",
                 "strict AIR render: invalid S0 sampler binding",
                 "strict AIR render encoder: operation after endEncoding is refused",
                 "strict AIR render: invalid blend color",
-                "strict AIR render: culling is not supported",
+                "strict AIR render: invalid setCullMode state",
                 "operation after endEncoding is refused"):
         if tok not in main_m:
             failures.append(f"strict ObjC render wiring missing token: {tok!r}")

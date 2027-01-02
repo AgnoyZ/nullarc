@@ -3921,6 +3921,9 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
     uint32_t _stencilRefF, _stencilRefB;          /* G2 3D stencil reference tracking */
     int _depthClipClamp;                          /* G2 3D depth clip mode: 0=clip, 1=clamp */
     NVMTLTexture *_strictFragmentTextures[NVMTL_AIR_RENDER_MAX_TEXTURES];
+    nvmtl_air_render_raster_state_t _strictRaster;
+    uint32_t _strictPassFirstDraw;
+    BOOL _strictClearOnLoad;
 }
 - (void)nvmtlDumpBoundFragmentBuffers;
 @end
@@ -4989,7 +4992,10 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             return;
         }
         char e[256]; e[0] = 0;
-        const int rc = nvmtl_air_render_capture_set_pipeline(_cb->_strictRenderCapture, sps->_strictPipeline, e, sizeof e);
+        int rc = nvmtl_air_render_capture_set_pipeline(_cb->_strictRenderCapture, sps->_strictPipeline, e, sizeof e);
+        if (rc == NVMTL_AIR_RENDER_OK)
+            rc = nvmtl_air_render_capture_set_vertex_layouts(_cb->_strictRenderCapture,
+                sps->_strictAttributeMask, sps->_strictAttributes);
         if (rc != NVMTL_AIR_RENDER_OK) {
             _ps = nil;
             nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict render pipeline capture refused (%s): %s",
@@ -5516,10 +5522,53 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT];
 }
+- (void)nvmtlStrictBindTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i stage:(uint32_t)stage {
+    if (_strictEnded) {
+        nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused");
+        return;
+    }
+    NVMTLTexture *tex = (NVMTLTexture *)t;
+
+    if (i >= NVMTL_AIR_RENDER_MAX_TEXTURES || (t && (![(id)t isKindOfClass:[NVMTLTexture class]] ||
+        tex->_fbo || (tex->_i.mtl_type != MTLTextureType2D && tex->_i.mtl_type != MTLTextureType1DArray) ||
+        tex->_i.samples != 1u || tex->_i.mips != 1u ||
+        (tex->_usage && !(tex->_usage & MTLTextureUsageShaderRead)) ||
+        (tex->_usage & MTLTextureUsageShaderWrite)))) {
+        nvmtl_strict_render_enc_fail(_cb, i == 0u ? @"strict AIR render: invalid T0 texture binding" :
+            [NSString stringWithFormat:@"strict AIR render: invalid T%lu texture binding", (unsigned long)i]);
+        return;
+    }
+    int rc = NVMTL_AIR_RENDER_OK;
+    const uint64_t rid = (uint64_t)(uintptr_t)tex;
+    uint64_t length = 0u, base = 0u;
+    if (tex) {
+        nvmtl_native_resource_info ri;
+        if (tex->_strictResource && nvmtl_native_resource_get(tex->_strictResource, &ri) == 0) {
+            base = ri.gpu_va;
+            length = ri.size;
+        } else if (!_cb->_strictSubmitBuffer) {
+            base = (uint64_t)(uintptr_t)nvmtl_strict_texture_host_address(tex);
+            length = tex->_strictMemLen;
+        }
+        rc = nvmtl_air_render_capture_resource_add(_cb->_strictRenderCapture, rid, base, length);
+    }
+    if (rc == NVMTL_AIR_RENDER_OK)
+        rc = nvmtl_air_render_capture_bind_stage_texture(_cb->_strictRenderCapture, stage, (uint32_t)i, rid,
+            tex ? tex->_i.w : 0u, tex ? tex->_i.h : 0u, tex ? tex->_strictPitch : 0u,
+            tex ? (uint32_t)tex->_fmt : 0u, tex && tex->_i.mtl_type == MTLTextureType1DArray ? NVMTL_G1_TEX_1D_ARRAY : NVMTL_G1_TEX_2D,
+            tex ? tex->_i.layers : 0u);
+    if (rc != NVMTL_AIR_RENDER_OK) {
+        nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:
+            @"strict AIR render: T%lu binding refused pixelFormat=%lu (%s)",
+            (unsigned long)i, (unsigned long)t.pixelFormat, nvmtl_air_render_status_str(rc)]);
+        return;
+    }
+    if (stage == NVMTL_AIR_RENDER_STAGE_FRAGMENT) _strictFragmentTextures[i] = tex;
+    if (tex) nvmtl_retain_resource(_cb, tex);
+}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (t) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: vertex texture bindings are not supported by the guarded subset");
+        [self nvmtlStrictBindTexture:t atIndex:i stage:NVMTL_AIR_RENDER_STAGE_VERTEX];
         return;
     }
     NVMTLTexture *nt = (NVMTLTexture *)t;
@@ -5669,45 +5718,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        NVMTLTexture *tex = (NVMTLTexture *)t;
-        const MTLTextureType type = i == 0u ? MTLTextureType2D : MTLTextureType1DArray;
-        if (i >= NVMTL_AIR_RENDER_MAX_TEXTURES || (t && (![(id)t isKindOfClass:[NVMTLTexture class]] ||
-            tex->_fbo || tex->_i.mtl_type != type ||
-            tex->_i.samples != 1u || tex->_i.mips != 1u ||
-            (tex->_usage && !(tex->_usage & MTLTextureUsageShaderRead)) ||
-            (tex->_usage & MTLTextureUsageShaderWrite)))) {
-            nvmtl_strict_render_enc_fail(_cb, i == 0u ? @"strict AIR render: invalid T0 texture binding" :
-                [NSString stringWithFormat:@"strict AIR render: invalid T%lu texture binding", (unsigned long)i]);
-            return;
-        }
-        int rc = NVMTL_AIR_RENDER_OK;
-        const uint64_t rid = (uint64_t)(uintptr_t)tex;
-        uint64_t length = 0u, base = 0u;
-        if (tex) {
-            nvmtl_native_resource_info ri;
-            if (tex->_strictResource && nvmtl_native_resource_get(tex->_strictResource, &ri) == 0) {
-                base = ri.gpu_va;
-                length = ri.size;
-            } else if (!_cb->_strictSubmitBuffer) {
-                base = (uint64_t)(uintptr_t)nvmtl_strict_texture_host_address(tex);
-                length = tex->_strictMemLen;
-            }
-            rc = nvmtl_air_render_capture_resource_add(_cb->_strictRenderCapture, rid, base, length);
-        }
-        if (rc == NVMTL_AIR_RENDER_OK)
-            rc = nvmtl_air_render_capture_bind_texture(_cb->_strictRenderCapture, (uint32_t)i, rid,
-                tex ? tex->_i.w : 0u, tex ? tex->_i.h : 0u, tex ? tex->_strictPitch : 0u,
-                tex ? (uint32_t)tex->_fmt : 0u, i == 0u ? NVMTL_G1_TEX_2D : NVMTL_G1_TEX_1D_ARRAY,
-                tex ? tex->_i.layers : 0u);
-        if (rc != NVMTL_AIR_RENDER_OK) {
-            nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:
-                @"strict AIR render: T%lu binding refused pixelFormat=%lu (%s)",
-                (unsigned long)i, (unsigned long)t.pixelFormat, nvmtl_air_render_status_str(rc)]);
-            return;
-        }
-        _strictFragmentTextures[i] = tex;
-        if (tex) nvmtl_retain_resource(_cb, tex);
+        [self nvmtlStrictBindTexture:t atIndex:i stage:NVMTL_AIR_RENDER_STAGE_FRAGMENT];
         return;
     }
     NVMTLTexture *nt = (NVMTLTexture *)t;
@@ -5889,6 +5900,47 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
         ? info.handle : 0u;
 }
 
+- (void)nvmtlStrictSubmitDraw:(uint32_t)drawIndex indexSnapshot:(NSData *)indices {
+    if (!_cb->_strictSubmitBuffer) return;
+    nvmtl_air_render_draw_record_t draw;
+    nvmtl_native_resource_info targetInfo;
+    if (nvmtl_air_render_capture_draw_record(_cb->_strictRenderCapture, drawIndex, &draw) != NVMTL_AIR_RENDER_OK ||
+        !_target || !_target->_strictResource || nvmtl_native_resource_get(_target->_strictResource, &targetInfo) != 0) {
+        nvmtl_strict_render_enc_fail(_cb, @"strict native render draw requires a native render target");
+        return;
+    }
+    if (!nvmtl_air_render_draw_has_native_layout(&draw)) {
+        nvmtl_strict_render_enc_fail(_cb, @"strict native render: vertex input conversion or stepping requires a matching shader ABI");
+        return;
+    }
+    uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS] = {0};
+    for (uint32_t i = 0; i < draw.vertex_buffer_count; i++)
+        vertices[i] = nvmtl_strict_render_buffer_handle(_vbufAt[draw.vertex_buffers[i].binding]);
+    uint64_t fragments[NVMTL_AIR_NVSC_MAX_BUFFERS] = {0};
+    for (uint32_t i = 0; i < draw.fragment_buffer_count; i++)
+        fragments[i] = nvmtl_strict_render_buffer_handle(_fbufAt[draw.fragment_binding[i]]);
+    uint64_t attributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES] = {0};
+    for (uint32_t i = 0; i < draw.pipeline.vs.num_inputs; i++)
+        attributes[i] = nvmtl_strict_render_buffer_handle(_vbufAt[draw.vertex_layouts[i].slot]);
+    uint64_t sampledHandles[NVMTL_AIR_RENDER_MAX_TEXTURES] = {0};
+    for (uint32_t i = 0; i < NVMTL_AIR_RENDER_MAX_TEXTURES; i++) {
+        if (!(draw.pipeline.ps.texture_mask & (1u << i))) continue;
+        NVMTLTexture *tex = _strictFragmentTextures[i];
+        nvmtl_native_resource_info ri;
+        if (!tex || draw.textures[i].resource_id != (uint64_t)(uintptr_t)tex || !tex->_strictResource ||
+            nvmtl_native_resource_get(tex->_strictResource, &ri) != 0 || !ri.handle) {
+            nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:
+                @"strict native render draw requires a native T%u texture", i]);
+            return;
+        }
+        sampledHandles[i] = ri.handle;
+    }
+    nvmtl_native_status submit = nvmtl_submit_render_captured_draw(_cb->_strictSubmitBuffer,
+        _ps->_strictPipeline, &draw, targetInfo.handle, vertices, fragments, sampledHandles, attributes, indices.bytes, indices.length);
+    if (submit != 0)
+        nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict native captured draw rejected (%d)", submit]);
+}
+
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
     if (_cb && _cb->_strictRenderCapture) {
@@ -5899,23 +5951,6 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
             return;
         }
         char e[256]; e[0] = 0;
-        uint64_t attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT] = {0};
-        for (uint32_t i = 0; _ps && i < _ps->_strictAttributeCount; i++) {
-            const uint32_t slot = _ps->_strictAttributes[i].slot;
-            NVMTLBuffer *stream = _vbufAt[slot];
-            const uint32_t offset = _ps->_strictAttributes[i].offset;
-            if (!stream || _vbufOff[slot] > UINT32_MAX - offset) {
-                nvmtl_strict_render_enc_fail(_cb, @"strict AIR render draw requires a bound vertex attribute buffer and a bounded offset");
-                return;
-            }
-            const int bound = nvmtl_air_render_capture_bind_vertex_attribute(_cb->_strictRenderCapture, i,
-                (uint64_t)(uintptr_t)stream, (uint32_t)_vbufOff[slot] + offset, _ps->_strictAttributes[i].stride, e, sizeof e);
-            if (bound != NVMTL_AIR_RENDER_OK) {
-                nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict AIR render attribute %u refused: %s", i, e]);
-                return;
-            }
-            if (_cb->_strictSubmitBuffer) attributes[i] = nvmtl_strict_render_buffer_handle(stream);
-        }
         const uint32_t drawIndex = nvmtl_air_render_capture_draw_count(_cb->_strictRenderCapture);
         const int rc = nvmtl_air_render_capture_draw(_cb->_strictRenderCapture, (uint32_t)type,
                                                      (uint32_t)start, (uint32_t)count,
@@ -5924,38 +5959,8 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
         if (rc != NVMTL_AIR_RENDER_OK)
             nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict AIR render draw capture refused (%s): %s",
                                               nvmtl_air_render_status_str(rc), e[0] ? e : "invalid draw"]);
-        if (rc == NVMTL_AIR_RENDER_OK && _cb->_strictSubmitBuffer) {
-            nvmtl_air_render_draw_record_t draw;
-            nvmtl_native_resource_info targetInfo;
-            if (nvmtl_air_render_capture_draw_record(_cb->_strictRenderCapture, drawIndex, &draw) != NVMTL_AIR_RENDER_OK ||
-                !_target || !_target->_strictResource || nvmtl_native_resource_get(_target->_strictResource, &targetInfo) != 0) {
-                nvmtl_strict_render_enc_fail(_cb, @"strict native render draw requires a native render target");
-                return;
-            }
-            uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS] = {0};
-            for (uint32_t i = 0; i < draw.vertex_buffer_count; i++)
-                vertices[i] = nvmtl_strict_render_buffer_handle(_vbufAt[draw.vertex_buffers[i].binding]);
-            uint64_t fragments[NVMTL_AIR_NVSC_MAX_BUFFERS] = {0};
-            for (uint32_t i = 0; i < draw.fragment_buffer_count; i++)
-                fragments[i] = nvmtl_strict_render_buffer_handle(_fbufAt[draw.fragment_binding[i]]);
-            uint64_t sampledHandles[NVMTL_AIR_RENDER_MAX_TEXTURES] = {0};
-            for (uint32_t i = 0; i < draw.pipeline.ps.n_textures; i++) {
-                NVMTLTexture *tex = _strictFragmentTextures[i];
-                nvmtl_native_resource_info ri;
-                if (!tex || draw.textures[i].resource_id != (uint64_t)(uintptr_t)tex || !tex->_strictResource ||
-                    nvmtl_native_resource_get(tex->_strictResource, &ri) != 0 || !ri.handle) {
-                    nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:
-                        @"strict native render draw requires a native T%u texture", i]);
-                    return;
-                }
-                sampledHandles[i] = ri.handle;
-            }
-            if (drawIndex) draw.load_action = NVMTL_AIR_RENDER_LOAD_LOAD;
-            nvmtl_native_status submit = nvmtl_submit_render_captured_draw(_cb->_strictSubmitBuffer,
-                _ps->_strictPipeline, &draw, targetInfo.handle, vertices, fragments, sampledHandles, attributes);
-            if (submit != 0)
-                nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict native captured draw rejected (%d)", submit]);
-        }
+        else
+            [self nvmtlStrictSubmitDraw:drawIndex indexSnapshot:nil];
         return;
     }
     if (!_begun) { nvlog("encoder: draw with no pipeline set"); return; }
@@ -6164,6 +6169,9 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
         if (_strictEnded) return;
         _strictEnded = YES;
         _cb->_nEnd++;
+        if (_cb->_strictSubmitBuffer && _strictClearOnLoad &&
+            _strictPassFirstDraw == nvmtl_air_render_capture_draw_count(_cb->_strictRenderCapture))
+            nvmtl_strict_render_enc_fail(_cb, @"strict native render clear requires a recorded draw");
         char e[256]; e[0] = 0;
         const int rc = nvmtl_air_render_capture_end(_cb->_strictRenderCapture, e, sizeof e);
         if (rc != NVMTL_AIR_RENDER_OK)
@@ -6379,9 +6387,14 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 }
 - (void)setCullMode:(MTLCullMode)mode {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (mode != MTLCullModeNone) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: culling is not supported by the guarded subset");
-        _cull = 0;
+        nvmtl_air_render_raster_state_t state = _strictRaster;
+        state.cull_mode = (uint32_t)mode;
+        if (_strictEnded || mode > MTLCullModeBack ||
+            nvmtl_air_render_capture_set_raster(_cb->_strictRenderCapture, &state) != NVMTL_AIR_RENDER_OK) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid setCullMode state or encoder order");
+        } else {
+            _strictRaster = state;
+        }
         return;
     }
     _cull = (_cull & 4) | (mode == MTLCullModeFront ? 1 : mode == MTLCullModeBack ? 2 : 0);
@@ -6398,8 +6411,14 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 }
 - (void)setFrontFacingWinding:(MTLWinding)w {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (w != MTLWindingClockwise) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: counter-clockwise winding is not supported by the guarded subset");
+        nvmtl_air_render_raster_state_t state = _strictRaster;
+        state.winding = (uint32_t)w;
+        if (_strictEnded || w > MTLWindingCounterClockwise ||
+            nvmtl_air_render_capture_set_raster(_cb->_strictRenderCapture, &state) != NVMTL_AIR_RENDER_OK) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid setFrontFacingWinding state or encoder order");
+        } else {
+            _strictRaster = state;
+        }
         return;
     }
     _cull = (_cull & 3) | (w == MTLWindingCounterClockwise ? 4 : 0);
@@ -6451,8 +6470,14 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (mode != MTLTriangleFillModeFill) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: line fill mode is not supported by the guarded subset");
+        nvmtl_air_render_raster_state_t state = _strictRaster;
+        state.fill_mode = (uint32_t)mode;
+        if (_strictEnded || mode > MTLTriangleFillModeLines ||
+            nvmtl_air_render_capture_set_raster(_cb->_strictRenderCapture, &state) != NVMTL_AIR_RENDER_OK) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid setTriangleFillMode state or encoder order");
+        } else {
+            _strictRaster = state;
+        }
         return;
     }
     if (_g1Shadow) nvmtl_g1_shadow_encoder_set_raster_flags(_g1Shadow, mode == MTLTriangleFillModeLines ? 1 : 0, -1);
@@ -6515,8 +6540,45 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
     if (_cb && _cb->_strictRenderCapture) {
-        if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: indexed draws are not supported; only non-indexed MTLPrimitiveTypeTriangle is supported");
+        if (_strictEnded) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused");
+            return;
+        }
+        if (type > UINT32_MAX || count > UINT32_MAX || it > MTLIndexTypeUInt32 ||
+            ![ib isKindOfClass:[NVMTLBuffer class]] || instances > UINT32_MAX || baseInstance > UINT32_MAX ||
+            baseVertex < INT32_MIN || baseVertex > INT32_MAX) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid indexed draw arguments or index buffer");
+            return;
+        }
+        NVMTLBuffer *index = (NVMTLBuffer *)ib;
+        const uint64_t elem = it == MTLIndexTypeUInt32 ? 4u : 2u;
+        const uint64_t bytes = count * elem, length = index.length;
+        if (count < 3u || (off & (elem - 1u)) || off > length || bytes > length - off ||
+            bytes > NVMTL_AIR_RENDER_MAX_INDEX_BYTES) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: indexed draw range or offset alignment is invalid");
+            return;
+        }
+        const uint8_t *cpu = index.contents;
+        if (!cpu) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: index buffer requires CPU-readable backing for vertex range validation");
+            return;
+        }
+        NSData *indices = [[NSData alloc] initWithBytes:cpu + off length:(NSUInteger)bytes];
+        const uint64_t rid = (uint64_t)(uintptr_t)index;
+        char error[256] = {0};
+        const uint32_t drawIndex = nvmtl_air_render_capture_draw_count(_cb->_strictRenderCapture);
+        int rc = nvmtl_air_render_capture_resource_add(_cb->_strictRenderCapture, rid, (uint64_t)(uintptr_t)cpu, length);
+        if (rc == NVMTL_AIR_RENDER_OK)
+            rc = nvmtl_air_render_capture_draw_indexed(_cb->_strictRenderCapture, (uint32_t)type,
+                (uint32_t)count, (uint32_t)it, rid, off, indices.bytes, indices.length, (uint32_t)instances,
+                (int32_t)baseVertex, (uint32_t)baseInstance, error, sizeof error);
+        if (rc != NVMTL_AIR_RENDER_OK) {
+            nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict AIR render indexed draw refused (%s): %s",
+                nvmtl_air_render_status_str(rc), error[0] ? error : "invalid indexed draw"]);
+            return;
+        }
+        nvmtl_retain_resource(_cb, index);
+        [self nvmtlStrictSubmitDraw:drawIndex indexSnapshot:indices];
         return;
     }
     if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
@@ -6621,7 +6683,7 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     if (_cb && _cb->_strictRenderCapture) {
         if (_strictEnded) { nvmtl_strict_render_enc_fail(_cb, @"strict AIR render encoder: operation after endEncoding is refused"); return; }
-        if (_ps && !_ps->_strictAttributeCount) {
+        if (_ps && !_ps->_strictAttributeMask) {
             nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: setVertexBufferOffset is not supported by this pipeline");
             return;
         }
@@ -6710,13 +6772,26 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) if (bufs[k]) [self setFragmentBuffer:bufs[k] offset:offs ? offs[k] : 0 atIndex:r.location + k];
 }
+- (void)nvmtlStrictBindTextures:(const id<MTLTexture> __unsafe_unretained [])textures
+                        range:(NSRange)range stage:(uint32_t)stage {
+    if (range.location > NVMTL_AIR_RENDER_MAX_TEXTURES ||
+        range.length > NVMTL_AIR_RENDER_MAX_TEXTURES - range.location || (range.length && !textures)) {
+        nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid texture binding range");
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self nvmtlStrictBindTexture:textures[i] atIndex:range.location + i stage:stage];
+}
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
+    if (_cb && _cb->_strictRenderCapture) {
+        [self nvmtlStrictBindTextures:t range:r stage:NVMTL_AIR_RENDER_STAGE_VERTEX];
+        return;
+    }
     for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setVertexTexture:t[k] atIndex:r.location + k];
 }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {
     if (_cb && _cb->_strictRenderCapture) {
-        if (r.length == 1u && r.location == 0u && t) [self setFragmentTexture:t[0] atIndex:0u];
-        else if (r.length) nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: invalid T0 texture range");
+        [self nvmtlStrictBindTextures:t range:r stage:NVMTL_AIR_RENDER_STAGE_FRAGMENT];
         return;
     }
     for (NSUInteger k = 0; k < r.length; k++) if (t[k]) [self setFragmentTexture:t[k] atIndex:r.location + k];
@@ -6869,6 +6944,10 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)idx
           indexBufferOffset:(NSUInteger)ioff indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
+    if (_cb && _cb->_strictRenderCapture) {
+        nvmtl_strict_render_enc_fail(_cb, @"strict AIR render: indirect indexed draws require an unsupported native layout");
+        return;
+    }
     NVMTLBuffer *ni = (NVMTLBuffer *)idx, *nb = (NVMTLBuffer *)buf;
     if (!ni || !nb) { nvlog("drawIndexedPrimitives:indirectBuffer: nil"); return; }
     nvmtl_retain_resource(_cb, ni);
@@ -10253,11 +10332,9 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     if (_strictCapture) {
-        if (_strictRenderCapture) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render encoder: a command buffer supports only one strict render pass");
-            NVMTLRenderCommandEncoder *r = [NVMTLRenderCommandEncoder new];
-            r->_cb = self; r->_strictEnded = YES; r->_refused = YES;
-            return r;
+        if (_committed || _nEnc > _nEnd) {
+            nvmtl_strict_render_enc_fail(self, @"strict AIR render encoder: command buffer is committed or has an active encoder; endEncoding is required");
+            return nil;
         }
         if (!d) {
             nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: nil descriptor");
@@ -10360,9 +10437,9 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
         }
         MTLClearColor cc = ca0.clearColor;
         float clear[4] = { (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha };
-        nvmtl_air_render_capture_t *cap = NULL;
+        nvmtl_air_render_capture_t *cap = _strictRenderCapture;
         char e[256]; e[0] = 0;
-        int rc = nvmtl_air_render_capture_create(&cap, e, sizeof e);
+        int rc = cap ? NVMTL_AIR_RENDER_OK : nvmtl_air_render_capture_create(&cap, e, sizeof e);
         if (rc == NVMTL_AIR_RENDER_OK) {
             const uint64_t rid = (uint64_t)(uintptr_t)t;
             rc = nvmtl_air_render_capture_resource_add(cap, rid, targetBase, targetLength);
@@ -10375,7 +10452,7 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
             nvmtl_strict_render_enc_fail(self, [NSString stringWithFormat:
                 @"strict AIR render pass refused (%s): %s",
                 nvmtl_air_render_status_str(rc), e[0] ? e : "invalid render pass"]);
-            if (cap) nvmtl_air_render_capture_destroy(cap);
+            if (cap != _strictRenderCapture) nvmtl_air_render_capture_destroy(cap);
             return nil;
         }
         _strictRenderCapture = cap;
@@ -10387,6 +10464,8 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
         ren->_target = t;
         ren->_passSamples = 1u;
         ren->_strictEnded = NO;
+        ren->_strictPassFirstDraw = nvmtl_air_render_capture_draw_count(cap);
+        ren->_strictClearOnLoad = load == NVMTL_AIR_RENDER_LOAD_CLEAR;
         nvlog("renderCommandEncoderWithDescriptor: -> %p (strict AIR offline capture, one color attachment, no Vulkan)", (__bridge void *)ren);
         return ren;
     }
@@ -10836,7 +10915,7 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
             [self nvmtlFinishNativeStatus:NVMTL_PM4_ERR_ARG];
             return;
         }
-        if (!_strictRenderCapture) {
+        if (!_strictRenderCapture || !nvmtl_air_render_capture_draw_count(_strictRenderCapture)) {
             static const uint32_t nop[] = { 0xC0001000u, 0u };
             const nvmtl_submit_operation op = { .operation_kind = NVMTL_SUBMIT_SYNC, .kind = NVMTL_NATIVE_QUEUE_GFX,
                 .pm4 = nop, .pm4_dwords = 2u };
@@ -10878,7 +10957,18 @@ static void nvmtl_native_bus_takeover_done(void *user, int queue_kind, uint64_t 
                 const int has_vbo = (nd > 0u &&
                     nvmtl_air_render_capture_draw_record(_strictRenderCapture, 0u, &dr) == NVMTL_AIR_RENDER_OK &&
                     dr.vertex_buffer_count != 0u);
-                if (has_vbo && dr.pipeline.vs.vs_param_exports == 1u) {
+                BOOL nativeLayout = YES;
+                for (uint32_t i = 0; i < nd; i++) {
+                    if (nvmtl_air_render_capture_draw_record(_strictRenderCapture, i, &dr) == NVMTL_AIR_RENDER_OK &&
+                        !nvmtl_air_render_draw_has_native_layout(&dr)) {
+                        nativeLayout = NO;
+                        break;
+                    }
+                }
+                (void)nvmtl_air_render_capture_draw_record(_strictRenderCapture, 0u, &dr);
+                if (!nativeLayout) {
+                    msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s), including vertex layouts requiring shader ABI support); GPU submission disabled in strict mode", nd];
+                } else if (has_vbo && dr.pipeline.vs.vs_param_exports == 1u) {
                     msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/interpolated varying slot/vertex-buffer bindings/lifetime/bounds/PM4 OK; interpolated vertex-color triangle geometry verified by CPU barycentric reference over decoded VS/PS semantics only, GPU pixels not claimed); GPU submission disabled in strict mode", nd];
                 } else if (has_vbo) {
                     msg = [NSString stringWithFormat:@"strict AIR offline capture validated (%u render draw(s): ABI/ISA/stage-interface/vertex-buffer bindings/lifetime/bounds/PM4 OK; vertex-buffer triangle geometry verified by CPU reference over decoded VS semantics only, GPU pixels not claimed); GPU submission disabled in strict mode", nd];

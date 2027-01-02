@@ -1277,8 +1277,8 @@ static void test_native_render_submission(id dev, id<MTLFunction> interp_fragmen
         for (unsigned invalid = 0; invalid < 5u; invalid++) {
             MTLVertexDescriptor *layout = table_layout();
             if (invalid == 0u) layout = nil;
-            if (invalid == 1u) layout.attributes[0].format = MTLVertexFormatFloat3;
-            if (invalid == 2u) layout.layouts[4].stepFunction = MTLVertexStepFunctionPerInstance;
+            if (invalid == 1u) layout.attributes[0].format = MTLVertexFormatChar2;
+            if (invalid == 2u) layout.layouts[4].stepFunction = MTLVertexStepFunctionPerPatch;
             if (invalid == 3u) layout.layouts[30].stride = 0u;
             if (invalid == 4u) layout.attributes[1].offset = 8u;
             table_desc.vertexDescriptor = layout;
@@ -2108,16 +2108,16 @@ int main(int argc, char **argv)
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setFragmentSamplerState:[NVMTLSamplerState new] atIndex:0];
                      });
-            neg_case(dev, qObj, psoObj, "indexed draws are not supported", "indexed draw",
+            neg_case(dev, qObj, psoObj, "indexed draw range or offset alignment", "misaligned indexed draw",
                      ^(id<MTLRenderCommandEncoder> e) {
                          id<MTLBuffer> idxb = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
                          [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
-                                      indexBuffer:idxb indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+                                      indexBuffer:idxb indexBufferOffset:1 instanceCount:1 baseVertex:0 baseInstance:0];
                      });
-            neg_case(dev, qObj, psoObj, "culling is not supported", "cull",
-                     ^(id<MTLRenderCommandEncoder> e) { [e setCullMode:MTLCullModeBack]; });
-            neg_case(dev, qObj, psoObj, "line fill mode is not supported", "fill",
-                     ^(id<MTLRenderCommandEncoder> e) { [e setTriangleFillMode:MTLTriangleFillModeLines]; });
+            neg_case(dev, qObj, psoObj, "invalid setCullMode state", "cull",
+                     ^(id<MTLRenderCommandEncoder> e) { [e setCullMode:(MTLCullMode)3u]; });
+            neg_case(dev, qObj, psoObj, "invalid setTriangleFillMode state", "fill",
+                     ^(id<MTLRenderCommandEncoder> e) { [e setTriangleFillMode:(MTLTriangleFillMode)2u]; });
             neg_case(dev, qObj, psoObj, "invalid blend color", "blend color",
                      ^(id<MTLRenderCommandEncoder> e) {
                          [e setBlendColorRed:__builtin_nanf("") green:0.0 blue:0.0 alpha:1.0];
@@ -2181,11 +2181,11 @@ int main(int argc, char **argv)
             MTLRenderPassDescriptor *rp = make_pass(t, MTLLoadActionDontCare, MTLStoreActionStore);
             id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
             CHECK(e != nil);
-            CHECK([cb renderCommandEncoderWithDescriptor:rp] != nil);
-            CHECK(cb.error != nil && [cb.error.localizedDescription containsString:@"only one strict render pass"]);
+            CHECK([cb renderCommandEncoderWithDescriptor:rp] == nil);
+            CHECK(cb.error != nil && [cb.error.localizedDescription containsString:@"has an active encoder"]);
             CHECK_EQ(nvmtl_air_render_capture_draw_count(mcb->_strictRenderCapture), 0u);
             [e endEncoding];
-            commit_expect_refusal(cb, "only one strict render pass", 1, 1,
+            commit_expect_refusal(cb, "has an active encoder", 1, 1,
                                   "second render pass commit");
         }
         {
