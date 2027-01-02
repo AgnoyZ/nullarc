@@ -39,6 +39,7 @@
 #include "ac_shader_args.h"
 #include "sid.h"
 #include "util/half_float.h"
+#include "util/hash_table.h"
 
 #include "air_nir_abi.h"
 #include "air_nir_internal.h"
@@ -98,6 +99,7 @@ typedef enum {
 } air_type_kind;
 
 #define AIR_STRUCT_MAX_FIELDS 128
+#define AIR_PACKED_MAX_FIELDS 16
 
 /* A phi's maximum fan-in, and the size of the per-phi source-name arrays. See air_phi_rec. */
 #define AIR_PHI_MAX_SOURCES 64
@@ -127,6 +129,7 @@ typedef struct air_type {
    bool is_array;
    /* True for LLVM `bfloat` (BF16: 1 sign, 8 exponent, 7 mantissa, stored as upper 16 bits of IEEE f32). */
    bool is_bfloat;
+   bool is_packed;
 } air_type;
 
 static const air_type TY_VOID_V = {TY_VOID, 0, 0, 0, NULL};
@@ -142,6 +145,38 @@ static bool ty_is_bfloat(const air_type *t)
 {
    return (t->kind == TY_FLOAT && t->is_bfloat) ||
           (t->kind == TY_VEC && t->elem && t->elem->kind == TY_FLOAT && t->elem->is_bfloat);
+}
+
+static bool
+ty_is_numeric(const air_type *t)
+{
+   if (t->kind == TY_VEC && !t->is_array)
+      t = t->elem;
+   return t->kind == TY_INT || t->kind == TY_FLOAT;
+}
+
+static bool
+ty_same_numeric(const air_type *a, const air_type *b)
+{
+   if (a->kind != b->kind || !ty_is_numeric(a) || !ty_is_numeric(b) || ty_comps(a) != ty_comps(b))
+      return false;
+   if (a->kind == TY_VEC) {
+      a = a->elem;
+      b = b->elem;
+   }
+   return a->kind == b->kind && a->bits == b->bits && a->is_bfloat == b->is_bfloat;
+}
+
+static bool
+ty_same_packed(const air_type *a, const air_type *b)
+{
+   if (!a->is_packed || !b->is_packed || a->num_fields != b->num_fields)
+      return false;
+   for (unsigned i = 0; i < a->num_fields; i++) {
+      if (!ty_same_numeric(a->field_ty[i], b->field_ty[i]))
+         return false;
+   }
+   return true;
 }
 
 /* An aggregate value -- a named struct, an LLVM array, or a wide vector (>4 lanes, e.g. `<64 x float>` for
@@ -280,6 +315,7 @@ typedef struct {
     * (sharing these pointers) throughout the parser, fns, SSA and phi records, all of which are dead once
     * air_nir_compile_text returns; one ralloc context frees the whole graph exactly once on success and error. */
    void *type_ctx;
+   unsigned type_depth;
    /* Opt-in flag (Phase 7): allow 2D texture/sampler kernel arguments and intrinsics when set via opts->flags. */
    bool allow_textures;
    /* Opt-in flag (Phase 9): allow !air.vertex and !air.fragment graphics shader compilation. */
@@ -493,9 +529,25 @@ read_name(const char **pp, char *out, size_t out_len)
 /* ---- type parsing --------------------------------------------------------------------------------------- */
 
 static void ty_size_align(const air_type *t, unsigned *size, unsigned *align);
+static bool parse_type(air_parser *p, const char **pp, air_type *out);
 
 static bool
-parse_type(air_parser *p, const char **pp, air_type *out)
+parse_addrspace(air_parser *p, const char **pp, unsigned *as)
+{
+   *as = 0;
+   if (!accept(pp, "addrspace("))
+      return true;
+   char *end;
+   unsigned long n = strtoul(*pp, &end, 10);
+   if (!isdigit((unsigned char)**pp) || *end != ')' || n > 3)
+      return fail(p, "expected an address space in 0..3");
+   *as = (unsigned)n;
+   *pp = end + 1;
+   return true;
+}
+
+static bool
+parse_type_base(air_parser *p, const char **pp, air_type *out)
 {
    skip_ws(pp);
    /* Anonymous inline struct type `{ T0, T1, ... }` or packed struct `<{ T0, T1, ... }>`
@@ -511,9 +563,11 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       air_type st;
       memset(&st, 0, sizeof st);
       st.kind = TY_STRUCT;
+      st.is_packed = packed;
       st.struct_align = 1;
-      st.field_off = rzalloc_array(p->type_ctx, unsigned, AIR_STRUCT_MAX_FIELDS);
-      st.field_ty = rzalloc_array(p->type_ctx, struct air_type *, AIR_STRUCT_MAX_FIELDS);
+      unsigned max_fields = packed ? AIR_PACKED_MAX_FIELDS : AIR_STRUCT_MAX_FIELDS;
+      st.field_off = rzalloc_array(p->type_ctx, unsigned, max_fields);
+      st.field_ty = rzalloc_array(p->type_ctx, struct air_type *, max_fields);
       if (!st.field_off || !st.field_ty)
          return fail(p, "out of memory parsing an inline struct type");
       unsigned off = 0;
@@ -523,11 +577,14 @@ parse_type(air_parser *p, const char **pp, air_type *out)
             *pp += packed ? 2 : 1;
             break;
          }
-         if (st.num_fields >= AIR_STRUCT_MAX_FIELDS)
-            return fail(p, "an inline struct with more than %d fields is not supported", AIR_STRUCT_MAX_FIELDS);
+         if (st.num_fields >= max_fields)
+            return fail(p, "an inline struct with more than %u fields is not supported", max_fields);
          air_type ft;
          if (!parse_type(p, pp, &ft))
             return false;
+         if (packed && ft.kind != TY_INT && ft.kind != TY_FLOAT &&
+             (ft.kind != TY_VEC || ft.is_array || ft.count > 4))
+            return fail(p, "a packed struct field must be a numeric scalar or a vector of up to four components");
          unsigned fs, fa;
          ty_size_align(&ft, &fs, &fa);
          if (fa == 0 || packed)
@@ -549,6 +606,9 @@ parse_type(air_parser *p, const char **pp, air_type *out)
          }
          if (!accept(pp, ","))
             return fail(p, "expected ',' or '}' in an inline struct type");
+         skip_ws(pp);
+         if (**pp == '}')
+            return fail(p, "expected a field after ',' in an inline struct type");
       }
       st.struct_size = (off + st.struct_align - 1) & ~(st.struct_align - 1);
       *out = st;
@@ -557,14 +617,15 @@ parse_type(air_parser *p, const char **pp, air_type *out)
    if (accept(pp, "<")) {
       char num[32];
       read_name(pp, num, sizeof num);
-      unsigned n = (unsigned)strtoul(num, NULL, 10);
+      char *end;
+      unsigned long n = strtoul(num, &end, 10);
       /* A vector wider than four lanes is accepted as a *type*, because real AIR uses them for storage: a
        * `<64 x float>` matrix in a simdgroup struct is a 256-byte blob whose only role is to be addressed. The
        * front end models it as a TY_VEC with that many components, which ty_size_align() sizes and a
        * getelementptr strides through correctly. It is not a NIR value -- every place that builds one checks
        * num_components <= 4 -- so a body that tried to load or compute on it still fails closed. */
-      if (n < 1 || n > 1024)
-         return fail(p, "vector width %u is outside the 1..1024 this front end supports", n);
+      if (!isdigit((unsigned char)num[0]) || *end || n < 1 || n > 1024)
+         return fail(p, "vector width '%s' is outside the 1..1024 this front end supports", num);
       if (!accept(pp, "x"))
          return fail(p, "expected 'x' in a vector type");
       air_type elem;
@@ -646,18 +707,10 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       return true;
    }
 
-   if (accept(pp, "ptr")) {
-      unsigned as = 0;
-      skip_ws(pp);
-      if (strncmp(*pp, "addrspace(", 10) == 0) {
-         const char *q = *pp + 10;
-         as = (unsigned)strtoul(q, NULL, 10);
-         while (*q && *q != ')')
-            q++;
-         if (*q != ')')
-            return fail(p, "expected ')' closing addrspace(");
-         *pp = q + 1;
-      }
+   if (accept_word(pp, "ptr")) {
+      unsigned as;
+      if (!parse_addrspace(p, pp, &as))
+         return false;
       *out = (air_type){TY_PTR, 0, as, 0, NULL};
       return true;
    }
@@ -669,8 +722,9 @@ parse_type(air_parser *p, const char **pp, air_type *out)
    if (strcmp(tok, "void") == 0) { *out = TY_VOID_V; return true; }
    if (strcmp(tok, "label") == 0) { *out = TY_LABEL_V; return true; }
    if (tok[0] == 'i' && isdigit((unsigned char)tok[1])) {
-      unsigned bits = (unsigned)strtoul(tok + 1, NULL, 10);
-      if (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64)
+      char *end;
+      unsigned long bits = strtoul(tok + 1, &end, 10);
+      if (*end || (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64))
          return fail(p, "integer type %s is outside the 1/8/16/32/64 this front end supports", tok);
       *out = (air_type){TY_INT, bits, 0, 0, NULL};
       return true;
@@ -700,6 +754,33 @@ parse_type(air_parser *p, const char **pp, air_type *out)
       return fail(p, "named type %s is not defined in this module", tok);
    }
    return fail(p, "unrecognised type '%s'", tok);
+}
+
+/* Retain the declared address space for both opaque and legacy typed pointers. */
+static bool
+parse_type(air_parser *p, const char **pp, air_type *out)
+{
+   if (p->type_depth >= 32)
+      return fail(p, "type nesting exceeds 32 levels");
+   p->type_depth++;
+   bool ok = parse_type_base(p, pp, out);
+   p->type_depth--;
+   if (!ok)
+      return false;
+   if (out->kind == TY_PTR || out->kind == TY_VOID || out->kind == TY_LABEL)
+      return true;
+   const char *suffix = *pp;
+   skip_ws(&suffix);
+   if (*suffix != '*' && strncmp(suffix, "addrspace(", 10) != 0)
+      return true;
+   unsigned as;
+   if (!parse_addrspace(p, &suffix, &as))
+      return false;
+   if (!accept(&suffix, "*"))
+      return fail(p, "expected '*' after a typed pointer address space");
+   *out = (air_type){TY_PTR, 0, as, 0, NULL};
+   *pp = suffix;
+   return true;
 }
 
 /* Byte size and alignment for the shapes this front end accepts. */
@@ -868,6 +949,7 @@ typedef struct {
     * resolution so label_block() is O(1) instead of a linear scan per branch/phi predecessor. */
    unsigned *label_hash;
    unsigned label_hash_size;
+   struct hash_table *branch_origins;  /* synthetic branch block -> original LLVM predecessor */
 
    air_phi_rec phis[AIR_MAX_PHIS];
    air_type phi_types[AIR_MAX_PHIS];
@@ -995,6 +1077,15 @@ static unsigned
 air_align_pow2(unsigned align)
 {
    return align ? (align & (~align + 1u)) : 1u;
+}
+
+/* Scratch blobs start at a four-byte boundary or better. A packed field can be less aligned. */
+static unsigned
+agg_field_align(const air_type *agg, unsigned offset, unsigned natural)
+{
+   if (!agg->is_packed)
+      return air_align_pow2(natural);
+   return MIN2(air_align_pow2(natural), air_align_pow2(offset | 4u));
 }
 
 static unsigned
@@ -1209,6 +1300,8 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
    }
 
    if (**pp == '<') {
+      if (t->kind != TY_VEC || t->is_array || t->count > 4)
+         return fail(f->p, "expected a vector type of up to four components for a vector literal"), NULL;
       (*pp)++;
       nir_const_value cv[4];
       unsigned n = 0;
@@ -1217,13 +1310,16 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
          skip_ws(pp);
          if (accept(pp, ">"))
             break;
+         if (n && !accept(pp, ","))
+            return fail(f->p, "expected ',' in a vector literal"), NULL;
          if (n >= 4)
             return fail(f->p, "vector literal wider than 4 components"), NULL;
          const char *save = *pp;
          air_type elem;
          if (parse_type(f->p, pp, &elem)) {
+            if (!ty_same_numeric(t->elem, &elem))
+               return fail(f->p, "vector literal element does not match its declared type"), NULL;
             skip_ws(pp);
-            is_float = (elem.kind == TY_FLOAT);
          } else {
             *pp = save;
             f->p->failed = false;
@@ -1233,17 +1329,14 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
                cv[n++] = nir_const_value_for_float(0.0, ty_bits(t));
             else
                cv[n++].u64 = 0;
-            accept(pp, ",");
             continue;
          }
          if (!is_float && accept_word(pp, "true")) {
             cv[n++].u64 = 1;
-            accept(pp, ",");
             continue;
          }
          if (!is_float && accept_word(pp, "false")) {
             cv[n++].u64 = 0;
-            accept(pp, ",");
             continue;
          }
          if (is_float) {
@@ -1266,7 +1359,6 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
                      double dv = hex_float_value(hex, hbits, raw, (size_t)(end - hex));
                      cv[n++] = nir_const_value_for_float(dv, ty_bits(t));
                   }
-                  accept(pp, ",");
                   continue;
                }
             }
@@ -1285,9 +1377,10 @@ parse_literal(air_fn *f, const char **pp, const air_type *t)
             n++;
             *pp = end;
          }
-         accept(pp, ",");
       }
-      return nir_build_imm(&f->b, n ? n : 1, ty_bits(t), cv);
+      if (n != t->count)
+         return fail(f->p, "vector literal has %u elements, expected %u", n, t->count), NULL;
+      return nir_build_imm(&f->b, n, ty_bits(t), cv);
    }
 
    if (ty_is_float(t)) {
@@ -2450,6 +2543,33 @@ parse_value(air_fn *f, const char **pp, air_val *out)
    }
 }
 
+static bool
+parse_value_with_type(air_fn *f, const char **pp, const air_type *type, air_val *value)
+{
+   skip_ws(pp);
+   if (type->is_packed && **pp == '%') {
+      const char *name_start = *pp;
+      char name[128];
+      read_name(&name_start, name, sizeof name);
+      air_ssa *entry = lookup_ssa_entry(f, name);
+      if (!entry || !ty_same_packed(type, &entry->type))
+         return fail(f->p, "packed struct operand does not match its declared field types");
+   }
+   const air_type *saved = f->hint;
+   f->hint = type;
+   bool ok = parse_value(f, pp, value);
+   f->hint = saved;
+   return ok;
+}
+
+static bool
+parse_typed_value(air_fn *f, const char **pp, air_type *type, air_val *value)
+{
+   if (!parse_type(f->p, pp, type))
+      return false;
+   return parse_value_with_type(f, pp, type, value);
+}
+
 /* ---- load / store / gep --------------------------------------------------------------------------------- *
  *
  * Every space is a byte address, so a load is always "read N bytes at this address". The intrinsic differs by
@@ -2557,13 +2677,15 @@ air_try_fold_const_global_load(air_fn *f, const air_type *t, air_val ptr, nir_de
 static bool
 emit_load(air_fn *f, const air_type *t, air_val ptr, unsigned align, nir_def **out)
 {
+   if (!t)
+      return fail(f->p, "load requires a type");
    align = air_align_pow2(align);
    unsigned comps = ty_comps(t);
    unsigned bits = ty_bits(t);
    /* An aggregate is addressable storage in this front end, never a NIR value; letting one reach
     * nir_load_global/scratch would hand ACO a zero-width load. This guard matters most for inlined helpers
     * whose aggregate parameter is dereferenced: fail closed, never crash. */
-   if (t->kind == TY_STRUCT || (!t || (t->kind != TY_PTR && bits == 0)))
+   if (ty_is_aggregate(t) || (t->kind != TY_PTR && bits == 0))
       return fail(f->p, "a load of an aggregate value is not supported");
    bool folded = false;
    if (!air_try_fold_const_global_load(f, t, ptr, out, &folded))
@@ -2572,42 +2694,30 @@ emit_load(air_fn *f, const air_type *t, air_val ptr, unsigned align, nir_def **o
       return true;
    /* A 1-bit memory load is not a valid NIR memory access width: ac_nir_lower_mem_access_bit_sizes computes
     * bit_size / 8 == 0 and traps. Fail closed on any unfolded i1 load (a function-constant i1 load folded above
-    * never reaches here). */
+    * never reaches here). Classify this before the address-shape check below so an i1 load stays an
+    * unsupported-feature refusal even when its symbolic module-scope global carries a 32-bit placeholder offset. */
    if (bits == 1)
       return unsupported(f->p, "a 1-bit load from memory is not supported (fail closed)");
+   if (!ptr.is_ptr || ptr.as > 3 || ptr.v->num_components != 1 ||
+       ptr.v->bit_size != ((ptr.as == 1 || ptr.as == 2) ? 64 : 32))
+      return fail(f->p, "load requires an address with valid address space and width");
    if (t->kind == TY_PTR) {
       /* Loading a pointer value from memory (`load ptr addrspace(1), ptr %p`): the pointer is modelled as the
        * address-width integer of its address space (64-bit for addrspace 1/2, 32-bit for 0/3), and the loaded
        * SSA keeps pointer-ness through bind_ssa's type below. */
       bits = (t->as == 0 || t->as == 3) ? 32 : 64;
       comps = 1;
-      if (ptr.is_ptr && ptr.as != 0 && ptr.as != 3) {
-         *out = nir_load_global(&f->b, comps, bits, ptr.v, .align_mul = align);
-         return true;
-      }
-      if (ptr.is_ptr && ptr.as == 3) {
-         *out = nir_load_shared(&f->b, comps, bits, ptr.v, .align_mul = align, .base = 0);
-         return true;
-      }
-      if (ptr.is_ptr && ptr.as == 0) {
-         *out = nir_load_scratch(&f->b, comps, bits, ptr.v, .align_mul = align);
-         return true;
-      }
-      return fail(f->p, "load from address space %u is not supported", ptr.as);
    }
-   if (ptr.is_ptr && ptr.as != 0 && ptr.as != 3) {
+   if (ptr.as == 1 || ptr.as == 2) {
       *out = nir_load_global(&f->b, comps, bits, ptr.v, .align_mul = align);
       return true;
    }
-   if (ptr.is_ptr && ptr.as == 3) {
+   if (ptr.as == 3) {
       *out = nir_load_shared(&f->b, comps, bits, ptr.v, .align_mul = align, .base = 0);
       return true;
    }
-   if (ptr.is_ptr && ptr.as == 0) {
-      *out = nir_load_scratch(&f->b, comps, bits, ptr.v, .align_mul = align);
-      return true;
-   }
-   return fail(f->p, "load from address space %u is not supported", ptr.as);
+   *out = nir_load_scratch(&f->b, comps, bits, ptr.v, .align_mul = align);
+   return true;
 }
 
 static bool emit_store(air_fn *f, air_val val, air_val ptr, unsigned align);
@@ -3011,6 +3121,13 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *src_t, const a
    /* A float-to-float cast to the width the value already has is an identity (unless converting between half and
     * bfloat). BF16 conversions go through f32 via exact bit shift / RTE rounding. */
    if (strcmp(op, "fptrunc") == 0 || strcmp(op, "fpext") == 0) {
+      /* A wide vector (>4 lanes) is a scratch blob whose NIR value is a 32-bit byte offset, not lane data.
+       * Treating it as the destination type would be an identity on the offset and silently lose the
+       * conversion, so refuse wide half vector loads/conversions here; air.convert lowers them explicitly. */
+      if (ty_is_aggregate(src_t) || ty_is_aggregate(dst_t))
+         return unsupported(f->p,
+                            "wide half vector loads and conversions through %s are not supported; use air.convert",
+                            op);
       if (src_bf && dst_bf) {
          *out = src.v;
       } else if (src_bf) {
@@ -3074,23 +3191,37 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *src_t, const a
        * spill it into a scratch blob so later extractelement/shufflevector sees a 32-bit scratch offset rather than
        * a raw vector def (which would assert in nir_builder with mismatched bit sizes). Conversely, bitcasting a
        * wide-vector scratch blob back to a <=4-lane NIR value loads it out of scratch. */
-      if (src.is_ptr && dst_t->kind == TY_VEC && !ty_is_aggregate(dst_t) && src.as == 0 &&
-          src_t && ty_is_aggregate(src_t) && src_t->kind == TY_VEC) {
+      if (src_t->kind == TY_PTR || dst_t->kind == TY_PTR) {
+         if (src_t->kind != TY_PTR || dst_t->kind != TY_PTR || !src.is_ptr ||
+             src_t->as != dst_t->as || (src_t->as && src_t->as != src.as))
+            return fail(f->p, "bitcast requires pointers in the same address space");
+         *out = src.v;
+         return true;
+      }
+      if (!ty_is_numeric(src_t) || !ty_is_numeric(dst_t))
+         return fail(f->p, "bitcast requires numeric scalar or vector types, or two pointers");
+      unsigned src_total = ty_bits(src_t) * ty_comps(src_t);
+      unsigned dst_total = ty_bits(dst_t) * ty_comps(dst_t);
+      if (src_total != dst_total)
+         return fail(f->p, "bitcast changes the total width (%u -> %u); that is not a bitcast",
+                     src_total, dst_total);
+      if (ty_is_aggregate(src_t)) {
+         if (!src.is_ptr || src.as != 0 || ty_bits(src_t) < 8 || db < 8)
+            return fail(f->p, "bitcast requires a byte-addressable vector blob");
+         if (ty_is_aggregate(dst_t)) {
+            *out = src.v;
+            return true;
+         }
          unsigned size, align, dsize, dalign;
          ty_size_align(src_t, &size, &align);
          ty_size_align(dst_t, &dsize, &dalign);
-         if (size != dsize)
-            return fail(f->p, "bitcast changes the total width (%u -> %u); that is not a bitcast",
-                        size * 8u, dsize * 8u);
-         return emit_load(f, dst_t, src, dalign ? dalign : 4, out);
+         return emit_load(f, dst_t, src, MIN2(align, dalign), out);
       }
-      if (!src.is_ptr && ty_is_aggregate(dst_t) && dst_t->kind == TY_VEC && !dst_t->is_array && dst_t->elem) {
-         unsigned dsize, dalign;
-         ty_size_align(dst_t, &dsize, &dalign);
-         unsigned src_total = src.v->bit_size * src.v->num_components;
-         if (dsize == 0 || src_total != dsize * 8u)
-            return fail(f->p, "bitcast changes the total width (%u -> %u); that is not a bitcast",
-                        src_total, dsize * 8u);
+      if (src.is_ptr || sb != ty_bits(src_t) || src.v->num_components != ty_comps(src_t))
+         return fail(f->p, "bitcast source does not match its declared numeric shape");
+      if (ty_is_aggregate(dst_t)) {
+         if (sb < 8 || db < 8)
+            return fail(f->p, "bitcast requires byte-addressable components for a wide vector");
          unsigned off = agg_alloc_blob(f, dst_t, false);
          air_val dp = {.is_ptr = true, .as = 0, .v = nir_imm_int(&f->b, (int)off)};
          unsigned sa = src.v->bit_size / 8u;
@@ -3099,15 +3230,8 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *src_t, const a
          *out = dp.v;
          return true;
       }
-      if (src.is_ptr || dst_t->kind == TY_PTR || dst_t->kind == TY_STRUCT)
-         return (*out = src.v, true);
       unsigned want_c = ty_comps(dst_t);
       unsigned want_b = db;
-      unsigned src_total = src.v->bit_size * src.v->num_components;
-      unsigned dst_total = want_b * want_c;
-      if (want_b == 0 || src_total != dst_total)
-         return fail(f->p, "bitcast changes the total width (%u -> %u); that is not a bitcast",
-                     src_total, dst_total);
       if (src.v->bit_size == want_b && src.v->num_components == want_c)
          return (*out = src.v, true);
       /* A vector/component reinterpretation such as `bitcast <2 x float> to <4 x half>`: the bit pattern is
@@ -3115,10 +3239,8 @@ emit_cast(air_fn *f, const char *op, air_val src, const air_type *src_t, const a
        * shape is wrong -- a later extractelement then indexes a 2-lane value with a 4-lane lane number and
        * builds invalid NIR -- so the bits are reinterpreted with Mesa's own nir_bitcast_vector() (unpack/pack
        * ops that nir_lower_pack and ACO both handle). */
-      if (want_b != 8 && want_b != 16 && want_b != 32 && want_b != 64)
-         return fail(f->p, "bitcast to a %u-bit component is not supported", want_b);
-      if (want_c > NIR_MAX_VEC_COMPONENTS)
-         return fail(f->p, "bitcast to a %u-component vector is wider than NIR supports", want_c);
+      if (sb < 8 || want_b < 8)
+         return fail(f->p, "bitcast requires byte-addressable components to change shape");
       *out = nir_bitcast_vector(&f->b, src.v, want_b);
       return true;
    }
@@ -6892,8 +7014,15 @@ emit_load_instr(air_fn *f, const char **pp, const char *dst_name, const air_type
       if (!ok)
          return false;
    }
-   if (!ptr.is_ptr)
-      return fail(f->p, "load source is not a pointer");
+   /* The declared pointer address space must agree with the pointer value's own space. Two exceptions are
+    * legitimate spellings the frontend already normalises: a constant global materialised into scratch
+    * storage (as 0, carrying sym) referenced through its declared addrspace(1)/(2) type, and a buffer
+    * argument whose LLVM parameter type says addrspace(1) while its AIR metadata binds it as addrspace(2)
+    * (or vice versa) -- both 1 and 2 are 64-bit buffer device addresses lowered by the same global path. */
+   if (!ptr.is_ptr ||
+       (pt.as && pt.as != ptr.as && !(ptr.as == 0 && ptr.sym) &&
+        !((pt.as == 1 || pt.as == 2) && (ptr.as == 1 || ptr.as == 2))))
+      return fail(f->p, "load source does not match its declared pointer address space");
 
    unsigned align = 0;
    skip_ws(pp);
@@ -7843,28 +7972,12 @@ starts_with_phi(const char *s)
 static bool
 parse_phi_srcs(air_parser *p, const char *pp, air_phi_rec *rec)
 {
-   /* Skip `phi` and the operand type that follows it (`phi i32 [..]`, `phi ptr [..]`). */
-   while (*pp && isspace((unsigned char)*pp))
-      pp++;
-   if (strncmp(pp, "phi", 3) == 0)
-      pp += 3;
-   skip_fast_math(&pp);
-   if (*pp && *pp != '[') {
-      air_type skip_t;
-      const char *save = pp;
-      if (parse_type(p, &pp, &skip_t)) {
-         while (*pp && isspace((unsigned char)*pp))
-            pp++;
-      } else {
-         pp = save;
-         p->failed = false;
-      }
-   }
    rec->n = 0;
    for (;;) {
-      skip_ws(&pp);
+      if (rec->n >= AIR_PHI_MAX_SOURCES)
+         return fail(p, "a phi with more than %d sources is not supported", AIR_PHI_MAX_SOURCES);
       if (!accept(&pp, "["))
-         break;
+         return fail(p, "expected '[' opening a phi source");
       skip_ws(&pp);
       const char *start = pp;
       int depth = 0;
@@ -7878,6 +7991,8 @@ parse_phi_srcs(air_parser *p, const char *pp, air_phi_rec *rec)
          pp++;
       }
       size_t n = (size_t)(pp - start);
+      while (n && isspace((unsigned char)start[n - 1]))
+         n--;
       if (n == 0 || n >= sizeof rec->srcs[0])
          return fail(p, "a phi source is empty or too long");
       memcpy(rec->srcs[rec->n], start, n);
@@ -7886,6 +8001,8 @@ parse_phi_srcs(air_parser *p, const char *pp, air_phi_rec *rec)
          return fail(p, "expected ',' between a phi value and its predecessor");
       char pred[AIR_LABEL_MAX];
       read_name(&pp, pred, sizeof pred);
+      if (pred[0] != '%' || !pred[1])
+         return fail(p, "a phi predecessor must name a block");
       snprintf(rec->preds[rec->n], sizeof rec->preds[0], "%s", pred);
       rec->n++;
       if (!accept(&pp, "]"))
@@ -7893,12 +8010,11 @@ parse_phi_srcs(air_parser *p, const char *pp, air_phi_rec *rec)
       skip_ws(&pp);
       if (!accept(&pp, ","))
          break;
-      if (rec->n >= AIR_PHI_MAX_SOURCES)
-         return fail(p, "a phi with more than %d sources is not supported", AIR_PHI_MAX_SOURCES);
+      skip_ws(&pp);
+      if (*pp == '!') /* trailing LLVM instruction metadata */
+         return true;
    }
-   if (rec->n == 0)
-      return fail(p, "a phi with no sources");
-   return true;
+   return *pp == 0 || fail(p, "unexpected text after a phi source");
 }
 
 /* The label line's text, or false when the line is not a label. */
@@ -8494,14 +8610,8 @@ emit_graphics_return_outputs(air_fn *f, const char **pp)
    if (!parse_type(f->p, pp, &ret_t))
       return false;
    air_val rv;
-   {
-      const air_type *saved = f->hint;
-      f->hint = &ret_t;
-      bool ok = parse_value(f, pp, &rv);
-      f->hint = saved;
-      if (!ok)
-         return false;
-   }
+   if (!parse_value_with_type(f, pp, &ret_t, &rv))
+      return false;
    if (ret_t.kind == TY_STRUCT) {
       if (!rv.is_ptr || rv.as != 0)
          return fail(f->p, "graphics struct return value is not a scratch aggregate blob");
@@ -8518,7 +8628,7 @@ emit_graphics_return_outputs(air_fn *f, const char **pp)
          air_val fp = {.is_ptr = true, .as = 0,
                        .v = nir_iadd(&f->b, rv.v, nir_imm_int(&f->b, (int)off))};
          nir_def *fv = NULL;
-         if (!emit_load(f, ft, fp, fa ? fa : 4, &fv))
+         if (!emit_load(f, ft, fp, agg_field_align(&ret_t, off, fa), &fv))
             return false;
          if (!emit_graphics_output_store(f, &f->sh->out_meta[i], fv))
             return false;
@@ -8535,7 +8645,41 @@ emit_graphics_return_outputs(air_fn *f, const char **pp)
    return unsupported(f->p, "graphics return value does not match declared metadata outputs");
 }
 
-/* `br label %x`, `br i1 %c, label %t, label %f`, `ret void`, `ret <ty> <val>`, `unreachable`. */
+/* Give each generated predecessor the identity of its original LLVM block for phi resolution. */
+static nir_block *
+new_branch_block(air_fn *f, nir_block *origin)
+{
+   if (!f->branch_origins)
+      f->branch_origins = _mesa_hash_table_create(f->sh->nir, _mesa_hash_pointer, _mesa_key_pointer_equal);
+   if (!f->branch_origins) {
+      fail(f->p, "out of memory recording branch origins");
+      return NULL;
+   }
+   nir_function_impl *impl = f->b.impl;
+   nir_block *block = nir_block_create(impl);
+   block->cf_node.parent = &impl->cf_node;
+   exec_list_push_tail(&impl->body, &block->cf_node.node);
+   if (!_mesa_hash_table_insert(f->branch_origins, block, origin)) {
+      fail(f->p, "out of memory recording a branch origin");
+      return NULL;
+   }
+   return block;
+}
+
+static nir_block *
+split_branch_edge(air_fn *f, nir_block *origin, nir_block *target)
+{
+   nir_block *edge = new_branch_block(f, origin);
+   if (!edge)
+      return NULL;
+   nir_jump_instr *jump = nir_jump_instr_create(f->sh->nir, nir_jump_goto);
+   jump->target = target;
+   f->b.cursor = nir_after_block_before_jump(edge);
+   nir_builder_instr_insert(&f->b, &jump->instr);
+   return edge;
+}
+
+/* Emit one LLVM terminator and its CFG edges. */
 static bool
 emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block)
 {
@@ -8581,20 +8725,19 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
        *   t1:       goto_if (x == 1) -> b, else -> t2
        *   t2:       goto default
        *
-       * The extra blocks are unconditional gotos and compares, so nir_lower_goto_ifs() folds them like any other
-       * unstructured CFG and no phi changes shape: a case target's predecessor list is unchanged, because the
-       * chain's edges are into the case blocks from the same switch block's chain that LLVM's own switch had.
+       * The synthetic compare blocks inherit the switch block's LLVM identity so a phi in any destination
+       * can resolve the original incoming edge after the chain changes its NIR predecessor.
        *
        * The chain is built in text order, so the first case listed is tested first. LLVM does not define an order
        * (the values are a set), and the result is identical whichever order they are tested in because the values
        * are distinct -- which the parser enforces, since a duplicate would make the chain's second test dead.
        */
       air_type sel_t;
-      if (!parse_type(f->p, &pp, &sel_t))
-         return false;
       air_val sel;
-      if (!parse_value(f, &pp, &sel))
+      if (!parse_typed_value(f, &pp, &sel_t, &sel))
          return false;
+      if (sel_t.kind != TY_INT || sel.is_ptr || sel.v->num_components != 1)
+         return fail(f->p, "switch selector must be a scalar integer");
       if (!accept(&pp, ","))
          return fail(f->p, "expected ',' after the switch's selector");
       if (!accept(&pp, "label"))
@@ -8620,14 +8763,13 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
             return fail(f->p, "a switch with more than %u cases is not supported",
                         (unsigned)(sizeof cases / sizeof cases[0]));
          /* `i32 0, label %a`; the case's own type is the selector's, so it is parsed and checked, not trusted. */
-         air_type ct;
-         if (!parse_type(f->p, &pp, &ct))
-            return false;
          air_val cv;
-         if (!parse_value(f, &pp, &cv))
+         air_type ct;
+         if (!parse_typed_value(f, &pp, &ct, &cv))
             return false;
-         if (!nir_src_is_const(nir_src_for_ssa(cv.v)))
-            return fail(f->p, "a switch case value must be a constant");
+         if (ct.kind != TY_INT || ct.bits != sel_t.bits || cv.is_ptr || cv.v->num_components != 1 ||
+             cv.v->bit_size != ct.bits || !nir_src_is_const(nir_src_for_ssa(cv.v)))
+            return fail(f->p, "switch case must be a constant scalar integer of the selector's type");
          if (!accept(&pp, ","))
             return fail(f->p, "expected ',' between a switch case value and its target");
          if (!accept(&pp, "label"))
@@ -8637,7 +8779,12 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
          nir_block *cb = label_block(f, cname);
          if (!cb)
             return fail(f->p, "switch case target '%s' is not a block in this function", cname);
-         cases[ncases].v = (long long)nir_src_as_uint(nir_src_for_ssa(cv.v));
+         long long value = (long long)nir_src_as_uint(nir_src_for_ssa(cv.v));
+         for (unsigned i = 0; i < ncases; i++) {
+            if (cases[i].v == value)
+               return fail(f->p, "duplicate switch case value");
+         }
+         cases[ncases].v = value;
          cases[ncases].b = cb;
          ncases++;
       }
@@ -8662,12 +8809,16 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
       /* Each test after the first lives in its own block, appended to the body so nir_sort_unstructured_blocks()
        * orders them with everything else. The blocks are created before any instruction is emitted into them, so
        * a target that is one of the function's own blocks keeps its identity. */
-      nir_function_impl *impl = f->b.impl;
       nir_block *test_block[256];
       for (unsigned i = 1; i < ncases; i++) {
-         test_block[i] = nir_block_create(impl);
-         test_block[i]->cf_node.parent = &impl->cf_node;
-         exec_list_push_tail(&impl->body, &test_block[i]->cf_node.node);
+         test_block[i] = new_branch_block(f, nb);
+         if (!test_block[i])
+            return false;
+      }
+      if (cases[ncases - 1].b == db) {
+         db = split_branch_edge(f, nb, db);
+         if (!db)
+            return false;
       }
 
       for (unsigned i = 0; i < ncases; i++) {
@@ -8738,6 +8889,11 @@ emit_terminator(air_fn *f, const char *line, nir_block *nb, nir_block *end_block
    nir_block *fb = label_block(f, fname);
    if (!tb || !fb)
       return fail(f->p, "branch to unknown block '%s'", tb ? fname : tname);
+   if (tb == fb) {
+      fb = split_branch_edge(f, nb, fb);
+      if (!fb)
+         return false;
+   }
 
    f->b.cursor = nir_after_block_before_jump(nb);
    nir_def *cond_b1 = cond.v;
@@ -8793,10 +8949,34 @@ resolve_phis(air_fn *f)
 {
    for (unsigned i = 0; i < f->num_phis; i++) {
       air_phi_rec *rec = &f->phis[i];
+      if (nir_block_num_preds(rec->phi_home) != rec->n)
+         return fail(f->p, "phi has %u sources for %zu incoming CFG edges",
+                     rec->n, nir_block_num_preds(rec->phi_home));
+      nir_block *edges[AIR_PHI_MAX_SOURCES];
+      nir_block *origins[AIR_PHI_MAX_SOURCES];
+      const char *sources[AIR_PHI_MAX_SOURCES] = {0};
+      unsigned n = 0;
+      nir_foreach_pred(edge, rec->phi_home) {
+         struct hash_entry *e = f->branch_origins ? _mesa_hash_table_search(f->branch_origins, edge) : NULL;
+         edges[n] = edge;
+         origins[n++] = e ? e->data : edge;
+      }
       for (unsigned s = 0; s < rec->n; s++) {
          nir_block *pred = label_block(f, rec->preds[s]);
          if (!pred)
             return fail(f->p, "a phi names unknown predecessor '%s'", rec->preds[s]);
+         unsigned edge = n;
+         for (unsigned k = 0; k < n; k++) {
+            if (origins[k] != pred)
+               continue;
+            if (sources[k] && strcmp(sources[k], rec->srcs[s]) != 0)
+               return fail(f->p, "phi has different values for edges from '%s'", rec->preds[s]);
+            if (!sources[k] && edge == n)
+               edge = k;
+         }
+         if (edge == n)
+            return fail(f->p, "phi names an extra predecessor '%s'", rec->preds[s]);
+         sources[edge] = rec->srcs[s];
          /* A constant source was materialised in its predecessor while that block's terminator was emitted
           * (pass 3), so nothing is emitted here. */
          nir_def *v = rec->const_src[s];
@@ -8813,27 +8993,9 @@ resolve_phis(air_fn *f)
                         v->num_components, v->bit_size, rec->phi->def.num_components,
                         rec->phi->def.bit_size);
          }
-         /* (source de-duplication follows) */
-         /* A phi must name each predecessor exactly once. If the CFG gave the join block one pred twice (a
-          * diamond whose arms both fall into it) the duplicate would be a duplicate source and NIR rejects it. */
-         bool dup = false;
-         for (unsigned k = 0; k < s; k++) {
-            if (strcmp(rec->preds[k], rec->preds[s]) == 0) {
-               dup = true;
-               break;
-            }
-         }
-         if (dup)
-            continue;
-         {
-            unsigned ns = 0;
-            nir_foreach_phi_src(sx, rec->phi) { (void)sx; ns++; }
-         }
-         nir_phi_instr_add_src(rec->phi, pred, v);
+         nir_phi_instr_add_src(rec->phi, edges[edge], v);
       }
       /* The phi is complete; insert it now so nir_instr_insert() sees every source and builds the use lists. */
-      if (!rec->phi_home)
-         return fail(f->p, "internal: a phi lost its block");
       f->b.cursor = nir_before_block_after_phis(rec->phi_home);
       nir_builder_instr_insert(&f->b, &rec->phi->instr);
       /* The value was bound to &phi->def before insertion; that pointer is stable. */
@@ -8911,21 +9073,20 @@ emit_insertvalue_instr(air_fn *f, const char **pp, const char *dst_name)
       return fail(f->p, "insertvalue result type is not an aggregate");
    skip_ws(pp);
    air_val agg;
-   {
-      const air_type *saved = f->hint;
-      f->hint = &res_t;
-      bool ok = parse_value(f, pp, &agg);
-      f->hint = saved;
-      if (!ok)
-         return false;
-   }
+   if (!parse_value_with_type(f, pp, &res_t, &agg))
+      return false;
    if (!agg.is_ptr || agg.as != 0)
       return fail(f->p, "insertvalue aggregate operand is not a blob");
    if (!accept(pp, ","))
       return fail(f->p, "expected ',' after the aggregate in an insertvalue");
    air_val ins;
-   if (!parse_value(f, pp, &ins))
+   air_type inserted_t;
+   if (res_t.is_packed) {
+      if (!parse_typed_value(f, pp, &inserted_t, &ins))
+         return false;
+   } else if (!parse_value(f, pp, &ins)) {
       return false;
+   }
    unsigned idx[8], nidx = 0;
    if (!parse_agg_indices(f, pp, idx, &nidx))
       return false;
@@ -8937,6 +9098,10 @@ emit_insertvalue_instr(air_fn *f, const char **pp, const char *dst_name)
       return false;
    if (ty_is_aggregate(&leaf))
       return fail(f->p, "insertvalue of a nested aggregate value is not supported");
+   if (res_t.is_packed && (nidx != 1 || !ty_same_numeric(&leaf, &inserted_t) ||
+                          ins.is_ptr || ins.v->bit_size != ty_bits(&leaf) ||
+                          ins.v->num_components != ty_comps(&leaf)))
+      return fail(f->p, "insertvalue operand does not match the packed field shape");
    unsigned size, align;
    ty_size_align(&res_t, &size, &align);
    unsigned new_off = agg_alloc_blob(f, &res_t, false);
@@ -8947,7 +9112,7 @@ emit_insertvalue_instr(air_fn *f, const char **pp, const char *dst_name)
                         .v = nir_iadd(&f->b, new_blob.v, nir_imm_int(&f->b, (int)off))};
    unsigned ls, la;
    ty_size_align(&leaf, &ls, &la);
-   if (!emit_store(f, ins, field_ptr, la ? la : 4))
+   if (!emit_store(f, ins, field_ptr, agg_field_align(&res_t, off, la)))
       return false;
    bind_ssa(f, dst_name, &res_t, new_blob.v);
    return true;
@@ -8965,14 +9130,8 @@ emit_extractvalue_instr(air_fn *f, const char **pp, const char *dst_name)
       return fail(f->p, "extractvalue operand type is not an aggregate");
    skip_ws(pp);
    air_val agg;
-   {
-      const air_type *saved = f->hint;
-      f->hint = &agg_t;
-      bool ok = parse_value(f, pp, &agg);
-      f->hint = saved;
-      if (!ok)
-         return false;
-   }
+   if (!parse_value_with_type(f, pp, &agg_t, &agg))
+      return false;
    if (!agg.is_ptr || agg.as != 0)
       return fail(f->p, "extractvalue aggregate operand is not a blob");
    unsigned idx[8], nidx = 0;
@@ -8994,7 +9153,7 @@ emit_extractvalue_instr(air_fn *f, const char **pp, const char *dst_name)
    unsigned ls, la;
    ty_size_align(&leaf, &ls, &la);
    nir_def *v = NULL;
-   if (!emit_load(f, &leaf, p, la ? la : 4, &v))
+   if (!emit_load(f, &leaf, p, agg_field_align(&agg_t, off, la), &v))
       return false;
    bind_ssa(f, dst_name, &leaf, v);
    return true;
@@ -9048,48 +9207,41 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
    }
    if (op[0] == 's' && strcmp(op, "select") == 0) {
       skip_fast_math(&pp);
+      air_type ct, at, bt;
       air_val c, a, b;
-      if (!parse_value(f, &pp, &c))
+      if (!parse_typed_value(f, &pp, &ct, &c))
          return false;
+      if (c.is_ptr || c.v->bit_size != 1 || ty_bits(&ct) != 1 || c.v->num_components != ty_comps(&ct))
+         return fail(f->p, "select condition must be an i1 or vector of i1");
       if (!accept(&pp, ","))
          return fail(f->p, "expected ',' after the condition of a select");
-      if (!parse_value(f, &pp, &a))
+      if (!parse_typed_value(f, &pp, &at, &a))
          return false;
       if (!accept(&pp, ","))
          return fail(f->p, "expected ',' between the arms of a select");
-      if (!parse_value(f, &pp, &b))
+      if (!parse_typed_value(f, &pp, &bt, &b))
          return false;
       /* A select whose arms are pointers selects between two addresses, so the result is a pointer in the same
        * space. Real AIR merges a buffer address chosen by a branch this way (`select i1 %c, ptr addrspace(1) %a,
        * ptr addrspace(1) %b`), and losing the pointer-ness makes every getelementptr through the result fail with
        * "base is not a pointer". */
-      if (a.is_ptr && b.is_ptr) {
-         air_type pt;
-         memset(&pt, 0, sizeof pt);
-         pt.kind = TY_PTR;
-         /* Both arms are pointers, but the front end can model one LLVM pointer type with different
-          * machine widths: a module-scope global in addrspace 1/2 carries a 32-bit placeholder offset while
-          * a buffer/parameter pointer is a 64-bit BDA, and a constant global materialised into private
-          * scratch is an addrspace-0 32-bit offset. Normalise both arms to the canonical width of the
-          * selected address space before nir_bcsel so a mixed-width pointer select cannot hit Mesa's
-          * debug-only src_bit_size == bit_size assert in nir_builder. Keep scratch storage in addrspace 0
-          * when an internal materialised table is mixed with a global pointer, so its small offset is
-          * never reinterpreted as a 64-bit global address. */
-         unsigned sel_as = a.as;
-         if (a.as != b.as && (a.as == 0 || b.as == 0))
-            sel_as = 0;
-         unsigned ptr_bits = (sel_as == 0 || sel_as == 3) ? 32u : 64u;
-         nir_def *av = a.v;
-         nir_def *bv = b.v;
-         if (av->bit_size != ptr_bits)
-            av = nir_u2uN(&f->b, av, ptr_bits);
-         if (bv->bit_size != ptr_bits)
-            bv = nir_u2uN(&f->b, bv, ptr_bits);
-         pt.as = sel_as;
-         bind_ssa(f, dst_name, &pt, nir_bcsel(&f->b, c.v, av, bv));
+      if (at.kind == TY_PTR || bt.kind == TY_PTR) {
+         if (at.kind != TY_PTR || bt.kind != TY_PTR || at.as != bt.as ||
+             !(a.is_ptr && b.is_ptr) || a.as != b.as || (at.as && at.as != a.as) ||
+             c.v->num_components != 1 || a.v->num_components != 1 || b.v->num_components != 1)
+            return fail(f->p, "pointer select requires two pointers in the same address space and an i1 condition");
+         unsigned ptr_bits = (a.as == 0 || a.as == 3) ? 32u : 64u;
+         if (a.v->bit_size != ptr_bits || b.v->bit_size != ptr_bits)
+            return fail(f->p, "pointer select requires materialized addresses of the same width");
+         at.as = a.as;
+         bind_ssa(f, dst_name, &at, nir_bcsel(&f->b, c.v, a.v, b.v));
          return true;
       }
-      bind_ssa(f, dst_name, dst_t, nir_bcsel(&f->b, c.v, a.v, b.v));
+      if (!ty_same_numeric(&at, &bt) || a.is_ptr || b.is_ptr || a.v->bit_size != b.v->bit_size ||
+          a.v->num_components != b.v->num_components ||
+          (c.v->num_components != 1 && c.v->num_components != a.v->num_components))
+         return fail(f->p, "select has incompatible operand shapes");
+      bind_ssa(f, dst_name, &at, nir_bcsel(&f->b, c.v, a.v, b.v));
       return true;
    }
    if ((op[0] == 't' && strcmp(op, "trunc") == 0) || (op[0] == 'z' && strcmp(op, "zext") == 0) ||
@@ -9114,6 +9266,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
             type_start++;
          const char *tp = pp;
          if (!parse_type(f->p, &tp, &src_t)) {
+            if (strcmp(op, "bitcast") == 0)
+               return false;
             f->p->failed = false;
             f->p->err[0] = 0;
             src_t = TY_VOID_V;
@@ -9134,7 +9288,7 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          if (!ok)
             return false;
       }
-      if (!ty_is_aggregate(&src_t) &&
+      if (strcmp(op, "bitcast") != 0 && !ty_is_aggregate(&src_t) &&
           (src_t.kind == TY_INT || src_t.kind == TY_FLOAT ||
            (src_t.kind == TY_VEC && src_t.elem && (src_t.elem->kind == TY_INT || src_t.elem->kind == TY_FLOAT)))) {
          unsigned sb = ty_bits(&src_t);
@@ -9158,6 +9312,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       if (to_t.kind == TY_PTR && src.is_ptr && strcmp(op, "addrspacecast") != 0)
          bind_t.as = src.as;
       bind_ssa(f, dst_name, &bind_t, r);
+      if (bind_t.kind == TY_PTR && strcmp(op, "bitcast") == 0)
+         bind_ssa_sym(f, dst_name, src.sym, src.sym_off);
       return true;
    }
    if (op[0] == 'e' && strcmp(op, "extractelement") == 0) {
@@ -9268,6 +9424,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       air_type src0_t, src1_t, mask_t;
       if (!parse_type(f->p, &pp, &src0_t))
          return false;
+      if (src0_t.kind != TY_VEC || src0_t.is_array || src0_t.count > AIR_WIDE_VEC_MAX)
+         return fail(f->p, "shufflevector requires a supported vector source");
       air_val src0;
       {
          const air_type *saved = f->hint;
@@ -9281,6 +9439,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return fail(f->p, "expected ',' between the two vectors of a shufflevector");
       if (!parse_type(f->p, &pp, &src1_t))
          return false;
+      if (!ty_same_numeric(&src0_t, &src1_t))
+         return fail(f->p, "shufflevector source types must match");
       air_val src1;
       /* `poison` and `undef` as the second source are the spelling every real widening uses, and they carry no
        * value at all: no lane from the second source is ever selected in that shape. They are materialised as an
@@ -9307,8 +9467,14 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          return fail(f->p, "expected ',' before the mask of a shufflevector");
       if (!parse_type(f->p, &pp, &mask_t))
          return false;
-      if (mask_t.kind != TY_VEC || !mask_t.elem || mask_t.elem->kind != TY_INT)
-         return fail(f->p, "the mask of a shufflevector must be a constant integer vector");
+      if (!ty_is_aggregate(&src0_t) &&
+          (src0.is_ptr || src1.is_ptr || src0.v->bit_size != src1.v->bit_size ||
+           src0.v->num_components > src0_t.count || src1.v->num_components > src1_t.count))
+         return fail(f->p, "shufflevector operands do not match their declared vector shapes");
+      if (mask_t.kind != TY_VEC || mask_t.is_array || mask_t.elem->kind != TY_INT ||
+          mask_t.elem->bits != 32 || mask_t.count > AIR_WIDE_VEC_MAX)
+         return fail(f->p, "the mask of a shufflevector must be a constant vector of up to %u i32 elements",
+                     AIR_WIDE_VEC_MAX);
       /* Wide-vector shufflevector (e.g. `shufflevector <1 x float> %v, <1 x float> poison, <64 x i32> zeroinitializer`,
        * or extracting/suffling from a `<64 x T>` scratch blob): handle splat/zeroinitializer and constant masks up to 64. */
       if (mask_t.count > 4 && mask_t.count <= AIR_WIDE_VEC_MAX && src0_t.kind == TY_VEC && src0_t.elem) {
@@ -9323,6 +9489,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
             air_type et;
             if (!parse_type(f->p, &pp, &et))
                return false;
+            if (!ty_same_numeric(mask_t.elem, &et))
+               return fail(f->p, "wide shufflevector mask element must be i32");
             nir_def *sv = parse_literal(f, &pp, &et);
             if (!sv || !nir_src_is_const(nir_src_for_ssa(sv)))
                return fail(f->p, "splat mask in wide shufflevector must be constant");
@@ -9338,6 +9506,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
                air_type et;
                if (!parse_type(f->p, &pp, &et))
                   return false;
+               if (!ty_same_numeric(mask_t.elem, &et))
+                  return fail(f->p, "wide shufflevector mask element must be i32");
                skip_ws(&pp);
                if (accept_word(&pp, "undef") || accept_word(&pp, "poison")) {
                   lane_idx[i] = 0;
@@ -9364,6 +9534,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          unsigned n0 = src0_t.count;
          for (unsigned i = 0; i < mask_t.count; i++) {
             unsigned li = lane_idx[i];
+            if (li >= 2 * n0)
+               return fail(f->p, "a shufflevector mask index (%u) is outside the two %u-lane sources", li, n0);
             nir_def *val = NULL;
             if (li < n0) {
                if (ty_is_aggregate(&src0_t)) {
@@ -9413,6 +9585,8 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
          nir_def *lanes[4];
          for (unsigned i = 0; i < nmask; i++) {
             unsigned idx = mask_cv[i].u32;
+            if (idx >= 2 * n0)
+               return fail(f->p, "a shufflevector mask index (%u) is outside the two %u-lane sources", idx, n0);
             air_val sp;
             if (idx < n0) {
                sp = (air_val){.is_ptr = true, .as = 0, .v = nir_iadd_imm(&f->b, src0.v, (int)(idx * es))};
@@ -9443,7 +9617,7 @@ emit_instr(air_fn *f, const char *line, const char *dst_name, const air_type *ds
       unsigned lane[4];
       for (unsigned i = 0; i < nmask; i++) {
          unsigned idx = mask_cv[i].u32;
-         if (idx >= 2 * n0)
+         if (idx >= 2 * n0 || (idx >= n0 && idx - n0 >= src1.v->num_components))
             return fail(f->p, "a shufflevector mask index (%u) is outside the two %u-lane sources", idx, n0);
          lane[i] = idx;
       }
@@ -12897,6 +13071,10 @@ build_function(air_fn *f)
             comps = 1;
             bits = 32;
          }
+         if (bits == 0) {
+            fail(p, "invalid phi result type");
+            goto fail_out;
+         }
          /* The phi instruction is created and bound here, but not inserted: pass 4 adds its sources and then
           * inserts it, because nir_instr_insert() builds the use lists from the sources present at insertion
           * time. Inserting first and populating later leaves those lists stale. */
@@ -13036,6 +13214,11 @@ build_function(air_fn *f)
          }
          if (!cv)
             goto fail_out;
+         skip_ws(&sp);
+         if (*sp && !ty_is_aggregate(&t)) {
+            fail(p, "unexpected text after a phi constant");
+            goto fail_out;
+         }
          rec->const_src[ps] = cv;
       }
    }
@@ -13057,6 +13240,17 @@ build_function(air_fn *f)
       goto fail_out;
 
    nir_sort_unstructured_blocks(impl);
+   if (f->num_phis) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+      for (unsigned i = 0; i < f->num_phis; i++) {
+         nir_foreach_phi_src(src, f->phis[i].phi) {
+            if (!nir_block_dominates(nir_def_block(src->src.ssa), src->pred)) {
+               fail(p, "phi incoming value does not dominate its predecessor");
+               goto fail_out;
+            }
+         }
+      }
+   }
    result = true;
    goto cleanup;
 
