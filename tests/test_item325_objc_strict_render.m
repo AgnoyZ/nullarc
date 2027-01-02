@@ -473,7 +473,7 @@ int main(int argc, char **argv)
             d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
             NSError *e5 = nil;
             CHECK([dev newRenderPipelineStateWithDescriptor:d error:&e5] == nil);
-            CHECK(e5 != nil && [e5.localizedDescription containsString:@"single color attachment"]);
+            CHECK(e5 != nil && [e5.localizedDescription containsString:@"differs from shader mask"]);
             d = make_pipe_desc(vfn, pfn);
             d.rasterSampleCount = 2;
             NSError *e6 = nil;
@@ -771,7 +771,7 @@ int main(int argc, char **argv)
         /* ---- 7. invalid pass combinations / bindings / bounds / order ---- */
         {
             pass_neg(dev, qObj, 0, "nil descriptor", "nil render pass commit");
-            pass_neg(dev, qObj, 1, "only one color attachment", "multi-attachment render pass commit");
+            pass_neg(dev, qObj, 1, "color attachments 0 and 1 overlap", "aliased render attachments");
             pass_neg(dev, qObj, 2, "depth/stencil attachments", "depth render pass commit");
             pass_neg(dev, qObj, 3, "resolve textures", "resolve render pass commit");
             pass_neg(dev, qObj, 4, "array render targets", "array render pass commit");

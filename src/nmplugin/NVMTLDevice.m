@@ -3444,45 +3444,49 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - depth/stencil attachments are not supported");
     if (d.alphaToCoverageEnabled || d.alphaToOneEnabled || !d.rasterizationEnabled)
         return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - alpha-to-coverage/alpha-to-one/disabled rasterization are not supported");
-    MTLRenderPipelineColorAttachmentDescriptor *ca0 = d.colorAttachments[0];
-    uint32_t nvalid = 0u;
-    for (uint32_t i = 0u; i < NVMTL_NCOL; i++) {
+    uint32_t targetMask = 0u;
+    uint32_t formats[NVMTL_AIR_RENDER_MAX_TARGETS] = {0};
+    nvmtl_air_render_color_state_t colors[NVMTL_AIR_RENDER_MAX_TARGETS] = {0};
+    for (uint32_t i = 0u; i < NVMTL_AIR_RENDER_MAX_TARGETS; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
-        if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
-        nvalid++;
-        if (i != 0u)
-            return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - only a single color attachment at index 0 is supported");
+        if (ca.pixelFormat == MTLPixelFormatInvalid) continue;
+        if (!nvmtl_air_render_target_bpp(ca.pixelFormat))
+            return nvmtl_fail(err, [NSString stringWithFormat:
+                @"strict AIR mode: render pipeline refused - unsupported color attachment pixelFormat=%lu at index %u",
+                (unsigned long)ca.pixelFormat, i]);
+        if (ca.writeMask > MTLColorWriteMaskAll ||
+            nvmtl_g1_runtime_mtl_write_mask_to_cb_target_mask((uint32_t)ca.writeMask, &colors[i].target_mask) != 0)
+            return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - invalid color write mask");
+        const nvmtl_g2_blend_state_t blend = {
+            .enabled = ca.blendingEnabled ? 1 : 0,
+            .src_rgb = (uint32_t)ca.sourceRGBBlendFactor, .dst_rgb = (uint32_t)ca.destinationRGBBlendFactor,
+            .rgb_op = (uint32_t)ca.rgbBlendOperation,
+            .src_alpha = (uint32_t)ca.sourceAlphaBlendFactor, .dst_alpha = (uint32_t)ca.destinationAlphaBlendFactor,
+            .alpha_op = (uint32_t)ca.alphaBlendOperation,
+        };
+        if (ca.rgbBlendOperation > MTLBlendOperationMax || ca.alphaBlendOperation > MTLBlendOperationMax ||
+            ca.sourceRGBBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+            ca.destinationRGBBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+            ca.sourceAlphaBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+            ca.destinationAlphaBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
+            nvmtl_g2_encode_blend_state(&blend, &colors[i].blend_control, &colors[i].blend_opt) != NVMTL_G2_OK)
+            return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - invalid or unsupported blend operation or factor");
+        formats[i] = (uint32_t)ca.pixelFormat;
+        targetMask |= 1u << i;
     }
-    if (!nvmtl_air_render_target_bpp(ca0.pixelFormat))
-        return nvmtl_fail(err, [NSString stringWithFormat:
-            @"strict AIR mode: render pipeline refused - unsupported color attachment pixelFormat=%lu at index 0",
-            (unsigned long)ca0.pixelFormat]);
-    if (nvalid != 1u)
-        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - exactly one valid color attachment at index 0 is required");
-    nvmtl_air_render_color_state_t color;
-    if (ca0.writeMask > MTLColorWriteMaskAll ||
-        nvmtl_g1_runtime_mtl_write_mask_to_cb_target_mask((uint32_t)ca0.writeMask, &color.target_mask) != 0)
-        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - invalid color write mask");
-    const nvmtl_g2_blend_state_t blend = {
-        .enabled = ca0.blendingEnabled ? 1 : 0,
-        .src_rgb = (uint32_t)ca0.sourceRGBBlendFactor, .dst_rgb = (uint32_t)ca0.destinationRGBBlendFactor,
-        .rgb_op = (uint32_t)ca0.rgbBlendOperation,
-        .src_alpha = (uint32_t)ca0.sourceAlphaBlendFactor, .dst_alpha = (uint32_t)ca0.destinationAlphaBlendFactor,
-        .alpha_op = (uint32_t)ca0.alphaBlendOperation,
-    };
-    if (ca0.rgbBlendOperation > MTLBlendOperationMax || ca0.alphaBlendOperation > MTLBlendOperationMax ||
-        ca0.sourceRGBBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
-        ca0.destinationRGBBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
-        ca0.sourceAlphaBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
-        ca0.destinationAlphaBlendFactor > MTLBlendFactorOneMinusBlendAlpha ||
-        nvmtl_g2_encode_blend_state(&blend, &color.blend_control, &color.blend_opt) != NVMTL_G2_OK)
-        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - invalid or unsupported blend operation or factor");
+    if (!targetMask)
+        return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - unsupported color attachment pixelFormat=0");
     nvmtl_air_render_pipeline_t *sp = NULL;
-    char perr[256];
-    perr[0] = 0;
-    const int prc = nvmtl_air_render_pipeline_create_with_color(
-        (const uint8_t *)vf->_spirv.bytes, vf->_spirv.length,
-        (const uint8_t *)ff->_spirv.bytes, ff->_spirv.length, &color, &sp, perr, sizeof perr);
+    char perr[256] = {0};
+    const uint8_t *fragment = ff->_spirv.bytes;
+    const size_t fragmentLength = ff->_spirv.length;
+    const BOOL legacyColor = targetMask == 1u && fragmentLength >= NVMTL_AIR_NVSC_OFF_VERSION + 4u &&
+        nvmtl_air_nvsc_le32(fragment + NVMTL_AIR_NVSC_OFF_VERSION) == NVMTL_AIR_NVSC_VERSION;
+    const int prc = legacyColor
+        ? nvmtl_air_render_pipeline_create_with_color(vf->_spirv.bytes, vf->_spirv.length,
+            fragment, fragmentLength, colors, &sp, perr, sizeof perr)
+        : nvmtl_air_render_pipeline_create_with_targets(vf->_spirv.bytes, vf->_spirv.length,
+            fragment, fragmentLength, targetMask, formats, colors, &sp, perr, sizeof perr);
     if (prc != NVMTL_AIR_RENDER_OK)
         return nvmtl_fail(err, [NSString stringWithFormat:
             @"strict AIR render pipeline refused: %s (no legacy SPIR-V/translator fallback)",
@@ -3497,7 +3501,7 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
             return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex input attributes are not supported by the guarded vertex-buffer/constant VS subset");
         return nvmtl_fail(err, @"strict AIR render pipeline refused: unsupported or missing vertex descriptor layout");
     }
-    ps->_strictUsesCapturedDraw = info.vs.num_inputs != 0u || info.ps.is_compositor ||
+    ps->_strictUsesCapturedDraw = info.vs.scalable_vs || info.vs.num_inputs != 0u || info.ps.is_compositor ||
         (info.vs.n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS &&
          (info.has_fragment_buffer || info.ps.sample_mode));
     ps->_strictSubmitPipeline = NULL;
@@ -3511,7 +3515,7 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
         if (nvmtl_submit_queue_create(nativeDevice->_strictNativeCtx, &cfg, &submitQueue) == (nvmtl_native_status)0) {
             nvmtl_submit_render_pipeline_desc rd = {
                 .vertex_air_ir = vf->_air.UTF8String, .fragment_air_ir = ff->_air.UTF8String,
-                .color_format = (uint32_t)ca0.pixelFormat, .depth_format = 0u, .descriptor_supported = 1u
+                .color_format = formats[0], .depth_format = 0u, .descriptor_supported = 1u
             };
             char se[256]; se[0] = 0;
             (void)nvmtl_submit_render_pipeline_compile(submitQueue, &rd, &ps->_strictSubmitPipeline, se, sizeof se);
@@ -3523,8 +3527,7 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
     ps->_descriptor = [d copy];
     ps->_vname = vf->_fname;
     ps->_fname = ff->_fname;
-    ps->_blend = [NSString stringWithFormat:@"strict %@ color mask 0x%lx fmt %lu",
-                  blend.enabled ? @"blended" : @"opaque", (unsigned long)ca0.writeMask, (unsigned long)ca0.pixelFormat];
+    ps->_blend = [NSString stringWithFormat:@"strict color attachments 0x%x", targetMask];
     nvlog("newRenderPipelineStateWithDescriptor: %s / %s -> %p (strict native NVSC graphics pipeline)",
           vf->_fname.UTF8String, ff->_fname.UTF8String, (__bridge void *)ps);
     return ps;

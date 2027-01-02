@@ -445,22 +445,24 @@ static int bridge_vertex_range(nvmtl_native_device *device, uint64_t handle,
     return 1;
 }
 
-static nvmtl_native_status bridge_clear(nvmtl_native_device *device, const float color[4],
+static nvmtl_native_status bridge_clear(nvmtl_native_device *device, const nvmtl_air_render_draw_record_t *draw,
                                         nvmtl_air_render_placement_t *placement, uint64_t *handle)
 {
     /* Phase 9 clear shader ISA and its full-target NDC/UV uniforms. */
     enum { PS_OFFSET = 768u, VS_UBO_OFFSET = 1024u, PS_UBO_OFFSET = 1056u };
-    uint8_t data[PS_UBO_OFFSET + 16u] = {0};
+    uint8_t data[PS_UBO_OFFSET + 16u * NVMTL_AIR_RENDER_MAX_TARGETS] = {0};
     const float vs_uniforms[8] = {-1, -1, 1, 1, 0, 0, 1, 1};
     memcpy(data, k_g1_phase9_quad_vs_isa, sizeof k_g1_phase9_quad_vs_isa);
     memcpy(data + PS_OFFSET, k_g1_phase9_solid_ps_isa, sizeof k_g1_phase9_solid_ps_isa);
     memcpy(data + VS_UBO_OFFSET, vs_uniforms, sizeof vs_uniforms);
-    memcpy(data + PS_UBO_OFFSET, color, 4u * sizeof(float));
+    for (uint32_t i = 0u; i < NVMTL_AIR_RENDER_MAX_TARGETS; i++)
+        memcpy(data + PS_UBO_OFFSET + 16u * i, draw->targets[i].clear_color, 4u * sizeof(float));
     nvmtl_native_status status = bridge_upload(device, data, sizeof data, handle, &placement->clear_vs_isa_va);
     if (status) return status;
     placement->clear_ps_isa_va = placement->clear_vs_isa_va + PS_OFFSET;
     placement->clear_vs_ubo_va = placement->clear_vs_isa_va + VS_UBO_OFFSET;
-    placement->clear_ps_ubo_va = placement->clear_vs_isa_va + PS_UBO_OFFSET;
+    for (uint32_t i = 0u; i < NVMTL_AIR_RENDER_MAX_TARGETS; i++)
+        placement->clear_ps_ubo_vas[i] = placement->clear_vs_isa_va + PS_UBO_OFFSET + 16u * i;
     return 0;
 }
 
@@ -473,7 +475,23 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     const uint64_t attributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES],
     const void *index_snapshot, size_t index_bytes)
 {
-    if (!buffer || !buffer->recording || !pipeline || !draw || !vertices || !fragments || !sampled_textures || !attributes)
+    if (!draw || draw->target_mask != 1u || draw->vertex_buffer_count > NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS)
+        return NVMTL_NATIVE_ERR_INVALID;
+    const uint64_t targets[NVMTL_AIR_RENDER_MAX_TARGETS] = {target};
+    return nvmtl_submit_render_captured_draw_targets(buffer, pipeline, draw, targets, vertices, fragments,
+                                                    sampled_textures, attributes, index_snapshot, index_bytes);
+}
+
+nvmtl_native_status nvmtl_submit_render_captured_draw_targets(
+    nvmtl_submit_command_buffer *buffer, const nvmtl_air_render_pipeline_t *pipeline,
+    nvmtl_air_render_draw_record_t *draw, const uint64_t targets[NVMTL_AIR_RENDER_MAX_TARGETS],
+    const uint64_t vertices[NVMTL_AIR_RENDER_MAX_VS_BUFFERS],
+    const uint64_t fragments[NVMTL_AIR_NVSC_MAX_BUFFERS],
+    const uint64_t sampled_textures[NVMTL_AIR_RENDER_MAX_TEXTURES],
+    const uint64_t attributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES],
+    const void *index_snapshot, size_t index_bytes)
+{
+    if (!buffer || !buffer->recording || !pipeline || !draw || !targets || !vertices || !fragments || !sampled_textures || !attributes)
         return NVMTL_NATIVE_ERR_INVALID;
     nvmtl_air_render_pipeline_info_t info;
     if (nvmtl_air_render_pipeline_info(pipeline, &info) != NVMTL_AIR_RENDER_OK ||
@@ -483,30 +501,39 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
         index_bytes > NVMTL_AIR_RENDER_MAX_INDEX_BYTES)) return NVMTL_NATIVE_ERR_INVALID;
     const uint32_t texture_count = info.ps.n_textures;
     const uint32_t attribute_count = info.vs.num_inputs;
-    if ((attribute_count && attribute_count != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) ||
+    if (draw->target_mask != info.target_mask ||
         draw->vertex_buffer_count != info.vs.n_buffers ||
-        draw->vertex_buffer_count > NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS ||
+        draw->vertex_buffer_count > NVMTL_AIR_RENDER_MAX_VS_BUFFERS ||
         draw->fragment_buffer_count != info.ps.n_buffers || draw->fragment_buffer_count > NVMTL_AIR_NVSC_MAX_BUFFERS ||
         texture_count > NVMTL_AIR_RENDER_MAX_TEXTURES)
         return NVMTL_NATIVE_ERR_INVALID;
-    /* Each native operation is one draw. Only the first one consumes the
-     * pass load action; later draws preserve the accumulated color. */
-    if (draw->draw_in_pass) draw->load_action = NVMTL_AIR_RENDER_LOAD_LOAD;
     nvmtl_native_device *device = buffer->queue->device;
     nvmtl_native_bo_info bo;
-    if (nvmtl_native_device_bo_get(device, target, &bo) || draw->target_base < bo.gpu_va ||
-        draw->target_base - bo.gpu_va > bo.size ||
-        draw->target_length > bo.size - (draw->target_base - bo.gpu_va) ||
-        draw->target_required > draw->target_length)
-        return NVMTL_NATIVE_ERR_INVALID;
-    nvmtl_air_render_placement_t placement = { .target_va = draw->target_base };
-    uint64_t handles[NVMTL_NATIVE_SCHED_MAX_PINNED_BOS] = {target};
-    uint32_t count = 1u;
+    nvmtl_air_render_placement_t placement = {0};
+    uint64_t handles[NVMTL_NATIVE_SCHED_MAX_PINNED_BOS] = {0};
+    uint32_t count = 0u;
+    int clear = 0;
+    for (uint32_t i = 0u; i < NVMTL_AIR_RENDER_MAX_TARGETS; i++) {
+        if (!(draw->target_mask & (1u << i))) continue;
+        nvmtl_air_render_target_t *t = &draw->targets[i];
+        const uint64_t span = (uint64_t)t->pitch * draw->target_height;
+        if (nvmtl_native_device_bo_get(device, targets[i], &bo) || t->base < bo.gpu_va ||
+            t->base - bo.gpu_va > bo.size || t->length > bo.size - (t->base - bo.gpu_va) ||
+            span > t->length || (info.ps.nvsc_version == NVMTL_AIR_NVSC_VERSION_COMPOSITOR &&
+                info.target_formats[i] && t->format != info.target_formats[i]))
+            return NVMTL_NATIVE_ERR_INVALID;
+        placement.target_vas[i] = t->base;
+        if (!placement.target_va) placement.target_va = t->base;
+        handles[count++] = targets[i];
+        /* Later draws retain the color produced by earlier draws in the pass. */
+        if (draw->draw_in_pass) t->load_action = NVMTL_AIR_RENDER_LOAD_LOAD;
+        clear |= t->load_action == NVMTL_AIR_RENDER_LOAD_CLEAR;
+    }
     for (uint32_t i = 0; i < NVMTL_AIR_RENDER_MAX_TEXTURES; i++) {
         if (!(info.ps.texture_mask & (1u << i))) continue;
         const nvmtl_air_render_texture_t *tex = &draw->textures[i];
         const uint64_t handle = sampled_textures[i];
-        if (handle == target || nvmtl_native_device_bo_get(device, handle, &bo) ||
+        if (nvmtl_native_device_bo_get(device, handle, &bo) ||
             !tex->length || tex->base < bo.gpu_va || tex->base - bo.gpu_va > bo.size ||
             tex->length > bo.size - (tex->base - bo.gpu_va))
             return NVMTL_NATIVE_ERR_INVALID;
@@ -546,6 +573,8 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
         while (j < count && handles[j] != attributes[i]) j++;
         if (j == count) handles[count++] = attributes[i];
     }
+    /* ISA, index snapshot, vertex table, ring, clear data, scratch and Set-0. */
+    if (count > NVMTL_NATIVE_SCHED_MAX_PINNED_BOS - 8u) return NVMTL_NATIVE_ERR_INVALID;
     const uint32_t first_upload = count;
     size_t vs_bytes, ps_bytes;
     const uint8_t *vs = nvmtl_air_render_pipeline_isa(pipeline, NVMTL_AIR_RENDER_STAGE_VERTEX, &vs_bytes);
@@ -571,8 +600,8 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     if (status) goto done;
     uint32_t scratch = draw->pipeline.vs.scratch_bytes_per_wave;
     if (draw->pipeline.ps.scratch_bytes_per_wave > scratch) scratch = draw->pipeline.ps.scratch_bytes_per_wave;
-    if (draw->load_action == NVMTL_AIR_RENDER_LOAD_CLEAR) {
-        status = bridge_clear(device, draw->clear_color, &placement, &handles[count++]);
+    if (clear) {
+        status = bridge_clear(device, draw, &placement, &handles[count++]);
         if (status) goto done;
         if (scratch < 2304u) scratch = 2304u;
     }

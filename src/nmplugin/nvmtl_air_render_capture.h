@@ -46,6 +46,8 @@ extern "C" {
 #define NVMTL_AIR_RENDER_MAX_ENTRY       NVMTL_AIR_NVSC_MAX_ENTRY
 #define NVMTL_AIR_RENDER_MAX_TEXT_BYTES  131071u /* Track G20-D2: matches gateway max text */
 #define NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS 3u
+#define NVMTL_AIR_RENDER_MAX_TARGETS NVMTL_AIR_NVSC_MAX_COLOR_ATTACHMENTS
+#define NVMTL_AIR_RENDER_MAX_VS_BUFFERS NVMTL_AIR_NVSC_MAX_BUFFERS
 #define NVMTL_AIR_RENDER_DIRECT_VS_MAX_SCRATCH 4096u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_VS_MAX_SCRATCH 4096u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_COUNT 2u /* legacy shader ABI, also used by the compiler */
@@ -57,7 +59,7 @@ extern "C" {
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN 16u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MAX_STRIDE 2048u
 #define NVMTL_AIR_RENDER_MAX_RESOURCES (NVMTL_AIR_RENDER_MAX_PASSES * \
-    (1u + NVMTL_AIR_RENDER_MAX_DRAWS * (1u + NVMTL_AIR_RENDER_MAX_BINDINGS * 2u + \
+    (NVMTL_AIR_RENDER_MAX_TARGETS + NVMTL_AIR_RENDER_MAX_DRAWS * (1u + NVMTL_AIR_RENDER_MAX_BINDINGS * 2u + \
                                       NVMTL_AIR_RENDER_MAX_TEXTURES * 2u)))
 
 /* Raw Metal vertex formats and vertex step functions. */
@@ -224,6 +226,13 @@ typedef struct {
     uint32_t sample_mode;
     uint32_t is_gpupass;
     uint32_t is_compositor;
+    uint32_t nvsc_version;
+    uint32_t scalable_vs;
+    uint32_t color_attachment_count;
+    uint32_t color_attachment_formats;
+    uint32_t color_attachment_write_mask;
+    uint32_t compositor_blend_compat_flags;
+    uint32_t compositor_write_mask_compat_flags;
     uint32_t texture_mask, sampler_mask;
     uint8_t descriptor_index[NVMTL_AIR_RENDER_MAX_TEXTURES + NVMTL_AIR_RENDER_MAX_SAMPLERS];
     uint8_t descriptor_kind[NVMTL_AIR_RENDER_MAX_TEXTURES + NVMTL_AIR_RENDER_MAX_SAMPLERS];
@@ -259,6 +268,9 @@ typedef struct {
     uint32_t fragment_buffer_type_size;
     uint32_t fragment_buffer_type_align;
     uint32_t color_write_mask; /* GFX11 channel order */
+    uint32_t target_mask; /* Active Metal attachment indices */
+    uint32_t target_formats[NVMTL_AIR_RENDER_MAX_TARGETS];
+    nvmtl_air_render_color_state_t colors[NVMTL_AIR_RENDER_MAX_TARGETS];
     uint32_t blend_control;
     uint32_t blend_opt;
 } nvmtl_air_render_pipeline_info_t;
@@ -284,12 +296,20 @@ typedef struct {
 /* Stage buffer GPU addresses include the binding offset. Attribute buffers
  * are addressed through the separately uploaded vertex table. */
 typedef struct {
+    uint64_t resource_id, base, length;
+    uint32_t pitch, format, load_action, store_action;
+    float clear_color[4];
+} nvmtl_air_render_target_t;
+
+typedef struct {
     uint64_t target_va, vs_isa_va, ps_isa_va, index_va;
-    uint64_t vertex_va[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], fragment_va[NVMTL_AIR_NVSC_MAX_BUFFERS], table_va;
+    uint64_t vertex_va[NVMTL_AIR_RENDER_MAX_VS_BUFFERS], fragment_va[NVMTL_AIR_NVSC_MAX_BUFFERS], table_va;
     uint64_t sampled_texture_va[NVMTL_AIR_RENDER_MAX_TEXTURES], sample_table_va;
     uint64_t attr_ring_va, scratch_va;
     uint32_t attr_ring_bytes, scratch_bytes;
     uint64_t clear_vs_isa_va, clear_ps_isa_va, clear_vs_ubo_va, clear_ps_ubo_va;
+    uint64_t target_vas[NVMTL_AIR_RENDER_MAX_TARGETS];
+    uint64_t clear_ps_ubo_vas[NVMTL_AIR_RENDER_MAX_TARGETS];
 } nvmtl_air_render_placement_t;
 
 typedef struct {
@@ -315,6 +335,8 @@ typedef struct {
     uint64_t target_base;
     uint64_t target_length;
     uint64_t target_required;
+    uint32_t target_mask;
+    nvmtl_air_render_target_t targets[NVMTL_AIR_RENDER_MAX_TARGETS];
     uint32_t has_viewport;
     float    viewport[6];
     uint32_t has_scissor;
@@ -327,7 +349,7 @@ typedef struct {
     uint64_t vertex_offset;
     uint64_t vertex_length;
     uint64_t vertex_required;
-    nvmtl_air_render_vertex_buffer_t vertex_buffers[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS];
+    nvmtl_air_render_vertex_buffer_t vertex_buffers[NVMTL_AIR_RENDER_MAX_VS_BUFFERS];
     uint32_t vertex_attribute_mask;
     nvmtl_air_render_attribute_layout_t vertex_layouts[NVMTL_AIR_RENDER_MAX_ATTRIBUTES];
     nvmtl_air_render_vertex_buffer_t vertex_attributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES];
@@ -369,6 +391,11 @@ int nvmtl_air_render_pipeline_create_with_color(const uint8_t *vs_nvsc, size_t v
                                                 const nvmtl_air_render_color_state_t *color,
                                                 nvmtl_air_render_pipeline_t **out,
                                                 char *err, size_t err_len);
+int nvmtl_air_render_pipeline_create_with_targets(const uint8_t *vs_nvsc, size_t vs_nvsc_len,
+    const uint8_t *ps_nvsc, size_t ps_nvsc_len, uint32_t mask,
+    const uint32_t formats[NVMTL_AIR_RENDER_MAX_TARGETS],
+    const nvmtl_air_render_color_state_t colors[NVMTL_AIR_RENDER_MAX_TARGETS],
+    nvmtl_air_render_pipeline_t **out, char *err, size_t err_len);
 void nvmtl_air_render_pipeline_destroy(nvmtl_air_render_pipeline_t *p);
 int nvmtl_air_render_pipeline_info(const nvmtl_air_render_pipeline_t *p,
                                    nvmtl_air_render_pipeline_info_t *out);
@@ -398,6 +425,9 @@ int nvmtl_air_render_capture_begin_pass(nvmtl_air_render_capture_t *c,
                                         uint32_t format, uint32_t load_action,
                                         uint32_t store_action, const float clear_color[4],
                                         char *err, size_t err_len);
+int nvmtl_air_render_capture_begin_pass_targets(nvmtl_air_render_capture_t *c,
+    uint32_t mask, const nvmtl_air_render_target_t targets[NVMTL_AIR_RENDER_MAX_TARGETS],
+    uint32_t width, uint32_t height, char *err, size_t err_len);
 int nvmtl_air_render_capture_set_pipeline(nvmtl_air_render_capture_t *c,
                                           nvmtl_air_render_pipeline_t *p,
                                           char *err, size_t err_len);
