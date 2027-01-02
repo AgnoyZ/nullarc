@@ -14,6 +14,7 @@
 #define GW_SEM_FLAG_CMP_SELECT_GEP_PHI (1u << 8)
 #define GW_SEM_FLAG_TEX_CALL (1u << 9)
 #define GW_SEM_FLAG_SCALABLE_CFG (1u << 12)
+#define GW_SEM_FLAG_LOCAL_CONST_GEP (1u << 13)
 
 #include "nvmtl_air_decode.h"
 #include "nvmtl_cache_rec.h"
@@ -3158,9 +3159,13 @@ static int gw_decode_static_init(const uint8_t *air, size_t air_size,
                                  nvmtl_air_decode_error_t *err)
 {
     const int rc = nvmtl_air_fragment_static_init_decode(air, air_size, info, mod, err);
-    if (err->block_id == 12u && (rc == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT ||
-                                (rc == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC && err->record_code == 12u)))
-        return nvmtl_air_fragment_static_init_decode_ex(air, air_size, GW_SEM_FLAG_SCALABLE_CFG,
+    if ((err->block_id == 12u && (rc == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT ||
+                                  (rc == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC && err->record_code == 12u))) ||
+        (err->block_id == 11u && rc == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC &&
+         err->record_code == 20u))
+        return nvmtl_air_fragment_static_init_decode_ex(air, air_size,
+                                                        GW_SEM_FLAG_SCALABLE_CFG |
+                                                        GW_SEM_FLAG_LOCAL_CONST_GEP,
                                                         info, mod, err);
     return rc;
 }
@@ -4031,12 +4036,13 @@ static int gw_decode_fragment_sample(const uint8_t *air, size_t air_size,
                                      uint32_t options, int status, uint32_t block, uint32_t record,
                                      nvmtl_air_sem_module_t *mod, nvmtl_air_gateway_diag_t *d)
 {
-    if (options != 0u || block != 12u) return 0;
-    const int static_init = (record == 44u &&
+    if (options != 0u || (block != 12u && !(block == 11u && record == 20u))) return 0;
+    const int static_init = ((record == 44u && block == 12u) &&
         (status == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC ||
          status == NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE)) ||
-        (record == 12u && status == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC) ||
-        (record == 1u && status == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT);
+        (record == 12u && block == 12u && status == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC) ||
+        (record == 1u && block == 12u && status == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT) ||
+        (record == 20u && block == 11u && status == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC);
     if (!static_init && (record != 34u || status != NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC))
         return 0;
     nvmtl_air_decode_info_t info = {0};

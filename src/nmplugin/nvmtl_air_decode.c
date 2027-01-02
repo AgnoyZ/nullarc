@@ -770,31 +770,31 @@ static int nv_gep_struct_field(const nvmtl_air_sem_type_t *types,
     return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
 }
 
-static int nv_gep_resolve_index(const nv_dconst_t *state,
-                                uint32_t idx_tid, uint64_t raw_vid,
-                                int64_t *value_out)
+static int nv_gep_resolve_index(const nv_dconst_view_t *view,
+                               const nv_dconst_value_t *values, uint32_t count,
+                               uint32_t idx_tid, uint64_t raw_vid,
+                               int64_t *value_out)
 {
     if (raw_vid > (uint64_t)UINT32_MAX)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     const uint32_t idx_vid = (uint32_t)raw_vid;
-    const uint32_t type_count = state->view.type_count;
     uint32_t tid = NV_DCONST_NO_INDEX;
     uint32_t kind = NV_DCONST_KIND_NONE;
     uint64_t bits = 0u;
     int64_t sval = 0;
-    if (idx_vid < state->view.value_base) {
-        if (!state->view.resolve_prior_value)
+    if (idx_vid < view->value_base) {
+        if (!view->resolve_prior_value)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-        if (state->view.resolve_prior_value(state->view.resolve_ctx, idx_vid,
-                                            &tid, &kind, &bits, &sval) != 0)
+        if (view->resolve_prior_value(view->resolve_ctx, idx_vid,
+                                     &tid, &kind, &bits, &sval) != 0)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
-        if (tid >= type_count || tid != idx_tid)
+        if (tid != idx_tid)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     } else {
-        const uint32_t idx = idx_vid - state->view.value_base;
-        if (idx >= state->const_count)
+        const uint32_t idx = idx_vid - view->value_base;
+        if (idx >= count)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE; /* self/forward */
-        const nv_dconst_value_t *iv = &state->values[idx];
+        const nv_dconst_value_t *iv = &values[idx];
         if (iv->type_id != idx_tid)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         kind = iv->kind;
@@ -809,7 +809,7 @@ static int nv_gep_resolve_index(const nv_dconst_t *state,
     }
     if (kind != NV_DCONST_KIND_INTEGER)
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
-    const nvmtl_air_sem_type_t *it = &state->view.types[idx_tid];
+    const nvmtl_air_sem_type_t *it = &view->types[idx_tid];
     const uint32_t width = it->int_bits;
     if (width == 0u || width > 64u)
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
@@ -825,12 +825,13 @@ static int nv_gep_resolve_index(const nv_dconst_t *state,
     return NVMTL_AIR_DECODE_OK;
 }
 
-static int nv_gep_decode_record(nv_dconst_t *state,
-                                const nv_dconst_record_t *record,
-                                nv_dconst_value_t *v)
+static int nv_gep_decode_record(const nv_dconst_view_t *view,
+                               const nv_dconst_value_t *values, uint32_t count,
+                               const nv_dconst_record_t *record,
+                               nv_dconst_value_t *v)
 {
-    const nvmtl_air_sem_type_t *types = state->view.types;
-    const uint32_t type_count = state->view.type_count;
+    const nvmtl_air_sem_type_t *types = view->types;
+    const uint32_t type_count = view->type_count;
     const uint64_t *ops = record->operands;
     const uint32_t nops = record->operand_count;
     if (record->payload_kind != NV_DCONST_PAYLOAD_NONE)
@@ -849,7 +850,9 @@ static int nv_gep_decode_record(nv_dconst_t *state,
     rc = nv_type_validate(types, type_count, base_tid);
     if (rc != NVMTL_AIR_DECODE_OK) return rc;
     const nvmtl_air_sem_type_t *bt = &types[base_tid];
-    const nvmtl_air_sem_type_t *ct = &types[state->current_type_id];
+    if (v->type_id >= type_count)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const nvmtl_air_sem_type_t *ct = &types[v->type_id];
     if (bt->kind != NVMTL_AIR_SEM_TYPE_POINTER ||
         ct->kind != NVMTL_AIR_SEM_TYPE_POINTER)
         return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
@@ -869,14 +872,14 @@ static int nv_gep_decode_record(nv_dconst_t *state,
     if (ops[2] > (uint64_t)UINT32_MAX)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     const uint32_t base_vid = (uint32_t)ops[2];
-    if (base_vid >= state->view.value_base)
+    if (base_vid >= view->value_base)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE; /* in-block/self/forward */
-    if (!state->view.resolve_prior)
+    if (!view->resolve_prior)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     uint32_t resolved_tid = NV_DCONST_NO_INDEX;
     uint32_t is_constant = 0u;
-    if (state->view.resolve_prior(state->view.resolve_ctx, base_vid,
-                                  &resolved_tid, &is_constant) != 0)
+    if (view->resolve_prior(view->resolve_ctx, base_vid,
+                           &resolved_tid, &is_constant) != 0)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if (resolved_tid >= type_count || resolved_tid != base_tid)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
@@ -896,7 +899,7 @@ static int nv_gep_decode_record(nv_dconst_t *state,
             (it->int_bits != 32u && it->int_bits != 64u))
             return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
         int64_t ival = 0;
-        rc = nv_gep_resolve_index(state, idx_tid, ops[4u + 2u * i], &ival);
+        rc = nv_gep_resolve_index(view, values, count, idx_tid, ops[4u + 2u * i], &ival);
         if (rc != NVMTL_AIR_DECODE_OK) return rc;
         if (ival < 0)
             return NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC;
@@ -1092,7 +1095,8 @@ static int nv_const_record_impl(nv_dconst_t *state,
     }
     case 12u:   /* CE_GEP */
     case 20u: { /* CE_INBOUNDS_GEP: restricted bounded GEP subset */
-        const int grc = nv_gep_decode_record(state, record, &v);
+        const int grc = nv_gep_decode_record(&state->view, state->values,
+                                            state->const_count, record, &v);
         if (grc != NVMTL_AIR_DECODE_OK)
             return nv_const_fail(err, grc, code, bit_off);
         break;
@@ -1706,6 +1710,8 @@ static int nv_dconst_finalize(nv_dconst_t *state,
 #define NV_CST_CODE_FLOAT            6u
 #define NV_CST_CODE_AGGREGATE        7u
 #define NV_CST_CODE_CE_CAST          11u
+#define NV_CST_CODE_CE_GEP           12u
+#define NV_CST_CODE_CE_INBOUNDS_GEP  20u
 #define NV_CAST_WIRE_BITCAST         11u
 #define NV_CST_CODE_DATA             22u
 #define NV_CST_CODE_POISON           26u
@@ -4955,9 +4961,8 @@ static int nv_sem_const_resolve_prior(void *ctx, uint32_t value_id,
     return 0;
 }
 
-/* Item 362/364: read-only concrete prior constant resolver for restricted GEP
- * index values below view.value_base. Only a decoded ZERO/INTEGER module
- * constant is concrete; anything else fails closed. */
+/* Resolve a decoded ZERO/INTEGER constant for a restricted GEP index
+ * below view.value_base. */
 static int nv_sem_const_resolve_prior_value(void *ctx, uint32_t value_id,
                                             uint32_t *type_id_out,
                                             uint32_t *kind_out,
@@ -6574,6 +6579,51 @@ static int nv_sem_module_const_record(nv_state_t *s, const nv_record_t *rec,
     return NVMTL_AIR_DECODE_OK;
 }
 
+static int nv_sem_local_const_gep(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
+{
+    nv_sem_state_t *sem = s->sem;
+    if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_LOCAL_CONST_GEP))
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+
+    /* Earlier constants, including local indices, are already in the
+     * semantic value table. Only a module global may be the GEP base. */
+    const nv_dconst_view_t view = {
+        .types = sem->mod.types,
+        .type_count = sem->mod.type_count,
+        .value_base = sem->mod.value_count,
+        .resolve_prior = nv_sem_const_resolve_prior,
+        .resolve_ctx = sem,
+        .resolve_prior_value = nv_sem_const_resolve_prior_value,
+    };
+    const nv_dconst_record_t record = {
+        .operands = rec->ops,
+        .operand_count = rec->count,
+        .payload_kind = rec->payload_kind,
+    };
+    nv_dconst_value_t gep = {.type_id = sem->current_const_type};
+    int rc = nv_gep_decode_record(&view, NULL, 0u, &record, &gep);
+    if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    const nvmtl_air_sem_value_t *base = nv_sem_value(sem, gep.gep_base_value_id);
+    if (base->kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR || base->index >= sem->mod.global_count ||
+        sem->mod.globals[base->index].addrspace != NV_SEM_GLOBAL_MEM_ADDRSPACE)
+        return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE,
+                           NV_BLOCK_CONSTANTS, rec->code, bit_off);
+
+    rc = nv_sem_add_const_full(s, NVMTL_AIR_SEM_CONST_GEP, gep.type_id,
+                               0u, 0u, 0, gep.executable, rec->code);
+    if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
+    nvmtl_air_sem_const_t *out = &sem->mod.constants[sem->mod.const_count - 1u];
+    out->gep_source_type_id = gep.gep_source_type_id;
+    out->gep_base_type_id = gep.gep_base_type_id;
+    out->gep_base_value_id = gep.gep_base_value_id;
+    out->gep_pointee_type_id = gep.gep_pointee_type_id;
+    out->gep_offset_align = gep.gep_offset_align;
+    out->gep_index_count = gep.gep_index_count;
+    out->gep_offset = gep.gep_offset;
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit_off)
 {
     nv_sem_state_t *sem = s->sem;
@@ -6667,6 +6717,9 @@ static int nv_sem_const_record(nv_state_t *s, const nv_record_t *rec, size_t bit
         if (rc) return nv_sem_fail(s, rc, NV_BLOCK_CONSTANTS, rec->code, bit_off);
         return NVMTL_AIR_DECODE_OK;
     }
+    case NV_CST_CODE_CE_GEP:
+    case NV_CST_CODE_CE_INBOUNDS_GEP:
+        return nv_sem_local_const_gep(s, rec, bit_off);
     case NV_CST_CODE_CE_CAST: {
         if (!(sem->flags & NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR))
             return nv_sem_fail(s, NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC,

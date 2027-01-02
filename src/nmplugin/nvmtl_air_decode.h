@@ -1185,6 +1185,8 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
 /* Validate registered function-constant initializers for fragments. */
 #define NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT 2048u
 #define NVMTL_AIR_SEMANTIC_FLAG_SCALABLE_CFG 4096u
+/* Validate function-local constant GEPs rooted in constant-address globals. */
+#define NVMTL_AIR_SEMANTIC_FLAG_LOCAL_CONST_GEP 8192u
 #define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | \
                                               NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS | \
                                               NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | \
@@ -1192,7 +1194,8 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
                                               NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL | \
                                               NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE | \
                                               NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT | \
-                                              NVMTL_AIR_SEMANTIC_FLAG_SCALABLE_CFG)
+                                              NVMTL_AIR_SEMANTIC_FLAG_SCALABLE_CFG | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_LOCAL_CONST_GEP)
 
 /* Release heap storage from a successful SCALABLE_CFG decode before freeing or
  * reusing the module. Other decoder modes do not allocate retained storage. */
