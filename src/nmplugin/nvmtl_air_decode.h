@@ -651,7 +651,7 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_SECTION_NAME    32u  /* bytes, excluding NUL */
 #define NVMTL_AIR_SEM_MAX_SECTION_BYTES   128u /* cumulative per module */
 #define NVMTL_AIR_SEM_MAX_SOURCE_FILENAME 64u  /* bytes, excluding NUL */
-#define NVMTL_AIR_SEM_MAX_TEXT           32768u
+#define NVMTL_AIR_SEM_MAX_TEXT           131072u /* Track G20-D2: see NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES */
 #define NVMTL_AIR_SEM_MAX_SCALABLE_TEXT  (256u * 1024u)
 #define NVMTL_AIR_SEM_MAX_INSTRS         16u
 #define NVMTL_AIR_SEM_MAX_EXT_INSTRS     128u
