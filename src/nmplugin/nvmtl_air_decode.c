@@ -12888,7 +12888,8 @@ static int nv_tb_type(nv_text_t *tb, const nvmtl_air_sem_module_t *mod, uint32_t
             t->elem_type >= mod->type_count)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         const nvmtl_air_sem_type_t *et = &mod->types[t->elem_type];
-        if (et->kind != NVMTL_AIR_SEM_TYPE_INTEGER || et->int_bits != 32u)
+        if (!(et->kind == NVMTL_AIR_SEM_TYPE_INTEGER && et->int_bits == 32u) &&
+            et->kind != NVMTL_AIR_SEM_TYPE_VECTOR)
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         nv_tb_printf(tb, "[%llu x ", (unsigned long long)t->array_len);
         int rc = nv_tb_type(tb, mod, t->elem_type);
@@ -13111,6 +13112,29 @@ static int nv_tb_const(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
         nv_tb_putc(tb, ']');
         return NVMTL_AIR_DECODE_OK;
     }
+    if (c->kind == NVMTL_AIR_SEM_CONST_AGGREGATE) {
+        /* Track G20-D1: constant-matrix globals are [N x <4 x float>] arrays
+         * initialized with vector constants. */
+        if (t->kind != NVMTL_AIR_SEM_TYPE_ARRAY || c->elem_count != t->array_len ||
+            c->elem_count == 0u || c->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES)
+            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        for (uint32_t i = 0u; i < c->elem_count; i++) {
+            const nvmtl_air_sem_const_t *ec = nv_sem_const_from_value(mod, c->elem_bits[i]);
+            if (!ec || ec->type_id != t->elem_type)
+                return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+        }
+        int rc = nv_tb_type(tb, mod, c->type_id);
+        if (rc) return rc;
+        nv_tb_puts(tb, " [");
+        for (uint32_t i = 0u; i < c->elem_count; i++) {
+            if (i) nv_tb_puts(tb, ", ");
+            const nvmtl_air_sem_const_t *ec = nv_sem_const_from_value(mod, c->elem_bits[i]);
+            rc = nv_tb_const(tb, mod, ec);
+            if (rc) return rc;
+        }
+        nv_tb_putc(tb, ']');
+        return NVMTL_AIR_DECODE_OK;
+    }
     if (c->kind != NVMTL_AIR_SEM_CONST_INTEGER || t->kind != NVMTL_AIR_SEM_TYPE_INTEGER)
         return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     return nv_tb_int_scalar(tb, mod, c->type_id, c->bits);
@@ -13182,6 +13206,87 @@ static const nvmtl_air_sem_value_t *nv_tb_static_global_bitcast(
     return nv_sem_mod_value(mod, c->source_value_id);
 }
 
+/* Track G20-D1: emit a decoded constant GEP expression. Only the byte offset
+ * and final pointee type are stored by the constants decoder; the index path
+ * is reconstructed from the source type layout so the text front end computes
+ * the same constant-global address. */
+static int nv_tb_gep_index_path(const nvmtl_air_sem_module_t *mod, uint32_t tid,
+                                uint64_t off, uint32_t want_tid,
+                                uint64_t *indices, uint32_t *count, uint32_t max)
+{
+    if (tid >= mod->type_count) return 0;
+    const nvmtl_air_sem_type_t *t = &mod->types[tid];
+    if (off == 0u && tid == want_tid) return 1;
+    if (t->kind == NVMTL_AIR_SEM_TYPE_STRUCT) {
+        uint64_t cur = 0u;
+        for (uint32_t i = 0u; i < t->field_count && i < NVMTL_AIR_SEM_MAX_STRUCT_MEMBERS; i++) {
+            const uint32_t ftid = t->field_types[i];
+            uint32_t anc[NV_DCONST_MAX_GEP_DEPTH];
+            nv_gep_layout_t fl;
+            if (nv_gep_layout_rec(mod->types, mod->type_count, ftid, 0u, anc, &fl) !=
+                    NVMTL_AIR_DECODE_OK ||
+                (!t->is_packed && nv_gep_align_up(cur, fl.align, &cur) != NVMTL_AIR_DECODE_OK))
+                return 0;
+            if (cur <= off && off - cur < fl.size) {
+                if (*count >= max) return 0;
+                indices[(*count)++] = i;
+                return nv_tb_gep_index_path(mod, ftid, off - cur, want_tid, indices, count, max);
+            }
+            if (nv_gep_checked_add(cur, fl.size, &cur) != NVMTL_AIR_DECODE_OK) return 0;
+        }
+        return 0;
+    }
+    if (t->kind == NVMTL_AIR_SEM_TYPE_ARRAY || t->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
+        const uint32_t etid = t->elem_type;
+        uint32_t anc[NV_DCONST_MAX_GEP_DEPTH];
+        nv_gep_layout_t el;
+        if (nv_gep_layout_rec(mod->types, mod->type_count, etid, 0u, anc, &el) !=
+                NVMTL_AIR_DECODE_OK || el.size == 0u || off % el.size != 0u)
+            return 0;
+        const uint64_t idx = off / el.size;
+        const uint64_t len = t->kind == NVMTL_AIR_SEM_TYPE_ARRAY ? t->array_len
+                                                                : (uint64_t)t->elem_count;
+        if (idx >= len || *count >= max) return 0;
+        indices[(*count)++] = idx;
+        return nv_tb_gep_index_path(mod, etid, 0u, want_tid, indices, count, max);
+    }
+    return 0;
+}
+
+static int nv_tb_const_gep(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
+                           const nvmtl_air_sem_const_t *c)
+{
+    if (c->gep_source_type_id >= mod->type_count ||
+        c->gep_pointee_type_id >= mod->type_count ||
+        c->gep_base_value_id >= mod->value_count ||
+        c->type_id >= mod->type_count ||
+        mod->types[c->type_id].kind != NVMTL_AIR_SEM_TYPE_POINTER)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    const nvmtl_air_sem_value_t *base = nv_sem_mod_value(mod, c->gep_base_value_id);
+    if (!base || base->kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR ||
+        base->index >= mod->global_count ||
+        mod->globals[base->index].addrspace != 2u)
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    uint64_t indices[NV_DCONST_MAX_GEP_DEPTH];
+    uint32_t nidx = 0u;
+    if (!nv_tb_gep_index_path(mod, c->gep_source_type_id, c->gep_offset,
+                              c->gep_pointee_type_id, indices, &nidx,
+                              NV_DCONST_MAX_GEP_DEPTH))
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    nv_tb_puts(tb, "getelementptr ");
+    if (c->record_code == 20u) nv_tb_puts(tb, "inbounds ");
+    nv_tb_putc(tb, '(');
+    if (nv_tb_gep_type(tb, mod, c->gep_source_type_id))
+        return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+    nv_tb_puts(tb, ", ptr addrspace(2) ");
+    nv_tb_printf(tb, "@g%u", mod->globals[base->index].value_id);
+    nv_tb_puts(tb, ", i64 0");
+    for (uint32_t i = 0u; i < nidx; i++)
+        nv_tb_printf(tb, ", i64 %llu", (unsigned long long)indices[i]);
+    nv_tb_putc(tb, ')');
+    return NVMTL_AIR_DECODE_OK;
+}
+
 static int nv_tb_value_untyped(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
                                const nvmtl_air_sem_function_t *fn,
                                const uint32_t *inst_name,
@@ -13239,6 +13344,9 @@ static int nv_tb_value_untyped(nv_text_t *tb, const nvmtl_air_sem_module_t *mod,
     }
     if (c->kind == NVMTL_AIR_SEM_CONST_VECTOR) {
         return nv_tb_const_vector_body(tb, mod, c, 1);
+    }
+    if (c->kind == NVMTL_AIR_SEM_CONST_GEP) {
+        return nv_tb_const_gep(tb, mod, c);
     }
     if (!c->executable) return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
     if ((c->kind == NVMTL_AIR_SEM_CONST_FLOAT || c->kind == NVMTL_AIR_SEM_CONST_NULL) &&
@@ -13980,7 +14088,20 @@ static int nv_tb_static_globals(nv_text_t *tb, const nvmtl_air_sem_module_t *mod
             for (uint32_t j = 0; j < in->operand_count; j++) {
                 const nvmtl_air_sem_value_t *operand = &in->operands[j];
                 if (operand->kind == NVMTL_AIR_SEM_VALUE_CONSTANT && operand->index < mod->const_count) {
-                    operand = nv_tb_static_global_bitcast(mod, nv_sem_const_at(mod, operand->index));
+                    const nvmtl_air_sem_const_t *oc = nv_sem_const_at(mod, operand->index);
+                    if (oc->kind == NVMTL_AIR_SEM_CONST_GEP) {
+                        if (oc->gep_base_value_id >= mod->value_count ||
+                            oc->gep_base_value_id >= NVMTL_AIR_SEM_MAX_VALUES)
+                            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+                        const nvmtl_air_sem_value_t *bv = nv_sem_mod_value(mod, oc->gep_base_value_id);
+                        if (bv->kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR ||
+                            bv->index >= mod->global_count ||
+                            mod->globals[bv->index].addrspace != 2u)
+                            return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
+                        live_globals[bv->index] = 1u;
+                        continue;
+                    }
+                    operand = nv_tb_static_global_bitcast(mod, oc);
                     if (!operand) continue;
                     if (operand->kind != NVMTL_AIR_SEM_VALUE_GLOBALVAR ||
                         operand->index >= mod->global_count || mod->globals[operand->index].addrspace != 2u)
@@ -14000,7 +14121,8 @@ static int nv_tb_static_globals(nv_text_t *tb, const nvmtl_air_sem_module_t *mod
             return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         if (specialized) {
             if (!live_globals[i]) continue;
-            if (init->kind != NVMTL_AIR_SEM_CONST_DATA)
+            if (init->kind != NVMTL_AIR_SEM_CONST_DATA &&
+                init->kind != NVMTL_AIR_SEM_CONST_AGGREGATE)
                 return NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE;
         }
         if (i == mod->static_ctor_global) {
@@ -14480,6 +14602,14 @@ static nv_static_int_t nv_static_fold(const nvmtl_air_sem_module_t *mod,
         const uint64_t known = (a.known_mask & smask) | ~smask;
         return (nv_static_int_t){(a.bits & smask) & mask & known, known};
     }
+    /* Track G20-D1: a select whose condition folded to a constant returns the
+     * chosen arm, including pointer-valued selects (real AIR selects a
+     * constant-buffer argument against its zero-offset default global). */
+    if (in->kind == NVMTL_AIR_SEM_INST_SELECT && in->operand_count == 3u) {
+        const nv_static_int_t c = nv_static_operand(mod, values, in->operands[0]);
+        if (c.known_mask != UINT64_MAX) return (nv_static_int_t){0};
+        return nv_static_operand(mod, values, in->operands[c.bits ? 1u : 2u]);
+    }
     switch (in->kind) {
     /* Propagate the zero and one bits from constant feature masks through
      * the runtime enabledFeatures expression before pruning resource uses. */
@@ -14502,10 +14632,36 @@ static nv_static_int_t nv_static_fold(const nvmtl_air_sem_module_t *mod,
                 (a.known_mask >> b.bits) | ~(UINT64_MAX >> b.bits)};
         break;
     case NVMTL_AIR_SEM_INST_CMP: {
+        /* Track G20-D1: the static initializer uses every signed and unsigned
+         * integer predicate (layout/feature comparisons), not only eq/ne. */
+        uint32_t ow = 0u;
+        if (!nv_static_operand_int_bits(mod, &in->operands[0], &ow) || ow == 0u || ow > 64u)
+            break;
+        const uint64_t omask = ow == 64u ? UINT64_MAX : (UINT64_MAX >> (64u - ow));
         const uint64_t differ = (a.bits ^ b.bits) & both_known;
-        if ((in->opcode == 32u || in->opcode == 33u) && (differ || both_known == UINT64_MAX))
-            return (nv_static_int_t){(differ == 0u) == (in->opcode == 32u), UINT64_MAX};
-        break;
+        int result = 0;
+        if (in->opcode == 32u || in->opcode == 33u) {
+            if (!(differ || both_known == UINT64_MAX)) break;
+            result = (differ == 0u) == (in->opcode == 32u);
+        } else if (in->opcode >= 34u && in->opcode <= 41u) {
+            if (a.known_mask != UINT64_MAX || b.known_mask != UINT64_MAX) break;
+            const uint64_t av = a.bits & omask, bv = b.bits & omask;
+            const uint64_t sign = UINT64_C(1) << (ow - 1u);
+            const int64_t as = (av & sign) ? (int64_t)(av | ~omask) : (int64_t)av;
+            const int64_t bs = (bv & sign) ? (int64_t)(bv | ~omask) : (int64_t)bv;
+            switch (in->opcode) {
+            case 34u: result = av > bv; break;
+            case 35u: result = av >= bv; break;
+            case 36u: result = av < bv; break;
+            case 37u: result = av <= bv; break;
+            case 38u: result = as > bs; break;
+            case 39u: result = as >= bs; break;
+            case 40u: result = as < bs; break;
+            case 41u: result = as <= bs; break;
+            default: break;
+            }
+        } else break;
+        return (nv_static_int_t){(uint64_t)result, UINT64_MAX};
     }
     }
     return (nv_static_int_t){0};
@@ -14580,6 +14736,7 @@ static int nv_static_eval_ctor(const nvmtl_air_sem_module_t *mod,
         nv_cfg_order(mod, ctor, cfg, order) != NVMTL_AIR_DECODE_OK)
         return 0;
     uint8_t reachable[NVMTL_AIR_SEM_MAX_STATIC_BLOCKS] = {0};
+    uint32_t pred[NVMTL_AIR_SEM_MAX_STATIC_BLOCKS] = {0};
     reachable[0] = 1u;
     for (uint32_t oi = 0u; oi < ctor->block_count; oi++) {
         const uint32_t block = order[oi];
@@ -14606,16 +14763,34 @@ static int nv_static_eval_ctor(const nvmtl_air_sem_module_t *mod,
                 }
                 if (target >= ctor->block_count) return 0;
                 reachable[target] = 1u;
+                pred[target] = block;
                 continue;
             }
-            if (in->kind == NVMTL_AIR_SEM_INST_CALL) {
+            if (in->kind == NVMTL_AIR_SEM_INST_PHI) {
+                /* Track G20-D1: the constructor's diamond computes a mask in
+                 * one arm and merges it with a zero constant, so fold the arm
+                 * whose predecessor is the reachable edge. */
+                int found = 0;
+                for (uint32_t q = 0u; q < in->operand_count; q++) {
+                    nvmtl_air_sem_value_t pv = {0};
+                    uint32_t pb = 0u;
+                    if (!nv_phi_get_arm(mod, in, q, &pv, &pb)) return 0;
+                    if (!reachable[pb] || pb != pred[block]) continue;
+                    values[i] = nv_static_operand(mod, values, pv);
+                    found = 1;
+                    break;
+                }
+                if (!found) return 0;
+            } else if (in->kind == NVMTL_AIR_SEM_INST_CALL) {
                 const uint32_t gi = nv_sem_fc_gep_global(mod, &in->operands[1]);
                 if (gi != NVMTL_AIR_SEM_NO_INDEX) {
                     values[i] = (nv_static_int_t){fc_defined[gi], UINT64_MAX};
                     continue;
                 }
+                values[i] = nv_static_fold(mod, in, values, globals, 1);
+            } else {
+                values[i] = nv_static_fold(mod, in, values, globals, 1);
             }
-            values[i] = nv_static_fold(mod, in, values, globals, 1);
             if (values[i].known_mask != UINT64_MAX) return 0;
         }
     }
@@ -14645,7 +14820,17 @@ static int nv_static_resource_metadata(nvmtl_air_sem_module_t *mod, const nv_sta
             uint32_t unused = 0u;
             for (; unused < mod->md_count; unused++)
                 if (nv_sem_md_str_eq(mod, (int32_t)unused, "air.arg_unused")) break;
-            if (unused == mod->md_count) return 0;
+            if (unused == mod->md_count) {
+                /* Track G20-D1: real AIR modules that never mark an argument
+                 * unused do not declare the string; append it to the temporary
+                 * specialized copy so a pruned parameter stays expressible. */
+                if (mod->md_count >= NVMTL_AIR_SEM_MAX_METADATA) return 0;
+                nvmtl_air_sem_md_t *nm = &mod->metadata[mod->md_count];
+                memset(nm, 0, sizeof *nm);
+                nm->kind = NVMTL_AIR_SEM_MD_STRING;
+                snprintf(nm->string, sizeof nm->string, "%s", "air.arg_unused");
+                unused = mod->md_count++;
+            }
             d->operands[1] = (int32_t)unused;
             d->operand_count = 2u;
             d->node_operand_offset = NVMTL_AIR_SEM_NO_INDEX;
@@ -14762,6 +14947,16 @@ static int nv_static_plan_inst(nvmtl_air_sem_module_t *mod, const nv_static_int_
         in->opcode = n;
         if (n == 1u) body->aliases[i] = kept[0].value;
     }
+    if (in->kind == NVMTL_AIR_SEM_INST_SELECT && in->operand_count == 3u) {
+        /* Track G20-D1: resolve a constant-condition select to its chosen arm
+         * (pointer selects included) so dead arms and their globals drop. */
+        const nv_static_int_t c = nv_static_operand(mod, body->values, in->operands[0]);
+        if (c.known_mask == UINT64_MAX) {
+            nvmtl_air_sem_value_t chosen = in->operands[c.bits ? 1u : 2u];
+            chosen = nv_static_alias(body, chosen);
+            body->aliases[i] = chosen;
+        }
+    }
     if (in->kind == NVMTL_AIR_SEM_INST_CBR || in->kind == NVMTL_AIR_SEM_INST_SWITCH) {
         const nvmtl_air_sem_value_t v = in->operands[0];
         const nv_static_int_t cond = nv_static_operand(mod, body->values, v);
@@ -14786,7 +14981,9 @@ static int nv_static_plan_inst(nvmtl_air_sem_module_t *mod, const nv_static_int_
             in->kind = NVMTL_AIR_SEM_INST_BR;
             in->operand_count = 1u;
         } else {
-            if (in->kind == NVMTL_AIR_SEM_INST_SWITCH) return 0;
+            /* Track G20-D1: real shaders switch over runtime constant-buffer
+             * fields (VertexShaderConfig.layout); keep every arm and the full
+             * block map instead of refusing the module. */
             *dynamic = 1;
             body->live[i] = 1u;
         }
@@ -14956,6 +15153,16 @@ static int nv_static_rewrite_body(nvmtl_air_sem_module_t *mod, const nv_static_i
         if (in->kind == NVMTL_AIR_SEM_INST_CBR) {
             in->operands[1].index = body->blocks[in->operands[1].index];
             in->operands[2].index = body->blocks[in->operands[2].index];
+        }
+        if (in->kind == NVMTL_AIR_SEM_INST_SWITCH) {
+            /* Track G20-D1: a dynamic switch keeps its case table; remap the
+             * default and every case target through the pruned block map. */
+            in->operands[1].index = body->blocks[in->operands[1].index];
+            if (in->elem_type_id > nv_cfg_priv(mod)->case_count ||
+                in->opcode > nv_cfg_priv(mod)->case_count - in->elem_type_id) return 0;
+            nv_switch_case_t *cases = nv_cfg_priv(mod)->cases + in->elem_type_id;
+            for (uint32_t j = 0u; j < in->opcode; j++)
+                cases[j].target = body->blocks[cases[j].target];
         }
         if (in->kind == NVMTL_AIR_SEM_INST_PHI) {
             if (in->operand_count > 2u) {

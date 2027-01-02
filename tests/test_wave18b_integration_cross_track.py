@@ -58,15 +58,19 @@ FRONTEND_C = "tools/stage3_air_nir_poc/air_nir_frontend.c"
 MAKEFILE = "Makefile"
 CI = "tools/nullarc_offline_ci.py"
 HARNESS_C = "tests/test_wave18b_integration_cross_track.c"
-FRONTEND_PREIMAGE_SHA256 = "68b7891cd83ff60cf1f0730360340a8219ebc7fa352de9b4fce09bbaf2679a71"
-FRONTEND_FIX_SHA256 = "ddaf6d7846fa36529c0d98f3e3d7d7886f277a9cef40d31182fdc26e4078c996"
+FRONTEND_PREIMAGE_SHA256 = "ddaf6d7846fa36529c0d98f3e3d7d7886f277a9cef40d31182fdc26e4078c996"
+FRONTEND_FIX_SHA256 = "657c717ebb6dea880877b96bd580fa9cfc1b25689ca4aab7fafb717d3ce01791"
 FRONTEND_MODE = 0o644
 # Reviewed exact (origin/main preimage, branch postimage) SHA-256 transitions.
-# The historical pair is retained from the earlier verified frontend fix; the
-# active pair must match the actual origin/main blob and worktree content.
+# Every historical pair is retained; Track G20-D1 adds the typed bare-literal
+# (i8 switch constant) frontend fix on top of the Track G20 frontend postimage.
 FRONTEND_ALLOWED_TRANSITIONS = (
     ("fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363",
      "0e14f66f7b851c888fe360825633ced8cf4a8569483465cceda656b729f16961"),
+    ("68b7891cd83ff60cf1f0730360340a8219ebc7fa352de9b4fce09bbaf2679a71",
+     "ddaf6d7846fa36529c0d98f3e3d7d7886f277a9cef40d31182fdc26e4078c996"),
+    ("68b7891cd83ff60cf1f0730360340a8219ebc7fa352de9b4fce09bbaf2679a71",
+     FRONTEND_FIX_SHA256),
     (FRONTEND_PREIMAGE_SHA256, FRONTEND_FIX_SHA256),
 )
 

@@ -1783,6 +1783,217 @@ static int gw_guard_entry_metadata_node(gw_guard_t *g)
     return 1;
 }
 
+/* Track G20-D1: real QuartzCore vertex wrappers are static-initialized,
+ * scalable-CFG functions returning the packed 13-field compositor vertex
+ * output and taking a bounded set of vertex inputs / constant buffers /
+ * vertex_id. These helpers validate that shape and its reachable metadata
+ * graph; every other static-init shape stays fail-closed through the legacy
+ * gw_static_vertex_signature_ok()/gw_sample_io_guard() checks below. */
+#define GW_MD_STRING_CHARS_MAX 127u
+#define GW_SCALABLE_BLOCKS_MAX 1024u
+#define GW_SCALABLE_INSTRS_MAX 4096u
+
+static int gw_md_string_safe_text(const char *s)
+{
+    if (!s || !s[0]) return 0;
+    size_t n = 0u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++, n++) {
+        if (n >= GW_MD_STRING_CHARS_MAX || *p < 0x20u || *p > 0x7eu ||
+            *p == '"' || *p == '\\')
+            return 0;
+    }
+    return 1;
+}
+
+static int gw_type_is_scalable_vertex_output(const nvmtl_air_sem_module_t *mod, uint32_t tid)
+{
+    if (!mod || tid >= mod->type_count) return 0;
+    const nvmtl_air_sem_type_t *t = &mod->types[tid];
+    if (t->kind != NVMTL_AIR_SEM_TYPE_STRUCT || !t->is_packed || t->is_named ||
+        t->field_count == 0u || t->field_count > 16u)
+        return 0;
+    for (uint32_t i = 0u; i < t->field_count; i++) {
+        uint32_t field = t->field_types[i];
+        if (field >= mod->type_count) return 0;
+        const nvmtl_air_sem_type_t *f = &mod->types[field];
+        if (f->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
+            if (f->elem_count == 0u || f->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES ||
+                f->elem_type >= mod->type_count)
+                return 0;
+            field = f->elem_type;
+            f = &mod->types[field];
+        }
+        const int int_ok = f->kind == NVMTL_AIR_SEM_TYPE_INTEGER &&
+                           (f->int_bits == 1u || f->int_bits == 8u ||
+                            f->int_bits == 16u || f->int_bits == 32u ||
+                            f->int_bits == 64u);
+        if (!int_ok && !(f->kind == NVMTL_AIR_SEM_TYPE_FLOAT && f->float_bits == 32u) &&
+            !(f->kind == NVMTL_AIR_SEM_TYPE_HALF && f->float_bits == 16u))
+            return 0;
+    }
+    return 1;
+}
+
+static int gw_scalable_vertex_param_type_ok(const nvmtl_air_sem_module_t *mod, uint32_t tid)
+{
+    if (!mod || tid >= mod->type_count) return 0;
+    const nvmtl_air_sem_type_t *t = &mod->types[tid];
+    if (t->kind == NVMTL_AIR_SEM_TYPE_FLOAT)
+        return t->float_bits == 32u || t->float_bits == 16u;
+    if (t->kind == NVMTL_AIR_SEM_TYPE_INTEGER)
+        return t->int_bits == 1u || t->int_bits == 8u || t->int_bits == 16u ||
+               t->int_bits == 32u || t->int_bits == 64u;
+    if (t->kind == NVMTL_AIR_SEM_TYPE_VECTOR) {
+        if (t->elem_count == 0u || t->elem_count > NVMTL_AIR_SEM_MAX_VEC_LANES ||
+            t->elem_type >= mod->type_count)
+            return 0;
+        const nvmtl_air_sem_type_t *e = &mod->types[t->elem_type];
+        return (e->kind == NVMTL_AIR_SEM_TYPE_FLOAT && e->float_bits == 32u) ||
+               (e->kind == NVMTL_AIR_SEM_TYPE_HALF && e->float_bits == 16u) ||
+               e->kind == NVMTL_AIR_SEM_TYPE_INTEGER;
+    }
+    if (t->kind == NVMTL_AIR_SEM_TYPE_POINTER)
+        return t->addrspace == 1u || t->addrspace == 2u;
+    return 0;
+}
+
+/* Validate every metadata node reachable from the entry node: bounded arity,
+ * safe printable strings and in-range value references. */
+static int gw_scalable_metadata_graph_ok(gw_guard_t *g)
+{
+    const nvmtl_air_sem_module_t *mod = g->mod;
+    uint8_t seen[NVMTL_AIR_SEM_MAX_METADATA];
+    uint32_t queue[NVMTL_AIR_SEM_MAX_METADATA];
+    memset(seen, 0, sizeof seen);
+    if (mod->air_entry_node >= mod->md_count) return 0;
+    uint32_t end = 0u;
+    seen[mod->air_entry_node] = 1u;
+    queue[end++] = mod->air_entry_node;
+    for (uint32_t n = 0u; n < end; n++) {
+        const nvmtl_air_sem_md_t *m = gw_md_at(g, (int32_t)queue[n]);
+        if (!m) return 0;
+        if (m->kind == NVMTL_AIR_SEM_MD_STRING) {
+            if (!gw_md_string_safe_text(m->string)) return 0;
+            continue;
+        }
+        if (m->kind == NVMTL_AIR_SEM_MD_VALUE) {
+            if (m->value_id >= mod->value_count || m->value_type_id >= mod->type_count)
+                return 0;
+            const nvmtl_air_sem_value_t *v = nullarc_sem_module_value(mod, m->value_id);
+            if (!v || v->kind == 0u) return 0; /* decoder VALUE_NONE sentinel */
+            continue;
+        }
+        if (m->kind != NVMTL_AIR_SEM_MD_NODE || m->operand_count > 32u) return 0;
+        for (uint32_t j = 0u; j < m->operand_count; j++) {
+            int32_t op = 0;
+            if (!nullarc_sem_md_operand_at(mod, m, j, &op)) return 0;
+            if (op < 0) continue;
+            if ((uint32_t)op >= mod->md_count) return 0;
+            if (!seen[op]) {
+                if (end >= NVMTL_AIR_SEM_MAX_METADATA) return 0;
+                seen[op] = 1u;
+                queue[end++] = (uint32_t)op;
+            }
+        }
+    }
+    return 1;
+}
+
+static int gw_guard_scalable_static_vertex(const nvmtl_air_sem_module_t *mod,
+                                           const nvmtl_air_sem_function_t *fn)
+{
+    if (!mod || !fn || !mod->scalable_cfg || !mod->has_static_init ||
+        mod->air_stage != NVMTL_AIR_SEM_STAGE_VERTEX || mod->fragment_sample_mode != 0u)
+        return 0;
+    if (!fn->has_return || !gw_type_is_scalable_vertex_output(mod, fn->ret_type))
+        return 0;
+    if (fn->block_count == 0u || fn->block_count > GW_SCALABLE_BLOCKS_MAX ||
+        fn->inst_count == 0u || fn->inst_count > GW_SCALABLE_INSTRS_MAX ||
+        fn->param_count > NVMTL_AIR_SEM_MAX_PARAMS)
+        return 0;
+    for (uint32_t i = 0u; i < fn->param_count; i++) {
+        if (!gw_scalable_vertex_param_type_ok(mod, fn->param_types[i])) return 0;
+    }
+    gw_guard_t g;
+    memset(&g, 0, sizeof g);
+    g.mod = mod;
+    const nvmtl_air_sem_md_t *out = gw_md_at(&g, (int32_t)mod->air_outputs_node);
+    const nvmtl_air_sem_md_t *in = gw_md_at(&g, (int32_t)mod->air_inputs_node);
+    if (!out || out->kind != NVMTL_AIR_SEM_MD_NODE ||
+        !in || in->kind != NVMTL_AIR_SEM_MD_NODE)
+        return 0;
+    const uint32_t nout = mod->types[fn->ret_type].field_count;
+    if (out->operand_count != nout || nout == 0u || nout > 16u) return 0;
+    if (in->operand_count != fn->param_count) return 0;
+    uint32_t positions = 0u;
+    for (uint32_t i = 0u; i < out->operand_count; i++) {
+        const nvmtl_air_sem_md_t *d = gw_md_at(&g, out->operands[i]);
+        if (!d || d->kind != NVMTL_AIR_SEM_MD_NODE ||
+            d->operand_count < 5u || d->operand_count > 16u)
+            return 0;
+        uint32_t has_pos = 0u, has_point = 0u, has_vout = 0u;
+        for (uint32_t j = 0u; j < d->operand_count; j++) {
+            int32_t op = 0;
+            if (!nullarc_sem_md_operand_at(mod, d, j, &op) || op < 0) return 0;
+            const nvmtl_air_sem_md_t *m = gw_md_at(&g, op);
+            if (!m) return 0;
+            if (m->kind == NVMTL_AIR_SEM_MD_STRING) {
+                if (!gw_md_string_safe_text(m->string)) return 0;
+                if (strcmp(m->string, "air.position") == 0) has_pos++;
+                else if (strcmp(m->string, "air.point_size") == 0) has_point++;
+                else if (strcmp(m->string, "air.vertex_output") == 0) has_vout++;
+            } else if (m->kind == NVMTL_AIR_SEM_MD_NODE) {
+                if (m->operand_count == 0u || m->operand_count > 8u) return 0;
+            }
+        }
+        if (has_pos > 1u || has_point > 1u || has_vout > 1u ||
+            has_pos + has_point + has_vout != 1u)
+            return 0;
+        if (has_pos) {
+            if (i != 0u) return 0;
+            positions++;
+        }
+    }
+    if (positions != 1u) return 0;
+    for (uint32_t i = 0u; i < in->operand_count; i++) {
+        const nvmtl_air_sem_md_t *d = gw_md_at(&g, in->operands[i]);
+        if (!d || d->kind != NVMTL_AIR_SEM_MD_NODE ||
+            d->operand_count < 2u || d->operand_count > 32u)
+            return 0;
+        int32_t param = -1;
+        if (!gw_md_i32_value(&g, d->operands[0], &param) || param != (int32_t)i) return 0;
+        uint32_t kinds = 0u;
+        for (uint32_t j = 1u; j < d->operand_count; j++) {
+            int32_t op = 0;
+            if (!nullarc_sem_md_operand_at(mod, d, j, &op) || op < 0) return 0;
+            const nvmtl_air_sem_md_t *m = gw_md_at(&g, op);
+            if (!m) return 0;
+            if (m->kind == NVMTL_AIR_SEM_MD_STRING) {
+                if (!gw_md_string_safe_text(m->string)) return 0;
+                if (strcmp(m->string, "air.buffer") == 0 ||
+                    strcmp(m->string, "air.vertex_input") == 0 ||
+                    strcmp(m->string, "air.vertex_id") == 0)
+                    kinds++;
+                if (strcmp(m->string, "air.texture") == 0 ||
+                    strcmp(m->string, "air.sampler") == 0 ||
+                    strcmp(m->string, "air.imageblock") == 0 ||
+                    strcmp(m->string, "air.indirect_buffer") == 0 ||
+                    strcmp(m->string, "air.indirect_constant") == 0 ||
+                    strcmp(m->string, "air.threadgroup_position_in_grid") == 0 ||
+                    strcmp(m->string, "air.thread_position_in_grid") == 0)
+                    return 0;
+            } else if (m->kind == NVMTL_AIR_SEM_MD_NODE) {
+                /* function-constant predicate or nested struct_type_info node */
+                if (m->operand_count == 0u || m->operand_count > 32u) return 0;
+            } else if (m->kind != NVMTL_AIR_SEM_MD_VALUE) {
+                return 0;
+            }
+        }
+        if (kinds != 1u) return 0;
+    }
+    return gw_scalable_metadata_graph_ok(&g);
+}
+
 /* Track G20-B vertex static-init signature set: the static-initialized entry
  * may use the same guarded vertex ABI shapes already proven by the regular
  * vertex paths (direct/attribute/read-only, vertex-buffer, vertex_id and
@@ -1901,16 +2112,22 @@ static uint32_t gw_guard_module(const nvmtl_air_sem_module_t *mod,
         return NVMTL_AIR_GATEWAY_GUARD_METADATA;
 
     if (mod->has_static_init) {
-        if (!fn->has_return || !gw_type_is_vec4f32(mod, fn->ret_type))
-            return NVMTL_AIR_GATEWAY_GUARD_METADATA;
+        if (!fn->has_return) return NVMTL_AIR_GATEWAY_GUARD_METADATA;
         if (stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT) {
+            if (!gw_type_is_vec4f32(mod, fn->ret_type))
+                return NVMTL_AIR_GATEWAY_GUARD_METADATA;
             char varying[64];
             return gw_sample_io_guard(mod, fn, varying)
                 ? NVMTL_AIR_GATEWAY_GUARD_OK : NVMTL_AIR_GATEWAY_GUARD_METADATA;
         }
-        if (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
-            gw_static_vertex_signature_ok(mod, fn))
-            return NVMTL_AIR_GATEWAY_GUARD_OK;
+        if (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX) {
+            /* Track G20-D1: QuartzCore compositor vertex wrapper shape. */
+            if (gw_guard_scalable_static_vertex(mod, fn))
+                return NVMTL_AIR_GATEWAY_GUARD_OK;
+            if (gw_type_is_vec4f32(mod, fn->ret_type) &&
+                gw_static_vertex_signature_ok(mod, fn))
+                return NVMTL_AIR_GATEWAY_GUARD_OK;
+        }
         return NVMTL_AIR_GATEWAY_GUARD_METADATA;
     }
     if (fn->block_count != 1u || !fn->has_return)
@@ -3470,6 +3687,8 @@ static size_t gw_static_init_text(const nvmtl_air_sem_module_t *mod, char *text,
     return prefix_len + body_len;
 }
 
+static int gw_text_bytes_valid(const uint8_t *text, size_t len);
+
 static int gw_specialize_fragment_specs(const uint8_t *air, size_t air_size,
                                         const nvmtl_air_static_spec_t *specs,
                                         uint32_t count,
@@ -3501,7 +3720,10 @@ static int gw_specialize_fragment_specs(const uint8_t *air, size_t air_size,
             mod->static_specs = specs;
             mod->static_spec_count = (uint8_t)count;
             if (nvmtl_air_decode_to_text(mod, text + prefix_len,
-                    NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES + 1u - prefix_len, &body_len, &err) == NVMTL_AIR_DECODE_OK)
+                    NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES + 1u - prefix_len, &body_len, &err) == NVMTL_AIR_DECODE_OK &&
+                body_len > 0u &&
+                body_len <= NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES - prefix_len &&
+                gw_text_bytes_valid((const uint8_t *)(text + prefix_len), body_len))
                 rc = NVMTL_AIR_GATEWAY_OK;
         }
         if (rc == NVMTL_AIR_GATEWAY_OK) {
