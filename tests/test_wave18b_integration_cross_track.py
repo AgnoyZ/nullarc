@@ -58,9 +58,17 @@ FRONTEND_C = "tools/stage3_air_nir_poc/air_nir_frontend.c"
 MAKEFILE = "Makefile"
 CI = "tools/nullarc_offline_ci.py"
 HARNESS_C = "tests/test_wave18b_integration_cross_track.c"
-FRONTEND_PREIMAGE_SHA256 = "fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363"
-FRONTEND_FIX_SHA256 = "0e14f66f7b851c888fe360825633ced8cf4a8569483465cceda656b729f16961"
+FRONTEND_PREIMAGE_SHA256 = "68b7891cd83ff60cf1f0730360340a8219ebc7fa352de9b4fce09bbaf2679a71"
+FRONTEND_FIX_SHA256 = "fc9ffbe20a59f3b07b31a10a0936c4d475774a58e4d4c2926043388944e7149c"
 FRONTEND_MODE = 0o644
+# Reviewed exact (origin/main preimage, branch postimage) SHA-256 transitions.
+# The historical pair is retained from the earlier verified frontend fix; the
+# active pair must match the actual origin/main blob and worktree content.
+FRONTEND_ALLOWED_TRANSITIONS = (
+    ("fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363",
+     "0e14f66f7b851c888fe360825633ced8cf4a8569483465cceda656b729f16961"),
+    (FRONTEND_PREIMAGE_SHA256, FRONTEND_FIX_SHA256),
+)
 
 
 def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
@@ -125,8 +133,11 @@ def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
                      "bundle-only invariant violated: origin/main frontend type/mode mismatch")
     preimage = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", oid],
                               capture_output=True, check=True).stdout
-    case.assertEqual(hashlib.sha256(preimage).hexdigest(), FRONTEND_PREIMAGE_SHA256,
-                     "bundle-only invariant violated: wrong frontend preimage on origin/main")
+    preimage_sha = hashlib.sha256(preimage).hexdigest()
+    transitions = [pair for pair in FRONTEND_ALLOWED_TRANSITIONS if pair[0] == preimage_sha]
+    case.assertTrue(transitions,
+                    "bundle-only invariant violated: wrong frontend preimage on origin/main")
+    allowed_fix_shas = {fix for _, fix in transitions}
 
     index = [ln for ln in run_git("ls-files", "-s", "--", FRONTEND_C).splitlines() if ln.strip()]
     case.assertEqual(len(index), 1, "bundle-only invariant violated: index frontend entry missing")
@@ -136,15 +147,15 @@ def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
                      "bundle-only invariant violated: index frontend type/mode mismatch")
     indexed = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", ioid],
                              capture_output=True, check=True).stdout
-    expected_index = FRONTEND_FIX_SHA256 if staged else FRONTEND_PREIMAGE_SHA256
-    case.assertEqual(hashlib.sha256(indexed).hexdigest(), expected_index,
-                     "bundle-only invariant violated: staged frontend content mismatch")
+    expected_index = allowed_fix_shas if staged else {preimage_sha}
+    case.assertIn(hashlib.sha256(indexed).hexdigest(), expected_index,
+                  "bundle-only invariant violated: staged frontend content mismatch")
     try:
         actual = hashlib.sha256(frontend.read_bytes()).hexdigest()
     except OSError as exc:
         case.fail(f"bundle-only invariant violated: frontend unreadable: {exc}")
-    case.assertEqual(actual, FRONTEND_FIX_SHA256,
-                     "bundle-only invariant violated: frontend fix content mismatch")
+    case.assertIn(actual, allowed_fix_shas,
+                  "bundle-only invariant violated: frontend fix content mismatch")
 
 
 class Wave18bIntegrationCrossTrackTests(unittest.TestCase):

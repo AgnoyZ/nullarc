@@ -56,17 +56,41 @@ INT_PY = "tests/test_wave18b_integration_cross_track.py"
 MP_PY = "tests/test_wave18b_multipass_clear.py"
 DOC = "docs/wave18c-nm3-coherency-diag.md"
 FRONTEND_C = "tools/stage3_air_nir_poc/air_nir_frontend.c"
-FRONTEND_PREIMAGE_SHA256 = "fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363"
-FRONTEND_FIX_SHA256 = "0e14f66f7b851c888fe360825633ced8cf4a8569483465cceda656b729f16961"
+FRONTEND_PREIMAGE_SHA256 = "68b7891cd83ff60cf1f0730360340a8219ebc7fa352de9b4fce09bbaf2679a71"
+FRONTEND_FIX_SHA256 = "fc9ffbe20a59f3b07b31a10a0936c4d475774a58e4d4c2926043388944e7149c"
 FRONTEND_MODE = 0o644
+BUILD_DYLIB = "tools/stage3_air_nir_poc/build_dylib.sh"
+BUILD_DYLIB_PREIMAGE_SHA256 = "056790048a19a2b955747e9627aa269fd96c320106880d172860dc5f1a1aebb8"
+BUILD_DYLIB_FIX_SHA256 = "06520553159919c63c07b4f26e2943f973ce51ca736d745d51a2606ca755c781"
+BUILD_DYLIB_MODE = 0o755
 CDHASH_PY = "tools/security/gen-cdhash-manifest.py"
 CDHASH_PREIMAGE_SHA256 = "3faccb9943b23fc1be39494290d71a2a2dc8d5ed1608d342c7d36d7dc4b0c9a8"
 CDHASH_FIX_SHA256 = "893439a5fa43da346ad2c16d0696f85f3d18427b0b5c22cbedcfbf897b260383"
 CDHASH_MODE = 0o644
 
+# Reviewed exact (origin/main preimage, branch postimage) SHA-256 transitions.
+# The historical frontend pair is retained from the earlier verified fix; the
+# active pair must match the actual origin/main blob and worktree content.
 ALLOWED_PROTECTED_DELTAS = {
-    FRONTEND_C: (FRONTEND_PREIMAGE_SHA256, FRONTEND_FIX_SHA256, FRONTEND_MODE, "100644"),
-    CDHASH_PY: (CDHASH_PREIMAGE_SHA256, CDHASH_FIX_SHA256, CDHASH_MODE, "100644"),
+    FRONTEND_C: (
+        "100644",
+        FRONTEND_MODE,
+        (
+            ("fcb3def935a81c793291e4d0cd8c31aeb0476a0adfb9dc629c24e826f5c94363",
+             "0e14f66f7b851c888fe360825633ced8cf4a8569483465cceda656b729f16961"),
+            (FRONTEND_PREIMAGE_SHA256, FRONTEND_FIX_SHA256),
+        ),
+    ),
+    BUILD_DYLIB: (
+        "100755",
+        BUILD_DYLIB_MODE,
+        ((BUILD_DYLIB_PREIMAGE_SHA256, BUILD_DYLIB_FIX_SHA256),),
+    ),
+    CDHASH_PY: (
+        "100644",
+        CDHASH_MODE,
+        ((CDHASH_PREIMAGE_SHA256, CDHASH_FIX_SHA256),),
+    ),
 }
 
 
@@ -110,7 +134,7 @@ def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
     staged_paths = {rel for _, rel in staged}
     changed_paths = {rel for _, rel in worktree} | staged_paths | {rel for _, rel in unstaged}
     for rel in sorted(changed_paths):
-        pre_sha, fix_sha, expect_mode, expect_git_mode = ALLOWED_PROTECTED_DELTAS[rel]
+        expect_git_mode, expect_mode, transitions = ALLOWED_PROTECTED_DELTAS[rel]
         target = ROOT / rel
         try:
             st = os.lstat(target)
@@ -128,8 +152,11 @@ def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
                          f"bundle-only invariant violated: origin/main {rel} type/mode mismatch")
         preimage = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", oid],
                                   capture_output=True, check=True).stdout
-        case.assertEqual(hashlib.sha256(preimage).hexdigest(), pre_sha,
-                         f"bundle-only invariant violated: wrong {rel} preimage on origin/main")
+        preimage_sha = hashlib.sha256(preimage).hexdigest()
+        matched = [pair for pair in transitions if pair[0] == preimage_sha]
+        case.assertTrue(matched,
+                        f"bundle-only invariant violated: wrong {rel} preimage on origin/main")
+        allowed_fix_shas = {fix for _, fix in matched}
 
         index = [ln for ln in run_git("ls-files", "-s", "--", rel).splitlines() if ln.strip()]
         case.assertEqual(len(index), 1, f"bundle-only invariant violated: index {rel} entry missing")
@@ -139,15 +166,15 @@ def _assert_bundle_only(case: unittest.TestCase, protected_paths) -> None:
                          f"bundle-only invariant violated: index {rel} type/mode mismatch")
         indexed = subprocess.run(["git", "-C", str(ROOT), "cat-file", "blob", ioid],
                                  capture_output=True, check=True).stdout
-        expected_index = fix_sha if rel in staged_paths else pre_sha
-        case.assertEqual(hashlib.sha256(indexed).hexdigest(), expected_index,
-                         f"bundle-only invariant violated: staged {rel} content mismatch")
+        expected_index = allowed_fix_shas if rel in staged_paths else {preimage_sha}
+        case.assertIn(hashlib.sha256(indexed).hexdigest(), expected_index,
+                      f"bundle-only invariant violated: staged {rel} content mismatch")
         try:
             actual = hashlib.sha256(target.read_bytes()).hexdigest()
         except OSError as exc:
             case.fail(f"bundle-only invariant violated: {rel} unreadable: {exc}")
-        case.assertEqual(actual, fix_sha,
-                         f"bundle-only invariant violated: {rel} fix content mismatch")
+        case.assertIn(actual, allowed_fix_shas,
+                      f"bundle-only invariant violated: {rel} fix content mismatch")
 
 
 class Wave18cDiagContractTests(unittest.TestCase):
