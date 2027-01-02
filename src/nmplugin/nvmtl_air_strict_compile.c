@@ -267,7 +267,8 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
             bm.n_buffers != g->n_buffers ||
             ((g->n_textures || g->n_samplers) &&
              (!bm.has_tex_slots || bm.n_tex_slots != g->n_textures + g->n_samplers)) ||
-            (!g->n_textures && !g->n_samplers && bm.has_tex_slots)) {
+            (g->n_textures == 0u && g->n_samplers == 0u && bm.has_tex_slots &&
+             bm.n_tex_slots != 0u)) {
             snprintf(err, err_len, "strict QuartzCore compositor layout exceeds the bounded NVSC graphics ABI");
             return 0;
         }

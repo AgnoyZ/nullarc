@@ -52,6 +52,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -634,9 +635,12 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_SECTION_BYTES   128u /* cumulative per module */
 #define NVMTL_AIR_SEM_MAX_SOURCE_FILENAME 64u  /* bytes, excluding NUL */
 #define NVMTL_AIR_SEM_MAX_TEXT           32768u
+#define NVMTL_AIR_SEM_MAX_SCALABLE_TEXT  (256u * 1024u)
 #define NVMTL_AIR_SEM_MAX_INSTRS         16u
 #define NVMTL_AIR_SEM_MAX_EXT_INSTRS     128u
 #define NVMTL_AIR_SEM_MAX_STATIC_INSTRS  256u
+#define NVMTL_AIR_SEM_MAX_SCALABLE_INSTRS 4096u
+#define NVMTL_AIR_SEM_MAX_SWITCH_CASES   4096u
 #define NVMTL_AIR_SEM_MAX_INST_OVERFLOW  512u
 #define NVMTL_AIR_SEM_MAX_INST_OPERANDS  4u
 /* Item 382: minimal acyclic multi-block CFG subset budget. The fixed-187
@@ -648,6 +652,7 @@ const char *nvmtl_air_decode_status_str(int status);
 #define NVMTL_AIR_SEM_MAX_BLOCKS         8u
 #define NVMTL_AIR_SEM_MAX_STATIC_BLOCKS  12u
 #define NVMTL_AIR_SEM_MAX_EXT_BLOCKS     28u
+#define NVMTL_AIR_SEM_MAX_SCALABLE_BLOCKS 1024u
 #define NVMTL_AIR_SEM_NO_INDEX           UINT32_MAX
 
 #define NVMTL_AIR_SEM_TYPE_VOID      0u
@@ -853,6 +858,7 @@ typedef struct {
 #define NVMTL_AIR_SEM_INST_SAMPLE_COLOR 21u
 #define NVMTL_AIR_SEM_INST_OR 22u
 #define NVMTL_AIR_SEM_INST_XOR 23u
+#define NVMTL_AIR_SEM_INST_SWITCH 24u
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
@@ -878,6 +884,8 @@ typedef struct {
     uint32_t elem_type_id;               /* GEP pointee element type id; NO_INDEX otherwise */
     uint32_t opcode;                     /* CAST: NVMTL_AIR_SEM_CAST_*; 0 otherwise */
 } nvmtl_air_sem_inst_t;
+
+struct nvmtl_air_sem_cfg_storage;
 
 #define NVMTL_AIR_SEM_ARG_KIND_NONE           0u
 #define NVMTL_AIR_SEM_ARG_KIND_BUFFER         1u
@@ -1008,6 +1016,8 @@ typedef struct {
     nvmtl_air_sem_function_t functions[NVMTL_AIR_SEM_MAX_FUNCTION_DEFS];
     uint32_t inst_overflow_count;
     nvmtl_air_sem_inst_t inst_overflow_pool[NVMTL_AIR_SEM_MAX_INST_OVERFLOW];
+    struct nvmtl_air_sem_cfg_storage *cfg_storage; /* owned by a successful scalable decode */
+    uint8_t scalable_cfg;
     uint32_t md_count;
     nvmtl_air_sem_md_t metadata[NVMTL_AIR_SEM_MAX_METADATA];
     /* Item 360: validated module-level METADATA_KIND table (never emitted into
@@ -1174,13 +1184,25 @@ int nvmtl_air_decode_semantic(const uint8_t *air, size_t air_size,
 #define NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE 1024u
 /* Validate registered function-constant initializers for fragments. */
 #define NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT 2048u
+#define NVMTL_AIR_SEMANTIC_FLAG_SCALABLE_CFG 4096u
 #define NVMTL_AIR_SEMANTIC_FLAGS_KNOWN       (NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | \
                                               NVMTL_AIR_SEMANTIC_FLAG_BUFFER_OPS | \
                                               NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO | \
                                               NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI | \
                                               NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL | \
                                               NVMTL_AIR_SEMANTIC_FLAG_FRAGMENT_SAMPLE | \
-                                              NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT)
+                                              NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT | \
+                                              NVMTL_AIR_SEMANTIC_FLAG_SCALABLE_CFG)
+
+/* Release heap storage from a successful SCALABLE_CFG decode before freeing or
+ * reusing the module. Other decoder modes do not allocate retained storage. */
+static inline void nvmtl_air_sem_release_cfg(nvmtl_air_sem_module_t *mod)
+{
+    if (mod) {
+        free(mod->cfg_storage);
+        mod->cfg_storage = NULL;
+    }
+}
 
 int nvmtl_air_decode_semantic_ex(const uint8_t *air, size_t air_size,
                                  uint32_t flags,
@@ -1205,17 +1227,25 @@ static inline int nvmtl_air_fragment_sample_decode(const uint8_t *air, size_t ai
     return status;
 }
 
-/* Decode a fragment with a registered function-constant constructor. */
+/* The scalable variant may own heap-backed instruction and switch storage. */
+static inline int nvmtl_air_fragment_static_init_decode_ex(const uint8_t *air, size_t air_size,
+                                                           uint32_t flags,
+                                                           nvmtl_air_decode_info_t *info,
+                                                           nvmtl_air_sem_module_t *mod,
+                                                           nvmtl_air_decode_error_t *err)
+{
+    flags |= NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO |
+        NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI | NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL |
+        NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT;
+    return nvmtl_air_decode_semantic_ex(air, air_size, flags, info, mod, err);
+}
+
 static inline int nvmtl_air_fragment_static_init_decode(const uint8_t *air, size_t air_size,
                                                         nvmtl_air_decode_info_t *info,
                                                         nvmtl_air_sem_module_t *mod,
                                                         nvmtl_air_decode_error_t *err)
 {
-    const uint32_t flags = NVMTL_AIR_SEMANTIC_FLAG_FLOAT_VECTOR | NVMTL_AIR_SEMANTIC_FLAG_VERTEX_VBO |
-        NVMTL_AIR_SEMANTIC_FLAG_CMP_SELECT_GEP_PHI | NVMTL_AIR_SEMANTIC_FLAG_TEX_CALL |
-        NVMTL_AIR_SEMANTIC_FLAG_STATIC_INIT;
-    const int status = nvmtl_air_decode_semantic_ex(air, air_size, flags, info, mod, err);
-    return status;
+    return nvmtl_air_fragment_static_init_decode_ex(air, air_size, 0u, info, mod, err);
 }
 
 /*
@@ -1225,7 +1255,7 @@ static inline int nvmtl_air_fragment_static_init_decode(const uint8_t *air, size
  * metadata-node ids assigned in bitcode order. Returns
  * NVMTL_AIR_DECODE_ERR_OVERSIZE when out_cap is too small. A validated static
  * initializer can be evaluated during emission by passing a complete set of
- * uint constants in the module's static_specs and static_spec_count fields.
+ * typed constants in the module's static_specs and static_spec_count fields.
  */
 int nvmtl_air_decode_to_text(const nvmtl_air_sem_module_t *mod,
                              char *out, size_t out_cap, size_t *out_len,
