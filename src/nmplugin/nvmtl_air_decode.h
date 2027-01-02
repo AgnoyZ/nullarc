@@ -860,6 +860,12 @@ typedef struct {
 #define NVMTL_AIR_SEM_INST_OR 22u
 #define NVMTL_AIR_SEM_INST_XOR 23u
 #define NVMTL_AIR_SEM_INST_SWITCH 24u
+/* Track G17: bounded air.static_init scalar integer arithmetic BINOP. SUB has
+ * no prior internal kind and takes the next free id after SWITCH; ADD/MUL
+ * reuse their existing kinds with exact scalar integer widths 1..64 under the
+ * static initializer function only. Wrap flags are accepted and stripped;
+ * constructor evaluation is deterministic modulo the declared bit width. */
+#define NVMTL_AIR_SEM_INST_SUB 25u
 
 #define NVMTL_AIR_SEM_INST_FLAG_INBOUNDS 0x1u
 #define NVMTL_AIR_SEM_INST_FLAG_NUW      0x2u
@@ -870,6 +876,9 @@ typedef struct {
 #define NVMTL_AIR_SEM_CAST_TRUNC 0u
 #define NVMTL_AIR_SEM_CAST_ZEXT 1u
 #define NVMTL_AIR_SEM_CAST_SEXT 2u
+/* Track G17: bounded same-bit-width numeric or same-address-space pointer
+ * CAST_BITCAST (wire opcode 11), admitted only under SCALABLE_CFG. */
+#define NVMTL_AIR_SEM_CAST_BITCAST 11u
 
 typedef struct {
     uint32_t kind;                       /* NVMTL_AIR_SEM_INST_* */
