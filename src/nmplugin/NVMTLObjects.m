@@ -3920,6 +3920,7 @@ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_res
     @public nvmtl_g2_runtime_capture *_g2Cap;     /* Item 171: opt-in G2 3D native render capture (NULL unless NVMTL_RENDER_G2=1) */
     uint32_t _stencilRefF, _stencilRefB;          /* G2 3D stencil reference tracking */
     int _depthClipClamp;                          /* G2 3D depth clip mode: 0=clip, 1=clamp */
+    NVMTLTexture *_strictTargets[NVMTL_AIR_RENDER_MAX_TARGETS];
     NVMTLTexture *_strictFragmentTextures[NVMTL_AIR_RENDER_MAX_TEXTURES];
     nvmtl_air_render_raster_state_t _strictRaster;
     uint32_t _strictPassFirstDraw;
@@ -5903,17 +5904,28 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
 - (void)nvmtlStrictSubmitDraw:(uint32_t)drawIndex indexSnapshot:(NSData *)indices {
     if (!_cb->_strictSubmitBuffer) return;
     nvmtl_air_render_draw_record_t draw;
-    nvmtl_native_resource_info targetInfo;
-    if (nvmtl_air_render_capture_draw_record(_cb->_strictRenderCapture, drawIndex, &draw) != NVMTL_AIR_RENDER_OK ||
-        !_target || !_target->_strictResource || nvmtl_native_resource_get(_target->_strictResource, &targetInfo) != 0) {
-        nvmtl_strict_render_enc_fail(_cb, @"strict native render draw requires a native render target");
+    if (nvmtl_air_render_capture_draw_record(_cb->_strictRenderCapture, drawIndex, &draw) != NVMTL_AIR_RENDER_OK) {
+        nvmtl_strict_render_enc_fail(_cb, @"strict native render draw record unavailable");
         return;
+    }
+    uint64_t targets[NVMTL_AIR_RENDER_MAX_TARGETS] = {0};
+    for (uint32_t i = 0; i < NVMTL_AIR_RENDER_MAX_TARGETS; i++) {
+        if (!(draw.target_mask & (1u << i))) continue;
+        NVMTLTexture *texture = _strictTargets[i];
+        nvmtl_native_resource_info ri;
+        if (!texture || !texture->_strictResource ||
+            draw.targets[i].resource_id != (uint64_t)(uintptr_t)texture ||
+            nvmtl_native_resource_get(texture->_strictResource, &ri) != 0 || !ri.handle) {
+            nvmtl_strict_render_enc_fail(_cb, @"strict native render draw requires a native render target");
+            return;
+        }
+        targets[i] = ri.handle;
     }
     if (!nvmtl_air_render_draw_has_native_layout(&draw)) {
         nvmtl_strict_render_enc_fail(_cb, @"strict native render: vertex input conversion or stepping requires a matching shader ABI");
         return;
     }
-    uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS] = {0};
+    uint64_t vertices[NVMTL_AIR_RENDER_MAX_VS_BUFFERS] = {0};
     for (uint32_t i = 0; i < draw.vertex_buffer_count; i++)
         vertices[i] = nvmtl_strict_render_buffer_handle(_vbufAt[draw.vertex_buffers[i].binding]);
     uint64_t fragments[NVMTL_AIR_NVSC_MAX_BUFFERS] = {0};
@@ -5935,8 +5947,8 @@ static uint64_t nvmtl_strict_render_buffer_handle(NVMTLBuffer *buffer) {
         }
         sampledHandles[i] = ri.handle;
     }
-    nvmtl_native_status submit = nvmtl_submit_render_captured_draw(_cb->_strictSubmitBuffer,
-        _ps->_strictPipeline, &draw, targetInfo.handle, vertices, fragments, sampledHandles, attributes, indices.bytes, indices.length);
+    nvmtl_native_status submit = nvmtl_submit_render_captured_draw_targets(_cb->_strictSubmitBuffer,
+        _ps->_strictPipeline, &draw, targets, vertices, fragments, sampledHandles, attributes, indices.bytes, indices.length);
     if (submit != 0)
         nvmtl_strict_render_enc_fail(_cb, [NSString stringWithFormat:@"strict native captured draw rejected (%d)", submit]);
 }
@@ -10340,27 +10352,8 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
             nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: nil descriptor");
             return nil;
         }
-        uint32_t natt = 0u;
-        for (uint32_t i = 0u; i < NVMTL_NCOL; i++) {
-            MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
-            if (ca && ca.texture) natt++;
-            if (i != 0u && ca && ca.texture) {
-                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: only one color attachment at index 0 is supported");
-                return nil;
-            }
-        }
-        MTLRenderPassColorAttachmentDescriptor *ca0 = d.colorAttachments[0];
-        id<MTLTexture> tx = ca0 ? ca0.texture : nil;
-        if (natt != 1u || !tx) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: exactly one color attachment at index 0 is required");
-            return nil;
-        }
         if (d.depthAttachment.texture || d.stencilAttachment.texture) {
             nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: depth/stencil attachments are not supported");
-            return nil;
-        }
-        if (ca0.resolveTexture) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: MSAA resolve textures are not supported");
             return nil;
         }
         if (d.renderTargetArrayLength > 1u) {
@@ -10371,82 +10364,115 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
             nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: visibility queries are not supported");
             return nil;
         }
-        if (ca0.level != 0u || ca0.slice != 0u || ca0.depthPlane != 0u) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: non-zero attachment level/slice/depthPlane is not supported");
-            return nil;
-        }
         if ([d getSamplePositions:NULL count:0] != 0u) {
             nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: custom sample positions are not supported");
             return nil;
         }
-        if (![tx isKindOfClass:[NVMTLTexture class]]) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment is not an NVMTL strict texture");
-            return nil;
-        }
-        NVMTLTexture *t = (NVMTLTexture *)tx;
-        uint64_t targetBase = 0u;
-        uint64_t targetLength = t->_strictMemLen;
-        if (_strictSubmitBuffer) {
-            nvmtl_native_resource_info info;
-            if (!t->_strictResource || nvmtl_native_resource_get(t->_strictResource, &info) != 0) {
-                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment has no native BO");
+        uint32_t targetMask = 0u, w = 0u, h = 0u, firstTarget = 0u;
+        BOOL clearOnLoad = NO;
+        NVMTLTexture *textures[NVMTL_AIR_RENDER_MAX_TARGETS] = {nil};
+        nvmtl_air_render_target_t targets[NVMTL_AIR_RENDER_MAX_TARGETS] = {0};
+        for (uint32_t i = 0u; i < NVMTL_AIR_RENDER_MAX_TARGETS; i++) {
+            MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
+            if (ca.resolveTexture) {
+                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: MSAA resolve textures are not supported");
                 return nil;
             }
-            targetBase = info.gpu_va;
-            targetLength = info.size;
-        } else {
-            targetBase = (uint64_t)(uintptr_t)nvmtl_strict_texture_host_address(t);
+            id<MTLTexture> tx = ca.texture;
+            if (!tx) continue;
+            if (ca.level || ca.slice || ca.depthPlane) {
+                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: non-zero attachment level/slice/depthPlane is not supported");
+                return nil;
+            }
+            if (![tx isKindOfClass:[NVMTLTexture class]]) {
+                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment is not an NVMTL strict texture");
+                return nil;
+            }
+            NVMTLTexture *t = (NVMTLTexture *)tx;
+            uint64_t targetBase = 0u;
+            uint64_t targetLength = t->_strictMemLen;
+            if (_strictSubmitBuffer) {
+                nvmtl_native_resource_info info;
+                if (!t->_strictResource || nvmtl_native_resource_get(t->_strictResource, &info) != 0) {
+                    nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment has no native BO");
+                    return nil;
+                }
+                targetBase = info.gpu_va;
+                targetLength = info.size;
+            } else {
+                targetBase = (uint64_t)(uintptr_t)nvmtl_strict_texture_host_address(t);
+            }
+            if (!targetBase || !targetLength || !t->_strictPitch ||
+                (!(t->_usage & MTLTextureUsageRenderTarget) && !(t->_surf && t->_usage == MTLTextureUsageUnknown))) {
+                nvmtl_strict_render_enc_fail(self, _strictSubmitBuffer
+                    ? @"strict AIR render pass refused: color attachment lacks renderable backing"
+                    : @"strict AIR render pass refused: color attachment has no strict host backing");
+                return nil;
+            }
+            if (t->_i.samples != 1u || t->_i.mtl_type != (uint32_t)MTLTextureType2D ||
+                t->_i.mips != 1u || t->_i.layers != 1u) {
+                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment must be a single-sample 2D 1-mip texture");
+                return nil;
+            }
+            const uint32_t tw = t->_i.w, th = t->_i.h;
+            const uint32_t bpp = nvmtl_air_render_target_bpp(t->_fmt);
+            if (!bpp || tw == 0u || th == 0u || t->_strictPitch % 256u ||
+                t->_strictPitch < (uint64_t)tw * bpp || t->_strictPitch / bpp > 16384u ||
+                targetLength < (uint64_t)t->_strictPitch * th) {
+                nvmtl_strict_render_enc_fail(self, [NSString stringWithFormat:
+                    @"strict AIR render pass refused: invalid color attachment geometry/pitch or pixelFormat=%lu",
+                    (unsigned long)t->_fmt]);
+                return nil;
+            }
+            uint32_t load = 0xFFFFFFFFu, store = 0xFFFFFFFFu;
+            switch (ca.loadAction) {
+            case MTLLoadActionDontCare: load = NVMTL_AIR_RENDER_LOAD_DONT_CARE; break;
+            case MTLLoadActionLoad: load = NVMTL_AIR_RENDER_LOAD_LOAD; break;
+            case MTLLoadActionClear: load = NVMTL_AIR_RENDER_LOAD_CLEAR; break;
+            default: break;
+            }
+            switch (ca.storeAction) {
+            case MTLStoreActionDontCare: store = NVMTL_AIR_RENDER_STORE_DONT_CARE; break;
+            case MTLStoreActionStore: store = NVMTL_AIR_RENDER_STORE_STORE; break;
+            default: break;
+            }
+            if (load == 0xFFFFFFFFu || store == 0xFFFFFFFFu) {
+                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: load/store action is outside the guarded single-sample subset");
+                return nil;
+            }
+            MTLClearColor cc = ca.clearColor;
+            if (!targetMask) { w = tw; h = th; firstTarget = i; }
+            if (tw != w || th != h) {
+                nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment dimensions differ");
+                return nil;
+            }
+            targetMask |= 1u << i;
+            clearOnLoad |= load == NVMTL_AIR_RENDER_LOAD_CLEAR;
+            textures[i] = t;
+            targets[i] = (nvmtl_air_render_target_t){
+                .resource_id = (uint64_t)(uintptr_t)t, .base = targetBase, .length = targetLength,
+                .pitch = t->_strictPitch, .format = (uint32_t)t->_fmt, .load_action = load, .store_action = store,
+                .clear_color = { (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha },
+            };
         }
-        if (!targetBase || !targetLength || !t->_strictPitch ||
-            (!(t->_usage & MTLTextureUsageRenderTarget) && !(t->_surf && t->_usage == MTLTextureUsageUnknown))) {
-            nvmtl_strict_render_enc_fail(self, _strictSubmitBuffer
-                ? @"strict AIR render pass refused: color attachment lacks renderable backing"
-                : @"strict AIR render pass refused: color attachment has no strict host backing");
+        if (!targetMask) {
+            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: at least one color attachment is required");
             return nil;
         }
-        if (t->_i.samples != 1u || t->_i.mtl_type != (uint32_t)MTLTextureType2D ||
-            t->_i.mips != 1u || t->_i.layers != 1u) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: color attachment must be a single-sample 2D 1-mip texture");
-            return nil;
-        }
-        const uint32_t w = t->_i.w, h = t->_i.h;
-        const uint32_t bpp = nvmtl_air_render_target_bpp(t->_fmt);
-        if (!bpp || w == 0u || h == 0u || t->_strictPitch % 256u ||
-            t->_strictPitch < (uint64_t)w * bpp || t->_strictPitch / bpp > 16384u ||
-            targetLength < (uint64_t)t->_strictPitch * h) {
-            nvmtl_strict_render_enc_fail(self, [NSString stringWithFormat:
-                @"strict AIR render pass refused: invalid color attachment geometry/pitch or pixelFormat=%lu",
-                (unsigned long)t->_fmt]);
-            return nil;
-        }
-        uint32_t load = 0xFFFFFFFFu, store = 0xFFFFFFFFu;
-        switch (ca0.loadAction) {
-        case MTLLoadActionDontCare: load = NVMTL_AIR_RENDER_LOAD_DONT_CARE; break;
-        case MTLLoadActionLoad: load = NVMTL_AIR_RENDER_LOAD_LOAD; break;
-        case MTLLoadActionClear: load = NVMTL_AIR_RENDER_LOAD_CLEAR; break;
-        default: break;
-        }
-        switch (ca0.storeAction) {
-        case MTLStoreActionDontCare: store = NVMTL_AIR_RENDER_STORE_DONT_CARE; break;
-        case MTLStoreActionStore: store = NVMTL_AIR_RENDER_STORE_STORE; break;
-        default: break;
-        }
-        if (load == 0xFFFFFFFFu || store == 0xFFFFFFFFu) {
-            nvmtl_strict_render_enc_fail(self, @"strict AIR render pass refused: load/store action is outside the guarded single-sample subset");
-            return nil;
-        }
-        MTLClearColor cc = ca0.clearColor;
-        float clear[4] = { (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha };
         nvmtl_air_render_capture_t *cap = _strictRenderCapture;
         char e[256]; e[0] = 0;
         int rc = cap ? NVMTL_AIR_RENDER_OK : nvmtl_air_render_capture_create(&cap, e, sizeof e);
+        for (uint32_t i = 0u; rc == NVMTL_AIR_RENDER_OK && i < NVMTL_AIR_RENDER_MAX_TARGETS; i++) {
+            if (!(targetMask & (1u << i))) continue;
+            const nvmtl_air_render_target_t *t = &targets[i];
+            rc = nvmtl_air_render_capture_resource_add(cap, t->resource_id, t->base, t->length);
+        }
         if (rc == NVMTL_AIR_RENDER_OK) {
-            const uint64_t rid = (uint64_t)(uintptr_t)t;
-            rc = nvmtl_air_render_capture_resource_add(cap, rid, targetBase, targetLength);
-            if (rc == NVMTL_AIR_RENDER_OK)
-                rc = nvmtl_air_render_capture_begin_pass(cap, rid, w, h, t->_strictPitch,
-                                                         (uint32_t)t->_fmt, load, store, clear,
-                                                         e, sizeof e);
+            const nvmtl_air_render_target_t *t = &targets[0];
+            rc = targetMask == 1u
+                ? nvmtl_air_render_capture_begin_pass(cap, t->resource_id, w, h, t->pitch, t->format,
+                    t->load_action, t->store_action, t->clear_color, e, sizeof e)
+                : nvmtl_air_render_capture_begin_pass_targets(cap, targetMask, targets, w, h, e, sizeof e);
         }
         if (rc != NVMTL_AIR_RENDER_OK) {
             nvmtl_strict_render_enc_fail(self, [NSString stringWithFormat:
@@ -10457,16 +10483,21 @@ static uint64_t nvmtl_g2_fb_from_mp_reason(const char *reason)
         }
         _strictRenderCapture = cap;
         if (!_resources) _resources = [NVMTLResSet new];
-        [_resources addObject:t];
         NVMTLRenderCommandEncoder *ren = [NVMTLRenderCommandEncoder new];
         _nEnc++;
         ren->_cb = self;
-        ren->_target = t;
+        for (uint32_t i = 0u; i < NVMTL_AIR_RENDER_MAX_TARGETS; i++) {
+            if (!textures[i]) continue;
+            [_resources addObject:textures[i]];
+            ren->_strictTargets[i] = textures[i];
+        }
+        ren->_target = textures[firstTarget];
         ren->_passSamples = 1u;
         ren->_strictEnded = NO;
         ren->_strictPassFirstDraw = nvmtl_air_render_capture_draw_count(cap);
-        ren->_strictClearOnLoad = load == NVMTL_AIR_RENDER_LOAD_CLEAR;
-        nvlog("renderCommandEncoderWithDescriptor: -> %p (strict AIR offline capture, one color attachment, no Vulkan)", (__bridge void *)ren);
+        ren->_strictClearOnLoad = clearOnLoad;
+        nvlog("renderCommandEncoderWithDescriptor: -> %p (strict AIR capture, color attachments 0x%x)",
+              (__bridge void *)ren, targetMask);
         return ren;
     }
     /* Item 282: after a fence stall / backend disable, WindowServer receives a synthetic
