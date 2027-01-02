@@ -260,8 +260,10 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
             g->n_buffers > NVMTL_AIR_NVSC_MAX_BUFFERS ||
             g->n_arg_slots != g->n_buffers ||
             g->n_arg_slots > NVMTL_AIR_NVSC_MAX_SLOTS ||
-            g->n_textures > NVMTL_AIR_NIR_GFX_MAX_TEX_SLOTS ||
-            g->n_samplers > 16u || g->num_outputs == 0u || g->num_outputs > 8u ||
+            g->n_textures > NVMTL_AIR_NVSC_MAX_COMPOSITOR_TEXTURES ||
+            g->n_samplers > NVMTL_AIR_NVSC_MAX_COMPOSITOR_SAMPLERS ||
+            g->n_textures + g->n_samplers > NVMTL_AIR_NIR_GFX_MAX_TEX_SLOTS ||
+            g->num_outputs == 0u || g->num_outputs > NVMTL_AIR_NVSC_MAX_COLOR_ATTACHMENTS ||
             g->num_inputs > 32u || g->spi_ps_input_cntl_count != g->num_inputs ||
             g->scratch_bytes_per_wave > (1u << 20) ||
             bm.n_buffers != g->n_buffers ||
@@ -272,11 +274,11 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
             snprintf(err, err_len, "strict QuartzCore compositor layout exceeds the bounded NVSC graphics ABI");
             return 0;
         }
-        for (uint32_t rt = 0u; rt < 8u; rt++) {
+        for (uint32_t rt = 0u; rt < NVMTL_AIR_NVSC_MAX_COLOR_ATTACHMENTS; rt++) {
             const uint32_t cf = (g->spi_shader_col_format >> (rt * 4u)) & 0xFu;
             const uint32_t cm = (g->cb_shader_mask >> (rt * 4u)) & 0xFu;
             if (cf == 0u && cm == 0u) continue;
-            if (cf != 4u || cm != 0xFu) {
+            if (cf != 4u || cm == 0u) {
                 snprintf(err, err_len, "strict QuartzCore compositor render-target format is unsupported");
                 return 0;
             }
@@ -294,6 +296,14 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
                 snprintf(err, err_len, "strict QuartzCore compositor buffer slot is invalid");
                 return 0;
             }
+        }
+        nvmtl_air_nir_gfx_layout_compositor_info cinfo;
+        char cerr[NULLARC_AIR_NIR_DIAG_MAX];
+        cerr[0] = 0;
+        if (nvmtl_air_nir_gfx_layout_validate_compositor(g, &cinfo, cerr, sizeof cerr) != 0) {
+            snprintf(err, err_len, "strict QuartzCore compositor layout refused: %s",
+                     cerr[0] ? cerr : "NVSC v2 compositor contract failed");
+            return 0;
         }
         *bm_out = bm;
         return 1;
@@ -632,6 +642,68 @@ static void sc_put_arr32(uint8_t *base, size_t offset, const uint32_t *vals,
     for (uint32_t i = 0; i < count; i++) sc_put32(base + offset + i * 4u, vals[i]);
 }
 
+/* Derive the Track G20-B NVSC compositor extension metadata from a validated
+ * graphics result and its parsed binding map. Texture/sampler binding masks
+ * are the Metal binding indices (bits 0..15), matching the NVSC v2 contract. */
+static int sc_compositor_meta(const nullarc_air_nir_graphics_result_t *g,
+                              const nvmtl_air_nir_gfx_binding_map *bm,
+                              nvmtl_air_nvsc_compositor_t *meta,
+                              char *err, size_t err_len)
+{
+    memset(meta, 0, sizeof *meta);
+    nvmtl_air_nir_gfx_layout_compositor_info ci;
+    char lerr[NULLARC_AIR_NIR_DIAG_MAX];
+    lerr[0] = 0;
+    if (nvmtl_air_nir_gfx_layout_validate_compositor(g, &ci, lerr, sizeof lerr) != 0) {
+        snprintf(err, err_len, "compositor metadata refused: %s",
+                 lerr[0] ? lerr : "NVSC v2 compositor contract failed");
+        return 0;
+    }
+    meta->flags = ci.flags;
+    meta->color_attachment_count = ci.color_attachment_count;
+    meta->color_attachment_formats = ci.color_attachment_formats;
+    meta->color_attachment_write_mask = ci.color_attachment_write_mask;
+    meta->texture_count = ci.texture_count;
+    meta->sampler_count = ci.sampler_count;
+    meta->blend_compat_flags = ci.blend_compat_flags;
+    meta->write_mask_compat_flags = ci.write_mask_compat_flags;
+    uint32_t tex_mask = 0u, samp_mask = 0u, n_tex = 0u, n_samp = 0u;
+    if (bm) {
+        for (uint32_t i = 0u; i < bm->n_tex_slots && i < NVMTL_AIR_NIR_MAX_TEX_SLOTS; i++) {
+            const nvmtl_air_nir_tex_slot *slot = &bm->tex_slots[i];
+            if (slot->metal_index >= NVMTL_AIR_NVSC_MAX_COMPOSITOR_TEXTURES) {
+                snprintf(err, err_len, "compositor texture/sampler binding %u exceeds the NVSC v2 bound",
+                         slot->metal_index);
+                return 0;
+            }
+            if (slot->kind == NVMTL_AIR_NIR_TEX_KIND_SAMPLER) {
+                if (samp_mask & (1u << slot->metal_index)) {
+                    snprintf(err, err_len, "compositor sampler binding %u is duplicated",
+                             slot->metal_index);
+                    return 0;
+                }
+                samp_mask |= 1u << slot->metal_index;
+                n_samp++;
+            } else {
+                if (tex_mask & (1u << slot->metal_index)) {
+                    snprintf(err, err_len, "compositor texture binding %u is duplicated",
+                             slot->metal_index);
+                    return 0;
+                }
+                tex_mask |= 1u << slot->metal_index;
+                n_tex++;
+            }
+        }
+    }
+    if (n_tex != ci.texture_count || n_samp != ci.sampler_count) {
+        snprintf(err, err_len, "compositor texture/sampler binding map disagrees with the layout counts");
+        return 0;
+    }
+    meta->texture_binding_mask = tex_mask;
+    meta->sampler_binding_mask = samp_mask;
+    return 1;
+}
+
 int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *result,
                                        uint8_t **out_bytes, size_t *out_len)
 {
@@ -717,20 +789,41 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
     }
     if (!isa || isa_len == 0u) return -1;
 
+    nvmtl_air_nvsc_compositor_t compositor_meta;
+    memset(&compositor_meta, 0, sizeof compositor_meta);
+    uint32_t container_version = NVMTL_AIR_NVSC_VERSION;
+    int compositor_ext = 0;
+    if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS &&
+        result->text.stage == NVMTL_AIR_GATEWAY_STAGE_FRAGMENT &&
+        nvmtl_air_nvsc_is_quartzcore_compositor(result->text.gw.text,
+                                                result->text.gw.text_len)) {
+        char cerr[NULLARC_AIR_NIR_DIAG_MAX];
+        cerr[0] = 0;
+        if (!sc_compositor_meta(&result->graphics, &gbm, &compositor_meta,
+                                cerr, sizeof cerr))
+            return -1;
+        if (nvmtl_air_nvsc_compositor_required(&compositor_meta)) {
+            compositor_ext = 1;
+            container_version = NVMTL_AIR_NVSC_VERSION_COMPOSITOR;
+        }
+    }
+
     const size_t entry_len = strlen(result->text.entry_name);
     const size_t text_len = result->text.gw.text_len;
     if (entry_len == 0u || entry_len > NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME) return -1;
     if (text_len > NVMTL_AIR_GATEWAY_MAX_TEXT_BYTES || isa_len > 0xFFFFFFFFu) return -1;
+    const size_t ext_bytes = compositor_ext ? NVMTL_AIR_NVSC_COMPOSITOR_EXT_BYTES : 0u;
     if (entry_len > SIZE_MAX - NV_ISAC_SC_HEADER_BYTES ||
         text_len > SIZE_MAX - NV_ISAC_SC_HEADER_BYTES - entry_len ||
-        isa_len > SIZE_MAX - NV_ISAC_SC_HEADER_BYTES - entry_len - text_len)
+        isa_len > SIZE_MAX - NV_ISAC_SC_HEADER_BYTES - entry_len - text_len ||
+        ext_bytes > SIZE_MAX - NV_ISAC_SC_HEADER_BYTES - entry_len - text_len - isa_len)
         return -1;
-    const size_t total = NV_ISAC_SC_HEADER_BYTES + entry_len + text_len + isa_len;
+    const size_t total = NV_ISAC_SC_HEADER_BYTES + entry_len + text_len + isa_len + ext_bytes;
     uint8_t *buf = (uint8_t *)malloc(total);
     if (!buf) return -1;
     memset(buf, 0, NV_ISAC_SC_HEADER_BYTES);
     memcpy(buf + NVMTL_AIR_NVSC_OFF_MAGIC, NVMTL_AIR_NVSC_MAGIC, 4u);
-    sc_put32(buf + NVMTL_AIR_NVSC_OFF_VERSION, NVMTL_AIR_NVSC_VERSION);
+    sc_put32(buf + NVMTL_AIR_NVSC_OFF_VERSION, container_version);
     sc_put32(buf + NVMTL_AIR_NVSC_OFF_STAGE, result->text.stage);
     sc_put32(buf + NVMTL_AIR_NVSC_OFF_NATIVE_KIND, result->native_kind);
     sc_put32(buf + NVMTL_AIR_NVSC_OFF_NATIVE_STATUS, (uint32_t)result->native_status);
@@ -869,6 +962,18 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
     memcpy(buf + off, result->text.gw.text, text_len);
     off += text_len;
     memcpy(buf + off, isa, isa_len);
+    off += isa_len;
+    if (compositor_ext) {
+        if (!nvmtl_air_nvsc_compositor_ext_encode(buf + off, &compositor_meta)) {
+            free(buf);
+            return -1;
+        }
+        off += NVMTL_AIR_NVSC_COMPOSITOR_EXT_BYTES;
+    }
+    if (off != total) {
+        free(buf);
+        return -1;
+    }
     (void)user_sgprs;
     (void)outputs;
     *out_bytes = buf;

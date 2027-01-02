@@ -559,6 +559,64 @@ int nvmtl_air_nir_gfx_layout_validate(const nullarc_air_nir_graphics_result_t *r
     return 0;
 }
 
+int nvmtl_air_nir_gfx_layout_validate_compositor(
+    const nullarc_air_nir_graphics_result_t *r,
+    nvmtl_air_nir_gfx_layout_compositor_info *info,
+    char *err, size_t err_len)
+{
+    if (err && err_len)
+        err[0] = 0;
+    if (info)
+        memset(info, 0, sizeof *info);
+    if (!r)
+        return gl_fail(err, err_len, "null compositor graphics result");
+    if (r->stage != NULLARC_AIR_NIR_STAGE_FRAGMENT)
+        return gl_fail(err, err_len, "compositor NVSC contract requires a fragment stage");
+    char lerr[NULLARC_AIR_NIR_DIAG_MAX];
+    lerr[0] = 0;
+    if (nvmtl_air_nir_gfx_layout_validate(r, NULL, NULL, lerr, sizeof lerr) != 0)
+        return gl_fail(err, err_len, lerr[0] ? lerr : "compositor graphics layout validation failed");
+    uint32_t active = 0u, partial = 0u;
+    for (uint32_t rt = 0u; rt < NVMTL_AIR_NIR_GFX_MAX_COLOR_ATTACHMENTS; rt++) {
+        const uint32_t cf = (r->spi_shader_col_format >> (rt * 4u)) & 0xFu;
+        const uint32_t cm = (r->cb_shader_mask >> (rt * 4u)) & 0xFu;
+        if (cf == 0u && cm == 0u)
+            continue;
+        if (cf != 4u || cm == 0u)
+            return gl_fail(err, err_len,
+                           "compositor render-target format or write mask is unsupported");
+        active++;
+        if (cm != 0xFu)
+            partial = 1u;
+    }
+    if (active == 0u || active > NVMTL_AIR_NIR_GFX_MAX_COLOR_ATTACHMENTS)
+        return gl_fail(err, err_len, "compositor render-target count is outside 1..8");
+    if (r->num_outputs != active)
+        return gl_fail(err, err_len,
+                       "compositor MRT count disagrees with shader output exports");
+    if (r->n_textures > NVMTL_AIR_NIR_GFX_MAX_COMPOSITOR_TEXTURES ||
+        r->n_samplers > NVMTL_AIR_NIR_GFX_MAX_COMPOSITOR_SAMPLERS ||
+        r->n_textures + r->n_samplers > NVMTL_AIR_NIR_GFX_MAX_TEX_SLOTS)
+        return gl_fail(err, err_len,
+                       "compositor texture/sampler bindings exceed the NVSC v2 contract (16/16)");
+    if (info) {
+        info->flags = ((active > 1u) ? NVMTL_AIR_NVSC_COMP_FLAG_MULTI_RT : 0u) |
+                      ((r->n_textures != 0u || r->n_samplers != 0u)
+                           ? NVMTL_AIR_NVSC_COMP_FLAG_TEXTURED : 0u) |
+                      (partial ? NVMTL_AIR_NVSC_COMP_FLAG_PARTIAL_WRITE_MASK : 0u);
+        info->color_attachment_count = active;
+        info->color_attachment_formats = r->spi_shader_col_format;
+        info->color_attachment_write_mask = r->cb_shader_mask;
+        info->texture_count = r->n_textures;
+        info->sampler_count = r->n_samplers;
+        info->blend_compat_flags = NVMTL_AIR_NVSC_COMP_BLEND_FLAG_NO_BLEND_REQUIRED |
+                                   NVMTL_AIR_NVSC_COMP_BLEND_FLAG_ALPHA_BLEND_OK;
+        info->write_mask_compat_flags = partial ? NVMTL_AIR_NVSC_COMP_MASK_FLAG_PARTIAL
+                                                : NVMTL_AIR_NVSC_COMP_MASK_FLAG_ALL_FULL;
+    }
+    return 0;
+}
+
 int nvmtl_air_nir_gfx_layout_validate_sparse_buffers(const uint32_t *buffer_binding,
                                                      uint32_t n_buffers,
                                                      uint32_t *compact_slot,

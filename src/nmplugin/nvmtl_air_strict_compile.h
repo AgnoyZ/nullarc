@@ -58,11 +58,16 @@ int nvmtl_air_strict_compile_expected_fc(const uint8_t *air, size_t air_size,
                                          nvmtl_air_strict_compile_result_t *result);
 
 /*
- * Serialize the successful native compile result into the versioned NVSC v2
+ * Serialize the successful native compile result into the versioned NVSC
  * non-SPIR-V blob (640-byte fixed header with layout + guarded compute summary
  * + entry + gateway text + native ISA) for the Objective-C library/function
- * wrapper and strict compute pipeline/capture consumer. Returns 0 on success
- * and hands the caller a malloc'd buffer.
+ * wrapper and strict compute pipeline/capture consumer. Legacy single-RT
+ * graphics/compute entries keep container version 2 with the exact historical
+ * bytes. A QuartzCore compositor fragment that needs multi-RT, texture or
+ * sampler metadata is emitted as container version 3: the same base header and
+ * payload layout followed by the fixed 64-byte compositor extension defined in
+ * nvmtl_air_nvsc.h (parse with nvmtl_air_nvsc_parse_compositor_ext()).
+ * Returns 0 on success and hands the caller a malloc'd buffer.
  */
 int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *result,
                                        uint8_t **out_bytes, size_t *out_len);
