@@ -192,6 +192,78 @@ static int sc_gpupass_layout_valid(const nullarc_air_nir_graphics_result_t *g,
     return 1;
 }
 
+/* Track G20-D1: scalable static-init QuartzCore compositor vertex layout.
+ * The GFX11 ABI places the n_buffers direct buffer BDAs at USER_DATA[0..2n),
+ * the 4-word NGG-VS attribute ring at [2n..2n+4), and (when the shader reads
+ * vertex attributes) the 2-word vertex-input table at [2n+4..2n+6). Outputs
+ * are the packed vertex-output struct (1..16 fields). */
+#define SC_SCALABLE_VS_MAX_OUTPUTS 16u
+#define SC_SCALABLE_VS_MAX_INPUTS  32u
+#define SC_SCALABLE_VS_MAX_SCRATCH (1u << 20)
+#define SC_SCALABLE_VS_PA_CL_USE_POINT_SIZE   0x00010000u
+#define SC_SCALABLE_VS_PA_CL_MISC_VEC_ENA     0x00200000u
+#define SC_SCALABLE_VS_PA_CL_MISC_SIDE_BUS    0x01000000u
+
+static int sc_is_scalable_vs_result(const nullarc_air_nir_graphics_result_t *g)
+{
+    if (!g || g->stage != NULLARC_AIR_NIR_STAGE_VERTEX || g->num_outputs > SC_SCALABLE_VS_MAX_OUTPUTS ||
+        g->num_inputs > SC_SCALABLE_VS_MAX_INPUTS || g->vs_has_attr_ring != 1u)
+        return 0;
+    uint32_t outputs = g->num_outputs;
+    return outputs >= 3u && g->attr_ring_sgpr_offset == 2u * g->n_buffers &&
+           g->user_sgprs == 2u * g->n_buffers + 4u + (g->num_inputs ? 2u : 0u);
+}
+
+static int sc_scalable_vs_layout_valid(const nullarc_air_nir_graphics_result_t *g,
+                                       const nvmtl_air_nir_gfx_binding_map *bm)
+{
+    if (!g || !bm || !sc_is_scalable_vs_result(g) ||
+        g->arg_abi != NULLARC_AIR_NIR_LAYOUT_DIRECT || g->arg_buffer_bytes != 0u ||
+        g->wave_size != 32u || g->has_discard != 0u || g->has_textures != 0u ||
+        g->n_scalars != 0u || g->lds_bytes != 0u || g->n_textures != 0u || g->n_samplers != 0u ||
+        g->desc_table_sgpr_offset != NULLARC_AIR_NIR_GFX_SGPR_NONE ||
+        g->n_buffers > NVMTL_AIR_NIR_GFX_MAX_BUFFERS ||
+        g->n_arg_slots != g->n_buffers + (g->num_inputs ? 1u : 0u) ||
+        g->vs_param_exports == 0u || g->vs_param_exports > 32u ||
+        g->scratch_bytes_per_wave > SC_SCALABLE_VS_MAX_SCRATCH ||
+        (g->scratch_bytes_per_wave % 256u) != 0u)
+        return 0;
+    const uint32_t psiz = SC_SCALABLE_VS_PA_CL_USE_POINT_SIZE |
+                          SC_SCALABLE_VS_PA_CL_MISC_VEC_ENA |
+                          SC_SCALABLE_VS_PA_CL_MISC_SIDE_BUS;
+    if ((g->pa_cl_vs_out_cntl & ~psiz) != 0u) return 0;
+    if ((g->pa_cl_vs_out_cntl & SC_SCALABLE_VS_PA_CL_USE_POINT_SIZE) != 0u &&
+        (g->pa_cl_vs_out_cntl & (SC_SCALABLE_VS_PA_CL_MISC_VEC_ENA |
+                                 SC_SCALABLE_VS_PA_CL_MISC_SIDE_BUS)) !=
+        (SC_SCALABLE_VS_PA_CL_MISC_VEC_ENA | SC_SCALABLE_VS_PA_CL_MISC_SIDE_BUS))
+        return 0;
+    if ((g->spi_shader_pos_format & 0xFu) != 4u ||
+        ((g->spi_shader_pos_format >> 4) & 0xFu) > 4u ||
+        (g->spi_shader_pos_format & ~0xFFu) != 0u)
+        return 0;
+    if ((g->spi_vs_out_config & ~0x7Fu) != 0u ||
+        (g->spi_vs_out_config & 1u) != 0u ||
+        ((g->spi_vs_out_config >> 1) & 0x3Fu) != g->vs_param_exports - 1u)
+        return 0;
+    if (!bm->has_buffer_bindings || bm->n_buffers != g->n_buffers ||
+        bm->buffer_unused_mask != 0u)
+        return 0;
+    for (uint32_t i = 0u; i < g->n_buffers; i++) {
+        const nullarc_air_nir_arg_slot *s = &g->arg_slots[i];
+        if (s->kind != NULLARC_AIR_NIR_SLOT_BUFFER || s->index != i ||
+            s->offset != 2u * i || s->size != 2u)
+            return 0;
+    }
+    if (g->num_inputs) {
+        const nullarc_air_nir_arg_slot *t = &g->arg_slots[g->n_buffers];
+        if (t->kind != NULLARC_AIR_NIR_SLOT_VERTEX_INPUT_TABLE || t->index != 0u ||
+            t->offset != 2u * g->n_buffers + 4u || t->size != 2u)
+            return 0;
+    }
+    return nvmtl_air_nir_gfx_layout_validate_sparse_buffers(bm->buffer_binding, g->n_buffers,
+                                                             NULL, NULL, 0) == 0;
+}
+
 /* Cross-check the guarded graphics result against the GFX11 ABI before writing NVSC. */
 static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *g,
                                        uint32_t stage, const char *text,
@@ -249,6 +321,15 @@ static int sc_validate_graphics_layout(const nullarc_air_nir_graphics_result_t *
         g->n_arg_slots != g->n_buffers + (uint32_t)attribute_vs) {
         snprintf(err, err_len, "strict graphics binding map disagrees with the compiled layout");
         return 0;
+    }
+    if (stage == NULLARC_AIR_NIR_STAGE_VERTEX && sc_is_scalable_vs_result(g)) {
+        if (!sc_scalable_vs_layout_valid(g, &bm)) {
+            snprintf(err, err_len,
+                     "strict scalable vertex layout exceeds the bounded compositor vertex ABI");
+            return 0;
+        }
+        *bm_out = bm;
+        return 1;
     }
     if (gpupass && !sc_gpupass_layout_valid(g, &bm)) {
         snprintf(err, err_len, "strict GPUPass requires direct buffers followed by a read-only T0/[T1]/S0 table");
@@ -893,9 +974,11 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
                      NVMTL_AIR_NVSC_MAX_SCALARS);
     } else if (result->native_kind == NVMTL_AIR_STRICT_NATIVE_GRAPHICS) {
         const nullarc_air_nir_graphics_result_t *g = &result->graphics;
-        const int direct_vs = g->stage == NULLARC_AIR_NIR_STAGE_VERTEX &&
+        const int scalable_vs = sc_is_scalable_vs_result(g);
+        const int direct_vs = !scalable_vs && g->stage == NULLARC_AIR_NIR_STAGE_VERTEX &&
                               g->n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS;
-        const int attribute_vs = g->stage == NULLARC_AIR_NIR_STAGE_VERTEX && g->num_inputs != 0u;
+        const int attribute_vs = !scalable_vs && g->stage == NULLARC_AIR_NIR_STAGE_VERTEX &&
+                                 g->num_inputs != 0u;
         const int gpupass = g->stage == NULLARC_AIR_NIR_STAGE_FRAGMENT &&
                             nvmtl_air_nir_is_guarded_gpupass(result->text.gw.text);
         sc_put32(buf + NVMTL_AIR_NVSC_OFF_PARAM_COUNT, 0u);
@@ -911,10 +994,12 @@ int nvmtl_air_strict_compile_serialize(const nvmtl_air_strict_compile_result_t *
             const uint32_t bsize = gpupass ? gbm.buffer_span[i] :
                                   direct_vs ? nvmtl_air_render_direct_vs_buffer_size(i) :
                                   attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_SIZE :
+                                  scalable_vs ? 16u :
                                   (g->vs_param_exports == 1u ? 32u : 16u);
             const uint32_t align = gpupass ? gbm.buffer_align[i] :
                                    direct_vs ? nvmtl_air_render_direct_vs_buffer_align(i) :
-                                   attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN : 16u;
+                                   attribute_vs ? NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN :
+                                   scalable_vs ? 16u : 16u;
             if (gpupass || direct_vs) sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM + i * 4u,
                                                gpupass ? gbm.buffer_param[i] : i);
             if (attribute_vs) sc_put32(buf + NVMTL_AIR_NVSC_OFF_BUFFER_PARAM,

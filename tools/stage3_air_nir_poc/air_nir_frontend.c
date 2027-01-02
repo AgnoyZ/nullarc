@@ -2500,6 +2500,15 @@ parse_value(air_fn *f, const char **pp, air_val *out)
          t.kind = TY_FLOAT;
          t.bits = 32;
       }
+      /* A typed operand carries its width in the hint: `i8 0`, `i16 3`, `float 1.0`.
+       * Without this the bare-literal path always built a 32-bit integer, which made
+       * switch-over-uchar selectors reject their own case values. */
+      if (f->hint && t.kind == TY_INT && f->hint->kind == TY_INT &&
+          f->hint->bits >= 1 && f->hint->bits <= 64)
+         t = *f->hint;
+      else if (f->hint && t.kind == TY_FLOAT && f->hint->kind == TY_FLOAT &&
+               (f->hint->bits == 16 || f->hint->bits == 32))
+         t = *f->hint;
       nir_def *d;
       if (t.kind == TY_FLOAT && strncmp(*pp, "0x", 2) == 0) {
          char *end;
