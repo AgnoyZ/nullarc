@@ -9,7 +9,7 @@
  * Pure C11 over the NVSC v2 graphics container emitted by the strict compile
  * adapter, the shared GFX11 graphics binding layout contract and the existing
  * pure-C G1 render pass classifier/PM4 encoder/IB validator. The guarded subset
- * is one single-sample linear 2D color attachment, non-indexed triangle draws,
+ * is one single-sample linear 2D color attachment per pass, triangle draws,
  * and guarded Wave32 vertex and fragment shaders.
  * The direct vertex layout can bind two arrays and a matrix. It validates ABI, ISA, stage
  * interfaces, bindings, resource lifetime, bounds and ordering and records the
@@ -37,24 +37,54 @@ extern "C" {
 #endif
 
 #define NVMTL_AIR_RENDER_MAX_BINDINGS    32u
-#define NVMTL_AIR_RENDER_MAX_DRAWS       8u
-#define NVMTL_AIR_RENDER_MAX_TEXTURES    2u
+#define NVMTL_AIR_RENDER_MAX_PASSES      16u
+#define NVMTL_AIR_RENDER_MAX_DRAWS       128u /* per pass */
+#define NVMTL_AIR_RENDER_MAX_TEXTURES    16u /* per stage */
 #define NVMTL_AIR_RENDER_MAX_SAMPLERS   16u
 #define NVMTL_AIR_RENDER_MAX_PM4_DWORDS  4096u
+#define NVMTL_AIR_RENDER_MAX_INDEX_BYTES (16u * 1024u * 1024u)
 #define NVMTL_AIR_RENDER_MAX_ENTRY       NVMTL_AIR_NVSC_MAX_ENTRY
 #define NVMTL_AIR_RENDER_MAX_TEXT_BYTES  32767u
 #define NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS 3u
 #define NVMTL_AIR_RENDER_DIRECT_VS_MAX_SCRATCH 4096u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_VS_MAX_SCRATCH 4096u
-#define NVMTL_AIR_RENDER_ATTRIBUTE_COUNT 2u
+#define NVMTL_AIR_RENDER_ATTRIBUTE_COUNT 2u /* legacy shader ABI, also used by the compiler */
+#define NVMTL_AIR_RENDER_MAX_ATTRIBUTES 16u
+#define NVMTL_AIR_RENDER_MAX_VERTEX_SLOTS 31u /* at most 16 layouts referenced by 16 attributes */
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_PARAM 2u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_BINDING 1u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_SIZE 64u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MATRIX_ALIGN 16u
 #define NVMTL_AIR_RENDER_ATTRIBUTE_MAX_STRIDE 2048u
-#define NVMTL_AIR_RENDER_MAX_RESOURCES \
-    (1u + NVMTL_AIR_RENDER_MAX_DRAWS * (NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS + \
-     NVMTL_AIR_RENDER_ATTRIBUTE_COUNT + NVMTL_AIR_NVSC_MAX_BUFFERS + NVMTL_AIR_RENDER_MAX_TEXTURES))
+#define NVMTL_AIR_RENDER_MAX_RESOURCES (NVMTL_AIR_RENDER_MAX_PASSES * \
+    (1u + NVMTL_AIR_RENDER_MAX_DRAWS * (1u + NVMTL_AIR_RENDER_MAX_BINDINGS * 2u + \
+                                      NVMTL_AIR_RENDER_MAX_TEXTURES * 2u)))
+
+/* Raw Metal vertex formats and vertex step functions. */
+enum {
+    NVMTL_AIR_RENDER_VERTEX_UCHAR4_NORMALIZED = 9,
+    NVMTL_AIR_RENDER_VERTEX_USHORT2_NORMALIZED = 19,
+    NVMTL_AIR_RENDER_VERTEX_USHORT4_NORMALIZED = 21,
+    NVMTL_AIR_RENDER_VERTEX_HALF2 = 25,
+    NVMTL_AIR_RENDER_VERTEX_HALF4 = 27,
+    NVMTL_AIR_RENDER_VERTEX_FLOAT = 28,
+    NVMTL_AIR_RENDER_VERTEX_FLOAT2 = 29,
+    NVMTL_AIR_RENDER_VERTEX_FLOAT3 = 30,
+    NVMTL_AIR_RENDER_VERTEX_FLOAT4 = 31,
+    NVMTL_AIR_RENDER_VERTEX_INT = 32,
+    NVMTL_AIR_RENDER_VERTEX_UINT = 36,
+    NVMTL_AIR_RENDER_STEP_CONSTANT = 0,
+    NVMTL_AIR_RENDER_STEP_PER_VERTEX = 1,
+    NVMTL_AIR_RENDER_STEP_PER_INSTANCE = 2,
+};
+
+typedef struct {
+    uint32_t slot, offset, stride, format, step_function, step_rate;
+} nvmtl_air_render_attribute_layout_t;
+
+typedef struct {
+    uint32_t cull_mode, winding, fill_mode;
+} nvmtl_air_render_raster_state_t;
 
 /* The final direct VS buffer is a fixed-size matrix. */
 static inline uint32_t nvmtl_air_render_direct_vs_buffer_size(uint32_t slot)
@@ -82,7 +112,8 @@ static inline uint32_t nvmtl_air_render_direct_vs_buffer_align(uint32_t slot)
 #define NVMTL_AIR_RENDER_CAPTURE_VERTEX_INPUT_TABLE_VA 0x10050000ull
 
 /* Stage identifiers match the NVSC stage encoding. */
-#define NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES 128u
+#define NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES \
+    ((NVMTL_AIR_RENDER_MAX_TEXTURES + NVMTL_AIR_RENDER_MAX_SAMPLERS) * 32u)
 
 #define NVMTL_AIR_RENDER_STAGE_VERTEX    NVMTL_AIR_NVSC_STAGE_VERTEX
 #define NVMTL_AIR_RENDER_STAGE_FRAGMENT  NVMTL_AIR_NVSC_STAGE_FRAGMENT
@@ -192,6 +223,10 @@ typedef struct {
     uint32_t desc_table_sgpr_offset;
     uint32_t sample_mode;
     uint32_t is_gpupass;
+    uint32_t is_compositor;
+    uint32_t texture_mask, sampler_mask;
+    uint8_t descriptor_index[NVMTL_AIR_RENDER_MAX_TEXTURES + NVMTL_AIR_RENDER_MAX_SAMPLERS];
+    uint8_t descriptor_kind[NVMTL_AIR_RENDER_MAX_TEXTURES + NVMTL_AIR_RENDER_MAX_SAMPLERS];
     uint32_t attr_ring_sgpr_offset;
     uint32_t buffer_binding[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint32_t buffer_access[NVMTL_AIR_NVSC_MAX_BUFFERS];
@@ -249,7 +284,7 @@ typedef struct {
 /* Stage buffer GPU addresses include the binding offset. Attribute buffers
  * are addressed through the separately uploaded vertex table. */
 typedef struct {
-    uint64_t target_va, vs_isa_va, ps_isa_va;
+    uint64_t target_va, vs_isa_va, ps_isa_va, index_va;
     uint64_t vertex_va[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS], fragment_va[NVMTL_AIR_NVSC_MAX_BUFFERS], table_va;
     uint64_t sampled_texture_va[NVMTL_AIR_RENDER_MAX_TEXTURES], sample_table_va;
     uint64_t attr_ring_va, scratch_va;
@@ -259,10 +294,16 @@ typedef struct {
 
 typedef struct {
     uint32_t primitive_type;
+    uint32_t pass_index, draw_in_pass;
     uint32_t vertex_start;
     uint32_t vertex_count;
     uint32_t instance_count;
     uint32_t base_instance;
+    uint32_t indexed, index_type;
+    int32_t base_vertex;
+    uint32_t vertex_end;
+    nvmtl_air_render_vertex_buffer_t index_buffer;
+    nvmtl_air_render_raster_state_t raster;
     uint32_t target_format;
     uint32_t target_width;
     uint32_t target_height;
@@ -287,7 +328,9 @@ typedef struct {
     uint64_t vertex_length;
     uint64_t vertex_required;
     nvmtl_air_render_vertex_buffer_t vertex_buffers[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS];
-    nvmtl_air_render_vertex_buffer_t vertex_attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
+    uint32_t vertex_attribute_mask;
+    nvmtl_air_render_attribute_layout_t vertex_layouts[NVMTL_AIR_RENDER_MAX_ATTRIBUTES];
+    nvmtl_air_render_vertex_buffer_t vertex_attributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES];
     uint64_t vertex_input_table_va;
     nullarc_air_nir_vertex_input_desc vertex_input_table[NULLARC_AIR_NIR_VERTEX_INPUT_TABLE_ENTRIES];
     uint32_t fragment_buffer_count;
@@ -298,6 +341,10 @@ typedef struct {
     uint64_t fragment_length[NVMTL_AIR_NVSC_MAX_BUFFERS];
     uint64_t fragment_required[NVMTL_AIR_NVSC_MAX_BUFFERS];
     nvmtl_air_render_texture_t textures[NVMTL_AIR_RENDER_MAX_TEXTURES];
+    nvmtl_air_render_texture_t vertex_textures[NVMTL_AIR_RENDER_MAX_TEXTURES];
+    uint32_t fragment_sampler_mask, vertex_sampler_mask;
+    nvmtl_g1_sampler_desc fragment_samplers[NVMTL_AIR_RENDER_MAX_SAMPLERS];
+    nvmtl_g1_sampler_desc vertex_samplers[NVMTL_AIR_RENDER_MAX_SAMPLERS];
     nvmtl_g1_sampler_desc sampler;
     uint32_t sample_table[NVMTL_AIR_RENDER_SAMPLE_TABLE_BYTES / sizeof(uint32_t)];
     nvmtl_air_render_pipeline_info_t pipeline;
@@ -327,6 +374,7 @@ int nvmtl_air_render_pipeline_info(const nvmtl_air_render_pipeline_t *p,
                                    nvmtl_air_render_pipeline_info_t *out);
 const uint8_t *nvmtl_air_render_pipeline_isa(const nvmtl_air_render_pipeline_t *p,
                                              uint32_t stage, size_t *length);
+int nvmtl_air_render_draw_has_native_layout(const nvmtl_air_render_draw_record_t *rec);
 int nvmtl_air_render_encode_draw(nvmtl_air_render_draw_record_t *rec,
                                   const nvmtl_air_render_placement_t *placement,
                                   char *err, size_t err_len);
@@ -366,12 +414,18 @@ int nvmtl_air_render_capture_bind_vertex_attribute(nvmtl_air_render_capture_t *c
                                                    uint32_t location, uint64_t resource_id,
                                                    uint32_t offset, uint32_t stride,
                                                    char *err, size_t err_len);
+int nvmtl_air_render_attribute_layout_valid(const nvmtl_air_render_attribute_layout_t *layout);
+int nvmtl_air_render_capture_set_vertex_layouts(nvmtl_air_render_capture_t *c, uint32_t mask,
+    const nvmtl_air_render_attribute_layout_t layouts[NVMTL_AIR_RENDER_MAX_ATTRIBUTES]);
 uint32_t nvmtl_air_render_target_bpp(uint64_t format);
 /* T0 is the 2D source; T1 is the optional 1D-array LUT. Zero ID unbinds a texture. */
 int nvmtl_air_render_capture_bind_texture(nvmtl_air_render_capture_t *c,
                                         uint32_t index, uint64_t id, uint32_t width,
                                         uint32_t height, uint32_t pitch, uint32_t format,
                                         nvmtl_g1_tex_type type, uint32_t layers);
+int nvmtl_air_render_capture_bind_stage_texture(nvmtl_air_render_capture_t *c, uint32_t stage,
+    uint32_t index, uint64_t id, uint32_t width, uint32_t height, uint32_t pitch,
+    uint32_t format, nvmtl_g1_tex_type type, uint32_t layers);
 /* Copy a range of immutable sampler descriptors into one stage. NULL entries unbind slots. */
 int nvmtl_air_render_capture_bind_samplers(nvmtl_air_render_capture_t *c, uint32_t stage,
                                           uint32_t first, uint32_t count,
@@ -382,15 +436,23 @@ int nvmtl_air_render_capture_set_scissor(nvmtl_air_render_capture_t *c,
                                          const uint32_t sc[4], char *err, size_t err_len);
 int nvmtl_air_render_capture_set_blend_color(nvmtl_air_render_capture_t *c,
                                             const float rgba[4]);
+int nvmtl_air_render_capture_set_raster(nvmtl_air_render_capture_t *c,
+    const nvmtl_air_render_raster_state_t *state);
 int nvmtl_air_render_capture_draw(nvmtl_air_render_capture_t *c,
                                   uint32_t primitive_type, uint32_t vertex_start,
                                   uint32_t vertex_count, uint32_t instance_count,
                                   uint32_t base_instance, char *err, size_t err_len);
+/* index_bytes addresses a CPU-readable snapshot of the selected index range. */
+int nvmtl_air_render_capture_draw_indexed(nvmtl_air_render_capture_t *c, uint32_t primitive_type,
+    uint32_t index_count, uint32_t index_type, uint64_t index_resource_id, uint64_t offset,
+    const void *index_bytes, size_t byte_count, uint32_t instance_count, int32_t base_vertex,
+    uint32_t base_instance, char *err, size_t err_len);
 int nvmtl_air_render_capture_end(nvmtl_air_render_capture_t *c,
                                  char *err, size_t err_len);
 int nvmtl_air_render_capture_validate(const nvmtl_air_render_capture_t *c,
                                       char *err, size_t err_len);
 uint32_t nvmtl_air_render_capture_draw_count(const nvmtl_air_render_capture_t *c);
+uint32_t nvmtl_air_render_capture_pass_count(const nvmtl_air_render_capture_t *c);
 int nvmtl_air_render_capture_draw_record(const nvmtl_air_render_capture_t *c,
                                          uint32_t index,
                                          nvmtl_air_render_draw_record_t *out);

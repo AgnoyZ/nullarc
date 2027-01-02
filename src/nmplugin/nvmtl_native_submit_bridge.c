@@ -13,11 +13,18 @@ struct nvmtl_submit_queue {
     nvmtl_native_device *device;
 };
 
+typedef struct {
+    uint64_t handle, va;
+    size_t bytes;
+    const void *mapped;
+} bridge_bo;
+
 struct nvmtl_submit_command_buffer {
     nvmtl_submit_queue *queue;
     nvmtl_submit_operation *operations;
     size_t count;
     size_t capacity;
+    bridge_bo render_vs, render_ps, render_attr_ring, render_scratch;
     uint64_t sequence;
     nvmtl_native_queue_kind kind;
     int recording;
@@ -392,8 +399,37 @@ static nvmtl_native_status bridge_upload(nvmtl_native_device *device, const void
     nvmtl_native_status status = nvmtl_native_device_bo_alloc(device, length, NVMTL_NATIVE_PAGE_SIZE,
         NVMTL_NATIVE_BO_CPU_MAPPED, handle, &bo);
     if (status) return status;
+    if (!bo.cpu_ptr) return NVMTL_NATIVE_ERR_INVALID;
     memcpy(bo.cpu_ptr, data, length);
     *va = bo.gpu_va;
+    return 0;
+}
+
+/* Each render operation retains the shared BO it recorded. A new shader or
+ * larger scratch allocation can replace the command buffer's cached BO. */
+static nvmtl_native_status bridge_render_bo(nvmtl_native_device *device, bridge_bo *cache,
+    const void *data, size_t bytes, uint64_t align, uint32_t flags, uint64_t *handle, uint64_t *va)
+{
+    if (!cache->handle || cache->bytes < bytes ||
+        (data && (cache->bytes != bytes || memcmp(cache->mapped, data, bytes)))) {
+        nvmtl_native_bo_info bo;
+        uint64_t replacement = 0u;
+        nvmtl_native_status status = nvmtl_native_device_bo_alloc(device, bytes, align, flags, &replacement, &bo);
+        if (status) return status;
+        if (data) {
+            if (!bo.cpu_ptr) {
+                nvmtl_native_device_bo_unref(device, replacement);
+                return NVMTL_NATIVE_ERR_INVALID;
+            }
+            memcpy(bo.cpu_ptr, data, bytes);
+        }
+        if (cache->handle) nvmtl_native_device_bo_unref(device, cache->handle);
+        *cache = (bridge_bo){replacement, bo.gpu_va, bytes, bo.cpu_ptr};
+    }
+    nvmtl_native_status status = nvmtl_native_device_bo_ref(device, cache->handle);
+    if (status) return status;
+    *handle = cache->handle;
+    *va = cache->va;
     return 0;
 }
 
@@ -434,13 +470,17 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     const uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS],
     const uint64_t fragments[NVMTL_AIR_NVSC_MAX_BUFFERS],
     const uint64_t sampled_textures[NVMTL_AIR_RENDER_MAX_TEXTURES],
-    const uint64_t attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT])
+    const uint64_t attributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES],
+    const void *index_snapshot, size_t index_bytes)
 {
     if (!buffer || !buffer->recording || !pipeline || !draw || !vertices || !fragments || !sampled_textures || !attributes)
         return NVMTL_NATIVE_ERR_INVALID;
     nvmtl_air_render_pipeline_info_t info;
     if (nvmtl_air_render_pipeline_info(pipeline, &info) != NVMTL_AIR_RENDER_OK ||
         memcmp(&info, &draw->pipeline, sizeof info) != 0) return NVMTL_NATIVE_ERR_INVALID;
+    if (!nvmtl_air_render_draw_has_native_layout(draw)) return NVMTL_NATIVE_ERR_UNSUPPORTED;
+    if (draw->indexed && (!index_snapshot || index_bytes != draw->index_buffer.required ||
+        index_bytes > NVMTL_AIR_RENDER_MAX_INDEX_BYTES)) return NVMTL_NATIVE_ERR_INVALID;
     const uint32_t texture_count = info.ps.n_textures;
     const uint32_t attribute_count = info.vs.num_inputs;
     if ((attribute_count && attribute_count != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) ||
@@ -449,6 +489,9 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
         draw->fragment_buffer_count != info.ps.n_buffers || draw->fragment_buffer_count > NVMTL_AIR_NVSC_MAX_BUFFERS ||
         texture_count > NVMTL_AIR_RENDER_MAX_TEXTURES)
         return NVMTL_NATIVE_ERR_INVALID;
+    /* Each native operation is one draw. Only the first one consumes the
+     * pass load action; later draws preserve the accumulated color. */
+    if (draw->draw_in_pass) draw->load_action = NVMTL_AIR_RENDER_LOAD_LOAD;
     nvmtl_native_device *device = buffer->queue->device;
     nvmtl_native_bo_info bo;
     if (nvmtl_native_device_bo_get(device, target, &bo) || draw->target_base < bo.gpu_va ||
@@ -459,7 +502,8 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     nvmtl_air_render_placement_t placement = { .target_va = draw->target_base };
     uint64_t handles[NVMTL_NATIVE_SCHED_MAX_PINNED_BOS] = {target};
     uint32_t count = 1u;
-    for (uint32_t i = 0; i < texture_count; i++) {
+    for (uint32_t i = 0; i < NVMTL_AIR_RENDER_MAX_TEXTURES; i++) {
+        if (!(info.ps.texture_mask & (1u << i))) continue;
         const nvmtl_air_render_texture_t *tex = &draw->textures[i];
         const uint64_t handle = sampled_textures[i];
         if (handle == target || nvmtl_native_device_bo_get(device, handle, &bo) ||
@@ -506,20 +550,25 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     size_t vs_bytes, ps_bytes;
     const uint8_t *vs = nvmtl_air_render_pipeline_isa(pipeline, NVMTL_AIR_RENDER_STAGE_VERTEX, &vs_bytes);
     const uint8_t *ps = nvmtl_air_render_pipeline_isa(pipeline, NVMTL_AIR_RENDER_STAGE_FRAGMENT, &ps_bytes);
-    nvmtl_native_status status = bridge_upload(device, vs, vs_bytes, &handles[count++], &placement.vs_isa_va);
+    nvmtl_native_status status = bridge_render_bo(device, &buffer->render_vs, vs, vs_bytes,
+        NVMTL_NATIVE_PAGE_SIZE, NVMTL_NATIVE_BO_CPU_MAPPED, &handles[count++], &placement.vs_isa_va);
     if (status) goto done;
-    status = bridge_upload(device, ps, ps_bytes, &handles[count++], &placement.ps_isa_va);
+    status = bridge_render_bo(device, &buffer->render_ps, ps, ps_bytes,
+        NVMTL_NATIVE_PAGE_SIZE, NVMTL_NATIVE_BO_CPU_MAPPED, &handles[count++], &placement.ps_isa_va);
     if (status) goto done;
+    if (draw->indexed) {
+        status = bridge_upload(device, index_snapshot, index_bytes, &handles[count++], &placement.index_va);
+        if (status) goto done;
+    }
     if (attribute_count) {
         status = bridge_upload(device, table, sizeof table, &handles[count++], &placement.table_va);
         if (status) goto done;
     }
 
     placement.attr_ring_bytes = NVMTL_G1_ATTR_RING_DEFAULT_BYTES;
-    status = nvmtl_native_device_bo_alloc(device, placement.attr_ring_bytes, NVMTL_G1_ATTR_RING_ALIGN,
-                                           NVMTL_NATIVE_BO_HIGH_VA, &handles[count++], &bo);
+    status = bridge_render_bo(device, &buffer->render_attr_ring, NULL, placement.attr_ring_bytes,
+        NVMTL_G1_ATTR_RING_ALIGN, NVMTL_NATIVE_BO_HIGH_VA, &handles[count++], &placement.attr_ring_va);
     if (status) goto done;
-    placement.attr_ring_va = bo.gpu_va;
     uint32_t scratch = draw->pipeline.vs.scratch_bytes_per_wave;
     if (draw->pipeline.ps.scratch_bytes_per_wave > scratch) scratch = draw->pipeline.ps.scratch_bytes_per_wave;
     if (draw->load_action == NVMTL_AIR_RENDER_LOAD_CLEAR) {
@@ -531,13 +580,12 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
         /* Phoenix supports up to 384 simultaneous Wave32 waves. */
         if (scratch > UINT32_MAX / 384u) { status = NVMTL_NATIVE_ERR_OVERFLOW; goto done; }
         placement.scratch_bytes = scratch * 384u;
-        status = nvmtl_native_device_bo_alloc(device, placement.scratch_bytes, NVMTL_NATIVE_PAGE_SIZE,
-                                               0u, &handles[count++], &bo);
+        status = bridge_render_bo(device, &buffer->render_scratch, NULL, placement.scratch_bytes,
+            NVMTL_NATIVE_PAGE_SIZE, 0u, &handles[count++], &placement.scratch_va);
         if (status) goto done;
-        placement.scratch_va = bo.gpu_va;
     }
     void *sample_table_cpu = NULL;
-    if (texture_count) {
+    if (info.ps.has_textures) {
         status = nvmtl_native_device_bo_alloc(device, sizeof draw->sample_table, NVMTL_NATIVE_PAGE_SIZE,
             NVMTL_NATIVE_BO_CPU_MAPPED, &handles[count++], &bo);
         if (status) goto done;
@@ -694,7 +742,14 @@ nvmtl_native_status nvmtl_submit_command_buffer_commit(nvmtl_submit_command_buff
             desc.has_dependency = 1; desc.dep_queue = previous_kind; desc.dep_seq = previous_sequence;
         }
         if (token && i + 1u == buffer->count) { desc.callback = bridge_complete; desc.user_ctx = token; }
-        nvmtl_native_status status = nvmtl_native_cmdsched_submit(buffer->queue->scheduler, &desc, &buffer->sequence);
+        nvmtl_native_cmdsched *scheduler = buffer->queue->scheduler;
+        nvmtl_native_queue_info queue_info;
+        nvmtl_native_status status = nvmtl_native_cmdsched_get_queue_info(scheduler, op->kind, &queue_info);
+        if (!status && queue_info.active_slot_count == queue_info.ring_slot_count) {
+            /* Make room using a completed fence. A transport failure is never retried. */
+            status = nvmtl_native_cmdsched_wait_seq(scheduler, op->kind, queue_info.completed_seq + 1u, 0u);
+        }
+        if (!status) status = nvmtl_native_cmdsched_submit(scheduler, &desc, &buffer->sequence);
         if (status != (nvmtl_native_status)0) {
             for (size_t pending = i; pending < buffer->count; pending++)
                 bridge_release_operation(buffer, &buffer->operations[pending]);
@@ -727,6 +782,10 @@ void nvmtl_submit_command_buffer_destroy(nvmtl_submit_command_buffer *buffer)
     if (!buffer) return;
     for (size_t i = 0; i < buffer->count; i++)
         bridge_release_operation(buffer, &buffer->operations[i]);
+    const uint64_t shared[] = {buffer->render_vs.handle, buffer->render_ps.handle,
+        buffer->render_attr_ring.handle, buffer->render_scratch.handle};
+    for (size_t i = 0; i < sizeof shared / sizeof shared[0]; i++)
+        if (shared[i]) nvmtl_native_device_bo_unref(buffer->queue->device, shared[i]);
     free(buffer->operations);
     free(buffer);
 }

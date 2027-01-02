@@ -1349,7 +1349,9 @@ static void test_synth_capture_negatives(void)
                                                      NVMTL_AIR_RENDER_LOAD_DONT_CARE,
                                                      NVMTL_AIR_RENDER_STORE_STORE,
                                                      clear, e, sizeof e),
-                 NVMTL_AIR_RENDER_ERR_ENDED);
+                 NVMTL_AIR_RENDER_OK);
+        CHECK_EQ(nvmtl_air_render_capture_pass_count(c), 2u);
+        CHECK_EQ(nvmtl_air_render_capture_end(c, e, sizeof e), NVMTL_AIR_RENDER_OK);
         nvmtl_air_render_capture_destroy(c);
     }
     free(target); free(vbuf); free(vbuf_111); free(vbuf_95);

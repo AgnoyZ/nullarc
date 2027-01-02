@@ -900,7 +900,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
             memset(&cfg, 0, sizeof cfg);
             cfg.ring_slot_count = 8u;
             cfg.max_ib_dwords = 4096u;
-            cfg.max_pinned_bos = 32u;
+            cfg.max_pinned_bos = NVMTL_NATIVE_SCHED_MAX_PINNED_BOS;
             cfg.retire_depth = 8u;
             cfg.hang_timeout_threshold = 2u;
             cfg.default_timeout_ns = 1000000000ull;
@@ -3389,27 +3389,29 @@ static int nvmtl_strict_linked_nonempty(MTLLinkedFunctions *lf) {
     return n != 0u;
 }
 static BOOL nvmtl_strict_vertex_layout(MTLVertexDescriptor *vd, uint32_t inputs, NVMTLRenderPipelineState *ps) {
-    if (inputs && inputs != NVMTL_AIR_RENDER_ATTRIBUTE_COUNT) return NO;
+    if (inputs > NVMTL_AIR_RENDER_MAX_ATTRIBUTES) return NO;
     if (!vd) return inputs == 0u;
+    uint32_t mask = 0u;
     for (NSUInteger i = 0; i < 31u; i++) {
         MTLVertexAttributeDescriptor *attr = vd.attributes[i];
-        if (i >= inputs) {
-            if (attr.format != MTLVertexFormatInvalid) return NO;
-            continue;
-        }
-        const NSUInteger size = i == 0u ? 16u : 8u;
-        const MTLVertexFormat format = i == 0u ? MTLVertexFormatFloat4 : MTLVertexFormatFloat2;
-        if (attr.format != format || attr.bufferIndex >= 31u) return NO;
+        if (attr.format == MTLVertexFormatInvalid) continue;
+        if (!inputs || i >= NVMTL_AIR_RENDER_MAX_ATTRIBUTES ||
+            attr.bufferIndex >= NVMTL_AIR_RENDER_MAX_VERTEX_SLOTS ||
+            attr.format > UINT32_MAX || attr.offset > UINT32_MAX) return NO;
         MTLVertexBufferLayoutDescriptor *layout = vd.layouts[attr.bufferIndex];
-        if (!layout || layout.stepFunction != MTLVertexStepFunctionPerVertex || layout.stepRate != 1u ||
-            layout.stride < size || layout.stride > NVMTL_AIR_RENDER_ATTRIBUTE_MAX_STRIDE ||
-            (layout.stride & 3u) || (attr.offset & 3u) || attr.offset > layout.stride - size)
-            return NO;
-        ps->_strictAttributes[i].slot = (uint32_t)attr.bufferIndex;
-        ps->_strictAttributes[i].stride = (uint32_t)layout.stride;
-        ps->_strictAttributes[i].offset = (uint32_t)attr.offset;
+        if (!layout || layout.stride > UINT32_MAX || layout.stepRate > UINT32_MAX ||
+            layout.stepFunction > UINT32_MAX) return NO;
+        const nvmtl_air_render_attribute_layout_t captured = {
+            (uint32_t)attr.bufferIndex, (uint32_t)attr.offset, (uint32_t)layout.stride,
+            (uint32_t)attr.format, (uint32_t)layout.stepFunction, (uint32_t)layout.stepRate,
+        };
+        if (!nvmtl_air_render_attribute_layout_valid(&captured)) return NO;
+        ps->_strictAttributes[i] = captured;
+        mask |= 1u << i;
     }
-    ps->_strictAttributeCount = inputs;
+    const uint32_t required = (1u << inputs) - 1u;
+    if ((mask & required) != required) return NO;
+    ps->_strictAttributeMask = mask;
     return YES;
 }
 static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipelineDescriptor *d, NSError **err) {
@@ -3495,7 +3497,7 @@ static id<MTLRenderPipelineState> nvmtl_strict_new_render_pipeline(MTLRenderPipe
             return nvmtl_fail(err, @"strict AIR mode: render pipeline refused - vertex input attributes are not supported by the guarded vertex-buffer/constant VS subset");
         return nvmtl_fail(err, @"strict AIR render pipeline refused: unsupported or missing vertex descriptor layout");
     }
-    ps->_strictUsesCapturedDraw = info.vs.num_inputs != 0u ||
+    ps->_strictUsesCapturedDraw = info.vs.num_inputs != 0u || info.ps.is_compositor ||
         (info.vs.n_buffers == NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS &&
          (info.has_fragment_buffer || info.ps.sample_mode));
     ps->_strictSubmitPipeline = NULL;

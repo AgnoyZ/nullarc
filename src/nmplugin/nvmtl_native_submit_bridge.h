@@ -125,7 +125,8 @@ nvmtl_native_status nvmtl_submit_render_captured_draw(
     const uint64_t vertices[NVMTL_AIR_RENDER_DIRECT_VS_BUFFERS],
     const uint64_t fragments[NVMTL_AIR_NVSC_MAX_BUFFERS],
     const uint64_t sampled_textures[NVMTL_AIR_RENDER_MAX_TEXTURES],
-    const uint64_t attributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT]);
+    const uint64_t attributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES],
+    const void *index_snapshot, size_t index_bytes);
 nvmtl_native_status nvmtl_submit_compute_dispatch(nvmtl_submit_command_buffer *,
                                                   const nvmtl_submit_pipeline *,
                                                   const nvmtl_submit_compute_dispatch_desc *);

@@ -193,9 +193,9 @@ extern id gNVMTLMainDevice;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
   /* nvmtl_air_render_pipeline_t *_strictPipeline; BOOL _strictOnly; retained ABI marker */
   nvmtl_air_render_pipeline_t *_strictPipeline; nvmtl_submit_pipeline *_strictSubmitPipeline; BOOL _strictOnly;
-  uint32_t _strictAttributeCount;
+  uint32_t _strictAttributeMask;
   BOOL _strictUsesCapturedDraw;
-  struct { uint32_t slot, offset, stride; } _strictAttributes[NVMTL_AIR_RENDER_ATTRIBUTE_COUNT];
+  nvmtl_air_render_attribute_layout_t _strictAttributes[NVMTL_AIR_RENDER_MAX_ATTRIBUTES];
 } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue, _scheduledOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
