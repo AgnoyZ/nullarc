@@ -13,6 +13,7 @@
 #include "nvmtl_air_nvsc.h"
 #define GW_SEM_FLAG_CMP_SELECT_GEP_PHI (1u << 8)
 #define GW_SEM_FLAG_TEX_CALL (1u << 9)
+#define GW_SEM_FLAG_SCALABLE_CFG (1u << 12)
 
 #include "nvmtl_air_decode.h"
 #include "nvmtl_cache_rec.h"
@@ -56,7 +57,15 @@ static nvmtl_air_sem_module_t *gw_alloc_sem_module(void)
         return NULL;
     if (count > SIZE_MAX / elem)
         return NULL;
-    return (nvmtl_air_sem_module_t *)malloc(count * elem);
+    nvmtl_air_sem_module_t *mod = malloc(count * elem);
+    if (mod) mod->cfg_storage = NULL;
+    return mod;
+}
+
+static void gw_free_sem_module(nvmtl_air_sem_module_t *mod)
+{
+    if (mod) free(mod->cfg_storage);
+    free(mod);
 }
 
 #define GW_DECODER_ID      NVMTL_AIR_GATEWAY_DECODER_ID_V3
@@ -3144,14 +3153,32 @@ static int gw_validate_fragment_position_text(const char *text, size_t len,
            memcmp(key, expected_key, (size_t)(quote - key)) == 0;
 }
 
+static int gw_decode_static_init(const uint8_t *air, size_t air_size,
+                                 nvmtl_air_decode_info_t *info, nvmtl_air_sem_module_t *mod,
+                                 nvmtl_air_decode_error_t *err)
+{
+    const int rc = nvmtl_air_fragment_static_init_decode(air, air_size, info, mod, err);
+    if (err->block_id == 12u && (rc == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT ||
+                                (rc == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC && err->record_code == 12u)))
+        return nvmtl_air_fragment_static_init_decode_ex(air, air_size, GW_SEM_FLAG_SCALABLE_CFG,
+                                                        info, mod, err);
+    return rc;
+}
+
 static size_t gw_static_init_text(const nvmtl_air_sem_module_t *mod, char *text, size_t cap,
                                   nvmtl_air_decode_error_t *err)
 {
     static const char prefix[] = NVMTL_AIR_NVSC_STATIC_INIT "\n";
     const size_t prefix_len = sizeof prefix - 1u;
     size_t body_len = 0u;
-    if (!mod->has_static_init || cap <= prefix_len ||
-        nvmtl_air_decode_to_text(mod, text + prefix_len, cap - prefix_len, &body_len, err) !=
+    if (!mod->has_static_init || cap <= prefix_len) return 0u;
+    if (mod->scalable_cfg) {
+        /* The cache revalidates the marker against the source module. The
+         * body enters the compiler only after binding function constants. */
+        memcpy(text, prefix, sizeof prefix);
+        return prefix_len;
+    }
+    if (nvmtl_air_decode_to_text(mod, text + prefix_len, cap - prefix_len, &body_len, err) !=
             NVMTL_AIR_DECODE_OK || !body_len) return 0u;
     memcpy(text, prefix, prefix_len);
     return prefix_len + body_len;
@@ -3179,7 +3206,7 @@ static int gw_specialize_fragment_specs(const uint8_t *air, size_t air_size,
         const size_t prefix_len = strlen(prefix);
         size_t body_len = 0u;
         rc = NVMTL_AIR_GATEWAY_ERR_GUARD;
-        if (nvmtl_air_fragment_static_init_decode(air, air_size, &info, mod, &err) == NVMTL_AIR_DECODE_OK &&
+        if (gw_decode_static_init(air, air_size, &info, mod, &err) == NVMTL_AIR_DECODE_OK &&
             gw_guard_module(mod, result->stage, result->entry_name, 0u, NULL) == NVMTL_AIR_GATEWAY_GUARD_OK) {
             mod->static_specs = specs;
             mod->static_spec_count = (uint8_t)count;
@@ -3197,7 +3224,7 @@ static int gw_specialize_fragment_specs(const uint8_t *air, size_t air_size,
         }
     }
     free(text);
-    free(mod);
+    gw_free_sem_module(mod);
     return rc;
 }
 
@@ -3697,13 +3724,13 @@ static uint32_t gw_payload_validate(const uint8_t *pl, size_t plen, const uint8_
         nvmtl_air_decode_error_t err = {0};
         char canonical[NVMTL_AIR_SEM_MAX_TEXT];
         size_t canonical_len = 0u;
-        const int rc = static_init ? nvmtl_air_fragment_static_init_decode(air, air_size, &info, mod, &err) :
+        const int rc = static_init ? gw_decode_static_init(air, air_size, &info, mod, &err) :
                                      nvmtl_air_fragment_sample_decode(air, air_size, &info, mod, &err);
         if (rc == NVMTL_AIR_DECODE_OK &&
             gw_guard_module(mod, stage, entry_name, 0u, NULL) == NVMTL_AIR_GATEWAY_GUARD_OK)
             canonical_len = static_init ? gw_static_init_text(mod, canonical, sizeof canonical, &err) :
                                           gw_sample_text(mod, entry_name, canonical, sizeof canonical);
-        free(mod);
+        gw_free_sem_module(mod);
         if (canonical_len != tlen || memcmp(canonical, pl + GW_TEXT_OFFSET, tlen) != 0)
             return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
     } else if (stage == NVMTL_AIR_GATEWAY_STAGE_VERTEX &&
@@ -3724,7 +3751,7 @@ static uint32_t gw_payload_validate(const uint8_t *pl, size_t plen, const uint8_
             nvmtl_air_decode_to_text(mod, canonical, sizeof canonical, &canonical_len, &err) == NVMTL_AIR_DECODE_OK &&
             canonical_len == tlen && memcmp(canonical, cached_text, tlen) == 0 &&
             gw_text_bytes_valid((const uint8_t *)canonical, canonical_len);
-        free(mod);
+        gw_free_sem_module(mod);
         if (!ok) return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
     } else if (!gw_validate_cached_text(pl + GW_TEXT_OFFSET, tlen, stage, entry_name, &compute))
         return NVMTL_AIR_GATEWAY_CACHE_REASON_TEXT_FORMAT;
@@ -4005,16 +4032,23 @@ static int gw_decode_fragment_sample(const uint8_t *air, size_t air_size,
                                      nvmtl_air_sem_module_t *mod, nvmtl_air_gateway_diag_t *d)
 {
     if (options != 0u || block != 12u) return 0;
-    const int static_init = record == 44u &&
+    const int static_init = (record == 44u &&
         (status == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC ||
-         status == NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE);
+         status == NVMTL_AIR_DECODE_ERR_INVALID_REFERENCE)) ||
+        (record == 12u && status == NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC) ||
+        (record == 1u && status == NVMTL_AIR_DECODE_ERR_SEMANTIC_LIMIT);
     if (!static_init && (record != 34u || status != NVMTL_AIR_DECODE_ERR_UNSUPPORTED_SEMANTIC))
         return 0;
     nvmtl_air_decode_info_t info = {0};
     nvmtl_air_decode_error_t err = {0};
-    const int rc = static_init ? nvmtl_air_fragment_static_init_decode(air, air_size, &info, mod, &err) :
+    const int rc = static_init ? gw_decode_static_init(air, air_size, &info, mod, &err) :
                                  nvmtl_air_fragment_sample_decode(air, air_size, &info, mod, &err);
-    if (rc != NVMTL_AIR_DECODE_OK || mod->air_stage != NVMTL_AIR_SEM_STAGE_FRAGMENT) return 0;
+    if (rc != NVMTL_AIR_DECODE_OK) return 0;
+    if (mod->air_stage != NVMTL_AIR_SEM_STAGE_FRAGMENT) {
+        free(mod->cfg_storage);
+        mod->cfg_storage = NULL;
+        return 0;
+    }
     gw_diag_copy_decode(d, rc, &err);
     return 1;
 }
@@ -4473,7 +4507,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
     memset(mod, 0, sizeof *mod);
     uint32_t decode_mode = 0u;
     if (gw_decode_stage(air, air_size, stage, options, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_DECODE);
         return NVMTL_AIR_GATEWAY_ERR_DECODE;
     }
@@ -4481,7 +4515,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
     const uint32_t guard = gw_guard_module(mod, stage, entry_name, decode_mode, &compute);
     d->guard_reason = guard;
     if (guard != NVMTL_AIR_GATEWAY_GUARD_OK) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
@@ -4491,13 +4525,13 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
     const int emit_rc = gw_emit_text(mod, stage, entry_name, &compute, text, sizeof text,
                                      &text_len, text_sha, d);
     if (emit_rc != NVMTL_AIR_GATEWAY_OK) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, emit_rc);
         return emit_rc;
     }
     char *copy = (char *)malloc(text_len + 1u);
     if (!copy) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_NOMEM);
         return NVMTL_AIR_GATEWAY_ERR_NOMEM;
     }
@@ -4510,7 +4544,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text(
     d->status = NVMTL_AIR_GATEWAY_OK;
     d->source = NVMTL_AIR_GATEWAY_SOURCE_COLD;
     memcpy(d->text_sha256, text_sha, 32u);
-    free(mod);
+    gw_free_sem_module(mod);
     return NVMTL_AIR_GATEWAY_OK;
 }
 
@@ -4651,7 +4685,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     memset(mod, 0, sizeof *mod);
     uint32_t decode_mode = 0u;
     if (gw_decode_any(air, air_size, options, mod, &decode_mode, d) != NVMTL_AIR_DECODE_OK) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_DECODE);
         return NVMTL_AIR_GATEWAY_ERR_DECODE;
     }
@@ -4664,7 +4698,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
         actual_stage = NVMTL_AIR_GATEWAY_STAGE_FRAGMENT;
     if (!gw_stage_supported(actual_stage)) {
         d->guard_reason = NVMTL_AIR_GATEWAY_GUARD_STAGE;
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE);
         return NVMTL_AIR_GATEWAY_ERR_UNSUPPORTED_STAGE;
     }
@@ -4672,14 +4706,14 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     if (mod->func_count != (mod->has_static_init ? 2u : NVMTL_AIR_SEM_MAX_FUNCTIONS) ||
         mod->air_entry_function >= mod->func_count) {
         d->guard_reason = NVMTL_AIR_GATEWAY_GUARD_FUNCTION;
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
     const char *actual_entry = mod->functions[mod->air_entry_function].name;
     if (!gw_is_bare_name(actual_entry, NVMTL_AIR_GATEWAY_MAX_ENTRY_NAME)) {
         d->guard_reason = NVMTL_AIR_GATEWAY_GUARD_NAME;
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
@@ -4689,7 +4723,7 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
         expected_entry ? expected_entry : actual_entry, decode_mode, &compute);
     d->guard_reason = guard;
     if (guard != NVMTL_AIR_GATEWAY_GUARD_OK) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_GUARD);
         return NVMTL_AIR_GATEWAY_ERR_GUARD;
     }
@@ -4700,13 +4734,13 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     const int emit_rc = gw_emit_text(mod, actual_stage, actual_entry, &compute, text,
                                      sizeof text, &text_len, text_sha, d);
     if (emit_rc != NVMTL_AIR_GATEWAY_OK) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, emit_rc);
         return emit_rc;
     }
     char *copy = (char *)malloc(text_len + 1u);
     if (!copy) {
-        free(mod);
+        gw_free_sem_module(mod);
         gw_set_result_status(result, d, NVMTL_AIR_GATEWAY_ERR_NOMEM);
         return NVMTL_AIR_GATEWAY_ERR_NOMEM;
     }
@@ -4719,6 +4753,6 @@ NVMTL_AIR_GATEWAY_API int nullarc_air_gateway_bytes_to_text_auto(
     d->status = NVMTL_AIR_GATEWAY_OK;
     d->source = NVMTL_AIR_GATEWAY_SOURCE_COLD;
     memcpy(d->text_sha256, text_sha, 32u);
-    free(mod);
+    gw_free_sem_module(mod);
     return NVMTL_AIR_GATEWAY_OK;
 }
